@@ -171,11 +171,17 @@ downloaded. A row's fit is judged by this Mac's memory: the GPU working set less
 the host's available memory (its free and inactive pages; the same reading is `machine.host.room`, and one that fails
 is `refused`, not `no-device`). That is the room **now**, and it is what `pick` is judged in. `--recommend` and
 `--dry-run` print the same plan once more over the room the Mac has with nothing else holding it (the working set,
-`machine.cards[0].total`): `machine_pick`, with the `need`, the `room` now and the `short` bytes between them. A row
+`machine.cards[0].total`): `machine_pick`, with the `need`, the `room` now (the free bytes, less the bytes an
+`--mmproj` image tower takes first) and the `short` bytes between them. A row
 that holds the Mac and not the room now is `plan:no-fit-now`; `plan:no-fit` is now only a row the Mac cannot hold even
 empty ([`agents.md`](agents.md#1-what-this-machine-serves) has the contract and a worked example). The refusal of a
 start that lacks room carries the same `need`, `room` and `short`, and `ctx_fits`, the largest `--ctx-size` that holds
-in the room now where one does. Every row is planned from its file's header (`fit: planned`, with `ctx`): the cache's
+in the room now where one does, all of the one row the room came nearest to holding. Memory and disk are two verdicts: a
+file the cache's volume cannot take is planned by memory all the same, and a better-ranked row that lacks the volume
+gives way to one that fits both (`disk-short` in `rejected`, with `disk_short`). Where no row fits it, `disk_short` says
+the bytes the volume lacks (the document's `disk` names the volume and its free bytes), a dry run prints the pick with
+no `start`, and a dry run and a start both end 82 `disk-short`. A `fit: estimate` row's `need` is the weights' bytes
+alone, a lower bound. Every row is planned from its file's header (`fit: planned`, with `ctx`): the cache's
 own file when it holds the row whole, otherwise a header-only copy read by range from the hub into
 `$BLOOMERY_CACHE/headers`. The plan is the start's own, so a row the plan refuses is refused before any download, with
 the class the start ends in: 80 for a room it cannot fit, 64 for a count past the file's training, 65 for a file it

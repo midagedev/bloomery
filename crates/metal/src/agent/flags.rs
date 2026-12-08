@@ -39,7 +39,9 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
   --model NAME[:VARIANT]    a model this server starts by name (the rows of docs/mac.md); the best row that
                             fits this Mac's memory, or the named one
   --recommend [--json]      what this Mac serves, with the reason a row is rejected, then stop
-  --dry-run [--json]        the pick of --model NAME and what a start would run, downloads nothing, then stop
+  --dry-run [--json]        the pick of --model NAME and what a start would run, downloads nothing, then stop;
+                            exits as the start would: 82 (disk-short) for a pick the models volume cannot
+                            take, printed with no `start`, and the refusal's code when nothing fits
   --support [--json]        what each model family attaches on each backend (docs/support.tsv), no model read
   -m PATH                   a GGUF file (its first shard) or a checkpoint folder; --hf REPO is fetched into the cache
   --draft lookup            serves the n-gram lookup draft (no sidecar), two rows a pass

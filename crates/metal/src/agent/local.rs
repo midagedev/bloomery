@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use bloomery_device::Census;
 use hf::catalog::{self, Avail, Kind};
-use hf::fetch::{Client, Event as FetchEvent, NOT_THERE_HINT, verified_entries};
+use hf::fetch::{self, Client, Event as FetchEvent, NOT_THERE_HINT, verified_entries};
 use hf::source::Source;
 use hf::{Entry, HfError};
 use model_hf::remote;
@@ -26,7 +26,7 @@ use serve::listener::Listener;
 use super::drive::World;
 use super::fit::{self, CTX_DEFAULT, Fits, Unfit, Wants};
 use super::flags::Args;
-use super::pick::{Machine, Plan, PlanRefusal, REVISION, Row, estimate};
+use super::pick::{self, Machine, Plan, PlanRefusal, REVISION, Row, estimate};
 use super::refuse::{self, NAME, Refusal};
 use crate::census::MetalCensus;
 use crate::model_arg::{self, Model, ResolveError};
@@ -118,9 +118,13 @@ impl Hub {
         let repo = self.repo(row.repo)?;
         let index = repo.index(row, &root)?;
         match &repo.listed {
-            Some(entries) => {
-                catalog::availability(row.files(), entries, &repo.cached, index.as_deref())
-            }
+            Some(entries) => catalog::availability(
+                row.files(),
+                entries,
+                &repo.cached,
+                index.as_deref(),
+                &|file| fetch::held_bytes(&root, row.repo, file),
+            ),
             None => Ok(catalog::availability_offline(
                 row.files(),
                 &repo.cached,
@@ -270,7 +274,7 @@ where
         let no_device = |why: String| Refusal::new(Code::NoDevice, why);
         let cards = MetalCensus::census().map_err(|e| no_device(e.to_string()))?;
         if cards.is_empty() {
-            return Err(no_device("this machine has no Metal device".to_owned()));
+            return Err(no_device(pick::NO_DEVICE.to_owned()));
         }
         let root = self.hub()?.root.clone();
         let cache_free = catalog::cache_free_bytes(&root).map_err(|e| refuse::hf_refusal(&e))?;
@@ -292,7 +296,9 @@ where
             let held = self.hub().and_then(|hub| {
                 let avail = hub.avail(row).map_err(|e| refuse::hf_refusal(&e))?;
                 match avail {
-                    Avail::Present { download_bytes: 0 } => Ok(None),
+                    Avail::Present {
+                        download_bytes: 0, ..
+                    } => Ok(None),
                     Avail::Present { .. } => hub
                         .set_bytes(row)
                         .map(Some)
@@ -510,14 +516,18 @@ mod tests {
         assert_eq!(
             empty.listed(&GGUF_ROW).expect("listed"),
             Avail::Present {
-                download_bytes: body.len() as u64
+                download_bytes: body.len() as u64,
+                held: 0
             }
         );
         cache(&client, GGUF_REPO, &[SHARD]);
         let mut held = world(offline_free(&client));
         assert_eq!(
             held.listed(&GGUF_ROW).expect("listed"),
-            Avail::Present { download_bytes: 0 }
+            Avail::Present {
+                download_bytes: 0,
+                held: 0
+            }
         );
     }
 
@@ -570,7 +580,10 @@ mod tests {
         let mut whole = world(offline(&client));
         assert_eq!(
             whole.listed(&FOLDER_ROW).expect("listed"),
-            Avail::Present { download_bytes: 0 }
+            Avail::Present {
+                download_bytes: 0,
+                held: 0
+            }
         );
     }
 

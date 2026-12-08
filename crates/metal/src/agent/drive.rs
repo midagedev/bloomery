@@ -26,7 +26,8 @@ use super::NAME;
 use super::fit::{Fits, Unfit, Wants};
 use super::flags::{self, Agent, Args, USAGE};
 use super::pick::{
-    self, Asked, Machine, Offers, Outcome, PLACE, Plan, PlanRefusal, Room, Rooms, Row, Target, Why,
+    self, Asked, Machine, Offers, Outcome, PLACE, Picked, Plan, PlanRefusal, Room, Rooms, Row,
+    Target, Why,
 };
 use super::progress::Tally;
 use super::refuse::{self, Out, Refusal};
@@ -227,14 +228,15 @@ fn choose(
             planned
         }
     }
+    let rooms = machine.rooms(wants)?;
     let mut ask = Ask {
         world,
         wants,
-        rooms: machine.rooms(),
+        rooms,
         offers: Offers::default(),
         failure: None,
     };
-    let outcome = pick::pick(target, machine.cache_free, machine.rooms(), &mut ask);
+    let outcome = pick::pick(target, machine.cache_free, rooms, &mut ask);
     match ask.failure {
         Some(refusal) => Err(refusal),
         None => Ok((outcome, ask.offers)),
@@ -256,19 +258,8 @@ fn print_models(
         }
         return;
     }
-    let mut doc = json!({
-        "schema": RECOMMEND_SCHEMA,
-        "machine": machine.json(),
-        "models": entries,
-    });
-    if let Some(argv) = start {
-        doc["start"] = json!(argv);
-    }
-    out.stdout(&doc.to_string());
+    out.stdout(&recommend::document(machine.json(), machine.disk(), entries, start).to_string());
 }
-
-/// The schema `--recommend --json` names.
-pub const RECOMMEND_SCHEMA: &str = recommend::SCHEMA;
 
 /// `--recommend`: the pick of every model (or of the one `--model` names), printed; the exit is 0
 /// whether or not a model fits (each entry says).
@@ -313,13 +304,16 @@ fn dry_run(
     let machine = world.machine()?;
     let (outcome, offers) = choose(world, target, &machine, wants)?;
     let entry = pick::model_json(target.model, &outcome);
-    let start = outcome.picked.as_ref().map(|picked| {
-        let mut argv = vec![
-            "--model".to_owned(),
-            format!("{}:{}", target.model.name, picked.row.variant),
-        ];
-        argv.extend(flags.iter().cloned());
-        argv
+    // A pick the volume cannot take is shown and has no start: a start would refuse it.
+    let start = outcome.picked.as_ref().and_then(|picked| {
+        recommend::dry_run_start(picked.disk_short, || {
+            let mut argv = vec![
+                "--model".to_owned(),
+                format!("{}:{}", target.model.name, picked.row.variant),
+            ];
+            argv.extend(flags.iter().cloned());
+            argv
+        })
     });
     print_models(
         out,
@@ -328,27 +322,40 @@ fn dry_run(
         std::slice::from_ref(&entry),
         start,
     );
-    match outcome.picked {
-        Some(_) => Ok(0),
-        None => Err(no_pick(target, &outcome, &offers, machine.free_bytes())),
+    match &outcome.picked {
+        Some(picked) => match disk_refusal(target, picked, &machine) {
+            Some(refusal) => Err(refusal),
+            None => Ok(0),
+        },
+        None => Err(no_pick(target, &outcome, &offers)),
     }
+}
+
+/// The refusal of a start whose pick the cache's volume cannot take: the pick is made by memory,
+/// and the disk is the start's to refuse ([`recommend::disk_refusal`]), in the class `disk-short`.
+/// No flag moves the models directory, so it offers no argument list.
+fn disk_refusal(target: &Target, picked: &Picked, machine: &Machine) -> Option<Refusal> {
+    recommend::disk_refusal(
+        &target.to_string(),
+        picked.row.variant,
+        picked.disk_short,
+        machine.cache_free,
+        &machine.cache_root,
+    )
+    .map(|said| Refusal::new(Code::DiskShort, said))
 }
 
 /// The refusal of a start whose pick found no row: the class its rejections share, every
 /// rejection with its reason, and what would fix it: the cache rows that would hold (`--ctx N`)
 /// when the plan said a count, else, for a variant the start named that does not fit, the next
 /// smaller one.
-fn no_pick(target: &Target, outcome: &Outcome, offers: &Offers, room: u64) -> Refusal {
+fn no_pick(target: &Target, outcome: &Outcome, offers: &Offers) -> Refusal {
     let why = pick::why_none(outcome);
     let (code, what) = match &why {
         Why::NotInRepo => (Code::NoModel, "no row of the model is in its repo"),
         Why::Offline => (
             Code::Network,
             "no listing could be read and no row of the model is cached",
-        ),
-        Why::DiskShort => (
-            Code::DiskShort,
-            "the cache's drive cannot take the least row of the model",
         ),
         Why::NoFit => (
             Code::NoFit,
@@ -394,14 +401,19 @@ fn no_pick(target: &Target, outcome: &Outcome, offers: &Offers, room: u64) -> Re
             refusal = refusal.offering(&["--model", &named]);
         }
     }
+    // The figures of a lack of room are one refusal's: the row the room came nearest to holding,
+    // its need, the room it had and the rows that hold in it.
+    let nearest = (code == Code::NoFit)
+        .then(|| outcome.nearest_refusal())
+        .flatten();
+    if let Some(nearest) = nearest {
+        refusal = refusal.lacking_nearest(nearest);
+    }
     let rows = match code {
-        Code::Usage => offers.limit,
-        Code::NoFit => offers.fits,
+        Code::Usage => offers.limit.and_then(|rows| u64::try_from(rows).ok()),
+        Code::NoFit => nearest.and_then(|nearest| nearest.ctx_fits),
         _ => None,
     };
-    if let (Code::NoFit, Some(need)) = (code, outcome.least_need_bytes()) {
-        refusal = refusal.lacking(need, room, offers.fits);
-    }
     if let Some(rows) = rows {
         refusal = refusal.offering(&["--ctx", &rows.to_string()]);
     } else if code == Code::NoFit
@@ -439,8 +451,11 @@ fn serve(
         let read = world.machine()?;
         let (outcome, offers) = choose(world, target, &read, wants)?;
         let Some(picked) = &outcome.picked else {
-            return Err(no_pick(target, &outcome, &offers, read.free_bytes()));
+            return Err(no_pick(target, &outcome, &offers));
         };
+        if let Some(refusal) = disk_refusal(target, picked, &read) {
+            return Err(refusal);
+        }
         let entry = pick::model_json(target.model, &outcome);
         let mut fields: Map<String, Value> = pick::pick_fields(picked);
         fields.insert("model".to_owned(), json!(target.model.name));
@@ -487,11 +502,10 @@ fn serve(
         Some(machine) => machine,
         None => world.machine()?,
     };
-    if let Err(unfit) = world.fits(&model.path, wants, machine.free_bytes()) {
-        // The room the file was judged against is the device's less the image tower's bytes.
-        let room = machine
-            .free_bytes()
-            .saturating_sub(wants.image.unwrap_or(0));
+    // The room the file is judged against and the refusal names is the pick's: the device's less
+    // the image tower's bytes.
+    let room = machine.rooms(wants)?.now;
+    if let Err(unfit) = world.fits(&model.path, wants, room) {
         return Err(with_smaller(
             unfit.refusal_at(room),
             next_smaller.as_deref(),
@@ -711,6 +725,7 @@ mod tests {
                 .map_or(
                     Avail::Present {
                         download_bytes: row.bytes,
+                        held: 0,
                     },
                     |(_, listed)| *listed,
                 ))
@@ -1095,6 +1110,8 @@ mod tests {
         assert!(out.events.is_empty());
         let doc = document(&out);
         assert_eq!(doc["schema"], "bloomery.recommend/2");
+        // The models volume stands beside the machine, as the cache the machine object names.
+        assert_eq!(doc["disk"], json!({"free": 1_000 * GB, "volume": "/cache"}));
         let machine = &doc["machine"];
         assert_eq!(machine["class"], "apple");
         assert_eq!(machine["build"]["backend"], "metal");
@@ -1459,6 +1476,209 @@ mod tests {
         assert_eq!(entry["machine_pick"]["variant"], "mlx-4bit");
         assert_eq!(entry["machine_pick"]["short"], need - 8 * GB);
         assert_eq!(parsed(&out)[0]["short"], need - 8 * GB);
+    }
+
+    /// Memory and disk are two verdicts. A file the volume cannot take is picked by memory, and
+    /// the pick and the machine's pick say the bytes the volume lacks; a dry run shows the pick
+    /// with no `start` and ends 82 `disk-short`, and a start ends the same before a listener
+    /// serves or a file is fetched. A volume with the bytes, and a file already cached in a volume
+    /// with none, lack nothing. Mutant: the row refused before its plan (`disk-short` in `rejected`
+    /// and no machine pick).
+    #[test]
+    fn a_pick_the_volume_cannot_take_is_shown_and_a_start_refuses_it() {
+        let bytes = 17_197_118_924_u64;
+        let lacking = bytes - 5 * GB;
+        let mut fake = Fake::new(64 * GB);
+        fake.machine.cache_free = 5 * GB;
+        let (done, out) = start(&mut fake, "--model qwen3-coder --dry-run --json");
+        assert_eq!(done, Some(82));
+        assert_eq!(kinds(&out), ["error"]);
+        let doc = document(&out);
+        let entry = &doc["models"][0];
+        assert_eq!(entry["pick"]["variant"], "mlx-4bit");
+        assert_eq!(entry["pick"]["disk_short"], lacking);
+        assert_eq!(entry["machine_pick"]["disk_short"], lacking);
+        assert_eq!(entry["pick"]["short"], 0);
+        assert!(
+            entry["rejected"].as_array().is_some_and(Vec::is_empty),
+            "{entry}"
+        );
+        assert!(doc.get("start").is_none(), "{doc}");
+        assert_eq!(doc["disk"], json!({"free": 5 * GB, "volume": "/cache"}));
+        let error = &parsed(&out)[0];
+        assert_eq!(
+            (&error["code"], &error["exit"]),
+            (&json!("disk-short"), &json!(82))
+        );
+        let message = error["message"].as_str().expect("a message");
+        assert!(
+            message.contains("/cache") && message.contains(&format!("{lacking} bytes short")),
+            "{message}"
+        );
+        // A start ends the same before the fetch, the plan or a card.
+        let mut fake = Fake::new(64 * GB);
+        fake.machine.cache_free = 5 * GB;
+        let (done, out) = start(&mut fake, "--model qwen3-coder");
+        assert_eq!(done, Some(82));
+        assert_eq!(
+            parsed(&out).last().map(|e| e["code"].clone()),
+            Some(json!("disk-short"))
+        );
+        assert!(
+            !kinds(&out).contains(&"pick".to_owned()),
+            "{:?}",
+            kinds(&out)
+        );
+        assert!(!fake.calls.contains(&"resolve") && !fake.calls.contains(&"open"));
+        // The room now is short too: no pick, a machine pick that says both lacks.
+        let mut fake = Fake::new(8 * GB);
+        fake.machine.cards[0].total_bytes = 64 * GB;
+        fake.machine.cache_free = 5 * GB;
+        let (_, out) = start(&mut fake, "--recommend --json --model qwen3-coder");
+        let entry = &document(&out)["models"][0];
+        assert!(entry["pick"].is_null(), "{entry}");
+        assert_eq!(entry["machine_pick"]["disk_short"], lacking);
+        assert_eq!(entry["rejected"][0]["why"], "plan:no-fit-now");
+        let text = start(&mut Fake::new(64 * GB), "--recommend --model qwen3-coder").1;
+        assert!(
+            !text.stdout[0].contains("models volume"),
+            "{:?}",
+            text.stdout
+        );
+        let mut fake = Fake::new(64 * GB);
+        fake.machine.cache_free = 5 * GB;
+        let (_, text) = start(&mut fake, "--recommend --model qwen3-coder");
+        assert!(
+            text.stdout[0].contains(&format!("the models volume is {lacking} bytes short")),
+            "{:?}",
+            text.stdout
+        );
+        // The volume holds the download, or the file is cached: nothing lacks, and a start serves.
+        for (cache_free, listing) in [
+            (bytes, None),
+            (
+                0,
+                Some(Avail::Present {
+                    download_bytes: 0,
+                    held: 0,
+                }),
+            ),
+        ] {
+            let mut fake = Fake::new(64 * GB);
+            fake.machine.cache_free = cache_free;
+            if let Some(listed) = listing {
+                fake.listing = vec![("mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit", listed)];
+            }
+            let (_, out) = start(&mut fake, "--recommend --json --model qwen3-coder");
+            let entry = &document(&out)["models"][0];
+            assert!(
+                entry["pick"]["disk_short"].is_null(),
+                "{cache_free}: {entry}"
+            );
+            assert!(
+                entry["machine_pick"]["disk_short"].is_null(),
+                "{cache_free}: {entry}"
+            );
+        }
+    }
+
+    /// The room a plan is judged against with an image tower is one figure: the device's less the
+    /// tower's bytes ([`Wants::room_in`]). The pick's `room`, the machine pick's `short` and
+    /// `room`, the refusal of a start that finds no row and the refusal of its fit check all read
+    /// it. Free 1 GB past the plan and a 2 GB tower: the plan does not start now, so there is no
+    /// pick, the machine's pick is short 1 GB of a room of need less 1 GB, and every refusal says
+    /// need / room / short the same. Mutant: the room the plan is asked in, or any figure beside
+    /// it, the device's free bytes with the tower not taken off.
+    #[test]
+    fn the_room_beside_an_image_tower_is_one_figure_in_every_verdict() {
+        let target = Target::parse("qwen3-coder").expect("a model");
+        let need = target.model.rows[0].bytes;
+        let tower = 2 * GB;
+        let wants = Wants {
+            image: Some(tower),
+            ..Wants::default()
+        };
+        let mut fake = Fake::new(need + GB);
+        fake.machine.cards[0].total_bytes = need + 10 * GB;
+        let machine = fake.machine.clone();
+        assert_eq!(
+            machine.rooms(&wants).expect("rooms").now,
+            need - GB,
+            "the room now is the device's less the tower"
+        );
+        assert_eq!(
+            machine.rooms(&wants).expect("rooms").machine,
+            need + 10 * GB - tower,
+            "the machine's room is the device's total less the tower"
+        );
+        let (outcome, offers) = choose(&mut fake, &target, &machine, &wants).expect("asked");
+        let entry = pick::model_json(target.model, &outcome);
+        assert!(entry["pick"].is_null(), "{entry}");
+        let wide = &entry["machine_pick"];
+        assert_eq!(
+            (&wide["need"], &wide["room"], &wide["short"]),
+            (&json!(need), &json!(need - GB), &json!(GB)),
+            "{entry}"
+        );
+        assert_eq!(entry["rejected"][0]["why"], "plan:no-fit-now");
+        assert_eq!(fake.planned.len(), 2, "the room now and the machine's");
+        // The start that finds no row states the figures of the one refusal.
+        let refusal = no_pick(&target, &outcome, &offers);
+        let short = refusal.short.expect("the figures of the refusal");
+        assert_eq!(
+            (short.need, short.room, short.short()),
+            (need, need - GB, GB)
+        );
+        // The fit check of a start that picked is judged at the same room, and refuses with it.
+        let mut fake = Fake::new(need + tower + GB);
+        fake.fits = Err(Unfit::NoFit {
+            message: "a shape".to_owned(),
+            need: Some(need),
+            largest_ctx: None,
+        });
+        let args = flags::parse(None, &line("--port 0")).expect("flags");
+        let mut out = Collected::default();
+        let Err(refusal) = serve(&mut fake, &mut out, args, Some(&target), &wants) else {
+            panic!("the fit check refuses");
+        };
+        let judged = need + GB;
+        assert_eq!(fake.fitted.map(|(_, room)| room), Some(judged));
+        let short = refusal.short.expect("the figures of the refusal");
+        assert_eq!((short.need, short.room), (need, judged));
+    }
+
+    /// A start that finds no row states one refusal's figures, the one the room came nearest to
+    /// holding: its need, the room it had and the rows that hold there, and offers that row's
+    /// `--ctx`. With two rows refused, the nearer one's figures are not mixed with the other's
+    /// largest offer. Mutant: the least need of one row, the room of the machine and the offer of
+    /// another.
+    #[test]
+    fn a_refusal_of_no_row_says_one_rows_figures() {
+        let rejection = |code: &str, need: u64, room: u64, fits: u64| pick::Rejected {
+            row: &pick::models()[0].rows[0],
+            why: hf::catalog::Reason::Plan {
+                code: code.to_owned(),
+                need_bytes: Some(need),
+                room_bytes: Some(room),
+                ctx_fits: Some(fits),
+            },
+        };
+        let target = Target::parse("qwen3-coder").expect("a model");
+        let outcome = Outcome {
+            picked: None,
+            machine_picked: None,
+            rejected: vec![
+                rejection("no-fit", 30, 10, 4096),
+                rejection("no-fit", 40, 38, 512),
+            ],
+        };
+        let refusal = no_pick(&target, &outcome, &Offers::default());
+        let short = refusal.short.expect("the figures");
+        assert_eq!(
+            (short.need, short.room, short.ctx_fits, short.short()),
+            (40, 38, Some(512), 2)
+        );
+        assert_eq!(refusal.next, [["--ctx", "512"]]);
     }
 
     /// What goes wrong after the pick ends as its class too, each with one `error` event: the hub's

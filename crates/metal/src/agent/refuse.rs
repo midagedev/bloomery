@@ -7,6 +7,7 @@ use std::fmt;
 use std::process::ExitCode;
 
 use hf::HfError;
+use hf::catalog::Lacking;
 use serve::ServeError;
 use serve::event::{self, Event, Short};
 use serve::exit::Code;
@@ -47,6 +48,18 @@ impl Refusal {
             need,
             room,
             ctx_fits: ctx_fits.and_then(|rows| u64::try_from(rows).ok()),
+        });
+        self
+    }
+
+    /// The refusal with the bytes of the refusal the room came nearest to holding: its need, the
+    /// room it had and the largest context that holds there, as the one refusal says them.
+    #[must_use]
+    pub fn lacking_nearest(mut self, nearest: Lacking) -> Refusal {
+        self.short = Some(Short {
+            need: nearest.need,
+            room: nearest.room,
+            ctx_fits: nearest.ctx_fits,
         });
         self
     }

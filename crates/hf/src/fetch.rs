@@ -1197,6 +1197,24 @@ pub fn verified_entries(root: &Path, repo: &str) -> Result<Vec<Entry>, HfError> 
     Ok(out)
 }
 
+/// The bytes of `entry` of `repo` that a fetch into `root` finds on the volume already, so that
+/// it needs no more room for them: a file in place (kept when its digest is the listing's, resumed
+/// from its end when it is shorter, or removed before the file is written again, which frees its
+/// bytes first), else the bytes of a `.part` its sidecar's ranges reached, or its length when it
+/// has no sidecar ([`ranges::held_in`]); a longer part or another file's holds none. The count is
+/// not capped at the entry's size.
+///
+/// # Errors
+/// A path the listing names that is no relative path of the repo, or a file the volume refuses
+/// to read.
+pub fn held_bytes(root: &Path, repo: &str, entry: &Entry) -> Result<u64, HfError> {
+    let dest = crate::cache_path(root, repo, &entry.path)?;
+    match size_of(&dest)? {
+        Some(len) => Ok(len),
+        None => ranges::held_in(entry, &with_suffix(&dest, ".part")),
+    }
+}
+
 /// `path` with `suffix` added to its file name.
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
@@ -1950,6 +1968,56 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(fs::read(&p).expect("file"), body);
+    }
+
+    /// What a fetch finds on the volume already is not written again, and the count follows the
+    /// fetch's own reading: a file in place is held whole, a shorter one by its length (resumed,
+    /// or freed before it is written again), a part by the bytes its sidecar's ranges reached, or
+    /// by its length with no sidecar, and a part longer than the file, or another file's, holds
+    /// none. Mutant: a part counted as nothing, a sidecar's holes counted as held, or a longer
+    /// part counted.
+    #[test]
+    fn what_the_volume_holds_of_a_file_is_what_the_fetch_finds() {
+        let d = scratch("held");
+        let body = content();
+        let (c, e) = served(&d, "a/b", "m.gguf", &body);
+        let dest = crate::cache_path(&c.root, "a/b", "m.gguf").expect("path");
+        let held = || held_bytes(&c.root, "a/b", &e).expect("held");
+        fs::create_dir_all(dest.parent().expect("parent")).expect("dir");
+        assert_eq!(held(), 0, "nothing on the volume");
+        let part = with_suffix(&dest, ".part");
+        let size = e.size;
+        // A part with no sidecar is the file's first bytes.
+        fs::write(&part, &body[..100_000]).expect("part");
+        assert_eq!(held(), 100_000);
+        // A part with a sidecar holds what its ranges reached: the second range's start is a hole.
+        let sidecar = record_path(&part, ".ranges.lock.lock");
+        fs::write(
+            &sidecar,
+            format!(
+                "{} {size}\n0 60000 100000\n100000 100000 {size}\n",
+                e.digest
+            ),
+        )
+        .expect("sidecar");
+        assert_eq!(held(), 60_000);
+        // A sidecar that is another file's makes the part another file's: nothing is held.
+        fs::write(
+            &sidecar,
+            format!("{} {}\n0 0 {}\n", "0".repeat(64), size, size),
+        )
+        .expect("other");
+        assert_eq!(held(), 0);
+        fs::remove_file(&sidecar).expect("sidecar");
+        // A part longer than the file is removed by the fetch and holds nothing.
+        fs::write(&part, vec![0_u8; usize::try_from(size).expect("size") + 1]).expect("long part");
+        assert_eq!(held(), 0);
+        fs::remove_file(&part).expect("part");
+        // A file in place: whole, or cut short (resumed from its end).
+        fs::write(&dest, &body).expect("file");
+        assert_eq!(held(), size);
+        fs::write(&dest, &body[..40_000]).expect("short file");
+        assert_eq!(held(), 40_000);
     }
 
     /// A cached file shorter than the repo's whose marker names another

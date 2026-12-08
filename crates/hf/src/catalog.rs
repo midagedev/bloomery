@@ -325,8 +325,9 @@ pub struct Machine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Avail {
     /// The repo holds the files, `download_bytes` of them still to fetch: none when the cache
-    /// holds a verified set.
-    Present { download_bytes: u64 },
+    /// holds a verified set. Of those, `held` are already on the volume as a file or a part the
+    /// fetch resumes ([`crate::fetch::held_bytes`]), and the fetch does not write them again.
+    Present { download_bytes: u64, held: u64 },
     /// The listing lacks the row's set.
     NotInRepo,
     /// No listing could be read, and no verified set is cached.
@@ -444,8 +445,10 @@ pub enum Reason {
     NotInRepo,
     /// No listing could be read and no verified set is cached.
     OfflineUncached,
-    /// The download is larger than the cache's free room.
-    DiskShort,
+    /// The row holds the memory and the models volume cannot take its download, while another
+    /// row holds both and is picked in its place: the bytes the volume lacks
+    /// ([`recommend::disk_short`]).
+    DiskShort(u64),
     /// The seat's plan refused the row.
     Plan {
         code: String,
@@ -472,11 +475,22 @@ impl fmt::Display for Reason {
             Reason::Unverified => f.write_str("unverified"),
             Reason::NotInRepo => f.write_str("not-in-repo"),
             Reason::OfflineUncached => f.write_str("offline-uncached"),
-            Reason::DiskShort => f.write_str("disk-short"),
+            Reason::DiskShort(_) => f.write_str("disk-short"),
             Reason::Plan { code, .. } => write!(f, "plan:{code}"),
             Reason::NeedsDownload => f.write_str("needs-download"),
             Reason::Slower(tier) => f.write_str(tier.name()),
             Reason::RankedBelow => f.write_str("ranked-below"),
+        }
+    }
+}
+
+impl Reason {
+    /// The bytes the models volume lacks, for a row left out for the disk.
+    #[must_use]
+    pub fn disk_short(&self) -> Option<u64> {
+        match self {
+            Reason::DiskShort(bytes) => Some(*bytes),
+            _ => None,
         }
     }
 }
@@ -488,6 +502,9 @@ pub struct Picked {
     pub plan: Plan,
     /// Bytes still to fetch; 0 when the cache holds a verified set.
     pub download_bytes: u64,
+    /// The bytes the cache's volume lacks for `download_bytes` ([`recommend::disk_short`]): the
+    /// row is picked by its plan alone, and a start refuses it for this.
+    pub disk_short: Option<u64>,
 }
 
 /// A row a pick did not choose and the one word why.
@@ -509,26 +526,32 @@ pub struct Outcome {
     pub rejected: Vec<Rejected>,
 }
 
+/// The refusal of the row the room came nearest to holding among `whys`: the plan's refusals that
+/// say what they needed and had, the one least short. Its figures are what a no-fit refusal names,
+/// all three read from the one refusal. A seat with a pick of its own reads its rejections through
+/// this too.
+pub fn nearest_refusal<'a>(whys: impl IntoIterator<Item = &'a Reason>) -> Option<Lacking> {
+    whys.into_iter()
+        .filter_map(|why| match why {
+            Reason::Plan {
+                need_bytes: Some(need),
+                room_bytes: Some(room),
+                ctx_fits,
+                ..
+            } => Some(Lacking {
+                need: *need,
+                room: *room,
+                ctx_fits: *ctx_fits,
+            }),
+            _ => None,
+        })
+        .min_by_key(|lacking| lacking.need.saturating_sub(lacking.room))
+}
+
 impl Outcome {
-    /// The refusal of the row the room came nearest to holding: the seat's refusals that say what
-    /// they needed and had, the one least short. Its figures are what a no-fit refusal names.
+    /// The refusal of the row the room came nearest to holding ([`nearest_refusal`]).
     pub fn nearest_refusal(&self) -> Option<Lacking> {
-        self.rejected
-            .iter()
-            .filter_map(|rejected| match rejected.why {
-                Reason::Plan {
-                    need_bytes: Some(need),
-                    room_bytes: Some(room),
-                    ctx_fits,
-                    ..
-                } => Some(Lacking {
-                    need,
-                    room,
-                    ctx_fits,
-                }),
-                _ => None,
-            })
-            .min_by_key(|lacking| lacking.need.saturating_sub(lacking.room))
+        nearest_refusal(self.rejected.iter().map(|rejected| &rejected.why))
     }
 
     /// The least `need_bytes` among the seat's refusals, the figure a no-fit refusal names.
@@ -549,6 +572,13 @@ impl Outcome {
 /// the unverified rows. The rows are asked in rank order: `avail` says what the listing and the
 /// cache hold of a row, `probe` plans it. A row that cannot beat the best plan in hand is not
 /// asked ([`ceiling`]) and is [`Reason::RankedBelow`].
+///
+/// Memory and disk are two verdicts, and a start takes what can start
+/// ([`recommend::prefer_disk`]). Among the rows that hold, the pick is the best one the cache's
+/// volume can take; a better one it cannot take is [`Reason::DiskShort`] with the bytes it lacks.
+/// Where no row that holds fits the volume, the pick is the best by memory and its
+/// [`Picked::disk_short`] says the bytes the volume lacks: the start refuses it, with no row left
+/// out for the disk.
 pub fn pick(
     target: &CatalogRef,
     machine: &Machine,
@@ -565,32 +595,46 @@ pub fn pick(
     order.sort_by_key(|row| (rank(machine.class, row), Reverse(row.bytes.unwrap_or(0))));
 
     let mut rejected: Vec<Rejected> = Vec::new();
-    let mut held: Vec<(&'static Row, u64, Plan)> = Vec::new();
+    let mut held: Vec<(&'static Row, u64, Plan, Option<u64>)> = Vec::new();
+    // The fastest tier among the held rows the volume takes, and among all held rows.
+    let mut best_taken: Option<Tier> = None;
     let mut best: Option<Tier> = None;
     for row in order {
         if let Err(why) = policy(row, named) {
             rejected.push(Rejected { row, why });
             continue;
         }
-        if best.is_some_and(|best| ceiling(row, machine) >= best) {
+        if best_taken.is_some_and(|best| ceiling(row, machine) >= best) {
             rejected.push(Rejected {
                 row,
                 why: Reason::RankedBelow,
             });
             continue;
         }
-        let download_bytes = match screen(row, machine, avail) {
-            Ok(bytes) => bytes,
+        let (download_bytes, disk_short) = match screen(row, machine, avail) {
+            Ok(read) => read,
             Err(why) => {
                 rejected.push(Rejected { row, why });
                 continue;
             }
         };
+        // A row the volume cannot take is the pick only where no row that holds fits it, so it
+        // is asked while no better plan is in hand at all.
+        if disk_short.is_some() && best.is_some_and(|best| ceiling(row, machine) >= best) {
+            rejected.push(Rejected {
+                row,
+                why: Reason::RankedBelow,
+            });
+            continue;
+        }
         match probe(row) {
             Ok(plan) => {
                 let tier = plan.tier();
                 best = Some(best.map_or(tier, |best| best.min(tier)));
-                held.push((row, download_bytes, plan));
+                if disk_short.is_none() {
+                    best_taken = Some(best_taken.map_or(tier, |best| best.min(tier)));
+                }
+                held.push((row, download_bytes, plan, disk_short));
             }
             Err(refusal) if refusal.code == NEEDS_DOWNLOAD => rejected.push(Rejected {
                 row,
@@ -608,21 +652,34 @@ pub fn pick(
         }
     }
 
-    // `held` is in rank order: the first row at the fastest tier wins, the held rows above it are
-    // slower, and the ones below it rank below.
+    // `held` is in rank order. The rows are preferred by tier first, then by rank, and the first
+    // the volume takes wins; the rows before it in that order lack disk, and the rest that hold
+    // are slower than it or rank below it.
+    let mut preferred: Vec<usize> = (0..held.len()).collect();
+    preferred.sort_by_key(|&at| (held[at].2.tier(), at));
+    let disks: Vec<Option<u64>> = preferred.iter().map(|&at| held[at].3).collect();
+    let taken = recommend::prefer_disk(&disks);
+    let chosen = taken.map(|at| preferred[at]);
+    let lacking: &[usize] = taken.map_or(&[], |at| &preferred[..at]);
     let mut picked: Option<Picked> = None;
-    for (row, download_bytes, plan) in held {
+    for (at, (row, download_bytes, plan, disk_short)) in held.into_iter().enumerate() {
         let tier = plan.tier();
-        if picked.is_some() {
-            rejected.push(Rejected {
-                row,
-                why: Reason::RankedBelow,
-            });
-        } else if best == Some(tier) {
+        if Some(at) == chosen {
             picked = Some(Picked {
                 row,
                 plan,
                 download_bytes,
+                disk_short,
+            });
+        } else if lacking.contains(&at) {
+            rejected.push(Rejected {
+                row,
+                why: Reason::DiskShort(disk_short.unwrap_or_default()),
+            });
+        } else if chosen.is_some_and(|chosen| at > chosen) {
+            rejected.push(Rejected {
+                row,
+                why: Reason::RankedBelow,
             });
         } else {
             rejected.push(Rejected {
@@ -688,6 +745,7 @@ impl Sole {
                 row: self.row,
                 plan,
                 download_bytes: 0,
+                disk_short: None,
             }),
             machine_picked: None,
             rejected: self.rejected.clone(),
@@ -771,19 +829,24 @@ fn policy(row: &Row, named: bool) -> Result<(), Reason> {
     Ok(())
 }
 
-/// The bytes still to fetch of a row that may be probed, or the reason it may not.
+/// The bytes still to fetch of a row that may be probed and the bytes the cache's volume lacks
+/// for them ([`recommend::disk_short`]), or the reason it may not be probed. What the volume can
+/// take is no reason: the row is planned by memory, and [`pick`] weighs the disk after.
 fn screen(
     row: &'static Row,
     machine: &Machine,
     avail: &mut dyn FnMut(&'static Row) -> Avail,
-) -> Result<u64, Reason> {
+) -> Result<(u64, Option<u64>), Reason> {
     match avail(row) {
         Avail::NotInRepo => Err(Reason::NotInRepo),
         Avail::OfflineUncached => Err(Reason::OfflineUncached),
-        Avail::Present { download_bytes } if download_bytes > machine.cache_free_bytes => {
-            Err(Reason::DiskShort)
-        }
-        Avail::Present { download_bytes } => Ok(download_bytes),
+        Avail::Present {
+            download_bytes,
+            held,
+        } => Ok((
+            download_bytes,
+            recommend::disk_short(download_bytes, held, machine.cache_free_bytes),
+        )),
     }
 }
 
@@ -853,23 +916,28 @@ pub fn is_cached(file: &Entry, cached: &[Entry]) -> bool {
 }
 
 /// What the repo's listing `entries` and the cache's verified files `cached` say of `row`'s files:
-/// the bytes of [`row_files`] the cache does not hold ([`is_cached`]), or [`Avail::NotInRepo`]
-/// when the listing lacks the set.
+/// the bytes of [`row_files`] the cache holds no verified copy of ([`is_cached`]), and of those
+/// the bytes `held` says are on the volume already ([`crate::fetch::held_bytes`], capped at the
+/// file's size), or [`Avail::NotInRepo`] when the listing lacks the set.
 pub fn availability<'a>(
     row: impl Into<Files<'a>>,
     entries: &[Entry],
     cached: &[Entry],
     index: Option<&Path>,
+    held: &dyn Fn(&Entry) -> Result<u64, HfError>,
 ) -> Result<Avail, HfError> {
     let Some(files) = row_files(row, entries, index)? else {
         return Ok(Avail::NotInRepo);
     };
-    let download_bytes = files
-        .iter()
-        .filter(|file| !is_cached(file, cached))
-        .map(|file| file.size)
-        .sum();
-    Ok(Avail::Present { download_bytes })
+    let (mut download_bytes, mut held_bytes) = (0_u64, 0_u64);
+    for file in files.iter().filter(|file| !is_cached(file, cached)) {
+        download_bytes += file.size;
+        held_bytes += held(file)?.min(file.size);
+    }
+    Ok(Avail::Present {
+        download_bytes,
+        held: held_bytes,
+    })
 }
 
 /// [`availability`] when no listing could be read: the verified `cached` files are all there is,
@@ -880,16 +948,49 @@ pub fn availability_offline<'a>(
     cached: &[Entry],
     index: Option<&Path>,
 ) -> Avail {
-    match availability(row, cached, cached, index) {
+    // Every file of a set read from the cache alone is cached, so nothing is left to hold.
+    match availability(row, cached, cached, index, &|_| Ok(0)) {
         Ok(avail @ Avail::Present { .. }) => avail,
         Ok(Avail::NotInRepo | Avail::OfflineUncached) | Err(_) => Avail::OfflineUncached,
     }
 }
 
-/// The bytes free to this process on the filesystem that holds the cache `root` (read at its
-/// nearest existing ancestor on a first start): the room a download may take.
+/// The bytes free to this process on the filesystem that holds the cache `root`: the room a
+/// download may take. A `root` that is not there yet is read at its nearest existing ancestor,
+/// the volume the folder will be made on. A `root` that is a link to nothing, or any link on the
+/// way that points nowhere, is refused by name: its parent's figure would be another volume's.
+///
+/// # Errors
+/// [`HfError::Io`] naming the path whose metadata or free bytes could not be read, or the dangling
+/// link; [`HfError::Source`] on a platform that cannot read free bytes.
 pub fn cache_free_bytes(root: &Path) -> Result<u64, HfError> {
-    let at = root.ancestors().find(|a| a.exists()).unwrap_or(root);
+    let mut at = root;
+    loop {
+        match std::fs::symlink_metadata(at) {
+            Ok(link) if link.file_type().is_symlink() && !at.exists() => {
+                let target = std::fs::read_link(at)
+                    .map_or_else(|_| "?".to_owned(), |target| target.display().to_string());
+                return Err(HfError::Io {
+                    path: at.display().to_string(),
+                    err: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("a link to {target}, which is not there"),
+                    ),
+                });
+            }
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match at.parent() {
+                Some(parent) => at = parent,
+                None => break,
+            },
+            Err(e) => {
+                return Err(HfError::Io {
+                    path: at.display().to_string(),
+                    err: e,
+                });
+            }
+        }
+    }
     os::free_bytes(at).map_err(|e| match e {
         os::OsError::Io(err) => HfError::Io {
             path: at.display().to_string(),
@@ -1016,11 +1117,15 @@ fn plan_fields(
     fields
 }
 
-/// The chosen row as the keys of the JSON contract's `pick` object, `need` last.
+/// The chosen row as the keys of the JSON contract's `pick` object, its verdicts last. The pick
+/// holds in the room now, so its `short` is 0; its `need` is the plan's, where the plan states
+/// one, and a plan that spans the cards and the host has no one `room` to name
+/// ([`recommend::Judged::starts_now`]).
 pub fn pick_fields(picked: &Picked) -> serde_json::Map<String, serde_json::Value> {
-    recommend::with_need(
+    recommend::with_verdicts(
         plan_fields(picked.row, &picked.plan, picked.download_bytes),
-        picked.plan.need_bytes,
+        recommend::Judged::starts_now(picked.plan.need_bytes),
+        picked.disk_short,
     )
 }
 
@@ -1033,10 +1138,14 @@ pub fn pick_json(picked: &Picked) -> serde_json::Value {
 /// holds now), the machine's pick (`null` when nothing holds even the empty machine, or the pick
 /// asked only the room now) and every other candidate with its one reason word.
 pub fn model_json(model: &Model, outcome: &Outcome) -> serde_json::Value {
-    let rejected: Vec<(&str, String)> = outcome
+    let rejected: Vec<recommend::Rejection<'_>> = outcome
         .rejected
         .iter()
-        .map(|r| (r.row.variant, r.why.to_string()))
+        .map(|r| recommend::Rejection {
+            variant: r.row.variant,
+            why: r.why.to_string(),
+            disk_short: r.why.disk_short(),
+        })
         .collect();
     recommend::entry(
         model.name,
@@ -1159,7 +1268,13 @@ mod tests {
                 avail
                     .iter()
                     .find(|(variant, _)| *variant == row.variant)
-                    .map_or(Avail::Present { download_bytes: 0 }, |&(_, a)| a)
+                    .map_or(
+                        Avail::Present {
+                            download_bytes: 0,
+                            held: 0,
+                        },
+                        |&(_, a)| a,
+                    )
             },
             &mut |row| {
                 probed.push(row.variant);
@@ -1313,7 +1428,10 @@ mod tests {
             &machine,
             &mut |row| {
                 listed.push(row.variant);
-                Avail::Present { download_bytes: 0 }
+                Avail::Present {
+                    download_bytes: 0,
+                    held: 0,
+                }
             },
             &mut |_| plan(Tier::Cards),
         );
@@ -1389,7 +1507,10 @@ mod tests {
             let outcome = pick(
                 &target,
                 &machine,
-                &mut |_| Avail::Present { download_bytes: 0 },
+                &mut |_| Avail::Present {
+                    download_bytes: 0,
+                    held: 0,
+                },
                 &mut |row| {
                     asked.push(row.variant);
                     answers
@@ -1456,30 +1577,40 @@ mod tests {
     }
 
     /// Every candidate of a pick is the pick or carries one word: a row nobody asked for, a row
-    /// the repo or the disk cannot give, a row the plan refuses.
+    /// the repo cannot give, a row the plan refuses. A row the disk cannot take is no rejection:
+    /// it is planned and picked by memory, and says the bytes the volume lacks (PIN(2026-12-08):
+    /// it was `disk-short`, a row never planned; `bloomery.recommend/2` keeps memory and disk as
+    /// two verdicts). Mutant: `screen` refuses a download past the cache's room again.
     #[test]
     fn every_row_is_picked_or_rejected_by_one_word() {
         let class = CardClass::Ampere;
         let held = [("UD-Q4_K_XL", plan(Tier::Host))];
 
-        // The download is larger than the cache's room: the row is not probed at all.
+        // The download is larger than the cache's room: the row is planned all the same, picked,
+        // and short by the bytes the volume lacks.
         let short = [(
             "UD-Q4_K_XL",
             Avail::Present {
                 download_bytes: 199_707_321_472,
+                held: 0,
             },
         )];
         let (o, probed) = run("glm-5.3-flash", class, 100_000_000_000, &short, &held);
-        assert!(probed.is_empty());
-        assert_eq!(picked(&o), None);
+        assert_eq!(probed, ["UD-Q4_K_XL"]);
+        assert_eq!(picked(&o), Some("UD-Q4_K_XL"));
+        assert_eq!(rejected(&o), ["Q8_0: explicit-only"]);
         assert_eq!(
-            rejected(&o),
-            ["UD-Q4_K_XL: disk-short", "Q8_0: explicit-only"]
+            o.picked.as_ref().map(|p| p.disk_short),
+            Some(Some(99_707_321_472))
         );
-        // The same row already cached needs no room.
+        // The same row already cached needs no room, and lacks none.
         let (o, _) = run("glm-5.3-flash", class, 0, &[], &held);
         assert_eq!(picked(&o), Some("UD-Q4_K_XL"));
         assert_eq!(o.picked.as_ref().map(|p| p.download_bytes), Some(0));
+        assert_eq!(o.picked.as_ref().map(|p| p.disk_short), Some(None));
+        // A volume with exactly the bytes lacks none.
+        let (o, _) = run("glm-5.3-flash", class, 199_707_321_472, &short, &held);
+        assert_eq!(o.picked.as_ref().map(|p| p.disk_short), Some(None));
 
         // The listing lacks a set, or there is no listing and nothing cached.
         let listing = [
@@ -1813,31 +1944,39 @@ mod tests {
             entry("README.md", 5, "cc"),
         ];
         assert_eq!(
-            availability(row, &listed, &[], None).expect("listed"),
+            availability(row, &listed, &[], None, &|_| Ok(0)).expect("listed"),
             Avail::Present {
-                download_bytes: 100
+                download_bytes: 100,
+                held: 0
             }
         );
         let cached = [entry("Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf", 100, "aa")];
         assert_eq!(
-            availability(row, &listed, &cached, None).expect("cached"),
-            Avail::Present { download_bytes: 0 }
+            availability(row, &listed, &cached, None, &|_| Ok(0)).expect("cached"),
+            Avail::Present {
+                download_bytes: 0,
+                held: 0
+            }
         );
         let moved = [entry("Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf", 100, "zz")];
         assert_eq!(
-            availability(row, &listed, &moved, None).expect("a moved file"),
+            availability(row, &listed, &moved, None, &|_| Ok(0)).expect("a moved file"),
             Avail::Present {
-                download_bytes: 100
+                download_bytes: 100,
+                held: 0
             },
             "a cached file whose digest is not the listing's is fetched again"
         );
         assert_eq!(
-            availability(row, &listed[1..], &[], None).expect("no such set"),
+            availability(row, &listed[1..], &[], None, &|_| Ok(0)).expect("no such set"),
             Avail::NotInRepo
         );
         assert_eq!(
             availability_offline(row, &cached, None),
-            Avail::Present { download_bytes: 0 }
+            Avail::Present {
+                download_bytes: 0,
+                held: 0
+            }
         );
         assert_eq!(availability_offline(row, &[], None), Avail::OfflineUncached);
 
@@ -1850,15 +1989,74 @@ mod tests {
             entry("sub/other.json", 4, "o"),
         ];
         assert_eq!(
-            availability(folder, &checkpoint, &checkpoint[..2], None).expect("folder"),
+            availability(folder, &checkpoint, &checkpoint[..2], None, &|_| Ok(0)).expect("folder"),
             Avail::Present {
-                download_bytes: 2003
+                download_bytes: 2003,
+                held: 0
             }
         );
         assert_eq!(
-            availability(folder, &listed, &[], None).expect("a repo with no index"),
+            availability(folder, &listed, &[], None, &|_| Ok(0)).expect("a repo with no index"),
             Avail::NotInRepo
         );
+    }
+
+    /// What the volume holds of a file still to fetch is counted beside the download, capped at
+    /// the file's size, and a file the cache holds verified is neither. An unreadable file is the
+    /// error. Mutant: the held bytes read from the verified files, or not capped.
+    #[test]
+    fn availability_counts_what_the_volume_holds_of_the_files_to_fetch() {
+        let row = row_of("qwen3", "Q4_K_M");
+        let listed = [
+            entry("Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf", 100, "aa"),
+            entry("README.md", 5, "cc"),
+        ];
+        let part = |file: &Entry| Ok(if file.size == 100 { 38 } else { 0 });
+        assert_eq!(
+            availability(row, &listed, &[], None, &part).expect("a part"),
+            Avail::Present {
+                download_bytes: 100,
+                held: 38
+            }
+        );
+        assert_eq!(
+            availability(row, &listed, &[], None, &|_| Ok(u64::MAX)).expect("more than the file"),
+            Avail::Present {
+                download_bytes: 100,
+                held: 100
+            }
+        );
+        let cached = [entry("Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf", 100, "aa")];
+        assert_eq!(
+            availability(row, &listed, &cached, None, &|_| Ok(7)).expect("cached"),
+            Avail::Present {
+                download_bytes: 0,
+                held: 0
+            }
+        );
+        let broken = |_: &Entry| Err(HfError::Source("a volume that cannot be read".to_owned()));
+        availability(row, &listed, &[], None, &broken).expect_err("an unreadable file is named");
+    }
+
+    /// The free bytes are the folder's volume, a folder not made yet is its nearest ancestor's,
+    /// and a link to nothing is refused by name: its parent's figure would be another volume's.
+    /// Mutant: the dangling link measured at its parent.
+    #[cfg(unix)]
+    #[test]
+    fn the_cache_volume_is_read_where_the_folder_is_or_will_be() {
+        let dir = crate::fetch::tests::scratch("catalog-volume");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let here = cache_free_bytes(&dir).expect("a folder that is there");
+        let later = cache_free_bytes(&dir.join("not/made/yet")).expect("its nearest ancestor");
+        assert!(here > 0 && later > 0, "{here} {later}");
+        let link = dir.join("models");
+        std::os::unix::fs::symlink(dir.join("gone"), &link).expect("link");
+        let error = cache_free_bytes(&link).expect_err("a link to nothing");
+        let said = error.to_string();
+        assert!(said.contains("models") && said.contains("gone"), "{said}");
+        cache_free_bytes(&link.join("below")).expect_err("a folder below a link to nothing");
+        std::fs::create_dir_all(dir.join("gone")).expect("target");
+        cache_free_bytes(&link).expect("the link's target is there now");
     }
 
     #[test]
@@ -1882,28 +2080,38 @@ mod tests {
         ];
         let cached = &listed[..5];
         assert_eq!(
-            availability(row, &listed, cached, Some(&index)).unwrap(),
-            Avail::Present { download_bytes: 0 }
+            availability(row, &listed, cached, Some(&index), &|_| Ok(0)).unwrap(),
+            Avail::Present {
+                download_bytes: 0,
+                held: 0
+            }
         );
         assert_eq!(
             row_files(row, &listed, Some(&index)).unwrap().unwrap(),
             cached
         );
         assert_eq!(
-            availability(row, &listed, cached, None).unwrap(),
+            availability(row, &listed, cached, None, &|_| Ok(0)).unwrap(),
             Avail::Present {
-                download_bytes: 1700
+                download_bytes: 1700,
+                held: 0
             }
         );
         assert_eq!(
-            availability(row, &listed, &cached[..4], Some(&index)).unwrap(),
-            Avail::Present { download_bytes: 10 }
+            availability(row, &listed, &cached[..4], Some(&index), &|_| Ok(0)).unwrap(),
+            Avail::Present {
+                download_bytes: 10,
+                held: 0
+            }
         );
         assert_eq!(
             availability_offline(row, cached, Some(&index)),
-            Avail::Present { download_bytes: 0 }
+            Avail::Present {
+                download_bytes: 0,
+                held: 0
+            }
         );
-        let err = availability(row, &listed[..2], cached, Some(&index)).unwrap_err();
+        let err = availability(row, &listed[..2], cached, Some(&index), &|_| Ok(0)).unwrap_err();
         assert!(matches!(err, HfError::NoFile { .. }), "{err}");
         assert_eq!(
             availability_offline(row, &cached[..2], Some(&index)),
@@ -1911,7 +2119,7 @@ mod tests {
         );
         std::fs::write(&index, "not JSON").unwrap();
         assert!(matches!(
-            availability(row, &listed, cached, Some(&index)),
+            availability(row, &listed, cached, Some(&index), &|_| Ok(0)),
             Err(HfError::Listing { .. })
         ));
     }
@@ -2005,6 +2213,7 @@ mod tests {
                 row: q4,
                 plan: plan(Tier::Cards).expect("held"),
                 download_bytes: 0,
+                disk_short: None,
             }),
             machine_picked: None,
             rejected: vec![Rejected {
@@ -2034,6 +2243,7 @@ mod tests {
                     ..plan(Tier::Cards).expect("held")
                 },
                 download_bytes: 0,
+                disk_short: None,
             }),
             machine_picked: None,
             rejected: Vec::new(),

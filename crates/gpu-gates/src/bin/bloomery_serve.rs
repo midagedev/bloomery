@@ -234,7 +234,10 @@ mod drive {
              --embd-no-mmproj] [--embd-image-min-tokens N] [--embd-image-max-tokens N] \
              <the chosen seat's own flags, as that seat takes them> \
              [llama-server's placement flags: -dev, -sm, -mg, -ts, -ngl, \
-             --cpu-moe, -fit, -fitt, -devd] | --list-devices | --support [--json] | --version",
+             --cpu-moe, -fit, -fitt, -devd] | --list-devices | --support [--json] | --version\n  \
+             --dry-run [--json]  the pick of --model NAME and what a start would run, downloads \
+             nothing; it exits as the start would: 82 (disk-short) for a pick the models volume \
+             cannot take, printed with no `start`, and the refusal's code when nothing fits",
             words.join("|"),
             serve::decide::WORD
         )
@@ -1098,6 +1101,11 @@ models (the --model word is optional with a model file: the file's architecture 
         /// stages on) in this build, the host's room and the cache's free bytes. An empty census
         /// is a zero-card machine, not an error: no row of the catalog plans on it (every pick
         /// says why), and a `-m` start seats its file on the host seat.
+        ///
+        /// A failure to read the models volume keeps its own class when it ends a start
+        /// ([`start::exit_serve`] reads the hub's error: `refused` for a volume or a link that
+        /// cannot be read, `usage` for no cache directory); the unnamed class the callers give is
+        /// for a read of the census or the host's memory that fails.
         fn read() -> Result<Machine, GateError> {
             let census = gpu_census::census()?;
             let class = match census.iter().max_by_key(|d| d.total_bytes) {
@@ -1135,6 +1143,11 @@ models (the --model word is optional with a model file: the file's architecture 
             }
         }
 
+        /// The `disk` object of the JSON contract: the models volume and its free bytes.
+        fn disk(&self) -> Value {
+            catalog::recommend::disk(&self.cache_root, self.cache_free)
+        }
+
         /// The `machine` object of the JSON contract.
         fn json(&self) -> Value {
             let cards: Vec<Value> = self
@@ -1164,20 +1177,6 @@ models (the --model word is optional with a model file: the file's architecture 
         }
     }
 
-    /// The JSON contract's one document: the `machine` object, each model's entry in the
-    /// catalog's order, and `start` (the argument list a dry run's start would run) when there is one.
-    fn recommend_document(machine: Value, entries: &[Value], start: Option<Vec<String>>) -> Value {
-        let mut doc = json!({
-            "schema": catalog::recommend::SCHEMA,
-            "machine": machine,
-            "models": entries,
-        });
-        if let Some(argv) = start {
-            doc["start"] = json!(argv);
-        }
-        doc
-    }
-
     /// The models of `entries` on stdout: the JSON contract's one document, or lines for a person.
     fn print_models(json: bool, machine: &Machine, entries: &[Value], start: Option<Vec<String>>) {
         if !json {
@@ -1186,7 +1185,10 @@ models (the --model word is optional with a model file: the file's architecture 
             }
             return;
         }
-        println!("{}", recommend_document(machine.json(), entries, start));
+        println!(
+            "{}",
+            catalog::recommend::document(machine.json(), machine.disk(), entries, start)
+        );
     }
 
     /// The rows of a `--recommend` as they are decided: with `--events` each is a `model` line at
@@ -1209,11 +1211,12 @@ models (the --model word is optional with a model file: the file's architecture 
             }
         }
 
-        /// The first line of the stream.
-        fn machine(&mut self, machine: &Value) {
+        /// The first line of the stream: the machine and the models volume, as the document's.
+        fn machine(&mut self, machine: &Value, disk: &Value) {
             if self.events {
                 (self.emit)(&Event::Machine {
                     machine,
+                    disk,
                     models: self.models,
                 });
             }
@@ -1421,7 +1424,7 @@ models (the --model word is optional with a model file: the file's architecture 
             model_file::pick::choose_each(
                 &asks,
                 &pool,
-                || rows.borrow_mut().machine(&machine.json()),
+                || rows.borrow_mut().machine(&machine.json(), &machine.disk()),
                 &mut |i, answer| {
                     if failed.is_some() {
                         return;
@@ -1513,16 +1516,19 @@ models (the --model word is optional with a model file: the file's architecture 
         let outcome =
             choose(target, &machine, agent, flags).map_err(|e| refuse(Code::Refused, e))?;
         if agent.dry_run {
-            let start = outcome.picked.as_ref().map(|picked| {
-                let mut argv = vec![
-                    "--model".to_owned(),
-                    format!("{}:{}", target.model.name, picked.row.variant),
-                ];
-                if let Some(revision) = &agent.revision {
-                    argv.extend(["--revision".to_owned(), revision.clone()]);
-                }
-                argv.extend(flags.iter().cloned());
-                argv
+            // A pick the volume cannot take is shown and has no start: a start would refuse it.
+            let start = outcome.picked.as_ref().and_then(|picked| {
+                catalog::recommend::dry_run_start(picked.disk_short, || {
+                    let mut argv = vec![
+                        "--model".to_owned(),
+                        format!("{}:{}", target.model.name, picked.row.variant),
+                    ];
+                    if let Some(revision) = &agent.revision {
+                        argv.extend(["--revision".to_owned(), revision.clone()]);
+                    }
+                    argv.extend(flags.iter().cloned());
+                    argv
+                })
             });
             let entry = catalog::model_json(target.model, &outcome);
             print_models(agent.json, &machine, std::slice::from_ref(&entry), start);
@@ -1530,6 +1536,9 @@ models (the --model word is optional with a model file: the file's architecture 
         let Some(picked) = &outcome.picked else {
             return Err(no_pick(target, &outcome, &machine));
         };
+        if let Some(refusal) = disk_refusal(target, picked, &machine) {
+            return Err(refuse(Code::DiskShort, refusal.into()));
+        }
         if agent.dry_run {
             return Ok(None);
         }
@@ -1599,6 +1608,25 @@ models (the --model word is optional with a model file: the file's architecture 
         Some(row)
     }
 
+    /// The refusal of a start whose pick the cache's volume cannot take: the pick is made by
+    /// memory, and the disk is the start's to refuse ([`catalog::recommend::disk_refusal`]), in the
+    /// class `disk-short`, a dry run's end as well. No flag moves the models directory, so it
+    /// offers no argument list.
+    fn disk_refusal(
+        target: &CatalogRef,
+        picked: &catalog::Picked,
+        machine: &Machine,
+    ) -> Option<Refusal> {
+        catalog::recommend::disk_refusal(
+            &target.to_string(),
+            picked.row.variant,
+            picked.disk_short,
+            machine.cache_free,
+            &machine.cache_root,
+        )
+        .map(|said| Refusal::new(Code::DiskShort, said))
+    }
+
     /// The end of a start whose pick found no row: the class its rejections share
     /// ([`model_file::pick::why_none`]), every rejection with its reason, and, for a variant the
     /// start named that does not fit, the next smaller one.
@@ -1610,10 +1638,6 @@ models (the --model word is optional with a model file: the file's architecture 
             Why::Offline => (
                 Code::Network,
                 "no listing could be read and no row of the model is cached",
-            ),
-            Why::DiskShort => (
-                Code::DiskShort,
-                "the cache's drive cannot take the least row of the model",
             ),
             Why::NoFit => (
                 Code::NoFit,
@@ -2070,7 +2094,10 @@ models (the --model word is optional with a model file: the file's architecture 
                     &machine,
                     &mut |_| {
                         if at.is_multiple_of(2) {
-                            catalog::Avail::Present { download_bytes: 7 }
+                            catalog::Avail::Present {
+                                download_bytes: 7,
+                                held: 0,
+                            }
                         } else {
                             catalog::Avail::NotInRepo
                         }
@@ -2098,15 +2125,22 @@ models (the --model word is optional with a model file: the file's architecture 
             // The entry is the contract's `/2` one: the pick's need, and a machine pick key that is
             // null where no machine was asked.
             assert_eq!(entries[0]["pick"]["need"], 1 << 30);
+            assert_eq!(entries[0]["pick"]["short"], 0);
+            // PIN(2026-12-08): was `1 << 30` (the pick's `room` made equal to its `need`). A CUDA
+            // pick's plan spans the cards and the host, so no one reading is its room: `room` is
+            // `null`, never `need` (the lead's decision, docs/agents.md section 1).
+            assert!(entries[0]["pick"]["room"].is_null());
+            assert!(entries[0]["pick"]["disk_short"].is_null());
             assert!(entries[0].get("machine_pick").is_some_and(Value::is_null));
             let machine_json = json!({"class": "ampere", "cards": []});
+            let disk_json = catalog::recommend::disk(std::path::Path::new("/models"), 1 << 50);
             let decided_order = [2usize, 0, 1];
             let run = |events: bool| {
                 let mut lines: Vec<String> = Vec::new();
                 let mut emit = |e: &Event<'_>| lines.push(event::render(e));
                 let kept = {
                     let mut rows = Rows::new(events, 3, &mut emit);
-                    rows.machine(&machine_json);
+                    rows.machine(&machine_json, &disk_json);
                     for i in decided_order {
                         rows.decided(i, entries[i].clone());
                     }
@@ -2116,7 +2150,12 @@ models (the --model word is optional with a model file: the file's architecture 
                 (lines, kept)
             };
             let (lines, _) = run(true);
-            let doc = recommend_document(machine_json.clone(), &entries, None);
+            let doc = catalog::recommend::document(
+                machine_json.clone(),
+                disk_json.clone(),
+                &entries,
+                None,
+            );
             assert_eq!(doc["schema"], "bloomery.recommend/2");
             let parsed: Vec<Value> = lines
                 .iter()
@@ -2125,6 +2164,10 @@ models (the --model word is optional with a model file: the file's architecture 
             assert_eq!(parsed.len(), 5, "{lines:?}");
             assert_eq!(parsed[0]["event"], "machine");
             assert_eq!(parsed[0]["machine"], doc["machine"]);
+            assert_eq!(
+                parsed[0]["disk"], doc["disk"],
+                "the stream says the volume too"
+            );
             assert_eq!(parsed[0]["models"], 3);
             for (line, i) in parsed[1..4].iter().zip(decided_order) {
                 assert_eq!(line["event"], "model");
@@ -2141,6 +2184,56 @@ models (the --model word is optional with a model file: the file's architecture 
                 doc["models"],
                 "the document's rows are the catalog's order"
             );
+        }
+
+        /// A pick the models volume cannot take ends a start and a dry run as `disk-short` (82),
+        /// in the words both seats share ([`catalog::recommend::disk_refusal`]), with no `start`
+        /// in the dry run's document, and a pick it can take ends in neither. Mutant: the refusal
+        /// built for a pick that lacks no disk, or in another class.
+        #[test]
+        fn a_pick_the_volume_cannot_take_ends_as_disk_short() {
+            let target = CatalogRef::parse("qwen3").expect("a model");
+            let row = target.model.rows.first().expect("a row");
+            let machine = Machine {
+                census: Vec::new(),
+                class: model::placement::devices::CardClass::Ampere,
+                host_room: 1 << 40,
+                host_capacity: 1 << 40,
+                cache_root: std::path::PathBuf::from("/models"),
+                cache_free: 100,
+            };
+            let picked = |disk_short| catalog::Picked {
+                row,
+                plan: catalog::Plan {
+                    place: "a".to_owned(),
+                    ctx: 4096,
+                    slots: 1,
+                    host_bytes: 0,
+                    paged_bytes: 0,
+                    tiers: None,
+                    fit: catalog::Fit::Planned,
+                    need_bytes: Some(1 << 30),
+                },
+                download_bytes: 130,
+                disk_short,
+            };
+            assert!(disk_refusal(&target, &picked(None), &machine).is_none());
+            let refusal = disk_refusal(&target, &picked(Some(30)), &machine).expect("a refusal");
+            assert_eq!(refusal.code, Code::DiskShort);
+            assert!(
+                refusal.next.is_empty(),
+                "no flag moves the models directory"
+            );
+            let said = refusal.to_string();
+            assert!(
+                said.contains("/models")
+                    && said.contains("130 bytes left to write")
+                    && said.contains("30 bytes short"),
+                "{said}"
+            );
+            let argv = || vec!["--model".to_owned()];
+            assert_eq!(catalog::recommend::dry_run_start(Some(30), argv), None);
+            assert_eq!(catalog::recommend::dry_run_start(None, argv), Some(argv()));
         }
 
         /// A `--model` value is a catalog model by name, alias or seat word (with its variant),

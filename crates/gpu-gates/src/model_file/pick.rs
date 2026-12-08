@@ -197,7 +197,11 @@ impl Repo {
     fn avail(&self, row: &Row, root: &Path) -> Result<Avail, HfError> {
         let index = self.index(row, root)?;
         match &self.listed {
-            Some(entries) => catalog::availability(row, entries, &self.cached, index.as_deref()),
+            Some(entries) => {
+                catalog::availability(row, entries, &self.cached, index.as_deref(), &|file| {
+                    hf::fetch::held_bytes(root, row.repo, file)
+                })
+            }
             None => Ok(catalog::availability_offline(
                 row,
                 &self.cached,
@@ -501,8 +505,6 @@ pub enum Why {
     NotInRepo,
     /// No listing could be read and the cache holds none of the rows.
     Offline,
-    /// The rows are there and the cache's drive cannot take the least of them.
-    DiskShort,
     /// The seat's plan refuses the rows that are there, or they are held only slower than
     /// nothing: the model does not fit as asked.
     NoFit,
@@ -538,8 +540,6 @@ pub fn why_none(outcome: &Outcome) -> Why {
         Why::NotInRepo
     } else if all(|why| matches!(why, Reason::OfflineUncached)) {
         Why::Offline
-    } else if all(|why| matches!(why, Reason::DiskShort)) {
-        Why::DiskShort
     } else if let Some(code) = shared_class(&considered) {
         Why::PlanRefused(code)
     } else {
@@ -686,7 +686,14 @@ fn cached_in(
         }
     };
     let held = Repo { listed, cached }.avail(row, &env.root)?;
-    Ok((held == Avail::Present { download_bytes: 0 }).then_some(sole))
+    Ok(matches!(
+        held,
+        Avail::Present {
+            download_bytes: 0,
+            ..
+        }
+    )
+    .then_some(sole))
 }
 
 /// The pick of `ask`: the row that holds, and every other row with its reason
@@ -851,7 +858,7 @@ mod tests {
     }
 
     /// A pick with no row ends in the class its rejections share: every row missing from the
-    /// repo, every row uncached offline, every row too big for the drive, else a fit refusal.
+    /// repo, every row uncached offline, else a fit refusal.
     #[test]
     fn a_pick_with_no_row_ends_in_the_class_its_rejections_share() {
         use catalog::{Reason, Rejected};
@@ -884,11 +891,7 @@ mod tests {
             Why::Offline
         );
         assert_eq!(
-            why_none(&rejected(vec![Reason::DiskShort, Reason::DiskShort])),
-            Why::DiskShort
-        );
-        assert_eq!(
-            why_none(&rejected(vec![Reason::DiskShort, plan("no-fit")])),
+            why_none(&rejected(vec![Reason::NotInRepo, plan("no-fit")])),
             Why::NoFit,
             "a mixed set of reasons is a fit refusal"
         );
@@ -981,7 +984,10 @@ mod tests {
         );
         assert_eq!(
             reader.avail(row).expect("avail"),
-            Avail::Present { download_bytes: 0 }
+            Avail::Present {
+                download_bytes: 0,
+                held: 0
+            }
         );
         assert_eq!(reader.header(row).expect("header"), at);
         let q8 = catalog::find("qwen3")

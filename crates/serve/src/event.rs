@@ -173,6 +173,8 @@ pub enum Event<'a> {
     Machine {
         /// The `machine` object of `--recommend --json`.
         machine: &'a Value,
+        /// The `disk` object of `--recommend --json`: the models volume and its free bytes.
+        disk: &'a Value,
         /// The `model` lines that follow: one for every catalog row asked.
         models: usize,
     },
@@ -242,9 +244,14 @@ pub fn render(event: &Event<'_>) -> String {
             put("slots", json!(slots));
             put("place", json!(place));
         }
-        Event::Machine { machine, models } => {
+        Event::Machine {
+            machine,
+            disk,
+            models,
+        } => {
             put("event", json!("machine"));
             put("machine", (*machine).clone());
+            put("disk", (*disk).clone());
             put("models", json!(models));
         }
         Event::Model(entry) => {
@@ -501,18 +508,20 @@ mod tests {
         }
     }
 
-    /// The lines of a `--recommend --events`: the machine and the count of rows to come, each
-    /// entry as it stands in `models[]`, and the end.
+    /// The lines of a `--recommend --events`: the machine, the models volume and the count of rows
+    /// to come, each entry as it stands in `models[]`, and the end. Mutant: the `disk` key left out.
     #[test]
     fn the_recommend_lines_carry_the_json_documents_objects() {
         let machine = json!({"class": "ada", "cards": []});
+        let disk = json!({"free": 7, "volume": "/models"});
         let line = render(&Event::Machine {
             machine: &machine,
+            disk: &disk,
             models: 17,
         });
         assert_eq!(
             line,
-            r#"{"schema":"bloomery.event/1","event":"machine","machine":{"class":"ada","cards":[]},"models":17}"#
+            r#"{"schema":"bloomery.event/1","event":"machine","machine":{"class":"ada","cards":[]},"disk":{"free":7,"volume":"/models"},"models":17}"#
         );
         let entry = json!({"name": "qwen3", "pick": null, "rejected": []});
         let line = render(&Event::Model(&entry));

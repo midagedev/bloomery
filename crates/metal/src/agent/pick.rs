@@ -27,11 +27,12 @@ use std::path::PathBuf;
 
 use bloomery_placement::placement::devices::DeviceInfo;
 use hf::catalog::recommend::{self, Judged, NO_FIT, OnMachine};
-use hf::catalog::{Avail, CatalogError, Files, Fit, Kind, Reason, Status};
+use hf::catalog::{Avail, CatalogError, Files, Fit, Kind, Lacking, Reason, Status};
 use serde_json::{Map, Value, json};
 use serve::exit::Code;
 
-use super::fit::Unfit;
+use super::fit::{Unfit, Wants};
+use super::refuse::Refusal;
 
 /// The placement word every Mac pick and `ready` event carries: the model's bytes sit in the
 /// device's working set, which is the host's memory.
@@ -182,29 +183,43 @@ pub struct Machine {
     pub cache_free: u64,
 }
 
+/// The refusal of a start on a machine whose census lists no device.
+pub const NO_DEVICE: &str = "this machine has no Metal device";
+
 impl Machine {
     /// The bytes a load may take: the largest free figure among the devices. A device's free
     /// bytes are the working set less this process's allocation and the host's available memory,
     /// the smaller: the figure the open's room rule holds a load to.
-    #[must_use]
-    pub fn free_bytes(&self) -> u64 {
-        self.cards.iter().map(|d| d.free_bytes).max().unwrap_or(0)
+    fn free_bytes(&self) -> Option<u64> {
+        self.cards.iter().map(|d| d.free_bytes).max()
     }
 
     /// The bytes a load may take with nothing else holding the room: the largest working-set
     /// ceiling among the devices, the `total` the machine object prints.
-    #[must_use]
-    pub fn total_bytes(&self) -> u64 {
-        self.cards.iter().map(|d| d.total_bytes).max().unwrap_or(0)
+    fn total_bytes(&self) -> Option<u64> {
+        self.cards.iter().map(|d| d.total_bytes).max()
     }
 
-    /// The two rooms a pick judges by: the room now and the machine's own.
-    #[must_use]
-    pub fn rooms(&self) -> Rooms {
-        Rooms {
-            now: self.free_bytes(),
-            machine: self.total_bytes(),
+    /// The two rooms a plan is judged by under `wants`: the room now and the machine's own, each
+    /// less the bytes the image tower asks beside the session ([`Wants::room_in`]). The one
+    /// reading every figure of a pick, a refusal and the start's fit check takes its room from.
+    ///
+    /// # Errors
+    /// `no-device` for a machine with no Metal device: no room is no room of 0 bytes.
+    pub fn rooms(&self, wants: &Wants) -> Result<Rooms, Refusal> {
+        match (self.free_bytes(), self.total_bytes()) {
+            (Some(free), Some(total)) => Ok(Rooms {
+                now: wants.room_in(free),
+                machine: wants.room_in(total),
+            }),
+            _ => Err(Refusal::new(Code::NoDevice, NO_DEVICE)),
         }
+    }
+
+    /// The `disk` object of the JSON contract: the models volume and its free bytes.
+    #[must_use]
+    pub fn disk(&self) -> Value {
+        recommend::disk(&self.cache_root, self.cache_free)
     }
 
     /// The `machine` object of the JSON contract.
@@ -336,12 +351,11 @@ impl PlanRefusal {
     }
 }
 
-/// What the refusals of a pick say beyond their code word: the cache rows they offer instead of
-/// the count asked (what a `--ctx` cure reads from them) and each row's own cause.
+/// What the refusals of a pick say beyond their code word: the cache rows a `usage` refusal says
+/// the file was trained to and each row's own cause. The rows a lack of room offers are the
+/// rejection's own ([`Outcome::nearest_refusal`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Offers {
-    /// The most rows any `no-fit` refusal says would fit.
-    pub fits: Option<usize>,
     /// The fewest rows any `usage` refusal says the file was trained to: the count every row takes.
     pub limit: Option<usize>,
     /// The cause each refused row gave, by variant, as its fit check words it.
@@ -366,10 +380,8 @@ impl Offers {
         let Some(rows) = refusal.ctx_offer else {
             return;
         };
-        match refusal.code.as_str() {
-            "no-fit" => self.fits = Some(self.fits.map_or(rows, |had| had.max(rows))),
-            "usage" => self.limit = Some(self.limit.map_or(rows, |had| had.min(rows))),
-            _ => {}
+        if refusal.code == "usage" {
+            self.limit = Some(self.limit.map_or(rows, |had| had.min(rows)));
         }
     }
 }
@@ -381,6 +393,12 @@ pub struct Picked {
     pub plan: Plan,
     /// Bytes still to fetch; 0 when the cache holds a verified set.
     pub download_bytes: u64,
+    /// The plan's need against the room now, which holds it: `short` is 0.
+    pub judged: Judged,
+    /// The bytes the cache's volume lacks for what is left to write ([`recommend::disk_short`]):
+    /// where no row that holds fits the volume the pick is the best by memory, and a start
+    /// refuses it for this.
+    pub disk_short: Option<u64>,
 }
 
 /// The row that holds the machine with nothing else holding the room: its plan there and what it
@@ -392,8 +410,11 @@ pub struct MachinePicked {
     pub plan: Plan,
     /// Bytes still to fetch; 0 when the cache holds a verified set.
     pub download_bytes: u64,
-    /// The plan's need against the room now: `short` is 0 when the row holds now.
+    /// The plan's need against the room now: `short` is 0 when the row holds now, and for a row
+    /// that does not, the refusal's own shortage and the room it had.
     pub judged: Judged,
+    /// The bytes the cache's volume lacks for `download_bytes`.
+    pub disk_short: Option<u64>,
 }
 
 /// A row a pick did not choose and the one word why.
@@ -425,6 +446,14 @@ impl Outcome {
             })
             .min()
     }
+
+    /// The refusal of the row the room came nearest to holding: what its plan took, what it had
+    /// and the largest context that holds, all three of the one refusal
+    /// ([`hf::catalog::nearest_refusal`]), as the start's refusal states them.
+    #[must_use]
+    pub fn nearest_refusal(&self) -> Option<Lacking> {
+        hf::catalog::nearest_refusal(self.rejected.iter().map(|rejected| &rejected.why))
+    }
 }
 
 /// What a pick asks of the machine, one row at a time.
@@ -436,19 +465,39 @@ pub trait Asked {
     fn probe(&mut self, row: &'static Row, room: Room) -> Result<Plan, PlanRefusal>;
 }
 
+/// A row that holds the machine, in the order the pick asks: what a pick or a machine pick says
+/// of it.
+struct Holder {
+    row: &'static Row,
+    plan: Plan,
+    download_bytes: u64,
+    judged: Judged,
+    disk_short: Option<u64>,
+    /// The row holds the room now, and so can be the pick.
+    now: bool,
+}
+
 /// The row of `target`'s model that holds now, the best row that holds the machine, and every
 /// other candidate with a reason. The candidates are the named variant alone, or every row of the
 /// model; a start that names no variant leaves out the unverified rows. The rows are asked in rank
-/// order, in the room now. The first row that holds is picked, and the rows below it are not asked.
-/// A row refused for lack of room is asked again at the machine's: the first row that holds there
-/// is the machine's pick when none above it did, and the row's word says which refusal it was
-/// ([`recommend::plan_word`]). A row that holds now is the machine's pick when no row above it
-/// holds the machine.
+/// order, in the room now. A row refused for lack of room is asked again at the machine's: the
+/// first row that holds there is the machine's pick when none above it did, and the row's word
+/// says which refusal it was ([`recommend::plan_word`]); a row that holds now holds the machine
+/// too. The machine's pick is never a smaller model than the pick.
+///
+/// Memory and disk are two verdicts, and a start takes what can start
+/// ([`recommend::prefer_disk`]): among the rows that hold now, the first one the cache's volume
+/// can take is picked, and the better ones it cannot take are [`Reason::DiskShort`] with the bytes
+/// the volume lacks; the rows below the pick are not asked. Where no row that holds fits the
+/// volume the pick is the first by memory with its `disk_short`, no row is left out for the disk,
+/// and a start refuses the pick. The machine's pick follows the same rule among the rows ranked at
+/// or above the pick.
 pub fn pick(target: &Target, cache_free: u64, rooms: Rooms, ask: &mut dyn Asked) -> Outcome {
     let named = target.variant.is_some();
-    let mut picked: Option<Picked> = None;
-    let mut machine_picked: Option<MachinePicked> = None;
+    let mut holders: Vec<Holder> = Vec::new();
     let mut rejected: Vec<Rejected> = Vec::new();
+    // A row that holds now and fits the volume is in hand: no row below it is asked.
+    let mut taken = false;
     for row in target.model.rows {
         if target.variant.is_some_and(|variant| row.variant != variant) {
             continue;
@@ -460,14 +509,14 @@ pub fn pick(target: &Target, cache_free: u64, rooms: Rooms, ask: &mut dyn Asked)
             });
             continue;
         }
-        if picked.is_some() {
+        if taken {
             rejected.push(Rejected {
                 row,
                 why: Reason::RankedBelow,
             });
             continue;
         }
-        let download_bytes = match ask.listed(row) {
+        let (download_bytes, held) = match ask.listed(row) {
             Avail::NotInRepo => {
                 rejected.push(Rejected {
                     row,
@@ -482,30 +531,22 @@ pub fn pick(target: &Target, cache_free: u64, rooms: Rooms, ask: &mut dyn Asked)
                 });
                 continue;
             }
-            Avail::Present { download_bytes } if download_bytes > cache_free => {
-                rejected.push(Rejected {
-                    row,
-                    why: Reason::DiskShort,
-                });
-                continue;
-            }
-            Avail::Present { download_bytes } => download_bytes,
+            Avail::Present {
+                download_bytes,
+                held,
+            } => (download_bytes, held),
         };
+        let disk_short = recommend::disk_short(download_bytes, held, cache_free);
         match ask.probe(row, Room::Now) {
             Ok(plan) => {
-                machine_picked.get_or_insert_with(|| MachinePicked {
+                taken = disk_short.is_none();
+                holders.push(Holder {
                     row,
-                    plan: plan.clone(),
-                    download_bytes,
-                    judged: Judged {
-                        need: plan.need,
-                        room: rooms.now,
-                    },
-                });
-                picked = Some(Picked {
-                    row,
+                    judged: Judged::against(plan.need, rooms.now),
                     plan,
                     download_bytes,
+                    disk_short,
+                    now: true,
                 });
             }
             Err(refusal) => {
@@ -516,15 +557,16 @@ pub fn pick(target: &Target, cache_free: u64, rooms: Rooms, ask: &mut dyn Asked)
                     Some(Err(machine)) => OnMachine::Refused(&machine.code),
                 };
                 let code = recommend::plan_word(&refusal.code, word);
+                // The room is read where the refusal stated what it compared with it.
+                let room = refusal.need_bytes.map(|_| rooms.now);
                 if let Some(Ok(plan)) = on_machine {
-                    machine_picked.get_or_insert(MachinePicked {
+                    holders.push(Holder {
                         row,
                         download_bytes,
-                        judged: Judged {
-                            need: plan.need,
-                            room: rooms.now,
-                        },
+                        judged: Judged::refused(Some(plan.need), refusal.need_bytes, room),
+                        disk_short,
                         plan,
+                        now: false,
                     });
                 }
                 rejected.push(Rejected {
@@ -532,13 +574,64 @@ pub fn pick(target: &Target, cache_free: u64, rooms: Rooms, ask: &mut dyn Asked)
                     why: Reason::Plan {
                         code,
                         need_bytes: refusal.need_bytes,
-                        room_bytes: None,
-                        ctx_fits: None,
+                        room_bytes: room,
+                        ctx_fits: refusal.ctx_offer.and_then(|rows| u64::try_from(rows).ok()),
                     },
                 });
             }
         }
     }
+
+    // The pick: the first row that holds now and fits the volume, else the first that holds now.
+    let starts: Vec<usize> = (0..holders.len()).filter(|&at| holders[at].now).collect();
+    let disks: Vec<Option<u64>> = starts.iter().map(|&at| holders[at].disk_short).collect();
+    let chosen = recommend::prefer_disk(&disks).map(|at| (at, starts[at]));
+    // The machine's pick: the same rule over the rows at or above the pick (all, with no pick).
+    let pool = chosen.map_or(holders.len(), |(_, at)| at + 1);
+    let disks: Vec<Option<u64>> = holders[..pool].iter().map(|h| h.disk_short).collect();
+    let machine = recommend::prefer_disk(&disks);
+    // The rows that hold now and are not the pick: the better ones lacked the volume, the ones
+    // below rank below.
+    for (at, holder) in holders.iter().enumerate().filter(|(_, h)| h.now) {
+        let Some((_, picked)) = chosen else { break };
+        if at == picked {
+            continue;
+        }
+        rejected.push(Rejected {
+            row: holder.row,
+            why: match holder.disk_short {
+                Some(short) if at < picked => Reason::DiskShort(short),
+                _ => Reason::RankedBelow,
+            },
+        });
+    }
+    rejected.sort_by_key(|r| {
+        target
+            .model
+            .rows
+            .iter()
+            .position(|row| row.variant == r.row.variant)
+    });
+    let machine_picked = machine.map(|at| {
+        let holder = &holders[at];
+        MachinePicked {
+            row: holder.row,
+            plan: holder.plan.clone(),
+            download_bytes: holder.download_bytes,
+            judged: holder.judged,
+            disk_short: holder.disk_short,
+        }
+    });
+    let picked = chosen.map(|(_, at)| {
+        let holder = &holders[at];
+        Picked {
+            row: holder.row,
+            plan: holder.plan.clone(),
+            download_bytes: holder.download_bytes,
+            judged: holder.judged,
+            disk_short: holder.disk_short,
+        }
+    });
     Outcome {
         picked,
         machine_picked,
@@ -553,8 +646,6 @@ pub enum Why {
     NotInRepo,
     /// No listing could be read and the cache holds none of the rows.
     Offline,
-    /// The rows are there and the cache's drive cannot take the least of them.
-    DiskShort,
     /// The rows that are there do not fit this Mac's memory.
     NoFit,
     /// The plan refused every considered row for one reason that is a class of its own (the word
@@ -586,8 +677,6 @@ pub fn why_none(outcome: &Outcome) -> Why {
         Why::NotInRepo
     } else if all(|why| matches!(why, Reason::OfflineUncached)) {
         Why::Offline
-    } else if all(|why| matches!(why, Reason::DiskShort)) {
-        Why::DiskShort
     } else if let Some(code) = shared_class(&considered) {
         Why::PlanRefused(code)
     } else {
@@ -638,23 +727,25 @@ fn plan_fields(row: &Row, plan: &Plan, download_bytes: u64) -> Map<String, Value
     fields
 }
 
-/// The chosen row as the keys of the JSON contract's `pick` object, `need` last. `ctx` is null for
-/// an estimate.
+/// The chosen row as the keys of the JSON contract's `pick` object, its verdicts last: `need`,
+/// `room` (the room now), `short` and `disk_short`. `ctx` is null for an estimate.
 #[must_use]
 pub fn pick_fields(picked: &Picked) -> Map<String, Value> {
-    recommend::with_need(
+    recommend::with_verdicts(
         plan_fields(picked.row, &picked.plan, picked.download_bytes),
-        Some(picked.plan.need),
+        picked.judged,
+        picked.disk_short,
     )
 }
 
 /// The machine's pick as the keys of the JSON contract's `machine_pick` object: the pick's keys
-/// with `need`, `room` (the room now) and `short` last.
+/// with its verdicts last.
 #[must_use]
 pub fn machine_fields(machine: &MachinePicked) -> Map<String, Value> {
-    recommend::with_judged(
+    recommend::with_verdicts(
         plan_fields(machine.row, &machine.plan, machine.download_bytes),
-        Some(machine.judged),
+        machine.judged,
+        machine.disk_short,
     )
 }
 
@@ -663,10 +754,14 @@ pub fn machine_fields(machine: &MachinePicked) -> Map<String, Value> {
 /// candidate with its one reason word.
 #[must_use]
 pub fn model_json(model: &Model, outcome: &Outcome) -> Value {
-    let rejected: Vec<(&str, String)> = outcome
+    let rejected: Vec<recommend::Rejection<'_>> = outcome
         .rejected
         .iter()
-        .map(|r| (r.row.variant, r.why.to_string()))
+        .map(|r| recommend::Rejection {
+            variant: r.row.variant,
+            why: r.why.to_string(),
+            disk_short: r.why.disk_short(),
+        })
         .collect();
     recommend::entry(
         model.name,
@@ -769,6 +864,7 @@ mod tests {
                 .map_or(
                     Avail::Present {
                         download_bytes: row.bytes,
+                        held: 0,
                     },
                     |(_, listed)| *listed,
                 )
@@ -841,6 +937,8 @@ mod tests {
             row: &MODEL.rows[0],
             plan: estimate(1, 100).expect("holds"),
             download_bytes: 1,
+            judged: Judged::against(1, 100),
+            disk_short: None,
         };
         let fields = pick_fields(&picked);
         assert_eq!(fields["fit"], "estimate");
@@ -898,20 +996,14 @@ mod tests {
         assert!(outcome.rejected.is_empty());
     }
 
-    /// The listing's and the cache's words: a repo without the set, a hub that cannot be reached
-    /// with nothing cached and a download larger than the cache's room each reject the row with
-    /// their own word, and a rejected row is never planned.
+    /// The listing's words: a repo without the set and a hub that cannot be reached with nothing
+    /// cached each reject the row with their own word, and a rejected row is never planned.
     #[test]
-    fn the_listing_and_the_cache_reject_a_row_by_name() {
+    fn the_listing_rejects_a_row_by_name() {
         let mut script = Script::new(1_000);
         script.listing = vec![
             ("mlx-4bit", Avail::NotInRepo),
-            (
-                "Q4_K_M",
-                Avail::Present {
-                    download_bytes: 101,
-                },
-            ),
+            ("Q4_K_M", Avail::OfflineUncached),
             ("UD-Q4_K_XL", Avail::OfflineUncached),
         ];
         let rooms = script.rooms();
@@ -921,7 +1013,7 @@ mod tests {
             whys(&outcome),
             [
                 ("mlx-4bit", "not-in-repo".to_owned()),
-                ("Q4_K_M", "disk-short".to_owned()),
+                ("Q4_K_M", "offline-uncached".to_owned()),
                 ("UD-Q4_K_XL", "unverified".to_owned()),
             ]
         );
@@ -933,13 +1025,166 @@ mod tests {
         assert!(script.asked.is_empty());
     }
 
+    /// The listing of the two verified rows of the test model: what each has still to fetch and
+    /// what of it the volume holds already.
+    fn listing(mlx: (u64, u64), gguf: (u64, u64)) -> Vec<(&'static str, Avail)> {
+        let row = |(download_bytes, held)| Avail::Present {
+            download_bytes,
+            held,
+        };
+        vec![("mlx-4bit", row(mlx)), ("Q4_K_M", row(gguf))]
+    }
+
+    /// Memory and disk are two verdicts. Where no row that holds fits the volume, the first by
+    /// memory is picked with the bytes the volume lacks, the machine's pick says the same, no row
+    /// is left out for the disk, and the rows below it are asked (a row that fits both would be
+    /// the pick) and rank below. A file already cached lacks none, a volume with exactly the bytes
+    /// lacks none, and what the volume holds of a download is not written again. Mutant: the row
+    /// refused before its plan once its download is past the cache's room, or a held part counted
+    /// as still to write.
+    #[test]
+    fn where_no_row_fits_the_volume_the_first_by_memory_is_picked_with_the_bytes_it_lacks() {
+        let mut script = Script::new(1_000);
+        script.listing = listing((101, 0), (120, 0));
+        let rooms = script.rooms();
+        let outcome = pick(&target(None), 100, rooms, &mut script);
+        assert_eq!(script.asked, ["mlx-4bit", "Q4_K_M"], "a row below may fit");
+        let held = outcome.picked.as_ref().expect("picked by memory");
+        assert_eq!((held.row.variant, held.disk_short), ("mlx-4bit", Some(1)));
+        let wide = outcome.machine_picked.as_ref().expect("the machine's pick");
+        assert_eq!((wide.row.variant, wide.disk_short), ("mlx-4bit", Some(1)));
+        assert_eq!(
+            whys(&outcome),
+            [
+                ("Q4_K_M", "ranked-below".to_owned()),
+                ("UD-Q4_K_XL", "unverified".to_owned()),
+            ],
+            "no row is left out for the disk"
+        );
+        let entry = model_json(&MODEL, &outcome);
+        assert_eq!(entry["pick"]["disk_short"], 1);
+        assert_eq!(entry["machine_pick"]["disk_short"], 1);
+        assert_eq!(entry["pick"]["short"], 0);
+        // Exactly the room, a cached file in a volume with none, and a part on the volume that
+        // leaves 2 bytes to write in a volume with 5: nothing lacks.
+        for (download_bytes, held, cache_free) in [(101, 0, 101), (0, 0, 0), (101, 99, 5)] {
+            let mut script = Script::new(1_000);
+            script.listing = listing((download_bytes, held), (120, 0));
+            let rooms = script.rooms();
+            let outcome = pick(&target(None), cache_free, rooms, &mut script);
+            assert_eq!(script.asked, ["mlx-4bit"], "the row fits the volume");
+            let entry = model_json(&MODEL, &outcome);
+            assert!(entry["pick"]["disk_short"].is_null(), "{entry}");
+            assert!(entry["machine_pick"]["disk_short"].is_null(), "{entry}");
+        }
+        // The same download with nothing held lacks what the part would have covered.
+        let mut script = Script::new(1_000);
+        script.listing = listing((101, 0), (120, 0));
+        let rooms = script.rooms();
+        let outcome = pick(&target(None), 5, rooms, &mut script);
+        assert_eq!(
+            outcome.picked.as_ref().expect("picked").disk_short,
+            Some(96)
+        );
+        // A model too large for the machine, with a volume too small: rejected for its memory,
+        // and no disk is claimed.
+        let mut script = Script::on(5, 9);
+        script.listing = listing((50, 0), (50, 0));
+        let rooms = script.rooms();
+        let outcome = pick(&target(None), 1, rooms, &mut script);
+        assert!(outcome.picked.is_none() && outcome.machine_picked.is_none());
+        let entry = model_json(&MODEL, &outcome);
+        assert!(!entry.to_string().contains("disk"), "{entry}");
+    }
+
+    /// A better-ranked row that holds and lacks the volume gives way to a row that fits both: the
+    /// start takes what can start. The pick and the machine's pick are that row, and the skipped
+    /// row is rejected as `disk-short` with the bytes it lacks. A row better than the pick that
+    /// holds only the machine is the machine's pick, and the rows below the pick are not asked.
+    /// Mutant: the pick the better row with its `disk_short`, or the word said without the bytes.
+    #[test]
+    fn a_row_that_lacks_the_volume_gives_way_to_one_that_fits_both() {
+        let mut script = Script::new(1_000);
+        script.listing = listing((101, 0), (10, 0));
+        let rooms = script.rooms();
+        let outcome = pick(&target(None), 100, rooms, &mut script);
+        let held = outcome.picked.as_ref().expect("a pick");
+        assert_eq!((held.row.variant, held.disk_short), ("Q4_K_M", None));
+        let wide = outcome.machine_picked.as_ref().expect("the machine's pick");
+        assert_eq!((wide.row.variant, wide.disk_short), ("Q4_K_M", None));
+        assert_eq!(
+            whys(&outcome),
+            [
+                ("mlx-4bit", "disk-short".to_owned()),
+                ("UD-Q4_K_XL", "unverified".to_owned()),
+            ]
+        );
+        let entry = model_json(&MODEL, &outcome);
+        assert_eq!(
+            entry["rejected"][0],
+            json!({"variant": "mlx-4bit", "why": "disk-short", "disk_short": 1})
+        );
+        recommend::check_entry(&entry, &["mlx-4bit", "Q4_K_M", "UD-Q4_K_XL"])
+            .expect("the entry keeps its figures");
+        // The room now holds the second row only: the first holds the machine and lacks the
+        // volume, so the machine's pick is the second, and it is the pick.
+        let mut script = Script::on(11, 1_000);
+        script.listing = listing((101, 0), (10, 0));
+        let rooms = script.rooms();
+        let outcome = pick(&target(None), 100, rooms, &mut script);
+        assert_eq!(
+            outcome.picked.as_ref().map(|p| p.row.variant),
+            Some("Q4_K_M")
+        );
+        assert_eq!(
+            outcome.machine_picked.as_ref().map(|m| m.row.variant),
+            Some("Q4_K_M")
+        );
+        assert_eq!(
+            whys(&outcome),
+            [
+                ("mlx-4bit", "plan:no-fit-now".to_owned()),
+                ("UD-Q4_K_XL", "unverified".to_owned()),
+            ]
+        );
+        // Nothing holds now; the first row holds the machine and lacks the volume, the second
+        // holds the machine and fits it: the machine's pick is the second, with no pick.
+        let mut script = Script::on(5, 1_000);
+        script.listing = listing((101, 0), (10, 0));
+        let rooms = script.rooms();
+        let outcome = pick(&target(None), 100, rooms, &mut script);
+        assert!(outcome.picked.is_none());
+        let wide = outcome.machine_picked.as_ref().expect("the machine's pick");
+        assert_eq!((wide.row.variant, wide.disk_short), ("Q4_K_M", None));
+    }
+
+    /// A machine with no Metal device has no room, and says so by name rather than a room of 0
+    /// bytes. Mutant: the missing room read as 0.
+    #[test]
+    fn a_machine_with_no_device_has_no_rooms() {
+        let machine = Machine {
+            cards: Vec::new(),
+            host_room: 1,
+            cache_root: PathBuf::from("/cache"),
+            cache_free: 1,
+        };
+        let refused = machine.rooms(&Wants::default()).expect_err("no rooms");
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (Code::NoDevice, NO_DEVICE)
+        );
+    }
+
     /// A cached set has nothing to download, and the pick says so.
     #[test]
     fn a_cached_set_downloads_nothing() {
         struct Cached;
         impl Asked for Cached {
             fn listed(&mut self, _: &'static Row) -> Avail {
-                Avail::Present { download_bytes: 0 }
+                Avail::Present {
+                    download_bytes: 0,
+                    held: 0,
+                }
             }
 
             fn probe(&mut self, _: &'static Row, _: Room) -> Result<Plan, PlanRefusal> {
@@ -1002,6 +1247,7 @@ mod tests {
                 need_bytes: Some(1),
             },
             download_bytes: 0,
+            disk_short: None,
         });
         let (outcome, _) = run(&target(None), 100, 1_000);
         let ours = pick_fields(&outcome.picked.expect("a pick"));
@@ -1109,7 +1355,48 @@ mod tests {
                 "{}",
                 model.name
             );
-            assert!(outcome.machine_picked.iter().all(|m| m.judged.short() == 0));
+            assert!(
+                outcome
+                    .machine_picked
+                    .iter()
+                    .all(|m| m.judged.short == Some(0))
+            );
+        }
+    }
+
+    /// The user's Mac with a volume of 20,000,000,000 free bytes (the 2026-12-08 table's volume
+    /// was short of `qwen3.6-35b-a3b`, which the first reading said as `disk-short` and no pick at
+    /// all): the largest model fits the machine, not now, and the volume lacks the bytes its file
+    /// is past what is free. Only that model lacks disk; the rest fit the volume. Mutant: the
+    /// download read as the lack.
+    #[test]
+    fn the_users_mac_with_a_small_volume_keeps_the_memory_verdict_of_the_largest_model() {
+        const TOTAL: u64 = 40_200_896_512;
+        const FREE: u64 = 14_384_840_704;
+        const VOLUME: u64 = 20_000_000_000;
+        for model in models() {
+            let target = Target {
+                model,
+                variant: None,
+            };
+            let mut script = Script::on(FREE, TOTAL);
+            let rooms = script.rooms();
+            let outcome = pick(&target, VOLUME, rooms, &mut script);
+            let entry = model_json(model, &outcome);
+            let order: Vec<&str> = model.rows.iter().map(|r| r.variant).collect();
+            recommend::check_entry(&entry, &order).expect("the entry keeps its figures");
+            assert!(!entry["rejected"].to_string().contains("disk"), "{entry}");
+            let lacking = (model.name == "qwen3.6-35b-a3b").then_some(429_169_263);
+            assert_eq!(
+                entry["machine_pick"]["disk_short"].as_u64(),
+                lacking,
+                "{}",
+                model.name
+            );
+            if lacking.is_some() {
+                assert!(entry["pick"].is_null(), "{entry}");
+                assert_eq!(entry["machine_pick"]["variant"], "mlx-4bit");
+            }
         }
     }
 
@@ -1144,9 +1431,9 @@ mod tests {
             (
                 machine.judged.need,
                 machine.judged.room,
-                machine.judged.short()
+                machine.judged.short
             ),
-            (10, 5, 5)
+            (Some(10), Some(5), Some(5))
         );
         assert_eq!(
             whys(&outcome),
@@ -1165,7 +1452,10 @@ mod tests {
         struct Refusing(&'static str, Vec<Room>);
         impl Asked for Refusing {
             fn listed(&mut self, _: &'static Row) -> Avail {
-                Avail::Present { download_bytes: 0 }
+                Avail::Present {
+                    download_bytes: 0,
+                    held: 0,
+                }
             }
 
             fn probe(&mut self, _: &'static Row, room: Room) -> Result<Plan, PlanRefusal> {
@@ -1239,11 +1529,10 @@ mod tests {
     /// mixed reasons are a lack of room. Mutant: a class that counts the unverified row.
     #[test]
     fn a_pick_with_no_row_ends_in_the_class_its_rejections_share() {
-        use Reason::{DiskShort, NotInRepo, OfflineUncached, Unverified};
+        use Reason::{NotInRepo, OfflineUncached, Unverified};
         let cases = [
             (vec![NotInRepo, NotInRepo, Unverified], Why::NotInRepo),
             (vec![OfflineUncached, OfflineUncached], Why::Offline),
-            (vec![DiskShort, Unverified], Why::DiskShort),
             (vec![plan("no-fit"), Unverified], Why::NoFit),
             (vec![NotInRepo, plan("no-fit")], Why::NoFit),
             (
@@ -1267,11 +1556,12 @@ mod tests {
         }
     }
 
-    /// The rows a pick offers instead of the count asked: of the `no-fit` refusals the most that
-    /// fit (some row holds there), of the `usage` ones the fewest a file was trained to (every row
-    /// takes it); a refusal in another class offers none. Mutant: the two folds swapped.
+    /// The rows a `usage` refusal offers instead of the count asked: the fewest a file was
+    /// trained to (every row takes it); a `no-fit` refusal's rows are the rejection's own
+    /// ([`Outcome::nearest_refusal`]), and a refusal in another class offers none. Mutant: the
+    /// fold taking the most.
     #[test]
-    fn the_offers_are_the_most_that_fit_and_the_fewest_trained() {
+    fn the_offers_are_the_fewest_trained_and_each_rows_cause() {
         let refusal = |code: &str, rows: Option<usize>| PlanRefusal {
             code: code.to_owned(),
             need_bytes: None,
@@ -1294,7 +1584,6 @@ mod tests {
         assert_eq!(
             offers,
             Offers {
-                fits: Some(300),
                 limit: Some(2048),
                 causes: walk
                     .iter()
@@ -1302,7 +1591,7 @@ mod tests {
                     .collect(),
             }
         );
-        assert_eq!(Offers::default().fits, None);
+        assert_eq!(Offers::default().limit, None);
     }
 
     /// Each refused row's cause is kept under its own variant, and a row that gave none (a header

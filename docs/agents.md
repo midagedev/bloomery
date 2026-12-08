@@ -105,14 +105,15 @@ while a long one runs, so `serve.log` tells an agent it is still working.
 
 One JSON object on stdout, exit 0, schema `bloomery.recommend/2`:
 
-    {"schema":"bloomery.recommend/2","machine":{...},"models":[{"name":"...","seat":"...","pick":{...}|null,"machine_pick":{...}|null,"rejected":[...]}]}
+    {"schema":"bloomery.recommend/2","machine":{...},"disk":{"free":N,"volume":"..."},"models":[{"name":"...","seat":"...","pick":{...}|null,"machine_pick":{...}|null,"rejected":[...]}]}
 
 `/2` adds keys to `/1` and changes none of the ones `/1` had; engines up to 0.4.5 print `/1`, and a client reads
-`/1` as a document with no `machine_pick`.
+`/1` as a document with no `machine_pick`, no `disk` and no `need`, `room`, `short` or `disk_short` in a pick.
 
 `machine` names the build, the cards (`ordinal`, `name`, `cc`, `integrated`, `total`, `free`), the host room and the
-cache directory with its free bytes. Each model has two answers, because "fits this machine" and "fits right now" are
-not the same question:
+cache directory with its free bytes. `disk` names the volume that holds the models (the cache directory) and the
+bytes free on it, beside the memory totals, so a client can show both. Each model has two answers, because "fits this
+machine" and "fits right now" are not the same question, and memory and disk are two verdicts:
 
 - `pick`: the variant this machine runs fastest **in the room it has now** (`free`, less what other programs hold),
   or `null` when none holds now.
@@ -121,36 +122,60 @@ not the same question:
   host's total memory (or the smallest cgroup `memory.max`). `null` when no verified variant fits even the empty
   machine. When `pick` is not `null`, `machine_pick` is the same variant or a better-ranked one, never a smaller model.
 
+Memory and disk are two verdicts, and a start takes what can start. Among the variants that hold, `pick` is the best
+one the models volume can take; a better-ranked variant that holds and lacks the volume is in `rejected` as
+`disk-short` with its `disk_short` bytes, and `machine_pick` follows the same rule. Where no variant fits the volume,
+`pick` and `machine_pick` are the best by memory, each says the bytes the volume lacks in `disk_short`, and `rejected`
+holds no `disk-short`: a dry run prints that pick with no `start` and exits 82, and a start refuses with `disk-short`
+(82), naming the bytes to free and the volume. No flag moves the models directory, so the refusal's `next` is empty;
+`BLOOMERY_CACHE` moves the cache before the start.
+
+`disk.volume` is the models directory a start fills. A directory that does not exist yet is named as it will be made,
+and `disk.free` is its nearest existing ancestor's volume. A directory that is a link to nothing, or whose volume
+cannot be read, is a refusal by name (`refused`, 1), never the parent volume's free bytes under the link's name.
+`disk_short` counts only what a download will write again: the bytes of a file already on the volume (a verified file,
+a shorter file the fetch resumes from its end, a `.part` its record says was received) are held, so `disk_short` can be
+less than `download` less `disk.free`.
+
 A `pick` is:
 
 | Field | Meaning |
 |---|---|
 | `variant` | the catalog variant; `--model NAME:VARIANT` starts it |
 | `source` | the `--hf REPO:QUANT` the start downloads |
-| `download` | bytes still to download; 0 when the file is cached |
+| `download` | bytes of the files the cache holds no verified copy of; 0 when the file is cached. A file or `.part` already on the volume is resumed, so the download writes less than this |
 | `cached` | a verified copy is in the cache |
 | `place` | the placement the plan chose |
 | `ctx`, `slots` | context per slot and slot count the plan reads at the pick; a start with no `--ctx` cuts the context again at its own reading of the free bytes, so the `ready` event's `ctx` is the one served |
 | `paged` | weight bytes paged from NVMe; 0 when the cards and host memory hold the model |
 | `tiers` | where the plan puts the weights, as the plan event below says it; absent when the seat's plan states none |
 | `fit` | `planned`: the server's own plan ran on the file's header; `estimate`: decided from file size alone |
-| `need` | the bytes the plan takes of the room it was judged against: weights, context and what the plan reserves (on a CUDA seat the host's bytes and every card's together); `null` only where the plan states none (no seat of a pick says `null` today: a whole-card load on the qwen3 seat says the bytes its card's whole-fit verdict asked, and the Mac's estimate says its set's bytes); the `need`, `room` and `short` of a `machine_pick` that the room now refused are `null` when the refusal names no bytes |
+| `need` | the bytes the plan of this pick takes in all: weights, context and what the plan reserves (on a CUDA seat the host's bytes and every card's together). Kept whenever the plan stated it, whatever the room now said. A `fit: estimate` row's `need` is a lower bound: the weights only |
+| `room` | the one reading the judge compared a figure with: on a Mac the free bytes, less the bytes an `--mmproj` image tower takes first; on a CUDA seat the room of the one memory that refused (a card, or the host), and `null` where the plan holds (its plan spans the cards and the host, so no one reading is the room) or the refusal states none. Never `need`, and never computed from the other two |
+| `short` | how far this variant is from starting now: 0 when it starts now (every `pick`); the bytes the memory that refused is short of its room, as a start's refusal states them; `null` where the refusal states no bytes |
+| `disk_short` | the bytes the models volume lacks for what a download of this variant still has to write; `null` when the volume takes it or the file is cached |
 
-A `machine_pick` has the same keys, and three more that say how far it is from starting now:
+A `machine_pick` has the same keys. Its `short` says how far it is from starting now: 0 means it starts now (this is the
+`pick`), more means the room now lacks that many bytes.
 
-| Field | Meaning |
-|---|---|
-| `need` | the bytes its plan takes, as above |
-| `room` | the room now it was compared with: on a Mac the free bytes; on a CUDA seat `need` less `short` |
-| `short` | `max(0, need - room)`. 0 means it starts now: this is the `pick` |
+`need`, `room` and `short` are each a count or `null` on their own, in a `pick` and in a `machine_pick`: a figure the plan
+or its refusal did not state is `null`, never 0, and none is computed to make the others agree. On a machine with
+several memories (a CUDA seat's cards and host) `need` less `room` is not `short`: `need` is the plan's total, and
+`room` and `short` are the one memory that refused. The `error` event of a start that refuses for lack of room states
+the figures of that memory (`need`, `room`, `short`, `ctx_fits`), so its `short` equals the document's, and its `room`
+equals the document's where the document gives one. A client that ranks models by `machine_pick.need` reads `null` as
+"size unknown", ranks it last and says so.
 
-Read the two together. `pick` non-null: start it. `pick` null and `machine_pick` non-null: the model fits this machine
-and not now; `short` bytes would have to be freed (close programs, or on a CUDA seat stop the process that holds the
-card), and `plan:no-fit-now` below says it for the row. Both null: no verified variant of this model runs here at all.
+Read the two together. `pick` non-null: start it, unless its `disk_short` says the volume cannot take the download.
+`pick` null and `machine_pick` non-null: the model fits this machine and not now; `short` bytes would have to be freed
+(close programs, or on a CUDA seat stop the process that holds the card), and `plan:no-fit-now` below says it for the
+row. Both null: no verified variant of this model runs here at all, and no `disk_short` is claimed.
 
 `rejected` lists every other variant with one `why` word: `explicit-only` (Q8_0, Q6_K and Q5_K_M start only when
 named), `unverified` (no gate runs the file; the row has `"verified":false`), `not-in-repo`, `offline-uncached`,
-`disk-short`, `needs-download` (the server plans this checkpoint folder only from its whole files, which the cache does
+`disk-short` (it holds, the volume cannot take it, and another variant is picked that fits both; the row says
+`"disk_short":BYTES` beside the word, the only word that does),
+`needs-download` (the server plans this checkpoint folder only from its whole files, which the cache does
 not hold: it cannot be planned before the download, so `--model NAME:VARIANT --dry-run` cannot either),
 `plan:no-fit` (the plan refuses it **on this machine even empty**), `plan:no-fit-now` (it fits the machine and not the
 room now: see `machine_pick`), `plan:CODE` (the plan refused it for another reason), `host` or `paged` (it holds, but a
@@ -161,22 +186,28 @@ variant that cannot beat the one it holds. To see whether it fits, plan it by na
 `need` figures as `--recommend` does for that model.
 
 A worked example, this section's own run on a MacBook Pro (M4 Pro, 48 GB; `machine.cards[0].total` 40,200,896,512,
-`free` 13,984,251,904; `bloomery-serve-metal --recommend --json`, 0.4.6, 2026-12-08, 24.7 s with a cold header cache).
-The bytes are the plan's and the live free bytes, as the document printed them:
+`free` 14,045,233,152; the models volume had 24,748,658,688 bytes free; `bloomery-serve-metal --recommend --json`,
+2026-12-08, the models already on the disk, nothing loaded or downloaded). The bytes are the plan's and the live free
+bytes, as the document printed them:
 
-| Model | `pick` | `machine_pick` | `need` | `room` | `short` | `rejected` |
-|---|---|---|---:|---:|---:|---|
-| `lfm3-1.7b` | `mlx-4bit` | `mlx-4bit` | 2,198,083,828 | 13,984,251,904 | 0 | |
-| `qwen3-30b-a3b-instruct-2507` | `null` | `mlx-4bit` | 20,771,655,428 | 13,984,251,904 | 6,787,403,524 | `mlx-4bit: plan:no-fit-now` |
-| `qwen3-coder-30b-a3b-instruct` | `null` | `mlx-4bit` | 20,771,655,428 | 13,984,251,904 | 6,787,403,524 | `mlx-4bit: plan:no-fit-now` |
-| `qwen3.8-27b` | `null` | `mlx-4bit` | 21,817,574,836 | 13,984,251,904 | 7,833,322,932 | `mlx-4bit: plan:no-fit-now` |
-| `inkling-2-mini` | `null` | `mlx-4bit` | 17,334,678,817 | 13,984,251,904 | 3,350,426,913 | `mlx-4bit: plan:no-fit-now` |
-| `qwen3.6-35b-a3b` | `null` | `null` | | | | `mlx-4bit: disk-short`, GGUF rows `unverified` |
-| `ornith-1.5-35b-a3b`, `minicpm-v-4.7-35b-a3b`, `sage-a1.5` | `null` | `null` | | | | `Q4_K_M: unverified` |
+| Model | `pick` | `machine_pick` | `need` | `room` | `short` | `disk_short` | `rejected` |
+|---|---|---|---:|---:|---:|---:|---|
+| `lfm3-1.7b` | `mlx-4bit` | `mlx-4bit` | 2,198,083,828 | 14,045,233,152 | 0 | `null` | |
+| `qwen3-30b-a3b-instruct-2507` | `null` | `mlx-4bit` | 20,771,655,428 | 14,045,233,152 | 6,726,422,276 | `null` | `mlx-4bit: plan:no-fit-now`, `Q4_K_M: unverified` |
+| `qwen3-coder-30b-a3b-instruct` | `null` | `mlx-4bit` | 20,771,655,428 | 14,045,233,152 | 6,726,422,276 | `null` | `mlx-4bit: plan:no-fit-now` |
+| `qwen3.8-27b` | `null` | `mlx-4bit` | 21,817,574,836 | 14,045,233,152 | 7,772,341,684 | `null` | `mlx-4bit: plan:no-fit-now` |
+| `inkling-2-mini` | `null` | `mlx-4bit` | 17,334,678,817 | 14,045,233,152 | 3,289,445,665 | `null` | `mlx-4bit: plan:no-fit-now` |
+| `qwen3.6-35b-a3b` | `null` | `mlx-4bit` | 22,336,444,012 | 14,045,233,152 | 8,291,210,860 | `null` | `mlx-4bit: plan:no-fit-now`, GGUF rows `unverified` |
 
-Before `/2` the five models in the middle were all `plan:no-fit`, the word that also meant "never on this Mac". Now
-the document says they fit this Mac and are 3.4 to 7.8 GB short of the room now. `qwen3.6-35b-a3b` is a different
-case: the cache's drive has less free than the download, which `disk-short` says and no memory freed helps.
+Five models fit this Mac and are 3.3 to 8.3 GB short of the room now; `plan:no-fit` would say they do not fit it even
+empty. The same binary with the models on a volume of 18,974,498,816 free bytes (a disk image, 2026-12-08) changes one
+row: `qwen3.6-35b-a3b` keeps `pick` `null` and `machine_pick` `mlx-4bit` and gains `disk_short` 1,454,668,153, its
+20,429,166,969-byte `download` less the free bytes; no row says `disk-short`, since no other variant holds. A start of
+a pick whose file the volume cannot take ends 82: `lfm3-1.7b --dry-run --json` on a volume of 608,067,584 free bytes
+printed its pick with `disk_short` 382,991,981 (its `download` is 991,059,565), no `start`, and exited 82 with an `error`
+event whose `next` is `[]`. With a `.part` of 900,000,000 bytes of its `model.safetensors` in that cache (a sparse file
+standing in for an interrupted download) the same run printed `disk_short` `null`, a `start`, and exited 0: the fetch
+writes the 91,059,565 bytes left [derived], which the volume takes.
 
 The models are picked side by side, so the document comes when the slowest model is decided. To show rows as they are
 decided, ask for the stream:
@@ -187,11 +218,11 @@ Lines of `bloomery.event/1` on stdout, one JSON object each, flushed as it is pr
 before the server asks the hub anything; then one `model` line a row as its pick is decided (the order they are
 decided, not the catalog's); the last is `done`:
 
-    {"schema":"bloomery.event/1","event":"machine","machine":{...},"models":17}
-    {"schema":"bloomery.event/1","event":"model","model":{"name":"...","seat":"...","pick":{...}|null,"rejected":[...]}}
+    {"schema":"bloomery.event/1","event":"machine","machine":{...},"disk":{"free":N,"volume":"..."},"models":17}
+    {"schema":"bloomery.event/1","event":"model","model":{"name":"...","seat":"...","pick":{...}|null,"machine_pick":{...}|null,"rejected":[...]}}
     {"schema":"bloomery.event/1","event":"done"}
 
-`machine` is the `machine` object of the document, `models` the number of `model` lines to come (every catalog row
+`machine` and `disk` are the objects of the document, `models` the number of `model` lines to come (every catalog row
 gets one), and each `model` is the entry `models[]` of the document holds for it, unchanged. A refusal ends the stream
 with the `error` event of every start and its status, and no `done`. `--events` takes `--recommend` and not `--json`
 (64 otherwise); a server that does not know it refuses it as a usage error, which tells a client to fall back to
@@ -222,11 +253,16 @@ the driver to compile the GPU code for the card once (tens of seconds); give the
 
     bloomery-serve --model NAME[:VARIANT] --dry-run --json
 
-Picks and plans, downloads nothing, exit 0. The same `machine` block, one `models` entry with every candidate, and
+Picks and plans, downloads nothing. The same `machine` and `disk` blocks, one `models` entry with every candidate, and
 `"start":["--model","NAME:VARIANT",...]`, the arguments a real start would run: the same row at the same pinned
 revision, so the start replays the pick. `NAME` is a catalog name (`qwen3.8-flash-next`), an alias or a seat word
-(`qwen38`), in any case. When no variant holds, `pick` is `null` and there is no `start`; the `error` event follows
-the document and the exit is the refusal's code (the one a real start would end with).
+(`qwen38`), in any case. The exit is the one a real start would end with:
+
+| The document | `start` | Exit | Then |
+|---|---|---|---|
+| a `pick` the volume can take | present | 0 | start it |
+| a `pick` whose `disk_short` is a count: no variant that holds fits the volume | absent | 82 `disk-short`, an `error` event after the document | free the bytes the message names, or set `BLOOMERY_CACHE` |
+| `pick` `null` | absent | the refusal's code (`no-fit` 80 and the others), an `error` event after the document | `machine_pick` and `rejected` say why; the `error` event's `next`, where it has one, fixes it |
 
 ## 3. Start
 
@@ -240,7 +276,7 @@ Read stdout line by line. Every line has `"schema":"bloomery.event/1"`; refuse a
 | `{"event":"bound","url":"http://H:P","phase":"loading"}` | the port is bound and answers 503 `loading` |
 | `{"event":"plan","place":"a","tiers":[...]}` | once, after the plan and before `ready`: where the load puts the weights (below); a seat whose plan states no tiers prints none |
 | `{"event":"ready","url":"http://H:P","model":...,"ctx":...,"slots":...,"place":...}` | requests are served: send them now; `model` is the name the server answers to, and `/v1/models` lists it |
-| `{"event":"error","exit":N,"code":"...","message":"...","hint":"...","next":[[...]]}` | before every non-zero exit |
+| `{"event":"error","exit":N,"code":"...","message":"...","hint":"...","next":[[...]],"need":N,"room":N,"short":N,"ctx_fits":N}` | before every non-zero exit; the last four keys only for a `no-fit` that is a lack of room, one refusal's figures (below), and `ctx_fits` only where a smaller context holds |
 | `{"event":"stopped","cause":"...","exit":N}` | the server ended, or a stop request ended its start |
 
 A start by name whose target asks one row (`--model NAME:VARIANT`, or a name with one automatic row) runs no plan child
@@ -331,7 +367,7 @@ codes. They bind their port once the model is loaded, so a signal before their `
 | 78 | `lever` | A `BLOOMERY_*` value the server refuses. | the message names the lever and the kind of value it takes |
 | 80 | `no-fit` | The model does not fit this machine as asked. | ask the --ctx-size `next` lists where it lists one (the largest that fits); else free the memory the message names, ask fewer slots, or the next smaller variant |
 | 81 | `card-busy` | A fit refusal on a card another process holds. | retry when the process holding the card ends |
-| 82 | `disk-short` | The cache's filesystem cannot take the download. | free disk space, or set BLOOMERY_CACHE to a larger drive |
+| 82 | `disk-short` | The cache's filesystem cannot take what the download of the variant picked still has to write, and no variant that holds fits it. A pick says it as `disk_short`; only a start, and a dry run after it prints the pick with no `start`, ends with it. `next` is empty: no flag moves the models directory, and the message names the bytes to free and the volume | free disk space, or set BLOOMERY_CACHE to a larger drive |
 | 83 | `port-in-use` | The address the server was asked to listen on is taken. | use --port 0 or another port |
 
 `no-fit` (80) is the plan's verdict on memory: it reads the free bytes and judges the load before the first allocation,
@@ -343,18 +379,22 @@ The `error` event's `next` is a list of argument lists, each runnable as it stan
 `["--model","qwen3.8-flash-next:UD-Q3_K_XL"]` for a `no-fit`.
 
 A `no-fit` that is a lack of room (not an architecture the plan does not run) also says how much, in bytes, in the room
-the start had now: `need`, the bytes the plan takes (what `need` is in a pick); `room`, the room it was judged against;
-`short`, `max(0, need - room)`; and, when a smaller context holds, `ctx_fits`: the largest context at which this
-variant's plan holds in that room, in the unit of the flag its `next` offers (`--ctx-size`, or `--slot-ctx` at a
-seat that counts a slot's share). `ctx_fits` is absent when no context at or above the engine's floor holds. The
-keys come after `next`; `exit` and `code` are as before. A client that reads `short` knows whether to free memory
+the start had now, all of one refusal: the row the room came nearest to holding, in the one memory that refused:
+`need`, the bytes that plan takes of that memory; `room`, the room it was judged against (on a Mac with `--mmproj`, the
+free bytes less the image tower's); `short`, `max(0, need - room)`; and, when a smaller context holds, `ctx_fits`: the
+largest context at which this variant's plan holds in that room, in the unit of the flag its `next` offers
+(`--ctx-size`, or `--slot-ctx` at a seat that counts a slot's share). `ctx_fits` is absent when no context at or above
+the engine's floor holds. The keys come after `next`; `exit` and `code` are as before. The document's `short` is the
+same figure, and its `room` is the same where it gives one; on a CUDA seat the document's `need` is the plan's total
+and this event's `need` is the refusing memory's. A client that reads `short` knows whether to free memory
 (`--recommend` says whether the model fits the machine at all) or to take the `ctx_fits` it was handed.
 
 For the Mac of the example above, `bloomery-serve-metal --model qwen3-coder-30b-a3b-instruct --dry-run --json`
-(2026-12-08) ends with the document and this event, the same `need`, `room` and `short` its `machine_pick` printed
-(the free bytes move between runs); no `ctx_fits`, since the weights alone are more than the room:
+(2026-12-08, a later run, the free bytes move between runs) ends with the document and this event, the same `need`,
+`room` and `short` its `machine_pick` printed, as one refusal's figures; no `ctx_fits`, since the weights alone are more
+than the room:
 
-    {"schema":"bloomery.event/1","event":"error","exit":80,"code":"no-fit","message":"...","hint":"...","next":[],"need":20771655428,"room":13703675904,"short":7067979524}
+    {"schema":"bloomery.event/1","event":"error","exit":80,"code":"no-fit","message":"...","hint":"...","next":[],"need":20771655428,"room":13878575104,"short":6893080324}
 
 ## Use the server
 

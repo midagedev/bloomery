@@ -37,6 +37,24 @@ pub struct Wants {
     pub cache: Option<&'static str>,
 }
 
+impl Wants {
+    /// The room a session is judged against when the device has `free` bytes: less the bytes the
+    /// image tower of `--mmproj` asks beside it ([`room_beside`]). The one owner of the figure:
+    /// a pick's room, the plan of each row, a start's fit check and its refusal all take it from
+    /// here.
+    #[must_use]
+    pub fn room_in(&self, free: u64) -> u64 {
+        room_beside(free, self.image.unwrap_or(0))
+    }
+}
+
+/// The bytes of the device's `free` room left once `beside` bytes are taken first by what the
+/// session serves beside it (the image tower, [`crate::vision::seat::device_bytes`]).
+#[must_use]
+pub fn room_beside(free: u64, beside: u64) -> u64 {
+    free.saturating_sub(beside)
+}
+
 /// The classes a start gives a fit refusal. The type is the plan's ([`crate::plan::Unfit`]); the
 /// class of a refusal is the start's.
 impl Unfit {
@@ -108,8 +126,9 @@ fn refuse_cache(
 }
 
 /// What the file at `path` asks of the Mac under `wants` (its `ctx` unasked: the open's default
-/// under `cap`), against `free` bytes of the device's room: a GGUF's first shard or a checkpoint
-/// folder, read by its header and tensor table alone. A file the reader refuses is `unsupported`.
+/// under `cap`), against `free` bytes of room: the device's less the image tower's
+/// ([`Wants::room_in`], the caller's to take). A GGUF's first shard or a checkpoint folder, read
+/// by its header and tensor table alone. A file the reader refuses is `unsupported`.
 ///
 /// # Errors
 /// [`Unfit`], in the class a start ends in.
@@ -133,7 +152,6 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
         )));
     }
     refuse_cache(path, named, takes, wants)?;
-    let free = free.saturating_sub(wants.image.unwrap_or(0));
     if let Some(value) = wants.mx8
         && !takes.mx8
     {
@@ -233,7 +251,7 @@ pub fn at_open_beside(
     beside: u64,
 ) -> Result<Judged, Refusal> {
     at_open_with(split, model, asked, cap, || {
-        crate::plan::device_room().map(|d| d.free.saturating_sub(beside))
+        crate::plan::device_room().map(|d| room_beside(d.free, beside))
     })
 }
 
@@ -251,7 +269,9 @@ fn at_open_with(
             format!("the device's free bytes could not be read: {e}"),
         )
     })?;
-    let fits = crate::arch::fit_at(split, model, asked, cap, free).map_err(|e| e.refusal())?;
+    // A room that cannot hold the file says the bytes it took, the room and the context that holds.
+    let fits =
+        crate::arch::fit_at(split, model, asked, cap, free).map_err(|e| e.refusal_at(free))?;
     Ok(Judged { fits, free })
 }
 
@@ -488,6 +508,21 @@ mod tests {
         (path, header)
     }
 
+    /// The room beside an image tower is the device's less the tower's bytes, never below 0, and
+    /// the device's own with no tower: the one figure a pick, a plan and a start's fit check take.
+    /// Mutant: the tower left in the room, or a room past the device's.
+    #[test]
+    fn the_room_beside_a_tower_is_the_devices_less_its_bytes() {
+        let none = Wants::default();
+        let tower = Wants {
+            image: Some(2),
+            ..Wants::default()
+        };
+        assert_eq!((none.room_in(20), tower.room_in(20)), (20, 18));
+        assert_eq!(tower.room_in(1), 0, "a room below the tower is none");
+        assert_eq!(room_beside(20, 0), 20);
+    }
+
     /// An open with no `--ctx` is cut and judged at one reading of the free bytes: the census is
     /// read once, the rows are the largest that fit that figure, the figure is what the start
     /// holds on to, and the line naming the cut states it. Mutant: the figure kept one byte under
@@ -582,7 +617,7 @@ mod tests {
     /// room's refusal is `no-fit` (80) offering the most rows that hold, through [`Unfit::refusal`]
     /// and not as its words alone; a census that fails is the unnamed class with the reason.
     /// Mutant: the refusal taken as its words alone (`Refusal::from`), which is the unnamed class
-    /// with no `next`.
+    /// with no `next`; or `refusal()` for `refusal_at(free)`, which drops the bytes.
     #[test]
     fn an_open_refusal_is_the_starts_class_and_an_unread_census_is_named() {
         let dir = scratch("open-class");
@@ -600,6 +635,12 @@ mod tests {
         assert_eq!(refused.code, Code::NoFit, "{refused}");
         assert_eq!(refused.code.status(), 80);
         assert_eq!(refused.next, [["--ctx", "999"]]);
+        // The refusal says the bytes the plan took, the room it had and the count that holds.
+        let short = refused.short.expect("a lack of room says its bytes");
+        assert_eq!(
+            (short.need, short.room, short.ctx_fits),
+            (held(1_000), free, Some(999))
+        );
 
         let unread = at_open_with(split, &path, None, 4096, || Err("no census".to_owned()))
             .expect_err("no free bytes");

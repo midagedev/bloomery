@@ -86,6 +86,14 @@ pub(super) fn forget(part: &Path) -> Result<(), HfError> {
     remove_if_there(&sidecar(part))
 }
 
+/// The bytes of `entry` that the part at `part` holds and a fetch resumes from, read as
+/// [`Ranges::open`] finds them and with nothing changed: 0 for a part that is another file's or
+/// longer than the file, which a fetch removes.
+pub(super) fn held_in(entry: &Entry, part: &Path) -> Result<u64, HfError> {
+    let len = size_of(part)?;
+    Ok(Ranges::found(entry, part, len, Split::HUB)?.map_or(0, |ranges| ranges.held()))
+}
+
 /// Bytes `start..end` of the file, of which `start..pos` are in the part.
 #[derive(Clone, Copy)]
 struct Range {
@@ -108,23 +116,35 @@ impl Ranges {
         split: Split,
     ) -> Result<(Ranges, bool), HfError> {
         let len = size_of(part)?;
-        let sidecar = sidecar(part);
-        let found = match fs::read_to_string(&sidecar) {
-            Ok(text) => Ranges::parse(&text, entry, len.unwrap_or(0)),
-            Err(e) if e.kind() == ErrorKind::NotFound => match len {
-                Some(len) if len > entry.size => None,
-                len => Some(Ranges::after(entry.size, len.unwrap_or(0), split)),
-            },
-            Err(e) => return Err(HfError::io(&sidecar, e)),
-        };
-        if let Some(ranges) = found {
+        if let Some(ranges) = Ranges::found(entry, part, len, split)? {
             return Ok((ranges, false));
         }
         if len.is_some() {
             remove(part)?;
         }
-        remove_if_there(&sidecar)?;
+        remove_if_there(&sidecar(part))?;
         Ok((Ranges::after(entry.size, 0, split), true))
+    }
+
+    /// What `part` (of `len` bytes, when it exists) holds of `entry`, with nothing changed: its
+    /// sidecar's ranges when the sidecar is this part's, else the part's bytes as the file's first
+    /// ones. `None` where what is there is another file's, or a part longer than the file: a fetch
+    /// removes both and starts the file over.
+    fn found(
+        entry: &Entry,
+        part: &Path,
+        len: Option<u64>,
+        split: Split,
+    ) -> Result<Option<Ranges>, HfError> {
+        let sidecar = sidecar(part);
+        match fs::read_to_string(&sidecar) {
+            Ok(text) => Ok(Ranges::parse(&text, entry, len.unwrap_or(0))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(match len {
+                Some(len) if len > entry.size => None,
+                len => Some(Ranges::after(entry.size, len.unwrap_or(0), split)),
+            }),
+            Err(e) => Err(HfError::io(&sidecar, e)),
+        }
     }
 
     /// The bytes the part holds.
