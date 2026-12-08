@@ -1,22 +1,19 @@
-//! A qwen4exp MTP draft file read against its target (`mtp_of`), and a
-//! qwen35moe or qwen35 file's own next-token layer (`in_file`). The two
-//! readers do not share a branch: qwen4exp's layer is hyper-connections in its
-//! own file, and the qwen35 family's is one plain full-attention layer in the
-//! target, whose feed-forward block is the trunk's kind (routed experts in a
-//! qwen35moe file, the dense SwiGLU in a qwen35 one).
+//! A qwen4exp MTP draft — either its own GGUF (`mtp_of`, shared like Qwen3.8's
+//! `mtp-…-shared-Q8_0.gguf` or self-contained like Qwen4's `mtp-Qwen4-35B-A3B-Q8_0.gguf`)
+//! or the target GGUF's own tail block (`mtp_in_file`, e.g. `blk.40.*` inside
+//! `Qwen4-35B-A3B-UD-Q4_K_XL`) — and a qwen35moe or qwen35 file's own next-token
+//! layer (`in_file`). The two families do not share a branch: qwen4exp's layer
+//! uses gated hyper-connections, and the qwen35 family's is one plain
+//! full-attention layer whose feed-forward block is the trunk's kind (routed
+//! experts in a qwen35moe file, dense SwiGLU in a qwen35 one).
 //!
-//! The file is its own GGUF (unsloth's `mtp-…-Q8_0.gguf`): `block_count` is
-//! the target's layers plus one, `nextn_predict_layers` is 1, and its only
-//! layer is `blk.{block_count − 1}`. The lines cited are ik_llama.cpp's. It
-//! loads that layer as full attention whatever `full_attention_interval`
-//! says (`src/llama-hparams.cpp:653-656`), and reads a ratio array covering
-//! either `block_count` layers or only the main ones, the layer then
-//! inheriting the last main layer's (:659-673). A layer with a ratio above 0
-//! would select its positions; this reader builds only the dense one. The
-//! file uses the target's `token_embd` and `output` where it carries none
-//! (`src/llama-spec-features.cpp:242-291`); `nextn_shared_target_tensors`
-//! declares that it carries neither, and the format's rule is
-//! [`crate::arch::draft::borrows`].
+//! In a qwen4exp MTP draft, `block_count` is the target's trunk layers plus
+//! one, `nextn_predict_layers` is 1, and its layer is `blk.{block_count − 1}`.
+//! The card program (`Mtp38`) runs that layer as dense full attention regardless
+//! of `full_attention_interval` or `attention.compress_ratios` (leaving any
+//! `indexer.*` tensors unread, matching `model-hf`'s folder draft), and borrows
+//! the target's resident `token_embd` and `output` even when a self-contained
+//! sidecar carries its own copies.
 
 use gguf::{GgmlType, Split, TensorInfo};
 use models::headpick::HeadSet;
@@ -66,6 +63,52 @@ pub fn mtp_of(
     draft: &Split,
     target: &Split,
     spec: &ModelSpec,
+) -> Result<DraftSpec, PlacementError> {
+    mtp_read(draft, target, spec, false)
+}
+
+/// The description of the in-file MTP layer (`blk.{n_main}.*`) carried inside a
+/// `qwen4exp` target GGUF `target`, or `Ok(None)` when `target` carries no
+/// next-token layer (no `nextn_predict_layers` or `0`, or no `blk.{n_main}.nextn.eh_proj.weight`).
+pub fn mtp_in_file(target: &Split, spec: &ModelSpec) -> Result<Option<DraftSpec>, PlacementError> {
+    if spec.arch != Arch::Qwen4Exp {
+        return Ok(None);
+    }
+    let key = target.arch_key("nextn_predict_layers");
+    let nextn = match target.value(&key) {
+        Some(v) => v.as_u64().ok_or_else(|| PlacementError::Metadata {
+            key,
+            detail: "expected an integer count of next-token layers".to_string(),
+        })?,
+        None => 0,
+    };
+    if nextn == 0 {
+        return Ok(None);
+    }
+    let index = spec.layers.len();
+    let eh = format!("blk.{index}.{EH_PROJ}");
+    if target.find(&eh).is_none() {
+        return Ok(None);
+    }
+    mtp_read(target, target, spec, true).map(Some)
+}
+
+/// Whether `draft` and `target` refer to the same GGUF split carrying trunk
+/// layers beside `blk.{n_main}.*` (i.e. an in-file `qwen4exp` MTP layer, as
+/// opposed to a standalone sidecar or a header-only checkpoint-folder draft).
+pub fn is_in_file_split(draft: &Split, target: &Split) -> bool {
+    draft.shard_path(0).is_some()
+        && draft.shard_path(0) == target.shard_path(0)
+        && draft
+            .iter_tensors()
+            .any(|(_, t)| t.name.starts_with("blk.0."))
+}
+
+fn mtp_read(
+    draft: &Split,
+    target: &Split,
+    spec: &ModelSpec,
+    in_file: bool,
 ) -> Result<DraftSpec, PlacementError> {
     let t = Target::of(spec)?;
     if qwen35moe_variant(draft)? != Variant::Qwen4Exp {
@@ -148,25 +191,29 @@ pub fn mtp_of(
         rank,
     )?;
     same(draft, "vocab_size", n_vocab(draft)?, spec.vocab)?;
-    same_token_ids(draft, target)?;
-    let ratio = ratio(draft, n_layer, n_main)?;
-    if ratio > 0 {
-        return Err(metadata(
-            draft,
-            "attention.compress_ratios",
-            format!(
-                "gives the MTP layer {index} a pool of {ratio}: a selecting MTP layer is not built"
-            ),
-        ));
+    if !in_file {
+        same_token_ids(draft, target)?;
     }
-    layer_tensors(draft, index)?;
-    let borrows = borrows(draft)?;
+    // Validate the compress_ratios array's presence, length and non-negativity.
+    // A positive ratio (e.g. Qwen4-35B-A3B's `compress_ratios[40] == 4`) is
+    // admitted: Mtp38 runs the MTP layer with dense full attention and leaves
+    // `INDEXER_STEMS` unread (matching `model-hf/src/arch/qwen35moe/folder.rs`).
+    ratio(draft, n_layer, n_main)?;
+    layer_tensors_at(draft, index, in_file)?;
+    let borrows = if in_file {
+        models::Borrows {
+            embedding: true,
+            head: true,
+        }
+    } else {
+        borrows(draft)?
+    };
     let (hidden_u, vocab_u) = (u64::from(spec.hidden), u64::from(spec.vocab));
-    // The types as well as the shape: the embedding runs as Q8_0 planes or
-    // BF16 words, the head as those or Q6_K rows (`gpu::q6k_ids`), where ik
-    // checks the shape alone and clones any type it has kernels for.
+    // The types as well as the shape: `token_embd` admits every embedding form
+    // the card runs (`kernels::embed`, matching `PlanInputs::mtp_borrows` and
+    // `Mtp38`), `output` admits `output_form` (Q8_0, Q6_K or BF16).
     for (name, borrowed, kinds) in [
-        (EMBEDDING, borrows.embedding, "Q8_0 or BF16"),
+        (EMBEDDING, borrows.embedding, "Q8_0, BF16 or K-quant/IQ4_NL"),
         (HEAD, borrows.head, "Q8_0, Q6_K or BF16"),
     ] {
         let (file, whose) = if borrowed {
@@ -177,8 +224,11 @@ pub fn mtp_of(
         let found = file.find(name).map(|(_, t)| t);
         let ok = |t: &TensorInfo| {
             t.dims == [hidden_u, vocab_u]
-                && (matches!(t.ty, GgmlType::Q8_0 | GgmlType::BF16)
-                    || (name == HEAD && t.ty == GgmlType::Q6_K))
+                && if name == EMBEDDING {
+                    crate::placement::kernels::embed(t.ty).is_some()
+                } else {
+                    output_form(t.ty).is_some()
+                }
         };
         if !found.is_some_and(ok) {
             return Err(PlacementError::Tensor {
@@ -244,8 +294,11 @@ pub fn mtp_of(
         residual: Residual::Hc,
         extras: Vec::new(),
     };
-    Ok(DraftSpec::Mtp(Box::new(MtpDraft {
-        source: MtpSource::File {
+    let index_u32 = spec_u32("block_count", index)?;
+    let source = if in_file {
+        MtpSource::InFile { layer: index_u32 }
+    } else {
+        MtpSource::File {
             first_shard: draft
                 .shard_path(0)
                 .ok_or_else(|| PlacementError::Metadata {
@@ -255,9 +308,12 @@ pub fn mtp_of(
                 .to_path_buf(),
             bytes: draft.iter_tensors().map(|(_, t)| t.nbytes).sum(),
             borrows,
-        },
+        }
+    };
+    Ok(DraftSpec::Mtp(Box::new(MtpDraft {
+        source,
         layer,
-        index: spec_u32("block_count", index)?,
+        index: index_u32,
         hidden: spec.hidden,
         vocab: spec.vocab,
         rms_eps: meta_f32(draft, "attention.layer_norm_rms_epsilon")?,
@@ -355,11 +411,17 @@ fn tensor<'a>(draft: &'a Split, name: &str) -> Result<&'a TensorInfo, PlacementE
 }
 
 /// The draft carries the layer's tensors on `blk.{index}` and nothing else
-/// but `token_embd` and `output`: no PLE tensor, no GDN or block-norm stem,
-/// no tensor of another layer.
-fn layer_tensors(draft: &Split, index: usize) -> Result<(), PlacementError> {
+/// (besides `token_embd` and `output` in a standalone file, or trunk tensors
+/// outside `blk.{index}.` when `in_file` is true): no PLE tensor, no GDN or
+/// block-norm stem, no stray tensor on `blk.{index}`.
+fn layer_tensors_at(draft: &Split, index: usize, in_file: bool) -> Result<(), PlacementError> {
     let own = |stem: &&str| format!("blk.{index}.{stem}");
-    let names: Vec<&str> = draft.iter_tensors().map(|(_, t)| t.name.as_str()).collect();
+    let prefix = format!("blk.{index}.");
+    let names: Vec<&str> = draft
+        .iter_tensors()
+        .map(|(_, t)| t.name.as_str())
+        .filter(|n| !in_file || n.starts_with(&prefix))
+        .collect();
     let mut required: Vec<String> = ATTN_STEMS
         .iter()
         .filter(|s| !INDEXER_STEMS.contains(s))
@@ -1289,8 +1351,12 @@ mod tests {
         assert_eq!(bytes - shared, 2 * (64 * 2 / 32 * 34));
     }
 
+    // PIN(2026-12-08): flipped from refusing positive `compress_ratios` on the MTP layer to
+    // admitting it as dense attention — official `Qwen4-35B-A3B` GGUFs (`Qwen4-35B-A3B-UD-Q4_K_XL`
+    // and `mtp-Qwen4-35B-A3B-Q8_0.gguf`) set `compress_ratios[40] = 4` while `Mtp38` runs dense
+    // full attention leaving `INDEXER_STEMS` unread (matching `model-hf/src/arch/qwen35moe/folder.rs`).
     #[test]
-    fn a_ratio_array_of_block_count_takes_the_layers_own() {
+    fn a_ratio_array_of_block_count_admits_zero_and_positive_pool() {
         let m = Case::shared().read("mtp-r5").expect("the draft reads");
         assert!(dense(&m));
         let mut c = Case::shared();
@@ -1299,43 +1365,265 @@ mod tests {
             "attention.compress_ratios",
             Some(V::I32s(vec![0, 0, 0, 0, 4])),
         );
-        c.refused(
-            "mtp-r5-sel",
-            "gives the MTP layer 4 a pool of 4: a selecting MTP layer is not built",
-        );
+        // Qwen4-35B-A3B sets compress_ratios[40] = 4; Mtp38 runs dense attention
+        // and leaves INDEXER_STEMS unread.
+        let m4 = c
+            .read("mtp-r5-sel")
+            .expect("positive compress_ratios on MTP layer is admitted as dense");
+        assert!(dense(&m4));
     }
 
-    /// The load refuses a draft that carries its own matrices by them, before
-    /// its layer is read: a dense layer and a selecting one alike.
+    // PIN(2026-12-08): flipped from refusing self-contained drafts carrying `token_embd.weight` /
+    // `output.weight` — official standalone `mtp-Qwen4-35B-A3B-Q8_0.gguf` bundles those matrices
+    // with `nextn_shared_target_tensors = false`, while `Mtp38` always borrows the target's
+    // resident copies and skips uploading the sidecar's duplicates.
+    /// A self-contained standalone MTP sidecar (like Qwen4's `mtp-Qwen4-35B-A3B-Q8_0.gguf`,
+    /// carrying its own `token_embd.weight` and `output.weight`, and `compress_ratios` 4)
+    /// loads via `MtpInputs::read`, skipping the sidecar's global matrices and borrowing
+    /// the target's resident copies.
     #[test]
-    fn the_load_refuses_a_self_contained_draft_by_its_matrices() {
+    fn the_load_accepts_a_self_contained_draft_borrowing_the_target() {
         use super::super::place::{MtpInputs, PlanInputs};
         use crate::placement::workstation::HostRead;
         use models::headpick::HeadSet;
 
         for (tag, own) in [("mtp-load-dense", 0), ("mtp-load-sel", 4)] {
-            let mut c = Case::unshared();
-            c.kv = with(
-                c.kv,
-                "attention.compress_ratios",
-                Some(V::I32s(vec![0, 0, 0, 4, own])),
-            );
-            let (target, draft) = c.files(tag);
+            let (target, draft) = shaped_pair(tag, own, Ty::Q8_0, true);
             let inputs = PlanInputs::describe_in(&target, (u64::MAX, HostRead::Given))
                 .expect("the target describes");
-            let out = MtpInputs::read(&draft, &target, &inputs, HeadSet::Full);
+            let mtp = MtpInputs::read(&draft, &target, &inputs, HeadSet::Full)
+                .expect("self-contained draft reads borrowing target matrices");
             remove(&target, &draft);
-            let err = out
-                .expect_err("the self-contained draft is refused")
-                .to_string();
             assert!(
-                err.contains("tensor token_embd.weight: is in the draft file")
-                    && err.contains("mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"),
-                "pool {own}: {err}"
+                !mtp.model
+                    .tensors
+                    .iter()
+                    .any(|t| t.name == EMBEDDING || t.name == HEAD),
+                "pool {own}: global matrices must not be uploaded from the draft file"
             );
+            let plan = mtp
+                .card_bytes(64)
+                .expect("self-contained draft plans cleanly");
+            assert!(plan > 0, "pool {own}");
         }
     }
 
+    /// An in-file `qwen4exp` MTP layer (`blk.4.*` inside the target GGUF, e.g.
+    /// `Qwen4-35B-A3B-UD-Q4_K_XL` with Q5_K MTP weights, IQ4_NL `token_embd`,
+    /// Q6_K `output`, and `compress_ratios[4] == 4`) reads via `mtp_in_file`
+    /// and `MtpInputs::read(&target, &target, ...)`, requantizing K-quant weights
+    /// to Q8_0 in the plan.
+    #[test]
+    fn in_file_qwen4exp_mtp_reads_and_plans_q8_and_q5k() {
+        use super::super::place::{MtpInputs, MtpLoad, PlanInputs};
+        use super::mtp_in_file;
+        use crate::placement::workstation::HostRead;
+        use models::headpick::HeadSet;
+
+        let mut planned_bytes = Vec::new();
+        for (tag, mtp_ty, expect_requant) in [
+            ("mtp-infile-q8", Ty::Q8_0, false),
+            ("mtp-infile-q5k", Ty::Q5K, true),
+        ] {
+            let target = shaped_in_file_target(tag, mtp_ty);
+            let inputs = PlanInputs::describe_in(&target, (u64::MAX, HostRead::Given))
+                .expect("the target describes");
+            let spec = mtp_in_file(&target, &inputs.spec)
+                .expect("mtp_in_file reads")
+                .expect("target carries in-file MTP");
+            let DraftSpec::Mtp(d) = spec else {
+                panic!("expected Mtp draft");
+            };
+            assert!(matches!(d.source, MtpSource::InFile { layer: 4 }));
+            let mtp = MtpInputs::read(&target, &target, &inputs, HeadSet::Full)
+                .expect("in-file MTP inputs read");
+            let has_requant = mtp
+                .tensors
+                .iter()
+                .any(|t| matches!(t.load, MtpLoad::RequantQ8(_)));
+            assert_eq!(has_requant, expect_requant, "{tag}");
+            let bytes = mtp.card_bytes(64).expect("in-file MTP plans cleanly");
+            assert!(bytes > 0, "{tag}");
+            planned_bytes.push(bytes);
+            let path = target.shard_path(0).expect("shard").to_path_buf();
+            drop(target);
+            let _ = std::fs::remove_file(path);
+        }
+        assert_eq!(
+            planned_bytes[0], planned_bytes[1],
+            "Q5_K requantized to Q8_0 must reserve the exact same card_bytes as native Q8_0"
+        );
+    }
+
+    fn shaped_blk4_tensors(ty: Ty) -> Vec<(String, Vec<u64>, Ty)> {
+        let mut out: Vec<(String, Vec<u64>, Ty)> = vec![
+            ("blk.4.attn_q.weight".into(), vec![256, 512], ty),
+            ("blk.4.attn_k.weight".into(), vec![256, 128], ty),
+            ("blk.4.attn_v.weight".into(), vec![256, 128], ty),
+            ("blk.4.attn_output.weight".into(), vec![256, 256], ty),
+            ("blk.4.attn_q_norm.weight".into(), vec![64], Ty::F32),
+            ("blk.4.attn_k_norm.weight".into(), vec![64], Ty::F32),
+            ("blk.4.hc_attn_norm.weight".into(), vec![1024], Ty::F32),
+            (
+                "blk.4.hc_attn_down_inject.weight".into(),
+                vec![1024, 260],
+                ty,
+            ),
+            ("blk.4.hc_attn_up.weight".into(), vec![256, 1024], ty),
+            ("blk.4.hc_ffn_norm.weight".into(), vec![1024], Ty::F32),
+            (
+                "blk.4.hc_ffn_down_inject.weight".into(),
+                vec![1024, 260],
+                ty,
+            ),
+            ("blk.4.hc_ffn_up.weight".into(), vec![256, 1024], ty),
+            ("blk.4.ffn_gate_inp.weight".into(), vec![256, 8], Ty::F32),
+            ("blk.4.ffn_gate_inp_shexp.weight".into(), vec![256], Ty::F32),
+            ("blk.4.ffn_gate_shexp.weight".into(), vec![256, 256], ty),
+            ("blk.4.ffn_up_shexp.weight".into(), vec![256, 256], ty),
+            ("blk.4.ffn_down_shexp.weight".into(), vec![256, 256], ty),
+            ("blk.4.ffn_gate_exps.weight".into(), vec![256, 256, 8], ty),
+            ("blk.4.ffn_up_exps.weight".into(), vec![256, 256, 8], ty),
+            ("blk.4.ffn_down_exps.weight".into(), vec![256, 256, 8], ty),
+            ("blk.4.nextn.eh_proj.weight".into(), vec![512, 256], ty),
+            ("blk.4.nextn.enorm.weight".into(), vec![256], Ty::F32),
+            ("blk.4.nextn.hnorm.weight".into(), vec![1024], Ty::F32),
+            (
+                "blk.4.nextn.hc_head_norm.weight".into(),
+                vec![1024],
+                Ty::F32,
+            ),
+            (
+                "blk.4.nextn.hc_head_down.weight".into(),
+                vec![1024, 256],
+                ty,
+            ),
+            ("blk.4.nextn.hc_head_up.weight".into(), vec![256, 1024], ty),
+            (
+                "blk.4.indexer.q_proj.weight".into(),
+                vec![256, 64],
+                Ty::Bf16,
+            ),
+            (
+                "blk.4.indexer.k_proj.weight".into(),
+                vec![256, 16],
+                Ty::Bf16,
+            ),
+            ("blk.4.indexer.q_norm.weight".into(), vec![16], Ty::F32),
+            ("blk.4.indexer.k_norm.weight".into(), vec![16], Ty::F32),
+        ];
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn shaped_pair(
+        tag: &str,
+        ratio: i32,
+        ty: Ty,
+        include_globals: bool,
+    ) -> (gguf::Split, gguf::Split) {
+        let mut tk = keys();
+        for (k, v) in tk.iter_mut() {
+            match *k {
+                "embedding_length" => *v = V::U32(256),
+                "embedding_length_per_layer_input" => *v = V::U32(64),
+                "attention.key_length" | "attention.value_length" => *v = V::U32(64),
+                "hyper_connection.low_rank" => *v = V::U32(256),
+                "expert_feed_forward_length" | "expert_shared_feed_forward_length" => {
+                    *v = V::U32(256)
+                }
+                _ => {}
+            }
+        }
+        let mut tt: Vec<(String, Vec<u64>, Ty)> = target_tensors()
+            .into_iter()
+            .map(|(n, d, t)| {
+                let d = match n.as_str() {
+                    "token_embd.weight" | "output.weight" => vec![256, 2],
+                    "per_layer_token_embd.weight" => vec![64, 20],
+                    "blk.3.attn_q.weight" => vec![256, 512],
+                    _ => d,
+                };
+                let t = match n.as_str() {
+                    "output.weight" => Ty::Q6K,
+                    _ => t,
+                };
+                (n, d, t)
+            })
+            .collect();
+        tt.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut dk = draft_keys();
+        for (k, v) in dk.iter_mut() {
+            match *k {
+                "embedding_length" => *v = V::U32(256),
+                "attention.key_length" | "attention.value_length" => *v = V::U32(64),
+                "hyper_connection.low_rank" => *v = V::U32(256),
+                "expert_feed_forward_length" | "expert_shared_feed_forward_length" => {
+                    *v = V::U32(256)
+                }
+                "attention.compress_ratios" => *v = V::I32s(vec![0, 0, 0, 4, ratio]),
+                _ => {}
+            }
+        }
+        if include_globals {
+            dk = with(dk, "nextn_shared_target_tensors", Some(V::Bool(false)));
+        }
+        let mut dt = shaped_blk4_tensors(ty);
+        if include_globals {
+            dt.push((EMBEDDING.into(), vec![256, 2], Ty::Q8_0));
+            dt.push((HEAD.into(), vec![256, 2], Ty::Q8_0));
+        }
+        let tp = header_typed(&format!("{tag}-t"), "qwen4exp", &tk, &tokens(), &tt);
+        let dp = header_typed(&format!("{tag}-d"), "qwen4exp", &dk, &tokens(), &dt);
+        (
+            gguf::Split::open(&tp).expect("target opens"),
+            gguf::Split::open(&dp).expect("draft opens"),
+        )
+    }
+
+    fn shaped_in_file_target(tag: &str, mtp_ty: Ty) -> gguf::Split {
+        let mut tk = keys();
+        for (k, v) in tk.iter_mut() {
+            match *k {
+                "block_count" => *v = V::U32(5),
+                "embedding_length" => *v = V::U32(256),
+                "embedding_length_per_layer_input" => *v = V::U32(64),
+                "attention.key_length" | "attention.value_length" => *v = V::U32(64),
+                "hyper_connection.low_rank" => *v = V::U32(256),
+                "expert_feed_forward_length" | "expert_shared_feed_forward_length" => {
+                    *v = V::U32(256)
+                }
+                "attention.compress_ratios" => *v = V::I32s(vec![0, 0, 0, 4, 4]),
+                _ => {}
+            }
+        }
+        tk.push(("nextn_predict_layers", V::U32(1)));
+        let mut tt: Vec<(String, Vec<u64>, Ty)> = target_tensors()
+            .into_iter()
+            .map(|(n, d, t)| {
+                let d = match n.as_str() {
+                    "token_embd.weight" | "output.weight" => vec![256, 2],
+                    "per_layer_token_embd.weight" => vec![64, 20],
+                    "blk.3.attn_q.weight" => vec![256, 512],
+                    _ => d,
+                };
+                let t = match n.as_str() {
+                    "token_embd.weight" => Ty::Iq4Nl,
+                    "output.weight" => Ty::Q6K,
+                    _ => t,
+                };
+                (n, d, t)
+            })
+            .collect();
+        tt.extend(shaped_blk4_tensors(mtp_ty));
+        let tp = header_typed(tag, "qwen4exp", &tk, &tokens(), &tt);
+        gguf::Split::open(&tp).expect("in-file target opens")
+    }
+
+    // PIN(2026-12-08): flipped `mtp-r4-sel` from refused to admitted as dense attention —
+    // official `Qwen4-35B-A3B` files carry `compress_ratios = 4` on the MTP layer, which `Mtp38`
+    // runs with dense attention leaving `INDEXER_STEMS` unread.
     /// An array of the main layers' values makes the layer inherit the last one's.
     #[test]
     fn a_ratio_array_of_the_main_layers_inherits_the_last() {
@@ -1345,10 +1633,10 @@ mod tests {
             "attention.compress_ratios",
             Some(V::I32s(vec![0, 0, 0, 4])),
         );
-        c.refused(
-            "mtp-r4-sel",
-            "gives the MTP layer 4 a pool of 4: a selecting MTP layer is not built",
-        );
+        assert!(dense(
+            &c.read("mtp-r4-sel")
+                .expect("inherited positive ratio is admitted as dense")
+        ));
         let mut c = Case::shared();
         c.kv = with(
             c.kv,
@@ -1583,19 +1871,39 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The embedding reads Q8_0 or BF16 whatever the head: a Q6_K
-    /// `token_embd` is refused by name.
+    // PIN(2026-12-08): flipped from refusing `Q6_K` `token_embd.weight` to admitting every card
+    // embedding format (`kernels::embed`, including `Q6_K` and `IQ4_NL` shipped in official
+    // `Qwen4-35B-A3B-UD-Q4_K_XL`); `F32` remains refused by name.
+    /// The embedding admits every card embedding format (`kernels::embed`,
+    /// including Q6_K and IQ4_NL used by Qwen4-35B-A3B UD-Q4_K_XL); an
+    /// unsupported format like F32 is refused by name.
     #[test]
-    fn a_q6_k_token_embd_is_still_refused() {
+    fn kquant_and_iq4nl_token_embd_are_admitted_and_f32_is_refused() {
+        for (tag, ty) in [("mtp-temb-q6k", Ty::Q6K), ("mtp-temb-iq4nl", Ty::Iq4Nl)] {
+            let mut c = Case::wide();
+            for t in &mut c.target {
+                if t.0 == EMBEDDING {
+                    t.2 = ty;
+                }
+            }
+            let m = c.read(tag).expect("the draft reads");
+            assert_eq!(
+                borrows_of(&m),
+                Borrows {
+                    embedding: true,
+                    head: true
+                }
+            );
+        }
         let mut c = Case::wide();
         for t in &mut c.target {
             if t.0 == EMBEDDING {
-                t.2 = Ty::Q6K;
+                t.2 = Ty::F32;
             }
         }
         c.refused(
-            "mtp-temb-q6k",
-            "tensor token_embd.weight: is q6_K [256, 2] in the target's file",
+            "mtp-temb-f32",
+            "tensor token_embd.weight: is f32 [256, 2] in the target's file",
         );
     }
 

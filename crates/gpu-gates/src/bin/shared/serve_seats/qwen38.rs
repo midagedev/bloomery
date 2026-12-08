@@ -1975,7 +1975,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let census = gpu_census::census()?;
     let draft_at = a.flag.unwrap_or(Place38::A);
     let path = ref_model_path()?;
-    let (draft_path, draft_from) = draft_file(levers.mtp_draft(), &path);
+    let (mut draft_path, mut draft_from) = draft_file(levers.mtp_draft(), &path);
     // A draft path that is a directory is a checkpoint folder's MTP layer, the target's or another's.
     let draft_in_folder = draft_path.is_dir();
     let draft_looked = draft_places(&path);
@@ -2039,14 +2039,41 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // directories of another's files (the 49-block sidecar of Qwen3.8-Flash-Next beside a
     // 40-layer Qwen4-35B-A3B), and an unset draft never refuses a start. A file a lever names
     // is the user's word and its refusal ends the start at the load.
-    let unfit = (draft_from.is_found() && draft_asked(&levers)?.is_none() && draft_path.is_file())
-        .then(|| {
-            open_draft(&draft_path, draft_from)
+    let mut unfit =
+        (draft_from.is_found() && draft_asked(&levers)?.is_none() && draft_path.is_file())
+            .then(|| {
+                open_draft(&draft_path, draft_from)
+                    .and_then(|d| Ok(MtpInputs::read(&d, &split, &inputs, HeadSet::Full)?))
+                    .err()
+                    .map(|e| e.to_string())
+            })
+            .flatten();
+    // When no explicit lever or beside sidecar matched (e.g. a Qwen4-35B-A3B GGUF
+    // carrying its own built-in `blk.40.*` MTP layer without a separate sidecar,
+    // or whose family fallback is Qwen3.8's 49-block sidecar), fall back to the
+    // target GGUF's own in-file MTP layer if present.
+    let family_unfit = matches!(draft_from, DraftFrom::Family(_))
+        && (!draft_path.is_file()
+            || unfit.is_some()
+            || open_draft(&draft_path, draft_from)
                 .and_then(|d| Ok(MtpInputs::read(&d, &split, &inputs, HeadSet::Full)?))
-                .err()
-                .map(|e| e.to_string())
-        })
-        .flatten();
+                .is_err());
+    if levers.mtp_draft().is_none()
+        && !path.is_dir()
+        && family_unfit
+        && model::arch::qwen35moe::mtp::mtp_in_file(&split, &inputs.spec)?.is_some()
+    {
+        draft_path = path.clone();
+        draft_from = DraftFrom::Beside;
+        unfit = draft_asked(&levers)?
+            .is_none()
+            .then(|| {
+                MtpInputs::read(&split, &split, &inputs, HeadSet::Full)
+                    .err()
+                    .map(|e| e.to_string())
+            })
+            .flatten();
+    }
     let (mtp, draft_off) = draft38(
         &levers,
         draft_at,

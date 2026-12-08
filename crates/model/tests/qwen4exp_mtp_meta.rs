@@ -764,3 +764,79 @@ fn hw_qwen4exp_bp_mtp_plan() {
         b.join("\n  ")
     );
 }
+
+/// Real-file Qwen4-35B-A3B MTP check: both the standalone Q8_0 sidecar
+/// (`mtp-Qwen4-35B-A3B-Q8_0.gguf`, carrying its own global matrices and
+/// `compress_ratios[40] == 4`) and the target's built-in in-file `blk.40.*`
+/// (Q5_K requantized to Q8_0 in the plan, with `IQ4_NL` `token_embd` and
+/// `Q6_K` `output`) read and plan with zero violations.
+///
+/// Set `QWEN4_TARGET` (e.g. `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`) and
+/// optionally `QWEN4_MTP` (e.g. `mtp-Qwen4-35B-A3B-Q8_0.gguf`).
+#[test]
+#[ignore = "needs real Qwen4-35B-A3B GGUF files (set QWEN4_TARGET and optionally QWEN4_MTP)"]
+fn hw_qwen4_35b_mtp_plan() {
+    use model::arch::models::headpick::HeadSet;
+    use model::arch::qwen35moe::mtp::{BorrowedHead, mtp_in_file};
+    use model::arch::qwen35moe::place::{MtpInputs, MtpLoad, PlanInputs};
+    use model::placement::workstation::HostRead;
+
+    let target_path = std::env::var("QWEN4_TARGET").expect("set QWEN4_TARGET");
+    let target = Split::open(&target_path).unwrap_or_else(|e| panic!("open {target_path}: {e}"));
+    let inputs = PlanInputs::describe_in(&target, (256u64 << 30, HostRead::Given))
+        .expect("Qwen4-35B-A3B target describes");
+
+    // 1. In-file `blk.40.*` inside the target GGUF.
+    let in_spec = mtp_in_file(&target, &inputs.spec)
+        .expect("mtp_in_file reads")
+        .expect("Qwen4-35B-A3B target carries blk.40.*");
+    let DraftSpec::Mtp(in_draft) = in_spec else {
+        panic!("expected Mtp draft");
+    };
+    assert_eq!(in_draft.index, 40);
+    assert_eq!(in_draft.hidden, 2048);
+    assert!(matches!(in_draft.source, MtpSource::InFile { layer: 40 }));
+    let in_mtp = MtpInputs::read(&target, &target, &inputs, HeadSet::Full)
+        .expect("in-file Qwen4 MTP inputs read");
+    assert_eq!(in_mtp.borrowed_head, BorrowedHead::Q6K);
+    let in_requant = in_mtp
+        .tensors
+        .iter()
+        .filter(|t| matches!(t.load, MtpLoad::RequantQ8(_)))
+        .count();
+    let in_bytes = in_mtp
+        .card_bytes(8192)
+        .expect("in-file Qwen4 MTP plans at ctx 8192");
+    println!(
+        "Qwen4 in-file blk.40: requant_tensors={in_requant} card_bytes@8k={in_bytes} ({:.2} GiB)",
+        in_bytes as f64 / (1u64 << 30) as f64
+    );
+    assert!(in_bytes > 0);
+
+    // 2. Standalone self-contained sidecar (`mtp-Qwen4-35B-A3B-Q8_0.gguf`).
+    if let Ok(mtp_path) = std::env::var("QWEN4_MTP") {
+        let draft = Split::open(&mtp_path).unwrap_or_else(|e| panic!("open {mtp_path}: {e}"));
+        let sc_mtp = MtpInputs::read(&draft, &target, &inputs, HeadSet::Full)
+            .expect("standalone Qwen4 MTP sidecar reads");
+        assert_eq!(sc_mtp.draft.index, 40);
+        assert_eq!(sc_mtp.draft.hidden, 2048);
+        assert!(
+            !sc_mtp
+                .model
+                .tensors
+                .iter()
+                .any(|t| t.name == "token_embd.weight" || t.name == "output.weight"),
+            "sidecar global matrices must stay off card"
+        );
+        let sc_bytes = sc_mtp
+            .card_bytes(8192)
+            .expect("standalone Qwen4 MTP sidecar plans at ctx 8192");
+        println!(
+            "Qwen4 sidecar {mtp_path}: card_bytes@8k={sc_bytes} ({:.2} GiB)",
+            sc_bytes as f64 / (1u64 << 30) as f64
+        );
+        assert!(sc_bytes > 0);
+        // Requantized in-file Q5_K->Q8_0 and native Q8_0 sidecar have identical card footprint!
+        assert_eq!(in_bytes, sc_bytes);
+    }
+}

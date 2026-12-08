@@ -511,7 +511,7 @@ mod cli {
     use model::placement::workstation::{self, HostRead};
     use model::placement::{Device, Machine, Plan, PlanLevers};
     use refset::arch::qwen4exp::VERIFIED_POSITIONS;
-    use refset::arch::qwen4exp::mtp::{draft_file, draft_places};
+    use refset::arch::qwen4exp::mtp::{DraftFrom, draft_file, draft_places};
     use runtime::width::{Choosing, Chosen as _, Mode as WidthMode, Stats};
     use runtime::{
         Advance, Committed, Draft, Exhausted, Forced, Lookup, PassSink, Picked, Speculative, Stop,
@@ -1435,15 +1435,37 @@ mod cli {
         !place.tier_cards().is_empty()
     }
 
-    /// The MTP draft's plan inputs: the draft file `draft_file` picks, its
-    /// head `head_list::head_rows_of`'s.
-    fn mtp_inputs38(
+    /// Open the MTP draft split for `file` (`target` its path): `draft_file` first,
+    /// falling back to `file` itself when the family path does not fit and `file`
+    /// carries an in-file `qwen4exp` MTP layer (`blk.{n_trunk}.*`).
+    fn open_mtp_draft38(
         levers: &Levers,
+        target: &Path,
         file: &Split,
         inputs: &PlanInputs,
-    ) -> Result<MtpInputs, GateError> {
-        let head = head_rows_of(levers.mtp_head_rows(), file, inputs.spec.vocab)?;
-        let (draft_path, from) = draft_file(levers.mtp_draft(), &ref_model_path()?);
+    ) -> Result<(Split, PathBuf, DraftFrom), GateError> {
+        let (draft_path, from) = draft_file(levers.mtp_draft(), target);
+        if levers.mtp_draft().is_none() && matches!(from, DraftFrom::Family(_)) {
+            let family_ok = draft_path.is_file()
+                && Split::open(&draft_path)
+                    .ok()
+                    .and_then(|d| {
+                        MtpInputs::read(
+                            &d,
+                            file,
+                            inputs,
+                            model::arch::models::headpick::HeadSet::Full,
+                        )
+                        .ok()
+                    })
+                    .is_some();
+            if !family_ok && model::arch::qwen35moe::mtp::mtp_in_file(file, &inputs.spec)?.is_some()
+            {
+                let in_file = Split::open(target)
+                    .map_err(|e| format!("open the in-file MTP draft {}: {e}", target.display()))?;
+                return Ok((in_file, target.to_path_buf(), DraftFrom::Beside));
+            }
+        }
         let draft_split = Split::open(&draft_path).map_err(|e| {
             format!(
                 "open the MTP draft {} ({}): {e}",
@@ -1451,6 +1473,19 @@ mod cli {
                 from.describe()
             )
         })?;
+        Ok((draft_split, draft_path, from))
+    }
+
+    /// The MTP draft's plan inputs: the draft file `draft_file` picks (or the
+    /// target's own in-file MTP layer), its head `head_list::head_rows_of`'s.
+    fn mtp_inputs38(
+        levers: &Levers,
+        file: &Split,
+        inputs: &PlanInputs,
+    ) -> Result<MtpInputs, GateError> {
+        let head = head_rows_of(levers.mtp_head_rows(), file, inputs.spec.vocab)?;
+        let target = ref_model_path()?;
+        let (draft_split, _, _) = open_mtp_draft38(levers, &target, file, inputs)?;
         Ok(MtpInputs::read(&draft_split, file, inputs, head.rows)?)
     }
 
@@ -2529,14 +2564,27 @@ mod cli {
             .into()),
             None => {
                 let target = ref_model_path()?;
-                let (file, from) = draft_file(levers.mtp_draft(), &target);
+                let (mut file, from) = draft_file(levers.mtp_draft(), &target);
                 let looked = draft_places(&target);
                 // A file the pick found by name must be a draft of this target (the shared
                 // draft of one model sits beside another's files); an unset draft never
                 // refuses a run, so a file the draft's reader declines is off with its why.
-                let unfit = (from.is_found() && file.is_file())
+                let mut unfit = (from.is_found() && file.is_file())
                     .then(|| unfit_draft(&target, &file))
                     .flatten();
+                if levers.mtp_draft().is_none()
+                    && matches!(from, DraftFrom::Family(_))
+                    && (!file.is_file() || unfit.is_some())
+                    && let Ok(ts) = Split::open(&target)
+                    && let Ok(inputs) = PlanInputs::describe(&ts)
+                    && matches!(
+                        model::arch::qwen35moe::mtp::mtp_in_file(&ts, &inputs.spec),
+                        Ok(Some(_))
+                    )
+                {
+                    file = target.clone();
+                    unfit = unfit_draft(&target, &file);
+                }
                 // The generation loop runs a window of ROWS rows only while
                 // they fit (`runtime::Stop::check`): at `e` tokens emitted the
                 // target stands at depth + e − 1, and the last check before
@@ -3213,14 +3261,8 @@ mod cli {
         let ub = ubatch_for(ctx)?;
         let head = head_rows_of(levers.mtp_head_rows(), &file, inputs.spec.vocab)?;
         let rows = head.rows.clone();
-        let (draft_path, from) = draft_file(levers.mtp_draft(), &ref_model_path()?);
-        let draft_split = Split::open(&draft_path).map_err(|e| {
-            format!(
-                "open the MTP draft {} ({}): {e}",
-                draft_path.display(),
-                from.describe()
-            )
-        })?;
+        let target = ref_model_path()?;
+        let (draft_split, _, _) = open_mtp_draft38(levers, &target, &file, &inputs)?;
         let mtp = MtpInputs::read(&draft_split, &file, &inputs, rows)?;
         let ctx_max = u64::try_from(ctx)?;
         let reserve = if tiered(place) {

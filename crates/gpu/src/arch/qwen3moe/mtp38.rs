@@ -149,7 +149,6 @@ use crate::{DeviceTensor, Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use gguf::quant::{GgmlType, dequant_row};
-use model::arch::models::MtpSource;
 use model::arch::models::headpick::HeadSet;
 use model::placement::Plan;
 use runtime::hc_gated::Geometry;
@@ -357,18 +356,6 @@ impl Mtp38 {
                 ),
             ));
         }
-        match &d.source {
-            MtpSource::File { borrows, .. } if borrows.embedding && borrows.head => {}
-            other => {
-                return Err(GpuError::shape(
-                    WHAT,
-                    format!(
-                        "source {other:?}: the load borrows the target's token_embd and output \
-                         (a shared draft file)"
-                    ),
-                ));
-            }
-        }
         let ctx = usize::try_from(plan.plan.ctx_max)
             .ok()
             .filter(|&c| c > 0)
@@ -399,11 +386,20 @@ impl Mtp38 {
             None => Weights::load_placed(stream, draft_file, &rows, 0, card_dontneed)?,
         };
         for t in &mtp.tensors {
-            if let model::arch::qwen35moe::place::MtpLoad::Widened(_) = t.load {
-                let name = model::arch::qwen35moe::place::mtp_widened(d.index, t.stem);
-                let dw = widened(stream, draft_file, t, d.index)?;
-                held_as_planned(&plan.draft, &name, dw.resident_bytes())?;
-                w.insert_derived(name, dw)?;
+            match t.load {
+                model::arch::qwen35moe::place::MtpLoad::Widened(_) => {
+                    let name = model::arch::qwen35moe::place::mtp_widened(d.index, t.stem);
+                    let dw = widened(stream, draft_file, t, d.index)?;
+                    held_as_planned(&plan.draft, &name, dw.resident_bytes())?;
+                    w.insert_derived(name, dw)?;
+                }
+                model::arch::qwen35moe::place::MtpLoad::RequantQ8(_) => {
+                    let planned_name = model::arch::qwen35moe::place::mtp_widened(d.index, t.stem);
+                    let dw = requant_q8(stream, draft_file, t, d.index)?;
+                    held_as_planned(&plan.draft, &planned_name, dw.resident_bytes())?;
+                    w.insert_derived(t.name(d.index), dw)?;
+                }
+                _ => {}
             }
         }
         let mut split_tail_bytes = 0u64;
@@ -906,8 +902,8 @@ fn held_as_planned(draft: &Plan<'_>, name: &str, bytes: usize) -> Result<(), Gpu
     }
 }
 
-/// Tensor `t` of layer `index` of `draft`, a Q8_0 matrix, decoded to f32 on
-/// the host and uploaded: rows × k f32, `k` the file's row width.
+/// Tensor `t` of layer `index` of `draft`, a Q8_0 or K-quant matrix, decoded
+/// to f32 on the host and uploaded: rows × k f32, `k` the file's row width.
 fn widened(
     stream: &CudaStream,
     draft: &Split,
@@ -918,10 +914,16 @@ fn widened(
     let (shard, info) = draft
         .find(&name)
         .ok_or_else(|| GpuError::tensor(WHAT, name.clone(), "in the draft file"))?;
-    if info.ty != GgmlType::Q8_0 {
+    if !matches!(
+        info.ty,
+        GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+    ) {
         return Err(GpuError::shape(
             WHAT,
-            format!("{name} is {}; the load widens a Q8_0 tensor", info.ty),
+            format!(
+                "{name} is {}; the load widens a Q8_0 or K-quant tensor",
+                info.ty
+            ),
         ));
     }
     let g = draft
@@ -933,6 +935,77 @@ fn widened(
     dequant_row(info.ty, g.data(info)?, &mut vals).map_err(::model::ModelError::from)?;
     Ok(DevWeight::F32 {
         w: DeviceTensor::upload(stream, &vals, rows, k)?,
+        k,
+    })
+}
+
+/// Tensor `t` of layer `index` of `draft`, a K-quant (Q4_K/Q5_K/Q6_K) or BF16
+/// matrix/stack, decoded row-by-row on the host and packed into `DevWeight::Q8_0`
+/// planes so the MTP layer runs on the existing Q8_0 kernels.
+fn requant_q8(
+    stream: &CudaStream,
+    draft: &Split,
+    t: &model::arch::qwen35moe::place::MtpTensor,
+    index: u32,
+) -> Result<DevWeight, GpuError> {
+    let name = t.name(index);
+    let (shard, info) = draft
+        .find(&name)
+        .ok_or_else(|| GpuError::tensor(WHAT, name.clone(), "in the draft file"))?;
+    if !matches!(
+        info.ty,
+        GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::BF16
+    ) {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "{name} is {}; the load requantizes Q4_K, Q5_K, Q6_K or BF16 to Q8_0",
+                info.ty
+            ),
+        ));
+    }
+    let g = draft
+        .shard(shard)
+        .ok_or_else(|| GpuError::shape(WHAT, format!("{name} names shard {shard}")))?;
+    let k = info.dims[0] as usize;
+    let rows = info.dims[1..].iter().product::<u64>() as usize;
+    if k == 0 || !k.is_multiple_of(32) {
+        return Err(GpuError::shape(
+            WHAT,
+            format!("{name} has width {k}; Q8_0 requires a positive multiple of 32"),
+        ));
+    }
+    let blck =
+        info.ty.blck_size().filter(|&b| b > 0).ok_or_else(|| {
+            GpuError::shape(WHAT, format!("{name} ({}) has no block size", info.ty))
+        })? as usize;
+    let tsz =
+        info.ty.type_size().ok_or_else(|| {
+            GpuError::shape(WHAT, format!("{name} ({}) has no type size", info.ty))
+        })? as usize;
+    let row_bytes = (k / blck) * tsz;
+    let raw = g.data(info)?;
+    let n_blocks_row = k / 32;
+    let qs_cols = k / 4;
+    let mut qs_host = Vec::with_capacity(rows * qs_cols);
+    let mut d_host = Vec::with_capacity(rows * n_blocks_row);
+    let mut row_f32 = vec![0.0f32; k];
+    for r in 0..rows {
+        let src = &raw[r * row_bytes..(r + 1) * row_bytes];
+        dequant_row(info.ty, src, &mut row_f32).map_err(::model::ModelError::from)?;
+        for chunk in row_f32.as_chunks::<32>().0 {
+            let blk = gguf::quant::quantize_q8_0(chunk);
+            let mut words = [0u32; 8];
+            for (j, &q) in blk.q.iter().enumerate() {
+                words[j / 4] |= u32::from(q as u8) << (8 * (j % 4));
+            }
+            qs_host.extend_from_slice(&words);
+            d_host.push(blk.d);
+        }
+    }
+    Ok(DevWeight::Q8_0 {
+        qs: DeviceTensor::upload(stream, &qs_host, rows, qs_cols)?,
+        d: DeviceTensor::upload(stream, &d_host, rows, n_blocks_row)?,
         k,
     })
 }

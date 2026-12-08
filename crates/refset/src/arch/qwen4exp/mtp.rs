@@ -27,8 +27,8 @@ pub static BESIDE: BesideDraft = BesideDraft {
     lever: MTP_LEVER,
 };
 
-/// The MTP draft file a run of `target` opens: [`BESIDE`]'s pick
-/// ([`BesideDraft::pick`]).
+/// The MTP draft file a run of `target` opens ([`BesideDraft::pick`], or
+/// `target` itself when it is a checkpoint directory and `set` is unset).
 #[must_use]
 pub fn draft_file(set: Option<&Path>, target: &Path) -> (PathBuf, DraftFrom) {
     if set.is_none() && target.is_dir() {
