@@ -203,19 +203,28 @@ fn check_conv(c: &KvConvParams<'_>) -> Result<(), DeviceError> {
         .ok_or_else(|| refuse(format!("the ring of {} rows wraps", c.ring_rows)))?;
     word(WHAT, "the ring length", ring)?;
     check_window_len(WHAT, "ring", c.ring.len(), ring)?;
-    let mut starts = vec![
-        ("k raw", c.k_raw.byte_range()?.start.get()),
-        ("v raw", c.v_raw.byte_range()?.start.get()),
-        ("wk", c.wk.byte_range()?.start.get()),
-        ("wv", c.wv.byte_range()?.start.get()),
-        ("ring", c.ring.byte_range()?.start.get()),
-    ];
-    if let (Some(k), Some(v)) = (&c.dyn_k, &c.dyn_v) {
-        starts.push(("dynamic key taps", k.byte_range()?.start.get()));
-        starts.push(("dynamic value taps", v.byte_range()?.start.get()));
-    }
-    for (name, start) in starts {
+    for (name, start) in [
+        ("k raw", c.k_raw.byte_offset()?.get()),
+        ("v raw", c.v_raw.byte_offset()?.get()),
+        ("wk", c.wk.byte_offset()?.get()),
+        ("wv", c.wv.byte_offset()?.get()),
+        ("ring", c.ring.byte_offset()?.get()),
+    ] {
         check_weights_align(WHAT, name, start, WeightAlign::Float4)?;
+    }
+    if let (Some(k), Some(v)) = (&c.dyn_k, &c.dyn_v) {
+        check_weights_align(
+            WHAT,
+            "dynamic key taps",
+            k.byte_offset()?.get(),
+            WeightAlign::Float4,
+        )?;
+        check_weights_align(
+            WHAT,
+            "dynamic value taps",
+            v.byte_offset()?.get(),
+            WeightAlign::Float4,
+        )?;
     }
     Ok(())
 }
@@ -262,20 +271,25 @@ impl Kernels {
             c.pos,
             conv_scale(c.taps, heads > 0).to_bits(),
         ];
-        let words: Vec<[u8; 4]> = clip.into_iter().chain(tail).map(u32::to_ne_bytes).collect();
+        let mut words = [[0u8; 4]; 14];
+        for (dst, w) in words.iter_mut().zip(clip.into_iter().chain(tail)) {
+            *dst = w.to_ne_bytes();
+        }
         encoder.set_pipeline(&self.ink2.qk_clip_conv);
         let mut slot = Bindings::new(encoder);
         bind_clip(&mut slot, &p.clip)?;
-        slot.set(Binding::bytes(words.as_flattened())?)?;
-        slot.set(p.clip.faults.binding())?;
-        slot.set(Binding::of(&c.k_raw)?)?;
-        slot.set(Binding::of(&c.v_raw)?)?;
-        slot.set(Binding::of(&c.wk)?)?;
-        slot.set(Binding::of(&c.wv)?)?;
-        // A static visit binds the filters where the taps would be, as conv_res does.
-        slot.set(Binding::of(c.dyn_k.as_ref().unwrap_or(&c.wk))?)?;
-        slot.set(Binding::of(c.dyn_v.as_ref().unwrap_or(&c.wv))?)?;
-        slot.set(Binding::of_mut(&c.ring)?)?;
+        slot.set_all(&[
+            Binding::bytes(pack(&words))?,
+            p.clip.faults.binding(),
+            Binding::of(&c.k_raw)?,
+            Binding::of(&c.v_raw)?,
+            Binding::of(&c.wk)?,
+            Binding::of(&c.wv)?,
+            // A static visit binds the filters where the taps would be, as conv_res does.
+            Binding::of(c.dyn_k.as_ref().unwrap_or(&c.wk))?,
+            Binding::of(c.dyn_v.as_ref().unwrap_or(&c.wv))?,
+            Binding::of_mut(&c.ring)?,
+        ])?;
         slot.dispatch_groups(CLIP_GROUPS, 1, CLIP_THREADS)
     }
 }

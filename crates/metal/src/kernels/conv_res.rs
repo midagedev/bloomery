@@ -154,13 +154,15 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.ink2.conv_res);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.w)?)?;
-        slot.set(Binding::of(p.dyn_taps.as_ref().unwrap_or(&p.w))?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::of_mut(&p.ring)?)?;
-        slot.set(Binding::bytes(pack(&words))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.x)?,
+            Binding::of(&p.w)?,
+            Binding::of(p.dyn_taps.as_ref().unwrap_or(&p.w))?,
+            Binding::of_mut(&p.y)?,
+            Binding::of_mut(&p.ring)?,
+            Binding::bytes(pack(&words))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups(conv_groups(p.d), units, CONV_THREADS)
     }
 }

@@ -57,7 +57,7 @@ use crate::kernels::{
     RouterSigmoidNormParams, RouterSigmoidParams, SegParams, Segment, SituParams, TailConv,
     segments_for_window,
 };
-use crate::stream::{MetalStream, Recording};
+use crate::stream::{MetalStream, Recording, Settled};
 
 /// The query, key and relative rows' widths of a visit.
 pub(super) const Q_ROWS: usize = 3072;
@@ -190,7 +190,7 @@ impl Walk<'_> {
         mut taps: Option<TapSink<'_>>,
         mut routes: Option<Routes<'_>>,
         mut inputs: Option<Inputs<'_>>,
-    ) -> Result<(u32, EncodeCount), SessionError> {
+    ) -> Result<(u32, EncodeCount, Settled), SessionError> {
         if inputs.is_some() && taps.is_none() {
             return Err(refuse(
                 "a step whose visits start from given rows reads every visit back",
@@ -275,11 +275,11 @@ impl Walk<'_> {
         let (rec, encoded) = tr.finish();
         count += encoded;
         let stamps = self.trace.as_ref().map(|_| rec.stamps());
-        stream.submit(rec)?;
+        let signalled = stream.submit_signalled(rec)?;
         if let (Some(t), Some(stamps)) = (self.trace.as_deref_mut(), stamps) {
             t.committed(stamps);
         }
-        stream.sync()?;
+        let settled = stream.settle(signalled)?;
         if let Some(t) = self.trace.as_deref_mut() {
             t.woke();
         }
@@ -289,7 +289,7 @@ impl Walk<'_> {
             .step_id
             .pages()
             .read_at(Elems(0), &mut pick)?;
-        Ok((pick[0], count))
+        Ok((pick[0], count, settled))
     }
 
     /// Every visit's groups and the head's on one encoder, in the order
@@ -412,9 +412,10 @@ impl Walk<'_> {
         // read nothing the other writes, then the controllers.
         enc.tag(Kind::Mix);
         let mut inputs = [Src::Rows(stream_at); 3];
-        let mut launches = Vec::with_capacity(2);
+        let mut attn_mix = None;
+        let mut msg_mix = None;
         if let (Some((_, nq)), Some(query)) = (&p.attn_query, &lb.attn_query) {
-            launches.push(ResMixParams {
+            attn_mix = Some(ResMixParams {
                 n,
                 nq: *nq,
                 m: 1,
@@ -447,7 +448,7 @@ impl Walk<'_> {
                 .ok_or_else(|| refuse("a message visit before any pass ended"))?
                 * m
                 * n;
-            launches.push(ResMixParams {
+            msg_mix = Some(ResMixParams {
                 n,
                 nq: 4,
                 m: 1,
@@ -466,9 +467,11 @@ impl Walk<'_> {
                 layer,
             });
         }
-        let mixed = !launches.is_empty();
-        if mixed {
-            k.res_mix_batch(enc, &launches)?;
+        let mixed = attn_mix.is_some() || msg_mix.is_some();
+        match (attn_mix, msg_mix) {
+            (Some(a), Some(b)) => k.res_mix_batch(enc, &[a, b])?,
+            (Some(a), None) | (None, Some(a)) => k.res_mix_batch(enc, &[a])?,
+            (None, None) => {}
         }
         if mixed {
             // Hazard: the mixes and the messages, the controllers' and the

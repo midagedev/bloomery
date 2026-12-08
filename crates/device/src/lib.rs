@@ -143,6 +143,7 @@ impl Elems {
     pub const ZERO: Self = Self(0);
 
     /// The count as a plain number.
+    #[inline]
     #[must_use]
     pub fn get(self) -> usize {
         self.0
@@ -150,29 +151,47 @@ impl Elems {
 
     /// The bytes `self` elements of `T` take, refused by name when the
     /// product wraps.
+    #[inline]
     pub fn bytes_of<T: Elem>(self) -> Result<Bytes, DeviceError> {
         let size = size_of::<T>();
-        self.0
-            .checked_mul(size)
-            .map(Bytes)
-            .ok_or_else(|| DeviceError::Range {
-                what: "elems",
-                detail: format!("{} elements of {size} bytes wrap", self.0),
-            })
+        match self.0.checked_mul(size) {
+            Some(n) => Ok(Bytes(n)),
+            None => Err(elems_bytes_wrap(self.0, size)),
+        }
     }
 
     /// The sum, or `None` when it would wrap.
+    #[inline]
     #[must_use]
     pub fn checked_add(self, other: Self) -> Option<Self> {
         self.0.checked_add(other.0).map(Self)
     }
 
     /// The sum, refused by name when it would wrap.
+    #[inline]
     pub fn try_add(self, other: Self) -> Result<Self, DeviceError> {
-        self.checked_add(other).ok_or_else(|| DeviceError::Range {
-            what: "elems",
-            detail: format!("{} + {} element counts wrap", self.0, other.0),
-        })
+        match self.checked_add(other) {
+            Some(sum) => Ok(sum),
+            None => Err(elems_add_wrap(self.0, other.0)),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn elems_bytes_wrap(n: usize, size: usize) -> DeviceError {
+    DeviceError::Range {
+        what: "elems",
+        detail: format!("{n} elements of {size} bytes wrap"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn elems_add_wrap(a: usize, b: usize) -> DeviceError {
+    DeviceError::Range {
+        what: "elems",
+        detail: format!("{a} + {b} element counts wrap"),
     }
 }
 
@@ -185,6 +204,7 @@ impl Bytes {
     pub const ZERO: Self = Self(0);
 
     /// The count as a plain number.
+    #[inline]
     #[must_use]
     pub fn get(self) -> usize {
         self.0
@@ -192,6 +212,7 @@ impl Bytes {
 
     /// The elements `self` bytes hold, or `None` when they do not divide into
     /// whole elements of `T`.
+    #[inline]
     #[must_use]
     pub fn elems_of<T: Elem>(self) -> Option<Elems> {
         let size = size_of::<T>();
@@ -305,45 +326,67 @@ impl std::error::Error for DeviceError {
 /// rule: every backend's `Buffer::window` and [`Window::sub`] go through it,
 /// so a window past the end, or one whose end wraps, is refused by name and
 /// never clamped.
+#[inline]
 pub fn check_window(
     of: &'static str,
     total: Elems,
     at: Elems,
     len: Elems,
 ) -> Result<(), DeviceError> {
-    let end = at.checked_add(len).ok_or_else(|| DeviceError::Range {
-        what: "window",
-        detail: format!("elements {} and a length of {} wrap", at.get(), len.get()),
-    })?;
+    let Some(end) = at.checked_add(len) else {
+        return Err(window_wrap(at, len));
+    };
     if end > total {
-        return Err(DeviceError::Range {
-            what: "window",
-            detail: format!(
-                "elements {}..{} pass the {of}'s {} elements",
-                at.get(),
-                end.get(),
-                total.get()
-            ),
-        });
+        return Err(window_past(of, total, at, end));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn window_wrap(at: Elems, len: Elems) -> DeviceError {
+    DeviceError::Range {
+        what: "window",
+        detail: format!("elements {} and a length of {} wrap", at.get(), len.get()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn window_past(of: &'static str, total: Elems, at: Elems, end: Elems) -> DeviceError {
+    DeviceError::Range {
+        what: "window",
+        detail: format!(
+            "elements {}..{} pass the {of}'s {} elements",
+            at.get(),
+            end.get(),
+            total.get()
+        ),
+    }
 }
 
 /// The refusal of a copy whose two sides differ in length: `got` host or
 /// window elements against the `want` of the window they are copied to or
 /// from. The one owner of the length rule of [`Device::read`],
 /// [`Device::write`], [`Device::copy`] and the shared pages.
+#[inline]
 pub fn check_len(what: &'static str, got: usize, want: Elems) -> Result<(), DeviceError> {
     if got != want.get() {
-        return Err(DeviceError::Range {
-            what,
-            detail: format!(
-                "{got} elements do not match the window's {} elements",
-                want.get()
-            ),
-        });
+        return Err(len_mismatch(what, got, want));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn len_mismatch(what: &'static str, got: usize, want: Elems) -> DeviceError {
+    DeviceError::Range {
+        what,
+        detail: format!(
+            "{got} elements do not match the window's {} elements",
+            want.get()
+        ),
+    }
 }
 
 /// The bytes a new buffer of `n` elements of `T` takes: a buffer of no
@@ -505,25 +548,36 @@ impl<'a, T: Elem, D: Device> Window<'a, T, D> {
     }
 
     /// The window's length in elements.
+    #[inline]
     #[must_use]
     pub fn len(self) -> Elems {
         self.len
     }
 
     /// Whether the window holds no elements.
+    #[inline]
     #[must_use]
     pub fn is_empty(self) -> bool {
         self.len == Elems::ZERO
     }
 
+    /// The window's byte offset inside the buffer it was taken from, refused
+    /// by name when the byte count wraps.
+    #[inline]
+    pub fn byte_offset(self) -> Result<Bytes, DeviceError> {
+        self.at.bytes_of::<T>()
+    }
+
     /// The window's byte range inside the buffer it was taken from, refused
     /// by name when a byte count wraps.
+    #[inline]
     pub fn byte_range(self) -> Result<Range<Bytes>, DeviceError> {
         byte_range_of::<T>(self.at, self.len)
     }
 
     /// The elements `at..at+len` of this window; outside it is refused by
     /// name ([`check_window`]).
+    #[inline]
     pub fn sub(self, at: Elems, len: Elems) -> Result<Self, DeviceError> {
         check_window("window", self.len, at, len)?;
         Ok(Self {
@@ -554,6 +608,7 @@ impl<'a, T: Elem, D: Device> Window<'a, T, D> {
 
     /// The window as a kernel binds it, for as long as this window is
     /// borrowed.
+    #[inline]
     #[must_use]
     pub fn raw(&self) -> &D::Raw {
         &self.raw
@@ -584,19 +639,29 @@ impl<'a, T: Elem, D: Device> WindowMut<'a, T, D> {
     }
 
     /// The window's length in elements.
+    #[inline]
     #[must_use]
     pub fn len(&self) -> Elems {
         self.len
     }
 
     /// Whether the window holds no elements.
+    #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len == Elems::ZERO
     }
 
+    /// The window's byte offset inside the buffer it was taken from, refused
+    /// by name when the byte count wraps.
+    #[inline]
+    pub fn byte_offset(&self) -> Result<Bytes, DeviceError> {
+        self.at.bytes_of::<T>()
+    }
+
     /// The window's byte range inside the buffer it was taken from, refused
     /// by name when a byte count wraps.
+    #[inline]
     pub fn byte_range(&self) -> Result<Range<Bytes>, DeviceError> {
         byte_range_of::<T>(self.at, self.len)
     }
@@ -679,6 +744,7 @@ impl<'a, T: Elem, D: Device> WindowMut<'a, T, D> {
 
     /// The window as a kernel binds it, for as long as this window is
     /// borrowed.
+    #[inline]
     #[must_use]
     pub fn raw(&self) -> &D::Raw {
         &self.raw
@@ -686,6 +752,7 @@ impl<'a, T: Elem, D: Device> WindowMut<'a, T, D> {
 }
 
 /// The byte range of elements `at..at+len` of `T`.
+#[inline]
 fn byte_range_of<T: Elem>(at: Elems, len: Elems) -> Result<Range<Bytes>, DeviceError> {
     Ok(at.bytes_of::<T>()?..at.try_add(len)?.bytes_of::<T>()?)
 }

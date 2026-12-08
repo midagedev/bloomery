@@ -96,8 +96,6 @@ pub struct Session {
     poisoned: Option<Fault>,
     headless: bool,
     prefill: PrefillMode,
-    logits_host: Vec<f32>,
-    logits_fresh: bool,
     checkpoints: Checkpoints,
     ple_histories: BTreeMap<u32, History>,
     /// The images the sequence holds, on a session made to take them
@@ -158,7 +156,6 @@ impl Session {
         )
         .map_err(checkpoint_error)?;
 
-        let vocab = checked.vocab;
         Ok(Self {
             checked,
             kernels,
@@ -169,8 +166,6 @@ impl Session {
             poisoned: None,
             headless: false,
             prefill: PrefillMode::Batch,
-            logits_host: vec![0.0f32; vocab],
-            logits_fresh: false,
             checkpoints,
             ple_histories: BTreeMap::new(),
             media: None,
@@ -413,7 +408,6 @@ impl Session {
             )));
         }
         let run = run_media(self.media.as_ref(), self.pos, 1)?;
-        self.logits_fresh = false;
         self.headless = false;
         let res = ops::run_tokens(
             &self.checked,
@@ -458,7 +452,6 @@ impl Session {
         }
         let want_head = out == PassOut::Last;
         let run = run_media(self.media.as_ref(), self.pos, ids.len())?;
-        self.logits_fresh = false;
         let res = ops::run_tokens(
             &self.checked,
             &mut self.arena,
@@ -493,15 +486,10 @@ impl Session {
                 "the logits of a call that ran no head (a pass without one, or a cut)",
             ));
         }
-        if !self.logits_fresh {
-            self.arena
-                .scratch
-                .logits
-                .pages()
-                .read_at(Elems(0), &mut self.logits_host)?;
-            self.logits_fresh = true;
-        }
-        Ok(&self.logits_host)
+        // SAFETY: `ops::run_tokens` settles its command buffer before returning,
+        // so no device work writes `logits`, and the returned slice borrows
+        // `self`, preventing any concurrent step or reset.
+        Ok(unsafe { self.arena.scratch.logits.pages().as_slice() })
     }
 
     pub fn checkpoint_marks(&self, from: u32, to: u32) -> Vec<u32> {
@@ -628,7 +616,6 @@ impl Session {
         self.ple_histories
             .retain(|p, _| kept_positions.binary_search(p).is_ok());
         self.pos = n;
-        self.logits_fresh = false;
         self.headless = true;
         if let Some(m) = self.media.as_mut() {
             let rewrite = m.cut(n).map_err(refuse)?;
@@ -648,7 +635,6 @@ impl Session {
         self.ple_histories.clear();
         self.poisoned = None;
         self.pos = 0;
-        self.logits_fresh = false;
         self.headless = false;
         Ok(())
     }

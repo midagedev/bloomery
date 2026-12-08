@@ -469,11 +469,13 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.routed.f32w);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         // The entry is the dense GEMM's simdgroup tile on either path: its
         // grid is that tile's.
         let (x, y) = simdgroup_grid(p.rows.div_ceil(GEMM_ROWS), p.acts.div_ceil(GEMM_ACTS));
@@ -522,11 +524,13 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.routed.select);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.logits)?)?;
-        slot.set(Binding::of_mut(&p.ids)?)?;
-        slot.set(Binding::of_mut(&p.weights)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.logits)?,
+            Binding::of_mut(&p.ids)?,
+            Binding::of_mut(&p.weights)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(p.rows, 1, self.router_threads())
     }
 
@@ -579,12 +583,14 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.routed.table);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.ids)?)?;
-        slot.set(Binding::of_mut(&p.sorted)?)?;
-        slot.set(Binding::of_mut(&p.inv)?)?;
-        slot.set(Binding::of_mut(&p.tiles)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.ids)?,
+            Binding::of_mut(&p.sorted)?,
+            Binding::of_mut(&p.inv)?,
+            Binding::of_mut(&p.tiles)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(1, 1, TABLE_THREADS)
     }
 
@@ -677,24 +683,36 @@ impl Kernels {
             )));
         }
         check_window_len(ROUTED_WHAT, "stack", p.stack.len(), stack_bytes)?;
-        let mut windows = vec![("stack", p.stack)];
+        check_weights_align(
+            ROUTED_WHAT,
+            "stack",
+            p.stack.byte_offset()?.get(),
+            WeightAlign::Half,
+        )?;
         if let Some(shared) = p.shared {
             check_window_len(ROUTED_WHAT, "shared", shared.len(), shared_one)?;
-            windows.push(("shared", shared));
+            check_weights_align(
+                ROUTED_WHAT,
+                "shared",
+                shared.byte_offset()?.get(),
+                WeightAlign::Half,
+            )?;
         }
         if let Some(up) = p.stack_up {
             check_window_len(ROUTED_WHAT, "up stack", up.len(), stack_bytes)?;
-            windows.push(("up stack", up));
+            check_weights_align(
+                ROUTED_WHAT,
+                "up stack",
+                up.byte_offset()?.get(),
+                WeightAlign::Half,
+            )?;
         }
         if let Some(shared_up) = p.shared_up {
             check_window_len(ROUTED_WHAT, "shared up", shared_up.len(), shared_one)?;
-            windows.push(("shared up", shared_up));
-        }
-        for (name, w) in &windows {
             check_weights_align(
                 ROUTED_WHAT,
-                name,
-                w.byte_range()?.start.get(),
+                "shared up",
+                shared_up.byte_offset()?.get(),
                 WeightAlign::Half,
             )?;
         }
@@ -781,10 +799,12 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.routed.combine);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.y)?)?;
-        slot.set(Binding::of(&p.inv)?)?;
-        slot.set(Binding::of_mut(&p.x)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.y)?,
+            Binding::of(&p.inv)?,
+            Binding::of_mut(&p.x)?,
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(p.rows, 1, COMBINE_THREADS)
     }
 
@@ -811,9 +831,11 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.routed.swiglu);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.gate)?)?;
-        slot.set(Binding::of(&p.up)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of_mut(&p.gate)?,
+            Binding::of(&p.up)?,
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(p.cols.div_ceil(SWIGLU_THREADS), p.rows, SWIGLU_THREADS)
     }
 
@@ -855,10 +877,12 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.routed.headnorm);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.g)?)?;
-        slot.set(Binding::of(&p.partials)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of_mut(&p.g)?,
+            Binding::of(&p.partials)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(p.rows, delta.value_heads, delta.head_cols)
     }
 }

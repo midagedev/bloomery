@@ -48,11 +48,13 @@ impl Kernels {
         let args = [word(WHAT, "n", p.n)?, p.layer].map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.ink2.out_gate);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.kqv)?)?;
-        slot.set(Binding::of(&p.g)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.kqv)?,
+            Binding::of(&p.g)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups(p.n.div_ceil(THREADS), 1, THREADS)
     }
 }

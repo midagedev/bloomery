@@ -73,9 +73,11 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.bias_rows);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::of(&p.bias)?)?;
-        slot.set(Binding::bytes(args.as_flattened())?)?;
+        slot.set_all(&[
+            Binding::of_mut(&p.y)?,
+            Binding::of(&p.bias)?,
+            Binding::bytes(args.as_flattened())?,
+        ])?;
         slot.dispatch_groups(cols4.div_ceil(GROUP_THREADS), p.rows, GROUP_THREADS)
     }
 }

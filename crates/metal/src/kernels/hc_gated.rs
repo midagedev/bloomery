@@ -186,13 +186,15 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.hc_gated.norm);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.res)?)?;
-        slot.set(Binding::of(p.y.as_ref().unwrap_or(&p.gamma))?)?;
-        slot.set(Binding::of(p.wgt.as_ref().unwrap_or(&p.gamma))?)?;
-        slot.set(Binding::of(&p.gamma)?)?;
-        slot.set(Binding::of_mut(&p.xn)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of_mut(&p.res)?,
+            Binding::of(p.y.as_ref().unwrap_or(&p.gamma))?,
+            Binding::of(p.wgt.as_ref().unwrap_or(&p.gamma))?,
+            Binding::of(&p.gamma)?,
+            Binding::of_mut(&p.xn)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(ms, 1, NORM_THREADS)
     }
 
@@ -275,12 +277,14 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.hc_gated.lo);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.down_raw)?)?;
-        slot.set(Binding::of(p.inj_raw.as_ref().unwrap_or(&p.down_raw))?)?;
-        slot.set(Binding::of_mut(&p.lo)?)?;
-        slot.set(Binding::of_mut(p.wgt.as_ref().unwrap_or(&p.lo))?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.down_raw)?,
+            Binding::of(p.inj_raw.as_ref().unwrap_or(&p.down_raw))?,
+            Binding::of_mut(&p.lo)?,
+            Binding::of_mut(p.wgt.as_ref().unwrap_or(&p.lo))?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(total.div_ceil(ELEM_THREADS), 1, ELEM_THREADS)
     }
 
@@ -316,11 +320,13 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.hc_gated.mix);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.xn)?)?;
-        slot.set(Binding::of(&p.g)?)?;
-        slot.set(Binding::of_mut(&p.mixed)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.xn)?,
+            Binding::of(&p.g)?,
+            Binding::of_mut(&p.mixed)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(mh.div_ceil(ELEM_THREADS), 1, ELEM_THREADS)
     }
 
@@ -359,11 +365,13 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.hc_gated.combine);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.res)?)?;
-        slot.set(Binding::of(&p.y)?)?;
-        slot.set(Binding::of(&p.wgt)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of_mut(&p.res)?,
+            Binding::of(&p.y)?,
+            Binding::of(&p.wgt)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(total.div_ceil(ELEM_THREADS), 1, ELEM_THREADS)
     }
 

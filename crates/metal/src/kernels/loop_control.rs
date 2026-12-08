@@ -154,14 +154,16 @@ fn bind(
     groups: usize,
 ) -> Result<(), DeviceError> {
     let mut slot = Bindings::new(encoder);
-    slot.set(Binding::of(&p.cur)?)?;
-    slot.set(Binding::of(&p.msg)?)?;
-    slot.set(Binding::of(&p.down)?)?;
-    slot.set(Binding::of(&p.gain)?)?;
-    slot.set(Binding::of(&p.forget)?)?;
-    slot.set(Binding::of_mut(&p.y)?)?;
-    slot.set(Binding::bytes(pack(args))?)?;
-    slot.set(p.faults.binding())?;
-    slot.set(Binding::of_mut(&p.h)?)?;
+    slot.set_all(&[
+        Binding::of(&p.cur)?,
+        Binding::of(&p.msg)?,
+        Binding::of(&p.down)?,
+        Binding::of(&p.gain)?,
+        Binding::of(&p.forget)?,
+        Binding::of_mut(&p.y)?,
+        Binding::bytes(pack(args))?,
+        p.faults.binding(),
+        Binding::of_mut(&p.h)?,
+    ])?;
     slot.dispatch_groups(groups, p.m, CONTROLLER_THREADS)
 }
