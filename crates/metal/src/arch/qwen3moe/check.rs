@@ -38,7 +38,7 @@ use chain::arch::qwen3moe::read::{
 };
 use chain::linear::{LinearShape, Ring};
 use chain::rope::{RopeSpec, RopeTable};
-use chain::site::file_site;
+use chain::site::file_site_or_q8;
 use gguf::Split;
 use gguf::quant::GgmlType;
 use model::arch::models::{Act, Ffn, LayerSpec, Mixer as SpecMixer, ModelSpec};
@@ -216,11 +216,7 @@ impl Table<'_> {
         let quant = Quant::of_ggml(ty)
             .filter(|&q| has(q))
             .or_else(|| {
-                (has(Quant::Q8_0)
-                    && ty.has_dequant()
-                    && !ty.reads_scale()
-                    && cols.is_multiple_of(32))
-                .then_some(Quant::Q8_0)
+                (has(Quant::Q8_0) && gguf::requant::q8_0_admits(ty, cols)).then_some(Quant::Q8_0)
             })
             .ok_or_else(|| {
                 refuse(format!(
@@ -765,7 +761,7 @@ fn refused_sites(
                     usize::try_from(k).unwrap_or(usize::MAX),
                 )
             });
-            file_site(split, WHAT, &name, shape, list)
+            file_site_or_q8(split, WHAT, &name, shape, list, true)
                 .err()
                 .map(SessionError::Plan)
         })
@@ -1552,11 +1548,8 @@ fn dense_ffn_checks(
     if let (Some(g), Some(u)) = (&mut gate, &mut up)
         && u.quant != g.quant
     {
-        if hidden.is_multiple_of(32)
-            && g.stored.has_dequant()
-            && !g.stored.reads_scale()
-            && u.stored.has_dequant()
-            && !u.stored.reads_scale()
+        if gguf::requant::q8_0_admits(g.stored, hidden)
+            && gguf::requant::q8_0_admits(u.stored, hidden)
         {
             g.quant = Quant::Q8_0;
             u.quant = Quant::Q8_0;
@@ -3615,6 +3608,18 @@ pub(crate) mod tests {
                 "blk.0.ssm_beta.weight"
             ],
             "{got:?}"
+        );
+
+        // Mixing an un-requantizable site (`NVFP4`) with a Q8_0-requantizable site
+        // (`Q3_K`) refuses only the `NVFP4` site, not the `Q3_K` site.
+        let mixed = Synthetic::new()
+            .ty("blk.0.attn_qkv.weight", GgmlType::NVFP4)
+            .ty("blk.0.attn_gate.weight", GgmlType::Q3_K);
+        let mixed_got = texts(&mixed.split(), CTX);
+        assert_eq!(mixed_got.len(), 1, "{mixed_got:?}");
+        assert!(
+            mixed_got[0].contains("blk.0.attn_qkv.weight"),
+            "{mixed_got:?}"
         );
     }
 

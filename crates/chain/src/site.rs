@@ -200,16 +200,9 @@ pub(crate) fn shaped<'a>(
     Ok(t)
 }
 
-/// The type of site `name` in `file`, a matrix of `rows` rows (every expert's
-/// of a stack) of `k` values, read from its header entry before any upload:
-/// a type outside `allowed`, another shape or a missing tensor is refused by
-/// name with the site. The family comes from [`SiteTy::of_ggml`] or, for a
-/// type no card launch reads, [`BACKEND_SITES`], so a backend whose list
-/// names such a family reads it while a card's list refuses it by name.
 /// Like [`file_site`], also falling back to [`SiteTy::Q8_0`] when `requant_q8_0`
-/// is true, `allowed` includes `SiteTy::Q8_0`, the stored type has a host f32
-/// dequantization without companion scale tensors (`has_dequant() && !reads_scale()`),
-/// and the row width `shape.1` is a multiple of 32 (one Q8_0 block).
+/// is true, `allowed` includes [`SiteTy::Q8_0`], and
+/// [`gguf::requant::q8_0_admits`] holds for the tensor's stored type and row width.
 pub fn file_site_or_q8(
     file: &Split,
     what: &'static str,
@@ -222,11 +215,7 @@ pub fn file_site_or_q8(
     if let Some(ty) = family_of(t.ty).filter(|ty| allowed.contains(ty)) {
         return Ok(ty);
     }
-    if requant_q8_0
-        && allowed.contains(&SiteTy::Q8_0)
-        && t.ty.has_dequant()
-        && !t.ty.reads_scale()
-        && shape.1.is_multiple_of(32)
+    if requant_q8_0 && allowed.contains(&SiteTy::Q8_0) && gguf::requant::q8_0_admits(t.ty, shape.1)
     {
         return Ok(SiteTy::Q8_0);
     }
@@ -240,6 +229,12 @@ pub fn file_site_or_q8(
     ))
 }
 
+/// The type of site `name` in `file`, a matrix of `rows` rows (every expert's
+/// of a stack) of `k` values, read from its header entry before any upload:
+/// a type outside `allowed`, another shape or a missing tensor is refused by
+/// name with the site. The family comes from [`SiteTy::of_ggml`] or, for a
+/// type no card launch reads, [`BACKEND_SITES`], so a backend whose list
+/// names such a family reads it while a card's list refuses it by name.
 pub fn file_site(
     file: &Split,
     what: &'static str,

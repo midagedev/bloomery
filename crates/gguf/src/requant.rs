@@ -18,6 +18,13 @@ use std::time::Duration;
 /// The values of one Q8_0 block.
 const BLOCK: usize = 32;
 
+/// Whether [`q8_0_of_rows`] can requantize rows of `k` values stored as `ty`
+/// without needing companion scale tensors.
+#[must_use]
+pub fn q8_0_admits(ty: GgmlType, k: usize) -> bool {
+    k > 0 && k.is_multiple_of(BLOCK) && ty.has_dequant() && !ty.reads_scale()
+}
+
 /// A requantization's refusals, each named by the tensor's type and shape.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum RequantError {
@@ -329,5 +336,15 @@ mod tests {
             Some(want),
             "two tensors of one type are one entry"
         );
+    }
+
+    #[test]
+    fn q8_0_admits_requires_dequant_no_scale_and_positive_block_width() {
+        assert!(q8_0_admits(GgmlType::BF16, 32));
+        assert!(q8_0_admits(GgmlType::Q3_K, 256));
+        assert!(!q8_0_admits(GgmlType::BF16, 0));
+        assert!(!q8_0_admits(GgmlType::BF16, 48));
+        assert!(!q8_0_admits(GgmlType::NVFP4, 64));
+        assert!(!q8_0_admits(GgmlType::TQ1_0, 256));
     }
 }
