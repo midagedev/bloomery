@@ -3198,6 +3198,12 @@ impl Gpu {
     /// launch enqueued before them, then read ([`fault::read`]).
     pub fn fault(&self) -> Result<Option<Fault>, GpuError> {
         host::await_done("Gpu::fault", || self.stream.query())?;
+        self.fault_settled()
+    }
+
+    /// Read the fault word directly after the caller has already waited for
+    /// the engine stream to settle.
+    pub(crate) fn fault_settled(&self) -> Result<Option<Fault>, GpuError> {
         fault::read(&self.fault)
     }
 
