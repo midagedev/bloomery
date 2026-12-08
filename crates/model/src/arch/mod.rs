@@ -1188,8 +1188,12 @@ pub(crate) mod synthetic {
         /// Blocks of 256 values in 210 bytes; any first dim (a partial final
         /// block is a header-only fixture's).
         Q6K,
+        /// Blocks of 256 values in 176 bytes; any first dim.
+        Q5K,
         /// Blocks of 256 values in 144 bytes; any first dim.
         Q4K,
+        /// IQ4_NL: blocks of 32 values in 18 bytes; the first dim a multiple of 32.
+        Iq4Nl,
         /// NVFP4: blocks of 64 values in 36 bytes; the first dim a multiple of 64.
         Nvfp4,
         /// MXFP4 (OCP): blocks of 32 values in 17 bytes (an E8M0 scale and 16 bytes of codes).
@@ -1215,7 +1219,15 @@ pub(crate) mod synthetic {
                     (8, n / 32 * 34)
                 }
                 Ty::Q6K => (14, n.div_ceil(256) * 210),
+                Ty::Q5K => (13, n.div_ceil(256) * 176),
                 Ty::Q4K => (12, n.div_ceil(256) * 144),
+                Ty::Iq4Nl => {
+                    assert!(
+                        n.is_multiple_of(32),
+                        "{n} values are not whole IQ4_NL blocks"
+                    );
+                    (20, n / 32 * 18)
+                }
                 Ty::Nvfp4 => {
                     assert!(
                         n.is_multiple_of(64),

@@ -5792,12 +5792,17 @@ mod gate {
                 head: false,
             };
         }
-        let r1 = Mtp38::open(m.gpu(), m.weights(), (draft, None), &own, &plan, false, 1)
-            .err()
-            .map_or("opened".to_string(), |e| e.to_string());
-        let r1_ok = r1.contains("the load borrows the target's token_embd and output");
+        // PIN(2026-12-08): flipped clause (q) from refusing self-contained drafts (`borrows = false`)
+        // to accepting them borrowing the target's resident `token_embd` and `output` matrices —
+        // official standalone `mtp-Qwen4-35B-A3B-Q8_0.gguf` carries its own global matrices and sets
+        // `nextn_shared_target_tensors = false`.
+        let r1 = Mtp38::open(m.gpu(), m.weights(), (draft, None), &own, &plan, false, 1);
+        let r1_ok = r1.is_ok();
         ok &= r1_ok;
-        println!("(q) a draft with its own matrices: {r1} {}", verdict(r1_ok));
+        println!(
+            "(q) a self-contained draft opens borrowing target matrices: {}",
+            verdict(r1_ok)
+        );
         let mut other = plan;
         other.map_bytes += 4;
         let r2 = Mtp38::open(m.gpu(), m.weights(), (draft, None), mtp, &other, false, 1)

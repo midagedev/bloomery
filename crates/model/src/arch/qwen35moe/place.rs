@@ -3204,10 +3204,15 @@ impl KvBytes for KvLayout {
 pub enum MtpLoad {
     /// On the card in its file type's card format, for `role`.
     Card(Role),
-    /// Decoded to f32 at load (exactly: every Q8_0 value is its f16 scale
-    /// times an i8) and held as the derived weight [`mtp_widened`] names, for
-    /// `role`; the file's tensor itself is not uploaded.
+    /// Decoded to f32 at load (from Q8_0 or K-quant) and held as the derived
+    /// weight [`mtp_widened`] names, for `role`; the file's tensor itself is
+    /// not uploaded.
     Widened(Role),
+    /// Decoded on the host (from K-quant Q4_K/Q5_K/Q6_K or BF16 routed stacks)
+    /// and repacked into `DevWeight::Q8_0` planes at load for `role`, planned
+    /// under [`mtp_widened`]'s derived name and inserted under the layer's
+    /// tensor name so every Q8_0 kernel reads it unchanged.
+    RequantQ8(Role),
     /// Read only by a selecting layer's indexer: never loaded.
     Unread,
 }
@@ -3505,14 +3510,13 @@ impl MtpInputs {
     }
 
     /// The MTP draft `draft` read against the target `target` that `inputs`
-    /// describes (`mtp::mtp_of`), its head scoring `rows`, its store in the
-    /// target's cache layout ([`KvLayout::is_q8`]). Refused by name:
-    /// a target whose borrowed matrices are not the draft's format
-    /// ([`PlanInputs::mtp_borrows`]); a draft file that carries its own
-    /// `token_embd` or `output` (this load borrows the target's), before its
-    /// layer is read, so a self-contained file of any revision names that
-    /// reason; what `mtp_of` refuses; a row list of another tokenizer than
-    /// the target's; and what [`MtpInputs::from_parts`] refuses.
+    /// describes (`mtp::mtp_of` for a standalone draft file, or
+    /// `mtp::mtp_in_file` when `draft` is `target` itself carrying `blk.{n_trunk}.*`),
+    /// its head scoring `rows`, its store in the target's cache layout
+    /// ([`KvLayout::is_q8`]). Always borrows the target's resident `token_embd`
+    /// and `output` (checked via [`PlanInputs::mtp_borrows`]); if a standalone
+    /// draft file also carries `token_embd.weight` or `output.weight` (e.g.
+    /// `mtp-Qwen4-35B-A3B-Q8_0.gguf`), those copies are left unread.
     pub fn read(
         draft: &Split,
         target: &Split,
@@ -3520,29 +3524,16 @@ impl MtpInputs {
         rows: HeadSet,
     ) -> Result<MtpInputs, PlaceError> {
         inputs.mtp_borrows()?;
-        let borrows = crate::arch::draft::borrows(draft)?;
-        let carried: Vec<&str> = [
-            ("token_embd.weight", borrows.embedding),
-            ("output.weight", borrows.head),
-        ]
-        .into_iter()
-        .filter(|(_, b)| !b)
-        .map(|(n, _)| n)
-        .collect();
-        if let Some(first) = carried.first() {
-            return Err(PlacementError::Tensor {
-                name: (*first).to_string(),
-                detail: format!(
-                    "is in the draft file ({}); this load borrows the target's token_embd and \
-                     output, which its card holds: a shared draft file \
-                     (MTP/{})",
-                    carried.join(", "),
-                    super::fixture::DRAFT_FILE,
-                ),
-            }
-            .into());
-        }
-        let d = match mtp::mtp_of(draft, target, &inputs.spec)? {
+        let in_file = mtp::is_in_file_split(draft, target);
+        let spec = if in_file {
+            mtp::mtp_in_file(target, &inputs.spec)?.ok_or_else(|| PlacementError::Metadata {
+                key: "nextn_predict_layers".to_string(),
+                detail: "target file carries no in-file qwen4exp MTP layer".to_string(),
+            })?
+        } else {
+            mtp::mtp_of(draft, target, &inputs.spec)?
+        };
+        let d = match spec {
             DraftSpec::Mtp(d) => *d,
             DraftSpec::Block(_) => {
                 return Err(PlacementError::Metadata {
@@ -3563,8 +3554,16 @@ impl MtpInputs {
                 .into());
             }
         }
+        let prefix = format!("blk.{}.", d.index);
         let file: Vec<FileTensor> = draft
             .iter_tensors()
+            .filter(|(_, t)| {
+                if in_file {
+                    t.name.starts_with(&prefix)
+                } else {
+                    t.name != crate::arch::draft::EMBEDDING && t.name != crate::arch::draft::HEAD
+                }
+            })
             .map(|(shard, t)| FileTensor {
                 name: t.name.clone(),
                 shard,
@@ -3651,6 +3650,25 @@ impl MtpInputs {
                 {
                     *ty = f.ty
                 }
+                (GgmlType::Q8_0, GgmlType::BF16, MtpLoad::Card(Role::RoutedExperts)) => {
+                    *ty = f.ty;
+                    t.load = MtpLoad::RequantQ8(Role::RoutedExperts);
+                }
+                (
+                    GgmlType::Q8_0,
+                    GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K,
+                    MtpLoad::Card(role),
+                ) => {
+                    *ty = f.ty;
+                    t.load = MtpLoad::RequantQ8(role);
+                }
+                (
+                    GgmlType::Q8_0,
+                    GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K,
+                    MtpLoad::Widened(_),
+                ) => {
+                    *ty = f.ty;
+                }
                 (GgmlType::F32, GgmlType::BF16, MtpLoad::Card(Role::Router))
                 | (GgmlType::F32, GgmlType::BF16, MtpLoad::Card(Role::SharedExpert)) => *ty = f.ty,
                 (GgmlType::Q8_0, GgmlType::FP8_B128, MtpLoad::Card(Role::RoutedExperts)) => {
@@ -3709,7 +3727,7 @@ impl MtpInputs {
                 layer,
                 role: match t.load {
                     MtpLoad::Card(role) => role,
-                    MtpLoad::Widened(_) | MtpLoad::Unread => Role::Unused,
+                    MtpLoad::Widened(_) | MtpLoad::RequantQ8(_) | MtpLoad::Unread => Role::Unused,
                 },
                 ty: f.ty,
                 dims: f.dims.clone(),
@@ -3728,18 +3746,34 @@ impl MtpInputs {
             });
         }
         for t in &tensors {
-            if let (MtpLoad::Widened(role), Some((_, dims))) = (t.load, &t.form) {
-                let values: u64 = dims.iter().product();
-                model.push(ModelTensor {
-                    name: mtp_widened(index, t.stem),
-                    shard: 0,
-                    layer,
-                    role,
-                    ty: GgmlType::F32,
-                    dims: dims.clone(),
-                    file_bytes: values * 4,
-                    gathered_rows: None,
-                });
+            match (t.load, &t.form) {
+                (MtpLoad::Widened(role), Some((_, dims))) => {
+                    let values: u64 = dims.iter().product();
+                    model.push(ModelTensor {
+                        name: mtp_widened(index, t.stem),
+                        shard: 0,
+                        layer,
+                        role,
+                        ty: GgmlType::F32,
+                        dims: dims.clone(),
+                        file_bytes: values * 4,
+                        gathered_rows: None,
+                    });
+                }
+                (MtpLoad::RequantQ8(role), Some((_, dims))) => {
+                    let values: u64 = dims.iter().product();
+                    model.push(ModelTensor {
+                        name: mtp_widened(index, t.stem),
+                        shard: 0,
+                        layer,
+                        role,
+                        ty: GgmlType::Q8_0,
+                        dims: dims.clone(),
+                        file_bytes: (values / 32) * 34,
+                        gathered_rows: None,
+                    });
+                }
+                _ => {}
             }
         }
         for (stem, dims) in merged_widened {
