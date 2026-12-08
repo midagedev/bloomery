@@ -349,6 +349,39 @@ mod tests {
         assert_eq!((g.rope.mode, g.qk_norm), (RopeMode::Neox, true));
     }
 
+    /// A dense `qwen2` file (NEOX RoPE, QKV biases, no q/k head norms) reads cleanly
+    /// through the architecture registry using the shared dense GQA reader.
+    #[test]
+    fn a_qwen2_file_reads_through_the_registry_with_qkv_biases_and_neox_rope() {
+        let mut t = tensors();
+        for l in 0..LAYERS {
+            t.push((format!("blk.{l}.attn_q.bias"), vec![HEADS * D]));
+            t.push((format!("blk.{l}.attn_k.bias"), vec![KV * D]));
+            t.push((format!("blk.{l}.attn_v.bias"), vec![KV * D]));
+        }
+        let global = vec![
+            ("tokenizer.ggml.model", V::Str("gpt2")),
+            ("tokenizer.ggml.pre", V::Str("qwen2")),
+            ("tokenizer.chat_template", V::Str("{{ messages }}")),
+        ];
+        let path = header_shaped("llama-spec-qwen2-registry", "qwen2", &keys(), &global, &t);
+        let split = gguf::Split::open(&path).expect("the synthetic qwen2 header opens");
+        let read = spec(&split).expect("the registry reads a qwen2 file");
+        drop(split);
+        std::fs::remove_file(&path).expect("remove the synthetic header");
+        let Mixer::Gqa(g) = &read.spec.layers[0].mixer else {
+            panic!("unexpected mixer: {:?}", read.spec.layers[0].mixer);
+        };
+        assert_eq!((g.rope.mode, g.qk_norm), (RopeMode::Neox, false));
+        assert!(
+            read.tensors
+                .tensors
+                .iter()
+                .any(|x| x.name == "blk.0.attn_q.bias"),
+            "qwen2 QKV biases are classified"
+        );
+    }
+
     /// A template that writes the Qwen XML call markup and opens a `<think>`
     /// span (Nanbeige4.3's, as its header carries it) names both parsers.
     #[test]

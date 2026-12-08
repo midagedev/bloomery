@@ -272,6 +272,152 @@ fn beside_paths<'a>(path: &'static str, target: &'a Path) -> impl Iterator<Item 
     first.into_iter().chain(resolved)
 }
 
+/// Target GGUF facts needed to match a sibling draft by header.
+struct TargetFacts {
+    arch: Option<String>,
+    hidden: Option<u64>,
+    vocab: Option<usize>,
+}
+
+fn gguf_vocab_len(split: &gguf::Split) -> Option<usize> {
+    match split.value("tokenizer.ggml.tokens") {
+        Some(gguf::Value::Array(arr)) => Some(arr.len()),
+        _ => None,
+    }
+}
+
+fn target_facts(target: &Path) -> TargetFacts {
+    let split = gguf::Split::open(target).ok();
+    let arch = split
+        .as_ref()
+        .and_then(|s| s.architecture().map(str::to_owned));
+    let hidden = split.as_ref().and_then(|s| {
+        let a = s.architecture()?;
+        s.value(&format!("{a}.embedding_length"))?.as_u64()
+    });
+    let vocab = split.as_ref().and_then(gguf_vocab_len);
+    TargetFacts {
+        arch,
+        hidden,
+        vocab,
+    }
+}
+
+fn is_dflash_gguf(split: &gguf::Split) -> bool {
+    split.architecture() == Some("dflash")
+        || split.keys().iter().any(|(k, _)| k.starts_with("dflash."))
+}
+
+fn matches_dflash_header(split: &gguf::Split, target: &TargetFacts) -> bool {
+    if !is_dflash_gguf(split) {
+        return false;
+    }
+    if let (Some(th), Some(dh)) = (
+        target.hidden,
+        split
+            .value("dflash.embedding_length")
+            .and_then(|v| v.as_u64()),
+    ) && th != dh
+    {
+        return false;
+    }
+    if let (Some(tv), Some(dv)) = (target.vocab, gguf_vocab_len(split))
+        && tv != dv
+    {
+        return false;
+    }
+    true
+}
+
+fn matches_mtp_header(split: &gguf::Split, target: &TargetFacts) -> bool {
+    let arch = split.architecture();
+    if is_dflash_gguf(split) || arch == Some("clip") {
+        return false;
+    }
+    let has_eh = split
+        .iter_tensors()
+        .any(|(_, t)| t.name.contains("nextn.eh_proj"));
+    let has_blk0 = split
+        .iter_tensors()
+        .any(|(_, t)| t.name.starts_with("blk.0.attn_") || t.name.starts_with("blk.0.ssm_"));
+    if !has_eh || has_blk0 {
+        return false;
+    }
+    if let (Some(ta), Some(da)) = (target.arch.as_deref(), arch)
+        && ta != da
+    {
+        return false;
+    }
+    if let (Some(th), Some(da)) = (target.hidden, arch)
+        && let Some(dh) = split
+            .value(&format!("{da}.embedding_length"))
+            .and_then(|v| v.as_u64())
+        && th != dh
+    {
+        return false;
+    }
+    if let (Some(tv), Some(dv)) = (target.vocab, gguf_vocab_len(split))
+        && tv != dv
+    {
+        return false;
+    }
+    true
+}
+
+fn sibling_dirs(target: &Path) -> Vec<PathBuf> {
+    let unresolved = target.parent().map(Path::to_path_buf);
+    let resolved = target
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|dir| {
+            unresolved
+                .as_ref()
+                .and_then(|u| u.join(".").canonicalize().ok())
+                .as_deref()
+                != Some(dir.as_path())
+        });
+    unresolved.into_iter().chain(resolved).collect()
+}
+
+/// Scan sibling directories of `target` for a GGUF draft file by inspecting
+/// GGUF headers (never filename prefixes), returning the sole matching path.
+fn header_scan_beside(target: &Path, want_dflash: bool) -> Option<PathBuf> {
+    let facts = target_facts(target);
+    let target_canon = target.canonicalize().ok();
+    for dir in sibling_dirs(target) {
+        let listed = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir.as_path()
+        };
+        let Ok(entries) = std::fs::read_dir(listed) else {
+            continue;
+        };
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .filter(|p| target_canon.is_none() || p.canonicalize().ok() != target_canon)
+            .filter(|p| {
+                let Ok(split) = gguf::Split::open(p) else {
+                    return false;
+                };
+                if want_dflash {
+                    matches_dflash_header(&split, &facts)
+                } else {
+                    matches_mtp_header(&split, &facts)
+                }
+            })
+            .collect();
+        found.sort();
+        if found.len() == 1 {
+            return Some(found.remove(0));
+        }
+    }
+    None
+}
+
 /// [`BesideDraft::pick`]'s rule over one path, `lever` the row's.
 fn pick_path(
     path: &'static str,
@@ -282,10 +428,14 @@ fn pick_path(
     if let Some(p) = set {
         return (p.to_path_buf(), DraftFrom::Lever(lever));
     }
-    match beside_paths(path, target).find(|p| p.is_file()) {
-        Some(p) => (p, DraftFrom::Beside),
-        None => (PathBuf::from(path), DraftFrom::Family(lever)),
+    if let Some(p) = beside_paths(path, target).find(|p| p.is_file()) {
+        return (p, DraftFrom::Beside);
     }
+    let want_dflash = lever == DSPARK_LEVER;
+    if let Some(p) = header_scan_beside(target, want_dflash) {
+        return (p, DraftFrom::Beside);
+    }
+    (PathBuf::from(path), DraftFrom::Family(lever))
 }
 
 /// `BLOOMERY_DSPARK_MODEL`, the lever of the DSpark-kind draft files (V4.1's
@@ -337,22 +487,15 @@ pub enum DsparkBeside {
 /// a directory that cannot be listed are refused by name.
 pub fn dspark_beside(target: &Path) -> Result<Option<PathBuf>, DsparkBeside> {
     if target.is_dir() {
+        // Folder targets may bundle `mtp.*` tensors inside their own model shards
+        // (e.g. EXAONE MoE), so only the dedicated sidecar file is picked automatically.
+        // Callers passing an explicit `BLOOMERY_DSPARK_MODEL` still accept any `*.safetensors`
+        // via `DsparkForm::of`.
         let file = target.join(DSPARK_FOLDER_FILE);
         return Ok(file.is_file().then_some(file));
     }
-    let unresolved = target.parent().map(Path::to_path_buf);
-    let resolved = target
-        .canonicalize()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .filter(|dir| {
-            unresolved
-                .as_ref()
-                .and_then(|u| u.join(".").canonicalize().ok())
-                .as_deref()
-                != Some(dir.as_path())
-        });
-    for dir in unresolved.into_iter().chain(resolved) {
+    let target_canon = target.canonicalize().ok();
+    for dir in sibling_dirs(target) {
         let listed = if dir.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -363,18 +506,34 @@ pub fn dspark_beside(target: &Path) -> Result<Option<PathBuf>, DsparkBeside> {
             error: e.to_string(),
         };
         let mut found = Vec::new();
+        let mut header_found = Vec::new();
         for entry in std::fs::read_dir(listed).map_err(unread)? {
             let name = entry.map_err(unread)?.file_name();
+            let path = dir.join(&name);
+            if !path.is_file() {
+                continue;
+            }
+            if target_canon.is_some() && path.canonicalize().ok() == target_canon {
+                continue;
+            }
             let named = name
                 .to_str()
                 .is_some_and(|n| n.starts_with("dspark-") && n.ends_with(".gguf"));
-            let path = dir.join(&name);
-            if named && path.is_file() {
+            if named {
                 found.push(path);
+            } else if let Ok(split) = gguf::Split::open(&path)
+                && is_dflash_gguf(&split)
+            {
+                header_found.push(path);
             }
         }
-        found.sort();
-        match found.as_slice() {
+        let picked = if !found.is_empty() {
+            &mut found
+        } else {
+            &mut header_found
+        };
+        picked.sort();
+        match picked.as_slice() {
             [] => {}
             [one] => return Ok(Some(one.clone())),
             [first, second, ..] => {
@@ -418,20 +577,38 @@ pub enum DsparkForm {
 }
 
 impl DsparkForm {
-    /// The form `path` is: a folder holding `config.json` and [`DSPARK_FOLDER_FILE`], or that
-    /// file itself (its folder), or a file named `*.gguf`. Any other path is refused by name.
+    /// The form `path` is: a folder holding `config.json` and [`DSPARK_FOLDER_FILE`] (or any
+    /// `*.safetensors`), a `.safetensors` file in such a folder, or a GGUF file (by extension or
+    /// `GGUF` magic bytes). Any other path is refused by name.
     pub fn of(path: &Path) -> Result<DsparkForm, DsparkBeside> {
+        let has_any_st = |dir: &Path| {
+            dir.join(DSPARK_FOLDER_FILE).is_file()
+                || std::fs::read_dir(dir).ok().is_some_and(|rd| {
+                    rd.flatten().any(|e| {
+                        let p = e.path();
+                        p.is_file() && p.extension() == Some(OsStr::new("safetensors"))
+                    })
+                })
+        };
         let folder = |dir: &Path| {
-            (dir.join("config.json").is_file() && dir.join(DSPARK_FOLDER_FILE).is_file())
+            (dir.join("config.json").is_file() && has_any_st(dir))
                 .then(|| DsparkForm::Folder(dir.to_path_buf()))
+        };
+        let is_gguf_magic = |p: &Path| {
+            use std::io::Read;
+            let mut magic = [0u8; 4];
+            std::fs::File::open(p)
+                .and_then(|mut f| f.read_exact(&mut magic))
+                .is_ok()
+                && &magic == b"GGUF"
         };
         let form = if path.is_dir() {
             folder(path)
         } else if !path.is_file() {
             None
-        } else if path.file_name() == Some(OsStr::new(DSPARK_FOLDER_FILE)) {
+        } else if path.extension() == Some(OsStr::new("safetensors")) {
             path.parent().and_then(folder)
-        } else if path.extension() == Some(OsStr::new("gguf")) {
+        } else if path.extension() == Some(OsStr::new("gguf")) || is_gguf_magic(path) {
             Some(DsparkForm::Gguf(path.to_path_buf()))
         } else {
             None
@@ -971,5 +1148,181 @@ mod tests {
         let config = folder.join("config.json");
         assert_eq!(DsparkForm::of(&config), Err(DsparkBeside::Form(config)));
         std::fs::remove_dir_all(&root).unwrap_or_else(|e| panic!("{}: {e}", at(&root)));
+    }
+
+    fn write_tiny_gguf(path: &Path, kvs: &[(String, gguf::Value)], tensor_names: &[&str]) {
+        let decls: Vec<gguf::write::TensorDecl> = tensor_names
+            .iter()
+            .map(|name| gguf::write::TensorDecl {
+                name: (*name).to_owned(),
+                dims: vec![4],
+                type_id: 0, // F32
+                nbytes: 16,
+            })
+            .collect();
+        let layout = gguf::write::Layout::new(kvs, decls).expect("valid tiny gguf layout");
+        let file = std::fs::File::create(path).expect("create tiny gguf");
+        let mut w = gguf::write::Writer::new(file, layout).expect("gguf writer");
+        let zeros = [0u8; 16];
+        for name in tensor_names {
+            w.tensor(name, &zeros).expect("write tensor");
+        }
+        w.finish().expect("finish gguf");
+    }
+
+    fn write_tiny_safetensors(path: &Path, tensor_name: &str) {
+        let hdr =
+            format!(r#"{{"{tensor_name}":{{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}}}"#);
+        let mut out = (hdr.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(&[0u8; 8]);
+        std::fs::write(path, out).expect("write tiny safetensors");
+    }
+
+    #[test]
+    fn header_scan_picks_arbitrarily_named_drafts_and_guards_vocab_and_target_shards() {
+        let root =
+            std::env::temp_dir().join(format!("bloomery-draft-header-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mtp_dir = root.join("mtp");
+        std::fs::create_dir_all(&mtp_dir).unwrap();
+
+        let vocab_a = gguf::Value::Array(vec![
+            gguf::Value::String("a".into()),
+            gguf::Value::String("b".into()),
+        ]);
+        let vocab_b = gguf::Value::Array(vec![gguf::Value::String("a".into())]);
+
+        let target = mtp_dir.join("base_weights.gguf");
+        write_tiny_gguf(
+            &target,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen4exp".into()),
+                ),
+                ("qwen4exp.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), vocab_a.clone()),
+            ],
+            &["blk.0.attn_q.weight"],
+        );
+
+        // Vocab-mismatched MTP draft must NOT be picked.
+        let wrong_vocab = mtp_dir.join("other_finetune_sidecar.gguf");
+        write_tiny_gguf(
+            &wrong_vocab,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen4exp".into()),
+                ),
+                ("qwen4exp.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), vocab_b),
+            ],
+            &["blk.40.nextn.eh_proj.weight"],
+        );
+        assert_eq!(super::header_scan_beside(&target, false), None);
+
+        // Arbitrarily named matching MTP draft IS picked by header (even through pick_path).
+        let matching_mtp = mtp_dir.join("custom_spec_head.bin");
+        write_tiny_gguf(
+            &matching_mtp,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen4exp".into()),
+                ),
+                ("qwen4exp.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), vocab_a),
+            ],
+            &["blk.40.nextn.eh_proj.weight"],
+        );
+        assert_eq!(
+            super::header_scan_beside(&target, false),
+            Some(matching_mtp.clone())
+        );
+        assert_eq!(
+            super::pick_path(
+                "/nonexistent/mtp-default.gguf",
+                "BLOOMERY_MTP_MODEL",
+                None,
+                &target
+            ),
+            (matching_mtp, DraftFrom::Beside)
+        );
+
+        // Arbitrarily named DFlash GGUF beside a GGUF target: vocab-mismatched DFlash draft is
+        // skipped by `header_scan_beside`, while a matching DFlash draft is picked by both
+        // `header_scan_beside` and `dspark_beside`.
+        let dflash_dir = root.join("dflash");
+        std::fs::create_dir_all(&dflash_dir).unwrap();
+        let dvocab_a = gguf::Value::Array(vec![
+            gguf::Value::String("x".into()),
+            gguf::Value::String("y".into()),
+        ]);
+        let dvocab_b = gguf::Value::Array(vec![gguf::Value::String("x".into())]);
+        let dtarget = dflash_dir.join("target_model.gguf");
+        write_tiny_gguf(
+            &dtarget,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen35moe".into()),
+                ),
+                ("qwen35moe.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), dvocab_a.clone()),
+            ],
+            &["blk.0.attn_q.weight"],
+        );
+        let wrong_dflash = dflash_dir.join("other_dflash.gguf");
+        write_tiny_gguf(
+            &wrong_dflash,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("dflash".into()),
+                ),
+                ("dflash.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), dvocab_b),
+            ],
+            &["fc.weight"],
+        );
+        assert_eq!(super::header_scan_beside(&dtarget, true), None);
+        std::fs::remove_file(&wrong_dflash).unwrap();
+
+        let ddraft = dflash_dir.join("renamed_draft.gguf");
+        write_tiny_gguf(
+            &ddraft,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("dflash".into()),
+                ),
+                ("dflash.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), dvocab_a),
+            ],
+            &["fc.weight"],
+        );
+        assert_eq!(
+            super::header_scan_beside(&dtarget, true),
+            Some(ddraft.clone())
+        );
+        assert_eq!(dspark_beside(&dtarget), Ok(Some(ddraft)));
+
+        // Folder target whose own model shard carries `mtp.*` tensors must NOT be mistaken
+        // for a DSpark sidecar (regression guard for Must-Fix #1).
+        let folder = root.join("hf_target_with_bundled_mtp");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_tiny_safetensors(
+            &folder.join("model-00001-of-00002.safetensors"),
+            "mtp.eh_proj.weight",
+        );
+        write_tiny_safetensors(
+            &folder.join("model-00002-of-00002.safetensors"),
+            "mtp.norm.weight",
+        );
+        assert_eq!(dspark_beside(&folder), Ok(None));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
