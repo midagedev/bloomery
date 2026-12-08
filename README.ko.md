@@ -280,7 +280,7 @@ bloomery는 조용히 틀린 답을 내느니 이름으로 명시적 거부를 �
 
 - **GPU 지원 범위:** NVIDIA(`sm_86+`, 드라이버 R580+ / CUDA 13)와 Apple Silicon Metal(macOS 26.2+)만 지원하며 AMD GPU는 아직 미지원입니다.
 - **동시 슬롯:** `qwen38`, `qwen3`, `glm`, `ds41`, `mimo2`는 멀티 슬롯 배칭을 지원하지만, 일부 단일 시퀀스 모델(`ergo`, `nemotron`, `musespark`, CUDA의 `inkling2` 등)은 현재 `--parallel 1`만 지원합니다. `bloomery-serve-metal`은 `--parallel N`을 세션 하나를 번갈아 쓰는 N개 슬롯으로 받으며, 동시성이 늘 뿐 초당 토큰이 늘지는 않습니다([`docs/mac.md`](docs/mac.md)).
-- **Windows 네이티브 & 데스크톱 앱:** 첫 프리뷰 단계입니다(Windows zip은 RTX 5090에서 검증, 구형 카드는 WSL2 권장, RDMA 노드 티어는 Linux 전용, 앱 창 제어 기능은 Windows 전용).
+- **Windows 네이티브 & 데스크톱 앱:** 첫 프리뷰 단계입니다(Windows zip은 RTX 5090에서 검증, 구형 카드는 WSL2 권장, RDMA 노드 티어는 Linux 전용, 데스크톱 앱의 다른 앱 창 제어는 Windows와 macOS에서 동작).
 - **RAM 초과 / NVMe 페이징:** RAM을 넘는 모델은 NVMe 읽기 속도가 병목이 됩니다. 두 번째 NVMe에 샤드를 미러링하면 decode +32–49 %, prefill +55–78 %까지 회복됩니다([`docs/numbers.md`](docs/numbers.md#dual-nvme-mirrored-shards-0313-rtx-a6000--rtx-3090)).
 - **출력 언어 필터 (`--output-lang ko`):** 디코드 시점에 외래 문자(한자·가나·키릴)를 막는 기능이며, 이미 한글로 작성된 번역투 문장을 고쳐주지는 않습니다. 괄호 한자나 악센트 라틴 문자를 허용하려면 `"ko,hanja"` 또는 `"ko,en"`을 사용하세요.
 

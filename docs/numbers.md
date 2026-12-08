@@ -144,6 +144,30 @@ Notes:
 
 Note: The DFlash2 rows above use `depth-serve.sh`'s raw English prose continuation (low repetition, `draft 189/47` at D=512 and `181/56` at D=4,096 on `UD-Q4_K_XL`). Structured code / reasoning prompts accept more draft tokens per step (see [the 0.4.2–0.4.3 domain breakdown](#qwen4-35b-a3b-cross-engine--causal-dflash2-042--043) below).
 
+## One RTX 5090 with a DGX Spark as the expert tier, 0.4.6 (09501eccd)
+
+DeepSeek-V4.1-Flash `bq3km` + r8 on one RTX 5090 32 GB (32-core AVX2 host, 251 GiB RAM, driver 615.71.09), with a DGX
+Spark (GB10) holding part of the expert tier over a direct 100 GbE RoCE v2 link (`ib_write_bw` 98.03 Gb/s). The 0.4.6
+`sm120a` archive's `bloomery-serve` (09501eccd) at the serving defaults: the context is unset, which now plans 262,144
+(0.4.1 planned 1,048,576). The Spark runs `tier_server` built from the same commit. The two-machine rows add `--place bp`,
+`BLOOMERY_TIER_NODES=<node>:19000` and `BLOOMERY_CARD_BUDGET=53866M` (3,197 experts, 53.6 GB on the node). One fresh
+server a row, warm rows pooled over four calls (7 rows for one card and for `rdma`, 3 for `tcp`), tok/s; a difference
+carries its 95 % interval.
+
+| Where it runs | Prompt 512 | Prompt 4,096 | Decode @ 512 | Decode @ 4,096 |
+|---|---|---|---|---|
+| one card + CPU | 306.35 | 495.32 | 69.49 | 51.22 |
+| one card + CPU + node, `BLOOMERY_TIER_LINK=rdma` | 326.58 | 537.68 | 72.74 | 54.97 |
+| one card + CPU + node, `BLOOMERY_TIER_LINK=tcp` | 328.87 | 542.60 | 58.20 | 49.86 |
+| `rdma` against one card | +6.60 % ±1.43 | +8.55 % ±2.09 | +4.67 % ±2.64 | +7.32 % ±0.87 |
+| `tcp` against `rdma` | +0.70 % ±2.27 | +0.92 % ±3.08 | −19.99 % ±4.35 | −9.30 % ±4.29 |
+
+Against the 0.4.1 sitting (same machines, same request shape), the `rdma` rows are within 1.3 % and their intervals hold
+0. One card alone reads 1.2 to 2.6 % lower; with the context forced to 262,144 on both binaries the 0.4.1 binary reads
+the same as 0.4.6 (−0.63 % ±1.09), so the binary is not the cause; the smaller default context is a hypothesis, not
+isolated. The `tcp` rows read 18 % higher at depth 512 than on 0.4.1 (the same day's rerun was not separated from the
+binary).
+
 ## One RTX 5090 with a DGX Spark as the expert tier, 0.3.18
 
 DeepSeek-V4.1-Flash `bq3km` + r8 on one RTX 5090 32 GB (32-core AVX2 host, 256 GB RAM), with a DGX Spark (GB10, 128 GB)
