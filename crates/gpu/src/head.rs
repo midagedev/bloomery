@@ -511,6 +511,13 @@ fn host_argmax(logits: &[f32]) -> Result<u32, GpuError> {
     u32::try_from(i).map_err(|_| GpuError::shape(WHAT, format!("token {i} past u32")))
 }
 
+/// `Head`'s pinned host twin of `token_out` and the completion event behind
+/// its latest async copy.
+struct PinnedReadback {
+    words: PinnedHostBuffer<u32>,
+    at: CudaEvent,
+}
+
 /// The resident output head for `m` rows: input `m * hidden` f32 (row-major,
 /// one row per token), the normed rows, their q8_1 quantization, `n_vocab * m`
 /// logits (`logits[v*m + c]`, the gemv's layout) and `m` argmax tokens. Every
@@ -537,10 +544,8 @@ pub struct Head {
     /// unwritten readback rather than decode it as a fault.
     token_out: DeviceBuffer<u32>,
     /// `token_out`'s pinned twin and the event behind its last copy
-    /// ([`Head::copy_tokens`]): the readback of a run with later work queued
-    /// behind it.
-    copied: PinnedHostBuffer<u32>,
-    copied_at: CudaEvent,
+    /// ([`Head::copy_tokens`], [`Head::token`], [`Head::tokens`]).
+    copied: Mutex<PinnedReadback>,
     /// The ticket count of an f32-activation head of `m > 1` rows (its argmax's blocks
     /// each draw one), zero between launches; `None` for every other head.
     rows_done: Option<DeviceBuffer<u32>>,
@@ -704,8 +709,10 @@ impl Head {
             },
             logits: DeviceBuffer::zeroed(stream, m * n_vocab)?,
             token_out: DeviceBuffer::from_host(stream, &vec![0u32; m + 2])?,
-            copied: PinnedHostBuffer::zeroed(stream.context(), m + 2)?,
-            copied_at: stream.context().new_event_with_flags(None)?,
+            copied: Mutex::new(PinnedReadback {
+                words: PinnedHostBuffer::zeroed(stream.context(), m + 2)?,
+                at: stream.context().new_event_with_flags(None)?,
+            }),
             rows_done,
             q5k,
             nvfp4,
@@ -736,8 +743,10 @@ impl Head {
             act: None,
             logits: DeviceBuffer::zeroed(stream, 1)?,
             token_out: DeviceBuffer::from_host(stream, &[0u32; 3])?,
-            copied: PinnedHostBuffer::zeroed(stream.context(), 3)?,
-            copied_at: stream.context().new_event_with_flags(None)?,
+            copied: Mutex::new(PinnedReadback {
+                words: PinnedHostBuffer::zeroed(stream.context(), 3)?,
+                at: stream.context().new_event_with_flags(None)?,
+            }),
             rows_done: None,
             q5k: None,
             nvfp4: None,
@@ -1229,7 +1238,15 @@ impl Head {
     /// decode step's single synchronize-shaped retrieval. A fault raised by
     /// any launch before the argmax is [`GpuError::Fault`], not a token.
     pub fn token(&self, gpu: &Gpu) -> Result<u32, GpuError> {
-        Ok(self.tokens(gpu)?[0])
+        match &self.host {
+            Some(h) => self.host_row(gpu, h, |_, logits| host_argmax(logits))?,
+            None => self.read_pinned(gpu, |tokens| {
+                tokens
+                    .first()
+                    .copied()
+                    .ok_or_else(|| GpuError::state("Head::tokens", "the readback holds no tokens"))
+            }),
+        }
     }
 
     /// The readback words on the card: the `m` argmax tokens, then the fault
@@ -1252,15 +1269,19 @@ impl Head {
             ));
         }
         let stream = gpu.stream();
-        // SAFETY: `copied` is this head's pinned twin of `token_out`, as long
-        // as it; the host reads it only once `copied_at`, recorded right
-        // below, has passed ([`Head::copied_token`]), and the head's drop
-        // waits for that event before freeing it.
+        let rb = self
+            .copied
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: `rb.words` is this head's pinned twin of `token_out`, as long
+        // as it; the host reads it only once `rb.at`, recorded right below, has
+        // passed ([`Head::copied_token`]), and the head's drop waits for that
+        // event before freeing it.
         unsafe {
             self.token_out
-                .copy_to_pinned_host_async(stream, &mut self.copied)?
+                .copy_to_pinned_host_async(stream, &mut rb.words)?
         };
-        self.copied_at.record(stream)?;
+        rb.at.record(stream)?;
         Ok(())
     }
 
@@ -1269,8 +1290,9 @@ impl Head {
     /// [`GpuError::Stalled`]); a raised fault or a readback no argmax wrote
     /// is refused as [`Head::tokens`] refuses it.
     pub fn copied_token(&self) -> Result<u32, GpuError> {
-        crate::host::await_done("Head::copied_token", || self.copied_at.query())?;
-        let words = self.copied.as_slice();
+        let rb = self.copied.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::host::await_done("Head::copied_token", || rb.at.query())?;
+        let words = rb.words.as_slice();
         let (Some(&token), [.., word, sites]) = (words.first(), words) else {
             return Err(GpuError::state(
                 "Head::copied_token",
@@ -1281,14 +1303,43 @@ impl Head {
         Ok(token)
     }
 
-    /// The argmax tokens of the last run, one per row ([`read_tokens`] of
-    /// [`Head::token_words`]).
+    /// Copy `token_out` into this head's pinned twin asynchronously on the
+    /// stream, wait once for the copy event, verify the fault words, and pass
+    /// the token slice to `read`.
+    fn read_pinned<R>(
+        &self,
+        gpu: &Gpu,
+        read: impl FnOnce(&[u32]) -> Result<R, GpuError>,
+    ) -> Result<R, GpuError> {
+        let stream = gpu.stream();
+        let mut rb = self.copied.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: `rb.words` is this head's pinned twin of `token_out`, with
+        // the same length; the host reads it only after `rb.at` passes below,
+        // and `Head::drop` synchronizes `rb.at` before freeing `rb.words`.
+        unsafe {
+            self.token_out
+                .copy_to_pinned_host_async(stream, &mut rb.words)?
+        };
+        rb.at.record(stream)?;
+        crate::host::await_done("Head::tokens", || rb.at.query())?;
+        let words = rb.words.as_slice();
+        let [tokens @ .., word, sites] = words else {
+            return Err(GpuError::state(
+                "Head::tokens",
+                "the readback buffer holds no fault words",
+            ));
+        };
+        refuse_readback_fault(*word, *sites)?;
+        read(tokens)
+    }
+
+    /// The argmax tokens of the last run, one per row.
     pub fn tokens(&self, gpu: &Gpu) -> Result<Vec<u32>, GpuError> {
         match &self.host {
             Some(h) => Ok(vec![
                 self.host_row(gpu, h, |_, logits| host_argmax(logits))??,
             ]),
-            None => read_tokens(gpu, &self.token_out),
+            None => self.read_pinned(gpu, |tokens| Ok(tokens.to_vec())),
         }
     }
 }
@@ -1318,7 +1369,11 @@ impl Drop for Head {
     fn drop(&mut self) {
         // The pinned twin outlives a copy still writing it. A failure on the
         // drop path is unreportable and ignored.
-        let _ = self.copied_at.synchronize();
+        let rb = self
+            .copied
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = rb.at.synchronize();
     }
 }
 
