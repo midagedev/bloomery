@@ -95,11 +95,13 @@ impl crate::plan::Verdict for Outcome {
     type Error = SessionError;
 
     fn spec_line(&self) -> Option<String> {
+        let trust = self.trust_tier();
         self.spec.as_ref().map(|s| {
             format!(
-                "arch={} layers={} (delta {}, conv {}, attention {}) hidden={} vocab={} \
+                "arch={} trust={} layers={} (delta {}, conv {}, attention {}) hidden={} vocab={} \
                  experts={} picks={} trained_ctx={}",
                 s.arch,
+                trust.as_str(),
                 s.layers,
                 s.delta,
                 s.conv,

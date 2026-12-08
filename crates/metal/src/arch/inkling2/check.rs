@@ -111,12 +111,25 @@ impl Stack {
     }
 }
 
+/// How a file stores the loop's four per-core-layer message queries (`[q, k, v, ffn]`):
+/// Unsloth packs them into two model-level tensors (`loop_res_query` and `loop_kv_res_query`),
+/// while llama.cpp master stores one `[h, 4]` tensor (`blk.{l}.loop_msg_query.weight`) per core layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoopQueries {
+    Unsloth { attn: String, kv: String },
+    Master { per_layer: Vec<String> },
+}
+
 /// One stored layer's tensors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerPlan {
     pub windowed: bool,
     /// The layer is in the loop's core: its four controllers are read.
     pub core: bool,
+    /// The core layer's four `[down, gain, forget]` controller tensor names
+    /// (`[attn/q, k, v, mlp/ffn]`), resolved in the file's dialect (`Unsloth` or `Master`);
+    /// empty for non-core layers.
+    pub controllers: Vec<[String; 3]>,
     /// The input norms of the q, k and v paths (one gain thrice on a windowed
     /// layer).
     pub norms: [String; 3],
@@ -197,6 +210,8 @@ pub struct Checked {
     pub ff: usize,
     pub top_k: usize,
     pub experts: usize,
+    /// The loop's message query tensor names, in the file's dialect.
+    pub loop_queries: LoopQueries,
     /// The description's arch line, for the plan.
     pub arch_line: String,
 }
@@ -549,6 +564,7 @@ fn read(
         return None;
     }
     let mut window = 0usize;
+    let master = split.architecture() == Some(super::ARCH_LOOP);
     let mut layers = Vec::with_capacity(spec.layers.len());
     for (l, layer) in spec.layers.iter().enumerate() {
         let Mixer::RelBias(a) = &layer.mixer else {
@@ -578,6 +594,7 @@ fn read(
             l,
             a.window.is_some(),
             core,
+            master,
             (hidden, ff, experts),
             mx8,
         ) {
@@ -611,13 +628,22 @@ fn read(
         ] {
             values(split, n.into(), &[h])?;
         }
-        let rows = 2 * (ce - cs) as u64;
-        for n in ["loop_res_query.weight", "loop_kv_res_query.weight"] {
-            values(split, n.into(), &[h, rows])?;
+        let loop_queries = dialect_loop_queries(cs, ce, master);
+        match &loop_queries {
+            LoopQueries::Master { per_layer } => {
+                for name in per_layer {
+                    values(split, name.clone(), &[h, 4])?;
+                }
+            }
+            LoopQueries::Unsloth { attn, kv } => {
+                let rows = 2 * (ce - cs) as u64;
+                values(split, attn.clone(), &[h, rows])?;
+                values(split, kv.clone(), &[h, rows])?;
+            }
         }
-        Ok((embed, head))
+        Ok((embed, head, loop_queries))
     })();
-    let (embed, head) = match globals {
+    let (embed, head, loop_queries) = match globals {
         Ok(g) => g,
         Err(e) => {
             refuse(items, e.0);
@@ -671,6 +697,7 @@ fn read(
         ff,
         top_k,
         experts,
+        loop_queries,
         arch_line: arch_line(spec),
     })
 }
@@ -682,6 +709,7 @@ fn layer_plan(
     l: usize,
     windowed: bool,
     core: bool,
+    master: bool,
     dims: (usize, usize, usize),
     mx8: NvfpLayout,
 ) -> Result<LayerPlan, Refusal> {
@@ -722,16 +750,19 @@ fn layer_plan(
     } else {
         Some((values(split, n("attn_res_query"), &[h, 3])?, 3))
     };
+    let mut controllers = Vec::new();
     if core {
-        for m in ["attn", "k", "v", "mlp"] {
-            values(split, n(&format!("loop_{m}_down")), &[2 * h, 64])?;
-            values(split, n(&format!("loop_{m}_gain")), &[64, h])?;
-            values(split, n(&format!("loop_{m}_forget")), &[64, h])?;
+        for [down_n, gain_n, forget_n] in dialect_controllers(l, master) {
+            let down = values(split, down_n, &[2 * h, 64])?;
+            let gain = values(split, gain_n, &[64, h])?;
+            let forget = values(split, forget_n, &[64, h])?;
+            controllers.push([down, gain, forget]);
         }
     }
     Ok(LayerPlan {
         windowed,
         core,
+        controllers,
         norms,
         qrg,
         sink: site(split, n("attn_sink_proj"), 24, hidden)?,
@@ -965,6 +996,45 @@ impl Checked {
     }
 }
 
+/// The four `[down, gain, forget]` controller tensor names of core layer `l`
+/// in either the llama.cpp master (`inkling2_loop`) or Unsloth (`inkling2`) dialect.
+fn dialect_controllers(l: usize, master: bool) -> Vec<[String; 3]> {
+    use model::arch::inkling2::names::{Ctrl, CtrlPart, loop_ctrl_master, loop_ctrl_pr};
+    let name = |m: Ctrl, p: CtrlPart| {
+        if master {
+            loop_ctrl_master(l, m, p)
+        } else {
+            loop_ctrl_pr(l, m, p)
+        }
+    };
+    [Ctrl::Attn, Ctrl::K, Ctrl::V, Ctrl::Ffn]
+        .into_iter()
+        .map(|m| {
+            [
+                name(m, CtrlPart::Down),
+                name(m, CtrlPart::Gain),
+                name(m, CtrlPart::Forget),
+            ]
+        })
+        .collect()
+}
+
+/// The loop's message query tensor descriptor for core layers `cs..ce` in either dialect.
+fn dialect_loop_queries(cs: usize, ce: usize, master: bool) -> LoopQueries {
+    if master {
+        LoopQueries::Master {
+            per_layer: (cs..ce)
+                .map(model::arch::inkling2::names::loop_msg_query)
+                .collect(),
+        }
+    } else {
+        LoopQueries::Unsloth {
+            attn: model::arch::inkling2::names::LOOP_RES_QUERY.to_owned(),
+            kv: model::arch::inkling2::names::LOOP_KV_RES_QUERY.to_owned(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,5 +1066,36 @@ mod tests {
         assert_eq!(plans.iter().filter(|v| v.message).count(), 24);
         let ends: Vec<usize> = (0..plans.len()).filter(|&i| plans[i].pass_end).collect();
         assert_eq!(ends, [17, 29]);
+    }
+
+    /// A core layer in llama.cpp master's `inkling2_loop` dialect resolves its
+    /// twelve `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}.weight` controllers and
+    /// per-layer `blk.{l}.loop_msg_query.weight`, distinct from Unsloth's names.
+    #[test]
+    fn master_and_unsloth_dialects_resolve_their_own_loop_tensor_names() {
+        let master_names = dialect_controllers(6, true);
+        let unsloth_names = dialect_controllers(6, false);
+        assert_eq!(master_names[0][0], "blk.6.loop_q_ctrl_down.weight");
+        assert_eq!(master_names[3][2], "blk.6.loop_ffn_ctrl_forget.weight");
+        assert_eq!(unsloth_names[0][0], "blk.6.loop_attn_down.weight");
+        assert_eq!(unsloth_names[3][2], "blk.6.loop_mlp_forget.weight");
+        assert_ne!(master_names, unsloth_names);
+
+        assert_eq!(
+            dialect_loop_queries(6, 8, true),
+            LoopQueries::Master {
+                per_layer: vec![
+                    "blk.6.loop_msg_query.weight".to_owned(),
+                    "blk.7.loop_msg_query.weight".to_owned(),
+                ],
+            }
+        );
+        assert_eq!(
+            dialect_loop_queries(6, 8, false),
+            LoopQueries::Unsloth {
+                attn: "loop_res_query.weight".to_owned(),
+                kv: "loop_kv_res_query.weight".to_owned(),
+            }
+        );
     }
 }

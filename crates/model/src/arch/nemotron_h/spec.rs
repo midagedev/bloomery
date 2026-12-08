@@ -26,6 +26,7 @@ pub fn read(split: &Split) -> Result<Read, PlacementError> {
         spec,
         tensors,
         defaults: Vec::new(),
+        trust: crate::arch::TrustTier::Verified,
     })
 }
 

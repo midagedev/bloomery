@@ -8,12 +8,26 @@ use gguf::Split;
 
 use super::hparams::Hparams;
 use crate::arch::classify::{Counts, classify_groups};
-use crate::arch::stems::{ATTENTION, MOE_ROUTER, MOE_STACKS, Stem, join};
-use crate::placement::{ModelTensors, PlacementError};
+use crate::arch::stems::{ATTENTION, MOE_ROUTER, MOE_STACKS, Stem, join, opt, req};
+use crate::placement::{ModelTensors, PlacementError, Role};
 
 /// The stems every layer carries and nothing else: the attention block with its per-head norms, the
 /// pre-FFN norm, the router and the routed stacks ([`names::LAYER`], in its order).
 pub(super) const STEMS: &[Stem] = &join::<12>(&[ATTENTION, MOE_ROUTER, MOE_STACKS]);
+
+/// Attention stems with optional q/k head norms (for generic Softmax-MoE dialects
+/// such as Mixtral / Qwen2-MoE that omit `attn_{q,k}_norm.weight`).
+const ATTENTION_OPT_QKNORM: &[Stem] = &[
+    req("attn_norm.weight", Role::Attention),
+    req("attn_q.weight", Role::Attention),
+    req("attn_k.weight", Role::Attention),
+    req("attn_v.weight", Role::Attention),
+    req("attn_output.weight", Role::Attention),
+    opt("attn_q_norm.weight", Role::Attention),
+    opt("attn_k_norm.weight", Role::Attention),
+];
+
+const STEMS_OPT_QKNORM: &[Stem] = &join::<12>(&[ATTENTION_OPT_QKNORM, MOE_ROUTER, MOE_STACKS]);
 
 /// Every tensor of `split` with its role and header facts, and the model's
 /// layer and expert counts from `hp`, the file's [`Hparams`].
@@ -24,6 +38,40 @@ pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementEr
         &[STEMS],
         Counts::new(hp.n_layer, e.n_expert, e.n_used),
     )
+}
+
+/// Like [`classify`], allowing `attn_q_norm.weight` and `attn_k_norm.weight`
+/// to be omitted as a pair on each layer (while refusing half-present pairs).
+pub(crate) fn classify_optional_qk_norm(
+    split: &Split,
+    hp: &Hparams,
+) -> Result<ModelTensors, PlacementError> {
+    let e = &hp.experts;
+    let tensors = classify_groups(
+        split,
+        &[STEMS_OPT_QKNORM],
+        Counts::new(hp.n_layer, e.n_expert, e.n_used),
+    )?;
+    for l in 0..hp.n_layer {
+        let qn = super::names::attn_q_norm(l);
+        let kn = super::names::attn_k_norm(l);
+        match (split.find(&qn).is_some(), split.find(&kn).is_some()) {
+            (true, true) | (false, false) => {}
+            (true, false) => {
+                return Err(PlacementError::Tensor {
+                    name: kn,
+                    detail: format!("is missing while {qn} is present"),
+                });
+            }
+            (false, true) => {
+                return Err(PlacementError::Tensor {
+                    name: qn,
+                    detail: format!("is missing while {kn} is present"),
+                });
+            }
+        }
+    }
+    Ok(tensors)
 }
 
 #[cfg(test)]
