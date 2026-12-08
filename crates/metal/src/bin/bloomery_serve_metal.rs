@@ -688,16 +688,17 @@ mod cli {
             a.refuse_slot_files(ARCH)?;
             let path = &model.path;
             let discovered_image = if a.image.is_none() && !a.no_mmproj {
-                file.discover_mmproj().map(|mmproj| {
-                    eprintln!(
-                        "bloomery-serve-metal: discovered mmproj {}",
-                        mmproj.display()
-                    );
-                    ImageInput {
-                        mmproj,
-                        limits: seat::default_limits(),
-                    }
-                })
+                file.discover_mmproj(vision::arch::qwen3vl::PROJECTOR_TYPE)
+                    .map(|mmproj| {
+                        eprintln!(
+                            "bloomery-serve-metal: discovered mmproj {}",
+                            mmproj.display()
+                        );
+                        ImageInput {
+                            mmproj,
+                            limits: seat::default_limits(),
+                        }
+                    })
             } else {
                 None
             };
@@ -708,7 +709,16 @@ mod cli {
                 Some(image) => seat::device_bytes(&image.mmproj, image.limits)
                     .map_err(|e| Refusal::new(Code::Unsupported, e))?,
             };
-            let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside)?;
+            let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside).map_err(
+                |mut r| {
+                    if discovered_image.is_some() {
+                        r.message.push_str(
+                            " (includes auto-discovered sibling mmproj; pass --no-mmproj to open text-only)",
+                        );
+                    }
+                    r
+                },
+            )?;
             if let Some(note) = judged.note() {
                 eprintln!("bloomery-serve-metal: {note}");
             }
