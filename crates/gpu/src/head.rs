@@ -511,6 +511,13 @@ fn host_argmax(logits: &[f32]) -> Result<u32, GpuError> {
     u32::try_from(i).map_err(|_| GpuError::shape(WHAT, format!("token {i} past u32")))
 }
 
+/// `Head`'s lazily-allocated pinned host twin of `logits` and the completion
+/// event behind its latest async copy.
+struct PinnedLogits {
+    vals: PinnedHostBuffer<f32>,
+    at: CudaEvent,
+}
+
 /// `Head`'s pinned host twin of `token_out` and the completion event behind
 /// its latest async copy.
 struct PinnedReadback {
@@ -546,6 +553,9 @@ pub struct Head {
     /// `token_out`'s pinned twin and the event behind its last copy
     /// ([`Head::copy_tokens`], [`Head::token`], [`Head::tokens`]).
     copied: Mutex<PinnedReadback>,
+    /// Lazily-allocated pinned twin of `logits` for [`Head::logits_into_host`]
+    /// and [`Head::logits_to_host`] (unallocated on greedy-only loads).
+    copied_logits: Mutex<Option<PinnedLogits>>,
     /// The ticket count of an f32-activation head of `m > 1` rows (its argmax's blocks
     /// each draw one), zero between launches; `None` for every other head.
     rows_done: Option<DeviceBuffer<u32>>,
@@ -713,6 +723,7 @@ impl Head {
                 words: PinnedHostBuffer::zeroed(stream.context(), m + 2)?,
                 at: stream.context().new_event_with_flags(None)?,
             }),
+            copied_logits: Mutex::new(None),
             rows_done,
             q5k,
             nvfp4,
@@ -747,6 +758,7 @@ impl Head {
                 words: PinnedHostBuffer::zeroed(stream.context(), 3)?,
                 at: stream.context().new_event_with_flags(None)?,
             }),
+            copied_logits: Mutex::new(None),
             rows_done: None,
             q5k: None,
             nvfp4: None,
@@ -1191,13 +1203,44 @@ impl Head {
         }
     }
 
+    /// Copy `logits` into the lazily-allocated pinned host buffer on the
+    /// stream, wait once for the copy event, and pass the host slice to `read`.
+    fn read_pinned_logits<R>(
+        &self,
+        gpu: &Gpu,
+        read: impl FnOnce(&[f32]) -> R,
+    ) -> Result<R, GpuError> {
+        let stream = gpu.stream();
+        let mut slot = self
+            .copied_logits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let pl = match slot.as_mut() {
+            Some(pl) => pl,
+            None => slot.insert(PinnedLogits {
+                vals: PinnedHostBuffer::zeroed(stream.context(), self.logits.len())?,
+                at: stream.context().new_event_with_flags(None)?,
+            }),
+        };
+        // SAFETY: `pl.vals` has length `self.logits.len()`; the host reads it
+        // only after `pl.at` passes below, and `Head::drop` synchronizes
+        // `pl.at` before freeing `pl.vals`.
+        unsafe {
+            self.logits
+                .copy_to_pinned_host_async(stream, &mut pl.vals)?
+        };
+        pl.at.record(stream)?;
+        crate::host::await_done("Head::logits_into_host", || pl.at.query())?;
+        Ok(read(pl.vals.as_slice()))
+    }
+
     /// The logits of the last run (`n_vocab * m` f32, `[v*m + c]`). Blocking
     /// read; gate/debug use.
     pub fn logits_to_host(&self, gpu: &Gpu) -> Result<Vec<f32>, GpuError> {
         if let Some(h) = &self.host {
             return self.host_row(gpu, h, |_, logits| logits.to_vec());
         }
-        Ok(self.logits.to_host_vec(gpu.stream())?)
+        self.read_pinned_logits(gpu, <[f32]>::to_vec)
     }
 
     /// The logits of the last run on the card (`n_vocab * m` f32, `[v*m + c]`).
@@ -1230,8 +1273,7 @@ impl Head {
                 ),
             ));
         }
-        self.logits.copy_to_host(gpu.stream(), out)?;
-        Ok(())
+        self.read_pinned_logits(gpu, |src| out.copy_from_slice(src))
     }
 
     /// The argmax token of the last run's first row: a blocking read — the
@@ -1342,6 +1384,28 @@ impl Head {
             None => self.read_pinned(gpu, |tokens| Ok(tokens.to_vec())),
         }
     }
+
+    /// Each head's argmax token into `out`: when reading multiple card heads,
+    /// all copies are enqueued before waiting on any readback.
+    pub(crate) fn read_rows(
+        heads: &mut [Head],
+        gpu: &Gpu,
+        out: &mut [u32],
+    ) -> Result<(), GpuError> {
+        if heads.len() > 1 && heads.iter().all(|h| !h.reads_on_host()) {
+            for head in heads.iter_mut() {
+                head.copy_tokens(gpu)?;
+            }
+            for (o, head) in out.iter_mut().zip(heads.iter()) {
+                *o = head.copied_token()?;
+            }
+        } else {
+            for (o, head) in out.iter_mut().zip(heads.iter()) {
+                *o = head.token(gpu)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The tokens of `words`, a buffer laid out as a head's argmax words
@@ -1367,13 +1431,20 @@ pub fn read_tokens(gpu: &Gpu, words: &DeviceBuffer<u32>) -> Result<Vec<u32>, Gpu
 
 impl Drop for Head {
     fn drop(&mut self) {
-        // The pinned twin outlives a copy still writing it. A failure on the
+        // The pinned twins outlive any copy still writing them. A failure on the
         // drop path is unreportable and ignored.
         let rb = self
             .copied
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         let _ = rb.at.synchronize();
+        if let Some(pl) = self
+            .copied_logits
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            let _ = pl.at.synchronize();
+        }
     }
 }
 
@@ -1864,5 +1935,93 @@ mod tests {
         assert!(merge(&[]).is_err());
         assert!(merge(&[(1.0, 0), (f32::NAN, 1)]).is_err());
         assert!(merge(&[(f32::INFINITY, 0)]).is_err());
+    }
+
+    /// Single-pass fused `argmax_finite_fault` (`m = 1`) and
+    /// `argmax_rows_finite_fault` (`m = 3`) return exact argmax on finite
+    /// inputs and raise [`crate::FaultSite::Logit`] when a non-finite logit
+    /// sits in a late warp (`index >= 1024`).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_argmax_finite_fault_catches_late_warp_nan() {
+        let gpu = Gpu::with_device(0).expect("open CUDA device 0");
+        let n = 4096usize;
+        let stream = gpu.stream();
+
+        // m = 1: finite row picks exact argmax; late-warp NaN raises Logit.
+        let mut row = vec![-1.0f32; n];
+        row[2345] = 7.5;
+        let mut d_x = DeviceBuffer::from_host(stream, &row).expect("upload finite row");
+        let mut d_out = DeviceBuffer::<u32>::zeroed(stream, 3).expect("alloc out");
+        gpu.clear_fault().expect("clear fault");
+        gpu.elem()
+            .enqueue_argmax_finite_fault(stream, &d_x, n, gpu.fault_sink(0), &mut d_out)
+            .expect("enqueue argmax_finite_fault finite");
+        let got = super::read_tokens(&gpu, &d_out).expect("finite m=1 readback");
+        assert_eq!(got, vec![2345], "finite m=1 argmax");
+
+        row[3100] = f32::NAN;
+        d_x = DeviceBuffer::from_host(stream, &row).expect("upload nan row");
+        gpu.clear_fault().expect("clear fault");
+        gpu.elem()
+            .enqueue_argmax_finite_fault(stream, &d_x, n, gpu.fault_sink(0), &mut d_out)
+            .expect("enqueue argmax_finite_fault nan");
+        match super::read_tokens(&gpu, &d_out) {
+            Err(GpuError::Fault { fault, .. }) => {
+                assert_eq!(
+                    fault.site(),
+                    Some(crate::FaultSite::Logit),
+                    "m=1 late-warp NaN raises Logit"
+                );
+            }
+            other => panic!("expected Fault(Logit) for m=1 late-warp NaN, got {other:?}"),
+        }
+
+        // m = 3 interleaved rows: finite picks all three; late-warp NaN in row 2 raises Logit.
+        let m = 3usize;
+        let mut rows = vec![-2.0f32; n * m];
+        rows[111 * m] = 4.0;
+        rows[2222 * m + 1] = 5.0;
+        rows[3333 * m + 2] = 6.0;
+        let mut d_xm = DeviceBuffer::from_host(stream, &rows).expect("upload finite m=3");
+        let mut d_outm = DeviceBuffer::<u32>::zeroed(stream, m + 2).expect("alloc out m=3");
+        let mut d_done = DeviceBuffer::<u32>::zeroed(stream, 1).expect("alloc done");
+        gpu.clear_fault().expect("clear fault");
+        gpu.elem()
+            .enqueue_argmax_rows_finite_fault(
+                stream,
+                &d_xm,
+                (n, m),
+                gpu.fault_sink(0),
+                &mut d_outm,
+                &mut d_done,
+            )
+            .expect("enqueue argmax_rows_finite_fault finite");
+        let got = super::read_tokens(&gpu, &d_outm).expect("finite m=3 readback");
+        assert_eq!(got, vec![111, 2222, 3333], "finite m=3 argmax");
+
+        rows[3005 * m + 2] = f32::NAN;
+        d_xm = DeviceBuffer::from_host(stream, &rows).expect("upload nan m=3");
+        gpu.clear_fault().expect("clear fault");
+        gpu.elem()
+            .enqueue_argmax_rows_finite_fault(
+                stream,
+                &d_xm,
+                (n, m),
+                gpu.fault_sink(0),
+                &mut d_outm,
+                &mut d_done,
+            )
+            .expect("enqueue argmax_rows_finite_fault nan");
+        match super::read_tokens(&gpu, &d_outm) {
+            Err(GpuError::Fault { fault, .. }) => {
+                assert_eq!(
+                    fault.site(),
+                    Some(crate::FaultSite::Logit),
+                    "m=3 late-warp NaN raises Logit"
+                );
+            }
+            other => panic!("expected Fault(Logit) for m=3 late-warp NaN, got {other:?}"),
+        }
     }
 }

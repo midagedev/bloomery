@@ -644,26 +644,32 @@ impl Checkpoints {
         self.land()?;
         self.check(stores)?;
         self.check_planes(planes)?;
-        match cut {
-            Cut::Stay => {}
-            Cut::Empty => {
-                for s in stores.iter_mut() {
-                    s.zero_raw(stream)?;
-                }
-            }
+        let sent = match cut {
+            Cut::Stay => Ok(()),
+            Cut::Empty => stores
+                .iter_mut()
+                .try_for_each(|s| s.zero_raw(stream).map_err(GpuError::from)),
             Cut::Restore { slot, at } => {
                 let src = self.slots.get(slot).ok_or(GpuError::State {
                     what: WHAT,
                     missing: "the restored checkpoint's slot",
                 })?;
                 seqstate::restorable(slot, src.holds, at).map_err(refused)?;
-                put_slot(stream, src, stores)?;
-                if let Some(win) = &self.win {
-                    put_window(stream, src, (win, at), planes)?;
+                // SAFETY: synchronized unconditionally below before returning
+                // so `src`'s pinned buffers outlive every enqueued copy.
+                let mut r = unsafe { enqueue_slot(stream, src, stores) };
+                if r.is_ok()
+                    && let Some(win) = &self.win
+                {
+                    // SAFETY: same as above.
+                    r = unsafe { enqueue_window(stream, src, (win, at), planes) };
                 }
+                r
             }
-        }
-        stream.synchronize()?;
+        };
+        let synced = stream.synchronize();
+        sent?;
+        synced?;
         if let Some(ledger) = self.ledger.as_mut() {
             ledger.applied();
         }
@@ -1389,6 +1395,25 @@ impl Drop for Checkpoints {
     }
 }
 
+/// Enqueue `src`'s buffers onto `stores`, one to one, on `stream` without
+/// waiting.
+///
+/// # Safety
+/// The caller must synchronize `stream` before `src` is modified or dropped,
+/// even if this returns `Err`.
+unsafe fn enqueue_slot(
+    stream: &CudaStream,
+    src: &Slot,
+    stores: &mut [&mut DeviceBuffer<f32>],
+) -> Result<(), GpuError> {
+    for (s, h) in stores.iter_mut().zip(&src.bufs) {
+        // SAFETY: caller's contract guarantees `stream` is synchronized before
+        // `h` is written or freed.
+        unsafe { s.copy_from_pinned_host_async(stream, h)? };
+    }
+    Ok(())
+}
+
 /// `src`'s buffers onto `stores`, one to one, on `stream`; waits for the
 /// copies.
 fn put_slot(
@@ -1396,17 +1421,8 @@ fn put_slot(
     src: &Slot,
     stores: &mut [&mut DeviceBuffer<f32>],
 ) -> Result<(), GpuError> {
-    let mut sent = Ok(());
-    for (s, h) in stores.iter_mut().zip(&src.bufs) {
-        // SAFETY: the stream is synchronized below before this returns,
-        // whether or not every copy was enqueued, and `h` is neither written
-        // nor freed before then: the slots are only written through
-        // `&mut Checkpoints`, which the caller's borrow of `src` excludes.
-        sent = unsafe { s.copy_from_pinned_host_async(stream, h) };
-        if sent.is_err() {
-            break;
-        }
-    }
+    // SAFETY: synchronized unconditionally right below before returning.
+    let sent = unsafe { enqueue_slot(stream, src, stores) };
     let synced = stream.synchronize();
     sent?;
     synced?;
@@ -1464,25 +1480,27 @@ fn take_window(
     Ok(())
 }
 
-/// The slot's window rows of the point at `at` written back to `planes`, one 2-D copy a run,
-/// each to the rows it was copied from; waits for the copies.
-fn put_window(
+/// Enqueue the slot's window rows of the point at `at` back to `planes`, one
+/// 2-D copy a run, without waiting.
+///
+/// # Safety
+/// The caller must synchronize `stream` before `src` is modified or dropped,
+/// even if this returns `Err`.
+unsafe fn enqueue_window(
     stream: &CudaStream,
     src: &Slot,
     (win, at): (&RingWindow, u32),
     planes: &mut [&mut DeviceBuffer<u16>],
 ) -> Result<(), GpuError> {
     let copies = win.copies(at);
-    let mut sent = Ok(());
-    'planes: for (plane, host) in planes.iter_mut().zip(&src.wins) {
+    for (plane, host) in planes.iter_mut().zip(&src.wins) {
         let bytes = host.num_bytes();
         let base = host.as_ptr().cast::<u8>();
         for &(dev_off, host_off, shape) in &copies {
-            // SAFETY: as `put_slot`'s: the stream is synchronized below before this
-            // returns, whether or not every copy was enqueued, and the slot is neither
-            // written nor freed before then; `base + host_off` is inside it, which
-            // `htod_2d` checks against `bytes - host_off`.
-            sent = unsafe {
+            // SAFETY: caller's contract guarantees `stream` is synchronized
+            // before `host` is written or freed; `base + host_off` is checked
+            // by `htod_2d` against `bytes - host_off`.
+            unsafe {
                 htod_2d(
                     stream,
                     plane,
@@ -1490,16 +1508,10 @@ fn put_window(
                     base.add(host_off),
                     bytes.saturating_sub(host_off),
                     shape,
-                )
-            };
-            if sent.is_err() {
-                break 'planes;
+                )?;
             }
         }
     }
-    let synced = stream.synchronize();
-    sent?;
-    synced?;
     Ok(())
 }
 

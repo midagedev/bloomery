@@ -857,13 +857,11 @@ impl BatchPort {
             match l.leg {
                 Leg::Idle => {}
                 Leg::Routed(k) if k == key => {
-                    // A node's leg the batch's union leaves no slot is sent
-                    // nothing: the host serves the layer's experts and the
-                    // leg settles with no rows, which the join of a layer
-                    // whose places are all the host's reads none of.
-                    if matches!(side, PortSide::Node(_))
-                        && !l.tsel[at * s..u * s].iter().any(|&p| p != HOST)
-                    {
+                    // A leg the batch's union leaves no slot is sent nothing:
+                    // the host serves the layer's experts and the leg settles
+                    // with no rows, which the join of a layer whose places are
+                    // all the host's reads none of.
+                    if !l.tsel[at * s..u * s].iter().any(|&p| p != HOST) {
                         l.leg = Leg::Settled(key);
                         stats.skipped += 1;
                         continue;
@@ -997,14 +995,22 @@ impl BatchPort {
                     )
                 }
                 (PortSide::Card(_), Some(done)) => {
+                    const SPIN_POLL: u32 = 256;
+                    const SPIN_YIELD: u32 = 4096;
                     let mut landed = true;
+                    let mut spins = 0u32;
                     while !done.query()? {
                         early = false;
-                        if Instant::now() > deadline {
+                        spins = spins.wrapping_add(1);
+                        if spins.is_multiple_of(SPIN_POLL) && Instant::now() > deadline {
                             landed = false;
                             break;
                         }
-                        std::thread::yield_now();
+                        if spins < SPIN_YIELD {
+                            std::hint::spin_loop();
+                        } else {
+                            std::thread::yield_now();
+                        }
                     }
                     landed
                 }
