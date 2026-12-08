@@ -674,6 +674,13 @@ pub const UNREGISTERED: &str = "unregistered";
 /// file and fails when the key of what it opened is not this entry's, so an entry here is the shape the
 /// gate ran and no other. The key holds no weight type: `bits` says which one the row ran, and a start
 /// names it beside the row, so a folder of another width reads that the shape was checked at this one.
+///
+/// A row does not check every path of a server: the clauses that skip on it or fail on it are this
+/// entry's too ([`Gated::not_passing`]), and a start names them beside the row (PIN(2026-12-08): the
+/// first table said a row "checked" a shape whose restore clauses skipped, and whose prompt-cache
+/// clause was red). The gate holds the entry to its own run: a full run of the row ends in the clause
+/// `gated`, red where a clause that does not pass is not named here, or one named here passes
+/// ([`Gated::agrees_with`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gated {
     /// The `--row` of `gate_metal_qwen35moe_e2e`.
@@ -683,15 +690,182 @@ pub struct Gated {
     pub bits: u8,
     /// The row opens the whole folder, not a four-layer cut of it.
     pub whole: bool,
+    /// The gate's MTP clauses ([`MTP_CLAUSES`]) run on this row: its gate run names a sidecar folder
+    /// (`--mtp SIDECAR`). Where it is false they skip because the gate names none for the row, not
+    /// because none exists (the hub lists `Qwen3.5-4B-MTP-4bit` and `Qwen3.5-9B-MTP-4bit`, read
+    /// 2026-12-08): the draft is not checked on that row.
+    pub mtp: bool,
+    /// The verify pass serves the row's file, so the lookup draft's clauses ([`LOOKUP_CLAUSES`]) and
+    /// the restore clauses ([`RESTORE_CLAUSES`]) run. Where it is false `--draft lookup` is refused at
+    /// the start, and they skip.
+    pub lookup: bool,
+    /// The other clauses of the row's gate that skip on it, by name.
+    pub skips: &'static [&'static str],
+    /// The clauses that fail on it at its last run (the row is red until they pass).
+    pub red: &'static [&'static str],
 }
 
-/// An entry of a four-layer cut of a 4-bit folder.
+/// The clauses of the e2e gate that say nothing of a path a server walks: a row skips them for what its
+/// file lacks (a router, a prepared split, a deep pin), and a start does not name them.
+pub const INSTRUMENT: &[&str] = &["p_profile", "m_mlx_folder", "m_logits_deep"];
+
+/// The clauses over a recurrent store (a delta layer's state, a conv ring). A row whose file holds none
+/// skips them and a start does not name them; on a recurrent row (`Row::recurrent`) they pass, so a skip
+/// there is a disagreement ([`Gated::agrees_with`]).
+pub const NO_STORE: &[&str] = &["q_state", "q_mark", "q_mark_cut"];
+
+/// The gate's clauses over the MTP draft.
+pub const MTP_CLAUSES: &[&str] = &["v_mtp", "v_mtp_serve", "v_mtp_point", "k_cache_mtp"];
+
+/// The gate's clauses over the verify pass and the lookup draft.
+pub const LOOKUP_CLAUSES: &[&str] = &[
+    "v_forced",
+    "v_count",
+    "v_segments",
+    "v_lookup",
+    "v_lookup_serve",
+    "v_cut",
+    "k_cache_lookup",
+];
+
+/// The gate's clauses over a sequence saved and restored beside a draft.
+pub const RESTORE_CLAUSES: &[&str] = &[
+    "v_restore_serve",
+    "v_restore_to_plain",
+    "v_restore_from_plain",
+];
+
+/// The paths a start names for the clauses that do not pass, and the clauses of each, in the order a
+/// start prints them.
+const PATHS: &[(&str, &[&str])] = &[
+    (
+        "the prompt cache, cache files and slot files through the server's routes",
+        &["k_cache"],
+    ),
+    ("the lookup draft", LOOKUP_CLAUSES),
+    (
+        "a slot or cache file restored beside a draft",
+        RESTORE_CLAUSES,
+    ),
+    ("the MTP draft", MTP_CLAUSES),
+];
+
+impl Gated {
+    /// Every clause of the row's gate that does not pass on it, with whether it fails (`true`) or
+    /// skips: the families its flags turn off, the clauses named in `skips`, and those in `red`.
+    #[must_use]
+    pub fn not_passing(&self) -> Vec<(&'static str, bool)> {
+        let mut out: Vec<(&'static str, bool)> = Vec::new();
+        if !self.mtp {
+            out.extend(MTP_CLAUSES.iter().map(|c| (*c, false)));
+        }
+        if !self.lookup {
+            out.extend(LOOKUP_CLAUSES.iter().map(|c| (*c, false)));
+            out.extend(RESTORE_CLAUSES.iter().map(|c| (*c, false)));
+        }
+        out.extend(self.skips.iter().map(|c| (*c, false)));
+        out.extend(self.red.iter().map(|c| (*c, true)));
+        out
+    }
+
+    /// What a start says this row does not check: each path with the clauses of it that do not pass,
+    /// by name (`name [red]` where the clause fails). `None` where every clause that matters passes.
+    #[must_use]
+    pub fn not_checked(&self) -> Option<String> {
+        let all = self.not_passing();
+        let groups: Vec<String> = PATHS
+            .iter()
+            .filter_map(|(path, clauses)| {
+                let names: Vec<String> = all
+                    .iter()
+                    .filter(|(name, _)| clauses.contains(name))
+                    .map(|(name, red)| {
+                        if *red {
+                            format!("{name} [red]")
+                        } else {
+                            (*name).to_owned()
+                        }
+                    })
+                    .collect();
+                (!names.is_empty()).then(|| format!("{path} ({})", names.join(", ")))
+            })
+            .collect();
+        (!groups.is_empty()).then(|| groups.join("; "))
+    }
+
+    /// Holds the row's entry to a full run of its gate: `observed` is every clause of the run that did
+    /// not pass, with whether it failed. Clauses of [`INSTRUMENT`] are no path of a server, those of
+    /// [`NO_STORE`] are left out where the row holds no recurrent store (`recurrent` false: the file has
+    /// none to walk), and the MTP clauses are left out of both sides where no sidecar was named
+    /// (`sidecar` false), as a row with one runs them only then. `Ok` says what agreed.
+    ///
+    /// # Errors
+    /// Names each clause the entry and the run disagree on: one that does not pass and is not named
+    /// here as it ended, and one named here that passes or ends the other way.
+    pub fn agrees_with(
+        &self,
+        observed: &[(&str, bool)],
+        sidecar: bool,
+        recurrent: bool,
+    ) -> Result<String, String> {
+        let keep = |name: &str| {
+            !INSTRUMENT.contains(&name)
+                && (recurrent || !NO_STORE.contains(&name))
+                && (sidecar || !MTP_CLAUSES.contains(&name))
+        };
+        let want: Vec<(&str, bool)> = self
+            .not_passing()
+            .into_iter()
+            .filter(|(name, _)| keep(name))
+            .collect();
+        let seen: Vec<(&str, bool)> = observed
+            .iter()
+            .copied()
+            .filter(|(name, _)| keep(name))
+            .collect();
+        let word = |red: bool| if red { "fails" } else { "skips" };
+        let mut off: Vec<String> = Vec::new();
+        for (name, red) in &seen {
+            if !want.contains(&(*name, *red)) {
+                off.push(format!(
+                    "{name} {} and `GATED` row {} does not say so",
+                    word(*red),
+                    self.row
+                ));
+            }
+        }
+        for (name, red) in &want {
+            if !seen.contains(&(*name, *red)) {
+                off.push(format!(
+                    "`GATED` row {} says {name} {} and it does not",
+                    self.row,
+                    word(*red)
+                ));
+            }
+        }
+        if off.is_empty() {
+            Ok(format!(
+                "the clauses that do not pass are the ones the start names: {}",
+                self.not_checked().unwrap_or_else(|| "none".to_owned())
+            ))
+        } else {
+            Err(off.join("; "))
+        }
+    }
+}
+
+/// An entry of a four-layer cut of a 4-bit folder whose verify pass serves it, with no MTP sidecar and
+/// every other clause passing; a row says what it differs by.
 const fn cut4(row: &'static str, key: Key) -> Gated {
     Gated {
         row,
         key,
         bits: 4,
         whole: false,
+        mtp: false,
+        lookup: true,
+        skips: &[],
+        red: &[],
     }
 }
 
@@ -731,65 +905,87 @@ const fn qwen3_dense(hidden: u32, ff: u32) -> Key {
 /// - `qwen35d4`, `kestrel`: Qwen3.5-4B (hidden 2560, ff 9216, the head the embedding table) and the
 ///   Kestrel-4B-Coder fine-tune of it, which has its tensor table to the byte: one key, two rows, as
 ///   the weights' values are no axis of a key and a fine-tune's logits are its own. The cuts are
-///   `qwen35d4-mlx` and `kestrel-mlx`.
+///   `qwen35d4-mlx` and `kestrel-mlx`. Both run every restore clause (the 4B row skipped two until
+///   the clauses held the save to the positions the server's walk leaves, which are one more than the
+///   request's ids where the last draft pass keeps an id past its last, 2026-12-08).
 /// - `qwen35d9`, `qwen35d9q8`: Qwen3.5-9B (hidden 4096, ff 12288, a head of its own) at 4 and at 8
 ///   bits: one key, two rows, as the weights' type is no axis of a key and reaches different
-///   mat-vec and GEMM kernels. The cuts are `qwen35d9-mlx` and `qwen35d9q8-mlx`.
+///   mat-vec and GEMM kernels. The cuts are `qwen35d9-mlx` and `qwen35d9q8-mlx`. The 4-bit row skips the
+///   three restore clauses and the 8-bit row the two prompt-cache clauses (`row.rs`'s
+///   `QWEN35D9_SKIPS`, `QWEN35D9Q8_SKIPS`): the pair covers the shape, neither covers its folder.
 /// - `qwen2`: Qwen2.5-Coder-7B-Instruct (hidden 3584, ff 18944, 28 heads over 4 of 128 with a
 ///   bias on q, k and v, no head norm, the NORM pairing the folder's map gives the rope): the cut is
-///   `qwen2-mlx`.
+///   `qwen2-mlx`. The verify pass does not serve it, so its lookup and restore clauses skip.
 /// - `qwen38d`: Qwen3.8-27B (hidden 5120, ff 17408, three delta layers of 48 value heads and an
 ///   attention layer of 24 heads over 4 of 256 with the gated query); `qwen3` and `qwen3t`: Qwen3-8B
 ///   (4096, 12288) and Qwen3-4B-Instruct-2507 (2560, 9728), 32 heads over 8 of 128 with a head norm;
 ///   `llama`: Llama-3.1-8B-Instruct (4096, 14336, 32 over 8 of 128, no head norm, NORM pairs); `lfm3`:
 ///   LFM3-1.7B (2048, 7680), a short conv beside its attention layers, on the whole folder. The
 ///   rows predate this table (2026-12-08 adds them, so that no verified shape's start says that no
-///   gate checked it).
+///   gate checked it). Llama's and LFM3's verify pass does not serve them; Qwen3's two restore clauses,
+///   red on main before this table (the save held 160 positions where the walk held 159: the gate's
+///   request walk let a draft pass keep an id past the request's last), pass since that walk was
+///   fixed (2026-12-08), so no row is `red`. `qwen38d` runs its MTP clauses
+///   where the sidecar folder is there (`just lab-metal-e2e`).
 pub const GATED: &[Gated] = &[
     cut4("qwen35d4", qwen35_dense(2560, 9216)),
     cut4("kestrel", qwen35_dense(2560, 9216)),
-    cut4("qwen35d9", qwen35_dense(4096, 12288)),
+    Gated {
+        skips: RESTORE_CLAUSES,
+        ..cut4("qwen35d9", qwen35_dense(4096, 12288))
+    },
     Gated {
         bits: 8,
+        skips: &["k_cache", "k_cache_lookup"],
         ..cut4("qwen35d9q8", qwen35_dense(4096, 12288))
     },
-    cut4(
-        "qwen2",
-        Key {
-            hidden: 3584,
-            ffn: FfnAxes::Dense { ff: 18944 },
-            // The MLX folder's map turns the rope as GGUF's NORM pairing (`RopeMode::NormTail`),
-            // which the open reads off the file: the first run of this row refused the NEOX axes
-            // (2026-12-08), so the entry holds the axes the folder opens at.
-            attn: AttnAxes {
-                norm_pairs: true,
-                ..NEOX_ATTN_GQA7.key.attn
+    Gated {
+        lookup: false,
+        ..cut4(
+            "qwen2",
+            Key {
+                hidden: 3584,
+                ffn: FfnAxes::Dense { ff: 18944 },
+                // The MLX folder's map turns the rope as GGUF's NORM pairing (`RopeMode::NormTail`),
+                // which the open reads off the file: the first run of this row refused the NEOX axes
+                // (2026-12-08), so the entry holds the axes the folder opens at.
+                attn: AttnAxes {
+                    norm_pairs: true,
+                    ..NEOX_ATTN_GQA7.key.attn
+                },
+                delta: None,
             },
-            delta: None,
-        },
-    ),
-    cut4(
-        "qwen38d",
-        Key {
-            hidden: 5120,
-            ffn: FfnAxes::Dense { ff: 17_408 },
-            attn: QWEN35MOE_GQA6.key.attn,
-            delta: Some(GDN_48),
-        },
-    ),
+        )
+    },
+    Gated {
+        mtp: true,
+        ..cut4(
+            "qwen38d",
+            Key {
+                hidden: 5120,
+                ffn: FfnAxes::Dense { ff: 17_408 },
+                attn: QWEN35MOE_GQA6.key.attn,
+                delta: Some(GDN_48),
+            },
+        )
+    },
     cut4("qwen3", qwen3_dense(4096, 12_288)),
     cut4("qwen3t", qwen3_dense(2560, 9_728)),
-    cut4(
-        "llama",
-        Key {
-            hidden: 4096,
-            ffn: FfnAxes::Dense { ff: 14_336 },
-            attn: LLAMA_ATTN.key.attn,
-            delta: None,
-        },
-    ),
+    Gated {
+        lookup: false,
+        ..cut4(
+            "llama",
+            Key {
+                hidden: 4096,
+                ffn: FfnAxes::Dense { ff: 14_336 },
+                attn: LLAMA_ATTN.key.attn,
+                delta: None,
+            },
+        )
+    },
     Gated {
         whole: true,
+        lookup: false,
         ..cut4(
             "lfm3",
             Key {
@@ -816,8 +1012,9 @@ pub fn gated(name: &str) -> Option<&'static Gated> {
 
 /// What a start says of the shape it opened, when it is not a registered instance's: for a shape no
 /// row of [`GATED`] holds, that no gate checked its output; for one that is held, the rows that
-/// checked it, at the width of weights each ran, and what each opened. A registered instance says
-/// nothing.
+/// checked it, at the width of weights each ran and what each opened, then for each row the paths
+/// whose clauses skip or fail on it, by name ([`Gated::not_checked`]): a row "checked" a shape only
+/// where its clauses passed. A registered instance says nothing.
 #[must_use]
 pub fn shape_note(instance: &Instance) -> Option<String> {
     if instance.name != UNREGISTERED {
@@ -825,13 +1022,26 @@ pub fn shape_note(instance: &Instance) -> Option<String> {
     }
     let rows: Vec<&Gated> = gated_rows(&instance.key).collect();
     let named = |g: &Gated| format!("{} ({}-bit)", g.row, g.bits);
+    // What each row does not check, a sentence a row.
+    let gaps = rows
+        .iter()
+        .filter_map(|g| {
+            g.not_checked()
+                .map(|gap| format!("Not checked on row {}: {gap}", named(g)))
+        })
+        .collect::<Vec<_>>();
+    let gaps = if gaps.is_empty() {
+        String::new()
+    } else {
+        format!(". {}", gaps.join(". "))
+    };
     // A key's rows open alike: a unit test holds that every row of a key agrees on `whole`.
     Some(match rows.as_slice() {
         [] => format!(
             "metal: {instance}: no registered instance holds this shape, so no gate checked its output"
         ),
         [g] => format!(
-            "metal: {instance}: no registered instance holds this shape; the e2e gate's row {} checked it, on {}",
+            "metal: {instance}: no registered instance holds this shape; the e2e gate's row {} checked it, on {}{gaps}",
             named(g),
             if g.whole {
                 "the whole folder"
@@ -840,7 +1050,7 @@ pub fn shape_note(instance: &Instance) -> Option<String> {
             }
         ),
         rows => format!(
-            "metal: {instance}: no registered instance holds this shape; the e2e gate's rows {} checked it, on {}",
+            "metal: {instance}: no registered instance holds this shape; the e2e gate's rows {} checked it, on {}{gaps}",
             rows.iter()
                 .map(|g| named(g))
                 .collect::<Vec<_>>()
@@ -2245,51 +2455,219 @@ mod tests {
         );
     }
 
-    /// A start's note on the shape it opened: none for a registered instance, the row that held it
-    /// for a gated shape (with the width of its weights, and whether it opened a cut or the whole
-    /// folder), and the old words for a shape no row holds. Mutant: the note ignores the gated table,
-    /// says a gate checked a shape it does not hold, or leaves out the width.
+    /// A start's note on the shape it opened: none for a registered instance; for a gated shape the
+    /// row that held it (with the width of its weights, and whether it opened a cut or the whole
+    /// folder) and, row by row, each path whose clauses skip or fail on that row, by name (PIN(2026-12-08):
+    /// the first table said "checked" of rows whose restore or prompt-cache clauses did not pass); the
+    /// old words for a shape no row holds. Mutant: the note ignores the gated table, says a gate
+    /// checked a shape it does not hold, leaves out the width, or leaves out what a row does not check.
     #[test]
-    fn a_start_says_which_row_checked_a_shape_or_that_none_did() {
+    fn a_start_says_which_row_checked_a_shape_and_what_it_did_not() {
+        const MTP: &str = "the MTP draft (v_mtp, v_mtp_serve, v_mtp_point, k_cache_mtp)";
+        const LOOKUP: &str = "the lookup draft (v_forced, v_count, v_segments, v_lookup, v_lookup_serve, v_cut, k_cache_lookup)";
+        let note = |row: &str| shape_note(open_key(gated(row).unwrap().key).unwrap());
         assert_eq!(shape_note(&QWEN35MOE_A3B), None);
-        let held = open_key(gated("qwen35d4").unwrap().key).unwrap();
-        let said = shape_note(held).expect("an instance made at open says what holds it");
+        let said = note("qwen35d4").expect("an instance made at open says what holds it");
         assert!(
-            said.starts_with("metal: an unregistered shape (hidden 2560; a dense FFN of ff 9216;")
-                && said.ends_with(
-                    "the e2e gate's rows qwen35d4 (4-bit) and kestrel (4-bit) checked it, on four-layer cuts of their folders"
-                ),
+            said.starts_with("metal: an unregistered shape (hidden 2560; a dense FFN of ff 9216;"),
             "{said}"
         );
-        let two_widths = open_key(gated("qwen35d9").unwrap().key).unwrap();
-        assert!(
-            shape_note(two_widths).unwrap().ends_with(
-                "the e2e gate's rows qwen35d9 (4-bit) and qwen35d9q8 (8-bit) checked it, on four-layer cuts of their folders"
-            ),
-            "{:?}",
-            shape_note(two_widths)
-        );
-        let one = open_key(gated("qwen2").unwrap().key).unwrap();
-        assert!(
-            shape_note(one).unwrap().ends_with(
-                "the e2e gate's row qwen2 (4-bit) checked it, on a four-layer cut of its folder"
-            ),
-            "{:?}",
-            shape_note(one)
-        );
-        let whole = open_key(gated("lfm3").unwrap().key).unwrap();
-        assert!(
-            shape_note(whole)
-                .unwrap()
-                .ends_with("the e2e gate's row lfm3 (4-bit) checked it, on the whole folder"),
-            "{:?}",
-            shape_note(whole)
-        );
         assert!(!said.contains("no gate checked"), "{said}");
+        let tail = |said: &str| {
+            said.split_once("no registered instance holds this shape; ")
+                .unwrap()
+                .1
+                .to_owned()
+        };
+        assert_eq!(
+            tail(&said),
+            format!(
+                "the e2e gate's rows qwen35d4 (4-bit) and kestrel (4-bit) checked it, on four-layer cuts of their folders. \
+                 Not checked on row qwen35d4 (4-bit): {MTP}. \
+                 Not checked on row kestrel (4-bit): {MTP}"
+            )
+        );
+        assert_eq!(
+            tail(&note("qwen35d9").unwrap()),
+            format!(
+                "the e2e gate's rows qwen35d9 (4-bit) and qwen35d9q8 (8-bit) checked it, on four-layer cuts of their folders. \
+                 Not checked on row qwen35d9 (4-bit): a slot or cache file restored beside a draft (v_restore_serve, v_restore_to_plain, v_restore_from_plain); {MTP}. \
+                 Not checked on row qwen35d9q8 (8-bit): the prompt cache, cache files and slot files through the server's routes (k_cache); the lookup draft (k_cache_lookup); {MTP}"
+            )
+        );
+        assert_eq!(
+            tail(&note("qwen2").unwrap()),
+            format!(
+                "the e2e gate's row qwen2 (4-bit) checked it, on a four-layer cut of its folder. \
+                 Not checked on row qwen2 (4-bit): {LOOKUP}; a slot or cache file restored beside a draft (v_restore_serve, v_restore_to_plain, v_restore_from_plain); {MTP}"
+            )
+        );
+        assert_eq!(
+            tail(&note("qwen3").unwrap()),
+            format!(
+                "the e2e gate's row qwen3 (4-bit) checked it, on a four-layer cut of its folder. \
+                 Not checked on row qwen3 (4-bit): {MTP}"
+            )
+        );
+        assert_eq!(
+            tail(&note("lfm3").unwrap()),
+            format!(
+                "the e2e gate's row lfm3 (4-bit) checked it, on the whole folder. \
+                 Not checked on row lfm3 (4-bit): {LOOKUP}; a slot or cache file restored beside a draft (v_restore_serve, v_restore_to_plain, v_restore_from_plain); {MTP}"
+            )
+        );
+        assert_eq!(
+            tail(&note("qwen38d").unwrap()),
+            "the e2e gate's row qwen38d (4-bit) checked it, on a four-layer cut of its folder",
+            "a row whose every clause passes (its MTP clauses with the sidecar) says nothing more"
+        );
         let mut loose = gated("qwen35d4").unwrap().key;
         loose.ffn = FfnAxes::Dense { ff: 9472 };
         let said = shape_note(open_key(loose).unwrap()).expect("a note");
         assert!(said.ends_with("so no gate checked its output"), "{said}");
+    }
+
+    /// A gated row's entry is held to the row's own run, and a page holds the same words: every clause
+    /// an entry names belongs to a path a start can print, none is named twice, and a full run whose
+    /// skipped and failed clauses are exactly the entry's (the instrument clauses aside, the MTP clauses
+    /// left out where no sidecar was named) agrees. Mutant: a clause the run skips and the entry lacks,
+    /// one the entry names that passes, a skip written as a failure, an MTP clause compared without
+    /// its sidecar, or the entry's `lookup` flag turned.
+    #[test]
+    fn a_gated_entry_agrees_with_the_run_it_describes_and_with_nothing_else() {
+        for g in GATED {
+            let all = g.not_passing();
+            let mut names: Vec<&str> = all.iter().map(|(n, _)| *n).collect();
+            names.sort_unstable();
+            let before = names.len();
+            names.dedup();
+            assert_eq!(names.len(), before, "{}: a clause is named twice", g.row);
+            for (name, _) in &all {
+                assert!(
+                    PATHS.iter().any(|(_, clauses)| clauses.contains(name)),
+                    "{}: {name} is in no path a start prints",
+                    g.row
+                );
+                assert!(!INSTRUMENT.contains(name), "{}: {name}", g.row);
+            }
+            // The run: the entry's clauses, and the clauses no path of a server rides on.
+            let mut run: Vec<(&str, bool)> = all.clone();
+            run.extend(INSTRUMENT.iter().map(|c| (*c, false)));
+            g.agrees_with(&run, true, false)
+                .unwrap_or_else(|e| panic!("{}: {e}", g.row));
+            // A run with no sidecar leaves the MTP clauses out of both sides.
+            let no_mtp: Vec<(&str, bool)> = run
+                .iter()
+                .copied()
+                .filter(|(n, _)| !MTP_CLAUSES.contains(n))
+                .collect();
+            g.agrees_with(&no_mtp, false, false)
+                .unwrap_or_else(|e| panic!("{} with no sidecar: {e}", g.row));
+            // The same run read as one with a sidecar: its MTP clauses are then missing (or, on a
+            // row that runs them, the run has them skip).
+            assert_eq!(
+                g.agrees_with(&no_mtp, true, false).is_err(),
+                !g.mtp,
+                "{}: a run with the sidecar names the MTP clauses of a row that has none",
+                g.row
+            );
+            // A clause the entry names that passes is stale.
+            if let Some((gone, _)) = all.first() {
+                let rest: Vec<(&str, bool)> =
+                    run.iter().copied().filter(|(n, _)| n != gone).collect();
+                let e = g.agrees_with(&rest, true, false).unwrap_err();
+                assert!(
+                    e.contains(&format!("says {gone}")) && e.contains("and it does not"),
+                    "{e}"
+                );
+            }
+        }
+        let d9 = gated("qwen35d9").unwrap();
+        // A clause that skips and the entry does not say.
+        let mut run = d9.not_passing();
+        run.push(("v_cut", false));
+        let e = d9.agrees_with(&run, true, false).unwrap_err();
+        assert!(
+            e.contains("v_cut skips and `GATED` row qwen35d9 does not say so"),
+            "{e}"
+        );
+        // A skip the entry says is a failure, and a failure it says is a skip: an entry with two red
+        // clauses (the `qwen3` row's until 2026-12-08; no row is red now) and its own run read the
+        // other way round.
+        let q3 = Gated {
+            red: &["v_restore_serve", "v_restore_to_plain"],
+            ..cut4("qwen3", qwen3_dense(4096, 12_288))
+        };
+        let swapped: Vec<(&str, bool)> = q3
+            .not_passing()
+            .into_iter()
+            .map(|(n, red)| (n, if MTP_CLAUSES.contains(&n) { red } else { !red }))
+            .collect();
+        assert!(q3.agrees_with(&swapped, true, false).is_err());
+        assert!(
+            q3.agrees_with(&q3.not_passing(), true, false).is_ok(),
+            "the entry's two restore clauses are red"
+        );
+        // The instrument clauses say nothing: a run that skips them is no disagreement.
+        let mut with = d9.not_passing();
+        with.push(("p_profile", false));
+        assert!(d9.agrees_with(&with, true, false).is_ok());
+        // The recurrent-store clauses are no disagreement on a row with no store, and one on a row that has
+        // one: there they pass, so a skip is a path the start does not name.
+        let mut no_store = d9.not_passing();
+        no_store.extend(NO_STORE.iter().map(|c| (*c, false)));
+        assert!(d9.agrees_with(&no_store, true, false).is_ok());
+        let e = d9.agrees_with(&no_store, true, true).unwrap_err();
+        assert!(
+            e.contains("q_state skips and `GATED` row qwen35d9 does not say so"),
+            "{e}"
+        );
+    }
+
+    /// The page names what each gate row does not check in the words a start prints: `docs/mac.md`'s
+    /// table of the gate's rows has a line a `GATED` entry, with the width its row ran and what it
+    /// opened, and the cell is [`Gated::not_checked`] (a row that checks every path says `nothing`).
+    /// Mutant: a row left out of the page, or a clause named there that the entry does not name.
+    #[test]
+    fn the_page_names_what_each_gate_row_does_not_check() {
+        let page =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/mac.md"))
+                .expect("docs/mac.md");
+        for g in GATED {
+            let line = page
+                .lines()
+                .find(|l| l.starts_with(&format!("| `{}` |", g.row)))
+                .unwrap_or_else(|| panic!("docs/mac.md: no line for the gate row {}", g.row));
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            assert_eq!(cells[2], format!("{}-bit", g.bits), "{}", g.row);
+            assert_eq!(
+                cells[3],
+                if g.whole {
+                    "whole folder"
+                } else {
+                    "four-layer cut"
+                },
+                "{}",
+                g.row
+            );
+            match g.not_checked() {
+                Some(words) => assert_eq!(cells[4], words, "{}", g.row),
+                None => assert!(cells[4].starts_with("nothing"), "{}: {}", g.row, cells[4]),
+            }
+        }
+        let rows = page
+            .lines()
+            .filter(|l| {
+                l.starts_with("| `")
+                    && l.contains("-bit |")
+                    && (l.contains("| four-layer cut |") || l.contains("| whole folder |"))
+            })
+            .count();
+        assert_eq!(
+            rows,
+            GATED.len(),
+            "the page's table and `GATED` name the same rows"
+        );
     }
 
     /// The dense small models' attention shapes select the row of their own

@@ -4,6 +4,7 @@
 # row<TAB>family<TAB>backend<TAB>paths (space-separated; a directory ends /)
 # name<TAB>family<TAB>backend<TAB>start<TAB>model<TAB>model...: what starts the row's family, and the models it serves, newest first
 # cell<TAB>family<TAB>backend<TAB>owner<TAB>state<TAB>a<TAB>b: attached a=file b=needle; na a=fact; missing a=note; waived a=note b=who|date|reason
+# except<TAB>family<TAB>backend<TAB>owner<TAB>fact<TAB>model<TAB>model...: models of an attached cell's row it does not hold for
 owner	host	1	\bHostResidency\b|\bHybrid<HostRun>	routed experts on the host tier (crates/gpu/src/hybrid.rs, host/residency.rs)
 owner	nvme	1	\bNvTier\b|\bmodel::host_run\(|\bhosted_hybrid_at\(|\bhosted_hybrid_tiered\(	the NVMe tier: experts the plan pages are read from the drive into an arena (host/nvtier.rs, attached by model::host_run)
 owner	node	1	\bLegFamily\b|\bNodeFamily\b	the tier card and the Spark node leg (host/leg_tier.rs LegFamily, host/node.rs)
@@ -602,3 +603,4 @@ cell	inkling2	metal	kv_share	na	the Mac server runs one slot over one pool of me
 cell	inkling2	metal	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	inkling2	metal	giveback	na	one pool of unified memory: no K/V room past a floor, so no room is given back	
 cell	inkling2	metal	cut	attached	crates/metal/src/arch/inkling2/session.rs	fn keepable(
+except	qwen35moe	metal	draft_lookup	`--draft lookup` is refused at open by name: the verify pass does not serve the file (Session::verify_serves in bloomery_serve_metal.rs open_lookup; Qwen2.5-Coder's biased projections have no M-row mat-vec, LFM3's sandwich residual no M-row join)	Qwen2.5-Coder-7B-Instruct	LFM3-1.7B

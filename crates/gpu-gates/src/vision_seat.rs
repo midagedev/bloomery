@@ -1904,7 +1904,7 @@ mod tests {
             .and_then(gguf::write::Writer::finish)
             .unwrap();
 
-        let expected = cfg!(feature = "vision").then_some(mmproj.clone());
+        let expected = cfg!(feature = "vision").then_some(mmproj);
         assert_eq!(
             Flags::default()
                 .encoder_for(true, &model, 2048, &["qwen3vl_merger"])

@@ -48,6 +48,6 @@ By what a clause reads:
   but its own reach is the config open, the tensor open and `m_logits` on its own pin.
 
 A clause whose walk the weights' content decides (the plain session's picks, not the shape) can be red on one row of a
-key and green on the other: `row.rs`'s `QWEN35D4_SKIPS`, `QWEN35D9_SKIPS` and `QWEN35D9Q8_SKIPS` name each such clause
+key and green on the other: `row.rs`'s `QWEN35D9_SKIPS` and `QWEN35D9Q8_SKIPS` name each such clause
 with the measured red line, and the sibling row holds the clause for the key. The four-layer cuts' logits are flat:
 their greedy picks are whitespace and the end-of-text id, which is why a walk can meet a tie or a stop.

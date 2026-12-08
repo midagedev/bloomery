@@ -104,6 +104,13 @@
 //!   held to the plain session's bytes), and a request that restores a sequence is drafted
 //!   (`timings.draft_n` above 0, the cold run's counts).
 //!
+//! - `gated` (a full run of a row `instance::GATED` names, no `--only`, no mutant): not a clause of
+//!   the list above but the end of the run. The clauses that skipped or failed are the ones the
+//!   row's entry says (`Gated::agrees_with`), so a server's start line, which names what the row
+//!   does not check, is the run's own: a clause that does not pass and the start does not name, or
+//!   one the start names that passes now, is red. The MTP clauses are left out of both sides where
+//!   no `--mtp SIDECAR` was named.
+//!
 //! `--dump-layers DIR` is a tool: the first host-fed step's residual after
 //! each op, read back through the traced step's probe (`layers.rs`).
 //! `--ops` is a tool: each op's wall in the traced step,
@@ -728,6 +735,9 @@ pub fn main() -> ExitCode {
     }
     let sidecar = flag(&args, "--mtp").map(PathBuf::from);
     let mut report = Report::new();
+    // Every clause of the run that does not pass, and whether it failed: a full run of a gated row holds
+    // `instance::GATED`'s entry to it (the clause `gated`, below).
+    let mut not_passing: Vec<(&str, bool)> = Vec::new();
     for name in NAMES {
         if only.is_some_and(|o| o != name) {
             continue;
@@ -783,7 +793,25 @@ pub fn main() -> ExitCode {
                 other => Err(format!("no clause named {other}")),
             },
         };
+        match &result {
+            Ok(Verdict::Skip(_)) => not_passing.push((name, false)),
+            Err(_) => not_passing.push((name, true)),
+            Ok(_) => {}
+        }
         report.clause(name, result);
+    }
+    // The start line says what this row does not check, by clause name: the entry and the run must agree
+    // on those names, so a clause that skips or fails and no start says, or a clause a start says that
+    // passes now (a restore the row gets back), is this clause's red.
+    if mutant.is_none()
+        && only.is_none()
+        && let Some(held) = bloomery_metal::instance::gated(row.name)
+    {
+        report.clause(
+            "gated",
+            held.agrees_with(&not_passing, sidecar.is_some(), row.recurrent)
+                .map(Verdict::Noted),
+        );
     }
     let scope = match (mutant, only) {
         (Some((m, _)), _) => format!(" (mutant {})", m.name),

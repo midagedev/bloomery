@@ -177,7 +177,9 @@ impl ModelFile {
     /// layer (`num_nextn_predict_layers` above 0, at the root or in `text_config`) of a folder
     /// whose open found no draft in it, as Kestrel-4B-Coder's config names one and its folder holds
     /// none of its tensors. `None` for a GGUF split, a config that names none, a folder whose
-    /// draft the open read, and a config that cannot be read (the open has read it already).
+    /// draft the open read, a folder whose draft the map refused (it holds tensors of one, which the
+    /// open does not read: [`holds_no_draft`]), and a config that cannot be read (the open has read
+    /// it already).
     #[must_use]
     pub fn left_out(&self) -> Option<String> {
         let ModelFile::Folder(opened) = self else {
@@ -185,7 +187,7 @@ impl ModelFile {
         };
         let text = std::fs::read_to_string(self.disk_path()?.join("config.json")).ok()?;
         let config = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-        next_token_layers_left_out(&config, matches!(opened.draft, Ok(Some(_))))
+        next_token_layers_left_out(&config, holds_no_draft(&opened.draft))
     }
 
     /// Every tensor's bytes, planned whole from the headers alone.
@@ -205,11 +207,18 @@ impl ModelFile {
     }
 }
 
+/// Whether the open found no draft in the folder. A draft the map refused is an `Err`: the folder
+/// holds tensors of one that the open does not read, so it is not a folder with none, and a line that
+/// says it holds no tensor of it would be false.
+fn holds_no_draft<T, E>(draft: &Result<Option<T>, E>) -> bool {
+    matches!(draft, Ok(None))
+}
+
 /// The start line's words for a next-token layer `config` names (`num_nextn_predict_layers`, at the
-/// root or in `text_config`) when the open read no draft from the folder (`draft_read` false): the
-/// trunk's output does not depend on it, so the open leaves it out and no MTP draft exists.
-fn next_token_layers_left_out(config: &serde_json::Value, draft_read: bool) -> Option<String> {
-    if draft_read {
+/// root or in `text_config`) when the folder holds no draft (`no_draft`): the trunk's output does not
+/// depend on it, so the open leaves it out and no MTP draft exists.
+fn next_token_layers_left_out(config: &serde_json::Value, no_draft: bool) -> Option<String> {
+    if !no_draft {
         return None;
     }
     let n = config
@@ -326,35 +335,46 @@ impl<'a> Weights<'a> {
 mod tests {
     /// The start line says what the config names and the open leaves out: Kestrel-4B-Coder's
     /// config names one next-token layer and its folder holds none of its tensors. Mutant: the
-    /// count ignored, or the note said of a folder whose draft was read.
+    /// count ignored, the note said of a folder whose draft was read, or of one whose draft the map
+    /// refused (that folder holds tensors of it).
     #[test]
     fn a_next_token_layer_the_folder_does_not_hold_is_said_on_the_start_line() {
         use serde_json::json;
         let kestrel = json!({"model_type": "qwen3_5", "num_nextn_predict_layers": 1,
             "unsloth_fixed_mtp": true, "text_config": {"mtp_num_hidden_layers": 1}});
-        let said = next_token_layers_left_out(&kestrel, false).expect("a note");
+        let said = next_token_layers_left_out(&kestrel, true).expect("a note");
         assert!(
             said.starts_with("the config names 1 next-token layer (num_nextn_predict_layers)")
                 && said.ends_with("so no MTP draft exists"),
             "{said}"
         );
         assert_eq!(
-            next_token_layers_left_out(&kestrel, true),
+            next_token_layers_left_out(&kestrel, false),
             None,
-            "a draft was read"
+            "a draft was found"
+        );
+        // The three states of the open's draft: none, one read, one the map refused. Only the first
+        // says the folder holds no tensor of the layer (the refused draft's tensors are there).
+        assert!(holds_no_draft(&Ok::<Option<()>, String>(None)));
+        assert!(!holds_no_draft(&Ok::<Option<()>, String>(Some(()))));
+        assert!(
+            !holds_no_draft(&Err::<Option<()>, String>(
+                "a layout the map does not read".into()
+            )),
+            "a draft the map refused is in the folder: the note would say it is not"
         );
         let nested = json!({"text_config": {"num_nextn_predict_layers": 2}});
         assert!(
-            next_token_layers_left_out(&nested, false)
+            next_token_layers_left_out(&nested, true)
                 .expect("a note")
                 .starts_with("the config names 2 next-token layers"),
         );
         assert_eq!(
-            next_token_layers_left_out(&json!({"num_nextn_predict_layers": 0}), false),
+            next_token_layers_left_out(&json!({"num_nextn_predict_layers": 0}), true),
             None
         );
         assert_eq!(
-            next_token_layers_left_out(&json!({"model_type": "qwen3_5"}), false),
+            next_token_layers_left_out(&json!({"model_type": "qwen3_5"}), true),
             None
         );
     }
@@ -674,7 +694,7 @@ mod tests {
             &["v.patch_embd.weight"],
         );
         assert_eq!(file.discover_mmproj("qwen3vl_merger"), Some(right.clone()));
-        assert_eq!(file.discover_mmproj("pixtral"), Some(wrong_type.clone()));
+        assert_eq!(file.discover_mmproj("pixtral"), Some(wrong_type));
         assert_eq!(
             file.discover_mmproj_any(&["qwen3vl_merger", "pixtral"]),
             None

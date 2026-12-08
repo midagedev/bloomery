@@ -457,7 +457,7 @@ pub static QWEN35D4: Row = Row {
         dispatches: 42,
     }),
     mutants: Mutants::Dense,
-    skips: QWEN35D4_SKIPS,
+    skips: QWEN35D_SKIPS,
 };
 
 /// Kestrel-4B-Coder-4bit's checkpoint folder cut to its first four layers (`kestrel-mlx.json`): a
@@ -653,55 +653,45 @@ const NO_SPLIT: (&str, &str) = (
 /// The clauses a dense Qwen3.5 folder's row skips, with each reason.
 const QWEN35D_SKIPS: &[(&str, &str)] = &[NO_ROUTER_PROFILE, NO_SPLIT];
 
-/// The `qwen35d4` row's: PIN(2026-12-08), the two restore clauses whose walk of 64 ids holds the lookup
-/// to the plain session's position. On this cut the lookup's last pass of that request keeps the id
-/// past the 64th (measured 2026-12-08: the save says 160 positions where the walk holds 159), which
-/// the clause's exact-position walk does not take; whether a last pass overshoots is the weights'
-/// content (the `kestrel` row, the same key over the same tensor table, runs both clauses green and
-/// holds them for the shape). Re-pin: a walk that follows the pass's own count.
-const QWEN35D4_SKIPS: &[(&str, &str)] = &[
-    NO_ROUTER_PROFILE,
-    NO_SPLIT,
-    (
-        "v_restore_serve",
-        "on this cut the lookup's last pass of the 64-id request keeps the id past the 64th, so the \
-         save holds one position more than the walk (160 for 159, measured 2026-12-08); the \
-         `kestrel` row holds the clause for this key",
-    ),
-    (
-        "v_restore_to_plain",
-        "on this cut the lookup's last pass of the 64-id request keeps the id past the 64th, so the \
-         save holds one position more than the walk (160 for 159, measured 2026-12-08); the \
-         `kestrel` row holds the clause for this key",
-    ),
-];
-
 /// The `qwen35d9` row's: PIN(2026-12-08), the three restore clauses at their case of one kept id and
 /// a prompt call of nine. On this cut the continuation's first pick is id 248044 where the cold run's
 /// is 12, through the live lookup engine, the restored plain engine and the restored lookup engine
-/// alike (measured 2026-12-08: the three clauses' red lines); a probe of the session (not kept) found
-/// a pass of 96 ids and then one of 9 bit equal to the pass of 105 on other ids. The `qwen35d9q8` row,
-/// the same key over the 8-bit weights, runs all seven walks of the three clauses green: the weights'
-/// content, not the shape. Not isolated: whether the two top logits there are a tie.
+/// alike (measured 2026-12-08: the three clauses' red lines), so no restore or position count is in
+/// it: the live continuation was never restored. Every engine runs a prompt call's last id as a step
+/// (`Engine::prefill_next`) where the cold run (`mtp::plain`) reads it as the last row of one pass of
+/// 105, so the two read different arms at positions 95 and 104; a probe of the session (not kept)
+/// found a pass of 96 ids and then one of 9 bit equal to the pass of 105 on other ids. The
+/// `qwen35d9q8` row, the same key over the 8-bit weights, runs all seven walks of the three clauses
+/// green: the weights' content, not the shape. It is a tie (measured 2026-12-08, a probe not kept, on
+/// the second Mac): in the cold pass of 105 the logits of 12 and 248044 at position 104 are 3.73611
+/// and 3.73601 (a gap of 1.0e-4 at five digits), and a step in place of the pass's row at position 104 alone, or at
+/// 95 alone, moves that row by up to 1.2e-3 and 1.3e-3 (the walk's two steps together, 1.5e-3, and
+/// 248044 leads by 3.8e-4). The step and the pass round differently by design (`Engine::prefill_next`
+/// steps a call's last id), so this walk's first pick on this cut is either id; no restore and no
+/// count is in it. Re-pin: a cut whose two top logits at that row lie further apart than the arms'
+/// spread.
 const QWEN35D9_SKIPS: &[(&str, &str)] = &[
     NO_ROUTER_PROFILE,
     NO_SPLIT,
     (
         "v_restore_serve",
-        "on this cut the restored continuation's first pick at one kept id and a prompt call of nine \
-         is 248044 and the cold run's is 12 (measured 2026-12-08); the `qwen35d9q8` row holds the \
+        "on this cut the first pick at one kept id and a prompt call of nine is a tie: the cold \
+         pass's logits of 12 and 248044 differ by 1.0e-4 (five digits) where the walk's steps move that row by up \
+         to 1.5e-3, so the walk picks 248044 (measured 2026-12-08); the `qwen35d9q8` row holds the \
          clause for this key",
     ),
     (
         "v_restore_to_plain",
-        "on this cut the restored continuation's first pick at one kept id and a prompt call of nine \
-         is 248044 and the cold run's is 12 (measured 2026-12-08); the `qwen35d9q8` row holds the \
+        "on this cut the first pick at one kept id and a prompt call of nine is a tie: the cold \
+         pass's logits of 12 and 248044 differ by 1.0e-4 (five digits) where the walk's steps move that row by up \
+         to 1.5e-3, so the walk picks 248044 (measured 2026-12-08); the `qwen35d9q8` row holds the \
          clause for this key",
     ),
     (
         "v_restore_from_plain",
-        "on this cut the restored continuation's first pick at one kept id and a prompt call of nine \
-         is 248044 and the cold run's is 12 (measured 2026-12-08); the `qwen35d9q8` row holds the \
+        "on this cut the first pick at one kept id and a prompt call of nine is a tie: the cold \
+         pass's logits of 12 and 248044 differ by 1.0e-4 (five digits) where the walk's steps move that row by up \
+         to 1.5e-3, so the walk picks 248044 (measured 2026-12-08); the `qwen35d9q8` row holds the \
          clause for this key",
     ),
 ];

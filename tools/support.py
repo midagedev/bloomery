@@ -97,6 +97,7 @@ class Table:
         self.paths = {}  # (family, backend) -> [path]
         self.names = {}  # (family, backend) -> (what starts it, [model names, newest first])
         self.cells = {}  # (family, backend, owner) -> (state, a, b)
+        self.excepts = []  # (family, backend, owner, fact, [models]): models an attached cell does not hold for
         for n, line in enumerate(text.split("\n"), 1):
             if not line or line.startswith("#"):
                 continue
@@ -120,8 +121,12 @@ class Table:
                 if f[4] not in ("attached", "na", "missing", "waived"):
                     raise ValueError(f"{name}:{n}: state {f[4]!r}")
                 self.cells[(f[1], f[2], f[3])] = (f[4], f[5], f[6])
+            elif kind == "except" and len(f) >= 6:
+                if (f[1], f[2]) not in self.paths:
+                    raise ValueError(f"{name}:{n}: an exception of {f[1]} {f[2]} before its row")
+                self.excepts.append((f[1], f[2], f[3], f[4], f[5:]))
             else:
-                raise ValueError(f"{name}:{n}: not an owner, row, name or cell line: {line[:80]!r}")
+                raise ValueError(f"{name}:{n}: not an owner, row, name, cell or except line: {line[:80]!r}")
         for row in self.paths:
             for o in self.order:
                 if (row[0], row[1], o) not in self.cells:
@@ -227,6 +232,13 @@ def check(root, real=False):
                         f"({hit[1].strip()[:80]!r}): write the cell attached"
                     )
                     break
+    for fam, be, o, fact, models in table.excepts:
+        state = table.cells.get((fam, be, o), ("absent",))[0]
+        if state != "attached":
+            reds.append(f"{fam} {be} {o}: the cell is {state}, only an attached cell has exceptions")
+        served = table.names.get((fam, be), ("", []))[1]
+        reds += [f"{fam} {be} {o}: {m} is no model of the row ({', '.join(served)})"
+                 for m in models if m not in served]
     for (fam, be) in table.paths:
         host = table.cells[(fam, be, "host")][0] if "host" in table.owners else None
         stream = table.cells.get((fam, be, "prompt_stream"), ("",))[0]
@@ -264,6 +276,8 @@ def notes_section(table):
             who, date, reason = (b.split("|") + ["", "", ""])[:3]
             text += f" [waived by {who} {date}: {reason}]"
         by_row.setdefault((fam, be), []).append(text)
+    for fam, be, o, fact, models in table.excepts:
+        by_row.setdefault((fam, be), []).append(f"{o} (not for {', '.join(models)}: {fact})")
     if not by_row:
         out.append("- nothing: every family attaches every owner that applies to it.")
     for (fam, be), items in by_row.items():
@@ -356,7 +370,10 @@ def render_page(table, real=False):
     def cell(row, o):
         state, a, b = table.cells[(row[0], row[1], o)]
         if state == "attached":
-            return MARK[state]
+            ex = next((e for e in table.excepts if e[:3] == (row[0], row[1], o)), None)
+            if ex is None:
+                return MARK[state]
+            return f"{MARK[state]} [{note_of(state, 'not for ' + ', '.join(ex[4]) + ': ' + ex[3], '')}]"
         return f"{MARK[state]} [{note_of(state, a, b)}]"
 
     def label(row):
@@ -382,6 +399,7 @@ def render_page(table, real=False):
         "## How to read it",
         "",
         "- **yes**: the code attaches it. A test finds the call site (`tools/support.py check`).",
+        "- **yes [n]**: the row attaches it, and note n names the models of the row it does not hold for.",
         "- **no [n]**: the model could have it and does not yet. Note n says what is off.",
         "- **n/a [n]**: it does not apply to this model. Note n says the fact that makes it so.",
         "- A row is one engine program. Its name lists the models that program runs, newest first, and the word",
@@ -684,6 +702,16 @@ def self_test():
               "b cuda prompt_stream: the host tier is attached, so the prompt stream applies")
     run_check("check: a row path the tree lacks is red", table.replace("crates/b/\n", "crates/c/\n"),
               good_files, 1, "b cuda: path crates/c/ is not in the tree")
+    # An exception: models of an attached cell's row it does not hold for.
+    exc = table + "except\ta\tcuda\thost\tthe file is refused\tModel A\n"
+    run_check("check: an exception on an attached cell, naming a model of the row, is green", exc,
+              good_files, 0, "green")
+    run_check("check: an exception naming a model the row lacks is red",
+              table + "except\ta\tcuda\thost\tthe file is refused\tModel Z\n", good_files, 1,
+              "a cuda host: Model Z is no model of the row (Model A)")
+    run_check("check: an exception on a cell that is not attached is red",
+              table + "except\tb\tcuda\tprompt_stream\tthe file is refused\tModel B\n", good_files, 1,
+              "b cuda prompt_stream: the cell is missing, only an attached cell has exceptions")
 
     # The page: the render of the table, byte for byte.
     def run_page(name, page_text, want_rc, want_text, own=False, tbl=table):
@@ -715,6 +743,10 @@ def self_test():
              tbl=table.replace("name\tb\tcuda\t--model b\tModel B\n", ""))
     run_page("page: a name edited in the table makes the page stale", page, 1, "docs/support.md is stale",
              tbl=table.replace("Model B", "Model B, Model C"))
+    page_exc = render_page(Table(exc, "t"))
+    assert "yes [1]" in page_exc and "1. not for Model A: the file is refused" in page_exc, page_exc
+    run_page("page: an exception is a note on the page", page_exc, 0, "green", tbl=exc)
+    run_page("page: a page without the exception is stale", page, 1, "docs/support.md is stale", tbl=exc)
     run_page("page: an owner with no heading is red", page, 1, "owner extra has no group or heading",
              tbl=table.replace("owner\ttools", "owner\textra\t0\tXx\tan extra owner\nowner\ttools")
                       + "cell\ta\tcuda\textra\tna\twhole\t\ncell\tb\tcuda\textra\tna\twhole\t\n")

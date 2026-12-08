@@ -1272,6 +1272,29 @@ pub const ROWS: &[Row] = &[
     }),
 ];
 
+/// A model of a row whose attached cell does not hold for it (the owner's code is the family's; the model's
+/// file is one it refuses), with the fact. `tools/support.py check` and a test hold it to the row's names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Except {
+    pub program: Program,
+    pub backend: Backend,
+    pub owner: Owner,
+    /// Names from the row's [`Row::names`], as spelt there.
+    pub models: &'static [&'static str],
+    pub fact: &'static str,
+}
+
+/// The exceptions.
+pub const EXCEPTS: &[Except] = &[Except {
+    program: Program::Qwen35Body,
+    backend: Backend::Metal,
+    owner: Owner::DraftLookup,
+    models: &["Qwen2.5-Coder-7B-Instruct", "LFM3-1.7B"],
+    fact: "`--draft lookup` is refused at open by name: the verify pass does not serve the file \
+           (Session::verify_serves in bloomery_serve_metal.rs open_lookup; Qwen2.5-Coder's biased \
+           projections have no M-row mat-vec, LFM3's sandwich residual no M-row join)",
+}];
+
 /// The header lines of [`tsv`].
 const TSV_HEAD: &str = "# The support table (bloomery_placement::support): what each served family attaches of the \
 common owners, per backend.\n# Generated: SUPPORT_BLESS=1 cargo test -p bloomery-placement support rewrites it; \
@@ -1280,7 +1303,8 @@ tools/support.py check holds it to the code, tools/support.py release to the las
 # row<TAB>family<TAB>backend<TAB>paths (space-separated; a directory ends /)\n\
 # name<TAB>family<TAB>backend<TAB>start<TAB>model<TAB>model...: what starts the row's family, and the models it serves, newest first\n\
 # cell<TAB>family<TAB>backend<TAB>owner<TAB>state<TAB>a<TAB>b: attached a=file b=needle; na a=fact; \
-missing a=note; waived a=note b=who|date|reason\n";
+missing a=note; waived a=note b=who|date|reason\n\
+# except<TAB>family<TAB>backend<TAB>owner<TAB>fact<TAB>model<TAB>model...: models of an attached cell's row it does not hold for\n";
 
 /// The table as tab-separated lines: the owners, then each row's paths and cells.
 #[must_use]
@@ -1328,6 +1352,16 @@ pub fn tsv() -> String {
                 r.cell(o).state()
             ));
         }
+    }
+    for e in EXCEPTS {
+        out.push_str(&format!(
+            "except\t{}\t{}\t{}\t{}\t{}\n",
+            e.program.name(),
+            e.backend.word(),
+            e.owner.key(),
+            e.fact,
+            e.models.join("\t")
+        ));
     }
     out
 }
@@ -1398,6 +1432,17 @@ pub fn table() -> String {
                 out.push('\n');
             }
         }
+    }
+    out.push_str("\nexceptions (a model of an attached cell's row it does not hold for):\n");
+    for e in EXCEPTS {
+        out.push_str(&format!(
+            "  {} {} {}: {} -- {}\n",
+            e.program.name(),
+            e.backend.word(),
+            e.owner.key(),
+            e.models.join(", "),
+            e.fact
+        ));
     }
     out.push_str("\ncolumns:\n");
     for (i, o) in Owner::ALL.iter().enumerate() {
@@ -1483,10 +1528,25 @@ pub fn json() -> String {
             )
         })
         .collect();
+    let excepts: Vec<String> = EXCEPTS
+        .iter()
+        .map(|e| {
+            let models: Vec<String> = e.models.iter().map(|m| quoted(m)).collect();
+            format!(
+                "{{\"family\":{},\"backend\":{},\"owner\":{},\"models\":[{}],\"fact\":{}}}",
+                quoted(e.program.name()),
+                quoted(e.backend.word()),
+                quoted(e.owner.key()),
+                models.join(","),
+                quoted(e.fact)
+            )
+        })
+        .collect();
     format!(
-        "{{\"owners\":[{}],\"rows\":[{}]}}",
+        "{{\"owners\":[{}],\"rows\":[{}],\"exceptions\":[{}]}}",
         owners.join(","),
-        rows.join(",")
+        rows.join(","),
+        excepts.join(",")
     )
 }
 
@@ -1541,6 +1601,35 @@ mod tests {
                     "{}: no {} row",
                     r.family(),
                     b.word()
+                );
+            }
+        }
+    }
+
+    /// Every exception names a row, models that row serves and a cell it attaches (the same rule
+    /// `tools/support.py check` holds the committed table to, with its own FAIL-first).
+    #[test]
+    fn an_exception_names_models_of_its_row_and_an_attached_cell() {
+        for e in EXCEPTS {
+            let row = ROWS
+                .iter()
+                .find(|r| r.program == e.program && r.backend == e.backend);
+            let row = row.expect("an exception names a row");
+            assert!(
+                row.cell(e.owner).is_attached(),
+                "{}: only an attached cell has exceptions",
+                e.owner.key()
+            );
+            assert!(
+                !e.fact.is_empty() && !e.fact.contains(['\t', '\n']),
+                "a one-line fact"
+            );
+            for m in e.models {
+                assert!(
+                    row.names.contains(m),
+                    "{m} is no model of {} {}",
+                    row.family(),
+                    row.backend.word()
                 );
             }
         }
@@ -1764,6 +1853,28 @@ mod tests {
                         .map(|n| format!("\"{n}\""))
                         .collect::<Vec<_>>()
                         .join(",")
+                )),
+                "{j}"
+            );
+        }
+        for e in EXCEPTS {
+            let who = format!(
+                "{} {} {}: {}",
+                e.program.name(),
+                e.backend.word(),
+                e.owner.key(),
+                e.models.join(", ")
+            );
+            assert!(
+                t.lines().any(|l| l.starts_with(&format!("  {who} -- "))),
+                "{t}"
+            );
+            let models: Vec<String> = e.models.iter().map(|m| format!("\"{m}\"")).collect();
+            assert!(
+                j.contains(&format!(
+                    "\"owner\":\"{}\",\"models\":[{}]",
+                    e.owner.key(),
+                    models.join(",")
                 )),
                 "{j}"
             );

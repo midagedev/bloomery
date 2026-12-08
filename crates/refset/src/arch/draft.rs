@@ -1550,7 +1550,7 @@ mod tests {
         );
         assert_eq!(
             super::discover_mmproj_beside(&mm_target, 2048, &["qwen3vl_merger"]),
-            Some(primary_key.clone())
+            Some(primary_key)
         );
         assert_eq!(
             super::discover_mmproj_beside(&mm_target, 4096, &["qwen3vl_merger"]),
