@@ -1460,7 +1460,8 @@ fn reads_q8(w: &Weights, name: &str) -> bool {
 /// norm, the norm's q8_1 codes and scales copied into the block's planes when
 /// fused card experts read them (`planes`: the tile path,
 /// `FfnBatch::reads_planes`), the shared expert's gate·up (one launch for a
-/// chunk when gate and up are both Q3_K, else one a token), its down's q8_1
+/// chunk when gate and up are both Q3_K, `m.div_ceil(8)` when both are Q8_0,
+/// else one a token), its down's q8_1
 /// form when the down reads one, the down and past one token its copy
 /// token-major; then over the block the buckets, the tile table, the gather
 /// into run order, the gate·up, its q8_1 form and the down when there are
@@ -1485,14 +1486,22 @@ fn shadow_entries(
             })
         )
     };
+    let q8_0 = |name: &str| matches!(w.get(name), Some(DevWeight::Q8_0 { .. }));
     let gate_up_q3k = q3k(&names::ffn_gate_shexp(l)) && q3k(&names::ffn_up_shexp(l));
+    let gate_up_q8_0 = q8_0(&names::ffn_gate_shexp(l)) && q8_0(&names::ffn_up_shexp(l));
     let down_q8 = reads_q8(w, &names::ffn_down_shexp(l));
     let per_chunk: u64 = chunks
         .iter()
         .map(|r| {
             let m = r.len() as u64;
             let routed = 2 * u64::from(card == Some(true) && planes);
-            let gate_up = if gate_up_q3k { 1 } else { m };
+            let gate_up = if gate_up_q3k {
+                1
+            } else if gate_up_q8_0 {
+                m.div_ceil(8)
+            } else {
+                m
+            };
             2 + routed + gate_up + u64::from(down_q8) + 1 + u64::from(m > 1)
         })
         .sum();

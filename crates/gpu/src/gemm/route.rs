@@ -173,6 +173,16 @@ impl GemmRoute {
         (&self.cols, &self.n_tiles)
     }
 
+    /// Record that a fill is about to rewrite this table on `stream`, dropping
+    /// any cached dense identity state and latching `captured` inside graph capture.
+    pub(super) fn invalidate_dense(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        if crate::graph::capturing(stream)? {
+            self.captured = true;
+        }
+        self.dense_ready = None;
+        Ok(())
+    }
+
     /// Device bytes of the table.
     #[must_use]
     pub fn bytes(&self) -> usize {
@@ -377,12 +387,6 @@ impl GemmKernels {
                 ),
             ));
         }
-        if crate::graph::capturing(stream)? {
-            route.captured = true;
-            route.dense_ready = None;
-        } else {
-            route.dense_ready = None;
-        }
         self.route_launch(stream, ids, n_slots, route, fault)
     }
 
@@ -413,11 +417,10 @@ impl GemmKernels {
             ));
         }
         let stream_key = stream.cu_stream() as usize;
-        let capturing = crate::graph::capturing(stream)?;
-        if capturing {
-            route.captured = true;
-            route.dense_ready = None;
-        } else if !route.captured && route.dense_ready == Some((n_cols, stream_key)) {
+        if !crate::graph::capturing(stream)?
+            && !route.captured
+            && route.dense_ready == Some((n_cols, stream_key))
+        {
             return Ok(());
         }
         let zeros = route
@@ -426,10 +429,8 @@ impl GemmKernels {
             .ok_or_else(|| GpuError::state(what, "the one-expert table's zero ids"))?;
         let r = self.route_launch(stream, &zeros, n_cols, route, fault);
         route.zeros = Some(zeros);
-        if r.is_ok() && !capturing && !route.captured {
+        if r.is_ok() && !route.captured {
             route.dense_ready = Some((n_cols, stream_key));
-        } else {
-            route.dense_ready = None;
         }
         r
     }
@@ -444,6 +445,7 @@ impl GemmKernels {
         fault: FaultSink,
     ) -> Result<(), GpuError> {
         let what = "GemmKernels::enqueue_route";
+        route.invalidate_dense(stream)?;
         let max_tiles = gemm_max_tiles(n_slots, route.n_experts);
         let n_slots_u = launch_u32(what, "n_slots", n_slots)?;
         let n_experts = launch_u32(what, "n_experts", route.n_experts)?;
@@ -490,5 +492,77 @@ mod tests {
             GemmRoute::bytes_at(slots, 1) + GemmRoute::bytes_at(slots, 67)
         );
         assert_eq!(RouteSet::bytes_at(slots, [0]), 0);
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_dense_ready_invalidates_on_route_remap_and_capture() {
+        let gpu = crate::Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let gk = crate::gemm::GemmKernels::load(gpu.context()).expect("gemm kernels");
+        let g32 = crate::gemm::Gemm32Kernels::load(gpu.context()).expect("gemm32 kernels");
+        let want_cols: Vec<u32> = (0..8).collect();
+        let want_tiles = vec![GemmTile {
+            expert: 0,
+            start: 0,
+            len: 8,
+        }];
+
+        // 1. `enqueue_route` invalidates `dense_ready` (refusing ids rewrite cols/tiles).
+        let mut route = GemmRoute::new(stream, 8, 1).expect("dense table");
+        let bad_ids = DeviceBuffer::from_host(stream, &[1u32; 8]).expect("refused ids");
+        gk.enqueue_route_dense(stream, 8, &mut route, gpu.unlabelled_sink())
+            .expect("dense 1");
+        gk.enqueue_route(stream, &bad_ids, 4, &mut route, gpu.unlabelled_sink())
+            .expect("route overwrite");
+        let _ = gpu.take_fault().expect("clear fault");
+        gk.enqueue_route_dense(stream, 8, &mut route, gpu.unlabelled_sink())
+            .expect("dense refill after enqueue_route");
+        assert_eq!(
+            route.read_back(stream).expect("read back 1"),
+            (want_cols.clone(), want_tiles.clone()),
+            "enqueue_route must invalidate dense_ready"
+        );
+
+        // 2. `enqueue_route_remap` invalidates `dense_ready`.
+        let map = DeviceBuffer::from_host(stream, &[crate::hybrid::HOST]).expect("host map");
+        let zero_ids = DeviceBuffer::from_host(stream, &[0u32; 8]).expect("zero ids");
+        g32.enqueue_route_remap(
+            stream,
+            &zero_ids,
+            &map,
+            4,
+            &mut route,
+            gpu.unlabelled_sink(),
+        )
+        .expect("remap overwrite");
+        gk.enqueue_route_dense(stream, 8, &mut route, gpu.unlabelled_sink())
+            .expect("dense refill after enqueue_route_remap");
+        assert_eq!(
+            route.read_back(stream).expect("read back 2"),
+            (want_cols.clone(), want_tiles.clone()),
+            "enqueue_route_remap must invalidate dense_ready"
+        );
+
+        // 3. Capturing a graph against the table latches `captured` so a replay
+        // followed by an eager `enqueue_route_dense` always refills the table.
+        let mut captured_route = GemmRoute::new(stream, 8, 1).expect("captured dense table");
+        gk.enqueue_route_dense(stream, 8, &mut captured_route, gpu.unlabelled_sink())
+            .expect("pre-capture dense");
+        let sink = gpu.unlabelled_sink();
+        let graph = gpu
+            .capture(|cs| gk.enqueue_route(cs, &bad_ids, 4, &mut captured_route, sink))
+            .expect("captured overwrite");
+        gk.enqueue_route_dense(stream, 8, &mut captured_route, sink)
+            .expect("eager dense before replay");
+        graph.launch(stream).expect("replay overwrite");
+        let _ = gpu.take_fault().expect("clear replay fault");
+        gk.enqueue_route_dense(stream, 8, &mut captured_route, sink)
+            .expect("eager dense after replay");
+        assert_eq!(
+            captured_route.read_back(stream).expect("read back 3"),
+            (want_cols, want_tiles),
+            "graph replay must not leave stale dense_ready cache"
+        );
     }
 }

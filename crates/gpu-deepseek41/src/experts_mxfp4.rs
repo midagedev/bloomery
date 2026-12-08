@@ -125,14 +125,14 @@ mod dflash_kernels {
         static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
         static mut SLOT_P: SharedArray<f32, N_USED> = SharedArray::UNINIT;
 
-        if (thread::gridDim_x() as usize) < m_toks as usize * BLOCKS_PER_TOK {
+        if (thread::gridDim_x() as usize) != m_toks as usize * BLOCKS_PER_TOK {
+            if thread::index_1d().get() == 0 {
+                fault.raise(FaultSite::Router);
+            }
             return;
         }
         let blk = thread::blockIdx_x() as usize;
         let t = blk / BLOCKS_PER_TOK;
-        if t >= m_toks as usize {
-            return;
-        }
         let row_blk = blk % BLOCKS_PER_TOK;
         let tok = tok0 as usize + t;
         let tid = thread::threadIdx_x() as usize;
@@ -338,25 +338,7 @@ impl DraftRouterOut {
     }
 }
 
-/// One router launch ([`DraftRouterKernels::enqueue_router`]).
-pub struct RouterArgs<'a> {
-    /// `ffn_gate_inp` as f32: [`N_EXPERT`] rows of `k`, `k` a positive
-    /// multiple of 32.
-    pub w: &'a DeviceTensor<f32>,
-    /// At least `(tok + 1) · k` activations; the token's are `x[tok · k ..]`.
-    pub x: &'a DeviceBuffer<f32>,
-    /// `exp_probs_b`: [`N_EXPERT`] selection biases.
-    pub bias: &'a DeviceBuffer<f32>,
-    /// `expert_weights_scale`.
-    pub scale: f32,
-    /// `expert_weights_norm`.
-    pub norm: bool,
-    /// The token's row in the output.
-    pub tok: usize,
-    /// Where a selection the router cannot make is raised.
-    pub fault: FaultSink,
-}
-/// One multi-token router launch ([`DraftRouterKernels::enqueue_router_rows`]).
+/// One router launch ([`DraftRouterKernels::enqueue_router_rows`]).
 pub struct RouterRowsArgs<'a> {
     /// `ffn_gate_inp` as f32: [`N_EXPERT`] rows of `k`, `k` a positive
     /// multiple of 32.
@@ -391,32 +373,9 @@ impl DraftRouterKernels {
         Ok(DraftRouterKernels { module })
     }
 
-    /// Enqueue the router for token `a.tok`; results into `out` at that
-    /// token's rows. Asynchronous, allocation-free, capturable.
-    pub fn enqueue_router(
-        &self,
-        stream: &CudaStream,
-        a: &RouterArgs<'_>,
-        out: &mut DraftRouterOut,
-    ) -> Result<(), GpuError> {
-        self.enqueue_router_rows(
-            stream,
-            &RouterRowsArgs {
-                w: a.w,
-                x: a.x,
-                bias: a.bias,
-                scale: a.scale,
-                norm: a.norm,
-                toks: a.tok..a.tok + 1,
-                fault: a.fault,
-            },
-            out,
-        )
-    }
-
     /// Enqueue the router for tokens `a.toks` in one launch; each token's
-    /// results land at its rows of `out`, bit-identical to individual
-    /// [`Self::enqueue_router`] calls. Asynchronous, allocation-free, capturable.
+    /// results land at its rows of `out`, bit-identical to single-token
+    /// `tok..tok + 1` launches. Asynchronous, allocation-free, capturable.
     pub fn enqueue_router_rows(
         &self,
         stream: &CudaStream,

@@ -83,8 +83,7 @@ mod gate {
     use bloomery_gpu::{DeviceTensor, Gpu, GpuError, Q8Act};
     use bloomery_gpu_deepseek41::experts::swiglu_clamp;
     use bloomery_gpu_deepseek41::experts_mxfp4::{
-        DraftRouterKernels, DraftRouterOut, N_EXPERT, N_USED, RouterArgs, RouterRowsArgs,
-        sqrt_softplus,
+        DraftRouterKernels, DraftRouterOut, N_EXPERT, N_USED, RouterRowsArgs, sqrt_softplus,
     };
     use bloomery_gpu_gates::act_rule::q8_1_codes;
     use bloomery_gpu_gates::rounding::{U, butterfly, gamma};
@@ -1127,16 +1126,16 @@ mod gate {
         let xd = DeviceBuffer::from_host(s, x)?;
         let mut out = DraftRouterOut::new(s, n_tok)?;
         for tok in 0..n_tok {
-            let a = RouterArgs {
+            let a = RouterRowsArgs {
                 w,
                 x: &xd,
                 bias,
                 scale: r.scale,
                 norm: r.norm,
-                tok,
+                toks: tok..tok + 1,
                 fault: cx.gpu.unlabelled_sink(),
             };
-            cx.rk.enqueue_router(s, &a, &mut out)?;
+            cx.rk.enqueue_router_rows(s, &a, &mut out)?;
         }
         s.synchronize()?;
         Ok((
