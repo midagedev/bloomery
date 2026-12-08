@@ -1832,37 +1832,36 @@ mod tests {
             .collect()
     }
 
-    /// The README's seat tables (`| Seat | Serves |`): each seat's word and its "Serves" cell.
-    fn readme_seats() -> Vec<(String, String)> {
+    /// The README's supported-models table (`| Model family |`): each model name listed in its
+    /// first column (bold markers and parenthetical notes stripped, split on `/`).
+    fn readme_models() -> Vec<String> {
         let (mut out, mut inside) = (Vec::new(), false);
         for line in repo_file("README.md").lines() {
-            if line.starts_with("| Seat | Serves |") {
+            if line.starts_with("| Model family |") {
                 inside = true;
             } else if !line.starts_with('|') {
                 inside = false;
             } else if inside && !line.starts_with("|---") {
-                let cells: Vec<&str> = line.split('|').collect();
-                if cells.len() >= 4 {
-                    out.push((
-                        cells[1].trim().trim_matches('`').to_owned(),
-                        cells[2].trim().to_owned(),
-                    ));
+                let cell = line.split('|').nth(1).unwrap_or_default();
+                let cleaned = plain(cell).replace("**", "").replace('*', "");
+                for model in cleaned.split('/').map(str::trim) {
+                    if !model.is_empty() {
+                        out.push(model.to_owned());
+                    }
                 }
             }
         }
         out
     }
 
-    /// The README seat table that serves no generated token: the decision models' seat. A row of
-    /// the table is a family's engine program on a backend, and the decide seat runs one head over a
-    /// trunk another seat's program also runs (`Qwen35Body`), so it has no row of its own.
-    const DECISION_SEAT: &str = "decide";
-
-    /// The models `docs/models.md` names that the decide seat serves, for the same reason.
+    /// The models `docs/models.md` and `README.md` name that the decide seat serves (the decide
+    /// seat runs one head over a trunk another seat's program also runs, so it has no row of its
+    /// own).
     const DECISION_MODELS: [&str; 2] = ["Clef-Flash", "lev"];
 
-    /// What a README "Serves" cell holds that is no model.
-    const NOT_MODELS: [&str; 2] = ["checkpoint folders", "two cards"];
+    /// What a README "Model family" cell holds that is a dialect class rather than one verified
+    /// model row.
+    const NOT_MODELS: [&str; 1] = ["Standard GGUF dialects"];
 
     /// Every row names its models and what starts them, and no model has two rows on a backend.
     #[test]
@@ -1894,12 +1893,12 @@ mod tests {
         }
     }
 
-    /// A model the docs name has a row: every model of the README's seat tables is named by a row
-    /// whose `--model` word is that seat's; every model of `docs/models.md`'s table by some row;
-    /// every row of `tools/catalog.tsv` (the map `--model NAME` reads) by a row of its seat; every
-    /// name of the Mac server's rows (`crates/metal/src/agent/rows.rs`) by a Metal row. The decide
-    /// seat's models ([`DECISION_SEAT`]) are the one exception. FAIL-first: a name taken out of a
-    /// row, or a model added to a doc, is this test's red naming the doc and the model.
+    /// A model the docs name has a row: every model of the README's supported-models table and of
+    /// `docs/models.md`'s table is named by some row; every row of `tools/catalog.tsv` (the map
+    /// `--model NAME` reads) by a row of its seat; every name of the Mac server's rows
+    /// (`crates/metal/src/agent/rows.rs`) by a Metal row. The decide models ([`DECISION_MODELS`])
+    /// are the one exception. FAIL-first: a name taken out of a row, or a model added to a doc, is
+    /// this test's red naming the doc and the model.
     #[test]
     fn every_model_the_docs_name_has_a_row() {
         let mut bad: Vec<String> = Vec::new();
@@ -1908,28 +1907,18 @@ mod tests {
                 .any(|r| r.names.iter().any(|n| same_model(model, n)))
         };
         let all: Vec<&Row> = ROWS.iter().collect();
-        // The README's seat tables.
-        let seats = readme_seats();
+        // The README's supported-models table.
+        let readme = readme_models();
         assert!(
-            seats.len() >= 14,
-            "the README's seat tables were not read: {seats:?}"
+            readme.len() >= 15,
+            "the README's supported-models table was not read: {readme:?}"
         );
-        for (seat, cell) in &seats {
-            if seat == DECISION_SEAT {
+        for model in &readme {
+            if DECISION_MODELS.contains(&model.as_str()) || NOT_MODELS.contains(&model.as_str()) {
                 continue;
             }
-            let rows = rows_of_seat(seat);
-            if rows.is_empty() {
-                bad.push(format!(
-                    "README.md: seat {seat} starts no row (--model {seat})"
-                ));
-            }
-            for model in plain(cell).replace(" and ", ", ").split(',').map(str::trim) {
-                if !model.is_empty() && !NOT_MODELS.contains(&model) && !named(&rows, model) {
-                    bad.push(format!(
-                        "README.md: {model} (seat {seat}) is named by no row of --model {seat}"
-                    ));
-                }
+            if !named(&all, model) {
+                bad.push(format!("README.md: {model} is named by no row"));
             }
         }
         // docs/models.md: the first table, under "## Models".
