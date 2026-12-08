@@ -2393,7 +2393,7 @@ mod elem_kernels {
         // SAFETY: bv and bi are this block's ARGMAX_WARPS-slot shared arrays,
         // and x.len() >= n by the launch contract, so element i*1 + 0 of
         // every i < n is inside x.
-        let fi = unsafe { argmax_block(x, n, 1, 0, bv, bi) };
+        let (fi, _) = unsafe { argmax_block::<false>(x, n, 1, 0, bv, bi, core::ptr::null_mut()) };
         if thread::threadIdx_x() == 0 {
             let word = fault.read();
             let sites = fault.read_sites(word);
@@ -2408,18 +2408,18 @@ mod elem_kernels {
     }
 
     /// [`argmax_fault`] for a head whose logits no quantizer checked before
-    /// them (a Q8_0 lm_head over f32 rows): every thread first walks its
-    /// share for a value that is not finite and raises
-    /// [`FaultSite::Logit`] on `fault`, then the same walk, butterfly and
-    /// tie rule pick the index, and thread 0 copies the word as it stands
-    /// past the block barrier, this launch's raise in it. A NaN never wins
-    /// the walk, so without the raise a row of NaNs would answer index 0.
+    /// them (a Q8_0 lm_head over f32 rows): one walk takes the argmax and
+    /// flags a non-finite value; thread 0 raises [`FaultSite::Logit`] past
+    /// the block barrier and copies the word as it stands, this launch's
+    /// raise in it. A NaN never wins the walk, so without the raise a row of
+    /// NaNs would answer index 0.
     #[kernel]
     #[launch_bounds(1024)]
     #[launch_contract(domain = 1, block = (1024, 1, 1), requires = (x.len() >= n, out.len() >= 3))]
     pub fn argmax_finite_fault(x: &[f32], n: u32, fault: FaultSink, mut out: DisjointSlice<u32>) {
         static mut BEST_V: SharedArray<f32, ARGMAX_WARPS> = SharedArray::UNINIT;
         static mut BEST_I: SharedArray<u32, ARGMAX_WARPS> = SharedArray::UNINIT;
+        static mut BAD: SharedArray<u32, ARGMAX_WARPS> = SharedArray::UNINIT;
 
         // One block: the launcher's grid is exactly 1, so this fires only on a
         // larger grid, whose extra blocks it keeps off `out`. Block-uniform,
@@ -2428,31 +2428,24 @@ mod elem_kernels {
             return;
         }
 
-        let mut finite = true;
-        let mut i = thread::threadIdx_x();
-        while i < n {
-            // SAFETY: i < n <= x.len() by the launch contract.
-            let v = unsafe { *x.get_unchecked(i as usize) };
-            finite &= v.is_finite();
-            i += ARGMAX_THREADS as u32;
-        }
-        if !finite {
-            fault.raise(FaultSite::Logit);
-        }
-        // SAFETY: both arrays are this block's own shared allocations; the
-        // raw form is the only way to reach them without a reference to a
+        // SAFETY: all three arrays are this block's own shared allocations;
+        // the raw form is the only way to reach them without a reference to a
         // `static mut`.
-        let (bv, bi) = unsafe {
+        let (bv, bi, bw) = unsafe {
             (
                 SharedArray::as_raw_mut_ptr(&raw mut BEST_V),
                 SharedArray::as_raw_mut_ptr(&raw mut BEST_I),
+                SharedArray::as_raw_mut_ptr(&raw mut BAD),
             )
         };
-        // SAFETY: bv and bi are this block's ARGMAX_WARPS-slot shared arrays,
-        // and x.len() >= n by the launch contract, so element i*1 + 0 of
-        // every i < n is inside x.
-        let fi = unsafe { argmax_block(x, n, 1, 0, bv, bi) };
+        // SAFETY: bv, bi, and bw are this block's ARGMAX_WARPS-slot shared
+        // arrays, and x.len() >= n by the launch contract, so element i*1 + 0
+        // of every i < n is inside x.
+        let (fi, any_bad) = unsafe { argmax_block::<true>(x, n, 1, 0, bv, bi, bw) };
         if thread::threadIdx_x() == 0 {
+            if any_bad != 0 {
+                fault.raise(FaultSite::Logit);
+            }
             let word = fault.read();
             let sites = fault.read_sites(word);
             // SAFETY: out.len() >= 3 by the launch contract; thread 0 of the
@@ -2500,7 +2493,7 @@ mod elem_kernels {
         };
         // SAFETY: bv and bi are this block's shared arrays, and element
         // i*m + c of every i < n is below n*m <= x.len() because c < m.
-        let fi = unsafe { argmax_block(x, n, m, c, bv, bi) };
+        let (fi, _) = unsafe { argmax_block::<false>(x, n, m, c, bv, bi, core::ptr::null_mut()) };
         if thread::threadIdx_x() == 0 {
             // SAFETY: c < m < out.len(); block c's thread 0 alone writes it.
             unsafe {
@@ -2520,10 +2513,10 @@ mod elem_kernels {
     }
 
     /// [`argmax_rows_fault`] for a head whose logits no quantizer checked
-    /// ([`argmax_finite_fault`]'s case at `m` rows): block c first walks row
-    /// c for a value that is not finite and its thread 0 raises
-    /// [`FaultSite::Logit`], then the same walk, butterfly and tie rule write
-    /// the row's argmax to `out[c]`. Each block then draws one ticket from
+    /// ([`argmax_finite_fault`]'s case at `m` rows): for row c, one walk
+    /// takes the argmax and flags a non-finite value; thread 0 raises
+    /// [`FaultSite::Logit`] past the block barrier and writes the row's
+    /// argmax to `out[c]`. Each block then draws one ticket from
     /// `done[0]`; the block that draws the `m`-th copies the word and its
     /// site mask to `out[m]` and `out[m + 1]` past every block's raise, and
     /// puts the count back to zero for the next launch or graph replay.
@@ -2551,16 +2544,6 @@ mod elem_kernels {
             return;
         }
         let tid = thread::threadIdx_x();
-        let mut finite = true;
-        let mut i = tid;
-        while i < n {
-            // SAFETY: i < n and c < m, so i*m + c < n*m <= x.len() by the
-            // launch contract.
-            let v = unsafe { *x.get_unchecked((i * m + c) as usize) };
-            finite &= v.is_finite();
-            i += ARGMAX_THREADS as u32;
-        }
-        let bad = warp::ballot(!finite);
         // SAFETY: all three arrays are this block's own shared allocations;
         // the raw form is the only way to reach them without a reference to
         // a `static mut`.
@@ -2571,23 +2554,11 @@ mod elem_kernels {
                 SharedArray::as_raw_mut_ptr(&raw mut BAD),
             )
         };
-        if warp::lane_id() == 0 {
-            // SAFETY: tid / 32 < ARGMAX_WARPS; one lane per warp writes its
-            // own slot, which thread 0 reads past argmax_block's barrier.
-            unsafe { *bw.add(tid as usize / 32) = bad };
-        }
-        // SAFETY: bv and bi are this block's shared arrays, and element
+        // SAFETY: bv, bi, and bw are this block's shared arrays, and element
         // i*m + c of every i < n is below n*m <= x.len() because c < m.
-        let fi = unsafe { argmax_block(x, n, m, c, bv, bi) };
+        let (fi, any) = unsafe { argmax_block::<true>(x, n, m, c, bv, bi, bw) };
         if tid != 0 {
             return;
-        }
-        let mut any = 0u32;
-        let mut w = 0usize;
-        while w < ARGMAX_WARPS {
-            // SAFETY: w < ARGMAX_WARPS, written above, past the barrier.
-            any |= unsafe { *bw.add(w) };
-            w += 1;
         }
         if any != 0 {
             fault.raise(FaultSite::Logit);
@@ -2614,35 +2585,45 @@ mod elem_kernels {
     }
 
     /// The argmax of `x[i·stride + col]` for `i < n`, as [`argmax_fault`]
-    /// documents its walk, meaningful on thread 0 of the block; every thread of the
-    /// block must call it (it holds a block barrier).
+    /// documents its walk, returning `(argmax_index, any_bad)` on thread 0;
+    /// every thread of the block must call it (it holds a block barrier).
+    /// When `CHECK` is true, the same pass tracks non-finite values via warp
+    /// ballot and `any_bad != 0` iff at least one element was non-finite.
+    /// When `CHECK` is false, `bw` is never dereferenced and `any_bad` is 0.
     ///
     /// # Safety
     ///
-    /// `bv` and `bi` are the calling block's own shared arrays of
-    /// [`ARGMAX_WARPS`] slots, and `(n - 1)·stride + col < x.len()` when `n > 0`.
+    /// `bv` and `bi` (and `bw` when `CHECK` is true) are the calling block's
+    /// own shared arrays of [`ARGMAX_WARPS`] slots, and
+    /// `(n - 1)·stride + col < x.len()` when `n > 0`.
     #[inline(always)]
-    unsafe fn argmax_block(
+    unsafe fn argmax_block<const CHECK: bool>(
         x: &[f32],
         n: u32,
         stride: u32,
         col: u32,
         bv: *mut f32,
         bi: *mut u32,
-    ) -> u32 {
+        bw: *mut u32,
+    ) -> (u32, u32) {
         let tid = thread::threadIdx_x();
         let mut best_v = f32::NEG_INFINITY;
         let mut best_i = 0u32;
+        let mut finite = true;
         let mut i = tid;
         while i < n {
             // SAFETY: i < n, so i*stride + col < x.len() by the contract.
             let v = unsafe { *x.get_unchecked((i * stride + col) as usize) };
+            if CHECK {
+                finite &= v.is_finite();
+            }
             if argmax_take(v, i, best_v, best_i) {
                 best_v = v;
                 best_i = i;
             }
             i += ARGMAX_THREADS as u32;
         }
+        let bad = if CHECK { warp::ballot(!finite) } else { 0 };
         let mut off = 16u32;
         while off > 0 {
             let (ov, oi) = (
@@ -2657,19 +2638,28 @@ mod elem_kernels {
         }
         if warp::lane_id() == 0 {
             // SAFETY: tid / 32 < ARGMAX_WARPS; one lane per warp writes its
-            // own slot, and the pair is written together.
+            // own slot, and `bw` is valid whenever `CHECK` is true.
             unsafe {
-                *bv.add(tid as usize / 32) = best_v;
-                *bi.add(tid as usize / 32) = best_i;
+                let w = tid as usize / 32;
+                *bv.add(w) = best_v;
+                *bi.add(w) = best_i;
+                if CHECK {
+                    *bw.add(w) = bad;
+                }
             }
         }
         thread::sync_threads();
         let mut fi = 0u32;
+        let mut any = 0u32;
         if tid == 0 {
             // SAFETY: every slot was written above and is visible past the
             // barrier; the walk stays below ARGMAX_WARPS.
             let (mut fv, f0) = unsafe { (*bv.add(0), *bi.add(0)) };
             fi = f0;
+            if CHECK {
+                // SAFETY: `bw` is valid and slot 0 was written above past the barrier.
+                any = unsafe { *bw.add(0) };
+            }
             let mut w = 1usize;
             while w < ARGMAX_WARPS {
                 // SAFETY: w < ARGMAX_WARPS, written above, past the barrier.
@@ -2678,10 +2668,14 @@ mod elem_kernels {
                     fv = cv;
                     fi = ci;
                 }
+                if CHECK {
+                    // SAFETY: `bw` is valid and slot `w` was written above past the barrier.
+                    any |= unsafe { *bw.add(w) };
+                }
                 w += 1;
             }
         }
-        fi
+        (fi, any)
     }
 }
 
