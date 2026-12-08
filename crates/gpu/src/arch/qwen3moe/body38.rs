@@ -202,7 +202,6 @@ use runtime::seqstate::{Kept, Price, Take};
 use runtime::swaprule::KeptRows;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use vision::mrope::MropeSeq;
 
@@ -330,13 +329,14 @@ const STATE_TAG: [u8; 8] = *b"BLMQ38SQ";
 // continues a put-back state resolves by the row before it (`Body38::resolve_call`).
 const STATE_FORMAT: u32 = 3;
 
-/// The byte form before [`STATE_FORMAT`] 3 (0.4.3–0.4.5's slot files): the
-/// same parts less the ubatch walk's spans. Those releases resolved every
-/// call at its end position, the rule [`Body38::resolve_call`] takes after a
-/// row the walk wrote, so a state of this form is read as one whose every row
-/// the walk wrote ([`Arms38::walked`]): its next call resolves as the release
-/// that wrote it resolved it. A short continuation of an answer it holds then
-/// runs as ubatches where a state this release wrote runs it as passes.
+/// The byte form of format 2 (the slot files of 0.4.3–0.4.5): the parts of
+/// [`STATE_FORMAT`] less the ubatch walk's spans. Those releases resolved
+/// every call at its end position, the rule [`Body38::resolve_call`] takes
+/// after a row the walk wrote, so a state of this form is read as one whose
+/// every row the walk wrote ([`Arms38::walked`]): its next call resolves as
+/// the release that wrote it resolved it. A short continuation of an answer
+/// it holds then runs as ubatches where a state of the current format runs it
+/// as passes.
 const STATE_FORMAT_WALKED: u32 = 2;
 
 /// The name a server's cache files carry for this byte form: [`STATE_TAG`] and [`STATE_FORMAT`]
@@ -4291,7 +4291,9 @@ impl Body38 {
     /// state's, the ubatch walk's spans the state's below `at` ([`Arms38`]),
     /// and on a media load the rotation table rewritten to the state's
     /// images below `at` ([`SeqRope::restore`]; a point inside one is
-    /// refused by name, nothing of the table moved).
+    /// refused by name, nothing of the table moved). Spans that end past the
+    /// state's `n` positions are refused by name before anything moves
+    /// ([`spans_within`]).
     fn stand_restored(
         &mut self,
         stream: &CudaStream,
@@ -4300,6 +4302,11 @@ impl Body38 {
         (draft, images, arms): (Option<&DraftRows38>, &MropeSeq, &Arms38),
     ) -> Result<(), GpuError> {
         const WHAT_T: &str = "qwen4exp resume";
+        spans_within(
+            arms,
+            n,
+            "the restored state's ubatch-walk spans end past the rows it holds",
+        )?;
         refuse_images_on_text(WHAT_T, self.seq_rope.is_some(), images)?;
         if let Some(rope) = self.seq_rope.as_mut() {
             let mut kept = images.clone();
@@ -4320,7 +4327,6 @@ impl Body38 {
         self.restamp(stream, lane, at)?;
         self.ple.hist = current;
         self.ple_points = points;
-        spans_within(arms, n, "stand_restored: the state's spans");
         self.arms = arms.below(at);
         self.held = at;
         Ok(())
@@ -4341,8 +4347,9 @@ impl Body38 {
     /// ([`Body38::rejoin_draft`]). The model's own point at `at` is taken
     /// last ([`Body38::take_mark`]), so a cut back to `at` stands. Returns
     /// `at` and the bytes the stores map onto `src`'s pages and copied.
-    /// Refused by name, nothing moved, onto a model that is not empty and
-    /// where `src` has no share point at or below `ask`.
+    /// Refused by name, nothing moved, onto a model that is not empty, where
+    /// `src` has no share point at or below `ask` and where `src`'s spans end
+    /// past its held rows ([`spans_within`]).
     fn share_state(
         &mut self,
         stream: &CudaStream,
@@ -4355,6 +4362,11 @@ impl Body38 {
                 format!("a share onto stores at {}: reset first", self.held),
             ));
         }
+        spans_within(
+            &src.arms,
+            src.held,
+            "the shared source's ubatch-walk spans end past the rows it holds",
+        )?;
         let at = src.share_point(ask);
         let (Some(h), row) = (point_at(&src.ple_points, at), point_at(&src.point_rows, at)) else {
             return Err(GpuError::shape(
@@ -4393,7 +4405,6 @@ impl Body38 {
         }
         self.restamp(stream, lane, at)?;
         self.ple.hist = src.ple_points[h].1.clone();
-        spans_within(&src.arms, src.held, "stand_shared: the source's spans");
         self.arms = src.arms.below(at);
         self.held = at;
         if self.mtp.is_some() {
@@ -4481,7 +4492,10 @@ impl Body38 {
     /// Refused by name, moving nothing else,
     /// when no call of those rows from there is staged. A launch that fails
     /// after this is counted as run: the refusal that follows is named,
-    /// where a count left behind would run the rows twice.
+    /// where a count left behind would run the rows twice. The ubatch walk's
+    /// spans the call leaves are read after it is counted, so spans past the
+    /// held rows ([`spans_within`]) are refused by name with the call
+    /// recorded in full.
     fn launch(&mut self, pos: u32, rows: usize, read: usize) -> Result<(), GpuError> {
         self.ple_due = None;
         if read > rows {
@@ -4508,7 +4522,6 @@ impl Body38 {
         self.held = s.pos + s.rows;
         self.wrote.set(self.last_walk, s.pos, s.rows, read);
         self.arms.wrote(self.last_walk, s.pos, s.rows);
-        spans_within(&self.arms, self.held, "launch: the sequence's spans");
         if let Some(d) = self.draft_taps.as_mut() {
             d.plan(rows);
         }
@@ -4520,7 +4533,11 @@ impl Body38 {
                 each,
             });
         }
-        Ok(())
+        spans_within(
+            &self.arms,
+            self.held,
+            "the sequence's ubatch-walk spans end past the rows it holds",
+        )
     }
 
     /// The launched step's or verify's PLE rows, when their arrival is due
@@ -4929,11 +4946,6 @@ impl Body38 {
     /// drafted window's rows past it.
     ///
     /// `Auto` runs ubatches at every length on a load with an expert tier.
-    // PIN(2026-12-08): by the row before the call (round q38arm); was the end position for every
-    // call (2026-12-05), which ran a short continuation of an answer as ubatches, not the passes
-    // its answer's own run feeds (`continued_after_windows_drafts_the_plain_ids`). Round q38trim:
-    // the drafted/undrafted equality moved to the sequence an answer leaves (no window row past
-    // it), which holds at every length; this rule no longer carries it.
     #[must_use]
     pub fn resolve_call(&self, path: Prompt38, from: u32, n: usize) -> Prompt38 {
         let walked = from.checked_sub(1).is_none_or(|r| self.arms.ubatch_at(r));
@@ -5736,7 +5748,8 @@ impl Arms38 {
     }
 
     /// One past the last row the walk wrote, 0 for none: never past the
-    /// sequence's held rows (each update's `debug_assert`).
+    /// sequence's held rows ([`spans_within`] checks it where a sequence's
+    /// spans are written, brought live or read for a put-back).
     fn end(&self) -> u32 {
         self.ubatch.last().map_or(0, |&(_, end)| end)
     }
@@ -5780,31 +5793,17 @@ impl Arms38 {
 }
 
 /// `arms`' spans end at or below the `held` rows of the sequence they
-/// belong to ([`Arms38::end`]), checked where a sequence's spans are written,
+/// belong to ([`Arms38::end`]); checked where a sequence's spans are written,
 /// brought live or read for a put-back, before any cut to a point makes it
-/// true. Where they do not (a fault of the spans' bookkeeping) the row before
-/// the next call is read off spans of rows no longer held
-/// ([`Body38::resolve_call`]); the review of round q38trim read that the call
-/// then recomputes the rows from the prompt's mark, right bits and a slow
-/// call that showed nothing (read, not measured). A debug build panics; a
-/// release build names the site once, on stderr, and goes on.
-fn spans_within(arms: &Arms38, held: u32, site: &str) {
+/// true. Spans past the held rows are a fault of the spans' bookkeeping: the
+/// row before the next call would be read off rows no longer held
+/// ([`Body38::resolve_call`]) and that call would pick its arm from them. They
+/// are refused by name, `site` saying whose spans, never read.
+fn spans_within(arms: &Arms38, held: u32, site: &'static str) -> Result<(), GpuError> {
     if arms.end() <= held {
-        return;
+        return Ok(());
     }
-    debug_assert!(
-        false,
-        "{site} end at {} past the {held} rows held",
-        arms.end()
-    );
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Ordering::Relaxed) {
-        eprintln!(
-            "qwen38 spans: {site} end at {} past the {held} rows held; a call reads its arm from \
-             them and may recompute from the prompt's mark (said once)",
-            arms.end()
-        );
-    }
+    Err(GpuError::state(WHAT, site))
 }
 
 /// The streams' buffer of `walk`'s arena (the step's, the pass's, the
@@ -7305,7 +7304,11 @@ impl Body38 {
     /// pointer moves only — each is a buffer handle or a host value the body
     /// holds by value. [`Slots::swap_seq`]'s exchange after its refusals,
     /// and the one a pass of several slots plans and commits a parked slot
-    /// through (in and back out, the call on it between).
+    /// through (in and back out, the call on it between). A brought sequence
+    /// whose ubatch-walk spans end past its held rows is a named panic: the
+    /// spans were checked where they were written ([`spans_within`]), so it is
+    /// a fault of their bookkeeping, and a refusal after the swap would leave
+    /// each sequence in the other's place.
     fn exchange(&mut self, seq: &mut Slot38) {
         std::mem::swap(&mut self.stores, &mut seq.stores);
         std::mem::swap(&mut self.recovery, &mut seq.recovery);
@@ -7326,11 +7329,17 @@ impl Body38 {
         self.wrote.set(TargetRows::Ubatch, 0, 0, 0);
         std::mem::swap(&mut self.last_walk, &mut seq.last_walk);
         std::mem::swap(&mut self.arms, &mut seq.arms);
-        spans_within(
+        if let Err(e) = spans_within(
             &self.arms,
             self.held,
-            "exchange: the brought sequence's spans",
-        );
+            "the brought sequence's ubatch-walk spans end past the rows it holds",
+        ) {
+            panic!(
+                "{e} (the spans end at {}, {} rows held)",
+                self.arms.end(),
+                self.held
+            );
+        }
         // The arena rows a draft walk reads by position (the walk's graph
         // replays the shared arena's address, so the sequence's rows move as
         // the buffer the arena addresses, not as a copy).
@@ -8307,6 +8316,41 @@ mod tests {
         assert_eq!(walked.ubatch, [(0, 9)]);
         assert!((0..9).all(|p| walked.ubatch_at(p)) && !walked.ubatch_at(9));
         assert_eq!(Arms38::walked(0).ubatch, []);
+    }
+
+    /// Spans that end at or below the held rows pass: none, a span ending on
+    /// the held rows, and one ending below them.
+    #[test]
+    fn spans_within_the_held_rows_pass() {
+        use super::{Arms38, TargetRows, spans_within};
+
+        const SITE: &str = "the spans end past the rows held";
+        let mut a = Arms38::default();
+        assert!(spans_within(&a, 0, SITE).is_ok(), "no spans, no rows");
+        a.wrote(TargetRows::Ubatch, 0, 12);
+        assert!(
+            spans_within(&a, 12, SITE).is_ok(),
+            "the span ends on the held rows"
+        );
+        assert!(
+            spans_within(&a, 20, SITE).is_ok(),
+            "the span ends below them"
+        );
+    }
+
+    /// A span past the held rows is a named error that reads as a sentence:
+    /// the label, then the site's phrase.
+    #[test]
+    fn spans_past_the_held_rows_are_a_named_error() {
+        use super::{Arms38, TargetRows, WHAT, spans_within};
+
+        const SITE: &str = "the spans end past the rows held";
+        let mut a = Arms38::default();
+        a.wrote(TargetRows::Ubatch, 0, 12);
+        let e = spans_within(&a, 11, SITE).expect_err("a span ends at 12, past 11 rows");
+        assert!(matches!(e, GpuError::State { .. }), "{e:?}");
+        assert_eq!(e.to_string(), format!("{WHAT}: {SITE}"));
+        assert!(spans_within(&Arms38::walked(5), 4, SITE).is_err());
     }
 
     /// Every position of a saved text history rejects image and out-of-vocab

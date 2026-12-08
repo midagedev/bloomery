@@ -226,7 +226,7 @@ same ids and log-probabilities bit for bit at every continuation length, fresh o
 put the state back. Not covered: an answer that a `stop` string, the loop guard, an error or a closed connection ends can
 still leave a drafted window's rows past it (one id more than the plain run feeds, in the case the tests pin), and a
 continuation of that answer can return other bits; closing it is a separate change. The other models' drafted passes start
-wherever `n_predict` holds one id, as before. Separately, a Qwen3.8 continuation of
+wherever `n_predict` holds one id. Separately, a Qwen3.8 continuation of
 fewer than 9 ids runs as passes and returns what the answer's own run would have returned next; one of 9 or more ids,
 or one that ends on a multiple of 4096 positions, runs as ubatches and returns other bits than that run. A Qwen3.8
 slot file saved by 0.4.3–0.4.5 (format 2) still loads: its rows are read as prompt rows, so its next request runs as

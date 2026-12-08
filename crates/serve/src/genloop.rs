@@ -7196,9 +7196,6 @@ mod think_tests {
     /// the pump ignoring the declaration (a pass wherever the budget holds
     /// one id) feeds one id more at the budgets 2, 4, 7, 9, 12 and 14 on two
     /// rows.
-    // PIN(2026-12-08): a new test (round q38fix); the review of the pump's
-    // budget rule found no host test of it, and a regression of the rule was
-    // caught only on the box.
     #[test]
     fn a_declared_tail_leaves_the_sequence_its_steps_leave() {
         let two = fed_past_the_answer(|| DraftMock::new(4096).stepping_answer_tail(), 14);
@@ -7224,12 +7221,12 @@ mod think_tests {
     }
 
     /// An engine that does not declare it passes wherever its budget holds
-    /// one id, the last pass keeping rows past the answer's end as before the
-    /// declaration: on two rows the drafted run is fed one id more at the
-    /// budgets 2, 4, 7, 9, 12 and 14 of 1 to 14, and on four rows (the mock's
-    /// passes keeping 4, 3, 2, 1 ids in turn) by one to three ids at the
-    /// twelve budgets listed of 1 to 20. The default cannot flip to stepping
-    /// the tail without this test going red.
+    /// one id, the last pass keeping rows past the answer's end: on two rows
+    /// the drafted run is fed one id more at the budgets 2, 4, 7, 9, 12 and 14
+    /// of 1 to 14, and on four rows (the mock's passes keeping 4, 3, 2, 1 ids
+    /// in turn) by one to three ids at the twelve budgets listed of 1 to 20.
+    /// The default cannot flip to stepping the tail without this test going
+    /// red.
     #[test]
     fn an_engine_without_the_declaration_passes_to_the_end_of_its_budget() {
         let two = fed_past_the_answer(|| DraftMock::new(4096), 14);
@@ -7262,18 +7259,17 @@ mod think_tests {
         );
     }
 
-    /// KNOWN GAP, pinned as it is (review q38review, F3): an answer ended by
-    /// a stop string leaves the rows of its window past the stop. The draft's
-    /// window `[ca]` verified the ids after the stop word's, `held` took
-    /// them with `last` (`Slot::advance`) and nothing cuts them, so on an
-    /// engine that declares [`Engine::steps_answer_tail`] too the engine is
-    /// fed one id more than the plain run's steps feed (`a`, the id past the
-    /// stop word), the same one origin/main feeds. The same holds for an
-    /// answer ended by a loop guard, an error or a closed connection. A
-    /// continued request then reads that row by the other arm, as before the
-    /// rule. The round that closes it commits a window's rows only after the
-    /// answer has taken them (consume-then-commit, `Gen::advanced`); when it
-    /// lands this test asserts no id more and loses its name's "still".
+    /// KNOWN GAP, pinned as it is: an answer ended by a stop string leaves
+    /// the rows of its window past the stop. The draft's window `[ca]`
+    /// verified the ids after the stop word's, `held` took them with `last`
+    /// (`Slot::advance`) and nothing cuts them, so on an engine that declares
+    /// [`Engine::steps_answer_tail`] too the engine is fed one id more than
+    /// the plain run's steps feed (`a`, the id past the stop word), declared
+    /// or not. The same holds for an answer ended by a loop guard, an error or
+    /// a closed connection. A continued request then reads that row by the
+    /// other arm. Closing it means committing a window's rows only after the
+    /// answer has taken them (consume-then-commit, `Gen::advanced`); then this
+    /// test asserts no id more and loses its name's "still".
     #[test]
     fn a_stop_string_still_leaves_the_window_rows_past_the_answer() {
         let set = |p: &mut GenParams| {

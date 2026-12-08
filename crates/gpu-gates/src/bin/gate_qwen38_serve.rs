@@ -1533,10 +1533,9 @@ mod gate {
             x1.ok && x1.draft_n > 0 && x1.tokens == reference[1..9],
         );
 
-        // PIN(2026-12-08): extended by 9 of the plain ids, then 6 asked (round q38trim): a pass
-        // starts only while the request's budget holds its rows (4 under the fixed window), so a
-        // request of 3 ids steps them all (fixture tier: `cache_n=13 draft_n=0` on the rule); was
-        // extended by 12, then 3 asked.
+        // PIN(2026-12-08): extended by 9 of the plain ids, then 6 asked: a pass starts only while
+        // the request's budget holds its rows (4 under the fixed window), so a request of 3 ids
+        // steps them all and drafts nothing.
         let x2 = greedy(url, err_log, &with(&reference[..10]), 6, true)?;
         x2.show("continued: after windows, extended by the plain ids");
         check(
@@ -1606,22 +1605,20 @@ mod gate {
     /// ([`after_answer`]). The longer answer holds the row of the shorter's
     /// last id, which the shorter answer leaves to the continuation's prompt
     /// call, so the two continuations keep different prefixes (`cache_n`)
-    /// and give the same ids and the same log-probabilities bit for bit: a call that continues a decoded row (a step's or a verify's)
-    /// runs at its length ([`Body38::resolve_call`]), as passes, whose rows
-    /// are a step's bits, the rows the longer answer's verify fed — so what
-    /// an earlier request's windows left held changes no answer, as an
-    /// undrafted run of the same requests (its last id never fed) keeps the
-    /// shorter answer's prefix. No window keeps a row past its answer
+    /// and give the same ids and the same log-probabilities bit for bit: a
+    /// call that continues a decoded row (a step's or a verify's) runs at its
+    /// length ([`Body38::resolve_call`]), as passes, whose rows are a step's
+    /// bits, the rows the longer answer's verify fed — so what an earlier
+    /// request's windows left held changes no answer, as an undrafted run of
+    /// the same requests (its last id never fed) keeps the shorter answer's
+    /// prefix. No window keeps a row past its answer
     /// ([`continued_drafted_or_stepped`]), so the longer answer keeps exactly
-    /// one position more; anything else is a FAIL, never a skip. Mutant: the
-    /// call resolved at its end position whatever the row before it
-    /// (0332c134d), which runs the shorter answer's call as ubatches: the
+    /// one position more; anything else is a FAIL, never a skip. Mutant: a
+    /// rule that resolves every call at its end position whatever the row
+    /// before it runs the shorter answer's call as ubatches, and the
     /// log-probabilities differ.
     ///
     /// [`Body38::resolve_call`]: bloomery_gpu::arch::qwen3moe::Body38::resolve_call
-    // PIN(2026-12-08): a new clause (round q38arm), red on 0332c134d's rule, which ran a
-    // continuation of an answer at its end position (`continued_after_windows_drafts_the_plain_ids`
-    // red on the fixture there).
     fn continued_wherever_it_stopped(
         url: &dyn Fn(&str) -> String,
         err_log: &Path,
@@ -2189,10 +2186,8 @@ mod gate {
         // else a reset.
         let keep38 = drafted.then(|| Keep38::read(err_log)).transpose()?;
         // PIN(2026-12-08): under the draft too the verbatim resend keeps A's held positions, no
-        // cut (round q38trim): no window keeps a row past the reply, so the held sequence is the
-        // plain run's and the resend shares all of it; was the turn's end, where the cut went
-        // because the last window's rows past the reply were not the resend's (real tier:
-        // `cache_n=86` on the rule against the turn's end 70; fixture tier the same).
+        // cut: no window keeps a row past the reply, so the held sequence is the plain run's and
+        // the resend shares all of it.
         let want = held;
         // PIN(2026-10-11): the plain switched resend keeps every id of the resend but its last,
         // not A's held positions; the lane saved the first resend's end state (its ids and its
@@ -2207,10 +2202,9 @@ mod gate {
         // break_even=86`), else a reset.
         let all_but_last = resend.len() as u64 - 1;
         let kept = r2.cache_n == want && a2.cache_n == all_but_last && a2.cache_n >= held;
-        // PIN(2026-12-08): run on both tiers under the draft too (round q38trim): whether a
-        // verbatim resend cuts no longer depends on where the draft's last call left its rows
-        // (none is left past the reply), so the file's acceptance decides nothing; was deferred by
-        // name on the fixture tier.
+        // PIN(2026-12-08): run on both tiers under the draft too: whether a verbatim resend cuts
+        // does not depend on where the draft's last call left its rows (none is left past the
+        // reply), so the file's acceptance decides nothing.
         let name = format!("cache_{label}_a_keeps_every_held_position_after_the_switch");
         check(
             &mut ok,
@@ -2256,16 +2250,13 @@ mod gate {
         // all but its last id; was each weighed against the break-even, kept with the draft off
         // by name at or past it, else a reset by the rule. The check keeps its name.
         // PIN(2026-12-08): the switched resend's one id left is a ubatch call of its own, which the
-        // draft joins at its point with a record (`closed_at`; round q38arm). The point is the end
-        // mark of the first resend's prompt call, which the ubatch walk ran, and since 0332c134d a
-        // call after the ubatch walk's rows runs as it, its last id alone included
-        // (`Body38::resolve_call`): the resumed prompt answers the bits of the prompt sent whole,
-        // the first resend's (`cache_{label}_a_ids_are_the_run_with_no_switch`). Was no join, the
-        // id stepped as before that commit, a step's bits where the prompt sent whole runs a
-        // ubatch row (real tier: `cache_n=105 joins []` before it, `[Join { start: 105, .. }]` on
-        // it).
+        // draft joins at its point with a record (`closed_at`). The point is the end mark of the
+        // first resend's prompt call, which the ubatch walk ran, and a call after the ubatch
+        // walk's rows runs as it, its last id alone included (`Body38::resolve_call`): the
+        // resumed prompt answers the bits of the prompt sent whole, the first resend's
+        // (`cache_{label}_a_ids_are_the_run_with_no_switch`).
         // PIN(2026-12-08): the resend with no switch keeps A's held positions with the draft
-        // joined there (round q38trim; `want` above); was a cut to the turn's end.
+        // joined there (`want` above).
         let named = if drafted {
             r2.rejoined_at(want, resend.len())
                 && a2.closed_at(all_but_last, resend.len())
@@ -2275,8 +2266,7 @@ mod gate {
         } else {
             [&r2, &a2, &a3, &f3].iter().all(|g| g.offs.is_empty())
         };
-        // Run on both tiers (round q38trim, as `…_a_keeps_every_held_position_…`); was deferred
-        // by name on the fixture tier under the draft.
+        // Run on both tiers under the draft too, as `…_a_keeps_every_held_position_…`.
         let name = format!("cache_{label}_cuts_leave_the_draft_off_by_name");
         check(&mut ok, &name, named);
         if let Some(k) = keep38 {
@@ -2597,12 +2587,10 @@ mod gate {
                 r.u64("rows") == Ok(2) && (r.u64("passes") != Ok(1) || r.u64("slots") != Ok(2))
             })
             .count();
-        // PIN(2026-12-08): the requests' last ids step (round q38trim): a pass starts only while
-        // its request's budget holds all its rows (`serve::genloop`'s pump), so each request's
-        // last ids, fewer than a pass's rows, take one step each, after its last pass — the
-        // window of a drafting load (`cmd` not `step`) ends in at most `PASS_ROWS - 1` step
-        // rounds, then nothing else; was every record a round of `cmd` (fixture tier: `93
-        // record(s) … 2 of another command or width than Some("pass") of two rows` on the rule).
+        // PIN(2026-12-08): the requests' last ids step: a pass starts only while its request's
+        // budget holds all its rows (`serve::genloop`'s pump), so each request's last ids, fewer
+        // than a pass's rows, take one step each, after its last pass — the window of a drafting
+        // load (`cmd` not `step`) ends in at most `PASS_ROWS - 1` step rounds, then nothing else.
         let tail = cmd.filter(|&c| c != "step").map_or(0, |_| {
             window
                 .iter()
@@ -6975,7 +6963,7 @@ mod gate {
         Ok(ok)
     }
 
-    /// The law a continuation stands on (round q38trim): for a fixed prompt
+    /// The law a continuation stands on: for a fixed prompt
     /// and continuation the bits a request answers do not depend on whether
     /// the answer before it was drafted, at every length, fresh or restored
     /// from a slot file — no drafted window keeps a row past the answer's
@@ -7005,8 +6993,6 @@ mod gate {
     /// rows are left — a drafted answer's last window keeps rows past it
     /// where its draft is accepted (the real file), the kept prefixes differ
     /// and the cells from 8 ids on answer other bits.
-    // PIN(2026-12-08): a new clause (round q38trim); the review of c54fe3edc found its rule closed
-    // only continuations of fewer than 9 ids.
     fn continued_drafted_or_stepped(
         url: &dyn Fn(&str) -> String,
         err_log: &Path,
@@ -7169,7 +7155,7 @@ mod gate {
 
     /// The ubatch walk's spans (`Arms38`) travel with their sequence on the
     /// two ways a served sequence leaves the engine and comes back: parked
-    /// beside another slot's (`Slot38::exchange`) and saved to the prompt
+    /// beside another slot's (`Body38::exchange`) and saved to the prompt
     /// cache at its request's end, then put back (`Body38::save_state_async`,
     /// `stand_restored`). On a two-slot server with the prompt cache: a prompt
     /// of [`Prompt38::GEMM_FROM`] + 3 ids walked (one id asked), then the
@@ -7186,8 +7172,6 @@ mod gate {
     /// prompt's, which walked nothing: its two ids run as a pass, other
     /// bits); the cache's save taking no spans (the same, after the put-back;
     /// fixture tier: `-10.694928…` against `-10.696228…`).
-    // PIN(2026-12-08): a new clause (round q38trim): the review of c54fe3edc found no mutant at
-    // `exchange` or at the cache's save of the spans.
     fn walks_follow_their_sequence(
         dir: &Path,
         levers: &bloomery_levers::Levers,
@@ -7304,15 +7288,14 @@ mod gate {
         Ok(ok)
     }
 
-    /// A slot file of the byte form before the ubatch walk's spans (format 2,
-    /// 0.4.3–0.4.5's): `walk`'s file with its format word set to 2 and its
+    /// A slot file of format 2 (the byte form of 0.4.3–0.4.5, without the
+    /// ubatch walk's spans): `walk`'s file with its format word set to 2 and its
     /// spans taken out reads as a state whose every row the walk wrote
     /// (`Body38`'s `STATE_FORMAT_WALKED`), which a walked prompt's state is,
     /// so the continuation answers what the format 3 file answers
     /// (`walked`, the straight run's). A format past 3 is refused by name.
     /// Mutant: the format 2 file refused, or its spans read empty (the two
     /// ids after it run as passes: other bits).
-    // PIN(2026-12-08): a new clause (round q38trim): format 2 is read, not refused.
     fn walked_format_2(
         url: &dyn Fn(&str) -> String,
         save: &Path,
@@ -7527,8 +7510,8 @@ mod gate {
                 && format!("{:?}", back.joins) == format!("{:?}", straight.joins),
         );
 
-        // PIN(2026-12-08): a new clause (round q38arm), red on a restore that puts back no ubatch
-        // walk's spans (`Arms38::default()` for the read ones): the two ids after it run as passes.
+        // Red on a restore that puts back no ubatch walk's spans (`Arms38::default()` for the
+        // read ones): the two ids after it run as passes.
         let walk: Vec<u32> = ids
             .iter()
             .cycle()
@@ -8251,20 +8234,17 @@ mod gate {
         // `lookup_cost_warm_up_ends_on_both_slots` (two costs a slot), whose
         // costs no longer exist. No serve clause pins the round chooser's
         // costs; its own tests are `runtime::width`'s.
-        // PIN(2026-12-08): the erases print the records of two requests a stop string ends (round
-        // q38fix). Before round q38trim the erases printed the two requests' records and the clause
-        // read `widths.len() == before + 2`; the rule that a pass starts only while the request's
-        // budget holds its rows steps a capped answer's last id, and that step closes the chooser's
-        // passes out and prints the record before any erase unless the last pass ended on the
-        // budget (the draft's acceptance decides, so no count of the 64-id requests' records
-        // before the erases is derived: fixture tier `2 before the erases` on the rule, `0` before
-        // it), and the clause read `before <= 2 && widths.len() == 2`, which no count fails. A
-        // request a stop string ends takes no step after its last pass, so its record waits for
-        // the erase: the stop is the text of the draft-off answer's ids `STOP_AT` and the answer is
-        // that answer's own head. Each request below lands on a slot of the two requests above
-        // (both live at once, so one each) and closes that slot's record at its prompt call: 2
-        // records before the erases, and the erases print the 2 these requests leave. Mutant: the
-        // erase of slot 1 not printing (`SlotDrafts::restart` prints for slot 0 only) leaves 3.
+        // PIN(2026-12-08): the erases print the records of two requests a stop string ends:
+        // `before == 2 && widths.len() == 4`. A capped answer's last id is a step that closes the
+        // chooser's passes out and prints the record before any erase unless the last pass ended
+        // on the budget (the draft's acceptance decides), so no count of the 64-id requests'
+        // records before the erases is derived. A request a stop string ends takes no step after
+        // its last pass, so its record waits for the erase: the stop is the text of the draft-off
+        // answer's ids `STOP_AT` and the answer is that answer's own head. Each request below
+        // lands on a slot of the two requests above (both live at once, so one each) and closes
+        // that slot's record at its prompt call: 2 records before the erases, and the erases
+        // print the 2 these requests leave. Mutant: the erase of slot 1 not printing
+        // (`SlotDrafts::restart` prints for slot 0 only) leaves 3.
         const STOP_AT: std::ops::Range<usize> = 20..24;
         let mut stops = Vec::new();
         for (i, want) in plain.iter().enumerate() {
