@@ -1739,7 +1739,7 @@ impl<H: HostExperts> HostTier<H> {
             "a layer with stage stacks and host experts",
         ))?;
         cfg.max_half = max_half;
-        cfg.probe = host.iter().rev().take(probe).map(|&id| (l, id)).collect();
+        cfg.probe = select_probe_ids(l, &host, probe, |id| source.paged(l, id));
         let hc = self
             .union_costs(stream, cfg.shape, None)?
             .ok_or(GpuError::state(
@@ -1824,7 +1824,11 @@ impl<H: HostExperts> HostTier<H> {
                 .union_tag()?,
         };
         let registered = self.deferred_union.as_ref().map(|(_, tag)| tag.as_str());
-        let key = runtime::costs::union_key(
+        let paged_n = self.swap.as_ref().map_or(0, |s| {
+            let src = s.source();
+            ids.iter().filter(|&&id| src.paged(l, id)).count()
+        });
+        let mut key = runtime::costs::union_key(
             &costs::device_key(stream.context())?,
             threads::pool().threads(),
             l,
@@ -1833,6 +1837,10 @@ impl<H: HostExperts> HostTier<H> {
             (n, cols),
             (&fallback, registered),
         );
+        if paged_n > 0 {
+            use std::fmt::Write as _;
+            let _ = write!(key, " paged={paged_n}");
+        }
         let names = [
             "call_us",
             "listing_us",
@@ -3994,6 +4002,52 @@ fn word_side(rc: sys::CUresult) -> Result<WordSide, GpuError> {
     }
 }
 
+/// Select up to `limit` host experts of `layer` for `XStream`'s lane probe,
+/// sampling held (RAM) and NVMe-paged experts proportionally when both classes
+/// are present. Taking only the id tail would probe 100% paged experts even on
+/// rooms where most host experts live in RAM.
+fn select_probe_ids(
+    layer: usize,
+    host: &[u32],
+    limit: usize,
+    is_paged: impl Fn(u32) -> bool,
+) -> Vec<(usize, u32)> {
+    let want = limit.min(host.len());
+    if want == 0 {
+        return Vec::new();
+    }
+    let mut held = Vec::new();
+    let mut paged = Vec::new();
+    for &id in host {
+        if is_paged(id) {
+            paged.push(id);
+        } else {
+            held.push(id);
+        }
+    }
+    if held.is_empty() || paged.is_empty() {
+        return host
+            .iter()
+            .rev()
+            .take(want)
+            .map(|&id| (layer, id))
+            .collect();
+    }
+    let mut held_n = if want == 1 {
+        usize::from(held.len() >= paged.len())
+    } else {
+        ((want * held.len() + host.len() / 2) / host.len())
+            .clamp(1, want - 1)
+            .min(held.len())
+    };
+    let paged_n = (want - held_n).min(paged.len());
+    held_n = (want - paged_n).min(held.len());
+    let mut out = Vec::with_capacity(held_n + paged_n);
+    out.extend(held.iter().rev().take(held_n).map(|&id| (layer, id)));
+    out.extend(paged.iter().rev().take(paged_n).map(|&id| (layer, id)));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -4458,5 +4512,39 @@ mod tests {
         assert_eq!(open, OpenCall::Open);
         assert!(open.refuse_keep().is_ok());
         assert!(OpenCall::Closed.refuse_keep().is_ok());
+    }
+
+    #[test]
+    fn select_probe_ids_balances_held_and_paged_experts() {
+        let host: Vec<u32> = (0..100).collect();
+        // All-RAM: takes tail ids identically to `rev().take(32)`.
+        let ram = super::select_probe_ids(0, &host, 32, |_| false);
+        assert_eq!(ram.len(), 32, "all-RAM probe fills limit");
+        assert_eq!(ram[0], (0, 99), "all-RAM probe starts at the tail");
+
+        // All-paged: takes tail ids identically.
+        let paged = super::select_probe_ids(0, &host, 32, |_| true);
+        assert_eq!(paged.len(), 32, "all-paged probe fills limit");
+        assert_eq!(paged[0], (0, 99), "all-paged probe starts at the tail");
+
+        // Mixed 90% held (0..90), 10% paged (90..100): proportional ~29 held + 3 paged.
+        let mixed = super::select_probe_ids(2, &host, 32, |id| id >= 90);
+        let m_held = mixed.iter().filter(|&&(_, id)| id < 90).count();
+        let m_paged = mixed.iter().filter(|&&(_, id)| id >= 90).count();
+        assert_eq!(
+            (m_held, m_paged),
+            (29, 3),
+            "90/10 host split samples proportionally instead of 100% tail paged"
+        );
+
+        // Deep 3% held (0..3), 97% paged (3..100): at least 1 held + 31 paged.
+        let deep = super::select_probe_ids(2, &host, 32, |id| id >= 3);
+        let d_held = deep.iter().filter(|&&(_, id)| id < 3).count();
+        let d_paged = deep.iter().filter(|&&(_, id)| id >= 3).count();
+        assert_eq!(
+            (d_held, d_paged),
+            (1, 31),
+            "deep split keeps both held and paged representation in the probe"
+        );
     }
 }
