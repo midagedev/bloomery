@@ -312,6 +312,20 @@ pub enum GpuError {
     /// what the protocol does not, or the file its page is shared through
     /// could not be made or opened. A tier lost this way is a lost card.
     Link { what: &'static str, detail: String },
+    /// cuda-core's retirement thread ran no marker a settle queued ([`Gpu::settle_frees`]) within
+    /// its bound: marker `marker` of 2 was still waiting after `waited`, past `bound`. The thread
+    /// is one a process and runs the cleanups ahead of the marker first, each a `cuMemFree` that
+    /// waits for every stream of the device, or runs nothing while a frees hold stands
+    /// ([`capsync::Frees`]): `held_polls` of the `polls` the wait made saw a hold up and
+    /// `held_now` are up at the end, so one line says which of the two it was.
+    Retirement {
+        marker: usize,
+        waited: std::time::Duration,
+        bound: std::time::Duration,
+        polls: u32,
+        held_polls: u32,
+        held_now: usize,
+    },
     /// A room's fit could not back the pages the rows a sequence reached
     /// lie on: the device holds fewer free bytes than the fit asked, and
     /// nothing made room. `what` names the store the room backs; `detail`
@@ -678,6 +692,24 @@ impl std::fmt::Display for GpuError {
                 "{what}: an earlier hybrid service failed and released the stream: {poison}"
             ),
             GpuError::Link { what, detail } => write!(f, "{what}: {detail}"),
+            GpuError::Retirement {
+                marker,
+                waited,
+                bound,
+                polls,
+                held_polls,
+                held_now,
+            } => write!(
+                f,
+                "settle_retirements: cuda-core's retirement thread had not run marker {marker} \
+                 of 2 after {waited:?}, past its bound {bound:?}; a frees hold was up in \
+                 {held_polls} of {polls} polls and {held_now} are up now ({})",
+                if *held_polls > 0 || *held_now > 0 {
+                    "the thread runs nothing while a hold stands"
+                } else {
+                    "no hold: the thread is behind the cleanups ahead of the marker"
+                }
+            ),
             GpuError::NoRoom {
                 what,
                 detail,
@@ -3349,6 +3381,14 @@ impl Gpu {
     /// [`Gpu::mem_info`] or the context's handle count to see what a drop gave
     /// back settles first. It waits for the work queued on this context's
     /// stream.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Retirement`] when the thread ran no marker in `tensor::RETIREMENT_BOUND`
+    /// (10 s): it is the process's one thread, behind a backlog of frees or held by another
+    /// thread's [`capsync::Frees`]. The engine calls it nowhere (a reset's give-back reads the
+    /// same free bytes without it); the gates that read the card after a model's drop do, and a
+    /// wedged thread is their named error. A thread that holds frees itself is refused by name.
     pub fn settle_frees(&self) -> Result<(), GpuError> {
         self.ctx.bind_to_thread()?;
         tensor::try_settle_retirements(self.stream())

@@ -47,6 +47,7 @@ use crate::{GpuError, StreamRole, role_stream};
 use cuda_core::{CudaContext, CudaStream, DriverError};
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use std::time::Duration;
 
@@ -233,8 +234,13 @@ pub(crate) fn capture_hold<R>(device: usize, during: impl FnOnce() -> R) -> R {
 
 /// How long [`hold_frees`] waits for cuda-core's retirement thread to reach
 /// its gate: the cleanups queued ahead of it run first, each a free that
-/// waits for the device's queued work at most.
-const FREES_ENTRY: Duration = Duration::from_secs(10);
+/// waits for the device's queued work at most. The same wait as a settle's
+/// marker ([`crate::tensor::RETIREMENT_BOUND`], whose derivation holds here: a
+/// call's first pass launch finds the frees of the drops since the last call
+/// ahead of the gate), so the bound has one owner. A thread that does not
+/// reach the gate fails the pass launch by name, which ends the call (the
+/// server's `die`, `crates/serve/src/worker.rs`).
+const FREES_ENTRY: Duration = crate::tensor::RETIREMENT_BOUND;
 
 /// The process's frees holds: how many are up, and the sender whose drop
 /// opens the gate the retirement thread sits in while any is.
@@ -247,6 +253,17 @@ static FREES: Mutex<FreesHeld> = Mutex::new(FreesHeld {
     count: 0,
     open: None,
 });
+
+/// [`FREES`]'s count, kept beside it for a reader that must not take the lock: a hold being taken
+/// keeps the lock while it waits for the retirement thread to reach its gate, which is the wait a
+/// settle behind it is measuring.
+static FREES_UP: AtomicUsize = AtomicUsize::new(0);
+
+/// How many frees holds ([`Frees`]) the process has up, on any thread; never waits for the lock a
+/// hold being taken keeps.
+pub(crate) fn frees_up() -> usize {
+    FREES_UP.load(Ordering::Acquire)
+}
 
 thread_local! {
     /// The frees holds this thread has up: a settle of the retirement
@@ -297,12 +314,13 @@ pub(crate) fn hold_frees(quiet: &CudaStream) -> Result<Frees, GpuError> {
         at_gate.recv_timeout(FREES_ENTRY).map_err(|_| {
             GpuError::state(
                 "capsync::hold_frees",
-                "cuda-core's retirement thread did not reach the frees gate within 10 s",
+                "cuda-core's retirement thread did not reach the frees gate within tensor::RETIREMENT_BOUND",
             )
         })?;
         held.open = Some(open);
     }
     held.count += 1;
+    FREES_UP.store(held.count, Ordering::Release);
     HOLDING.with(|h| h.set(h.get() + 1));
     Ok(Frees(PhantomData))
 }
@@ -312,6 +330,7 @@ impl Drop for Frees {
         HOLDING.with(|h| h.set(h.get().saturating_sub(1)));
         let mut held = FREES.lock().unwrap_or_else(PoisonError::into_inner);
         held.count = held.count.saturating_sub(1);
+        FREES_UP.store(held.count, Ordering::Release);
         if held.count == 0 {
             // The gate's receive ends with its sender: the thread runs on.
             held.open = None;

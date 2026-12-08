@@ -772,7 +772,7 @@ mod tests {
 
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_scratch_gives_back_its_context_handles_on_allocation_failure() {
+    fn hw_held_scratch_gives_back_its_context_handles_on_allocation_failure() {
         let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let mut w = Weights::default();
         let mut names = LayerNames::new(&w, 0);

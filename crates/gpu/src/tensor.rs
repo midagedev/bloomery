@@ -1003,26 +1003,58 @@ thread_local! {
     };
 }
 
-/// How long [`settled_handles`] waits for a count: far past what a parallel `gate-gpu-lib` run
-/// needs (seconds), so that only a handle that leaks outlasts it.
-#[cfg(test)]
-const HANDLES_SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long one wait for cuda-core's retirement thread may run before it is a hang: each marker
+/// of [`try_settle_retirements`] and the count [`settled_handles`] waits for. The thread is the
+/// process's one and runs the ready cleanups in order, each a `cuMemFree` that waits for every
+/// stream of the device ([`crate::capsync`]'s module doc), so a wait is as long as the frees
+/// ahead of it times the device's queue when each starts.
+///
+/// PIN(2026-12-08): 10 s; it was 10 s for the settle and 60 s for the handles, two bounds on the
+/// one wait. Side readings on the 5090 of `gate-gpu-lib`'s two passes (`[side reading, no lease]`,
+/// every wait over 100 ms printed):
+/// - The serial pass (`RUST_TEST_THREADS=1`), where every test that waits now runs
+///   ([`crate::checkpoint::hold::require_serial_pass`]): the longest wait 0.100 s of a marker,
+///   warm and with the driver's JIT cache off (two full passes, 23 tests), but the 3.0 s of
+///   `hw_held_settled_handles_outwaits_a_held_retirement_thread`, which holds the thread for
+///   exactly that long. 10 s is 3.3 times the one and 100 times the other.
+/// - The parallel pass is why no waiter runs there: the thread works through the whole pass's
+///   frees, each a drain of the device while `checkpoint::saved`'s tests keep copies queued, and
+///   no bound covers it. Its handle waits read 8.0 s, 10.3 s, 14.2 s and, in a first run after a
+///   build (a 74 s pass), the 30 s of a bound that ran out
+///   (`hw_held_the_views_give_back_their_context_handles`, 7 handles against 6); a settle of its
+///   room test read 9.5 s and 2.8 s with the cache off, 0.5 s short of this bound. The same pass
+///   without `checkpoint::saved`'s tests waited under 0.2 s, cold or warm.
+/// - The product calls no settle (a reset's give-back read the card's free bytes behind
+///   `Gpu::settle_frees` until 2026-12-08 and measured a lag of 0 B on both resets of its gate,
+///   so the call went). The gates that do call it run alone and drain an idle device, which is
+///   milliseconds a cleanup; what would outlast the bound is a frees hold of another model's
+///   guarded call in the same process (minutes of a prefill), and that is a named
+///   [`crate::GpuError::Retirement`] with the hold counted in it.
+///
+/// FAIL-first: the tests that carry the bound as an argument,
+/// `hw_held_a_settle_past_its_bound_names_the_marker_the_wait_and_the_hold` (300 ms against a held
+/// thread) and `hw_held_settled_handles_outwaits_a_held_retirement_thread` (the count of a free
+/// held for three seconds, which a bound under three seconds returns as a leak).
+pub(crate) const RETIREMENT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The strong count of `ctx` once the buffers a test just dropped have given their handles
-/// back: `want` as soon as it holds, else the last count after [`HANDLES_SETTLE`].
+/// back: `want` as soon as it holds, else the last count after [`RETIREMENT_BOUND`].
 /// cuda-core keeps a buffer's allocation alive until its one retirement thread, which polls
 /// the events of queued copies every millisecond, retires it, so a count read right after a
 /// drop can still hold it; a handle that leaks never goes. The thread is the process's and
 /// frees a buffer with `cuMemFree`, which waits for every stream of the device
 /// ([`crate::capsync`]'s module doc): when tests run in parallel a test's dozen buffers cost a
-/// dozen such waits, each as long as the kernels the other tests have queued, so two seconds
-/// can pass before the last handle is back (`hw_boundary_gives_back_its_context_handles` read
-/// 4 against 2 after two seconds in a parallel `gate-gpu-lib` run, 2 against 2 in a quiet one).
+/// dozen such waits, each as long as the kernels the other tests have queued, so the last handle
+/// comes back after the pass's backlog (`hw_held_boundary_gives_back_its_context_handles` read
+/// 4 against 2 after two seconds in one parallel `gate-gpu-lib` run, and the waits of
+/// [`RETIREMENT_BOUND`]'s derivation reached 14.2 s and past 30 s). So a test that waits here is
+/// named `hw_held_…` and runs in the serial pass, where this refuses by name anywhere else.
 /// A wait of more than 100 ms says so on stderr with its length, which a failing test prints.
 #[cfg(test)]
 pub(crate) fn settled_handles(ctx: &Arc<CudaContext>, want: usize) -> usize {
+    crate::checkpoint::hold::require_serial_pass("settled_handles");
     let start = std::time::Instant::now();
-    let end = start + HANDLES_SETTLE;
+    let end = start + RETIREMENT_BOUND;
     loop {
         let held = Arc::strong_count(ctx);
         if held == want || std::time::Instant::now() >= end {
@@ -1055,6 +1087,19 @@ pub(crate) fn settled_handles(ctx: &Arc<CudaContext>, want: usize) -> usize {
 /// name on a thread with a frees hold up ([`crate::capsync::Frees`]): the thread it
 /// would wait for runs nothing until that hold drops.
 pub(crate) fn try_settle_retirements(stream: &CudaStream) -> Result<(), crate::GpuError> {
+    try_settle_retirements_within(stream, RETIREMENT_BOUND)
+}
+
+/// [`try_settle_retirements`] with the bound of each marker's wait an argument, so a test can
+/// close it to a few hundred milliseconds. A marker that does not run in `bound` is
+/// [`crate::GpuError::Retirement`]: which marker, how long the wait was, and whether a frees hold
+/// stood during it, which says in one line whether the thread was held or behind its backlog.
+/// A marker that took more than 100 ms says so on stderr in a test build, with the same numbers,
+/// which a failing test prints.
+pub(crate) fn try_settle_retirements_within(
+    stream: &CudaStream,
+    bound: std::time::Duration,
+) -> Result<(), crate::GpuError> {
     if crate::capsync::holding_frees() {
         return Err(crate::GpuError::state(
             "settle_retirements",
@@ -1069,24 +1114,89 @@ pub(crate) fn try_settle_retirements(stream: &CudaStream) -> Result<(), crate::G
             let _ = self.0.send(());
         }
     }
-    for _ in 0..2 {
+    for marker in 1..=2 {
         let (ran, wait) = std::sync::mpsc::channel();
         cuda_core::completion::retain_until_complete(Ran(ran), stream)?;
-        wait.recv_timeout(std::time::Duration::from_secs(10))
-            .map_err(|_| {
-                crate::GpuError::state(
-                    "settle_retirements",
-                    "cuda-core's retirement thread running a marker within 10 s",
-                )
-            })?;
+        let waited = wait_for_marker(&wait, bound);
+        #[cfg(test)]
+        if waited.elapsed > std::time::Duration::from_millis(100) {
+            eprintln!(
+                "settle_retirements: marker {marker} of 2 {} after {:?}; a frees hold was up in {} \
+                 of {} polls",
+                if waited.ran { "ran" } else { "did not run" },
+                waited.elapsed,
+                waited.held_polls,
+                waited.polls
+            );
+        }
+        if !waited.ran {
+            return Err(crate::GpuError::Retirement {
+                marker,
+                waited: waited.elapsed,
+                bound,
+                polls: waited.polls,
+                held_polls: waited.held_polls,
+                held_now: crate::capsync::frees_up(),
+            });
+        }
     }
     Ok(())
 }
 
-/// [`try_settle_retirements`] for a test, which panics by name when it fails.
+/// How a marker's wait went: whether it ran, the wait's length, the polls it made (one each 10 ms)
+/// and the polls that saw a frees hold up.
+struct MarkerWait {
+    ran: bool,
+    elapsed: std::time::Duration,
+    polls: u32,
+    held_polls: u32,
+}
+
+/// Waits up to `bound` for a marker, in slices so each can note whether a frees hold stands.
+fn wait_for_marker(wait: &std::sync::mpsc::Receiver<()>, bound: std::time::Duration) -> MarkerWait {
+    use std::sync::mpsc::RecvTimeoutError;
+    const SLICE: std::time::Duration = std::time::Duration::from_millis(10);
+    let start = std::time::Instant::now();
+    let (mut polls, mut held_polls) = (0, 0);
+    loop {
+        let left = bound.saturating_sub(start.elapsed());
+        let ran = match wait.recv_timeout(left.min(SLICE)) {
+            Ok(()) => Some(true),
+            Err(RecvTimeoutError::Disconnected) => Some(false),
+            Err(RecvTimeoutError::Timeout) => None,
+        };
+        if let Some(ran) = ran {
+            return MarkerWait {
+                ran,
+                elapsed: start.elapsed(),
+                polls,
+                held_polls,
+            };
+        }
+        polls += 1;
+        if crate::capsync::frees_up() > 0 {
+            held_polls += 1;
+        }
+        if start.elapsed() >= bound {
+            return MarkerWait {
+                ran: false,
+                elapsed: start.elapsed(),
+                polls,
+                held_polls,
+            };
+        }
+    }
+}
+
+/// [`try_settle_retirements`] for a test, which panics by name when it fails, and by name in the
+/// parallel pass: the thread is the process's one and runs every other test's frees first, so a
+/// settle there waits for the whole pass's backlog (9.5 s of the old 10 s bound with the driver's
+/// JIT cache off). A test that settles is named `hw_held_…` and runs in the serial
+/// pass ([`crate::checkpoint::hold::require_serial_pass`]).
 #[cfg(test)]
 pub(crate) fn settle_retirements(stream: &CudaStream) {
-    try_settle_retirements(stream).expect("cuda-core's retirement thread ran both markers");
+    crate::checkpoint::hold::require_serial_pass("settle_retirements");
+    try_settle_retirements(stream).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[cfg(test)]
@@ -1157,13 +1267,80 @@ mod tests {
         );
     }
 
+    /// A settle that the retirement thread does not answer in its bound is the named
+    /// [`crate::GpuError::Retirement`], not a hang and not a panic: with a frees hold up on this
+    /// thread, a settle from another thread with a 300 ms bound returns after about 300 ms with
+    /// the first marker, a wait of 300 ms or more and under two seconds, the bound it was given,
+    /// a hold seen in at least one poll and one hold up at the end, and its text says so in one
+    /// line; once the hold drops the same settle returns `Ok` at the full bound. Runs alone
+    /// (`hw_held_`): the hold stops every parallel test's cleanups for its length. FAIL-first
+    /// (box): a settle that waits `RETIREMENT_BOUND` whatever it is given returns after 30 s with
+    /// a wait the assert refuses; one that does not look at the holds reads `held_polls` 0.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_settle_past_its_bound_names_the_marker_the_wait_and_the_hold() {
+        use std::time::{Duration, Instant};
+        crate::checkpoint::hold::require_serial_pass("tensor::tests (a settle past its bound)");
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let quiet = ctx.new_stream().expect("a stream no work is enqueued on");
+        settle_retirements(&stream);
+        let frees = crate::capsync::hold_frees(&quiet).expect("the frees hold");
+        let bound = Duration::from_millis(300);
+        let start = Instant::now();
+        let err = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    ctx.bind_to_thread().expect("the context binds");
+                    try_settle_retirements_within(&stream, bound)
+                })
+                .join()
+                .expect("the settler")
+        })
+        .expect_err("a held retirement thread answers no marker");
+        let took = start.elapsed();
+        let crate::GpuError::Retirement {
+            marker,
+            waited,
+            bound: named,
+            polls,
+            held_polls,
+            held_now,
+        } = &err
+        else {
+            panic!("the refusal is the named Retirement error: {err:?}");
+        };
+        assert_eq!(*marker, 1, "the first marker never ran: {err}");
+        assert_eq!(
+            *named, bound,
+            "the error names the bound it was given: {err}"
+        );
+        assert!(
+            *waited >= bound && *waited < Duration::from_secs(2) && took < Duration::from_secs(2),
+            "the settle gave up at its bound, not at the default's: waited {waited:?}, call {took:?}"
+        );
+        assert!(
+            *held_polls > 0 && held_polls <= polls && *held_now == 1,
+            "the error says a hold stood: {held_polls} of {polls} polls, {held_now} up: {err}"
+        );
+        let line = err.to_string();
+        assert!(
+            line.contains("marker 1 of 2")
+                && line.contains("the thread runs nothing while a hold stands"),
+            "one line reads which marker and why: {line}"
+        );
+        drop(frees);
+        ctx.bind_to_thread().expect("the context binds");
+        try_settle_retirements_within(&stream, RETIREMENT_BOUND)
+            .expect("once the hold dropped the retirement thread answers both markers");
+    }
+
     /// `settled_handles` outwaits a retirement thread that runs nothing for a while: a buffer
     /// dropped under a frees hold ([`crate::capsync::Frees`]) keeps its context handle counted until
     /// the hold opens, three seconds later, and the count then comes back to what it was before the
     /// buffer, where the two seconds `settled_handles` waited before return the handle as a leak
     /// (what a parallel `gate-gpu-lib` run's backlog of other tests' frees did to
-    /// `hw_boundary_gives_back_its_context_handles`). Runs alone (`hw_held_`): the hold stops every
-    /// parallel test's cleanups for its length. FAIL-first: `HANDLES_SETTLE` at two seconds returns
+    /// `hw_held_boundary_gives_back_its_context_handles`). Runs alone (`hw_held_`): the hold stops every
+    /// parallel test's cleanups for its length. FAIL-first: `RETIREMENT_BOUND` at two seconds returns
     /// the count with the buffer's handle in it.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]

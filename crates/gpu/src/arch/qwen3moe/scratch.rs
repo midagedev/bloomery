@@ -2446,10 +2446,11 @@ mod tests {
     /// The views over the input words and the arena rows give back the
     /// context handles they take: an upload, a lane word, a
     /// pass record, the layer taps and a row view leave the context's count
-    /// where it was.
+    /// where it was. Runs alone (`hw_held_`): the count comes back when cuda-core's one
+    /// retirement thread has run the frees ahead of it ([`crate::tensor::settled_handles`]).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_the_views_give_back_their_context_handles() {
+    fn hw_held_the_views_give_back_their_context_handles() {
         let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let mut inbox = Inbox::new(&stream, 4).expect("an inbox");
         let rows = DeviceBuffer::<f32>::zeroed(&stream, 8).expect("the rows");

@@ -375,11 +375,21 @@ impl Body {
 
     /// A reset's give-back ([`KvGiveback::Reset`]), after the rooms gave their pages past the
     /// floor back and the host tier settled: when a layer holds a withdrawn slot, the engine
-    /// stream drains, the card's free bytes are read (the pages given back settled) and the
-    /// withdrawn slots the room past the floor's own unbacked pages holds are restored and
-    /// seeded ([`give_back`]); the moves and why a restore was held are kept for
-    /// [`ElasticBody::take_moves`]. Nothing on a load with the give-back off, and no card read,
-    /// sync or allocation where nothing is withdrawn.
+    /// stream drains, the card's free bytes are read and the withdrawn slots the room past the
+    /// floor's own unbacked pages holds are restored and seeded ([`give_back`]); the moves and
+    /// why a restore was held are kept for [`ElasticBody::take_moves`]. Nothing on a load with
+    /// the give-back off, and no card read, sync or allocation where nothing is withdrawn.
+    ///
+    /// The read waits for no cleanup of cuda-core's retirement thread (`Gpu::settle_frees`,
+    /// which this call made until 2026-12-08): the rooms' pages are released on this thread
+    /// (`cuMemUnmap` and `cuMemRelease` in the room's `settle_within`), so they are in the free
+    /// bytes at once, and a buffer dropped since the last read is a `cuMemFree` on that one
+    /// thread, behind every other model's and test's frees in the process (ledger row 61). What
+    /// such a free still owes would make the read low, which sizes the restore low (fewer slots
+    /// than the demotion freed, the rest at the next reset) and never over-restores. The Small
+    /// give-back gate read the lag on both of its resets (2026-12-08, Mid residency, 5090): the free
+    /// bytes before and after the settle were equal, 519110656 B and 787546112 B, so the settle
+    /// bought nothing here and could end the server on a timeout.
     ///
     /// # Errors
     ///
@@ -402,7 +412,6 @@ impl Body {
             .sum();
         let t = Instant::now();
         gpu.stream().synchronize()?;
-        gpu.settle_frees()?;
         let (free, _) = gpu.mem_info()?;
         self.giveback.phases.card_read = t.elapsed();
         let mut moved = Vec::new();

@@ -1479,10 +1479,13 @@ mod tests {
     /// reads zero; a settle keeps every page the reach needs and gives the
     /// rest back at the next one; a 2-D copy of each head's first row,
     /// whose extent crosses the unbacked pages between, writes and reads;
-    /// a fill backs every page; a run past its buffer is refused by name.
+    /// a fill backs every page; a run past its buffer is refused by name. Runs alone
+    /// (`hw_held_`): its settle waits for cuda-core's one retirement thread, which in the
+    /// parallel pass runs every other test's frees first (9.5 s of the old 10 s bound with the
+    /// driver's JIT cache off, `tensor::RETIREMENT_BOUND`).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_a_room_backs_the_rows_a_fit_reaches() {
+    fn hw_held_a_room_backs_the_rows_a_fit_reaches() {
         let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let page = vmm::allocation_granularity(ctx.cu_device()).expect("the granularity");
         let (row, ctx_rows) = (page / 4, 18);
@@ -1671,7 +1674,7 @@ mod tests {
     }
 
     /// Two rooms of one layout share a prefix's pages: the layout of
-    /// [`hw_a_room_backs_the_rows_a_fit_reaches`] (four rows a page, the
+    /// [`hw_held_a_room_backs_the_rows_a_fit_reaches`] (four rows a page, the
     /// second head half a page past a boundary), the source's first thirteen
     /// rows of every head written, a share of nine positions maps the three
     /// pages of each buffer that hold whole rows below nine alone and copies
