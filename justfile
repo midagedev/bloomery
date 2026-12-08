@@ -2959,7 +2959,9 @@ gate-gpu-mcol:
 # (graph.rs' capture, replay, host flags and node kinds; checkpoint.rs; host/step.rs' boundary) use device 0.
 # A test that holds a stream shut (checkpoint.rs' Hold) or parks one on a wait it opens only after a driver call (host/tier.rs' parking_work) is named
 # hw_held_ and runs in a second pass, one at a time: a device-wide sync in a parallel test (any cuMemFree) takes the
-# driver's lock while it waits for that stream, and the call that would open it queues behind it. hold::require_serial_pass
+# driver's lock while it waits for that stream, and the call that would open it queues behind it. A test that waits for cuda-core's
+# one retirement thread (tensor::settle_retirements, settled_handles) is hw_held_ too: in the parallel pass that thread runs every other
+# test's frees first, and a wait there read 9.5 s of its old 10 s bound and past 30 s once (2026-12-08). hold::require_serial_pass
 # refuses by name anywhere else. Then the lib tests of bloomery-verbs, the RDMA link's verbs, which open no NIC. just gate
 # runs it.
 [group('canary')]

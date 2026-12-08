@@ -1551,15 +1551,21 @@ pub(crate) mod hold {
     /// it opens the stream must run alone: a device-wide sync in a parallel
     /// test (`cuMemFree` is one) waits for the shut stream while holding the
     /// driver's lock that this test's next call needs, and neither returns.
+    /// A test that waits for cuda-core's retirement thread
+    /// ([`crate::tensor::settle_retirements`]) must run alone too: the thread
+    /// is the process's one and runs every other test's frees first, each a
+    /// `cuMemFree` that drains the device, so in the parallel pass the wait
+    /// is the pass's backlog (9.5 s with the driver's JIT cache off).
     /// So such a test is named `hw_held_…`, the lib's parallel pass skips that
     /// prefix, and a second pass runs it under `RUST_TEST_THREADS=1`
-    /// (`just gate-gpu-lib`); the helper that shuts the stream calls this and
-    /// refuses by name anywhere else. `what` names that helper.
+    /// (`just gate-gpu-lib`); the helper that shuts the stream or settles
+    /// calls this and refuses by name anywhere else. `what` names that helper.
     pub(crate) fn require_serial_pass(what: &str) {
         assert_eq!(
             std::env::var("RUST_TEST_THREADS").as_deref(),
             Ok("1"),
-            "{what}: a shut stream deadlocks a parallel test's device-wide sync: name the test \
+            "{what}: a shut stream deadlocks a parallel test's device-wide sync, and a wait for \
+             the retirement thread queues behind every parallel test's frees: name the test \
              hw_held_… so gate-gpu-lib runs it in its RUST_TEST_THREADS=1 pass"
         );
     }

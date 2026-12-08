@@ -96,7 +96,8 @@ fn a_split_at_a_count_pages_each_layers_id_tail_with_the_room_splits_books() {
     assert_eq!(arena_slots(&plan).expect("the slots"), least.slots);
     assert_eq!(
         plan.host.reserve_bytes,
-        before.reserve_bytes + 2 * 8 * EXPERT
+        before.reserve_bytes + 8 * EXPERT,
+        "an arena split reserves 1 W of host headroom instead of a 2 W page-cache window"
     );
     assert_eq!(
         plan.host.headroom_bytes,

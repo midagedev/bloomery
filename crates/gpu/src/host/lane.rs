@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 
 use cuda_core::{CudaContext, CudaStream, sys};
 
-use super::swap::{Piece, SwapSource};
+use super::nvtier::DirectScratch;
+use super::swap::SwapSource;
 use super::xstream::FILL_THREADS;
 use crate::GpuError;
 use crate::graph::{MappedHost, cu};
@@ -331,13 +332,17 @@ impl Ring {
         Ok(k * self.slot_bytes + at)
     }
 
-    /// `piece`'s bytes into ring slot `k` at byte `at`, turned into the
-    /// slot's `len` bytes by its transform ([`super::swap::Transform::apply`]).
+    /// Stage `len` bytes into ring slot `k` from byte 0 through `fill`.
     /// The caller is slot `k`'s one host writer, the lane thread that holds the
     /// slot's job, and writes it only once the copy stream has read its
     /// previous use (`drained`).
-    fn write(&self, k: usize, at: usize, len: usize, piece: &Piece<'_>) -> Result<(), GpuError> {
-        let off = self.span(k, at, len, "SwapMachine ring write")?;
+    fn stage_slot(
+        &self,
+        k: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        let off = self.span(k, 0, len, "SwapMachine ring write")?;
         // SAFETY: [off, off + len) lies inside the page (checked above); no
         // copy reads ring slot k until the staging word publishes this use,
         // and the thread holding the slot's job is its only host writer (job
@@ -349,7 +354,7 @@ impl Ring {
         // over the card's link with no SM cache between: the copy the word
         // lets through reads these bytes.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.page.host_at(off), len) };
-        piece.transform.apply(piece.bytes, dst)
+        fill(dst)
     }
 
     /// Enqueue on `stream` the copy of `len` bytes at byte `at` of ring slot
@@ -569,36 +574,14 @@ impl Shared {
         Ok(())
     }
 
-    /// Copy `job`'s expert from its source into its ring slot, part after
-    /// part, at the offsets its layer's parts lay out, between the source's
-    /// open of the read and its release, which follows the copy whether it
-    /// failed or not ([`SwapSource::open_read`]).
-    fn stage(&self, job: &Job) -> Result<(), GpuError> {
-        self.source.open_read(job.layer, job.id)?;
-        let copied = (|| {
-            let mut at = 0usize;
-            for (part, &want) in self.source.part_bytes(job.layer).iter().enumerate() {
-                let piece = self.source.source(job.layer, job.id, part)?;
-                if piece.target_len() != Some(want) {
-                    return Err(GpuError::shape(
-                        "SwapMachine staging",
-                        format!(
-                            "layer {} expert {} part {part}: {} source bytes ({:?}) for a slot \
-                             of {want}",
-                            job.layer,
-                            job.id,
-                            piece.bytes.len(),
-                            piece.transform
-                        ),
-                    ));
-                }
-                self.ring.write(job.ring, at, want, &piece)?;
-                at += want;
-            }
-            Ok(())
-        })();
-        let released = self.source.release_read(job.layer, job.id);
-        copied.and(released)
+    /// Stage `job`'s expert from its source into its ring slot through
+    /// [`SwapSource::stage_expert`], using `scratch` for any aligned direct
+    /// reads of unfilled NVMe parts.
+    fn stage(&self, job: &Job, scratch: &mut DirectScratch) -> Result<(), GpuError> {
+        let total: usize = self.source.part_bytes(job.layer).iter().sum();
+        self.ring.stage_slot(job.ring, total, |dst| {
+            self.source.stage_expert(job.layer, job.id, dst, scratch)
+        })
     }
 
     /// What the lane did since the load ([`LaneStats`]).
@@ -666,8 +649,11 @@ impl Shared {
         &self,
         job: &Job,
         taken: MutexGuard<'_, mpsc::Receiver<Job>>,
+        scratch: &mut DirectScratch,
     ) -> Result<bool, GpuError> {
-        if let Some(v) = job.victim {
+        if let Some(v) = job.victim
+            && !self.source.paged(job.layer, v)
+        {
             let t0 = Instant::now();
             self.stamps
                 .note_prepare_at(job.n, since_epoch(self.epoch, t0));
@@ -691,6 +677,14 @@ impl Shared {
         // What opened it, read once it is open: a flush or its landing
         // before the window.
         let by_window = !forced();
+        // For flush/landing-opened jobs, release the receive lock before
+        // waiting on `drained(job.ring)` so a slow copy on one ring slot does
+        // not head-of-line block other lane threads from dequeuing jobs bound
+        // for other ring slots.
+        let mut taken = Some(taken);
+        if !by_window {
+            taken.take();
+        }
         let prev = job.ticket - 1;
         let drained = || self.drained(job.ring).load(Ordering::Acquire) >= prev;
         match self.wait_until(drained, Some(self.deadline)) {
@@ -710,11 +704,11 @@ impl Shared {
         let _staging = if by_window {
             InFlight::enter(&self.in_window, &self.peak_window)
         } else {
-            drop(taken);
             InFlight::enter(&self.in_open, &self.peak_open)
         };
+        let _hold = taken;
         let t0 = Instant::now();
-        self.stage(job)?;
+        self.stage(job, scratch)?;
         let took = super::nanos(t0.elapsed());
         self.stage_ns.fetch_add(took, Ordering::Relaxed);
         // The staging stamp is the stage's own clock reads against the
@@ -736,13 +730,14 @@ impl Shared {
     /// call's picked slot, whose call the next pick or its end refuses before
     /// it stands.
     fn run(&self, me: usize, jobs: &Mutex<mpsc::Receiver<Job>>) {
+        let mut scratch = DirectScratch::default();
         loop {
             let taken = jobs.lock().unwrap_or_else(PoisonError::into_inner);
             let Ok(job) = taken.recv() else {
                 return;
             };
             self.taken[me].fetch_add(1, Ordering::Relaxed);
-            match catch_unwind(AssertUnwindSafe(|| self.serve(&job, taken))) {
+            match catch_unwind(AssertUnwindSafe(|| self.serve(&job, taken, &mut scratch))) {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => return,
                 Ok(Err(e)) => self.fail(&job, e),

@@ -1636,10 +1636,12 @@ mod tests {
     }
 
     /// A boundary gives back every context handle its windows took: the
-    /// context's count after one is dropped is the count before it was made.
+    /// context's count after one is dropped is the count before it was made. Runs alone
+    /// (`hw_held_`): the count comes back when cuda-core's one retirement thread has run the
+    /// frees ahead of it ([`crate::tensor::settled_handles`]).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_boundary_gives_back_its_context_handles() {
+    fn hw_held_boundary_gives_back_its_context_handles() {
         let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let shape = BoundaryShape {
             hidden: 256,

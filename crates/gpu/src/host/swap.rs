@@ -204,6 +204,7 @@ use runtime::swaprule::{Flip, KeptRows, Shape, SwapParams, SwapRule};
 use super::lane::{
     self, Job, Lane, LaneStats, NO_FLIP_LANDING, WORD_STRIDE, dispatch, ring_ticket,
 };
+use super::nvtier::DirectScratch;
 use super::slots::{HOST, Slot, SlotMap};
 use super::xstream::{LandBatch, LandRows, land_batch_size};
 use super::{Drain, drain_within, poll_drained};
@@ -515,6 +516,59 @@ pub trait SwapSource: Send + Sync {
     /// refusing the flip or sending the expert on.
     fn host_resident(&self, layer: usize, id: u32) -> Result<bool, GpuError>;
 
+    /// Stage every part of layer `layer`'s expert `id` into `dst`, packed in
+    /// [`SwapSource::part_bytes`] order, using `scratch` for any aligned direct
+    /// reads. The default opens the read, transforms each part from
+    /// [`SwapSource::source`], and releases the read whether or not a part
+    /// failed; a source backed by [`super::nvtier::NvTier`] overrides this to
+    /// stage unfilled NVMe experts directly via [`DirectFile`] instead of
+    /// faulting through the file mapping.
+    fn stage_expert(
+        &self,
+        layer: usize,
+        id: u32,
+        dst: &mut [u8],
+        _scratch: &mut DirectScratch,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "SwapSource::stage_expert";
+        let parts = self.part_bytes(layer);
+        let total: usize = parts.iter().sum();
+        if dst.len() != total {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {layer} expert {id}: staging buffer of {} B for parts totaling {total} B",
+                    dst.len()
+                ),
+            ));
+        }
+        self.open_read(layer, id)?;
+        let copied = (|| {
+            let mut at = 0usize;
+            for (part, &want) in parts.iter().enumerate() {
+                let piece = self.source(layer, id, part)?;
+                if piece.target_len() != Some(want) {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "layer {layer} expert {id} part {part}: {} source bytes ({:?}) for a \
+                             slot of {want}",
+                            piece.bytes.len(),
+                            piece.transform
+                        ),
+                    ));
+                }
+                piece
+                    .transform
+                    .apply(piece.bytes, &mut dst[at..at + want])?;
+                at += want;
+            }
+            Ok(())
+        })();
+        let released = self.release_read(layer, id);
+        copied.and(released)
+    }
+
     /// Whether the NVMe tier pages layer `layer`'s expert `id`, so a lane's
     /// copy of it reads the drive rather than host memory: the plan's fact
     /// the expert stream prices its lane by ([`super::xstream`]). No by
@@ -522,6 +576,15 @@ pub trait SwapSource: Send + Sync {
     fn paged(&self, layer: usize, id: u32) -> bool {
         let _ = (layer, id);
         false
+    }
+
+    /// Whether layer `layer`'s expert `id` can be staged from host memory
+    /// without a drive read (resident in the host segment or currently filled
+    /// in the NVMe arena). [`super::xstream::XStream`] uses this to order
+    /// RAM-ready experts ahead of disk-backed experts within a layer's stream
+    /// so H2D uploads and card GEMMs overlap disk reads.
+    fn fast_stage(&self, layer: usize, id: u32) -> bool {
+        !self.paged(layer, id)
     }
 
     /// Release what the host holds of layer `layer`'s expert `id`, which
@@ -2335,6 +2398,9 @@ impl SwapMachine {
         let mut unresident = Unresidents::default();
         let mut faulted = Vec::new();
         for &(l, id) in &layout.freed {
+            if source.paged(l, id) {
+                continue;
+            }
             source.prepare_victim(l, id)?;
             send_on(
                 &*source,
@@ -3722,8 +3788,9 @@ impl SwapMachine {
                 .filter(|&id| matches!(slots.slot(l, id), Some(Slot::Card(_))))
                 .collect();
             for &id in live.iter().filter(|id| !seed.contains(id)) {
-                // An expert lent from a tier goes home, not to the host.
-                if !lent(slots, self.lend, l, id) {
+                // An expert lent from a tier goes home, not to the host; a
+                // paged NVMe expert is served on demand by its direct-IO arena.
+                if !lent(slots, self.lend, l, id) && !self.shared.source.paged(l, id) {
                     self.shared.source.prepare_victim(l, id)?;
                     send_on(
                         &*self.shared.source,
@@ -3765,21 +3832,14 @@ impl SwapMachine {
         self.boundary_event.record(stream)?;
         self.copy_waits_boundary = false;
         // The seed's copies stage as they are issued, whatever the window
-        // says, and go out a ring's worth at a time, each batch drained
-        // within the deadline: hundreds of them behind unstaged copies would
-        // fill the copy stream's queue while this thread still enqueues, a
-        // block inside the driver with no bound. A copy past the ring waits
-        // on a ring slot's earlier copy anyway, so a batch loses nothing. On
-        // an error in between the flush stays on, which only stages sooner.
+        // says, pipelined under a ring-sized backlog bound so the host never
+        // fills the copy stream's queue behind unstaged copies and never
+        // drains the GPU stream to zero mid-reset. On an error in between the
+        // flush stays on, which only stages sooner.
         self.shared.flush.store(true, Ordering::Release);
         let mut placed = Vec::with_capacity(back.len());
         for &(l, id) in back {
-            if !placed.is_empty() && placed.len() % RING_SLOTS == 0 {
-                let t = Instant::now();
-                self.drain_copies(WHAT)?;
-                phases.copy_drain += t.elapsed();
-                phases.drains += 1;
-            }
+            self.wait_backlog_bound(WHAT, RING_SLOTS as u64)?;
             let spare = self.ledger.spare(l).ok_or_else(|| {
                 GpuError::protocol(
                     WHAT,
@@ -4629,6 +4689,10 @@ impl SwapMachine {
             .call
             .as_ref()
             .map_or_else(|| self.call_backlog(), |c| c.backlog);
+        self.wait_backlog_bound(what, bound)
+    }
+
+    fn wait_backlog_bound(&self, what: &'static str, bound: u64) -> Result<(), GpuError> {
         let issued = self.jobs_issued;
         let shared = &self.shared;
         let fits = || issued - shared.served.load(Ordering::Acquire) < bound;
@@ -4850,7 +4914,17 @@ impl SwapMachine {
             .enumerate()
             .map(|(j, (_, &s))| (j, s))
             .collect();
-        order.sort_unstable_by_key(|&(_, s)| s);
+        // Stage RAM-ready admits (host segment or filled NVMe arena slots)
+        // ahead of disk-backed admits so the earliest landing batches complete
+        // at PCIe speed and overlap card GEMMs with direct NVMe reads.
+        // Non-paged sources return `fast_stage == true` for all experts,
+        // preserving ascending slot order.
+        order.sort_unstable_by_key(|&(j, s)| {
+            (
+                u8::from(!self.shared.source.fast_stage(layer, picks[j].admit)),
+                s,
+            )
+        });
         let per = land_batch_size(order.len());
         let batches = order.len().div_ceil(per);
         // The pick's stamp counter ahead of the first job's issue: the lane
@@ -5588,7 +5662,11 @@ fn lent(slots: &SlotMap, lend: bool, layer: usize, id: u32) -> bool {
 
 /// The machine's one decision whether the host serves layer `layer`'s
 /// expert `id`, sent to the host at `site`, from resident pages, made on the
-/// machine's thread for every expert it sends there: resident now, it does;
+/// machine's thread for every expert it sends there: an NVMe-paged expert is
+/// served on demand through the NVMe tier's direct-IO arena (and staged via
+/// `DirectFile` when promoted again), so an evicted card expert never needs
+/// to be pre-filled into the arena before leaving the card; otherwise resident
+/// now, it does;
 /// else its pages are read in again ([`SwapSource::prepare_victim`]) and it
 /// is asked once more — a page the page cache let go since the load or the
 /// lane's prepare, read back at a page fault's cost once and
@@ -5605,6 +5683,9 @@ fn host_serves(
     id: u32,
     site: HostSite,
 ) -> Result<Served, GpuError> {
+    if source.paged(layer, id) {
+        return Ok(Served::Resident);
+    }
     if source.host_resident(layer, id)? {
         return Ok(Served::Resident);
     }
@@ -6062,6 +6143,136 @@ mod tests {
         assert_eq!(
             (gone.at, gone.budget_ns, terms(&gone)),
             (LateAt::Gone, 0, 0)
+        );
+    }
+
+    /// Prompt pick and restore sites skip synchronous victim pre-fills for
+    /// experts paged by the NVMe tier (which serves them on demand via direct
+    /// I/O), while decode boundaries and non-paged experts keep checking and
+    /// preparing residency as before.
+    #[test]
+    fn host_serves_skips_paged_prompt_pick_and_restore_victims() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use super::{HostSite, Piece, Rereads, Served, SwapSource, Unresidents, host_serves};
+
+        struct FakeSource {
+            paged: bool,
+            resident: AtomicBool,
+            prepares: AtomicUsize,
+        }
+
+        impl SwapSource for FakeSource {
+            fn part_bytes(&self, _layer: usize) -> &[usize] {
+                &[4096]
+            }
+
+            fn union_tag(&self) -> Result<String, crate::GpuError> {
+                Ok("fake".to_string())
+            }
+
+            fn source(
+                &self,
+                _layer: usize,
+                _id: u32,
+                _part: usize,
+            ) -> Result<Piece<'_>, crate::GpuError> {
+                Ok(Piece {
+                    bytes: &[],
+                    transform: Transform::Identity,
+                })
+            }
+
+            fn dest(
+                &self,
+                _layer: usize,
+                _part: usize,
+                _slot: u32,
+            ) -> Result<cuda_core::sys::CUdeviceptr, crate::GpuError> {
+                Ok(0)
+            }
+
+            fn prepare_victim(&self, _layer: usize, _id: u32) -> Result<(), crate::GpuError> {
+                self.prepares.fetch_add(1, Ordering::Relaxed);
+                self.resident.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn host_resident(&self, _layer: usize, _id: u32) -> Result<bool, crate::GpuError> {
+                Ok(self.resident.load(Ordering::Relaxed))
+            }
+
+            fn paged(&self, _layer: usize, _id: u32) -> bool {
+                self.paged
+            }
+
+            fn release_host(&self, _layer: usize, _id: u32) -> Result<u64, crate::GpuError> {
+                Ok(0)
+            }
+        }
+
+        let paged = FakeSource {
+            paged: true,
+            resident: AtomicBool::new(false),
+            prepares: AtomicUsize::new(0),
+        };
+        let rereads = Rereads::default();
+        let mut unresident = Unresidents::default();
+        for site in [
+            HostSite::Load,
+            HostSite::Boundary { admit: 7, slot: 0 },
+            HostSite::Reset,
+            HostSite::Pick { admit: 7 },
+            HostSite::Restore,
+            HostSite::Release,
+        ] {
+            let got = host_serves(&paged, &rereads, &mut unresident, 0, 3, site).unwrap();
+            assert_eq!(
+                got,
+                Served::Resident,
+                "paged victim at {site:?} is served on demand by the NVMe tier"
+            );
+        }
+        assert_eq!(
+            paged.prepares.load(Ordering::Relaxed),
+            0,
+            "paged victims never trigger synchronous pre-fills"
+        );
+        assert_eq!(
+            rereads.take().0,
+            0,
+            "skipped paged victims record no reread"
+        );
+
+        // Non-paged sources still prepare and count victims across sites.
+        let unpaged = FakeSource {
+            paged: false,
+            resident: AtomicBool::new(false),
+            prepares: AtomicUsize::new(0),
+        };
+        let pick = host_serves(
+            &unpaged,
+            &rereads,
+            &mut unresident,
+            0,
+            3,
+            HostSite::Pick { admit: 7 },
+        )
+        .unwrap();
+        assert_eq!(
+            pick,
+            Served::Resident,
+            "non-paged pick victim becomes resident after prepare"
+        );
+        assert_eq!(
+            unpaged.prepares.load(Ordering::Relaxed),
+            1,
+            "non-paged pick still prepares an unresident victim"
+        );
+        assert_eq!(
+            rereads.take().0,
+            1,
+            "non-paged pick prepare is counted as a reread"
         );
     }
 }

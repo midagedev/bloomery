@@ -2773,12 +2773,13 @@ fn run() -> Result<(), GateError> {
     let in_start = in_start as u64;
     let in_end = in_steps.last().map_or(0, |r| r.in_flight) as u64;
     let slot_reads = steps.tier(|t| t.slot_reads);
+    let direct_reads = steps.tier(|t| t.direct_reads);
     let mapping_reads = steps.tier(|t| t.mapping_reads);
     let slot_parts = steps.tier(|t| t.slot_parts);
     let freed = steps.tier(|t| t.releases);
     let found_none = steps.tier(|t| t.release_misses);
     let drops = steps.tier(|t| t.drops);
-    let opened = slot_reads + mapping_reads;
+    let opened = slot_reads + direct_reads + mapping_reads;
     let landed_here = freed + found_none;
     // A copy opened before an end of the span can lend its parts after it,
     // at most `LANE_THREADS` copies at each end.
@@ -2801,14 +2802,14 @@ fn run() -> Result<(), GateError> {
     let exclusive = reads_ok && frees_ok && drops_ok && books_ok;
     println!(
         "exclusive: over {STEPS} steps the lane's copies opened {opened} reads, {slot_reads} of an \
-         arena slot and {mapping_reads} of the file mapping, the slot reads lending {slot_parts} \
-         parts ({EXPERT_PARTS} a read: {}); the landings freed {freed} slots and found none to \
-         free at {found_none}, against the {opened} opens within the {in_start} flips in flight \
-         at the start and {in_end} at the end: {}; the dropper ran {drops} drops against the \
-         {mapping_reads} mapping reads' ({}); over the run fills - evictions - releases = \
-         {held_a} slots before the seam's read and {held_b} after, the seam finds {} filled and \
-         the arena holds {} B at {slot_bytes} B a slot, within the {slack} fills the lane's \
-         threads can have in flight at a read: {}: {}",
+         arena slot, {direct_reads} direct from disk and {mapping_reads} of the file mapping, the \
+         slot reads lending {slot_parts} parts ({EXPERT_PARTS} a read: {}); the landings freed \
+         {freed} slots and found none to free at {found_none}, against the {opened} opens within \
+         the {in_start} flips in flight at the start and {in_end} at the end: {}; the dropper ran \
+         {drops} drops against the {mapping_reads} mapping reads' ({}); over the run fills - \
+         evictions - releases = {held_a} slots before the seam's read and {held_b} after, the seam \
+         finds {} filled and the arena holds {} B at {slot_bytes} B a slot, within the {slack} \
+         fills the lane's threads can have in flight at a read: {}: {}",
         verdict(reads_ok),
         verdict(frees_ok),
         verdict(drops_ok),
@@ -2819,23 +2820,23 @@ fn run() -> Result<(), GateError> {
     );
     pass &= exclusive;
 
-    // `residency_prompt` (clause 12): the lane's victim fills ran on the
-    // tier's fill reader beside the prompt's. Over the prompt call and the
-    // steps the reader counted victim jobs and prompt jobs, each kind alone;
-    // flips landed; and the lane's copies read arena slots. The copies' reads
-    // of the file mapping are printed, not judged.
+    // `residency_prompt` (clause 12): paged card victims are not eagerly
+    // pre-filled from NVMe into the arena (the arena fills them on demand if
+    // routed later), while prompt batches still run on the fill reader, flips
+    // land, and the lane's copies read arena slots. The copies' reads of the
+    // file mapping are printed, not judged.
     let ran = paged
         .reader
         .as_ref()
         .ok_or("the paged arm read no fill reader counters")?;
     let residency_prompt =
-        ran.victim.jobs > 0 && ran.prompt.jobs > 0 && paged.landed > 0 && slot_reads > 0;
+        ran.victim.jobs == 0 && ran.prompt.jobs > 0 && paged.landed > 0 && slot_reads > 0;
     println!(
         "residency_prompt: over the prompt call and {STEPS} steps under the set mid-p0-s1 the fill \
          reader ran {} victim jobs ({} parts, {} waits for {:.1} ms) and {} prompt jobs ({} parts, \
          {} waits for {:.1} ms); {} flips landed; the lane's copies read {slot_reads} arena slots \
          and {mapping_reads} of the file mapping over the steps (the mapping reads are printed, \
-         not judged) (want victim jobs, prompt jobs, flips and slot reads above 0): {}",
+         not judged) (want 0 victim jobs, prompt jobs, flips and slot reads above 0): {}",
         ran.victim.jobs,
         ran.victim.units,
         ran.victim.waits,
