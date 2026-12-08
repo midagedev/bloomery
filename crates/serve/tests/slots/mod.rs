@@ -18,7 +18,9 @@
 //! idle states the turns stop parking taken into it too. A prompt run a call a
 //! round beside the decoding slots is [`yields`]'s; what `GET /cache` lists and `POST /cache/clear` drops
 //! is [`cache`]'s; a forked cache saved to a file and loaded by a new server is [`forkfiles`]'s; a target whose
-//! recurrent state keeps a conversation only at its marks is [`recurrent`]'s.
+//! recurrent state keeps a conversation only at its marks is [`recurrent`]'s; a state fault the request
+//! caused (a save of an empty slot, of a sequence with no byte form, a restore of a refused file) leaving
+//! the server up, and one that leaves the session in no defined state ending it, is [`statefaults`]'s.
 
 mod cache;
 mod cachefiles;
@@ -28,6 +30,7 @@ mod forkfiles;
 mod forkfixes;
 mod kvsave;
 mod recurrent;
+mod statefaults;
 mod yields;
 
 use std::io::{Read, Write};

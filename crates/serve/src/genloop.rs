@@ -2511,6 +2511,12 @@ impl Slot {
         path: &Path,
         dir_sync: fn(&Path) -> Result<(), os::OsError>,
     ) -> Result<(usize, u64), StateError> {
+        // A slot that holds nothing has no sequence to write: refused here, before a file is opened and
+        // before the engine is asked, so no engine's byte form is the one place that knows a position 0
+        // has no state (a form that answered it as its own fault ended the server on a request's doing).
+        if self.held.is_empty() {
+            return Err(StateError::Format(nothing_to_save(self.cur)));
+        }
         refuse_link(path)?;
         let (partial, file) = open_partial(|| partial_path(path))?;
         let r = self.save_to(file).and_then(|bytes| {
@@ -2640,8 +2646,16 @@ impl Slot {
     }
 }
 
+/// What a save of a slot that holds nothing is refused with, in the same words on `POST /slots/N?action=save`
+/// ([`Slot::save`]) and `POST /cache/save` of a slot ([`SaveRefused::Empty`]).
+pub(crate) fn nothing_to_save(slot: usize) -> String {
+    format!("slot {slot} holds nothing: there is no prompt to save")
+}
+
 /// Why a cache file's save could not take what it was asked to ([`Slot::cache_for_save`],
-/// [`Slot::snapshot_for_save`]); the engine's failure is [`SaveRefused::Fatal`].
+/// [`Slot::snapshot_for_save`]); the engine's failure is [`SaveRefused::Fatal`]. [`SaveRefused::State`] holds
+/// the request's refusals ([`StateError::Format`]: a sequence that has no byte form) and the file's own
+/// failures; only [`SaveRefused::Fatal`] ends the server.
 pub(crate) enum SaveRefused {
     /// No cache is named so.
     NoName(String),

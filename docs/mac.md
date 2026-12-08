@@ -223,10 +223,27 @@ one slot; the image's block end stays keepable while the checkpoint ledger holds
 past them an older point is evicted and the next request resumes earlier, feeding the image again); video and audio
 parts are not read.
 
+The saved prompt cache (`--cache-ram`, the slot files) is another store than that kept prefix: on Qwen4 a conversation
+that holds an image keeps no entry in it, the text before the image included, because the byte form carries no image,
+so the whole sequence's save is refused by name (409) and the server notes the skipped copy and goes on.
+
 `gate_metal_qwen4_media` runs by hand: `just lab-metal-qwen4-media MODEL MMPROJ` takes the real Qwen4 file and its
 projector (about 20 GB; no fixture holds this model's shapes), so `lab-metal` builds the gate and does not run it, and no
 landing batch selects it (the box has no Metal device). Run it on a Mac with both files when `session/media.rs`, the
 qwen4exp session's image path or serve's media seam changes.
+
+The Qwen4 session's sequence byte form and its prompt cache (the `qwen38` row's clauses `k_state` and `k_cache`) run in
+`just lab-metal-e2e` on a synthetic four-layer file, not on a model: `tools/ref/synth-qwen4.py` makes it from nothing
+under `$BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4/` (the recipe runs it first; a file already there is held to the script's
+pinned SHA-256; `--self-test` checks the pins without the 2.9 GB). The clauses compare the session with itself and read no
+reference; the pinned state sizes (9,201,996, 16,585,548 and 33,278,796 bytes at 601, 4,097 and 12,001 positions) are those
+of the file's shapes. The weights are random, so `k_cache` is not free of luck: a pick can sit within the numeric noise of a
+tie between a cold prompt call and a cached run's chunks, and the script's seed is one that passed on an M1 Pro (seed 1 did not);
+a new seed or a new kind of Mac is a new `--row qwen38` run. The row has no kernel mutants (`--mutants-all` is refused on it). The
+`qwen38d` row's MTP clauses (`v_mtp`, `v_mtp_serve`, the MTP half of `v_restore_serve`) run in the same recipe when the
+sidecar folder of `mlx-community/Qwen3.8-27B-MTP-4bit` is at `$BLOOMERY_MTP_SIDECAR` (set to a missing folder: an error)
+or, with that unset, at `$BLOOMERY_FIXTURE_ROOT/qwen38d-mtp`. With neither, the recipe prints a `SKIP the MTP clauses of
+row qwen38d` line naming both places and the row's own clauses print their SKIP lines: a skip by name, never a pass.
 
 ## What it does and does not do yet
 

@@ -426,7 +426,7 @@ impl SeqBytes for Session {
         // the position is not what a step reads until the commit keeps rows.
         self.not_pending("a save").map_err(engine)?;
         if self.pos == 0 {
-            return Err(engine("a save at position 0: there is no state to keep"));
+            return Err(seqform::nothing_to_save(FAMILY));
         }
         // A token that runs ahead is waited out: it writes the row, the lane and the ring slot
         // of the position the session stands at, none of which a state below it reads.

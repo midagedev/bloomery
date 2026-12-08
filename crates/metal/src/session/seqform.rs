@@ -48,6 +48,19 @@ pub fn engine(family: &str, e: impl Display) -> StateFault {
     StateFault::Engine(format!("{family} session: {e}"))
 }
 
+/// The refusal of a save of a session that stands at position 0: a sequence of no positions has no
+/// state to keep. It is the request's doing (a slot saved before anything ran in it), so it is
+/// [`StateFault::Format`], answered by name with the server up; only a failure that leaves the
+/// session in no defined state is [`StateFault::Engine`] ([`engine`]), which ends the server. The
+/// server refuses an empty slot before it asks a session (`serve`'s `Slot::save`); this is the
+/// session's own answer for any other caller, one for the three forms.
+#[must_use]
+pub fn nothing_to_save(family: &str) -> StateFault {
+    StateFault::Format(format!(
+        "{family} session: a save at position 0: there is no state to keep"
+    ))
+}
+
 /// The `N` bytes of the next word of `r`.
 ///
 /// # Errors
@@ -239,6 +252,20 @@ mod tests {
             narrow("test", u32::MAX as usize + 1, "x"),
             Err(StateFault::Engine(m)) if m.starts_with("test session: x")
         ));
+    }
+
+    /// A save at position 0 is the request's refusal, never the session's own fault: a `Format`
+    /// that names the family and the position, which the server answers with itself up. Mutant:
+    /// the refusal built as [`StateFault::Engine`] (the Mac forms' old arm, which ended the server).
+    #[test]
+    fn a_save_at_position_zero_is_a_format_refusal_by_name() {
+        match nothing_to_save("test") {
+            StateFault::Format(m) => assert_eq!(
+                m,
+                "test session: a save at position 0: there is no state to keep"
+            ),
+            other => panic!("a Format refusal, not {other:?}"),
+        }
     }
 
     /// `peek` answers the positions of a whole state and a `Format` fault for every cut of it,

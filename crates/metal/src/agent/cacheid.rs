@@ -63,9 +63,10 @@ pub fn identity_of(
 /// The identity of a server over the model `model` of architecture `arch` (`split` is its
 /// header): a checkpoint folder's safetensors shards ("mlx"), or the shards of the GGUF split
 /// whose first shard `model` names, whose cache holds `ctx` rows and whose head reads `n_vocab`
-/// rows, saving `session`'s bytes. The digest covers every shard, so a cache file loads only under
-/// the same files; a GGUF's quantization is its own `general.file_type`, shown beside the digest
-/// that holds the bytes.
+/// rows, saving `session`'s bytes. The digest samples every shard ([`cachefile::model_digest`]),
+/// so a cache file loads only under files that agree at the samples and in every shard's size; a
+/// GGUF's quantization label is its own `general.file_type` as `ftype-N` (`unnamed` without one),
+/// shown beside the digest that holds the bytes.
 ///
 /// # Errors
 /// A shard cannot be read, or the split names no file.

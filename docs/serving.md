@@ -818,6 +818,11 @@ path, the card and the context its stores were sized for) is read by the engine 
 model path or card can be `loadable: true` and still be refused there, with `layer: "engine"`. `POST /cache/files/delete`
 takes `{"file": "work"}` and removes that regular `*.bcache` file of the folder and nothing else.
 
+The `quant` in a file's identity is a label, not a digest of the bytes. On a CUDA seat it is the GGUF type that holds
+the most bytes of the tensors a step reads (`/props`' `engine.model.quant`); on a Mac it is `mlx` for a checkpoint
+folder of safetensors, and for a GGUF the file's own `general.file_type` number as `ftype-N` (`unnamed` where the header
+holds none), so two files of one label are told apart by the model digest alone.
+
 *Gates.* `save`, `load` and `delete` take the gates `POST /cache/clear` takes, in its order, from one function: the key
 check (401), the key's scope (`admin`, else 403), a request from a web page (a foreign `Origin`, with no API key) is a 403
 `cross_origin_write`, and with no API key a peer that is not loopback is a 403 `permission_error`; their preflights are
@@ -854,8 +859,11 @@ no digest, and loads with the parent gone. A load whose conversations, with thos
 256 MiB together is the same 413, the bound a fork keeps. The container is version 2 (version 1 had no room for the
 fork's record): a file of version 1 is refused by name, 422 `cache_version`, naming both versions, and is not read.
 The file also holds the identity of the
-server that wrote it: family, architecture, quantization, vocabulary size, a digest of the model shards (the first
-MiB, sixteen 64 KiB samples and the shard sizes; paths and times are no part of the container's identity), the slot
+server that wrote it: family, architecture, quantization, vocabulary size, a digest of the model shards (every
+shard's size, and samples of every shard: the first shard's first MiB and sixteen 64 KiB samples, each later shard's
+first 64 KiB and four 64 KiB samples, so 1, 8 and 64 shards read at most 2 MiB, 4.19 MiB and 21.7 MiB [derived from
+those sizes]; it is a sample, not a hash of the files, so it sees a shard that differs there and not an edit between
+the samples; paths and times are no part of the container's identity), the slot
 context (`--ctx-size`), the image encoder when an entry holds images, and the state's byte format. It does not hold the
 weights, a sampler, a template or the API key. **The engine's state bytes do hold a path: the model file's first shard
 as the writing server read it, with the card's name,** so a file is not portable by its container identity alone: a

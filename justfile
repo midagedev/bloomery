@@ -138,7 +138,7 @@ lab-windows-gpu:
 lab-metal-ink2-bytes:
     cargo build --release -p bloomery-metal --bin gate_metal_device && ./tools/mac-gate.sh gate_metal_device && cargo test -p bloomery-metal --lib --features encode-trace -- --ignored --exact arch::inkling2::layout::tests::hw_inkling2_mini_mlx4_resident_bytes
 
-# The Metal session's e2e gate on an Apple Silicon Mac, run by tools/mac-gate.sh over eight rows (`--row`): the qwen35moe
+# The Metal session's e2e gate on an Apple Silicon Mac, run by tools/mac-gate.sh over ten rows (`--row`): the qwen35moe
 # MLX split, then the qwen3moe MLX split (attention layers only, no shared expert, no recurrent store; the clauses that
 # hold a delta contract print SKIP with their reason), then the qwen38d MLX split (Qwen3.8-27B's fixture: a dense FFN in
 # every layer, so the clause that walks a router's picks prints SKIP), then the lfm3 checkpoint folder (LFM3-1.7B's
@@ -154,7 +154,11 @@ lab-metal-ink2-bytes:
 # the head tied to the embedding, no `lm_head` in the folder), then the qwen2 checkpoint folder (Qwen2.5-Coder-7B-Instruct's
 # MLX 4-bit folder cut to four layers, `$BLOOMERY_FIXTURE_ROOT/qwen2-mlx`: grouped-query attention of 28 heads over 4 key
 # heads of 128 values with a bias on the q, k and v projections, the NEOX rope and no head norm, a dense SwiGLU and a head
-# of its own). A split row opens
+# of its own), then the inkling2 row (the family's own session, no split) and the qwen38 row (the Qwen4 family's session on
+# the synthetic four-layer GGUF file tools/ref/synth-qwen4.py makes under `$BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4`: its sequence byte form
+# (k_state) and its prompt cache through the server's routes (k_cache); the weights are the file's own, no reference pin is read). The qwen38d
+# row also runs its MTP clauses when a sidecar folder is there (`$BLOOMERY_MTP_SIDECAR`, else `$BLOOMERY_FIXTURE_ROOT/qwen38d-mtp`), else
+# the recipe prints a SKIP line naming both. A split row opens
 # `$BLOOMERY_FIXTURE_ROOT/<family>-mlxsplit`: the token's encoded count, the fault path of a bad token id, the
 # generation core the CLI runs (ids, stops, sink), the
 # profile step (its picks and logits equal the plain step's, its group tags covering the count's groups, its weight
@@ -179,13 +183,33 @@ lab-metal-e2e:
     cargo test -p bloomery-model-hf --lib -- --ignored hw_a_
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen3moe
-    run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen38d
+    # The qwen38d row's MTP clauses (`v_mtp`, `v_mtp_serve`, the MTP half of `v_restore_serve`) read the draft's sidecar: the folder of
+    # mlx-community/Qwen3.8-27B-MTP-4bit, named by $BLOOMERY_MTP_SIDECAR (set and not a folder: an error) or, unset, at
+    # $BLOOMERY_FIXTURE_ROOT/qwen38d-mtp. With neither the row runs without it and this step says so: a SKIP line naming both places.
+    if [ -n "${BLOOMERY_MTP_SIDECAR:-}" ]; then
+        [ -d "$BLOOMERY_MTP_SIDECAR" ] || die "BLOOMERY_MTP_SIDECAR='$BLOOMERY_MTP_SIDECAR' is not a folder"
+        mtp="$BLOOMERY_MTP_SIDECAR"
+    else
+        mtp="${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen38d-mtp"
+    fi
+    if [ -d "$mtp" ]; then
+        run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen38d --mtp "$mtp"
+    else
+        echo "lab-metal-e2e: SKIP the MTP clauses of row qwen38d: no sidecar folder at '$mtp' (BLOOMERY_MTP_SIDECAR is unset; put the folder of mlx-community/Qwen3.8-27B-MTP-4bit there or name it)" >&2
+        run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen38d
+    fi
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row lfm3
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row llama
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen3
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen3t
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen2
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row inkling2
+    # The qwen38 row (the Qwen4 family's session on a GGUF file) opens a synthetic four-layer file that tools/ref/synth-qwen4.py makes from
+    # nothing under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4/ (its SHA-256 is pinned in the script; a file already there is held to the pin).
+    # The row has no kernel mutants, so no `--mutants-all` follows it.
+    run python3 tools/ref/synth-qwen4.py --self-test
+    run python3 tools/ref/synth-qwen4.py
+    run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen38 --model "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4/qwen4exp-synth4.gguf"
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --mutants-all
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen38d --mutants-all
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row lfm3 --mutants-all

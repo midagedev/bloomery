@@ -701,33 +701,46 @@ pub struct Build {
     pub git: String,
 }
 
-/// What [`model_digest`] read: the digest and the shards' sizes.
+/// What [`model_digest`] read: the digest, the shards' sizes, and the bytes of the files it read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelDigest {
     /// `sha256:` and 64 hex digits.
     pub digest: String,
     pub shard_bytes: Vec<u64>,
+    /// The bytes read from the shards: 2 MiB for the first, 320 KiB for each later one (a shard shorter
+    /// than a sample is read whole by its head and by each sample).
+    pub bytes_read: u64,
 }
 
+/// The first shard's head: its container's header and the tensor table that follows it.
 const DIGEST_HEAD: u64 = 1 << 20;
+/// The samples of the first shard.
 const DIGEST_SAMPLES: u64 = 16;
+/// One sample's bytes, in every shard.
 const DIGEST_SAMPLE_BYTES: u64 = 64 << 10;
+/// A later shard's head, and its samples.
+const DIGEST_LATER_HEAD: u64 = 64 << 10;
+const DIGEST_LATER_SAMPLES: u64 = 4;
 
-/// The digest of a model file's shards, a few MiB read: sha256 over a domain tag, the first shard's first
-/// 1 MiB, 16 samples of 64 KiB spread evenly over the first shard (the first at its start, the last at its
-/// end), the shard count and each shard's size. A model file is hundreds of GB, so it is sampled, not hashed
-/// whole. A path and a time are not in it: a copy of the files has the same digest.
+/// The digest of a model file's shards, a few MiB read: sha256 over a domain tag, the shard count, and for
+/// each shard in order its size, its head and samples spread evenly over it (the first at its start, the
+/// last at its end). The first shard gives 1 MiB of head and 16 samples of 64 KiB (2 MiB); each later one
+/// gives 64 KiB of head and 4 samples of 64 KiB (320 KiB), so 1, 8 and 64 shards read 2 MiB, 4.19 MiB and
+/// 21.7 MiB at most, whatever their sizes ([`ModelDigest::bytes_read`]). A model file is hundreds of GB, so
+/// it is sampled, not hashed whole: a shard whose weights differ at the same sizes differs in every sample
+/// (another quantization, another fine-tune), and an edit between the samples is not seen. A path and a
+/// time are not in it: a copy of the files has the same digest.
 ///
 /// # Errors
 /// A [`CacheError::Io`] for no shard, or a shard that cannot be read.
 pub fn model_digest<P: AsRef<Path>>(shards: &[P]) -> Result<ModelDigest, CacheError> {
-    let Some(first) = shards.first() else {
+    if shards.is_empty() {
         return Err(CacheError::Io {
             op: "model digest",
             path: PathBuf::new(),
             source: io::Error::new(ErrorKind::InvalidInput, "a model has no shard"),
         });
-    };
+    }
     let sizes = shards
         .iter()
         .map(|p| {
@@ -737,37 +750,56 @@ pub fn model_digest<P: AsRef<Path>>(shards: &[P]) -> Result<ModelDigest, CacheEr
                 .map_err(io_err("stat shard", p))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let first = first.as_ref();
-    let len = sizes[0];
-    let mut file = File::open(first).map_err(io_err("open shard", first))?;
     let mut sha = Sha256::new();
-    sha.update(b"bloomery-model-digest-v1");
-    let mut take = |at: u64, want: u64| -> Result<(), CacheError> {
-        let n = usize::try_from(min(want, len.saturating_sub(at))).expect("a sample fits usize");
-        let mut buf = vec![0u8; n];
-        file.seek(SeekFrom::Start(at))
-            .and_then(|_| file.read_exact(&mut buf))
-            .map_err(io_err("read shard", first))?;
-        sha.update(&buf);
-        Ok(())
-    };
-    take(0, DIGEST_HEAD)?;
-    for i in 0..DIGEST_SAMPLES {
-        let span = len.saturating_sub(DIGEST_SAMPLE_BYTES);
-        take(
-            span / (DIGEST_SAMPLES - 1) * i
-                + span % (DIGEST_SAMPLES - 1) * i / (DIGEST_SAMPLES - 1),
-            DIGEST_SAMPLE_BYTES,
-        )?;
-    }
+    sha.update(b"bloomery-model-digest-v2");
     sha.update(len64(sizes.len()).to_le_bytes());
-    for s in &sizes {
-        sha.update(s.to_le_bytes());
+    let mut bytes_read = 0;
+    for (i, (shard, &len)) in shards.iter().zip(&sizes).enumerate() {
+        sha.update(len.to_le_bytes());
+        let (head, samples) = if i == 0 {
+            (DIGEST_HEAD, DIGEST_SAMPLES)
+        } else {
+            (DIGEST_LATER_HEAD, DIGEST_LATER_SAMPLES)
+        };
+        bytes_read += sample_shard(&mut sha, shard.as_ref(), len, head, samples)?;
     }
     Ok(ModelDigest {
         digest: format!("sha256:{}", hex(&sha.finalize())),
         shard_bytes: sizes,
+        bytes_read,
     })
+}
+
+/// `head` bytes at the start of the shard `path` of `len` bytes and `samples` of [`DIGEST_SAMPLE_BYTES`]
+/// spread evenly over it, fed to `sha`; the bytes read.
+fn sample_shard(
+    sha: &mut Sha256,
+    path: &Path,
+    len: u64,
+    head: u64,
+    samples: u64,
+) -> Result<u64, CacheError> {
+    let mut file = File::open(path).map_err(io_err("open shard", path))?;
+    let mut read = 0;
+    let mut take = |at: u64, want: u64| -> Result<(), CacheError> {
+        let n = min(want, len.saturating_sub(at));
+        let mut buf = vec![0u8; usize::try_from(n).expect("a sample fits usize")];
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.read_exact(&mut buf))
+            .map_err(io_err("read shard", path))?;
+        sha.update(&buf);
+        read += n;
+        Ok(())
+    };
+    take(0, head)?;
+    let span = len.saturating_sub(DIGEST_SAMPLE_BYTES);
+    for i in 0..samples {
+        take(
+            span / (samples - 1) * i + span % (samples - 1) * i / (samples - 1),
+            DIGEST_SAMPLE_BYTES,
+        )?;
+    }
+    Ok(read)
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";

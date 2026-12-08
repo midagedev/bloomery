@@ -15,7 +15,10 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Why a save or a restore failed. The server answers [`StateFault::Format`] as the request's
-/// and [`StateFault::Engine`] as its own fatal error.
+/// and [`StateFault::Engine`] as its own fatal error. Only a failure that leaves the target in no
+/// defined state is `Engine` (a poisoned session, a device call that failed, a restore whose reset
+/// failed too); whatever a request can cause is `Format` (a save at position 0, a sequence with no
+/// byte form, bytes that are no state of this target) or the stream's `Io`, and leaves the server up.
 #[derive(Debug)]
 pub enum StateFault {
     /// The bytes are no state of this target: another tag, version, geometry or length. Nothing
@@ -23,7 +26,8 @@ pub enum StateFault {
     Format(String),
     /// The stream failed or ended short.
     Io(io::Error),
-    /// The target failed while copying (a device call, a poisoned session).
+    /// The target failed while copying (a device call, a poisoned session) and may be in no
+    /// defined state: fatal to the server.
     Engine(String),
 }
 
@@ -58,7 +62,8 @@ pub trait SeqBytes {
     /// unchanged; returns the bytes written, which equal [`SeqBytes::bytes_now`].
     ///
     /// # Errors
-    /// The stream's, or the target's own.
+    /// [`StateFault::Format`] for a sequence this form cannot carry (none at position 0, or one
+    /// that holds an image), else the stream's or the target's own.
     fn save(&self, out: &mut dyn Write) -> Result<u64, StateFault>;
 
     /// Replaces the target's sequence with the state `input` carries, which runs to its end; the

@@ -5425,6 +5425,19 @@ fn slot_job(
                 })),
                 None,
             ),
+            // The slot's sequence cannot be written (it holds nothing, or the engine has no byte form
+            // for it: an image): the request's, a 409 in the engine's words, the server up. A failure
+            // of the file is the server's 500, and only the engine's own failure is fatal.
+            Err(StateError::Format(why)) => (
+                Err(ApiError {
+                    retry_after: false,
+                    param: None,
+                    code: 409,
+                    kind: "invalid_request_error",
+                    message: format!("Unable to save slot: {why}"),
+                }),
+                None,
+            ),
             Err(e) => state_error(e, "Unable to save slot", 500, "server_error"),
         },
         SlotAction::Restore(f) => match slot.restore(&dir.join(&f)) {
@@ -5444,7 +5457,10 @@ fn slot_job(
 }
 
 /// A refused engine is a 501, a failed one fatal (500), anything else `code`
-/// with `what` before the reason.
+/// with `what` before the reason. Only [`StateError::Engine`] ends the server: it is the
+/// engine's own failure, which leaves its session in no defined state. What a request can
+/// cause (a sequence with no byte form, a file the engine refuses or that ends short, a
+/// slot that holds nothing) is [`StateError::Format`] or [`StateError::Io`] and leaves it up.
 fn state_error(
     e: StateError,
     what: &str,

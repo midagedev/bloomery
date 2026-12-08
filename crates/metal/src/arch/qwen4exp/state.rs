@@ -443,7 +443,7 @@ impl SeqBytes for Session {
             )));
         }
         if self.pos == 0 {
-            return Err(engine("a save at position 0: there is no state to keep"));
+            return Err(seqform::nothing_to_save("qwen4exp"));
         }
         let images = self.held_images();
         if images > 0 {

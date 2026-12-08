@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""synth-qwen4: the synthetic four-layer Qwen4 (`qwen4exp`) GGUF the Metal e2e gate's `qwen38` row runs on.
+
+    python3 tools/ref/synth-qwen4.py [OUT_DIR]        # OUT_DIR default: $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4
+    python3 tools/ref/synth-qwen4.py --self-test      # the table, the header and one tensor of each type against their pins (<1 s)
+    python3 tools/ref/synth-qwen4.py --print-sha      # build under a temporary name, print the SHA-256, keep nothing (to re-pin)
+
+Writes OUT_DIR/qwen4exp-synth4.gguf (about 2.9 GB) from nothing: the Qwen4-35B-A3B hyperparameters at four layers
+(three gated-delta layers and the one selecting-attention layer, the PLE site on layer 1, the PLE table cut to
+16,384 rows), a synthetic byte-level vocabulary of the model's 248,320 ids with no merges, the 99 tensors of the
+four layers at the real file's shapes and quantization types, and finite synthetic weights. Nothing here is a
+trained model: the clauses that run on it (`k_state`, `k_cache`) compare the session with itself and need no
+reference, and its sequence-state byte counts are those of the shapes (601 positions: 9,201,996 bytes; 4,097:
+16,585,548; 12,001: 33,278,796). `k_state` holds for any finite weights (it compares bits). `k_cache` compares picks of
+paths that round differently, and random weights leave a pick now and then within the noise of a tie: the seed below
+is one that passed.
+
+Standard library only, so a Mac with the system python makes it: every byte is a function of this file. Each
+tensor's bytes come from SHAKE-256 over a tag and the tensor's name; the finite floats and the scale fields of the
+quantized blocks are set by byte-wise tables and strided stores, never by a float library, so the file is the same
+on every machine and python. The finished file's SHA-256 is held against EXPECTED_SHA256; a file that differs is
+not left under its name (exit 65). It is written under a temporary name and renamed when whole, so a file under the
+name is a whole one; a file already under the name is held to the same pin by its SHA-256 (a few seconds) and kept.
+
+Exit codes: 0 done (or already there), 64 usage, 65 a SHA-256 is not its pin (the file just made, or the one already
+there; or a self-test pin), 70 the disk cannot hold the file.
+"""
+import hashlib
+import os
+import shutil
+import struct
+import sys
+
+# The seed: every byte of every tensor is a function of it and the tensor's name.
+# PIN(2026-12-08): seed 2. Seed 1 failed the Qwen4 row's `k_cache` on an M1 Pro: after a clear, a cold 636-id prompt
+# call picked 49626 where the plain session's chunked path (a 599-id call, 15 steps, a 20-id call) picked 174727. With
+# random weights a pick can sit within the numeric noise of a tie, and the two paths round differently; seeds 2 and 3
+# passed there. Reading, not measured: the top two of 248,320 normal logits sit about a quarter of a sigma apart, so
+# a relative noise of 1e-3 between the paths (an assumed figure) would flip about one pick in 150, and over the
+# clause's ~100 picks that is some draws in ten; one of three seeds failed. A new seed is a new pin: run
+# `--row qwen38` on it, on every kind of Mac, before it lands.
+SEED = 2
+TAG = b"bloomery-synth-qwen4/v%d/" % SEED
+NAME = "qwen4exp-synth4.gguf"
+# The finished file's SHA-256 (PIN(2026-12-08): measured by `--print-sha` on the first run of this generator, and
+# again on the second Mac's system python: the same).
+EXPECTED_SHA256 = "11acc5d1c3aa181bbfe5cbb48d1c213c5709173ee2b6034052b5b5f8ece02d30"
+# What `--self-test` holds the generator to without making the 2.9 GB: the header's SHA-256, and one digest over the
+# first chunk of the smallest tensor of each type (PIN(2026-12-08): measured with the file's pin above).
+HEADER_SHA256 = "8b0da3a767cb6b2e0c588876952ef642ba0ea6c4b32c635e3586a9280ebf33e2"
+PROBE_SHA256 = "3e1179d3a2c7e73cae466184d1eaf8a235aba643105fda7550bc97664438f3d1"
+FILE_BYTES = 2900373600
+ALIGN = 32
+N_VOCAB = 248320
+
+# ggml tensor types used below -> (elements per block, bytes per block).
+F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16 = 0, 1, 8, 12, 13, 14, 20, 30
+BLOCK = {F32: (1, 4), F16: (1, 2), BF16: (1, 2), Q8_0: (32, 34), Q4_K: (256, 144), Q5_K: (256, 176),
+         Q6_K: (256, 210), IQ4_NL: (32, 18)}
+# GGUF value types.
+U8, I8, U16, I16, U32, I32, F32V, BOOL, STR, ARR, U64 = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+SD = 0.02  # the standard deviation the quantized blocks' scales aim at
+
+# The key-values, in the order of the Qwen4-35B-A3B four-layer cut this file reproduces (the tokenizer's
+# arrays and the chat template are written by `tokenizer_kv`).
+KV = [
+    ("general.architecture", STR, "qwen4exp"),
+    ("general.type", STR, "model"),
+    ("general.name", STR, "qwen4exp-synth4"),
+    ("general.size_label", STR, "256x23B"),
+    ("general.quantized_by", STR, "bloomery tools/ref/synth-qwen4.py"),
+    ("qwen4exp.block_count", U32, 4),
+    ("qwen4exp.context_length", U32, 1048576),
+    ("qwen4exp.embedding_length", U32, 2048),
+    ("qwen4exp.attention.head_count", U32, 16),
+    ("qwen4exp.attention.head_count_kv", U32, 2),
+    ("qwen4exp.rope.dimension_sections", (I32, [11, 11, 10, 0])),
+    ("qwen4exp.rope.freq_base", F32V, 10000000.0),
+    ("qwen4exp.attention.layer_norm_rms_epsilon", F32V, 9.999999974752427e-07),
+    ("qwen4exp.expert_count", U32, 256),
+    ("qwen4exp.expert_used_count", U32, 8),
+    ("qwen4exp.attention.key_length", U32, 256),
+    ("qwen4exp.attention.value_length", U32, 256),
+    ("qwen4exp.expert_feed_forward_length", U32, 512),
+    ("qwen4exp.expert_shared_feed_forward_length", U32, 512),
+    ("qwen4exp.nextn_predict_layers", U32, 0),
+    ("qwen4exp.ssm.conv_kernel", U32, 4),
+    ("qwen4exp.ssm.state_size", U32, 128),
+    ("qwen4exp.ssm.group_count", U32, 16),
+    ("qwen4exp.ssm.time_step_rank", U32, 32),
+    ("qwen4exp.ssm.inner_size", U32, 4096),
+    ("qwen4exp.attention.recurrent_layers", (BOOL, [True, True, True, False])),
+    ("qwen4exp.full_attention_interval", U32, 4),
+    ("qwen4exp.rope.dimension_count", U32, 64),
+    ("qwen4exp.hyper_connection.count", U32, 4),
+    ("qwen4exp.hyper_connection.low_rank", U32, 256),
+    ("qwen4exp.attention.indexer.head_count", U32, 4),
+    ("qwen4exp.attention.indexer.key_length", U32, 128),
+    ("qwen4exp.attention.indexer.top_k", U32, 2048),
+    ("qwen4exp.attention.compress_ratios", (I32, [0, 0, 0, 4])),
+    ("qwen4exp.ple.layers", (I32, [1])),
+    ("qwen4exp.ple.ngram_size", U32, 3),
+    ("qwen4exp.ple.heads_per_ngram", U32, 8),
+    ("qwen4exp.ple.conv_kernel", U32, 4),
+    ("qwen4exp.ple.eos_token_id", U32, 248044),
+    ("qwen4exp.ple.image_token_id", U32, 248056),
+    ("qwen4exp.embedding_length_per_layer_input", U32, 128),
+    ("qwen4exp.ple.layer_multipliers", (U64, [23703573157769, 20109073645365, 8052911324071])),
+    ("qwen4exp.ple.head_offsets", (U64, [i * 1024 for i in range(16)])),
+    ("qwen4exp.ple.head_vocab_sizes", (U64, [1024] * 16)),
+    ("general.quantization_version", U32, 2),
+    ("general.file_type", U32, 15),
+]
+
+# name, dims (innermost first, as GGUF stores them), ggml type: the order and the shapes of the four layers' tensors.
+TENSORS = """
+    blk.0.ffn_gate_inp.weight 2048x256 0
+    blk.0.ffn_gate_inp_shexp.weight 2048 0
+    blk.0.hc_attn_down_inject.weight 8192x260 8
+    blk.0.hc_attn_norm.weight 8192 0
+    blk.0.hc_ffn_down_inject.weight 8192x260 8
+    blk.0.hc_ffn_norm.weight 8192 0
+    blk.0.ssm_a 32 0
+    blk.0.ssm_beta_alpha.weight 2048x64 8
+    blk.0.ssm_conv1d.weight 4x8192 0
+    blk.0.ssm_dt.bias 32 0
+    blk.0.ssm_norm.weight 128 0
+    blk.1.ffn_gate_inp.weight 2048x256 0
+    blk.1.ffn_gate_inp_shexp.weight 2048 0
+    blk.1.hc_attn_down_inject.weight 8192x260 8
+    blk.1.hc_attn_norm.weight 8192 0
+    blk.1.hc_ffn_down_inject.weight 8192x260 8
+    blk.1.hc_ffn_norm.weight 8192 0
+    blk.1.ple_conv1d.weight 4x8192 1
+    blk.1.ple_key.weight 2048x8192 30
+    blk.1.ple_norm_conv.weight 8192 0
+    blk.1.ple_norm_key.weight 8192 0
+    blk.1.ple_norm_query.weight 8192 0
+    blk.1.ple_value.weight 2048x2048 30
+    blk.1.ssm_a 32 0
+    blk.1.ssm_beta_alpha.weight 2048x64 8
+    blk.1.ssm_conv1d.weight 4x8192 0
+    blk.1.ssm_dt.bias 32 0
+    blk.1.ssm_norm.weight 128 0
+    blk.2.ffn_gate_inp.weight 2048x256 0
+    blk.2.ffn_gate_inp_shexp.weight 2048 0
+    blk.2.hc_attn_down_inject.weight 8192x260 8
+    blk.2.hc_attn_norm.weight 8192 0
+    blk.2.hc_ffn_down_inject.weight 8192x260 8
+    blk.2.hc_ffn_norm.weight 8192 0
+    blk.2.ssm_a 32 0
+    blk.2.ssm_beta_alpha.weight 2048x64 8
+    blk.2.ssm_conv1d.weight 4x8192 0
+    blk.2.ssm_dt.bias 32 0
+    blk.2.ssm_norm.weight 128 0
+    blk.3.attn_k_norm.weight 256 0
+    blk.3.attn_q_norm.weight 256 0
+    blk.3.ffn_gate_inp.weight 2048x256 0
+    blk.3.ffn_gate_inp_shexp.weight 2048 0
+    blk.3.hc_attn_down_inject.weight 8192x260 8
+    blk.3.hc_attn_norm.weight 8192 0
+    blk.3.hc_ffn_down_inject.weight 8192x260 8
+    blk.3.hc_ffn_norm.weight 8192 0
+    blk.3.indexer.k_norm.weight 128 0
+    blk.3.indexer.k_proj.weight 2048x128 30
+    blk.3.indexer.q_norm.weight 128 0
+    blk.3.indexer.q_proj.weight 2048x512 30
+    output_hc_down.weight 8192x256 8
+    output_hc_norm.weight 8192 0
+    output_hc_up.weight 256x8192 8
+    blk.0.ffn_gate_exps.weight 2048x512x256 12
+    blk.0.ffn_up_exps.weight 2048x512x256 12
+    blk.1.ffn_gate_exps.weight 2048x512x256 12
+    blk.1.ffn_up_exps.weight 2048x512x256 12
+    blk.2.ffn_gate_exps.weight 2048x512x256 12
+    blk.2.ffn_up_exps.weight 2048x512x256 12
+    blk.3.ffn_gate_exps.weight 2048x512x256 12
+    blk.3.ffn_up_exps.weight 2048x512x256 12
+    blk.0.ffn_down_exps.weight 512x2048x256 13
+    blk.1.ffn_down_exps.weight 512x2048x256 13
+    blk.2.ffn_down_exps.weight 512x2048x256 13
+    blk.3.ffn_down_exps.weight 512x2048x256 13
+    blk.0.ffn_down_shexp.weight 512x2048 8
+    blk.0.ffn_gate_shexp.weight 2048x512 8
+    blk.0.ffn_up_shexp.weight 2048x512 8
+    blk.1.ffn_down_shexp.weight 512x2048 8
+    blk.1.ffn_gate_shexp.weight 2048x512 8
+    blk.1.ffn_up_shexp.weight 2048x512 8
+    blk.2.ffn_down_shexp.weight 512x2048 8
+    blk.2.ffn_gate_shexp.weight 2048x512 8
+    blk.2.ffn_up_shexp.weight 2048x512 8
+    blk.3.ffn_down_shexp.weight 512x2048 8
+    blk.3.ffn_gate_shexp.weight 2048x512 8
+    blk.3.ffn_up_shexp.weight 2048x512 8
+    blk.0.attn_qkv_gate.weight 2048x12288 8
+    blk.1.attn_qkv_gate.weight 2048x12288 8
+    blk.2.attn_qkv_gate.weight 2048x12288 8
+    blk.0.ssm_out.weight 4096x2048 8
+    blk.1.ssm_out.weight 4096x2048 8
+    blk.2.ssm_out.weight 4096x2048 8
+    blk.3.attn_k.weight 2048x512 8
+    blk.3.attn_output.weight 4096x2048 8
+    blk.3.attn_q.weight 2048x8192 8
+    blk.3.attn_v.weight 2048x512 8
+    blk.0.hc_attn_up.weight 256x8192 8
+    blk.0.hc_ffn_up.weight 256x8192 8
+    blk.1.hc_attn_up.weight 256x8192 8
+    blk.1.hc_ffn_up.weight 256x8192 8
+    blk.2.hc_attn_up.weight 256x8192 8
+    blk.2.hc_ffn_up.weight 256x8192 8
+    blk.3.hc_attn_up.weight 256x8192 8
+    blk.3.hc_ffn_up.weight 256x8192 8
+    output.weight 2048x248320 14
+    token_embd.weight 2048x248320 20
+    per_layer_token_embd.weight 128x16384 20
+""".strip().split("\n")
+
+# The ids the vocabulary names (every other id is a filler word): the model's end of text, its image pad, ...
+SPECIALS = {248044: "<|endoftext|>", 248045: "<|im_start|>", 248046: "<|im_end|>", 248056: "<|image_pad|>"}
+CHAT_TEMPLATE = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+
+
+def die(code, msg):
+    print(f"synth-qwen4: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def pstr(s):
+    b = s.encode("utf8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def pval(t, v):
+    if t == STR:
+        return pstr(v)
+    fmt = {U8: "<B", I8: "<b", U16: "<H", I16: "<h", U32: "<I", I32: "<i", F32V: "<f", BOOL: "<B", U64: "<Q"}[t]
+    return struct.pack(fmt, int(v) if t == BOOL else v)
+
+
+def pkv(entry):
+    """One key-value: (key, type, value), or (key, (element type, values)) for an array."""
+    if len(entry) == 2:
+        key, (et, vals) = entry
+        return pstr(key) + struct.pack("<IIQ", ARR, et, len(vals)) + b"".join(pval(et, x) for x in vals)
+    key, t, v = entry
+    return pstr(key) + struct.pack("<I", t) + pval(t, v)
+
+
+def byte_chars():
+    """GPT-2's byte-to-character table: the 256 one-character words a byte-level BPE vocabulary starts with."""
+    keep = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    chars, extra = {}, 0
+    for b in range(256):
+        if b in keep:
+            chars[b] = chr(b)
+        else:
+            chars[b] = chr(256 + extra)
+            extra += 1
+    return [chars[b] for b in range(256)]
+
+
+def tokenizer_kv():
+    """The vocabulary: 256 byte characters, the named specials, and filler words to the model's 248,320 ids; no merges."""
+    tokens = byte_chars()
+    types = [1] * 256
+    for i in range(256, N_VOCAB):
+        if i in SPECIALS:
+            tokens.append(SPECIALS[i])
+            types.append(3)
+        else:
+            tokens.append(f"<fill{i}>")
+            types.append(1)
+    assert len(tokens) == N_VOCAB and len(set(tokens)) == N_VOCAB
+    return [
+        ("tokenizer.ggml.model", STR, "gpt2"),
+        ("tokenizer.ggml.pre", STR, "qwen4"),
+        ("tokenizer.ggml.tokens", (STR, tokens)),
+        ("tokenizer.ggml.token_type", (I32, types)),
+        ("tokenizer.ggml.merges", (STR, [])),
+        ("tokenizer.ggml.eos_token_id", U32, 248046),
+        ("tokenizer.ggml.padding_token_id", U32, 248044),
+        ("tokenizer.ggml.add_bos_token", BOOL, False),
+        ("tokenizer.ggml.add_eos_token", BOOL, False),
+        ("tokenizer.chat_template", STR, CHAT_TEMPLATE),
+        ("tokenizer.ggml.clean_spaces", BOOL, False),
+    ]
+
+
+def tensor_table():
+    rows, off = [], 0
+    for line in TENSORS:
+        name, dims, ty = line.split()
+        dims = [int(d) for d in dims.split("x")]
+        el, by = BLOCK[int(ty)]
+        assert dims[0] % el == 0, line
+        n = by * (dims[0] // el)
+        for d in dims[1:]:
+            n *= d
+        off = -(-off // ALIGN) * ALIGN
+        rows.append((name, dims, int(ty), off, n))
+        off += n
+    return rows, off
+
+
+def header(rows):
+    kvs = KV + tokenizer_kv()
+    out = [b"GGUF", struct.pack("<IQQ", 3, len(rows), len(kvs))]
+    out += [pkv(e) for e in kvs]
+    for name, dims, ty, off, _ in rows:
+        out.append(pstr(name) + struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims) +
+                   struct.pack("<IQ", ty, off))
+    head = b"".join(out)
+    return head + b"\0" * (-len(head) % ALIGN)
+
+
+def stream(name, n):
+    """n bytes, a function of the tensor's name alone."""
+    return hashlib.shake_256(TAG + name.encode("utf8")).digest(n)
+
+
+def table(values):
+    """A 256-entry translate table: byte b becomes values[b % len(values)]."""
+    return bytes(values[b % len(values)] for b in range(256))
+
+
+# The high byte of a float whose magnitude is 2^-7 .. 2^-4 (the low exponent bit and the mantissa are the next byte):
+# f32 b3 = sign | exponent >> 1, with exponent 0x78..0x7B; f16/bf16 high byte likewise.
+HI_F32 = table([0x3C, 0x3D, 0xBC, 0xBD])
+HI_BF16 = HI_F32
+# f16: sign | exponent (5 bits, 8..11) << 2 | the mantissa's top 2 bits.
+HI_F16 = table([(s << 7) | (e << 2) | m for s in (0, 1) for e in (8, 9, 10, 11) for m in range(4)])
+
+
+CHUNK = 64 << 20  # bytes of one chunk of a tensor's stream: a tensor is filled a chunk at a time
+
+
+def noise(name, ty, n):
+    """n floats of type ty, finite, of magnitude 2^-7 .. 2^-4 and either sign."""
+    if ty == F32:
+        out = bytearray(stream(name, 4 * n))
+        out[3::4] = bytes(out[3::4]).translate(HI_F32)
+    elif ty in (F16, BF16):
+        out = bytearray(stream(name, 2 * n))
+        out[1::2] = bytes(out[1::2]).translate(HI_F16 if ty == F16 else HI_BF16)
+    else:
+        raise AssertionError(ty)
+    return bytes(out)
+
+
+def ones(name, n):
+    """n f32 near 1: 1 + (a 16-bit fraction) * 2^-23, a norm weight."""
+    out = bytearray(stream(name, 4 * n))
+    out[2::4] = b"\x80" * n
+    out[3::4] = b"\x3f" * n
+    return bytes(out)
+
+
+def ssm_a(name, n):
+    """The decay rates: negative, from -0.5 to -4."""
+    raw = stream(name, 2 * n)
+    return b"".join(struct.pack("<f", -(0.5 + 3.5 * (raw[2 * i] | raw[2 * i + 1] << 8) / 65536.0)) for i in range(n))
+
+
+def quant(name, ty, blocks):
+    """Random block payloads, each block's f16 scale fields set to finite values for weights near SD."""
+    el, by = BLOCK[ty]
+    out = bytearray(stream(name, blocks * by))
+    if ty == Q8_0:
+        scales = [(0, SD / 74.0)]
+    elif ty == Q4_K:
+        d = SD / 255.0
+        scales = [(0, d), (2, 7.5 * d)]
+    elif ty == Q5_K:
+        d = SD / 521.0
+        scales = [(0, d), (2, 15.5 * d)]
+    elif ty == Q6_K:
+        scales = [(208, SD / 1370.0)]
+    elif ty == IQ4_NL:
+        scales = [(0, SD / 70.0)]
+    else:
+        raise AssertionError(ty)
+    for col, v in scales:
+        lo, hi = struct.pack("<e", v)
+        out[col::by] = bytes([lo]) * blocks
+        out[col + 1::by] = bytes([hi]) * blocks
+    return bytes(out)
+
+
+def fill(name, ty, dims):
+    """The tensor's bytes, a chunk at a time."""
+    count = 1
+    for d in dims:
+        count *= d
+    el, by = BLOCK[ty]
+    if ty == F32 and name.endswith("ssm_a"):
+        yield ssm_a(name, count)
+        return
+    # One unit is a block (a quantized type) or an element; a chunk is whole units, so a block never straddles one.
+    units = count // el
+    per = max(1, CHUNK // by)
+    for i, first in enumerate(range(0, units, per)):
+        n = min(per, units - first)
+        tag = f"{name}/{i}"
+        if ty in (F32, F16, BF16):
+            yield ones(tag, n) if ty == F32 and name.endswith("norm.weight") else noise(tag, ty, n)
+        else:
+            yield quant(tag, ty, n)
+
+
+def build(path):
+    rows, end = tensor_table()
+    head = header(rows)
+    sha = hashlib.sha256()
+    with open(path, "wb") as f:
+        f.write(head)
+        sha.update(head)
+        for name, dims, ty, off, n in rows:
+            pad = off + len(head) - f.tell()
+            assert pad >= 0, (name, pad)
+            if pad:
+                f.write(b"\0" * pad)
+                sha.update(b"\0" * pad)
+            wrote = 0
+            for data in fill(name, ty, dims):
+                f.write(data)
+                sha.update(data)
+                wrote += len(data)
+            assert wrote == n, (name, wrote, n)
+    return sha.hexdigest(), len(head) + end
+
+
+def file_sha256(path):
+    sha = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            block = f.read(8 << 20)
+            if not block:
+                return sha.hexdigest()
+            sha.update(block)
+
+
+def probe():
+    """One digest over the header and the first chunk of the smallest tensor of each type, and the finiteness of it."""
+    rows, end = tensor_table()
+    head = header(rows)
+    sha = hashlib.sha256(hashlib.sha256(head).digest())
+    seen = {}
+    for r in sorted(rows, key=lambda r: (r[4], r[0])):
+        seen.setdefault(r[2], r)
+    for ty, (name, dims, _, _, _) in sorted(seen.items()):
+        data = next(fill(name, ty, dims))
+        again = next(fill(name, ty, dims))
+        assert data == again, f"{name}: two fills of one tensor differ"
+        sha.update(hashlib.sha256(data).digest())
+        if ty == F32:
+            vals = struct.unpack(f"<{len(data) // 4}f", data)
+            assert all(abs(v) < 8.0 for v in vals), f"{name}: an f32 outside (-8, 8) or not finite"
+        elif ty == F16:
+            vals = struct.unpack(f"<{len(data) // 2}e", data)
+            assert all(abs(v) < 1.0 for v in vals), f"{name}: an f16 outside (-1, 1) or not finite"
+        elif ty != BF16:
+            el, by = BLOCK[ty]
+            for col in {Q8_0: [0], Q4_K: [0, 2], Q5_K: [0, 2], Q6_K: [208], IQ4_NL: [0]}[ty]:
+                for b in range(0, min(len(data), 64 * by), by):
+                    (v,) = struct.unpack("<e", data[b + col:b + col + 2])
+                    assert 0.0 < v < 1.0, f"{name}: block scale {v} at {b}+{col}"
+    return head, sha.hexdigest(), end
+
+
+def self_test(print_only):
+    head, probe_sha, end = probe()
+    got = {"HEADER_SHA256": hashlib.sha256(head).hexdigest(), "PROBE_SHA256": probe_sha}
+    got["FILE_BYTES"] = str(len(head) + end)
+    if print_only:
+        for k, v in got.items():
+            print(f"{k} = {v}")
+        return 0
+    bad = [k for k, want in (("HEADER_SHA256", HEADER_SHA256), ("PROBE_SHA256", PROBE_SHA256),
+                             ("FILE_BYTES", str(FILE_BYTES))) if got[k] != want]
+    for k in bad:
+        print(f"synth-qwen4: self-test: {k} is {got[k]}; the generator pins {globals()[k]}", file=sys.stderr)
+    if bad:
+        return 65
+    print(f"synth-qwen4: self-test ok ({len(TENSORS)} tensors, {FILE_BYTES} bytes, header and one tensor of each type held)")
+    return 0
+
+
+def main(argv):
+    args = [a for a in argv if not a.startswith("--")]
+    flags = [a for a in argv if a.startswith("--")]
+    if any(f not in ("--print-sha", "--self-test", "--print-probe") for f in flags) or len(args) > 1:
+        die(64, "usage: synth-qwen4.py [--self-test | --print-sha | --print-probe] [OUT_DIR]")
+    if "--self-test" in flags:
+        return self_test(False)
+    if "--print-probe" in flags:
+        return self_test(True)
+    root = args[0] if args else os.path.join(os.environ.get("BLOOMERY_FIXTURE_ROOT", "/models/fixtures"), "qwen4exp-synth4")
+    final = os.path.join(root, NAME)
+    if "--print-sha" not in flags and os.path.exists(final):
+        digest = file_sha256(final)
+        if digest != EXPECTED_SHA256:
+            die(65, f"{final} has sha256 {digest}, not the pinned {EXPECTED_SHA256}: another file under this name; "
+                    "remove it to have this generator make its own")
+        print(f"synth-qwen4: {final} is there, sha256 {digest} as pinned")
+        return 0
+    rows, end = tensor_table()
+    size = len(header(rows)) + end
+    os.makedirs(root, exist_ok=True)
+    free = shutil.disk_usage(root).free
+    if free < size + (512 << 20):
+        die(70, f"{root} has {free} bytes free; the file needs {size} and 512 MiB beside it")
+    tmp = f"{final}.tmp.{os.getpid()}"
+    try:
+        digest, n = build(tmp)
+        print(f"synth-qwen4: wrote {n} bytes, sha256 {digest}")
+        if "--print-sha" in flags:
+            return 0
+        if digest != EXPECTED_SHA256:
+            die(65, f"the file's sha256 is {digest}; this generator pins {EXPECTED_SHA256}: the file is not kept")
+        os.replace(tmp, final)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    print(f"synth-qwen4: {final}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

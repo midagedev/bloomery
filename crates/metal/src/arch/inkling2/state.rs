@@ -273,7 +273,7 @@ impl SeqBytes for Session {
             )));
         }
         if self.pos == 0 {
-            return Err(engine("a save at position 0: there is no state to keep"));
+            return Err(seqform::nothing_to_save(FAMILY));
         }
         self.stream.sync().map_err(engine)?;
         // SAFETY: the stream is idle (synced above), and the arena's device work and host writes

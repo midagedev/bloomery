@@ -63,7 +63,7 @@ use crate::cachefile::{
     Listing, Messages, Parent, SaveOptions,
 };
 use crate::engine::{EngineError, StateError};
-use crate::genloop::{FileLoad, LoadRefused, SaveRefused, Slot, ms_since};
+use crate::genloop::{FileLoad, LoadRefused, SaveRefused, Slot, ms_since, nothing_to_save};
 use crate::http::Request;
 use crate::media::Held;
 use crate::promptcache::{Incoming, NamedMeta, Saveable};
@@ -509,12 +509,7 @@ fn save_refusal(r: SaveRefused) -> (Refusal, Option<EngineError>) {
             None,
         ),
         SaveRefused::Empty(i) => (
-            Refusal::new(
-                409,
-                "cache_empty",
-                format!("slot {i} holds nothing: there is no prompt to save"),
-            )
-            .with("param", json!("slot")),
+            Refusal::new(409, "cache_empty", nothing_to_save(i)).with("param", json!("slot")),
             None,
         ),
         SaveRefused::Parked(i) => (
@@ -533,6 +528,16 @@ fn save_refusal(r: SaveRefused) -> (Refusal, Option<EngineError>) {
                 501,
                 "cache_unsupported",
                 format!("this engine does not support {what}"),
+            ),
+            None,
+        ),
+        // The target's own refusal of this sequence (it holds an image, which no byte form carries) is the
+        // request's, as `/slots` answers it; a failure of the file or the pool is the server's, kept up.
+        SaveRefused::State(StateError::Format(why)) => (
+            Refusal::new(
+                409,
+                "cache_unsavable",
+                format!("this slot's sequence cannot be saved: {why}"),
             ),
             None,
         ),

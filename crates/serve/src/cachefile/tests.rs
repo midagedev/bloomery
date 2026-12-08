@@ -2382,8 +2382,9 @@ fn shard(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     p
 }
 
-/// The digest holds the first shard's head and sixteen samples, and the shard count and sizes: a byte
-/// outside them is not in it (the file is hundreds of GB), a copy of the files in another place is the same.
+/// The digest holds the first shard's head and sixteen samples, every later shard's head and four
+/// samples, and the shard count and sizes: a byte outside them is not in it (the file is hundreds of GB),
+/// a copy of the files in another place is the same.
 #[test]
 fn the_model_digest_samples_the_files_and_holds_their_sizes() {
     let s = Scratch::new("digest");
@@ -2435,11 +2436,13 @@ fn the_model_digest_samples_the_files_and_holds_their_sizes() {
         base,
         "a byte between the samples is not in the digest"
     );
-    // The second shard's size is in it, its bytes are not.
+    // The second shard's size is in it, and so are its bytes (PIN(2026-12-08): this line held that the
+    // second shard's bytes were not, which let a state made with other weights load under this identity;
+    // every shard is sampled now, [`a_later_shard_that_differs_at_the_same_sizes_is_another_model`]).
     let b_longer = shard(&other.0, "b2.gguf", &body(5001, 6));
     assert_ne!(model_digest(&[&a, &b_longer]).unwrap().digest, base.digest);
     let b_other = shard(&other.0, "b3.gguf", &body(5000, 7));
-    assert_eq!(model_digest(&[&a, &b_other]).unwrap().digest, base.digest);
+    assert_ne!(model_digest(&[&a, &b_other]).unwrap().digest, base.digest);
     assert_ne!(
         model_digest(&[&a]).unwrap().digest,
         base.digest,
@@ -2455,6 +2458,88 @@ fn the_model_digest_samples_the_files_and_holds_their_sizes() {
             .unwrap_err()
             .code(),
         "cache_io"
+    );
+}
+
+/// Two shard sets of the same sizes and the same first shard that differ in a later shard are two models:
+/// a state made with the other weights must not load. The difference is at the later shard's head, at a
+/// sample in its middle and at its last byte, each by itself. Mutant: the digest reads the first shard
+/// only, the old rule (red there, 2026-12-08: every one of them is the same digest).
+#[test]
+fn a_later_shard_that_differs_at_the_same_sizes_is_another_model() {
+    let s = Scratch::new("digest-later");
+    let first = shard(&s.0, "a.gguf", &body(3 << 20, 1));
+    let later = body(1 << 20, 2);
+    let second = shard(&s.0, "b.gguf", &later);
+    let third = shard(&s.0, "c.gguf", &body(70_000, 3));
+    let base = model_digest(&[&first, &second, &third]).unwrap();
+    let span = later.len() - usize::try_from(DIGEST_SAMPLE_BYTES).unwrap();
+    // The head, the middle sample (the third of four, at two thirds of the span), the last byte.
+    for (what, at) in [
+        ("the head", 10),
+        ("a sample in the middle", span / 3 * 2 + 100),
+        ("the last byte", later.len() - 1),
+    ] {
+        let mut v = later.clone();
+        v[at] ^= 1;
+        let p = shard(&s.0, "b2.gguf", &v);
+        assert_ne!(
+            model_digest(&[&first, &p, &third]).unwrap().digest,
+            base.digest,
+            "{what} of the second shard"
+        );
+    }
+    // The same for the last shard of three.
+    let mut v = body(70_000, 3);
+    v[69_999] ^= 1;
+    let p = shard(&s.0, "c2.gguf", &v);
+    assert_ne!(
+        model_digest(&[&first, &second, &p]).unwrap().digest,
+        base.digest,
+        "the third shard"
+    );
+    // The order of the shards is part of the identity.
+    assert_ne!(
+        model_digest(&[&first, &third, &second]).unwrap().digest,
+        base.digest
+    );
+    // A byte between the later shard's samples is not read: the digest is a sample, not a hash.
+    let mut v = later;
+    v[200_000] ^= 1;
+    let p = shard(&s.0, "b3.gguf", &v);
+    assert_eq!(
+        model_digest(&[&first, &p, &third]).unwrap().digest,
+        base.digest,
+        "a byte between the samples"
+    );
+}
+
+/// What the digest reads is bounded by the shard count: the first shard's 1 MiB and sixteen 64 KiB samples
+/// (2 MiB) and, of each later shard, its 64 KiB head and four 64 KiB samples (320 KiB), whatever the
+/// sizes. Mutant: the first shard's share read of every shard (`bytes_read` 64 × 2 MiB).
+#[test]
+fn the_model_digest_reads_a_bounded_share_of_every_shard() {
+    let s = Scratch::new("digest-bytes");
+    let first = shard(&s.0, "a.gguf", &body(3 << 20, 1));
+    let later: Vec<PathBuf> = (1..64)
+        .map(|i| shard(&s.0, &format!("s{i}.gguf"), &body(200_000 + i, i)))
+        .collect();
+    let mut all = vec![first.clone()];
+    all.extend(later.iter().cloned());
+    for (n, bytes) in [
+        (1usize, 2 << 20),
+        (8, (2 << 20) + 7 * 5 * (64 << 10)),
+        (64, (2 << 20) + 63 * 5 * (64 << 10)),
+    ] {
+        let d = model_digest(&all[..n]).unwrap();
+        assert_eq!(d.shard_bytes.len(), n);
+        assert_eq!(d.bytes_read, bytes as u64, "{n} shards");
+    }
+    // A shard shorter than a sample is read whole by its head and by each of its four samples.
+    let tiny = shard(&s.0, "t.gguf", &body(1000, 9));
+    assert_eq!(
+        model_digest(&[&first, &tiny]).unwrap().bytes_read,
+        (2 << 20) + 5 * 1000
     );
 }
 
