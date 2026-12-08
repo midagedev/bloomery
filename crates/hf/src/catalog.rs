@@ -14,6 +14,7 @@
 //!
 //! `tools/catalog.tsv` is [`print`]'s committed copy.
 
+pub mod recommend;
 mod rows;
 
 use std::cmp::Reverse;
@@ -377,6 +378,10 @@ pub struct Plan {
     /// tier objects), passed through as written; `None` where the seat stated none.
     pub tiers: Option<serde_json::Value>,
     pub fit: Fit,
+    /// The bytes the plan takes of the memory it is made in, the host's and every card's together
+    /// (the plan line's `need`: weights, context and what the plan reserves); `None` where the
+    /// plan line stated no need.
+    pub need_bytes: Option<u64>,
 }
 
 impl Plan {
@@ -399,6 +404,33 @@ pub struct Refusal {
     pub code: String,
     /// Bytes the plan asked for, where it says.
     pub need_bytes: Option<u64>,
+    /// The room those bytes were asked of (the memory that was short, as the plan names it),
+    /// where the plan says; `need_bytes` less this is what the plan was short by.
+    pub room_bytes: Option<u64>,
+    /// The largest context at which the refused plan holds in that room, where the plan found one
+    /// (in the unit of the flag its refusal offers).
+    pub ctx_fits: Option<u64>,
+}
+
+impl Refusal {
+    /// A refusal with `code` and no figure.
+    pub fn of_code(code: impl Into<String>) -> Refusal {
+        Refusal {
+            code: code.into(),
+            need_bytes: None,
+            room_bytes: None,
+            ctx_fits: None,
+        }
+    }
+}
+
+/// What a refused plan took, what it had and the largest context that holds in it
+/// ([`Outcome::nearest_refusal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lacking {
+    pub need: u64,
+    pub room: u64,
+    pub ctx_fits: Option<u64>,
 }
 
 /// Why a row was not picked: one word each.
@@ -418,6 +450,10 @@ pub enum Reason {
     Plan {
         code: String,
         need_bytes: Option<u64>,
+        /// The room the plan was short in and the largest context that holds there
+        /// ([`Refusal`]), where the refusal said.
+        room_bytes: Option<u64>,
+        ctx_fits: Option<u64>,
     },
     /// The seat plans the row only from its whole files ([`plans_from_header`]) and the cache
     /// holds not all of them: no plan was asked, since a header-only copy would be refused.
@@ -466,10 +502,35 @@ pub struct Rejected {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub picked: Option<Picked>,
+    /// The row that holds on this machine with nothing else holding the room, where the pick was
+    /// asked for it ([`recommend::decide`]); `None` for a pick that asked only the room now, and
+    /// for a model no row of which holds even the empty machine.
+    pub machine_picked: Option<recommend::MachinePicked>,
     pub rejected: Vec<Rejected>,
 }
 
 impl Outcome {
+    /// The refusal of the row the room came nearest to holding: the seat's refusals that say what
+    /// they needed and had, the one least short. Its figures are what a no-fit refusal names.
+    pub fn nearest_refusal(&self) -> Option<Lacking> {
+        self.rejected
+            .iter()
+            .filter_map(|rejected| match rejected.why {
+                Reason::Plan {
+                    need_bytes: Some(need),
+                    room_bytes: Some(room),
+                    ctx_fits,
+                    ..
+                } => Some(Lacking {
+                    need,
+                    room,
+                    ctx_fits,
+                }),
+                _ => None,
+            })
+            .min_by_key(|lacking| lacking.need.saturating_sub(lacking.room))
+    }
+
     /// The least `need_bytes` among the seat's refusals, the figure a no-fit refusal names.
     pub fn least_need_bytes(&self) -> Option<u64> {
         self.rejected
@@ -540,6 +601,8 @@ pub fn pick(
                 why: Reason::Plan {
                     code: refusal.code,
                     need_bytes: refusal.need_bytes,
+                    room_bytes: refusal.room_bytes,
+                    ctx_fits: refusal.ctx_fits,
                 },
             }),
         }
@@ -569,7 +632,11 @@ pub fn pick(
         }
     }
     rejected.sort_by_key(|r| model.rows.iter().position(|m| m.variant == r.row.variant));
-    Outcome { picked, rejected }
+    Outcome {
+        picked,
+        machine_picked: None,
+        rejected,
+    }
 }
 
 /// The one row a start by name may ask, with the rows [`policy`] leaves out: a pick of it needs
@@ -622,6 +689,7 @@ impl Sole {
                 plan,
                 download_bytes: 0,
             }),
+            machine_picked: None,
             rejected: self.rejected.clone(),
         }
     }
@@ -635,6 +703,8 @@ impl Sole {
             why: Reason::Plan {
                 code: refusal.code,
                 need_bytes: refusal.need_bytes,
+                room_bytes: refusal.room_bytes,
+                ctx_fits: refusal.ctx_fits,
             },
         });
         rejected.sort_by_key(|r| {
@@ -645,6 +715,7 @@ impl Sole {
         });
         Outcome {
             picked: None,
+            machine_picked: None,
             rejected,
         }
     }
@@ -866,6 +937,8 @@ pub fn read_plan(text: &str) -> Result<Result<Plan, Refusal>, String> {
         return Ok(Err(Refusal {
             code,
             need_bytes: refused["need"].as_u64(),
+            room_bytes: refused["room"].as_u64(),
+            ctx_fits: refused["ctx_fits"].as_u64(),
         }));
     }
     let number = |key: &str| {
@@ -878,6 +951,27 @@ pub fn read_plan(text: &str) -> Result<Result<Plan, Refusal>, String> {
         Some(t) if t.is_array() => Some(t.clone()),
         Some(_) => return Err("the plan's tiers is not an array".to_owned()),
     };
+    // The plan line's `need` is the host's bytes and each card's: their sum is what the plan takes
+    // of the memory it is made in. A plan that staged none says null.
+    let need_bytes = match line.get("need") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(need) => {
+            let host = need["bytes"]
+                .as_u64()
+                .ok_or("the plan's need names no host bytes")?;
+            let cards = need["cards"]
+                .as_array()
+                .ok_or("the plan's need names no cards")?
+                .iter()
+                .map(|card| {
+                    card[1]
+                        .as_u64()
+                        .ok_or("a card of the plan's need names no bytes")
+                })
+                .sum::<Result<u64, _>>()?;
+            Some(host.saturating_add(cards))
+        }
+    };
     Ok(Ok(Plan {
         place: line["place"]
             .as_str()
@@ -889,31 +983,45 @@ pub fn read_plan(text: &str) -> Result<Result<Plan, Refusal>, String> {
         paged_bytes: number("paged")?,
         tiers,
         fit: Fit::Planned,
+        need_bytes,
     }))
 }
 
-/// The chosen row as the keys of the JSON contract's `pick` object.
-pub fn pick_fields(picked: &Picked) -> serde_json::Map<String, serde_json::Value> {
+/// The keys a pick and a machine pick share: the row, where it is read from, what is left to
+/// download and the plan's place, context, slots, paged bytes and how sure it is.
+fn plan_fields(
+    row: &Row,
+    plan: &Plan,
+    download_bytes: u64,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut fields = serde_json::Map::new();
     let values = [
-        ("variant", serde_json::json!(picked.row.variant)),
-        ("source", serde_json::json!(picked.row.hf())),
-        ("revision", serde_json::json!(picked.row.revision)),
-        ("download", serde_json::json!(picked.download_bytes)),
-        ("cached", serde_json::json!(picked.download_bytes == 0)),
-        ("place", serde_json::json!(picked.plan.place)),
-        ("ctx", serde_json::json!(picked.plan.ctx)),
-        ("slots", serde_json::json!(picked.plan.slots)),
-        ("paged", serde_json::json!(picked.plan.paged_bytes)),
-        ("fit", serde_json::json!(picked.plan.fit.name())),
+        ("variant", serde_json::json!(row.variant)),
+        ("source", serde_json::json!(row.hf())),
+        ("revision", serde_json::json!(row.revision)),
+        ("download", serde_json::json!(download_bytes)),
+        ("cached", serde_json::json!(download_bytes == 0)),
+        ("place", serde_json::json!(plan.place)),
+        ("ctx", serde_json::json!(plan.ctx)),
+        ("slots", serde_json::json!(plan.slots)),
+        ("paged", serde_json::json!(plan.paged_bytes)),
+        ("fit", serde_json::json!(plan.fit.name())),
     ];
     for (key, value) in values {
         fields.insert(key.to_owned(), value);
     }
-    if let Some(tiers) = &picked.plan.tiers {
+    if let Some(tiers) = &plan.tiers {
         fields.insert("tiers".to_owned(), tiers.clone());
     }
     fields
+}
+
+/// The chosen row as the keys of the JSON contract's `pick` object, `need` last.
+pub fn pick_fields(picked: &Picked) -> serde_json::Map<String, serde_json::Value> {
+    recommend::with_need(
+        plan_fields(picked.row, &picked.plan, picked.download_bytes),
+        picked.plan.need_bytes,
+    )
 }
 
 /// The chosen row as the JSON contract's `pick` object.
@@ -922,18 +1030,24 @@ pub fn pick_json(picked: &Picked) -> serde_json::Value {
 }
 
 /// One model's entry of the JSON contract: its name and seat, the pick (`null` when nothing
-/// holds) and every other candidate with its one reason word.
+/// holds now), the machine's pick (`null` when nothing holds even the empty machine, or the pick
+/// asked only the room now) and every other candidate with its one reason word.
 pub fn model_json(model: &Model, outcome: &Outcome) -> serde_json::Value {
-    serde_json::json!({
-        "name": model.name,
-        "seat": model.seat,
-        "pick": outcome.picked.as_ref().map(pick_json),
-        "rejected": outcome
-            .rejected
-            .iter()
-            .map(|r| serde_json::json!({"variant": r.row.variant, "why": r.why.to_string()}))
-            .collect::<Vec<_>>(),
-    })
+    let rejected: Vec<(&str, String)> = outcome
+        .rejected
+        .iter()
+        .map(|r| (r.row.variant, r.why.to_string()))
+        .collect();
+    recommend::entry(
+        model.name,
+        model.seat,
+        outcome.picked.as_ref().map(pick_fields),
+        outcome
+            .machine_picked
+            .as_ref()
+            .map(recommend::machine_fields),
+        &rejected,
+    )
 }
 
 /// The catalog as `tools/catalog.tsv` holds it: a comment line, a header line, then one
@@ -1006,6 +1120,7 @@ mod tests {
             paged_bytes,
             tiers: None,
             fit: Fit::Planned,
+            need_bytes: None,
         })
     }
 
@@ -1014,6 +1129,8 @@ mod tests {
         Err(Refusal {
             code: code.to_owned(),
             need_bytes: Some(need_bytes),
+            room_bytes: None,
+            ctx_fits: None,
         })
     }
 
@@ -1100,6 +1217,8 @@ mod tests {
         let needs = Err(Refusal {
             code: NEEDS_DOWNLOAD.to_owned(),
             need_bytes: None,
+            room_bytes: None,
+            ctx_fits: None,
         });
         let class = CardClass::Blackwell;
         let answers = [
@@ -1839,6 +1958,7 @@ mod tests {
                 paged_bytes: 3,
                 tiers: None,
                 fit: Fit::Planned,
+                need_bytes: None,
             })
         );
         let refused =
@@ -1847,7 +1967,9 @@ mod tests {
             read_plan(refused).expect("a refusal"),
             Err(Refusal {
                 code: "no-fit".to_owned(),
-                need_bytes: Some(77)
+                need_bytes: Some(77),
+                room_bytes: None,
+                ctx_fits: None,
             })
         );
         // The seat's tiers pass through as written; tiers that are not an array are named.
@@ -1884,6 +2006,7 @@ mod tests {
                 plan: plan(Tier::Cards).expect("held"),
                 download_bytes: 0,
             }),
+            machine_picked: None,
             rejected: vec![Rejected {
                 row: q3,
                 why: Reason::RankedBelow,
@@ -1912,11 +2035,13 @@ mod tests {
                 },
                 download_bytes: 0,
             }),
+            machine_picked: None,
             rejected: Vec::new(),
         };
         assert_eq!(model_json(model, &tiered)["pick"]["tiers"], tiers);
         let none = Outcome {
             picked: None,
+            machine_picked: None,
             rejected: Vec::new(),
         };
         assert!(model_json(model, &none)["pick"].is_null());
@@ -1978,6 +2103,8 @@ mod tests {
                 let refusal = Refusal {
                     code: "no-fit".to_owned(),
                     need_bytes: Some(7),
+                    room_bytes: None,
+                    ctx_fits: None,
                 };
                 let (outcome, _) = run(
                     &name,

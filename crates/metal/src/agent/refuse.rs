@@ -8,8 +8,10 @@ use std::process::ExitCode;
 
 use hf::HfError;
 use serve::ServeError;
-use serve::event::{self, Event};
+use serve::event::{self, Event, Short};
 use serve::exit::Code;
+
+use super::fit::Unfit;
 
 /// The name stderr lines and refusals are prefixed with.
 pub const NAME: &str = "bloomery-serve-metal";
@@ -21,6 +23,9 @@ pub struct Refusal {
     pub code: Code,
     pub message: String,
     pub next: Vec<Vec<String>>,
+    /// The bytes of a refusal for lack of room: what the plan took, the room it had and the
+    /// largest context that holds now, when the plan says them.
+    pub short: Option<Short>,
 }
 
 impl Refusal {
@@ -30,7 +35,20 @@ impl Refusal {
             code,
             message: message.into(),
             next: Vec::new(),
+            short: None,
         }
+    }
+
+    /// The refusal with the bytes of a lack of room: `need` of the plan against `room`, and the
+    /// largest context that holds in `room`, when there is one.
+    #[must_use]
+    pub fn lacking(mut self, need: u64, room: u64, ctx_fits: Option<usize>) -> Refusal {
+        self.short = Some(Short {
+            need,
+            room,
+            ctx_fits: ctx_fits.and_then(|rows| u64::try_from(rows).ok()),
+        });
+        self
     }
 
     /// The refusal with one more argument list that fixes it.
@@ -39,6 +57,20 @@ impl Refusal {
         self.next
             .push(argv.iter().map(|a| (*a).to_owned()).collect());
         self
+    }
+}
+
+/// The refusal of a start whose file the plan refused, at `room` bytes of the device's room: the
+/// class and words of the plan, `--ctx N` where a count of rows holds, and for a lack of room the
+/// plan's bytes, the room, and the largest count that holds ([`Unfit::ctx_offer`]).
+impl Unfit {
+    #[must_use]
+    pub fn refusal_at(&self, room: u64) -> Refusal {
+        let refusal = self.refusal();
+        match (self, self.need()) {
+            (Unfit::NoFit { .. }, Some(need)) => refusal.lacking(need, room, self.ctx_offer()),
+            _ => refusal,
+        }
     }
 }
 
@@ -110,6 +142,7 @@ pub fn refuse(out: &mut dyn Out, refusal: &Refusal) -> u8 {
         code: refusal.code,
         message: &refusal.message,
         next: &lists,
+        short: refusal.short,
     });
     refusal.code.status()
 }
@@ -249,6 +282,73 @@ pub(crate) mod tests {
         let mut usage = Collected::default();
         assert_eq!(refuse(&mut usage, &Refusal::new(Code::Usage, "bad")), 64);
         assert_eq!(parsed(&usage)[0]["next"], serde_json::json!([["--help"]]));
+    }
+
+    /// A start the room cannot hold now says what the plan took, the room it had, the shortage
+    /// and, where a smaller count of rows holds, the largest: in the `error` event's `need`,
+    /// `room`, `short` and `ctx_fits`, as the planner's own byte formula finds them. Over three
+    /// rooms, the count named holds and the next one does not, and `next` offers the same count.
+    /// Mutant: a `ctx_fits` one row short of the largest, or a `short` of the room.
+    #[test]
+    fn a_refusal_for_lack_of_room_names_the_largest_count_that_holds() {
+        use crate::agent::fit::{Wants, of_path};
+        let dir = std::env::temp_dir().join(format!("bloomery-refuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch dir");
+        let path = dir.join("synthetic.gguf");
+        std::fs::write(&path, crate::arch::synthetic_header().0).expect("a file");
+        let at = |rows: usize, room: u64| {
+            of_path(
+                &path,
+                &Wants {
+                    ctx: Some(rows),
+                    ..Wants::default()
+                },
+                4096,
+                room,
+            )
+        };
+        let whole = at(4096, u64::MAX).expect("holds in any room").held_bytes;
+        for rooms in [1_000, 2_000, 3_000] {
+            let room = at(rooms, u64::MAX).expect("holds").held_bytes;
+            assert!(room < whole, "{rooms} rows are fewer bytes than 4096");
+            let unfit = at(4096, room).unwrap_err();
+            let refusal = unfit.refusal_at(room);
+            let short = refusal.short.expect("the plan's bytes");
+            assert_eq!((short.need, short.room), (whole, room));
+            assert_eq!(short.short(), whole - room);
+            let largest = short.ctx_fits.expect("a smaller count holds");
+            let rows = usize::try_from(largest).expect("a count");
+            assert!(
+                rows >= rooms,
+                "{rooms} rows hold in this room, so does {rows}"
+            );
+            assert!(at(rows, room).is_ok(), "{rows} rows hold in {room} bytes");
+            assert!(at(rows + 1, room).is_err(), "{} rows do not", rows + 1);
+            assert_eq!(refusal.next, [["--ctx".to_owned(), largest.to_string()]]);
+            let mut out = Collected::default();
+            assert_eq!(refuse(&mut out, &refusal), Code::NoFit.status());
+            let event = &parsed(&out)[0];
+            assert_eq!(
+                (
+                    &event["need"],
+                    &event["room"],
+                    &event["short"],
+                    &event["ctx_fits"]
+                ),
+                (
+                    &serde_json::json!(whole),
+                    &serde_json::json!(room),
+                    &serde_json::json!(whole - room),
+                    &serde_json::json!(largest)
+                )
+            );
+        }
+        // No count holds where one row does not: the planner offers none and the key is absent.
+        let unfit = at(4096, 1).unwrap_err();
+        let refusal = unfit.refusal_at(1);
+        assert_eq!(refusal.short.expect("bytes").ctx_fits, None);
+        assert!(refusal.next.is_empty());
+        std::fs::remove_dir_all(dir).expect("cleaned");
     }
 
     /// A server that ended after it served leaves with its class: the engine is 70 and a taken

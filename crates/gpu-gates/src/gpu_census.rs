@@ -73,6 +73,37 @@ pub fn given_text(census: &[DeviceInfo], held_free: &[u64]) -> String {
     serde_json::Value::Array(cards).to_string()
 }
 
+/// `census` as the census of the machine with nothing else holding its cards, as [`given_text`]
+/// writes it: each card's free bytes are its total, and the bytes it has free once a process holds
+/// it are its total less what holding it takes (the bare reading less the held one, as `census`
+/// and `held_free` read them now: this process's context and bundle, not a tenant's memory). No
+/// other process is named a holder. What `--recommend`'s machine pick plans in.
+#[must_use]
+pub fn empty_given_text(census: &[DeviceInfo], held_free: &[u64]) -> String {
+    assert_eq!(
+        census.len(),
+        held_free.len(),
+        "a held reading for each card of the census"
+    );
+    let emptied: Vec<DeviceInfo> = census
+        .iter()
+        .map(|card| DeviceInfo {
+            free_bytes: card.total_bytes,
+            held_by: None,
+            ..card.clone()
+        })
+        .collect();
+    let held: Vec<u64> = census
+        .iter()
+        .zip(held_free)
+        .map(|(card, held)| {
+            card.total_bytes
+                .saturating_sub(card.free_bytes.saturating_sub(*held))
+        })
+        .collect();
+    given_text(&emptied, &held)
+}
+
 /// The census [`given_text`] wrote, each card with its free bytes once a process holds it; any
 /// text that is not a list of cards with every field of one is refused naming the field.
 pub fn from_given(text: &str) -> Result<Vec<(DeviceInfo, u64)>, String> {
@@ -313,8 +344,8 @@ pub fn gpu_uuid(bytes: &[u8; 16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeviceInfo, as_read, compute_apps_of, fellow_pid, from_given, given_text, gpu_uuid,
-        name_holders,
+        DeviceInfo, as_read, compute_apps_of, empty_given_text, fellow_pid, from_given, given_text,
+        gpu_uuid, name_holders,
     };
 
     /// The uuid spelling matches nvidia-smi's: the 8-4-4-4-12 groups of the
@@ -435,6 +466,57 @@ mod tests {
         assert!(from_given(&no_held).unwrap_err().contains("`held_free`"));
         let short_uuid = one.replace(&"ab".repeat(16), "abab");
         assert!(from_given(&short_uuid).unwrap_err().contains("`uuid`"));
+    }
+
+    /// The census of the machine with nothing else holding its cards: a card a tenant fills to
+    /// all but a sliver reads as its whole total free, the bytes holding it takes (the bare
+    /// reading less the held one, 300 here) come off the total, and no holder is named; the
+    /// card's identity is the card's. Mutant: a text that keeps the free bytes read now.
+    #[test]
+    fn the_empty_machines_census_has_every_card_whole() {
+        let card = |ordinal: u32, free: u64, held_by: Option<&str>| DeviceInfo {
+            ordinal,
+            name: format!("card {ordinal}"),
+            total_bytes: 24_000_000_000,
+            free_bytes: free,
+            uuid: [ordinal as u8; 16],
+            pci_bus: "00000000:01:00.0".to_owned(),
+            held_by: held_by.map(str::to_owned),
+            compute_capability: Some((8, 6)),
+            granule_bytes: std::num::NonZeroU64::new(2 << 20),
+            integrated: false,
+        };
+        // Card 0 holds a tenant of 21 GB (free 3 GB); holding it costs 300 B. Card 1 is idle.
+        let census = vec![
+            card(0, 3_000_000_000, Some("pid 7 (21 GB)")),
+            card(1, 23_000_000_000, None),
+        ];
+        let held = [2_999_999_700, 22_999_999_700];
+        let read = from_given(&empty_given_text(&census, &held)).expect("reads back");
+        let frees: Vec<(u64, u64)> = read.iter().map(|(c, h)| (c.free_bytes, *h)).collect();
+        assert_eq!(
+            frees,
+            [
+                (24_000_000_000, 23_999_999_700),
+                (24_000_000_000, 23_999_999_700)
+            ]
+        );
+        assert!(read.iter().all(|(c, _)| c.held_by.is_none()));
+        for ((emptied, _), now) in read.iter().zip(&census) {
+            assert_eq!(
+                (
+                    emptied.ordinal,
+                    &emptied.name,
+                    emptied.total_bytes,
+                    emptied.uuid
+                ),
+                (now.ordinal, &now.name, now.total_bytes, now.uuid)
+            );
+            assert_eq!(emptied.compute_capability, now.compute_capability);
+        }
+        // The census now is untouched: the same cards, read as given_text reads them.
+        let now = from_given(&given_text(&census, &held)).expect("reads back");
+        assert_eq!(now[0].0.free_bytes, 3_000_000_000);
     }
 
     /// A process that was given a census reads a card's bare free bytes until it holds the card,

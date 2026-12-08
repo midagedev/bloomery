@@ -88,7 +88,7 @@ fn arm(split: &Split, name: &'static str, o: &Open35, seqs: q3place::Seqs) -> Re
     )
     .map_err(|e| outcome_of(e.as_ref()))
     {
-        Ok(q3place::Unplaced::Whole(_)) => {
+        Ok(q3place::Unplaced::Whole(..)) => {
             let placed = q3place::PlaceQ3::qwen35_on(
                 split,
                 Place::A,

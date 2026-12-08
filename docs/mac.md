@@ -169,7 +169,13 @@ fits this Mac's memory and fetches it into the cache; `--model NAME:VARIANT` sta
 prints one model's pick, with the bytes it would download and the arguments a start runs, and stops with nothing
 downloaded. A row's fit is judged by this Mac's memory: the GPU working set less what this process holds, capped by
 the host's available memory (its free and inactive pages; the same reading is `machine.host.room`, and one that fails
-is `refused`, not `no-device`). Every row is planned from its file's header (`fit: planned`, with `ctx`): the cache's
+is `refused`, not `no-device`). That is the room **now**, and it is what `pick` is judged in. `--recommend` and
+`--dry-run` print the same plan once more over the room the Mac has with nothing else holding it (the working set,
+`machine.cards[0].total`): `machine_pick`, with the `need`, the `room` now and the `short` bytes between them. A row
+that holds the Mac and not the room now is `plan:no-fit-now`; `plan:no-fit` is now only a row the Mac cannot hold even
+empty ([`agents.md`](agents.md#1-what-this-machine-serves) has the contract and a worked example). The refusal of a
+start that lacks room carries the same `need`, `room` and `short`, and `ctx_fits`, the largest `--ctx-size` that holds
+in the room now where one does. Every row is planned from its file's header (`fit: planned`, with `ctx`): the cache's
 own file when it holds the row whole, otherwise a header-only copy read by range from the hub into
 `$BLOOMERY_CACHE/headers`. The plan is the start's own, so a row the plan refuses is refused before any download, with
 the class the start ends in: 80 for a room it cannot fit, 64 for a count past the file's training, 65 for a file it

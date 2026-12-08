@@ -563,6 +563,7 @@ mod tests {
             code,
             message: said.trim_end(),
             next: &[],
+            short: None,
         });
         assert_eq!(String::from_utf8(out).expect("text"), format!("{line}\n"));
     }

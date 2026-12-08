@@ -201,6 +201,9 @@ mod agent {
         pub code: Code,
         pub message: String,
         pub next: Vec<Vec<String>>,
+        /// The bytes the plan took, the room it had and the largest context that holds there,
+        /// where the refusal is a lack of room.
+        pub short: Option<event::Short>,
     }
 
     impl Refusal {
@@ -210,7 +213,16 @@ mod agent {
                 code,
                 message: message.into(),
                 next: Vec::new(),
+                short: None,
             }
+        }
+
+        /// The refusal saying the bytes the plan took, the room it had and the largest context
+        /// that holds there.
+        #[must_use]
+        pub fn lacking(mut self, short: event::Short) -> Refusal {
+            self.short = Some(short);
+            self
         }
 
         /// The refusal with one more argument list that fixes it.
@@ -262,9 +274,9 @@ mod agent {
     pub type Made = Box<dyn FnOnce(&Value) -> Result<(), String> + Send>;
 
     /// What a deferred pick ends the start with when the seat's plan ended in a refusal: given the
-    /// code word and the bytes it asked, as a plan child's refusal line (`refusal_json`) would have
-    /// said them.
-    pub type Refused = Box<dyn FnOnce(&str, Option<u64>) -> ExitCode + Send>;
+    /// code word and the bytes it asked of the room it had (and the largest context that holds in
+    /// it), as a plan child's refusal line (`refusal_json`) would have said them.
+    pub type Refused = Box<dyn FnOnce(&str, Option<event::Short>) -> ExitCode + Send>;
 
     /// A pick made with no plan: the row is chosen, and its figures are the seat's own plan's.
     pub struct PendingPick {
@@ -299,9 +311,11 @@ mod agent {
     /// for the plan's `code` word and the bytes it asked, if the start came to the plan
     /// ([`plan_begins`]). A pick that was waiting while the start was somewhere a plan child never
     /// went (the fetch of the files, a decision head) is dropped, and the end is the caller's.
-    fn end_pending(slot: &Slot, code: &str, need: Option<u64>) -> Option<ExitCode> {
+    fn end_pending(slot: &Slot, code: &str, short: Option<event::Short>) -> Option<ExitCode> {
         let waiting = take_from(slot)?;
-        waiting.planning.then(|| (waiting.pick.refused)(code, need))
+        waiting
+            .planning
+            .then(|| (waiting.pick.refused)(code, short))
     }
 
     /// Defers the pick of a start by name to the seat's plan ([`plan_made`]). A second call
@@ -454,12 +468,20 @@ mod agent {
         }))
     }
 
-    /// The `bloomery.plan/1` line of a plan the run refused.
+    /// The `bloomery.plan/1` line of a plan the run refused: the code, the words and, where the
+    /// refusal is a lack of room, the bytes the plan took of the memory it was short in, that
+    /// memory's room and the largest context that holds there (`null` where it names none).
     #[must_use]
-    pub fn refusal_json(code: Code, message: &str, need: Option<u64>) -> Value {
+    pub fn refusal_json(code: Code, message: &str, short: Option<event::Short>) -> Value {
         json!({
             "schema": PLAN_SCHEMA,
-            "refused": {"code": code.name(), "message": message, "need": need},
+            "refused": {
+                "code": code.name(),
+                "message": message,
+                "need": short.map(|s| s.need),
+                "room": short.map(|s| s.room),
+                "ctx_fits": short.and_then(|s| s.ctx_fits),
+            },
         })
     }
 
@@ -506,9 +528,18 @@ mod agent {
         classify(e.as_ref()).map(|(code, _, _)| code)
     }
 
-    /// What an error says of its class: the code, the argument lists that fix it and the bytes
-    /// it asked for, where it says.
-    type Named = (Code, Vec<Vec<String>>, Option<u64>);
+    /// What an error says of its class: the code, the argument lists that fix it and, where it is
+    /// a lack of room, the bytes it asked, the room it had and the largest context that holds.
+    type Named = (Code, Vec<Vec<String>>, Option<event::Short>);
+
+    /// `short` as the event says it, with `ctx_fits` the largest context that holds in its room.
+    fn said(short: Short, ctx_fits: Option<u64>) -> event::Short {
+        event::Short {
+            need: short.need,
+            room: short.room,
+            ctx_fits,
+        }
+    }
 
     /// The class an error of the start path names, and the argument lists it offers: the first
     /// error of the chain that names one; `None` for a chain no type names.
@@ -532,7 +563,7 @@ mod agent {
             vec![vec![flag.to_owned(), ctx.to_string()]]
         };
         if let Some(r) = err.downcast_ref::<Refusal>() {
-            return Some((r.code, r.next.clone(), None));
+            return Some((r.code, r.next.clone(), r.short));
         }
         #[cfg(feature = "hf")]
         {
@@ -544,11 +575,11 @@ mod agent {
             return Some((
                 placement_code(p),
                 Vec::new(),
-                memory_short(p).map(|s| s.need),
+                memory_short(p).map(|s| said(s, None)),
             ));
         }
         if let Some(f) = err.downcast_ref::<FloorShort>() {
-            return Some((Code::NoFit, Vec::new(), Some(f.short.need)));
+            return Some((Code::NoFit, Vec::new(), Some(said(f.short, None))));
         }
         if let Some(c) = err.downcast_ref::<CtxDoesNotFit>() {
             let largest = if per_slot {
@@ -557,10 +588,18 @@ mod agent {
                 c.largest_total
             };
             let next = largest.map(ctx_next).unwrap_or_default();
-            return Some((Code::NoFit, next, Some(c.short.need)));
+            return Some((Code::NoFit, next, Some(said(c.short, largest))));
         }
         if let Some(h) = err.downcast_ref::<HostShort>() {
-            return Some((Code::NoFit, Vec::new(), Some(h.need.bytes())));
+            return Some((
+                Code::NoFit,
+                Vec::new(),
+                Some(event::Short {
+                    need: h.need.bytes(),
+                    room: h.available,
+                    ctx_fits: None,
+                }),
+            ));
         }
         if let Some(p) = err.downcast_ref::<PastLimit>() {
             return Some((Code::Usage, ctx_next(p.limit), None));
@@ -700,7 +739,7 @@ mod agent {
             return ExitCode::SUCCESS;
         };
         let held_back = need_hook::refusal();
-        let (found, mut next, need) = classify(e.as_ref()).unwrap_or((unnamed, Vec::new(), None));
+        let (found, mut next, short) = classify(e.as_ref()).unwrap_or((unnamed, Vec::new(), None));
         let code = if held_back.is_some() {
             Code::Retry
         } else {
@@ -708,7 +747,7 @@ mod agent {
         };
         // A start whose pick waited for the seat's plan ends where a plan child would have: the
         // refusal is the pick's, as the child's refusal line gave it.
-        if let Some(end) = end_pending(&PENDING, code.name(), need) {
+        if let Some(end) = end_pending(&PENDING, code.name(), short) {
             return end;
         }
         crate::print_refusal(name, &e, held_back.as_deref());
@@ -718,14 +757,14 @@ mod agent {
         }
         let message = e.to_string();
         if plan_json_asked() {
-            println!("{}", refusal_json(code, &message, need));
+            println!("{}", refusal_json(code, &message, short));
         }
         let argv: Vec<Vec<&str>> = next
             .iter()
             .map(|list| list.iter().map(String::as_str).collect())
             .collect();
         let lists: Vec<&[&str]> = argv.iter().map(Vec::as_slice).collect();
-        exit::refused(code, &message, &lists)
+        exit::refused_short(code, &message, &lists, short)
     }
 
     /// The listener a start bound before its fetch, until the seat's server takes it.
@@ -1079,14 +1118,81 @@ mod agent {
             );
         }
 
-        /// The refusal line carries the code's name and the bytes asked, or null.
+        /// The refusal line carries the code's name, the bytes asked, the room they were asked of
+        /// and the largest context that holds there, or null for each the refusal does not say.
+        /// A plan child's line is what the pick reads the figures of a row from
+        /// ([`hf::catalog::read_plan`]).
         #[test]
-        fn a_refusal_line_names_its_code_and_need() {
-            let v = refusal_json(Code::NoFit, "too big", Some(7));
+        fn a_refusal_line_names_its_code_need_room_and_ctx() {
+            let said = event::Short {
+                need: 7,
+                room: 4,
+                ctx_fits: Some(2048),
+            };
+            let v = refusal_json(Code::NoFit, "too big", Some(said));
             assert_eq!(v["schema"], PLAN_SCHEMA);
             assert_eq!(v["refused"]["code"], "no-fit");
-            assert_eq!(v["refused"]["need"], 7);
-            assert!(refusal_json(Code::Usage, "m", None)["refused"]["need"].is_null());
+            assert_eq!(
+                (
+                    &v["refused"]["need"],
+                    &v["refused"]["room"],
+                    &v["refused"]["ctx_fits"]
+                ),
+                (&json!(7), &json!(4), &json!(2048))
+            );
+            let bare = refusal_json(Code::Usage, "m", None);
+            for key in ["need", "room", "ctx_fits"] {
+                assert!(bare["refused"][key].is_null(), "{key}");
+            }
+            let read = hf::catalog::read_plan(&v.to_string())
+                .expect("a plan line")
+                .expect_err("a refusal");
+            assert_eq!(
+                (read.need_bytes, read.room_bytes, read.ctx_fits),
+                (Some(7), Some(4), Some(2048))
+            );
+        }
+
+        /// A set context the machine cannot hold names the largest that it can, in the unit of the
+        /// flag `next` offers, beside the bytes it asked and the room it had; a floor the machine
+        /// cannot hold names none. Mutant: a `ctx_fits` one step off the planner's largest.
+        #[test]
+        fn a_context_refusal_names_the_largest_context_that_holds() {
+            use model::placement::ctx_ask::Side;
+            let short = Short {
+                on: Side::Card,
+                need: 30,
+                room: 20,
+            };
+            let refusal = |largest_total, largest_slot| -> GateError {
+                Box::new(CtxDoesNotFit::new(
+                    largest_total,
+                    largest_slot,
+                    short,
+                    "the set context does not fit".to_owned(),
+                ))
+            };
+            let (code, next, named) =
+                classify(refusal(Some(8192), Some(4096)).as_ref()).expect("a named refusal");
+            assert_eq!(code, Code::NoFit);
+            let per_slot = report().per_slot;
+            let largest = if per_slot { 4096 } else { 8192 };
+            assert_eq!(
+                named,
+                Some(event::Short {
+                    need: 30,
+                    room: 20,
+                    ctx_fits: Some(largest)
+                })
+            );
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0][1], largest.to_string());
+            let (_, next, named) = classify(refusal(None, None).as_ref()).expect("a named refusal");
+            assert_eq!(
+                named.map(|s| (s.need, s.room, s.ctx_fits)),
+                Some((30, 20, None))
+            );
+            assert!(next.is_empty());
         }
 
         /// A drafted plan that stands keeps its own context note, which the plain plan's probe
@@ -1131,9 +1237,9 @@ mod agent {
                 },
                 cause,
             );
-            let (code, _, need) = classify(e.as_ref()).expect("a named refusal");
-            assert_eq!((code, need), (Code::NoFit, Some(9)));
-            let line = refusal_json(code, &e.to_string(), need);
+            let (code, _, short) = classify(e.as_ref()).expect("a named refusal");
+            assert_eq!((code, short.map(|s| s.need)), (Code::NoFit, Some(9)));
+            let line = refusal_json(code, &e.to_string(), short);
             let message = line["refused"]["message"].as_str().expect("a message");
             assert!(message.contains("image encoder's 7 B"), "{message}");
             assert!(message.contains(&text), "{message}");
@@ -1163,7 +1269,8 @@ mod agent {
                 Box::new(model::ModelError::Placement(floor())),
             ];
             for e in families {
-                let named = classify(e.as_ref()).map(|(code, _, need)| (code, need));
+                let named =
+                    classify(e.as_ref()).map(|(code, _, short)| (code, short.map(|s| s.need)));
                 assert_eq!(named, Some((Code::NoFit, Some(2))), "{e:?}");
                 assert_eq!(e.to_string(), floor().to_string(), "{e:?}");
             }
@@ -1220,7 +1327,8 @@ mod agent {
                 (Box::new(host), 5),
             ];
             for (e, asked) in refusals {
-                let named = classify(e.as_ref()).map(|(code, _, need)| (code, need));
+                let named =
+                    classify(e.as_ref()).map(|(code, _, short)| (code, short.map(|s| s.need)));
                 assert_eq!(named, Some((Code::NoFit, Some(asked))), "{e}");
             }
         }
@@ -1230,7 +1338,7 @@ mod agent {
         #[derive(Debug, Default, PartialEq)]
         struct Told {
             made: Option<Value>,
-            refused: Option<(String, Option<u64>)>,
+            refused: Option<(String, Option<event::Short>)>,
         }
 
         fn pick_into(told: &std::sync::Arc<Mutex<Told>>) -> PendingPick {
@@ -1240,8 +1348,8 @@ mod agent {
                     on_made.lock().expect("told").made = Some(line.clone());
                     Ok(())
                 }),
-                refused: Box::new(move |code, need| {
-                    on_refused.lock().expect("told").refused = Some((code.to_owned(), need));
+                refused: Box::new(move |code, short| {
+                    on_refused.lock().expect("told").refused = Some((code.to_owned(), short));
                     ExitCode::from(80)
                 }),
             }
@@ -1339,12 +1447,17 @@ mod agent {
         fn a_start_ending_in_its_plan_ends_in_the_picks_refusal() {
             let told = std::sync::Arc::new(Mutex::new(Told::default()));
             let slot = waiting(&told, true);
-            assert!(end_pending(&slot, "no-fit", Some(5)).is_some());
+            let short = event::Short {
+                need: 5,
+                room: 3,
+                ctx_fits: Some(1024),
+            };
+            assert!(end_pending(&slot, "no-fit", Some(short)).is_some());
             assert_eq!(
                 told.lock().expect("told").refused,
-                Some(("no-fit".to_owned(), Some(5)))
+                Some(("no-fit".to_owned(), Some(short)))
             );
-            assert!(end_pending(&slot, "no-fit", Some(5)).is_none(), "once");
+            assert!(end_pending(&slot, "no-fit", Some(short)).is_none(), "once");
         }
 
         /// A start that ends before it comes to the plan has an end of its own: the pick is dropped

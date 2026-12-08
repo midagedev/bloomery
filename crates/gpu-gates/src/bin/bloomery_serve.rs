@@ -104,7 +104,9 @@
 //! REV` reads another) and starts it; `--recommend` does that pick for every model and prints it,
 //! `--dry-run` for one, each with `--json` as one document on stdout (`--recommend --events` as
 //! one line a model, each printed as its pick is decided; the rows are picked side by side,
-//! `BLOOMERY_PICK_JOBS` plan children at once); `--plan --json` ends with
+//! `BLOOMERY_PICK_JOBS` plan children at once; a document and a dry run also say what fits the
+//! machine with nothing else holding its room, `machine_pick`, `bloomery.recommend/2`);
+//! `--plan --json` ends with
 //! the plan as one JSON line (`bloomery_gpu_gates::start`). The start's events are JSON lines on
 //! stdout (`serve::event`: `pick`, `bound`, `ready`, `error`, `stopped`), its listener answers
 //! `/health` 503 `loading` from before the fetch, and every refusal ends with the status of
@@ -1085,6 +1087,8 @@ models (the --model word is optional with a model file: the file's architecture 
         census: Vec<model::placement::workstation::DeviceInfo>,
         class: model::placement::devices::CardClass,
         host_room: u64,
+        /// The host's memory with nothing else holding it ([`model::placement::workstation::host_capacity_read`]).
+        host_capacity: u64,
         cache_root: std::path::PathBuf,
         cache_free: u64,
     }
@@ -1108,12 +1112,14 @@ models (the --model word is optional with a model file: the file's architecture 
                 None => model::placement::devices::CardClass::Ampere,
             };
             let (host_room, _) = model::placement::workstation::host_available_read()?;
+            let host_capacity = model::placement::workstation::host_capacity_read()?;
             let cache_root = model_file::cache_root()?;
             let cache_free = catalog::cache_free_bytes(&cache_root)?;
             Ok(Machine {
                 census,
                 class,
                 host_room,
+                host_capacity,
                 cache_root,
                 cache_free,
             })
@@ -1158,38 +1164,11 @@ models (the --model word is optional with a model file: the file's architecture 
         }
     }
 
-    /// One model's pick as the lines a person reads: the picked variant and where it goes, or
-    /// that nothing fits, then each rejected variant with its reason.
-    fn model_text(entry: &Value) -> String {
-        let name = entry["name"].as_str().unwrap_or_default();
-        let pick = &entry["pick"];
-        let mut out = if pick.is_null() {
-            format!("{name}: nothing fits")
-        } else {
-            format!(
-                "{name}: {} ({}), place {}, ctx {}, {} bytes to download",
-                pick["variant"].as_str().unwrap_or_default(),
-                pick["source"].as_str().unwrap_or_default(),
-                pick["place"].as_str().unwrap_or_default(),
-                pick["ctx"],
-                pick["download"],
-            )
-        };
-        for rejected in entry["rejected"].as_array().into_iter().flatten() {
-            out.push_str(&format!(
-                "\n  {}: {}",
-                rejected["variant"].as_str().unwrap_or_default(),
-                rejected["why"].as_str().unwrap_or_default()
-            ));
-        }
-        out
-    }
-
     /// The JSON contract's one document: the `machine` object, each model's entry in the
     /// catalog's order, and `start` (the argument list a dry run's start would run) when there is one.
     fn recommend_document(machine: Value, entries: &[Value], start: Option<Vec<String>>) -> Value {
         let mut doc = json!({
-            "schema": "bloomery.recommend/1",
+            "schema": catalog::recommend::SCHEMA,
             "machine": machine,
             "models": entries,
         });
@@ -1203,7 +1182,7 @@ models (the --model word is optional with a model file: the file's architecture 
     fn print_models(json: bool, machine: &Machine, entries: &[Value], start: Option<Vec<String>>) {
         if !json {
             for entry in entries {
-                println!("{}", model_text(entry));
+                println!("{}", catalog::recommend::model_text(entry));
             }
             return;
         }
@@ -1276,11 +1255,18 @@ models (the --model word is optional with a model file: the file's architecture 
         Ok(())
     }
 
-    /// The census text the plan children of a pick are handed ([`gpu_census::GIVEN`]): the cards
+    /// The census texts the plan children of a pick are handed ([`gpu_census::GIVEN`]): the cards
     /// as `machine` read them, and each card's free bytes once this process holds it, which is what
-    /// the plan of a seat that holds its card before it plans reads. The cards are held here, the
-    /// process's anchor and bundle staying until it ends.
-    fn given_census(machine: &Machine) -> Result<String, GateError> {
+    /// the plan of a seat that holds its card before it plans reads; and the same cards of the
+    /// machine with nothing else holding them ([`gpu_census::empty_given_text`]), for the plan of
+    /// the machine's pick. The cards are held here once, the process's anchor and bundle staying
+    /// until it ends.
+    struct Censuses {
+        now: String,
+        machine: String,
+    }
+
+    fn given_censuses(machine: &Machine) -> Result<Censuses, GateError> {
         for card in &machine.census {
             bloomery_gpu::Gpu::hold_card(
                 &card.name,
@@ -1306,7 +1292,72 @@ models (the --model word is optional with a model file: the file's architecture 
                     })
             })
             .collect::<Result<Vec<u64>, GateError>>()?;
-        Ok(gpu_census::given_text(&machine.census, &held_free))
+        Ok(Censuses {
+            now: gpu_census::given_text(&machine.census, &held_free),
+            machine: gpu_census::empty_given_text(&machine.census, &held_free),
+        })
+    }
+
+    /// The censuses a pick hands its children, read once, when the first child asks (or before, as
+    /// `--recommend` does while the hub is asked): the one failure of reading them ends the pick as
+    /// the machine read does, not as a row's refusal.
+    struct Handed<'a> {
+        machine: &'a Machine,
+        texts: OnceLock<Result<Censuses, String>>,
+    }
+
+    impl<'a> Handed<'a> {
+        fn new(machine: &'a Machine) -> Handed<'a> {
+            Handed {
+                machine,
+                texts: OnceLock::new(),
+            }
+        }
+
+        fn read(&self) -> &Result<Censuses, String> {
+            self.texts
+                .get_or_init(|| given_censuses(self.machine).map_err(|e| e.to_string()))
+        }
+
+        /// The census of the room now.
+        fn now(&self) -> Result<String, String> {
+            self.read()
+                .as_ref()
+                .map(|c| c.now.clone())
+                .map_err(Clone::clone)
+        }
+
+        /// The census of the machine with nothing else holding its cards.
+        fn empty(&self) -> Result<String, String> {
+            self.read()
+                .as_ref()
+                .map(|c| c.machine.clone())
+                .map_err(Clone::clone)
+        }
+
+        /// Why the censuses could not be read, once a child asked.
+        fn failure(&self) -> Option<&String> {
+            self.texts.get().and_then(|r| r.as_ref().err())
+        }
+    }
+
+    /// The pool of a pick of `children` plan children that asks both rooms: the room now, and the
+    /// machine's, which the document says beside it (`machine_pick`).
+    fn both_rooms<'a>(
+        children: usize,
+        machine: &Machine,
+        now: &'a (dyn Fn() -> Result<String, String> + Sync),
+        empty: &'a (dyn Fn() -> Result<String, String> + Sync),
+    ) -> model_file::pick::Pool<'a> {
+        model_file::pick::Pool {
+            children,
+            census: Some(now),
+            host_room: Some(machine.host_room),
+            machine: Some(model_file::pick::MachineRoom {
+                census: empty,
+                host_room: machine.host_capacity,
+            }),
+        }
     }
 
     /// The plan children `--recommend` runs at once: `BLOOMERY_PICK_JOBS`, else
@@ -1357,24 +1408,16 @@ models (the --model word is optional with a model file: the file's architecture 
                 kept_listings: true,
             })
             .collect();
-        // The census the children are handed: read once here, with the cards held as a plan that
-        // holds its card reads them. It is made while the hub is asked, and a child waits for it.
-        let given: OnceLock<Result<String, String>> = OnceLock::new();
-        let census = || {
-            given
-                .get_or_init(|| given_census(&machine).map_err(|e| e.to_string()))
-                .clone()
-        };
-        let pool = model_file::pick::Pool {
-            children,
-            census: Some(&census),
-            host_room: Some(machine.host_room),
-        };
+        // The censuses the children are handed: read once here, with the cards held as a plan that
+        // holds its card reads them. They are made while the hub is asked, and a child waits for them.
+        let handed = Handed::new(&machine);
+        let (now, empty) = (|| handed.now(), || handed.empty());
+        let pool = both_rooms(children, &machine, &now, &empty);
         let mut emit = |e: &Event<'_>| event::emit(e);
         let rows = RefCell::new(Rows::new(agent.events, targets.len(), &mut emit));
         let mut failed: Option<String> = None;
         std::thread::scope(|scope| {
-            scope.spawn(|| drop(census()));
+            scope.spawn(|| drop(handed.now()));
             model_file::pick::choose_each(
                 &asks,
                 &pool,
@@ -1394,7 +1437,7 @@ models (the --model word is optional with a model file: the file's architecture 
         });
         // The machine's own census failing is no row's verdict: every row would read it as its
         // probe refusal, so it ends the recommendation as the machine read does.
-        if let Some(Err(why)) = given.get() {
+        if let Some(why) = handed.failure() {
             return refuse(Code::NoDevice, why.clone().into());
         }
         if let Some(e) = failed {
@@ -1411,14 +1454,28 @@ models (the --model word is optional with a model file: the file's architecture 
 
     /// The pick of `target` on `machine` under the user's `flags`. A listing of a commit never
     /// changes, so every pick takes the one it kept (a start's fetch lists live unless the set is
-    /// whole in the cache, [`model_file::keep_listing`]).
+    /// whole in the cache, [`model_file::keep_listing`]). A dry run asks both rooms, as
+    /// `--recommend` does of one model, and prints the same figures; a start that serves asks the
+    /// room now alone, and the children read the cards themselves.
     fn choose(
         target: &CatalogRef,
         machine: &Machine,
         agent: &Agent,
         flags: &[String],
     ) -> Result<Outcome, GateError> {
-        model_file::pick::choose(
+        let handed = Handed::new(machine);
+        let (now, empty) = (|| handed.now(), || handed.empty());
+        let pool = if agent.dry_run {
+            both_rooms(1, machine, &now, &empty)
+        } else {
+            model_file::pick::Pool {
+                children: 1,
+                census: None,
+                host_room: None,
+                machine: None,
+            }
+        };
+        let outcome = model_file::pick::choose(
             &model_file::pick::Ask {
                 target,
                 machine: &machine.for_pick(),
@@ -1426,12 +1483,12 @@ models (the --model word is optional with a model file: the file's architecture 
                 revision: agent.revision.as_deref(),
                 kept_listings: true,
             },
-            &model_file::pick::Pool {
-                children: 1,
-                census: None,
-                host_room: None,
-            },
-        )
+            &pool,
+        )?;
+        match handed.failure() {
+            Some(why) => Err(why.clone().into()),
+            None => Ok(outcome),
+        }
     }
 
     /// A start by name: the row of `target` that holds on this machine. A real start prints the
@@ -1526,10 +1583,12 @@ models (the --model word is optional with a model file: the file's architecture 
                 }
                 Err(refusal) => Err(format!("the plan line is a refusal: {}", refusal.code)),
             }),
-            refused: Box::new(move |code, need_bytes| {
+            refused: Box::new(move |code, short| {
                 let refusal = catalog::Refusal {
                     code: code.to_owned(),
-                    need_bytes,
+                    need_bytes: short.map(|s| s.need),
+                    room_bytes: short.map(|s| s.room),
+                    ctx_fits: short.and_then(|s| s.ctx_fits),
                 };
                 match Machine::read() {
                     Ok(machine) => no_pick(&target, &refused.refused(refusal), &machine),
@@ -1586,6 +1645,17 @@ models (the --model word is optional with a model file: the file's architecture 
             code,
             format!("{target}: {what}{need}; {}", reasons.join("; ")),
         );
+        if code == Code::NoFit
+            && let Some(lack) = outcome.nearest_refusal()
+        {
+            // The row the room came nearest to holding: what its plan took, what it had, and the
+            // largest context that holds (the planner's, not a guess).
+            refusal = refusal.lacking(event::Short {
+                need: lack.need,
+                room: lack.room,
+                ctx_fits: lack.ctx_fits,
+            });
+        }
         if why == Why::NamedOnly {
             for rejected in &outcome.rejected {
                 let named = format!("{}:{}", target.model.name, rejected.row.variant);
@@ -2014,6 +2084,7 @@ models (the --model word is optional with a model file: the file's architecture 
                             paged_bytes: 0,
                             tiers: None,
                             fit: catalog::Fit::Planned,
+                            need_bytes: Some(1 << 30),
                         })
                     },
                 )
@@ -2024,6 +2095,10 @@ models (the --model word is optional with a model file: the file's architecture 
                 .map(|(at, m)| catalog::model_json(m, &outcome(at, m)))
                 .collect();
             assert!(entries[0]["pick"].is_object() && entries[1]["pick"].is_null());
+            // The entry is the contract's `/2` one: the pick's need, and a machine pick key that is
+            // null where no machine was asked.
+            assert_eq!(entries[0]["pick"]["need"], 1 << 30);
+            assert!(entries[0].get("machine_pick").is_some_and(Value::is_null));
             let machine_json = json!({"class": "ampere", "cards": []});
             let decided_order = [2usize, 0, 1];
             let run = |events: bool| {
@@ -2042,6 +2117,7 @@ models (the --model word is optional with a model file: the file's architecture 
             };
             let (lines, _) = run(true);
             let doc = recommend_document(machine_json.clone(), &entries, None);
+            assert_eq!(doc["schema"], "bloomery.recommend/2");
             let parsed: Vec<Value> = lines
                 .iter()
                 .map(|l| serde_json::from_str(l).expect("a line is JSON"))

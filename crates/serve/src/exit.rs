@@ -141,10 +141,23 @@ impl From<Code> for ExitCode {
 /// the caller's.
 #[must_use]
 pub fn refused(code: Code, message: &str, next: &[&[&str]]) -> ExitCode {
+    refused_short(code, message, next, None)
+}
+
+/// [`refused`] for a start that lacked room: the `error` event also carries the bytes the plan
+/// took, the room it had and the shortage, and the largest context that holds now when one does.
+#[must_use]
+pub fn refused_short(
+    code: Code,
+    message: &str,
+    next: &[&[&str]],
+    short: Option<event::Short>,
+) -> ExitCode {
     event::emit(&Event::Error {
         code,
         message,
         next,
+        short,
     });
     ExitCode::from(code)
 }

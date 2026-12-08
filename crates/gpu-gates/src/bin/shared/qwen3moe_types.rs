@@ -58,7 +58,7 @@ pub fn serve_default(split: &Split) -> Result<String, String> {
     let total = usize::try_from(chosen.total).map_err(|e| e.to_string())?;
     let line = chosen.line();
     let u = match chosen.plan {
-        q3place::ServeLoad::Whole(on) => q3place::Unplaced::Whole(on.card),
+        q3place::ServeLoad::Whole(on) => q3place::Unplaced::Whole(on.card, on.need),
         q3place::ServeLoad::Placed { q, .. } => q3place::Unplaced::Placed(q),
     };
     let how = held(split, &u, total, whole_refuses)?;
@@ -75,10 +75,10 @@ fn held(
     whole_refuses: bool,
 ) -> Result<String, String> {
     match u {
-        q3place::Unplaced::Whole(_) if whole_refuses => {
+        q3place::Unplaced::Whole(..) if whole_refuses => {
             Err("the whole load refuses the file, yet the answer is the whole load".into())
         }
-        q3place::Unplaced::Whole(_) => Ok("whole".into()),
+        q3place::Unplaced::Whole(..) => Ok("whole".into()),
         q3place::Unplaced::Placed(q) => {
             let plan = q
                 .plan(ctx, &PlanLevers::default())

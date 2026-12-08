@@ -1984,13 +1984,20 @@ use q3place::ServeLoad as Q3Load;
 
 impl Q3Load {
     /// The `plan` record a placed load prints before its open
-    /// ([`Body3::open`]); a whole load has none. The encoder's `vision_seat` record follows it
-    /// (a whole load's stands alone).
+    /// ([`Body3::open`]); a whole load has none, and notes the bytes its card's verdict asked
+    /// ([`Self::stage_need`]). The encoder's `vision_seat` record follows it (a whole load's
+    /// stands alone).
     fn print_plan(&self, levers: &Levers, vision: Option<&Opened>) -> Result<(), GateError> {
-        if let Q3Load::Placed { q, total, why, .. } = self {
-            let plan = q.plan(*total, &PlanLevers::from_levers(levers)?)?;
-            for line in q.records(&plan, *why)? {
-                line.eprint();
+        match self {
+            Q3Load::Placed { q, total, why, .. } => {
+                let plan = q.plan(*total, &PlanLevers::from_levers(levers)?)?;
+                for line in q.records(&plan, *why)? {
+                    line.eprint();
+                }
+            }
+            Q3Load::Whole(on) => {
+                let (host, cards, host_experts, paged) = on.noted();
+                bloomery_gpu_gates::start::note_need(host, &cards, host_experts, paged);
             }
         }
         vision_seat::print_seat(vision);
@@ -1999,11 +2006,19 @@ impl Q3Load {
 
     /// The plan's need, staged and noted as the open's records stage it later: a placed load's
     /// plan holds the host bytes and the paged bytes its `plan` line says, and the line a start
-    /// by name says its pick with is read before the open. A whole load has no need.
+    /// by name says its pick with is read before the open. A whole load opens with no plan and
+    /// prints no `need` record; it notes the bytes its card's whole-fit verdict asked
+    /// ([`q3place::WholeOn::noted`]), which its pick says.
     fn stage_need(&self, levers: &PlanLevers) -> Result<(), GateError> {
-        if let Q3Load::Placed { q, total, .. } = self {
-            // The record is printed by the open, with the plan's own.
-            let _staged = q3place::PlaceQ3::stage_need(&q.plan(*total, levers)?)?;
+        match self {
+            Q3Load::Placed { q, total, .. } => {
+                // The record is printed by the open, with the plan's own.
+                let _staged = q3place::PlaceQ3::stage_need(&q.plan(*total, levers)?)?;
+            }
+            Q3Load::Whole(on) => {
+                let (host, cards, host_experts, paged) = on.noted();
+                bloomery_gpu_gates::start::note_need(host, &cards, host_experts, paged);
+            }
         }
         Ok(())
     }

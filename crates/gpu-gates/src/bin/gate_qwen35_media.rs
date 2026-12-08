@@ -321,7 +321,7 @@ mod gate {
         };
         let file = Split::open(&seat.path).map_err(|e| format!("open {}: {e}", seat.path))?;
         match q3place::unplaced_qwen35(&file, &o)? {
-            Unplaced::Whole(card) => {
+            Unplaced::Whole(card, _) => {
                 Ok(Qwen35moeModel::open(Gpu::open_card(card.name, card.device)?, file, o)?)
             }
             Unplaced::Placed(_) => Err(format!(

@@ -116,6 +116,29 @@ pub fn tiers_json(tiers: &[Tier]) -> Value {
     )
 }
 
+/// What a refusal for lack of room says in bytes (`bloomery.recommend/2`'s start refusal): the bytes
+/// the plan takes of the memory it was short of, that memory's room now, and the largest context
+/// at which the same plan holds in that room, when the planner found one. The shortage is
+/// [`Short::short`], never a stored figure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Short {
+    /// The bytes the plan takes of the memory (weights, context, what the plan reserves).
+    pub need: u64,
+    /// The memory's room now.
+    pub room: u64,
+    /// The largest context (in the unit of the flag the refusal's `next` offers) at which the plan
+    /// holds in `room`; `None` when no context the engine takes does.
+    pub ctx_fits: Option<u64>,
+}
+
+impl Short {
+    /// `need` less `room`, 0 when the room holds it.
+    #[must_use]
+    pub fn short(&self) -> u64 {
+        self.need.saturating_sub(self.room)
+    }
+}
+
 /// One event.
 pub enum Event<'a> {
     /// A start by name's choice: `fields` are the line's keys after `schema` and `event`.
@@ -167,6 +190,9 @@ pub enum Event<'a> {
         message: &'a str,
         /// Argument lists that fix the refusal, each one runnable as it stands.
         next: &'a [&'a [&'a str]],
+        /// The bytes of a refusal for lack of room: `need`, `room`, `short` and, when a smaller
+        /// context holds now, `ctx_fits`.
+        short: Option<Short>,
     },
     /// The server ended; `exit` is the status the process leaves with.
     Stopped {
@@ -230,6 +256,7 @@ pub fn render(event: &Event<'_>) -> String {
             code,
             message,
             next,
+            short,
         } => {
             put("event", json!("error"));
             put("exit", json!(code.status()));
@@ -237,6 +264,14 @@ pub fn render(event: &Event<'_>) -> String {
             put("message", json!(message));
             put("hint", json!(code.hint()));
             put("next", json!(next));
+            if let Some(s) = short {
+                put("need", json!(s.need));
+                put("room", json!(s.room));
+                put("short", json!(s.short()));
+                if let Some(ctx) = s.ctx_fits {
+                    put("ctx_fits", json!(ctx));
+                }
+            }
         }
         Event::Stopped { cause, exit } => {
             put("event", json!("stopped"));
@@ -403,6 +438,7 @@ mod tests {
             code: Code::PortInUse,
             message: "port 8080 is taken",
             next: &[&["--port", "0"], &["--port", "8081"]],
+            short: None,
         });
         assert_eq!(v["exit"], 83, "{v}");
         assert_eq!(v["code"], "port-in-use", "{v}");
@@ -420,6 +456,49 @@ mod tests {
         assert_eq!(v["event"], "pick", "{v}");
         assert_eq!(v["variant"], "q4_k_m", "{v}");
         assert_eq!(v["schema"], SCHEMA, "{v}");
+    }
+
+    /// A refusal for lack of room carries the plan's bytes: `need`, `room`, the shortage as their
+    /// difference and, when the planner found one, `ctx_fits`; a refusal with no such figures
+    /// carries none of the four, and a room that holds the need is a shortage of 0, never a
+    /// negative. Mutant: `short` printed as `need`, or an absent `ctx_fits` printed as 0.
+    #[test]
+    fn a_refusal_for_lack_of_room_carries_its_bytes() {
+        let said = |short| {
+            parsed(&Event::Error {
+                code: Code::NoFit,
+                message: "too big",
+                next: &[],
+                short,
+            })
+        };
+        let v = said(Some(Short {
+            need: 30,
+            room: 12,
+            ctx_fits: Some(4096),
+        }));
+        assert_eq!(
+            (&v["need"], &v["room"], &v["short"], &v["ctx_fits"]),
+            (&json!(30), &json!(12), &json!(18), &json!(4096)),
+            "{v}"
+        );
+        let v = said(Some(Short {
+            need: 30,
+            room: 12,
+            ctx_fits: None,
+        }));
+        assert_eq!(v["short"], 18, "{v}");
+        assert!(v.get("ctx_fits").is_none(), "{v}");
+        let v = said(Some(Short {
+            need: 5,
+            room: 12,
+            ctx_fits: None,
+        }));
+        assert_eq!(v["short"], 0, "{v}");
+        let v = said(None);
+        for key in ["need", "room", "short", "ctx_fits"] {
+            assert!(v.get(key).is_none(), "{key}: {v}");
+        }
     }
 
     /// The lines of a `--recommend --events`: the machine and the count of rows to come, each

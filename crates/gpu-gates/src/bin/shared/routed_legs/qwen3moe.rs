@@ -73,7 +73,7 @@ fn arm(split: &Split, name: &'static str, ctx: usize, slots: usize) -> Result<Ar
     )
     .map_err(|e| outcome_of(e.as_ref()))
     {
-        Ok(q3place::Unplaced::Whole(_)) => {
+        Ok(q3place::Unplaced::Whole(..)) => {
             // The placed path at the same context: the probe the default
             // built on `a`'s card (`PlaceQ3::qwen3_on` lays out the same one
             // on the same reading; `Place::A` is the unresolved alias it

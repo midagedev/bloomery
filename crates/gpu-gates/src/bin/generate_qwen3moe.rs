@@ -408,6 +408,18 @@ fn dense_shortage_fits_the_default_context() {
 
 #[cfg(all(test, feature = "gpu"))]
 #[test]
+fn a_verdict_that_takes_the_load_hands_over_its_need() {
+    q3place::tests::a_verdict_that_takes_the_load_hands_over_its_need();
+}
+
+#[cfg(all(test, feature = "gpu"))]
+#[test]
+fn a_whole_load_notes_its_cards_need() {
+    q3place::tests::a_whole_load_notes_its_cards_need();
+}
+
+#[cfg(all(test, feature = "gpu"))]
+#[test]
 fn a_dense_header_plans_through_qwen35_on() {
     q3place::tests::a_dense_header_plans_through_qwen35_on();
 }

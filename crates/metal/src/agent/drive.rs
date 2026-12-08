@@ -13,6 +13,7 @@ use std::path::Path;
 
 use hf::RepoRef;
 use hf::catalog::Avail;
+use hf::catalog::recommend;
 use hf::fetch::Event as FetchEvent;
 use hf::source::Source;
 use serde_json::{Map, Value, json};
@@ -25,7 +26,7 @@ use super::NAME;
 use super::fit::{Fits, Unfit, Wants};
 use super::flags::{self, Agent, Args, USAGE};
 use super::pick::{
-    self, Asked, Machine, Offers, Outcome, PLACE, Plan, PlanRefusal, Row, Target, Why,
+    self, Asked, Machine, Offers, Outcome, PLACE, Plan, PlanRefusal, Room, Rooms, Row, Target, Why,
 };
 use super::progress::Tally;
 use super::refuse::{self, Out, Refusal};
@@ -201,7 +202,7 @@ fn choose(
     struct Ask<'w> {
         world: &'w mut dyn World,
         wants: &'w Wants,
-        free: u64,
+        rooms: Rooms,
         offers: Offers,
         failure: Option<Refusal>,
     }
@@ -216,9 +217,11 @@ fn choose(
             }
         }
 
-        fn probe(&mut self, row: &'static Row) -> Result<Plan, PlanRefusal> {
-            let planned = self.world.plan(row, self.wants, self.free);
-            if let Err(refusal) = &planned {
+        fn probe(&mut self, row: &'static Row, room: Room) -> Result<Plan, PlanRefusal> {
+            let planned = self.world.plan(row, self.wants, self.rooms.bytes(room));
+            // What the refusals offer is what holds in the room now: the machine's room is asked
+            // only for the word and the plan.
+            if let (Room::Now, Err(refusal)) = (room, &planned) {
                 self.offers.note(row, refusal);
             }
             planned
@@ -227,42 +230,15 @@ fn choose(
     let mut ask = Ask {
         world,
         wants,
-        free: machine.free_bytes(),
+        rooms: machine.rooms(),
         offers: Offers::default(),
         failure: None,
     };
-    let outcome = pick::pick(target, machine.cache_free, &mut ask);
+    let outcome = pick::pick(target, machine.cache_free, machine.rooms(), &mut ask);
     match ask.failure {
         Some(refusal) => Err(refusal),
         None => Ok((outcome, ask.offers)),
     }
-}
-
-/// One model's pick as the lines a person reads: the picked variant, or that nothing fits, then
-/// each rejected variant with its reason.
-fn model_text(entry: &Value) -> String {
-    let name = entry["name"].as_str().unwrap_or_default();
-    let pick = &entry["pick"];
-    let mut text = if pick.is_null() {
-        format!("{name}: nothing fits")
-    } else {
-        format!(
-            "{name}: {} ({}), place {}, ctx {}, {} bytes to download",
-            pick["variant"].as_str().unwrap_or_default(),
-            pick["source"].as_str().unwrap_or_default(),
-            pick["place"].as_str().unwrap_or_default(),
-            pick["ctx"],
-            pick["download"],
-        )
-    };
-    for rejected in entry["rejected"].as_array().into_iter().flatten() {
-        text.push_str(&format!(
-            "\n  {}: {}",
-            rejected["variant"].as_str().unwrap_or_default(),
-            rejected["why"].as_str().unwrap_or_default()
-        ));
-    }
-    text
 }
 
 /// The models of `entries` on stdout: the JSON contract's one document (`start` the argument list
@@ -276,7 +252,7 @@ fn print_models(
 ) {
     if !json {
         for entry in entries {
-            out.stdout(&model_text(entry));
+            out.stdout(&recommend::model_text(entry));
         }
         return;
     }
@@ -292,7 +268,7 @@ fn print_models(
 }
 
 /// The schema `--recommend --json` names.
-pub const RECOMMEND_SCHEMA: &str = "bloomery.recommend/1";
+pub const RECOMMEND_SCHEMA: &str = recommend::SCHEMA;
 
 /// `--recommend`: the pick of every model (or of the one `--model` names), printed; the exit is 0
 /// whether or not a model fits (each entry says).
@@ -354,7 +330,7 @@ fn dry_run(
     );
     match outcome.picked {
         Some(_) => Ok(0),
-        None => Err(no_pick(target, &outcome, &offers)),
+        None => Err(no_pick(target, &outcome, &offers, machine.free_bytes())),
     }
 }
 
@@ -362,7 +338,7 @@ fn dry_run(
 /// rejection with its reason, and what would fix it: the cache rows that would hold (`--ctx N`)
 /// when the plan said a count, else, for a variant the start named that does not fit, the next
 /// smaller one.
-fn no_pick(target: &Target, outcome: &Outcome, offers: &Offers) -> Refusal {
+fn no_pick(target: &Target, outcome: &Outcome, offers: &Offers, room: u64) -> Refusal {
     let why = pick::why_none(outcome);
     let (code, what) = match &why {
         Why::NotInRepo => (Code::NoModel, "no row of the model is in its repo"),
@@ -423,6 +399,9 @@ fn no_pick(target: &Target, outcome: &Outcome, offers: &Offers) -> Refusal {
         Code::NoFit => offers.fits,
         _ => None,
     };
+    if let (Code::NoFit, Some(need)) = (code, outcome.least_need_bytes()) {
+        refusal = refusal.lacking(need, room, offers.fits);
+    }
     if let Some(rows) = rows {
         refusal = refusal.offering(&["--ctx", &rows.to_string()]);
     } else if code == Code::NoFit
@@ -460,7 +439,7 @@ fn serve(
         let read = world.machine()?;
         let (outcome, offers) = choose(world, target, &read, wants)?;
         let Some(picked) = &outcome.picked else {
-            return Err(no_pick(target, &outcome, &offers));
+            return Err(no_pick(target, &outcome, &offers, read.free_bytes()));
         };
         let entry = pick::model_json(target.model, &outcome);
         let mut fields: Map<String, Value> = pick::pick_fields(picked);
@@ -509,7 +488,14 @@ fn serve(
         None => world.machine()?,
     };
     if let Err(unfit) = world.fits(&model.path, wants, machine.free_bytes()) {
-        return Err(with_smaller(unfit.refusal(), next_smaller.as_deref()));
+        // The room the file was judged against is the device's less the image tower's bytes.
+        let room = machine
+            .free_bytes()
+            .saturating_sub(wants.image.unwrap_or(0));
+        return Err(with_smaller(
+            unfit.refusal_at(room),
+            next_smaller.as_deref(),
+        ));
     }
 
     progress.phase(Phase::Load);
@@ -753,6 +739,7 @@ mod tests {
                 .map(|ctx| Plan {
                     ctx: Some(ctx as u64),
                     fit: Fit::Planned,
+                    need: row.bytes,
                 })
                 .map_err(|unfit| PlanRefusal::of(&unfit))
         }
@@ -790,6 +777,7 @@ mod tests {
                         code: refusal.code,
                         message: refusal.message.clone(),
                         next: refusal.next.clone(),
+                        short: refusal.short,
                     });
                 }
             };
@@ -820,6 +808,7 @@ mod tests {
                     code: refusal.code,
                     message: refusal.message.clone(),
                     next: refusal.next.clone(),
+                    short: refusal.short,
                 });
             }
             let config = ServerConfig {
@@ -988,7 +977,7 @@ mod tests {
         assert_eq!(out.port.load(Ordering::SeqCst), 0);
         assert!(!fake.calls.contains(&"resolve") && !fake.calls.contains(&"open"));
         let doc = document(&out);
-        assert_eq!(doc["schema"], "bloomery.recommend/1");
+        assert_eq!(doc["schema"], "bloomery.recommend/2");
         assert_eq!(doc["models"].as_array().map(Vec::len), Some(1));
         let pick = &doc["models"][0]["pick"];
         assert_eq!(pick["variant"], "mlx-4bit");
@@ -1105,7 +1094,7 @@ mod tests {
         assert_eq!(done, Some(0));
         assert!(out.events.is_empty());
         let doc = document(&out);
-        assert_eq!(doc["schema"], "bloomery.recommend/1");
+        assert_eq!(doc["schema"], "bloomery.recommend/2");
         let machine = &doc["machine"];
         assert_eq!(machine["class"], "apple");
         assert_eq!(machine["build"]["backend"], "metal");
@@ -1140,8 +1129,27 @@ mod tests {
         );
         for model in models {
             let keys: Vec<&String> = model.as_object().expect("an object").keys().collect();
-            assert_eq!(keys, ["name", "seat", "pick", "rejected"], "{model}");
+            assert_eq!(
+                keys,
+                ["name", "seat", "pick", "machine_pick", "rejected"],
+                "{model}"
+            );
+            let order: Vec<&str> = pick::models()
+                .iter()
+                .find(|m| m.name == model["name"])
+                .expect("a model of the table")
+                .rows
+                .iter()
+                .map(|r| r.variant)
+                .collect();
+            hf::catalog::recommend::check_entry(model, &order)
+                .expect("the entry keeps its figures");
         }
+        // Where the room now is the machine's, the machine's pick is the pick, with nothing short.
+        assert_eq!(qwen["machine_pick"]["variant"], "mlx-4bit");
+        assert_eq!(qwen["machine_pick"]["short"], 0);
+        assert_eq!(qwen["machine_pick"]["room"], 64 * GB);
+        assert_eq!(qwen["pick"]["need"], qwen["machine_pick"]["need"]);
     }
 
     /// The fit is judged by this Mac's memory: a set equal to the free bytes holds and one byte
@@ -1163,10 +1171,44 @@ mod tests {
         assert_eq!(done, Some(0), "no fit is an answer, not a refusal");
         let entry = &document(&out)["models"][0];
         assert!(entry["pick"].is_null(), "{entry}");
+        // It fits the machine (100 times the bytes), and not the room now by one byte.
+        assert_eq!(
+            entry["rejected"][0],
+            json!({"variant": "mlx-4bit", "why": "plan:no-fit-now"})
+        );
+        assert_eq!(entry["machine_pick"]["variant"], "mlx-4bit");
+        assert_eq!(
+            (
+                &entry["machine_pick"]["need"],
+                &entry["machine_pick"]["room"],
+                &entry["machine_pick"]["short"]
+            ),
+            (&json!(bytes), &json!(bytes - 1), &json!(1))
+        );
+        // The lines a person reads say it too, with the bytes short.
+        let mut fake = Fake::new(bytes - 1);
+        fake.machine.cards[0].total_bytes = 100 * bytes;
+        let (_, text) = start(&mut fake, "--recommend --model qwen3");
+        assert_eq!(
+            text.stdout[0].lines().next(),
+            Some("qwen3-30b-a3b-instruct-2507: nothing fits now")
+        );
+        assert!(
+            text.stdout[0].contains("fits this machine, not now: mlx-4bit")
+                && text.stdout[0].contains("1 bytes short of the room now"),
+            "{:?}",
+            text.stdout
+        );
+        // A machine that is no larger than the room now holds nothing more: `plan:no-fit`.
+        let mut fake = Fake::new(bytes - 1);
+        fake.machine.host_room = 100 * bytes;
+        let (_, out) = start(&mut fake, "--recommend --json --model qwen3");
+        let entry = &document(&out)["models"][0];
         assert_eq!(
             entry["rejected"][0],
             json!({"variant": "mlx-4bit", "why": "plan:no-fit"})
         );
+        assert!(entry["machine_pick"].is_null(), "{entry}");
         let (_, text) = start(&mut Fake::new(bytes), "--recommend --model qwen3");
         assert!(
             text.stdout[0].starts_with("qwen3-30b-a3b-instruct-2507: mlx-4bit "),
@@ -1392,6 +1434,31 @@ mod tests {
         assert_eq!(done, Some(80));
         assert_eq!(kinds(&out), ["error"]);
         assert!(document(&out)["models"][0]["pick"].is_null());
+        // The machine is no larger than the room now: no machine pick, the word is `plan:no-fit`,
+        // and the refusal says the plan's bytes, the room and the shortage.
+        assert!(document(&out)["models"][0]["machine_pick"].is_null());
+        assert_eq!(
+            document(&out)["models"][0]["rejected"][0]["why"],
+            "plan:no-fit"
+        );
+        let error = &parsed(&out)[0];
+        let need = 20_429_169_263_u64;
+        assert_eq!(
+            (&error["need"], &error["room"], &error["short"]),
+            (&json!(need), &json!(8 * GB), &json!(need - 8 * GB))
+        );
+        assert!(error.get("ctx_fits").is_none(), "{error}");
+        // The same model on a machine that holds it while other things hold the room now:
+        // `plan:no-fit-now` in the document the dry run prints, and the same bytes in the refusal.
+        let mut fake = Fake::new(8 * GB);
+        fake.machine.cards[0].total_bytes = 64 * GB;
+        let (done, out) = start(&mut fake, "--model qwen3.6-35b-a3b --dry-run --json");
+        assert_eq!(done, Some(80));
+        let entry = &document(&out)["models"][0];
+        assert_eq!(entry["rejected"][0]["why"], "plan:no-fit-now");
+        assert_eq!(entry["machine_pick"]["variant"], "mlx-4bit");
+        assert_eq!(entry["machine_pick"]["short"], need - 8 * GB);
+        assert_eq!(parsed(&out)[0]["short"], need - 8 * GB);
     }
 
     /// What goes wrong after the pick ends as its class too, each with one `error` event: the hub's

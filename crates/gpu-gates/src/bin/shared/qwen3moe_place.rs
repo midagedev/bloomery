@@ -969,6 +969,15 @@ impl Whole {
         matches!(self, Whole::Fits(_))
     }
 
+    /// The bytes the verdict asked of the card when it takes the whole load, which is what the
+    /// load takes: a pick says them as the plan's need. `None` when the verdict does not take it.
+    fn taken(&self) -> Option<u64> {
+        match self {
+            Whole::Fits(n) => Some(n.need),
+            Whole::Short(_) | Whole::Refused(_) => None,
+        }
+    }
+
     /// The need and what the card had, when the verdict has terms.
     fn terms(&self) -> Option<(u64, u64)> {
         match self {
@@ -1165,8 +1174,8 @@ impl PlaceQ3 {
     /// verdict does not take is refused by name with its terms.
     fn unplaced(self, ctx: usize, whole: &Whole) -> Result<Unplaced, GateError> {
         ubatch_pick::say(&whole.line(ctx));
-        if whole.fits() {
-            return Ok(Unplaced::Whole(self.place.card_specs()?[0]));
+        if let Some(need) = whole.taken() {
+            return Ok(Unplaced::Whole(self.place.card_specs()?[0], need));
         }
         let routed = inputs_model(&self.inputs)
             .tensors
@@ -1309,7 +1318,7 @@ fn unplaced_qwen35_records(
             None,
             Rule::Open,
         )
-        .map(|(card, _)| Unplaced::Whole(card));
+        .map(|(card, _, need)| Unplaced::Whole(card, need));
     }
     let at = share(o, o.ctx, seqs.slots);
     let probe = PlaceQ3::qwen35_records(
@@ -1390,6 +1399,24 @@ pub enum ServeLoad {
 pub struct WholeOn {
     pub card: CardSpec,
     pub ubatch: Option<usize>,
+    /// The bytes the whole-fit verdict asked of the card ([`WholeNeed::need`]): what a start by
+    /// name says this load takes ([`WholeOn::noted`]).
+    pub need: u64,
+}
+
+impl WholeOn {
+    /// What a whole load notes of its plan's need ([`bloomery_gpu_gates::start::note_need`]): no
+    /// host bytes, no paged bytes, and its card's bytes, which are what the whole-fit verdict
+    /// asked of it. The load opens with no plan and prints no `need` record, so this is the one
+    /// place its pick and its `--plan` line read the bytes from.
+    #[allow(
+        dead_code,
+        reason = "the serve seat notes it; the routed legs, the e2e gates and the types gate only decide"
+    )]
+    #[must_use]
+    pub fn noted(&self) -> (u64, Vec<(String, u64)>, u64, u64) {
+        (0, vec![(self.card.name.to_owned(), self.need)], 0, 0)
+    }
 }
 
 impl ServeLoad {
@@ -1477,7 +1504,7 @@ fn whole_dense(
     record_rows: usize,
     place: Option<Place>,
     rule: Rule,
-) -> Result<(CardSpec, usize), GateError> {
+) -> Result<(CardSpec, usize, u64), GateError> {
     if o.media && attention_only(&model::arch::spec(file)?.spec) {
         return Err("a trunk of attention layers alone takes no image input".into());
     }
@@ -1503,7 +1530,7 @@ fn whole_dense(
         Ok((whole, probe))
     })?;
     match probe.unplaced(o.ctx, &whole)? {
-        Unplaced::Whole(card) => Ok((card, ubatch)),
+        Unplaced::Whole(card, need) => Ok((card, ubatch, need)),
         Unplaced::Placed(_) => Err("a trunk with no routed expert was given a placed plan".into()),
     }
 }
@@ -1527,7 +1554,7 @@ pub fn dense_open35(file: &Split, o: Open35, place: Option<Place>) -> Result<Ope
     }
     let census = census()?;
     let rule = ubatch_rule(None)?;
-    let (_, ubatch) = whole_dense(
+    let (_, ubatch, _) = whole_dense(
         (file, &census),
         (&o, 1, Beside::default(), false),
         1,
@@ -1564,7 +1591,7 @@ pub fn whole_card_attention(
         Some(place),
         Rule::Open,
     )
-    .map(|(card, _)| Some(card))
+    .map(|(card, ..)| Some(card))
 }
 
 /// The serve seat's load of `slots` resident sequences at `total` positions,
@@ -1600,7 +1627,7 @@ pub fn serve_load(
             let read = model::arch::spec(split)?;
             if attention_only(&read.spec) {
                 let rule = ubatch_rule(o.ubatch)?;
-                let (card, ubatch) = whole_dense(
+                let (card, ubatch, need) = whole_dense(
                     (split, census),
                     (&open, slots, o.beside, o.draft),
                     record_rows,
@@ -1610,6 +1637,7 @@ pub fn serve_load(
                 return Ok(ServeLoad::Whole(WholeOn {
                     card,
                     ubatch: Some(ubatch),
+                    need,
                 }));
             }
             refuse_flag(o.ubatch, "a file placed by the plan")?;
@@ -1630,7 +1658,7 @@ pub fn serve_load(
             let read = model::arch::spec(split)?;
             if dense_ffn(&read.spec) {
                 let rule = ubatch_rule(o.ubatch)?;
-                let (card, ubatch) = whole_dense(
+                let (card, ubatch, need) = whole_dense(
                     (split, census),
                     (&open, slots, o.beside, o.draft),
                     record_rows,
@@ -1640,6 +1668,7 @@ pub fn serve_load(
                 return Ok(ServeLoad::Whole(WholeOn {
                     card,
                     ubatch: Some(ubatch),
+                    need,
                 }));
             }
             refuse_flag(o.ubatch, "a routed file")?;
@@ -1663,7 +1692,11 @@ pub fn serve_load(
         }
     };
     Ok(match unplaced {
-        Unplaced::Whole(card) => ServeLoad::Whole(WholeOn { card, ubatch: None }),
+        Unplaced::Whole(card, need) => ServeLoad::Whole(WholeOn {
+            card,
+            ubatch: None,
+            need,
+        }),
         Unplaced::Placed(q) => ServeLoad::Placed {
             q,
             total,
@@ -1809,8 +1842,9 @@ fn short_or(e: GateError) -> Result<Probe<ServeLoad>, GateError> {
 /// The load a run with `--place` unset takes ([`unplaced_qwen3`]), on `a`'s
 /// card ([`PlaceQ3::unplaced_on`]): the whole model, or the placed plan.
 pub enum Unplaced {
-    /// The whole-card load on this card, the one the verdict counted.
-    Whole(CardSpec),
+    /// The whole-card load on this card, the one the verdict counted, and the bytes that verdict
+    /// asked of the card ([`WholeNeed::need`]): what a pick says the load takes.
+    Whole(CardSpec, u64),
     /// The placed plan on `a`'s card: its `plan` record prints with
     /// `why=whole_does_not_fit` before the open.
     Placed(Box<PlaceQ3>),
@@ -1819,7 +1853,8 @@ pub enum Unplaced {
 /// The card of a whole-card load with no plan, opened by [`Gpu::open_card`]:
 /// such a load prints no `need` record, so the need hook has nothing to be
 /// asked about and is not (a load that does print one opens through
-/// [`Gpu::open_card_after_hook`]). A hook that is set says so on stderr.
+/// [`Gpu::open_card_after_hook`]); its pick and its `--plan` line say the bytes its
+/// verdict asked ([`WholeOn::noted`]). A hook that is set says so on stderr.
 #[allow(
     dead_code,
     reason = "generate_qwen3moe and the serve seat open their unset whole loads through it; the e2e gates include the planner without it"
@@ -1851,7 +1886,9 @@ pub fn open_unplaced_qwen3(
     emit: fn(Record),
 ) -> Result<Qwen3moeModel, GateError> {
     match unplaced_qwen3(&file, ctx, opts.kv)? {
-        Unplaced::Whole(card) => Ok(Qwen3moeModel::open(open_unplanned_card(card)?, file, opts)?),
+        Unplaced::Whole(card, _) => {
+            Ok(Qwen3moeModel::open(open_unplanned_card(card)?, file, opts)?)
+        }
         Unplaced::Placed(q) => {
             let plan = q.plan(ctx, &PlanLevers::from_levers(levers)?)?;
             for line in q.records(&plan, Some(WHY_NOT_WHOLE))? {
@@ -1875,7 +1912,7 @@ pub fn open_unplaced_qwen35(
     emit: fn(Record),
 ) -> Result<Qwen35moeModel, GateError> {
     match unplaced_qwen35(&file, &o)? {
-        Unplaced::Whole(card) => Ok(Qwen35moeModel::open(open_unplanned_card(card)?, file, o)?),
+        Unplaced::Whole(card, _) => Ok(Qwen35moeModel::open(open_unplanned_card(card)?, file, o)?),
         Unplaced::Placed(q) => {
             let plan = q.plan(o.ctx, &PlanLevers::from_levers(levers)?)?;
             for line in q.records(&plan, Some(WHY_NOT_WHOLE))? {
@@ -2297,6 +2334,72 @@ pub(super) mod tests {
         );
     }
 
+    /// The verdict that takes the whole load hands over the bytes it asked of the card, its `need`
+    /// (not its budget, a part of it, or none); a verdict that does not take the load hands over
+    /// nothing. Mutant: `taken` returns the verdict's `budget`.
+    #[allow(
+        dead_code,
+        reason = "`generate_qwen3moe`'s test calls it; every other bin that includes this file leaves it unused"
+    )]
+    pub(crate) fn a_verdict_that_takes_the_load_hands_over_its_need() {
+        let model = ModelTensors {
+            tensors: vec![ModelTensor {
+                name: "blk.0.ffn_up.weight".into(),
+                shard: 0,
+                layer: Some(0),
+                role: Role::DenseFfn,
+                ty: gguf::GgmlType::Q8_0,
+                dims: vec![256, 16],
+                file_bytes: 0,
+                gathered_rows: None,
+            }],
+            layers: 1,
+            experts: 0,
+            experts_used: 0,
+            bf16_words: |_| false,
+        };
+        let machine = workstation::placed_with_arena(workstation::A6000, 1, 0);
+        let mut card = machine.whole_card().expect("one card");
+        card.free_bytes = None;
+        let ctx = 4096;
+        let held = placement::whole_need(&model, &card, ctx, WholeLoad::Unchecked).unwrap();
+        assert!(held.fits() && held.need > 0);
+        assert_ne!(held.need, held.budget, "the figure is told from the budget");
+        assert_eq!(Whole::Fits(held.clone()).taken(), Some(held.need));
+        card.free_bytes = Some(held.need - 1);
+        let short = placement::whole_need(&model, &card, ctx, WholeLoad::Unchecked).unwrap();
+        assert!(!short.fits());
+        assert_eq!(Whole::Short(short).taken(), None);
+        assert_eq!(
+            Whole::Refused("a tensor no card format loads".into()).taken(),
+            None
+        );
+    }
+
+    /// A whole load notes the bytes its verdict asked as its card's bytes, with no host bytes and
+    /// none paged, so a pick by name reads `need` where the load prints no record. Mutant:
+    /// `noted` puts the bytes on the host.
+    #[allow(
+        dead_code,
+        reason = "`generate_qwen3moe`'s test calls it; every other bin that includes this file leaves it unused"
+    )]
+    pub(crate) fn a_whole_load_notes_its_cards_need() {
+        let on = WholeOn {
+            card: workstation::A6000,
+            ubatch: None,
+            need: 21_817_574_836,
+        };
+        assert_eq!(
+            on.noted(),
+            (
+                0,
+                vec![(workstation::A6000.name.to_owned(), 21_817_574_836)],
+                0,
+                0
+            )
+        );
+    }
+
     #[allow(
         dead_code,
         reason = "`generate_qwen3moe`'s test calls it; every other bin that includes this file leaves it unused"
@@ -2343,6 +2446,7 @@ pub(super) mod tests {
                     return Ok(Probe::Holds(ServeLoad::Whole(WholeOn {
                         card: workstation::A6000,
                         ubatch: None,
+                        need: need.need,
                     })));
                 }
                 let error = Whole::Short(need.clone()).dense_refusal(ctx as usize);

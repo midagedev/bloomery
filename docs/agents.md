@@ -103,13 +103,25 @@ while a long one runs, so `serve.log` tells an agent it is still working.
 
     bloomery-serve --recommend --json
 
-One JSON object on stdout, exit 0, schema `bloomery.recommend/1`:
+One JSON object on stdout, exit 0, schema `bloomery.recommend/2`:
 
-    {"schema":"bloomery.recommend/1","machine":{...},"models":[{"name":"...","seat":"...","pick":{...}|null,"rejected":[...]}]}
+    {"schema":"bloomery.recommend/2","machine":{...},"models":[{"name":"...","seat":"...","pick":{...}|null,"machine_pick":{...}|null,"rejected":[...]}]}
+
+`/2` adds keys to `/1` and changes none of the ones `/1` had; engines up to 0.4.5 print `/1`, and a client reads
+`/1` as a document with no `machine_pick`.
 
 `machine` names the build, the cards (`ordinal`, `name`, `cc`, `integrated`, `total`, `free`), the host room and the
-cache directory with its free bytes. Each model has a `pick`, the variant this machine runs fastest, or `null` when
-none fits. A pick is:
+cache directory with its free bytes. Each model has two answers, because "fits this machine" and "fits right now" are
+not the same question:
+
+- `pick`: the variant this machine runs fastest **in the room it has now** (`free`, less what other programs hold),
+  or `null` when none holds now.
+- `machine_pick`: the best verified variant that holds on **this machine with nothing else holding the room**: on a
+  Mac the Metal working set (the `total` the machine object prints); on a CUDA seat each card's total memory and the
+  host's total memory (or the smallest cgroup `memory.max`). `null` when no verified variant fits even the empty
+  machine. When `pick` is not `null`, `machine_pick` is the same variant or a better-ranked one, never a smaller model.
+
+A `pick` is:
 
 | Field | Meaning |
 |---|---|
@@ -122,15 +134,49 @@ none fits. A pick is:
 | `paged` | weight bytes paged from NVMe; 0 when the cards and host memory hold the model |
 | `tiers` | where the plan puts the weights, as the plan event below says it; absent when the seat's plan states none |
 | `fit` | `planned`: the server's own plan ran on the file's header; `estimate`: decided from file size alone |
+| `need` | the bytes the plan takes of the room it was judged against: weights, context and what the plan reserves (on a CUDA seat the host's bytes and every card's together); `null` only where the plan states none (no seat of a pick says `null` today: a whole-card load on the qwen3 seat says the bytes its card's whole-fit verdict asked, and the Mac's estimate says its set's bytes); the `need`, `room` and `short` of a `machine_pick` that the room now refused are `null` when the refusal names no bytes |
+
+A `machine_pick` has the same keys, and three more that say how far it is from starting now:
+
+| Field | Meaning |
+|---|---|
+| `need` | the bytes its plan takes, as above |
+| `room` | the room now it was compared with: on a Mac the free bytes; on a CUDA seat `need` less `short` |
+| `short` | `max(0, need - room)`. 0 means it starts now: this is the `pick` |
+
+Read the two together. `pick` non-null: start it. `pick` null and `machine_pick` non-null: the model fits this machine
+and not now; `short` bytes would have to be freed (close programs, or on a CUDA seat stop the process that holds the
+card), and `plan:no-fit-now` below says it for the row. Both null: no verified variant of this model runs here at all.
 
 `rejected` lists every other variant with one `why` word: `explicit-only` (Q8_0, Q6_K and Q5_K_M start only when
 named), `unverified` (no gate runs the file; the row has `"verified":false`), `not-in-repo`, `offline-uncached`,
 `disk-short`, `needs-download` (the server plans this checkpoint folder only from its whole files, which the cache does
 not hold: it cannot be planned before the download, so `--model NAME:VARIANT --dry-run` cannot either),
-`plan:CODE` (the plan refused it), `host` or `paged` (it holds, but a lower-ranked variant holds
-faster), `ranked-below` (a better-ranked variant was picked, and this one would not hold faster). A `ranked-below`
-variant may not have been planned: the pick does not read the file list or the header of a variant that cannot beat
-the one it holds. To see whether it fits, plan it by name: `bloomery-serve --model NAME:VARIANT --dry-run --json`.
+`plan:no-fit` (the plan refuses it **on this machine even empty**), `plan:no-fit-now` (it fits the machine and not the
+room now: see `machine_pick`), `plan:CODE` (the plan refused it for another reason), `host` or `paged` (it holds, but a
+lower-ranked variant holds faster), `ranked-below` (a better-ranked variant was picked, and this one would not hold
+faster). A `ranked-below` variant may not have been planned: the pick does not read the file list or the header of a
+variant that cannot beat the one it holds. To see whether it fits, plan it by name:
+`bloomery-serve --model NAME:VARIANT --dry-run --json`. A `--dry-run` prints the same `pick`, `machine_pick` and
+`need` figures as `--recommend` does for that model.
+
+A worked example, this section's own run on a MacBook Pro (M4 Pro, 48 GB; `machine.cards[0].total` 40,200,896,512,
+`free` 13,984,251,904; `bloomery-serve-metal --recommend --json`, 0.4.6, 2026-12-08, 24.7 s with a cold header cache).
+The bytes are the plan's and the live free bytes, as the document printed them:
+
+| Model | `pick` | `machine_pick` | `need` | `room` | `short` | `rejected` |
+|---|---|---|---:|---:|---:|---|
+| `lfm3-1.7b` | `mlx-4bit` | `mlx-4bit` | 2,198,083,828 | 13,984,251,904 | 0 | |
+| `qwen3-30b-a3b-instruct-2507` | `null` | `mlx-4bit` | 20,771,655,428 | 13,984,251,904 | 6,787,403,524 | `mlx-4bit: plan:no-fit-now` |
+| `qwen3-coder-30b-a3b-instruct` | `null` | `mlx-4bit` | 20,771,655,428 | 13,984,251,904 | 6,787,403,524 | `mlx-4bit: plan:no-fit-now` |
+| `qwen3.8-27b` | `null` | `mlx-4bit` | 21,817,574,836 | 13,984,251,904 | 7,833,322,932 | `mlx-4bit: plan:no-fit-now` |
+| `inkling-2-mini` | `null` | `mlx-4bit` | 17,334,678,817 | 13,984,251,904 | 3,350,426,913 | `mlx-4bit: plan:no-fit-now` |
+| `qwen3.6-35b-a3b` | `null` | `null` | | | | `mlx-4bit: disk-short`, GGUF rows `unverified` |
+| `ornith-1.5-35b-a3b`, `minicpm-v-4.7-35b-a3b`, `sage-a1.5` | `null` | `null` | | | | `Q4_K_M: unverified` |
+
+Before `/2` the five models in the middle were all `plan:no-fit`, the word that also meant "never on this Mac". Now
+the document says they fit this Mac and are 3.4 to 7.8 GB short of the room now. `qwen3.6-35b-a3b` is a different
+case: the cache's drive has less free than the download, which `disk-short` says and no memory freed helps.
 
 The models are picked side by side, so the document comes when the slowest model is decided. To show rows as they are
 decided, ask for the stream:
@@ -164,7 +210,9 @@ not a wait.
 The rows are picked in parallel: each model's rows in rank order, up to `BLOOMERY_PICK_JOBS` plan children at once
 (unset: a quarter of the physical cores, 1 to 8; 1 runs them one after another). Each child is handed the cards the server read once (with what each card has free once a process holds it, which is
 what a plan that holds its card reads) and the host room, so the children do not count each other's contexts or
-memory, and the picks do not depend on the number of children. The server's own `--plan --json` children are the same program as a start's plan.
+memory, and the picks do not depend on the number of children. A row the room now refuses for lack of room is asked
+once more, in a child handed the same cards with their whole memory free and the host's whole memory
+(`machine_pick`); a row that holds now at the cards' tier is not asked again. The server's own `--plan --json` children are the same program as a start's plan.
 
 On one RTX 5090 (Windows 11, 2026-12-01) `--recommend --json` took 2.0 s with the cache warm and 6.5 s on a new cache
 folder, and the `machine` line of `--events` came 0.14 s after the start. The first run of a new build also waits for
@@ -293,6 +341,20 @@ with the driver's message. Both servers end so.
 
 The `error` event's `next` is a list of argument lists, each runnable as it stands after `bloomery-serve`, for example
 `["--model","qwen3.8-flash-next:UD-Q3_K_XL"]` for a `no-fit`.
+
+A `no-fit` that is a lack of room (not an architecture the plan does not run) also says how much, in bytes, in the room
+the start had now: `need`, the bytes the plan takes (what `need` is in a pick); `room`, the room it was judged against;
+`short`, `max(0, need - room)`; and, when a smaller context holds, `ctx_fits`: the largest context at which this
+variant's plan holds in that room, in the unit of the flag its `next` offers (`--ctx-size`, or `--slot-ctx` at a
+seat that counts a slot's share). `ctx_fits` is absent when no context at or above the engine's floor holds. The
+keys come after `next`; `exit` and `code` are as before. A client that reads `short` knows whether to free memory
+(`--recommend` says whether the model fits the machine at all) or to take the `ctx_fits` it was handed.
+
+For the Mac of the example above, `bloomery-serve-metal --model qwen3-coder-30b-a3b-instruct --dry-run --json`
+(2026-12-08) ends with the document and this event, the same `need`, `room` and `short` its `machine_pick` printed
+(the free bytes move between runs); no `ctx_fits`, since the weights alone are more than the room:
+
+    {"schema":"bloomery.event/1","event":"error","exit":80,"code":"no-fit","message":"...","hint":"...","next":[],"need":20771655428,"room":13703675904,"short":7067979524}
 
 ## Use the server
 

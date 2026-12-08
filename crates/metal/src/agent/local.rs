@@ -59,6 +59,9 @@ pub struct Hub {
     client: Client,
     root: PathBuf,
     repos: BTreeMap<&'static str, Repo>,
+    /// The file or folder each row was planned from, by repo and variant: a row planned in two
+    /// rooms (the room now and the machine's) reads its header from the hub once.
+    headers: BTreeMap<(&'static str, &'static str), PathBuf>,
 }
 
 impl Hub {
@@ -77,6 +80,7 @@ impl Hub {
             root: client.root.clone(),
             client,
             repos: BTreeMap::new(),
+            headers: BTreeMap::new(),
         }
     }
 
@@ -140,8 +144,19 @@ impl Hub {
 
     /// The file or folder the plan of `row` reads: the cache's own when it holds the whole set,
     /// else a header-only copy under the cache's `headers` directory (the headers are read again
-    /// on every pick, since `main` moves).
-    fn header(&mut self, row: &Row) -> Result<PathBuf, String> {
+    /// on every pick, since `main` moves, and once in a pick: a row asked in two rooms is read
+    /// once).
+    fn header(&mut self, row: &'static Row) -> Result<PathBuf, String> {
+        if let Some(path) = self.headers.get(&(row.repo, row.variant)) {
+            return Ok(path.clone());
+        }
+        let path = self.read_header(row)?;
+        self.headers.insert((row.repo, row.variant), path.clone());
+        Ok(path)
+    }
+
+    /// [`Hub::header`], read from the hub.
+    fn read_header(&mut self, row: &Row) -> Result<PathBuf, String> {
         let root = self.root.clone();
         let repo = self.repo(row.repo).map_err(|e| e.to_string())?;
         // Where no listing could be read the verified files are all there is.
@@ -309,6 +324,7 @@ where
             Ok(fits) => Ok(Plan {
                 ctx: Some(u64::try_from(fits.ctx).unwrap_or(u64::MAX)),
                 fit: catalog::Fit::Planned,
+                need: fits.held_bytes,
             }),
             Err(unfit) => {
                 if !matches!(unfit, Unfit::NoFit { .. } | Unfit::PastLimit { .. }) {
@@ -576,14 +592,19 @@ mod tests {
         let plan = local
             .plan(&GGUF_ROW, &wants, u64::MAX)
             .expect("the row is planned");
+        let copy = remote::headers_dir(&root, GGUF_REPO, REVISION).join(SHARD);
+        // The plan's need is the bytes the file's own fit check holds at those rows.
+        let held = fit::of_path(&copy, &wants, CTX_DEFAULT, u64::MAX)
+            .expect("the copy fits an unbounded room")
+            .held_bytes;
         assert_eq!(
             plan,
             Plan {
                 ctx: Some(4096),
-                fit: catalog::Fit::Planned
+                fit: catalog::Fit::Planned,
+                need: held,
             }
         );
-        let copy = remote::headers_dir(&root, GGUF_REPO, REVISION).join(SHARD);
         assert!(copy.exists(), "{}", copy.display());
         assert!(
             verified_entries(&root, GGUF_REPO)
@@ -623,7 +644,8 @@ mod tests {
             held,
             Plan {
                 ctx: None,
-                fit: catalog::Fit::Estimate
+                fit: catalog::Fit::Estimate,
+                need: total,
             }
         );
         assert!(

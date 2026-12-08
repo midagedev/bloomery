@@ -30,7 +30,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 
-use hf::catalog::{self, Avail, CatalogRef, Kind, Machine, Model, Outcome, Plan, Refusal, Row};
+use hf::catalog::{
+    self, Avail, CatalogRef, Kind, Machine, Model, Outcome, Plan, Refusal, Row, recommend,
+};
 use hf::fetch::{Client, NOT_THERE_HINT, verified_entries};
 use hf::{Entry, HfError};
 
@@ -63,6 +65,26 @@ pub struct Pool<'a> {
     /// `/proc/meminfo` itself: the siblings' own memory is not counted in it. `None` leaves each
     /// child to read its own.
     pub host_room: Option<u64>,
+    /// The machine with nothing else holding its room, which the pick asks again of each row the
+    /// room now refuses for lack of room ([`recommend::decide`]): the document says which models
+    /// fit the machine and not now. `None` asks no machine and prints `machine_pick` null
+    /// (a start by name that serves, which has no use for it).
+    pub machine: Option<MachineRoom<'a>>,
+}
+
+/// What a plan child is handed to plan the machine with nothing else holding it.
+pub struct MachineRoom<'a> {
+    /// The census text of the cards whole ([`crate::gpu_census::empty_given_text`]).
+    pub census: &'a (dyn Fn() -> Result<String, String> + Sync),
+    /// The host's capacity in bytes ([`model::placement::workstation::host_capacity_read`]).
+    pub host_room: u64,
+}
+
+/// The room a plan is asked in: the room now, or the machine's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    Now,
+    Machine,
 }
 
 /// The plan children a `--recommend` runs at once on a machine of `cores` physical cores when
@@ -204,6 +226,9 @@ struct Reader<'a> {
     /// Set once a model's pick has failed: the others stop asking.
     stop: &'a AtomicBool,
     repos: BTreeMap<(String, String), Repo>,
+    /// The file or folder each row was planned from, by repo and variant: a row asked in two rooms
+    /// reads its header from the hub once.
+    headers: BTreeMap<(String, String), PathBuf>,
     /// The first failure of a read that has no row to blame; it ends the pick.
     failure: Option<GateError>,
 }
@@ -256,9 +281,20 @@ impl Reader<'_> {
         self.repo(row)?.avail(row, root)
     }
 
+    /// The file or folder the seat plans `row` from ([`Reader::read_header`]), read once.
+    fn header(&mut self, row: &Row) -> Result<PathBuf, GateError> {
+        let key = (row.repo.to_owned(), row.variant.to_owned());
+        if let Some(path) = self.headers.get(&key) {
+            return Ok(path.clone());
+        }
+        let path = self.read_header(row)?;
+        self.headers.insert(key, path.clone());
+        Ok(path)
+    }
+
     /// The file or folder the seat plans `row` from: the cache's own when it holds the whole set,
     /// else a header-only copy.
-    fn header(&mut self, row: &Row) -> Result<PathBuf, GateError> {
+    fn read_header(&mut self, row: &Row) -> Result<PathBuf, GateError> {
         let (client, root, meta) = (self.client, self.root, self.meta);
         let revision = self.revision_of(row);
         let repo = self.repo(row)?;
@@ -292,39 +328,52 @@ impl Reader<'_> {
         sparse(client, root, meta, row, &revision, &files)
     }
 
-    /// The seat's plan of `row` as a rejection or a plan.
-    fn probe(&mut self, row: &'static Row, exe: &Path, flags: &[String]) -> Result<Plan, Refusal> {
+    /// The seat's plan of `row` in `room`, as a rejection or a plan.
+    fn probe(
+        &mut self,
+        row: &'static Row,
+        exe: &Path,
+        flags: &[String],
+        room: Room,
+    ) -> Result<Plan, Refusal> {
         if self.stop.load(Ordering::Relaxed) {
-            return Err(Refusal {
-                code: "probe".to_owned(),
-                need_bytes: None,
-            });
+            return Err(Refusal::of_code("probe"));
         }
         eprintln!(
-            "bloomery-serve: pick: planning {}:{}",
-            row.repo, row.variant
+            "bloomery-serve: pick: planning {}:{}{}",
+            row.repo,
+            row.variant,
+            if room == Room::Machine {
+                " on the machine, nothing else holding it"
+            } else {
+                ""
+            }
         );
         let header = match self.header(row) {
             Ok(path) => path,
             Err(e) if e.downcast_ref::<NeedsDownload>().is_some() => {
                 eprintln!("bloomery-serve: pick: {}:{}: {e}", row.repo, row.variant);
-                return Err(Refusal {
-                    code: catalog::NEEDS_DOWNLOAD.to_owned(),
-                    need_bytes: None,
-                });
+                return Err(Refusal::of_code(catalog::NEEDS_DOWNLOAD));
             }
             Err(e) => {
                 eprintln!("bloomery-serve: pick: {}:{}: {e}", row.repo, row.variant);
-                return Err(Refusal {
-                    code: "header".to_owned(),
-                    need_bytes: None,
-                });
+                return Err(Refusal::of_code("header"));
             }
         };
         let asked = std::time::Instant::now();
         let place = self.slots.take(self.priority);
         let waited = asked.elapsed();
-        let plan = run_plan(exe, &header, flags, self.pool);
+        let plan = match (room, &self.pool.machine) {
+            (Room::Machine, Some(machine)) => run_plan(
+                exe,
+                &header,
+                flags,
+                Some(machine.census),
+                Some(machine.host_room),
+            ),
+            (Room::Machine, None) => Err(Refusal::of_code("probe")),
+            (Room::Now, _) => run_plan(exe, &header, flags, self.pool.census, self.pool.host_room),
+        };
         drop(place);
         eprintln!(
             "bloomery-serve: pick: {}:{}: waited {:.2} s for a place, planned in {:.2} s",
@@ -406,13 +455,16 @@ fn last_line(stderr: &[u8]) -> String {
 
 /// `exe -m header <flags> --plan --json`, and its answer: the plan or its refusal; a child that
 /// cannot be run or gives no plan line is the refusal `probe`, with the cause on stderr.
-fn run_plan(exe: &Path, header: &Path, flags: &[String], pool: &Pool<'_>) -> Result<Plan, Refusal> {
+fn run_plan(
+    exe: &Path,
+    header: &Path,
+    flags: &[String],
+    census: Option<&(dyn Fn() -> Result<String, String> + Sync)>,
+    host_room: Option<u64>,
+) -> Result<Plan, Refusal> {
     let failed = |why: String| {
         eprintln!("bloomery-serve: pick: {why}");
-        Refusal {
-            code: "probe".to_owned(),
-            need_bytes: None,
-        }
+        Refusal::of_code("probe")
     };
     let mut child = Command::new(exe);
     child
@@ -423,11 +475,11 @@ fn run_plan(exe: &Path, header: &Path, flags: &[String], pool: &Pool<'_>) -> Res
         .env_remove("BLOOMERY_REF_MODEL")
         // The pick's own lever: a child that reads it would note it as not applied.
         .env_remove(bloomery_levers::PICK_JOBS);
-    match pool.census {
+    match census {
         Some(census) => child.env(crate::gpu_census::GIVEN, census().map_err(failed)?),
         None => child.env_remove(crate::gpu_census::GIVEN),
     };
-    if let Some(room) = pool.host_room {
+    if let Some(room) = host_room {
         child.env(bloomery_levers::HOST_ROOM, room.to_string());
     }
     let out = os::output(&mut child).map_err(|e| failed(format!("{}: {e}", exe.display())))?;
@@ -554,6 +606,7 @@ fn choose_in(
         pool,
         stop,
         repos: BTreeMap::new(),
+        headers: BTreeMap::new(),
         failure: None,
     });
     let mut avail = |row: &'static Row| -> Avail {
@@ -572,9 +625,26 @@ fn choose_in(
         }
     };
     let mut probe = |row: &'static Row| -> Result<Plan, Refusal> {
-        reader.borrow_mut().probe(row, &env.exe, ask.flags)
+        reader
+            .borrow_mut()
+            .probe(row, &env.exe, ask.flags, Room::Now)
     };
-    let outcome = catalog::pick(ask.target, ask.machine, &mut avail, &mut probe);
+    let outcome = if pool.machine.is_some() {
+        let mut on_machine = |row: &'static Row| -> Result<Plan, Refusal> {
+            reader
+                .borrow_mut()
+                .probe(row, &env.exe, ask.flags, Room::Machine)
+        };
+        recommend::decide(
+            ask.target,
+            ask.machine,
+            &mut avail,
+            &mut probe,
+            &mut on_machine,
+        )
+    } else {
+        catalog::pick(ask.target, ask.machine, &mut avail, &mut probe)
+    };
     match reader.into_inner().failure {
         Some(e) => Err(e),
         None => Ok(outcome),
@@ -726,7 +796,8 @@ mod tests {
             &ok,
             Path::new("/h/m.gguf"),
             &["--ctx-size".to_owned(), "99".to_owned()],
-            &NONE,
+            None,
+            None,
         );
         assert_eq!(
             got,
@@ -738,25 +809,28 @@ mod tests {
                 paged_bytes: 0,
                 tiers: None,
                 fit: catalog::Fit::Planned,
+                need_bytes: None,
             })
         );
         let refused = script(
             &d,
             "refused",
-            r#"echo '{"schema":"bloomery.plan/1","refused":{"code":"no-fit","message":"m","need":5}}'; exit 80"#,
+            r#"echo '{"schema":"bloomery.plan/1","refused":{"code":"no-fit","message":"m","need":5,"room":3,"ctx_fits":2048}}'; exit 80"#,
         );
         assert_eq!(
-            run_plan(&refused, Path::new("/h/m.gguf"), &[], &NONE),
+            run_plan(&refused, Path::new("/h/m.gguf"), &[], None, None),
             Err(Refusal {
                 code: "no-fit".to_owned(),
-                need_bytes: Some(5)
+                need_bytes: Some(5),
+                room_bytes: Some(3),
+                ctx_fits: Some(2048),
             })
         );
         let silent = script(&d, "silent", "echo boom >&2; exit 3");
-        let got = run_plan(&silent, Path::new("/h/m.gguf"), &[], &NONE).expect_err("no line");
+        let got = run_plan(&silent, Path::new("/h/m.gguf"), &[], None, None).expect_err("no line");
         assert_eq!((got.code.as_str(), got.need_bytes), ("probe", None));
-        let missing =
-            run_plan(&d.join("absent"), Path::new("/h/m.gguf"), &[], &NONE).expect_err("absent");
+        let missing = run_plan(&d.join("absent"), Path::new("/h/m.gguf"), &[], None, None)
+            .expect_err("absent");
         assert_eq!(missing.code, "probe");
         // The child is told the header and the user's flags, then the plan flags.
         let args = script(&d, "args", r#"echo "$@" > "$0.args"; exit 1"#);
@@ -764,7 +838,8 @@ mod tests {
             &args,
             Path::new("/h/m.gguf"),
             &["--parallel".to_owned(), "2".to_owned()],
-            &NONE,
+            None,
+            None,
         );
         assert_eq!(
             std::fs::read_to_string(d.join("args.args"))
@@ -783,6 +858,7 @@ mod tests {
         let model = catalog::find("qwen3.8-flash-next").expect("model");
         let rejected = |whys: Vec<Reason>| Outcome {
             picked: None,
+            machine_picked: None,
             rejected: whys
                 .into_iter()
                 .zip(model.rows)
@@ -792,6 +868,8 @@ mod tests {
         let plan = |code: &str| Reason::Plan {
             code: code.to_owned(),
             need_bytes: Some(1),
+            room_bytes: None,
+            ctx_fits: None,
         };
         assert_eq!(why_none(&rejected(vec![])), Why::NoFit);
         assert_eq!(
@@ -891,6 +969,7 @@ mod tests {
             pool: &pool,
             stop: &stop,
             repos: BTreeMap::new(),
+            headers: BTreeMap::new(),
             failure: None,
         };
         reader.repos.insert(
@@ -1111,6 +1190,7 @@ fi"#,
         children: 1,
         census: None,
         host_room: None,
+        machine: None,
     };
 
     fn big_machine() -> catalog::Machine {
@@ -1137,6 +1217,7 @@ fi"#,
                 children,
                 census: Some(&|| Ok("[]".to_owned())),
                 host_room: Some(12345),
+                machine: None,
             };
             std::fs::remove_file(hub.dir.join("child.log")).ok();
             // The children rendezvous: each waits for the others the pool lets overlap.
@@ -1186,6 +1267,68 @@ fi"#,
         std::fs::remove_dir_all(&hub.dir).expect("clean");
     }
 
+    /// A pick given the machine's room asks each row the room now refuses once more, in a child
+    /// handed the machine's census and the host's capacity, and no other row: the rows that hold
+    /// now at the cards' tier are not asked again. The refused rows are the odd-numbered models'
+    /// (the script refuses them in every room), so each says `plan:no-fit` and has no machine
+    /// pick. Mutant: a machine ask handed the room now's census, or one that asks every row twice.
+    #[test]
+    fn the_machine_is_asked_only_the_rows_the_room_now_refused() {
+        let hub = Scripted::new("machine-room", 4);
+        let targets = hub.targets();
+        let machine = big_machine();
+        let asks = hub.asks(&targets, &machine, false);
+        let pool = Pool {
+            children: 1,
+            census: Some(&|| Ok("[now]".to_owned())),
+            host_room: Some(111),
+            machine: Some(MachineRoom {
+                census: &|| Ok("[machine]".to_owned()),
+                host_room: 777,
+            }),
+        };
+        let mut got: Vec<Option<Outcome>> = vec![None; asks.len()];
+        each_in(
+            Ok(hub.env.clone()),
+            &asks,
+            &pool,
+            || {},
+            &mut |i, answer| got[i] = Some(answer.expect("a pick")),
+        );
+        let census = std::fs::read_to_string(hub.dir.join("child.census")).expect("census");
+        let on_machine = census.lines().filter(|l| *l == "[machine] 777").count();
+        let now = census.lines().filter(|l| *l == "[now] 111").count();
+        assert_eq!(on_machine + now, census.lines().count(), "{census}");
+        let refused_rows: usize = got
+            .iter()
+            .flatten()
+            .map(|o| {
+                o.rejected
+                    .iter()
+                    .filter(|r| matches!(&r.why, catalog::Reason::Plan { code, .. } if code == "no-fit"))
+                    .count()
+            })
+            .sum();
+        assert!(
+            refused_rows > 0,
+            "the script refuses the odd-numbered models"
+        );
+        assert_eq!(
+            on_machine, refused_rows,
+            "each refused row asked once of the machine"
+        );
+        for outcome in got.iter().flatten() {
+            match &outcome.picked {
+                Some(held) => {
+                    let wide = outcome.machine_picked.as_ref().expect("a machine pick");
+                    assert_eq!(wide.row.variant, held.row.variant);
+                }
+                None => assert!(outcome.machine_picked.is_none()),
+            }
+        }
+        std::fs::remove_dir_all(&hub.dir).expect("clean");
+    }
+
     /// The first thing a `--recommend` does is `started`, before the hub is asked anything, and
     /// the hub is asked afterwards.
     #[test]
@@ -1202,6 +1345,7 @@ fi"#,
                 children: 2,
                 census: None,
                 host_room: None,
+                machine: None,
             },
             || at_start = Some((hub.calls("hub.calls"), hub.calls("child.log"))),
             &mut |_, answer| {
@@ -1241,6 +1385,7 @@ fi"#,
                 children: 2,
                 census: None,
                 host_room: None,
+                machine: None,
             },
             || {},
             &mut |i, answer| {
@@ -1261,6 +1406,7 @@ fi"#,
                 children: 1,
                 census: None,
                 host_room: None,
+                machine: None,
             },
             || {},
             &mut |_, answer| {
@@ -1357,6 +1503,7 @@ fi"#,
                 pool: &pool,
                 stop: &stop,
                 repos: BTreeMap::new(),
+                headers: BTreeMap::new(),
                 failure: None,
             };
             reader.repos.insert(
@@ -1367,7 +1514,7 @@ fi"#,
                 },
             );
             reader
-                .probe(row, Path::new("/never-run"), &[])
+                .probe(row, Path::new("/never-run"), &[], Room::Now)
                 .expect_err("no plan")
                 .code
         };

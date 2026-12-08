@@ -23,6 +23,28 @@ pub fn host_available() -> Result<u64, String> {
     host_available_read().map(|(bytes, _)| bytes)
 }
 
+/// The most host memory this machine can give a room ([`host_capacity`]): its
+/// total memory, or the smallest cgroup v2 `memory.max` above this process.
+/// What `--recommend` plans the machine's pick against: the room the host has
+/// with nothing else holding it, which no reading of what is free now
+/// ([`host_available`]) can say. `BLOOMERY_HOST_ROOM` plays no part: it sets a
+/// room now, and this is the machine.
+pub fn host_capacity_read() -> Result<u64, String> {
+    os::page_bytes().map_err(|e| e.to_string())?;
+    let memory = os::host_memory().map_err(|e| e.to_string())?;
+    let levels = cgroup_levels()?;
+    let texts: Vec<CgroupLevel<'_>> = levels
+        .iter()
+        .map(|(path, max, current, stat)| CgroupLevel {
+            path,
+            max,
+            current,
+            stat,
+        })
+        .collect();
+    host_capacity(memory.total_bytes, platform_total(), &texts).map(|c| c.bytes)
+}
+
 /// [`host_available`] with the reading that decided ([`HostRead`]), for
 /// every refusal and line that prints the bytes to name.
 pub fn host_available_read() -> Result<(u64, HostRead), String> {

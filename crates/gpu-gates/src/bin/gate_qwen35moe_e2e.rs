@@ -3306,7 +3306,7 @@ mod gate {
         };
         let whole = matches!(
             q3place::unplaced_qwen35(&file, &o)?,
-            q3place::Unplaced::Whole(_)
+            q3place::Unplaced::Whole(..)
         );
         println!("memguard quiet: whole decision {whole} {}", verdict(whole));
         let gpu = bloomery_gpu::Gpu::new()?;
@@ -3335,7 +3335,7 @@ mod gate {
         drop(gpu);
         let whole_again = matches!(
             q3place::unplaced_qwen35(&file, &o)?,
-            q3place::Unplaced::Whole(_)
+            q3place::Unplaced::Whole(..)
         );
         println!(
             "memguard released: whole decision {whole_again} {}",

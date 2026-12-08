@@ -393,6 +393,24 @@ pub struct CtxDoesNotFit {
     text: String,
 }
 
+impl CtxDoesNotFit {
+    /// A set context that does not fit, saying `text`.
+    #[must_use]
+    pub fn new(
+        largest_total: Option<u64>,
+        largest_slot: Option<u64>,
+        short: placement::ctx_ask::Short,
+        text: String,
+    ) -> CtxDoesNotFit {
+        CtxDoesNotFit {
+            largest_total,
+            largest_slot,
+            short,
+            text,
+        }
+    }
+}
+
 impl std::fmt::Display for CtxDoesNotFit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
