@@ -95,7 +95,6 @@ pub const COMMON_META_KEYS: &[&str] = &[
     "classifier_dropout",
     "unsloth_fixed",
     "unsloth_version",
-    "quantization_metadata",
 ];
 
 /// Refuse, by `path` and key, a key of the object `value` that neither `tables` nor
@@ -106,25 +105,6 @@ pub const COMMON_META_KEYS: &[&str] = &[
 /// `value` that is not an object, an unknown non-metadata key, a value outside an `Only` or
 /// `Need` list, an absent `Need` key, and an ignored key of another type.
 pub fn check(value: &Json, path: &str, tables: &[&Fields]) -> Result<(), String> {
-    let unknown = check_inner(value, path, tables)?;
-    if let Some(first) = unknown.first() {
-        return Err(format!("{path}.{first} is not a key this converter reads"));
-    }
-    Ok(())
-}
-
-/// Like [`check`], enforcing every math/type rule in `tables` (`Rule::Only`, `Rule::Need`,
-/// `Rule::Ignore`) while returning any unknown non-metadata keys as warnings instead of
-/// refusing the checkpoint.
-pub fn check_permissive(
-    value: &Json,
-    path: &str,
-    tables: &[&Fields],
-) -> Result<Vec<String>, String> {
-    check_inner(value, path, tables)
-}
-
-fn check_inner(value: &Json, path: &str, tables: &[&Fields]) -> Result<Vec<String>, String> {
     let object = value
         .as_object()
         .ok_or_else(|| format!("{path} is not an object"))?;
@@ -135,7 +115,7 @@ fn check_inner(value: &Json, path: &str, tables: &[&Fields]) -> Result<Vec<Strin
             .find(|(k, _)| *k == key)
             .map(|&(_, r)| r)
     };
-    let mut unknown = Vec::new();
+    let mut first_unknown: Option<&str> = None;
     for (key, v) in object {
         match rule(key) {
             Some(Rule::Read) => {}
@@ -143,7 +123,9 @@ fn check_inner(value: &Json, path: &str, tables: &[&Fields]) -> Result<Vec<Strin
             Some(Rule::Ignore(ty, _)) if ty.holds(v) => {}
             Some(Rule::Ignore(ty, _)) => return Err(format!("{path}.{key} {v} is not a {ty:?}")),
             None if COMMON_META_KEYS.contains(&key.as_str()) => {}
-            None => unknown.push(key.clone()),
+            None => {
+                first_unknown.get_or_insert(key.as_str());
+            }
         }
     }
     for (key, rule) in tables.iter().flat_map(|t| t.iter()) {
@@ -151,7 +133,10 @@ fn check_inner(value: &Json, path: &str, tables: &[&Fields]) -> Result<Vec<Strin
             return Err(format!("{path}.{key} is missing"));
         }
     }
-    Ok(unknown)
+    if let Some(key) = first_unknown {
+        return Err(format!("{path}.{key} is not a key this converter reads"));
+    }
+    Ok(())
 }
 
 fn allow(path: &str, key: &str, v: &Json, allowed: &str) -> Result<(), String> {
@@ -188,21 +173,19 @@ mod tests {
         });
         assert!(check(&ok, "config.json", &[TABLE]).is_ok());
 
-        // Math-rule violations are still strictly refused in both check and check_permissive.
+        // Math-rule violations are strictly refused.
         let bad_act = json!({"hidden_act": "gelu", "transformers_version": "4.55.0"});
         assert!(check(&bad_act, "config.json", &[TABLE]).is_err());
-        assert!(check_permissive(&bad_act, "config.json", &[TABLE]).is_err());
 
-        // Unknown structural keys are refused by check and surfaced by check_permissive.
-        let unknown = json!({"hidden_act": "silu", "hc_count": 4});
-        assert!(
-            check(&unknown, "config.json", &[TABLE])
-                .unwrap_err()
-                .contains("hc_count")
-        );
-        assert_eq!(
-            check_permissive(&unknown, "config.json", &[TABLE]).unwrap(),
-            vec!["hc_count".to_string()]
-        );
+        // Unknown structural keys and quantization metadata keys remain strictly refused.
+        for key in ["hc_count", "quantization_metadata"] {
+            let unknown = json!({"hidden_act": "silu", key: 4});
+            assert!(
+                check(&unknown, "config.json", &[TABLE])
+                    .unwrap_err()
+                    .contains(key),
+                "{key} must stay refused"
+            );
+        }
     }
 }

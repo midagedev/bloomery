@@ -74,9 +74,9 @@ pub struct HfFile {
 }
 
 impl HfFile {
-    /// Map `dir/model.safetensors`, or the sole `*.safetensors` file in `dir`.
+    /// Map `dir/model.safetensors`.
     pub fn open(dir: &Path) -> Result<HfFile, GateError> {
-        let path = resolve_safetensors(dir)?;
+        let path = dir.join("model.safetensors");
         Ok(HfFile {
             st: Safetensors::open(&path).map_err(|e| format!("{}: {e}", path.display()))?,
         })
@@ -444,35 +444,8 @@ pub fn dir_or(beside: impl FnOnce() -> Result<PathBuf, GateError>) -> Result<Pat
     }
 }
 
-fn resolve_safetensors(dir: &Path) -> Result<PathBuf, GateError> {
-    let default = dir.join("model.safetensors");
-    if default.is_file() {
-        return Ok(default);
-    }
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-        .collect();
-    found.sort();
-    match found.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => Err(format!(
-            "{}: no model.safetensors or *.safetensors found",
-            dir.display()
-        )
-        .into()),
-        _ => Err(format!(
-            "{}: multiple *.safetensors without model.safetensors: {:?}",
-            dir.display(),
-            found
-        )
-        .into()),
-    }
-}
-
 /// `BLOOMERY_DSPARK_MODEL` as a full-vocabulary draft's HF directory: `config.json` and
-/// a `*.safetensors` weight file beside each other. Refused by name when unset or not a directory.
+/// `model.safetensors` beside each other. Refused by name when unset or not a directory.
 #[allow(
     dead_code,
     reason = "the reader is shared by the draft gate and the serve seat; each opens the part it reads"
@@ -483,19 +456,20 @@ pub fn dir_from_env() -> Result<PathBuf, GateError> {
         _ => {
             return Err(
                 "BLOOMERY_DRAFT=dspark: BLOOMERY_DSPARK_MODEL unset — export the HF DSpark \
-                 draft's directory (`config.json` and `*.safetensors`), as the dspark gates do"
+                 draft's directory (`config.json` and `model.safetensors`), as the dspark gates do"
                     .into(),
             );
         }
     };
-    if !dir.join("config.json").is_file() {
-        return Err(format!(
-            "BLOOMERY_DRAFT=dspark: {} holds no config.json; BLOOMERY_DSPARK_MODEL is an HF \
-             draft's directory",
-            dir.display()
-        )
-        .into());
+    for name in ["config.json", "model.safetensors"] {
+        if !dir.join(name).is_file() {
+            return Err(format!(
+                "BLOOMERY_DRAFT=dspark: {} holds no {name}; BLOOMERY_DSPARK_MODEL is an HF \
+                 draft's directory",
+                dir.display()
+            )
+            .into());
+        }
     }
-    let _ = resolve_safetensors(&dir)?;
     Ok(dir)
 }

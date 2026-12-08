@@ -507,30 +507,6 @@ impl Folder {
             .collect()
     }
 
-    /// Open a single standalone `.safetensors` file as a one-shard [`Folder`].
-    pub fn open_file(path: &Path) -> Result<Folder, Error> {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| bad(format!("{}: invalid safetensors filename", path.display())))?
-            .to_owned();
-        let st = match Safetensors::open(path) {
-            Ok(st) => st,
-            Err(Error::Format(what)) => return Err(bad(format!("{name}: {what}"))),
-            Err(e) => return Err(e),
-        };
-        let mut by_name = BTreeMap::new();
-        for t in st.names() {
-            by_name.insert(t.to_owned(), 0usize);
-        }
-        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        Ok(Folder {
-            dir,
-            shards: vec![(name, st)],
-            by_name,
-        })
-    }
-
     /// The model folder `dir`: reads `model.safetensors.index.json` when present,
     /// or scans `*.safetensors` directly when no index file exists (supporting
     /// single-file and unindexed multi-file safetensors folders regardless of
@@ -1284,9 +1260,6 @@ mod tests {
         );
         let opened = Folder::open(&d.0).expect("unindexed single safetensors opens");
         assert!(opened.names().any(|n| n == "w"));
-        let single = Folder::open_file(&d.0.join("custom_weights.safetensors"))
-            .expect("standalone safetensors opens as 1-shard folder");
-        assert!(single.names().any(|n| n == "w"));
     }
 
     /// `name`, a real checkpoint's shard header kept gzipped in the fixtures, written as that

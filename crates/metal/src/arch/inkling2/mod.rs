@@ -9,15 +9,6 @@
 /// The architecture the family's files name.
 pub const ARCH: &str = "inkling2";
 
-/// The looped-layer dialect architecture string (`general.architecture = "inkling2_loop"`).
-pub const ARCH_LOOP: &str = "inkling2_loop";
-
-/// Whether a GGUF `general.architecture` string belongs to the Inkling 2 family.
-#[must_use]
-pub fn is_arch(arch: Option<&str>) -> bool {
-    matches!(arch, Some(ARCH | ARCH_LOOP))
-}
-
 #[cfg(target_os = "macos")]
 mod arena;
 #[cfg(target_os = "macos")]

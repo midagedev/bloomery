@@ -17,7 +17,6 @@ pub mod folder;
 pub mod follow;
 pub mod model_file;
 pub mod part;
-pub mod probe;
 pub mod quantize_source;
 pub mod remote;
 pub mod select;

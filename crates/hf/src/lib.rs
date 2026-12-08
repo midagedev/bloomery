@@ -1179,6 +1179,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checkpoint_files_admits_unindexed_safetensors_and_refuses_gguf_mix() {
+        let got = |files: Vec<Entry>| files.into_iter().map(|e| e.path).collect::<Vec<_>>();
+        // Single-file / unindexed safetensors checkpoint (no model.safetensors.index.json).
+        let unindexed: Vec<Entry> = [
+            "config.json",
+            "weights.safetensors",
+            "tokenizer.json",
+            "README.md",
+        ]
+        .iter()
+        .map(|p| entry(p))
+        .collect();
+        assert_eq!(
+            got(checkpoint_files(&unindexed).expect("unindexed safetensors checkpoint admitted")),
+            ["config.json", "weights.safetensors", "tokenizer.json"]
+        );
+        // Without config.json, a bare safetensors repo is not treated as a full checkpoint.
+        let no_cfg: Vec<Entry> = ["weights.safetensors"].iter().map(|p| entry(p)).collect();
+        assert!(checkpoint_files(&no_cfg).is_none());
+        // A GGUF model repo that also contains a stray safetensors file is NOT admitted as a checkpoint.
+        let gguf_mix: Vec<Entry> = ["config.json", "weights.safetensors", "Model-Q4_K_M.gguf"]
+            .iter()
+            .map(|p| entry(p))
+            .collect();
+        assert!(checkpoint_files(&gguf_mix).is_none());
+    }
+
     fn pick_of(files: &[&str], model: &str) -> Option<String> {
         let entries: Vec<Entry> = files.iter().map(|p| entry(p)).collect();
         mmproj_sibling(&entries, model).map(|e| e.path.clone())

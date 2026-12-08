@@ -797,7 +797,9 @@ mod tests {
             err.contains("blk.2.attn_k_b.weight") && err.contains("want [16, 16, 2]"),
             "{err}"
         );
-        // Bundled non-trunk vision projector tensors are tolerated as Role::Unused.
+        // PIN(2026-12-08): `v.patch_embd.weight` moved from refusal to `Role::Unused` via
+        // `classify::is_aux_modality_tensor` so multimodal GGUFs with bundled non-trunk vision
+        // weights can run text-only without stripping tensors; unknown trunk tensors remain refused.
         {
             let mut t = tensors();
             t.push(("v.patch_embd.weight".to_string(), vec![16], Ty::F32));

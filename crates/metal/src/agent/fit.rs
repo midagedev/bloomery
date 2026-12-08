@@ -335,7 +335,7 @@ mod tests {
         // session and qwen4exp) refuses them in the usage class, naming the flags, before the shape
         // is read; the family that keeps one (the first row) is refused nothing by them and its
         // shape is judged. Mutants: `takes.cache` read the wrong way, the gate dropped.
-        let qwen4 = bare_file(&dir, crate::arch::qwen4exp::ARCH);
+        let qwen4 = bare_file(&dir, crate::arch::FAMILIES[1].arch);
         for path in [&b, &qwen4] {
             let refused = of_path(path, &cache, 4096, u64::MAX).unwrap_err();
             assert_eq!(refused.code(), Code::Usage, "{refused}");
@@ -350,11 +350,7 @@ mod tests {
                 "{refused}"
             );
         }
-        assert!(
-            crate::arch::takes(Some(crate::arch::inkling2::ARCH)).cache
-                && crate::arch::takes(Some(crate::arch::inkling2::ARCH_LOOP)).cache
-                && !crate::arch::takes(Some(crate::arch::qwen4exp::ARCH)).cache
-        );
+        assert!(crate::arch::FAMILIES[0].cache && !crate::arch::FAMILIES[1].cache);
         assert_eq!(
             of_path(&a, &cache, 4096, u64::MAX).unwrap_err().code(),
             Code::Unsupported,

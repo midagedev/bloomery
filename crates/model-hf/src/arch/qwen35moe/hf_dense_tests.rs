@@ -590,6 +590,7 @@ fn the_hf_dense_config_accepts_its_values_and_refuses_others_by_name() {
     for (key, value) in [
         ("zzz", json!(1)),
         ("quantization", json!({"bits": 4})),
+        ("quantization_metadata", json!({"bits": 4})),
         ("eos_token_id", json!([248046, 248044])),
         ("generation_config", json!({})),
     ] {
@@ -598,8 +599,10 @@ fn the_hf_dense_config_accepts_its_values_and_refuses_others_by_name() {
             other => missed.push(format!("root {key}: {other:?}")),
         }
     }
-    // Generation-default sampling keys (`do_sample`, `temperature`, `top_k`, `top_p`)
-    // do not change forward-pass math and are tolerated by `schema::COMMON_META_KEYS`.
+    // PIN(2026-12-08): `do_sample`, `temperature`, `top_k`, and `top_p` moved from refusal
+    // to tolerated non-math metadata via `hf::schema::COMMON_META_KEYS` because HuggingFace
+    // and Unsloth exports routinely emit generation defaults in `config.json` without changing
+    // forward-pass math; `dtype`, `quantization`, and `quantization_metadata` remain refused.
     for (key, value) in [
         ("do_sample", json!(true)),
         ("temperature", json!(0.6)),

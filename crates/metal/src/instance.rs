@@ -1529,8 +1529,9 @@ mod tests {
             );
         }
 
-        // A 128-expert gated Softmax router is now served dynamically on Metal,
-        // so mixing it with 256-expert layer 0 refuses as a layer FFN mismatch.
+        // PIN(2026-12-08): A 128-expert gated Softmax router moved from `Refusal::RouterWidth`
+        // to `dynamic_router_row` (validated by `Geometry::check()`), so mixing it with 256-expert
+        // layer 0 now refuses as a layer FFN mismatch instead of a missing static CUDA table row.
         let mut mixed_moe = layers.clone();
         mixed_moe[1].1 = moe(128, 8, 768, true);
         assert_eq!(
@@ -2040,11 +2041,11 @@ mod tests {
         }
     }
 
-    /// Unregistered GQA groups that Metal's parameterized attention kernels
-    /// support (`head ∈ {64, 128, 256}`, `gqa ∈ 1..=8`, e.g. Llama-2-7B 32/32
-    /// MHA and SmolLM2-135M 9/3 head 64) now synthesize dynamic keys that pass
-    /// `open_key` + `Geometry::check()`, while unsupported groups (`gqa > 8`)
-    /// remain refused by name.
+    /// PIN(2026-12-08): Unregistered GQA groups that Metal's parameterized
+    /// attention kernels support (`head ∈ {64, 128, 256}`, `gqa ∈ 1..=8`, e.g.
+    /// Llama-2-7B 32/32 MHA and SmolLM2-135M 9/3 head 64) moved from static
+    /// `Refusal::GqaGroup` to `dynamic_gqa_row` + `Geometry::check()`, while
+    /// unsupported groups (`gqa > 8`) remain refused by name.
     #[test]
     fn dynamic_gqa_groups_supported_by_kernels_open_while_unsupported_refuse() {
         for (hidden, heads, kv, head) in [(4096u32, 32u32, 32u32, 128u32), (576, 9, 3, 64)] {
@@ -2099,6 +2100,7 @@ mod tests {
             .into_iter()
             .map(|(_, f)| (gqa_gated(16, 2, 160, 128, OutGate::None), f))
             .collect();
+        // PIN(2026-11-02): head 64 joined the served widths with its row (`llama_attn_h64`).
         assert_eq!(
             refused(&wide),
             Refusal::HeadWidth {
@@ -2116,7 +2118,9 @@ mod tests {
                 })
                 .collect()
         };
-        // Windowed attention over a supported (head=128, gqa=8) now opens dynamically.
+        // PIN(2026-12-08): Windowed attention over a supported (head=128, gqa=8) moved from
+        // `Refusal::Window` to `dynamic_gqa_row` because Metal's attention kernels already
+        // accept a runtime sliding-window argument (`window: true`) validated by `Geometry::check()`.
         let win_k = key(2048, &edit(|g| g.window = Some(256))).expect("windowed dynamic key");
         assert!(win_k.attn.row.window);
         let win_inst = open_key(win_k).expect("windowed dynamic instance opens");
@@ -2125,7 +2129,8 @@ mod tests {
         // Sinks are still refused by name (no Metal kernel implements softmax sinks).
         assert_eq!(refused(&edit(|g| g.sinks = true)), Refusal::Sinks);
 
-        // Arbitrary expert count (e.g. 64 experts, top-4) with Softmax/SelectedSum opens dynamically.
+        // PIN(2026-12-08): Arbitrary Softmax/SelectedSum expert counts (e.g. 64 experts, top-4)
+        // moved from static `Refusal::RouterWidth` to `dynamic_router_row` + `Geometry::check()`.
         let moe64 = vec![(
             gqa_gated(16, 2, 128, 128, OutGate::None),
             moe(64, 4, 512, false),

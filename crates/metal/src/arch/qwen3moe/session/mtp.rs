@@ -1316,4 +1316,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(e.contains("mtp/model.safetensors"), "{e}");
     }
+
+    /// A sidecar folder with a single arbitrarily named `*.safetensors` opens via the
+    /// sole-file fallback, while two ambiguous `*.safetensors` files are refused.
+    #[test]
+    fn a_folder_with_a_sole_renamed_safetensors_opens_while_two_refuse() {
+        let dir = std::env::temp_dir().join(format!("bloomery-mtp-sole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), config(64, 100, "", 4)).unwrap();
+        let hdr = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
+        let mut st = (hdr.len() as u64).to_le_bytes().to_vec();
+        st.extend_from_slice(hdr.as_bytes());
+        st.extend_from_slice(&[0u8; 8]);
+        std::fs::write(dir.join("custom_mtp_head.safetensors"), &st).unwrap();
+        assert!(
+            Sidecar::open(&dir).is_ok(),
+            "sole renamed *.safetensors opens"
+        );
+        std::fs::write(dir.join("second_mtp_head.safetensors"), &st).unwrap();
+        let e = Sidecar::open(&dir).err().unwrap().to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(e.contains("sole *.safetensors"), "{e}");
+    }
 }
