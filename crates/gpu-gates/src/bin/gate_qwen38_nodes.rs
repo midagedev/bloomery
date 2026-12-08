@@ -926,10 +926,7 @@ mod gate {
 
     /// Send one request and read its reply on the clause's bounded stream.
     fn node_reply(s: &mut TcpStream, tag: Tag, body: &[u8]) -> Result<Vec<u8>, GateError> {
-        let len = u32::try_from(body.len() + 1)?;
-        s.write_all(&len.to_le_bytes())?;
-        s.write_all(&[tag as u8])?;
-        s.write_all(body)?;
+        send_frame(s, tag, body)?;
         node_frame(s)
     }
 
