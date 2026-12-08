@@ -63,7 +63,7 @@ pub use body35::{
 };
 pub use body38::{
     ALLOWED, Body38, CHECKPOINT_EVERY, DecodeInput38, Folder38, LayerKind38, Model38, Prompt38,
-    Qwen38Model, RouteTap, Seq38, Store38Host, checkpoint_budget38, checkpoint_bytes,
+    Qwen38Model, RouteTap, STATE_FORM, Seq38, Store38Host, checkpoint_budget38, checkpoint_bytes,
     checkpoint_price38, point_row_budget38, seq_positional_bytes, seq38_bytes,
 };
 pub use draft_taps::TapRowsSink;

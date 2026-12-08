@@ -1394,10 +1394,12 @@ mod gate {
         /// rejoined row, and one more at the start of each further call of
         /// the same prompt (a prompt fed beside another slot's windows runs
         /// in more than one call), each walking the draft up to it and
-        /// skipping nothing; none when one id is left, which the first step
-        /// feeds, the step walking the rejoined row with it and printing no
-        /// record (as a request that ended on its first step and is extended
-        /// by one id).
+        /// skipping nothing; none when one id is left after a step's or a
+        /// pass's row, which the first step feeds, the step walking the
+        /// rejoined row with it and printing no record (as a request that
+        /// ended on its first step and is extended by one id); after the
+        /// ubatch walk's rows that id is a call of its own
+        /// ([`Greedy::closed_at`]).
         // PIN(2026-10-13): the joins after the first are each later call of the prompt; was one
         // join only, which a cut prompt fed in two calls beside a drafted request's windows failed
         // while its ids and drafts were right.
@@ -1413,6 +1415,21 @@ mod gate {
                 && self.offs.is_empty()
                 && self.keeps.is_empty()
                 && join
+        }
+
+        /// Kept `at` of the `sent` ids with the draft rejoined there, as
+        /// [`Greedy::rejoined_at`], where one id is left and the rows before
+        /// it are the ubatch walk's (a prompt's end mark): the id is a ubatch
+        /// call of its own (`Body38::resolve_call`), which the draft joins at
+        /// `at` with a record.
+        fn closed_at(&self, at: u64, sent: usize) -> bool {
+            sent as u64 == at + 1
+                && self.ok
+                && self.cache_n == at
+                && self.draft_n > 0
+                && self.offs.is_empty()
+                && self.keeps.is_empty()
+                && self.joined_at(at)
         }
 
         /// One join printed for this request, at `start`, that walked the
@@ -1456,8 +1473,13 @@ mod gate {
     /// past it): no draft-off line, no `mtp keep` record; the extension keeps
     /// the whole prompt and drafts from the join at its end, with the fresh
     /// run's ids. Every prompt call stays below
-    /// [`GEMM_FROM`](bloomery_gpu::arch::qwen3moe::Prompt38::GEMM_FROM), so
-    /// a continued and a fresh feed leave the same state.
+    /// [`GEMM_FROM`](bloomery_gpu::arch::qwen3moe::Prompt38::GEMM_FROM) ids
+    /// and each one after an answer runs at its length
+    /// ([`Body38::resolve_call`]: passes, a step's bits), so a continued and
+    /// a fresh feed leave the same state; the windows after the answer
+    /// change no id ([`continued_wherever_it_stopped`]).
+    ///
+    /// [`Body38::resolve_call`]: bloomery_gpu::arch::qwen3moe::Body38::resolve_call
     fn continued(
         url: &dyn Fn(&str) -> String,
         err_log: &Path,
@@ -1549,7 +1571,123 @@ mod gate {
                 && x3.tokens == fresh.tokens
                 && x3.tokens.len() == 8,
         );
+        ok &= continued_wherever_it_stopped(url, err_log, ids, reference)?;
         Ok(ok)
+    }
+
+    /// The drafted server's continuation after windows does not depend on
+    /// where the answer before it stopped. The prompt fed fresh with one id,
+    /// extended by its id for an answer of 8 ids and, from the prompt fed
+    /// fresh again, of 7, then each extended by `reference`'s first 13 ids
+    /// for 3 more with their positions' two likeliest ids
+    /// ([`after_answer`]). The longer answer's last window fed the row of
+    /// its last id, which the shorter answer leaves to the continuation's
+    /// prompt call, so the two continuations keep different prefixes
+    /// (`cache_n`) and give the same ids and the same log-probabilities bit
+    /// for bit: a call that continues a decoded row (a step's or a verify's)
+    /// runs at its length ([`Body38::resolve_call`]), as passes, whose rows
+    /// are a step's bits, the rows the longer answer's verify fed — so what
+    /// an earlier request's windows left held changes no answer, as an
+    /// undrafted run of the same requests (its last id never fed) keeps the
+    /// shorter answer's prefix. Where the two answers leave the same prefix
+    /// (an accepted window past both ends, on a file whose draft is
+    /// accepted) the clause has nothing to compare and says so by name.
+    /// Mutant: the call resolved at its end position whatever the row before
+    /// it (0332c134d), which runs the shorter answer's call as ubatches: the
+    /// log-probabilities differ.
+    ///
+    /// [`Body38::resolve_call`]: bloomery_gpu::arch::qwen3moe::Body38::resolve_call
+    // PIN(2026-12-08): a new clause (round q38arm), red on 0332c134d's rule, which ran a
+    // continuation of an answer at its end position (`continued_after_windows_drafts_the_plain_ids`
+    // red on the fixture there).
+    fn continued_wherever_it_stopped(
+        url: &dyn Fn(&str) -> String,
+        err_log: &Path,
+        ids: &[u32],
+        reference: &[u32],
+    ) -> Result<bool, GateError> {
+        const NAME: &str = "continued_after_windows_is_the_same_wherever_the_answer_stopped";
+        let long = after_answer(url, err_log, ids, reference, 8)?;
+        let short = after_answer(url, err_log, ids, reference, 7)?;
+        let shown = |a: &After| {
+            println!(
+                "continued after an answer of {}: kept {} tokens {:?} probabilities {}",
+                a.answered, a.cache_n, a.tokens, a.probs
+            );
+        };
+        shown(&long);
+        shown(&short);
+        if long.ok && short.ok && long.cache_n == short.cache_n {
+            println!(
+                "skip {NAME}: both answers left {} positions, the same continuation",
+                long.cache_n
+            );
+            return Ok(true);
+        }
+        let mut ok = true;
+        check(
+            &mut ok,
+            NAME,
+            long.ok
+                && short.ok
+                && long.tokens.len() == 3
+                && long.tokens == short.tokens
+                && long.probs.as_array().is_some_and(|p| p.len() == 3)
+                && long.probs == short.probs,
+        );
+        Ok(ok)
+    }
+
+    /// One [`after_answer`] run.
+    struct After {
+        answered: usize,
+        ok: bool,
+        cache_n: u64,
+        tokens: Vec<u32>,
+        probs: Value,
+    }
+
+    /// The prompt `ids` fed fresh with one id, extended by its id
+    /// (`reference`'s first) for `answered` ids, then by `reference`'s first
+    /// 13 ids for 3 more, each position's two likeliest ids asked
+    /// (`n_probs`, which a drafting load drafts too). The prompt cache is
+    /// cleared before the continuation (`POST /cache/clear`, the slot's held
+    /// sequence left), so it keeps what the answer left held, not a state an
+    /// earlier request saved past it.
+    fn after_answer(
+        url: &dyn Fn(&str) -> String,
+        err_log: &Path,
+        ids: &[u32],
+        reference: &[u32],
+        answered: usize,
+    ) -> Result<After, GateError> {
+        let with = |tail: &[u32]| -> Vec<u32> { ids.iter().chain(tail).copied().collect() };
+        let a = greedy(url, err_log, ids, 1, false)?;
+        let x = greedy(url, err_log, &with(&reference[..1]), answered, true)?;
+        x.show(&format!(
+            "continued after an answer of {answered}: the answer"
+        ));
+        let (st, text) = curl(
+            &url("/cache/clear"),
+            Some(&json!({ "kind": "prompt" })),
+            false,
+        )?;
+        json_of("/cache/clear", st, &text)?;
+        let body = json!({
+            "prompt": with(&reference[..13]), "n_predict": 3, "temperature": 0,
+            "return_tokens": true, "cache_prompt": true, "n_probs": 2,
+        });
+        let (st, text) = curl(&url("/completion"), Some(&body), false)?;
+        let v = json_of("/completion", st, &text)?;
+        Ok(After {
+            answered,
+            ok: a.ok && x.ok && x.tokens == reference[1..=answered],
+            cache_n: v["timings"]["cache_n"]
+                .as_u64()
+                .ok_or("/completion: missing or invalid timings.cache_n")?,
+            tokens: ids_of(&v["tokens"])?,
+            probs: v["completion_probabilities"].clone(),
+        })
     }
 
     /// The drafted server's sampled requests, each drafted, every kept id the
@@ -2097,9 +2235,18 @@ mod gate {
         // first resend's and the stripped resend's at the turn's end, the switched resend's at
         // all but its last id; was each weighed against the break-even, kept with the draft off
         // by name at or past it, else a reset by the rule. The check keeps its name.
+        // PIN(2026-12-08): the switched resend's one id left is a ubatch call of its own, which the
+        // draft joins at its point with a record (`closed_at`; round q38arm). The point is the end
+        // mark of the first resend's prompt call, which the ubatch walk ran, and since 0332c134d a
+        // call after the ubatch walk's rows runs as it, its last id alone included
+        // (`Body38::resolve_call`): the resumed prompt answers the bits of the prompt sent whole,
+        // the first resend's (`cache_{label}_a_ids_are_the_run_with_no_switch`). Was no join, the
+        // id stepped as before that commit, a step's bits where the prompt sent whole runs a
+        // ubatch row (real tier: `cache_n=105 joins []` before it, `[Join { start: 105, .. }]` on
+        // it).
         let named = if drafted {
             r2.rejoined_at(turn_end, resend.len())
-                && a2.rejoined_at(all_but_last, resend.len())
+                && a2.closed_at(all_but_last, resend.len())
                 && a3.rejoined_at(turn_end, strip.len())
                 && f3.draft_n > 0
                 && f3.offs.is_empty()
@@ -4527,6 +4674,27 @@ mod gate {
         Ok(ok)
     }
 
+    /// [`stepped_completion`] on this server, refused by name for a prompt of
+    /// [`Prompt38::GEMM_FROM`] ids or more: such a prompt closes by the
+    /// ubatch walk, and each one-id call after it continues that walk
+    /// ([`Body38::resolve_call`]), a ubatch row, not the decode's step.
+    fn steps_of(
+        url: &dyn Fn(&str) -> String,
+        ids: &[u32],
+        n: usize,
+    ) -> Result<(Vec<u32>, u64), GateError> {
+        if ids.len() >= Prompt38::GEMM_FROM {
+            return Err(format!(
+                "the step reference's prompt is {} ids: its one-id calls are the decode's steps \
+                 only after a prompt of fewer than {}",
+                ids.len(),
+                Prompt38::GEMM_FROM
+            )
+            .into());
+        }
+        stepped_completion(url, ids, n)
+    }
+
     /// The width chooser's own server (the module header): the draft on,
     /// the residency off and `BLOOMERY_MTP_WIDTH=cost`, one greedy request
     /// of the gate's prompt then the server's orderly stop — the chooser's
@@ -4578,8 +4746,7 @@ mod gate {
         };
         let url = |p: &str| format!("http://{addr}{p}");
         let mut ok = true;
-        let (reference, steps_draft_n) =
-            stepped_completion(&url, &tokenized(&url, prompt)?, N_PREDICT)?;
+        let (reference, steps_draft_n) = steps_of(&url, &tokenized(&url, prompt)?, N_PREDICT)?;
         println!("width-cost steps {reference:?} draft_n={steps_draft_n}");
         check(
             &mut ok,
@@ -6742,7 +6909,7 @@ mod gate {
         ok &= cache(&url, &err_log, true, "drafted")?;
         // The one-token requests leave prefix snapshots in the prompt cache;
         // run them after the clauses that exercise the windows' own state.
-        let (reference, steps_draft_n) = stepped_completion(&url, ids, N_PREDICT)?;
+        let (reference, steps_draft_n) = steps_of(&url, ids, N_PREDICT)?;
         println!("steps on the drafted server: tokens {reference:?} draft_n={steps_draft_n}");
         println!("generate_qwen3moe {generated:?} (another placement, not compared)");
         check(
@@ -6775,7 +6942,14 @@ mod gate {
     /// (`slot_file_round_trip`), and the continuation after it is the
     /// straight run's: its ids, its kept prefix, its draft counts and joins,
     /// no draft-off line on either (`slot_file_restore_is_the_straight_run`:
-    /// the draft's side came back with the body's). The same file cut short
+    /// the draft's side came back with the body's). A prompt of
+    /// [`Prompt38::GEMM_FROM`] + 3 ids (`--ids` repeated), which the ubatch
+    /// walk closes, then the same plus two ids, once on the slot that holds
+    /// it and once after its file is saved, the slot erased and the file
+    /// restored: the same kept prefix, ids and log-probabilities bit for bit
+    /// (`slot_file_restore_after_the_ubatch_walk_keeps_its_bits`: the file
+    /// carries the walk's spans, so the call after it runs as the walk, as
+    /// on the slot that never left; `Body38::resolve_call`). The same file cut short
     /// by one byte is refused by name, a 400, and the server serves on with
     /// the fresh run's ids (`slot_file_cut_short_is_refused_by_name`), and
     /// so is each file whose current or one checkpoint PLE history holds an
@@ -6807,6 +6981,7 @@ mod gate {
     ) -> Result<bool, GateError> {
         const FILE: &str = "q38.slot";
         const CUT: &str = "q38-cut.slot";
+        const WALK: &str = "q38-walk.slot";
         const BAD_PLE: &str = "q38-bad-ple.slot";
         const BAD_ARENA: &str = "q38-bad-arena.slot";
         const BAD_FIRST: &str = "q38-bad-first.slot";
@@ -6885,6 +7060,65 @@ mod gate {
                 && back.offs.is_empty()
                 && straight.offs.is_empty()
                 && format!("{:?}", back.joins) == format!("{:?}", straight.joins),
+        );
+
+        // PIN(2026-12-08): a new clause (round q38arm), red on a restore that puts back no ubatch
+        // walk's spans (`Arms38::default()` for the read ones): the two ids after it run as passes.
+        let walk: Vec<u32> = ids
+            .iter()
+            .cycle()
+            .take(Prompt38::GEMM_FROM + 3)
+            .copied()
+            .collect();
+        let more: Vec<u32> = walk.iter().chain(ids.iter().take(2)).copied().collect();
+        let probed = |prompt: &[u32]| -> Result<(u64, Vec<u32>, Value), GateError> {
+            let body = json!({
+                "prompt": prompt, "n_predict": 3, "temperature": 0,
+                "return_tokens": true, "cache_prompt": true, "n_probs": 2,
+            });
+            let (st, text) = curl(&url("/completion"), Some(&body), false)?;
+            let v = json_of("/completion", st, &text)?;
+            let cache_n = v["timings"]["cache_n"]
+                .as_u64()
+                .ok_or("/completion: missing or invalid timings.cache_n")?;
+            Ok((
+                cache_n,
+                ids_of(&v["tokens"])?,
+                v["completion_probabilities"].clone(),
+            ))
+        };
+        let walked = greedy(&url, &err_log, &walk, 1, false)?;
+        let walk_straight = probed(&more)?;
+        let walked_again = greedy(&url, &err_log, &walk, 1, false)?;
+        let walk_file = json!({ "filename": WALK });
+        let (st_wsave, _) = slot_action(&url, 0, "save", &walk_file)?;
+        let (st_werase, _) = slot_action(&url, 0, "erase", &json!({}))?;
+        let (st_wrestore, _) = slot_action(&url, 0, "restore", &walk_file)?;
+        let walk_back = probed(&more)?;
+        for (what, (cache_n, tokens, probs)) in
+            [("straight", &walk_straight), ("restored", &walk_back)]
+        {
+            println!(
+                "slot file: {} ids walked, then two more {what}: kept {cache_n} tokens {tokens:?} \
+                 probabilities {probs}",
+                walk.len()
+            );
+        }
+        check(
+            &mut ok,
+            "slot_file_restore_after_the_ubatch_walk_keeps_its_bits",
+            walked.ok
+                && walked_again.ok
+                && walked_again.tokens == walked.tokens
+                && st_wsave == 200
+                && st_werase == 200
+                && st_wrestore == 200
+                && (Prompt38::GEMM_FROM as u64..more.len() as u64).contains(&walk_straight.0)
+                && walk_back.0 == walk_straight.0
+                && walk_straight.1.len() == 3
+                && walk_back.1 == walk_straight.1
+                && walk_straight.2.as_array().is_some_and(|p| p.len() == 3)
+                && walk_back.2 == walk_straight.2,
         );
 
         let bytes = std::fs::read(save.join(FILE))?;

@@ -3141,8 +3141,8 @@ mod gate {
     /// the whole call's. Its end mark
     /// stands before the last id and not past it, and that id fed alone from
     /// the mark (a rollback there) gives the call less its last id, then that
-    /// id alone (both a one-row ubatch past nine positions,
-    /// `Body38::resolve_prompt`; [`hw_resume_close`] holds them to the whole
+    /// id alone (both a one-row ubatch past nine positions after the ubatch
+    /// walk's rows, `Body38::resolve_call`; [`hw_resume_close`] holds them to the whole
     /// call). The call's last ubatch holds more than one row (it folded)
     /// exactly when `folds`.
     #[cfg(all(test, feature = "checkpoint"))]

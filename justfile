@@ -3786,7 +3786,8 @@ gate-gpu-qwen38-nodes-remote:
 # eight the gate needs: below Prompt38::GEMM_FROM both engines feed the prompt by bit-for-bit passes, so the
 # server's greedy ids are generate_qwen3moe's; at nine or more the server runs the last id as the ubatch walk's last
 # row as the CLI does, a delta chunk it completes left to the next step to fold. generate_qwen3moe --tokens <those ids> -n 16 under its own gate-lock hold,
-# then gate_qwen38_serve as two processes under another, the arms one after another. --arm plain first: it starts
+# then gate_qwen38_serve as three processes under another, the arms one after another, each run whatever the one
+# before it answered (the recipe exits with the first red arm's code after all three). --arm plain first: it starts
 # bloomery-serve-qwen38 --port 0 --place gate with BLOOMERY_DRAFT=off BLOOMERY_RESIDENCY=off, and checks /props'
 # engine object against its own plan of the file (architecture qwen4exp, each device's bytes = the plan's, the KV
 # bytes), /completion's ids at temperature 0 against generate_qwen3moe's (all 16, or a prefix ending in the
@@ -3809,7 +3810,7 @@ gate-gpu-qwen38-nodes-remote:
 [group('solo')]
 [group('v41-load')]
 gate-gpu-qwen38-serve:
-    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && . tools/ref/ref-paths.sh && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 --bin gate_qwen38_serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin generate_qwen3moe && D=target/q38-serve-gate && rm -rf $D && mkdir -p $D && T="The capital of France is" && I=$REF_TOKENS && echo "prompt: $T" && echo "ids: $I" && bash tools/gpu-gate.sh generate_qwen3moe --place gate --tokens "$I" -n 16 > $D/gen.log && bash tools/gpu-gate.sh gate_qwen38_serve --arm plain --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/plain && bash tools/gpu-gate.sh gate_qwen38_serve --arm drafted --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/drafted && bash tools/gpu-gate.sh gate_qwen38_serve --arm lookup --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/lookup'
+    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && . tools/ref/ref-paths.sh && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 --bin gate_qwen38_serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin generate_qwen3moe && D=target/q38-serve-gate && rm -rf $D && mkdir -p $D && T="The capital of France is" && I=$REF_TOKENS && echo "prompt: $T" && echo "ids: $I" && bash tools/gpu-gate.sh generate_qwen3moe --place gate --tokens "$I" -n 16 > $D/gen.log && { bash tools/gpu-gate.sh gate_qwen38_serve --arm plain --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/plain; p=$?; bash tools/gpu-gate.sh gate_qwen38_serve --arm drafted --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/drafted; d=$?; bash tools/gpu-gate.sh gate_qwen38_serve --arm lookup --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/lookup; l=$?; echo "gate_qwen38_serve arms: plain rc=$p drafted rc=$d lookup rc=$l"; (exit $p) && (exit $d) && (exit $l); }'
 
 # The qwen3 seat of bloomery-serve (--model qwen3 -m <file>) against generate_qwen3moe, on one file a
 # family: the qwen3moe profile's own (the MODEL box.sh exports under BLOOMERY_MODEL=qwen3moe), the

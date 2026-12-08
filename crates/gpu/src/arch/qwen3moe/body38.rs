@@ -234,6 +234,11 @@ pub struct Seq38 {
     state: Arc<SeqState<History>>,
     draft: Option<DraftRows38>,
     images: MropeSeq,
+    /// Its rows the ubatch walk wrote ([`Arms38`]), so a call that continues
+    /// it after a put-back resolves as it would have on the sequence it was
+    /// taken from ([`Body38::resolve_call`]); the byte form carries them
+    /// after the images ([`Arms38::put`]).
+    arms: Arms38,
 }
 
 impl Seq38 {
@@ -271,6 +276,7 @@ impl Seq38 {
 pub struct Head38 {
     state: StateHead<History>,
     images: MropeSeq,
+    arms: Arms38,
 }
 
 impl Head38 {
@@ -319,14 +325,21 @@ const STATE_TAG: [u8; 8] = *b"BLMQ38SQ";
 /// The byte form's layout ([`Seq38::put`]): raised whenever a part, its
 /// order or its encoding changes.
 // PIN(2026-12-05): 2 — the images ([`put_images`]) follow the format.
-const STATE_FORMAT: u32 = 2;
+// PIN(2026-12-08): 3 — the ubatch walk's spans ([`Arms38::put`]) follow the images: a call that
+// continues a put-back state resolves by the row before it (`Body38::resolve_call`).
+const STATE_FORMAT: u32 = 3;
 
-/// A Qwen3.8 state's first bytes in its byte form: the tag, the format and
-/// the images ([`put_images`]).
-fn put_lead(w: &mut Put<'_>, images: &MropeSeq) -> Result<(), Fail> {
+/// The name a server's cache files carry for this byte form: [`STATE_TAG`] and [`STATE_FORMAT`]
+/// (a test holds the three together), so a seat that names its files' form cannot miss a raise.
+pub const STATE_FORM: &str = "BLMQ38SQ-3";
+
+/// A Qwen3.8 state's first bytes in its byte form: the tag, the format, the
+/// images ([`put_images`]) and the ubatch walk's spans ([`Arms38::put`]).
+fn put_lead(w: &mut Put<'_>, images: &MropeSeq, arms: &Arms38) -> Result<(), Fail> {
     w.vals(&STATE_TAG)?;
     w.one(STATE_FORMAT)?;
-    put_images(w, images)
+    put_images(w, images)?;
+    arms.put(w)
 }
 
 /// The draft's side at the end of a state's byte form: a u8, 0 for none or 1
@@ -411,12 +424,13 @@ fn draft_side_missing(what: &'static str) -> GpuError {
 impl Seq38 {
     /// The state in its byte form (`checkpoint::bytes`), what a slot file
     /// carries: [`STATE_TAG`], [`STATE_FORMAT`] (u32), the images
-    /// ([`put_images`]), the shared state ([`SeqState::put`]), then the
+    /// ([`put_images`]), the ubatch walk's spans ([`Arms38::put`]), the
+    /// shared state ([`SeqState::put`]), then the
     /// draft's side (u8: 0 none, 1 its [`DraftRows38`] after it).
     /// [`GpuModel::seq_restore_head`] and the parts after it read it back
     /// onto the card.
     pub fn put(&self, w: &mut Put<'_>) -> Result<(), Fail> {
-        put_lead(w, &self.images)?;
+        put_lead(w, &self.images, &self.arms)?;
         self.state.put(w)?;
         put_draft_side(w, self.draft.as_ref())
     }
@@ -465,6 +479,7 @@ pub struct Slot38 {
     held: u32,
     wrote: Wrote38,
     last_walk: TargetRows,
+    arms: Arms38,
     /// The step arena's final-stream row and the pass arena's
     /// [`PASS_ROWS`] rows, the buffers the shared arenas address while this
     /// sequence is live.
@@ -579,7 +594,7 @@ pub const CHECKPOINT_EVERY: u32 = UBATCH_MOST as u32;
 const _: () = assert!(CHECKPOINT_EVERY as u64 == model::arch::qwen35moe::place::UBATCH_PLANNED);
 
 // A call that starts or ends on the grid ends a prompt of at least the
-// ubatch walk's fewest positions, so `Body38::resolve_prompt` runs it as
+// ubatch walk's fewest positions, so `Body38::resolve_call` runs it as
 // ubatches whatever its length, as the one call there does.
 const _: () = assert!(CHECKPOINT_EVERY as usize >= Prompt38::GEMM_FROM);
 
@@ -705,10 +720,12 @@ const fn kv_rows_bytes(positions: usize, kv: KvQ8) -> u64 {
 /// or ubatches of up to the load's size through the same port at their
 /// width, the Q8_0 projections on q8 activations (`wide38`). `Auto` is the
 /// ubatches from [`Prompt38::GEMM_FROM`] positions on and the passes below
-/// ([`Prompt38::resolve`]); a load resolves it with
-/// [`Body38::resolve_prompt`] at the call's end position, so a call that
-/// continues a prompt of that many positions runs as ubatches whatever its
-/// length, and on an expert tier at every length.
+/// ([`Prompt38::resolve`]); a load resolves a call with
+/// [`Body38::resolve_call`]: at the call's end position when the row before
+/// it ran in the ubatch walk, so a call that continues a prompt the walk
+/// ran runs as ubatches whatever its length; at its length after a step's
+/// or a pass's row (as ubatches when it ends on the inner checkpoint grid);
+/// and on an expert tier at every length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prompt38 {
     Step,
@@ -1520,6 +1537,8 @@ pub struct Body38 {
     /// rows too) and the ubatch walk left their rows, which a draft's walk
     /// reads by position ([`mtp_target`]) and a sequence state carries.
     wrote: Wrote38,
+    /// The sequence's rows the ubatch walk wrote ([`Body38::resolve_call`]).
+    arms: Arms38,
     /// A failure a gate planted for the next call.
     plant: Option<Plant>,
     /// The MTP draft layer, when the load opened one ([`Body38::open_placed_mtp`]).
@@ -2509,6 +2528,7 @@ impl Body38 {
             slot_in: (planned > 1).then(|| SlotIn::new(stream)).transpose()?,
             last_walk: TargetRows::Step,
             wrote: Wrote38::default(),
+            arms: Arms38::default(),
             plant: None,
             mtp: None,
             residency_glue,
@@ -3823,6 +3843,7 @@ impl Body38 {
         self.staged = None;
         self.held = pos;
         self.wrote.cut(pos);
+        self.arms.cut(pos);
         let rejoined = rejoin.map(|row| self.rejoin_draft(stream, pos, &row));
         if !matches!(rejoined, Some(Ok(())))
             && let Some(d) = self.mtp.as_mut()
@@ -3930,6 +3951,7 @@ impl Body38 {
             state: Arc::new(state),
             draft,
             images,
+            arms: self.arms.below(pos),
         })
     }
 
@@ -3942,6 +3964,7 @@ impl Body38 {
     fn put_state(&mut self, stream: &CudaStream, pos: u32, w: &mut Put<'_>) -> Result<(), Fail> {
         let images =
             saved_images(self.seq_rope.as_ref(), "qwen4exp snapshot").map_err(Fail::card)?;
+        let arms = self.arms.below(pos);
         let (written, draft) = self
             .take_state(stream, pos, |who, lent, current, points, ckpt| {
                 let live = Live {
@@ -3950,7 +3973,7 @@ impl Body38 {
                     ckpt,
                 };
                 Ok(SeqState::put_save(w, stream, &who, pos, lent, live, |w| {
-                    put_lead(w, &images)
+                    put_lead(w, &images, &arms)
                 }))
             })
             .map_err(Fail::card)?;
@@ -3976,6 +3999,7 @@ impl Body38 {
             };
             SeqState::save_async(streams, who, pos, lent, current, points, ckpt)
         })?;
+        let arms = self.arms.below(pos);
         Ok(taken.map(|pending| {
             let state = pending.shared();
             (
@@ -3983,6 +4007,7 @@ impl Body38 {
                     state,
                     draft,
                     images,
+                    arms,
                 },
                 pending,
             )
@@ -4243,7 +4268,8 @@ impl Body38 {
             self.ckpt.clear();
             return Err(e);
         }
-        self.stand_restored(stream, (n, at), (cur, pts), s.draft.as_ref(), &s.images)?;
+        let side = (s.draft.as_ref(), &s.images, &s.arms);
+        self.stand_restored(stream, (n, at), (cur, pts), side)?;
         Ok(at)
     }
 
@@ -4252,16 +4278,16 @@ impl Body38 {
     /// the card and in the checkpoints: the draft's side `draft` put back
     /// ([`Body38::put_draft_rows`]) with its point rows up to `at`, the
     /// committed lane stamped at `at`, the PLE history and its points the
-    /// state's, and on a media load the rotation table rewritten to the
-    /// state's images below `at` ([`SeqRope::restore`]; a point inside one is
+    /// state's, the ubatch walk's spans the state's below `at` ([`Arms38`]),
+    /// and on a media load the rotation table rewritten to the state's
+    /// images below `at` ([`SeqRope::restore`]; a point inside one is
     /// refused by name, nothing of the table moved).
     fn stand_restored(
         &mut self,
         stream: &CudaStream,
         (n, at): (u32, u32),
         (current, points): (History, Vec<(u32, History)>),
-        draft: Option<&DraftRows38>,
-        images: &MropeSeq,
+        (draft, images, arms): (Option<&DraftRows38>, &MropeSeq, &Arms38),
     ) -> Result<(), GpuError> {
         const WHAT_T: &str = "qwen4exp resume";
         refuse_images_on_text(WHAT_T, self.seq_rope.is_some(), images)?;
@@ -4284,6 +4310,7 @@ impl Body38 {
         self.restamp(stream, lane, at)?;
         self.ple.hist = current;
         self.ple_points = points;
+        self.arms = arms.below(at);
         self.held = at;
         Ok(())
     }
@@ -4296,7 +4323,8 @@ impl Body38 {
     /// page where they end copied) and the recurrent stores, the PLE ring and
     /// the raw key rings put back from `src`'s point there
     /// ([`Checkpoints::load_point`]). The stores stand at `at`, the committed
-    /// lane stamped there, the PLE history the point's; on a load with the
+    /// lane stamped there, the PLE history the point's, the ubatch walk's
+    /// spans `src`'s below `at` ([`Arms38`]); on a load with the
     /// draft its store shares `src`'s rows the same way and the draft
     /// rejoins at `at` from the point's hidden row
     /// ([`Body38::rejoin_draft`]). The model's own point at `at` is taken
@@ -4354,6 +4382,7 @@ impl Body38 {
         }
         self.restamp(stream, lane, at)?;
         self.ple.hist = src.ple_points[h].1.clone();
+        self.arms = src.arms.below(at);
         self.held = at;
         if self.mtp.is_some() {
             let row = row.ok_or(GpuError::state(WHAT_SHARE, "the point's hidden row"))?;
@@ -4466,6 +4495,7 @@ impl Body38 {
         let before = std::mem::replace(&mut self.ple.hist, s.hist);
         self.held = s.pos + s.rows;
         self.wrote.set(self.last_walk, s.pos, s.rows, read);
+        self.arms.wrote(self.last_walk, s.pos, s.rows);
         if let Some(d) = self.draft_taps.as_mut() {
             d.plan(rows);
         }
@@ -4835,26 +4865,58 @@ impl Body38 {
         }
     }
 
-    /// The path a prompt call of `n` ids from position `from` runs on this
-    /// load: `path` resolved ([`Prompt38::resolve`]) at the call's end
-    /// position `from + n`, not at its length, so each position runs on the
-    /// arm the one call of the whole prompt from position 0 runs it on. A
-    /// call that continues a sequence — the rest of a prompt a cache or a
-    /// checkpoint kept, a part of a call cut at a message start or on the
-    /// inner checkpoint grid ([`CHECKPOINT_EVERY`], a serve seat's prompt
-    /// quantum) — runs as ubatches whenever the prompt it ends holds
-    /// [`Prompt38::GEMM_FROM`] positions, however few ids it feeds: a ubatch
-    /// row's bits are a function of its own inputs whatever ubatch holds
-    /// it, a pass row's are a step's, and the two arms round differently,
-    /// so a resumed call run as passes would answer other bits than the
-    /// prompt sent whole. `Auto` runs ubatches at every length on a load
-    /// with an expert tier, whose pass walk has no tier leg (`card38`'s
-    /// `MapCheck` refuses it by name).
+    /// The path the one call of a whole prompt runs the positions
+    /// `from .. from + n` on, on this load: `path` resolved
+    /// ([`Prompt38::resolve`]) at the end position `from + n`, not at the
+    /// call's length. [`Body38::resolve_call`] takes it for a call that
+    /// continues rows the ubatch walk wrote. `Auto` runs ubatches at every
+    /// length on a load with an expert tier, whose pass walk has no tier leg
+    /// (`card38`'s `MapCheck` refuses it by name).
     #[must_use]
     pub fn resolve_prompt(&self, path: Prompt38, from: u32, n: usize) -> Prompt38 {
         match path {
             Prompt38::Auto if self.tier.is_some() => Prompt38::Gemm,
             p => p.resolve((from as usize).saturating_add(n)),
+        }
+    }
+
+    /// The path a prompt call of `n` ids from position `from` runs on this
+    /// load, by the arm of the row before it ([`Arms38`]):
+    /// - at the start of the sequence or after a row the ubatch walk wrote —
+    ///   the rest of a prompt a cache or a checkpoint kept, a part of a call
+    ///   cut at a message start or on the inner checkpoint grid
+    ///   ([`CHECKPOINT_EVERY`], a serve seat's prompt quantum) — at the end
+    ///   position ([`Body38::resolve_prompt`]), so it runs as ubatches
+    ///   whenever the prompt it ends holds [`Prompt38::GEMM_FROM`]
+    ///   positions, however few ids it feeds: a ubatch row's bits are a
+    ///   function of its own inputs whatever ubatch holds it, a pass row's
+    ///   are a step's, and the two arms round differently, so a resumed call
+    ///   run as passes would answer other bits than the prompt sent whole;
+    /// - after a step's, a pass's or a verify's row — a request that
+    ///   continues an answer — at its length: the rows before it are one
+    ///   arm's bits, so a continuation of fewer than [`Prompt38::GEMM_FROM`]
+    ///   ids runs as passes and answers the same bits wherever the answer
+    ///   before it stopped and whatever rows a draft's last window left past
+    ///   it, which the run without the draft holds as its next call's. A
+    ///   call there that ends on the inner checkpoint grid runs as ubatches:
+    ///   it is the first part of a call cut there (a serve seat's prompt
+    ///   quantum, which cuts only a call of more ids than the grid's
+    ///   spacing), whose one call runs as ubatches.
+    ///
+    /// `Auto` runs ubatches at every length on a load with an expert tier.
+    // PIN(2026-12-08): by the row before the call (round q38arm); was the end position for every
+    // call (2026-12-05), which ran a continuation of an answer as ubatches over rows the drafted
+    // run had fed as a verify's and the undrafted run feeds as the call's: another answer by
+    // where a draft window stopped (`continued_after_windows_drafts_the_plain_ids`).
+    #[must_use]
+    pub fn resolve_call(&self, path: Prompt38, from: u32, n: usize) -> Prompt38 {
+        let walked = from.checked_sub(1).is_none_or(|r| self.arms.ubatch_at(r));
+        let end = (from as usize).saturating_add(n);
+        match path {
+            Prompt38::Auto if self.tier.is_some() => Prompt38::Gemm,
+            p if walked => self.resolve_prompt(p, from, n),
+            Prompt38::Auto if end.is_multiple_of(CHECKPOINT_EVERY as usize) => Prompt38::Gemm,
+            p => p.resolve(n),
         }
     }
 
@@ -5023,7 +5085,7 @@ impl GpuModel<Body38> {
 
     /// Whether a closing call ([`CallEnd::Close`]) of `n` ids on `path`
     /// from where the model stands runs its last id in the ubatch walk:
-    /// whenever the call is ubatches ([`Body38::resolve_prompt`]). The id is
+    /// whenever the call is ubatches ([`Body38::resolve_call`]). The id is
     /// the last row of the call's last ubatch when that ubatch holds a row
     /// before it ([`fold_units`]), else a ubatch of its own after the end
     /// mark ([`GpuModel::feed38`]) — never a step, whose arm the one call of
@@ -5033,7 +5095,7 @@ impl GpuModel<Body38> {
     /// steps it, as a pass row is a step's bits.
     pub fn closes_by_ubatch(&self, n: usize, path: Prompt38) -> Result<bool, GpuError> {
         let body = self.body("qwen4exp closing call")?;
-        Ok(n > 0 && body.resolve_prompt(path, self.pos(), n) == Prompt38::Gemm)
+        Ok(n > 0 && body.resolve_call(path, self.pos(), n) == Prompt38::Gemm)
     }
 
     /// Feed `tokens` from where the model stands by `path` and return the
@@ -5188,7 +5250,7 @@ impl GpuModel<Body38> {
                 ),
             ));
         }
-        let resolved = body.resolve_prompt(path, self.pos(), tokens.len());
+        let resolved = body.resolve_call(path, self.pos(), tokens.len());
         if resolved == Prompt38::Step && body.hybrid().swap().is_some() {
             return Err(GpuError::shape(
                 WHAT_P,
@@ -5235,7 +5297,9 @@ impl GpuModel<Body38> {
                     // walk did not finish: no record from the model's
                     // position on stands.
                     let pos = m.pos();
-                    m.body_parts(WHAT_P)?.2.wrote.cut(pos);
+                    let body = m.body_parts(WHAT_P)?.2;
+                    body.wrote.cut(pos);
+                    body.arms.cut(pos);
                 }
                 ended
             },
@@ -5594,6 +5658,84 @@ impl Wrote38 {
     }
 }
 
+/// The positions of a sequence whose rows the ubatch walk wrote, as rising
+/// disjoint spans `[start, end)`: the arm [`Body38::resolve_call`] reads in
+/// the row before a call. A launch appends its rows at the held position
+/// ([`Body38::launch`]) and a cut takes rows back, so the spans stand below
+/// the held position; a sequence state carries them ([`Seq38`], its byte
+/// form after the images).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Arms38 {
+    ubatch: Vec<(u32, u32)>,
+}
+
+impl Arms38 {
+    /// `rows` rows at `pos ..` written by `walk`.
+    fn wrote(&mut self, walk: TargetRows, pos: u32, rows: u32) {
+        self.cut(pos);
+        if walk != TargetRows::Ubatch || rows == 0 {
+            return;
+        }
+        let end = pos.saturating_add(rows);
+        match self.ubatch.last_mut() {
+            Some(last) if last.1 == pos => last.1 = end,
+            _ => self.ubatch.push((pos, end)),
+        }
+    }
+
+    /// The positions from `pos` on taken back.
+    fn cut(&mut self, pos: u32) {
+        self.ubatch.retain(|&(start, _)| start < pos);
+        if let Some(last) = self.ubatch.last_mut() {
+            last.1 = last.1.min(pos);
+        }
+    }
+
+    /// The spans below `pos`: what a state taken or put back at `pos` holds.
+    fn below(&self, pos: u32) -> Arms38 {
+        let mut a = self.clone();
+        a.cut(pos);
+        a
+    }
+
+    /// Whether the ubatch walk wrote the row at `p`.
+    fn ubatch_at(&self, p: u32) -> bool {
+        self.ubatch
+            .iter()
+            .any(|&(start, end)| start <= p && p < end)
+    }
+
+    /// In a state's byte form: the span count (u32), then each span's start
+    /// and end (u32 each).
+    fn put(&self, w: &mut Put<'_>) -> Result<(), Fail> {
+        let flat: Vec<u32> = self.ubatch.iter().flat_map(|&(s, e)| [s, e]).collect();
+        w.array(&flat)
+    }
+
+    /// [`Arms38::put`]'s words read back, refused by name unless the spans
+    /// rise, are disjoint and non-empty, and end at or below `positions`.
+    fn of_words(flat: &[u32], positions: u32) -> Result<Arms38, Fail> {
+        let (pairs, rest) = flat.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(refused(format!(
+                "the ubatch walk's spans in {} words",
+                flat.len()
+            )));
+        }
+        let ubatch: Vec<(u32, u32)> = pairs.iter().map(|&[s, e]| (s, e)).collect();
+        let mut floor = 0;
+        for &(start, end) in &ubatch {
+            if start < floor || end <= start || end > positions {
+                return Err(refused(format!(
+                    "the ubatch walk's spans {ubatch:?} on a state of {positions} positions"
+                )));
+            }
+            floor = end;
+        }
+        Ok(Arms38 { ubatch })
+    }
+}
+
 /// The streams' buffer of `walk`'s arena (the step's, the pass's, the
 /// ubatch walk's) that holds the target's hidden rows once the walk left
 /// them final ([`TargetRows`]): buffer [`final_res`].
@@ -5902,10 +6044,12 @@ impl GpuModel<Body38> {
     /// The first part of a streamed restore of the state [`Seq38::put`] or
     /// [`GpuModel::seq_put`] wrote, which the skeleton of
     /// [`crate::checkpoint::restore::restore_streamed`] runs before it
-    /// resets the model: the tag and the format, the shared state's head
+    /// resets the model: the tag and the format, the images, the ubatch
+    /// walk's spans ([`Arms38`]), the shared state's head
     /// ([`SeqState::take_state_head`]) and the PLE histories, checked
     /// against this load and its stores. Refused by name, the model
-    /// untouched, for another tag or format, a state of another model
+    /// untouched, for another tag or format, spans that do not rise inside
+    /// the state's positions, a state of another model
     /// ([`Identity`]), a PLE history of another length than the load's, with
     /// an id the load's hash refuses or standing off its position, runs or
     /// recurrent stores that are not the model's own, and while a pass of
@@ -5924,7 +6068,9 @@ impl GpuModel<Body38> {
             )));
         }
         let images = take_images(r, u32::MAX)?;
+        let arms: Vec<u32> = r.array("the ubatch walk's spans")?;
         let head = SeqState::<History>::take_state_head(r, &body.who)?;
+        let arms = Arms38::of_words(&arms, head.positions())?;
         if let Some(last) = images.spans().last()
             && last.0 + last.1 * last.2 > head.positions() as usize
         {
@@ -5970,6 +6116,7 @@ impl GpuModel<Body38> {
         Ok(Head38 {
             state: head,
             images,
+            arms,
         })
     }
 
@@ -6048,10 +6195,11 @@ impl GpuModel<Body38> {
             self.reset().map_err(Fail::card)?;
             return Ok(0);
         }
-        let images = head.images;
+        let (images, arms) = (head.images, head.arms);
         let host = head.state.into_host();
         self.run_rows(n as usize, WHAT_R, |gpu, _, body, _, _| {
-            body.stand_restored(gpu.stream(), (n, n), host, draft.0.as_ref(), &images)?;
+            let side = (draft.0.as_ref(), &images, &arms);
+            body.stand_restored(gpu.stream(), (n, n), host, side)?;
             Ok(false)
         })
         .map_err(Fail::card)?;
@@ -6743,6 +6891,7 @@ impl ChainBody for Body38 {
             rope.restore(stream, MropeSeq::new())?;
         }
         self.wrote = Wrote38::default();
+        self.arms = Arms38::default();
         self.held = 0;
         self.staged = None;
         self.plant = None;
@@ -6887,6 +7036,7 @@ impl Slots for Body38 {
             held: 0,
             wrote: Wrote38::default(),
             last_walk: TargetRows::Step,
+            arms: Arms38::default(),
             rows_step,
             rows_pass,
             draft,
@@ -7097,6 +7247,7 @@ impl Body38 {
         // with rows waiting in that arena skips them (`Policy::park`).
         self.wrote.set(TargetRows::Ubatch, 0, 0, 0);
         std::mem::swap(&mut self.last_walk, &mut seq.last_walk);
+        std::mem::swap(&mut self.arms, &mut seq.arms);
         // The arena rows a draft walk reads by position (the walk's graph
         // replays the shared arena's address, so the sequence's rows move as
         // the buffer the arena addresses, not as a copy).
@@ -7349,6 +7500,7 @@ impl Body38 {
         }
         self.held = pos;
         self.wrote.cut(pos);
+        self.arms.cut(pos);
         if let Some(d) = self.mtp.as_mut() {
             d.cut(pos);
         }
@@ -8015,6 +8167,13 @@ mod tests {
         Arc, Device, GgmlType, GpuError, PleHost, Split, checkpoint_budget38, checkpoint_bytes,
         checkpoint_lens, checkpoint_owners, checkpoint_price38, ple_takes,
     };
+
+    /// The name the cache files carry is the tag and the format the byte form opens with.
+    #[test]
+    fn the_state_forms_name_is_its_tag_and_format() {
+        let tag = std::str::from_utf8(&super::STATE_TAG).expect("the tag is ASCII");
+        assert_eq!(super::STATE_FORM, format!("{tag}-{}", super::STATE_FORMAT));
+    }
     use engram::hash::{EosWindow, Window};
     use gguf::quant::{E4m3Rows, Nvfp4Rows, dequant_row};
 
@@ -8025,6 +8184,39 @@ mod tests {
         let (raw, laid) = host.src.read(&host.ids[..host.named]).unwrap();
         host.format.decode(raw, laid, &mut e).unwrap();
         e
+    }
+
+    /// The ubatch walk's spans follow a sequence's launches and cuts: a
+    /// ubatch call's rows extend the span they follow, a step's or a pass's
+    /// rows hold none, a cut takes back the rows from its position on, and a
+    /// state's spans read back only rising, disjoint and inside its
+    /// positions.
+    #[test]
+    fn ubatch_spans_follow_launches_and_cuts() {
+        use super::{Arms38, TargetRows};
+
+        let mut a = Arms38::default();
+        a.wrote(TargetRows::Ubatch, 0, 12);
+        a.wrote(TargetRows::Ubatch, 12, 1);
+        a.wrote(TargetRows::Pass, 13, 4);
+        a.wrote(TargetRows::Step, 17, 1);
+        assert_eq!(a.ubatch, [(0, 13)]);
+        assert!(a.ubatch_at(0) && a.ubatch_at(12));
+        assert!(!a.ubatch_at(13) && !a.ubatch_at(17));
+        a.wrote(TargetRows::Ubatch, 18, 9);
+        assert_eq!(a.ubatch, [(0, 13), (18, 27)]);
+        assert_eq!(a.below(20).ubatch, [(0, 13), (18, 20)]);
+        assert_eq!(a.below(18).ubatch, [(0, 13)]);
+        a.cut(5);
+        assert_eq!(a.ubatch, [(0, 5)]);
+        a.wrote(TargetRows::Pass, 3, 2);
+        assert_eq!(a.ubatch, [(0, 3)]);
+
+        let back = Arms38::of_words(&[0, 5, 7, 9], 9).expect("rising spans");
+        assert_eq!(back.ubatch, [(0, 5), (7, 9)]);
+        for bad in [&[0, 5, 4, 9][..], &[0, 0], &[0, 10], &[0], &[3, 5, 1, 2]] {
+            assert!(Arms38::of_words(bad, 9).is_err(), "{bad:?}");
+        }
     }
 
     /// Every position of a saved text history rejects image and out-of-vocab
