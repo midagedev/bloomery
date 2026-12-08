@@ -234,13 +234,25 @@ pub(crate) fn capture_hold<R>(device: usize, during: impl FnOnce() -> R) -> R {
 
 /// How long [`hold_frees`] waits for cuda-core's retirement thread to reach
 /// its gate: the cleanups queued ahead of it run first, each a free that
-/// waits for the device's queued work at most. The same wait as a settle's
-/// marker ([`crate::tensor::RETIREMENT_BOUND`], whose derivation holds here: a
-/// call's first pass launch finds the frees of the drops since the last call
-/// ahead of the gate), so the bound has one owner. A thread that does not
-/// reach the gate fails the pass launch by name, which ends the call (the
-/// server's `die`, `crates/serve/src/worker.rs`).
-const FREES_ENTRY: Duration = crate::tensor::RETIREMENT_BOUND;
+/// waits for the device's queued work at most. A thread that does not reach
+/// the gate fails the pass launch by name, which ends the call (the server's
+/// `die`, `crates/serve/src/worker.rs`), so a bound too short here costs a
+/// server where one too long costs a slow red: the opposite pull to the
+/// tests' [`crate::tensor::RETIREMENT_BOUND`], and a constant of its own.
+///
+/// PIN(2026-12-08): 10 s, the value it has had since the hold was written; it
+/// is not derived. The gate is queued behind the drops since the last call
+/// (a load's temporaries before the first), and that wait has not been read
+/// on a serving engine: a wait over [`FREES_SLOW`] says so on stderr, which is
+/// the reading a derivation would start from.
+const FREES_ENTRY: Duration = Duration::from_secs(10);
+const _: () = assert!(
+    FREES_ENTRY.as_secs() == 10,
+    "hold_frees' refusal names the bound in seconds"
+);
+
+/// A wait at the frees gate longer than this is said on stderr, once a wait.
+const FREES_SLOW: Duration = Duration::from_secs(1);
 
 /// The process's frees holds: how many are up, and the sender whose drop
 /// opens the gate the retirement thread sits in while any is.
@@ -311,12 +323,21 @@ pub(crate) fn hold_frees(quiet: &CudaStream) -> Result<Frees, GpuError> {
             },
             quiet,
         )?;
+        let asked = std::time::Instant::now();
         at_gate.recv_timeout(FREES_ENTRY).map_err(|_| {
             GpuError::state(
                 "capsync::hold_frees",
-                "cuda-core's retirement thread did not reach the frees gate within tensor::RETIREMENT_BOUND",
+                "cuda-core's retirement thread did not reach the frees gate within 10 s \
+                 (capsync::FREES_ENTRY): the frees queued ahead of it were still running",
             )
         })?;
+        let waited = asked.elapsed();
+        if waited > FREES_SLOW {
+            eprintln!(
+                "[frees gate] cuda-core's retirement thread took {waited:?} to reach a call's \
+                 frees gate (the bound is {FREES_ENTRY:?})"
+            );
+        }
         held.open = Some(open);
     }
     held.count += 1;

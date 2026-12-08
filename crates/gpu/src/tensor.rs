@@ -1004,7 +1004,9 @@ thread_local! {
 }
 
 /// How long one wait for cuda-core's retirement thread may run before it is a hang: each marker
-/// of [`try_settle_retirements`] and the count [`settled_handles`] waits for. The thread is the
+/// of [`try_settle_retirements`] and the count [`settled_handles`] waits for. Tests and gate
+/// bins only: the product's one wait on that thread, a guarded call's frees gate, has its own
+/// bound ([`crate::capsync`]'s `FREES_ENTRY`), which this derivation does not cover. The thread is the
 /// process's one and runs the ready cleanups in order, each a `cuMemFree` that waits for every
 /// stream of the device ([`crate::capsync`]'s module doc), so a wait is as long as the frees
 /// ahead of it times the device's queue when each starts.
@@ -1081,9 +1083,9 @@ pub(crate) fn settled_handles(ctx: &Arc<CudaContext>, want: usize) -> usize {
 /// The thread runs the cleanups it finds ready in one pass in an order of its
 /// own, so one marker can run before a cleanup queued ahead of it in the same
 /// pass; the second marker is queued after the first ran, which puts it in a
-/// later pass than everything queued before the first. [`crate::Gpu::settle_frees`] calls it:
-/// the inkling2 body's reset give-back reads the card's free bytes through that call after the
-/// K/V rooms gave their pages back, so the restore sees the bytes the settle freed. Refused by
+/// later pass than everything queued before the first. [`crate::Gpu::settle_frees`] calls it,
+/// and only gate bins call that: no path of a serving engine settles (the inkling2 reset
+/// give-back did until 2026-12-08, [`RETIREMENT_BOUND`]'s third reading). Refused by
 /// name on a thread with a frees hold up ([`crate::capsync::Frees`]): the thread it
 /// would wait for runs nothing until that hold drops.
 pub(crate) fn try_settle_retirements(stream: &CudaStream) -> Result<(), crate::GpuError> {

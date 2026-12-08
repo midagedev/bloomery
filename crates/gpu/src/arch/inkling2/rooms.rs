@@ -87,8 +87,8 @@ pub struct GivePhases {
     pub unmap_bytes: u64,
     /// The host tier's settling check ([`crate::host::placed::PlacedHost::reset`]).
     pub settle: Duration,
-    /// The card read the restore stands on: the engine stream drained, the deferred frees
-    /// settled, the free bytes read.
+    /// The card read the restore stands on: the engine stream drained and the free bytes read
+    /// (no settle of deferred frees since 2026-12-08, so this is one step shorter than before).
     pub card_read: Duration,
     /// The withdrawn slots' pages backed again ([`ElasticBody::fill_expert_bytes`]): the wall of
     /// the call and the machine's own split of it.

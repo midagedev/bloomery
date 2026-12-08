@@ -703,7 +703,7 @@ impl std::fmt::Display for GpuError {
                 f,
                 "settle_retirements: cuda-core's retirement thread had not run marker {marker} \
                  of 2 after {waited:?}, past its bound {bound:?}; a frees hold was up in \
-                 {held_polls} of {polls} polls and {held_now} are up now ({})",
+                 {held_polls} of {polls} polls, {held_now} up now ({})",
                 if *held_polls > 0 || *held_now > 0 {
                     "the thread runs nothing while a hold stands"
                 } else {
