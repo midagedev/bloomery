@@ -1631,9 +1631,32 @@ impl SamplingParams {
     }
 }
 
+/// One request's sampler draw interface: draws from a full logits row
+/// ([`SamplerDraw::sample`]), and optionally directly from compact best
+/// `(id, logit)` pairs ([`SamplerDraw::sample_best`]) without scattering into
+/// a vocabulary-sized buffer. Every `FnMut(&[f32], &[u32]) -> u32 + Send`
+/// implements this trait automatically, returning `None` from `sample_best`.
+pub trait SamplerDraw: Send {
+    /// Draw the next token id from a full logits row and recent history.
+    fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32;
+
+    /// Draw directly from compact best `(id, logit)` pairs (best first) and
+    /// recent history, returning `None` when a full row is required.
+    fn sample_best(&mut self, best: &[(u32, f32)], history: &[u32]) -> Option<u32> {
+        let _ = (best, history);
+        None
+    }
+}
+
+impl<F: FnMut(&[f32], &[u32]) -> u32 + Send> SamplerDraw for F {
+    fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32 {
+        self(logits, history)
+    }
+}
+
 /// One request's sampler: `(logits, the history a draw sees) -> id` — the
 /// prompt's tail then the generated ids, oldest first.
-pub type Sampler = Box<dyn FnMut(&[f32], &[u32]) -> u32 + Send>;
+pub type Sampler = Box<dyn SamplerDraw>;
 
 /// A sampler factory's refusal of a request's sampling parameters, in the
 /// sampler's own words. The request fails with it, a 400, and is never run

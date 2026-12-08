@@ -121,9 +121,9 @@ use crate::api::logprobs::{Ask, Collector, RowError};
 use crate::api::relock;
 use crate::constrain::{Constraint, Draw, StepError, Walk};
 use crate::engine::{
-    CacheNote, Decoder, Drafted, Engine, EngineError, Landed, Pending, Sampler, SamplerFactory,
-    SamplerRefused, SamplingParams, SaveInFlight, Saved, SharedPrefix, SlotDraw, SlotPass, SlotRow,
-    StateError, Tokenizer,
+    CacheNote, Decoder, Drafted, Engine, EngineError, Landed, Pending, Sampler, SamplerDraw,
+    SamplerFactory, SamplerRefused, SamplingParams, SaveInFlight, Saved, SharedPrefix, SlotDraw,
+    SlotPass, SlotRow, StateError, Tokenizer,
 };
 use crate::media::{Held, MediaFeed, MediaSpan, common_prefix, keep_whole_spans};
 use crate::promptcache::{
@@ -580,7 +580,7 @@ fn biased(mut draw: Option<Sampler>, bias: Bias) -> Sampler {
     Box::new(move |logits: &[f32], history: &[u32]| {
         bias.apply(logits, greedy, &mut row);
         match &mut draw {
-            Some(s) => s(&row, history),
+            Some(s) => s.sample(&row, history),
             None => sampling::argmax(&row),
         }
     })
@@ -708,6 +708,26 @@ impl Pick {
         id
     }
 
+    /// Direct draw from compact best `(id, logit)` pairs when this request has
+    /// no logprobs, constraints, script filter, bias, or pending refusal and
+    /// its sampler supports [`SamplerDraw::sample_best`].
+    fn answer_best(&mut self, best: &[(u32, f32)], history: &[u32]) -> Option<u32> {
+        if self.probs.is_some()
+            || self.walk.is_some()
+            || self.held.is_some()
+            || self.free.is_some()
+            || self.script.is_some()
+            || !self.bias.is_empty()
+            || self.refused.is_some()
+            || self.greedy
+        {
+            return None;
+        }
+        let id = self.sampler.as_mut()?.sample_best(best, history)?;
+        self.answered += 1;
+        Some(id)
+    }
+
     /// Whether the next id is free text: the program held, or a walk that
     /// waits for its call opener.
     fn in_free_text(&mut self) -> bool {
@@ -819,7 +839,7 @@ impl Pick {
             row
         };
         match self.sampler.as_mut() {
-            Some(draw) if !self.greedy || moves => draw(row, history),
+            Some(draw) if !self.greedy || moves => draw.sample(row, history),
             None if biased => sampling::argmax(row),
             _ => argmax(row),
         }
@@ -3333,12 +3353,12 @@ pub(crate) struct Gen {
     specials: Vec<(usize, usize)>,
     generated: Vec<u32>,
     /// The ids a draw sees, in order: the prompt's tail (its last
-    /// `repeat_last_n` ids, as much of the prompt as there is), then the
-    /// generated ids. llama-server feeds every prompt id into the sampler
-    /// before the first draw; only the window the penalties read is kept, so
-    /// a long prompt costs one bounded copy, not a copy a step. Only a
-    /// request that draws (which has a sampler) keeps it.
+    /// `history_window` ids, as much of the prompt as there is), then the
+    /// latest generated ids, trimmed to keep at most `2 * history_window`
+    /// elements so long generations never copy an unbounded history into passes.
     history: Vec<u32>,
+    /// The longest suffix of `history` any active sampler stage can read.
+    history_window: usize,
     stop: StopKind,
     stopping_word: String,
     truncated: bool,
@@ -3496,13 +3516,17 @@ impl Gen {
         let passes = takes_passes(reads, slot.engine.as_ref());
         let rows = if passes { engine_rows } else { 1 };
         let draft_off = (engine_rows > 1 && !passes).then(|| plain_why(p, greedy, &pick));
+        struct LentPick(Arc<Mutex<Pick>>);
+        impl SamplerDraw for LentPick {
+            fn sample(&mut self, row: &[f32], history: &[u32]) -> u32 {
+                relock(&self.0).answer(row, history, None, None)
+            }
+            fn sample_best(&mut self, best: &[(u32, f32)], history: &[u32]) -> Option<u32> {
+                relock(&self.0).answer_best(best, history)
+            }
+        }
         let lent = Arc::new(Mutex::new(Pick::default()));
-        let draw: Sampler = {
-            let lent = Arc::clone(&lent);
-            Box::new(move |row: &[f32], history: &[u32]| {
-                relock(&lent).answer(row, history, None, None)
-            })
-        };
+        let draw: Sampler = Box::new(LentPick(Arc::clone(&lent)));
         Gen {
             n,
             ctx_max: slot.engine.ctx_max(),
@@ -3526,6 +3550,7 @@ impl Gen {
             specials: Vec::new(),
             generated: Vec::new(),
             history: Vec::new(),
+            history_window: p.sampling.history_window(),
             stop: StopKind::Limit,
             stopping_word: String::new(),
             truncated: false,
@@ -4017,8 +4042,12 @@ impl Gen {
                 return Err(GenError::Banned(tok));
             }
             self.generated.push(tok);
-            if self.pick.sampler.is_some() {
+            if self.pick.sampler.is_some() && self.history_window > 0 {
                 self.history.push(tok);
+                if self.history.len() >= self.history_window.saturating_mul(2) {
+                    let drop_n = self.history.len() - self.history_window;
+                    self.history.drain(..drop_n);
+                }
             }
             self.tim.predicted_n = self.generated.len();
             self.tim.predicted_ms = ms_since(self.t1);
@@ -7191,17 +7220,17 @@ mod sampled_tests {
     fn a_greedy_banning_draw_ties_signed_zeros_by_id() {
         let mut draw = biased(None, ban(&[2]));
         for row in [[-0.0, 0.0, -1.0], [0.0, -0.0, -1.0]] {
-            assert_eq!(draw(&row, &[]), 0);
+            assert_eq!(draw.sample(&row, &[]), 0);
         }
         let mut draw = biased(None, ban(&[0]));
-        assert_eq!(draw(&[1.0, -0.0, 0.0], &[]), 1);
+        assert_eq!(draw.sample(&[1.0, -0.0, 0.0], &[]), 1);
     }
 
     /// A draw's copy keeps the row's zero signs, adds each bias and puts a
     /// banned id at -inf whatever its bias.
     #[test]
     fn a_sampled_biased_draw_keeps_the_rows_zero_signs() {
-        let sampler: Sampler = Box::new(|row, history| {
+        let sampler: Sampler = Box::new(|row: &[f32], history: &[u32]| {
             assert_eq!(row[0].to_bits(), (-0.0f32).to_bits());
             assert_eq!(row[1].to_bits(), 0.0f32.to_bits());
             assert_eq!(row[2], f32::NEG_INFINITY);
@@ -7214,7 +7243,7 @@ mod sampled_tests {
             banned: vec![2],
         };
         let mut draw = biased(Some(sampler), bias);
-        assert_eq!(draw(&[-0.0, 0.0, -1.0, -1.0], &[4, 5]), 3);
+        assert_eq!(draw.sample(&[-0.0, 0.0, -1.0, -1.0], &[4, 5]), 3);
     }
 
     /// [`DraftMock`] that logs what each request tells [`Engine::will_reply`].
@@ -7546,6 +7575,167 @@ mod sampled_tests {
             matches!(&r, Err(GenError::SpecialPiece(3))),
             "apostrophe: {:?}",
             r.err()
+        );
+    }
+
+    #[test]
+    fn gen_history_is_bounded_and_lent_pick_supports_best_pairs() {
+        let mut slot = Slot::new(Box::new(MockEngine::new(4096)));
+        let prompt = MockTokenizer.encode("abacadaeabacadaeabacada");
+        let seen_lens: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen_lens);
+        let inner = sampling::sampler_factory();
+        let factory: crate::engine::SamplerFactory = Arc::new(move |p: &SamplingParams| {
+            let mut s = inner(p)?;
+            let log = Arc::clone(&log);
+            Ok(Box::new(move |row: &[f32], history: &[u32]| {
+                log.lock().expect("seen_lens lock").push(history.len());
+                s.sample(row, history)
+            }))
+        });
+
+        let base = |repeat_last_n: usize| GenParams {
+            n_predict: 40,
+            sampling: SamplingParams {
+                temperature: 0.8,
+                repeat_penalty: 1.1,
+                repeat_last_n,
+                seed: 7,
+                ..SamplingParams::default()
+            },
+            stop: Vec::new(),
+            ignore_eos: true,
+            stream: false,
+            timings_per_token: false,
+            return_progress: false,
+            include_usage: false,
+            cache_prompt: false,
+            reasoning_budget: None,
+            reasoning_loop: false,
+            think_entry: ThinkEntry::Closed,
+            think: ThinkTags::THINK,
+            think_split: None,
+            logprobs: None,
+            constraint: None,
+            logit_bias: Vec::new(),
+            script: None,
+        };
+
+        let mut tim = Timings::default();
+        generate(
+            &mut slot,
+            &factory,
+            &prompt,
+            &base(8),
+            &mut |_| Ok(()),
+            &mut |_| {},
+            &mut tim,
+        )
+        .expect("bounded-window generation");
+        let lens = std::mem::take(&mut *seen_lens.lock().expect("seen_lens lock"));
+        assert!(lens.len() >= 30, "expected >= 30 draws, got {}", lens.len());
+        assert!(
+            lens.iter().all(|&n| (8..16).contains(&n)),
+            "history must stay within [window, 2 * window): {lens:?}"
+        );
+
+        generate(
+            &mut slot,
+            &factory,
+            &prompt,
+            &base(0),
+            &mut |_| Ok(()),
+            &mut |_| {},
+            &mut tim,
+        )
+        .expect("zero-window generation");
+        let lens0 = std::mem::take(&mut *seen_lens.lock().expect("seen_lens lock"));
+        assert!(
+            lens0.iter().all(|&n| n == 0),
+            "history_window=0 must never accumulate tokens: {lens0:?}"
+        );
+
+        // Plain ChainSampler through Gen::draw supports direct best-pairs sampling,
+        // while logprobs/bias requests return None and fall back to the full row.
+        let chain = sampling::sampler_factory();
+        let mut p = base(8);
+        p.ignore_eos = false;
+        let s = super::sampler_of(&chain, &p).expect("valid sampler");
+        let mut g = super::Gen::new(&slot, s, prompt.len(), &p);
+        g.lend_out();
+        let best_id = g
+            .draw
+            .as_mut()
+            .expect("pass sampler")
+            .sample_best(&[(3, 9.0), (1, 2.0)], &[]);
+        g.take_back();
+        assert!(
+            best_id.is_some(),
+            "plain ChainSampler must support direct best-pairs sampling"
+        );
+
+        p.logprobs = Some(crate::api::logprobs::Ask::new(2, MockTokenizer.n_vocab()));
+        let s = super::sampler_of(&chain, &p).expect("valid sampler");
+        let mut g_lp = super::Gen::new(&slot, s, prompt.len(), &p);
+        g_lp.lend_out();
+        let lp_id = g_lp
+            .draw
+            .as_mut()
+            .expect("pass sampler")
+            .sample_best(&[(3, 9.0), (1, 2.0)], &[]);
+        g_lp.take_back();
+        assert!(
+            lp_id.is_none(),
+            "logprobs request must decline best-pairs and read the full row"
+        );
+
+        let mut p_bias = base(8);
+        p_bias.ignore_eos = false;
+        p_bias.logit_bias = vec![(3, -5.0)];
+        let s = super::sampler_of(&chain, &p_bias).expect("valid sampler");
+        let mut g_bias = super::Gen::new(&slot, s, prompt.len(), &p_bias);
+        g_bias.lend_out();
+        let bias_id = g_bias
+            .draw
+            .as_mut()
+            .expect("pass sampler")
+            .sample_best(&[(3, 9.0), (1, 2.0)], &[]);
+        g_bias.take_back();
+        assert!(
+            bias_id.is_none(),
+            "logit_bias request must decline best-pairs and read the full row"
+        );
+
+        let mut p_con = base(8);
+        p_con.ignore_eos = false;
+        let c_vocab = Arc::new(crate::constrain::Vocab::read(&MockTokenizer));
+        let req_body = serde_json::json!({"response_format": {"type": "json_object"}});
+        p_con.constraint = crate::constrain::request(
+            req_body.as_object().expect("json object"),
+            &crate::constrain::Ask {
+                tok: &MockTokenizer,
+                vocab: &c_vocab,
+                format: crate::dsml::ToolFormat::Hermes,
+                think: ThinkTags::THINK,
+            },
+        )
+        .expect("valid json_object constraint");
+        assert!(
+            p_con.constraint.is_some(),
+            "json_object builds a constraint"
+        );
+        let s = super::sampler_of(&chain, &p_con).expect("valid sampler");
+        let mut g_con = super::Gen::new(&slot, s, prompt.len(), &p_con);
+        g_con.lend_out();
+        let con_id = g_con
+            .draw
+            .as_mut()
+            .expect("pass sampler")
+            .sample_best(&[(3, 9.0), (1, 2.0)], &[]);
+        g_con.take_back();
+        assert!(
+            con_id.is_none(),
+            "constrained request must decline best-pairs and read the full row"
         );
     }
 }

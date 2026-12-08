@@ -1826,7 +1826,7 @@ impl DraftMock {
         }
         let n = history.len();
         for (i, row) in rows.chunks_exact(n_vocab).enumerate() {
-            let id = sampler(row, history);
+            let id = sampler.sample(row, history);
             history.push(id);
             out.push(id);
             if draft.get(i) != Some(&id) {
@@ -2216,7 +2216,7 @@ impl Engine for ScriptedEngine {
                 Ok(id) => id,
                 Err(e) => break Err(e),
             };
-            let id = sampler(&row, &seen);
+            let id = sampler.sample(&row, &seen);
             seen.push(id);
             out.push(id);
             if id != draft || out.len() == self.rows || id == self.tok.eos() {

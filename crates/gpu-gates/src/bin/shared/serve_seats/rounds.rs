@@ -461,12 +461,11 @@ where
             .map(|d| {
                 d.as_mut().map(|d| {
                     let best = reads_best(d.best);
-                    let draw = move |row: &[f32]| {
-                        let id = (d.sampler)(row, &d.history);
-                        d.history.push(id);
-                        id
+                    let row = super::drafted::SampleRow {
+                        sampler: &mut d.sampler,
+                        history: &mut d.history,
                     };
-                    (draw, best)
+                    (row, best)
                 })
             })
             .collect();

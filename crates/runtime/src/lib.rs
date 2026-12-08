@@ -60,9 +60,9 @@ pub use history::HistoryDraft;
 pub use lookup::Lookup;
 pub use recall::{Matched, Recall, RecallError};
 pub use speculative::{
-    Argmax, Draft, Exhausted, Forced, NotAnId, NotBuilt, Pick, Picked, Picking, Program, RowLogits,
-    Sample, SampleBest, Speculative, TapNeed, TapSink, Tapped, TappedPrompt, Width, Widths, Window,
-    accepted_rows, ids_from, program,
+    Argmax, BestPair, BestPick, Draft, Exhausted, Forced, NotAnId, NotBuilt, Pick, Picked, Picking,
+    Program, RowLogits, Sample, SampleBestPairs, Speculative, TapNeed, TapSink, Tapped,
+    TappedPrompt, Width, Widths, Window, accepted_rows, ids_from, program,
 };
 pub use stop::{NoTokens, Stop, StopReason};
 pub use width::{Choosing, Chosen, Rule, Tally, WidthError};

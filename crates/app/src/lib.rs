@@ -888,6 +888,18 @@ impl<B: ChainBody> Session<B> {
         }
     }
 
+    /// The last single-row step's best `(id, logit)` pairs (best first) read
+    /// from the card, or `None` when the head runs on the host.
+    pub fn step_best_pairs(&mut self) -> Result<Option<&[(u32, f32)]>, SessionError> {
+        let n_vocab = self.model.n_vocab()?;
+        self.best.words.resize(best::ROW_WORDS, 0);
+        if !self.model.step_best_into(&mut self.best.words)? {
+            return Ok(None);
+        }
+        let pos = self.model.pos();
+        self.best.pairs(n_vocab, 0, pos).map(Some)
+    }
+
     /// `argmax` as `want` asks: with the logits row read back and kept.
     fn read(&mut self, argmax: u32, want: Want) -> Result<Out<'_>, SessionError> {
         match want {
@@ -1106,18 +1118,6 @@ where
         self.best.pairs(n_vocab, r, pos)
     }
 
-    /// The last single-row step's best `(id, logit)` pairs (best first) read
-    /// from the card, or `None` when the head runs on the host.
-    pub fn step_best_pairs(&mut self) -> Result<Option<&[(u32, f32)]>, SessionError> {
-        let n_vocab = self.model.n_vocab()?;
-        self.best.words.resize(best::ROW_WORDS, 0);
-        if !self.model.step_best_into(&mut self.best.words)? {
-            return Ok(None);
-        }
-        let pos = self.model.pos();
-        self.best.pairs(n_vocab, 0, pos).map(Some)
-    }
-
     /// Keep each slot's first `kept[i]` rows of the pass waiting for its
     /// commit, in the pass's order ([`GpuModel::commit_slots`]). Refused by
     /// name with no pass waiting; a count the model refuses leaves the pass
@@ -1194,13 +1194,19 @@ where
                         taken.clear();
                         for j in 0..r.len() {
                             let id = if draw.best {
-                                let row = self.slots_best(at + j, best_fetched)?;
+                                let pairs = self.slots_best_pairs(at + j, best_fetched)?;
                                 best_fetched = true;
-                                (draw.take)(row)
+                                match draw.take.pick_best(pairs) {
+                                    Some(id) => id,
+                                    None => {
+                                        let row = self.slots_best(at + j, best_fetched)?;
+                                        draw.take.pick_row(row)
+                                    }
+                                }
                             } else {
                                 let row = self.slots_row(at + j, fetched)?;
                                 fetched = true;
-                                (draw.take)(row)
+                                draw.take.pick_row(row)
                             };
                             taken.push(id);
                             if r.get(j + 1) != Some(&id) {
@@ -1339,11 +1345,11 @@ pub struct RoundWindow<'a> {
 }
 
 /// A drawing window's draw ([`RoundWindow::draw`]): the id it takes from a
-/// row's logits, one call a taken id (`runtime::Sample`'s closure), and
-/// whether it reads only the row's best ([`Session::slots_best`]) in place
-/// of the whole row ([`Session::slots_row`]).
+/// row's logits, one call a taken id (`runtime::BestPick`), and whether it
+/// reads only the row's best ([`Session::slots_best_pairs`] /
+/// [`Session::slots_best`]) in place of the whole row ([`Session::slots_row`]).
 pub struct Draw<'a> {
-    pub take: &'a mut dyn FnMut(&[f32]) -> u32,
+    pub take: &'a mut dyn runtime::BestPick,
     pub best: bool,
 }
 
@@ -1627,6 +1633,33 @@ impl<B: Prompt + Keep + Rows + Rollback> RowLogits for Session<B> {
         f.best_fetched = true;
         let pos = self.model.pos();
         self.best.row(n_vocab, r, pos)
+    }
+
+    /// Row `r` of the verify waiting for its commit read as compact best
+    /// `(id, logit)` pairs, or row 0 of a single step via
+    /// [`Session::step_best_pairs`] (`None` when the head runs on the host).
+    fn row_best_pairs(&mut self, r: usize) -> Result<Option<&[(u32, f32)]>, SessionError> {
+        let Some(f) = &mut self.rows else {
+            if r == 0 {
+                self.idle("row_best_pairs")?;
+                return self.step_best_pairs();
+            }
+            return Err(SessionError::Refused(format!(
+                "row {r} read back with no verify waiting"
+            )));
+        };
+        let n_vocab = self.model.n_vocab()?;
+        self.best.words.resize(best::ROW_WORDS, 0);
+        self.model.pass_best_into(
+            f.m,
+            r,
+            &mut self.best.stage,
+            f.best_fetched,
+            &mut self.best.words,
+        )?;
+        f.best_fetched = true;
+        let pos = self.model.pos();
+        self.best.pairs(n_vocab, r, pos).map(Some)
     }
 }
 

@@ -332,7 +332,7 @@ impl Engine for RowEngine {
         let mut accepted = 0;
         for _ in 0..self.advance_rows() {
             let row = self.next_row();
-            let picked = sampler(&row, &history);
+            let picked = sampler.sample(&row, &history);
             out.push(picked);
             history.push(picked);
             let Some(draft) = self.draft_proposals.as_mut().and_then(VecDeque::pop_front) else {

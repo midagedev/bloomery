@@ -354,7 +354,7 @@ fn a_draw_reads_the_longer_of_the_penalty_and_dry_windows() {
             let log = Arc::clone(&log);
             Ok(Box::new(move |logits: &[f32], history: &[u32]| {
                 log.lock().expect("the log").push(history.len());
-                draw(logits, history)
+                draw.sample(logits, history)
             }))
         },
     );

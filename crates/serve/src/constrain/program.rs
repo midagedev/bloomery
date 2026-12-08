@@ -965,7 +965,18 @@ impl Watch {
 /// ([`log_sum_exp`] and the logprobs collector, which has `max` from the loop
 /// that checks the row). `max` is the row's largest finite value.
 pub(crate) fn exp_sum(row: &[f32], max: f32) -> f64 {
-    row.iter().map(|&l| f64::from((l - max).exp())).sum()
+    // `(-55.0f32).exp() ≈ 1.3e-24`; even across 1M tokens its sum is `< 1.3e-18`,
+    // well below half an ULP (`1.11e-16`) of `sum >= 1.0`. `NaN <= -55.0` is
+    // false so non-finite entries still propagate.
+    let mut sum = 0.0f64;
+    for &l in row {
+        let d = l - max;
+        if d <= -55.0 {
+            continue;
+        }
+        sum += f64::from(d.exp());
+    }
+    sum
 }
 
 /// The natural log of the sum of `exp` over `row`: `max + ln Σ exp(x - max)`.
@@ -1272,7 +1283,7 @@ impl Draw<'_> {
                     }
                 }
                 if any_finite {
-                    Some(sampler(masked, history))
+                    Some(sampler.sample(masked, history))
                 } else {
                     first
                 }
@@ -2654,6 +2665,39 @@ mod tests {
             "move the remaining ids"
         );
         assert_eq!(walk.heads[0].frames.as_ptr(), frames, "move the frames");
+    }
+
+    #[test]
+    fn exp_sum_matches_unskipped_and_propagates_nan() {
+        // Place skipped terms before the max and include a `-35.0` offset
+        // term (exp(-35) ≈ 6.3e-16 > f64 half-ULP) so moving the threshold up
+        // to -30 would change the sum.
+        let mut row = vec![-80.0f32; 5000];
+        row.push(-25.0); // l - max = -35.0
+        row.push(10.0); // max
+        row.push(9.5);
+        row.push(-44.9);
+        row.push(-45.0);
+        row.push(f32::NEG_INFINITY);
+        let max = 10.0f32;
+        let exact: f64 = row.iter().map(|&l| f64::from((l - max).exp())).sum();
+        let got = exp_sum(&row, max);
+        assert!(
+            (got - exact).abs() <= 1e-15,
+            "got {got:e} vs exact {exact:e}"
+        );
+        // Verify the -35.0 term is NOT skipped (would drop ~6.3e-16).
+        let base_only: f64 = f64::from(0.0f32.exp()) + f64::from((-0.5f32).exp());
+        assert!(
+            got > base_only,
+            "term at l - max = -35.0 must contribute to exp_sum"
+        );
+        let mut with_nan = row;
+        with_nan[1234] = f32::NAN;
+        assert!(
+            exp_sum(&with_nan, max).is_nan(),
+            "exp_sum must propagate NaN"
+        );
     }
 }
 
