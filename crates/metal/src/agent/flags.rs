@@ -51,12 +51,16 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
   cut to the largest that fits the device's free bytes
   --checkpoint-budget SIZE  host bytes one sequence's checkpoints may hold, 512M, 4G or a byte count; default 4G
   --place, --parallel and -ngl are refused: the model sits in this Mac's unified memory, in one slot
-  --cache-ram MIB           host RAM, in MiB, the prompt cache may hold saved sequences in (an Inkling 2 file
-                            only: the other families keep no byte form of their sequence yet); a request that
-                            shares a saved sequence restores it instead of prompting it again; unset or 0, no
-                            prompt cache. A saved sequence is held whole: each of its positions' K/V rows
+  --cache-ram MIB           host RAM, in MiB, the prompt cache may hold saved sequences in (every family
+                            whose session keeps a byte form of its sequence: all of them today); a request
+                            that shares a saved sequence restores it instead of prompting it again; 0 turns
+                            it off; unset, the least of 8 GiB, an eighth of this Mac's memory and half of
+                            what the room leaves after the load (the start line says which bound set it; a
+                            start with --draft has it off and says so, and --cache-ram N beside --draft is
+                            refused by name). A saved sequence is held whole: a request restores all of it
+                            or none of it
   --slot-save-path DIR      the directory POST /cache/save and /cache/load and the slot actions keep files in
-                            (it must exist; an Inkling 2 file only)
+                            (it must exist; every family whose session keeps a byte form of its sequence)
   --cache-ttl SECONDS       drop a cached sequence and the one the idle slot holds after SECONDS without a
                             request; the next request prefills again; 0, the default, keeps them until room
                             is needed or another request replaces them
@@ -143,18 +147,24 @@ const OWNS_NO_BYTE_FORM: Owns = Owns {
 /// The cache flags `cache` held against the family a start opened (`family`): `--cache-ram` is
 /// refused by name, in the support table's words, where the family's session keeps no byte form of
 /// its sequence ([`crate::arch::Takes::cache`] false). `parse` takes the flag for the families that
-/// keep one (the Inkling 2 session's), so only the start knows the file's family. The start's fit
+/// keep one (every row today), so only the start knows the file's family. The start's fit
 /// check refuses it first, before anything is fetched ([`crate::agent::fit::of_path`]); this holds
 /// the open itself for a file that reaches it another way.
 ///
 /// # Errors
 /// The refusal, in the usage class.
 pub fn hold_cache(family: &str, cache: &CachePolicy) -> Result<(), Refusal> {
-    let owns = if crate::arch::takes(Some(family)).cache {
-        OWNS
-    } else {
-        OWNS_NO_BYTE_FORM
-    };
+    hold_cache_of(family, crate::arch::takes(Some(family)), cache)
+}
+
+/// [`hold_cache`] for a family that takes what `takes` says: no row of [`crate::arch`] keeps no
+/// byte form today, so a test hands it a [`crate::arch::Takes`] of its own.
+fn hold_cache_of(
+    family: &str,
+    takes: crate::arch::Takes,
+    cache: &CachePolicy,
+) -> Result<(), Refusal> {
+    let owns = if takes.cache { OWNS } else { OWNS_NO_BYTE_FORM };
     cache.refuse(family, owns).map_err(usage)
 }
 
@@ -350,14 +360,20 @@ pub struct Args {
 impl Args {
     /// `--slot-save-path` on a family whose session keeps no byte form of its sequence
     /// ([`crate::arch::Takes::cache`] false, `family`), refused by name at its start: the files hold
-    /// that byte form. `parse` takes the flag for the families that keep it (the Inkling 2
-    /// session's), so only the start knows the file's family. The start's fit check refuses it
-    /// first, before anything is fetched ([`crate::agent::fit::of_path`]).
+    /// that byte form. `parse` takes the flag for the families that keep it (every row today), so
+    /// only the start knows the file's family. The start's fit check refuses it first, before
+    /// anything is fetched ([`crate::agent::fit::of_path`]).
     ///
     /// # Errors
     /// The refusal, in the usage class.
     pub fn refuse_slot_files(&self, family: &str) -> Result<(), Refusal> {
-        if self.slot_save_path.is_some() && !crate::arch::takes(Some(family)).cache {
+        self.refuse_slot_files_of(family, crate::arch::takes(Some(family)))
+    }
+
+    /// [`Args::refuse_slot_files`] for a family that takes what `takes` says (a test's own: no
+    /// row keeps no byte form today).
+    fn refuse_slot_files_of(&self, family: &str, takes: crate::arch::Takes) -> Result<(), Refusal> {
+        if self.slot_save_path.is_some() && !takes.cache {
             return Err(usage(format!(
                 "--slot-save-path: the {family} seat runs no slot_file (docs/support.tsv: slot_file \
                  missing)"
@@ -480,6 +496,12 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
             ));
         }
         _ => {}
+    }
+    if a.draft.is_some()
+        && let Some(bytes) = a.cache.ram
+        && bytes > 0
+    {
+        return Err(usage(super::cacheram::DRAFT_REFUSAL));
     }
     if let Some(w) = width
         && a.draft.is_none()
@@ -661,7 +683,7 @@ mod tests {
     }
 
     /// The cache flags are `serve::cachepolicy`'s: `--checkpoint-budget` and `--cache-ram` are taken
-    /// (the server prices every family's checkpoints; the Inkling 2 session keeps a prompt cache),
+    /// (the server prices every family's checkpoints; every family's session keeps a prompt cache),
     /// the two others the server has no owner for are refused by name in the table's words, each flag takes a value past
     /// the agent scan, and a start with none is the default policy. Mutants: a flag out of
     /// `VALUE_FLAGS` (its value read as an agent flag), the budget not carried, a refusal skipped.
@@ -690,29 +712,61 @@ mod tests {
             assert_eq!(e.code, Code::Usage, "{flags}");
             assert_eq!(e.message, said, "{flags}");
         }
-        // The prompt cache is the Inkling 2 session's: `parse` takes `--cache-ram` and
-        // `--slot-save-path`, and the start of a family with no byte form of its sequence refuses
-        // them in the table's words. Mutants: `OWNS` with the prompt cache missing again, a start
-        // that never asks.
+        // The prompt cache is the session's that keeps a byte form of its sequence (every row's
+        // today): `parse` takes `--cache-ram` and `--slot-save-path`, and the start of a family
+        // with no byte form of its sequence refuses them in the table's words. No row keeps none,
+        // so the refusal is held on a family of the test's own (`no_form`, a `Takes` with the
+        // cache off). Mutants: `OWNS` with the prompt cache missing again, a start that never
+        // asks, `takes.cache` read the wrong way.
         let a = parsed("--hf o/r --cache-ram 256 --slot-save-path /d").unwrap();
         assert_eq!(a.cache.ram, Some(256 << 20), "MiB to bytes");
         assert_eq!(a.slot_save_path, Some(PathBuf::from("/d")));
+        let no_form = crate::arch::Takes {
+            cache: false,
+            ..crate::arch::DEFAULT
+        };
         assert_eq!(
-            hold_cache("qwen38", &a.cache).unwrap_err().message,
-            "--cache-ram: the qwen38 seat runs no prompt_cache (docs/support.tsv: prompt_cache missing)"
+            hold_cache_of("fake", no_form, &a.cache)
+                .unwrap_err()
+                .message,
+            "--cache-ram: the fake seat runs no prompt_cache (docs/support.tsv: prompt_cache missing)"
         );
-        assert!(hold_cache("inkling2", &a.cache).is_ok());
         assert_eq!(
-            a.refuse_slot_files("qwen38").unwrap_err().message,
-            "--slot-save-path: the qwen38 seat runs no slot_file (docs/support.tsv: slot_file missing)"
+            a.refuse_slot_files_of("fake", no_form).unwrap_err().message,
+            "--slot-save-path: the fake seat runs no slot_file (docs/support.tsv: slot_file missing)"
         );
         let none = parsed("--hf o/r").unwrap();
-        assert!(hold_cache("qwen38", &none.cache).is_ok());
-        assert!(none.refuse_slot_files("qwen38").is_ok());
-        // A family that keeps a byte form takes `--slot-save-path` (the Inkling 2 session's), and
-        // the words the fit check names the asked flags in are the flags given. Mutants: a
-        // `refuse_slot_files` that ignores the family, a `cache_asked` that names one flag.
-        assert!(a.refuse_slot_files("inkling2").is_ok());
+        assert!(hold_cache_of("fake", no_form, &none.cache).is_ok());
+        assert!(none.refuse_slot_files_of("fake", no_form).is_ok());
+        // Every row keeps a byte form and takes both flags by its arch string; an arch no row names
+        // is the default session's, which keeps one too.
+        for family in [
+            "inkling2",
+            "qwen4exp",
+            "qwen35moe",
+            "qwen3moe",
+            "lfm3",
+            "llama",
+            "another-unregistered",
+        ] {
+            assert!(hold_cache(family, &a.cache).is_ok(), "{family}");
+            assert!(a.refuse_slot_files(family).is_ok(), "{family}");
+        }
+        assert!(
+            crate::arch::FAMILIES.iter().all(|f| f.cache) && crate::arch::DEFAULT.cache,
+            "no row is without a byte form: the refusals above are held on the test's own family"
+        );
+        // The prompt cache is the engine's without a draft: `--cache-ram N` beside `--draft` is
+        // refused by name before anything is fetched, a flag of 0 and an unset flag are not.
+        // Mutants: the refusal dropped, the refusal for a flag of 0.
+        let e = parsed("--hf o/r --draft lookup --cache-ram 256").unwrap_err();
+        assert_eq!(e.code, Code::Usage);
+        assert_eq!(e.message, crate::agent::cacheram::DRAFT_REFUSAL);
+        assert!(parsed("--hf o/r --draft lookup --cache-ram 0").is_ok());
+        assert!(parsed("--hf o/r --draft lookup").is_ok());
+        assert!(parsed("--hf o/r --cache-ram 256").is_ok());
+        // The words the fit check names the asked flags in are the flags given. Mutant: a
+        // `cache_asked` that names one flag.
         assert_eq!(cache_asked(&a), Some("--cache-ram and --slot-save-path"));
         assert_eq!(
             cache_asked(&parsed("--hf o/r --cache-ram 0").unwrap()),

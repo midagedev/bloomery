@@ -2,8 +2,8 @@
 //! of the two kinds of store a session keeps (`f32` rings and states, `u16` K and V rows), the
 //! words of a header and their refusals by name, `peek` over a state held in hand, and the runs of
 //! a K/V plane a state carries and their copy. A family's form owns only its own layout: which
-//! stores it carries, how many rows of each, and its header's fields (`arch/inkling2/session/`
-//! `state.rs`, `arch/qwen3moe/session/state.rs`).
+//! stores it carries, how many rows of each, and its header's fields (`arch/inkling2/state.rs`,
+//! `arch/qwen3moe/session/state.rs`, `arch/qwen4exp/state.rs`).
 //!
 //! No device and no buffer: every function takes plain slices and streams, so each is held by a
 //! Mac unit test below and by the form's own tests above it.
@@ -201,7 +201,10 @@ mod tests {
     use super::*;
 
     /// The words a header is made of are read little endian and compared by name, and a short
-    /// stream is the stream's own fault. Mutants: a comparison dropped; the name left out.
+    /// stream is the stream's own fault. A word that differs is refused with its name and both
+    /// values: an always-OK `expect_u32` is caught here, not only by a family's own test.
+    /// Mutants: the comparison in `expect_u32` or `expect_cache_rows` dropped; the name left out;
+    /// the values swapped in the message.
     #[test]
     fn a_header_word_that_differs_is_refused_by_its_name() {
         let mut r: &[u8] = &[7, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0];
@@ -212,8 +215,18 @@ mod tests {
             }
             other => panic!("a refusal by name, not {other:?}"),
         }
+        let bytes = 7u32.to_le_bytes();
+        assert!(expect_u32(&mut bytes.as_slice(), "taps", 7).is_ok());
+        let said = expect_u32(&mut bytes.as_slice(), "taps", 8).expect_err("differs");
+        assert!(
+            matches!(said, StateFault::Format(m) if m == "the state's taps is 7; this session's is 8")
+        );
         assert!(matches!(
             expect_u32(&mut &[1u8, 2][..], "taps", 1),
+            Err(StateFault::Io(_))
+        ));
+        assert!(matches!(
+            expect_cache_rows(&mut &[1u8, 2][..], 1),
             Err(StateFault::Io(_))
         ));
         assert!(matches!(
@@ -262,18 +275,24 @@ mod tests {
     }
 
     /// The runs of rows `0 .. at` of a plane of 3 heads of 5 rows of 2 elements, by hand: head
-    /// `h` starts at element `h · 10`, and a run is `at · 2` elements. Mutant: the rows of a
-    /// head taken as `at` where the plane has `rows`.
+    /// `h` starts at element `h · 10`, and a run is `at · 2` elements; and a plane of 3 heads of
+    /// 10 rows of 4 elements at 5 rows, an empty `at` and a full one. Mutants: the rows of a head
+    /// taken as `at` where the plane has `rows`; a run that starts at the head's row `at`; one
+    /// head fewer.
     #[test]
     fn a_plane_carries_rows_zero_to_at_of_every_head() {
         assert_eq!(plane_runs(3, 5, 2, 3), vec![0..6, 10..16, 20..26]);
         assert_eq!(plane_runs(3, 5, 2, 5), vec![0..10, 10..20, 20..30]);
         assert_eq!(plane_runs(1, 5, 2, 1), vec![0..2]);
+        assert_eq!(plane_runs(3, 10, 4, 5), vec![0..20, 40..60, 80..100]);
+        assert_eq!(plane_runs(2, 7, 1, 0), vec![0..0, 7..7]);
+        assert_eq!(plane_runs(1, 7, 2, 7), vec![0..14]);
     }
 
     /// Runs written then read back into other stores reproduce the runs and touch nothing else;
-    /// a run past the plane is a named fault both ways. Mutant: a read at another place than the
-    /// write took the bytes from.
+    /// the bytes written are the runs' elements, little endian, in order; a run past the plane
+    /// is a named fault both ways and a short stream is the stream's. Mutants: a read at another
+    /// place than the write took the bytes from; a read one element short.
     #[test]
     fn runs_written_and_read_back_touch_only_the_runs() {
         let from: Vec<u16> = (0..30).map(|i| i * 7 + 1).collect();
@@ -281,6 +300,11 @@ mod tests {
         let mut out = Vec::new();
         write_runs("test", &mut out, &from, &runs).expect("a write");
         assert_eq!(out.len(), 3 * 2 * 2 * 2);
+        assert_eq!(
+            &out[..4],
+            &[1, 0, 8, 0],
+            "the first two elements, little endian"
+        );
         let mut into = vec![0xFFFFu16; 30];
         read_runs("test", &mut out.as_slice(), &mut into, &runs).expect("a read");
         for (i, (&a, &b)) in from.iter().zip(&into).enumerate() {
@@ -294,7 +318,7 @@ mod tests {
         ));
         assert!(matches!(
             read_runs("test", &mut &[0u8; 80][..], &mut into, past),
-            Err(StateFault::Engine(_))
+            Err(StateFault::Engine(m)) if m.contains("lies past its plane")
         ));
         assert!(matches!(
             read_runs("test", &mut &[0u8; 3][..], &mut into, &runs),

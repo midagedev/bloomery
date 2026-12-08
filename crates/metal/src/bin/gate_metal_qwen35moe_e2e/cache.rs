@@ -1,10 +1,11 @@
-//! `k_cache` (the `inkling2` row and the qwen rows): the server over a session keeps a prompt cache,
-//! read through its HTTP surface as a client reads it (an in-process `serve::Server` on a loopback
-//! port, `POST /completion` of ids, greedy). Every cache number below is the server's own answer
-//! (`timings.cache_n`, `timings.prompt_n`, `GET /cache`), never the clause's count of what it did.
-//! The clause is the one text of both rows: a row hands it a [`Seat`] (how to open its session, the
-//! identity of its files, the lengths of the sequences to walk and whether it holds a recurrent
-//! store), and what differs between the rows is read off the seat, never copied.
+//! `k_cache` (the `inkling2` and `qwen38` rows and the default session's rows): the server over a
+//! family's session keeps a prompt cache, read through its HTTP surface as a client reads it (an
+//! in-process `serve::Server` on a loopback port, `POST /completion` of ids, greedy). Every cache
+//! number below is the server's own answer (`timings.cache_n`, `timings.prompt_n`, `GET /cache`),
+//! never the clause's count of what it did. The clause is the one text of every row: what a family
+//! owes it is a [`Seat`] (its session's type, vocabulary, cache identity, the lengths of the
+//! sequences to walk, whether it holds a recurrent store, and the length of the long sequence that
+//! passes its rings and windows); the requests, the numbers and the mutants are the one.
 //!
 //! The run, on one server (steps 1 to 7 once for each length the seat names: the qwen rows walk
 //! three lengths a position apart, so that a gated delta layer's state is saved and restored from
@@ -26,8 +27,10 @@
 //!    /slots/0?action=save`), the server cleared, the file restored (`action=restore`) and saved
 //!    again: the second file's bytes equal the first's, and its positions are the first's.
 //!
-//! Then the same on a sequence past the window and past the ring (`ring_rows + 100` ids, so its
-//! window of keys wraps the ring in two runs), on the one server:
+//! Then the same on a sequence past the family's rings and windows ([`Seat::deep`]: Inkling 2's
+//! `ring_rows + 100` ids, so its window of keys wraps the ring in two runs; Qwen4's one past the
+//! checkpoint spacing, so its two rings, its pool phase and its checkpoints are all passed; the
+//! default session's 52 ids past its checkpoint spacing), on the one server:
 //! 8. request P of those ids (cold), then its slot file `deep1`; request X of other ids, which
 //!    takes the slot and leaves its own checkpoints in the session; `deep1` restored (a restore
 //!    resets the session first, so X's checkpoints go) and saved again as `deep2`, whose bytes
@@ -51,7 +54,8 @@
 //! restore that reads another row than a save took reads in step 8's byte comparison and in Q's
 //! picks; a delta state read from another lane than the one a save took reads in C's picks. The
 //! byte forms' own checks (every header field, `peek` on every cut, the rows of every position)
-//! are Mac unit tests (`arch/inkling2/state.rs`, `arch/qwen3moe/session/state.rs`).
+//! are Mac unit tests (`arch/inkling2/state.rs`, `arch/qwen3moe/session/state.rs`,
+//! `arch/qwen4exp/state.rs`).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -318,45 +322,73 @@ fn files_equal(dir: &Path, names: (&str, &str), positions: u64, what: &str) -> R
     Ok(())
 }
 
-/// What the clause asks of a row besides [`Target`]: the row hands it one, and everything a row
-/// differs in is read from it.
-pub struct Seat<'a, T> {
-    /// A fresh session on each call.
-    pub open: &'a dyn Fn() -> Result<T, String>,
+/// How long a family's long sequence is, and why: the clause's deep arm runs a sequence of `len`
+/// ids, which must pass every ring and window the family's state keeps.
+pub struct Deep {
+    pub len: usize,
+    /// What `len` passes, in the words of a refusal and of the verdict.
+    pub passes: String,
+}
+
+/// What `k_cache` asks of a family besides [`Target`]: the facts the clause cannot know, and
+/// everything a family differs in is read from here, never copied into the clause.
+pub trait Seat {
+    /// The family's session, the engine's target.
+    type S: Target + Send + 'static;
+
+    /// The family's name, in the engine's words.
+    const NAME: &'static str;
+
     /// The rows the session's head writes: the vocabulary's count.
-    pub head_rows: &'a dyn Fn(&T) -> usize,
-    /// What a cache file of this session belongs to ([`serve::cachefile::Identity`]).
-    pub identity: &'a dyn Fn(&T) -> Result<Identity, String>,
-    /// What the server's engine is called.
-    pub what: &'static str,
-    /// The ids of request A, one case each: lengths a position apart so that a delta state is
-    /// saved and restored from each lane it can stand in.
-    pub lengths: &'a [usize],
-    /// The ids of the long sequence P and what makes that length ("a ring of 11 rows over a window
-    /// of 4096"), read off the session the clause opens first and named in its refusal when the
-    /// cache cannot hold it.
-    pub long: &'a dyn Fn(&T) -> (usize, String),
+    fn vocab_cut(s: &Self::S) -> usize;
+
+    /// What a cache file of the server over `s` belongs to (`bloomery_metal::agent::cacheid`): the
+    /// one function the server and this gate both call, so the file the gate saves is the file the
+    /// server loads.
+    fn identity(path: &Path, ctx: usize, head_rows: usize, s: &Self::S)
+    -> Result<Identity, String>;
+
+    /// The deep arm's sequence for a session `s` of a cache of `ctx` rows, or why the cache holds
+    /// none that passes the family's rings and windows.
+    fn deep(s: &Self::S, ctx: usize) -> Result<Deep, String>;
+
+    /// The ids of request A, one case each. A family whose state is held in lanes lists lengths a
+    /// position apart so that a delta state is saved and restored from each lane it can stand in.
+    #[must_use]
+    fn lengths() -> Vec<usize> {
+        vec![SHORT]
+    }
+
     /// Whether the session holds a recurrent store: where it does, a request that diverges inside
     /// a restored sequence has no checkpoint to cut back to and prompts every id.
-    pub recurrent: bool,
+    fn recurrent() -> bool {
+        true
+    }
+
+    /// The tokenizer the server over `path` reads ids with.
+    fn vocab(path: &Path) -> Result<Arc<Vocab>, String> {
+        let file = ModelFile::open(path).map_err(|e| e.to_string())?;
+        let tok = file.tokenizer().map_err(|e| e.to_string())?;
+        Ok(Arc::new(Vocab::new(tok)?))
+    }
 }
 
 /// A server over a fresh session on a loopback port, with the cache budget and `dir` for files.
-fn start<T>(seat: &Seat<'_, T>, path: &Path, dir: &Path) -> Result<SocketAddr, String>
-where
-    T: Target + Send + 'static,
-{
-    let s = (seat.open)()?;
-    let head_rows = (seat.head_rows)(&s);
-    let file = ModelFile::open(path).map_err(|e| e.to_string())?;
-    let vocab = Arc::new(Vocab::new(file.tokenizer().map_err(|e| e.to_string())?)?);
-    drop(file);
-    let identity = (seat.identity)(&s)?;
+fn start<K: Seat>(
+    open: &dyn Fn() -> Result<K::S, String>,
+    path: &Path,
+    ctx: usize,
+    dir: &Path,
+) -> Result<SocketAddr, String> {
+    let s = open()?;
+    let head_rows = K::vocab_cut(&s);
+    let vocab = K::vocab(path)?;
+    let identity = K::identity(path, ctx, head_rows, &s)?;
     let engine = TargetEngine::new(
         s,
         head_rows,
         vocab,
-        seat.what.into(),
+        format!("the e2e {} cache", K::NAME),
         EngineProps {
             cache_identity: Some(identity),
             ..EngineProps::default()
@@ -398,13 +430,9 @@ fn is(got: u64, want: u64, what: &str, field: &str) -> Result<(), String> {
     Err(format!("{what}: {field} is {got}; it must be {want}"))
 }
 
-/// The ids of request A's longest prompt: the first of the pin's ids repeated, and the case's
-/// lengths are taken from the seat.
+/// The ids of request A's first case: the first of the pin's ids repeated. A family that walks
+/// more cases names their lengths ([`Seat::lengths`]).
 pub const SHORT: usize = 600;
-
-/// The ids the long sequence runs past the session's ring rows, so that its window of keys wraps
-/// the ring.
-pub const PAST_RING: usize = 100;
 
 /// One walk of steps 1 to 7: request A's prompt and the plain session's picks, the extension C
 /// continues it with, and the ids that share nothing with A.
@@ -610,29 +638,29 @@ fn walk(addr: SocketAddr, dir: &Path, n: usize, c: &Case) -> Result<(), String> 
     )
 }
 
-/// `k_cache`: see the module's doc. `ids` are the pin's, from which each case's prompt, C's tail
-/// and the long sequence's ids are made.
-pub fn k_cache<T>(seat: &Seat<'_, T>, path: &Path, ctx: usize, ids: &[u32]) -> Clause
-where
-    T: Target + Send + 'static,
-{
+/// `k_cache`: see the module's doc. `open` makes a fresh session each call; `ids` are the pin's,
+/// from which each case's prompt, C's tail and the long sequence's ids are made.
+pub fn k_cache<K: Seat>(
+    open: &dyn Fn() -> Result<K::S, String>,
+    path: &Path,
+    ctx: usize,
+    ids: &[u32],
+) -> Clause {
     let tail = ids.get(..20).ok_or("the pin holds fewer than 20 ids")?;
-    let mut s = (seat.open)()?;
-    let (long, long_why) = (seat.long)(&s);
-    if long + 2 * GEN + tail.len() >= ctx
-        || seat
-            .lengths
-            .iter()
-            .any(|&l| l + 2 * GEN + tail.len() >= ctx)
-    {
+    let mut s = open()?;
+    let deep_seq = K::deep(&s, ctx)?;
+    let (long, passes) = (deep_seq.len, deep_seq.passes);
+    let lengths = K::lengths();
+    let need = lengths.iter().copied().fold(long, usize::max);
+    if need + 2 * GEN + tail.len() >= ctx {
         return Err(format!(
-            "a cache of {ctx} rows holds no sequence of {long} ids ({long_why}) and its picks: the \
-             clause cannot reach the long sequence"
+            "a cache of {ctx} rows holds no sequence of {need} ids and its picks (the long \
+             sequence of {long} passes {passes}): the clause cannot pass what the family's state \
+             keeps"
         ));
     }
-    let head_rows = (seat.head_rows)(&s);
-    let cases = seat
-        .lengths
+    let head_rows = K::vocab_cut(&s);
+    let cases = lengths
         .iter()
         .map(|&len| case_of(&mut s, ids, tail, len))
         .collect::<Result<Vec<_>, _>>()?;
@@ -660,7 +688,7 @@ where
     let deep_other: Vec<u32> = deep.iter().map(|&t| t + 1).collect();
     // R shares P's ids with the restored slot: with a recurrent store there is no checkpoint to
     // cut the slot back to, so every id is prompted; without one the slot is cut to P's ids.
-    let (r_cache, r_prompt) = if seat.recurrent {
+    let (r_cache, r_prompt) = if K::recurrent() {
         (0, r_ids.len() as u64)
     } else {
         (deep.len() as u64, 1)
@@ -670,7 +698,7 @@ where
         std::env::temp_dir().join(format!("bloomery-e2e-cache-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let run = || -> Result<Verdict, String> {
-        let addr = start(seat, path, &dir)?;
+        let addr = start::<K>(open, path, ctx, &dir)?;
         for (n, c) in cases.iter().enumerate() {
             walk(addr, &dir, n, c)?;
         }
@@ -750,11 +778,10 @@ where
             })
             .collect();
         Ok(Verdict::Noted(format!(
-            "{GEN} picks a request; {}; a sequence of {at2} positions ({}) does the slot file too, R \
-             inside it takes cache_n {r_cache} (prompt_n {r_prompt}) and Q after it restores {at2} \
-             positions (prompt_n {}), all to the plain session's picks",
+            "{GEN} picks a request; {}; a sequence of {at2} positions (past {passes}) does the slot \
+             file too, R inside it takes cache_n {r_cache} (prompt_n {r_prompt}) and Q after it \
+             restores {at2} positions (prompt_n {}), all to the plain session's picks",
             walked.join("; "),
-            long_why,
             q_ids.len() - at2,
         )))
     };
@@ -771,33 +798,58 @@ const CTX_ROW: usize = 2304;
 /// is saved at stands in each of a gated delta layer's three lanes (`at % LANES` is 0, 1 and 2).
 const LENGTHS: [usize; 3] = [SHORT, SHORT + 1, SHORT + 2];
 
-/// `k_cache` over the default session of the current row: the file at `path`, the ids of the row's
-/// prompt, a session of [`CTX_ROW`] rows a call, and the long sequence 52 ids past the session's
+/// What `k_cache` asks of the default session (`arch::qwen3moe::session`) on the current row: the
+/// file at `path` opened at [`CTX_ROW`] rows a call, and the long sequence 52 ids past the session's
 /// checkpoint spacing (so that a state left by a request in front of the restore stands at a
 /// checkpoint a diverging request would be cut back to).
+struct Qwen3Moe;
+
+impl Seat for Qwen3Moe {
+    type S = Session;
+    const NAME: &'static str = "qwen3moe-session";
+
+    fn vocab_cut(s: &Session) -> usize {
+        s.vocab()
+    }
+
+    fn identity(
+        path: &Path,
+        ctx: usize,
+        head_rows: usize,
+        s: &Session,
+    ) -> Result<Identity, String> {
+        let file = ModelFile::open(path).map_err(|e| e.to_string())?;
+        let arch = file.header().architecture().unwrap_or("unnamed");
+        cacheid::identity_of_model(path, file.header(), arch, ctx, head_rows, s)
+    }
+
+    fn deep(s: &Session, ctx: usize) -> Result<Deep, String> {
+        let every = s.checkpoint_every().map_or(2048, |e| e as usize);
+        if every + 52 >= ctx {
+            return Err(format!(
+                "a cache of {ctx} rows holds no sequence 52 ids past the checkpoint spacing of \
+                 {every}: the clause cannot pass what the session's checkpoints keep"
+            ));
+        }
+        Ok(Deep {
+            len: every + 52,
+            passes: format!("the checkpoint spacing of {every}"),
+        })
+    }
+
+    fn lengths() -> Vec<usize> {
+        LENGTHS.to_vec()
+    }
+
+    fn recurrent() -> bool {
+        super::row::current().recurrent
+    }
+}
+
+/// `k_cache` over the default session of the current row: the ids of the row's prompt and a
+/// session of [`CTX_ROW`] rows a call.
 pub fn k_cache_row(device: &MetalDevice, library: &Library, path: &Path) -> Clause {
     let ids = super::sets::prompt_ids(64)?;
     let open = || Session::open(device, library, path, CTX_ROW).map_err(|e| e.to_string());
-    let long = |s: &Session| {
-        let every = s.checkpoint_every().map_or(2048, |e| e as usize);
-        (
-            every + 52,
-            format!("52 past the checkpoint spacing of {every}"),
-        )
-    };
-    let identity = |s: &Session| {
-        let file = ModelFile::open(path).map_err(|e| e.to_string())?;
-        let arch = file.header().architecture().unwrap_or("unnamed");
-        cacheid::identity_of_model(path, file.header(), arch, CTX_ROW, s.vocab(), s)
-    };
-    let seat = Seat {
-        open: &open,
-        head_rows: &|s: &Session| s.vocab(),
-        identity: &identity,
-        what: "the e2e qwen3moe-session cache",
-        lengths: &LENGTHS,
-        long: &long,
-        recurrent: super::row::current().recurrent,
-    };
-    k_cache(&seat, path, CTX_ROW, &ids)
+    k_cache::<Qwen3Moe>(&open, path, CTX_ROW, &ids)
 }

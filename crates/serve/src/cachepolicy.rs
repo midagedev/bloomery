@@ -32,6 +32,11 @@ pub const KV_GIVEBACK: &str = "--kv-giveback";
 /// `BLOOMERY_CKPT_BUDGET`).
 pub const CHECKPOINT_BUDGET: &str = "--checkpoint-budget";
 
+/// The most the prompt cache holds when `--cache-ram` is not given, in bytes: llama-server's
+/// `--cache-ram` default, 8 GiB. A design value (the cap every seat's default rule starts from
+/// and a Mac's rule cuts further, `bloomery-metal` `agent::cacheram`), not a measured one.
+pub const CACHE_RAM_DEFAULT: u64 = 8192 << 20;
+
 /// The five flags, in the order the usage lists them.
 pub const FLAGS: [&str; 5] = [
     CACHE_RAM,

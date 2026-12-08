@@ -85,22 +85,22 @@ fn checkpoint_error(e: checkpoint::Error) -> SessionError {
 }
 
 pub struct Session {
-    checked: Checked,
+    pub(super) checked: Checked,
     kernels: Kernels,
-    stream: MetalStream,
-    arena: Arena,
+    pub(super) stream: MetalStream,
+    pub(super) arena: Arena,
     pipelines: u64,
-    pos: u32,
-    poisoned: Option<Fault>,
-    headless: bool,
+    pub(super) pos: u32,
+    pub(super) poisoned: Option<Fault>,
+    pub(super) headless: bool,
     prefill: PrefillMode,
     logits_host: Vec<f32>,
-    logits_fresh: bool,
+    pub(super) logits_fresh: bool,
     checkpoints: Checkpoints,
     ple_histories: BTreeMap<u32, History>,
     /// The images the sequence holds, on a session made to take them
     /// ([`Session::enable_media`]); `None` on a text session, whose every call is the text path.
-    media: Option<SeqMedia>,
+    pub(super) media: Option<SeqMedia>,
 }
 
 impl Session {

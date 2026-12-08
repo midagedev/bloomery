@@ -55,6 +55,10 @@ pub enum Model {
     /// `<arch>-mlx`, the checkpoint folder, on the family's own session and
     /// clauses (`ink2.rs`): a family the qwen session does not run.
     Family,
+    /// A GGUF file on the family's own session and clauses (`qwen4.rs`): `--model PATH`, else the
+    /// first shard of `<arch>-mlxsplit` under the fixture root. The family has no MLX folder of
+    /// this gate's: its clauses compare the session with itself and read no pin.
+    File,
 }
 
 /// Where the ids of a row's prompts come from.
@@ -627,9 +631,34 @@ pub static INKLING2: Row = Row {
     skips: &[],
 };
 
+/// The Qwen4 (`qwen4exp`) family's session on a GGUF file (`--model PATH`, or the first shard of
+/// `qwen4exp-mlxsplit` under the fixture root), on the family's own clauses (`qwen4.rs`): the
+/// sequence byte form and the server's prompt cache. No pin is read: the clauses compare a restored
+/// sequence with the session's own straight run, so the row has no band, no count and no kernel
+/// mutants of its own, and its prompt ids are the generator's (`Prompt::Generated`, a range inside
+/// the vocabulary the clause folds them into).
+pub static QWEN38: Row = Row {
+    name: "qwen38",
+    arch: "qwen4exp",
+    model: Model::File,
+    prompt: Prompt::Generated {
+        first: 1000,
+        lo: 1000,
+        hi: 100_000,
+    },
+    seed: 0,
+    recurrent: true,
+    logit_abs: 0.0,
+    deep_logit_abs: None,
+    count: None,
+    verify: None,
+    mutants: Mutants::None,
+    skips: &[],
+};
+
 /// Every row, the default first.
-pub static ROWS: [&Row; 9] = [
-    &QWEN35MOE, &QWEN3MOE, &QWEN38D, &LFM3, &LLAMA, &QWEN3, &QWEN3T, &QWEN2, &INKLING2,
+pub static ROWS: [&Row; 10] = [
+    &QWEN35MOE, &QWEN3MOE, &QWEN38D, &LFM3, &LLAMA, &QWEN3, &QWEN3T, &QWEN2, &INKLING2, &QWEN38,
 ];
 
 /// The row `--row` names.

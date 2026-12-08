@@ -134,6 +134,8 @@ mod cli {
     use std::time::Instant;
 
     use bloomery_metal::MetalDevice;
+    use bloomery_metal::agent::cacheid;
+    use bloomery_metal::agent::cacheram::start_ram;
     use bloomery_metal::agent::drive::{self, Env};
     use bloomery_metal::agent::fit::{self, CTX_DEFAULT};
     use bloomery_metal::agent::flags::{Args, Draft};
@@ -250,6 +252,7 @@ mod cli {
         window: W,
         vocab: Arc<Vocab>,
         what: String,
+        identity: Option<serve::cachefile::Identity>,
         props: DraftProps,
     ) -> Result<Box<dyn serve::Engine>, String> {
         let head_rows = session.vocab();
@@ -261,6 +264,7 @@ mod cli {
             what,
             EngineProps {
                 draft: Some(props),
+                cache_identity: identity,
                 ..EngineProps::default()
             },
         )?))
@@ -336,6 +340,18 @@ mod cli {
             .architecture()
             .ok_or_else(|| format!("{}: the header names no architecture", path.display()))?
             .to_owned();
+        // Every family whose session keeps a byte form of its sequence opens its prompt cache here,
+        // at the budget its flag or the default's rule gives; a family that keeps none starts with
+        // it off and says so, and a draft turns the default off (`Ram::of`). The identity of a
+        // cache file is read off the file's header and shards while it is in hand.
+        let keeps = bloomery_metal::arch::takes(Some(&arch)).cache;
+        let ram = start_ram(
+            a.cache.ram,
+            keeps,
+            a.draft.is_some(),
+            judged.left_after_load(),
+        )
+        .map_err(|e| Refusal::new(Code::Usage, e))?;
         let ChatSurface { template, name } = ChatSurface::read(
             path,
             split.value("tokenizer.chat_template"),
@@ -362,6 +378,18 @@ mod cli {
             &judged,
         )
         .map_err(|e| e.to_string())?;
+        let head_rows = session.vocab();
+        let identity = match (&a.slot_save_path, keeps) {
+            (Some(_), true) => Some(cacheid::identity_of_model(
+                path,
+                file.header(),
+                &arch,
+                ctx,
+                head_rows,
+                &session,
+            )?),
+            _ => None,
+        };
         // The session holds its own buffers: the file's mapping is not kept for the run.
         drop(file);
         let checkpoints = match session.checkpoint_every() {
@@ -377,16 +405,22 @@ mod cli {
             path.display(),
             t0.elapsed().as_secs_f64(),
         );
-        let head_rows = session.vocab();
         let what = format!("metal {arch} session");
+        eprintln!("{}", ram.line(&arch));
         let engine: Box<dyn serve::Engine> = match a.draft {
-            None => Box::new(TargetEngine::new(
-                session,
-                head_rows,
-                vocab,
-                what,
-                EngineProps::default(),
-            )?),
+            None => Box::new(
+                TargetEngine::new(
+                    session,
+                    head_rows,
+                    vocab,
+                    what,
+                    EngineProps {
+                        cache_identity: identity,
+                        ..EngineProps::default()
+                    },
+                )?
+                .with_cache_ram(ram.bytes())?,
+            ),
             Some(Draft::Mtp) => {
                 let path = a
                     .mtp
@@ -404,6 +438,7 @@ mod cli {
                     window,
                     vocab,
                     what,
+                    identity,
                     DraftProps {
                         model: "mtp".to_owned(),
                         n_max: Some(1),
@@ -420,6 +455,7 @@ mod cli {
                     window,
                     vocab,
                     what,
+                    identity,
                     DraftProps {
                         model: "lookup".to_owned(),
                         n_max: Some(1),
@@ -438,7 +474,7 @@ mod cli {
             chat_preparation: None,
             sampler: Some(sampler_factory()),
             fatal_linger: FATAL_LINGER,
-            slot_save_path: None,
+            slot_save_path: a.slot_save_path,
             api_keys: a.api_keys,
         };
         let server = bind(engine, config, slots, listener, a.script_filter, &arch)?;
@@ -455,6 +491,7 @@ mod cli {
 
         use bloomery_metal::MetalDevice;
         use bloomery_metal::agent::cacheid;
+        use bloomery_metal::agent::cacheram::start_ram;
         use bloomery_metal::agent::refuse::Refusal;
         pub use bloomery_metal::arch::inkling2::ARCH;
         use bloomery_metal::arch::inkling2::Session;
@@ -547,11 +584,9 @@ mod cli {
                     ..EngineProps::default()
                 },
             )?;
-            let ram = a.cache.ram.unwrap_or(0);
-            let engine = engine.with_cache_ram(ram)?;
-            if ram > 0 {
-                eprintln!("bloomery-serve-metal: prompt cache of up to {ram} bytes (--cache-ram)");
-            }
+            let ram = start_ram(a.cache.ram, true, false, judged.left_after_load())?;
+            eprintln!("{}", ram.line(ARCH));
+            let engine = engine.with_cache_ram(ram.bytes())?;
             let engine: Box<dyn serve::Engine> = Box::new(engine);
             let slots = a.slots();
             let config = ServerConfig {
@@ -578,6 +613,8 @@ mod cli {
         use std::time::Instant;
 
         use bloomery_metal::MetalDevice;
+        use bloomery_metal::agent::cacheid;
+        use bloomery_metal::agent::cacheram::start_ram;
         use bloomery_metal::agent::flags::ImageInput;
         use bloomery_metal::agent::refuse::Refusal;
         pub use bloomery_metal::arch::qwen4exp::ARCH;
@@ -638,6 +675,20 @@ mod cli {
             let t0 = Instant::now();
             let mut session = Session::open(&device, device.library(), path, ctx, Some(&judged))
                 .map_err(|e| e.to_string())?;
+            // What a cache file of this server belongs to is read off the file's header and
+            // shards, so it is made before the file is let go. A `--slot-save-path` that is no
+            // directory was refused before the fetch (`flags::check_files`).
+            let identity = match &a.slot_save_path {
+                None => None,
+                Some(_) => Some(cacheid::identity_of_model(
+                    path,
+                    file.header(),
+                    ARCH,
+                    ctx,
+                    session.vocab_cut(),
+                    &session,
+                )?),
+            };
             drop(file);
             eprintln!(
                 "bloomery-serve-metal: opened {} in {:.1} s, ctx {ctx}, prompt passes of up to \
@@ -659,8 +710,14 @@ mod cli {
                 head_rows,
                 vocab,
                 format!("metal {ARCH} session"),
-                EngineProps::default(),
+                EngineProps {
+                    cache_identity: identity,
+                    ..EngineProps::default()
+                },
             )?;
+            let ram = start_ram(a.cache.ram, true, false, judged.left_after_load())?;
+            eprintln!("{}", ram.line(ARCH));
+            let engine = engine.with_cache_ram(ram.bytes())?;
             let engine: Box<dyn serve::Engine> = match media {
                 None => Box::new(engine),
                 Some(media) => Box::new(engine.with_media(Box::new(media))),
@@ -673,7 +730,7 @@ mod cli {
                 chat_preparation: None,
                 sampler: Some(sampler_factory()),
                 fatal_linger: FATAL_LINGER,
-                slot_save_path: None,
+                slot_save_path: a.slot_save_path,
                 api_keys: a.api_keys,
             };
             let server = bind(engine, config, slots, listener, a.script_filter, ARCH)?;

@@ -403,17 +403,30 @@ refused: the cache is host memory beside the load, so it always has a budget.
   `/metrics`' `prompt_cache_snapshots_skipped_total`, and makes the state that covers the rest the most recent one with
   its idle time begun again, so a prefix in use does not age out for want of a copy (a pinned state is left as it is).
 
-**The Mac server's prompt cache** (`bloomery-serve-metal`: Inkling 2 files and the default session's, which serves the Qwen3.5/3.6/3.8, Qwen3, Llama and LFM3 files; not Qwen4 yet). The CUDA seats above keep their cache on
-by default (the budget there is the lesser of 8 GiB and half the host RAM the plan leaves); **the Mac server's is off
-unless `--cache-ram MIB` is given.** `--cache-ram MIB` keeps the sequence the slot held in host RAM when another request
-takes the slot, and a later request whose prompt starts with all of that sequence restores it and prompts only the rest
-(`timings.cache_n` is the restored positions, `timings.prompt_n` the tail). `--cache-ttl`, `GET /cache` and
-`POST /cache/clear` act on it as on the seats above. `--slot-save-path DIR` adds `POST /cache/save`, `POST /cache/load`,
-`GET /cache/files`, `POST /cache/files/delete` and the slot actions, over the same bytes in a file; it does not turn the
-cache on, so `--slot-save-path` alone leaves `POST /cache/load` answering 409 `cache_off` (a loaded entry has nowhere to
+**The Mac server's prompt cache** (`bloomery-serve-metal`: Inkling 2, Qwen4 and the default session's, which serves the
+Qwen3.5/3.6/3.8, Qwen3, Llama and LFM3 files). Like the
+CUDA seats above, **the Mac server keeps its cache on by default**: with no `--cache-ram` the budget is the least of three
+bounds, **8 GiB** (the common default), **one eighth of this Mac's physical memory** and **half of what the open's room rule
+leaves free after the load**, and the start line says the budget and which bound set it (`prompt cache of up to N bytes
+(default: one eighth of this Mac's M bytes of memory was the least of the three bounds)`). The three figures are design
+values, not measured ones: the eighth and the half keep the cache clear of the weights and K/V rows the session already
+holds, on the one pool of unified memory. A bound that comes to 0 means the cache is off, and the line names it (`prompt
+cache off (default of 0 bytes: half of the 0 bytes the room leaves after the load was the least of the three bounds)`); a
+start with no cache still serves correctly, every state computed again. `--cache-ram 0` turns it off (`prompt cache off
+(--cache-ram 0)`) and `--cache-ram MIB` takes the figure as given. A start with `--draft` has the cache off and says so (`the
+prompt cache is off: a draft is on`), since the engine keeps no prompt cache beside a draft: the default does not turn a
+`--draft` start into a refusal, and an explicit `--cache-ram N` above 0 beside `--draft` is refused by name (exit 64,
+before the model is fetched). A family whose session keeps no byte form of its sequence (none does today) starts with the
+cache off and says so (`prompt cache off: a <family> session keeps no byte form of its sequence`), and an explicit
+`--cache-ram` or `--slot-save-path` there keeps its refusal by name. The cache keeps the sequence the slot held
+in host RAM when another request takes the slot, and a later request whose prompt starts with all of that sequence restores
+it and prompts only the rest (`timings.cache_n` is the restored positions, `timings.prompt_n` the tail). `--cache-ttl`,
+`GET /cache` and `POST /cache/clear` act on it as on the seats above. `--slot-save-path DIR` adds `POST /cache/save`, `POST
+/cache/load`, `GET /cache/files`, `POST /cache/files/delete` and the slot actions, over the same bytes in a file; with the
+cache off (`--cache-ram 0`, a default of 0, or a draft) `POST /cache/load` answers 409 `cache_off` (a loaded entry has nowhere to
 live); the slot actions do not need the cache. A cache file names the model's sampled digest, the vocabulary, the
-context and the byte form (`inkling2-seq-v1`, `qwen3moe-seq-v1`), so a cache file of another model or another `--ctx-size` is refused by
-name. A slot file (`/slots?action=save|restore`) checks the vocabulary size, the state's geometry and the context size
+context and the byte form (`inkling2-seq-v1`, `qwen3moe-seq-v1`, `qwen4exp-seq-v1`), so a cache file of another model or another `--ctx-size`
+is refused by name. A slot file (`/slots?action=save|restore`) checks the vocabulary size, the state's geometry and the context size
 only: a slot file saved under another checkpoint of the same shape is not detected, and restores as if it were this
 one's.
 
@@ -440,16 +453,33 @@ bytes a position: **263,516, 26,215,772, 2,147,485,020, 8,589,935,964** [derived
 `config.json`, not measured; `a_state_holds_only_what_the_sequence_holds` in `qwen3moe/session/state.rs` pins the
 arithmetic]. A restore resets the session first and leaves no checkpoint, so a request that diverges inside a restored
 sequence prompts every id again on a file with a recurrent store (gated delta, short conv) and, on a pure attention file
-(Qwen3-30B-A3B, Qwen3-32B, Llama), cuts the restored sequence to the shared prefix. `--cache-ram` with `--draft` is
-refused by name at the start (a draft keeps rows a restored state does not carry); a slot file or a cache file with a
-draft is kept, and the draft starts over from the restored sequence: the MTP draft proposes nothing until the next reset
+(Qwen3-30B-A3B, Qwen3-32B, Llama), cuts the restored sequence to the shared prefix. A slot file or a cache file with a
+draft is kept (a prompt cache is not: see above), and the draft starts over from the restored sequence: the MTP draft proposes nothing until the next reset
 (its first prompt call after a restore is skipped, and the log line says so) and the lookup draft's context starts empty;
 the ids are the target's either way.
 
-The Qwen4 (`qwen4exp`) family refuses `--cache-ram` and `--slot-save-path` by name at the start (exit 64, before any model
-is loaded and, for a catalog name or `-m`, before anything is fetched; an `--hf` repo's family is known only after its
-download) until its session keeps a byte form of its sequence, and its server answers the cache and slot routes with a
-501 that says so.
+A Qwen4 (`qwen4exp`) sequence is saved by the same rule, in the form `qwen4exp-seq-v1`: a 104-byte header on the real
+model (the tag, the version, the layout's words, the cache's rows, the positions and a flag byte a layer), the PLE conv ring
+whole (17 rows of 8,192 `f32`, 557,056 bytes) and the PLE hash's history (its `n_gram − 1` = 2 ids, the host side of the
+PLE input, carried and checked against the position and the vocabulary at the restore), then each layer in order. A delta
+layer (30 of the real model's 40) carries its recurrent state (32 × 128 × 128 `f32`) and its conv ring (11 rows of 8,192
+`f32`) whole, 2,457,600 bytes, the same at every position since they are the sequence summed into a fixed size. A
+selecting-attention layer (10 of 40) carries its raw indexer key ring whole (11 rows of 128 `f16`, 2,816 bytes: the keys of
+a pool still being filled), the pooled keys of the complete pools only (rows `0 .. positions / 4`, 256 bytes a pool) and the
+K and V rows of both key heads for positions `0 .. positions` (2,048 bytes a position): rows at or past the position are
+no key any score reads, so they are not in the file and a restore leaves them as the reset left them. A state is then
+74,313,328 bytes (the fixed part) + 21,120 bytes a position [derived from the layout, not measured]: **1 position
+74,333,808 bytes, 100 positions 76,425,328, 8,192 positions 247,328,368, 32,768 positions 766,373,488** (the four-layer cut
+the gate runs, 3 delta layers and 1 selecting one: 7,934,796, 8,143,948, 25,234,252 and 77,138,764), the arithmetic pinned
+by `a_state_is_its_fixed_part_and_its_rows` in `arch/qwen4exp/state.rs`. A restore resets the session, writes exactly
+those rows and stores, and leaves the session where a straight run of the same ids would be, with no checkpoint below it.
+The form carries no draft state (the Metal Qwen4 session takes no draft) and no image: a sequence that holds an image is
+not saved (the save is refused by name and the server notes the skipped copy and goes on), and a restore resets whatever
+images the session held; a sequence of text alone is saved and restored the same whether the session takes images or not.
+A family whose session keeps no byte form of its sequence (none does today) would refuse `--cache-ram` and
+`--slot-save-path` by name at the start (exit 64, before any model is loaded and, for a catalog name or `-m`, before
+anything is fetched; an `--hf` repo's family is known only after its download), and its server would answer the cache and
+slot routes with a 501 that says so.
 
 A server started with no `--ctx-size` fits its context to the memory free at that start, so the same command can open two
 contexts on two days, and a cache file saved under one is refused under the other (`cache_identity_mismatch`, field

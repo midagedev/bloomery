@@ -520,8 +520,6 @@ const NO_DRAFT: &str =
 const NO_ROOMS: &str = "no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back";
 const GIVEBACK_OFF: &str = "--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it";
 const ENCODER: &str = "an encoder: one pass a request, no token generated";
-const NO_PROMPT_CACHE_METAL: &str = "the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --cache-ram by name (agent::fit::of_path before the fetch, agent::flags::hold_cache at the open); the Inkling 2 session has one";
-const NO_SLOT_FILE_METAL: &str = "the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)";
 const NO_SLOT_METAL: &str =
     "the Mac server runs one slot over one pool of memory: there is no second slot to share with";
 const NO_ROOMS_UNIFIED: &str =
@@ -1234,9 +1232,9 @@ pub const ROWS: &[Row] = &[
         ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
         images: at("crates/metal/src/arch/mod.rs", "image: true"),
-        prompt_cache: missing(NO_PROMPT_CACHE_METAL),
-        slot_file: missing(NO_SLOT_FILE_METAL),
-        cache_file: missing(NO_SLOT_FILE_METAL),
+        prompt_cache: at("crates/metal/src/arch/qwen4exp/target.rs", "fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes>"),
+        slot_file: at("crates/metal/src/arch/qwen4exp/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
+        cache_file: at("crates/metal/src/arch/qwen4exp/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
         kv_share: na(NO_SLOT_METAL),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS_UNIFIED),

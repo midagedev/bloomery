@@ -85,6 +85,28 @@ impl Unfit {
     }
 }
 
+/// The cache flags of `wants` held against a family `takes` of a file `named`: refused in the usage
+/// class, naming the flags, where the family's session keeps no byte form of its sequence. Every
+/// row of [`crate::arch`] keeps one today, so a test hands it a [`crate::arch::Takes`] of its own.
+///
+/// # Errors
+/// [`Unfit::Usage`].
+fn refuse_cache(
+    path: &Path,
+    named: &str,
+    takes: crate::arch::Takes,
+    wants: &Wants,
+) -> Result<(), Unfit> {
+    match wants.cache {
+        Some(flags) if !takes.cache => Err(Unfit::Usage(format!(
+            "{}: a {named} file keeps no saved sequence state on Metal yet: its session has no byte \
+             form of its sequence, which {flags} would hold",
+            path.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// What the file at `path` asks of the Mac under `wants` (its `ctx` unasked: the open's default
 /// under `cap`), against `free` bytes of the device's room: a GGUF's first shard or a checkpoint
 /// folder, read by its header and tensor table alone. A file the reader refuses is `unsupported`.
@@ -110,15 +132,7 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
             path.display()
         )));
     }
-    if let Some(flags) = wants.cache
-        && !takes.cache
-    {
-        return Err(Unfit::Usage(format!(
-            "{}: a {named} file keeps no saved sequence state on Metal yet: its session has no byte \
-             form of its sequence, which {flags} would hold",
-            path.display()
-        )));
-    }
+    refuse_cache(path, named, takes, wants)?;
     let free = free.saturating_sub(wants.image.unwrap_or(0));
     if let Some(value) = wants.mx8
         && !takes.mx8
@@ -147,6 +161,15 @@ impl Judged {
     #[must_use]
     pub fn ctx(&self) -> usize {
         self.fits.ctx
+    }
+
+    /// The device's free bytes the open's room rule leaves after the load: the figure the start
+    /// was judged at less the bytes the session asks of the driver at the rows it serves
+    /// ([`Fits::held_bytes`], the copies among them), 0 when the ask passes it (a load that
+    /// passed the rule leaves none past it). One reading of the census, the rule's own.
+    #[must_use]
+    pub fn left_after_load(&self) -> u64 {
+        self.free.saturating_sub(self.fits.held_bytes)
     }
 
     /// The line naming the room's cut of an unset `--ctx`; none when the default stands or a
@@ -331,12 +354,28 @@ mod tests {
             refused.to_string().contains("BLOOMERY_METAL_MX8=rows"),
             "{refused}"
         );
-        // The cache flags: a family whose session keeps no byte form of its sequence (qwen4exp)
-        // refuses them in the usage class, naming the flags, before the shape is read; the families
-        // that keep one (the first row and the default session) are refused nothing by them and
-        // their shape is judged. Mutants: `takes.cache` read the wrong way, the gate dropped.
+        // The cache flags: every family a start serves keeps a byte form of its sequence (the
+        // Inkling 2, Qwen4 and default sessions), so a file of any of them is refused nothing by
+        // the flags and its shape is judged; a family that keeps none (a `Takes` of the test's own)
+        // is refused in the usage class, naming the flags, before the shape is read. Mutants:
+        // `takes.cache` read the wrong way, the gate dropped.
         let qwen4 = bare_file(&dir, crate::arch::FAMILIES[1].arch);
-        let refused = of_path(&qwen4, &cache, 4096, u64::MAX).unwrap_err();
+        assert!(
+            crate::arch::FAMILIES.iter().all(|f| f.cache) && crate::arch::DEFAULT.cache,
+            "every row keeps a byte form: the refusal below is held on a family of the test's own"
+        );
+        for path in [&a, &b, &qwen4] {
+            assert_eq!(
+                of_path(path, &cache, 4096, u64::MAX).unwrap_err().code(),
+                Code::Unsupported,
+                "a family that keeps a byte form is refused nothing by the flags"
+            );
+        }
+        let no_form = crate::arch::Takes {
+            cache: false,
+            ..crate::arch::DEFAULT
+        };
+        let refused = refuse_cache(&b, "fake", no_form, &cache).unwrap_err();
         assert_eq!(refused.code(), Code::Usage, "{refused}");
         assert!(
             refused
@@ -348,18 +387,8 @@ mod tests {
             refused.to_string().contains("no saved sequence state"),
             "{refused}"
         );
-        assert!(
-            crate::arch::FAMILIES[0].cache
-                && !crate::arch::FAMILIES[1].cache
-                && crate::arch::DEFAULT.cache
-        );
-        for path in [&a, &b] {
-            assert_eq!(
-                of_path(path, &cache, 4096, u64::MAX).unwrap_err().code(),
-                Code::Unsupported,
-                "a family that keeps a byte form is refused nothing by the flags"
-            );
-        }
+        assert!(refuse_cache(&b, "fake", no_form, &Wants::default()).is_ok());
+        assert!(refuse_cache(&b, "fake", crate::arch::DEFAULT, &cache).is_ok());
         for (path, wants) in [(&a, &mx8), (&b, &draft), (&a, &Wants::default())] {
             let judged = of_path(path, wants, 4096, u64::MAX).unwrap_err();
             assert_eq!(judged.code(), Code::Unsupported, "{judged}");
@@ -582,5 +611,23 @@ mod tests {
             "{unread}"
         );
         fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    /// What the room leaves after the load is the judged figure less the plan's ask, and 0 where
+    /// the ask passes it. Mutants: the ask left out of the subtraction; the subtraction not
+    /// saturating.
+    #[test]
+    fn the_room_left_after_the_load_is_the_judged_free_less_the_ask() {
+        let judged = |free, held_bytes| Judged {
+            fits: Fits {
+                ctx: 4096,
+                held_bytes,
+                unasked: None,
+            },
+            free,
+        };
+        assert_eq!(judged(10_000, 3_000).left_after_load(), 7_000);
+        assert_eq!(judged(10_000, 10_000).left_after_load(), 0);
+        assert_eq!(judged(10_000, 12_000).left_after_load(), 0);
     }
 }

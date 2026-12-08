@@ -122,6 +122,8 @@ fn identity(
         digest: d.digest,
         shards: d.shard_bytes,
         ctx: ctx as u64,
+        // An entry that holds an image is never saved (the byte form refuses it by name), so no
+        // entry of a file names an encoder, whether or not the server takes images.
         encoder: None,
         state_format: session.format().to_owned(),
     })
