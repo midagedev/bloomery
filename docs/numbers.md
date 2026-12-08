@@ -1,7 +1,7 @@
 # Numbers
 
-The README's [Status](../README.md#status-0318) shows one table for each of four common machines. This page holds every
-other record. Every number here is a release check or a sitting of the runners in `tools/ref/`, with its machine and conditions.
+The README's [Status](../README.md#status-045) shows the headline numbers across RTX 5090, DGX Spark, and Apple Silicon. This page holds every
+other record, detailed corpus breakdowns, and release-specific A/B sittings. Every number here is a release check or a sitting of the runners in `tools/ref/`, with its machine and conditions.
 The reference engines' rows are on
 [rig-log's bench page](https://github.com/midagedev/rig-log/blob/main/docs/bloomery-bench.md) with their flags,
 measured in the same sitting as ours (the Mac's in [its own log](https://github.com/midagedev/rig-log/blob/main/log/2026-10-25.md#mac-m4pro-xeng)). Conditions: [`performance.md`](performance.md#conditions-of-the-numbers).
@@ -279,5 +279,199 @@ On an M4 Pro 48 GB (development loop, three rounds, tok/s): decode 101.2 and a 4
 Ultra and 5,972 on an M5 Ultra, whose neural accelerators run the prompt's GEMMs, and decode after 512 ids at 141–142
 and 211–212 tok/s ([#593](https://github.com/midagedev/bloomery/issues/593)). The conditions of each row:
 [`docs/mac.md`](mac.md#numbers).
+
+## Qwen4-35B-A3B cross-engine & causal DFlash2 (0.4.2 / 0.4.3)
+
+Measured on the 0.4.2 build (`--ctx-size 32768 --autotune on`, all 40 layers and 10,240 experts on card, RTX 5090 32 GB,
+driver 615.71.09). At the serving defaults (no flags: the unset rule's `ctx=262144`, autotune off, no draft) the 0.4.3
+archive's `bloomery-serve` (`e1babd764`) reads pp 8,224.32 / 14,572.37 and plain decode 246.10 / 240.85 tok/s at depth
+512 / 4,096 (mean of two rounds, one fresh server a row, same card and driver; the release sitting's first-request checks
+pass, the replay check included).
+
+- **Against `llama.cpp 59b7165`** on the same RTX 5090 and `UD-Q4_K_XL` GGUF: prefill +40.9 % at 4,096 tokens
+  (15,428 vs 10,949 tok/s; +42.0 % at 2,048 tokens: 15,465 vs 10,889 tok/s; `NVFP4` reaches 17,271 tok/s at 2,048 tokens,
+  +58.6 %), plain decode +19.7 % (267–268 vs 223.5 tok/s; +22.5 % at depth 4,096: 262.6 vs 214.3 tok/s), and +23.1 % on
+  20 Korean chat prompts (`d2-prompts-ko.tsv`: 265.4 vs 215.6 tok/s).
+- **With causal DFlash2** (`RadixArk/Qwen4-35B-A3B-Dflash2` Q8_0, `BLOOMERY_DRAFT=dspark`) on RTX 5090: `NVFP4` (default
+  load-time Q8_0 dense weights) reaches 588.3 tok/s (`tg128 @ pp~2048`), 445.9 tok/s Korean math CoT, 425.7 tok/s Korean
+  code, and 407.5 tok/s English math CoT; `UD-Q4_K_XL` reaches 528.1 tok/s (`tg128 @ pp~2048`), 443.7 tok/s Korean code,
+  433.9 tok/s Korean math CoT, and 408.1 tok/s English math CoT.
+- **DGX Spark (GB10, 128 GB, `sm_121a`)** at 0.4.2 (`ctx=32768 --autotune on`): `NVFP4` hits 4,006 tok/s prefill
+  (`pp~2048`) / 61.0 tok/s plain decode, and up to 153.9 tok/s (`tg64 @ pp~2048`, 117.3 tok/s Korean math CoT, 107.5 tok/s
+  English math CoT, 104.0 tok/s Korean code) with causal DFlash2; `UD-Q4_K_XL` hits 3,552 tok/s prefill / 61.6–62.1 tok/s
+  plain / 130.4 tok/s with causal DFlash2.
+- **Apple M4 Pro (48 GB, Metal)** at 0.4.2 (`bloomery-serve-metal`, `ctx=8192`, 24.49 GB allocated):
+  `Qwen4-35B-A3B-UD-Q4_K_XL` hits 50.6 tok/s decode (50.0 tok/s Korean math CoT, 47.5 tok/s English math CoT, 45.5 tok/s
+  Korean code) and 405.7 tok/s prefill (`pp~2048`) with multi-turn KV/PLE prefix reuse.
+
+## DGX Spark & RTX 5090 three-corpus breakdown (`e7180ea9`, by @juliankang4)
+
+Measured by [@juliankang4](https://github.com/juliankang4) at main `e7180ea9`, on the same four models with the MTP draft
+on: NVIDIA's FP4-Local and NVFP4 folders as downloaded (their own MTP layer), Unsloth's Qwen3.8 `UD-Q4_K_XL` with its
+shared Q8_0 draft file, and Unsloth's Qwen3.6 `UD-Q4_K_M` with its in-file MTP layer. Each server ran one slot of 16,896
+positions (`--parallel 1 --ctx-size 16896`) with `BLOOMERY_HOST_ROOM=96G`. A row is one request of a 512 or 4,096-id
+prompt from a code, an English prose or a Korean prose corpus, sent as token ids to `/completion` with streaming,
+`cache_prompt` false, `temperature` 0, `top_k` 1 and 128 tokens. Prefill and decode are the server's timings, and first
+token is the client's time from sending the request to the first streamed token. Each value is the median of three rounds;
+each round started a new server and sent two warm-up requests first.
+
+### DGX Spark (GB10, 128 GB), wholly on the GB10
+
+| Model | Prompt | Prefill tok/s, 512 ids | Prefill tok/s, 4,096 ids | Decode tok/s, 512 ids | Decode tok/s, 4,096 ids | First token ms, 512 ids | First token ms, 4,096 ids |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.8-Flash-Next, FP4-Local folder | Code | 1,317 | 2,840 | 59.1 | 69.6 | 393 | 1,448 |
+|  | English prose | 1,651 | 2,894 | 54.8 | 39.4 | 314 | 1,421 |
+|  | Korean prose | 1,447 | 2,850 | 49.4 | 49.5 | 359 | 1,443 |
+| Qwen3.8-Flash-Next, NVFP4 folder | Code | 1,225 | 2,544 | 45.3 | 54.8 | 423 | 1,615 |
+|  | English prose | 1,526 | 2,596 | 38.4 | 29.5 | 340 | 1,583 |
+|  | Korean prose | 1,334 | 2,558 | 36.0 | 33.8 | 388 | 1,607 |
+| Qwen3.8-Flash-Next `UD-Q4_K_XL` | Code | 824 | 1,708 | 46.4 | 48.8 | 626 | 2,403 |
+|  | English prose | 1,086 | 1,747 | 45.1 | 38.6 | 476 | 2,351 |
+|  | Korean prose | 929 | 1,718 | 47.3 | 41.6 | 556 | 2,390 |
+| Qwen3.6-35B-A3B `UD-Q4_K_M` | Code | 1,860 | 2,848 | 78.0 | 83.8 | 279 | 1,444 |
+|  | English prose | 2,189 | 2,828 | 84.4 | 68.0 | 238 | 1,454 |
+|  | Korean prose | 2,090 | 2,826 | 81.6 | 75.3 | 249 | 1,454 |
+
+### RTX 5090 32 GB, native Linux
+
+The Qwen3.8 models do not fit the card: it holds part of the routed experts and reads the rest from host RAM
+("card + host RAM"). Qwen3.6 runs wholly on the card.
+
+| Model | Prompt | Prefill tok/s, 512 ids | Prefill tok/s, 4,096 ids | Decode tok/s, 512 ids | Decode tok/s, 4,096 ids | First token ms, 512 ids | First token ms, 4,096 ids |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.8-Flash-Next, FP4-Local folder, card + host RAM | Code | 558 | 1,382 | 73.7 | 82.9 | 920 | 2,966 |
+|  | English prose | 659 | 1,522 | 53.7 | 52.3 | 780 | 2,694 |
+|  | Korean prose | 528 | 1,602 | 49.1 | 55.7 | 973 | 2,560 |
+| Qwen3.8-Flash-Next, NVFP4 folder, card + host RAM | Code | 554 | 1,187 | 59.5 | 63.9 | 927 | 3,454 |
+|  | English prose | 644 | 1,378 | 48.1 | 46.7 | 798 | 2,975 |
+|  | Korean prose | 523 | 1,476 | 46.0 | 46.4 | 981 | 2,779 |
+| Qwen3.8-Flash-Next `UD-Q4_K_XL`, card + host RAM | Code | 517 | 1,124 | 67.6 | 64.8 | 992 | 3,647 |
+|  | English prose | 616 | 1,284 | 49.1 | 44.9 | 833 | 3,193 |
+|  | Korean prose | 509 | 1,385 | 52.0 | 50.6 | 1,008 | 2,961 |
+| Qwen3.6-35B-A3B `UD-Q4_K_M` | Code | 7,922 | 11,223 | 273.8 | 294.3 | 67 | 368 |
+|  | English prose | 8,326 | 11,238 | 296.0 | 244.5 | 64 | 367 |
+|  | Korean prose | 8,182 | 11,245 | 274.9 | 275.0 | 65 | 367 |
+
+## Output language filter (`--output-lang ko`, 0.4.5)
+
+Measured on one DGX Spark (GB10, driver 580.178.04), not under the timing lease: `ctx=8192`, f16 cache, temperature 0.6,
+top-p 0.95, top-k 20, seed 42, 320 tokens, thinking off, `cache_prompt` false, the same 10 Korean prompts a model
+(commit `6b50c9f56`; `4b66a687f` lets the Korean set write symbols such as ㎡ and ㈜). Full design and sweep:
+[`docs/research/output-lang-filter.md`](research/output-lang-filter.md). A count is the prompts whose answer held a
+character of another script (Chinese, Cyrillic or kana):
+
+| Model | Draft | Filter off | Default bias (−5.0) | `hard` |
+|---|---|---|---|---|
+| Qwen4-35B-A3B `UD-Q4_K_XL` | off, lookup | 7 of 10 (45 characters: 39 Chinese, 6 Cyrillic) | 0 of 10 | 0 of 10 |
+| Qwen3.8-Flash-Next `UD-Q4_K_XL` | mtp | 1 of 10 (9 Chinese characters) | 0 of 10 | 0 of 10 |
+| Inkling 2 Mini `UD-Q4_K_XL` | recall | 0 of 10 | 0 of 10 (the same output as off) | 0 of 10 |
+
+No answer held a U+FFFD replacement character. Two explicit requests for Chinese and Japanese text, at temperature 0 on
+Qwen4-35B-A3B, passed under the default bias. Tapes on three prompts:
+[filter off](https://tape.midagedev.com/r/2wupf6ib2i8ie693mt7n) (32 foreign characters),
+[`--output-lang ko`](https://tape.midagedev.com/r/pt9kq726gz5w4e8rbrqx) (none) and
+[the explicit requests](https://tape.midagedev.com/r/tujgi4d59zfuqggbbrgp). Speed, Qwen4-35B-A3B with no draft, three
+interleaved rounds of 200 tokens at a prompt depth of about 16 to 40: 58.49 → 58.18 tok/s (−0.53 %) at temperature 0.7
+and 60.97 → 58.71 (−3.71 %) at temperature 0. Reading the logits on the host switches off `next_ahead` pipelining, which
+is the greedy loss; with the filter off there is no cost. With the lookup draft the same A/B read +0.13 % and +0.80 %,
+and with Qwen3.8-Flash-Next's MTP draft +2.46 % and +0.02 %.
+
+## Inkling 2 Small & Mini A/B sittings (0.4.4 / 0.4.5, RTX 5090)
+
+**Inkling 2 Small** (`UD-Q2_K_XL`) on one RTX 5090 at 600 W (`bloomery-serve` at serving defaults, `--place` unset,
+context 262,144, first D ids of a prose corpus, 128 tokens at temperature 0, one fresh server a row, four rounds under
+the timing lease, no row flagged `[cold]`, `[cpu-busy]` or `[other-busy]`, 95 % interval of change).
+
+Prompt stream (`BLOOMERY_XSTREAM=off` vs unset, commit `139ce4ba3`; card served 0.553 vs 0.079 of router picks in gate run):
+
+| Row | Off | On | Change |
+|---|---|---|---|
+| Prompt, 512 ids | 80.13 | 170.29 | +112.53 % ± 1.14 % |
+| Prompt, 4,096 ids | 82.84 | 154.17 | +86.11 % ± 0.74 % |
+| Decode at depth 512 | 29.75 | 35.76 | +20.19 % ± 0.58 % |
+| Decode at depth 4,096 | 26.68 | 32.31 | +21.08 % ± 0.50 % |
+
+K/V floor (`BLOOMERY_KV_FLOOR=off` vs unset, 2,300 vs 1,531 card experts at 8,192 floor, commit `770553977`; prompt stream on in both arms):
+
+| Depth | Prompt, off → floor | Change | Decode, off → floor | Change |
+|---|---|---|---|---|
+| 512 | 172.76 → 185.07 | +7.12 % ± 0.94 % | 36.09 → 38.72 | +7.27 % ± 1.13 % |
+| 4,096 | 155.93 → 180.70 | +15.89 % ± 0.18 % | 32.65 → 36.44 | +11.62 % ± 1.97 % |
+| 32,768 | 149.60 → 179.18 | +19.77 % ± 0.18 % | 32.45 → 35.99 | +10.93 % ± 1.33 % |
+
+Earlier 0.4.4 sittings (six rounds, `--ctx-size 32768`, 512-id prompt, 128 tokens greedy): adaptive residency moved
+decode from 21.20 (`BLOOMERY_RESIDENCY=off`) to 26.59 tok/s (+25.4 % ± 3.6 %; prompt 83.22 vs 82.83), and pinning the
+engine thread to the worker pool's dispatcher slot moved decode from 26.88 to 30.48 tok/s (+13.38 % ± 3.58 %; prompt
+81.96 to 84.79, +3.45 %).
+
+**Inkling 2 Mini** (`UD-Q4_K_XL`, 0.4.5, commit `4f21d17b0`, four rounds vs main `c75347b8c`): moving prefix checkpoint
+K/V copies to their own stream under the first decode step took prompt 512 ids from 6,464.65 → 7,013.56 tok/s
+(+8.49 % ± 0.69 %), prompt 4,096 ids 6,620.75 → 6,665.04 (+0.67 % ± 0.77 %), decode @ 512 184.62 → 184.81, and
+decode @ 4,096 178.55 → 179.16.
+
+## Amazon Ergo (0.4.4, RTX 5090 + 256 GB RAM + NVMe)
+
+Unofficial quantization [`midagedev/Amazon-Ergo-GGUF`](https://huggingface.co/midagedev/Amazon-Ergo-GGUF) (336.04 GB in
+13 shards, `IQ1_S` / `IQ2_XXS` / `Q3_K`). On one RTX 5090 32 GB with the file on NVMe, `generate_ergo`'s plan at
+`ctx=2048` holds 474 of 16,128 routed experts on card, 243.0 GB in host RAM, and 60.96 GB paged from NVMe. Greedy, 128
+tokens, one load a row through a source build's `generate_ergo` (`ctx=2048` for 512-id rows, `8192` for others):
+
+| Prompt | Prompt tok/s | Decode tok/s |
+|---|---|---|
+| 512 synthetic ids, two loads | 29.9 / 29.4 | 6.66 / 6.30 |
+| 4,096 synthetic ids | 32.7 | 7.03 |
+| the first 4,096 ids of the README | 26.0 | 7.15 |
+
+A Korean chat prompt of 65 ids decoded at 6.53 tok/s. Through `bloomery-serve` at `--ctx 32768` (untimed), the plan kept
+317 routed experts on card, loaded in 44.3 s, and answered one English and one Korean chat.
+
+## Dual NVMe mirrored shards (`0.3.13`, RTX A6000 + RTX 3090)
+
+A byte-identical copy of shards on a second NVMe drive, named by a `<prefix>.shard-dirs` sidecar
+([`docs/serving.md` 5.4](serving.md#54-when-the-host-cannot-hold-the-experts-either)), lets the NVMe tier dispatch
+misses across both drives. Measured on the 0.3.13 tarball's `bloomery-serve`, RTX A6000 + RTX 3090, one cold request of
+512 ids then 128 generated, three rounds each, host room pinned via `BLOOMERY_HOST_ROOM` (`docs/cards/mirror-ab-*.card`):
+
+| Model | Room | `--place` | Decode tok/s, one drive → two | Prompt tok/s, one drive → two |
+|---|---|---|---|---|
+| DeepSeek V4.1-Flash Q3_K_M | 80G | `bp` | 16.9 → 22.4 (+32 %) | 26.1 → 40.5 (+55 %) |
+| Mistral Large 4 UD-IQ1_S | 80G | `a` | 3.02 → 4.23 (+40 %) | 13.5 → 21.5 (+59 %) |
+| GLM-5.3-Flash UD-Q4_K_XL | 48G | `bp` | 5.51 → 8.22 (+49 %) | 30.3 → 54.0 (+78 %) |
+| Kimi K3.1 Pro IQ1_S | 232G | `bp` | 2.94 with two drives (4.99 under `--prefill steps`) | 12.5 (3.80 under `--prefill steps`) |
+
+One drive read ~4.2–4.7 GB/s and two ~5.9–7.2 GB/s. The sidecar has no effect when `arena=0`.
+
+## Qwen4-35B-A3B on a 12 GB card and small RAM (0.4.2 / 0.4.3)
+
+**Step prefetch hint (`BLOOMERY_HINT_STEP`, on by default on Linux):** Qwen4-35B-A3B `UD-IQ4_NL`, one RTX 5090 with
+`BLOOMERY_CARD_BUDGET=11G BLOOMERY_HOST_ROOM=10G`, `-ub 512`, `BLOOMERY_DRAFT=off`, host held to a cgroup `MemoryMax`
+(page cache dropped before each server), 4,032-id prompt, 128 greedy tokens, mean of 4 rounds at 12G and 3 at 16G (95 % CI):
+
+| Cap | Prompt | Hint off | Hint on (default) | Change |
+|---|---|---:|---:|---|
+| 12G | code | 51.90 | 65.31 | +25.8 % ± 10.0 |
+| 12G | Korean | 75.27 | 88.67 | +17.8 % ± 12.8 |
+| 16G | code | 113.18 | 120.04 | +6.1 % ± 1.2 |
+| 16G | Korean | 125.78 | 127.76 | +1.6 % ± 2.6 (inside the ruler) |
+
+Note: these rows are from the round's build before review fixes (one 12G code row on the fixed build read 58.13 tok/s,
+n=1). Prompt rate did not move (592/606 code, 595/573 Korean at 12G). With `BLOOMERY_CKPT_BUDGET=1G` under the 12G cap
+(off by default), paged bytes dropped from 6.08 GB to 3.24 GB, decode rose to 80.36 (code) / 101.37 (Korean) tok/s, and
+prompt to 1,134 / 1,102 tok/s (4 rounds each).
+
+**RTX 3060 12 GB (WSL2, 27.4 GiB RAM):** 0.4.2 `bloomery-serve`, `--ctx-size 32768`, ~4K chat prompt (4,007 Korean,
+3,915 code), 300 greedy tokens, median of three requests on one server (Korean / code):
+
+| Start | Decode tok/s | Prompt tok/s |
+|---|---|---|
+| `BLOOMERY_HOST_ROOM=10G -ub 512` (pages 3.02 GB) | 55.22 / 57.41 | 786.8 / 859.2 |
+| `-ub 512`, room unset (pages none) | 52.07 / 52.30 | 831.3 / 830.8 |
+| no lever (`-ub 4096`) | 54.77 / 54.19 | 1,556.4 / 1,524.7 |
+
+On the same machine, `UD-IQ4_XS` (10G room, `-ub 512`) decoded at 60.9 / 60.6 tok/s (+7.3 % / +4.7 % over `UD-IQ4_NL`).
+With `--ctx-size 262144`, the 0.4.3 candidate decoded at 53.8 / 53.7 tok/s and read prompts at 1,236 / 1,188 tok/s
+(compared to 41.3 / 41.6 tok/s when uncapped context left no room for the residency pool, which is why unset `--ctx-size`
+caps at 262,144 from 0.4.3). On RTX 5090, `UD-IQ4_XS`'s 80 trunk `hc_*_up` Q6_K matrices requantize once to Q8_0 at load
+(137,625,600 B → 178,257,920 B, max |err| 2.890e-2 vs f32 dequant, 0.70 s on host).
 
 
