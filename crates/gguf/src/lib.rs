@@ -1055,8 +1055,9 @@ impl Split {
         paths: Vec<PathBuf>,
         placed: Option<HashMap<String, Place>>,
     ) -> Result<Split, LoadError> {
-        let mut by_name: HashMap<String, (usize, usize)> = HashMap::new();
-        let mut places = placed.unwrap_or_default();
+        let total_tensors: usize = shards.iter().map(|g| g.tensors.len()).sum();
+        let mut by_name: HashMap<String, (usize, usize)> = HashMap::with_capacity(total_tensors);
+        let mut places = placed.unwrap_or_else(|| HashMap::with_capacity(total_tensors));
         let given = !places.is_empty();
         for (s, g) in shards.iter().enumerate() {
             index_shard(&mut by_name, &mut places, &paths, s, g, !given)?;
@@ -1933,9 +1934,11 @@ fn parse_header(b: &[u8], len: u64) -> Result<Header, LoadError> {
     let n_tensors = rd.u64()?;
     let n_kv = rd.u64()?;
 
-    let mut meta = Vec::new();
-    let mut offsets = Vec::new();
-    let mut keys = HashMap::new();
+    let rem = rd.b.len().saturating_sub(rd.pos) as u64;
+    let kv_cap = n_kv.min(rem / 12) as usize;
+    let mut meta = Vec::with_capacity(kv_cap);
+    let mut offsets = Vec::with_capacity(kv_cap);
+    let mut keys = HashMap::with_capacity(kv_cap);
     for _ in 0..n_kv {
         let key_at = rd.pos as u64;
         let key = rd.string()?;
@@ -1954,8 +1957,10 @@ fn parse_header(b: &[u8], len: u64) -> Result<Header, LoadError> {
         offsets.push(at);
     }
 
-    let mut tensors = Vec::new();
-    let mut names = HashMap::new();
+    let rem = rd.b.len().saturating_sub(rd.pos) as u64;
+    let t_cap = n_tensors.min(rem / 24) as usize;
+    let mut tensors = Vec::with_capacity(t_cap);
+    let mut names = HashMap::with_capacity(t_cap);
     for _ in 0..n_tensors {
         let name_at = rd.pos;
         let name = rd.string()?;
@@ -2091,10 +2096,11 @@ fn read_value(rd: &mut Reader<'_>, key: &str, tag: u32) -> Result<Value, LoadErr
         9 => {
             // Array: u32 element tag, u64 count, then the elements. The
             // element tag is a scalar or string type, checked before the
-            // count so an empty array is held to it too. The capacity is
-            // capped so a lying count cannot pre-allocate gigabytes — a count
-            // that outruns the file dies at Truncated when the elements
-            // actually run out.
+            // count so an empty array is held to it too. Fixed-size scalar
+            // arrays are sliced in one bounds check and decoded without
+            // per-element tag dispatch; string arrays cap preallocation by the
+            // remaining header bytes (each string needs at least an 8-byte
+            // length prefix).
             let elem_tag = rd.u32()?;
             match elem_tag {
                 0..=8 | 10..=12 => {}
@@ -2106,10 +2112,89 @@ fn read_value(rd: &mut Reader<'_>, key: &str, tag: u32) -> Result<Value, LoadErr
                 other => return Err(LoadError::BadValueType(other)),
             }
             let n = rd.u64()?;
-            let mut items = Vec::with_capacity(n.min(4096) as usize);
-            for _ in 0..n {
-                items.push(read_value(rd, key, elem_tag)?);
-            }
+            let elem_bytes: Option<u64> = match elem_tag {
+                0 | 1 | 7 => Some(1),
+                2 | 3 => Some(2),
+                4..=6 => Some(4),
+                10..=12 => Some(8),
+                _ => None,
+            };
+            let items = if let Some(sz) = elem_bytes {
+                let total = n.checked_mul(sz).ok_or(LoadError::Truncated {
+                    at: rd.pos as u64,
+                    need: u64::MAX,
+                    len: rd.len,
+                })?;
+                if total > (rd.b.len() - rd.pos) as u64 {
+                    return Err(LoadError::Truncated {
+                        at: rd.pos as u64,
+                        need: total,
+                        len: rd.len,
+                    });
+                }
+                let raw = rd.take(total as usize)?;
+                match elem_tag {
+                    0 => raw.iter().map(|&b| Value::U8(b)).collect(),
+                    1 => raw.iter().map(|&b| Value::I8(b as i8)).collect(),
+                    7 => raw.iter().map(|&b| Value::Bool(b != 0)).collect(),
+                    2 => raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| Value::U16(u16::from_le_bytes(c)))
+                        .collect(),
+                    3 => raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| Value::I16(i16::from_le_bytes(c)))
+                        .collect(),
+                    4 => raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| Value::U32(u32::from_le_bytes(c)))
+                        .collect(),
+                    5 => raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| Value::I32(i32::from_le_bytes(c)))
+                        .collect(),
+                    6 => raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| Value::F32(f32::from_bits(u32::from_le_bytes(c))))
+                        .collect(),
+                    10 => raw
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&c| Value::U64(u64::from_le_bytes(c)))
+                        .collect(),
+                    11 => raw
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&c| Value::I64(i64::from_le_bytes(c)))
+                        .collect(),
+                    12 => raw
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&c| Value::F64(f64::from_bits(u64::from_le_bytes(c))))
+                        .collect(),
+                    _ => unreachable!("handled above"),
+                }
+            } else {
+                let rem = rd.b.len().saturating_sub(rd.pos) as u64;
+                let mut items = Vec::with_capacity(n.min(rem / 8) as usize);
+                for _ in 0..n {
+                    items.push(Value::String(rd.string()?));
+                }
+                items
+            };
             Value::Array(items)
         }
         10 => Value::U64(rd.u64()?),

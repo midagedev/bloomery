@@ -27,6 +27,42 @@
 //! so comparing ids is comparing the reference's strings.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+
+/// Fast deterministic hasher for `(u32, u32)` BPE merge-pair lookups.
+#[derive(Clone, Copy, Default)]
+struct PairBuildHasher;
+
+struct PairHasher(u64);
+
+impl BuildHasher for PairBuildHasher {
+    type Hasher = PairHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> PairHasher {
+        PairHasher(0)
+    }
+}
+
+impl Hasher for PairHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let h = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^ (h >> 32)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 << 32) | u64::from(i);
+    }
+}
 
 use crate::Error;
 use crate::merge::{self, NONE, Sym};
@@ -60,7 +96,7 @@ pub(crate) struct Bpe {
     units: Units,
     /// `(left, right)` intern ids -> `(rank, merged intern id)`; the first
     /// listing of a pair keeps its rank, under `hf` the last.
-    merges: HashMap<(u32, u32), (u32, u32)>,
+    merges: HashMap<(u32, u32), (u32, u32), PairBuildHasher>,
     /// Merges whose sides or result are not tokens (reported, not needed).
     pub(crate) merges_off_vocab: usize,
     ignore_merges: bool,
@@ -109,7 +145,7 @@ impl Bpe {
         }
 
         let mut off_vocab = 0;
-        let mut table = HashMap::with_capacity(merges.len());
+        let mut table = HashMap::with_capacity_and_hasher(merges.len(), PairBuildHasher);
         for (rank, m) in merges.iter().enumerate() {
             let m = m.as_bytes();
             // The reference splits at the first space after the first byte;

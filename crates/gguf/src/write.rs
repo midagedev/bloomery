@@ -555,9 +555,46 @@ mod tests {
             ("t.u64", Value::U64(u64::MAX - 1)),
             ("t.i64", Value::I64(i64::MIN)),
             ("t.f64", Value::F64(f64::from_bits(0xFFF8_0000_0000_0001))),
+            ("t.arr.u8", Value::Array(vec![Value::U8(0), Value::U8(255)])),
+            (
+                "t.arr.i8",
+                Value::Array(vec![Value::I8(-128), Value::I8(127)]),
+            ),
+            (
+                "t.arr.u16",
+                Value::Array(vec![Value::U16(0), Value::U16(0xBEEF)]),
+            ),
+            (
+                "t.arr.i16",
+                Value::Array(vec![Value::I16(-1234), Value::I16(4321)]),
+            ),
             (
                 "t.arr.u32",
                 Value::Array(vec![Value::U32(1), Value::U32(2), Value::U32(u32::MAX)]),
+            ),
+            (
+                "t.arr.i32",
+                Value::Array(vec![Value::I32(i32::MIN), Value::I32(42)]),
+            ),
+            (
+                "t.arr.f32",
+                Value::Array(vec![Value::F32(-1.5), Value::F32(3.25)]),
+            ),
+            (
+                "t.arr.bool",
+                Value::Array(vec![Value::Bool(true), Value::Bool(false)]),
+            ),
+            (
+                "t.arr.u64",
+                Value::Array(vec![Value::U64(0), Value::U64(u64::MAX)]),
+            ),
+            (
+                "t.arr.i64",
+                Value::Array(vec![Value::I64(i64::MIN), Value::I64(99)]),
+            ),
+            (
+                "t.arr.f64",
+                Value::Array(vec![Value::F64(-0.5), Value::F64(6.25)]),
             ),
             ("t.arr.str", Value::Array(vec![s("a"), s(""), s("ccc")])),
         ]

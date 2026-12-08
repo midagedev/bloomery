@@ -283,6 +283,56 @@ impl Sampler {
             self.cand.push(Candidate { id, logit });
             return id;
         }
+        let k = p.top_k as usize;
+        let lowering =
+            p.repeat_penalty >= 1.0 && p.frequency_penalty >= 0.0 && p.presence_penalty >= 0.0;
+        if penalize && lowering && (p.temperature <= 0.0 || (k > 0 && k < logits.len())) {
+            let n = logits.len();
+            if self.count.len() < n {
+                self.count.resize(n, 0);
+            }
+            let exempt = self.extras.penalty_exempt;
+            for &t in window {
+                if exempt != Some(t) {
+                    let i = t as usize;
+                    if i < n {
+                        self.count[i] += 1;
+                    }
+                }
+            }
+            let drawn = if p.temperature <= 0.0 {
+                let (mut best_i, mut best_v) = (0u32, f32::NEG_INFINITY);
+                for (id, &v) in (0..=u32::MAX).zip(logits) {
+                    if v >= best_v {
+                        let c = self.count[id as usize];
+                        let s = sanitize(v);
+                        let l = if c > 0 { p.penalized(s, c) } else { s };
+                        if l > best_v {
+                            best_i = id;
+                            best_v = l;
+                        }
+                    }
+                }
+                self.cand.push(Candidate {
+                    id: best_i,
+                    logit: best_v,
+                });
+                Some(best_i)
+            } else {
+                top_k_penalized(&mut self.cand, logits, k, &self.count, p);
+                None
+            };
+            for &t in window {
+                let i = t as usize;
+                if i < n {
+                    self.count[i] = 0;
+                }
+            }
+            return drawn.unwrap_or_else(|| {
+                self.top_p_min_p();
+                self.draw()
+            });
+        }
         if penalize {
             self.penalize(logits, window);
         }
@@ -292,7 +342,6 @@ impl Sampler {
             self.cand.push(Candidate { id, logit });
             return id;
         }
-        let k = p.top_k as usize;
         if k > 0 && k < row.len() {
             top_k(&mut self.cand, row, k);
         } else {
@@ -547,6 +596,38 @@ fn top_k(cand: &mut Vec<Candidate>, row: &[f32], k: usize) {
     scan.cand.sort_unstable_by(best_first);
 }
 
+/// Zero-copy [`top_k`] with lowering penalties (`repeat_penalty >= 1.0`,
+/// `frequency_penalty >= 0.0`, `presence_penalty >= 0.0`): because lowering
+/// penalties never raise a logit, any 16-lane block with all raw values `<= thr`
+/// can be skipped without copying the vocabulary row or touching `count`.
+fn top_k_penalized(
+    cand: &mut Vec<Candidate>,
+    row: &[f32],
+    k: usize,
+    count: &[u32],
+    p: SamplerParams,
+) {
+    let cap = k.saturating_mul(4).max(SCAN_MIN);
+    cand.clear();
+    cand.reserve(cap.min(row.len()) + LANES);
+    let mut scan = Scan {
+        cand,
+        k,
+        cap,
+        thr: f32::NEG_INFINITY,
+        armed: false,
+    };
+    let (blocks, rest) = row.as_chunks::<LANES>();
+    let mut base = 0u32;
+    for block in blocks {
+        scan.block_penalized(base, block, count, p);
+        base = base.wrapping_add(STEP);
+    }
+    scan.block_penalized(base, rest, count, p);
+    scan.keep_best();
+    scan.cand.sort_unstable_by(best_first);
+}
+
 struct Scan<'a> {
     cand: &'a mut Vec<Candidate>,
     k: usize,
@@ -565,6 +646,27 @@ impl Scan<'_> {
         }
         for (id, &v) in (base..=u32::MAX).zip(logits) {
             let logit = sanitize(v);
+            if !self.armed || logit > thr {
+                self.cand.push(Candidate { id, logit });
+            }
+        }
+        if self.cand.len() >= self.cap {
+            self.keep_best();
+            self.thr = self.cand[self.k - 1].logit;
+            self.armed = true;
+        }
+    }
+
+    #[inline(always)]
+    fn block_penalized(&mut self, base: u32, logits: &[f32], count: &[u32], p: SamplerParams) {
+        let thr = self.thr;
+        if self.armed && !logits.iter().fold(false, |any, &v| any | (v > thr)) {
+            return;
+        }
+        for (id, &v) in (base..=u32::MAX).zip(logits) {
+            let s = sanitize(v);
+            let c = count[id as usize];
+            let logit = if c > 0 { p.penalized(s, c) } else { s };
             if !self.armed || logit > thr {
                 self.cand.push(Candidate { id, logit });
             }
