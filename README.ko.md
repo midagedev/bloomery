@@ -77,27 +77,25 @@ bloomery-serve --model qwen3.8-flash-next --port 0          # stdout JSON 이벤
 
 ```mermaid
 flowchart LR
-  Client["OpenAI / Anthropic 클라이언트\n(Claude Code, curl, SDK)"] --> Server["bloomery-serve\n(Rust HTTP + 프롬프트 캐시)"]
-  Loader["콘텐츠 기반 로더\nGGUF · NVFP4 · MLX · mmproj/MTP 자동탐지"] --> Server
+  Client["OpenAI / Anthropic 클라이언트 (Claude Code, curl)"] --> Server["bloomery-serve (Rust HTTP + 프롬프트 캐시)"]
+  Loader["콘텐츠 로더 (GGUF · NVFP4 · MLX · mmproj/MTP)"] --> Server
 
   subgraph CUDA["NVIDIA CUDA 엔진 (Rust + cuda-oxide)"]
-    direction TB
-    GPU["GPU 계층\nDense 트렁크 + 핫 Routed Experts\n단일 CUDA Graph · DFlash2 / MTP"]
-    RAM["호스트 RAM 계층\nAVX2 / AVX-512 그룹 Expert 커널"]
-    NVME["NVMe 계층\n페이징 샤드 & 듀얼 NVMe 미러링"]
-    GPU <-->|"Adaptive Residency\n(실시간 핫 expert 승격)"| RAM
-    RAM <-->|"배치 스텝 프리페치"| NVME
+    GPU["GPU 계층: 트렁크 + 핫 Experts · DFlash2 / MTP"]
+    RAM["호스트 RAM 계층: AVX2 / AVX-512 Experts"]
+    NVME["NVMe 계층: 페이징 샤드 + 듀얼 미러링"]
+    GPU <-->|"Adaptive Residency"| RAM
+    RAM <-->|"프리페치"| NVME
   end
 
   subgraph Metal["Apple Silicon 엔진 (Rust + Metal)"]
-    M["통합 메모리 GPU\nMLX 4-bit · GGUF · Qwen4 비전"]
+    M["통합 메모리 GPU: MLX 4-bit · GGUF · Qwen4 비전"]
   end
 
-  Server --> CUDA
-  Server --> Metal
-  CUDA --> Guard["샘플러 & --output-lang 가드"]
-  Metal --> Guard
-  Guard --> Client
+  Server --> GPU
+  Server --> M
+  GPU --> Guard["샘플러 + 출력 언어 가드"]
+  M --> Guard
 ```
 
 ---

@@ -77,27 +77,25 @@ bloomery-serve --model qwen3.8-flash-next --port 0          # JSON events on std
 
 ```mermaid
 flowchart LR
-  Client["OpenAI / Anthropic Clients\n(Claude Code, curl, SDKs)"] --> Server["bloomery-serve\n(Rust HTTP + Prompt Cache)"]
-  Loader["Content-Probing Loader\nGGUF · NVFP4 · MLX · Auto mmproj/MTP"] --> Server
+  Client["OpenAI / Anthropic Clients (Claude Code, curl)"] --> Server["bloomery-serve (Rust HTTP + Prompt Cache)"]
+  Loader["Content Loader (GGUF · NVFP4 · MLX · mmproj/MTP)"] --> Server
 
   subgraph CUDA["NVIDIA CUDA Engine (Rust + cuda-oxide)"]
-    direction TB
-    GPU["GPU Tier\nDense Trunk + Hot Routed Experts\nSingle CUDA Graph · DFlash2 / MTP"]
-    RAM["Host RAM Tier\nAVX2 / AVX-512 Grouped Experts"]
-    NVME["NVMe Tier\nPaged Shards & Dual-Drive Mirror"]
-    GPU <-->|"Adaptive Residency\n(live hot-expert promotion)"| RAM
-    RAM <-->|"Batched Step Prefetch"| NVME
+    GPU["GPU Tier: Trunk + Hot Experts · DFlash2 / MTP"]
+    RAM["Host RAM Tier: AVX2 / AVX-512 Experts"]
+    NVME["NVMe Tier: Paged Shards + Dual Mirror"]
+    GPU <-->|"Adaptive Residency"| RAM
+    RAM <-->|"Prefetch"| NVME
   end
 
   subgraph Metal["Apple Silicon Engine (Rust + Metal)"]
-    M["Unified Memory GPU\nMLX 4-bit · GGUF · Qwen4 Vision"]
+    M["Unified Memory: MLX 4-bit · GGUF · Qwen4 Vision"]
   end
 
-  Server --> CUDA
-  Server --> Metal
-  CUDA --> Guard["Sampler & --output-lang Guard"]
-  Metal --> Guard
-  Guard --> Client
+  Server --> GPU
+  Server --> M
+  GPU --> Guard["Sampler + Output-Language Guard"]
+  M --> Guard
 ```
 
 ---
