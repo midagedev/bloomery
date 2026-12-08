@@ -751,7 +751,16 @@ mod gate {
     const DRAFTED_LATE_POLLS: usize = 600;
     /// The ids the drafted sampled tail clause's short request asks: the
     /// long one drafts beside it, then continues alone.
-    const DRAFTED_SAMPLED_SHORT: usize = 8;
+    // PIN(2026-12-08): 8 -> 24. The seat steps an answer's tail
+    // (`Engine::steps_answer_tail`): a window starts only while the ids left
+    // are at least its rows (4 on this load), so of 8 ids the short request
+    // drafts one window (after its first id, 7 left) and steps the last 3,
+    // and that one window ran before the long request's prompt had ended:
+    // no shared pass, and the clause's premise was refused by name on the
+    // real file. Of 24 ids it starts five windows (23, 19, 15, 11 and 7
+    // left), so a pass of both slots does not hang on which prompt ends
+    // first.
+    const DRAFTED_SAMPLED_SHORT: usize = 24;
     /// The one chat turn the chat clauses send.
     const CHAT: &str = "What is the capital of France? Answer in one word.";
     /// The chat's reply length.
