@@ -47,7 +47,7 @@ table without reading a model.
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
 | Amazon Ergo (`--model ergo`) | yes | yes | no [13] | no [2] | no [19] | no [6] | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | n/a [20] | n/a [20] | n/a [20] | n/a [20] | n/a [20] | n/a [20] | n/a [21] | n/a [20] | n/a [22] | no [7] | no [8] | n/a [11] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`) | n/a [23] | n/a [23] | n/a [23] | n/a [23] | n/a [23] | n/a [23] | no [24] | n/a [23] | yes | no [25] | yes | no [26] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | n/a [23] | n/a [23] | n/a [23] | n/a [23] | n/a [23] | n/a [23] | no [24] | n/a [23] | yes | no [25] | yes | no [26] |
 | Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | n/a [23] | n/a [23] | n/a [23] | n/a [23] | n/a [23] | n/a [23] | no [24] | n/a [23] | no [27] | no [25] | no [28] | n/a [11] |
 | Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | n/a [23] | n/a [23] | n/a [23] | n/a [23] | n/a [23] | n/a [23] | no [24] | n/a [23] | n/a [1] | no [25] | no [29] | n/a [11] |
 
@@ -76,7 +76,7 @@ table without reading a model.
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [32] | yes | no [34] | no [35] | yes | yes |
 | Amazon Ergo (`--model ergo`) | no [32] | no [45] | no [34] | no [35] | yes | n/a [36] |
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [46] | n/a [47] | no [48] | no [48] | yes | n/a [49] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [50] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [50] |
 | Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [50] |
 | Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [50] |
 
@@ -105,7 +105,7 @@ table without reading a model.
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes |
 | Amazon Ergo (`--model ergo`) | yes | n/a [52] |
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | yes | n/a [52] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`) | yes | no [54] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | no [54] |
 | Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | yes |
 | Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | no [55] |
 
@@ -134,7 +134,7 @@ table without reading a model.
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [64] | n/a [58] |
 | Amazon Ergo (`--model ergo`) | no [65] | n/a [58] |
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [66] | n/a [58] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`) | no [67] | n/a [68] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | no [67] | n/a [68] |
 | Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | no [67] | n/a [68] |
 | Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | no [67] | n/a [68] |
 
@@ -150,7 +150,7 @@ Why a model holds one slot, as its own refusal says it:
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**: the body holds one sequence (its visits' stores are one context's): Slots::new_seq refuses a second by name (gpu arch inkling2 seat.rs) and the seat refuses --parallel above 1 before any plan
 - **Amazon Ergo (`--model ergo`)**: the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**: the host target holds one sequence (host_seat.rs); --parallel above 1 is refused by name
-- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`)**: the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)
+- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`)**: the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)
 - **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**: the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)
 - **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**: the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)
 
@@ -215,7 +215,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Parallel slots [64], Prompt cache [32], Slot files [34], Cache files [35]
 - **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [2], Residency [19], Prompt stream [6], Checkpoints [45], Block draft [7], Lookup draft [8], Parallel slots [65], K/V floor [4], Prompt cache [32], Slot files [34], Cache files [35]
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [66], Prompt cache [46], Slot files [48], Cache files [48]
-- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [25], Parallel slots [67], Context fit [24], Images [54], Draft under sampling [26]
+- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [25], Parallel slots [67], Context fit [24], Images [54], Draft under sampling [26]
 - **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 5 missing: MTP draft [27], Block draft [25], Lookup draft [28], Parallel slots [67], Context fit [24]
 - **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [25], Lookup draft [29], Parallel slots [67], Context fit [24], Images [55]
 

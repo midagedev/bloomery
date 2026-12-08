@@ -531,7 +531,7 @@ cell	host	cpu	draft_sampled	na	no draft is attached (the three draft cells are o
 cell	host	cpu	giveback	na	no card: the host engine holds no K/V room to give back	
 cell	host	cpu	cut	attached	crates/model/src/arch/deepseek2/target.rs	n.min(self.pos())
 row	qwen35moe	metal	crates/metal/src/arch/qwen3moe/ crates/metal/src/session/ crates/metal/src/arch/mod.rs crates/metal/src/bin/bloomery_serve_metal.rs crates/model/src/arch/qwen35moe/
-name	qwen35moe	metal	bloomery-serve-metal	Qwen3.8-27B	Ornith-1.5-35B-A3B	MiniCPM-V 4.7 35B-A3B	Sage-A1.5	Qwen3.6-35B-A3B	Qwen3-Coder-30B-A3B-Instruct	Qwen3-30B-A3B-Instruct-2507	LFM3-1.7B
+name	qwen35moe	metal	bloomery-serve-metal	Qwen3.8-27B	Ornith-1.5-35B-A3B	MiniCPM-V 4.7 35B-A3B	Sage-A1.5	Qwen3.6-35B-A3B	Qwen3-Coder-30B-A3B-Instruct	Qwen3-30B-A3B-Instruct-2507	LFM3-1.7B	Qwen3.5-4B	Qwen3.5-9B	Qwen2.5-Coder-7B-Instruct	Kestrel-4B-Coder
 cell	qwen35moe	metal	host	na	one pool of unified memory: every weight is resident, there is no host tier	
 cell	qwen35moe	metal	nvme	na	one pool of unified memory: every weight is resident, there is no host tier	
 cell	qwen35moe	metal	node	na	one pool of unified memory: every weight is resident, there is no host tier	

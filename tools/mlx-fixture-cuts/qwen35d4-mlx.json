@@ -1,0 +1,30 @@
+{
+  "name": "qwen35d4-mlx",
+  "arch": "qwen35",
+  "source": "mlx-community/Qwen3.5-4B-MLX-4bit",
+  "rev": "32f3e8ecf65426fc3306969496342d504bfa13f3",
+  "expect": {"tensors": 1221, "data_bytes": 3034147328},
+  "layers": [0, 1, 2, 3],
+  "layer_prefix": "language_model.model.layers.",
+  "keep": [
+    "language_model.model.embed_tokens.weight",
+    "language_model.model.embed_tokens.scales",
+    "language_model.model.embed_tokens.biases",
+    "language_model.model.norm.weight"
+  ],
+  "drop": ["vision_tower.", "language_model.mtp.", "mtp."],
+  "copy": [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "vocab.json"
+  ],
+  "widths": {},
+  "planes": [],
+  "config": {
+    "layer_count": "text_config.num_hidden_layers",
+    "widths": {},
+    "per_layer": ["text_config.layer_types"],
+    "layer_names": []
+  }
+}

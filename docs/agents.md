@@ -81,7 +81,10 @@ The steps:
 1. Install with `brew install midagedev/tap/bloomery`, or with the installer line in the README. If Homebrew stops
    with "Your Command Line Tools are too outdated", use the installer: it needs no build tools.
 2. `bloomery-serve-metal --recommend --json` prints what this Mac serves. On a 32 GB Mac the coding pick is
-   `qwen3-coder-30b-a3b-instruct`, 17.2 GB to download: ask the user before a download that large.
+   `qwen3-coder-30b-a3b-instruct`, 17.2 GB to download: ask the user before a download that large. On a Mac with
+   less room (a 16 GB one, or a 48 GB one with other things open) the coding rows that hold are
+   `qwen2.5-coder-7b-instruct` (4.3 GB) and `kestrel-4b-coder` (3.1 GB, a 2026-11 coder, Apache-2.0); each model's
+   `pick` is what holds now and its `machine_pick` what the machine holds with nothing else open.
    `bloomery-serve-metal --model NAME --dry-run --json` checks one model and prints the `start` arguments.
 3. Start it in the background with stdout to a file for the events and stderr to a file for people:
 

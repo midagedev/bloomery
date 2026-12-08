@@ -1,0 +1,11 @@
+version 1
+family kestrel
+ids 760,6511,314,9338,369,11751,11,321,279,6511,314,6124,369,25358,13,561,6511,314,11523
+steps 19
+n 248320
+fnv1a 58d8bd68cc493351
+positions 5,6,12,18
+argmax 11751,2414,47814,11523
+folder mlx-community/Kestrel-4B-Coder-4bit at ba76aeaa3ecce1f7beb1473b7ff833dc31399f0c cut to layers 0 to 3 (tools/mlx-fixture-cuts/kestrel-mlx.json), the 4-bit affine folder with its head tied to the embedding; the Qwen3.5-4B tensor table, other weights
+made tools/mlx-logits.py dump kestrel-mlx kestrel --ids 760,6511,314,9338,369,11751,11,321,279,6511,314,6124,369,25358,13,561,6511,314,11523 --positions 5,6,12,18 through mlx-lm 0.32.0 on mlx 0.32.3, f32 over the exact dequant of the cut
+ids-from the qwen35d4 pin's 19 ids; the four positions are steps whose top-2 gap is 0.8 or more in this cut, picked from an all-position dump of the same ids (the 4B's step 15 has 0.36 here)

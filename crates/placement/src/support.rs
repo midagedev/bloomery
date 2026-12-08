@@ -1180,7 +1180,7 @@ pub const ROWS: &[Row] = &[
         giveback: na("no card: the host engine holds no K/V room to give back"),
         cut: at("crates/model/src/arch/deepseek2/target.rs", "n.min(self.pos())"),
     }),
-    row!(Qwen35Body, Metal, "bloomery-serve-metal", ["Qwen3.8-27B", "Ornith-1.5-35B-A3B", "MiniCPM-V 4.7 35B-A3B", "Sage-A1.5", "Qwen3.6-35B-A3B", "Qwen3-Coder-30B-A3B-Instruct", "Qwen3-30B-A3B-Instruct-2507", "LFM3-1.7B"], [
+    row!(Qwen35Body, Metal, "bloomery-serve-metal", ["Qwen3.8-27B", "Ornith-1.5-35B-A3B", "MiniCPM-V 4.7 35B-A3B", "Sage-A1.5", "Qwen3.6-35B-A3B", "Qwen3-Coder-30B-A3B-Instruct", "Qwen3-30B-A3B-Instruct-2507", "LFM3-1.7B", "Qwen3.5-4B", "Qwen3.5-9B", "Qwen2.5-Coder-7B-Instruct", "Kestrel-4B-Coder"], [
         "crates/metal/src/arch/qwen3moe/",
         "crates/metal/src/session/",
         "crates/metal/src/arch/mod.rs",

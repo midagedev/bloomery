@@ -282,6 +282,8 @@ const MTP: &str =
 const OPTIQ: &str = "mlx-optiq's bundled next-token head and vision tower, which sit in files of their \
     own (`optiq/mtp.safetensors`, `optiq_vision.safetensors`) that `model.safetensors.index.json` \
     does not name, so the open reads neither";
+const UNSLOTH: &str = "what the tool that wrote the file records of itself and of its next-token-layer fix; the \
+    folder holds no `mtp.` tensor, and the trunk never reads one";
 const SAMPLING: &str =
     "the checkpoint's sampling defaults; a request's own settings decide how the program samples";
 const PLE_SIZES: &str = "sized the PLE hash tables in training; the checkpoint's ngram_heads_offsets \
@@ -351,6 +353,25 @@ const ROOT_36: &Fields = &[("model_type", Need(r#"["qwen3_5_moe"]"#))];
 const ROOT_35: &Fields = &[
     ("model_type", Need(r#"["qwen3_5"]"#)),
     LANGUAGE_MODEL_ONLY,
+    // The keys a fine-tune exported by Unsloth adds (mlx-community's Kestrel-4B-Coder-4bit): none
+    // names a tensor or a width of the trunk.
+    (
+        "model_name",
+        Ignore(
+            Type::String,
+            "names the checkpoint this one was fine-tuned from",
+        ),
+    ),
+    ("num_nextn_predict_layers", Ignore(Type::Number, MTP)),
+    (
+        "pad_token_id",
+        Ignore(
+            Type::Number,
+            "the id a batch is padded with in training; a request is not padded",
+        ),
+    ),
+    ("unsloth_fixed_mtp", Ignore(Type::Bool, UNSLOTH)),
+    ("unsloth_version", Ignore(Type::String, UNSLOTH)),
     ("generation_config", Ignore(Type::Object, SAMPLING)),
     ("do_sample", Ignore(Type::Bool, SAMPLING)),
     ("temperature", Ignore(Type::Number, SAMPLING)),
@@ -476,6 +497,15 @@ const TEXT_35: &Fields = &[
     ("attn_output_gate", Only("[true]")),
     // The gated delta rule's output gate is `silu(z)` (HF's `swish`, `GdnGate::Silu`).
     ("output_gate_type", Only(r#"["swish"]"#)),
+    // The older spelling of `dtype` (`trunk::DTYPE`): the dtype HF loads in, which names no
+    // tensor's format.
+    (
+        "torch_dtype",
+        Ignore(
+            Type::String,
+            "the dtype HF loads in; each tensor keeps its stored dtype and format",
+        ),
+    ),
     // The list names the layers a mixture-of-experts config makes dense; this family has no
     // routed layer, so the list is HF's empty default.
     ("mlp_only_layers", Only("[[]]")),

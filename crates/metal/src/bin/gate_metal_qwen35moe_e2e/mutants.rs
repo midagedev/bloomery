@@ -58,7 +58,7 @@ pub use program::{Mutant, Program, source_at};
 pub fn all(set: Mutants) -> impl Iterator<Item = (&'static Mutant, Program)> {
     let (main, tensor): (&'static [Mutant], &'static [Mutant]) = match set {
         Mutants::Routed => (MUTANTS, TENSOR_MUTANTS),
-        Mutants::Dense => (DENSE, &[]),
+        Mutants::Dense | Mutants::Dense8 => (DENSE, &[]),
         Mutants::Lfm3 => (LFM3, &[]),
         Mutants::Llama => (LLAMA, &[]),
         Mutants::Qwen3 => (QWEN3, &[]),
@@ -66,7 +66,12 @@ pub fn all(set: Mutants) -> impl Iterator<Item = (&'static Mutant, Program)> {
         Mutants::Inkling2 => (INKLING2, &[]),
         Mutants::None => (&[], &[]),
     };
-    program::all(main, tensor)
+    let a8: &'static [Mutant] = if set == Mutants::Dense8 {
+        DENSE_A8
+    } else {
+        &[]
+    };
+    program::all(main, tensor).chain(a8.iter().map(|m| (m, Program::Main)))
 }
 
 /// The mutants of `set` no staying clause is expected to turn red.
@@ -74,6 +79,7 @@ pub fn kept_of(set: Mutants) -> &'static [Mutant] {
     match set {
         Mutants::Routed => KEPT,
         Mutants::Dense
+        | Mutants::Dense8
         | Mutants::Lfm3
         | Mutants::Llama
         | Mutants::Qwen3
@@ -360,6 +366,21 @@ pub const DENSE: &[Mutant] = &[
         )],
     },
 ];
+
+/// The defect of a dense row over MLX 8-bit weights that `m_logits` must catch and no 4-bit row can:
+/// the affine 8-bit decode drops its bias fold, so every group reads its codes at the scale alone. The
+/// edit is the one line of `quant.metal`'s `A8T::partial`; the 4-bit decode is another function.
+pub const DENSE_A8: &[Mutant] = &[Mutant {
+    name: "a8_bias_dropped",
+    clause: "m_logits",
+    why: "the affine 8-bit group's dot returns the scale on its code dot and leaves out the bias on the \
+          lane's input sum: every 8-bit projection reads its weights shifted by the group's bias",
+    edits: &[(
+        "return s * code_dot + b * lane.sumy;",
+        "return s * code_dot;",
+        1,
+    )],
+}];
 
 /// Llama's defect `m_logits` must catch: an edit of the NORM-pairs prologue, the branch of
 /// `attn_norm_rope` only the dense Llama instance compiles (the other rows' flashes norm each head

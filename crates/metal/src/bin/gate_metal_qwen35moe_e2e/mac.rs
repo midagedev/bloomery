@@ -199,6 +199,18 @@ pub fn says(e: SessionError) -> String {
     e.to_string()
 }
 
+/// The weight width a row's MLX folder (the source of its split, where it has one) names in its
+/// `config.json`: `quantization.bits`, or `quantization_config`'s where the folder keeps it there. It
+/// is the axis the key holds no field for and `instance::GATED`'s `bits` says. `None` where the folder
+/// names none.
+fn stored_bits(family: &str) -> Option<u8> {
+    let folder = mlx_split::folder(family).ok()?;
+    let text = std::fs::read_to_string(folder.join("config.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let bits = |key: &str| json.get(key)?.get("bits")?.as_u64();
+    u8::try_from(bits("quantization").or_else(|| bits("quantization_config"))?).ok()
+}
+
 /// The row's model, the file the session opens: the first shard of its MLX
 /// split, or its checkpoint folder where `prepare` made no split of the family.
 fn model_path() -> Result<PathBuf, String> {
@@ -630,6 +642,25 @@ pub fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // A row `instance::GATED` names holds that shape and that weight width and no other: the server's
+    // start says this row checked a file of the shape in `bits`, so the file the row opens must be of both.
+    if let Some(held) = bloomery_metal::instance::gated(row.name) {
+        if held.key != instance.key {
+            println!(
+                "clause open: FAIL (row {} holds the gated shape [{}]; the file it opened has [{}])",
+                row.name, held.key, instance.key
+            );
+            return ExitCode::FAILURE;
+        }
+        let stored = stored_bits(row.arch);
+        if stored != Some(held.bits) {
+            println!(
+                "clause open: FAIL (row {} holds {}-bit weights; the folder's config.json names {:?})",
+                row.name, held.bits, stored
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     let device = match MetalDevice::open(instance) {
         Ok(device) => device,
         Err(e @ DeviceError::Unsupported { .. }) => {

@@ -203,6 +203,11 @@ lab-metal-e2e:
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen3
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen3t
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen2
+    # The Qwen3.5 dense rows (the 4B folder, Kestrel-4B-Coder's, the 9B folder at 4 and at 8 bits) open their folders' four-layer cuts (tools/mlx-fixture-cuts/qwen35d*-mlx.json) under $BLOOMERY_FIXTURE_ROOT.
+    run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen35d4
+    run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row kestrel
+    run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen35d9
+    run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen35d9q8
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row inkling2
     # The qwen38 row (the Qwen4 family's session on a GGUF file) opens a synthetic four-layer file that tools/ref/synth-qwen4.py makes from
     # nothing under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4/ (its SHA-256 is pinned in the script; a file already there is held to the pin).
@@ -217,6 +222,10 @@ lab-metal-e2e:
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen3 --mutants-all
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen3t --mutants-all
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen2 --mutants-all
+    run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen35d4 --mutants-all
+    run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row kestrel --mutants-all
+    run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen35d9 --mutants-all
+    run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen35d9q8 --mutants-all
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row inkling2 --mutants-all
     # The smoke opens the MLX split's first shard, the same file the e2e gate opens.
     shard() {

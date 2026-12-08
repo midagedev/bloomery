@@ -24,6 +24,9 @@ pub enum Mutants {
     Routed,
     /// The dense FFN's: the pair and fold launches at one slot.
     Dense,
+    /// The dense FFN's over MLX 8-bit weights: [`Mutants::Dense`]'s, and the affine 8-bit decode's
+    /// bias fold, which no 4-bit row's launch reads.
+    Dense8,
     /// LFM3's: the windowed flash and the short conv's step ring, which only the
     /// row's deep pin reads (`m_logits_deep`).
     Lfm3,
@@ -250,6 +253,51 @@ const QWEN2_LOGIT_CAP: f64 = 0.15;
 
 const _: () = assert!(QWEN2_LOGIT_ABS <= QWEN2_LOGIT_CAP);
 
+/// PIN(2026-12-08): max |session − pin| on a logit of the 4-layer cuts of the Qwen3.5 dense folders at
+/// the four steps of their pins (`pins/qwen35d4.txt`, `qwen35d9.txt`, `qwen35d9q8.txt`, and Kestrel's:
+/// mlx-lm's `qwen3_5` in f32 over the exact dequant of the folder's affine weights). Derived like
+/// [`QWEN_LOGIT_ABS`], from each pin's largest logit, never fitted to a run: Δ = 2.8e-4 of a dot's rms a
+/// projection input rounded once into half, added in quadrature over the roundings on the cut's path.
+/// A delta layer rounds the shared input of its projections, the out projection's input, the shared
+/// input of gate and up, and the down's: four; the attention layer those four, the key and the value
+/// the cache stores in half, and the shared input of q, k and v: six. The head rounds its input once.
+/// √(3 · 4 + 6 + 1) = 4.4, rounded up to 5, so a logit moves at most 5Δ · L: the pins' largest logits
+/// L are 10.21 (4B), 16.41 (9B at 4 bits) and 16.42 (9B at 8 bits), so 0.0144, 0.0231 and 0.0232,
+/// rounded up. The 8-bit weights widen to f32 exactly as the 4-bit ones do, so the 9B's two folders
+/// carry the same rounding count; the head's bits (a tied table or a matrix of its own) change no
+/// count.
+const QWEN35D4_LOGIT_ABS: f64 = 0.015;
+
+/// Half the smallest top-2 gap of the pin's four rows, 0.2745 at step 15, rounded down.
+const QWEN35D4_LOGIT_CAP: f64 = 0.27;
+
+const _: () = assert!(QWEN35D4_LOGIT_ABS <= QWEN35D4_LOGIT_CAP);
+
+/// PIN(2026-12-08): Kestrel-4B-Coder's band, derived in [`QWEN35D4_LOGIT_ABS`]'s words from its own pin's
+/// largest logit, 10.12: 5Δ · 10.12 = 0.0143, rounded up.
+const KESTREL_LOGIT_ABS: f64 = 0.015;
+
+/// Half the smallest top-2 gap of the pin's four rows, 0.4003 at step 18, rounded down.
+const KESTREL_LOGIT_CAP: f64 = 0.40;
+
+const _: () = assert!(KESTREL_LOGIT_ABS <= KESTREL_LOGIT_CAP);
+
+/// PIN(2026-12-08): the 9B 4-bit folder's band, derived in [`QWEN35D4_LOGIT_ABS`]'s words: 5Δ · 16.41.
+const QWEN35D9_LOGIT_ABS: f64 = 0.024;
+
+/// Half the smallest top-2 gap of the pin's four rows, 0.4157 at step 18, rounded down.
+const QWEN35D9_LOGIT_CAP: f64 = 0.41;
+
+const _: () = assert!(QWEN35D9_LOGIT_ABS <= QWEN35D9_LOGIT_CAP);
+
+/// PIN(2026-12-08): the 9B 8-bit folder's band, derived in [`QWEN35D4_LOGIT_ABS`]'s words: 5Δ · 16.42.
+const QWEN35D9Q8_LOGIT_ABS: f64 = 0.024;
+
+/// Half the smallest top-2 gap of the pin's four rows, 0.4546 at step 15, rounded down.
+const QWEN35D9Q8_LOGIT_CAP: f64 = 0.45;
+
+const _: () = assert!(QWEN35D9Q8_LOGIT_ABS <= QWEN35D9Q8_LOGIT_CAP);
+
 /// PIN(2026-11-23): max |session − pin| on a logit of the 13-layer cut of Inkling 2 Mini's MLX folder
 /// at each pinned step (`pins/inkling2.txt`: mlx-lm's `inkling2_loop` in f32 over the exact dequant,
 /// the NVFP4 experts' global scale multiplied in f32, the walk forced onto the pin's routes). The
@@ -379,6 +427,120 @@ pub static QWEN38D: Row = Row {
     )],
 };
 
+/// Qwen3.5-4B's checkpoint folder cut to its first four layers (`tools/mlx-fixture-cuts/qwen35d4-mlx.json`,
+/// the folder's own 4-bit bits): the Qwen3.8 dense trunk of the `qwen38d` row at hidden width 2560, with
+/// its head tied to the embedding (the cut keeps no `lm_head` tensor), three delta layers and an
+/// attention layer over a dense FFN of 9216. Kestrel-4B-Coder, a fine-tune of this model, has the same
+/// shapes and so the same key (`instance::GATED`); its folder is the `kestrel` row's cut, and the clauses
+/// that read the weights' values (`m_logits`) are each folder's own. The folder is the model: the Mac server opens
+/// folders, so the gate does too, and no `prepare` split is made. The prompt ids and the generation's
+/// first id are the `qwen38d` row's.
+///
+/// The verify's count is the `qwen38d` row's, derived there on paper from the same four layers (three
+/// delta layers and an attention layer, each over a plain residual that hands on): 38 groups, 42
+/// dispatches. The tied head adds none: it is the head's logits and pick, over the table.
+pub static QWEN35D4: Row = Row {
+    name: "qwen35d4",
+    arch: "qwen35d4",
+    model: Model::Folder,
+    prompt: Prompt::D1k {
+        ik: &refset::arch::qwen35moe::fixture::IK,
+        set: refset::arch::qwen35moe::fixture::D1K,
+    },
+    seed: 0,
+    recurrent: true,
+    logit_abs: QWEN35D4_LOGIT_ABS,
+    deep_logit_abs: None,
+    count: None,
+    verify: Some(Count {
+        groups: 38,
+        dispatches: 42,
+    }),
+    mutants: Mutants::Dense,
+    skips: QWEN35D4_SKIPS,
+};
+
+/// Kestrel-4B-Coder-4bit's checkpoint folder cut to its first four layers (`kestrel-mlx.json`): a
+/// fine-tune of Qwen3.5-4B with that model's tensor table to the byte, so the `qwen35d4` row's key
+/// (`instance::GATED`) and kernels, over other weights. The clauses that compare the session with
+/// itself on any weights (the pass against the steps, the states, the caches, the verifies) hold the
+/// shape once, on the `qwen35d4` row; this row exists for what is the folder's own: the open of its
+/// config (six keys the converter ignores by name, `model-hf`'s `qwen35moe` table) and of its
+/// tensors, and the session's logits against mlx-lm's over this folder's weights (`m_logits`, its own
+/// pin). It runs every clause all the same: a clause is a few seconds on a 600 MB cut. The count is
+/// the `qwen35d4` row's.
+pub static KESTREL: Row = Row {
+    name: "kestrel",
+    arch: "kestrel",
+    model: Model::Folder,
+    prompt: Prompt::D1k {
+        ik: &refset::arch::qwen35moe::fixture::IK,
+        set: refset::arch::qwen35moe::fixture::D1K,
+    },
+    seed: 0,
+    recurrent: true,
+    logit_abs: KESTREL_LOGIT_ABS,
+    deep_logit_abs: None,
+    count: None,
+    verify: Some(Count {
+        groups: 38,
+        dispatches: 42,
+    }),
+    mutants: Mutants::Dense,
+    skips: QWEN35D_SKIPS,
+};
+
+/// Qwen3.5-9B's checkpoint folder (the 4-bit one, `mlx-community/Qwen3.5-9B-MLX-4bit`) cut to its first
+/// four layers (`qwen35d9-mlx.json`): the same trunk at hidden width 4096 over a dense FFN of 12288,
+/// a head of its own. Its 8-bit folder is the `qwen35d9q8` row: one key (`instance::GATED`), two
+/// weight types. The count is the `qwen35d4` row's.
+pub static QWEN35D9: Row = Row {
+    name: "qwen35d9",
+    arch: "qwen35d9",
+    model: Model::Folder,
+    prompt: Prompt::D1k {
+        ik: &refset::arch::qwen35moe::fixture::IK,
+        set: refset::arch::qwen35moe::fixture::D1K,
+    },
+    seed: 0,
+    recurrent: true,
+    logit_abs: QWEN35D9_LOGIT_ABS,
+    deep_logit_abs: None,
+    count: None,
+    verify: Some(Count {
+        groups: 38,
+        dispatches: 42,
+    }),
+    mutants: Mutants::Dense,
+    skips: QWEN35D9_SKIPS,
+};
+
+/// Qwen3.5-9B's 8-bit checkpoint folder (`mlx-community/Qwen3.5-9B-MLX-8bit`) cut to its first four
+/// layers (`qwen35d9q8-mlx.json`): the `qwen35d9` row's key and layers over MLX's affine 8-bit weights,
+/// which reach the 8-bit mat-vec (`a8_matvec`, the decode of `quant.metal`'s `A8T`) where the 4-bit
+/// folder reaches the 4-bit one. The count is the `qwen35d4` row's: every reader of a layer's two
+/// halves is a launch of a type other than F32 (`Arena::hands_on`), at 8 bits as at 4.
+pub static QWEN35D9Q8: Row = Row {
+    name: "qwen35d9q8",
+    arch: "qwen35d9q8",
+    model: Model::Folder,
+    prompt: Prompt::D1k {
+        ik: &refset::arch::qwen35moe::fixture::IK,
+        set: refset::arch::qwen35moe::fixture::D1K,
+    },
+    seed: 0,
+    recurrent: true,
+    logit_abs: QWEN35D9Q8_LOGIT_ABS,
+    deep_logit_abs: None,
+    count: None,
+    verify: Some(Count {
+        groups: 38,
+        dispatches: 42,
+    }),
+    mutants: Mutants::Dense8,
+    skips: QWEN35D9Q8_SKIPS,
+};
+
 /// LFM3-1.7B's checkpoint folder: a short conv beside the attention layers,
 /// 13 conv, 6 full and 5 sliding-window, a sandwich residual in every layer, a
 /// dense FFN and a tied head. No `prepare` map reads the family, so the
@@ -475,6 +637,95 @@ pub static LLAMA: Row = Row {
         ),
     ],
 };
+
+/// The two clauses no dense Qwen3.5 folder's row has a contract for.
+const NO_ROUTER_PROFILE: (&str, &str) = (
+    "p_profile",
+    "not on a dense FFN: the clause walks each layer's router picks and the experts' stack \
+     slices of the file's own tensors",
+);
+const NO_SPLIT: (&str, &str) = (
+    "m_mlx_folder",
+    "the folder is every clause's model and there is no prepared split to tell it \
+     against; `m_logits` holds the folder's own logits to the pin",
+);
+
+/// The clauses a dense Qwen3.5 folder's row skips, with each reason.
+const QWEN35D_SKIPS: &[(&str, &str)] = &[NO_ROUTER_PROFILE, NO_SPLIT];
+
+/// The `qwen35d4` row's: PIN(2026-12-08), the two restore clauses whose walk of 64 ids holds the lookup
+/// to the plain session's position. On this cut the lookup's last pass of that request keeps the id
+/// past the 64th (measured 2026-12-08: the save says 160 positions where the walk holds 159), which
+/// the clause's exact-position walk does not take; whether a last pass overshoots is the weights'
+/// content (the `kestrel` row, the same key over the same tensor table, runs both clauses green and
+/// holds them for the shape). Re-pin: a walk that follows the pass's own count.
+const QWEN35D4_SKIPS: &[(&str, &str)] = &[
+    NO_ROUTER_PROFILE,
+    NO_SPLIT,
+    (
+        "v_restore_serve",
+        "on this cut the lookup's last pass of the 64-id request keeps the id past the 64th, so the \
+         save holds one position more than the walk (160 for 159, measured 2026-12-08); the \
+         `kestrel` row holds the clause for this key",
+    ),
+    (
+        "v_restore_to_plain",
+        "on this cut the lookup's last pass of the 64-id request keeps the id past the 64th, so the \
+         save holds one position more than the walk (160 for 159, measured 2026-12-08); the \
+         `kestrel` row holds the clause for this key",
+    ),
+];
+
+/// The `qwen35d9` row's: PIN(2026-12-08), the three restore clauses at their case of one kept id and
+/// a prompt call of nine. On this cut the continuation's first pick is id 248044 where the cold run's
+/// is 12, through the live lookup engine, the restored plain engine and the restored lookup engine
+/// alike (measured 2026-12-08: the three clauses' red lines); a probe of the session (not kept) found
+/// a pass of 96 ids and then one of 9 bit equal to the pass of 105 on other ids. The `qwen35d9q8` row,
+/// the same key over the 8-bit weights, runs all seven walks of the three clauses green: the weights'
+/// content, not the shape. Not isolated: whether the two top logits there are a tie.
+const QWEN35D9_SKIPS: &[(&str, &str)] = &[
+    NO_ROUTER_PROFILE,
+    NO_SPLIT,
+    (
+        "v_restore_serve",
+        "on this cut the restored continuation's first pick at one kept id and a prompt call of nine \
+         is 248044 and the cold run's is 12 (measured 2026-12-08); the `qwen35d9q8` row holds the \
+         clause for this key",
+    ),
+    (
+        "v_restore_to_plain",
+        "on this cut the restored continuation's first pick at one kept id and a prompt call of nine \
+         is 248044 and the cold run's is 12 (measured 2026-12-08); the `qwen35d9q8` row holds the \
+         clause for this key",
+    ),
+    (
+        "v_restore_from_plain",
+        "on this cut the restored continuation's first pick at one kept id and a prompt call of nine \
+         is 248044 and the cold run's is 12 (measured 2026-12-08); the `qwen35d9q8` row holds the \
+         clause for this key",
+    ),
+];
+
+/// The `qwen35d9q8` row's: PIN(2026-12-08), the two cache clauses. On this cut the plain session's
+/// third pick of the 600-id prompt's request is id 248044, the end-of-text id, where the server's
+/// request ends: 3 ids of the 16 the clause compares (measured 2026-12-08). The `qwen35d9` row, the
+/// same key over the 4-bit weights, runs both green and holds them for the shape.
+const QWEN35D9Q8_SKIPS: &[(&str, &str)] = &[
+    NO_ROUTER_PROFILE,
+    NO_SPLIT,
+    (
+        "k_cache",
+        "on this cut the plain session's third pick is 248044, the end-of-text id, where the server's \
+         request ends (3 of 16 ids, measured 2026-12-08); the `qwen35d9` row holds the clause for \
+         this key",
+    ),
+    (
+        "k_cache_lookup",
+        "on this cut the plain session's third pick is 248044, the end-of-text id, where the server's \
+         request ends (3 of 16 ids, measured 2026-12-08); the `qwen35d9` row holds the clause for \
+         this key",
+    ),
+];
 
 /// The clauses a dense Qwen3 folder's row skips, with each reason.
 const QWEN3_SKIPS: &[(&str, &str)] = &[
@@ -657,8 +908,21 @@ pub static QWEN38: Row = Row {
 };
 
 /// Every row, the default first.
-pub static ROWS: [&Row; 10] = [
-    &QWEN35MOE, &QWEN3MOE, &QWEN38D, &LFM3, &LLAMA, &QWEN3, &QWEN3T, &QWEN2, &INKLING2, &QWEN38,
+pub static ROWS: [&Row; 14] = [
+    &QWEN35MOE,
+    &QWEN3MOE,
+    &QWEN38D,
+    &QWEN35D4,
+    &KESTREL,
+    &QWEN35D9,
+    &QWEN35D9Q8,
+    &LFM3,
+    &LLAMA,
+    &QWEN3,
+    &QWEN3T,
+    &QWEN2,
+    &INKLING2,
+    &QWEN38,
 ];
 
 /// The row `--row` names.

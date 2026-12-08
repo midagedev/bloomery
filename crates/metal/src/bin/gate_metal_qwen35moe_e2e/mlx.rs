@@ -367,8 +367,8 @@ pub fn m_mlx(device: &MetalDevice, library: &Library) -> Clause {
         ));
     }
     Ok(Verdict::Noted(format!(
-        "the MLX model {} opened ({} layers, every typed site MLX_A4) and generate over Plain \
-         emitted the session's own {GREEDY} picks",
+        "the MLX model {} opened ({} layers) and generate over Plain emitted the session's own \
+         {GREEDY} picks",
         path.display(),
         s.layer_count()
     )))

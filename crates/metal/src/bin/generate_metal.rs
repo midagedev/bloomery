@@ -2928,10 +2928,11 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         let ctx = judged.ctx();
         // The library is the instance the file's shape selects, by the check `--plan` prints.
         let instance = Session::instance_of_model(&file, ctx).map_err(|e| e.to_string())?;
-        if instance.name == bloomery_metal::instance::UNREGISTERED {
-            eprintln!(
-                "metal: {instance}: no registered instance holds this shape, so no gate checked its output"
-            );
+        if let Some(note) = bloomery_metal::instance::shape_note(instance) {
+            eprintln!("{note}");
+        }
+        if let Some(note) = file.left_out() {
+            eprintln!("metal: {note}");
         }
         let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
         let t0 = Instant::now();

@@ -1,0 +1,30 @@
+{
+  "name": "kestrel-mlx",
+  "arch": "qwen35",
+  "source": "mlx-community/Kestrel-4B-Coder-4bit",
+  "rev": "ba76aeaa3ecce1f7beb1473b7ff833dc31399f0c",
+  "expect": {"tensors": 1221, "data_bytes": 3034147328},
+  "layers": [0, 1, 2, 3],
+  "layer_prefix": "language_model.model.layers.",
+  "keep": [
+    "language_model.model.embed_tokens.weight",
+    "language_model.model.embed_tokens.scales",
+    "language_model.model.embed_tokens.biases",
+    "language_model.model.norm.weight"
+  ],
+  "drop": ["vision_tower.", "language_model.mtp.", "mtp."],
+  "copy": [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "vocab.json"
+  ],
+  "widths": {},
+  "planes": [],
+  "config": {
+    "layer_count": "text_config.num_hidden_layers",
+    "widths": {},
+    "per_layer": ["text_config.layer_types"],
+    "layer_names": []
+  }
+}

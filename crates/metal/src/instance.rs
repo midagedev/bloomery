@@ -665,6 +665,195 @@ pub const REGISTERED: &[Instance] = &[
 /// registered instance has it.
 pub const UNREGISTERED: &str = "unregistered";
 
+/// A shape no instance registers (no row of [`REGISTERED`] has a dense FFN: a dense file opens an
+/// instance made at open) that the e2e gate holds all the same: the gate's row of this name opens a
+/// real folder in its stored bits (a four-layer cut of it, or the whole folder where it is small, as
+/// LFM3-1.7B's), every layer kind of the folder in it, and holds its logits to the frozen reference's in
+/// f32 and its server clauses to the plain session's (`gate_metal_qwen35moe_e2e --row NAME`). A cut and
+/// the whole folder read one [`Key`]: a key holds the axes of a layer, not its count. The row opens the
+/// file and fails when the key of what it opened is not this entry's, so an entry here is the shape the
+/// gate ran and no other. The key holds no weight type: `bits` says which one the row ran, and a start
+/// names it beside the row, so a folder of another width reads that the shape was checked at this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gated {
+    /// The `--row` of `gate_metal_qwen35moe_e2e`.
+    pub row: &'static str,
+    pub key: Key,
+    /// The width of the folder's projection weights the row opened.
+    pub bits: u8,
+    /// The row opens the whole folder, not a four-layer cut of it.
+    pub whole: bool,
+}
+
+/// An entry of a four-layer cut of a 4-bit folder.
+const fn cut4(row: &'static str, key: Key) -> Gated {
+    Gated {
+        row,
+        key,
+        bits: 4,
+        whole: false,
+    }
+}
+
+/// The key of Qwen3.5's dense trunk at `hidden` values and a dense SwiGLU of `ff`: 16 heads over 4 key
+/// heads of 256 values with the gated query ([`QWEN35MOE_GQA4`]'s attention) beside the gated delta
+/// net of 32 value heads ([`QWEN35_GDN`]).
+const fn qwen35_dense(hidden: u32, ff: u32) -> Key {
+    Key {
+        hidden,
+        ffn: FfnAxes::Dense { ff },
+        attn: QWEN35MOE_GQA4.key.attn,
+        delta: Some(QWEN35_GDN),
+    }
+}
+
+/// The key of a dense Qwen3 (a group of four over 8 key heads of 128 values, a head norm, the NEOX
+/// pairs: the flash row of [`LLAMA_ATTN`]'s group and width, with the norm and the NEOX halves) at
+/// `hidden` values and `ff`.
+const fn qwen3_dense(hidden: u32, ff: u32) -> Key {
+    Key {
+        hidden,
+        ffn: FfnAxes::Dense { ff },
+        attn: AttnAxes {
+            qk_norm: true,
+            norm_pairs: false,
+            ..LLAMA_ATTN.key.attn
+        },
+        delta: None,
+    }
+}
+
+/// The shapes the e2e gate holds on a real folder, by row. A file whose key is one of these says so at
+/// its start ([`shape_note`]) in place of "no gate checked its output". Each entry's key was proved by
+/// its row's open on the second Mac (`clause open`), and a unit test reads each one off the layer
+/// description of its folder's config.
+///
+/// - `qwen35d4`, `kestrel`: Qwen3.5-4B (hidden 2560, ff 9216, the head the embedding table) and the
+///   Kestrel-4B-Coder fine-tune of it, which has its tensor table to the byte: one key, two rows, as
+///   the weights' values are no axis of a key and a fine-tune's logits are its own. The cuts are
+///   `qwen35d4-mlx` and `kestrel-mlx`.
+/// - `qwen35d9`, `qwen35d9q8`: Qwen3.5-9B (hidden 4096, ff 12288, a head of its own) at 4 and at 8
+///   bits: one key, two rows, as the weights' type is no axis of a key and reaches different
+///   mat-vec and GEMM kernels. The cuts are `qwen35d9-mlx` and `qwen35d9q8-mlx`.
+/// - `qwen2`: Qwen2.5-Coder-7B-Instruct (hidden 3584, ff 18944, 28 heads over 4 of 128 with a
+///   bias on q, k and v, no head norm, the NORM pairing the folder's map gives the rope): the cut is
+///   `qwen2-mlx`.
+/// - `qwen38d`: Qwen3.8-27B (hidden 5120, ff 17408, three delta layers of 48 value heads and an
+///   attention layer of 24 heads over 4 of 256 with the gated query); `qwen3` and `qwen3t`: Qwen3-8B
+///   (4096, 12288) and Qwen3-4B-Instruct-2507 (2560, 9728), 32 heads over 8 of 128 with a head norm;
+///   `llama`: Llama-3.1-8B-Instruct (4096, 14336, 32 over 8 of 128, no head norm, NORM pairs); `lfm3`:
+///   LFM3-1.7B (2048, 7680), a short conv beside its attention layers, on the whole folder. The
+///   rows predate this table (2026-12-08 adds them, so that no verified shape's start says that no
+///   gate checked it).
+pub const GATED: &[Gated] = &[
+    cut4("qwen35d4", qwen35_dense(2560, 9216)),
+    cut4("kestrel", qwen35_dense(2560, 9216)),
+    cut4("qwen35d9", qwen35_dense(4096, 12288)),
+    Gated {
+        bits: 8,
+        ..cut4("qwen35d9q8", qwen35_dense(4096, 12288))
+    },
+    cut4(
+        "qwen2",
+        Key {
+            hidden: 3584,
+            ffn: FfnAxes::Dense { ff: 18944 },
+            // The MLX folder's map turns the rope as GGUF's NORM pairing (`RopeMode::NormTail`),
+            // which the open reads off the file: the first run of this row refused the NEOX axes
+            // (2026-12-08), so the entry holds the axes the folder opens at.
+            attn: AttnAxes {
+                norm_pairs: true,
+                ..NEOX_ATTN_GQA7.key.attn
+            },
+            delta: None,
+        },
+    ),
+    cut4(
+        "qwen38d",
+        Key {
+            hidden: 5120,
+            ffn: FfnAxes::Dense { ff: 17_408 },
+            attn: QWEN35MOE_GQA6.key.attn,
+            delta: Some(GDN_48),
+        },
+    ),
+    cut4("qwen3", qwen3_dense(4096, 12_288)),
+    cut4("qwen3t", qwen3_dense(2560, 9_728)),
+    cut4(
+        "llama",
+        Key {
+            hidden: 4096,
+            ffn: FfnAxes::Dense { ff: 14_336 },
+            attn: LLAMA_ATTN.key.attn,
+            delta: None,
+        },
+    ),
+    Gated {
+        whole: true,
+        ..cut4(
+            "lfm3",
+            Key {
+                hidden: 2048,
+                ffn: FfnAxes::Dense { ff: 7680 },
+                attn: LFM3_ATTN.key.attn,
+                delta: None,
+            },
+        )
+    },
+];
+
+/// The rows of the e2e gate that hold a file of `key`: every entry of [`GATED`] with this key (two
+/// rows of one key hold the same shape over two sets of weights).
+pub fn gated_rows(key: &Key) -> impl Iterator<Item = &'static Gated> {
+    GATED.iter().filter(move |g| g.key == *key)
+}
+
+/// The gated entry of the row `name`.
+#[must_use]
+pub fn gated(name: &str) -> Option<&'static Gated> {
+    GATED.iter().find(|g| g.row == name)
+}
+
+/// What a start says of the shape it opened, when it is not a registered instance's: for a shape no
+/// row of [`GATED`] holds, that no gate checked its output; for one that is held, the rows that
+/// checked it, at the width of weights each ran, and what each opened. A registered instance says
+/// nothing.
+#[must_use]
+pub fn shape_note(instance: &Instance) -> Option<String> {
+    if instance.name != UNREGISTERED {
+        return None;
+    }
+    let rows: Vec<&Gated> = gated_rows(&instance.key).collect();
+    let named = |g: &Gated| format!("{} ({}-bit)", g.row, g.bits);
+    // A key's rows open alike: a unit test holds that every row of a key agrees on `whole`.
+    Some(match rows.as_slice() {
+        [] => format!(
+            "metal: {instance}: no registered instance holds this shape, so no gate checked its output"
+        ),
+        [g] => format!(
+            "metal: {instance}: no registered instance holds this shape; the e2e gate's row {} checked it, on {}",
+            named(g),
+            if g.whole {
+                "the whole folder"
+            } else {
+                "a four-layer cut of its folder"
+            }
+        ),
+        rows => format!(
+            "metal: {instance}: no registered instance holds this shape; the e2e gate's rows {} checked it, on {}",
+            rows.iter()
+                .map(|g| named(g))
+                .collect::<Vec<_>>()
+                .join(" and "),
+            if rows[0].whole {
+                "their whole folders"
+            } else {
+                "four-layer cuts of their folders"
+            }
+        ),
+    })
+}
+
 /// The instance the host is written at: the launches' grids and the
 /// buffers' lengths read its axes as constants (`kernels::*_geom`), so the
 /// kernels refuse a library of any other (`Kernels::with_geometry`). A
@@ -1940,6 +2129,167 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    /// The gated shapes are the keys their real folders read: the layers of Qwen3.5-4B (three delta
+    /// layers and an attention layer over a dense FFN of 9216 at hidden 2560), Qwen3.5-9B (the same at
+    /// 12288 and 4096), Qwen2.5-Coder-7B (28 heads over 4 of 128, the NORM pairing the folder's map
+    /// gives its rope, no head norm, ff 18944 at 3584), Qwen3.8-27B, Qwen3-8B and Qwen3-4B-2507,
+    /// Llama-3.1-8B and LFM3-1.7B select them through `Key::of` (the widths are the committed config
+    /// fixtures' under `crates/hf/tests/fixtures/quant-configs`), no registered row holds any of them,
+    /// and a row is named once. The 9B's two rows hold one key, the 4B's two rows hold one, and the
+    /// rows of one key agree on what they open. Mutant: an entry whose hidden, ff, group, delta or
+    /// head-norm axis is edited by one.
+    #[test]
+    fn the_gated_shapes_are_the_keys_the_real_folders_read() {
+        let qwen35 = |hidden: u32, ff: u32| {
+            let layers: Vec<(Mixer, Ffn)> = (0..4)
+                .map(|l| {
+                    let mixer = if l % 4 == 3 {
+                        gqa(16, 4, 256, 64)
+                    } else {
+                        gdn(32)
+                    };
+                    (mixer, dense_ffn(ff))
+                })
+                .collect();
+            key(hidden, &layers).expect("the description reads")
+        };
+        let gqa_dense = |hidden: u32, ff: u32, heads: u32, kv: u32, head: u32, mode, qk_norm| {
+            let layers: Vec<(Mixer, Ffn)> = (0..4)
+                .map(|_| {
+                    (
+                        gqa_axes(heads, kv, head, head, OutGate::None, mode, qk_norm),
+                        dense_ffn(ff),
+                    )
+                })
+                .collect();
+            key(hidden, &layers).expect("the description reads")
+        };
+        let qwen2 = gqa_dense(3584, 18944, 28, 4, 128, RopeMode::NormTail, false);
+        let qwen38 = key(5120, &qwen38_27b()).expect("the description reads");
+        let lfm3 = key(2048, &lfm3()).expect("the description reads");
+        let want = [
+            ("qwen35d4", qwen35(2560, 9216)),
+            ("kestrel", qwen35(2560, 9216)),
+            ("qwen35d9", qwen35(4096, 12288)),
+            ("qwen35d9q8", qwen35(4096, 12288)),
+            ("qwen2", qwen2),
+            ("qwen38d", qwen38),
+            (
+                "qwen3",
+                gqa_dense(4096, 12_288, 32, 8, 128, RopeMode::Neox, true),
+            ),
+            (
+                "qwen3t",
+                gqa_dense(2560, 9_728, 32, 8, 128, RopeMode::Neox, true),
+            ),
+            (
+                "llama",
+                gqa_dense(4096, 14_336, 32, 8, 128, RopeMode::NormTail, false),
+            ),
+            ("lfm3", lfm3),
+        ];
+        assert_eq!(GATED.len(), want.len());
+        for (row, k) in want {
+            let g = gated(row).unwrap_or_else(|| panic!("{row}: no gated entry"));
+            assert_eq!(g.key, k, "{row}");
+            assert!(
+                of_key(k).is_err(),
+                "{row}: no registered row holds a dense FFN"
+            );
+            let opened = open_key(k).expect("every kernel takes the shape");
+            assert_eq!(opened.name, UNREGISTERED, "{row}");
+        }
+        let mut rows: Vec<&str> = GATED.iter().map(|g| g.row).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        assert_eq!(rows.len(), GATED.len(), "a row is named once");
+        let rows = |row: &str| {
+            gated_rows(&gated(row).unwrap().key)
+                .map(|g| g.row)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows("qwen35d9q8"), ["qwen35d9", "qwen35d9q8"]);
+        assert_eq!(rows("kestrel"), ["qwen35d4", "kestrel"]);
+        assert_eq!(rows("lfm3"), ["lfm3"]);
+        for g in GATED {
+            for other in gated_rows(&g.key) {
+                assert_eq!(
+                    other.whole, g.whole,
+                    "{} and {} open alike",
+                    g.row, other.row
+                );
+            }
+        }
+        assert_eq!(
+            gated("qwen35d9q8").map(|g| g.bits),
+            Some(8),
+            "the 9B's 8-bit row says its width"
+        );
+        assert_eq!(gated("qwen35d9").map(|g| g.bits), Some(4));
+        assert_eq!(gated_rows(&QWEN35MOE_A3B.key).count(), 0);
+        let mut other = gated("qwen35d4").unwrap().key;
+        other.hidden += 1;
+        assert_eq!(
+            gated_rows(&other).count(),
+            0,
+            "one axis off is no gated shape"
+        );
+        let mut norm = gated("qwen3").unwrap().key;
+        norm.attn.qk_norm = false;
+        assert_eq!(
+            gated_rows(&norm).count(),
+            0,
+            "Qwen3 without its head norm is no gated shape"
+        );
+    }
+
+    /// A start's note on the shape it opened: none for a registered instance, the row that held it
+    /// for a gated shape (with the width of its weights, and whether it opened a cut or the whole
+    /// folder), and the old words for a shape no row holds. Mutant: the note ignores the gated table,
+    /// says a gate checked a shape it does not hold, or leaves out the width.
+    #[test]
+    fn a_start_says_which_row_checked_a_shape_or_that_none_did() {
+        assert_eq!(shape_note(&QWEN35MOE_A3B), None);
+        let held = open_key(gated("qwen35d4").unwrap().key).unwrap();
+        let said = shape_note(held).expect("an instance made at open says what holds it");
+        assert!(
+            said.starts_with("metal: an unregistered shape (hidden 2560; a dense FFN of ff 9216;")
+                && said.ends_with(
+                    "the e2e gate's rows qwen35d4 (4-bit) and kestrel (4-bit) checked it, on four-layer cuts of their folders"
+                ),
+            "{said}"
+        );
+        let two_widths = open_key(gated("qwen35d9").unwrap().key).unwrap();
+        assert!(
+            shape_note(two_widths).unwrap().ends_with(
+                "the e2e gate's rows qwen35d9 (4-bit) and qwen35d9q8 (8-bit) checked it, on four-layer cuts of their folders"
+            ),
+            "{:?}",
+            shape_note(two_widths)
+        );
+        let one = open_key(gated("qwen2").unwrap().key).unwrap();
+        assert!(
+            shape_note(one).unwrap().ends_with(
+                "the e2e gate's row qwen2 (4-bit) checked it, on a four-layer cut of its folder"
+            ),
+            "{:?}",
+            shape_note(one)
+        );
+        let whole = open_key(gated("lfm3").unwrap().key).unwrap();
+        assert!(
+            shape_note(whole)
+                .unwrap()
+                .ends_with("the e2e gate's row lfm3 (4-bit) checked it, on the whole folder"),
+            "{:?}",
+            shape_note(whole)
+        );
+        assert!(!said.contains("no gate checked"), "{said}");
+        let mut loose = gated("qwen35d4").unwrap().key;
+        loose.ffn = FfnAxes::Dense { ff: 9472 };
+        let said = shape_note(open_key(loose).unwrap()).expect("a note");
+        assert!(said.ends_with("so no gate checked its output"), "{said}");
     }
 
     /// The dense small models' attention shapes select the row of their own

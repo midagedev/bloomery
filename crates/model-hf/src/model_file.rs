@@ -173,6 +173,21 @@ impl ModelFile {
         })
     }
 
+    /// What a folder's config names that the open does not read, for the start line: a next-token
+    /// layer (`num_nextn_predict_layers` above 0, at the root or in `text_config`) of a folder
+    /// whose open found no draft in it, as Kestrel-4B-Coder's config names one and its folder holds
+    /// none of its tensors. `None` for a GGUF split, a config that names none, a folder whose
+    /// draft the open read, and a config that cannot be read (the open has read it already).
+    #[must_use]
+    pub fn left_out(&self) -> Option<String> {
+        let ModelFile::Folder(opened) = self else {
+            return None;
+        };
+        let text = std::fs::read_to_string(self.disk_path()?.join("config.json")).ok()?;
+        let config = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+        next_token_layers_left_out(&config, matches!(opened.draft, Ok(Some(_))))
+    }
+
     /// Every tensor's bytes, planned whole from the headers alone.
     pub fn weights(&self) -> Result<Weights<'_>, Error> {
         let (backing, planned) = match self {
@@ -188,6 +203,27 @@ impl ModelFile {
             .collect();
         Ok(Weights { backing, planned })
     }
+}
+
+/// The start line's words for a next-token layer `config` names (`num_nextn_predict_layers`, at the
+/// root or in `text_config`) when the open read no draft from the folder (`draft_read` false): the
+/// trunk's output does not depend on it, so the open leaves it out and no MTP draft exists.
+fn next_token_layers_left_out(config: &serde_json::Value, draft_read: bool) -> Option<String> {
+    if draft_read {
+        return None;
+    }
+    let n = config
+        .get("num_nextn_predict_layers")
+        .or_else(|| config.get("text_config")?.get("num_nextn_predict_layers"))?
+        .as_u64()
+        .filter(|&n| n > 0)?;
+    Some(format!(
+        "the config names {n} next-token layer{} (num_nextn_predict_layers) and the folder holds no tensor of {}: \
+         the open reads the trunk, which does not depend on {}, so no MTP draft exists",
+        if n == 1 { "" } else { "s" },
+        if n == 1 { "it" } else { "them" },
+        if n == 1 { "it" } else { "them" },
+    ))
 }
 
 /// The rule that takes every tensor whole.
@@ -288,6 +324,41 @@ impl<'a> Weights<'a> {
 
 #[cfg(test)]
 mod tests {
+    /// The start line says what the config names and the open leaves out: Kestrel-4B-Coder's
+    /// config names one next-token layer and its folder holds none of its tensors. Mutant: the
+    /// count ignored, or the note said of a folder whose draft was read.
+    #[test]
+    fn a_next_token_layer_the_folder_does_not_hold_is_said_on_the_start_line() {
+        use serde_json::json;
+        let kestrel = json!({"model_type": "qwen3_5", "num_nextn_predict_layers": 1,
+            "unsloth_fixed_mtp": true, "text_config": {"mtp_num_hidden_layers": 1}});
+        let said = next_token_layers_left_out(&kestrel, false).expect("a note");
+        assert!(
+            said.starts_with("the config names 1 next-token layer (num_nextn_predict_layers)")
+                && said.ends_with("so no MTP draft exists"),
+            "{said}"
+        );
+        assert_eq!(
+            next_token_layers_left_out(&kestrel, true),
+            None,
+            "a draft was read"
+        );
+        let nested = json!({"text_config": {"num_nextn_predict_layers": 2}});
+        assert!(
+            next_token_layers_left_out(&nested, false)
+                .expect("a note")
+                .starts_with("the config names 2 next-token layers"),
+        );
+        assert_eq!(
+            next_token_layers_left_out(&json!({"num_nextn_predict_layers": 0}), false),
+            None
+        );
+        assert_eq!(
+            next_token_layers_left_out(&json!({"model_type": "qwen3_5"}), false),
+            None
+        );
+    }
+
     use std::fs::File;
     use std::io::BufWriter;
 

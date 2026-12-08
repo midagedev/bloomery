@@ -1,0 +1,11 @@
+version 1
+family qwen35d9q8
+ids 760,6511,314,9338,369,11751,11,321,279,6511,314,6124,369,25358,13,561,6511,314,11523
+steps 19
+n 248320
+fnv1a cfd254713438a84c
+positions 5,6,15,18
+argmax 220,220,220,220
+folder mlx-community/Qwen3.5-9B-MLX-8bit at 84f7c2deea248d8df56240f88102def51c7ed5d6 cut to layers 0 to 3 (tools/mlx-fixture-cuts/qwen35d9q8-mlx.json), the 8-bit affine folder with a head of its own
+made tools/mlx-logits.py dump qwen35d9q8-mlx qwen35d9q8 --ids 760,6511,314,9338,369,11751,11,321,279,6511,314,6124,369,25358,13,561,6511,314,11523 --positions 5,6,15,18 through mlx-lm 0.32.0 on mlx 0.32.3, f32 over the exact dequant of the cut
+ids-from the folder's tokenizer over 'The capital of France is Paris, and the capital of Japan is Tokyo. The capital of Korea' (19 ids); the four positions are steps whose top-2 gap is 0.5 or more in all three Qwen3.5 cuts, picked from an all-position dump of the same ids

@@ -65,6 +65,11 @@ Mac's memory ([Serve](#serve)). A row whose state is "runs, unverified" starts o
 | Qwen3-30B-A3B-Instruct-2507 (`qwen3-30b-a3b-instruct-2507`) | `Q4_K_M` | [`unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF`](https://huggingface.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF) | runs, unverified, text only |
 | Qwen3-Coder-30B-A3B-Instruct (`qwen3-coder-30b-a3b-instruct`) | `mlx-4bit` | [`mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit`](https://huggingface.co/mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit) | verified on a build after 0.3.10, text only, on Qwen3-30B-A3B's 4-layer fixture split: it has those shapes (`qwen3moe`), and the gate does not open its folder. Its XML tool calls parse into OpenAI `tool_calls` |
 | Qwen3.8-27B (`qwen3.8-27b`) | `mlx-4bit` | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit) | verified on a build after 0.3.10, text only, on a 4-layer cut of the folder in its stored bits (three delta layers, one attention layer, a dense FFN in each): its logits at positions 0 to 3 match mlx-lm's in f32 within 0.01 |
+| Qwen3.5-4B (`qwen3.5-4b`) | `mlx-4bit` | [`mlx-community/Qwen3.5-4B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit) | verified on a build after 0.4.6, text only (the vision tower is skipped), on a 4-layer cut of the folder in its stored bits (three delta layers, one attention layer, a dense FFN in each; gate row `qwen35d4`): its logits at the pin's four steps match mlx-lm's in f32 within 0.015 (worst measured 2.1e-3, every pick the pin's argmax), and the gate's pass, verify, lookup-draft, prompt-cache, cache-file and slot-file clauses hold the cut to its own plain session, except two restore clauses (`v_restore_serve`, `v_restore_to_plain`) this row skips by name: on this cut the lookup's last pass keeps the id past the 64th, so a save holds 160 positions where the walk expects 159 (the `kestrel` row, the same shape, runs both green). It thinks by default: `"reasoning_effort": "none"` turns that off. The folder holds no MTP tensor, so there is no MTP draft |
+| Kestrel-4B-Coder (`kestrel-4b-coder`) | `mlx-4bit` | [`mlx-community/Kestrel-4B-Coder-4bit`](https://huggingface.co/mlx-community/Kestrel-4B-Coder-4bit) | verified on a build after 0.4.6, text only, Apache-2.0, a coding model (`--model kestrel` too): a 2026-11 fine-tune of Qwen3.5-4B with that model's tensor table to the byte, on a 4-layer cut of the folder (gate row `kestrel`, the `qwen35d4` row's shape over its own weights): its logits at the pin's four steps match mlx-lm's in f32 within 0.015 (worst measured 1.2e-3). Its config carries six keys the open ignores by name (`model_name`, `num_nextn_predict_layers`, `pad_token_id`, `unsloth_fixed_mtp`, `unsloth_version`, the text config's `torch_dtype`); `num_nextn_predict_layers` is 1 and the folder holds no tensor of that layer, so the start line says the trunk is read, the trunk does not depend on it, and no MTP draft exists. An unknown seventh key still refuses the folder. It thinks by default as Qwen3.5-4B does |
+| Qwen2.5-Coder-7B-Instruct (`qwen2.5-coder-7b-instruct`) | `mlx-4bit` | [`mlx-community/Qwen2.5-Coder-7B-Instruct-4bit`](https://huggingface.co/mlx-community/Qwen2.5-Coder-7B-Instruct-4bit) | verified on a build after 0.4.6, text only, a coding model (`--model qwen2.5-coder` too), on a 4-layer cut of the folder in its stored bits (28 heads over 4 key heads of 128 with a bias on q, k and v, a dense FFN of 18944; gate row `qwen2`): its logits at the pin's steps match mlx-lm's in f32 within 0.02 (worst measured 1.7e-2), and the pass, prompt-cache, cache-file and slot-file clauses hold the cut to its own plain session. The verify pass does not serve it (its biased 4-bit P1 has no M-row mat-vec), so it takes no lookup or MTP draft and the gate skips the verify and lookup clauses by name. It does not think |
+| Qwen3.5-9B (`qwen3.5-9b`) | `mlx-8bit` | [`mlx-community/Qwen3.5-9B-MLX-8bit`](https://huggingface.co/mlx-community/Qwen3.5-9B-MLX-8bit) | verified on a build after 0.4.6, text only, on a 4-layer cut of the folder in its stored 8-bit bits (gate row `qwen35d9q8`: the 8-bit affine weights reach their own mat-vec, so the 4-bit row does not hold this folder): its logits at the pin's four steps match mlx-lm's in f32 within 0.024 (worst measured 5.1e-4), and the gate's pass, verify, lookup-draft, restore, cache-file and slot-file clauses hold the cut to its own plain session, except the two prompt-cache clauses (`k_cache`, `k_cache_lookup`) this row skips by name: on this cut the plain session's third pick is the end-of-text id, where a server request ends (3 of the 16 ids the clause compares). The 4-bit row holds those clauses for the shape, but its weights reach other kernels, so this folder's prompt cache has no gate of its own. It thinks by default. The repo [`mlx-community/Qwen3.5-9B-8bit`](https://huggingface.co/mlx-community/Qwen3.5-9B-8bit) holds the same weights (checked 2026-12-08 against the hub's file listings: the two shards' LFS hashes, the config, the index and the tokenizer are identical; only the README differs, so the row's bytes are this repo's by 1,422) |
+| Qwen3.5-9B (`qwen3.5-9b`) | `mlx-4bit` | [`mlx-community/Qwen3.5-9B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-9B-MLX-4bit) | verified on a build after 0.4.6, text only, on a 4-layer cut of the folder in its stored bits (gate row `qwen35d9`): its logits at the pin's four steps match mlx-lm's in f32 within 0.024 (worst measured 4.0e-4), and the gate's pass, verify, lookup-draft, prompt-cache, cache-file and slot-file clauses hold the cut to its own plain session, except three restore clauses (`v_restore_serve`, `v_restore_to_plain`, `v_restore_from_plain`) this row skips by name: on this cut a continuation restored after one kept id and a prompt call of nine picks the end-of-text id first where the cold run picks 12 (not isolated: a tie of the two top logits on this cut is the open question; the 8-bit row, the same shape, runs the three green). It thinks by default |
 | LFM3-1.7B (`lfm3-1.7b`) | `mlx-4bit` | [`LiquidAI/LFM3-1.7B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-4bit) | verified on a build after 0.3.10, text only, on the whole folder: its logits at positions 0 to 3 match mlx-vlm's `lfm3` in f32 within 0.06, and at seven steps from 255 to 599 of a 600-id walk (past its 256-key sliding window) within 0.02, with the same argmax |
 | Inkling 2 Mini (`inkling-2-mini`) | `mlx-4bit` | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit) | verified on a build after 0.3.15, text only (the vision tower is skipped), on a 13-layer cut of the folder in its stored bits (the affine 4-bit dense weights, the NVFP4 experts with their global scale and the MXFP8 coda): its logits at the six steps of the gate's pin match mlx-lm's `inkling2` modules in f32 within 0.014. It takes no draft: `--draft` is refused. Until the cache holds it, a pick judges it on its bytes alone (`fit: estimate`) |
 | Ornith-1.5-35B (`ornith-1.5-35b-a3b`) | `Q4_K_M` | [`ornith-ai/Ornith-1.5-35B-A3B-GGUF`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) | runs, unverified, text only: it has Qwen3.6's shapes, and its next-token layer is not read |
@@ -78,7 +83,8 @@ same code path. A GGUF file runs, unverified. A shared expert may have another t
 and the shared-expert gate may be F32 or MLX 8-bit, which the open dequantizes. Any other type is refused when the file
 opens, and the error names the tensor.
 A file whose shapes the kernels take but no build has registered compiles its kernels when it opens, and the server
-says that no gate checked that shape.
+says so: either that no gate checked that shape, or, where the e2e gate holds the shape on a four-layer cut of a real
+folder or on the whole of a small one (the dense Qwen3.5 shapes, Qwen3.8-27B's, Qwen3's, Qwen2.5-Coder-7B's, Llama's and LFM3-1.7B's: `instance::GATED`), the rows of the gate that did, with the width of weights each ran.
 The evidence for each row is in [`contrib/mac.md`](contrib/mac.md), section 1.1.
 
 ## Get a model
@@ -92,6 +98,22 @@ The evidence for each row is in [`contrib/mac.md`](contrib/mac.md), section 1.1.
     17.2 GB of weights.
   - [`mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit`](https://huggingface.co/mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit):
     17.2 GB of weights, text only. The folder's chat template is the server's; a plain chat works.
+
+  The mid-size ladder, for a Mac with 16 to 24 GB or a bigger one with other things open (`--model <name>` fetches
+  the folder; the sizes are the repos' files):
+  - `qwen3.5-4b`: [`mlx-community/Qwen3.5-4B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit),
+    3.06 GB, text only (the vision tower is skipped).
+  - `kestrel-4b-coder`: [`mlx-community/Kestrel-4B-Coder-4bit`](https://huggingface.co/mlx-community/Kestrel-4B-Coder-4bit),
+    3.06 GB, Apache-2.0, a coding fine-tune of Qwen3.5-4B. Its config names one next-token layer and the folder holds
+    none of its tensors: the open ignores those keys by name and the trunk's output does not depend on them, so it
+    takes no MTP draft.
+  - `qwen2.5-coder-7b-instruct`:
+    [`mlx-community/Qwen2.5-Coder-7B-Instruct-4bit`](https://huggingface.co/mlx-community/Qwen2.5-Coder-7B-Instruct-4bit),
+    4.30 GB.
+  - `qwen3.5-9b`: [`mlx-community/Qwen3.5-9B-MLX-8bit`](https://huggingface.co/mlx-community/Qwen3.5-9B-MLX-8bit)
+    (10.45 GB, the first pick where the room holds it) and
+    [`mlx-community/Qwen3.5-9B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-9B-MLX-4bit) (5.98 GB),
+    text only.
 
   The open picks the map by the folder's `model_type`, keeps MLX's 4-bit and 8-bit weights as they are stored, and
   checks the tokenizer against the folder's. It writes nothing to disk.
@@ -160,6 +182,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 ```
 
 The model thinks first: its reasoning comes back in `reasoning_content`, so leave `max_tokens` room for the answer.
+The Qwen3.5 rows (`qwen3.5-4b`, `qwen3.5-9b`, `kestrel-4b-coder`) think by default too: a short `max_tokens` can return the
+reasoning in `reasoning_content` and no answer in `content`; `"reasoning_effort": "none"` in the request turns the
+thinking off.
 `/health`, `/v1/models`, `/v1/chat/completions` and `/completion` answer as llama-server's do, and `/v1/messages`
 as Anthropic's, so Claude Code runs on the model: [`claude-code.md`](claude-code.md).
 

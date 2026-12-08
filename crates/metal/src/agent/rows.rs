@@ -14,6 +14,12 @@ const MLX_GATE: &str =
 const INKLING_GATE: &str =
     "an MLX 4-bit folder whose cut the Metal gate checks against mlx-lm's own modules";
 
+const CUT_GATE_4: &str =
+    "an MLX 4-bit folder whose four-layer cut the Metal gate holds to mlx-lm's logits in f32";
+
+const CUT_GATE_8: &str =
+    "an MLX 8-bit folder whose four-layer cut the Metal gate holds to mlx-lm's logits in f32";
+
 const RUNS: Status = Status::Unverified {
     why: "the file runs; no gate checks its shape",
 };
@@ -104,6 +110,69 @@ pub(super) static MODELS: &[Model] = &[
             bytes: 991_133_347,
             status: Status::Verified { evidence: MLX_GATE },
         }],
+    },
+    Model {
+        name: "qwen3.5-4b",
+        aliases: &[],
+        rows: &[Row {
+            variant: "mlx-4bit",
+            kind: Kind::Folder,
+            repo: "mlx-community/Qwen3.5-4B-MLX-4bit",
+            bytes: 3_061_132_920,
+            status: Status::Verified {
+                evidence: CUT_GATE_4,
+            },
+        }],
+    },
+    Model {
+        name: "kestrel-4b-coder",
+        aliases: &["kestrel"],
+        rows: &[Row {
+            variant: "mlx-4bit",
+            kind: Kind::Folder,
+            repo: "mlx-community/Kestrel-4B-Coder-4bit",
+            bytes: 3_063_021_571,
+            status: Status::Verified {
+                evidence: CUT_GATE_4,
+            },
+        }],
+    },
+    Model {
+        name: "qwen2.5-coder-7b-instruct",
+        aliases: &["qwen2.5-coder"],
+        rows: &[Row {
+            variant: "mlx-4bit",
+            kind: Kind::Folder,
+            repo: "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit",
+            bytes: 4_295_890_004,
+            status: Status::Verified {
+                evidence: CUT_GATE_4,
+            },
+        }],
+    },
+    Model {
+        name: "qwen3.5-9b",
+        aliases: &[],
+        rows: &[
+            Row {
+                variant: "mlx-8bit",
+                kind: Kind::Folder,
+                repo: "mlx-community/Qwen3.5-9B-MLX-8bit",
+                bytes: 10_453_446_077,
+                status: Status::Verified {
+                    evidence: CUT_GATE_8,
+                },
+            },
+            Row {
+                variant: "mlx-4bit",
+                kind: Kind::Folder,
+                repo: "mlx-community/Qwen3.5-9B-MLX-4bit",
+                bytes: 5_977_074_591,
+                status: Status::Verified {
+                    evidence: CUT_GATE_4,
+                },
+            },
+        ],
     },
     Model {
         name: "inkling-2-mini",
@@ -256,7 +325,10 @@ mod tests {
     /// A model's rows are in rank order: every verified row before any unverified one, so the
     /// first verified row that holds is the best; a variant is named once; a model's name and
     /// aliases are unique across the table; a GGUF variant is a quant tag and a folder is
-    /// `mlx-4bit`.
+    /// `mlx-4bit`, or (2026-12-08) `mlx-8bit` where the row is verified by a gate that ran that
+    /// folder's weight type: the evidence names the same width as the variant (the 8-bit affine
+    /// weights reach their own mat-vec, so a 4-bit gate holds no 8-bit folder). Mutant: an
+    /// `mlx-8bit` row with the 4-bit evidence, or unverified.
     #[test]
     fn the_rows_are_ranked_and_named_once() {
         let mut names = Vec::new();
@@ -275,7 +347,18 @@ mod tests {
             assert_eq!(variants.len(), model.rows.len(), "{}", model.name);
             for row in model.rows {
                 match row.kind {
-                    Kind::Folder => assert_eq!(row.variant, "mlx-4bit", "{}", model.name),
+                    Kind::Folder => match (row.variant, &row.status) {
+                        ("mlx-4bit", _) => {}
+                        ("mlx-8bit", Status::Verified { evidence }) => assert!(
+                            evidence.contains("8-bit"),
+                            "{}: an mlx-8bit row's gate ran another width: {evidence}",
+                            model.name
+                        ),
+                        (other, _) => panic!(
+                            "{}: the folder variant {other} has no gate that ran its weights",
+                            model.name
+                        ),
+                    },
                     Kind::Gguf => assert!(row.variant.contains("Q4_K"), "{}", model.name),
                 }
             }

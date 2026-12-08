@@ -1276,10 +1276,13 @@ mod tests {
     /// The user's Mac, 2026-12-08 (M4 Pro, 48 GB, a VM and other apps open): the device's working
     /// set 40,200,896,512 and 14,384,840,704 free. Every verified model of the table is asked in
     /// both rooms, a plan taking the row's file bytes alone (a floor: the live plan adds the
-    /// context and the scratch). Only the 1 GB model holds now; every other verified model fits the
-    /// Mac and is short by its bytes less the room now, and the three models whose every row is
-    /// unverified have neither pick. Mutant: the machine's room read as the room now (the machine's
-    /// pick is then null for five models, as the user's welcome screen showed).
+    /// context and the scratch). The ladder holds now: LFM3-1.7B, Qwen3.5-4B, Kestrel-4B-Coder,
+    /// Qwen2.5-Coder-7B and Qwen3.5-9B, whose first row is the 8-bit folder (10.45 GB, which
+    /// the room holds). Every other verified model fits the Mac and is short by its bytes less the
+    /// room now, and the three models whose every row is unverified have neither pick. Mutant: the
+    /// machine's room read as the room now (the machine's pick is then null for five models, as the
+    /// user's welcome screen showed), or the 9B's 4-bit row ranked before its 8-bit one (its pick is
+    /// then the 4-bit row).
     #[test]
     fn the_users_mac_splits_what_fits_the_machine_from_what_fits_now() {
         const TOTAL: u64 = 40_200_896_512;
@@ -1312,34 +1315,62 @@ mod tests {
             ));
         }
         println!("{}", table.join("\n"));
+        let line = |name: &str| -> &String {
+            table
+                .iter()
+                .find(|l| l.starts_with(&format!("{name:<30} ")))
+                .unwrap_or_else(|| panic!("{name}: no line in {table:?}"))
+        };
         let short = |name: &str, bytes: u64| {
             format!(
                 "{name:<30} pick -         machine_pick mlx-4bit  short {:>13}",
                 bytes - FREE
             )
         };
-        let want = [
-            short("qwen3.6-35b-a3b", 20_429_169_263),
-            short("qwen3-30b-a3b-instruct-2507", 17_197_087_380),
-            short("qwen3-coder-30b-a3b-instruct", 17_197_118_924),
-            short("qwen3.8-27b", 16_074_310_928),
-            "lfm3-1.7b                      pick mlx-4bit  machine_pick mlx-4bit  short             0"
-                .to_owned(),
-            short("inkling-2-mini", 17_334_682_159),
-        ];
-        for (line, want) in table.iter().zip(&want) {
-            assert!(line.starts_with(want.as_str()), "{line}\n  want {want}");
-        }
-        assert!(
-            table[0].ends_with("mlx-4bit:plan:no-fit-now Q4_K_M:unverified UD-Q4_K_XL:unverified")
-        );
-        for line in &table[6..] {
+        let holds = |name: &str, variant: &str| {
+            format!("{name:<30} pick {variant:<9} machine_pick {variant:<9} short             0")
+        };
+        for (name, bytes) in [
+            ("qwen3.6-35b-a3b", 20_429_169_263),
+            ("qwen3-30b-a3b-instruct-2507", 17_197_087_380),
+            ("qwen3-coder-30b-a3b-instruct", 17_197_118_924),
+            ("qwen3.8-27b", 16_074_310_928),
+            ("inkling-2-mini", 17_334_682_159),
+        ] {
+            let want = short(name, bytes);
             assert!(
-                line.contains("pick -         machine_pick -") && !line.contains("plan:"),
-                "{line}"
+                line(name).starts_with(&want),
+                "{}\n  want {want}",
+                line(name)
             );
         }
-        assert_eq!(table.len(), 9);
+        for (name, variant) in [
+            ("lfm3-1.7b", "mlx-4bit"),
+            ("qwen3.5-4b", "mlx-4bit"),
+            ("kestrel-4b-coder", "mlx-4bit"),
+            ("qwen2.5-coder-7b-instruct", "mlx-4bit"),
+            ("qwen3.5-9b", "mlx-8bit"),
+        ] {
+            let want = holds(name, variant);
+            assert!(
+                line(name).starts_with(&want),
+                "{}\n  want {want}",
+                line(name)
+            );
+        }
+        assert!(
+            line("qwen3.6-35b-a3b")
+                .ends_with("mlx-4bit:plan:no-fit-now Q4_K_M:unverified UD-Q4_K_XL:unverified")
+        );
+        for name in ["ornith-1.5-35b-a3b", "minicpm-v-4.7-35b-a3b", "sage-a1.5"] {
+            assert!(
+                line(name).contains("pick -         machine_pick -")
+                    && !line(name).contains("plan:"),
+                "{}",
+                line(name)
+            );
+        }
+        assert_eq!(table.len(), 13);
         // The machine's pick is also the pick, with nothing short, where the room now holds it.
         let mut script = Script::on(TOTAL, TOTAL);
         let rooms = script.rooms();

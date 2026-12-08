@@ -3347,6 +3347,80 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// The qwen35d4 spec: the Metal-only MLX fixture cut of the dense Qwen3.5-4B folder, whose
+    /// head is its embedding.
+    fn qwen35d4_spec() -> Spec {
+        Spec::parse(include_str!(
+            "../../../tools/mlx-fixture-cuts/qwen35d4-mlx.json"
+        ))
+        .unwrap()
+    }
+
+    /// The kestrel spec: the Metal-only MLX fixture cut of Kestrel-4B-Coder-4bit, which has the
+    /// dense Qwen3.5-4B's tensors.
+    fn kestrel_spec() -> Spec {
+        Spec::parse(include_str!(
+            "../../../tools/mlx-fixture-cuts/kestrel-mlx.json"
+        ))
+        .unwrap()
+    }
+
+    /// The qwen35d9 spec: the Metal-only MLX fixture cut of the dense Qwen3.5-9B 4-bit folder.
+    fn qwen35d9_spec() -> Spec {
+        Spec::parse(include_str!(
+            "../../../tools/mlx-fixture-cuts/qwen35d9-mlx.json"
+        ))
+        .unwrap()
+    }
+
+    /// The qwen35d9q8 spec: the Metal-only MLX fixture cut of the dense Qwen3.5-9B 8-bit folder.
+    fn qwen35d9q8_spec() -> Spec {
+        Spec::parse(include_str!(
+            "../../../tools/mlx-fixture-cuts/qwen35d9q8-mlx.json"
+        ))
+        .unwrap()
+    }
+
+    /// The tensors of an MLX folder from its committed shard headers `fixtures` (one per shard,
+    /// in shard order), each tensor's first byte where its shard file holds it; a folder of one
+    /// shard is `model.safetensors`, one of several `model-0000N-of-0000M.safetensors`.
+    fn shard_headers_source(fixtures: &[&str]) -> Vec<Src> {
+        let mut out = Vec::new();
+        for (i, fixture) in fixtures.iter().enumerate() {
+            let raw = gunzipped(fixture);
+            let header: Value = serde_json::from_slice(&raw).unwrap();
+            let base = 8 + to_u64(raw.len());
+            let shard = if fixtures.len() == 1 {
+                "model.safetensors".to_string()
+            } else {
+                format!("model-{:05}-of-{:05}.safetensors", i + 1, fixtures.len())
+            };
+            for (name, e) in header.as_object().unwrap() {
+                if name == "__metadata__" {
+                    continue;
+                }
+                let (from, to) = (
+                    e["data_offsets"][0].as_u64().unwrap(),
+                    e["data_offsets"][1].as_u64().unwrap(),
+                );
+                out.push(Src {
+                    name: name.clone(),
+                    dtype: Dtype::of(e["dtype"].as_str().unwrap()).unwrap(),
+                    shape: e["shape"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|d| usize::try_from(d.as_u64().unwrap()).unwrap())
+                        .collect(),
+                    shard: shard.clone(),
+                    start: base + from,
+                    len: to - from,
+                });
+            }
+        }
+        out
+    }
+
     /// The tensors of an MLX folder from its one committed shard header
     /// (`model.safetensors`), each tensor's first byte where the file holds it.
     fn one_file_source(fixture: &str) -> Vec<Src> {
@@ -3576,6 +3650,274 @@ pub(crate) mod tests {
                 kind == "full_attention",
                 "layer {i}: layer_types and the interval disagree"
             );
+        }
+    }
+
+    /// The qwen35d4, kestrel, qwen35d9 and qwen35d9q8 specs over the real folders' shard headers plan the
+    /// four-layer fixtures: layers 0 to 3, which are three delta layers (30 tensors each) and the
+    /// first full-attention layer (25: the interval is 4), with the embedding, the final norm and,
+    /// for the 9B, the head; every tensor whole in its stored bits, each quantized matrix's codes,
+    /// scales and biases together; one shard, no layer split; the vision tower and layers 4 to 31
+    /// dropped by name. The numbers are the headers' own: the 4B (1,221 tensors, 3,034,147,328
+    /// bytes) keeps 119 tensors and 608,777,536 bytes, the 9B 4-bit (1,260 tensors, 5,950,062,560)
+    /// 122 and 1,630,988,608, the 9B 8-bit (1,260 tensors, 10,426,433,504) 122 and 3,080,513,856.
+    /// Kestrel-4B-Coder's folder (a fine-tune of the 4B) has the 4B's tensor table to the byte: 1,221
+    /// tensors, 3,034,147,328 bytes, the same names, shapes and types. The 4B's head is its embedding:
+    /// the folder has no `lm_head` and the cut keeps none.
+    #[test]
+    fn the_qwen35_dense_specs_plan_the_four_layer_fixtures_from_the_real_headers() {
+        struct Case {
+            spec: Spec,
+            headers: &'static [&'static str],
+            bits: usize,
+            tied: bool,
+            vision: usize,
+            kept_bytes: u64,
+            unlayered_bytes: u64,
+            layer_bytes: [u64; 4],
+            source_bytes: u64,
+            matrices: usize,
+        }
+        let cases = [
+            Case {
+                spec: qwen35d4_spec(),
+                headers: &["checkpoint-headers/qwen3.5-4b-mlx-4bit-model.header.json.gz"],
+                bits: 4,
+                tied: true,
+                vision: 297,
+                kept_bytes: 608_777_536,
+                unlayered_bytes: 357_585_920,
+                layer_bytes: [63_574_464, 63_574_464, 63_574_464, 60_468_224],
+                source_bytes: 3_034_147_328,
+                matrices: 32,
+            },
+            Case {
+                spec: kestrel_spec(),
+                headers: &["checkpoint-headers/kestrel-4b-coder-mlx-4bit-model.header.json.gz"],
+                bits: 4,
+                tied: true,
+                vision: 297,
+                kept_bytes: 608_777_536,
+                unlayered_bytes: 357_585_920,
+                layer_bytes: [63_574_464, 63_574_464, 63_574_464, 60_468_224],
+                source_bytes: 3_034_147_328,
+                matrices: 32,
+            },
+            Case {
+                spec: qwen35d9_spec(),
+                headers: &[
+                    "checkpoint-headers/qwen3.5-9b-mlx-4bit-model-00001-of-00002.header.json.gz",
+                    "checkpoint-headers/qwen3.5-9b-mlx-4bit-model-00002-of-00002.header.json.gz",
+                ],
+                bits: 4,
+                tied: false,
+                vision: 333,
+                kept_bytes: 1_630_988_608,
+                unlayered_bytes: 1_144_266_752,
+                layer_bytes: [122_913_216, 122_913_216, 122_913_216, 117_982_208],
+                source_bytes: 5_950_062_560,
+                matrices: 33,
+            },
+            Case {
+                spec: qwen35d9q8_spec(),
+                headers: &[
+                    "checkpoint-headers/qwen3.5-9b-mlx-8bit-model-00001-of-00002.header.json.gz",
+                    "checkpoint-headers/qwen3.5-9b-mlx-8bit-model-00002-of-00002.header.json.gz",
+                ],
+                bits: 8,
+                tied: false,
+                vision: 333,
+                kept_bytes: 3_080_513_856,
+                unlayered_bytes: 2_161_385_472,
+                layer_bytes: [232_096_192, 232_096_192, 232_096_192, 222_839_808],
+                source_bytes: 10_426_433_504,
+                matrices: 33,
+            },
+        ];
+        for case in cases {
+            let name = case.spec.name.clone();
+            let src = shard_headers_source(case.headers);
+            Source {
+                dir: PathBuf::new(),
+                tensors: src.clone(),
+            }
+            .check_identity(&case.spec)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let p = plan(&case.spec, &src, DEFAULT_SHARD_BYTES).unwrap();
+            let kept = if case.tied { 119 } else { 122 };
+            assert_eq!(p.tensors.len(), kept, "{name}");
+            assert_eq!(
+                p.tensors.iter().map(|t| t.view.len()).sum::<u64>(),
+                case.kept_bytes,
+                "{name}"
+            );
+            assert_eq!(p.shards, 1, "{name}");
+            // The vision tower, and layers 4 to 31: 21 delta layers of 30 and 7 attention layers of 25.
+            assert_eq!(p.dropped_tensors, case.vision + 21 * 30 + 7 * 25, "{name}");
+            assert_eq!(
+                p.dropped_bytes,
+                case.source_bytes - case.kept_bytes,
+                "{name}"
+            );
+            let in_layer = |t: &Planned, l: usize| {
+                t.name
+                    .starts_with(&format!("language_model.model.layers.{l}."))
+            };
+            let layer_bytes = |l: usize| {
+                p.tensors
+                    .iter()
+                    .filter(|t| in_layer(t, l))
+                    .map(|t| t.view.len())
+                    .sum::<u64>()
+            };
+            assert_eq!(
+                p.tensors
+                    .iter()
+                    .filter(|t| !t.name.contains(".layers."))
+                    .map(|t| t.view.len())
+                    .sum::<u64>(),
+                case.unlayered_bytes,
+                "{name}"
+            );
+            assert_eq!(
+                (0..4).map(layer_bytes).collect::<Vec<_>>(),
+                case.layer_bytes,
+                "{name}"
+            );
+            assert_eq!(
+                p.tensors.iter().any(|t| t.name.contains(".lm_head.")),
+                !case.tied,
+                "{name}: the head is its own tensor where the embedding is not tied"
+            );
+            for l in 0..4 {
+                let names: Vec<&str> = p
+                    .tensors
+                    .iter()
+                    .filter(|t| in_layer(t, l))
+                    .map(|t| t.name.as_str())
+                    .collect();
+                let has = |part: &str| names.iter().any(|n| n.contains(part));
+                // mlx-lm's rule: layer l is full attention when (l + 1) % 4 == 0.
+                assert_eq!(has(".linear_attn."), (l + 1) % 4 != 0, "{name} layer {l}");
+                assert_eq!(has(".self_attn."), (l + 1) % 4 == 0, "{name} layer {l}");
+                for part in ["mlp.gate_proj.", "mlp.up_proj.", "mlp.down_proj."] {
+                    assert!(has(part), "{name} layer {l}: no {part}");
+                }
+                assert_eq!(
+                    names.len(),
+                    if (l + 1) % 4 == 0 { 25 } else { 30 },
+                    "{name} layer {l}"
+                );
+            }
+            assert!(
+                !p.tensors
+                    .iter()
+                    .any(|t| t.name.starts_with("vision_tower.")),
+                "{name}"
+            );
+            assert!(
+                !p.tensors.iter().any(|t| {
+                    layered(&case.spec.layer_prefix, &t.name).is_some_and(|(id, _)| id >= 4)
+                }),
+                "{name}"
+            );
+            let by_name: HashMap<&str, &Planned> =
+                p.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
+            let source_of: HashMap<&str, &Src> = src.iter().map(|t| (t.name.as_str(), t)).collect();
+            for t in &p.tensors {
+                let s = source_of[t.src_name.as_str()];
+                assert_eq!(t.view, View::whole(s.start, s.len), "{name} {}", t.name);
+                assert_eq!(
+                    (&t.shape, t.dtype),
+                    (&s.shape, s.dtype),
+                    "{name} {}",
+                    t.name
+                );
+            }
+            let mut matrices = 0;
+            for t in p.tensors.iter().filter(|t| t.dtype == Dtype::U32) {
+                let stem = t.name.strip_suffix(".weight").expect("a code plane");
+                // A u32 holds 32 / bits codes; a scale and a bias cover 64 of them.
+                let groups = [t.shape[0], t.shape[1] * (32 / case.bits) / 64];
+                for plane in ["scales", "biases"] {
+                    let c = by_name
+                        .get(format!("{stem}.{plane}").as_str())
+                        .unwrap_or_else(|| panic!("{name} {stem}: no {plane} beside its codes"));
+                    assert_eq!(
+                        (c.dtype, c.shape.as_slice()),
+                        (Dtype::Bf16, groups.as_slice()),
+                        "{name} {stem}.{plane}"
+                    );
+                }
+                matrices += 1;
+            }
+            assert_eq!(matrices, case.matrices, "{name}");
+        }
+    }
+
+    /// The qwen35d4, kestrel, qwen35d9 and qwen35d9q8 specs over their real `config.json` edit the two
+    /// fields that name the layers and nothing else: `text_config.num_hidden_layers` 4 and
+    /// `text_config.layer_types` its first four entries, three `linear_attention` then
+    /// `full_attention`, which the kept `full_attention_interval` of 4 makes. The `quantization`
+    /// block holds one entry for every module (no key names a layer), and the 4B's config keeps
+    /// `tie_word_embeddings` true, so its cut stays tied.
+    #[test]
+    fn the_qwen35_dense_specs_edit_the_real_configs_to_four_layers() {
+        for (spec, fixture, bits, tied) in [
+            (
+                qwen35d4_spec(),
+                "quant-configs/mlx-community__Qwen3.5-4B-MLX-4bit__config.json.gz",
+                4,
+                true,
+            ),
+            (
+                kestrel_spec(),
+                "quant-configs/mlx-community__Kestrel-4B-Coder-4bit__config.json.gz",
+                4,
+                true,
+            ),
+            (
+                qwen35d9_spec(),
+                "quant-configs/mlx-community__Qwen3.5-9B-MLX-4bit__config.json.gz",
+                4,
+                false,
+            ),
+            (
+                qwen35d9q8_spec(),
+                "quant-configs/mlx-community__Qwen3.5-9B-MLX-8bit__config.json.gz",
+                8,
+                false,
+            ),
+        ] {
+            let real = String::from_utf8(gunzipped(fixture)).unwrap();
+            let before: Value = serde_json::from_str(&real).unwrap();
+            for key in ["quantization", "quantization_config"] {
+                assert_eq!(
+                    before[key],
+                    json!({"group_size": 64, "bits": bits, "mode": "affine"}),
+                    "{fixture}: {key}"
+                );
+            }
+            let edited: Value = serde_json::from_str(&edit_config(&spec, &real).unwrap()).unwrap();
+            let mut want = before;
+            want["text_config"]["num_hidden_layers"] = json!(4);
+            want["text_config"]["layer_types"] = json!([
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention"
+            ]);
+            assert_eq!(edited, want, "{fixture}");
+            let text = &edited["text_config"];
+            assert_eq!(edited["tie_word_embeddings"], json!(tied), "{fixture}");
+            let interval = text["full_attention_interval"].as_u64().unwrap();
+            for (i, kind) in text["layer_types"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(
+                    (to_u64(i) + 1).is_multiple_of(interval),
+                    kind == "full_attention",
+                    "{fixture} layer {i}: layer_types and the interval disagree"
+                );
+            }
         }
     }
 

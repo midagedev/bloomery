@@ -343,12 +343,18 @@ pub(super) fn config_rows() -> Vec<Row> {
         ["", "mtp_policy", "attention_only", 7, "mtp_policy"],
         ["", "mtplx_mtp_quantization", {}, 7, "mtplx_mtp_quantization"],
         ["", "mtp_num_hidden_layers", 1, "1", "mtp_num_hidden_layers"],
+        ["", "model_name", "unsloth/Qwen3.5-4B", 7, "model_name"],
+        ["", "num_nextn_predict_layers", 1, "1", "num_nextn_predict_layers"],
+        ["", "pad_token_id", 248055, "x", "pad_token_id"],
+        ["", "unsloth_fixed_mtp", true, "x", "unsloth_fixed_mtp"],
+        ["", "unsloth_version", "2026.8.19", 7, "unsloth_version"],
         ["", "optiq_vision", {}, 7, "optiq_vision"],
         ["", "mlx_lm_extra_tensors", {}, 7, "mlx_lm_extra_tensors"],
         ["/text_config", "model_type", "qwen3_5_text", "qwen3_5_moe_text", "model_type"],
         ["/text_config", "full_attention_interval", 4, "x", "full_attention_interval"],
         ["/text_config", "attn_output_gate", true, false, "attn_output_gate"],
         ["/text_config", "output_gate_type", "swish", "sigmoid", "output_gate_type"],
+        ["/text_config", "torch_dtype", "bfloat16", 7, "torch_dtype"],
         ["/text_config", "mlp_only_layers", [], [3], "mlp_only_layers"],
         ["/text_config", "intermediate_size", "$", 0, "intermediate_size"],
         ["/text_config", "hidden_act", "silu", "gelu", "hidden_act"],
@@ -453,6 +459,59 @@ fn the_dense_config_accepts_its_values_and_refuses_others_by_name() {
         "accepted or unnamed:\n{}",
         missed.join("\n")
     );
+}
+
+/// mlx-community's Kestrel-4B-Coder-4bit, an Unsloth fine-tune of Qwen3.5-4B (2026-11), has
+/// Qwen3.5-4B's shapes and six keys the Qwen3.5-4B folder has not: the checkpoint's source name
+/// (`model_name`), the pad id and the tool's version and MTP-fix marks (`pad_token_id`,
+/// `unsloth_version`, `unsloth_fixed_mtp`), `num_nextn_predict_layers` (the next-token layer's
+/// count under its other name) and the text model's `torch_dtype` (the older spelling of `dtype`).
+/// None of them names a tensor or a width of the trunk. The config reads, every one of the six
+/// keys is read by name (a wrong type is refused naming it), and a seventh key no table names is
+/// still refused by name. The folder's index (1,221 tensors under `language_model.` and
+/// `vision_tower.`) holds no `mtp.` tensor, so the next-token layer the config counts is not in
+/// the file: nothing is left unread.
+#[test]
+fn the_kestrel_config_reads_with_its_six_keys_ignored_by_name() {
+    let base = json("quant-configs/mlx-community__Kestrel-4B-Coder-4bit__config.json.gz");
+    let run = |c: &Json| -> Result<(), String> {
+        Checkpoint::parse(c).map_err(|e| e.to_string())?;
+        Config::parse(c, None).map(drop).map_err(|e| e.to_string())
+    };
+    run(&base).unwrap_or_else(|e| panic!("the real Kestrel config: {e}"));
+    assert_eq!(base["num_nextn_predict_layers"], json!(1));
+    assert_eq!(base["unsloth_fixed_mtp"], json!(true));
+    for (at, key, wrong) in [
+        ("", "model_name", json!(7)),
+        ("", "num_nextn_predict_layers", json!("1")),
+        ("", "pad_token_id", json!("x")),
+        ("", "unsloth_fixed_mtp", json!("x")),
+        ("", "unsloth_version", json!(7)),
+        ("/text_config", "torch_dtype", json!(7)),
+    ] {
+        let mut c = base.clone();
+        c.pointer_mut(at)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(key.to_string(), wrong.clone());
+        match run(&c) {
+            Err(e) if e.contains(key) => {}
+            other => panic!("{at} {key}={wrong}: {other:?}; the key is read by name"),
+        }
+    }
+    for at in ["", "/text_config"] {
+        let mut c = base.clone();
+        c.pointer_mut(at)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("unsloth_seventh_key".into(), json!(1));
+        match run(&c) {
+            Err(e) if e.contains("unsloth_seventh_key") => {}
+            other => panic!("{at}: a seventh key is refused by name: {other:?}"),
+        }
+    }
 }
 
 /// Every key of the dense family's own tables has a row in [`config_rows`], so a key added to a
