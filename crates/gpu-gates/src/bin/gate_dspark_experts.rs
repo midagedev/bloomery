@@ -83,7 +83,7 @@ mod gate {
     use bloomery_gpu::{DeviceTensor, Gpu, GpuError, Q8Act};
     use bloomery_gpu_deepseek41::experts::swiglu_clamp;
     use bloomery_gpu_deepseek41::experts_mxfp4::{
-        DraftRouterKernels, DraftRouterOut, N_EXPERT, N_USED, RouterArgs, sqrt_softplus,
+        DraftRouterKernels, DraftRouterOut, N_EXPERT, N_USED, RouterRowsArgs, sqrt_softplus,
     };
     use bloomery_gpu_gates::act_rule::q8_1_codes;
     use bloomery_gpu_gates::rounding::{U, butterfly, gamma};
@@ -1126,16 +1126,16 @@ mod gate {
         let xd = DeviceBuffer::from_host(s, x)?;
         let mut out = DraftRouterOut::new(s, n_tok)?;
         for tok in 0..n_tok {
-            let a = RouterArgs {
+            let a = RouterRowsArgs {
                 w,
                 x: &xd,
                 bias,
                 scale: r.scale,
                 norm: r.norm,
-                tok,
+                toks: tok..tok + 1,
                 fault: cx.gpu.unlabelled_sink(),
             };
-            cx.rk.enqueue_router(s, &a, &mut out)?;
+            cx.rk.enqueue_router_rows(s, &a, &mut out)?;
         }
         s.synchronize()?;
         Ok((
@@ -1153,8 +1153,33 @@ mod gate {
         let (lk, pk, idk, wk, tickets) =
             run_router(cx, r, &r.dev, &r.bias_dev, &x, ROUTER_VECTORS)?;
         let (lk2, pk2, idk2, wk2, _) = run_router(cx, r, &r.dev, &r.bias_dev, &x, ROUTER_VECTORS)?;
-        let rerun =
-            bits_equal(&lk, &lk2) && bits_equal(&pk, &pk2) && idk == idk2 && bits_equal(&wk, &wk2);
+        let s = cx.gpu.stream();
+        let xd = DeviceBuffer::from_host(s, &x)?;
+        let mut out_rows = DraftRouterOut::new(s, ROUTER_VECTORS)?;
+        cx.rk.enqueue_router_rows(
+            s,
+            &RouterRowsArgs {
+                w: &r.dev,
+                x: &xd,
+                bias: &r.bias_dev,
+                scale: r.scale,
+                norm: r.norm,
+                toks: 0..ROUTER_VECTORS,
+                fault: cx.gpu.unlabelled_sink(),
+            },
+            &mut out_rows,
+        )?;
+        s.synchronize()?;
+        let rows_match = bits_equal(&lk, &out_rows.logits.to_host_vec(s)?)
+            && bits_equal(&pk, &out_rows.probs.to_host_vec(s)?)
+            && idk == out_rows.ids.to_host_vec(s)?
+            && bits_equal(&wk, &out_rows.weights.to_host_vec(s)?)
+            && out_rows.tickets(s)? == 0;
+        let rerun = rows_match
+            && bits_equal(&lk, &lk2)
+            && bits_equal(&pk, &pk2)
+            && idk == idk2
+            && bits_equal(&wk, &wk2);
         let (mut logits_ok, mut rule_ok, mut libm_ids, mut max_ulps) =
             (0usize, 0usize, 0usize, 0u32);
         for t in 0..ROUTER_VECTORS {

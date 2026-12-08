@@ -133,6 +133,7 @@ impl Gemm32Kernels {
                 format!("the map holds 1 to {} experts, got {}", HOST - 1, map.len()),
             ));
         }
+        route.invalidate_dense(stream)?;
         let max_tiles = gemm_max_tiles(n_slots, route.n_experts);
         let n_slots_u = launch_u32(what, "n_slots", n_slots)?;
         let n_map = launch_u32(what, "n_map", map.len())?;

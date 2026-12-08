@@ -41,7 +41,7 @@
 //! Graphs. The launches a pass of each width `1..=5` makes, counted in the
 //! gate's own capture (the layers, then the owner head's norm, projection
 //! and Markov loop) and in the graph `DraftBody` captured at load, equal the
-//! layers' launches plus the owner head's and the pinned `73 + 8w`; each
+//! layers' launches plus the owner head's and the pinned `79 + 2w`; each
 //! append graph (`1..=GROUP` rows) holds its eight launches, the layers' plus
 //! the owner's fc and norm; every node is a kernel. Then, on `DraftBody`'s
 //! own layers and rings under the reference rule: for blocks 0–2 and every
@@ -127,9 +127,12 @@ mod gate {
     /// The synthetic wide block's width.
     const WIDE: usize = 5;
     /// Kernel nodes of the captured block pass of `w` rows, `w = 1..=5`:
-    /// the widening, three layers of `23 + 2w`, the head's three and the
-    /// Markov loop's `2w` — `73 + 8w`.
-    const PASS_NODES: [usize; MAX_WIDTH] = [81, 89, 97, 105, 113];
+    /// the widening, three layers of `24 + w.div_ceil(8)` (`25`), the head's
+    /// three and the Markov loop's `2w` — `79 + 2w`.
+    // PIN(2026-12-09): moved from `[81, 89, 97, 105, 113]` (`73 + 8w`) after
+    // batching the draft router across all `w` rows in one launch per layer and
+    // dispatching `shexp_gate_up_mcol` in up to eight-row groups.
+    const PASS_NODES: [usize; MAX_WIDTH] = [81, 83, 85, 87, 89];
     /// Kernel nodes of the captured append of `n <= GROUP` rows: `fc`, its
     /// norm, and per layer `attn_kv` and the append.
     const APPEND_NODES: usize = 8;

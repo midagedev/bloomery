@@ -9,9 +9,10 @@
 //! (`route_body::publish_n`: a selection value that is not finite raises
 //! [`FaultSite::Router`]), three rounds of the butterfly argmax under
 //! `take::<true>` (an equal value goes to the larger id), the weights from
-//! the unbiased scores. One token per launch; token `tok` reads `x[tok·k ..]`
-//! and writes its logits, scores, ids and weights at `tok`'s rows of a
-//! [`DraftRouterOut`], so `m` launches fill one plan.
+//! the unbiased scores. Routes a contiguous span of `1..=n_tok` tokens in one
+//! launch (`tok0 .. tok0 + m_toks`); each token `tok` reads `x[tok·k ..]` and
+//! writes its logits, scores, ids and weights at `tok`'s rows of a
+//! [`DraftRouterOut`], drawing tickets from `done[tok]`.
 
 use bloomery_gpu::q8f32::f32_lane_partial_1col_w32;
 use bloomery_gpu::route_body::publish_n;
@@ -26,6 +27,7 @@ use cuda_device::{
 };
 use cuda_host::cuda_module;
 use model::arch::models::shape::{self, RouterBody, RouterInst, rules};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Experts the draft's router scores: the width of the selecting block's
@@ -51,6 +53,7 @@ const _: () = assert!(shape::router_row_is(
 const ROUTER_THREADS: usize = 128;
 const ROUTER_THREADS_U32: u32 = ROUTER_THREADS as u32;
 const ROWS_PER_BLOCK: usize = ROUTER_THREADS / 32;
+const BLOCKS_PER_TOK: usize = N_EXPERT / ROWS_PER_BLOCK;
 
 /// Scores each lane of the selecting warp owns: experts `lane + 32 j`.
 const PER_LANE: usize = N_EXPERT / 32;
@@ -68,14 +71,14 @@ const _: () = assert!(PER_LANE <= 32);
 mod dflash_kernels {
     use super::*;
 
-    /// The draft's router for token `tok`: `n_expert` (=
-    /// [`N_EXPERT`]) rows of `k` f32 in `w`, the token's `k` activations at
+    /// The draft's router for tokens `tok0 .. tok0 + m_toks`: `n_expert` (=
+    /// [`N_EXPERT`]) rows of `k` f32 in `w`, each token's `k` activations at
     /// `x[tok·k ..]`, the selection bias in `bias`. Writes `logits` and
     /// `probs` (the score) at `tok · N_EXPERT + e` for every expert, and
     /// `ids`/`weights` at `tok · N_USED + s` for the slots in rank order;
     /// the weights are `score / sum · scale` with `norm != 0`, the sum
     /// guarded by [`renorm_divisor`], and `score · scale` without.
-    /// `done[0]` is the block ticket count: zero before the
+    /// `done[tok]` is token `tok`'s block ticket count: zero before the
     /// launch, zero again after it. The body is `ds41_router`'s (its doc
     /// states the ticket protocol and the selection).
     #[allow(
@@ -89,14 +92,15 @@ mod dflash_kernels {
         block = (128, 1, 1),
         requires = (
             n_expert == 128,
+            m_toks >= 1,
             w.len() >= n_expert * k,
-            x.len() >= tok * k + k,
+            x.len() >= (tok0 + m_toks) * k,
             bias.len() >= n_expert,
-            logits.len() >= tok * n_expert + n_expert,
-            probs.len() >= tok * n_expert + n_expert,
-            ids.len() >= 3 * tok + 3,
-            weights.len() >= 3 * tok + 3,
-            done.len() >= 1
+            logits.len() >= (tok0 + m_toks) * n_expert,
+            probs.len() >= (tok0 + m_toks) * n_expert,
+            ids.len() >= 3 * (tok0 + m_toks),
+            weights.len() >= 3 * (tok0 + m_toks),
+            done.len() >= tok0 + m_toks
         )
     )]
     pub fn dflash_router(
@@ -105,7 +109,8 @@ mod dflash_kernels {
         bias: &[f32],
         n_expert: u32,
         k: u32,
-        tok: u32,
+        tok0: u32,
+        m_toks: u32,
         scale: f32,
         norm: u32,
         mut logits: DisjointSlice<f32>,
@@ -120,14 +125,25 @@ mod dflash_kernels {
         static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
         static mut SLOT_P: SharedArray<f32, N_USED> = SharedArray::UNINIT;
 
+        if (thread::gridDim_x() as usize) != m_toks as usize * BLOCKS_PER_TOK {
+            if thread::index_1d().get() == 0 {
+                fault.raise(FaultSite::Router);
+            }
+            return;
+        }
+        let blk = thread::blockIdx_x() as usize;
+        let t = blk / BLOCKS_PER_TOK;
+        let row_blk = blk % BLOCKS_PER_TOK;
+        let tok = tok0 as usize + t;
         let tid = thread::threadIdx_x() as usize;
         let lane = warp::lane_id() as usize;
-        let row = thread::blockIdx_x() as usize * ROWS_PER_BLOCK + tid / 32;
-        let e0 = tok as usize * N_EXPERT;
-        let s0 = tok as usize * N_USED;
+        let row = row_blk * ROWS_PER_BLOCK + tid / 32;
+        let e0 = tok * N_EXPERT;
+        let s0 = tok * N_USED;
         if row < n_expert as usize {
-            let x0 = tok as usize * k as usize;
-            // SAFETY: x.len() >= tok·k + k = x0 + k by the launch contract.
+            let x0 = tok * k as usize;
+            // SAFETY: tok < tok0 + m_toks, so x0 + k <= (tok0 + m_toks)·k <= x.len()
+            // by the launch contract.
             let xt = unsafe { x.get_unchecked(x0..x0 + k as usize) };
             // `f32_gemv`'s m = 1 row: the same sum order and the same tree.
             // SAFETY: row < n_expert, so w.len() >= n_expert * k >= (row + 1) *
@@ -136,12 +152,12 @@ mod dflash_kernels {
             let partial = unsafe { f32_lane_partial_1col_w32(w, xt, k, row, lane) };
             let logit = warp::reduce_sum_f32(partial);
             if lane == 0 {
-                // SAFETY: e0 + row < tok·n_expert + n_expert <= logits.len()
-                // by the launch contract; lane 0 of the row's warp is the only writer.
+                // SAFETY: e0 + row < (tok0 + m_toks)·n_expert <= logits.len()
+                // by the launch contract; lane 0 of (tok, row)'s warp is the only writer.
                 unsafe { *logits.get_unchecked_mut(e0 + row) = logit };
                 let score = router_score::<SqrtSoftplus>(logit);
-                // SAFETY: e0 + row < tok·n_expert + n_expert <= probs.len()
-                // by the launch contract; lane 0 of the row's warp is the only writer.
+                // SAFETY: e0 + row < (tok0 + m_toks)·n_expert <= probs.len()
+                // by the launch contract; lane 0 of (tok, row)'s warp is the only writer.
                 unsafe { *probs.get_unchecked_mut(e0 + row) = score };
             }
         }
@@ -151,12 +167,13 @@ mod dflash_kernels {
         // SAFETY: block-shared, one element; the raw form reaches the
         // `static mut` without a reference.
         let last = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LAST) };
-        let ticket = done.as_mut_ptr();
+        // SAFETY: tok < tok0 + m_toks <= done.len() by the launch contract.
+        let ticket = unsafe { done.as_mut_ptr().add(tok) };
         if tid == 0 {
-            // SAFETY: `ticket` is done[0], inside `done` by the launch
+            // SAFETY: `ticket` is done[tok], inside `done` by the launch
             // contract; every access to it is atomic.
             let count = unsafe { DeviceAtomicU32::from_ptr(ticket) };
-            let is_last = count.fetch_add(1, AtomicOrdering::AcqRel) + 1 == thread::gridDim_x();
+            let is_last = count.fetch_add(1, AtomicOrdering::AcqRel) + 1 == BLOCKS_PER_TOK as u32;
             // SAFETY: block-shared, one element, written before the barrier
             // that publishes it.
             unsafe { *last = u32::from(is_last) };
@@ -263,8 +280,8 @@ mod dflash_kernels {
                     unsafe { *weights.get_unchecked_mut(s0 + s) = wt };
                     s += 1;
                 }
-                // SAFETY: `ticket` is done[0], inside `done` by the launch
-                // contract; every block has drawn its ticket by now.
+                // SAFETY: `ticket` is done[tok], inside `done` by the launch
+                // contract; every block of token `tok` has drawn its ticket by now.
                 let count = unsafe { DeviceAtomicU32::from_ptr(ticket) };
                 count.store(0, AtomicOrdering::Relaxed);
             }
@@ -300,14 +317,14 @@ impl DraftRouterOut {
             probs: DeviceBuffer::zeroed(stream, n_tok * N_EXPERT)?,
             ids: DeviceBuffer::zeroed(stream, n_tok * N_USED)?,
             weights: DeviceBuffer::zeroed(stream, n_tok * N_USED)?,
-            done: DeviceBuffer::zeroed(stream, 1)?,
+            done: DeviceBuffer::zeroed(stream, n_tok)?,
             n_tok,
         })
     }
 
-    /// The ticket count as it stands: zero between launches.
+    /// Largest per-token ticket count as it stands: zero between launches.
     pub fn tickets(&self, stream: &CudaStream) -> Result<u32, GpuError> {
-        Ok(self.done.to_host_vec(stream)?[0])
+        Ok(self.done.to_host_vec(stream)?.into_iter().fold(0, u32::max))
     }
 
     /// Device bytes of the five buffers, as allocated.
@@ -321,12 +338,12 @@ impl DraftRouterOut {
     }
 }
 
-/// One router launch ([`DraftRouterKernels::enqueue_router`]).
-pub struct RouterArgs<'a> {
+/// One router launch ([`DraftRouterKernels::enqueue_router_rows`]).
+pub struct RouterRowsArgs<'a> {
     /// `ffn_gate_inp` as f32: [`N_EXPERT`] rows of `k`, `k` a positive
     /// multiple of 32.
     pub w: &'a DeviceTensor<f32>,
-    /// At least `(tok + 1) · k` activations; the token's are `x[tok · k ..]`.
+    /// At least `toks.end · k` activations; token `t`'s are `x[t · k ..]`.
     pub x: &'a DeviceBuffer<f32>,
     /// `exp_probs_b`: [`N_EXPERT`] selection biases.
     pub bias: &'a DeviceBuffer<f32>,
@@ -334,11 +351,12 @@ pub struct RouterArgs<'a> {
     pub scale: f32,
     /// `expert_weights_norm`.
     pub norm: bool,
-    /// The token's row in the output.
-    pub tok: usize,
+    /// Non-empty token span `tok0 .. tok0 + m_toks` in the output.
+    pub toks: Range<usize>,
     /// Where a selection the router cannot make is raised.
     pub fault: FaultSink,
 }
+
 /// The loaded draft router module. Owns no context and no stream — every
 /// enqueue takes the engine stream, so launches order with the rest of the
 /// step and are capturable.
@@ -355,15 +373,16 @@ impl DraftRouterKernels {
         Ok(DraftRouterKernels { module })
     }
 
-    /// Enqueue the router for token `a.tok`; results into `out` at that
-    /// token's rows. Asynchronous, allocation-free, capturable.
-    pub fn enqueue_router(
+    /// Enqueue the router for tokens `a.toks` in one launch; each token's
+    /// results land at its rows of `out`, bit-identical to single-token
+    /// `tok..tok + 1` launches. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_router_rows(
         &self,
         stream: &CudaStream,
-        a: &RouterArgs<'_>,
+        a: &RouterRowsArgs<'_>,
         out: &mut DraftRouterOut,
     ) -> Result<(), GpuError> {
-        let what = "DraftRouterKernels::enqueue_router";
+        let what = "DraftRouterKernels::enqueue_router_rows";
         let shape = |detail: String| GpuError::Shape { what, detail };
         let k = a.w.cols();
         if a.w.rows() != N_EXPERT || k == 0 || !k.is_multiple_of(32) {
@@ -372,17 +391,22 @@ impl DraftRouterKernels {
                 a.w.rows()
             )));
         }
-        if a.tok >= out.n_tok || a.x.len() < (a.tok + 1) * k || a.bias.len() < N_EXPERT {
+        let m_toks = a.toks.len();
+        if m_toks == 0
+            || a.toks.end > out.n_tok
+            || a.x.len() < a.toks.end * k
+            || a.bias.len() < N_EXPERT
+        {
             return Err(shape(format!(
-                "tok {} of {} tokens: x.len() {} (need {}), bias.len() {} (need {N_EXPERT})",
-                a.tok,
+                "toks {:?} of {} tokens: x.len() {} (need {}), bias.len() {} (need {N_EXPERT})",
+                a.toks,
                 out.n_tok,
                 a.x.len(),
-                (a.tok + 1) * k,
+                a.toks.end * k,
                 a.bias.len()
             )));
         }
-        let grid = launch_u32(what, "grid", N_EXPERT / ROWS_PER_BLOCK)?;
+        let grid = launch_u32(what, "grid", m_toks * BLOCKS_PER_TOK)?;
         let prep =
             self.module
                 .prepare_dflash_router(LaunchConfig1D::new(grid, ROUTER_THREADS_U32, 0))?;
@@ -394,7 +418,8 @@ impl DraftRouterKernels {
             a.bias,
             launch_u32(what, "n_expert", N_EXPERT)?,
             launch_u32(what, "k", k)?,
-            launch_u32(what, "tok", a.tok)?,
+            launch_u32(what, "tok0", a.toks.start)?,
+            launch_u32(what, "m_toks", m_toks)?,
             a.scale,
             u32::from(a.norm),
             &mut out.logits,

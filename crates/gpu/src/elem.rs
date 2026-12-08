@@ -1416,10 +1416,10 @@ mod elem_kernels {
     /// written as [`HOST`] too, so no card kernel reads a row for it. One
     /// thread per slot.
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (ids.len() >= n, sel.len() >= n)
     )]
     pub fn card_sel(
@@ -3322,7 +3322,7 @@ impl ElemKernels {
         let n_expert = launch_u32(what, "n_expert", n_expert)?;
         let prep = self
             .module
-            .prepare_card_sel(LaunchConfig1D::new(n.div_ceil(32), 32, 0))?;
+            .prepare_card_sel(LaunchConfig1D::new(n.div_ceil(256), 256, 0))?;
         self.module
             .card_sel(stream, &prep, ids, n, n_card, n_expert, fault, sel)?;
         Ok(())

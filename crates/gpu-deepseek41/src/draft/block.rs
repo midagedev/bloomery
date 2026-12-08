@@ -30,17 +30,17 @@
 //!    `q8_0_gemv_heads_mcol`), `wo_b`;
 //! 7. HC_POST and the ffn's fold (`ds41_hc_post`);
 //! 8. HC_PRE of the new streams, the ffn norm;
-//! 9. the router, one launch per row; the q8_1 of the normed rows; the
-//!    MXFP4 gate·up·SwiGLU and down with its combine over the concat plan
+//! 9. the router over all `m` rows in one launch; the q8_1 of the normed rows;
+//!    the MXFP4 gate·up·SwiGLU and down with its combine over the concat plan
 //!    (`sel` = the router's ids, `n_slots = 3m`, no dedup);
-//! 10. the shared expert, gate·up·SwiGLU one launch per row, down over all
-//!     rows; its sum with the routed output;
+//! 10. the shared expert, gate·up·SwiGLU in up to eight-row groups, down over
+//!     all rows; its sum with the routed output;
 //! 11. HC_POST and the next fold.
 //!
 //! After the last layer its fold is the pass's output: the last ffn's HC post
 //! writes it into the buffer [`BlockPass::enqueue_layers`] is given, the
-//! head's input. Launches per pass: the row's decode and `(14 + 9 + 2m)` per
-//! layer ([`BlockPass::launches`]).
+//! head's input. Launches per pass: the row's decode and
+//! `(14 + 10 + m.div_ceil(8))` per layer ([`BlockPass::launches`]).
 //!
 //! Every buffer is per layer and allocated at load, so a pass leaves each
 //! layer's intermediates in place for the gate to read, and a captured pass
@@ -61,7 +61,7 @@ use super::load::{DraftWeights, pack_words};
 use crate::attn::{self as attn_op, AttnArgs, AttnKernels};
 use crate::chain::glue::{EmbdRows, enqueue_embed_row, glue_kernels};
 use crate::experts::ExpertKernels;
-use crate::experts_mxfp4::{DraftRouterKernels, DraftRouterOut, N_EXPERT, N_USED, RouterArgs};
+use crate::experts_mxfp4::{DraftRouterKernels, DraftRouterOut, N_EXPERT, N_USED, RouterRowsArgs};
 use crate::rope::{Direction, KvAppendArgs, RopeKernels, RopeSpec, RopeTable, TailShape};
 use crate::span::span_mut;
 use bloomery_gpu::dspark::stage::{Inbox, put_f32};
@@ -568,21 +568,19 @@ fn enqueue_ffn(
 
     let gate_inp = w.f32(&names::ffn_gate_inp(l), N_EXPERT * d.n_embd)?;
     let bias = w.gain(&names::exp_probs_b(l), N_EXPERT)?;
-    for tok in 0..m {
-        cx.k.dflash.enqueue_router(
-            s,
-            &RouterArgs {
-                w: gate_inp,
-                x: &b.normed_f,
-                bias,
-                scale: d.routed_scale,
-                norm: d.weights_norm,
-                tok,
-                fault: cx.gpu.unlabelled_sink(),
-            },
-            &mut b.router,
-        )?;
-    }
+    cx.k.dflash.enqueue_router_rows(
+        s,
+        &RouterRowsArgs {
+            w: gate_inp,
+            x: &b.normed_f,
+            bias,
+            scale: d.routed_scale,
+            norm: d.weights_norm,
+            toks: 0..m,
+            fault: cx.gpu.unlabelled_sink(),
+        },
+        &mut b.router,
+    )?;
     let ex = w.experts(l).ok_or_else(|| GpuError::State {
         what: WHAT,
         missing: "a layer's routed experts",
@@ -651,14 +649,20 @@ fn enqueue_ffn(
         // `swiglu_clamp`'s no-clamp value.
         0.0
     };
-    for t in 0..m {
-        let x = Window::<f32>::of(&b.normed_f, t * d.n_embd * size_of::<f32>(), d.n_embd)?;
-        let mut h = span_mut(WHAT, &mut b.sh_h, t * d.ff_shared, d.ff_shared)?;
-        cx.k.experts.enqueue_shexp_gate_up(
+    for t0 in (0..m).step_by(8) {
+        let cols = (m - t0).min(8);
+        let x = Window::<f32>::of(
+            &b.normed_f,
+            t0 * d.n_embd * size_of::<f32>(),
+            cols * d.n_embd,
+        )?;
+        let mut h = span_mut(WHAT, &mut b.sh_h, t0 * d.ff_shared, cols * d.ff_shared)?;
+        cx.k.experts.enqueue_shexp_gate_up_mcol(
             s,
             gate,
             up,
             &x,
+            cols,
             limit_sh,
             cx.gpu.unlabelled_sink(),
             &mut h,
@@ -1033,11 +1037,11 @@ impl BlockPass {
     }
 
     /// Kernel launches one pass of `m` rows makes: the row's decode, and per
-    /// layer the attention sub-layer's 14 and the ffn's `9 + 2m`. The head's
-    /// are the owner's.
+    /// layer the attention sub-layer's 14 and the ffn's `10 + m.div_ceil(8)`.
+    /// The head's are the owner's.
     #[must_use]
     pub fn launches(&self, m: usize) -> usize {
-        1 + self.layers.len() * (14 + 9 + 2 * m)
+        1 + self.layers.len() * (14 + 10 + m.div_ceil(8))
     }
 
     /// Rows the last stage wrote.
