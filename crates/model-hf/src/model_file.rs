@@ -183,8 +183,15 @@ impl ModelFile {
     /// exist.
     #[must_use]
     pub fn discover_mmproj(&self, projector_type: &str) -> Option<PathBuf> {
+        self.discover_mmproj_any(&[projector_type])
+    }
+
+    /// Discover a sole unambiguous compatible vision projector (`clip` GGUF) matching any entry
+    /// in `projector_types` beside this model via [`refset::arch::draft::discover_mmproj_beside`].
+    #[must_use]
+    pub fn discover_mmproj_any(&self, projector_types: &[&str]) -> Option<PathBuf> {
         let hidden = refset::arch::draft::TargetFacts::from_header(self.header()).hidden?;
-        self.scan_beside(|p| p.is_file() && matches_mmproj_header(p, projector_type, hidden))
+        refset::arch::draft::discover_mmproj_beside(self.disk_path()?, hidden, projector_types)
     }
 
     /// Discover a sole unambiguous compatible MTP draft sidecar (either a GGUF MTP file via
@@ -230,28 +237,6 @@ impl ModelFile {
 /// The rule that takes every tensor whole.
 fn whole(_: &str, _: GgmlType, _: &[u64]) -> Result<Take, Infallible> {
     Ok(Take::Whole)
-}
-
-fn matches_mmproj_header(path: &Path, projector_type: &str, target_hidden: u64) -> bool {
-    let Ok(g) = gguf::Gguf::open(path) else {
-        return false;
-    };
-    if g.architecture() != Some("clip") {
-        return false;
-    }
-    if g.value("clip.vision.projector_type")
-        .and_then(|v| v.as_str())
-        != Some(projector_type)
-    {
-        return false;
-    }
-    let Some(proj_dim) = g
-        .value("clip.vision.projection_dim")
-        .and_then(|v| v.as_unsigned())
-    else {
-        return false;
-    };
-    proj_dim == target_hidden
 }
 
 fn has_sole_safetensors(dir: &Path) -> bool {
@@ -643,8 +628,8 @@ mod tests {
         );
         assert_eq!(file.discover_mmproj("qwen3vl_merger"), None);
 
-        // Arbitrarily named compatible projector is discovered by header alone despite the
-        // wrong-type sibling beside it.
+        // Arbitrarily named compatible projector (using the primary `clip.projector_type` key)
+        // is discovered by header alone despite the wrong-type sibling beside it.
         let right = dir.join("opaque_vision_blob.bin");
         write_gguf(
             &right,
@@ -654,7 +639,7 @@ mod tests {
                     gguf::Value::String("clip".into()),
                 ),
                 (
-                    "clip.vision.projector_type".into(),
+                    "clip.projector_type".into(),
                     gguf::Value::String("qwen3vl_merger".into()),
                 ),
                 ("clip.vision.projection_dim".into(), gguf::Value::U32(2048)),
@@ -662,6 +647,11 @@ mod tests {
             &["v.patch_embd.weight"],
         );
         assert_eq!(file.discover_mmproj("qwen3vl_merger"), Some(right.clone()));
+        assert_eq!(file.discover_mmproj("pixtral"), Some(wrong_type.clone()));
+        assert_eq!(
+            file.discover_mmproj_any(&["qwen3vl_merger", "pixtral"]),
+            None
+        );
 
         // Two compatible projectors are ambiguous -> None.
         let second = dir.join("another_vision_blob.bin");

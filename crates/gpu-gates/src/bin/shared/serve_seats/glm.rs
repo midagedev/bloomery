@@ -967,8 +967,14 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let token = |id| vocab.tokenizer().text(id).map(str::to_owned);
     let images = Images {
         flags: &a.vision,
-        // The `--hf` repo's projector is taken only where a span's rows can enter.
-        file: a.vision.encoder(a.prefill != PrefillMode::Steps)?,
+        // An auto-discovered projector (`--hf` or beside `-m PATH`) is taken only where a span's
+        // rows can enter.
+        file: a.vision.encoder_for(
+            a.prefill != PrefillMode::Steps,
+            &path,
+            inputs.hp.n_embd,
+            &[vision::arch::glm5v::PROJECTOR_TYPE],
+        )?,
         n_embd: inputs.hp.n_embd,
         token: &token,
     };

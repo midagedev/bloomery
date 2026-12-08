@@ -1315,6 +1315,10 @@ pub fn model_props(split: &Split, model: &ModelTensors) -> ModelProps {
                 .map(|m| m.len())
         })
         .sum();
+    let trust = match model::arch::spec(split) {
+        Ok(read) => read.trust,
+        Err(_) => model::arch::TrustTier::Verified,
+    };
     ModelProps {
         format: Some("gguf".to_owned()),
         arch: split.architecture().map(str::to_owned),
@@ -1325,6 +1329,7 @@ pub fn model_props(split: &Split, model: &ModelTensors) -> ModelProps {
         n_experts: Some(model.experts),
         n_experts_used: Some(model.experts_used),
         ctx_train: split.arch_get_u64("context_length"),
+        trust: Some(trust.as_str().to_owned()),
     }
 }
 

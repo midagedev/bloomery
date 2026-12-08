@@ -558,6 +558,7 @@ fn refuse_media_prefill(prefill: body::PrefillMode) -> Result<(), GateError> {
 #[cfg(feature = "vision")]
 fn vision_of(
     a: &Args,
+    model_path: &Path,
     prefill: body::PrefillMode,
     n_embd: usize,
     token: &dyn Fn(u32) -> Option<String>,
@@ -570,8 +571,14 @@ fn vision_of(
         imrope: None,
         ple: PleImage::Absent,
     };
-    // The `--hf` repo's projector is taken only where a span's rows can enter.
-    let file = a.vision.encoder(prefill == body::PrefillMode::Batch)?;
+    // An auto-discovered projector (`--hf` or beside `-m PATH`) is taken only where a span's rows
+    // can enter.
+    let file = a.vision.encoder_for(
+        prefill == body::PrefillMode::Batch,
+        model_path,
+        n_embd,
+        &[vision::arch::deepseek41v::PROJECTOR_TYPE],
+    )?;
     vision_seat::open_seat(
         &a.vision,
         file.as_deref(),
@@ -587,11 +594,12 @@ fn vision_of(
 #[cfg(not(feature = "vision"))]
 fn vision_of(
     a: &Args,
+    model_path: &Path,
     prefill: body::PrefillMode,
     n_embd: usize,
     token: &dyn Fn(u32) -> Option<String>,
 ) -> Result<(), GateError> {
-    let _ = (prefill, n_embd, token);
+    let _ = (model_path, prefill, n_embd, token);
     a.vision
         .check_before_model(bloomery_gpu_gates::model_file::hf_repo().is_some())
 }
@@ -761,7 +769,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // a refused cost, and the projector goes as before.
     #[cfg(feature = "vision")]
     let vision = vision_seat::kept(
-        vision_of(&a, cfg.body.prefill, n_embd, &token)?,
+        vision_of(&a, &path, cfg.body.prefill, n_embd, &token)?,
         &a.vision,
         |v| {
             let vision = v.and_then(|v| v.seat.reserve);
@@ -790,7 +798,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     #[cfg(feature = "vision")]
     let seated = vision.as_ref();
     #[cfg(not(feature = "vision"))]
-    vision_of(&a, cfg.body.prefill, n_embd, &token)?;
+    vision_of(&a, &path, cfg.body.prefill, n_embd, &token)?;
     #[cfg(not(feature = "vision"))]
     let seated: Option<&vision_seat::Opened> = None;
     let vision_reserve = seated.and_then(|v| v.seat.reserve);

@@ -447,6 +447,89 @@ fn header_scan_beside(target: &Path, want_dflash: bool) -> Option<PathBuf> {
         if found.len() == 1 {
             return Some(found.remove(0));
         }
+        if found.len() > 1 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether `path` is a `clip` vision projector GGUF whose projector type
+/// (`clip.projector_type`, falling back to `clip.vision.projector_type`, matching
+/// `vision::arch::header::projector_value`) is in `projector_types` and whose
+/// `clip.vision.projection_dim` matches `target_hidden`.
+#[must_use]
+pub fn matches_mmproj_header(path: &Path, projector_types: &[&str], target_hidden: u64) -> bool {
+    let Ok(g) = gguf::Gguf::open(path) else {
+        return false;
+    };
+    if g.architecture() != Some("clip") {
+        return false;
+    }
+    let Some(proj_type) = g
+        .value("clip.projector_type")
+        .or_else(|| g.value("clip.vision.projector_type"))
+        .and_then(|v| v.as_str())
+    else {
+        return false;
+    };
+    if !projector_types.contains(&proj_type) {
+        return false;
+    }
+    let Some(proj_dim) = g
+        .value("clip.vision.projection_dim")
+        .and_then(|v| v.as_unsigned())
+    else {
+        return false;
+    };
+    proj_dim == target_hidden
+}
+
+/// Scan `target` itself (when `target` is a checkpoint folder) and its sibling directories
+/// ([`sibling_dirs`]) for a sole unambiguous compatible `clip` vision projector GGUF matching any
+/// entry in `projector_types` and `target_hidden`. Never trusts filenames and fails closed
+/// (`None`) when zero or two+ matches exist in a directory.
+#[must_use]
+pub fn discover_mmproj_beside(
+    target: &Path,
+    target_hidden: u64,
+    projector_types: &[&str],
+) -> Option<PathBuf> {
+    if projector_types.is_empty() {
+        return None;
+    }
+    let target_canon = target.canonicalize().ok();
+    let mut dirs = Vec::new();
+    if target.is_dir() {
+        dirs.push(target.to_path_buf());
+    }
+    for d in sibling_dirs(target) {
+        let key = d.canonicalize().unwrap_or_else(|_| d.clone());
+        if !dirs
+            .iter()
+            .any(|seen| seen.canonicalize().unwrap_or_else(|_| seen.clone()) == key)
+        {
+            dirs.push(d);
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .filter(|p| target_canon.is_none() || p.canonicalize().ok() != target_canon)
+            .filter(|p| matches_mmproj_header(p, projector_types, target_hidden))
+            .collect();
+        found.sort();
+        if found.len() == 1 {
+            return Some(found.remove(0));
+        }
+        if found.len() > 1 {
+            return None;
+        }
     }
     None
 }
@@ -1382,6 +1465,109 @@ mod tests {
             "mtp.norm.weight",
         );
         assert_eq!(dspark_beside(&folder), Ok(None));
+
+        // Ambiguous primary directory must fail closed (`None`) and NOT fall through to a
+        // secondary sibling directory.
+        let ambig_dir = root.join("ambig_mtp");
+        std::fs::create_dir_all(&ambig_dir).unwrap();
+        let ambig_target = ambig_dir.join("target.gguf");
+        let avocab = gguf::Value::Array(vec![
+            gguf::Value::String("a".into()),
+            gguf::Value::String("b".into()),
+        ]);
+        write_tiny_gguf(
+            &ambig_target,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen4exp".into()),
+                ),
+                ("qwen4exp.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), avocab.clone()),
+            ],
+            &["blk.0.attn_q.weight"],
+        );
+        for name in ["mtp_one.gguf", "mtp_two.gguf"] {
+            write_tiny_gguf(
+                &ambig_dir.join(name),
+                &[
+                    (
+                        "general.architecture".into(),
+                        gguf::Value::String("qwen4exp".into()),
+                    ),
+                    ("qwen4exp.embedding_length".into(), gguf::Value::U64(2048)),
+                    ("tokenizer.ggml.tokens".into(), avocab.clone()),
+                ],
+                &["blk.40.nextn.eh_proj.weight"],
+            );
+        }
+        assert_eq!(super::header_scan_beside(&ambig_target, false), None);
+
+        // `discover_mmproj_beside` reads `clip.projector_type` (primary key used by Qwen3VL,
+        // DeepSeek, GLM, MiniCPM, Pixtral, Hy4, Gemma4) as well as `clip.vision.projector_type`
+        // (Inkling2 fallback), rejects dimension/type mismatches, and fails closed on ambiguity.
+        let mm_dir = root.join("mmproj_scan");
+        std::fs::create_dir_all(&mm_dir).unwrap();
+        let mm_target = mm_dir.join("model.gguf");
+        std::fs::write(&mm_target, b"placeholder").unwrap();
+
+        let primary_key = mm_dir.join("arbitrary_vision.gguf");
+        write_tiny_gguf(
+            &primary_key,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("clip".into()),
+                ),
+                (
+                    "clip.projector_type".into(),
+                    gguf::Value::String("qwen3vl_merger".into()),
+                ),
+                ("clip.vision.projection_dim".into(), gguf::Value::U64(2048)),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        assert_eq!(
+            super::discover_mmproj_beside(&mm_target, 2048, &["qwen3vl_merger"]),
+            Some(primary_key.clone())
+        );
+        assert_eq!(
+            super::discover_mmproj_beside(&mm_target, 4096, &["qwen3vl_merger"]),
+            None
+        );
+        assert_eq!(
+            super::discover_mmproj_beside(&mm_target, 2048, &["deepseek41v"]),
+            None
+        );
+        assert_eq!(super::discover_mmproj_beside(&mm_target, 2048, &[]), None);
+
+        // Second compatible projector with the fallback key triggers fail-closed ambiguity across
+        // multi-projector callers (`&["qwen3vl_merger", "inkling2v"]`), while single-projector
+        // callers still resolve unambiguously.
+        let fallback_key = mm_dir.join("fallback_vision.gguf");
+        write_tiny_gguf(
+            &fallback_key,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("clip".into()),
+                ),
+                (
+                    "clip.vision.projector_type".into(),
+                    gguf::Value::String("inkling2v".into()),
+                ),
+                ("clip.vision.projection_dim".into(), gguf::Value::U64(2048)),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        assert_eq!(
+            super::discover_mmproj_beside(&mm_target, 2048, &["inkling2v"]),
+            Some(fallback_key)
+        );
+        assert_eq!(
+            super::discover_mmproj_beside(&mm_target, 2048, &["qwen3vl_merger", "inkling2v"]),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

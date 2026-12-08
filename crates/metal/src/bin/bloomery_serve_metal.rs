@@ -161,8 +161,8 @@ mod cli {
     use serve::sampling::sampler_factory;
     use serve::vocab::{ChatSurface, Vocab};
     use serve::{
-        DraftProps, DraftWindow, EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig,
-        TargetEngine,
+        DraftProps, DraftWindow, EngineProps, FATAL_LINGER, ModelProps, Server, ServerConfig,
+        SlotConfig, TargetEngine,
     };
 
     /// What a family that keeps a byte form of its sequence starts the optional parts with: no
@@ -254,11 +254,13 @@ mod cli {
     }
 
     /// The session served through `window`, which drafts as `props` names.
+    #[allow(clippy::too_many_arguments)]
     fn drafted<W: DraftWindow<Session> + Send + 'static>(
         session: Session,
         window: W,
         vocab: Arc<Vocab>,
         what: String,
+        model: ModelProps,
         identity: Option<serve::cachefile::Identity>,
         ram: u64,
         props: DraftProps,
@@ -272,6 +274,7 @@ mod cli {
                 vocab,
                 what,
                 EngineProps {
+                    model: Some(model),
                     draft: Some(props),
                     cache_identity: identity,
                     ..EngineProps::default()
@@ -437,6 +440,11 @@ mod cli {
                  restore puts it back"
             );
         }
+        let model_props = ModelProps {
+            arch: Some(arch.clone()),
+            trust: Some(session.trust_tier().as_str().to_owned()),
+            ..ModelProps::default()
+        };
         let engine: Box<dyn serve::Engine> = match a.draft {
             None => Box::new(
                 TargetEngine::new(
@@ -445,6 +453,7 @@ mod cli {
                     vocab,
                     what,
                     EngineProps {
+                        model: Some(model_props),
                         cache_identity: identity,
                         ..EngineProps::default()
                     },
@@ -474,6 +483,7 @@ mod cli {
                     window,
                     vocab,
                     what,
+                    model_props,
                     identity,
                     ram.bytes(),
                     DraftProps {
@@ -492,6 +502,7 @@ mod cli {
                     window,
                     vocab,
                     what,
+                    model_props,
                     identity,
                     ram.bytes(),
                     DraftProps {
@@ -540,7 +551,7 @@ mod cli {
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
-        use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, TargetEngine};
+        use serve::{EngineProps, FATAL_LINGER, ModelProps, Server, ServerConfig, TargetEngine};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
 
@@ -618,6 +629,11 @@ mod cli {
                 vocab,
                 format!("metal {ARCH} session"),
                 EngineProps {
+                    model: Some(ModelProps {
+                        arch: Some(ARCH.to_owned()),
+                        trust: Some(model::arch::TrustTier::Verified.as_str().to_owned()),
+                        ..ModelProps::default()
+                    }),
                     cache_identity: identity,
                     ..EngineProps::default()
                 },
@@ -665,7 +681,7 @@ mod cli {
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
-        use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, TargetEngine};
+        use serve::{EngineProps, FATAL_LINGER, ModelProps, Server, ServerConfig, TargetEngine};
         use vision::arch::qwen3vl::media::{IMAGE_TOKEN_ID, VISION_END_ID};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
@@ -774,6 +790,11 @@ mod cli {
                 vocab,
                 format!("metal {ARCH} session"),
                 EngineProps {
+                    model: Some(ModelProps {
+                        arch: Some(ARCH.to_owned()),
+                        trust: Some(model::arch::TrustTier::Verified.as_str().to_owned()),
+                        ..ModelProps::default()
+                    }),
                     cache_identity: identity,
                     ..EngineProps::default()
                 },

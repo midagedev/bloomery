@@ -2290,7 +2290,15 @@ fn vision_of(
         ple: PleImage::of_spec(&spec),
         ..TextFacts::of_imrope(&spec)?
     };
-    let file = a.vision.encoder(true)?;
+    let file = a.vision.encoder_for(
+        true,
+        path,
+        facts.n_embd,
+        &[
+            vision::arch::qwen3vl::PROJECTOR_TYPE,
+            vision::arch::minicpmv::PROJECTOR_TYPE,
+        ],
+    )?;
     if let Some(enc) = file.as_deref()
         && is_minicpm_projector(enc)
     {
@@ -2916,6 +2924,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         let ids = tok.encode(text, false, true);
         (ids.len() == 1).then(|| ids[0])
     };
+    let read_trust = model::arch::spec(split)?.trust;
+    if read_trust == model::arch::TrustTier::CapabilityMatched {
+        eprintln!(
+            "{NAME}: trust=capability-matched (arch={} admitted by GGUF capabilities; no family gate verified its output)",
+            split.architecture().unwrap_or("<missing>")
+        );
+    }
     let vision = vision_of(&a, arch, (&path, split), &token, &one)?;
     // Keep the stage context and bundle resident before planning, as the CLI does.
     let stage = a
@@ -3129,6 +3144,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         }
     };
     let props = EngineProps {
+        model: Some(serve::ModelProps {
+            format: Some("gguf".to_owned()),
+            arch: split.architecture().map(str::to_owned),
+            trust: Some(read_trust.as_str().to_owned()),
+            ..serve::ModelProps::default()
+        }),
         placement,
         ..EngineProps::default()
     };
