@@ -35,6 +35,10 @@ pub struct Wants {
     /// `--cache-ram` and `--slot-save-path`: the flags given, as the words a refusal names them in
     /// ([`super::flags::cache_asked`]); `None` asks for no saved sequence state.
     pub cache: Option<&'static str>,
+    /// `--image-min-tokens` and `--image-max-tokens`: the flags given, as the words a refusal
+    /// names them in ([`super::flags::ImageBounds::named`]); they bound the tower of a family that
+    /// takes images, so a family that takes none refuses them. `None` asks for no bound.
+    pub bounds: Option<&'static str>,
 }
 
 impl Wants {
@@ -148,6 +152,14 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
     if wants.image.is_some() && !takes.image {
         return Err(Unfit::Usage(format!(
             "{}: a {named} file takes no image input on Metal (--mmproj)",
+            path.display()
+        )));
+    }
+    if let Some(flags) = wants.bounds
+        && !takes.image
+    {
+        return Err(Unfit::Usage(format!(
+            "{}: a {named} file takes no image input on Metal, so {flags} bound nothing (--mmproj)",
             path.display()
         )));
     }
@@ -358,13 +370,42 @@ mod tests {
             cache: Some("--cache-ram and --slot-save-path"),
             ..Wants::default()
         };
+        let bounds = Wants {
+            bounds: Some("--image-max-tokens"),
+            ..Wants::default()
+        };
         let a = bare_file(&dir, no_draft);
         let b = bare_file(&dir, other);
-        for path in [&a, &b] {
-            let refused = of_path(path, &image, 4096, u64::MAX).unwrap_err();
-            assert_eq!(refused.code(), Code::Usage, "{refused}");
-            assert!(refused.to_string().contains("--mmproj"), "{refused}");
-        }
+        // The image flag: the default session takes none (an unregistered family's file is its),
+        // so `--mmproj` is refused in the usage class, naming the flag; a family that takes images
+        // (the Inkling 2 row, since 2026-12-08) is refused nothing by the flag and its shape is
+        // judged. Mutant: `takes.image` read the wrong way.
+        assert!(
+            !crate::arch::DEFAULT.image && crate::arch::FAMILIES[0].image,
+            "the default session takes no image and the Inkling 2 row takes images"
+        );
+        let refused = of_path(&b, &image, 4096, u64::MAX).unwrap_err();
+        assert_eq!(refused.code(), Code::Usage, "{refused}");
+        assert!(refused.to_string().contains("--mmproj"), "{refused}");
+        assert_eq!(
+            of_path(&a, &image, 4096, u64::MAX).unwrap_err().code(),
+            Code::Unsupported,
+            "a family that takes images is refused nothing by the flag"
+        );
+        // The image bounds go with the image input: a family that takes none is refused them by
+        // name (they bound nothing), one that takes images is refused nothing by the flags.
+        // Mutant: the gate dropped, so a text-only start ignores the flags in silence.
+        let refused = of_path(&b, &bounds, 4096, u64::MAX).unwrap_err();
+        assert_eq!(refused.code(), Code::Usage, "{refused}");
+        assert!(
+            refused.to_string().contains("--image-max-tokens"),
+            "{refused}"
+        );
+        assert_eq!(
+            of_path(&a, &bounds, 4096, u64::MAX).unwrap_err().code(),
+            Code::Unsupported,
+            "a family that takes images is refused nothing by the bounds"
+        );
         let refused = of_path(&a, &draft, 4096, u64::MAX).unwrap_err();
         assert_eq!(refused.code(), Code::Usage, "{refused}");
         assert!(refused.to_string().contains("--draft"), "{refused}");

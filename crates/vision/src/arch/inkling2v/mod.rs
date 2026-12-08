@@ -21,11 +21,12 @@ pub mod card;
 pub mod hparams;
 pub mod media;
 pub mod names;
+pub mod rope;
 pub mod tensors;
 
 pub use crate::size;
 pub use crate::size::{SizeRule, TokenLimits};
-pub use hparams::Hparams;
+pub use hparams::{FolderConfig, Hparams};
 pub use media::{Media, canvas, preprocess};
 
 /// `projector_type` of the files this module reads.

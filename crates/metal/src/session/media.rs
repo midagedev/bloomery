@@ -10,12 +10,15 @@
 //! * [`Tower`] — the encoder of one projector file on its device, with the rows of the images it
 //!   encoded last kept by key ([`Tower::rows`]): an image already encoded runs no encoder again.
 //! * [`SeqMedia`] — what one sequence holds of its images, beside the family's own state:
-//!   - the rotation table's host side ([`SeqRows`]): an image's M-RoPE positions rewrite the
-//!     rows from its first on, which the family copies to its device table; a cut that drops an
-//!     image and a reset write the rows back ([`SeqMedia::cut`], [`SeqMedia::reset`]);
+//!   - the rotation table's host side ([`SeqRows`]), on a family whose images rotate by M-RoPE
+//!     ([`SeqMedia::new`]): an image's positions rewrite the rows from its first on, which the
+//!     family copies to its device table; a cut that drops an image and a reset write the rows
+//!     back ([`SeqMedia::cut`], [`SeqMedia::reset`]). A family whose image rows take the
+//!     sequence's next positions has no table ([`SeqMedia::plain`]): every rewrite is none;
 //!   - the spans the sequence holds, and the rows of the call in flight: a pass or a step asks
 //!     for the copies of its window ([`SeqMedia::splices`], one per image the window meets,
-//!     wherever the window's 64-row edges fall) and the image rows of its PLE hash
+//!     wherever the window's 64-row edges fall), or their values on the host for a family that
+//!     embeds its ids there ([`SeqMedia::host_rows`]), and the image rows of its PLE hash
 //!     ([`SeqMedia::ple_spans`]);
 //!   - the call's checks and marks ([`SeqMedia::begin`]): every span whole inside the call,
 //!     ascending, apart, of the image token alone and as long as its rows; every image token
@@ -26,8 +29,8 @@
 //!     inside an image, and a call never starts inside one.
 //!
 //! No branch per model: the family gives its image token, the id that closes an image's block,
-//! its rotation table and sections, and calls these from its prompt call, its passes, its cut
-//! and its reset.
+//! its rotation table and sections (or none), and calls these from its prompt call, its passes,
+//! its cut and its reset.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -40,7 +43,7 @@ use vision::mrope::{RowRewrite, SectionOrder, SeqRows};
 
 use crate::buffer::MetalBuffer;
 use crate::device::MetalDevice;
-use crate::vision::{Encoder, TowerError};
+use crate::vision::{ImageEncoder, TowerError};
 
 /// An image's identity: the sha256 of its token plan (the merged grid, the pixel size it was
 /// stretched to, the patch grid and the values a patch) and of its patch values.
@@ -166,29 +169,29 @@ pub struct TowerCounts {
     pub encode_ms: f64,
 }
 
-/// The encoder of one projector file on its device, and the rows of the last [`KEPT_IMAGES`]
-/// images it encoded, by key.
+/// The encoder of one projector file on its device (either tower, [`ImageEncoder`]), and the
+/// rows of the last [`KEPT_IMAGES`] images it encoded, by key.
 pub struct Tower {
     device: MetalDevice,
-    encoder: Encoder,
+    encoder: ImageEncoder,
     kept: Vec<Arc<ImageRows>>,
     counts: TowerCounts,
 }
 
 impl Tower {
-    /// The tower of `encoder`, loaded on `device`.
+    /// The tower of `encoder` (a Qwen3-VL or an Inkling 2 encoder), loaded on `device`.
     #[must_use]
-    pub fn new(device: MetalDevice, encoder: Encoder) -> Tower {
+    pub fn new(device: MetalDevice, encoder: impl Into<ImageEncoder>) -> Tower {
         Tower {
             device,
-            encoder,
+            encoder: encoder.into(),
             kept: Vec::new(),
             counts: TowerCounts::default(),
         }
     }
 
     #[must_use]
-    pub fn encoder(&self) -> &Encoder {
+    pub fn encoder(&self) -> &ImageEncoder {
         &self.encoder
     }
 
@@ -267,15 +270,51 @@ pub struct Begun {
     pub rewrite: Option<RowRewrite>,
 }
 
-/// What one sequence holds of its images: the rotation table's host side, the spans, and the
-/// rows of the call in flight.
+/// What one sequence holds of its images: the rotation table's host side (none on a family whose
+/// image rows take the next positions), the spans, and the rows of the call in flight.
 pub struct SeqMedia {
-    rows: SeqRows,
+    rows: Option<SeqRows>,
     image_token: u32,
     close: Option<u32>,
     width: usize,
     held: Vec<HeldImage>,
     feeding: Vec<(u32, Arc<ImageRows>)>,
+}
+
+/// One image's rows inside a run's window ([`SeqMedia::splices`], [`SeqMedia::host_rows`]):
+/// `count` rows over the window's rows from `row` on, `image`'s rows from `src_row` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Run {
+    image: HeldImage,
+    row: usize,
+    count: usize,
+    src_row: usize,
+}
+
+/// The runs of a window of `m` rows from `pos0` over the images `held`: one per image the window
+/// meets, its rows inside the window only, wherever the window's edges fall.
+fn runs_of(held: &[HeldImage], pos0: u32, m: usize) -> Vec<Run> {
+    let end = u64::from(pos0) + m as u64;
+    held.iter()
+        .filter_map(|s| {
+            let (a, e) = (u64::from(s.at), u64::from(s.end()));
+            let first = a.max(u64::from(pos0));
+            let last = e.min(end);
+            (first < last).then(|| Run {
+                image: *s,
+                row: (first - u64::from(pos0)) as usize,
+                count: (last - first) as usize,
+                src_row: (first - a) as usize,
+            })
+        })
+        .collect()
+}
+
+/// One image's rows of a run as host values ([`SeqMedia::host_rows`]): `values` holds the rows
+/// that go over the window's rows `row..row + values.len() / width`.
+pub struct HostRows {
+    pub row: usize,
+    pub values: Vec<f32>,
 }
 
 impl SeqMedia {
@@ -295,13 +334,29 @@ impl SeqMedia {
         let rows = SeqRows::with_order(base, sections, order, ctx)
             .map_err(|e| format!("the rotation table: {e}"))?;
         Ok(SeqMedia {
-            rows,
+            rows: Some(rows),
             image_token,
             close,
             width,
             held: Vec::new(),
             feeding: Vec::new(),
         })
+    }
+
+    /// A sequence whose image rows take its next positions, one a row, as its text does: no
+    /// rotation table, so no call, cut or reset rewrites a row ([`Begun::rewrite`] and the cut's
+    /// and the reset's answers are none). The spans, their checks and marks, the cut rule and
+    /// the rows of the call in flight are [`SeqMedia::new`]'s.
+    #[must_use]
+    pub fn plain(image_token: u32, close: Option<u32>, width: usize) -> SeqMedia {
+        SeqMedia {
+            rows: None,
+            image_token,
+            close,
+            width,
+            held: Vec::new(),
+            feeding: Vec::new(),
+        }
     }
 
     /// The images the sequence holds, ascending.
@@ -417,10 +472,12 @@ impl SeqMedia {
                 ));
             }
         }
-        let rewrite = self
-            .rows
-            .push_spans(&spans)
-            .map_err(|e| format!("the images' rotation rows: {e}"))?;
+        let rewrite = match self.rows.as_mut() {
+            None => None,
+            Some(rows) => rows
+                .push_spans(&spans)
+                .map_err(|e| format!("the images' rotation rows: {e}"))?,
+        };
         for im in images {
             let at = from + im.at as u32;
             self.held.push(HeldImage {
@@ -443,32 +500,53 @@ impl SeqMedia {
     /// flight that the window meets. A window that meets an image whose rows no call in flight
     /// carries is refused by name.
     pub fn splices(&self, pos0: u32, m: usize) -> Result<Vec<Splice<'_>>, String> {
-        let end = u64::from(pos0) + m as u64;
         let mut out = Vec::new();
-        for s in &self.held {
-            let (a, e) = (u64::from(s.at), u64::from(s.end()));
-            if e <= u64::from(pos0) || a >= end {
-                continue;
-            }
-            let Some((_, rows)) = self.feeding.iter().find(|(at, _)| *at == s.at) else {
-                return Err(format!(
-                    "positions {pos0}..{end} meet the image at {}..{} whose rows no call in \
-                     flight carries",
-                    s.at,
-                    s.end()
-                ));
-            };
-            let first = a.max(u64::from(pos0));
-            let last = e.min(end);
-            let count = (last - first) as usize;
-            let row = (first - u64::from(pos0)) as usize;
-            let src_row = (first - a) as usize;
+        for (r, rows) in self.fed_runs(pos0, m)? {
             let src = rows
-                .window(src_row, count)
-                .map_err(|e| format!("image rows {src_row}..{}: {e}", src_row + count))?;
-            out.push(Splice { row, count, src });
+                .window(r.src_row, r.count)
+                .map_err(|e| format!("image rows {}..{}: {e}", r.src_row, r.src_row + r.count))?;
+            out.push(Splice {
+                row: r.row,
+                count: r.count,
+                src,
+            });
         }
         Ok(out)
+    }
+
+    /// [`SeqMedia::splices`] as host values, for a family that embeds its ids on the host and
+    /// puts each image row over its position's embedded row there: one [`HostRows`] per image
+    /// the window meets, read from the rows' pages (written by the host when they were made, so
+    /// no device work is in flight on them). Refused by name as `splices` is.
+    pub fn host_rows(&self, pos0: u32, m: usize) -> Result<Vec<HostRows>, String> {
+        let mut out = Vec::new();
+        for (r, rows) in self.fed_runs(pos0, m)? {
+            let mut values = vec![0f32; r.count * self.width];
+            rows.rows
+                .pages()
+                .read_at(Elems(r.src_row * self.width), &mut values)
+                .map_err(|e| format!("image rows {}..{}: {e}", r.src_row, r.src_row + r.count))?;
+            out.push(HostRows { row: r.row, values });
+        }
+        Ok(out)
+    }
+
+    /// The runs of a window of `m` rows from `pos0`, each with the rows of the call in flight
+    /// that carries its image; a run of an image no call in flight carries is refused by name.
+    fn fed_runs(&self, pos0: u32, m: usize) -> Result<Vec<(Run, &ImageRows)>, String> {
+        runs_of(&self.held, pos0, m)
+            .into_iter()
+            .map(|r| match self.feeding.iter().find(|(at, _)| *at == r.image.at) {
+                Some((_, rows)) => Ok((r, rows.as_ref())),
+                None => Err(format!(
+                    "positions {pos0}..{} meet the image at {}..{} whose rows no call in flight \
+                     carries",
+                    u64::from(pos0) + m as u64,
+                    r.image.at,
+                    r.image.end()
+                )),
+            })
+            .collect()
     }
 
     /// The image rows of a pass or step of `m` rows from `pos0`, as row ranges of the window:
@@ -491,10 +569,12 @@ impl SeqMedia {
     /// `n` on go and their rotation rows are written back.
     pub fn cut(&mut self, n: u32) -> Result<Option<RowRewrite>, String> {
         self.refuse_inside("a cut", n)?;
-        let rewrite = self
-            .rows
-            .cut(n as usize)
-            .map_err(|e| format!("the rotation rows' cut at {n}: {e}"))?;
+        let rewrite = match self.rows.as_mut() {
+            None => None,
+            Some(rows) => rows
+                .cut(n as usize)
+                .map_err(|e| format!("the rotation rows' cut at {n}: {e}"))?,
+        };
         self.held.retain(|s| s.at < n);
         self.feeding.clear();
         Ok(rewrite)
@@ -504,10 +584,12 @@ impl SeqMedia {
     /// are the plain ones already, so the write starts at it ([`SeqRows::cut`]).
     pub fn reset(&mut self) -> Result<Option<RowRewrite>, String> {
         let from = self.held.first().map_or(0, |h| h.at as usize);
-        let rewrite = self
-            .rows
-            .cut(from)
-            .map_err(|e| format!("the rotation rows' reset: {e}"))?;
+        let rewrite = match self.rows.as_mut() {
+            None => None,
+            Some(rows) => rows
+                .cut(from)
+                .map_err(|e| format!("the rotation rows' reset: {e}"))?,
+        };
         self.held.clear();
         self.feeding.clear();
         Ok(rewrite)
@@ -690,20 +772,18 @@ mod tests {
     /// The rotation table the sequence holds, rebuilt on the host: the unit tests' instrument (a
     /// gate reads the device's table, `Session::rope_rows`).
     fn table(s: &SeqMedia) -> Vec<f32> {
-        let rot = s.rows.rot();
-        let mut out = vec![0f32; s.rows.ctx() * rot];
-        s.rows
-            .seq()
-            .rows_into(
-                s.rows.base(),
-                rot,
-                SECTIONS,
-                ORDER,
-                0..s.rows.ctx(),
-                &mut out,
-            )
+        let rows = s.rows.as_ref().expect("a sequence with a rotation table");
+        let rot = rows.rot();
+        let mut out = vec![0f32; rows.ctx() * rot];
+        rows.seq()
+            .rows_into(rows.base(), rot, SECTIONS, ORDER, 0..rows.ctx(), &mut out)
             .expect("rows");
         out
+    }
+
+    /// The sequence's own rotation table, for a test that pushes spans by hand.
+    fn rot(s: &mut SeqMedia) -> &mut SeqRows {
+        s.rows.as_mut().expect("a sequence with a rotation table")
     }
 
     fn seq(ctx: usize) -> SeqMedia {
@@ -768,7 +848,9 @@ mod tests {
     fn cut_and_reset_drop_images_and_write_rows_back() {
         let mut s = seq(64);
         let plain = table(&s);
-        s.rows.push_spans(&[(4, 3, 2), (20, 2, 2)]).expect("push");
+        rot(&mut s)
+            .push_spans(&[(4, 3, 2), (20, 2, 2)])
+            .expect("push");
         held(&mut s, 4, 6);
         held(&mut s, 20, 4);
         let shifted = table(&s);
@@ -795,11 +877,13 @@ mod tests {
     fn a_cut_to_where_a_call_began_takes_its_images_back() {
         let mut s = seq(64);
         let plain = table(&s);
-        s.rows.push_spans(&[(4, 3, 2)]).expect("push");
+        rot(&mut s).push_spans(&[(4, 3, 2)]).expect("push");
         held(&mut s, 4, 6);
         let before = table(&s);
         assert_ne!(before, plain);
-        s.rows.push_spans(&[(20, 2, 2), (30, 2, 3)]).expect("push");
+        rot(&mut s)
+            .push_spans(&[(20, 2, 2), (30, 2, 3)])
+            .expect("push");
         held(&mut s, 20, 4);
         held(&mut s, 30, 6);
         assert_ne!(table(&s), before);
@@ -844,5 +928,68 @@ mod tests {
             why: Why::Missed { lost: None },
         };
         assert_eq!(s.kept(100, miss).why, Why::Missed { lost: None });
+    }
+
+    /// Every row of an image meets exactly one window's run, at the window's row of its position
+    /// and the image's row of it, wherever the windows' edges fall: what a pass or a step copies
+    /// or writes over its embedded rows. Mutant: a run whose source row ignores the window's
+    /// start inside the image (`src_row` 0).
+    #[test]
+    fn runs_put_every_image_row_at_its_own_position_once() {
+        let held = [
+            HeldImage { at: 37, len: 150 },
+            HeldImage { at: 200, len: 9 },
+        ];
+        for width in [1usize, 7, 8, 64, 512] {
+            for start in 0..width.min(64) as u32 {
+                let mut seen = vec![0u8; 512];
+                let mut pos = start;
+                while pos < 400 {
+                    for r in runs_of(&held, pos, width) {
+                        assert!(r.row + r.count <= width, "a run inside its window");
+                        for i in 0..r.count {
+                            let p = pos as usize + r.row + i;
+                            assert_eq!(
+                                r.src_row + i,
+                                p - r.image.at as usize,
+                                "position {p}, width {width}: the image's own row"
+                            );
+                            seen[p] += 1;
+                        }
+                    }
+                    pos += width as u32;
+                }
+                for (p, &n) in seen.iter().enumerate().skip(start as usize).take(400) {
+                    let inside = (37..187).contains(&p) || (200..209).contains(&p);
+                    assert_eq!(n, u8::from(inside), "position {p}, width {width}");
+                }
+            }
+        }
+    }
+
+    /// A sequence with no rotation table keeps the spans and the cut rule of one with a table and
+    /// rewrites no row: a cut inside an image is refused and moves nothing, a cut at an image's
+    /// start drops it with no rewrite, a reset drops every image with none, and a keep inside
+    /// an image is asked again at its start. Mutant: `plain` holding the table of `new`'s
+    /// arguments would need one, which it is not given.
+    #[test]
+    fn a_plain_sequence_cuts_and_resets_with_no_rewrite() {
+        let mut s = SeqMedia::plain(9, Some(7), 4);
+        assert!(s.rows.is_none());
+        held(&mut s, 4, 6);
+        held(&mut s, 20, 4);
+        assert!(s.cut(5).is_err(), "a cut inside the first image");
+        assert_eq!(s.held().len(), 2, "a refused cut keeps both");
+        assert_eq!(
+            s.cut(20),
+            Ok(None),
+            "the second image goes, no row rewritten"
+        );
+        assert_eq!(s.held(), [HeldImage { at: 4, len: 6 }]);
+        let ask = |n: u32| Kept::rule(n, 300, n);
+        assert_eq!(s.kept(7, ask).at, 4, "a keep inside an image: its start");
+        assert_eq!(s.kept(10, ask).at, 10, "at its end: as asked");
+        assert_eq!(s.reset(), Ok(None));
+        assert!(s.held().is_empty());
     }
 }

@@ -69,6 +69,7 @@ use crate::kernels::{
     route_table_words,
 };
 use crate::residency::Alloc;
+use crate::session::media::HostRows;
 use crate::session::pass::LayerBuffers;
 use crate::session::room::Tally;
 use crate::stream::MetalStream;
@@ -126,6 +127,30 @@ pub(super) fn serves(c: &Checked) -> bool {
                 .iter()
                 .all(|s| s.quant != Quant::F32)
     })
+}
+
+/// Put each image's rows over the embedded rows `h0` holds (`width` values a
+/// row) at the pass's rows it names: a media call's rows stand in for the
+/// embedded and normed rows of their positions and are never normed
+/// themselves. Rows past `h0`'s, or values that are no whole number of rows,
+/// are refused by name.
+fn put_rows(h0: &mut [f32], width: usize, images: &[HostRows]) -> Result<(), SessionError> {
+    for r in images {
+        let at = r.row * width;
+        let whole = width > 0 && r.values.len() % width == 0;
+        match h0.get_mut(at..at + r.values.len()) {
+            Some(dst) if whole => dst.copy_from_slice(&r.values),
+            _ => {
+                return Err(refuse(format!(
+                    "{} image values from row {} over a pass of {} rows of {width}",
+                    r.values.len(),
+                    r.row,
+                    h0.len() / width.max(1)
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A dense projection of the normed rows: `rows` weight rows of `cols`
@@ -452,6 +477,9 @@ pub(super) struct Pass<'a> {
     pub p: &'a mut PassBufs,
     pub k: &'a Kernels,
     pub stream: &'a MetalStream,
+    /// The image rows a media call puts over the pass's embedded rows
+    /// (`SeqMedia::host_rows`): none on a text pass.
+    pub images: &'a [HostRows],
 }
 
 impl Pass<'_> {
@@ -520,12 +548,14 @@ impl Pass<'_> {
     }
 
     /// What a pass of `ids` at `pos` checks, and what it writes before its
-    /// first dispatch: the embedded and normed rows, the windowless visits'
+    /// first dispatch: the embedded and normed rows, an image's rows over its
+    /// positions' (unnormed: [`Pass::images`]), the windowless visits'
     /// position factors, and the message banks at zero. The rows the pass
     /// holds.
     ///
     /// # Errors
-    /// A pass past the rows its buffers or the rings hold.
+    /// A pass past the rows its buffers or the rings hold, an image's rows
+    /// past the pass's.
     pub(super) fn prepare(&mut self, ids: &[u32], pos: u32) -> Result<usize, SessionError> {
         let c = self.c;
         let m = ids.len();
@@ -553,11 +583,13 @@ impl Pass<'_> {
                 k: self.k,
                 stream: self.stream,
                 trace: None,
+                image: None,
             };
             for &id in ids {
                 h0.extend(walk.embedded(id)?);
             }
         }
+        put_rows(&mut h0, n, self.images)?;
         self.p.rows.write_at(Elems(0), &h0)?;
         if c.visits.iter().any(|v| !v.windowed) {
             let taus: Vec<f32> = (0..m as u32).map(|t| tau(c, pos + t)).collect();
@@ -1432,5 +1464,52 @@ impl Pass<'_> {
             },
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image's rows land on the pass's rows they name and nowhere else, whole; a run past the
+    /// pass or of a partial row is refused by name and writes nothing. Mutant: rows placed at
+    /// the image's own first row (`at` 0) rather than the pass's.
+    #[test]
+    fn image_rows_go_over_their_own_rows_of_the_pass() {
+        let width = 3;
+        let mut h0: Vec<f32> = (0..6 * width).map(|v| v as f32).collect();
+        let plain = h0.clone();
+        let images = [
+            HostRows {
+                row: 1,
+                values: vec![-1.0; 2 * width],
+            },
+            HostRows {
+                row: 5,
+                values: vec![-2.0; width],
+            },
+        ];
+        put_rows(&mut h0, width, &images).expect("rows inside the pass");
+        for (row, got) in h0.chunks(width).enumerate() {
+            let want = match row {
+                1 | 2 => vec![-1.0; width],
+                5 => vec![-2.0; width],
+                _ => plain[row * width..(row + 1) * width].to_vec(),
+            };
+            assert_eq!(got, want.as_slice(), "row {row}");
+        }
+        let mut h0 = plain.clone();
+        let past = [HostRows {
+            row: 5,
+            values: vec![0.0; 2 * width],
+        }];
+        let e = put_rows(&mut h0, width, &past).expect_err("past the pass");
+        assert!(e.to_string().contains("over a pass of 6 rows"), "{e}");
+        let partial = [HostRows {
+            row: 0,
+            values: vec![0.0; width + 1],
+        }];
+        assert!(put_rows(&mut h0, width, &partial).is_err(), "a partial row");
+        assert_eq!(h0, plain, "a refused run writes nothing");
     }
 }

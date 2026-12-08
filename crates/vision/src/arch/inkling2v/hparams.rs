@@ -9,13 +9,13 @@
 //! embedding width. The other values the file does not carry are the tensors' shapes
 //! ([`super::tensors`]).
 
-use gguf::Gguf;
+use gguf::{Gguf, Value};
 
 use super::PROJECTOR_TYPE;
 use crate::VisionError;
 use crate::arch::header::{
-    KEY_HAS_VISION, KEY_MEAN, KEY_STD, Meta, channels, check_architecture, check_eps,
-    check_projector, check_true, count_multiple, counts,
+    KEY_EPS, KEY_HAS_VISION, KEY_MEAN, KEY_PROJECTOR, KEY_STD, Meta, channels, check_architecture,
+    check_eps, check_projector, check_true, count_multiple, counts, refusal,
 };
 use crate::preprocess::ChannelStats;
 use crate::size::{SizeRule, TokenLimits};
@@ -78,6 +78,44 @@ const COUNTS: [(&str, u64, &str); 7] = [
 /// file stores.
 const EPS: f32 = 1e-5;
 
+/// What an MLX folder of an Inkling 2 model holds in place of an encoder file's header: its
+/// `config.json`'s `vision_config` entries and the text model's embedding width
+/// (`text_config.hidden_size`, the projector's output width). The folder's `model.vision_tower.*`
+/// tensors are the encoder file's weights ([`super::names::mlx_name`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FolderConfig {
+    pub num_hidden_layers: u64,
+    pub hidden_size: u64,
+    pub num_attention_heads: u64,
+    pub mlp_ratio: f64,
+    pub native_patch_size: u64,
+    pub adapter_merge_size: u64,
+    pub posemb_grid_size: u64,
+    pub layer_norm_eps: f64,
+    /// `text_config.hidden_size`.
+    pub text_hidden_size: u64,
+}
+
+/// A folder's entries under the encoder file's keys, so one reader ([`Hparams::from_meta`])
+/// holds both to the same values and refuses either by the same key.
+struct FolderKeys(Vec<(&'static str, Value)>);
+
+impl Meta for FolderKeys {
+    fn value(&self, key: &str) -> Option<&Value> {
+        self.0.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+}
+
+/// `v` as a header count: past `u32` is refused by `key`.
+fn folder_count(key: &str, v: u64) -> Result<Value, VisionError> {
+    u32::try_from(v).map(Value::U32).map_err(|_| {
+        refusal(
+            key,
+            format!("is {v} in the folder's config.json, past a count"),
+        )
+    })
+}
+
 /// The hyperparameters of one `inkling2v` file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hparams {
@@ -106,6 +144,69 @@ impl Hparams {
     pub fn read(gguf: &Gguf) -> Result<Hparams, VisionError> {
         check_architecture(gguf)?;
         Hparams::from_meta(gguf)
+    }
+
+    /// The hyperparameters of an MLX folder's tower, from its `config.json` ([`FolderConfig`]),
+    /// held to the values [`Hparams::read`] holds a file to and refused by the same keys. The
+    /// folder carries no pixel statistics: the encoder file converted from the same checkpoint
+    /// states `[0.5, 0.5, 0.5]` for both (`clip.vision.image_mean`, `clip.vision.image_std`), the
+    /// values a file must hold too. `mlp_ratio` times `hidden_size` must be a whole count.
+    pub fn from_folder(c: &FolderConfig) -> Result<Hparams, VisionError> {
+        let ff = c.mlp_ratio * c.hidden_size as f64;
+        if ff.fract() != 0.0 {
+            return Err(refusal(
+                "clip.vision.feed_forward_length",
+                format!(
+                    "is mlp_ratio {} of hidden_size {} in the folder's config.json, not a whole count",
+                    c.mlp_ratio, c.hidden_size
+                ),
+            ));
+        }
+        let half = |v: [f32; 3]| Value::Array(v.iter().map(|&x| Value::F32(x)).collect());
+        let keys = FolderKeys(vec![
+            (KEY_PROJECTOR, Value::String(PROJECTOR_TYPE.into())),
+            (KEY_HAS_VISION, Value::Bool(true)),
+            (
+                KEY_PROJECTION_DIM,
+                folder_count(KEY_PROJECTION_DIM, c.text_hidden_size)?,
+            ),
+            (
+                "clip.vision.block_count",
+                folder_count("clip.vision.block_count", c.num_hidden_layers)?,
+            ),
+            (
+                "clip.vision.embedding_length",
+                folder_count("clip.vision.embedding_length", c.hidden_size)?,
+            ),
+            (
+                "clip.vision.attention.head_count",
+                folder_count("clip.vision.attention.head_count", c.num_attention_heads)?,
+            ),
+            (
+                "clip.vision.feed_forward_length",
+                // A whole value: `as` saturates one past u64 (and a negative to 0), both refused.
+                folder_count("clip.vision.feed_forward_length", ff as u64)?,
+            ),
+            (
+                "clip.vision.patch_size",
+                folder_count("clip.vision.patch_size", c.native_patch_size)?,
+            ),
+            (
+                "clip.vision.spatial_merge_size",
+                folder_count("clip.vision.spatial_merge_size", c.adapter_merge_size)?,
+            ),
+            (
+                "clip.vision.image_size",
+                folder_count(
+                    "clip.vision.image_size",
+                    c.posemb_grid_size.saturating_mul(c.native_patch_size),
+                )?,
+            ),
+            (KEY_EPS, Value::F32(c.layer_norm_eps as f32)),
+            (KEY_MEAN, half(ChannelStats::HALF.mean)),
+            (KEY_STD, half(ChannelStats::HALF.std)),
+        ]);
+        Hparams::from_meta(&keys)
     }
 
     /// The image-token limits of mtmd's own pixel bounds: 1 and 4,096 merged tokens of 40×40
@@ -306,6 +407,89 @@ pub(crate) mod tests {
     #[test]
     fn inkling2v_the_files_epsilon_is_the_f32_one() {
         assert_eq!(9.999_999_747_378_752e-6_f64 as f32, super::EPS);
+    }
+
+    /// The Mini's MLX folder (`mlx-community/Inkling-2-Mini-4bit`'s `config.json`: its
+    /// `vision_config` and `text_config.hidden_size`).
+    fn mini_folder() -> super::FolderConfig {
+        super::FolderConfig {
+            num_hidden_layers: 23,
+            hidden_size: 1024,
+            num_attention_heads: 16,
+            mlp_ratio: 4.0,
+            native_patch_size: 20,
+            adapter_merge_size: 2,
+            posemb_grid_size: 32,
+            layer_norm_eps: 1e-5,
+            text_hidden_size: 2304,
+        }
+    }
+
+    /// The Mini's folder reads to the hyperparameters of the Mini's encoder file, field for
+    /// field; a value the file would be refused for is refused by the file's key, the folder's
+    /// own config entry named beside it.
+    #[test]
+    fn inkling2v_the_folder_reads_as_the_file() {
+        let file = Hparams::from_meta(&ink()).expect("the Mini's header reads");
+        assert_eq!(
+            Hparams::from_folder(&mini_folder()).expect("the Mini's folder reads"),
+            file
+        );
+        let cases: Vec<(super::FolderConfig, &str)> = vec![
+            (
+                super::FolderConfig {
+                    num_hidden_layers: 24,
+                    ..mini_folder()
+                },
+                "metadata clip.vision.block_count: is 24; inkling2v runs 23 (config.json vision_config.num_hidden_layers)",
+            ),
+            (
+                super::FolderConfig {
+                    mlp_ratio: 3.5,
+                    ..mini_folder()
+                },
+                "metadata clip.vision.feed_forward_length: is 3584;",
+            ),
+            (
+                super::FolderConfig {
+                    mlp_ratio: 4.0001,
+                    ..mini_folder()
+                },
+                "not a whole count",
+            ),
+            (
+                super::FolderConfig {
+                    posemb_grid_size: 48,
+                    ..mini_folder()
+                },
+                "metadata clip.vision.image_size: is 960;",
+            ),
+            (
+                super::FolderConfig {
+                    layer_norm_eps: 1e-6,
+                    ..mini_folder()
+                },
+                "metadata clip.vision.attention.layer_norm_epsilon: is 1e-6;",
+            ),
+            (
+                super::FolderConfig {
+                    text_hidden_size: 2300,
+                    ..mini_folder()
+                },
+                "metadata clip.vision.projection_dim: is 2300;",
+            ),
+            (
+                super::FolderConfig {
+                    hidden_size: 1 << 33,
+                    ..mini_folder()
+                },
+                "past a count",
+            ),
+        ];
+        for (c, want) in cases {
+            let e = Hparams::from_folder(&c).expect_err("refused").to_string();
+            assert!(e.contains(want), "{e}\n  wants {want}");
+        }
     }
 
     /// The pixel bounds are mtmd's, 1 and 4,096 tokens of 40² pixels, as the oracle set states

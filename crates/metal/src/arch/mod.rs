@@ -44,7 +44,7 @@ pub const FAMILIES: &[Takes] = &[
         arch: inkling2::ARCH,
         draft: false,
         mx8: true,
-        image: false,
+        image: true,
         cache: true,
     },
     Takes {
@@ -58,7 +58,7 @@ pub const FAMILIES: &[Takes] = &[
         arch: inkling2::ARCH_LOOP,
         draft: false,
         mx8: true,
-        image: false,
+        image: true,
         cache: true,
     },
 ];

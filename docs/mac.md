@@ -71,7 +71,7 @@ Mac's memory ([Serve](#serve)). A row whose state is "runs, unverified" starts o
 | Qwen3.5-9B (`qwen3.5-9b`) | `mlx-8bit` | [`mlx-community/Qwen3.5-9B-MLX-8bit`](https://huggingface.co/mlx-community/Qwen3.5-9B-MLX-8bit) | verified on a build after 0.4.6, text only, on a 4-layer cut of the folder in its stored 8-bit bits (gate row `qwen35d9q8`: the 8-bit affine weights reach their own mat-vec, so the 4-bit row does not hold this folder): its logits at the pin's four steps match mlx-lm's in f32 within 0.024 (worst measured 5.1e-4), and the gate's pass, verify, lookup-draft, restore, cache-file and slot-file clauses hold the cut to its own plain session, except the two prompt-cache clauses (`k_cache`, `k_cache_lookup`) this row skips by name: on this cut the plain session's third pick is the end-of-text id, where a server request ends (3 of the 16 ids the clause compares). The 4-bit row holds those clauses for the shape, but its weights reach other kernels, so this folder's prompt cache has no gate of its own. It thinks by default. The repo [`mlx-community/Qwen3.5-9B-8bit`](https://huggingface.co/mlx-community/Qwen3.5-9B-8bit) holds the same weights (checked 2026-12-08 against the hub's file listings: the two shards' LFS hashes, the config, the index and the tokenizer are identical; only the README differs, so the row's bytes are this repo's by 1,422) |
 | Qwen3.5-9B (`qwen3.5-9b`) | `mlx-4bit` | [`mlx-community/Qwen3.5-9B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-9B-MLX-4bit) | verified on a build after 0.4.6, text only, on a 4-layer cut of the folder in its stored bits (gate row `qwen35d9`): its logits at the pin's four steps match mlx-lm's in f32 within 0.024 (worst measured 4.0e-4), and the gate's pass, verify, lookup-draft, prompt-cache, cache-file and slot-file clauses hold the cut to its own plain session, except three restore clauses (`v_restore_serve`, `v_restore_to_plain`, `v_restore_from_plain`) this row skips by name: on this cut a continuation restored after one kept id and a prompt call of nine picks the end-of-text id first where the cold run picks 12 (a tie, not a restore: the cold pass's two top logits there differ by 1.0e-4 (five digits), and the step the served walk runs in place of a pass row moves that row by up to 1.5e-3, measured 2026-12-08; the 8-bit row, the same shape, runs the three green). It thinks by default |
 | LFM3-1.7B (`lfm3-1.7b`) | `mlx-4bit` | [`LiquidAI/LFM3-1.7B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-4bit) | verified on a build after 0.3.10, text only, on the whole folder: its logits at positions 0 to 3 match mlx-vlm's `lfm3` in f32 within 0.06, and at seven steps from 255 to 599 of a 600-id walk (past its 256-key sliding window) within 0.02, with the same argmax |
-| Inkling 2 Mini (`inkling-2-mini`) | `mlx-4bit` | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit) | verified on a build after 0.3.15, text only (the vision tower is skipped), on a 13-layer cut of the folder in its stored bits (the affine 4-bit dense weights, the NVFP4 experts with their global scale and the MXFP8 coda): its logits at the six steps of the gate's pin match mlx-lm's `inkling2` modules in f32 within 0.014. It takes no draft: `--draft` is refused. Until the cache holds it, a pick judges it on its bytes alone (`fit: estimate`) |
+| Inkling 2 Mini (`inkling-2-mini`) | `mlx-4bit` | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit) | verified on a build after 0.3.15 on a 13-layer cut of the folder in its stored bits (the affine 4-bit dense weights, the NVFP4 experts with their global scale and the MXFP8 coda): its logits at the six steps of the gate's pin match mlx-lm's `inkling2` modules in f32 within 0.014. Its images go through the folder's own vision tower (`model.vision_tower.*`, unsloth's `inkling2v` projector bit for bit, which `--mmproj` also takes) ([Serve](#serve)), where one picture's frozen tower rows give mlx-lm's 200 picks on the folder at revision 9856dc53 (`gate_metal_inkling2_media`; the pins and the gate hold the folder to that revision's files, and a pick fetches the repo's `main`, which has moved on since: its `config.json` was 3,315 B on 2026-12-08, that revision's 3,196 B). It takes no draft: `--draft` is refused. Until the cache holds it, a pick judges it on its bytes alone (`fit: estimate`) |
 | Ornith-1.5-35B (`ornith-1.5-35b-a3b`) | `Q4_K_M` | [`ornith-ai/Ornith-1.5-35B-A3B-GGUF`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) | runs, unverified, text only: it has Qwen3.6's shapes, and its next-token layer is not read |
 | MiniCPM-V 4.7 35B-A3B (`minicpm-v-4.7-35b-a3b`) | `Q4_K_M` | [`openbmb/MiniCPM-V-4.7-35B-A3B-gguf`](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) | runs, unverified, text only: its `mmproj` is not read. Release 0.3.9 refuses it: `qwen35moe arena: a vocabulary of 248144; the head reads 248320` |
 | Sage-A1.5 (`sage-a1.5`) | `Q4_K_M` | [`InternScience/Sage-A1.5-Q4_K_M-GGUF`](https://huggingface.co/InternScience/Sage-A1.5-Q4_K_M-GGUF) | runs, unverified; no Mac run is recorded on this page. It has Qwen3.6's shapes |
@@ -285,9 +285,10 @@ weights, narrowed from the file's bf16 at load) and the session splices its rows
 image is stretched to the 32-pixel grid as mtmd does it: a 640x400 picture is 20x12 = 240 tokens, mtmd's count.
 `--image-min-tokens N` and `--image-max-tokens N` bound an image's merged tokens (8 and 1,024 unset, 4,096 at most);
 the tower's bytes (its weights, its activations sized for the maximum and the rows of the last 8 images it keeps) are
-taken from the device's room before the session is fitted, and the open prints them. A maximum past 4,096, a limit
-without `--mmproj`, and `--mmproj` beside `--no-mmproj` or beside another family's file are refused with exit 64; an
-image sent to a server started without `--mmproj` gets the server's own 400.
+taken from the device's room before the session is fitted, and the open prints them. A maximum past 4,096, a minimum
+above the maximum, a limit beside `--no-mmproj`, a limit on a start that opens no image tower (a model that takes no
+image, or no projector and no tower found), and `--mmproj` beside `--no-mmproj` or beside another family's file are
+refused with exit 64; an image sent to a server started without `--mmproj` gets the server's own 400.
 
 A request that shares an image with the slot's cached prefix keeps the prompt through the image's block and runs no
 encoder: the prefix rule keys an image by its file's sha256, and a keep never ends inside an image, so its `cache_n`
@@ -301,6 +302,37 @@ parts are not read.
 The saved prompt cache (`--cache-ram`, the slot files) is another store than that kept prefix: on Qwen4 a conversation
 that holds an image keeps no entry in it, the text before the image included, because the byte form carries no image,
 so the whole sequence's save is refused by name (409) and the server notes the skipped copy and goes on.
+
+Inkling 2 Mini (architecture `inkling2`, the MLX folder) takes images the same way with its `inkling2v` projector, the
+`mmproj-BF16.gguf` of [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF); with
+neither `--mmproj` nor `--no-mmproj`, the one such file in the model's folder or in the directory that holds it is
+taken, and a line names it. The tower joins 2x2 patches of 20 pixels into a token (a 480x720 picture is 12x18 = 216
+tokens) on this Mac's GPU, and the image's rows stand in for the embedded rows of its pad ids
+(`<|content_image|><|unused_200054|>`, the pad repeated once a token), each row at the next position as text is (no
+M-RoPE). The refusals and the kept-prefix rule are the Qwen4 rows' above. The limits are the same two flags, and they
+bound the tower a start finds as they bound `--mmproj`'s file (`--image-max-tokens 512` with no `--mmproj` bounds the
+folder's own tower), over the default of the tower that opens: 1 and 1,024 for an Inkling 2 tower found with no
+`--mmproj` (a file beside the model, or the folder's own), 8 and 1,024 for an `--mmproj` file; a flag moves only the
+limit it names. A pick by name asks the folder's tower's bytes of the room with the folder's (929,847,552 B at 1 to 1,024
+tokens [derived: weights 639,352,832 B, activations 214,997,248 B, 8 kept images' rows 75,497,472 B]; `--no-mmproj` asks
+none), so a Mac whose free bytes cannot hold both is refused (80) at `--dry-run`, before the 17 GB fetch. A tower the start
+found itself and refuses (a folder or a sibling file of another width than the text model's) is a refusal that names
+`--no-mmproj`. A follow-up on the same
+conversation keeps the prompt through the image (its `cache_n` is the first prompt's call end, one short of its
+`prompt_n`, the last id being fed by a step). A sequence that holds an image has no byte form here either: a slot save
+answers 409 `Unable to save slot: a sequence that holds 1 image(s) has no byte form…`, a cache-file save 409
+`cache_unsavable`, and the prompt cache's copy is skipped with a `cache skip … no byte form` line; a sequence of text
+alone saves and restores as before. With neither flag and no such file, the folder's own `model.vision_tower.*` tensors
+are the tower (the projector's weights bit for bit) and a line says so; `--no-mmproj` opens text only.
+
+`gate_metal_inkling2_media` runs by hand: `just lab-metal-inkling2-media MODEL` takes the Inkling 2 Mini MLX folder
+(about 17 GB) and the frozen sets `ref_inkling2_vis_taps` and `ref_inkling2_vis_chatids_i1` under `$BLOOMERY_DATA`. It
+feeds the frozen tower rows of one 640x400 picture in llama-server's request and holds the 200 picks to mlx-lm's own
+`inkling2` on the same folder and rows (frozen pins beside the gate, their provenance in `pins/PROVENANCE`; the gate
+runs no mlx), and holds the engine invariants of an image call (the text path bit for bit, a step and a pass alike, no
+cut inside an image, no save of a sequence holding one, a reset leaving no trace). The tower's own gate is
+`just lab-metal-inkling2v-tower MMPROJ [FOLDER]` (with FOLDER, the folder's tower held to the file's). Run both when
+the inkling2 session's image path, `session/media.rs` or the tower changes.
 
 `gate_metal_qwen4_media` runs by hand: `just lab-metal-qwen4-media MODEL MMPROJ` takes the real Qwen4 file and its
 projector (about 20 GB; no fixture holds this model's shapes), so `lab-metal` builds the gate and does not run it, and no
@@ -337,7 +369,7 @@ id a pass, verified in a pass of two rows. The ids are the plain run's; the summ
   by default, at the least of 8 GiB, an eighth of this Mac's memory and half the room the load leaves, and the start line
   says which; `--cache-ram 0` turns it off; a `--draft` start takes it like any other, see `docs/serving.md` section 6). No
   embeddings side model (the 501 of
-  `/v1/embeddings` says the server has none and names no flag). Image input is a Qwen4 file's only, with `--mmproj` (above);
+  `/v1/embeddings` says the server has none and names no flag). Image input is a Qwen4 file's with `--mmproj`, or an Inkling 2 model's (`--mmproj`, else its MLX folder's own tower) (above);
   MiniCPM-V's `mmproj` is not read. The
   server drafts only under `--draft lookup|mtp` (above); a request that samples is never drafted by the MTP layer.
 - On an M5 (Metal 4, GPU family 17 or newer) the device picks the neural accelerators' tensor-op GEMMs for prompts

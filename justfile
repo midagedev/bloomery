@@ -97,7 +97,7 @@ mac-test:
 # PIN(2026-11-02): on an M1 Pro (16-core GPU) at fourteen instances the gate took 1185 s and the mutants step (780 mutants)
 # 5461 s, over the 900 s default, so they run at 1800 and 8400 (each about 1.5 times its wall).
 lab-metal:
-    cargo test -p bloomery-metal --lib --features encode-trace && cargo test -p bloomery-metal --features pipeline-scan,encode-trace --bin metal_scan && cargo test -p bloomery-metal --bin metal_attention_time --bin metal_gemm_time --bin metal_matvec_time --bin generate_metal --bin gate_metal_qwen35moe_kernels --bin gate_metal_qwen35moe_e2e --bin gate_metal_qwen3vl_tower --bin bloomery-serve-metal && cargo build --release -p bloomery-metal --bin gate_metal_device --bin gate_metal_qwen35moe_kernels --bin gate_metal_vit_attn --bin gate_metal_vit_kernels --bin gate_metal_qwen3vl_tower --bin gate_metal_qwen4_media && ./tools/mac-gate.sh gate_metal_device && ./tools/mac-gate.sh gate_metal_vit_attn && ./tools/mac-gate.sh gate_metal_vit_kernels && ./tools/mac-gate.sh gate_metal_qwen3vl_tower && BLOOMERY_GATE_BOUND=1800 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels && BLOOMERY_GATE_BOUND=8400 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels --mutants-all
+    cargo test -p bloomery-metal --lib --features encode-trace && cargo test -p bloomery-metal --features pipeline-scan,encode-trace --bin metal_scan && cargo test -p bloomery-metal --bin metal_attention_time --bin metal_gemm_time --bin metal_matvec_time --bin generate_metal --bin gate_metal_qwen35moe_kernels --bin gate_metal_qwen35moe_e2e --bin gate_metal_qwen3vl_tower --bin gate_metal_inkling2v_tower --bin gate_metal_inkling2_media --bin bloomery-serve-metal && cargo build --release -p bloomery-metal --bin gate_metal_device --bin gate_metal_qwen35moe_kernels --bin gate_metal_vit_attn --bin gate_metal_vit_kernels --bin gate_metal_qwen3vl_tower --bin gate_metal_inkling2v_tower --bin gate_metal_qwen4_media && ./tools/mac-gate.sh gate_metal_device && ./tools/mac-gate.sh gate_metal_vit_attn && ./tools/mac-gate.sh gate_metal_vit_kernels && ./tools/mac-gate.sh gate_metal_qwen3vl_tower && BLOOMERY_GATE_BOUND=1800 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels && BLOOMERY_GATE_BOUND=8400 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels --mutants-all
 
 # The Qwen4 media hook's gate on an Apple Silicon Mac: gate_metal_qwen4_media over a Qwen4-35B-A3B GGUF (MODEL, its
 # first shard) and its qwen3vl_merger projector (MMPROJ), one session opened once — no image leaves the text path bit
@@ -109,6 +109,29 @@ lab-metal:
 # step and no landing batch (the box has no Metal device) runs it.
 lab-metal-qwen4-media MODEL MMPROJ:
     cargo build --release -p bloomery-metal --bin gate_metal_qwen4_media && ./tools/mac-gate.sh gate_metal_qwen4_media --model {{MODEL}} --mmproj {{MMPROJ}}
+
+# The Inkling 2 media hook's gate on an Apple Silicon Mac: gate_metal_inkling2_media over an Inkling 2 Mini file (MODEL,
+# the MLX folder) fed the oracle's frozen tower rows (ref_inkling2_vis_taps `vis-640x400/embd`) in the oracle's request
+# (ref_inkling2_vis_chatids_i1), both read under $BLOOMERY_DATA, one session opened once: the picks of mlx-lm's own
+# inkling2 on the same folder and rows (tools/mlx-ink2-media.py, the pins beside the gate) by the margin rule, the text
+# path bit for bit with media on, a step and a pass put the rows in alike, a cut never lands inside an image, a sequence
+# holding one is not saved, a reset or a cut to the image's start leaves no trace. The tower is not in it (the tower
+# gate's); run by hand, on a Mac with the folder (about 17.3 GB), when the inkling2 session's image path or
+# session/media.rs changes: no lab-metal step and no landing batch (the box has no Metal device) runs it.
+lab-metal-inkling2-media MODEL:
+    cargo build --release -p bloomery-metal --bin gate_metal_inkling2_media && ./tools/mac-gate.sh gate_metal_inkling2_media --model {{MODEL}}
+
+# The Inkling 2 image tower's gate on an Apple Silicon Mac: gate_metal_inkling2v_tower over the Mini's projector (MMPROJ,
+# mmproj-BF16.gguf, held to the sets' sha256) against llama.cpp mainline's mtmd tower (ref_inkling2_vis_taps and its
+# CPU twin under $BLOOMERY_DATA): the verdict shown to fail on the twin's rows with one fact flipped (no device), the
+# load figures, the refusals, one command buffer and bit-identical encodes, and 27 nodes of five images within the CUDA
+# tower gate's pins. FOLDER, an Inkling 2 MLX folder (optional), adds the folder's own tower: its weights the file's
+# bit for bit on the host (shown to fail with its patch relayout skipped) and its rows the file's tower's on the device.
+# No fixture holds this projector, so the recipe takes the real file by path; `lab-metal` builds the gate and runs its
+# verdict tests only. Run by hand when vision/inkling2v or kernels/vit.metal changes (7 s a run after the build, with
+# the folder, 2026-12-08 on an M4 Pro).
+lab-metal-inkling2v-tower MMPROJ FOLDER="":
+    cargo build --release -p bloomery-metal --bin gate_metal_inkling2v_tower && ./tools/mac-gate.sh gate_metal_inkling2v_tower --mmproj {{MMPROJ}} {{ if FOLDER == "" { "" } else { "--folder " + FOLDER } }}
 
 # The host crates' tests on an x86_64 Windows host under Git Bash, their cfg(windows) arms with them: tools/win-gate.sh
 # refuses any other host by name and hands the call to tools/gate.sh (the build and run bounds, the exit code). Plain

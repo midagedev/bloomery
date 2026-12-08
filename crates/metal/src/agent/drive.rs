@@ -148,6 +148,7 @@ fn begin(
         image: image_bytes(&args)?,
         mx8: args.mx8,
         cache: flags::cache_asked(&args),
+        bounds: args.image_bounds.named(),
     };
     let target = agent.model.as_deref().map(target_of).transpose()?;
     if let (Some(target), Some(_)) = (&target, &args.model) {
@@ -157,8 +158,14 @@ fn begin(
         ));
     }
     if agent.recommend {
-        return recommend(world, out, &agent, target.as_ref(), &wants).map(Prepared::Done);
+        return recommend(world, out, &agent, target.as_ref(), &wants, &args).map(Prepared::Done);
     }
+    // A start by name judges the room for what it opens beside the session, the model's own
+    // image tower among it.
+    let wants = match &target {
+        Some(target) => wants_of(&wants, &args, target)?,
+        None => wants,
+    };
     flags::check_files(&args)?;
     if agent.dry_run {
         let Some(target) = &target else {
@@ -269,6 +276,7 @@ fn recommend(
     agent: &Agent,
     named: Option<&Target>,
     wants: &Wants,
+    args: &Args,
 ) -> Result<u8, Refusal> {
     let machine = world.machine()?;
     let targets: Vec<Target> = match named {
@@ -283,7 +291,8 @@ fn recommend(
     };
     let mut entries = Vec::new();
     for target in &targets {
-        let (outcome, _) = choose(world, target, &machine, wants)?;
+        let wants = wants_of(wants, args, target)?;
+        let (outcome, _) = choose(world, target, &machine, &wants)?;
         entries.push(pick::model_json(target.model, &outcome));
     }
     print_models(out, agent.json, &machine, &entries, None);
@@ -531,9 +540,33 @@ fn with_smaller(refusal: Refusal, next_smaller: Option<&str>) -> Refusal {
     }
 }
 
+/// `wants` as a start of `target` asks it: for a catalog model whose folder holds its own image
+/// tower ([`pick::Model::opens_folder_tower`]) and a start with no `--mmproj` and no
+/// `--no-mmproj`, the bytes that tower takes beside the session at the limits the flags give over
+/// its default, so the pick, the plan of each row, the fit check and every refusal judge the room
+/// the open will ([`Wants::room_in`]), and a room under the folder's bytes and the tower's is
+/// refused before the fetch, not after it. The folder is not on disk at the pick, so the bytes
+/// are the Mini's tower's from its fixed shape ([`mini_device_bytes`]).
+fn wants_of(wants: &Wants, args: &Args, target: &Target) -> Result<Wants, Refusal> {
+    if wants.image.is_some() || args.no_mmproj || !target.model.opens_folder_tower() {
+        return Ok(*wants);
+    }
+    let unsupported = |e: String| Refusal::new(Code::Unsupported, e);
+    let limits = args
+        .image_bounds
+        .over(crate::vision::inkling2v::default_limits())
+        .map_err(|e| Refusal::new(Code::Usage, e))?;
+    let bytes = crate::vision::inkling2v::seat::mini_device_bytes(limits).map_err(unsupported)?;
+    Ok(Wants {
+        image: Some(bytes),
+        ..*wants
+    })
+}
+
 /// The bytes the image tower of `--mmproj` takes on the device beside the session, read from the
-/// encoder file's header (`vision::seat::device_bytes`); `None` without `--mmproj`. A file that
-/// is not there is `no-model`, one the seat cannot read `unsupported`, both by name.
+/// encoder file's header by its projector type (`vision::inkling2v::seat::device_bytes` for an
+/// `inkling2v` file, `vision::seat::device_bytes` for every other); `None` without `--mmproj`. A
+/// file that is not there is `no-model`, one the seat cannot read `unsupported`, both by name.
 fn image_bytes(args: &flags::Args) -> Result<Option<u64>, Refusal> {
     let Some(image) = &args.image else {
         return Ok(None);
@@ -544,9 +577,19 @@ fn image_bytes(args: &flags::Args) -> Result<Option<u64>, Refusal> {
             format!("--mmproj {}: no such file", image.mmproj.display()),
         ));
     }
-    crate::vision::seat::device_bytes(&image.mmproj, image.limits)
-        .map(Some)
-        .map_err(|e| Refusal::new(Code::Unsupported, e))
+    let unsupported = |e: String| Refusal::new(Code::Unsupported, e);
+    let file = gguf::Gguf::open(&image.mmproj)
+        .map_err(|e| unsupported(format!("--mmproj {}: {e}", image.mmproj.display())))?;
+    let inkling = vision::arch::projector_type(&file)
+        .map_err(|e| unsupported(format!("--mmproj {}: {e}", image.mmproj.display())))?
+        == vision::arch::inkling2v::PROJECTOR_TYPE;
+    drop(file);
+    let bytes = if inkling {
+        crate::vision::inkling2v::seat::device_bytes(&image.mmproj, image.limits)
+    } else {
+        crate::vision::seat::device_bytes(&image.mmproj, image.limits)
+    };
+    bytes.map(Some).map_err(unsupported)
 }
 
 #[cfg(test)]
@@ -1083,6 +1126,73 @@ mod tests {
         let (done, out) = start(&mut tight, "--model inkling-2-mini --dry-run --json");
         assert_eq!(done, Some(80), "{:?}", out.stderr);
         assert!(!tight.calls.contains(&"resolve"), "{:?}", tight.calls);
+    }
+
+    /// A start by the Inkling name opens the model folder's own image tower beside the session, so
+    /// the pick asks the tower's bytes of the room as a `--mmproj` start does: a Mac whose free
+    /// bytes are one under the folder's and the tower's is refused (`no-fit`, 80) at the dry run
+    /// and at a start, before anything is fetched; at exactly their sum it picks. `--no-mmproj`
+    /// asks no tower, a smaller `--image-max-tokens` a smaller one (the tower's bytes follow its
+    /// limits), and a recommend over every model gives the Inkling row the tower and no other row
+    /// any. Mutant: the tower left out of the wants (a room between the folder and the folder with
+    /// the tower passes the dry run and is refused after the 17 GB fetch).
+    #[test]
+    fn an_inkling_start_asks_its_folder_tower_of_the_room_before_the_fetch() {
+        let target = Target::parse("inkling-2-mini").expect("a model");
+        let need = target.model.rows[0].bytes;
+        let tower = crate::vision::inkling2v::seat::mini_device_bytes(
+            crate::vision::inkling2v::default_limits(),
+        )
+        .expect("the Mini's tower");
+        assert_eq!(tower, 929_847_552, "the figure the review derived");
+        let tight = need + tower - 1;
+        for mode in ["--dry-run --json", "--port 0"] {
+            let mut fake = Fake::new(tight);
+            let (done, out) = start(&mut fake, &format!("--model inkling-2-mini {mode}"));
+            assert_eq!(done, Some(80), "{mode}: {:?}", out.stderr);
+            assert!(!fake.calls.contains(&"resolve"), "{mode}: {:?}", fake.calls);
+            assert!(
+                fake.planned.iter().all(|(_, w)| w.image == Some(tower)),
+                "{mode}: {:?}",
+                fake.planned
+            );
+        }
+        let mut exact = Fake::new(need + tower);
+        let (done, out) = start(&mut exact, "--model inkling-2-mini --dry-run --json");
+        assert_eq!(done, Some(0), "{:?}", out.stderr);
+        assert_eq!(document(&out)["models"][0]["pick"]["variant"], "mlx-4bit");
+        // No tower: the folder's own bytes are the whole ask.
+        let mut text = Fake::new(tight);
+        let (done, out) = start(
+            &mut text,
+            "--model inkling-2-mini --no-mmproj --dry-run --json",
+        );
+        assert_eq!(done, Some(0), "{:?}", out.stderr);
+        assert!(text.planned.iter().all(|(_, w)| w.image.is_none()));
+        // The limits move the tower's bytes: at 256 tokens it is smaller than at 1,024.
+        let mut small = Fake::new(tight);
+        let (done, out) = start(
+            &mut small,
+            "--model inkling-2-mini --image-max-tokens 256 --dry-run --json",
+        );
+        assert_eq!(done, Some(0), "{:?}", out.stderr);
+        let at_256 = small.planned[0].1.image.expect("a tower");
+        assert!(at_256 < tower, "{at_256} against {tower}");
+        assert_eq!(small.planned[0].1.bounds, Some("--image-max-tokens"));
+        // Every model of a recommend: the Inkling row is planned with the tower, no other row is.
+        let mut all = Fake::new(64 * GB);
+        let (done, out) = start(&mut all, "--recommend --json");
+        assert_eq!(done, Some(0), "{:?}", out.stderr);
+        assert!(all.planned.iter().any(|(_, w)| w.image == Some(tower)));
+        assert!(
+            all.planned
+                .iter()
+                .all(|(_, w)| w.image.is_none() || w.image == Some(tower))
+        );
+        let mut other = Fake::new(64 * GB);
+        let (done, out) = start(&mut other, "--recommend --json --model qwen3-coder");
+        assert_eq!(done, Some(0), "{:?}", out.stderr);
+        assert!(other.planned.iter().all(|(_, w)| w.image.is_none()));
     }
 
     /// A dry run is of a catalog model: with no name it is a usage refusal that points at
@@ -1883,6 +1993,7 @@ mod tests {
             image: None,
             mx8: Some("rows"),
             cache: None,
+            bounds: None,
         };
         assert_eq!(fake.planned, [("mlx-4bit", wants)]);
         assert_eq!(fake.fitted, Some((wants, 64 * GB)));

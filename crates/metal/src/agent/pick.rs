@@ -105,6 +105,17 @@ impl Model {
             .find(|row| row.variant.eq_ignore_ascii_case(variant))
     }
 
+    /// Whether a start of this model by name opens its own image tower beside the session: every
+    /// row is a folder in [`super::rows::FOLDER_TOWER`], so the pick asks the tower's bytes of the
+    /// room before it fetches the folder.
+    #[must_use]
+    pub fn opens_folder_tower(&self) -> bool {
+        !self.rows.is_empty()
+            && self.rows.iter().all(|row| {
+                row.kind == Kind::Folder && super::rows::FOLDER_TOWER.contains(&row.repo)
+            })
+    }
+
     fn answers_to(&self, name: &str) -> bool {
         self.name.eq_ignore_ascii_case(name)
             || self

@@ -1,0 +1,27 @@
+# The provenance of inkling2-media.txt and inkling2-media-text.txt: one mlx-lm run each, 200 steps,
+# on this repo's tools/mlx-ink2-media.py, under the Mac's device lock. Frozen: the gate reads
+# the picks and margins from the pin files and never imports or runs mlx. The gate reads the
+# `file` lines: the folder `--model` names must hold every one of them at its size, and each
+# file under 64 MiB with its sha256 (the shards' hashes are the record). Every other line is
+# the record.
+date 2026-12-08 21:06:54 to 21:07:17 +09:00
+machine Mac16,7 (Apple M4 Pro, 48 GB), macOS 27.2.1
+mlx-lm 0.32.3.dev26+g0c4c99192 from git https://github.com/ml-explore/mlx-lm.git commit 0c4c99192230f1943dd468d297f0b8a64ae7b7c2 (refs/pull/2086/head)
+mlx 0.32.4, mlx-metal 0.32.4, Python 3.12.11
+tool tools/mlx-ink2-media.py sha256 68a6d9f5827e4cf67e049144fcc4f04f6de9f603cd36c0f3054ad6bd0edcf20e
+command <venv>/bin/python tools/mlx-ink2-media.py <folder> --data <BLOOMERY_DATA> --steps 200 --out inkling2-media.txt
+command <venv>/bin/python tools/mlx-ink2-media.py <folder> --data <BLOOMERY_DATA> --steps 200 --text --out inkling2-media-text.txt
+model mlx-community/Inkling-2-Mini-4bit revision 9856dc53edead71405f8348930937c3638ff21a2 (every file of <folder>)
+file 53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc 6868 chat_template.jinja
+file 0c72c706ad94ff52d4e4c8585e15bcc98eaa964db6143e2a62dc3d809acd8a71 3196 config.json
+file a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7 98 generation_config.json
+file 2e51f82d978af1ee86e899f6a20ab1e13ea16256d2f7c435cc200680d688d8ec 5333674617 model-00001-of-00004.safetensors
+file 34055bc7f80403eae61911ea47ede7fb3ccf5bce098472f940606bf9945a73a3 5031793948 model-00002-of-00004.safetensors
+file 99fff9b3a485daee7dbf309caf77b2805cab6d7e529efee2b9f090ec439c8eb7 4978917244 model-00003-of-00004.safetensors
+file 760cbed0fa51b69be20427da7cb1953043b664da717cc4413836468c8dbe3685 1963940474 model-00004-of-00004.safetensors
+file 6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5 160693 model.safetensors.index.json
+file 2090107583ef1cd15a08cb644e3218dafe62f29dbadf5c8026839d13b8b24dde 2882 tokenizer_config.json
+file 7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6 26178678 tokenizer.json
+rows ref_inkling2_vis_taps vis-640x400_embd.0.f32 sha256 48daaf581b5a8f9b82933c04aaf34f41f39108e1271f58402863078aba3a6055 (the image pin's rows_sha256)
+ids ref_inkling2_vis_chatids_i1 ids.0.i32 sha256 a52b911740e5f1eabf899f9694455f1d7ca05ce48d7155a8038fb8d0613f36f8 (the image pin's ids_sha256)
+sets ref_inkling2_vis_taps MANIFEST.tsv sha256 7fe5129b4915cef745f979be678cdd486b549747517d2d62e811a354eefbd05a; ref_inkling2_vis_chatids_i1 MANIFEST.tsv sha256 98eb47bf391bcd01914325dd31f0338060a3568236fce450db8ba17009d8330d

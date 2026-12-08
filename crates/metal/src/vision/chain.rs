@@ -51,7 +51,7 @@ pub(crate) const LAUNCHES_TAIL: usize = 6;
 pub const LAYER_TOWER: u32 = 0xFF00;
 
 /// The merger's layer: past every block's (the tower's 27 and room for a wider one).
-const LAYER_MERGER: u32 = LAYER_TOWER + 1 + 64;
+pub(crate) const LAYER_MERGER: u32 = LAYER_TOWER + 1 + 64;
 
 /// The rows of a forced step as binary16 bits, the tower's operand type: the first value that is
 /// not finite, or that binary16 rounds to an infinity (a finite magnitude of 65520 or more), is
@@ -178,24 +178,29 @@ impl Encoded<'_> {
     }
 }
 
-/// The pipelines the tower launches: the dense-f16 GEMM, the pointwise passes, the attention
+/// The pipelines a tower launches: the dense-f16 GEMM, the pointwise passes, the attention
 /// of the tower's head width, and the bias add. Not part of [`crate::kernels::Kernels`]: a
 /// session without images builds none of them.
 pub struct TowerKernels {
-    gemm: DenseGemm,
-    vit: VitKernels,
-    attn: VitAttn,
+    pub(crate) gemm: DenseGemm,
+    pub(crate) vit: VitKernels,
+    pub(crate) attn: VitAttn,
     bias: Pipeline,
 }
 
 impl TowerKernels {
-    /// The pipelines of `library`, the device's main one; a head of [`HEAD_DIM`] values, and a
-    /// name that is missing refused by name.
+    /// The pipelines of `library`, the device's main one; a head of [`HEAD_DIM`] values (the
+    /// Qwen3-VL tower's), and a name that is missing refused by name.
     pub fn new(library: &Library) -> Result<Self, DeviceError> {
+        Self::with_head(library, HEAD_DIM)
+    }
+
+    /// [`TowerKernels::new`] with the attention of heads of `head_dim` values.
+    pub fn with_head(library: &Library, head_dim: usize) -> Result<Self, DeviceError> {
         Ok(Self {
             gemm: DenseGemm::new(library)?,
             vit: VitKernels::new(library)?,
-            attn: VitAttn::new(library, HEAD_DIM)?,
+            attn: VitAttn::new(library, head_dim)?,
             bias: library.pipeline("bias_rows")?,
         })
     }
@@ -203,7 +208,7 @@ impl TowerKernels {
     /// `y[r] += bias[r's column]` over `rows` f32 rows: `kernels/bias.metal`'s `bias_rows`,
     /// one thread a float4. The row stride and the width are multiples of four, the bias
     /// `cols` values on 16 bytes.
-    fn bias_rows(
+    pub(crate) fn bias_rows(
         &self,
         encoder: &mut ComputeEncoder<'_>,
         y: WindowMut<'_, f32, MetalDevice>,
@@ -266,10 +271,10 @@ impl TowerKernels {
 
 /// The command buffers a chain runs in: one open across the launches, ended and waited for at
 /// a tap and at the end. A launch that refuses leaves the open buffer uncommitted.
-struct Recorder<'a> {
-    device: &'a MetalDevice,
-    stream: &'a MetalStream,
-    fault: &'a MetalFaultWord,
+pub(crate) struct Recorder<'a> {
+    pub(crate) device: &'a MetalDevice,
+    pub(crate) stream: &'a MetalStream,
+    pub(crate) fault: &'a MetalFaultWord,
     pending: Option<Recording<'a>>,
     stamps: Option<GpuStamps>,
     dispatches: usize,
@@ -277,7 +282,11 @@ struct Recorder<'a> {
 }
 
 impl<'a> Recorder<'a> {
-    fn new(device: &'a MetalDevice, stream: &'a MetalStream, fault: &'a MetalFaultWord) -> Self {
+    pub(crate) fn new(
+        device: &'a MetalDevice,
+        stream: &'a MetalStream,
+        fault: &'a MetalFaultWord,
+    ) -> Self {
         Self {
             device,
             stream,
@@ -290,7 +299,7 @@ impl<'a> Recorder<'a> {
     }
 
     /// Encode `f`'s launches into the open buffer, opening one when none is.
-    fn launch(
+    pub(crate) fn launch(
         &mut self,
         f: impl FnOnce(&mut ComputeEncoder<'_>) -> Result<(), DeviceError>,
     ) -> Result<(), TowerError> {
@@ -317,7 +326,7 @@ impl<'a> Recorder<'a> {
     }
 
     /// Commit the open buffer, if one is open, and wait for the stream.
-    fn flush(&mut self) -> Result<(), TowerError> {
+    pub(crate) fn flush(&mut self) -> Result<(), TowerError> {
         if let Some(open) = self.pending.take() {
             self.stream.submit(open)?;
             self.stream.sync()?;
@@ -326,19 +335,37 @@ impl<'a> Recorder<'a> {
     }
 
     /// The end of the chain: the open buffer committed and waited for, and what the chain took.
-    fn finish(mut self) -> Result<(usize, usize, Option<GpuStamps>), TowerError> {
+    pub(crate) fn finish(mut self) -> Result<(usize, usize, Option<GpuStamps>), TowerError> {
         self.flush()?;
         Ok((self.dispatches, self.buffers, self.stamps))
     }
 
     /// Hand the first `rows · cols` f32 values of the buffer `which` names of the scratch to
     /// `taps` under `name`, when it asks: the open buffer ends and the stream waits first.
-    fn tap32(
+    pub(crate) fn tap32<S>(
         &mut self,
-        s: &mut Scratch,
+        s: &mut S,
         taps: &mut dyn TapSink,
         name: &str,
-        which: fn(&Scratch) -> &MetalBuffer<f32>,
+        which: fn(&S) -> &MetalBuffer<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), TowerError> {
+        self.tap32_at(s, taps, name, which, 0, rows, cols)
+    }
+
+    /// [`Recorder::tap32`] of the rows from row `first` on.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one tap's inputs, each named (scratch, sink, name, buffer, first row, shape)"
+    )]
+    pub(crate) fn tap32_at<S>(
+        &mut self,
+        s: &mut S,
+        taps: &mut dyn TapSink,
+        name: &str,
+        which: fn(&S) -> &MetalBuffer<f32>,
+        first: usize,
         rows: usize,
         cols: usize,
     ) -> Result<(), TowerError> {
@@ -347,19 +374,19 @@ impl<'a> Recorder<'a> {
         }
         self.flush()?;
         let mut values = vec![0f32; rows * cols];
-        let window = which(s).window(Elems(0), Elems(rows * cols))?;
+        let window = which(s).window(Elems(first * cols), Elems(rows * cols))?;
         self.device.read(self.stream, window, &mut values)?;
         taps.take_f32(name, cols, values);
         Ok(())
     }
 
     /// [`Recorder::tap32`] of binary16 rows: their bits.
-    fn tap16(
+    pub(crate) fn tap16<S>(
         &mut self,
-        s: &mut Scratch,
+        s: &mut S,
         taps: &mut dyn TapSink,
         name: &str,
-        which: fn(&Scratch) -> &MetalBuffer<u16>,
+        which: fn(&S) -> &MetalBuffer<u16>,
         rows: usize,
         cols: usize,
     ) -> Result<(), TowerError> {
@@ -377,24 +404,107 @@ impl<'a> Recorder<'a> {
 
 /// One dense-f16 GEMM of the chain: the operands as buffers and counts, the windows cut inside
 /// the launch.
-struct Gemm<'a> {
+pub(crate) struct Gemm<'a> {
     /// The operand: binary16 rows `x_stride` apart, at element `x_at` of the buffer.
-    x: &'a MetalBuffer<u16>,
-    x_at: usize,
-    x_stride: usize,
+    pub(crate) x: &'a MetalBuffer<u16>,
+    pub(crate) x_at: usize,
+    pub(crate) x_stride: usize,
     /// The weight: `rows × cols` binary16 words.
-    w: &'a MetalBuffer<u16>,
+    pub(crate) w: &'a MetalBuffer<u16>,
     /// The output's columns (the weight's rows) and the input's columns.
-    rows: usize,
-    cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
     /// The activation rows: the output's rows.
-    acts: usize,
+    pub(crate) acts: usize,
     /// The output: f32 rows `y_stride` apart, at element `y_at` of the buffer.
-    y: &'a mut MetalBuffer<f32>,
+    pub(crate) y: &'a mut MetalBuffer<f32>,
+    pub(crate) y_at: usize,
+    pub(crate) y_stride: usize,
+    pub(crate) mode: GemmMode,
+    pub(crate) layer: u32,
+}
+
+/// One GEMM: the windows cut here, inside the launch.
+pub(crate) fn gemm(
+    gemm: &DenseGemm,
+    rec: &mut Recorder<'_>,
+    a: Gemm<'_>,
+) -> Result<(), TowerError> {
+    let fault = rec.fault;
+    rec.launch(move |encoder| {
+        gemm.launch(
+            encoder,
+            DenseGemmParams {
+                rows: a.rows,
+                cols: a.cols,
+                acts: a.acts,
+                weights: a.w.whole()?.cast::<u8>()?,
+                x: GemmX::F16 {
+                    x: a.x
+                        .window(Elems(a.x_at), Elems((a.acts - 1) * a.x_stride + a.cols))?,
+                    stride: a.x_stride,
+                },
+                y: a.y
+                    .window_mut(Elems(a.y_at), Elems((a.acts - 1) * a.y_stride + a.rows))?,
+                y_stride: a.y_stride,
+                mode: a.mode,
+                fault,
+                layer: a.layer,
+            },
+        )
+    })
+}
+
+/// One bias add into `rows` f32 rows of `y` from element `y_at`, `y_stride` apart.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one launch's inputs, each named (kernels, recorder, rows, stride, bias, shape)"
+)]
+pub(crate) fn bias(
+    k: &TowerKernels,
+    rec: &mut Recorder<'_>,
+    y: &mut MetalBuffer<f32>,
     y_at: usize,
     y_stride: usize,
-    mode: GemmMode,
-    layer: u32,
+    bias: &MetalBuffer<f32>,
+    rows: usize,
+    cols: usize,
+) -> Result<(), TowerError> {
+    rec.launch(|encoder| {
+        k.bias_rows(
+            encoder,
+            y.window_mut(Elems(y_at), Elems(rows * y_stride))?,
+            y_stride,
+            bias.whole()?,
+            rows,
+            cols,
+        )
+    })
+}
+
+/// The result of a finished chain over the rows' window.
+pub(crate) fn encoded(
+    window: Window<'_, f32, MetalDevice>,
+    tokens: usize,
+    dispatches: usize,
+    buffers: usize,
+    stamps: Option<GpuStamps>,
+    out_dim: usize,
+) -> Result<Encoded<'_>, TowerError> {
+    let (at, len) = (window.byte_range()?.start, window.len());
+    // SAFETY: `window` is a window of a live buffer — it borrows it for as long as the
+    // result does — and its elements are the `len` at byte `at`: the window's own range,
+    // which `Buffer::window` checked. The pages are only read through `as_slice`.
+    let pages = unsafe { window.raw().pages::<f32>(at, len)? };
+    Ok(Encoded {
+        window,
+        pages,
+        tokens,
+        out_dim,
+        dispatches,
+        buffers,
+        stamps,
+    })
 }
 
 /// The weights and the pipelines the chain launches, and what the hyperparameters fix.
@@ -457,7 +567,7 @@ impl Chain {
             return Err(TowerError::Fault(fault));
         }
         let rows = s.rows.window(Elems(0), Elems(tokens * hp.out_dim))?;
-        Self::encoded(rows, tokens, dispatches, buffers, stamps, hp.out_dim)
+        encoded(rows, tokens, dispatches, buffers, stamps, hp.out_dim)
     }
 
     /// The chain after the last block on the reference's own final-norm output: `vit` as
@@ -487,59 +597,12 @@ impl Chain {
             return Err(TowerError::Fault(fault));
         }
         let rows = s.rows.window(Elems(0), Elems(tokens * hp.out_dim))?;
-        Self::encoded(rows, tokens, dispatches, buffers, stamps, hp.out_dim)
-    }
-
-    /// The result of a finished chain over the rows' window.
-    fn encoded(
-        window: Window<'_, f32, MetalDevice>,
-        tokens: usize,
-        dispatches: usize,
-        buffers: usize,
-        stamps: Option<GpuStamps>,
-        out_dim: usize,
-    ) -> Result<Encoded<'_>, TowerError> {
-        let (at, len) = (window.byte_range()?.start, window.len());
-        // SAFETY: `window` is a window of a live buffer — it borrows it for as long as the
-        // result does — and its elements are the `len` at byte `at`: the window's own range,
-        // which `Buffer::window` checked. The pages are only read through `as_slice`.
-        let pages = unsafe { window.raw().pages::<f32>(at, len)? };
-        Ok(Encoded {
-            window,
-            pages,
-            tokens,
-            out_dim,
-            dispatches,
-            buffers,
-            stamps,
-        })
+        encoded(rows, tokens, dispatches, buffers, stamps, hp.out_dim)
     }
 
     /// One GEMM: the windows cut here, inside the launch.
     fn gemm(&self, rec: &mut Recorder<'_>, a: Gemm<'_>) -> Result<(), TowerError> {
-        let (gemm, fault) = (&self.k.gemm, rec.fault);
-        rec.launch(move |encoder| {
-            gemm.launch(
-                encoder,
-                DenseGemmParams {
-                    rows: a.rows,
-                    cols: a.cols,
-                    acts: a.acts,
-                    weights: a.w.whole()?.cast::<u8>()?,
-                    x: GemmX::F16 {
-                        x: a.x
-                            .window(Elems(a.x_at), Elems((a.acts - 1) * a.x_stride + a.cols))?,
-                        stride: a.x_stride,
-                    },
-                    y: a.y
-                        .window_mut(Elems(a.y_at), Elems((a.acts - 1) * a.y_stride + a.rows))?,
-                    y_stride: a.y_stride,
-                    mode: a.mode,
-                    fault,
-                    layer: a.layer,
-                },
-            )
-        })
+        gemm(&self.k.gemm, rec, a)
     }
 
     /// One bias add into f32 rows of a buffer.
@@ -548,21 +611,11 @@ impl Chain {
         rec: &mut Recorder<'_>,
         y: &mut MetalBuffer<f32>,
         y_stride: usize,
-        bias: &MetalBuffer<f32>,
+        b: &MetalBuffer<f32>,
         rows: usize,
         cols: usize,
     ) -> Result<(), TowerError> {
-        let kernels = &self.k;
-        rec.launch(|encoder| {
-            kernels.bias_rows(
-                encoder,
-                y.window_mut(Elems(0), Elems(rows * y_stride))?,
-                y_stride,
-                bias.whole()?,
-                rows,
-                cols,
-            )
-        })
+        bias(&self.k, rec, y, 0, y_stride, b, rows, cols)
     }
 
     /// The chain before the first block on the `n` patches of a `grid`: the position rows into

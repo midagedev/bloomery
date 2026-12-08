@@ -6,9 +6,13 @@
 //!
 //! Image input is llama-server's spelling ([`ImageFlags`]): `--mmproj FILE` takes images with
 //! that encoder file, `--no-mmproj` takes none, and `--image-min-tokens N` / `--image-max-tokens
-//! N` bound the merged tokens an image takes, over 8 and [`IMAGE_MAX_DEFAULT`]. A maximum past
-//! [`IMAGE_MAX_CAP`], limits with no encoder file, and `--mmproj` beside `--no-mmproj` are
-//! refused by name.
+//! N` bound the merged tokens an image takes ([`ImageBounds`]), over 8 and
+//! [`IMAGE_MAX_DEFAULT`] for an `--mmproj` file and over the default of the tower a start finds
+//! when it is given no file (an Inkling 2 tower: 1 and 1,024). A maximum past [`IMAGE_MAX_CAP`],
+//! a minimum above the maximum, bounds beside `--no-mmproj` and `--mmproj` beside `--no-mmproj`
+//! are refused by name at the parse; bounds that reach a start with no tower to bound are
+//! refused at the start ([`ImageBounds::unused`], and the fit check for a family that takes no
+//! image).
 
 use std::path::{Path, PathBuf};
 
@@ -46,10 +50,12 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
   -m PATH                   a GGUF file (its first shard) or a checkpoint folder; --hf REPO is fetched into the cache
   --draft lookup            serves the n-gram lookup draft (no sidecar), two rows a pass
   --draft mtp [--mtp SIDECAR] serves the MTP draft layer (explicit sidecar or unambiguous sibling), two rows a pass
-  --mmproj FILE             takes images with the encoder file (a qwen3vl_merger projector, a Qwen4 model;
-                            omitting both --mmproj and --no-mmproj auto-discovers an unambiguous sibling projector);
-                            --image-min-tokens and --image-max-tokens bound an image's tokens (8 and 1024
-                            unset, at most 4096)
+  --mmproj FILE             takes images with the encoder file (a qwen3vl_merger projector for a Qwen4 model, an
+                            inkling2v one for Inkling 2); omitting both --mmproj and --no-mmproj auto-discovers an
+                            unambiguous sibling projector, else an Inkling 2 MLX folder's own tower; --no-mmproj
+                            takes none; --image-min-tokens and --image-max-tokens bound an image's tokens, the
+                            encoder file's and a discovered tower's (unset: 8 and 1024, but 1 and 1024 for an Inkling 2
+                            tower found with no --mmproj; at most 4096)
   --ctx (--ctx-size, -c) defaults to the smaller of 32768 and the file's context_length,
   cut to the largest that fits the device's free bytes
   --checkpoint-budget SIZE  host bytes one sequence's checkpoints may hold, 512M, 4G or a byte count; default 4G
@@ -192,6 +198,77 @@ pub const IMAGE_MIN_DEFAULT: usize = 8;
 /// The largest `--image-max-tokens` this server takes: mtmd's own maximum for the projector.
 pub const IMAGE_MAX_CAP: usize = 4096;
 
+/// `--image-min-tokens` and `--image-max-tokens` as given, each unset until a flag says: the
+/// bounds of an image's merged tokens, kept whichever tower a start opens (the `--mmproj` file's,
+/// a sibling file's, the model folder's own) and resolved over that tower's default
+/// ([`ImageBounds::over`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageBounds {
+    pub min: Option<usize>,
+    pub max: Option<usize>,
+}
+
+impl ImageBounds {
+    /// Whether either flag was given.
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.min.is_some() || self.max.is_some()
+    }
+
+    /// The flags given, as the words a refusal names them in.
+    #[must_use]
+    pub fn named(&self) -> Option<&'static str> {
+        match (self.min.is_some(), self.max.is_some()) {
+            (false, false) => None,
+            (true, false) => Some("--image-min-tokens"),
+            (false, true) => Some("--image-max-tokens"),
+            (true, true) => Some("--image-min-tokens and --image-max-tokens"),
+        }
+    }
+
+    /// What the flags say alone, with no tower's default to read them against: a maximum past
+    /// [`IMAGE_MAX_CAP`], a count of 0 and a minimum above the maximum, each refused by name.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(max) = self.max
+            && max > IMAGE_MAX_CAP
+        {
+            return Err(format!(
+                "--image-max-tokens {max}: past this server's cap of {IMAGE_MAX_CAP} tokens an image \
+                 (mtmd's maximum for the projector)"
+            ));
+        }
+        let min = self.min.unwrap_or(1);
+        TokenLimits::new(min, self.max.unwrap_or(min.max(1)))
+            .map(|_| ())
+            .map_err(|e| format!("--image-min-tokens/--image-max-tokens: {e}"))
+    }
+
+    /// The limits a tower opens at: the flags given over `default`, the tower's own. A flag that
+    /// leaves the pair out of order against the default (a maximum under the default's minimum) is
+    /// refused by name.
+    pub fn over(&self, default: TokenLimits) -> Result<TokenLimits, String> {
+        self.check()?;
+        TokenLimits::new(
+            self.min.unwrap_or(default.min()),
+            self.max.unwrap_or(default.max()),
+        )
+        .map_err(|e| format!("--image-min-tokens/--image-max-tokens: {e}"))
+    }
+
+    /// The refusal of bounds that no tower of this start takes: they bound an image's tokens, and
+    /// the start opens no image input (no `--mmproj`, no sibling projector, no tower in the model
+    /// folder). `Ok` when no flag was given.
+    pub fn unused(&self) -> Result<(), Refusal> {
+        match self.named() {
+            None => Ok(()),
+            Some(flags) => Err(usage(format!(
+                "{flags}: this start opens no image tower to bound (no --mmproj, no sibling \
+                 projector, no tower in the model folder)"
+            ))),
+        }
+    }
+}
+
 /// The image-input flags as given.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageFlags {
@@ -213,36 +290,39 @@ pub struct ImageInput {
 }
 
 impl ImageFlags {
-    /// The image input the flags ask for, `None` for none. Refused by name: `--mmproj` beside
-    /// `--no-mmproj`, a limit with no encoder file to bound, a maximum past [`IMAGE_MAX_CAP`],
-    /// a minimum of 0 or above the maximum.
-    pub fn input(&self) -> Result<Option<ImageInput>, String> {
-        let limits = TokenLimits::new(
-            self.min_tokens.unwrap_or(IMAGE_MIN_DEFAULT),
-            self.max_tokens.unwrap_or(IMAGE_MAX_DEFAULT),
-        )
-        .map_err(|e| format!("--image-min-tokens/--image-max-tokens: {e}"))?;
-        if limits.max() > IMAGE_MAX_CAP {
-            return Err(format!(
-                "--image-max-tokens {}: past this server's cap of {IMAGE_MAX_CAP} tokens an image \
-                 (mtmd's maximum for the projector)",
-                limits.max()
-            ));
+    /// The token bounds the flags give.
+    #[must_use]
+    pub fn bounds(&self) -> ImageBounds {
+        ImageBounds {
+            min: self.min_tokens,
+            max: self.max_tokens,
         }
-        let sets = self.min_tokens.is_some() || self.max_tokens.is_some();
+    }
+
+    /// The image input the flags ask for, `None` for none. Refused by name: `--mmproj` beside
+    /// `--no-mmproj`, bounds beside `--no-mmproj`, a maximum past [`IMAGE_MAX_CAP`], a minimum
+    /// of 0 or above the maximum. Bounds with no `--mmproj` are no refusal here: they bound the
+    /// tower a start finds ([`ImageBounds::over`]), and a start that finds none refuses them
+    /// ([`ImageBounds::unused`]).
+    pub fn input(&self) -> Result<Option<ImageInput>, String> {
+        let bounds = self.bounds();
+        bounds.check()?;
         match (&self.mmproj, self.no_mmproj) {
             (Some(p), true) => Err(format!(
                 "--mmproj {} with --no-mmproj: the two flags contradict; give one",
                 p.display()
             )),
-            (None, _) if sets => Err(
-                "--image-min-tokens/--image-max-tokens without --mmproj: no image input to bound"
+            (None, true) if bounds.is_set() => Err(
+                "--image-min-tokens/--image-max-tokens with --no-mmproj: no image input to bound"
                     .to_owned(),
             ),
             (None, _) => Ok(None),
             (Some(p), false) => Ok(Some(ImageInput {
                 mmproj: p.clone(),
-                limits,
+                limits: bounds.over(
+                    TokenLimits::new(IMAGE_MIN_DEFAULT, IMAGE_MAX_DEFAULT)
+                        .expect("the default limits are ordered"),
+                )?,
             })),
         }
     }
@@ -357,8 +437,12 @@ pub struct Args {
     pub mx8: Option<&'static str>,
     /// `--mmproj` and its limits: the image input the server takes; `None` takes none.
     pub image: Option<ImageInput>,
-    /// `--no-mmproj`: suppress automatic sibling `mmproj` discovery.
+    /// `--no-mmproj`: no image input, neither a discovered sibling `mmproj` nor an Inkling 2 MLX
+    /// folder's own tower.
     pub no_mmproj: bool,
+    /// `--image-min-tokens` and `--image-max-tokens`, as given: they bound the tower of `--mmproj`
+    /// and a tower the start finds, so they are kept here, not only in `image`.
+    pub image_bounds: ImageBounds,
 }
 
 impl Args {
@@ -432,6 +516,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         mx8: None,
         image: None,
         no_mmproj: false,
+        image_bounds: ImageBounds::default(),
     };
     let mut image = ImageFlags::default();
     let mut script = flag::ScriptFlags::default();
@@ -478,6 +563,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
     }
     a.image = image.input().map_err(usage)?;
     a.no_mmproj = image.no_mmproj;
+    a.image_bounds = image.bounds();
     a.script_filter = script.finish().map_err(usage)?;
     a.cache.refuse(NAME, OWNS).map_err(usage)?;
     if !model.is_empty() {
@@ -931,10 +1017,76 @@ mod tests {
         std::fs::remove_dir_all(dir).expect("cleaned");
     }
 
+    /// The bounds resolve over the default of the tower that opens: an Inkling 2 tower found with
+    /// no `--mmproj` opens at 1 and 1,024, a Qwen4 one at 8 and 1,024, and a flag moves only the
+    /// limit it names. A flag that leaves the pair out of order against that default (a maximum
+    /// of 4 under Qwen4's minimum of 8, a minimum of 2,000 over the 1,024 maximum) is refused by
+    /// name; bounds no tower takes are a usage refusal naming the flags. Mutants: `over` that
+    /// reads the flags over the wrong tower's default; `unused` that passes a set bound.
+    #[test]
+    fn the_bounds_resolve_over_the_default_of_the_tower_that_opens() {
+        let inkling = TokenLimits::new(1, 1024).expect("limits");
+        let qwen = TokenLimits::new(IMAGE_MIN_DEFAULT, IMAGE_MAX_DEFAULT).expect("limits");
+        let pair = |l: TokenLimits| (l.min(), l.max());
+        let none = ImageBounds::default();
+        assert_eq!(pair(none.over(inkling).expect("default")), (1, 1024));
+        assert_eq!(pair(none.over(qwen).expect("default")), (8, 1024));
+        let max = ImageBounds {
+            min: None,
+            max: Some(512),
+        };
+        assert_eq!(pair(max.over(inkling).expect("max moves")), (1, 512));
+        assert_eq!(pair(max.over(qwen).expect("max moves")), (8, 512));
+        let small = ImageBounds {
+            min: None,
+            max: Some(4),
+        };
+        assert_eq!(pair(small.over(inkling).expect("1 to 4")), (1, 4));
+        let e = small.over(qwen).expect_err("8 over 4");
+        assert!(e.contains("--image-min-tokens/--image-max-tokens"), "{e}");
+        let min = ImageBounds {
+            min: Some(2000),
+            max: None,
+        };
+        assert!(min.over(inkling).is_err(), "2,000 over the 1,024 maximum");
+        let big = ImageBounds {
+            min: None,
+            max: Some(IMAGE_MAX_CAP),
+        };
+        assert_eq!(pair(big.over(inkling).expect("the cap")), (1, 4096));
+        let past = ImageBounds {
+            min: None,
+            max: Some(IMAGE_MAX_CAP + 1),
+        };
+        assert!(past.over(inkling).unwrap_err().contains("cap of 4096"));
+        assert!(none.unused().is_ok(), "no flag, nothing to refuse");
+        for (bounds, words) in [
+            (min, "--image-min-tokens"),
+            (max, "--image-max-tokens"),
+            (
+                ImageBounds {
+                    min: Some(2),
+                    max: Some(8),
+                },
+                "--image-min-tokens and --image-max-tokens",
+            ),
+        ] {
+            let e = bounds.unused().expect_err(words);
+            assert_eq!(e.code, Code::Usage, "{}", e.message);
+            assert!(
+                e.message.starts_with(words) && e.message.contains("no image tower"),
+                "{}",
+                e.message
+            );
+        }
+    }
+
     /// The image flags: `--mmproj` alone takes images at 8 to 1,024 tokens, the limits move them,
-    /// and each contradiction is refused by name: a maximum past the cap, limits with no encoder
-    /// file, `--mmproj` beside `--no-mmproj`, a minimum above the maximum; a missing encoder
-    /// file is `no-model`. Mutant: an `input` that takes any maximum.
+    /// and each contradiction is refused by name: a maximum past the cap, limits beside
+    /// `--no-mmproj`, `--mmproj` beside `--no-mmproj`, a minimum above the maximum; a missing
+    /// encoder file is `no-model`. Limits with no `--mmproj` are kept for the tower the start
+    /// finds ([`ImageBounds`]), not refused here. Mutants: an `input` that takes any maximum; an
+    /// `input` that refuses limits with no encoder file (an auto-found tower could not be bounded).
     #[test]
     fn the_image_flags_are_checked_together() {
         let a = parsed("-m /x").expect("no image");
@@ -952,7 +1104,7 @@ mod tests {
                 "-m /x --mmproj /p.gguf --image-max-tokens 4097",
                 "cap of 4096",
             ),
-            ("-m /x --image-max-tokens 512", "without --mmproj"),
+            ("-m /x --no-mmproj --image-max-tokens 512", "no image input"),
             ("-m /x --mmproj /p.gguf --no-mmproj", "contradict"),
             (
                 "-m /x --mmproj /p.gguf --image-min-tokens 2048 --image-max-tokens 1024",
@@ -968,6 +1120,26 @@ mod tests {
             assert!(e.message.contains(needle), "{line}: {}", e.message);
         }
         assert_eq!(parsed("-m /x --no-mmproj").expect("none").image, None);
+        let kept = parsed("-m /x --image-min-tokens 2 --image-max-tokens 512")
+            .expect("limits with no --mmproj bound the tower a start finds");
+        assert_eq!(kept.image, None);
+        assert_eq!(
+            kept.image_bounds,
+            ImageBounds {
+                min: Some(2),
+                max: Some(512)
+            }
+        );
+        assert_eq!(
+            parsed("-m /x").expect("none").image_bounds,
+            ImageBounds::default()
+        );
+        let both = parsed("-m /x --mmproj /p.gguf --image-max-tokens 512").expect("parses");
+        assert_eq!(
+            both.image_bounds.max,
+            Some(512),
+            "kept beside the file's own"
+        );
         let gone = parsed("-m /x --mmproj /bloomery-no-such-mmproj.gguf").expect("parses");
         let e = check_files(&gone).unwrap_err();
         assert_eq!(e.code, Code::NoModel);

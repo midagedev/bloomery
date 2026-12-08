@@ -14,6 +14,7 @@ use runtime::{Out, Target, Want};
 
 use super::session::{Session, SessionError, refuse};
 use crate::session::clock::{StepMode, Stepped};
+use crate::session::media::{ImageCall, PromptMedia};
 use crate::session::pass::{PassOut, Passed, StateOut};
 use crate::session::prompt::{Family, prompt_call};
 
@@ -120,6 +121,7 @@ impl Target for Session {
     }
 
     fn prompt(&mut self, ids: &[u32], want: Want) -> Result<Out<'_>, SessionError> {
+        self.refuse_inside("a prompt call")?;
         let pick = prompt_call(self, ids, &[], None)?;
         read(self, pick, want)
     }
@@ -130,11 +132,13 @@ impl Target for Session {
         marks: &[u32],
         want: Want,
     ) -> Result<Out<'_>, SessionError> {
+        self.refuse_inside("a prompt call")?;
         let pick = prompt_call(self, ids, marks, None)?;
         read(self, pick, want)
     }
 
     fn step(&mut self, id: u32, want: Want) -> Result<Out<'_>, SessionError> {
+        self.refuse_inside("a step")?;
         let pick = Session::step(self, id)?;
         read(self, pick, want)
     }
@@ -161,5 +165,22 @@ impl Target for Session {
 
     fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes> {
         Some(self)
+    }
+}
+
+/// The Inkling 2 session's image call, as the server's image input and the common generation loop
+/// take it ([`crate::session::media::TowerMedia`], [`crate::session::media::Staged`]).
+impl PromptMedia for Session {
+    fn prompt_media(
+        &mut self,
+        ids: &[u32],
+        marks: &[u32],
+        images: &[ImageCall],
+    ) -> Result<u32, SessionError> {
+        Session::prompt_media(self, ids, marks, images)
+    }
+
+    fn logits(&mut self) -> Result<&[f32], SessionError> {
+        self.logits_row()
     }
 }

@@ -101,6 +101,9 @@ pub struct Walk<'a> {
     pub stream: &'a MetalStream,
     /// The step clock's record of the token, when the clock runs.
     pub trace: Option<&'a mut Trace>,
+    /// The row the token starts from in place of its id's embedded row: an image's row at the
+    /// position, which a media call puts there unnormed ([`Walk::start_row`]).
+    pub image: Option<&'a [f32]>,
 }
 
 /// `len` elements of `b` from `at`.
@@ -199,7 +202,7 @@ impl Walk<'_> {
         if let Some(t) = self.trace.as_deref_mut() {
             t.begin();
         }
-        let h0 = self.embed(id)?;
+        let h0 = self.start_row(id)?;
         if let Some(t) = taps.as_mut() {
             t(0, Tap::Embed, &h0);
         }
@@ -1115,5 +1118,20 @@ impl Walk<'_> {
     /// the step's own.
     pub(super) fn embedded(&self, id: u32) -> Result<Vec<f32>, SessionError> {
         self.embed(id)
+    }
+
+    /// The row a token's walk starts from: the image row the walk was given
+    /// ([`Walk::image`]), else the embedded and normed row of `id`. A row of
+    /// another width than the model's is refused by name.
+    pub(super) fn start_row(&self, id: u32) -> Result<Vec<f32>, SessionError> {
+        match self.image {
+            None => self.embed(id),
+            Some(row) if row.len() == self.c.hidden => Ok(row.to_vec()),
+            Some(row) => Err(refuse(format!(
+                "an image row of {} values for a model {} wide",
+                row.len(),
+                self.c.hidden
+            ))),
+        }
     }
 }

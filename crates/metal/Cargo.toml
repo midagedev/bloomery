@@ -63,8 +63,16 @@ name = "gate_metal_qwen3vl_tower"
 path = "src/bin/gate_metal_qwen3vl_tower.rs"
 
 [[bin]]
+name = "gate_metal_inkling2v_tower"
+path = "src/bin/gate_metal_inkling2v_tower.rs"
+
+[[bin]]
 name = "gate_metal_qwen4_media"
 path = "src/bin/gate_metal_qwen4_media.rs"
+
+[[bin]]
+name = "gate_metal_inkling2_media"
+path = "src/bin/gate_metal_inkling2_media.rs"
 
 [[bin]]
 name = "metal_vision_time"
@@ -183,7 +191,8 @@ bloomery-engram = { path = "../engram" }
 bloomery-model-hf = { path = "../model-hf" }
 # The MTP sidecar's tensors (`arch/qwen3moe/session/mtp.rs`): the draft layer's
 # MLX folder holds no model file this crate's session opens through
-# `bloomery-model-hf`.
+# `bloomery-model-hf`. The Inkling 2 MLX folder's image tower
+# (`vision/inkling2v`), read beside the session's own load of the folder.
 bloomery-safetensors = { path = "../safetensors" }
 # `--hf REPO`: the hub's fetch into the cache, and the rule that a model is named once (`model_arg`).
 bloomery-hf = { path = "../hf" }

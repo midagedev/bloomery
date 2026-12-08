@@ -217,7 +217,7 @@ Every flag has a sensible default — leave `--place` and `BLOOMERY_*` unset at 
 | **Qwen3.6-35B-A3B** / **Qwen3-30B-A3B** / **MiniCPM-V 4.7 35B-A3B** / **Sage-A1.5** | GGUF, MLX 4-bit *(Mac)* | `bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M` | Vision on Sage-A1.5, multi-slot CUDA + native Metal (`bloomery-serve-metal`) |
 | **GLM-5.3-Flash** | GGUF | `bloomery-serve --hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL` | Multi-slot, MTP draft on by default, NVMe paging |
 | **MiMo-V2.6-Flash** | GGUF | `bloomery-serve --hf ggml-org/MiMo-V2.6-Flash-MOPD-GGUF:MXFP4` | Multi-slot CUDA serving |
-| **Inkling 2 Mini** / **Inkling 2 Small** | GGUF, checkpoint folder, MLX *(Mac)* | `bloomery-serve --model inkling-2-mini` | Prompt stream, K/V floor, recall/DSpark draft, vision on CUDA Mini |
+| **Inkling 2 Mini** / **Inkling 2 Small** | GGUF, checkpoint folder, MLX *(Mac)* | `bloomery-serve --model inkling-2-mini` | Prompt stream, K/V floor, recall/DSpark draft, vision on Mini (CUDA, and Metal on the Mac) |
 | **MiniMax-M3.1-Flash** | NVFP4 safetensors folder | `bloomery-serve -m /models/MiniMax-M3.1-Flash-NVFP4` | Direct vendor NVFP4 load, adaptive residency, NVMe paging |
 | **Nemotron 3 Nano 4B** / **Nemotron-3.5-Lightning 30B-A3B** / **Nemotron 3.5 Bolt 74B-A9B** | GGUF | `bloomery-serve -m <nemotron.gguf>` | Whole-card or hybrid card+CPU |
 | **Muse Spark Open 816B-A42B** / **Mistral Large 4** / **Solar-Open2-250B** / **Amazon Ergo** | GGUF | `bloomery-serve -m <first-shard.gguf>` | Workstation-scale GPU + RAM + NVMe paging ([`docs/models.md`](docs/models.md)) |

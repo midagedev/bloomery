@@ -46,8 +46,12 @@
 //! command buffer when no tap is taken, waits for it, and returns the fault word's state with the
 //! rows: a kernel that found a value past the half range raised it, and the encoder is poisoned
 //! until [`Encoder::reset`].
+//!
+//! [`inkling2v`] is Inkling 2 Mini's tower on the same launches and the same [`TowerError`],
+//! [`TapSink`] and [`Encoded`].
 
 mod chain;
+pub mod inkling2v;
 mod load;
 mod scratch;
 pub mod seat;
@@ -310,6 +314,75 @@ pub fn weight_bytes_of(hp: &Hparams) -> u64 {
 /// rules read the values the device computes with.
 pub fn narrowed_matrix(file: &Gguf, name: &str) -> Result<(Vec<u16>, Loss), TowerError> {
     load::matrix_bits(file, name)
+}
+
+/// A loaded image tower of either projector this backend runs: the Qwen3-VL tower ([`Encoder`])
+/// or Inkling 2's ([`inkling2v::Encoder`]), each variant's calls its encoder's. One type for a
+/// holder of either tower to keep.
+pub enum ImageEncoder {
+    Qwen3vl(Encoder),
+    Inkling2v(inkling2v::Encoder),
+}
+
+impl ImageEncoder {
+    /// The image's rows ([`Encoder::encode`], [`inkling2v::Encoder::encode`]).
+    pub fn encode(
+        &mut self,
+        device: &MetalDevice,
+        patches: &Patches,
+    ) -> Result<Encoded<'_>, TowerError> {
+        match self {
+            Self::Qwen3vl(e) => e.encode(device, patches),
+            Self::Inkling2v(e) => e.encode(device, patches),
+        }
+    }
+
+    /// The width of a row: the text model's embedding width.
+    #[must_use]
+    pub fn out_dim(&self) -> usize {
+        match self {
+            Self::Qwen3vl(e) => e.hparams().out_dim,
+            Self::Inkling2v(e) => e.out_dim(),
+        }
+    }
+
+    /// Bytes of weights on the device.
+    #[must_use]
+    pub fn weight_bytes(&self) -> u64 {
+        match self {
+            Self::Qwen3vl(e) => e.weight_bytes(),
+            Self::Inkling2v(e) => e.weight_bytes(),
+        }
+    }
+
+    /// Bytes of activations on the device.
+    #[must_use]
+    pub fn scratch_bytes(&self) -> u64 {
+        match self {
+            Self::Qwen3vl(e) => e.scratch_bytes(),
+            Self::Inkling2v(e) => e.scratch_bytes(),
+        }
+    }
+
+    /// Clear a raised fault word ([`Encoder::reset`]).
+    pub fn reset(&mut self, device: &MetalDevice) -> Result<(), TowerError> {
+        match self {
+            Self::Qwen3vl(e) => e.reset(device),
+            Self::Inkling2v(e) => e.reset(device),
+        }
+    }
+}
+
+impl From<Encoder> for ImageEncoder {
+    fn from(e: Encoder) -> Self {
+        Self::Qwen3vl(e)
+    }
+}
+
+impl From<inkling2v::Encoder> for ImageEncoder {
+    fn from(e: inkling2v::Encoder) -> Self {
+        Self::Inkling2v(e)
+    }
 }
 
 /// The sink of a plain encode.

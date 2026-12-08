@@ -24,6 +24,15 @@
 //! header's checks, the rows a state carries and its size are its methods, so a Mac test holds
 //! them without a session. The session only hands over its buffers' pages.
 //!
+//! **Images.** A sequence that holds an image has no byte form: the spans the session keeps of
+//! its images ([`SeqMedia`](crate::session::media::SeqMedia), the rows a cut inside an image must
+//! refuse) are no part of it, and nor is which image sits there, so a restore could not tell the
+//! image a later request carries at the same place from the one the bytes hold. A save of such a
+//! sequence is refused by name ([`StateFault::Format`], which the server answers as a skipped
+//! copy, not a fatal error), as the Qwen4 session's is; a sequence of text alone, on a session
+//! that takes images or not, saves and restores the same bytes. A restore resets the session
+//! first, so no image survives it.
+//!
 //! A restore leaves the session at the saved position with no checkpoint below it, so a cut keeps
 //! the position itself or nothing; the prompt call that follows takes its own at its start.
 
@@ -274,6 +283,13 @@ impl SeqBytes for Session {
         }
         if self.pos == 0 {
             return Err(seqform::nothing_to_save(FAMILY));
+        }
+        let images = self.media.as_ref().map_or(0, |m| m.held().len());
+        if images > 0 {
+            return Err(StateFault::Format(format!(
+                "a sequence that holds {images} image(s) has no byte form: the state carries \
+                 neither an image's span nor which image it is, so it is not saved"
+            )));
         }
         self.stream.sync().map_err(engine)?;
         // SAFETY: the stream is idle (synced above), and the arena's device work and host writes

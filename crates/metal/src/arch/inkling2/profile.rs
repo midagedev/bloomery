@@ -145,7 +145,7 @@ impl Walk<'_> {
         out: &mut Vec<ProfileGroup>,
     ) -> Result<(u32, EncodeCount), SessionError> {
         let paper = paper_groups(self.c);
-        let h0 = self.embedded(id)?;
+        let h0 = self.start_row(id)?;
         self.a.scratch.rows.write_at(Elems(0), &h0)?;
         self.a.scratch.moe.zero();
         self.a.scratch.message.zero();

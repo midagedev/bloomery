@@ -30,6 +30,12 @@ const RUNS: Status = Status::Unverified {
 /// Inkling 2 Mini's NVFP4 experts carry a global scale each as a tensor.
 pub(super) static WHOLE_FILES: &[&str] = &["mlx-community/Inkling-2-Mini-4bit"];
 
+/// The folders that hold their model's own image tower (`model.vision_tower.*`): a start by name
+/// opens it beside the session unless `--no-mmproj` says otherwise, so the pick asks its bytes of
+/// the room ([`super::pick::Model::opens_folder_tower`]). Inkling 2 Mini's, whose tower
+/// `vision::inkling2v::seat::mini_device_bytes` sizes.
+pub(super) static FOLDER_TOWER: &[&str] = &["mlx-community/Inkling-2-Mini-4bit"];
+
 pub(super) static MODELS: &[Model] = &[
     Model {
         name: "qwen3.6-35b-a3b",
@@ -320,6 +326,27 @@ mod tests {
                 row.repo
             );
         }
+    }
+
+    /// The folders that hold their model's own image tower are folder rows of the table, and only
+    /// Inkling 2 Mini opens one by name. Mutant: a repo listed here that no row names, a GGUF
+    /// repo listed.
+    #[test]
+    fn the_folder_tower_repos_are_folder_rows_of_the_table() {
+        for repo in FOLDER_TOWER {
+            let row = MODELS
+                .iter()
+                .flat_map(|model| model.rows)
+                .find(|row| row.repo == *repo)
+                .unwrap_or_else(|| panic!("{repo} names no row"));
+            assert_eq!(row.kind, Kind::Folder, "{repo}");
+        }
+        let opens: Vec<&str> = MODELS
+            .iter()
+            .filter(|model| model.opens_folder_tower())
+            .map(|model| model.name)
+            .collect();
+        assert_eq!(opens, ["inkling-2-mini"]);
     }
 
     /// A model's rows are in rank order: every verified row before any unverified one, so the

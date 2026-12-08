@@ -38,6 +38,14 @@ pub const CONTENT_IMAGE: &str = "<|content_image|>";
 /// The id of [`CONTENT_IMAGE`], as the oracle's chat ids hold it (R0's `ref_inkling2_vis_chatids`).
 pub const CONTENT_IMAGE_ID: u32 = 200_005;
 
+/// `<|end_message|>`: the token the template writes after an image's pads, which closes the
+/// image's block (the oracle's chat ids hold it right after the span).
+pub const END_MESSAGE: &str = "<|end_message|>";
+
+/// The id of [`END_MESSAGE`], as the oracle's chat ids hold it (R0's `ref_inkling2_vis_chatids_i1`,
+/// index 174, after the 160 pads at 14..174).
+pub const END_MESSAGE_ID: u32 = 200_010;
+
 /// What the template writes for one image part, after the block's header: the two tokens, whose
 /// second the prompt's expansion repeats.
 pub const IMAGE_PLACEHOLDER: &str = "<|content_image|><|unused_200054|>";

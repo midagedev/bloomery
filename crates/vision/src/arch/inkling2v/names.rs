@@ -99,7 +99,7 @@ pub fn mm2_weight() -> String {
 }
 
 /// The prefix of every vision tensor of the MLX folder (`model.safetensors.index.json`).
-const MLX: &str = "model.vision_tower";
+pub const MLX: &str = "model.vision_tower";
 
 /// The MLX folder's name of the tensor the file names `name`, or `None` for a name that is not
 /// one of the file's. The weights are the same values (the bf16 matrices byte for byte, the f32

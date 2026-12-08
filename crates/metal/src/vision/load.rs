@@ -114,11 +114,15 @@ impl Mat {
     }
 }
 
-/// The bytes of a tensor of the file.
-fn tensor_bytes<'a>(file: &'a Gguf, name: &str) -> Result<(&'a [u8], GgmlType), TowerError> {
+/// The bytes of a tensor of the file; `what` is the tower a refusal names.
+fn tensor_bytes<'a>(
+    file: &'a Gguf,
+    name: &str,
+    what: &'static str,
+) -> Result<(&'a [u8], GgmlType), TowerError> {
     let t = file
         .find(name)
-        .ok_or_else(|| TowerError::shape(WHAT, format!("tensor {name} is not in the file")))?;
+        .ok_or_else(|| TowerError::shape(what, format!("tensor {name} is not in the file")))?;
     let data = file.data(t).map_err(TowerError::Open)?;
     Ok((data, t.ty))
 }
@@ -127,7 +131,16 @@ fn tensor_bytes<'a>(file: &'a Gguf, name: &str) -> Result<(&'a [u8], GgmlType), 
 /// (`vision::narrow`, the first value past the range refused by name and index, the loss held to
 /// the budget), an f16 tensor as it is (its first non-finite value refused the same way).
 pub(crate) fn matrix_bits(file: &Gguf, name: &str) -> Result<(Vec<u16>, Loss), TowerError> {
-    let (data, ty) = tensor_bytes(file, name)?;
+    matrix_bits_of(file, name, WHAT)
+}
+
+/// [`matrix_bits`] for the tower `what` names.
+pub(crate) fn matrix_bits_of(
+    file: &Gguf,
+    name: &str,
+    what: &'static str,
+) -> Result<(Vec<u16>, Loss), TowerError> {
+    let (data, ty) = tensor_bytes(file, name, what)?;
     let (bits, loss) = match ty {
         GgmlType::BF16 => {
             let bits: Vec<u16> = data
@@ -159,10 +172,8 @@ pub(crate) fn matrix_bits(file: &Gguf, name: &str) -> Result<(Vec<u16>, Loss), T
         }
         other => {
             return Err(TowerError::shape(
-                WHAT,
-                format!(
-                    "tensor {name} is {other}; a matrix of a qwen3vl_merger file is bf16, f16 or f32"
-                ),
+                what,
+                format!("tensor {name} is {other}; a tower's matrix is bf16, f16 or f32"),
             ));
         }
     };
@@ -172,10 +183,19 @@ pub(crate) fn matrix_bits(file: &Gguf, name: &str) -> Result<(Vec<u16>, Loss), T
 
 /// An f32 vector of the file (a bias, a norm's gain or bias, the position table).
 fn vector(file: &Gguf, name: &str) -> Result<Vec<f32>, TowerError> {
-    let (data, ty) = tensor_bytes(file, name)?;
+    vector_of(file, name, WHAT)
+}
+
+/// [`vector`] for the tower `what` names.
+pub(crate) fn vector_of(
+    file: &Gguf,
+    name: &str,
+    what: &'static str,
+) -> Result<Vec<f32>, TowerError> {
+    let (data, ty) = tensor_bytes(file, name, what)?;
     if ty != GgmlType::F32 {
         return Err(TowerError::shape(
-            WHAT,
+            what,
             format!(
                 "tensor {name} is {ty}; a bias, a norm's gain or bias and the position table are f32"
             ),
@@ -190,7 +210,7 @@ fn vector(file: &Gguf, name: &str) -> Result<Vec<f32>, TowerError> {
 }
 
 /// A host buffer on the device.
-fn upload<T: bloomery_device::Elem>(
+pub(crate) fn upload<T: bloomery_device::Elem>(
     device: &MetalDevice,
     host: &[T],
 ) -> Result<MetalBuffer<T>, TowerError> {

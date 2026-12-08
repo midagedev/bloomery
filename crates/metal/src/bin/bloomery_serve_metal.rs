@@ -65,8 +65,13 @@
 //! saved sequence state. A `--slot-save-path` that is no directory is refused (64) before
 //! anything is fetched or loaded (`agent::flags::check_files`).
 //!
-//! `--mmproj FILE` takes images with a Qwen4 (`qwen4exp`) file: the encoder
-//! file's seat is held against the text model (`vision::seat`), its tower opens
+//! `--mmproj FILE` takes images with a Qwen4 (`qwen4exp`) file and with an
+//! Inkling 2 file (an `inkling2v` encoder; with no `--mmproj` and no
+//! `--no-mmproj`, the one such file in the model's folder or beside it is
+//! taken, else the Inkling 2 MLX folder's own `model.vision_tower.*` tensors,
+//! and a line names which): the encoder
+//! file's seat is held against the text model (`vision::seat`,
+//! `vision::inkling2v::seat`), its tower opens
 //! beside the session (its bytes taken from the device's room before the
 //! session is fitted), and the engine's image calls run through
 //! `session::media::TowerMedia`: an OpenAI `image_url` part or an Anthropic
@@ -77,8 +82,15 @@
 //! keep never ends inside a span), so it runs no encoder; another image at the
 //! same place resumes at the image's start. `--image-min-tokens` and
 //! `--image-max-tokens` bound an image's merged tokens (8 and 1024 unset, 4096
-//! at most); another family's file is refused by name, and an image sent with
-//! no `--mmproj` gets the server's own 400.
+//! at most; an Inkling 2 tower found with no `--mmproj` opens at 1 and 1024),
+//! the tower a start finds as well as `--mmproj`'s, and are refused by name
+//! where the start opens no image tower; another family's file is refused by
+//! name, and an image sent to a server with no image input (`--no-mmproj`, or
+//! no file and no tower found) gets the server's own 400. An Inkling 2 image's rows take the
+//! sequence's next positions (no rotation table), and a sequence that holds an
+//! image has no byte form: the prompt cache skips it (a line names why) and a
+//! slot or cache file save of it is refused by name; the slot's own prefix is
+//! kept as for text.
 //!
 //! `--draft mtp [--mtp SIDECAR]` serves with the MTP draft of a Qwen3.5-family
 //! file (`generate_metal`'s flags and sidecar, `mlx-community/Qwen3.8-27B-MTP-4bit`,
@@ -307,18 +319,19 @@ mod cli {
         if split.architecture() == Some(qwen4::ARCH) {
             return qwen4::open(a, model, file, listener);
         }
+        if ink2::is_arch(split.architecture()) {
+            return ink2::open(a, model, file, listener);
+        }
         if a.image.is_some() {
             return Err(Refusal::new(
                 Code::Usage,
                 format!(
-                    "--mmproj: a {} file takes no image input on Metal; a {} file does",
+                    "--mmproj: a {} file takes no image input on Metal; a {} or an {} file does",
                     split.architecture().unwrap_or("unnamed"),
-                    qwen4::ARCH
+                    qwen4::ARCH,
+                    ink2::ARCH
                 ),
             ));
-        }
-        if ink2::is_arch(split.architecture()) {
-            return ink2::open(a, model, file, listener);
         }
         if let Some(w) = a.mx8 {
             return Err(Refusal::new(
@@ -513,7 +526,9 @@ mod cli {
     }
 
     /// The Inkling 2 family's server: its own session (`arch::inkling2`), a
-    /// prompt in passes of rows, a prompt cache of whole saved sequences, and no draft.
+    /// prompt in passes of rows, a prompt cache of whole saved sequences, no draft, and images
+    /// through an `inkling2v` encoder file (`--mmproj`, or the one sole such file beside the
+    /// model).
     mod ink2 {
         use std::sync::Arc;
         use std::time::Instant;
@@ -521,17 +536,23 @@ mod cli {
         use bloomery_metal::MetalDevice;
         use bloomery_metal::agent::cacheid;
         use bloomery_metal::agent::cacheram::start_ram;
+        use bloomery_metal::agent::flags::{ImageBounds, ImageInput};
         use bloomery_metal::agent::refuse::Refusal;
         use bloomery_metal::arch::inkling2::Session;
         pub use bloomery_metal::arch::inkling2::{ARCH, is_arch};
         use bloomery_metal::kernels::NvfpLayout;
         use bloomery_metal::model_arg::{self, Model};
+        use bloomery_metal::session::media::{Tower, TowerMedia};
+        use bloomery_metal::vision::ImageEncoder;
+        use bloomery_metal::vision::inkling2v::{self as tower, seat};
         use model_hf::ModelFile;
         use serve::exit::Code;
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
         use serve::{EngineProps, FATAL_LINGER, ModelProps, Server, ServerConfig, TargetEngine};
+        use vision::arch::inkling2v::PROJECTOR_TYPE;
+        use vision::arch::inkling2v::media::{END_MESSAGE_ID, IMAGE_PAD_ID};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
 
@@ -545,6 +566,72 @@ mod cli {
             session: &Session,
         ) -> Result<serve::cachefile::Identity, Refusal> {
             Ok(cacheid::identity_of(model, ctx, n_vocab, session)?)
+        }
+
+        /// Where a server's image tower comes from.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Found {
+            /// `--mmproj FILE`.
+            Flag,
+            /// The one `inkling2v` file in the model's folder or beside it.
+            Beside,
+            /// The model's own folder: an Inkling 2 MLX folder's `model.vision_tower.*` tensors.
+            Folder,
+        }
+
+        /// The image input of a server on the model at `path`: `given` (`--mmproj`) when set;
+        /// none under `no_mmproj` (`--no-mmproj`); else the one `inkling2v` file `beside` finds,
+        /// else the model folder itself when `holds_tower` says it holds an image tower, else
+        /// none. `beside` and `holds_tower` read the disk, so each runs only when the rule
+        /// reaches it. A found input takes the tower's default limits moved by `bounds`
+        /// (`--image-min-tokens`, `--image-max-tokens`), refused by name where the pair is out of
+        /// order against that default; `given` carries its own limits, the parse's. Bounds with
+        /// no tower to take them are refused by name ([`ImageBounds::unused`]).
+        fn image_input(
+            given: Option<&ImageInput>,
+            no_mmproj: bool,
+            bounds: &ImageBounds,
+            path: &std::path::Path,
+            beside: impl FnOnce() -> Option<std::path::PathBuf>,
+            holds_tower: impl FnOnce(&std::path::Path) -> bool,
+        ) -> Result<Option<(ImageInput, Found)>, Refusal> {
+            if let Some(given) = given {
+                return Ok(Some((given.clone(), Found::Flag)));
+            }
+            if no_mmproj {
+                return Ok(None);
+            }
+            let found = |mmproj, from| {
+                let limits = bounds
+                    .over(tower::default_limits())
+                    .map_err(|e| Refusal::new(Code::Usage, e))?;
+                Ok(Some((ImageInput { mmproj, limits }, from)))
+            };
+            if let Some(file) = beside() {
+                return found(file, Found::Beside);
+            }
+            if holds_tower(path) {
+                return found(path.to_path_buf(), Found::Folder);
+            }
+            bounds.unused()?;
+            Ok(None)
+        }
+
+        /// A refusal of the image tower `from` names, with the way out where the start found the
+        /// tower itself: a sibling file or the model folder's own tower is one the user did not
+        /// ask for, so its refusal names `--no-mmproj` as the fit refusal does. `--mmproj`'s file
+        /// was asked for, and a start with no tower has nothing to say.
+        fn tower_refusal(from: Option<Found>, mut refusal: Refusal) -> Refusal {
+            match from {
+                Some(Found::Beside) => refusal.message.push_str(
+                    " (the tower is the auto-discovered sibling mmproj; pass --no-mmproj to open text-only)",
+                ),
+                Some(Found::Folder) => refusal.message.push_str(
+                    " (the tower is the model folder's own; pass --no-mmproj to open text-only)",
+                ),
+                Some(Found::Flag) | None => {}
+            }
+            refusal
         }
 
         /// The server over `file`, the model `model` resolved, as `a` asks, on `listener`.
@@ -565,8 +652,48 @@ mod cli {
             bloomery_metal::agent::flags::hold_cache(ARCH, &a.cache)?;
             a.refuse_slot_files(ARCH)?;
             let path = &model.path;
+            let found = image_input(
+                a.image.as_ref(),
+                a.no_mmproj,
+                &a.image_bounds,
+                path,
+                || file.discover_mmproj(PROJECTOR_TYPE),
+                |dir| dir.is_dir() && tower::folder_has_tower(dir),
+            )?;
+            let from = found.as_ref().map(|(_, from)| *from);
+            match &found {
+                Some((image, Found::Beside)) => eprintln!(
+                    "bloomery-serve-metal: discovered mmproj {}",
+                    image.mmproj.display()
+                ),
+                Some((image, Found::Folder)) => eprintln!(
+                    "bloomery-serve-metal: image tower read from the model folder {} (its \
+                     model.vision_tower.* tensors; --no-mmproj opens text only)",
+                    image.mmproj.display()
+                ),
+                Some((_, Found::Flag)) | None => {}
+            }
+            let image = found.as_ref().map(|(image, _)| image);
             let split = file.header();
-            let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
+            let beside = match image {
+                None => 0,
+                Some(image) => seat::device_bytes(&image.mmproj, image.limits)
+                    .map_err(|e| tower_refusal(from, Refusal::new(Code::Unsupported, e)))?,
+            };
+            let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside).map_err(
+                |mut r| {
+                    match from.as_ref() {
+                        Some(Found::Beside) => r.message.push_str(
+                            " (includes auto-discovered sibling mmproj; pass --no-mmproj to open text-only)",
+                        ),
+                        Some(Found::Folder) => r.message.push_str(
+                            " (includes the model folder's own image tower; pass --no-mmproj to open text-only)",
+                        ),
+                        Some(Found::Flag) | None => {}
+                    }
+                    r
+                },
+            )?;
             if let Some(note) = judged.note() {
                 eprintln!("bloomery-serve-metal: {note}");
             }
@@ -579,13 +706,14 @@ mod cli {
                 &model_arg::default_alias(file.name(), model.repo.as_deref(), ARCH),
             )?;
             let tok = file.tokenizer().map_err(|e| e.to_string())?;
+            let pieces = file.tokenizer().map_err(|e| e.to_string())?;
             let vocab = Arc::new(Vocab::new(tok)?.with_chat_template(&template)?);
             let instance = Session::instance_of(&file, ctx).map_err(|e| e.to_string())?;
             let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
             let mx8 = NvfpLayout::mx8_of(a.mx8)
                 .map_err(|e| format!("{}={e}", bloomery_levers::METAL_MX8))?;
             let t0 = Instant::now();
-            let session = Session::open_judged(&device, device.library(), &file, mx8, &judged)
+            let mut session = Session::open_judged(&device, device.library(), &file, mx8, &judged)
                 .map_err(|e| e.to_string())?;
             drop(file);
             eprintln!(
@@ -598,6 +726,13 @@ mod cli {
                 session.checkpoint_bytes(),
                 session.checkpoint_capacity()
             );
+            let media = match image {
+                None => None,
+                Some(image) => Some(
+                    open_media(device, &mut session, &pieces, image, beside)
+                        .map_err(|r| tower_refusal(from, r))?,
+                ),
+            };
             let head_rows = session.vocab_cut();
             let identity = match &a.slot_save_path {
                 None => None,
@@ -621,7 +756,10 @@ mod cli {
             let ram = start_ram(a.cache.ram, true, judged.left_after_load());
             eprintln!("{}", ram.line(ARCH));
             let engine = engine.with_cache_ram(ram.bytes())?;
-            let engine: Box<dyn serve::Engine> = Box::new(engine);
+            let engine: Box<dyn serve::Engine> = match media {
+                None => Box::new(engine),
+                Some(media) => Box::new(engine.with_media(Box::new(media))),
+            };
             let slots = a.slots();
             let config = ServerConfig {
                 model_alias: a.alias.unwrap_or(name),
@@ -638,6 +776,263 @@ mod cli {
             eprintln!("bloomery-serve-metal: listening on http://{addr}");
             Ok(server)
         }
+
+        /// The image input `image` asks for on `session`: the session made to take images (an
+        /// image's rows over its pad ids, `<|end_message|>` closing its block), the `inkling2v`
+        /// seat of the encoder file held against the text model (`pieces` spells its ids), and
+        /// the tower the engine's image calls run on `device`. One line names the seat, its
+        /// limits and the bytes it was fitted beside the session with.
+        fn open_media(
+            device: MetalDevice,
+            session: &mut Session,
+            pieces: &tokenizer::Tokenizer,
+            image: &ImageInput,
+            beside: u64,
+        ) -> Result<TowerMedia, Refusal> {
+            let unsupported = |e: String| Refusal::new(Code::Unsupported, e);
+            session
+                .enable_media(IMAGE_PAD_ID, Some(END_MESSAGE_ID))
+                .map_err(|e| unsupported(format!("image input {}: {e}", image.mmproj.display())))?;
+            let token =
+                |id: u32| Some(String::from_utf8_lossy(pieces.piece(id, true)).into_owned());
+            let t0 = Instant::now();
+            let seat = seat::open(
+                &device,
+                &image.mmproj,
+                image.limits,
+                session.checked().hidden,
+                &token,
+            )
+            .map_err(unsupported)?;
+            eprintln!(
+                "bloomery-serve-metal: image input {} opened in {:.1} s: {} to {} tokens an \
+                 image, {beside} bytes fitted beside the session",
+                image.mmproj.display(),
+                t0.elapsed().as_secs_f64(),
+                image.limits.min(),
+                image.limits.max()
+            );
+            let tower = Tower::new(device, ImageEncoder::Inkling2v(seat.encoder));
+            Ok(TowerMedia::new(tower, seat.media))
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use std::cell::Cell;
+            use std::path::{Path, PathBuf};
+
+            use bloomery_metal::agent::flags::ImageBounds;
+            use bloomery_metal::agent::refuse::Refusal;
+            use serve::exit::Code;
+
+            use super::{Found, ImageInput, image_input, tower, tower_refusal};
+
+            /// The rule's order: `--mmproj` first, `--no-mmproj` next (no file and no folder),
+            /// then the one file beside the model, then the folder's own tower; a folder with no
+            /// tower is no input. A disk probe runs only when the rule reaches it. Mutants: the
+            /// folder before the file beside it, `--no-mmproj` not stopping the folder, the
+            /// folder taken without its tower.
+            #[test]
+            fn the_tower_comes_from_the_flag_the_file_beside_then_the_folder() {
+                let dir = Path::new("/m/Inkling-2-Mini-4bit");
+                let file = PathBuf::from("/m/mmproj-BF16.gguf");
+                let given = ImageInput {
+                    mmproj: PathBuf::from("/x/given.gguf"),
+                    limits: tower::default_limits(),
+                };
+                let none = ImageBounds::default();
+                let probes = Cell::new(0);
+                let beside = |found: Option<PathBuf>| {
+                    let probes = &probes;
+                    move || {
+                        probes.set(probes.get() + 1);
+                        found
+                    }
+                };
+                let holds = |holds: bool| {
+                    let probes = &probes;
+                    move |_: &Path| {
+                        probes.set(probes.get() + 1);
+                        holds
+                    }
+                };
+                let input = |p: &Path, from| {
+                    Ok(Some((
+                        ImageInput {
+                            mmproj: p.to_path_buf(),
+                            limits: tower::default_limits(),
+                        },
+                        from,
+                    )))
+                };
+                assert_eq!(
+                    image_input(
+                        Some(&given),
+                        false,
+                        &none,
+                        dir,
+                        beside(Some(file.clone())),
+                        holds(true)
+                    ),
+                    Ok(Some((given.clone(), Found::Flag)))
+                );
+                assert_eq!(probes.get(), 0, "--mmproj reads no disk");
+                assert_eq!(
+                    image_input(
+                        None,
+                        true,
+                        &none,
+                        dir,
+                        beside(Some(file.clone())),
+                        holds(true)
+                    ),
+                    Ok(None),
+                    "--no-mmproj takes neither the file beside nor the folder"
+                );
+                assert_eq!(probes.get(), 0, "--no-mmproj reads no disk");
+                assert_eq!(
+                    image_input(
+                        None,
+                        false,
+                        &none,
+                        dir,
+                        beside(Some(file.clone())),
+                        holds(true)
+                    ),
+                    input(&file, Found::Beside),
+                    "the file beside the model comes before the folder"
+                );
+                assert_eq!(
+                    probes.get(),
+                    1,
+                    "the folder is not read past a file beside it"
+                );
+                assert_eq!(
+                    image_input(None, false, &none, dir, beside(None), holds(true)),
+                    input(dir, Found::Folder)
+                );
+                assert_eq!(
+                    image_input(None, false, &none, dir, beside(None), holds(false)),
+                    Ok(None),
+                    "a folder with no tower is no image input"
+                );
+            }
+
+            /// Bounds with no tower to take them (no file beside the model, a folder with no
+            /// tower) are a usage refusal naming the flags, not an ignored flag; with no bounds
+            /// the same start opens as text. Mutant: the refusal left out, so a start that was
+            /// asked to bound an image's tokens opens with no image input in silence.
+            #[test]
+            fn bounds_with_no_tower_are_refused_by_name() {
+                let dir = Path::new("/m/Inkling-2-Mini-4bit");
+                let max = ImageBounds {
+                    min: None,
+                    max: Some(512),
+                };
+                let e = image_input(None, false, &max, dir, || None, |_| false).unwrap_err();
+                assert_eq!(e.code, Code::Usage, "{}", e.message);
+                assert!(
+                    e.message.starts_with("--image-max-tokens")
+                        && e.message.contains("no image tower"),
+                    "{}",
+                    e.message
+                );
+                assert_eq!(
+                    image_input(
+                        None,
+                        false,
+                        &ImageBounds::default(),
+                        dir,
+                        || None,
+                        |_| false
+                    ),
+                    Ok(None)
+                );
+            }
+
+            /// `--image-min-tokens` and `--image-max-tokens` bound a tower the start found as they
+            /// bound `--mmproj`'s: the flags over the tower's default (1 and 1,024), for the file
+            /// beside the model and for the folder's own tower; a pair out of order against that
+            /// default is a usage refusal naming the flags; the file `--mmproj` names keeps the
+            /// limits the parse gave it. Mutant: a found tower that opens at the default whatever
+            /// the flags say.
+            #[test]
+            fn a_found_tower_takes_the_flags_limits() {
+                let dir = Path::new("/m/Inkling-2-Mini-4bit");
+                let file = PathBuf::from("/m/mmproj-BF16.gguf");
+                let bounds = ImageBounds {
+                    min: Some(2),
+                    max: Some(256),
+                };
+                let limits = |found: Result<Option<(ImageInput, Found)>, Refusal>| {
+                    let (image, from) = found.expect("no refusal").expect("a tower");
+                    (image.limits.min(), image.limits.max(), from)
+                };
+                assert_eq!(
+                    limits(image_input(
+                        None,
+                        false,
+                        &bounds,
+                        dir,
+                        || Some(file.clone()),
+                        |_| true
+                    )),
+                    (2, 256, Found::Beside)
+                );
+                assert_eq!(
+                    limits(image_input(None, false, &bounds, dir, || None, |_| true)),
+                    (2, 256, Found::Folder)
+                );
+                let max = ImageBounds {
+                    min: None,
+                    max: Some(512),
+                };
+                assert_eq!(
+                    limits(image_input(None, false, &max, dir, || None, |_| true)),
+                    (1, 512, Found::Folder),
+                    "a flag moves only the limit it names, over the tower's own default"
+                );
+                let past = ImageBounds {
+                    min: Some(2000),
+                    max: None,
+                };
+                let e = image_input(None, false, &past, dir, || None, |_| true).unwrap_err();
+                assert_eq!(e.code, Code::Usage, "{}", e.message);
+                assert!(e.message.contains("--image-min-tokens"), "{}", e.message);
+                let given = ImageInput {
+                    mmproj: PathBuf::from("/x/given.gguf"),
+                    limits: tower::default_limits(),
+                };
+                assert_eq!(
+                    image_input(Some(&given), false, &bounds, dir, || None, |_| true),
+                    Ok(Some((given, Found::Flag))),
+                    "the file --mmproj names keeps its parse's limits"
+                );
+            }
+
+            /// A refusal of a tower the start found on its own (a sibling file, the model folder's
+            /// own: Inkling 2 Small's, or a folder of another width, are refused at the open)
+            /// names `--no-mmproj` as the fit refusal does; one of `--mmproj`'s file, or of a
+            /// start with no tower, does not, and the refusal's class and text stay. Mutant: the
+            /// hint left off, so a start that used to open as text fails with no way out named.
+            #[test]
+            fn a_refused_tower_the_start_found_names_the_way_out() {
+                let refused = || Refusal::new(Code::Unsupported, "the tower is refused");
+                for from in [Found::Beside, Found::Folder] {
+                    let r = tower_refusal(Some(from), refused());
+                    assert_eq!(r.code, Code::Unsupported);
+                    assert!(
+                        r.message.starts_with("the tower is refused")
+                            && r.message.contains("--no-mmproj"),
+                        "{from:?}: {}",
+                        r.message
+                    );
+                }
+                for from in [Some(Found::Flag), None] {
+                    assert_eq!(tower_refusal(from, refused()), refused(), "{from:?}");
+                }
+            }
+        }
     }
 
     /// The Qwen4 (`qwen4exp`) family's server on Metal: batched prompt prefill,
@@ -649,7 +1044,7 @@ mod cli {
         use bloomery_metal::MetalDevice;
         use bloomery_metal::agent::cacheid;
         use bloomery_metal::agent::cacheram::start_ram;
-        use bloomery_metal::agent::flags::ImageInput;
+        use bloomery_metal::agent::flags::{ImageBounds, ImageInput};
         use bloomery_metal::agent::refuse::Refusal;
         pub use bloomery_metal::arch::qwen4exp::ARCH;
         use bloomery_metal::arch::qwen4exp::Session;
@@ -665,6 +1060,46 @@ mod cli {
         use vision::arch::qwen3vl::media::{IMAGE_TOKEN_ID, VISION_END_ID};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
+
+        /// The image input of a server on a Qwen4 file: `given` (`--mmproj`) when set; none under
+        /// `no_mmproj`; else the one sibling projector `discover` finds, at the default limits
+        /// moved by `bounds` (`--image-min-tokens`, `--image-max-tokens`), refused by name where
+        /// the pair is out of order against that default; bounds with no projector to take them
+        /// are refused by name ([`ImageBounds::unused`]). The flag is whether the start found the
+        /// file itself.
+        fn image_input(
+            given: Option<&ImageInput>,
+            no_mmproj: bool,
+            bounds: &ImageBounds,
+            discover: impl FnOnce() -> Option<std::path::PathBuf>,
+        ) -> Result<Option<(ImageInput, bool)>, Refusal> {
+            if let Some(given) = given {
+                return Ok(Some((given.clone(), false)));
+            }
+            if no_mmproj {
+                return Ok(None);
+            }
+            let Some(mmproj) = discover() else {
+                bounds.unused()?;
+                return Ok(None);
+            };
+            let limits = bounds
+                .over(seat::default_limits())
+                .map_err(|e| Refusal::new(Code::Usage, e))?;
+            Ok(Some((ImageInput { mmproj, limits }, true)))
+        }
+
+        /// A refusal of the image tower, with the way out where the start found the projector
+        /// itself: a sibling file is one the user did not ask for, so its refusal names
+        /// `--no-mmproj` as the fit refusal does.
+        fn tower_refusal(discovered: bool, mut refusal: Refusal) -> Refusal {
+            if discovered {
+                refusal.message.push_str(
+                    " (the tower is the auto-discovered sibling mmproj; pass --no-mmproj to open text-only)",
+                );
+            }
+            refusal
+        }
 
         pub fn open(
             a: Args,
@@ -683,31 +1118,26 @@ mod cli {
             bloomery_metal::agent::flags::hold_cache(ARCH, &a.cache)?;
             a.refuse_slot_files(ARCH)?;
             let path = &model.path;
-            let discovered_image = if a.image.is_none() && !a.no_mmproj {
+            let found = image_input(a.image.as_ref(), a.no_mmproj, &a.image_bounds, || {
                 file.discover_mmproj(vision::arch::qwen3vl::PROJECTOR_TYPE)
-                    .map(|mmproj| {
-                        eprintln!(
-                            "bloomery-serve-metal: discovered mmproj {}",
-                            mmproj.display()
-                        );
-                        ImageInput {
-                            mmproj,
-                            limits: seat::default_limits(),
-                        }
-                    })
-            } else {
-                None
-            };
-            let image = a.image.as_ref().or(discovered_image.as_ref());
+            })?;
+            let discovered = matches!(found, Some((_, true)));
+            let image = found.as_ref().map(|(image, _)| image);
+            if let (Some(image), true) = (image, discovered) {
+                eprintln!(
+                    "bloomery-serve-metal: discovered mmproj {}",
+                    image.mmproj.display()
+                );
+            }
             let split = file.header();
             let beside = match image {
                 None => 0,
                 Some(image) => seat::device_bytes(&image.mmproj, image.limits)
-                    .map_err(|e| Refusal::new(Code::Unsupported, e))?,
+                    .map_err(|e| tower_refusal(discovered, Refusal::new(Code::Unsupported, e)))?,
             };
             let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside).map_err(
                 |mut r| {
-                    if discovered_image.is_some() {
+                    if discovered {
                         r.message.push_str(
                             " (includes auto-discovered sibling mmproj; pass --no-mmproj to open text-only)",
                         );
@@ -761,7 +1191,10 @@ mod cli {
             );
             let media = match image {
                 None => None,
-                Some(image) => Some(open_media(device, &mut session, &pieces, image, beside)?),
+                Some(image) => Some(
+                    open_media(device, &mut session, &pieces, image, beside)
+                        .map_err(|r| tower_refusal(discovered, r))?,
+                ),
             };
             let head_rows = session.vocab_cut();
             let engine = TargetEngine::new(
@@ -838,6 +1271,97 @@ mod cli {
                 image.limits.max()
             );
             Ok(TowerMedia::new(seat.tower, seat.media))
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use std::path::PathBuf;
+
+            use bloomery_metal::agent::flags::{ImageBounds, ImageInput};
+            use bloomery_metal::agent::refuse::Refusal;
+            use bloomery_metal::vision::seat;
+            use serve::exit::Code;
+
+            use super::{image_input, tower_refusal};
+
+            /// A Qwen4 server's image input: `--mmproj` first, `--no-mmproj` none (the sibling
+            /// is not looked for), else the sibling projector at the default limits (8 and 1,024)
+            /// moved by `--image-min-tokens` and `--image-max-tokens`: a flag moves only the limit
+            /// it names, and a pair out of order against the default is a usage refusal naming
+            /// the flags. Mutant: a discovered projector that opens at the default whatever the
+            /// flags say.
+            #[test]
+            fn a_discovered_projector_takes_the_flags_limits() {
+                let sibling = PathBuf::from("/m/mmproj-BF16.gguf");
+                let none = ImageBounds::default();
+                let found = |bounds: &ImageBounds| {
+                    let (image, discovered) =
+                        image_input(None, false, bounds, || Some(sibling.clone()))
+                            .expect("no refusal")
+                            .expect("a sibling");
+                    (image.limits.min(), image.limits.max(), discovered)
+                };
+                assert_eq!(found(&none), (8, 1024, true));
+                let max = ImageBounds {
+                    min: None,
+                    max: Some(512),
+                };
+                assert_eq!(found(&max), (8, 512, true));
+                let both = ImageBounds {
+                    min: Some(16),
+                    max: Some(2048),
+                };
+                assert_eq!(found(&both), (16, 2048, true));
+                let small = ImageBounds {
+                    min: None,
+                    max: Some(4),
+                };
+                let e = image_input(None, false, &small, || Some(sibling.clone())).unwrap_err();
+                assert_eq!(e.code, Code::Usage, "{}", e.message);
+                assert!(e.message.contains("--image-min-tokens"), "{}", e.message);
+                let given = ImageInput {
+                    mmproj: PathBuf::from("/x/given.gguf"),
+                    limits: seat::default_limits(),
+                };
+                assert_eq!(
+                    image_input(Some(&given), false, &max, || panic!(
+                        "--mmproj looks for none"
+                    )),
+                    Ok(Some((given, false)))
+                );
+                assert_eq!(
+                    image_input(None, true, &max, || panic!("--no-mmproj looks for none")),
+                    Ok(None)
+                );
+                assert_eq!(
+                    image_input(None, false, &none, || None),
+                    Ok(None),
+                    "no sibling, no bound: a text start"
+                );
+                let e = image_input(None, false, &max, || None).unwrap_err();
+                assert_eq!(e.code, Code::Usage, "{}", e.message);
+                assert!(
+                    e.message.starts_with("--image-max-tokens")
+                        && e.message.contains("no image tower"),
+                    "{}",
+                    e.message
+                );
+            }
+
+            /// The way out of a refused sibling projector is `--no-mmproj`; a refusal of the
+            /// file `--mmproj` names has none to add. Mutant: the hint left off.
+            #[test]
+            fn a_refused_sibling_projector_names_the_way_out() {
+                let refused = || Refusal::new(Code::Unsupported, "the tower is refused");
+                let hinted = tower_refusal(true, refused());
+                assert!(
+                    hinted.message.starts_with("the tower is refused")
+                        && hinted.message.contains("--no-mmproj"),
+                    "{}",
+                    hinted.message
+                );
+                assert_eq!(tower_refusal(false, refused()), refused());
+            }
         }
     }
 

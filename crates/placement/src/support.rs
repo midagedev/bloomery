@@ -267,7 +267,7 @@ impl Owner {
                 r"\bToolFormat::|\bchat_of\(|\bchat_from_template\(|ChatSurface::read\("
             }
             Owner::Images => {
-                r"\bvision_seat::|const PROJECTORS: &'static \[&'static str\] = &\[[a-z]|\bTowerMedia\b|image: true"
+                r"\bvision_seat::|const PROJECTORS: &'static \[&'static str\] = &\[[a-z]|\bTowerMedia\b|\bimpl PromptMedia for\b|image: true"
             }
             Owner::PromptCache => {
                 r"&a\.cache, true\)|\btakes_cache_ram\(|\bfn seq_bytes_mut\(&mut self\) -> Option<&mut dyn runtime::seqbytes::SeqBytes>"
@@ -1201,7 +1201,7 @@ pub const ROWS: &[Row] = &[
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
         ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
-        images: missing("--mmproj takes qwen4exp files only (metal/src/arch/mod.rs DEFAULT image: false)"),
+        images: missing("--mmproj takes qwen4exp and inkling2 files only (metal/src/arch/mod.rs DEFAULT image: false)"),
         prompt_cache: at("crates/metal/src/arch/qwen3moe/target.rs", "fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes>"),
         slot_file: at("crates/metal/src/arch/qwen3moe/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
         cache_file: at("crates/metal/src/arch/qwen3moe/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
@@ -1261,7 +1261,7 @@ pub const ROWS: &[Row] = &[
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
         ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
-        images: missing("the Metal inkling2 session takes no --mmproj (metal/src/arch/mod.rs image: false)"),
+        images: at("crates/metal/src/arch/inkling2/target.rs", "impl PromptMedia for Session"),
         prompt_cache: at("crates/metal/src/arch/inkling2/target.rs", "fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes>"),
         slot_file: at("crates/metal/src/arch/inkling2/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
         cache_file: at("crates/metal/src/arch/inkling2/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),

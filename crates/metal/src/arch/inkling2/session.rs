@@ -17,6 +17,14 @@
 //! ledger of `runtime::seqstate`), taken at the prompt call's marks: a ring
 //! whole, a window's keys below the position ([`Checked::checkpoint_stores`]).
 //! The windowless visits' planes hold every position and are kept as they are.
+//!
+//! A session made to take images ([`Session::enable_media`]) takes image rows in a prompt call
+//! ([`Session::prompt_media`]): the rows of an image's span stand in for the embedded and normed
+//! rows of its positions (the host builds both, so the rows are put over the host's embedded rows
+//! in the pass's prepare and in the step, never normed), and every position takes the next one —
+//! no M-RoPE, no table of its own ([`SeqMedia::plain`]). The sequence's record of its images keeps
+//! a cut and a keep out of an image's inside ([`SeqMedia::kept`]), and a sequence that holds one
+//! has no byte form (`state.rs`).
 
 use std::fmt;
 use std::ops::Range;
@@ -46,7 +54,9 @@ use crate::kernels::{Kernels, NvfpLayout};
 use crate::library::Library;
 use crate::residency::Alloc;
 use crate::session::clock::Stepped;
+use crate::session::media::{Begun, HostRows, ImageCall, SeqMedia};
 use crate::session::pass::{PassOut, Passed};
+use crate::session::prompt::{check_call, prompt_call};
 use crate::session::room::{Bytes, Tally};
 use crate::stream::MetalStream;
 
@@ -218,6 +228,9 @@ pub struct Session {
     clock: Option<StepClock>,
     /// The points a cut back into the sequence restores.
     checkpoints: Checkpoints,
+    /// The images the sequence holds, on a session made to take them
+    /// ([`Session::enable_media`]); `None` on a text session, whose every call is the text path.
+    media: Option<SeqMedia>,
 }
 
 /// The element ranges of a window ring of `rows` rows over `window` keys that a point at `at`
@@ -379,7 +392,136 @@ impl Session {
             logit_scale,
             clock: None,
             checkpoints,
+            media: None,
         })
+    }
+
+    /// Make the session take images, once: `image_token` is the id an image's span carries (one
+    /// copy a row of the image), `close` the id that ends an image's block in the chat template,
+    /// kept past by the call's points. No table is made (an image's rows take the sequence's
+    /// next positions, [`SeqMedia::plain`]), so the call may come after any other. Refused by
+    /// name: a second call, an id past the vocabulary.
+    ///
+    /// # Errors
+    /// The refusals above, by name.
+    pub fn enable_media(
+        &mut self,
+        image_token: u32,
+        close: Option<u32>,
+    ) -> Result<(), SessionError> {
+        if self.media.is_some() {
+            return Err(refuse(
+                "enable_media on a session that takes images already",
+            ));
+        }
+        let vocab = self.checked.vocab;
+        if let Some(id) = [Some(image_token), close]
+            .into_iter()
+            .flatten()
+            .find(|&id| id as usize >= vocab)
+        {
+            return Err(refuse(format!(
+                "enable_media: id {id} is past the vocabulary of {vocab}"
+            )));
+        }
+        self.media = Some(SeqMedia::plain(image_token, close, self.checked.hidden));
+        Ok(())
+    }
+
+    /// The images the sequence holds, on a session that takes them.
+    #[must_use]
+    pub fn media(&self) -> Option<&SeqMedia> {
+        self.media.as_ref()
+    }
+
+    /// Refuse a call that starts at the position inside an image the sequence holds.
+    pub(super) fn refuse_inside(&self, what: &str) -> Result<(), SessionError> {
+        match &self.media {
+            Some(m) => m.refuse_inside(what, self.pos).map_err(refuse),
+            None => Ok(()),
+        }
+    }
+
+    /// The prompt call of `ids` carrying `images`, a point at each of `marks`, at each image's
+    /// first position and at the end of each image's block ([`SeqMedia::begin`]); the pick after
+    /// the last id. Each pass or step puts the rows of the images its window meets over its
+    /// embedded rows.
+    ///
+    /// The call's own checks (its ids, its room in the cache, its marks) run before
+    /// [`SeqMedia::begin`] takes the images, so a call refused for them changes nothing. A call
+    /// that fails after it without a fault is taken back to where it began (the images and any
+    /// pass that ran, [`Session::cut`]); one that faults leaves the session poisoned, and its
+    /// reset drops the images.
+    ///
+    /// # Errors
+    /// A poisoned session, the call's and the images' refusals by name, a session that takes no
+    /// image, and every error of the prompt call.
+    pub fn prompt_media(
+        &mut self,
+        ids: &[u32],
+        marks: &[u32],
+        images: &[ImageCall],
+    ) -> Result<u32, SessionError> {
+        if let Some(f) = self.poisoned {
+            return Err(SessionError::Poisoned(f));
+        }
+        let (from, _) = check_call(self, ids.len(), marks)?;
+        let media = self.media.as_mut().ok_or_else(|| {
+            refuse("an image call on a session that takes none (Session::enable_media)")
+        })?;
+        // A plain sequence rewrites no row: the rewrite is none.
+        let Begun { marks: own, .. } = media.begin(from, ids, images).map_err(refuse)?;
+        let mut all: Vec<u32> = marks.iter().chain(&own).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        let r = prompt_call(self, ids, &all, None);
+        if let Some(m) = self.media.as_mut() {
+            m.end();
+        }
+        match r {
+            Err(e) if !matches!(e, SessionError::Fault(_) | SessionError::Poisoned(_)) => {
+                Err(self.undo_call(from, e))
+            }
+            r => r,
+        }
+    }
+
+    /// A call that began at `from` and failed with `failed`, no fault: the sequence goes back to
+    /// `from` through [`Session::cut`] (a position already there only drops the images the call
+    /// took), and a cut that cannot be taken is a reset. The failure is the answer, said with
+    /// what the way back did when that did not go clean.
+    fn undo_call(&mut self, from: u32, failed: SessionError) -> SessionError {
+        match self.cut(from) {
+            Ok(()) => failed,
+            Err(cut) => match self.reset() {
+                Ok(()) => refuse(format!(
+                    "{failed}; the cut back to {from} failed ({cut}), so the session was reset"
+                )),
+                Err(reset) => refuse(format!(
+                    "{failed}; the cut back to {from} failed ({cut}), and so did the reset \
+                     ({reset}): the session's images are not known"
+                )),
+            },
+        }
+    }
+
+    /// The images the sequence holds from `n` on go: what a cut to the position the session
+    /// stands at does to a call that began and was not fed. A session that takes no image has
+    /// none.
+    fn drop_images_from(&mut self, n: u32) -> Result<(), SessionError> {
+        if let Some(m) = self.media.as_mut() {
+            m.cut(n).map_err(refuse)?;
+        }
+        Ok(())
+    }
+
+    /// The image rows a run of `m` rows from `pos` puts over its embedded rows
+    /// ([`SeqMedia::host_rows`]): none on a text session or a window that meets no image.
+    fn image_rows(&self, pos: u32, m: usize) -> Result<Vec<HostRows>, SessionError> {
+        match &self.media {
+            None => Ok(Vec::new()),
+            Some(media) => media.host_rows(pos, m).map_err(refuse),
+        }
     }
 
     /// The next position a step runs at.
@@ -488,6 +630,7 @@ impl Session {
         routes: Option<Routes<'_>>,
     ) -> Result<Stepped, SessionError> {
         self.ready(id)?;
+        let image = self.image_rows(self.pos, 1)?;
         self.logits_fresh = false;
         self.headless = false;
         let mut trace = self.clock.is_some().then(Trace::new);
@@ -497,6 +640,7 @@ impl Session {
             k: &self.kernels,
             stream: &self.stream,
             trace: trace.as_mut(),
+            image: image.first().map(|r| r.values.as_slice()),
         };
         let picked = walk.token(id, self.pos, taps, routes, None);
         // A raise outranks the walk's own error: the fault names the visit.
@@ -530,6 +674,7 @@ impl Session {
         out: &mut Vec<ProfileGroup>,
     ) -> Result<Stepped, SessionError> {
         self.ready(id)?;
+        let image = self.image_rows(self.pos, 1)?;
         self.logits_fresh = false;
         self.headless = false;
         if let Some(clock) = self.clock.as_mut() {
@@ -541,6 +686,7 @@ impl Session {
             k: &self.kernels,
             stream: &self.stream,
             trace: None,
+            image: image.first().map(|r| r.values.as_slice()),
         };
         let picked = walk.token_profile(id, self.pos, out);
         let fault = self.arena.faults.read(&self.stream)?;
@@ -641,6 +787,7 @@ impl Session {
         out: &mut Vec<ProfileGroup>,
     ) -> Result<Passed, SessionError> {
         let end = self.pass_ready(ids)?;
+        let images = self.image_rows(self.pos, ids.len())?;
         self.logits_fresh = false;
         let mut pass = Pass {
             c: &self.checked,
@@ -648,6 +795,7 @@ impl Session {
             p: &mut self.rows,
             k: &self.kernels,
             stream: &self.stream,
+            images: &images,
         };
         let ran = pass.run_profile(ids, self.pos, out);
         self.pass_done(ran, end, true)
@@ -710,6 +858,7 @@ impl Session {
         routes: Option<PassRoutes<'_>>,
     ) -> Result<Passed, SessionError> {
         let end = self.pass_ready(ids)?;
+        let images = self.image_rows(self.pos, ids.len())?;
         self.logits_fresh = false;
         let mut pass = Pass {
             c: &self.checked,
@@ -717,6 +866,7 @@ impl Session {
             p: &mut self.rows,
             k: &self.kernels,
             stream: &self.stream,
+            images: &images,
         };
         let ran = pass.run(ids, self.pos, head, routes);
         self.pass_done(ran, end, head)
@@ -759,12 +909,15 @@ impl Session {
     }
 
     /// Empty caches at position 0, the fault word clean, every checkpoint
-    /// dropped.
+    /// and every image dropped.
     ///
     /// # Errors
     /// The device's error.
     pub fn reset(&mut self) -> Result<(), SessionError> {
         self.arena.faults.clear(&self.stream)?;
+        if let Some(m) = self.media.as_mut() {
+            m.reset().map_err(refuse)?;
+        }
         self.checkpoints.clear();
         self.poisoned = None;
         self.pos = 0;
@@ -806,10 +959,14 @@ impl Session {
     }
 
     /// What a cut to at most `n` keeps of the position the session stands at:
-    /// the position itself, 0, or the nearest checkpoint below.
+    /// the position itself, 0, or the nearest checkpoint below, held outside
+    /// every image ([`SeqMedia::kept`]).
     #[must_use]
     pub fn kept(&self, n: u32) -> Kept {
-        self.checkpoints.kept(n, self.pos)
+        match &self.media {
+            None => self.checkpoints.kept(n, self.pos),
+            Some(m) => m.kept(n, |k| self.checkpoints.kept(k, self.pos)),
+        }
     }
 
     /// The positions a cut to `n` keeps ([`Session::kept`]).
@@ -888,7 +1045,10 @@ impl Session {
     /// the next call writes the rows past it before it reads them. Any other
     /// `n` is the ledger's refusal, by name, the position and every store as
     /// they were. A copy back that fails partway resets the session before
-    /// the error returns. Refused while the session is poisoned.
+    /// the error returns. Refused while the session is poisoned. A session
+    /// that takes images refuses a cut strictly inside one by name and drops
+    /// the ones it holds from `n` on, a cut to the position it stands at
+    /// included (the way out of a call that began and was not fed).
     ///
     /// # Errors
     /// The poison, the ledger's refusal, or the device's error.
@@ -900,7 +1060,10 @@ impl Session {
             return self.reset();
         }
         if n == self.pos {
-            return Ok(());
+            return self.drop_images_from(n);
+        }
+        if let Some(m) = &self.media {
+            m.refuse_inside("a cut", n).map_err(refuse)?;
         }
         self.stream.sync()?;
         let window = self.window_ranges(n);
@@ -929,7 +1092,7 @@ impl Session {
         self.pos = n;
         self.logits_fresh = false;
         self.headless = true;
-        Ok(())
+        self.drop_images_from(n)
     }
 }
 
