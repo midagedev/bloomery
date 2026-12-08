@@ -93,6 +93,12 @@
 //!   widest shape at the gate's budget for it, and the run's ids and last logits row are the
 //!   same plan's stepped load's; `--score --walk pass` over the stepped ids prints a line a
 //!   completion position whose top id is the stepped load's argmax there.
+//! - `node pass`: `generate_kimi_k3 --walk pass` on that plan with the tier served by a loopback
+//!   `tier_server` on the 3090 alone ends zero and prints as many ids as the stepped load. The
+//!   passes' batch port routes nothing to a tier on a node (it runs no block): the host serves
+//!   its experts, so the bits are not the stepped load's. FAIL-first (box): the pass walk's front
+//!   reading the load's own tier count (`TierSide::k`) for the tier places, which ends the run
+//!   with the tiered route's refusal.
 //!
 //! - `pass past top-k`: the fixture made a K3.1 file at a top-k of 16 (seeded indexer tensors on
 //!   its latent layer), at a context of 64 (the load selects): a prompt of 24 ids in two calls, the
@@ -202,7 +208,7 @@ mod gate {
         Budget, Cut, GRANULE, bp_machine, bp_machine_at, cut, layer_splits, levers_of, pick_budget,
         pick_tier_only, split_table, totals, under,
     };
-    use crate::node_proc::{LISTENING, tier_server, tier_server_command};
+    use crate::node_proc::{LISTENING, on_device, tier_server, tier_server_command};
     use crate::residency_clauses;
     use crate::tier_twocard::{Sent, sent_between, sent_every, tier_counts};
 
@@ -538,8 +544,9 @@ mod gate {
         Ok((ids, u64::from_str_radix(hash, 16)?))
     }
 
-    /// `CUDA_VISIBLE_DEVICES` of a node: the 3090 alone, by the UUID the driver reports for it.
-    fn node_card() -> Result<String, GateError> {
+    /// The UUID the driver reports for the card a node serves: the 3090, the node's one card
+    /// ([`on_device`]).
+    fn node_card() -> Result<[u8; 16], GateError> {
         let census = bloomery_gpu::census()?;
         let device = census
             .iter()
@@ -555,7 +562,7 @@ mod gate {
                         .join(", ")
                 )
             })?;
-        Ok(bloomery_gpu_gates::gpu_census::gpu_uuid(&device.uuid))
+        Ok(device.uuid)
     }
 
     /// The error text of a load that must be refused; `None` if it opened.
@@ -798,7 +805,7 @@ mod gate {
     /// The tier on a loopback `tier_server` on the 3090 alone, through `generate_kimi_k3`.
     fn node(prompt: &[u32], budget: u64, in_process: &Run) -> Result<bool, GateError> {
         let mut cmd = tier_server_command(None)?;
-        cmd.env("CUDA_VISIBLE_DEVICES", node_card()?);
+        on_device(&mut cmd, &node_card()?);
         let (_server, addr) = tier_server(cmd, "node")?;
         let (ok, stdout, stderr) = generate(
             prompt,
@@ -1153,8 +1160,8 @@ mod gate {
     fn node_family_and_records(prompt: &[u32], budget: u64) -> Result<bool, GateError> {
         let mut pass = true;
         let mut cmd = Command::new(std::env::current_exe()?);
+        on_device(&mut cmd, &node_card()?);
         cmd.arg(SERVE_OTHER)
-            .env("CUDA_VISIBLE_DEVICES", node_card()?)
             .env_remove(TIER_NODES)
             .env_remove(CARD_BUDGET)
             .env_remove(HOST_POPULATE)
@@ -1789,6 +1796,36 @@ mod gate {
         Ok(pass)
     }
 
+    /// `--walk pass` with the tier on a loopback `tier_server` on the 3090 alone: the passes' batch
+    /// port routes nothing to a tier on a node (it runs no block), so the host serves the node's
+    /// experts. The run ends zero and prints `want` ids. Its bits are not the stepped load's (the
+    /// host and the tier card sum a node's experts in two orders).
+    fn node_pass(prompt: &[u32], env: &[(&str, String)], want: usize) -> Result<bool, GateError> {
+        let mut cmd = tier_server_command(None)?;
+        on_device(&mut cmd, &node_card()?);
+        let (_server, addr) = tier_server(cmd, "node pass")?;
+        let mut env = env.to_vec();
+        env.push((TIER_NODES, addr.to_string()));
+        let (ok, stdout, stderr) = generate_walk(prompt, &env, false)?;
+        let read = if ok { printed(&stdout).ok() } else { None };
+        tier::sc(
+            "node pass: --walk pass with the tier on a node runs its passes on the host's experts",
+        )?;
+        Ok(line(
+            read.as_ref().is_some_and(|(ids, _)| ids.len() == want),
+            "node pass",
+            &format!(
+                "generate_kimi_k3 --walk pass on the node tier: ok={ok}, read {:?}{}",
+                read.as_ref().map(|(ids, _)| ids),
+                if ok {
+                    String::new()
+                } else {
+                    format!(", stderr {stderr:?}")
+                }
+            ),
+        ))
+    }
+
     fn pass_cli(inputs: &PlanInputs, budget: u64, host: HostCfg) -> Result<bool, GateError> {
         let shape = SHAPES
             .iter()
@@ -1834,6 +1871,8 @@ mod gate {
                 }
             ),
         );
+
+        pass &= guarded("node pass", node_pass(&prompt, &env, stepped.ids.len()));
 
         let list = |ids: &[u32]| ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         let file = std::env::temp_dir().join(format!("{NAME}-score-{}.tsv", std::process::id()));

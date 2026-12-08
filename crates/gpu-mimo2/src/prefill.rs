@@ -35,6 +35,10 @@
 //!   tier's rows, which then uploads the host's sums
 //!   ([`BatchLeg::join_tiered`]).
 //!
+//! A layer is a tier layer for the batch by the batch's view of the slot map
+//! ([`CardExperts::batch_tier_k`], read once a group): a tier on a node runs
+//! no block, so its experts are the host's and the layer runs untiered.
+//!
 //! The head runs after the last layer of the batch that holds the call's last
 //! position, for that position alone.
 //!
@@ -721,6 +725,7 @@ impl Body {
                 )));
             }
             let cap = bufs.cap;
+            card.read_batch_tiers(&hybrid.batch_slots()?)?;
             if ts.iter().any(|&t| t == 0 || t > cap)
                 || runs.first().map(|r| r.start) != Some(pos)
                 || runs.windows(2).any(|w| w[0].end != w[1].start)
@@ -987,7 +992,7 @@ impl PromptProgram<'_> {
         self.routed
             .route_rows((gpu, w), (l, t), &ub.x1, (&mut b.normed, rows))?;
         let key = port.key(at);
-        if self.card.tier_k(l) > 0 {
+        if self.card.batch_tier_k(l) > 0 {
             let (tier, tb) = tier_parts(self.tier, self.tier_batch.as_deref_mut())?;
             return tier.enqueue_download_rows(
                 gpu,
@@ -1073,7 +1078,7 @@ impl<'a> LayerProgram for PromptProgram<'a> {
             (&ub.x1, rule),
             (&b.normed, &b.weights, &b.ids),
         )?;
-        if self.card.tier_k(l) == 0 {
+        if self.card.batch_tier_k(l) == 0 {
             return Ok(());
         }
         let (_, tb) = tier_parts(self.tier, self.tier_batch.as_deref_mut())?;
@@ -1090,7 +1095,8 @@ impl<'a> LayerProgram for PromptProgram<'a> {
         }
         let (gpu, l, t) = (self.gpu, at.layer, self.t[at.unit]);
         let ub = &mut self.u[at.unit];
-        if self.card.tier_k(l) > 0 {
+        let n_tier = self.card.batch_tier_k(l);
+        if n_tier > 0 {
             let (tier, tb) = tier_parts(self.tier, self.tier_batch.as_deref_mut())?;
             let cb = self.card_batch.as_deref_mut().ok_or(GpuError::State {
                 what: WHAT,
@@ -1098,10 +1104,10 @@ impl<'a> LayerProgram for PromptProgram<'a> {
             })?;
             let (card, x1) = (self.card, &ub.x1);
             port.join_tiered(at, |_, trows| {
-                tier.enqueue_join_rows(gpu, (card, l, t), (cb, tb), (trows, x1))
+                tier.enqueue_join_rows(gpu, (card, l, t, n_tier), (cb, tb), (trows, x1))
             })?;
         }
-        let shadowed = if self.card.sums(l) {
+        let shadowed = if self.card.batch_sums(l) {
             self.card_batch
                 .as_deref()
                 .ok_or(GpuError::State {

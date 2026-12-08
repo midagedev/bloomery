@@ -964,6 +964,21 @@ impl Place {
             .collect()
     }
 
+    /// The placement's expert tier cards this process opens, in tier order:
+    /// those of its own pool. A placement whose tiers plan in nodes' pools of
+    /// their own ([`Place::on_nodes`]) has none, each tier card being its
+    /// node's to open on a host this process's census does not list; a load
+    /// that holds or opens a tier card before its node's open takes this
+    /// list, never the tail of [`Place::card_specs`].
+    pub fn tier_specs_here(self) -> Result<Vec<CardSpec>, GateError> {
+        let specs = self.card_specs()?;
+        Ok(if self.own_pools {
+            Vec::new()
+        } else {
+            specs[1..].to_vec()
+        })
+    }
+
     /// Refuse, before any plan, a placement of more tier cards than `body`
     /// serves — each body declares its count; `tiers` is it.
     pub fn serves(self, body: &str, tiers: usize) -> Result<(), GateError> {
@@ -2597,6 +2612,57 @@ mod tests {
         assert_eq!(
             single.machine(None, None).expect("one node")(3).nodes.len(),
             1
+        );
+    }
+
+    /// The tier cards a load holds before it reads the host's room are those
+    /// of this process's pool ([`Place::tier_specs_here`]): a tier on a node
+    /// of its own, on a host this process's census does not list, is its
+    /// node's to open, and a hold of it here would look for its device in this
+    /// census; a loopback node's card is this host's, a second card of this
+    /// process is held, and a placement with no tier holds none.
+    #[test]
+    fn a_tier_card_on_a_node_of_its_own_is_not_held_by_this_process() {
+        let own = census(&["NVIDIA GeForce RTX 5090"]);
+        let mut remote = census(&["NVIDIA GB10"]).remove(0);
+        remote.uuid = [7; 16];
+        let remote_spec = workstation::spec_of_device(&remote);
+        let lan: SocketAddr = "198.18.4.1:19882".parse().expect("an address");
+        let loopback: SocketAddr = "127.0.0.1:19882".parse().expect("an address");
+        let at = |addr| {
+            Place::Bp
+                .at_nodes(&own, std::iter::once((addr, remote_spec)))
+                .expect("resolved against the stage's census")
+        };
+        let apart = at(lan);
+        let specs = apart.card_specs().expect("the placement's cards");
+        assert_eq!(specs[0], workstation::spec_of_device(&own[0]));
+        assert_eq!(specs[1], remote_spec, "the node's card is the second card");
+        assert_eq!(
+            apart.tier_specs_here().expect("the cards here"),
+            Vec::<CardSpec>::new(),
+            "a card the node opens is held nowhere here"
+        );
+        assert_eq!(
+            at(loopback).tier_specs_here().expect("the cards here"),
+            vec![remote_spec],
+            "a loopback node's card is this host's"
+        );
+        let two = census(&["A6000", "3090"]);
+        let bp = Place::Bp.on(&two).expect("two cards");
+        assert_eq!(
+            bp.tier_specs_here().expect("the cards here"),
+            bp.card_specs().expect("the placement's cards")[1..].to_vec(),
+            "a second card of this process is held"
+        );
+        assert!(
+            Place::A
+                .on(&two)
+                .expect("one card")
+                .tier_specs_here()
+                .expect("the cards here")
+                .is_empty(),
+            "a placement with no tier holds none"
         );
     }
 
