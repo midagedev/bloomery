@@ -85,6 +85,7 @@ use model::embed::EmbedTable;
 use model::quant::quantize_q8_0;
 
 use super::conv::{ConvArgs, ConvKernels, Side};
+use super::stage::Inbox;
 use super::{DraftLayers, OwnHeld, Q8Rows};
 use crate::flash::PlaneAppend;
 use crate::flash_gqa::{
@@ -93,7 +94,7 @@ use crate::flash_gqa::{
 };
 use crate::graph::capturing;
 use crate::q8f32::{GemvOut, Q8_0GemvMcolArgs};
-use crate::rope_table::{Direction, RopeSpec, RopeTable};
+use crate::rope_table::{RopeSpec, RopeTable};
 use crate::weights::q8_0_planes;
 use crate::{DeviceTensor, Gpu, GpuError, Window, WindowMut};
 
@@ -1019,9 +1020,7 @@ fn conv_of<'a>(
 struct TargetEmbed {
     table: EmbedTable,
     /// [`BLOCK_MAX`] rows: the staged anchor's, then the mask's.
-    rows: DeviceBuffer<f32>,
-    /// The anchor's row on the host.
-    row: Vec<f32>,
+    rows: Inbox<f32>,
 }
 
 /// One layer on the card.
@@ -1068,14 +1067,14 @@ struct Scratch {
     /// The block's image: `n_kv` words (the cache row each key head's block append starts at), then
     /// [`BLOCK_MAX`] key counts; under the per-row window then the append's second rows and the rows'
     /// first ring rows ([`per_row_image`]).
-    blk_words: DeviceBuffer<u32>,
+    blk_words: Inbox<u32>,
     /// The block rows' cos/sin, `BLOCK_MAX` rows of `head_dim`.
-    blk_cs: DeviceBuffer<f32>,
+    blk_cs: Inbox<f32>,
     /// The append's image: `n_kv` words (the cache row of the append's first launch for each key head),
     /// then `n_kv` (its second launch's).
-    ctx_words: DeviceBuffer<u32>,
+    ctx_words: Inbox<u32>,
     /// The appended rows' cos/sin.
-    ctx_cs: DeviceBuffer<f32>,
+    ctx_cs: Inbox<f32>,
 }
 
 /// The dense draft layers on the card ([`DraftLayers`]).
@@ -1407,13 +1406,10 @@ impl DenseLayers {
             vb: per_head(gpu)?,
             part_v: zeros_f32(gpu, partials_v(m, n_q, hd))?,
             part_ms: zeros_f32(gpu, partials_ms_len(m, n_q))?,
-            blk_words: DeviceBuffer::from_host(
-                gpu.stream(),
-                &vec![1u32; block_words(n_kv, features)],
-            )?,
-            blk_cs: zeros_f32(gpu, m * hd)?,
-            ctx_words: DeviceBuffer::from_host(gpu.stream(), &vec![0u32; 2 * n_kv])?,
-            ctx_cs: zeros_f32(gpu, m * hd)?,
+            blk_words: Inbox::from_host(gpu, &vec![1u32; block_words(n_kv, features)])?,
+            blk_cs: Inbox::new(gpu, m * hd)?,
+            ctx_words: Inbox::new(gpu, 2 * n_kv)?,
+            ctx_cs: Inbox::new(gpu, m * hd)?,
         };
         let conv = match features.conv {
             None => None,
@@ -1437,8 +1433,7 @@ impl DenseLayers {
                 }
                 Some(TargetEmbed {
                     table,
-                    rows: up_f32(gpu, &rows)?,
-                    row: vec![0.0f32; h],
+                    rows: Inbox::from_host(gpu, &rows)?,
                 })
             }
         };
@@ -1508,26 +1503,6 @@ impl DenseLayers {
                 (holds < w - 1).then_some(holds)
             }
         }
-    }
-
-    /// The cos/sin rows of `n` positions from `first`, `head_dim` f32 each, padded to [`BLOCK_MAX`] rows.
-    fn cos_sin(&self, first: u32, n: usize) -> Vec<f32> {
-        let hd = self.dims.head_dim;
-        let mut out = Vec::with_capacity(BLOCK_MAX * hd);
-        for t in 0..n {
-            self.rope.push(
-                first + u32::try_from(t).unwrap_or(0),
-                Direction::Forward,
-                &mut out,
-            );
-        }
-        out.resize(BLOCK_MAX * hd, 0.0);
-        out
-    }
-
-    /// Cache row of slot `slot` of key head `h`.
-    fn row(&self, h: usize, slot: usize) -> u32 {
-        u32::try_from(GUARD + h * self.planes + slot).expect("a plane row fits u32")
     }
 
     /// The buffers this load allocated, counted from the buffers themselves.
@@ -1607,10 +1582,10 @@ impl DenseLayers {
             + buffer_bytes(&s.dn)
             + buffer_bytes(&s.part_v)
             + buffer_bytes(&s.part_ms)
-            + buffer_bytes(&s.blk_words)
-            + buffer_bytes(&s.blk_cs)
-            + buffer_bytes(&s.ctx_words)
-            + buffer_bytes(&s.ctx_cs);
+            + s.blk_words.device_bytes() as u64
+            + s.blk_cs.device_bytes() as u64
+            + s.ctx_words.device_bytes() as u64
+            + s.ctx_cs.device_bytes() as u64;
         for b in s.kb.iter().chain(&s.kn).chain(&s.kr).chain(&s.vb) {
             n += buffer_bytes(b);
         }
@@ -1618,10 +1593,15 @@ impl DenseLayers {
             n += buffer_bytes(&c.coeff) + buffer_bytes(&c.xc) + buffer_bytes(&c.cv);
         }
         if let Some(e) = &self.embed {
-            n += buffer_bytes(&e.rows);
+            n += e.rows.device_bytes() as u64;
         }
         n
     }
+}
+
+/// The cache row of key head `h`'s `slot` in a layer with `planes` rows per head.
+fn plane_row(planes: usize, h: usize, slot: usize) -> u32 {
+    u32::try_from(GUARD + h * planes + slot).expect("plane row fits u32")
 }
 
 /// Bytes of `buf`.
@@ -1702,19 +1682,25 @@ impl DraftLayers for DenseLayers {
             0
         };
         let n_kv = self.dims.n_kv;
-        let words: Vec<u32> = (0..n_kv)
-            .map(|h| self.row(h, slot0))
-            .chain((0..n_kv).map(|h| {
-                if wrap == 0 {
-                    self.row(h, slot0)
+        let planes = self.planes;
+        let stream = gpu.stream();
+        {
+            let dst = self.s.ctx_words.host_mut()?;
+            for h in 0..n_kv {
+                let first_row = plane_row(planes, h, slot0);
+                dst[h] = first_row;
+                dst[n_kv + h] = if wrap == 0 {
+                    first_row
                 } else {
-                    self.row(h, 0) - u32::try_from(wrap).unwrap_or(0)
-                }
-            }))
-            .collect();
-        self.s.ctx_words.copy_from_host(gpu.stream(), &words)?;
-        let cs = self.cos_sin(first, n);
-        self.s.ctx_cs.copy_from_host(gpu.stream(), &cs)?;
+                    plane_row(planes, h, 0) - u32::try_from(wrap).unwrap_or(0)
+                };
+            }
+        }
+        self.s.ctx_words.upload(stream, 2 * n_kv)?;
+        let cs_len = BLOCK_MAX * self.dims.head_dim;
+        self.rope
+            .write_rows(first, n, &mut self.s.ctx_cs.host_mut()?[..cs_len]);
+        self.s.ctx_cs.upload(stream, cs_len)?;
         self.count += n;
         self.staged_rows = Some(n);
         self.stats.appends += 1;
@@ -1762,11 +1748,19 @@ impl DraftLayers for DenseLayers {
                     n,
                     &mut s.kn[head],
                 )?;
-                elem.enqueue_rope(stream, &s.kn[head], &s.ctx_cs, hd, 1, n, &mut s.kr[head])?;
+                elem.enqueue_rope(
+                    stream,
+                    &s.kn[head],
+                    s.ctx_cs.dev(),
+                    hd,
+                    1,
+                    n,
+                    &mut s.kr[head],
+                )?;
             }
             for second in 0..2 {
                 let at = PlaneAppend {
-                    words: &s.ctx_words,
+                    words: s.ctx_words.dev(),
                     first_word: second * n_kv,
                     heads: n_kv,
                     m: n,
@@ -1811,14 +1805,19 @@ impl DraftLayers for DenseLayers {
             )));
         }
         let n_kv = self.dims.n_kv;
-        let words = match self.features.per_row {
+        let planes = self.planes;
+        let stream = gpu.stream();
+        let words_len = match self.features.per_row {
             None => {
-                let mut words: Vec<u32> = (0..n_kv).map(|h| self.row(h, valid)).collect();
+                let dst = self.s.blk_words.host_mut()?;
+                for (h, slot) in dst.iter_mut().enumerate().take(n_kv) {
+                    *slot = plane_row(planes, h, valid);
+                }
                 for t in 0..BLOCK_MAX {
                     let seen = if self.spec.block_causal { t + 1 } else { m };
-                    words.push(u32::try_from(valid + seen.min(BLOCK_MAX)).unwrap_or(u32::MAX));
+                    dst[n_kv + t] = u32::try_from(valid + seen.min(BLOCK_MAX)).unwrap_or(u32::MAX);
                 }
-                words
+                n_kv + BLOCK_MAX
             }
             Some(window) => {
                 let p = PerRow {
@@ -1828,16 +1827,21 @@ impl DraftLayers for DenseLayers {
                     m,
                     causal: self.spec.block_causal,
                 };
-                per_row_image(p, n_kv, |h, slot| self.row(h, slot))
+                let words = per_row_image(p, n_kv, |h, slot| plane_row(planes, h, slot));
+                let len = words.len();
+                self.s.blk_words.host_mut()?[..len].copy_from_slice(&words);
+                len
             }
         };
-        self.s.blk_words.copy_from_host(gpu.stream(), &words)?;
-        let cs = self.cos_sin(pos, m);
-        self.s.blk_cs.copy_from_host(gpu.stream(), &cs)?;
+        self.s.blk_words.upload(stream, words_len)?;
+        let cs_len = BLOCK_MAX * self.dims.head_dim;
+        self.rope
+            .write_rows(pos, m, &mut self.s.blk_cs.host_mut()?[..cs_len]);
+        self.s.blk_cs.upload(stream, cs_len)?;
         if let Some(e) = self.embed.as_mut() {
-            e.table.row_into(last, &mut e.row)?;
-            let mut first = WindowMut::<f32>::of_mut(&mut e.rows, 0, e.row.len())?;
-            first.copy_from_host(gpu.stream(), &e.row)?;
+            let h = self.dims.hidden;
+            e.table.row_into(last, &mut e.rows.host_mut()?[..h])?;
+            e.rows.upload(stream, h)?;
         }
         self.staged_block = Some(m);
         self.stats.blocks += 1;
@@ -1888,11 +1892,11 @@ impl DraftLayers for DenseLayers {
             ..
         } = self;
         if let Some(e) = embed.as_ref() {
-            let rows = Window::<f32>::of(&e.rows, 0, m * h)?;
+            let rows = Window::<f32>::of(e.rows.dev(), 0, m * h)?;
             let mut input = WindowMut::<f32>::of_mut(&mut *x, 0, m * h)?;
             input.copy_from_device_raw(&rows, stream)?;
         }
-        let n_keys = Window::<u32>::of(&s.blk_words, 4 * n_kv, BLOCK_MAX)?;
+        let n_keys = Window::<u32>::of(s.blk_words.dev(), 4 * n_kv, BLOCK_MAX)?;
         // The per-row window's block append is two launches, as a context append is (the image's
         // second rows from word `n_kv + BLOCK_MAX`), and each row's run starts at its own ring row.
         let first_words = [0, n_kv + BLOCK_MAX];
@@ -1903,7 +1907,7 @@ impl DraftLayers for DenseLayers {
         };
         let row0 = if per_row {
             Some(Window::<u32>::of(
-                &s.blk_words,
+                s.blk_words.dev(),
                 4 * (2 * n_kv + BLOCK_MAX),
                 BLOCK_MAX,
             )?)
@@ -1924,7 +1928,7 @@ impl DraftLayers for DenseLayers {
             elem.enqueue_rope(
                 stream,
                 &s.qn,
-                &s.blk_cs,
+                s.blk_cs.dev(),
                 hd,
                 u32::try_from(n_q).unwrap_or(0),
                 m,
@@ -1942,11 +1946,19 @@ impl DraftLayers for DenseLayers {
                     m,
                     &mut s.kn[head],
                 )?;
-                elem.enqueue_rope(stream, &s.kn[head], &s.blk_cs, hd, 1, m, &mut s.kr[head])?;
+                elem.enqueue_rope(
+                    stream,
+                    &s.kn[head],
+                    s.blk_cs.dev(),
+                    hd,
+                    1,
+                    m,
+                    &mut s.kr[head],
+                )?;
             }
             for &first_word in appends {
                 let at = PlaneAppend {
-                    words: &s.blk_words,
+                    words: s.blk_words.dev(),
                     first_word,
                     heads: n_kv,
                     m,
@@ -2075,6 +2087,7 @@ fn gemv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rope_table::Direction;
 
     #[test]
     fn the_permutation_makes_neox_pair_i_adjacent_pair_i() {

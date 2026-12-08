@@ -1269,6 +1269,34 @@ impl Seat for Inkling2 {
         self.draft.rows()
     }
 
+    fn pass_sampled(
+        &mut self,
+        last: u32,
+        history: &mut Vec<u32>,
+        sampler: &mut serve::Sampler,
+        best: Option<usize>,
+        out: &mut Vec<u32>,
+    ) -> Result<Drafted, GateError> {
+        self.decoded = true;
+        if self.plain {
+            let argmax = self.step(last)?;
+            return super::served::sample_after_step(
+                &mut self.s,
+                argmax,
+                history,
+                sampler,
+                best,
+                out,
+            );
+        }
+        self.draft
+            .pass_sampled(&mut self.s, last, history, sampler, best, out)
+    }
+
+    fn drafts_sampled(&self) -> bool {
+        self.draft.drafts()
+    }
+
     /// The lookup's state is a context a slot ([`ServedDraft::slot_drafts`]); the DSpark draft
     /// serves the one sequence.
     fn slot_drafts(&self) -> bool {

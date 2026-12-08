@@ -109,6 +109,12 @@ impl Engine for SwapEngine {
     fn next(&mut self, last: u32, logits_out: Option<&mut [f32]>) -> Result<u32, EngineError> {
         self.inner.next(last, logits_out)
     }
+    fn supports_deferred_logits(&self) -> bool {
+        self.inner.supports_deferred_logits()
+    }
+    fn last_logits(&mut self, out: &mut [f32]) -> Result<(), EngineError> {
+        self.inner.last_logits(out)
+    }
     fn advance(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, EngineError> {
         self.inner.advance(last, out)
     }

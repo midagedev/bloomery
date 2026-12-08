@@ -207,11 +207,16 @@ impl RopeTable {
         self.n_dims
     }
 
-    /// Append position `pos`'s table to `out`: `n_dims` f32, `[cos_0, sin_0,
-    /// cos_1, …]` with the sines negated for [`Direction::Back`] — the
-    /// layout the kernels read at `t·n_dims` for token `t`. `pos` becomes
-    /// f32 as ggml's `int64_t` does, exactly below 2^24.
-    pub fn push(&self, pos: u32, dir: Direction, out: &mut Vec<f32>) {
+    /// Write position `pos`'s table into `out` (first `n_dims` elements):
+    /// `[cos_0, sin_0, cos_1, …]` with the sines negated for
+    /// [`Direction::Back`]. Panics if `out.len() < self.n_dims`.
+    pub fn write_into(&self, pos: u32, dir: Direction, out: &mut [f32]) {
+        assert!(
+            out.len() >= self.n_dims,
+            "RopeTable::write_into: dst len {} < n_dims {}",
+            out.len(),
+            self.n_dims
+        );
         let sign = dir.sin_sign();
         let mut theta = pos as f32;
         for i in 0..self.n_dims / 2 {
@@ -225,10 +230,36 @@ impl RopeTable {
                 None => interp,
             };
             let (s, c) = th.sin_cos();
-            out.push(c * self.mscale);
-            out.push(s * self.mscale * sign);
+            out[2 * i] = c * self.mscale;
+            out[2 * i + 1] = s * self.mscale * sign;
             theta *= self.theta_scale;
         }
+    }
+
+    /// Write the forward cos/sin rows of `n` consecutive positions from `first`
+    /// (`self.n_dims` f32 each) into `out`, padding any remaining tail with
+    /// zeros. Panics if `out.len() < n * self.n_dims`.
+    pub fn write_rows(&self, first: u32, n: usize, out: &mut [f32]) {
+        let hd = self.n_dims;
+        for t in 0..n {
+            let at = t * hd;
+            self.write_into(
+                first + u32::try_from(t).unwrap_or(0),
+                Direction::Forward,
+                &mut out[at..at + hd],
+            );
+        }
+        out[n * hd..].fill(0.0);
+    }
+
+    /// Append position `pos`'s table to `out`: `n_dims` f32, `[cos_0, sin_0,
+    /// cos_1, …]` with the sines negated for [`Direction::Back`] — the
+    /// layout the kernels read at `t·n_dims` for token `t`. `pos` becomes
+    /// f32 as ggml's `int64_t` does, exactly below 2^24.
+    pub fn push(&self, pos: u32, dir: Direction, out: &mut Vec<f32>) {
+        let start = out.len();
+        out.resize(start + self.n_dims, 0.0);
+        self.write_into(pos, dir, &mut out[start..start + self.n_dims]);
     }
 }
 

@@ -2412,6 +2412,14 @@ impl Slot {
         Ok(g)
     }
 
+    pub(crate) fn supports_deferred_logits(&self) -> bool {
+        self.engine.supports_deferred_logits()
+    }
+
+    pub(crate) fn last_logits(&mut self, logits: &mut [f32]) -> Result<(), EngineError> {
+        self.engine.last_logits(logits)
+    }
+
     /// [`Engine::next_ahead`] that books what the engine fed: `last` unless
     /// the call before fed it ahead, and the answer when the engine launched
     /// its step. What the slot holds is then what the engine holds, whatever
@@ -3724,6 +3732,41 @@ impl Gen {
         out(&mut self.logits)
     }
 
+    /// Whether this request's [`Need::Step`] can skip reading the full logits
+    /// row unless the returned argmax `g` is moved by `bias` or `script`
+    /// ([`Gen::needs_logits_for`]): a greedy request with no logprobs or
+    /// grammar constraint whose `logit_bias` has no positive additions (e.g.
+    /// `ignore_eos`, negative `logit_bias`, or greedy `output_lang`).
+    pub(crate) fn deferred_logits_step(&self, supported: bool) -> bool {
+        if !supported {
+            return false;
+        }
+        let k = &self.pick;
+        k.greedy
+            && k.probs.is_none()
+            && k.walk.is_none()
+            && k.held.is_none()
+            && k.refused.is_none()
+            && k.bias.add.iter().all(|&(_, b)| b <= 0.0)
+            && (!k.bias.is_empty() || k.script.as_ref().is_some_and(ScriptGuard::active))
+    }
+
+    /// Whether [`Gen::answer`] needs the full logits row to decide the token
+    /// for engine argmax `g` when [`Gen::deferred_logits_step`] skipped reading
+    /// it up front.
+    pub(crate) fn needs_logits_for(&self, g: u32) -> bool {
+        if self.think.as_ref().is_some_and(Think::forcing) {
+            return false;
+        }
+        let k = &self.pick;
+        k.bias.moves(g) || k.script.as_ref().is_some_and(|s| s.moves(g))
+    }
+
+    /// Mutable logits buffer for deferred readback after [`Gen::needs_logits_for`].
+    pub(crate) fn logits_slice_mut(&mut self) -> &mut [f32] {
+        &mut self.logits
+    }
+
     /// How this request's [`Need::Step`] goes to the engine: `None` as an
     /// [`Engine::next`]; `Some(ahead)` as an [`Engine::next_ahead`] for a
     /// greedy request that reads no row, changes none, forces no id and
@@ -4629,7 +4672,15 @@ impl Gen {
             match self.pump(sink, tick)? {
                 Need::Done => return self.finish(sink),
                 Need::Step(t) => {
-                    let g = slot.next(t, self.logits_out())?;
+                    let g = if self.deferred_logits_step(slot.supports_deferred_logits()) {
+                        let g = slot.next(t, None)?;
+                        if self.needs_logits_for(g) {
+                            slot.last_logits(self.logits_slice_mut())?;
+                        }
+                        g
+                    } else {
+                        slot.next(t, self.logits_out())?
+                    };
                     self.stepped(g);
                 }
                 Need::Advance(t) => {
@@ -8026,5 +8077,112 @@ mod sampled_tests {
             con_id.is_none(),
             "constrained request must decline best-pairs and read the full row"
         );
+    }
+
+    #[test]
+    fn greedy_ignore_eos_defers_logits_until_eos_argmax() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DeferredEngine {
+            eos: u32,
+            step: usize,
+            eager_reads: Arc<AtomicUsize>,
+            deferred_reads: Arc<AtomicUsize>,
+        }
+
+        impl Engine for DeferredEngine {
+            fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+                Arc::new(MockTokenizer)
+            }
+            fn prefill(&mut self, _ids: &[u32]) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn next(
+                &mut self,
+                _last: u32,
+                logits_out: Option<&mut [f32]>,
+            ) -> Result<u32, EngineError> {
+                let g = if self.step == 2 { self.eos } else { 3 };
+                self.step += 1;
+                if let Some(out) = logits_out {
+                    self.eager_reads.fetch_add(1, Ordering::Relaxed);
+                    out.fill(-10.0);
+                    out[g as usize] = 10.0;
+                    out[4] = 5.0;
+                }
+                Ok(g)
+            }
+            fn supports_deferred_logits(&self) -> bool {
+                true
+            }
+            fn last_logits(&mut self, out: &mut [f32]) -> Result<(), EngineError> {
+                self.deferred_reads.fetch_add(1, Ordering::Relaxed);
+                out.fill(-10.0);
+                out[self.eos as usize] = 10.0;
+                out[4] = 5.0;
+                Ok(())
+            }
+            fn reset(&mut self) -> Result<(), EngineError> {
+                self.step = 0;
+                Ok(())
+            }
+            fn ctx_max(&self) -> usize {
+                64
+            }
+            fn describe(&self) -> String {
+                "deferred-test".to_owned()
+            }
+        }
+
+        let eager = Arc::new(AtomicUsize::new(0));
+        let deferred = Arc::new(AtomicUsize::new(0));
+        let eos = MockTokenizer.eos();
+        let engine = DeferredEngine {
+            eos,
+            step: 0,
+            eager_reads: Arc::clone(&eager),
+            deferred_reads: Arc::clone(&deferred),
+        };
+        let mut slot = Slot::new(Box::new(engine));
+        let p = GenParams {
+            n_predict: 4,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..SamplingParams::default()
+            },
+            stop: Vec::new(),
+            ignore_eos: true,
+            stream: false,
+            timings_per_token: false,
+            return_progress: false,
+            include_usage: false,
+            cache_prompt: false,
+            reasoning_budget: None,
+            reasoning_loop: false,
+            think_entry: ThinkEntry::Closed,
+            think: ThinkTags::THINK,
+            think_split: None,
+            logprobs: None,
+            constraint: None,
+            logit_bias: Vec::new(),
+            script: None,
+        };
+        let mut timings = Timings::default();
+        let outcome = generate(
+            &mut slot,
+            &sampling::sampler_factory(),
+            &[1, 2],
+            &p,
+            &mut |_| Ok(()),
+            &mut |_| {},
+            &mut timings,
+        )
+        .expect("generation succeeds");
+        assert_eq!(outcome.stop, super::StopKind::Limit);
+        assert_eq!(outcome.tokens, vec![3, 3, 4, 3]);
+        // Only the prefill close step (`prefill_next`) reads eagerly; the 3
+        // decode steps defer logits and only step 2 (EOS argmax) calls last_logits.
+        assert_eq!(eager.load(Ordering::Relaxed), 1);
+        assert_eq!(deferred.load(Ordering::Relaxed), 1);
     }
 }

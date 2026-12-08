@@ -39,10 +39,11 @@ use super::block_attn::{
     AttnArgs, BlockAttn, GROUP, HEAD, PutArgs, ROWS, partials_ms_len, partials_v_len,
 };
 use super::dense::{Bf16Source, adjacent_pairs};
+use super::stage::Inbox;
 use super::{DraftLayers, OwnHeld, Q8Rows};
 use crate::graph::capturing;
 use crate::q8f32::{GemvOut, Q8_0GemvMcolArgs};
-use crate::rope_table::{Direction, RopeSpec, RopeTable};
+use crate::rope_table::{RopeSpec, RopeTable};
 use crate::{Gpu, GpuError, Window, WindowMut};
 
 const WHAT: &str = "dspark::ctx_dense";
@@ -235,13 +236,13 @@ struct Scratch {
     ckr: DeviceBuffer<f32>,
     cv: DeviceBuffer<f32>,
     /// The stage words (module doc).
-    words: DeviceBuffer<u32>,
+    words: Inbox<u32>,
     /// The block rows' cos/sin, `BLOCK` rows of `head_dim`.
-    blk_cs: DeviceBuffer<f32>,
+    blk_cs: Inbox<f32>,
     /// The appended rows' cos/sin, `APPEND_MAX` rows of `head_dim`.
-    ctx_cs: DeviceBuffer<f32>,
+    ctx_cs: Inbox<f32>,
     /// The block's input rows: the staged anchor's, then the mask's.
-    rows: DeviceBuffer<f32>,
+    rows: Inbox<f32>,
 }
 
 /// Inkling 2's draft layers on the card ([`DraftLayers`]).
@@ -252,8 +253,6 @@ pub struct CtxDenseLayers {
     attn: BlockAttn,
     rope: RopeTable,
     anchor: AnchorEmbed,
-    /// The anchor's row on the host.
-    row: Vec<f32>,
     s: Scratch,
     /// The position of the first context row since the last reset, and the rows appended since.
     base: Option<u32>,
@@ -429,10 +428,10 @@ impl CtxDenseLayers {
             ckn: zeros_f32(gpu, APPEND_MAX * nkv)?,
             ckr: zeros_f32(gpu, APPEND_MAX * nkv)?,
             cv: zeros_f32(gpu, APPEND_MAX * nkv)?,
-            words: DeviceBuffer::zeroed(stream, 2 * spec.layers + 1)?,
-            blk_cs: zeros_f32(gpu, BLOCK * hd)?,
-            ctx_cs: zeros_f32(gpu, APPEND_MAX * hd)?,
-            rows: up_f32(gpu, &rows)?,
+            words: Inbox::new(gpu, 2 * spec.layers + 1)?,
+            blk_cs: Inbox::new(gpu, BLOCK * hd)?,
+            ctx_cs: Inbox::new(gpu, APPEND_MAX * hd)?,
+            rows: Inbox::from_host(gpu, &rows)?,
         };
         let rope = RopeTable::new(&RopeSpec::window(spec.rope_theta, hd))?;
         Ok(CtxDenseLayers {
@@ -442,7 +441,6 @@ impl CtxDenseLayers {
             attn: BlockAttn::load(gpu.context())?,
             rope,
             anchor,
-            row: vec![0.0; h],
             s,
             base: None,
             count: 0,
@@ -457,44 +455,32 @@ impl CtxDenseLayers {
         self.dims
     }
 
-    /// The cos/sin rows of `n` positions from `first`, `head_dim` f32 each, padded to `rows` rows.
-    fn cos_sin(&self, first: u32, n: usize, rows: usize) -> Vec<f32> {
-        let hd = self.dims.head_dim;
-        let mut out = Vec::with_capacity(rows * hd);
-        for t in 0..n {
-            self.rope.push(
-                first + u32::try_from(t).unwrap_or(0),
-                Direction::Forward,
-                &mut out,
-            );
-        }
-        out.resize(rows * hd, 0.0);
-        out
-    }
-
-    /// The stage words (module doc) at `count` rows.
-    fn words(&self) -> Vec<u32> {
+    /// Write the stage words (module doc) at `count` rows into `out`.
+    fn write_words(layers: &[Layer], count: usize, out: &mut [u32]) {
         let at = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
-        let vis = self.layers.iter().map(|l| at(self.count.min(l.cap)));
-        let slot = self.layers.iter().map(|l| at(self.count % l.cap));
-        vis.chain(slot).chain([0]).collect()
+        let nl = layers.len();
+        for (i, l) in layers.iter().enumerate() {
+            out[i] = at(count.min(l.cap));
+            out[nl + i] = at(count % l.cap);
+        }
+        out[2 * nl] = 0;
     }
 
-    /// The anchor's row: the target's embedding row of `id`, RMS-normed by its gain.
-    fn anchor_row(&mut self, id: u32) -> Result<(), GpuError> {
-        self.anchor
+    /// Write the anchor's row (the target's embedding row of `id`, RMS-normed by
+    /// its gain) into `out`.
+    fn write_anchor_row(anchor: &AnchorEmbed, id: u32, out: &mut [f32]) -> Result<(), GpuError> {
+        anchor
             .table
-            .row_into(id, &mut self.row)
+            .row_into(id, out)
             .map_err(|e| shape_err(format!("the anchor row of {id}: {e}")))?;
-        let h = self.row.len();
-        let ms = self
-            .row
+        let h = out.len();
+        let ms = out
             .iter()
             .map(|&v| f64::from(v) * f64::from(v))
             .sum::<f64>()
             / h as f64;
-        let scale = (1.0 / (ms + f64::from(self.anchor.eps)).sqrt()) as f32;
-        for (v, &g) in self.row.iter_mut().zip(&self.anchor.gain) {
+        let scale = (1.0 / (ms + f64::from(anchor.eps)).sqrt()) as f32;
+        for (v, &g) in out.iter_mut().zip(&anchor.gain) {
             *v = (*v * scale) * g;
         }
         Ok(())
@@ -545,10 +531,18 @@ impl DraftLayers for CtxDenseLayers {
                 self.spec.ctx
             )));
         }
-        let words = self.words();
-        self.s.words.copy_from_host(gpu.stream(), &words)?;
-        let cs = self.cos_sin(first, n, APPEND_MAX);
-        self.s.ctx_cs.copy_from_host(gpu.stream(), &cs)?;
+        let stream = gpu.stream();
+        let wlen = 2 * self.layers.len() + 1;
+        Self::write_words(
+            &self.layers,
+            self.count,
+            &mut self.s.words.host_mut()?[..wlen],
+        );
+        self.s.words.upload(stream, wlen)?;
+        let cs_len = APPEND_MAX * self.dims.head_dim;
+        self.rope
+            .write_rows(first, n, &mut self.s.ctx_cs.host_mut()?[..cs_len]);
+        self.s.ctx_cs.upload(stream, cs_len)?;
         self.count += n;
         self.staged_rows = Some(n);
         Ok(())
@@ -597,14 +591,14 @@ impl DraftLayers for CtxDenseLayers {
                 &mut s.ckn,
             )?;
             let heads = u32::try_from(n_kv).unwrap_or(0);
-            elem.enqueue_rope(stream, &s.ckn, &s.ctx_cs, hd, heads, n, &mut s.ckr)?;
+            elem.enqueue_rope(stream, &s.ckn, s.ctx_cs.dev(), hd, heads, n, &mut s.ckr)?;
             let planes = layer.cap + BLOCK;
             for (src, dst) in [(&s.ckr, &mut layer.kc), (&s.cv, &mut layer.vc)] {
                 attn.enqueue_put(
                     stream,
                     PutArgs {
                         src,
-                        words: &s.words,
+                        words: s.words.dev(),
                         word: n_layers + l,
                         offset: 0,
                         modulus: layer.cap,
@@ -647,14 +641,22 @@ impl DraftLayers for CtxDenseLayers {
                 self.count
             )));
         }
-        let words = self.words();
-        self.s.words.copy_from_host(gpu.stream(), &words)?;
-        let cs = self.cos_sin(pos, BLOCK, BLOCK);
-        self.s.blk_cs.copy_from_host(gpu.stream(), &cs)?;
-        self.anchor_row(last)?;
+        let stream = gpu.stream();
+        let wlen = 2 * self.layers.len() + 1;
+        Self::write_words(
+            &self.layers,
+            self.count,
+            &mut self.s.words.host_mut()?[..wlen],
+        );
+        self.s.words.upload(stream, wlen)?;
+        let cs_len = BLOCK * self.dims.head_dim;
+        self.rope
+            .write_rows(pos, BLOCK, &mut self.s.blk_cs.host_mut()?[..cs_len]);
+        self.s.blk_cs.upload(stream, cs_len)?;
         let h = self.dims.hidden;
-        let mut first = WindowMut::<f32>::of_mut(&mut self.s.rows, 0, h)?;
-        first.copy_from_host(gpu.stream(), &self.row)?;
+        let row = &mut self.s.rows.host_mut()?[..h];
+        Self::write_anchor_row(&self.anchor, last, row)?;
+        self.s.rows.upload(stream, h)?;
         self.staged_block = Some(m);
         Ok(())
     }
@@ -697,7 +699,7 @@ impl DraftLayers for CtxDenseLayers {
             layers, s, attn, ..
         } = self;
         {
-            let rows = Window::<f32>::of(&s.rows, 0, b * h)?;
+            let rows = Window::<f32>::of(s.rows.dev(), 0, b * h)?;
             let mut input = WindowMut::<f32>::of_mut(&mut *x, 0, b * h)?;
             input.copy_from_device_raw(&rows, stream)?;
         }
@@ -709,10 +711,10 @@ impl DraftLayers for CtxDenseLayers {
             elem.enqueue_rms_norm(stream, x, &layer.ln_in, eps, h, b, &mut s.xn)?;
             gemv(gpu, &layer.q, &s.xn, b, &mut s.q)?;
             elem.enqueue_rms_norm(stream, &s.q, &layer.q_norm, eps, hd, b * n_q, &mut s.qn)?;
-            elem.enqueue_rope(stream, &s.qn, &s.blk_cs, hd, qh, b, &mut s.qr)?;
+            elem.enqueue_rope(stream, &s.qn, s.blk_cs.dev(), hd, qh, b, &mut s.qr)?;
             gemv(gpu, &layer.k, &s.xn, b, &mut s.k)?;
             elem.enqueue_rms_norm(stream, &s.k, &layer.k_norm, eps, hd, b * n_kv, &mut s.kn)?;
-            elem.enqueue_rope(stream, &s.kn, &s.blk_cs, hd, kh, b, &mut s.kr)?;
+            elem.enqueue_rope(stream, &s.kn, s.blk_cs.dev(), hd, kh, b, &mut s.kr)?;
             gemv(gpu, &layer.v, &s.xn, b, &mut s.v)?;
             let planes = layer.cap + BLOCK;
             for (src, dst) in [(&s.kr, &mut layer.kc), (&s.v, &mut layer.vc)] {
@@ -720,7 +722,7 @@ impl DraftLayers for CtxDenseLayers {
                     stream,
                     PutArgs {
                         src,
-                        words: &s.words,
+                        words: s.words.dev(),
                         word: 2 * n_layers,
                         offset: layer.cap,
                         modulus: BLOCK,
@@ -737,7 +739,7 @@ impl DraftLayers for CtxDenseLayers {
                     q: &s.qr,
                     kc: &layer.kc,
                     vc: &layer.vc,
-                    words: &s.words,
+                    words: s.words.dev(),
                     word: l,
                     cap: layer.cap,
                     n_kv,
@@ -801,12 +803,14 @@ impl DraftLayers for CtxDenseLayers {
         let scratch: u64 = [
             &s.xn, &s.q, &s.qn, &s.qr, &s.k, &s.kn, &s.kr, &s.v, &s.attn, &s.o, &s.x1, &s.xn2,
             &s.g, &s.u, &s.act, &s.dn, &s.part_v, &s.part_ms, &s.ck, &s.ckn, &s.ckr, &s.cv,
-            &s.blk_cs, &s.ctx_cs, &s.rows,
         ]
         .into_iter()
         .map(f)
         .sum::<u64>()
-            + s.words.num_bytes() as u64;
+            + (s.words.device_bytes()
+                + s.blk_cs.device_bytes()
+                + s.ctx_cs.device_bytes()
+                + s.rows.device_bytes()) as u64;
         weights + planes + scratch
     }
 }
@@ -842,12 +846,14 @@ impl CtxDenseLayers {
         let working = [
             &s.xn, &s.q, &s.qn, &s.qr, &s.k, &s.kn, &s.kr, &s.v, &s.attn, &s.o, &s.x1, &s.xn2,
             &s.g, &s.u, &s.act, &s.dn, &s.part_v, &s.part_ms, &s.ck, &s.ckn, &s.ckr, &s.cv,
-            &s.blk_cs, &s.ctx_cs, &s.rows,
         ]
         .into_iter()
         .map(f)
         .sum::<u64>()
-            + s.words.num_bytes() as u64
+            + (s.words.device_bytes()
+                + s.blk_cs.device_bytes()
+                + s.ctx_cs.device_bytes()
+                + s.rows.device_bytes()) as u64
             + own.working;
         DraftHeld {
             weights,

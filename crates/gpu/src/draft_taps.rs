@@ -15,8 +15,9 @@
 use crate::DeviceBufferRaw;
 use crate::GpuError;
 use crate::model::fit::FIT_RESERVE;
-use crate::tensor::{Window, WindowMut, host_filled};
-use cuda_core::{CudaStream, DeviceBuffer};
+use crate::tensor::{Pitched, Window, WindowMut, dtoh_2d, host_filled};
+use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
+use std::sync::Arc;
 
 const WHAT: &str = "draft_taps";
 
@@ -66,6 +67,7 @@ fn buffer_len(
 
 /// The tapped layers and their buffer.
 pub struct DraftTaps {
+    ctx: Arc<CudaContext>,
     layers: Vec<usize>,
     hidden: usize,
     rows_cap: usize,
@@ -73,13 +75,22 @@ pub struct DraftTaps {
     /// The rows the last walk laid in, set where the host plans the walk (a
     /// replayed graph runs no host code): what a read may ask for.
     last: usize,
-    /// Host memory [`DraftTaps::read_into`] lands its copies in: one tap's
-    /// rows, the device copy's destination.
-    stage: Vec<f32>,
+    /// Pinned host memory [`DraftTaps::read_into`] lands its single 2D async
+    /// D2H copy in: `[tap][row][hidden]`, grown once via [`DraftTaps::warm_host`]
+    /// or on first read.
+    stage: Option<PinnedHostBuffer<f32>>,
+    /// Completion event for the async 2D D2H copy into `stage`.
+    copied: CudaEvent,
     /// What [`DraftTaps::read_into`] returns: the rows of every tap side by
     /// side. Both are kept between reads, every page written
     /// ([`DraftTaps::warm_host`]), so a read allocates and faults in nothing.
     rows_out: Vec<f32>,
+}
+
+impl Drop for DraftTaps {
+    fn drop(&mut self) {
+        let _ = self.copied.synchronize();
+    }
 }
 
 impl DraftTaps {
@@ -95,13 +106,17 @@ impl DraftTaps {
         free: usize,
     ) -> Result<DraftTaps, GpuError> {
         let len = buffer_len(layers, n_layer, (hidden, rows_cap), free)?;
+        let ctx = Arc::clone(stream.context());
+        let copied = ctx.new_event_with_flags(None)?;
         Ok(DraftTaps {
+            ctx,
             layers: layers.to_vec(),
             hidden,
             rows_cap,
             buf: DeviceBuffer::<f32>::zeroed(stream, len)?,
             last: 0,
-            stage: Vec::new(),
+            stage: None,
+            copied,
             rows_out: Vec::new(),
         })
     }
@@ -111,20 +126,22 @@ impl DraftTaps {
     /// work, so the first read of a served request meets memory that is
     /// already the process's and not pages the kernel hands over one fault
     /// at a time.
-    pub fn warm_host(&mut self, rows: usize) {
-        self.host_for(rows.min(self.rows_cap));
+    pub fn warm_host(&mut self, rows: usize) -> Result<(), GpuError> {
+        self.host_for(rows.min(self.rows_cap))
     }
 
     /// The host memory for reads of `rows` rows, grown (and filled) only
     /// when it holds fewer.
-    fn host_for(&mut self, rows: usize) {
-        let (stage, out) = (rows * self.hidden, rows * self.width());
-        if self.stage.len() < stage {
-            self.stage = host_filled(stage);
+    fn host_for(&mut self, rows: usize) -> Result<(), GpuError> {
+        let out = rows * self.width();
+        if self.stage.as_ref().is_none_or(|b| b.len() < out) {
+            self.copied.synchronize()?;
+            self.stage = Some(PinnedHostBuffer::zeroed(&self.ctx, out)?);
         }
         if self.rows_out.len() < out {
             self.rows_out = host_filled(out);
         }
+        Ok(())
     }
 
     /// The tapped layers, in the order they were named.
@@ -240,20 +257,49 @@ impl DraftTaps {
         rows: usize,
     ) -> Result<&[f32], GpuError> {
         self.check_rows(from, rows)?;
-        self.host_for(rows);
-        let (hidden, width) = (self.hidden, self.width());
-        let mut stage = std::mem::take(&mut self.stage);
-        let mut out = std::mem::take(&mut self.rows_out);
-        let r = self.gather(
-            stream,
-            from,
-            &mut stage[..rows * hidden],
-            &mut out[..rows * width],
-        );
-        self.stage = stage;
-        self.rows_out = out;
-        r?;
-        Ok(&self.rows_out[..rows * width])
+        self.host_for(rows)?;
+        let n_taps = self.layers.len();
+        let hidden = self.hidden;
+        let width = self.width();
+        let span = rows * hidden;
+        let total = rows * width;
+        let dev_off = self.offset(0, from);
+        let stage = self
+            .stage
+            .as_mut()
+            .expect("host_for allocated stage for at least `total` floats");
+        let row_bytes = span * size_of::<f32>();
+        let shape = Pitched {
+            width: row_bytes,
+            rows: n_taps,
+            dev_pitch: self.rows_cap * hidden * size_of::<f32>(),
+            host_pitch: row_bytes,
+        };
+        let host_bytes = total * size_of::<f32>();
+        // SAFETY: `stage` is pinned memory of at least `total` floats; we
+        // record and synchronize `self.copied` right below before reading.
+        unsafe {
+            dtoh_2d(
+                stream,
+                &self.buf,
+                dev_off,
+                stage.as_mut_slice().as_mut_ptr().cast(),
+                host_bytes,
+                shape,
+            )?;
+        }
+        self.copied.record(stream)?;
+        self.copied.synchronize()?;
+        let src = &stage.as_slice()[..total];
+        let out = &mut self.rows_out[..total];
+        for slot in 0..n_taps {
+            let slot_src = &src[slot * span..(slot + 1) * span];
+            for (r, row) in slot_src.chunks_exact(hidden).enumerate() {
+                let at = r * width + slot * hidden;
+                out[at..at + hidden].copy_from_slice(row);
+            }
+        }
+        Ok(&self.rows_out[..total])
     }
 
     /// Refused by name unless `from .. from + rows` are rows the last walk
@@ -348,7 +394,7 @@ mod tests {
                 .expect("the copy in");
         }
         taps.plan(rows_cap);
-        taps.warm_host(rows_cap);
+        taps.warm_host(rows_cap).expect("warm host");
         let want = taps.read(&stream, 1, 3).expect("the owned read");
         assert_eq!(want[..3], [3.0, 4.0, 5.0], "row 1 of tap 0 first");
         assert_eq!(want[3..6], [103.0, 104.0, 105.0], "then row 1 of tap 1");

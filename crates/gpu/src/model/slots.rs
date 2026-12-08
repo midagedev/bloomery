@@ -1099,7 +1099,13 @@ where
             stage,
             fetched,
         };
-        self.pass_best(WHAT, &mut read, r, row)
+        if !self.pass_best(WHAT, &mut read, r, row)? {
+            return Err(GpuError::state(
+                WHAT,
+                "a host-resident head has no card best-logits readback",
+            ));
+        }
+        Ok(())
     }
 
     /// The rows of the last call and the logits each holds, when that call

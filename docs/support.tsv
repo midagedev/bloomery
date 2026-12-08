@@ -47,7 +47,7 @@ cell	deepseek41	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve
 cell	deepseek41	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs	fn save_state(&mut self, out: &mut dyn Write)
 cell	deepseek41	cuda	cache_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs	fn read_saved(
 cell	deepseek41	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
-cell	deepseek41	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
+cell	deepseek41	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs	fn drafts_sampled(&self) -> bool
 cell	deepseek41	cuda	giveback	missing	--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it	
 cell	deepseek41	cuda	cut	attached	crates/app/src/arch/deepseek41/mod.rs	keep_point(
 row	qwen3moe	cuda	crates/gpu/src/arch/qwen3moe/body.rs crates/gpu/src/arch/qwen3moe/placed.rs crates/gpu/src/arch/qwen3moe/tier_leg.rs crates/gpu/src/arch/qwen3moe/hostleg.rs crates/gpu/src/arch/qwen3moe/swap.rs crates/gpu/src/arch/qwen3moe/prefill.rs crates/gpu/src/arch/qwen3moe/wide.rs crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs crates/gpu-gates/src/bin/shared/qwen3moe_place.rs crates/model/src/arch/qwen3moe/ crates/app/src/arch/qwen3moe/
@@ -311,7 +311,7 @@ cell	raon1	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_C
 cell	raon1	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	raon1	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	raon1	cuda	kv_share	na	one sequence: there is no second slot to share with	
-cell	raon1	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
+cell	raon1	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs	fn drafts_sampled(&self) -> bool
 cell	raon1	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	raon1	cuda	cut	attached	crates/app/src/arch/raon1/mod.rs	cut_checkpointed(
 row	kimi-k3	cuda	crates/gpu/src/arch/kimi_k3/ crates/gpu-gates/src/bin/shared/serve_seats/kimi_k3.rs crates/model/src/arch/kimi_k3/ crates/app/src/arch/kimi_k3/ crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs
@@ -407,7 +407,7 @@ cell	mistrallarge4	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/se
 cell	mistrallarge4	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs	fn save_state(&mut self, out: &mut dyn Write)
 cell	mistrallarge4	cuda	cache_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs	fn read_saved(
 cell	mistrallarge4	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
-cell	mistrallarge4	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
+cell	mistrallarge4	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs	fn drafts_sampled(&self) -> bool
 cell	mistrallarge4	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	mistrallarge4	cuda	cut	attached	crates/app/src/arch/mod.rs	keep_positions(
 row	hy4	cuda	crates/gpu-hy4/ crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs crates/model/src/arch/hy4/ crates/app/src/arch/hy4/ crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs
@@ -479,7 +479,7 @@ cell	inkling2	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (N
 cell	inkling2	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	inkling2	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	inkling2	cuda	kv_share	na	one sequence: there is no second slot to share with	
-cell	inkling2	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
+cell	inkling2	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	fn drafts_sampled(&self) -> bool
 cell	inkling2	cuda	giveback	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	set_kv_giveback(KvGiveback::Reset)
 cell	inkling2	cuda	cut	attached	crates/app/src/arch/inkling2.rs	cut_checkpointed(
 row	ergo	cuda	crates/gpu-ergo/ crates/gpu-gates/src/bin/shared/serve_seats/ergo.rs crates/model/src/arch/ergo/ crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs

@@ -36,10 +36,15 @@ use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::bind::{SlotsFrom, nvidia_smi_index};
 use model::placement::workstation::DeviceId;
 use runtime::width::{Choosing, Chosen, Mode as WidthMode};
-use runtime::{Advance, Committed, Draft as RtDraft, Speculative, Widths, Window};
-use serve::{DeviceProps, DraftProps, Drafted, EngineProps, PlacementProps};
+use runtime::{
+    Advance, Argmax, Committed, Draft as RtDraft, Pick, Sample, SampleBestPairs, Speculative,
+    Widths, Window,
+};
+use serve::{DeviceProps, DraftProps, Drafted, EngineProps, PlacementProps, Sampler};
 
-use super::drafted::{History, HistoryDrafts, Taking, drafted};
+use super::drafted::{
+    History, HistoryDrafts, SampleRow, Taking, drafted, pass_in_turn, reads_best,
+};
 use crate::draft::Draft;
 
 /// The class `/props` files the draft's resident bytes under.
@@ -145,6 +150,13 @@ trait Driven<B: ChainBody + 'static> {
         last: u32,
         out: &mut Vec<u32>,
     ) -> Result<Committed, SessionError>;
+    fn pass_taking(
+        &mut self,
+        s: &mut Session<B>,
+        last: u32,
+        take: Taking<'_>,
+        out: &mut Vec<u32>,
+    ) -> Result<Committed, SessionError>;
     /// The most rows one pass verifies.
     fn rows(&self) -> usize;
     /// The width chooser's record for the last request, at the server's stop.
@@ -180,6 +192,22 @@ where
         out: &mut Vec<u32>,
     ) -> Result<Committed, SessionError> {
         Advance::pass(self, s, last, out)
+    }
+
+    fn pass_taking(
+        &mut self,
+        s: &mut Session<B>,
+        last: u32,
+        take: Taking<'_>,
+        out: &mut Vec<u32>,
+    ) -> Result<Committed, SessionError> {
+        match take {
+            Taking::Argmax => pass_in_turn(self, s, last, &mut Argmax, out),
+            Taking::Sample(f) => {
+                pass_in_turn(self, s, last, &mut Sample(|row: &[f32]| f(row)), out)
+            }
+            Taking::SampleBest(f) => pass_in_turn(self, s, last, &mut SampleBestPairs(f), out),
+        }
     }
 
     fn rows(&self) -> usize {
@@ -270,6 +298,41 @@ impl<B: ChainBody + 'static> ServedSpark<B> {
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
         Ok(drafted(self.window.pass(s, last, out)?))
+    }
+
+    /// One sampled pass from `last`: each verified row's id drawn by `sampler`
+    /// given `history` and the ids this pass took before it; `history` comes
+    /// back as it was given.
+    #[allow(
+        dead_code,
+        clippy::too_many_arguments,
+        reason = "the sampled pass's operands, as `Seat::pass_sampled` names them"
+    )]
+    pub fn pass_sampled(
+        &mut self,
+        s: &mut Session<B>,
+        last: u32,
+        history: &mut Vec<u32>,
+        sampler: &mut Sampler,
+        best: Option<usize>,
+        out: &mut Vec<u32>,
+    ) -> Result<Drafted, GateError> {
+        let from = history.len();
+        let d = if reads_best(best) {
+            let mut row = SampleRow { sampler, history };
+            self.window
+                .pass_taking(s, last, Taking::SampleBest(&mut row), out)
+        } else {
+            let mut draw = |row: &[f32]| {
+                let id = sampler.sample(row, history);
+                history.push(id);
+                id
+            };
+            self.window
+                .pass_taking(s, last, Taking::Sample(&mut draw), out)
+        };
+        history.truncate(from);
+        Ok(drafted(d?))
     }
 
     /// The most rows [`Seat::pass`](bloomery_gpu_gates::bind::Seat::pass) runs.
@@ -522,6 +585,55 @@ where
         }
     }
 
+    /// Whether a draft is attached (`dspark` or `history_drafts`).
+    #[allow(
+        dead_code,
+        reason = "only seats that wire `Seat::drafts_sampled` read it"
+    )]
+    pub fn drafts(&self) -> bool {
+        self.dspark.is_some() || self.history_drafts.is_some()
+    }
+
+    /// One sampled drafted pass from `last`: each verified row's id drawn by
+    /// `sampler` given `history` and the ids this pass took before it; refused
+    /// by name when no draft is attached.
+    #[allow(
+        dead_code,
+        clippy::too_many_arguments,
+        reason = "only seats that wire `Seat::pass_sampled` read it; operands match `Seat::pass_sampled`"
+    )]
+    pub fn pass_sampled(
+        &mut self,
+        s: &mut Session<B>,
+        last: u32,
+        history: &mut Vec<u32>,
+        sampler: &mut Sampler,
+        best: Option<usize>,
+        out: &mut Vec<u32>,
+    ) -> Result<Drafted, GateError> {
+        if let Some(d) = &mut self.dspark {
+            return d.pass_sampled(s, last, history, sampler, best, out);
+        }
+        if let Some(l) = &mut self.history_drafts {
+            let slot = s.selected();
+            let from = history.len();
+            let d = if reads_best(best) {
+                let mut row = SampleRow { sampler, history };
+                l.pass(s, slot, last, Taking::SampleBest(&mut row), out)
+            } else {
+                let mut draw = |row: &[f32]| {
+                    let id = sampler.sample(row, history);
+                    history.push(id);
+                    id
+                };
+                l.pass(s, slot, last, Taking::Sample(&mut draw), out)
+            };
+            history.truncate(from);
+            return d;
+        }
+        Err("a sampled pass without a draft".into())
+    }
+
     /// One drafted pass from `last`: the kept ids into `out` and what the
     /// draft proposed and kept. `None` without a draft: the seat's plain step
     /// is the pass.
@@ -655,6 +767,42 @@ pub fn draft_slots(
         Some(_) => Ok(None),
         None => Ok(Some((1, SlotsFrom::Dspark))),
     }
+}
+
+/// Sample a single token from the last plain `step`'s row on `s` (when a
+/// seat's `pass_sampled` falls back to a plain step), pushing the drawn id to
+/// `out` while preserving `history`'s length.
+#[allow(
+    dead_code,
+    clippy::too_many_arguments,
+    reason = "used by seats that fall back from `pass_sampled` to a plain step"
+)]
+pub fn sample_after_step<B>(
+    s: &mut Session<B>,
+    argmax: u32,
+    history: &mut Vec<u32>,
+    sampler: &mut Sampler,
+    best: Option<usize>,
+    out: &mut Vec<u32>,
+) -> Result<Drafted, GateError>
+where
+    B: Prompt + Keep + Rows + Rollback,
+{
+    let from = history.len();
+    let id = if reads_best(best) {
+        let mut row = SampleRow { sampler, history };
+        SampleBestPairs(&mut row).pick(s, 0, argmax)
+    } else {
+        let mut draw = |row: &[f32]| {
+            let id = sampler.sample(row, history);
+            history.push(id);
+            id
+        };
+        Sample(&mut draw).pick(s, 0, argmax)
+    };
+    history.truncate(from);
+    out.push(id?);
+    Ok(Drafted::default())
 }
 
 /// `bytes` of the draft on `device`: into that card's row, or a row of its
