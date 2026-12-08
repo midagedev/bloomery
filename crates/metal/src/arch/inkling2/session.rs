@@ -22,7 +22,7 @@ use std::fmt;
 use std::ops::Range;
 
 use bloomery_device::fault::{Fault, FaultWord};
-use bloomery_device::{DeviceError, Elems, Stream};
+use bloomery_device::{DeviceError, Stream};
 use model_hf::ModelFile;
 
 use runtime::prompt::PrefillMode;
@@ -500,12 +500,15 @@ impl Session {
         };
         let picked = walk.token(id, self.pos, taps, routes, None);
         // A raise outranks the walk's own error: the fault names the visit.
-        let fault = self.arena.faults.read(&self.stream)?;
+        let fault = match &picked {
+            Ok((_, _, settled)) => self.arena.faults.read_settled(settled)?,
+            Err(_) => self.arena.faults.read(&self.stream)?,
+        };
         if let Some(f) = fault {
             self.poisoned = Some(f);
             return Err(SessionError::Fault(f));
         }
-        let (id, count) = picked?;
+        let (id, count, _settled) = picked?;
         if let (Some(clock), Some(trace)) = (self.clock.as_mut(), &trace) {
             clock.settled(trace)?;
         }
@@ -734,18 +737,21 @@ impl Session {
             ));
         }
         if !self.logits_fresh {
-            self.arena
-                .scratch
-                .logits
-                .pages()
-                .read_at(Elems(0), &mut self.logits)?;
+            // SAFETY: the last step or pass settled before returning, and
+            // `&mut self` prevents concurrent device writes to `logits`.
+            let src = unsafe { self.arena.scratch.logits.pages().as_slice() };
             let cap = self.checked.softcap;
             let scale = self.logit_scale;
-            for x in &mut self.logits {
-                *x *= scale;
-                if cap > 0.0 {
-                    *x = (*x / cap).tanh() * cap;
+            if cap > 0.0 {
+                for (dst, &x) in self.logits.iter_mut().zip(src) {
+                    *dst = (x * scale / cap).tanh() * cap;
                 }
+            } else if scale != 1.0 {
+                for (dst, &x) in self.logits.iter_mut().zip(src) {
+                    *dst = x * scale;
+                }
+            } else {
+                self.logits.copy_from_slice(src);
             }
             self.logits_fresh = true;
         }

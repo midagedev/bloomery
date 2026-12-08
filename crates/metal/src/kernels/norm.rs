@@ -218,14 +218,16 @@ impl Kernels {
         let args = args_bytes([word(what, "cols", p.cols)?, p.layer, p.eps.to_bits(), post]);
         encoder.set_pipeline(&self.mtp_join);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.emb)?)?;
-        slot.set(Binding::of(&p.hid)?)?;
-        slot.set(Binding::of(&p.gain_emb)?)?;
-        slot.set(Binding::of(&p.gain_hid)?)?;
-        slot.set(Binding::of(&p.gain_out)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(args.as_flattened())?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.emb)?,
+            Binding::of(&p.hid)?,
+            Binding::of(&p.gain_emb)?,
+            Binding::of(&p.gain_hid)?,
+            Binding::of(&p.gain_out)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(args.as_flattened())?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(1, 1, self.router_threads())
     }
 
@@ -350,11 +352,13 @@ impl Kernels {
         let args = args_bytes([word(WHAT_PLAIN, "cols", cols)?, p.eps.to_bits(), p.layer]);
         encoder.set_pipeline(family.norm_next());
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.gain)?)?;
-        slot.set(Binding::of_mut(&p.out)?)?;
-        slot.set(Binding::bytes(args.as_flattened())?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.x)?,
+            Binding::of(&p.gain)?,
+            Binding::of_mut(&p.out)?,
+            Binding::bytes(args.as_flattened())?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(1, 1, self.router_threads())
     }
 
@@ -424,15 +428,19 @@ impl Kernels {
         let sent = &args[..SHARED_WORDS + usize::from(add.is_some())];
         encoder.set_pipeline(pipeline);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.gain)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(sent.as_flattened())?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.x)?,
+            Binding::of(&p.gain)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(sent.as_flattened())?,
+            p.fault.binding(),
+        ])?;
         if let Some((gain, out, words)) = next {
-            slot.set(Binding::of(gain)?)?;
-            slot.set(Binding::of_mut(out)?)?;
-            slot.set(Binding::bytes(words.as_flattened())?)?;
+            slot.set_all(&[
+                Binding::of(gain)?,
+                Binding::of_mut(out)?,
+                Binding::bytes(words.as_flattened())?,
+            ])?;
         }
         slot.dispatch_groups(p.rows, 1, self.router_threads())
     }

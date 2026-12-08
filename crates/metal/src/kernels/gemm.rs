@@ -616,10 +616,12 @@ impl Kernels {
             check_half_rows(&half.as_read(), p.cols)?;
             encoder.set_pipeline(&self.gemm_cast);
             let mut slot = Bindings::new(encoder);
-            slot.set(Binding::of(&p.x)?)?;
-            slot.set(Binding::of_mut(&half)?)?;
-            slot.set(Binding::bytes(pack(&args))?)?;
-            slot.set(p.fault.binding())?;
+            slot.set_all(&[
+                Binding::of(&p.x)?,
+                Binding::of_mut(&half)?,
+                Binding::bytes(pack(&args))?,
+                p.fault.binding(),
+            ])?;
             slot.dispatch_groups(
                 p.cols.div_ceil(4 * GEMM_CAST_THREADS),
                 p.acts,
@@ -740,15 +742,18 @@ impl Kernels {
             }
         };
         encoder.set_pipeline(family.of(d.seg, d.mode, d.operand, d.x)?);
+        let x_bind = match d.x {
+            GemmX::F32 { x, .. } => Binding::of(x)?,
+            GemmX::F16 { x, .. } => Binding::of(x)?,
+        };
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(d.weights)?)?;
-        match d.x {
-            GemmX::F32 { x, .. } => slot.set(Binding::of(x)?)?,
-            GemmX::F16 { x, .. } => slot.set(Binding::of(x)?)?,
-        }
-        slot.set(Binding::of_mut(d.y)?)?;
-        slot.set(Binding::bytes(d.args)?)?;
-        slot.set(d.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(d.weights)?,
+            x_bind,
+            Binding::of_mut(d.y)?,
+            Binding::bytes(d.args)?,
+            d.fault.binding(),
+        ])?;
         // The simdgroup kernels take the weight tiles across x, the fastest
         // axis, so the threadgroups in flight share one activation tile
         // (`gemm.metal`); the tensor-op kernels take the activation tiles.
@@ -871,15 +876,18 @@ impl DenseGemm {
             GemmX::F16 { .. } => &self.half_rows,
         };
         encoder.set_pipeline(&pipelines[p.mode.at()]);
+        let x_bind = match &p.x {
+            GemmX::F32 { x, .. } => Binding::of(x)?,
+            GemmX::F16 { x, .. } => Binding::of(x)?,
+        };
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        match &p.x {
-            GemmX::F32 { x, .. } => slot.set(Binding::of(x)?)?,
-            GemmX::F16 { x, .. } => slot.set(Binding::of(x)?)?,
-        }
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            x_bind,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         let (gx, gy) = simdgroup_grid(p.rows.div_ceil(GEMM_ROWS), p.acts.div_ceil(GEMM_ACTS));
         slot.dispatch_groups(gx, gy, GEMM_THREADS)
     }

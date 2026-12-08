@@ -128,25 +128,29 @@ impl Kernels {
 
         encoder.set_pipeline(&self.ink2.rel_flash);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.q)?)?;
-        slot.set(Binding::of(&p.cache_k)?)?;
-        slot.set(Binding::of(&p.cache_v)?)?;
-        slot.set(Binding::of(&p.r)?)?;
-        slot.set(Binding::of(&p.bias)?)?;
-        slot.set(Binding::of_mut(&p.partials)?)?;
-        slot.set(Binding::of_mut(&p.out)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.q)?,
+            Binding::of(&p.cache_k)?,
+            Binding::of(&p.cache_v)?,
+            Binding::of(&p.r)?,
+            Binding::of(&p.bias)?,
+            Binding::of_mut(&p.partials)?,
+            Binding::of_mut(&p.out)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups(KV_HEADS * p.segments, 1, FLASH_THREADS)?;
 
         encoder.memory_barrier();
         encoder.set_pipeline(&self.ink2.rel_fold);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.partials)?)?;
-        slot.set(Binding::of(&p.sinks)?)?;
-        slot.set(Binding::of_mut(&p.out)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of_mut(&p.partials)?,
+            Binding::of(&p.sinks)?,
+            Binding::of_mut(&p.out)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups(KV_HEADS, 1, FLASH_THREADS)
     }
 }

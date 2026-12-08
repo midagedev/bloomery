@@ -106,11 +106,13 @@ impl Kernels {
         };
         encoder.set_pipeline(pipeline);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.table)?)?;
-        slot.set(Binding::of(&p.ids)?)?;
-        slot.set(Binding::of_mut(&p.out)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.table)?,
+            Binding::of(&p.ids)?,
+            Binding::of_mut(&p.out)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(groups, 1, GROUP_THREADS)
     }
 
@@ -163,11 +165,13 @@ impl Kernels {
         word(WHAT, "the thread count", groups * GROUP_THREADS)?;
         encoder.set_pipeline(&self.embed_iq4_nl);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&table)?)?;
-        slot.set(Binding::of(&ids)?)?;
-        slot.set(Binding::of_mut(&out)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&table)?,
+            Binding::of(&ids)?,
+            Binding::of_mut(&out)?,
+            Binding::bytes(pack(&args))?,
+            fault.binding(),
+        ])?;
         slot.dispatch_groups(groups, 1, GROUP_THREADS)
     }
 }

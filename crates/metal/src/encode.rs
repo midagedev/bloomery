@@ -15,6 +15,7 @@
 
 use core::ffi::c_void;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use objc2::ffi::NSUInteger;
@@ -68,40 +69,31 @@ impl<'w> Binding<'w> {
     }
 
     /// A read window: the buffer, at the window's byte offset.
+    #[inline]
     pub fn of<T: Elem>(window: &'w Window<'_, T, MetalDevice>) -> Result<Self, DeviceError> {
-        Self::at::<T>(window.raw(), window.byte_range()?.start)
+        Self::at::<T>(window.raw(), window.byte_offset()?)
     }
 
     /// A mutable window: the buffer, at the window's byte offset.
+    #[inline]
     pub fn of_mut<T: Elem>(window: &'w WindowMut<'_, T, MetalDevice>) -> Result<Self, DeviceError> {
-        Self::at::<T>(window.raw(), window.byte_range()?.start)
+        Self::at::<T>(window.raw(), window.byte_offset()?)
     }
 
     /// The buffer of `raw`, `offset` bytes in, refused by name when the
     /// offset is past the buffer or misaligned for `T`.
+    #[inline]
     fn at<T: Elem>(raw: &'w MetalRaw, offset: Bytes) -> Result<Self, DeviceError> {
         // SAFETY: `raw` is lent by a window of a live buffer, and this
         // binding borrows the window for `'w`.
         let buffer = unsafe { raw.buffer() };
         let length = raw.length();
         if offset.get() > length {
-            return Err(DeviceError::Range {
-                what: "binding",
-                detail: format!(
-                    "the offset of {} bytes is past the buffer's {length} bytes",
-                    offset.get()
-                ),
-            });
+            return Err(binding_offset_past(offset, length));
         }
         let align = core::mem::align_of::<T>();
         if !offset.get().is_multiple_of(align) {
-            return Err(DeviceError::Range {
-                what: "binding",
-                detail: format!(
-                    "the offset of {} bytes is not a multiple of the element's alignment {align}",
-                    offset.get()
-                ),
-            });
+            return Err(binding_offset_misaligned(offset, align));
         }
         Ok(Self {
             kind: BindingKind::Buffer {
@@ -112,19 +104,47 @@ impl<'w> Binding<'w> {
     }
 
     /// A value, as its bytes: one to [`MAX_BYTES_BINDING`] of them.
+    #[inline]
     pub fn bytes(data: &'w [u8]) -> Result<Self, DeviceError> {
         if data.is_empty() || data.len() > MAX_BYTES_BINDING {
-            return Err(DeviceError::Range {
-                what: "binding",
-                detail: format!(
-                    "a value of {} bytes is not between 1 and {MAX_BYTES_BINDING}",
-                    data.len()
-                ),
-            });
+            return Err(binding_bytes_len(data.len()));
         }
         Ok(Self {
             kind: BindingKind::Bytes(data),
         })
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn binding_offset_past(offset: Bytes, length: usize) -> DeviceError {
+    DeviceError::Range {
+        what: "binding",
+        detail: format!(
+            "the offset of {} bytes is past the buffer's {length} bytes",
+            offset.get()
+        ),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn binding_offset_misaligned(offset: Bytes, align: usize) -> DeviceError {
+    DeviceError::Range {
+        what: "binding",
+        detail: format!(
+            "the offset of {} bytes is not a multiple of the element's alignment {align}",
+            offset.get()
+        ),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn binding_bytes_len(len: usize) -> DeviceError {
+    DeviceError::Range {
+        what: "binding",
+        detail: format!("a value of {len} bytes is not between 1 and {MAX_BYTES_BINDING}"),
     }
 }
 
@@ -139,6 +159,11 @@ pub struct ComputeEncoder<'r> {
     current_pipeline: usize,
     /// The group size the current pipeline allows, once one is set.
     max_threads_per_group: Option<usize>,
+    /// Whether this encoder dispatches concurrently (so barriers are needed).
+    concurrent: bool,
+    /// A barrier has been requested after an open group on a concurrent
+    /// encoder and is emitted lazily before the next non-held-back dispatch.
+    pending_barrier: bool,
     /// What this encoder has encoded so far.
     count: EncodeCount,
     /// A dispatch was encoded since the last barrier.
@@ -194,7 +219,7 @@ impl ComputeEncoder<'_> {
     pub(crate) fn new(
         buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<ComputeEncoder<'_>, DeviceError> {
-        Self::with_encoder(buffer, |buffer| buffer.computeCommandEncoder())
+        Self::with_encoder(buffer, false, |buffer| buffer.computeCommandEncoder())
     }
 
     /// A compute encoder of a command buffer whose dispatches may overlap.
@@ -210,7 +235,7 @@ impl ComputeEncoder<'_> {
     pub(crate) fn concurrent_detached(
         buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<ComputeEncoder<'static>, DeviceError> {
-        Self::with_encoder(buffer, |buffer| {
+        Self::with_encoder(buffer, true, |buffer| {
             buffer.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
         })
     }
@@ -218,6 +243,7 @@ impl ComputeEncoder<'_> {
     /// An encoder from `make`, refused by name when the command buffer makes none.
     fn with_encoder<'r>(
         buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        concurrent: bool,
         make: impl FnOnce(
             &ProtocolObject<dyn MTLCommandBuffer>,
         ) -> Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
@@ -234,6 +260,8 @@ impl ComputeEncoder<'_> {
             encoder,
             current_pipeline: 0,
             max_threads_per_group: None,
+            concurrent,
+            pending_barrier: false,
             count: EncodeCount::default(),
             group_open: false,
             closed: 0,
@@ -336,9 +364,10 @@ impl ComputeEncoder<'_> {
             match bindings[i].kind {
                 BindingKind::Buffer { .. } => {
                     let run_start = start + i;
-                    let mut bufs =
-                        [core::ptr::null::<ProtocolObject<dyn MTLBuffer>>(); MAX_BINDINGS];
-                    let mut offsets = [0 as NSUInteger; MAX_BINDINGS];
+                    let mut bufs: [MaybeUninit<*const ProtocolObject<dyn MTLBuffer>>;
+                        MAX_BINDINGS] = [const { MaybeUninit::uninit() }; MAX_BINDINGS];
+                    let mut offsets: [MaybeUninit<NSUInteger>; MAX_BINDINGS] =
+                        [const { MaybeUninit::uninit() }; MAX_BINDINGS];
                     let mut len = 0usize;
                     while i < bindings.len() {
                         let BindingKind::Buffer {
@@ -348,8 +377,8 @@ impl ComputeEncoder<'_> {
                         else {
                             break;
                         };
-                        bufs[len] = core::ptr::from_ref(buffer);
-                        offsets[len] = to_ns(offset_bytes.get());
+                        bufs[len].write(core::ptr::from_ref(buffer));
+                        offsets[len].write(to_ns(offset_bytes.get()));
                         #[cfg(feature = "encode-trace")]
                         self.trace
                             .set_buffer(run_start + len, buffer, offset_bytes.get());
@@ -357,24 +386,26 @@ impl ComputeEncoder<'_> {
                         i += 1;
                     }
                     if len == 1 {
-                        // SAFETY: `bufs[0]` came from `bindings`, its offset
-                        // was validated by `Binding::at`, and
-                        // `run_start < MAX_BINDINGS` was checked above.
+                        // SAFETY: `bufs[0]` and `offsets[0]` were initialized
+                        // above from `bindings`, the offset was validated by
+                        // `Binding::at`, and `run_start < MAX_BINDINGS`.
                         unsafe {
-                            let buffer = &*bufs[0];
+                            let buffer = &*bufs[0].assume_init();
+                            let offset = offsets[0].assume_init();
                             self.encoder.setBuffer_offset_atIndex(
                                 Some(buffer),
-                                offsets[0],
+                                offset,
                                 to_ns(run_start),
                             );
                         }
                     } else {
-                        let bufs_ptr = NonNull::from(&bufs[0]);
-                        let offsets_ptr = NonNull::from(&offsets[0]);
+                        let bufs_ptr =
+                            NonNull::from(&bufs[0]).cast::<*const ProtocolObject<dyn MTLBuffer>>();
+                        let offsets_ptr = NonNull::from(&offsets[0]).cast::<NSUInteger>();
                         let range = NSRange::new(run_start, len);
-                        // SAFETY: `bufs[..len]` holds valid pointers to live
-                        // `MTLBuffer`s from `bindings`, `offsets[..len]` holds
-                        // validated byte offsets, and
+                        // SAFETY: `bufs[..len]` and `offsets[..len]` were
+                        // initialized above with valid pointers to live
+                        // `MTLBuffer`s and validated byte offsets, and
                         // `run_start + len <= MAX_BINDINGS` was checked above.
                         unsafe {
                             self.encoder
@@ -421,6 +452,13 @@ impl ComputeEncoder<'_> {
                 detail: format!("{groups_x} groups of {threads_per_group} threads wrap"),
             })?;
         if !self.held_back() {
+            if self.pending_barrier {
+                self.pending_barrier = false;
+                self.encoder
+                    .memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                #[cfg(feature = "encode-trace")]
+                self.trace.barrier();
+            }
             self.submit(width, groups_y, threads_per_group);
             #[cfg(feature = "encode-trace")]
             self.trace.dispatch(groups_x, groups_y, threads_per_group);
@@ -528,17 +566,15 @@ impl ComputeEncoder<'_> {
         );
     }
 
-    /// A barrier on the encoder's buffers: the dispatches before it are one
-    /// group, and on a concurrent encoder the dispatches after it see what
-    /// that group wrote. On a serial encoder Metal ignores the barrier; the
-    /// call is still encoded. The barrier is the group's boundary, not a
-    /// name for the group.
+    /// Close the open group. On a concurrent encoder the dispatches after it
+    /// see what the group wrote: the Metal barrier is encoded right before the
+    /// next dispatch that runs, so a barrier with no open group before it, or
+    /// no dispatch after it, encodes nothing. A serial encoder runs in encode
+    /// order and encodes no barrier. [`EncodeCount`] counts every call. The
+    /// barrier is the group's boundary, not a name for the group.
     pub fn memory_barrier(&mut self) {
-        if !self.held_back() {
-            self.encoder
-                .memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            #[cfg(feature = "encode-trace")]
-            self.trace.barrier();
+        if !self.held_back() && self.concurrent && self.group_open {
+            self.pending_barrier = true;
         }
         self.count.barriers += 1;
         if self.group_open {

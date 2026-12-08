@@ -1600,7 +1600,6 @@ impl Session {
                 self.pos
             )));
         }
-        self.stream.sync()?;
         // SAFETY: no token runs ahead (refused above) and the last step
         // settled before it returned, so no device work writes these pages;
         // the row borrows the session, whose steps and stores all go through

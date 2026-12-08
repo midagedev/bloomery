@@ -226,13 +226,15 @@ impl Kernels {
         }
         encoder.set_pipeline(&self.shortconv.step);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.bcx)?)?;
-        slot.set(Binding::of(&p.conv_w)?)?;
-        slot.set(Binding::of_mut(&p.ring)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(Binding::bytes(pos[..slots].as_flattened())?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.bcx)?,
+            Binding::of(&p.conv_w)?,
+            Binding::of_mut(&p.ring)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+            Binding::bytes(pos[..slots].as_flattened())?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups(groups(p.hidden), slots, THREADS)
     }
 
@@ -274,20 +276,24 @@ impl Kernels {
 
         encoder.set_pipeline(&self.shortconv.rows);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.bcx)?)?;
-        slot.set(Binding::of(&p.conv_w)?)?;
-        slot.set(Binding::of_mut(&p.ring)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.bcx)?,
+            Binding::of(&p.conv_w)?,
+            Binding::of_mut(&p.ring)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups(groups(p.hidden), p.rows, THREADS)?;
 
         encoder.memory_barrier();
         encoder.set_pipeline(&self.shortconv.ring);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.bcx)?)?;
-        slot.set(Binding::of_mut(&p.ring)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.bcx)?,
+            Binding::of_mut(&p.ring)?,
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(groups(p.hidden), kept_rows(p.rows, p.ring_rows), THREADS)
     }
 }

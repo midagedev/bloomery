@@ -284,20 +284,22 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.ink2_pass.qk_rows);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.qr)?)?;
-        slot.set(Binding::of_mut(&p.k)?)?;
-        slot.set(Binding::of_mut(&p.v)?)?;
-        slot.set(Binding::of(&p.gq)?)?;
-        slot.set(Binding::of(&p.gr)?)?;
-        slot.set(Binding::of_mut(&p.cache_k)?)?;
-        slot.set(Binding::of_mut(&p.cache_v)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
-        // A windowed launch reads no factor: the gains stand in the slot.
-        slot.set(match &p.taus {
-            Some(t) => Binding::of(t)?,
-            None => Binding::of(&p.gq)?,
-        })?;
+        slot.set_all(&[
+            Binding::of_mut(&p.qr)?,
+            Binding::of_mut(&p.k)?,
+            Binding::of_mut(&p.v)?,
+            Binding::of(&p.gq)?,
+            Binding::of(&p.gr)?,
+            Binding::of_mut(&p.cache_k)?,
+            Binding::of_mut(&p.cache_v)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+            // A windowed launch reads no factor: the gains stand in the slot.
+            match &p.taus {
+                Some(t) => Binding::of(t)?,
+                None => Binding::of(&p.gq)?,
+            },
+        ])?;
         slot.dispatch_groups(CLIP_GROUPS, p.rows, 256)
     }
 
@@ -357,15 +359,17 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.ink2_pass.rel_prefill);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.q)?)?;
-        slot.set(Binding::of(&p.r)?)?;
-        slot.set(Binding::of(&p.bias)?)?;
-        slot.set(Binding::of(&p.sinks)?)?;
-        slot.set(Binding::of(&p.cache_k)?)?;
-        slot.set(Binding::of(&p.cache_v)?)?;
-        slot.set(Binding::of_mut(&p.out)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.q)?,
+            Binding::of(&p.r)?,
+            Binding::of(&p.bias)?,
+            Binding::of(&p.sinks)?,
+            Binding::of(&p.cache_k)?,
+            Binding::of(&p.cache_v)?,
+            Binding::of_mut(&p.out)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+        ])?;
         let groups = (p.rows * (QUERY_HEADS / KV_HEADS)).div_ceil(PREFILL_ROWS);
         slot.dispatch_groups(groups, KV_HEADS, PREFILL_THREADS)
     }
@@ -399,14 +403,16 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.ink2_pass.router_rows);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.bias)?)?;
-        slot.set(Binding::of_mut(&p.probs)?)?;
-        slot.set(Binding::of_mut(&p.ids)?)?;
-        slot.set(Binding::of_mut(&p.route_w)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of(&p.bias)?,
+            Binding::of_mut(&p.probs)?,
+            Binding::of_mut(&p.ids)?,
+            Binding::of_mut(&p.route_w)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups(p.rows, 1, ROUTER_THREADS)
     }
 
@@ -452,10 +458,12 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.ink2_pass.combine_store);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.y)?)?;
-        slot.set(Binding::of(&p.inv)?)?;
-        slot.set(Binding::of_mut(&p.x)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.y)?,
+            Binding::of(&p.inv)?,
+            Binding::of_mut(&p.x)?,
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(p.rows, 1, COMBINE_THREADS)
     }
 
@@ -502,12 +510,14 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.ink2_pass.table);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.ids)?)?;
-        slot.set(Binding::of_mut(&p.sorted)?)?;
-        slot.set(Binding::of_mut(&p.inv)?)?;
-        slot.set(Binding::of_mut(&p.tiles)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.ids)?,
+            Binding::of_mut(&p.sorted)?,
+            Binding::of_mut(&p.inv)?,
+            Binding::of_mut(&p.tiles)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(1, 1, TABLE_THREADS)
     }
 
@@ -612,16 +622,18 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&family[usize::from(!p.pair)]);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.stack)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::of(&p.tiles)?)?;
-        slot.set(Binding::of(&p.sorted)?)?;
-        slot.set(Binding::of(&p.route_w)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
-        slot.set(Binding::of(&p.scales)?)?;
-        slot.set(Binding::bytes(pack(&iargs))?)?;
+        slot.set_all(&[
+            Binding::of(&p.stack)?,
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.y)?,
+            Binding::of(&p.tiles)?,
+            Binding::of(&p.sorted)?,
+            Binding::of(&p.route_w)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+            Binding::of(&p.scales)?,
+            Binding::bytes(pack(&iargs))?,
+        ])?;
         slot.dispatch_groups(max_tiles, p.rows / tile, GEMM_THREADS)
     }
 }

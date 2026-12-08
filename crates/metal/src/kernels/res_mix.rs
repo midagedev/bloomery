@@ -87,48 +87,53 @@ impl Kernels {
         }
         for p in launches {
             check(p)?;
+            let _ = res_mix_args(p)?;
         }
-        let args: Vec<[[u8; 4]; 8]> = launches
-            .iter()
-            .map(|p| {
-                Ok([
-                    word(WHAT, "n", p.n)?,
-                    word(WHAT, "nq", p.nq)?,
-                    word(WHAT, "m", p.m)?,
-                    word(WHAT, "banks", p.n_banks)?,
-                    word(WHAT, "stride", p.stride)?,
-                    p.layer,
-                    p.eps.to_bits(),
-                    p.scale.to_bits(),
-                ]
-                .map(u32::to_ne_bytes))
-            })
-            .collect::<Result<_, DeviceError>>()?;
         encoder.set_pipeline(&self.ink2.res_mix_scores);
-        for (p, words) in launches.iter().zip(&args) {
+        for p in launches {
+            let words = res_mix_args(p)?;
             let mut slot = Bindings::new(encoder);
-            slot.set(Binding::of(p.banks.as_ref().unwrap_or(&p.cur))?)?;
-            slot.set(Binding::of(&p.cur)?)?;
-            slot.set(Binding::of(&p.queries)?)?;
-            slot.set(Binding::of_mut(&p.scores)?)?;
-            slot.set(Binding::bytes(pack(words))?)?;
+            slot.set_all(&[
+                Binding::of(p.banks.as_ref().unwrap_or(&p.cur))?,
+                Binding::of(&p.cur)?,
+                Binding::of(&p.queries)?,
+                Binding::of_mut(&p.scores)?,
+                Binding::bytes(pack(&words))?,
+            ])?;
             slot.dispatch_groups(p.n_banks + 1, p.m, 32 * (p.nq + 1))?;
         }
         // Hazard: the scores, the apply's input.
         encoder.memory_barrier();
         encoder.set_pipeline(&self.ink2.res_mix_apply);
-        for (p, words) in launches.iter().zip(&args) {
+        for p in launches {
+            let words = res_mix_args(p)?;
             let mut slot = Bindings::new(encoder);
-            slot.set(Binding::of(p.banks.as_ref().unwrap_or(&p.cur))?)?;
-            slot.set(Binding::of(&p.cur)?)?;
-            slot.set(Binding::of_mut(&p.scores)?)?;
-            slot.set(Binding::of_mut(&p.y)?)?;
-            slot.set(Binding::bytes(pack(words))?)?;
-            slot.set(p.faults.binding())?;
+            slot.set_all(&[
+                Binding::of(p.banks.as_ref().unwrap_or(&p.cur))?,
+                Binding::of(&p.cur)?,
+                Binding::of_mut(&p.scores)?,
+                Binding::of_mut(&p.y)?,
+                Binding::bytes(pack(&words))?,
+                p.faults.binding(),
+            ])?;
             slot.dispatch_groups(p.n.div_ceil(MIX_APPLY_THREADS), p.m, MIX_APPLY_THREADS)?;
         }
         Ok(())
     }
+}
+
+fn res_mix_args(p: &ResMixParams<'_>) -> Result<[[u8; 4]; 8], DeviceError> {
+    Ok([
+        word(WHAT, "n", p.n)?,
+        word(WHAT, "nq", p.nq)?,
+        word(WHAT, "m", p.m)?,
+        word(WHAT, "banks", p.n_banks)?,
+        word(WHAT, "stride", p.stride)?,
+        p.layer,
+        p.eps.to_bits(),
+        p.scale.to_bits(),
+    ]
+    .map(u32::to_ne_bytes))
 }
 
 /// A launch's shape and windows, refused by name.

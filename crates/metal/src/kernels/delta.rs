@@ -826,26 +826,30 @@ impl Kernels {
 
         encoder.set_pipeline(&self.delta_rows.prep);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.conv_w)?)?;
-        slot.set(Binding::of(&p.b_raw)?)?;
-        slot.set(Binding::of(&p.a_raw)?)?;
-        slot.set(Binding::of(&p.dt_bias)?)?;
-        slot.set(Binding::of(&p.ssm_a)?)?;
-        slot.set(Binding::of(&p.z)?)?;
-        slot.set(Binding::of_mut(&p.ring)?)?;
-        slot.set(Binding::of_mut(&p.prep)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.x)?,
+            Binding::of(&p.conv_w)?,
+            Binding::of(&p.b_raw)?,
+            Binding::of(&p.a_raw)?,
+            Binding::of(&p.dt_bias)?,
+            Binding::of(&p.ssm_a)?,
+            Binding::of(&p.z)?,
+            Binding::of_mut(&p.ring)?,
+            Binding::of_mut(&p.prep)?,
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(p.n_k, p.rows, g.group_threads)?;
 
         if let Some((s, words)) = &snap {
             encoder.set_pipeline(&self.delta_rows.ring_snap);
             let mut slot = Bindings::new(encoder);
-            slot.set(Binding::of(&p.x)?)?;
-            slot.set(Binding::of_mut(&p.ring)?)?;
-            slot.set(Binding::of_mut(&s.ring)?)?;
-            slot.set(Binding::bytes(pack(&ring_args))?)?;
-            slot.set(Binding::bytes(pack(words))?)?;
+            slot.set_all(&[
+                Binding::of(&p.x)?,
+                Binding::of_mut(&p.ring)?,
+                Binding::of_mut(&s.ring)?,
+                Binding::bytes(pack(&ring_args))?,
+                Binding::bytes(pack(words))?,
+            ])?;
             slot.dispatch_groups(
                 ch.div_ceil(RING_THREADS),
                 s.after.len() * g.ring_rows,
@@ -856,9 +860,11 @@ impl Kernels {
         encoder.memory_barrier();
         encoder.set_pipeline(&self.delta_rows.ring);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.ring)?)?;
-        slot.set(Binding::bytes(pack(&ring_args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.ring)?,
+            Binding::bytes(pack(&ring_args))?,
+        ])?;
         slot.dispatch_groups(
             ch.div_ceil(RING_THREADS),
             p.rows.min(g.ring_rows),
@@ -872,26 +878,29 @@ impl Kernels {
         };
         encoder.set_pipeline(rows);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.prep)?)?;
-        slot.set(Binding::of(&p.lane)?)?;
-        slot.set(Binding::of_mut(&p.state)?)?;
-        slot.set(Binding::of_mut(&p.g)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of_mut(&p.prep)?,
+            Binding::of(&p.lane)?,
+            Binding::of_mut(&p.state)?,
+            Binding::of_mut(&p.g)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+        ])?;
         if let Some((s, words)) = &snap {
-            slot.set(Binding::of_mut(&s.lane)?)?;
-            slot.set(Binding::bytes(pack(words))?)?;
+            slot.set_all(&[Binding::of_mut(&s.lane)?, Binding::bytes(pack(words))?])?;
         }
         slot.dispatch_groups(g.groups, 1, g.group_threads)?;
 
         encoder.memory_barrier();
         encoder.set_pipeline(&self.delta_rows.post);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.prep)?)?;
-        slot.set(Binding::of(&p.norm_w)?)?;
-        slot.set(Binding::of_mut(&p.partials)?)?;
-        slot.set(Binding::of_mut(&p.g)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of_mut(&p.prep)?,
+            Binding::of(&p.norm_w)?,
+            Binding::of_mut(&p.partials)?,
+            Binding::of_mut(&p.g)?,
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(g.value_heads, p.rows, g.group_threads)
     }
 }

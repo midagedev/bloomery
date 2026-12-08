@@ -123,21 +123,25 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.ink2.head_f32);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.gain)?)?;
-        slot.set(Binding::of_mut(&p.logits)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of(&p.gain)?,
+            Binding::of_mut(&p.logits)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups(p.rows.div_ceil(ROWS_PER_GROUP), 1, THREADS)?;
         encoder.memory_barrier();
         let pick = args_bytes([rows, p.layer]);
         encoder.set_pipeline(&self.head_pick);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.logits)?)?;
-        slot.set(Binding::of_mut(&p.step_id)?)?;
-        slot.set(p.faults.binding())?;
-        slot.set(Binding::bytes(pack(&pick))?)?;
+        slot.set_all(&[
+            Binding::of_mut(&p.logits)?,
+            Binding::of_mut(&p.step_id)?,
+            p.faults.binding(),
+            Binding::bytes(pack(&pick))?,
+        ])?;
         slot.dispatch_groups(1, 1, HEAD_THREADS)
     }
 }

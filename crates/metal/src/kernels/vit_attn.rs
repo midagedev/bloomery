@@ -148,11 +148,13 @@ impl VitAttn {
         ]);
         encoder.set_pipeline(&self.pipeline);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.q)?)?;
-        slot.set(Binding::of(&p.k)?)?;
-        slot.set(Binding::of(&p.v)?)?;
-        slot.set(Binding::of_mut(&p.out)?)?;
-        slot.set(Binding::bytes(args.as_flattened())?)?;
+        slot.set_all(&[
+            Binding::of(&p.q)?,
+            Binding::of(&p.k)?,
+            Binding::of(&p.v)?,
+            Binding::of_mut(&p.out)?,
+            Binding::bytes(args.as_flattened())?,
+        ])?;
         slot.dispatch_groups(p.n.div_ceil(self.rows_per_group), p.heads, THREADS)
     }
 

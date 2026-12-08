@@ -137,19 +137,21 @@ impl Kernels {
         ];
         encoder.set_pipeline(&self.router);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.routed)?)?;
-        // A router with no shared row binds the routed rows in its slot,
-        // which the kernel does not read.
-        slot.set(Binding::of(p.shared.as_ref().unwrap_or(&p.routed))?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.gain)?)?;
-        slot.set(Binding::of_mut(&p.partials)?)?;
-        slot.set(Binding::of_mut(&p.ticket)?)?;
-        slot.set(Binding::of_mut(&p.logits)?)?;
-        slot.set(Binding::of_mut(&p.ids)?)?;
-        slot.set(Binding::of_mut(&p.weights)?)?;
-        slot.set(Binding::bytes(pack(&packed))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.routed)?,
+            // A router with no shared row binds the routed rows in its slot,
+            // which the kernel does not read.
+            Binding::of(p.shared.as_ref().unwrap_or(&p.routed))?,
+            Binding::of(&p.x)?,
+            Binding::of(&p.gain)?,
+            Binding::of_mut(&p.partials)?,
+            Binding::of_mut(&p.ticket)?,
+            Binding::of_mut(&p.logits)?,
+            Binding::of_mut(&p.ids)?,
+            Binding::of_mut(&p.weights)?,
+            Binding::bytes(pack(&packed))?,
+            p.fault.binding(),
+        ])?;
         // The geometry of this object's library, its own count: a probe
         // variant names another, and the dispatch follows it.
         slot.dispatch_groups(self.router_groups(), 1, self.router_threads())
@@ -210,16 +212,18 @@ impl Kernels {
         ];
         encoder.set_pipeline(&self.router_plain);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.routed)?)?;
-        slot.set(Binding::of(p.shared.as_ref().unwrap_or(&p.routed))?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.partials)?)?;
-        slot.set(Binding::of_mut(&p.ticket)?)?;
-        slot.set(Binding::of_mut(&p.logits)?)?;
-        slot.set(Binding::of_mut(&p.ids)?)?;
-        slot.set(Binding::of_mut(&p.weights)?)?;
-        slot.set(Binding::bytes(pack(&packed))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.routed)?,
+            Binding::of(p.shared.as_ref().unwrap_or(&p.routed))?,
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.partials)?,
+            Binding::of_mut(&p.ticket)?,
+            Binding::of_mut(&p.logits)?,
+            Binding::of_mut(&p.ids)?,
+            Binding::of_mut(&p.weights)?,
+            Binding::bytes(pack(&packed))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(self.router_groups(), 1, self.router_threads())
     }
 }

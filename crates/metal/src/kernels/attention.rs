@@ -1090,16 +1090,20 @@ impl Kernels {
             unreachable!("checked_rows refused the q8_0 planes");
         };
         encoder.set_pipeline(&self.attention.append_rows);
-        encoder.set_binding(0, Binding::of(&p.k)?)?;
-        encoder.set_binding(1, Binding::of(&p.v)?)?;
+        encoder.set_bindings(0, &[Binding::of(&p.k)?, Binding::of(&p.v)?])?;
         if let Some(gain) = &p.k_gain {
             encoder.set_binding(2, Binding::of(gain)?)?;
         }
-        encoder.set_binding(3, Binding::of(&p.rope)?)?;
-        encoder.set_binding(4, Binding::of_mut(cache_k)?)?;
-        encoder.set_binding(5, Binding::of_mut(cache_v)?)?;
-        encoder.set_binding(6, Binding::bytes(args.bytes())?)?;
-        encoder.set_binding(7, p.fault.binding())?;
+        encoder.set_bindings(
+            3,
+            &[
+                Binding::of(&p.rope)?,
+                Binding::of_mut(cache_k)?,
+                Binding::of_mut(cache_v)?,
+                Binding::bytes(args.bytes())?,
+                p.fault.binding(),
+            ],
+        )?;
         encoder.dispatch_groups(g.kv_heads, p.rows, SIMD_WIDTH)?;
 
         encoder.memory_barrier();
@@ -1118,14 +1122,19 @@ impl Kernels {
         if let Some(gain) = &p.q_gain {
             encoder.set_binding(1, Binding::of(gain)?)?;
         }
-        encoder.set_binding(2, Binding::of(&p.rope)?)?;
-        encoder.set_binding(3, Binding::of_mut(cache_k)?)?;
-        encoder.set_binding(4, Binding::of_mut(cache_v)?)?;
-        encoder.set_binding(5, Binding::of_mut(&p.partials)?)?;
-        encoder.set_binding(6, Binding::of_mut(&p.out)?)?;
-        encoder.set_binding(7, Binding::bytes(args.bytes())?)?;
-        encoder.set_binding(8, p.fault.binding())?;
-        encoder.set_binding(9, Binding::of_mut(&p.ticket)?)?;
+        encoder.set_bindings(
+            2,
+            &[
+                Binding::of(&p.rope)?,
+                Binding::of_mut(cache_k)?,
+                Binding::of_mut(cache_v)?,
+                Binding::of_mut(&p.partials)?,
+                Binding::of_mut(&p.out)?,
+                Binding::bytes(args.bytes())?,
+                p.fault.binding(),
+                Binding::of_mut(&p.ticket)?,
+            ],
+        )?;
         if let Some(gate) = &layer.head_gate {
             encoder.set_binding(10, Binding::of(gate)?)?;
         }
@@ -1179,16 +1188,20 @@ impl Kernels {
             unreachable!("check_chunk refused the q8_0 planes");
         };
         encoder.set_pipeline(&self.attention.append_rows);
-        encoder.set_binding(0, Binding::of(&p.k)?)?;
-        encoder.set_binding(1, Binding::of(&p.v)?)?;
+        encoder.set_bindings(0, &[Binding::of(&p.k)?, Binding::of(&p.v)?])?;
         if let Some(gain) = &p.k_gain {
             encoder.set_binding(2, Binding::of(gain)?)?;
         }
-        encoder.set_binding(3, Binding::of(&p.rope)?)?;
-        encoder.set_binding(4, Binding::of_mut(cache_k)?)?;
-        encoder.set_binding(5, Binding::of_mut(cache_v)?)?;
-        encoder.set_binding(6, Binding::bytes(args.bytes())?)?;
-        encoder.set_binding(7, p.fault.binding())?;
+        encoder.set_bindings(
+            3,
+            &[
+                Binding::of(&p.rope)?,
+                Binding::of_mut(cache_k)?,
+                Binding::of_mut(cache_v)?,
+                Binding::bytes(args.bytes())?,
+                p.fault.binding(),
+            ],
+        )?;
         encoder.dispatch_groups(g.kv_heads, p.rows, SIMD_WIDTH)?;
 
         encoder.memory_barrier();
@@ -1197,12 +1210,17 @@ impl Kernels {
         if let Some(gain) = &p.q_gain {
             encoder.set_binding(1, Binding::of(gain)?)?;
         }
-        encoder.set_binding(2, Binding::of(&p.rope)?)?;
-        encoder.set_binding(3, Binding::of_mut(cache_k)?)?;
-        encoder.set_binding(4, Binding::of_mut(cache_v)?)?;
-        encoder.set_binding(5, Binding::of_mut(&p.out)?)?;
-        encoder.set_binding(6, Binding::bytes(args.bytes())?)?;
-        encoder.set_binding(7, p.fault.binding())?;
+        encoder.set_bindings(
+            2,
+            &[
+                Binding::of(&p.rope)?,
+                Binding::of_mut(cache_k)?,
+                Binding::of_mut(cache_v)?,
+                Binding::of_mut(&p.out)?,
+                Binding::bytes(args.bytes())?,
+                p.fault.binding(),
+            ],
+        )?;
         if let Some(gate) = &layer.head_gate {
             encoder.set_binding(8, Binding::of(gate)?)?;
         }
@@ -1273,16 +1291,20 @@ impl Kernels {
             ));
         };
         encoder.set_pipeline(&self.attention.append_rows);
-        encoder.set_binding(0, Binding::of(&p.k)?)?;
-        encoder.set_binding(1, Binding::of(&p.v)?)?;
+        encoder.set_bindings(0, &[Binding::of(&p.k)?, Binding::of(&p.v)?])?;
         if let Some(gain) = &p.k_gain {
             encoder.set_binding(2, Binding::of(gain)?)?;
         }
-        encoder.set_binding(3, Binding::of(&p.rope)?)?;
-        encoder.set_binding(4, Binding::of_mut(cache_k)?)?;
-        encoder.set_binding(5, Binding::of_mut(cache_v)?)?;
-        encoder.set_binding(6, Binding::bytes(append_args.bytes())?)?;
-        encoder.set_binding(7, p.fault.binding())?;
+        encoder.set_bindings(
+            3,
+            &[
+                Binding::of(&p.rope)?,
+                Binding::of_mut(cache_k)?,
+                Binding::of_mut(cache_v)?,
+                Binding::bytes(append_args.bytes())?,
+                p.fault.binding(),
+            ],
+        )?;
         encoder.dispatch_groups(g.kv_heads, p.rows, SIMD_WIDTH)?;
 
         encoder.memory_barrier();
@@ -1291,14 +1313,19 @@ impl Kernels {
         if let Some(gain) = &p.q_gain {
             encoder.set_binding(1, Binding::of(gain)?)?;
         }
-        encoder.set_binding(2, Binding::of(&p.rope)?)?;
-        encoder.set_binding(3, Binding::of_mut(cache_k)?)?;
-        encoder.set_binding(4, Binding::of_mut(cache_v)?)?;
-        encoder.set_binding(5, Binding::of(&p.token_list)?)?;
-        encoder.set_binding(6, Binding::of(&p.vis_len)?)?;
-        encoder.set_binding(7, Binding::of_mut(&p.out)?)?;
-        encoder.set_binding(8, Binding::bytes(sel_args.as_flattened())?)?;
-        encoder.set_binding(9, p.fault.binding())?;
+        encoder.set_bindings(
+            2,
+            &[
+                Binding::of(&p.rope)?,
+                Binding::of_mut(cache_k)?,
+                Binding::of_mut(cache_v)?,
+                Binding::of(&p.token_list)?,
+                Binding::of(&p.vis_len)?,
+                Binding::of_mut(&p.out)?,
+                Binding::bytes(sel_args.as_flattened())?,
+                p.fault.binding(),
+            ],
+        )?;
         encoder.dispatch_groups(g.query_heads, p.rows, ONE_PASS_THREADS)
     }
 }
