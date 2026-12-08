@@ -13,7 +13,7 @@
 <p align="center">
   <b>English</b> · <a href="README.ko.md">한국어</a>
   &nbsp;|&nbsp;
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.5">v0.4.5 Release Notes</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.6">v0.4.6 Release Notes</a> ·
   <a href="#status-045">Benchmarks</a> ·
   <a href="#install">Install</a> ·
   <a href="docs/models.md">Models</a> ·
@@ -100,7 +100,7 @@ flowchart LR
 
 ---
 
-## Status (0.4.5)
+## Status (0.4.6)
 
 Headline throughput in **tok/s** across representative machines. Every number is measured by `tools/ref/` or a contributor with full evidence. For full corpus tables, small-RAM RTX 3060 runs, dual-NVMe mirror A/B, `--output-lang` sweeps, Inkling 2 Small A/B, Amazon Ergo, and older cards, see [`docs/numbers.md`](docs/numbers.md).
 
@@ -163,14 +163,14 @@ Every model wholly on the GB10 (`sm_121a`). `Qwen4-35B-A3B` on 0.4.2 (`ctx=32768
 
 ## Install
 
-Prebuilt releases need **no CUDA toolkit and no Rust toolchain**. Every archive is on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.5](https://github.com/midagedev/bloomery/releases/tag/v0.4.5)). To build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) or [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt releases need **no CUDA toolkit and no Rust toolchain**. Every archive is on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.6](https://github.com/midagedev/bloomery/releases/tag/v0.4.6)). To build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) or [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended install | Details |
 |---|---|---|---|
 | **Linux x86-64 / WSL2** | AVX2 CPU, glibc ≥ 2.34, NVIDIA cc ≥ 8.6, driver R580+ (CUDA 13) | `install.sh` *(auto-picks `sm120a` on RTX 50 / Blackwell, `sm86` on RTX 30/40)* | Docker, Homebrew, tarball below |
 | **DGX Spark (GB10)** | DGX OS 7 (Ubuntu 24.04), driver R580+ (CUDA 13) | `install.sh` or Docker *(auto-picks `linux-aarch64-cuda-sm121a`)* | [`docs/dgx-spark.md`](docs/dgx-spark.md) |
 | **Apple Silicon** | macOS 26.2+ (signed & notarized `bloomery-serve-metal`) | `brew install midagedev/tap/bloomery` or `install.sh` | [`docs/mac.md`](docs/mac.md) |
-| **Windows (native)** | Windows 10/11 x64 (AVX2), CUDA 13.1+ driver *(preview)* | Unpack `bloomery-0.4.5-windows-x86_64-cuda-sm120a.zip` (or `sm86.zip`) | [`docs/windows-build.md`](docs/windows-build.md) |
+| **Windows (native)** | Windows 10/11 x64 (AVX2), CUDA 13.1+ driver *(preview)* | Unpack `bloomery-0.4.6-windows-x86_64-cuda-sm120a.zip` (or `sm86.zip`) | [`docs/windows-build.md`](docs/windows-build.md) |
 | **Desktop app** | Windows x64 or Apple Silicon Mac *(first release, v0.4.1)* | Separate download on [v0.4.1 release](https://github.com/midagedev/bloomery/releases/tag/v0.4.1) | Built-in engine, chat & web assistant |
 
 <details>
@@ -188,14 +188,14 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (Linux x86-64; RTX 50 / Blackwell users should take the sm120a archive)
-tar -xzf bloomery-0.4.5-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.5-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.6-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.6-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
 ```powershell
 # Windows native preview (RTX 50 / Blackwell: sm120a; RTX 30/40: sm86 or WSL2)
-Expand-Archive bloomery-0.4.5-windows-x86_64-cuda-sm120a.zip -DestinationPath .
-cd bloomery-0.4.5-windows-x86_64-cuda-sm120a
+Expand-Archive bloomery-0.4.6-windows-x86_64-cuda-sm120a.zip -DestinationPath .
+cd bloomery-0.4.6-windows-x86_64-cuda-sm120a
 bin\bloomery-serve.exe --recommend --json
 bin\bloomery-serve.exe --model inkling-2-mini --port 8080
 ```

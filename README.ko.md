@@ -13,7 +13,7 @@
 <p align="center">
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.5">v0.4.5 릴리즈 노트</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.6">v0.4.6 릴리즈 노트</a> ·
   <a href="#현황-및-벤치마크-045">벤치마크</a> ·
   <a href="#설치">설치</a> ·
   <a href="docs/models.md">지원 모델</a> ·
@@ -100,7 +100,7 @@ flowchart LR
 
 ---
 
-## 현황 및 벤치마크 (0.4.5)
+## 현황 및 벤치마크 (0.4.6)
 
 대표 머신의 **tok/s** 실측 요약입니다. 모든 수치는 `tools/ref/` 러너 또는 기여자의 검증된 실행 기록에서 가져왔습니다. 코퍼스별 전체 표, RTX 3060 소형 RAM 실행, 듀얼 NVMe 미러링 A/B, `--output-lang` 측정, Inkling 2 Small A/B, Amazon Ergo 및 이전 카드 기록은 [`docs/numbers.md`](docs/numbers.md)에 있습니다.
 
@@ -163,14 +163,14 @@ flowchart LR
 
 ## 설치
 
-미리 빌드된 릴리즈를 사용하면 **CUDA 툴킷도, Rust 툴체인도 필요 없습니다.** 모든 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.5](https://github.com/midagedev/bloomery/releases/tag/v0.4.5))에 있습니다. 소스 빌드 방법: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows), [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 릴리즈를 사용하면 **CUDA 툴킷도, Rust 툴체인도 필요 없습니다.** 모든 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.6](https://github.com/midagedev/bloomery/releases/tag/v0.4.6))에 있습니다. 소스 빌드 방법: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows), [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 방법 | 상세 문서 |
 |---|---|---|---|
 | **Linux x86-64 / WSL2** | AVX2 CPU, glibc ≥ 2.34, NVIDIA cc ≥ 8.6, 드라이버 R580+ (CUDA 13) | `install.sh` *(RTX 50/Blackwell은 `sm120a`, RTX 30/40은 `sm86` 자동 선택)* | 아래 Docker·Homebrew·타르볼 참고 |
 | **DGX Spark (GB10)** | DGX OS 7 (Ubuntu 24.04), 드라이버 R580+ (CUDA 13) | `install.sh` 또는 Docker *(`linux-aarch64-cuda-sm121a` 자동 선택)* | [`docs/dgx-spark.md`](docs/dgx-spark.md) |
 | **Apple Silicon** | macOS 26.2+ (공증된 `bloomery-serve-metal`) | `brew install midagedev/tap/bloomery` 또는 `install.sh` | [`docs/mac.md`](docs/mac.md) |
-| **Windows (네이티브)** | Windows 10/11 x64 (AVX2), CUDA 13.1+ 드라이버 *(프리뷰)* | `bloomery-0.4.5-windows-x86_64-cuda-sm120a.zip` (또는 `sm86.zip`) 압축 해제 | [`docs/windows-build.md`](docs/windows-build.md) |
+| **Windows (네이티브)** | Windows 10/11 x64 (AVX2), CUDA 13.1+ 드라이버 *(프리뷰)* | `bloomery-0.4.6-windows-x86_64-cuda-sm120a.zip` (또는 `sm86.zip`) 압축 해제 | [`docs/windows-build.md`](docs/windows-build.md) |
 | **데스크톱 앱** | Windows x64 / Apple Silicon Mac *(첫 릴리즈, v0.4.1)* | [v0.4.1 릴리즈](https://github.com/midagedev/bloomery/releases/tag/v0.4.1)에서 별도 다운로드 | 엔진 내장, 채팅 및 웹 어시스턴트 |
 
 <details>
@@ -188,14 +188,14 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 사용 권장)
-tar -xzf bloomery-0.4.5-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.5-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.6-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.6-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
 ```powershell
 # Windows 네이티브 프리뷰 (RTX 50/Blackwell: sm120a, RTX 30/40: sm86 또는 WSL2 권장)
-Expand-Archive bloomery-0.4.5-windows-x86_64-cuda-sm120a.zip -DestinationPath .
-cd bloomery-0.4.5-windows-x86_64-cuda-sm120a
+Expand-Archive bloomery-0.4.6-windows-x86_64-cuda-sm120a.zip -DestinationPath .
+cd bloomery-0.4.6-windows-x86_64-cuda-sm120a
 bin\bloomery-serve.exe --recommend --json
 bin\bloomery-serve.exe --model inkling-2-mini --port 8080
 ```
