@@ -8217,8 +8217,6 @@ mod tests {
         assert_eq!(v["generation_settings"]["samplers"], default_order);
     }
 
-    /// `/props` names how the template turns thinking off, in the words of
-    /// [`ThinkingOff::word`].
     #[test]
     fn props_model_reports_trust_only_when_set() {
         let plain = super::model_object(&crate::ModelProps {
@@ -8235,6 +8233,8 @@ mod tests {
         assert_eq!(matched["trust"], json!("capability-matched"));
     }
 
+    /// `/props` names how the template turns thinking off, in the words of
+    /// [`ThinkingOff::word`].
     #[test]
     fn props_names_how_the_template_turns_thinking_off() {
         let cases = [

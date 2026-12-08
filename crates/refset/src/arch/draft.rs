@@ -418,40 +418,64 @@ pub fn sibling_dirs(target: &Path) -> Vec<PathBuf> {
     unresolved.into_iter().chain(resolved).collect()
 }
 
-/// Scan sibling directories of `target` for a GGUF draft file by inspecting
-/// GGUF headers (never filename prefixes), returning the sole matching path.
-fn header_scan_beside(target: &Path, want_dflash: bool) -> Option<PathBuf> {
-    let facts = target_facts(target);
+/// The sole match of `pred` in the first directory with any: `target` itself when `with_folder`,
+/// then its sibling directories ([`sibling_dirs`]). Two or more matches in one directory stop the
+/// scan (`None`), failing closed on ambiguity.
+#[must_use]
+pub fn sole_match_beside(
+    target: &Path,
+    with_folder: bool,
+    pred: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let target_canon = target.canonicalize().ok();
-    for dir in sibling_dirs(target) {
+    let canon = |d: &Path| d.canonicalize().unwrap_or_else(|_| d.to_path_buf());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in with_folder
+        .then(|| target.to_path_buf())
+        .into_iter()
+        .chain(sibling_dirs(target))
+    {
+        if !dirs.iter().any(|d| canon(d) == canon(&dir)) {
+            dirs.push(dir);
+        }
+    }
+    for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         let mut found: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file())
             .filter(|p| target_canon.is_none() || p.canonicalize().ok() != target_canon)
-            .filter(|p| {
-                let Ok(split) = gguf::Split::open(p) else {
-                    return false;
-                };
-                if want_dflash {
-                    matches_dflash_header(&split, &facts)
-                } else {
-                    matches_mtp_header(&split, &facts)
-                }
-            })
+            .filter(|p| pred(p))
             .collect();
         found.sort();
-        if found.len() == 1 {
-            return Some(found.remove(0));
-        }
-        if found.len() > 1 {
-            return None;
+        match found.len() {
+            0 => {}
+            1 => return Some(found.remove(0)),
+            _ => return None,
         }
     }
     None
+}
+
+/// Scan sibling directories of `target` for a GGUF draft file by inspecting
+/// GGUF headers (never filename prefixes), returning the sole matching path.
+fn header_scan_beside(target: &Path, want_dflash: bool) -> Option<PathBuf> {
+    let facts = target_facts(target);
+    sole_match_beside(target, false, |p| {
+        if !p.is_file() {
+            return false;
+        }
+        let Ok(split) = gguf::Split::open(p) else {
+            return false;
+        };
+        if want_dflash {
+            matches_dflash_header(&split, &facts)
+        } else {
+            matches_mtp_header(&split, &facts)
+        }
+    })
 }
 
 /// Whether `path` is a `clip` vision projector GGUF whose projector type
@@ -498,40 +522,9 @@ pub fn discover_mmproj_beside(
     if projector_types.is_empty() {
         return None;
     }
-    let target_canon = target.canonicalize().ok();
-    let mut dirs = Vec::new();
-    if target.is_dir() {
-        dirs.push(target.to_path_buf());
-    }
-    for d in sibling_dirs(target) {
-        let key = d.canonicalize().unwrap_or_else(|_| d.clone());
-        if !dirs
-            .iter()
-            .any(|seen| seen.canonicalize().unwrap_or_else(|_| seen.clone()) == key)
-        {
-            dirs.push(d);
-        }
-    }
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .filter(|p| target_canon.is_none() || p.canonicalize().ok() != target_canon)
-            .filter(|p| matches_mmproj_header(p, projector_types, target_hidden))
-            .collect();
-        found.sort();
-        if found.len() == 1 {
-            return Some(found.remove(0));
-        }
-        if found.len() > 1 {
-            return None;
-        }
-    }
-    None
+    sole_match_beside(target, target.is_dir(), |p| {
+        p.is_file() && matches_mmproj_header(p, projector_types, target_hidden)
+    })
 }
 
 /// [`BesideDraft::pick`]'s rule over one path, `lever` the row's.
@@ -1466,17 +1459,19 @@ mod tests {
         );
         assert_eq!(dspark_beside(&folder), Ok(None));
 
-        // Ambiguous primary directory must fail closed (`None`) and NOT fall through to a
-        // secondary sibling directory.
-        let ambig_dir = root.join("ambig_mtp");
-        std::fs::create_dir_all(&ambig_dir).unwrap();
-        let ambig_target = ambig_dir.join("target.gguf");
+        // Ambiguous primary directory (symlink dir) must fail closed (`None`) and NOT fall
+        // through to the real target's secondary sibling directory (which holds a sole match).
+        let ambig_real = root.join("ambig_mtp_real");
+        let ambig_link_dir = root.join("ambig_mtp_link");
+        std::fs::create_dir_all(&ambig_real).unwrap();
+        std::fs::create_dir_all(&ambig_link_dir).unwrap();
+        let ambig_real_target = ambig_real.join("target.gguf");
         let avocab = gguf::Value::Array(vec![
             gguf::Value::String("a".into()),
             gguf::Value::String("b".into()),
         ]);
         write_tiny_gguf(
-            &ambig_target,
+            &ambig_real_target,
             &[
                 (
                     "general.architecture".into(),
@@ -1487,9 +1482,24 @@ mod tests {
             ],
             &["blk.0.attn_q.weight"],
         );
+        // Sole match in the secondary sibling dir (real target's dir).
+        let secondary_mtp = ambig_real.join("mtp_fallback.gguf");
+        write_tiny_gguf(
+            &secondary_mtp,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen4exp".into()),
+                ),
+                ("qwen4exp.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), avocab.clone()),
+            ],
+            &["blk.40.nextn.eh_proj.weight"],
+        );
+        // Two matches in the primary sibling dir (symlink's dir).
         for name in ["mtp_one.gguf", "mtp_two.gguf"] {
             write_tiny_gguf(
-                &ambig_dir.join(name),
+                &ambig_link_dir.join(name),
                 &[
                     (
                         "general.architecture".into(),
@@ -1501,7 +1511,18 @@ mod tests {
                 &["blk.40.nextn.eh_proj.weight"],
             );
         }
-        assert_eq!(super::header_scan_beside(&ambig_target, false), None);
+        #[cfg(unix)]
+        {
+            let ambig_link = ambig_link_dir.join("target.gguf");
+            std::os::unix::fs::symlink(&ambig_real_target, &ambig_link).unwrap();
+            // Sanity: secondary dir alone resolves unambiguously when probed via real target.
+            assert_eq!(
+                super::header_scan_beside(&ambig_real_target, false),
+                Some(secondary_mtp)
+            );
+            // Primary dir has 2 matches -> must fail closed and NOT fall through to secondary.
+            assert_eq!(super::header_scan_beside(&ambig_link, false), None);
+        }
 
         // `discover_mmproj_beside` reads `clip.projector_type` (primary key used by Qwen3VL,
         // DeepSeek, GLM, MiniCPM, Pixtral, Hy4, Gemma4) as well as `clip.vision.projector_type`

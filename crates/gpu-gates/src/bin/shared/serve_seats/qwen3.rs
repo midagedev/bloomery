@@ -3143,6 +3143,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             None
         }
     };
+    // Whole-card loads open with no `ModelTensors` (so `bind::model_props` is not called here);
+    // report the format, arch, and admission trust tier directly from the opened split.
     let props = EngineProps {
         model: Some(serve::ModelProps {
             format: Some("gguf".to_owned()),

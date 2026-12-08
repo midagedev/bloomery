@@ -253,34 +253,21 @@ mod cli {
         Ok(Speculative::new(draft))
     }
 
-    /// The session served through `window`, which drafts as `props` names.
-    #[allow(clippy::too_many_arguments)]
+    /// The session served through `window`, which drafts as `draft` names.
     fn drafted<W: DraftWindow<Session> + Send + 'static>(
         session: Session,
         window: W,
         vocab: Arc<Vocab>,
         what: String,
-        model: ModelProps,
-        identity: Option<serve::cachefile::Identity>,
         ram: u64,
-        props: DraftProps,
+        mut props: EngineProps,
+        draft: DraftProps,
     ) -> Result<Box<dyn serve::Engine>, String> {
         let head_rows = session.vocab();
+        props.draft = Some(draft);
         Ok(Box::new(
-            TargetEngine::drafted(
-                session,
-                window,
-                head_rows,
-                vocab,
-                what,
-                EngineProps {
-                    model: Some(model),
-                    draft: Some(props),
-                    cache_identity: identity,
-                    ..EngineProps::default()
-                },
-            )?
-            .with_cache_ram(ram)?,
+            TargetEngine::drafted(session, window, head_rows, vocab, what, props)?
+                .with_cache_ram(ram)?,
         ))
     }
 
@@ -440,25 +427,19 @@ mod cli {
                  restore puts it back"
             );
         }
-        let model_props = ModelProps {
-            arch: Some(arch.clone()),
-            trust: Some(session.trust_tier().as_str().to_owned()),
-            ..ModelProps::default()
+        let engine_props = EngineProps {
+            model: Some(ModelProps {
+                arch: Some(arch.clone()),
+                trust: Some(session.trust_tier().as_str().to_owned()),
+                ..ModelProps::default()
+            }),
+            cache_identity: identity,
+            ..EngineProps::default()
         };
         let engine: Box<dyn serve::Engine> = match a.draft {
             None => Box::new(
-                TargetEngine::new(
-                    session,
-                    head_rows,
-                    vocab,
-                    what,
-                    EngineProps {
-                        model: Some(model_props),
-                        cache_identity: identity,
-                        ..EngineProps::default()
-                    },
-                )?
-                .with_cache_ram(ram.bytes())?,
+                TargetEngine::new(session, head_rows, vocab, what, engine_props)?
+                    .with_cache_ram(ram.bytes())?,
             ),
             Some(Draft::Mtp) => {
                 let path = a
@@ -483,9 +464,8 @@ mod cli {
                     window,
                     vocab,
                     what,
-                    model_props,
-                    identity,
                     ram.bytes(),
+                    engine_props,
                     DraftProps {
                         model: "mtp".to_owned(),
                         n_max: Some(1),
@@ -502,9 +482,8 @@ mod cli {
                     window,
                     vocab,
                     what,
-                    model_props,
-                    identity,
                     ram.bytes(),
+                    engine_props,
                     DraftProps {
                         model: "lookup".to_owned(),
                         n_max: Some(1),

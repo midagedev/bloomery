@@ -127,54 +127,10 @@ impl ModelFile {
         }
     }
 
-    /// Directories to probe for sibling sidecars, nearest scope first: for a checkpoint folder,
-    /// the folder itself then its parent(s) from [`refset::arch::draft::sibling_dirs`]; for a
-    /// GGUF split, its parent(s).
-    fn sibling_dirs(&self) -> Vec<PathBuf> {
-        let Some(disk) = self.disk_path() else {
-            return Vec::new();
-        };
-        let mut raw = Vec::new();
-        if matches!(self, ModelFile::Folder(_)) {
-            raw.push(disk.to_path_buf());
-        }
-        raw.extend(refset::arch::draft::sibling_dirs(disk));
-        let mut seen = Vec::new();
-        let mut out = Vec::new();
-        for dir in raw {
-            let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            if !seen.contains(&key) {
-                seen.push(key);
-                out.push(dir);
-            }
-        }
-        out
-    }
-
-    /// Probe sibling directories in order and return the sole entry matching `pred` in the first
-    /// directory that yields any match. Two or more matches in one directory are ambiguous and
-    /// stop the search (`None`).
+    /// Probe sibling directories in order via [`refset::arch::draft::sole_match_beside`].
     fn scan_beside(&self, pred: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-        let self_canon = self.disk_path().and_then(|p| p.canonicalize().ok());
-        for dir in self.sibling_dirs() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut found: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| self_canon.is_none() || p.canonicalize().ok() != self_canon)
-                .filter(|p| pred(p))
-                .collect();
-            found.sort();
-            if found.len() == 1 {
-                return Some(found.remove(0));
-            }
-            if found.len() > 1 {
-                return None;
-            }
-        }
-        None
+        let disk = self.disk_path()?;
+        refset::arch::draft::sole_match_beside(disk, matches!(self, ModelFile::Folder(_)), pred)
     }
 
     /// Discover a sole unambiguous compatible vision projector (`clip` GGUF) of `projector_type`

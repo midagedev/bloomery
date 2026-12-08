@@ -194,6 +194,9 @@ impl Flags {
     /// from `--hf`, scan `model_path` (if a folder) and its sibling directories for a sole
     /// unambiguous `clip` projector matching any entry in `projectors` and `target_hidden`
     /// ([`refset::arch::draft::discover_mmproj_beside`]).
+    ///
+    /// Note: explicit `--image-min-tokens`/`--image-max-tokens` bounds still require `--mmproj`
+    /// or `--hf` (`check_source`) so preflight catches typos before opening the model.
     pub fn encoder_for(
         &self,
         takes: bool,
