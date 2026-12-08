@@ -191,17 +191,21 @@ pub struct DirectPartReq<'a> {
     pub handled: bool,
 }
 
-struct StageUnit {
-    file: Arc<DirectFile>,
-    run: Run,
+struct StageTarget {
     transform: Transform,
     dst_ptr: *mut u8,
     dst_len: usize,
 }
 
+struct StageUnit {
+    file: Arc<DirectFile>,
+    run: Run,
+    targets: Vec<StageTarget>,
+}
+
 struct StageUnits(Vec<StageUnit>);
 
-// SAFETY: Every `StageUnit` holds a disjoint destination slice derived from
+// SAFETY: Every `StageTarget` holds a disjoint destination slice derived from
 // distinct `&mut [u8]` elements in `DirectPartReq` (Rust's aliasing rules
 // guarantee disjointness), and `NvTier::read_direct_parts` unconditionally
 // waits for `self.reader.wait(&job)` (including across panics) before
@@ -209,7 +213,7 @@ struct StageUnits(Vec<StageUnit>);
 // `&mut [u8]` borrows end.
 unsafe impl Send for StageUnits {}
 // SAFETY: Each unit index `i` in `StageUnits` is executed at most once by
-// `reader::Reader`, so no two threads ever access the same `StageUnit::dst_ptr`.
+// `reader::Reader`, so no two threads ever access the same `StageTarget::dst_ptr`.
 unsafe impl Sync for StageUnits {}
 
 /// How long the tier's drop waits for the reader's threads to leave their
@@ -3018,7 +3022,7 @@ impl NvTier {
                 ),
             ));
         }
-        let mut units = Vec::with_capacity(reqs.len());
+        let mut units: Vec<StageUnit> = Vec::with_capacity(reqs.len());
         for req in reqs.iter_mut() {
             if let Some((file, run)) = Self::resolve_direct_part(
                 arena,
@@ -3030,13 +3034,25 @@ impl NvTier {
                 WHAT,
             )? {
                 req.handled = true;
-                units.push(StageUnit {
-                    file,
-                    run,
+                let target = StageTarget {
                     transform: req.transform,
                     dst_ptr: req.dst.as_mut_ptr(),
                     dst_len: req.dst.len(),
-                });
+                };
+                // Coalesce requests targeting the identical file run (e.g. GGUF
+                // NVFP4 interleaved blocks split into `Plane::Codes` and
+                // `Plane::BlockScales`) so the drive reads the run once.
+                if let Some(existing) = units.iter_mut().find(|u| {
+                    u.run.shard == run.shard && u.run.at == run.at && u.run.len == run.len
+                }) {
+                    existing.targets.push(target);
+                } else {
+                    units.push(StageUnit {
+                        file,
+                        run,
+                        targets: vec![target],
+                    });
+                }
             }
         }
         if units.is_empty() {
@@ -3044,10 +3060,7 @@ impl NvTier {
         }
         if units.len() == 1 {
             let u = &units[0];
-            // SAFETY: `u.dst_ptr` and `u.dst_len` came from a unique `&mut [u8]`
-            // in `reqs`, which remains live and unaliased for this call.
-            let slice = unsafe { std::slice::from_raw_parts_mut(u.dst_ptr, u.dst_len) };
-            read_run_direct(&u.file, id, u.run, u.transform, slice, scratch)?;
+            read_run_direct_multi(&u.file, id, u.run, &u.targets, scratch)?;
             self.note_direct_read(&u.file, u.run.len as u64);
             return Ok(());
         }
@@ -3063,21 +3076,14 @@ impl NvTier {
                         std::cell::RefCell::new(DirectScratch::default());
                 }
                 let u = &rest_job.0[idx];
-                // SAFETY: Each unit index `idx` runs at most once on the reader
-                // pool, targets a disjoint slice of `reqs`, and `read_direct_parts`
-                // waits for `job` to finish before returning.
-                let slice = unsafe { std::slice::from_raw_parts_mut(u.dst_ptr, u.dst_len) };
                 STAGE_SCRATCH.with(|cell| {
                     let mut buf = cell.borrow_mut();
-                    read_run_direct(&u.file, id, u.run, u.transform, slice, &mut buf)
+                    read_run_direct_multi(&u.file, id, u.run, &u.targets, &mut buf)
                 })
             },
         ))?;
         let first_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: `first` was removed from `units`, so its destination slice
-            // is disjoint from every slice in `rest` and remains live until return.
-            let slice = unsafe { std::slice::from_raw_parts_mut(first.dst_ptr, first.dst_len) };
-            read_run_direct(&first.file, id, first.run, first.transform, slice, scratch)
+            read_run_direct_multi(&first.file, id, first.run, &first.targets, scratch)
         }));
         let waited = self.reader.wait(&job);
         let first_res = match first_res {
@@ -4088,6 +4094,56 @@ fn read_run_direct(
     let src =
         unsafe { std::slice::from_raw_parts(window.as_ptr().add(skew).cast::<u8>(), run.len) };
     transform.apply(src, dst)
+}
+
+/// Read `run` once from `file` and populate every target in `targets`.
+///
+/// Single-target units take [`read_run_direct`] directly (keeping the 2 MiB
+/// chunked `Transform::Identity` streaming path). Multi-target units (such as
+/// GGUF NVFP4 interleaved blocks split into codes and block scales) issue a
+/// single aligned read into `scratch` and apply each transform from that buffer.
+fn read_run_direct_multi(
+    file: &DirectFile,
+    id: u32,
+    run: Run,
+    targets: &[StageTarget],
+    scratch: &mut DirectScratch,
+) -> Result<(), GpuError> {
+    const WHAT: &str = "NvTier::read_direct_parts";
+    if let [only] = targets {
+        // SAFETY: `only.dst_ptr`/`only.dst_len` come from a unique `&mut [u8]`
+        // in `DirectPartReq`, disjoint from every other target and live until
+        // `read_direct_parts` finishes waiting on its reader job.
+        let slice = unsafe { std::slice::from_raw_parts_mut(only.dst_ptr, only.dst_len) };
+        return read_run_direct(file, id, run, only.transform, slice, scratch);
+    }
+    if run.len == 0 {
+        return Ok(());
+    }
+    let (start, span, need) = aligned_span(run.at, run.len as u64);
+    let skew = (run.at - start) as usize;
+    let window = scratch.slice_mut(span);
+    let got = file
+        .read_span_uninit(window, start)
+        .map_err(|e| GpuError::plan(WHAT, e))?;
+    if got < need {
+        return Err(GpuError::shape(
+            WHAT,
+            format!("expert {id}: the run ends {got} B in, its part needs {need} B at {start}"),
+        ));
+    }
+    // SAFETY: `read_span_uninit` initialized `got >= need == skew + run.len`
+    // bytes of `window`, so `[skew, skew + run.len)` is initialized.
+    let src =
+        unsafe { std::slice::from_raw_parts(window.as_ptr().add(skew).cast::<u8>(), run.len) };
+    for target in targets {
+        // SAFETY: Every `StageTarget` in `targets` refers to a distinct
+        // `&mut [u8]` element in `DirectPartReq` and remains live until
+        // `read_direct_parts` completes.
+        let slice = unsafe { std::slice::from_raw_parts_mut(target.dst_ptr, target.dst_len) };
+        target.transform.apply(src, slice)?;
+    }
+    Ok(())
 }
 
 /// One unit of the reused step job. The pick's part is cloned out of the
@@ -8625,6 +8681,114 @@ pub(super) mod tests {
             tier.reader_stats(),
             before_reader,
             "Kind::Stage reads do not alter step/prompt/victim reader counters"
+        );
+
+        // Requests targeting the same file run (such as GGUF NVFP4 codes +
+        // block scales on one stack) coalesce into a single drive read.
+        let before_dup = tier.stats().direct_bytes;
+        let mut dup_a = vec![0u8; CARD_LEN];
+        let mut dup_b = vec![0u8; CARD_LEN];
+        let mut dup_reqs = [
+            super::DirectPartReq {
+                stack: "blk.1.ffn_gate_exps.weight",
+                part: super::DirectPart::Codes,
+                transform: super::Transform::Identity,
+                dst: &mut dup_a,
+                handled: false,
+            },
+            super::DirectPartReq {
+                stack: "blk.1.ffn_gate_exps.weight",
+                part: super::DirectPart::Codes,
+                transform: super::Transform::Identity,
+                dst: &mut dup_b,
+                handled: false,
+            },
+        ];
+        tier.read_direct_parts((LAYER, 3), &mut dup_reqs, &mut buf)
+            .unwrap();
+        let want0 = &card_bytes(0)[card_at(0, 3)..card_at(0, 3) + CARD_LEN];
+        assert_eq!(
+            dup_a.as_slice(),
+            want0,
+            "coalesced target 0 matches file bytes"
+        );
+        assert_eq!(
+            dup_b.as_slice(),
+            want0,
+            "coalesced target 1 matches file bytes"
+        );
+        assert_eq!(
+            tier.stats().direct_bytes - before_dup,
+            CARD_LEN as u64,
+            "duplicate file run is read once from disk, not twice"
+        );
+    }
+
+    /// Multi-target direct read splits interleaved GGUF NVFP4 blocks into both
+    /// codes and UE4M3 block-scale planes from a single aligned read.
+    #[test]
+    fn read_run_direct_multi_splits_nvfp4_blocks_in_one_read() {
+        use super::super::swap::Nvfp4From;
+        let scratch = Scratch::new("direct-nvfp4-multi");
+        let path = scratch.0.join("nvfp4.bin");
+        let skew = 91usize;
+        let n_blocks = 128usize;
+        let run_len = n_blocks * 36;
+        let file_len = (skew + run_len + 4096).next_multiple_of(DIRECT_ALIGN);
+        let mut payload = vec![0u8; file_len];
+        for b in 0..n_blocks {
+            let base = skew + b * 36;
+            // First 4 bytes per 36-byte NVFP4 block are UE4M3 scales (< 0x7F).
+            for s in 0..4 {
+                payload[base + s] = ((b * 7 + s * 13) % 0x7E) as u8;
+            }
+            for c in 0..32 {
+                payload[base + 4 + c] = ((b * 29 + c * 11) & 0xFF) as u8;
+            }
+        }
+        std::fs::write(&path, &payload).unwrap();
+        let file = engram::direct::DirectFile::open_buffered(&path).unwrap();
+        let codes_tr = super::Transform::Nvfp4Codes(Nvfp4From::Blocks);
+        let scales_tr = super::Transform::Ue4m3Scales(Nvfp4From::Blocks);
+        let mut got_codes = vec![0u8; codes_tr.target_len(run_len).unwrap()];
+        let mut got_scales = vec![0u8; scales_tr.target_len(run_len).unwrap()];
+        let targets = [
+            super::StageTarget {
+                transform: codes_tr,
+                dst_ptr: got_codes.as_mut_ptr(),
+                dst_len: got_codes.len(),
+            },
+            super::StageTarget {
+                transform: scales_tr,
+                dst_ptr: got_scales.as_mut_ptr(),
+                dst_len: got_scales.len(),
+            },
+        ];
+        let mut buf = super::DirectScratch::default();
+        super::read_run_direct_multi(
+            &file,
+            5,
+            super::Run {
+                shard: 0,
+                at: skew as u64,
+                len: run_len,
+            },
+            &targets,
+            &mut buf,
+        )
+        .unwrap();
+        let raw = &payload[skew..skew + run_len];
+        let mut want_codes = vec![0u8; got_codes.len()];
+        let mut want_scales = vec![0u8; got_scales.len()];
+        codes_tr.apply(raw, &mut want_codes).unwrap();
+        scales_tr.apply(raw, &mut want_scales).unwrap();
+        assert_eq!(
+            got_codes, want_codes,
+            "coalesced NVFP4 codes plane matches single-transform output"
+        );
+        assert_eq!(
+            got_scales, want_scales,
+            "coalesced NVFP4 block-scales plane matches single-transform output"
         );
     }
 
