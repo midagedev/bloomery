@@ -209,13 +209,13 @@ Every flag has a sensible default — leave `--place` and `BLOOMERY_*` unset at 
 |---|---|---|---|
 | **DeepSeek-V4.1-Flash** | GGUF | `bloomery-serve --hf midagedev/DeepSeek-V4.1-Flash-1017-GGUF:bq3km` | Adaptive GPU residency, dual-batch card+CPU prefill, NVMe paging, multi-slot, `dsh` ready |
 | **Qwen4-35B-A3B** / **Qwen3.8-Flash-Next** | GGUF, NVFP4, FP4-Local | `bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | Vision (`--mmproj` or auto-discovered), causal DFlash2 / MTP draft, CUDA + Metal |
-| **Qwen3.6-35B-A3B** / **Qwen3-30B-A3B** / **MiniCPM-V 4.7** / **Sage-A1.5** | GGUF, MLX 4-bit *(Mac)* | `bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M` | Vision on Sage-A1.5, multi-slot CUDA + native Metal (`bloomery-serve-metal`) |
+| **Qwen3.6-35B-A3B** / **Qwen3-30B-A3B** / **MiniCPM-V 4.7 35B-A3B** / **Sage-A1.5** | GGUF, MLX 4-bit *(Mac)* | `bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M` | Vision on Sage-A1.5, multi-slot CUDA + native Metal (`bloomery-serve-metal`) |
 | **GLM-5.3-Flash** | GGUF | `bloomery-serve --hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL` | Multi-slot, MTP draft on by default, NVMe paging |
 | **MiMo-V2.6-Flash** | GGUF | `bloomery-serve --hf ggml-org/MiMo-V2.6-Flash-MOPD-GGUF:MXFP4` | Multi-slot CUDA serving |
-| **Inkling 2** *(Mini / Small)* | GGUF, checkpoint folder, MLX *(Mac)* | `bloomery-serve --model inkling-2-mini` | Prompt stream, K/V floor, recall/DSpark draft, vision on CUDA Mini |
+| **Inkling 2 Mini** / **Inkling 2 Small** | GGUF, checkpoint folder, MLX *(Mac)* | `bloomery-serve --model inkling-2-mini` | Prompt stream, K/V floor, recall/DSpark draft, vision on CUDA Mini |
 | **MiniMax-M3.1-Flash** | NVFP4 safetensors folder | `bloomery-serve -m /models/MiniMax-M3.1-Flash-NVFP4` | Direct vendor NVFP4 load, adaptive residency, NVMe paging |
-| **Nemotron 3 / 3.5** *(Nano 4B, Lightning 30B, Bolt 74B)* | GGUF | `bloomery-serve -m <nemotron.gguf>` | Whole-card or hybrid card+CPU |
-| **Muse Spark Open 816B** / **Mistral Large 4 (1T)** / **Solar-Open2 250B** / **Amazon Ergo** | GGUF | `bloomery-serve -m <first-shard.gguf>` | Workstation-scale GPU + RAM + NVMe paging ([`docs/models.md`](docs/models.md)) |
+| **Nemotron 3 Nano 4B** / **Nemotron-3.5-Lightning 30B-A3B** / **Nemotron 3.5 Bolt 74B-A9B** | GGUF | `bloomery-serve -m <nemotron.gguf>` | Whole-card or hybrid card+CPU |
+| **Muse Spark Open 816B-A42B** / **Mistral Large 4** / **Solar-Open2-250B** / **Amazon Ergo** | GGUF | `bloomery-serve -m <first-shard.gguf>` | Workstation-scale GPU + RAM + NVMe paging ([`docs/models.md`](docs/models.md)) |
 | **Clef-Flash** / **lev** *(decision models)* | GGUF | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` | Structured decision endpoint |
 | **Standard GGUF dialects** *(Mistral, Mixtral, Yi, OLMo, SmolLM, StarCoder2, …)* | GGUF | `bloomery-serve-metal -m <model.gguf>` | Capability-matched loader (`trust=capability-matched`), strict feature refusal |
 
