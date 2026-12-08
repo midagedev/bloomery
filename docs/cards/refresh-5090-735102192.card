@@ -1,0 +1,17 @@
+# Refresh README RTX 5090 32 GB serving-defaults table at main 735102192 (post-PRs #1275-#1300): all 10
+# README RTX 5090 rows plus Inkling 2 Small, two rounds, D = 512 and 4096.
+kind: baseline
+question: What prompt and decode rates do the README RTX 5090 models serve at the serving defaults on main
+  735102192?
+term: pp tok/s @ depth 4096, Qwen4-35B-A3B UD-Q4_K_XL, bloomery-serve at the serving defaults (place unset, no
+  --ctx-size), RTX 5090 32 GB
+unit: tok/s
+predict: 13844..15302
+condition: one timing lease on ws RTX 5090 32 GB (driver 615.71.09), tools/release/sitting.sh --binary tree
+  --no-tape --keep-going at 735102192, two rounds, D=512,4096, re-running any [cold] cell
+reason: 0.4.3 sitting and 13282c88b baseline measured Qwen4-35B-A3B UD-Q4_K_XL pp4096 = 14500-14572 tok/s
+  at the serving defaults on this card; band is +-5% [derived]
+decide-in: update README.md and docs/numbers.md RTX 5090 table with the measured means and commit hash
+decide-below: inspect plan record (ctx, residency, xstream) and witness blocks for contention or regression
+  before publishing
+decide-above: inspect witness blocks and check logs for pass_checks before crediting the gain in README.md
