@@ -3209,9 +3209,9 @@ pub enum MtpLoad {
     /// not uploaded.
     Widened(Role),
     /// Decoded on the host (from K-quant Q4_K/Q5_K/Q6_K or BF16 routed stacks)
-    /// and repacked into `DevWeight::Q8_0` planes at load for `role`, planned
-    /// under [`mtp_widened`]'s derived name and inserted under the layer's
-    /// tensor name so every Q8_0 kernel reads it unchanged.
+    /// and repacked into `DevWeight::Q8_0` planes at load for `role`, held as
+    /// the derived weight [`mtp_widened`] names — the Q8_0 kernels read it
+    /// through [`MtpTensor::held`]; the file's tensor itself is not uploaded.
     RequantQ8(Role),
     /// Read only by a selecting layer's indexer: never loaded.
     Unread,
@@ -3233,13 +3233,46 @@ impl MtpTensor {
     pub fn name(&self, index: u32) -> String {
         format!("blk.{index}.{}", self.stem)
     }
+
+    /// The name the program holds it under once loaded, which is the name of
+    /// its row in the draft's plan: its file name where the loader uploads
+    /// the file's tensor ([`MtpLoad::Card`]), the derived name
+    /// [`mtp_widened`] gives where the load decodes it first
+    /// ([`MtpLoad::Widened`], [`MtpLoad::RequantQ8`]). The loader files the
+    /// weight under it and the walks read it by it, so no second spelling of
+    /// the rule exists. An unread tensor ([`MtpLoad::Unread`]) is held
+    /// nowhere; its file name is returned and nothing resolves it.
+    #[must_use]
+    pub fn held(&self, index: u32) -> String {
+        match self.load {
+            MtpLoad::Widened(_) | MtpLoad::RequantQ8(_) => mtp_widened(index, self.stem),
+            MtpLoad::Card(_) | MtpLoad::Unread => self.name(index),
+        }
+    }
 }
 
-/// The derived weight a [`MtpLoad::Widened`] tensor `stem` of layer `index`
-/// is held as.
+/// The derived weight a [`MtpLoad::Widened`] or [`MtpLoad::RequantQ8`] tensor
+/// `stem` of layer `index` is held as ([`MtpTensor::held`]).
 #[must_use]
 pub fn mtp_widened(index: u32, stem: &str) -> String {
     format!("derived.blk.{index}.{stem}")
+}
+
+/// The rows a merged `[hc_*_down | hc_*_inject]` tensor of `rows` rows (rank + streams) holds
+/// after the load splits it, where it is held in Q8_0 planes: every row, then zero rows to a
+/// whole 16, so one gemm32 runs the down and the inject together (`Weights::split_rows_f32_tail`,
+/// its `pad_rows`). A BF16 one keeps its down rows alone and adds none.
+#[must_use]
+pub const fn mtp_split_rows(rows: u64) -> u64 {
+    rows.next_multiple_of(16)
+}
+
+/// The plan row of the zero rows the split adds to the merged tensor `stem` of layer `index`
+/// held in Q8_0 planes ([`mtp_split_rows`]). No weight is held under the name: the split files
+/// the padded rows under the down's name, and the loader uploads nothing for a `derived.` row.
+#[must_use]
+pub fn mtp_split_pad(index: u32, stem: &str) -> String {
+    format!("derived.blk.{index}.{stem}.pad")
 }
 
 /// Every tensor of the dense MTP layer `d` describes, in the form its program
@@ -3385,7 +3418,11 @@ pub struct MtpInputs {
     pub tensors: Vec<MtpTensor>,
     /// The draft's tensors in its file's order, as layer 0 of one — each
     /// [`MtpLoad::Card`] tensor in its role, every other one
-    /// [`Role::Unused`] — then the widened tensors ([`mtp_widened`], f32).
+    /// [`Role::Unused`] — then the tensors the load decodes, each under its
+    /// derived name ([`mtp_widened`]): the widened ones in f32, the
+    /// requantized ones in Q8_0; a merged hyper-connection tail's f32 inject
+    /// and, held in Q8_0, the zero rows its split pads it with
+    /// ([`mtp_split_pad`]).
     /// A row list adds none: its head reads the target's `output` in place.
     pub model: ModelTensors,
     /// One card with no bound and the target cards' granule: the draft's
@@ -3611,8 +3648,9 @@ impl MtpInputs {
         let wide = hc_streams * u64::from(draft.hidden);
         // Merged `[hc_*_down | hc_*_inject]` weights (`conversion/qwen4exp.py`): when the draft
         // carries the merged tensor, upload it on the card and still reserve the widened f32
-        // inject rows that open splits out of its tail.
-        let mut merged_widened: Vec<(&'static str, Vec<u64>)> = Vec::new();
+        // inject rows that open splits out of its tail, and the zero rows the split pads a
+        // Q8_0 one with ([`mtp_split_rows`]).
+        let mut merged_widened: Vec<(&'static str, &'static str, Vec<u64>)> = Vec::new();
         for (merged, down, inject) in [
             (
                 "hc_attn_down_inject.weight",
@@ -3633,7 +3671,7 @@ impl MtpInputs {
                     form: Some((GgmlType::Q8_0, vec![wide, hc_rank + hc_streams])),
                     load: MtpLoad::Card(Role::HyperConnection),
                 });
-                merged_widened.push((inject, vec![wide, hc_streams]));
+                merged_widened.push((merged, inject, vec![wide, hc_streams]));
             }
         }
         let mut scales = Vec::new();
@@ -3776,7 +3814,7 @@ impl MtpInputs {
                 _ => {}
             }
         }
-        for (stem, dims) in merged_widened {
+        for (merged, stem, dims) in merged_widened {
             let values: u64 = dims.iter().product();
             model.push(ModelTensor {
                 name: mtp_widened(index, stem),
@@ -3788,6 +3826,29 @@ impl MtpInputs {
                 file_bytes: values * 4,
                 gathered_rows: None,
             });
+            // Held in Q8_0 planes — the file's own or a K-quant's requantized — the merged
+            // tensor keeps every row through the split, padded to whole 16s.
+            let q8 = tensors.iter().any(|t| {
+                t.stem == merged
+                    && matches!(
+                        (t.load, &t.form),
+                        (MtpLoad::RequantQ8(_), _) | (MtpLoad::Card(_), Some((GgmlType::Q8_0, _)))
+                    )
+            });
+            let rows = hc_rank + hc_streams;
+            let pad = mtp_split_rows(rows) - rows;
+            if q8 && pad > 0 {
+                model.push(ModelTensor {
+                    name: mtp_split_pad(index, merged),
+                    shard: 0,
+                    layer,
+                    role: Role::HyperConnection,
+                    ty: GgmlType::Q8_0,
+                    dims: vec![wide, pad],
+                    file_bytes: (wide * pad / 32) * 34,
+                    gathered_rows: None,
+                });
+            }
         }
         let map_bytes = u64::from(draft.vocab) * runtime::stores::U32_BYTES;
         let (experts, experts_used) = (u64::from(m.experts), u64::from(m.top_k));
@@ -5835,7 +5896,8 @@ mod tests {
         };
 
         use super::super::{
-            FileTensor, MtpInputs, MtpLoad, StoreRows, mtp_arena_bytes, mtp_tensors, mtp_widened,
+            FileTensor, MtpInputs, MtpLoad, StoreRows, mtp_arena_bytes, mtp_split_pad, mtp_tensors,
+            mtp_widened,
         };
         use crate::arch::synthetic::header;
         use crate::placement::{self, CardFormat, Device, PlanLevers, Role, RoutedRule};
@@ -6066,6 +6128,179 @@ mod tests {
                     .to_string()
                     .contains("attn_q.weight")
             );
+        }
+
+        /// The Qwen4-35B-A3B UD-Q4_K_XL file's in-file MTP layer as the shard's header
+        /// states it [the header dump: hidden 2,048, 16 heads over 2 key heads of 256,
+        /// 256 experts of 512 with 8 used, a shared expert of 512, 4 streams at rank
+        /// 256]: every matrix Q5_K, the two hyper-connection `[down | inject]` tails
+        /// merged, the indexer's projections BF16.
+        fn qwen4_in_file() -> (MtpDraft, Vec<FileTensor>) {
+            let mut d = draft(HeadSet::Full);
+            d.index = 40;
+            d.hidden = 2048;
+            d.hc = Some(HcSpec {
+                streams: 4,
+                kind: HcKind::Gated { rank: 256 },
+            });
+            let Mixer::Gqa(g) = &mut d.layer.mixer else {
+                unreachable!("the scaffold's mixer is GQA");
+            };
+            g.heads = 16;
+            let Ffn::Moe(m) = &mut d.layer.ffn else {
+                unreachable!("the scaffold's FFN is MoE");
+            };
+            (m.experts, m.top_k, m.expert_ff) = (256, 8, 512);
+            m.shared.as_mut().expect("a shared expert").ff = 512;
+            use GgmlType::{BF16, F32, Q5_K};
+            let table: [(&str, GgmlType, &[u64]); 30] = [
+                ("attn_k.weight", Q5_K, &[2048, 512]),
+                ("attn_k_norm.weight", F32, &[256]),
+                ("attn_output.weight", Q5_K, &[4096, 2048]),
+                ("attn_q.weight", Q5_K, &[2048, 8192]),
+                ("attn_q_norm.weight", F32, &[256]),
+                ("attn_v.weight", Q5_K, &[2048, 512]),
+                ("ffn_down_exps.weight", Q5_K, &[512, 2048, 256]),
+                ("ffn_down_shexp.weight", Q5_K, &[512, 2048]),
+                ("ffn_gate_exps.weight", Q5_K, &[2048, 512, 256]),
+                ("ffn_gate_inp.weight", F32, &[2048, 256]),
+                ("ffn_gate_inp_shexp.weight", F32, &[2048]),
+                ("ffn_gate_shexp.weight", Q5_K, &[2048, 512]),
+                ("ffn_up_exps.weight", Q5_K, &[2048, 512, 256]),
+                ("ffn_up_shexp.weight", Q5_K, &[2048, 512]),
+                ("hc_attn_down_inject.weight", Q5_K, &[8192, 260]),
+                ("hc_attn_norm.weight", F32, &[8192]),
+                ("hc_attn_up.weight", Q5_K, &[256, 8192]),
+                ("hc_ffn_down_inject.weight", Q5_K, &[8192, 260]),
+                ("hc_ffn_norm.weight", F32, &[8192]),
+                ("hc_ffn_up.weight", Q5_K, &[256, 8192]),
+                ("indexer.k_norm.weight", F32, &[128]),
+                ("indexer.k_proj.weight", BF16, &[2048, 128]),
+                ("indexer.q_norm.weight", F32, &[128]),
+                ("indexer.q_proj.weight", BF16, &[2048, 512]),
+                ("nextn.eh_proj.weight", Q5_K, &[4096, 2048]),
+                ("nextn.enorm.weight", F32, &[2048]),
+                ("nextn.hc_head_down.weight", Q5_K, &[8192, 256]),
+                ("nextn.hc_head_norm.weight", F32, &[8192]),
+                ("nextn.hc_head_up.weight", Q5_K, &[256, 8192]),
+                ("nextn.hnorm.weight", F32, &[8192]),
+            ];
+            let file = table
+                .into_iter()
+                .map(|(stem, ty, dims)| FileTensor {
+                    name: format!("blk.40.{stem}"),
+                    shard: 0,
+                    ty,
+                    dims: dims.to_vec(),
+                    nbytes: dims.iter().product::<u64>() / ty.blck_size().unwrap()
+                        * ty.type_size().unwrap(),
+                })
+                .collect();
+            (d, file)
+        }
+
+        /// A tensor the load decodes first (a K-quant file's matrix, requantized to Q8_0,
+        /// or a widened one) is held under the derived name its plan row carries, and
+        /// every other tensor under its file name, which its plan row carries: the name
+        /// the loader files the weight under (`Weights::insert_derived` takes a
+        /// `derived.` name only) is the name the walks read, and the plan has a card
+        /// row of it (`held_as_planned`'s lookup). Mutant: `held` giving
+        /// `RequantQ8`'s file name.
+        #[test]
+        fn mtp_requantized_tensors_are_held_under_the_names_their_plan_rows_carry() {
+            let (d, file) = qwen4_in_file();
+            let m = MtpInputs::from_parts(d.clone(), &file).expect("the in-file layer's inputs");
+            let (plan, _) = m.draft_plan_at(4096, StoreRows::Least).unwrap();
+            assert!(plan.violations().is_empty(), "{:?}", plan.violations());
+            let planned = |name: &str| {
+                plan.rows
+                    .iter()
+                    .find(|r| m.model.tensors[r.tensor].name == name)
+                    .map(|r| r.segments.iter().map(|s| s.resident_bytes).sum::<u64>())
+            };
+            // Every matrix of this file is Q5_K: the attention's, the experts', the
+            // merged hyper-connection tails' among them are decoded at load.
+            let requant: Vec<&str> = m
+                .tensors
+                .iter()
+                .filter(|t| matches!(t.load, MtpLoad::RequantQ8(_)))
+                .map(|t| t.stem)
+                .collect();
+            for stem in [
+                "attn_q.weight",
+                "ffn_gate_exps.weight",
+                "hc_attn_down_inject.weight",
+                "nextn.eh_proj.weight",
+            ] {
+                assert!(requant.contains(&stem), "{stem} in {requant:?}");
+            }
+            let mut bad = Vec::new();
+            for t in m.tensors.iter().filter(|t| t.load != MtpLoad::Unread) {
+                let held = t.held(d.index);
+                let decoded = matches!(t.load, MtpLoad::Widened(_) | MtpLoad::RequantQ8(_));
+                if decoded != held.starts_with("derived.") {
+                    bad.push(format!("{} is held as {held}", t.name(d.index)));
+                }
+                if !planned(&held).is_some_and(|bytes| bytes > 0) {
+                    bad.push(format!("{held}: the draft's plan has no card row of it"));
+                }
+            }
+            // The merged tails' f32 injects, which the loader splits out of them.
+            for sub in ["attn", "ffn"] {
+                let inject = mtp_widened(d.index, &format!("hc_{sub}_inject.weight"));
+                if !planned(&inject).is_some_and(|bytes| bytes > 0) {
+                    bad.push(format!("{inject}: the draft's plan has no card row of it"));
+                }
+            }
+            assert!(bad.is_empty(), "{}", bad.join("\n"));
+        }
+
+        /// The draft's plan counts what its load holds on the card, the split's padding
+        /// included, for both files the Qwen4-35B-A3B draft is read from: the UD-Q4_K_XL file's
+        /// own layer (every matrix Q5_K, requantized to Q8_0 planes at load) and the Q8_0 sidecar
+        /// `mtp-Qwen4-35B-A3B-Q8_0.gguf` (the same tensors, every matrix Q8_0 [its header]).
+        /// Both hold each merged `[down | inject]` tail, 260 rows of 8,192, in Q8_0 planes, which
+        /// the split pads to 272 rows: 2 × 12 × 8,704 = 208,896 B past the tails' own rows. The
+        /// pin is the GB10's load of both files [measured 2026-12-09, `bloomery-serve` of
+        /// d52a422e1 with the derived names fixed: `resident weights, store and row map hold
+        /// [913016832, …] bytes; the plan has [912807936, …]`, the same for each file]. A BF16
+        /// tail keeps its down rows alone and the plan has no pad row of it: 912,807,936 −
+        /// 2 × 2,263,040 (the tails in Q8_0) + 2 × 4,259,840 (in BF16) = 916,801,536 [derived].
+        /// Mutants: the pad row left out (912,807,936 for both files), or pushed for a BF16 tail
+        /// too (917,010,432).
+        #[test]
+        fn mtp_plan_counts_the_bytes_the_split_holds() {
+            let (d, in_file) = qwen4_in_file();
+            let retyped = |pick: &dyn Fn(&FileTensor) -> bool, ty: GgmlType| -> Vec<FileTensor> {
+                let mut file = in_file.clone();
+                for f in file.iter_mut().filter(|f| pick(f)) {
+                    f.ty = ty;
+                    f.nbytes = f.dims.iter().product::<u64>() / ty.blck_size().unwrap()
+                        * ty.type_size().unwrap();
+                }
+                file
+            };
+            let sidecar = retyped(&|f| f.ty == GgmlType::Q5_K, GgmlType::Q8_0);
+            let bf16_tails = retyped(&|f| f.name.ends_with("_down_inject.weight"), GgmlType::BF16);
+            let held = |file: &[FileTensor]| {
+                let m = MtpInputs::from_parts(d.clone(), file).expect("the draft's inputs");
+                let (plan, _) = m.draft_plan_at(4096, StoreRows::Least).unwrap();
+                assert!(plan.violations().is_empty(), "{:?}", plan.violations());
+                let pads = ["attn", "ffn"]
+                    .iter()
+                    .map(|sub| mtp_split_pad(d.index, &format!("hc_{sub}_down_inject.weight")))
+                    .filter(|pad| m.model.tensors.iter().any(|t| t.name == *pad))
+                    .count();
+                let c = &plan.cards[0];
+                (c.dense_bytes + c.expert_bytes, pads)
+            };
+            assert_eq!(
+                held(&in_file),
+                (913_016_832, 2),
+                "the UD-Q4_K_XL file's own layer"
+            );
+            assert_eq!(held(&sidecar), (913_016_832, 2), "the Q8_0 sidecar");
+            assert_eq!(held(&bf16_tails), (916_801_536, 0), "BF16 merged tails");
         }
 
         #[test]
