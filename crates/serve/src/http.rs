@@ -551,6 +551,7 @@ pub(crate) fn respond_cors(
 pub(crate) struct EventStream<'a, W: Write = TcpStream> {
     w: &'a mut W,
     chunked: bool,
+    buf: Vec<u8>,
     /// The request's lease, ended with the stream, after the body's end is
     /// written and flushed ([`Request::end_lease`]).
     lease: Option<Lease>,
@@ -580,6 +581,7 @@ impl<'a, W: Write> EventStream<'a, W> {
         Ok(EventStream {
             w,
             chunked,
+            buf: Vec::new(),
             lease: req.end_lease(),
         })
     }
@@ -590,9 +592,11 @@ impl<'a, W: Write> EventStream<'a, W> {
             return Ok(());
         }
         if self.chunked {
-            write!(self.w, "{:x}\r\n", data.len())?;
-            self.w.write_all(data)?;
-            self.w.write_all(b"\r\n")?;
+            self.buf.clear();
+            let _ = write!(self.buf, "{:x}\r\n", data.len());
+            self.buf.extend_from_slice(data);
+            self.buf.extend_from_slice(b"\r\n");
+            self.w.write_all(&self.buf)?;
         } else {
             self.w.write_all(data)?;
         }
@@ -802,6 +806,31 @@ mod tests {
         for broken in ["a=%2", "a=%zz", "a=%", "a=%ff"] {
             assert!(parse_query(broken).is_err(), "{broken} was accepted");
         }
+    }
+
+    #[test]
+    fn chunked_event_stream_coalesces_frame_into_one_write() {
+        struct CountWriter(Vec<Vec<u8>>);
+        impl Write for CountWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.push(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let req = crate::api::closing();
+        let mut w = CountWriter(Vec::new());
+        let mut s = EventStream::start(&mut w, &req, 200, "text/event-stream").expect("head");
+        s.send(b"data: tok\n\n").expect("first event");
+        s.finish().expect("end");
+        assert_eq!(
+            w.0.len(),
+            3,
+            "head, one coalesced chunked frame, and terminal 0-chunk must be 3 writes total"
+        );
+        assert_eq!(w.0[1], b"b\r\ndata: tok\n\n\r\n");
     }
 }
 

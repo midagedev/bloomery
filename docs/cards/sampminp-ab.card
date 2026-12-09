@@ -1,0 +1,23 @@
+# Derivation [derived]: main's (iv) call on a peaked row is build ~100 us (every one of 151,936 candidates
+# pushed) + max ~16 + retain ~37 of ~220-260 us total (per-pass table of sample_bench at 27942049c on ws). The
+# PR keeps max (one fold over the row) and drops build-of-all and retain, pushing only the survivors:
+# 100+37-16 ~ 120 us of ~240, about -50 %.
+kind: ab
+question: does a pure min-p chain that filters while it builds its candidates (PR #1316) sample faster than
+  main's, which builds every candidate and then retains?
+term: Sampler::sample median us per call, (iv) min_p 0.05 only, k 0, p 1, peaked row, V = 151936, warm rows:
+  the after column of examples/sample_bench's before/after table, ws (Ryzen host)
+unit: %
+predict: -65..-25
+rounds: 4
+condition: one lease (lease-hold.sh), the main binary (ed1b2c8f3) and the PR head's run alternately, order
+  swapped each round, each a whole sample_bench process; nothing else timed on the box
+decide-in: the PR body quotes the per-round mean with the (iii) and flat rows beside it, no band for those
+decide-below: a gain beyond 65 %: check the bench's survivor check stayed clean and the rows are the same
+  seeds before quoting
+decide-above: under 25 % or a loss: read the build and retain columns of both arms; quote the measured value
+  and drop the speed claim for min-p
+# Result (2026-12-10, ws, lease-hold, 4 rounds alternating): main 200.5/216.6/211.1/171.8 us, the PR head
+# (8893fb51b) 115.6/254.1/115.5/243.2 us; cells the PR did not touch moved by up to 13 %. Per-process scatter
+# 10-42 % against the card's 0.6 % ruler: undecidable. The sampler part of #1316 went back to main (874df60c9, which
+# names this card).

@@ -137,7 +137,7 @@ impl ChatTemplate {
     ) -> Result<String, TemplateError> {
         let globals: HashMap<String, V> = vars
             .iter()
-            .map(|(k, v)| (k.clone(), V::J(v.clone())))
+            .map(|(k, v)| (k.clone(), V::from(v.clone())))
             .collect();
         let mut r = Renderer {
             frames: vec![globals],
@@ -322,6 +322,8 @@ enum Node {
         /// `for … in … if cond`: the items the loop runs over.
         filter: Option<Expr>,
         body: Vec<Node>,
+        uses_loop: bool,
+        uses_loop_neighbors: bool,
     },
     Set {
         name: String,
@@ -353,6 +355,7 @@ struct Macro {
 #[derive(Debug, Clone)]
 enum Expr {
     Lit(Value),
+    LitShared(Arc<Value>),
     Name(String),
     List(Vec<Expr>),
     Dict(Vec<(Expr, Expr)>),
@@ -497,11 +500,14 @@ impl NodeParser {
                 let (body, end) = self.block(&["endfor"])?;
                 self.loops -= 1;
                 self.expect_end(end, "endfor", src)?;
+                let (uses_loop, uses_loop_neighbors) = loop_usage(&body, &targets);
                 Ok(Node::For {
                     targets,
                     iter,
                     filter,
                     body,
+                    uses_loop,
+                    uses_loop_neighbors,
                 })
             }
             "set" => {
@@ -1171,6 +1177,7 @@ impl Lexer {
         };
         self.at += 1;
         Ok(match t {
+            Tok::Str(s) if s.len() > 64 => Expr::LitShared(Arc::new(Value::String(s))),
             Tok::Str(s) => Expr::Lit(Value::String(s)),
             Tok::Int(i) => Expr::Lit(Value::from(i)),
             Tok::Float(f) => Expr::Lit(Value::from(f)),
@@ -1280,13 +1287,192 @@ impl PyRange {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum V {
     Undef,
-    J(Value),
+    Val(Value),
+    Shared(Arc<Value>),
     Ns(Ns),
     Range(PyRange),
     Macro(Arc<Macro>),
+}
+
+impl std::fmt::Debug for V {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.view().fmt(f)
+    }
+}
+
+impl From<Value> for V {
+    #[inline]
+    fn from(v: Value) -> Self {
+        match &v {
+            Value::Null | Value::Bool(_) | Value::Number(_) => V::Val(v),
+            Value::String(s) if s.len() <= 64 => V::Val(v),
+            Value::Array(a) if a.is_empty() => V::Val(v),
+            Value::Object(o) if o.is_empty() => V::Val(v),
+            _ => V::Shared(Arc::new(v)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VRef<'a> {
+    Undef,
+    J(&'a Value),
+    Ns(&'a Ns),
+    Range(&'a PyRange),
+    Macro(&'a Arc<Macro>),
+}
+
+impl std::fmt::Debug for VRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VRef::Undef => write!(f, "Undef"),
+            VRef::J(v) => f.debug_tuple("J").field(v).finish(),
+            VRef::Ns(ns) => f.debug_tuple("Ns").field(ns).finish(),
+            VRef::Range(r) => f.debug_tuple("Range").field(r).finish(),
+            VRef::Macro(m) => f.debug_tuple("Macro").field(m).finish(),
+        }
+    }
+}
+
+/// Whether a `for` loop body reads its `loop` variable, and whether it can observe
+/// `loop.previtem` / `loop.nextitem` (anything other than the nine scalar `loop.*` fields).
+fn loop_usage(body: &[Node], targets: &[String]) -> (bool, bool) {
+    if targets.iter().any(|t| t == "loop") {
+        return (false, false);
+    }
+    let (mut uses, mut neighbors) = (false, false);
+    scan_loop_nodes(body, &mut uses, &mut neighbors);
+    (uses, neighbors)
+}
+
+fn scan_loop_nodes(nodes: &[Node], uses: &mut bool, neighbors: &mut bool) {
+    for n in nodes {
+        match n {
+            Node::Text(_) | Node::Break | Node::Continue | Node::Macro(_) => {}
+            Node::Out(e) => scan_loop_expr(e, uses, neighbors),
+            Node::If(arms, els) => {
+                for (c, b) in arms {
+                    scan_loop_expr(c, uses, neighbors);
+                    scan_loop_nodes(b, uses, neighbors);
+                }
+                scan_loop_nodes(els, uses, neighbors);
+            }
+            Node::Generation(b) => scan_loop_nodes(b, uses, neighbors),
+            Node::Set { name, attr, value } => {
+                if name == "loop" && attr.is_some() {
+                    *uses = true;
+                }
+                match value {
+                    SetValue::Expr(e) => scan_loop_expr(e, uses, neighbors),
+                    SetValue::Capture(b) => scan_loop_nodes(b, uses, neighbors),
+                }
+            }
+            Node::For { iter, filter, .. } => {
+                scan_loop_expr(iter, uses, neighbors);
+                if let Some(f) = filter {
+                    scan_loop_expr(f, uses, neighbors);
+                }
+            }
+        }
+    }
+}
+
+fn scan_loop_expr(e: &Expr, uses: &mut bool, neighbors: &mut bool) {
+    match e {
+        Expr::Lit(_) | Expr::LitShared(_) => {}
+        Expr::Name(n) => {
+            if n == "loop" {
+                *uses = true;
+                *neighbors = true;
+            }
+        }
+        Expr::Attr(obj, attr) => {
+            if matches!(&**obj, Expr::Name(n) if n == "loop") {
+                *uses = true;
+                if !matches!(
+                    attr.as_str(),
+                    "index0"
+                        | "index"
+                        | "first"
+                        | "last"
+                        | "length"
+                        | "revindex"
+                        | "revindex0"
+                        | "depth"
+                        | "depth0"
+                ) {
+                    *neighbors = true;
+                }
+            } else {
+                scan_loop_expr(obj, uses, neighbors);
+            }
+        }
+        Expr::List(xs) => {
+            for x in xs {
+                scan_loop_expr(x, uses, neighbors);
+            }
+        }
+        Expr::Dict(kvs) => {
+            for (k, v) in kvs {
+                scan_loop_expr(k, uses, neighbors);
+                scan_loop_expr(v, uses, neighbors);
+            }
+        }
+        Expr::Index(a, b) | Expr::Bin(a, _, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+            scan_loop_expr(a, uses, neighbors);
+            scan_loop_expr(b, uses, neighbors);
+        }
+        Expr::Slice(o, lo, hi, step) => {
+            scan_loop_expr(o, uses, neighbors);
+            for bound in [lo, hi, step].into_iter().flatten() {
+                scan_loop_expr(bound, uses, neighbors);
+            }
+        }
+        Expr::Call(callee, args, kwargs, unpacks) => {
+            // Method calls on `loop` (e.g. `loop.keys()`, `loop.get('previtem')`) pass
+            // `Expr::Attr(Expr::Name("loop"), method)` as `callee`; non-scalar method names
+            // mark `neighbors = true` automatically.
+            scan_loop_expr(callee, uses, neighbors);
+            for x in args {
+                scan_loop_expr(x, uses, neighbors);
+            }
+            for (_, x) in kwargs {
+                scan_loop_expr(x, uses, neighbors);
+            }
+            for x in unpacks {
+                scan_loop_expr(x, uses, neighbors);
+            }
+        }
+        Expr::Filter(x, _, args, kwargs, unpacks) => {
+            scan_loop_expr(x, uses, neighbors);
+            for a in args {
+                scan_loop_expr(a, uses, neighbors);
+            }
+            for (_, a) in kwargs {
+                scan_loop_expr(a, uses, neighbors);
+            }
+            for a in unpacks {
+                scan_loop_expr(a, uses, neighbors);
+            }
+        }
+        Expr::Test(x, _, args, _) => {
+            scan_loop_expr(x, uses, neighbors);
+            for a in args {
+                scan_loop_expr(a, uses, neighbors);
+            }
+        }
+        Expr::Not(x) | Expr::Neg(x) => scan_loop_expr(x, uses, neighbors),
+        Expr::Cond(c, t, e) => {
+            scan_loop_expr(c, uses, neighbors);
+            scan_loop_expr(t, uses, neighbors);
+            if let Some(e) = e {
+                scan_loop_expr(e, uses, neighbors);
+            }
+        }
+    }
 }
 
 /// Where a value must be plain JSON: an element of a list or dict literal,
@@ -1298,12 +1484,33 @@ enum JsonUse {
 }
 
 impl V {
-    fn truthy(&self) -> bool {
+    #[inline]
+    fn view(&self) -> VRef<'_> {
         match self {
-            V::Undef => false,
-            V::Ns(_) | V::Macro(_) => true,
-            V::Range(r) => r.len() > 0,
-            V::J(v) => match v {
+            V::Undef => VRef::Undef,
+            V::Val(v) => VRef::J(v),
+            V::Shared(v) => VRef::J(v),
+            V::Ns(ns) => VRef::Ns(ns),
+            V::Range(r) => VRef::Range(r),
+            V::Macro(m) => VRef::Macro(m),
+        }
+    }
+
+    #[inline]
+    fn as_json(&self) -> Option<&Value> {
+        match self {
+            V::Val(v) => Some(v),
+            V::Shared(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn truthy(&self) -> bool {
+        match self.view() {
+            VRef::Undef => false,
+            VRef::Ns(_) | VRef::Macro(_) => true,
+            VRef::Range(r) => r.len() > 0,
+            VRef::J(v) => match v {
                 Value::Null => false,
                 Value::Bool(b) => *b,
                 Value::Number(n) => float(n) != 0.0,
@@ -1320,7 +1527,8 @@ impl V {
     /// `json.dumps` does.
     fn into_json(self, at: JsonUse) -> Result<Value, TemplateError> {
         let kind = match self {
-            V::J(v) => return Ok(v),
+            V::Val(v) => return Ok(v),
+            V::Shared(v) => return Ok(Arc::unwrap_or_clone(v)),
             V::Macro(m) => return err(format!("macro {} used as a value", m.name)),
             V::Undef => "an undefined value",
             V::Ns(_) => "a namespace",
@@ -1334,10 +1542,10 @@ impl V {
 
     /// Python's `str()`.
     fn render(&self, out: &mut String) -> Result<(), TemplateError> {
-        match self {
-            V::Undef => {}
-            V::J(Value::String(s)) => out.push_str(s),
-            other => other.repr(out)?,
+        match self.view() {
+            VRef::Undef => {}
+            VRef::J(Value::String(s)) => out.push_str(s),
+            _ => self.repr(out)?,
         }
         Ok(())
     }
@@ -1355,12 +1563,12 @@ impl V {
         out: &mut String,
         open: &mut Vec<*const RefCell<Vec<(String, V)>>>,
     ) -> Result<(), TemplateError> {
-        match self {
-            V::Undef => out.push_str("Undefined"),
-            V::J(v) => py_repr(v, out),
-            V::Range(r) => out.push_str(&r.repr()),
-            V::Ns(ns) if open.contains(&Rc::as_ptr(ns)) => out.push_str("<Namespace {...}>"),
-            V::Ns(ns) => {
+        match self.view() {
+            VRef::Undef => out.push_str("Undefined"),
+            VRef::J(v) => py_repr(v, out),
+            VRef::Range(r) => out.push_str(&r.repr()),
+            VRef::Ns(ns) if open.contains(&Rc::as_ptr(ns)) => out.push_str("<Namespace {...}>"),
+            VRef::Ns(ns) => {
                 open.push(Rc::as_ptr(ns));
                 out.push_str("<Namespace {");
                 for (i, (k, v)) in ns.borrow().iter().enumerate() {
@@ -1374,7 +1582,7 @@ impl V {
                 out.push_str("}>");
                 open.pop();
             }
-            V::Macro(m) => return err(format!("macro {} rendered as a value", m.name)),
+            VRef::Macro(m) => return err(format!("macro {} rendered as a value", m.name)),
         }
         Ok(())
     }
@@ -1722,11 +1930,11 @@ fn tojson_style(
     style.floats = floats;
     style.ensure_ascii = ascii.is_some_and(V::truthy);
     style.sort_keys = sort_keys.is_some_and(V::truthy);
-    style.indent = match indent {
-        None | Some(V::J(Value::Null)) => None,
-        Some(V::J(Value::String(s))) => Some(s.clone()),
-        Some(V::J(Value::Bool(b))) => Some(" ".repeat(usize::from(*b))),
-        Some(V::J(Value::Number(n))) if n.is_i64() => Some(
+    style.indent = match indent.map(V::view) {
+        None | Some(VRef::J(Value::Null)) => None,
+        Some(VRef::J(Value::String(s))) => Some(s.clone()),
+        Some(VRef::J(Value::Bool(b))) => Some(" ".repeat(usize::from(*b))),
+        Some(VRef::J(Value::Number(n))) if n.is_i64() => Some(
             " ".repeat(
                 n.as_i64()
                     .and_then(|i| usize::try_from(i).ok())
@@ -1742,9 +1950,9 @@ fn tojson_style(
     if style.indent.is_some() {
         style.item_sep = ",".into();
     }
-    match separators {
-        None | Some(V::J(Value::Null)) => {}
-        Some(V::J(Value::Array(p))) => match p.as_slice() {
+    match separators.map(V::view) {
+        None | Some(VRef::J(Value::Null)) => {}
+        Some(VRef::J(Value::Array(p))) => match p.as_slice() {
             [Value::String(item), Value::String(key)] => {
                 style.item_sep.clone_from(item);
                 style.key_sep.clone_from(key);
@@ -1850,7 +2058,7 @@ impl Renderer {
                         if flow != Flow::Next {
                             return Ok(flow);
                         }
-                        V::J(Value::String(captured))
+                        V::from(Value::String(captured))
                     }
                 };
                 match attr {
@@ -1869,16 +2077,20 @@ impl Renderer {
                 iter,
                 filter,
                 body,
+                uses_loop,
+                uses_loop_neighbors,
             } => {
-                let mut items: Vec<Value> = match elements(self.eval(iter)?) {
+                let mut items: Vec<V> = match for_items(self.eval(iter)?) {
                     Ok(items) => items,
-                    Err(V::Undef | V::J(Value::Null)) => Vec::new(),
+                    Err(other) if matches!(other.view(), VRef::Undef | VRef::J(Value::Null)) => {
+                        Vec::new()
+                    }
                     Err(other) => return err(format!("cannot iterate {other:?}")),
                 };
                 if let Some(cond) = filter {
                     let mut kept = Vec::with_capacity(items.len());
                     for item in items {
-                        self.frames.push(bind_targets(targets, item.clone())?);
+                        self.frames.push(bind_targets(targets, &item)?);
                         let keep = self.eval(cond).map(|v| v.truthy());
                         self.frames.pop();
                         if keep? {
@@ -1889,19 +2101,29 @@ impl Renderer {
                 }
                 let len = items.len();
                 for i in 0..len {
-                    let mut lp = serde_json::json!({
-                        "index0": i, "index": i + 1, "first": i == 0, "last": i + 1 == len,
-                        "length": len, "revindex": len - i, "revindex0": len - i - 1,
-                        "depth": 1, "depth0": 0,
-                    });
-                    if i > 0 {
-                        lp["previtem"] = items[i - 1].clone();
+                    let mut frame = bind_targets(targets, &items[i])?;
+                    if *uses_loop {
+                        let mut lp = serde_json::json!({
+                            "index0": i, "index": i + 1, "first": i == 0, "last": i + 1 == len,
+                            "length": len, "revindex": len - i, "revindex0": len - i - 1,
+                            "depth": 1, "depth0": 0,
+                        });
+                        if *uses_loop_neighbors {
+                            if i > 0
+                                && let Some(prev) = items[i - 1].as_json()
+                            {
+                                lp["previtem"] = prev.clone();
+                            }
+                            if i + 1 < len
+                                && let Some(next) = items[i + 1].as_json()
+                            {
+                                lp["nextitem"] = next.clone();
+                            }
+                        }
+                        frame
+                            .entry("loop".to_owned())
+                            .or_insert_with(|| V::from(lp));
                     }
-                    if i + 1 < len {
-                        lp["nextitem"] = items[i + 1].clone();
-                    }
-                    let mut frame = bind_targets(targets, items[i].clone())?;
-                    frame.entry("loop".to_owned()).or_insert(V::J(lp));
                     self.frames.push(frame);
                     let r = self.nodes(body);
                     self.frames.pop();
@@ -1916,7 +2138,8 @@ impl Renderer {
 
     fn eval(&mut self, e: &Expr) -> Result<V, TemplateError> {
         Ok(match e {
-            Expr::Lit(v) => V::J(v.clone()),
+            Expr::Lit(v) => V::Val(v.clone()),
+            Expr::LitShared(v) => V::Shared(Arc::clone(v)),
             Expr::Name(n) => {
                 let v = self.lookup(n);
                 if self.floor > 0
@@ -1927,7 +2150,7 @@ impl Renderer {
                 }
                 v
             }
-            Expr::List(items) => V::J(Value::Array(
+            Expr::List(items) => V::from(Value::Array(
                 items
                     .iter()
                     .map(|x| self.eval(x)?.into_json(JsonUse::Element))
@@ -1936,13 +2159,14 @@ impl Renderer {
             Expr::Dict(items) => {
                 let mut m = Map::new();
                 for (k, v) in items {
-                    let key = match self.eval(k)? {
-                        V::J(Value::String(s)) => s,
+                    let kv = self.eval(k)?;
+                    let key = match kv.view() {
+                        VRef::J(Value::String(s)) => s.clone(),
                         other => return err(format!("dict key must be a string, got {other:?}")),
                     };
                     m.insert(key, self.eval(v)?.into_json(JsonUse::Element)?);
                 }
-                V::J(Value::Object(m))
+                V::from(Value::Object(m))
             }
             Expr::Attr(obj, name) => get_attr(&self.eval(obj)?, name),
             Expr::Index(obj, idx) => {
@@ -1973,32 +2197,35 @@ impl Renderer {
                     .iter()
                     .map(|a| self.eval(a))
                     .collect::<Result<_, _>>()?;
-                V::J(Value::Bool(test(&v, name, &args)? != *negate))
+                V::from(Value::Bool(test(&v, name, &args)? != *negate))
             }
-            Expr::Not(x) => V::J(Value::Bool(!self.eval(x)?.truthy())),
-            Expr::Neg(x) => match self.eval(x)? {
-                V::J(Value::Number(n)) => match n.as_i64() {
-                    Some(i) => V::J(Value::from(
-                        i.checked_neg()
-                            .ok_or_else(|| TemplateError("integer overflow".into()))?,
-                    )),
-                    None => {
-                        let text = n.to_string();
-                        if text.contains(['.', 'e', 'E']) {
-                            V::J(finite(-float(&n))?)
-                        } else {
-                            let neg = match text.strip_prefix('-') {
-                                Some(digits) => digits.to_owned(),
-                                None => format!("-{text}"),
-                            };
-                            V::J(serde_json::from_str(&neg).map_err(|e| {
-                                TemplateError(format!("cannot negate integer {text}: {e}"))
-                            })?)
+            Expr::Not(x) => V::from(Value::Bool(!self.eval(x)?.truthy())),
+            Expr::Neg(x) => {
+                let xv = self.eval(x)?;
+                match xv.view() {
+                    VRef::J(Value::Number(n)) => match n.as_i64() {
+                        Some(i) => V::from(Value::from(
+                            i.checked_neg()
+                                .ok_or_else(|| TemplateError("integer overflow".into()))?,
+                        )),
+                        None => {
+                            let text = n.to_string();
+                            if text.contains(['.', 'e', 'E']) {
+                                V::from(finite(-float(n))?)
+                            } else {
+                                let neg = match text.strip_prefix('-') {
+                                    Some(digits) => digits.to_owned(),
+                                    None => format!("-{text}"),
+                                };
+                                V::from(serde_json::from_str::<Value>(&neg).map_err(|e| {
+                                    TemplateError(format!("cannot negate integer {text}: {e}"))
+                                })?)
+                            }
                         }
-                    }
-                },
-                other => return err(format!("cannot negate {other:?}")),
-            },
+                    },
+                    other => return err(format!("cannot negate {other:?}")),
+                }
+            }
             Expr::And(a, b) => {
                 let l = self.eval(a)?;
                 if l.truthy() { self.eval(b)? } else { l }
@@ -2047,17 +2274,18 @@ impl Renderer {
             .map(|(k, a)| Ok((k.clone(), self.eval(a)?)))
             .collect::<Result<_, _>>()?;
         for u in unpacks {
-            let V::J(Value::Object(m)) = self.eval(u)? else {
+            let uv = self.eval(u)?;
+            let VRef::J(Value::Object(m)) = uv.view() else {
                 return err("** argument must be a mapping");
             };
             for (k, v) in m {
-                if kwargs.iter().any(|(name, _)| *name == k) {
+                if kwargs.iter().any(|(name, _)| name == k) {
                     return err(format!(
                         "{k} given twice: two keyword arguments or a keyword argument and a ** \
                          mapping name one key"
                     ));
                 }
-                kwargs.push((k, V::J(v)));
+                kwargs.push((k.clone(), V::from(v.clone())));
             }
         }
         Ok((args, kwargs))
@@ -2138,7 +2366,7 @@ impl Renderer {
         self.frames.pop();
         self.floor = floor;
         let body = std::mem::replace(&mut self.out, out);
-        r.map(|_| V::J(Value::String(body)))
+        r.map(|_| V::from(Value::String(body)))
     }
 
     /// Binds the parameters in the frame [`Renderer::call_macro`] pushed (a
@@ -2159,13 +2387,13 @@ impl Renderer {
 
 /// A loop item bound to the loop's target names (unpacked when there are
 /// several).
-fn bind_targets(targets: &[String], item: Value) -> Result<HashMap<String, V>, TemplateError> {
+fn bind_targets(targets: &[String], item: &V) -> Result<HashMap<String, V>, TemplateError> {
     let mut frame = HashMap::new();
     if targets.len() == 1 {
-        frame.insert(targets[0].clone(), V::J(item));
+        frame.insert(targets[0].clone(), item.clone());
         return Ok(frame);
     }
-    let Value::Array(parts) = item else {
+    let VRef::J(Value::Array(parts)) = item.view() else {
         return err(format!("cannot unpack a non-sequence into {targets:?}"));
     };
     if parts.len() != targets.len() {
@@ -2175,7 +2403,7 @@ fn bind_targets(targets: &[String], item: Value) -> Result<HashMap<String, V>, T
         ));
     }
     for (t, p) in targets.iter().zip(parts) {
-        frame.insert(t.clone(), V::J(p));
+        frame.insert(t.clone(), V::from(p.clone()));
     }
     Ok(frame)
 }
@@ -2195,26 +2423,28 @@ fn namespace(args: Vec<V>, kwargs: Vec<(&str, V)>) -> Result<V, TemplateError> {
     let ns: Ns = Rc::new(RefCell::new(Vec::new()));
     match args.as_slice() {
         [] => {}
-        [V::J(Value::Object(m))] => {
-            for (k, v) in m {
-                ns_set(&ns, k, V::J(v.clone()));
+        [arg] => match arg.view() {
+            VRef::J(Value::Object(m)) => {
+                for (k, v) in m {
+                    ns_set(&ns, k, V::from(v.clone()));
+                }
             }
-        }
-        [V::J(Value::Array(pairs))] => {
-            for p in pairs {
-                let Some([Value::String(k), v]) = p.as_array().map(Vec::as_slice) else {
-                    return err(format!(
-                        "namespace() takes a mapping or a list of (string, value) pairs, got {p}"
-                    ));
-                };
-                ns_set(&ns, k, V::J(v.clone()));
+            VRef::J(Value::Array(pairs)) => {
+                for p in pairs {
+                    let Some([Value::String(k), v]) = p.as_array().map(Vec::as_slice) else {
+                        return err(format!(
+                            "namespace() takes a mapping or a list of (string, value) pairs, got {p}"
+                        ));
+                    };
+                    ns_set(&ns, k, V::from(v.clone()));
+                }
             }
-        }
-        [other] => {
-            return err(format!(
-                "namespace() takes a mapping or a list of pairs, not {other:?}"
-            ));
-        }
+            other => {
+                return err(format!(
+                    "namespace() takes a mapping or a list of pairs, not {other:?}"
+                ));
+            }
+        },
         _ => return err("namespace() takes at most 1 positional argument"),
     }
     for (k, v) in kwargs {
@@ -2250,24 +2480,24 @@ fn range(args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
 }
 
 fn as_i64(v: &V) -> Option<i64> {
-    match v {
-        V::J(Value::Number(n)) => n.as_i64(),
+    match v.view() {
+        VRef::J(Value::Number(n)) => n.as_i64(),
         _ => None,
     }
 }
 
 fn get_attr(o: &V, name: &str) -> V {
-    match o {
-        V::Ns(ns) => ns
+    match o.view() {
+        VRef::Ns(ns) => ns
             .borrow()
             .iter()
             .find(|(k, _)| k == name)
             .map_or(V::Undef, |(_, v)| v.clone()),
-        V::J(Value::Object(m)) => m.get(name).cloned().map_or(V::Undef, V::J),
-        V::Range(r) => match name {
-            "start" => V::J(Value::from(r.start)),
-            "stop" => V::J(Value::from(r.stop)),
-            "step" => V::J(Value::from(r.step)),
+        VRef::J(Value::Object(m)) => m.get(name).cloned().map_or(V::Undef, V::from),
+        VRef::Range(r) => match name {
+            "start" => V::from(Value::from(r.start)),
+            "stop" => V::from(Value::from(r.stop)),
+            "step" => V::from(Value::from(r.step)),
             _ => V::Undef,
         },
         _ => V::Undef,
@@ -2282,26 +2512,26 @@ fn position(i: i64, len: usize) -> Option<usize> {
 }
 
 fn index(o: &V, i: &V) -> V {
-    match (o, i) {
-        (V::J(Value::Object(m)), V::J(Value::String(k))) => {
-            m.get(k).cloned().map_or(V::Undef, V::J)
+    match (o.view(), i.view()) {
+        (VRef::J(Value::Object(m)), VRef::J(Value::String(k))) => {
+            m.get(k).cloned().map_or(V::Undef, V::from)
         }
-        (V::Ns(_), V::J(Value::String(k))) => get_attr(o, k),
-        (V::J(Value::String(s)), V::J(Value::Number(n))) => {
+        (VRef::Ns(_), VRef::J(Value::String(k))) => get_attr(o, k),
+        (VRef::J(Value::String(s)), VRef::J(Value::Number(n))) => {
             let Some(i) = n.as_i64() else { return V::Undef };
             position(i, s.chars().count())
                 .and_then(|i| s.chars().nth(i))
-                .map_or(V::Undef, |c| V::J(Value::String(c.to_string())))
+                .map_or(V::Undef, |c| V::from(Value::String(c.to_string())))
         }
-        (V::J(Value::Array(a)), V::J(Value::Number(n))) => {
+        (VRef::J(Value::Array(a)), VRef::J(Value::Number(n))) => {
             let Some(i) = n.as_i64() else { return V::Undef };
             position(i, a.len())
                 .map(|i| a[i].clone())
-                .map_or(V::Undef, V::J)
+                .map_or(V::Undef, V::from)
         }
-        (V::Range(r), V::J(Value::Number(n))) => {
+        (VRef::Range(r), VRef::J(Value::Number(n))) => {
             let Some(i) = n.as_i64() else { return V::Undef };
-            position(i, r.len()).map_or(V::Undef, |i| V::J(Value::from(r.item(i))))
+            position(i, r.len()).map_or(V::Undef, |i| V::from(Value::from(r.item(i))))
         }
         _ => V::Undef,
     }
@@ -2309,9 +2539,9 @@ fn index(o: &V, i: &V) -> V {
 
 /// A slice part's value: an integer, or `None` for `none` (as omitted).
 fn slice_bound(v: &V) -> Result<Option<i64>, TemplateError> {
-    match v {
-        V::J(Value::Null) => Ok(None),
-        V::J(Value::Number(n)) if n.is_i64() => Ok(n.as_i64()),
+    match v.view() {
+        VRef::J(Value::Null) => Ok(None),
+        VRef::J(Value::Number(n)) if n.is_i64() => Ok(n.as_i64()),
         other => err(format!(
             "slice indices must be integers or none, not {other:?}"
         )),
@@ -2350,16 +2580,16 @@ fn slice(o: &V, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> Result<V
         Some(0) => return err("slice step cannot be zero"),
         Some(s) => s,
     };
-    match o {
-        V::J(Value::Array(a)) => Ok(V::J(Value::Array(
+    match o.view() {
+        VRef::J(Value::Array(a)) => Ok(V::from(Value::Array(
             slice_positions(a.len(), lo, hi, step)
                 .into_iter()
                 .map(|i| a[i].clone())
                 .collect(),
         ))),
-        V::J(Value::String(s)) => {
+        VRef::J(Value::String(s)) => {
             let cs: Vec<char> = s.chars().collect();
-            Ok(V::J(Value::String(
+            Ok(V::from(Value::String(
                 slice_positions(cs.len(), lo, hi, step)
                     .into_iter()
                     .map(|i| cs[i])
@@ -2439,10 +2669,10 @@ fn positional(
 }
 
 fn call_method(o: &V, method: &str, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
-    Ok(match (o, method) {
-        (V::J(Value::Object(m)), "items" | "keys" | "values") => {
+    Ok(match (o.view(), method) {
+        (VRef::J(Value::Object(m)), "items" | "keys" | "values") => {
             positional(method, args, kwargs, 0)?;
-            V::J(Value::Array(match method {
+            V::from(Value::Array(match method {
                 "items" => m
                     .iter()
                     .map(|(k, v)| Value::Array(vec![Value::String(k.clone()), v.clone()]))
@@ -2451,31 +2681,31 @@ fn call_method(o: &V, method: &str, args: &[V], kwargs: &[(&str, V)]) -> Result<
                 _ => m.values().cloned().collect(),
             }))
         }
-        (V::J(Value::Object(m)), "get") => {
+        (VRef::J(Value::Object(m)), "get") => {
             positional(method, args, kwargs, 2)?;
-            let k = match args {
-                [V::J(Value::String(k))] | [V::J(Value::String(k)), _] => k,
-                [other] | [other, _] => {
+            let k = match args.first().map(V::view) {
+                Some(VRef::J(Value::String(k))) if args.len() <= 2 => k,
+                Some(other) if args.len() <= 2 => {
                     return err(format!("get() needs a string key, not {other:?}"));
                 }
                 _ => return err("get() takes 1 or 2 arguments"),
             };
             match m.get(k) {
-                Some(v) => V::J(v.clone()),
-                None => args.get(1).cloned().unwrap_or(V::J(Value::Null)),
+                Some(v) => V::from(v.clone()),
+                None => args.get(1).cloned().unwrap_or_else(|| V::from(Value::Null)),
             }
         }
-        (V::J(Value::String(s)), "strip" | "lstrip" | "rstrip") => {
+        (VRef::J(Value::String(s)), "strip" | "lstrip" | "rstrip") => {
             positional(method, args, kwargs, 1)?;
             // Python's rule: no argument (or `none`) strips whitespace, a string
             // strips any of its characters.
-            let set: Option<Vec<char>> = match args.first() {
-                None | Some(V::J(Value::Null)) => None,
-                Some(V::J(Value::String(c))) => Some(c.chars().collect()),
+            let set: Option<Vec<char>> = match args.first().map(V::view) {
+                None | Some(VRef::J(Value::Null)) => None,
+                Some(VRef::J(Value::String(c))) => Some(c.chars().collect()),
                 Some(other) => return err(format!("{method}() takes a string, not {other:?}")),
             };
             let strips = |c: char| set.as_ref().map_or(py_space(c), |s| s.contains(&c));
-            V::J(Value::String(
+            V::from(Value::String(
                 match method {
                     "strip" => s.trim_matches(strips),
                     "lstrip" => s.trim_start_matches(strips),
@@ -2484,18 +2714,18 @@ fn call_method(o: &V, method: &str, args: &[V], kwargs: &[(&str, V)]) -> Result<
                 .to_owned(),
             ))
         }
-        (V::J(Value::String(s)), "split") => {
+        (VRef::J(Value::String(s)), "split") => {
             let given = bind_args("split()", ["sep", "maxsplit"], args, kwargs)?;
-            V::J(Value::Array(
+            V::from(Value::Array(
                 split(s, given[0], given[1])?
                     .into_iter()
                     .map(Value::String)
                     .collect(),
             ))
         }
-        (V::J(Value::String(s)), "startswith" | "endswith") => {
+        (VRef::J(Value::String(s)), "startswith" | "endswith") => {
             positional(method, args, kwargs, 3)?;
-            let Some(V::J(Value::String(affix))) = args.first() else {
+            let Some(VRef::J(Value::String(affix))) = args.first().map(V::view) else {
                 return err(format!("{method}() takes a string, not {:?}", args.first()));
             };
             let bound = |i: usize| {
@@ -2504,7 +2734,7 @@ fn call_method(o: &V, method: &str, args: &[V], kwargs: &[(&str, V)]) -> Result<
                     .transpose()
                     .map(Option::flatten)
             };
-            V::J(Value::Bool(tail_match(
+            V::from(Value::Bool(tail_match(
                 s,
                 affix,
                 bound(1)?,
@@ -2512,7 +2742,9 @@ fn call_method(o: &V, method: &str, args: &[V], kwargs: &[(&str, V)]) -> Result<
                 method == "endswith",
             )))
         }
-        (V::J(Value::String(s)), "format") => V::J(Value::String(str_format(s, args, kwargs)?)),
+        (VRef::J(Value::String(s)), "format") => {
+            V::from(Value::String(str_format(s, args, kwargs)?))
+        }
         (other, m) => return err(format!("no method {m}() on {other:?}")),
     })
 }
@@ -2639,6 +2871,13 @@ fn str_format(s: &str, args: &[V], kwargs: &[(&str, V)]) -> Result<String, Templ
 /// `affix`, by character, where a start past the end matches nothing, not
 /// even an empty affix.
 fn tail_match(s: &str, affix: &str, start: Option<i64>, end: Option<i64>, at_end: bool) -> bool {
+    if start.is_none() && end.is_none() {
+        return if at_end {
+            s.ends_with(affix)
+        } else {
+            s.starts_with(affix)
+        };
+    }
     let cs: Vec<char> = s.chars().collect();
     let a: Vec<char> = affix.chars().collect();
     let len = i64::try_from(cs.len()).unwrap_or(i64::MAX);
@@ -2658,9 +2897,9 @@ fn tail_match(s: &str, affix: &str, start: Option<i64>, end: Option<i64>, at_end
 /// runs of whitespace with the ends' whitespace dropped when `sep` is absent
 /// or `none`; at most `maxsplit` splits when it is given and not negative.
 fn split(s: &str, sep: Option<&V>, maxsplit: Option<&V>) -> Result<Vec<String>, TemplateError> {
-    let max = match maxsplit {
+    let max = match maxsplit.map(V::view) {
         None => None,
-        Some(V::J(Value::Number(n))) if n.is_i64() => {
+        Some(VRef::J(Value::Number(n))) if n.is_i64() => {
             n.as_i64().and_then(|m| usize::try_from(m).ok())
         }
         Some(other) => {
@@ -2669,10 +2908,10 @@ fn split(s: &str, sep: Option<&V>, maxsplit: Option<&V>) -> Result<Vec<String>, 
             ));
         }
     };
-    match sep {
-        None | Some(V::J(Value::Null)) => Ok(split_whitespace(s, max)),
-        Some(V::J(Value::String(sep))) if sep.is_empty() => err("split(): empty separator"),
-        Some(V::J(Value::String(sep))) => Ok(match max {
+    match sep.map(V::view) {
+        None | Some(VRef::J(Value::Null)) => Ok(split_whitespace(s, max)),
+        Some(VRef::J(Value::String(sep))) if sep.is_empty() => err("split(): empty separator"),
+        Some(VRef::J(Value::String(sep))) => Ok(match max {
             Some(m) => s
                 .splitn(m.saturating_add(1), sep.as_str())
                 .map(str::to_owned)
@@ -2710,7 +2949,7 @@ fn filter(
 ) -> Result<V, TemplateError> {
     if name == "tojson" {
         let style = tojson_style(args, kwargs, floats)?;
-        return Ok(V::J(Value::String(
+        return Ok(V::from(Value::String(
             style.dumps(&v.into_json(JsonUse::ToJson)?),
         )));
     }
@@ -2743,49 +2982,50 @@ fn filter(
         return err(format!("|{name} takes no arguments"));
     }
     Ok(match name {
-        "from_json" => match v {
-            V::J(Value::String(s)) => V::J(
-                serde_json::from_str(&s).map_err(|e| TemplateError(format!("from_json: {e}")))?,
+        "from_json" => match v.view() {
+            VRef::J(Value::String(s)) => V::from(
+                serde_json::from_str::<Value>(s)
+                    .map_err(|e| TemplateError(format!("from_json: {e}")))?,
             ),
             other => return err(format!("from_json on a non-string {other:?}")),
         },
-        "length" | "count" => V::J(Value::from(match &v {
-            V::J(Value::Array(a)) => a.len(),
-            V::J(Value::Object(o)) => o.len(),
-            V::J(Value::String(s)) => s.chars().count(),
-            V::Range(r) => r.len(),
+        "length" | "count" => V::from(Value::from(match v.view() {
+            VRef::J(Value::Array(a)) => a.len(),
+            VRef::J(Value::Object(o)) => o.len(),
+            VRef::J(Value::String(s)) => s.chars().count(),
+            VRef::Range(r) => r.len(),
             // jinja2's Undefined has length 0.
-            V::Undef => 0,
+            VRef::Undef => 0,
             other => {
                 let kind = match other {
-                    V::J(Value::Null) => "none",
-                    V::J(Value::Bool(_)) => "bool",
-                    V::J(Value::Number(n)) if n.is_f64() => "float",
-                    V::J(_) => "int",
-                    V::Ns(_) => "namespace",
+                    VRef::J(Value::Null) => "none",
+                    VRef::J(Value::Bool(_)) => "bool",
+                    VRef::J(Value::Number(n)) if n.is_f64() => "float",
+                    VRef::J(_) => "int",
+                    VRef::Ns(_) => "namespace",
                     _ => "macro",
                 };
                 return err(format!("|{name}: {kind} has no length"));
             }
         })),
         // jinja2's `do_items`: a mapping's pairs, nothing for undefined.
-        "items" => V::J(Value::Array(match v {
-            V::J(Value::Object(m)) => m
-                .into_iter()
-                .map(|(k, v)| Value::Array(vec![Value::String(k), v]))
+        "items" => V::from(Value::Array(match v.view() {
+            VRef::J(Value::Object(m)) => m
+                .iter()
+                .map(|(k, v)| Value::Array(vec![Value::String(k.clone()), v.clone()]))
                 .collect(),
-            V::Undef => Vec::new(),
+            VRef::Undef => Vec::new(),
             other => return err(format!("|items needs a mapping, not {other:?}")),
         })),
-        "trim" => V::J(Value::String(to_str(&v)?.trim_matches(py_space).to_owned())),
+        "trim" => V::from(Value::String(to_str(&v)?.trim_matches(py_space).to_owned())),
         // No autoescape, so jinja2's `Markup(value)`: the value's `str()`.
-        "string" | "safe" => V::J(Value::String(to_str(&v)?)),
-        "lower" => V::J(Value::String(to_str(&v)?.to_lowercase())),
-        "upper" => V::J(Value::String(to_str(&v)?.to_uppercase())),
-        "capitalize" => V::J(Value::String(capitalize(&to_str(&v)?)?)),
+        "string" | "safe" => V::from(Value::String(to_str(&v)?)),
+        "lower" => V::from(Value::String(to_str(&v)?.to_lowercase())),
+        "upper" => V::from(Value::String(to_str(&v)?.to_uppercase())),
+        "capitalize" => V::from(Value::String(capitalize(&to_str(&v)?)?)),
         // jinja2's `do_list`: `list(value)` — a sequence's copy, a string's characters, a
         // mapping's keys, a range's items.
-        "list" => V::J(Value::Array(match elements(v) {
+        "list" => V::from(Value::Array(match elements(v) {
             Ok(items) => items,
             Err(V::Undef) => return err("|list of an undefined value is an error".to_owned()),
             Err(other) => {
@@ -2808,17 +3048,17 @@ fn borrowed(kwargs: &[(String, V)]) -> Vec<(&str, V)> {
 
 /// What a value is, for an error's "not …".
 fn kind_of(v: &V) -> &'static str {
-    match v {
-        V::Undef => "an undefined value",
-        V::J(Value::Null) => "none",
-        V::J(Value::Bool(_)) => "a bool",
-        V::J(Value::Number(_)) => "a number",
-        V::J(Value::String(_)) => "a string",
-        V::J(Value::Array(_)) => "a list",
-        V::J(Value::Object(_)) => "an object",
-        V::Ns(_) => "a namespace",
-        V::Range(_) => "a range",
-        V::Macro(_) => "a macro",
+    match v.view() {
+        VRef::Undef => "an undefined value",
+        VRef::J(Value::Null) => "none",
+        VRef::J(Value::Bool(_)) => "a bool",
+        VRef::J(Value::Number(_)) => "a number",
+        VRef::J(Value::String(_)) => "a string",
+        VRef::J(Value::Array(_)) => "a list",
+        VRef::J(Value::Object(_)) => "an object",
+        VRef::Ns(_) => "a namespace",
+        VRef::Range(_) => "a range",
+        VRef::Macro(_) => "a macro",
     }
 }
 
@@ -2832,20 +3072,23 @@ fn dict(args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
         return err("dict() takes at most 1 positional argument");
     }
     let mut out = Map::new();
-    match args.first() {
-        Some(V::J(Value::Object(m))) => out.extend(m.iter().map(|(k, v)| (k.clone(), v.clone()))),
-        Some(other) => {
-            return err(format!(
-                "dict() argument must be a mapping, not {}",
-                kind_of(other)
-            ));
+    if let Some(arg) = args.first() {
+        match arg.view() {
+            VRef::J(Value::Object(m)) => {
+                out.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            _ => {
+                return err(format!(
+                    "dict() argument must be a mapping, not {}",
+                    kind_of(arg)
+                ));
+            }
         }
-        None => {}
     }
     for (k, v) in kwargs {
         out.insert((*k).to_owned(), v.clone().into_json(JsonUse::Element)?);
     }
-    Ok(V::J(Value::Object(out)))
+    Ok(V::from(Value::Object(out)))
 }
 
 /// jinja2's `map(attribute='a.b')`: each item's attribute, as [`attribute_of`] reads it. The
@@ -2863,7 +3106,7 @@ fn map_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError
         return err("|map needs attribute=");
     };
     let path = attribute_path("map", attr)?;
-    let items = elements(v).map_err(|other| {
+    let items = for_items(v).map_err(|other| {
         TemplateError(format!(
             "|map needs a list, a mapping, a string or a range, not {}",
             kind_of(&other)
@@ -2871,7 +3114,7 @@ fn map_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError
     })?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        match attribute_of("map", &path, V::J(item))? {
+        match attribute_of("map", &path, item)? {
             V::Undef => {
                 let spelled: Vec<String> = path.iter().map(Step::label).collect();
                 return err(format!(
@@ -2882,7 +3125,7 @@ fn map_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError
             v => out.push(v.into_json(JsonUse::Element)?),
         }
     }
-    Ok(V::J(Value::Array(out)))
+    Ok(V::from(Value::Array(out)))
 }
 
 /// jinja2's `unique`: each item once, at its first place, two items one where `==` says so
@@ -2903,14 +3146,11 @@ fn unique_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateEr
         if matches!(item, Value::Array(_) | Value::Object(_)) {
             return err(format!("|unique: {item} is not a value Python can hash"));
         }
-        if !out
-            .iter()
-            .any(|kept| eq(&V::J(kept.clone()), &V::J(item.clone())))
-        {
+        if !out.iter().any(|kept| json_eq(kept, &item)) {
             out.push(item);
         }
     }
-    Ok(V::J(Value::Array(out)))
+    Ok(V::from(Value::Array(out)))
 }
 
 /// Bind positional and keyword arguments once, retaining references to the values.
@@ -2939,19 +3179,33 @@ fn bind_args<'a, const N: usize>(
 /// integers. Any other value comes back as the error, for the caller to name.
 fn elements(v: V) -> Result<Vec<Value>, V> {
     match v {
-        V::J(Value::Array(a)) => Ok(a),
-        V::J(Value::Object(m)) => Ok(m.into_iter().map(|(k, _)| Value::String(k)).collect()),
-        V::J(Value::String(s)) => Ok(s.chars().map(|c| Value::String(c.to_string())).collect()),
-        V::Range(r) => Ok(r.items()),
-        other => Err(other),
+        V::Val(Value::Array(a)) => Ok(a),
+        V::Shared(arc) if arc.is_array() => match Arc::unwrap_or_clone(arc) {
+            Value::Array(a) => Ok(a),
+            _ => unreachable!("checked to be an array"),
+        },
+        other => match other.view() {
+            VRef::J(Value::Object(m)) => Ok(m.keys().cloned().map(Value::String).collect()),
+            VRef::J(Value::String(s)) => {
+                Ok(s.chars().map(|c| Value::String(c.to_string())).collect())
+            }
+            VRef::Range(r) => Ok(r.items()),
+            _ => Err(other),
+        },
     }
+}
+
+/// Items for `for` / `|map` wrapped as `V` so loop bindings and filter probes share large
+/// subtrees via `Arc` rather than deep-cloning on every variable read.
+fn for_items(v: V) -> Result<Vec<V>, V> {
+    elements(v).map(|items| items.into_iter().map(V::from).collect())
 }
 
 /// `join(d='')` without autoescape: Python's `str()` of each item of a sequence (a mapping's keys,
 /// a string's characters; nothing for undefined), the separator's `str()` between them.
 fn join_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
     let slots = bind_args("|join", ["d", "attribute"], args, kwargs)?;
-    if slots[1].is_some_and(|a| !matches!(a, V::J(Value::Null))) {
+    if slots[1].is_some_and(|a| !matches!(a.view(), VRef::J(Value::Null))) {
         return err("|join: attribute is not supported");
     }
     let sep = slots[0].map(to_str).transpose()?.unwrap_or_default();
@@ -2969,9 +3223,9 @@ fn join_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateErro
         if i > 0 {
             out.push_str(&sep);
         }
-        V::J(item).render(&mut out)?;
+        V::from(item).render(&mut out)?;
     }
-    Ok(V::J(Value::String(out)))
+    Ok(V::from(Value::String(out)))
 }
 
 /// One step of an attribute path.
@@ -2992,8 +3246,8 @@ impl Step {
 /// jinja2's `make_attrgetter` parts: a string splits at its dots, each part a position when it is
 /// all digits; an integer is one position.
 fn attribute_path(filter: &str, attr: &V) -> Result<Vec<Step>, TemplateError> {
-    match attr {
-        V::J(Value::String(s)) => s
+    match attr.view() {
+        VRef::J(Value::String(s)) => s
             .split('.')
             .map(|part| {
                 if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
@@ -3005,7 +3259,9 @@ fn attribute_path(filter: &str, attr: &V) -> Result<Vec<Step>, TemplateError> {
                 }
             })
             .collect(),
-        V::J(Value::Number(n)) if n.is_i64() => Ok(vec![Step::Pos(n.as_i64().expect("integer"))]),
+        VRef::J(Value::Number(n)) if n.is_i64() => {
+            Ok(vec![Step::Pos(n.as_i64().expect("integer"))])
+        }
         other => err(format!(
             "|{filter}: the attribute must be a string or an integer, not {other:?}"
         )),
@@ -3027,8 +3283,8 @@ fn attribute_of(filter: &str, path: &[Step], item: V) -> Result<V, TemplateError
             ));
         }
         at = match step {
-            Step::Key(k) => index(&at, &V::J(Value::String(k.clone()))),
-            Step::Pos(p) => index(&at, &V::J(Value::from(*p))),
+            Step::Key(k) => index(&at, &V::from(Value::String(k.clone()))),
+            Step::Pos(p) => index(&at, &V::from(Value::from(*p))),
         };
     }
     Ok(at)
@@ -3055,14 +3311,16 @@ fn select_filter(v: V, name: &str, args: &[V], kwargs: &[(&str, V)]) -> Result<V
     };
     let (test_name, test_args) = match rest {
         [] => (None, rest),
-        [V::J(Value::String(t)), more @ ..] => (Some(t.as_str()), more),
-        [other, ..] => {
-            return err(format!(
-                "|{name}: the test name must be a string, not {other:?}"
-            ));
-        }
+        [first, more @ ..] => match first.view() {
+            VRef::J(Value::String(t)) => (Some(t.as_str()), more),
+            other => {
+                return err(format!(
+                    "|{name}: the test name must be a string, not {other:?}"
+                ));
+            }
+        },
     };
-    let items = elements(v).map_err(|other| {
+    let items = for_items(v).map_err(|other| {
         TemplateError(format!(
             "|{name} needs a list, a mapping, a string or a range, not {other:?}"
         ))
@@ -3070,18 +3328,18 @@ fn select_filter(v: V, name: &str, args: &[V], kwargs: &[(&str, V)]) -> Result<V
     let mut kept = Vec::new();
     for item in items {
         let probe = match &path {
-            Some(path) => attribute_of(name, path, V::J(item.clone()))?,
-            None => V::J(item.clone()),
+            Some(path) => attribute_of(name, path, item.clone())?,
+            None => item.clone(),
         };
         let passes = match test_name {
             Some(t) => test(&probe, t, test_args)?,
             None => probe.truthy(),
         };
         if passes == keep {
-            kept.push(item);
+            kept.push(item.into_json(JsonUse::Element)?);
         }
     }
-    Ok(V::J(Value::Array(kept)))
+    Ok(V::from(Value::Array(kept)))
 }
 
 /// `replace(old, new, count=None)` without autoescape: Python's `str()` on
@@ -3090,10 +3348,10 @@ fn replace_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateE
     let slots = bind_args("|replace", ["old", "new", "count"], args, kwargs)?;
     let old = slots[0].ok_or_else(|| TemplateError("|replace requires old".into()))?;
     let new = slots[1].ok_or_else(|| TemplateError("|replace requires new".into()))?;
-    let count = match slots[2] {
-        None | Some(V::J(Value::Null)) => usize::MAX,
-        Some(V::J(Value::Bool(b))) => usize::from(*b),
-        Some(V::J(Value::Number(n))) if n.is_i64() => {
+    let count = match slots[2].map(V::view) {
+        None | Some(VRef::J(Value::Null)) => usize::MAX,
+        Some(VRef::J(Value::Bool(b))) => usize::from(*b),
+        Some(VRef::J(Value::Number(n))) if n.is_i64() => {
             usize::try_from(n.as_i64().expect("integer")).unwrap_or(usize::MAX)
         }
         Some(other) => {
@@ -3102,24 +3360,24 @@ fn replace_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateE
             ));
         }
     };
-    let old = match old {
-        V::J(Value::String(s)) => Cow::Borrowed(s.as_str()),
-        other => Cow::Owned(to_str(other)?),
+    let old = match old.view() {
+        VRef::J(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        _ => Cow::Owned(to_str(old)?),
     };
-    let new = match new {
-        V::J(Value::String(s)) => Cow::Borrowed(s.as_str()),
-        other => Cow::Owned(to_str(other)?),
+    let new = match new.view() {
+        VRef::J(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        _ => Cow::Owned(to_str(new)?),
     };
-    let s = match v {
-        V::J(Value::String(s)) => s,
-        other => to_str(&other)?,
+    let s = match v.view() {
+        VRef::J(Value::String(s)) => s.clone(),
+        _ => to_str(&v)?,
     };
     if count == 0 || old == new {
-        return Ok(V::J(Value::String(s)));
+        return Ok(V::from(Value::String(s)));
     }
     let mut matches = s.match_indices(old.as_ref()).take(count);
     let Some((first, matched)) = matches.next() else {
-        return Ok(V::J(Value::String(s)));
+        return Ok(V::from(Value::String(s)));
     };
     let mut out = String::with_capacity(s.len());
     out.push_str(&s[..first]);
@@ -3131,23 +3389,23 @@ fn replace_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateE
         end = start + matched.len();
     }
     out.push_str(&s[end..]);
-    Ok(V::J(Value::String(out)))
+    Ok(V::from(Value::String(out)))
 }
 
 /// jinja2's `default(default_value='', boolean=False)`: the value, or the
 /// default when the value is undefined (or, under `boolean`, false).
 fn default_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
     let slots = bind_args("|default", ["default_value", "boolean"], args, kwargs)?;
-    let boolean = match slots[1] {
+    let boolean = match slots[1].map(V::view) {
         None => false,
-        Some(V::J(Value::Bool(b))) => *b,
+        Some(VRef::J(Value::Bool(b))) => *b,
         Some(other) => return err(format!("|default: boolean is {other:?}, not a bool")),
     };
     let missing = matches!(v, V::Undef) || (boolean && !v.truthy());
     Ok(match (missing, slots[0]) {
         (false, _) => v,
         (true, Some(d)) => d.clone(),
-        (true, None) => V::J(Value::String(String::new())),
+        (true, None) => V::from(Value::String(String::new())),
     })
 }
 
@@ -3156,19 +3414,19 @@ fn default_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateE
 /// neither, is the default.
 fn int_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
     let slots = bind_args("|int", ["default", "base"], args, kwargs)?;
-    if slots[1].is_some_and(|b| !matches!(b, V::J(v) if v.as_i64() == Some(10))) {
+    if slots[1].is_some_and(|b| !matches!(b.view(), VRef::J(v) if v.as_i64() == Some(10))) {
         return err("|int: only base 10 is supported");
     }
-    let default = slots[0].cloned().unwrap_or(V::J(Value::from(0)));
+    let default = slots[0].cloned().unwrap_or_else(|| V::from(Value::from(0)));
     let truncated = |f: f64| -> Option<Value> {
         // Python's int() of a float: the integer part, exactly (an infinity or a NaN is an error).
         (f.is_finite() && f.abs() < 9.2e18).then(|| Value::from(f.trunc() as i64))
     };
-    let got = match &v {
-        V::J(Value::Bool(b)) => Some(Value::from(i64::from(*b))),
-        V::J(Value::Number(n)) if !n.is_f64() => Some(Value::Number(n.clone())),
-        V::J(Value::Number(n)) => truncated(float(n)),
-        V::J(Value::String(s)) => {
+    let got = match v.view() {
+        VRef::J(Value::Bool(b)) => Some(Value::from(i64::from(*b))),
+        VRef::J(Value::Number(n)) if !n.is_f64() => Some(Value::Number(n.clone())),
+        VRef::J(Value::Number(n)) => truncated(float(n)),
+        VRef::J(Value::String(s)) => {
             let t = s.trim_matches(py_space);
             t.parse::<i64>()
                 .ok()
@@ -3177,22 +3435,24 @@ fn int_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError
         }
         _ => None,
     };
-    Ok(got.map_or(default, V::J))
+    Ok(got.map_or(default, V::from))
 }
 
 /// `float(default=0.0)` as jinja2's `do_float`: a number as a float, a string as Python's
 /// `float(str)`; any other value, and a string that is no float, is the default.
 fn float_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
     let slots = bind_args("|float", ["default"], args, kwargs)?;
-    let default = slots[0].cloned().unwrap_or(V::J(Value::from(0.0)));
-    let got = match &v {
-        V::J(Value::Bool(b)) => Some(f64::from(u8::from(*b))),
-        V::J(Value::Number(n)) => Some(float(n)),
-        V::J(Value::String(s)) => s.trim_matches(py_space).parse::<f64>().ok(),
+    let default = slots[0]
+        .cloned()
+        .unwrap_or_else(|| V::from(Value::from(0.0)));
+    let got = match v.view() {
+        VRef::J(Value::Bool(b)) => Some(f64::from(u8::from(*b))),
+        VRef::J(Value::Number(n)) => Some(float(n)),
+        VRef::J(Value::String(s)) => s.trim_matches(py_space).parse::<f64>().ok(),
         _ => None,
     };
     match got {
-        Some(f) if f.is_finite() => Ok(V::J(Value::from(f))),
+        Some(f) if f.is_finite() => Ok(V::from(Value::from(f))),
         Some(f) => err(format!("|float: {f} is not a finite number")),
         None => Ok(default),
     }
@@ -3209,7 +3469,7 @@ fn sort_order(
         (Value::String(x), Value::String(y)) if case_sensitive => Ok(x.cmp(y)),
         (Value::String(x), Value::String(y)) => Ok(x.to_lowercase().cmp(&y.to_lowercase())),
         (Value::Number(_) | Value::Bool(_), Value::Number(_) | Value::Bool(_)) => {
-            numeric_cmp(&V::J(a.clone()), &V::J(b.clone()))
+            numeric_cmp_json(a, b)
                 .ok_or_else(|| TemplateError("|sort: the numbers are not comparable".into()))
         }
         _ => err(format!("|sort cannot order {a} and {b}")),
@@ -3230,9 +3490,9 @@ fn sort_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateErro
         Ok(items) => items,
         Err(other) => return err(format!("|sort needs a list or a mapping, not {other:?}")),
     };
-    let attribute = match slots[2] {
-        None | Some(V::J(Value::Null)) => None,
-        Some(V::J(a @ (Value::String(_) | Value::Number(_)))) => Some(a.clone()),
+    let attribute = match slots[2].map(V::view) {
+        None | Some(VRef::J(Value::Null)) => None,
+        Some(VRef::J(a @ (Value::String(_) | Value::Number(_)))) => Some(a.clone()),
         Some(other) => return err(format!("|sort: attribute is {other:?}")),
     };
     let key = |item: &Value| -> Result<Value, TemplateError> {
@@ -3266,7 +3526,7 @@ fn sort_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateErro
     if flag(0) {
         keyed.reverse();
     }
-    Ok(V::J(Value::Array(
+    Ok(V::from(Value::Array(
         keyed.into_iter().map(|(_, i)| i).collect(),
     )))
 }
@@ -3280,13 +3540,13 @@ fn dictsort_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, Template
         args,
         kwargs,
     )?;
-    let V::J(Value::Object(m)) = v else {
+    let VRef::J(Value::Object(m)) = v.view() else {
         return err(format!("|dictsort needs a mapping, not {v:?}"));
     };
-    let by_value = match slots[1] {
+    let by_value = match slots[1].map(V::view) {
         None => false,
-        Some(V::J(Value::String(s))) if s == "key" => false,
-        Some(V::J(Value::String(s))) if s == "value" => true,
+        Some(VRef::J(Value::String(s))) if s == "key" => false,
+        Some(VRef::J(Value::String(s))) if s == "value" => true,
         Some(other) => {
             return err(format!(
                 "|dictsort: by is {other:?}, not \"key\" or \"value\""
@@ -3294,7 +3554,7 @@ fn dictsort_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, Template
         }
     };
     let case_sensitive = slots[0].is_some_and(V::truthy);
-    let mut pairs: Vec<(String, Value)> = m.into_iter().collect();
+    let mut pairs: Vec<(String, Value)> = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut fault = None;
     pairs.sort_by(|(ka, va), (kb, vb)| {
         let order = if by_value {
@@ -3317,7 +3577,7 @@ fn dictsort_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, Template
     if slots[2].is_some_and(V::truthy) {
         pairs.reverse();
     }
-    Ok(V::J(Value::Array(
+    Ok(V::from(Value::Array(
         pairs
             .into_iter()
             .map(|(k, v)| Value::Array(vec![Value::String(k), v]))
@@ -3363,7 +3623,7 @@ fn test(v: &V, name: &str, args: &[V]) -> Result<bool, TemplateError> {
                 args.len()
             ));
         };
-        return Ok(eq(&binop(v, BinOp::Mod, num)?, &V::J(Value::from(0))));
+        return Ok(eq(&binop(v, BinOp::Mod, num)?, &V::from(Value::from(0))));
     }
     if name == "sameas" {
         let [other] = args else {
@@ -3375,9 +3635,12 @@ fn test(v: &V, name: &str, args: &[V]) -> Result<bool, TemplateError> {
         // Identity, as Python's `is` on the values a template compares by it: the booleans and
         // `none`; a number, a string or a container is never the same object as another value.
         return Ok(matches!(
-            (v, other),
-            (V::J(Value::Bool(a)), V::J(Value::Bool(b))) if a == b
-        ) || matches!((v, other), (V::J(Value::Null), V::J(Value::Null))));
+            (v.view(), other.view()),
+            (VRef::J(Value::Bool(a)), VRef::J(Value::Bool(b))) if a == b
+        ) || matches!(
+            (v.view(), other.view()),
+            (VRef::J(Value::Null), VRef::J(Value::Null))
+        ));
     }
     if !args.is_empty() {
         return err(format!("`is {name}` takes no argument"));
@@ -3385,27 +3648,29 @@ fn test(v: &V, name: &str, args: &[V]) -> Result<bool, TemplateError> {
     Ok(match name {
         "defined" => !matches!(v, V::Undef),
         "undefined" => matches!(v, V::Undef),
-        "none" => matches!(v, V::J(Value::Null)),
+        "none" => matches!(v.view(), VRef::J(Value::Null)),
         // Identity with the boolean, as jinja2's: `0 is false` is false.
-        "true" => matches!(v, V::J(Value::Bool(true))),
-        "false" => matches!(v, V::J(Value::Bool(false))),
-        "string" => matches!(v, V::J(Value::String(_))),
+        "true" => matches!(v.view(), VRef::J(Value::Bool(true))),
+        "false" => matches!(v.view(), VRef::J(Value::Bool(false))),
+        "string" => matches!(v.view(), VRef::J(Value::String(_))),
         // Python's `bool` is a `Number`.
-        "number" => matches!(v, V::J(Value::Number(_) | Value::Bool(_))),
-        "boolean" => matches!(v, V::J(Value::Bool(_))),
+        "number" => matches!(v.view(), VRef::J(Value::Number(_) | Value::Bool(_))),
+        "boolean" => matches!(v.view(), VRef::J(Value::Bool(_))),
         "odd" | "even" => {
-            let rem = binop(v, BinOp::Mod, &V::J(Value::from(2)))?;
-            eq(&rem, &V::J(Value::from(i32::from(name == "odd"))))
+            let rem = binop(v, BinOp::Mod, &V::from(Value::from(2)))?;
+            eq(&rem, &V::from(Value::from(i32::from(name == "odd"))))
         }
-        "mapping" => matches!(v, V::J(Value::Object(_))),
+        "mapping" => matches!(v.view(), VRef::J(Value::Object(_))),
         // jinja2's `integer` is an `int` that is no boolean; its `float` is a number JSON spelled
         // with a fraction or an exponent.
-        "integer" => matches!(v, V::J(Value::Number(_))) && integer_text(v).is_some(),
-        "float" => matches!(v, V::J(Value::Number(n)) if n.is_f64()),
+        "integer" => matches!(v.view(), VRef::J(Value::Number(_))) && integer_text(v).is_some(),
+        "float" => matches!(v.view(), VRef::J(Value::Number(n)) if n.is_f64()),
         // jinja2's Undefined has a length and items; a namespace has neither.
         "sequence" | "iterable" => matches!(
-            v,
-            V::J(Value::Array(_) | Value::String(_) | Value::Object(_)) | V::Range(_) | V::Undef
+            v.view(),
+            VRef::J(Value::Array(_) | Value::String(_) | Value::Object(_))
+                | VRef::Range(_)
+                | VRef::Undef
         ),
         other => return err(format!("unsupported test `is {other}`")),
     })
@@ -3413,26 +3678,38 @@ fn test(v: &V, name: &str, args: &[V]) -> Result<bool, TemplateError> {
 
 /// A number or a boolean as Python's `int`, when it is one.
 fn py_int(v: &V) -> Option<i64> {
+    v.as_json().and_then(py_int_json)
+}
+
+fn py_int_json(v: &Value) -> Option<i64> {
     match v {
-        V::J(Value::Number(n)) => n.as_i64(),
-        V::J(Value::Bool(b)) => Some(i64::from(*b)),
+        Value::Number(n) => n.as_i64(),
+        Value::Bool(b) => Some(i64::from(*b)),
         _ => None,
     }
 }
 
 fn num(v: &V) -> Option<f64> {
+    v.as_json().and_then(num_json)
+}
+
+fn num_json(v: &Value) -> Option<f64> {
     match v {
-        V::J(Value::Number(n)) => Some(float(n)),
-        V::J(Value::Bool(b)) => Some(f64::from(u8::from(*b))),
+        Value::Number(n) => Some(float(n)),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
         _ => None,
     }
 }
 
 /// An integer's exact decimal digits, including Python's integer booleans.
 fn integer_text(v: &V) -> Option<String> {
+    v.as_json().and_then(integer_text_json)
+}
+
+fn integer_text_json(v: &Value) -> Option<String> {
     match v {
-        V::J(Value::Bool(b)) => Some(u8::from(*b).to_string()),
-        V::J(Value::Number(n)) => {
+        Value::Bool(b) => Some(u8::from(*b).to_string()),
+        Value::Number(n) => {
             let text = n.to_string();
             (!text.contains(['.', 'e', 'E'])).then_some(text)
         }
@@ -3442,6 +3719,10 @@ fn integer_text(v: &V) -> Option<String> {
 
 /// Numeric comparison without rounding an integer through `f64`.
 fn numeric_cmp(a: &V, b: &V) -> Option<std::cmp::Ordering> {
+    numeric_cmp_json(a.as_json()?, b.as_json()?)
+}
+
+fn numeric_cmp_json(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     fn decimal_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         let x = a.trim_start_matches('-').trim_start_matches('0');
         let y = b.trim_start_matches('-').trim_start_matches('0');
@@ -3458,13 +3739,13 @@ fn numeric_cmp(a: &V, b: &V) -> Option<std::cmp::Ordering> {
             }
         }
     }
-    if let Some((x, y)) = py_int(a).zip(py_int(b)) {
+    if let Some((x, y)) = py_int_json(a).zip(py_int_json(b)) {
         return Some(x.cmp(&y));
     }
-    match (integer_text(a), integer_text(b)) {
+    match (integer_text_json(a), integer_text_json(b)) {
         (Some(x), Some(y)) => Some(decimal_cmp(&x, &y)),
         (Some(x), None) => {
-            let y = num(b)?;
+            let y = num_json(b)?;
             if y.is_infinite() {
                 return Some(if y.is_sign_positive() {
                     std::cmp::Ordering::Less
@@ -3479,8 +3760,8 @@ fn numeric_cmp(a: &V, b: &V) -> Option<std::cmp::Ordering> {
                 ord
             })
         }
-        (None, Some(_)) => numeric_cmp(b, a).map(std::cmp::Ordering::reverse),
-        (None, None) => num(a)?.partial_cmp(&num(b)?),
+        (None, Some(_)) => numeric_cmp_json(b, a).map(std::cmp::Ordering::reverse),
+        (None, None) => num_json(a)?.partial_cmp(&num_json(b)?),
     }
 }
 
@@ -3488,10 +3769,9 @@ fn numeric_cmp(a: &V, b: &V) -> Option<std::cmp::Ordering> {
 /// equals a float of the same value, and lists and dicts compare by item
 /// (a dict regardless of key order).
 fn json_eq(a: &Value, b: &Value) -> bool {
-    let (x, y) = (V::J(a.clone()), V::J(b.clone()));
     match (a, b) {
         (Value::Number(_) | Value::Bool(_), Value::Number(_) | Value::Bool(_)) => {
-            numeric_cmp(&x, &y).is_some_and(std::cmp::Ordering::is_eq)
+            numeric_cmp_json(a, b).is_some_and(std::cmp::Ordering::is_eq)
         }
         (Value::Array(p), Value::Array(q)) => {
             p.len() == q.len() && p.iter().zip(q).all(|(p, q)| json_eq(p, q))
@@ -3506,15 +3786,15 @@ fn json_eq(a: &Value, b: &Value) -> bool {
 }
 
 fn eq(a: &V, b: &V) -> bool {
-    match (a, b) {
-        (V::Undef, V::Undef) => true,
-        (V::J(x), V::J(y)) => json_eq(x, y),
+    match (a.view(), b.view()) {
+        (VRef::Undef, VRef::Undef) => true,
+        (VRef::J(x), VRef::J(y)) => json_eq(x, y),
         // Two ranges are equal when they hold the same items.
-        (V::Range(p), V::Range(q)) => {
+        (VRef::Range(p), VRef::Range(q)) => {
             let n = p.len();
             n == q.len() && (n == 0 || p.start == q.start && (n == 1 || p.step == q.step))
         }
-        (V::Ns(p), V::Ns(q)) => Rc::ptr_eq(p, q),
+        (VRef::Ns(p), VRef::Ns(q)) => Rc::ptr_eq(p, q),
         _ => false,
     }
 }
@@ -3560,12 +3840,12 @@ fn binop(l: &V, op: BinOp, r: &V) -> Result<V, TemplateError> {
     {
         return Err(overflow());
     }
-    Ok(V::J(match op {
+    Ok(V::from(match op {
         Eq => Value::Bool(eq(l, r)),
         Ne => Value::Bool(!eq(l, r)),
         Lt | Le | Gt | Ge => {
-            let ord = match (l, r) {
-                (V::J(Value::String(a)), V::J(Value::String(b))) => a.cmp(b),
+            let ord = match (l.view(), r.view()) {
+                (VRef::J(Value::String(a)), VRef::J(Value::String(b))) => a.cmp(b),
                 _ => numeric_cmp(l, r)
                     .ok_or_else(|| TemplateError(format!("cannot compare {l:?} and {r:?}")))?,
             };
@@ -3577,24 +3857,30 @@ fn binop(l: &V, op: BinOp, r: &V) -> Result<V, TemplateError> {
             })
         }
         In | NotIn => {
-            let found = match r {
-                V::J(Value::Array(a)) => a.iter().any(|x| eq(l, &V::J(x.clone()))),
-                V::J(Value::Object(o)) => matches!(l, V::J(Value::String(k)) if o.contains_key(k)),
-                V::J(Value::String(s)) => match l {
-                    V::J(Value::String(k)) => s.contains(k.as_str()),
+            let found = match r.view() {
+                VRef::J(Value::Array(a)) => l
+                    .as_json()
+                    .is_some_and(|lj| a.iter().any(|x| json_eq(lj, x))),
+                VRef::J(Value::Object(o)) => {
+                    matches!(l.view(), VRef::J(Value::String(k)) if o.contains_key(k))
+                }
+                VRef::J(Value::String(s)) => match l.view() {
+                    VRef::J(Value::String(k)) => s.contains(k.as_str()),
                     other => {
                         return err(format!("`in` a string needs a string, not {other:?}"));
                     }
                 },
-                V::Range(g) => match py_int(l) {
+                VRef::Range(g) => match py_int(l) {
                     Some(x) => {
                         let off = i128::from(x) - i128::from(g.start);
                         let step = i128::from(g.step);
                         off % step == 0 && usize::try_from(off / step).is_ok_and(|i| i < g.len())
                     }
-                    None => g.items().into_iter().any(|x| eq(l, &V::J(x))),
+                    None => l
+                        .as_json()
+                        .is_some_and(|lj| g.items().iter().any(|x| json_eq(lj, x))),
                 },
-                V::Undef => false,
+                VRef::Undef => false,
                 other => return err(format!("`in` on {other:?}")),
             };
             Value::Bool(found == (op == In))
@@ -3604,9 +3890,11 @@ fn binop(l: &V, op: BinOp, r: &V) -> Result<V, TemplateError> {
             joined.push_str(&to_str(r)?);
             Value::String(joined)
         }
-        Add => match (l, r) {
-            (V::J(Value::String(a)), V::J(Value::String(b))) => Value::String(format!("{a}{b}")),
-            (V::J(Value::Array(a)), V::J(Value::Array(b))) => {
+        Add => match (l.view(), r.view()) {
+            (VRef::J(Value::String(a)), VRef::J(Value::String(b))) => {
+                Value::String(format!("{a}{b}"))
+            }
+            (VRef::J(Value::Array(a)), VRef::J(Value::Array(b))) => {
                 Value::Array(a.iter().chain(b).cloned().collect())
             }
             _ => match (int_pair, num(l), num(r)) {
@@ -5747,5 +6035,25 @@ mod tests {
              [INST]hi[/INST][THINK]thinking hard[/THINK]part 1part 2\
              [TOOL_CALLS]get_time[ARGS]{}</s>[TOOL_RESULTS]done[/TOOL_RESULTS]"
         );
+    }
+
+    #[test]
+    fn shared_json_ast_loop_analysis_and_utf8_tail_match() {
+        // Large strings (>64 bytes) and objects share via V::Shared, while loop-free,
+        // scalar-loop, neighbor-loop, and method-on-loop (`loop.get('previtem')`) all agree.
+        let big = "αβγδ".repeat(32);
+        let tpl = "{% for m in msgs %}{{ m.role }}:{{ m.text.startswith('αβ') }}:{{ m.text.endswith('γδ') }}{% if not loop.last %}|{% endif %}{% endfor %}\
+                   #{% for m in msgs %}{{ loop.get('previtem').role if not loop.first else 'none' }},{{ loop.nextitem.role if not loop.last else 'none' }};{% endfor %}\
+                   #{% for m in msgs %}{% for c in [msgs[loop.index0].role] %}{{ c }}{% endfor %}{% endfor %}";
+        let got = render(
+            tpl,
+            json!({
+                "msgs": [
+                    {"role": "u", "text": big},
+                    {"role": "a", "text": "plain"}
+                ]
+            }),
+        );
+        assert_eq!(got, "u:True:True|a:False:False#none,a;u,none;#ua");
     }
 }
