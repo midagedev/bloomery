@@ -1,6 +1,7 @@
 //! Gate tests for the resident pool: partition exactness, coverage,
-//! repeated-call barrier health, panic propagation, the count of a contended
-//! dispatch's wait, and (hw_) topology.
+//! repeated-call barrier health, panic propagation, the park and wake
+//! handshake on both sides, concurrent callers with panicking jobs, the count
+//! of a contended dispatch's wait, and (hw_) topology.
 //!
 //! The pure tests (everything but `hw_topology`) run in the default loop:
 //! they need no pinning to be correct — an unpinned pool must produce
@@ -12,6 +13,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use threads::{CcdMap, chunks, pool};
 
@@ -155,6 +157,198 @@ fn nested_dispatch_asserts_instead_of_hanging() {
             panic!("nested for_each_chunk deadlocked for 30 s — the reentrancy assert is gone")
         }
     }
+}
+
+/// Runs `body` on a thread of its own and fails the test, naming `what`, if
+/// it has not returned within `secs`: a lost wake-up in the pool hangs rather
+/// than fails, and this timeout is what turns the hang into a failure. A
+/// panic in `body` is rethrown here as it was.
+fn within(secs: u64, what: &'static str, body: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        body();
+        tx.send(()).expect("the watchdog waits for this send");
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(()) => handle.join().expect(what),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{what}: no return within {secs} s (a lost wake-up in the pool?)")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let p = handle
+                .join()
+                .expect_err("the body drops its sender unsent only by panicking");
+            std::panic::resume_unwind(p)
+        }
+    }
+}
+
+/// One dispatch of `n` on the process pool that counts every index it
+/// visits; the counts, index by index.
+fn visit(n: usize) -> Vec<u32> {
+    let hits: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+    pool().for_each_chunk(n, |c: Range<usize>| {
+        for i in c {
+            hits[i].fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    hits.into_iter().map(AtomicU32::into_inner).collect()
+}
+
+/// Whether the workers park when idle under this environment: a pool with
+/// workers and the default `BLOOMERY_SPIN` (20000 spin iterations, far
+/// shorter than these tests' idle gaps and sleeps). A spin the environment
+/// set may be long enough that nothing parks within a test.
+fn parks_expected() -> bool {
+    pool().threads() > 1 && std::env::var_os("BLOOMERY_SPIN").is_none()
+}
+
+/// The reentrancy assertion holds on every nested call, not only the first:
+/// a resident worker keeps its mark for its whole life, so after a caught
+/// nested-dispatch panic a second nested call asserts again instead of
+/// deadlocking, and a plain dispatch after both still covers its range.
+#[test]
+fn nested_dispatch_asserts_again_after_a_caught_one() {
+    within(30, "nested dispatch, twice", || {
+        let p = pool();
+        for round in 0..2 {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.for_each_chunk(64, |_c: Range<usize>| {
+                    p.for_each_chunk(8, |_: Range<usize>| {});
+                });
+            }));
+            assert!(
+                r.is_err(),
+                "round {round}: a nested for_each_chunk must panic, not succeed silently"
+            );
+        }
+        let hits = visit(64);
+        assert!(
+            hits.iter().all(|&h| h == 1),
+            "after two caught nested panics every index is visited once: {hits:?}"
+        );
+    });
+}
+
+/// Workers that ran out of spin and parked on the condvar are woken by the
+/// next dispatch, every time: the dispatcher bumps `seq` THEN reads
+/// `parked`, a parking worker raises `parked` THEN rechecks `seq`, and a
+/// pairing that misses hangs here. Each round idles until the park counter
+/// moves (the other tests of this binary may keep the pool warm a while)
+/// and then dispatches; a round whose park the counter did not show within
+/// two seconds still checks coverage, and at least one round must have
+/// dispatched onto parked workers.
+#[test]
+fn parked_workers_wake_for_every_dispatch() {
+    within(120, "dispatch to parked workers", || {
+        let p = pool();
+        let mut onto_parked = 0usize;
+        for round in 0..5usize {
+            if parks_expected() {
+                let before = p.stats().worker_parks;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while p.stats().worker_parks == before && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if p.stats().worker_parks > before {
+                    onto_parked += 1;
+                }
+            }
+            let hits = visit(33 + round);
+            assert!(
+                hits.iter().all(|&h| h == 1),
+                "round {round}: every index once after an idle gap: {hits:?}"
+            );
+        }
+        if parks_expected() {
+            assert!(
+                onto_parked > 0,
+                "no round saw a worker park first, so none tested the wake path"
+            );
+        }
+    });
+}
+
+/// A dispatcher whose workers outlast its spin parks on `cv_done`, and the
+/// worker that finishes wakes it: the dispatcher raises `dispatcher_parked`
+/// THEN rechecks every mark, a worker stores its mark THEN reads the flag.
+/// Worker 0's chunk (index 0 of a range one index per participant) sleeps
+/// far past the spin budget while the caller's own chunk returns at once,
+/// so the dispatcher must park; a pairing that misses hangs here.
+#[test]
+fn a_slow_worker_chunk_parks_the_dispatcher_and_wakes_it() {
+    within(60, "dispatcher parked behind a slow chunk", || {
+        let p = pool();
+        let before = p.stats().dispatcher_parks;
+        let n = p.threads();
+        let hits: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+        p.for_each_chunk(n, |c: Range<usize>| {
+            if c.start == 0 && !c.is_empty() && n > 1 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            for i in c {
+                hits[i].fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert!(
+            hits.iter().all(|h| h.load(Ordering::Relaxed) == 1),
+            "every participant's index is visited once"
+        );
+        if parks_expected() {
+            assert!(
+                p.stats().dispatcher_parks > before,
+                "50 ms of worker 0 outlasts the default spin, so the dispatcher parked"
+            );
+        }
+    });
+}
+
+/// Callers on four threads dispatch back to back while some of their jobs
+/// panic in one chunk, and every dispatch sees exactly its own outcome: a
+/// planned panic reaches its caller, a dispatch that planned none never
+/// replays another job's panic (the dispatch that replays one clears its
+/// flag before the next dispatch can start), and every index of a panic-free
+/// dispatch is visited once.
+#[test]
+fn concurrent_callers_and_panics_keep_each_dispatch_its_own() {
+    within(120, "concurrent callers with panicking jobs", || {
+        let callers: Vec<_> = (0..4usize)
+            .map(|j| {
+                std::thread::spawn(move || {
+                    let p = pool();
+                    for i in 0..150usize {
+                        let n = 40 + (i + j) % 9;
+                        let boom = (i + j) % 15 == 7;
+                        let hits: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            p.for_each_chunk(n, |c: Range<usize>| {
+                                for k in c {
+                                    if boom && k == n / 2 {
+                                        panic!("caller {j} dispatch {i}: the planned panic");
+                                    }
+                                    hits[k].fetch_add(1, Ordering::Relaxed);
+                                }
+                            });
+                        }));
+                        assert_eq!(
+                            r.is_err(),
+                            boom,
+                            "caller {j} dispatch {i}: a dispatch panics exactly when it planned to"
+                        );
+                        if !boom {
+                            assert!(
+                                hits.iter().all(|h| h.load(Ordering::Relaxed) == 1),
+                                "caller {j} dispatch {i}: every index once"
+                            );
+                        }
+                    }
+                })
+            })
+            .collect();
+        for c in callers {
+            c.join().expect("a caller thread");
+        }
+    });
 }
 
 /// A dispatch that finds another caller's job holding the pool is counted
