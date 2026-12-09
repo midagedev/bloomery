@@ -6170,6 +6170,25 @@ impl Combines<'_> {
     }
 }
 
+/// A claim counter alone on one cache line. Every participant of a narrow
+/// union dispatch reads or bumps the claim counter at the start of its pass,
+/// and the waiters spin on the done count; on lines of their own, neither
+/// invalidates the other nor the fields every row reads beside them (the
+/// view, the encodings, the combines' source).
+#[repr(align(64))]
+struct CounterLine(std::sync::atomic::AtomicUsize);
+
+impl CounterLine {
+    const fn new() -> Self {
+        CounterLine(std::sync::atomic::AtomicUsize::new(0))
+    }
+}
+
+const _: () = assert!(
+    std::mem::size_of::<CounterLine>() == 64,
+    "CounterLine pads its counter to one 64-byte line"
+);
+
 /// Counts a claimed unit done when its scope ends, on unwind too: a claimer
 /// that panics must not leave the waiters spinning past the pool's barrier —
 /// the dispatcher rethrows the panic once the join completes, discarding the
@@ -6204,8 +6223,8 @@ fn claim_time(
 struct XClaims<'c> {
     x: Tensor2View<'c>,
     encs: [Option<(GgmlType, SharedQuantCols)>; 2],
-    next: std::sync::atomic::AtomicUsize,
-    done: std::sync::atomic::AtomicUsize,
+    next: CounterLine,
+    done: CounterLine,
     /// The longest claim pass (level >= 1).
     claim_ns: std::sync::atomic::AtomicU64,
 }
@@ -6219,11 +6238,21 @@ impl XClaims<'_> {
         let t0 = if lvl >= 1 { Some(Instant::now()) } else { None };
         let (cols, units) = (self.x.ne1(), self.units());
         loop {
-            let u = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A look before the bump: `next` only grows, so once it reaches
+            // `units` every later bump would return past the end too. A late
+            // participant reads the line instead of queueing for its
+            // ownership behind every other participant's bump.
+            if self.next.0.load(std::sync::atomic::Ordering::Relaxed) >= units {
+                break;
+            }
+            let u = self
+                .next
+                .0
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if u >= units {
                 break;
             }
-            let _done = UnitDone(&self.done);
+            let _done = UnitDone(&self.done.0);
             let (ty, dst) = self.encs[u / cols].expect("a unit's encoding is one the pass reads");
             let c = u % cols;
             // SAFETY: unit `u` — column `c` in this encoding — is this claimer's
@@ -6239,7 +6268,7 @@ impl XClaims<'_> {
     /// participant already inside this dispatch, and a unit is one column.
     fn wait(&self) {
         let units = self.units();
-        while self.done.load(std::sync::atomic::Ordering::Acquire) < units {
+        while self.done.0.load(std::sync::atomic::Ordering::Acquire) < units {
             std::hint::spin_loop();
         }
     }
@@ -6251,7 +6280,7 @@ impl XClaims<'_> {
 /// wait for it.
 struct CombineClaims<'c> {
     src: Combines<'c>,
-    next: std::sync::atomic::AtomicUsize,
+    next: CounterLine,
     /// One per distinct expert of the plan, the front of the scratch's
     /// claim states.
     states: &'c [std::sync::atomic::AtomicU8],
@@ -6264,7 +6293,15 @@ impl CombineClaims<'_> {
         let t0 = if lvl >= 1 { Some(Instant::now()) } else { None };
         let plan = self.src.rows.plan;
         loop {
-            let d = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A look before the bump, as in [`XClaims::claim_pass`]: `next`
+            // only grows, so a read past the end ends the pass the same way.
+            if self.next.0.load(std::sync::atomic::Ordering::Relaxed) >= plan.n() {
+                break;
+            }
+            let d = self
+                .next
+                .0
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if d >= plan.n() {
                 break;
             }
@@ -6938,8 +6975,8 @@ impl<'c, 'w> UnionCall<'c, 'w> {
                 Some((self.gate.ty, x_gate)),
                 x_up.map(|x_up| (self.up.ty, x_up)),
             ],
-            next: std::sync::atomic::AtomicUsize::new(0),
-            done: std::sync::atomic::AtomicUsize::new(0),
+            next: CounterLine::new(),
+            done: CounterLine::new(),
             claim_ns: std::sync::atomic::AtomicU64::new(0),
         };
         // A relu² layer's first pass reads the up alone: one pair an expert,
@@ -7114,7 +7151,7 @@ impl<'c, 'w> UnionCall<'c, 'w> {
         let src = self.combines(gu, qc);
         let claims = CombineClaims {
             src,
-            next: std::sync::atomic::AtomicUsize::new(0),
+            next: CounterLine::new(),
             states,
             claim_ns: std::sync::atomic::AtomicU64::new(0),
         };
