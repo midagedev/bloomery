@@ -47,10 +47,10 @@ use crate::device::MetalDevice;
 use crate::encode::ComputeEncoder;
 use crate::kernels::router::RouterParams;
 use crate::kernels::{
-    AttentionParams, AttnCache, AttnLayer, BiasRowsParams, DeltaParams, EmbedParams, FoldParams,
-    HEAD_SIMD_GROUPS, HeadNormParams, HeadParams, Kernels, LoadNorm, MatvecParams, Mode,
-    NormAddNextParams, NormAddRowsParams, NormNextParams, NormRowsParams, PASS_ROWS, PairParams,
-    Quant, SegParams, SharedPlan, ShortConvStepParams, segments_for_window,
+    AttentionAppendRowsParams, AttentionParams, AttnCache, AttnLayer, BiasRowsParams, DeltaParams,
+    EmbedParams, FoldParams, HEAD_SIMD_GROUPS, HeadNormParams, HeadParams, Kernels, LoadNorm,
+    MatvecParams, Mode, NormAddNextParams, NormAddRowsParams, NormNextParams, NormRowsParams,
+    PASS_ROWS, PairParams, Quant, SegParams, SharedPlan, ShortConvStepParams, segments_for_window,
 };
 
 /// The half of a layer a sandwich joins: the mixer's, then the FFN's, the
@@ -1114,9 +1114,10 @@ impl ChainOps for MetalOps<'_, '_> {
         self.attn_flash(l.layer)
     }
 
-    /// The decode flash stores the position's keys and values before it
-    /// attends, so its group is the append; the attention output it leaves is
-    /// read by no op after it. Only the step's one-row arm has it.
+    /// Key norm, RoPE rotation and f16 cache append at `self.pos` via
+    /// `attn_norm_rope_rows` (`attention_append_rows`), without scanning the
+    /// cache or folding query attention output. Only the step's one-row arm has
+    /// it.
     fn attn_append(&mut self, l: LayerCtx<'_>, _: &GqaPlan) -> Result<(), SessionError> {
         if self.arm(l.m)? == Arm::Rows {
             return Err(refuse(format!(
@@ -1125,7 +1126,45 @@ impl ChainOps for MetalOps<'_, '_> {
                 l.layer
             )));
         }
-        self.attn_flash(l.layer)
+        let slot = slot_of(self.pos);
+        let Arena {
+            proj,
+            layers,
+            ropes,
+            faults,
+            eps,
+            ctx,
+            geom,
+            ..
+        } = &mut *self.arena;
+        let a = attention_of!(layers, l.layer);
+        let rope = rope_of(ropes, l.layer, a.rope)?;
+        let kv_row = geom.attn.kv_heads * geom.attn.head;
+        self.kernels.attention_append_rows(
+            self.enc,
+            AttentionAppendRowsParams {
+                head_dim: geom.attn.head,
+                kv_heads: geom.attn.kv_heads,
+                ctx: *ctx,
+                eps: *eps,
+                layer: layer_word(l.layer),
+                from: self.pos,
+                rows: 1,
+                k: part(proj, &a.k)?,
+                k_stride: kv_row,
+                v: part(proj, &a.v)?,
+                v_stride: kv_row,
+                k_gain: gains(&a.k_norm)?,
+                rope: all(rope)?,
+                cache: AttnCache::F16 {
+                    k: all_mut(&mut a.k_cache)?,
+                    v: all_mut(&mut a.v_cache)?,
+                },
+                fault: &faults[slot],
+            },
+        )?;
+        self.close();
+        Ok(())
     }
 
     fn attn_out(&mut self, l: LayerCtx<'_>, _: &GqaPlan) -> Result<(), SessionError> {
@@ -1305,5 +1344,161 @@ impl ChainOps for MetalOps<'_, '_> {
         }
         self.head_logits(m)?;
         self.head_pick(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fault::MetalFaultWord;
+    use crate::instance::QWEN35MOE_A3B;
+    use crate::kernels::Geometry;
+    use bloomery_device::{Device, FaultWord, Stream};
+
+    /// Single-row `attention_append_rows` (what `MetalOps::attn_append` dispatches for an MTP
+    /// store row) writes bit-for-bit identical `k_cache` and `v_cache` words as `attention_flash_layer`
+    /// across positions 0, 13, and 67 (past the 64-key segment waterline, with and without a
+    /// sliding window).
+    #[test]
+    fn single_row_attention_append_matches_flash_cache_bits_on_metal_gpu() {
+        let device = MetalDevice::open(&QWEN35MOE_A3B).expect("metal device");
+        let kernels = Kernels::new(&device).expect("kernels");
+        let g = Geometry::of(&QWEN35MOE_A3B).attn;
+        let ctx = 96usize;
+        let kv_row = g.kv_heads * g.head;
+        let qg_len = g.qg_len().expect("qg_len");
+        let out_len = g.out_len().expect("out_len");
+        let cache_len = g.f16_len(ctx).expect("f16_len");
+        let max_segs = g.segments_for(ctx as u32);
+        let parts_len = g.partials_len(max_segs as usize).expect("partials_len");
+
+        let mk_f32 = |n: usize, scale: f32, bias: f32| -> MetalBuffer<f32> {
+            let mut b = device.alloc::<f32>(Elems(n)).expect("alloc f32");
+            let vals: Vec<f32> = (0..n)
+                .map(|i| ((i as i32 % 127) - 63) as f32 * scale + bias)
+                .collect();
+            b.write(&vals).expect("write f32");
+            b
+        };
+        let q = mk_f32(qg_len, 0.015, 0.0);
+        let q_gain = mk_f32(g.head, 0.01, 1.0);
+        let k_gain = mk_f32(g.head, 0.012, 0.9);
+        let rope = mk_f32(ctx * g.rot, 0.008, 0.5);
+
+        let mut k_flash = device.alloc::<u16>(Elems(cache_len)).expect("k_flash");
+        let mut v_flash = device.alloc::<u16>(Elems(cache_len)).expect("v_flash");
+        let mut k_append = device.alloc::<u16>(Elems(cache_len)).expect("k_append");
+        let mut v_append = device.alloc::<u16>(Elems(cache_len)).expect("v_append");
+        k_flash.zero();
+        v_flash.zero();
+        k_append.zero();
+        v_append.zero();
+
+        let mut partials = device.alloc::<f32>(Elems(parts_len)).expect("partials");
+        let mut out = device.alloc::<f32>(Elems(out_len)).expect("out");
+        let mut ticket = device.alloc::<u32>(Elems(g.kv_heads)).expect("ticket");
+        partials.zero();
+        out.zero();
+        ticket.zero();
+
+        let stream = device.new_stream().expect("stream");
+        let fault_flash = MetalFaultWord::new(&device).expect("fault_flash");
+        let fault_append = MetalFaultWord::new(&device).expect("fault_append");
+
+        for (pos, window) in [(0u32, None), (13, None), (67, Some(16u32))] {
+            let k = mk_f32(kv_row, 0.02, pos as f32 * 0.03);
+            let v = mk_f32(kv_row, 0.017, -(pos as f32) * 0.02);
+            let n_keys = pos + 1;
+            let segs = segments_for_window(n_keys, window);
+            let seg_parts = g.partials_len(segs as usize).expect("seg_parts");
+
+            let mut rec = stream.begin().expect("begin");
+            {
+                let mut enc = rec.token_encoder().expect("encoder");
+                kernels
+                    .attention_flash_layer(
+                        &mut enc,
+                        AttentionParams {
+                            head_dim: g.head,
+                            query_heads: g.query_heads,
+                            kv_heads: g.kv_heads,
+                            segments: segs as usize,
+                            ctx,
+                            eps: 1e-6,
+                            layer: 3,
+                            pos,
+                            n_keys,
+                            q: all(&q).expect("q"),
+                            k: all(&k).expect("k"),
+                            v: all(&v).expect("v"),
+                            q_gain: Some(all(&q_gain).expect("q_gain")),
+                            k_gain: Some(all(&k_gain).expect("k_gain")),
+                            rope: all(&rope).expect("rope"),
+                            cache: AttnCache::F16 {
+                                k: all_mut(&mut k_flash).expect("k_flash"),
+                                v: all_mut(&mut v_flash).expect("v_flash"),
+                            },
+                            partials: partials
+                                .window_mut(Elems(0), Elems(seg_parts))
+                                .expect("partials"),
+                            out: all_mut(&mut out).expect("out"),
+                            fault: &fault_flash,
+                            ticket: all_mut(&mut ticket).expect("ticket"),
+                        },
+                        AttnLayer {
+                            window,
+                            head_gate: None,
+                        },
+                    )
+                    .expect("flash launch");
+                enc.memory_barrier();
+                kernels
+                    .attention_append_rows(
+                        &mut enc,
+                        AttentionAppendRowsParams {
+                            head_dim: g.head,
+                            kv_heads: g.kv_heads,
+                            ctx,
+                            eps: 1e-6,
+                            layer: 3,
+                            from: pos,
+                            rows: 1,
+                            k: all(&k).expect("k"),
+                            k_stride: kv_row,
+                            v: all(&v).expect("v"),
+                            v_stride: kv_row,
+                            k_gain: Some(all(&k_gain).expect("k_gain")),
+                            rope: all(&rope).expect("rope"),
+                            cache: AttnCache::F16 {
+                                k: all_mut(&mut k_append).expect("k_append"),
+                                v: all_mut(&mut v_append).expect("v_append"),
+                            },
+                            fault: &fault_append,
+                        },
+                    )
+                    .expect("append launch");
+                enc.end();
+            }
+            let sig = stream.submit_signalled(rec).expect("submit");
+            let settled = stream.settle(sig).expect("settle");
+            assert_eq!(
+                fault_flash.read_settled(&settled).expect("fault_flash"),
+                None
+            );
+            assert_eq!(
+                fault_append.read_settled(&settled).expect("fault_append"),
+                None
+            );
+            assert_eq!(
+                k_append.pages().as_slice(),
+                k_flash.pages().as_slice(),
+                "k_cache bits at pos={pos}"
+            );
+            assert_eq!(
+                v_append.pages().as_slice(),
+                v_flash.pages().as_slice(),
+                "v_cache bits at pos={pos}"
+            );
+        }
     }
 }

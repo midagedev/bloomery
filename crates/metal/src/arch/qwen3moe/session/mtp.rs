@@ -588,6 +588,15 @@ impl DraftTimes {
     }
 }
 
+/// Whether a submitted draft buffer reads its GPU command-buffer timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StampMode {
+    /// Skip `MTLCommandBuffer` timestamp polling after the stream settles.
+    Untimed,
+    /// Poll and return the command buffer's GPU seconds (`draft_step_times`).
+    Stamped,
+}
+
 impl Session {
     /// Open the MTP sidecar at `path` as the draft layer of this session: its
     /// config and tensors checked against the file's own attention layer, its
@@ -836,16 +845,19 @@ impl Session {
         pos: u32,
         hidden: HiddenRow,
     ) -> Result<Drafted, SessionError> {
-        self.draft_buffer(id, pos, hidden).map(|(d, _)| d)
+        self.draft_buffer(id, pos, hidden, StampMode::Untimed)
+            .map(|(d, _)| d)
     }
 
-    /// [`Session::draft_step`] and the command buffer's stamps.
+    /// [`Session::draft_step`] and, when `stamps` is [`StampMode::Stamped`],
+    /// the command buffer's GPU seconds.
     fn draft_buffer(
         &mut self,
         id: u32,
         pos: u32,
         hidden: HiddenRow,
-    ) -> Result<(Drafted, f64), SessionError> {
+        stamps: StampMode,
+    ) -> Result<(Drafted, Option<f64>), SessionError> {
         self.mtp_ref()?;
         if let Some(fault) = self.poisoned {
             return Err(SessionError::Poisoned(fault));
@@ -869,7 +881,7 @@ impl Session {
             reading: hidden,
             kind: RowKind::Full,
         };
-        let gpu_s = self.submit_rows(&[row])?;
+        let gpu_s = self.submit_rows(&[row], stamps)?;
         let id = self
             .arena
             .step_id
@@ -883,8 +895,13 @@ impl Session {
     /// order, each reading the K/V rows the ones before it appended. The
     /// caller has written the ids and the host's hidden rows, refused what a
     /// walk refuses and left no token running ahead. Returns the buffer's GPU
-    /// seconds. A fault any row raised poisons the session as a step's does.
-    fn submit_rows(&mut self, rows: &[DraftRow]) -> Result<f64, SessionError> {
+    /// seconds when `stamps` is [`StampMode::Stamped`]. A fault any row raised
+    /// poisons the session as a step's does.
+    fn submit_rows(
+        &mut self,
+        rows: &[DraftRow],
+        stamps: StampMode,
+    ) -> Result<Option<f64>, SessionError> {
         let mtp = self
             .mtp
             .as_mut()
@@ -906,7 +923,7 @@ impl Session {
         );
         enc.end();
         encoded?;
-        let stamps = recording.stamps();
+        let stamps = (stamps == StampMode::Stamped).then(|| recording.stamps());
         let signalled = self.stream.submit_signalled(recording)?;
         let settled = self.stream.settle(signalled)?;
         // The rows are consecutive positions: the first of them cover every
@@ -917,8 +934,11 @@ impl Session {
                 return Err(SessionError::Fault(fault));
             }
         }
+        let Some(stamps) = stamps else {
+            return Ok(None);
+        };
         match stamps.interval(STAMP_WAIT)? {
-            GpuInterval::Ran(s) => Ok(s),
+            GpuInterval::Ran(s) => Ok(Some(s)),
             GpuInterval::StillRunning => {
                 Err(mtp_refuse("the draft's buffer still runs after its settle"))
             }
@@ -943,7 +963,8 @@ impl Session {
         };
         for _ in 0..n {
             let started = Instant::now();
-            let (_, gpu_s) = self.draft_buffer(id, pos, hidden)?;
+            let (_, gpu_s) = self.draft_buffer(id, pos, hidden, StampMode::Stamped)?;
+            let gpu_s = gpu_s.expect("StampMode::Stamped reads GPU seconds");
             let wall: Duration = started.elapsed();
             times.gpu_ms.push(gpu_s * 1e3);
             times.wall_ms.push(wall.as_secs_f64() * 1e3);

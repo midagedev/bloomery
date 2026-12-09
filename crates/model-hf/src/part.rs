@@ -10,6 +10,7 @@
 //! the model moves into its layout after normalizing is made whole, moved, and then cut.
 
 use std::collections::{BTreeMap, HashMap};
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -718,40 +719,68 @@ impl<'n> Wholes<'n> {
                 }),
             }
         }
+        if extents.is_empty() {
+            return Ok(Some(Wholes {
+                buf: Vec::new(),
+                at: HashMap::new(),
+            }));
+        }
         let mut size = 0usize;
         for e in &extents {
             size = size
                 .checked_add(e.len)
                 .ok_or_else(|| refuse(e.held[0].0, "the part's direct read bytes pass usize"))?;
         }
-        let mut buf = vec![0u8; size + DIRECT_ALIGN];
-        os::advise_huge_within(&mut buf);
-        let first = buf.as_ptr().align_offset(DIRECT_ALIGN);
+        let cap = size.checked_add(DIRECT_ALIGN).ok_or_else(|| {
+            refuse(
+                extents[0].held[0].0,
+                "the part's direct read bytes pass usize",
+            )
+        })?;
+        let mut buf: Vec<u8> = Vec::with_capacity(cap);
         let mut got = Vec::with_capacity(extents.len());
-        let mut rest = &mut buf[first..];
-        for shard in extents.chunk_by(|a, b| a.path == b.path) {
-            let file = match DirectFile::open(&shard[0].path) {
-                Ok(file) => file,
-                Err(
-                    EngramError::OpenDirect { source, .. }
-                    | EngramError::DirectProbe { source, .. },
-                ) if matches!(
-                    source.kind(),
-                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-                ) =>
-                {
-                    return Ok(None);
+        let first = {
+            let spare = &mut buf.spare_capacity_mut()[..cap];
+            os::advise_huge_within(spare);
+            let first = spare.as_ptr().align_offset(DIRECT_ALIGN);
+            assert!(
+                first < DIRECT_ALIGN,
+                "a byte slice's alignment offset to {DIRECT_ALIGN} lies below {DIRECT_ALIGN}"
+            );
+            spare[..first].fill(MaybeUninit::new(0));
+            let mut rest = &mut spare[first..first + size];
+            for shard in extents.chunk_by(|a, b| a.path == b.path) {
+                let file = match DirectFile::open(&shard[0].path) {
+                    Ok(file) => file,
+                    Err(
+                        EngramError::OpenDirect { source, .. }
+                        | EngramError::DirectProbe { source, .. },
+                    ) if matches!(
+                        source.kind(),
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                    ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let mut windows = Vec::with_capacity(shard.len());
+                for e in shard {
+                    let (window, after) = std::mem::take(&mut rest).split_at_mut(e.len);
+                    windows.push((e.start, window));
+                    rest = after;
                 }
-                Err(e) => return Err(e.into()),
-            };
-            let mut windows = Vec::with_capacity(shard.len());
-            for e in shard {
-                let (window, after) = std::mem::take(&mut rest).split_at_mut(e.len);
-                windows.push((e.start, window));
-                rest = after;
+                got.extend(read_extents(&file, windows)?);
             }
-            got.extend(read_extents(&file, windows)?);
-        }
+            assert!(
+                rest.is_empty(),
+                "every extent's window partitions the {size}-byte arena"
+            );
+            first
+        };
+        // SAFETY: `first + size < cap <= buf.capacity()`, `0..first` was zero-filled, and `rest`
+        // is empty after `read_extents` initialized every window in `first..first + size`.
+        unsafe { buf.set_len(first + size) };
         let mut slot = first;
         let mut at = HashMap::new();
         for (
@@ -797,18 +826,28 @@ impl<'n> Wholes<'n> {
 /// them.
 const READ_LANES: usize = 8;
 
-/// Each window filled from `file` at its offset, the bytes placed per window in order; the
-/// windows are dealt over up to [`READ_LANES`] threads, each reading its own in turn. The first
-/// window's error in order is returned.
-fn read_extents(file: &DirectFile, windows: Vec<(u64, &mut [u8])>) -> Result<Vec<usize>, Error> {
+/// Each window filled from `file` at its offset into unwritten capacity, the bytes placed per
+/// window in order and any short EOF tail zeroed; the windows are dealt over up to [`READ_LANES`]
+/// threads, each reading its own in turn. The first window's error in order is returned.
+fn read_extents(
+    file: &DirectFile,
+    windows: Vec<(u64, &mut [MaybeUninit<u8>])>,
+) -> Result<Vec<usize>, Error> {
     let lanes = READ_LANES.min(windows.len()).max(1);
-    let mut dealt: Vec<Vec<(usize, u64, &mut [u8])>> = (0..lanes).map(|_| Vec::new()).collect();
+    let mut dealt: Vec<Vec<(usize, u64, &mut [MaybeUninit<u8>])>> =
+        (0..lanes).map(|_| Vec::new()).collect();
     for (i, (at, window)) in windows.into_iter().enumerate() {
         dealt[i % lanes].push((i, at, window));
     }
-    let read = |lane: Vec<(usize, u64, &mut [u8])>| {
+    let read = |lane: Vec<(usize, u64, &mut [MaybeUninit<u8>])>| {
         lane.into_iter()
-            .map(|(i, at, window)| (i, file.read_span(window, at)))
+            .map(|(i, at, window)| {
+                let res = file.read_span_uninit(window, at).map(|n| {
+                    window[n..].fill(MaybeUninit::new(0));
+                    n
+                });
+                (i, res)
+            })
             .collect::<Vec<_>>()
     };
     let mut done: Vec<Vec<_>> = (0..lanes).map(|_| Vec::new()).collect();
@@ -1650,17 +1689,22 @@ pub(crate) mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let file = DirectFile::open_buffered(&path).unwrap();
         let n = 3 * READ_LANES + 1;
-        let mut buf = vec![0u8; n * 1024];
-        let mut windows = Vec::new();
-        let mut rest = &mut buf[..];
-        for i in 0..n {
-            let (w, after) = std::mem::take(&mut rest).split_at_mut(1024);
-            windows.push(((i * 2048) as u64, w));
-            rest = after;
-        }
+        let mut buf: Vec<u8> = Vec::with_capacity(n * 1024);
         let last = 64 * 1024 - 100;
-        windows[n - 1].0 = last as u64;
-        let got = read_extents(&file, windows).unwrap();
+        let got = {
+            let mut windows = Vec::new();
+            let mut rest = &mut buf.spare_capacity_mut()[..n * 1024];
+            for i in 0..n {
+                let (w, after) = std::mem::take(&mut rest).split_at_mut(1024);
+                windows.push(((i * 2048) as u64, w));
+                rest = after;
+            }
+            windows[n - 1].0 = last as u64;
+            read_extents(&file, windows).unwrap()
+        };
+        // SAFETY: every 1024-byte window in `0..n * 1024` had `0..got` filled by `read_span_uninit`
+        // and `got..1024` zeroed by `read_extents`.
+        unsafe { buf.set_len(n * 1024) };
         assert!(
             threads::helper::helpers()
                 .iter()
@@ -1681,6 +1725,11 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(buf[(n - 1) * 1024..][..100], bytes[last..]);
+        assert_eq!(
+            buf[(n - 1) * 1024 + 100..n * 1024],
+            [0u8; 924],
+            "short EOF tail is initialized to zero"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1703,10 +1752,12 @@ pub(crate) mod tests {
         // Const-initialized and destructor-free, so the allocator reads them without recursing.
         static HELD: Cell<i64> = const { Cell::new(0) };
         static PEAK: Cell<i64> = const { Cell::new(0) };
+        static ZEROED: Cell<u64> = const { Cell::new(0) };
     }
 
     /// The global allocator of this crate's tests: [`System`], counting the
-    /// bytes each thread holds ([`HELD`]) and the most it has held ([`PEAK`]).
+    /// bytes each thread holds ([`HELD`]), the most it has held ([`PEAK`]), and
+    /// zero-initialized requests ([`ZEROED`]).
     struct Counting;
 
     fn count(bytes: i64) {
@@ -1715,8 +1766,7 @@ pub(crate) mod tests {
         PEAK.set(PEAK.get().max(held));
     }
 
-    // SAFETY: both methods forward to `System` with the caller's arguments unchanged; the trait's
-    // reallocation and zeroing go through them.
+    // SAFETY: every method forwards to `System` with the caller's arguments unchanged.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
             count(l.size() as i64);
@@ -1724,9 +1774,17 @@ pub(crate) mod tests {
             // unchanged.
             unsafe { System.alloc(l) }
         }
+        unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+            count(l.size() as i64);
+            ZEROED.set(ZEROED.get() + l.size() as u64);
+            // SAFETY: the caller meets `alloc_zeroed`'s contract for `l`, and `System` receives `l`
+            // unchanged.
+            unsafe { System.alloc_zeroed(l) }
+        }
         unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
             count(-(l.size() as i64));
-            // SAFETY: `p` came from `alloc` above with layout `l`, so from `System`.
+            // SAFETY: `p` came from `alloc` or `alloc_zeroed` above with layout `l`, so from
+            // `System`.
             unsafe { System.dealloc(p, l) }
         }
     }
@@ -1967,6 +2025,47 @@ pub(crate) mod tests {
         assert_eq!(
             e.to_string(),
             "x.weight: its source absent.w is not in the checkpoint"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `Wholes::read` fills unwritten heap capacity directly through `read_span_uninit` without
+    /// zero-allocating the multi-extent backing buffer, while matching every tensor's stored bytes.
+    #[test]
+    fn wholes_read_fills_uninitialized_capacity_without_zeroing_the_arena() {
+        let dir = temp_dir("wholes-uninit");
+        let c = checkpoint(&dir);
+        let names = ["fb.w", "mx.w", "bf.w", "v.w", "tr.w"];
+        let total_stored: usize = names
+            .iter()
+            .map(|n| c.folder.raw(n).unwrap().bytes.len())
+            .sum();
+        assert!(
+            total_stored > 64 * 1024,
+            "the read spans multiple aligned blocks"
+        );
+        let zeroed_before = ZEROED.get();
+        let wholes = Wholes::read(&c.folder, names.iter().copied()).unwrap();
+        let zeroed_bytes = ZEROED.get() - zeroed_before;
+        assert!(
+            zeroed_bytes < DIRECT_ALIGN as u64,
+            "Wholes::read zero-allocated {zeroed_bytes} B for a {total_stored} B arena"
+        );
+        if let Some(wholes) = wholes {
+            for &name in &names {
+                let want = c.folder.raw(name).unwrap();
+                let got = wholes.raw(name).expect("tensor present in Wholes");
+                assert_eq!(got.dtype, want.dtype, "{name} dtype");
+                assert_eq!(got.shape, want.shape, "{name} shape");
+                assert_eq!(got.bytes, want.bytes, "{name} bytes");
+            }
+        }
+        let empty = Wholes::read(&c.folder, std::iter::empty())
+            .unwrap()
+            .unwrap();
+        assert!(
+            empty.buf.is_empty() && empty.at.is_empty(),
+            "empty read allocates nothing"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
