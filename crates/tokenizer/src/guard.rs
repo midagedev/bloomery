@@ -58,37 +58,41 @@ impl Spellings {
         let n = bytes.len();
         let after_first = text.chars().next().map(char::len_utf8).filter(|&c| c < n);
         let mut at = Vec::new();
-        // A spelling starts with a byte the text must hold: one pass over the text spares the
-        // search for each spelling whose first byte it lacks.
-        let mut held = [false; 256];
-        for &b in bytes {
-            held[usize::from(b)] = true;
-        }
         // What a template's `trim` keeps: Python's whitespace holds the separators U+001C–U+001F,
         // which Rust's does not.
         let has_text = |s: &str| {
             s.chars()
                 .any(|c| !c.is_whitespace() && !('\u{1c}'..='\u{1f}').contains(&c))
         };
-        for (needle, finder) in self.needles.iter().zip(&self.finders) {
-            if !held[usize::from(needle[0])] {
-                continue;
+        // Every spelling holds at least two characters (>= 2 UTF-8 bytes), so its leading
+        // byte pair must appear in `text` for a whole-spelling match to exist.
+        if n >= 2 {
+            let mut pairs = [0u64; 1024];
+            for w in bytes.windows(2) {
+                let pair = (usize::from(w[0]) << 8) | usize::from(w[1]);
+                pairs[pair >> 6] |= 1u64 << (pair & 63);
             }
-            let mut from = 0;
-            while let Some(m) = finder.find(&bytes[from..]) {
-                let (start, end) = (from + m, from + m + needle.len());
-                if start > 0 && has_text(&text[..start]) {
-                    at.push(start);
-                } else if end < n && has_text(&text[end..]) {
-                    at.push(end);
-                } else {
-                    let first = text[start..end]
-                        .chars()
-                        .next()
-                        .expect("a nonempty spelling");
-                    at.push(start + first.len_utf8());
+            for (needle, finder) in self.needles.iter().zip(&self.finders) {
+                let pair = (usize::from(needle[0]) << 8) | usize::from(needle[1]);
+                if pairs[pair >> 6] & (1u64 << (pair & 63)) == 0 {
+                    continue;
                 }
-                from += m + 1;
+                let mut from = 0;
+                while let Some(m) = finder.find(&bytes[from..]) {
+                    let (start, end) = (from + m, from + m + needle.len());
+                    if start > 0 && has_text(&text[..start]) {
+                        at.push(start);
+                    } else if end < n && has_text(&text[end..]) {
+                        at.push(end);
+                    } else {
+                        let first = text[start..end]
+                            .chars()
+                            .next()
+                            .expect("a nonempty spelling");
+                        at.push(start + first.len_utf8());
+                    }
+                    from += m + 1;
+                }
             }
         }
         // The text ends in the beginning of a spelling.
@@ -129,5 +133,21 @@ impl Spellings {
         at.sort_unstable();
         at.dedup();
         at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Spellings;
+
+    #[test]
+    fn pair_bitmap_prefilter_finds_whole_and_edge_spellings_and_skips_decoys() {
+        let s = Spellings::new(["<|im_start|>", "<|im_end|>", "<think>"].into_iter());
+        assert!(s.cuts("x < y && Vec<u32>").is_empty());
+        assert!(s.cuts("<").is_empty());
+        assert_eq!(s.cuts("hello <|im_end|> world"), vec![6]);
+        assert_eq!(s.cuts("<|im_end|>"), vec![1]);
+        assert_eq!(s.cuts("name<|im_end"), vec![4]);
+        assert_eq!(s.cuts("im_end|>tail"), vec![8]);
     }
 }

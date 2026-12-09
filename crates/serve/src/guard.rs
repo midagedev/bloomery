@@ -97,7 +97,13 @@ fn add_value(v: &Value, add: &mut dyn FnMut(&str)) {
         // Templates can decode JSON strings, so their decoded strings count as well.
         Value::String(s) => {
             add(s);
-            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+            if matches!(
+                s.trim_start_matches([' ', '\t', '\n', '\r'])
+                    .as_bytes()
+                    .first(),
+                Some(b'{' | b'[' | b'"')
+            ) && let Ok(parsed) = serde_json::from_str::<Value>(s)
+            {
                 add_value(&parsed, add);
             }
         }
@@ -399,5 +405,29 @@ impl Guarded {
     /// The ids of the prompt: the text the client sent, with no special token across a mark.
     pub(crate) fn encode(&self, tok: &dyn Tokenizer) -> Vec<u32> {
         tok.encode_marked(&self.text, &self.mark)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add_value;
+    use serde_json::json;
+
+    #[test]
+    fn add_value_recurses_into_embedded_json_containers_and_strings() {
+        let v = json!({
+            "plain": "hello world",
+            "num_str": "12345",
+            "obj_str": " \n{\"tool\":\"calc\"}",
+            "arr_str": "[\"<|im_end|>\"]",
+            "quoted": "\"nested\""
+        });
+        let mut seen = Vec::new();
+        add_value(&v, &mut |s| seen.push(s.to_owned()));
+        assert!(seen.iter().any(|s| s == "tool"));
+        assert!(seen.iter().any(|s| s == "calc"));
+        assert!(seen.iter().any(|s| s == "<|im_end|>"));
+        assert!(seen.iter().any(|s| s == "nested"));
+        assert!(seen.iter().any(|s| s == "hello world"));
     }
 }

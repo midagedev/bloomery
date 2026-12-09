@@ -18,7 +18,8 @@
 use crate::dry;
 use crate::extras::{Mirostat, Stage};
 use crate::{
-    Candidate, ID_SPAN, Sampler, Xoshiro256, best_first, ids, sanitize, top_k as scan_top_k, weight,
+    Candidate, ID_SPAN, Sampler, Xoshiro256, best_first, exact_weight, ids, sanitize,
+    top_k as scan_top_k, weight,
 };
 
 /// What the candidates are right now.
@@ -265,10 +266,17 @@ impl Sampler {
         self.sort(shape);
         let Some(max) = self.finite_max() else { return };
         let cap = f64::from(self.extras.typical_p);
-        let total: f64 = self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum();
+        let total: f64 = self
+            .cand
+            .iter()
+            .map(|c| exact_weight(c.logit, max, 1.0))
+            .sum();
         self.prob.clear();
-        self.prob
-            .extend(self.cand.iter().map(|c| weight(c.logit, max, 1.0) / total));
+        self.prob.extend(
+            self.cand
+                .iter()
+                .map(|c| exact_weight(c.logit, max, 1.0) / total),
+        );
         let entropy: f64 = self
             .prob
             .iter()
@@ -392,11 +400,15 @@ impl Sampler {
             let max_entropy = (self.cand.len() as f32).ln();
             self.sort(shape);
             let max = self.finite_max()?;
-            let total: f64 = self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum();
+            let total: f64 = self
+                .cand
+                .iter()
+                .map(|c| exact_weight(c.logit, max, 1.0))
+                .sum();
             let entropy: f64 = self
                 .cand
                 .iter()
-                .map(|c| weight(c.logit, max, 1.0) / total)
+                .map(|c| exact_weight(c.logit, max, 1.0) / total)
                 .filter(|&p| p > 0.0)
                 .map(|p| -p * p.ln())
                 .sum();
@@ -451,18 +463,26 @@ impl Sampler {
         );
         match version {
             Mirostat::V2 => {
-                let total: f64 = self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum();
+                let total: f64 = self
+                    .cand
+                    .iter()
+                    .map(|c| exact_weight(c.logit, max, 1.0))
+                    .sum();
                 let cut = self
                     .cand
                     .iter()
-                    .position(|c| -(weight(c.logit, max, 1.0) / total).log2() > self.mu)
+                    .position(|c| -(exact_weight(c.logit, max, 1.0) / total).log2() > self.mu)
                     .unwrap_or(self.cand.len())
                     .max(1);
                 self.cand.truncate(cut);
             }
             Mirostat::V1 => {
-                let total: f64 = self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum();
-                let p = |i: usize| weight(self.cand[i].logit, max, 1.0) / total;
+                let total: f64 = self
+                    .cand
+                    .iter()
+                    .map(|c| exact_weight(c.logit, max, 1.0))
+                    .sum();
+                let p = |i: usize| exact_weight(self.cand[i].logit, max, 1.0) / total;
                 let m = 100usize;
                 let (mut bi, mut sq) = (0.0f64, 0.0f64);
                 for i in 0..(m - 1).min(self.cand.len().saturating_sub(1)) {

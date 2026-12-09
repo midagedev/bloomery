@@ -283,7 +283,25 @@ impl Bpe {
             return;
         }
         match &self.units {
-            Units::ByteLevel { byte_iid, .. } => {
+            Units::ByteLevel {
+                byte_iid,
+                byte_text,
+                one_byte_token,
+            } => {
+                if let &[b] = word {
+                    let iid = byte_iid[usize::from(b)];
+                    if iid < self.n_tokens {
+                        out.push(iid);
+                    } else if !(self.hf && iid == NONE) {
+                        for &e in &byte_text[usize::from(b)] {
+                            let t = one_byte_token[usize::from(e)];
+                            if t != NONE {
+                                out.push(t);
+                            }
+                        }
+                    }
+                    return;
+                }
                 s.merge.symbols(word, Spelling::ByteLevel, |text| {
                     byte_iid[usize::from(text[0])]
                 });
@@ -386,5 +404,29 @@ mod tests {
         let (mut scratch, mut out) = (Scratch::default(), Vec::new());
         bpe.word(b"ababc", &mut scratch, &mut out, &tokens);
         assert_eq!(out, [3, 0, 4]);
+    }
+
+    /// Single-byte ByteLevel words resolve directly through `byte_iid` / fallback
+    /// identically to multi-byte symbol merging under both `hf = false` and `hf = true`.
+    #[test]
+    fn byte_level_single_byte_fast_path_matches_all_bytes() {
+        let texts = ["a", "Ġ", "Ã", "¡"].map(String::from);
+        let attrs = [crate::vocab::attr::NORMAL; 4];
+        let tokens = texts.iter().cloned().zip(0u32..).collect();
+        for hf in [false, true] {
+            let bpe = Bpe::new(&texts, &attrs, &[], Spelling::ByteLevel, false, hf).unwrap();
+            let mut s = Scratch::default();
+            for b in 0u8..=u8::MAX {
+                let mut one = Vec::new();
+                bpe.word(&[b], &mut s, &mut one, &tokens);
+                let mut pair = Vec::new();
+                bpe.word(&[b'a', b], &mut s, &mut pair, &tokens);
+                assert_eq!(
+                    &pair[1..],
+                    one.as_slice(),
+                    "byte {b:#04x} under hf={hf} must match unmerged second byte"
+                );
+            }
+        }
     }
 }
