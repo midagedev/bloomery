@@ -384,7 +384,7 @@ impl Body {
     /// began at position `pos`. Nothing for an untapped call or a unit wholly
     /// before `from`.
     fn hand_over(
-        &self,
+        &mut self,
         gpu: &Gpu,
         tapped: Option<&mut (usize, &mut TapRowsSink<'_>)>,
         (pos, from): (u32, usize),
@@ -400,10 +400,10 @@ impl Body {
         let taps = self
             .rows
             .taps
-            .as_ref()
+            .as_mut()
             .ok_or(GpuError::state(WHAT, "taps set (set_draft_taps)"))?;
-        let read = taps.read(gpu.stream(), lo - first, hi - lo)?;
-        sink(pos + launch_u32(WHAT, "row", lo)?, &read)
+        let read = taps.read_into(gpu.stream(), lo - first, hi - lo)?;
+        sink(pos + launch_u32(WHAT, "row", lo)?, read)
     }
 }
 
@@ -480,13 +480,9 @@ impl GpuModel<Body> {
         }
         let (n_layer, hidden) = body.tap_shape();
         let free = gpu.alloc_room()?;
-        body.rows.taps = Some(DraftTaps::new(
-            gpu.stream(),
-            layers,
-            n_layer,
-            (hidden, WIDE_ROWS),
-            free,
-        )?);
+        let mut taps = DraftTaps::new(gpu.stream(), layers, n_layer, (hidden, WIDE_ROWS), free)?;
+        taps.warm_host(WIDE_ROWS)?;
+        body.rows.taps = Some(taps);
         Ok(())
     }
 
@@ -501,14 +497,15 @@ impl GpuModel<Body> {
     /// The first `rows` rows of the last walk — a step's one, a verify's
     /// `m` — one [`GpuModel::draft_tap_width`] row each, a position's taps
     /// in the order the layers were named, four streams a layer (the rows
-    /// `DsparkBody::append_as` takes). Blocking. Refused by name with no taps
-    /// set, and for more rows than the last walk laid in.
-    pub fn draft_taps(&mut self, rows: usize) -> Result<Vec<f32>, GpuError> {
+    /// `DsparkBody::append_as` takes), borrowed from the taps' pinned readback
+    /// buffer. Blocking. Refused by name with no taps set, and for more rows
+    /// than the last walk laid in.
+    pub fn draft_taps(&mut self, rows: usize) -> Result<&[f32], GpuError> {
         let (gpu, _, body) = self.body_parts(WHAT)?;
         body.rows
             .taps
-            .as_ref()
+            .as_mut()
             .ok_or(GpuError::state(WHAT, "taps set (set_draft_taps)"))?
-            .read(gpu.stream(), 0, rows)
+            .read_into(gpu.stream(), 0, rows)
     }
 }

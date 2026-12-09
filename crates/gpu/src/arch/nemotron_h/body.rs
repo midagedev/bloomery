@@ -130,7 +130,7 @@ impl Body {
             acts: Acts::new(stream, layers.iter().flat_map(Layer::sites))?,
             s: Scratch::new(stream, &sh, hp.n_head, ff)?,
             r: DeviceBuffer::zeroed(stream, hidden)?,
-            words: Words::new(n_kv),
+            words: Words::new(gpu.context(), n_kv)?,
             sh,
             plans,
             layers,

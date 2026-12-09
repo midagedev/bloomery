@@ -1255,7 +1255,7 @@ mod gate {
             let (gpu, _, body) = m.body_parts(NAME)?;
             body.taps(gpu.stream())?
         };
-        let entering = m.draft_taps()?;
+        let entering = m.draft_taps()?.to_vec();
         let t = std::time::Instant::now();
         for _ in 0..LOOPCD_LOOK_STEPS {
             ids.push(m.step(&[next(&ids)])?);

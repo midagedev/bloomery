@@ -247,7 +247,7 @@ impl Scratch {
 /// The token embedding as the host reads it, and the step's host row.
 pub(crate) struct HostIn {
     pub(crate) table: EmbedTable,
-    row: Vec<f32>,
+    row: bloomery_gpu::PinnedStage<f32>,
 }
 
 /// The MiniMax body. Field order is drop order: the shell, whose host tier (its lock over the host set and its page
@@ -621,7 +621,7 @@ impl Body {
             ffn,
             embd: HostIn {
                 table: embd,
-                row: vec![0.0; dims.embd],
+                row: bloomery_gpu::PinnedStage::new(gpu.context(), dims.embd)?,
             },
             cur: StepInput { token: 0, pos: 0 },
             dims,
@@ -878,18 +878,20 @@ impl ChainBody for Body {
                 self.at
             )));
         }
-        self.embd.table.row_into(token, &mut self.embd.row)?;
+        self.embd.table.row_into(token, self.embd.row.host_mut()?)?;
         self.cur = StepInput { token, pos };
         Ok(self.cur)
     }
 
-    /// The embedding row into `x`, the position and the live key count: three host-to-device copies. Once they are
-    /// sent the stores count the position: what follows launches.
+    /// The embedding row into `x`, the position and the live key count: three async host-to-device
+    /// writes. Once they are sent the stores count the position: what follows launches.
     fn refresh(&mut self, stream: &CudaStream, input: &StepInput) -> Result<(), GpuError> {
         let pos = input.pos;
-        self.s.x.copy_from_host(stream, &self.embd.row)?;
-        self.s.pos.copy_from_host(stream, &[pos])?;
-        self.s.n_keys.copy_from_host(stream, &[pos + 1])?;
+        self.embd
+            .row
+            .upload_into(stream, &mut self.s.x, self.dims.embd)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.pos, pos)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.n_keys, pos + 1)?;
         self.at = pos + 1;
         Ok(())
     }

@@ -404,9 +404,10 @@ struct Scratch {
     /// Ones at the hidden and the head: the gains of the weightless norms.
     ones_hidden: DeviceBuffer<f32>,
     ones_head: DeviceBuffer<f32>,
-    /// The step record and the rope row on the host, rewritten by every
+    /// The step record and the rope row in pinned staging, rewritten by every
     /// refresh.
-    host: Vec<u32>,
+    words_stage: crate::tensor::PinnedStage<u32>,
+    cs_stage: crate::tensor::PinnedStage<f32>,
     host_cs: Vec<f32>,
     /// The second stream the attention chain and the router run on beside
     /// the gate's and the latent down's projections ([`attention`],
@@ -931,8 +932,9 @@ impl Body {
             cs: DeviceBuffer::zeroed(stream, hp.rope_dims)?,
             ones_hidden: DeviceBuffer::from_host(stream, &vec![1.0f32; hidden])?,
             ones_head: DeviceBuffer::from_host(stream, &vec![1.0f32; head])?,
-            host: vec![0; ROW_WORDS + n_kv],
-            host_cs: vec![0.0; hp.rope_dims],
+            words_stage: crate::tensor::PinnedStage::new(gpu.context(), ROW_WORDS + n_kv)?,
+            cs_stage: crate::tensor::PinnedStage::new(gpu.context(), hp.rope_dims)?,
+            host_cs: Vec::with_capacity(hp.rope_dims),
             branch: Branch::new(gpu.stream_handle())?,
         };
         // The prompt pass's rows come from the card's room after the weights,
@@ -1516,26 +1518,33 @@ impl ChainBody for Body {
         const WHAT: &str = "musespark::Body::refresh";
         let DecodeInput { token, pos } = *input;
         let (ctx, n_kv) = (self.sh.ctx, self.sh.n_kv);
-        self.s.host[WORD_POS] = pos;
-        self.s.host[WORD_TOKEN] = token;
-        for h in 0..n_kv {
-            let row = h
-                .checked_mul(ctx)
-                .and_then(|r| r.checked_add(pos as usize))
-                .and_then(|r| u32::try_from(r).ok())
-                .ok_or_else(|| {
-                    GpuError::shape(
-                        WHAT,
-                        format!("row {h} · {ctx} + {pos} does not fit a u32 row word"),
-                    )
-                })?;
-            self.s.host[ROW_WORDS + h] = row;
+        {
+            let host = self.s.words_stage.host_mut()?;
+            host[WORD_POS] = pos;
+            host[WORD_TOKEN] = token;
+            for h in 0..n_kv {
+                let row = h
+                    .checked_mul(ctx)
+                    .and_then(|r| r.checked_add(pos as usize))
+                    .and_then(|r| u32::try_from(r).ok())
+                    .ok_or_else(|| {
+                        GpuError::shape(
+                            WHAT,
+                            format!("row {h} · {ctx} + {pos} does not fit a u32 row word"),
+                        )
+                    })?;
+                host[ROW_WORDS + h] = row;
+            }
         }
         self.s.host_cs.clear();
         self.table
             .push(pos, Direction::Forward, &mut self.s.host_cs);
-        self.s.words.copy_from_host(stream, &self.s.host)?;
-        self.s.cs.copy_from_host(stream, &self.s.host_cs)?;
+        self.s
+            .words_stage
+            .upload_into(stream, &mut self.s.words, ROW_WORDS + n_kv)?;
+        self.s
+            .cs_stage
+            .write_and_upload(stream, &mut self.s.cs, &self.s.host_cs)?;
         Ok(())
     }
 

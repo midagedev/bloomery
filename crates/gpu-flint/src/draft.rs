@@ -136,7 +136,9 @@ pub struct Draft {
     x2: DeviceBuffer<f32>,
     pos: DeviceBuffer<u32>,
     n_keys: DeviceBuffer<u32>,
-    row: Vec<f32>,
+    e_stage: bloomery_gpu::PinnedStage<f32>,
+    pos_stage: bloomery_gpu::PinnedStage<u32>,
+    keys_stage: bloomery_gpu::PinnedStage<u32>,
     /// The target arenas' rows, the draft's own copies.
     step: DeviceBuffer<f32>,
     pair: DeviceBuffer<f32>,
@@ -225,7 +227,9 @@ impl Draft {
             x2: zeroed(stream, rows)?,
             pos: DeviceBuffer::zeroed(stream, WALK_ROWS)?,
             n_keys: DeviceBuffer::zeroed(stream, WALK_ROWS)?,
-            row: vec![0.0; hidden],
+            e_stage: bloomery_gpu::PinnedStage::new(gpu.context(), WALK_ROWS * hidden)?,
+            pos_stage: bloomery_gpu::PinnedStage::new(gpu.context(), WALK_ROWS)?,
+            keys_stage: bloomery_gpu::PinnedStage::new(gpu.context(), WALK_ROWS)?,
             step: zeroed(stream, hidden)?,
             pair: zeroed(stream, PASS_ROWS * hidden)?,
             prefill: zeroed(stream, T_MAX * hidden)?,
@@ -432,15 +436,21 @@ impl Draft {
         let stream = gpu.stream();
         let first = self.held.min(pos0 as usize);
         self.held = first;
-        for (t, &token) in feed.tokens.iter().enumerate() {
-            embed.row_into(token, &mut self.row)?;
-            span_mut(WHAT, &mut self.e, t * n, n)?.copy_from_host(stream, &self.row)?;
+        {
+            let e_host = self.e_stage.host_mut()?;
+            let pos_host = self.pos_stage.host_mut()?;
+            let keys_host = self.keys_stage.host_mut()?;
+            for (t, &token) in feed.tokens.iter().enumerate() {
+                embed.row_into(token, &mut e_host[t * n..(t + 1) * n])?;
+                let p = pos0 + (t as u32);
+                pos_host[t] = p;
+                keys_host[t] = p + 1;
+            }
         }
+        self.e_stage.upload_into(stream, &mut self.e, m * n)?;
         self.gather(gpu, tw, &feed)?;
-        let at: Vec<u32> = (0..m as u32).map(|t| pos0 + t).collect();
-        let keys: Vec<u32> = at.iter().map(|p| p + 1).collect();
-        span_mut(WHAT, &mut self.pos, 0, m)?.copy_from_host(stream, &at)?;
-        span_mut(WHAT, &mut self.n_keys, 0, m)?.copy_from_host(stream, &keys)?;
+        self.pos_stage.upload_into(stream, &mut self.pos, m)?;
+        self.keys_stage.upload_into(stream, &mut self.n_keys, m)?;
         self.input.enqueue_mtp_input(
             stream,
             MtpInputArgs {

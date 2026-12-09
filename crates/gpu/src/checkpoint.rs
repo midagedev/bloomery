@@ -672,11 +672,11 @@ impl Checkpoints {
         self.land()?;
         self.check(stores)?;
         self.check_planes(planes)?;
-        let sent = match cut {
-            Cut::Stay => Ok(()),
+        match cut {
+            Cut::Stay => {}
             Cut::Empty => stores
                 .iter_mut()
-                .try_for_each(|s| s.zero_raw(stream).map_err(GpuError::from)),
+                .try_for_each(|s| s.zero_raw(stream).map_err(GpuError::from))?,
             Cut::Restore { slot, at } => {
                 let src = self.slots.get(slot).ok_or(GpuError::State {
                     what: WHAT,
@@ -684,8 +684,10 @@ impl Checkpoints {
                 })?;
                 seqstate::restorable(slot, src.holds, at).map_err(refused)?;
                 src.wait_done()?;
-                // SAFETY: synchronized unconditionally below before returning
-                // so `src`'s pinned buffers outlive every enqueued copy.
+                // SAFETY: on `Ok`, `self.slots[slot].done` is recorded right
+                // below (and waited on before `src` is overwritten or dropped);
+                // on `Err` (including event recording), `stream` is synchronized
+                // before returning.
                 let mut r = unsafe { enqueue_slot(stream, src, stores) };
                 if r.is_ok()
                     && let Some(win) = &self.win
@@ -693,12 +695,19 @@ impl Checkpoints {
                     // SAFETY: same as above.
                     r = unsafe { enqueue_window(stream, src, (win, at), planes) };
                 }
-                r
+                if let Err(e) = r {
+                    let _ = stream.synchronize();
+                    return Err(e);
+                }
+                match stream.record_event(None) {
+                    Ok(ev) => self.slots[slot].set_done(ev),
+                    Err(e) => {
+                        let _ = stream.synchronize();
+                        return Err(e.into());
+                    }
+                }
             }
-        };
-        let synced = stream.synchronize();
-        sent?;
-        synced?;
+        }
         if let Some(ledger) = self.ledger.as_mut() {
             ledger.applied();
         }
@@ -1489,8 +1498,9 @@ impl Drop for Checkpoints {
 /// waiting.
 ///
 /// # Safety
-/// The caller must synchronize `stream` before `src` is modified or dropped,
-/// even if this returns `Err`.
+/// The caller must ensure `stream` finishes the enqueued copies (by recording
+/// `src`'s `done` event or synchronizing `stream`) before `src` is modified or
+/// dropped, synchronizing `stream` if this returns `Err`.
 unsafe fn enqueue_slot(
     stream: &CudaStream,
     src: &Slot,
@@ -1574,8 +1584,9 @@ fn take_window(
 /// 2-D copy a run, without waiting.
 ///
 /// # Safety
-/// The caller must synchronize `stream` before `src` is modified or dropped,
-/// even if this returns `Err`.
+/// The caller must ensure `stream` finishes the enqueued copies (by recording
+/// `src`'s `done` event or synchronizing `stream`) before `src` is modified or
+/// dropped, synchronizing `stream` if this returns `Err`.
 unsafe fn enqueue_window(
     stream: &CudaStream,
     src: &Slot,
@@ -1910,11 +1921,19 @@ mod tests {
         let take = c
             .take(&stream, 5, &mut [&mut a, &mut b])
             .expect("a take at 5");
-        assert!(matches!(take, Take::Copy { .. }), "{take:?}");
+        let Take::Copy { slot, .. } = take else {
+            panic!("{take:?}");
+        };
+        c.slots[slot].wait_done().expect("take finished");
+        assert!(!c.slots[slot].has_done());
         a.copy_from_host(&stream, &[3.0; 4]).expect("a");
         c.cut(5, 6).expect("a cut to 5");
         c.apply(&stream, &mut [&mut a, &mut b])
             .expect("a restore of the copied slot");
+        assert!(
+            c.slots[slot].has_done(),
+            "restore must record the slot's done event before returning"
+        );
         assert_eq!(a.to_host_vec(&stream).expect("a"), [0.0; 4]);
     }
 

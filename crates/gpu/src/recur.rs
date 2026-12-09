@@ -81,34 +81,46 @@ impl RecStore {
         Ok(r)
     }
 
-    /// The stamps back to a fresh store's ([`fresh_stamps`]); a store with
-    /// none is refused by name. Never inside a capture.
+    /// The stamps back to a fresh store's ([`fresh_stamps`]), enqueued on
+    /// `stream` with no host allocation or stream wait; a store with none is
+    /// refused by name. Never inside a capture.
     pub(crate) fn restamp(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
-        let fresh = fresh_stamps(self.lanes);
-        self.stamp_with(stream, &fresh)
+        if self.lanes == 0 {
+            if self.stamp.is_none() {
+                return Err(GpuError::state(
+                    "recur::RecStore::restamp",
+                    "a store of stamped lanes",
+                ));
+            }
+            return Ok(());
+        }
+        self.restamp_at(stream, 0, 0)
     }
 
     /// The stamps with lane `lane` at position `at` and every other lane
-    /// never written ([`stamps_at`]). A store with no stamps is refused by
-    /// name. Never inside a capture.
+    /// never written ([`NEVER`]), enqueued on `stream` via async 32-bit device
+    /// memsets with no host allocation or stream wait. A store with no stamps
+    /// or a lane at or past `self.lanes` is refused by name. Never inside a
+    /// capture.
     pub(crate) fn restamp_at(
         &mut self,
         stream: &CudaStream,
         lane: u32,
         at: u32,
     ) -> Result<(), GpuError> {
-        let st = stamps_at(self.lanes, lane, at)?;
-        self.stamp_with(stream, &st)
-    }
-
-    fn stamp_with(&mut self, stream: &CudaStream, st: &[u32]) -> Result<(), GpuError> {
-        match self.stamp.as_mut() {
-            Some(stamp) => Ok(stamp.copy_from_host(stream, st)?),
-            None => Err(GpuError::state(
-                "recur::RecStore::restamp",
-                "a store of stamped lanes",
-            )),
+        if (lane as usize) >= self.lanes {
+            return Err(GpuError::shape(
+                "recur::RecStore::restamp_at",
+                format!("lane {lane} of {} lanes", self.lanes),
+            ));
         }
+        let stamp = self.stamp.as_mut().ok_or_else(|| {
+            GpuError::state("recur::RecStore::restamp", "a store of stamped lanes")
+        })?;
+        if self.lanes > 1 {
+            crate::tensor::fill_u32_async(stream, stamp, (0, self.lanes), NEVER)?;
+        }
+        crate::tensor::fill_u32_async(stream, stamp, (lane as usize, 1), at)
     }
 
     /// Every lane of the state, the whole ring and the carry back to zero on
@@ -139,17 +151,6 @@ pub(crate) fn fresh_stamps(lanes: usize) -> Vec<u32> {
         *first = 0;
     }
     st
-}
-
-/// The stamps of a store over `lanes` lanes whose lane `lane` stands at
-/// position `at` and whose every other lane was never written. A lane at or
-/// past `lanes` is refused by name.
-pub(crate) fn stamps_at(lanes: usize, lane: u32, at: u32) -> Result<Vec<u32>, GpuError> {
-    let mut st = vec![NEVER; lanes];
-    *st.get_mut(lane as usize).ok_or_else(|| {
-        GpuError::shape("recur::stamps_at", format!("lane {lane} of {lanes} lanes"))
-    })? = at;
-    Ok(st)
 }
 
 /// A closing mark's point at `at` ([`runtime::prompt::fold_marks`]) copied
@@ -284,7 +285,27 @@ mod tests {
                     .to_host_vec(&stream)?,
                 stamps
             );
+            let mut want_at = vec![NEVER; lanes];
+            want_at[lane as usize] = 29;
+            assert_eq!(stamps, want_at);
+            store.restamp(&stream)?;
+            assert_eq!(
+                store
+                    .stamp
+                    .as_ref()
+                    .expect("stamped store")
+                    .to_host_vec(&stream)?,
+                fresh_stamps(lanes)
+            );
+            assert!(
+                store
+                    .restamp_at(&stream, u32::try_from(lanes).unwrap(), 5)
+                    .is_err()
+            );
         }
+        let mut unstamped = RecStore::new(&stream, [4, 4], 1)?;
+        assert!(unstamped.restamp(&stream).is_err());
+        assert!(unstamped.restamp_at(&stream, 0, 0).is_err());
         Ok(())
     }
 }

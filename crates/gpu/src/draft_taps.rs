@@ -168,7 +168,7 @@ impl DraftTaps {
         self.layers.iter().position(|&l| l == layer)
     }
 
-    /// The walk about to run lays in `rows` rows: what [`DraftTaps::read`]
+    /// The walk about to run lays in `rows` rows: what [`DraftTaps::read_into`]
     /// may ask for until the next walk is planned.
     pub fn plan(&mut self, rows: usize) {
         self.last = rows;
@@ -235,7 +235,8 @@ impl DraftTaps {
     /// Rows `from .. from + rows` of the last walk, one [`DraftTaps::width`]
     /// row each, a position's taps in the order the layers were named.
     /// Blocking. Refused by name past the rows the last walk laid in.
-    pub fn read(
+    #[cfg(test)]
+    pub(crate) fn read(
         &self,
         stream: &CudaStream,
         from: usize,
@@ -247,9 +248,9 @@ impl DraftTaps {
         Ok(out)
     }
 
-    /// [`DraftTaps::read`] into the host memory the taps keep
-    /// ([`DraftTaps::warm_host`]): the rows are valid until the next read.
-    /// Blocking. Refused by name past the rows the last walk laid in.
+    /// Rows `from .. from + rows` of the last walk into the host memory the
+    /// taps keep ([`DraftTaps::warm_host`]): the rows are valid until the next
+    /// read. Blocking. Refused by name past the rows the last walk laid in.
     pub fn read_into(
         &mut self,
         stream: &CudaStream,
@@ -321,6 +322,7 @@ impl DraftTaps {
     /// The rows `from ..` of every tap into `out` (a position's taps side by
     /// side), each tap's rows through `stage` (`rows · hidden` values) as one
     /// device copy.
+    #[cfg(test)]
     fn gather(
         &self,
         stream: &CudaStream,

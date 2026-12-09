@@ -155,14 +155,10 @@ pub type MistralLarge4Model = GpuModel<Body>;
 /// live rows and the list's width), the walk's visible pair and the selected
 /// attention's count.
 mod words {
-    /// The position, word 0 of its own buffer.
-    pub(crate) const POS: usize = 0;
     /// `ints[0]`: the live rows, `pos + 1`.
     pub(crate) const N_VIS: usize = 0;
     /// `ints[1]`: the list's width, written once at load.
     pub(crate) const TOP_K: usize = 1;
-    /// The selected attention's count, word 0 of its own buffer.
-    pub(crate) const N_KEYS: usize = 0;
 }
 
 /// The kernels the step launches beyond the `Gpu`'s own and the routed
@@ -295,13 +291,11 @@ pub(crate) struct Scratch {
     part_v: DeviceBuffer<f32>,
     part_ms: DeviceBuffer<f32>,
     sinks: DeviceBuffer<f32>,
-    host_pos: Vec<u32>,
-    host_ints: Vec<u32>,
-    host_vis: Vec<u32>,
-    host_n_keys: Vec<u32>,
-    host_flash_n: Vec<u32>,
+    ints_stage: bloomery_gpu::PinnedStage<u32>,
+    vis_stage: bloomery_gpu::PinnedStage<u32>,
+    cs_stage: bloomery_gpu::PinnedStage<f32>,
+    table_words_stage: bloomery_gpu::PinnedStage<u32>,
     host_cs: Vec<f32>,
-    host_table_words: Vec<u32>,
 }
 
 /// The load-time index tables of the two permutations the step gathers: the
@@ -389,9 +383,9 @@ pub struct Body {
     pub(crate) shell: TierShell<HostRun>,
     /// The slot map's card copy the routed blocks and the residency read.
     slots: Arc<DeviceTensor<u32>>,
-    /// The token embedding, read on the host, and the step's row of it.
+    /// The token embedding, read on the host, and the step's pinned row of it.
     pub(crate) embed: EmbedTable,
-    row: Vec<f32>,
+    row: bloomery_gpu::PinnedStage<f32>,
     /// What the served body carries beside the step ([`seat::State`]).
     seat: seat::State,
     /// The buffers of a verify's rows past row 0, bound in row 0's place for
@@ -658,8 +652,7 @@ impl Body {
         let perm = Perm::new(stream, &sh)?;
         // The list's width never moves; the live rows beside it the refresh
         // writes.
-        s.host_ints[words::TOP_K] = sh.top_k as u32;
-        s.ints.copy_from_host(stream, &s.host_ints)?;
+        s.ints.copy_from_host(stream, &[0, sh.top_k as u32])?;
         // The rope table: YaRN at the LeRoPE factors, the attention factor
         // the form computes cancelling ggml's own magnitude scale (the
         // reader's `Yarn.magnitude` states the net, 1). The factors are the
@@ -774,7 +767,7 @@ impl Body {
             shell: TierShell::new(hybrid, glue, sh.hidden, WHAT),
             slots,
             embed,
-            row: vec![0.0; sh.hidden],
+            row: bloomery_gpu::PinnedStage::new(gpu.context(), sh.hidden)?,
             seat: seat::State::of_load(gpu, file, plan, card, (planned, ctx))?,
             pass_rows,
             units,
@@ -999,13 +992,11 @@ impl Scratch {
             part_v: z(q_rows * segs * sh.latent)?,
             part_ms: z(q_rows * segs * 2)?,
             sinks: DeviceBuffer::from_host(stream, &sinks)?,
-            host_pos: vec![0; 1],
-            host_ints: vec![0, 0],
-            host_vis: vec![0; 2],
-            host_n_keys: vec![0; 1],
-            host_flash_n: vec![0; 1],
-            host_cs: vec![0.0; sh.rope],
-            host_table_words: vec![0; sh.rope],
+            ints_stage: bloomery_gpu::PinnedStage::new(stream.context(), 2)?,
+            vis_stage: bloomery_gpu::PinnedStage::new(stream.context(), 2)?,
+            cs_stage: bloomery_gpu::PinnedStage::new(stream.context(), sh.rope)?,
+            table_words_stage: bloomery_gpu::PinnedStage::new(stream.context(), sh.rope)?,
+            host_cs: Vec::with_capacity(sh.rope),
         })
     }
 }
@@ -1744,11 +1735,11 @@ impl ChainBody for Body {
 
     /// The token's embedding row, read from the file's table on the host.
     fn decode_input(&mut self, token: u32, pos: u32) -> Result<DecodeInput, GpuError> {
-        self.embed.row_into(token, &mut self.row)?;
+        self.embed.row_into(token, self.row.host_mut()?)?;
         Ok(DecodeInput { token, pos })
     }
 
-    /// The running row and the step's words, each in one copy: the
+    /// The running row and the step's words, each uploaded asynchronously: the
     /// embedding row, the position, the live rows, the walk's visible pair,
     /// the selected attention's count and the rope row (its f32 values and
     /// their bits for the score pass's table).
@@ -1763,35 +1754,43 @@ impl ChainBody for Body {
             ));
         }
         let n = (pos + 1) as usize;
-        self.s.host_pos[words::POS] = pos;
-        self.s.host_ints[words::N_VIS] = pos + 1;
-        self.s.host_vis[0] = 0;
-        self.s.host_vis[1] = n.min(sh.top_k) as u32;
-        self.s.host_n_keys[words::N_KEYS] = n.min(sh.top_k) as u32;
+        let selected = n.min(sh.top_k) as u32;
+        let mut ints_words = [0u32; 2];
+        ints_words[words::TOP_K] = sh.top_k as u32;
+        ints_words[words::N_VIS] = pos + 1;
         // The gathered flash's rows are the selection's own count
         // (`min(pos + 1, top_k)`): the flash counts the current row on top
         // of the word it reads and drops it again for the one token
         // (`m = 1`), so the word names the whole visible count.
-        self.s.host_flash_n[0] = (pos + 1).min(sh.top_k as u32);
+        let flash_n = (pos + 1).min(sh.top_k as u32);
         self.s.host_cs.clear();
         self.table
             .push(pos, Direction::Forward, &mut self.s.host_cs);
-        self.s.host_table_words.clear();
+        let rope_len = self.s.host_cs.len();
+        {
+            let cs_dst = self.s.cs_stage.host_mut()?;
+            cs_dst[..rope_len].copy_from_slice(&self.s.host_cs);
+            let tw_dst = self.s.table_words_stage.host_mut()?;
+            for (dst, &f) in tw_dst[..rope_len].iter_mut().zip(&self.s.host_cs) {
+                *dst = f.to_bits();
+            }
+        }
+        self.row.upload_into(stream, &mut self.x, sh.hidden)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.pos, pos)?;
         self.s
-            .host_table_words
-            .extend(self.s.host_cs.iter().map(|f| f.to_bits()));
-        self.x.copy_from_host(stream, &self.row)?;
-        self.s.pos.copy_from_host(stream, &self.s.host_pos)?;
-        self.s.ints.copy_from_host(stream, &self.s.host_ints)?;
-        self.s.vis.copy_from_host(stream, &self.s.host_vis)?;
-        self.s.n_keys.copy_from_host(stream, &self.s.host_n_keys)?;
+            .ints_stage
+            .write_and_upload(stream, &mut self.s.ints, &ints_words)?;
         self.s
-            .flash_n
-            .copy_from_host(stream, &self.s.host_flash_n)?;
-        self.s.cs.copy_from_host(stream, &self.s.host_cs)?;
+            .vis_stage
+            .write_and_upload(stream, &mut self.s.vis, &[0, selected])?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.n_keys, selected)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.flash_n, flash_n)?;
         self.s
-            .table_words
-            .copy_from_host(stream, &self.s.host_table_words)?;
+            .cs_stage
+            .upload_into(stream, &mut self.s.cs, rope_len)?;
+        self.s
+            .table_words_stage
+            .upload_into(stream, &mut self.s.table_words, rope_len)?;
         // The step lays one row in the feature tap, whatever replays it.
         if let Some(f) = self.feat.as_mut() {
             f.step.plan(1);

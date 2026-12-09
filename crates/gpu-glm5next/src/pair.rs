@@ -541,7 +541,7 @@ fn commit_lanes(
     let c = lanes.committed;
     let at = row_lane(c, pos - w.pos0 - 1, count);
     if at != c {
-        lane.copy_from_host(stream, &[at])?;
+        bloomery_gpu::write_u32_async(stream, lane, at)?;
     }
     *lanes = Lanes {
         committed: at,

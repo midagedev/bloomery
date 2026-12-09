@@ -104,11 +104,11 @@ pub(crate) struct PassBufs {
     host: Staging,
 }
 
-/// A plan's host values for a pass.
+/// A plan's pinned staging values for a pass.
 struct Staging {
-    x: Vec<f32>,
-    pos: Vec<u32>,
-    keys: Vec<u32>,
+    x: bloomery_gpu::PinnedStage<f32>,
+    pos: bloomery_gpu::PinnedStage<u32>,
+    keys: bloomery_gpu::PinnedStage<u32>,
 }
 
 impl PassBufs {
@@ -127,9 +127,9 @@ impl PassBufs {
             ids: DeviceBuffer::zeroed(stream, rows * N_USED)?,
             weights: DeviceBuffer::zeroed(stream, rows * N_USED)?,
             host: Staging {
-                x: vec![0.0; rows * d.embd],
-                pos: vec![0; rows],
-                keys: vec![0; rows],
+                x: bloomery_gpu::PinnedStage::new(stream.context(), rows * d.embd)?,
+                pos: bloomery_gpu::PinnedStage::new(stream.context(), rows)?,
+                keys: bloomery_gpu::PinnedStage::new(stream.context(), rows)?,
             },
         })
     }
@@ -270,30 +270,34 @@ impl Body {
             )
         })?;
         let n = dims.embd;
-        for r in rows {
-            let last = r.pos0 as usize + r.rows.len();
-            if last > *ctx {
-                return Err(shape_in(
-                    PASS,
-                    format!(
-                        "slot {}'s rows {:?} from position {} in stores of {ctx}",
-                        r.slot, r.rows, r.pos0
-                    ),
-                ));
-            }
-            for (i, row) in r.rows.clone().enumerate() {
-                let pos = r.pos0 + u32::try_from(i).map_err(|_| shape("a slot's row past u32"))?;
-                bufs.host.pos[row] = pos;
-                bufs.host.keys[row] = pos + 1;
-                embd.fill_into(ids[row], &mut bufs.host.x[row * n..][..n])?;
+        {
+            let x_host = bufs.host.x.host_mut()?;
+            let pos_host = bufs.host.pos.host_mut()?;
+            let keys_host = bufs.host.keys.host_mut()?;
+            for r in rows {
+                let last = r.pos0 as usize + r.rows.len();
+                if last > *ctx {
+                    return Err(shape_in(
+                        PASS,
+                        format!(
+                            "slot {}'s rows {:?} from position {} in stores of {ctx}",
+                            r.slot, r.rows, r.pos0
+                        ),
+                    ));
+                }
+                for (i, row) in r.rows.clone().enumerate() {
+                    let pos =
+                        r.pos0 + u32::try_from(i).map_err(|_| shape("a slot's row past u32"))?;
+                    pos_host[row] = pos;
+                    keys_host[row] = pos + 1;
+                    embd.fill_into(ids[row], &mut x_host[row * n..][..n])?;
+                }
             }
         }
         let s = &mut bufs.s;
-        span_mut(PASS, &mut s.x, 0, total * n)?
-            .copy_from_host(stream, &bufs.host.x[..total * n])?;
-        span_mut(PASS, &mut s.pos, 0, total)?.copy_from_host(stream, &bufs.host.pos[..total])?;
-        span_mut(PASS, &mut s.n_keys, 0, total)?
-            .copy_from_host(stream, &bufs.host.keys[..total])?;
+        bufs.host.x.upload_into(stream, &mut s.x, total * n)?;
+        bufs.host.pos.upload_into(stream, &mut s.pos, total)?;
+        bufs.host.keys.upload_into(stream, &mut s.n_keys, total)?;
         Ok(())
     }
 

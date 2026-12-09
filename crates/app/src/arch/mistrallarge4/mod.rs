@@ -125,12 +125,8 @@ impl Tapped for Session<Body> {
     /// [`Body::read_features`] of the last step's or verify's first `rows` rows, kept for the
     /// borrow.
     fn taps(&mut self, rows: usize) -> Result<&[f32], SessionError> {
-        let read = {
-            let (gpu, _, body) = self.model_mut().body_parts(WHAT)?;
-            body.read_features(gpu, rows)?
-        };
-        self.tapped = read;
-        Ok(&self.tapped)
+        let (gpu, _, body) = self.model_mut().body_parts(WHAT)?;
+        Ok(body.read_features(gpu, rows)?)
     }
 }
 

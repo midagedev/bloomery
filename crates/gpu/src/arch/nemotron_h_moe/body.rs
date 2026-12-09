@@ -423,7 +423,7 @@ impl Body {
             ms: MoeScratch::new(stream, moe, (hidden, ff), &relu2)?,
             branch: Branch::new(gpu.stream_handle())?,
             r: DeviceBuffer::zeroed(stream, hidden)?,
-            words: Words::new(n_kv),
+            words: Words::new(ctx_, n_kv)?,
             sh,
             moe,
             layers,

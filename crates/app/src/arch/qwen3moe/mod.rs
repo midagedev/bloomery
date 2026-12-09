@@ -230,8 +230,7 @@ impl Tapped for Session<Body38> {
     /// model's width a row, kept for the borrow. Blocking.
     fn taps(&mut self, rows: usize) -> Result<&[f32], SessionError> {
         if self.model().draft_tap_width() > 0 {
-            self.tapped = self.model_mut().draft_taps(rows)?;
-            return Ok(&self.tapped);
+            return Ok(self.model_mut().draft_taps(rows)?);
         }
         let walk = self.model().body(WHAT)?.last_walk();
         let v = self.taps_at(walk, rows)?;
@@ -285,8 +284,7 @@ impl Tapped for Session<Body35> {
     /// one. Blocking.
     /// Refused by name for more rows than the last walk laid in.
     fn taps(&mut self, rows: usize) -> Result<&[f32], SessionError> {
-        self.tapped = self.model_mut().draft_taps(rows)?;
-        Ok(&self.tapped)
+        Ok(self.model_mut().draft_taps(rows)?)
     }
 }
 

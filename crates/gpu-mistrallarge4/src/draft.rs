@@ -367,8 +367,13 @@ pub struct Ml4Layers {
     rope: RopeTable,
     /// The target's `token_embd`, read on the host: the anchor's row.
     embed: EmbedTable,
-    /// The anchor's row on the host, `n_embd` values.
-    anchor: Vec<f32>,
+    /// Pinned staging for the anchor's row and the stage calls' rope/slot images.
+    anchor: bloomery_gpu::PinnedStage<f32>,
+    blk_cs_stage: bloomery_gpu::PinnedStage<f32>,
+    blk_slots_stage: bloomery_gpu::PinnedStage<u32>,
+    ctx_cs_stage: bloomery_gpu::PinnedStage<f32>,
+    ctx_slots_stage: bloomery_gpu::PinnedStage<u32>,
+    cs_scratch: Vec<f32>,
     /// The most context rows one append takes: the window in whole groups.
     cap: usize,
     staged: Staged,
@@ -440,7 +445,12 @@ impl Ml4Layers {
             fused: FusedKernels::load(ctx)?,
             step: StepKernels::load(ctx)?,
             rope: RopeTable::new(&spec)?,
-            anchor: vec![0.0; e],
+            anchor: bloomery_gpu::PinnedStage::new(ctx, e)?,
+            blk_cs_stage: bloomery_gpu::PinnedStage::new(ctx, ROWS * hp.rope_dims)?,
+            blk_slots_stage: bloomery_gpu::PinnedStage::new(ctx, ROWS)?,
+            ctx_cs_stage: bloomery_gpu::PinnedStage::new(ctx, cap * hp.rope_dims)?,
+            ctx_slots_stage: bloomery_gpu::PinnedStage::new(ctx, cap)?,
+            cs_scratch: Vec::with_capacity(cap.max(ROWS) * hp.rope_dims),
             embed,
             cap,
             staged: Staged::None,
@@ -492,19 +502,29 @@ impl Ml4Layers {
         Ok(all[e..self.hp.block_size * e].to_vec())
     }
 
-    /// The cos/sin rows of `n` positions from `first`, `rope` each, padded to
-    /// `rows` rows.
-    fn cos_sin(&self, first: u32, n: usize, rows: usize) -> Result<Vec<f32>, GpuError> {
-        let mut out = Vec::with_capacity(rows * self.hp.rope_dims);
+    /// Write the cos/sin rows of `n` positions from `first`, `rope` each,
+    /// padded to `rows` rows, into `out` using `scratch`.
+    fn cos_sin_into(
+        rope: &RopeTable,
+        rope_dims: usize,
+        first: u32,
+        n: usize,
+        rows: usize,
+        scratch: &mut Vec<f32>,
+        out: &mut [f32],
+    ) -> Result<(), GpuError> {
+        scratch.clear();
         for t in 0..n {
             let p = u32::try_from(t)
                 .ok()
                 .and_then(|t| first.checked_add(t))
                 .ok_or_else(|| refuse(format!("position {first} + {t} passes u32")))?;
-            self.rope.push(p, Direction::Forward, &mut out);
+            rope.push(p, Direction::Forward, scratch);
         }
-        out.resize(rows * self.hp.rope_dims, 0.0);
-        Ok(out)
+        let len = scratch.len();
+        out[..len].copy_from_slice(scratch);
+        out[len..rows * rope_dims].fill(0.0);
+        Ok(())
     }
 
     /// Device bytes of every weight buffer, stage by stage in load order.
@@ -606,18 +626,33 @@ impl DraftLayers for Ml4Layers {
         }
         let window = u32::try_from(self.hp.window)
             .map_err(|_| refuse(format!("a window of {}", self.hp.window)))?;
-        let mut slots = vec![0u32; self.cap];
-        for (t, slot) in slots.iter_mut().take(n).enumerate() {
-            let p = u32::try_from(t)
-                .ok()
-                .and_then(|t| first.checked_add(t))
-                .ok_or_else(|| refuse(format!("position {first} + {t} passes u32")))?;
-            *slot = p % window;
+        let cap = self.cap;
+        let rope_dims = self.hp.rope_dims;
+        {
+            let slots = self.ctx_slots_stage.host_mut()?;
+            for (t, slot) in slots[..n].iter_mut().enumerate() {
+                let p = u32::try_from(t)
+                    .ok()
+                    .and_then(|t| first.checked_add(t))
+                    .ok_or_else(|| refuse(format!("position {first} + {t} passes u32")))?;
+                *slot = p % window;
+            }
+            slots[n..cap].fill(0);
+            Self::cos_sin_into(
+                &self.rope,
+                rope_dims,
+                first,
+                n,
+                cap,
+                &mut self.cs_scratch,
+                self.ctx_cs_stage.host_mut()?,
+            )?;
         }
-        let cs = self.cos_sin(first, n, self.cap)?;
         let s = gpu.stream();
-        self.img.ctx_cs.copy_from_host(s, &cs)?;
-        self.img.ctx_slots.copy_from_host(s, &slots)?;
+        self.ctx_cs_stage
+            .upload_into(s, &mut self.img.ctx_cs, cap * rope_dims)?;
+        self.ctx_slots_stage
+            .upload_into(s, &mut self.img.ctx_slots, cap)?;
         self.staged = Staged::Kv(n);
         Ok(())
     }
@@ -686,19 +721,34 @@ impl DraftLayers for Ml4Layers {
                 self.hp.window
             )));
         }
-        let mut slots = vec![0u32; ROWS];
-        for (t, slot) in slots.iter_mut().take(m).enumerate() {
-            *slot = u32::try_from(ctx + t).map_err(|_| refuse(format!("ring slot {}", ctx + t)))?;
-        }
+        let rope_dims = self.hp.rope_dims;
         let keys = u32::try_from(ctx + m).map_err(|_| refuse(format!("{} keys", ctx + m)))?;
-        let cs = self.cos_sin(pos, m, ROWS)?;
-        self.embed.row_into(last, &mut self.anchor)?;
+        {
+            let slots = self.blk_slots_stage.host_mut()?;
+            for (t, slot) in slots[..m].iter_mut().enumerate() {
+                *slot =
+                    u32::try_from(ctx + t).map_err(|_| refuse(format!("ring slot {}", ctx + t)))?;
+            }
+            slots[m..ROWS].fill(0);
+            Self::cos_sin_into(
+                &self.rope,
+                rope_dims,
+                pos,
+                m,
+                ROWS,
+                &mut self.cs_scratch,
+                self.blk_cs_stage.host_mut()?,
+            )?;
+            self.embed.row_into(last, self.anchor.host_mut()?)?;
+        }
         let s = gpu.stream();
-        self.img.blk_cs.copy_from_host(s, &cs)?;
-        self.img.blk_slots.copy_from_host(s, &slots)?;
-        self.img.blk_keys.copy_from_host(s, &[keys])?;
-        let mut first = WindowMut::<f32>::of_mut(&mut self.img.rows, 0, self.hp.n_embd)?;
-        first.copy_from_host(s, &self.anchor)?;
+        self.blk_cs_stage
+            .upload_into(s, &mut self.img.blk_cs, ROWS * rope_dims)?;
+        self.blk_slots_stage
+            .upload_into(s, &mut self.img.blk_slots, ROWS)?;
+        bloomery_gpu::write_u32_async(s, &mut self.img.blk_keys, keys)?;
+        self.anchor
+            .upload_into(s, &mut self.img.rows, self.hp.n_embd)?;
         self.staged = Staged::Block(m);
         Ok(())
     }

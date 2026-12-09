@@ -67,8 +67,7 @@ impl Tapped for Session<Body> {
     /// one. Blocking. Refused by name for more rows than the last walk laid
     /// in.
     fn taps(&mut self, rows: usize) -> Result<&[f32], SessionError> {
-        self.tapped = self.model_mut().draft_taps(rows)?;
-        Ok(&self.tapped)
+        Ok(self.model_mut().draft_taps(rows)?)
     }
 }
 

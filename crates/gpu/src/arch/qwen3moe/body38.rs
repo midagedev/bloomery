@@ -5914,13 +5914,15 @@ impl GpuModel<Body38> {
         let hidden = body.geo.hidden;
         let rows_cap = body.wide.rows.max(body.a.rows);
         let free = gpu.alloc_room()?;
-        body.draft_taps = Some(DraftTaps::new(
+        let mut taps = DraftTaps::new(
             gpu.stream(),
             layers,
             body.plans.len(),
             (hidden, rows_cap),
             free,
-        )?);
+        )?;
+        taps.warm_host(rows_cap)?;
+        body.draft_taps = Some(taps);
         Ok(())
     }
 
@@ -5933,19 +5935,20 @@ impl GpuModel<Body38> {
     }
 
     /// The first `rows` rows of the last walk — a step's one, a verify's `m`,
-    /// or a prompt unit's — one [`GpuModel::draft_tap_width`] row each.
-    /// Blocking. Refused by name with no taps set, or past the last walk's rows.
-    pub fn draft_taps(&mut self, rows: usize) -> Result<Vec<f32>, GpuError> {
+    /// or a prompt unit's — one [`GpuModel::draft_tap_width`] row each,
+    /// borrowed from the taps' pinned readback buffer. Blocking. Refused by
+    /// name with no taps set, or past the last walk's rows.
+    pub fn draft_taps(&mut self, rows: usize) -> Result<&[f32], GpuError> {
         self.draft_tap_rows(0, rows)
     }
 
-    fn draft_tap_rows(&mut self, from: usize, rows: usize) -> Result<Vec<f32>, GpuError> {
+    fn draft_tap_rows(&mut self, from: usize, rows: usize) -> Result<&[f32], GpuError> {
         const WHAT_T: &str = "qwen4exp::draft_taps";
         let (gpu, _, body) = self.body_parts(WHAT_T)?;
         body.draft_taps
-            .as_ref()
+            .as_mut()
             .ok_or(GpuError::state(WHAT_T, "taps set (set_draft_taps)"))?
-            .read(gpu.stream(), from, rows)
+            .read_into(gpu.stream(), from, rows)
     }
 
     /// [`GpuModel::prompt38_with`] with the tapped rows of the call's last
@@ -5972,7 +5975,7 @@ impl GpuModel<Body38> {
             let from = first.max(held);
             let skip = (from - first) as usize;
             let rows = m.draft_tap_rows(skip, rows - skip)?;
-            sink(from, &rows)
+            sink(from, rows)
         };
         self.prompt38_with(tokens, path, Some(&mut unit))
     }

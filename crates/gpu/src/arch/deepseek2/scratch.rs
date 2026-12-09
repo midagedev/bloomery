@@ -194,9 +194,10 @@ pub(super) struct LayerScratch {
     /// `copy_from_host` calls per step, and each of those synchronizes the
     /// stream; one image means one copy and one synchronization.
     pub(super) step_params: DeviceBuffer<u32>,
-    /// Host image of `step_params`, refilled in place each step so this image
-    /// adds no allocation of its own.
-    pub(super) params_host: Vec<u32>,
+    /// Pinned host staging of `step_params` and reusable rope cos/sin buffer,
+    /// refilled in place each step with zero allocation and zero stream wait.
+    pub(super) params_stage: crate::tensor::PinnedStage<u32>,
+    pub(super) cs_host: Vec<f32>,
     /// Non-owning windows into `step_params`, one per kernel argument. The
     /// launches take them exactly as they took the separate buffers; the
     /// parent owns the allocation and these never free it.
@@ -536,7 +537,8 @@ impl LayerScratch {
         let probe_buf = f32n(32)?;
         let ParamImage {
             step_params,
-            params_host,
+            params_stage,
+            cs_host,
             pos_buf,
             n_keys_buf,
             token_buf,
@@ -568,7 +570,8 @@ impl LayerScratch {
             part_v,
             part_ms,
             step_params,
-            params_host,
+            params_stage,
+            cs_host,
             pos_buf,
             n_keys_buf,
             token_buf,
@@ -691,7 +694,8 @@ impl MoeScratch {
 /// `LayerScratch::new` moves them into the arena.
 struct ParamImage {
     step_params: DeviceBuffer<u32>,
-    params_host: Vec<u32>,
+    params_stage: crate::tensor::PinnedStage<u32>,
+    cs_host: Vec<f32>,
     pos_buf: ManuallyDrop<DeviceBuffer<u32>>,
     n_keys_buf: ManuallyDrop<DeviceBuffer<u32>>,
     token_buf: ManuallyDrop<DeviceBuffer<u32>>,
@@ -704,9 +708,11 @@ impl ParamImage {
     fn new(stream: &CudaStream, rope: usize) -> Result<ParamImage, GpuError> {
         // The step image starts where `refresh_params` would leave position 0:
         // token 0, pos 0, one live key, a zeroed rope table.
-        let mut params_host = vec![0u32; SP_CS + rope];
-        params_host[SP_N_KEYS] = 1;
-        let step_params = DeviceBuffer::from_host(stream, &params_host)?;
+        let mut init = vec![0u32; SP_CS + rope];
+        init[SP_N_KEYS] = 1;
+        let step_params = DeviceBuffer::from_host(stream, &init)?;
+        let params_stage = crate::tensor::PinnedStage::new(stream.context(), SP_CS + rope)?;
+        let cs_host = Vec::with_capacity(rope);
         // The four windows the launches take as their own buffers: cut from
         // the image by the `SP_*` layout, checked, then kept as handles — the
         // image moves beside them into the arena, a move of the handle, not
@@ -734,7 +740,8 @@ impl ParamImage {
         };
         Ok(ParamImage {
             step_params,
-            params_host,
+            params_stage,
+            cs_host,
             pos_buf,
             n_keys_buf,
             token_buf,

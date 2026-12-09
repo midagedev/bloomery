@@ -172,7 +172,7 @@ mod gate {
         let mut next = 0;
         for (p, &t) in prompt.iter().enumerate() {
             next = m.step(&[t])?;
-            let taps = m.draft_taps()?;
+            let taps = m.draft_taps()?.to_vec();
             draft.append_as(m.gpu(), u32::try_from(p)?, &taps)?;
         }
         let mut cont = Vec::with_capacity(n_gen + 1);
@@ -187,7 +187,7 @@ mod gate {
             draft.propose_as(m.gpu(), pos, next, WIDTH, &mut out, &mut [])?;
             proposals.push(out);
             next = m.step(&[next])?;
-            let taps = m.draft_taps()?;
+            let taps = m.draft_taps()?.to_vec();
             draft.append_as(m.gpu(), pos, &taps)?;
         }
         if proposals.len() == n_gen {

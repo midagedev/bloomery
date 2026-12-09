@@ -704,28 +704,28 @@ impl GpuModel<Body> {
             free,
         )?;
         t.plan(1);
-        t.warm_host(body.pass_rows())?;
+        t.warm_host(rows)?;
         body.draft = Some(t);
         Ok(())
     }
 
     /// The last step's tapped row, the taps in the order they were named. Blocking; refused by
     /// name with no taps set.
-    pub fn draft_taps(&mut self) -> Result<Vec<f32>, GpuError> {
+    pub fn draft_taps(&mut self) -> Result<&[f32], GpuError> {
         self.draft_taps_rows(1)
     }
 
     /// The first `rows` rows of the last walk's draft taps, each [`GpuModel::draft_tap_width`]
     /// values (the taps in the order they were named): a verify's rows, a prompt pass's, a
-    /// step's one. Blocking; refused by name with no taps set, and past the rows the last walk
-    /// laid in.
-    pub fn draft_taps_rows(&mut self, rows: usize) -> Result<Vec<f32>, GpuError> {
+    /// step's one, borrowed from the taps' pinned readback buffer. Blocking; refused by name
+    /// with no taps set, and past the rows the last walk laid in.
+    pub fn draft_taps_rows(&mut self, rows: usize) -> Result<&[f32], GpuError> {
         const WHAT_T: &str = "inkling2::draft_taps_rows";
         let (gpu, _, body) = self.body_parts(WHAT_T)?;
         body.draft
-            .as_ref()
+            .as_mut()
             .ok_or(GpuError::state(WHAT_T, "taps set (set_draft_taps)"))?
-            .read(gpu.stream(), 0, rows)
+            .read_into(gpu.stream(), 0, rows)
     }
 
     /// The values of one position's draft tap row; 0 with no taps set.
