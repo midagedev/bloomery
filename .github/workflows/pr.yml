@@ -130,7 +130,11 @@ jobs:
             flags+=(-p "$c")
           done
           if [ "${{ steps.scope.outputs.mode }}" = "gpu" ]; then
-            cargo clippy "${flags[@]}" --lib --features gpu
+            # Only bloomery-gpu-gates has the `gpu` feature; cargo refuses the flag when no selected package has it.
+            case " ${{ steps.scope.outputs.crates }} " in
+              *" bloomery-gpu-gates "*) cargo clippy "${flags[@]}" --lib --features gpu ;;
+              *) cargo clippy "${flags[@]}" --lib ;;
+            esac
           else
             cargo clippy "${flags[@]}" --lib --bins
           fi
