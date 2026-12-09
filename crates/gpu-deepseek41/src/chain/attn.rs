@@ -21,8 +21,8 @@
 //!    its norm, rope and f16 cache row, then the index key of the pre-rope
 //!    row. These run every step; the image's group count decides whether a
 //!    row and a key are written;
-//! 4. the query: q_a, its norm (with its q8_1 form when q_b is a K-quant),
-//!    q_b and the tail rope;
+//! 4. the query: q_a, its norm (with its q8_1 form when q_b is a K-quant)
+//!    and q_b; its tail rope is step 7's segment pass's, in its staging;
 //! 5. the latent row: kv, then its norm, tail rope, f16 slot in the ring and
 //!    f16 row in the ring's shadow;
 //! 6. on a layer that runs the indexer: the query's projection of q_a's norm,
@@ -37,10 +37,13 @@
 //!    themselves, so a row's consumers read what its source wrote this pass
 //!    whatever the other rows run between them;
 //! 7. the attention over the window ⧺ the stream's compressed rows read
-//!    through the list, then the inverse rope of its output;
-//! 8. wo_a, its groups in one launch (`q8_0_gemv_heads`, the q8_1 form of
-//!    the heads and `dense`'s Q3_K block diagonal, `dense`'s Q5_K one, or
-//!    `mxfp8_gemv`'s block diagonal), and wo_b (with its
+//!    through the list, in two launches that carry the turns
+//!    (`AttnKernels::enqueue_folded`): the segment pass turns the query's
+//!    tail as it stages the rows, and the merge stores the output after its
+//!    inverse rope — with the heads' q8_1 form when wo_a is Q3_K;
+//! 8. wo_a, its groups in one launch (`q8_0_gemv_heads`, the merge's q8_1
+//!    form of the heads and `dense`'s Q3_K block diagonal, `dense`'s Q5_K
+//!    one, or `mxfp8_gemv`'s block diagonal), and wo_b (with its
 //!    input's q8_1 form first when it is a K-quant);
 //! 9. HC_POST and the ffn's fold in one launch.
 //!
@@ -93,7 +96,9 @@ use model::arch::deepseek41::hparams::{CandidateRole, Hparams, LayerKind};
 use model::arch::deepseek41::names;
 use model::arch::deepseek41::plan::Planner;
 
-use crate::attn::{self as attn_op, AttnArgs, AttnKernels, CommitArgs, SelectedRows, Staged};
+use crate::attn::{
+    self as attn_op, AttnArgs, AttnKernels, CommitArgs, Folds, SelectedRows, Staged, Turn,
+};
 use crate::chain::join::TRUNK;
 use crate::compress::{
     self, CompGeom, CompressKernels, PoolArgs, RowsArgs, W_GROUPS, W_PERSISTS, w_persist, w_read,
@@ -239,7 +244,10 @@ pub struct AttnTaps<'a> {
     /// q_a, then its norm.
     pub q_a: &'a DeviceBuffer<f32>,
     pub q_a_normed: &'a DeviceBuffer<f32>,
-    /// The query heads after the tail rope.
+    /// The query heads: the step's before the tail rope, which its
+    /// attention's segment pass does as it stages them
+    /// ([`AttnKernels::enqueue_folded`]); a prompt batch's
+    /// ([`AttnChain::batch_taps`]) after it.
     pub q: &'a DeviceBuffer<f32>,
     /// The latent projection, and the row normed and roped in f32.
     pub kv: &'a DeviceBuffer<f32>,
@@ -1521,6 +1529,23 @@ impl AttnChain {
             }
         };
         let vis = cx.words.view::<u32>(vis_at, 2 * m)?;
+        // The turns ride in the attention's two launches: the query's forward
+        // turn in the segment pass's staging, the output's inverse turn — and
+        // its q8_1 form where wo_a reads one — in the merge.
+        let groups = d.n_head * d.head_dim / d.group_k;
+        let out_a = Dense::of(w, &n.out_a, d.group_k, groups * d.o_lora_rank)?;
+        let back = cx.words.view::<f32>(lp.back, m * d.rope_dims)?;
+        let folds = Folds {
+            q: Some(Turn {
+                cs: &table,
+                n_dims: d.rope_dims,
+            }),
+            y: Some(Turn {
+                cs: &back,
+                n_dims: d.rope_dims,
+            }),
+            y_q8: matches!(out_a, Dense::Q3K(_)).then_some(&mut s.acts.heads),
+        };
         let args = AttnArgs {
             q: s.q.part(Q),
             window: ring,
@@ -1541,8 +1566,8 @@ impl AttnChain {
             y: &mut s.y,
             fault: cx.fault,
         };
-        k.attn.enqueue(stream, args)?;
-        enqueue_output(&cx, lp, s)?;
+        k.attn.enqueue_folded(stream, args, folds)?;
+        enqueue_output(&cx, lp, s, out_a)?;
         fork.join()?;
         if let Some(join) = join {
             join.join(gpu, TRUNK, &mut s.out)?;
@@ -1735,10 +1760,12 @@ fn normed_act_of<'a>(
 }
 
 /// The query path: q_a (unless the joined launch of the normed input's
-/// projections wrote it — `q_a` is `None` then), its norm, q_b (joined with
-/// the indexer's query projection when [`join_projections`] filed that) and
-/// the tail rope of every head. q_a's norm leaves its q8_1 form too when
-/// q_b, or the layer's indexer query, reads one.
+/// projections wrote it — `q_a` is `None` then), its norm and q_b (joined
+/// with the indexer's query projection when [`join_projections`] filed
+/// that). The tail rope of every head is the attention's segment pass's,
+/// in its staging ([`AttnKernels::enqueue_folded`]), so the heads stay in
+/// `q` before it. q_a's norm leaves its q8_1 form too when q_b, or the
+/// layer's indexer query, reads one.
 fn enqueue_query(
     cx: &Cx<'_>,
     lp: &LayerPlan,
@@ -1784,9 +1811,7 @@ fn enqueue_query(
                 .enqueue_m(cx.gpu, q_b, &s.q_a_normed, act, m, s.q.part_mut(Q))?;
         }
     }
-    let table = cx.words.view::<f32>(lp.forward, m * d.rope_dims)?;
-    cx.k.rope
-        .enqueue_rope_tail(stream, s.q.part_mut(Q), &table, heads(d, m))
+    Ok(())
 }
 
 /// Every query head of the pass's `m` tokens, its tail turned.
@@ -1799,15 +1824,19 @@ fn heads(d: &Dims, m: usize) -> TailShape {
     }
 }
 
-/// The attention output's inverse rope, wo_a and wo_b.
-fn enqueue_output(cx: &Cx<'_>, lp: &LayerPlan, s: &mut Scratch) -> Result<(), GpuError> {
+/// wo_a over the attention output `y`, which the merge stored after its
+/// inverse rope — with the heads' q8_1 form when `out_a`, wo_a's weight,
+/// reads one ([`AttnKernels::enqueue_folded`]) — and wo_b.
+fn enqueue_output(
+    cx: &Cx<'_>,
+    lp: &LayerPlan,
+    s: &mut Scratch,
+    out_a: Dense<'_>,
+) -> Result<(), GpuError> {
     let (d, w, n, stream, m) = (cx.d, cx.w, &lp.names, cx.gpu.stream(), cx.m);
-    let table = cx.words.view::<f32>(lp.back, m * d.rope_dims)?;
-    cx.k.rope
-        .enqueue_rope_tail(stream, &mut s.y, &table, heads(d, m))?;
     let groups = d.n_head * d.head_dim / d.group_k;
     let acts = &mut s.acts;
-    match Dense::of(w, &n.out_a, d.group_k, groups * d.o_lora_rank)? {
+    match out_a {
         Dense::Q8_0 { qs, d: qd } => cx.k.step.enqueue_q8_0_gemv_heads(
             stream,
             Q8_0GemvHeadsArgs {
@@ -1821,13 +1850,11 @@ fn enqueue_output(cx: &Cx<'_>, lp: &LayerPlan, s: &mut Scratch) -> Result<(), Gp
                 y: &mut s.wo_a,
             },
         )?,
+        // The groups' windows of the heads are the columns of one q8_1
+        // activation of `groups` columns, which the merge wrote.
         Dense::Q3K(wa) => {
-            // The groups' windows of the heads are the columns of one q8_1
-            // activation of `groups` columns.
-            cx.gpu
-                .enqueue_quantize_q8_1_layer(&s.y, &mut acts.heads, cx.layer)?;
             cx.k.dense
-                .enqueue_q3k_heads(stream, wa, &acts.heads, d.o_lora_rank, &mut s.wo_a)?;
+                .enqueue_q3k_heads(stream, wa, &acts.heads, d.o_lora_rank, &mut s.wo_a)?
         }
         Dense::Q5K(wa) => cx.k.dense.enqueue_q5k_heads(
             stream,

@@ -555,7 +555,7 @@ mod gate {
         }
         if let Some(p) = args.seams {
             let ids = corpus("prose", p)?;
-            return seams(&mut m, &ids);
+            return seams(&mut m, &ids, (hp.head_dim, hp.rope_dims));
         }
         m.capture_step()?;
         if args.cand {
@@ -3319,8 +3319,16 @@ mod gate {
     }
 
     /// `--seams` (module doc): the record above, then the batch's seams read
-    /// back against it, one line a seam.
-    fn seams(m: &mut Deepseek41Model, ids: &[u32]) -> Result<(), GateError> {
+    /// back against it, one line a seam. `(head_dim, rope_dims)` are the
+    /// heads' width and their tail's: the step's `q` tap holds the heads
+    /// before their tail rope (the step's attention turns the tail as its
+    /// segment pass stages the rows), the batch's after it, so `q` is
+    /// compared on the values before each head's tail.
+    fn seams(
+        m: &mut Deepseek41Model,
+        ids: &[u32],
+        (head_dim, rope_dims): (usize, usize),
+    ) -> Result<(), GateError> {
         let (rec, taps0) = seam_record(m, ids)?;
         m.reset()?;
         let mut off = 0usize;
@@ -3368,16 +3376,17 @@ mod gate {
                     .filter(|(k, _)| k.0 == body::BatchSeamKind::Attn)
                     .count();
                 for ((name, got), (_, want)) in taps_host(gpu, t)?.iter().zip(&taps0[layer_i]) {
-                    let diff = got
-                        .iter()
-                        .zip(want)
-                        .filter(|(a, b)| a.to_bits() != b.to_bits())
-                        .count();
-                    let worst = got
-                        .iter()
-                        .zip(want)
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0f32, f32::max);
+                    // `q`: the values before each head's tail alone (`seams`' doc).
+                    let kept = |i: usize| *name != "q" || i % head_dim < head_dim - rope_dims;
+                    let pairs = || {
+                        got.iter()
+                            .zip(want)
+                            .enumerate()
+                            .filter(|&(i, _)| kept(i))
+                            .map(|(_, p)| p)
+                    };
+                    let diff = pairs().filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    let worst = pairs().map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                     println!(
                         "{NAME}: seams | attention layer {} {name}: {diff} of {} differ, max |diff| {worst:e}; first values batch {:?} step {:?}",
                         seam.layer,

@@ -40,13 +40,23 @@
 //! positions against eager runs; and each shape the staged enqueue and the
 //! commit refuse, refused by name before any launch.
 //!
+//! The folded turns (`AttnKernels::enqueue_folded`): over a prefix case and a
+//! selected-rows case of [`FOLD_TOKENS`] tokens, the query's tail turn in the
+//! segment pass and the output's inverse turn with the heads' q8_1 in the
+//! merge against the separate launches they save — `ds41_rope_tail` on `q`,
+//! the attention, `ds41_rope_tail` on `y`, the q8_1 quantize of the grouped
+//! heads — bit for bit (the partials, `y`, the q8_1 codes and scales), the
+//! query buffer left as uploaded; the output's turn alone the same `y`; and
+//! each shape the folded enqueue refuses, refused by name before any launch.
+//!
 //! No clause here reads ik's dump.
 //! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
 
-use bloomery_gpu::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError, LAYER_NONE};
+use bloomery_gpu::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError, LAYER_NONE, Q8Act};
 use bloomery_gpu_deepseek41::attn::{
-    self, AttnArgs, AttnKernels, CommitArgs, LATENT, SelectedRows, Staged,
+    self, AttnArgs, AttnKernels, CommitArgs, Folds, LATENT, SelectedRows, Staged, Turn,
 };
+use bloomery_gpu_deepseek41::rope::{RopeKernels, TailShape};
 use bloomery_gpu_gates::{
     GateError, KERNEL_BAND, NAN_F16, activations, bits_equal, checks_failed, max_rel_err,
     no_local_depot, open_split, ref_model_path, verdict,
@@ -78,6 +88,11 @@ struct Shape {
     /// `attention.sliding_window`: our ring's height.
     window: usize,
     scale: f32,
+    /// `rope.dimension_count`: each head's turned tail.
+    rope_dims: usize,
+    /// An output group's values, `heads · LATENT / o_groups`: a q8_1 column
+    /// of the heads wo_a reads.
+    group_k: usize,
 }
 
 impl Shape {
@@ -93,6 +108,8 @@ impl Shape {
             heads: hp.n_head,
             window: hp.window,
             scale: 1.0 / (LATENT as f32).sqrt(),
+            rope_dims: hp.rope_dims,
+            group_k: hp.n_head * LATENT / hp.o_groups.max(1),
         })
     }
 }
@@ -126,9 +143,13 @@ pub fn run() -> Result<(), GateError> {
     let mut ok = no_local_depot(&[
         "ds41_attn_seg",
         "ds41_attn_seg_sel",
+        "ds41_attn_seg_turn",
+        "ds41_attn_seg_sel_turn",
         "ds41_attn_seg_stage",
         "ds41_attn_seg_sel_stage",
         "ds41_attn_merge",
+        "ds41_attn_merge_turn",
+        "ds41_attn_merge_turn_q8",
         "ds41_ring_commit",
     ])?;
     let mut kernel_max = 0.0f32;
@@ -155,6 +176,7 @@ pub fn run() -> Result<(), GateError> {
     ok &= stage_cases(&kernels, stream, gpu.unlabelled_sink(), &set, &sinks)?;
     ok &= stage_graph_replay(&gpu, &kernels, &set, &sinks)?;
     ok &= stage_refusals(&kernels, stream, gpu.unlabelled_sink(), &set)?;
+    ok &= fold_cases(&gpu, &kernels, &set, &sinks)?;
 
     println!(
         "gate_deepseek41_attn: kernel_rel max {kernel_max:.2e} (band {KERNEL_BAND:e}) over the \
@@ -1340,6 +1362,231 @@ fn stage_refusals(
         && launch.window.buf().to_host_vec(stream)? == c.ring;
     println!(
         "refuse: {} refusals, output and ring untouched {}",
+        got.len(),
+        verdict(quiet)
+    );
+    Ok(pass && quiet)
+}
+
+// ------------------------------------------------------------ folded turns
+
+/// Tokens of a folded case: two, so each turn reads a table row past token
+/// 0's.
+const FOLD_TOKENS: usize = 2;
+/// The folded cases' first position: compressed rows visible on both
+/// sources, the list's stride on the selected one.
+const FOLD_BASE: usize = 300;
+
+/// A turn of `n_dims` dims by the table `cs`.
+fn turned(cs: &DeviceBuffer<f32>, n_dims: usize) -> Option<Turn<'_>> {
+    Some(Turn { cs, n_dims })
+}
+
+/// The folded turns against the separate launches they save (module doc),
+/// then [`fold_refusals`].
+fn fold_cases(
+    gpu: &Gpu,
+    kernels: &AttnKernels,
+    set: &Shape,
+    sinks: &[f32],
+) -> Result<bool, GateError> {
+    let stream = gpu.stream();
+    let rope = RopeKernels::load(gpu.context())?;
+    let (n_dims, tokens) = (set.rope_dims, FOLD_TOKENS);
+    // A table of `tokens` rows of `n_dims / 2` unit pairs at distinct angles,
+    // and the back table that turns the other way (`s` negated), as the step
+    // image holds them.
+    let table = |sign: f32| -> Vec<f32> {
+        (0..tokens * n_dims / 2)
+            .flat_map(|i| {
+                let a = 0.37 * (i as f32 + 1.0);
+                [a.cos(), sign * a.sin()]
+            })
+            .collect()
+    };
+    let fwd = DeviceBuffer::from_host(stream, &table(1.0))?;
+    let back = DeviceBuffer::from_host(stream, &table(-1.0))?;
+    let shape = TailShape {
+        width: LATENT,
+        n_dims,
+        n_vec: set.heads,
+        m: tokens,
+    };
+    let cols = tokens * set.heads * LATENT / set.group_k;
+    let mut ok = true;
+    for keys in [StageKeys::Prefix, StageKeys::Sel] {
+        let c = StageCase::new(set, tokens, FOLD_BASE, keys)?;
+        let ring = c.full_ring();
+        let inputs = c.inputs(sinks, &ring, 0, tokens);
+        // The separate launches: the query's turn in place, the attention,
+        // the output's turn in place, the grouped heads' q8_1.
+        let mut sep = Launch::new(stream, &inputs, gpu.unlabelled_sink())?;
+        sep.poison(stream)?;
+        rope.enqueue_rope_tail(stream, &mut sep.q, &fwd, shape)?;
+        sep.enqueue(kernels, stream, set.scale)?;
+        rope.enqueue_rope_tail(stream, &mut sep.y, &back, shape)?;
+        let mut sep_q8 = Q8Act::with_slots(stream, cols, set.group_k)?;
+        gpu.enqueue_quantize_q8_1(&sep.y, &mut sep_q8)?;
+        // Both turns and the q8_1 in the two launches.
+        let mut full = Launch::new(stream, &inputs, gpu.unlabelled_sink())?;
+        full.poison(stream)?;
+        let mut full_q8 = Q8Act::with_slots(stream, cols, set.group_k)?;
+        kernels.enqueue_folded(
+            stream,
+            full.args(set.scale),
+            Folds {
+                q: turned(&fwd, n_dims),
+                y: turned(&back, n_dims),
+                y_q8: Some(&mut full_q8),
+            },
+        )?;
+        // Both turns, no q8_1: the merge's turn entry alone.
+        let mut bare = Launch::new(stream, &inputs, gpu.unlabelled_sink())?;
+        bare.poison(stream)?;
+        kernels.enqueue_folded(
+            stream,
+            bare.args(set.scale),
+            Folds {
+                q: turned(&fwd, n_dims),
+                y: turned(&back, n_dims),
+                y_q8: None,
+            },
+        )?;
+        stream.synchronize()?;
+        let want_y = sep.y.to_host_vec(stream)?;
+        let written = want_y.iter().all(|v| v.is_finite());
+        let parts = bits_equal(
+            &full.part_v.to_host_vec(stream)?,
+            &sep.part_v.to_host_vec(stream)?,
+        ) && bits_equal(
+            &full.part_ms.to_host_vec(stream)?,
+            &sep.part_ms.to_host_vec(stream)?,
+        );
+        let y = bits_equal(&full.y.to_host_vec(stream)?, &want_y)
+            && bits_equal(&bare.y.to_host_vec(stream)?, &want_y);
+        let q8 = full_q8.q3().to_host_vec(stream)? == sep_q8.q3().to_host_vec(stream)?
+            && bits_equal(
+                &full_q8.d8().to_host_vec(stream)?,
+                &sep_q8.d8().to_host_vec(stream)?,
+            );
+        let q_kept = bits_equal(&full.q.to_host_vec(stream)?, inputs.q);
+        let pass = written && parts && y && q8 && q_kept;
+        ok &= pass;
+        println!(
+            "fold {} tokens={tokens} from {FOLD_BASE}: separate y every value finite {written}; \
+             folded against separate, bit for bit: partials {parts}, y (with and without the \
+             q8_1) {y}, q8_1 codes and scales over {cols} columns {q8}; q as uploaded \
+             {q_kept}: {}",
+            keys.name(),
+            verdict(pass)
+        );
+    }
+    Ok(ok & fold_refusals(gpu, kernels, set, sinks)?)
+}
+
+/// Each shape [`AttnKernels::enqueue_folded`] refuses, refused by name with
+/// the output left NaN: an odd turn, one wider than a row, a table short of
+/// the launch's tokens, a q8_1 form without the output's turn, and one whose
+/// columns are not the heads' rows.
+fn fold_refusals(
+    gpu: &Gpu,
+    kernels: &AttnKernels,
+    set: &Shape,
+    sinks: &[f32],
+) -> Result<bool, GateError> {
+    let stream = gpu.stream();
+    let (n_dims, tokens) = (set.rope_dims, FOLD_TOKENS);
+    let c = StageCase::new(set, tokens, FOLD_BASE, StageKeys::Prefix)?;
+    let ring = c.full_ring();
+    let mut l = Launch::new(
+        stream,
+        &c.inputs(sinks, &ring, 0, tokens),
+        gpu.unlabelled_sink(),
+    )?;
+    l.poison(stream)?;
+    let cs = DeviceBuffer::from_host(stream, &vec![1.0f32; tokens * LATENT])?;
+    let one_token = DeviceBuffer::from_host(stream, &vec![1.0f32; n_dims])?;
+    let cols = tokens * set.heads * LATENT / set.group_k;
+    let mut short_q8 = Q8Act::with_slots(stream, cols - 1, set.group_k)?;
+    let mut fits_q8 = Q8Act::with_slots(stream, cols, set.group_k)?;
+    let scale = set.scale;
+    let got: Vec<(&str, String, Result<(), GpuError>)> = vec![
+        (
+            "folded: an odd query turn",
+            format!("the query turn's {} dims", n_dims - 1),
+            kernels.enqueue_folded(
+                stream,
+                l.args(scale),
+                Folds {
+                    q: turned(&cs, n_dims - 1),
+                    ..Folds::default()
+                },
+            ),
+        ),
+        (
+            "folded: an output turn wider than a row",
+            format!("the output turn's {} dims", LATENT + 2),
+            kernels.enqueue_folded(
+                stream,
+                l.args(scale),
+                Folds {
+                    y: turned(&cs, LATENT + 2),
+                    ..Folds::default()
+                },
+            ),
+        ),
+        (
+            "folded: a table of one token's pairs",
+            format!("the query turn's table holds {n_dims}"),
+            kernels.enqueue_folded(
+                stream,
+                l.args(scale),
+                Folds {
+                    q: turned(&one_token, n_dims),
+                    ..Folds::default()
+                },
+            ),
+        ),
+        (
+            "folded: a q8_1 form without the output's turn",
+            "folded with its turn only".to_string(),
+            kernels.enqueue_folded(
+                stream,
+                l.args(scale),
+                Folds {
+                    y_q8: Some(&mut fits_q8),
+                    ..Folds::default()
+                },
+            ),
+        ),
+        (
+            "folded: a q8_1 form one column short",
+            format!("a q8_1 form of {} columns", cols - 1),
+            kernels.enqueue_folded(
+                stream,
+                l.args(scale),
+                Folds {
+                    y: turned(&cs, n_dims),
+                    y_q8: Some(&mut short_q8),
+                    ..Folds::default()
+                },
+            ),
+        ),
+    ];
+    let mut pass = true;
+    for (name, want, r) in &got {
+        let (ok, text) = match r {
+            Err(GpuError::Shape { detail, .. }) => (detail.contains(want.as_str()), detail.clone()),
+            Err(e) => (false, format!("not a shape error: {e}")),
+            Ok(()) => (false, "accepted".to_string()),
+        };
+        pass &= ok;
+        println!("refuse {name}: \"{text}\" names \"{want}\" {}", verdict(ok));
+    }
+    stream.synchronize()?;
+    let quiet = l.y.to_host_vec(stream)?.iter().all(|v| v.is_nan());
+    println!(
+        "refuse: {} folded refusals, output untouched {}",
         got.len(),
         verdict(quiet)
     );

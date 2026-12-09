@@ -1002,11 +1002,16 @@ mod gate {
     ///   {0.5, 2, above the whole spread}, weighs them by their unbiased scores as the unbiased
     ///   run's weight rule does, and at the large λ every pick is a resident expert (twelve
     ///   residents, six picks);
+    /// - **bonus table**: `BonusRows`, one launch over three layers' map rows from a row's
+    ///   start, holds each layer's row bit for bit as `route_resident_bias` over that layer's row
+    ///   alone writes it, at λ 2 over three distinct bases and maps (the dozen residents above,
+    ///   every 7th expert, none); a row read before the start, after the walk's retire, for a
+    ///   unit whose start never ran and for a layer past the map is refused by name;
     /// - **cut**: `route_cut_weights` on the plain router's output keeps its ids, renormalizes
     ///   the first k' slots as `runtime::routedial::cut_weights` does and leaves the later weights
     ///   exactly 0, for k' in {1, 3, 4, 5}: k' picks carry a weight.
     fn route_dial_cases(gpu: &Gpu) -> Result<bool, GateError> {
-        use bloomery_gpu::route_dial::RouteDialKernels;
+        use bloomery_gpu::route_dial::{BonusRows, RouteDialKernels};
         use runtime::routedial::{biased_picks, cut_weights};
         const K: usize = 64;
         const SCALE: f32 = 1.5;
@@ -1082,6 +1087,53 @@ mod gate {
                 "route dials bonus λ {lambda}: ids {} weights (unbiased scores) {} residents {residents}/{N_USED}: {}",
                 verdict(ids_ok),
                 verdict(w_ok),
+                verdict(pass)
+            );
+        }
+        {
+            // Three layers from layer 5, two units; the map's rows in the map's order.
+            const FIRST: usize = 5;
+            const LAMBDA: f32 = 2.0;
+            let rows: [Vec<u32>; 3] = [
+                map_row.clone(),
+                (0..N_EXPERT)
+                    .map(|e| if e % 7 == 0 { (e / 7) as u32 } else { HOST })
+                    .collect(),
+                vec![HOST; N_EXPERT],
+            ];
+            let bases: Vec<Vec<f32>> = (0..rows.len())
+                .map(|i| activations(N_EXPERT, 1, 0xD1A1_0010 + i as u32))
+                .collect();
+            let map3 = DeviceBuffer::from_host(stream, &rows.concat())?;
+            let layers = FIRST..FIRST + rows.len();
+            let mut table =
+                BonusRows::upload(stream, LAMBDA, (layers.clone(), N_EXPERT), 2, |l| {
+                    Ok(bases[l - FIRST].clone())
+                })?;
+            let state = |r: Result<bloomery_gpu::Window<'_, f32>, GpuError>| {
+                matches!(r, Err(GpuError::State { .. }))
+            };
+            let before = state(table.row(FIRST, 0));
+            table.enqueue(&dial, stream, &map3, 0)?;
+            let mut same = true;
+            for (i, l) in layers.clone().enumerate() {
+                let one = DeviceBuffer::from_host(stream, &bases[i])?;
+                let mut want = DeviceBuffer::from_host(stream, &zero)?;
+                dial.enqueue_resident_bias(stream, (&one, &map3, i * N_EXPERT), LAMBDA, &mut want)?;
+                let got = table.row(l, 0)?.to_host_vec(stream)?;
+                same &= bits_equal(&got, &want.to_host_vec(stream)?);
+            }
+            let past = matches!(table.row(layers.end, 0), Err(GpuError::Shape { .. }));
+            let other_unit = state(table.row(FIRST, 1));
+            table.retire(0);
+            let retired = state(table.row(FIRST, 0));
+            stream.synchronize()?;
+            let pass = same && before && past && other_unit && retired;
+            ok &= pass;
+            println!(
+                "route dials bonus table λ {LAMBDA} over layers {layers:?}: each row the \
+                 one-layer launch's bits {same}; refused: before the start {before}, past the map \
+                 {past}, an unstarted unit {other_unit}, after the retire {retired}: {}",
                 verdict(pass)
             );
         }

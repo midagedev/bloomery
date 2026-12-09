@@ -16,6 +16,8 @@ pub const ARRIVALS: usize = 1;
 pub struct Predicted {
     /// Per layer kind (its name), the attention's kernels, the MoE's and how many layers are of it.
     pub kinds: Vec<(String, usize, usize, usize)>,
+    /// The row's start besides the gather: the MoE piece's bonus table (`Body::row_launches`).
+    pub row: usize,
     pub attn: usize,
     pub ffn: usize,
     pub glue: usize,
@@ -34,9 +36,10 @@ impl Predicted {
             );
         }
         println!(
-            "predict step: gather 1 + attn {} + ffn {} + glue {} = {} kernels, {} memops (go and \
-             wait per layer, {ARRIVALS} rows wait), {ARRIVALS} memcpy (the rows' arrival), 0 other",
-            self.attn, self.ffn, self.glue, self.kernels, self.memops
+            "predict step: gather 1 + row start {} + attn {} + ffn {} + glue {} = {} kernels, {} \
+             memops (go and wait per layer, {ARRIVALS} rows wait), {ARRIVALS} memcpy (the rows' \
+             arrival), 0 other",
+            self.row, self.attn, self.ffn, self.glue, self.kernels, self.memops
         );
     }
 
@@ -47,24 +50,6 @@ impl Predicted {
     }
 }
 
-/// The step's predicted kernels: per layer the attention's (14, and on a
-/// compressor's layer its kv projection, its gate and pool above ratio 1
-/// or its row at ratio 1, and three for index keys; on an indexer layer
-/// its two projections and the score and top-k passes, and without a
-/// compressor the q8_1 of the normed input its weights read unless q_a
-/// or kv, being K-quants, already had the norm leave it; two more on a
-/// layer the candidate mask gives a role — the source's block keys and
-/// selection, a consumer's compaction and remap; one more for the
-/// q8_1 of the heads when wo_a reads q8_1 and one for wo_a's when wo_b
-/// does; a projection of Q5_K, Q8_0 or BF16 weights reads f32 and takes no
-/// q8_1 launch, so index keys cost two when their projection is one) and the MoE sub-layer's (its own count: ten with card
-/// experts, seven without, one more for a q8_1 shared down projection);
-/// the glue's (the broadcast, three and two per engram site and one more
-/// for the looked-up rows' q8_1 when wkv is a K-quant, the collapse and
-/// the head's: its norm, the gemv, the argmax, and the q8_1 of its input
-/// unless `output.weight` is Q8_0 or BF16) and the gather — less one launch for each projection
-/// a Q3_K row join folds into another's (`join_projections`). The types
-/// come from `split`. Printed as the table G2 pins.
 /// Whether a layer whose MoE piece enqueues `ffn_launches` kernels (`FfnPiece::launches`) runs card
 /// experts: the piece enqueues 7 without them and 10 with them, one more in either case when the
 /// shared expert's down reads q8_1 rows.
@@ -72,6 +57,28 @@ pub fn has_card_experts(ffn_launches: usize) -> bool {
     ffn_launches >= 10
 }
 
+/// The step's predicted kernels: per layer the attention's (12, and on a
+/// compressor's layer its kv projection, its gate and pool above ratio 1
+/// or its row at ratio 1, and three for index keys; on an indexer layer
+/// its two projections and the score and top-k passes, and without a
+/// compressor the q8_1 of the normed input its weights read unless q_a
+/// or kv, being K-quants, already had the norm leave it; two more on a
+/// layer the candidate mask gives a role — the source's block keys and
+/// selection, a consumer's compaction and remap; one more for wo_a's
+/// output in q8_1 when wo_b reads it — the q rope, the inverse rope and
+/// the heads' q8_1 for a Q3_K wo_a are the attention's two launches' own;
+/// a projection of Q5_K, Q8_0 or BF16 weights reads f32 and takes no q8_1
+/// launch, so index keys cost two when their projection is one) and the
+/// MoE sub-layer's (its own count: ten with card experts, seven without,
+/// one more for a q8_1 shared down projection); the row's start (the
+/// gather, and the MoE piece's bonus table with the router's resident
+/// bonus on, `Body::row_launches`); the glue's (the broadcast, three and
+/// two per engram site and one more for the looked-up rows' q8_1 when wkv
+/// is a K-quant, the collapse and the head's: its norm, the gemv, the
+/// argmax, and the q8_1 of its input unless `output.weight` is Q8_0 or
+/// BF16) — less one launch for each projection a Q3_K row join folds into
+/// another's (`join_projections`). The types come from `split`. Printed as
+/// the table G2 pins.
 pub fn predicted(split: &Split, hp: &Hparams, body: &Body) -> Result<Predicted, GateError> {
     let ty = |name: String| {
         split
@@ -104,11 +111,14 @@ pub fn predicted(split: &Split, hp: &Hparams, body: &Body) -> Result<Predicted, 
         // PIN(2026-10-25): the launches that only quantize an activation to q8_1 go with the
         // weights that read it (`Dense::reads_q8_1`: Q3_K and Q4_K); a Q5_K, Q8_0 or BF16
         // projection reads the f32 activation (ISTA's dense types). The index keys' q8_1 of the
-        // pooled row follows indexer.attn_k, the indexer's q8_1 of the normed input indexer.proj,
-        // and wo_a's q8_1 of the heads wo_a itself; Q3_K files count as before.
+        // pooled row follows indexer.attn_k, the indexer's q8_1 of the normed input indexer.proj;
+        // Q3_K files count as before.
+        // PIN(2026-12-10): the q rope, the inverse rope and the heads' q8_1 for wo_a ride in the
+        // attention's segment pass and merge (`AttnKernels::enqueue_folded`, ds41fold): 14 + [wo_a
+        // reads q8_1] becomes 12.
         let keys_q8_1 = k.index_keys && q8_1(ty(names::indexer_attn_k(l))?);
         let proj_q8_1 = k.indexer && q8_1(ty(names::indexer_proj(l))?);
-        let attn = 14 - folded
+        let attn = 12 - folded
             + own.map_or(0, |c| 1 + if c.gated { 2 } else { 1 })
             + if k.index_keys {
                 2 + usize::from(keys_q8_1)
@@ -124,7 +134,6 @@ pub fn predicted(split: &Split, hp: &Hparams, body: &Body) -> Result<Predicted, 
             // PIN(2026-10-02): the candidate mask's launches (candwire): two on its
             // source and two on each consumer, 2 + 4 × 2 = 10 a step on the V4.1 file.
             + 2 * usize::from(hp.candidate_role(l).is_some())
-            + usize::from(q8_1(ty(names::attn_output_a(l))?))
             + usize::from(q8_1(ty(names::attn_output_b(l))?));
         let ffn = body
             .ffn_launches(l)
@@ -165,13 +174,17 @@ pub fn predicted(split: &Split, hp: &Hparams, body: &Body) -> Result<Predicted, 
     // argmax and, where the gemv reads q8_1 rows (a Q8_0 or BF16 head reads f32), their quantizer.
     let head_quantizes = !matches!(ty(names::output())?, GgmlType::Q8_0 | GgmlType::BF16);
     let glue = 1 + 3 * sites + wkv_q8_1 + 2 * sites + 1 + 3 + usize::from(head_quantizes);
-    let kernels = 1 + attn_total + ffn_total + glue;
+    // PIN(2026-12-10): the resident bonus's bias is one launch at the row's start over every
+    // layer's row of the slot map (`BonusRows`, ds41fold), not one before each layer's router.
+    let row = body.row_launches();
+    let kernels = 1 + row + attn_total + ffn_total + glue;
     // PIN(2026-09-25): the engram rows reach the card after the launch — one flag wait and
     // one copy before the first site's token-only work (`RowsArrival`), where the step had
     // two batches per layer and no copy.
     let memops = 2 * hp.n_layer + ARRIVALS;
     Ok(Predicted {
         kinds,
+        row,
         attn: attn_total,
         ffn: ffn_total,
         glue,

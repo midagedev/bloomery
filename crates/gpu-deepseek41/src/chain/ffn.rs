@@ -92,7 +92,9 @@ use bloomery_gpu::kquant::act::Act;
 use bloomery_gpu::kquant::sel::SelDown;
 use bloomery_gpu::q4k_sel::QuantSel;
 use bloomery_gpu::quant_sel::QuantSelKernels;
-use bloomery_gpu::route_dial::{Beside, MaskedBias, RouteCensus, RouteDialKernels, RouteSetup};
+use bloomery_gpu::route_dial::{
+    Beside, BonusRows, MaskedBias, RouteCensus, RouteDialKernels, RouteSetup,
+};
 use bloomery_gpu::weights::{DevWeight, Weights};
 use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError, Q8Act, launch_u32};
 use bloomery_levers::BonusPick;
@@ -1245,9 +1247,10 @@ pub struct FfnPiece {
 /// A load's router levers, resolved ([`FfnPiece::set_route_dials`]).
 struct DialState {
     kernels: RouteDialKernels,
-    /// λ and the biased selection bias the router reads in place of the file's, one layer's at a
-    /// time (the launches are in stream order on the engine stream, so the rows share it).
-    bonus: Option<(f32, DeviceBuffer<f32>)>,
+    /// λ and every layer's biased selection bias, which each row's start writes in one launch
+    /// ([`FfnPiece::enqueue_row_start`]) and the router reads in place of the file's (the
+    /// launches are in stream order on the engine stream, so the rows share the table).
+    bonus: Option<BonusRows>,
     /// The first `cut` of the router's slots run; `None` the model's own count.
     cut: Option<usize>,
     /// `BLOOMERY_ROUTE_MASK`'s buffers: a layer's file bias with its banned experts pushed down,
@@ -1431,10 +1434,23 @@ impl FfnPiece {
             Ok(w.f32_buf(ENQUEUE, &self.cfg[i].bias)?
                 .to_host_vec(gpu.stream())?)
         })?;
+        // The table's rows are the map's: row `i` the piece's layer `i`, at the map word
+        // `cfg[i].row_off = i · n_expert` (`with_rows`), which the row start's one launch reads.
         let bonus = pick
             .lambda
             .map(|lambda| {
-                Ok::<_, GpuError>((lambda, DeviceBuffer::zeroed(gpu.stream(), self.n_expert)?))
+                BonusRows::upload(
+                    gpu.stream(),
+                    lambda,
+                    (self.layers.clone(), self.n_expert),
+                    self.rows.len(),
+                    |l| {
+                        let i = self.layer_index(l, ENQUEUE)?;
+                        debug_assert_eq!(self.cfg[i].row_off, i * self.n_expert);
+                        let file = w.f32_buf(ENQUEUE, &self.cfg[i].bias)?;
+                        Ok(masked.get(l).unwrap_or(file).to_host_vec(gpu.stream())?)
+                    },
+                )
             })
             .transpose()?;
         let census = setup
@@ -1513,18 +1529,46 @@ impl FfnPiece {
     }
 
     /// Kernel launches layer `layer` enqueues, besides its two
-    /// memory-operation batches; it enqueues no copy.
+    /// memory-operation batches; it enqueues no copy. The bonus's launch is
+    /// a row's, not a layer's ([`FfnPiece::row_launches`]).
     #[must_use]
     pub fn launches(&self, layer: usize) -> Option<usize> {
         self.cfg_of(layer).map(|c| {
             let base = if c.n_card > 0 { 10 } else { 7 };
             let dials = self.dials.as_ref().map_or(0, |d| {
-                usize::from(d.bonus.is_some())
-                    + usize::from(d.cut.is_some())
-                    + usize::from(d.census.is_some())
+                usize::from(d.cut.is_some()) + usize::from(d.census.is_some())
             });
             base + usize::from(c.sh_down_q8_1) + 2 * usize::from(c.sh_rows) + dials
         })
+    }
+
+    /// Kernel launches a row's start enqueues ([`FfnPiece::enqueue_row_start`]): the bonus's
+    /// table, one with the bonus on.
+    #[must_use]
+    pub fn row_launches(&self) -> usize {
+        usize::from(self.dials.as_ref().is_some_and(|d| d.bonus.is_some()))
+    }
+
+    /// Row `row`'s start, before its first layer: with the bonus on, every layer's biased
+    /// selection bias from `slots`, the card copy of the slot map, in one launch
+    /// ([`BonusRows::enqueue`]); nothing with it off. The map's words do not change before the
+    /// row's last router reads its layer's row (`bloomery_gpu::route_dial`'s module doc), so each
+    /// row of the table is the bits a launch at its layer would write. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_row_start(
+        &mut self,
+        gpu: &Gpu,
+        slots: &DeviceTensor<u32>,
+        row: usize,
+    ) -> Result<(), GpuError> {
+        match self.dials.as_mut() {
+            Some(DialState {
+                kernels,
+                bonus: Some(table),
+                ..
+            }) => table.enqueue(kernels, gpu.stream(), slots.buf(), row),
+            _ => Ok(()),
+        }
     }
 
     /// Device bytes of the piece's own scratch, every row's and the GEMM
@@ -1535,7 +1579,7 @@ impl FfnPiece {
             + hc_pre_scratch_bytes(&self.hc_scratch)
             + self.routes.bytes()
             + self.dials.as_ref().map_or(0, |d| {
-                d.bonus.as_ref().map_or(0, |(_, b)| b.num_bytes())
+                d.bonus.as_ref().map_or(0, BonusRows::bytes)
                     + d.masked.bytes()
                     + d.census.as_ref().map_or(0, RouteCensus::bytes)
             })
@@ -1944,33 +1988,22 @@ impl FfnPiece {
             hybrid.boundary_mut().normed_mut(),
             fault,
         )?;
-        // The levers' launches, when on: the layer's selection bias (the mask's buffer where the
-        // layer has banned experts, the file's otherwise) with the bonus on the stage card's
-        // experts before the router, the cut of its weights and the census add after it. All off,
-        // the router reads the file's bias as it did.
-        let bias = match self.dials.as_mut() {
+        // The levers' launches, when on: the layer's selection bias — with the bonus, the layer's
+        // row of the table the row's start wrote (`enqueue_row_start`), else the mask's buffer
+        // where the layer has banned experts and the file's otherwise — then the router, the cut
+        // of its weights and the census add after it. All off, the router reads the file's bias
+        // as it did.
+        let last = layer + 1 == self.layers.end;
+        let biased = match self.dials.as_ref() {
             Some(DialState {
-                kernels,
-                bonus,
-                masked,
-                ..
-            }) => {
-                let base = masked.get(layer).unwrap_or(lw.bias);
-                match bonus {
-                    Some((lambda, scratch)) => {
-                        let row_off = self.cfg[layer - self.layers.start].row_off;
-                        kernels.enqueue_resident_bias(
-                            stream,
-                            (base, io.slots.buf(), row_off),
-                            *lambda,
-                            scratch,
-                        )?;
-                        &*scratch
-                    }
-                    None => base,
-                }
-            }
-            None => lw.bias,
+                bonus: Some(table), ..
+            }) => Some(table.row(layer, row)?),
+            _ => None,
+        };
+        let bias = match (&biased, self.dials.as_ref()) {
+            (Some(b), _) => &**b,
+            (None, Some(d)) => d.masked.get(layer).unwrap_or(lw.bias),
+            (None, None) => lw.bias,
         };
         self.router.enqueue_router(
             stream,
@@ -1981,6 +2014,14 @@ impl FfnPiece {
             &mut r.rout,
             fault,
         )?;
+        drop(biased);
+        if last
+            && let Some(DialState {
+                bonus: Some(table), ..
+            }) = self.dials.as_mut()
+        {
+            table.retire(row);
+        }
         let live = match self.dials.as_ref().and_then(|d| d.cut.map(|cut| (d, cut))) {
             Some((d, cut)) => {
                 d.kernels.enqueue_cut(

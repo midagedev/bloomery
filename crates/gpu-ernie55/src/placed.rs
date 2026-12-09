@@ -316,10 +316,15 @@ impl Body {
         w: &Weights,
         setup: &RouteSetup,
     ) -> Result<(), GpuError> {
+        // The bonus reads the placed side's card copy of the slot map, a row a layer of the map.
+        let map = self
+            .placed
+            .as_ref()
+            .map(|p| p.shell.hybrid.slots().layers());
         let cut = self
             .parts
             .moe
-            .set_route_dials(gpu, w, self.sh.n_layer, setup)?;
+            .set_route_dials(gpu, w, self.sh.n_layer, setup, map)?;
         if let Some(placed) = self.placed.as_mut() {
             placed.shell.hybrid.set_route_cut(cut);
         }
@@ -345,10 +350,9 @@ fn front(
     {
         let Body { parts, .. } = &mut *body;
         let x = parts.trunk.normed();
-        let slots = Some((side.slots().buf(), side.row_off(l)));
         parts
             .moe
-            .enqueue_front(cx, l, x, (slots, hy.boundary_mut().normed_mut()))?;
+            .enqueue_front(cx, l, x, hy.boundary_mut().normed_mut())?;
     }
     tap_picks(cx.gpu, body, l, 1)?;
     side.go(cx.gpu, body.parts.moe.route(), hy, l)
@@ -398,7 +402,9 @@ struct StepWalk<'a> {
     card: bool,
 }
 
-/// Walk every layer of `body` at `pos` through `placed`'s step port.
+/// Walk every layer of `body` at `pos` through `placed`'s step port: first, with a resident
+/// bonus, every hosted layer's biased bias in one launch over the slot map's card copy, which
+/// each hosted layer's router reads ([`crate::body::RoutedFfn::enqueue_walk_start`]).
 pub(crate) fn walk(
     (gpu, w): (&Gpu, &Weights),
     body: &mut Body,
@@ -406,16 +412,20 @@ pub(crate) fn walk(
     pos: u32,
 ) -> Result<(), GpuError> {
     let PlacedHost { shell, side, .. } = placed;
+    let cx = Cx { gpu, w };
+    body.parts.moe.enqueue_walk_start(cx, side.slots().buf())?;
     let mut leg = StepLeg::new(gpu.stream(), &mut shell.hybrid);
     let n = body.sh.n_layer;
     let mut prog = StepWalk {
-        cx: Cx { gpu, w },
+        cx,
         body,
         side,
         pos,
         card: false,
     };
-    sched::walk(STEP_WALK, n, &mut leg, &mut prog)
+    let walked = sched::walk(STEP_WALK, n, &mut leg, &mut prog);
+    prog.body.parts.moe.end_walk();
+    walked
 }
 
 impl<'a> LayerProgram for StepWalk<'a> {

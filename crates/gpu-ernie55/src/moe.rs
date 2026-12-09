@@ -35,6 +35,8 @@
 //! [`sigmoid_split_512_10`]: bloomery_gpu::route_body::sigmoid_split_512_10
 //! [`hosted_stacks`]: bloomery_gpu::host::swap_source::hosted_stacks
 
+use std::ops::Range;
+
 use bloomery_gpu::arch::hybrid::{Acts, GqaCx, Site, WideCx, project_wide, wide_acts_at};
 use bloomery_gpu::card_leg::{CardLeg, LegBufs, LegRun, LegShape, LegStacks, LegSum};
 use bloomery_gpu::gemm::{Gemm32Kernels, GemmKernels, GemmRoute};
@@ -42,7 +44,9 @@ use bloomery_gpu::host::placed::SideShape;
 use bloomery_gpu::host::run::HostWidths;
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::route_body::sigmoid_split_512_10 as split;
-use bloomery_gpu::route_dial::{Beside, MaskedBias, RouteCensus, RouteDialKernels, RouteSetup};
+use bloomery_gpu::route_dial::{
+    Beside, BonusRows, MaskedBias, RouteCensus, RouteDialKernels, RouteSetup,
+};
 use bloomery_gpu::routed_block::RoutedRows;
 use bloomery_gpu::site::{self, SiteTy, WideActs, WideKernels};
 use bloomery_gpu::weights::Weights;
@@ -393,12 +397,10 @@ pub struct Moe {
     dials: Option<Dials>,
 }
 
-/// A load's router levers, resolved: the entries of the dials' launches, λ, the cut as a slot
-/// count and the masked selection biases.
+/// A load's router levers, resolved: the entries of the dials' launches, the cut as a slot count
+/// and the masked selection biases (λ is the bonus table's, [`MoeBufs`]).
 struct Dials {
     kernels: RouteDialKernels,
-    /// `BLOOMERY_ROUTE_RESIDENT_BONUS`'s λ, when on.
-    lambda: Option<f32>,
     /// The first `cut` of a decode step's slots run; `None` the model's own count.
     cut: Option<usize>,
     /// `BLOOMERY_ROUTE_MASK`'s buffers: a layer's file bias with its banned experts' entries pushed
@@ -444,9 +446,10 @@ pub struct MoeBufs {
     wide: Vec<(usize, WideActs)>,
     /// The wide arm's one-expert table.
     dense: GemmRoute,
-    /// The bonus's selection bias, one layer's at a time ([`Moe::set_route_dials`]); `None` with
-    /// the bonus off.
-    dial_bias: Option<DeviceBuffer<f32>>,
+    /// The bonus's selection biases of every layer of the slot map, which a placed step walk's
+    /// start writes in one launch ([`Moe::enqueue_walk_start`], [`Moe::set_route_dials`]); `None`
+    /// with the bonus off or no placed map.
+    bonus: Option<BonusRows>,
     /// The routing census counters ([`Moe::set_route_dials`]); `None` with the census off.
     census: Option<RouteCensus>,
 }
@@ -486,6 +489,14 @@ pub enum Tap {
 }
 
 impl MoeBufs {
+    /// A placed step walk has routed its last layer: the next front needs a new walk start
+    /// ([`Moe::enqueue_walk_start`]). Nothing with the bonus off.
+    pub fn end_walk(&mut self) {
+        if let Some(t) = self.bonus.as_mut() {
+            t.retire(0);
+        }
+    }
+
     /// The buffers for units of up to `rows` rows over the sites of the layers: the leg's columns
     /// in each form of `downs`, the sites' forms on either arm. Load-time only.
     fn new(
@@ -533,7 +544,7 @@ impl MoeBufs {
             acts: Acts::new(stream, sites.iter().copied())?,
             wide,
             dense: GemmRoute::new(stream, rows, 1)?,
-            dial_bias: None,
+            bonus: None,
             census: None,
         })
     }
@@ -661,7 +672,7 @@ impl MoeBufs {
             + self.leg.bytes()
             + self.wide.iter().map(|(_, a)| a.bytes()).sum::<usize>()
             + self.dense.bytes()
-            + self.dial_bias.as_ref().map_or(0, DeviceBuffer::num_bytes)
+            + self.bonus.as_ref().map_or(0, BonusRows::bytes)
             + self.census.as_ref().map_or(0, RouteCensus::bytes)
     }
 }
@@ -1093,8 +1104,11 @@ impl Moe {
     /// `BLOOMERY_ROUTE_MASK`, `BLOOMERY_ROUTE_CENSUS`; [`RouteSetup`]) over a model of `n_layer`
     /// layers. The router is the split sigmoid instance, which takes a selection bias in place:
     /// the mask is a bias buffer per masked layer (the file's plus [`runtime::routedial::BAN`] on
-    /// the banned experts), the bonus a launch before a hosted layer's router that writes the
-    /// stage card's `+λ` on that bias, and the cut a launch after it that renormalizes the first
+    /// the banned experts), the bonus a table of the stage card's `+λ` on that bias over the rows
+    /// of the placed load's slot map `map` (its layers; `None` on a load with no placed side,
+    /// whose step reads no bonus), written by one launch at the start of each step walk
+    /// ([`Moe::enqueue_walk_start`]) and read by each hosted layer's router, and the cut a launch
+    /// after the router that renormalizes the first
     /// `k'` slots and weighs the rest 0, times the learned per-expert scale as the router's own
     /// weight stage does. The prompt pass keeps the model's `k` and takes the mask (a banned
     /// expert is never picked, in the pass too) and the census, not the bonus or the cut. Refused
@@ -1108,6 +1122,7 @@ impl Moe {
         bufs: &mut MoeBufs,
         (gpu, w, n_layer): (&Gpu, &Weights, usize),
         setup: &RouteSetup,
+        map: Option<Range<usize>>,
     ) -> Result<Option<usize>, GpuError> {
         let n = self.dims.n_expert;
         let cut = setup.check(self.dims.n_used, Beside::default())?;
@@ -1134,9 +1149,26 @@ impl Moe {
             })?,
         };
         let lambda = setup.dials.bonus();
-        bufs.dial_bias = lambda
-            .map(|_| DeviceBuffer::zeroed(gpu.stream(), n))
-            .transpose()?;
+        // The table's rows are the map's (`SlotMap::row_offset`: layer `map.start + i` at word
+        // `i · n`), which the walk start's one launch reads; each row's base is the layer's bias
+        // before the bonus, the mask's where it bans an expert.
+        bufs.bonus = match (lambda, map) {
+            (Some(lambda), Some(rows)) => Some(BonusRows::upload(
+                gpu.stream(),
+                lambda,
+                (rows, n),
+                1,
+                |l| {
+                    let r = layer(&self.layers, l)?;
+                    let base = match masked.get(l) {
+                        Some(b) => b,
+                        None => w.f32_buf(WHAT, &r.bias)?,
+                    };
+                    Ok(base.to_host_vec(gpu.stream())?)
+                },
+            )?),
+            _ => None,
+        };
         bufs.census = setup
             .census
             .clone()
@@ -1144,7 +1176,6 @@ impl Moe {
             .transpose()?;
         self.dials = Some(Dials {
             kernels: RouteDialKernels::load(gpu.context())?,
-            lambda,
             cut,
             masked,
         });
@@ -1171,36 +1202,26 @@ impl Moe {
     }
 
     /// The step's router at layer `l` over the row `x` into `route`, under the load's dials: the
-    /// bias is the base, with `+λ` on the experts the layer's stage-card slot map holds when the
-    /// bonus is on and `slots` is that map's `(card copy, row offset)` (a layer whose card holds
-    /// every expert passes `None`: every expert is resident, a constant `+λ` moves no pick); then
-    /// the router, the cut of its weights and the census add. With no dial on, the router alone on
-    /// the file's bias.
+    /// bias is the base, or with `bonus` (a hosted layer's front with the bonus on) the layer's
+    /// row of the table the walk's start wrote, `+λ` on the experts the stage-card slot map holds
+    /// (a layer whose card holds every expert runs no front: every expert is resident, a
+    /// constant `+λ` moves no pick); then the router, the cut of its weights and the census add.
+    /// With no dial on, the router alone on the file's bias.
     fn route_decode(
         &self,
         (gpu, w): (&Gpu, &Weights),
         (r, l): (&Routed, usize),
         x: &DeviceBuffer<f32>,
-        slots: Option<(&DeviceBuffer<u32>, usize)>,
-        (route, dial_bias, census): (
-            &mut split::RouterOut,
-            &mut Option<DeviceBuffer<f32>>,
-            &mut Option<RouteCensus>,
-        ),
+        bonus: Option<&BonusRows>,
+        (route, census): (&mut split::RouterOut, &mut Option<RouteCensus>),
     ) -> Result<(), GpuError> {
         let base = self.base_bias(w, r, l)?;
         let Some(d) = self.dials.as_ref() else {
             return route_1(&self.router, (gpu, w), r, l, (x, base), route);
         };
         let stream = gpu.stream();
-        let bias = match (d.lambda, slots, dial_bias.as_mut()) {
-            (Some(lambda), Some((map, row_off)), Some(scratch)) => {
-                d.kernels
-                    .enqueue_resident_bias(stream, (base, map, row_off), lambda, scratch)?;
-                &*scratch
-            }
-            _ => base,
-        };
+        let biased = bonus.map(|t| t.row(l, 0)).transpose()?;
+        let bias = biased.as_deref().unwrap_or(base);
         route_1(&self.router, (gpu, w), r, l, (x, bias), route)?;
         if let Some(cut) = d.cut {
             d.kernels.enqueue_cut(
@@ -1293,11 +1314,10 @@ impl Moe {
             shared,
             leg,
             acts,
-            dial_bias,
             census,
             ..
         } = bufs;
-        self.route_decode((gpu, w), (r, l), x, None, (route, dial_bias, census))?;
+        self.route_decode((gpu, w), (r, l), x, None, (route, census))?;
         r.down_lat.project(cx, acts, l, x, lat)?;
         let rule = dims.rule();
         glu_1(cx, acts, (rule, l), &r.shared, x, (gate, up, act), shared)?;
@@ -1324,16 +1344,16 @@ impl Moe {
 
     /// The front of layer `l`'s step, a layer with a host share: the router into the buffers'
     /// step output and the latent down of `x` into `lat`, the row the host leg reads (a placed
-    /// load's boundary hands it over). `slots` is the layer's `(slot map card copy, row offset)`
-    /// the bonus reads ([`Moe::set_route_dials`]). The caller runs the handoff and the go between
-    /// this and [`Moe::enqueue_shadow`].
+    /// load's boundary hands it over). With the bonus on the router reads the layer's row of the
+    /// table the walk's start wrote ([`Moe::enqueue_walk_start`]). The caller runs the handoff and
+    /// the go between this and [`Moe::enqueue_shadow`].
     pub fn enqueue_front(
         &self,
         (gpu, w, cx): (&Gpu, &Weights, &GqaCx<'_>),
         bufs: &mut MoeBufs,
         l: usize,
         x: &DeviceBuffer<f32>,
-        (slots, lat): (Option<(&DeviceBuffer<u32>, usize)>, &mut DeviceBuffer<f32>),
+        lat: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let r = layer(&self.layers, l)?;
         check_rows((bufs.rows, self.dims.hidden), 1, x)?;
@@ -1351,12 +1371,29 @@ impl Moe {
         let MoeBufs {
             route,
             acts,
-            dial_bias,
+            bonus,
             census,
             ..
         } = bufs;
-        self.route_decode((gpu, w), (r, l), x, slots, (route, dial_bias, census))?;
+        self.route_decode((gpu, w), (r, l), x, bonus.as_ref(), (route, census))?;
         r.down_lat.project(cx, acts, l, x, lat)
+    }
+
+    /// A placed step walk's start, before its first layer: with the bonus on, every row of the
+    /// table from `slots`, the slot map's card copy, in one launch ([`BonusRows::enqueue`]);
+    /// nothing with it off. The map's words do not change before the walk's last router reads its
+    /// row (`bloomery_gpu::route_dial`'s module doc), so each row is the bits a launch at its
+    /// layer would write. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_walk_start(
+        &self,
+        gpu: &Gpu,
+        bufs: &mut MoeBufs,
+        slots: &DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        match (self.dials.as_ref(), bufs.bonus.as_mut()) {
+            (Some(d), Some(table)) => table.enqueue(&d.kernels, gpu.stream(), slots, 0),
+            _ => Ok(()),
+        }
     }
 
     /// The shadow of layer `l`'s step, under the host leg's work: the shared expert of `x` into

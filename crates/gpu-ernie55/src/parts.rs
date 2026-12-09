@@ -680,11 +680,23 @@ impl RoutedFfn for Routed {
         cx: Cx<'_>,
         l: usize,
         x: &DeviceBuffer<f32>,
-        slots_lat: (Option<(&DeviceBuffer<u32>, usize)>, &mut DeviceBuffer<f32>),
+        lat: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let g = sites(cx, &self.k, (self.hidden, self.eps));
         self.moe
-            .enqueue_front((cx.gpu, cx.w, &g), &mut self.bufs, l, x, slots_lat)
+            .enqueue_front((cx.gpu, cx.w, &g), &mut self.bufs, l, x, lat)
+    }
+
+    fn enqueue_walk_start(
+        &mut self,
+        cx: Cx<'_>,
+        slots: &DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        self.moe.enqueue_walk_start(cx.gpu, &mut self.bufs, slots)
+    }
+
+    fn end_walk(&mut self) {
+        self.bufs.end_walk();
     }
 
     fn set_route_dials(
@@ -693,9 +705,10 @@ impl RoutedFfn for Routed {
         w: &Weights,
         n_layer: usize,
         setup: &RouteSetup,
+        map: Option<Range<usize>>,
     ) -> Result<Option<usize>, GpuError> {
         self.moe
-            .set_route_dials(&mut self.bufs, (gpu, w, n_layer), setup)
+            .set_route_dials(&mut self.bufs, (gpu, w, n_layer), setup, map)
     }
 
     fn flush_census(&self) -> Result<(), GpuError> {

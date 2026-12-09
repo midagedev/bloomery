@@ -1859,6 +1859,14 @@ impl Body {
         self.ffn.launches(layer)
     }
 
+    /// Kernel launches each row of a step's pass enqueues at its start besides the attention
+    /// piece's gather and the embedding broadcast: the MoE piece's bonus table, one with the
+    /// bonus on ([`FfnPiece::row_launches`]).
+    #[must_use]
+    pub fn row_launches(&self) -> usize {
+        self.ffn.row_launches()
+    }
+
     /// Device bytes of the three pieces' own scratch: attention, MoE, glue.
     #[must_use]
     pub fn piece_bytes(&self) -> [usize; 3] {
@@ -2575,7 +2583,9 @@ struct Parts<'a> {
 impl Parts<'_> {
     /// Row `row`'s start: the attention piece's gather of the row's step
     /// words, then the embedding broadcast into the row's streams and layer
-    /// 0's input.
+    /// 0's input, then — with the router's bonus on — the MoE piece's bonus
+    /// table over the slot map's card copy, which every layer's router of the
+    /// row reads ([`FfnPiece::enqueue_row_start`]).
     fn begin_row(&mut self, gpu: &Gpu, row: usize, cur: &mut Cursor) -> Result<(), GpuError> {
         let (attn, glue) = (&mut *self.attn, &*self.glue);
         let lane = self.lanes.get_mut(row).ok_or(GpuError::State {
@@ -2587,6 +2597,7 @@ impl Parts<'_> {
         let [s0, _] = hc;
         let [f0, _] = folds;
         glue.enqueue_embed(gpu, params, s0.buf_mut(), f0)?;
+        self.ffn.enqueue_row_start(gpu, self.slots, row)?;
         *cur = Cursor::default();
         Ok(())
     }

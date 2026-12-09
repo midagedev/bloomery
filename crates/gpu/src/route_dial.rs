@@ -8,8 +8,10 @@
 //!   layer's row of the map. The result is the selection bias of the layer's one router launch
 //!   in place of the file's: the router adds it to the unbiased score for the selection only and
 //!   weighs the picks by the unbiased scores. The map is read on the device when the launch runs,
-//!   so a residency flip is seen by the next step, in a captured graph too. One launch of
-//!   `n_expert` f32 written, `n_expert` f32 and words read, a layer a step.
+//!   so a residency flip is seen by the next step, in a captured graph too. The rule is
+//!   elementwise, so a decode walk runs it over every layer's row at once ([`BonusRows`]): one
+//!   launch at the start of each row of the pass, `layers · n_expert` f32 written, as many f32
+//!   and words read, and each layer's router reads its row of the table.
 //! - **Cut** ([`RouteDialKernels::enqueue_cut`]): the router's `k` picks stay in rank order; the
 //!   first `cut` slots are renormalized as the router's rule does for `cut` slots and the later
 //!   slots weigh 0. One launch of one thread, `k` f32 written, `cut + k` f32 read, a layer a
@@ -25,7 +27,22 @@
 //! Neither launch exists when its dial is off: the router launch reads the file's bias buffer,
 //! and no kernel of the step changed. An unset bonus is resolved where a family's load knows the
 //! facts ([`RouteDials::pick_bonus`]); a family that resolves none keeps no bonus unset.
+//!
+//! **The map does not change inside a decode row.** What makes one launch a row equal to one a
+//! layer: the card copy of the slot map is written by the residency machine alone
+//! (`host::swap::SwapMachine`), by memory-operation batches the host enqueues on the engine
+//! stream — at a boundary (before its pass's launch, or made ahead of it between the two passes),
+//! a reset or reseed, a release of a layer's tail, and inside a prompt call at its picks, its
+//! layers' returns and its end. The load uploads it once before any of these, and no kernel
+//! writes a word of it. A decode step's walk calls none of them, so from a row's start to its last
+//! router launch the words a router's bias reads are the ones the row's start read, in a captured
+//! step (the host cannot place a batch inside a graph launch) and an eager one alike. A prompt
+//! call's walk moves the map between its layers, and its routers read no bonus (the prompt
+//! batch's router takes the mask's bias alone). The named check is the table's own: a router of
+//! a unit whose start did not launch it is refused ([`BonusRows::row`]), so a walk that skips the
+//! start cannot route on another walk's table.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,7 +56,7 @@ use runtime::routedial::{CensusTable, MaskShape, RouteDialError, RouteMask, cut_
 
 use crate::hybrid::HOST;
 use crate::route_core::{floor_divisor, renorm_divisor};
-use crate::{FaultSink, FaultSite, GpuError, launch_u32};
+use crate::{FaultSink, FaultSite, GpuError, Window, launch_u32};
 
 /// Threads per block of the bias launch.
 const THREADS: u32 = 256;
@@ -298,6 +315,143 @@ impl MaskedBias {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.layers.iter().flatten().map(|b| b.num_bytes()).sum()
+    }
+}
+
+/// The resident bonus's selection biases of every layer a slot map holds a row of, made by one
+/// launch at the start of each unit of a decode walk (a row of the step's pass) instead of one a
+/// layer: row `i` of the table is layer `layers.start + i`'s, the map's own row order
+/// (`SlotMap::row_offset`: word `i · n_expert` on), so the launch over the first `layers ·
+/// n_expert` words of the card copy writes each row the bits
+/// [`RouteDialKernels::enqueue_resident_bias`] writes over that layer's row alone. A router reads
+/// its layer's row ([`BonusRows::row`]); the module doc says why the map it was made from is the
+/// map at the router.
+pub struct BonusRows {
+    lambda: f32,
+    n_expert: usize,
+    /// The layers of the map's rows, in its order.
+    layers: Range<usize>,
+    /// Row `i`: layer `layers.start + i`'s bias before the bonus (the mask's where the layer has
+    /// banned experts, the file's otherwise).
+    base: DeviceBuffer<f32>,
+    /// Row `i`: that layer's biased selection bias, as the last launch wrote it.
+    out: DeviceBuffer<f32>,
+    /// Per unit of the walk, whether its start launched the table since its last router.
+    armed: Vec<bool>,
+}
+
+impl BonusRows {
+    /// The table of `λ` over the map rows of `layers`, `n_expert` experts each, for a walk of
+    /// `units` units: `base(layer)` reads a layer's bias before the bonus on the host, exactly
+    /// `n_expert` values. Refused by name: no layer, no expert or no unit, and a base of another
+    /// length. Load-time only.
+    pub fn upload(
+        stream: &CudaStream,
+        lambda: f32,
+        (layers, n_expert): (Range<usize>, usize),
+        units: usize,
+        mut base: impl FnMut(usize) -> Result<Vec<f32>, GpuError>,
+    ) -> Result<BonusRows, GpuError> {
+        const WHAT: &str = "BonusRows::upload";
+        if layers.is_empty() || n_expert == 0 || units == 0 {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layers {layers:?} of {n_expert} experts for {units} units: at least one of each"
+                ),
+            ));
+        }
+        let mut host = Vec::with_capacity(layers.len() * n_expert);
+        for l in layers.clone() {
+            let row = base(l)?;
+            if row.len() != n_expert {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "layer {l}: a bias of {} values, the map's rows are {n_expert}",
+                        row.len()
+                    ),
+                ));
+            }
+            host.extend_from_slice(&row);
+        }
+        Ok(BonusRows {
+            lambda,
+            n_expert,
+            layers,
+            base: DeviceBuffer::from_host(stream, &host)?,
+            out: DeviceBuffer::zeroed(stream, host.len())?,
+            armed: vec![false; units],
+        })
+    }
+
+    /// λ.
+    #[must_use]
+    pub fn lambda(&self) -> f32 {
+        self.lambda
+    }
+
+    /// Enqueue unit `unit`'s start: every row of the table from `map`, the card copy of the slot
+    /// map (at least `layers · n_expert` words, the rows of [`BonusRows::upload`]'s layers from
+    /// word 0). One launch. Refused by name: a unit past the walk's, a short map. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue(
+        &mut self,
+        kernels: &RouteDialKernels,
+        stream: &CudaStream,
+        map: &DeviceBuffer<u32>,
+        unit: usize,
+    ) -> Result<(), GpuError> {
+        let units = self.armed.len();
+        let armed = self.armed.get_mut(unit).ok_or_else(|| {
+            GpuError::shape(
+                "BonusRows::enqueue",
+                format!("unit {unit} of a walk of {units}"),
+            )
+        })?;
+        kernels.enqueue_resident_bias(stream, (&self.base, map, 0), self.lambda, &mut self.out)?;
+        *armed = true;
+        Ok(())
+    }
+
+    /// Layer `layer`'s biased selection bias, as unit `unit`'s start wrote it: the router's bias
+    /// in place of the file's. Refused by name: a unit whose start launched no table since its
+    /// last [`BonusRows::retire`], and a layer the map holds no row of.
+    pub fn row(&self, layer: usize, unit: usize) -> Result<Window<'_, f32>, GpuError> {
+        const WHAT: &str = "BonusRows::row";
+        if !self.armed.get(unit).copied().unwrap_or(false) {
+            return Err(GpuError::State {
+                what: WHAT,
+                missing: "the unit's start launch of the bonus rows (BonusRows::enqueue)",
+            });
+        }
+        let i = layer
+            .checked_sub(self.layers.start)
+            .filter(|&i| i < self.layers.len())
+            .ok_or_else(|| {
+                GpuError::shape(
+                    WHAT,
+                    format!("layer {layer} is not one of the map's {:?}", self.layers),
+                )
+            })?;
+        Window::of(
+            &self.out,
+            i * self.n_expert * size_of::<f32>(),
+            self.n_expert,
+        )
+    }
+
+    /// Unit `unit`'s walk has routed its last layer: its next router needs a new start.
+    pub fn retire(&mut self, unit: usize) {
+        if let Some(a) = self.armed.get_mut(unit) {
+            *a = false;
+        }
+    }
+
+    /// Device bytes of the two tables.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.base.num_bytes() + self.out.num_bytes()
     }
 }
 

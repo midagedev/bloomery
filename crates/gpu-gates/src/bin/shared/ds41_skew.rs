@@ -110,8 +110,10 @@ const STREAMS: [&str; 2] = ["csa", "hca"];
 // before; the step gate's own count of the one-token step reads `go {4}`.
 const GO_OPS: u32 = 4;
 const WAIT_OPS: u32 = 2;
-/// A row's own launches before its first layer: the attention piece's
-/// gather of the step words and the embedding broadcast.
+/// A row's own launches before its first layer besides the MoE piece's
+/// bonus table (`Body::row_launches`, one with the router's resident bonus
+/// on): the attention piece's gather of the step words and the embedding
+/// broadcast.
 const ROW_START: usize = 2;
 
 /// The pair pass's clauses (module doc) a run takes.
@@ -820,6 +822,7 @@ fn structure(
     let (gpu, w, body) = m.body_parts("structure")?;
     let prefetch = gpu.row_prefetch();
     let layers = body.layers();
+    let row_start = ROW_START + body.row_launches();
     let [ha, hb] = heads;
     let one = chain_order(gpu, || body.enqueue_chain(gpu, w, &mut *ha))?;
     let pair = chain_order(gpu, || body.enqueue_pair(gpu, w, [&mut *ha, &mut *hb]))?;
@@ -889,9 +892,9 @@ fn structure(
     );
 
     // The prologue: the one-token step's kernels before its first go are
-    // the gather, the embedding broadcast, then layer 0 up to the go. The
-    // pass gathers and broadcasts both rows first, then runs row 0's
-    // layer 0 up to its go.
+    // the gather, the embedding broadcast, the bonus table with the bonus on,
+    // then layer 0 up to the go. The pass starts both rows first, then runs
+    // row 0's layer 0 up to its go.
     let pre_go = |nodes: &[StepNode]| -> Vec<String> {
         nodes
             .iter()
@@ -903,7 +906,7 @@ fn structure(
             .collect()
     };
     let (one_head, pair_head) = (pre_go(&one), pre_go(&pair));
-    let own = ROW_START.min(one_head.len());
+    let own = row_start.min(one_head.len());
     let (starts, layer0) = one_head.split_at(own);
     let want_head: Vec<String> = [starts, starts, layer0].concat();
     let ok_head = pair_head == want_head;

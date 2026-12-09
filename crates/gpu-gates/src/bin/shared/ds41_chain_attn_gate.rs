@@ -177,13 +177,12 @@ impl Joins {
 
 /// Where a layer's projections read q8_1 (a K-quant weight,
 /// `Dense::reads_q8_1`): q_a or kv (the norm leaves the normed input's
-/// q8_1 form, which an indexer without a compressor then reuses), wo_a
-/// (its groups' input quantized first) and wo_b (wo_a's output quantized
-/// first).
+/// q8_1 form, which an indexer without a compressor then reuses) and wo_b
+/// (wo_a's output quantized first). wo_a's input in q8_1 is the
+/// attention merge's own output (`AttnKernels::enqueue_folded`), no launch.
 #[derive(Clone, Copy, Debug, Default)]
 struct Quant {
     normed: bool,
-    heads: bool,
     wo_a: bool,
 }
 
@@ -197,7 +196,6 @@ impl Quant {
         };
         Ok(Quant {
             normed: q8_1(names::attn_q_a(l))? || q8_1(names::attn_kv(l))?,
-            heads: q8_1(names::attn_output_a(l))?,
             wo_a: q8_1(names::attn_output_b(l))?,
         })
     }
@@ -226,11 +224,12 @@ impl Kind {
     }
 
     /// The piece's launches for a layer of this kind (the module doc of
-    /// `chain::attn`): fourteen on every layer — HC_PRE, the norm, q_a,
-    /// its norm, q_b, the q rope, kv, the K/V append, the attention's two,
-    /// the inverse rope, wo_a, wo_b, HC_POST — plus the q8_1 of wo_a's
-    /// input and of wo_b's where those read one (a norm that leaves a
-    /// q8_1 form stays one launch); on a compressor's layer its
+    /// `chain::attn`): twelve on every layer — HC_PRE, the norm, q_a, its
+    /// norm, q_b, kv, the K/V append, the attention's two (the segment pass
+    /// turns q's tail as it stages it; the merge stores y after its inverse
+    /// rope, with wo_a's q8_1 input where wo_a reads one), wo_a, wo_b,
+    /// HC_POST — plus the q8_1 of wo_b's input where it reads one (a norm
+    /// that leaves a q8_1 form stays one launch); on a compressor's layer its
     /// projections, the row launch and the index key's three, and on an
     /// indexer layer its two projections, the score and top-k passes and,
     /// without a compressor and without the norm's q8_1 form, the q8_1 of
@@ -242,12 +241,13 @@ impl Kind {
     /// compressor's kv.
     // PIN(2026-09-24): the joins of `join_projections` (ds41dense) fold launches into others.
     // PIN(2026-10-02): the candidate mask's two a role layer (candwire): 2 + 4 × 2 = 10 a pass.
+    // PIN(2026-12-10): the q rope, the inverse rope and wo_a's q8_1 ride in the attention's two
+    // launches (ds41fold): 14 + [wo_a reads q8_1] becomes 12.
     fn launches(&self) -> usize {
         let folded = usize::from(self.joins.qkv) * (1 + usize::from(self.indexer))
             + usize::from(self.joins.query)
             + usize::from(self.joins.kv_gate);
-        14 - folded
-            + usize::from(self.quant.heads)
+        12 - folded
             + usize::from(self.quant.wo_a)
             + self.source.map_or(0, |(gated, keys)| {
                 1 + usize::from(gated) + 1 + 3 * usize::from(keys)

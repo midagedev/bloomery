@@ -8,7 +8,7 @@
 //!   exactly the nodes they hold without it plus one kernel per tapped layer
 //!   and row; those counts are the step's node count predicted from the file
 //!   (`shared/ds41_nodes.rs`, the step gate's own table) plus the taps — twice the plain
-//!   step's for the pair — where they were two literals of the real file (1188 and 2376);
+//!   step's for the pair — where they were two literals of the real file (1069 and 2138);
 //!   in the step's capture each `ds41_hc_mean` depends on
 //!   the MoE join (`ds41_ffn_post*`) of the layer before its tapped layer
 //!   alone. Without the tap the counts are the plain step's (the step gate
@@ -113,13 +113,24 @@ mod gate {
     /// step's nodes as `nodes::predicted` counts them for the real file's tensor types (the
     /// capture equals it) and one `ds41_hc_mean` per tapped layer. The gate's pin is the value
     /// derived from the file ([`structure`]); the real tier prints it beside this.
-    /// PIN(2026-11-12): the plain step is 1185 nodes on the 1017-Q3_K_M-r8 file, so 1185 + 3.
-    const REAL_TAP_STEP_NODES: usize = 1188;
+    /// PIN(2026-12-10): the plain step is 1066 nodes on the 1017-Q3_K_M-r8 file, so 1066 + 3.
+    /// Derived from `nodes::predicted`'s terms, not measured. The 1185 of 2026-11-12 predates the
+    /// resident bonus (lever-gated 2026-11-26, b0dc2fbb8; on by default where the stage card
+    /// holds a hot subset and no draft lever is set 2026-11-30, b17d587c3), which this gate's
+    /// levers leave unset: with it on, the step before ds41fold is 1185 + 40, a launch before
+    /// each of the 40 routers (`FfnPiece::launches` + 1). ds41fold's per-layer terms on the
+    /// file's 40 layers, each with a Q3_K attn_output_a: the attention 14 + 1 (the heads' q8_1)
+    /// → 12, the q rope in the segment pass and the inverse rope and the heads' q8_1 in the merge
+    /// (−3); the MoE's bonus launch → the row's start (−1); and + 1 a row (the bonus table,
+    /// `Body::row_launches`): 1225 − 4 × 40 + 1 = 1066. A gate card holding every expert of
+    /// every layer runs no bonus: 1185 − 3 × 40 = 1065 (1068 and 2136). The real tier's move
+    /// proof prints the derived count beside this literal.
+    const REAL_TAP_STEP_NODES: usize = 1069;
     /// The pair pass with the same tap on the real file, as a literal: twice the plain step's
-    /// nodes (each row runs its own ten candidate launches) and one `ds41_hc_mean` per tapped
-    /// layer and row.
-    /// PIN(2026-11-12): 2 × 1185 + 6 on the 1017-Q3_K_M-r8 file.
-    const REAL_TAP_PAIR_NODES: usize = 2376;
+    /// nodes (each row runs its own ten candidate launches and its own bonus table at its start)
+    /// and one `ds41_hc_mean` per tapped layer and row.
+    /// PIN(2026-12-10): 2 × 1066 + 6 on the 1017-Q3_K_M-r8 file (derived, as the step's).
+    const REAL_TAP_PAIR_NODES: usize = 2138;
     /// Positions the greedy run stands at before the checks.
     const RUN: u32 = 144;
     /// The positions checked: even, so a rollback to them is granted

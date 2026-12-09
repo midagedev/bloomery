@@ -20,7 +20,9 @@
 //!    that norm as the trunk's pre already wrote it ([`HcaIn`]);
 //! 2. `attn_q_a`, its norm (`attn_q_a_norm`), then `attn_q_b` and the gate
 //!    projection `attn_gate` of the normed query latent;
-//! 3. the weightless RMS norm of every query head, then the rope of its tail;
+//! 3. the weightless RMS norm of every query head, then the rope of its tail
+//!    — a prompt piece's in its own launch, the step's in step 6's segment
+//!    pass as it stages the heads ([`AttnKernels::enqueue_folded`]);
 //! 4. `attn_kv`, its norm (`attn_kv_a_norm`), the tail rope and the f16 row
 //!    into the window ring's slot `pos % window`
 //!    ([`RopeKernels::enqueue_kv_norm_rope_append`]);
@@ -33,7 +35,8 @@
 //!    projection of each residue;
 //! 6. the attention over `min(pos + 1, window)` window keys and
 //!    `(pos + 1) / ratio` compressed rows, a head's sink in the denominator
-//!    ([`AttnKernels::enqueue`]);
+//!    ([`AttnKernels::enqueue_folded`] for the step, with the query's turn;
+//!    [`AttnKernels::enqueue_staged`] for a prompt piece);
 //! 7. the VHA head mix `o[h] ← Σ_g (I + V Uᵀ)[h, g] · o[g]`, then the inverse
 //!    rope of the output's tail;
 //! 8. the grouped output projection `attn_output_a` (eight groups of eight
@@ -88,7 +91,7 @@
 
 use bloomery_gpu::compress::{CompGeom, CompressKernels, PoolArgs, StepInts};
 use bloomery_gpu::gemm::Gemm32Kernels;
-use bloomery_gpu::hca::{AttnArgs, AttnKernels, CommitArgs, Staged, segments};
+use bloomery_gpu::hca::{AttnArgs, AttnKernels, CommitArgs, Folds, Staged, Turn, segments};
 use bloomery_gpu::linear::HEAD as GATE_HEAD;
 use bloomery_gpu::linear::out_gate::{OutGateArgs, OutGateKernels};
 use bloomery_gpu::model::StepKernels;
@@ -1221,13 +1224,16 @@ impl HcaLayer {
             }
         }
 
-        // 3: the weightless norm of every query head, then its tail's rope.
+        // 3: the weightless norm of every query head, then — in a prompt piece —
+        // its tail's rope; the step's rides in step 6's segment pass.
         {
             let rows = Window::<f32>::of(&sc.q, 0, m * qw)?;
             let mut qh = WindowMut::<f32>::of_mut(&mut sc.qh, 0, m * qw)?;
             elem.enqueue_rms_norm(stream, &rows, &sc.ones, d.eps, hd, m * d.heads, &mut qh)?;
-            k.rope
-                .enqueue_rope_tail(stream, &mut qh, &words.cs_fwd, tail(d, m))?;
+            if staged {
+                k.rope
+                    .enqueue_rope_tail(stream, &mut qh, &words.cs_fwd, tail(d, m))?;
+            }
         }
 
         let geom = HcaDims::geom(&st.d, m, d.piece);
@@ -1344,7 +1350,16 @@ impl HcaLayer {
                     y: &mut y,
                     fault,
                 };
-                k.attn.enqueue(stream, args)?;
+                // The query's tail turned as the segment pass stages it: the
+                // bits the rope launch over `qh` would have left.
+                let folds = Folds {
+                    q: Some(Turn {
+                        cs: &words.cs_fwd,
+                        n_dims: rope,
+                    }),
+                    ..Folds::default()
+                };
+                k.attn.enqueue_folded(stream, args, folds)?;
             }
         }
 

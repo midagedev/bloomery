@@ -529,16 +529,24 @@ const _: () = assert!(COMMIT_THREADS_U32 as usize == COMMIT_THREADS);
 /// block's first; `n_seg`/`seg`, the partial slots per row and this block's;
 /// `lo`/`hi`, the key range; `width_rt`, `rope`, `lat`, the row's width and
 /// its split (the value is the last `lat` dims, one per thread); `scale`;
-/// `tid`; `part_v`/`part_ms`, the partial outputs.
+/// `turn`, optional: `(cs, n_dims, t)`, the query rows' tail turn done in
+/// the staging — each row's last `n_dims` values turned pair by pair by
+/// token `t`'s table pairs `cs[t·n_dims + 2i ..]` through
+/// [`crate::rope_table::rope_pair_rn`] in f32 before the f16 rounding, the
+/// bits a `ds41_rope_tail` launch over the rows would have stored (every
+/// row of the block is token `t`'s; an entry without it stages the rows as
+/// they are); `tid`; `part_v`/`part_ms`, the partial outputs.
 ///
 /// The fragment coordinates, masking and reduction order are
 /// `flash_latent_mma`'s, documented there. The expansion's `unsafe` blocks
 /// rest on the caller's contract: `width` is a multiple of 64 with
 /// `(width + 8) * 2 ≡ 16 (mod 128)` (the entry asserts both at compile
-/// time); the scratch pointers are this block's shared memory sized for
-/// `width`, the limits written; `q` holds `rows` rows of `width_rt = rope +
-/// lat = width` f32, `rope` even; `row` maps every key below `hi` to a row
-/// of the source, whose buffer is device-allocated; `lat` is the block's
+/// time); with `turn`, `n_dims` even and at most `width` and `cs` holding
+/// at least `(t + 1)·n_dims` values; the scratch pointers are this block's
+/// shared memory sized for `width`, the limits written; `q` holds `rows`
+/// rows of `width_rt = rope + lat = width` f32, `rope` even; `row` maps
+/// every key below `hi` to a row of the source, whose buffer is
+/// device-allocated; `lat` is the block's
 /// thread count; the partial buffers hold `n_seg` slots per row. Every
 /// thread of the block runs the expansion.
 #[macro_export]
@@ -559,6 +567,7 @@ macro_rules! mma_segment_walk {
         rope: $rope:ident,
         lat: $lat:ident,
         scale: $scale:ident,
+        $(turn: ($cs:ident, $tdims:expr, $tok:expr),)?
         tid: $tid:ident,
         part_v: $part_v:ident,
         part_ms: $part_ms:ident $(,)?
@@ -586,6 +595,33 @@ macro_rules! mma_segment_walk {
                     }
                 }
             }
+            $(
+                // The tail turn: the pair `(2w, 2w + 1)` at or past `o` is
+                // tail pair `(2w − o) / 2`, turned in f32 as the rope launch
+                // turns it, before the rounding below.
+                let n_dims = $tdims as usize;
+                let o = $width - n_dims;
+                let tb0 = $tok * n_dims;
+                for i in 0..const { $width / 64 } {
+                    ::cuda_device::thread::__unroll_config::<{ 0 }>();
+                    let e = 2 * (lane + i * 32);
+                    if live && e >= o {
+                        // SAFETY: o <= e and e − o + 1 < n_dims (both even),
+                        // so both loads are inside token tok's n_dims table
+                        // values, which cs holds (the caller's contract).
+                        let (c, s) = unsafe {
+                            (
+                                *$cs.get_unchecked(tb0 + e - o),
+                                *$cs.get_unchecked(tb0 + e - o + 1),
+                            )
+                        };
+                        let (y0, y1) =
+                            $crate::rope_table::rope_pair_rn(raw[2 * i], raw[2 * i + 1], c, s);
+                        raw[2 * i] = y0;
+                        raw[2 * i + 1] = y1;
+                    }
+                }
+            )?
             for i in 0..const { $width / 64 } {
                 ::cuda_device::thread::__unroll_config::<{ 0 }>();
                 let w = lane + i * 32;

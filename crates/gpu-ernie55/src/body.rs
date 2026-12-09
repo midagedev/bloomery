@@ -178,25 +178,37 @@ pub trait RoutedFfn {
     ) -> Result<(), GpuError>;
 
     /// The front of a hosted layer's step: the router and the latent down of `x` into `lat`, the
-    /// row the host leg reads. `slots` is the layer's `(slot map card copy, row offset)`, which a
-    /// resident bonus reads ([`RoutedFfn::set_route_dials`]).
+    /// row the host leg reads. With a resident bonus the router reads the layer's row of the
+    /// table the walk's start wrote ([`RoutedFfn::enqueue_walk_start`]).
     fn enqueue_front(
         &mut self,
         cx: Cx<'_>,
         l: usize,
         x: &DeviceBuffer<f32>,
-        slots_lat: (Option<(&DeviceBuffer<u32>, usize)>, &mut DeviceBuffer<f32>),
+        lat: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError>;
+
+    /// A placed step walk's start, before its first layer: with a resident bonus, every layer's
+    /// biased selection bias from `slots`, the slot map's card copy, in one launch; nothing
+    /// without one.
+    fn enqueue_walk_start(&mut self, cx: Cx<'_>, slots: &DeviceBuffer<u32>)
+    -> Result<(), GpuError>;
+
+    /// The placed step walk has routed its last layer: the next front needs a new walk start.
+    fn end_walk(&mut self);
 
     /// The router levers of the load over a model of `n_layer` layers: the resident bonus, the
     /// top-k cut, the banned-experts mask and the census ([`bloomery_gpu::route_dial::RouteSetup`]).
-    /// Returns the cut as a slot count, `None` the model's own. Load-time only.
+    /// `map` is the placed load's slot map's layers (its rows), whose card copy the bonus reads;
+    /// `None` on a load with no placed side. Returns the cut as a slot count, `None` the model's
+    /// own. Load-time only.
     fn set_route_dials(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
         n_layer: usize,
         setup: &bloomery_gpu::route_dial::RouteSetup,
+        map: Option<Range<usize>>,
     ) -> Result<Option<usize>, GpuError>;
 
     /// Write the routing census now; nothing with the census off.
