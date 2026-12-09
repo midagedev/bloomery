@@ -829,6 +829,10 @@ impl<'n> Wholes<'n> {
 /// them.
 const READ_LANES: usize = 8;
 
+/// One window of [`read_extents`] on its lane: its place in the windows' order, its offset in the
+/// file, and its memory.
+type LaneWindow<'a> = (usize, u64, &'a mut [MaybeUninit<u8>]);
+
 /// Each window, memory not yet written, filled from `file` at its offset, the bytes placed per
 /// window in order; a window the file ends inside has the rest zeroed, so on `Ok` every byte of
 /// every window is written. The windows are dealt over up to [`READ_LANES`] threads, each reading
@@ -838,18 +842,16 @@ fn read_extents(
     windows: Vec<(u64, &mut [MaybeUninit<u8>])>,
 ) -> Result<Vec<usize>, Error> {
     let lanes = READ_LANES.min(windows.len()).max(1);
-    let mut dealt: Vec<Vec<(usize, u64, &mut [MaybeUninit<u8>])>> =
-        (0..lanes).map(|_| Vec::new()).collect();
+    let mut dealt: Vec<Vec<LaneWindow<'_>>> = (0..lanes).map(|_| Vec::new()).collect();
     for (i, (at, window)) in windows.into_iter().enumerate() {
         dealt[i % lanes].push((i, at, window));
     }
-    let read = |lane: Vec<(usize, u64, &mut [MaybeUninit<u8>])>| {
+    let read = |lane: Vec<LaneWindow<'_>>| {
         lane.into_iter()
             .map(|(i, at, window)| {
-                let res = file.read_span_uninit(window, at).map(|n| {
-                    window[n..].fill(MaybeUninit::new(0));
-                    n
-                });
+                let res = file
+                    .read_span_uninit(window, at)
+                    .inspect(|&n| window[n..].fill(MaybeUninit::new(0)));
                 (i, res)
             })
             .collect::<Vec<_>>()
