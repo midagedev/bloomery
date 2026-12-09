@@ -18,7 +18,7 @@
 //! whole span's dequantization: the bytes, the maxima and every refusal (its block or value
 //! counted from the tensor's start) are that span's.
 
-use crate::quant::{GgmlType, Q8Block, QuantError, dequant_row};
+use crate::quant::{GgmlType, Q8Block, QuantError, dequant_blocks, dequant_row};
 use std::time::Duration;
 
 /// The values of one Q8_0 block.
@@ -101,7 +101,7 @@ pub fn q8_0_of_rows(
         return Err(shape());
     }
     let dequant = |source: QuantError| RequantError::Dequant { ty, source };
-    let (blck, tsz) = source_blocks(ty, src, values).map_err(dequant)?;
+    let (blck, tsz) = dequant_blocks(ty, src, values).map_err(dequant)?;
     // `values` is whole source blocks and whole Q8_0 blocks, so a multiple of their least common
     // multiple `step`, and so is every tile: no tile cuts a block of either.
     let step = blck / gcd(blck, BLOCK) * BLOCK;
@@ -143,35 +143,6 @@ pub fn q8_0_of_rows(
         max_abs,
         max_abs_err,
     })
-}
-
-/// `ty`'s values a block and bytes a block, after [`dequant_row`]'s own refusals of `values`
-/// values from `src` made over the whole span (no dequantization, values that are not whole
-/// blocks, a `src` short of them), so a tile's dequantization of a slice of it meets none of them
-/// and they name the whole span's lengths.
-fn source_blocks(ty: GgmlType, src: &[u8], values: usize) -> Result<(usize, usize), QuantError> {
-    if !ty.has_dequant() {
-        return Err(QuantError::Unsupported(ty));
-    }
-    let blck = ty.blck_size().ok_or(QuantError::Unsupported(ty))?.max(1) as usize;
-    let tsz = ty.type_size().ok_or(QuantError::Unsupported(ty))? as usize;
-    if !values.is_multiple_of(blck) {
-        return Err(QuantError::UnalignedDst {
-            ty,
-            dst: values,
-            blck,
-        });
-    }
-    let need = values / blck * tsz;
-    if src.len() < need {
-        return Err(QuantError::ShortSrc {
-            ty,
-            src: src.len(),
-            need,
-            n: values,
-        });
-    }
-    Ok((blck, tsz))
 }
 
 /// `e`, a refusal of a tile's dequantization, with its place counted from the tensor's start: the

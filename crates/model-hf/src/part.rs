@@ -1696,6 +1696,9 @@ pub(crate) mod tests {
         let file = DirectFile::open_buffered(&path).unwrap();
         let n = 3 * READ_LANES + 1;
         let mut buf: Vec<u8> = Vec::with_capacity(n * 1024);
+        // Not zero, so the tail assert below fails when `read_extents` leaves a short window's
+        // tail as it found it.
+        buf.spare_capacity_mut()[..n * 1024].fill(MaybeUninit::new(0xA5));
         let last = 64 * 1024 - 100;
         let got = {
             let mut windows = Vec::new();
