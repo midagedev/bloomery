@@ -47,10 +47,10 @@ use crate::device::MetalDevice;
 use crate::encode::ComputeEncoder;
 use crate::kernels::router::RouterParams;
 use crate::kernels::{
-    AttentionParams, AttnCache, AttnLayer, BiasRowsParams, DeltaParams, EmbedParams, FoldParams,
-    HEAD_SIMD_GROUPS, HeadNormParams, HeadParams, Kernels, LoadNorm, MatvecParams, Mode,
-    NormAddNextParams, NormAddRowsParams, NormNextParams, NormRowsParams, PASS_ROWS, PairParams,
-    Quant, SegParams, SharedPlan, ShortConvStepParams, segments_for_window,
+    AttentionAppendRowsParams, AttentionParams, AttnCache, AttnLayer, BiasRowsParams, DeltaParams,
+    EmbedParams, FoldParams, HEAD_SIMD_GROUPS, HeadNormParams, HeadParams, Kernels, LoadNorm,
+    MatvecParams, Mode, NormAddNextParams, NormAddRowsParams, NormNextParams, NormRowsParams,
+    PASS_ROWS, PairParams, Quant, SegParams, SharedPlan, ShortConvStepParams, segments_for_window,
 };
 
 /// The half of a layer a sandwich joins: the mixer's, then the FFN's, the
@@ -1114,9 +1114,13 @@ impl ChainOps for MetalOps<'_, '_> {
         self.attn_flash(l.layer)
     }
 
-    /// The decode flash stores the position's keys and values before it
-    /// attends, so its group is the append; the attention output it leaves is
-    /// read by no op after it. Only the step's one-row arm has it.
+    /// The store walk's last op: this position's key normed and roped and its
+    /// value, stored in the f16 cache by the rows launch's append over one row
+    /// ([`Kernels::attention_append_rows`]), the decode flash's own append and
+    /// so its bits (`gate_metal_qwen35moe_kernels`' `norm_rope_rows`). No
+    /// flash runs: a store walk reads nothing after the append, and the next
+    /// walk's flash writes the attention output before any op reads it. Only
+    /// the step's one-row arm has it.
     fn attn_append(&mut self, l: LayerCtx<'_>, _: &GqaPlan) -> Result<(), SessionError> {
         if self.arm(l.m)? == Arm::Rows {
             return Err(refuse(format!(
@@ -1125,7 +1129,45 @@ impl ChainOps for MetalOps<'_, '_> {
                 l.layer
             )));
         }
-        self.attn_flash(l.layer)
+        let slot = slot_of(self.pos);
+        let Arena {
+            proj,
+            layers,
+            ropes,
+            faults,
+            eps,
+            ctx,
+            geom,
+            ..
+        } = &mut *self.arena;
+        let a = attention_of!(layers, l.layer);
+        let rope = rope_of(ropes, l.layer, a.rope)?;
+        let kv_row = geom.attn.kv_heads * geom.attn.head;
+        self.kernels.attention_append_rows(
+            self.enc,
+            AttentionAppendRowsParams {
+                head_dim: geom.attn.head,
+                kv_heads: geom.attn.kv_heads,
+                ctx: *ctx,
+                eps: *eps,
+                layer: layer_word(l.layer),
+                from: self.pos,
+                rows: 1,
+                k: part(proj, &a.k)?,
+                k_stride: kv_row,
+                v: part(proj, &a.v)?,
+                v_stride: kv_row,
+                k_gain: gains(&a.k_norm)?,
+                rope: all(rope)?,
+                cache: AttnCache::F16 {
+                    k: all_mut(&mut a.k_cache)?,
+                    v: all_mut(&mut a.v_cache)?,
+                },
+                fault: &faults[slot],
+            },
+        )?;
+        self.close();
+        Ok(())
     }
 
     fn attn_out(&mut self, l: LayerCtx<'_>, _: &GqaPlan) -> Result<(), SessionError> {

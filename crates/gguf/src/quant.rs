@@ -374,6 +374,37 @@ pub enum QuantError {
     E4m3NonFinite { at: usize, byte: u8 },
 }
 
+/// `ty`'s values a block and bytes a block, after [`dequant_row`]'s refusals of `values` values
+/// from `src`: no dequantization, values that are not whole blocks, a `src` short of them.
+pub(crate) fn dequant_blocks(
+    ty: GgmlType,
+    src: &[u8],
+    values: usize,
+) -> Result<(usize, usize), QuantError> {
+    if !ty.has_dequant() {
+        return Err(QuantError::Unsupported(ty));
+    }
+    let blck = ty.blck_size().ok_or(QuantError::Unsupported(ty))?.max(1) as usize;
+    let tsz = ty.type_size().ok_or(QuantError::Unsupported(ty))? as usize;
+    if !values.is_multiple_of(blck) {
+        return Err(QuantError::UnalignedDst {
+            ty,
+            dst: values,
+            blck,
+        });
+    }
+    let need = values / blck * tsz;
+    if src.len() < need {
+        return Err(QuantError::ShortSrc {
+            ty,
+            src: src.len(),
+            need,
+            n: values,
+        });
+    }
+    Ok((blck, tsz))
+}
+
 /// Dequantize `n = dst.len()` values of one contiguous span of type `ty`.
 /// `src` must hold at least `type_size * n / blck_size` bytes (callers pass
 /// the exact row slice; a longer slice is accepted).
@@ -381,28 +412,9 @@ pub enum QuantError {
 /// Scalar on purpose — this is what the oracle gate compares against ggml's
 /// `to_float`, so the arithmetic shape mirrors the C source exactly.
 pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
-    if !ty.has_dequant() {
-        return Err(QuantError::Unsupported(ty));
-    }
-    let blck = ty.blck_size().ok_or(QuantError::Unsupported(ty))?.max(1) as usize;
-    let tsz = ty.type_size().ok_or(QuantError::Unsupported(ty))? as usize;
-    if !dst.len().is_multiple_of(blck) {
-        return Err(QuantError::UnalignedDst {
-            ty,
-            dst: dst.len(),
-            blck,
-        });
-    }
+    let (blck, tsz) = dequant_blocks(ty, src, dst.len())?;
     let nblocks = dst.len() / blck;
     let need = nblocks * tsz;
-    if src.len() < need {
-        return Err(QuantError::ShortSrc {
-            ty,
-            src: src.len(),
-            need,
-            n: dst.len(),
-        });
-    }
     match ty {
         GgmlType::F32 => {
             for (o, c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {

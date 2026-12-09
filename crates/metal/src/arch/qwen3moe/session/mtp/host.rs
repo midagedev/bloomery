@@ -46,7 +46,7 @@ use runtime::mtp::{Chain, Exec, Hidden, Host, HostSink, MtpDraft, Parked, Walk, 
 use runtime::prompt::CallEnd;
 use runtime::seqbytes::StateFault;
 
-use super::{DraftRow, HiddenAt, RowKind, Session, SessionError, mtp_refuse};
+use super::{DraftRow, HiddenAt, RowKind, Session, SessionError, StampMode, mtp_refuse};
 use crate::arch::qwen3moe::arena::slot_of;
 use crate::arch::qwen3moe::lanes::VERIFY_ROWS;
 use crate::kernels::HiddenRow;
@@ -290,7 +290,7 @@ impl Session {
         for (j, &id) in tokens.iter().enumerate() {
             mtp.bufs.ids.pages().store(j, id, Ordering::Relaxed)?;
         }
-        self.submit_rows(&planned)?;
+        self.submit_rows(&planned, StampMode::Untimed)?;
         self.mtp
             .as_mut()
             .expect("checked above")

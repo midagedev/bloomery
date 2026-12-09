@@ -588,6 +588,18 @@ impl DraftTimes {
     }
 }
 
+/// Whether a draft buffer's GPU stamps are read once it settles.
+#[derive(Debug)]
+pub(super) enum StampMode<'a> {
+    /// Not read: the draft returns at its settle, as a step does, without
+    /// polling (in sleeps) for the driver to report the buffer complete. A
+    /// buffer that failed is named by that settle or the next one's.
+    Untimed,
+    /// Read once the driver reports the buffer complete, its GPU seconds
+    /// written here (`draft_step_times`).
+    Stamped(&'a mut f64),
+}
+
 impl Session {
     /// Open the MTP sidecar at `path` as the draft layer of this session: its
     /// config and tensors checked against the file's own attention layer, its
@@ -836,16 +848,18 @@ impl Session {
         pos: u32,
         hidden: HiddenRow,
     ) -> Result<Drafted, SessionError> {
-        self.draft_buffer(id, pos, hidden).map(|(d, _)| d)
+        self.draft_buffer(id, pos, hidden, StampMode::Untimed)
     }
 
-    /// [`Session::draft_step`] and the command buffer's stamps.
+    /// [`Session::draft_step`], the command buffer's GPU seconds written to
+    /// `stamps` when it is [`StampMode::Stamped`].
     fn draft_buffer(
         &mut self,
         id: u32,
         pos: u32,
         hidden: HiddenRow,
-    ) -> Result<(Drafted, f64), SessionError> {
+        stamps: StampMode<'_>,
+    ) -> Result<Drafted, SessionError> {
         self.mtp_ref()?;
         if let Some(fault) = self.poisoned {
             return Err(SessionError::Poisoned(fault));
@@ -869,22 +883,27 @@ impl Session {
             reading: hidden,
             kind: RowKind::Full,
         };
-        let gpu_s = self.submit_rows(&[row])?;
+        self.submit_rows(&[row], stamps)?;
         let id = self
             .arena
             .step_id
             .pages()
             .load(slot_of(pos), Ordering::Relaxed)?;
-        Ok((Drafted { id, pos }, gpu_s))
+        Ok(Drafted { id, pos })
     }
 
     /// `rows` as one command buffer, committed and waited: row `j` reads the id
     /// in word `j` of the draft's ids and the hidden row its place names, in
     /// order, each reading the K/V rows the ones before it appended. The
     /// caller has written the ids and the host's hidden rows, refused what a
-    /// walk refuses and left no token running ahead. Returns the buffer's GPU
-    /// seconds. A fault any row raised poisons the session as a step's does.
-    fn submit_rows(&mut self, rows: &[DraftRow]) -> Result<f64, SessionError> {
+    /// walk refuses and left no token running ahead. The buffer's GPU seconds
+    /// go to `stamps` when it is [`StampMode::Stamped`]. A fault any row raised
+    /// poisons the session as a step's does.
+    fn submit_rows(
+        &mut self,
+        rows: &[DraftRow],
+        stamps: StampMode<'_>,
+    ) -> Result<(), SessionError> {
         let mtp = self
             .mtp
             .as_mut()
@@ -906,7 +925,10 @@ impl Session {
         );
         enc.end();
         encoded?;
-        let stamps = recording.stamps();
+        let stamps = match stamps {
+            StampMode::Untimed => None,
+            StampMode::Stamped(gpu_s) => Some((recording.stamps(), gpu_s)),
+        };
         let signalled = self.stream.submit_signalled(recording)?;
         let settled = self.stream.settle(signalled)?;
         // The rows are consecutive positions: the first of them cover every
@@ -917,8 +939,14 @@ impl Session {
                 return Err(SessionError::Fault(fault));
             }
         }
+        let Some((stamps, gpu_s)) = stamps else {
+            return Ok(());
+        };
         match stamps.interval(STAMP_WAIT)? {
-            GpuInterval::Ran(s) => Ok(s),
+            GpuInterval::Ran(s) => {
+                *gpu_s = s;
+                Ok(())
+            }
             GpuInterval::StillRunning => {
                 Err(mtp_refuse("the draft's buffer still runs after its settle"))
             }
@@ -943,7 +971,8 @@ impl Session {
         };
         for _ in 0..n {
             let started = Instant::now();
-            let (_, gpu_s) = self.draft_buffer(id, pos, hidden)?;
+            let mut gpu_s = 0.0;
+            self.draft_buffer(id, pos, hidden, StampMode::Stamped(&mut gpu_s))?;
             let wall: Duration = started.elapsed();
             times.gpu_ms.push(gpu_s * 1e3);
             times.wall_ms.push(wall.as_secs_f64() * 1e3);
