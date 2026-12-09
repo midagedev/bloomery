@@ -1287,7 +1287,7 @@ fn what_the_map_does_not_know_is_refused_by_name() {
 /// plan is the whole folder's and the print says what it rests on, naming the shard that is not there
 /// or not whole; no tensor's bytes are read before every shard is (a read is refused naming that
 /// shard, a write so writes nothing), and once they are they read as the whole folder's. A folder
-/// with no index is refused by name.
+/// of several shards and no index is refused naming the index.
 #[test]
 fn a_folder_whose_shards_are_still_arriving_is_planned_from_its_config() {
     let work = work_dir("arriving");
@@ -1357,7 +1357,7 @@ fn a_folder_whose_shards_are_still_arriving_is_planned_from_its_config() {
     assert!(e.contains(second), "{e}");
     assert!(!out.exists(), "a refused run leaves no output");
 
-    // A folder with no index names it.
+    // A folder of several shards and no index names the index.
     let no_index = work.join("no-index");
     write_toy_folder(&no_index);
     std::fs::remove_file(no_index.join(Folder::INDEX)).unwrap();

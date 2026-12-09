@@ -10,6 +10,8 @@
 //! the config ([`FolderMap::stored`], as `prepare --follow` plans it) once its index is: the header, the types and the
 //! bytes of the plan are the whole folder's ([`Source::note`] says so). No tensor's bytes are read before every shard
 //! is there: a read while one is not is refused by that shard's name, so a write attempted then writes nothing.
+//! A folder with no index is read only when it holds one `*.safetensors` file (a single-file checkpoint): one of
+//! several cannot say whether every shard is there, so it is refused naming the index it lacks.
 //!
 //! A tensor the split would write with a `.scale` beside it, or as a row table, is refused by name: no map of a
 //! `--hf` folder makes one, and the quantizer reads whole rows of one type.
@@ -89,6 +91,7 @@ impl Shell {
 /// whole: its path, or the path and what its header claims past its bytes. `None` for a folder
 /// that opens whole. Any other failure of the opening is the folder's own refusal.
 fn missing_shard(dir: &Path) -> Result<Option<String>> {
+    indexed_or_sole(dir)?;
     let Err(err) = Folder::open(dir) else {
         return Ok(None);
     };
@@ -113,6 +116,38 @@ fn missing_shard(dir: &Path) -> Result<Option<String>> {
         }
     }
     Err(refused(format!("{}: {err}", dir.display())))
+}
+
+/// A folder with an index, or with no index and one `*.safetensors` file (the files
+/// [`Folder::open`] reads when there is no index). Several files and no index are refused naming
+/// the index: whether every shard of the folder is there is the index's to say, and a download
+/// whose index has not arrived would otherwise be read as the shards that have.
+fn indexed_or_sole(dir: &Path) -> Result<()> {
+    if dir.join(Folder::INDEX).exists() {
+        return Ok(());
+    }
+    let io = |e: std::io::Error| refused(format!("{}: {e}", dir.display()));
+    let mut files = 0usize;
+    for entry in std::fs::read_dir(dir).map_err(io)? {
+        let path = entry.map_err(io)?.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".safetensors"))
+        {
+            files += 1;
+        }
+    }
+    if files > 1 {
+        return Err(refused(format!(
+            "{}: no {} beside its {files} *.safetensors files, so --hf cannot tell whether every \
+             shard is there",
+            dir.display(),
+            Folder::INDEX
+        )));
+    }
+    Ok(())
 }
 
 /// Whether a shard's refusal says its file is shorter than its header claims.
