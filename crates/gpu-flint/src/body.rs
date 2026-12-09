@@ -361,7 +361,7 @@ impl<R: RouterEntry> FlintBody<R> {
         {
             let stage = self.row.host_mut()?;
             for (r, &token) in tokens.iter().enumerate() {
-                let at = u32::try_from(r)
+                u32::try_from(r)
                     .ok()
                     .and_then(|r| pos.checked_add(r))
                     .filter(|&at| (at as usize) < self.ctx)
@@ -373,7 +373,6 @@ impl<R: RouterEntry> FlintBody<R> {
                     })?;
                 self.embed
                     .row_into(token, &mut stage[r * hidden..(r + 1) * hidden])?;
-                let _ = at;
             }
         }
         for r in 0..tokens.len() {

@@ -532,22 +532,27 @@ impl<T: DeviceCopy> Drop for PinnedStage<T> {
     }
 }
 
-/// Enqueue an asynchronous 32-bit device memset of `count` words of `dst` to
-/// `val` on `stream` (`cuMemsetD32Async`): zero host staging, zero stream wait.
+/// Enqueue an asynchronous 32-bit device memset of `count` words of `dst`
+/// starting at word `off` to `val` on `stream` (`cuMemsetD32Async`): zero host
+/// staging, zero stream wait.
 pub fn fill_u32_async(
     stream: &CudaStream,
     dst: &mut DeviceBuffer<u32>,
+    (off, count): (usize, usize),
     val: u32,
-    count: usize,
 ) -> Result<(), GpuError> {
-    if count == 0 || count > dst.len() {
+    if count == 0 || off.checked_add(count).is_none_or(|end| end > dst.len()) {
         return Err(GpuError::shape(
             "tensor::fill_u32_async",
-            format!("fill of {count} u32 words in a {}-word buffer", dst.len()),
+            format!(
+                "fill of {count} u32 words at {off} in a {}-word buffer",
+                dst.len()
+            ),
         ));
     }
-    // SAFETY: `count <= dst.len()` and `dst` is 4-byte aligned on `stream`'s context.
-    let rc = unsafe { sys::cuMemsetD32Async(dst.cu_deviceptr(), val, count, stream.cu_stream()) };
+    let ptr = dst.cu_deviceptr() + (off * size_of::<u32>()) as u64;
+    // SAFETY: `off + count <= dst.len()` and `ptr` is 4-byte aligned on `stream`'s context.
+    let rc = unsafe { sys::cuMemsetD32Async(ptr, val, count, stream.cu_stream()) };
     cu(rc, "cuMemsetD32Async")
 }
 
@@ -564,7 +569,7 @@ pub fn write_u32_async(
             format!("1-word u32 write into a {}-word buffer", dst.len()),
         ));
     }
-    fill_u32_async(stream, dst, val, 1)
+    fill_u32_async(stream, dst, (0, 1), val)
 }
 
 /// Reusable page-locked host readback buffer paired with a completion event for
@@ -1869,13 +1874,19 @@ mod tests {
         assert!(stage.upload_range(&stream, 4, &mut dst, 0, 3).is_err());
         assert!(stage.upload_range(&stream, 0, &mut dst, 6, 3).is_err());
 
-        fill_u32_async(&stream, &mut dst, 9, 5).expect("fill 5");
+        fill_u32_async(&stream, &mut dst, (0, 5), 9).expect("fill 5");
         assert_eq!(
             to_host(&stream, &dst).unwrap(),
             vec![9, 9, 9, 9, 9, 50, 60, 0]
         );
-        assert!(fill_u32_async(&stream, &mut dst, 9, 0).is_err());
-        assert!(fill_u32_async(&stream, &mut dst, 9, 9).is_err());
+        fill_u32_async(&stream, &mut dst, (6, 2), 11).expect("fill offset");
+        assert_eq!(
+            to_host(&stream, &dst).unwrap(),
+            vec![9, 9, 9, 9, 9, 50, 11, 11]
+        );
+        assert!(fill_u32_async(&stream, &mut dst, (0, 0), 9).is_err());
+        assert!(fill_u32_async(&stream, &mut dst, (0, 9), 9).is_err());
+        assert!(fill_u32_async(&stream, &mut dst, (7, 2), 9).is_err());
         assert!(write_u32_async(&stream, &mut dst, 42).is_err());
 
         let mut word = DeviceBuffer::<u32>::zeroed(&stream, 1).expect("1-word dst");

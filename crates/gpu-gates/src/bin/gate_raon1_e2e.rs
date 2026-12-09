@@ -716,7 +716,7 @@ mod gate {
         let mut stepped = Vec::new();
         for &id in s.prompt.iter().chain(&plain[..VERIFY_ROWS]) {
             m.step(&[id])?;
-            stepped.extend(m.draft_taps(1)?);
+            stepped.extend_from_slice(m.draft_taps(1)?);
         }
         let tapped_call = |m: &mut GpuModel<Body>,
                            ids: &[u32],
@@ -745,7 +745,7 @@ mod gate {
         let from = p - window.min(p);
         let (sunk, in_order) = tapped_call(m, &s.prompt, window)?;
         m.step_rows::<VERIFY_ROWS>(<[u32; VERIFY_ROWS]>::try_from(&plain[..VERIFY_ROWS])?)?;
-        let verified = m.draft_taps(VERIFY_ROWS)?;
+        let verified = m.draft_taps(VERIFY_ROWS)?.to_vec();
         m.reset()?;
         m.set_draft_taps(&[])?;
         let rels = row_rels(&sunk, &stepped, w, (from, layers.len()));

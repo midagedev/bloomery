@@ -500,17 +500,12 @@ impl GpuModel<Body> {
     /// `DsparkBody::append_as` takes), borrowed from the taps' pinned readback
     /// buffer. Blocking. Refused by name with no taps set, and for more rows
     /// than the last walk laid in.
-    pub fn draft_taps_slice(&mut self, rows: usize) -> Result<&[f32], GpuError> {
+    pub fn draft_taps(&mut self, rows: usize) -> Result<&[f32], GpuError> {
         let (gpu, _, body) = self.body_parts(WHAT)?;
         body.rows
             .taps
             .as_mut()
             .ok_or(GpuError::state(WHAT, "taps set (set_draft_taps)"))?
             .read_into(gpu.stream(), 0, rows)
-    }
-
-    /// Owned copy of [`GpuModel::draft_taps_slice`].
-    pub fn draft_taps(&mut self, rows: usize) -> Result<Vec<f32>, GpuError> {
-        self.draft_taps_slice(rows).map(<[f32]>::to_vec)
     }
 }

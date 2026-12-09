@@ -288,7 +288,7 @@ mod gate {
         let mut next = 0;
         for (p, &t) in prompt.iter().enumerate() {
             next = m.step(&[t])?;
-            let taps = m.draft_taps()?;
+            let taps = m.draft_taps()?.to_vec();
             a.append_as(m.gpu(), u32::try_from(p)?, &taps)?;
             b.append_as(m.gpu(), u32::try_from(p)?, &taps)?;
         }
@@ -306,7 +306,7 @@ mod gate {
                 out.push(ids);
             }
             next = m.step(&[next])?;
-            let taps = m.draft_taps()?;
+            let taps = m.draft_taps()?.to_vec();
             a.append_as(m.gpu(), pos, &taps)?;
             b.append_as(m.gpu(), pos, &taps)?;
         }

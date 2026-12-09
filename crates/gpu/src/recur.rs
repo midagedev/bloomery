@@ -7,10 +7,9 @@
 
 use crate::DeviceBufferRaw;
 use crate::GpuError;
-use crate::graph::cu;
 use crate::linear::LinearShape;
 use crate::linear::delta::{NEVER, recovery_record_len};
-use cuda_core::{CudaStream, DeviceBuffer, sys};
+use cuda_core::{CudaStream, DeviceBuffer};
 
 /// One layer's recurrent store: `state_f32` f32s of state (every lane) and
 /// `ring_f32` f32s of conv ring, and — when a load keeps a lane per verify
@@ -118,18 +117,10 @@ impl RecStore {
         let stamp = self.stamp.as_mut().ok_or_else(|| {
             GpuError::state("recur::RecStore::restamp", "a store of stamped lanes")
         })?;
-        let ptr = stamp.cu_deviceptr();
-        let cu_stream = stream.cu_stream();
         if self.lanes > 1 {
-            // SAFETY: `stamp` holds `self.lanes` u32 words on `stream`'s context.
-            let rc = unsafe { sys::cuMemsetD32Async(ptr, NEVER, self.lanes, cu_stream) };
-            cu(rc, "cuMemsetD32Async")?;
+            crate::tensor::fill_u32_async(stream, stamp, (0, self.lanes), NEVER)?;
         }
-        let lane_ptr = ptr + u64::from(lane) * (size_of::<u32>() as u64);
-        // SAFETY: `lane < self.lanes` (checked above), so `lane_ptr` points to
-        // one u32 inside `stamp`.
-        let rc = unsafe { sys::cuMemsetD32Async(lane_ptr, at, 1, cu_stream) };
-        cu(rc, "cuMemsetD32Async")
+        crate::tensor::fill_u32_async(stream, stamp, (lane as usize, 1), at)
     }
 
     /// Every lane of the state, the whole ring and the carry back to zero on

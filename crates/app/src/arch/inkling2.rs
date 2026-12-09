@@ -79,7 +79,7 @@ impl Tapped for Session<Body> {
     /// normed row, in the order the taps were named: a verify's rows, a prompt pass's, a step's
     /// one. Blocking. Refused by name for more rows than the last walk laid in.
     fn taps(&mut self, rows: usize) -> Result<&[f32], SessionError> {
-        Ok(self.model_mut().draft_taps_slice(rows)?)
+        Ok(self.model_mut().draft_taps_rows(rows)?)
     }
 }
 

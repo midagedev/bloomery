@@ -5938,13 +5938,8 @@ impl GpuModel<Body38> {
     /// or a prompt unit's — one [`GpuModel::draft_tap_width`] row each,
     /// borrowed from the taps' pinned readback buffer. Blocking. Refused by
     /// name with no taps set, or past the last walk's rows.
-    pub fn draft_taps_slice(&mut self, rows: usize) -> Result<&[f32], GpuError> {
+    pub fn draft_taps(&mut self, rows: usize) -> Result<&[f32], GpuError> {
         self.draft_tap_rows(0, rows)
-    }
-
-    /// Owned copy of [`GpuModel::draft_taps_slice`].
-    pub fn draft_taps(&mut self, rows: usize) -> Result<Vec<f32>, GpuError> {
-        self.draft_tap_rows(0, rows).map(<[f32]>::to_vec)
     }
 
     fn draft_tap_rows(&mut self, from: usize, rows: usize) -> Result<&[f32], GpuError> {

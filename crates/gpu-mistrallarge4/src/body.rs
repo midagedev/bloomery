@@ -296,7 +296,6 @@ pub(crate) struct Scratch {
     cs_stage: bloomery_gpu::PinnedStage<f32>,
     table_words_stage: bloomery_gpu::PinnedStage<u32>,
     host_cs: Vec<f32>,
-    top_k_word: u32,
 }
 
 /// The load-time index tables of the two permutations the step gathers: the
@@ -653,8 +652,7 @@ impl Body {
         let perm = Perm::new(stream, &sh)?;
         // The list's width never moves; the live rows beside it the refresh
         // writes.
-        s.top_k_word = sh.top_k as u32;
-        s.ints.copy_from_host(stream, &[0, s.top_k_word])?;
+        s.ints.copy_from_host(stream, &[0, sh.top_k as u32])?;
         // The rope table: YaRN at the LeRoPE factors, the attention factor
         // the form computes cancelling ggml's own magnitude scale (the
         // reader's `Yarn.magnitude` states the net, 1). The factors are the
@@ -999,7 +997,6 @@ impl Scratch {
             cs_stage: bloomery_gpu::PinnedStage::new(stream.context(), sh.rope)?,
             table_words_stage: bloomery_gpu::PinnedStage::new(stream.context(), sh.rope)?,
             host_cs: Vec::with_capacity(sh.rope),
-            top_k_word: 0,
         })
     }
 }
@@ -1759,7 +1756,7 @@ impl ChainBody for Body {
         let n = (pos + 1) as usize;
         let selected = n.min(sh.top_k) as u32;
         let mut ints_words = [0u32; 2];
-        ints_words[words::TOP_K] = self.s.top_k_word;
+        ints_words[words::TOP_K] = sh.top_k as u32;
         ints_words[words::N_VIS] = pos + 1;
         // The gathered flash's rows are the selection's own count
         // (`min(pos + 1, top_k)`): the flash counts the current row on top

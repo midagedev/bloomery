@@ -1251,7 +1251,7 @@ impl ChainBody for Body {
         self.rows.step_at(input.pos)?;
         self.apply_cut(stream)?;
         self.ids = [input.token; STREAMS];
-        crate::tensor::fill_u32_async(stream, &mut self.step_in.ids, input.token, STREAMS)?;
+        crate::tensor::fill_u32_async(stream, &mut self.step_in.ids, (0, STREAMS), input.token)?;
         crate::tensor::write_u32_async(stream, &mut self.step_in.pos0, input.pos)?;
         self.rows.held = input.pos + 1;
         Ok(())

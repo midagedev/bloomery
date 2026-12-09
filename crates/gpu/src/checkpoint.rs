@@ -1921,11 +1921,19 @@ mod tests {
         let take = c
             .take(&stream, 5, &mut [&mut a, &mut b])
             .expect("a take at 5");
-        assert!(matches!(take, Take::Copy { .. }), "{take:?}");
+        let Take::Copy { slot, .. } = take else {
+            panic!("{take:?}");
+        };
+        c.slots[slot].wait_done().expect("take finished");
+        assert!(!c.slots[slot].has_done());
         a.copy_from_host(&stream, &[3.0; 4]).expect("a");
         c.cut(5, 6).expect("a cut to 5");
         c.apply(&stream, &mut [&mut a, &mut b])
             .expect("a restore of the copied slot");
+        assert!(
+            c.slots[slot].has_done(),
+            "restore must record the slot's done event before returning"
+        );
         assert_eq!(a.to_host_vec(&stream).expect("a"), [0.0; 4]);
     }
 
