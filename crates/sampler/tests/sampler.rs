@@ -1156,7 +1156,7 @@ fn top_p_hot_bucket_cold_tail_and_pure_min_p_match_frozen_chain() {
         "hot-bucket cut (V = 4096, top_k = 0, min_p = 0)".to_owned()
     });
 
-    // Cold-tail fallback: 1 token at 14.0 (`hot == 1`, mass ~0.9966 < 0.9999) and
+    // Cold-tail fallback: 1 token at 14.5 (`hot == 1`, mass about 0.997 < 0.9999) and
     // 4095 tokens below `max - 12.0` at 0.0..0.5, forcing `cand[hot..]` sort.
     let mut cold_tail: Vec<f32> = (0..4096).map(|_| 0.5 * g.unit() as f32).collect();
     cold_tail[17] = 14.5;
@@ -1216,6 +1216,14 @@ fn top_p_hot_bucket_cold_tail_and_pure_min_p_match_frozen_chain() {
         .expect("valid mirostat sampler");
         let drawn = ms.sample(&wide, &[]);
         assert!((drawn as usize) < wide.len());
+        if version == sampler::Mirostat::V1 {
+            // With the cut weight, p(i) = 0 past 55 nats makes the Zipf fit NaN and k falls
+            // to 1: the uncut weight keeps more than one candidate.
+            assert!(
+                ms.candidates().len() > 1,
+                "Mirostat V1 over a wide span must keep more than one candidate"
+            );
+        }
         assert!(
             ms.mirostat_mu().is_some_and(f64::is_finite),
             "{version:?} mu must remain finite across wide logit span"

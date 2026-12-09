@@ -1338,7 +1338,7 @@ impl std::fmt::Debug for VRef<'_> {
 }
 
 /// Whether a `for` loop body reads its `loop` variable, and whether it can observe
-/// `loop.previtem` / `loop.nextitem` (anything other than the eight scalar `loop.*` fields).
+/// `loop.previtem` / `loop.nextitem` (anything other than the nine scalar `loop.*` fields).
 fn loop_usage(body: &[Node], targets: &[String]) -> (bool, bool) {
     if targets.iter().any(|t| t == "loop") {
         return (false, false);
@@ -3180,16 +3180,9 @@ fn bind_args<'a, const N: usize>(
 fn elements(v: V) -> Result<Vec<Value>, V> {
     match v {
         V::Val(Value::Array(a)) => Ok(a),
-        V::Shared(ref arc) if matches!(**arc, Value::Array(_)) => match Arc::try_unwrap(match v {
-            V::Shared(a) => a,
-            _ => unreachable!(),
-        }) {
-            Ok(Value::Array(a)) => Ok(a),
-            Err(arc) => match &*arc {
-                Value::Array(a) => Ok(a.clone()),
-                _ => unreachable!(),
-            },
-            _ => unreachable!(),
+        V::Shared(arc) if arc.is_array() => match Arc::unwrap_or_clone(arc) {
+            Value::Array(a) => Ok(a),
+            _ => unreachable!("checked to be an array"),
         },
         other => match other.view() {
             VRef::J(Value::Object(m)) => Ok(m.keys().cloned().map(Value::String).collect()),

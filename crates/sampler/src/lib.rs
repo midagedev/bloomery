@@ -344,29 +344,18 @@ impl Sampler {
         }
         if k > 0 && k < row.len() {
             top_k(&mut self.cand, row, k);
-        } else if p.top_p >= 1.0 && p.min_p > 0.0 {
-            let max = row
-                .iter()
-                .fold(f32::NEG_INFINITY, |m, &v| m.max(sanitize(v)));
-            if max.is_finite() {
-                let floor = max + p.min_p.ln();
-                for (id, v) in ids(row) {
-                    let logit = sanitize(v);
-                    if logit >= floor {
-                        self.cand.push(Candidate { id, logit });
-                    }
-                }
-                self.cand.sort_unstable_by(best_first);
-                return self.draw();
-            }
-            self.cand.extend(ids(row).map(|(id, v)| Candidate {
-                id,
-                logit: sanitize(v),
-            }));
         } else {
-            self.cand.extend(ids(row).map(|(id, v)| Candidate {
-                id,
-                logit: sanitize(v),
+            // A pure min-p chain keeps only its survivors; `-inf` keeps every candidate.
+            let floor = (p.top_p >= 1.0 && p.min_p > 0.0)
+                .then(|| {
+                    row.iter()
+                        .fold(f32::NEG_INFINITY, |m, &v| m.max(sanitize(v)))
+                })
+                .filter(|m| m.is_finite())
+                .map_or(f32::NEG_INFINITY, |m| m + p.min_p.ln());
+            self.cand.extend(ids(row).filter_map(|(id, v)| {
+                let logit = sanitize(v);
+                (logit >= floor).then_some(Candidate { id, logit })
             }));
         }
         self.top_p_min_p();
