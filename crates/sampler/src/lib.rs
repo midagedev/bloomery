@@ -345,17 +345,9 @@ impl Sampler {
         if k > 0 && k < row.len() {
             top_k(&mut self.cand, row, k);
         } else {
-            // A pure min-p chain keeps only its survivors; `-inf` keeps every candidate.
-            let floor = (p.top_p >= 1.0 && p.min_p > 0.0)
-                .then(|| {
-                    row.iter()
-                        .fold(f32::NEG_INFINITY, |m, &v| m.max(sanitize(v)))
-                })
-                .filter(|m| m.is_finite())
-                .map_or(f32::NEG_INFINITY, |m| m + p.min_p.ln());
-            self.cand.extend(ids(row).filter_map(|(id, v)| {
-                let logit = sanitize(v);
-                (logit >= floor).then_some(Candidate { id, logit })
+            self.cand.extend(ids(row).map(|(id, v)| Candidate {
+                id,
+                logit: sanitize(v),
             }));
         }
         self.top_p_min_p();
@@ -500,37 +492,6 @@ impl Sampler {
         if p.min_p > 0.0 {
             let floor = max + p.min_p.ln();
             self.cand.retain(|c| c.logit >= floor);
-        }
-        if top_p && self.cand.len() > 256 {
-            let hot_floor = max - 12.0;
-            let mut hot = 0usize;
-            for i in 0..self.cand.len() {
-                if self.cand[i].logit >= hot_floor {
-                    self.cand.swap(hot, i);
-                    hot += 1;
-                }
-            }
-            self.cand[..hot].sort_unstable_by(best_first);
-            let target = f64::from(p.top_p);
-            let mut mass = 0.0;
-            for (i, c) in self.cand[..hot].iter().enumerate() {
-                mass += weight(c.logit, max, 1.0) / norm;
-                if mass >= target {
-                    self.cand.truncate(i + 1);
-                    return;
-                }
-            }
-            self.cand[hot..].sort_unstable_by(best_first);
-            let mut keep = self.cand.len();
-            for (j, c) in self.cand[hot..].iter().enumerate() {
-                mass += weight(c.logit, max, 1.0) / norm;
-                if mass >= target {
-                    keep = hot + j + 1;
-                    break;
-                }
-            }
-            self.cand.truncate(keep);
-            return;
         }
         self.cand.sort_unstable_by(best_first);
         if top_p {
@@ -762,19 +723,8 @@ fn best_first(a: &Candidate, b: &Candidate) -> Ordering {
     b.logit.total_cmp(&a.logit).then(a.id.cmp(&b.id))
 }
 
-/// `exp((logit - max) · inv_t)`, the unnormalized softmax weight, cut to 0
-/// where a single term is at most `exp(-55) ≈ 1.3e-24` (even 262,144 such terms
-/// sum below `3.4e-19 << f64::EPSILON`).
-#[inline]
+/// `exp((logit - max) · inv_t)`, the unnormalized softmax weight.
 fn weight(logit: f32, max: f32, inv_t: f64) -> f64 {
-    let d = f64::from(logit - max) * inv_t;
-    if d <= -55.0 { 0.0 } else { d.exp() }
-}
-
-/// Uncut `exp((logit - max) · inv_t)` for log-probability / surprise stages
-/// (Mirostat, entropy) that divide or take logarithms of tail weights.
-#[inline]
-pub(crate) fn exact_weight(logit: f32, max: f32, inv_t: f64) -> f64 {
     (f64::from(logit - max) * inv_t).exp()
 }
 
