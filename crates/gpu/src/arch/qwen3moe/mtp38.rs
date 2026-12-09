@@ -150,6 +150,7 @@ use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use gguf::quant::{GgmlType, dequant_row};
 use model::arch::models::headpick::HeadSet;
+use model::arch::qwen35moe::place::MtpTensor;
 use model::placement::Plan;
 use runtime::hc_gated::Geometry;
 use std::sync::Arc;
@@ -385,39 +386,49 @@ impl Mtp38 {
             }
             None => Weights::load_placed(stream, draft_file, &rows, 0, card_dontneed)?,
         };
+        // A tensor the load decodes first is filed under the derived name its plan row
+        // carries ([`MtpTensor::held`]), the name the walks read it by ([`Names::of`]).
         for t in &mtp.tensors {
-            match t.load {
+            let dw = match t.load {
                 model::arch::qwen35moe::place::MtpLoad::Widened(_) => {
-                    let name = model::arch::qwen35moe::place::mtp_widened(d.index, t.stem);
-                    let dw = widened(stream, draft_file, t, d.index)?;
-                    held_as_planned(&plan.draft, &name, dw.resident_bytes())?;
-                    w.insert_derived(name, dw)?;
+                    widened(stream, draft_file, t, d.index)?
                 }
                 model::arch::qwen35moe::place::MtpLoad::RequantQ8(_) => {
-                    let planned_name = model::arch::qwen35moe::place::mtp_widened(d.index, t.stem);
-                    let dw = requant_q8(stream, draft_file, t, d.index)?;
-                    held_as_planned(&plan.draft, &planned_name, dw.resident_bytes())?;
-                    w.insert_derived(t.name(d.index), dw)?;
+                    requant_q8(stream, draft_file, t, d.index)?
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            let name = t.held(d.index);
+            held_as_planned(&plan.draft, &name, dw.resident_bytes())?;
+            w.insert_derived(name, dw)?;
         }
+        // The bytes a split frees of what the plan counts: a BF16 merged tensor's tail. A Q8_0 one
+        // frees none — it keeps every row, padded to whole 16s, a pad the plan counts
+        // ([`model::arch::qwen35moe::place::mtp_split_pad`]).
         let mut split_tail_bytes = 0u64;
         for sub in ["attn", "ffn"] {
-            let merged = format!("blk.{}.hc_{sub}_down_inject.weight", d.index);
-            if w.get(&merged).is_some() {
-                let before = w.resident_bytes();
-                let down = format!("blk.{}.hc_{sub}_down.weight", d.index);
-                let inject = model::arch::qwen35moe::place::mtp_widened(
-                    d.index,
-                    &format!("hc_{sub}_inject.weight"),
-                );
-                w.split_rows_f32_tail(stream, &merged, geo.rank, down, inject.clone())?;
-                let inject_bytes = w.get(&inject).map_or(0, DevWeight::resident_bytes);
-                held_as_planned(&plan.draft, &inject, inject_bytes)?;
-                let after = w.resident_bytes();
-                split_tail_bytes += (before + inject_bytes).saturating_sub(after) as u64;
-            }
+            // The merged `[down | inject]` tensor, held under its derived name when the load
+            // decoded it from a K-quant file.
+            let stem = format!("hc_{sub}_down_inject.weight");
+            let Some(merged) = mtp
+                .tensors
+                .iter()
+                .find(|t| t.stem == stem)
+                .map(|t| t.held(d.index))
+            else {
+                continue;
+            };
+            let before = w.resident_bytes();
+            let down = format!("blk.{}.hc_{sub}_down.weight", d.index);
+            let inject = model::arch::qwen35moe::place::mtp_widened(
+                d.index,
+                &format!("hc_{sub}_inject.weight"),
+            );
+            w.split_rows_f32_tail(stream, &merged, geo.rank, down, inject.clone())?;
+            let inject_bytes = w.get(&inject).map_or(0, DevWeight::resident_bytes);
+            held_as_planned(&plan.draft, &inject, inject_bytes)?;
+            let after = w.resident_bytes();
+            split_tail_bytes += (before + inject_bytes).saturating_sub(after) as u64;
         }
         let (gate, shared) = (
             format!("blk.{}.ffn_gate_inp.weight", d.index),
@@ -465,7 +476,7 @@ impl Mtp38 {
         )?;
         stream.synchronize()?;
         let body = Mtp38 {
-            names: Names::of(d.index, &w),
+            names: Names::of(d.index, &mtp.tensors),
             w,
             store,
             head,
@@ -1738,47 +1749,52 @@ struct Names {
 }
 
 impl Names {
-    fn of(index: u32, w: &Weights) -> Names {
+    /// The names the walks read layer `index`'s weights by: each tensor of `tensors` by the
+    /// name the load holds it under ([`MtpTensor::held`], the one the loader files it
+    /// under). A stem `tensors` does not list is one the load makes: the `down` of a merged
+    /// `[down | inject]` tensor, which the split files under the file's name, and its
+    /// `inject`, which it files under the derived one.
+    fn of(index: u32, tensors: &[MtpTensor]) -> Names {
         let b = |stem: &str| format!("blk.{index}.{stem}");
+        let listed = |stem: &str| tensors.iter().find(|t| t.stem == stem);
+        let held = |stem: &str| listed(stem).map_or_else(|| b(stem), |t| t.held(index));
         let site = |sub: &str| HcSite {
-            norm: b(&format!("hc_{sub}_norm.weight")),
-            down: b(&format!("hc_{sub}_down.weight")),
-            up: b(&format!("hc_{sub}_up.weight")),
+            norm: held(&format!("hc_{sub}_norm.weight")),
+            down: held(&format!("hc_{sub}_down.weight")),
+            up: held(&format!("hc_{sub}_up.weight")),
             inject: Some({
                 let stem = format!("hc_{sub}_inject.weight");
-                let name = b(&stem);
-                if w.get(&name).is_some() {
-                    name
-                } else {
-                    model::arch::qwen35moe::place::mtp_widened(index, &stem)
-                }
+                listed(&stem).map_or_else(
+                    || model::arch::qwen35moe::place::mtp_widened(index, &stem),
+                    |t| t.held(index),
+                )
             }),
         };
         Names {
             attn_site: site("attn"),
             ffn_site: site("ffn"),
             head_site: HcSite {
-                norm: b("nextn.hc_head_norm.weight"),
-                down: b("nextn.hc_head_down.weight"),
-                up: b("nextn.hc_head_up.weight"),
+                norm: held("nextn.hc_head_norm.weight"),
+                down: held("nextn.hc_head_down.weight"),
+                up: held("nextn.hc_head_up.weight"),
                 inject: None,
             },
-            enorm: b("nextn.enorm.weight"),
-            hnorm: b("nextn.hnorm.weight"),
-            eh: b("nextn.eh_proj.weight"),
-            q: b("attn_q.weight"),
-            k: b("attn_k.weight"),
-            v: b("attn_v.weight"),
-            q_norm: b("attn_q_norm.weight"),
-            k_norm: b("attn_k_norm.weight"),
-            out: b("attn_output.weight"),
+            enorm: held("nextn.enorm.weight"),
+            hnorm: held("nextn.hnorm.weight"),
+            eh: held("nextn.eh_proj.weight"),
+            q: held("attn_q.weight"),
+            k: held("attn_k.weight"),
+            v: held("attn_v.weight"),
+            q_norm: held("attn_q_norm.weight"),
+            k_norm: held("attn_k_norm.weight"),
+            out: held("attn_output.weight"),
             router: router(index as usize),
-            gate_exps: b("ffn_gate_exps.weight"),
-            up_exps: b("ffn_up_exps.weight"),
-            down_exps: b("ffn_down_exps.weight"),
-            gate_sh: b("ffn_gate_shexp.weight"),
-            up_sh: b("ffn_up_shexp.weight"),
-            down_sh: b("ffn_down_shexp.weight"),
+            gate_exps: held("ffn_gate_exps.weight"),
+            up_exps: held("ffn_up_exps.weight"),
+            down_exps: held("ffn_down_exps.weight"),
+            gate_sh: held("ffn_gate_shexp.weight"),
+            up_sh: held("ffn_up_shexp.weight"),
+            down_sh: held("ffn_down_shexp.weight"),
         }
     }
 }
@@ -3636,6 +3652,70 @@ mod tests {
     use super::{DEFAULT_HIDDEN, TargetRows, call_rows};
     use crate::draft::{DraftFeed, Feed, Hidden, WalkMode};
     use crate::media::CallRows;
+
+    /// The walks read each tensor by the name the load holds it under: a tensor the load
+    /// decodes first by its derived name, one it uploads whole by its file name, and the
+    /// two halves a merged `[down | inject]` tensor splits into by the names the split
+    /// files them under. Mutant: `Names::of` naming every stem by its file name.
+    #[test]
+    fn names_follow_where_the_load_holds_each_tensor() {
+        use super::{MtpTensor, Names};
+        use model::arch::qwen35moe::place::MtpLoad;
+        use model::placement::Role;
+
+        let t = |stem, load| MtpTensor {
+            stem,
+            form: None,
+            load,
+        };
+        let tensors = [
+            t("attn_q.weight", MtpLoad::RequantQ8(Role::Attention)),
+            t("attn_k.weight", MtpLoad::Card(Role::Attention)),
+            t(
+                "ffn_up_exps.weight",
+                MtpLoad::RequantQ8(Role::RoutedExperts),
+            ),
+            t(
+                "nextn.eh_proj.weight",
+                MtpLoad::RequantQ8(Role::HyperConnection),
+            ),
+            t("nextn.hc_head_up.weight", MtpLoad::RequantQ8(Role::Head)),
+            t(
+                "hc_attn_up.weight",
+                MtpLoad::RequantQ8(Role::HyperConnection),
+            ),
+            // The attention site's tails are one merged tensor, decoded at load.
+            t(
+                "hc_attn_down_inject.weight",
+                MtpLoad::RequantQ8(Role::HyperConnection),
+            ),
+            // The feed-forward site's are two: the down one uploaded, the inject widened.
+            t("hc_ffn_down.weight", MtpLoad::Card(Role::HyperConnection)),
+            t(
+                "hc_ffn_inject.weight",
+                MtpLoad::Widened(Role::HyperConnection),
+            ),
+        ];
+        let n = Names::of(40, &tensors);
+        assert_eq!(n.q, "derived.blk.40.attn_q.weight");
+        assert_eq!(n.k, "blk.40.attn_k.weight");
+        assert_eq!(n.up_exps, "derived.blk.40.ffn_up_exps.weight");
+        assert_eq!(n.eh, "derived.blk.40.nextn.eh_proj.weight");
+        assert_eq!(n.head_site.up, "derived.blk.40.nextn.hc_head_up.weight");
+        assert_eq!(n.attn_site.up, "derived.blk.40.hc_attn_up.weight");
+        assert_eq!(n.attn_site.down, "blk.40.hc_attn_down.weight");
+        assert_eq!(
+            n.attn_site.inject.as_deref(),
+            Some("derived.blk.40.hc_attn_inject.weight")
+        );
+        assert_eq!(n.ffn_site.down, "blk.40.hc_ffn_down.weight");
+        assert_eq!(
+            n.ffn_site.inject.as_deref(),
+            Some("derived.blk.40.hc_ffn_inject.weight")
+        );
+        // A stem the list does not name is a file tensor under its file name.
+        assert_eq!(n.enorm, "blk.40.nextn.enorm.weight");
+    }
 
     /// A walk reads an arena's rows only where both its record and its final
     /// rows hold the positions before the walk's.
