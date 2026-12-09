@@ -1012,6 +1012,7 @@ mod attn_kernels {
     ) {
         let row = thread::blockIdx_x() as usize;
         let tid = thread::threadIdx_x() as usize;
+        let _ = tokens;
         if row >= q_rows as usize {
             return; // block-uniform: every lane of a live block runs the turn's shuffle
         }
@@ -1097,6 +1098,7 @@ mod attn_kernels {
     ) {
         static mut VROW: SharedArray<f32, LATENT> = SharedArray::UNINIT;
 
+        let _ = (tokens, m_cols);
         let row = thread::blockIdx_x() as usize;
         let tid = thread::threadIdx_x() as usize;
         if row >= q_rows as usize {

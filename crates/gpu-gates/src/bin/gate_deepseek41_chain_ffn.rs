@@ -1095,7 +1095,7 @@ mod gate {
             const FIRST: usize = 5;
             const LAMBDA: f32 = 2.0;
             let rows: [Vec<u32>; 3] = [
-                map_row.clone(),
+                map_row,
                 (0..N_EXPERT)
                     .map(|e| if e % 7 == 0 { (e / 7) as u32 } else { HOST })
                     .collect(),
