@@ -13,11 +13,9 @@
 //! A model folder ([`Folder`]) is `model.safetensors.index.json` and the shards it names, opened as
 //! one table of tensors, each read whole as stored.
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -47,292 +45,73 @@ fn bad(what: String) -> Error {
     Error::Format(what)
 }
 
-/// A JSON string borrowed from the input slice when unescaped, owned when escape decoding
-/// allocates.
-struct Key<'de>(Cow<'de, str>);
-
-impl<'de> serde::Deserialize<'de> for Key<'de> {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Key<'de>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON string")
-            }
-
-            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(Key(Cow::Borrowed(v)))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Key(Cow::Owned(v.to_owned())))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(Key(Cow::Owned(v)))
-            }
-        }
-        de.deserialize_str(Visitor)
-    }
-}
-
-/// Validates a skipped JSON subtree in one pass with zero DOM allocation, refusing a repeated
-/// object key at any level.
-struct NoRepeat;
-
-impl<'de> serde::Deserialize<'de> for NoRepeat {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = NoRepeat;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("JSON with unique object keys")
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<NoRepeat, E> {
-                Ok(NoRepeat)
-            }
-
-            fn visit_i64<E>(self, _: i64) -> Result<NoRepeat, E> {
-                Ok(NoRepeat)
-            }
-
-            fn visit_u64<E>(self, _: u64) -> Result<NoRepeat, E> {
-                Ok(NoRepeat)
-            }
-
-            fn visit_f64<E>(self, _: f64) -> Result<NoRepeat, E> {
-                Ok(NoRepeat)
-            }
-
-            fn visit_str<E>(self, _: &str) -> Result<NoRepeat, E> {
-                Ok(NoRepeat)
-            }
-
-            fn visit_unit<E>(self) -> Result<NoRepeat, E> {
-                Ok(NoRepeat)
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<NoRepeat, A::Error> {
-                while seq.next_element::<NoRepeat>()?.is_some() {}
-                Ok(NoRepeat)
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<NoRepeat, A::Error> {
-                let mut seen: HashSet<Cow<'de, str>> = HashSet::new();
-                while let Some(Key(key)) = map.next_key()? {
-                    if !seen.insert(key.clone()) {
-                        return Err(serde::de::Error::custom(format!(
-                            "duplicate key {:?}",
-                            &*key
-                        )));
-                    }
-                    map.next_value::<NoRepeat>()?;
-                }
-                Ok(NoRepeat)
-            }
-        }
-        de.deserialize_any(Visitor)
-    }
-}
-
-/// Deserializes a [`Value`] in one pass while refusing repeated object keys at any level.
-struct UniqueValue(Value);
-
-impl<'de> serde::Deserialize<'de> for UniqueValue {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = UniqueValue;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("JSON with unique object keys")
-            }
-
-            fn visit_bool<E>(self, v: bool) -> Result<UniqueValue, E> {
-                Ok(UniqueValue(Value::Bool(v)))
-            }
-
-            fn visit_i64<E>(self, v: i64) -> Result<UniqueValue, E> {
-                Ok(UniqueValue(Value::Number(v.into())))
-            }
-
-            fn visit_u64<E>(self, v: u64) -> Result<UniqueValue, E> {
-                Ok(UniqueValue(Value::Number(v.into())))
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<UniqueValue, E> {
-                serde_json::Number::from_f64(v)
-                    .map(|n| UniqueValue(Value::Number(n)))
-                    .ok_or_else(|| E::custom("not a finite JSON number"))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<UniqueValue, E> {
-                Ok(UniqueValue(Value::String(v.to_owned())))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<UniqueValue, E> {
-                Ok(UniqueValue(Value::String(v)))
-            }
-
-            fn visit_unit<E>(self) -> Result<UniqueValue, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<UniqueValue, A::Error> {
-                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(UniqueValue(item)) = seq.next_element()? {
-                    items.push(item);
-                }
-                Ok(UniqueValue(Value::Array(items)))
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<UniqueValue, A::Error> {
-                let mut object = serde_json::Map::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if object.contains_key(&key) {
-                        return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
-                    }
-                    let UniqueValue(value) = map.next_value()?;
-                    object.insert(key, value);
-                }
-                Ok(UniqueValue(Value::Object(object)))
-            }
-        }
-        de.deserialize_any(Visitor)
-    }
-}
-
 /// Parses `text`, the JSON `what` names, and refuses a repeated object key at any level.
 pub fn parse_unique(what: &str, text: &str) -> Result<Value, Error> {
-    serde_json::from_str::<UniqueValue>(text)
-        .map(|UniqueValue(v)| v)
-        .map_err(|e| bad(format!("{what} is not JSON: {e}")))
-}
+    struct NoRepeat;
 
-struct RawTensor<'de> {
-    dtype: Cow<'de, str>,
-    shape: Vec<usize>,
-    offsets: [usize; 2],
-}
+    impl<'de> serde::Deserialize<'de> for NoRepeat {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = NoRepeat;
 
-impl<'de> serde::Deserialize<'de> for RawTensor<'de> {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = RawTensor<'de>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a safetensors header entry")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut dtype: Option<Cow<'de, str>> = None;
-                let mut shape: Option<Vec<usize>> = None;
-                let mut offsets: Option<[usize; 2]> = None;
-                let mut extra: Option<HashSet<Cow<'de, str>>> = None;
-                while let Some(Key(key)) = map.next_key()? {
-                    match &*key {
-                        "dtype" => {
-                            if dtype.is_some() {
-                                return Err(serde::de::Error::custom("duplicate key \"dtype\""));
-                            }
-                            dtype = Some(map.next_value::<Key<'de>>()?.0);
-                        }
-                        "shape" => {
-                            if shape.is_some() {
-                                return Err(serde::de::Error::custom("duplicate key \"shape\""));
-                            }
-                            shape = Some(map.next_value()?);
-                        }
-                        "data_offsets" => {
-                            if offsets.is_some() {
-                                return Err(serde::de::Error::custom(
-                                    "duplicate key \"data_offsets\"",
-                                ));
-                            }
-                            offsets = Some(map.next_value()?);
-                        }
-                        _ => {
-                            if !extra.get_or_insert_with(HashSet::new).insert(key.clone()) {
-                                return Err(serde::de::Error::custom(format!(
-                                    "duplicate key {:?}",
-                                    &*key
-                                )));
-                            }
-                            map.next_value::<NoRepeat>()?;
-                        }
-                    }
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON with unique object keys")
                 }
-                let dtype = dtype.ok_or_else(|| serde::de::Error::missing_field("dtype"))?;
-                let shape = shape.ok_or_else(|| serde::de::Error::missing_field("shape"))?;
-                let offsets =
-                    offsets.ok_or_else(|| serde::de::Error::missing_field("data_offsets"))?;
-                Ok(RawTensor {
-                    dtype,
-                    shape,
-                    offsets,
-                })
-            }
-        }
-        de.deserialize_map(Visitor)
-    }
-}
 
-struct ParsedHeader<'de>(Vec<(Cow<'de, str>, RawTensor<'de>)>);
+                fn visit_bool<E>(self, _: bool) -> Result<NoRepeat, E> {
+                    Ok(NoRepeat)
+                }
 
-impl<'de> serde::Deserialize<'de> for ParsedHeader<'de> {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = ParsedHeader<'de>;
+                fn visit_i64<E>(self, _: i64) -> Result<NoRepeat, E> {
+                    Ok(NoRepeat)
+                }
 
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a safetensors header JSON object")
-            }
+                fn visit_u64<E>(self, _: u64) -> Result<NoRepeat, E> {
+                    Ok(NoRepeat)
+                }
 
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let cap = map.size_hint().unwrap_or(0);
-                let mut seen: HashSet<Cow<'de, str>> = HashSet::with_capacity(cap);
-                let mut entries = Vec::with_capacity(cap);
-                while let Some(Key(key)) = map.next_key()? {
-                    if !seen.insert(key.clone()) {
-                        return Err(serde::de::Error::custom(format!(
-                            "duplicate key {:?}",
-                            &*key
-                        )));
-                    }
-                    if &*key == "__metadata__" {
+                fn visit_f64<E>(self, _: f64) -> Result<NoRepeat, E> {
+                    Ok(NoRepeat)
+                }
+
+                fn visit_str<E>(self, _: &str) -> Result<NoRepeat, E> {
+                    Ok(NoRepeat)
+                }
+
+                fn visit_unit<E>(self) -> Result<NoRepeat, E> {
+                    Ok(NoRepeat)
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<NoRepeat, A::Error> {
+                    while seq.next_element::<NoRepeat>()?.is_some() {}
+                    Ok(NoRepeat)
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<NoRepeat, A::Error> {
+                    let mut seen = std::collections::HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
+                        }
                         map.next_value::<NoRepeat>()?;
-                    } else {
-                        entries.push((key, map.next_value::<RawTensor<'de>>()?));
                     }
+                    Ok(NoRepeat)
                 }
-                Ok(ParsedHeader(entries))
             }
+            de.deserialize_any(Visitor)
         }
-        de.deserialize_map(Visitor)
     }
+
+    let not_json = |e: serde_json::Error| bad(format!("{what} is not JSON: {e}"));
+    serde_json::from_str::<NoRepeat>(text).map_err(not_json)?;
+    serde_json::from_str(text).map_err(not_json)
 }
 
 /// A stored element type this reader holds.
@@ -454,8 +233,7 @@ impl Deref for Backing {
 pub struct Safetensors {
     bytes: Backing,
     data: usize,
-    names: Vec<Arc<str>>,
-    entries: HashMap<Arc<str>, Entry>,
+    entries: BTreeMap<String, Entry>,
 }
 
 impl Safetensors {
@@ -494,22 +272,24 @@ impl Safetensors {
                     bytes.len()
                 ))
             })?;
-        std::str::from_utf8(&bytes[8..data]).map_err(|_| bad("the header is not UTF-8".into()))?;
-        let ParsedHeader(mut raw_entries) = serde_json::from_slice(&bytes[8..data])
-            .map_err(|e| bad(format!("the header is not JSON: {e}")))?;
-        raw_entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        let data_len = bytes.len() - data;
-        let mut names = Vec::with_capacity(raw_entries.len());
-        let mut entries = HashMap::with_capacity(raw_entries.len());
-        let mut ranges: Vec<(usize, usize, Arc<str>)> = Vec::with_capacity(raw_entries.len());
-        for (name, raw) in raw_entries {
-            let e = entry(&name, raw, data_len)?;
-            let shared: Arc<str> = Arc::from(&*name);
-            ranges.push((e.start, e.end, Arc::clone(&shared)));
-            names.push(Arc::clone(&shared));
-            entries.insert(shared, e);
+        let text = std::str::from_utf8(&bytes[8..data])
+            .map_err(|_| bad("the header is not UTF-8".into()))?;
+        let Value::Object(pairs) = parse_unique("the header", text)? else {
+            return Err(bad("the header is not a JSON object".into()));
+        };
+        let mut entries = BTreeMap::new();
+        for (name, v) in pairs {
+            if name == "__metadata__" {
+                continue;
+            }
+            let e = entry(&name, &v, bytes.len() - data)?;
+            entries.insert(name, e);
         }
-        ranges.sort_unstable_by(|a, b| (a.0, a.1, &*a.2).cmp(&(b.0, b.1, &*b.2)));
+        let mut ranges: Vec<(usize, usize, &str)> = entries
+            .iter()
+            .map(|(k, e)| (e.start, e.end, k.as_str()))
+            .collect();
+        ranges.sort_unstable();
         for w in ranges.windows(2) {
             if w[1].0 < w[0].1 {
                 return Err(bad(format!("{} and {} share bytes", w[0].2, w[1].2)));
@@ -518,14 +298,13 @@ impl Safetensors {
         Ok(Safetensors {
             bytes,
             data,
-            names,
             entries,
         })
     }
 
     /// Every tensor name, sorted.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.names.iter().map(Arc::as_ref)
+        self.entries.keys().map(String::as_str)
     }
 
     /// The header entry of `name`.
@@ -683,10 +462,8 @@ pub struct Folder {
     dir: std::path::PathBuf,
     /// Each shard's file name and file, in the order the index first names them.
     shards: Vec<(String, Safetensors)>,
-    /// Every tensor name, sorted.
-    names: Vec<Arc<str>>,
     /// A tensor's name to its shard.
-    by_name: HashMap<Arc<str>, usize>,
+    by_name: BTreeMap<String, usize>,
 }
 
 impl Folder {
@@ -759,23 +536,21 @@ impl Folder {
                 )));
             }
             let mut shards: Vec<(String, Safetensors)> = Vec::with_capacity(st_names.len());
-            let mut names: Vec<Arc<str>> = Vec::new();
-            let mut by_name: HashMap<Arc<str>, usize> = HashMap::new();
+            let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
             for (at, file) in st_names.into_iter().enumerate() {
                 let st = match Safetensors::open(&dir.join(&file)) {
                     Ok(st) => st,
                     Err(Error::Format(what)) => return Err(bad(format!("{file}: {what}"))),
                     Err(e) => return Err(e),
                 };
-                for shared in &st.names {
-                    if let Some(&prev) = by_name.get(shared.as_ref()) {
+                for name in st.names() {
+                    if let Some(&prev) = by_name.get(name) {
                         return Err(bad(format!(
-                            "{shared}: present in both {} and {file}",
+                            "{name}: present in both {} and {file}",
                             shards[prev].0
                         )));
                     }
-                    names.push(Arc::clone(shared));
-                    by_name.insert(Arc::clone(shared), at);
+                    by_name.insert(name.to_owned(), at);
                 }
                 shards.push((file, st));
             }
@@ -785,32 +560,20 @@ impl Folder {
                     dir.display()
                 )));
             }
-            names.sort_unstable();
             return Ok(Folder {
                 dir: dir.to_path_buf(),
                 shards,
-                names,
                 by_name,
             });
         }
-        let weight_map = Folder::weight_map(&index_path)?;
         let mut files: Vec<String> = Vec::new();
-        let mut shard_at: HashMap<String, usize> = HashMap::new();
-        let mut names: Vec<Arc<str>> = Vec::with_capacity(weight_map.len());
-        let mut by_name: HashMap<Arc<str>, usize> = HashMap::with_capacity(weight_map.len());
-        for (name, file) in weight_map {
-            let at = match shard_at.get(&file) {
-                Some(&at) => at,
-                None => {
-                    let at = files.len();
-                    shard_at.insert(file.clone(), at);
-                    files.push(file);
-                    at
-                }
-            };
-            let shared: Arc<str> = Arc::from(name);
-            names.push(Arc::clone(&shared));
-            by_name.insert(shared, at);
+        let mut by_name = BTreeMap::new();
+        for (name, file) in Folder::weight_map(&index_path)? {
+            let at = files.iter().position(|f| *f == file).unwrap_or_else(|| {
+                files.push(file);
+                files.len() - 1
+            });
+            by_name.insert(name, at);
         }
         let shards = files
             .into_iter()
@@ -820,8 +583,7 @@ impl Folder {
                 Err(e) => Err(e),
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        for name in &names {
-            let at = by_name[name.as_ref()];
+        for (name, &at) in &by_name {
             if shards[at].1.entry(name).is_none() {
                 return Err(bad(format!(
                     "{name}: the index puts it in {}, which does not hold it",
@@ -839,7 +601,6 @@ impl Folder {
         Ok(Folder {
             dir: dir.to_path_buf(),
             shards,
-            names,
             by_name,
         })
     }
@@ -883,7 +644,7 @@ impl Folder {
 
     /// Every tensor name, sorted.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.names.iter().map(Arc::as_ref)
+        self.by_name.keys().map(String::as_str)
     }
 
     /// `name` as stored, from its shard.
@@ -932,21 +693,43 @@ pub fn expert_stack(
     Ok((sources, vec![cols, rows, count]))
 }
 
-fn entry(name: &str, raw: RawTensor<'_>, data_len: usize) -> Result<Entry, Error> {
-    let dtype = Dtype::of(&raw.dtype).ok_or_else(|| Error::Dtype {
+fn entry(name: &str, v: &Value, data_len: usize) -> Result<Entry, Error> {
+    let field = |key: &str| v.get(key).ok_or_else(|| bad(format!("{name}: no {key}")));
+    let dtype_name = field("dtype")?
+        .as_str()
+        .ok_or_else(|| bad(format!("{name}: dtype is not a string")))?;
+    let dtype = Dtype::of(dtype_name).ok_or_else(|| Error::Dtype {
         name: name.to_string(),
-        dtype: raw.dtype.into_owned(),
+        dtype: dtype_name.to_string(),
     })?;
-    let [start, end] = raw.offsets;
-    let shape = raw.shape;
+    let usizes = |key: &str| -> Result<Vec<usize>, Error> {
+        let Value::Array(items) = field(key)? else {
+            return Err(bad(format!("{name}: {key} is not an array")));
+        };
+        items
+            .iter()
+            .map(|d| {
+                d.as_u64()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .ok_or_else(|| bad(format!("{name}: {key} holds {d}")))
+            })
+            .collect()
+    };
+    let shape = usizes("shape")?;
+    let offsets = usizes("data_offsets")?;
+    let [start, end] = offsets[..] else {
+        return Err(bad(format!(
+            "{name}: data_offsets holds {} values, not 2",
+            offsets.len()
+        )));
+    };
     let want = shape
         .iter()
         .try_fold(dtype.size(), |acc, &d| acc.checked_mul(d))
         .ok_or_else(|| bad(format!("{name}: shape {shape:?} overflows")))?;
     if start > end || end > data_len || end - start != want {
         return Err(bad(format!(
-            "{name}: bytes {start}..{end} for shape {shape:?} {} ({want} bytes) in a data section of {data_len}",
-            dtype.name()
+            "{name}: bytes {start}..{end} for shape {shape:?} {dtype_name} ({want} bytes) in a data section of {data_len}"
         )));
     }
     Ok(Entry {

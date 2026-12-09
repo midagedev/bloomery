@@ -694,9 +694,12 @@ impl<'n> Wholes<'n> {
     /// extents apart in their shards, and one synchronous read of each in turn keeps too little
     /// of the drive busy, so a shard's extents are read over [`READ_LANES`] threads at once
     /// ([`read_extents`]). The extents run shard by shard, so a read holds one shard open at a
-    /// time, however many shards the part spans. `None` only when a shard's filesystem refuses
-    /// direct reads as invalid or unsupported ([`DirectFile::open`]); other I/O errors propagate,
-    /// the first extent's first.
+    /// time, however many shards the part spans. The buffer is not zeroed first: the reads write
+    /// it (a window the file ends inside has the rest zeroed, and a tensor whose bytes the file
+    /// does not hold is refused by name), and it takes its length only once every window is
+    /// written, so no failed or abandoned read leaves bytes nothing wrote. `None` only when a
+    /// shard's filesystem refuses direct reads as invalid or unsupported ([`DirectFile::open`]);
+    /// other I/O errors propagate, the first extent's first.
     fn read(folder: &Folder, names: impl Iterator<Item = &'n str>) -> Result<Option<Self>, Error> {
         let mut spans = names
             .map(|name| Ok((folder.file_range(name)?, name)))
@@ -826,9 +829,10 @@ impl<'n> Wholes<'n> {
 /// them.
 const READ_LANES: usize = 8;
 
-/// Each window filled from `file` at its offset into unwritten capacity, the bytes placed per
-/// window in order and any short EOF tail zeroed; the windows are dealt over up to [`READ_LANES`]
-/// threads, each reading its own in turn. The first window's error in order is returned.
+/// Each window, memory not yet written, filled from `file` at its offset, the bytes placed per
+/// window in order; a window the file ends inside has the rest zeroed, so on `Ok` every byte of
+/// every window is written. The windows are dealt over up to [`READ_LANES`] threads, each reading
+/// its own in turn. The first window's error in order is returned.
 fn read_extents(
     file: &DirectFile,
     windows: Vec<(u64, &mut [MaybeUninit<u8>])>,
@@ -2029,8 +2033,11 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// `Wholes::read` fills unwritten heap capacity directly through `read_span_uninit` without
-    /// zero-allocating the multi-extent backing buffer, while matching every tensor's stored bytes.
+    /// A part's whole tensors are read into memory the reads write, not memory zeroed first, and
+    /// hold their stored bytes; a read of no tensor holds none. The bound is the tensors' bytes,
+    /// which the arena's are at least: a shard's direct-read probe may be allocated zeroed.
+    /// Mutant: the arena allocated zeroed (`vec![0u8; size + DIRECT_ALIGN]`): the zeroed bytes
+    /// pass the bound.
     #[test]
     fn wholes_read_fills_uninitialized_capacity_without_zeroing_the_arena() {
         let dir = temp_dir("wholes-uninit");
@@ -2048,8 +2055,8 @@ pub(crate) mod tests {
         let wholes = Wholes::read(&c.folder, names.iter().copied()).unwrap();
         let zeroed_bytes = ZEROED.get() - zeroed_before;
         assert!(
-            zeroed_bytes < DIRECT_ALIGN as u64,
-            "Wholes::read zero-allocated {zeroed_bytes} B for a {total_stored} B arena"
+            zeroed_bytes < total_stored as u64,
+            "Wholes::read zero-allocated {zeroed_bytes} B for {total_stored} B of tensors"
         );
         if let Some(wholes) = wholes {
             for &name in &names {
@@ -2065,7 +2072,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(
             empty.buf.is_empty() && empty.at.is_empty(),
-            "empty read allocates nothing"
+            "a read of no tensor holds no bytes"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

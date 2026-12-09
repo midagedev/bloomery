@@ -588,12 +588,15 @@ impl DraftTimes {
     }
 }
 
-/// Whether a submitted draft buffer reads its GPU command-buffer timestamps.
+/// Whether a draft buffer's GPU stamps are read once it settles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StampMode {
-    /// Skip `MTLCommandBuffer` timestamp polling after the stream settles.
+    /// Not read: the draft returns at its settle, as a step does, without
+    /// polling (in sleeps) for the driver to report the buffer complete. A
+    /// buffer that failed is named by that settle or the next one's.
     Untimed,
-    /// Poll and return the command buffer's GPU seconds (`draft_step_times`).
+    /// Read once the driver reports the buffer complete, its GPU seconds
+    /// returned (`draft_step_times`).
     Stamped,
 }
 
