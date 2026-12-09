@@ -48,13 +48,13 @@ use std::sync::{Condvar, Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
 thread_local! {
-    /// Set on any thread that is inside `for_each_chunk` — the dispatching
-    /// caller for the whole call, and each resident worker while it runs its
-    /// chunk. `for_each_chunk` serializes on one mutex and does not return
-    /// until every chunk is done, so a nested call deadlocks: from the caller
-    /// on the mutex it already holds, from a worker on the mutex the caller
-    /// holds. Either way it is a hang with no message and no stack naming the
-    /// cause. This flag makes it an assertion instead.
+    /// Set on any thread that may not enter `for_each_chunk` — the dispatching
+    /// caller for the duration of the call, and each resident worker for its
+    /// lifetime in `worker_main`. `for_each_chunk` serializes on one mutex and
+    /// does not return until every chunk is done, so a nested call deadlocks:
+    /// from the caller on the mutex it already holds, from a worker on the
+    /// mutex the caller holds. Either way it is a hang with no message and no
+    /// stack naming the cause. This flag makes it an assertion instead.
     ///
     /// Nested parallelism is a reasonable thing to want (a parallel expert loop
     /// over parallel rows); it needs a second pool or work stealing, and this
@@ -65,8 +65,10 @@ thread_local! {
     static IN_PARALLEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Sets [`IN_PARALLEL`] and clears it on drop, so an unwinding chunk closure
-/// does not leave the thread permanently marked.
+/// Sets [`IN_PARALLEL`] and clears it on drop, so an unwinding caller chunk
+/// closure does not leave the calling thread permanently marked. Resident
+/// workers hold one guard for their whole lifetime in `worker_main`; a nested
+/// `enter` panics before constructing a second guard, leaving the worker marked.
 struct ParallelGuard;
 
 impl ParallelGuard {
@@ -104,77 +106,35 @@ pub fn pool() -> &'static Pool {
     })
 }
 
-/// The fixed pool of resident workers.
-pub struct Pool {
-    nthreads: usize,
-    spin: u64,
-    /// Where the threads can sit: the topology as detected, cut to the
-    /// process's cpu mask — see [`Shape::for_link`].
-    shape: Shape,
-    pin_failed: AtomicBool,
-    /// Whether [`Pool::pin_caller`] pinned its thread.
-    caller_pinned: AtomicBool,
-
-    // --- dispatch state -------------------------------------------------
-    // `dispatch` serializes `for_each_chunk` calls; the job slot is handed to
-    // the workers through the seq/remaining protocol described on `job`.
-    dispatch: Mutex<()>,
+/// Job generation and slot published together on one cache line: the
+/// dispatcher writes both once per call, and spinning workers read `seq`
+/// then `job` from the same line without any completion mark or caller-only
+/// counter dirtying it.
+#[repr(C, align(64))]
+struct DispatchLine {
     job: UnsafeCell<JobSlot>,
     /// Job generation counter. A worker runs job k when it observes `seq`
-    /// move; the dispatcher bumps `seq` (release) only after the job slot and
-    /// `remaining` are in place, so the bump publishes them.
+    /// move; the dispatcher bumps `seq` (release) only after `job` is in
+    /// place, so the bump publishes it.
     seq: AtomicUsize,
-    /// Per-worker completion marks: worker `t` stores the `seq` of the job it
-    /// just finished. `remaining` in this file's comments is the number of
-    /// marks that differ from the current `seq`; the job is over when it is
-    /// zero. One padded line per worker, not one shared counter: thirty-one
-    /// decrements of a single line serialize through its ownership transfers,
-    /// and that chain was most of an empty dispatch.
-    done: Box<[DoneMark]>,
-    lock: Mutex<()>,
-    /// Workers currently inside the park path (from before their final `seq`
-    /// recheck until they wake). The dispatcher notifies only when this is
-    /// nonzero: a `notify_all` is a futex syscall even with nobody waiting, and
-    /// at hundreds of dispatches per step that is the dispatch path's one
-    /// syscall. Correctness is the store-load handshake — the worker raises
-    /// `parked` THEN rechecks `seq`, the dispatcher bumps `seq` THEN reads
-    /// `parked`, all SeqCst, so at least one side sees the other.
-    parked: AtomicUsize,
-    /// The dispatcher's twin of `parked`, for the last worker's `cv_done` wake.
-    dispatcher_parked: AtomicBool,
-    /// Workers park here waiting for `seq` to move.
-    cv_work: Condvar,
-    /// The dispatcher parks here waiting for `remaining` to hit zero.
-    cv_done: Condvar,
-    /// First panic caught in the current job, replayed to the caller once
-    /// every participant has arrived.
-    panic: Mutex<Option<Box<dyn Any + Send>>>,
-    /// Set by any participant that catches a panic so the common panic-free
-    /// dispatch skips locking `panic`.
-    has_panic: AtomicBool,
-    /// Workers that have taken their starting `seen` snapshot. `pool()` does
-    /// not return until this reaches the worker count, so no dispatch can
-    /// race a starting worker: a worker whose first `seq` load happens after
-    /// job 1 is published would initialize `seen` past it, skip the job
-    /// entirely and strand the dispatcher at `remaining > 0` forever.
-    ready: AtomicUsize,
+}
 
-    // --- observability ----------------------------------------------------
-    // Relaxed counting of the protocol itself, so a round that attacks
-    // dispatch overhead can tell "workers park between matmul_q calls" from
-    // "workers stay hot and the time goes elsewhere". One fetch_add per
-    // dispatch and one per actual condvar wait — never inside a row loop —
-    // so the counters cannot reorder or delay anything the seq/remaining
-    // protocol publishes.
+/// Dispatch serialization and caller-only protocol counters: touched only by
+/// calling threads, never by resident workers.
+///
+/// The counters here and on the two park lines are relaxed counting of the
+/// protocol itself, so a round that attacks dispatch overhead can tell
+/// "workers park between matmul_q calls" from "workers stay hot and the time
+/// goes elsewhere". One fetch_add per dispatch and one per actual condvar
+/// wait — never inside a row loop — so the counters cannot reorder or delay
+/// anything the seq/remaining protocol publishes.
+#[repr(C, align(64))]
+struct CallerLine {
+    /// Serializes `for_each_chunk` calls; the job slot is handed to the
+    /// workers through the seq/remaining protocol on [`DispatchLine`].
+    dispatch: Mutex<()>,
+    /// Dispatches made, one per `for_each_chunk` call with workers.
     dispatches: AtomicUsize,
-    /// Times the dispatcher actually parked on `cv_done` (spin exhausted
-    /// first). Zero on every call means the workers finish within the spin
-    /// budget.
-    dispatcher_parks: AtomicUsize,
-    /// Times any worker actually parked on `cv_work`. At ~850 pool calls per
-    /// decode step this is the number that separates a futex-wake dispatch
-    /// from a spin-only one.
-    worker_parks: AtomicUsize,
     /// Dispatches that found the `dispatch` mutex held by another caller,
     /// and the nanoseconds they waited for it, summed: the time callers on
     /// two threads (a decode chain and a fill or a lane on another) spend
@@ -184,9 +144,123 @@ pub struct Pool {
     dispatch_wait_ns: AtomicU64,
 }
 
+/// The workers' park state, read by the dispatcher on every dispatch and
+/// written by a worker only when its spin budget runs out.
+#[repr(C, align(64))]
+struct WorkerParkLine {
+    /// Workers currently inside the park path (from before their final `seq`
+    /// recheck until they wake). The dispatcher notifies only when this is
+    /// nonzero: a `notify_all` is a futex syscall even with nobody waiting, and
+    /// at hundreds of dispatches per step that is the dispatch path's one
+    /// syscall. Correctness is the store-load handshake — the worker raises
+    /// `parked` THEN rechecks `seq`, the dispatcher bumps `seq` THEN reads
+    /// `parked`, all SeqCst, so at least one side sees the other.
+    parked: AtomicUsize,
+    /// Times any worker actually parked on `cv_work`. At ~850 pool calls per
+    /// decode step this is the number that separates a futex-wake dispatch
+    /// from a spin-only one.
+    worker_parks: AtomicUsize,
+}
+
+/// The dispatcher's park state, read by every worker when it completes a job
+/// and written by the dispatcher only when its spin budget runs out.
+#[repr(C, align(64))]
+struct DispatcherParkLine {
+    /// The dispatcher's twin of `parked`, for the last worker's `cv_done` wake.
+    dispatcher_parked: AtomicBool,
+    /// Times the dispatcher actually parked on `cv_done` (spin exhausted
+    /// first). Zero on every call means the workers finish within the spin
+    /// budget.
+    dispatcher_parks: AtomicUsize,
+}
+
+/// Cold park lock/condvars, panic replay, startup barrier, and topology
+/// metadata: untouched on spin-hot, panic-free dispatches except for a single
+/// relaxed `has_panic` load on the caller.
+#[repr(C, align(64))]
+struct ColdLine {
+    /// Set by any participant that catches a panic so the common panic-free
+    /// dispatch skips locking `panic` and avoids a read-modify-write atomic.
+    has_panic: AtomicBool,
+    pin_failed: AtomicBool,
+    /// Whether [`Pool::pin_caller`] pinned its thread.
+    caller_pinned: AtomicBool,
+    /// Workers that have taken their starting `seen` snapshot. `pool()` does
+    /// not return until this reaches the worker count, so no dispatch can
+    /// race a starting worker: a worker whose first `seq` load happens after
+    /// job 1 is published would initialize `seen` past it, skip the job
+    /// entirely and strand the dispatcher at `remaining > 0` forever.
+    ready: AtomicUsize,
+    lock: Mutex<()>,
+    /// Workers park here waiting for `seq` to move.
+    cv_work: Condvar,
+    /// The dispatcher parks here waiting for `remaining` to hit zero.
+    cv_done: Condvar,
+    /// First panic caught in the current job, replayed to the caller once
+    /// every participant has arrived.
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+    /// Where the threads can sit: the topology as detected, cut to the
+    /// process's cpu mask — see [`Shape::for_link`].
+    shape: Shape,
+}
+
+/// The fixed pool of resident workers.
+#[repr(C)]
+pub struct Pool {
+    nthreads: usize,
+    spin: u64,
+    /// Per-worker completion marks: worker `t` stores the `seq` of the job it
+    /// just finished. `remaining` in this file's comments is the number of
+    /// marks that differ from the current `seq`; the job is over when it is
+    /// zero. One padded line per worker, not one shared counter: thirty-one
+    /// decrements of a single line serialize through its ownership transfers,
+    /// and that chain was most of an empty dispatch.
+    done: Box<[DoneMark]>,
+    work: DispatchLine,
+    caller: CallerLine,
+    worker_park: WorkerParkLine,
+    dispatcher_park: DispatcherParkLine,
+    cold: ColdLine,
+}
+
+// The line split above, fixed at compile time: the job and its generation
+// share one line, every group sits on lines of its own, and each worker's
+// completion mark fills exactly one line.
+const _: () = {
+    assert!(
+        std::mem::size_of::<DispatchLine>() == 64,
+        "Pool::work holds the job slot and `seq` on one 64-byte line"
+    );
+    assert!(
+        std::mem::align_of::<DoneMark>() == 64 && std::mem::size_of::<DoneMark>() == 64,
+        "a DoneMark is one worker's completion mark alone on one 64-byte line"
+    );
+    assert!(
+        std::mem::offset_of!(Pool, work) >= 64,
+        "Pool::work must sit on a cache line disjoint from the pool header"
+    );
+    assert!(
+        std::mem::offset_of!(Pool, caller) >= std::mem::offset_of!(Pool, work) + 64,
+        "Pool::caller must sit on a cache line disjoint from Pool::work"
+    );
+    assert!(
+        std::mem::offset_of!(Pool, worker_park) >= std::mem::offset_of!(Pool, caller) + 64,
+        "Pool::worker_park must sit on a cache line disjoint from Pool::caller"
+    );
+    assert!(
+        std::mem::offset_of!(Pool, dispatcher_park) >= std::mem::offset_of!(Pool, worker_park) + 64,
+        "Pool::dispatcher_park must sit on a cache line disjoint from Pool::worker_park"
+    );
+    assert!(
+        std::mem::offset_of!(Pool, cold) >= std::mem::offset_of!(Pool, dispatcher_park) + 64,
+        "Pool::cold must sit on a cache line disjoint from Pool::dispatcher_park"
+    );
+};
+
 /// Snapshot of the pool's protocol counters, cumulative since process start.
-/// See the `dispatches` field group on [`Pool`] for what each one rules in
-/// or out.
+/// See the counter fields of `CallerLine`, `WorkerParkLine` and
+/// `DispatcherParkLine` for what each one rules in or out. Relaxed
+/// diagnostics only — nothing in the dispatch path branches on them.
 #[derive(Clone, Copy, Debug)]
 pub struct PoolStats {
     pub dispatches: u64,
@@ -225,7 +299,7 @@ impl Copy for JobSlot {}
 // not write it again until the previous job's `remaining` reached zero —
 // which requires every worker to have finished calling the closure. A worker
 // reads the slot only between its acquire-observation of a new `seq` and its
-// `remaining` decrement. `dispatch` serializes dispatchers, `panic` is
+// completion mark store. `dispatch` serializes dispatchers, `panic` is
 // behind a mutex, `pin_failed` and `caller_pinned` are atomic, and everything
 // else is immutable after construction.
 unsafe impl Sync for Pool {}
@@ -239,7 +313,7 @@ impl Pool {
     /// Topology as detected: one Vec per CCD, logical cpu ids, primaries
     /// before siblings.
     pub fn topology(&self) -> &[Vec<u32>] {
-        &self.shape.topo
+        &self.cold.shape.topo
     }
 
     /// Where the pool's threads sit ([`PoolPlan`]): what a plan prints
@@ -248,7 +322,7 @@ impl Pool {
     /// cpus.
     #[must_use]
     pub fn plan(&self) -> PoolPlan {
-        let mut plan = self.shape.plan();
+        let mut plan = self.cold.shape.plan();
         if self.pin_failed() {
             plan.workers.clear();
         }
@@ -259,7 +333,7 @@ impl Pool {
     /// and cgroup-restricted processes legitimately cannot pin). The pool
     /// keeps running unpinned in that case.
     pub fn pin_failed(&self) -> bool {
-        self.pin_failed.load(Ordering::Relaxed)
+        self.cold.pin_failed.load(Ordering::Relaxed)
     }
 
     /// The cpu worker `t` is pinned to; `None` for no such worker or a pool
@@ -282,7 +356,7 @@ impl Pool {
     pub fn pin_caller(&self) -> bool {
         let pinned = pin(self.cpu_for(self.nthreads - 1)).is_ok();
         if pinned {
-            self.caller_pinned.store(true, Ordering::Relaxed);
+            self.cold.caller_pinned.store(true, Ordering::Relaxed);
         }
         pinned
     }
@@ -291,7 +365,7 @@ impl Pool {
     /// which thread it was, only that the dispatcher's slot is taken.
     #[must_use]
     pub fn caller_pinned(&self) -> bool {
-        self.caller_pinned.load(Ordering::Relaxed)
+        self.cold.caller_pinned.load(Ordering::Relaxed)
     }
 
     /// Where each participant sits, for the dispatches and warms that place
@@ -304,18 +378,21 @@ impl Pool {
         if self.pin_failed() || !self.caller_pinned() {
             return None;
         }
-        Some(self.shape.ccd_map())
+        Some(self.cold.shape.ccd_map())
     }
 
     /// Protocol counters since process start. Diagnostic only — nothing in
     /// the dispatch path branches on them.
     pub fn stats(&self) -> PoolStats {
         PoolStats {
-            dispatches: self.dispatches.load(Ordering::Relaxed) as u64,
-            dispatcher_parks: self.dispatcher_parks.load(Ordering::Relaxed) as u64,
-            worker_parks: self.worker_parks.load(Ordering::Relaxed) as u64,
-            dispatch_waits: self.dispatch_waits.load(Ordering::Relaxed) as u64,
-            dispatch_wait_ns: self.dispatch_wait_ns.load(Ordering::Relaxed),
+            dispatches: self.caller.dispatches.load(Ordering::Relaxed) as u64,
+            dispatcher_parks: self
+                .dispatcher_park
+                .dispatcher_parks
+                .load(Ordering::Relaxed) as u64,
+            worker_parks: self.worker_park.worker_parks.load(Ordering::Relaxed) as u64,
+            dispatch_waits: self.caller.dispatch_waits.load(Ordering::Relaxed) as u64,
+            dispatch_wait_ns: self.caller.dispatch_wait_ns.load(Ordering::Relaxed),
         }
     }
 
@@ -338,14 +415,18 @@ impl Pool {
         }
         // The first try is the uncontended path's one CAS; a dispatch that
         // finds the lock held times its wait.
-        let _dispatch = match self.dispatch.try_lock() {
+        let _dispatch = match self.caller.dispatch.try_lock() {
             Ok(g) => g,
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 let t0 = Instant::now();
-                let g = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
-                self.dispatch_waits.fetch_add(1, Ordering::Relaxed);
-                self.dispatch_wait_ns.fetch_add(
+                let g = self
+                    .caller
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.caller.dispatch_waits.fetch_add(1, Ordering::Relaxed);
+                self.caller.dispatch_wait_ns.fetch_add(
                     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     Ordering::Relaxed,
                 );
@@ -353,33 +434,32 @@ impl Pool {
             }
         };
 
+        let call: fn(*const (), Range<usize>) = |p, r| {
+            // SAFETY: `p` is `&f` of the current call, alive until `remaining`
+            // reaches zero (the dispatcher does not return before that, so no
+            // worker can call past the borrow).
+            unsafe { (*p.cast::<F>())(r) }
+        };
         // SAFETY: we hold the dispatch lock and the previous job (if any)
         // completed — its `remaining` reached zero before that call returned,
         // so no worker touches the slot until `seq` moves below. The closure
         // stays alive for the whole call: we do not return until `remaining`
         // is zero, i.e. every worker is done calling it.
-        // SAFETY inside the shim: `p` is `&f` of the current call, alive
-        // until `remaining` reaches zero (the dispatcher does not return
-        // before that, so no worker can call past the borrow).
-        let call: fn(*const (), Range<usize>) = |p, r| unsafe { (*p.cast::<F>())(r) };
-        // SAFETY: we hold the dispatch lock and the previous job (if any)
-        // completed — its `remaining` reached zero before that call returned,
-        // so no worker touches the slot until `seq` moves below.
         unsafe {
-            *self.job.get() = JobSlot {
+            *self.work.job.get() = JobSlot {
                 data: std::ptr::from_ref(&f).cast::<()>(),
                 call,
                 n,
             };
         }
-        self.dispatches.fetch_add(1, Ordering::Relaxed);
-        let cur = self.seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-        if self.parked.load(Ordering::SeqCst) != 0 {
+        self.caller.dispatches.fetch_add(1, Ordering::Relaxed);
+        let cur = self.work.seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        if self.worker_park.parked.load(Ordering::SeqCst) != 0 {
             // A worker that raised `parked` holds `lock` until it is inside
             // `wait`, so taking the lock here means the notify cannot land
             // between its recheck and its wait.
-            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.cv_work.notify_all();
+            let _g = self.cold.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.cold.cv_work.notify_all();
         }
 
         // The calling thread runs the last chunk itself, in parallel with the
@@ -406,28 +486,52 @@ impl Pool {
                 std::hint::spin_loop();
                 continue;
             }
-            let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.dispatcher_parked.store(true, Ordering::SeqCst);
+            let guard = self.cold.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.dispatcher_park
+                .dispatcher_parked
+                .store(true, Ordering::SeqCst);
             if !self.all_done(cur) {
-                self.dispatcher_parks.fetch_add(1, Ordering::Relaxed);
-                drop(self.cv_done.wait(guard).unwrap_or_else(|e| e.into_inner()));
+                self.dispatcher_park
+                    .dispatcher_parks
+                    .fetch_add(1, Ordering::Relaxed);
+                drop(
+                    self.cold
+                        .cv_done
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
             }
-            self.dispatcher_parked.store(false, Ordering::SeqCst);
+            self.dispatcher_park
+                .dispatcher_parked
+                .store(false, Ordering::SeqCst);
         }
 
         if let Err(p) = own {
-            let mut cell = self.panic.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cell = self.cold.panic.lock().unwrap_or_else(|e| e.into_inner());
             if cell.is_none() {
                 *cell = Some(p);
             }
-            self.has_panic.store(true, Ordering::Relaxed);
+            self.cold.has_panic.store(true, Ordering::Relaxed);
         }
+        // A relaxed load, then a store only when it is set, rather than a swap:
+        // a panic-free dispatch touches no read-modify-write atomic and no
+        // mutex. The load cannot miss a worker's flag: each worker's
+        // `has_panic` store is sequenced before its completion mark, which the
+        // wait above observed with Acquire (or SeqCst), so the store happens
+        // before this load. Nothing else writes the flag until the next
+        // dispatch, which `_dispatch` holds off until `first` is taken.
+        //
         // SAFETY of the resume: every worker has arrived (remaining == 0), so
         // none is still inside `f`; replaying the panic with the dispatch
         // lock released (a poisoned `dispatch` is recovered via into_inner)
         // leaves the pool in a consistent, reusable state.
-        let first = if self.has_panic.swap(false, Ordering::Relaxed) {
-            self.panic.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let first = if self.cold.has_panic.load(Ordering::Relaxed) {
+            self.cold.has_panic.store(false, Ordering::Relaxed);
+            self.cold
+                .panic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
         } else {
             None
         };
@@ -462,32 +566,42 @@ impl Pool {
         Pool {
             nthreads,
             spin: levers.spin,
-            shape,
-            pin_failed: AtomicBool::new(false),
-            caller_pinned: AtomicBool::new(false),
-            dispatch: Mutex::new(()),
-            job: UnsafeCell::new(JobSlot {
-                data: std::ptr::null(),
-                call: noop_call,
-                n: 0,
-            }),
-            seq: AtomicUsize::new(0),
             done: (0..nthreads.saturating_sub(1))
                 .map(|_| DoneMark(AtomicUsize::new(0)))
                 .collect(),
-            parked: AtomicUsize::new(0),
-            dispatcher_parked: AtomicBool::new(false),
-            lock: Mutex::new(()),
-            cv_work: Condvar::new(),
-            cv_done: Condvar::new(),
-            panic: Mutex::new(None),
-            has_panic: AtomicBool::new(false),
-            ready: AtomicUsize::new(0),
-            dispatches: AtomicUsize::new(0),
-            dispatcher_parks: AtomicUsize::new(0),
-            worker_parks: AtomicUsize::new(0),
-            dispatch_waits: AtomicUsize::new(0),
-            dispatch_wait_ns: AtomicU64::new(0),
+            work: DispatchLine {
+                job: UnsafeCell::new(JobSlot {
+                    data: std::ptr::null(),
+                    call: noop_call,
+                    n: 0,
+                }),
+                seq: AtomicUsize::new(0),
+            },
+            caller: CallerLine {
+                dispatch: Mutex::new(()),
+                dispatches: AtomicUsize::new(0),
+                dispatch_waits: AtomicUsize::new(0),
+                dispatch_wait_ns: AtomicU64::new(0),
+            },
+            worker_park: WorkerParkLine {
+                parked: AtomicUsize::new(0),
+                worker_parks: AtomicUsize::new(0),
+            },
+            dispatcher_park: DispatcherParkLine {
+                dispatcher_parked: AtomicBool::new(false),
+                dispatcher_parks: AtomicUsize::new(0),
+            },
+            cold: ColdLine {
+                has_panic: AtomicBool::new(false),
+                pin_failed: AtomicBool::new(false),
+                caller_pinned: AtomicBool::new(false),
+                ready: AtomicUsize::new(0),
+                lock: Mutex::new(()),
+                cv_work: Condvar::new(),
+                cv_done: Condvar::new(),
+                panic: Mutex::new(None),
+                shape,
+            },
         }
     }
 
@@ -503,7 +617,7 @@ impl Pool {
         // dispatched until every worker has, or a late starter skips job 1.
         // yield_now rather than spin: the workers need the cpu to get here.
         let nworkers = self.nthreads - 1;
-        while self.ready.load(Ordering::Acquire) < nworkers {
+        while self.cold.ready.load(Ordering::Acquire) < nworkers {
             std::thread::yield_now();
         }
     }
@@ -512,7 +626,7 @@ impl Pool {
     /// while the allowed cpus last. Beyond the allowed cpu count the last slot
     /// of its CCD is shared rather than panicking.
     fn cpu_for(&self, t: usize) -> u32 {
-        self.shape.cpu_for(t)
+        self.cold.shape.cpu_for(t)
     }
 
     /// Record that worker `t` could not pin to `cpu`, and the line that says
@@ -523,7 +637,7 @@ impl Pool {
     /// the pool goes on: [`Pool::pin_failed`] and a plan's empty worker list
     /// ([`Pool::plan`]) carry it to whoever reads the placement.
     fn note_pin_failure(&self, t: usize, cpu: u32, e: &std::io::Error) -> Option<String> {
-        (!self.pin_failed.swap(true, Ordering::Relaxed)).then(|| {
+        (!self.cold.pin_failed.swap(true, Ordering::Relaxed)).then(|| {
             format!(
                 "bloomery-threads: worker {t} could not pin to cpu {cpu}: {e}; the pool \
                  floats over the process's cpus"
@@ -537,22 +651,29 @@ impl Pool {
     }
 
     fn worker_main(&'static self, t: usize) {
+        // Marked for the worker's whole life rather than per chunk: a worker
+        // runs nothing but chunks, so a nested dispatch from inside a closure
+        // fails the nested call's `ParallelGuard::enter` assertion instead of
+        // blocking on the mutex the dispatcher holds, and the chunk path does
+        // no thread-local writes. The mark is never cleared — the worker never
+        // returns, and the nested call panics before it builds a second guard.
+        let _parallel = ParallelGuard::enter();
         let cpu = self.cpu_for(t);
         if let Err(e) = pin(cpu)
             && let Some(line) = self.note_pin_failure(t, cpu, &e)
         {
             eprintln!("{line}");
         }
-        let mut seen = self.seq.load(Ordering::Acquire);
+        let mut seen = self.work.seq.load(Ordering::Acquire);
         // Publish readiness only after the snapshot above, so the ordering
         // "snapshot -> ready -> first dispatch" is guaranteed by pool().
-        self.ready.fetch_add(1, Ordering::Release);
+        self.cold.ready.fetch_add(1, Ordering::Release);
         loop {
             // Wait for the next job: spin (back-to-back dispatches stay in
             // cache), then park on cv_work.
             let mut spins = self.spin;
             loop {
-                let cur = self.seq.load(Ordering::Acquire);
+                let cur = self.work.seq.load(Ordering::Acquire);
                 if cur != seen {
                     seen = cur;
                     break;
@@ -562,50 +683,57 @@ impl Pool {
                     std::hint::spin_loop();
                     continue;
                 }
-                let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                self.parked.fetch_add(1, Ordering::SeqCst);
-                if self.seq.load(Ordering::SeqCst) == seen {
-                    self.worker_parks.fetch_add(1, Ordering::Relaxed);
-                    drop(self.cv_work.wait(guard).unwrap_or_else(|e| e.into_inner()));
+                let guard = self.cold.lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.worker_park.parked.fetch_add(1, Ordering::SeqCst);
+                if self.work.seq.load(Ordering::SeqCst) == seen {
+                    self.worker_park
+                        .worker_parks
+                        .fetch_add(1, Ordering::Relaxed);
+                    drop(
+                        self.cold
+                            .cv_work
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
                 }
-                self.parked.fetch_sub(1, Ordering::SeqCst);
+                self.worker_park.parked.fetch_sub(1, Ordering::SeqCst);
             }
 
             // SAFETY: `seen` just moved, which happens-after the dispatcher's
             // store of this slot (release bump of `seq` -> this acquire
             // load), and the slot is not written again until this job's
             // `remaining` reaches zero — not before this worker's own
-            // decrement below.
-            let slot = unsafe { *self.job.get() };
+            // completion mark store below.
+            let slot = unsafe { *self.work.job.get() };
             let (start, end) = chunk_bounds(slot.n, self.nthreads, t);
-            // SAFETY: same ordering argument as the slot read; the data
-            // pointer is `&f` of the current call, which outlives this call
-            // because the dispatcher cannot return from `for_each_chunk`
-            // before every worker decrements `remaining` — which happens
-            // after this call returns.
+            // Same ordering argument as the slot read: the data pointer is
+            // `&f` of the current call, which outlives this call because the
+            // dispatcher cannot return from `for_each_chunk` before every
+            // worker stores its completion mark — which happens after this
+            // call returns.
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Marked for the duration of the chunk, so a nested dispatch
-                // from inside the closure asserts here instead of blocking on
-                // the mutex the dispatcher holds. The guard clears on unwind.
-                let _parallel = ParallelGuard::enter();
                 (slot.call)(slot.data, start..end)
             }));
             if let Err(p) = r {
                 // Caught, recorded, and the barrier still fires below — a
                 // panicking chunk must not strand the dispatcher.
-                let mut cell = self.panic.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cell = self.cold.panic.lock().unwrap_or_else(|e| e.into_inner());
                 if cell.is_none() {
                     *cell = Some(p);
                 }
-                self.has_panic.store(true, Ordering::Relaxed);
+                self.cold.has_panic.store(true, Ordering::Relaxed);
             }
             self.done[t].0.store(seen, Ordering::SeqCst);
-            if self.dispatcher_parked.load(Ordering::SeqCst) {
+            if self
+                .dispatcher_park
+                .dispatcher_parked
+                .load(Ordering::SeqCst)
+            {
                 // The dispatcher is in its park path: it holds `lock` until it
                 // is inside `wait`, so this cannot land between its recheck
                 // and its wait. Any worker may wake it; it rechecks every mark.
-                let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                self.cv_done.notify_all();
+                let _g = self.cold.lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.cold.cv_done.notify_all();
             }
         }
     }
@@ -980,13 +1108,13 @@ mod tests {
     fn ccd_map_needs_every_participant_pinned() {
         let p: &'static Pool = Box::leak(Box::new(Pool::build()));
         assert!(p.ccd_map().is_none(), "the caller has not pinned");
-        p.caller_pinned.store(true, Ordering::Relaxed);
+        p.cold.caller_pinned.store(true, Ordering::Relaxed);
         let map = p.ccd_map().expect("a pinned caller and no failed pin");
         assert_eq!(
             (map.threads(), map.ccds()),
             (p.threads(), p.topology().len())
         );
-        p.pin_failed.store(true, Ordering::Relaxed);
+        p.cold.pin_failed.store(true, Ordering::Relaxed);
         assert!(p.ccd_map().is_none(), "a worker failed to pin");
     }
 }
