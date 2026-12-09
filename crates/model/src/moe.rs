@@ -688,12 +688,13 @@ pub fn moe_ffn_with(gguf: &Gguf, plan: &MoeBlockPlan, x: &Tensor2) -> Result<Ten
         srcs.push(GroupInput::Swiglu(&gu[2 * slot], &gu[2 * slot + 1]));
     }
     srcs.push(GroupInput::Swiglu(&gu[2 * n_e], &gu[2 * n_e + 1]));
-    let (downs_all, pars) = matmul_q_group_swiglu(gguf, &down_ws, &srcs)?;
-    // `split_last` yields (last, rest): the shared down is the group's last
-    // output, the routed downs keep expert order in the slice before it — and
-    // the pars carry the same order.
-    let (shexp_down, downs) = downs_all
-        .split_last()
+    let (mut downs, pars) = matmul_q_group_swiglu(gguf, &down_ws, &srcs)?;
+    // The shared down is the group's last output, popped by value so the
+    // combine below reads it in place and the trace can take its cells; the
+    // routed downs keep expert order in what remains — and the pars carry the
+    // same order.
+    let mut shexp_down = downs
+        .pop()
         .expect("the down group always carries the shared pair");
     let routed_pars = pars.split_last().expect("one par per SwiGLU input").1;
 
@@ -703,7 +704,7 @@ pub fn moe_ffn_with(gguf: &Gguf, plan: &MoeBlockPlan, x: &Tensor2) -> Result<Ten
         &sel,
         &experts,
         routed_pars,
-        downs,
+        &downs,
         meta,
         &mut sums,
         trace,
@@ -717,12 +718,16 @@ pub fn moe_ffn_with(gguf: &Gguf, plan: &MoeBlockPlan, x: &Tensor2) -> Result<Ten
     }
 
     let t_trace2 = if lvl > 0 { Some(Instant::now()) } else { None };
-    let mut out = sums.routed.clone();
+    // The routed sum becomes the output: the shared down is added into its
+    // own block, the same `routed + shared` per cell a copy would hold, so no
+    // value moves. Only the trace keeps the routed sum from before the add.
+    let routed_trace = trace.then(|| sums.routed.data.clone());
+    let mut out = sums.routed;
     for (o, &sv) in out.data.iter_mut().zip(&shexp_down.data) {
         *o += sv;
     }
 
-    if trace {
+    if let Some(routed_out) = routed_trace {
         TRACE.with(|t| {
             *t.borrow_mut() = Some(MoETrace {
                 n_expert: meta.n_expert,
@@ -734,8 +739,10 @@ pub fn moe_ffn_with(gguf: &Gguf, plan: &MoeBlockPlan, x: &Tensor2) -> Result<Ten
                 weights: sel.weights,
                 gate_par: sums.gate_par,
                 down: sums.down_all,
-                routed_out: sums.routed.data.clone(),
-                shexp_out: shexp_down.data.clone(),
+                routed_out,
+                // `Tensor2` returns its block to the free list on drop, so its
+                // cells are taken, not moved; the emptied block frees nothing.
+                shexp_out: std::mem::take(&mut shexp_down.data),
             })
         });
     }
