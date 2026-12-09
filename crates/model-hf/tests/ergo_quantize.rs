@@ -1287,7 +1287,7 @@ fn what_the_map_does_not_know_is_refused_by_name() {
 /// plan is the whole folder's and the print says what it rests on, naming the shard that is not there
 /// or not whole; no tensor's bytes are read before every shard is (a read is refused naming that
 /// shard, a write so writes nothing), and once they are they read as the whole folder's. A folder
-/// with no index is refused by name.
+/// of several shards and no index is refused naming the index.
 #[test]
 fn a_folder_whose_shards_are_still_arriving_is_planned_from_its_config() {
     let work = work_dir("arriving");
@@ -1357,12 +1357,42 @@ fn a_folder_whose_shards_are_still_arriving_is_planned_from_its_config() {
     assert!(e.contains(second), "{e}");
     assert!(!out.exists(), "a refused run leaves no output");
 
-    // A folder with no index names it.
+    // A folder of several shards and no index names the index.
     let no_index = work.join("no-index");
     write_toy_folder(&no_index);
     std::fs::remove_file(no_index.join(Folder::INDEX)).unwrap();
     let e = refused(hf_source(&no_index));
     assert!(e.contains(Folder::INDEX), "{e}");
+
+    // A single-file checkpoint with no index reads: its one file is the whole folder.
+    let single = work.join("single");
+    write_toy_folder(&single);
+    std::fs::remove_file(single.join(Folder::INDEX)).unwrap();
+    for shard in [
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ] {
+        std::fs::remove_file(single.join(shard)).unwrap();
+    }
+    let mut tensors = toy_tensors();
+    tensors.sort_by(|a, b| a.0.cmp(&b.0));
+    let views: Vec<(&str, &str, &[usize], &[u8])> = tensors
+        .iter()
+        .map(|(n, d, s, b)| (n.as_str(), d.name(), s.as_slice(), b.as_slice()))
+        .collect();
+    std::fs::write(single.join("model.safetensors"), safetensors::write(&views)).unwrap();
+    let (source, indexed) = (
+        hf_source(&single).expect("an unindexed single-file checkpoint reads"),
+        hf_source(&whole).unwrap(),
+    );
+    assert_eq!(source.tensors().len(), indexed.tensors().len());
+    for (_, t) in source.tensors() {
+        assert_same_bytes(
+            &source.read(&t.name, 0..t.nbytes).unwrap(),
+            &indexed.read(&t.name, 0..t.nbytes).unwrap(),
+            &t.name,
+        );
+    }
 
     // The same folder with its shards whole again: no note, and every tensor the whole folder's.
     let again = work.join("again");
