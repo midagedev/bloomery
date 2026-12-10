@@ -1,0 +1,25 @@
+# The V4.1 audit (2026-12-10) named the step's growth with depth as its largest term: ds41fold-ab read
+# ~70 tok/s at d=512 and ~49 at d=4096 on the 5090 (about 14.3 -> 20.5 ms a step), while the attention
+# kernels' bytes explain only 0.1..0.8 ms of it [derived]. ds41fold-stats read d=512 only: the host expert
+# leg was 8.09 of 14.42 ms. This card reads both depths in one load each to say which leg grows.
+kind: profile
+question: which leg of a V4.1 decode step on the 5090 grows from depth 512 to 4096, the host expert leg or the card's?
+term: BLOOMERY_STEP_STATS=1 `stat step` lines of one prose:512 and one prose:4096 arm on main: the step wall
+  (`time step`), the host leg (leg_us), the card's go waits (gap_*_us), params_us and the engram waits
+unit: ms
+predict: 19.0..22.0
+condition: one lease, BLOOMERY_AB_ROUNDS=1 just depth-gpu-ds41 prose:512@BLOOMERY_STEP_STATS=1
+  prose:4096@BLOOMERY_STEP_STATS=1
+decide-in: the d=4096 step wall is the term; name the leg whose mean grows by most of the difference
+decide-below: a faster d=4096 step than ds41fold-ab's: read the shares only, say so
+decide-above: a slower step: the stats lines cost time at depth; read the shares only
+# Result (2026-12-10, ws 5090 600 W, one lease, one load, prose:512 then prose:4096, n=96, 95 stat steps each;
+# untagged rows): step wall p50 15.72 -> 20.58 ms (mean 19.00 -> 20.64; 67.16 -> 48.46 tok/s). The host expert
+# leg grows by all of it: leg_us p50 9.26 -> 14.50 ms (mean 10.94 -> 14.41), because the routed picks the host
+# computes grow: host_slots mean 54.3 -> 95.3 a step (host_w2, the routing weight on the host, ~0.3 -> ~0.5).
+# The card waits on the host in both (gap_p50_us 120 / 108; params_us 22 / 26; eng_wait_us p50 0.3 / 0.3), and
+# card bytes are the same (vram_free 1.41 / 1.40 GB), so the card-side attention growth is under the host leg.
+# host_slots falls along both runs (d=512: 73 at step 1, 57 at 50, 36 at 95; d=4096: 118, 91, 72) while the
+# residency lands experts (landed/pass 2.94 / 5.02): the depth term at n=96 is the residency's hit rate after
+# the longer prompt, not the attention kernels. Next: the same arms at n=512 to tell a transient from a
+# steady state.
