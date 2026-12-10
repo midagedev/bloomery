@@ -40,5 +40,6 @@ The top-level [`README.md`](../README.md) covers the status, install, use and th
 | [`fair-measure.md`](fair-measure.md) | The conditions every public cross-engine row must meet |
 | [`rust-quality.md`](rust-quality.md) | The code-review rules (R1–R29) that reviews cite |
 | [`cards/`](cards/) | Prediction cards: one per box sitting or lease (format in `tools/ref/card.py`) |
+| [`perf-tried.md`](perf-tried.md) | Speed ideas built and measured without a gain, dropped in review or held on paper: the reason and what would reopen each |
 | [`research/`](research/) | The design and research reports that code comments cite, each with its sources (including [`output-lang-filter.md`](research/output-lang-filter.md)) |
 | [`roofline.md`](roofline.md), [`oracle.md`](oracle.md), [`gpu-design.md`](gpu-design.md), [`arch-split.md`](arch-split.md), [`v41-placement.md`](v41-placement.md) | Early designs (2026-09-19 to 09-27): the decode byte budget, the reference boundary, the first GPU stage on V2-Lite, the per-architecture split, V4.1's placement |
