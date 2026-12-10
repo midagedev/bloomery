@@ -65,6 +65,10 @@ only that path. More exact variants live on the verification side (`exact_ref`).
 conditions — `tok/s @ n=N, depth D, card` — and changes touching hot dispatch paths are judged by same-lease A/B
 (`just ab-decode`, `tools/ref/depth-decode.sh`).
 
+Before you start a speed idea, search `docs/perf-tried.md`: it lists what was built and measured without a gain,
+dropped in review, or held on paper, each with the reason and what would reopen it. A round that does not merge its
+speed claim adds its row there, in the same pull request as its card.
+
 ## Layout
 
     crates/gguf/        GGUF reader, dequant, per-weight-type activation format
