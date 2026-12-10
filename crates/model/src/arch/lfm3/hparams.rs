@@ -15,8 +15,8 @@ use super::names::{
 use super::roles;
 use crate::arch::classify::rope_factors;
 use crate::arch::{
-    check_kv, dims_agree, finite_positive, meta_bool, metadata, mul, n_vocab, per_layer_bool,
-    per_layer_count, plain_rope, positive,
+    check_kv, dims_agree, finite_positive, meta_bool, meta_str, metadata, mul, n_vocab,
+    per_layer_bool, per_layer_count, plain_rope, positive,
 };
 use crate::placement::PlacementError;
 
@@ -79,7 +79,9 @@ impl Hparams {
     /// key or the tensor. The causal reader also refuses d1 and explicit non-causal attention.
     pub fn read(split: &Split) -> Result<Hparams, PlacementError> {
         let decision = "decision.type";
-        if split.arch_get_str(decision) == Some("lfm3-d1") {
+        if split.value(&split.arch_key(decision)).is_some()
+            && meta_str(split, decision)? == "lfm3-d1"
+        {
             return Err(metadata(
                 split,
                 decision,

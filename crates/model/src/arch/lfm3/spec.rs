@@ -238,6 +238,15 @@ pub(super) mod tests {
             "{err}"
         );
 
+        let mut malformed = keys();
+        malformed.push(("decision.type", V::U32(7)));
+        let err =
+            load("lfm3-invalid-decision", malformed, &file).expect_err("non-string decision type");
+        assert!(
+            err.contains("lfm3.decision.type") && err.contains("not a string"),
+            "{err}"
+        );
+
         let mut noncausal = keys();
         noncausal.push(("attention.causal", V::Bool(false)));
         let err = load("lfm3-noncausal", noncausal, &file).expect_err("non-causal");
