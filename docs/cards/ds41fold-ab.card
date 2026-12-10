@@ -22,3 +22,8 @@ decide-below: under +1.6 % or a loss: read BLOOMERY_STEP_STATS=1 of both arms fo
   nodes; a fold that costs more than the launch it removed is dropped from the PR
 decide-above: above +3.3 %: check both arms ran the same residency plan (the stat lines' card experts) before
   quoting
+# Result (2026-12-10, ws 5090, one lease, 3 rounds, the branch 5131f51e6 + this card against main 06503f98f): decode
+# d=512 per round 0.8770 (the branch's row cold) / 1.0043 / 0.9961, mean 0.959 +- 0.177; d=4096 0.9811 / 1.0126 /
+# 1.0036, mean 0.999 +- 0.040; no row [cpu-busy] or [other-busy]. Below the band: no gain measured from the -159
+# nodes. The folds did not go to main; the code stays on branch perf/ds41-attn-tail-fold-parked (its kernels and
+# chain-ffn gates green, ds41-step's default arms and smoke green).
