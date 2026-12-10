@@ -14,14 +14,14 @@ decide-in: the d=4096 wall over the last 128 steps is the term; a transient if i
   the d=512 arm's over the same window, a steady state if they stay 20 or more above
 decide-below: a d=4096 wall at the d=512 arm's: the depth term is the residency's warm-up; name it so
 decide-above: a slower late window than the first 96 steps: read leg_us and host_slots only
-# Result (2026-12-11, ws 5090 600 W, one lease taken in a gap dsn-b4's engram queue left, one load per arm,
+# Result (2026-12-10 18:14Z, ws 5090 600 W, one lease taken in a gap dsn-b4's engram queue left, one load per arm,
 # prose:512 then prose:4096, n=512, 511 stat steps each; residency word mid-p4-s1 in both): the term, the d=4096
 # step wall over the last 128 steps, p50 13.83 ms (mean 14.16), below the band; the d=512 arm's is 12.35 (mean
 # 12.44). Step wall p50 by window, d=512 / d=4096: steps 1-96 14.29 / 19.87, 97-192 12.66 / 14.79, 193-383
 # 13.04 / 13.73, 384-511 12.35 / 13.83 ms. host_slots mean: 54.4 / 95.7, 47.5 / 62.1, 49.0 / 55.7, 43.1 / 58.8;
 # leg_us p50 7.74 / 13.89, 6.72 / 8.93, 6.91 / 7.79, 5.95 / 7.88 ms. Decode wall summed 6749 / 7927 ms
-# (75.77 / 64.46 tok/s). Reading: most of the n=96 gap is the warm-up — 5.58 ms a step over the first 96 steps
-# falls to 0.7..2.1 ms by step 97-383 — and a residue stays: +1.48 ms p50 (+1.72 mean) and +15.7 host slots over
+# (75.77 / 64.46 tok/s). Reading: the n=96 gap is mostly the warm-up — 5.58 ms a step over the first 96 steps
+# falls to 0.7..2.1 ms by step 97-383 — but over 512 tokens the residue that stays is the larger part: +1.48 ms p50 (+1.72 mean) and +15.7 host slots over
 # the last 128, between the card's two bins (within 10 / 20 or more). The residue is the host leg too (leg_us
 # +1.93 ms p50; gap_p50_us 113 / 106; vram_free 1.41 / 1.40 GB).
 # Split of the 1178 ms the d=4096 decode pays over d=512 [derived]: the residue's 1.72 ms x 511 = 879 ms, the
@@ -32,3 +32,7 @@ decide-above: a slower late window than the first 96 steps: read leg_us and host
 # the ~0.3 s warm-up excess of a 512-token answer, less the copies (16.77 MB an expert) it adds to the first
 # token; and a bigger card pool for the residue — the planner's word (mid-p4-s1, 1.4 GB left free for the
 # context to grow into) is the ctx placement default's choice, not a step lever.
+# The run's command (the condition line above names DECODE_N in the Mac's environment, which the recipe does not
+# pass; the run carried it in BOX_ENV too): BLOOMERY_AB_ROUNDS=1 BLOOMERY_BOX_ENV='BLOOMERY_LEASE_CARD=docs/cards/
+# ds41depth-n512.card BLOOMERY_DECODE_N=512' just depth-gpu-ds41 prose:512@BLOOMERY_STEP_STATS=1
+# prose:4096@BLOOMERY_STEP_STATS=1 (511 stat steps an arm confirm N=512).
