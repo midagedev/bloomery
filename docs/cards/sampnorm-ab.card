@@ -1,0 +1,20 @@
+# Derivation [derived]: issue #1317's per-pass table (ws, 8893fb51b, sampler equal to main) prices a top_k = 0
+# call with top_p 0.95 + min_p 0.05 on V = 151,936 at ~1,042 us (peaked) / ~1,144 us (flat) in the normalizer
+# alone, of ~1,200 / ~1,950 us a call. The branch bounds the normalizer in one vectorizable pass
+# (~151,936 polynomial f64 exponentials, a few cycles each against libm's ~7 ns) and sums the exact one only for
+# a cut the bounds cannot decide: about -1,000 us of ~1,200 on the peaked row.
+kind: ab
+question: does bounding top-p's normalizer instead of summing it (perf/sampler-norm-bracket) make a top_k = 0,
+  top_p + min_p call faster than main's?
+term: Sampler::sample median us per call, (iii) top_p 0.95 + min_p 0.05, k 0, peaked row, V = 151936, warm rows:
+  the after column of examples/sample_bench's before/after table, ws (Ryzen host)
+unit: %
+predict: -90..-55
+rounds: 4
+condition: one lease (lease-hold.sh), main's sample_bench (the ds41depth tree, sampler equal to main) and the
+  branch's run alternately, order swapped each round, each a whole process; nothing else timed on the box
+decide-in: the PR body quotes the per-round values with the flat row and the k 40 rows beside them, no band for
+  those
+decide-below: a gain beyond 90 %: check the bench's survivor check stayed clean before quoting
+decide-above: under 55 % or a loss: read the per-pass columns of both arms; quote the measured value and drop
+  the speed claim
