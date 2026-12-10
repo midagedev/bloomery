@@ -492,7 +492,7 @@ impl Sampler {
             return;
         }
         let top_p = p.top_p < 1.0;
-        let norm: f64 = if top_p {
+        let total: f64 = if top_p {
             self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum()
         } else {
             0.0
@@ -503,16 +503,7 @@ impl Sampler {
         }
         self.cand.sort_unstable_by(best_first);
         if top_p {
-            let target = f64::from(p.top_p);
-            let mut mass = 0.0;
-            let mut keep = self.cand.len();
-            for (i, c) in self.cand.iter().enumerate() {
-                mass += weight(c.logit, max, 1.0) / norm;
-                if mass >= target {
-                    keep = i + 1;
-                    break;
-                }
-            }
+            let keep = norm::keep(&self.cand, max, f64::from(p.top_p), total);
             self.cand.truncate(keep);
         }
     }
