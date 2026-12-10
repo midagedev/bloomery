@@ -47,12 +47,7 @@ impl Request {
                 });
             }
         }
-        let has_videos = match body.get("videos") {
-            None | Some(Json::Null) => false,
-            Some(Json::Array(items)) => !items.is_empty(),
-            Some(Json::Object(items)) => !items.is_empty(),
-            Some(_) => true,
-        };
+        let has_videos = body.get("videos").is_some_and(Json::truthy);
         if has_videos {
             return Err(Error::Request(
                 "\"videos\" is not supported; send video in \"files\" or a video_url part".into(),

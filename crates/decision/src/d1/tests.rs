@@ -1,10 +1,16 @@
 use gguf::Value as Meta;
+use gguf::write::Layout;
 
 use super::*;
 use crate::json::parse;
+use crate::label::TEMPLATE_KEY;
+
+fn model() -> Model {
+    open_model(&[]).expect("a synthetic d1 model")
+}
 
 // A small byte vocabulary with the control tokens and label merges used by the test template.
-fn model() -> Model {
+fn open_model(metadata: &[(&str, Meta)]) -> Result<Model, Error> {
     let merges = ["y e", "ye s", "Y e", "Ye s", "n o", "N o", "Ġ A", "Ġ B"];
     let mut texts: Vec<_> = ('!'..='~').map(|c| Meta::String(c.to_string())).collect();
     for text in ["Ġ", "Ċ", "â", "Ģ", "ĭ"] {
@@ -12,13 +18,23 @@ fn model() -> Model {
     }
     texts.extend(merges.map(|m| Meta::String(m.replace(' ', ""))));
     let mut types = vec![Meta::I32(1); texts.len()];
-    let control = ["<|startoftext|>", "<|im_start|>", "<|im_end|>"].map(|text| {
-        let id = u32::try_from(texts.len()).expect("small vocabulary");
+    for text in ["<|startoftext|>", "<|im_start|>", "<|im_end|>"] {
         texts.push(Meta::String(text.into()));
         types.push(Meta::I32(3));
-        id
-    });
-    let tokenizer = Tokenizer::from_keys(&[
+    }
+    let template = concat!(
+        "<|startoftext|><|im_start|>user\n",
+        "{% for image in images %}{{ image }}{% endfor %}",
+        "{% if state is not none %}{{ state }}\n\n\nQUESTION:\n{% endif %}",
+        "{{ instructions }}<|im_end|>\n<|im_start|>assistant{{ '\\n' }}"
+    );
+    let mut keys = vec![
+        ("general.architecture".into(), Meta::String("lfm3".into())),
+        (
+            "lfm3.decision.type".into(),
+            Meta::String(DECISION_TYPE.into()),
+        ),
+        (TEMPLATE_KEY.into(), Meta::String(template.into())),
         ("tokenizer.ggml.model".into(), Meta::String("gpt2".into())),
         ("tokenizer.ggml.pre".into(), Meta::String("lfm2".into())),
         ("tokenizer.ggml.tokens".into(), Meta::Array(texts)),
@@ -27,22 +43,15 @@ fn model() -> Model {
             "tokenizer.ggml.merges".into(),
             Meta::Array(merges.map(|m| Meta::String(m.into())).to_vec()),
         ),
-    ])
-    .expect("a synthetic d1 vocabulary");
-    let template = ChatTemplate::parse(concat!(
-        "<|startoftext|><|im_start|>user\n",
-        "{% for image in images %}{{ image }}{% endfor %}",
-        "{% if state is not none %}{{ state }}\n\n\nQUESTION:\n{% endif %}",
-        "{{ instructions }}<|im_end|>\n<|im_start|>assistant{{ '\\n' }}"
-    ))
-    .expect("a template with the d1 prefix and state boundary");
-    Model {
-        tokenizer,
-        template,
-        temperatures: Temperatures::default(),
-        score_bias: std::array::from_fn(|_| Vec::new()),
-        control: control.to_vec(),
-    }
+    ];
+    keys.extend(
+        metadata
+            .iter()
+            .map(|(key, value)| ((*key).into(), value.clone())),
+    );
+    let layout = Layout::new(&keys, vec![]).expect("a synthetic d1 header");
+    let split = Split::header_only("d1-test.gguf".into(), &layout).expect("a valid GGUF header");
+    Model::open(&split)
 }
 
 fn read(text: &str) -> Request {
@@ -50,7 +59,7 @@ fn read(text: &str) -> Request {
 }
 
 #[test]
-fn packs_one_state_with_positions_and_the_full_attention_group_mask() {
+fn packs_one_state_with_positions_and_group_ids() {
     let model = model();
     let req = read(
         r#"{"state":"The lamp is on.","questions":{
@@ -102,20 +111,6 @@ fn packs_one_state_with_positions_and_the_full_attention_group_mask() {
         [("b", first.len() - 1), ("a", pack.ids().len() - 1)],
         "positions refer to the end of each question, in request order",
     );
-
-    let mask = [[true, true, true], [true, true, false], [true, false, true]];
-    for (query, row) in mask.into_iter().enumerate() {
-        for (key, expected) in row.into_iter().enumerate() {
-            assert_eq!(
-                full_attention_allows(
-                    pack.groups()[[0, shared, first.len()][query]],
-                    pack.groups()[[0, shared, first.len()][key]]
-                ),
-                expected,
-                "query {query}, key {key}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -284,6 +279,133 @@ fn answers_take_the_max_of_label_forms_and_report_the_score_median() {
         matches!(model.answers(pack, |_, _| None), Err(Error::Logits(_))),
         "missing logits are refused"
     );
+}
+
+#[test]
+fn score_bias_changes_the_median_and_probabilities() {
+    let unbiased = model();
+    let biased = open_model(&[("lfm3.decision.score_bias.3.2", Meta::F32(4.0_f32.ln()))])
+        .expect("valid three-level score bias");
+    let req = read(
+        r#"{"state":"Test","questions":{
+        "s":{"type":"score","instructions":"Rate it","criteria":["low","mid","high"]}}}"#,
+    );
+    let packs = unbiased.pack(&req).expect("a score pack");
+    let answer = |model: &Model| {
+        let answers = model
+            .answers(&packs[0], |_, _| Some(0.0))
+            .expect("a score answer");
+        let body = &answers[0].1;
+        let score = body.get("score").and_then(Json::as_f64).expect("score");
+        let high = body
+            .get("probabilities")
+            .and_then(|probs| probs.get("2"))
+            .and_then(Json::as_f64)
+            .expect("probability of level 2");
+        (score, high)
+    };
+    let (score, high) = answer(&unbiased);
+    assert_eq!(score, 1.0);
+    assert!((high - 1.0 / 3.0).abs() < 1e-6);
+    let (score, high) = answer(&biased);
+    assert_eq!(score, 2.0);
+    assert!((high - 2.0 / 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn image_temperature_changes_probabilities_for_the_same_logits() {
+    let model = open_model(&[
+        ("lfm3.decision.temperature.noul", Meta::F32(1.0)),
+        ("lfm3.decision.temperature.image", Meta::F32(2.0)),
+    ])
+    .expect("distinct noul and image temperatures");
+    let request = |images| {
+        read(&format!(
+            r#"{{"state":"Test","images":{images},"questions":{{
+            "n":{{"type":"noul","instructions":"Is it true?"}}}}}}"#,
+        ))
+    };
+    let text = model.pack(&request("[]")).expect("a text pack");
+    let media = model
+        .pack_with_media(&request(r#"["data:image/png;base64,AA"]"#), |prompt, _| {
+            Ok(model
+                .tokenizer
+                .encode(prompt.replace(MEDIA_MARKER, "xxxx"), false, true))
+        })
+        .expect("an image pack");
+    let true_tokens = &text[0].readouts()[0].label_tokens()[0];
+    let probability = |pack| {
+        let answers = model
+            .answers(pack, |_, id| {
+                Some(if true_tokens.contains(&id) {
+                    4.0_f32.ln()
+                } else {
+                    0.0
+                })
+            })
+            .expect("a noul answer");
+        answers[0]
+            .1
+            .get("noul")
+            .and_then(Json::as_f64)
+            .expect("noul probability")
+    };
+    assert!((probability(&text[0]) - 0.8).abs() < 1e-7);
+    assert!((probability(&media[0]) - 2.0 / 3.0).abs() < 1e-7);
+}
+
+#[test]
+fn open_stores_eleven_level_score_bias_and_rejects_invalid_keys() {
+    let model = open_model(&[
+        ("lfm3.decision.score_bias.11.0", Meta::F32(0.5)),
+        ("lfm3.decision.score_bias.11.10", Meta::F32(-0.25)),
+    ])
+    .expect("valid eleven-level score biases");
+    let mut expected = vec![0.0; 11];
+    expected[0] = 0.5;
+    expected[10] = -0.25;
+    assert_eq!(model.score_bias.get(&11), Some(&expected));
+
+    for suffix in ["1.0", "256.0", "11.11"] {
+        let key = format!("lfm3.decision.score_bias.{suffix}");
+        assert!(
+            matches!(
+                open_model(&[(&key, Meta::F32(0.5))]),
+                Err(Error::Label(message)) if message.contains(&key)
+            ),
+            "invalid score bias {key} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn videos_field_uses_shared_request_truthiness() {
+    let request = |videos| {
+        let body = parse(&format!(
+            r#"{{"state":"Test","videos":{videos},"questions":{{
+            "n":{{"type":"noul","instructions":"Is it true?"}}}}}}"#,
+        ))
+        .expect("a JSON request");
+        Request::from_json(&body)
+    };
+    for videos in ["null", "[]", "{}", "false", "0", r#""""#] {
+        assert!(request(videos).is_ok(), "falsy videos value {videos}");
+    }
+    for videos in [
+        r#"["data:video/mp4;base64,AA"]"#,
+        r#"{"url":"video"}"#,
+        "true",
+        "1",
+        r#""video""#,
+    ] {
+        assert!(
+            matches!(
+                request(videos),
+                Err(Error::Request(message)) if message.contains("\"videos\" is not supported")
+            ),
+            "truthy videos value {videos} must be refused"
+        );
+    }
 }
 
 #[test]

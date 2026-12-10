@@ -6,6 +6,8 @@
 mod labels;
 mod request;
 
+use std::collections::BTreeMap;
+
 use gguf::Split;
 use jinja::{ChatTemplate, Floats};
 use serde_json::Value;
@@ -88,19 +90,12 @@ impl Pack {
     }
 }
 
-/// Whether two token groups can attend to one another in a full-attention layer.
-/// The sliding layers retain their separate causal window mask.
-#[must_use]
-pub fn full_attention_allows(query_group: u8, key_group: u8) -> bool {
-    query_group == 0 || key_group == 0 || key_group == query_group
-}
-
 /// The d1 GGUF's vocabulary, prompt template, and output calibration.
 pub struct Model {
     tokenizer: Tokenizer,
     template: ChatTemplate,
     temperatures: Temperatures,
-    score_bias: [Vec<f64>; 11],
+    score_bias: BTreeMap<usize, Vec<f64>>,
     control: Vec<u32>,
 }
 
@@ -348,7 +343,11 @@ impl Model {
                         let score =
                             max_logit(&readout.id, tokens, |id| logit(readout.position, id))?;
                         let bias = if readout.kind == Kind::Score {
-                            self.score_bias[n].get(option).copied().unwrap_or(0.0)
+                            self.score_bias
+                                .get(&n)
+                                .and_then(|b| b.get(option))
+                                .copied()
+                                .unwrap_or(0.0)
                         } else {
                             0.0
                         };
@@ -390,8 +389,8 @@ fn temperature_bucket(options: usize) -> &'static str {
     }
 }
 
-fn read_score_bias(split: &Split) -> Result<[Vec<f64>; 11], Error> {
-    let mut biases = std::array::from_fn(|_| Vec::new());
+fn read_score_bias(split: &Split) -> Result<BTreeMap<usize, Vec<f64>>, Error> {
+    let mut biases = BTreeMap::new();
     let prefix = split.arch_key("decision.score_bias.");
     for (key, value) in split.iter_kv() {
         let Some(suffix) = key.strip_prefix(&prefix) else {
@@ -414,10 +413,7 @@ fn read_score_bias(split: &Split) -> Result<[Vec<f64>; 11], Error> {
             .map(crate::label::llama_float)
             .filter(|v| v.is_finite())
             .ok_or_else(invalid)?;
-        if let Some(biases) = biases.get_mut(n) {
-            biases.resize(n, 0.0);
-            biases[level] = f64::from(bias);
-        }
+        biases.entry(n).or_insert_with(|| vec![0.0; n])[level] = f64::from(bias);
     }
     Ok(biases)
 }
