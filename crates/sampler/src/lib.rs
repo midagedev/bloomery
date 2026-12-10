@@ -470,8 +470,9 @@ impl Sampler {
     /// chain's answer is the shorter prefix, so min-p filters first and only
     /// its survivors are sorted; top-p's normalizer is the one over every
     /// top-k survivor, so its cut is the one the reference makes. Beside a
-    /// min-p cut the normalizer is bounded instead of summed, and summed only
-    /// for a cut its bounds cannot decide ([`norm`]).
+    /// min-p cut over [`norm::BRACKET_MIN`] candidates or more the normalizer
+    /// is bounded instead of summed, and summed only for a cut its bounds
+    /// cannot decide ([`norm`]).
     fn top_p_min_p(&mut self) {
         let p = self.params;
         let max = self
@@ -487,20 +488,14 @@ impl Sampler {
             return;
         }
         let target = f64::from(p.top_p);
-        if p.top_p >= 1.0 {
-            if p.min_p > 0.0 {
-                let floor = max + p.min_p.ln();
-                self.cand.retain(|c| c.logit >= floor);
-            }
-            self.cand.sort_unstable_by(best_first);
-        } else if p.min_p > 0.0 {
+        let floor = (p.min_p > 0.0).then(|| max + p.min_p.ln());
+        if p.top_p < 1.0 && floor.is_some() && self.cand.len() >= norm::BRACKET_MIN {
             // The min-p survivors go to `tmp`, so `cand` keeps the order the reference sums its
             // normalizer in for a cut the normalizer's bounds cannot decide.
             let bracket = norm::Bracket::of(&self.cand, max);
-            let floor = max + p.min_p.ln();
             self.tmp.clear();
             self.tmp
-                .extend(self.cand.iter().copied().filter(|c| c.logit >= floor));
+                .extend(self.cand.iter().copied().filter(|c| survives(c, floor)));
             self.tmp.sort_unstable_by(best_first);
             let keep = norm::keep_bracketed(&self.tmp, max, target, bracket).unwrap_or_else(|| {
                 let total = self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum();
@@ -508,9 +503,15 @@ impl Sampler {
             });
             self.cand.clear();
             self.cand.extend_from_slice(&self.tmp[..keep]);
-        } else {
-            let total: f64 = self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum();
-            self.cand.sort_unstable_by(best_first);
+            return;
+        }
+        let total: Option<f64> =
+            (p.top_p < 1.0).then(|| self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum());
+        if floor.is_some() {
+            self.cand.retain(|c| survives(c, floor));
+        }
+        self.cand.sort_unstable_by(best_first);
+        if let Some(total) = total {
             let keep = norm::keep(&self.cand, max, target, total);
             self.cand.truncate(keep);
         }
@@ -723,6 +724,11 @@ fn sanitize(v: f32) -> f32 {
     } else {
         v + 0.0
     }
+}
+
+/// Whether `c` passes min-p's `floor` (`max + ln(min_p)`; `None` without min-p).
+fn survives(c: &Candidate, floor: Option<f32>) -> bool {
+    floor.is_none_or(|f| c.logit >= f)
 }
 
 /// Logit descending, then id ascending — a total order on sanitized candidates.

@@ -11,6 +11,10 @@
 
 use crate::{Candidate, weight};
 
+/// Fewer candidates than this sum the reference's normalizer outright: a top-k list of a few
+/// dozen pays more for the survivors' copy than its exponentials cost.
+pub(crate) const BRACKET_MIN: usize = 1024;
+
 /// `exp` arguments are clamped here: `e^-700` is a normal `f64`, and every term below it is
 /// counted as `e^-700` (an overestimate of at most that much a term).
 const FLOOR: f64 = -700.0;
