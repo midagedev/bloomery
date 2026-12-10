@@ -15,3 +15,5 @@ decide-above: a slower step: the stats lines themselves cost time; read their sh
 # Result (2026-12-10, same lease setup, 1 round each): branch 70.33 tok/s, main 69.77 tok/s at d=512 (p50 14.43 ms);
 # over 285 stat step rows the host expert leg (leg_us) averages 8.09 ms of a 14.42 ms step (`time step`). The card
 # nodes the folds removed did not shorten the step.
+# The same run's prompt call on the branch arm (512 prose ids, RTX 5090): `step 0 511 15 (the 512 fed steps in 1.6 s)` and
+# `stat prefill split ... prologue_ms=42.1 chain_ms=1572.0`, so the prologue is about 2.6 % of that prefill [derived].

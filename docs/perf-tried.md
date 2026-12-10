@@ -42,7 +42,7 @@ less than their node counts say.
 
 | Idea | Where | Estimate | Why held | Revisit if |
 |---|---|---|---|---|
-| Overlap the prefill prologue (`plan_group` sync H2D) | DS41 `body/prefill.rs` | 2.4 % at 512, 3.7 % at 4096, if `constants.tsv`'s 77.3 µs/token still holds | That constant is stale; read `stat prefill prologue_ms` first and drop under 1 %. The ds41fold-stats run printed `prologue_ms=42.1` for a 512-id prefill of about 1.6 s, about 2.6 % [derived] | A prefill-focused round |
+| Overlap the prefill prologue (`plan_group` sync H2D) | DS41 `body/prefill.rs` | 2.4 % at 512, 3.7 % at 4096, if `constants.tsv`'s 77.3 µs/token still holds | That constant is stale; read `stat prefill prologue_ms` first and drop under 1 %. The ds41fold-stats run printed `prologue_ms=42.1` against `chain_ms=1572.0` for a 512-id prefill on the 5090 (recorded in that card), about 2.6 % [derived] | A prefill-focused round |
 | Decode refresh: full-image pageable sync copy | DS41 `body.rs` | About 0.07 % | Below the ruler | `params_us` above 50 µs |
 | Candidate no-op launches, 10 a step | DS41 | 0.14 % | Needs conditional graph nodes | cuda-oxide gains conditional nodes |
 | DSpark FeatureTap D2H through pageable memory | DS41 `body.rs` | — | DSpark is not the serve default | The next DSpark round: use a pinned read |
