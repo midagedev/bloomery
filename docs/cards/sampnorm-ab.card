@@ -18,3 +18,14 @@ decide-in: the PR body quotes the per-round values with the flat row and the k 4
 decide-below: a gain beyond 90 %: check the bench's survivor check stayed clean before quoting
 decide-above: under 55 % or a loss: read the per-pass columns of both arms; quote the measured value and drop
   the speed claim
+# Result (2026-12-10, ws, lease-hold, 4 rounds alternating, the after column of the interleaved table, warm, us).
+# A peer's engram queue ran a bloomery-serve (435-609 % CPU) on the box through all three sittings, outside the
+# lease: the card's "nothing else timed" condition is broken; the frozen-copy before column stayed within 1 % in
+# both arms. Sitting 3 (head 2223900e3, the bracket out of line), main / head per round:
+#   (iii) peaked V=151936  726.1/275.0 724.9/275.4 726.2/270.9 721.8/270.8  -62.3 % (-62.0..-62.7)  in band
+#   (iii) flat   V=151936  1230.0/743.6 1234.8/743.6 1229.8/740.5 1227.1/742.5  -39.7 %
+#   (iii) peaked V=154880  -62.4 %;  (i) defaults k40 peaked -0.9 %, flat -1.4 %;  (ii) k40 only -0.7 %;
+#   (iv) min_p only +0.2 %
+# Sittings 1 and 2 (c1d907747, then the 1,024-candidate floor inline) read (iii) peaked -63.1 % and -62.4 % but the
+# k 40 rows +3.3..+4.6 %, a path they never took: the bracket path moved out of line (#[inline(never)]) and the
+# short lists' path back to main's text, which sitting 3 reads level.
