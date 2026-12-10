@@ -29,3 +29,8 @@ decide-above: under 55 % or a loss: read the per-pass columns of both arms; quot
 # Sittings 1 and 2 (c1d907747, then the 1,024-candidate floor inline) read (iii) peaked -63.1 % and -62.4 % but the
 # k 40 rows +3.3..+4.6 %, a path they never took: the bracket path moved out of line (#[inline(never)]) and the
 # short lists' path back to main's text, which sitting 3 reads level.
+# Sitting 4 (head 8545b070b, review: one cut loop norm::keep for both paths; the peer's bloomery-serve still on the
+# box), main / head per round: (iii) peaked V=151936 722.0/270.8 722.2/270.7 725.8/270.7 726.2/270.7 -62.6 %
+# (-62.5..-62.7); (iii) flat -39.9 %; (iii) peaked V=154880 -62.5 %; (i) k40 peaked -0.7 % (-0.5..-1.0), flat
+# -2.4 % (one round -6.6); (ii) k40 only peaked -3.0 %, flat +0.2 % (single rounds of +/-5 % at 40 us both ways);
+# (iv) +0.1 %. The k 40 rows stay level.
