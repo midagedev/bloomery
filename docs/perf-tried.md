@@ -1,52 +1,194 @@
 # Performance ideas tried, dropped or held
 
-Before you start a speed idea, search this page and `docs/cards/` for it. Each row below was either built and
-measured without a gain, dropped in review, or held on paper with the reason. The "revisit if" column says what
-would have to change before the idea is worth another round. A card named in a row holds the full conditions and
-numbers; this page only points to it.
+Before you start a speed idea, search this page (and `docs/cards/`) for it. Each row was built and measured without a
+gain, killed by a derivation, dropped in review, or held with a reason. The "revisit if" column says what would have to
+change before the idea is worth another round; `—` means the source names nothing. Each row links its evidence: a
+card in `docs/cards/`, a commit or pull request of this repository, or a line of the maintainers' working documents
+in [rig-log](https://github.com/midagedev/rig-log/tree/main/docs/bloomery) (`rig-log:<file>:<line>`, mostly
+Korean). The full conditions and numbers are there; this page only names them.
 
-When a round ends without merging its speed claim, add its row here in the same pull request as its card. A row
-holds the idea, where it was tried, the measured result (`[derived]` when only computed), why it did not land, and
-what would reopen it.
+Read every row with its machine and date. Most rows before 2026-11-17 ran on the A6000 + 3090 box (sm_86, 6 MB L2
+on the 3090); the box has had one RTX 5090 (sm_120, 96 MB L2, GDDR7) since then. A row killed by a fact of the old
+card (its L2 size, no FP8 units, a second card) may open again on the new one: its "revisit if" says so.
+
+When a round ends without merging its speed claim, add its row here in the same pull request as its card.
 
 ## Built and measured, not merged
 
+### CUDA kernels and graphs
+
 | Idea | Where | Result | Why not | Revisit if |
 |---|---|---|---|---|
-| Fold V4.1's attention tail into the hca kernels (q rope into the segment pass; inverse rope and the heads' q8_1 into the merge) and make the per-layer resident-bias launch one launch per row: −159 nodes a decode step | `crates/gpu` hca/flash/route_dial, DS41 and ERNIE 5.5 callers; code on branch `perf/ds41-attn-tail-fold-parked` | 5090, one lease, 3 rounds: depth 512 +0.4 / −0.4 % in the warm rounds, depth 4096 0.999 ± 0.040; predicted +1.6..3.3 % from the node count ([`ds41fold-ab.card`](cards/ds41fold-ab.card)) | The step is bound by the host expert leg (8.09 of 14.42 ms at depth 512, [`ds41fold-stats.card`](cards/ds41fold-stats.card)); card nodes before the MoE go do not shorten it | V4.1 decode becomes card-bound (all experts on the card, or a faster host tier). Read `BLOOMERY_STEP_STATS=1` first: card-side node cuts pay only when the card chain is the step's critical path |
-| Sampler: O(V) hot-bucket top-p, pure min-p prefilter that filters while it builds candidates | `crates/sampler` (PR #1316, reverted in 874df60c9) | ws, one lease, 4 rounds: min-p peaked row main 200.5 / 216.6 / 211.1 / 171.8 µs, branch 115.6 / 254.1 / 115.5 / 243.2 µs; untouched cells moved up to ±13 % ([`sampminp-ab.card`](cards/sampminp-ab.card)) | Undecidable: `sample_bench` scatters 10–42 % from process to process | An instrument that holds sub-millisecond sampler timings to about 1 %. The top_k = 0 normalizer cost (about 1 ms a call) is issue #1317 |
-| A fourth block per SM on qkv and o_resid | Qwen3.8-27B full-card decode, 5090 | −1.37 % ([`lb4.card`](cards/lb4.card)) | The register spills cost more than the extra block buys | — |
-| Two-iteration Q6_K down walk | Qwen3.8-27B full-card decode, 5090 | −0.81 % ([`q6win.card`](cards/q6win.card)) | The walk was not waiting on the guard the change removed | — |
-| One-step L2 lookahead in the Q4_K row walk | Qwen3.8-27B full-card decode, 5090 | −0.76 %, 6 rounds ([`q4la.card`](cards/q4la.card)) | The prefetches cost issue slots and L2 traffic that the warps already in flight cover (GDDR7) | A card with a different memory system |
-| gate.up gemv at 40 warps an SM | Qwen3.8-27B full-card decode, 5090 | −1.51 %, 6 rounds ([`gateup-occ5.card`](cards/gateup-occ5.card)) | The occupancy was not the gap (`q4k_gemv_sel` already runs 40 warps at 83.3 % of the bus); the probe's spill cost the rest | — |
-| mlock of the K3.1 host set | K3.1 bp on the box NVMe | The paged picks miss 46 % against about 5 % under the page cache's LRU ([`k31-host-lock-probe.card`](cards/k31-host-lock-probe.card)) | The hot set needs the page cache more than the host set needs the lock | — |
+| Fold V4.1's attention tail into the hca kernels (q rope into the segment pass; inverse rope and the heads' q8_1 into the merge) and make the per-layer resident-bias launch one launch per row: −159 nodes a decode step | `crates/gpu` hca/flash/route_dial, DS41 and ERNIE 5.5; code on branch `perf/ds41-attn-tail-fold-parked` | 5090, 3 rounds: depth 512 +0.4 / −0.4 % in the warm rounds, depth 4096 0.999 ± 0.040; predicted +1.6..3.3 % ([`ds41fold-ab`](cards/ds41fold-ab.card)) | The step is bound by the host expert leg (8.09 of 14.42 ms at depth 512, [`ds41fold-stats`](cards/ds41fold-stats.card)) | V4.1 decode becomes card-bound. Read `BLOOMERY_STEP_STATS=1` first: card-side node cuts pay only when the card chain is the critical path |
+| A fourth block per SM on qkv and o_resid | Qwen3.8-27B full card, 5090 | −1.37 % ([`lb4`](cards/lb4.card)) | Register spills cost more than the block buys | — |
+| Two-iteration Q6_K down walk | Qwen3.8-27B full card, 5090 | −0.81 % ([`q6win`](cards/q6win.card)) | The walk was not waiting on the guard it removed | — |
+| One-step L2 lookahead in the Q4_K row walk | Qwen3.8-27B full card, 5090 | −0.76 %, 6 rounds ([`q4la`](cards/q4la.card)) | The prefetches cost issue slots and L2 traffic the warps in flight already cover | A card with a different memory system |
+| gate.up gemv at 40 warps an SM | Qwen3.8-27B full card, 5090 | −1.51 %, 6 rounds ([`gateup-occ5`](cards/gateup-occ5.card)) | Occupancy was not the gap; the probe's spill was the cost | — |
+| Row-prefetch entries for the gemvs | Qwen3.8-27B full card, 5090 | 83.92 against 86.70 tok/s, −3.21 %, 6 rounds ([`rowpf5090`](cards/rowpf5090.card)) | The row prefetch costs on GDDR7 as on the 3090; only the integrated GB10 keeps it | — |
+| Read-only no-allocate loads (`ld.global.nc.L1::no_allocate`) on the Q4_K gemv weights | Qwen3.8-27B full card, 5090 | 86.25 against 86.69 tok/s, −0.51 % ([`q4hint-na`](cards/q4hint-na.card)) | The read-only path costs more than the L1 room it frees | — |
+| Programmatic dependent launch (PDL) on 289 edges of the decode graph | Qwen3.8-27B full card, 5090 | 83.55 against 83.88 tok/s, −0.39 % ([`pdlprobe`](cards/pdlprobe.card)) | Early-launched secondary blocks hold SM slots through the primary's tail; the gap per boundary is already 0.18 µs ([`pdl-gap-5090`](cards/pdl-gap-5090.card)) | — |
+| Grid barrier in place of layer boundaries; one megakernel with `grid::sync` | CUDA decode | 0.18 µs gap a boundary on the 5090; a barrier costs ~0.72–2.4 µs (rig-log:plan-triage.md:3578, rig-log:research/sm86-closures-2026-11-20.md:90) | Nothing to remove | — |
+| Q4_K gemv: hardware f16 conversion instead of the software scale path | CUDA decode, Q4_K gemv (sm_86) | SASS 312 → 196 instructions, yet the step +0.38 % slower (3/3), the op +6.7 % (rig-log:plan-ledger.md:535) | At ~700 GB/s these kernels are not issue-bound | — |
+| Q4_K/Q5_K decode gemvs on 128-bit (`U32x4`) loads | Qwen3.6-35B-A3B, A6000 | +0.34 % ± 0.15 at depth 6, +0.34 % ± 0.10 at 4096, 6 rounds, against a +1.5..8 % band (rig-log:plan-triage.md:728) | Under the band | — |
+| QK dot on tensor-core mma in the flash kernel (`BLOOMERY_FLASH_MMA=1`) | V4.1 flash, A6000 | Slower at every depth: d6 4.339 → 6.150 ms, d4096 6.484 → 7.078 ([5acf956f5](https://github.com/midagedev/bloomery/commit/5acf956f5)) | Lever stays off | More warps per block, smaller segments with a split merge, a Q hi/lo split |
+| Fused Qwen3 gate·up SwiGLU plus the down input's q8_1 in one kernel | Qwen3 MoE decode | Decode slower ([fca817171](https://github.com/midagedev/bloomery/commit/fca817171)) | The step quantizes `h` in its own launch again | — |
+| GEMM m > 1 tile | A6000 | Both sittings under the band, the tile arm slower ([8ec672c2a](https://github.com/midagedev/bloomery/commit/8ec672c2a)) | — | — |
+| `gemm_q4k` step as a two-barrier flow on partial tiles | `gemm_q4k_moe_t512`, A6000 | Partial step 3,533 cycles, 11 % over main ([`q3gemmd-ncu-t512`](cards/q3gemmd-ncu-t512.card)) | Reverted | — |
+| Fold grid for pass-row attention at 8 rows or fewer | Qwen3.8 prompt attention | 0.308 against 0.113 ms at 8 rows (PR #753) | The grid does not fill the card | — |
+| Split-K Q3_K gemv for V4.1's `wo_b` (`BLOOMERY_Q3K_SPLIT`) and its launch thread | V4.1 decode | Undecidable; re-derived −60..−150 µs a step, 0.26–0.64 % (rig-log:plan-ledger.md:1696, [e28c7e23b](https://github.com/midagedev/bloomery/commit/e28c7e23b)) | Below the ruler; kernels deleted | — |
+| Shared-memory staging in V4.1's hc_pre batch | V4.1 hc_pre | Slower at T = 5; ptxas split the 40-load batch ([1ffa18dea](https://github.com/midagedev/bloomery/commit/1ffa18dea)) | — | — |
+| Sinkhorn on one lane in hc_pre | V4.1 hc_pre | 9× slower (rig-log:plan-triage.md:1991) | — | — |
+| Transpose-reduce in the Mamba-2 decode step | Mamba-2 decode | Reverted ([a9d0f64a5](https://github.com/midagedev/bloomery/commit/a9d0f64a5)) | The shared reduction tree pays in the prefill pass, not the decode step | — |
+| Staged shared-memory activation walk for the MXFP8 gemv at two and three columns | GB10 (DGX Spark) | 5–10 % slower at two columns, level at three; +4–7 % at four, which shipped ([ea840911c](https://github.com/midagedev/bloomery/commit/ea840911c)) | — | — |
+| Load-time engram rows arriving under the step launch (load3) | V4.1 decode | +0.07 % ± 0.63 % at depth 6, 5 rounds, against +0.75..1.06 % predicted (rig-log:plan-ledger.md:1666) | The warm wait was 112–136 µs, not 407–460, and the graph launch grew | — |
+
+### Host CPU tier and thread pool
+
+| Idea | Where | Result | Why not | Revisit if |
+|---|---|---|---|---|
+| Quantize an identical input once, found by comparing contents | CPU decode | 62.83 → 61.03 tok/s, 4 rounds all lost (rig-log:cpu-dispatch-plan.md:39) | — | Only where the input is known to be the same by structure |
+| Dispatch width limit, dynamic row distribution, malloc threshold, CPU governor | CPU decode pool | Measured and rejected (rig-log:cpu-dispatch-plan.md:59) | — | — |
+| Idle workers prefetch the next weights into the bus gaps (`idle-prefetch` branch) | CPU decode | wo span −19 %, MoE down +29 %, −9.5 % in all (rig-log:cpu-dispatch-plan.md:63) | The gap is the main thread's critical path; filling the bus slows it | — |
+| Transparent huge pages for the weight arena | CPU decode | THP 7.9 GB confirmed, no difference (rig-log:cpu-dispatch-plan.md:63) | — | — |
+| `BLOOMERY_SPIN=0` at 32 threads (one per core) | CPU pool | A loss: 4.2503 → 3.7913 in the source's table (rig-log:facts.md:57) | Spinning pays while threads ≤ cores | Oversubscribed pools only |
+| Split the fused CPU attention per row into latent halves (`BLOOMERY_ATTN_HALVES=2`) | CPU attention | depth 4096 9.87 → 10.50 ms a step, depth 1024 3.06 → 3.57 ([fa8f54bdf](https://github.com/midagedev/bloomery/commit/fa8f54bdf)) | Lever off | A key split (changes the float order) |
+| IQ1_S one-column host dot: stack loads instead of 32 `vpextrw` index extractions | Ergo 1.8 bpw host tier, znver3 | T = 32 −7 %, T = 1 −6 % ([`iqhost-ergo-kernels`](cards/iqhost-ergo-kernels.card)) | — | — |
+| Lane tail-block floor in the pool (k31lane2) | fixture ab-decode | −0.12 % ± 1.6, 6 rounds ([`k31lane-ab`](cards/k31lane-ab.card)) | Under the dispatch scatter | — |
+
+### Expert tier: paging, NVMe, memory
+
+| Idea | Where | Result | Why not | Revisit if |
+|---|---|---|---|---|
+| mlock the K3.1 host set | K3.1 bp, box NVMe | Paged picks miss 46 % against ~5 % under the page cache's LRU ([`k31-host-lock-probe`](cards/k31-host-lock-probe.card)) | The hot set needs the page cache more than the host set needs the lock | — |
+| Pinned host arena instead of anon | K3.1 bp | tg 3.30 against 3.59 tok/s, one cold request each ([`k31-arena-mem`](cards/k31-arena-mem.card)) | — | — |
+| `read_ahead_kb` 2048 on the NVMe | K3.1 bp | tg 3.30 → 1.99, −40 %; 450 → 974 GB read ([`k31-readahead-ab`](cards/k31-readahead-ab.card)) | Read-around centred on the fault wastes half of each window | — |
+| A 34 GB O_DIRECT arena instead of the mapping | K3.1 bp | tg 2.04 against 3.19–3.30 ([`k31-arena-probe`](cards/k31-arena-probe.card)) | Every miss goes to the drive; the page cache re-served most picks | — |
+| A smaller host room so the plan flips to an arena | K3.1 | 252G 3.19, 232G 3.04, 212G 2.86 tok/s ([`k31-room-sweep`](cards/k31-room-sweep.card)) | The arena's LRU reads ~1.5× the bytes of the static set | — |
+| `posix_fadvise(WILLNEED)` for the missing pieces | K3.1 mapping route | tg 3.23 against 3.19–3.30; major faults −60 %, bytes the same ([`k31-mirror-probe`](cards/k31-mirror-probe.card)) | Serial advice costs as much as it saves | — |
+| `watermark_scale_factor` 500 | K3.1 host tier | Equal to the default; no reclaim calls ([`k31-watermark-probe`](cards/k31-watermark-probe.card)) | The missing ~300 µs is not reclaim | — |
+| An unhosted churn pool for an unset residency (victims served from the file mapping) | A6000, plan a | −37.5 % ± 1.1 (40.74 against 65.14 tok/s) against +15..50 predicted ([`churn-unhosted`](cards/churn-unhosted.card)) | The pool stays hosted; unhosted is opt-in | — |
+| A prompt-start bulk hint for paged host experts | Qwen4 paged tier, 5090 | −13 % pp with memory free ([88a6cfe9e](https://github.com/midagedev/bloomery/commit/88a6cfe9e)) | Removed | — |
+| Pass prefill (default) instead of `--prefill steps` on K3.1 serve | K3.1 serve | tg 2.94 against 4.99 (passes put decode on the plan's NVMe arena floor) ([`k31-rel-serve`](cards/k31-rel-serve.card)) | README names steps for K3.1 | — |
+
+### Multi-card, node tier, link
+
+| Idea | Where | Result | Why not | Revisit if |
+|---|---|---|---|---|
+| V4.1 two-card split `bp` (A6000 + 3090) | V4.1 decode | p50 step gain 0.525 / 0.921 ms against 1.9..4.3 predicted; the card FAILed (rig-log:plan-triage.md:2124) | `break_even` stays unset | Two cards on one box again |
+| Qwen3.8 two-card `bp` | Qwen3.8 serve | 44.95 against 61.22 tok/s for the A6000 alone (rig-log:plan-triage.md:2297) | — | — |
+| Zero-copy host-mapped stores, or a whole 419 MB copy, for the tier's prompt rows | Qwen3.8-27B bp prefill, A6000 + 3090 | pp 1,229 / 1,345 against 1,483 packed ([`q38tier-ab`](cards/q38tier-ab.card)) | The 3090's mapped writes run at ~1.9 GB/s; the copy engine at ~23.5 GB/s | — |
+| K-EXAONE-2.0 with the Spark as an expert-tier node | ws + Spark over TCP | 9.59 tok/s against a 12.5..15.5 band, at the serial end ([`exaone-spark-1114`](cards/exaone-spark-1114.card)) | The node leg ran after the host leg, not under it | The node leg hidden under the host leg |
+| V4.1 with the Spark as an expert-tier node over TCP, warm | ws 5090 + GB10 | 41.2–42.5 tok/s (23.8–24.3 ms a step) against ws alone 16.5–17.5 ms ([`rdma0-node-rdma`](cards/rdma0-node-rdma.card)) | Each trip's round trip makes the node leg serial after the card front; RDMA was projected at 45–48 tok/s, still below | — |
+| K-EXAONE-2.0 with the Spark node tier over RDMA | 5090 + GB10, RDMA | +2.0 % (95 % −21.3..+25.3), unresolved ([`ergoproxy-fold`](cards/ergoproxy-fold.card)); an earlier sitting read all rows cold ([`ergoproxy-iq2xxs`](cards/ergoproxy-iq2xxs.card)) | Under the +7 % band edge; node scatter 8.5 % | A sitting with warm rows and the THREADS=31 base arm |
+| Pin the node-tier pump to a spare core | K-EXAONE node tier, RDMA | +1.5 % (−1.0..+4.0), 4 paired rounds, against a +5 % kill ([`pumppin-ab2`](cards/pumppin-ab2.card)); on top of THREADS=31 +5.7 % (−3.4..+14.8) ([`ergoproxy-w31`](cards/ergoproxy-w31.card)) | Below the kill; the pin stays opt-in | — |
+
+### Speculative decoding
+
+| Idea | Where | Result | Why not | Revisit if |
+|---|---|---|---|---|
+| n-gram drafting on the prompt set | CPU decode | 1.19 accepted a step against a 1.39 break-even (rig-log:cpu-dispatch-plan.md:60) | — | — |
+| The Markov head alone as a draft | DSpark | acc/positions 0.059–0.077 on five corpora against 0.34–0.36 break-even (rig-log:research/markov-accept-e6-report.md:3) | — | — |
+| A margin guard that re-steps wide-verify rows | Inkling 2 recall draft | No help (widemargin, PR #1235) | — | — |
+| Recall draft at depth 4,096 | Inkling 2 Mini | −8.7 % [derived from two sittings] (rig-log:plan-triage.md:3615) | — | A depth cut-off rule that turns the draft off past it |
+| Draft rotation from a seeded start on the default draft | A6000, N = 512 | n1 −1.05 % ± 0.19, n2d −0.49 ± 0.13, n2l −0.51 ± 0.31 ([`defaulton-rot-n1`](cards/defaulton-rot-n1.card)) | Rotation loses on the first request | The seed fix's follow-up card |
+| Read-once MTP verify (q35ro) | Qwen3.8-27B dense, A6000 | Undecidable: the draft did not load on the dense file ([`q35ro`](cards/q35ro.card)) | The instrument did not run the term | A run where the draft loads |
+
+### Load, serve and prompt
+
+| Idea | Where | Result | Why not | Revisit if |
+|---|---|---|---|---|
+| Load the kernel bundle on a helper thread beside the weights upload (jitovl) | GPU load | 0 gain ([3fefea9fc](https://github.com/midagedev/bloomery/commit/3fefea9fc)) | The driver serializes a same-context upload against `cuModuleLoadData` | — |
+| Cut the prompt into 256-row units (`BLOOMERY_PREFILL_CUT=256`) | Qwen3.8 prose, A6000 | decode p50 39–40 against 46 tok/s ([`prefillcut-decode`](cards/prefillcut-decode.card)) | A residency warm-up transient per cut | — |
+| Half-split ubatch overlap (ds41overlap) | V4.1 prefill | +19 ms a layer (rig-log:research/cardnext-design-report.md:65) | — | — |
+| `xstream=admit` on the prompt path while the residency word runs | MiniMax-M3.1-Flash NVFP4, A6000 + 3090 | pp512 101.82 → 88.38 (−13.2 %), pp4096 −3.7 %, against −0.5..−1 % predicted; decode +33 % ([`speed039-m31-xstream`](cards/speed039-m31-xstream.card)) | The admit lane is the suspected term; the off-arm follow-up has no recorded result | The `xstream=off` arm |
+| Hy4 split (pipelined) serving arm instead of admit | Hy4, 5090 | Warm: split wins pp4096 (499 / 455) but loses pp512 (417 / 430) and decode (40–43 / 41–48 tok/s) ([5e71effb4](https://github.com/midagedev/bloomery/commit/5e71effb4)) | Admit kept for decode and short prompts | — |
+| KV give-back reset after a long request (`--kv-giveback`) | Inkling 2 serve, 5090 | A long-then-short pair: −0.27 % wall, and the reset adds ~1.7 s to the request after the long one ([`cache046-giveback-pair`](cards/cache046-giveback-pair.card), [`cache046-giveback-pair2`](cards/cache046-giveback-pair2.card)) | Default off | The partial relay's pair |
+| Sampler: O(V) hot-bucket top-p, pure min-p prefilter | `crates/sampler` (PR #1316) | min-p peaked row main 200.5 / 216.6 / 211.1 / 171.8 µs, branch 115.6 / 254.1 / 115.5 / 243.2 µs ([`sampminp-ab`](cards/sampminp-ab.card)) | Undecidable: `sample_bench` scatters 10–42 % between processes | An instrument that holds sub-millisecond sampler timings to ~1 %. The top_k = 0 normalizer (~1 ms a call) is issue #1317 |
+
+### Metal
+
+| Idea | Where | Result | Why not | Revisit if |
+|---|---|---|---|---|
+| Bit-exact M-row mat-vec layouts that walk the weights once for three or more rows (A4, A8) | Metal mat-vec | Slower ([4c7c6b778](https://github.com/midagedev/bloomery/commit/4c7c6b778)) | The registers a thread holds | — |
+| Chunked simdgroup-MMA delta core | Metal prompt pass, M4 Pro | +1.39 % slower against −200 ms predicted (rig-log:plan-triage.md:756) | — | — |
+| A 128-slot routed experts tile | Metal prompt pass, M4 Pro | +100 ms (rig-log:plan-triage.md:756) | Threadgroup memory cuts occupancy | — |
+| One indirect command buffer replayed per token | Metal dispatch, M4 Pro | 8.31 ms both ways on a 580-dispatch chain, development evidence ([`mac-m20-dispatch`](cards/mac-m20-dispatch.card)) | — | — |
+| bloomery's own Q4_K mat-vec variant instead of llama.cpp's loop | Metal, M4 Pro | 0.91 against 0.90–0.94 of the bus ([`mac-m22a-gemv`](cards/mac-m22a-gemv.card)) | Wins only on the M1 Pro | — |
+
+## Killed by a derivation (not built)
+
+| Idea | Where | Derivation | Revisit if |
+|---|---|---|---|
+| L2 persistence window for hot tensors | GPU decode | No hot tensor fits the 6 MB L2 (rig-log:plan-ledger.md:1151) | **Open again on the 5090** (96 MB L2) |
+| FP8 KV cache, storage only | KV cache | sm_86 has no FP8 math, and e4m3 KV has the bytes of our q8_0 KV (rig-log:plan-triage.md:3574) | Only if FP8 attention math is wanted (sm_120) |
+| Q4_0 for decode speed | GPU decode | Not issue-bound (rig-log:plan-ledger.md:1151) | — |
+| Remove the −8 bias operations in `q4k_nibble` | Q4_K gemv | Removing 116 instructions made it slower, so 24 cannot win; bits change (rig-log:plan-ledger.md:535) | — |
+| Multi-stage `cp.async` (3–4 stages) for small-M GEMM | CUDA GEMM | 1 block an SM; decode ceiling Qwen3 ≤ 10.7 %, V4.1 ≤ 2.7 %, expected ~0 (rig-log:plan-triage.md:3396) | — |
+| Instruction-side GEMV tricks (CUTLASS int4 magic numbers, lop3, e2m1 LUT, epilogue scale) | CUDA GEMV | `_sel` already 579–701 GB/s on the A6000; the dp4a path has no per-element int→float (rig-log:plan-triage.md:3363) | — |
+| Flash attention with 3-stage `cp.async`, a 128-key tile and f16 VKQ | CUDA attention (sm_86) | 106,496 > 102,400 B shared; registers; bits (rig-log:research/q3flashlit-design-report.md:182) | — |
+| Attention head-group order for L2 | CUDA attention | ≈ 0, under the shadow (rig-log:research/q3flashlit-design-report.md:181) | — |
+| `token_embd` on the card | V4.1 placement | 1.32 GB VRAM = 79 experts = +0.16 ms a token, for a 10 KB H2D (rig-log:research/v41-audit-load-report.md:46) | — |
+| Router-predicted next-layer expert prefetch | host expert tier | ~5 % of the transfer hidden (external measurement) (rig-log:research/post-fused-levers.md:35) | — |
+| Cache hot experts in the 128 MB L3 | host expert tier | Working set 8× over (rig-log:research/post-fused-levers.md:36) | — |
+| IQ2-class 2.6 bpw full requantization | quantizer | PPL +9 % (rig-log:research/post-fused-levers.md:37) | — |
+| Attention on the host (MoE-Lightning) | host tier | Our KV is in VRAM; no transfer to move (rig-log:research/host-surplus.md:36) | — |
+| PowerInfer hot/cold split | host tier | Its premise hides GPU→CPU transfers; our experts run in place (rig-log:research/host-surplus.md:37) | — |
+| Verify on the CPU, draft on the GPU | speculative | CPU verify of the dense part alone is 51.8 ms (rig-log:research/host-surplus.md:27) | — |
+| KT-style L2 M-tiling in the AVX2 host kernel | host CPU kernel | Pays from m_e ≳ 110; ours is ≤ 86 (rig-log:plan-triage.md:3257) | — |
+| Split the host batch by rows | host expert tier | The whole batch is 2.1–4.0× better (rig-log:plan-triage.md:3299) | — |
+| Threadripper 3995WX in place of the host CPU | hardware | Same 8-channel DDR4 ceiling (~113 tok/s); per core ~0.65× (rig-log:research/cpu-llm-ideas.md:45) | — |
+| Qwen3-0.6B as a draft | speculative | Break-even α 0.56–0.62 (rig-log:plan-ledger.md:1151) | — |
+| ik-style verify batch (k + 1 rows a layer) on V4.1 | speculative | k = 1 24.7, k = 2 22.4 against 25.3 tok/s (rig-log:plan-ledger.md:883) | — |
+| k = 2 verify width | speculative | 25.8 tok/s at skew against 30.2 for k = 1 (rig-log:research/spec-decoding-report.md:37) | — |
+| Verify width w = 1 chosen by survival probability | speculative | ≤ +2 % (rig-log:plan-triage.md:3254) | w > 1 is a design input |
+| Resident-expert self-draft (shared + top-r) | speculative | Break-even a > 0.71 at skew; plain verify loses even at a = 1 (rig-log:research/spec-decoding-report.md:58) | A teacher-forced restricted-routing run (10k tokens) |
+| Layer-skip self-draft (SWIFT, Kangaroo, LayerSkip) | speculative | Half the layers is D ≈ 20 ms (rig-log:research/spec-decoding-report.md:59) | — |
+| Draft-head vocabulary cut and Markov W2 in bf16 | DSpark head | 0.72–0.89 ms predicted inside 0.3–1.6 ms already measured, under the ruler (rig-log:plan-triage.md:3236) | — |
+| Lighter draft heads (MXFP8, picked-row, lm_head + argmax fusion) | DSpark head | Already a Q8_0 picked-row list; probabilities need whole rows (rig-log:plan-triage.md:3204) | — |
+| V4.1 from a quant ws cannot hold, with the Spark as node tier | ws + Spark | UD-IQ3_XXS needs 233 GB of non-Engram bytes against Q3_K_M's 245: no need; UD-Q4_K_XL is parity (37.3 / 37.2 ms) ([`iq3xxs-spark`](cards/iq3xxs-spark.card)) | — |
+| A second card as expert tier for Nemotron 3.5 Lightning | A6000 box | Worth 0: the whole file fits one card ([`lightning-card32-a6000`](cards/lightning-card32-a6000.card)) | — |
+| Inkling 2 Small host-leg qdot instruction cuts | 5090 + host | ~0..+1 % [derived], under the ruler ([`iqhost-small-rows`](cards/iqhost-small-rows.card)) | — |
 
 ## Dropped in review (no timing taken)
 
 | Idea | Where | Why not |
 |---|---|---|
 | Rewrite the AVX2 qdot helpers in one `unsafe {}` with unsafe `#[target_feature]` fns | `crates/qdot` (#1318 draft) | Breaks R1, and gains nothing: the build is `target-cpu=znver3`, so the helpers already inline |
-| Parallel single-slot activation quantization (`Slot0Par`, XClaims super-block chunks) | `crates/model` ops (#1318 draft) | About 250 lines of new unsafe concurrent code. Its correctness rests on a per-type span property that qdot does not state, and the sign of its gain cannot be derived |
+| Parallel single-slot activation quantization (`Slot0Par`) | `crates/model` ops (#1318 draft) | ~250 lines of new unsafe concurrent code resting on a span property qdot does not state; the gain's sign cannot be derived |
 | `LANE_MIN_COLS` threshold on the lane path | `crates/model` (#1318 draft) | Changes the measured lane path at an unmeasured threshold |
-| `GROUP_INLINE` 16 → 64 | `crates/model` (#1318 draft) | Four times the inline stores on every group call, to spare a spill that only n_used ≥ 7 groups take |
+| `GROUP_INLINE` 16 → 64 | `crates/model` (#1318 draft) | Four times the inline stores on every group call, to spare a spill only n_used ≥ 7 groups take |
 | `ClaimState` padded to 64 B | `crates/model` (#1318 draft) | 64 times the claims memory, and a reset that touches n lines |
-| Inline hints and a split of the attention segment cores (`kq_dot_fa4`, `flash_v_accum`) | `crates/model` attn (#1318 draft) | `objdump` on main shows `flash_segment_heads` already calls neither: they are inlined |
-| One-pass safetensors header parser (`UniqueValue` visitor) | `crates/safetensors` (#1322 draft) | Under serde_json's `arbitrary_precision`, which every Metal build turns on through bloomery-serve, floats become a private number map and `parse_unique`'s f64 readers refuse; it also lost the tensor names in per-field refusals |
+| Inline hints and a split of the attention segment cores | `crates/model` attn (#1318 draft) | `objdump` on main shows `flash_segment_heads` already inlines them |
+| Splitting a `#[target_feature]` kernel body into non-inlined helpers | host kernels | 10–13 % loss (AGENTS.md; rig-log:facts.md:111) |
+| One-pass safetensors header parser | `crates/safetensors` (#1322 draft) | Under serde_json's `arbitrary_precision` (every Metal build) floats become a private map and the f64 readers refuse |
 | Inner threads and unsafe in `requant` | `crates/gguf` (#1322 draft) | Metal's loader already runs 8 workers over sites |
 
-## Held on paper (not built)
+## Held (not built)
 
-Most rows are from the V4.1 audit of 2026-12-10 (read-only, on `ed1b2c8f3`; every figure `[derived]`). Read the
-ds41fold row above first: on the 5090 the decode step is host-bound, so the card-side items below are worth
-less than their node counts say.
+Each row is as of its source's date. Check the code before acting on one: some may have landed since.
 
 | Idea | Where | Estimate | Why held | Revisit if |
 |---|---|---|---|---|
-| Overlap the prefill prologue (`plan_group` sync H2D) | DS41 `body/prefill.rs` | 2.4 % at 512, 3.7 % at 4096, if `constants.tsv`'s 77.3 µs/token still holds | That constant is stale; read `stat prefill prologue_ms` first and drop under 1 %. The ds41fold-stats run printed `prologue_ms=41.7` against `chain_ms=1566.6` for a 512-id prefill on the 5090 (recorded in that card), about 2.6 % [derived] | A prefill-focused round |
-| Decode refresh: full-image pageable sync copy | DS41 `body.rs` | About 0.07 % | Below the ruler | `params_us` above 50 µs |
-| Candidate no-op launches, 10 a step | DS41 | 0.14 % | Needs conditional graph nodes | cuda-oxide gains conditional nodes |
-| DSpark FeatureTap D2H through pageable memory | DS41 `body.rs` | — | DSpark is not the serve default | The next DSpark round: use a pinned read |
-| Router | DS41 | — | Already at the DRAM floor | — |
-| Store the Qwen3.6 MTP draft's prompt walk as one wide GEMM walk of up to 256 rows | Qwen3.6-35B-A3B prefill, A6000 | At most 0.8 % [derived] | The new 5 ms hides under the trunk at most that much ([`q36store-pp.card`](cards/q36store-pp.card)) | — |
-| index_key at 256 threads | DS41 | — | Excluded on an unverified note of a cuda-oxide sm_120a codegen issue | Someone reproduces or rules out that issue |
-| Prefetch host experts during card attention | DS41 | — | Likely killed by the byte comparison (16.85 MB a pick against L3) | — |
+| Overlap the prefill prologue (`plan_group` sync H2D) | DS41 `body/prefill.rs` | 2.4 % at 512, 3.7 % at 4096 if `constants.tsv`'s 77.3 µs/token holds | That constant is stale; the ds41fold-stats run printed `prologue_ms=41.7` against `chain_ms=1566.6` for 512 ids on the 5090, about 2.6 % [derived] | A prefill round |
+| Decode refresh: full-image pageable sync copy | DS41 `body.rs` | ~0.07 % | Below the ruler | `params_us` above 50 µs |
+| Candidate no-op launches, 10 a step | DS41 | 0.14 % | Needs conditional graph nodes | cuda-oxide gains them |
+| DSpark FeatureTap D2H through pageable memory | DS41 `body.rs` | — | DSpark is not the serve default | The next DSpark round |
+| index_key at 256 threads | DS41 | — | An unverified note of a cuda-oxide sm_120a codegen issue | Someone reproduces or rules it out |
+| Prefetch host experts during card attention | DS41 | — | Likely killed by bytes (16.85 MB a pick against L3) | — |
+| Qwen3.6 MTP draft's prompt store as one wide GEMM walk | Qwen3.6-35B-A3B, A6000 | ≤ 0.8 % [derived] ([`q36store-pp`](cards/q36store-pp.card)) | Hides at most that under the trunk | — |
+| L2 prefetch in the decode join | CUDA decode | 0.7–1.3 % (rig-log:plan-triage.md:3286) | At the ruler's edge | — |
+| `head_norm` in f32 instead of f64 | CUDA head | +1.7..2.3 % (rig-log:plan-triage.md:3278) | Needs a bit re-pin | — |
+| `launch_bounds` 2 blocks an SM | CUDA (sm_120a) | — (rig-log:plan-triage.md:3209) | Compute the wave count from `gate-ptx-spill`'s regs first | — |
+| Two-card tensor split of the serial card front | two cards | V4.1 +3..17 %, Qwen3.8 −3..+28 % [derived] (rig-log:plan-triage.md:3253) | Hangs on one inter-card reduction's latency | Two cards again; reject at ≥ 20 µs |
+| Prefill route enqueue on an SMT sibling | host prefill | +3.0..7.6 % at P = 4096 [derived] (rig-log:plan-triage.md:3294) | Behind q8_K | Read `stat prefill enqueue_ms` |
+| Registered shared-memory host arena (exllamav3 #341) | host tier swap | −0.27 ms a token V4.1 [derived] (rig-log:plan-triage.md:3251) | A design input | Registration under 0.02 s/GiB |
+| GPUDirect Storage / NVMe P2PDMA | host tier | — (rig-log:plan-triage.md:3309) | Module options and a reboot; user's call | — |
+| Draft-ahead | speculative | +0.7..3.9 % (rig-log:plan-triage.md:3287) | — | — |
+| Confidence head to skip weak drafts (`conf_proj` is loaded, unused) | DSpark | A draft wins only at p > 0.61 [derived] (rig-log:plan-triage.md:3237) | Needs confidence against acceptance measured | — |
+| Qwen3 public DFlash draft | Qwen3 | 1.04–1.31× [derived] (rig-log:plan-triage.md:3263) | Waits on s | s ≤ 0.35 |
+| Inkling 2 Mini DSpark draft on the server | Inkling 2 Mini | 8-row verify 37.5 ms against a 6.5 ms step: chat 0.35× (rig-log:plan-triage.md:3584) | The verify pass's one kernel | Verify rows shaped at step level |
+| Metal few-row `qmv_mma` (MLX) | Metal | — (rig-log:plan-triage.md:3203) | Measure `metal_matvec_time` mrow first | — |
+| Skip-softmax sparse attention | Qwen3 / V4.1 attention | Qwen3 pp4096 +1.6..5.3 % [derived] (rig-log:plan-triage.md:3245) | Changes the output; the user's call | — |
+| Tiered requant of Qwen3.8 (hot experts at more bits) | quantizer | 23 → 79–92 tok/s on 3×3090, KLD 0.045 → 0.091 (rig-log:plan-triage.md:2057) | Doubles KLD | Only as a separate, marked file |
+| Expert pruning (REAP), shared bases (MoBE), PagedMoE precision, HOBBIT miss policy | expert storage | — (rig-log:plan-triage.md:3178–3190) | Storage only, or waits on the miss rate | The miss rate measured |
+| Two streams in one pass on Qwen3.6 | Qwen3.6-35B-A3B, A6000 | +32..48 % [derived] ([`q36rows-pass`](cards/q36rows-pass.card)) | The runner refused `GEN_SLOTS` on that file | — |
