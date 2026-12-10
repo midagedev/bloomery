@@ -941,6 +941,52 @@ fn same_as_frozen(
     assert_eq!(got, want, "drawn id: {}", what());
 }
 
+/// A long top_k = 0 row whose top_p sits on a prefix's mass, closer than the normalizer's
+/// bounds can tell, so the call sums the reference's normalizer over every candidate: min-p
+/// cuts candidates that carry weight, so a normalizer over its survivors alone would cut
+/// elsewhere.
+#[test]
+fn a_top_p_on_a_prefix_mass_cuts_as_the_frozen_chain() {
+    const N: usize = 4096;
+    let mut g = Gen(11);
+    let mut found = 0;
+    for r in 0..400u64 {
+        let row = g.normal_row(N, 2.0);
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let z: f64 = row.iter().map(|&l| f64::from(l - max).exp()).sum();
+        let min_p = 0.05f32;
+        let floor = max + min_p.ln();
+        let cut: f64 = row
+            .iter()
+            .filter(|&&l| l < floor)
+            .map(|&l| f64::from(l - max).exp())
+            .sum();
+        assert!(cut > 1e-3 * z, "row {r}: min-p cuts too little weight");
+        let mut mass = 0.0;
+        let on = best_first(&row)
+            .iter()
+            .take_while(|c| c.1 >= floor)
+            .find_map(|&(_, l)| {
+                mass += f64::from(l - max).exp() / z;
+                let t = mass as f32;
+                ((f64::from(t) - mass).abs() <= 1e-10 * mass && t < 1.0).then_some(t)
+            });
+        let Some(top_p) = on else { continue };
+        let p = SamplerParams {
+            top_k: 0,
+            top_p,
+            min_p,
+            ..open(r)
+        };
+        let (mut s, mut f) = (sampler(p), frozen::Chain::new(p));
+        same_as_frozen(&mut s, &mut f, &row, &[], || {
+            format!("row {r}, top_p {top_p}")
+        });
+        found += 1;
+    }
+    assert!(found >= 3, "only {found} rows put top_p on a prefix's mass");
+}
+
 #[test]
 fn the_chain_is_its_frozen_form() {
     const RANDOM_ROWS: u64 = 1500;

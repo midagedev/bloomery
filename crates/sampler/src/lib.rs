@@ -25,6 +25,7 @@ use std::fmt;
 mod chain;
 mod dry;
 mod extras;
+mod norm;
 
 pub use extras::{Breakers, Dry, Extras, Mirostat, Stage};
 
@@ -158,7 +159,7 @@ pub struct Sampler {
     // XTC's coin, a stream of its own.
     xtc_rng: Xoshiro256,
     dry: dry::Scratch,
-    // Scratch of the chain's stages.
+    // Scratch of the chain's stages; `tmp` is also the plain chain's min-p survivors.
     prob: Vec<f64>,
     order: Vec<usize>,
     tmp: Vec<Candidate>,
@@ -467,8 +468,11 @@ impl Sampler {
     /// `llama_sample_top_p_impl`) reaches `top_p`, min-p the ones whose logit
     /// is `>= max + ln(min_p)` (`llama_sample_min_p_impl`, sorted path). The
     /// chain's answer is the shorter prefix, so min-p filters first and only
-    /// its survivors are sorted; top-p's normalizer is summed before that
-    /// over every top-k survivor, so its cut is the one the reference makes.
+    /// its survivors are sorted; top-p's normalizer is the one over every
+    /// top-k survivor, so its cut is the one the reference makes. Beside a
+    /// min-p cut over [`norm::BRACKET_MIN`] candidates or more the normalizer
+    /// is bounded instead of summed, and summed only for a cut its bounds
+    /// cannot decide ([`norm`]).
     fn top_p_min_p(&mut self) {
         let p = self.params;
         let max = self
@@ -483,8 +487,12 @@ impl Sampler {
             self.cand.extend(best);
             return;
         }
+        if p.top_p < 1.0 && p.min_p > 0.0 && self.cand.len() >= norm::BRACKET_MIN {
+            self.top_p_min_p_bracketed(max);
+            return;
+        }
         let top_p = p.top_p < 1.0;
-        let norm: f64 = if top_p {
+        let total: f64 = if top_p {
             self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum()
         } else {
             0.0
@@ -495,18 +503,31 @@ impl Sampler {
         }
         self.cand.sort_unstable_by(best_first);
         if top_p {
-            let target = f64::from(p.top_p);
-            let mut mass = 0.0;
-            let mut keep = self.cand.len();
-            for (i, c) in self.cand.iter().enumerate() {
-                mass += weight(c.logit, max, 1.0) / norm;
-                if mass >= target {
-                    keep = i + 1;
-                    break;
-                }
-            }
+            let keep = norm::keep(&self.cand, max, f64::from(p.top_p), total);
             self.cand.truncate(keep);
         }
+    }
+
+    /// [`top_p_min_p`](Self::top_p_min_p) for a long list beside min-p: the normalizer
+    /// bounded instead of summed ([`norm`]), and summed only for a cut its bounds cannot
+    /// decide. The min-p survivors go to `tmp`, so `cand` keeps the order the reference sums
+    /// its normalizer in. Kept out of line: the short lists' path stays as it was.
+    #[inline(never)]
+    fn top_p_min_p_bracketed(&mut self, max: f32) {
+        let p = self.params;
+        let target = f64::from(p.top_p);
+        let floor = max + p.min_p.ln();
+        let bracket = norm::Bracket::of(&self.cand, max);
+        self.tmp.clear();
+        self.tmp
+            .extend(self.cand.iter().copied().filter(|c| c.logit >= floor));
+        self.tmp.sort_unstable_by(best_first);
+        let keep = norm::keep_bracketed(&self.tmp, max, target, bracket).unwrap_or_else(|| {
+            let total = self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum();
+            norm::keep(&self.tmp, max, target, total)
+        });
+        self.cand.clear();
+        self.cand.extend_from_slice(&self.tmp[..keep]);
     }
 
     /// Temperature, softmax and a seeded draw over the sorted survivors

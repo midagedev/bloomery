@@ -1,0 +1,36 @@
+# Derivation [derived]: issue #1317's per-pass table (ws, 8893fb51b, sampler equal to main) prices a top_k = 0
+# call with top_p 0.95 + min_p 0.05 on V = 151,936 at ~1,042 us (peaked) / ~1,144 us (flat) in the normalizer
+# alone, of ~1,200 / ~1,950 us a call. The branch bounds the normalizer in one vectorizable pass
+# (~151,936 polynomial f64 exponentials, a few cycles each against libm's ~7 ns) and sums the exact one only for
+# a cut the bounds cannot decide: about -1,000 us of ~1,200 on the peaked row.
+kind: ab
+question: does bounding top-p's normalizer instead of summing it (perf/sampler-norm-bracket) make a top_k = 0,
+  top_p + min_p call faster than main's?
+term: Sampler::sample median us per call, (iii) top_p 0.95 + min_p 0.05, k 0, peaked row, V = 151936, warm rows:
+  the after column of examples/sample_bench's before/after table, ws (Ryzen host)
+unit: %
+predict: -90..-55
+rounds: 4
+condition: one lease (lease-hold.sh), main's sample_bench (the ds41depth tree, sampler equal to main) and the
+  branch's run alternately, order swapped each round, each a whole process; nothing else timed on the box
+decide-in: the PR body quotes the per-round values with the flat row and the k 40 rows beside them, no band for
+  those
+decide-below: a gain beyond 90 %: check the bench's survivor check stayed clean before quoting
+decide-above: under 55 % or a loss: read the per-pass columns of both arms; quote the measured value and drop
+  the speed claim
+# Result (2026-12-10, ws, lease-hold, 4 rounds alternating, the after column of the interleaved table, warm, us).
+# A peer's engram queue ran a bloomery-serve (435-609 % CPU) on the box through all three sittings, outside the
+# lease: the card's "nothing else timed" condition is broken; the frozen-copy before column stayed within 1 % in
+# both arms. Sitting 3 (head 2223900e3, the bracket out of line), main / head per round:
+#   (iii) peaked V=151936  726.1/275.0 724.9/275.4 726.2/270.9 721.8/270.8  -62.3 % (-62.0..-62.7)  in band
+#   (iii) flat   V=151936  1230.0/743.6 1234.8/743.6 1229.8/740.5 1227.1/742.5  -39.7 %
+#   (iii) peaked V=154880  -62.4 %;  (i) defaults k40 peaked -0.9 %, flat -1.4 %;  (ii) k40 only -0.7 %;
+#   (iv) min_p only +0.2 %
+# Sittings 1 and 2 (c1d907747, then the 1,024-candidate floor inline) read (iii) peaked -63.1 % and -62.4 % but the
+# k 40 rows +3.3..+4.6 %, a path they never took: the bracket path moved out of line (#[inline(never)]) and the
+# short lists' path back to main's text, which sitting 3 reads level.
+# Sitting 4 (head 8545b070b, review: one cut loop norm::keep for both paths; the peer's bloomery-serve still on the
+# box), main / head per round: (iii) peaked V=151936 722.0/270.8 722.2/270.7 725.8/270.7 726.2/270.7 -62.6 %
+# (-62.5..-62.7); (iii) flat -39.9 %; (iii) peaked V=154880 -62.5 %; (i) k40 peaked -0.7 % (-0.5..-1.0), flat
+# -2.4 % (one round -6.6); (ii) k40 only peaked -3.0 %, flat +0.2 % (single rounds of +/-5 % at 40 us both ways);
+# (iv) +0.1 %. The k 40 rows stay level.
