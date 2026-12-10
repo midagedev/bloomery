@@ -32,10 +32,11 @@ use serde_json::{Map, Number, Value};
 
 use crate::Error;
 use crate::answer::{
-    confidence_choice, confidence_score, expected_level, expected_rating, softmax_averaged,
+    confidence_choice, confidence_score, expected_level, expected_rating, median_level,
+    softmax_averaged,
 };
 use crate::json::Json;
-use crate::request::{Kind, Opt, Request, Rules};
+use crate::request::{Kind, Opt, Question, Request, Rules};
 use crate::rows::output_rows;
 
 /// The most labels a model has: llama.cpp keeps the first 255 single-token codes.
@@ -197,12 +198,20 @@ impl Temperatures {
     /// A question's temperature: `<type>.<bucket>` when the file has it, else `<type>`, else 1.
     #[must_use]
     pub fn of(&self, policy: &Policy, kind: Kind, n_options: usize) -> f32 {
+        self.for_kind(kind, (policy.bucket)(n_options))
+    }
+
+    pub(crate) fn for_kind(&self, kind: Kind, bucket: &str) -> f32 {
         let word = kind.word();
-        let bucketed = format!("{word}.{}", (policy.bucket)(n_options));
+        let bucketed = format!("{word}.{bucket}");
         [bucketed.as_str(), word]
             .into_iter()
             .find_map(|name| self.0.get(name).copied())
             .unwrap_or(1.0)
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<f32> {
+        self.0.get(name).copied()
     }
 }
 
@@ -260,12 +269,7 @@ impl LabelModel {
         split: &Split,
         encode: impl FnMut(&str) -> Vec<u32>,
     ) -> Result<LabelModel, Error> {
-        let source = split
-            .value(TEMPLATE_KEY)
-            .and_then(gguf::Value::as_str)
-            .ok_or_else(|| Error::Label(format!("the model file has no {TEMPLATE_KEY}")))?;
-        let template = ChatTemplate::parse(source)
-            .map_err(|e| Error::Label(format!("{TEMPLATE_KEY} does not parse: {e}")))?;
+        let template = read_template(split)?;
         let width = split
             .arch_get_u64("embedding_length")
             .and_then(|w| usize::try_from(w).ok())
@@ -369,39 +373,20 @@ impl LabelModel {
     /// variant's order, the labels by display position), no images; every object's keys sorted when
     /// the policy says so.
     fn input(&self, req: &Request, a: &Asked, variant: usize) -> Result<Map<String, Value>, Error> {
-        let q = &req.questions[a.question];
-        let sort = self.policy.sort_keys;
-        let n = a.options.len();
-        let options = (0..n)
-            .map(|i| {
-                let opt = &a.options[if variant == 0 { i } else { n - 1 - i }];
-                let mut o = Map::new();
-                o.insert("key".into(), Value::String(opt.id.clone()));
-                o.insert(
-                    "description".into(),
-                    opt.description
-                        .as_ref()
-                        .map_or(Ok(Value::Null), |d| to_value(d, sort))?,
-                );
-                o.insert(
-                    "label".into(),
-                    Value::String(self.labels.text(i).to_owned()),
-                );
-                Ok(Value::Object(sorted(o, sort)))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let mut input = Map::new();
-        input.insert("id".into(), Value::String(q.id.clone()));
-        input.insert("type".into(), Value::String(q.kind.word().to_owned()));
-        input.insert(
-            "instructions".into(),
-            q.instructions
-                .as_ref()
-                .map_or(Ok(Value::Null), |v| to_value(v, sort))?,
-        );
-        input.insert("state".into(), to_value(&req.state, sort)?);
-        input.insert("options".into(), Value::Array(options));
-        let mut input = sorted(input, sort);
+        let options = (0..a.options.len()).map(|i| {
+            let at = if variant == 0 {
+                i
+            } else {
+                a.options.len() - 1 - i
+            };
+            (&a.options[at], self.labels.text(i))
+        });
+        let mut input = template_input(
+            &req.questions[a.question],
+            &req.state,
+            options,
+            self.policy.sort_keys,
+        )?;
         input.insert("images".into(), Value::Array(Vec::new()));
         Ok(input)
     }
@@ -467,7 +452,16 @@ impl LabelModel {
             let t = self.temperatures.of(&self.policy, q.kind, a.options.len());
             out.push((
                 q.id.clone(),
-                self.answer(q.kind, a, &softmax_averaged(mine, t)?),
+                format_answer(
+                    q.kind,
+                    &a.options,
+                    &softmax_averaged(mine, t)?,
+                    if self.policy.noul_ratings.is_some() {
+                        Readout::RatingScale
+                    } else {
+                        Readout::ExpectedLevel
+                    },
+                ),
             ));
         }
         if at != scores.len() {
@@ -477,65 +471,6 @@ impl LabelModel {
             )));
         }
         Ok(Json::Object(out))
-    }
-
-    /// One answer of its probabilities (`format_answer`), the keys in llama.cpp's order.
-    fn answer(&self, kind: Kind, a: &Asked, probs: &[f64]) -> Json {
-        let num = Json::Float;
-        let word = |s: &str| ("type".to_owned(), Json::Str(s.to_owned()));
-        let table = || {
-            Json::Object(
-                a.options
-                    .iter()
-                    .zip(probs)
-                    .map(|(o, p)| (o.id.clone(), num(*p)))
-                    .collect(),
-            )
-        };
-        let body = match kind {
-            Kind::Noul => {
-                let noul = if self.policy.noul_ratings.is_some() {
-                    expected_rating(probs)
-                } else {
-                    a.options
-                        .iter()
-                        .zip(probs)
-                        .find(|(o, _)| o.id == "true")
-                        .map_or(0.0, |(_, p)| *p)
-                };
-                vec![word("noul"), ("noul".to_owned(), num(noul))]
-            }
-            Kind::Choice => {
-                let mut best = 0;
-                for (i, p) in probs.iter().enumerate() {
-                    if *p > probs[best] {
-                        best = i;
-                    }
-                }
-                vec![
-                    word("choice"),
-                    ("choice".to_owned(), Json::Str(a.options[best].id.clone())),
-                    ("probabilities".to_owned(), table()),
-                    ("confidence".to_owned(), num(confidence_choice(probs))),
-                ]
-            }
-            Kind::Score => vec![
-                word("score"),
-                ("score".to_owned(), num(expected_level(probs))),
-                (
-                    "legend".to_owned(),
-                    Json::Object(
-                        a.options
-                            .iter()
-                            .map(|o| (o.id.clone(), o.description.clone().unwrap_or(Json::Null)))
-                            .collect(),
-                    ),
-                ),
-                ("probabilities".to_owned(), table()),
-                ("confidence".to_owned(), num(confidence_score(probs))),
-            ],
-        };
-        Json::Object(body)
     }
 
     /// The response body: the server's name for the model, the answers, and the prompts' token count.
@@ -556,6 +491,143 @@ impl LabelModel {
             ),
         ])
     }
+}
+
+/// Which scale a label model uses for its SystemOne answers.
+#[derive(Clone, Copy)]
+pub(crate) enum Readout {
+    RatingScale,
+    ExpectedLevel,
+    MedianLevel,
+}
+
+/// One answer of its probabilities (`format_answer`), the keys in llama.cpp's order.
+pub(crate) fn format_answer(kind: Kind, options: &[Opt], probs: &[f64], readout: Readout) -> Json {
+    let num = Json::Float;
+    let word = |s: &str| ("type".to_owned(), Json::Str(s.to_owned()));
+    let table = || {
+        Json::Object(
+            options
+                .iter()
+                .zip(probs)
+                .map(|(o, p)| (o.id.clone(), num(*p)))
+                .collect(),
+        )
+    };
+    let body = match kind {
+        Kind::Noul => {
+            let noul = if matches!(readout, Readout::RatingScale) {
+                expected_rating(probs)
+            } else {
+                options
+                    .iter()
+                    .zip(probs)
+                    .find(|(o, _)| o.id == "true")
+                    .map_or(0.0, |(_, p)| *p)
+            };
+            vec![word("noul"), ("noul".to_owned(), num(noul))]
+        }
+        Kind::Choice => {
+            let mut best = 0;
+            for (i, p) in probs.iter().enumerate() {
+                if *p > probs[best] {
+                    best = i;
+                }
+            }
+            vec![
+                word("choice"),
+                ("choice".to_owned(), Json::Str(options[best].id.clone())),
+                ("probabilities".to_owned(), table()),
+                (
+                    "confidence".to_owned(),
+                    num(if matches!(readout, Readout::MedianLevel) {
+                        probs[best]
+                    } else {
+                        confidence_choice(probs)
+                    }),
+                ),
+            ]
+        }
+        Kind::Score => vec![
+            word("score"),
+            (
+                "score".to_owned(),
+                num(if matches!(readout, Readout::MedianLevel) {
+                    median_level(probs) as f64
+                } else {
+                    expected_level(probs)
+                }),
+            ),
+            (
+                "legend".to_owned(),
+                Json::Object(
+                    options
+                        .iter()
+                        .map(|o| (o.id.clone(), o.description.clone().unwrap_or(Json::Null)))
+                        .collect(),
+                ),
+            ),
+            ("probabilities".to_owned(), table()),
+            (
+                "confidence".to_owned(),
+                num(if matches!(readout, Readout::MedianLevel) {
+                    probs.iter().copied().fold(0.0, f64::max)
+                } else {
+                    confidence_score(probs)
+                }),
+            ),
+        ],
+    };
+    Json::Object(body)
+}
+
+pub(crate) fn read_template(split: &Split) -> Result<ChatTemplate, Error> {
+    let source = split
+        .value(TEMPLATE_KEY)
+        .and_then(gguf::Value::as_str)
+        .ok_or_else(|| Error::Label(format!("the model file has no {TEMPLATE_KEY}")))?;
+    ChatTemplate::parse(source)
+        .map_err(|e| Error::Label(format!("{TEMPLATE_KEY} does not parse: {e}")))
+}
+
+/// The label-model template inputs in wire order, before adding media placeholders.
+pub(crate) fn template_input<'a>(
+    question: &Question,
+    state: &Json,
+    options: impl Iterator<Item = (&'a Opt, &'a str)>,
+    sort: bool,
+) -> Result<Map<String, Value>, Error> {
+    let options = options
+        .map(|(opt, label)| {
+            let mut values = Map::new();
+            values.insert("key".into(), Value::String(opt.id.clone()));
+            values.insert(
+                "description".into(),
+                opt.description
+                    .as_ref()
+                    .map_or(Ok(Value::Null), |d| to_value(d, sort))?,
+            );
+            values.insert("label".into(), Value::String(label.to_owned()));
+            Ok(Value::Object(sorted(values, sort)))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    let mut input = Map::new();
+    input.insert("id".into(), Value::String(question.id.clone()));
+    input.insert(
+        "type".into(),
+        Value::String(question.kind.word().to_owned()),
+    );
+    input.insert(
+        "instructions".into(),
+        question
+            .instructions
+            .as_ref()
+            .map_or(Ok(Value::Null), |v| to_value(v, sort))?,
+    );
+    input.insert("state".into(), to_value(state, sort)?);
+    input.insert("options".into(), Value::Array(options));
+    Ok(sorted(input, sort))
 }
 
 /// `map` with its keys in byte order when `sort`, as llama.cpp's `std::map` gives them.

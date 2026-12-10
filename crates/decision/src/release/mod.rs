@@ -2,7 +2,8 @@
 //! context its prompts fill, the backbone architectures it reads the hidden states of, and how a
 //! model file says it holds the model's head. One module a model: [`clef`] is a joint head over a
 //! Qwen3.5 backbone (a head file, or llama.cpp's Clef layout of the file), [`lev`] a label readout of
-//! the file's own language-model head. The server's own table holds one row of these a model.
+//! the file's own language-model head, and [`d1`] a packed label readout over LFM3.
 
 pub mod clef;
+pub mod d1;
 pub mod lev;
