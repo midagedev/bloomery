@@ -224,6 +224,42 @@ pub(super) mod tests {
         load(tag, keys(), &tensors()).expect("the header reads")
     }
 
+    #[test]
+    fn the_causal_reader_refuses_d1_and_noncausal_headers_by_name() {
+        let mut d1 = keys();
+        d1.extend([
+            ("decision.type", V::Str("lfm3-d1")),
+            ("attention.causal", V::Bool(false)),
+        ]);
+        let file = tensors();
+        let err = load("lfm3-d1", d1, &file).expect_err("d1");
+        assert!(
+            err.contains("lfm3.decision.type") && err.contains("lfm3-d1"),
+            "{err}"
+        );
+
+        let mut malformed = keys();
+        malformed.push(("decision.type", V::U32(7)));
+        let err =
+            load("lfm3-invalid-decision", malformed, &file).expect_err("non-string decision type");
+        assert!(
+            err.contains("lfm3.decision.type") && err.contains("not a string"),
+            "{err}"
+        );
+
+        let mut noncausal = keys();
+        noncausal.push(("attention.causal", V::Bool(false)));
+        let err = load("lfm3-noncausal", noncausal, &file).expect_err("non-causal");
+        assert!(
+            err.contains("lfm3.attention.causal") && err.contains("false"),
+            "{err}"
+        );
+
+        let mut causal = keys();
+        causal.push(("attention.causal", V::Bool(true)));
+        load("lfm3-causal", causal, &file).expect("explicit causal attention reads");
+    }
+
     fn set_key(kv: &mut [(&str, V)], key: &str, value: V) {
         let row = kv.iter_mut().find(|(k, _)| *k == key).expect(key);
         row.1 = value;

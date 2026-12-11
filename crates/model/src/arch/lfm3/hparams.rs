@@ -15,8 +15,8 @@ use super::names::{
 use super::roles;
 use crate::arch::classify::rope_factors;
 use crate::arch::{
-    check_kv, dims_agree, finite_positive, metadata, mul, n_vocab, per_layer_bool, per_layer_count,
-    plain_rope, positive,
+    check_kv, dims_agree, finite_positive, meta_bool, meta_str, metadata, mul, n_vocab,
+    per_layer_bool, per_layer_count, plain_rope, positive,
 };
 use crate::placement::PlacementError;
 
@@ -76,8 +76,26 @@ impl Hparams {
     /// Every value from `split`'s headers. A missing required key, a per-layer array of the
     /// wrong length, a layer whose tensors disagree with the arrays, a tensor of other dims than
     /// the keys give, or a rope factor table that is not one value a pair is an error naming the
-    /// key or the tensor.
+    /// key or the tensor. The causal reader also refuses d1 and explicit non-causal attention.
     pub fn read(split: &Split) -> Result<Hparams, PlacementError> {
+        let decision = "decision.type";
+        if split.value(&split.arch_key(decision)).is_some()
+            && meta_str(split, decision)? == "lfm3-d1"
+        {
+            return Err(metadata(
+                split,
+                decision,
+                "is lfm3-d1; the d1 decision model needs non-causal full attention",
+            ));
+        }
+        let causal = "attention.causal";
+        if split.value(&split.arch_key(causal)).is_some() && !meta_bool(split, causal)? {
+            return Err(metadata(
+                split,
+                causal,
+                "is false; this LFM3 reader requires causal attention",
+            ));
+        }
         let n_layer = positive(split, "block_count")?;
         let n_embd = positive(split, "embedding_length")?;
         let n_ctx = positive(split, "context_length")?;
