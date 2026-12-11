@@ -1,10 +1,11 @@
 //! The decision models' requests, heads and answers: a SystemOne request validated, the backbone's
-//! hidden states turned into per-option scores, and the scores into the SystemOne response body. Two
-//! kinds of model run, and the crate is pure host code. A joint head ([`head`], [`encode`]) is Clef's
+//! hidden states turned into per-option scores, and the scores into the SystemOne response body. The
+//! crate is pure host code. A joint head ([`head`], [`encode`]) is Clef's
 //! (Cloudflare's): one prompt holds every question, and a head of its own reads the backbone's
 //! hidden states at each option's tokens. A label readout ([`label`]) is lev's, and the family's
 //! (nimble, pplx-decider, OpenJev): one prompt a question variant from the model's own `systemone`
-//! template, the answer the language-model head's logits at label tokens.
+//! template, the answer the language-model head's logits at label tokens. [`d1`] packs questions
+//! after one state and reads groups of label tokens at each question's position.
 //!
 //! [`json`] reads a request as Python does, [`render`] writes JSON as Python does, [`request`]
 //! validates (under the model's [`request::Rules`]), [`encode`] builds Clef's ids, [`head`] runs Clef's head
@@ -15,6 +16,7 @@
 //! [`release`] holds what a server needs to seat each model.
 
 pub mod answer;
+pub mod d1;
 pub mod encode;
 pub mod generative;
 pub mod gguf_head;

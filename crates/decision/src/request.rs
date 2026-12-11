@@ -118,79 +118,11 @@ impl Request {
 
     /// Validate a parsed request body under `rules`.
     pub fn from_json_with(body: &Json, rules: &Rules) -> Result<Request, Error> {
-        let Json::Object(_) = body else {
-            return Err(Error::Request(format!(
-                "the body is {}, not an object",
-                body.kind()
-            )));
-        };
-        let Some(state) = body.get("state") else {
-            return Err(Error::Request("state is required".into()));
-        };
+        let state = request_state(body)?;
         if rules.strict && *state == Json::Null {
             return Err(Error::Request("state is required, and is not null".into()));
         }
-        let questions = match body.get("questions") {
-            Some(Json::Object(q)) if !q.is_empty() => q,
-            _ => return Err(Error::Request("at least one question is required".into())),
-        };
-        let mut out = Vec::with_capacity(questions.len());
-        for (id, q) in questions {
-            let Json::Object(_) = q else {
-                return Err(Error::Question {
-                    id: id.clone(),
-                    what: format!("the question is {}, not an object", q.kind()),
-                });
-            };
-            let kind = match q.get("type").and_then(Json::as_str) {
-                Some("noul") => Kind::Noul,
-                Some("choice") => Kind::Choice,
-                Some("score") => Kind::Score,
-                _ => {
-                    return Err(Error::Question {
-                        id: id.clone(),
-                        what: "type must be noul, choice, or score".into(),
-                    });
-                }
-            };
-            let criteria = q.get("criteria").cloned();
-            if rules.strict {
-                strict_checks(id, kind, q.get("instructions"), criteria.as_ref())?;
-            }
-            if kind != Kind::Noul && !criteria.as_ref().is_some_and(Json::truthy) {
-                return Err(Error::Question {
-                    id: id.clone(),
-                    what: "criteria must not be empty".into(),
-                });
-            }
-            let shape_ok = match (kind, &criteria) {
-                (Kind::Choice, Some(Json::Object(_))) | (Kind::Score, Some(Json::Array(_))) => true,
-                (Kind::Noul, None | Some(Json::Object(_))) => true,
-                (Kind::Noul, Some(c)) => !c.truthy(),
-                _ => false,
-            };
-            if !shape_ok {
-                let want = match kind {
-                    Kind::Noul => "an object (overriding true or false), or empty",
-                    Kind::Choice => "an object of option id to description",
-                    Kind::Score => "an array of level descriptions",
-                };
-                return Err(Error::Question {
-                    id: id.clone(),
-                    what: format!(
-                        "{} criteria must be {want}, not {}",
-                        kind.word(),
-                        criteria.as_ref().map_or("absent", Json::kind)
-                    ),
-                });
-            }
-            out.push(Question {
-                id: id.clone(),
-                kind,
-                instructions: q.get("instructions").filter(|v| **v != Json::Null).cloned(),
-                criteria,
-            });
-        }
+        let questions = parse_questions(body, rules)?;
         let (images, state) = take_images(body, state)?;
         if body.get("videos").is_some_and(Json::truthy) {
             return Err(Error::NotSupported(
@@ -200,10 +132,86 @@ impl Request {
         }
         Ok(Request {
             state,
-            questions: out,
+            questions,
             images,
         })
     }
+}
+
+pub(crate) fn request_state(body: &Json) -> Result<&Json, Error> {
+    if !matches!(body, Json::Object(_)) {
+        return Err(Error::Request(format!(
+            "the body is {}, not an object",
+            body.kind()
+        )));
+    }
+    body.get("state")
+        .ok_or_else(|| Error::Request("state is required".into()))
+}
+
+pub(crate) fn parse_questions(body: &Json, rules: &Rules) -> Result<Vec<Question>, Error> {
+    let questions = match body.get("questions") {
+        Some(Json::Object(q)) if !q.is_empty() => q,
+        _ => return Err(Error::Request("at least one question is required".into())),
+    };
+    let mut out = Vec::with_capacity(questions.len());
+    for (id, q) in questions {
+        let Json::Object(_) = q else {
+            return Err(Error::Question {
+                id: id.clone(),
+                what: format!("the question is {}, not an object", q.kind()),
+            });
+        };
+        let kind = match q.get("type").and_then(Json::as_str) {
+            Some("noul") => Kind::Noul,
+            Some("choice") => Kind::Choice,
+            Some("score") => Kind::Score,
+            _ => {
+                return Err(Error::Question {
+                    id: id.clone(),
+                    what: "type must be noul, choice, or score".into(),
+                });
+            }
+        };
+        let criteria = q.get("criteria").cloned();
+        if rules.strict {
+            strict_checks(id, kind, q.get("instructions"), criteria.as_ref())?;
+        }
+        if kind != Kind::Noul && !criteria.as_ref().is_some_and(Json::truthy) {
+            return Err(Error::Question {
+                id: id.clone(),
+                what: "criteria must not be empty".into(),
+            });
+        }
+        let shape_ok = match (kind, &criteria) {
+            (Kind::Choice, Some(Json::Object(_))) | (Kind::Score, Some(Json::Array(_))) => true,
+            (Kind::Noul, None | Some(Json::Object(_))) => true,
+            (Kind::Noul, Some(c)) => !c.truthy(),
+            _ => false,
+        };
+        if !shape_ok {
+            let want = match kind {
+                Kind::Noul => "an object (overriding true or false), or empty",
+                Kind::Choice => "an object of option id to description",
+                Kind::Score => "an array of level descriptions",
+            };
+            return Err(Error::Question {
+                id: id.clone(),
+                what: format!(
+                    "{} criteria must be {want}, not {}",
+                    kind.word(),
+                    criteria.as_ref().map_or("absent", Json::kind)
+                ),
+            });
+        }
+        out.push(Question {
+            id: id.clone(),
+            kind,
+            instructions: q.get("instructions").filter(|v| **v != Json::Null).cloned(),
+            criteria,
+        });
+    }
+    Ok(out)
 }
 
 /// [`Rules::strict`]'s checks on one question.
@@ -261,15 +269,41 @@ fn take_images(body: &Json, state: &Json) -> Result<(Vec<String>, Json), Error> 
         images.push(url.to_owned());
         Ok(())
     };
-    match body.get("images") {
+    read_media_array(body, "images", &mut load)?;
+    let state = take_message_media(state, |part| {
+        let image = part
+            .get("image_url")
+            .filter(|_| part.get("type").and_then(Json::as_str) == Some("image_url"));
+        if let Some(image) = image {
+            load(image.get("url").unwrap_or(image))?;
+        }
+        Ok(image.is_some())
+    })?;
+    Ok((images, state))
+}
+
+pub(crate) fn read_media_array(
+    body: &Json,
+    key: &str,
+    mut load: impl FnMut(&Json) -> Result<(), Error>,
+) -> Result<(), Error> {
+    match body.get(key) {
         None | Some(Json::Null) => {}
         Some(Json::Array(urls)) => {
             for url in urls {
                 load(url)?;
             }
         }
-        Some(_) => return Err(Error::Request("\"images\" must be an array".into())),
+        Some(_) => return Err(Error::Request(format!("\"{key}\" must be an array"))),
     }
+    Ok(())
+}
+
+/// Removes each message content part that `take` accepts, preserving every other key and part.
+pub(crate) fn take_message_media(
+    state: &Json,
+    mut take: impl FnMut(&Json) -> Result<bool, Error>,
+) -> Result<Json, Error> {
     let wrapped = state.get("messages").is_some();
     let messages = if wrapped {
         state.get("messages")
@@ -277,7 +311,7 @@ fn take_images(body: &Json, state: &Json) -> Result<(Vec<String>, Json), Error> 
         Some(state)
     };
     let Some(Json::Array(messages)) = messages else {
-        return Ok((images, state.clone()));
+        return Ok(state.clone());
     };
     let mut kept = Vec::with_capacity(messages.len());
     for msg in messages {
@@ -287,12 +321,8 @@ fn take_images(body: &Json, state: &Json) -> Result<(Vec<String>, Json), Error> 
         };
         let mut content = Vec::with_capacity(parts.len());
         for part in parts {
-            let image = part
-                .get("image_url")
-                .filter(|_| part.get("type").and_then(Json::as_str) == Some("image_url"));
-            match image {
-                Some(image) => load(image.get("url").unwrap_or(image))?,
-                None => content.push(part.clone()),
+            if !take(part)? {
+                content.push(part.clone());
             }
         }
         let pairs = pairs
@@ -305,7 +335,7 @@ fn take_images(body: &Json, state: &Json) -> Result<(Vec<String>, Json), Error> 
         kept.push(Json::Object(pairs));
     }
     if !wrapped {
-        return Ok((images, Json::Array(kept)));
+        return Ok(Json::Array(kept));
     }
     let Json::Object(pairs) = state else {
         unreachable!("a state with a `messages` key is an object")
@@ -317,7 +347,7 @@ fn take_images(body: &Json, state: &Json) -> Result<(Vec<String>, Json), Error> 
             _ => (k.clone(), v.clone()),
         })
         .collect();
-    Ok((images, Json::Object(pairs)))
+    Ok(Json::Object(pairs))
 }
 
 impl Question {

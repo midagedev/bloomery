@@ -109,20 +109,37 @@ pub fn softmax_averaged(variants: &[Vec<f32>], temperature: f32) -> Result<Vec<f
             )));
         }
         let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f64> = scores
-            .iter()
-            .map(|&x| (f64::from(x - top) / f64::from(temperature)).exp())
-            .collect();
-        let mut sum = 0.0f64;
-        for e in &exps {
-            sum += e;
-        }
-        for (i, e) in exps.iter().enumerate() {
+        let shifted = scores.iter().map(|&x| f64::from(x - top));
+        for (i, p) in softmax_shifted(shifted, temperature).enumerate() {
             let at = if v == 0 { i } else { n - 1 - i };
-            probs[at] += e / sum / variants.len() as f64;
+            probs[at] += p / variants.len() as f64;
         }
     }
     Ok(probs)
+}
+
+/// Normalize logits shifted by their maximum, in reference order.
+pub(crate) fn softmax_shifted(
+    shifted: impl Iterator<Item = f64>,
+    temperature: f32,
+) -> impl Iterator<Item = f64> {
+    let exps: Vec<_> = shifted
+        .map(|x| (x / f64::from(temperature)).exp())
+        .collect();
+    let sum: f64 = exps.iter().sum();
+    exps.into_iter().map(move |x| x / sum)
+}
+
+/// The first level whose cumulative probability reaches one half.
+pub(crate) fn median_level(probs: &[f64]) -> usize {
+    let mut mass = 0.0;
+    for (level, probability) in probs.iter().enumerate() {
+        mass += probability;
+        if mass >= 0.5 {
+            return level;
+        }
+    }
+    probs.len().saturating_sub(1)
 }
 
 /// A noul read on `probs.len()` ratings, 0 certainly no to the last certainly yes: the expected
