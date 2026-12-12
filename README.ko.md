@@ -13,7 +13,7 @@
 <p align="center">
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.6">v0.4.6 릴리즈 노트</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.7">v0.4.7 릴리즈 노트</a> ·
   <a href="#현황-및-벤치마크-046">벤치마크</a> ·
   <a href="#설치">설치</a> ·
   <a href="docs/models.md">지원 모델</a> ·
@@ -100,9 +100,9 @@ flowchart LR
 
 ---
 
-## 현황 및 벤치마크 (0.4.6)
+## 현황 및 벤치마크 (0.4.7)
 
-0.4.6에서는 프롬프트 캐시를 직접 다룰 수 있습니다. `GET /cache`로 무엇이 남아 있는지 보고, `POST /cache/fork`로 앞부분을 이름 붙여 두고, `POST /cache/save`·`POST /cache/load`로 재시작 뒤에도 이어 쓰며, `--cache-ttl`로 오래 쓰지 않은 캐시를 비웁니다. 프롬프트 캐시가 있는 자리라면 Mac 서버에서도 같습니다([`docs/serving.md`](docs/serving.md), [`docs/support.md`](docs/support.md)). `bloomery-serve-metal`은 Inkling 2 Mini로 이미지를 읽고, `--parallel N`(슬롯 N개가 한 세션을 번갈아 씁니다. 동시 처리이지 초당 토큰이 늘지는 않습니다)을 받으며, `/props`에 모델 이름을 밝힙니다([`docs/mac.md`](docs/mac.md)). 이번 릴리즈에서 잰 것과 돌리지 못한 것은 [릴리즈 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.6)에 있습니다.
+0.4.7은 에이전트가 오래 붙어 있어도 서버가 죽지 않게 한 릴리즈입니다. MTP 드래프트가 카드 메모리를 더 얻지 못하면 그 요청에서만 드래프트를 끄고 계속 진행합니다. 전에는 서버가 종료됐습니다(Qwen4를 여러 슬롯으로 띄우고 긴 프롬프트를 보낼 때). DSpark 드래프트의 창보다 긴 프롬프트도 더는 서버를 멈추지 않습니다. 서버는 모델 파일에 든 샘플링 기본값(`general.sampling.*`)을 읽고, 시작할 때 각 기본값과 그 출처를 출력합니다. **temperature나 top-k를 지정하지 않은 요청은 이제 0.8과 40이 아니라 파일의 값을 받습니다.** 요청이 직접 지정한 값이 우선이고, `temperature: 0`은 그대로 greedy입니다([`docs/serving.md`](docs/serving.md)). 생각 도중에 끝난 답은 `timings`의 `think_open`으로 표시하고, `/props`는 요청별 `reasoning_budget`을 받는지 밝힙니다. 아래 표는 0.4.6 릴리즈 때 잰 값이고, 0.4.7에서는 다시 재지 않았습니다. 이번 릴리즈에서 돌린 것과 돌리지 않은 것은 [릴리즈 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.7)에 있습니다.
 
 대표 머신의 **tok/s** 실측 요약입니다. 모든 수치는 `tools/ref/` 러너 또는 기여자의 검증된 실행 기록에서 가져왔습니다. 코퍼스별 전체 표, RTX 3060 소형 RAM 실행, 듀얼 NVMe 미러링 A/B, `--output-lang` 측정, Inkling 2 Small A/B, Amazon Ergo 및 이전 카드 기록은 [`docs/numbers.md`](docs/numbers.md)에 있습니다.
 
@@ -165,14 +165,14 @@ flowchart LR
 
 ## 설치
 
-미리 빌드된 릴리즈를 사용하면 **CUDA 툴킷도, Rust 툴체인도 필요 없습니다.** 모든 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.6](https://github.com/midagedev/bloomery/releases/tag/v0.4.6))에 있습니다. 소스 빌드 방법: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows), [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 릴리즈를 사용하면 **CUDA 툴킷도, Rust 툴체인도 필요 없습니다.** 모든 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.7](https://github.com/midagedev/bloomery/releases/tag/v0.4.7))에 있습니다. 소스 빌드 방법: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows), [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 방법 | 상세 문서 |
 |---|---|---|---|
 | **Linux x86-64 / WSL2** | AVX2 CPU, glibc ≥ 2.34, NVIDIA cc ≥ 8.6, 드라이버 R580+ (CUDA 13) | `install.sh` *(RTX 50/Blackwell은 `sm120a`, RTX 30/40은 `sm86` 자동 선택)* | 아래 Docker·Homebrew·타르볼 참고 |
 | **DGX Spark (GB10)** | DGX OS 7 (Ubuntu 24.04), 드라이버 R580+ (CUDA 13) | `install.sh` 또는 Docker *(`linux-aarch64-cuda-sm121a` 자동 선택)* | [`docs/dgx-spark.md`](docs/dgx-spark.md) |
 | **Apple Silicon** | macOS 26.2+ (공증된 `bloomery-serve-metal`) | `brew install midagedev/tap/bloomery` 또는 `install.sh` | [`docs/mac.md`](docs/mac.md) |
-| **Windows (네이티브)** | Windows 10/11 x64 (AVX2), CUDA 13.1+ 드라이버 *(프리뷰)* | `bloomery-0.4.6-windows-x86_64-cuda-sm120a.zip` (또는 `sm86.zip`) 압축 해제 | [`docs/windows-build.md`](docs/windows-build.md) |
+| **Windows (네이티브)** | Windows 10/11 x64 (AVX2), CUDA 13.1+ 드라이버 *(프리뷰)* | `bloomery-0.4.7-windows-x86_64-cuda-sm120a.zip` (또는 `sm86.zip`) 압축 해제 | [`docs/windows-build.md`](docs/windows-build.md) |
 | **데스크톱 앱** | Windows x64 / Apple Silicon Mac *(첫 릴리즈, v0.4.1)* | [v0.4.1 릴리즈](https://github.com/midagedev/bloomery/releases/tag/v0.4.1)에서 별도 다운로드 | 엔진 내장, 채팅 및 웹 어시스턴트 |
 
 <details>
@@ -190,14 +190,14 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 사용 권장)
-tar -xzf bloomery-0.4.6-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.6-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.7-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.7-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
 ```powershell
 # Windows 네이티브 프리뷰 (RTX 50/Blackwell: sm120a, RTX 30/40: sm86 또는 WSL2 권장)
-Expand-Archive bloomery-0.4.6-windows-x86_64-cuda-sm120a.zip -DestinationPath .
-cd bloomery-0.4.6-windows-x86_64-cuda-sm120a
+Expand-Archive bloomery-0.4.7-windows-x86_64-cuda-sm120a.zip -DestinationPath .
+cd bloomery-0.4.7-windows-x86_64-cuda-sm120a
 bin\bloomery-serve.exe --recommend --json
 bin\bloomery-serve.exe --model inkling-2-mini --port 8080
 ```
