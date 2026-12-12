@@ -237,7 +237,7 @@ mod tests {
     /// and a skip to `to` past them, every block the ring lets run reads from `to` on, so no
     /// row before the gap is read and starting the context over at the skip loses none. Rows
     /// are then appended one at a time well past a window. A check that let a block read across
-    /// the gap, or a window one row longer than the ring counts, turns this red.
+    /// the gap turns this red.
     #[test]
     fn a_block_after_a_skip_reads_no_row_before_it() {
         for window in [None, Some(1), Some(4), Some(7), Some(64)] {

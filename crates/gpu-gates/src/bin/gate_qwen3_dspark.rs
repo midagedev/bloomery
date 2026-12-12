@@ -38,10 +38,12 @@
 //!   fewer than a window), `long_prompt_is_split` that the server cut a call at a mark for each
 //!   chat it answered, `long_prompts_answer` that both answer 200 and `long_draft_proposes`
 //!   that the draft proposed for each (a draft skipped for the request does not pass). Their
-//!   ids are not compared with the plain server's: a seat whose draft takes the prompt call
-//!   never folds a prompt's last id into its last ubatch, where the plain seat does when the
-//!   body says so (the seats' `prefill_next`), and the fixture target answers the second
-//!   chat with other ids on the two servers, in either order and with or without a kept prefix;
+//!   ids are not compared with the plain server's: the fixture target answers the second chat
+//!   with other ids on the two servers, in either order, and on the plain server with or without
+//!   a kept prefix (the drafted server keeps none). The cause is not measured (issue #1334). One
+//!   candidate is that a seat whose draft takes the prompt call never folds a prompt's last id
+//!   into its last ubatch, where the plain seat does when the body says so (the seats'
+//!   `prefill_next`). When the two servers agree, the comparison belongs here as a clause;
 //!
 //! - `odd_n_is_the_plain_ids`: the repeating prompt at [`N_ODD`] tokens, a length that is not a
 //!   whole number of passes of the body's eight rows, answers the plain run's ids and exactly
