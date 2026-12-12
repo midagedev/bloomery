@@ -44,8 +44,8 @@ use crate::{Draw, Keep, Prompt, RoundWindow, Session, SessionError};
 /// runtime's (`runtime::mtp`), which holds no card.
 pub use bloomery_gpu::draft::{DraftHead, Feed};
 use bloomery_gpu::draft::{Proposal, SlotDraft};
+pub use runtime::mtp::{Backed, Hidden, Join, Parked, WalkMode, WindowDraft};
 use runtime::mtp::{Chain, Exec, Host, HostSink, Refresh, Refused, SKIPS, Unit, WHAT, Walk};
-pub use runtime::mtp::{Hidden, Join, Parked, WalkMode, WindowDraft};
 
 /// The MTP draft over a session: `runtime::mtp::MtpDraft` with the session as
 /// its [`Host`] ([`open_draft`] opens it). A caller drives it as
@@ -211,15 +211,15 @@ pub trait MtpBody: Prompt + Keep + Rows + Rollback {
     fn held(m: &GpuModel<Self>) -> Result<usize, GpuError>;
 
     /// The selected sequence's draft store backed for the positions
-    /// `from..through`, before a call writes them: `false` when the memory is
+    /// `from..through`, before a call writes them: [`Backed::No`] when the memory is
     /// not there (nothing written, the draft's store as it stood), the draft
     /// then proposing nothing for the rest of the sequence
     /// ([`runtime::mtp::STORE_NO_ROOM`]). The default is a store whole from the
-    /// load. Only a refusal for memory is `false`; any other failure is the
+    /// load. Only a refusal for memory is `Backed::No`; any other failure is the
     /// call's. Never inside a capture.
-    fn back_draft(m: &mut GpuModel<Self>, from: u32, through: u32) -> Result<bool, GpuError> {
+    fn back_draft(m: &mut GpuModel<Self>, from: u32, through: u32) -> Result<Backed, GpuError> {
         let _ = (m, from, through);
-        Ok(true)
+        Ok(Backed::Yes)
     }
 
     /// Copy a shared prompt arena's final hidden row `first`, at position
@@ -549,7 +549,7 @@ impl<B: MtpBody> Host for Session<B> {
         B::held(self.model())
     }
 
-    fn back(&mut self, from: u32, through: u32) -> Result<bool, GpuError> {
+    fn back(&mut self, from: u32, through: u32) -> Result<Backed, GpuError> {
         B::back_draft(self.model_mut(), from, through)
     }
 
@@ -653,7 +653,7 @@ impl<B: MtpBody> Exec<B::Arena> for Card<'_, B> {
         B::held(self.m)
     }
 
-    fn room(&mut self, from: u32, through: u32) -> Result<bool, GpuError> {
+    fn room(&mut self, from: u32, through: u32) -> Result<Backed, GpuError> {
         B::back_draft(self.m, from, through)
     }
 }
@@ -763,7 +763,7 @@ impl<B: MtpBody> Exec<B::Arena> for Gather<'_, B> {
         Ok(B::held(self.m)?)
     }
 
-    fn room(&mut self, from: u32, through: u32) -> Result<bool, SessionError> {
+    fn room(&mut self, from: u32, through: u32) -> Result<Backed, SessionError> {
         Ok(B::back_draft(self.m, from, through)?)
     }
 }
@@ -1219,7 +1219,6 @@ mod tests {
             Some(runtime::mtp::STORE_NO_ROOM),
             "a parked draft that ran out of store memory parks as such"
         );
-        b = put(&parks[1]);
         b = put(&parks[0]);
         b[1 + 8 + 3 * 4 + 4] = 3;
         let why = take(&b).unwrap_err().to_string();

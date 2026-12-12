@@ -243,6 +243,40 @@ impl From<NoCardMemory> for GpuError {
     }
 }
 
+/// Why a room made no page. The memory running out is the room's named refusal
+/// ([`GpuError::NoRoom`]); any other failure is the call's own error, whatever it is: a
+/// caller that goes on without the pages takes the first as the answer and the second as a
+/// failure.
+#[derive(Debug)]
+pub(crate) enum PageError {
+    /// The memory ran out: the card's (the driver's out-of-memory, or under WDDM a page past
+    /// the free bytes) or the host's (a page the room backs there).
+    NoMemory(GpuError),
+    /// The page could not be made for any other reason: the context could not be bound, the
+    /// driver refused for a reason other than memory, the free bytes could not be read.
+    Failed(GpuError),
+}
+
+impl From<NoCardMemory> for PageError {
+    fn from(no: NoCardMemory) -> PageError {
+        let memory = no.is_out_of_memory();
+        let e = GpuError::from(no);
+        if memory {
+            PageError::NoMemory(e)
+        } else {
+            PageError::Failed(e)
+        }
+    }
+}
+
+impl From<PageError> for GpuError {
+    fn from(e: PageError) -> GpuError {
+        match e {
+            PageError::NoMemory(e) | PageError::Failed(e) => e,
+        }
+    }
+}
+
 /// Card memory of `page` bytes on `device`, whose context is current on the
 /// thread: `cuMemCreate` at the device. Under WDDM
 /// ([`crate::raw_device_wddm`]) `cuMemGetInfo`'s free bytes are this
@@ -304,6 +338,15 @@ pub(crate) struct Room {
     reserve: VirtualReservation,
 }
 
+/// What one [`Room::fit_kept`] took: the pages it gave memory of their own and the reach and
+/// fitted positions the room had before it, which [`Room::unfit`] puts back.
+#[derive(Debug)]
+pub(crate) struct Fitted {
+    pages: Vec<usize>,
+    reach: usize,
+    fitted: usize,
+}
+
 impl Room {
     /// The pages any run's rows of the first `positions` positions lie on.
     fn wanted(&self, positions: usize) -> Vec<bool> {
@@ -360,25 +403,37 @@ impl Room {
     /// the page on the host when the card's free bytes under its budget are
     /// under its margin plus the page ([`CardKeep::past_margin`]), or when
     /// the driver cannot make the card memory for lack of free bytes; any
-    /// other driver refusal stays the refusal it is.
-    fn new_page(&self) -> Result<Owned, GpuError> {
+    /// other driver refusal stays the refusal it is. The refusal says whether
+    /// the memory ran out ([`PageError`]).
+    fn new_page(&self) -> Result<Owned, PageError> {
         let ctx = self.stream.context();
-        ctx.bind_to_thread()?;
+        ctx.bind_to_thread()
+            .map_err(|e| PageError::Failed(e.into()))?;
         let device = ctx.cu_device();
+        let card = |device| {
+            card_memory(device, self.page)
+                .map(|card| Owned::Card(Arc::new(card)))
+                .map_err(PageError::from)
+        };
+        let host = |device| {
+            HostPage::new(device, self.page)
+                .map(|host| Owned::Host(Arc::new(host)))
+                .map_err(PageError::NoMemory)
+        };
         match self.backing {
-            Backing::Card => Ok(Owned::Card(Arc::new(card_memory(device, self.page)?))),
-            Backing::Host => Ok(Owned::Host(Arc::new(HostPage::new(device, self.page)?))),
+            Backing::Card => card(device),
+            Backing::Host => host(device),
             Backing::Spill { keep } => {
-                let host = || -> Result<Owned, GpuError> {
-                    Ok(Owned::Host(Arc::new(HostPage::new(device, self.page)?)))
-                };
-                if keep.past_margin(self.page as u64)? {
-                    return host();
+                if keep
+                    .past_margin(self.page as u64)
+                    .map_err(PageError::Failed)?
+                {
+                    return host(device);
                 }
                 match card_memory(device, self.page) {
                     Ok(card) => Ok(Owned::Card(Arc::new(card))),
-                    Err(no) if no.is_out_of_memory() => host(),
-                    Err(no) => Err(no.into()),
+                    Err(no) if no.is_out_of_memory() => host(device),
+                    Err(no) => Err(PageError::Failed(no.into())),
                 }
             }
         }
@@ -450,6 +505,31 @@ impl Room {
                 self.hosted,
                 self.hosted * self.page
             ),
+            source: Box::new(source),
+            asked,
+            free: free.ok(),
+            page: self.page,
+            spill: matches!(self.backing, Backing::Spill { .. }),
+        }
+    }
+
+    /// A refusal of a page a copy needed ([`Room::share`], [`Room::own_from`]; `pages` the pages the
+    /// call asks of the card, `what` the call in words): the memory running out is the named
+    /// [`GpuError::NoRoom`], with the same numbers as a fit's; any other failure is returned as it
+    /// is.
+    fn no_room_copy(&self, what: &str, pages: usize, e: PageError) -> GpuError {
+        let PageError::NoMemory(source) = e else {
+            return GpuError::from(e);
+        };
+        let free = self.free_bytes();
+        let said = match &free {
+            Ok(free) => format!("{free} B free"),
+            Err(e) => format!("free bytes unreadable ({e})"),
+        };
+        let asked = pages.saturating_mul(self.page);
+        GpuError::NoRoom {
+            what: self.what,
+            detail: format!("{what} asks {asked} B of new pages and the device holds {said}"),
             source: Box::new(source),
             asked,
             free: free.ok(),
@@ -549,8 +629,17 @@ impl Room {
     /// Every page the rows of the first `positions` positions lie on backed
     /// by its own memory: those not yet are given it, zeroed. A fit within
     /// the backed pages returns at once (a decode step's, but on a page's
-    /// first row). Never inside a capture.
+    /// first row). Never inside a capture. A refusal for memory is the named
+    /// [`GpuError::NoRoom`] and keeps the pages the fit took before it, as a
+    /// caller that frees memory and fits again reads them; any other failure
+    /// is returned as it is.
     pub(crate) fn fit(&mut self, positions: usize) -> Result<(), GpuError> {
+        self.fit_taking(positions, &mut Vec::new())
+    }
+
+    /// [`Room::fit`] with the pages it takes counted in `taken`, in the order it took them,
+    /// a page after its mapping moved.
+    fn fit_taking(&mut self, positions: usize, taken: &mut Vec<usize>) -> Result<(), GpuError> {
         self.reach = self.reach.max(positions);
         if positions <= self.fitted {
             return Ok(());
@@ -565,14 +654,53 @@ impl Room {
                 if self.own(i).is_some() {
                     continue;
                 }
-                let own = self
-                    .new_page()
-                    .map_err(|source| self.no_room(positions, i, source))?;
+                let own = self.new_page().map_err(|e| match e {
+                    PageError::NoMemory(source) => self.no_room(positions, i, source),
+                    PageError::Failed(e) => e,
+                })?;
                 self.back(i, Some(own))?;
+                taken.push(i);
                 self.zero(i)?;
             }
         }
         self.fitted = self.covered(positions);
+        Ok(())
+    }
+
+    /// [`Room::fit`] as one step that can be taken back: the fit is made, and what it took is
+    /// returned ([`Fitted`]) for [`Room::unfit`]; a fit that fails gives back the pages it took
+    /// before it fails, the room as the call found it, and returns its error (the refusal for
+    /// memory the named [`GpuError::NoRoom`]). Never inside a capture.
+    pub(crate) fn fit_kept(&mut self, positions: usize) -> Result<Fitted, GpuError> {
+        let mut kept = Fitted {
+            pages: Vec::new(),
+            reach: self.reach,
+            fitted: self.fitted,
+        };
+        match self.fit_taking(positions, &mut kept.pages) {
+            Ok(()) => Ok(kept),
+            Err(e) => {
+                self.unfit(kept)?;
+                Err(e)
+            }
+        }
+    }
+
+    /// The pages a fit took ([`Fitted`]) given back to the spare, the reach and the fitted
+    /// positions as they stood before it: the room as the fit found it. The device is
+    /// synchronized first, since the fit's zeroing of a page may still run on the room's
+    /// stream and no work in flight may reach a page whose mapping moves ([`Room::back`]).
+    /// Pages that were backed before the fit stay. Never inside a capture.
+    pub(crate) fn unfit(&mut self, kept: Fitted) -> Result<(), GpuError> {
+        if !kept.pages.is_empty() {
+            crate::capsync::ctx_sync(self.stream.context(), "room unfit")?;
+            self.stream.context().bind_to_thread()?;
+            for i in kept.pages {
+                self.back(i, None)?;
+            }
+        }
+        self.reach = kept.reach;
+        self.fitted = kept.fitted;
         Ok(())
     }
 
@@ -756,7 +884,9 @@ impl Room {
                 moved.mapped += self.page;
             } else {
                 if self.own(i).is_none() || self.is_shared(i) {
-                    let own = self.new_page()?;
+                    let own = self
+                        .new_page()
+                        .map_err(|e| self.no_room_copy("a share's copy of a page", 1, e))?;
                     self.back(i, Some(own))?;
                 }
                 self.copy(self.va(i), from.va(i), self.page)?;
@@ -795,7 +925,9 @@ impl Room {
         // scratch range.
         let mut fresh = Vec::with_capacity(moving.len());
         for (k, &i) in moving.iter().enumerate() {
-            let own = self.new_page()?;
+            let own = self.new_page().map_err(|e| {
+                self.no_room_copy("making shared pages the sequence's own", moving.len(), e)
+            })?;
             let va = scratch.base() + (k * self.page) as u64;
             let map = RawMap::new(va, self.page, own.handle(), 0)?;
             vmm::set_access(va, self.page, &[self.stream.context().cu_device()])
@@ -1079,6 +1211,31 @@ impl<V: Views> Roomed<V> {
         self.rooms.iter_mut().try_for_each(|r| r.fit(positions))
     }
 
+    /// [`Roomed::fit`] through `through` positions, and with `own` (`Some(pos)`) every page a write
+    /// from `pos` on reaches made this sequence's own ([`Roomed::own_from`]), as one step that
+    /// leaves the rooms as it found them when it fails: the pages it took are given back and
+    /// the reach and fitted positions put back, in every room ([`Room::fit_kept`],
+    /// [`Room::unfit`]). The refusal is returned as the fit's or the copy's: for memory the named
+    /// [`GpuError::NoRoom`], else the failure itself. A page the copy had already made the
+    /// sequence's own in a room before a later room's copy failed stays (it holds the bytes the
+    /// shared page held). Never inside a capture.
+    ///
+    /// A step within the backed pages takes nothing and allocates nothing.
+    pub(crate) fn grow(&mut self, own: Option<usize>, through: usize) -> Result<(), GpuError> {
+        if self.rooms.iter().all(|r| through <= r.fitted) {
+            self.rooms.iter_mut().try_for_each(|r| r.fit(through))?;
+            return own.map_or(Ok(()), |pos| self.own_from(pos));
+        }
+        let mut kept: Vec<Fitted> = Vec::with_capacity(self.rooms.len());
+        let grown = grow_rooms(&mut self.rooms, &mut kept, own, through);
+        if grown.is_err() {
+            for (room, took) in self.rooms.iter_mut().zip(kept) {
+                room.unfit(took)?;
+            }
+        }
+        grown
+    }
+
     /// The bytes of new pages a fit of `positions` positions still asks, over
     /// every room ([`Room::asks`]).
     pub(crate) fn asks(&self, positions: usize) -> usize {
@@ -1167,6 +1324,23 @@ impl<V: Views> Roomed<V> {
     /// [`Roomed::mapped`] of the rooms only the card may back ([`Room::card_mapped`]).
     pub(crate) fn card_mapped(&self) -> usize {
         self.rooms.iter().map(Room::card_mapped).sum()
+    }
+}
+
+/// [`Roomed::grow`]'s steps: each room fitted, what each took pushed to `kept` in the rooms'
+/// order, then the copies.
+fn grow_rooms(
+    rooms: &mut [Room],
+    kept: &mut Vec<Fitted>,
+    own: Option<usize>,
+    through: usize,
+) -> Result<(), GpuError> {
+    for room in rooms.iter_mut() {
+        kept.push(room.fit_kept(through)?);
+    }
+    match own {
+        Some(pos) => rooms.iter_mut().try_for_each(|r| r.own_from(pos)),
+        None => Ok(()),
     }
 }
 
@@ -1671,6 +1845,201 @@ mod tests {
         drop(held);
         stream.synchronize().expect("the room's work finished");
         crate::tensor::settle_retirements(&stream);
+    }
+
+    /// Only the memory running out is the room's refusal for memory: the driver's out-of-memory
+    /// and, under WDDM, a page past the free bytes are [`PageError::NoMemory`]; any other driver
+    /// error and an unread free-byte count are [`PageError::Failed`], returned as the error
+    /// they are and never named "no room". Mutant: `From<NoCardMemory>` answering `NoMemory`
+    /// for every case goes red on the second assertion.
+    #[test]
+    fn only_the_cards_memory_running_out_is_a_refusal_for_memory() {
+        let oom = DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+        let other = DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_UNKNOWN);
+        assert!(matches!(
+            PageError::from(NoCardMemory::Driver(oom)),
+            PageError::NoMemory(_)
+        ));
+        assert!(matches!(
+            PageError::from(NoCardMemory::Driver(other)),
+            PageError::Failed(_)
+        ));
+        assert!(matches!(
+            PageError::from(NoCardMemory::PastFree {
+                page: 1 << 21,
+                free: 0
+            }),
+            PageError::NoMemory(_)
+        ));
+        let unread = GpuError::state(WHAT, "the free bytes could not be read");
+        let PageError::Failed(e) = PageError::from(NoCardMemory::Unread(unread)) else {
+            panic!("an unread free-byte count is not a refusal for memory");
+        };
+        assert!(
+            !matches!(e, GpuError::NoRoom { .. }),
+            "the failure stays what it is: {e}"
+        );
+    }
+
+    /// Two holders as one, as the squeeze tests join two rooms.
+    impl<A: Views, B: Views> Views for (A, B) {
+        fn dissolve(self) {
+            self.0.dissolve();
+            self.1.dissolve();
+        }
+    }
+
+    /// A room of `rows` pages, a position a page, over one buffer of u16: what the squeeze tests
+    /// grow.
+    fn page_room(
+        stream: &Arc<CudaStream>,
+        page: usize,
+        rows: usize,
+        what: &'static str,
+    ) -> Roomed<[DeviceBuffer<u16>; 1]> {
+        let runs = [Run {
+            at: 0,
+            row: page,
+            per: 1,
+            rows,
+        }];
+        Roomed::new(Arc::clone(stream), rows * page / 2, &runs, what, |b| b).expect("a room")
+    }
+
+    /// The device's free bytes once the work enqueued so far ran and the retired pages are given
+    /// back.
+    fn settled_free(stream: &Arc<CudaStream>) -> usize {
+        stream.synchronize().expect("the room's work finished");
+        crate::tensor::settle_retirements(stream);
+        crate::current_mem_info()
+            .expect("the device's free bytes")
+            .0
+    }
+
+    /// A growth the card has no memory for takes nothing: the sixteen pages a growth asks with
+    /// a few free are refused by name, the pages the call took before the refusal given back
+    /// (the card's free bytes return to within a page of what they were, the room's counters to
+    /// what they were), the memory a following growth of another room needs free, and the same
+    /// growth succeeds once the card has room again. Plain `fit` keeps the pages it took (the
+    /// residency machine reads them), which the first assertions pin so the rollback stays the
+    /// growth's own. Runs alone (`hw_held_`): the free bytes are the device's.
+    ///
+    /// Mutant: `Room::fit_kept` returning its error without giving the pages back: the counters and
+    /// the free bytes keep the pages the refused growth took and the first assertion after the
+    /// refusal goes red.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_refused_grow_gives_back_what_it_took() {
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let page = vmm::allocation_granularity(ctx.cu_device()).expect("the granularity");
+        ctx.bind_to_thread().expect("the context binds");
+        let held = hold_free_to(&stream, page, 6 * page);
+        let mut big = page_room(&stream, page, 16, "the refused store");
+        let mut next = page_room(&stream, page, 2, "the store that follows");
+
+        // the plain fit keeps what it took before the refusal: the pin of the rollback's scope
+        // (the residency machine reads those pages), so the rollback stays the growth's own
+        let mut plain = page_room(
+            &stream,
+            page,
+            16,
+            "the store a plain fit keeps its pages in",
+        );
+        assert!(matches!(plain.fit(16), Err(GpuError::NoRoom { .. })));
+        assert!(
+            plain.mapped() > 0,
+            "a plain fit keeps the pages it took before the refusal"
+        );
+        drop(plain);
+        settled_free(&stream);
+
+        let before = settled_free(&stream);
+        let Err(e) = big.grow(None, 16) else {
+            panic!("a growth past the free bytes is refused");
+        };
+        assert!(matches!(e, GpuError::NoRoom { .. }), "{e}");
+        assert!(e.to_string().contains("the refused store"), "{e}");
+        assert_eq!(big.mapped(), 0, "the refused growth backed no page");
+        assert_eq!(big.rooms[0].reach, 0, "the reach is as it was");
+        assert_eq!(
+            big.rooms[0].fitted, 0,
+            "the fitted positions are as they were"
+        );
+        let after = settled_free(&stream);
+        assert!(
+            before.abs_diff(after) <= page,
+            "the card's free bytes were {before} B before the refused growth and {after} B after \
+             it: it must give back what it took (a page is {page} B)"
+        );
+        next.grow(None, 2)
+            .expect("a growth of another store, which the refusal left room for, holds");
+        assert_eq!(next.mapped(), 2 * page);
+
+        drop(next);
+        drop(held);
+        settled_free(&stream);
+        big.grow(None, 16)
+            .expect("the growth that was refused holds once the card has room");
+        assert_eq!(big.mapped(), 16 * page);
+        drop(big);
+        settled_free(&stream);
+    }
+
+    /// A growth over two rooms whose second room the card has no memory for gives back the
+    /// pages of the first too: the first room's ten pages back, the second's ten are refused with
+    /// twelve to nineteen free, and after the refusal neither room holds a page, both rooms'
+    /// counters are as they were and the card's free bytes are within a page of what they were,
+    /// where a rollback of the failing room alone would leave the first room's ten pages taken.
+    /// Runs alone (`hw_held_`).
+    ///
+    /// Mutants: `Roomed::grow` not undoing the rooms before the failing one: the first room keeps
+    /// its ten pages and the first assertion after the refusal goes red (the failing room's own
+    /// rollback, `Room::fit_kept`'s, leaves the second assertion for its mutant).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_refused_grow_over_two_rooms_gives_back_both() {
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let page = vmm::allocation_granularity(ctx.cu_device()).expect("the granularity");
+        ctx.bind_to_thread().expect("the context binds");
+        let held = hold_free_to(&stream, page, 12 * page);
+        let mut both = Roomed::join(
+            page_room(&stream, page, 10, "the first room"),
+            page_room(&stream, page, 10, "the second room"),
+            |a, b| (a, b),
+        );
+        let before = settled_free(&stream);
+        let Err(e) = both.grow(None, 10) else {
+            panic!("a growth of twenty pages with at most nineteen free is refused");
+        };
+        assert!(matches!(e, GpuError::NoRoom { .. }), "{e}");
+        assert!(e.to_string().contains("the second room"), "{e}");
+        assert_eq!(
+            both.rooms[0].mapped(),
+            0,
+            "the first room's pages, taken before the second room was refused, are given back"
+        );
+        assert_eq!(
+            both.rooms[1].mapped(),
+            0,
+            "the second room, which was refused, keeps no page it took"
+        );
+        assert!(
+            both.rooms.iter().all(|r| r.reach == 0 && r.fitted == 0),
+            "both rooms' reach and fitted positions are as they were"
+        );
+        let after = settled_free(&stream);
+        assert!(
+            before.abs_diff(after) <= page,
+            "the card's free bytes were {before} B before the refused growth and {after} B after \
+             it (a page is {page} B)"
+        );
+        drop(held);
+        settled_free(&stream);
+        both.grow(None, 10)
+            .expect("the growth that was refused holds once the card has room");
+        assert_eq!(both.mapped(), 20 * page);
+        drop(both);
+        settled_free(&stream);
     }
 
     /// Two rooms of one layout share a prefix's pages: the layout of

@@ -94,6 +94,17 @@ pub struct Walk<'a, A> {
     pub mode: WalkMode,
 }
 
+/// The answer to an ask for the draft's store memory ([`Exec::room`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Backed {
+    /// The rows' pages are backed.
+    Yes,
+    /// The memory is not there, nothing written and the store as it stood. The text is the
+    /// refusal as the card gave it (the bytes the growth asked, the free bytes, the driver's
+    /// own words), for the server's log ([`Policy::take_skip_cause`]).
+    No(String),
+}
+
 /// What a call's walks run on, and the one question a join asks of it.
 pub trait Exec<A> {
     type Err;
@@ -107,13 +118,14 @@ pub trait Exec<A> {
 
     /// Whether the draft's store has the memory for its rows of the positions
     /// `from..through` backed, backing them when it has not (the host's
-    /// [`super::Host::back`]): `false`, nothing written, when the memory is
-    /// not there. A call asks it before it takes anything from the window,
-    /// and a `false` ends the draft's work for the sequence
-    /// ([`STORE_NO_ROOM`]). The default is a store that always has room.
-    fn room(&mut self, from: u32, through: u32) -> Result<bool, Self::Err> {
+    /// [`super::Host::back`]): [`Backed::No`], nothing written and the store as it stood, when
+    /// the memory is not there. A call asks it before it takes anything from the window (a
+    /// prompt call, for each unit after the target's own rows of the unit are backed), and a
+    /// refusal ends the draft's work for the sequence ([`STORE_NO_ROOM`]). The default is a
+    /// store that always has room.
+    fn room(&mut self, from: u32, through: u32) -> Result<Backed, Self::Err> {
         let _ = (from, through);
-        Ok(true)
+        Ok(Backed::Yes)
     }
 }
 
@@ -198,6 +210,8 @@ pub struct Policy<A> {
     /// Why the draft proposes nothing until the next prompt call from
     /// position 0 or restart; `None` while it drafts.
     skip: Option<&'static str>,
+    /// The refusal a [`STORE_NO_ROOM`] skip was decided on ([`Backed::No`]), until taken.
+    cause: Option<String>,
 }
 
 impl<A: Copy + Eq + fmt::Debug> Policy<A> {
@@ -209,6 +223,7 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
             last_unit: None,
             joined: None,
             skip: None,
+            cause: None,
         }
     }
 
@@ -218,6 +233,7 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
         self.last_unit = None;
         self.joined = None;
         self.skip = None;
+        self.cause = None;
     }
 
     pub fn skipping(&self) -> bool {
@@ -254,15 +270,35 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
         here: u32,
         ahead: usize,
     ) -> Result<bool, X::Err> {
+        let (from, through) = self.reach(here, ahead);
+        self.ask(x, from, through, here)
+    }
+
+    /// [`Policy::backed`] for the rows `from..through` of a call that starts at the position `at`.
+    fn ask<X: Exec<A> + ?Sized>(
+        &mut self,
+        x: &mut X,
+        from: u32,
+        through: u32,
+        at: u32,
+    ) -> Result<bool, X::Err> {
         if self.skip.is_some() {
             return Ok(false);
         }
-        let (from, through) = self.reach(here, ahead);
-        if x.room(from, through)? {
-            return Ok(true);
+        match x.room(from, through)? {
+            Backed::Yes => Ok(true),
+            Backed::No(why) => {
+                self.skip_from(at, STORE_NO_ROOM);
+                self.cause = Some(why);
+                Ok(false)
+            }
         }
-        self.skip_from(here, STORE_NO_ROOM);
-        Ok(false)
+    }
+
+    /// The refusal the last [`STORE_NO_ROOM`] skip was decided on, once: the card's own words
+    /// (what the growth asked, what was free), for the line that names the skip.
+    pub fn take_skip_cause(&mut self) -> Option<String> {
+        self.cause.take()
     }
 
     /// [`Policy::backed`] for the window's chain at the target's position
@@ -325,6 +361,7 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
         self.next = p.next.clone();
         self.last_unit = p.last_unit;
         self.skip = p.skip;
+        self.cause = None;
         self.joined = None;
     }
 
@@ -344,6 +381,7 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
         self.last_unit = None;
         self.joined = None;
         self.skip = None;
+        self.cause = None;
     }
 
     /// The target cut back to `pos` where the draft's store still holds the
@@ -366,6 +404,7 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
         self.last_unit = None;
         self.joined = None;
         self.skip = None;
+        self.cause = None;
     }
 
     /// Before a plain step of `last` at the target's position `pos`: a
@@ -445,6 +484,11 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
     fn skip_from(&mut self, start: u32, why: &'static str) {
         self.next = None;
         self.last_unit = None;
+        // A standing skip a later call asserts again keeps the cause it was decided on, until a
+        // caller takes it ([`Policy::take_skip_cause`]); a new skip starts with none.
+        if self.skip != Some(why) {
+            self.cause = None;
+        }
         self.skip = Some(why);
         self.joined = Some(Join {
             start,
@@ -474,16 +518,19 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
             self.last_unit = None;
             self.joined = None;
             self.skip = None;
+            self.cause = None;
         } else if let Some(why) = self.skip {
             self.skip_from(start, why);
         }
-        // The whole call's rows are asked before the join walks any: a store
-        // that cannot hold them leaves the call the target's alone, as a
-        // draft that cannot join does.
-        if self.skip.is_none() && !self.backed(x, start, ids.len())? {
-            return Ok(None);
-        }
+        // The join's rows are asked before it walks any: they lie below `start`, which the
+        // target backed already. The call's own rows are not asked here: each unit asks for its
+        // rows after the target's rows of that unit are backed ([`Policy::unit`]), so the draft
+        // never takes memory ahead of the target for the same unit.
         if start != 0 && self.skip.is_none() {
+            let waits = self.next.is_some() || self.last_unit.is_some();
+            if waits && !self.backed(x, start, 0)? {
+                return Ok(None);
+            }
             match self.catch_up(x, start, id)? {
                 Ok(rows) => {
                     self.joined = Some(Join {
@@ -522,8 +569,21 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
         first: u32,
         rows: usize,
     ) -> Result<(), X::Err> {
-        self.last_unit = Some((walk, rows));
+        // A draft that skipped inside this call (a unit's rows had no memory) takes no more of it.
+        if self.skip.is_some() {
+            return Ok(());
+        }
         let last = first + rows as u32 == call.end;
+        // The target's rows of this unit are backed (the unit completed): the draft's rows of the
+        // same positions are asked now, never before. A store that cannot hold them leaves the
+        // rest of the call the target's alone and the draft skipping from the call's start.
+        let end = first + rows as u32 + 1 - u32::from(last);
+        // A unit that writes no row (the last unit of one row, whose row is the next window's
+        // anchor) asks nothing.
+        if (call.first_unit || end > first + 1) && !self.ask(x, first, end, call.start)? {
+            return Ok(());
+        }
+        self.last_unit = Some((walk, rows));
         if call.first_unit {
             call.first_unit = false;
             x.walk(&Walk {
@@ -533,7 +593,6 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
                 mode: WalkMode::Store,
             })?;
         }
-        let end = first + rows as u32 + 1 - u32::from(last);
         if end > first + 1 {
             let at = usize::try_from(first + 1 - call.start)
                 .expect("a prompt's positions lie below its context");
@@ -1012,9 +1071,13 @@ mod tests {
             Ok(self.store)
         }
 
-        fn room(&mut self, from: u32, through: u32) -> Result<bool, String> {
+        fn room(&mut self, from: u32, through: u32) -> Result<Backed, String> {
             self.asked.push((from, through));
-            Ok(self.room.is_none_or(|most| through <= most))
+            Ok(if self.room.is_none_or(|most| through <= most) {
+                Backed::Yes
+            } else {
+                Backed::No(format!("the card's memory holds {:?} positions", self.room))
+            })
         }
     }
 
@@ -1479,35 +1542,85 @@ mod tests {
         assert!(!rig.p.skipping());
     }
 
-    /// A store with no room for a prompt call's rows leaves the call the
-    /// target's alone: nothing walked, nothing taken from the window, the join
-    /// naming the reason, and the draft skipping until a prompt from position 0.
+    /// A prompt call asks the store for the rows of each unit after the target ran that unit, and
+    /// never for the call's whole span first, so the draft never takes memory ahead of the target
+    /// for the same unit: the asks follow the units' ends, in order, each after the target's
+    /// position stood at its unit's end. A store with no room for a unit's rows leaves the rest of
+    /// the call the target's alone: the units before it stay walked, nothing of the refused unit
+    /// is, the draft skips from the call's start with the card's refusal kept for the log, and
+    /// the later units ask nothing. A prompt from position 0 once the memory is back starts over.
+    /// Mutant: the whole call's rows asked at its start (the first ask is then (0, 10), before
+    /// the target ran).
     #[test]
-    fn a_prompt_the_store_has_no_room_for_is_the_targets_alone() {
+    fn a_prompt_unit_the_store_has_no_room_for_leaves_the_rest_of_the_call_the_targets_alone() {
         let mut rig = Rig::new(64);
         rig.c.room = Some(5);
         rig.prompt(&IDS, 4, Ar::Ubatch).unwrap();
-        assert!(rig.c.take().is_empty());
+        // units of 4, 4 and 1 rows: the first fits (through 5), the second asks through 9; the
+        // last unit, one row that is the next window's anchor, writes none and asks none
+        assert_eq!(rig.c.asked, [(0, 5), (4, 9)]);
+        assert!(
+            rig.c
+                .seen
+                .iter()
+                .all(|w| w.pos0 + w.tokens.len() as u32 <= 5),
+            "{:?}: nothing of the refused unit is walked",
+            rig.c.seen
+        );
+        assert!(!rig.c.take().is_empty(), "the first unit's rows are walked");
         assert!(rig.p.skipping());
         assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        assert_eq!(
+            rig.p.take_skip_cause().as_deref(),
+            Some("the card's memory holds Some(5) positions")
+        );
         let got = rig.p.take_joined().unwrap();
         assert_eq!(
             (got.start, got.caught_up, got.skipped),
             (0, 0, Some(STORE_NO_ROOM))
         );
-        // the call asked once, for the whole prompt's rows and the anchor's
-        assert_eq!(rig.c.asked, [(0, 10)]);
         rig.begin().unwrap();
         rig.plain_step().unwrap();
         assert!(rig.c.take().is_empty());
-        assert_eq!(rig.c.asked.len(), 1, "a skipping draft asks nothing");
+        assert_eq!(rig.c.asked.len(), 2, "a skipping draft asks nothing");
 
         // room again, and a prompt from position 0 starts over
         rig.c.room = None;
         rig.c.pos = 0;
+        rig.c.asked.clear();
         rig.prompt(&IDS, 4, Ar::Ubatch).unwrap();
         assert!(!rig.p.skipping());
         assert!(!rig.c.take().is_empty());
+        assert_eq!(rig.c.asked, [(0, 5), (4, 9)]);
+    }
+
+    /// A continuing prompt call joins the draft first: the join's rows (those the last window
+    /// left waiting, below the call's start) are asked before the join walks them, and a store
+    /// with no room for them skips the call with nothing walked; a join with no row waiting
+    /// asks nothing, so a refusal is never named for a join that had nothing to walk.
+    #[test]
+    fn a_join_the_store_has_no_room_for_skips_before_it_walks() {
+        let mut rig = after_prompt(64);
+        rig.c.take();
+        rig.c.asked.clear();
+        let held = rig.c.store;
+        rig.c.room = Some(u32::try_from(held).unwrap());
+        let start = rig.c.pos;
+        let call = rig.p.prompt_start(&mut rig.c, start, &[77, 78]).unwrap();
+        assert!(call.is_none());
+        assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        assert!(rig.c.take().is_empty(), "the join walked nothing");
+        assert_eq!(rig.c.asked.len(), 1);
+        assert!(rig.p.take_skip_cause().is_some());
+
+        // a fresh policy with nothing waiting asks nothing and names its own reason
+        let mut p = Policy::<Ar>::new(SHAPE);
+        let mut c = Card::new(64);
+        c.pos = 5;
+        c.room = Some(0);
+        assert!(p.prompt_start(&mut c, 5, &[77]).unwrap().is_none());
+        assert_eq!(p.skip_why(), Some(NOTHING_WAITS));
+        assert!(c.asked.is_empty());
     }
 
     /// A step whose rows the store has no room for skips before the walk
@@ -1532,6 +1645,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// The refusal a step's skip was decided on survives until a caller takes it, through the
+    /// continuing prompt call that asserts the standing skip again before the seat prints the
+    /// join: the log line names the card's answer for a skip decided at a decode step, the common
+    /// one. Taken once, it is gone. A continuing prompt call with the store's room back is still
+    /// the target's alone and asks nothing (the skip is sticky: position 0, or a cut the body
+    /// rejoins the draft at, ends it).
+    /// Mutant: `skip_from` clearing the cause on every call goes red on the first assertion.
+    #[test]
+    fn a_steps_refusal_survives_the_continuing_prompt_that_asserts_its_skip_again() {
+        let mut rig = after_prompt(64);
+        let held = rig.c.store;
+        rig.c.room = Some(u32::try_from(held).unwrap());
+        rig.plain_step().unwrap();
+        assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        // room is back; a chat turn continues the sequence
+        rig.c.room = None;
+        rig.c.asked.clear();
+        let start = rig.c.pos;
+        assert!(
+            rig.p
+                .prompt_start(&mut rig.c, start, &[77])
+                .unwrap()
+                .is_none()
+        );
+        assert!(rig.c.take().is_empty(), "the call is the target's alone");
+        assert!(rig.c.asked.is_empty(), "a standing skip asks nothing");
+        assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        assert!(
+            rig.p.take_skip_cause().is_some(),
+            "the cause is still there"
+        );
+        assert!(rig.p.take_skip_cause().is_none(), "taken once");
     }
 
     /// A chain the store has no room for is refused before the policy takes

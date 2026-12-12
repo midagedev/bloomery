@@ -2405,10 +2405,18 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
             }
         }
     })?;
-    let d = state.sampling.params();
     // A constraint that waits for the model's call opener leaves the request
     // free text until it comes: it keeps the free-text defaults and controls.
     let starts_at_once = constraint.as_ref().is_some_and(|c| !c.waits_for_call());
+    // The request's temperature: its own, else 0 for a program that starts at once, else the
+    // file's. A request at 0 is greedy and starts from the defaults that leave it greedy
+    // ([`crate::defaults::SamplingDefaults::params_for`]); one above 0 from the file's whole set.
+    let temperature = get_f32(o, "temperature")?.unwrap_or(if starts_at_once {
+        0.0
+    } else {
+        state.sampling.params().temperature
+    });
+    let d = state.sampling.params_for(temperature);
     let seed = match get_i(o, "seed")? {
         Some(s) if s >= 0 => s as u64,
         _ => mix(state.next_id() ^ unix_now().rotate_left(17)) & u64::from(u32::MAX),
@@ -2436,11 +2444,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         usize::try_from(n).expect("a count in 0..=i32::MAX fits usize")
     });
     let mut sampling = SamplingParams {
-        temperature: get_f32(o, "temperature")?.unwrap_or(if starts_at_once {
-            0.0
-        } else {
-            d.temperature
-        }),
+        temperature,
         top_k: top_k.map_or(d.top_k, |k| i32::try_from(k).unwrap_or(i32::MAX)),
         top_p: get_f32(o, "top_p")?.unwrap_or(d.top_p),
         min_p: get_f32(o, "min_p")?.unwrap_or(d.min_p),
@@ -2961,9 +2965,9 @@ fn props(state: &State) -> Value {
     if let Some(side) = &state.side {
         props["embedding_model"] = json!({ "alias": side.name, "path": side.path });
     }
-    // Declared where a request's `reasoning_budget` caps the think span, and left out where the
-    // field is refused: a client reads the one key and value.
-    if budgets_reasoning(state.tool_format) {
+    // Declared where a request's `reasoning_budget` caps a think span, and left out where the
+    // field is refused or the template has no span to cap: a client reads the one key and value.
+    if declares_reasoning_budget(state) {
         props["reasoning_budget"] = json!("request");
     }
     if let Some(f) = state.script_filter {
@@ -4308,12 +4312,21 @@ fn asking_no_thinking(b: &Map<String, Value>) -> Map<String, Value> {
     off
 }
 
-/// Whether a request's `reasoning_budget` caps the think span on a template of this tool format:
-/// every format whose reasoning is a `<think>` span the generation loop counts ids of. Inkling 2's
-/// thinking is a block and Muse Spark's reasoning a message to `self`, which no budget closes, so
-/// both refuse the field ([`scanned_reasoning_budget`]) and `/props` leaves the key `reasoning_budget`
-/// out. The one owner of that refusal and of the declaration, with no wildcard: a new format
-/// decides here.
+/// Whether `/props` declares `"reasoning_budget": "request"`: the field is taken on the seat
+/// ([`budgets_reasoning`]) and its template names the seat's think tags, so a span exists for the
+/// budget to be spent in. A template without them (a model whose span the template never writes
+/// or opens) has no span to cap: a budget sent to it is accepted as before and nothing is spent,
+/// so the server does not claim it.
+fn declares_reasoning_budget(state: &State) -> bool {
+    budgets_reasoning(state.tool_format) && state.template.source().contains(state.think.open)
+}
+
+/// Whether a request's `reasoning_budget` is taken on a template of this tool format: every format
+/// whose reasoning is a `<think>` span the generation loop counts ids of. Inkling 2's thinking is a
+/// block and Muse Spark's reasoning a message to `self`, which no budget closes, so both refuse the
+/// field ([`scanned_reasoning_budget`]). The one owner of that refusal, with no wildcard: a new
+/// format decides here. Whether `/props` declares the field is the narrower
+/// [`declares_reasoning_budget`], which also wants the template's span.
 fn budgets_reasoning(format: ToolFormat) -> bool {
     match format {
         ToolFormat::Inkling | ToolFormat::MuseSpark => false,
@@ -8251,8 +8264,7 @@ mod tests {
             sequence: Some("top_k;top_p;temperature".to_owned()),
             ..General::default()
         };
-        let defaults = crate::defaults::SamplingDefaults::resolve(&General::default(), &file)
-            .expect("the keys resolve");
+        let defaults = crate::defaults::SamplingDefaults::resolve(&file).expect("the keys resolve");
         let (addr, _state, _ended) = super::testserve::spawn_defaults(
             Box::new(crate::MockEngine::new(64)),
             super::testserve::mock_config(),
@@ -8316,8 +8328,7 @@ mod tests {
             temp: Some(1.0),
             ..General::default()
         };
-        let defaults = crate::defaults::SamplingDefaults::resolve(&General::default(), &file)
-            .expect("the keys resolve");
+        let defaults = crate::defaults::SamplingDefaults::resolve(&file).expect("the keys resolve");
         let (addr, _state, _ended) = super::testserve::spawn_defaults(
             Box::new(crate::MockEngine::new(64)),
             super::testserve::mock_config(),
@@ -8350,6 +8361,76 @@ mod tests {
             props["default_generation_settings"]["temperature"].to_string(),
             "0.800000011920929"
         );
+    }
+
+    /// A request at a temperature of 0 stays greedy whatever the model file names: a file's
+    /// `penalty_repeat`, XTC and a `sequence` without `temperature` would make it a sampler's draw
+    /// and take it off the jump arm of a constrained call, so a greedy request (its own
+    /// `temperature` 0, or a program that starts at once with none set) starts from the built-in
+    /// values of those and keeps the arm, while a request that names one of them itself still gets
+    /// it and a request that samples gets the file's. The file's keys that do not move the argmax
+    /// (`top_k`, `top_p`) still reach it. Mutant: `params_for` answering the file's whole set at 0
+    /// goes red on the first assertions (the request draws and the arm is `step`).
+    #[test]
+    fn a_greedy_request_stays_greedy_over_the_files_penalties_and_keeps_the_jump_arm() {
+        use gguf::sampling::General;
+        let file = General {
+            temp: Some(0.7),
+            top_k: Some(20),
+            penalty_repeat: Some(1.1),
+            xtc_probability: Some(0.5),
+            sequence: Some("top_k;top_p".to_owned()),
+            ..General::default()
+        };
+        let defaults = crate::defaults::SamplingDefaults::resolve(&file).expect("the keys resolve");
+        // the file's own set samples; a greedy request's does not and reads no history
+        assert!(defaults.params().draws() && defaults.params().reads_history());
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..defaults.params_for(0.0).clone()
+        };
+        assert!(!greedy.draws() && !greedy.reads_history(), "{greedy:?}");
+        assert_eq!(greedy.top_k, 20, "the keys that leave the argmax stay");
+        assert_eq!(defaults.params_for(0.5), defaults.params());
+        let (addr, _state, _ended) = super::testserve::spawn_defaults(
+            Box::new(crate::MockEngine::new(64)),
+            super::testserve::mock_config(),
+            defaults,
+        );
+        let ask = |extra: Value| {
+            let mut body = json!({"prompt": "ab", "n_predict": 1,
+                "response_format": {"type": "json_object"}});
+            body.as_object().expect("a body");
+            body.as_object_mut()
+                .expect("a body")
+                .extend(extra.as_object().expect("extra").clone());
+            let (status, text) = roundtrip(addr, "POST", "/completion", &body.to_string());
+            assert_eq!(status, 200, "{extra}: {text}");
+            let reply: Value = serde_json::from_str(&text).expect("JSON");
+            let arm = reply["timings"]["constrained"]["arm"].clone();
+            (reply["generation_settings"].clone(), arm)
+        };
+        // a program that starts at once, none of the fields set: greedy, and on the jump arm
+        let (g, arm) = ask(json!({}));
+        assert_eq!(
+            (g["temperature"].as_f64(), g["repeat_penalty"].as_f64()),
+            (Some(0.0), Some(1.0))
+        );
+        assert_eq!(g["xtc_probability"].as_f64(), Some(0.0));
+        assert_eq!(arm, "jump", "{g}");
+        // its own temperature 0: the same
+        let (g, arm) = ask(json!({"temperature": 0}));
+        assert_eq!(g["repeat_penalty"].as_f64(), Some(1.0));
+        assert_eq!(arm, "jump", "{g}");
+        // a field the request names itself still does what it did: the penalty reads the ids
+        let (g, arm) = ask(json!({"temperature": 0, "repeat_penalty": 1.3}));
+        assert_eq!(g["repeat_penalty"].to_string(), "1.2999999523162842");
+        assert_eq!(arm, "step", "{g}");
+        // a request that samples gets the file's penalties, and so steps
+        let (g, arm) = ask(json!({"temperature": 0.8}));
+        assert_eq!(g["repeat_penalty"].to_string(), "1.100000023841858");
+        assert_eq!(g["xtc_probability"].as_f64(), Some(0.5));
+        assert_eq!(arm, "step", "{g}");
     }
 
     /// `samplers` is the order the chain runs in: llama-server's names, their aliases or its
@@ -8879,31 +8960,38 @@ mod tests {
         }
     }
 
-    /// `/props` declares `"reasoning_budget": "request"` where a request's `reasoning_budget`
-    /// caps the think span, and has no such key where the field is refused (Inkling 2 and Muse
-    /// Spark, whose reasoning no budget closes): the declaration and the refusal are one owner's,
-    /// so a template that declares it takes a budget of 5 and one that does not answers a 400
-    /// naming the field. Mutant: the key written on every seat (the refusing templates' cases go
-    /// red).
+    /// `/props` declares `"reasoning_budget": "request"` where a request's `reasoning_budget` caps a
+    /// think span: the seat takes the field and the template names its think tags. Three classes:
+    /// a template with the span declares it and takes a budget of 5; a template without the span
+    /// (the test server's) does not declare it, and a budget sent to it is accepted as before
+    /// (nothing is spent: no span opens); a template whose family refuses the field (Inkling 2 and
+    /// Muse Spark, whose reasoning no budget closes) does not declare it and answers a 400 naming
+    /// the field. Mutants: the key written on every seat that takes the field (the span-less
+    /// template's case goes red), and on every seat (the refusing templates' cases).
     #[test]
     fn props_declares_the_per_request_reasoning_budget_where_it_is_taken() {
-        for (template, declared) in [
+        // (template, declared in /props, a budget of 5 is refused)
+        for (template, declared, refused) in [
             (
                 include_str!("../tests/fixtures/qwen38-chat-template.jinja"),
                 true,
+                false,
             ),
             (
                 include_str!("../tests/fixtures/qwen3-chat-template.jinja"),
                 true,
+                false,
             ),
-            (super::testserve::TEMPLATE, true),
+            (super::testserve::TEMPLATE, false, false),
             (
                 include_str!("../tests/fixtures/inkling2-mini-chat-template.jinja"),
                 false,
+                true,
             ),
             (
                 include_str!("../tests/fixtures/musespark-chat-template.jinja"),
                 false,
+                true,
             ),
         ] {
             let (addr, _state, _ended) = super::testserve::spawn(
@@ -8926,11 +9014,11 @@ mod tests {
             );
             assert_eq!(
                 status == 200,
-                declared,
-                "a template that declares the budget takes it, and one that does not refuses it: \
-                 {answer}"
+                !refused,
+                "a budget is refused where the family refuses the field and taken everywhere else, \
+                 the declaration or not: {answer}"
             );
-            if !declared {
+            if refused {
                 assert!(
                     answer.contains("\"param\":\"reasoning_budget\""),
                     "{answer}"

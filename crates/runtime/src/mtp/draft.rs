@@ -350,6 +350,12 @@ impl<H: Host> MtpDraft<H> {
             .map_err(Into::into)
     }
 
+    /// The refusal the last skip for [`super::STORE_NO_ROOM`] was decided on, once: the card's own
+    /// words, for the line that names the skip.
+    pub fn take_skip_cause(&mut self) -> Option<String> {
+        self.policy.take_skip_cause()
+    }
+
     /// The chain `c` the policy decided, run on the target's selected
     /// sequence ([`Host::chain`]) into `out`, with each id's probability into
     /// the draft's own `p` when `read_p`, and kept ([`MtpDraft::proposed`]).

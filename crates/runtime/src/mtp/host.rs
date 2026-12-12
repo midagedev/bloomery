@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use super::{Chain, Exec, Parked, Walk};
+use super::{Backed, Chain, Exec, Parked, Walk};
 use crate::Verify;
 use crate::prompt::CallEnd;
 use crate::seqbytes::StateFault;
@@ -92,18 +92,18 @@ pub trait Host: Verify {
 
     /// The draft's store backed for its rows of the positions `from..through`
     /// of the selected sequence: the memory behind them given where the host
-    /// gives it on demand, before a call writes them. `false` when the host
+    /// gives it on demand, before a call writes them. [`Backed::No`] when the host
     /// has no memory for them, with nothing written and the draft's store as
-    /// it stood: the window then skips ([`super::STORE_NO_ROOM`]) and the
-    /// call is the target's alone. The default is a store that is whole from
-    /// the load. Never inside a capture.
+    /// it stood (a growth that took pages before it ran out gave them back): the window then
+    /// skips ([`super::STORE_NO_ROOM`]) and the call is the target's alone. The default is a
+    /// store that is whole from the load. Never inside a capture.
     ///
     /// # Errors
     ///
     /// The host's, for any failure that is not the memory running out.
-    fn back(&mut self, from: u32, through: u32) -> Result<bool, Self::Cause> {
+    fn back(&mut self, from: u32, through: u32) -> Result<Backed, Self::Cause> {
         let _ = (from, through);
-        Ok(true)
+        Ok(Backed::Yes)
     }
 
     /// One walk of the draft with no readback: `w`'s rows, at most
@@ -326,7 +326,7 @@ impl<H: Host> Exec<H::Arena> for On<'_, H> {
         self.t.held()
     }
 
-    fn room(&mut self, from: u32, through: u32) -> Result<bool, H::Cause> {
+    fn room(&mut self, from: u32, through: u32) -> Result<Backed, H::Cause> {
         self.t.back(from, through)
     }
 }

@@ -1051,7 +1051,7 @@ struct Loaded {
 ///
 /// | error | what it says | final |
 /// |---|---|---|
-/// | `Format` | refused by name: another model's state, a layout, a draft side or a count that does not fit, a corrupt state (the seats' `GpuError::State` and `Shape`) | yes |
+/// | `Format` | refused by name: another model's state, a layout, a draft side or a count that does not fit, a corrupt state (the seats' `GpuError::State` and `Shape`); also a state whose draft store the card has no memory for (`Shape` as well), which a later try may pass but is final for the cache it names all the same, no kind for "no room now" being there | yes |
 /// | `NoRoom` | the staging pool has no room now | no |
 /// | `Io` | a read failed | no |
 /// | `Unsupported` | the engine takes no state back: it has no state of its own to lose by it | no |
@@ -4374,9 +4374,8 @@ impl Gen {
     /// is closed, or never opened. One pass over the text, read once, where the model ended the
     /// sequence.
     fn span_open_chars(&self) -> Option<usize> {
-        let mut split = self.think_probe.clone()?;
-        let reasoning = split.push(self.scan.text(), &self.specials).reasoning;
-        split.in_span().then(|| reasoning.chars().count())
+        let split = self.think_probe.clone()?;
+        span_open_chars_of(split, self.scan.text(), &self.specials)
     }
 
     /// The next id of a jump-arm answer whose every id left is the
@@ -4764,6 +4763,25 @@ pub(crate) fn generate_in_quanta(
     let mut g = Gen::new(slot, sampler, ids.len(), p);
     let r = g.run(slot, &Held::from(ids.to_vec()), &[], p, quantum, sink, tick);
     (r, g.timings().clone())
+}
+
+/// The characters of reasoning `text` holds when the think span `split` reads is still open at its
+/// end, as the chat parser reads it, and `None` when the span is closed or never opened. A tail the
+/// splitter holds back for a close tag the text ended in the middle of (`</thi`) is reasoning, as
+/// the reply's own `reasoning_content` carries it (an open span keeps it as reasoning,
+/// [`ThinkSplit::finish`]), so it is counted: the span's state is read before the stream's end
+/// releases the tail.
+fn span_open_chars_of(
+    mut split: ThinkSplit,
+    text: &str,
+    specials: &[(usize, usize)],
+) -> Option<usize> {
+    let mut reasoning = split.push(text, specials).reasoning;
+    if !split.in_span() {
+        return None;
+    }
+    reasoning.push_str(&split.finish().reasoning);
+    Some(reasoning.chars().count())
 }
 
 #[cfg(test)]
@@ -7893,6 +7911,53 @@ mod sampled_tests {
             &mut tim,
         );
         (r, text, specials)
+    }
+
+    /// The characters of reasoning an open span holds are those of the reply's own
+    /// `reasoning_content`: the span's whole text, a held tail for a close tag the sequence ended
+    /// in the middle of (`</thi`) included, since the splitter keeps it as reasoning when the
+    /// stream ends. A span the text closed, and one it never opened, report none. Mutant:
+    /// counting only what the push released (the held `</thi` is lost) is red on the first case.
+    #[test]
+    fn an_open_spans_characters_include_a_partial_close_tag_held_back() {
+        use crate::reasoning::{ThinkEntry, ThinkSplit, ThinkTags};
+        let open = || ThinkSplit::for_entry_with(ThinkEntry::Open, ThinkTags::THINK);
+        let whole = |text: &str| {
+            let mut split = open();
+            let mut reasoning = split.push(text, &[]).reasoning;
+            reasoning.push_str(&split.finish().reasoning);
+            reasoning
+        };
+        for text in [
+            "Need the time. Let me think",
+            "Need the time. Let me think</thi",
+            "Need the time. Let me think</",
+            "Need the time. Let me think</think",
+        ] {
+            assert_eq!(
+                super::span_open_chars_of(open(), text, &[]),
+                Some(whole(text).chars().count()),
+                "{text:?}"
+            );
+        }
+        let partial = "Need the time.</thi";
+        let pushed = open().push(partial, &[]).reasoning.chars().count();
+        assert!(
+            pushed < partial.chars().count(),
+            "the splitter holds the partial close tag back: {pushed} of {}",
+            partial.chars().count()
+        );
+        assert_eq!(
+            super::span_open_chars_of(open(), partial, &[]),
+            Some(partial.chars().count())
+        );
+        assert_eq!(
+            super::span_open_chars_of(open(), "done</think>The answer.", &[]),
+            None,
+            "a closed span reports none"
+        );
+        let never = ThinkSplit::for_entry_with(ThinkEntry::Closed, ThinkTags::THINK);
+        assert_eq!(super::span_open_chars_of(never, "no span here", &[]), None);
     }
 
     /// `think_open` and `think_chars` are in the timings JSON of a request whose sequence ended

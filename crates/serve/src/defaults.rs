@@ -1,16 +1,13 @@
 //! The server's sampling defaults: the values a request that sets none of a field is sampled with.
 //!
-//! One resolution, once, at the bind: a built-in value (llama-server's, [`SamplingParams`]), a model
-//! file's `general.sampling.*` key ([`gguf::sampling`]), or a flag that sets the default,
-//! the flag first and the file before the built-in value, as llama.cpp's `common_init_sampler_from_model`
-//! lets a command line's sampling setting win over the file's (`common/common.cpp` lines 1079-1137,
-//! commit 59b716523). A request field wins over all three, and a request that starts its program at
-//! once keeps its temperature of 0 ([`crate::api`]'s `starts_at_once`). The load prints each default
-//! with where it came from ([`SamplingDefaults::line`]); `/props` shows the values and their sources.
-//!
-//! The server takes no sampling flag today, so the flag layer is empty where the seats bind
-//! ([`SamplingDefaults::of_model_file`]); a flag parser that lands gives its values to
-//! [`SamplingDefaults::resolve`] and the precedence is already held.
+//! One resolution, once, at the bind: a built-in value (llama-server's, [`SamplingParams`]) or a
+//! model file's `general.sampling.*` key ([`gguf::sampling`]), the file before the built-in value, as
+//! llama.cpp's `common_init_sampler_from_model` takes the file's keys over its built-in ones. A
+//! request field wins over both (request, then file, then built-in); the server takes no sampling
+//! flag, so there is no layer between. A request that starts its program at once keeps its
+//! temperature of 0, and a request whose temperature is 0 is sampled from the built-in values, not
+//! the file's ([`crate::api`]'s `gen_params`). The load prints each default with where it came
+//! from ([`SamplingDefaults::line`]); `/props` shows the values and their sources.
 
 use std::fmt;
 use std::path::Path;
@@ -29,8 +26,6 @@ pub enum Source {
     BuiltIn,
     /// The model file's `general.sampling.*` key.
     File,
-    /// A flag that sets the default.
-    Flag,
 }
 
 impl Source {
@@ -40,7 +35,6 @@ impl Source {
         match self {
             Source::BuiltIn => "built-in",
             Source::File => "file",
-            Source::Flag => "flag",
         }
     }
 }
@@ -60,11 +54,13 @@ struct Knob {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplingDefaults {
     params: SamplingParams,
+    /// What a request at a temperature of 0 starts from when the file's keys would make it a
+    /// sampled request ([`SamplingDefaults::params_for`]); `None` when they would not.
+    greedy: Option<SamplingParams>,
     knobs: Vec<Knob>,
 }
 
-/// A default the file or a flag names that the server cannot take, with the key and the layer
-/// it came from.
+/// A default the file names that the server cannot take, with the key and the layer it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refused(String);
 
@@ -76,12 +72,11 @@ impl fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// `flag`'s value, else `file`'s, else `built_in`, with the layer that gave it.
-fn pick<T>(flag: Option<T>, file: Option<T>, built_in: T) -> (T, Source) {
-    match (flag, file) {
-        (Some(v), _) => (v, Source::Flag),
-        (None, Some(v)) => (v, Source::File),
-        (None, None) => (built_in, Source::BuiltIn),
+/// `file`'s value, else `built_in`, with the layer that gave it.
+fn pick<T>(file: Option<T>, built_in: T) -> (T, Source) {
+    match file {
+        Some(v) => (v, Source::File),
+        None => (built_in, Source::BuiltIn),
     }
 }
 
@@ -90,11 +85,11 @@ impl SamplingDefaults {
     /// names no sampling key resolves to.
     #[must_use]
     pub fn built_in() -> SamplingDefaults {
-        SamplingDefaults::resolve(&General::default(), &General::default())
+        SamplingDefaults::resolve(&General::default())
             .expect("the built-in defaults hold their own rules")
     }
 
-    /// The defaults `flags` and `file` name over the built-in values, the flag before the file.
+    /// The defaults `file` names over the built-in values.
     ///
     /// # Errors
     ///
@@ -102,7 +97,7 @@ impl SamplingDefaults {
     /// be refused with: a repeat penalty that is not above 0, a repeat window below 0 (llama.cpp's
     /// -1, the whole context, is not taken), an XTC value outside 0..=1, a mirostat other than
     /// 0, 1 and 2, and a `sequence` that names a sampler this server does not have or none.
-    pub fn resolve(flags: &General, file: &General) -> Result<SamplingDefaults, Refused> {
+    pub fn resolve(file: &General) -> Result<SamplingDefaults, Refused> {
         let built = SamplingParams::default();
         let bx = Extras::default();
         let mut p = built.clone();
@@ -119,27 +114,23 @@ impl SamplingDefaults {
             Refused(format!("{key} ({}): {why}", source.word()))
         };
 
-        let (v, s) = pick(flags.temp, file.temp, built.temperature);
+        let (v, s) = pick(file.temp, built.temperature);
         p.temperature = v;
         set("temperature", keys::TEMP, json!(f64::from(v)), s);
 
-        let (v, s) = pick(flags.top_k, file.top_k, built.top_k);
+        let (v, s) = pick(file.top_k, built.top_k);
         p.top_k = v;
         set("top_k", keys::TOP_K, json!(v), s);
 
-        let (v, s) = pick(flags.top_p, file.top_p, built.top_p);
+        let (v, s) = pick(file.top_p, built.top_p);
         p.top_p = v;
         set("top_p", keys::TOP_P, json!(f64::from(v)), s);
 
-        let (v, s) = pick(flags.min_p, file.min_p, built.min_p);
+        let (v, s) = pick(file.min_p, built.min_p);
         p.min_p = v;
         set("min_p", keys::MIN_P, json!(f64::from(v)), s);
 
-        let (v, s) = pick(
-            flags.penalty_repeat,
-            file.penalty_repeat,
-            built.repeat_penalty,
-        );
+        let (v, s) = pick(file.penalty_repeat, built.repeat_penalty);
         if !(v.is_finite() && v > 0.0 && (1.0 / v).is_finite()) {
             return Err(refuse(
                 keys::PENALTY_REPEAT,
@@ -156,7 +147,7 @@ impl SamplingDefaults {
         );
 
         let window = i32::try_from(built.repeat_last_n).unwrap_or(i32::MAX);
-        let (v, s) = pick(flags.penalty_last_n, file.penalty_last_n, window);
+        let (v, s) = pick(file.penalty_last_n, window);
         // llama.cpp reads -1 as the whole context: no context is longer than `i32::MAX`
         // ids, so that is a window over every id; any other negative is no window.
         p.repeat_last_n = if v == -1 {
@@ -179,11 +170,7 @@ impl SamplingDefaults {
                 Err(refuse(key, s, format!("{v} is outside 0..=1")))
             }
         };
-        let (v, s) = pick(
-            flags.xtc_probability,
-            file.xtc_probability,
-            bx.xtc_probability,
-        );
+        let (v, s) = pick(file.xtc_probability, bx.xtc_probability);
         p.extras.xtc_probability = unit(keys::XTC_PROBABILITY, v, s)?;
         set(
             "xtc_probability",
@@ -192,11 +179,11 @@ impl SamplingDefaults {
             s,
         );
 
-        let (v, s) = pick(flags.xtc_threshold, file.xtc_threshold, bx.xtc_threshold);
+        let (v, s) = pick(file.xtc_threshold, bx.xtc_threshold);
         p.extras.xtc_threshold = unit(keys::XTC_THRESHOLD, v, s)?;
         set("xtc_threshold", keys::XTC_THRESHOLD, json!(f64::from(v)), s);
 
-        let (v, s) = pick(flags.mirostat, file.mirostat, 0);
+        let (v, s) = pick(file.mirostat, 0);
         p.extras.mirostat = match v {
             0 => Mirostat::Off,
             1 => Mirostat::V1,
@@ -211,15 +198,15 @@ impl SamplingDefaults {
         };
         set("mirostat", keys::MIROSTAT, json!(v), s);
 
-        let (v, s) = pick(flags.mirostat_tau, file.mirostat_tau, bx.mirostat_tau);
+        let (v, s) = pick(file.mirostat_tau, bx.mirostat_tau);
         p.extras.mirostat_tau = v;
         set("mirostat_tau", keys::MIROSTAT_TAU, json!(f64::from(v)), s);
 
-        let (v, s) = pick(flags.mirostat_eta, file.mirostat_eta, bx.mirostat_eta);
+        let (v, s) = pick(file.mirostat_eta, bx.mirostat_eta);
         p.extras.mirostat_eta = v;
         set("mirostat_eta", keys::MIROSTAT_ETA, json!(f64::from(v)), s);
 
-        let (order, s) = pick(flags.sequence.as_deref(), file.sequence.as_deref(), "");
+        let (order, s) = pick(file.sequence.as_deref(), "");
         if s != Source::BuiltIn {
             p.extras.order =
                 sequence_stages(order).map_err(|why| refuse(keys::SEQUENCE, s, why))?;
@@ -230,10 +217,26 @@ impl SamplingDefaults {
         };
         set("samplers", keys::SEQUENCE, json!(names), s);
 
-        Ok(SamplingDefaults { params: p, knobs })
+        // The keys that read the ids before a draw or move the best candidate at a temperature of
+        // 0 (the penalties' window, XTC, a chain order without `temperature`) turn a greedy request
+        // into a sampled one: a request of temperature 0 starts from the built-in values of them.
+        let greedy = (p.repeat_penalty != built.repeat_penalty
+            || p.repeat_last_n != built.repeat_last_n
+            || p.extras != built.extras)
+            .then(|| SamplingParams {
+                repeat_penalty: built.repeat_penalty,
+                repeat_last_n: built.repeat_last_n,
+                extras: built.extras.clone(),
+                ..p.clone()
+            });
+        Ok(SamplingDefaults {
+            params: p,
+            greedy,
+            knobs,
+        })
     }
 
-    /// The defaults the model file at `path` names, over the built-in ones, with no flag layer.
+    /// The defaults the model file at `path` names, over the built-in ones.
     /// A path that is no GGUF file (a folder, a checkpoint's file of another format) names none.
     ///
     /// # Errors
@@ -252,7 +255,7 @@ impl SamplingDefaults {
         } else {
             General::default()
         };
-        SamplingDefaults::resolve(&General::default(), &file).map_err(|e| named(&e))
+        SamplingDefaults::resolve(&file).map_err(|e| named(&e))
     }
 
     /// The defaults as the request parser starts from them: the five sampler fields, the repeat
@@ -260,6 +263,21 @@ impl SamplingDefaults {
     #[must_use]
     pub fn params(&self) -> &SamplingParams {
         &self.params
+    }
+
+    /// The defaults a request of `temperature` starts from. A request of temperature 0 (or
+    /// below) is greedy, the engine's argmax, and stays greedy whatever the file names: it does
+    /// not take the file's repeat penalty and window, XTC, mirostat or chain order (any of which
+    /// would make it a sampler's draw and take it off the jump arm of a constrained call), but
+    /// llama-server's own built-in values of them; the file's other keys, which do not move the
+    /// argmax, stay. A request that sets one of those fields itself still gets it, and a request
+    /// above 0 starts from the file's whole set ([`SamplingDefaults::params`]).
+    #[must_use]
+    pub fn params_for(&self, temperature: f32) -> &SamplingParams {
+        match &self.greedy {
+            Some(greedy) if temperature <= 0.0 => greedy,
+            _ => &self.params,
+        }
     }
 
     /// Whether any default is not the built-in one.
@@ -350,7 +368,7 @@ mod tests {
     /// A file that names no key leaves every default at llama-server's own, each from `built-in`.
     #[test]
     fn a_file_with_no_sampling_key_leaves_the_built_in_defaults() {
-        let d = SamplingDefaults::resolve(&General::default(), &General::default()).unwrap();
+        let d = SamplingDefaults::resolve(&General::default()).unwrap();
         assert_eq!(*d.params(), SamplingParams::default());
         assert!(!d.is_set());
         assert!(d.knobs.iter().all(|k| k.source == Source::BuiltIn));
@@ -366,7 +384,7 @@ mod tests {
     /// came from the file, and the others stay built-in.
     #[test]
     fn the_keys_a_file_names_set_the_defaults_it_names() {
-        let d = SamplingDefaults::resolve(&General::default(), &qwen()).unwrap();
+        let d = SamplingDefaults::resolve(&qwen()).unwrap();
         let p = d.params();
         assert_eq!(
             (p.temperature, p.top_k, p.top_p, p.min_p),
@@ -398,24 +416,21 @@ mod tests {
         assert_eq!(props["top_p"]["key"], "general.sampling.top_p");
     }
 
-    /// A flag that sets a default wins over the file's key, and the file wins over the built-in
-    /// value, knob by knob.
+    /// The file wins over the built-in value, knob by knob, and a knob the file leaves out stays
+    /// built-in; the load line names only those two layers (the server takes no sampling flag,
+    /// and the type has no third source). Mutant: `pick` answering the built-in value over the
+    /// file's goes red on the first assertion.
     #[test]
-    fn a_flag_wins_over_the_file_and_the_file_over_the_built_in_value() {
-        let flags = General {
-            temp: Some(0.2),
-            min_p: Some(0.0),
-            ..General::default()
-        };
-        let d = SamplingDefaults::resolve(&flags, &qwen()).unwrap();
+    fn the_file_wins_over_the_built_in_value_knob_by_knob() {
+        let d = SamplingDefaults::resolve(&qwen()).unwrap();
         let p = d.params();
-        assert_eq!((p.temperature, p.min_p), (0.2, 0.0));
-        assert_eq!((p.top_k, p.top_p), (20, 0.95));
-        assert_eq!(knob(&d, "temperature").source, Source::Flag);
-        assert_eq!(knob(&d, "min_p").source, Source::Flag);
+        assert_eq!((p.temperature, p.top_k, p.top_p), (1.0, 20, 0.95));
+        assert_eq!(p.min_p, SamplingParams::default().min_p);
+        assert_eq!(knob(&d, "temperature").source, Source::File);
         assert_eq!(knob(&d, "top_k").source, Source::File);
+        assert_eq!(knob(&d, "min_p").source, Source::BuiltIn);
         assert_eq!(knob(&d, "repeat_penalty").source, Source::BuiltIn);
-        assert!(d.line().contains("temperature=0.2 (flag)"), "{}", d.line());
+        assert!(!d.line().contains("(flag)"), "{}", d.line());
     }
 
     /// `general.sampling.penalty_last_n` -1 is llama.cpp's whole context: a window over every id,
@@ -427,12 +442,12 @@ mod tests {
             penalty_last_n: Some(n),
             ..General::default()
         };
-        let d = SamplingDefaults::resolve(&General::default(), &file(-1)).unwrap();
+        let d = SamplingDefaults::resolve(&file(-1)).unwrap();
         assert_eq!(d.params().repeat_last_n, i32::MAX as usize);
         assert!(d.line().contains("repeat_last_n=-1 (file:"), "{}", d.line());
-        let d = SamplingDefaults::resolve(&General::default(), &file(0)).unwrap();
+        let d = SamplingDefaults::resolve(&file(0)).unwrap();
         assert_eq!(d.params().repeat_last_n, 0);
-        let e = SamplingDefaults::resolve(&General::default(), &file(-2)).unwrap_err();
+        let e = SamplingDefaults::resolve(&file(-2)).unwrap_err();
         assert!(e.to_string().contains("penalty_last_n"), "{e}");
     }
 
@@ -451,7 +466,7 @@ mod tests {
             mirostat_eta: Some(0.2),
             ..General::default()
         };
-        let d = SamplingDefaults::resolve(&General::default(), &file).unwrap();
+        let d = SamplingDefaults::resolve(&file).unwrap();
         let p = d.params();
         assert_eq!((p.repeat_last_n, p.repeat_penalty), (32, 1.1));
         let x = &p.extras;
@@ -473,7 +488,7 @@ mod tests {
     }
 
     /// A value a request of the field would be refused with is refused at the load, naming the key
-    /// and the layer it came from.
+    /// and the layer it came from (the file).
     #[test]
     fn a_value_the_server_cannot_take_is_refused_by_key_and_layer() {
         for (file, key) in [
@@ -541,25 +556,12 @@ mod tests {
                 keys::SEQUENCE,
             ),
         ] {
-            let e = SamplingDefaults::resolve(&General::default(), &file).unwrap_err();
+            let e = SamplingDefaults::resolve(&file).unwrap_err();
             assert!(
                 e.to_string().starts_with(&format!("{key} (file): ")),
                 "{file:?}: {e}"
             );
-            let e = SamplingDefaults::resolve(&file, &General::default()).unwrap_err();
-            assert!(e.to_string().starts_with(&format!("{key} (flag): ")), "{e}");
         }
-        // A flag's good value replaces a file's bad one before the check: only what is taken is held
-        // to the rules.
-        let bad_file = General {
-            mirostat: Some(3),
-            ..General::default()
-        };
-        let flags = General {
-            mirostat: Some(1),
-            ..General::default()
-        };
-        assert!(SamplingDefaults::resolve(&flags, &bad_file).is_ok());
     }
 
     /// A temporary GGUF header: `kvs` and no tensor.
@@ -591,10 +593,7 @@ mod tests {
             ],
         );
         let d = SamplingDefaults::of_model_file(&with).unwrap();
-        assert_eq!(
-            d,
-            SamplingDefaults::resolve(&General::default(), &qwen()).unwrap()
-        );
+        assert_eq!(d, SamplingDefaults::resolve(&qwen()).unwrap());
         let _ = std::fs::remove_file(&with);
 
         let none = header_file(

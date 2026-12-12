@@ -68,10 +68,14 @@
 //!
 //! The MTP draft's own K/V store grows page by page with a sequence. A growth the card has no
 //! memory for makes that slot's draft skip for the sequence, where it once ended the server: the
-//! `mtp prompt` record carries the slot and `skipped=` its reason, the request runs on plain steps
-//! and no other slot is touched. `BLOOMERY_DRAFT_STORE_CAP` forces the condition at a position
-//! count, and a `setup warning` line says when the draft stores of all the slots, grown to the
-//! slot's context, ask for more than the card has free after the load.
+//! `mtp prompt` record carries the slot, `skipped=` its reason and `cause=` what the card answered,
+//! the request runs on plain steps and no other slot is touched; a refused growth gives back the
+//! pages it took, so the target's own growth keeps its memory. Only memory running out is that
+//! answer: any other failure of a page ends the server by name. A state operation that needs
+//! draft pages the card cannot give is the request's refusal, not the engine's.
+//! `BLOOMERY_DRAFT_STORE_CAP` forces the condition at a position count, and a `setup warning`
+//! line says when the draft stores of all the slots, grown to the slot's context, ask for more
+//! than the card has free after the load.
 //!
 //! `--place` is `a`, `gate`, `bp` or a card list `<stage>[+<tier>…]`
 //! (`generate::Place`, read by `bind::place_word` as every seat reads it); a

@@ -153,6 +153,7 @@ use model::arch::models::headpick::HeadSet;
 use model::arch::qwen35moe::place::MtpTensor;
 use model::placement::Plan;
 use runtime::hc_gated::Geometry;
+use runtime::mtp::Backed;
 use std::sync::Arc;
 
 const WHAT: &str = "qwen4exp Mtp38";
@@ -272,34 +273,69 @@ impl DraftSeq38 {
     }
 }
 
-/// The store backed through `through` positions and the pages a write from `from` on reaches
-/// made the sequence's own: the one door of every growth of the draft's store, the walks' and
-/// [`Mtp38::reserve`]'s. Past the store's cap (`BLOOMERY_DRAFT_STORE_CAP`, a test seam) it
-/// refuses as the room refuses a page the card has no memory for, the named
-/// [`GpuError::NoRoom`], so a door that did not ask first fails by name under the cap and
-/// never grows past it unseen.
+/// The store backed through `through` positions and, with `own` (`Some(from)`), the pages a
+/// write from `from` on reaches made the sequence's own: the one door of every growth of the
+/// draft's store, the walks', [`Mtp38::reserve`]'s and the state operations' ([`Mtp38::fit_store`],
+/// [`Mtp38::share_store`]). A growth that fails leaves the store as it found it: the pages the
+/// call took are given back and the reach put back ([`Roomed::grow`]), so a refusal for memory
+/// takes nothing from the card and the memory the target's own growth needs stays free. Past
+/// the store's cap (`BLOOMERY_DRAFT_STORE_CAP`, a test seam) it refuses as the room refuses a
+/// page the card has no memory for, the named [`GpuError::NoRoom`], so a door that did not ask
+/// first fails by name under the cap and never grows past it unseen.
 fn grow(
     store: &mut Roomed<KvPlanes>,
     cap: Option<usize>,
-    from: usize,
+    own: Option<usize>,
     through: usize,
 ) -> Result<(), GpuError> {
     if let Some(cap) = cap.filter(|&cap| through > cap) {
-        return Err(GpuError::NoRoom {
-            what: WHAT,
-            detail: format!(
-                "a growth of the draft's store to {through} positions is past the {cap} the \
-                 store's cap allows"
-            ),
-            source: Box::new(GpuError::state(WHAT, "the draft store's cap")),
-            asked: 0,
-            free: None,
-            page: 0,
-            spill: false,
-        });
+        return Err(past_cap(cap, through));
     }
-    store.fit(through)?;
-    store.own_from(from)
+    store.grow(own, through)
+}
+
+/// The refusal of a growth to `through` positions past the store's `cap`: the room's own named
+/// refusal for memory.
+fn past_cap(cap: usize, through: usize) -> GpuError {
+    GpuError::NoRoom {
+        what: WHAT,
+        detail: format!(
+            "a growth of the draft's store to {through} positions is past the {cap} the \
+             store's cap allows"
+        ),
+        source: Box::new(GpuError::state(WHAT, "the draft store's cap")),
+        asked: 0,
+        free: None,
+        page: 0,
+        spill: false,
+    }
+}
+
+/// A growth's failure as [`Mtp38::reserve`] answers it: the memory running out (the room's named
+/// [`GpuError::NoRoom`], which the cap seam raises too) is the refusal's text, an answer; every
+/// other failure (a context that cannot bind, a driver error that is not out of memory, a
+/// free-bytes read that failed) is returned as the error it is, so it is never taken for "no room".
+fn refused_for_memory(e: GpuError) -> Result<String, GpuError> {
+    match e {
+        e @ GpuError::NoRoom { .. } => Ok(e.to_string()),
+        e => Err(e),
+    }
+}
+
+/// A refusal for memory of a state operation's growth of the draft's store as the state's
+/// refusal by name ([`GpuError::Shape`]: a seat's failure of that kind is the request's, which
+/// keeps no state or resets the slot, never the engine's, which ends the server); any other failure is
+/// returned as it is.
+fn state_refusal(e: GpuError) -> GpuError {
+    match e {
+        e @ GpuError::NoRoom { .. } => GpuError::shape(
+            WHAT,
+            format!(
+                "the draft's store has no memory for the rows of a state, which is refused: {e}"
+            ),
+        ),
+        e => e,
+    }
 }
 
 impl Mtp38 {
@@ -696,8 +732,14 @@ impl Mtp38 {
 
     /// Back the store's rows of the positions below `n` before a state copy
     /// moves them ([`Room::fit`](crate::room::Room::fit)).
+    ///
+    /// # Errors
+    ///
+    /// A store the card has no memory for, past the cap too, is refused by name as a state the
+    /// seat's request-level kind ([`state_refusal`]), with nothing taken: the state is not saved
+    /// or put back, and the server goes on.
     pub(super) fn fit_store(&mut self, n: usize) -> Result<(), GpuError> {
-        self.store.fit(n)
+        grow(&mut self.store, self.store_cap, None, n).map_err(state_refusal)
     }
 
     /// The store's rows of the first `n` positions taken from `from`,
@@ -720,7 +762,12 @@ impl Mtp38 {
                 ),
             ));
         }
-        let moved = self.store.share(&from.store, n)?;
+        if let Some(cap) = self.store_cap.filter(|&cap| n > cap) {
+            return Err(state_refusal(past_cap(cap, n)));
+        }
+        // A refusal for memory leaves the pages shared so far shared: the server answers a share
+        // it cannot take by resetting the slot.
+        let moved = self.store.share(&from.store, n).map_err(state_refusal)?;
         self.adopt(n)?;
         Ok(moved)
     }
@@ -768,24 +815,19 @@ impl Mtp38 {
     /// The live store's pages behind the rows of the positions `from..through`
     /// given memory of their own before a call writes them, as the walks of
     /// [`Mtp38::run_walk`] ask it, so a store the card has no room for is
-    /// known before the call takes anything: `Ok(false)`, with the pages the
-    /// card could give left backed and no position counted, when the card has
-    /// no memory for a page. Only the draft's own store is asked, and only a
-    /// refusal for memory is the answer `false`; every other failure is the
-    /// call's, returned as it is. `through` past the store's positions asks
+    /// known before the call takes anything: [`Backed::No`] when the card has
+    /// no memory for a page, naming the refusal, with the store as it stood
+    /// (the pages the call took are given back, the rows below the positions
+    /// the store held stay) and no position counted. Only the draft's own store is asked, and only a
+    /// refusal for memory is the answer [`Backed::No`] ([`refused_for_memory`]); every other
+    /// failure is the call's, returned as it is. `through` past the store's positions asks
     /// the store's end. Never inside a capture.
-    pub(super) fn reserve(&mut self, from: usize, through: usize) -> Result<bool, GpuError> {
+    pub(super) fn reserve(&mut self, from: usize, through: usize) -> Result<Backed, GpuError> {
         let through = through.min(self.ctx);
         let from = from.min(through);
-        match grow(&mut self.store, self.store_cap, from, through) {
-            Ok(()) => Ok(true),
-            Err(GpuError::NoRoom { .. }) => Ok(false),
-            // A page the sharing copy of `own_from` could not get: the driver's refusal of the
-            // memory, not the room's named one.
-            Err(GpuError::Driver { source, .. }) if crate::room::is_out_of_memory(&source) => {
-                Ok(false)
-            }
-            Err(e) => Err(e),
+        match grow(&mut self.store, self.store_cap, Some(from), through) {
+            Ok(()) => Ok(Backed::Yes),
+            Err(e) => refused_for_memory(e).map(Backed::No),
         }
     }
 
@@ -2177,7 +2219,7 @@ impl Mtp38 {
         grow(
             &mut self.store,
             self.store_cap,
-            pos0 as usize,
+            Some(pos0 as usize),
             pos0 as usize + m,
         )?;
         if mode == WalkMode::Store {
@@ -2339,7 +2381,7 @@ impl Mtp38 {
         grow(
             &mut self.store,
             self.store_cap,
-            w.pos0 as usize,
+            Some(w.pos0 as usize),
             w.pos0 as usize + w.m,
         )?;
         let b = StoreBlock {
@@ -2559,7 +2601,12 @@ impl Mtp38 {
                 ),
             ));
         }
-        grow(&mut self.store, self.store_cap, pos0 as usize, end + own)?;
+        grow(
+            &mut self.store,
+            self.store_cap,
+            Some(pos0 as usize),
+            end + own,
+        )?;
         let wide = self.geo.wide();
         let a = self.arena()?;
         let host = a.inbox.host_mut()?;
@@ -3722,17 +3769,20 @@ const _: () = assert!(2 * CHAIN_PAIRS + 2 <= MTP_STORE_ROWS_LEAST);
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_HIDDEN, KvPlanes, KvQ8, TargetRows, call_rows, geo, grow};
+    use super::{
+        DEFAULT_HIDDEN, KvPlanes, KvQ8, TargetRows, WHAT, call_rows, geo, grow, past_cap,
+        refused_for_memory, state_refusal,
+    };
     use crate::GpuError;
     use crate::draft::{DraftFeed, Feed, Hidden, WalkMode};
     use crate::media::CallRows;
 
     /// A growth of the draft's store past its cap (`BLOOMERY_DRAFT_STORE_CAP`) is the room's own
-    /// named refusal, `GpuError::NoRoom`, which `Mtp38::reserve` answers `false` and every door
-    /// that did not ask first returns by name, and the store backs no page for it; within the cap,
-    /// and with no cap, the same growth backs its pages. The store's context spans several pages
-    /// of each head's run (a position's row is a few hundred bytes, a page megabytes), so the
-    /// second growth reaches pages the first did not. Mutant: `grow` ignoring the cap (the
+    /// named refusal, `GpuError::NoRoom`, which `Mtp38::reserve` answers [`Backed::No`] and every
+    /// door that did not ask first returns by name, and the store backs no page for it; within the
+    /// cap, and with no cap, the same growth backs its pages. The store's context spans several
+    /// pages of each head's run (a position's row is a few hundred bytes, a page megabytes), so
+    /// the second growth reaches pages the first did not. Mutant: `grow` ignoring the cap (the
     /// refused growth backs pages, and `expect_err` goes red).
     #[test]
     fn growth_past_the_store_cap_is_the_rooms_named_refusal() {
@@ -3745,18 +3795,50 @@ mod tests {
         )
         .expect("a store");
         assert_eq!(store.mapped(), 0, "no page before a growth");
-        grow(&mut store, Some(8192), 0, 8192).expect("a growth to the cap holds");
+        grow(&mut store, Some(8192), Some(0), 8192).expect("a growth to the cap holds");
         let within = store.mapped();
         assert!(within > 0, "the growth backed its pages");
-        let e = grow(&mut store, Some(8192), 8192, 32_768).expect_err("past the cap");
+        let e = grow(&mut store, Some(8192), Some(8192), 32_768).expect_err("past the cap");
         assert!(matches!(e, GpuError::NoRoom { .. }), "{e}");
         assert!(e.to_string().contains("32768 positions"), "{e}");
         assert_eq!(store.mapped(), within, "the refused growth backed no page");
-        grow(&mut store, None, 8192, 32_768).expect("no cap, the same growth holds");
+        grow(&mut store, None, Some(8192), 32_768).expect("no cap, the same growth holds");
         assert!(
             store.mapped() > within,
             "the uncapped growth backed more pages"
         );
+    }
+
+    /// Only the memory running out is the answer "no room" of [`Mtp38::reserve`]: the room's
+    /// named refusal (which the cap seam raises too) is the refusal's text, an answer; a failure
+    /// that is not memory (a state error, a driver error, an unread free-byte count) is returned
+    /// as the error it is, so the draft is never taken off for a fault. Mutant:
+    /// `refused_for_memory` answering every error `Ok` goes red on the second assertion.
+    #[test]
+    fn only_memory_is_the_answer_no_room() {
+        let Ok(text) = refused_for_memory(past_cap(8192, 32_768)) else {
+            panic!("the cap's refusal is an answer");
+        };
+        assert!(text.contains("32768 positions"), "{text}");
+        let fault = GpuError::state(WHAT, "a fault that is not memory");
+        let Err(e) = refused_for_memory(fault) else {
+            panic!("a fault that is not memory is an error, not the answer no room");
+        };
+        assert!(e.to_string().contains("a fault that is not memory"), "{e}");
+    }
+
+    /// A state operation's refusal for memory is the request-level kind (`GpuError::Shape`, which
+    /// the seat reads as the request's: the snapshot keeps no state, a resume or share resets the
+    /// slot), and any other failure of it is returned as it is. Mutant: `state_refusal`
+    /// returning the `NoRoom` as it is (the seat then ends the server) goes red on the first
+    /// assertion.
+    #[test]
+    fn a_states_refusal_for_memory_is_the_requests() {
+        let e = state_refusal(past_cap(8192, 32_768));
+        assert!(matches!(e, GpuError::Shape { .. }), "{e}");
+        assert!(e.to_string().contains("32768 positions"), "{e}");
+        let fault = state_refusal(GpuError::state(WHAT, "a fault that is not memory"));
+        assert!(matches!(fault, GpuError::State { .. }), "{fault}");
     }
 
     /// The walks read each tensor by the name the load holds it under: a tensor the load

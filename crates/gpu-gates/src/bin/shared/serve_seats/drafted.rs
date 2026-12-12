@@ -1565,12 +1565,17 @@ where
 /// rows it caught up, or why it skips.
 fn print_join<B: MtpBody, const M: usize>(spec: &mut Spec<B, M>, slot: usize) {
     if let Some(j) = spec.draft_mut().draft_mut().take_joined() {
-        Record::new(&record::MTP_PROMPT)
+        let record = Record::new(&record::MTP_PROMPT)
             .u("slot", slot)
             .u("start", j.start)
             .u("caught_up", j.caught_up)
-            .w("skipped", j.skipped.unwrap_or("none"))
-            .eprint();
+            .w("skipped", j.skipped.unwrap_or("none"));
+        // A draft that skipped because the card had no memory for its store says what the card
+        // answered (the bytes asked, the free bytes, the driver's own words), on the one line.
+        match spec.draft_mut().draft_mut().take_skip_cause() {
+            Some(cause) => record.w("cause", cause.replace('\n', " ")).eprint(),
+            None => record.eprint(),
+        }
     }
 }
 

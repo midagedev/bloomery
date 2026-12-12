@@ -197,6 +197,7 @@ use gguf::{GgmlType, Split, TensorInfo};
 use model::arch::Arch;
 use model::part::StoredRows;
 use model::placement::{Device, Plan};
+use runtime::mtp::Backed;
 use runtime::prompt::{CallEnd, call_units, chunks, fold_units, heat_call};
 use runtime::seqstate::{Kept, Price, Take};
 use runtime::swaprule::KeptRows;
@@ -2625,19 +2626,18 @@ impl Body38 {
     }
 
     /// The live sequence's draft store backed for the positions `from..through`
-    /// before a call writes them ([`Mtp38::reserve`]): `false` when the card
-    /// has no memory for a page, with nothing written; `true` on a load
-    /// without the layer, which has no store to back. The target's stores are
-    /// not asked: their growth is [`Body38::stage`]'s, a failure of theirs is
-    /// the call's.
+    /// before a call writes them ([`Mtp38::reserve`]): [`Backed::No`], naming the refusal, when
+    /// the card has no memory for a page, with nothing written and the store as it stood;
+    /// [`Backed::Yes`] on a load without the layer, which has no store to back. The target's stores
+    /// are not asked: their growth is [`Body38::stage`]'s, a failure of theirs is the call's.
     ///
     /// # Errors
     ///
     /// Any failure of the store's pages that is not memory running out.
-    pub fn reserve_draft(&mut self, from: usize, through: usize) -> Result<bool, GpuError> {
+    pub fn reserve_draft(&mut self, from: usize, through: usize) -> Result<Backed, GpuError> {
         match self.mtp.as_mut() {
             Some(d) => d.reserve(from, through),
-            None => Ok(true),
+            None => Ok(Backed::Yes),
         }
     }
 

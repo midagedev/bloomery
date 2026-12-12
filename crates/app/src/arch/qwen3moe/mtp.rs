@@ -9,7 +9,7 @@ use bloomery_gpu::draft::{DraftFeed, WalkBounds};
 use bloomery_gpu::media::ImageSpan;
 
 use super::WHAT;
-use crate::mtp::{DraftHead, Feed, MtpBody, UnitSink, WalkMode, write_proposal};
+use crate::mtp::{Backed, DraftHead, Feed, MtpBody, UnitSink, WalkMode, write_proposal};
 use runtime::prompt::CallEnd;
 
 impl MtpBody for Body38 {
@@ -65,9 +65,9 @@ impl MtpBody for Body38 {
     }
 
     /// [`Body38::reserve_draft`]: the draft store's pages for the rows a
-    /// call writes, before it takes anything; `false` when the card has no
+    /// call writes, before it takes anything; [`Backed::No`] when the card has no
     /// memory for them.
-    fn back_draft(m: &mut Qwen38Model, from: u32, through: u32) -> Result<bool, GpuError> {
+    fn back_draft(m: &mut Qwen38Model, from: u32, through: u32) -> Result<Backed, GpuError> {
         let (_, _, body) = m.body_parts(WHAT)?;
         body.reserve_draft(from as usize, through as usize)
     }

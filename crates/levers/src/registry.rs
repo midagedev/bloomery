@@ -1553,8 +1553,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               slots' drafts stand. It forces the condition of a card with no free memory for \
               the draft's pages, which a model that fills the card reaches only past 16,384 \
               positions of several long sequences. Every growth of the store past the cap is \
-              refused the same way, so a door that grows it without asking first ends the \
-              server by name. Unset the engine reads no cap.",
+              refused the same way: the draft's own asks by skipping, and a state's save, \
+              restore or share (a door that does not ask first) by name as the request's \
+              refusal, not the engine's, so a sequence longer than the cap keeps no \
+              end-of-request snapshot while it is set. Unset the engine reads no cap.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
