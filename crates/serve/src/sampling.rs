@@ -385,7 +385,8 @@ impl BreakerCache {
     }
 }
 
-/// The request's [`Extras`]: llama-server's defaults and clamps over `f`, DRY's breakers
+/// The request's [`Extras`]: the server's defaults `d` (llama-server's, or the ones a model file's
+/// sampling keys set, [`crate::defaults`]) and the clamps over `f`, DRY's breakers
 /// resolved against `tok` only while DRY is on, and the newline's id only for `penalize_nl:
 /// false` beside a penalty that changes a logit (`penalizes`).
 ///
@@ -397,12 +398,13 @@ pub(crate) fn extras(
     tok: &dyn Tokenizer,
     cache: &BreakerCache,
     penalizes: bool,
+    d: &Extras,
 ) -> Result<Extras, Refused> {
-    let d = Extras::default();
-    let mirostat = match f.mirostat.map_or(0, |m| m.clamp(0, 2)) {
-        0 => Mirostat::Off,
-        1 => Mirostat::V1,
-        _ => Mirostat::V2,
+    let mirostat = match f.mirostat.map(|m| m.clamp(0, 2)) {
+        None => d.mirostat,
+        Some(0) => Mirostat::Off,
+        Some(1) => Mirostat::V1,
+        Some(_) => Mirostat::V2,
     };
     let multiplier = f.dry_multiplier.unwrap_or(0.0);
     let base = match f.dry_base {
@@ -452,7 +454,7 @@ pub(crate) fn extras(
         mirostat_eta: f.mirostat_eta.unwrap_or(d.mirostat_eta),
         dry,
         penalty_exempt,
-        order: f.samplers,
+        order: f.samplers.or_else(|| d.order.clone()),
     })
 }
 
@@ -600,7 +602,13 @@ mod tests {
 
     /// [`super::extras`] over a cache of its own, which every test but the cache's takes as new.
     fn extras(f: Fields, tok: &dyn Tokenizer, penalizes: bool) -> Result<Extras, Refused> {
-        super::extras(f, tok, &BreakerCache::default(), penalizes)
+        super::extras(
+            f,
+            tok,
+            &BreakerCache::default(),
+            penalizes,
+            &Extras::default(),
+        )
     }
 
     /// A vocabulary whose pieces are the mock's but for the newline, which it lacks.

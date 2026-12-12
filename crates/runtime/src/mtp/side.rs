@@ -355,7 +355,10 @@ mod tests {
             skip: Some(SKIPS[0]),
         };
         assert!(round(&both, 4).is_err_and(|e| e.to_string().contains("beside a skip")));
-        assert!(skip_of(5).is_err());
+        // the first code past the table: the table grows by appending, so the
+        // code that no form names is the one after its last
+        assert!(skip_of(u8::try_from(SKIPS.len()).unwrap() + 1).is_err());
+        assert!(skip_of(u8::try_from(SKIPS.len()).unwrap()).is_ok());
         let mut unknown = Vec::new();
         put(&mut unknown, &ok, |_| 9).expect("a write");
         assert!(take(&mut unknown.as_slice(), 11, arena).is_err());

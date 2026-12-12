@@ -428,6 +428,7 @@ mod tests {
         ("autotune", &[bloomery_levers::AUTOTUNE]),
         ("draft", &[bloomery_levers::DRAFT]),
         ("draft_word", &[bloomery_levers::DRAFT]),
+        ("draft_store_cap", &[bloomery_levers::DRAFT_STORE_CAP]),
         ("elastic", &[bloomery_levers::ELASTIC]),
         (
             "host",

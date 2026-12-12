@@ -896,6 +896,7 @@ where
         if let Some(Some((why, told))) = self.off.get_mut(slot) {
             *told = true;
             Record::new(&record::MTP_PROMPT)
+                .u("slot", slot)
                 .u("start", s.pos())
                 .u("caught_up", 0)
                 .w("skipped", *why)
@@ -1001,7 +1002,7 @@ where
                 if retain {
                     spec.draft_mut().draft_mut().retain_prompt(s)?;
                 }
-                print_join(spec);
+                print_join(spec, slot);
                 Ok(next)
             }
             None => plain(s),
@@ -1095,7 +1096,7 @@ where
         if let Some(spec) = self.spec_mut(slot)?.filter(|_| drafting) {
             print_widths(spec);
             walk(spec.draft_mut().draft_mut(), s)?;
-            print_join(spec);
+            print_join(spec, slot);
         }
         Ok(())
     }
@@ -1196,7 +1197,13 @@ where
     ) -> Result<Drafted, GateError> {
         let drafting = !self.is_off(slot);
         match self.spec_mut(slot)?.filter(|_| drafting) {
-            Some(spec) => Ok(drafted(pass_in_turn(spec, s, last, pick, out)?)),
+            Some(spec) => {
+                let done = drafted(pass_in_turn(spec, s, last, pick, out)?);
+                // A draft that skipped inside this pass (its store had no memory for the rows)
+                // says so once, here.
+                print_join(spec, slot);
+                Ok(done)
+            }
             None => {
                 let argmax = self.step(s, slot, last)?;
                 out.push(pick.pick(s, 0, argmax)?);
@@ -1414,6 +1421,13 @@ where
                 None => app::mtp::pass_slots(s, &mut windows).map_err(GateError::from),
             }
         };
+        // A slot whose draft skipped in this round (its store had no memory for the call's
+        // rows) says so once, where the round's call decided it.
+        for (r, spec) in round.iter().zip(&mut taken) {
+            if let Some(spec) = spec {
+                print_join(spec, r.slot);
+            }
+        }
         for (r, spec) in round.iter().zip(taken) {
             self.specs[r.slot] = spec;
         }
@@ -1549,13 +1563,19 @@ where
 
 /// The draft's join to the held sequence, when a call made one: how many
 /// rows it caught up, or why it skips.
-fn print_join<B: MtpBody, const M: usize>(spec: &mut Spec<B, M>) {
+fn print_join<B: MtpBody, const M: usize>(spec: &mut Spec<B, M>, slot: usize) {
     if let Some(j) = spec.draft_mut().draft_mut().take_joined() {
-        Record::new(&record::MTP_PROMPT)
+        let record = Record::new(&record::MTP_PROMPT)
+            .u("slot", slot)
             .u("start", j.start)
             .u("caught_up", j.caught_up)
-            .w("skipped", j.skipped.unwrap_or("none"))
-            .eprint();
+            .w("skipped", j.skipped.unwrap_or("none"));
+        // A draft that skipped because the card had no memory for its store says what the card
+        // answered (the bytes asked, the free bytes, the driver's own words), on the one line.
+        match spec.draft_mut().draft_mut().take_skip_cause() {
+            Some(cause) => record.w("cause", cause.replace('\n', " ")).eprint(),
+            None => record.eprint(),
+        }
     }
 }
 

@@ -53,6 +53,7 @@ pub const QWEN38_EXPERTS: &str = "BLOOMERY_QWEN38_EXPERTS";
 pub const QWEN3_KV: &str = "BLOOMERY_QWEN3_KV";
 pub const KV_FLOOR: &str = "BLOOMERY_KV_FLOOR";
 pub const KV_HOST: &str = "BLOOMERY_KV_HOST";
+pub const DRAFT_STORE_CAP: &str = "BLOOMERY_DRAFT_STORE_CAP";
 pub const LANE_PREFETCH: &str = "BLOOMERY_LANE_PREFETCH";
 pub const HOST_LANES: &str = "BLOOMERY_HOST_LANES";
 pub const GEN_SLOTS: &str = "BLOOMERY_GEN_SLOTS";
@@ -1530,6 +1531,32 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               by name (`KvUnroomed`) where it refuses `BLOOMERY_KV_FLOOR`; unset and `off` pass. The `plan` line prints `kv_host=` beside `kv_floor=`, and \
               the seat's `kv room` line names the host bytes the planes hold \
               (`kv_host_bytes`).",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: DRAFT_STORE_CAP,
+        class: Class::D,
+        kind: Kind::Count {
+            min: 1,
+            max: u32::MAX as u64,
+            trim: false,
+        },
+        default: Unset::Means("no cap: the card's free memory is the only limit"),
+        doc: "Test seam (`bloomery-serve-qwen38` under the MTP draft): the positions a slot's \
+              draft store may back at most. A call that needs the draft's store backed past \
+              them is refused as the card refuses memory it has not got: the slot's draft \
+              skips for the rest of the sequence (an `mtp prompt` line names why), the call and \
+              every later one of the sequence run as plain steps of the target, and the other \
+              slots' drafts stand. It forces the condition of a card with no free memory for \
+              the draft's pages, which a model that fills the card reaches only past 16,384 \
+              positions of several long sequences. Every growth of the store past the cap is \
+              refused the same way: the draft's own asks by skipping, and a state's save, \
+              restore or share (a door that does not ask first) by name as the request's \
+              refusal, not the engine's, so a sequence longer than the cap keeps no \
+              end-of-request snapshot while it is set. Unset the engine reads no cap.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

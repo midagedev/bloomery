@@ -44,6 +44,13 @@
 //! pass a plain step, until a prompt call from position 0, a restart or a
 //! rejoin ([`MtpDraft::rejoin`]); the call's [`Join`] names why.
 //!
+//! A host whose store takes its memory on demand ([`Host::back`]) is asked
+//! for the rows a call writes before the call takes anything from the window
+//! (a prompt call: for each unit's rows once the target's rows of that unit
+//! are backed, so the draft never takes memory ahead of the target for the
+//! same unit); a store with no room for them skips the draft the same way
+//! ([`STORE_NO_ROOM`]), and the call is the target's alone.
+//!
 //! Every decision of those calls — which rows wait, which walks a call runs
 //! and in which mode, the join checks, the refusals, what a park keeps — is
 //! the window's policy ([`Policy`]), over positions, the context, token ids
@@ -77,7 +84,9 @@ pub mod side;
 pub use draft::{MtpDraft, WindowDraft};
 pub use host::{Host, HostSink, Unit};
 pub use points::PointRows;
-pub use policy::{Call, Chain, Exec, Fail, Policy, Refresh, Refused, SKIPS, Shape, Walk};
+pub use policy::{
+    Backed, Call, Chain, Exec, Fail, Policy, Refresh, Refused, SKIPS, STORE_NO_ROOM, Shape, Walk,
+};
 
 /// The window's name in its refusals.
 pub const WHAT: &str = "MTP window";

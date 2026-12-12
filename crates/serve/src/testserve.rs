@@ -75,6 +75,21 @@ pub(super) fn spawn_with(
     (addr, state, ended)
 }
 
+/// [`spawn`] over a server whose sampling defaults are `defaults` (the ones a model file's
+/// `general.sampling.*` keys give).
+pub(super) fn spawn_defaults(
+    engine: Box<dyn Engine>,
+    config: ServerConfig,
+    defaults: crate::defaults::SamplingDefaults,
+) -> (SocketAddr, Arc<State>, mpsc::Receiver<End>) {
+    let server = Server::bind("127.0.0.1:0", engine, config)
+        .expect("bind")
+        .with_sampling_defaults(defaults);
+    let addr = server.local_addr().expect("addr");
+    let (state, ended) = server.start().expect("start");
+    (addr, state, ended)
+}
+
 /// One HTTP/1.0 request with `headers` past the JSON content type, read to
 /// the connection's end: the status and the body (a stream's whole body).
 pub(super) fn roundtrip(

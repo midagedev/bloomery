@@ -57,7 +57,26 @@ lists every route.
 
 **Sampling defaults.** Unset, a request samples at llama-server's defaults: `temperature` 0.8, `top_k` 40, `top_p`
 0.95, `min_p` 0.05, `repeat_penalty` 1, `repeat_last_n` 64, no token limit but the context (`n_predict` -1) and
-`cache_prompt` true. Send `"temperature": 0` for greedy output.
+`cache_prompt` true, except where the model file names its own: a GGUF's `general.sampling.*` keys (`temp`, `top_k`,
+`top_p`, `min_p`, `penalty_repeat`, `penalty_last_n`, `xtc_probability`, `xtc_threshold`, `mirostat`, `mirostat_tau`,
+`mirostat_eta` and `sequence`, the chain's order as `;`-separated sampler names) are read once at the load and are the
+defaults, as llama.cpp's `common_init_sampler_from_model` takes them. A Qwen file that carries `temp` 1.0, `top_k` 20
+and `top_p` 0.95 samples at those with no field set. A field a request sets wins; a file's value
+wins over llama-server's built-in one (request, then file, then built-in; the server takes no sampling flag). A greedy request stays
+greedy: one whose `temperature` is 0 (set in the request, or the file's `temp` 0 with none set), and one whose program starts
+at once (a forced tool call, a JSON `response_format`), which keeps `temperature` 0 over the file's, are sampled from
+llama-server's built-in defaults, not the file's, so a file's `penalty_repeat`, `penalty_last_n`, XTC, `mirostat` and `sequence`
+never turn it into a sampled request or take its jump arm from it (those apply to a request that samples); a request that sets
+such a field itself still gets it. The load prints one line,
+`sampling defaults: temperature=1 (file: general.sampling.temp), top_k=20 (file: ...), min_p=0.05 (built-in), ...`,
+each default with where it came from (`file` or `built-in`), and `GET /props` states the same under
+`sampling_defaults` (`value`, `from`, `key` for each) beside `default_generation_settings`. A key of a type it does not
+take (a string for `temp`, a float for `top_k`), a value a request of that field would be refused (a `penalty_repeat`
+that is not above 0, a `penalty_last_n` below -1, an XTC value outside 0..=1, a `mirostat` other than 0, 1 or 2) and a
+`sequence` that names a sampler this server lacks end the start by name with the file's path, after the model has
+loaded; llama.cpp keeps the built-in value there and skips an unknown sampler. A `penalty_last_n` of -1 is llama.cpp's
+whole context: a penalty window over every id. The header is read from the model's path: a Qwen3.8 checkpoint folder
+has none and starts at the built-in defaults. Send `"temperature": 0` for greedy output.
 
 **Samplers.** Beyond temperature, top-k, top-p, min-p and the penalties, a request can turn on `typical_p`, `mirostat`
 1 or 2 (with `mirostat_tau` and `mirostat_eta`), DRY (`dry_multiplier`, `dry_base`, `dry_allowed_length`,
@@ -207,6 +226,46 @@ verdict of a dense file and of a routed one, so the contexts the rule compares a
 `--place gate` and with stores shorter than one window. On Qwen3.8 it also goes off on a plan that pages experts from
 NVMe (section 5.4) and on a checkpoint folder without the MTP layer. Each prints a `load draft=off` record with the
 reason, never a refusal.
+
+**The draft's store grows with the sequence (Qwen3.8).** The MTP draft keeps its own K/V store, backed with card pages as a
+sequence's positions grow, past what the load backed. A request whose draft store the card cannot give pages for does
+not end the server: the draft proposes nothing for that sequence, the request goes on with plain steps and finishes as any
+other, the other slots' drafts are untouched, and the server logs one `mtp prompt` record for the slot, `slot=` and
+`skipped=` naming the reason (the draft's store could not be given memory for the positions the call writes) and `cause=`
+what the card answered (the bytes the growth asked, the free bytes, the driver's own words). Only the card's memory running
+out is that answer (the driver's out-of-memory, the room's own refusal for a page past the free bytes, or the test cap
+below); any other failure of a page (a context that cannot bind, a driver error that is not out of memory, a free-byte
+read that failed) is the call's own error and ends the server by name, as it did before the draft grew.
+
+A growth is all or nothing: a refused growth gives back every page it took before the card ran out, so the draft's
+refusal leaves the card's free bytes as they were and the memory the target's next growth needs free. The draft never takes
+memory ahead of the target for the same unit: a prompt call backs the target's rows of each unit first and asks the draft's
+rows of that unit after it (a refusal in the middle of a long prompt leaves the units before it walked and the rest of the
+call the target's alone), a decode window asks the rows of its chain before the chain runs, as the draft proposes what the
+target then verifies, and a call that continues a sequence asks the rows its join walks before it walks them.
+
+The skip lasts for the sequence. The store keeps the rows it held and the pages the earlier units of the same prompt call
+took until the sequence ends or the slot is reset (a refusal in the middle of a prompt keeps the draft rows of the units
+before the refused one), and the draft's own asks take no page more. The draft drafts again at a request that starts at
+position 0, and at a cut or restore to a position whose every row below the store still holds (the rule of a draft that never
+skipped); a request that continues past what the store holds goes on with plain steps, and the seat's note names why (`the
+draft rejoins a kept prefix only while it drafts, ...`). Missed rows are rebuilt from the target's hidden rows of those
+positions, which the step arena no longer holds, and running the target's rows again to make them is the work a continuing
+request is to save. A chat turn that continues the sequence after memory is back therefore goes on with plain steps; its next
+position-0 request drafts again. A save of the state of a skipped slot is the one other ask of the draft's store beyond the
+rows it holds: it backs the pages for the rows of its position through the same door and cap, and a refusal is the request's
+(below). The target's own pages are not covered: a growth of the target's store and the target's side of a state still end
+the server with `cuMemCreate: out of memory`. A state save, restore, slot-file load or shared prefix that needs the
+draft's pages the card cannot give is refused by name as the request's, not the engine's: the end-of-request snapshot is
+not kept (the engine notes it), and a resume or a share that cannot take the draft's rows fails as any state the
+engine refuses (the cache it names is dropped, the slot is reset), the server going on. The `setup` line adds a `setup warning`
+when the draft's stores of all the slots, grown to the slot context, ask for more bytes than the card has free after the
+load, naming the bytes asked and the shortfall; the load itself is never refused for it. `BLOOMERY_DRAFT_STORE_CAP=<positions>`
+(Qwen3.8 with the MTP draft, a test seam) caps each draft store at that many positions so a drafted server meets the refusal
+without filling a card: every growth of the store past it is refused as a card with no memory refuses it, the draft's own
+asks by skipping and a state's save, restore or share by the refusal above (a sequence longer than the cap keeps no
+end-of-request snapshot while the cap is set). The live skip is told by the `mtp prompt` record (and a request's `draft_n`
+stops counting); `/slots` and `timings` carry `draft_why` only for a draft a restore left off.
 
 **Which requests draft.** The MTP drafts run on greedy and sampled requests, on ones that ban an id (`ignore_eos`) or
 bias ids (`logit_bias`), on ones that ask for probabilities and on structured output, alone or beside other running
@@ -484,7 +543,8 @@ would have to be run again to make them: the work the restore was to save). The 
 `GET /slots` gives the slot `draft: "off"` and `draft_why`, and the `timings` of the request that ends on the sequence carry the
 same two fields, with the word `no-side` (the state carries no draft side), `other-kind` (its side is another kind of draft's,
 a lookup's), `saved-off` (it was saved with its draft off: a save made while the draft is off carries the mark on to every
-state restored from it) or `cut`, `logits-row`, `image`, `no-join` (a call after the restore left the draft behind); the fields
+state restored from it) or `cut`, `logits-row`, `image`, `no-join` (a call after the restore left the draft behind) or
+`no-room` (the state was saved after the draft's store could not be given memory for its pages); the fields
 are absent while the draft drafts, and an erase or a request that starts at position 0 turns it on. The server runs on and the
 ids are the target's either way. `GET /cache/files` lists each entry with `draft_side`: `none`, `mtp`, `lookup`, or `unreadable`
 where the entry's last bytes cannot be read. After a restore with no lookup side the lookup draft's context starts empty
@@ -1750,7 +1810,22 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   format's call opener; from there the call follows the program a forced call compiles, until it closes. A tool schema
   that is invalid is a 400; a valid one outside the subset of section 11.4 leaves that request's calls unwatched. Muse
   Spark's replies and Qwen3-Coder's bare first call are not watched. With a draft on, the watched reply keeps the
-  draft's passes.
+  draft's passes. A forced call whose model ends its sequence inside the think span is an error by name (the generation
+  ended inside the think span, before the forced tool call). Under `"auto"` it is not: the model may answer without a
+  call, so the reply is an HTTP 200 with `finish_reason` `"stop"`, reasoning and no content and no call. The server
+  states that fact beside the answer, in the `timings` block (llama-server's, with this server's additions) of a
+  non-streamed reply and of a stream's final chunk (on `/v1/chat/completions`, and on a `/v1/responses` stream's final event;
+  `/v1/messages` and a non-streamed `/v1/responses` reply have no `timings` block, so they carry the stderr line below only; a raw
+  `/completion` carries the keys only where its generation reads a think split): `"think_open": true` and `"think_chars"`, the characters of reasoning
+  the span held (the ids generated are `predicted_n`); neither key is there on any other reply. It is read where the
+  model ends its sequence, from the same think split the reply's `reasoning_content` comes from, so it holds for every
+  request whose reply the server splits that way, a watched call or one left to the model (a tool outside the subset)
+  alike, and on a template whose prompt opens the span as on one that leaves it to the model. Muse Spark's and Inkling 2's
+  replies, whose reasoning is not a think span, carry neither key. Each such request also prints one stderr line after
+  its finish line, `request <id> <route>: slot <n>: the sequence ended inside the think span, after <g> generated ids,
+  <c> characters of reasoning: no answer and no tool call (finish_reason stop, timings think_open)`. A client that treats a
+  reply with no content and no call as a failure reads `think_open` to tell this case from a model that answered with
+  nothing.
 
 **Reasoning fields.**
 
@@ -1806,7 +1881,11 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   refuses the request by name, a JSON `response_format` too (a 400 whose `param` is `response_format`).
   `/props`' `thinking_off` names the template's case: `"switch"`, `"low_effort"`, `"off_word"`, `"neither"` or
   `"fixed"`, and `thinking_off_with_tools` what a request whose output is scanned for tool calls gets: `"same"`, or
-  `"may_think"` on Inkling 2, where the model opens a thinking block at effort 0 whatever the prompt. No prompt turns
+  `"may_think"` on Inkling 2, where the model opens a thinking block at effort 0 whatever the prompt. `/props` also says
+  whether a request may cap the thinking: `"reasoning_budget": "request"` where `reasoning_budget` (above) caps the think span
+  (a template that names the model's think tags; one without them has no span for a budget to spend, so a budget sent to
+  it is accepted and spends nothing, and `/props` does not declare it), and no such key on Inkling 2 and Muse Spark, whose
+  reasoning no budget closes and which refuse the field. No prompt turns
   that off for a request that can call. On 8 prompts that need a web tool and 3 that do not (Inkling 2 Mini MLX
   4-bit, one run each): the effort-0 prompt called on 8 of 8 and thought on 11 of 11; a prompt that ends in the
   answer block called on 4 of 8; a banned thinking opener wrote broken blocks and called on 2 of 8; a prompt with a

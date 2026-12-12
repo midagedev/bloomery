@@ -359,7 +359,8 @@ where
 /// The word a reason the MTP draft is off goes by in `/slots` and `timings` (`draft_why`): the state
 /// put back carried no side (`no-side`), the side of another kind of draft (`other-kind`) or one saved
 /// with its draft off (`saved-off`); the draft skipped after a cut it cannot rejoin (`cut`), a step
-/// that read the logits row (`logits-row`), an image call (`image`) or a join it could not make
+/// that read the logits row (`logits-row`), an image call (`image`), a state saved after the draft's
+/// store could not be given memory for its pages (`no-room`) or a join it could not make
 /// (`no-join`). The reason's own text goes to the server's log.
 fn off_word(why: &'static str) -> &'static str {
     match why {
@@ -369,6 +370,7 @@ fn off_word(why: &'static str) -> &'static str {
         CUT_SKIP => "cut",
         ROW_SKIP => "logits-row",
         IMAGE_SKIP => "image",
+        w if w == runtime::mtp::STORE_NO_ROOM => "no-room",
         _ => "no-join",
     }
 }
@@ -2199,7 +2201,7 @@ mod tests {
     /// the two this binary writes, and a byte no draft writes by its number.
     #[test]
     fn a_draft_that_is_off_has_a_word_for_each_reason_and_a_side_a_name_for_each_kind() {
-        use runtime::mtp::{SKIPS, side as mtp_side};
+        use runtime::mtp::{SKIPS, STORE_NO_ROOM, side as mtp_side};
         for (why, word) in [
             (mtp_side::NO_SIDE, "no-side"),
             (mtp_side::OTHER_KIND, "other-kind"),
@@ -2207,10 +2209,11 @@ mod tests {
             (CUT_SKIP, "cut"),
             (ROW_SKIP, "logits-row"),
             (IMAGE_SKIP, "image"),
+            (STORE_NO_ROOM, "no-room"),
         ] {
             assert_eq!(off_word(why), word, "{why}");
         }
-        for why in SKIPS {
+        for why in SKIPS.into_iter().filter(|&why| why != STORE_NO_ROOM) {
             assert_eq!(off_word(why), "no-join", "{why}");
         }
         assert_eq!(side_kind_name(MTP_SIDE), "mtp");

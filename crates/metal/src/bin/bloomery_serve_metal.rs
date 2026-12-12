@@ -347,8 +347,13 @@ mod cli {
         script_filter: Option<serve::script::ScriptFilter>,
         family: &str,
     ) -> Result<Server, String> {
+        // The model file's `general.sampling.*` keys are the sampling defaults, read once here.
+        let sampling =
+            serve::SamplingDefaults::of_model_file(std::path::Path::new(&config.model_path))
+                .map_err(|e| e.to_string())?;
         let server =
             Server::bind_listener(listener, engine, config, slots).map_err(|e| e.to_string())?;
+        let server = server.with_sampling_defaults(sampling);
         let server = if bloomery_metal::arch::takes(Some(family)).cache {
             server.with_starts(STARTS)
         } else {

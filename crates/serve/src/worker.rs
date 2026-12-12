@@ -1042,6 +1042,20 @@ fn finish_line(name: &ReqName, t: &Timings, cause: &str) -> String {
     )
 }
 
+/// The line a request whose sequence ended inside the think span prints after its finish line
+/// (`Timings::think_open`): its slot, the ids it generated and the characters of reasoning the
+/// span held. The reply holds reasoning only, and its finish reason is `stop`.
+fn think_open_line(name: &ReqName, slot: usize, t: &Timings) -> String {
+    format!(
+        "bloomery-serve: request {}: slot {slot}: the sequence ended inside the think span, after \
+         {} generated ids, {} characters of reasoning: no answer and no tool call (finish_reason \
+         stop, timings think_open)",
+        req_tag(name),
+        t.predicted_n,
+        t.think_chars
+    )
+}
+
 /// The progress line, while one request generates past an interval.
 fn progress_line(name: &ReqName, t: &Timings) -> String {
     format!(
@@ -1924,6 +1938,9 @@ impl Worker {
         let (name, t) = (&a.name, a.job.timings());
         let failed = matches!(ending, Ending::EngineError | Ending::Error);
         self.sh.note(finish_line(name, t, cause_word(stop, failed)));
+        if t.think_open {
+            self.sh.note(think_open_line(name, a.slot, t));
+        }
         relock(&self.sh.done).push(Finished {
             at: SystemTime::now(),
             timings: t.clone(),
@@ -2556,6 +2573,7 @@ mod tests {
 
     use super::{
         Acted, Action, Idle, ReqName, Seen, Shared, Worker, finish_line, progress_line, serve,
+        think_open_line,
     };
     use crate::api::{End, EngineFailure, relock};
     use crate::engine::{Engine, EngineError, Waits};
@@ -2739,6 +2757,30 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// The line of a sequence that ended inside the think span names the request, its slot, the
+    /// ids it generated and the characters of reasoning the span held.
+    #[test]
+    fn the_think_open_line_names_the_slot_and_the_counts() {
+        let name = ReqName {
+            id: 11,
+            route: "/v1/chat/completions".to_owned(),
+            choice: 0,
+            choices: 1,
+        };
+        let t = Timings {
+            predicted_n: 120,
+            think_open: true,
+            think_chars: 4_180,
+            ..Timings::default()
+        };
+        assert_eq!(
+            think_open_line(&name, 3, &t),
+            "bloomery-serve: request 11 /v1/chat/completions: slot 3: the sequence ended inside \
+             the think span, after 120 generated ids, 4180 characters of reasoning: no answer and \
+             no tool call (finish_reason stop, timings think_open)"
+        );
     }
 
     /// A request whose answer the output-language filter left with a broken

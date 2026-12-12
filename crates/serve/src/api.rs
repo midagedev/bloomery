@@ -510,6 +510,7 @@ impl Server {
             tok,
             vocab,
             script_filter: None,
+            sampling: crate::defaults::SamplingDefaults::built_in(),
             script_cache: script::FilterCache::default(),
             breakers: sampling::BreakerCache::default(),
             unknown: crate::fields::Unknown::default(),
@@ -619,6 +620,18 @@ impl Server {
         Arc::get_mut(&mut self.state)
             .expect("the state is shared only once the server starts")
             .think = think;
+        self
+    }
+
+    /// The server with `defaults` as what a request that sets no sampling field is sampled with
+    /// ([`SamplingDefaults::of_model_file`] reads them from the model file), stated once on stderr
+    /// with where each came from. A request field still wins.
+    #[must_use]
+    pub fn with_sampling_defaults(mut self, defaults: crate::defaults::SamplingDefaults) -> Server {
+        eprintln!("bloomery-serve: {}", defaults.line());
+        Arc::get_mut(&mut self.state)
+            .expect("the state is shared only once the server starts")
+            .sampling = defaults;
         self
     }
 
@@ -840,6 +853,9 @@ struct State {
     /// Default output-language script filter (`--output-lang`), inherited by
     /// requests that do not override `output_lang`.
     script_filter: Option<script::ScriptFilter>,
+    /// What a request that sets no sampling field is sampled with, resolved once at the bind
+    /// ([`crate::defaults`]).
+    sampling: crate::defaults::SamplingDefaults,
     /// Lazily compiled per-vocabulary script tables, keyed by script set.
     script_cache: script::FilterCache,
     /// DRY's sequence breakers resolved against the vocabulary, by the list a request sends.
@@ -2166,6 +2182,15 @@ const SAMPLERS: [&str; 9] = [
     "temperature",
 ];
 
+/// The chain `names` order, by the rules of a request's `samplers` ([`sampler_order`]): the model
+/// file's `general.sampling.sequence` is read the same way, and a name this server lacks is refused
+/// by the same words.
+pub(crate) fn sampler_stages(names: &[&str]) -> Result<Option<Vec<sampler::Stage>>, String> {
+    let mut o = Map::new();
+    o.insert("samplers".to_owned(), json!(names));
+    sampler_order(&o).map_err(|e| e.message)
+}
+
 /// A request's `samplers`, which llama-server reads as the order its samplers run in: an
 /// array of names (any ASCII case; its aliases `top-k`, `topk`, `nucleus`, `temp`, `typ` and the
 /// like) or a string of one character a sampler. The chain runs exactly the samplers it names, in
@@ -2380,10 +2405,18 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
             }
         }
     })?;
-    let d = SamplingParams::default();
     // A constraint that waits for the model's call opener leaves the request
     // free text until it comes: it keeps the free-text defaults and controls.
     let starts_at_once = constraint.as_ref().is_some_and(|c| !c.waits_for_call());
+    // The request's temperature: its own, else 0 for a program that starts at once, else the
+    // file's. A request at 0 is greedy and starts from the defaults that leave it greedy
+    // ([`crate::defaults::SamplingDefaults::params_for`]); one above 0 from the file's whole set.
+    let temperature = get_f32(o, "temperature")?.unwrap_or(if starts_at_once {
+        0.0
+    } else {
+        state.sampling.params().temperature
+    });
+    let d = state.sampling.params_for(temperature);
     let seed = match get_i(o, "seed")? {
         Some(s) if s >= 0 => s as u64,
         _ => mix(state.next_id() ^ unix_now().rotate_left(17)) & u64::from(u32::MAX),
@@ -2411,11 +2444,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         usize::try_from(n).expect("a count in 0..=i32::MAX fits usize")
     });
     let mut sampling = SamplingParams {
-        temperature: get_f32(o, "temperature")?.unwrap_or(if starts_at_once {
-            0.0
-        } else {
-            d.temperature
-        }),
+        temperature,
         top_k: top_k.map_or(d.top_k, |k| i32::try_from(k).unwrap_or(i32::MAX)),
         top_p: get_f32(o, "top_p")?.unwrap_or(d.top_p),
         min_p: get_f32(o, "min_p")?.unwrap_or(d.min_p),
@@ -2447,6 +2476,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         &*state.tok,
         &state.breakers,
         sampling.penalizes(),
+        &d.extras,
     )
     .map_err(|r| invalid(r.message).at(r.param))?;
     crate::fields::refuse(o, state.parallel).map_err(|r| invalid(r.message).at(r.param))?;
@@ -2808,7 +2838,7 @@ fn generation_settings(state: &State, p: &GenParams) -> Value {
 fn default_params(state: &State) -> GenParams {
     GenParams {
         n_predict: -1,
-        sampling: SamplingParams::default(),
+        sampling: state.sampling.params().clone(),
         stop: Vec::new(),
         ignore_eos: false,
         stream: false,
@@ -2914,6 +2944,7 @@ fn props(state: &State) -> Value {
         "model_path": state.model_path,
         "model_name": state.alias,
         "default_generation_settings": generation_settings(state, &default_params(state)),
+        "sampling_defaults": state.sampling.props(),
         "total_slots": state.parallel,
         "chat_template": state.template.source(),
         "thinking_off": state.thinking_off.word(),
@@ -2933,6 +2964,11 @@ fn props(state: &State) -> Value {
     });
     if let Some(side) = &state.side {
         props["embedding_model"] = json!({ "alias": side.name, "path": side.path });
+    }
+    // Declared where a request's `reasoning_budget` caps a think span, and left out where the
+    // field is refused or the template has no span to cap: a client reads the one key and value.
+    if declares_reasoning_budget(state) {
+        props["reasoning_budget"] = json!("request");
     }
     if let Some(f) = state.script_filter {
         let bias = match f.strength {
@@ -4276,6 +4312,35 @@ fn asking_no_thinking(b: &Map<String, Value>) -> Map<String, Value> {
     off
 }
 
+/// Whether `/props` declares `"reasoning_budget": "request"`: the field is taken on the seat
+/// ([`budgets_reasoning`]) and its template names the seat's think tags, so a span exists for the
+/// budget to be spent in. A template without them (a model whose span the template never writes
+/// or opens) has no span to cap: a budget sent to it is accepted as before and nothing is spent,
+/// so the server does not claim it.
+fn declares_reasoning_budget(state: &State) -> bool {
+    budgets_reasoning(state.tool_format) && state.template.source().contains(state.think.open)
+}
+
+/// Whether a request's `reasoning_budget` is taken on a template of this tool format: every format
+/// whose reasoning is a `<think>` span the generation loop counts ids of. Inkling 2's thinking is a
+/// block and Muse Spark's reasoning a message to `self`, which no budget closes, so both refuse the
+/// field ([`scanned_reasoning_budget`]). The one owner of that refusal, with no wildcard: a new
+/// format decides here. Whether `/props` declares the field is the narrower
+/// [`declares_reasoning_budget`], which also wants the template's span.
+fn budgets_reasoning(format: ToolFormat) -> bool {
+    match format {
+        ToolFormat::Inkling | ToolFormat::MuseSpark => false,
+        ToolFormat::Dsml(_)
+        | ToolFormat::KvMarkup(_)
+        | ToolFormat::Hermes
+        | ToolFormat::QwenXml(_)
+        | ToolFormat::Mistral
+        | ToolFormat::ErnieXml
+        | ToolFormat::ErgoCall
+        | ToolFormat::Unparsed => true,
+    }
+}
+
 /// `reasoning_budget` on a template whose reasoning only the family's own scan reads (Inkling
 /// 2's thinking block, Muse Spark's message to `self`): the budget's tracker reads a think span
 /// whose tags such a model never writes, so a budget would be accepted and never spent. A prompt
@@ -4292,6 +4357,9 @@ fn scanned_reasoning_budget(
     let Some(budget) = p.reasoning_budget else {
         return Ok(());
     };
+    if budgets_reasoning(state.tool_format) {
+        return Ok(());
+    }
     let why = match state.tool_format {
         ToolFormat::Inkling if prompt.ends_with(inkling::ANSWER) || (budget == 0 && off_calls) => {
             p.reasoning_budget = None;
@@ -4307,7 +4375,7 @@ fn scanned_reasoning_budget(
         ToolFormat::MuseSpark => {
             "its reasoning is a message to self that no budget closes".to_owned()
         }
-        _ => return Ok(()),
+        format => unreachable!("{format:?} budgets reasoning: the early return took it"),
     };
     Err(invalid(format!(
         "reasoning_budget {budget} is not supported by this chat template: {why}"
@@ -8178,6 +8246,193 @@ mod tests {
         );
     }
 
+    /// A model file's `general.sampling.*` keys are the defaults of a request that sets no field:
+    /// `/props` and `generation_settings` report them (and where each came from), a request field
+    /// still wins, the keys the file lacks stay llama-server's, and a request whose program starts
+    /// at once keeps its temperature of 0. Mutants: the defaults read from `SamplingParams::default()`
+    /// again (the file's values vanish from every reply); the request's field ignored for the
+    /// file's value.
+    #[test]
+    fn a_model_files_sampling_keys_are_the_defaults_a_request_gets() {
+        use gguf::sampling::General;
+        let file = General {
+            temp: Some(1.0),
+            top_k: Some(20),
+            top_p: Some(0.95),
+            mirostat: Some(2),
+            xtc_probability: Some(0.25),
+            sequence: Some("top_k;top_p;temperature".to_owned()),
+            ..General::default()
+        };
+        let defaults = crate::defaults::SamplingDefaults::resolve(&file).expect("the keys resolve");
+        let (addr, _state, _ended) = super::testserve::spawn_defaults(
+            Box::new(crate::MockEngine::new(64)),
+            super::testserve::mock_config(),
+            defaults,
+        );
+        let settings = |extra: Value| {
+            let mut body = json!({"prompt": "ab", "n_predict": 1});
+            body.as_object_mut()
+                .expect("a body")
+                .extend(extra.as_object().expect("extra").clone());
+            let (status, text) = roundtrip(addr, "POST", "/completion", &body.to_string());
+            assert_eq!(status, 200, "{extra}: {text}");
+            let reply: Value = serde_json::from_str(&text).expect("JSON");
+            reply["generation_settings"].clone()
+        };
+        let g = settings(json!({}));
+        assert_eq!(g["temperature"], 1.0);
+        assert_eq!(g["top_k"], 20);
+        assert_eq!(g["top_p"].to_string(), "0.949999988079071");
+        // the keys the file lacks stay llama-server's
+        assert_eq!(g["min_p"].to_string(), "0.05000000074505806");
+        assert_eq!(g["repeat_last_n"], 64);
+        assert_eq!(g["mirostat"], 2);
+        assert_eq!(g["xtc_probability"], 0.25);
+        assert_eq!(g["samplers"], json!(["top_k", "top_p", "temperature"]));
+        // a request field wins, one at a time, and `null` is unset
+        let g = settings(json!({"temperature": 0.3, "top_k": 5, "mirostat": 0, "samplers": null}));
+        assert_eq!(g["temperature"].to_string(), "0.30000001192092896");
+        assert_eq!(g["top_k"], 5);
+        assert_eq!(g["mirostat"], 0);
+        assert_eq!(g["top_p"].to_string(), "0.949999988079071");
+        assert_eq!(g["samplers"], json!(["top_k", "top_p", "temperature"]));
+        assert_eq!(
+            settings(json!({"samplers": ["min_p"]}))["samplers"],
+            json!(["min_p"])
+        );
+        // `/props` shows the defaults and where each came from
+        let (status, text) = roundtrip(addr, "GET", "/props", "");
+        assert_eq!(status, 200, "{text}");
+        let props: Value = serde_json::from_str(&text).expect("JSON");
+        let d = &props["default_generation_settings"];
+        assert_eq!(
+            (d["temperature"].as_f64(), d["top_k"].as_i64()),
+            (Some(1.0), Some(20))
+        );
+        assert_eq!(props["sampling_defaults"]["temperature"]["from"], "file");
+        assert_eq!(
+            props["sampling_defaults"]["temperature"]["key"],
+            "general.sampling.temp"
+        );
+        assert_eq!(props["sampling_defaults"]["min_p"]["from"], "built-in");
+    }
+
+    /// A server with no model-file defaults reports llama-server's own as built-in, and a request
+    /// whose program starts at once keeps its temperature of 0 over a file's, while a
+    /// `temperature` it gives still wins. Mutant: the file's temperature taken by a forced call.
+    #[test]
+    fn a_program_that_starts_at_once_keeps_a_temperature_of_zero_over_the_files() {
+        use gguf::sampling::General;
+        let file = General {
+            temp: Some(1.0),
+            ..General::default()
+        };
+        let defaults = crate::defaults::SamplingDefaults::resolve(&file).expect("the keys resolve");
+        let (addr, _state, _ended) = super::testserve::spawn_defaults(
+            Box::new(crate::MockEngine::new(64)),
+            super::testserve::mock_config(),
+            defaults,
+        );
+        let temperature = |extra: Value| {
+            let mut body = json!({"prompt": "ab", "n_predict": 1,
+                "response_format": {"type": "json_object"}});
+            body.as_object_mut()
+                .expect("a body")
+                .extend(extra.as_object().expect("extra").clone());
+            let (status, text) = roundtrip(addr, "POST", "/completion", &body.to_string());
+            assert_eq!(status, 200, "{extra}: {text}");
+            let reply: Value = serde_json::from_str(&text).expect("JSON");
+            reply["generation_settings"]["temperature"].clone()
+        };
+        assert_eq!(temperature(json!({})), 0.0);
+        assert_eq!(temperature(json!({"temperature": 0.5})), 0.5);
+        let (addr, _state, _ended) = super::testserve::spawn(
+            Box::new(crate::MockEngine::new(64)),
+            super::testserve::mock_config(),
+        );
+        let (_, text) = roundtrip(addr, "GET", "/props", "");
+        let props: Value = serde_json::from_str(&text).expect("JSON");
+        assert_eq!(
+            props["sampling_defaults"]["temperature"]["from"],
+            "built-in"
+        );
+        assert_eq!(
+            props["default_generation_settings"]["temperature"].to_string(),
+            "0.800000011920929"
+        );
+    }
+
+    /// A request at a temperature of 0 stays greedy whatever the model file names: a file's
+    /// `penalty_repeat`, XTC and a `sequence` without `temperature` would make it a sampler's draw
+    /// and take it off the jump arm of a constrained call, so a greedy request (its own
+    /// `temperature` 0, or a program that starts at once with none set) starts from the built-in
+    /// values of those and keeps the arm, while a request that names one of them itself still gets
+    /// it and a request that samples gets the file's. The file's keys that do not move the argmax
+    /// (`top_k`, `top_p`) still reach it. Mutant: `params_for` answering the file's whole set at 0
+    /// goes red on the first assertions (the request draws and the arm is `step`).
+    #[test]
+    fn a_greedy_request_stays_greedy_over_the_files_penalties_and_keeps_the_jump_arm() {
+        use gguf::sampling::General;
+        let file = General {
+            temp: Some(0.7),
+            top_k: Some(20),
+            penalty_repeat: Some(1.1),
+            xtc_probability: Some(0.5),
+            sequence: Some("top_k;top_p".to_owned()),
+            ..General::default()
+        };
+        let defaults = crate::defaults::SamplingDefaults::resolve(&file).expect("the keys resolve");
+        // the file's own set samples; a greedy request's does not and reads no history
+        assert!(defaults.params().draws() && defaults.params().reads_history());
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..defaults.params_for(0.0).clone()
+        };
+        assert!(!greedy.draws() && !greedy.reads_history(), "{greedy:?}");
+        assert_eq!(greedy.top_k, 20, "the keys that leave the argmax stay");
+        assert_eq!(defaults.params_for(0.5), defaults.params());
+        let (addr, _state, _ended) = super::testserve::spawn_defaults(
+            Box::new(crate::MockEngine::new(64)),
+            super::testserve::mock_config(),
+            defaults,
+        );
+        let ask = |extra: Value| {
+            let mut body = json!({"prompt": "ab", "n_predict": 1,
+                "response_format": {"type": "json_object"}});
+            body.as_object().expect("a body");
+            body.as_object_mut()
+                .expect("a body")
+                .extend(extra.as_object().expect("extra").clone());
+            let (status, text) = roundtrip(addr, "POST", "/completion", &body.to_string());
+            assert_eq!(status, 200, "{extra}: {text}");
+            let reply: Value = serde_json::from_str(&text).expect("JSON");
+            let arm = reply["timings"]["constrained"]["arm"].clone();
+            (reply["generation_settings"].clone(), arm)
+        };
+        // a program that starts at once, none of the fields set: greedy, and on the jump arm
+        let (g, arm) = ask(json!({}));
+        assert_eq!(
+            (g["temperature"].as_f64(), g["repeat_penalty"].as_f64()),
+            (Some(0.0), Some(1.0))
+        );
+        assert_eq!(g["xtc_probability"].as_f64(), Some(0.0));
+        assert_eq!(arm, "jump", "{g}");
+        // its own temperature 0: the same
+        let (g, arm) = ask(json!({"temperature": 0}));
+        assert_eq!(g["repeat_penalty"].as_f64(), Some(1.0));
+        assert_eq!(arm, "jump", "{g}");
+        // a field the request names itself still does what it did: the penalty reads the ids
+        let (g, arm) = ask(json!({"temperature": 0, "repeat_penalty": 1.3}));
+        assert_eq!(g["repeat_penalty"].to_string(), "1.2999999523162842");
+        assert_eq!(arm, "step", "{g}");
+        // a request that samples gets the file's penalties, and so steps
+        let (g, arm) = ask(json!({"temperature": 0.8}));
+        assert_eq!(g["repeat_penalty"].to_string(), "1.100000023841858");
+        assert_eq!(g["xtc_probability"].as_f64(), Some(0.5));
+        assert_eq!(arm, "step", "{g}");
+    }
+
     /// `samplers` is the order the chain runs in: llama-server's names, their aliases or its
     /// characters, in any order (a sampler left out does not run, an empty list is the plain
     /// softmax), echoed in `generation_settings`; a name or character no sampler has, a name of
@@ -8543,6 +8798,232 @@ mod tests {
                     "tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}"#,
             );
             assert_eq!(tool_request.0 != 501, tools, "{}", tool_request.1);
+        }
+    }
+
+    /// A tool request in `tool_choice` auto whose model ends its sequence inside the think span
+    /// gets what it always got, an HTTP 200 with `finish_reason` `stop`, no content and no call,
+    /// and now the fact: `timings.think_open` (with `think_chars`, the reasoning's characters as
+    /// the reply carries them) on a non-streamed answer and on a stream's final chunk, and one
+    /// stderr line with the request's slot, its generated ids and the span's characters. It holds
+    /// for a call the server watches for and for one it leaves to the model (a tool its program
+    /// subset cannot hold), on a template that leaves the span for the model to open and on one
+    /// whose prompt opens it. A reply that closed the span, one that answered with no span, and
+    /// one that called a tool carry none of it. Mutants: the booking at the end of the sequence
+    /// dropped (no field, no line); the field booked for a reply whose span closed; the booking
+    /// kept to a watched call (the unwatched cases fail).
+    #[test]
+    fn a_tool_request_that_ends_inside_the_think_span_says_so() {
+        // (template, whether its prompt opens the span, a call's markup)
+        let templates = [
+            (
+                include_str!("../tests/fixtures/qwen3-chat-template.jinja"),
+                false,
+                "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {}}\n</tool_call>",
+            ),
+            (
+                include_str!("../tests/fixtures/qwen38-chat-template.jinja"),
+                true,
+                "<tool_call>\n<function=get_time>\n</function>\n</tool_call>",
+            ),
+        ];
+        let watched = json!([{"type": "function", "function": {"name": "get_time",
+            "parameters": {"type": "object", "properties": {}}}}]);
+        // One more tool whose `tags` array the structured-output subset cannot compile: the
+        // reply is left to the model, no watch.
+        let mut unwatched = watched.clone();
+        unwatched
+            .as_array_mut()
+            .expect("tools")
+            .push(json!({"type": "function",
+            "function": {"name": "note", "parameters": {"type": "object",
+                "properties": {"tags": {"type": "array"}}}}}));
+        let ask = |template: &str, tools: &Value, script: &str, stream: bool| {
+            let (addr, state, _ended) = super::testserve::spawn(
+                Box::new(crate::ScriptedEngine::new(4096, script)),
+                templated(template),
+            );
+            let body = json!({"messages": [{"role": "user", "content": "q"}], "tools": tools,
+                "stream": stream, "max_tokens": 200});
+            let (status, text) = roundtrip(addr, "POST", "/v1/chat/completions", &body.to_string());
+            assert_eq!(status, 200, "{text}");
+            let (timings, reasoning) = if stream {
+                let chunks: Vec<Value> = text
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .filter(|d| *d != "[DONE]")
+                    .map(|d| serde_json::from_str::<Value>(d).expect("a chunk"))
+                    .collect();
+                let last = chunks
+                    .iter()
+                    .rfind(|c| c.get("timings").is_some())
+                    .expect("a chunk with the timings");
+                let reasoning: String = chunks
+                    .iter()
+                    .filter_map(|c| c["choices"][0]["delta"]["reasoning_content"].as_str())
+                    .collect();
+                (last["timings"].clone(), reasoning)
+            } else {
+                let v: Value = serde_json::from_str(&text).expect("JSON");
+                let reasoning = v["choices"][0]["message"]["reasoning_content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                (v["timings"].clone(), reasoning)
+            };
+            let lines: Vec<String> = state
+                .shared
+                .notes()
+                .into_iter()
+                .filter(|l| l.contains("ended inside the think span"))
+                .collect();
+            (timings, reasoning, lines, text)
+        };
+        // A server a request is a socket and a thread that live until the test binary ends, and
+        // the gate's process holds a limited number of descriptors: each template, tool set and
+        // transport is met by the open cases below, in a half fraction of their product, and each
+        // reply that must carry nothing by one case of its own.
+        let open_cases = [
+            (0, "watched", false),
+            (0, "unwatched", true),
+            (1, "watched", true),
+            (1, "unwatched", false),
+        ];
+        for (which_template, set, stream) in open_cases {
+            let (template, in_prompt, _) = templates[which_template];
+            let tools = if set == "watched" {
+                &watched
+            } else {
+                &unwatched
+            };
+            let which = format!("template {which_template}, {set} tools, stream {stream}");
+            let opener = if in_prompt { "" } else { "<think>\n" };
+            let open = format!("{opener}Need the time. Let me think about it for a while");
+            let (t, reasoning, lines, text) = ask(template, tools, &open, stream);
+            assert_eq!(t["think_open"], true, "{which}: {t}");
+            let chars = t["think_chars"].as_u64().expect("think_chars");
+            assert!(chars > 0, "{which}: {t}");
+            assert_eq!(
+                chars as usize,
+                reasoning.chars().count(),
+                "{which}: the characters are the reply's own reasoning: {t}"
+            );
+            assert!(
+                text.contains("\"finish_reason\":\"stop\""),
+                "{which}: the finish reason stays stop: {text}"
+            );
+            assert!(!text.contains("tool_calls"), "{which}: {text}");
+            let [line] = &lines[..] else {
+                panic!("{which}: one line a request: {lines:?}");
+            };
+            assert!(
+                line.contains(": slot 0: the sequence ended inside the think span")
+                    && line.contains(&format!("{chars} characters of reasoning")),
+                "{which}: {line}"
+            );
+        }
+        let (qwen3, _, qwen3_call) = templates[0];
+        let (qwen38, _, qwen38_call) = templates[1];
+        for (template, tools, stream, script, why) in [
+            (
+                qwen3,
+                &watched,
+                false,
+                "<think>\nNeed the time.\n</think>\n\nHi.".to_owned(),
+                "a closed span and an answer",
+            ),
+            (
+                qwen3,
+                &unwatched,
+                true,
+                "Hi.".to_owned(),
+                "an answer with no span",
+            ),
+            (
+                qwen38,
+                &unwatched,
+                false,
+                format!("Need.\n</think>\n\n{qwen38_call}"),
+                "a call",
+            ),
+            (
+                qwen3,
+                &watched,
+                true,
+                format!("<think>\nNeed.\n</think>\n\n{qwen3_call}"),
+                "a call",
+            ),
+        ] {
+            let (t, _, lines, _) = ask(template, tools, &script, stream);
+            assert!(t.get("think_open").is_none(), "{why}, stream {stream}: {t}");
+            assert!(lines.is_empty(), "{why}, stream {stream}: {lines:?}");
+        }
+    }
+
+    /// `/props` declares `"reasoning_budget": "request"` where a request's `reasoning_budget` caps a
+    /// think span: the seat takes the field and the template names its think tags. Three classes:
+    /// a template with the span declares it and takes a budget of 5; a template without the span
+    /// (the test server's) does not declare it, and a budget sent to it is accepted as before
+    /// (nothing is spent: no span opens); a template whose family refuses the field (Inkling 2 and
+    /// Muse Spark, whose reasoning no budget closes) does not declare it and answers a 400 naming
+    /// the field. Mutants: the key written on every seat that takes the field (the span-less
+    /// template's case goes red), and on every seat (the refusing templates' cases).
+    #[test]
+    fn props_declares_the_per_request_reasoning_budget_where_it_is_taken() {
+        // (template, declared in /props, a budget of 5 is refused)
+        for (template, declared, refused) in [
+            (
+                include_str!("../tests/fixtures/qwen38-chat-template.jinja"),
+                true,
+                false,
+            ),
+            (
+                include_str!("../tests/fixtures/qwen3-chat-template.jinja"),
+                true,
+                false,
+            ),
+            (super::testserve::TEMPLATE, false, false),
+            (
+                include_str!("../tests/fixtures/inkling2-mini-chat-template.jinja"),
+                false,
+                true,
+            ),
+            (
+                include_str!("../tests/fixtures/musespark-chat-template.jinja"),
+                false,
+                true,
+            ),
+        ] {
+            let (addr, _state, _ended) = super::testserve::spawn(
+                Box::new(crate::MockEngine::new(4096)),
+                templated(template),
+            );
+            let (status, body) = roundtrip(addr, "GET", "/props", "");
+            assert_eq!(status, 200, "{body}");
+            let props: Value = serde_json::from_str(&body).expect("/props is JSON");
+            if declared {
+                assert_eq!(props["reasoning_budget"], "request", "{body}");
+            } else {
+                assert!(props.get("reasoning_budget").is_none(), "{body}");
+            }
+            let (status, answer) = roundtrip(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"reasoning_budget":5}"#,
+            );
+            assert_eq!(
+                status == 200,
+                !refused,
+                "a budget is refused where the family refuses the field and taken everywhere else, \
+                 the declaration or not: {answer}"
+            );
+            if refused {
+                assert!(
+                    answer.contains("\"param\":\"reasoning_budget\""),
+                    "{answer}"
+                );
+            }
         }
     }
 
