@@ -300,7 +300,9 @@ impl SamplingDefaults {
                 };
                 match k.source {
                     Source::File => format!("{}={value} (file: {})", k.name, k.key),
-                    other => format!("{}={value} ({})", k.name, other.word()),
+                    source @ Source::BuiltIn => {
+                        format!("{}={value} ({})", k.name, source.word())
+                    }
                 }
             })
             .collect();
