@@ -2624,6 +2624,47 @@ impl Body38 {
         self.mtp.as_ref()
     }
 
+    /// The live sequence's draft store backed for the positions `from..through`
+    /// before a call writes them ([`Mtp38::reserve`]): `false` when the card
+    /// has no memory for a page, with nothing written; `true` on a load
+    /// without the layer, which has no store to back. The target's stores are
+    /// not asked: their growth is [`Body38::stage`]'s, a failure of theirs is
+    /// the call's.
+    ///
+    /// # Errors
+    ///
+    /// Any failure of the store's pages that is not memory running out.
+    pub fn reserve_draft(&mut self, from: usize, through: usize) -> Result<bool, GpuError> {
+        match self.mtp.as_mut() {
+            Some(d) => d.reserve(from, through),
+            None => Ok(true),
+        }
+    }
+
+    /// The live sequence's draft store as the card holds it: the bytes it
+    /// maps once every page is backed (the rooms only the card may back, all
+    /// of the draft's planes) and the bytes it maps now; `None` on a load
+    /// without the layer. A server that holds several sequences reads the
+    /// first times its slots for what their stores may still ask of the card.
+    #[must_use]
+    pub fn draft_store_card(&self) -> Option<(usize, usize)> {
+        self.mtp
+            .as_ref()
+            .map(|d| (d.store_card_whole(), d.store_card_mapped()))
+    }
+
+    /// Cap the positions a sequence's draft store may back
+    /// ([`Mtp38::reserve`] past them answers as a card with no memory left
+    /// does): the test seam `BLOOMERY_DRAFT_STORE_CAP`, set once at the load.
+    ///
+    /// # Errors
+    ///
+    /// A load without the draft layer.
+    pub fn cap_draft_store(&mut self, positions: usize) -> Result<(), GpuError> {
+        self.draft_mut()?.cap_store(positions);
+        Ok(())
+    }
+
     /// Preserve a shared prompt arena's final hidden row in this
     /// sequence's step arena for its next draft walk.
     pub fn retain_prompt_row(

@@ -33,6 +33,7 @@ pub mod callstream;
 mod caps;
 mod constrain;
 pub mod decide;
+pub mod defaults;
 pub mod dsml;
 pub mod embed;
 pub mod embed_cache;
@@ -78,6 +79,7 @@ pub use api::{
     COMMIT, ChatPreparation, ChatRequest, EngineFailure, FATAL_LINGER, KEEP_ALIVE_IDLE, Keys,
     MAX_CONNECTIONS, ServeError, Server, ServerConfig, VERSION, panic_text,
 };
+pub use defaults::SamplingDefaults;
 pub use engine::{
     Ahead, AutotuneProps, CacheNote, Decoder, DeviceProps, DraftProps, Drafted, Engine,
     EngineError, EngineProps, Flight, Keeps, Landed, ModelProps, Pending, PickProps,

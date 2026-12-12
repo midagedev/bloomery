@@ -66,6 +66,13 @@
 //! leaves a position's bits a function of its own inputs wherever the server
 //! cuts the prompt.
 //!
+//! The MTP draft's own K/V store grows page by page with a sequence. A growth the card has no
+//! memory for makes that slot's draft skip for the sequence, where it once ended the server: the
+//! `mtp prompt` record carries the slot and `skipped=` its reason, the request runs on plain steps
+//! and no other slot is touched. `BLOOMERY_DRAFT_STORE_CAP` forces the condition at a position
+//! count, and a `setup warning` line says when the draft stores of all the slots, grown to the
+//! slot's context, ask for more than the card has free after the load.
+//!
 //! `--place` is `a`, `gate`, `bp` or a card list `<stage>[+<tier>…]`
 //! (`generate::Place`, read by `bind::place_word` as every seat reads it); a
 //! list of more tier cards than the Qwen3.8 body serves (`q38place::Q38_RULE`)
@@ -1073,14 +1080,28 @@ pub(crate) fn refuse_feed(
     Ok(())
 }
 
+/// What the draft stores of `slots` resident sequences may still ask of the card as the
+/// sequences grow to the context, and how far that is past the `free` bytes the card has: each
+/// slot's store whole (`store.0`), less the bytes the live one maps now (`store.1`; the other
+/// slots hold none at the load's end). `None` when the card holds it all. The draft's planes sit
+/// on the card alone, so a page it cannot get is no page on the host: the slot's draft skips.
+fn draft_store_short(slots: usize, store: (usize, usize), free: usize) -> Option<(usize, usize)> {
+    let grow = slots.saturating_mul(store.0).saturating_sub(store.1);
+    grow.checked_sub(free)
+        .filter(|&short| short > 0)
+        .map(|short| (grow, short))
+}
+
 /// The MTP draft's own lever set, which the lookup draft does not read:
-/// its head and its file. `BLOOMERY_MTP_WIDTH` is the width chooser's,
+/// its head, its file and the cap on its store. `BLOOMERY_MTP_WIDTH` is the width chooser's,
 /// which both drafts run behind.
 fn mtp_only_lever(levers: &bloomery_levers::Levers) -> Option<&'static str> {
     if levers.mtp_head_rows().is_some() {
         Some(bloomery_levers::MTP_HEAD_ROWS)
     } else if levers.mtp_draft().is_some() {
         Some(bloomery_levers::MTP_DRAFT)
+    } else if levers.draft_store_cap().is_some() {
+        Some(bloomery_levers::DRAFT_STORE_CAP)
     } else {
         None
     }
@@ -2747,6 +2768,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         vision,
         autotune: a.autotune.unwrap_or(levers.autotune()),
         elastic: levers.elastic(),
+        draft_store_cap: levers.draft_store_cap(),
     };
     let engine = SeatEngine::spawn(
         move || Q38::open(open),
@@ -3016,6 +3038,9 @@ struct SeatArgs {
     /// `BLOOMERY_ELASTIC`: the expert stacks reserved past the plan and settled to the margin
     /// after the open ([`settle_elastic`]).
     elastic: bool,
+    /// `BLOOMERY_DRAFT_STORE_CAP`: the positions a slot's draft store may back
+    /// at most, a test seam ([`Body38::cap_draft_store`]).
+    draft_store_cap: Option<usize>,
 }
 
 /// The Qwen3.8 session on the engine thread: the session over the model,
@@ -3301,6 +3326,21 @@ impl Q38 {
                 .w("why", why)
                 .eprint();
         }
+        if let Some(cap) = a.draft_store_cap {
+            if !a.mtp {
+                return Err(format!(
+                    "{}={cap}: the draft's store is capped, and this load drafts by no MTP layer",
+                    bloomery_levers::DRAFT_STORE_CAP
+                )
+                .into());
+            }
+            m.body_parts(WHAT)?.2.cap_draft_store(cap)?;
+            eprintln!(
+                "load draft=mtp store_cap={cap} ({} set: a test seam, a slot's draft proposes \
+                 nothing past it)",
+                bloomery_levers::DRAFT_STORE_CAP
+            );
+        }
         if a.mtp {
             let d = m.body(WHAT)?.mtp().ok_or("the load opened no MTP draft")?;
             let bytes = (d.resident_bytes() + d.arena_bytes()) as u64;
@@ -3506,6 +3546,23 @@ impl Q38 {
             census.mark("call", record::census_of(b.hybrid()));
         }
         q.census = census;
+        if a.mtp {
+            let (gpu, _, body) = q.s.model_mut().body_parts(WHAT)?;
+            if let Some(store) = body.draft_store_card() {
+                let (free, _) = gpu.mem_info()?;
+                if let Some((grow, short)) = draft_store_short(a.slots, store, free) {
+                    eprint_noted(&format!(
+                        "setup warning: the draft's stores of {} slots at ctx={} may ask {grow} B of \
+                         the card as the sequences grow, and the card has {free} B free after the \
+                         load, {short} B short: a slot whose draft store cannot grow proposes \
+                         nothing from there and its request goes on as plain steps; a smaller \
+                         --ctx-size or --parallel, or BLOOMERY_DRAFT=off, leaves it room \
+                         (runtime value)",
+                        a.slots, a.ctx
+                    ));
+                }
+            }
+        }
         Ok(q)
     }
 
@@ -4719,9 +4776,34 @@ impl Seat for Q38 {
 
 #[cfg(test)]
 mod tests {
+    use super::draft_store_short;
     use super::parse_args;
     use super::ubatch_rule;
     use bloomery_gpu::arch::qwen3moe::ubatch::UBATCH;
+
+    /// The draft's stores ask the card only as far as it holds them: the whole of every slot's
+    /// store less what is mapped, short by the bytes past the free ones, and nothing when the
+    /// free bytes cover the growth.
+    #[test]
+    fn the_drafts_store_growth_is_short_only_past_the_cards_free_bytes() {
+        let whole = 256 << 20;
+        // six slots whose stores are 256 MiB whole
+        assert_eq!(
+            draft_store_short(6, (whole, 0), 1 << 20),
+            Some((6 * whole, 6 * whole - (1 << 20)))
+        );
+        assert_eq!(draft_store_short(6, (whole, 16 << 20), 2 << 30), None);
+        assert_eq!(draft_store_short(6, (whole, 0), 6 * whole), None);
+        assert_eq!(
+            draft_store_short(6, (whole, 0), 6 * whole - 1),
+            Some((6 * whole, 1))
+        );
+        assert_eq!(
+            draft_store_short(1, (whole, whole), 0),
+            None,
+            "a store already whole asks nothing"
+        );
+    }
 
     /// The open's round shape is the body's fact: Qwen3.8's body settles a
     /// partial keep, so the MTP windows and the lookup's verify several slots

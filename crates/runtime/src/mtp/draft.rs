@@ -333,6 +333,23 @@ impl<H: Host> MtpDraft<H> {
             .map_err(Into::into)
     }
 
+    /// Before a chain at the target's position: the draft's store backed for
+    /// the rows the chain writes ([`Host::back`]), asked before the policy
+    /// takes the window's refresh. `false` when the store has no room: the
+    /// draft skips ([`super::STORE_NO_ROOM`]), the window is as it stood, and
+    /// the chain is none. `false` while the draft skips.
+    ///
+    /// # Errors
+    ///
+    /// The host's, for any failure that is not the memory running out.
+    pub fn back_chain(&mut self, t: &mut H) -> Result<bool, H::Error> {
+        let here = t.pos();
+        let mut on = On { t, head: self.head };
+        self.policy
+            .backed_for_chain(&mut on, here)
+            .map_err(Into::into)
+    }
+
     /// The chain `c` the policy decided, run on the target's selected
     /// sequence ([`Host::chain`]) into `out`, with each id's probability into
     /// the draft's own `p` when `read_p`, and kept ([`MtpDraft::proposed`]).
@@ -431,6 +448,9 @@ where
         out: &mut [u32],
         read_p: bool,
     ) -> Result<usize, H::Error> {
+        if !self.back_chain(t)? {
+            return Ok(0);
+        }
         match self.policy.chain(t.pos(), t.ctx(), last, out.len())? {
             None => Ok(0),
             Some(c) => self.run_chain(t, &c, out, read_p),

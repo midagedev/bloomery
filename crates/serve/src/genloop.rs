@@ -255,6 +255,15 @@ pub(crate) struct Timings {
     /// request, which then ran from a full prefill ([`NAMED_KEPT`],
     /// [`NAMED_DROPPED`]; ours; `None` when no named cache was refused).
     pub cache_refused: Option<&'static str>,
+    /// Whether the model ended its sequence inside the think span of a request whose output the
+    /// server splits into reasoning and answer (a request with tools in `tool_choice` auto,
+    /// among them): the reply holds reasoning only, no answer and no call, and its finish reason
+    /// is still `stop` (ours; `false` for every other request, and for a forced call, which ends
+    /// with an error instead ([`GenError::Unclosed`])).
+    pub think_open: bool,
+    /// The characters of reasoning the span held when `think_open` was booked; `0` otherwise.
+    /// The ids generated are `predicted_n`.
+    pub think_chars: usize,
 }
 
 /// The engine calls and picks of a request that follows a program, after its
@@ -294,7 +303,8 @@ impl Timings {
     /// output-language filter's answer carries a broken sequence; a request
     /// that follows a program adds `constrained`, its [`Jump`] counts;
     /// `cache_refused` is there when a named cache was not taken back for the
-    /// request.
+    /// request; `think_open` and `think_chars` are there when the model's sequence ended inside the
+    /// think span ([`Timings::think_open`]).
     pub(crate) fn to_json(&self) -> Value {
         let (pn, dn) = (self.prompt_n as f64, self.predicted_n as f64);
         let mut v = json!({
@@ -327,6 +337,10 @@ impl Timings {
         }
         if let Some(why) = self.cache_refused {
             v["cache_refused"] = json!(why);
+        }
+        if self.think_open {
+            v["think_open"] = json!(true);
+            v["think_chars"] = json!(self.think_chars);
         }
         if let Some(j) = &self.jump {
             v["constrained"] = json!({
@@ -3490,6 +3504,10 @@ pub(crate) struct Gen {
     /// The think-span budget and loop guard, `None` on a request with neither
     /// (or whose prompt closed the span) and once the span closed.
     think: Option<Think>,
+    /// The chat parser's splitter of the span as it stood before any output, for the one read
+    /// at the end of a sequence that the model ended ([`Gen::span_open_chars`]); `None` on a
+    /// request whose output is not split.
+    think_probe: Option<ThinkSplit>,
     /// Whether the request takes the jump arm: it follows a program, asks for
     /// no probabilities, has no think budget and no penalty, and the server
     /// has the arm on.
@@ -3666,6 +3684,7 @@ impl Gen {
             refused_text: None,
             lent_history: Vec::new(),
             tok: None,
+            think_probe: p.think_split.clone(),
             think: (p.reasoning_budget.is_some() || p.reasoning_loop || holds).then(|| {
                 Think::new(
                     split(),
@@ -4206,6 +4225,12 @@ impl Gen {
                     return Err(GenError::Unclosed);
                 }
                 self.stop = StopKind::Eos;
+                // The model's own end with the span still open: the reply is reasoning alone and
+                // its finish reason `stop`, so the timings and the server's log say so.
+                if let Some(chars) = self.span_open_chars() {
+                    self.tim.think_open = true;
+                    self.tim.think_chars = chars;
+                }
                 break;
             }
             let piece = self.dec.push(tok);
@@ -4341,6 +4366,17 @@ impl Gen {
             j.next_calls += 1;
         }
         self.tok = Some(self.answer(g));
+    }
+
+    /// The characters of reasoning the text so far holds when the think span is still open at
+    /// its end, as the chat parser reads it ([`Gen::think_probe`], the same splitter fed the
+    /// same text and special tokens); `None` when the request's output is not split or the span
+    /// is closed, or never opened. One pass over the text, read once, where the model ended the
+    /// sequence.
+    fn span_open_chars(&self) -> Option<usize> {
+        let mut split = self.think_probe.clone()?;
+        let reasoning = split.push(self.scan.text(), &self.specials).reasoning;
+        split.in_span().then(|| reasoning.chars().count())
     }
 
     /// The next id of a jump-arm answer whose every id left is the
@@ -7857,6 +7893,22 @@ mod sampled_tests {
             &mut tim,
         );
         (r, text, specials)
+    }
+
+    /// `think_open` and `think_chars` are in the timings JSON of a request whose sequence ended
+    /// inside the think span, and only of that one.
+    #[test]
+    fn timings_name_an_open_span_only_where_there_is_one() {
+        let clean = Timings::default().to_json();
+        assert!(clean.get("think_open").is_none() && clean.get("think_chars").is_none());
+        let open = Timings {
+            think_open: true,
+            think_chars: 37,
+            ..Timings::default()
+        }
+        .to_json();
+        assert_eq!(open["think_open"], true);
+        assert_eq!(open["think_chars"], 37);
     }
 
     /// `script_cut` is in the timings JSON of a request whose answer the output-language

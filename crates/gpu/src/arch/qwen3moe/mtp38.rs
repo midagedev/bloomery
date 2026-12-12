@@ -243,6 +243,10 @@ pub struct Mtp38 {
     /// Positions of this sequence the store holds: the last walk's end. A
     /// walk may start at or below it, never past it.
     held: usize,
+    /// The positions a sequence's store may back at most
+    /// (`BLOOMERY_DRAFT_STORE_CAP`, a test seam); `None` is the card's free
+    /// memory the only limit.
+    store_cap: Option<usize>,
 }
 
 /// One sequence's side of the draft ([`Body38`]'s
@@ -266,6 +270,36 @@ impl DraftSeq38 {
     pub(super) fn held(&self) -> usize {
         self.held
     }
+}
+
+/// The store backed through `through` positions and the pages a write from `from` on reaches
+/// made the sequence's own: the one door of every growth of the draft's store, the walks' and
+/// [`Mtp38::reserve`]'s. Past the store's cap (`BLOOMERY_DRAFT_STORE_CAP`, a test seam) it
+/// refuses as the room refuses a page the card has no memory for, the named
+/// [`GpuError::NoRoom`], so a door that did not ask first fails by name under the cap and
+/// never grows past it unseen.
+fn grow(
+    store: &mut Roomed<KvPlanes>,
+    cap: Option<usize>,
+    from: usize,
+    through: usize,
+) -> Result<(), GpuError> {
+    if let Some(cap) = cap.filter(|&cap| through > cap) {
+        return Err(GpuError::NoRoom {
+            what: WHAT,
+            detail: format!(
+                "a growth of the draft's store to {through} positions is past the {cap} the \
+                 store's cap allows"
+            ),
+            source: Box::new(GpuError::state(WHAT, "the draft store's cap")),
+            asked: 0,
+            free: None,
+            page: 0,
+            spill: false,
+        });
+    }
+    store.fit(through)?;
+    store.own_from(from)
 }
 
 impl Mtp38 {
@@ -490,6 +524,7 @@ impl Mtp38 {
             graphs: Vec::new(),
             last: None,
             own_at: None,
+            store_cap: None,
             held: 0,
         };
         let c = &plan.draft.cards[0];
@@ -728,6 +763,37 @@ impl Mtp38 {
             last: None,
             held: 0,
         })
+    }
+
+    /// The live store's pages behind the rows of the positions `from..through`
+    /// given memory of their own before a call writes them, as the walks of
+    /// [`Mtp38::run_walk`] ask it, so a store the card has no room for is
+    /// known before the call takes anything: `Ok(false)`, with the pages the
+    /// card could give left backed and no position counted, when the card has
+    /// no memory for a page. Only the draft's own store is asked, and only a
+    /// refusal for memory is the answer `false`; every other failure is the
+    /// call's, returned as it is. `through` past the store's positions asks
+    /// the store's end. Never inside a capture.
+    pub(super) fn reserve(&mut self, from: usize, through: usize) -> Result<bool, GpuError> {
+        let through = through.min(self.ctx);
+        let from = from.min(through);
+        match grow(&mut self.store, self.store_cap, from, through) {
+            Ok(()) => Ok(true),
+            Err(GpuError::NoRoom { .. }) => Ok(false),
+            // A page the sharing copy of `own_from` could not get: the driver's refusal of the
+            // memory, not the room's named one.
+            Err(GpuError::Driver { source, .. }) if crate::room::is_out_of_memory(&source) => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The positions a sequence's store may back at most: a growth past them
+    /// is the room's own refusal for memory ([`grow`]), whichever door asks.
+    /// The test seam `BLOOMERY_DRAFT_STORE_CAP` sets it once at the load.
+    pub(super) fn cap_store(&mut self, positions: usize) {
+        self.store_cap = Some(positions);
     }
 
     /// A sequence's end: the memory of the store's pages past the rows its
@@ -2108,8 +2174,12 @@ impl Mtp38 {
         let w = self.checked(target, feed, mode)?;
         let (m, pos0) = (w.m, w.pos0);
         self.own_at = None;
-        self.store.fit(pos0 as usize + m)?;
-        self.store.own_from(pos0 as usize)?;
+        grow(
+            &mut self.store,
+            self.store_cap,
+            pos0 as usize,
+            pos0 as usize + m,
+        )?;
         if mode == WalkMode::Store {
             let b = StoreBlock {
                 at: 0,
@@ -2266,8 +2336,12 @@ impl Mtp38 {
     ) -> Result<StoreBlock<'f>, GpuError> {
         head.check_opened(WHAT, self.head.rows.is_some())?;
         let w = self.checked(target, DraftFeed::Rows(feed), WalkMode::Store)?;
-        self.store.fit(w.pos0 as usize + w.m)?;
-        self.store.own_from(w.pos0 as usize)?;
+        grow(
+            &mut self.store,
+            self.store_cap,
+            w.pos0 as usize,
+            w.pos0 as usize + w.m,
+        )?;
         let b = StoreBlock {
             at,
             m: w.m,
@@ -2485,8 +2559,7 @@ impl Mtp38 {
                 ),
             ));
         }
-        self.store.fit(end + own)?;
-        self.store.own_from(pos0 as usize)?;
+        grow(&mut self.store, self.store_cap, pos0 as usize, end + own)?;
         let wide = self.geo.wide();
         let a = self.arena()?;
         let host = a.inbox.host_mut()?;
@@ -3649,9 +3722,42 @@ const _: () = assert!(2 * CHAIN_PAIRS + 2 <= MTP_STORE_ROWS_LEAST);
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_HIDDEN, TargetRows, call_rows};
+    use super::{DEFAULT_HIDDEN, KvPlanes, KvQ8, TargetRows, call_rows, geo, grow};
+    use crate::GpuError;
     use crate::draft::{DraftFeed, Feed, Hidden, WalkMode};
     use crate::media::CallRows;
+
+    /// A growth of the draft's store past its cap (`BLOOMERY_DRAFT_STORE_CAP`) is the room's own
+    /// named refusal, `GpuError::NoRoom`, which `Mtp38::reserve` answers `false` and every door
+    /// that did not ask first returns by name, and the store backs no page for it; within the cap,
+    /// and with no cap, the same growth backs its pages. The store's context spans several pages
+    /// of each head's run (a position's row is a few hundred bytes, a page megabytes), so the
+    /// second growth reaches pages the first did not. Mutant: `grow` ignoring the cap (the
+    /// refused growth backs pages, and `expect_err` goes red).
+    #[test]
+    fn growth_past_the_store_cap_is_the_rooms_named_refusal() {
+        let gpu = crate::Gpu::new().expect("a Gpu on device 0");
+        let mut store = KvPlanes::roomed(
+            &gpu.stream_handle(),
+            (geo::N_KV, 65_536, geo::HEAD),
+            KvQ8::F16,
+            "a cap test's store",
+        )
+        .expect("a store");
+        assert_eq!(store.mapped(), 0, "no page before a growth");
+        grow(&mut store, Some(8192), 0, 8192).expect("a growth to the cap holds");
+        let within = store.mapped();
+        assert!(within > 0, "the growth backed its pages");
+        let e = grow(&mut store, Some(8192), 8192, 32_768).expect_err("past the cap");
+        assert!(matches!(e, GpuError::NoRoom { .. }), "{e}");
+        assert!(e.to_string().contains("32768 positions"), "{e}");
+        assert_eq!(store.mapped(), within, "the refused growth backed no page");
+        grow(&mut store, None, 8192, 32_768).expect("no cap, the same growth holds");
+        assert!(
+            store.mapped() > within,
+            "the uncapped growth backed more pages"
+        );
+    }
 
     /// The walks read each tensor by the name the load holds it under: a tensor the load
     /// decodes first by its derived name, one it uploads whole by its file name, and the

@@ -269,7 +269,7 @@ fn driver(op: &'static str) -> impl Fn(DriverError) -> GpuError {
 
 /// Whether a driver refusal is the device's own memory running out: the one
 /// a [`Backing::Spill`] room answers on the host.
-fn is_out_of_memory(source: &DriverError) -> bool {
+pub(crate) fn is_out_of_memory(source: &DriverError) -> bool {
     source.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY
 }
 

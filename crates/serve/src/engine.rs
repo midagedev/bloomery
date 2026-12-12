@@ -598,7 +598,8 @@ pub trait Engine: Send {
         Err(StateError::Unsupported("a cache file entry"))
     }
     /// Why the engine's draft proposes nothing for the sequence the selected slot holds, as a
-    /// word (`no-side`, `other-kind`, `saved-off`, `cut`, `logits-row`, `image`, `no-join`): the
+    /// word (`no-side`, `other-kind`, `saved-off`, `cut`, `logits-row`, `image`, `no-room`,
+    /// `no-join`): the
     /// state put back carried no draft side, a side of another kind or one saved with the draft
     /// off, or a call after it left the draft behind. `None` when it drafts, and for an engine
     /// with no draft that can be off (the default). It is the engine's state, which a save carries

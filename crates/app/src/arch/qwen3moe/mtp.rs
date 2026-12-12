@@ -64,6 +64,14 @@ impl MtpBody for Body38 {
         Ok(m.body(WHAT)?.mtp().map_or(0, Mtp38::held))
     }
 
+    /// [`Body38::reserve_draft`]: the draft store's pages for the rows a
+    /// call writes, before it takes anything; `false` when the card has no
+    /// memory for them.
+    fn back_draft(m: &mut Qwen38Model, from: u32, through: u32) -> Result<bool, GpuError> {
+        let (_, _, body) = m.body_parts(WHAT)?;
+        body.reserve_draft(from as usize, through as usize)
+    }
+
     fn retain_prompt_row(
         m: &mut Qwen38Model,
         walk: TargetRows,

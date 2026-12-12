@@ -771,6 +771,7 @@ fn accessors_read_their_rows() {
             QWEN3_KV,
             KV_FLOOR,
             KV_HOST,
+            DRAFT_STORE_CAP,
             LANE_PREFETCH,
             HOST_LANES,
             GEN_SLOTS,
@@ -1216,6 +1217,37 @@ fn kv_floor_takes_positions_and_a_binary_that_leaves_it_out_refuses_it() {
     let none: &[(&str, &str)] = &[];
     let left_out = read(&env(none), NO_LEVER).expect("an unset lever is no refusal");
     assert_eq!(left_out.kv_floor(), None);
+}
+
+/// `BLOOMERY_DRAFT_STORE_CAP` takes a whole number of positions from 1 to u32::MAX, unset
+/// reads no cap, a value the kind does not take names the lever, and a binary that leaves the
+/// lever out refuses it set.
+#[test]
+fn draft_store_cap_takes_positions_and_a_binary_that_leaves_it_out_refuses_it() {
+    let cap = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.draft_store_cap());
+    assert_eq!(cap(&[]).unwrap(), None);
+    assert_eq!(cap(&[(DRAFT_STORE_CAP, "16384")]).unwrap(), Some(16384));
+    assert_eq!(cap(&[(DRAFT_STORE_CAP, "1")]).unwrap(), Some(1));
+    for bad in ["0", "-1", "16k", "", "4294967296"] {
+        let Err(e) = cap(&[(DRAFT_STORE_CAP, bad)]) else {
+            panic!("{bad:?} is no count of positions and must be refused");
+        };
+        assert!(e.to_string().contains(DRAFT_STORE_CAP), "{bad}: {e}");
+    }
+    let acts = Scope::Main {
+        bin: "b",
+        acts_on: &[DRAFT_STORE_CAP],
+    };
+    assert_eq!(
+        read(&env(&[(DRAFT_STORE_CAP, "4096")]), acts)
+            .unwrap()
+            .draft_store_cap(),
+        Some(4096)
+    );
+    let Err(e) = read(&env(&[(DRAFT_STORE_CAP, "4096")]), NO_LEVER) else {
+        panic!("a binary that leaves the cap out refuses it set");
+    };
+    assert!(e.to_string().contains(DRAFT_STORE_CAP), "{e}");
 }
 
 /// `BLOOMERY_KV_HOST` takes one of `off`, `spill` and `all`, unset is `off`

@@ -41,7 +41,7 @@ pub use registry::{
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
-    ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, GEN_SLOTS, GEN_SLOTS_MAX, HOST_LANES,
+    DRAFT_STORE_CAP, ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, GEN_SLOTS, GEN_SLOTS_MAX, HOST_LANES,
     HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR, KV_HOST,
     LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
     MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
@@ -1722,6 +1722,14 @@ impl Levers {
     #[must_use]
     pub fn qwen3_kv_set(&self) -> Option<&'static str> {
         self.word(QWEN3_KV)
+    }
+
+    /// `BLOOMERY_DRAFT_STORE_CAP`: the positions a slot's MTP draft store may
+    /// back at most; `None` unset, the card's free memory the only limit.
+    #[must_use]
+    pub fn draft_store_cap(&self) -> Option<usize> {
+        self.count(DRAFT_STORE_CAP)
+            .map(|n| Levers::usize_of(DRAFT_STORE_CAP, n))
     }
 
     /// `BLOOMERY_KV_FLOOR` as set: [`KvFloor::At`] its positions,

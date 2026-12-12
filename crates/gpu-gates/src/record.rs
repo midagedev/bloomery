@@ -2135,10 +2135,13 @@ pub static DRAFT_ACCEPTANCE: Kind = Kind {
 pub static MTP_PROMPT: Kind = Kind {
     name: "mtp_prompt",
     head: "mtp prompt",
-    doc: "BLOOMERY_DRAFT=mtp: a prompt call that continues the held sequence: its first \
-          position, the rows the draft walked to catch its store up to it, and why the draft \
-          proposes nothing for the call's generation (none when it drafts).",
+    doc: "BLOOMERY_DRAFT=mtp: the draft's join to a held sequence, a prompt call that continues \
+          it, or the call that ended its drafting (the card had no memory for its store's \
+          pages): the slot, the call's first position, the rows the draft walked to catch its \
+          store up to it, and why the draft proposes nothing for the sequence from there (none \
+          when it drafts).",
     parts: &[
+        opt("slot", U64, ""),
         key("start", U64, "positions"),
         key("caught_up", U64, ""),
         key("skipped", Text, ""),

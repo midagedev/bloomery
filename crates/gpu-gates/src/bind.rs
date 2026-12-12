@@ -147,6 +147,9 @@ pub struct Listen<'a> {
 /// ([`crate::start::plan_was_made`]).
 pub fn bind_server<E: Engine + 'static>(engine: E, l: Listen<'_>) -> Result<Server, GateError> {
     crate::start::plan_was_made()?;
+    // The model file's `general.sampling.*` keys are the sampling defaults of every seat: read
+    // here once, before the listener, and a key of the wrong type ends the start by name.
+    let sampling = serve::SamplingDefaults::of_model_file(l.path)?;
     let slots = slot_config(&l);
     let config = ServerConfig {
         model_alias: l.alias,
@@ -168,7 +171,8 @@ pub fn bind_server<E: Engine + 'static>(engine: E, l: Listen<'_>) -> Result<Serv
         Some(place) => server.with_place(place),
         None => server,
     }
-    .with_starts(STARTS);
+    .with_starts(STARTS)
+    .with_sampling_defaults(sampling);
     let server = match l.script_filter {
         Some(f) => server.with_script_filter(f),
         None => server,
