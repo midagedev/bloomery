@@ -3785,7 +3785,8 @@ mod tests {
     /// the second growth reaches pages the first did not. Mutant: `grow` ignoring the cap (the
     /// refused growth backs pages, and `expect_err` goes red).
     #[test]
-    fn growth_past_the_store_cap_is_the_rooms_named_refusal() {
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_growth_past_the_store_cap_is_the_rooms_named_refusal() {
         let gpu = crate::Gpu::new().expect("a Gpu on device 0");
         let mut store = KvPlanes::roomed(
             &gpu.stream_handle(),

@@ -280,12 +280,6 @@ impl SamplingDefaults {
         }
     }
 
-    /// Whether any default is not the built-in one.
-    #[must_use]
-    pub fn is_set(&self) -> bool {
-        self.knobs.iter().any(|k| k.source != Source::BuiltIn)
-    }
-
     /// The load's one line: each default with its value and where it came from, the key of the
     /// model file's it came from named for a default the file gave.
     #[must_use]
@@ -370,7 +364,6 @@ mod tests {
     fn a_file_with_no_sampling_key_leaves_the_built_in_defaults() {
         let d = SamplingDefaults::resolve(&General::default()).unwrap();
         assert_eq!(*d.params(), SamplingParams::default());
-        assert!(!d.is_set());
         assert!(d.knobs.iter().all(|k| k.source == Source::BuiltIn));
         assert_eq!(d, SamplingDefaults::built_in());
         assert!(
@@ -393,7 +386,7 @@ mod tests {
         assert_eq!(p.repeat_penalty, 1.0);
         assert_eq!(p.repeat_last_n, 64);
         assert_eq!(p.extras, Extras::default());
-        assert!(d.is_set());
+        assert!(d.knobs.iter().any(|k| k.source != Source::BuiltIn));
         let line = d.line();
         for part in [
             "temperature=1 (file: general.sampling.temp)",

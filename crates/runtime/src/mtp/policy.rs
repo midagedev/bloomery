@@ -240,12 +240,6 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
         self.skip.is_some()
     }
 
-    /// Why the draft proposes nothing ([`SKIPS`]); `None` while it drafts.
-    #[must_use]
-    pub fn skip_why(&self) -> Option<&'static str> {
-        self.skip
-    }
-
     /// The draft's store rows a call at the target's position `here` may
     /// write, as the positions `from..through`: from the first row a refresh
     /// the last window left waiting starts at, to the row at `here + ahead`.
@@ -1569,7 +1563,7 @@ mod tests {
         );
         assert!(!rig.c.take().is_empty(), "the first unit's rows are walked");
         assert!(rig.p.skipping());
-        assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        assert_eq!(rig.p.skip, Some(STORE_NO_ROOM));
         assert_eq!(
             rig.p.take_skip_cause().as_deref(),
             Some("the card's memory holds Some(5) positions")
@@ -1608,7 +1602,7 @@ mod tests {
         let start = rig.c.pos;
         let call = rig.p.prompt_start(&mut rig.c, start, &[77, 78]).unwrap();
         assert!(call.is_none());
-        assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        assert_eq!(rig.p.skip, Some(STORE_NO_ROOM));
         assert!(rig.c.take().is_empty(), "the join walked nothing");
         assert_eq!(rig.c.asked.len(), 1);
         assert!(rig.p.take_skip_cause().is_some());
@@ -1619,7 +1613,7 @@ mod tests {
         c.pos = 5;
         c.room = Some(0);
         assert!(p.prompt_start(&mut c, 5, &[77]).unwrap().is_none());
-        assert_eq!(p.skip_why(), Some(NOTHING_WAITS));
+        assert_eq!(p.skip, Some(NOTHING_WAITS));
         assert!(c.asked.is_empty());
     }
 
@@ -1634,7 +1628,7 @@ mod tests {
         rig.plain_step().unwrap();
         assert!(rig.c.take().is_empty());
         assert_eq!(rig.c.store, held);
-        assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        assert_eq!(rig.p.skip, Some(STORE_NO_ROOM));
         let got = rig.p.take_joined().unwrap();
         assert_eq!(got.skipped, Some(STORE_NO_ROOM));
         rig.plain_step().unwrap();
@@ -1660,7 +1654,7 @@ mod tests {
         let held = rig.c.store;
         rig.c.room = Some(u32::try_from(held).unwrap());
         rig.plain_step().unwrap();
-        assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        assert_eq!(rig.p.skip, Some(STORE_NO_ROOM));
         // room is back; a chat turn continues the sequence
         rig.c.room = None;
         rig.c.asked.clear();
@@ -1673,7 +1667,7 @@ mod tests {
         );
         assert!(rig.c.take().is_empty(), "the call is the target's alone");
         assert!(rig.c.asked.is_empty(), "a standing skip asks nothing");
-        assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        assert_eq!(rig.p.skip, Some(STORE_NO_ROOM));
         assert!(
             rig.p.take_skip_cause().is_some(),
             "the cause is still there"
@@ -1694,7 +1688,7 @@ mod tests {
         let next = rig.p.next.clone().unwrap();
         rig.c.room = Some(here);
         assert!(!rig.p.backed_for_chain(&mut rig.c, here).unwrap());
-        assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        assert_eq!(rig.p.skip, Some(STORE_NO_ROOM));
         assert!(rig.c.take().is_empty());
         let (from, through) = *rig.c.asked.last().unwrap();
         assert_eq!(
@@ -1732,13 +1726,13 @@ mod tests {
         let held = rig.c.store;
         rig.c.room = Some(u32::try_from(held).unwrap());
         rig.plain_step().unwrap();
-        assert_eq!(rig.p.skip_why(), Some(STORE_NO_ROOM));
+        assert_eq!(rig.p.skip, Some(STORE_NO_ROOM));
         let parked = rig.p.park();
         assert_eq!(skip_code(parked.skip), 5);
         assert_eq!(skip_of(5).unwrap(), Some(STORE_NO_ROOM));
         let mut other = Policy::<Ar>::new(SHAPE);
         other.unpark(&parked);
-        assert_eq!(other.skip_why(), Some(STORE_NO_ROOM));
+        assert_eq!(other.skip, Some(STORE_NO_ROOM));
 
         rig.c.room = None;
         rig.c.rejoin_cut(8);

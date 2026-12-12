@@ -61,6 +61,15 @@
 # it says so and ends 0, and the batch builds such a recipe inline (its rule, the removed tools/gate-batch.sh (eae0d60f2)). 0 or unset runs the test as
 # always; any other value ends 64. tools/gpu-gate.sh reads the same variable and exits 0 before its locks.
 set -uo pipefail
+
+# A test binary that opens many local servers at once (the serve crate's lib tests) passes a soft limit of 1024
+# open files; the gate raises the soft limit toward the hard one, as far as 65536, and says so when it cannot.
+want_files=65536
+hard_files=$(ulimit -Hn)
+[ "$hard_files" != unlimited ] && [ "$hard_files" -lt "$want_files" ] && want_files=$hard_files
+if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt "$want_files" ]; then
+  ulimit -Sn "$want_files" || echo "gate: the open-file limit stays at $(ulimit -Sn)" >&2
+fi
 # Cargo's internal target runner: record its execution context, without running the executable.
 if [ "${1:-}" = --capture-test ]; then
   [ $# -ge 3 ] && [ -d "$2" ] || exit 64
