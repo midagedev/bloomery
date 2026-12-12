@@ -245,11 +245,13 @@ impl<L: DraftLayers> CardDspark<L> {
 
     /// Commit the positions before `to` without their rows, the queued ones
     /// appended first: a batched prompt hands over only the rows the draft's
-    /// window keeps.
+    /// window keeps. A skip past appended rows starts the draft's context
+    /// over at `to` ([`DsparkBody::skip`]): a prompt call the server cut at a
+    /// mark feeds the rows before it, then the last window of the rest.
     fn skip_to(&mut self, to: u32) -> Result<(), GpuError> {
         if to > self.body.committed() + (self.pending.len() / self.width) as u32 {
             self.flush()?;
-            self.body.skip(to)?;
+            self.on_card(|gpu, body| body.skip(gpu, to))?;
         }
         Ok(())
     }

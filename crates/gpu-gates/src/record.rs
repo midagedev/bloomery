@@ -2318,7 +2318,7 @@ pub static LISTENING38: Kind = Kind {
 pub static SETUP38: Kind = Kind {
     name: "setup38",
     head: "setup",
-    doc: "The Qwen3.8 server's setup as its rules chose it, printed before its address: the draft (mtp, lookup or off) and, drafting, where its MTP layer comes from (folder, a checkpoint folder; file, a draft file), the resident slots and the context each serves with the rule that set it (set, the flag's; target, the model's limit; fitted, the largest under it the machine holds), the KV cache's format (f16 or q8_0) and what chose it (`cache_from`: flag, `--cache-type-k`; lever, `BLOOMERY_QWEN3_KV`; default, f16 with neither set), then, the draft off by a rule, why, and the settings that change them.",
+    doc: "The Qwen3.8 server's setup as its rules chose it, printed before its address: the draft (mtp, lookup, dspark or off) and, drafting by mtp or dspark, where its layers come from (folder, a checkpoint folder; file, a draft file, the DSpark draft's always), the resident slots and the context each serves with the rule that set it (set, the flag's; target, the model's limit; fitted, the largest under it the machine holds), the KV cache's format (f16 or q8_0) and what chose it (`cache_from`: flag, `--cache-type-k`; lever, `BLOOMERY_QWEN3_KV`; default, f16 with neither set), then, the draft off by a rule, why, and the settings that change them.",
     parts: &[
         key("draft", Word, ""),
         opt("draft_from", Word, ""),

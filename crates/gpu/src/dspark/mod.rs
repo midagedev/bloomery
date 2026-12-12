@@ -106,7 +106,10 @@ pub trait DraftLayers {
     fn hidden(&self) -> usize;
 
     /// Stage the next [`DraftLayers::append_kv`]: `n` context rows at
-    /// positions `first..first + n`. Never inside a capture.
+    /// positions `first..first + n`. Never inside a capture. The owner stages
+    /// one run of rows: `first` is the last stage's end, or any position
+    /// after a [`DraftLayers::reset`] ([`DsparkBody::skip`] starts the
+    /// context over rather than leave a gap after rows).
     fn stage_kv(&mut self, gpu: &Gpu, first: u32, n: usize) -> Result<(), GpuError>;
 
     /// Append the staged context rows to every layer's KV. Each row of `x` is
@@ -685,7 +688,20 @@ impl<L: DraftLayers> DsparkBody<L> {
     /// skipped position before appended rows overwrite it is refused by
     /// [`DsparkBody::propose_as`]. Refused for a `to` below the committed
     /// position.
-    pub fn skip(&mut self, to: u32) -> Result<(), GpuError> {
+    ///
+    /// A skip past appended rows starts the layers' context over at `to`
+    /// ([`DsparkBody::reset`], then the skip from 0): those rows stand before
+    /// the skipped positions, so a block that reads one also reads a skipped
+    /// slot and is refused ([`Positions::check_block`]), and no block they
+    /// could serve is lost. The layers so see one run of rows from where
+    /// their context starts ([`DraftLayers::stage_kv`]): a server's prompt
+    /// call cut at a message mark feeds the rows before the mark, then skips
+    /// to the last window of the call's longer rest. Waits for the card when
+    /// it starts over.
+    pub fn skip(&mut self, gpu: &Gpu, to: u32) -> Result<(), GpuError> {
+        if to > self.positions.committed() && self.positions.committed() > 0 {
+            self.reset(gpu)?;
+        }
         self.positions.skip(to)
     }
 

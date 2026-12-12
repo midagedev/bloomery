@@ -233,6 +233,42 @@ mod tests {
         );
     }
 
+    /// The rule `DsparkBody::skip` starts the layers' context over by: after rows `0..appended`
+    /// and a skip to `to` past them, every block the ring lets run reads from `to` on, so no
+    /// row before the gap is read and starting the context over at the skip loses none. Rows
+    /// are then appended one at a time well past a window. A check that let a block read across
+    /// the gap turns this red.
+    #[test]
+    fn a_block_after_a_skip_reads_no_row_before_it() {
+        for window in [None, Some(1), Some(4), Some(7), Some(64)] {
+            for appended in 1u32..=12 {
+                for gap in 1u32..=12 {
+                    let mut p = Positions::new(window).expect("a window of 1 or more");
+                    p.append(0, appended as usize).expect("rows from 0");
+                    let to = appended + gap;
+                    p.skip(to).expect("a skip forward");
+                    let mut ran = 0;
+                    for _ in 0..80 {
+                        let c = p.committed();
+                        if p.check_block(c).is_ok() {
+                            ran += 1;
+                            assert!(
+                                p.seen_from() >= to as usize,
+                                "window {window:?}, rows 0..{appended}, skip to {to}: a block \
+                                 at {c} reads from {}",
+                                p.seen_from()
+                            );
+                        }
+                        p.append(c, 1).expect("a row");
+                    }
+                    // A window reaches past the gap within the 80 rows; the whole context
+                    // never does.
+                    assert_eq!(ran > 0, window.is_some(), "window {window:?}");
+                }
+            }
+        }
+    }
+
     /// The rows a block reads are the last `window` committed positions, or
     /// all of them with no window: counted out as the length of that range
     /// over every window and committed count around the fill point. A ring

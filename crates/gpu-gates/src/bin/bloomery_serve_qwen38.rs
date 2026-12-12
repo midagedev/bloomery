@@ -354,7 +354,7 @@ mod tests {
                       --cache-type-k f16|q8_0 the KV cache";
         assert_eq!(
             setup38(
-                (false, false, false),
+                (false, false, false, false),
                 Some(&off),
                 (1, 69_632, fitted),
                 KvChoice {
@@ -372,7 +372,7 @@ mod tests {
         );
         assert_eq!(
             setup38(
-                (true, false, true),
+                (true, false, false, true),
                 None,
                 (1, 262_144, Rule::Target),
                 KvChoice {
@@ -385,6 +385,25 @@ mod tests {
                 "setup draft=mtp draft_from=folder slots=1 ctx=262144 ctx_rule=target cache=q8_0 \
                  cache_from=flag (BLOOMERY_DRAFT=off serves without the draft, \
                  BLOOMERY_MTP_DRAFT=FILE drafts from a draft file; {change})"
+            )
+        );
+        // The DSpark draft is named as the draft in force, as its `load draft=dflash2` record does,
+        // whatever reason the MTP draft's rule gave for its own.
+        assert_eq!(
+            setup38(
+                (false, false, true, false),
+                Some(&off),
+                (1, 262_144, Rule::Target),
+                KvChoice {
+                    kv: KvQ8::F16,
+                    from: KvFrom::Default
+                }
+            )
+            .line(),
+            format!(
+                "setup draft=dspark draft_from=file slots=1 ctx=262144 ctx_rule=target cache=f16 \
+                 cache_from=default (BLOOMERY_DRAFT=off serves without the draft, \
+                 BLOOMERY_DRAFT=mtp drafts with the MTP layer; {change})"
             )
         );
     }
