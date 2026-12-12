@@ -2136,6 +2136,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     };
     let dspark_reserve = dspark_cfg.as_ref().map(|(_, r)| *r);
     let dspark_path = dspark_cfg.map(|(p, _)| p);
+    let dspark = dspark_path.is_some();
     let width = WidthMode::of(levers.mtp_width())?;
     let experts = experts38(&levers)?;
     let plan_levers = PlanLevers::from_levers_with(&levers, kv_default)?;
@@ -2781,7 +2782,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         },
     )?;
     setup38(
-        (mtp, lookup, draft_in_folder),
+        (mtp, lookup, dspark, draft_in_folder),
         off_why.as_ref(),
         (slots, ctx, ctx_rule),
         kv_cache,
@@ -2798,12 +2799,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
 }
 
 /// The `setup` record of a server that drafts by `mtp` (its layer a checkpoint folder's when
-/// `in_folder`, else a draft file's) or `lookup`, or drafts nothing for the reason `off`, with
+/// `in_folder`, else a draft file's), `lookup` or `dspark` (a DFlash2 file,
+/// `BLOOMERY_DSPARK_MODEL`), or drafts nothing for the reason `off`, with
 /// `slots` resident sequences of `ctx` positions set by `rule` and its KV cache as `cache`
 /// chose it: the choices, why the draft is off where a rule turned it off, and the settings
 /// that change them.
 pub fn setup38(
-    (mtp, lookup, in_folder): (bool, bool, bool),
+    (mtp, lookup, dspark, in_folder): (bool, bool, bool, bool),
     off: Option<&Draft38Off>,
     (slots, ctx, rule): (usize, usize, Rule),
     cache: KvChoice,
@@ -2820,12 +2822,17 @@ pub fn setup38(
             r.w("draft", "lookup"),
             "BLOOMERY_DRAFT=mtp drafts with the MTP layer",
         ),
+        (false, false) if dspark => (
+            r.w("draft", "dspark").w("draft_from", "file"),
+            "BLOOMERY_DRAFT=off serves without the draft, BLOOMERY_DRAFT=mtp drafts with the MTP \
+             layer",
+        ),
         (false, false) => (
             r.w("draft", "off"),
             "BLOOMERY_DRAFT=mtp drafts with the MTP layer",
         ),
     };
-    let draft = match off.filter(|_| !mtp && !lookup) {
+    let draft = match off.filter(|_| !mtp && !lookup && !dspark) {
         // These reasons name their own setting, or a set draft is refused beside them.
         Some(
             why @ (Draft38Off::Paged { .. }

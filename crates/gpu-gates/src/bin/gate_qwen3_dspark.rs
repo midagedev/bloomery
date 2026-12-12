@@ -25,6 +25,23 @@
 //! - `chat_is_the_draft_ids`: `/v1/chat/completions` at temperature 0 answers the chat
 //!   template's rendered ids with the same completion the drafted server's `/completion`
 //!   gives, its usage counts and its text inside the ids' text;
+//! - the long chats ([`Long`]), on a drafted server of their own started after the others, at
+//!   `BLOOMERY_MTP_WIDTH=fixed` so every pass proposes, `cache_prompt` on (the slot keeps what
+//!   the rule lets it, which for a share under a window is nothing): two chats of the same
+//!   system message and a user message longer than the reduced draft's window, the second
+//!   sharing only the system message with the first. The server cuts each prompt call at the
+//!   user message's mark, so the draft is fed the rows before the mark and then the last
+//!   window of the longer rest, a gap after appended rows the draft starts its context over at
+//!   (`DsparkBody::skip`; a dense ring that kept the rows before it refuses the next row by
+//!   name, and the server stops). `long_prompts_pass_the_window` holds the precondition, read
+//!   off both chats' rendered ids before either is answered (each past the window, sharing
+//!   fewer than a window), `long_prompt_is_split` that the server cut a call at a mark for each
+//!   chat it answered, `long_prompts_answer` that both answer 200 and `long_draft_proposes`
+//!   that the draft proposed for each (a draft skipped for the request does not pass). Their
+//!   ids are not compared with the plain server's: a seat whose draft takes the prompt call
+//!   never folds a prompt's last id into its last ubatch, where the plain seat does when the
+//!   body says so (the seats' `prefill_next`), and the fixture target answers the second
+//!   chat with other ids on the two servers, in either order and with or without a kept prefix;
 //!
 //! - `odd_n_is_the_plain_ids`: the repeating prompt at [`N_ODD`] tokens, a length that is not a
 //!   whole number of passes of the body's eight rows, answers the plain run's ids and exactly
@@ -98,8 +115,8 @@ mod gate {
     use bloomery_gpu_gates::generate::Place;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
-        Served, chat_is_those_ids, check, completion, curl, greedy, ids_of, json_of, rendered,
-        serve_cmd, server_log, tokenized, utf8,
+        Served, chat_is_those_ids, check, completion, completion_raw, curl, greedy, ids_of,
+        json_of, rendered, serve_cmd, server_log, tokenized, utf8,
     };
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{GateError, checks_failed, model_arch, ref_model_path};
@@ -123,6 +140,143 @@ mod gate {
 
     /// The context the placed refusal's load is planned at.
     const PLACED_CTX: usize = 4096;
+
+    /// The system message both long chats open with: long enough that the user message's mark
+    /// lies past the fewest ids a cut call runs (`app::arch::qwen3moe::GEMM_FROM`), so the
+    /// server cuts the prompt call there.
+    const LONG_SYSTEM: &str = "You read long lists of words. Answer every question about a list \
+         with one word from it, and never explain the answer.";
+    /// The words the long chats' user messages cycle through: the first in this order, the
+    /// second in the reverse, so the two share nothing after the system message.
+    const LONG_WORDS: [&str; 16] = [
+        "alpha", "river", "stone", "light", "green", "house", "water", "music", "bread", "cloud",
+        "night", "table", "paper", "field", "chair", "smile",
+    ];
+    /// The words a long user message holds past the draft's window: one id each, about, so
+    /// each chat's ids pass the window by about this many.
+    const LONG_PAST: usize = 512;
+
+    /// The two long chats every DSpark case's servers answer, sized past the reduced draft's
+    /// window ([`long_chats`]).
+    struct Long {
+        chats: [serde_json::Value; 2],
+        window: usize,
+    }
+
+    /// The long chats for a draft of `window` positions: [`LONG_SYSTEM`], then `window` +
+    /// [`LONG_PAST`] words of [`LONG_WORDS`], forwards for the first and backwards for the
+    /// second.
+    fn long_chats(window: usize) -> Long {
+        let words = |rev: bool| {
+            (0..window + LONG_PAST)
+                .map(|i| {
+                    let k = i % LONG_WORDS.len();
+                    LONG_WORDS[if rev { LONG_WORDS.len() - 1 - k } else { k }]
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let chat = |rev: bool| {
+            json!([
+                {"role": "system", "content": LONG_SYSTEM},
+                {"role": "user", "content": format!("{} Which word came first?", words(rev))},
+            ])
+        };
+        Long {
+            chats: [chat(false), chat(true)],
+            window,
+        }
+    }
+
+    /// The window of the reduced draft in `dir`, as its config states it; a draft with none is
+    /// refused by name, since the long chats need one to pass.
+    fn draft_window(dir: &Path) -> Result<usize, GateError> {
+        let file = crate::dspark_hf::HfFile::open(dir)?;
+        crate::dspark_hf::shape(dir, &file)?.window.ok_or_else(|| {
+            format!(
+                "the reduced draft {} states no window: the long chats pass the window it keeps",
+                dir.display()
+            )
+            .into()
+        })
+    }
+
+    /// The long chats on a server of the DSpark draft `draft` of their own under `run`, at
+    /// `BLOOMERY_MTP_WIDTH=fixed` (every pass proposes, so a request's `draft_n` says whether
+    /// the draft ran for it, not what the width chooser's clock chose) and `cache_prompt` on
+    /// (the slot keeps what the rule lets it: the second chat shares fewer than a window, so
+    /// its call starts at 0 and is cut at the mark again). Both are rendered before either is
+    /// answered, then answered in order while they answer 200; the first that does not ends
+    /// the run, its status and body printed: a server whose engine failed stops, and the
+    /// requests after it say nothing more. The long clauses are held here.
+    fn long_run(
+        case: &Case,
+        (run, tag): (&Path, &str),
+        long: &Long,
+        draft: &Arm,
+        ok: &mut bool,
+    ) -> Result<(), GateError> {
+        let env = [("BLOOMERY_MTP_WIDTH", "fixed")];
+        let (mut served, err) = spawn(case, Some(draft), run, &[], &env)?;
+        let addr = served.address(&err, 3000, POLL)?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let rendered_ids = long
+            .chats
+            .iter()
+            .map(|chat| rendered(&url, chat.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Each answered chat's proposals.
+        let mut proposed = Vec::new();
+        for (i, ids) in rendered_ids.iter().enumerate() {
+            let (st, text) = completion_raw(&url, ids, N, true)?;
+            if st != 200 {
+                println!("{tag} long {i}: HTTP {st}: {text}");
+                break;
+            }
+            let v = json_of("/completion", st, &text)?;
+            let tokens = ids_of(&v["tokens"])?;
+            let n = v["timings"]["draft_n"].as_u64().unwrap_or(0);
+            println!(
+                "{tag} long {i}: {} ids, draft_n {n}, tokens {tokens:?}",
+                ids.len()
+            );
+            proposed.push(n);
+        }
+        drop(served);
+        let shared = match rendered_ids.as_slice() {
+            [a, b] => a.iter().zip(b).take_while(|(x, y)| x == y).count(),
+            _ => 0,
+        };
+        println!(
+            "{tag} long: ids {:?} past a window of {}; the two share {shared}",
+            rendered_ids.iter().map(Vec::len).collect::<Vec<_>>(),
+            long.window
+        );
+        check(
+            ok,
+            "long_prompts_pass_the_window",
+            rendered_ids.len() == 2
+                && rendered_ids.iter().all(|ids| ids.len() > long.window)
+                && shared > 0
+                && shared < long.window,
+        );
+        let log = std::fs::read_to_string(&err).unwrap_or_default();
+        let splits = log.lines().filter(|l| l.contains("prefill split")).count();
+        println!("{tag} long: the server's log carries {splits} prefill split lines");
+        // One cut call a chat that the server answered.
+        check(
+            ok,
+            "long_prompt_is_split",
+            splits > 0 && splits >= proposed.len(),
+        );
+        check(ok, "long_prompts_answer", proposed.len() == 2);
+        check(
+            ok,
+            "long_draft_proposes",
+            proposed.len() == 2 && proposed.iter().all(|&n| n > 0),
+        );
+        Ok(())
+    }
 
     /// The smallest card budget the placed planner keeps half of `model`'s routed experts on the
     /// card at, [`PLACED_CTX`] positions in one slot: a split load, the other half on the host,
@@ -330,12 +484,15 @@ mod gate {
     }
 
     /// One arm's ids: the plain arm's, the drafted arm's, and the drafted arm's
-    /// own evidence (its load record, its proposals and its chat answers).
+    /// own evidence (its load record, its proposals and its chat answers); then,
+    /// given `long` and the DSpark draft, the long chats' ([`long_run`]) on a
+    /// drafted server of their own, started after the first is stopped.
     fn one(
         case: &Case,
         root: &Path,
         arm: Option<&Arm>,
         tag: &str,
+        long: Option<&Long>,
         ok: &mut bool,
     ) -> Result<Ids, GateError> {
         let run = root.join(format!("{}-{tag}", case.name));
@@ -411,6 +568,15 @@ mod gate {
             None => {}
         }
         drop(served);
+        if let (Some(l), Some(draft @ Arm::Dspark(_))) = (long, arm) {
+            long_run(
+                case,
+                (&run.join("long"), &format!("{tag} {}", case.name)),
+                l,
+                draft,
+                ok,
+            )?;
+        }
         Ok(Ids {
             prompt: tokens,
             repeats: repeat_ids,
@@ -438,15 +604,17 @@ mod gate {
         let root = root.ok_or("usage: gate_qwen3_dspark --dir <dir>")?;
         std::fs::create_dir_all(&root)?;
         let (cases, mismatched, qwen3moe_file, reduced) = files()?;
+        let long = long_chats(draft_window(&reduced)?);
         let mut ok = true;
         let mut plains = Vec::new();
         for case in &cases {
-            let plain = one(case, &root, None, "plain", &mut ok)?;
+            let plain = one(case, &root, None, "plain", None, &mut ok)?;
             let drafted = one(
                 case,
                 &root,
                 Some(&Arm::Dspark(case.draft.clone())),
                 "draft",
+                Some(&long),
                 &mut ok,
             )?;
             check(
@@ -463,7 +631,7 @@ mod gate {
         }
         // The lookup draft on the target: the same target, the other draft.
         let qwen = &cases[0];
-        let lookup = one(qwen, &root, Some(&Arm::Lookup), "lookup", &mut ok)?;
+        let lookup = one(qwen, &root, Some(&Arm::Lookup), "lookup", None, &mut ok)?;
         check(
             &mut ok,
             "ids_are_the_plain_ids",
@@ -476,7 +644,7 @@ mod gate {
         );
         // The recall draft on the same target: a window of the body's whole pass of rows, its
         // ids the plain run's on both prompts.
-        let recall = one(qwen, &root, Some(&Arm::Recall), "recall", &mut ok)?;
+        let recall = one(qwen, &root, Some(&Arm::Recall), "recall", None, &mut ok)?;
         check(
             &mut ok,
             "ids_are_the_plain_ids",
