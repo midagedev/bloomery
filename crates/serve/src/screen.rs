@@ -849,7 +849,7 @@ const BAR: usize = LEFT - LABEL - 1;
 
 /// A colour of the art and the screen's accents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Rgb(u8, u8, u8);
+pub(crate) struct Rgb(pub(crate) u8, pub(crate) u8, pub(crate) u8);
 
 /// The heat ramp, hottest first: the wordmark is warmed down its rows by it,
 /// and the bar's card cells along their length.
@@ -859,7 +859,7 @@ const HEAT: [Rgb; 4] = [
     Rgb(0xF0, 0x8A, 0x3C),
     Rgb(0xE0, 0x53, 0x3A),
 ];
-const CREAM: Rgb = HEAT[0];
+pub(crate) const CREAM: Rgb = HEAT[0];
 pub(crate) const YELLOW: Rgb = HEAT[1];
 pub(crate) const ORANGE: Rgb = HEAT[2];
 pub(crate) const RED: Rgb = HEAT[3];
@@ -878,7 +878,7 @@ pub(crate) const INK: Rgb = Rgb(0x0E, 0x11, 0x19);
 /// The live view's empty bar cells, and its cache lookup's share.
 pub(crate) const TRACK: Rgb = Rgb(0x2A, 0x30, 0x40);
 pub(crate) const SLATE: Rgb = Rgb(0x6B, 0x73, 0x85);
-const KEY: Rgb = Rgb(0x23, 0x28, 0x38);
+pub(crate) const KEY: Rgb = Rgb(0x23, 0x28, 0x38);
 
 pub(crate) const DIM: &str = "\x1b[2m";
 pub(crate) const BOLD: &str = "\x1b[1m";
@@ -887,7 +887,7 @@ pub(crate) const RESET: &str = "\x1b[0m";
 
 /// Step `i` of `n` along [`HEAT`]: the first step its first colour, the
 /// last its last.
-fn heat(i: usize, n: usize) -> Rgb {
+pub(crate) fn heat(i: usize, n: usize) -> Rgb {
     let span = n.saturating_sub(1).max(1);
     let at = i.min(span) * (HEAT.len() - 1);
     let seg = (at / span).min(HEAT.len() - 2);
@@ -1043,11 +1043,23 @@ fn art(color: bool) -> Vec<Vec<Option<Rgb>>> {
     px
 }
 
-/// The furnace small, five pixels wide and six tall: a flame over its
-/// mouth, the clay stack, the bloom in its arch, the ground.
-pub(crate) fn hearth() -> Vec<Vec<Option<Rgb>>> {
-    const PX: [&str; 6] = [".r.y.", "..w..", ".coc.", ".byb.", "dbwbd", "ggggg"];
-    PX.iter()
+/// The small furnace, five pixels wide and six tall, in its idle (warm embers)
+/// or active (breathing flame) state for frame `tick`.
+pub(crate) fn hearth_state(active: bool, tick: u64) -> Vec<Vec<Option<Rgb>>> {
+    const IDLE: [&str; 6] = [".....", "..o..", ".coc.", ".bob.", "dbybd", "ggggg"];
+    const ACTIVE: [[&str; 6]; 4] = [
+        [".r.y.", "..w..", ".coc.", ".byb.", "dbwbd", "ggggg"],
+        ["..y..", ".ow..", ".coc.", ".byb.", "dbwbd", "ggggg"],
+        [".y.r.", "..wo.", ".coc.", ".byb.", "dbwbd", "ggggg"],
+        ["..o.y", ".yw..", ".coc.", ".byb.", "dbwbd", "ggggg"],
+    ];
+    let px = if active {
+        let idx = usize::try_from(tick % (ACTIVE.len() as u64)).unwrap_or(0);
+        &ACTIVE[idx]
+    } else {
+        &IDLE
+    };
+    px.iter()
         .map(|row| {
             row.bytes()
                 .map(|b| match b {
@@ -1395,14 +1407,19 @@ fn wordmark(style: Style, small: bool, margin: &str) -> Vec<String> {
 
 /// A status badge: `word` on the accent, as the screen's `READY`.
 pub(crate) fn badge(word: &str, style: Style) -> Text {
+    badge_with(word, ORANGE, style)
+}
+
+/// A status badge painted with background `bg`.
+pub(crate) fn badge_with(word: &str, bg: Rgb, style: Style) -> Text {
     let mut t = Text::default();
-    let code = format!("{}{}{}", style.bg(ORANGE), style.fg(INK), style.code(BOLD));
+    let code = format!("{}{}{}", style.bg(bg), style.fg(INK), style.code(BOLD));
     t.push(&format!(" {word} "), &code);
     t
 }
 
 /// A key and what it does, as the screen's key row shows each.
-fn key(name: &str, what: &str, style: Style) -> Text {
+pub(crate) fn key(name: &str, what: &str, style: Style) -> Text {
     let mut t = Text::default();
     t.push(
         &format!(" {name} "),
@@ -1415,17 +1432,24 @@ fn key(name: &str, what: &str, style: Style) -> Text {
 /// `keys` in rows of at most `w` columns, four spaces between two keys of a
 /// row.
 pub(crate) fn key_rows(keys: &[Text], w: usize) -> Vec<Text> {
+    key_rows_gap(keys, w, 4)
+}
+
+/// `keys` in rows of at most `w` columns, `gap` spaces between two keys of a
+/// row.
+pub(crate) fn key_rows_gap(keys: &[Text], w: usize, gap: usize) -> Vec<Text> {
+    let sep = " ".repeat(gap);
     let mut rows = vec![Text::default()];
     for k in keys {
         let Some(row) = rows.last_mut() else {
             unreachable!("the rows start with one");
         };
         let at = width(&row.shown);
-        if at > 0 && at + 4 + width(&k.shown) > w {
+        if at > 0 && at + gap + width(&k.shown) > w {
             rows.push(k.clone());
         } else {
             if at > 0 {
-                row.push("    ", "");
+                row.push(&sep, "");
             }
             row.append(k);
         }

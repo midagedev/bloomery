@@ -33,6 +33,10 @@ pub(super) mod sys;
 pub(super) const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l";
 /// Shows the cursor and switches back to the main screen.
 const LEAVE: &[u8] = b"\x1b[?25h\x1b[?1049l";
+/// DEC Synchronized Output: wraps a frame so terminals paint it atomically
+/// without tearing or flicker; terminals that do not know mode 2026 ignore it.
+const SYNC_START: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
 /// How long closing the view waits for the drain to read what the pipe still
 /// holds; longer only when a child kept the pipe open.
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
@@ -93,7 +97,7 @@ pub(super) fn arm() -> io::Result<()> {
     if !sys::applied() {
         return Err(io::Error::other("cbreak was not applied"));
     }
-    sys::take_signals();
+    sys::take_signals()?;
     Ok(())
 }
 
@@ -116,6 +120,47 @@ pub(super) fn draw(bytes: &[u8]) -> io::Result<()> {
         .get()
         .ok_or_else(|| io::Error::other("no terminal armed"))?;
     sys::write_tty(tty, bytes)
+}
+
+/// Writes one full frame atomically inside DEC Synchronized Output markers.
+pub(super) fn draw_frame(bytes: &[u8]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(SYNC_START.len() + bytes.len() + SYNC_END.len());
+    buf.extend_from_slice(SYNC_START);
+    buf.extend_from_slice(bytes);
+    buf.extend_from_slice(SYNC_END);
+    draw(&buf)
+}
+
+/// Sends `text` to the terminal's clipboard via OSC 52 (`\x1b]52;c;<b64>\x07`);
+/// terminals that do not support OSC 52 ignore the sequence safely.
+pub(super) fn copy_osc52(text: &str) -> io::Result<()> {
+    let seq = format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()));
+    draw(seq.as_bytes())
+}
+
+/// Standard RFC 4648 base64 encoding for OSC 52 clipboard payloads.
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+        out.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[(n & 0x3f) as usize]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// Waits up to `ms` (forever when negative) for a byte on stdin; `Ok(None)`
@@ -299,6 +344,17 @@ fn spill() -> MutexGuard<'static, Spill> {
     SPILL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A non-destructive copy of stderr lines captured while the live view is open,
+/// together with the count of earlier lines dropped past [`SPILL_LINES`].
+pub(super) fn spill_snapshot() -> (Vec<String>, usize) {
+    let s = spill();
+    let mut lines: Vec<String> = s.lines.iter().cloned().collect();
+    if !s.partial.is_empty() {
+        lines.push(String::from_utf8_lossy(&s.partial).into_owned());
+    }
+    (lines, s.dropped)
+}
+
 impl Spill {
     /// Keeps `bytes`, line by line.
     pub(super) fn take(&mut self, bytes: &[u8]) {
@@ -465,5 +521,15 @@ mod tests {
             4,
             "stray continuation bytes"
         );
+    }
+
+    /// Standard RFC 4648 base64 test vectors used for OSC 52 clipboard payloads.
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(super::base64_encode(b""), "");
+        assert_eq!(super::base64_encode(b"f"), "Zg==");
+        assert_eq!(super::base64_encode(b"fo"), "Zm8=");
+        assert_eq!(super::base64_encode(b"foo"), "Zm9v");
+        assert_eq!(super::base64_encode(b"foobar"), "Zm9vYmFy");
     }
 }
