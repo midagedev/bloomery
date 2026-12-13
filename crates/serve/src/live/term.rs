@@ -134,33 +134,11 @@ pub(super) fn draw_frame(bytes: &[u8]) -> io::Result<()> {
 /// Sends `text` to the terminal's clipboard via OSC 52 (`\x1b]52;c;<b64>\x07`);
 /// terminals that do not support OSC 52 ignore the sequence safely.
 pub(super) fn copy_osc52(text: &str) -> io::Result<()> {
-    let seq = format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()));
+    let seq = format!(
+        "\x1b]52;c;{}\x07",
+        crate::media::encode_base64(text.as_bytes())
+    );
     draw(seq.as_bytes())
-}
-
-/// Standard RFC 4648 base64 encoding for OSC 52 clipboard payloads.
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
-        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
-        out.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
-        if chunk.len() > 1 {
-            out.push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(char::from(TABLE[(n & 0x3f) as usize]));
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 /// Waits up to `ms` (forever when negative) for a byte on stdin; `Ok(None)`
@@ -344,6 +322,12 @@ fn spill() -> MutexGuard<'static, Spill> {
     SPILL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Count of stderr lines currently buffered in [`SPILL`] (O(1), no clone).
+pub(super) fn spill_len() -> usize {
+    let s = spill();
+    s.lines.len() + usize::from(!s.partial.is_empty())
+}
+
 /// A non-destructive copy of stderr lines captured while the live view is open,
 /// together with the count of earlier lines dropped past [`SPILL_LINES`].
 pub(super) fn spill_snapshot() -> (Vec<String>, usize) {
@@ -521,15 +505,5 @@ mod tests {
             4,
             "stray continuation bytes"
         );
-    }
-
-    /// Standard RFC 4648 base64 test vectors used for OSC 52 clipboard payloads.
-    #[test]
-    fn base64_matches_rfc4648_vectors() {
-        assert_eq!(super::base64_encode(b""), "");
-        assert_eq!(super::base64_encode(b"f"), "Zg==");
-        assert_eq!(super::base64_encode(b"fo"), "Zm8=");
-        assert_eq!(super::base64_encode(b"foo"), "Zm9v");
-        assert_eq!(super::base64_encode(b"foobar"), "Zm9vYmFy");
     }
 }

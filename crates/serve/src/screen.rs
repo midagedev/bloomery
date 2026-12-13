@@ -878,7 +878,7 @@ pub(crate) const INK: Rgb = Rgb(0x0E, 0x11, 0x19);
 /// The live view's empty bar cells, and its cache lookup's share.
 pub(crate) const TRACK: Rgb = Rgb(0x2A, 0x30, 0x40);
 pub(crate) const SLATE: Rgb = Rgb(0x6B, 0x73, 0x85);
-pub(crate) const KEY: Rgb = Rgb(0x23, 0x28, 0x38);
+const KEY: Rgb = Rgb(0x23, 0x28, 0x38);
 
 pub(crate) const DIM: &str = "\x1b[2m";
 pub(crate) const BOLD: &str = "\x1b[1m";
@@ -887,7 +887,7 @@ pub(crate) const RESET: &str = "\x1b[0m";
 
 /// Step `i` of `n` along [`HEAT`]: the first step its first colour, the
 /// last its last.
-pub(crate) fn heat(i: usize, n: usize) -> Rgb {
+fn heat(i: usize, n: usize) -> Rgb {
     let span = n.saturating_sub(1).max(1);
     let at = i.min(span) * (HEAT.len() - 1);
     let seg = (at / span).min(HEAT.len() - 2);
@@ -1054,8 +1054,12 @@ pub(crate) fn hearth_state(active: bool, tick: u64) -> Vec<Vec<Option<Rgb>>> {
         ["..o.y", ".yw..", ".coc.", ".byb.", "dbwbd", "ggggg"],
     ];
     let px = if active {
-        let idx = usize::try_from(tick % (ACTIVE.len() as u64)).unwrap_or(0);
-        &ACTIVE[idx]
+        match tick % 4 {
+            0 => &ACTIVE[0],
+            1 => &ACTIVE[1],
+            2 => &ACTIVE[2],
+            _ => &ACTIVE[3],
+        }
     } else {
         &IDLE
     };

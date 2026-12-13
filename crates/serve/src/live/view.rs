@@ -84,11 +84,15 @@ pub(crate) struct ViewState {
     pub(crate) tab: usize,
     pub(crate) scroll: usize,
     pub(crate) req_selected: usize,
+    /// Sequence id of the inspected request when scrolled off row 0, so new
+    /// arrivals do not shift the breakdown onto an older request.
+    pub(crate) req_pinned: Option<u64>,
     pub(crate) paused: bool,
     pub(crate) help: bool,
     pub(crate) tick: u64,
     pub(crate) log_follow: bool,
     pub(crate) decode_history: Vec<f64>,
+    pub(crate) logs_count: usize,
     pub(crate) logs: Vec<String>,
     pub(crate) logs_dropped: usize,
     pub(crate) notice: Option<String>,
@@ -99,6 +103,7 @@ pub(crate) struct Frame {
     pub(crate) ansi: String,
     pub(crate) scroll: usize,
     pub(crate) req_selected: usize,
+    pub(crate) req_pinned: Option<u64>,
 }
 
 /// What the start fixed: the address, the model, whether requests need an
@@ -217,6 +222,7 @@ pub(crate) fn frame(
             ansi: "\x1b[H\x1b[Jterminal too small\r\n".to_owned(),
             scroll: state.scroll,
             req_selected: state.req_selected,
+            req_pinned: state.req_pinned,
         };
     }
     let tabs = fixed.tabs();
@@ -240,15 +246,12 @@ pub(crate) fn frame(
 
     let tall = rows >= TALL && inner >= 48;
     let mut top = header(now, fixed, state, style, inner, tall);
-    top.extend(tab_row(&tabs, tab, state.logs.len(), style, inner));
+    let log_badge = state.logs_count.max(state.logs.len());
+    top.extend(tab_row(&tabs, tab, log_badge, style, inner));
     top.push(String::new());
     let mut top = fit(top);
 
-    let req_selected = if now.requests.is_empty() {
-        0
-    } else {
-        state.req_selected.min(now.requests.len() - 1)
-    };
+    let (req_selected, req_pinned) = resolve_request_selection(&now.requests, state);
 
     let footer_hint = |pos: Option<(usize, usize, usize)>| -> Vec<String> {
         let tight = pos.is_some() && inner <= 84;
@@ -411,7 +414,26 @@ pub(crate) fn frame(
         ansi: out,
         scroll,
         req_selected,
+        req_pinned,
     }
+}
+
+/// Resolves the selected request row: when pinned to an older request's
+/// sequence id, follows that request across new arrivals; row 0 stays unpinned
+/// so it follows the newest request.
+fn resolve_request_selection(done: &[Finished], state: &ViewState) -> (usize, Option<u64>) {
+    if done.is_empty() {
+        return (0, None);
+    }
+    let idx = match state.req_pinned {
+        Some(seq) => done
+            .iter()
+            .position(|f| f.seq == seq)
+            .unwrap_or(done.len() - 1),
+        None => state.req_selected.min(done.len() - 1),
+    };
+    let pinned = (idx > 0 && done[idx].seq > 0).then_some(done[idx].seq);
+    (idx, pinned)
 }
 
 /// Each slot's rate from `before` to `after`, `took` apart: the tokens its
@@ -1875,6 +1897,7 @@ mod tests {
 
     fn finished(i: usize, ending: Ending) -> Finished {
         Finished {
+            seq: 0,
             at: SystemTime::now(),
             timings: Timings {
                 prompt_n: 100 + i,
@@ -1938,11 +1961,13 @@ mod tests {
             tab,
             scroll,
             req_selected: 0,
+            req_pinned: None,
             paused: false,
             help: false,
             tick: 0,
             log_follow: true,
             decode_history: Vec::new(),
+            logs_count: 0,
             logs: Vec::new(),
             logs_dropped: 0,
             notice: None,
@@ -2151,8 +2176,8 @@ mod tests {
         );
     }
 
-    /// Requests selection pins the inspector to the chosen row and clamps to
-    /// the ring length.
+    /// Requests selection pins the inspector to the chosen request's sequence
+    /// identity across new arrivals and clamps when the index is past the ring.
     #[test]
     fn requests_selection_inspects_chosen_row_and_clamps() {
         let s = style(true, true);
@@ -2160,11 +2185,30 @@ mod tests {
         let req_tab = f.tabs().iter().position(|t| *t == Tab::Requests).unwrap();
         let mut st = state(req_tab, 0);
         st.req_selected = 99;
-        let got = frame(&now(), &f, &st, s, 120, 30);
+        let mut n = now();
+        let got = frame(&n, &f, &st, s, 120, 30);
         assert_eq!(got.req_selected, 1, "clamps to last request index");
+        assert_eq!(got.req_pinned, Some(n.requests[1].seq));
         let plain = screen::strip_escapes(&got.ansi);
         assert!(plain.contains("Selected #2"), "{plain}");
         assert!(plain.contains("#2 / 2"), "{plain}");
+
+        // A new request arrives at index 0: selection stays pinned to the same
+        // older request (now at index 2) instead of drifting to another row.
+        st.req_selected = got.req_selected;
+        st.req_pinned = got.req_pinned;
+        let pinned_prompt = n.requests[1].timings.prompt_n;
+        let mut ring = Ring::default();
+        ring.push(finished(0, Ending::Done("stop")));
+        ring.push(finished(1, Ending::ClientClosed));
+        ring.push(finished(2, Ending::Done("length")));
+        n.requests = ring.newest_first();
+        let shifted = frame(&n, &f, &st, s, 120, 30);
+        assert_eq!(shifted.req_selected, 2, "follows pinned request to index 2");
+        assert_eq!(
+            n.requests[shifted.req_selected].timings.prompt_n,
+            pinned_prompt
+        );
     }
 
     /// A body longer than the room scrolls: the start clamps to the last

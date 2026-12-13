@@ -1942,6 +1942,7 @@ impl Worker {
             self.sh.note(think_open_line(name, a.slot, t));
         }
         relock(&self.sh.done).push(Finished {
+            seq: 0,
             at: SystemTime::now(),
             timings: t.clone(),
             ending,
