@@ -84,7 +84,9 @@ pub(super) fn foreground() -> bool {
 }
 
 /// The platform's signals for the view: none.
-pub(super) fn take_signals() {}
+pub(super) fn take_signals() -> io::Result<()> {
+    Ok(())
+}
 
 /// Puts the single-key settings on the console input unless the terminal was
 /// put back for good.

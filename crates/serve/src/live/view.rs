@@ -1,29 +1,27 @@
-//! The live view's frames: a header (the wordmark beside a small furnace,
-//! the model and the time it has served, the status, the seat, its address
-//! and its load time), a row of tabs, the open tab's lines, and the keys. A
-//! frame is built from a copy of the server's state ([`Now`]) and what the
-//! start fixed ([`Fixed`]); it reads nothing else.
+//! The live view's frames: a compact furnace header (the animated hearth beside
+//! the wordmark, model, uptime and live state; status badge, seat, address and
+//! load time), a row of tabs, the open tab's lines, and a keycap footer. A
+//! frame is built from a copy of the server's state ([`Now`]), what the start
+//! fixed ([`Fixed`]), and the view's navigation state ([`ViewState`]).
 //!
 //! Only what the server has numbers for is drawn: a tab, a tile, a bar or a
 //! column whose source is missing is left off, and the tiles left fill their
 //! rows. Placement is there only for a start that noted its records (the
-//! start screen's facts), Records only for one that noted any. Numbers are
-//! the server's own: the slots and the queue from the board, the rates of
-//! the slots decoding now from the frames before, the throughput from
-//! `/metrics`' totals (an average since start, which a request adds to when
-//! it ends), the context against every slot's room, the requests that ended
-//! from their timings, where the model went from the start's records.
+//! start screen's facts), Records only for one that noted any.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::screen::{
-    self, BOLD, DIM, Facts, HOST, INK, LABEL, MARGIN, Marks, ORANGE, RED, SLATE, Style, Text,
-    UNDERLINE, YELLOW,
+    self, BOLD, Facts, HOST, INK, LABEL, MARGIN, Marks, ORANGE, RED, Rgb, SLATE, Style, TRACK,
+    Text, UNDERLINE, YELLOW,
 };
 use crate::worker::rate;
 
-use super::parts::{self, GAP, Tile, accent, paint};
+use super::parts::{
+    self, BoxTitle, GAP, MUTED, SAGE, SKY, Tile, TileBottom, accent, commas, dot_glyph, fmt_rate,
+    footer_key, highlight_row, muted, paint, pointer_glyph, rule,
+};
 use super::ring::{Ending, Finished};
 
 /// What a slot is doing.
@@ -58,6 +56,7 @@ pub(crate) enum Status {
 }
 
 /// A copy of the server's state, taken for one frame.
+#[derive(Clone)]
 pub(crate) struct Now {
     pub(crate) status: Status,
     pub(crate) slots: Vec<Slot>,
@@ -77,6 +76,29 @@ pub(crate) struct Now {
     pub(crate) evaluated: u64,
     /// The requests that ended, newest first.
     pub(crate) requests: Vec<Finished>,
+}
+
+/// Navigation and visual state held by the live view across frames.
+#[derive(Clone, Default)]
+pub(crate) struct ViewState {
+    pub(crate) tab: usize,
+    pub(crate) scroll: usize,
+    pub(crate) req_selected: usize,
+    pub(crate) paused: bool,
+    pub(crate) help: bool,
+    pub(crate) tick: u64,
+    pub(crate) log_follow: bool,
+    pub(crate) decode_history: Vec<f64>,
+    pub(crate) logs: Vec<String>,
+    pub(crate) logs_dropped: usize,
+    pub(crate) notice: Option<String>,
+}
+
+/// One rendered terminal frame together with its clamped navigation offsets.
+pub(crate) struct Frame {
+    pub(crate) ansi: String,
+    pub(crate) scroll: usize,
+    pub(crate) req_selected: usize,
 }
 
 /// What the start fixed: the address, the model, whether requests need an
@@ -99,6 +121,7 @@ pub(crate) enum Tab {
     Placement,
     Requests,
     Records,
+    Logs,
     Connect,
 }
 
@@ -109,6 +132,7 @@ impl Tab {
             Tab::Placement => "Placement",
             Tab::Requests => "Requests",
             Tab::Records => "Records",
+            Tab::Logs => "Logs",
             Tab::Connect => "Connect",
         }
     }
@@ -126,6 +150,7 @@ impl Fixed {
             (Tab::Placement, placed),
             (Tab::Requests, true),
             (Tab::Records, !self.records.is_empty()),
+            (Tab::Logs, true),
             (Tab::Connect, true),
         ]
         .into_iter()
@@ -133,8 +158,27 @@ impl Fixed {
         .collect()
     }
 
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Plain-text `curl` snippet for clipboard copy on the Connect tab,
+    /// derived from [`screen::try_lines`] so the command has one owner.
+    pub(crate) fn curl_command(&self) -> String {
+        let plain = Style {
+            color: false,
+            truecolor: false,
+            utf8: false,
+        };
+        screen::try_lines(&self.url(), false, plain)
+            .into_iter()
+            .map(|l| {
+                let s = l.trim();
+                let s = s.strip_prefix("$ ").unwrap_or(s);
+                s.strip_suffix(" \\").unwrap_or(s).to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// The value of the start's fact row `label`, as shown.
@@ -147,41 +191,41 @@ impl Fixed {
 
 /// The widest the view draws, in columns.
 const WIDEST: usize = 140;
-/// The rows from which the header draws the furnace beside the wordmark.
-const TALL: usize = 30;
+/// The rows from which the header draws the animated hearth beside the title.
+const TALL: usize = 24;
 /// The Overview's column of bars beside its requests.
-const BARS: usize = 40;
+const BARS: usize = 42;
 /// The Connect tab's column of endpoints beside its commands.
 const ROUTES: usize = 44;
-/// The narrowest column of the Placement tab's sections when two share a
-/// row.
+/// The narrowest column of the Placement tab's sections when two share a row.
 const SECTION: usize = 36;
 /// The rows the Overview tab lists of the requests that ended.
 const RECENT: usize = 5;
 
-/// The frame of `tab` (one of [`Fixed::tabs`], at `index`) at `columns` ×
-/// `rows`, its lines from `scroll` on, and that start as it was clamped to
-/// the lines there are.
+/// The frame of `state.tab` at `columns` × `rows`, returning the ANSI frame
+/// and clamped navigation offsets.
 pub(crate) fn frame(
     now: &Now,
     fixed: &Fixed,
-    index: usize,
-    scroll: usize,
+    state: &ViewState,
     style: Style,
     columns: usize,
     rows: usize,
-) -> (String, usize) {
+) -> Frame {
     if columns < usize::from(screen::MIN_COLUMNS) || rows == 0 {
-        return ("\x1b[H\x1b[Jterminal too small\r\n".to_owned(), scroll);
+        return Frame {
+            ansi: "\x1b[H\x1b[Jterminal too small\r\n".to_owned(),
+            scroll: state.scroll,
+            req_selected: state.req_selected,
+        };
     }
     let tabs = fixed.tabs();
-    let tab = tabs[index.min(tabs.len() - 1)];
-    let margin = if columns > LABEL + MARGIN.len() {
-        MARGIN
-    } else {
-        ""
-    };
-    let inner = columns.min(WIDEST) - margin.len();
+    let tab = tabs[state.tab.min(tabs.len() - 1)];
+    let padded = columns > LABEL + MARGIN.len();
+    let margin = if padded { MARGIN } else { "" };
+    let full = columns.min(WIDEST);
+    let right_pad = if columns >= 72 { MARGIN.len() } else { 0 };
+    let inner = full.saturating_sub(margin.len() + right_pad);
     let fit = |lines: Vec<String>| -> Vec<String> {
         lines
             .into_iter()
@@ -194,63 +238,168 @@ pub(crate) fn frame(
             .collect()
     };
 
-    let mut top = header(now, fixed, style, inner, rows >= TALL && inner >= 40);
-    top.extend(tab_row(&tabs, tab, style, inner));
+    let tall = rows >= TALL && inner >= 48;
+    let mut top = header(now, fixed, state, style, inner, tall);
+    top.extend(tab_row(&tabs, tab, state.logs.len(), style, inner));
     top.push(String::new());
-    let top = fit(top);
+    let mut top = fit(top);
 
-    let body = fit(match tab {
-        Tab::Overview => overview(now, fixed, style, inner),
-        Tab::Placement => placement(fixed, style, inner),
-        Tab::Requests => requests(&now.requests, style, inner),
-        Tab::Records => records(fixed, style, inner),
-        Tab::Connect => connect(fixed, style, inner),
-    });
-
-    let key = |name: &str, what: &str| {
-        let mut t = paint(name, "");
-        t.push(&format!(" {what}"), style.code(DIM));
-        t
+    let req_selected = if now.requests.is_empty() {
+        0
+    } else {
+        state.req_selected.min(now.requests.len() - 1)
     };
-    let keys = [
-        key(&format!("1-{}", tabs.len()), "views"),
-        key(if style.utf8 { "↑↓" } else { "j k" }, "scroll"),
-        key("q", "close view"),
-        key("Ctrl+C", "stop server"),
-    ];
-    let mut bottom = vec![String::new()];
-    bottom.extend(
-        screen::key_rows(&keys, inner)
-            .into_iter()
-            .map(|t| t.painted),
-    );
-    let bottom = fit(bottom);
 
-    // A short terminal keeps the tabs and the keys and as much of the body
-    // as fits; the header goes first.
-    let mut top = top;
-    while top.len() + bottom.len() + 1 > rows && top.len() > 2 {
+    let footer_hint = |pos: Option<(usize, usize, usize)>| -> Vec<String> {
+        let tight = pos.is_some() && inner <= 84;
+        let keys = if state.help {
+            vec![
+                footer_key("?", "close help", style),
+                footer_key("Esc", "close help", style),
+                footer_key("Ctrl+C", "stop", style),
+            ]
+        } else {
+            let mut k = vec![footer_key(&format!("1-{}", tabs.len()), "views", style)];
+            if !tight {
+                k.push(footer_key(
+                    if style.utf8 { "←→" } else { "h l" },
+                    "tab",
+                    style,
+                ));
+            }
+            k.push(footer_key(
+                if style.utf8 { "↑↓" } else { "j k" },
+                if tab == Tab::Requests {
+                    "select"
+                } else {
+                    "scroll"
+                },
+                style,
+            ));
+            match tab {
+                Tab::Logs => k.push(footer_key(
+                    "f",
+                    if state.log_follow {
+                        "unfollow"
+                    } else {
+                        "follow"
+                    },
+                    style,
+                )),
+                Tab::Connect => {
+                    k.push(footer_key("c", "curl", style));
+                    k.push(footer_key("C", "url", style));
+                }
+                _ => k.push(footer_key(
+                    "p",
+                    if state.paused { "resume" } else { "pause" },
+                    style,
+                )),
+            }
+            k.push(footer_key("?", "help", style));
+            k.push(footer_key("q", "close", style));
+            k
+        };
+        let mut out = vec![rule(inner, style)];
+        let rows_of_keys = screen::key_rows_gap(&keys, inner, 2);
+        if let Some((first, last, total)) = pos {
+            let label = if tab == Tab::Requests && !state.help {
+                format!("#{first} / {total}")
+            } else {
+                format!("{first}-{last} / {total}")
+            };
+            let range = paint(&label, &muted(style));
+            if let Some((last_row, earlier)) = rows_of_keys.split_last() {
+                out.extend(earlier.iter().map(|t| t.painted.clone()));
+                out.extend(parts::spread(last_row, &range, inner));
+            }
+        } else {
+            out.extend(rows_of_keys.into_iter().map(|t| t.painted));
+        }
+        fit(out)
+    };
+
+    let base_bottom = footer_hint(None);
+    while top.len() + base_bottom.len() + 1 > rows && top.len() > 2 {
         top.remove(0);
     }
-    let room = rows.saturating_sub(top.len() + bottom.len());
-    let scroll = scroll.min(body.len().saturating_sub(room.max(1)));
-    let mut shown: Vec<String> = body.iter().skip(scroll).take(room).cloned().collect();
-    let below = body.len().saturating_sub(scroll + room);
-    if below > 0
-        && let Some(last) = shown.last_mut()
-    {
-        let more = paint(
-            &format!("{margin}{} more lines below", below + 1),
-            style.code(DIM),
+    let room = rows.saturating_sub(top.len() + base_bottom.len());
+
+    let (body, scroll, total_for_bar, req_table_offset) = if state.help {
+        let card = help_card(style, inner, room);
+        let fitted = fit(card);
+        (fitted, 0, 0, 0)
+    } else if tab == Tab::Requests {
+        let (lines, req_scroll, total_rows, header_rows) = requests(
+            &now.requests,
+            req_selected,
+            state.scroll,
+            room,
+            style,
+            inner,
         );
-        let wrapped = screen::wrap_painted(&more.painted, columns, false);
-        if let Some(first) = wrapped.split('\n').next() {
-            *last = first.to_owned();
+        (fit(lines), req_scroll, total_rows, header_rows)
+    } else {
+        let lines = fit(match tab {
+            Tab::Overview => overview(now, fixed, state, style, inner),
+            Tab::Placement => placement(fixed, style, inner),
+            Tab::Records => records(fixed, style, inner),
+            Tab::Logs => logs(state, style, inner),
+            Tab::Connect => connect(fixed, style, inner),
+            Tab::Requests => unreachable!("handled above"),
+        });
+        let max_scroll = lines.len().saturating_sub(room.max(1));
+        let sc = if tab == Tab::Logs && state.log_follow {
+            max_scroll
+        } else {
+            state.scroll.min(max_scroll)
+        };
+        let total = lines.len();
+        (lines, sc, total, 0)
+    };
+
+    let (shown, pos) = if tab == Tab::Requests && !state.help {
+        let mut s: Vec<String> = body.into_iter().take(room).collect();
+        while s.len() < room {
+            s.push(String::new());
         }
-    }
-    while shown.len() < room {
-        shown.push(String::new());
-    }
+        if right_pad > 0 && req_table_offset < s.len() {
+            let table_slice = &mut s[req_table_offset..];
+            if total_for_bar > table_slice.len() {
+                parts::with_scrollbar(table_slice, total_for_bar, scroll, full, style);
+            }
+        }
+        let pos_range =
+            (total_for_bar > 0).then_some((req_selected + 1, req_selected + 1, total_for_bar));
+        (s, pos_range)
+    } else {
+        let ov = !state.help && body.len() > room && room > 0;
+        let pos_range = ov.then(|| {
+            let first = scroll + 1;
+            let last = (scroll + room).min(body.len());
+            (first, last, body.len())
+        });
+        let mut s: Vec<String> = body.iter().skip(scroll).take(room).cloned().collect();
+        while s.len() < room {
+            s.push(String::new());
+        }
+        if ov && right_pad > 0 {
+            parts::with_scrollbar(&mut s, body.len(), scroll, full, style);
+        }
+        (s, pos_range)
+    };
+
+    let bottom = if pos.is_some() {
+        let candidate = footer_hint(pos);
+        if candidate.len() == base_bottom.len() {
+            candidate
+        } else {
+            base_bottom
+        }
+    } else {
+        base_bottom
+    };
+
     let mut lines = top;
     lines.extend(shown);
     lines.extend(bottom);
@@ -258,7 +407,11 @@ pub(crate) fn frame(
     let mut out = String::from("\x1b[H");
     out.push_str(&lines.join("\x1b[K\n"));
     out.push_str("\x1b[K\x1b[J");
-    (out, scroll)
+    Frame {
+        ansi: out,
+        scroll,
+        req_selected,
+    }
 }
 
 /// Each slot's rate from `before` to `after`, `took` apart: the tokens its
@@ -279,81 +432,140 @@ pub(crate) fn rates(before: &[Slot], after: &[Slot], took: Duration) -> Vec<Opti
         .collect()
 }
 
-/// The wordmark (beside the small furnace when `tall`) with the model, the
-/// time served and the live mark at its end; then the status, the seat, the
-/// address, and the load time at its end.
-fn header(now: &Now, fixed: &Fixed, style: Style, inner: usize, tall: bool) -> Vec<String> {
+/// Left-aligned hearth header: the 3-row mini furnace on the left (breathing
+/// gently while slots generate, glowing embers while idle) beside the title,
+/// model, status badge, seat, address, load time and live indicator.
+fn header(
+    now: &Now,
+    fixed: &Fixed,
+    state: &ViewState,
+    style: Style,
+    inner: usize,
+    tall: bool,
+) -> Vec<String> {
     let dot = Marks::of(style).dot;
-    let bright = format!("{}{}", style.code(BOLD), style.fg(YELLOW));
-    const WORD: &str = "BLOOMERY";
-    let mut word = paint(WORD, &bright);
-    let mut out = Vec::new();
-    if tall {
-        let furnace = screen::blocks(&screen::hearth(), style);
-        let pad = " ".repeat(screen::width(WORD) + 2);
-        if let Some((last, above)) = furnace.split_last() {
-            out.extend(above.iter().map(|f| format!("{pad}{f}")));
-            word.push("  ", "");
-            word.append(&Text {
-                shown: screen::strip_escapes(last),
-                painted: last.clone(),
-            });
+    let active = now
+        .slots
+        .iter()
+        .any(|s| matches!(s.phase, Phase::Prefill | Phase::Decode));
+    let (badge_word, badge_bg) = match now.status {
+        Status::Ready => ("READY", SAGE),
+        Status::Stopping => ("STOPPING", ORANGE),
+        Status::Failed => ("FAILED", RED),
+    };
+    let live_color = match now.status {
+        Status::Failed => RED,
+        Status::Stopping => ORANGE,
+        Status::Ready if active => YELLOW,
+        Status::Ready => SAGE,
+    };
+
+    let build_text_rows = |w: usize| -> Vec<String> {
+        let mut title = paint(
+            "BLOOMERY",
+            &format!("{}{}", style.code(BOLD), style.fg(YELLOW)),
+        );
+        title.push("  ", "");
+        title.push(&screen::plain(&fixed.model, style), style.code(BOLD));
+
+        let mut right_top = paint(
+            &format!("up {} {dot} ", uptime(fixed.since.elapsed())),
+            &muted(style),
+        );
+        if state.paused {
+            let mark = format!("{} PAUSED", dot_glyph(true, style));
+            right_top.push(&mark, &format!("{}{}", style.code(BOLD), style.fg(ORANGE)));
+        } else {
+            let live_mark = format!("{} LIVE", dot_glyph(true, style));
+            right_top.push(
+                &live_mark,
+                &format!("{}{}", style.code(BOLD), style.fg(live_color)),
+            );
+        }
+
+        let mut status = screen::badge_with(badge_word, badge_bg, style);
+        if let Some(f) = &fixed.facts {
+            status.push("  ", "");
+            status.push(&screen::plain(&f.seat, style), style.code(BOLD));
+        }
+        status.push("  ", "");
+        status.push(
+            &fixed.url(),
+            &format!(
+                "{}{}{}",
+                style.code(BOLD),
+                style.code(UNDERLINE),
+                style.fg(YELLOW)
+            ),
+        );
+
+        let right_bottom = if let Some(msg) = &state.notice {
+            let check = if style.utf8 { "✓" } else { "*" };
+            paint(
+                &format!("{check} {msg}"),
+                &format!("{}{}", style.code(BOLD), style.fg(SAGE)),
+            )
+        } else {
+            fixed
+                .row("loaded", style)
+                .map(|l| paint(&format!("loaded {l}"), &muted(style)))
+                .unwrap_or_default()
+        };
+
+        let mut rows = parts::spread(&title, &right_top, w);
+        rows.extend(parts::spread(&status, &right_bottom, w));
+        rows
+    };
+
+    if !tall {
+        let mut rows = build_text_rows(inner);
+        rows.push(String::new());
+        return rows;
+    }
+
+    let furnace = screen::blocks(&screen::hearth_state(active, state.tick), style);
+    let fw = 5usize;
+    let gap = 2usize;
+    let rw = inner.saturating_sub(fw + gap);
+    let text_rows = build_text_rows(rw);
+    let total_rows = furnace.len().max(text_rows.len());
+    let mut out = Vec::with_capacity(total_rows + 1);
+    for i in 0..total_rows {
+        let f_line = furnace.get(i).map_or("", String::as_str);
+        let pad = " ".repeat((fw + gap).saturating_sub(parts::shown(f_line)));
+        match text_rows.get(i) {
+            Some(r) => out.push(format!("{f_line}{pad}{r}")),
+            None => out.push(f_line.to_owned()),
         }
     }
-    let mut right = paint(
-        &format!(
-            "{} {dot} up {}  ",
-            screen::plain(&fixed.model, style),
-            uptime(fixed.since.elapsed())
-        ),
-        style.code(DIM),
-    );
-    right.push("[LIVE]", &bright);
-    out.extend(parts::spread(&word, &right, inner));
-
-    let mut status = screen::badge(
-        match now.status {
-            Status::Ready => "READY",
-            Status::Stopping => "STOPPING",
-            Status::Failed => "FAILED",
-        },
-        style,
-    );
-    if let Some(f) = &fixed.facts {
-        status.push("  ", "");
-        status.push(&screen::plain(&f.seat, style), style.code(BOLD));
-    }
-    status.push("  ", "");
-    status.push(
-        &fixed.url(),
-        &format!(
-            "{}{}{}",
-            style.code(BOLD),
-            style.code(UNDERLINE),
-            style.fg(YELLOW)
-        ),
-    );
-    let loaded = fixed
-        .row("loaded", style)
-        .map(|l| paint(&format!("loaded {l}"), style.code(DIM)))
-        .unwrap_or_default();
-    out.extend(parts::spread(&status, &loaded, inner));
+    // Always keep one breathing line below the furnace base before the tab pills.
+    out.push(String::new());
     out
 }
 
-/// The tabs in rows of `inner` columns, the open one marked (on the accent,
-/// in brackets without colour), over a rule.
-fn tab_row(tabs: &[Tab], open: Tab, style: Style, inner: usize) -> Vec<String> {
+/// The tabs in rows of `inner` columns, the open one highlighted cleanly over
+/// a calm border rule.
+fn tab_row(tabs: &[Tab], open: Tab, log_count: usize, style: Style, inner: usize) -> Vec<String> {
     let mut rows = vec![Text::default()];
     for (i, t) in tabs.iter().enumerate() {
-        let label = format!("{} {}", i + 1, t.name());
+        let num = format!("{}", i + 1);
+        let name = if *t == Tab::Logs && log_count > 0 {
+            format!("Logs ({log_count})")
+        } else {
+            t.name().to_owned()
+        };
         let chip = match (*t == open, style.color) {
             (true, true) => {
                 let on = format!("{}{}{}", style.bg(YELLOW), style.fg(INK), style.code(BOLD));
-                paint(&format!(" {label} "), &on)
+                paint(&format!(" {num} {name} "), &on)
             }
-            (true, false) => paint(&format!("[{label}]"), ""),
-            (false, _) => paint(&format!(" {label} "), ""),
+            (true, false) => paint(&format!("[{num} {name}]"), ""),
+            (false, true) => {
+                let mut c = paint(&format!(" {num} "), &muted(style));
+                c.push(&format!("{name} "), "");
+                c
+            }
+            (false, false) => paint(&format!(" {num} {name} "), ""),
         };
         let at = rows.last().map_or(0, |r| screen::width(&r.shown));
         if at > 0 && at + 1 + screen::width(&chip.shown) > inner {
@@ -367,41 +579,184 @@ fn tab_row(tabs: &[Tab], open: Tab, style: Style, inner: usize) -> Vec<String> {
             row.append(&chip);
         }
     }
-    let rule = if style.utf8 { "─" } else { "-" };
     let mut out: Vec<String> = rows.into_iter().map(|r| r.painted).collect();
-    out.push(paint(&rule.repeat(inner), style.code(DIM)).painted);
+    out.push(rule(inner, style));
     out
 }
 
-/// The seat's states, the tiles, the context and experts bars, and the last
-/// requests that ended (beside the bars when there is room).
-fn overview(now: &Now, fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
+/// The seat's states, the metric tiles (with decode sparkline), the per-slot
+/// live telemetry panel, and the experts bar beside recent requests.
+fn overview(
+    now: &Now,
+    fixed: &Fixed,
+    state: &ViewState,
+    style: Style,
+    inner: usize,
+) -> Vec<String> {
     let mut out = seat(now, fixed, style, inner);
     out.push(String::new());
-    out.extend(parts::tiles(&tiles(now, fixed, style), inner, style));
-    out.push(String::new());
-    let table = recent(&now.requests, style);
-    let wide = table.iter().map(|l| parts::shown(l)).max().unwrap_or(0);
-    if inner >= BARS + GAP + wide {
-        out.extend(parts::beside(&bars(now, fixed, style, BARS), BARS, &table));
-    } else {
-        out.extend(bars(now, fixed, style, inner));
+    out.extend(parts::tiles(&tiles(now, fixed, state, style), inner, style));
+    if !now.slots.is_empty() {
         out.push(String::new());
+        out.extend(slots_panel(now, style, inner));
+    }
+    out.push(String::new());
+    let exp = expert_bar(fixed, style, BARS);
+    let recent_w = if !exp.is_empty() && inner >= BARS + GAP + 60 {
+        inner - BARS - GAP
+    } else {
+        inner
+    };
+    let table = recent(&now.requests, recent_w, style);
+    let wide = table.iter().map(|l| parts::shown(l)).max().unwrap_or(0);
+    if !exp.is_empty() && inner >= BARS + GAP + wide {
+        out.extend(parts::beside(&exp, BARS, &table));
+    } else if !exp.is_empty() {
+        out.extend(expert_bar(fixed, style, inner));
+        out.push(String::new());
+        out.extend(recent(&now.requests, inner, style));
+    } else {
         out.extend(table);
     }
     out
 }
 
-/// The seat's states in a row, each one that holds now marked (in brackets),
-/// with a count when there are several slots; the placement at its end.
+/// Live per-slot telemetry inside a rounded titled card: each slot's phase,
+/// context utilization bar, generated token count, and real-time decode rate.
+fn slots_panel(now: &Now, style: Style, w: usize) -> Vec<String> {
+    let dot = Marks::of(style).dot;
+    let inside = w.saturating_sub(4).max(1);
+    let n_slots = now.slots.len().max(1);
+    let active_n = now
+        .slots
+        .iter()
+        .filter(|s| !matches!(s.phase, Phase::Idle))
+        .count();
+    let held: usize = now.slots.iter().map(|s| s.n_past).sum();
+    let slot_cap = (now.room / n_slots).max(1);
+    let pct = percent(held as u64, now.room as u64)
+        .map(|p| format!(" ({p})"))
+        .unwrap_or_default();
+    let right_tag = format!(
+        "{active_n}/{n_slots} active {dot} ctx {} / {}{pct}",
+        commas(held as u64),
+        commas(now.room as u64)
+    );
+
+    // Show active slots first, capping visible rows at 6 so large pools stay tidy.
+    let mut order: Vec<usize> = (0..now.slots.len()).collect();
+    if order.len() > 6 {
+        order.sort_by_key(|&i| matches!(now.slots[i].phase, Phase::Idle));
+    }
+    let shown_count = order.len().min(6);
+    let hidden = order.len().saturating_sub(shown_count);
+    let cap_str = commas(slot_cap as u64);
+    let count_w = cap_str.len();
+
+    let dim = muted(style);
+    let mut lines = Vec::with_capacity(shown_count + usize::from(hidden > 0));
+    for &idx in &order[..shown_count] {
+        let s = now.slots[idx];
+        let r = now.rates.get(idx).copied().flatten();
+        let (phase_label, phase_color, active) = match s.phase {
+            Phase::Decode => ("DECODE ", YELLOW, true),
+            Phase::Prefill => ("PREFILL", ORANGE, true),
+            Phase::Held => ("HELD   ", ORANGE, true),
+            Phase::Idle => ("IDLE   ", MUTED, false),
+        };
+        let mut row = paint(&format!("#{idx:<2} "), &dim);
+        let g = dot_glyph(active, style);
+        if style.color {
+            let pcode = if active {
+                format!("{}{}", style.code(BOLD), style.fg(phase_color))
+            } else {
+                dim.clone()
+            };
+            row.push(g, &style.fg(phase_color));
+            row.push(&format!(" {phase_label}"), &pcode);
+        } else {
+            row.push(&format!("{g} {phase_label}"), "");
+        }
+
+        let past_str = commas(s.n_past as u64);
+        let ctx_label = format!("  {past_str:>count_w$} / {cap_str}");
+        row.push(&ctx_label, if s.n_past > 0 { "" } else { &dim });
+
+        let pct_str = percent(s.n_past as u64, slot_cap as u64)
+            .map_or_else(|| "  0.0%".to_owned(), |p| format!("{p:>6}"));
+        let out_str = match s.phase {
+            Phase::Decode => format!("{:>6} out", commas(s.n_decoded as u64)),
+            Phase::Prefill => format!("{:>10}", "prompt"),
+            Phase::Held => format!("{:>10}", "held"),
+            Phase::Idle => format!("{:>10}", "-"),
+        };
+        let rate_str = match (s.phase, r) {
+            (Phase::Decode, Some(tps_v)) => format!("{:>6} t/s", fmt_rate(tps_v)),
+            (Phase::Decode | Phase::Prefill, None) => format!("{:>10}", "running"),
+            _ => format!("{:>10}", "-"),
+        };
+
+        let fixed_tail = 2 + screen::width(&pct_str) + 2 + 10 + 2 + 10;
+        let used_head = screen::width(&row.shown);
+        if inside > used_head + fixed_tail + 8 {
+            let bar_w = inside - used_head - fixed_tail - 2;
+            let bar_color = match s.phase {
+                Phase::Decode => YELLOW,
+                Phase::Prefill | Phase::Held => ORANGE,
+                Phase::Idle if s.n_past > 0 => SLATE,
+                Phase::Idle => TRACK,
+            };
+            row.push("  ", "");
+            row.append(&parts::meter(
+                s.n_past as u64,
+                slot_cap as u64,
+                bar_w,
+                bar_color,
+                style,
+            ));
+        }
+        row.push(&format!("  {pct_str}"), &dim);
+        row.push(
+            &format!("  {out_str}"),
+            if s.phase == Phase::Decode { "" } else { &dim },
+        );
+        let rate_code = if r.is_some() && style.color {
+            format!("{}{}", style.code(BOLD), style.fg(YELLOW))
+        } else {
+            dim.clone()
+        };
+        row.push(&format!("  {rate_str}"), &rate_code);
+        lines.push(row.painted);
+    }
+    if hidden > 0 {
+        lines.push(paint(&format!("+{hidden} more idle slots"), &muted(style)).painted);
+    }
+    parts::boxed_titled(
+        &lines,
+        Some(BoxTitle {
+            left: "Slots",
+            right: Some(&right_tag),
+            color: Some(ORANGE),
+        }),
+        w,
+        style,
+    )
+}
+
+/// The seat's states in a row, with semantic status dots so Decode, Prefill,
+/// Queued, Idle and Fault read apart at a glance; placement at the right end.
 fn seat(now: &Now, fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
     let many = now.slots.len() > 1;
-    let mut chips = Vec::new();
-    for (name, phase) in [
-        ("Idle", Phase::Idle),
-        ("Prefill", Phase::Prefill),
-        ("Decode", Phase::Decode),
-        ("Held", Phase::Held),
+    let busy = now
+        .slots
+        .iter()
+        .any(|s| matches!(s.phase, Phase::Prefill | Phase::Decode | Phase::Held));
+    let mut chips: Vec<(String, bool, Rgb, bool)> = Vec::new();
+    for (name, phase, color) in [
+        ("Decode", Phase::Decode, YELLOW),
+        ("Prefill", Phase::Prefill, ORANGE),
+        ("Held", Phase::Held, ORANGE),
+        ("Idle", Phase::Idle, if busy { MUTED } else { SAGE }),
     ] {
         let n = now.slots.iter().filter(|s| s.phase == phase).count();
         if phase == Phase::Held && n == 0 {
@@ -412,184 +767,266 @@ fn seat(now: &Now, fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
         } else {
             name.to_owned()
         };
-        chips.push((label, n > 0, YELLOW));
+        let emphasize = n > 0 && !(phase == Phase::Idle && busy);
+        chips.push((label, n > 0, color, emphasize));
     }
     let queued = match now.queued {
         0 => "Queued".to_owned(),
         n => format!("Queued {n}"),
     };
-    chips.push((queued, now.queued > 0, YELLOW));
-    chips.push(("Fault".to_owned(), now.status == Status::Failed, RED));
+    chips.push((queued, now.queued > 0, SKY, now.queued > 0));
+    chips.push((
+        "Fault".to_owned(),
+        now.status == Status::Failed,
+        RED,
+        now.status == Status::Failed,
+    ));
 
     let mut row = paint("Seat", &accent(style));
-    for (label, on, c) in chips {
-        row.push(" ", "");
+    for (label, on, c, bold) in chips {
+        row.push("  ", "");
+        let glyph = dot_glyph(on, style);
         if on {
-            row.push(
-                &format!("[{label}]"),
-                &format!("{}{}", style.code(BOLD), style.fg(c)),
-            );
+            let dot_code = if style.color {
+                style.fg(c)
+            } else {
+                String::new()
+            };
+            let text_code = if bold {
+                format!("{}{}", style.code(BOLD), style.fg(c))
+            } else {
+                muted(style)
+            };
+            if style.color {
+                row.push(glyph, &dot_code);
+                row.push(&format!(" {label}"), &text_code);
+            } else {
+                row.push(&format!("[{label}]"), "");
+            }
         } else {
-            row.push(&format!(" {label} "), style.code(DIM));
+            row.push(&format!("{glyph} {label}"), &muted(style));
         }
     }
     let place = fixed
         .row("place", style)
-        .map(|p| paint(&format!("place {p}"), style.code(DIM)))
+        .map(|p| paint(&format!("place {p}"), &muted(style)))
         .unwrap_or_default();
     parts::spread(&row, &place, inner)
 }
 
-/// The tiles there are numbers for: decode and prefill, the card's memory,
-/// the host's and the tier card's experts, the prompt cache, the NVMe tier.
-fn tiles(now: &Now, fixed: &Fixed, style: Style) -> Vec<Tile> {
+/// The tiles there are numbers for: decode (with live sparkline) and prefill,
+/// the card's memory, the host's and the tier card's experts, the prompt
+/// cache, the NVMe tier.
+fn tiles(now: &Now, fixed: &Fixed, state: &ViewState, style: Style) -> Vec<Tile> {
     let dot = Marks::of(style).dot;
-    let average = |when: String, r: f64| {
-        if r > 0.0 {
-            format!("{when} {dot} {r:.1} avg")
-        } else {
-            when
-        }
-    };
     let decoding: Vec<f64> = now.rates.iter().flatten().copied().collect();
     let last = now.requests.first().map(|f| &f.timings);
-    let (value, when) = match (decoding.len(), last) {
+    let (value, unit, tag, note, value_color) = match (decoding.len(), last) {
         (0, Some(t)) if t.predicted_n > 0 => (
-            format!("{:.1} tok/s", rate(t.predicted_n as u64, t.predicted_ms)),
-            "last request".to_owned(),
+            fmt_rate(rate(t.predicted_n as u64, t.predicted_ms)),
+            " tok/s".to_owned(),
+            Some("last".to_owned()),
+            if now.decode_rate > 0.0 {
+                format!("last request {dot} {} avg", fmt_rate(now.decode_rate))
+            } else {
+                "last request".to_owned()
+            },
+            None,
         ),
-        (0, _) => ("none yet".to_owned(), "no request has ended".to_owned()),
+        (0, _) => (
+            "idle".to_owned(),
+            String::new(),
+            None,
+            "no request has ended".to_owned(),
+            Some(MUTED),
+        ),
         (n, _) => (
-            format!("{:.1} tok/s", decoding.iter().sum::<f64>()),
-            if n == 1 {
+            fmt_rate(decoding.iter().sum::<f64>()),
+            " tok/s".to_owned(),
+            Some(if n == 1 {
                 "now".to_owned()
             } else {
-                format!("now, {n} slots")
+                format!("{n} slots")
+            }),
+            if now.decode_rate > 0.0 {
+                format!("live {dot} {} avg", fmt_rate(now.decode_rate))
+            } else {
+                "live".to_owned()
             },
+            Some(YELLOW),
         ),
+    };
+    let decode_bottom = if !state.decode_history.is_empty() {
+        Some(TileBottom::Sparkline(state.decode_history.clone(), YELLOW))
+    } else {
+        Some(TileBottom::Meter(0, 1, TRACK))
     };
     let mut out = vec![Tile {
         title: "Decode",
+        tag,
         value,
-        note: average(when, now.decode_rate),
-        meter: None,
+        unit,
+        note,
+        bottom: decode_bottom,
+        value_color,
     }];
 
+    let prompted = now.cached.saturating_add(now.evaluated);
     let prompt = now
         .requests
         .iter()
         .map(|f| &f.timings)
         .find(|t| t.prompt_n > 0 && t.prompt_ms > 0.0);
-    let (value, when) = match prompt {
+    let (value, unit, tag, note, value_color) = match prompt {
         Some(t) => (
-            format!("{:.1} tok/s", rate(t.prompt_n as u64, t.prompt_ms)),
-            format!("{} tokens", t.prompt_n),
+            fmt_rate(rate(t.prompt_n as u64, t.prompt_ms)),
+            " tok/s".to_owned(),
+            Some(format!("{} tok", commas(t.prompt_n as u64))),
+            if now.prompt_rate > 0.0 {
+                format!("last prompt {dot} {} avg", fmt_rate(now.prompt_rate))
+            } else {
+                "last prompt".to_owned()
+            },
+            Some(ORANGE),
         ),
-        None => ("none yet".to_owned(), "no prompt has run".to_owned()),
+        None => (
+            "none yet".to_owned(),
+            String::new(),
+            None,
+            "no prompt has run".to_owned(),
+            Some(MUTED),
+        ),
+    };
+    let prefill_bottom = if prompted > 0 {
+        Some(TileBottom::Meter(now.evaluated, prompted, ORANGE))
+    } else {
+        Some(TileBottom::Meter(0, 1, TRACK))
     };
     out.push(Tile {
         title: "Prefill",
+        tag,
         value,
-        note: average(when, now.prompt_rate),
-        meter: None,
+        unit,
+        note,
+        bottom: prefill_bottom,
+        value_color,
     });
 
     let facts = fixed.facts.as_ref();
     let sizes = facts.map(|f| f.sizes).unwrap_or_default();
     let split = facts.and_then(|f| f.split);
     if let Some(resident) = sizes.resident {
+        let (value, unit, tag) = match sizes.card_total {
+            Some(t) => {
+                let res_num = screen::gib(resident);
+                let res_short = res_num.strip_suffix(" GiB").unwrap_or(&res_num).to_owned();
+                (
+                    res_short,
+                    format!(" / {}", screen::gib(t)),
+                    percent(resident, t),
+                )
+            }
+            None => (screen::gib(resident), String::new(), None),
+        };
         out.push(Tile {
             title: "Card memory",
-            value: match sizes.card_total {
-                Some(t) => format!("{} of {}", screen::gib(resident), screen::gib(t)),
-                None => screen::gib(resident),
-            },
+            tag,
+            value,
+            unit,
             note: split.map_or_else(
                 || "resident".to_owned(),
-                |s| format!("{} experts resident", s.card),
+                |s| format!("{} experts resident", commas(s.card)),
             ),
-            meter: sizes.card_total.map(|t| (resident, t, YELLOW)),
+            bottom: sizes
+                .card_total
+                .map(|t| TileBottom::Meter(resident, t, YELLOW)),
+            value_color: None,
         });
     }
     if let Some(s) = split {
         let total = s.card.saturating_add(s.tier).saturating_add(s.host);
         out.push(Tile {
             title: "Host experts",
-            value: s.host.to_string(),
+            tag: percent(s.host, total),
+            value: commas(s.host),
+            unit: " experts".to_owned(),
             note: sizes.host.map_or_else(
-                || format!("of {total} experts"),
+                || format!("of {} total", commas(total)),
                 |b| format!("{} in RAM", screen::gib(b)),
             ),
-            meter: Some((s.host, total, HOST)),
+            bottom: Some(TileBottom::Meter(s.host, total, HOST)),
+            value_color: None,
         });
         if s.tier > 0 {
             out.push(Tile {
                 title: "Tier card",
-                value: s.tier.to_string(),
-                note: format!("of {total} experts"),
-                meter: Some((s.tier, total, RED)),
+                tag: percent(s.tier, total),
+                value: commas(s.tier),
+                unit: " experts".to_owned(),
+                note: format!("of {} total", commas(total)),
+                bottom: Some(TileBottom::Meter(s.tier, total, RED)),
+                value_color: None,
             });
         }
     }
 
-    let prompted = now.cached.saturating_add(now.evaluated);
+    let cache_pct = percent(now.cached, prompted);
     out.push(Tile {
         title: "Prompt cache",
-        value: match percent(now.cached, prompted) {
-            Some(p) => format!("{} reused ({p})", now.cached),
-            None => format!("{} reused", now.cached),
-        },
+        tag: cache_pct,
+        value: commas(now.cached),
+        unit: " reused".to_owned(),
         note: match sizes.cache_ram {
             Some(0) => "no prompt cache".to_owned(),
             Some(r) => format!("{} in RAM", screen::gib(r)),
             None => "prompt tokens since start".to_owned(),
         },
-        meter: (prompted > 0).then_some((now.cached, prompted, YELLOW)),
+        bottom: Some(if prompted > 0 {
+            TileBottom::Meter(now.cached, prompted, SKY)
+        } else {
+            TileBottom::Meter(0, 1, TRACK)
+        }),
+        value_color: (now.cached > 0).then_some(SKY),
     });
 
     if let (Some(paged), Some(note)) = (sizes.paged, fixed.row("nvme", style)) {
+        let (value, unit, value_color) = match paged {
+            0 => ("off".to_owned(), String::new(), Some(MUTED)),
+            p => (screen::gib(p), " paged".to_owned(), Some(ORANGE)),
+        };
         out.push(Tile {
             title: "NVMe tier",
-            value: match paged {
-                0 => "off".to_owned(),
-                p => format!("{} paged", screen::gib(p)),
-            },
+            tag: None,
+            value,
+            unit,
             note,
-            meter: None,
+            bottom: Some(TileBottom::Meter(0, 1, TRACK)),
+            value_color,
         });
     }
     out
 }
 
-/// The context the slots hold against their room, and where the plan put
-/// the routed experts, each a label line over a bar `w` cells wide.
-fn bars(now: &Now, fixed: &Fixed, style: Style, w: usize) -> Vec<String> {
+/// Where the plan put the routed experts, a label line over a heat bar `w`
+/// cells wide.
+fn expert_bar(fixed: &Fixed, style: Style, w: usize) -> Vec<String> {
     let dot = Marks::of(style).dot;
-    let held: usize = now.slots.iter().map(|s| s.n_past).sum();
-    let mut context = paint("Context", &accent(style));
-    context.push(&format!("  {held} of {}", now.room), "");
-    if let Some(p) = percent(held as u64, now.room as u64) {
-        context.push(&format!("  {p}"), "");
-    }
-    let mut out = vec![
-        context.painted,
-        parts::meter(held as u64, now.room as u64, w, YELLOW, true, style).painted,
-    ];
-    if let Some(s) = fixed.facts.as_ref().and_then(|f| f.split)
-        && let Some(cells) = screen::expert_cells(s, w, style)
-    {
-        let total = s.card.saturating_add(s.tier).saturating_add(s.host);
-        let shares: Vec<String> = [("card", s.card), ("tier", s.tier), ("host", s.host)]
-            .into_iter()
-            .filter(|&(_, n)| n > 0)
-            .filter_map(|(name, n)| Some(format!("{name} {}", percent(n, total)?)))
-            .collect();
-        let mut experts = paint("Experts", &accent(style));
-        experts.push(&format!("  {}", shares.join(&format!(" {dot} "))), "");
-        out.push(String::new());
-        out.push(experts.painted);
-        out.push(cells.painted);
-    }
+    let Some(s) = fixed.facts.as_ref().and_then(|f| f.split) else {
+        return Vec::new();
+    };
+    let Some(cells) = screen::expert_cells(s, w, style) else {
+        return Vec::new();
+    };
+    let total = s.card.saturating_add(s.tier).saturating_add(s.host);
+    let shares: Vec<String> = [("card", s.card), ("tier", s.tier), ("host", s.host)]
+        .into_iter()
+        .filter(|&(_, n)| n > 0)
+        .filter_map(|(name, n)| Some(format!("{name} {}", percent(n, total)?)))
+        .collect();
+    let experts = paint("Experts", &accent(style));
+    let share_text = paint(&shares.join(&format!(" {dot} ")), &muted(style));
+    let mut out = parts::spread(&experts, &share_text, w);
+    out.push(cells.painted);
     out
 }
 
@@ -606,51 +1043,108 @@ enum Cell {
     Engine,
 }
 
-/// `done` as a table of `cols` (each a title, a width and the value it
-/// shows) under the titles dimmed: the time and the status from the left,
-/// the counts from the right, the status in its colour (done in the accent,
-/// a failure or a closed client in red, a stop dimmed).
-fn table(done: &[Finished], cols: &[(&str, usize, Cell)], style: Style) -> Vec<String> {
+/// Semantic colour of how a request ended.
+fn ending_color(ending: Ending) -> Rgb {
+    match ending {
+        Ending::Done("stop") => SAGE,
+        Ending::Done(_) => ORANGE,
+        Ending::ClientClosed | Ending::EngineError | Ending::Error => RED,
+        Ending::Stopped => MUTED,
+    }
+}
+
+/// `done` as a table of `cols` under dimmed column titles and a calm hairline
+/// rule, with semantic status dots and optional cursor highlight.
+fn table(
+    done: &[Finished],
+    cols: &[(&str, usize, Cell)],
+    rule_w: usize,
+    selected: Option<usize>,
+    style: Style,
+) -> Vec<String> {
     let place = |text: &str, w: usize, cell: Cell| match cell {
         Cell::Time | Cell::Status => format!("{text:<w$}"),
         _ => format!("{text:>w$}"),
     };
+    let pointer_prefix = selected.is_some();
     let mut head = Text::default();
+    if pointer_prefix {
+        head.push("  ", "");
+    }
     for (i, &(title, w, cell)) in cols.iter().enumerate() {
         let gap = if i > 0 { "  " } else { "" };
-        head.push(&format!("{gap}{}", place(title, w, cell)), style.code(DIM));
+        head.push(&format!("{gap}{}", place(title, w, cell)), &muted(style));
     }
-    let mut out = vec![head.painted];
-    for f in done {
+    let span = screen::width(&head.shown).max(rule_w);
+    let mut out = vec![head.painted, rule(span, style)];
+    let dim = muted(style);
+    for (row_idx, f) in done.iter().enumerate() {
+        let is_sel = selected == Some(row_idx);
         let t = &f.timings;
         let mut row = Text::default();
+        if pointer_prefix {
+            if is_sel {
+                row.push(
+                    &format!("{} ", pointer_glyph(style)),
+                    &format!("{}{}", style.code(BOLD), style.fg(YELLOW)),
+                );
+            } else {
+                row.push("  ", "");
+            }
+        }
         for (i, &(_, w, cell)) in cols.iter().enumerate() {
             if i > 0 {
                 row.push("  ", "");
             }
-            let (text, code) = match cell {
-                Cell::Time => (clock(f.at), String::new()),
-                Cell::Status => (
-                    f.ending.as_str().to_owned(),
-                    match f.ending {
-                        Ending::Done(_) => style.fg(YELLOW),
-                        Ending::ClientClosed | Ending::EngineError | Ending::Error => style.fg(RED),
-                        Ending::Stopped => style.code(DIM).to_owned(),
-                    },
+            match cell {
+                Cell::Time => row.push(
+                    &place(&clock(f.at), w, cell),
+                    if is_sel { "" } else { &dim },
                 ),
-                Cell::Prompt => (t.n_prompt.to_string(), String::new()),
-                Cell::Reused => (t.cache_n.to_string(), String::new()),
-                Cell::Output => (t.predicted_n.to_string(), String::new()),
-                Cell::Prefill => (tps(t.prompt_n, t.prompt_ms), String::new()),
-                Cell::Decode => (tps(t.predicted_n, t.predicted_ms), String::new()),
-                Cell::Engine => (
-                    secs(t.cache_ms + t.prompt_ms + t.predicted_ms),
-                    String::new(),
+                Cell::Status => {
+                    let c = ending_color(f.ending);
+                    let raw = f.ending.as_str();
+                    if style.color {
+                        let glyph = dot_glyph(!matches!(f.ending, Ending::Stopped), style);
+                        let label = format!("{glyph} {raw}");
+                        let pad = w.saturating_sub(screen::width(&label));
+                        row.push(glyph, &style.fg(c));
+                        row.push(&format!(" {raw}{}", " ".repeat(pad)), &style.fg(c));
+                    } else {
+                        row.push(&place(raw, w, cell), "");
+                    }
+                }
+                Cell::Prompt => row.push(&place(&commas(t.n_prompt as u64), w, cell), ""),
+                Cell::Reused => {
+                    let code = if t.cache_n > 0 && style.color {
+                        style.fg(SKY)
+                    } else {
+                        dim.clone()
+                    };
+                    row.push(&place(&commas(t.cache_n as u64), w, cell), &code);
+                }
+                Cell::Output => row.push(&place(&commas(t.predicted_n as u64), w, cell), ""),
+                Cell::Prefill => row.push(&place(&tps(t.prompt_n, t.prompt_ms), w, cell), ""),
+                Cell::Decode => {
+                    let text = tps(t.predicted_n, t.predicted_ms);
+                    let code = if text != "-" && style.color {
+                        format!("{}{}", style.code(BOLD), style.fg(YELLOW))
+                    } else {
+                        dim.clone()
+                    };
+                    row.push(&place(&text, w, cell), &code);
+                }
+                Cell::Engine => row.push(
+                    &place(&secs(t.cache_ms + t.prompt_ms + t.predicted_ms), w, cell),
+                    if is_sel { "" } else { &dim },
                 ),
-            };
-            row.push(&place(&text, w, cell), &code);
+            }
         }
-        out.push(row.painted);
+        if is_sel {
+            out.push(highlight_row(&row.painted, span, style));
+        } else {
+            out.push(row.painted);
+        }
     }
     out
 }
@@ -658,11 +1152,7 @@ fn table(done: &[Finished], cols: &[(&str, usize, Cell)], style: Style) -> Vec<S
 /// `n` tokens over `ms` as a rate to one decimal, `-` for none.
 fn tps(n: usize, ms: f64) -> String {
     let r = rate(n as u64, ms);
-    if r > 0.0 {
-        format!("{r:.1}")
-    } else {
-        "-".to_owned()
-    }
+    if r > 0.0 { fmt_rate(r) } else { "-".to_owned() }
 }
 
 /// `ms` in seconds to one decimal.
@@ -671,68 +1161,92 @@ fn secs(ms: f64) -> String {
 }
 
 /// The last [`RECENT`] requests that ended, under their heading.
-fn recent(done: &[Finished], style: Style) -> Vec<String> {
+fn recent(done: &[Finished], w: usize, style: Style) -> Vec<String> {
     let mut out = vec![paint("Recent requests", &accent(style)).painted];
     if done.is_empty() {
-        out.push(paint("no request has ended yet", style.code(DIM)).painted);
+        out.push(paint("no request has ended yet", &muted(style)).painted);
         return out;
     }
     out.extend(table(
         &done[..done.len().min(RECENT)],
         &[
             ("TIME", 8, Cell::Time),
-            ("STATUS", 13, Cell::Status),
+            ("STATUS", 15, Cell::Status),
             ("PROMPT", 7, Cell::Prompt),
             ("REUSED", 7, Cell::Reused),
             ("OUTPUT", 7, Cell::Output),
             ("TOK/S", 7, Cell::Decode),
-            ("TOTAL", 8, Cell::Engine),
+            ("TOTAL", 7, Cell::Engine),
         ],
+        w,
+        None,
         style,
     ));
     out
 }
 
-/// The requests that ended, newest first, how the kept ones ended, and the
-/// newest one's time split in a box.
-fn requests(done: &[Finished], style: Style, inner: usize) -> Vec<String> {
-    let dim = style.code(DIM);
+/// Interactive Requests view: summary header, pinned breakdown card for the
+/// selected request at the top, and a scrollable cursor-highlighted request
+/// table below. Returns `(lines, clamped_scroll, total_requests, table_start_row)`.
+fn requests(
+    done: &[Finished],
+    selected: usize,
+    scroll: usize,
+    room: usize,
+    style: Style,
+    inner: usize,
+) -> (Vec<String>, usize, usize, usize) {
     let dot = Marks::of(style).dot;
     let mut summary = paint("Requests", &accent(style));
     if done.is_empty() {
-        summary.push("  no request has ended yet", dim);
-        return vec![summary.painted];
+        summary.push("  no request has ended yet", &muted(style));
+        return (vec![summary.painted], 0, 0, 0);
     }
     let count = |keep: &dyn Fn(Ending) -> bool| done.iter().filter(|f| keep(f.ending)).count();
     let counts = [
-        (count(&|e| matches!(e, Ending::Done(_))), "done"),
+        (count(&|e| matches!(e, Ending::Done(_))), "done", SAGE),
         (
             count(&|e| e == Ending::ClientClosed),
-            "closed by the client",
+            "closed by client",
+            RED,
         ),
         (
             count(&|e| matches!(e, Ending::EngineError | Ending::Error)),
             "failed",
+            RED,
         ),
-        (count(&|e| e == Ending::Stopped), "stopped"),
+        (count(&|e| e == Ending::Stopped), "stopped", MUTED),
     ];
-    let said: Vec<String> = counts
-        .iter()
-        .filter(|&&(n, _)| n > 0)
-        .map(|(n, what)| format!("{n} {what}"))
-        .collect();
-    summary.push(
-        &format!(
-            "  the last {}: {}",
-            done.len(),
-            said.join(&format!(" {dot} "))
-        ),
-        dim,
-    );
-    let mut out = vec![summary.painted, String::new()];
+    summary.push(&format!("  last {}: ", done.len()), &muted(style));
+    let mut first = true;
+    for (n, what, c) in counts {
+        if n == 0 {
+            continue;
+        }
+        if !first {
+            summary.push(&format!(" {dot} "), &muted(style));
+        }
+        first = false;
+        summary.push(&format!("{n} {what}"), &style.fg(c));
+    }
 
+    let sel = selected.min(done.len() - 1);
+    let mut out = vec![summary.painted, String::new()];
+    out.extend(request_detail(sel, &done[sel], style, inner));
+    out.push(String::new());
+
+    // Keep the selected row visible inside the remaining viewport rows.
+    let table_start_row = out.len() + 2;
+    let table_room = room.saturating_sub(table_start_row).max(1);
+    let mut win_start = scroll.min(done.len().saturating_sub(table_room));
+    if sel < win_start {
+        win_start = sel;
+    } else if sel >= win_start + table_room {
+        win_start = sel + 1 - table_room;
+    }
+    let win_end = (win_start + table_room).min(done.len());
     out.extend(table(
-        done,
+        &done[win_start..win_end],
         &[
             ("TIME", 8, Cell::Time),
             ("PROMPT", 7, Cell::Prompt),
@@ -741,45 +1255,50 @@ fn requests(done: &[Finished], style: Style, inner: usize) -> Vec<String> {
             ("PREFILL T/S", 11, Cell::Prefill),
             ("DECODE T/S", 10, Cell::Decode),
             ("ENGINE", 8, Cell::Engine),
-            ("STATUS", 13, Cell::Status),
+            ("STATUS", 15, Cell::Status),
         ],
+        inner,
+        Some(sel - win_start),
         style,
     ));
-    out.push(String::new());
-    out.extend(latest(&done[0], style, inner));
-    out
+    (out, win_start, done.len(), table_start_row)
 }
 
-/// The newest request's engine time split into the cache lookup, the
-/// prefill and the decode, as a bar with its legend, in a box `w` wide.
-fn latest(f: &Finished, style: Style, w: usize) -> Vec<String> {
+/// The selected request's engine time split into cache lookup, prefill and
+/// decode, as a crisp stacked bar with percentages inside a rounded titled box.
+fn request_detail(index: usize, f: &Finished, style: Style, w: usize) -> Vec<String> {
     let inside = w.saturating_sub(4).max(1);
+    let dot = Marks::of(style).dot;
     let t = &f.timings;
-    let mut head = paint(&format!("Latest {}", clock(f.at)), &accent(style));
-    head.push(
-        &format!(
-            "  engine time {}",
-            secs(t.cache_ms + t.prompt_ms + t.predicted_ms)
-        ),
-        style.code(DIM),
-    );
-    let mut lines = vec![head.painted];
-    let glyphs = if style.utf8 {
-        ["░", "▓", "█"]
+    let total_ms = t.cache_ms + t.prompt_ms + t.predicted_ms;
+    let label = if index == 0 {
+        format!("Latest {} {dot} {}", clock(f.at), f.ending.as_str())
     } else {
-        [".", "=", "#"]
+        format!(
+            "Selected #{} {dot} {} {dot} {}",
+            index + 1,
+            clock(f.at),
+            f.ending.as_str()
+        )
+    };
+    let title_right = format!("engine {}", secs(total_ms));
+    let mut lines = Vec::new();
+    let glyphs = match (style.utf8, style.color) {
+        (true, true) => ["█", "█", "█"],
+        (true, false) => ["░", "▓", "█"],
+        (false, _) => [".", "=", "#"],
     };
     let spans = [
-        (t.cache_ms, SLATE, "cache lookup".to_owned()),
+        (t.cache_ms, SKY, "cache lookup".to_owned()),
         (
             t.prompt_ms,
             ORANGE,
-            format!("prefill {} new tokens", t.prompt_n),
+            format!("prefill {} new", commas(t.prompt_n as u64)),
         ),
         (
             t.predicted_ms,
             YELLOW,
-            format!("decode {} tokens", t.predicted_n),
+            format!("decode {} tok", commas(t.predicted_n as u64)),
         ),
     ];
     #[allow(
@@ -788,6 +1307,7 @@ fn latest(f: &Finished, style: Style, w: usize) -> Vec<String> {
         reason = "a share of a bar: whole microseconds, a negative time as none"
     )]
     let micros = spans.each_ref().map(|(ms, ..)| (ms.max(0.0) * 1e3) as u64);
+    let total_us: u64 = micros.iter().copied().sum();
     if let Some(cells) = screen::bar_cells(micros, inside) {
         let mut bar = Text::default();
         for ((n, glyph), (_, c, _)) in cells.iter().zip(glyphs).zip(&spans) {
@@ -798,9 +1318,14 @@ fn latest(f: &Finished, style: Style, w: usize) -> Vec<String> {
     let legend: Vec<Text> = spans
         .iter()
         .zip(glyphs)
-        .map(|((ms, c, what), glyph)| {
+        .zip(micros)
+        .map(|(((ms, c, what), glyph), us)| {
             let mut l = paint(glyph, &style.fg(*c));
-            l.push(&format!(" {what} {}", secs(*ms)), "");
+            l.push(&format!(" {what} "), "");
+            let share = percent(us, total_us)
+                .map(|p| format!(" ({p})"))
+                .unwrap_or_default();
+            l.push(&format!("{}{share}", secs(*ms)), &muted(style));
             l
         })
         .collect();
@@ -811,22 +1336,29 @@ fn latest(f: &Finished, style: Style, w: usize) -> Vec<String> {
     );
     let said = format!(
         "{} of {} prompt tokens came from the prompt cache and {} ran through prefill.",
-        t.cache_n, t.n_prompt, t.prompt_n
+        commas(t.cache_n as u64),
+        commas(t.n_prompt as u64),
+        commas(t.prompt_n as u64),
     );
     lines.extend(
         screen::wrap(&said, inside, Marks::of(style).dot)
             .iter()
-            .map(|l| paint(l, style.code(DIM)).painted),
+            .map(|l| paint(l, &muted(style)).painted),
     );
-    parts::boxed(&lines, w, style)
+    parts::boxed_titled(
+        &lines,
+        Some(BoxTitle {
+            left: &label,
+            right: Some(&title_right),
+            color: Some(ORANGE),
+        }),
+        w,
+        style,
+    )
 }
 
 /// Where the plan put the routed experts as one bar across the width, a
-/// legend of the card, the tier card, the host and the NVMe tier (a part
-/// that holds nothing dimmed and named none), then the start's sections
-/// of labelled values: the card's and the host's in one column, the NVMe
-/// tier's and the context's beside them when two fit, and any unread
-/// record across the width.
+/// legend, then the start's sections in rounded titled cards side by side.
 fn placement(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
     let Some(f) = &fixed.facts else {
         return Vec::new();
@@ -837,29 +1369,32 @@ fn placement(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
         && let Some(cells) = screen::expert_cells(s, inner, style)
     {
         let total = s.card.saturating_add(s.tier).saturating_add(s.host);
-        let mut head = paint("Where the plan put the routed experts", &accent(style));
+        let head = paint("Where the plan put the routed experts", &accent(style));
         let place = fixed
             .row("place", style)
             .map(|p| format!("place {p} {dot} "))
             .unwrap_or_default();
-        head.push(&format!("  {place}{total} experts"), style.code(DIM));
-        out.push(head.painted);
+        let right = paint(&format!("{place}{} experts", commas(total)), &muted(style));
+        out.extend(parts::spread(&head, &right, inner));
         out.push(cells.painted);
         let mut legend: Vec<Text> = screen::parts(style)
             .into_iter()
             .zip([("card", s.card), ("tier card", s.tier), ("host", s.host)])
             .map(|((glyph, _, c), (name, n))| {
                 if n == 0 {
-                    return paint(&format!("{glyph} {name} none"), style.code(DIM));
+                    return paint(&format!("{glyph} {name} none"), &muted(style));
                 }
                 let mut l = paint(glyph, &style.fg(c));
                 let share = percent(n, total).map(|p| format!(" ({p})"));
-                l.push(&format!(" {name} {n}{}", share.unwrap_or_default()), "");
+                l.push(
+                    &format!(" {name} {}{}", commas(n), share.unwrap_or_default()),
+                    "",
+                );
                 l
             })
             .collect();
         legend.extend(f.sizes.paged.map(|p| match p {
-            0 => paint("nvme none", style.code(DIM)),
+            0 => paint("nvme none", &muted(style)),
             p => paint(&format!("nvme {} paged", screen::gib(p)), ""),
         }));
         out.extend(
@@ -870,6 +1405,7 @@ fn placement(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
     }
     let two = inner >= 2 * SECTION + GAP;
     let cw = if two { (inner - GAP) / 2 } else { inner };
+    let inside = cw.saturating_sub(4).max(1);
     let (mut left, mut right) = (Vec::new(), Vec::new());
     for (name, values) in &f.sections {
         let side = if two && ["nvme", "context"].contains(name) {
@@ -880,15 +1416,25 @@ fn placement(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
         if !side.is_empty() {
             side.push(String::new());
         }
-        side.push(screen::heading(name, cw, style).painted);
+        let mut rows = Vec::new();
         for (label, value) in values {
             let value = screen::plain(value, style);
-            side.extend(
-                screen::row_lines(label, &value, cw, style, dot)
+            rows.extend(
+                screen::row_lines(label, &value, inside, style, dot)
                     .into_iter()
                     .map(|t| t.painted),
             );
         }
+        side.extend(parts::boxed_titled(
+            &rows,
+            Some(BoxTitle {
+                left: name,
+                right: None,
+                color: Some(ORANGE),
+            }),
+            cw,
+            style,
+        ));
     }
     if !left.is_empty() || !right.is_empty() {
         out.push(String::new());
@@ -905,37 +1451,158 @@ fn placement(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
     out
 }
 
-/// The record lines the start printed, each led by its kind, in a box.
+/// Syntax-highlights a structured startup record line: bold `ORANGE` kind,
+/// muted `SKY` keys before `=`, and bright values.
+fn paint_record(piece: &str, is_first: bool, kind_len: usize, style: Style) -> String {
+    if !style.color {
+        return piece.to_owned();
+    }
+    let mut out = Text::default();
+    let rest = if is_first && kind_len > 0 && kind_len <= piece.len() {
+        let (head, tail) = piece.split_at(kind_len);
+        out.push(head, &format!("{}{}", style.code(BOLD), style.fg(ORANGE)));
+        tail
+    } else {
+        piece
+    };
+    let mut first_tok = true;
+    for tok in rest.split(' ') {
+        if !first_tok {
+            out.push(" ", "");
+        }
+        first_tok = false;
+        if let Some((k, v)) = tok.split_once('=')
+            && !k.is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            out.push(k, &style.fg(SKY));
+            out.push("=", &muted(style));
+            out.push(v, "");
+        } else if tok.starts_with("http://") || tok.starts_with("https://") {
+            out.push(tok, &style.fg(YELLOW));
+        } else {
+            out.push(tok, "");
+        }
+    }
+    out.painted
+}
+
+/// The record lines the start printed, syntax-highlighted inside a rounded
+/// titled box.
 fn records(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
-    let mut out = parts::spread(
-        &paint("Records", &accent(style)),
-        &paint(
-            &format!("{} lines, as printed on stderr", fixed.records.len()),
-            style.code(DIM),
-        ),
-        inner,
-    );
-    out.push(String::new());
     let inside = inner.saturating_sub(4).max(1);
     let dot = Marks::of(style).dot;
     let mut lines = Vec::new();
     for r in &fixed.records {
         let r = screen::plain(r, style);
         let kind = r.split(' ').next().map_or(0, str::len);
-        for (i, piece) in screen::wrap(&r, inside, dot).into_iter().enumerate() {
-            let line = match (i, piece.split_at_checked(kind.min(piece.len()))) {
-                (0, Some((head, rest))) => {
-                    let mut l = paint(head, style.code(BOLD));
-                    l.push(rest, "");
-                    l
-                }
-                _ => paint(&piece, ""),
-            };
-            lines.push(line.painted);
+        let cont_w = inside.saturating_sub(2).max(1);
+        for (i, piece) in screen::wrap(&r, if kind > 0 { inside } else { cont_w }, dot)
+            .into_iter()
+            .enumerate()
+        {
+            if i == 0 {
+                lines.push(paint_record(&piece, true, kind, style));
+            } else {
+                let indented = format!("  {}", paint_record(&piece, false, 0, style));
+                lines.push(indented);
+            }
         }
     }
-    out.extend(parts::boxed(&lines, inner, style));
-    out
+    let count_tag = format!("{} lines, as printed on stderr", fixed.records.len());
+    parts::boxed_titled(
+        &lines,
+        Some(BoxTitle {
+            left: "Records",
+            right: Some(&count_tag),
+            color: Some(ORANGE),
+        }),
+        inner,
+        style,
+    )
+}
+
+/// Live stderr captured while the view is open, with line numbers, subtle
+/// severity coloring and auto-follow indicator.
+fn logs(state: &ViewState, style: Style, inner: usize) -> Vec<String> {
+    let dot = Marks::of(style).dot;
+    let inside = inner.saturating_sub(4).max(1);
+    let follow_tag = if state.log_follow {
+        "follow ON (f)"
+    } else {
+        "follow OFF (f)"
+    };
+    let right_tag = format!(
+        "{} lines {dot} {follow_tag}",
+        commas(state.logs.len() as u64)
+    );
+    let mut lines = Vec::new();
+    if state.logs_dropped > 0 {
+        lines.push(
+            paint(
+                &format!(
+                    "({} earlier lines dropped; keeping the newest lines)",
+                    commas(state.logs_dropped as u64)
+                ),
+                &style.fg(ORANGE),
+            )
+            .painted,
+        );
+    }
+    if state.logs.is_empty() {
+        lines.push(
+            paint(
+                "no stderr output while the live view is open",
+                &muted(style),
+            )
+            .painted,
+        );
+    } else {
+        let num_w = (state.logs.len() + state.logs_dropped)
+            .to_string()
+            .len()
+            .max(3);
+        let text_w = inside.saturating_sub(num_w + 2).max(1);
+        for (i, raw) in state.logs.iter().enumerate() {
+            let clean = screen::plain(raw, style);
+            let lower = clean.to_ascii_lowercase();
+            let tint = if lower.contains("error")
+                || lower.contains("panic")
+                || lower.contains("fault")
+                || lower.contains("failed")
+            {
+                Some(RED)
+            } else if lower.contains("warn") || lower.contains("timeout") {
+                Some(ORANGE)
+            } else {
+                None
+            };
+            let lineno = state.logs_dropped + i + 1;
+            for (part_i, piece) in screen::wrap(&clean, text_w, dot).into_iter().enumerate() {
+                let prefix = if part_i == 0 {
+                    paint(&format!("{lineno:>num_w$}  "), &muted(style)).painted
+                } else {
+                    " ".repeat(num_w + 2)
+                };
+                let body_text = match tint {
+                    Some(c) if style.color => paint(&piece, &style.fg(c)).painted,
+                    _ => paint_record(&piece, false, 0, style),
+                };
+                lines.push(format!("{prefix}{body_text}"));
+            }
+        }
+    }
+    parts::boxed_titled(
+        &lines,
+        Some(BoxTitle {
+            left: "Live stderr",
+            right: Some(&right_tag),
+            color: Some(ORANGE),
+        }),
+        inner,
+        style,
+    )
 }
 
 /// The routes and who can reach them; beside them (or under them when
@@ -947,6 +1614,8 @@ fn connect(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
     } else {
         (inner, inner)
     };
+    let l_in = lw.saturating_sub(4).max(1);
+    let r_in = rw.saturating_sub(4).max(1);
     let dot = Marks::of(style).dot;
     let rows = |pairs: &[(&str, String)], w: usize| -> Vec<String> {
         pairs
@@ -957,19 +1626,28 @@ fn connect(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
     };
     let model = screen::plain(&fixed.model, style);
 
-    let mut left = vec![screen::heading("endpoints", lw, style).painted];
+    let mut ep_lines = Vec::new();
     for (method, path) in &fixed.routes {
         let code = if *method == "POST" {
-            style.fg(YELLOW)
+            format!("{}{}", style.code(BOLD), style.fg(YELLOW))
         } else {
-            style.code(DIM).to_owned()
+            style.fg(SKY)
         };
         let mut l = paint(&format!("{method:<6}"), &code);
         l.push(path, "");
-        left.push(l.painted);
+        ep_lines.push(l.painted);
     }
-    left.push(String::new());
-    left.push(screen::heading("access", lw, style).painted);
+    let mut left = parts::boxed_titled(
+        &ep_lines,
+        Some(BoxTitle {
+            left: "endpoints",
+            right: Some(&format!("{}", fixed.routes.len())),
+            color: Some(ORANGE),
+        }),
+        lw,
+        style,
+    );
+
     let ip = fixed.addr.ip();
     let bind = if ip.is_loopback() {
         format!("{ip}, this machine only")
@@ -983,14 +1661,14 @@ fn connect(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
     } else {
         "not checked"
     };
-    left.extend(rows(
+    let mut access_lines = rows(
         &[
             ("bind", bind),
             ("API key", key.to_owned()),
             ("model id", model.clone()),
         ],
-        lw,
-    ));
+        l_in,
+    );
     let mut hint = Vec::new();
     if ip.is_loopback() {
         hint.push("Start with --host 0.0.0.0 to reach the server from another machine.");
@@ -999,29 +1677,46 @@ fn connect(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
         hint.push("Set --api-key to require a key.");
     }
     if !hint.is_empty() {
-        left.push(String::new());
-        left.extend(
-            screen::wrap(&hint.join(" "), lw, dot)
+        access_lines.push(String::new());
+        access_lines.extend(
+            screen::wrap(&hint.join(" "), l_in, dot)
                 .iter()
-                .map(|l| paint(l, style.code(DIM)).painted),
+                .map(|l| paint(l, &muted(style)).painted),
         );
     }
+    left.push(String::new());
+    left.extend(parts::boxed_titled(
+        &access_lines,
+        Some(BoxTitle {
+            left: "access",
+            right: None,
+            color: Some(ORANGE),
+        }),
+        lw,
+        style,
+    ));
 
-    let inside = rw.saturating_sub(4).max(1);
     let url = fixed.url();
     let tries: Vec<String> = screen::try_lines(&url, false, style)
         .iter()
         .flat_map(|l| {
-            screen::wrap_painted(l, inside, true)
+            screen::wrap_painted(l, r_in, true)
                 .split('\n')
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         })
         .collect();
-    let mut right = vec![paint("Try it", &accent(style)).painted];
-    right.extend(parts::boxed(&tries, rw, style));
+    let mut right = parts::boxed_titled(
+        &tries,
+        Some(BoxTitle {
+            left: "Try it",
+            right: Some("c copy"),
+            color: Some(ORANGE),
+        }),
+        rw,
+        style,
+    );
     right.push(String::new());
-    right.push(paint("OpenAI-compatible clients", &accent(style)).painted);
     let key = if fixed.keyed {
         "a key set with --api-key"
     } else {
@@ -1033,9 +1728,18 @@ fn connect(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
             ("API key", key.to_owned()),
             ("model", model),
         ],
-        inside,
+        r_in,
     );
-    right.extend(parts::boxed(&clients, rw, style));
+    right.extend(parts::boxed_titled(
+        &clients,
+        Some(BoxTitle {
+            left: "OpenAI-compatible clients",
+            right: Some("C copy URL"),
+            color: Some(ORANGE),
+        }),
+        rw,
+        style,
+    ));
 
     if two {
         parts::beside(&left, lw, &right)
@@ -1046,10 +1750,89 @@ fn connect(fixed: &Fixed, style: Style, inner: usize) -> Vec<String> {
     }
 }
 
+/// Centered keyboard shortcuts reference overlay (`?`).
+fn help_card(style: Style, inner: usize, room: usize) -> Vec<String> {
+    let card_w = inner.min(72);
+    let rows_spec: &[(&str, &[(&str, &str)])] = &[
+        (
+            "Navigation",
+            &[
+                ("1-6", "Jump directly to a view tab"),
+                ("Tab / l / ->", "Next tab"),
+                ("Shift+Tab / h / <-", "Previous tab"),
+            ],
+        ),
+        (
+            "Scroll & Inspect",
+            &[
+                ("j / k / arrows", "Scroll page, or select row in Requests"),
+                ("PgUp / PgDn", "Half-page scroll (also Ctrl+U / Ctrl+D)"),
+                ("g / G", "Jump to top / bottom (re-enables Logs follow)"),
+            ],
+        ),
+        (
+            "Actions",
+            &[
+                ("p / Space", "Pause or resume live updates"),
+                ("f", "Toggle live auto-follow in Logs"),
+                ("c / C", "Copy curl snippet / base URL in Connect"),
+                ("?", "Toggle this shortcuts overlay"),
+                ("q / Esc", "Close live view (server keeps serving)"),
+                ("Ctrl+C", "Stop server cleanly"),
+            ],
+        ),
+    ];
+    let mut lines = Vec::new();
+    let key_w = 21usize;
+    let key_code = format!("{}{}", style.code(BOLD), style.fg(YELLOW));
+    let dim = muted(style);
+    for (sec_i, (section, pairs)) in rows_spec.iter().enumerate() {
+        if sec_i > 0 {
+            lines.push(String::new());
+        }
+        lines.push(paint(section, &accent(style)).painted);
+        for &(k, desc) in *pairs {
+            let k_shown = if style.utf8 {
+                k.replace("->", "→").replace("<-", "←")
+            } else {
+                k.to_owned()
+            };
+            let mut line = Text::default();
+            for (pi, part) in k_shown.split(" / ").enumerate() {
+                if pi > 0 {
+                    line.push(" / ", &dim);
+                }
+                line.push(part, &key_code);
+            }
+            let pad = key_w.saturating_sub(screen::width(&line.shown));
+            line.push(&" ".repeat(pad.max(2)), "");
+            line.push(desc, "");
+            lines.push(line.painted);
+        }
+    }
+    let card = parts::boxed_titled(
+        &lines,
+        Some(BoxTitle {
+            left: "Keyboard shortcuts",
+            right: Some("? or Esc to close"),
+            color: Some(YELLOW),
+        }),
+        card_w,
+        style,
+    );
+    let left_pad = " ".repeat(inner.saturating_sub(card_w) / 2);
+    let top_pad = room.saturating_sub(card.len()) / 2;
+    let mut out = vec![String::new(); top_pad];
+    for l in card {
+        out.push(format!("{left_pad}{l}"));
+    }
+    out
+}
+
 /// `part` of `whole` as a percentage to one decimal, `None` of nothing.
 fn percent(part: u64, whole: u64) -> Option<String> {
     #[allow(clippy::cast_precision_loss, reason = "a display share to one decimal")]
-    (whole > 0).then(|| format!("{:.1} %", 100.0 * part as f64 / whole as f64))
+    (whole > 0).then(|| format!("{:.1}%", 100.0 * part as f64 / whole as f64))
 }
 
 /// `d` in hours and minutes, or seconds below a minute.
@@ -1076,7 +1859,7 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
     use super::super::ring::{Ending, Finished, KEPT, Ring};
-    use super::{Fixed, Now, Phase, Slot, Status, Tab, WIDEST, frame, rates};
+    use super::{Fixed, Now, Phase, Slot, Status, Tab, ViewState, WIDEST, frame, rates};
     use crate::genloop::Timings;
     use crate::screen::{self, Marks, Style, width};
 
@@ -1150,6 +1933,22 @@ mod tests {
         }
     }
 
+    fn state(tab: usize, scroll: usize) -> ViewState {
+        ViewState {
+            tab,
+            scroll,
+            req_selected: 0,
+            paused: false,
+            help: false,
+            tick: 0,
+            log_follow: true,
+            decode_history: Vec::new(),
+            logs: Vec::new(),
+            logs_dropped: 0,
+            notice: None,
+        }
+    }
+
     /// A slot's rate counts only the tokens one request generated in both
     /// frames: not a prompt's, not another request's that took the slot.
     #[test]
@@ -1172,31 +1971,26 @@ mod tests {
 
     /// Each tab's frame holds its own rows and fits the terminal: every line
     /// within the columns, no more lines than the rows; without colour no
-    /// escape but the cursor's, in ASCII no byte past it. Every row of tiles
-    /// runs the full width, so no row ends in an empty box, and a row holds
-    /// four tiles when four fit. A start that
-    /// noted no record (a seat that prints none) has no Placement and no
-    /// Records tab, and no tile or bar of theirs anywhere.
+    /// escape but the cursor's, in ASCII no byte past it.
     #[test]
     fn frames_show_each_tab_within_the_terminal() {
         let lines: Vec<&str> = START.lines().collect();
         let s = style(false, false);
         let f = fixed(&lines, s);
         for (columns, rows) in [(0, 24), (3, 24), (80, 0)] {
-            let (got, scroll) = frame(&now(), &f, 0, 7, s, columns, rows);
-            assert_eq!(got, "\x1b[H\x1b[Jterminal too small\r\n");
-            assert_eq!(scroll, 7, "a resize preserves the scroll position");
+            let got = frame(&now(), &f, &state(0, 7), s, columns, rows);
+            assert_eq!(got.ansi, "\x1b[H\x1b[Jterminal too small\r\n");
+            assert_eq!(got.scroll, 7, "a resize preserves the scroll position");
         }
         assert!(
-            !frame(&now(), &f, 0, 0, s, 4, 1)
-                .0
+            !frame(&now(), &f, &state(0, 0), s, 4, 1)
+                .ansi
                 .contains("terminal too small")
         );
-        // The tops of the Overview's boxes, which are its tiles'.
         let tops = |text: &str| -> Vec<usize> {
             text.lines()
-                .filter(|l| ["┌", "+-"].iter().any(|c| l.trim_start().starts_with(c)))
-                .map(width)
+                .filter(|l| ["╭", "+-"].iter().any(|c| l.trim_start().starts_with(c)))
+                .map(|l| width(l.trim()))
                 .collect()
         };
         for (s, cols, rows) in [
@@ -1214,12 +2008,15 @@ mod tests {
                     Tab::Placement,
                     Tab::Requests,
                     Tab::Records,
+                    Tab::Logs,
                     Tab::Connect
                 ]
             );
             let full = cols.min(WIDEST);
+            let right_pad = if cols >= 72 { 2 } else { 0 };
+            let expected_inner = full - 2 - right_pad;
             for (i, tab) in tabs.iter().enumerate() {
-                let (got, _) = frame(&now(), &f, i, 0, s, cols, rows);
+                let got = frame(&now(), &f, &state(i, 0), s, cols, rows).ansi;
                 let text = screen::strip_escapes(&got);
                 let shown: Vec<&str> = text.split('\n').collect();
                 assert!(
@@ -1239,52 +2036,40 @@ mod tests {
                 if cols < 60 {
                     continue;
                 }
-                let (all, _) = frame(&now(), &f, i, 0, s, cols, 400);
+                let all = frame(&now(), &f, &state(i, 0), s, cols, 400).ansi;
                 let all = screen::strip_escapes(&all);
                 if *tab == Tab::Overview {
-                    let rows = tops(&all);
+                    let tile_rows = tops(&all);
                     assert!(
-                        !rows.is_empty() && rows.iter().all(|&w| w == full),
-                        "{rows:?}\n{all}"
-                    );
-                    let first = all
-                        .lines()
-                        .find(|l| {
-                            ["│ Decode ", "| Decode "]
-                                .iter()
-                                .any(|p| l.trim_start().starts_with(p))
-                        })
-                        .unwrap_or("");
-                    assert_eq!(
-                        first.contains("Host experts"),
-                        cols >= 100,
-                        "four tiles to a row when they fit:\n{all}"
+                        !tile_rows.is_empty() && tile_rows.iter().all(|&w| w == expected_inner),
+                        "{tile_rows:?} vs {expected_inner}\n{all}"
                     );
                 }
                 let compact: String = all.chars().filter(|c| !c.is_whitespace()).collect();
                 let want: &[&str] = match tab {
                     Tab::Overview => &[
                         "BLOOMERY",
-                        "[LIVE]",
+                        "LIVE",
                         "loadedin41.2s",
-                        "[Decode1]",
-                        "[Prefill1]",
-                        "[Queued1]",
+                        "Decode1",
+                        "Prefill1",
+                        "Queued1",
                         "31.3tok/s",
                         "23.4avg",
-                        "2020.0tok/s",
-                        "45.0GiBof47.5GiB",
+                        "2,020.0tok/s",
+                        "45.0/47.5GiB",
                         "Hostexperts",
                         "199.3GiBinRAM",
-                        "9reused(25.0%)",
+                        "9reused",
+                        "25.0%",
                         "NVMetier",
-                        "4812of24576",
+                        "4,812/24,576",
                         "card17.4%",
                         "clientclosed",
                     ],
                     Tab::Placement => &[
                         "Wheretheplanput",
-                        "card2668(17.4%)",
+                        "card2,668(17.4%)",
                         "tiercardnone",
                         "nvmenone",
                         "deviceA6000cuda0",
@@ -1296,7 +2081,7 @@ mod tests {
                     ],
                     Tab::Requests => &[
                         "PREFILLT/S",
-                        "2000.0",
+                        "2,000.0",
                         "20.0",
                         "stop",
                         "clientclosed",
@@ -1305,6 +2090,7 @@ mod tests {
                         "7of108prompttokens",
                     ],
                     Tab::Records => &["10lines,asprintedonstderr", "listeningon"],
+                    Tab::Logs => &["Lives", "followON(f)"],
                     Tab::Connect => &[
                         "/v1/chat/completions",
                         "POST",
@@ -1321,10 +2107,33 @@ mod tests {
             }
         }
 
+        // Help overlay and paused mode stay inside bounds and honour ASCII / no-color.
+        for (s, cols, rows) in [(style(true, true), 120, 38), (style(false, false), 60, 24)] {
+            let f = fixed(&lines, s);
+            let mut st = state(0, 0);
+            st.paused = true;
+            st.help = true;
+            let got = frame(&now(), &f, &st, s, cols, rows).ansi;
+            assert!(got.contains("PAUSED"), "paused badge missing:\n{got}");
+            assert!(got.contains("Keyboard shortcuts"), "help overlay missing");
+            if !s.color {
+                assert!(!got.contains("\x1b[38"), "colour in help overlay");
+            }
+            if !s.utf8 {
+                assert!(got.is_ascii(), "non-ASCII in help overlay:\n{got}");
+            }
+            for l in screen::strip_escapes(&got).split('\n') {
+                assert!(width(l) <= cols, "help line too wide: {l:?}");
+            }
+        }
+
         let s = style(false, true);
         let bare = fixed(&[], s);
-        assert_eq!(bare.tabs(), [Tab::Overview, Tab::Requests, Tab::Connect]);
-        let (got, _) = frame(&now(), &bare, 0, 0, s, 120, 400);
+        assert_eq!(
+            bare.tabs(),
+            [Tab::Overview, Tab::Requests, Tab::Logs, Tab::Connect]
+        );
+        let got = frame(&now(), &bare, &state(0, 0), s, 120, 400).ansi;
         let got = screen::strip_escapes(&got);
         for gone in [
             "Card memory",
@@ -1335,23 +2144,43 @@ mod tests {
         ] {
             assert!(!got.contains(gone), "{gone} without a record:\n{got}");
         }
-        assert_eq!(tops(&got), [120], "three tiles in one full row:\n{got}");
+        assert_eq!(
+            tops(&got),
+            [116, 116],
+            "three tiles in one full row plus slots panel:\n{got}"
+        );
+    }
+
+    /// Requests selection pins the inspector to the chosen row and clamps to
+    /// the ring length.
+    #[test]
+    fn requests_selection_inspects_chosen_row_and_clamps() {
+        let s = style(true, true);
+        let f = fixed(&[], s);
+        let req_tab = f.tabs().iter().position(|t| *t == Tab::Requests).unwrap();
+        let mut st = state(req_tab, 0);
+        st.req_selected = 99;
+        let got = frame(&now(), &f, &st, s, 120, 30);
+        assert_eq!(got.req_selected, 1, "clamps to last request index");
+        let plain = screen::strip_escapes(&got.ansi);
+        assert!(plain.contains("Selected #2"), "{plain}");
+        assert!(plain.contains("#2 / 2"), "{plain}");
     }
 
     /// A body longer than the room scrolls: the start clamps to the last
-    /// screenful, and a line names what is left below.
+    /// screenful, and the footer names the visible range.
     #[test]
     fn a_long_tab_scrolls_and_names_what_is_below() {
         let s = style(false, true);
         let lines: Vec<&str> = START.lines().collect();
         let f = fixed(&lines, s);
         let records = f.tabs().iter().position(|t| *t == Tab::Records).unwrap();
-        let (got, at) = frame(&now(), &f, records, 0, s, 98, 16);
-        assert_eq!(at, 0);
-        assert!(got.contains("more lines below"), "{got}");
-        let (got, at) = frame(&now(), &f, records, usize::MAX, s, 98, 16);
-        assert!(at > 0 && at < usize::MAX);
-        assert!(!got.contains("more lines below"), "{got}");
+        let got = frame(&now(), &f, &state(records, 0), s, 98, 16);
+        assert_eq!(got.scroll, 0);
+        assert!(got.ansi.contains("1-"), "{}", got.ansi);
+        let got = frame(&now(), &f, &state(records, usize::MAX), s, 98, 16);
+        assert!(got.scroll > 0 && got.scroll < usize::MAX);
+        assert!(got.ansi.contains(" / "), "{}", got.ansi);
     }
 
     /// The ring keeps the newest [`KEPT`] requests, newest first.

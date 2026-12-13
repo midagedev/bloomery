@@ -23,6 +23,8 @@ pub(super) static SETTINGS: OnceLock<Settings> = OnceLock::new();
 
 /// Whether the cbreak settings are in force.
 static APPLIED: AtomicBool = AtomicBool::new(false);
+/// Self-pipe awakened by `SIGWINCH` so `poll` returns immediately on resize.
+static WINCH_PIPE: OnceLock<[libc::c_int; 2]> = OnceLock::new();
 
 impl Settings {
     /// The settings stdin has now, and those with canonical input and echo off.
@@ -69,11 +71,68 @@ pub(super) fn foreground() -> bool {
 }
 
 /// Ignores `SIGTTIN` (a read from the background then fails instead of
-/// stopping the server) and takes the stop and continue signals.
-pub(super) fn take_signals() {
+/// stopping the server) and takes the stop, continue and window-size signals.
+pub(super) fn take_signals() -> io::Result<()> {
+    init_winch_pipe()?;
     os::handle_signal(libc::SIGTTIN, libc::SIG_IGN);
     os::handle_signal(libc::SIGTSTP, on_tstp as *const () as usize);
     os::handle_signal(libc::SIGCONT, on_cont as *const () as usize);
+    os::handle_signal(libc::SIGWINCH, on_winch as *const () as usize);
+    Ok(())
+}
+
+/// Creates the non-blocking, close-on-exec self-pipe used by `on_winch`.
+fn init_winch_pipe() -> io::Result<()> {
+    if WINCH_PIPE.get().is_some() {
+        return Ok(());
+    }
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` is a writable two-element `c_int` array for `pipe`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let configure = |fd: libc::c_int| -> io::Result<()> {
+        // SAFETY: `fd` is an open pipe descriptor owned by this process.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is an open pipe descriptor; `F_GETFL` takes no pointer.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is an open pipe descriptor and `flags | O_NONBLOCK` is valid.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    for fd in fds {
+        if let Err(e) = configure(fd) {
+            for close_fd in fds {
+                // SAFETY: this call owns both pipe fds because `WINCH_PIPE` has not taken them.
+                let _ = unsafe { libc::close(close_fd) };
+            }
+            return Err(e);
+        }
+    }
+    if WINCH_PIPE.set(fds).is_err() {
+        for fd in fds {
+            // SAFETY: this call owns `fds` because `OnceLock::set` did not take them.
+            let _ = unsafe { libc::close(fd) };
+        }
+    }
+    Ok(())
+}
+
+/// `SIGWINCH`: writes one byte to the non-blocking self-pipe to wake `poll`.
+/// An `EAGAIN` return means a wakeup byte is already queued in the pipe.
+extern "C" fn on_winch(_: libc::c_int) {
+    if let Some(&[_, w]) = WINCH_PIPE.get() {
+        let byte = 1u8;
+        // SAFETY: `byte` is a one-byte buffer and `w` is a live non-blocking pipe fd.
+        unsafe { libc::write(w, (&raw const byte).cast(), 1) };
+    }
 }
 
 /// Applies cbreak when the process is in the foreground and the terminal
@@ -92,15 +151,24 @@ pub(super) fn apply() {
 }
 
 /// Waits up to `ms` (forever when negative) for a byte on stdin; `Ok(None)`
-/// when none came. A read that fails (`EIO` in the background) is an error.
+/// when none came or the terminal was resized. A read that fails (`EIO` in
+/// the background) is an error.
 pub(super) fn key(ms: i32) -> io::Result<Option<u8>> {
-    let mut fds = libc::pollfd {
-        fd: libc::STDIN_FILENO,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: fds is one valid pollfd for the call.
-    let n = unsafe { libc::poll(&mut fds, 1, ms) };
+    let mut fds = [
+        libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: WINCH_PIPE.get().map_or(-1, |&[r, _]| r),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds: libc::nfds_t = if fds[1].fd >= 0 { 2 } else { 1 };
+    // SAFETY: `fds` holds `nfds` valid `pollfd` entries for the call.
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), nfds, ms) };
     if n < 0 {
         let e = io::Error::last_os_error();
         return if e.kind() == io::ErrorKind::Interrupted {
@@ -109,7 +177,12 @@ pub(super) fn key(ms: i32) -> io::Result<Option<u8>> {
             Err(e)
         };
     }
-    if n == 0 || !foreground() {
+    if nfds == 2 && (fds[1].revents & libc::POLLIN) != 0 {
+        let mut drain = [0u8; 64];
+        // SAFETY: `drain` is a writable buffer and `fds[1].fd` is the non-blocking winch read end.
+        while unsafe { libc::read(fds[1].fd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+    }
+    if n == 0 || (fds[0].revents & libc::POLLIN) == 0 || !foreground() {
         return Ok(None);
     }
     let mut byte = [0u8; 1];

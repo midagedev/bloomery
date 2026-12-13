@@ -8,8 +8,8 @@
 //! and a terminal that is not `dumb`. Elsewhere it changes nothing and no
 //! screen names its key. While it is closed its thread waits on stdin and
 //! does nothing else; while it is open it draws a frame every
-//! [`REDRAW_MS`] from a copy of the server's state, every lock held only to
-//! copy ([`view::Now`]).
+//! [`ACTIVE_REDRAW_MS`] while active ([`IDLE_REDRAW_MS`] while idle) from a
+//! copy of the server's state, every lock held only to copy ([`view::Now`]).
 //!
 //! The terminal is the view's to put back on every way out ([`term`]):
 //! `q`, the orderly stop ([`restore`], first thing in its exit), an error that
@@ -38,13 +38,37 @@ pub(crate) use view::{Now, Phase, Slot, Status};
 
 use crate::screen::{self, Marks, Style};
 use term::Capture;
-use view::Fixed;
+use view::{Fixed, ViewState};
 
-/// How often the open view draws a frame, in milliseconds.
-const REDRAW_MS: i32 = 500;
+/// How often the open view draws a frame when active or idle, in milliseconds.
+const ACTIVE_REDRAW_MS: i32 = 200;
+const IDLE_REDRAW_MS: i32 = 500;
 /// How far back a decoding slot's rate looks: long enough to span several
 /// steps of a draft that adds a few tokens at a time.
 const RATE_WINDOW: Duration = Duration::from_secs(2);
+/// How many live decode throughput samples to keep for the sparkline.
+const SPARK_SAMPLES: usize = 48;
+/// How long a transient confirmation toast stays visible in the header.
+const NOTICE_TTL: Duration = Duration::from_secs(3);
+/// Lines scrolled by Page Up / Page Down (or Ctrl+U / Ctrl+D).
+const PAGE_STEP: usize = 10;
+/// Requests jumped by Page Up / Page Down on the Requests tab.
+const REQ_PAGE_STEP: usize = 5;
+
+/// Parsed escape sequence after an initial `Esc` (`0x1b`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seq {
+    Up,
+    Down,
+    Right,
+    Left,
+    ShiftTab,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Other,
+}
 /// How long an `Esc` waits for the rest of an arrow key's sequence.
 const ESC_MS: i32 = 30;
 /// How long the view's thread waits before it looks again while the process
@@ -117,10 +141,16 @@ pub(crate) fn start(
         fixed,
         now,
         style,
-        tab: 0,
-        scroll: 0,
+        state: ViewState {
+            log_follow: true,
+            ..ViewState::default()
+        },
         stops: 0,
+        active: false,
         seen: VecDeque::new(),
+        decode_ring: VecDeque::with_capacity(SPARK_SAMPLES),
+        frozen: None,
+        notice_until: None,
     };
     threads::helper::spawn_helper("serve-live", threads::helper::Placement::Float, move || {
         v.run();
@@ -152,18 +182,35 @@ pub(crate) fn restore_from_signal() {
     term::restore_raw();
 }
 
+/// Page scroll step for `tab`: requests move by [`REQ_PAGE_STEP`], other
+/// tabs by [`PAGE_STEP`].
+fn page_step(tab: view::Tab) -> usize {
+    if tab == view::Tab::Requests {
+        REQ_PAGE_STEP
+    } else {
+        PAGE_STEP
+    }
+}
+
 /// The view's thread: the keys, and the frames while the view is open.
 struct Live {
     fixed: Fixed,
     now: Box<dyn Fn() -> Now + Send>,
     style: Style,
-    tab: usize,
-    scroll: usize,
+    state: ViewState,
     /// The stops ([`term::STOPS`]) the view entered again after.
     stops: u64,
+    /// Whether any slot was actively running on the last drawn frame.
+    active: bool,
     /// The slots at the frames of the last [`RATE_WINDOW`] and when they
     /// were copied, oldest first: what a decoding slot's rate is measured from.
     seen: VecDeque<(Instant, Vec<Slot>)>,
+    /// Recent aggregate decode throughput samples (tok/s) for the sparkline.
+    decode_ring: VecDeque<f64>,
+    /// Frozen state snapshot held while the user paused the live view.
+    frozen: Option<Now>,
+    /// When the transient status notice should clear.
+    notice_until: Option<Instant>,
 }
 
 impl Live {
@@ -178,7 +225,14 @@ impl Live {
             }
             term::apply();
             let open = capture().is_some();
-            match term::key(if open { REDRAW_MS } else { -1 }) {
+            let timeout = if !open {
+                -1
+            } else if self.active && !self.state.paused {
+                ACTIVE_REDRAW_MS
+            } else {
+                IDLE_REDRAW_MS
+            };
+            match term::key(timeout) {
                 Ok(Some(b)) => self.press(b),
                 Ok(None) => {}
                 Err(_) if !term::foreground() => continue,
@@ -192,9 +246,9 @@ impl Live {
         }
     }
 
-    /// Acts on the key `b`: `d` opens the view; while it is open, `q` and a
-    /// lone `Esc` close it, a digit or `Tab` (and the left and right arrows)
-    /// picks a tab, and the up and down arrows (or `k` and `j`) scroll.
+    /// Acts on the key `b`: `d` opens the view; while open, supports tab
+    /// switching, scrolling, Requests cursor selection, Logs auto-follow,
+    /// pause/resume, OSC 52 copy on Connect, and `?` shortcut help.
     fn press(&mut self, b: u8) {
         let open = capture().is_some();
         if !open {
@@ -203,41 +257,184 @@ impl Live {
             }
             return;
         }
-        let tabs = self.fixed.tabs().len();
+        if self.state.help {
+            match b {
+                b'?' | b'q' => self.state.help = false,
+                0x1b => {
+                    let _ = self.sequence();
+                    self.state.help = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+        let tabs = self.fixed.tabs();
+        let n_tabs = tabs.len();
+        let current_tab = tabs[self.state.tab.min(n_tabs - 1)];
         match b {
             b'q' => self.close(),
+            b'?' => self.state.help = true,
+            b'p' | b' ' => {
+                self.state.paused = !self.state.paused;
+                if !self.state.paused {
+                    self.frozen = None;
+                }
+            }
             0x1b => match self.sequence() {
                 None => self.close(),
-                Some(b'A') => self.scroll = self.scroll.saturating_sub(1),
-                Some(b'B') => self.scroll = self.scroll.saturating_add(1),
-                Some(b'C') => self.pick((self.tab + 1) % tabs),
-                Some(b'D') => self.pick((self.tab + tabs - 1) % tabs),
-                Some(_) => {}
+                Some(Seq::Up) => self.move_up(current_tab, 1),
+                Some(Seq::Down) => self.move_down(current_tab, 1),
+                Some(Seq::PageUp) => self.move_up(current_tab, page_step(current_tab)),
+                Some(Seq::PageDown) => self.move_down(current_tab, page_step(current_tab)),
+                Some(Seq::Home) => self.jump_top(current_tab),
+                Some(Seq::End) => self.jump_bottom(current_tab),
+                Some(Seq::Right) => self.pick((self.state.tab + 1) % n_tabs),
+                Some(Seq::Left) | Some(Seq::ShiftTab) => {
+                    self.pick((self.state.tab + n_tabs - 1) % n_tabs);
+                }
+                Some(Seq::Other) => {}
             },
-            b'k' => self.scroll = self.scroll.saturating_sub(1),
-            b'j' => self.scroll = self.scroll.saturating_add(1),
-            b'\t' => self.pick((self.tab + 1) % tabs),
-            b'1'..=b'9' if usize::from(b - b'1') < tabs => self.pick(usize::from(b - b'1')),
+            b'k' => self.move_up(current_tab, 1),
+            b'j' => self.move_down(current_tab, 1),
+            0x15 => self.move_up(current_tab, page_step(current_tab)),
+            0x04 => self.move_down(current_tab, page_step(current_tab)),
+            b'g' => self.jump_top(current_tab),
+            b'G' => self.jump_bottom(current_tab),
+            b'f' if current_tab == view::Tab::Logs => {
+                self.state.log_follow = !self.state.log_follow;
+            }
+            b'c' if current_tab == view::Tab::Connect => {
+                self.copy_text(&self.fixed.curl_command(), "copied curl command");
+            }
+            b'C' if current_tab == view::Tab::Connect => {
+                let url = format!("{}/v1", self.fixed.url());
+                self.copy_text(&url, "copied base URL");
+            }
+            b'l' | b'\t' => self.pick((self.state.tab + 1) % n_tabs),
+            b'h' => self.pick((self.state.tab + n_tabs - 1) % n_tabs),
+            b'1'..=b'9' if usize::from(b - b'1') < n_tabs => self.pick(usize::from(b - b'1')),
             _ => {}
         }
     }
 
-    /// After an `Esc`: the final byte of an arrow key's sequence, `Some(0)`
-    /// for another sequence, `None` for a lone `Esc`.
-    fn sequence(&self) -> Option<u8> {
-        match term::key(ESC_MS) {
-            Ok(Some(b'[' | b'O')) => match term::key(ESC_MS) {
-                Ok(Some(b)) => Some(b),
-                _ => Some(0),
-            },
-            Ok(Some(_)) => Some(0),
-            _ => None,
+    fn move_up(&mut self, tab: view::Tab, step: usize) {
+        if tab == view::Tab::Requests {
+            self.state.req_selected = self.state.req_selected.saturating_sub(step);
+        } else {
+            self.state.scroll = self.state.scroll.saturating_sub(step);
+            if tab == view::Tab::Logs {
+                self.state.log_follow = false;
+            }
         }
     }
 
+    fn move_down(&mut self, tab: view::Tab, step: usize) {
+        if tab == view::Tab::Requests {
+            self.state.req_selected = self.state.req_selected.saturating_add(step);
+        } else {
+            self.state.scroll = self.state.scroll.saturating_add(step);
+        }
+    }
+
+    fn jump_top(&mut self, tab: view::Tab) {
+        if tab == view::Tab::Requests {
+            self.state.req_selected = 0;
+        } else {
+            self.state.scroll = 0;
+            if tab == view::Tab::Logs {
+                self.state.log_follow = false;
+            }
+        }
+    }
+
+    fn jump_bottom(&mut self, tab: view::Tab) {
+        if tab == view::Tab::Requests {
+            self.state.req_selected = usize::MAX;
+        } else {
+            self.state.scroll = usize::MAX;
+            if tab == view::Tab::Logs {
+                self.state.log_follow = true;
+            }
+        }
+    }
+
+    fn copy_text(&mut self, text: &str, label: &str) {
+        match term::copy_osc52(text) {
+            Ok(()) => {
+                self.state.notice = Some(label.to_owned());
+                self.notice_until = Some(Instant::now() + NOTICE_TTL);
+            }
+            Err(e) => {
+                eprintln!("bloomery-serve: live view: clipboard copy: {e}");
+                self.state.notice = Some(format!("copy failed: {e}"));
+                self.notice_until = Some(Instant::now() + NOTICE_TTL);
+            }
+        }
+    }
+
+    /// Parses the CSI or SS3 sequence following an initial `Esc` byte,
+    /// returning `None` for a lone `Esc`.
+    fn sequence(&self) -> Option<Seq> {
+        let Ok(Some(lead)) = term::key(ESC_MS) else {
+            return None;
+        };
+        if lead == b'O' {
+            return Some(match term::key(ESC_MS) {
+                Ok(Some(b'A')) => Seq::Up,
+                Ok(Some(b'B')) => Seq::Down,
+                Ok(Some(b'C')) => Seq::Right,
+                Ok(Some(b'D')) => Seq::Left,
+                Ok(Some(b'H')) => Seq::Home,
+                Ok(Some(b'F')) => Seq::End,
+                _ => Seq::Other,
+            });
+        }
+        if lead != b'[' {
+            return Some(Seq::Other);
+        }
+        let Ok(Some(first)) = term::key(ESC_MS) else {
+            return Some(Seq::Other);
+        };
+        Some(match first {
+            b'A' => Seq::Up,
+            b'B' => Seq::Down,
+            b'C' => Seq::Right,
+            b'D' => Seq::Left,
+            b'Z' => Seq::ShiftTab,
+            b'H' => Seq::Home,
+            b'F' => Seq::End,
+            b'1' | b'4' | b'5' | b'6' => {
+                // Consume trailing `~` (or modifier params) if present.
+                let mut tilde = false;
+                for _ in 0..4 {
+                    match term::key(ESC_MS) {
+                        Ok(Some(b'~')) => {
+                            tilde = true;
+                            break;
+                        }
+                        Ok(Some(b'0'..=b'9' | b';')) => continue,
+                        _ => break,
+                    }
+                }
+                if !tilde {
+                    Seq::Other
+                } else {
+                    match first {
+                        b'1' => Seq::Home,
+                        b'4' => Seq::End,
+                        b'5' => Seq::PageUp,
+                        b'6' => Seq::PageDown,
+                        _ => Seq::Other,
+                    }
+                }
+            }
+            _ => Seq::Other,
+        })
+    }
+
     fn pick(&mut self, tab: usize) {
-        self.tab = tab;
-        self.scroll = 0;
+        self.state.tab = tab;
+        self.state.scroll = 0;
     }
 
     fn open(&mut self) {
@@ -254,6 +451,15 @@ impl Live {
         };
         self.stops = term::STOPS.load(Ordering::SeqCst);
         self.seen.clear();
+        self.decode_ring.clear();
+        self.frozen = None;
+        self.notice_until = None;
+        self.state.decode_history.clear();
+        self.state.paused = false;
+        self.state.help = false;
+        self.state.notice = None;
+        self.state.req_selected = 0;
+        self.state.log_follow = true;
         match term::enter(&cap) {
             Ok(()) => *slot = Some(cap),
             Err(e) => {
@@ -280,19 +486,46 @@ impl Live {
         if !term::foreground() || capture().is_none() {
             return;
         }
-        let mut now = (self.now)();
         let at = Instant::now();
-        while self
-            .seen
-            .front()
-            .is_some_and(|(then, _)| at.duration_since(*then) > RATE_WINDOW)
-        {
-            self.seen.pop_front();
+        if self.notice_until.is_some_and(|until| at >= until) {
+            self.notice_until = None;
+            self.state.notice = None;
         }
-        if let Some((then, before)) = self.seen.front() {
-            now.rates = view::rates(before, &now.slots, at.duration_since(*then));
-        }
-        self.seen.push_back((at, now.slots.clone()));
+        let now = if self.state.paused {
+            if let Some(snap) = &self.frozen {
+                snap.clone()
+            } else {
+                let fresh = (self.now)();
+                self.frozen = Some(fresh.clone());
+                fresh
+            }
+        } else {
+            let mut now = (self.now)();
+            while self
+                .seen
+                .front()
+                .is_some_and(|(then, _)| at.duration_since(*then) > RATE_WINDOW)
+            {
+                self.seen.pop_front();
+            }
+            if let Some((then, before)) = self.seen.front() {
+                now.rates = view::rates(before, &now.slots, at.duration_since(*then));
+                let total: f64 = now.rates.iter().flatten().sum();
+                if total > 0.0 || !self.decode_ring.is_empty() {
+                    if self.decode_ring.len() == SPARK_SAMPLES {
+                        self.decode_ring.pop_front();
+                    }
+                    self.decode_ring.push_back(total);
+                    self.state.decode_history = self.decode_ring.iter().copied().collect();
+                }
+            }
+            self.seen.push_back((at, now.slots.clone()));
+            let (logs, logs_dropped) = term::spill_snapshot();
+            self.state.logs = logs;
+            self.state.logs_dropped = logs_dropped;
+            self.state.tick = self.state.tick.wrapping_add(1);
+            now
+        };
         let slot = capture();
         let Some(cap) = slot.as_ref() else {
             return;
@@ -310,17 +543,14 @@ impl Live {
             }
             return;
         };
-        let (frame, scroll) = view::frame(
-            &now,
-            &self.fixed,
-            self.tab,
-            self.scroll,
-            self.style,
-            columns,
-            rows,
-        );
-        self.scroll = scroll;
-        if let Err(e) = term::draw(frame.as_bytes()) {
+        self.active = now
+            .slots
+            .iter()
+            .any(|s| matches!(s.phase, Phase::Prefill | Phase::Decode));
+        let rendered = view::frame(&now, &self.fixed, &self.state, self.style, columns, rows);
+        self.state.scroll = rendered.scroll;
+        self.state.req_selected = rendered.req_selected;
+        if let Err(e) = term::draw_frame(rendered.ansi.as_bytes()) {
             eprintln!("bloomery-serve: live view: drawing: {e}");
         }
     }
@@ -495,7 +725,25 @@ mod tests {
         master.write_all(b"d").unwrap();
         let at = wait_for("\x1b[?1049h", at);
         let at = wait_for("Overview", at);
-        wait_for("Decode", at);
+        let at = wait_for("Decode", at);
+        // Exercise pause/resume, help overlay, Logs tab, and Connect OSC 52 copy live in the PTY.
+        master.write_all(b"p").unwrap();
+        let at = wait_for("PAUSED", at);
+        master.write_all(b"p").unwrap();
+        let at = wait_for("LIVE", at);
+        master.write_all(b"?").unwrap();
+        let at = wait_for("Keyboard shortcuts", at);
+        master.write_all(b"?").unwrap();
+        let at = wait_for("Slots", at);
+        master.write_all(b"3").unwrap();
+        let at = wait_for("Live stderr", at);
+        master.write_all(b"4").unwrap();
+        let at = wait_for("Try it", at);
+        master.write_all(b"c").unwrap();
+        let at = wait_for("\x1b]52;c;", at);
+        let at = wait_for("copied curl command", at);
+        master.write_all(b"1").unwrap();
+        let at = wait_for("Decode", at);
         size.ws_col = 3;
         // SAFETY: slave is an open PTY and size is a readable winsize.
         let rc = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &size) };
