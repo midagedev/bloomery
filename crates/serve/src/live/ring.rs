@@ -37,9 +37,11 @@ impl Ending {
     }
 }
 
-/// One request that ended: when, its timings, and how.
+/// One request that ended: its monotonic sequence id in the ring, when it
+/// ended, its timings, and how.
 #[derive(Clone, Debug)]
 pub(crate) struct Finished {
+    pub(crate) seq: u64,
     pub(crate) at: SystemTime,
     pub(crate) timings: Timings,
     pub(crate) ending: Ending,
@@ -47,19 +49,25 @@ pub(crate) struct Finished {
 
 /// The newest [`KEPT`] requests that ended, oldest first.
 #[derive(Default)]
-pub(crate) struct Ring(VecDeque<Finished>);
+pub(crate) struct Ring {
+    entries: VecDeque<Finished>,
+    next_seq: u64,
+}
 
 impl Ring {
-    /// Keeps `f`, dropping the oldest when the ring is full.
-    pub(crate) fn push(&mut self, f: Finished) {
-        if self.0.len() == KEPT {
-            self.0.pop_front();
+    /// Keeps `f` under the next monotonic sequence id, dropping the oldest
+    /// when the ring is full.
+    pub(crate) fn push(&mut self, mut f: Finished) {
+        self.next_seq += 1;
+        f.seq = self.next_seq;
+        if self.entries.len() == KEPT {
+            self.entries.pop_front();
         }
-        self.0.push_back(f);
+        self.entries.push_back(f);
     }
 
     /// A copy of the requests kept, newest first.
     pub(crate) fn newest_first(&self) -> Vec<Finished> {
-        self.0.iter().rev().cloned().collect()
+        self.entries.iter().rev().cloned().collect()
     }
 }

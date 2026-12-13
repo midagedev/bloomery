@@ -150,6 +150,13 @@ pub(super) fn apply() {
     }
 }
 
+/// Whether `stdin` should be read after `poll`: any non-zero `revents`
+/// (including `POLLHUP`/`POLLERR`/`POLLNVAL` without `POLLIN`) must reach
+/// `read` so a hung-up terminal turns the view off instead of spinning.
+fn stdin_ready(poll_n: libc::c_int, revents: libc::c_short, foreground: bool) -> bool {
+    poll_n > 0 && revents != 0 && foreground
+}
+
 /// Waits up to `ms` (forever when negative) for a byte on stdin; `Ok(None)`
 /// when none came or the terminal was resized. A read that fails (`EIO` in
 /// the background) is an error.
@@ -182,7 +189,7 @@ pub(super) fn key(ms: i32) -> io::Result<Option<u8>> {
         // SAFETY: `drain` is a writable buffer and `fds[1].fd` is the non-blocking winch read end.
         while unsafe { libc::read(fds[1].fd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
     }
-    if n == 0 || (fds[0].revents & libc::POLLIN) == 0 || !foreground() {
+    if !stdin_ready(n, fds[0].revents, foreground()) {
         return Ok(None);
     }
     let mut byte = [0u8; 1];
@@ -289,6 +296,22 @@ mod tests {
                 let present = unsafe { libc::sigismember(&set, member) };
                 assert_eq!(present, i32::from(member == sig));
             }
+        }
+    }
+
+    /// A hung-up or errored stdin (`POLLHUP`/`POLLERR`/`POLLNVAL` without
+    /// `POLLIN`) still triggers `read` so the view exits instead of spinning,
+    /// while a winch-only wakeup (`revents == 0`) returns `false`.
+    #[test]
+    fn hung_up_or_errored_stdin_stays_ready_for_read() {
+        assert!(!super::stdin_ready(0, libc::POLLIN, true));
+        assert!(!super::stdin_ready(1, 0, true), "winch-only wakeup");
+        assert!(!super::stdin_ready(1, libc::POLLIN, false), "background");
+        for ev in [libc::POLLIN, libc::POLLHUP, libc::POLLERR, libc::POLLNVAL] {
+            assert!(
+                super::stdin_ready(1, ev, true),
+                "revents {ev:#x} must reach read"
+            );
         }
     }
 }

@@ -260,10 +260,7 @@ impl Live {
         if self.state.help {
             match b {
                 b'?' | b'q' => self.state.help = false,
-                0x1b => {
-                    let _ = self.sequence();
-                    self.state.help = false;
-                }
+                0x1b if self.sequence().is_none() => self.state.help = false,
                 _ => {}
             }
             return;
@@ -320,6 +317,7 @@ impl Live {
     fn move_up(&mut self, tab: view::Tab, step: usize) {
         if tab == view::Tab::Requests {
             self.state.req_selected = self.state.req_selected.saturating_sub(step);
+            self.state.req_pinned = None;
         } else {
             self.state.scroll = self.state.scroll.saturating_sub(step);
             if tab == view::Tab::Logs {
@@ -331,6 +329,7 @@ impl Live {
     fn move_down(&mut self, tab: view::Tab, step: usize) {
         if tab == view::Tab::Requests {
             self.state.req_selected = self.state.req_selected.saturating_add(step);
+            self.state.req_pinned = None;
         } else {
             self.state.scroll = self.state.scroll.saturating_add(step);
         }
@@ -339,6 +338,7 @@ impl Live {
     fn jump_top(&mut self, tab: view::Tab) {
         if tab == view::Tab::Requests {
             self.state.req_selected = 0;
+            self.state.req_pinned = None;
         } else {
             self.state.scroll = 0;
             if tab == view::Tab::Logs {
@@ -350,6 +350,7 @@ impl Live {
     fn jump_bottom(&mut self, tab: view::Tab) {
         if tab == view::Tab::Requests {
             self.state.req_selected = usize::MAX;
+            self.state.req_pinned = None;
         } else {
             self.state.scroll = usize::MAX;
             if tab == view::Tab::Logs {
@@ -375,61 +376,7 @@ impl Live {
     /// Parses the CSI or SS3 sequence following an initial `Esc` byte,
     /// returning `None` for a lone `Esc`.
     fn sequence(&self) -> Option<Seq> {
-        let Ok(Some(lead)) = term::key(ESC_MS) else {
-            return None;
-        };
-        if lead == b'O' {
-            return Some(match term::key(ESC_MS) {
-                Ok(Some(b'A')) => Seq::Up,
-                Ok(Some(b'B')) => Seq::Down,
-                Ok(Some(b'C')) => Seq::Right,
-                Ok(Some(b'D')) => Seq::Left,
-                Ok(Some(b'H')) => Seq::Home,
-                Ok(Some(b'F')) => Seq::End,
-                _ => Seq::Other,
-            });
-        }
-        if lead != b'[' {
-            return Some(Seq::Other);
-        }
-        let Ok(Some(first)) = term::key(ESC_MS) else {
-            return Some(Seq::Other);
-        };
-        Some(match first {
-            b'A' => Seq::Up,
-            b'B' => Seq::Down,
-            b'C' => Seq::Right,
-            b'D' => Seq::Left,
-            b'Z' => Seq::ShiftTab,
-            b'H' => Seq::Home,
-            b'F' => Seq::End,
-            b'1' | b'4' | b'5' | b'6' => {
-                // Consume trailing `~` (or modifier params) if present.
-                let mut tilde = false;
-                for _ in 0..4 {
-                    match term::key(ESC_MS) {
-                        Ok(Some(b'~')) => {
-                            tilde = true;
-                            break;
-                        }
-                        Ok(Some(b'0'..=b'9' | b';')) => continue,
-                        _ => break,
-                    }
-                }
-                if !tilde {
-                    Seq::Other
-                } else {
-                    match first {
-                        b'1' => Seq::Home,
-                        b'4' => Seq::End,
-                        b'5' => Seq::PageUp,
-                        b'6' => Seq::PageDown,
-                        _ => Seq::Other,
-                    }
-                }
-            }
-            _ => Seq::Other,
-        })
+        parse_sequence(|| term::key(ESC_MS).ok().flatten())
     }
 
     fn pick(&mut self, tab: usize) {
@@ -459,6 +406,10 @@ impl Live {
         self.state.help = false;
         self.state.notice = None;
         self.state.req_selected = 0;
+        self.state.req_pinned = None;
+        self.state.logs_count = 0;
+        self.state.logs.clear();
+        self.state.logs_dropped = 0;
         self.state.log_follow = true;
         match term::enter(&cap) {
             Ok(()) => *slot = Some(cap),
@@ -480,6 +431,42 @@ impl Live {
         }
     }
 
+    /// Samples a frame's state (filling live decode rates and sparkline
+    /// history); when paused, freezes the first sampled frame with its rates
+    /// intact instead of dropping them.
+    fn sample_now(&mut self, at: Instant) -> Now {
+        if self.state.paused
+            && let Some(snap) = &self.frozen
+        {
+            return snap.clone();
+        }
+        let mut now = (self.now)();
+        while self
+            .seen
+            .front()
+            .is_some_and(|(then, _)| at.duration_since(*then) > RATE_WINDOW)
+        {
+            self.seen.pop_front();
+        }
+        if let Some((then, before)) = self.seen.front() {
+            now.rates = view::rates(before, &now.slots, at.duration_since(*then));
+            let total: f64 = now.rates.iter().flatten().sum();
+            if total > 0.0 || !self.decode_ring.is_empty() {
+                if self.decode_ring.len() == SPARK_SAMPLES {
+                    self.decode_ring.pop_front();
+                }
+                self.decode_ring.push_back(total);
+                self.state.decode_history = self.decode_ring.iter().copied().collect();
+            }
+        }
+        self.seen.push_back((at, now.slots.clone()));
+        self.state.tick = self.state.tick.wrapping_add(1);
+        if self.state.paused {
+            self.frozen = Some(now.clone());
+        }
+        now
+    }
+
     /// A frame of the open view, after entering again when a stop put the
     /// terminal back meanwhile.
     fn draw(&mut self) {
@@ -491,41 +478,24 @@ impl Live {
             self.notice_until = None;
             self.state.notice = None;
         }
-        let now = if self.state.paused {
-            if let Some(snap) = &self.frozen {
-                snap.clone()
+        let now = self.sample_now(at);
+        let tabs = self.fixed.tabs();
+        let current_tab = tabs[self.state.tab.min(tabs.len() - 1)];
+        if !self.state.paused {
+            if current_tab == view::Tab::Logs {
+                let (logs, logs_dropped) = term::spill_snapshot();
+                self.state.logs_count = logs.len();
+                self.state.logs = logs;
+                self.state.logs_dropped = logs_dropped;
             } else {
-                let fresh = (self.now)();
-                self.frozen = Some(fresh.clone());
-                fresh
+                self.state.logs_count = term::spill_len();
             }
-        } else {
-            let mut now = (self.now)();
-            while self
-                .seen
-                .front()
-                .is_some_and(|(then, _)| at.duration_since(*then) > RATE_WINDOW)
-            {
-                self.seen.pop_front();
-            }
-            if let Some((then, before)) = self.seen.front() {
-                now.rates = view::rates(before, &now.slots, at.duration_since(*then));
-                let total: f64 = now.rates.iter().flatten().sum();
-                if total > 0.0 || !self.decode_ring.is_empty() {
-                    if self.decode_ring.len() == SPARK_SAMPLES {
-                        self.decode_ring.pop_front();
-                    }
-                    self.decode_ring.push_back(total);
-                    self.state.decode_history = self.decode_ring.iter().copied().collect();
-                }
-            }
-            self.seen.push_back((at, now.slots.clone()));
+        } else if current_tab == view::Tab::Logs && self.state.logs.is_empty() {
             let (logs, logs_dropped) = term::spill_snapshot();
+            self.state.logs_count = logs.len();
             self.state.logs = logs;
             self.state.logs_dropped = logs_dropped;
-            self.state.tick = self.state.tick.wrapping_add(1);
-            now
-        };
+        }
         let slot = capture();
         let Some(cap) = slot.as_ref() else {
             return;
@@ -550,9 +520,183 @@ impl Live {
         let rendered = view::frame(&now, &self.fixed, &self.state, self.style, columns, rows);
         self.state.scroll = rendered.scroll;
         self.state.req_selected = rendered.req_selected;
+        self.state.req_pinned = rendered.req_pinned;
         if let Err(e) = term::draw_frame(rendered.ansi.as_bytes()) {
             eprintln!("bloomery-serve: live view: drawing: {e}");
         }
+    }
+}
+
+/// Parses a CSI (`ESC [ ...`) or SS3 (`ESC O ...`) sequence from `next`,
+/// returning `None` for a lone `Esc`. Only exact tilde key codes (`1~`/`7~`
+/// Home, `4~`/`8~` End, `5~` PgUp, `6~` PgDn) match; function keys such as
+/// `[15~` or modified sequences such as `[1;5A` return `Some(Seq::Other)`.
+fn parse_sequence(mut next: impl FnMut() -> Option<u8>) -> Option<Seq> {
+    let lead = next()?;
+    if lead == b'O' {
+        return Some(match next() {
+            Some(b'A') => Seq::Up,
+            Some(b'B') => Seq::Down,
+            Some(b'C') => Seq::Right,
+            Some(b'D') => Seq::Left,
+            Some(b'H') => Seq::Home,
+            Some(b'F') => Seq::End,
+            _ => Seq::Other,
+        });
+    }
+    if lead != b'[' {
+        return Some(Seq::Other);
+    }
+    let Some(first) = next() else {
+        return Some(Seq::Other);
+    };
+    Some(match first {
+        b'A' => Seq::Up,
+        b'B' => Seq::Down,
+        b'C' => Seq::Right,
+        b'D' => Seq::Left,
+        b'Z' => Seq::ShiftTab,
+        b'H' => Seq::Home,
+        b'F' => Seq::End,
+        b'0'..=b'9' => {
+            let mut params = [0u8; 8];
+            params[0] = first;
+            let mut len = 1usize;
+            let mut final_byte = None;
+            for _ in 0..8 {
+                match next() {
+                    Some(b @ (b'0'..=b'9' | b';')) => {
+                        if len < params.len() {
+                            params[len] = b;
+                            len += 1;
+                        }
+                    }
+                    Some(b) => {
+                        final_byte = Some(b);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if final_byte == Some(b'~') {
+                match &params[..len] {
+                    b"1" | b"7" => Seq::Home,
+                    b"4" | b"8" => Seq::End,
+                    b"5" => Seq::PageUp,
+                    b"6" => Seq::PageDown,
+                    _ => Seq::Other,
+                }
+            } else {
+                Seq::Other
+            }
+        }
+        _ => Seq::Other,
+    })
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::{Live, Now, Phase, Seq, Slot, Status, parse_sequence};
+    use crate::live::view::{Fixed, ViewState};
+    use crate::screen::Style;
+
+    fn parse(bytes: &[u8]) -> Option<Seq> {
+        let mut it = bytes.iter().copied();
+        parse_sequence(|| it.next())
+    }
+
+    /// Exact CSI/SS3 key sequences map to their actions while function keys
+    /// (`[15~`) and modified arrows (`[1;5A`) stay `Seq::Other`.
+    #[test]
+    fn parse_sequence_matches_exact_keys_only() {
+        assert_eq!(parse(b""), None);
+        assert_eq!(parse(b"[A"), Some(Seq::Up));
+        assert_eq!(parse(b"[B"), Some(Seq::Down));
+        assert_eq!(parse(b"[C"), Some(Seq::Right));
+        assert_eq!(parse(b"[D"), Some(Seq::Left));
+        assert_eq!(parse(b"[Z"), Some(Seq::ShiftTab));
+        assert_eq!(parse(b"[H"), Some(Seq::Home));
+        assert_eq!(parse(b"[F"), Some(Seq::End));
+        assert_eq!(parse(b"OA"), Some(Seq::Up));
+        assert_eq!(parse(b"OH"), Some(Seq::Home));
+        assert_eq!(parse(b"OF"), Some(Seq::End));
+        assert_eq!(parse(b"[1~"), Some(Seq::Home));
+        assert_eq!(parse(b"[7~"), Some(Seq::Home));
+        assert_eq!(parse(b"[4~"), Some(Seq::End));
+        assert_eq!(parse(b"[8~"), Some(Seq::End));
+        assert_eq!(parse(b"[5~"), Some(Seq::PageUp));
+        assert_eq!(parse(b"[6~"), Some(Seq::PageDown));
+        assert_eq!(parse(b"[15~"), Some(Seq::Other), "F5 must not jump Home");
+        assert_eq!(parse(b"[17~"), Some(Seq::Other), "F6 must not jump Home");
+        assert_eq!(parse(b"[1;5A"), Some(Seq::Other), "Ctrl+Up stays Other");
+        assert_eq!(parse(b"x"), Some(Seq::Other));
+    }
+
+    /// Pausing during decode freezes a snapshot that still carries live
+    /// decode rates instead of replacing them with an empty `rates` vector.
+    #[test]
+    fn pause_freezes_snapshot_with_live_rates() {
+        let decoded = Arc::new(AtomicUsize::new(10));
+        let d_clone = Arc::clone(&decoded);
+        let mut live = Live {
+            fixed: Fixed {
+                addr: "127.0.0.1:8080".parse().unwrap(),
+                model: "mock".to_owned(),
+                keyed: false,
+                since: Instant::now(),
+                records: Vec::new(),
+                facts: None,
+                routes: Vec::new(),
+            },
+            now: Box::new(move || Now {
+                status: Status::Ready,
+                slots: vec![Slot {
+                    phase: Phase::Decode,
+                    n_past: 100,
+                    task: 1,
+                    n_decoded: d_clone.load(Ordering::SeqCst),
+                }],
+                rates: Vec::new(),
+                queued: 0,
+                room: 1024,
+                prompt_rate: 0.0,
+                decode_rate: 0.0,
+                cached: 0,
+                evaluated: 0,
+                requests: Vec::new(),
+            }),
+            style: Style {
+                color: false,
+                truecolor: false,
+                utf8: true,
+            },
+            state: ViewState::default(),
+            stops: 0,
+            active: false,
+            seen: VecDeque::new(),
+            decode_ring: VecDeque::new(),
+            frozen: None,
+            notice_until: None,
+        };
+        let t0 = Instant::now();
+        let _ = live.sample_now(t0);
+        decoded.store(35, Ordering::SeqCst);
+        live.state.paused = true;
+        let frozen = live.sample_now(t0 + Duration::from_millis(500));
+        assert_eq!(
+            frozen.rates,
+            vec![Some(50.0)],
+            "first paused snapshot must preserve live decode rates"
+        );
+        decoded.store(99, Ordering::SeqCst);
+        let again = live.sample_now(t0 + Duration::from_secs(1));
+        assert_eq!(again.slots[0].n_decoded, 35, "snapshot remains frozen");
+        assert_eq!(again.rates, vec![Some(50.0)], "frozen rates remain intact");
     }
 }
 
