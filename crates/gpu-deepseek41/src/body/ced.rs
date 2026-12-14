@@ -323,6 +323,13 @@ impl Ced {
             (x - x % CHUNK).max(batch.unwrap_or(first)).max(first)
         };
         let tapped = |i: usize| taps.is_some_and(|(after, _)| after.get(i) == Some(&true));
+        // A draft that starts over on the next request carries its window again, so that
+        // request keeps `w + 1` positions less than the shared prefix, and the step at that cut
+        // reads the `W` window rows below it and the row before them: every layer writes its
+        // latent rows there too, or the cut falls in the hole and the request feeds every id.
+        let tail = end
+            .saturating_sub(self.slots)
+            .saturating_sub(taps.map_or(0, |(_, w)| w.saturating_add(2)));
         let mut layers = vec![
             LayerNeed {
                 part: end,
@@ -339,11 +346,7 @@ impl Ced {
             let part = if self.every[i] {
                 first
             } else {
-                floor(
-                    (full + 1)
-                        .saturating_sub(self.slots)
-                        .min(end.saturating_sub(self.slots)),
-                )
+                floor((full + 1).saturating_sub(self.slots).min(tail))
             };
             layers[i] = LayerNeed { part, full };
             read_from = part;
@@ -490,17 +493,23 @@ mod tests {
         after[37] = true;
         after[38] = true;
         let plain = c.need(0, 1100, &[0, 550], Some((&after, 128)));
-        assert_eq!(
-            plain,
-            Need {
-                features: 972,
-                ..c.need(0, 1100, &[0, 550], None)
-            }
-        );
+        check(&plain, 128, &[0, 550]);
+        assert_eq!(plain.features, 972);
+        let untapped = c.need(0, 1100, &[0, 550], None);
+        assert!(plain.hole().end <= untapped.hole().end);
+        // The next request's draft restart keeps at most `end - 1 - (128 + 1)` and reads the
+        // 128 window rows below that cut and the row before them: none lies in the hole.
+        let cut = 1100 - 1 - 129;
+        assert!(plain.hole().end <= cut - 128 - 1, "hole {:?}", plain.hole());
         let wide = c.need(0, 1100, &[0, 550], Some((&after, 300)));
         check(&wide, 128, &[0, 550]);
         assert_eq!(wide.features, 800);
-        assert_eq!(wide.layers[38].full, 800);
+        assert!(wide.layers[38].full <= 800);
+        assert!(
+            wide.hole().end <= 1100 - 1 - 301 - 128 - 1,
+            "hole {:?}",
+            wide.hole()
+        );
         assert!(wide.layers[38].full < plain.layers[38].full);
     }
 
