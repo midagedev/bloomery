@@ -33,8 +33,7 @@ pub const TEMPLATE: &str = include_str!("templates/v41-official.jinja");
 /// A tool call the encoding cannot read is refused by name: the field and
 /// the message it is in.
 pub fn prepare(request: &mut ChatRequest<'_>) -> Result<(), String> {
-    tool_arguments(request.messages)?;
-    order_tool_results(request.messages);
+    prepare_messages(request.messages)?;
     for (name, value) in request_vars(request.body) {
         let Some(value) = value else {
             continue;
@@ -43,6 +42,14 @@ pub fn prepare(request: &mut ChatRequest<'_>) -> Result<(), String> {
         request.mark(&mut value);
         request.vars.insert(name.into(), value);
     }
+    Ok(())
+}
+
+/// Applies the V4.1 message-level rewrites (argument normalization and tool-result ordering)
+/// without needing an HTTP-layer [`ChatRequest`].
+pub(crate) fn prepare_messages(messages: &mut [Value]) -> Result<(), String> {
+    tool_arguments(messages)?;
+    order_tool_results(messages);
     Ok(())
 }
 

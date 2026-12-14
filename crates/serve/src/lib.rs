@@ -32,6 +32,7 @@ pub mod cachepolicy;
 pub mod callstream;
 mod caps;
 mod constrain;
+mod cursor;
 pub mod decide;
 pub mod defaults;
 pub mod dsml;
