@@ -762,8 +762,8 @@ impl fmt::Display for HostR8 {
             HostR8::Lever => write!(f, "r8=off (BLOOMERY_R8=off)"),
             HostR8::Missing(p) => write!(
                 f,
-                "r8=off (no sidecar at {}; optional: a source checkout writes it with just \
-                 r8-sidecar)",
+                "r8=off (no sidecar at {}; optional, faster prompts: write it with \
+                 bloomery-quantize r8 convert <first shard>)",
                 p.display()
             ),
         }

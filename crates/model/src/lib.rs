@@ -35,6 +35,7 @@ pub mod part;
 pub mod placement;
 pub mod profile;
 pub mod quant;
+pub mod r8cli;
 pub mod r8file;
 
 #[cfg(test)]

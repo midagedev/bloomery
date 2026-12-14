@@ -1098,7 +1098,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               by name. A plan that pages through the file mappings (no arena) reads the sidecar. \
               The load \
               prints `load host_tier r8=on (<path>)`, `r8=off (BLOOMERY_R8=off)` or `r8=off \
-              (no sidecar at <path>: just r8-sidecar)`.",
+              (no sidecar at <path>; …: write it with bloomery-quantize r8 convert <first shard>)`.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

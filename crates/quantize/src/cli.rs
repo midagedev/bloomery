@@ -14,6 +14,7 @@ them (docs/quantize.md).
 usage:
   bloomery-quantize [options] <in first shard> <out> <ftype> [nthreads]
   bloomery-quantize [options] --hf DIR <out> <ftype> [nthreads]
+  bloomery-quantize r8 convert|verify|path <first shard>   the r8 sidecar of a V4.1 file (docs/quantize.md)
   bloomery-quantize --help | --version
 
   <in first shard>       the first file of the input set

@@ -757,7 +757,7 @@ fn the_r8conv_binary_converts_and_verifies() {
     assert_eq!(rc, Some(0));
     for n in [G0, U0, G1] {
         assert!(
-            stdout.contains(&format!("r8conv: convert {n} bytes=")),
+            stdout.contains(&format!("r8: convert {n} bytes=")),
             "no line for {n}"
         );
     }
@@ -882,8 +882,8 @@ fn hw_a_host_tier_load_refuses_a_sidecar_whose_source_differs() {
     assert_eq!(
         r8.to_string(),
         format!(
-            "r8=off (no sidecar at {}; optional: a source checkout writes it with just \
-             r8-sidecar)",
+            "r8=off (no sidecar at {}; optional, faster prompts: write it with \
+             bloomery-quantize r8 convert <first shard>)",
             layer.sidecar.display()
         )
     );

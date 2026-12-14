@@ -3,6 +3,7 @@
 //! llama-quantize writes them.
 //!
 //!     bloomery-quantize [options] <in first shard> <out> <ftype>
+//!     bloomery-quantize r8 convert|verify|path <first shard>
 //!     bloomery-quantize --help | --version
 //!
 //! The plan, the type logic, the host rules and the writer are the `bloomery-quantize` crate's (`quantize`); this
@@ -93,6 +94,17 @@ impl Backend for CardBackend<'_> {
 
 #[cfg(feature = "gpu")]
 fn real() -> ExitCode {
+    // `r8`: the r8 sidecar's commands (`model::r8cli`), host work alone, no card and no levers.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(("r8", rest)) = args.split_first().map(|(c, r)| (c.as_str(), r)) {
+        return match model::r8cli::run(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("bloomery-quantize r8: error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if let Err(e) = bloomery_levers::at_main(&[]) {
         eprintln!("bloomery-quantize: {e}");
         return ExitCode::from(64);

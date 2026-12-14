@@ -173,6 +173,18 @@ types the trunk (planned on the box 2026-12-14, headers only, no tensor read): 9
 split in 10 output shards at `--hf-shard-gib` 48, 501.43 GB in and 347.11 GB out (the Engram tables Q3_K,
 42.2 GB each, a shard each), the derived wall 2,923 s on the host.
 
+**The r8 sidecar.** The V4.1 host tier serves a prompt's routed experts faster from a repacked copy of the gate and up
+stacks beside the file (`model::r8file`; the server prints `r8=on (<path>)` when it finds one). Write it once after the
+quantize, then check it against the source:
+
+    bloomery-quantize r8 convert <first shard>
+    bloomery-quantize r8 verify <first shard>
+    bloomery-quantize r8 path <first shard>     # where it goes
+
+On DeepSeek-V4.1-Flash-1214 Q3_K_M-engram-Q8_0 (2026-12-14, the box's `/models` NVMe): 80 tensors, 155.7 GB, convert
+124 s and verify 42 s. Measured on one RTX 5090 with 0.4.7 at the serving defaults, a 17,416-id prompt prefilled at
+489 ids/s without it and 543 and 563 ids/s with it (two runs); decode is the same within run-to-run noise.
+
 ## Qwen4 (`qwen4exp`)
 
 No line of `llama-quant.cpp` keys to the architecture (upstream 7bcbc04, the tree the port's lines are from, names it in
