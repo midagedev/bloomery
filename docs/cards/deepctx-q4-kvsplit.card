@@ -1,0 +1,36 @@
+# deepctx-q4-kvsplit: which term makes Qwen4-35B-A3B's 245,000-id prompt read at 2,017 ids/s with the default MTP draft
+# against 7,121 plain on one RTX 5090 (deepctx-q4-5090, #1347). Two candidates. (b) K/V on the host: the drafted
+# server's `kv room` record holds kv_host_bytes=1644167168 against the plain server's 260046848, the draft's 1.6 GB on
+# the card having moved 1.38 GB of K/V off it. (a) the draft itself: a drafted prompt call walks the draft over the
+# target's ubatches (serve_seats/qwen38.rs, the BLOOMERY_PREFILL paragraph). This card separates them with the cache
+# format: at q8_0 the K/V of 245,000 positions is 17/32 of f16's [derived: 17/16 B a value against 2], about 2.9 GB,
+# which should fit the card beside the draft, so the drafted q8_0 server holds its K/V on the card and still walks the
+# draft. If (b) is the term the drafted q8_0 prompt reads near the plain q8_0 one; if (a), it stays near 2,000.
+# The band takes (b): within 30 % below the plain f16 rate [a guess band: no row of ours times a q8_0 prompt here].
+kind: profile
+question: with the K/V held on the card (q8_0 cache), does the drafted server read a 245,000-id prompt near the plain
+  rate, so that the host K/V and not the draft's walk is the 3.5x?
+term: prompt ids/s (timings.prompt_per_second) @ depth 245,000 of the wikitext ids, n_predict 128, BLOOMERY_DRAFT=mtp
+  (in-file layer) with BLOOMERY_QWEN3_KV=q8_0, this tree's bloomery-serve at its other serving defaults, RTX 5090; co-rows
+  BLOOMERY_DRAFT=off with q8_0, and BLOOMERY_DRAFT=off with BLOOMERY_KV_HOST=all (f16, every K/V page on the host)
+unit: ids/s
+predict: 5000..7500
+condition: one lease, the 5090 alone, 2 rounds; no row is [cpu-busy], [other-busy] or [cold]; the drafted q8_0 server's
+  `kv room` record holds kv_host_bytes under 300000000, or the separation did not happen and the card is undecided
+decide-in: the host K/V is the term: the fix is in where the draft's bytes come from (the unset draft yields, or the
+  plan keeps the K/V on the card), and the KV_HOST=all row prices the host path
+decide-below: under 5,000 with the K/V on the card: the draft's walk over the prompt is the term; profile that walk
+decide-above: over 7,500: q8_0 reads faster than f16 here; read the plain q8_0 row before anything else
+# outcome 2026-12-14, bloomery-serve bc905894b503 (main 402e7211b), RTX 5090 600 W, one lease, 2 rounds, no row
+#  [cpu-busy], [other-busy] or [cold]. The separation happened: the drafted q8_0 server's `kv room` record reads
+#  kv_host_bytes=0 (mapped_bytes=3120562176), the plain q8_0 one kv_host_bytes=0, the KV_HOST=all one
+#  kv_host_bytes=5033164800.
+#  Prompt, 245,000 ids: drafted q8_0 8,764.45 ids/s [8745.32..8783.59] (27.9 s); plain q8_0 9,356.61 [9342.63..9370.60];
+#  the draft's own cost with the K/V on the card is -6.33 % +- 1.09 %. Plain f16 with every K/V page on the host: 526.24
+#  [526.15..526.32] (465.5 s), -94.38 % +- 0.64 % against plain q8_0.
+#  decide-above by the letter (over 7,500), and the plain q8_0 row is why: at this depth f16 is not an on-card base.
+#  deepctx-q4-5090's plain f16 server already held 260046848 B of K/V on the host and read 7,121.44 ids/s. Prompt rate
+#  against host K/V bytes over the four plain servers and the drafted f16 one: 0 B 9,357; 0.26 GB 7,121; 1.64 GB 2,017
+#  (drafted); 5.03 GB 526. The host K/V is the term; the draft's walk is not.
+#  Decode at depth 245,000 follows the same order: q8_0 208.37 tok/s plain and 228.66 drafted (+9.74 % +- 0.43 %), f16
+#  180.23 and 183.58 (deepctx-q4-5090), f16 all on the host 159.12.
