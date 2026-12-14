@@ -1,0 +1,30 @@
+# mtp1207-q4-5090: Qwen4-35B-A3B's MTP sidecar as republished on 2026-12-07 against the 2026-12-04 one and against plain,
+# RTX 5090, this tree's bloomery-serve (main at 402e7211b). No row of ours times this model's MTP draft: the release sitting's
+# record is `load draft=off` (docs/numbers.md, the drafts paragraph), so the first thing this run reads is whether either
+# sidecar loads as a draft of the target at all; an arm the seat refuses fails by name and is the answer for that file.
+# The publisher's own claim for the new file is on another engine (196.0 -> 237.9 tok/s, +21 %, not ours, not measured
+# here). No cell of ours prices this draft, so the band is anchored on that claim alone: a gain, between a quarter of it and
+# twice it [a guess band, not derived from a measurement of ours].
+kind: ab
+question: does Qwen4-35B-A3B UD-Q4_K_XL decode faster under the 2026-12-07 MTP sidecar than plain on the RTX 5090, and
+  faster than under the 2026-12-04 sidecar?
+term: tok/s (timings.predicted_per_second) @ depth 512 prose, qwen4exp profile with BLOOMERY_REF_MODEL the Qwen4-35B-A3B
+  UD-Q4_K_XL split, this tree's bloomery-serve at its serving defaults, BLOOMERY_DRAFT=mtp with BLOOMERY_MTP_DRAFT the new
+  sidecar against BLOOMERY_DRAFT=off (same binary), RTX 5090; the old sidecar and the depth 4096 rows are co-rows
+unit: %
+predict: 5..40
+rounds: 4
+condition: one lease, the 5090 alone; no row is [cpu-busy], [other-busy] or [cold]; each drafted row's server log holds
+  its `load draft=mtp` line and its draft accepted/proposed counters
+decide-in: the sidecar loads and its gain is in the band: report both sidecars' rows and counters; a gain over plain
+  opens a round on making the draft the unset default for this file
+decide-below: under +5 %, or the seat refuses the sidecar: read the refusal or the counters; the draft stays off for
+  this file and the refusal's reason is the finding
+decide-above: over +40 %: read the counters against the publisher's acceptance claim before any default changes
+# outcome 2026-12-14, bloomery-serve bc905894b503 (main 402e7211b), RTX 5090, one lease, 4 rounds, the 2026-12-04 trunk.
+#  THE CONDITION DID NOT HOLD: one or two rows of every arm are [cpu-busy] (another session's rustc on the box), so no
+#  row here is a publishable number. Depth 512: new sidecar 332.91 tok/s against plain 262.29 = +26.93 % +- 1.94 %; old
+#  sidecar 327.50 = +24.86 % +- 1.16 %. Depth 4,096: 357.97 against 256.75 = +39.42 % +- 0.40 %; old 342.69 = +33.47 % +-
+#  0.42 %. Prompt at depth 4,096 -3.91 % +- 0.23 % under either sidecar. In band, but the premise in the comment above
+#  was wrong: this tree's unset draft is not off, it serves the target's in-file MTP layer, which this card did not run.
+#  mtp-infile-q4-5090 runs it, quiet, and decides: no lookup round.
