@@ -115,6 +115,7 @@ pub fn split_model_types() -> Vec<&'static str> {
         <exaone_moe::Checkpoint as FolderMap>::MODEL_TYPES,
         <ernie55::Checkpoint as FolderMap>::MODEL_TYPES,
         <ergo::Checkpoint as FolderMap>::MODEL_TYPES,
+        <deepseek41::Ds41Map as FolderMap>::MODEL_TYPES,
     ]
     .concat()
 }
@@ -134,6 +135,8 @@ pub fn with_split_map<U: MapUse>(model_type: &str, user: U) -> Option<U::Out> {
         Some(user.with::<ernie55::Checkpoint>())
     } else if <ergo::Checkpoint as FolderMap>::MODEL_TYPES.contains(&model_type) {
         Some(user.with::<ergo::Checkpoint>())
+    } else if <deepseek41::Ds41Map as FolderMap>::MODEL_TYPES.contains(&model_type) {
+        Some(user.with::<deepseek41::Ds41Map>())
     } else {
         None
     }

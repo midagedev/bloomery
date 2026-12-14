@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use gguf::{GgmlType, TensorInfo, Value};
-use hf::modelopt::{self, Normal, Use};
-use hf::quant_config::{Placed, Plan};
+use hf::modelopt::{self, Normal, Plain, Use};
+use hf::quant_config::{Format, Placed, Plan};
 use quantize::cli::HfInput;
 use quantize::source::Source;
 use quantize::{Error, Result};
@@ -193,8 +193,11 @@ impl MapUse for Open<'_> {
         let mut entries = HashMap::new();
         for p in &planned {
             let name = &p.decl.name;
+            // A row table with a tensor scale beside it is refused below; one whose blocks carry theirs
+            // (the Engram tables' MXFP8) is a tensor like any other.
+            let scale_beside = GgmlType::from_u32(p.decl.type_id).reads_scale();
             let entry = match &p.make {
-                Make::Tensor(m) if m.role != Use::Rows => Entry::Stored {
+                Make::Tensor(m) if m.role != Use::Rows || !scale_beside => Entry::Stored {
                     sources: m.sources.clone(),
                     role: m.role,
                     mover: checkpoint.mover(name, &m.steps),
@@ -316,6 +319,15 @@ impl HfSource {
             .map_err(|e| refused(format!("{}: {e}", self.label)))
     }
 
+    /// The split's tensor `name`.
+    fn info(&self, name: &str) -> Result<TensorInfo> {
+        self.tensors
+            .iter()
+            .find(|(_, t)| t.name == name)
+            .map(|(_, t)| t.clone())
+            .ok_or_else(|| refused(format!("{name}: not a tensor of the folder's split")))
+    }
+
     /// The plan's place of the tensor `info`'s source `source`.
     fn place<'p>(&'p self, info: &TensorInfo, source: &'p str) -> Result<&'p Placed> {
         self.plan.placed.get(source).ok_or_else(|| {
@@ -342,6 +354,72 @@ impl HfSource {
             step(&mut n).map_err(|e| refused(format!("{}: {e}", info.name)))?;
         }
         held(info, n, want)
+    }
+}
+
+impl HfSource {
+    /// The role the rows of the 2-D tensor `info`, made of the one stored `source`, are cut under
+    /// ([`modelopt::normalize_part`]), when the folder's headers say they can be: a part of the tensor is then made
+    /// from the rows it holds alone, where the whole tensor is made for any other read. An MXFP8 row table keeps
+    /// its scales in its blocks, so its rows are cut as a matrix's are, to the same bytes.
+    fn part_role(&self, info: &TensorInfo, source: &str, role: Use) -> Option<Use> {
+        if info.dims.len() != 2 {
+            return None;
+        }
+        let placed = self.place(info, source).ok()?;
+        let folder = self.folder().ok()?;
+        let part = if role == Use::Rows && placed.format == Format::Mxfp8 {
+            Use::Matrix(Plain::Bf16)
+        } else {
+            role
+        };
+        modelopt::check_part(
+            |s| folder.raw(s),
+            &[(source, placed)],
+            part,
+            &info.dims,
+            (1, 0..1),
+        )
+        .ok()
+        .map(|()| part)
+    }
+
+    /// The rows of `info` that `bytes` holds, made from those rows of the stored `source` alone.
+    fn read_rows(
+        &self,
+        info: &TensorInfo,
+        source: &str,
+        part: Use,
+        bytes: &Range<u64>,
+    ) -> Result<Vec<u8>> {
+        let name = &info.name;
+        let rows = info.dims[1];
+        let rb = info
+            .nbytes
+            .checked_div(rows)
+            .filter(|rb| rb * rows == info.nbytes);
+        let Some(rb) = rb
+            .filter(|&rb| rb > 0 && bytes.start.is_multiple_of(rb) && bytes.end.is_multiple_of(rb))
+        else {
+            return Err(refused(format!(
+                "{name}: bytes {}..{} are not whole rows of a tensor of {rows} rows and {} bytes",
+                bytes.start, bytes.end, info.nbytes
+            )));
+        };
+        if bytes.start == bytes.end {
+            return Ok(Vec::new());
+        }
+        let placed = self.place(info, source)?;
+        let folder = self.folder()?;
+        let n = modelopt::normalize_part(
+            |s| folder.raw(s),
+            &[(source, placed)],
+            part,
+            &info.dims,
+            (1, bytes.start / rb..bytes.end / rb),
+        )
+        .map_err(|e| refused(format!("{name}: {e}")))?;
+        held(info, n, bytes.end - bytes.start)
     }
 }
 
@@ -401,6 +479,53 @@ impl Source for HfSource {
 
     fn tensors(&self) -> Vec<(usize, TensorInfo)> {
         self.tensors.clone()
+    }
+
+    fn reads_rows(&self, name: &str) -> bool {
+        let (Some(entry), Ok(info)) = (self.entries.get(name), self.info(name)) else {
+            return false;
+        };
+        match entry {
+            Entry::Made(_) => true,
+            Entry::Stored { mover: Some(_), .. } => false,
+            // a stack's experts are read alone, one tensor an expert or the planes of a plane stack
+            Entry::Stored { stack: Some(_), .. } => true,
+            Entry::Stored { sources, role, .. } => {
+                matches!(sources.as_slice(), [s] if self.part_role(&info, s, *role).is_some())
+            }
+        }
+    }
+
+    /// The folder files the tensors `names` are made of (each source and its companions) and no others, so a
+    /// machine that holds only the files of its shards can write them; one of those files that is not there, or not
+    /// whole, refuses here by its path, before any output exists.
+    fn restrict(&self, names: &[&str]) -> Result<()> {
+        let mut wanted: Vec<&str> = Vec::new();
+        for &name in names {
+            let entry = self
+                .entries
+                .get(name)
+                .ok_or_else(|| refused(format!("{name}: not a tensor of the folder's split")))?;
+            if let Entry::Stored { sources, .. } = entry {
+                let info = self.info(name)?;
+                for source in sources {
+                    wanted.push(source);
+                    let placed = self.place(&info, source)?;
+                    wanted.extend(placed.companions.iter().map(String::as_str));
+                }
+            }
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
+        let part = Folder::open_part(&self.dir, &wanted).map_err(|e| {
+            refused(format!(
+                "{}: {e}: a tensor of the shards this run writes is read from it",
+                self.label
+            ))
+        })?;
+        // A folder already opened whole (a read came first) stays as it is.
+        let _ = self.held.set(Ok(part));
+        Ok(())
     }
 
     fn read(&self, name: &str, bytes: Range<u64>) -> Result<Cow<'_, [u8]>> {
@@ -471,8 +596,18 @@ impl Source for HfSource {
                 sources,
                 role,
                 mover,
-                ..
+                stack,
             } => {
+                // The rows of a 2-D tensor of one stored source: made from those rows alone, so a tensor too
+                // large to hold is read a chunk of rows at a time.
+                if !whole
+                    && mover.is_none()
+                    && stack.is_none()
+                    && let [source] = sources.as_slice()
+                    && let Some(part) = self.part_role(info, source, *role)
+                {
+                    return Ok(Cow::Owned(self.read_rows(info, source, part, &bytes)?));
+                }
                 let placed = sources
                     .iter()
                     .map(|s| Ok((s.as_str(), self.place(info, s)?)))

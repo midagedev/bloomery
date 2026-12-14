@@ -53,8 +53,11 @@ Q3_K); a rules file only changes what the file type does not say.
     --resume                  with `--keep-split`: a whole output shard an earlier run of this same plan wrote is kept
                               (not read, not quantized again), a stale `.partial` is removed and written again, and a
                               whole file that is not this plan's shard refuses the run by name
+    --shards A-B              with `--keep-split`: write only the output shards A to B (1-based, inclusive; `N` alone is one
+                              shard). The plan is the whole set's, so each shard is byte for byte the one a full run writes;
+                              the others are neither read, written nor checked ("Splitting a write across two machines")
     --plan                    every tensor's source and target type, bytes in and out, the fate, the derived wall and
-                              the room; writes nothing
+                              the room (per output shard, a header line for each); writes nothing
     --llama-plan TSV          llama-quantize's own `--dry-run` plan, cross-checked tensor for tensor
     --check N                 N rows of every IQ tensor through the host rule too; stops by name on the first byte
     --cpu                     the IQ rule on all cores; no card
@@ -83,7 +86,37 @@ how many were kept. A failure under `--resume` removes only the `.partial` it wa
 finished and the ones it kept stay, so the next `--resume` goes on (the room check counts only what is left to write).
 Without `--resume` any existing output, a stale `.partial` included, is refused and a failed run removes what it made.
 
-Exit: 0 done; 1 a refusal, named; 64 a usage error; 66 a missing input file.
+Exit: 0 done; 1 a refusal, named; 64 a usage error (an `--shards` range past the plan's last shard included); 66 a
+missing input file.
+
+## Splitting a write across two machines
+
+`--shards A-B` writes a range of the output shards, so two machines write the two halves of one set, each from its own
+copy of the input, and the halves go into one directory afterwards. Both run the same command line (the same input,
+imatrix, rules and flags, which is what makes the plan the same) and differ in the range and the output directory:
+
+    bloomery-quantize --hf DIR /out-a/q Q3_K_M … --keep-split --shards 1-5     # machine A
+    bloomery-quantize --hf DIR /out-b/q Q3_K_M … --keep-split --shards 6-10    # machine B
+    cp /out-b/q-000*.gguf /out-a/                                              # the set, whole
+
+The plan is computed whole on each machine (the same shard count, names and headers), and only the range's shards are
+written: a shard written under `--shards` is the same bytes as that shard of a full run (the tests compare them,
+`tests/resume.rs`), the tensors of the other shards are not read, an existing file or stale `.partial` of another shard
+is not looked at, `--resume` classifies only the range, the room check counts only the range, and the summary line names
+it (`2 shard(s) written, 0 kept (shards 6-10 of 10)`). A range past the plan's last shard is a usage error (64) naming
+the shard count, and `--shards` without `--keep-split`, or beside `--fit` or `--fit-ladder`, is refused by name.
+`--plan` with `--shards` prints the range's tensors, bytes and room, and with `--keep-split` a header line a shard
+(`shard 3/10: 131 tensors, 33.21 GB: <path>`) to cut the set where the halves balance: a shard is not the same cost
+throughout, as the Engram tables of a DeepSeek-V4.1 are a shard each. A `--resume` run over the joined directory, with
+no `--shards`, keeps every whole shard and writes none.
+
+With `--hf` only the input files the range's tensors live in (a source and its scale companions) are opened, so a machine
+that holds only those files writes its range, where a full run opens the whole folder at its first read. The index names
+every file, and the plan is made before the range is known: a folder missing a file plans only for a map that derives the
+tensors of a folder from its config (`FolderMap::stored`: `kimi-k3`, `exaone-moe`, `ergo`; any other map, `deepseek41`
+included, needs the headers of every file, which a download's placeholder of the right length gives), and a missing file the range's
+tensors live in is refused by its path before anything is written. A GGUF input set (the first shard on the command line)
+is opened whole, every shard: the plan reads every header.
 
 ## The type rules
 
@@ -125,6 +158,20 @@ folder, and the lossless file's every tensor the loader's. The released folder's
 `--allow-requantize --keep-split --resume --cpu` (`--keep-split`: one output shard a shard of the split `--hf-shard-gib`
 plans; the box's NVMe): 4 shards, 155.08 GB, 0 tensors converted, the tool's summary `done in 384 s`; a later run of the
 same plan keeps every whole shard (`--resume`).
+
+## DeepSeek-V4.1 (`deepseek41`)
+
+The input is the original checkpoint folder (`--hf`; `model_type` `deepseek_v41`, `model_hf::arch::deepseek41::Ds41Map`,
+the map `prepare` and the loader read it by): the routed experts MXFP4 beside their E8M0 scale planes, the dense
+projections MXFP8 (F8_E4M3 with 32 by 32 E8M0 scales), the Engram tables MXFP8 row tables whose blocks hold their scales (a
+tensor of the split like any other; a row table that reads a tensor scale beside it, NVFP4 or F8E4M3 rows, is still refused
+by name), the routers and compressors BF16, the rest F32; the DSpark draft (`mtp.*`) and the vision tower are skipped by
+reason. The names are the engine's: `blk.N.engram_embd.weight` and `blk.N.engram_wkv.weight` for the two Engram sites,
+`blk.N.engram_q.weight` and `engram_k`; a rules file written for another GGUF's names (`per_layer_token_embd`,
+`engram_kv`) matches none of them. `--plan` of the DeepSeek-V4.1-Flash-1214 folder with `Q3_K_M` and a rules file that
+types the trunk (planned on the box 2026-12-14, headers only, no tensor read): 96,085 folder tensors make 1,046 of the
+split in 10 output shards at `--hf-shard-gib` 48, 501.43 GB in and 347.11 GB out (the Engram tables Q3_K,
+42.2 GB each, a shard each), the derived wall 2,923 s on the host.
 
 ## Qwen4 (`qwen4exp`)
 
@@ -318,6 +365,17 @@ the file is the same whichever order the conversions finish. The predicted wall 
 ~3 950 s plus the first read and the last write, ~4 400 s (1 h 13 min, the figure `tools/ref/k31-quant.sh --dry-run` prints);
 the trunk adds none of it. Run serially after the card it would add ~115 s. No intermediate set is
 written.
+
+A source tensor over 16 GiB (a DeepSeek-V4.1 Engram table is 101 GB of MXFP8, 98e9 weights) is not made whole: the host
+path of a host-converted or copied tensor of that size goes through in chunks of about 1 GiB of source, whole rows (whole
+experts for a stack). A reader thread reads and scans the next chunk, the converter converts the current one on the pool,
+and the writer writes the one before, so the anonymous memory of such a tensor is a few chunks (about 8 to 10 GiB at Q8_0,
+derived), where the whole tensor takes its source and its output together (about 206 GB at Q8_0, derived). The bytes are the
+whole path's, row by row (`tests/stream.rs` compares them on both backends for chunks of one row, three rows, one expert
+and two experts), and the wall of the tensor is the pool's: the read, scan, rule and write overlap, so the host rule's
+time is the tensor's. A tensor under 16 GiB, an IQ tensor (its own batches of experts) and a source that cannot read a run
+of rows alone (`Source::reads_rows`) go through as before. `--plan` says `streamed in N chunks of R rows` on each tensor that
+streams, and `read whole` on a tensor over the size that cannot. The size and the chunk are `Args::stream`, not options.
 
 `--plan` prints the room the output needs and the derived wall; the wall is derived, not measured. A measured rate comes
 from `just quant-measure`, a leased timing runner (`tools/ref/quant-measure.sh`, its prediction card

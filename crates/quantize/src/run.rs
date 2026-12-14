@@ -85,7 +85,8 @@ pub fn prepare(a: &Args) -> Result<Prepared> {
 }
 
 /// Open the imatrix, the rules and the optional llama plan, and decide every tensor of `set`; reads no tensor data
-/// but the imatrix's.
+/// but the imatrix's. A run that writes some shards (`--shards`) has `set` open only what those shards' tensors are
+/// made of ([`Source::restrict`]).
 pub fn prepare_from(a: &Args, set: Box<dyn Source + Send>) -> Result<Prepared> {
     let mut inputs: Vec<&Path> = Vec::new();
     inputs.extend(a.rules.as_deref());
@@ -109,6 +110,15 @@ pub fn prepare_from(a: &Args, set: Box<dyn Source + Send>) -> Result<Prepared> {
     let im = a.imatrix.as_deref().map(Imatrix::open).transpose()?;
     let mut plan = Plan::build(&*set, &rules, lcpp.as_ref(), im.as_ref(), a)?;
     plan.note = set.note();
+    if a.shards.is_some() && !a.plan {
+        let names: Vec<&str> = plan.written().map(|i| i.name.as_str()).collect();
+        set.restrict(&names)?;
+    }
+    plan.stream = plan
+        .items
+        .iter()
+        .map(|it| stream_rows(a, &*set, it))
+        .collect();
     Ok(Prepared { set, im, plan })
 }
 
@@ -159,9 +169,10 @@ fn out_dir_is_there(dir: &Path) -> Result<()> {
     )))
 }
 
-/// The outputs of the plan exist nowhere yet (a stale `.partial` counts).
+/// The outputs of the shards this run writes exist nowhere yet (a stale `.partial` counts); the other shards' are
+/// not this run's to look at.
 fn check_absent(plan: &Plan) -> Result<()> {
-    for o in &plan.outs {
+    for o in &plan.outs[plan.range.clone()] {
         for p in [o.clone(), PathBuf::from(format!("{}.partial", o.display()))] {
             if p.exists() {
                 return Err(Error::refused(format!(
@@ -174,14 +185,15 @@ fn check_absent(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-/// Under `--resume`, whether each planned output shard is already on disk whole: a file whose length
+/// Under `--resume`, whether each planned output shard of this run's range is already on disk whole: a file whose length
 /// is the plan's and whose first bytes are the header this plan's writer would write — the metadata
 /// pairs and every tensor's name, dims, type and offset — compared without reading any tensor data.
 /// A whole file that differs in any of that refuses the run naming the path and the first field that
 /// differs. Reads nothing and removes nothing, so a refusal leaves every file as it was.
 fn kept_whole(plan: &Plan) -> Result<Vec<bool>> {
     let mut keep = vec![false; plan.outs.len()];
-    for (s, (out, layout)) in plan.outs.iter().zip(&plan.layouts).enumerate() {
+    for s in plan.range.clone() {
+        let (out, layout) = (&plan.outs[s], &plan.layouts[s]);
         let Ok(md) = std::fs::metadata(out) else {
             continue;
         };
@@ -218,7 +230,10 @@ fn kept_whole(plan: &Plan) -> Result<Vec<bool>> {
 /// stale `.partial` is removed and the log names it.
 fn resume_states(plan: &Plan, log: &mut dyn FnMut(&str)) -> Result<Vec<bool>> {
     let keep = kept_whole(plan)?;
-    for (out, k) in plan.outs.iter().zip(&keep) {
+    for (out, k) in plan.outs[plan.range.clone()]
+        .iter()
+        .zip(&keep[plan.range.clone()])
+    {
         if *k {
             continue;
         }
@@ -408,6 +423,132 @@ fn host_convert(
     Ok(out)
 }
 
+/// The rows a tensor streams in, when it does: a host-converted or copied tensor whose source is over
+/// [`Args::stream`]'s `over` bytes and whose source reads whole rows alone ([`Source::reads_rows`]), cut into
+/// whole rows (whole experts for a stack) of about `chunk` source bytes. `None` for a tensor read and converted
+/// whole, an IQ tensor (its own batches of experts) included.
+fn stream_rows(a: &Args, set: &dyn Source, item: &crate::plan::Item) -> Option<usize> {
+    if matches!(item.fate, Fate::Convert(Target::Iq(_))) || item.bytes_in <= a.stream.over {
+        return None;
+    }
+    let (per_slab, slabs) = (item.slabs.rows as usize, item.slabs.count as usize);
+    let rb = row_bytes(item.src, item.dims[0] as usize)?;
+    let rows = per_slab * slabs;
+    if rb.checked_mul(rows) != usize::try_from(item.bytes_in).ok() || !set.reads_rows(&item.name) {
+        return None;
+    }
+    let unit = if slabs > 1 { rb * per_slab } else { rb };
+    let units = (usize::try_from(a.stream.chunk).unwrap_or(usize::MAX) / unit).max(1);
+    let chunk = if slabs > 1 { units * per_slab } else { units };
+    (chunk < rows).then_some(chunk)
+}
+
+/// One streamed tensor written a chunk at a time: a reader thread reads and scans the source chunks, a converter
+/// thread converts them (`target`; a copy passes them on) on the host's pool, and this thread writes the parts as
+/// they arrive, so chunk k converts while chunk k+1 is read and chunk k-1 is written, and the tensor takes a few
+/// chunks of memory where the whole one takes its source and its output. The rows of a chunk are converted as
+/// the same rows of the whole tensor are (`row0` and the importance of the expert each lies in), so the bytes are
+/// the whole path's. Returns the number of chunks.
+fn write_streamed<W: std::io::Write>(
+    w: &mut Writer<W>,
+    set: &dyn Source,
+    im: Option<&Imatrix>,
+    item: &crate::plan::Item,
+    target: Option<Target>,
+    chunk_rows: usize,
+    wr: &dyn Fn(gguf::write::WriteError) -> Error,
+) -> Result<usize> {
+    type Chunk = Result<(usize, Vec<u8>)>;
+    let (ne0, per_slab) = (item.dims[0] as usize, item.slabs.rows as usize);
+    let rows = per_slab * item.slabs.count as usize;
+    let rb = row_bytes(item.src, ne0).expect("stream_rows checked the row geometry");
+    let out_rb = usize::try_from(item.bytes_out)
+        .ok()
+        .filter(|b| b % rows == 0)
+        .map(|b| b / rows);
+    let (mut err, mut chunks) = (None, 0usize);
+    let wrote = std::thread::scope(|sc| {
+        let (tx_src, rx_src) = mpsc::sync_channel::<Chunk>(1);
+        let (tx_out, rx_out) = mpsc::sync_channel::<Chunk>(1);
+        sc.spawn(move || {
+            for row0 in (0..rows).step_by(chunk_rows) {
+                let row1 = (row0 + chunk_rows).min(rows);
+                let got = set
+                    .read(&item.name, (row0 * rb) as u64..(row1 * rb) as u64)
+                    .map(std::borrow::Cow::into_owned)
+                    .and_then(|data| {
+                        if target.is_some() {
+                            scan_rows(&item.name, item.src, &data, ne0, row0, per_slab)?;
+                        }
+                        Ok((row0, data))
+                    });
+                let bad = got.is_err();
+                if tx_src.send(got).is_err() || bad {
+                    return;
+                }
+            }
+        });
+        sc.spawn(move || {
+            let qw = match (target, item.importance, im) {
+                (Some(_), true, Some(m)) => m
+                    .weights(&item.name, item.dims[0], item.slabs.count)
+                    .map(Some),
+                _ => Ok(None),
+            };
+            let qw = match qw {
+                Ok(q) => q,
+                Err(e) => {
+                    let _ = tx_out.send(Err(e));
+                    return;
+                }
+            };
+            for got in rx_src {
+                let made = got.and_then(|(row0, data)| {
+                    let out = match target {
+                        None => data,
+                        Some(t) => {
+                            convert_rows(t, item.src, &data, ne0, row0, per_slab, qw.as_deref())
+                                .map_err(|e| Error::refused(format!("{}: {e}", item.name)))?
+                        }
+                    };
+                    let n = chunk_rows.min(rows - row0);
+                    match out_rb {
+                        Some(orb) if out.len() != n * orb => Err(Error::refused(format!(
+                            "{}: {} bytes made of rows {row0}..{}, the plan says {}",
+                            item.name,
+                            out.len(),
+                            row0 + n,
+                            n * orb
+                        ))),
+                        _ => Ok((row0, out)),
+                    }
+                });
+                let bad = made.is_err();
+                if tx_out.send(made).is_err() || bad {
+                    return;
+                }
+            }
+        });
+        let parts = std::iter::from_fn(|| match rx_out.recv() {
+            Ok(Ok((_, out))) => {
+                chunks += 1;
+                Some(out)
+            }
+            Ok(Err(e)) => {
+                err = Some(e);
+                None
+            }
+            Err(_) => None,
+        });
+        w.tensor_parts(&item.name, parts)
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    wrote.map_err(wr)?;
+    Ok(chunks)
+}
+
 /// The host-converted tensors in output order, each converted ahead of the writer on the host's pool while the card
 /// works on the IQ stacks: a bounded queue (a few tensors, a few hundred MB) of results, in the order the writer
 /// asks for them.
@@ -438,24 +579,25 @@ fn write_all(
     made: &mut Vec<PathBuf>,
 ) -> Result<Summary> {
     let Prepared { set, im, plan } = prep;
+    let (n_conv, n_written) = (plan.converted(), plan.written().count());
     let Plan {
         items,
         shards,
         layouts,
         outs,
+        range,
         out_file_bytes,
+        stream,
         ..
     } = plan;
     let n = shards.len();
     debug_assert_eq!(keep.len(), n, "run passes one state a shard");
-    let n_conv = items
-        .iter()
-        .filter(|i| matches!(i.fate, Fate::Convert(_)))
-        .count();
+    let writing = a
+        .shards
+        .map_or(String::new(), |r| format!(", writing {}", r.label()));
     log(&format!(
-        "bloomery-quantize: {n} output shard(s) from {}; {n_conv} of {} tensors converted (IQ by the {}, the rest by the host rules), the rest copied; {:.2} GB to write to {}",
+        "bloomery-quantize: {n} output shard(s){writing} from {}; {n_conv} of {n_written} tensors converted (IQ by the {}, the rest by the host rules), the rest copied; {:.2} GB to write to {}",
         set.label(),
-        items.len(),
         backend.name(),
         out_file_bytes as f64 / 1e9,
         a.out
@@ -466,14 +608,18 @@ fn write_all(
     let mut tables: [Option<GridTables>; 2] = [None, None];
     let mut files = Vec::new();
     let ahead = !backend.uses_host_pool();
-    // A kept shard's items leave the host-ahead list with it: nothing of a kept shard is read,
-    // converted or waited for, and the results stay in the order the writer asks for them.
+    // A tensor too large to hold streams in chunks as the writer reaches it ([`write_streamed`]) and leaves the
+    // host-ahead list, which holds whole tensors; the plan says which ([`Plan::stream`]).
+    let streams = |i: usize| stream.get(i).copied().flatten();
+    // A kept shard's items and those of a shard outside the range leave the host-ahead list: nothing of
+    // them is read, converted or waited for, and the results stay in the order the writer asks for them.
     let host_items: Vec<usize> = shards
         .iter()
-        .zip(keep)
-        .filter(|(_, k)| !**k)
-        .flat_map(|(sh, _)| sh.iter().copied())
+        .enumerate()
+        .filter(|&(s, _)| range.contains(&s) && !keep[s])
+        .flat_map(|(_, sh)| sh.iter().copied())
         .filter(|&i| matches!(items[i].fate, Fate::Convert(Target::K(_) | Target::F32)))
+        .filter(|&i| streams(i).is_none())
         .collect();
     let (tx, rx) = mpsc::sync_channel::<(usize, Result<Vec<u8>>)>(LOOKAHEAD);
     let (items_ref, set_ref, im_ref) = (&items, &*set, im.as_ref());
@@ -498,6 +644,9 @@ fn write_all(
         }
         let r = (|| -> Result<()> {
             for (s, layout) in layouts.into_iter().enumerate() {
+                if !range.contains(&s) {
+                    continue;
+                }
                 let out = outs[s].clone();
                 let shard_len = layout.file_len();
                 if keep[s] {
@@ -519,8 +668,16 @@ fn write_all(
                     let name = &item.name;
                     match item.fate {
                         Fate::Copy => {
-                            let data = set.read(name, 0..item.bytes_in)?;
-                            w.tensor(name, &data).map_err(wr)?;
+                            if let Some(rows) = streams(i) {
+                                let n = write_streamed(&mut w, &*set, None, item, None, rows, &wr)?;
+                                log(&format!(
+                                    "  {name} {:?}: {} B copied in {n} chunks",
+                                    item.src, item.bytes_in
+                                ));
+                            } else {
+                                let data = set.read(name, 0..item.bytes_in)?;
+                                w.tensor(name, &data).map_err(wr)?;
+                            }
                         }
                         Fate::Convert(Target::Iq(kind)) => {
                             let qw = im
@@ -553,6 +710,28 @@ fn write_all(
                                 "  {name} {:?} -> {kind:?}: {wt:.3e} weights in {secs:.1} s (read overlapped) = {:.3e} weights/s",
                                 item.src,
                                 wt / secs
+                            ));
+                        }
+                        Fate::Convert(target) if streams(i).is_some() => {
+                            let t0 = Instant::now();
+                            let rows = streams(i).expect("matched Some");
+                            let n = write_streamed(
+                                &mut w,
+                                &*set,
+                                im.as_ref(),
+                                item,
+                                Some(target),
+                                rows,
+                                &wr,
+                            )?;
+                            n_q += 1;
+                            w_host += (item.dims[0] * item.slabs.rows * item.slabs.count) as f64;
+                            log(&format!(
+                                "  {name} {:?} -> {:?}: {} B on the host in {n} chunks ({:.1} s)",
+                                item.src,
+                                item.dst,
+                                item.bytes_out,
+                                t0.elapsed().as_secs_f64()
                             ));
                         }
                         Fate::Convert(target) => {
@@ -624,8 +803,11 @@ fn write_all(
     if let Some(e) = err_out {
         return Err(e);
     }
+    let of = a
+        .shards
+        .map_or(String::new(), |r| format!(" ({} of {n})", r.label()));
     log(&format!(
-        "bloomery-quantize: {} shard(s) written, {n_kept} kept",
+        "bloomery-quantize: {} shard(s) written, {n_kept} kept{of}",
         files.len()
     ));
     Ok(Summary {

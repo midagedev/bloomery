@@ -18,6 +18,7 @@ use gguf::quant::GgmlType;
 use gguf::write::{Layout, TensorDecl};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::PathBuf;
 
 /// llama-quantize's `--dry-run` rows by tensor name: type, dims as it spells them, bytes.
@@ -198,6 +199,13 @@ pub struct Plan {
     pub layouts: Vec<Layout>,
     /// The output files, shard by shard.
     pub outs: Vec<PathBuf>,
+    /// The output shards a run writes, 0-based and half-open: all of them, or `--shards`'s. `items`, `shards`,
+    /// `layouts` and `outs` are the whole set's whatever it is, so a shard written under a range is the shard a full
+    /// run writes; the weights, the bytes and the converted count below are those of the range's shards.
+    pub range: Range<usize>,
+    /// For each item, the rows of the chunks it streams in when it does ([`crate::run::prepare_from`] decides it,
+    /// once the input has opened what the run reads); empty until then.
+    pub stream: Vec<Option<usize>>,
     /// Weights quantized by an IQ target, per kind.
     pub iq_weights: [(IqKind, f64); 2],
     /// Weights converted by the host's K rules and widenings.
@@ -275,6 +283,16 @@ impl Plan {
         };
         let dst = resolve::resolve(&refs, rules, &model, &opts)?;
         let n_split = if a.keep_split { set.shard_count() } else { 1 };
+        let range = match a.shards {
+            Some(r) if r.last > n_split => {
+                return Err(Error::Usage(format!(
+                    "--shards {r}: the plan has {n_split} output shard(s), one for each shard of the input; \
+                     bloomery-quantize --help prints the usage"
+                )));
+            }
+            Some(r) => r.indices(),
+            None => 0..n_split,
+        };
         // `--only`: the types are the whole file's (resolved over every tensor above), the file holds the matches.
         let only = a.only.as_deref().map(Pattern::parse).transpose()?;
         let mut items = Vec::with_capacity(ts.len());
@@ -305,6 +323,8 @@ impl Plan {
             shards,
             layouts: Vec::new(),
             outs,
+            range,
+            stream: Vec::new(),
             iq_weights: [(IqKind::Iq1S, 0.0), (IqKind::Iq2Xxs, 0.0)],
             host_weights: 0.0,
             bytes_in: 0,
@@ -326,10 +346,13 @@ impl Plan {
                 })
                 .collect();
             let layout = Layout::new(kv, decls).map_err(|e| Error::refused(e.to_string()))?;
-            p.out_file_bytes += layout.file_len();
+            if p.range.contains(&s) {
+                p.out_file_bytes += layout.file_len();
+            }
             p.layouts.push(layout);
         }
-        for it in &p.items {
+        for &i in p.shards[p.range.clone()].iter().flatten() {
+            let it = &p.items[i];
             let w = it.dims.iter().product::<u64>() as f64;
             match it.fate {
                 Fate::Convert(Target::Iq(k)) => {
@@ -348,11 +371,18 @@ impl Plan {
         Ok(p)
     }
 
-    /// The number of tensors converted.
+    /// The tensors of the shards this run writes, shard by shard in output order.
+    pub fn written(&self) -> impl Iterator<Item = &Item> {
+        self.shards[self.range.clone()]
+            .iter()
+            .flatten()
+            .map(|&i| &self.items[i])
+    }
+
+    /// The number of tensors this run converts.
     #[must_use]
     pub fn converted(&self) -> usize {
-        self.items
-            .iter()
+        self.written()
             .filter(|i| matches!(i.fate, Fate::Convert(_)))
             .count()
     }
@@ -377,8 +407,7 @@ impl Plan {
         };
         let host = (self.host_weights + if cpu { iq } else { 0.0 }) / host_rate;
         let copied: u64 = self
-            .items
-            .iter()
+            .written()
             .filter(|i| i.fate == Fate::Copy)
             .map(|i| i.bytes_in)
             .sum();
@@ -399,33 +428,65 @@ impl Plan {
     pub fn render(&self, a: &Args, free: Option<u64>, threads: usize) -> String {
         let mut s = String::new();
         let gb = |b: u64| b as f64 / 1e9;
+        let part = a.shards.map_or(String::new(), |r| {
+            format!(" (this run writes {})", r.label())
+        });
         let _ = writeln!(
             s,
-            "bloomery-quantize --plan: {} output shard(s), {} tensors, file type {:?}; source type, target type, bytes in -> out, fate",
+            "bloomery-quantize --plan: {} output shard(s){part}, {} tensors, file type {:?}; source type, target type, bytes in -> out, fate",
             self.shards.len(),
-            self.items.len(),
+            self.written().count(),
             a.ftype
         );
         if let Some(note) = &self.note {
             let _ = writeln!(s, "input: {note}");
         }
-        for item in &self.items {
-            let fate = match item.fate {
-                Fate::Convert(Target::Iq(_)) if a.cpu => "converted on the host",
-                Fate::Convert(Target::Iq(_)) => "converted on the card",
-                Fate::Convert(_) => "converted on the host",
-                Fate::Copy => "copied",
-            };
-            let _ = writeln!(
-                s,
-                "  {} {:?} -> {:?} [{}] {} -> {} B: {fate}",
-                item.name,
-                item.src,
-                item.dst,
-                plan_dims(&item.dims),
-                item.bytes_in,
-                item.bytes_out
-            );
+        for sh in self.range.clone() {
+            if self.shards.len() > 1 {
+                let _ = writeln!(
+                    s,
+                    "shard {}/{}: {} tensors, {:.2} GB: {}",
+                    sh + 1,
+                    self.shards.len(),
+                    self.shards[sh].len(),
+                    gb(self.layouts[sh].file_len()),
+                    self.outs[sh].display()
+                );
+            }
+            for &i in &self.shards[sh] {
+                let item = &self.items[i];
+                let fate = match item.fate {
+                    Fate::Convert(Target::Iq(_)) if a.cpu => "converted on the host",
+                    Fate::Convert(Target::Iq(_)) => "converted on the card",
+                    Fate::Convert(_) => "converted on the host",
+                    Fate::Copy => "copied",
+                };
+                // a tensor over the streaming size says how it goes through: in chunks of rows, or whole
+                let rows = item.slabs.rows * item.slabs.count;
+                let how = match self.stream.get(i) {
+                    Some(Some(chunk)) => format!(
+                        ", streamed in {} chunks of {chunk} rows",
+                        rows.div_ceil(*chunk as u64)
+                    ),
+                    Some(None)
+                        if item.bytes_in > a.stream.over
+                            && !matches!(item.fate, Fate::Convert(Target::Iq(_))) =>
+                    {
+                        ", read whole: its source reads no run of rows alone".to_string()
+                    }
+                    _ => String::new(),
+                };
+                let _ = writeln!(
+                    s,
+                    "  {} {:?} -> {:?} [{}] {} -> {} B: {fate}{how}",
+                    item.name,
+                    item.src,
+                    item.dst,
+                    plan_dims(&item.dims),
+                    item.bytes_in,
+                    item.bytes_out
+                );
+            }
         }
         let _ = writeln!(
             s,

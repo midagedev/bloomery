@@ -302,7 +302,7 @@ impl Safetensors {
         })
     }
 
-    /// Every tensor name, sorted.
+    /// Every tensor name of the shards opened, sorted.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
     }
@@ -464,6 +464,8 @@ pub struct Folder {
     shards: Vec<(String, Safetensors)>,
     /// A tensor's name to its shard.
     by_name: BTreeMap<String, usize>,
+    /// The tensors of shards [`Folder::open_part`] left unopened, by name, with the shard's file name.
+    unopened: BTreeMap<String, String>,
 }
 
 impl Folder {
@@ -564,6 +566,7 @@ impl Folder {
                 dir: dir.to_path_buf(),
                 shards,
                 by_name,
+                unopened: BTreeMap::new(),
             });
         }
         let mut files: Vec<String> = Vec::new();
@@ -602,6 +605,67 @@ impl Folder {
             dir: dir.to_path_buf(),
             shards,
             by_name,
+            unopened: BTreeMap::new(),
+        })
+    }
+
+    /// The folder `dir` with only the shards that hold `names` opened, each held to the index as [`Folder::open`]
+    /// holds every shard: for a run that reads some tensors of a folder whose other shards are not on this machine.
+    /// A name the index lacks is `Missing`; a shard that is not there or not whole is refused by its path; a read
+    /// of a tensor of a shard left unopened is refused naming that shard. A folder with no index has no shard
+    /// list to cut by and opens whole.
+    pub fn open_part(dir: &Path, names: &[&str]) -> Result<Folder, Error> {
+        let index_path = dir.join(Folder::INDEX);
+        if !index_path.exists() {
+            return Folder::open(dir);
+        }
+        let weights = Folder::weight_map(&index_path)?;
+        let mut files: Vec<&str> = Vec::new();
+        for &name in names {
+            let file = weights
+                .get(name)
+                .ok_or_else(|| Error::Missing(name.to_string()))?;
+            if !files.contains(&file.as_str()) {
+                files.push(file);
+            }
+        }
+        let shards = files
+            .iter()
+            .map(|&f| match Safetensors::open(&dir.join(f)) {
+                Ok(st) => Ok((f.to_owned(), st)),
+                Err(Error::Format(what)) => Err(bad(format!("{f}: {what}"))),
+                Err(e) => Err(e),
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut by_name = BTreeMap::new();
+        let mut unopened = BTreeMap::new();
+        for (name, file) in &weights {
+            match files.iter().position(|f| f == file) {
+                Some(at) => {
+                    if shards[at].1.entry(name).is_none() {
+                        return Err(bad(format!(
+                            "{name}: the index puts it in {file}, which does not hold it"
+                        )));
+                    }
+                    by_name.insert(name.clone(), at);
+                }
+                None => {
+                    unopened.insert(name.clone(), file.clone());
+                }
+            }
+        }
+        for (file, st) in &shards {
+            if let Some(name) = st.names().find(|n| weights.get(*n) != Some(file)) {
+                return Err(bad(format!(
+                    "{name}: in {file}, which the index does not name for it"
+                )));
+            }
+        }
+        Ok(Folder {
+            dir: dir.to_path_buf(),
+            shards,
+            by_name,
+            unopened,
         })
     }
 
@@ -654,6 +718,11 @@ impl Folder {
 
     /// The file name and file of the shard that holds `name`.
     fn shard(&self, name: &str) -> Result<&(String, Safetensors), Error> {
+        if let Some(file) = self.unopened.get(name) {
+            return Err(bad(format!(
+                "{name}: its shard {file} was left unopened: this folder was opened for other tensors only"
+            )));
+        }
         let &at = self
             .by_name
             .get(name)
@@ -1193,6 +1262,49 @@ mod tests {
         assert_eq!(f.names().collect::<Vec<_>>(), ["a", "b", "c"]);
         assert_eq!(f.raw("b").unwrap().bytes, b.as_slice());
         assert!(matches!(f.raw("d"), Err(Error::Missing(n)) if n == "d"));
+    }
+
+    /// `open_part` opens only the shards that hold the names asked for: a shard left out need not be there, a
+    /// tensor read from one is refused naming its shard, and a shard asked for that is missing is refused by its
+    /// path. Mutant (red at the first open): `open_part` opening every shard of the index, as `open` does.
+    #[test]
+    fn a_part_of_a_folder_opens_only_the_shards_it_is_asked_for() {
+        let d = Dir::new("part");
+        let a: Vec<u8> = (0..24u8).collect();
+        d.file("one.safetensors", &write(&[("a", "U16", &[3, 4], &a)]));
+        d.file(
+            "two.safetensors",
+            &write(&[("b", "U8", &[12], &[7; 12]), ("c", "F32", &[], &[0; 4])]),
+        );
+        d.index(&[
+            ("a", "one.safetensors"),
+            ("b", "two.safetensors"),
+            ("c", "two.safetensors"),
+        ]);
+        std::fs::remove_file(d.0.join("two.safetensors")).unwrap();
+        let f = Folder::open_part(&d.0, &["a"]).unwrap();
+        assert_eq!(f.raw("a").unwrap().bytes, a.as_slice());
+        assert_eq!(f.names().collect::<Vec<_>>(), ["a"]);
+        let e = f.raw("b").unwrap_err().to_string();
+        assert!(
+            e.contains("two.safetensors") && e.contains("unopened"),
+            "{e}"
+        );
+        assert!(matches!(f.raw("zz"), Err(Error::Missing(n)) if n == "zz"));
+        assert!(
+            Folder::open(&d.0).is_err(),
+            "the whole folder does not open without its shard"
+        );
+        let e = Folder::open_part(&d.0, &["a", "c"])
+            .err()
+            .expect("a shard asked for is missing")
+            .to_string();
+        assert!(e.contains("two.safetensors"), "{e}");
+        let e = Folder::open_part(&d.0, &["nope"])
+            .err()
+            .expect("a name the index lacks")
+            .to_string();
+        assert!(e.contains("nope"), "{e}");
     }
 
     /// An index that disagrees with its shards, a shard named by a path, a shard whose ranges

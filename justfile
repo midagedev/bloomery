@@ -797,7 +797,7 @@ lab-iq-quant-ref:
 # and --resume over a synthetic split set (the kept shards, a foreign shard's refusal, a failure's partial), and --fit's
 # selection, byte model and rules over a synthetic exaone-moe set (tests/fit.rs).
 gate-quantize:
-    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-quantize --lib --test check --test fit --test resolve --test rules --test resume'
+    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-quantize --lib --test check --test fit --test resolve --test rules --test resume --test stream'
 
 # The host K-quant rules, the K3 fixture's whole file and the resolved plan against ggml itself: the only proof that the GGUFs we publish
 # carry ggml's bytes. 2026-11-27: gate-quantize-oracle, gate-quantize-e2e and gate-quantize-plan became these lab recipes when no gate may read a live

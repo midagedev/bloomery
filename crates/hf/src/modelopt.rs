@@ -3226,6 +3226,59 @@ mod tests {
         );
     }
 
+    /// The rows of an MXFP8 row table are cut as a matrix's are: each run of rows, made as an MXFP8 matrix's part, is
+    /// that run of the table's whole bytes (a row is its blocks, scale beside values, whatever the rows around it), so a
+    /// table too large to hold is read a run of rows at a time. A part of a row table read as one stays refused.
+    #[test]
+    fn an_mxfp8_row_table_is_cut_in_rows_as_a_matrix_is() {
+        let (rows, k) = (5, 64);
+        let values: Vec<u8> = (0..rows * k)
+            .map(|i| (i * 37 % 256) as u8)
+            .map(|b| if b & 0x7F == 0x7F { b ^ 1 } else { b })
+            .collect();
+        let scales: Vec<u8> = (0..rows * 2).map(|i| (100 + i * 7) as u8).collect();
+        let st = Safetensors::parse(write(&[
+            ("m.weight", "F8_E4M3", &[rows, k][..], &values),
+            ("m.weight_scale", "U8", &[rows, 2][..], &scales),
+        ]))
+        .unwrap();
+        let p = Placed {
+            format: Format::Mxfp8,
+            companions: vec!["m.weight_scale".into()],
+        };
+        let get = |n: &str| st.raw(n);
+        let sources = [("m.weight", &p)];
+        let whole = normalize(get, &sources, Use::Rows).unwrap();
+        let row = 2 * 33;
+        assert_eq!(whole.bytes.len(), rows * row);
+        for at in [0..1, 1..4, 4..5, 0..5, 2..3] {
+            let part = normalize_part(
+                get,
+                &sources,
+                Use::Matrix(Plain::Bf16),
+                &[k as u64, rows as u64],
+                (1, at.start..at.end),
+            )
+            .unwrap();
+            assert_eq!(part.type_id, whole.type_id);
+            assert_eq!(part.dims, vec![k as u64, at.end - at.start]);
+            assert!(
+                part.bytes == whole.bytes[at.start as usize * row..at.end as usize * row],
+                "rows {at:?}"
+            );
+        }
+        let e = normalize_part(
+            get,
+            &sources,
+            Use::Rows,
+            &[k as u64, rows as u64],
+            (1, 0..1),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("is a row table, which is read whole"), "{e}");
+    }
+
     /// An MXFP4 weight moves into GGUF's MXFP4 blocks with every code and scale byte kept: block
     /// `(r, b)` is scale byte `[r, b]` then the 32 values of `[r, 32 b ..]`, values `j` and
     /// `j + 16` sharing a byte, so `dequant_row` gives each value as its E2M1 code times

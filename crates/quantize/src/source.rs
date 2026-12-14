@@ -26,6 +26,20 @@ pub trait Source: Sync {
     /// input does not hold is refused by name.
     fn read(&self, name: &str, bytes: Range<u64>) -> Result<Cow<'_, [u8]>>;
 
+    /// Whether bytes of whole rows of tensor `name` can be read without making the whole tensor first: a tensor
+    /// the run streams in chunks (see `Args::stream`) must answer true, and one that answers false is read whole.
+    fn reads_rows(&self, _name: &str) -> bool {
+        true
+    }
+
+    /// A run that writes only some output shards (`--shards`) reads only the tensors `names`: open what they are
+    /// made of and no more, so an input file none of them lives in need not be there, and refuse by name one they
+    /// live in that is not. Called once, before any read; nothing is written when it refuses. An input read whole
+    /// has nothing to open.
+    fn restrict(&self, _names: &[&str]) -> Result<()> {
+        Ok(())
+    }
+
     /// What the plan of this input rests on that a reader of it should know (a folder planned before
     /// all its shards are there); `None` for an input read whole.
     fn note(&self) -> Option<String> {

@@ -980,6 +980,143 @@ mod tests {
         assert!(e.contains("blk.20.attn_compressor_kv.weight"), "{e}");
     }
 
+    /// The 1017 folder's header over sparse shard bytes in `dir`, one shard a layer and one for the rest, with the
+    /// cut tokenizer's vocabulary (the embedding and the head as tall as it): everything `bloomery-quantize --hf`
+    /// reads of a folder but the bytes. Returns the shard files' names.
+    fn sparse_1017(dir: &std::path::Path) -> Vec<String> {
+        let files = json("deepseek-v4.1-flash-1017-tokenizer-files.json.gz");
+        let mut tok = files["tokenizer.json"].clone();
+        let last = tok["model"]["vocab"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(Json::as_u64)
+            .max()
+            .unwrap();
+        let vocab = last + 1;
+        tok["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|a| a["id"].as_u64().unwrap() < vocab);
+        let tokens = tokens_by_id(&tok, vocab as usize).unwrap();
+        let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let mut config = files["config.json"].clone();
+        config["text_config"]["vocab_size"] = serde_json::json!(vocab);
+        config["text_config"]["engram_compressed_vocab_size"] =
+            serde_json::json!(hf::engram::token_map(&tokens).1);
+        let mut entries = header_1017(|name| if name.starts_with("mtp.") { 128 } else { 384 });
+        for e in &mut entries {
+            if e.0 == "embed.weight" || e.0 == "head.weight" {
+                e.2[0] = vocab as usize;
+            }
+        }
+        let shard_of =
+            |name: &str| match name.strip_prefix("layers.").and_then(|r| r.split_once('.')) {
+                Some((l, _)) => format!("model-{:05}.safetensors", l.parse::<usize>().unwrap() + 1),
+                None => "model-rest.safetensors".to_string(),
+            };
+        type Entry = (String, safetensors::Dtype, Vec<usize>);
+        let mut by_file: BTreeMap<String, Vec<&Entry>> = BTreeMap::new();
+        for e in &entries {
+            by_file.entry(shard_of(&e.0)).or_default().push(e);
+        }
+        for (file, es) in &by_file {
+            let table: Vec<(&str, &str, &[usize], usize)> = es
+                .iter()
+                .map(|e| {
+                    (
+                        e.0.as_str(),
+                        e.1.name(),
+                        e.2.as_slice(),
+                        e.2.iter().product::<usize>() * e.1.size(),
+                    )
+                })
+                .collect();
+            let head = safetensors::header(&table);
+            let data: usize = table.iter().map(|t| t.3).sum();
+            let f = std::fs::File::create(dir.join(file)).unwrap();
+            std::io::Write::write_all(&mut &f, &head).unwrap();
+            f.set_len((head.len() + data) as u64).unwrap();
+        }
+        let map: serde_json::Map<String, Json> = entries
+            .iter()
+            .map(|e| (e.0.clone(), serde_json::json!(shard_of(&e.0))))
+            .collect();
+        let put = |name: &str, v: &Json| std::fs::write(dir.join(name), v.to_string()).unwrap();
+        put(
+            safetensors::Folder::INDEX,
+            &serde_json::json!({ "weight_map": map }),
+        );
+        put("config.json", &config);
+        put("tokenizer.json", &tok);
+        put("tokenizer_config.json", &files["tokenizer_config.json"]);
+        by_file.into_keys().collect()
+    }
+
+    /// The 1017 folder opens as the quantizer's input (`--hf`): the split `prepare` would write of it is planned from
+    /// its headers (the shard count at 48 GiB, every deepseek41 tensor in its name and dims) and the Engram tables
+    /// (MXFP8 row tables whose blocks hold their scales) are tensors of it. A run that writes a range of the shards
+    /// asks for the tensors of those (`restrict`): a file none of them lives in is left unopened, and one they live
+    /// in that is gone is refused by its path. Mutant (red at the open): the map out of `with_split_map`, which
+    /// refuses the folder by name as one with no split map.
+    #[test]
+    fn the_1017_folder_opens_as_the_quantizers_input() {
+        let dir = crate::test_support::temp_dir("ds41-quantize-source");
+        sparse_1017(&dir);
+        let input = quantize::cli::HfInput {
+            dir: dir.clone(),
+            arch: None,
+            drop: vec![],
+            shard_gib: 48,
+        };
+        let open = || crate::quantize_source::open(&input).unwrap_or_else(|e| panic!("{e}"));
+        let (source, near, far) = (open(), open(), open());
+        assert_eq!(source.architecture(), Some("deepseek41"));
+        let tensors = source.tensors();
+        let find = |name: &str| {
+            tensors
+                .iter()
+                .find(|(_, t)| t.name == name)
+                .unwrap_or_else(|| panic!("no tensor {name}"))
+        };
+        let (_, embd) = find("token_embd.weight");
+        assert_eq!((embd.ty, embd.dims[0]), (GgmlType::BF16, 5120));
+        let (_, engram) = find("blk.1.engram_embd.weight");
+        assert_eq!(engram.ty, GgmlType::MXFP8);
+        // An Engram table is a hundred GB: its rows are read a run at a time, never the whole table (a source that made
+        // the whole one to answer would ask the machine for it here).
+        assert!(
+            source.reads_rows(&engram.name),
+            "{}: the table is not read in rows",
+            engram.name
+        );
+        let (rows, rb) = (engram.dims[1], engram.nbytes / engram.dims[1]);
+        for (r0, r1) in [(0, 3), (rows / 2, rows / 2 + 1), (rows - 2, rows)] {
+            let got = source.read(&engram.name, r0 * rb..r1 * rb).unwrap();
+            assert_eq!(got.len() as u64, (r1 - r0) * rb, "rows {r0}..{r1}");
+        }
+        assert!(
+            source.shard_count() > 1,
+            "the folder is hundreds of GiB: {}",
+            source.shard_count()
+        );
+        assert!(tensors.iter().all(|(_, t)| !t.name.starts_with("mtp.")));
+        let of_layer = |l: usize| -> Vec<&str> {
+            tensors
+                .iter()
+                .filter(|(_, t)| t.name.starts_with(&format!("blk.{l}.")))
+                .map(|(_, t)| t.name.as_str())
+                .collect()
+        };
+        std::fs::remove_file(dir.join("model-00006.safetensors")).unwrap();
+        near.restrict(&of_layer(0)).unwrap();
+        let e = far.restrict(&of_layer(5)).unwrap_err().to_string();
+        assert!(e.contains("model-00006.safetensors"), "{e}");
+        let e = near.read("blk.1.attn_q_a.weight", 0..1).unwrap_err();
+        assert!(e.to_string().contains("model-00002.safetensors"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A token list that compresses to another count than the config's is refused by name.
     #[test]
     fn a_tokenizer_of_another_compressed_vocabulary_is_refused() {

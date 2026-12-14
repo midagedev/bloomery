@@ -43,6 +43,12 @@ usage:
                          (not read, not quantized again), a stale .partial is removed and written again, and a whole
                          file that is not this plan's shard (its length or its header differs) refuses the run by name;
                          a failure then leaves every whole shard in place
+  --shards A-B           with --keep-split: write only output shards A to B (1-based, inclusive; N alone is one shard).
+                         The plan is the whole set's, so each shard is byte for byte the one a full run writes; the
+                         other shards are neither read, written nor checked (--resume and the room check count only
+                         these), and with --hf only the input files these shards' tensors live in are opened. Two
+                         machines write the two halves, each from its own copy of the input; the shards are then
+                         copied into one directory (docs/quantize.md)
   --plan                 print every tensor's source and target type, bytes in and out, the derived wall and the
                          room needed; write nothing
   --llama-plan TSV       llama-quantize's own --dry-run plan (name TAB type TAB dims TAB bytes): every tensor's type,
@@ -72,7 +78,8 @@ naming that type.
 
 exit: 0 done; 1 a refusal, named (a source row that is not finite, an imatrix entry that is unusable, a type this
 quantizer does not write, too little room, a whole output shard that is not this plan's under --resume, a --check or
---llama-plan difference, a --fit budget no pick can meet); 64 a usage error; 66 a missing input file.";
+--llama-plan difference, a --fit budget no pick can meet); 64 a usage error (an --shards range past the plan's last
+shard included); 66 a missing input file.";
 
 /// A Hugging Face checkpoint folder as the input, with what `prepare` takes of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +121,75 @@ pub enum Fit {
     },
 }
 
+/// `--shards A-B`: the output shards a run writes, 1-based and inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardRange {
+    pub first: usize,
+    pub last: usize,
+}
+
+impl ShardRange {
+    /// `N` or `A-B`: whole numbers from 1, `A` not above `B`; anything else is `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<ShardRange> {
+        let number = |t: &str| -> Option<usize> {
+            if !t.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            t.parse().ok().filter(|&n| n >= 1)
+        };
+        let (first, last) = match text.split_once('-') {
+            Some((a, b)) => (number(a)?, number(b)?),
+            None => (number(text)?, number(text)?),
+        };
+        (first <= last).then_some(ShardRange { first, last })
+    }
+
+    /// `shard 2` or `shards 3-5`, as a log line names the range.
+    #[must_use]
+    pub fn label(self) -> String {
+        format!(
+            "shard{} {self}",
+            if self.first == self.last { "" } else { "s" }
+        )
+    }
+
+    /// The 0-based, half-open range of shard indices.
+    #[must_use]
+    pub fn indices(self) -> std::ops::Range<usize> {
+        self.first - 1..self.last
+    }
+}
+
+impl std::fmt::Display for ShardRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.first == self.last {
+            write!(f, "{}", self.first)
+        } else {
+            write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
+/// How a source tensor too large to hold is read, converted and written a chunk of rows at a time: one whose bytes
+/// exceed `over` goes through in chunks of about `chunk` source bytes (whole rows, whole experts of a stack), the
+/// memory a tensor takes being a few chunks. Not on the command line: the defaults hold for any machine, and the
+/// tests shrink them. A tensor under `over` is read, converted and written whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stream {
+    pub over: u64,
+    pub chunk: u64,
+}
+
+impl Default for Stream {
+    fn default() -> Stream {
+        Stream {
+            over: 16 << 30,
+            chunk: 1 << 30,
+        }
+    }
+}
+
 /// The arguments of a run.
 #[derive(Debug, Clone)]
 pub struct Args {
@@ -127,6 +203,10 @@ pub struct Args {
     pub allow_requantize: bool,
     pub keep_split: bool,
     pub resume: bool,
+    /// `--shards A-B`: the run writes these output shards of the whole plan and no others.
+    pub shards: Option<ShardRange>,
+    /// The size past which a host-converted or copied tensor streams in chunks.
+    pub stream: Stream,
     pub llama_plan: Option<PathBuf>,
     pub plan: bool,
     pub check: usize,
@@ -140,6 +220,10 @@ pub struct Args {
 
 /// What the command line asks for.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value a process, the run's arguments parsed once; boxing them changes every caller's pattern"
+)]
 pub enum Parsed {
     Help,
     Version,
@@ -171,7 +255,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed> {
     let (mut check, mut card, mut batch) = (0usize, None, 32usize);
     let (mut hf, mut hf_arch, mut hf_drop, mut hf_gib) = (None, None, Vec::new(), None);
     let (mut ladder, mut group, mut budget) = (false, None, None);
-    let (mut table, mut fit_out, mut only) = (None, None, None);
+    let (mut table, mut fit_out, mut only, mut shards) = (None, None, None, None);
     while let Some(a) = it.next() {
         let value = |it: &mut dyn Iterator<Item = String>| {
             it.next().ok_or_else(|| usage(format!("{a} needs a value")))
@@ -220,6 +304,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed> {
                 only = Some(p.into_boxed_str());
             }
             "--resume" => resume = true,
+            "--shards" => {
+                let v = value(&mut it)?;
+                shards = Some(ShardRange::parse(&v).ok_or_else(|| {
+                    usage(format!(
+                        "--shards {v:?}: a shard number N or a range A-B of whole numbers from 1, A not above B"
+                    ))
+                })?);
+            }
             "--plan" => plan = true,
             "--cpu" => cpu = true,
             "--check" => {
@@ -294,6 +386,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed> {
             "--resume resumes an output shard at a time: it takes --keep-split (one output file has nothing to resume)",
         ));
     }
+    if shards.is_some() && !keep {
+        return Err(usage(
+            "--shards writes some of the output shards: it takes --keep-split (one output file has no shards to choose from)",
+        ));
+    }
     let fit = match (ladder, budget, table, fit_out) {
         (false, None, None, None) => {
             if group.is_some() {
@@ -327,9 +424,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed> {
             "--only writes one patch file of some tensors: it takes no --keep-split, --resume, --llama-plan, --fit or --fit-ladder",
         ));
     }
-    if fit.is_some() && (check > 0 || resume || llama_plan.is_some()) {
+    if fit.is_some() && (check > 0 || resume || llama_plan.is_some() || shards.is_some()) {
         return Err(usage(
-            "--fit and --fit-ladder write no tensor: they take no --check, --resume or --llama-plan",
+            "--fit and --fit-ladder write no tensor: they take no --check, --resume, --llama-plan or --shards",
         ));
     }
     let plan = plan || fit.is_some();
@@ -348,6 +445,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed> {
         allow_requantize: allow,
         keep_split: keep,
         resume,
+        shards,
+        stream: Stream::default(),
         llama_plan,
         plan,
         check,
@@ -573,5 +672,65 @@ mod tests {
             assert_eq!(e.status(), 64, "{bad:?}: {e}");
             assert!(e.to_string().contains("--keep-split"), "{bad:?}: {e}");
         }
+    }
+
+    /// `--shards` takes a shard number or a range, 1-based and inclusive, and reads back as typed.
+    /// Mutant (red at the range): `indices` as `first..last`, one shard short at the front.
+    #[test]
+    fn shards_take_a_number_or_a_range_and_keep_split() {
+        for (text, first, last) in [("3", 3, 3), ("1-5", 1, 5), ("2-2", 2, 2), ("12-30", 12, 30)] {
+            let Parsed::Run(a) =
+                run(&["in", "out", "q4_k_m", "--keep-split", "--shards", text]).unwrap()
+            else {
+                panic!("a run")
+            };
+            let r = a.shards.expect("the range");
+            assert_eq!((r.first, r.last), (first, last), "{text}");
+            assert_eq!(r.indices(), first - 1..last, "{text}: 0-based, half-open");
+        }
+        let r = ShardRange::parse("4-6").unwrap();
+        assert_eq!(
+            (r.to_string(), r.label()),
+            ("4-6".into(), "shards 4-6".into())
+        );
+        let r = ShardRange::parse("5-5").unwrap();
+        assert_eq!((r.to_string(), r.label()), ("5".into(), "shard 5".into()));
+        let Parsed::Run(a) = run(&["in", "out", "q4_k_m", "--keep-split"]).unwrap() else {
+            panic!("a run")
+        };
+        assert_eq!(a.shards, None);
+    }
+
+    /// A malformed `--shards`, one without `--keep-split` and one beside a `--fit` mode are usage errors that name
+    /// the flag. Mutant (red at the missing `--keep-split`): the check out of `parse`.
+    #[test]
+    fn shards_refusals_are_usage_errors() {
+        for bad in [
+            &["in", "out", "q4_k_m", "--keep-split", "--shards", "0"][..],
+            &["in", "out", "q4_k_m", "--keep-split", "--shards", "3-2"],
+            &["in", "out", "q4_k_m", "--keep-split", "--shards", "1-"],
+            &["in", "out", "q4_k_m", "--keep-split", "--shards", "-1"],
+            &["in", "out", "q4_k_m", "--keep-split", "--shards", "a"],
+            &["in", "out", "q4_k_m", "--keep-split", "--shards", "1-2-3"],
+            &["in", "out", "q4_k_m", "--keep-split", "--shards", ""],
+            &["in", "out", "q4_k_m", "--keep-split", "--shards"],
+            &["in", "out", "q4_k_m", "--shards", "1-2"],
+            &["--hf", "dir", "out", "q4_k_m", "--shards", "2"],
+            &[
+                "in",
+                "out",
+                "q4_k_m",
+                "--keep-split",
+                "--shards",
+                "1",
+                "--fit-ladder",
+            ],
+        ] {
+            let e = run(bad).unwrap_err();
+            assert_eq!(e.status(), 64, "{bad:?}: {e}");
+            assert!(e.to_string().contains("--shards"), "{bad:?}: {e}");
+        }
+        let e = run(&["in", "out", "q4_k_m", "--shards", "1-2"]).unwrap_err();
+        assert!(e.to_string().contains("--keep-split"), "{e}");
     }
 }

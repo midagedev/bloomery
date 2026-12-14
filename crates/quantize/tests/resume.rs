@@ -1,7 +1,9 @@
-//! `--resume`'s contracts over a synthetic three-shard set, host only (`--cpu`), no card and no
-//! oracle: a shard an earlier run of the same plan finished is kept and the finished set is
-//! byte-identical to one pass; a whole file that is not this plan's shard is refused by name and
-//! left in place; a failure keeps every whole shard and removes the `.partial` it was writing.
+//! `--resume`'s and `--shards`'s contracts over a synthetic three-shard set, host only (`--cpu`), no
+//! card and no oracle: a shard an earlier run of the same plan finished is kept and the finished set
+//! is byte-identical to one pass; a whole file that is not this plan's shard is refused by name and
+//! left in place; a failure keeps every whole shard and removes the `.partial` it was writing; a
+//! range of shards writes exactly those shards, byte for byte the full run's, reads and checks no
+//! other, and two complementary ranges make the full set.
 
 mod common;
 
@@ -171,9 +173,24 @@ fn run_with(
     fail: &[&str],
     backend: &mut dyn quantize::Backend,
 ) -> (Result<Summary>, Vec<String>) {
+    run_range(first, out, resume, None, fail, backend)
+}
+
+/// [`run_with`] under `--shards RANGE` when given: the plan's refusal comes back as the run's.
+fn run_range(
+    first: &Path,
+    out: &Path,
+    resume: bool,
+    shards: Option<&str>,
+    fail: &[&str],
+    backend: &mut dyn quantize::Backend,
+) -> (Result<Summary>, Vec<String>) {
     let mut argv = vec!["--cpu".to_string(), "--keep-split".to_string()];
     if resume {
         argv.push("--resume".to_string());
+    }
+    if let Some(r) = shards {
+        argv.extend(["--shards".to_string(), r.to_string()]);
     }
     argv.extend([
         first.display().to_string(),
@@ -192,9 +209,9 @@ fn run_with(
             names: fail.iter().map(|n| (*n).to_string()).collect(),
         })
     };
-    let prep = quantize::run::prepare_from(&a, set).unwrap();
     let mut log = Vec::new();
-    let r = quantize::run(&a, prep, backend, &mut |l: &str| log.push(l.to_string()));
+    let r = quantize::run::prepare_from(&a, set)
+        .and_then(|prep| quantize::run(&a, prep, backend, &mut |l: &str| log.push(l.to_string())));
     (r, log)
 }
 
@@ -394,5 +411,422 @@ fn a_failure_under_resume_keeps_whole_shards_and_removes_the_partial() {
         log.contains(&format!("  shard 1/3: kept {}", outs(&dir)[0].display())),
         "the finished shard is the kept one"
     );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The tensors of output shards `shards` (0-based, half-open) of the synthetic set.
+fn names_of(shards: std::ops::Range<usize>) -> Vec<&'static str> {
+    SHARDS[shards]
+        .iter()
+        .flat_map(|s| s.iter().map(|&(n, _)| n))
+        .collect()
+}
+
+/// A whole run of the synthetic set into a new directory `work/<tag>`: the directory and the bytes of its shards.
+fn whole_run(work: &Path, first: &Path, tag: &str) -> (PathBuf, Vec<Vec<u8>>) {
+    let dir = work.join(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    run(first, &dir.join("set"), false, &[]).0.unwrap();
+    let bytes = outs(&dir)
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect();
+    (dir, bytes)
+}
+
+/// The names of the files under `dir`, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// `--shards RANGE` writes exactly the range's shards, each the bytes of the same shard of a full run, and the
+/// directory holds nothing else (no `.partial`). The tensors of every other shard refuse their reads, so a green run
+/// proves none was read, over the host path and over the card-like backend, whose host-ahead thread would otherwise
+/// convert them in the writer's place. Mutants, each red here: the range's start off by one (`ShardRange::indices` as
+/// `first..last`, which writes shards 2 and 3 for `--shards 1-2`), and the host-ahead list not cut to the range
+/// (`write_all` filtering on `!keep[s]` alone: "--shards 2 (card-like true): token_embd.weight: this read is what the
+/// test refuses").
+#[test]
+fn a_range_writes_exactly_its_shards_and_reads_no_other() {
+    let work = scratch("shards-range");
+    let first = synth_set(&work);
+    let (_, want) = whole_run(&work, &first, "full");
+    for (text, range) in [
+        ("1-2", 0..2),
+        ("2", 1..2),
+        ("3", 2..3),
+        ("2-3", 1..3),
+        ("1-3", 0..3),
+        ("1", 0..1),
+    ] {
+        let outside: Vec<&str> = names_of(0..range.start)
+            .into_iter()
+            .chain(names_of(range.end..3))
+            .collect();
+        for card_like in [false, true] {
+            let dir = work.join(format!("r{text}-{card_like}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut host = quantize::host::HostBackend::new();
+            let backend: &mut dyn quantize::Backend = if card_like {
+                &mut CardLikeBackend
+            } else {
+                &mut host
+            };
+            let (r, log) = run_range(
+                &first,
+                &dir.join("set"),
+                false,
+                Some(text),
+                &outside,
+                backend,
+            );
+            let s = r.unwrap_or_else(|e| panic!("--shards {text} (card-like {card_like}): {e}"));
+            let files: Vec<PathBuf> = outs(&dir)[range.clone()].to_vec();
+            assert_eq!(s.files, files, "--shards {text}: the shards written");
+            assert_eq!(
+                listing(&dir),
+                files
+                    .iter()
+                    .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+                "--shards {text}: the directory holds the range's shards and nothing else"
+            );
+            for (i, f) in range.clone().zip(&files) {
+                assert_eq!(
+                    std::fs::read(f).unwrap(),
+                    want[i],
+                    "--shards {text}: shard {} differs from the full run's",
+                    i + 1
+                );
+            }
+            let n_quantized = SHARDS[range.clone()]
+                .iter()
+                .flat_map(|s| s.iter())
+                .filter(|&&(_, dims)| dims.len() > 1)
+                .count();
+            assert_eq!(
+                (s.quantized, s.host_weights),
+                (n_quantized, 512.0 * n_quantized as f64),
+                "--shards {text}: only the range's tensors were converted"
+            );
+            let label = if range.len() == 1 {
+                format!("shard {text}")
+            } else {
+                format!("shards {text}")
+            };
+            assert_eq!(
+                log.last().map(String::as_str),
+                Some(
+                    format!(
+                        "bloomery-quantize: {} shard(s) written, 0 kept ({label} of 3)",
+                        files.len()
+                    )
+                    .as_str()
+                ),
+                "the summary line names the range"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Two machines, each with its own copy of the input, write the two halves of the set into two directories, and
+/// the shards put into one directory are the full run's: every shard equal to the bytes of one pass (a byte
+/// comparison, which holds what a sha256 per shard holds and more), in both ways of cutting the set in two. Mutant
+/// (red at the first half's count): the range's start off by one, as above.
+#[test]
+fn two_complementary_ranges_equal_one_full_run() {
+    let work = scratch("shards-halves");
+    let first = synth_set(&work);
+    let (_, want) = whole_run(&work, &first, "full");
+    let copy = work.join("copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    for e in std::fs::read_dir(first.parent().unwrap()).unwrap() {
+        let p = e.unwrap().path();
+        std::fs::copy(&p, copy.join(p.file_name().unwrap())).unwrap();
+    }
+    let second_first = copy.join(first.file_name().unwrap());
+    for (a, b) in [("1-2", "3"), ("1", "2-3")] {
+        let (x, y, joined) = (
+            work.join(format!("x-{a}")),
+            work.join(format!("y-{b}")),
+            work.join(format!("z-{a}")),
+        );
+        for d in [&x, &y, &joined] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let r1 = run_range(
+            &first,
+            &x.join("set"),
+            false,
+            Some(a),
+            &[],
+            &mut CardLikeBackend,
+        )
+        .0;
+        let r2 = run_range(
+            &second_first,
+            &y.join("set"),
+            false,
+            Some(b),
+            &[],
+            &mut CardLikeBackend,
+        )
+        .0;
+        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+        assert_eq!(
+            r1.files.len() + r2.files.len(),
+            3,
+            "the halves are the three shards"
+        );
+        for f in r1.files.iter().chain(&r2.files) {
+            std::fs::copy(f, joined.join(f.file_name().unwrap())).unwrap();
+        }
+        let got: Vec<Vec<u8>> = outs(&joined)
+            .iter()
+            .map(|p| std::fs::read(p).unwrap())
+            .collect();
+        assert_eq!(got, want, "--shards {a} and {b} make the full run's set");
+        // the joined directory is a set a `--resume` run keeps whole
+        let (r, _) = run(&first, &joined.join("set"), true, &[]);
+        assert_eq!(
+            r.unwrap().kept,
+            3,
+            "--resume keeps every shard of the joined set"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Under `--shards` `--resume` classifies only the range: a whole shard of the plan is kept, a stale `.partial` is
+/// removed and written again, and a foreign file or a stale `.partial` of a shard outside the range is not looked at
+/// and not touched; a foreign file inside the range refuses the run by name, with nothing removed. Without
+/// `--resume` an existing output outside the range is no refusal and one inside is. Mutants, each red here:
+/// `kept_whole` over every shard (refuses the foreign shard 3 of a run that writes shards 1 and 2), `check_absent`
+/// over every output (refuses shard 1 of a run that writes shard 2), `resume_states` over every shard (removes the
+/// stale partial of shard 3).
+#[test]
+fn resume_and_absence_look_only_at_the_range() {
+    let work = scratch("shards-resume");
+    let first = synth_set(&work);
+    let (full, want) = whole_run(&work, &first, "full");
+    let dir = work.join("out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = outs(&dir);
+    std::fs::copy(&outs(&full)[0], &files[0]).unwrap();
+    let junk = vec![0xAB_u8; 77];
+    std::fs::write(&files[2], &junk).unwrap();
+    let partial = |i: usize| PathBuf::from(format!("{}.partial", files[i].display()));
+    std::fs::write(partial(1), b"stale").unwrap();
+    std::fs::write(partial(2), b"stale").unwrap();
+    let outside = names_of(2..3);
+
+    let (r, log) = run_range(
+        &first,
+        &dir.join("set"),
+        true,
+        Some("1-2"),
+        &outside,
+        &mut CardLikeBackend,
+    );
+    let s = r.unwrap();
+    assert_eq!(
+        (s.files, s.kept),
+        (vec![files[1].clone()], 1),
+        "shard 1 kept, shard 2 written"
+    );
+    assert!(
+        log.contains(&format!("  removed stale {}", partial(1).display())),
+        "the range's stale partial is removed and named"
+    );
+    assert!(
+        log.last().is_some_and(|l| l == "bloomery-quantize: 1 shard(s) written, 1 kept (shards 1-2 of 3)"),
+        "{:?}",
+        log.last()
+    );
+    assert_eq!(std::fs::read(&files[1]).unwrap(), want[1]);
+    assert_eq!(
+        std::fs::read(&files[2]).unwrap(),
+        junk,
+        "the foreign shard 3 is not touched"
+    );
+    assert!(
+        partial(2).exists(),
+        "the stale partial of shard 3 stays: it is not this run's"
+    );
+    assert!(!partial(1).exists());
+
+    // a foreign file inside the range: refused by name, nothing removed
+    let (r, _) = run_range(
+        &first,
+        &dir.join("set"),
+        true,
+        Some("3"),
+        &[],
+        &mut CardLikeBackend,
+    );
+    let e = r.unwrap_err();
+    assert_eq!(e.status(), 1, "{e}");
+    assert!(
+        e.to_string()
+            .contains(files[2].display().to_string().as_str()),
+        "{e}"
+    );
+    assert_eq!(
+        std::fs::read(&files[2]).unwrap(),
+        junk,
+        "the refusal removed nothing"
+    );
+    assert!(partial(2).exists(), "the refusal removed no partial");
+
+    // without --resume: shard 1 and the foreign shard 3 exist; shard 2 is the range
+    std::fs::remove_file(&files[1]).unwrap();
+    std::fs::remove_file(partial(2)).unwrap();
+    let (r, _) = run_range(
+        &first,
+        &dir.join("set"),
+        false,
+        Some("2"),
+        &outside,
+        &mut CardLikeBackend,
+    );
+    assert_eq!(
+        r.unwrap().files,
+        vec![files[1].clone()],
+        "an output outside the range is no refusal"
+    );
+    assert_eq!(std::fs::read(&files[2]).unwrap(), junk);
+    let (r, _) = run_range(
+        &first,
+        &dir.join("set"),
+        false,
+        Some("1-2"),
+        &outside,
+        &mut CardLikeBackend,
+    );
+    let e = r.unwrap_err().to_string();
+    assert!(
+        e.contains(files[0].display().to_string().as_str()) && e.contains("not overwritten"),
+        "{e}"
+    );
+    assert_eq!(
+        std::fs::read(&files[1]).unwrap(),
+        want[1],
+        "a refusal leaves the shard it found"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The room a range needs is the range's shards' bytes: the plan's figure is the sum of the layouts of the range,
+/// which is the length of the files a range run writes, and the whole set's under no range. A failed range run removes
+/// what it made and no file outside the range. Mutant (red at the figure): `out_file_bytes` summed over every
+/// layout (5856 B for `--shards 2`, whose shard is 1344 B).
+#[test]
+fn the_range_counts_only_its_own_bytes_and_a_failure_is_clean() {
+    let work = scratch("shards-room");
+    let first = synth_set(&work);
+    let (full, want) = whole_run(&work, &first, "full");
+    let plan = |shards: Option<&str>| {
+        let mut argv = vec!["--cpu", "--keep-split", "--plan"];
+        argv.extend(shards.iter().flat_map(|r| ["--shards", *r]));
+        let first_s = first.display().to_string();
+        let out = full.join("set").display().to_string();
+        argv.extend([first_s.as_str(), out.as_str(), "Q8_0"]);
+        let Parsed::Run(a) = parse(argv.iter().map(|s| (*s).to_string())).unwrap() else {
+            panic!("a run");
+        };
+        let set = Box::new(SplitSource(gguf::Split::open(&first).unwrap()));
+        quantize::run::prepare_from(&a, set).unwrap().plan
+    };
+    let len = |i: usize| want[i].len() as u64;
+    assert_eq!(plan(None).out_file_bytes, len(0) + len(1) + len(2));
+    for (text, range) in [("2", 1..2), ("1-2", 0..2), ("2-3", 1..3)] {
+        let p = plan(Some(text));
+        assert_eq!(
+            p.out_file_bytes,
+            range.clone().map(len).sum::<u64>(),
+            "--shards {text}: the room is the range's"
+        );
+        assert_eq!(p.layouts.len(), 3, "the plan keeps every shard's layout");
+        assert_eq!(p.range, range);
+    }
+
+    let dir = work.join("out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = outs(&dir);
+    std::fs::copy(&outs(&full)[2], &files[2]).unwrap();
+    let (r, _) = run_range(
+        &first,
+        &dir.join("set"),
+        false,
+        Some("1-2"),
+        &["blk.1.ffn_up.weight"],
+        &mut CardLikeBackend,
+    );
+    assert!(r.is_err(), "the run fails on the refused read");
+    assert_eq!(
+        listing(&dir),
+        [files[2].file_name().unwrap().to_string_lossy().into_owned()],
+        "only shard 3, which the run does not own, is left"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Every refusal of `--shards` is by name: a malformed value and a missing `--keep-split` are usage errors at the
+/// command line, a range past the plan's last shard one at the plan, each exit 64, and nothing is written.
+/// Mutant (red at the range past the plan): the bound of `Plan::build` as `r.last > n_split + 1`, which lets
+/// `--shards 4` through.
+#[test]
+fn the_shards_refusals_are_by_name() {
+    let work = scratch("shards-refuse");
+    let first = synth_set(&work);
+    let base = |extra: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = [
+            "--cpu",
+            first.to_str().unwrap(),
+            work.join("out/set").to_str().unwrap(),
+            "Q8_0",
+        ]
+        .map(String::from)
+        .into();
+        v.extend(extra.iter().map(|s| (*s).to_string()));
+        v
+    };
+    for extra in [&["--shards", "1-2"][..], &["--shards"]] {
+        let e = parse(base(extra)).unwrap_err();
+        assert_eq!(e.status(), 64, "{extra:?}: {e}");
+        assert!(e.to_string().contains("--shards"), "{extra:?}: {e}");
+    }
+    let e = parse(base(&["--shards", "1-2"])).unwrap_err().to_string();
+    assert!(e.contains("--keep-split"), "{e}");
+    for bad in ["0", "0-2", "3-2", "x", "1-", "-2", "1-2-3", "+1", ""] {
+        let e = parse(base(&["--keep-split", "--shards", bad])).unwrap_err();
+        assert_eq!(e.status(), 64, "{bad:?}: {e}");
+        assert!(e.to_string().contains("--shards"), "{bad:?}: {e}");
+    }
+    std::fs::create_dir_all(work.join("out")).unwrap();
+    for bad in ["4", "2-4", "4-5"] {
+        let (r, _) = run_range(
+            &first,
+            &work.join("out/set"),
+            false,
+            Some(bad),
+            &[],
+            &mut CardLikeBackend,
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.status(), 64, "{bad}: {e}");
+        let t = e.to_string();
+        assert!(
+            t.contains(&format!("--shards {bad}")) && t.contains("3 output shard(s)"),
+            "{t}"
+        );
+        assert!(listing(&work.join("out")).is_empty(), "nothing was written");
+    }
     let _ = std::fs::remove_dir_all(&work);
 }
