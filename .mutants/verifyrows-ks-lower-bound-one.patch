@@ -1,0 +1,11 @@
+--- a/crates/gpu-gates/src/bin/bench_verify_rows.rs
++++ b/crates/gpu-gates/src/bin/bench_verify_rows.rs
+@@ -117,7 +117,7 @@
+         if ks.is_empty() {
+             return Err("--ks names no row count".into());
+         }
+-        if let Some(k) = ks.iter().find(|&&k| !(2..=MAX_K).contains(&k)) {
++        if let Some(k) = ks.iter().find(|&&k| !(1..=MAX_K).contains(&k)) {
+             return Err(format!(
+                 "--ks {k}: a verify unit holds 2 to {MAX_K} rows (the captured pass takes 2..={MAX_PASS_ROWS}, \
+                  the wide arm {WIDE_FROM}..={MAX_K})"

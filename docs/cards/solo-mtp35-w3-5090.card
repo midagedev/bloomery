@@ -1,0 +1,36 @@
+# solo-mtp35-w3-5090: the dense Qwen3.8-27B's in-file MTP draft at width 3 (round mtp35own) against plain on the RTX 5090,
+# with width 1 (the base tree 402e7211b) as a co-row. Cells (solo-cv32, 5090, measured): step 11.322 ms, c_v(2) 1.128,
+# c_v(4) 1.230 at depth 512. A draft row is 1,306.3 MB at the step's own walk rate (16.5 GB in 11.32 ms) = 0.90 ms = 0.079
+# step, 0.063 of it the head [derived]. A window as solo-mtp35-w3 priced it: c_v(4) + 0.016 E + 0.063 + 0.158 + 0.04..0.021
+# (E + 2) = 1.54..1.63 steps; E = 3.0 (the GB10's depth-4096 counters) -> +84..+95 %, E = 3.56 (a = 0.922 a row) -> +118..
+# +131 % [derived]. On this card a row is 0.9 ms, so the eager chain's host enqueue is no longer hidden: the band's floor
+# is taken down to +70.
+kind: ab
+question: does the 27B decode faster under its in-file MTP draft at width 3 than plain on the RTX 5090, at the speed the
+  four-row verify and the draft's rows say?
+term: tok/s (timings.predicted_per_second) @ depth 512 prose, qwen38d bloomery-serve at its serving defaults and
+  BLOOMERY_MTP_WIDTH=fixed, BLOOMERY_DRAFT=mtp against BLOOMERY_DRAFT=off (same binary), RTX 5090; BLOOMERY_MTP_WIDTH=cost,
+  the base tree's width-1 mtp and the depth 4096 rows are co-rows
+unit: %
+predict: 70..131
+rounds: 4
+condition: one lease, BLOOMERY_MODEL=qwen38d, the 5090 alone; no row is [cpu-busy], [other-busy] or [cold];
+  DEPTH_SERVE_AFTER prints each arm group's spec_decode totals and by-depth counters
+decide-in: width 3 pays on the reference card; the PR carries this card; the next terms are the chooser against fixed
+  and the own rows' head
+decide-below: under +70 %: the chain's eager launches or the own rows' head cost more than their bytes on this card:
+  one nsys window of a drafted window before anything else
+decide-above: over +131 %: the acceptance a row is above 0.922 on this reply or c_v(4) is under 1.23: read the counters
+# Outcome (2026-12-14, RTX 5090 on ws, driver 615.71.09, depth-serve under the lease, 4 rounds, 32 servers, tree 402e7211b +
+#  round mtp35own uncommitted against the base tree 402e7211b; DEPTH_SERVE_SERVER_ARGS=--no-mmproj (a projector sits beside
+#  the file on ws and a media load refuses the MTP draft); the default ctx fitted 212992 without the draft and 196608 with
+#  it. One row of four was [cpu-busy] on five of the eight arms (peer builds on the host), against the card's condition;
+#  no row other-busy or cold):
+#  D 512: off 88.52 tok/s; width 3 fixed 188.45, +112.89 % +- 3.34 %; width 3 cost (the unset default) 162.18, +83.21 % +-
+#  9.33 %; width 1 (base tree) 129.94, +46.79 % +- 0.21 %. D 4096: off 86.10; fixed 153.82, +78.64 % +- 0.43 %; cost 142.89,
+#  +65.96 % +- 2.27 %; width 1 120.87, +40.38 % +- 0.18 %.
+#  In the band: decide-in. Width 3 fixed over width 1: +45.0 % at D 512, +27.3 % at D 4096; the default (cost) over width
+#  1: +24.8 % and +18.2 % [derived from the means]. cost against fixed: -13.9 % and -7.1 % [derived].
+#  Counters (D 4096, one reply): fixed 43 windows, kept through depth 1 / 2 / 3 = 34 / 28 / 24 (the GB10's numbers: the
+#  walk is the same); cost drafted 44 / 36 / 28 a depth and kept 35 / 25 / 17.
+#  pp at D 4096 reads -0.43 % under the draft, at another fitted ctx (196608 against 212992): not the same load.

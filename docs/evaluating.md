@@ -48,6 +48,23 @@ A checklist for a person or a coding agent (Claude Code, Codex) who wants to run
 `AGENTS.md`, the `justfile`'s `gate-*` recipes and `tools/` are the development contract. They need a card, the
 model files and the reference dumps, and they are not a test suite for an evaluator.
 
+## Verify cost (`bench_verify_rows`)
+
+How much one verify pass of `k` rows costs against one plain decode step on the dense Qwen3.8-27B (`qwen35`) at batch 1,
+`c_v(k)` = the unit's median wall / the step's, at seeded depths 6 / 1024 / 4096. It decides how wide a block drafter may
+verify on your card. `k` = 2..8 runs the captured `step_rows` pass, `k` = 9..16 the wide (GEMM) arm, eager; the wide unit
+reads its last row's argmax only, so it leaves out the per-row heads of a real verify.
+
+    BLOOMERY_REF_MODEL=<the Qwen3.8-27B .gguf> just bench-verify-rows                      # every k, three depths
+    BLOOMERY_REF_MODEL=<...> just bench-verify-rows --depths 1024 --ks 2,4,8,16            # a subset
+
+On a one-card machine run it under `tools/box.sh`'s local mode (`BLOOMERY_BOX_LOCAL=1`), which takes the lease in
+`BLOOMERY_LOCK_DIR`; the recipe carries its prediction card (`docs/cards/dspine-verify-k.card`). The `verify rows`
+records give the median, least and greatest wall, the spread and `c_v` for every cell, and the `verify witness`
+records the card's name, SM clock and clock-event mask before and after each depth. A pull request or an issue that
+quotes them adds `CONTRIBUTING.md`'s evidence list: the `nvidia-smi` line (card and driver), both commits, the model
+file, and the command with its output.
+
 ## Help wanted: hardware we have not run
 
 We test on Ampere cards (RTX 3090, RTX A6000, RTX 3060) and one AMD CPU. The maintainer's workstation is one RTX 5090

@@ -1,0 +1,11 @@
+--- a/crates/gpu-gates/src/bin/bench_verify_rows.rs
++++ b/crates/gpu-gates/src/bin/bench_verify_rows.rs
+@@ -145,7 +145,7 @@
+         }
+         let deepest = depths.iter().copied().max().unwrap_or(0);
+         let ctx = ctx.unwrap_or(deepest + widest);
+-        match depths.iter().find(|&&d| d + widest > ctx) {
++        match depths.iter().find(|&&d| d > ctx) {
+             Some(d) => Err(format!(
+                 "depth {d} plus a unit of {widest} rows is {} positions, past the plan's context of {ctx}; \
+                  raise --ctx or drop the depth",

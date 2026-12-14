@@ -771,10 +771,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               seat `mtp` serves the file's own next-token layer (`blk.N`, `N` the trunk's layer \
               count: full attention with the trunk's shapes and the trunk's feed-forward kind, \
               the routed experts and shared expert of a qwen35moe file or the dense block of a \
-              qwen35 one) through a two-row window on a whole-card load of one slot, refused by \
-              name beside media, a placed load, several slots, a store too short for one window \
-              and a file with no usable layer (stripped, absent, unshaped, a dense tail with no \
-              feed-forward tensor, or a tail the reader refuses by tensor), never served plain \
+              qwen35 one), its chain proposing up to three ids (the layer's own rows after the \
+              first), through a window of up to four rows on a whole-card load of one slot, \
+              refused by name beside media, a placed load, several slots, a store too short for \
+              one window and a file with no usable layer (stripped, absent, unshaped, a dense \
+              tail with no feed-forward tensor, or a tail the reader refuses by tensor), never \
+              served plain \
               with a record; unset drafts it under the same conditions (`--place a`, no route \
               trace, one slot, a window that fits `--ctx`) and runs the plain path otherwise, \
               the `load draft=off (<why>)` record naming why, and yields to the context as the \

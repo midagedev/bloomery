@@ -1,0 +1,23 @@
+# DSpine R0b: what one verify pass of k rows costs against one plain step on the dense Qwen3.8-27B (qwen35, Body35), batch 1.
+# The pass reads the weights once whatever its row count, so c_v(k) is 1 plus the compute and per-row terms that no longer
+# hide under the weight read: k * 2 * P_t / (eta * R) against W / BW crosses at k* = 24 (eta 0.25) to 47 (eta 0.5) on a 3090,
+# 31 to 63 on an A6000, 36 to 73 on sm_120a, 71 to 143 on GB10 [derived, design-report section 2.1], far past 8; the 0..30 %
+# above 1.0 is the per-row heads, the delta layers' verify record and the attention rows [derived]. The 9..16-row unit takes the
+# wide (GEMM) arm, eager: its band is 1.1..2.0 at k = 16 [derived], and two 8-column passes would sit at 1.9..2.3 [derived].
+# The card's band is the captured passes' (2..8); the wide arm's is the decide-above line.
+kind: profile
+question: does a captured verify pass of 2 to 8 rows cost at most 1.3 plain steps, and what does a 9 to 16-row wide unit cost?
+term: c_v(k) = median wall of step_rows::<k> / median wall of one plain step, k = 2..8, depths 6 / 1024 / 4096, batch 1,
+  graph replay, one card (bench_verify_rows)
+unit: ratio
+predict: 1.0..1.3
+condition: bench-verify-rows.sh holds the lease for the whole run; each unit has one discarded warm-up and 5 interleaved
+  repeats, re-seeded to its depth before every timed region; the witness blocks and the verify witness records show no other
+  compute process, a steady SM clock and clock-event mask 0x0 at each depth's pre and post; every verify rows record
+  carries its spread, and a cell above 3 % spread is read again before it counts
+decide-in: c_v(2..8) inside the band: R1 keeps k up to 8 on the captured passes, and the 9..16 rows' wide-arm c_v(16)
+  (predicted 1.1..2.0, two passes 1.9..2.3) decides phase B with tau(15) in the R0 inequality
+decide-below: c_v under 1.0 on any cell: the step is not the floor (its own host or head term is); read the plain step's
+  node count and head time before any ratio is quoted
+decide-above: c_v(k <= 8) over 1.3, or c_v(16) over 2.0: the compute, record or per-row head term the derivation took as
+  hidden is not; price it per row from the cells (c_v(k) slope) before phase B opens
