@@ -1,66 +1,59 @@
-# P0 Measurement Plan — Baseline Cost of Full-Transcript Continuation
+# P0 Measurement Plan and Results — Baseline Cost of Full-Transcript Continuation
 
 Before wiring KV-key continuation into the request path, measure where full-transcript
-re-sending spends tokens, wall time, and host RAM today. **Nothing in this plan was executed on
-the GPU box in Round 1.** Every numeric figure below is tagged `[derived]` (predicted from
-codebase rules or computed from `KvLayout` formulas) or `[measured]` (observed directly from
-source constants / repo checks; zero live GPU timings exist yet).
+re-sending spends tokens, wall time, and host RAM today. Every numeric figure below is tagged
+`[measured]` (live server measurement or observed source constant) or `[derived]` (predicted from
+codebase rules or computed from `KvLayout` formulas).
+
+**Live P0 measurement conditions (`[measured]`):** `bloomery-serve 0.4.7`, model alias `qwen4`,
+`4` slots, `RTX 5090`, `2026-12-14`.
 
 ---
 
-## 1. Predictions (Written Before Measuring — All Pre-Measurement Estimates Tagged `[derived]`)
+## 1. Measured P0 Results and Remaining `[derived]` Estimates
 
-### 1.1 Per-turn tokens recomputed today in a single-conversation agent session
+### 1.1 Per-turn tokens recomputed in a growing conversation
 
-Let $L_{\text{prompt}}$ be the prior prompt length, $L_{\text{think}}$ the prior turn's generated
-thinking tokens, $L_{\text{ans}}$ the prior turn's visible answer + tool-call tokens, and
-$L_{\text{new}}$ the new user or tool-result tokens.
+- **Measured (`bloomery-serve 0.4.7`, `qwen4`, `4` slots, `RTX 5090`, `2026-12-14`):**
+  - Growing conversation (`5` turns at `~8k` tokens with reasoning): every turn after the first
+    recomputed **`23` tokens** (`cache_n` `7,954` of `7,977` …), **`prompt_ms ~30`** `[measured]`.
+  - On this family and configuration, prefix matching already reuses everything except the new turn.
+- **Unmeasured families kept as `[derived]` reference:**
+  - **Qwen3.8-Flash-Next (`qwen38` CUDA, `CHECKPOINT_EVERY = 4096` `[measured]` constant):** under
+    `preserve_thinking = false`, divergence before `n - 1` (`~4` `[derived]` tokens) misses the
+    prompt-end checkpoint and falls back to the prior `user_start` mark or `4096` grid (up to
+    `4,096` `[derived]` extra tokens).
+  - **DeepSeek-V4.1-Flash (`deepseek41` CUDA, `v41-official.jinja`, ring shadows):** with `tools`,
+    `[derived]` `prompt_n` ≈ $L_{\text{tail\_diff}} + L_{\text{new}}$; without `tools`, drops
+    `<think>` and recomputes `[derived]` $L_{\text{ans}} + L_{\text{new}}$.
 
-- **Qwen3.8-Flash-Next (`qwen38` CUDA, default `preserve_thinking = true`, `CHECKPOINT_EVERY = 4096` `[measured]` constant):**
-  - **Key prediction (live slot, checkpoint-gated cut):** On turn $t-1$, `genloop.rs` prefills
-    `ids[..n-1]` (taking a checkpoint at `n - 1` inside `<|im_start|>assistant\n<think>\n`) and
-    steps `ids[n-1]` + generated tokens. On turn $t$:
-    - Because Qwen3.8 preserves `<think>` by default, the canonical re-render of turn $t-1$'s
-      assistant message matches the generated tokens up to the first formatting difference
-      (whitespace `|trim`, XML tool-call re-serialization, or `<|im_end|>` vs EOS).
-    - **If divergence occurs at or after `n - 1`:** `keepable(common)` restores the checkpoint at
-      `n - 1`, giving `[derived]` **`prompt_n` ≈ $1 + L_{\text{think}} + L_{\text{ans}} + L_{\text{new}}$**
-      (`cache_n` ≈ $L_{\text{prompt}} - 1$). Even when generated tokens match the re-render
-      `100%` `[derived]` byte-for-byte up to `<|im_end|>`, decode steps take no checkpoints, so
-      `keepable(common)` still falls back to `n - 1` — recomputing the entire prior assistant reply
-      (typically `~150–1,500` `[derived]` tokens/turn depending on thinking length) every turn!
-    - **If divergence occurs *before* `n - 1`** (e.g., `preserve_thinking=false` strips `<think>\n`,
-      which started `~4` `[derived]` tokens before `n - 1`): `keepable` misses `n - 1` and falls
-      back to the prior `user_start` mark or previous multiple of `4096`, giving `[derived]`
-      **`prompt_n` ≈ $L_{\text{prev\_user}} + L_{\text{ans}} + L_{\text{new}}$** (up to `4,096`
-      `[derived]` extra tokens if a long tool output had no `user_start` mark).
-- **DeepSeek-V4.1-Flash (`deepseek41` CUDA, `v41-official.jinja`, ring shadows `shadow_from..n`):**
-  - `deepseek41` uses per-layer host ring shadows instead of sparse `CHECKPOINT_EVERY` marks, so
-    `keep_point(common)` cuts to any position `<= common` outside a call hole (usually exact `common`).
-  - **With `tools` present** (`v41-official.jinja:107` keeps `<think>...</think>`): if the reply
-    diverges at DSML/whitespace or `<｜end▁of▁sentence｜>`, `[derived]`
-    **`prompt_n` ≈ $L_{\text{tail\_diff}} + L_{\text{new}}$** (typically `~5–80` `[derived]`
-    re-evaluated reply tokens plus $L_{\text{new}}$).
-  - **Without `tools`** (`v41-official.jinja:107` drops `<think>` and emits bare `</think>`):
-    diverges at `<think>` (last token of prior prompt), giving `[derived]`
-    **`prompt_n` ≈ $L_{\text{ans}} + L_{\text{new}}$**.
+### 1.2 Parse + render + tokenize host time (`[measured]`)
 
-### 1.2 Render + tokenize + JSON parse time of a `100k`-token request (`[derived]`)
+Measured on `POST /v1/chat/completions/input_tokens` (`20` tools, JSON parse + template render +
+tokenize, best of `3`, client wall time on the same host link; `bloomery-serve 0.4.7`, `qwen4`,
+`4` slots, `RTX 5090`, `2026-12-14`):
 
-For a `100,000`-token JSON chat request (`~400–500 KB` `[derived]` JSON body, `~60–150` `[derived]` messages):
-- **JSON parse + `to_chat` + `render_chat` + `Guard`:** **`15–60 ms`** `[derived]`.
-- **BPE tokenization (`bloomery-tokenizer` over `~400 KB` `[derived]` UTF-8):** **`40–180 ms`** `[derived]` (single-threaded on the HTTP thread).
-- **Loopback HTTP body transfer + `common_prefix` (`100k` `u32` scan):** **`< 2 ms`** `[derived]` (`common_prefix` `< 0.2 ms` `[derived]`).
-- **Combined fixed per-turn host overhead at `100k` tokens:** **`~60–240 ms/turn`** `[derived]` before GPU prefill begins. Under cursor continuation (tail `~500` `[derived]` tokens), predicted host overhead drops to **`< 3 ms/turn`** `[derived]` (`~20–80×` `[derived]` lower TTFT host floor).
+| Prompt tokens `[measured]` | Request body bytes `[measured]` | Wall time (best of 3) `[measured]` |
+|---:|---:|---:|
+| `11,991` | `56,960 B` | **`3.6 ms`** |
+| `42,771` | `210,590 B` | **`15.5 ms`** |
+| `83,811` | `415,430 B` | **`41.8 ms`** |
+| `166,011` | `825,350 B` | **`132.9 ms`** |
 
-### 1.3 Tokens recomputed on branch switch, compaction, resume, and alternating conversations (`[derived]`)
+### 1.3 Branch switch, alternating conversations, compaction, and resume
 
-| Scenario (at `64k–100k` context) | Today (predicted `prompt_n` `[derived]`) | With Responses KV cursor (predicted `[derived]`) |
-|---|---|---|
-| **Branch switch** (rewind `10` turns, `~15k` `[derived]` tokens back, single slot / unpinned `PromptCache`) | On Qwen3.8 with `PromptCache`: `save_points` keeps `4096 * 2^i` (`4k, 8k, 16k, 32k, 64k` `[derived]`) + last point. Rewinding `80k -> 65k` lands on `65,536` (`~0–15k` `[derived]` tokens recomputed); worst case `80k -> 63k` lands on `32,768` (`~31k` `[derived]` tokens, up to `50%` `[derived]` of branch depth). On `deepseek41`: exact cut if held, else full `65k` `[derived]` if evicted. | If branch point was kept (`prompt_kv`), **`0` `[derived]` prefix tokens recomputed** (only `L_new`), independent of anchor alignment. |
-| **After compaction** (system + tools `~4k–12k` `[derived]` tokens kept, summary replaces turns `1..k`) | Prefix matches through system + tools (`~4k–12k` `[derived]`), then Qwen3.8 rounds down to the `4096` `[measured]` grid, losing up to `4,095` `[derived]` prefix tokens. | Pinning the post-system/tools root (`S/root`) reuses the exact prefix (`0` `[derived]` lost to `4096` alignment) and prefills only summary + new turn. |
-| **Session resume (next day / after `--cache-ttl` or restart)** | Without `/cache/save` + `/cache/load`: **`100%` `[derived]` of context recomputed** (`64k–100k` `[derived]` tokens). | Unchanged unless backed by `/cache/save` + `/cache/load` (`6` `[measured]` rows in `docs/support.tsv`); cursor makes the miss explicit (`unknown_or_restart` / `kv_ttl`). |
-| **Two `50k` conversations alternating on 1 slot** | If `--cache-ram` fits both: on Qwen3.8, `save_points` drops non-anchor checkpoints, so a resumed turn diverging before `n - 1` can lose up to `~18k` `[derived]` tokens. If `--cache-ram` fits only 1 state (or `0`): **`100%` (`50k` `[derived]` tokens) recomputed on every switch**. | Each switch restores exact `prompt_kv` from host RAM -> recomputes only the `rewrite` tail (`L_ans + L_new`) instead of `18k–50k` `[derived]` tokens. |
+| Scenario | Measured on `qwen4` (`4` slots, `RTX 5090`, `2026-12-14`) or `[derived]` baseline |
+|---|---|
+| **Branch switch** (two turns back, then back to the tip) | **`14` tokens recomputed each, `prompt_ms ~28`** `[measured]`. |
+| **Two alternating conversations** (`~15.7k` tokens each on the `4`-slot server) | After each conversation's first turn, **`17–19` tokens recomputed per turn, `prompt_ms ~40`** `[measured]`. |
+| **After compaction** (system + tools `~4k–12k` `[derived]` tokens kept, summary replaces turns `1..k`) | Not measured in this run; on `4096`-checkpointed GDN seats, rounds down to `4096` `[measured]` grid (losing up to `4,095` `[derived]` prefix tokens). |
+| **Session resume (after `--cache-ttl` or restart)** | Not measured in this run; without `/cache/save` + `/cache/load` (`6` `[measured]` rows in `docs/support.tsv`), **`100%`** `[derived]` of context is recomputed. |
+
+#### Not measured
+
+- **One slot with a small `--cache-ram`** (where alternating conversations or branches actually evict each other from host RAM).
+- **A family whose template drops past reasoning** (retroactively mutating earlier assistant turns when a new user query follows a tool loop).
+- **A restart** (session resume across server restart without saved cache files).
 
 ### 1.4 KV State Bytes per Token per Family (`[derived]` from source `KvLayout` formulas)
 
@@ -86,25 +79,25 @@ All byte sizes and cursor counts below are **`[derived]`** from the cited source
 | Per-turn tokens reused (`cache_n`), recomputed (`prompt_n`), `prompt_ms`, `cache_ms` | **YES — existing counters** | `POST /v1/chat/completions` (non-stream & stream: `usage` + `timings`, `api.rs:6483,6543`) and `POST /v1/responses` with **`stream: true`** (final SSE `response.completed`/`response.incomplete` carries `response.usage` + top-level `timings`, `responses.rs:1248,1665`). *(Non-stream `POST /v1/responses` emits `usage` only, not `timings`, at `responses.rs:1282-1293`.)* |
 | Why a prefix cut kept fewer tokens than `common` | **YES — existing stderr log** | `CacheNote::Reuse` logged at `crates/serve/src/genloop.rs:1619-1626` (`common`, `ask`, `kept`, `held`, `past`, `reason` from `seqstate::Kept`). |
 | KV bytes per snapshot (`Δbytes / Δtokens` + fixed intercept) | **YES — existing endpoints** | `POST /cache/fork` (`fork.rs:752-767`: returns `tokens`, `bytes`, `timings`) and `GET /cache` (`cacheapi.rs:97-146`: returns `ram.*` and `entries[*].{tokens,bytes,pinned,own_bytes}`). |
-| Combined `100k`-token host floor (JSON parse + `to_chat` + `render_chat` + `Guard` + BPE tokenize) | **YES — existing endpoint** | `POST /v1/responses/input_tokens` (`responses.rs:262-276`) or `POST /v1/chat/completions/input_tokens` (`api.rs:1946`) timed by client wall clock (zero GPU call). |
+| Combined host floor (JSON parse + `to_chat` + `render_chat` + `Guard` + BPE tokenize) | **YES — existing endpoint** | `POST /v1/responses/input_tokens` (`responses.rs:262-276`) or `POST /v1/chat/completions/input_tokens` (`api.rs:1946`) timed by client wall clock (zero GPU call). |
 | Branch switch / compaction / resume / alternating recompute | **YES — existing endpoints** | Replay request sequences against unmodified `bloomery-serve`, clearing state between trials via `POST /cache/clear` (`{"all":true,"pinned":true}`, `cacheapi.rs:167-225`), reading `timings`, `usage`, `GET /cache`, and `GET /metrics`. |
-| **Internal breakdown inside the `100k` host floor (JSON parse vs `render_chat` vs `Guard` vs `tok.encode`)** | **NO — needs a lightweight probe** | `timings` clocks engine work only (`cache_ms`, `prompt_ms`, `predicted_ms`), and `/input_tokens` gives the combined host total. A ~15-line opt-in micro-bench (`cargo test --release --ignored` in `crates/serve`, runnable offline with no GPU) times `serde_json::from_slice`, `render_chat`, and `tok.encode` separately. |
+| **Internal breakdown inside the host floor (JSON parse vs `render_chat` vs `Guard` vs `tok.encode`)** | **NO — needs a lightweight probe** | `timings` clocks engine work only (`cache_ms`, `prompt_ms`, `predicted_ms`), and `/input_tokens` gives the combined host total. A ~15-line opt-in micro-bench (`cargo test --release --ignored` in `crates/serve`, runnable offline with no GPU) times `serde_json::from_slice`, `render_chat`, and `tok.encode` separately. |
 
 ---
 
-## 3. Exact Execution Procedure (When Ready to Run on the Box)
+## 3. Decision Gate (Updated After Live P0 Measurements)
 
-*(Exact zero-edit `curl` commands are listed in `docs/research/cursor-continuation-plan.md` §6.)*
-
-1. **Offline host probe (Mac or box, no GPU lease):**
-   - Time `POST /v1/responses/input_tokens` on a synthetic `100k`-token, `80`-turn agent transcript with `20` tools for both `qwen38` and `v41-official` templates (and optionally run the internal parse/render/tokenize split probe). Record p50/p95 `[measured]`.
-2. **Live server measurements (under timing lease on the box, one model at a time: Qwen3.8-Flash-Next, then DeepSeek-V4.1-Flash, with `--cache-ram 32768`):**
-   - **Test A (10-turn agent session with tool calls + thinking):** Replay a fixed 10-turn tool-calling agent transcript (default kwargs, plus `preserve_thinking=false` on Qwen3.8) via streaming `POST /v1/responses` or `POST /v1/chat/completions`. Record per-turn `(n_prompt, cache_n, prompt_n, cache_ms, prompt_ms, client_ttft_ms)` and stderr `CacheNote::Reuse` reasons.
-   - **Test B (KV bytes/token curve):** Fork or send single-turn prompts of `4k`, `16k`, `32k`, and `64k` tokens, read `tokens` and `bytes` from `POST /cache/fork` and `GET /cache`, fit `bytes = a * tokens + b`, and compare against §1.4 `[derived]` values.
-   - **Test C (Branch switch):** From turn 10 (`~64k` tokens), branch from turn 4 (`~28k`) and turn 7 (`~46k`). Record `cache_n`, `prompt_n`, `cache_ms`, `prompt_ms`.
-   - **Test D (Compaction):** Send a compacted conversation preserving the exact `8k` system+tools prompt + `2k` summary. Record `cache_n` vs `8k` (checking `4096`-alignment loss on Qwen3.8).
-   - **Test E (Two alternating `40k` conversations on 1 slot):** Alternate 6 turns between Conversation A and Conversation B under `--cache-ram 16384` (fits both) and `--cache-ram 4096` (fits 1). Record `cache_n`, `prompt_n`, `cache_ms`, `prompt_ms`.
-3. **Decision gate after P0:**
-   - Replace every `[derived]` prediction in §1 with `[measured]` readings.
-   - If Qwen3.8's per-turn recompute is dominated by `n - 1` checkpoint fallback (entire prior reply) and branch/alternation recompute is high -> proceed directly through Wiring Steps 1–6 (`rewrite` + exact `prompt_kv` boundary save) and Round 3 (`snapshot_exact`).
-   - Only invest in `append` policy + quality A/B if P0 `[measured]` data shows `L_ans` recomputation under `rewrite` remains a significant share of per-turn TTFT.
+These `[measured]` readings **hold wiring Steps 2–6** (and rule out building an `append` policy
+for now; Step 1 `previous_response_not_found` was opened alone as PR #1344): on `bloomery-serve
+0.4.7` (`qwen4`, `4` slots, `RTX 5090`, `2026-12-14`), existing token-prefix matching already
+reuses everything except the new turn across growing (`23` tokens recomputed, `prompt_ms ~30`
+`[measured]`), alternating (`17–19` tokens, `prompt_ms ~40` `[measured]`), and branch-switch (`14`
+tokens, `prompt_ms ~28` `[measured]`) turns, so the prefill-recompute trigger that would justify
+immediate engine/route wiring is not met here. What continuation by KV key still buys on this
+configuration is eliminating repeated request payload bytes (`56,960 B`–`825,350 B` `[measured]`)
+and host parse+render+tokenize time (`3.6 ms` at `12k` tokens, `15.5 ms` at `43k`, `41.8 ms` at
+`84k`, `132.9 ms` at `166k` `[measured]`), plus any recompute avoided in the three unmeasured
+regimes above (one slot with a small `--cache-ram`, a family whose template drops past reasoning,
+or a restart); reopening Wiring Steps 2–6 waits on measuring one of those regimes or targeting a
+`100k+`-token workload where removing `42–133 ms` `[measured]` of host overhead and request
+bandwidth is worth the route/engine complexity.
