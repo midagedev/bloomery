@@ -467,6 +467,10 @@ name = "bench_picks"
 required-features = ["gpu"]
 
 [[bin]]
+name = "bench_verify_rows"
+required-features = ["gpu"]
+
+[[bin]]
 name = "h2d_probe"
 required-features = ["gpu"]
 

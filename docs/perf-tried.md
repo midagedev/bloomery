@@ -92,6 +92,7 @@ When a round ends without merging its speed claim, add its row here in the same 
 | Recall draft at depth 4,096 | Inkling 2 Mini | −8.7 % [derived from two sittings] (rig-log:plan-triage.md:3615) | — | A depth cut-off rule that turns the draft off past it |
 | Draft rotation from a seeded start on the default draft | A6000, N = 512 | n1 −1.05 % ± 0.19, n2d −0.49 ± 0.13, n2l −0.51 ± 0.31 ([`defaulton-rot-n1`](cards/defaulton-rot-n1.card)) | Rotation loses on the first request | The seed fix's follow-up card |
 | Read-once MTP verify (q35ro) | Qwen3.8-27B dense, A6000 | Undecidable: the draft did not load on the dense file ([`q35ro`](cards/q35ro.card)) | The instrument did not run the term | A run where the draft loads |
+| LoRA self-draft with a 32-row draft pass and a 32-row verify (SoloSpec two-pass) | Qwen3.8-27B Q4_K_M, RTX 5090 and GB10 | A 32-row unit is 3.62 plain steps on the 5090 and 1.94 on the GB10 ([`solo-cv32`](cards/solo-cv32.card)); a block of two is 7.2 and 3.9 steps before its heads, against the paper's 6.0–7.5 accepted ids [derived] | Slower than plain on the 5090; on the GB10 under the in-file MTP draft at width 3 ([`solo-mtp35-w3`](cards/solo-mtp35-w3.card)) | The grouped GEMM walks a weight byte at the gemv's rate at 16–64 rows (its intercept is 2.6 steps on the 5090), or an NVFP4 file whose few-row unit measures under 2 steps |
 
 ### Load, serve and prompt
 

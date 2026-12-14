@@ -1,6 +1,6 @@
 //! The qwen35 family's next-token (MTP) draft gate: a load opened with the
-//! file's own next-token layer (`GpuModel::<Body35>::open_mtp`) runs one draft
-//! step through Body35's own layer path (`Mtp35`).
+//! file's own next-token layer (`GpuModel::<Body35>::open_mtp`) runs its draft
+//! steps and chains through Body35's own layer path (`Mtp35`).
 //!
 //! What is asserted, on two real files that carry the layer, each named by
 //! its lever and pinned by its architecture and its size in bytes (the first
@@ -68,6 +68,24 @@
 //!   head's outputs. A head that did not run on the last row leaves those
 //!   outputs as they were, and one that ran on the first row leaves that
 //!   row's.
+//! - (o) a chain on its own rows (`MTP35_WIDTH` ids: a refresh of a whole
+//!   verify's rows, `WalkBounds::WALK_ROWS`, then the own rows on the card)
+//!   proposes, at each width past one, the ids of width-1 steps chained by
+//!   hand — the refresh's rows as steps in order, then each own row as a step
+//!   at the next position fed the id the step before it took and that step's
+//!   normed row read back — and its last own row's logits are theirs bit for
+//!   bit, after a step at another position moved the head's outputs; it
+//!   writes no place of `out` past its ids, and leaves the store's count at
+//!   its refresh's end, so a walk from an own row's position is refused by
+//!   name. A chain of more ids than the width, a proposal into too few
+//!   places, own rows with no refresh row before them, own rows past the
+//!   store, a probability buffer and the store walk's mode are refused by
+//!   name and leave the store's count as it was.
+//! - (v) from a reset, 64 tokens of (s)'s prompt by plain steps and by the
+//!   draft's windows of the whole proposal's rows (`Session::with_draft`, no
+//!   width chooser): the drafted run's ids are the plain run's, and at least
+//!   one window verified a whole proposal. The windows kept through each
+//!   depth are printed, not pinned.
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -80,12 +98,20 @@ fn main() -> std::process::ExitCode {
 mod e2e;
 
 #[cfg(feature = "gpu")]
+#[path = "shared/quiet.rs"]
+mod quiet;
+
+#[cfg(feature = "gpu")]
 mod gate {
+    use app::arch::qwen3moe::Prompt35;
+    use app::mtp::{MtpBody, MtpDraft, open_draft};
     use bloomery_gpu::arch::qwen3moe::{
-        Mtp35, MtpArena, Open35, PrefillPath, Qwen35moeModel, addresses, mtp_chain, mtp_walk,
+        Body35, MTP35_WIDTH, Mtp35, MtpArena, Open35, PrefillPath, Qwen35moeModel, addresses,
+        mtp_chain, mtp_walk,
     };
     use bloomery_gpu::draft::{DraftHead, Feed, Hidden, WalkBounds, WalkMode};
     use bloomery_gpu::kv_format::KvQ8;
+    use bloomery_gpu::model::StepMode;
     use bloomery_gpu::mtp::{MtpInputArgs, MtpKernels};
     use bloomery_gpu::{Gpu, GpuError};
     use bloomery_gpu_gates::rounding::{U, gamma, q8_32_rel};
@@ -102,6 +128,9 @@ mod gate {
     };
     use model::arch::qwen35moe::spec;
     use runtime::stores::dense_kv_bytes;
+    use runtime::{Advance, Committed, PassSink};
+
+    use crate::quiet::Quiet;
 
     const WHAT: &str = "gate_qwen35moe_mtp";
 
@@ -198,6 +227,20 @@ mod gate {
     /// The position of the step that moves the head's outputs before a chain of (w) and (c): past
     /// every row those chains read, so it changes no key or value they attend.
     const MOVE_AT: usize = 5;
+
+    /// The position of (o)'s refresh's first row, which the draft's store holds the positions
+    /// below.
+    const OWN_AT: usize = 8;
+
+    /// The position of the step that moves the head's outputs before each chain of (o): past
+    /// every row such a chain writes or reads (its refresh's and its own rows').
+    const OWN_MOVE_AT: usize = 24;
+
+    /// The tokens (v)'s drafted run and its plain run each make from (s)'s prompt.
+    const SPEC_N: usize = 64;
+
+    /// (v)'s verify rows: the draft's whole proposal and the row before it.
+    const SPEC_ROWS: usize = <Body35 as MtpBody>::VERIFY_ROWS;
 
     /// PIN(2026-11-04): a store walk's values against an eager walk's over the
     /// same rows, a position's row at a time. The store walk's projections
@@ -620,7 +663,8 @@ mod gate {
         let r_ok = refusals(m, ids, &rows, run.drafted[steps - 1])?;
         let w_ok = store_clause(m, ids, &rows, &run)?;
         let c_ok = refresh_clause(m, ids, &rows)?;
-        Ok(h_ok && r_ok && wired && agreed && w_ok && c_ok)
+        let o_ok = own_clause(m, ids, &rows)?;
+        Ok(h_ok && r_ok && wired && agreed && w_ok && c_ok && o_ok)
     }
 
     /// The draft's step `t` at position `pos` over the host row `row`, and its
@@ -838,6 +882,312 @@ mod gate {
         Ok(ok)
     }
 
+    /// The normed row the draft's last step left (`h'`), read back.
+    fn draft_normed(m: &Qwen35moeModel) -> Result<Vec<f32>, GateError> {
+        let mtp = m
+            .body(WHAT)?
+            .mtp()
+            .ok_or("the load opened no next-token layer")?;
+        Ok(mtp.normed_to_host(m.gpu())?)
+    }
+
+    /// Positions the draft's store holds.
+    fn draft_held(m: &Qwen35moeModel) -> Result<u32, GateError> {
+        Ok(m.body(WHAT)?
+            .mtp()
+            .ok_or("the load opened no next-token layer")?
+            .held())
+    }
+
+    /// (s)'s feed of `n` rows from position `pos0`, the walk at `at`: ids `pos0 + 1..`, the
+    /// target's rows `pos0..`.
+    fn host_feed<'a>(
+        ids: &'a [u32],
+        rows: &'a [f32],
+        hidden: usize,
+        (pos0, n): (usize, usize),
+        at: u32,
+    ) -> Feed<'a, MtpArena> {
+        Feed {
+            tokens: &ids[pos0 + 1..pos0 + 1 + n],
+            pos0: at,
+            hidden: Hidden::Host(&rows[pos0 * hidden..(pos0 + n) * hidden]),
+            media: None,
+        }
+    }
+
+    /// Whether `r` is refused by name, `want` in its message; the line printed.
+    fn refused<T>(what: &str, r: Result<T, GpuError>, want: &str) -> bool {
+        let text = r.as_ref().err().map(ToString::to_string);
+        let named = text.as_deref().is_some_and(|e| e.contains(want));
+        println!(
+            "(o) {what}: {} {}",
+            text.as_deref().unwrap_or("accepted"),
+            verdict(named)
+        );
+        named
+    }
+
+    /// (o) on (s)'s feed: chains of own rows against chained width-1 steps fed the same ids, the
+    /// refusals before such a chain moves anything, and the store a chain leaves.
+    fn own_clause(m: &mut Qwen35moeModel, ids: &[u32], rows: &[f32]) -> Result<bool, GateError> {
+        let hidden = hidden_of(m)?;
+        let p = OWN_AT;
+        let walk = <Mtp35 as WalkBounds>::WALK_ROWS;
+        let row = |i: usize| &rows[i * hidden..(i + 1) * hidden];
+        let at = u32::try_from(p)?;
+        // The store holds the positions below `p`, which the refresh starts at.
+        store_walks(m, ids, rows, (p, <Mtp35 as WalkBounds>::STORE_ROWS))?;
+        // The reference, three width-1 steps chained by hand: the refresh's rows as steps in
+        // order, then each own row as a step at the next position fed the id the step before it
+        // took and that step's normed row, read back.
+        let mut last = None;
+        for i in 0..walk {
+            last = Some(host_step(m, (ids[p + 1 + i], p + i), row(p + i))?);
+        }
+        let mut want = vec![last.ok_or("a refresh of no rows")?];
+        for d in 1..MTP35_WIDTH {
+            let h = draft_normed(m)?;
+            let t = want[d - 1].0;
+            let next = host_step(m, (t, p + walk + d - 1), &h)?;
+            want.push(next);
+        }
+        let want_ids: Vec<u32> = want.iter().map(|w| w.0).collect();
+        let mut ok = true;
+        // Refused by name before the refresh moves anything: the store's count stays.
+        let held = draft_held(m)?;
+        let own = MTP35_WIDTH - 1;
+        let mut out = [0u32; MTP35_WIDTH + 1];
+        let mut probs = [0f32; MTP35_WIDTH];
+        let feed = move |pos0: u32| host_feed(ids, rows, hidden, (p, walk), pos0);
+        ok &= refused(
+            "a chain of more ids than the width",
+            mtp_chain(
+                m,
+                feed(at),
+                MTP35_WIDTH,
+                DraftHead::Full,
+                WalkMode::Eager,
+                &mut out,
+                None,
+            ),
+            "a proposal holds at most",
+        );
+        ok &= refused(
+            "a proposal into too few places",
+            mtp_chain(
+                m,
+                feed(at),
+                own,
+                DraftHead::Full,
+                WalkMode::Eager,
+                &mut out[..own],
+                None,
+            ),
+            &format!("into {own} places"),
+        );
+        let empty = Feed {
+            tokens: &[],
+            pos0: at,
+            hidden: Hidden::Host(&[]),
+            media: None,
+        };
+        ok &= refused(
+            "own rows with no refresh row before them",
+            mtp_chain(
+                m,
+                empty,
+                own,
+                DraftHead::Full,
+                WalkMode::Eager,
+                &mut out,
+                None,
+            ),
+            "a chain of no refresh row",
+        );
+        let past = u32::try_from(CTX - walk - own + 1)?;
+        ok &= refused(
+            "own rows past the store",
+            mtp_chain(
+                m,
+                feed(past),
+                own,
+                DraftHead::Full,
+                WalkMode::Eager,
+                &mut out,
+                None,
+            ),
+            "runs past a store of",
+        );
+        ok &= refused(
+            "a chain's probabilities",
+            mtp_chain(
+                m,
+                feed(at),
+                own,
+                DraftHead::Full,
+                WalkMode::Eager,
+                &mut out,
+                Some(&mut probs),
+            ),
+            "a chain's probabilities",
+        );
+        ok &= refused(
+            "a chain in the store walk's mode",
+            mtp_chain(
+                m,
+                feed(at),
+                own,
+                DraftHead::Full,
+                WalkMode::Store,
+                &mut out,
+                None,
+            ),
+            "the store walk's mode",
+        );
+        let kept = draft_held(m)? == held;
+        ok &= kept;
+        println!(
+            "(o) the refusals leave the store's count at {held} {}",
+            verdict(kept)
+        );
+        for own in (1..MTP35_WIDTH).rev() {
+            let ids_n = own + 1;
+            let moved = moved_logits(m, ids, rows, OWN_MOVE_AT)?;
+            let moves = !bits_equal(&moved, &want[own].1);
+            out.fill(u32::MAX);
+            let n = mtp_chain(
+                m,
+                feed(at),
+                own,
+                DraftHead::Full,
+                WalkMode::Eager,
+                &mut out,
+                None,
+            )?;
+            let same = n == ids_n
+                && out[..ids_n] == want_ids[..ids_n]
+                && out[ids_n..].iter().all(|&t| t == u32::MAX);
+            let bits = bits_equal(&draft_logits(m)?, &want[own].1);
+            let end = u32::try_from(p + walk)?;
+            let store = draft_held(m)? == end;
+            let pass = moves && same && bits && store;
+            ok &= pass;
+            println!(
+                "(o) a refresh of {walk} rows from position {p} and {own} own rows, after a step at \
+                 position {OWN_MOVE_AT} moved the logits {}: {n} ids {:?} (chained steps: {:?}), \
+                 the last own row's logits bit for bit {}, the store holds {} positions (the \
+                 refresh's end {end}) {}",
+                verdict(moves),
+                &out[..n.min(out.len())],
+                &want_ids[..ids_n],
+                verdict(bits),
+                draft_held(m)?,
+                verdict(pass)
+            );
+        }
+        // The own rows' keys and values past the refresh are provisional: a walk from an own
+        // row's position reads keys no refresh wrote.
+        let own_pos = u32::try_from(p + walk + 1)?;
+        ok &= refused(
+            "a walk from an own row's position",
+            mtp_walk(
+                m,
+                host_feed(ids, rows, hidden, (p + walk + 1, 1), own_pos),
+                DraftHead::Full,
+                WalkMode::Eager,
+            ),
+            "the draft's store holds this sequence's positions below",
+        );
+        Ok(ok)
+    }
+
+    /// One drafted or plain pass's rows, kept and proposed.
+    #[derive(Default)]
+    struct Kept {
+        rows: Vec<usize>,
+        kept: Vec<usize>,
+        proposed: Vec<bool>,
+    }
+
+    impl PassSink<app::Session<Body35>> for Kept {
+        type Error = GateError;
+
+        fn begin(&mut self, _: &app::Session<Body35>) -> Result<(), GateError> {
+            Ok(())
+        }
+
+        fn pass(
+            &mut self,
+            _: &app::Session<Body35>,
+            c: &Committed,
+            _: &[u32],
+            _: std::time::Duration,
+        ) -> Result<(), GateError> {
+            self.rows.push(c.rows);
+            self.kept.push(c.kept);
+            self.proposed.push(c.proposed);
+            Ok(())
+        }
+    }
+
+    /// (v): from a reset, [`SPEC_N`] tokens of (s)'s prompt by plain steps, then by the draft's
+    /// windows of [`SPEC_ROWS`] rows (no width chooser, every proposal whole); the drafted run's
+    /// ids are the plain run's, and its windows verified whole proposals.
+    fn spec_clause(mut m: Qwen35moeModel, prompt: &[u32]) -> Result<bool, GateError> {
+        let ctx = u32::try_from(CTX)?;
+        let stop = runtime::Stop::new(SPEC_N, ctx)?;
+        m.reset()?;
+        let mut s = app::Session::from_model(m, ctx);
+        let mut plain = runtime::Plain;
+        let first = Advance::prompt(&mut plain, &mut s, prompt)?;
+        let mut p_kept = Kept::default();
+        let plain_out = runtime::generate(&mut s, &mut plain, prompt, first, &stop, &mut p_kept)?;
+        let mut m = s.into_model();
+        m.reset()?;
+        let mut s = app::Session::from_model(m, ctx);
+        let draft = open_draft(s.model(), Prompt35, StepMode::Eager)?;
+        let mut spec = s.with_draft::<MtpDraft<Body35>, SPEC_ROWS>(draft, &mut Quiet)?;
+        let first = Advance::prompt(&mut spec, &mut s, prompt)?;
+        let mut k = Kept::default();
+        let out = runtime::generate(&mut s, &mut spec, prompt, first, &stop, &mut k)?;
+        let n = SPEC_N;
+        let same = plain_out.tokens.len() >= n
+            && out.tokens.len() >= n
+            && out.tokens[..n] == plain_out.tokens[..n];
+        let windows = k.proposed.iter().filter(|&&p| p).count();
+        let whole = k
+            .rows
+            .iter()
+            .zip(&k.proposed)
+            .filter(|&(&r, &p)| p && r == SPEC_ROWS)
+            .count();
+        // Per depth, the windows whose proposal the target kept through that id.
+        let depth: Vec<usize> = (1..SPEC_ROWS)
+            .map(|d| {
+                k.kept
+                    .iter()
+                    .zip(&k.proposed)
+                    .filter(|&(&kept, &p)| p && kept > d)
+                    .count()
+            })
+            .collect();
+        let ran = whole > 0;
+        println!(
+            "(v) the drafted run's {n} ids = the plain run's ({} passes; drafted {} passes) {}",
+            plain_out.passes,
+            out.passes,
+            verdict(same)
+        );
+        println!(
+            "(v) {windows} windows, {whole} of {SPEC_ROWS} rows; kept through depth 1..{}: {depth:?} \
+             {}",
+            SPEC_ROWS - 1,
+            verdict(ran)
+        );
+        Ok(same && ran)
+    }
+
     /// (r): the refusals on the live draft, then the last step again.
     fn refusals(
         m: &mut Qwen35moeModel,
@@ -925,6 +1275,7 @@ mod gate {
         ok &= load_clause(&m, &pinned(p)?, p)?;
         ok &= join_clause(m.gpu(), p.hidden)?;
         ok &= step_clauses(&mut m, &ids, p.agree)?;
+        ok &= spec_clause(m, &ids)?;
         println!("{WHAT} {}: {}", p.arch, verdict(ok));
         Ok(ok)
     }

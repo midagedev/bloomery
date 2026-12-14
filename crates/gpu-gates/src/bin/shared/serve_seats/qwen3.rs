@@ -2459,7 +2459,8 @@ enum Choice {
 }
 
 /// The positions the in-file window needs over `slots` slots: the verify's
-/// two rows and one more, the same count the Qwen3.8 seat's window uses.
+/// rows ([`MtpBody::VERIFY_ROWS`], a proposal of up to three ids and the token
+/// before it) and one more, the same count the Qwen3.8 seat's window uses.
 fn window_need(slots: usize) -> usize {
     slots.saturating_mul(<Body35 as MtpBody>::VERIFY_ROWS + 1)
 }

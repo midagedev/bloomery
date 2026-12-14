@@ -8,8 +8,10 @@
 use bloomery_gpu::GpuError;
 use bloomery_gpu::GpuModel;
 use bloomery_gpu::arch::qwen3moe::{
-    Body35, MTP35_STORE_ROWS, MtpArena, Qwen35moeModel, mtp_chain, mtp_walk, prompt_with35,
+    Body35, MTP35_STORE_ROWS, MTP35_WIDTH, Mtp35, MtpArena, Qwen35moeModel, mtp_chain, mtp_walk,
+    prompt_with35,
 };
+use bloomery_gpu::draft::WalkBounds;
 
 use super::path35;
 use crate::mtp::{DraftHead, Feed, MtpBody, UnitSink, WalkMode};
@@ -21,10 +23,11 @@ use runtime::prompt::CallEnd;
 pub struct Prompt35;
 
 impl MtpBody for Body35 {
-    /// A proposal of one id: the next-token layer predicts one position ahead.
-    const WIDTH: usize = 1;
-    /// A refresh of the verify's two rows is one walk.
-    const WALK_ROWS: usize = 2;
+    /// A proposal of up to three ids ([`MTP35_WIDTH`]): the refresh's last
+    /// row predicts the first, and each own row of the chain one more.
+    const WIDTH: usize = MTP35_WIDTH;
+    /// A refresh of a whole verify's rows is one walk.
+    const WALK_ROWS: usize = <Mtp35 as WalkBounds>::WALK_ROWS;
     /// The prompt's store walk takes the layer's own width: its rows run
     /// through the GEMMs at once.
     const STORE_ROWS: usize = MTP35_STORE_ROWS;
@@ -109,8 +112,9 @@ impl MtpBody for Body35 {
         mtp_walk(m, feed, head, mode)
     }
 
-    /// The next-token head reads back its ids alone: `p` is refused by name,
-    /// and so is an own row (the proposal holds one id).
+    /// [`mtp_chain`]: the refresh, then `own` own rows on the card, one
+    /// readback of the proposal's ids. The next-token head reads back its ids
+    /// alone, so `p` is refused by name.
     fn chain(
         m: &mut Qwen35moeModel,
         refresh: Feed<'_, MtpArena>,
@@ -124,5 +128,6 @@ impl MtpBody for Body35 {
     }
 }
 
-// A verify of two rows is one walk, and the body's passes take it.
+// A verify of a whole proposal's rows is one walk, and the body's passes take
+// it.
 const _: () = <Body35 as MtpBody>::FITS;

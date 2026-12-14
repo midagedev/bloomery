@@ -35,6 +35,19 @@
 //! never copied: the draft records their addresses at open and refuses a step
 //! by name when either has moved.
 //!
+//! A chain ([`mtp_chain`]) proposes up to [`MTP35_WIDTH`] ids: its refresh's
+//! last row predicts the first, then each own row walks the row before it on
+//! the card — its token that row's argmax (word 0 of the head's readback),
+//! its `h` that row's `h'` (the head's normed row), its position the one
+//! after — and predicts one id more. Nothing of an own row is read back but
+//! its id: each row's id is copied beside the head as the row ends, and the
+//! ids are read back once with the last head's fault words. An own row
+//! appends its K/V row at its position as any step does, and those rows are
+//! provisional: the chain leaves `held` at its refresh's end, the next
+//! refresh starts at or below it and overwrites them, and no walk reads a row
+//! past `held` before it rewrites it. A chain of no own row launches what the
+//! refresh alone launches and reads its one id back as a step does.
+//!
 //! A walk is eager. A captured walk is refused by name. A store walk
 //! ([`WalkMode::Store`], the prompt's warmup) takes up to [`MTP35_STORE_ROWS`]
 //! rows at once and runs them through the layer's cache append alone
@@ -51,7 +64,8 @@
 //! ([`MtpArena::Step`]) reads the target head's normed row on the card,
 //! copied into the draft's own row on the engine stream: no readback.
 //! `held` counts the positions the draft's store holds; a walk from position
-//! 0 replaces that count. The body's reset does not reach it.
+//! 0 replaces that count, and a chain leaves it at its refresh's end. The
+//! body's reset does not reach it.
 
 use super::PrefillPath;
 use super::body::Kernels;
@@ -90,6 +104,18 @@ const STREAMS: usize = 1;
 /// The most rows one store walk takes: the columns of its GEMMs and the rows of
 /// its buffers ([`StoreArena`]).
 pub const MTP35_STORE_ROWS: usize = 256;
+
+/// The most ids one chain proposes: the refresh's last row's prediction, then
+/// one more for each own row. A verify of the whole proposal runs one row
+/// more.
+pub const MTP35_WIDTH: usize = 3;
+
+/// The most rows one eager walk takes: a refresh of a whole verify's rows.
+pub const MTP35_WALK_ROWS: usize = MTP35_WIDTH + 1;
+
+/// The words of a chain's readback: each place of the proposal, then the last
+/// head's fault word and site mask ([`crate::head::read_tokens`]' layout).
+const CHAIN_WORDS: usize = MTP35_WIDTH + 2;
 
 /// The draft layer's tensor names in its file.
 struct Names {
@@ -147,8 +173,28 @@ pub struct Mtp35 {
     /// `token_embd` and the head matrix of the target, at open.
     borrowed: [BorrowedPlanes; 2],
     /// Positions of this sequence the store holds: the first it does not.
-    /// A walk may start at or below it. A walk from position 0 replaces it.
+    /// A walk may start at or below it. A walk from position 0 replaces it;
+    /// a chain leaves it at its refresh's end, below its own rows.
     held: u32,
+    /// The position the next own row runs at: the end of the last eager walk
+    /// whose head ran on its last row, whose id (word 0 of the head's
+    /// readback) and normed row (`h'`) the own row reads on the card. `None`
+    /// before any such walk, from the start of any other walk or step, and
+    /// once a chain has read its proposal back.
+    own_at: Option<u32>,
+    /// A chain's readback ([`CHAIN_WORDS`]): each row's id as the row ends,
+    /// then the last head's fault word and site mask.
+    chain: DeviceBuffer<u32>,
+}
+
+/// Where a row's token comes from.
+#[derive(Clone, Copy, Debug)]
+enum RowToken {
+    /// An id the host holds, checked against the vocabulary.
+    Host(u32),
+    /// The id the row before proposed: word 0 of the head's readback, on the
+    /// card, which the embedding's lookup bounds.
+    Proposed,
 }
 
 /// Where a walk reads the target's final hidden rows.
@@ -163,7 +209,7 @@ pub enum MtpArena {
 }
 
 impl WalkBounds for Mtp35 {
-    const WALK_ROWS: usize = 2;
+    const WALK_ROWS: usize = MTP35_WALK_ROWS;
     /// The layer captures no walk.
     const GRAPH_ROWS: usize = 0;
     const STORE_ROWS: usize = MTP35_STORE_ROWS;
@@ -383,6 +429,8 @@ impl Mtp35 {
             head,
             borrowed,
             held: 0,
+            own_at: None,
+            chain: DeviceBuffer::zeroed(stream, CHAIN_WORDS)?,
         })
     }
 
@@ -421,9 +469,9 @@ impl Mtp35 {
 
     /// Card bytes of the step's scratch: the one-row arena, the embedding row,
     /// the join's pack and its q8_1 form, the copied target row and its normed
-    /// row, the head's rows, activations and logits, and a store walk's
-    /// buffers ([`StoreArena`]), less the residual stream counted in
-    /// [`Mtp35::resident_bytes`].
+    /// row, the head's rows, activations and logits, a chain's readback words
+    /// and a store walk's buffers ([`StoreArena`]), less the residual stream
+    /// counted in [`Mtp35::resident_bytes`].
     #[must_use]
     pub fn scratch_bytes(&self) -> usize {
         self.s.bytes()
@@ -435,6 +483,7 @@ impl Mtp35 {
             + self.h_row.num_bytes()
             + self.sp.bytes()
             + self.head.resident_bytes()
+            + self.chain.num_bytes()
             - self.hidden * size_of::<f32>()
     }
 
@@ -489,37 +538,48 @@ impl Mtp35 {
         self.head.logits_to_host(gpu)
     }
 
+    /// The last step's normed row (`hidden` f32): `h'`, the hidden row an own
+    /// row after it reads. Blocking read; gate/debug use.
+    pub fn normed_to_host(&self, gpu: &Gpu) -> Result<Vec<f32>, GpuError> {
+        self.head.normed_to_host(gpu)
+    }
+
     /// Enqueue one step of the draft for token `t` at position `pos` over
     /// the target's hidden row `h` (`hidden` f32 on the card, the row of the
     /// position before `t`): the join, `eh_proj`, the layer at `pos` over the
     /// draft's K/V rows `0..=pos`, and the head, whose token and logits the
     /// caller reads back. Eager; the target's `target` weights, kernels and
-    /// rope table are the ones its own layers launch with.
+    /// rope table are the ones its own layers launch with. The step moves the
+    /// head, so no own row follows it.
     pub(super) fn enqueue(
         &mut self,
         gpu: &Gpu,
         target: &Weights,
         kernels: (&Kernels, &DeviceBuffer<f32>, bool),
-        feed: (u32, usize),
+        (t, pos): (u32, usize),
         h: &DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        self.enqueue_layer(gpu, target, kernels, feed, h)?;
+        self.own_at = None;
+        self.enqueue_layer(gpu, target, kernels, (RowToken::Host(t), pos), h)?;
         self.enqueue_head(gpu, target)
     }
 
     /// [`Mtp35::enqueue`] without the head: the join, `eh_proj` and the layer
     /// at `pos`, whose output stays in the head's input row and whose K/V row
     /// `pos` is written. A later row reads that K/V row and nothing else of
-    /// this one.
+    /// this one. A [`RowToken::Proposed`] token is copied into the step's
+    /// record on the card, behind the head that wrote it.
     fn enqueue_layer(
         &mut self,
         gpu: &Gpu,
         target: &Weights,
         (k, table, mma): (&Kernels, &DeviceBuffer<f32>, bool),
-        (t, pos): (u32, usize),
+        (t, pos): (RowToken, usize),
         h: &DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        super::refuse_past_vocab(WHAT, &[t], self.vocab)?;
+        if let RowToken::Host(t) = t {
+            super::refuse_past_vocab(WHAT, &[t], self.vocab)?;
+        }
         if pos >= self.ctx {
             return Err(GpuError::shape(
                 WHAT,
@@ -540,7 +600,11 @@ impl Mtp35 {
             super::mtp38::at_open(target, b, WHAT)?;
         }
         let stream = gpu.stream();
-        self.sp.write(stream, t, launch_u32(WHAT, "pos", pos)?)?;
+        let at = launch_u32(WHAT, "pos", pos)?;
+        match t {
+            RowToken::Host(t) => self.sp.write(stream, t, at)?,
+            RowToken::Proposed => self.sp.write_chained(stream, self.head.token_words(), at)?,
+        }
         embed_into(
             gpu,
             target,
@@ -636,7 +700,7 @@ impl Mtp35 {
         gpu: &Gpu,
         target: &Weights,
         kernels: (&Kernels, &DeviceBuffer<f32>, bool),
-        feed: (u32, usize),
+        feed: (RowToken, usize),
     ) -> Result<(), GpuError> {
         // The pointer is taken before `enqueue_layer` borrows `self`, so the
         // two borrows of the row do not alias in the checker.
@@ -644,6 +708,124 @@ impl Mtp35 {
         // SAFETY: `enqueue_layer` reads `h` and does not write `h_row`.
         // `h_row` stays allocated.
         self.enqueue_layer(gpu, target, kernels, feed, unsafe { &*h })
+    }
+
+    /// A chain's `own` own rows after its refresh, which ended at position
+    /// `end` with its head on its last row ([`own_from`] refuses any other
+    /// last walk by name): own row `i` runs at `end + i` over the row before
+    /// it — that row's id copied into the step's record and its normed row
+    /// (`h'`) into the hidden row the layer reads, both on the card — through
+    /// the layer and the head. Each row's id is copied into the chain's
+    /// readback as the next row starts, the last row's and the last head's
+    /// fault words after the loop, so one read of [`Mtp35::chain`] holds the
+    /// proposal ([`crate::head::read_tokens`]). Nothing is read back here.
+    fn enqueue_own(
+        &mut self,
+        gpu: &Gpu,
+        target: &Weights,
+        kernels: (&Kernels, &DeviceBuffer<f32>, bool),
+        (end, own): (usize, usize),
+    ) -> Result<(), GpuError> {
+        let from = own_from(self.own_at.take(), end)?;
+        let stream = gpu.stream();
+        for i in 0..own {
+            self.keep_id(stream, i)?;
+            {
+                let normed = Window::<f32>::of(self.head.normed(), 0, self.hidden)?;
+                self.h_row.copy_from_device_raw(&normed, stream)?;
+            }
+            self.enqueue_layer_held(gpu, target, kernels, (RowToken::Proposed, from + i))?;
+            self.enqueue_head(gpu, target)?;
+        }
+        self.keep_id(stream, own)?;
+        // The fault word is the card's own, and the head's argmax copies it
+        // after its launch: the last head's pair names a fault any row of the
+        // chain raised.
+        let word = self.head.m() * size_of::<u32>();
+        let pair = Window::<u32>::of(self.head.token_words(), word, 2)?;
+        let mut tail =
+            WindowMut::<u32>::of_mut(&mut self.chain, MTP35_WIDTH * size_of::<u32>(), 2)?;
+        tail.copy_from_device_raw(&pair, stream)?;
+        Ok(())
+    }
+
+    /// The last head's id (word 0 of its readback) into place `place` of the
+    /// chain's readback, on the card.
+    fn keep_id(&mut self, stream: &CudaStream, place: usize) -> Result<(), GpuError> {
+        let id = Window::<u32>::of(self.head.token_words(), 0, 1)?;
+        let mut to = WindowMut::<u32>::of_mut(&mut self.chain, place * size_of::<u32>(), 1)?;
+        to.copy_from_device_raw(&id, stream)?;
+        Ok(())
+    }
+}
+
+/// A chain of `own` own rows after a refresh of `m` rows from `pos0`, into
+/// `places` ids, on a store of `ctx` rows, checked before the refresh moves
+/// anything: the proposal's ids (`1 + own`) and the refresh's end, where the
+/// first own row runs. Refused by name: no refresh row (the first id and the
+/// first own row's token and `h` are its last row's), more ids than
+/// [`MTP35_WIDTH`], fewer places than ids, and an own row past the store.
+fn chain_plan(
+    own: usize,
+    places: usize,
+    (pos0, m): (u32, usize),
+    ctx: usize,
+) -> Result<(usize, usize), GpuError> {
+    if m == 0 {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "a chain of no refresh row and {own} own rows: the proposal's first id, and an \
+                 own row's token and hidden row, are the refresh's last row's"
+            ),
+        ));
+    }
+    if own >= MTP35_WIDTH {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "a chain of {own} own rows: a proposal holds at most {MTP35_WIDTH} ids, {} own \
+                 rows after the refresh",
+                MTP35_WIDTH - 1
+            ),
+        ));
+    }
+    let ids = 1 + own;
+    if places < ids {
+        return Err(GpuError::shape(
+            WHAT,
+            format!("a proposal of {ids} ids into {places} places"),
+        ));
+    }
+    let end = (pos0 as usize).saturating_add(m);
+    if end.saturating_add(own) > ctx {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "a chain of {m} rows from position {pos0} and {own} own rows: its last own row \
+                 runs past a store of {ctx}"
+            ),
+        ));
+    }
+    Ok((ids, end))
+}
+
+/// The position the first own row of a chain whose refresh ended at `end`
+/// runs at, from the draft's record of its last walk (`own_at`). Refused by
+/// name: no eager walk with a head since the last step, store walk or chain
+/// (`None`), and a last walk that ended elsewhere.
+fn own_from(own_at: Option<u32>, end: usize) -> Result<usize, GpuError> {
+    match own_at {
+        None => Err(GpuError::state(
+            WHAT,
+            "the walk an own row follows: a refresh whose head ran on its last row (a store walk, \
+             a step of its own and a chain that read its proposal back leave none)",
+        )),
+        Some(at) if at as usize != end => Err(GpuError::shape(
+            WHAT,
+            format!("an own row at position {end}: the last walk's head ran for position {at}"),
+        )),
+        Some(at) => Ok(at as usize),
     }
 }
 
@@ -1019,9 +1201,15 @@ pub fn mtp_walk(
     m.note_fault(WHAT, r)
 }
 
-/// One window's chain: the refresh walked, then the head's argmax into
-/// `out`'s first place. An own row, a probability buffer, a store walk and a
-/// captured walk are refused by name. The proposal is one id.
+/// One window's chain, one readback: the refresh walked with its head on its
+/// last row, then `own` own rows, each walking the row before it on the card
+/// (module doc); the proposal, `1 + own` ids with the refresh's prediction
+/// first, written to the front of `out`, and how many. Refused by name before
+/// anything moves: more ids than [`MTP35_WIDTH`], `out` shorter than the
+/// proposal, an own row past the store, a probability buffer, a store walk
+/// and a captured walk. The draft's store then holds the sequence through the
+/// refresh: the own rows' K/V rows past it are provisional, the next
+/// refresh's to overwrite. A fault any row raised is the chain's error.
 pub fn mtp_chain(
     m: &mut super::Qwen35moeModel,
     refresh: Feed<'_, MtpArena>,
@@ -1045,12 +1233,6 @@ fn chain_rows(
     out: &mut [u32],
     p: Option<&mut [f32]>,
 ) -> Result<usize, GpuError> {
-    if own != 0 {
-        return Err(draft::refuse_own(
-            WHAT,
-            &format!("a chain of {own} own rows"),
-        ));
-    }
     if p.is_some() {
         return Err(GpuError::shape(
             WHAT,
@@ -1063,14 +1245,47 @@ fn chain_rows(
             "a chain in the store walk's mode: it reads the head",
         ));
     }
-    if out.is_empty() {
-        return Err(GpuError::shape(WHAT, "a proposal of 1 id into 0 places"));
+    let (ctx, host_head) = {
+        let (_, _, body) = m.body_parts(WHAT)?;
+        let d = body.mtp.as_ref().ok_or_else(no_layer)?;
+        (d.ctx, d.head.reads_on_host())
+    };
+    if own > 0 && host_head {
+        return Err(GpuError::state(
+            WHAT,
+            "the draft head's normed row and id on the card, which an own row reads",
+        ));
     }
+    let rows = (refresh.pos0, refresh.tokens.len());
+    let (ids, end) = chain_plan(own, out.len(), rows, ctx)?;
     walk_rows(m, refresh, head, mode)?;
-    let (gpu, _, body) = m.body_parts(WHAT)?;
-    let id = body.mtp.as_ref().ok_or_else(no_layer)?.token(gpu)?;
-    out[0] = id;
-    Ok(1)
+    let (gpu, w, body) = m.body_parts(WHAT)?;
+    let Body35Fields {
+        mtp,
+        k,
+        rope,
+        seq_rope,
+        mma,
+        ..
+    } = split_body(body)?;
+    // The store holds the sequence through the refresh: an own row's K/V row
+    // past it is provisional, and the next refresh starts at or below it.
+    mtp.held = u32::try_from(end)
+        .map_err(|_| GpuError::shape(WHAT, format!("a refresh ending at {end} passes u32")))?;
+    if own == 0 {
+        mtp.own_at = None;
+        out[0] = mtp.token(gpu)?;
+        return Ok(1);
+    }
+    let table = crate::media::rope_table(rope, seq_rope.as_ref());
+    mtp.enqueue_own(gpu, w, (k, table, *mma), (end, own))?;
+    let read = crate::head::read_tokens(gpu, &mtp.chain)?;
+    let proposal = read.get(..ids).ok_or(GpuError::state(
+        WHAT,
+        "a chain readback of every proposed id",
+    ))?;
+    out[..ids].copy_from_slice(proposal);
+    Ok(ids)
 }
 
 fn walk_rows(
@@ -1152,6 +1367,9 @@ fn walk_rows(
         seq_rope,
         mma,
     } = split_body(body)?;
+    // The walk moves the head or leaves it stale: only an eager walk that
+    // ends below records where an own row may follow it.
+    mtp.own_at = None;
     if pos0 == 0 {
         mtp.held = 0;
     }
@@ -1222,7 +1440,7 @@ fn walk_rows(
                     first,
                 } => norm_row(mtp, gpu, w, u, eps, first + i)?,
             }
-            mtp.enqueue_layer_held(gpu, w, (k, table, mma), (t, pos))?;
+            mtp.enqueue_layer_held(gpu, w, (k, table, mma), (RowToken::Host(t), pos))?;
         }
         // Only the last row's token and logits are read: every earlier row's
         // output is dead once its keys and values are stored.
@@ -1237,6 +1455,11 @@ fn walk_rows(
         )
     })?;
     mtp.held = mtp.held.max(end);
+    if mode != WalkMode::Store {
+        // The head ran on the walk's last row: its id and normed row are
+        // what an own row at `end` reads.
+        mtp.own_at = Some(end);
+    }
     Ok(())
 }
 
@@ -1300,4 +1523,74 @@ pub fn prompt_with35(
             m.prefill_hooked(ids, path, Some(&mut hook), end)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MTP35_WALK_ROWS, MTP35_WIDTH, chain_plan, own_from};
+    use crate::GpuError;
+
+    /// A chain plans `1 + own` ids into at least as many places, its own rows
+    /// from the refresh's end and the last one inside the store; with no
+    /// refresh row, or past the width, the places or the store, it is refused
+    /// by name.
+    #[test]
+    fn a_chain_plans_its_own_rows_inside_the_width_the_places_and_the_store() {
+        assert_eq!(
+            MTP35_WALK_ROWS,
+            MTP35_WIDTH + 1,
+            "a refresh of a whole verify's rows is one walk"
+        );
+        for (own, places, rows, ctx, want) in [
+            (0, 1, (5, 1), 16, (1, 6)),
+            (2, 3, (5, MTP35_WALK_ROWS), 16, (3, 9)),
+            (1, 3, (5, 2), 16, (2, 7)),
+            (2, 3, (12, 2), 16, (3, 14)),
+        ] {
+            let got = chain_plan(own, places, rows, ctx)
+                .unwrap_or_else(|e| panic!("{own} own rows from {rows:?} in {ctx}: {e}"));
+            assert_eq!(
+                got, want,
+                "ids and the refresh's end of {own} own rows after {rows:?}"
+            );
+        }
+        for (own, places, rows, ctx, says) in [
+            (MTP35_WIDTH, 8, (5, 1), 16, "a proposal holds at most 3 ids"),
+            (2, 2, (5, 1), 16, "a proposal of 3 ids into 2 places"),
+            (0, 0, (5, 1), 16, "a proposal of 1 ids into 0 places"),
+            (2, 3, (13, 2), 16, "runs past a store of 16"),
+            (0, 1, (u32::MAX, 1), 16, "runs past a store of 16"),
+            (2, 3, (5, 0), 16, "a chain of no refresh row and 2 own rows"),
+            (0, 1, (5, 0), 16, "a chain of no refresh row and 0 own rows"),
+        ] {
+            let e = chain_plan(own, places, rows, ctx).expect_err(
+                "a chain with no refresh row, or past the width, its places or the store",
+            );
+            assert!(
+                matches!(e, GpuError::Shape { .. }) && e.to_string().contains(says),
+                "{own} own rows into {places} places after {rows:?} in {ctx}: {e}"
+            );
+        }
+    }
+
+    /// An own row runs only at the end of the walk whose head ran last; no
+    /// such walk, or one that ended elsewhere, is refused by name.
+    #[test]
+    fn an_own_row_follows_only_the_walk_whose_head_ended_where_it_runs() {
+        assert_eq!(
+            own_from(Some(9), 9).expect("the refresh ended at 9"),
+            9,
+            "the first own row runs at the refresh's end"
+        );
+        let e = own_from(None, 9).expect_err("no walk with a head");
+        assert!(
+            matches!(e, GpuError::State { .. }) && e.to_string().contains("a store walk"),
+            "an own row with no walk before it: {e}"
+        );
+        let e = own_from(Some(8), 9).expect_err("a walk that ended elsewhere");
+        assert!(
+            matches!(e, GpuError::Shape { .. }) && e.to_string().contains("position 8"),
+            "an own row at another walk's end: {e}"
+        );
+    }
 }

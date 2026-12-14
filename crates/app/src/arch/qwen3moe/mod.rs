@@ -12,8 +12,9 @@
 //! of a qwen35moe file ([`Body35`]): the same schedule's wide half
 //! (`PrefillPath::Wide`) and the checkpoints' keep rule — the nearest
 //! checkpoint a marked prompt call took at or below the cut. Its in-file
-//! next-token layer is [`mtp35`]'s [`MtpBody`](crate::mtp::MtpBody), one id
-//! a proposal, driven by the shared window.
+//! next-token layer is [`mtp35`]'s [`MtpBody`](crate::mtp::MtpBody), up to
+//! three ids a proposal (the layer's own rows after the first), driven by the
+//! shared window.
 //!
 //! A Qwen3.6 body opened with media
 //! ([`Open35::media`](bloomery_gpu::arch::qwen3moe::Open35::media)) is a

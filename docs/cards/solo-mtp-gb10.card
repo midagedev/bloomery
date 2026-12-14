@@ -1,0 +1,32 @@
+# solo-mtp-gb10: the dense Qwen3.8-27B's in-file MTP draft (width 1) against plain on the DGX Spark, the denominator a wider
+# draft or a self-draft is read against there. R(a) = (1 + a) / (c_v(2) + x(a)) as q35mtp derived it, with this card's cells:
+# c_v(2) = 1.128 (solo-cv32, GB10, measured) and a draft row of 1,306.3 MB (q35mtp's bytes) at the step's own 226 GB/s
+# [derived from solo-cv32's 73.3 ms step over 16.5 GB] = 5.78 ms = 0.0788 step, so x(a) = 0.0788 (1 + a).
+# a 0.60 -> +27.6 %, 0.73 -> +36.8 %, 0.864 -> +46.2 % [derived]; a was 0.864 on the A6000's sitting (prose, one reply).
+kind: ab
+question: does the 27B decode faster under its in-file MTP draft than plain on the GB10, at the speed its verify cost and
+  the draft's bytes say?
+term: tok/s (timings.predicted_per_second) @ depth 512 prose, qwen38d bloomery-serve at its serving defaults,
+  BLOOMERY_DRAFT=mtp against BLOOMERY_DRAFT=off (same binary), DGX Spark GB10; the depth 4096 pair is a co-row
+unit: %
+predict: 27..47
+rounds: 4
+condition: one lease, BLOOMERY_MODEL=qwen38d, one tree, same-binary lever arms; no row is [cpu-busy], [other-busy] or
+  [cold]; DEPTH_SERVE_AFTER prints each arm group's spec_decode draft and accepted token totals, a = accepted / drafted
+decide-in: width 1 costs what the cells say; a width of 3..7 is priced from c_v(4..8) = 1.16..1.30 on this card and the
+  acceptance a row deep, which Mtp35's own-row chain would have to be built to measure
+decide-below: under +27 %: a below 0.60 on this corpus, or the draft row costs more than 5.8 ms: read the counters first
+decide-above: over +47 %: a above 0.864 or the verify cheaper than 1.128: re-fit from the counters
+# Outcome (2026-12-14, DGX Spark GB10, driver 580.178.04, depth-serve under the lease, 4 rounds, 16 servers, tree 402e7211b +
+#  the solo-cv32 bench, bloomery-serve sha256 32b52333b16b packed with tools/oxart-pack.sh; no row cpu-busy, other-busy or
+#  cold): tg mtp vs off: D 512 13.80 -> 21.03 tok/s, +52.32 % +- 2.21 %; D 4096 13.53 -> 19.77 tok/s, +46.10 % +- 0.62 %;
+#  pp holds 0 at D 4096 (-0.33 % +- 0.50); at D 512 pp scattered (one low row an arm, +- 47.81 %) and is not read.
+#  Counters: D 512 59 accepted of 64 drafted, a = 0.922; D 4096 56 of 67, a = 0.836 (one reply each).
+#  D 512 is above the band: decide-above, a is over 0.864. Re-fit: R(0.922) = 1.922 / (1.128 + 0.0788 x 1.922) = +50.2 %
+#  [derived] against +52.32 % measured; R(0.836) with c_v(2) = 1.126 at depth 4096 = +44.5 % [derived] against +46.10 %.
+#  The width-1 draft costs what the cells say on this card.
+#  Priced from here [derived, taking a row's acceptance as depth 1's at every depth, an upper bound: no deeper row is
+#  measured]: width 3 at a = 0.84 keeps 3.14 positions a verify for c_v(4) 1.165 + 0.0788 x 5.14 = 1.57 steps, 2.0 x plain;
+#  width 7 keeps 4.70 for 2.11 steps, 2.2 x plain. A two-pass self-draft block on the same card is 1.5..1.9 x plain
+#  (solo-cv32). On the GB10 the next term is the in-file draft's own-row chain (Mtp35 refuses an own row today), not the
+#  adapter.

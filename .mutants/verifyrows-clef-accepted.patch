@@ -1,0 +1,11 @@
+--- a/crates/gpu-gates/src/bin/bench_verify_rows.rs
++++ b/crates/gpu-gates/src/bin/bench_verify_rows.rs
+@@ -159,7 +159,7 @@
+     /// Refused by name unless the file's `general.architecture` is `qwen35`.
+     pub fn refuse_unless_qwen35(arch: Option<&str>) -> Result<(), GateError> {
+         match arch {
+-            Some("qwen35") => Ok(()),
++            Some("qwen35" | "clef") => Ok(()),
+             other => Err(format!(
+                 "the model is {:?}; the verify-cost bench times the dense Qwen3.8 file, architecture \"qwen35\"",
+                 other.unwrap_or("<missing>")

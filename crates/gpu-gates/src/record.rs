@@ -4124,6 +4124,42 @@ pub static H2D_PROBE: &[&Kind] = &[&H2D_READBACK];
 /// one line a rank.
 pub static LINK_PROBE: &[&Kind] = &[&LINK_PATH, &LINK_GATHER];
 
+/// One cell of `bench_verify_rows`: the median wall of a unit of `k` rows at a seeded depth, over its repeats, and its
+/// ratio to the plain step at the same depth.
+pub static VERIFY_ROWS: Kind = Kind {
+    name: "verify_rows",
+    head: "verify rows",
+    doc: "One unit of the verify-cost bench: the arm (step, the captured pass of k rows, or the wide arm's unit of k rows), the seeded depth, the rows k, the repeats it ran after its discarded warm-up, the median, least and greatest wall of one unit in ms, the spread (greatest less least, over the median), c_v (the median over the plain step's median at the same depth) and the card's name.",
+    parts: &[
+        key("arm", Word, ""),
+        key("depth", U64, "positions"),
+        key("k", U64, "rows"),
+        key("repeats", U64, "runs"),
+        key("median_ms", F64(3), "ms"),
+        key("min_ms", F64(3), "ms"),
+        key("max_ms", F64(3), "ms"),
+        key("spread_pct", F64(2), "%"),
+        key("c_v", F64(4), "ratio"),
+        key("card", Text, ""),
+    ],
+};
+
+/// The card's clocks around one depth of `bench_verify_rows`.
+pub static VERIFY_WITNESS: Kind = Kind {
+    name: "verify_witness",
+    head: "verify witness",
+    doc: "The card's state before or after the timed cells of one depth: the phase (pre or post), the depth, for each card the driver lists under the engine's card name its SM clock in MHz and its clock-event mask (the reasons the card holds its clock down, 0x0000000000000000 when none) as comma-joined index:mhz:mask words (unavailable-<reason> when the driver could not be asked), then the card's name.",
+    parts: &[
+        key("phase", Word, ""),
+        key("depth", U64, "positions"),
+        key("clocks", Word, "index:MHz:mask"),
+        key("card", Text, ""),
+    ],
+};
+
+/// The records `bench_verify_rows` prints: a line a depth and unit, and the card's witness around each depth.
+pub static BENCH_VERIFY_ROWS: &[&Kind] = &[&VERIFY_ROWS, &VERIFY_WITNESS];
+
 /// The width chooser's state on `r`, a `draft summary` or an `mtp width`
 /// record: the gate's width, each width's cost median in ms (`-` while
 /// unread), the mean acceptance profile, the recent-window gate rates and

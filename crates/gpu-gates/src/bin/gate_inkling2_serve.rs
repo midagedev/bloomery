@@ -1907,7 +1907,14 @@ mod gate {
         let draft = bloomery_levers::DRAFT;
         // Each arm: the server's name, its levers, the window its `draft rule` names, and the
         // `timings.draft_off` its sampled request carries (`None`: the key is absent).
-        let arms: [(&str, &[(&str, Option<&str>)], &str, Option<&str>); 2] = [
+        /// One arm: the server's name, its levers, the window and the sampled request's `draft_off`.
+        type Arm<'a> = (
+            &'a str,
+            &'a [(&'a str, Option<&'a str>)],
+            &'a str,
+            Option<&'a str>,
+        );
+        let arms: [Arm<'_>; 2] = [
             (
                 "serve-sampled-wide",
                 &[(draft, None), (DSPARK_MODEL, None), (RECALL_WIDE, None)],

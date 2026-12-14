@@ -991,6 +991,15 @@ bench-gpu-kernels *ARGS:
 bench-picks *ARGS:
     ./tools/box.sh '{{precheck}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin bench_picks && bash tools/ref/bench-picks.sh {{ARGS}}'
 
+# The verify-cost bench (DSpine R0b, lead-only on the box; contributors under tools/box.sh's local mode): one plain step, the
+# captured `step_rows::<M>` passes for M = 2..8 and the wide arm's 9..16-row units (eager) on the dense Qwen3.8-27B (`qwen35`,
+# the model from BLOOMERY_REF_MODEL or `--model`) at seeded depths 6 / 1024 / 4096, interleaved over 5 repeats with a discarded
+# warm-up, under the lease and the prediction card docs/cards/dspine-verify-k.card (BLOOMERY_VERIFY_CARD names another). Prints `verify rows` records (median, spread,
+# c_v = unit / step) and the card's `verify witness` records; ARGS go to the bin (`--depths`, `--ks`, `--ctx`, `--model`).
+verify_card := env_var_or_default('BLOOMERY_VERIFY_CARD', 'docs/cards/dspine-verify-k.card')
+bench-verify-rows *ARGS:
+    ./tools/box.sh '{{precheck}} {{verify_card}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin bench_verify_rows && BLOOMERY_LEASE_CARD={{verify_card}} bash tools/ref/bench-verify-rows.sh {{ARGS}}'
+
 # The bench's bit check alone, on any card and with no timing lease: every pair's candidates give the same bits.
 bench-picks-check *ARGS:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin bench_picks && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh bench_picks --check {{ARGS}}'

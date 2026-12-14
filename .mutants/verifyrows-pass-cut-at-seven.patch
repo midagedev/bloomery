@@ -1,0 +1,11 @@
+--- a/crates/gpu-gates/src/bin/bench_verify_rows.rs
++++ b/crates/gpu-gates/src/bin/bench_verify_rows.rs
+@@ -71,7 +71,7 @@
+         pub fn of(k: usize) -> Unit {
+             match k {
+                 1 => Unit::Step,
+-                k if k <= MAX_PASS_ROWS => Unit::Pass(k),
++                k if k < MAX_PASS_ROWS => Unit::Pass(k),
+                 k => Unit::Wide(k),
+             }
+         }

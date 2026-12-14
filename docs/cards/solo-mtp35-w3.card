@@ -1,0 +1,46 @@
+# solo-mtp35-w3: the dense Qwen3.8-27B's in-file MTP draft at width 3 (Mtp35's own-row chain, round mtp35own)
+# against
+# plain on the DGX Spark. Cells: c_v(4) = 1.157 at depth 512 (solo-cv32, measured); a draft row 1,306.3 MB =
+# 5.78 ms
+# = 0.0788 step (solo-mtp-gb10), of which the Q6_K head (248320 x 5120, 1,042.9 MB) is 0.063 and the layer
+# 0.016 [derived].
+# A window: the verify c_v(4), the refresh's E rows through the layer (the head on its last row alone), two
+# own rows whole,
+# and the residual width 1 left: 1.922 / 1.5232 - 1.128 - (1.922 x 0.016 + 0.063) = 0.040 step [derived from
+# solo-mtp-gb10's +52.32 %], taken per window (low cost) or per eager row, 0.0208 x (E + 2) (high cost).
+# E(3) = 1 + a1 + a1 a2 + a1 a2 a3, a1 = 0.922 (measured, depth 1) [derived, a2 and a3 unmeasured]:
+# a2 = a3 = 0.922 (upper bound): E 3.556, cost 1.474..1.550 steps -> +129..+141 %
+# a2 0.75, a3 0.65: E 3.063, cost 1.467..1.532 -> +100..+109 %
+# a2 0.60, a3 0.50: E 2.752, cost 1.462..1.520 -> +81..+88 %
+kind: ab
+question: does the 27B decode faster under its in-file MTP draft at width 3 than plain on the GB10, at the
+  speed the four-row verify, the draft's rows and the acceptance a row deep say?
+term: tok/s (timings.predicted_per_second) @ depth 512 prose, qwen38d bloomery-serve at its serving defaults
+  and BLOOMERY_MTP_WIDTH=fixed, BLOOMERY_DRAFT=mtp against BLOOMERY_DRAFT=off (same binary), DGX Spark GB10;
+  the depth 4096 pair is a co-row
+unit: %
+predict: 81..141
+rounds: 4
+condition: one lease, BLOOMERY_MODEL=qwen38d, one tree, same-binary lever arms; no row is [cpu-busy],
+  [other-busy] or [cold]; DEPTH_SERVE_AFTER prints each arm group's spec_decode draft and accepted totals and
+  the by-depth counters (source mtp, depth 1..3), a_d = accepted over drafted at depth d
+decide-in: re-fit a2 and a3 from the by-depth counters; then A/B BLOOMERY_MTP_WIDTH=cost against fixed, and
+  price a reduced head for the own rows (the head is 80 % of an own row's bytes)
+decide-below: under +81 %: a2 or a3 under 0.60 / 0.50, or an own row costs more than 5.8 ms: read the by-depth
+  counters first, then one nsys window against the derived 5.78 ms an own row
+decide-above: over +141 %: above the constant-acceptance bound, so the four-row verify costs under 1.157 steps
+  or the counters are off: re-read solo-cv32's 4-row cell and the counters
+# Outcome (2026-12-14, DGX Spark GB10, driver 580.178.04, depth-serve under the lease, 4 rounds, 24 servers, tree 402e7211b +
+#  round mtp35own uncommitted, bloomery-serve packed with tools/oxart-pack.sh; no row cpu-busy, other-busy or cold;
+#  gate_qwen35moe_mtp green on the same tree and card, both files, clauses (o) and (v) included):
+#  D 512: off 13.59, width 3 fixed 33.04 tok/s, +143.09 % +- 2.23 %; BLOOMERY_MTP_WIDTH=cost (the unset default) 29.25,
+#  +115.21 % +- 2.10 %. D 4096: off 13.43, fixed 26.73, +99.09 % +- 3.08 %; cost 25.23, +87.90 % +- 1.25 %. pp holds 0 on
+#  every pair. Width 1 on the same card a sitting earlier (solo-mtp-gb10, another binary): 21.03 and 19.77 tok/s, so width 3
+#  fixed reads +57 % and +35 % over it [derived across two sittings].
+#  D 512 sits at the band's top edge (+141): decide-above by 2 points, inside the interval. The hook ran on the D 4096
+#  servers only: fixed, 43 windows, kept through depth 1 / 2 / 3 = 34 / 28 / 24, so a1 0.79, a2 0.82, a3 0.86 given the row
+#  before (one reply) and 3.0 positions a verify; D 512's counters were not read, so its a2 and a3 are not re-fit.
+#  The width chooser loses to the whole proposal on this card: cost against fixed is -11.5 % at D 512 and -5.6 % at D 4096
+#  [derived from the two arms' means]; under cost the same reply drafted 44 / 40 / 36 rows a depth and kept 34 / 27 / 20.
+#  Next: why the chooser cuts windows that pay on the GB10 (its pass medians against solo-cv32's cells), then the own
+#  rows' head (80 % of a row's bytes).

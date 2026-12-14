@@ -1,0 +1,11 @@
+--- a/crates/gpu-gates/src/bin/bench_verify_rows.rs
++++ b/crates/gpu-gates/src/bin/bench_verify_rows.rs
+@@ -244,7 +244,7 @@
+ 
+     /// `c_v`: the unit's median over the step's.
+     pub fn cost_ratio(unit_ms: f64, step_ms: f64) -> f64 {
+-        unit_ms / step_ms
++        step_ms / unit_ms
+     }
+ 
+     /// The driver's clocks for every card named `card`: `index:mhz:mask` words, comma-joined; the named reason when it

@@ -1,0 +1,50 @@
+# solo-cv32: what one pass of 16, 32 and 64 rows costs against one plain step on the dense Qwen3.8-27B, RTX 5090. A self-draft
+# block (SoloSpec, two-pass) is one 32-row draft pass and one 32-row verify pass of the target, a one-pass block 64 rows; the
+# paper takes t(m) = t(1) and prices a block at 2.0..2.8 steps on NVFP4 (its numbers, RTX PRO 6000, SGLang). Here rows past 8
+# run the wide (GEMM) arm, which reads each weight once a unit. The dspine card's crossover k* (compute a row against the weight
+# read) is 36..73 on sm_120a [derived there], so c(32) = 1 + 32 / k* = 1.44..1.89 and c(16) = 1.22..1.44, c(64) = 1.9..2.8
+# [derived]; the wide arm runs eager (no graph), which the band's top carries as +0.3. The wide unit reads one head row, so a
+# verify's 32 heads (1.04 GB a read-once launch) are not in the cell. The GB10 (the paper's own Spark row: AR 9.9 tok/s, two-pass
+# 3.32x on NVFP4) is a co-row: k* 71..143 there [derived, dspine card], so c(32) = 1.22..1.45 [derived].
+# Break-even against the 27B's MTP default (+39.4 %, q35mtp, A6000): accepted 6.0..7.5 a block (the paper's, T = 1, NVFP4; on
+# Q4_K_M unmeasured) over two passes beats 1.39 when c(32) < 2.2..2.7 [derived].
+kind: profile
+question: does a 32-row wide unit on the 27B cost under 2.2 plain steps on the RTX 5090, so that a two-pass self-draft block
+  can beat the MTP default?
+term: c_v(32) = median wall of a 32-row wide unit / median wall of one plain step, depth 512, batch 1, Qwen3.8-27B Q4_K_M,
+  RTX 5090 (bench_verify_rows); k = 8, 16, 24, 64, depth 4096 and the same cells on the GB10 are co-rows
+unit: ratio
+predict: 1.4..2.2
+condition: bench-verify-rows.sh holds the lease for the whole run; each unit has one discarded warm-up and 5 interleaved
+  repeats, re-seeded to its depth before every timed region; the witness blocks show no other compute process; a cell above
+  3 % spread is read again before it counts
+decide-in: a self-draft block is priced at 2 c(32) steps; the next card is the adapter's accepted length on the Q4_K_M target
+  (chain, greedy), before any engine owner is built
+decide-below: under 1.4: the wide arm is cheaper than the derivation; widen MTP and the block drafts' verify past 8 rows first
+  (no adapter needed), then the self-draft
+decide-above: over 2.2: a self-draft block cannot beat MTP on this file; the term to lower is the wide arm's per-row cost
+  (read the cells' slope), and the self-draft waits
+# Outcome (2026-12-14, DGX Spark GB10, driver 580.178.04, bench-verify-rows.sh under the lease, tree 402e7211b + this bench,
+#  binary packed with tools/oxart-pack.sh, medians of 5): the GB10 co-row only. The judged RTX 5090 cell is not measured: the
+#  card held another session's bloomery-serve (27.5 GB) and the 27B does not fit beside it.
+#  depth 512: step 73.330 ms; pass c_v(2, 4, 8) 1.1281 / 1.1573 / 1.2438; wide c_v(16, 24, 32, 64) 1.8313 / 1.8892 / 1.9409 /
+#  2.0915 (134.291 / 138.534 / 142.325 / 153.368 ms). depth 4096: step 75.069 ms; pass 1.1262 / 1.1724 / 1.2996; wide 1.8371 /
+#  1.8825 / 1.9249 / 2.0732. Spread <= 2.55 % except the three depth-512 pass cells (33..38 %, one high sample each; their
+#  medians sit within 4.5 % of the depth-4096 cells).
+#  GB10 c(32) = 1.94 against 1.22..1.45 predicted: above. The wide arm's slope is 0.40 ms a row (16 -> 64 rows) on an intercept
+#  of about 128 ms [derived from the cells], 1.75 steps before any row. A second run under nsys (not a timing of record; step
+#  74.129 ms, wide 32 143.832 ms, c_v 1.9403) puts the unit in two kernels: gemm_q4k 96.7 ms and gemm_q6k 44.3 ms a unit, the
+#  head 4.6 ms, everything else under 2 ms [derived: kernel totals over 6 units]. So the GEMM walks the file's 16.5 GB at
+#  about 117 GB/s where the step's gemv walks it at about 226 GB/s [derived]: the term is the grouped GEMM's cost a weight
+#  byte at few rows, not the rows. The captured pass is cheap on this card: 8 rows cost 1.24..1.30 steps (A6000: 2.40).
+#  Priced [derived]: a two-pass block is 2 x 1.94 = 3.9 steps without its 32 heads; at the paper's accepted 6.0..7.5 that is
+#  1.5..1.9 x plain on the GB10. With the GEMM at the gemv's walk rate the same block would be about 2.4 steps.
+# Outcome, the judged cell (2026-12-14, RTX 5090, bench-verify-rows.sh under the lease on ws, tree 402e7211b + this bench +
+#  round mtp35own uncommitted, medians of 5, every spread <= 0.18 %):
+#  depth 512: step 11.322 ms; pass c_v(2, 4, 8) 1.1276 / 1.2296 / 1.5412; wide c_v(16, 24, 32, 64) 3.0475 / 3.3516 / 3.6165 /
+#  4.4145 (34.505 / 37.948 / 40.947 / 49.982 ms). depth 4096: step 11.638 ms; pass 1.1386 / 1.2618 / 1.6275; wide 3.2304 /
+#  3.5286 / 3.7933 / 4.5673.
+#  c_v(32) = 3.62 against 1.4..2.2: decide-above. A two-pass self-draft block is 7.2 steps before its heads, so at the
+#  paper's accepted 6.0..7.5 it is slower than plain, and the self-draft waits on this file and card. The wide arm's slope
+#  is 0.32 ms a row (16 -> 64 rows) on an intercept of about 29 ms, 2.6 steps before any row [derived from the cells]:
+#  the same shape as the GB10's, a larger share here. The term is the grouped GEMM's cost a weight byte at few rows.
