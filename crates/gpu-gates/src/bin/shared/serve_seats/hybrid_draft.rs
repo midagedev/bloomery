@@ -6,7 +6,6 @@
 use app::Session;
 use bloomery_gpu::model::{ChainBody, Slots};
 use bloomery_gpu_gates::GateError;
-use runtime::Target as _;
 use runtime::prompt::CallEnd;
 use serve::{Drafted, Sampler};
 
@@ -73,16 +72,13 @@ pub trait SeatDraft<B: ChainBody> {
 
     /// The session's cut to `pos`, which [`SeatDraft::keep`] granted: the draft's store stays
     /// through the entry at `pos`, and the next prompt call, from `pos` over the id that entry was
-    /// written for, joins the draft to it. A cut to 0 is the session's reset.
+    /// written for, joins the draft to it. A cut to 0 is the session's reset
+    /// ([`SlotDrafts::cut_through`], the rule's one owner).
     fn cut(&mut self, s: &mut Session<B>, pos: u32) -> Result<(), GateError>;
 
     /// The longest prefix of at most `n` positions a cut keeps (`body` the target's rule), and the
-    /// rule that kept less. A cut that moves the position keeps one position less than the target's
-    /// rule grants: the draft's entry at the first fed position reads the target's hidden row
-    /// before it, which a cut takes back, so the prompt call feeds one more id and its pass writes
-    /// that row; the entry at the cut's own position stays in the draft's store
-    /// ([`SeatDraft::cut`]). Nothing is cut when every held position is kept, or from an empty
-    /// model.
+    /// rule that kept less: one position less than the target's rule grants where the cut moves
+    /// the position ([`SlotDrafts::keep_through`]).
     fn keep(
         &self,
         s: &Session<B>,
@@ -167,15 +163,7 @@ where
 
     fn cut(&mut self, s: &mut Session<B>, pos: u32) -> Result<(), GateError> {
         let sel = s.selected();
-        if pos == 0 {
-            return SlotDrafts::reset(self, s, sel);
-        }
-        let held = s.pos();
-        s.cut(pos)?;
-        if pos < held {
-            self.rejoin_through(sel, pos)?;
-        }
-        Ok(())
+        self.cut_through(s, sel, pos)
     }
 
     fn keep(
@@ -184,17 +172,7 @@ where
         n: usize,
         body: &dyn Fn(usize) -> (usize, Option<String>),
     ) -> (usize, Option<String>) {
-        if n == 0 || n >= s.pos() as usize || !SlotDrafts::mtp(self) {
-            return body(n);
-        }
-        let (k, why) = body(n - 1);
-        let why = format!(
-            "the MTP draft's entry at the first fed position reads the target's hidden row before \
-             it, which a cut takes back, so the prompt call feeds one more id: cut to at most {}{}",
-            n - 1,
-            why.map(|w| format!(", then {w}")).unwrap_or_default()
-        );
-        (k, Some(why))
+        self.keep_through(s, n, body)
     }
 
     fn close(&mut self) {

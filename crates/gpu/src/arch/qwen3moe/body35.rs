@@ -2026,9 +2026,11 @@ impl Body35 {
 
     /// A cut to `pos`, behind the stores' position: the point at `pos`
     /// planned for the next call ([`Body35::settle`]), every later point
-    /// dropped as another branch's. Refused by name, nothing moved, at 0 (a
-    /// reset), past what the stores hold, and where no point stands; the
-    /// model's position is the caller's ([`GpuModel::rollback`] stands it).
+    /// dropped as another branch's, and the next-token layer's store cut
+    /// through the entry at `pos` ([`Mtp35::cut`]). Refused by name, nothing
+    /// moved, at 0 (a reset), past what the stores hold, and where no point
+    /// stands; the model's position is the caller's ([`GpuModel::rollback`]
+    /// stands it).
     fn cut(&mut self, pos: u32) -> Result<(), GpuError> {
         const WHAT_C: &str = "qwen35moe::Body35::cut";
         if pos == 0 {
@@ -2043,6 +2045,9 @@ impl Body35 {
         self.ckpt.cut(pos, self.held)?;
         self.held = pos;
         self.pending = None;
+        if let Some(d) = self.mtp.as_mut() {
+            d.cut(pos);
+        }
         Ok(())
     }
 

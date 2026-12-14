@@ -26,7 +26,9 @@
 //! ([`SlotDrafts::rejoin`]); a seat whose cut keeps the draft's store through the entry at the cut
 //! position (the target's own keep is one position less, so the next prompt call re-feeds the id
 //! that entry was written for and its pass writes the hidden row the entry after it reads) rejoins
-//! through it ([`SlotDrafts::rejoin_through`]); otherwise it turns the slot's draft off
+//! through it ([`SlotDrafts::rejoin_through`]), the keep and the cut of that rule one owner here
+//! for the qwen3 and hybrid seats ([`SlotDrafts::keep_through`], [`SlotDrafts::cut_through`]);
+//! otherwise it turns the slot's draft off
 //! ([`SlotDrafts::turn_off`]): every call on that slot is the session's own
 //! until the slot's next reset, and each prompt call (or the first step when
 //! the call is empty) prints an `mtp prompt` record that names why.
@@ -878,16 +880,66 @@ where
     /// again: the slot's next call, which stands at `pos` over the id that entry was written for,
     /// joins with no row to walk and its units walk the rows after it. Nothing without a draft;
     /// refused as [`SlotDrafts::has`].
-    #[allow(
-        dead_code,
-        reason = "the hybrid seat's draft (hybrid_draft.rs) calls it; a binary that includes this file and serves no hybrid seat calls it nowhere"
-    )]
     pub(crate) fn rejoin_through(&mut self, slot: usize, pos: u32) -> Result<(), GateError> {
         if let Some(spec) = self.spec_mut(slot)? {
             spec.draft_mut().draft_mut().rejoin_through(pos);
             self.off[slot] = None;
         }
         Ok(())
+    }
+
+    /// The session's cut to `pos` on `slot`, the session's selected one, which
+    /// [`SlotDrafts::keep_through`] granted, on a body whose cut keeps the draft's store through
+    /// the entry at `pos`: the draft rejoins through it ([`SlotDrafts::rejoin_through`]) where the
+    /// cut moves the position. A cut to 0 is the reset ([`SlotDrafts::reset`]).
+    #[allow(
+        dead_code,
+        reason = "the qwen3 and hybrid seats call it; a binary that includes this file and serves neither calls it nowhere"
+    )]
+    pub(crate) fn cut_through(
+        &mut self,
+        s: &mut Session<B>,
+        slot: usize,
+        pos: u32,
+    ) -> Result<(), GateError> {
+        if pos == 0 {
+            return self.reset(s, slot);
+        }
+        let held = s.pos();
+        s.cut(pos)?;
+        if pos < held {
+            self.rejoin_through(slot, pos)?;
+        }
+        Ok(())
+    }
+
+    /// The longest prefix of at most `n` positions [`SlotDrafts::cut_through`] keeps on `s`
+    /// (`body` the target's rule), and the rule that kept less. A cut that moves the position
+    /// keeps one position less than the target's rule grants: the draft's entry at the first fed
+    /// position reads the target's hidden row before it, which a cut takes back, so the prompt
+    /// call feeds one more id and its pass writes that row. Nothing is cut when every held
+    /// position is kept, from an empty model, or without the MTP draft.
+    #[allow(
+        dead_code,
+        reason = "the qwen3 and hybrid seats call it; a binary that includes this file and serves neither calls it nowhere"
+    )]
+    pub(crate) fn keep_through(
+        &self,
+        s: &Session<B>,
+        n: usize,
+        body: &dyn Fn(usize) -> (usize, Option<String>),
+    ) -> (usize, Option<String>) {
+        if n == 0 || n >= s.pos() as usize || !self.mtp() {
+            return body(n);
+        }
+        let (k, why) = body(n - 1);
+        let why = format!(
+            "the MTP draft's entry at the first fed position reads the target's hidden row before \
+             it, which a cut takes back, so the prompt call feeds one more id: cut to at most {}{}",
+            n - 1,
+            why.map(|w| format!(", then {w}")).unwrap_or_default()
+        );
+        (k, Some(why))
     }
 
     /// The `mtp prompt` record of a call `slot`'s draft sits out, at the

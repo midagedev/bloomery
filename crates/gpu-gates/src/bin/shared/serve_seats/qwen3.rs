@@ -1673,18 +1673,14 @@ impl<B: Body3> Seat for Q3<B> {
     }
 }
 
-/// The draft's store is not cut with the target: the layer attends 0..=pos,
-/// and a cut does not leave the step arena holding the hidden row before the
-/// prefix.
-const CUT_OFF: &str = "the draft's store is not cut with the target: the layer attends 0..=pos, \
-     and a cut does not leave the step arena holding the hidden row before the prefix";
-
 /// A verify of the in-file draft: one proposal and the token before it.
 const MTP_ROWS: usize = <Body35 as MtpBody>::VERIFY_ROWS;
 
 /// The qwen35moe session and its in-file next-token draft ([`MtpDraft`]),
-/// one resident sequence. A cut that moves the position turns the draft off:
-/// the layer's store is not the checkpoint the body's cut restores.
+/// one resident sequence. A cut that moves the position rejoins the draft
+/// through the cut's position ([`SlotDrafts::cut_through`]): the body's cut
+/// keeps the layer's store through the entry there, and its checkpoint holds
+/// no hidden row, so the draft cannot rejoin at the row before it.
 struct Q35Mtp {
     drafted: SlotDrafts<Body35, MTP_ROWS>,
     s: app::Session<Body35>,
@@ -1915,27 +1911,27 @@ impl Seat for Q35Mtp {
         Ok(())
     }
 
-    /// The session's cut. A cut that moves the position turns the draft off
-    /// ([`CUT_OFF`]): the body's cut does not leave the step arena holding
-    /// the hidden row before the prefix, and the layer attends `0..=pos`.
+    /// The session's cut, the draft rejoined through its position
+    /// ([`SlotDrafts::cut_through`]).
     fn rollback(&mut self, pos: u32) -> Result<(), GateError> {
-        let held = self.s.pos();
-        self.s.cut(pos)?;
-        if pos < held {
-            self.drafted.turn_off(0, CUT_OFF)?;
-        }
-        Ok(())
+        let sel = self.s.selected();
+        self.drafted.cut_through(&mut self.s, sel, pos)
     }
 
-    /// The body's checkpoint rule ([`Session::kept`]).
+    /// The body's checkpoint rule ([`Session::kept`]) under the draft's cut
+    /// rule ([`SlotDrafts::keep_through`]): one position less where a cut
+    /// moves the position.
     fn keep(&self, n: usize) -> (usize, Option<String>) {
-        let asked = u32::try_from(n).unwrap_or(u32::MAX);
-        let k = self.s.kept(asked);
-        let why = match k.why {
-            Why::Current | Why::Empty => None,
-            _ => Some(k.to_string()),
+        let body = |n: usize| {
+            let asked = u32::try_from(n).unwrap_or(u32::MAX);
+            let k = self.s.kept(asked);
+            let why = match k.why {
+                Why::Current | Why::Empty => None,
+                _ => Some(k.to_string()),
+            };
+            (k.at as usize, why)
         };
-        (k.at as usize, why)
+        self.drafted.keep_through(&self.s, n, &body)
     }
 
     /// `/props`' `engine.draft`: the target file, whose next-token layer the

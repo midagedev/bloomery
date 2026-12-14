@@ -20,7 +20,7 @@
 //!
 //! `--only-mixed` runs the two-slot greedy and seeded sampled requests alone
 //! and together, holding their ids and the shared round shape on one server.
-//! `--only-mtp` runs `mtp_ids_match_the_plain_path` alone.
+//! `--only-mtp` runs `mtp_ids_match_the_plain_path` and `mtp_drafts_past_a_kept_prefix` alone.
 //!
 //! Before any file, touching no card, it holds
 //! `unplaced_card_is_the_largest`: on fake censuses of this workstation's
@@ -541,6 +541,15 @@
 //!   server. A pinned file with no layer is red. The id compare catches a draft whose
 //!   proposals are committed unverified, the floor a draft that accepts nothing, and a draft
 //!   layer whose feed-forward block is broken moves the acceptance alone.
+//! - `mtp_drafts_past_a_kept_prefix`: on the same files, [`MTP_CHATS`] in a row on one server
+//!   under `BLOOMERY_DRAFT=mtp BLOOMERY_MTP_WIDTH=fixed`, greedy with the prompt cache on: each
+//!   chat after the first keeps the head (template and [`MTP_CHAT_SYSTEM`]) it shares with the
+//!   one before (a cut to the body's checkpoint, not a reset), every chat proposes and accepts
+//!   at least [`MTP_FLOOR`] of it and answers what a `BLOOMERY_DRAFT=off` server answers, every
+//!   `mtp prompt` record joins (`skipped=none`), and at each kept position a join walks nothing
+//!   (`caught_up=0`).
+//!   FAIL-first: a seat that turns the draft off at a cut answers the second chat with no draft
+//!   counts and a join record that names why.
 //!
 //! The server is stopped by the handle this binary spawned it with before
 //! the CLI loads. Logs per file in `<dir>/<n>/` (`server.err`, `gen.log`,
@@ -654,6 +663,23 @@ mod gate {
         "/data/moved/models/qwen36-hf/unsloth-mtp/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
         "/models/Qwen3.8-27B/Qwen3.8-27B-Q4_K_M.gguf",
     ];
+
+    /// The chats `mtp_drafts_past_a_kept_prefix` sends in a row to one drafted server: a user turn
+    /// each after [`MTP_CHAT_SYSTEM`] under the file's template, so each after the first shares
+    /// the template's head and the system turn with the one before it and nothing past it.
+    const MTP_CHATS: [&str; 3] = [
+        "Name the three primary colors of light, and say in one sentence why a screen mixes them.",
+        "Write two sentences about a lighthouse keeper who counts the steps every night.",
+        "List four planets in order from the sun, one per line.",
+    ];
+
+    /// The system turn every one of those chats opens with: the head they share. Without it the
+    /// Qwen3.6 template's chats share 3 ids and no checkpoint lies under them, so nothing is kept
+    /// (measured 2026-12-14: `cache reuse common=3 kept=0 ... no-checkpoint`).
+    const MTP_CHAT_SYSTEM: &str = "You are a careful assistant. Answer briefly and plainly.";
+
+    /// The tokens each of those chats asks for at most.
+    const MTP_CHAT_N: usize = 32;
 
     /// The edit clause's turn, and the same turn with its user message
     /// changed: the resend diverges inside the rows the first run's prompt
@@ -4892,8 +4918,8 @@ mod gate {
                 Some(false)
             } else {
                 println!(
-                    "{}: no in-file next-token layer; mtp_ids_match_the_plain_path is pinned to \
-                     {MTP_FILES:?}",
+                    "{}: no in-file next-token layer; mtp_ids_match_the_plain_path and \
+                     mtp_drafts_past_a_kept_prefix are pinned to {MTP_FILES:?}",
                     model.display()
                 );
                 None
@@ -4904,7 +4930,179 @@ mod gate {
         if let Some(passed) = passed {
             check(ok, "mtp_ids_match_the_plain_path", passed);
         }
+        if drafted {
+            check(ok, "mtp_drafts_past_a_kept_prefix", mtp_chats(model, dir));
+        }
         Ok(())
+    }
+
+    /// A server of `model` (`utf8`) with one slot, its logs in `dir/name`, under `env`, and the
+    /// address it listens on; `None`, printed, where it does not.
+    fn mtp_server(
+        utf8: &str,
+        dir: &Path,
+        name: &str,
+        env: &[(&str, &str)],
+    ) -> Option<(Served, String)> {
+        let sub = dir.join(name);
+        if let Err(e) = std::fs::create_dir_all(&sub) {
+            println!("mtp {name} dir: {e}");
+            return None;
+        }
+        let mut cmd = match serve_cmd() {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                println!("mtp {name} command: {e}");
+                return None;
+            }
+        };
+        cmd.envs(env.iter().copied());
+        let args = [
+            "--model",
+            "qwen3",
+            "--port",
+            "0",
+            "--parallel",
+            "1",
+            "-m",
+            utf8,
+        ];
+        let mut s = match Served::spawn_cmd(cmd, &args, &sub) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("mtp {name} spawn: {e}");
+                return None;
+            }
+        };
+        match s.address(&sub.join("server.err"), 600, Duration::from_secs(1)) {
+            Ok(addr) => Some((s, addr)),
+            Err(e) => {
+                println!("mtp {name} never listened: {e}");
+                None
+            }
+        }
+    }
+
+    /// [`MTP_CHATS`] in a row on one server under `BLOOMERY_DRAFT=mtp` at the fixed width (every
+    /// pass verifies a whole proposal, so the counts do not follow the width chooser's reading of
+    /// the pass wall), greedy with the prompt cache on, then on a `BLOOMERY_DRAFT=off` server.
+    /// Each chat after the first shares the template's head and the system turn with the one
+    /// before it and keeps it (`cached_tokens > 0`: a cut, not a reset); every drafted chat
+    /// proposes and accepts at least [`MTP_FLOOR`] of what it proposed and answers the plain
+    /// server's message; every `mtp prompt` record joins (`skipped=none`), and at each later
+    /// chat's kept position a join walks nothing (`caught_up=0`: the store held through the cut).
+    /// FAIL-first: a seat that turns the draft off at a cut answers the second chat with no draft
+    /// counts and a join record that names why. `false` when a server fails to listen or a chat
+    /// fails.
+    fn mtp_chats(model: &Path, dir: &Path) -> bool {
+        let Some(utf8) = model.to_str() else {
+            println!("mtp chats: the model path is not UTF-8");
+            return false;
+        };
+        let chats = |name: &str, env: &[(&str, &str)]| -> Option<Vec<(u64, Value)>> {
+            let (mut s, addr) = mtp_server(utf8, dir, name, env)?;
+            let url = format!("http://{addr}/v1/chat/completions");
+            let mut answers = Vec::new();
+            for (i, user) in MTP_CHATS.iter().enumerate() {
+                let mut body = greedy_chat(
+                    &json!({ "messages": [
+                        { "role": "system", "content": MTP_CHAT_SYSTEM },
+                        { "role": "user", "content": user },
+                    ] }),
+                    MTP_CHAT_N,
+                );
+                body["cache_prompt"] = json!(true);
+                let read = curl(&url, Some(&body), false)
+                    .and_then(|(st, text)| json_of("/v1/chat/completions", st, &text))
+                    .and_then(|a| {
+                        let kept = a["usage"]["prompt_tokens_details"]["cached_tokens"]
+                            .as_u64()
+                            .ok_or("the chat answer counts no cached tokens")?;
+                        Ok((kept, a))
+                    });
+                match read {
+                    Ok(v) => answers.push(v),
+                    Err(e) => {
+                        println!("mtp {name} chat {i}: {e}");
+                        return None;
+                    }
+                }
+            }
+            println!(
+                "mtp {name}: server stopped: {}",
+                s.stop().unwrap_or_else(|e| e.to_string())
+            );
+            Some(answers)
+        };
+        let name = "mtp-chats";
+        let env = [("BLOOMERY_DRAFT", "mtp"), ("BLOOMERY_MTP_WIDTH", "fixed")];
+        let Some(on) = chats(name, &env) else {
+            return false;
+        };
+        let Some(off) = chats("mtp-chats-off", &[("BLOOMERY_DRAFT", "off")]) else {
+            return false;
+        };
+        let (floor_n, floor_d) = MTP_FLOOR;
+        let mut pass = true;
+        let mut kept_at = Vec::new();
+        for (i, ((kept, a), (_, b))) in on.iter().zip(&off).enumerate() {
+            let (proposed, accepted) = match serve_client::draft_counts(a) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("mtp chat {i}: {e}");
+                    return false;
+                }
+            };
+            let said = |v: &Value| v["choices"][0]["message"].clone();
+            let same = said(a).is_object()
+                && said(a) == said(b)
+                && a["usage"]["completion_tokens"] == b["usage"]["completion_tokens"];
+            let holds = proposed > 0
+                && accepted * floor_d >= proposed * floor_n
+                && (i == 0 || *kept > 0)
+                && same;
+            println!(
+                "mtp chat {i}: kept {kept}, draft_n {proposed}, draft_n_accepted {accepted}, \
+                 the plain server's message {} {}",
+                if same { "same" } else { "differs" },
+                if holds { "ok" } else { "MISS" }
+            );
+            pass &= holds;
+            if i > 0 {
+                kept_at.push(*kept);
+            }
+        }
+        let joins = server_log(&dir.join(name).join("server.err"), &[&record::MTP_PROMPT])
+            .and_then(|log| -> Result<Vec<(u64, u64, String)>, GateError> {
+                let mut joins = Vec::new();
+                for r in log.all(&record::MTP_PROMPT)? {
+                    joins.push((
+                        r.u64("start")?,
+                        r.u64("caught_up")?,
+                        r.text("skipped")?.to_owned(),
+                    ));
+                }
+                Ok(joins)
+            });
+        let joins = match joins {
+            Ok(j) => j,
+            Err(e) => {
+                println!("mtp chats: the server's mtp prompt records: {e}");
+                return false;
+            }
+        };
+        let rejoins = joins
+            .iter()
+            .filter(|(start, caught_up, _)| *caught_up == 0 && kept_at.contains(start))
+            .count();
+        let joined = joins.iter().all(|(_, _, why)| why == "none") && rejoins >= kept_at.len();
+        println!(
+            "mtp chats: mtp prompt records (start, caught_up, skipped) {joins:?}: every one \
+             joined {}, {rejoins} walking nothing at a kept position of {} later chats",
+            joins.iter().all(|(_, _, why)| why == "none"),
+            kept_at.len()
+        );
+        pass && joined
     }
 
     /// The two serves, one after the other so one card is free for the second.
@@ -4923,46 +5121,7 @@ mod gate {
         };
         let once = |name: &str, word: &str| -> Option<(Answer, Value, String)> {
             let sub = dir.join(name);
-            if let Err(e) = std::fs::create_dir_all(&sub) {
-                println!("mtp {name} dir: {e}");
-                return None;
-            }
-            let mut cmd = match serve_cmd() {
-                Ok(cmd) => cmd,
-                Err(e) => {
-                    println!("mtp {name} command: {e}");
-                    return None;
-                }
-            };
-            cmd.env("BLOOMERY_DRAFT", word);
-            let mut s = match Served::spawn_cmd(
-                cmd,
-                &[
-                    "--model",
-                    "qwen3",
-                    "--port",
-                    "0",
-                    "--parallel",
-                    "1",
-                    "-m",
-                    utf8,
-                ],
-                &sub,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    println!("mtp {name} spawn: {e}");
-                    return None;
-                }
-            };
-            let err_log = sub.join("server.err");
-            let addr = match s.address(&err_log, 600, Duration::from_secs(1)) {
-                Ok(addr) => addr,
-                Err(e) => {
-                    println!("mtp {name} never listened: {e}");
-                    return None;
-                }
-            };
+            let (_s, addr) = mtp_server(utf8, dir, name, &[("BLOOMERY_DRAFT", word)])?;
             let url = |p: &str| format!("http://{addr}{p}");
             let (answer, body) =
                 match serve_client::greedy(&url, ids.clone(), MTP_N, &sub, name, false) {

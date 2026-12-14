@@ -64,8 +64,9 @@
 //! ([`MtpArena::Step`]) reads the target head's normed row on the card,
 //! copied into the draft's own row on the engine stream: no readback.
 //! `held` counts the positions the draft's store holds; a walk from position
-//! 0 replaces that count, and a chain leaves it at its refresh's end. The
-//! body's reset does not reach it.
+//! 0 replaces that count, a chain leaves it at its refresh's end, and the
+//! body's cut takes it back past the cut's own position ([`Mtp35::cut`]).
+//! The body's reset does not reach it.
 
 use super::PrefillPath;
 use super::body::Kernels;
@@ -174,7 +175,8 @@ pub struct Mtp35 {
     borrowed: [BorrowedPlanes; 2],
     /// Positions of this sequence the store holds: the first it does not.
     /// A walk may start at or below it. A walk from position 0 replaces it;
-    /// a chain leaves it at its refresh's end, below its own rows.
+    /// a chain leaves it at its refresh's end, below its own rows; a cut
+    /// takes it back past the cut's position ([`Mtp35::cut`]).
     held: u32,
     /// The position the next own row runs at: the end of the last eager walk
     /// whose head ran on its last row, whose id (word 0 of the head's
@@ -450,6 +452,15 @@ impl Mtp35 {
     #[must_use]
     pub fn held(&self) -> u32 {
         self.held
+    }
+
+    /// The target cut back to `pos`: the store's end taken back past the entry at `pos` itself,
+    /// which reads the target's hidden row at `pos - 1` and the token at `pos`, both kept by a
+    /// call that continues the sequence at `pos` over the same id
+    /// (`runtime::mtp::MtpDraft::rejoin_through`). No own row follows: the head's row is gone.
+    pub(super) fn cut(&mut self, pos: u32) {
+        self.held = self.held.min(pos.saturating_add(1));
+        self.own_at = None;
     }
 
     /// The draft's own weights, by file name.
