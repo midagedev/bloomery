@@ -1,0 +1,33 @@
+# solo-mtp35-w3-q36: Body35 is also Qwen3.6-35B-A3B's body, so round mtp35own's width 3 moves that file's in-file MTP
+# draft too, and every sitting so far was the dense 27B. An MoE verify routes its own experts a row, so the dense file's
+# c_v(4) does not carry over. The gate's 64-id reply kept 19 / 15 / 8 of 24 windows through depth 1 / 2 / 3: 2.75 ids a
+# window at width 3 against 1.79 at width 1 [derived]. A width-3 window priced at 1.6..2.1 plain steps (a four-row MoE
+# verify at 1.4..1.9 and the draft's rows; no cell measured on this file) gives +31..+72 % over plain [derived].
+kind: ab
+question: does Qwen3.6-35B-A3B decode faster under its in-file MTP draft at width 3 than plain on the GB10, and faster
+  than the base tree's width 1?
+term: tok/s (timings.predicted_per_second) @ depth 512 prose, qwen35moe bloomery-serve at its serving defaults and
+  BLOOMERY_MTP_WIDTH=fixed, BLOOMERY_DRAFT=mtp against BLOOMERY_DRAFT=off (same binary), Qwen3.6-35B-A3B UD-Q4_K_M with
+  its MTP layer, GB10; BLOOMERY_MTP_WIDTH=cost, the base tree's (402e7211b) width-1 mtp and depth 4096 are co-rows
+unit: %
+predict: 31..72
+rounds: 4
+condition: one lease, the GB10 alone; no row is [cpu-busy], [other-busy] or [cold]; DEPTH_SERVE_AFTER prints each arm's
+  spec_decode counters
+decide-in: width 3 stays for Body35's MoE file if the unset default (cost) is at or above the base tree's width 1 at
+  both depths; below it at either depth, the MoE file keeps width 1 and the width becomes the body's per-file fact
+decide-below: under +31 %: the four-row MoE verify costs more than 1.9 steps: the MoE file keeps width 1
+decide-above: over +72 %: the verify is cheaper than 1.4 steps or the acceptance is above the gate reply's
+# Outcome (2026-12-14, GB10, depth-serve under the lease, tree 12214c87b against the base tree 402e7211b, Qwen3.6-35B-A3B
+#  UD-Q4_K_M with its MTP layer, ctx 262144). The condition did not hold: a peer session's test builds ran on the host,
+#  1..3 rows of four [cpu-busy] on six of the eight arms.
+#  Sitting 1 (4 rounds). D 512: off 67.23 tok/s; width 3 fixed 91.35, +35.88 % +- 4.58 %; cost (the unset default) 89.13,
+#  +32.58 % +- 6.65 %; width 1 (base) 90.06, +33.96 % +- 1.44 %. D 4096: off 65.28; fixed 87.10, +33.43 % +- 5.99 %; cost
+#  87.44, +33.96 % +- 2.19 %; width 1 86.08, +31.87 % +- 1.99 %. In the band against plain.
+#  Against width 1 [derived from the means]: cost -1.0 % at D 512 and +1.6 % at D 4096; fixed +1.4 % and +1.2 %.
+#  Sitting 2 (D 512 alone, 8 rounds, 3..5 rows of eight [cpu-busy]): width 1 86.41 (sd 10.6 %, 63.80..89.97); cost 88.82
+#  (sd 8.2 %, 71.12..93.10), +2.78 % +- 10.27 %, holds 0; fixed 93.02 (sd 0.51 %), +7.64 % +- 8.04 %, holds 0.
+#  Read: undecidable between width 3 and width 1 on this file on this host; no arm of either sitting shows a loss that
+#  clears zero, and the chooser drafted depth 1 alone at D 4096 (62 drafted, 57 kept). The decide-in rule's letter (cost at
+#  or above width 1 at both depths) is not met by sitting 1's D 512 mean and is met by sitting 2's; the width stays 3 for
+#  the body, and a quiet sitting of this file on the RTX 5090 is owed.
