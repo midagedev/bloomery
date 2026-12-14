@@ -1647,7 +1647,10 @@ maximum absolute difference; the tool applies no acceptance band. The gates are 
   choice's. Other routes refuse `n` above 1.
 - **OpenAI Responses**: `POST /v1/responses` and `/v1/responses/input_tokens`. A response is kept unless the request
   sends `store: false`: `GET /v1/responses/{id}` reads it, `DELETE` drops it, and `previous_response_id` continues its
-  conversation (its input and output, not its `instructions`). `background: true` answers `queued` at once; poll `GET`,
+  conversation (its input and output, not its `instructions`). An unknown, unstored, or deleted `previous_response_id`
+  answers HTTP 400 with OpenAI's Responses error object (`error.code = "previous_response_not_found"`,
+  `error.type = "invalid_request_error"`, `error.param = "previous_response_id"`). `background: true` answers `queued`
+  at once; poll `GET`,
   or end it with `POST /v1/responses/{id}/cancel`. The server keeps at most 1,024 responses and 256 MiB of JSON text,
   oldest finished first out, and loses them all when it stops. A background request gets 503 with `Retry-After` while
   the running ones fill either bound. A `namespace` tool (Codex's `multi_agent_v1`) is flattened: each function inside
@@ -1691,8 +1694,9 @@ maximum absolute difference; the tool applies no acceptance band. The gates are 
   MiB body limit holds for the bytes sent and for the decoded body. A body that does not decode is a 400; any other
   coding, or a list of two or more, is a 415 whose `Accept-Encoding` names `gzip, deflate`.
 - **Errors** answer llama-server's object, `{"error": {"code": 400, "message": "...", "type":
-  "invalid_request_error"}}`, plus OpenAI's `param` when the error is about one request field (its top-level name). The
-  Anthropic Messages API keeps its own error object. A route the server does not have is a 404 that starts with the
+  "invalid_request_error"}}`, plus OpenAI's `param` when the error is about one request field (its top-level name). An
+  unknown `previous_response_id` on `/v1/responses` (or `/v1/responses/input_tokens`) answers HTTP 400 with OpenAI's
+  string `code: "previous_response_not_found"`. The Anthropic Messages API keeps its own error object. A route the server does not have is a 404 that starts with the
   method and path.
 
 ### 11.2 Request fields
