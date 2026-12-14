@@ -1,0 +1,11 @@
+# DeepSeek-V4.1-Flash-1214 serving at agent depth: plain (r8 on), the n-gram lookup draft and the DSpark draft on the
+# released 0.4.7 bloomery-serve, one RTX 5090, a ~40k-token code-edit request (the take's own index.html plus an edit
+# ask) sent three times per load (the first prefills, the next two reuse the cached prefix), two rounds with the arm
+# order reversed. The depth-0 arms of the same night: DSpark -30 % decode (card experts 1485 -> 972), lookup within
+# noise, so the prediction is DSpark slower and lookup ahead only where the reply copies code already in context.
+kind: exclusive
+reason: six serve loads and timed requests; beside another job the host tier's page cache and cores would be shared
+minutes: 25..40
+# Result (2026-12-15, one lease, 1163 s): plain fastest. First request decode plain 35.7 / 49.0 tok/s, lookup 42.3 / 40.3,
+# DSpark 33.9 / 31.5; repeats plain 62.8-69.8, lookup 50.5-54.1, DSpark 36.0-43.3, and every DSpark repeat prefilled all
+# 52,326 ids again (its window cut fell in the CED hole; fixed in the next commit, then 130 ids in 1.1 s).
