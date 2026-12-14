@@ -2670,6 +2670,22 @@ fn verdict_drafts(word: Word, f: DraftFacts) -> Drafts {
     }
 }
 
+/// The projector the load takes and the draft its whole-fit verdicts price, in that order. `keep`
+/// decides the projector ([`vision_seat::kept`]) over plans priced as the media load drafts
+/// (`drafts_at(true)`: the projector's cost is read of the plans without the in-file draft, as
+/// the Qwen3.8 seat reads it); the draft is then read of what `keep` left, so a projector it drops
+/// leaves the text load's draft (`drafts_at(false)`, the `--no-mmproj` load's) in every verdict
+/// after it, the draft [`decide_q35`] opens.
+fn kept_then_drafts<V>(
+    vision: Option<V>,
+    drafts_at: impl Fn(bool) -> Drafts,
+    keep: impl FnOnce(Option<V>, Drafts) -> Result<Option<V>, GateError>,
+) -> Result<(Option<V>, Drafts), GateError> {
+    let vision = keep(vision, drafts_at(true))?;
+    let drafts = drafts_at(vision.is_some());
+    Ok((vision, drafts))
+}
+
 /// The draft a load serves, [`Word`] as [`served_draft`] reads it: none, or one this seat opens.
 /// The recall draft is this seat's alone (its window is a whole pass of the body), so the V4.1
 /// and tiered seats' [`crate::draft::Draft`] has no such word and refuses it by name.
@@ -2956,49 +2972,53 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // `mtp` decides no count here.
     let (slots, from) =
         served::draft_slots(a.parallel, served == Draft::Dspark, true)?.unwrap_or((slots, from));
-    // The verify record rows the seat's whole-card qwen35 family load keeps
-    // ([`verdict_drafts`]): every whole-fit verdict below prices the load
-    // with them, before the load is known.
-    let drafts = match arch {
+    // The draft the seat's whole-card qwen35 family load opens where it takes images (`media`) or
+    // not ([`verdict_drafts`]).
+    let drafts_at = |media: bool| match arch {
         Family::Qwen35moe | Family::Qwen35 => verdict_drafts(
             word,
             DraftFacts {
                 in_file: matches!(layer_choice(split), Choice::InFile),
                 unset: levers.draft().is_none() && levers.route_trace().is_none(),
                 place_a: a.place.unwrap_or(Place::A).name() == "a",
-                media: vision.is_some(),
+                media,
                 slots,
             },
         ),
         Family::Qwen3moe => Drafts::None,
     };
-    let record_rows = drafts.records();
-    let in_file_draft = drafts == Drafts::InFile;
     // A projector the `--hf` repo picked stays only where the load gives the text model the same
-    // experts and context with the encoder as without ([`vision_seat::kept`]).
-    let vision = vision_seat::kept(vision, &a.vision, |v| {
-        let plan_levers = PlanLevers::from_levers(&levers)?;
-        let asked = ctx_and_load(
-            split,
-            (a.ctx, slots),
-            serve_opts(
-                (a.place, &plan_levers),
-                (kv, a.ubatch),
-                (v, embedding),
-                in_file_draft,
-            ),
-            record_rows,
-        )?;
-        let cost_ctx = asked.total;
-        Ok(match asked.plan {
-            Q3Load::Whole(_) | Q3Load::Placed { whole: Some(_), .. } => {
-                vision_seat::Cost::whole(cost_ctx)
-            }
-            Q3Load::Placed { q, total, .. } => {
-                vision_seat::Cost::of(&q.plan(total, &plan_levers)?, cost_ctx)
-            }
+    // experts and context with the encoder as without ([`vision_seat::kept`]); the draft every
+    // whole-fit verdict below prices is read of that decision ([`kept_then_drafts`]).
+    let (vision, drafts) = kept_then_drafts(vision, drafts_at, |vision, priced| {
+        vision_seat::kept(vision, &a.vision, |v| {
+            let plan_levers = PlanLevers::from_levers(&levers)?;
+            let asked = ctx_and_load(
+                split,
+                (a.ctx, slots),
+                serve_opts(
+                    (a.place, &plan_levers),
+                    (kv, a.ubatch),
+                    (v, embedding),
+                    priced == Drafts::InFile,
+                ),
+                priced.records(),
+            )?;
+            let cost_ctx = asked.total;
+            Ok(match asked.plan {
+                Q3Load::Whole(_) | Q3Load::Placed { whole: Some(_), .. } => {
+                    vision_seat::Cost::whole(cost_ctx)
+                }
+                Q3Load::Placed { q, total, .. } => {
+                    vision_seat::Cost::of(&q.plan(total, &plan_levers)?, cost_ctx)
+                }
+            })
         })
     })?;
+    // The verify record rows the load keeps: every whole-fit verdict below prices the load with
+    // them, before the load is known.
+    let record_rows = drafts.records();
+    let in_file_draft = drafts == Drafts::InFile;
     // The common unset rule, once, on one census reading: the load below
     // still takes `a`'s card (`PlaceQ3::unplaced_on`), the rule's own pick
     // for a body with no tier card; its `place unset` record is printed here.
@@ -3355,9 +3375,11 @@ mod tests {
     #[test]
     fn a_set_mtp_with_a_store_too_short_for_one_window_is_refused_by_name() {
         let e = refusal(Choice::InFile, (1, 2), true, false).expect("a short store is refused");
+        // PIN(2026-12-14): 3 → 5 with #1343 (a5fb3ed80): the window is three ids, so the verify
+        // is four rows and one slot's window needs VERIFY_ROWS 4 + 1 positions ([`window_need`]).
         assert!(
             e.contains("leaves no positions for the MTP draft's window")
-                && e.contains("at least 3"),
+                && e.contains("at least 5"),
             "{e}"
         );
     }
@@ -3443,6 +3465,53 @@ mod tests {
         assert_eq!(Drafts::None.records(), 0);
         assert_eq!(Drafts::InFile.records(), Drafts::Served.records());
         assert!(Drafts::InFile.records() > 0);
+    }
+
+    /// #1342: a projector the plan drops leaves the text load, and every verdict after the
+    /// decision prices the draft that load opens, the `--no-mmproj` load's; the decision itself
+    /// reads the plans as the media load drafts. Mutant: the draft read of the projector before
+    /// the decision (the tree before this change): the dropped projector's load is fitted with no
+    /// draft, and the in-file draft opened beside it leaves the ubatch arena short on the card.
+    #[test]
+    fn a_dropped_projector_leaves_the_text_loads_draft_in_the_fit() {
+        use super::{DraftFacts, Drafts, GateError, Word, kept_then_drafts, verdict_drafts};
+        for word in [Word::Off, Word::Mtp] {
+            let at = |media| {
+                verdict_drafts(
+                    word,
+                    DraftFacts {
+                        in_file: true,
+                        unset: word == Word::Off,
+                        place_a: true,
+                        media,
+                        slots: 1,
+                    },
+                )
+            };
+            let decide = |found: Option<&'static str>, keeps: bool| {
+                kept_then_drafts(found, at, |v, priced| -> Result<_, GateError> {
+                    assert_eq!(
+                        priced,
+                        Drafts::None,
+                        "{word:?}: the cost reads plans as media"
+                    );
+                    Ok(v.filter(|_| keeps))
+                })
+                .expect("the decision holds")
+            };
+            let no_mmproj = decide(None, true);
+            assert_eq!(no_mmproj, (None, Drafts::InFile), "{word:?}");
+            assert_eq!(
+                decide(Some("mmproj"), false),
+                no_mmproj,
+                "{word:?}: a dropped projector is the --no-mmproj load"
+            );
+            assert_eq!(
+                decide(Some("mmproj"), true),
+                (Some("mmproj"), Drafts::None),
+                "{word:?}: a kept projector is a media load, which drafts nothing"
+            );
+        }
     }
 
     /// The unset in-file draft yields to the context ([`unset_draft_yield`]) where the plain load
