@@ -5,7 +5,7 @@ re-sending spends tokens, wall time, and host RAM today. Every numeric figure be
 `[measured]` (live server measurement or observed source constant) or `[derived]` (predicted from
 codebase rules or computed from `KvLayout` formulas).
 
-**Live P0 measurement conditions (`[measured]`):** `bloomery-serve 0.4.7`, model alias `qwen4`,
+**Live P0 measurement conditions (`[measured]`):** `bloomery-serve 0.4.7` (a development build, `fd5a006eb014`), model alias `qwen4`,
 `4` slots, `RTX 5090`, `2026-12-14`.
 
 ---
@@ -14,7 +14,7 @@ codebase rules or computed from `KvLayout` formulas).
 
 ### 1.1 Per-turn tokens recomputed in a growing conversation
 
-- **Measured (`bloomery-serve 0.4.7`, `qwen4`, `4` slots, `RTX 5090`, `2026-12-14`):**
+- **Measured (`bloomery-serve 0.4.7` (a development build, `fd5a006eb014`), `qwen4`, `4` slots, `RTX 5090`, `2026-12-14`):**
   - Growing conversation (`5` turns at `~8k` tokens with reasoning): every turn after the first
     recomputed **`23` tokens** (`cache_n` `7,954` of `7,977` …), **`prompt_ms ~30`** `[measured]`.
   - On this family and configuration, prefix matching already reuses everything except the new turn.
@@ -30,7 +30,7 @@ codebase rules or computed from `KvLayout` formulas).
 ### 1.2 Parse + render + tokenize host time (`[measured]`)
 
 Measured on `POST /v1/chat/completions/input_tokens` (`20` tools, JSON parse + template render +
-tokenize, best of `3`, client wall time on the same host link; `bloomery-serve 0.4.7`, `qwen4`,
+tokenize, best of `3`, client wall time on the same host link; `bloomery-serve 0.4.7` (a development build, `fd5a006eb014`), `qwen4`,
 `4` slots, `RTX 5090`, `2026-12-14`):
 
 | Prompt tokens `[measured]` | Request body bytes `[measured]` | Wall time (best of 3) `[measured]` |
