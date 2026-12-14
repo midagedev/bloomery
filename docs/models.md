@@ -86,8 +86,10 @@ part from it ([Serving](serving.md)). The plan line and the
 `nvtier` record name the arena and the paged bytes. The limits of a paged load are in [Serving](serving.md#54-when-the-host-cannot-hold-the-experts-either).
 
 Qwen3.8's 28.8 GB PLE table is read from host RAM whatever the cards, so no number of cards holds the whole
-file. Qwen3.8's `UD-Q3_K_XL` (90.0 GB) runs: its IQ3_XXS, IQ4_XS and IQ4_NL expert stacks are on the card, and the
-README's status rows name the types still not loaded.
+file. Its rows decode on the card as IQ4_NL, Q8_0, Q5_1 or BF16, or as bloomery's F8 or NVFP4 rows at the
+table's scale (`crates/gpu/src/rows.rs`); the plan sizes it by the tensor's own bytes, so a Q8_0 or BF16 table
+takes its type's room on the host or, past it, the NVMe tier. Qwen3.8's `UD-Q3_K_XL` (90.0 GB) runs: its IQ3_XXS,
+IQ4_XS and IQ4_NL expert stacks are on the card, and the README's status rows name the types still not loaded.
 
 **Quant types.** A card runs a routed expert stack of Q4_K, Q5_K, Q6_K, Q8_0, MXFP4, NVFP4, IQ1_S, IQ1_M, IQ2_XXS,
 IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS (a gate·up and a down), and the down of a Q5_0, Q5_1 or IQ4_NL stack. The

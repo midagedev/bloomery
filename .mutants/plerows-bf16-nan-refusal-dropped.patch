@@ -1,0 +1,13 @@
+diff --git a/crates/gpu/src/rows.rs b/crates/gpu/src/rows.rs
+index 1111111..2222222 100644
+--- a/crates/gpu/src/rows.rs
++++ b/crates/gpu/src/rows.rs
+@@ -171,7 +171,7 @@ impl RowFormat {
+         let named = |err: QuantError| GpuError::shape(WHAT, err.to_string());
+         match (self, laid) {
+             (RowFormat::Iq4Nl, _) | (RowFormat::Q8_0, _) | (RowFormat::Q5_1, _) => Ok(()),
+-            (RowFormat::Bf16, _) => check_bf16(raw),
++            (RowFormat::Bf16, _) => Ok(()), // mutant plerows-bf16-nan-refusal-dropped: the NaN and infinity refusal dropped.
+             (RowFormat::F8(f8), _) => f8.check(raw).map_err(named),
+             (RowFormat::Nvfp4(fp4), Laid::Rows) => fp4.check(raw, values).map_err(named),
+             (RowFormat::Nvfp4(fp4), Laid::Planes) => {

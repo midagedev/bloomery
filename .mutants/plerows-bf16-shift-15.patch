@@ -1,0 +1,13 @@
+diff --git a/crates/gpu/src/rows.rs b/crates/gpu/src/rows.rs
+index 1111111..2222222 100644
+--- a/crates/gpu/src/rows.rs
++++ b/crates/gpu/src/rows.rs
+@@ -454,7 +454,7 @@ mod row_kernels {
+         let bits = (byte(2 * i) | (byte(2 * i + 1) << 8)) as u16;
+         // SAFETY: at + i < at + n lies in e by the launch contract; thread i
+         // alone writes it.
+-        unsafe { *e.get_unchecked_mut(at as usize + i) = f32::from_bits(u32::from(bits) << 16) };
++        unsafe { *e.get_unchecked_mut(at as usize + i) = f32::from_bits(u32::from(bits) << 15) };
+     }
+ }
+ 

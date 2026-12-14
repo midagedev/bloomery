@@ -529,6 +529,10 @@ generate_ds41   rows_nvfp4_planes                        0           0
 generate_ds41   rows_nvfp4                               0           0
 generate_ds41   rows_iq4nl                               0           0
 generate_ds41   rows_f8                                  0           0
+# derived, not measured on this card: rows_q8_0, rows_q5_1 and rows_bf16 (the Q8_0, Q5_1 and BF16 row decodes beside rows_iq4nl and rows_f8) hold no local array and no local depot; the first scan on this card confirms the rows or turns them red.
+generate_ds41   rows_q8_0                                0           0
+generate_ds41   rows_q5_1                                0           0
+generate_ds41   rows_bf16                                0           0
 generate_ds41   q2_k_rows                                0           0
 generate_ds41   q38_card_shared_add                      0           0
 # PIN(2026-10-28): the BF16 rows' entry at its F32 sibling's values (the same body, a 16-bit read), not measured
