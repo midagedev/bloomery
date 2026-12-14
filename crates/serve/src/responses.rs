@@ -91,7 +91,8 @@
 //!   client gone ends a request, and a `DELETE` cancels it too.
 //! - The store is bounded ([`super::response_store`]): past 1,024 responses
 //!   or 256 MiB of their JSON the oldest finished one is dropped. A dropped
-//!   response is a 404, and a 400 as `previous_response_id`. A background
+//!   response is a 404 on `GET`/`DELETE`, and a 400 with
+//!   `error.code = "previous_response_not_found"` as `previous_response_id`. A background
 //!   request the running ones leave no room for is a 503 with `Retry-After`.
 //!   Its worker's input items count toward the JSON bound. A background
 //!   result that alone exceeds it stays pollable as a named `failed` response.
@@ -193,6 +194,9 @@
 //!   llama-server writes it as an empty system message.
 //! - The non-stream answer's item ids are the stream's (one per output index),
 //!   not fresh ones.
+//! - A failure on an unknown `previous_response_id` answers HTTP 400 with
+//!   OpenAI's Responses error envelope (`error.code = "previous_response_not_found"`,
+//!   `error.type = "invalid_request_error"`, `error.param = "previous_response_id"`).
 //! - A failure after the stream's head ends it with `response.failed`, as
 //!   OpenAI's Responses stream does; llama-server ends its `/v1/responses`
 //!   stream with a bare `data: {"error": …}` frame, which carries no `event:`
@@ -230,9 +234,46 @@ const CONVERTED: [&str; 5] = [
 /// `include`'s value that asks for the output's probabilities.
 const INCLUDE_LOGPROBS: &str = "message.output_text.logprobs";
 
+/// A request error on `/v1/responses` or `/v1/responses/input_tokens`.
+///
+/// An unknown `previous_response_id` carries OpenAI's string error code
+/// (`"previous_response_not_found"`) rather than [`ApiError`]'s numeric status code.
+enum RequestError {
+    Api(ApiError),
+    PreviousNotFound(String),
+}
+
+impl From<ApiError> for RequestError {
+    fn from(e: ApiError) -> Self {
+        RequestError::Api(e)
+    }
+}
+
+fn send_request_error(w: &mut TcpStream, req: &Request, e: &RequestError) -> io::Result<bool> {
+    match e {
+        RequestError::Api(api) => send_error(w, req, api),
+        RequestError::PreviousNotFound(id) => send_json(
+            w,
+            req,
+            400,
+            &json!({
+                "error": {
+                    "message": format!(
+                        "previous_response_id {id} names no stored response: it was not stored, \
+                         was deleted, or the store dropped it as the oldest"
+                    ),
+                    "type": "invalid_request_error",
+                    "param": "previous_response_id",
+                    "code": "previous_response_not_found",
+                }
+            }),
+        ),
+    }
+}
+
 /// `POST /v1/responses` and `POST /responses`.
 pub(super) fn create(state: &Arc<State>, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
-    let parsed = gen_body(req).and_then(|b| {
+    let parsed: Result<_, RequestError> = gen_body(req).map_err(RequestError::from).and_then(|b| {
         let r = request(state, &b)?;
         let plan = chat_plan(state, &r.chat, r.chat.get("reasoning_format"))
             .map_err(|e| named_in(&b, e))?;
@@ -244,7 +285,7 @@ pub(super) fn create(state: &Arc<State>, req: &Request, w: &mut TcpStream) -> io
     });
     let (ids, conversation, plan) = match parsed {
         Ok(x) => x,
-        Err(e) => return send_error(w, req, &e),
+        Err(e) => return send_request_error(w, req, &e),
     };
     if ids.keep.background {
         background(state, req, w, ids, conversation, plan)
@@ -260,9 +301,9 @@ pub(super) fn create(state: &Arc<State>, req: &Request, w: &mut TcpStream) -> io
 /// prompt the same request renders, by the template and the tokenizer the
 /// generation uses.
 pub(super) fn input_tokens(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
-    let counted = body(req).and_then(|b| {
+    let counted: Result<_, RequestError> = body(req).map_err(RequestError::from).and_then(|b| {
         let r = request(state, &b)?;
-        chat_input(state, &r.chat).map_err(|e| named_in(&b, e))
+        Ok(chat_input(state, &r.chat).map_err(|e| named_in(&b, e))?)
     });
     match counted {
         Ok((_, prompt)) => send_json(
@@ -271,7 +312,7 @@ pub(super) fn input_tokens(state: &State, req: &Request, w: &mut TcpStream) -> i
             200,
             &json!({ "input_tokens": prompt.held.ids.len(), "object": "response.input_tokens" }),
         ),
-        Err(e) => send_error(w, req, &e),
+        Err(e) => send_request_error(w, req, &e),
     }
 }
 
@@ -382,23 +423,19 @@ struct Chat {
 }
 
 /// The request `b` read, or the first field it refuses, by name.
-fn request(state: &State, b: &Map<String, Value>) -> Result<Converted, ApiError> {
+fn request(state: &State, b: &Map<String, Value>) -> Result<Converted, RequestError> {
     unserved(b)?;
     let keep = Keep::of(b)?;
     let mut items = match &keep.previous {
         None => Vec::new(),
-        Some(id) => state.responses.conversation(id).map_err(|r| {
-            match r {
-                Refusal::Missing => invalid(format!(
-                    "previous_response_id {id} names no stored response: it was not stored, was \
-                     deleted, or the store dropped it as the oldest"
-                )),
-                Refusal::Status(s) => invalid(format!(
-                    "previous_response_id {id} is {s}: only a completed or incomplete response \
+        Some(id) => state.responses.conversation(id).map_err(|r| match r {
+            Refusal::Missing => RequestError::PreviousNotFound(id.clone()),
+            Refusal::Status(s) => invalid(format!(
+                "previous_response_id {id} is {s}: only a completed or incomplete response \
                      can be continued"
-                )),
-            }
+            ))
             .at("previous_response_id")
+            .into(),
         })?,
     };
     match set(b, "input") {
@@ -409,9 +446,10 @@ fn request(state: &State, b: &Map<String, Value>) -> Result<Converted, ApiError>
                 "input must be a string or an array of items, not {}",
                 json_type(v)
             ))
-            .at("input"));
+            .at("input")
+            .into());
         }
-        None => return Err(invalid("input is required").at("input")),
+        None => return Err(invalid("input is required").at("input").into()),
     }
     let chat = to_chat(b, &items, state.thinking_off)?;
     Ok(Converted {
@@ -2518,11 +2556,12 @@ mod tests {
     }
 
     /// What the store does not serve is refused by name on both routes: a
-    /// `conversation`, a stored `prompt`, an `item_reference` item, a
-    /// `previous_response_id` the store does not hold, `background: true`
-    /// without the store or with a stream, and a store field of the wrong
-    /// type. `store: false`, an empty or `null` `previous_response_id` and
-    /// `background: false` pass.
+    /// `conversation`, a stored `prompt`, an `item_reference` item,
+    /// `background: true` without the store or with a stream, and a store field
+    /// of the wrong type. `store: false`, an empty or `null`
+    /// `previous_response_id` and `background: false` pass.
+    /// (An unknown `previous_response_id` is checked by
+    /// [`an_unknown_previous_response_id_is_previous_response_not_found`].)
     #[test]
     fn what_the_store_does_not_serve_is_refused_by_name() {
         let addr = scripted("ok");
@@ -2543,10 +2582,6 @@ mod tests {
             (
                 json!({"input": [{"type": "item_reference", "id": "msg_1"}]}),
                 "item_reference is not supported",
-            ),
-            (
-                with("previous_response_id", json!("resp_1")),
-                "previous_response_id resp_1 names no stored response",
             ),
             (
                 with("previous_response_id", json!(1)),
@@ -2574,6 +2609,59 @@ mod tests {
             with("background", json!(false)),
         ] {
             answered(addr, "/v1/responses", &body);
+        }
+    }
+
+    /// An unknown, unstored (`store: false`), or deleted `previous_response_id`
+    /// answers HTTP 400 with the standard OpenAI Responses API envelope:
+    /// `error.code == "previous_response_not_found"`, `error.type ==
+    /// "invalid_request_error"`, `error.param == "previous_response_id"`.
+    #[test]
+    fn an_unknown_previous_response_id_is_previous_response_not_found() {
+        let addr = scripted("ok");
+        let stored = answered(addr, "/v1/responses", &json!({"input": "first"}));
+        let stored_id = stored["id"].as_str().expect("stored id").to_owned();
+        let (del_status, del_body) = testserve::roundtrip(
+            addr,
+            "DELETE",
+            &format!("/v1/responses/{stored_id}"),
+            &[],
+            "",
+        );
+        assert_eq!(del_status, 200, "{del_body}");
+        let unstored = answered(
+            addr,
+            "/v1/responses",
+            &json!({"input": "ephemeral", "store": false}),
+        );
+        let unstored_id = unstored["id"].as_str().expect("unstored id").to_owned();
+
+        for gone in ["resp_unknown", stored_id.as_str(), unstored_id.as_str()] {
+            let body = json!({"input": "next", "previous_response_id": gone});
+            for path in [
+                "/v1/responses",
+                "/responses",
+                "/v1/responses/input_tokens",
+                "/responses/input_tokens",
+            ] {
+                let (status, v) = post(addr, path, &body);
+                assert_eq!(status, 400, "{path} {gone} -> {v}");
+                assert_eq!(v.as_object().map(|o| o.len()), Some(1), "{v}");
+                let e = v["error"].as_object().unwrap_or_else(|| panic!("{v}"));
+                let mut keys: Vec<&str> = e.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                assert_eq!(keys, ["code", "message", "param", "type"], "{v}");
+                assert_eq!(
+                    e["code"], "previous_response_not_found",
+                    "{path} {gone} -> {v}"
+                );
+                assert_eq!(e["type"], "invalid_request_error", "{path} {gone} -> {v}");
+                assert_eq!(e["param"], "previous_response_id", "{path} {gone} -> {v}");
+                assert!(
+                    e["message"].as_str().is_some_and(|m| m.contains(gone)),
+                    "{path} {gone}: message must name id: {v}"
+                );
+            }
         }
     }
 
