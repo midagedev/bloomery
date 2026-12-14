@@ -1514,7 +1514,7 @@ flag for, by name, with its usage.
 ### 10.1 Image input
 
 The V4.1, Qwen3.8, Qwen3.6, MiniCPM-V 4.7, Sage-A1.5, GLM-5.3 and Clef seats read images when they have a vision
-encoder: `--mmproj <file>` names the model's encoder GGUF (on V4.1, `mmproj-DeepSeek-V4.1-Flash-BF16.gguf`). Under
+encoder: `--mmproj <file>` names the model's encoder GGUF (on V4.1, `mmproj-DeepSeek-V4.1-Flash-BF16.gguf`, or the file llama.cpp mainline's `convert_hf_to_gguf.py --mmproj` writes: it leaves out `clip.vision.image_max_tokens` and `clip.vision.image_max_wh_ratio`, which the load takes from mtmd's values and names on stderr, and holds the patch embedding as f32, which the upload narrows to bf16 when every value is exact). Under
 `--hf` with no `--mmproj`, every image seat takes the repo's own projector, unless `--no-mmproj` says none. Qwen3.8
 skips that projector when its MTP draft is on or its prompt is fed a step an id, so it needs `--mmproj <file>` for
 images with MTP. The V4.1,

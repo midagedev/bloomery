@@ -35,7 +35,9 @@
 //! not a captured graph: the grid of every launch depends on the image's patch count, which
 //! changes per request.
 //!
-//! Weights: every matrix as the file's bf16; the gains and biases, which the file holds as f32
+//! Weights: every matrix as the file's bf16 — the patch embedding too, which llama.cpp mainline's
+//! file holds as f32 and is narrowed on upload ([`up_patch_weight`]: refused by name unless every
+//! value is exact in bf16); the gains and biases, which the file holds as f32
 //! (exact promotions of the checkpoint's bf16), as f32 — the kernels add a bias and scale by a
 //! gain in f32. `ffn_gate` and `ffn_up` are uploaded as one `[2·ff, dim]` matrix (gate rows
 //! first), `MLP.w1`'s own layout, so step 8 is one GEMM. The span's delimiter rows stay in the
@@ -155,6 +157,23 @@ fn err(what: &'static str, e: impl std::error::Error + Send + Sync + 'static) ->
     GpuError::plan(what, e)
 }
 
+/// The patch embedding on the card as bf16, from the file's bf16 or f32 ([`tensors::check`]
+/// passed either).
+fn up_patch_weight(
+    stream: &CudaStream,
+    file: &Gguf,
+    what: &'static str,
+) -> Result<DeviceBuffer<u16>, GpuError> {
+    let name = names::patch_embd_weight();
+    let t = file.find(&name).ok_or_else(|| GpuError::Tensor {
+        what,
+        name: name.clone(),
+        need: "in the encoder file",
+    })?;
+    let bits = tensors::patch_weight_bf16(t.ty, file.data(t)?).map_err(|e| err(what, e))?;
+    Ok(DeviceBuffer::from_host(stream, &bits)?)
+}
+
 impl Encoder {
     /// Read the file's hyperparameters and tensor table (both refused by name when they are not
     /// the V4.1 encoder's), upload every weight — refused by name when the uploads are not the
@@ -201,7 +220,7 @@ impl Encoder {
             });
         }
         let w = Weights {
-            patch_w: bf16(names::patch_embd_weight())?,
+            patch_w: up_patch_weight(stream, file, what)?,
             patch_b: f32s(names::patch_embd_bias())?,
             blocks,
             post_ln: f32s(names::post_ln())?,

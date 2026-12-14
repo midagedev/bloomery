@@ -6,8 +6,15 @@
 //! the key, the value the file holds and the value the reference runs. Values the reference reads
 //! but the file does not carry keep the reference's value: the RoPE base (`vision_rope_theta`) is
 //! not in the file.
+//!
+//! Two keys are the exception: `clip.vision.image_max_tokens` and `clip.vision.image_max_wh_ratio`
+//! are written by smalinin's converter and not by llama.cpp mainline's, whose mtmd hardcodes both
+//! for this projector type. [`Hparams::read`] takes mtmd's values for an absent one and says so on
+//! stderr, naming the key; a key the file does hold is read and refused as before.
 
-use gguf::Gguf;
+use std::sync::Mutex;
+
+use gguf::{Gguf, Value};
 
 use super::PROJECTOR_TYPE;
 use super::grid::GridParams;
@@ -18,7 +25,16 @@ use crate::arch::header::{
 };
 
 const KEY_SILU: &str = "clip.use_silu";
+const KEY_MAX_TOKENS: &str = "clip.vision.image_max_tokens";
 const KEY_WH_RATIO: &str = "clip.vision.image_max_wh_ratio";
+
+/// The keys llama.cpp mainline's converter does not write for this projector type, with the value
+/// its mtmd hardcodes instead: `hparams.dsv4_max_n_token = 1024; hparams.dsv4_max_wh_ratio = 0;`
+/// under `case PROJECTOR_TYPE_DEEPSEEK41V` (`tools/mtmd/mtmd-model.cpp:603-605` at 59b7165, whose
+/// comment reads "vision_max_n_token = 1024, vision_max_wh_ratio = null (converter asserts
+/// both)"; the reference's null ratio is a 0 there, as in smalinin's file). Both equal what this
+/// module refuses every other value for, so an absent key and a present one run the same network.
+const MTMD_HARDCODED: [(&str, u32); 2] = [(KEY_MAX_TOKENS, 1024), (KEY_WH_RATIO, 0)];
 
 /// `(key, the reference's value, the config.json name it comes from)` for the counts.
 const COUNTS: [(&str, u64, &str); 9] = [
@@ -93,11 +109,79 @@ pub struct Hparams {
     pub rope_theta: f32,
 }
 
+/// A header with mtmd's hardcoded values ([`MTMD_HARDCODED`]) standing in for the keys the file
+/// does not hold; every key the file holds is the file's.
+struct WithMtmdDefaults<'a, M: Meta> {
+    file: &'a M,
+    absent: Vec<(&'static str, Value)>,
+}
+
+impl<'a, M: Meta> WithMtmdDefaults<'a, M> {
+    fn of(file: &'a M) -> Self {
+        let absent = MTMD_HARDCODED
+            .iter()
+            .filter(|(key, _)| file.value(key).is_none())
+            .map(|&(key, v)| (key, Value::U32(v)))
+            .collect();
+        WithMtmdDefaults { file, absent }
+    }
+
+    /// One line per key the file lacks: the key, and the value taken.
+    fn notes(&self) -> Vec<String> {
+        self.absent
+            .iter()
+            .map(|(key, v)| {
+                format!(
+                    "bloomery vision: {key} is absent from the encoder file; using {}, the value \
+                     llama.cpp's mtmd hardcodes for {PROJECTOR_TYPE} (tools/mtmd/mtmd-model.cpp:603-605)",
+                    v.as_unsigned().unwrap_or_default()
+                )
+            })
+            .collect()
+    }
+}
+
+impl<M: Meta> Meta for WithMtmdDefaults<'_, M> {
+    fn value(&self, key: &str) -> Option<&Value> {
+        self.file
+            .value(key)
+            .or_else(|| self.absent.iter().find(|(k, _)| *k == key).map(|(_, v)| v))
+    }
+}
+
+/// The lines already written to stderr: `read` runs once per consumer of one load (the plan, the
+/// encoder, the media model), and a line says its fact once.
+static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// `line` to stderr, unless this process already wrote it.
+fn say_once(line: &str) {
+    let mut said = SAID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !said.iter().any(|l| l == line) {
+        eprintln!("{line}");
+        said.push(line.to_string());
+    }
+}
+
 impl Hparams {
-    /// Read the file's hyperparameters, refusing every value this crate does not run.
+    /// Read the file's hyperparameters, refusing every value this crate does not run. A key
+    /// llama.cpp mainline's converter does not write takes mtmd's value and is named on stderr
+    /// ([`MTMD_HARDCODED`]).
     pub fn read(gguf: &Gguf) -> Result<Hparams, VisionError> {
         check_architecture(gguf)?;
-        Hparams::from_meta(gguf)
+        Hparams::read_meta(gguf, &mut |line| say_once(line))
+    }
+
+    /// [`Hparams::from_meta`] over the header with [`MTMD_HARDCODED`] filled in; once the header
+    /// is accepted, each note is handed to `say` (a refused header carries its own error).
+    fn read_meta(m: &impl Meta, say: &mut impl FnMut(&str)) -> Result<Hparams, VisionError> {
+        let filled = WithMtmdDefaults::of(m);
+        let hp = Hparams::from_meta(&filled)?;
+        for line in filled.notes() {
+            say(&line);
+        }
+        Ok(hp)
     }
 
     /// The resize plan's parameters.
@@ -183,6 +267,111 @@ pub(crate) mod tests {
             ("clip.vision.image_std", half()),
             ("clip.vision.image_max_wh_ratio", Value::U32(0)),
         ])
+    }
+
+    /// `Hparams::read_meta`'s notes for `t`, with the result.
+    fn read_noted(t: &Table) -> (Result<Hparams, String>, Vec<String>) {
+        let mut said = Vec::new();
+        let r = Hparams::read_meta(t, &mut |l| said.push(l.to_string()));
+        (r.map_err(|e| e.to_string()), said)
+    }
+
+    /// llama.cpp mainline's header lacks the two keys: the read takes mtmd's values, which are the
+    /// ones the file with the keys holds, and names each key it filled in with the value taken.
+    #[test]
+    fn absent_keys_take_mtmds_values_and_are_named() {
+        let want = Hparams::from_meta(&v41()).expect("the V4.1 header reads");
+
+        let (hp, said) = read_noted(&v41());
+        assert_eq!(
+            (hp, said),
+            (Ok(want.clone()), vec![]),
+            "a full header says nothing"
+        );
+
+        let both = v41()
+            .without("clip.vision.image_max_tokens")
+            .without("clip.vision.image_max_wh_ratio");
+        let (hp, said) = read_noted(&both);
+        assert_eq!(hp, Ok(want.clone()));
+        let line = |key: &str, v: u32| {
+            format!(
+                "bloomery vision: {key} is absent from the encoder file; using {v}, the value \
+                 llama.cpp's mtmd hardcodes for deepseek41v (tools/mtmd/mtmd-model.cpp:603-605)"
+            )
+        };
+        assert_eq!(
+            said,
+            vec![
+                line("clip.vision.image_max_tokens", 1024),
+                line("clip.vision.image_max_wh_ratio", 0)
+            ]
+        );
+
+        let (hp, said) = read_noted(&v41().without("clip.vision.image_max_wh_ratio"));
+        assert_eq!(
+            (hp, said),
+            (Ok(want), vec![line("clip.vision.image_max_wh_ratio", 0)])
+        );
+    }
+
+    /// A key the file holds keeps its reading whether or not the other is absent, and a header
+    /// refused for any reason says nothing about a default.
+    #[test]
+    fn a_present_key_keeps_its_reading() {
+        let (hp, said) = read_noted(
+            &v41()
+                .with("clip.vision.image_max_tokens", Value::U32(384))
+                .without("clip.vision.image_max_wh_ratio"),
+        );
+        assert!(
+            hp.unwrap_err()
+                .starts_with("metadata clip.vision.image_max_tokens: is 384;")
+        );
+        assert!(said.is_empty(), "{said:?}");
+
+        let (hp, said) = read_noted(
+            &v41()
+                .without("clip.vision.image_max_tokens")
+                .with("clip.vision.image_max_wh_ratio", Value::U32(2)),
+        );
+        assert!(
+            hp.unwrap_err()
+                .starts_with("metadata clip.vision.image_max_wh_ratio: is U32(2);")
+        );
+        assert!(said.is_empty(), "{said:?}");
+
+        // Every other key stays required: the defaults reach those two alone.
+        let (hp, _) = read_noted(&v41().without("clip.vision.patch_size"));
+        assert!(
+            hp.unwrap_err()
+                .starts_with("metadata clip.vision.patch_size: is absent")
+        );
+    }
+
+    /// `from_meta` itself is the strict reading: the two keys are required there, and only
+    /// `read` fills them in.
+    #[test]
+    fn the_strict_reading_still_refuses_the_absent_keys() {
+        for key in [
+            "clip.vision.image_max_tokens",
+            "clip.vision.image_max_wh_ratio",
+        ] {
+            let e = Hparams::from_meta(&v41().without(key)).unwrap_err();
+            assert_eq!(e.to_string(), format!("metadata {key}: is absent"));
+        }
+    }
+
+    /// One load reads the header several times; stderr gets each line once.
+    #[test]
+    fn a_line_is_written_once_per_process() {
+        let line = "bloomery vision: a_line_is_written_once_per_process test line";
+        let written = |l: &str| {
+            let before = super::SAID.lock().unwrap().len();
+            super::say_once(l);
+            super::SAID.lock().unwrap().len() - before
+        };
+        assert_eq!((written(line), written(line)), (1, 0));
     }
 
     #[test]

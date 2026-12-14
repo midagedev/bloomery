@@ -4,7 +4,8 @@
 //! data and calls these helpers, so the wording of a refusal, the numeric types a key may hold and
 //! the order of the checks are written once. A refusal is a [`VisionError::Metadata`] naming the
 //! key, the value the file holds and the value the module runs; a key that is absent is refused by
-//! name as well, never defaulted.
+//! name as well, never defaulted, unless the projector module names it (with the value and where
+//! the reference takes it from) and says so when it fills it in (`deepseek41v::hparams`).
 
 use gguf::{Gguf, Value};
 

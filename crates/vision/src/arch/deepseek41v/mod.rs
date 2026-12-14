@@ -1,5 +1,6 @@
 //! DeepSeek-V4.1-Flash's vision encoder as an mmproj file declares it (`clip.projector_type =
-//! deepseek41v`, the layout of smalinin's `mmproj-DeepSeek-V4.1-Flash-BF16.gguf`): a 32-block ViT
+//! deepseek41v`, the layout of smalinin's `mmproj-DeepSeek-V4.1-Flash-BF16.gguf` and of the file llama.cpp
+//! mainline's converter writes): a 32-block ViT
 //! with a linear patch embedding and 2D RoPE, and the aligner (a 3×3 unfold, then two linear layers
 //! with an erf GELU between), plus the three learned span delimiters.
 

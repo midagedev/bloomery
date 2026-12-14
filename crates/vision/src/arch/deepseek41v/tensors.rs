@@ -2,7 +2,13 @@
 //! the hyperparameters give it and the type this crate reads, and nothing else.
 //!
 //! Matrices are bf16 (the checkpoint's own type — the file is a relabelling of it); gains, biases
-//! and delimiter rows are f32. A tensor under a name the table does not know is refused by that
+//! and delimiter rows are f32. The one exception is the patch embedding, a convolution weight:
+//! llama.cpp mainline's converter writes it f32 (from the bf16 checkpoint, so its values are exact
+//! in bf16), smalinin's bf16. The table holds the row at the type the card holds it, bf16 — the
+//! card figure and the upload read it — and [`check`] accepts the file's f32 for that row alone;
+//! [`patch_weight_bf16`] narrows it on upload, refusing by name a value bf16 does not hold.
+//!
+//! A tensor under a name the table does not know is refused by that
 //! name before anything else is looked at, so a file of another layout fails on its first
 //! unfamiliar tensor, not on a shape. Each row also says where the tensor lives once loaded
 //! ([`Home`]): the encoder's card, or the host's span assembly.
@@ -11,7 +17,7 @@ use gguf::GgmlType;
 
 use super::{Hparams, names};
 use crate::VisionError;
-use crate::arch::table;
+use crate::arch::{narrow, table};
 
 /// Where a tensor of the file lives once it is loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,19 +72,76 @@ pub fn expected(hp: &Hparams) -> Vec<Expected> {
 }
 
 /// Check a file's tensors (name, ggml dims, type) against [`expected`]: every one known, none
-/// twice, each at its shape and type, and none of the table missing. Returns how many were named.
+/// twice, each at its shape and type (the patch embedding's f32 counts as the bf16 the table
+/// holds, module doc), and none of the table missing. Returns how many were named.
 pub fn check<'a>(
     hp: &Hparams,
     tensors: impl IntoIterator<Item = (&'a str, &'a [u64], GgmlType)>,
 ) -> Result<usize, VisionError> {
-    table::check(super::PROJECTOR_TYPE, &expected(hp), tensors)
+    let patch = names::patch_embd_weight();
+    let as_the_card_holds_it = tensors.into_iter().map(|(name, dims, ty)| {
+        let ty = if name == patch && ty == GgmlType::F32 {
+            GgmlType::BF16
+        } else {
+            ty
+        };
+        (name, dims, ty)
+    });
+    table::check(super::PROJECTOR_TYPE, &expected(hp), as_the_card_holds_it)
+}
+
+/// The patch embedding's values as the card reads them, bf16 bits, from the file's bytes of type
+/// `ty` ([`check`] passed bf16 and f32): bf16 as it is, f32 only when every value is exact in
+/// bf16 (`arch::narrow`), else refused by the tensor's name and the first value that is not. Bytes
+/// that are not a whole number of values are refused too.
+pub fn patch_weight_bf16(ty: GgmlType, bytes: &[u8]) -> Result<Vec<u16>, VisionError> {
+    let name = names::patch_embd_weight();
+    let whole = |width: usize| {
+        if bytes.len().is_multiple_of(width) {
+            Ok(())
+        } else {
+            Err(VisionError::Tensor {
+                name: name.clone(),
+                detail: format!(
+                    "holds {} bytes, not a whole number of {ty} values",
+                    bytes.len()
+                ),
+            })
+        }
+    };
+    match ty {
+        GgmlType::BF16 => {
+            whole(2)?;
+            Ok(bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect())
+        }
+        GgmlType::F32 => {
+            whole(4)?;
+            let values: Vec<f32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            narrow::f32_to_bf16(&name, &values)
+        }
+        other => Err(VisionError::Tensor {
+            name,
+            detail: format!("is {other}; the upload reads it as bf16 or f32"),
+        }),
+    }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{check, expected};
-    use crate::arch::deepseek41v::Hparams;
-    use crate::arch::table::testing::{changes_are_refused_by_name, text, triples};
+    use super::{check, expected, patch_weight_bf16};
+    use crate::arch::deepseek41v::{Hparams, names};
+    use crate::arch::table::testing::{changes_are_refused_by_name, list, row_of, text, triples};
+    use gguf::GgmlType;
 
     /// The V4.1 file's hyperparameters.
     pub(in crate::arch::deepseek41v) fn hp() -> Hparams {
@@ -114,6 +177,114 @@ pub(super) mod tests {
             298,
             "v.image_newline",
             |l| text(check(&hp, triples(l))),
+        );
+    }
+
+    /// llama.cpp mainline's file holds the patch embedding f32 and is the same table: the 298
+    /// tensors pass, the table's own row stays bf16 (the card figure's), and no other row takes
+    /// an f32 (a matrix) or the patch embedding any other type.
+    #[test]
+    fn the_patch_embedding_may_be_f32_and_nothing_else_may() {
+        let hp = hp();
+        let table = expected(&hp);
+        let patch = names::patch_embd_weight();
+        assert_eq!(
+            table.iter().find(|e| e.name == patch).map(|e| e.ty),
+            Some(GgmlType::BF16),
+            "the row is the card's type"
+        );
+        let mut l = list(&table);
+        let i = row_of(&l, &patch);
+        l[i].2 = GgmlType::F32;
+        assert_eq!(text(check(&hp, triples(&l))), Ok(298));
+
+        l[i].2 = GgmlType::F16;
+        assert_eq!(
+            text(check(&hp, triples(&l))).unwrap_err(),
+            format!("tensor {patch}: is f16; this crate reads it as bf16")
+        );
+
+        let mut l = list(&table);
+        let probe = names::attn_out_weight(0);
+        let i = row_of(&l, &probe);
+        l[i].2 = GgmlType::F32;
+        assert_eq!(
+            text(check(&hp, triples(&l))).unwrap_err(),
+            format!("tensor {probe}: is f32; this crate reads it as bf16")
+        );
+
+        // A gain the table holds f32 is not helped by the exception.
+        let mut l = list(&table);
+        let gain = names::ln1(0);
+        let i = row_of(&l, &gain);
+        l[i].2 = GgmlType::BF16;
+        assert_eq!(
+            text(check(&hp, triples(&l))).unwrap_err(),
+            format!("tensor {gain}: is bf16; this crate reads it as f32")
+        );
+    }
+
+    /// bf16 values, as the bf16 file holds them and as the f32 file holds them (each widened), give
+    /// the card the same bits: the encoder's input does not depend on the file's type. The values
+    /// cover both signs, a zero of each sign, a subnormal and the largest finite bf16.
+    #[test]
+    fn an_f32_patch_embedding_gives_the_card_the_bf16_one() {
+        let bits: Vec<u16> = vec![
+            0x0000, 0x8000, 0x3F80, 0xBF80, 0xBCA3, 0x3D2F, 0x0001, 0x7F7F, 0xFF7F, 0x2345,
+        ];
+        let as_bf16: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let as_f32: Vec<u8> = bits
+            .iter()
+            .flat_map(|&b| (f32::from_bits(u32::from(b) << 16)).to_le_bytes())
+            .collect();
+        assert_eq!(
+            patch_weight_bf16(GgmlType::BF16, &as_bf16).expect("bf16 bytes"),
+            bits
+        );
+        assert_eq!(
+            patch_weight_bf16(GgmlType::F32, &as_f32).expect("f32 bytes, every value exact"),
+            bits
+        );
+    }
+
+    /// A value bf16 does not hold, or that is not finite, refuses the tensor by its name and the
+    /// value's index; so do bytes that are not whole values and a type the upload does not read.
+    #[test]
+    fn an_f32_patch_embedding_bf16_cannot_hold_is_refused_by_name() {
+        let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let inexact = f32::from_bits(0x3F80_0001);
+        let got = patch_weight_bf16(GgmlType::F32, &f32s(&[1.0, 0.5, inexact]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            got.starts_with("tensor v.patch_embd.weight: value 2 is 1.0000001e0 (f32)"),
+            "{got}"
+        );
+        let got = patch_weight_bf16(GgmlType::F32, &f32s(&[f32::NAN]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            got.starts_with("tensor v.patch_embd.weight: value 0 is NaN"),
+            "{got}"
+        );
+
+        assert_eq!(
+            patch_weight_bf16(GgmlType::F32, &[0; 6])
+                .unwrap_err()
+                .to_string(),
+            "tensor v.patch_embd.weight: holds 6 bytes, not a whole number of f32 values"
+        );
+        assert_eq!(
+            patch_weight_bf16(GgmlType::BF16, &[0; 3])
+                .unwrap_err()
+                .to_string(),
+            "tensor v.patch_embd.weight: holds 3 bytes, not a whole number of bf16 values"
+        );
+        assert_eq!(
+            patch_weight_bf16(GgmlType::F16, &[0; 4])
+                .unwrap_err()
+                .to_string(),
+            "tensor v.patch_embd.weight: is f16; the upload reads it as bf16 or f32"
         );
     }
 }
