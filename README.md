@@ -14,7 +14,7 @@
   <b>English</b> · <a href="README.ko.md">한국어</a>
   &nbsp;|&nbsp;
   <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.8">v0.4.8 Release Notes</a> ·
-  <a href="#status-046">Benchmarks</a> ·
+  <a href="#status-048">Benchmarks</a> ·
   <a href="#install">Install</a> ·
   <a href="docs/models.md">Models</a> ·
   <a href="docs/serving.md">Serving</a> ·
@@ -34,8 +34,8 @@ curl -fsSL https://raw.githubusercontent.com/midagedev/bloomery/main/tools/relea
 # Whole-card speed (Qwen4-35B-A3B)
 ~/.local/bin/bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL
 
-# Larger-than-VRAM frontier MoE on 1 GPU + host RAM (DeepSeek-V4.1-Flash)
-~/.local/bin/bloomery-serve --hf midagedev/DeepSeek-V4.1-Flash-1017-GGUF:bq3km
+# Larger-than-VRAM frontier MoE on 1 GPU + host RAM (DeepSeek-V4.1-Flash-1214, 100+ tok/s, native 262K ctx)
+~/.local/bin/bloomery-serve --hf midagedev/DeepSeek-V4.1-Flash-1214-GGUF:PyramidB --ctx 262144
 ```
 
 **Apple Silicon Mac (Metal):**

@@ -14,7 +14,7 @@
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
   <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.8">v0.4.8 릴리즈 노트</a> ·
-  <a href="#현황-및-벤치마크-046">벤치마크</a> ·
+  <a href="#현황-및-벤치마크-048">벤치마크</a> ·
   <a href="#설치">설치</a> ·
   <a href="docs/models.md">지원 모델</a> ·
   <a href="docs/serving.md">서빙 가이드</a> ·
@@ -34,8 +34,8 @@ curl -fsSL https://raw.githubusercontent.com/midagedev/bloomery/main/tools/relea
 # 단일 GPU 초고속 서빙 (Qwen4-35B-A3B)
 ~/.local/bin/bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL
 
-# VRAM을 넘는 대형 프론티어 MoE를 GPU 1장 + 호스트 RAM으로 서빙 (DeepSeek-V4.1-Flash)
-~/.local/bin/bloomery-serve --hf midagedev/DeepSeek-V4.1-Flash-1017-GGUF:bq3km
+# VRAM을 넘는 대형 프론티어 MoE를 GPU 1장 + 호스트 RAM으로 서빙 (DeepSeek-V4.1-Flash-1214, 100+ tok/s, 네이티브 262K ctx)
+~/.local/bin/bloomery-serve --hf midagedev/DeepSeek-V4.1-Flash-1214-GGUF:PyramidB --ctx 262144
 ```
 
 **Apple Silicon Mac (Metal):**
