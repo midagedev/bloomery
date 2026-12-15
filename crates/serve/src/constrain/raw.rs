@@ -63,6 +63,12 @@ type Read = (Arc<Bits>, Arc<[(u32, usize)]>);
 /// The automaton of one [`Ends`] over one vocabulary.
 pub(crate) struct RawTags {
     close: &'static str,
+    /// The bytes of the close the value's step writes: all of it, or, where
+    /// the close holds a special token, the close through its last special
+    /// token. The ordinary text after that token is left to the text after
+    /// the value, so the two are tokenised as one text, the way a prompt
+    /// that holds the call is (`>` and a line feed after it are one id).
+    held: usize,
     /// The state after a byte: `next[state * 256 + byte]`.
     next: Vec<u16>,
     hit: Vec<Hit>,
@@ -189,6 +195,12 @@ impl RawTags {
         };
         stop(&close_ids, ends.close)?;
         let close_special = close_ids.iter().any(|&id| tok.is_special(id));
+        let held = close_ids
+            .iter()
+            .rposition(|&id| tok.is_special(id))
+            .map(|last| tok.decode(&close_ids[last + 1..]))
+            .filter(|tail| ends.close.ends_with(tail.as_str()))
+            .map_or(ends.close.len(), |tail| ends.close.len() - tail.len());
         let mut exits = vec![None; n];
         for (s, t) in text.iter().enumerate() {
             let m = t.len();
@@ -196,7 +208,9 @@ impl RawTags {
                 && ends.close.as_bytes().starts_with(t)
                 && ends.close.is_char_boundary(m)
             {
-                let rest = &ends.close[m..];
+                // An exit ends at the close's last special token; a state
+                // past it stands in the close's ordinary tail.
+                let rest = &ends.close[m..held.max(m)];
                 let ids = tok.encode(rest);
                 stop(&ids, rest)?;
                 if let Some((&e, after)) = ids.split_first()
@@ -263,6 +277,7 @@ impl RawTags {
         }
         let tags = RawTags {
             close: ends.close,
+            held,
             next,
             hit,
             pend,
@@ -297,6 +312,12 @@ impl RawTags {
     /// The close.
     pub(crate) fn close(&self) -> &'static str {
         self.close
+    }
+
+    /// The bytes of the close the value's step writes ([`RawTags::held`]):
+    /// the text after the value starts there.
+    pub(crate) fn held(&self) -> usize {
+        self.held
     }
 
     /// Where `piece`, taken at `state`, leaves the value.

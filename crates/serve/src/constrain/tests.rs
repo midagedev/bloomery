@@ -46,6 +46,10 @@ const CALL_SPECIALS: [&str; 4] = [
 /// Special tokens that spell only the start of a tag.
 const PREFIX_SPECIALS: [&str; 4] = ["<tool", "<|too", "<th", "</th"];
 
+/// The mark inside every DSML tag, one special piece where a vocabulary
+/// lists it.
+const DSML_MARK: &str = "｜DSML｜";
+
 /// The call tags and their prefixes, each one special piece.
 const TAG_PIECES: [&str; 8] = [
     CALL_SPECIALS[0],
@@ -210,6 +214,7 @@ impl Tokenizer for Pieces {
             || TAG_PIECES
                 .map(str::as_bytes)
                 .contains(&&*self.0.bytes_of(id))
+            || self.0.bytes_of(id) == DSML_MARK.as_bytes()
     }
 }
 
@@ -1350,6 +1355,36 @@ fn each_formats_inverse_reads_back_through_its_scanner() {
                 vec![(name.to_owned(), args)],
                 "{format:?}"
             );
+        }
+    }
+}
+
+/// A DSML call's ids are its text's own where the tags' mark is a special
+/// token, `</` is one id and `>` with the line feed after it another, as in
+/// V4.1's vocabulary: the prompt that holds the call tokenises to the ids the model
+/// was given, so the next request reuses the call whole. A close cut from the
+/// text after it would write `>` and the line feed as two ids, and the next
+/// request would read the call again from its first parameter's close.
+#[test]
+fn a_dsml_call_over_a_special_mark_is_its_texts_own_ids() {
+    let tok: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&[DSML_MARK, "</", ">\n"]))));
+    let tools = forecast_tools();
+    let body = json!({"tools": tools, "tool_choice": "required"});
+    for format in [
+        ToolFormat::Dsml(Spelling::Joined),
+        ToolFormat::Dsml(Spelling::Spaced),
+    ] {
+        for text in markup(format) {
+            let c = build(&tok, format, &body).unwrap_or_else(|e| panic!("{format:?}: {e}"));
+            let want = ids(&tok, &text);
+            let joined = tok.encode(">\n");
+            assert!(
+                want.windows(joined.len()).any(|w| w == joined),
+                "the text's own ids join `>` and the line feed"
+            );
+            let o = run(&tok, Some(c), ThinkEntry::Closed, &want);
+            assert_eq!(o.tokens, with_eos(&tok, want), "{format:?}");
+            assert_eq!(o.content, text, "{format:?}");
         }
     }
 }

@@ -805,11 +805,12 @@ fn free_step(
                     ends.close
                 )));
             }
+            let held = tags.held();
             let body = Body::Raw {
                 tags,
                 lead: lead.map(String::into_boxed_str),
             };
-            return Ok((FreeStep { body, max }, ends.close.len()));
+            return Ok((FreeStep { body, max }, held));
         }
     };
     if let Some(tail) = tail
