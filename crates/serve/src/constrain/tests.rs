@@ -1386,6 +1386,26 @@ fn a_dsml_call_over_a_special_mark_is_its_texts_own_ids() {
             assert_eq!(o.tokens, with_eos(&tok, want), "{format:?}");
             assert_eq!(o.content, text, "{format:?}");
         }
+        // A watched reply of two invokes: the first invoke's close and the
+        // line feed after it are one id before the next invoke too.
+        let [weather, search] = markup(format);
+        let (first, last) = (
+            weather.rfind("</").expect("the block's close"),
+            search.rfind("</").expect("the block's close"),
+        );
+        let lead = search.find('\n').expect("the opener's line") + 1;
+        let two = format!(
+            "{}{}{}",
+            &weather[..first],
+            &search[lead..last],
+            &weather[first..]
+        );
+        let auto = json!({"tools": tools, "tool_choice": "auto"});
+        let c = build(&tok, format, &auto).unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        let mut want = ids(&tok, "sure. ");
+        want.extend(ids(&tok, &two));
+        let o = run(&tok, Some(c), ThinkEntry::Closed, &want);
+        assert_eq!(o.tokens, with_eos(&tok, want), "{format:?} watched");
     }
 }
 

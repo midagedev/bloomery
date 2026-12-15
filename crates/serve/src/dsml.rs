@@ -1308,8 +1308,11 @@ pub(crate) fn call_parts(
     mode: CallMode,
 ) -> Result<Call, Refusal> {
     let t = spelling.tags();
+    // An invoke's body ends with the line feed after its close, so the close
+    // and the line feed are one text and tokenise as the prompt that holds
+    // the call does; what follows an invoke opens with no line feed.
     let open = format!("\n{}", t.invoke_open);
-    let close = format!("\n{}", t.calls_close);
+    let close = t.calls_close.to_owned();
     let parts = match mode {
         CallMode::Forced => call(funs, &open, str::to_owned, |f| {
             let mut parts = body(t, f)?;
@@ -1321,7 +1324,7 @@ pub(crate) fn call_parts(
             // another invoke, which ends the same way.
             let again = Part::Rep {
                 close: vec![Part::Text(close)],
-                more: call(funs, &open, str::to_owned, |f| body(t, f))?,
+                more: call(funs, t.invoke_open, str::to_owned, |f| body(t, f))?,
             };
             call(funs, &open, str::to_owned, |f| {
                 let mut parts = body(t, f)?;
@@ -1338,7 +1341,7 @@ pub(crate) fn call_parts(
 /// schema's order, then the optional ones, each of which may be left out
 /// (`string="true"` around a text value, `string="false"` around any other)
 /// — the template's own empty line for a call that writes no parameter at
-/// all, and the invoke's close.
+/// all, and the invoke's close with the line feed after it.
 fn body(t: &'static Tags, f: &Fun<'_>) -> Result<Vec<Part>, Refusal> {
     let block = |a: &Arg<'_>| -> Result<Vec<Part>, Refusal> {
         let mut parts = vec![Part::Text(format!(
@@ -1374,6 +1377,6 @@ fn body(t: &'static Tags, f: &Fun<'_>) -> Result<Vec<Part>, Refusal> {
             parts.push(Part::Text("\n".to_owned()));
         }
     }
-    parts.push(Part::Text(t.invoke_close.to_owned()));
+    parts.push(Part::Text(format!("{}\n", t.invoke_close)));
     Ok(parts)
 }
