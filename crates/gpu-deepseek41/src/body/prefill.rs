@@ -2553,6 +2553,7 @@ impl Body {
     ) -> Result<(PrefillStats, Tally), GpuError> {
         let on_tier = self.tier_counts()?;
         let cut = self.levers.cut;
+        let ced = self.levers.ced;
         let Body {
             layers,
             seq: Seq { kv, shadows, .. },
@@ -2578,6 +2579,10 @@ impl Body {
             missing: "the call's needs",
         })?;
         let (floor, pick_scale) = stream_price(cut, members.len());
+        // On the final group of a CED prompt call, late layers (L20..39) run shrinking trailing
+        // slices down to ~55 tokens, so the group-scaled floor would starve late-layer admissions;
+        // floor = 1 is safe because SwapMachine::call_pick strictly requires candidate > victim.
+        let floor = if last && ced { 1 } else { floor };
         if batch.stream.on {
             hybrid.call_floor(floor)?;
         }

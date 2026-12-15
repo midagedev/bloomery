@@ -120,10 +120,10 @@ mod router_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(128)]
+    #[launch_bounds(64)]
     #[launch_contract(
         domain = 1,
-        block = (128, 1, 1),
+        block = (64, 1, 1),
         requires = (
             n_expert == 384,
             w.len() >= n_expert * k,
@@ -157,7 +157,7 @@ mod router_kernels {
 
         let tid = thread::threadIdx_x() as usize;
         let lane = warp::lane_id() as usize;
-        let row = thread::blockIdx_x() as usize * ROWS_PER_BLOCK + tid / 32;
+        let row = thread::blockIdx_x() as usize * 2 + tid / 32;
         if row < n_expert as usize {
             // `f32_gemv`'s m = 1 row: the same sum order and the same tree.
             // SAFETY: row < n_expert, so w.len() >= n_expert * k >= (row + 1) *
@@ -212,7 +212,7 @@ mod router_kernels {
         // SAFETY: probs holds n_expert = N_EXPERT scores by the launch
         // contract; score, sel_v and slot_p are this block's shared arrays of
         // N_EXPERT, N_EXPERT and N_USED entries.
-        unsafe { publish(probs_ptr, bias, 0, score, sel_v, tid, fault) };
+        unsafe { publish_stride(probs_ptr, bias, 0, score, sel_v, tid, 64, fault) };
         thread::sync_threads();
         if tid < 32 {
             // SAFETY: the barrier above published score and sel_v; ids and
@@ -250,10 +250,10 @@ mod router_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(128)]
+    #[launch_bounds(64)]
     #[launch_contract(
         domain = 1,
-        block = (128, 1, 1),
+        block = (64, 1, 1),
         requires = (
             n_expert == 384,
             probs.len() >= n_expert * t,
@@ -337,13 +337,14 @@ mod router_kernels {
 /// `N_EXPERT`, `score` and `sel_v` are the block's shared arrays of
 /// `N_EXPERT`, and the caller's barrier follows before any read of them.
 #[inline(always)]
-unsafe fn publish(
+unsafe fn publish_stride(
     probs: *const f32,
     bias: &[f32],
     at: usize,
     score: *mut f32,
     sel_v: *mut f32,
     tid: usize,
+    stride: usize,
     fault: FaultSink,
 ) {
     let mut e = tid;
@@ -355,14 +356,28 @@ unsafe fn publish(
         if !v.is_finite() {
             fault.raise(FaultSite::Router);
         }
-        // SAFETY: e < N_EXPERT; thread `tid` writes entries tid +
-        // ROUTER_THREADS·i only, before the caller's barrier.
+        // SAFETY: e < N_EXPERT; thread `tid` writes entries tid + stride·i
+        // only, before the caller's barrier.
         unsafe {
             *score.add(e) = p;
             *sel_v.add(e) = v;
         }
-        e += ROUTER_THREADS;
+        e += stride;
     }
+}
+
+#[inline(always)]
+unsafe fn publish(
+    probs: *const f32,
+    bias: &[f32],
+    at: usize,
+    score: *mut f32,
+    sel_v: *mut f32,
+    tid: usize,
+    fault: FaultSink,
+) {
+    // SAFETY: caller upholds publish_stride's contract with block stride ROUTER_THREADS.
+    unsafe { publish_stride(probs, bias, at, score, sel_v, tid, ROUTER_THREADS, fault) };
 }
 
 /// Warp 0's selection over the published `score` and `sel_v`: six rounds of
@@ -754,10 +769,11 @@ impl RouterKernels {
         }
         let k = launch_u32(what, "k", k)?;
         let n_expert = launch_u32(what, "n_expert", N_EXPERT)?;
-        let grid = launch_u32(what, "grid", N_EXPERT / ROWS_PER_BLOCK)?;
-        let prep =
-            self.module
-                .prepare_ds41_router(LaunchConfig1D::new(grid, ROUTER_THREADS_U32, 0))?;
+        // 2 rows (64 threads) per block launches 192 blocks for N_EXPERT = 384, saturating 170+ SM GPUs.
+        let grid = launch_u32(what, "grid", N_EXPERT / 2)?;
+        let prep = self
+            .module
+            .prepare_ds41_router(LaunchConfig1D::new(grid, 64, 0))?;
         self.module.ds41_router(
             stream,
             &prep,
