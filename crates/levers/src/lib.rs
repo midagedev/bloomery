@@ -966,6 +966,19 @@ impl BonusAsk {
             },
         }
     }
+    /// Like [`BonusAsk::pick`], but resolves an unset ask to a linear per-layer ramp `(lo, hi)`
+    /// (used for sensitivity-pyramid models whose late routed layers are lighter than early ones).
+    #[must_use]
+    pub fn pick_ramp(self, lo: f32, hi: f32, declined: Option<BonusDeclined>) -> BonusPick {
+        match (self, declined) {
+            (BonusAsk::Unset, None) => BonusPick {
+                lambda: Some(lo),
+                lambda_hi: Some(hi),
+                why: BonusWhy::Default,
+            },
+            _ => self.pick(lo, declined),
+        }
+    }
 }
 
 /// A `BLOOMERY_DRAFT` word the row takes but the reading seat's architecture

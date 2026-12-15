@@ -111,7 +111,9 @@ use runtime::routedial::MaskShape;
 use crate::chain::join::TRUNK;
 use crate::dense::{Dense, DenseKernels};
 use crate::experts::{ExpertGateUp, ExpertKernels};
-use crate::router::{N_EXPERT, N_USED, ROUTE_BONUS_DEFAULT, RouterKernels, RouterOut};
+use crate::router::{
+    N_EXPERT, N_USED, ROUTE_BONUS_DEFAULT, ROUTE_BONUS_PYRAMID_DEFAULT, RouterKernels, RouterOut,
+};
 use bloomery_gpu::hc::{
     HC_MAX_TOKENS, HC_MIX, HC_PIECE, HC_STREAMS, HcFn, HcFnArgs, HcKernels, HcPostArgs,
     HcPreScratch, hc_fold_elem, hc_post_elem,
@@ -1235,11 +1237,27 @@ pub struct FfnPiece {
     routes: RouteSet,
     /// HC_PRE's reduction scratch, which its own launches consume.
     hc_scratch: HcPreScratch,
+    /// Whether the piece's routed layers form a sensitivity pyramid (at least 8 layers with the
+    /// last layer's routed gate quantized to fewer bytes per weight than the first's).
+    pyramid_routed: bool,
     /// The router dials of the decode step's front ([`FfnPiece::set_route_dials`]); `None`
     /// routes as the file says, with no launch of the dials'.
     dials: Option<DialState>,
     /// The bonus the load runs ([`FfnPiece::set_route_dials`]); `None` before it ran.
     bonus_pick: Option<BonusPick>,
+}
+
+/// Whether `late` uses strictly fewer bytes per weight than `early`.
+fn smaller_quant(late: GgmlType, early: GgmlType) -> bool {
+    let (Some(lb), Some(ls), Some(eb), Some(es)) = (
+        late.type_size(),
+        late.blck_size(),
+        early.type_size(),
+        early.blck_size(),
+    ) else {
+        return false;
+    };
+    u128::from(lb) * u128::from(es) < u128::from(eb) * u128::from(ls)
 }
 
 /// A load's router levers, resolved ([`FfnPiece::set_route_dials`]).
@@ -1355,6 +1373,13 @@ impl FfnPiece {
             UNION_MAX_COLS * N_USED,
             cfg.iter().map(|c| c.n_card),
         )?;
+        let first_gate = hp.layers[layers.start].routed_types.map(|t| t[0]);
+        let last_gate = layers
+            .end
+            .checked_sub(1)
+            .and_then(|l| hp.layers[l].routed_types.map(|t| t[0]));
+        let pyramid_routed = layers.len() >= 8
+            && matches!((first_gate, last_gate), (Some(a), Some(b)) if smaller_quant(b, a));
         Ok(FfnPiece {
             fused: FusedKernels::load(ctx)?,
             router: RouterKernels::load(ctx)?,
@@ -1382,6 +1407,7 @@ impl FfnPiece {
             leg: None,
             routes,
             hc_scratch: HcPreScratch::new(stream, HC_STREAMS * n_embd)?,
+            pyramid_routed,
             dials: None,
             bonus_pick: None,
         })
@@ -1413,7 +1439,15 @@ impl FfnPiece {
             .cfg
             .iter()
             .any(|c| 0 < c.n_card && c.n_card < self.n_expert);
-        let pick = setup.dials.pick_bonus(ROUTE_BONUS_DEFAULT, hot_subset);
+        let pick = if self.pyramid_routed {
+            setup.dials.pick_bonus_ramp(
+                ROUTE_BONUS_PYRAMID_DEFAULT.0,
+                ROUTE_BONUS_PYRAMID_DEFAULT.1,
+                hot_subset,
+            )
+        } else {
+            setup.dials.pick_bonus(ROUTE_BONUS_DEFAULT, hot_subset)
+        };
         self.bonus_pick = Some(pick);
         if !setup.any() && pick.lambda.is_none() {
             self.dials = None;

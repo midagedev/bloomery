@@ -132,6 +132,15 @@ impl RouteDials {
         self.bonus.pick(family, declined)
     }
 
+    /// Like [`RouteDials::pick_bonus`], resolving an unset ask to a per-layer ramp `(lo, hi)`.
+    #[must_use]
+    pub fn pick_bonus_ramp(&self, lo: f32, hi: f32, hot_subset: bool) -> BonusPick {
+        let declined = self
+            .declined
+            .or_else(|| (!hot_subset).then_some(BonusDeclined::NoHotSubset));
+        self.bonus.pick_ramp(lo, hi, declined)
+    }
+
     /// The value of `BLOOMERY_ROUTE_TOPK` as set.
     #[must_use]
     pub fn topk(&self) -> Option<usize> {

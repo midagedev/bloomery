@@ -4319,6 +4319,30 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
     assert!((ramp.at_layer(0, 40).unwrap() - 0.15).abs() < 1e-6);
     assert!((ramp.at_layer(39, 40).unwrap() - 0.70).abs() < 1e-6);
     assert_eq!(
+        BonusAsk::Unset.pick_ramp(0.15, 0.70, None),
+        BonusPick {
+            lambda: Some(0.15),
+            lambda_hi: Some(0.70),
+            why: BonusWhy::Default,
+        }
+    );
+    assert_eq!(
+        BonusAsk::Unset.pick_ramp(0.15, 0.70, Some(BonusDeclined::Draft)),
+        BonusPick {
+            lambda: None,
+            lambda_hi: None,
+            why: BonusWhy::Declined(BonusDeclined::Draft),
+        }
+    );
+    assert_eq!(
+        BonusAsk::Off.pick_ramp(0.15, 0.70, None),
+        BonusPick {
+            lambda: None,
+            lambda_hi: None,
+            why: BonusWhy::Off,
+        }
+    );
+    assert_eq!(
         BonusAsk::Off.pick(family, None),
         BonusPick {
             lambda: None,

@@ -83,6 +83,10 @@ pub const N_USED: usize = 6;
 /// of a set `0.1`.
 pub const ROUTE_BONUS_DEFAULT: f32 = 0.1;
 
+/// The per-layer linear resident bonus ramp an unset `BLOOMERY_ROUTE_RESIDENT_BONUS` takes on a
+/// sensitivity-pyramid DeepSeek V4.1 file (late routed layers quantized lighter than early ones).
+pub const ROUTE_BONUS_PYRAMID_DEFAULT: (f32, f32) = (0.15, 0.70);
+
 /// Scores each lane of the selecting warp owns: experts `lane + 32 j`.
 const PER_LANE: usize = N_EXPERT / 32;
 

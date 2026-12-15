@@ -1601,7 +1601,11 @@ pub static ROUTE_BONUS: Kind = Kind {
           to 0 while the cut, the mask or the census is set; none). Printed after the load line by a \
           binary that acts on the lever, when the bonus is set or unset; 0 set with no other dial \
           prints nothing.",
-    parts: &[key("lambda", F64(3), ""), key("why", Word, "")],
+    parts: &[
+        key("lambda", F64(3), ""),
+        opt("lambda_hi", F64(3), ""),
+        key("why", Word, ""),
+    ],
 };
 
 /// What `BLOOMERY_RESIDENCY` unset resolved to in `generate_qwen3moe`
@@ -4830,9 +4834,11 @@ pub fn host_residency(h: &HostResidency) -> Vec<Record> {
 
 /// The resident bonus a load runs, with why ([`ROUTE_BONUS`]).
 pub fn route_bonus(pick: bloomery_levers::BonusPick) -> Record {
-    Record::new(&ROUTE_BONUS)
-        .f("lambda", f64::from(pick.lambda.unwrap_or(0.0)))
-        .w("why", pick.why.name())
+    let mut rec = Record::new(&ROUTE_BONUS).f("lambda", f64::from(pick.lambda.unwrap_or(0.0)));
+    if let Some(hi) = pick.lambda_hi {
+        rec = rec.f("lambda_hi", f64::from(hi));
+    }
+    rec.w("why", pick.why.name())
 }
 
 /// The resolved residency lever's record.

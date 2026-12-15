@@ -15,6 +15,56 @@ use super::{CardFormat, Role};
 use bloomery_levers::{KvFloor, KvHost};
 use std::sync::Arc;
 
+/// Linear per-layer weights applied when `BLOOMERY_NL_WEIGHTS` is unset on a sensitivity-pyramid
+/// MoE whose late routed gate/up tensors are quantized to fewer bytes per weight than early layers.
+pub const PYRAMID_NL_WEIGHTS_DEFAULT: (f64, f64) = (0.4, 1.6);
+
+/// Whether `late` uses strictly fewer bytes per weight than `early`.
+fn smaller_quant(late: gguf::GgmlType, early: gguf::GgmlType) -> bool {
+    let (Some(lb), Some(ls), Some(eb), Some(es)) = (
+        late.type_size(),
+        late.blck_size(),
+        early.type_size(),
+        early.blck_size(),
+    ) else {
+        return false;
+    };
+    u128::from(lb) * u128::from(es) < u128::from(eb) * u128::from(ls)
+}
+
+/// Whether `model` is a sensitivity-pyramid MoE: at least 8 routed layers whose last routed
+/// layer's gate stack uses strictly fewer bytes per weight than its first routed layer's.
+pub(super) fn is_pyramid_routed(model: &ModelTensors) -> bool {
+    let mut first: Option<(usize, gguf::GgmlType)> = None;
+    let mut last: Option<(usize, gguf::GgmlType)> = None;
+    let mut layers = 0usize;
+    let mut prev_layer: Option<usize> = None;
+    for t in &model.tensors {
+        if t.role != Role::RoutedExperts {
+            continue;
+        }
+        let Some(l) = t.layer else {
+            continue;
+        };
+        if !t.name.contains("gate") {
+            continue;
+        }
+        if prev_layer != Some(l) {
+            layers += 1;
+            prev_layer = Some(l);
+        }
+        match first {
+            Some((fl, _)) if fl <= l => {}
+            _ => first = Some((l, t.ty)),
+        }
+        match last {
+            Some((ll, _)) if ll >= l => {}
+            _ => last = Some((l, t.ty)),
+        }
+    }
+    layers >= 8 && matches!((first, last), (Some((_, a)), Some((_, b))) if smaller_quant(b, a))
+}
+
 /// The placement's levers, which a binary parses once
 /// ([`PlanLevers::from_levers`]): the card budget `BLOOMERY_CARD_BUDGET`
 /// sets and the router rank `BLOOMERY_EXPERT_RANK` names. The default is
@@ -428,6 +478,9 @@ fn plan_rule<'a>(
     check_devices(machine, card_budget)?;
     let mut n_l = vec![0u64; model.layers];
     let none_held = vec![0u64; model.layers];
+    let nl_weights = levers
+        .nl_weights
+        .or_else(|| is_pyramid_routed(model).then_some(PYRAMID_NL_WEIGHTS_DEFAULT));
     let mut kv_bytes = Vec::with_capacity(machine.cards.len() + machine.tiers.len());
     for (c, card) in machine.cards.iter().enumerate() {
         let (kv_card, shadow, stage_rows) = card_kv(card, kv_counted, (kv_at, ctx_max));
@@ -447,7 +500,7 @@ fn plan_rule<'a>(
             kv: kv_card + stage_rows,
             reserve,
             most: levers.card_experts_cap.unwrap_or(u64::MAX),
-            nl_weights: levers.nl_weights,
+            nl_weights,
         };
         fill.run(&mut n_l, &none_held)?;
         kv_bytes.push((kv_card, shadow, stage_rows));
@@ -482,7 +535,7 @@ fn plan_rule<'a>(
             kv: kv_tier,
             reserve,
             most: levers.card_experts_cap.unwrap_or(u64::MAX),
-            nl_weights: levers.nl_weights,
+            nl_weights,
         };
         let mut own = vec![0u64; model.layers];
         fill.run(&mut own, &held)?;
