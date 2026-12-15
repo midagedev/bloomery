@@ -204,9 +204,20 @@ rows = db.execute("SELECT start, end, shortName, streamId, deviceId, graphNodeId
 # a draft's) is neither: under BLOOMERY_RESIDENCY the copy stream works inside the replays, and
 # counting its kernels as the prompt's would refuse the trace and misread the feed.
 eng = sorted({(r[4], r[3]) for r in rows if r[5] is not None})
-eager = [r for r in rows if r[5] is None and (r[4], r[3]) in eng]
-side = [r for r in rows if r[5] is None and (r[4], r[3]) not in eng]
+eng_devs = {dv for dv, _ in eng}
 ks = [(s, e, names.get(n, str(n)).split("(")[0]) for s, e, n, st, dv, g in rows if g is not None]
+g_start = ks[0][0] if ks else float("inf")
+# CUDA graphs with parallel branches run on internal graph streamIds distinct from the caller stream
+# that ran eager batch prefill. Eager kernels on the engine device(s) ending before the first replay
+# that are not residency unpack kernels belong to the prompt batch, and their stream(s) are engine streams too.
+batch_streams = {
+    (r[4], r[3]) for r in rows
+    if r[5] is None and r[1] <= g_start and (not eng_devs or r[4] in eng_devs)
+    and not names.get(r[2], "").split("(")[0].startswith(ds41copy.UNPACK_PREFIX)
+}
+eng_all = sorted(set(eng) | batch_streams)
+eager = [r for r in rows if r[5] is None and (r[4], r[3]) in eng_all]
+side = [r for r in rows if r[5] is None and (r[4], r[3]) not in eng_all]
 def rows_of(table):
     try:
         return db.execute(f"SELECT start, end, bytes FROM {table} ORDER BY start").fetchall()
@@ -234,7 +245,7 @@ batch = [k for k in eager if not ks or k[1] <= ks[0][0]]
 after = [k for k in eager if ks and k[1] > ks[0][0]]
 feed = "batch" if batch else "steps"
 side_note = f", {len(side)} on other streams (the copy stream's)" if side else ""
-print(f"    kernels {len(rows)} ({len(batch)} outside the graph on the engine stream(s) {eng}: "
+print(f"    kernels {len(rows)} ({len(batch)} outside the graph on the engine stream(s) {eng_all}: "
       f"the prompt's feed is {feed}{side_note})  memcpy {len(copies)}  memset {len(sets)}  "
       f"(stream memory operations leave no record)")
 after_note = ""
