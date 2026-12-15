@@ -254,10 +254,10 @@ mod router_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(64)]
+    #[launch_bounds(128)]
     #[launch_contract(
         domain = 1,
-        block = (64, 1, 1),
+        block = (128, 1, 1),
         requires = (
             n_expert == 384,
             probs.len() >= n_expert * t,
