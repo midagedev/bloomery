@@ -1245,9 +1245,10 @@ pub struct FfnPiece {
 /// A load's router levers, resolved ([`FfnPiece::set_route_dials`]).
 struct DialState {
     kernels: RouteDialKernels,
-    /// λ and the biased selection bias the router reads in place of the file's, one layer's at a
-    /// time (the launches are in stream order on the engine stream, so the rows share it).
-    bonus: Option<(f32, DeviceBuffer<f32>)>,
+    /// Per-layer λ (precomputed at load: flat or linearly ramped across `self.cfg`) and the biased
+    /// selection bias the router reads in place of the file's, one layer's at a time (the launches
+    /// are in stream order on the engine stream, so the rows share it).
+    bonus: Option<(Vec<f32>, DeviceBuffer<f32>)>,
     /// The first `cut` of the router's slots run; `None` the model's own count.
     cut: Option<usize>,
     /// `BLOOMERY_ROUTE_MASK`'s buffers: a layer's file bias with its banned experts pushed down,
@@ -1431,10 +1432,17 @@ impl FfnPiece {
             Ok(w.f32_buf(ENQUEUE, &self.cfg[i].bias)?
                 .to_host_vec(gpu.stream())?)
         })?;
+        let n_cfg = self.cfg.len();
         let bonus = pick
             .lambda
-            .map(|lambda| {
-                Ok::<_, GpuError>((lambda, DeviceBuffer::zeroed(gpu.stream(), self.n_expert)?))
+            .map(|_| {
+                let per_layer: Vec<f32> = (0..n_cfg)
+                    .map(|i| pick.at_layer(i, n_cfg).unwrap_or(0.0))
+                    .collect();
+                Ok::<_, GpuError>((
+                    per_layer,
+                    DeviceBuffer::zeroed(gpu.stream(), self.n_expert)?,
+                ))
             })
             .transpose()?;
         let census = setup
@@ -1957,12 +1965,14 @@ impl FfnPiece {
             }) => {
                 let base = masked.get(layer).unwrap_or(lw.bias);
                 match bonus {
-                    Some((lambda, scratch)) => {
-                        let row_off = self.cfg[layer - self.layers.start].row_off;
+                    Some((lambdas, scratch)) => {
+                        let idx = layer - self.layers.start;
+                        let row_off = self.cfg[idx].row_off;
+                        let lambda = lambdas[idx];
                         kernels.enqueue_resident_bias(
                             stream,
                             (base, io.slots.buf(), row_off),
-                            *lambda,
+                            lambda,
                             scratch,
                         )?;
                         &*scratch

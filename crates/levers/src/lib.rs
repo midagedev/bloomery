@@ -34,10 +34,10 @@ mod registry;
 use registry::REGISTRY;
 pub use registry::{
     AUTOTUNE, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
-    INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, PREPARE_Q8,
-    RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS,
-    ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP,
-    SPLIT_WALK, XSTREAM,
+    INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, NL_WEIGHTS,
+    NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PREPARE_Q8, RECALL_WIDE, RECALL_WIDE_MAX,
+    REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX,
+    ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SPLIT_WALK, XSTREAM,
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
@@ -112,6 +112,12 @@ pub(crate) enum Kind {
     /// A decimal number of at most `places` digits past its point
     /// ([`decimal`]), in units of the last place from `min` to `max`.
     Decimal { places: u32, min: u64, max: u64 },
+    /// A `lo:hi` decimal ramp, each endpoint of at most `places` digits past
+    /// its point from `min` to `max`.
+    Ramp { places: u32, min: u64, max: u64 },
+    /// Either a single decimal or a `lo:hi` decimal ramp, each value of at
+    /// most `places` digits past its point from `min` to `max`.
+    DecimalOrRamp { places: u32, min: u64, max: u64 },
     /// A byte count ([`parse_bytes`]).
     Bytes,
     /// A [`CardBudget`] ([`card_budget_value`]): one byte count, or
@@ -245,6 +251,34 @@ impl Kind {
                 Some(n) if (min..=max).contains(&n) => Ok(Value::Count(n)),
                 Some(_) | None => Err(refused(None)),
             },
+            Kind::Ramp { places, min, max } => {
+                let Some((lo, hi)) = v.split_once(':') else {
+                    return Err(refused(None));
+                };
+                match (decimal(lo, places), decimal(hi, places)) {
+                    (Some(a), Some(b)) if (min..=max).contains(&a) && (min..=max).contains(&b) => {
+                        Ok(Value::Ramp(a, b))
+                    }
+                    _ => Err(refused(None)),
+                }
+            }
+            Kind::DecimalOrRamp { places, min, max } => {
+                if let Some((lo, hi)) = v.split_once(':') {
+                    match (decimal(lo, places), decimal(hi, places)) {
+                        (Some(a), Some(b))
+                            if (min..=max).contains(&a) && (min..=max).contains(&b) =>
+                        {
+                            Ok(Value::Ramp(a, b))
+                        }
+                        _ => Err(refused(None)),
+                    }
+                } else {
+                    match decimal(v, places) {
+                        Some(n) if (min..=max).contains(&n) => Ok(Value::Count(n)),
+                        Some(_) | None => Err(refused(None)),
+                    }
+                }
+            }
             Kind::Bytes => parse_bytes(v).map(Value::Bytes).map_err(|e| match e {
                 BytesError::NotBytes(_) => refused(None),
                 BytesError::Overflow(_) => refused(Some(e.reason())),
@@ -358,6 +392,24 @@ impl Kind {
                 format!(
                     "a decimal number of at most {places} {digits} past the point, from {} to {} \
                      (base 10, no sign or leading zero)",
+                    decimal_spelled(min, places),
+                    decimal_spelled(max, places)
+                )
+            }
+            Kind::Ramp { places, min, max } => {
+                let digits = if places == 1 { "digit" } else { "digits" };
+                format!(
+                    "a lo:hi decimal ramp, each of at most {places} {digits} past the point, from \
+                     {} to {} (base 10, no sign or leading zero)",
+                    decimal_spelled(min, places),
+                    decimal_spelled(max, places)
+                )
+            }
+            Kind::DecimalOrRamp { places, min, max } => {
+                let digits = if places == 1 { "digit" } else { "digits" };
+                format!(
+                    "a decimal number or lo:hi ramp of at most {places} {digits} past the point, \
+                     from {} to {} (base 10, no sign or leading zero)",
                     decimal_spelled(min, places),
                     decimal_spelled(max, places)
                 )
@@ -603,6 +655,8 @@ pub(crate) enum Value {
     Word(&'static str),
     /// A [`Kind::Count`], [`Kind::CountOr`] or [`Kind::Multiple`] number.
     Count(u64),
+    /// A [`Kind::Ramp`] or [`Kind::DecimalOrRamp`] pair `(lo, hi)` in units of the last place.
+    Ramp(u64, u64),
     /// A [`Kind::Bytes`] count.
     Bytes(u64),
     /// A [`Kind::CardBytes`] budget, never [`CardBudget::Unset`].
@@ -802,14 +856,16 @@ impl std::fmt::Display for DraftWord {
 /// What `BLOOMERY_ROUTE_RESIDENT_BONUS` asks of a load ([`Levers::route_resident_bonus`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum BonusAsk {
-    /// No bonus: set to 0, or unset in a binary that does not act on the lever.
+    /// No bonus: set to 0 (or `0:0`), or unset in a binary that does not act on the lever.
     #[default]
     Off,
     /// Unset in a binary that acts on the lever: a family's load resolves it with its own default
     /// where it applies, and to no bonus where it does not.
     Unset,
-    /// Set: λ.
+    /// Set: flat λ across every routed layer.
     Lambda(f32),
+    /// Set: linear ramp from `lo` (first routed layer) to `hi` (last routed layer).
+    Ramp { lo: f32, hi: f32 },
 }
 
 /// What a load found that its family's default bonus does not cover ([`BonusAsk::pick`]).
@@ -849,34 +905,63 @@ impl BonusWhy {
     }
 }
 
-/// The bonus a load runs: λ (`None` when none) and why.
+/// The bonus a load runs: λ (`None` when none; `lambda_hi` set when linearly ramped across layers)
+/// and why.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BonusPick {
     pub lambda: Option<f32>,
+    pub lambda_hi: Option<f32>,
     pub why: BonusWhy,
 }
 
+impl BonusPick {
+    /// Layer `index`'s bonus among `count` routed layers: flat `lambda` when `lambda_hi` is `None`,
+    /// or linearly interpolated from `lambda` at `index == 0` to `lambda_hi` at `count - 1`.
+    #[must_use]
+    pub fn at_layer(self, index: usize, count: usize) -> Option<f32> {
+        let lo = self.lambda?;
+        let Some(hi) = self.lambda_hi else {
+            return Some(lo);
+        };
+        let t = if count <= 1 {
+            0.0
+        } else {
+            index as f32 / (count - 1) as f32
+        };
+        Some(lo + (hi - lo) * t)
+    }
+}
+
 impl BonusAsk {
-    /// The bonus a family's load runs: a set λ as it is, `Off` as none, and an unset ask the
-    /// family's own default `family` unless the load found a reason (`declined`) the default does
-    /// not cover, which resolves to none, never to a refusal.
+    /// The bonus a family's load runs: a set λ (or ramp) as it is, `Off` as none, and an unset ask
+    /// the family's own default `family` unless the load found a reason (`declined`) the default
+    /// does not cover, which resolves to none, never to a refusal.
     #[must_use]
     pub fn pick(self, family: f32, declined: Option<BonusDeclined>) -> BonusPick {
         match (self, declined) {
             (BonusAsk::Lambda(l), _) => BonusPick {
                 lambda: Some(l),
+                lambda_hi: None,
+                why: BonusWhy::Set,
+            },
+            (BonusAsk::Ramp { lo, hi }, _) => BonusPick {
+                lambda: Some(lo),
+                lambda_hi: Some(hi),
                 why: BonusWhy::Set,
             },
             (BonusAsk::Off, _) => BonusPick {
                 lambda: None,
+                lambda_hi: None,
                 why: BonusWhy::Off,
             },
             (BonusAsk::Unset, Some(d)) => BonusPick {
                 lambda: None,
+                lambda_hi: None,
                 why: BonusWhy::Declined(d),
             },
             (BonusAsk::Unset, None) => BonusPick {
                 lambda: Some(family),
+                lambda_hi: None,
                 why: BonusWhy::Default,
             },
         }
@@ -2005,19 +2090,37 @@ impl Levers {
         }
     }
 
+    /// `BLOOMERY_NL_WEIGHTS`: linear per-layer weights `(lo, hi)` for the expert spread rule;
+    /// `None` unset (uniform weights).
+    #[must_use]
+    pub fn nl_weights(&self) -> Option<(f64, f64)> {
+        let scale = 10f64.powi(NL_WEIGHTS_PLACES as i32);
+        match self.entry(NL_WEIGHTS).value {
+            None => None,
+            Some(Value::Ramp(lo, hi)) => Some((lo as f64 / scale, hi as f64 / scale)),
+            ref v => panic!("{NL_WEIGHTS} holds {v:?}, not a ramp"),
+        }
+    }
+
     /// `BLOOMERY_ROUTE_RESIDENT_BONUS` as asked: λ, the bonus a routed decode step adds to the
-    /// selection value of an expert on the stage card, the row's value in units of its last place
-    /// over that unit ([`BonusAsk::Lambda`]); [`BonusAsk::Off`] at 0, and unset in a binary that
-    /// does not act on the lever; [`BonusAsk::Unset`] unset in one that does, which a family's load
-    /// resolves with the family's own default.
+    /// selection value of an expert on the stage card — flat ([`BonusAsk::Lambda`]) or linearly
+    /// ramped per routed layer ([`BonusAsk::Ramp`]); [`BonusAsk::Off`] at 0 / `0:0`, and unset in
+    /// a binary that does not act on the lever; [`BonusAsk::Unset`] unset in one that does, which
+    /// a family's load resolves with the family's own default.
     #[must_use]
     pub fn route_resident_bonus(&self) -> BonusAsk {
-        match self.count(ROUTE_RESIDENT_BONUS) {
-            None if self.entry(ROUTE_RESIDENT_BONUS).acts => BonusAsk::Unset,
-            None | Some(0) => BonusAsk::Off,
-            Some(units) => {
-                BonusAsk::Lambda(units as f32 / 10f32.powi(ROUTE_RESIDENT_BONUS_PLACES as i32))
-            }
+        let scale = 10f32.powi(ROUTE_RESIDENT_BONUS_PLACES as i32);
+        let entry = self.entry(ROUTE_RESIDENT_BONUS);
+        match entry.value {
+            None if entry.acts => BonusAsk::Unset,
+            None | Some(Value::Count(0)) | Some(Value::Ramp(0, 0)) => BonusAsk::Off,
+            Some(Value::Count(units)) => BonusAsk::Lambda(units as f32 / scale),
+            Some(Value::Ramp(lo, hi)) if lo == hi => BonusAsk::Lambda(lo as f32 / scale),
+            Some(Value::Ramp(lo, hi)) => BonusAsk::Ramp {
+                lo: lo as f32 / scale,
+                hi: hi as f32 / scale,
+            },
+            ref v => panic!("{ROUTE_RESIDENT_BONUS} holds {v:?}, not a decimal or ramp"),
         }
     }
 

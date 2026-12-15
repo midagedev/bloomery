@@ -27,6 +27,7 @@ pub const CARD_BUDGET: &str = "BLOOMERY_CARD_BUDGET";
 pub const CARD_MARGIN: &str = "BLOOMERY_CARD_MARGIN";
 pub const EXPERT_RANK: &str = "BLOOMERY_EXPERT_RANK";
 pub const CARD_EXPERTS_CAP: &str = "BLOOMERY_CARD_EXPERTS_CAP";
+pub const NL_WEIGHTS: &str = "BLOOMERY_NL_WEIGHTS";
 pub const PIN_MAIN: &str = "BLOOMERY_PIN_MAIN";
 pub const DRAFT: &str = "BLOOMERY_DRAFT";
 pub const CHECK_FINITE: &str = "BLOOMERY_CHECK_FINITE";
@@ -85,6 +86,12 @@ pub const ROUTE_CENSUS: &str = "BLOOMERY_ROUTE_CENSUS";
 /// of the last place: 100.
 pub const ROUTE_RESIDENT_BONUS_PLACES: u32 = 3;
 pub const ROUTE_RESIDENT_BONUS_MAX: u64 = 100_000;
+
+/// The digits `BLOOMERY_NL_WEIGHTS` takes past its point, and its endpoints' range in units of the
+/// last place: 0.001 to 100.
+pub const NL_WEIGHTS_PLACES: u32 = 3;
+pub const NL_WEIGHTS_MIN: u64 = 1;
+pub const NL_WEIGHTS_MAX: u64 = 100_000;
 
 /// The largest `BLOOMERY_ROUTE_TOPK`: the widest routed pick of any family (Kimi K3 and Hy4-flash
 /// pick 16). A load refuses a count above its own model's `k` by name.
@@ -462,6 +469,27 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               expert on a card) is refused by name with the count it holds, as is a cap beside \
               explicit node-owned id ranges. A binary whose planner does not take it refuses \
               it by name. The `plan` line prints `card_experts_cap=` when it is set.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: NL_WEIGHTS,
+        class: Class::C,
+        kind: Kind::Ramp {
+            places: NL_WEIGHTS_PLACES,
+            min: NL_WEIGHTS_MIN,
+            max: NL_WEIGHTS_MAX,
+        },
+        default: Unset::Means("uniform: every eligible layer takes the same weight"),
+        doc: "Placement: linear per-layer weights `lo:hi` (e.g. `0.4:1.6`) for the expert spread \
+              rule across each card's eligible routed layers, first eligible layer at `lo` to last \
+              at `hi`. At each step the spread adds one expert to the eligible layer with the \
+              lowest `total / weight` (ascending layer order on a tie) so late layers whose \
+              host-leg wait is heavier can hold more resident experts than early layers within \
+              the same card byte budget. A 0-KL placement lever: routing, weights and math are \
+              unchanged. Unset: uniform weights (legacy spread).",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -1969,7 +1997,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: ROUTE_RESIDENT_BONUS,
         class: Class::A,
-        kind: Kind::Decimal {
+        kind: Kind::DecimalOrRamp {
             places: ROUTE_RESIDENT_BONUS_PLACES,
             min: 0,
             max: ROUTE_RESIDENT_BONUS_MAX,
@@ -1982,8 +2010,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         ),
         doc: "Routed MoE decode on a load that keeps a hot subset of experts on the card \
               (DeepSeek V4.1's step and pair rows today): a bias toward the experts that are on \
-              the stage card at that moment. The rule, per routed layer and decode step: the \
-              router's selection value of expert `e` is `score[e] + (file_bias[e] + λ · r[e])`, \
+              the stage card at that moment. Takes a single decimal λ (0 to 100, at most 3 places) \
+              or a linear per-layer ramp `lo:hi` (e.g. `0.15:0.70`, interpolated from the first \
+              routed layer at `lo` to the last at `hi`). The rule, per routed layer and decode step: the \
+              router's selection value of expert `e` is `score[e] + (file_bias[e] + λ_l · r[e])`, \
               `r[e] = 1` when the layer's stage-card slot map holds `e` in a card slot and 0 \
               otherwise (an expert on a tier card or on the host is 0), and the top-k is taken \
               over those values with the router's own tie rule. The bonus steers the choice \
@@ -2005,7 +2035,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               beside a draft, on a load whose layers keep every expert or none on the stage card, \
               in every other family (ERNIE 5.5 takes no default: one score only, at one bonus) and in \
               a binary that does not list the lever among those it acts on; the `route bonus` record after the load names λ and why. \
-              `0` is off: no launch, today's bias buffer and bits. A decimal of at most 3 \
+              `0` or `0:0` is off: no launch, today's bias buffer and bits. A decimal or `lo:hi` ramp of at most 3 \
               places, 0 to 100.",
         site: Site::Parsed {
             left: &[],

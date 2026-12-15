@@ -792,19 +792,47 @@ pub(super) fn spread(
     eligible: &[usize],
     caps: &[u64],
     (budget, most): (i128, u64),
+    nl_weights: Option<(f64, f64)>,
     footprint: impl Fn(&[u64]) -> Result<u64, PlacementError>,
 ) -> Result<(), PlacementError> {
     if eligible.is_empty() || i128::from(footprint(n_l)?) > budget {
         return Ok(());
     }
+    let weights: Option<Vec<f64>> = nl_weights.map(|(lo, hi)| {
+        let m = eligible.len();
+        let mut w = vec![1.0f64; n_l.len()];
+        for (idx, &l) in eligible.iter().enumerate() {
+            let t = if m <= 1 {
+                0.0
+            } else {
+                idx as f64 / (m - 1) as f64
+            };
+            w[l] = (lo + (hi - lo) * t).max(1e-6);
+        }
+        w
+    });
     let total = |n_l: &[u64], l: usize| held[l] + n_l[l];
     let mut placed: u64 = held.iter().chain(n_l.iter()).sum();
-    while placed < most
-        && let Some(&l) = eligible
-            .iter()
-            .filter(|&&l| total(n_l, l) < caps[l])
-            .min_by_key(|&&l| total(n_l, l))
-    {
+    while placed < most {
+        let next = match weights.as_deref() {
+            Some(w) => eligible
+                .iter()
+                .filter(|&&l| total(n_l, l) < caps[l])
+                .min_by(|&&a, &&b| {
+                    let ka = (total(n_l, a) as f64) / w[a];
+                    let kb = (total(n_l, b) as f64) / w[b];
+                    ka.total_cmp(&kb).then_with(|| a.cmp(&b))
+                })
+                .copied(),
+            None => eligible
+                .iter()
+                .filter(|&&l| total(n_l, l) < caps[l])
+                .min_by_key(|&&l| total(n_l, l))
+                .copied(),
+        };
+        let Some(l) = next else {
+            break;
+        };
         n_l[l] += 1;
         if i128::from(footprint(n_l)?) > budget {
             n_l[l] -= 1;
@@ -1023,5 +1051,48 @@ impl<'m> Footprint<'m> {
             }
         }
         Ok(heap.taken)
+    }
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::spread;
+
+    #[test]
+    fn weighted_spread_biases_late_layers_and_respects_budget_and_caps() {
+        let eligible = [0, 1, 2, 3];
+        let held = [0; 4];
+        let caps = [100; 4];
+
+        let mut uniform = [0u64; 4];
+        spread(
+            &mut uniform,
+            &held,
+            &eligible,
+            &caps,
+            (40, u64::MAX),
+            None,
+            |n| Ok(n.iter().sum()),
+        )
+        .unwrap();
+        assert_eq!(uniform, [10, 10, 10, 10]);
+
+        let mut weighted = [0u64; 4];
+        spread(
+            &mut weighted,
+            &held,
+            &eligible,
+            &caps,
+            (40, u64::MAX),
+            Some((0.4, 1.6)),
+            |n| Ok(n.iter().sum()),
+        )
+        .unwrap();
+        assert_eq!(weighted.iter().sum::<u64>(), 40);
+        // Strictly monotonic toward late layers, ~4x ratio from first (0.4) to last (1.6).
+        assert!(
+            weighted[0] < weighted[1] && weighted[1] < weighted[2] && weighted[2] < weighted[3]
+        );
+        assert_eq!(weighted, [4, 8, 12, 16]);
     }
 }

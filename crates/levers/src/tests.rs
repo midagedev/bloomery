@@ -113,7 +113,16 @@ fn sample(kind: Kind) -> String {
         Kind::Words(words) => words[0].into(),
         Kind::Count { min, .. } | Kind::CountOr { min, .. } => min.to_string(),
         Kind::Multiple { of } => of.to_string(),
-        Kind::Decimal { places, min, .. } => decimal_spelled(min, places),
+        Kind::Decimal { places, min, .. } | Kind::DecimalOrRamp { places, min, .. } => {
+            decimal_spelled(min, places)
+        }
+        Kind::Ramp { places, min, max } => {
+            format!(
+                "{}:{}",
+                decimal_spelled(min, places),
+                decimal_spelled(max, places)
+            )
+        }
         Kind::Bytes => "38G".into(),
         Kind::CardBytes => "CUDA0=38G,cuda1=20G".into(),
         Kind::Path => "/data/set".into(),
@@ -192,7 +201,7 @@ fn garbage(kind: Kind) -> Vec<String> {
             format!("0{of}"),
             format!("-{of}"),
         ]),
-        Kind::Decimal { places, min, max } => {
+        Kind::Decimal { places, min, max } | Kind::DecimalOrRamp { places, min, max } => {
             // A sign, padding spellings, a word, a point with nothing or too much past it, and
             // the range's neighbours.
             g.extend(
@@ -209,6 +218,25 @@ fn garbage(kind: Kind) -> Vec<String> {
             }
             if min > 0 {
                 g.push(decimal_spelled(min - 1, places));
+            }
+            if matches!(kind, Kind::DecimalOrRamp { .. }) {
+                g.extend([":1", "1:", "1:2:3", "1:-1", "1:two"].map(String::from));
+            }
+        }
+        Kind::Ramp { places, min, max } => {
+            let lo = decimal_spelled(min, places);
+            g.extend(
+                [
+                    "1", ":1", "1:", "1:2:3", "-1:1", "1:-1", "01:1", "two:1", "1:two",
+                ]
+                .map(String::from),
+            );
+            if places > 0 {
+                g.push(format!("{lo}:1.{}1", "0".repeat(places as usize)));
+                g.push(format!("{lo}:{}", decimal_spelled(max + 1, places)));
+            }
+            if min > 0 {
+                g.push(format!("{}:{lo}", decimal_spelled(min - 1, places)));
             }
         }
         Kind::Bytes => {
@@ -564,6 +592,7 @@ fn accessors_read_their_rows() {
     assert!(!unset.step_stats());
     assert_eq!(unset.card_budget(), CardBudget::Unset);
     assert_eq!(unset.card_margin(), CardBudget::Unset);
+    assert_eq!(unset.nl_weights(), None);
     assert!(unset.pin_main());
     assert_eq!(unset.draft(), None);
     assert_eq!(unset.mtp_head_rows(), None);
@@ -614,6 +643,7 @@ fn accessors_read_their_rows() {
             (CARD_BUDGET, "38G"),
             (CARD_MARGIN, "1G"),
             (CARD_EXPERTS_CAP, "742"),
+            (NL_WEIGHTS, "0.4:1.6"),
             (EXPERT_RANK, "/data/rank.tsv"),
             (PIN_MAIN, "0"),
             (DRAFT, "dspark"),
@@ -662,6 +692,7 @@ fn accessors_read_their_rows() {
     assert_eq!(set.card_budget(), CardBudget::Every(38 << 30));
     assert_eq!(set.card_margin(), CardBudget::Every(1 << 30));
     assert_eq!(set.card_experts_cap(), Some(742));
+    assert_eq!(set.nl_weights(), Some((0.4, 1.6)));
     assert!(!set.pin_main());
     assert_eq!(set.draft(), Some("dspark"));
     assert_eq!(
@@ -736,6 +767,7 @@ fn accessors_read_their_rows() {
             CARD_BUDGET,
             CARD_MARGIN,
             CARD_EXPERTS_CAP,
+            NL_WEIGHTS,
             EXPERT_RANK,
             HOST_ROOM,
             NVTIER_BYTES,
@@ -4181,7 +4213,7 @@ fn route_dials_take_their_ranges_and_refuse_the_rest() {
         BonusAsk::Off,
         "a binary that does not act on it asks for no bonus"
     );
-    for zero in ["0", "0.0", "0.000"] {
+    for zero in ["0", "0.0", "0.000", "0:0", "0.0:0.000"] {
         assert_eq!(
             bonus(&[(ROUTE_RESIDENT_BONUS, zero)]).unwrap(),
             BonusAsk::Off,
@@ -4191,6 +4223,7 @@ fn route_dials_take_their_ranges_and_refuse_the_rest() {
     for (word, want) in [
         ("0.1", 0.1f32),
         ("0.5", 0.5f32),
+        ("0.5:0.5", 0.5f32),
         ("1", 1.0),
         ("2", 2.0),
         ("4", 4.0),
@@ -4202,8 +4235,28 @@ fn route_dials_take_their_ranges_and_refuse_the_rest() {
             "{word}"
         );
     }
+    assert_eq!(
+        bonus(&[(ROUTE_RESIDENT_BONUS, "0.15:0.70")]).unwrap(),
+        BonusAsk::Ramp { lo: 0.15, hi: 0.70 }
+    );
+    assert_eq!(
+        bonus(&[(ROUTE_RESIDENT_BONUS, "0:0.8")]).unwrap(),
+        BonusAsk::Ramp { lo: 0.0, hi: 0.8 }
+    );
     for bad in [
-        "", "-1", "+1", ".5", "0.", "0.0005", "100.001", "101", "big",
+        "",
+        "-1",
+        "+1",
+        ".5",
+        "0.",
+        "0.0005",
+        "100.001",
+        "101",
+        "big",
+        "0.1:",
+        ":0.7",
+        "0.1:0.2:0.3",
+        "0.1:100.1",
     ] {
         let Err(e) = bonus(&[(ROUTE_RESIDENT_BONUS, bad)]) else {
             panic!("{bad:?} is no bonus the row takes and must be refused");
@@ -4233,6 +4286,7 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
         BonusAsk::Unset.pick(family, None),
         BonusPick {
             lambda: Some(family),
+            lambda_hi: None,
             why: BonusWhy::Default
         }
     );
@@ -4241,6 +4295,7 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
             BonusAsk::Unset.pick(family, Some(d)),
             BonusPick {
                 lambda: None,
+                lambda_hi: None,
                 why: BonusWhy::Declined(d)
             }
         );
@@ -4252,10 +4307,22 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
         assert_eq!(BonusAsk::Off.pick(family, Some(d)).lambda, None);
     }
     assert_eq!(BonusAsk::Lambda(0.3).pick(family, None).why, BonusWhy::Set);
+    let ramp = BonusAsk::Ramp { lo: 0.15, hi: 0.70 }.pick(family, None);
+    assert_eq!(
+        ramp,
+        BonusPick {
+            lambda: Some(0.15),
+            lambda_hi: Some(0.70),
+            why: BonusWhy::Set,
+        }
+    );
+    assert!((ramp.at_layer(0, 40).unwrap() - 0.15).abs() < 1e-6);
+    assert!((ramp.at_layer(39, 40).unwrap() - 0.70).abs() < 1e-6);
     assert_eq!(
         BonusAsk::Off.pick(family, None),
         BonusPick {
             lambda: None,
+            lambda_hi: None,
             why: BonusWhy::Off
         }
     );

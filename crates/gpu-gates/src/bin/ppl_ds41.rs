@@ -81,9 +81,9 @@ mod tool {
     use bloomery_gpu_gates::{GateError, ref_model_path, residency};
     use bloomery_levers::{
         CARD_BUDGET, CARD_DONTNEED, CED, ENGRAM_HELPER, EXPERT_RANK, HOST_LANES, HOST_LOCK,
-        HOST_POPULATE, HOSTSTREAM, Levers, PIN_MAIN, PREFILL, PREFILL_CUT, PREFILL_GROUP, R8,
-        RESIDENCY, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_TOPK, ResidencyAt,
-        ResidencyPick,
+        HOST_POPULATE, HOSTSTREAM, Levers, NL_WEIGHTS, PIN_MAIN, PREFILL, PREFILL_CUT,
+        PREFILL_GROUP, R8, RESIDENCY, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_TOPK,
+        ResidencyAt, ResidencyPick,
     };
     use gguf::Split;
     use model::arch::deepseek41::hparams::Hparams;
@@ -112,6 +112,7 @@ mod tool {
         ENGRAM_HELPER,
         CARD_BUDGET,
         EXPERT_RANK,
+        NL_WEIGHTS,
         PIN_MAIN,
         HOST_LANES,
         HOST_POPULATE,

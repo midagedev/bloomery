@@ -86,12 +86,22 @@ impl RouteDials {
         }
     }
 
-    /// λ, when the bonus is set. An unset bonus is [`RouteDials::pick_bonus`]'s.
+    /// λ, when the bonus is set (a ramp's lower endpoint `lo`; full ramp in
+    /// [`RouteDials::bonus_ramp`]). An unset bonus is [`RouteDials::pick_bonus`]'s.
     #[must_use]
     pub fn bonus(&self) -> Option<f32> {
         match self.bonus {
-            BonusAsk::Lambda(l) => Some(l),
+            BonusAsk::Lambda(l) | BonusAsk::Ramp { lo: l, .. } => Some(l),
             BonusAsk::Off | BonusAsk::Unset => None,
+        }
+    }
+
+    /// `(lo, hi)` when the bonus is set as a per-layer ramp.
+    #[must_use]
+    pub fn bonus_ramp(&self) -> Option<(f32, f32)> {
+        match self.bonus {
+            BonusAsk::Ramp { lo, hi } => Some((lo, hi)),
+            BonusAsk::Off | BonusAsk::Unset | BonusAsk::Lambda(_) => None,
         }
     }
 

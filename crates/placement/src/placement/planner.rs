@@ -63,6 +63,10 @@ pub struct PlanLevers {
     /// per-layer counts are a function of its total, the cap names each
     /// layer's prefix too. `None`, the budget alone decides.
     pub card_experts_cap: Option<u64>,
+    /// Linear per-layer weights `(lo, hi)` (`BLOOMERY_NL_WEIGHTS`) for the
+    /// expert spread across each card's eligible routed layers; `None` gives
+    /// every eligible layer the same weight (legacy uniform spread).
+    pub nl_weights: Option<(f64, f64)>,
 }
 
 impl PlanLevers {
@@ -79,6 +83,7 @@ impl PlanLevers {
             kv_floor_default: None,
             kv_host: levers.kv_host(),
             card_experts_cap: levers.card_experts_cap(),
+            nl_weights: levers.nl_weights(),
         })
     }
 
@@ -442,6 +447,7 @@ fn plan_rule<'a>(
             kv: kv_card + stage_rows,
             reserve,
             most: levers.card_experts_cap.unwrap_or(u64::MAX),
+            nl_weights: levers.nl_weights,
         };
         fill.run(&mut n_l, &none_held)?;
         kv_bytes.push((kv_card, shadow, stage_rows));
@@ -476,6 +482,7 @@ fn plan_rule<'a>(
             kv: kv_tier,
             reserve,
             most: levers.card_experts_cap.unwrap_or(u64::MAX),
+            nl_weights: levers.nl_weights,
         };
         let mut own = vec![0u64; model.layers];
         fill.run(&mut own, &held)?;
@@ -887,6 +894,8 @@ struct Fill<'m, 'r> {
     /// The most experts the plan's cards hold together
     /// ([`PlanLevers::card_experts_cap`]); `u64::MAX` is no cap.
     most: u64,
+    /// Linear per-layer weights `(lo, hi)` ([`PlanLevers::nl_weights`]); `None` uniform.
+    nl_weights: Option<(f64, f64)>,
 }
 
 impl Fill<'_, '_> {
@@ -960,12 +969,20 @@ impl Fill<'_, '_> {
         let caps: Vec<u64> = (0..n_l.len())
             .map(|l| self.model.layer_experts(l))
             .collect();
-        spread(n_l, held, self.eligible, &caps, (budget, self.most), |n| {
-            footprint
-                .at(n)?
-                .checked_add(scratch(n)?)
-                .ok_or_else(|| card.bytes_past_u64())
-        })
+        spread(
+            n_l,
+            held,
+            self.eligible,
+            &caps,
+            (budget, self.most),
+            self.nl_weights,
+            |n| {
+                footprint
+                    .at(n)?
+                    .checked_add(scratch(n)?)
+                    .ok_or_else(|| card.bytes_past_u64())
+            },
+        )
     }
 }
 

@@ -409,8 +409,8 @@ mod drive {
     use bloomery_gpu_gates::{Fnv1a64, GateError, data_dir, ref_model_path, residency};
     use bloomery_levers::{
         CARD_BUDGET, CARD_DONTNEED, CED, CHECK_FINITE, DRAFT, ENGRAM_HELPER, EXPERT_RANK,
-        GEN_SLOTS, HOST_LANES, HOST_LOCK, HOST_POPULATE, HOSTSTREAM, Levers, MTP_WIDTH, PIN_MAIN,
-        PREFILL, PREFILL_CUT, PREFILL_GROUP, R8, RESIDENCY, ROUTE_CENSUS, ROUTE_MASK,
+        GEN_SLOTS, HOST_LANES, HOST_LOCK, HOST_POPULATE, HOSTSTREAM, Levers, MTP_WIDTH, NL_WEIGHTS,
+        PIN_MAIN, PREFILL, PREFILL_CUT, PREFILL_GROUP, R8, RESIDENCY, ROUTE_CENSUS, ROUTE_MASK,
         ROUTE_RESIDENT_BONUS, ROUTE_TOPK, ResidencyAt, ResidencyPick, STEP_STATS, WARM_PROFILE,
     };
     use gguf::Split;
@@ -787,6 +787,7 @@ mod drive {
         STEP_STATS,
         CARD_BUDGET,
         EXPERT_RANK,
+        NL_WEIGHTS,
         PIN_MAIN,
         HOST_LANES,
         DRAFT,
