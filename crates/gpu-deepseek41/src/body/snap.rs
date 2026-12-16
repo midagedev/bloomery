@@ -638,15 +638,27 @@ fn check(
 }
 
 /// Refused by name unless a state of header `h` belongs to a body that is
-/// `who` and whose load's plan counts `slots`.
+/// `who` and whose load's plan counts `slots`. The context need not be equal:
+/// a state saved at one context opens into a load of the same or a larger one.
+///
+/// PIN(2026-12-16): this compared the contexts for equality, so a server
+/// restarted with a larger `--ctx-size` threw away the 150k-token state its stop
+/// had kept (re-prefill: 292 s for 155,667 ids). The bytes depend on the context
+/// only through the header's count: a ring holds `ctx.min(window)` rows and a
+/// layer's rows `ceil(n / ratio).min(capacity)` of them, so at the positions `n`
+/// a state holds, with `n` within the file's context, a larger context lays out
+/// the same arrays, and [`Shape::differs`] in [`check`] refuses by name any load
+/// whose layout is not the state's (a state saved under the window, whose ring
+/// is shorter than the window's, among them). A smaller context stays refused:
+/// the state may hold more positions than the load's slots do.
 fn same_owner(h: &Header, who: &Identity, slots: usize) -> Result<(), GpuError> {
-    if h.who != *who {
-        let (a, b) = (&h.who, who);
+    let (a, b) = (&h.who, who);
+    if a.arch != b.arch || a.file != b.file || a.card != b.card || a.ctx > b.ctx {
         let differs = [
             (a.arch != b.arch).then(|| "another architecture".to_string()),
             (a.file != b.file).then(|| "another model file".to_string()),
             (a.card != b.card).then(|| "another card".to_string()),
-            (a.ctx != b.ctx)
+            (a.ctx > b.ctx)
                 .then(|| format!("a context of {} positions, the load's {}", a.ctx, b.ctx)),
         ];
         let differs: Vec<String> = differs.into_iter().flatten().collect();
@@ -1572,13 +1584,15 @@ mod tests {
             ..who.clone()
         };
         named_check(check(&h, &card, slots, shape), ": another card");
+        // PIN(2026-12-16): the load's context is the state's or a larger one (`a_state_opens_into_a_larger_context`);
+        // a smaller one is the refusal this line held for any other context.
         let ctx = Identity {
-            ctx: 65,
+            ctx: 63,
             ..who.clone()
         };
         named_check(
             check(&h, &ctx, slots, shape),
-            "a context of 64 positions, the load's 65",
+            "a context of 64 positions, the load's 63",
         );
         named_check(check(&h, &who, 3, shape), "plan counts 2 slots restored");
         let past = Header {
@@ -1599,6 +1613,48 @@ mod tests {
         named_check(
             check(&h, &who, slots, |_| Ok(layout.clone())),
             "layer 4's ring",
+        );
+    }
+
+    /// A state saved at one context opens into a load of a larger one when its layout is the body's at
+    /// its positions (the bytes depend on the context only through the header's count, and the layout is
+    /// held by [`Shape::differs`]): the same context and a larger one are taken, a smaller one and
+    /// another owner at a larger one are refused by name, and a larger context that changes the layout
+    /// (a state saved under the window, whose ring is shorter than the window's) is refused by the layout.
+    /// Mutant: `same_owner` comparing the contexts for equality.
+    #[test]
+    fn a_state_opens_into_a_larger_context() {
+        let h = header();
+        let shape = |_: usize| Ok(header().shape);
+        let (who, slots) = (h.who.clone(), h.slots);
+        for ctx in [64, 65, 128, 1 << 19] {
+            let larger = Identity { ctx, ..who.clone() };
+            check(&h, &larger, slots, shape)
+                .unwrap_or_else(|e| panic!("a load of {ctx} positions takes a state of 64: {e}"));
+        }
+        let elsewhere = Identity {
+            ctx: 128,
+            card: "another card".to_owned(),
+            ..who.clone()
+        };
+        named_check(check(&h, &elsewhere, slots, shape), ": another card");
+        let smaller = Identity {
+            ctx: 32,
+            ..who.clone()
+        };
+        named_check(
+            check(&h, &smaller, slots, shape),
+            "a context of 64 positions, the load's 32",
+        );
+        let larger = Identity {
+            ctx: 128,
+            ..who.clone()
+        };
+        let mut window = header().shape;
+        window.kv[0][0] = 32;
+        named_check(
+            check(&h, &larger, slots, |_| Ok(window.clone())),
+            "layer 3's ring",
         );
     }
 
