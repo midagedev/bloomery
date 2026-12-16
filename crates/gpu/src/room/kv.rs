@@ -59,6 +59,11 @@ pub struct CardKeep {
     /// reading's `before=`): what the budget is counted from. A keep under a budget with none
     /// is refused by name where it reads the card.
     pub opened: Option<u64>,
+    /// Whether a spill also leaves free what the device's card-only rooms may still back
+    /// (`Promised`). Set on a load with no residency machine
+    /// ([`CardKeep::holding_growth`]): there a card-only page the card cannot give ends the
+    /// call, where a machine gives expert bytes back for it ([`fit_rooms`]).
+    pub hold_growth: bool,
 }
 
 impl CardKeep {
@@ -69,12 +74,29 @@ impl CardKeep {
         CardKeep {
             opened,
             margin: card.margin_bytes,
+            hold_growth: false,
             budget: if plan.budget_from_pool {
                 None
             } else {
                 card_budget::of(&plan.card_budget, card)
             },
         }
+    }
+
+    /// This keep with [`CardKeep::hold_growth`] as `on`.
+    #[must_use]
+    pub fn holding_growth(self, on: bool) -> CardKeep {
+        CardKeep {
+            hold_growth: on,
+            ..self
+        }
+    }
+
+    /// The free bytes a spill page leaves at least, `promised` what the device's card-only
+    /// rooms may still back: the margin, and `promised` where the keep holds for them.
+    fn floor(self, promised: u64) -> u64 {
+        let held = if self.hold_growth { promised } else { 0 };
+        self.margin.saturating_add(held)
     }
 
     /// The card's free bytes under the budget (`card_budget::free_under`), read on `ctx`.
@@ -107,16 +129,17 @@ impl CardKeep {
         Ok(card_budget::free_under(free as u64, opened, self.budget))
     }
 
-    /// Whether one more card page of `page` bytes would leave the card under the margin
-    /// (`card_budget::past_margin`), on the context already bound to the thread.
-    pub(crate) fn past_margin(self, page: u64) -> Result<bool, GpuError> {
+    /// Whether one more card page of `page` bytes would leave the card under the keep's floor
+    /// ([`CardKeep::floor`] of `promised`; `card_budget::past_margin`), on the context already
+    /// bound to the thread.
+    pub(crate) fn past_margin(self, page: u64, promised: u64) -> Result<bool, GpuError> {
         let opened = self.opened_under()?;
         let (free, _) = crate::current_mem_info()?;
         Ok(card_budget::past_margin(
             free as u64,
             opened,
             self.budget,
-            self.margin,
+            self.floor(promised),
             page,
         ))
     }
@@ -153,6 +176,7 @@ impl KvBackings {
             margin: 0,
             budget: None,
             opened: None,
+            hold_growth: false,
         },
     };
 
@@ -558,6 +582,7 @@ mod tests {
             margin: 7,
             budget: Some(9),
             opened: Some(9),
+            hold_growth: false,
         };
         for word in [KvHost::Off, KvHost::Spill, KvHost::All] {
             assert_eq!(
@@ -574,6 +599,22 @@ mod tests {
         assert_eq!(kv_backing(KvHost::All, SELECT, keep), KvBacking::Host);
     }
 
+    /// A keep leaves its margin, and what the card-only rooms may still back only where it holds
+    /// for them.
+    ///
+    /// FAIL-first: a `floor` that ignores `hold_growth` goes red on the first assertion, one that
+    /// ignores `promised` on the second.
+    #[test]
+    fn a_keep_leaves_the_card_only_rooms_their_bytes_where_it_holds_for_them() {
+        let keep = CardKeep {
+            margin: 7,
+            ..CardKeep::default()
+        };
+        assert_eq!(keep.floor(100), 7);
+        assert_eq!(keep.holding_growth(true).floor(100), 107);
+        assert_eq!(keep.holding_growth(true).floor(u64::MAX), u64::MAX);
+    }
+
     /// The backings a plan gives a buffer: the class rule over the word, and none but the card for
     /// a load with no plan.
     ///
@@ -586,6 +627,7 @@ mod tests {
             margin: 7,
             budget: Some(9),
             opened: Some(9),
+            hold_growth: false,
         };
         assert_eq!(KvBackings::CARD.backing(SELECT), KvBacking::Card);
         let spill = KvBackings {
@@ -723,8 +765,7 @@ mod tests {
                 held,
                 keep: CardKeep {
                     margin: 50,
-                    budget: None,
-                    opened: None,
+                    ..CardKeep::default()
                 },
                 page: 4,
             }),

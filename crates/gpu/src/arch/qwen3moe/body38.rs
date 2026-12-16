@@ -2219,13 +2219,16 @@ impl Body38 {
         let d = dims(router_dims, ctx, g);
         // The plan's cache format is the one the stores take, and its
         // `kv_host` word where the planes' pages back, a spill keeping the
-        // stage card's margin free under its budget.
+        // stage card's margin free under its budget, and on a load with no
+        // residency machine to free card bytes later also what the pooled
+        // keys and the draft's stores may still back.
         let kv = KvQ8::of(inputs.kv.is_q8());
         let stage = plan.machine.cards.first();
         let kv_levers = KvLevers {
             word: plan.kv_host,
             keep: stage.map_or_else(CardKeep::default, |c| {
                 CardKeep::of(plan, c, gpu.opened_free())
+                    .holding_growth(residency_glue.source().is_none())
             }),
         };
         let card_page = stage.map_or(0, |c| c.granule_bytes.get());
