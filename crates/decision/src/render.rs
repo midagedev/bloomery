@@ -23,11 +23,25 @@ pub fn render(v: &Json) -> String {
 #[must_use]
 pub fn dumps(v: &Json, sort_keys: bool) -> String {
     let mut out = String::new();
-    write_value(&mut out, v, sort_keys);
+    write_value(&mut out, v, sort_keys, COMPACT);
     out
 }
 
-fn write_value(out: &mut String, v: &Json, sort_keys: bool) {
+/// Python's `json.dumps(v, ensure_ascii=False)`: a space after each comma and colon, object keys in
+/// their order.
+#[must_use]
+pub fn dumps_spaced(v: &Json) -> String {
+    let mut out = String::new();
+    write_value(&mut out, v, false, SPACED);
+    out
+}
+
+/// What stands between two items, and between a key and its value.
+type Separators = (&'static str, &'static str);
+const COMPACT: Separators = (",", ":");
+const SPACED: Separators = (", ", ": ");
+
+fn write_value(out: &mut String, v: &Json, sort_keys: bool, sep: Separators) {
     match v {
         Json::Null => out.push_str("null"),
         Json::Bool(true) => out.push_str("true"),
@@ -39,9 +53,9 @@ fn write_value(out: &mut String, v: &Json, sort_keys: bool) {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push_str(sep.0);
                 }
-                write_value(out, item, sort_keys);
+                write_value(out, item, sort_keys, sep);
             }
             out.push(']');
         }
@@ -54,11 +68,11 @@ fn write_value(out: &mut String, v: &Json, sort_keys: bool) {
             out.push('{');
             for (i, (k, item)) in order.into_iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push_str(sep.0);
                 }
                 write_str(out, k);
-                out.push(':');
-                write_value(out, item, sort_keys);
+                out.push_str(sep.1);
+                write_value(out, item, sort_keys, sep);
             }
             out.push('}');
         }
