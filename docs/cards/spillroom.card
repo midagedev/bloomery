@@ -1,7 +1,7 @@
 # #1353: does the server live through four Qwen4 sequences grown side by side past the depth it died at? Arms: main
-# f210e6166 and the fix, order base fix fix base, bloomery-serve-qwen38 --parallel 4 --slot-ctx 262144, MTP on, depth
+# f210e6166 and the fix, order fix base, one round each beside a host batch on other cores, bloomery-serve-qwen38 --parallel 4 --slot-ctx 262144, MTP on, depth
 # 16,384 to 196,608 by 16,384, n=128 a slot. The decode rates of the depths both arms answered are read beside it; the
 # scatter of two rounds cannot settle a difference under ~9 % (h at SD 2 %), so they carry no verdict of their own.
 kind: exclusive
 reason: the reproduction of a server that ended for every slot needs the whole card and a quiet host
-minutes: 60
+minutes: 40
