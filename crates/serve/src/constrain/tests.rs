@@ -12,7 +12,7 @@ use super::program::{self, Env};
 use super::{Ask, Constraint, Part, Refusal, Vocab, Walk, request};
 use crate::api::logprobs::Ask as Probs;
 use crate::callstream::CallPiece;
-use crate::dsml::{ChatParser, DsmlScan, MarkupError, Spelling, ToolFormat, Tools};
+use crate::dsml::{ChatParser, DSML, DsmlScan, MarkupError, Spelling, ToolFormat, Tools};
 use crate::engine::{Decoder, Drafted, Engine, EngineError, Sampler, SamplingParams, Tokenizer};
 use crate::ergocall::ErgoScan;
 use crate::erniexml::ErnieScan;
@@ -210,6 +210,7 @@ impl Tokenizer for Pieces {
             || TAG_PIECES
                 .map(str::as_bytes)
                 .contains(&&*self.0.bytes_of(id))
+            || self.0.bytes_of(id) == DSML.as_bytes()
     }
 }
 
@@ -1351,6 +1352,56 @@ fn each_formats_inverse_reads_back_through_its_scanner() {
                 "{format:?}"
             );
         }
+    }
+}
+
+/// A DSML call's ids are its text's own where the tags' mark is a special
+/// token, `</` is one id and `>` with the line feed after it another, as in
+/// V4.1's vocabulary: the prompt that holds the call tokenises to the ids the model
+/// was given, so the next request reuses the call whole. A close cut from the
+/// text after it would write `>` and the line feed as two ids, and the next
+/// request would read the call again from its first parameter's close.
+#[test]
+fn a_dsml_call_over_a_special_mark_is_its_texts_own_ids() {
+    let tok: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&[DSML, "</", ">\n"]))));
+    let tools = forecast_tools();
+    let body = json!({"tools": tools, "tool_choice": "required"});
+    for format in [
+        ToolFormat::Dsml(Spelling::Joined),
+        ToolFormat::Dsml(Spelling::Spaced),
+    ] {
+        for text in markup(format) {
+            let c = build(&tok, format, &body).unwrap_or_else(|e| panic!("{format:?}: {e}"));
+            let want = ids(&tok, &text);
+            let joined = tok.encode(">\n");
+            assert!(
+                want.windows(joined.len()).any(|w| w == joined),
+                "the text's own ids join `>` and the line feed"
+            );
+            let o = run(&tok, Some(c), ThinkEntry::Closed, &want);
+            assert_eq!(o.tokens, with_eos(&tok, want), "{format:?}");
+            assert_eq!(o.content, text, "{format:?}");
+        }
+        // A watched reply of two invokes: the first invoke's close and the
+        // line feed after it are one id before the next invoke too.
+        let [weather, search] = markup(format);
+        let (first, last) = (
+            weather.rfind("</").expect("the block's close"),
+            search.rfind("</").expect("the block's close"),
+        );
+        let lead = search.find('\n').expect("the opener's line") + 1;
+        let two = format!(
+            "{}{}{}",
+            &weather[..first],
+            &search[lead..last],
+            &weather[first..]
+        );
+        let auto = json!({"tools": tools, "tool_choice": "auto"});
+        let c = build(&tok, format, &auto).unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        let mut want = ids(&tok, "sure. ");
+        want.extend(ids(&tok, &two));
+        let o = run(&tok, Some(c), ThinkEntry::Closed, &want);
+        assert_eq!(o.tokens, with_eos(&tok, want), "{format:?} watched");
     }
 }
 
