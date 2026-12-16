@@ -12,7 +12,7 @@ use super::program::{self, Env};
 use super::{Ask, Constraint, Part, Refusal, Vocab, Walk, request};
 use crate::api::logprobs::Ask as Probs;
 use crate::callstream::CallPiece;
-use crate::dsml::{ChatParser, DsmlScan, MarkupError, Spelling, ToolFormat, Tools};
+use crate::dsml::{ChatParser, DSML, DsmlScan, MarkupError, Spelling, ToolFormat, Tools};
 use crate::engine::{Decoder, Drafted, Engine, EngineError, Sampler, SamplingParams, Tokenizer};
 use crate::ergocall::ErgoScan;
 use crate::erniexml::ErnieScan;
@@ -45,10 +45,6 @@ const CALL_SPECIALS: [&str; 4] = [
 
 /// Special tokens that spell only the start of a tag.
 const PREFIX_SPECIALS: [&str; 4] = ["<tool", "<|too", "<th", "</th"];
-
-/// The mark inside every DSML tag, one special piece where a vocabulary
-/// lists it.
-const DSML_MARK: &str = "｜DSML｜";
 
 /// The call tags and their prefixes, each one special piece.
 const TAG_PIECES: [&str; 8] = [
@@ -214,7 +210,7 @@ impl Tokenizer for Pieces {
             || TAG_PIECES
                 .map(str::as_bytes)
                 .contains(&&*self.0.bytes_of(id))
-            || self.0.bytes_of(id) == DSML_MARK.as_bytes()
+            || self.0.bytes_of(id) == DSML.as_bytes()
     }
 }
 
@@ -1367,7 +1363,7 @@ fn each_formats_inverse_reads_back_through_its_scanner() {
 /// request would read the call again from its first parameter's close.
 #[test]
 fn a_dsml_call_over_a_special_mark_is_its_texts_own_ids() {
-    let tok: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&[DSML_MARK, "</", ">\n"]))));
+    let tok: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&[DSML, "</", ">\n"]))));
     let tools = forecast_tools();
     let body = json!({"tools": tools, "tool_choice": "required"});
     for format in [

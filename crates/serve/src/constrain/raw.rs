@@ -15,7 +15,8 @@
 //! such a token cannot be read and is no value text. A special token is no
 //! value text either. Where the close's next id is one of those (a close that
 //! holds a special token, or a character this vocabulary splits), that id
-//! ends the value and the close's other ids follow it forced: the exit.
+//! ends the value and the close's ids up to `held` follow it forced: the exit.
+//! The close's ordinary tail past `held` is the text after the value.
 
 use std::sync::{Arc, Mutex};
 
@@ -357,7 +358,8 @@ impl RawTags {
     }
 
     /// The id that ends the value at `state` though ordinary text cannot
-    /// spell the close's rest there, and the ids forced after it.
+    /// spell the close's rest there, and the ids forced after it, which stop
+    /// at `held`.
     pub(crate) fn exit(&self, state: usize) -> Option<&(u32, Arc<[u32]>)> {
         self.exits[state].as_ref()
     }
