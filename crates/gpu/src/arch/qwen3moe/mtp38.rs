@@ -220,6 +220,8 @@ pub struct Mtp38 {
     /// The draft's own tensors, the widened injects and the joined router.
     w: Weights,
     store: Roomed<KvPlanes>,
+    /// Whether every sequence's store gives way ([`Mtp38::defer_store`]).
+    store_defers: bool,
     head: HeadMap,
     /// `token_embd`, then `output` in the form its walk launches.
     embd: BorrowedPlanes,
@@ -549,6 +551,7 @@ impl Mtp38 {
             names: Names::of(d.index, &mtp.tensors),
             w,
             store,
+            store_defers: false,
             head,
             embd,
             head_w,
@@ -801,15 +804,29 @@ impl Mtp38 {
         let dims = (geo::N_KV, self.ctx, geo::HEAD);
         Ok(DraftSeq38 {
             graphs: Vec::new(),
-            store: KvPlanes::roomed(
-                stream,
-                dims,
-                self.store.format(),
-                "a Qwen3.8 draft slot's store",
-            )?,
+            store: {
+                let mut store = KvPlanes::roomed(
+                    stream,
+                    dims,
+                    self.store.format(),
+                    "a Qwen3.8 draft slot's store",
+                )?;
+                if self.store_defers {
+                    store.defer();
+                }
+                store
+            },
             last: None,
             held: 0,
         })
+    }
+
+    /// The live store and every later sequence's give way to the card-only stores the target
+    /// cannot go on without ([`Roomed::defer`]): a growth they need the bytes of is answered
+    /// [`Backed::No`], and the sequence goes on as plain steps. Set once at the load.
+    pub(super) fn defer_store(&mut self) {
+        self.store.defer();
+        self.store_defers = true;
     }
 
     /// The live store's pages behind the rows of the positions `from..through`

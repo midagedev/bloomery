@@ -177,7 +177,8 @@ impl Owned {
 }
 
 /// The bytes a device's card-only rooms may still back: every page of theirs
-/// with no memory of its own, as each moves ([`Room::back`]). One counter a
+/// with no memory of its own, as each moves ([`Room::back`]), but an expert
+/// stack's and a deferring room's ([`Roomed::defer`]). One counter a
 /// device, shared by its rooms while any of them lives. A page that took
 /// another room's memory ([`Room::share`]) stays in the figure until it has
 /// memory of its own, so the copy a later write makes of it
@@ -390,8 +391,11 @@ pub(crate) struct Room {
     promised: Promised,
     /// Whether this room's own pages to come are in `promised`: a card-only
     /// room's, but an expert stack's ([`StackRoom`]), which a machine backs
-    /// only with bytes it has.
+    /// only with bytes it has, and a deferring one's.
     promises: bool,
+    /// Whether a card page of this room is refused where it would leave the
+    /// card under `promised` ([`Roomed::defer`]).
+    defers: bool,
     page: usize,
     spare: Arc<PhysicalAllocation>,
     stream: Arc<CudaStream>,
@@ -524,6 +528,18 @@ impl Room {
                 .map_err(PageError::NoMemory)
         };
         match self.backing {
+            Backing::Card if self.defers => {
+                let free = crate::current_mem_info().map_err(PageError::Failed)?.0;
+                let promised = self.promised.bytes();
+                if (free as u64) < promised.saturating_add(self.page as u64) {
+                    return Err(PageError::NoMemory(GpuError::state(
+                        WHAT,
+                        "card bytes past those the rooms the load cannot go on without may still \
+                         back",
+                    )));
+                }
+                card(device)
+            }
             Backing::Card => card(device),
             Backing::Host => host(device),
             Backing::Spill { keep } => {
@@ -1215,6 +1231,7 @@ impl<V: Views> Roomed<V> {
             lent: AtomicBool::new(false),
             promised: Promised::on(ctx.cu_device()),
             promises: false,
+            defers: false,
             page,
             spare,
             stream,
@@ -1289,6 +1306,16 @@ impl<V: Views> Roomed<V> {
         let views = unsafe { ManuallyDrop::take(&mut self.views) };
         std::mem::forget(self);
         (views, rooms)
+    }
+
+    /// These rooms give way to the device's other card-only rooms: their pages to come leave
+    /// [`Promised`], and a page that would leave the card under it is refused as one the card
+    /// has no memory for. For a store the load can go on without.
+    pub(crate) fn defer(&mut self) {
+        for r in &mut self.rooms {
+            r.promise(false);
+            r.defers = true;
+        }
     }
 
     /// The rooms the buffers lie in.
@@ -2788,6 +2815,51 @@ mod tests {
         stream.synchronize().expect("the rooms' work finished");
         drop(view);
         drop(stack);
+    }
+
+    /// A deferring room takes card pages only past what the other card-only rooms may still back:
+    /// with `promised` raised to the card's free bytes its next page is the named refusal for
+    /// memory and the pages it held stay, and with it put back the same fit holds. Runs alone
+    /// (`hw_held_`): the raised count sends every other spill page of the device to the host.
+    /// Mutant: `new_page` without the deferring arm (the refused fit holds).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_deferring_room_leaves_the_promised_bytes() {
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        ctx.bind_to_thread().expect("the context binds");
+        let page = vmm::allocation_granularity(ctx.cu_device()).expect("the granularity");
+        let promised = Promised::on(ctx.cu_device());
+        let before = promised.bytes();
+        let mut room: Roomed<[DeviceBuffer<u32>; 1]> = Roomed::new(
+            Arc::clone(&stream),
+            3 * page / size_of::<u32>(),
+            &[Run {
+                at: 0,
+                row: page,
+                per: 1,
+                rows: 3,
+            }],
+            "the tests' deferring store",
+            |b| b,
+        )
+        .expect("a card-only room");
+        room.defer();
+        assert_eq!(
+            promised.bytes(),
+            before,
+            "a deferring room's pages are no promise"
+        );
+        room.fit(1).expect("a page past nothing promised");
+        let free = crate::current_mem_info().expect("the free bytes").0;
+        promised.add(free);
+        let refused = room.fit(2);
+        promised.take(free);
+        let e = refused.expect_err("a page the promised bytes need");
+        assert!(matches!(e, GpuError::NoRoom { .. }), "{e}");
+        assert_eq!(room.mapped(), page, "the page it held stays");
+        room.fit(3)
+            .expect("the same room once the bytes are no longer promised");
+        assert_eq!(room.mapped(), 3 * page, "every page on the card");
     }
 
     /// Rooms share pages across backings, both ways: a card room's prefix

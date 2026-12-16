@@ -2102,6 +2102,9 @@ impl Body38 {
                             mtp.map(|(_, _, p)| p.arena_bytes).unwrap_or_default(),
                         ),
                     )?;
+                    if body.kv_levers.keep.hold_growth {
+                        d.defer_store();
+                    }
                     body.mtp = Some(d);
                 }
                 Ok(body)
@@ -2221,7 +2224,7 @@ impl Body38 {
         // `kv_host` word where the planes' pages back, a spill keeping the
         // stage card's margin free under its budget, and on a load with no
         // residency machine to free card bytes later also what the pooled
-        // keys and the draft's stores may still back.
+        // keys may still back (the draft's stores give way to both).
         let kv = KvQ8::of(inputs.kv.is_q8());
         let stage = plan.machine.cards.first();
         let kv_levers = KvLevers {
@@ -2991,14 +2994,15 @@ impl Body38 {
         (self.slots_planned * whole).saturating_sub(mapped)
     }
 
-    /// [`Body38::store_growth`] on a load with no residency machine, where no expert gives card
-    /// bytes back for it: `None` with a machine.
+    /// The card bytes the pooled keys of every planned slot may still ask, on a load with no
+    /// residency machine, where no expert gives card bytes back for them: `None` with a machine.
     #[must_use]
-    pub fn growth_without_machine(&self) -> Option<usize> {
-        self.residency_glue
-            .source()
-            .is_none()
-            .then(|| self.store_growth())
+    pub fn pooled_growth_without_machine(&self) -> Option<usize> {
+        self.residency_glue.source().is_none().then(|| {
+            let whole: usize = self.stores.iter().map(Store38::card_whole).sum();
+            let mapped: usize = self.stores.iter().map(Store38::card_mapped).sum();
+            (self.slots_planned * whole).saturating_sub(mapped)
+        })
     }
 
     /// The host tier.
