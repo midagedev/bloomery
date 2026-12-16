@@ -1646,10 +1646,7 @@ mod tests {
             check(&h, &smaller, slots, shape),
             "a context of 64 positions, the load's 32",
         );
-        let larger = Identity {
-            ctx: 128,
-            ..who.clone()
-        };
+        let larger = Identity { ctx: 128, ..who };
         let mut window = header().shape;
         window.kv[0][0] = 32;
         named_check(

@@ -340,6 +340,7 @@ mod router_kernels {
 /// SAFETY: `probs` addresses at least `at + N_EXPERT` values, `bias` holds
 /// `N_EXPERT`, `score` and `sel_v` are the block's shared arrays of
 /// `N_EXPERT`, and the caller's barrier follows before any read of them.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn publish_stride(
     probs: *const f32,

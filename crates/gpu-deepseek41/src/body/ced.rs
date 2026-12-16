@@ -500,13 +500,13 @@ mod tests {
         // The next request's draft restart keeps at most `end - 1 - (128 + 1)` and reads the
         // 128 window rows below that cut and the row before them: none lies in the hole.
         let cut = 1100 - 1 - 129;
-        assert!(plain.hole().end <= cut - 128 - 1, "hole {:?}", plain.hole());
+        assert!(plain.hole().end < cut - 128, "hole {:?}", plain.hole());
         let wide = c.need(0, 1100, &[0, 550], Some((&after, 300)));
         check(&wide, 128, &[0, 550]);
         assert_eq!(wide.features, 800);
         assert!(wide.layers[38].full <= 800);
         assert!(
-            wide.hole().end <= 1100 - 1 - 301 - 128 - 1,
+            wide.hole().end < 1100 - 1 - 301 - 128,
             "hole {:?}",
             wide.hole()
         );
