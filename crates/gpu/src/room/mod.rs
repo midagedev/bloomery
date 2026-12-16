@@ -178,9 +178,10 @@ impl Owned {
 
 /// The bytes a device's card-only rooms may still back: every page of theirs
 /// with no memory of its own, as each moves ([`Room::back`]). One counter a
-/// device, shared by its rooms while any of them lives. A page that maps
-/// another room's memory counts as backed, so the copy a later write makes of
-/// it ([`Room::own_from`]) is not in the figure.
+/// device, shared by its rooms while any of them lives. A page that took
+/// another room's memory ([`Room::share`]) stays in the figure until it has
+/// memory of its own, so the copy a later write makes of it
+/// ([`Room::own_from`]) is held for too.
 #[derive(Clone, Debug)]
 struct Promised(Arc<AtomicU64>);
 
@@ -221,6 +222,17 @@ impl Promised {
 struct Page {
     _map: RawMap,
     own: Option<Owned>,
+    /// Whether `own` is memory a share took from another room
+    /// ([`Room::borrow`]).
+    borrowed: bool,
+}
+
+impl Page {
+    /// Whether the page may still ask for memory of its own: it has none,
+    /// or another room's.
+    fn to_come(&self) -> bool {
+        self.own.is_none() || self.borrowed
+    }
 }
 
 /// The page every page of `device`'s rooms of `page` bytes with no memory
@@ -418,8 +430,18 @@ impl Room {
     /// `restore` move only pages that map the spare, which no work reaches
     /// once its zeroing is waited for ([`Roomed::with_backing`]).
     fn back(&mut self, i: usize, own: Option<Owned>) -> Result<(), GpuError> {
+        self.map_page(i, own, false)
+    }
+
+    /// [`Room::back`] with memory another room made and keeps.
+    fn borrow(&mut self, i: usize, theirs: Owned) -> Result<(), GpuError> {
+        self.map_page(i, Some(theirs), true)
+    }
+
+    /// [`Room::back`] and [`Room::borrow`].
+    fn map_page(&mut self, i: usize, own: Option<Owned>, borrowed: bool) -> Result<(), GpuError> {
         if let Some(gone) = self.pages[i].take() {
-            if self.promises && gone.own.is_some() {
+            if self.promises && !gone.to_come() {
                 self.promised.add(self.page);
             }
             match gone.own {
@@ -440,17 +462,24 @@ impl Room {
             Some(Owned::Host(_)) => self.hosted += 1,
             None => {}
         }
-        if self.promises && own.is_some() {
+        let page = Page {
+            _map: map,
+            own,
+            borrowed,
+        };
+        if self.promises && !page.to_come() {
             self.promised.take(self.page);
         }
-        self.pages[i] = Some(Page { _map: map, own });
+        self.pages[i] = Some(page);
         Ok(())
     }
 
-    /// The bytes of this room's pages with no memory of their own.
-    fn unbacked(&self) -> usize {
-        (0..self.pages.len())
-            .filter(|&i| self.own(i).is_none())
+    /// The bytes of this room's pages that may still ask for memory of their
+    /// own ([`Page::to_come`]).
+    fn to_come(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|p| p.as_ref().is_none_or(Page::to_come))
             .count()
             * self.page
     }
@@ -459,8 +488,8 @@ impl Room {
     /// on, or no longer.
     fn promise(&mut self, on: bool) {
         match (self.promises, on) {
-            (false, true) => self.promised.add(self.unbacked()),
-            (true, false) => self.promised.take(self.unbacked()),
+            (false, true) => self.promised.add(self.to_come()),
+            (true, false) => self.promised.take(self.to_come()),
             _ => {}
         }
         self.promises = on;
@@ -953,7 +982,7 @@ impl Room {
                 .ok_or(GpuError::state(WHAT, "the shared page's memory"))?;
             if self.below(i, positions) {
                 if !self.own(i).is_some_and(|o| Owned::same(o, theirs)) {
-                    self.back(i, Some(theirs.clone()))?;
+                    self.borrow(i, theirs.clone())?;
                 }
                 moved.mapped += self.page;
             } else {
@@ -2201,6 +2230,15 @@ mod tests {
             "pages 0, 1, 5 of each buffer mapped, 2, 4, 6 copied"
         );
         assert_eq!((a.shared(), b.shared()), (6 * page, 6 * page));
+        let to_come = |r: &Roomed<[DeviceBuffer<u16>; 2]>| -> usize {
+            r.rooms.iter().map(Room::to_come).sum()
+        };
+        let (a_before, b_before) = (to_come(&a), to_come(&b));
+        assert_eq!(
+            b_before,
+            b.rooms.iter().map(|r| r.pages.len() * page).sum::<usize>() - b.mapped() + b.shared(),
+            "a page taken from another room may still ask for its own"
+        );
         assert_eq!(rows_of(&b, 9), rows_of(&a, 9), "the shared rows");
         a.own_from(9).expect("a write from 9");
         assert_eq!(
@@ -2213,6 +2251,11 @@ mod tests {
             (a.shared(), b.shared()),
             (2 * page, 2 * page),
             "pages 1 and 5 of each buffer given their own memory"
+        );
+        assert_eq!(
+            (to_come(&a), b_before - to_come(&b)),
+            (a_before, 4 * page),
+            "a borrower's copies are no longer to come, and the lender's count stands"
         );
         assert_eq!(rows_of(&b, 9), rows_of(&a, 9), "the bytes moved with them");
         write(&mut b, 0, 0, 4, 999);
@@ -2648,8 +2691,8 @@ mod tests {
     /// gone. An expert stack's pages are never in it. Runs alone (`hw_held_`), as
     /// `hw_held_a_spill_room_keeps_the_cards_margin` does and for its reason.
     ///
-    /// FAIL-first: with `hold_growth` false (the keep every load had) the spill takes six of the
-    /// seven pages over the margin and the card-only room's five go through the margin.
+    /// FAIL-first: with `hold_growth` false (the keep every load had) the spill takes every page
+    /// over the margin and the card-only room's five go through it.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_held_a_spill_room_leaves_the_card_only_rooms_their_pages() {
@@ -2684,7 +2727,11 @@ mod tests {
             |b| b,
         )
         .expect("a card-only room");
-        assert_eq!(promised.bytes() - before, (only * page) as u64);
+        assert_eq!(
+            promised.bytes() - before,
+            (only * page) as u64,
+            "every page of a new card-only room is to come"
+        );
         let (view, stack) =
             StackRoom::with_backed(Arc::clone(&stream), 3 * words, words, "a stack")
                 .expect("a stack of three pages, one backed");
@@ -2693,8 +2740,9 @@ mod tests {
             (only * page) as u64,
             "a stack's pages are the machine's, not a promise"
         );
-        // Seven pages over the margin: the spill's own spare page when its page size has none
-        // yet, and at most six for the two rooms, five of them the card-only room's.
+        // Seven pages over the margin. A page size the two rooms share has its spare already and
+        // the spill takes two pages of the card; a spare of its own costs one of them. The
+        // card-only room's five are left either way.
         let margin = free().saturating_sub(7 * page);
         let mut spill: Roomed<[DeviceBuffer<u32>; 1]> = Roomed::with_backing(
             Arc::clone(&stream),
@@ -2716,6 +2764,10 @@ mod tests {
             spill.mapped() + spill.host_mapped(),
             rows * page,
             "every page of the spill is backed"
+        );
+        assert!(
+            spill.mapped() > 0,
+            "a spill that leaves the promised pages still takes the card's others"
         );
         card.fit(only).expect("the card-only room's rows");
         assert_eq!(card.mapped(), only * page, "all of them on the card");

@@ -2991,6 +2991,16 @@ impl Body38 {
         (self.slots_planned * whole).saturating_sub(mapped)
     }
 
+    /// [`Body38::store_growth`] on a load with no residency machine, where no expert gives card
+    /// bytes back for it: `None` with a machine.
+    #[must_use]
+    pub fn growth_without_machine(&self) -> Option<usize> {
+        self.residency_glue
+            .source()
+            .is_none()
+            .then(|| self.store_growth())
+    }
+
     /// The host tier.
     #[must_use]
     pub fn hybrid(&self) -> &Hybrid<HostRun> {

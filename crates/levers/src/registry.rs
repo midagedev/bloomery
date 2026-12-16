@@ -1540,7 +1540,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `bloomery-serve --model qwen38`): where a selecting store's room backs \
               the pages its K/V planes hold. `off` is the card's own memory. `spill` backs a \
               page on the host once the card's free bytes would fall below the plan's card \
-              margin by the page (or the driver cannot make the card's for lack of free bytes) \
+              margin by the page (or the driver cannot make the card's for lack of free bytes), \
+              and on a load with no residency machine once they would fall below that margin and \
+              what the pooled keys and the draft's stores may still back \
               — the plan is `off`'s, growth past the floor is host pages once the margin is \
               reached, and a fit that runs out of host bytes names them \
               (`GpuError::NoRoom`); a host page is cheaper than the residency machine freeing \

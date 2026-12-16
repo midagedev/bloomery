@@ -1096,6 +1096,15 @@ fn draft_store_short(slots: usize, store: (usize, usize), free: usize) -> Option
         .map(|short| (grow, short))
 }
 
+/// The bytes `growth`, what the card-only stores of every slot may still ask on a load with no
+/// residency machine, passes the card's `free` ones by; `None` when they hold it. Past them the
+/// K/V planes take host pages from the first and a pooled key with no page ends the engine.
+fn card_growth_short(growth: Option<usize>, free: usize) -> Option<(usize, usize)> {
+    let growth = growth?;
+    let short = growth.checked_sub(free).filter(|&s| s > 0)?;
+    Some((growth, short))
+}
+
 /// The MTP draft's own lever set, which the lookup draft does not read:
 /// its head, its file and the cap on its store. `BLOOMERY_MTP_WIDTH` is the width chooser's,
 /// which both drafts run behind.
@@ -3574,6 +3583,22 @@ impl Q38 {
                 }
             }
         }
+        {
+            let (gpu, _, body) = q.s.model_mut().body_parts(WHAT)?;
+            let growth = body.growth_without_machine();
+            let (free, _) = gpu.mem_info()?;
+            if let Some((growth, short)) = card_growth_short(growth, free) {
+                eprint_noted(&format!(
+                    "setup warning: the pooled keys and the draft's stores of {} slots at ctx={} \
+                     may ask {growth} B of the card as the sequences grow, and the card has {free} \
+                     B free after the load, {short} B short, with no residency machine to free \
+                     expert bytes: the K/V goes to the host from its next page, and the server \
+                     stops at a pooled key the card cannot hold; a smaller --ctx-size or \
+                     --parallel, or BLOOMERY_DRAFT=off, leaves it room (runtime value)",
+                    a.slots, a.ctx
+                ));
+            }
+        }
         Ok(q)
     }
 
@@ -4787,6 +4812,7 @@ impl Seat for Q38 {
 
 #[cfg(test)]
 mod tests {
+    use super::card_growth_short;
     use super::draft_store_short;
     use super::parse_args;
     use super::ubatch_rule;
@@ -4814,6 +4840,15 @@ mod tests {
             None,
             "a store already whole asks nothing"
         );
+    }
+
+    /// The card-only growth is short only past the free bytes, and never where a machine frees
+    /// expert bytes for it.
+    #[test]
+    fn the_card_only_growth_is_short_only_without_a_machine_past_the_free_bytes() {
+        assert_eq!(card_growth_short(None, 0), None, "a machine's load");
+        assert_eq!(card_growth_short(Some(5), 5), None, "held to the byte");
+        assert_eq!(card_growth_short(Some(6), 5), Some((6, 1)), "one past");
     }
 
     /// The open's round shape is the body's fact: Qwen3.8's body settles a
