@@ -283,6 +283,8 @@ pub struct FileHooks {
     pub whole_only: std::sync::atomic::AtomicBool,
     /// Bytes a state claims beyond its own (`Saved::n_bytes`): a save that the drive has no room for.
     pub inflate_bytes: std::sync::atomic::AtomicU64,
+    /// A snapshot panics, as an engine that dies on the engine thread while a stop gathers the slots' states.
+    pub panic_snapshot: std::sync::atomic::AtomicBool,
     active: AtomicUsize,
 }
 
@@ -714,6 +716,7 @@ impl MockEngine {
             digest: format!("sha256:{}", "0".repeat(64)),
             shards: Vec::new(),
             ctx: self.ctx_max as u64,
+            ctx_grows: false,
             encoder: self.media.is_some().then(|| Encoder {
                 mmproj_digest: format!("sha256:{}", "1".repeat(64)),
                 image_min_tokens: 4,
@@ -1103,6 +1106,11 @@ impl Engine for MockEngine {
     }
 
     fn snapshot(&self) -> Result<Arc<dyn Saved>, StateError> {
+        if let Some(h) = &self.hooks
+            && h.panic_snapshot.load(Ordering::SeqCst)
+        {
+            panic!("the mock's snapshot panicked");
+        }
         let Some(saves) = &self.saves else {
             if self.hooks.is_some() {
                 return Ok(Arc::new(MockSaved {

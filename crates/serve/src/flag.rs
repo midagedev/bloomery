@@ -56,6 +56,28 @@ pub const SCRIPT: [&str; 4] = [
 /// parses and every seat reads from there.
 pub const CACHE: [&str; 5] = crate::cachepolicy::FLAGS;
 
+/// `--no-keep-cache`: with a cache folder (`--slot-save-path`) the server keeps its cache across a restart
+/// by default (the orderly stop writes every slot's state and every named cache to `restart.bcache`, the start
+/// reads it back before `ready`); this flag turns both off. It takes no value, so it is no part of [`CACHE`]
+/// (whose flags every seat's parser hands a value to): a parser takes it with
+/// [`CachePolicy::take_keep`](crate::cachepolicy::CachePolicy::take_keep) before it reads a value, holds it
+/// against the folder ([`CachePolicy::hold_keep`](crate::cachepolicy::CachePolicy::hold_keep)) and hands
+/// [`CachePolicy::keeps`](crate::cachepolicy::CachePolicy::keeps) to
+/// [`Server::with_cache_keep`](crate::Server::with_cache_keep).
+pub const NO_KEEP_CACHE: &str = "--no-keep-cache";
+
+/// The usage line of [`NO_KEEP_CACHE`], for a binary's `--help`.
+pub const NO_KEEP_CACHE_HELP: &str = "  --no-keep-cache           with --slot-save-path, do not write the cache to restart.bcache at the stop and do not read it back at the start (default: kept)";
+
+/// The refusal of [`NO_KEEP_CACHE`] given with no cache folder, where there is nothing to keep: a flag
+/// that did nothing would be a silent no-op.
+#[must_use]
+pub fn no_keep_without_folder() -> String {
+    format!(
+        "{NO_KEEP_CACHE}: there is no --slot-save-path, so the server keeps nothing across a restart to turn off"
+    )
+}
+
 /// The server's default output-language script filter parsed from
 /// [`SCRIPT`] flags (`--output-lang`, `--output-lang-bias`,
 /// `--output-lang-scope`, `--output-lang-gloss`).

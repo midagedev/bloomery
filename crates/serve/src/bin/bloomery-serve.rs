@@ -3,7 +3,7 @@
 //!   bloomery-serve [--host 127.0.0.1] [--port 8080] [--model <first.gguf>]
 //!                  [--chat-template-file <path>] [--alias <name>] [--ctx-size <n>]
 //!                  [--print-template] [--mock-fail-at <k>] [--mock-load-ms <ms>]
-//!                  [--slot-save-path <dir>] [--parallel <n>] [--queue-depth <q>]
+//!                  [--slot-save-path <dir>] [--no-keep-cache] [--parallel <n>] [--queue-depth <q>]
 //!
 //! `--model` reads `tokenizer.chat_template` and `general.name` from the GGUF
 //! header only; the engine is always the mock here. The binding to the GPU
@@ -22,7 +22,9 @@
 //! on stdout and exits 0.
 //!
 //! `--slot-save-path dir` enables `POST /slots/{id}?action=save|restore` on
-//! files in `dir`, which must exist (the process exits 64 otherwise).
+//! files in `dir`, which must exist (the process exits 64 otherwise). With it the server also keeps its
+//! cache across a restart: the orderly stop writes every slot's state and every named cache to
+//! `restart.bcache` in `dir`, and the start reads it back before `ready`; `--no-keep-cache` turns that off.
 //!
 //! `--parallel n` (`-np n`) serves `n` slots, each with the whole `--ctx-size`,
 //! on a mock of `n` slots; `--queue-depth q` lets at most `q` requests wait past
@@ -50,7 +52,7 @@ use serve::{
 
 const USAGE: &str = "usage: bloomery-serve [--host H] [--port P] [--model GGUF] \
                      [--chat-template-file PATH] [--alias NAME] [--ctx-size N] [--print-template] \
-                     [--mock-fail-at K] [--mock-load-ms MS] [--slot-save-path DIR] [--parallel N] \
+                     [--mock-fail-at K] [--mock-load-ms MS] [--slot-save-path DIR] [--no-keep-cache] [--parallel N] \
                      [--queue-depth Q] [--api-key KEY] [--api-key-file FNAME] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] \
                      [--output-lang-gloss on|off] [--cache-ram MIB] [--cache-ttl SECONDS] \
@@ -139,6 +141,9 @@ fn parse_from(argv: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
                 a.load_ms = val()?.parse().map_err(|e| format!("--mock-load-ms: {e}"))?
             }
             "--slot-save-path" => a.slot_save_path = Some(PathBuf::from(val()?)),
+            serve::flag::NO_KEEP_CACHE => {
+                a.cache.take_keep(&flag);
+            }
             "--parallel" | "-np" => {
                 a.parallel = val()?.parse().map_err(|e| format!("--parallel: {e}"))?
             }
@@ -154,6 +159,7 @@ fn parse_from(argv: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
     }
     a.script_filter = script.finish()?;
     a.cache.refuse("mock", OWNS)?;
+    a.cache.hold_keep(a.slot_save_path.is_some())?;
     Ok(Some(a))
 }
 
@@ -201,9 +207,10 @@ fn main() -> ExitCode {
         Ok(Some(a)) => a,
         Ok(None) => {
             print!(
-                "{USAGE}\n{}  this mock keeps a prompt cache and its slots' sequences only: it refuses \
+                "{USAGE}\n{}{}\n  this mock keeps a prompt cache and its slots' sequences only: it refuses \
                  --kv-floor and --checkpoint-budget by name\n",
-                cachepolicy::help()
+                cachepolicy::help(),
+                serve::flag::NO_KEEP_CACHE_HELP
             );
             return ExitCode::SUCCESS;
         }
@@ -279,7 +286,7 @@ fn main() -> ExitCode {
     let engine = engine.with_slots(mock_slots);
     let server = match Server::bind_listener(listener, Box::new(engine), config, slots) {
         Ok(s) => {
-            let s = s.with_starts(STARTS);
+            let s = s.with_starts(STARTS).with_cache_keep(args.cache.keeps());
             match args.script_filter {
                 Some(f) => s.with_script_filter(f),
                 None => s,
@@ -320,6 +327,34 @@ mod tests {
                 "{flag} has its line"
             );
         }
+    }
+
+    /// `--no-keep-cache` takes no value, turns the keep off, is in the usage line and the `--help` text, and
+    /// is refused by name with no folder, where it would turn off nothing. Mutants: the flag taking the next
+    /// argument as its value, a start without it keeping off, a refusal skipped.
+    #[test]
+    fn no_keep_cache_turns_the_keep_off() {
+        assert!(
+            parsed(&["--slot-save-path", "d"]).unwrap().cache.keeps(),
+            "on by default"
+        );
+        let a = parsed(&["--slot-save-path", "d", "--no-keep-cache", "--port", "0"]).unwrap();
+        assert!(
+            !a.cache.keeps(),
+            "the flag turns it off and leaves the next flag alone"
+        );
+        let Err(e) = parsed(&["--no-keep-cache"]) else {
+            panic!("a flag that turns off nothing is refused");
+        };
+        assert!(
+            e.contains("--no-keep-cache") && e.contains("--slot-save-path"),
+            "{e}"
+        );
+        assert!(
+            super::USAGE.contains(serve::flag::NO_KEEP_CACHE),
+            "in the usage line"
+        );
+        assert!(serve::flag::NO_KEEP_CACHE_HELP.contains(serve::flag::NO_KEEP_CACHE));
     }
 
     /// The mock takes the cache flags from the one owner: `--cache-ram` is its prompt cache's

@@ -281,6 +281,8 @@ Read stdout line by line. Every line has `"schema":"bloomery.event/1"`; refuse a
 | `{"event":"plan","place":"a","tiers":[...]}` | once, after the plan and before `ready`: where the load puts the weights (below); a seat whose plan states no tiers prints none |
 | `{"event":"ready","url":"http://H:P","model":...,"ctx":...,"slots":...,"place":...}` | requests are served: send them now; `model` is the name the server answers to, and `/v1/models` lists it |
 | `{"event":"error","exit":N,"code":"...","message":"...","hint":"...","next":[[...]],"need":N,"room":N,"short":N,"ctx_fits":N}` | before every non-zero exit; the last four keys only for a `no-fit` that is a lack of room, one refusal's figures (below), and `ctx_fits` only where a smaller context holds |
+| `{"event":"cache_restored","ok":true,"found":true,"entries":N,"tokens":T,"bytes":B,"age_s":S,"ms":M}` | with `--slot-save-path`, before `ready`: the cache the last stop kept is back, and how many seconds ago the file was written (`found:false` when there is no file yet; `ok:false` with `code` and `message` when the file was refused or could not be looked for, and the cache starts empty) |
+| `{"event":"cache_kept","ok":true,"file":"restart.bcache","entries":N,"tokens":T,"bytes":B,"file_bytes":F,"ms":M,"replaced":[...],"renamed":[...],"left_out":[...]}` | once at an orderly stop with `--slot-save-path`, before `stopped`: what was written, what a slot's later state replaced, what was kept under a new name, what did not fit `--cache-ram` (`ok:false` with `code` and `message` when nothing was kept and why: `engine_busy` for a stop that came inside a long engine call, `save_timeout` for a save past its 60 s bound; the file of the stop before stays) |
 | `{"event":"stopped","cause":"...","exit":N}` | the server ended, or a stop request ended its start |
 
 A start by name whose target asks one row (`--model NAME:VARIANT`, or a name with one automatic row) runs no plan child
@@ -345,7 +347,9 @@ Stop the server with SIGTERM to the pid you started, then wait for `stopped` and
 there, before the pick, the fetch, the plan and the load. A SIGTERM or SIGINT that reaches the start before its server
 takes over, moments before `ready`, ends it at once: `stopped` (`cause` `signal`, exit 0) is the last line on stdout
 and no `ready` comes before it. Nothing was served yet, so nothing is waited for, and a download it interrupts is left
-as a killed process leaves it. From there on the request is the orderly stop, which waits for the answers in flight. A
+as a killed process leaves it. From there on the request is the orderly stop, which waits for the answers in flight and, with `--slot-save-path`,
+writes the cache for the next start first (`cache_kept`, at most 60 s; a second signal skips it; `--no-keep-cache` turns the keep off; a stop that cannot save says `cache not kept` in its stop line). A stop that comes while the start is reading the cache file back is
+this orderly stop too, once the server has taken over: `ready` is not printed, and `cache_kept` and `stopped` follow. A
 start that already printed its `error` event ends with that refusal and prints no `stopped`. Two signals sent back to
 back can end the start with exit 1 and no event: the second ends the process at once, as it does after `ready`. Before
 the port is bound (the arguments, the driver's check) a signal takes the default action.

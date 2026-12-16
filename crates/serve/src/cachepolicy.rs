@@ -217,9 +217,38 @@ pub struct CachePolicy {
     /// `--checkpoint-budget`, in bytes as given; `None` leaves it to the lever, then
     /// [`runtime::seqstate::HOST_BUDGET`].
     pub ckpt_budget: Option<u64>,
+    /// `--no-keep-cache` was given: a server with a cache folder keeps nothing across a restart
+    /// ([`CachePolicy::keeps`]). Not one of the five [`FLAGS`], which every parser hands a value
+    /// to: it takes none ([`CachePolicy::take_keep`]).
+    pub keep_off: bool,
 }
 
 impl CachePolicy {
+    /// Takes `--no-keep-cache`, the one cache flag that has no value: `true` when `flag` is it,
+    /// which a parser then skips past without reading a value, `false` for any other flag. The
+    /// server keeps its cache across a restart unless this was taken ([`CachePolicy::keeps`]).
+    pub fn take_keep(&mut self, flag: &str) -> bool {
+        let is = flag == crate::flag::NO_KEEP_CACHE;
+        self.keep_off |= is;
+        is
+    }
+
+    /// Whether the server keeps its cache across a restart (with a cache folder, and no
+    /// `--no-keep-cache`): the argument of [`Server::with_cache_keep`](crate::Server::with_cache_keep).
+    #[must_use]
+    pub fn keeps(&self) -> bool {
+        !self.keep_off
+    }
+
+    /// `--no-keep-cache` held against whether the server has a cache folder: with none there is
+    /// nothing kept to turn off, and a flag that did nothing is refused by name.
+    pub fn hold_keep(&self, folder: bool) -> Result<(), String> {
+        if self.keep_off && !folder {
+            return Err(crate::flag::no_keep_without_folder());
+        }
+        Ok(())
+    }
+
     /// Takes one flag of [`FLAGS`] and its `value`, refusing an unknown flag or a value its
     /// grammar does not take by name.
     pub fn add(&mut self, flag: &str, value: &str) -> Result<(), String> {
@@ -447,6 +476,31 @@ mod tests {
             assert_eq!(p.refuse("any", seat), Ok(()));
         }
         assert_eq!(policy(&[]), Ok(p), "no flag parses to the default");
+    }
+
+    /// `--no-keep-cache` takes no value and turns the keep off, any other flag is left alone, and
+    /// it is refused by name where there is no cache folder. Mutants: the flag taken as a value
+    /// flag, a flag taken that is not it, the default off, the folder check skipped.
+    #[test]
+    fn no_keep_cache_is_a_flag_with_no_value_held_against_the_folder() {
+        let mut p = CachePolicy::default();
+        assert!(p.keeps(), "kept unless told otherwise");
+        assert!(!p.take_keep(CACHE_RAM), "another flag is not taken");
+        assert!(!p.take_keep("--slot-save-path"));
+        assert!(p.keeps() && p.is_default());
+        assert_eq!(p.hold_keep(false), Ok(()), "nothing asked, nothing refused");
+        assert!(p.take_keep(crate::flag::NO_KEEP_CACHE));
+        assert!(!p.keeps() && !p.is_default());
+        assert_eq!(p.hold_keep(true), Ok(()));
+        let e = p.hold_keep(false).expect_err("no folder");
+        assert!(
+            e.starts_with("--no-keep-cache:") && e.contains("--slot-save-path"),
+            "{e}"
+        );
+        assert!(
+            policy(&[(crate::flag::NO_KEEP_CACHE, "1")]).is_err(),
+            "a flag without a value is no flag of `add`"
+        );
     }
 
     /// Each flag's grammar. Mutants: a unit dropped, `+5` or a leading zero taken, the cap or the

@@ -63,8 +63,8 @@ use crate::engine::{
 };
 use crate::genloop::forkjob::CacheAsk;
 use crate::genloop::{
-    Depth, Event, Gen, GenError, GenParams, Need, Outcome, Prompt, Slot, StopKind, Timings,
-    cause_word, interleaves, ms_since,
+    Depth, Event, Gen, GenError, GenParams, Need, Outcome, Prompt, SaveRefused, Slot, StopKind,
+    Timings, cause_word, interleaves, ms_since,
 };
 use crate::live::{Ending, Finished, Ring};
 use crate::media::{Held, MediaFeed};
@@ -318,6 +318,15 @@ struct Resuming {
     next: Resume,
 }
 
+/// How far the engine thread is in its end: still in its loop, out of it (the halted requests' channels
+/// closed, the engine not yet closed: the stop's keep runs here, [`crate::api::restartcache`]), or ended.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Loop {
+    Running,
+    Left,
+    Ended,
+}
+
 /// What the HTTP threads and the engine thread share.
 pub(crate) struct Shared {
     pub board: Mutex<Board<Submit, Action>>,
@@ -337,11 +346,14 @@ pub(crate) struct Shared {
     /// The orderly stop's order to the engine thread: read between engine
     /// calls ([`Worker::run`], [`Worker::run_turns`]), it ends the thread.
     stop: AtomicBool,
-    /// The engine thread left its loop ([`worker::serve`], on every path that
+    /// How far the engine thread is in its end ([`worker::serve`], on every path that
     /// ends its run: the stop's [`Worker::halt`], an engine failure, a caught
     /// panic): what the orderly stop waits for first ([`Shared::wait_stop`]).
-    /// Past it the thread calls the engine no more and never drops it.
-    loop_ended: Mutex<bool>,
+    /// Past [`Loop::Ended`] the thread calls the engine no more and never drops it.
+    loop_ended: Mutex<Loop>,
+    /// What the stop keeps of the cache for the next start ([`crate::api::restartcache`]), set before the engine
+    /// thread runs; none for a server with no cache folder or with the keep off.
+    pub(crate) keep: std::sync::OnceLock<crate::api::restartcache::Plan>,
     /// The server's per-request lines, collected in the tests' place of
     /// stderr.
     #[cfg(test)]
@@ -375,7 +387,8 @@ impl Shared {
             fatal: Mutex::new(None),
             stopping: Mutex::new(None),
             stop: AtomicBool::new(false),
-            loop_ended: Mutex::new(false),
+            loop_ended: Mutex::new(Loop::Running),
+            keep: std::sync::OnceLock::new(),
             loop_ended_c: Condvar::new(),
             answers: Answers::default(),
             turns: Mutex::new(None),
@@ -442,27 +455,75 @@ impl Shared {
     /// here. Called on every path that ends the thread's run; the engine it
     /// holds is the process exit's ([`serve`]).
     pub(crate) fn end_loop(&self) {
-        *relock(&self.loop_ended) = true;
+        *relock(&self.loop_ended) = Loop::Ended;
         self.loop_ended_c.notify_all();
     }
 
-    /// Whether the engine thread left its loop within `bound`.
+    /// The engine thread's loop returned: the stop's halt closed every request's channel and the engine is
+    /// still open, for the keep to read the slots ([`crate::api::restartcache`]).
+    fn left_loop(&self) {
+        let mut at = relock(&self.loop_ended);
+        *at = (*at).max(Loop::Left);
+        drop(at);
+        self.loop_ended_c.notify_all();
+    }
+
+    /// Whether the engine thread ended within `bound`.
     pub(crate) fn wait_loop_end(&self, bound: Duration) -> bool {
-        let left = relock(&self.loop_ended);
-        let (left, _) = self
+        self.wait_loop(Loop::Ended, bound)
+    }
+
+    /// Whether the engine thread's loop returned within `bound` (its keep may still run).
+    fn wait_loop_left(&self, bound: Duration) -> bool {
+        self.wait_loop(Loop::Left, bound)
+    }
+
+    fn wait_loop(&self, at: Loop, bound: Duration) -> bool {
+        let now = relock(&self.loop_ended);
+        let (now, _) = self
             .loop_ended_c
-            .wait_timeout_while(left, bound, |left| !*left)
+            .wait_timeout_while(now, bound, |now| *now < at)
             .unwrap_or_else(|e| e.into_inner());
-        *left
+        *now >= at
     }
 
     /// The orderly stop's wait, inside one `bound`: the engine thread leaves
     /// its loop ([`Shared::wait_loop_end`]) — the halt closed every request's
     /// channel by then ([`Worker::halt`]) — and then every answer in flight
     /// is written, the halted requests' last events among them.
+    ///
+    /// A server that keeps its cache across a restart ([`crate::api::restartcache`]) has the save to wait for as well,
+    /// inside a bound of its own that begins when the loop has left: the answers' wait begins after it.
     pub(crate) fn wait_stop(&self, bound: Duration) -> Waited {
-        let until = Instant::now() + bound;
-        if !self.wait_loop_end(bound) {
+        self.wait_stop_keeping(bound, crate::api::restartcache::SAVE_BOUND)
+    }
+
+    /// [`Shared::wait_stop`] with the save's own bound given: the stop that gives up on the keep, in either
+    /// wait, tells it in the one `cache_kept` event before it returns ([`crate::api::restartcache::gave_up`]).
+    pub(crate) fn wait_stop_keeping(&self, bound: Duration, save_bound: Duration) -> Waited {
+        let mut until = Instant::now() + bound;
+        if let Some(plan) = self.keep.get() {
+            if !self.wait_loop_left(bound) {
+                crate::api::restartcache::gave_up(
+                    self,
+                    plan,
+                    "engine_busy",
+                    "the engine was inside a call the stop could not wait out, so no slot's state was read",
+                );
+                return Waited::Loop;
+            }
+            let saving = Instant::now();
+            if !self.wait_loop_end(save_bound) {
+                crate::api::restartcache::gave_up(
+                    self,
+                    plan,
+                    "save_timeout",
+                    "the save was still running at its bound",
+                );
+                return Waited::Keep;
+            }
+            until += saving.elapsed();
+        } else if !self.wait_loop_end(bound) {
             return Waited::Loop;
         }
         self.answers.wait(until)
@@ -889,6 +950,16 @@ pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
             error: format!("the engine thread panicked: {}", panic_text(&*p)),
         }),
     };
+    // The loop is out: the halted requests' channels are closed, the engine is open. An orderly stop keeps
+    // the cache for the next start here, and nothing else does ([`crate::api::restartcache`]).
+    sh.left_loop();
+    if adopted.is_none()
+        && sh.stopped()
+        && let Some(plan) = sh.keep.get()
+    {
+        let budget = w.slot.cache_budget();
+        crate::api::restartcache::keep(&sh, plan, budget, || w.keep_gather(budget));
+    }
     // What the thread still holds is answered with what ended the loop, then
     // the engine closed: the processes serving part of the load told it
     // ended, the records of its last requests printed.
@@ -1383,6 +1454,54 @@ impl Worker {
             self.book(a, Ending::Stopped, None);
         }
         self.close();
+    }
+
+    /// What the orderly stop keeps for the next start ([`crate::api::restartcache`]): every slot's state, the named
+    /// caches, and the prompt cache's budget. The slots' copies are begun here and land in the writer
+    /// ([`Saveable::copy`]); no request runs, so no slot is reserved. Under turns the slot the engine
+    /// holds is snapshotted and every other slot's parked state is shared as it is.
+    fn keep_gather(&mut self, budget: u64) -> crate::api::restartcache::Gather {
+        use crate::api::restartcache::why;
+        let t = Instant::now();
+        let mut g = crate::api::restartcache::Gather {
+            slots: Vec::new(),
+            left_out: Vec::new(),
+            named: Vec::new(),
+            unnamed: 0,
+            budget,
+            failed: None,
+            gather_ms: 0.0,
+        };
+        for i in 0..self.slot.slots() {
+            let got = match &self.turns {
+                Some(turns) if turns.on != i => match turns.table.state_of(i) {
+                    Some(state) => self
+                        .slot
+                        .parked_saveable(i, state)
+                        .ok_or(SaveRefused::Empty(i)),
+                    None if turns.table.ids_only(i) => {
+                        Err(SaveRefused::Unsupported("a state parked as its ids alone"))
+                    }
+                    None => Err(SaveRefused::Empty(i)),
+                },
+                _ => self.slot.keep_snapshot(i),
+            };
+            match got {
+                Ok(it) => g.slots.push((i, it)),
+                // Nothing held: nothing a file can keep.
+                Err(SaveRefused::Empty(_)) => {}
+                Err(SaveRefused::Fatal(e)) => {
+                    g.failed = Some(e.to_string());
+                    break;
+                }
+                Err(r) => g.left_out.push(format!("slot {i}: {}", why(&r))),
+            }
+        }
+        if let Ok((named, unnamed)) = self.slot.cache_for_save(None) {
+            (g.named, g.unnamed) = (named, unnamed);
+        }
+        g.gather_ms = ms_since(t);
+        g
     }
 
     /// Drops every request and action the thread holds, which closes their

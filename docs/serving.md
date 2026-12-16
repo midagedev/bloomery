@@ -875,7 +875,7 @@ skip their own end states by default, so a bulk job does not fill the cache with
 **Cache files.** A named cache (or a slot's sequence, under a name) can be written to a file in `--slot-save-path DIR`
 and read back by another server process, so a long prompt (instructions, examples, a document) that was prefilled once
 is an asset that survives a restart. A cache a fork made keeps in the file what the fork made (see "One model of a named
-cache"). There is no new flag: the folder is `--slot-save-path`, and a server without one
+cache"). The folder is `--slot-save-path` (the one flag a file asks for), and a server without one
 refuses the four routes with a 501 `cache_dir_not_set`. A file is `DIR/<name>.bcache`; the name follows the entry
 names' rule (one plain file name: no path, no `..`, no `.bcache` of its own, NFC, no invisible, bidirectional or
 combining character, no device name, not spelled like an id) and `Work` and `work` are one name, as they are one file
@@ -959,7 +959,73 @@ what still ran; it meets a load only on the engine thread, in the order the boar
 entries whole or not there at all. A load that is reading its file off the engine thread reserves nothing, and requests
 run beside it.
 
-*Restart recipe.* `POST /cache/save {"file":"work","slot":0,"name":"base"}`, stop the server, start it with the same
+*Kept across a restart by itself.* With `--slot-save-path DIR` the server keeps its cache over a restart with no
+request: **an orderly stop (SIGTERM or SIGINT, or `POST /shutdown`) writes every slot that holds a state, and every named
+cache, to one file, `DIR/restart.bcache`, and the next start over the same `DIR` reads it back before it says `ready`**,
+through the code `POST /cache/load` runs (the identity check first, all of the file or none of it). A slot's sequence is
+saved as the named, pinned cache `restart-slot-N` (`N` the slot's number; `restart-slot-N` and `restart-before-slot-N`
+are the server's names: a cache you save under one is the server's to drop or rename at the next stop), so after the start `GET /cache` lists it and a request that begins
+with its ids (the prompt and the answer's tokens: a conversation continued as it was) reports them as
+`timings.cache_n`. At the next stop an entry of those names that a start restored is **dropped when some slot's ids extend
+it** (that slot is the same conversation, later, and its state holds all of it) and **kept when none does**: a restored
+conversation that nobody continued stays in the file, beside the slot's state, under `restart-before-slot-N` (a count
+after it where there are several) when a slot takes its name, and the stop line names what was kept under a new name. A
+cache you named yourself is written as it is. Its particulars:
+- **A request running at the signal is stopped first**, then the save runs on the engine thread before the engine
+  closes. On slots that take the engine in turns (`--parallel N` on a seat that swaps) the state the engine holds is
+  saved as it is and a slot's parked state is written as parked. An engine that cannot snapshot (`Park::Ids`) keeps no
+  state for an idle slot, so only the slot the engine holds is in the file; a slot parked mid-request as ids alone is
+  named as left out in the stop line.
+- **The save is bounded at 60 seconds.** A save that is not done by then is cut short: the stop ends, the file of the
+  stop before stays whole (a file is written to a partial name, synced and renamed, so a reader never sees half of one,
+  and a partial left by a kill is swept at the next start, whether or not a file is there to read), and the stop line
+  says `cache not kept` with a `{"event":"cache_kept","ok":false,"code":"save_timeout",...}` event. A second signal ends
+  the server at once with no save. The time is the state's bytes over the drive's write rate, after the copy off the
+  card; a state the drive cannot write in 60 seconds is the case the bound is for, and the stop line gives the measured
+  milliseconds either way.
+- **A stop that arrives inside a long engine call** (a prompt run as one call is the case) waits 5 seconds for the
+  engine, as every orderly stop does, and then ends the process: no slot's state was read, the stop line says `cache
+  not kept` and the `cache_kept` event says `ok: false`, `code` `engine_busy`. The file of the stop before stays, and it
+  is a correct cache, only an older one: the next start restores it and its line says how long ago the file was written
+  (`written 2 h 5 min ago`, and `age_s` in the `cache_restored` event). The file is not removed, because an older state
+  that holds a long prefix is worth more to the next start than an empty cache, and the age is what keeps it from
+  reading as the last stop's.
+- **What the stop says.** One line on stderr, `cache keep: kept N entries (T tokens, X MiB) in restart.bcache in M ms`,
+  and the same fields in a `{"event":"cache_kept",...}` event on the event stream (`ok`, `file`, `entries`, `tokens`,
+  `bytes`, `file_bytes`, `ms`, `left_out`; `ok: false` with `code` and `message` when nothing was kept, and the line
+  says why: `--cache-ram 0` (the prompt cache is off), a seat with no cache file, a failed engine, nothing held, no
+  state that fits). The start says one line and a `{"event":"cache_restored",...}` event (`found`, `entries`, `tokens`,
+  `bytes`, `age_s`, `ms`).
+- **What is written fits `--cache-ram`.** The restored caches are pinned and count against that budget, so the file
+  holds only the states that fit it, each charged its own bytes as the next start's load charges it, in this order:
+  the slots, the caches you named, the server's older entries. A state that does not fit is left out and named in the
+  line (`left out: restart-slot-1 (90000 tokens, 3.1 GiB) does not fit --cache-ram 4.0 GiB beside the 0.9 GiB kept
+  before it`) and in the event's `left_out`; a file is never written that the next start refuses whole for its size.
+  A start with a smaller `--cache-ram` than the stop's is a changed setting and still refuses the file whole, naming
+  the budget.
+- **A stop with nothing to keep leaves the file as it is** and says so (a cache cleared by the user is not
+  written over a file with an empty one; delete it with `POST /cache/files/delete {"file":"restart"}`). Unnamed
+  prompt-cache states (what a request left behind with no name) are not kept in a file; the line counts them.
+- **A file that does not match starts empty, and says why.** A file of another model, another `--ctx-size`
+  (a server started with no `--ctx-size` fits one to the memory free at that start, which can differ from the stop's),
+  another card's state bytes or a seat with no cache file is one line (`cache keep: restart.bcache not restored, the
+  cache starts empty: <the refusal>`) and the server starts and serves; the file is left in place and is replaced at
+  the next stop that has something to keep. The keep never stops a start.
+- **A larger `--ctx-size` keeps the file on the DeepSeek V4.1 seat.** Its state bytes depend on the context only through
+  the header's count (a layer's ring holds the sliding window's rows however large the context, and its rows are as many
+  as the state's positions), so a server restarted with a larger `--ctx-size` takes a state saved at a smaller one,
+  provided the smaller one was at or above the window (a state of a shorter ring is refused by name by the layout check
+  inside the state). A smaller `--ctx-size` than the file's is refused by name, with the one to start the server with. Every
+  other seat still takes only the context the file was saved in.
+- **`--no-keep-cache` turns it off**: no file is written at the stop and none is read at the start (one line says it is
+  off). It is on whenever `--slot-save-path` is set; given with no folder it is refused by name, since there would be
+  nothing to turn off, and a server with no folder keeps nothing and says nothing of it. A gate or script that stops a
+  server and starts another over one folder to compare the two turns it off, or gives each start a folder of its own.
+  Every seat that takes `--slot-save-path` takes `--no-keep-cache` (its usage line lists the two together; the seats with
+  no folder refuse it as an unknown argument) and so does `bloomery-serve-metal`.
+
+*Restart by hand.* The routes do the same on request, for a state a user chose and a name the user gave:
+`POST /cache/save {"file":"work","slot":0,"name":"base"}`, stop the server, start it with the same
 model file and the same `--ctx-size` and `--slot-save-path`, `GET /cache/files` (`loadable: true`),
 `POST /cache/load {"file":"work"}`, then send a request whose prompt begins with the cached ids: its `timings`
 carry `cache_n` of the entry's tokens and `prompt_n` of the rest. **A slot's sequence is what the slot holds: the

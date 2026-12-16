@@ -146,6 +146,7 @@ fn identity() -> Identity {
         digest: "sha256:aaaa".to_owned(),
         shards: vec![10, 20],
         ctx: 4096,
+        ctx_grows: false,
         encoder: None,
         state_format: "BLMQ38SQ:3".to_owned(),
     }
@@ -942,6 +943,68 @@ fn each_identity_field_alone_is_named() {
     srv.shards = vec![1];
     srv.encoder = Some(encoder());
     m.check_identity(&srv).expect("not identity fields");
+}
+
+/// A server whose seat says its engine opens a state saved at a smaller context ([`Identity::ctx_grows`])
+/// takes a file of its own context and of a smaller one, and refuses a file of a larger one, naming both
+/// values; a server with no such rule takes its own context alone, and the rule moves no other field.
+/// Mutants: the rule ignored (a smaller file refused), the comparison reversed (a larger file taken), the
+/// rule taking every context, the flag read off the file's identity instead of the server's.
+#[test]
+fn a_seat_that_grows_its_context_takes_a_smaller_file_and_refuses_a_larger() {
+    let file_at = |ctx: u64| Manifest {
+        created_unix: 1,
+        build: build(),
+        identity: Identity { ctx, ..identity() },
+        entries: Vec::new(),
+        forks: Vec::new(),
+    };
+    let server_at = |ctx: u64, grows: bool| Identity {
+        ctx,
+        ctx_grows: grows,
+        ..identity()
+    };
+    let ctx_diff = |file: &str, server: &str| {
+        vec![Diff {
+            field: "ctx",
+            file: file.to_owned(),
+            server: server.to_owned(),
+        }]
+    };
+    for (file, server) in [(4096, 4096), (4096, 8192), (1, 1 << 20)] {
+        assert_eq!(
+            differs_of(&file_at(file), &server_at(server, true)),
+            Vec::new(),
+            "a file of {file} into a growing server of {server}"
+        );
+    }
+    assert_eq!(
+        differs_of(&file_at(8192), &server_at(4096, true)),
+        ctx_diff("8192", "4096"),
+        "a larger file is refused even by a growing server"
+    );
+    assert_eq!(
+        differs_of(&file_at(4096), &server_at(8192, false)),
+        ctx_diff("4096", "8192"),
+        "a server with no rule takes its own context alone"
+    );
+    // The rule moves no other field: a growing server still names the digest, beside a larger ctx.
+    let mut srv = server_at(2048, true);
+    srv.digest = "sha256:bbbb".to_owned();
+    assert_eq!(
+        differs_of(&file_at(4096), &srv)
+            .iter()
+            .map(|d| d.field)
+            .collect::<Vec<_>>(),
+        ["digest", "ctx"]
+    );
+    // It is the server's identity that says it: a file's own flag is no part of the comparison.
+    let mut grown_file = file_at(8192);
+    grown_file.identity.ctx_grows = true;
+    assert_eq!(
+        differs_of(&grown_file, &server_at(4096, false)),
+        ctx_diff("8192", "4096")
+    );
 }
 
 fn manifest_with(media: bool, encoder: Option<Encoder>) -> Manifest {

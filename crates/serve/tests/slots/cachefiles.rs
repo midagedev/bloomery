@@ -35,6 +35,13 @@ const ROOM: u64 = 1 << 20;
 
 /// One server of the mock with `hooks` and the cache room `ram`, its cache folder `dir`.
 fn start_with(engine: MockEngine, dir: &Path, keys: ApiKeys) -> SocketAddr {
+    start_keeping(engine, dir, keys, true)
+}
+
+/// [`start_with`], the restart keep (`serve::Server::with_cache_keep`) on or off. A server with the keep on resolves
+/// its cache folder at its start, which sweeps the folder's leftover partials there; a gate of the routes' own first use
+/// of a folder starts one with it off.
+fn start_keeping(engine: MockEngine, dir: &Path, keys: ApiKeys, keep: bool) -> SocketAddr {
     let mut cfg = config(Some(dir));
     cfg.api_keys = keys;
     serve::Server::bind_with(
@@ -47,6 +54,7 @@ fn start_with(engine: MockEngine, dir: &Path, keys: ApiKeys) -> SocketAddr {
         },
     )
     .unwrap_or_else(|e| panic!("bind: {e}"))
+    .with_cache_keep(keep)
     .spawn()
     .expect("spawn")
 }
@@ -1196,8 +1204,10 @@ fn hw_cache_answers_never_name_a_server_path() {
 
 /// The crash of a save leaves a partial name behind; the first route use after a start sweeps the ones whose
 /// process is gone (here a child that exited, a cache save's and a slot save's name), never one of a live pid
-/// (this very process: a save in progress), and never another file. Mutants: no sweep; the sweep removing a
-/// live pid's partial.
+/// (this very process: a save in progress), and never another file. The server here has the restart keep off: a
+/// server with it on resolves the folder, and so sweeps it, at its start (the lib test
+/// `a_partial_a_killed_save_left_is_swept_at_the_start`). Mutants: no sweep; the sweep removing a live pid's
+/// partial.
 #[cfg(unix)]
 #[test]
 #[ignore = "gate: just gate-serve"]
@@ -1218,7 +1228,12 @@ fn hw_cache_leftover_partials_are_swept_at_the_first_use() {
     for n in leftovers.iter().chain(kept.iter()) {
         fs::write(dir.join(n), b"x").expect("a file");
     }
-    let addr = start(&dir);
+    let addr = start_keeping(
+        MockEngine::new(4096).with_cache_ram(ROOM),
+        &dir,
+        ApiKeys::default(),
+        false,
+    );
     assert!(
         leftovers.iter().all(|n| dir.join(n).exists()),
         "swept at start, before any route use"

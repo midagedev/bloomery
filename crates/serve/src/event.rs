@@ -2,7 +2,8 @@
 //! started the server: `bound` (the listener is up and answers `loading`), `ready` (the first
 //! moment requests are served, the line to wait on), `error` (before every non-zero exit),
 //! `plan` (where the load puts its weights, tier by tier, once, between `bound` and `ready`), `stopped` (the
-//! server ended), `pick` (a start by name's choice, built by the caller), and the three of
+//! server ended), `pick` (a start by name's choice, built by the caller), `cache_restored` (a start's load of
+//! the cache the last stop kept, before `ready`) and `cache_kept` (a stop's save of it, before `stopped`), and the three of
 //! `--recommend --events`: `machine` (first, before any hub request), one `model` a row as it is
 //! decided and `done` (last). Every
 //! line names [`SCHEMA`], so a reader can refuse a version it does not know. The human-readable
@@ -196,6 +197,12 @@ pub enum Event<'a> {
         /// context holds now, `ctx_fits`.
         short: Option<Short>,
     },
+    /// What a start did with the cache file the last stop kept ([`crate::api::restartcache`]), between `bound`
+    /// and `ready`: `fields` are the line's keys after `schema` and `event` (`ok`, then the file's
+    /// entries, tokens, bytes and ms, or `why`).
+    CacheRestored(&'a Map<String, Value>),
+    /// What a stop did with the cache ([`crate::api::restartcache`]), before `stopped`: the same keys.
+    CacheKept(&'a Map<String, Value>),
     /// The server ended; `exit` is the status the process leaves with.
     Stopped {
         /// Why it stopped.
@@ -216,6 +223,18 @@ pub fn render(event: &Event<'_>) -> String {
     match event {
         Event::Pick(fields) => {
             put("event", json!("pick"));
+            for (key, value) in fields.iter() {
+                put(key, value.clone());
+            }
+        }
+        Event::CacheRestored(fields) => {
+            put("event", json!("cache_restored"));
+            for (key, value) in fields.iter() {
+                put(key, value.clone());
+            }
+        }
+        Event::CacheKept(fields) => {
+            put("event", json!("cache_kept"));
             for (key, value) in fields.iter() {
                 put(key, value.clone());
             }
@@ -463,6 +482,33 @@ mod tests {
         assert_eq!(v["event"], "pick", "{v}");
         assert_eq!(v["variant"], "q4_k_m", "{v}");
         assert_eq!(v["schema"], SCHEMA, "{v}");
+    }
+
+    /// The two cache-keep lines carry the schema, then their name, then the fields the keep stated in
+    /// the order it stated them. Mutant: the name written under `pick`'s key, or a field dropped.
+    #[test]
+    fn the_cache_keep_lines_carry_their_fields() {
+        let mut m = Map::new();
+        m.insert("ok".to_owned(), json!(true));
+        m.insert("entries".to_owned(), json!(2));
+        let v = parsed(&Event::CacheKept(&m));
+        assert_eq!(
+            (&v["schema"], &v["event"], &v["ok"], &v["entries"]),
+            (
+                &json!(SCHEMA),
+                &json!("cache_kept"),
+                &json!(true),
+                &json!(2)
+            ),
+            "{v}"
+        );
+        let line = render(&Event::CacheRestored(&m));
+        assert!(
+            line.starts_with(
+                r#"{"schema":"bloomery.event/1","event":"cache_restored","ok":true,"entries":2"#
+            ),
+            "{line}"
+        );
     }
 
     /// A refusal for lack of room carries the plan's bytes: `need`, `room`, the shortage as their

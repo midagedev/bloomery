@@ -614,10 +614,16 @@ pub struct Identity {
     pub digest: String,
     /// The bytes of each shard. Shown, not compared: the digest holds them.
     pub shards: Vec<u64>,
-    /// The context of the server's slots (`--ctx-size`), compared for equality: the engine opens a saved state
+    /// The context of the server's slots (`--ctx-size`). Compared for equality unless the server's seat says its
+    /// engine opens a state saved at a smaller context ([`Identity::ctx_grows`]): most engines open a saved state
     /// only into a context of the same size (`gpu` `checkpoint/saved.rs`), so a file of another context is
     /// refused, never fitted.
     pub ctx: u64,
+    /// Set by a seat on its own identity, never written to a manifest and never read from one (a file's is
+    /// `false`): the engine opens a state saved at a context up to this server's `ctx`, so a file's `ctx` may be
+    /// smaller. A file of a larger context is refused whatever this says. The engine's own check of the state
+    /// still refuses a state whose layout the larger context changes.
+    pub ctx_grows: bool,
     /// The image encoder. Required when an entry holds an image ([`Manifest::has_media`]); then it is
     /// compared in all three fields, else it is not compared. A server with no projector has none.
     pub encoder: Option<Encoder>,
@@ -628,8 +634,16 @@ pub struct Identity {
 const NONE: &str = "(none)";
 
 impl Identity {
+    /// This identity of a seat whose engine opens a state saved at a smaller context into its larger one
+    /// ([`Identity::ctx_grows`]).
+    #[must_use]
+    pub fn with_ctx_growth(mut self) -> Identity {
+        self.ctx_grows = true;
+        self
+    }
+
     /// The fields in which this file identity differs from `server`'s, in the order family, arch, quant,
-    /// n_vocab, state_format, digest, ctx, then the encoder's; empty when they agree. `media` is whether any
+    /// n_vocab, state_format, digest, ctx ([`Identity::ctx_grows`]), then the encoder's; empty when they agree. `media` is whether any
     /// entry of the file holds an image: then the file must name its encoder ([`Encoder`]) and the server's
     /// must be the same in `mmproj`, `image_min_tokens` and `image_max_tokens` (a file that names none never
     /// loads: one `encoder` difference, whatever the server has), else the encoder is no part of the
@@ -657,7 +671,14 @@ impl Identity {
         );
         cmp("state_format", &self.state_format, &server.state_format);
         cmp("digest", &self.digest, &server.digest);
-        cmp("ctx", &self.ctx.to_string(), &server.ctx.to_string());
+        let ctx_differs = if server.ctx_grows {
+            self.ctx > server.ctx
+        } else {
+            self.ctx != server.ctx
+        };
+        if ctx_differs {
+            cmp("ctx", &self.ctx.to_string(), &server.ctx.to_string());
+        }
         if media {
             match (&self.encoder, &server.encoder) {
                 (Some(f), Some(s)) => {
@@ -1785,6 +1806,7 @@ fn parse_manifest(bytes: Vec<u8>, entries_room: u64) -> Result<Manifest, Unreada
             digest,
             shards,
             ctx,
+            ctx_grows: false,
             encoder,
             state_format,
         },

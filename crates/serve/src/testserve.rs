@@ -18,6 +18,19 @@ thread_local! {
     };
 }
 
+thread_local! {
+    /// The accept loops of the servers this thread started, which end with the thread.
+    static ENDS: RefCell<Vec<crate::listener::AcceptStop>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Ends the accept loop of a server started on this thread when the thread ends, which is the end of the
+/// test that started it: the loop returns and its socket closes. A detached loop held its socket to the end
+/// of the process, one descriptor per server, and the suite's few hundred servers ran into the default limit
+/// of 1024 open files.
+pub(super) fn end_with_thread(stop: crate::listener::AcceptStop) {
+    ENDS.with(|ends| ends.borrow_mut().push(stop));
+}
+
 /// The mock's chat template: each message as `<role>\n` and its content,
 /// then `<assistant>\n` when a generation prompt is asked for.
 pub(super) const TEMPLATE: &str = concat!(
@@ -147,4 +160,53 @@ pub(super) fn roundtrip_head(
         .and_then(|c| c.parse().ok())
         .expect("a status line");
     (status, head.to_owned(), body.to_owned())
+}
+
+/// The accept loop's end: a test's server holds its listener's descriptor while its test runs and closes it when the
+/// thread that started it ends, so the suite's few hundred servers are not a few hundred descriptors at once.
+/// Mutants: the loop not reading its stop flag (the socket stays open and the connect succeeds), `start` not
+/// handing its listener's stopper to this thread (the same).
+#[cfg(test)]
+mod tests {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    use super::{mock_config, roundtrip, spawn};
+    use crate::MockEngine;
+
+    /// Whether `addr` refuses a connection within five seconds: nothing listens there any more.
+    fn refuses(addr: SocketAddr) -> bool {
+        for _ in 0..100 {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn a_servers_listener_closes_when_the_thread_that_started_it_ends() {
+        let addr = std::thread::spawn(|| {
+            let (addr, _state, _ended) = spawn(Box::new(MockEngine::new(64)), mock_config());
+            let (status, _) = roundtrip(addr, "GET", "/health", &[], "");
+            assert_eq!(status, 200, "the server serves while its thread runs");
+            addr
+        })
+        .join()
+        .expect("the starting thread");
+        assert!(
+            refuses(addr),
+            "{addr} still accepts after the thread that started its server ended: the accept loop kept its listener"
+        );
+    }
+
+    #[test]
+    fn a_server_serves_for_as_long_as_the_thread_that_started_it_runs() {
+        let (addr, _state, _ended) = spawn(Box::new(MockEngine::new(64)), mock_config());
+        for _ in 0..3 {
+            let (status, _) = roundtrip(addr, "GET", "/health", &[], "");
+            assert_eq!(status, 200);
+        }
+    }
 }

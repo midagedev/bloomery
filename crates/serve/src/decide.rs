@@ -779,9 +779,9 @@ impl DecideServer {
                 emit_stopped(&e);
                 e
             }
-            Ended::Stop(cause) => {
-                exit_shutdown(&cause, |bound| shared.answers.wait(Instant::now() + bound))
-            }
+            Ended::Stop(cause) => exit_shutdown(&cause, false, |bound| {
+                shared.answers.wait(Instant::now() + bound)
+            }),
         }
     }
 }

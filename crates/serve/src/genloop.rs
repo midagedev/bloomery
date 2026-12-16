@@ -1217,6 +1217,11 @@ impl Slot {
         (self.cache.budget(), self.cache.bytes(), self.cache.list())
     }
 
+    /// The prompt cache's budget in bytes, 0 when it is off.
+    pub(crate) fn cache_budget(&self) -> u64 {
+        self.cache.budget()
+    }
+
     /// The first of `ids` the prompt cache does not hold, in the order given:
     /// one pass over its states, not one per id.
     pub(crate) fn first_not_cached(&self, ids: &[u64]) -> Option<u64> {
@@ -2881,6 +2886,35 @@ impl Slot {
             parent: None,
             meta: None,
             copy: Some(pending),
+        })
+    }
+
+    /// [`Slot::snapshot_for_save`] of `slot` for the stop's keep ([`crate::api::restartcache`]): the slot is selected
+    /// first, as the route's reservation does, and a slot whose parked state was handed back for a request
+    /// that never took it is refused as parked (selecting another slot over it would panic). The stop is the
+    /// one caller: no request runs and none will, so no slot is reserved.
+    pub(crate) fn keep_snapshot(&mut self, slot: usize) -> Result<Saveable, SaveRefused> {
+        if self.away.is_some() && self.cur != slot {
+            return Err(SaveRefused::Parked(slot));
+        }
+        self.select(slot).map_err(SaveRefused::Fatal)?;
+        self.snapshot_for_save(slot)
+    }
+
+    /// `slot`'s state parked off the engine as a [`Saveable`] of the ids it holds, for the stop's keep of
+    /// an engine whose slots take turns ([`crate::swap`]); `None` for a slot parked as ids alone or holding
+    /// nothing, and for a state that does not hold the slot's positions.
+    pub(crate) fn parked_saveable(&self, slot: usize, state: &Arc<dyn Saved>) -> Option<Saveable> {
+        let held = self.held_of(slot);
+        (!held.ids.is_empty() && state.n_tokens() == held.ids.len()).then(|| Saveable {
+            slot: Some(slot),
+            id: None,
+            name: None,
+            held: held.clone(),
+            state: Arc::clone(state),
+            parent: None,
+            meta: None,
+            copy: None,
         })
     }
 

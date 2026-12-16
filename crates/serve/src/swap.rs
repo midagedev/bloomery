@@ -323,6 +323,20 @@ impl ParkTable {
         self.park
     }
 
+    /// The state parked for `slot`, shared, when the table holds one (a slot parked as ids alone, or
+    /// not parked, has none).
+    pub(crate) fn state_of(&self, slot: usize) -> Option<&Arc<dyn Saved>> {
+        match self.entries.get(slot)? {
+            Some(Entry::State { state, .. }) => Some(state),
+            Some(Entry::Ids) | None => None,
+        }
+    }
+
+    /// Whether `slot` is parked as its ids alone, which are fed again on its next turn and which no file keeps.
+    pub(crate) fn ids_only(&self, slot: usize) -> bool {
+        matches!(self.entries.get(slot), Some(Some(Entry::Ids)))
+    }
+
     /// The parked states' bytes.
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes

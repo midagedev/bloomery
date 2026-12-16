@@ -81,10 +81,10 @@ const FILES_LIMIT_DEFAULT: usize = 100;
 /// A refusal of a cache file route: the HTTP status, the name a client reads it by (`error.code`), what
 /// it is about, and the fields that name its cause. `error.code` is the status, as everywhere in this server,
 /// and `error.type` the name a client reads the refusal by (`cache_not_found`, `cache_corrupt`, ...).
-struct Refusal {
+pub(super) struct Refusal {
     status: u16,
-    name: &'static str,
-    message: String,
+    pub(super) name: &'static str,
+    pub(super) message: String,
     /// More of `error`'s keys: the two identities of a mismatch, the bytes of a budget.
     fields: Map<String, Value>,
     retry_after: bool,
@@ -134,7 +134,7 @@ impl Refusal {
     }
 
     /// A container's refusal as the route's: the code is the container's own ([`CacheError::code`]).
-    fn cache(e: &CacheError) -> Self {
+    pub(super) fn cache(e: &CacheError) -> Self {
         let status = match e {
             CacheError::InvalidName { .. }
             | CacheError::EntryNameInvalid { .. }
@@ -208,7 +208,7 @@ struct FileLock {
 }
 
 /// A file's lock held; released when dropped.
-struct Held_(Arc<FileLock>);
+pub(super) struct Held_(Arc<FileLock>);
 
 impl Drop for Held_ {
     fn drop(&mut self) {
@@ -225,7 +225,7 @@ fn locks() -> &'static Mutex<HashMap<PathBuf, Arc<FileLock>>> {
 /// The lock of the file at `path` (its resolved path, lowercased: two servers of one process in one folder
 /// share it, and `Work` and `work` are one file on macOS and Windows), taken: waits for the holder. Locks nobody holds or waits for are dropped from the table as new ones are
 /// asked for.
-fn lock_file(path: &Path) -> Held_ {
+pub(super) fn lock_file(path: &Path) -> Held_ {
     let path = PathBuf::from(path.to_string_lossy().to_lowercase());
     let lock = {
         let mut table = relock(locks());
@@ -258,7 +258,7 @@ fn write_gate(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Res
 }
 
 /// The cache folder (`--slot-save-path`), resolved; a server with none refuses by name.
-fn root(state: &State) -> Result<CacheRoot, Refusal> {
+pub(super) fn root(state: &State) -> Result<CacheRoot, Refusal> {
     let Some(dir) = &state.slot_save_path else {
         return Err(Refusal::new(
             501,
@@ -324,7 +324,7 @@ fn case_twin(dir: &Path, file_name: &str) -> Option<String> {
 }
 
 /// What this server's cache files belong to; an engine with no cache file attached refuses by name.
-fn identity(state: &State) -> Result<Identity, Refusal> {
+pub(super) fn identity(state: &State) -> Result<Identity, Refusal> {
     state.cache_identity.clone().ok_or_else(|| {
         Refusal::new(
             501,
@@ -489,10 +489,10 @@ fn names_of(names: &[Value]) -> Result<Vec<String>, Refusal> {
 }
 
 /// What the engine thread hands the writer.
-struct Gathered {
-    items: Vec<Saveable>,
+pub(super) struct Gathered {
+    pub(super) items: Vec<Saveable>,
     /// States with no name, which a file does not keep.
-    unnamed: usize,
+    pub(super) unnamed: usize,
 }
 
 fn save_refusal(r: SaveRefused) -> (Refusal, Option<EngineError>) {
@@ -643,7 +643,7 @@ fn save_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Resu
 }
 
 /// The file, written on this thread from the shared host states.
-fn write_file(
+pub(super) fn write_file(
     root: &CacheRoot,
     file: &str,
     identity: Identity,
@@ -882,7 +882,6 @@ pub(super) fn load(state: &State, req: &Request, w: &mut TcpStream) -> io::Resul
     answer(w, req, r, 200)
 }
 
-#[allow(clippy::too_many_lines)]
 fn load_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Result<Value, Refusal> {
     write_gate(state, req, peer)?;
     let b = body(req).map_err(Refusal::from_api)?;
@@ -907,9 +906,22 @@ fn load_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Resu
             ));
         }
     };
+    load_file(state, &file, picked.as_deref(), overwrite)
+}
+
+/// What a load does once the request is read: the file `file` of the cache folder, its entries (`picked`
+/// by name, or all) put into the cache. The route's own steps, which the restart's restore runs as they are
+/// ([`super::restartcache`]).
+#[allow(clippy::too_many_lines)]
+pub(super) fn load_file(
+    state: &State,
+    file: &str,
+    picked: Option<&[String]>,
+    overwrite: bool,
+) -> Result<Value, Refusal> {
     let root = root(state)?;
     let server = identity(state)?;
-    let file_name = file_name_of(&file)?;
+    let file_name = file_name_of(file)?;
     let _lock = lock_file(&root.dir().join(&file_name));
 
     // 1. The file, its identity, its entries: the manifest only, no byte of any entry yet.
@@ -930,13 +942,13 @@ fn load_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Resu
         if let CacheError::IdentityMismatch { differs } = &e
             && let Some(d) = differs.iter().find(|d| d.field == "ctx")
         {
-            r.message.push_str(&ctx_remedy(d));
+            r.message.push_str(&ctx_remedy(d, server.ctx_grows));
         }
         return Err(r
             .with("file", identity_json(&manifest.identity))
             .with("server", identity_json(&server)));
     }
-    let picks: Vec<usize> = match &picked {
+    let picks: Vec<usize> = match picked {
         None => (0..manifest.entries.len()).collect(),
         Some(names) => names
             .iter()
@@ -1372,12 +1384,20 @@ fn delete_from(
 /// What follows a refusal that names `ctx` among its differences: the file's context and the
 /// server's, and the way out. A server started with no `--ctx-size` fits its context to the free
 /// memory of the start, so the same command can open two contexts on two days; the flag fixes it.
-fn ctx_remedy(d: &cachefile::Diff) -> String {
+/// `grows` is [`cachefile::Identity::ctx_grows`] of the server: its engine opens a state saved at a
+/// smaller context, so only a larger file's is refused.
+fn ctx_remedy(d: &cachefile::Diff, grows: bool) -> String {
+    let opens = if grows {
+        "a context at least as large as the one it was saved in"
+    } else {
+        "a context of the size it was saved in"
+    };
+    let or_more = if grows { " or more" } else { "" };
     format!(
-        ". A saved state opens only in a context of the size it was saved in (the engine checks it \
-         inside the state): the file holds {} positions of context and this server's slots hold {}. \
-         Start the server with --ctx-size {} (a server given none fits its context to what is free \
-         at the start, so it can differ from one start to the next), or save again",
+        ". A saved state opens only in {opens} (the engine checks it inside the state): the file \
+         holds {} positions of context and this server's slots hold {}. Start the server with \
+         --ctx-size {}{or_more} (a server given none fits its context to what is free at the \
+         start, so it can differ from one start to the next), or save again",
         d.file, d.server, d.file
     )
 }
@@ -1417,10 +1437,14 @@ mod tests {
             file: "4096".to_owned(),
             server: "2048".to_owned(),
         };
-        let m = super::ctx_remedy(&d);
+        let m = super::ctx_remedy(&d, false);
         assert!(m.contains("holds 4096 positions of context"), "{m}");
         assert!(m.contains("slots hold 2048"), "{m}");
-        assert!(m.contains("--ctx-size 4096"), "{m}");
+        assert!(m.contains("--ctx-size 4096 ("), "{m}");
+        assert!(m.contains("the size it was saved in"), "{m}");
+        let m = super::ctx_remedy(&d, true);
+        assert!(m.contains("--ctx-size 4096 or more ("), "{m}");
+        assert!(m.contains("at least as large"), "{m}");
     }
 
     /// A server with no cache folder answers its cache file routes 501 `cache_dir_not_set` in the words

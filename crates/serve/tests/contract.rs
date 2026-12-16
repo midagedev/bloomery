@@ -94,6 +94,30 @@ fn get(addr: SocketAddr, path: &str) -> Result<(u16, Value), String> {
     Ok((status, body))
 }
 
+/// One HTTP/1.0 POST of `body` to `path`, the status and the JSON answer.
+fn post(addr: SocketAddr, path: &str, body: &Value) -> (u16, Value) {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("a read timeout");
+    let body = body.to_string();
+    write!(
+        s,
+        "POST {path} HTTP/1.0\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("write");
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).expect("an answer");
+    let (head, body) = raw.split_once("\r\n\r\n").expect("a head");
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .expect("a status line");
+    (status, serde_json::from_str(body).expect("a JSON body"))
+}
+
 /// During the load every route answers 503 `loading`, in llama-server's error shape, naming the
 /// phase.
 fn assert_loading(addr: SocketAddr) {
@@ -323,4 +347,101 @@ fn hw_a_stop_request_during_the_load_ends_the_start_with_the_stopped_event_and_e
         assert_loading(addr_of(&bound));
         assert_stops_in_order(&mut mock, &lines, cause);
     }
+}
+
+/// The names of the named caches in a `GET /cache` listing.
+fn named(listing: &Value) -> Vec<String> {
+    listing["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|e| e["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// With a cache folder a stop keeps the cache and the next start reads it back, as processes: the stop prints a
+/// `cache_kept` event before its `stopped` event (the file written, the slot's tokens), and the start prints
+/// `cache_restored` before `ready`, with the same entry and tokens; `--no-keep-cache` reads and writes nothing and
+/// prints neither. A cache folder not given prints neither either.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_stop_keeps_the_cache_and_the_next_start_reads_it_back() {
+    let dir = std::env::temp_dir().join(format!("bloomery-contract-keep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let run = |extra: &[&str]| {
+        let mut command = Command::new(MOCK);
+        command.args(["--port", "0", "--mock-load-ms", "100", "--cache-ram", "64"]);
+        command.arg("--slot-save-path").arg(&dir).args(extra);
+        os::own_group(&mut command);
+        started(&mut command)
+    };
+    let cause = stop_causes()[stop_causes().len() - 1];
+
+    let (mut first, lines) = run(&[]);
+    let bound = next_event(&lines, "bound", Duration::from_secs(10));
+    let none = next_event(&lines, "cache_restored", Duration::from_secs(10));
+    assert_eq!(
+        (&none["ok"], &none["found"]),
+        (&json!(true), &json!(false)),
+        "no file yet: {none}"
+    );
+    next_event(&lines, "ready", Duration::from_secs(10));
+    let prompt = "the cat sat on the mat and the dog sat on the log and the ";
+    let (status, answer) = post(
+        addr_of(&bound),
+        "/completion",
+        &json!({"prompt": prompt, "n_predict": 4, "temperature": 0}),
+    );
+    assert_eq!(status, 200, "{answer}");
+    os::request_stop(first.0.id(), cause).expect("the stop request");
+    let kept = next_event(&lines, "cache_kept", Duration::from_secs(70));
+    assert_eq!(
+        (&kept["ok"], &kept["file"], &kept["entries"]),
+        (&json!(true), &json!("restart.bcache"), &json!(1)),
+        "{kept}"
+    );
+    let tokens = kept["tokens"].as_u64().expect("tokens");
+    assert!(
+        tokens > 0 && kept["bytes"].as_u64().unwrap_or(0) > 0,
+        "{kept}"
+    );
+    let stopped = next_event(&lines, "stopped", Duration::from_secs(10));
+    assert_eq!(stopped["exit"], 0, "{stopped}");
+    assert!(dir.join("restart.bcache").is_file(), "the file is there");
+    assert_eq!(first.0.wait().expect("wait").code(), Some(0));
+
+    let (mut second, lines) = run(&[]);
+    let bound = next_event(&lines, "bound", Duration::from_secs(10));
+    let back = next_event(&lines, "cache_restored", Duration::from_secs(10));
+    assert_eq!(
+        (
+            &back["ok"],
+            &back["found"],
+            &back["entries"],
+            &back["tokens"]
+        ),
+        (&json!(true), &json!(true), &json!(1), &json!(tokens)),
+        "{back}"
+    );
+    next_event(&lines, "ready", Duration::from_secs(10));
+    let (status, listing) = get(addr_of(&bound), "/cache").expect("/cache");
+    assert_eq!(status, 200, "{listing}");
+    assert_eq!(named(&listing), ["restart-slot-0"], "{listing}");
+    os::request_stop(second.0.id(), cause).expect("the stop request");
+    next_event(&lines, "cache_kept", Duration::from_secs(70));
+    next_event(&lines, "stopped", Duration::from_secs(10));
+    assert_eq!(second.0.wait().expect("wait").code(), Some(0));
+
+    let (mut off, lines) = run(&["--no-keep-cache"]);
+    let bound = next_event(&lines, "bound", Duration::from_secs(10));
+    next_event(&lines, "ready", Duration::from_secs(10));
+    let (_, listing) = get(addr_of(&bound), "/cache").expect("/cache");
+    assert_eq!(
+        named(&listing),
+        Vec::<String>::new(),
+        "the file is not read: {listing}"
+    );
+    assert_stops_in_order(&mut off, &lines, cause);
+    let _ = std::fs::remove_dir_all(&dir);
 }

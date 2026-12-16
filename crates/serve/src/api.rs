@@ -54,14 +54,16 @@
 //! `SIGTERM`, or a loopback `POST /shutdown` (bloomery's own), stops admitting
 //! work, ends the engine thread between its engine calls, and exits 0 after
 //! one stderr line naming the cause; a second signal terminates at once. The
-//! stop's one owner is [`End::Shutdown`]'s path through [`wait_end`].
+//! stop's one owner is [`End::Shutdown`]'s path through [`wait_end`]. With a cache folder
+//! (`--slot-save-path`) the engine thread first writes the slots' states and the named caches to the one file the
+//! next start reads back before `ready` ([`restartcache`]).
 
 use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -151,6 +153,10 @@ mod response_store;
 /// own steps.
 #[path = "responses.rs"]
 mod responses;
+/// The cache kept across a restart: written at the orderly stop and read before `ready`, a child of this module
+/// so it runs the cache routes' own steps ([`cachestore`]).
+#[path = "restartcache.rs"]
+pub(crate) mod restartcache;
 /// `"scores": true` on the chat routes: the probability of each option at an enum decision, and
 /// `/v1/systemone`'s shared owner of them.
 #[path = "scores.rs"]
@@ -344,6 +350,9 @@ pub struct Server {
     /// The placement's word the `ready` event names, when a seat says one
     /// ([`Server::with_place`]).
     place: Option<String>,
+    /// Whether a server with a cache folder keeps its cache across a restart ([`restartcache`]); on unless
+    /// [`Server::with_cache_keep`] turns it off.
+    keep: bool,
 }
 
 /// The slot count `slots` asks of `engine`, or why it cannot be served.
@@ -547,6 +556,7 @@ impl Server {
                 .schema_jump(slots.schema_jump)
                 .with_cache_ttl(slots.cache_ttl),
             place: None,
+            keep: true,
         })
     }
 
@@ -560,6 +570,17 @@ impl Server {
     #[must_use]
     pub fn with_place(mut self, place: impl Into<String>) -> Server {
         self.place = Some(place.into());
+        self
+    }
+
+    /// The server with the keep of its cache across a restart on (`true`, what a server with a cache folder
+    /// does unless told otherwise) or off: on, the orderly stop writes every slot's state and every named cache
+    /// to `restart.bcache` in the cache folder, and the start reads it back before `ready`
+    /// ([`restartcache`]); off, neither happens and one line says so. A server with no cache folder keeps
+    /// nothing either way.
+    #[must_use]
+    pub fn with_cache_keep(mut self, on: bool) -> Server {
+        self.keep = on;
         self
     }
 
@@ -663,19 +684,31 @@ impl Server {
             state,
             slot,
             place: _,
+            keep,
         } = self;
         let shared = Arc::clone(&state.shared);
         // Stated before the thread runs: a read the moment the server is
         // spawned (`/metrics`' `cache_ttl_seconds`, `GET /cache`) finds the
         // policy, not the zero the counters start at.
         worker::announce(&slot, &shared);
+        // Set before the engine thread runs: the stop's keep reads it there.
+        if let Some(plan) = restartcache::Plan::of(&state, keep) {
+            let _ = shared.keep.set(plan);
+        }
         thread::Builder::new()
             .name("serve-engine".to_owned())
             .spawn(move || worker::serve(slot, shared))
             .map_err(|e| {
                 io::Error::new(e.kind(), format!("cannot start the engine thread: {e}"))
             })?;
+        // The cache the last stop kept is put back before the listener serves a request, so `ready`
+        // (printed after) means the restart's state is in. A refusal is a line and an empty cache.
+        if let Some(plan) = state.shared.keep.get() {
+            restartcache::restore(&state, plan);
+        }
         let conn_state = Arc::clone(&state);
+        #[cfg(test)]
+        testserve::end_with_thread(listener.stopper());
         let ended = listener.serve(move |stream| {
             keep_alive(
                 stream,
@@ -714,25 +747,29 @@ impl Server {
             Ok(s) => s,
             Err(e) => return ServeError::Io(e),
         };
-        event::emit(&event::Event::Ready {
-            url: &url,
-            model: &state.alias,
-            ctx: state.info.ctx_max as u64,
-            slots: state.parallel as u64,
-            place: place.as_deref(),
-        });
-        let live = match addr {
-            Ok(addr) => crate::live::keys().then_some(addr),
-            Err(e) => {
-                eprintln!("bloomery-serve: live view: the address: {e}");
-                None
+        // A stop request that came while the start ran (the signals are this server's from before it) has begun
+        // the orderly stop already, and the engine thread is leaving: a server that is ending says no `ready`.
+        if relock(&state.shared.stopping).is_none() {
+            event::emit(&event::Event::Ready {
+                url: &url,
+                model: &state.alias,
+                ctx: state.info.ctx_max as u64,
+                slots: state.parallel as u64,
+                place: place.as_deref(),
+            });
+            let live = match addr {
+                Ok(addr) => crate::live::keys().then_some(addr),
+                Err(e) => {
+                    eprintln!("bloomery-serve: live view: the address: {e}");
+                    None
+                }
+            };
+            if !crate::screen::draw(live.is_some()) && live.is_some() {
+                crate::screen::live_hint();
             }
-        };
-        if !crate::screen::draw(live.is_some()) && live.is_some() {
-            crate::screen::live_hint();
-        }
-        if let Some(addr) = live {
-            start_live(&state, addr);
+            if let Some(addr) = live {
+                start_live(&state, addr);
+            }
         }
         // `state` holds a sender, so the channel cannot close while we wait.
         match wait_end(&ended, state.fatal_linger) {
@@ -741,7 +778,11 @@ impl Server {
                 emit_stopped(&e);
                 e
             }
-            Ended::Stop(cause) => exit_shutdown(&cause, |bound| state.shared.wait_stop(bound)),
+            Ended::Stop(cause) => {
+                exit_shutdown(&cause, state.shared.keep.get().is_some(), |bound| {
+                    state.shared.wait_stop(bound)
+                })
+            }
         }
     }
 
@@ -1128,9 +1169,15 @@ impl Drop for Permit {
 /// through `serve` ([`admit`]). An `accept` that fails while the listener
 /// stands is a named line on stderr and the loop goes on
 /// ([`after_accept_error`]); a listener that no longer stands is sent on `end`
-/// and ends the loop. Every server of the crate accepts here.
-pub(crate) fn accept<F>(listener: TcpListener, end: mpsc::Sender<End>, serve: F)
-where
+/// and ends the loop, and so does `stop` once it is set: the loop returns at
+/// the next connection it takes, serves none after and drops the socket
+/// (`crate::listener::AcceptStop`). Every server of the crate accepts here.
+pub(crate) fn accept<F>(
+    listener: TcpListener,
+    end: mpsc::Sender<End>,
+    stop: Arc<AtomicBool>,
+    serve: F,
+) where
     F: Fn(TcpStream) + Send + Sync + 'static,
 {
     let port = listener.local_addr().map_or(0, |a| a.port());
@@ -1140,6 +1187,9 @@ where
     thread::spawn(move || {
         let mut repeats = 0;
         for conn in listener.incoming() {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
             match conn {
                 Ok(stream) => {
                     repeats = 0;
@@ -1353,6 +1403,9 @@ pub(crate) enum Waited {
     Loop,
     /// This many answers were still being written when the bound ran out.
     Answers(usize),
+    /// The engine thread's loop left in time and the save of the cache the next start reads
+    /// ([`restartcache`]) was still being written when its own bound ran out.
+    Keep,
 }
 
 /// The orderly stop's last act, the one owner of the process's exit: the
@@ -1368,11 +1421,11 @@ pub(crate) enum Waited {
 /// wait that ran out, the engine thread or an answer can still be inside a
 /// driver call, and the driver torn down beside it can corrupt the heap: the
 /// process then ends at once, stdout flushed first.
-pub(crate) fn exit_shutdown(cause: &Stop, wait: impl FnOnce(Duration) -> Waited) -> ! {
+pub(crate) fn exit_shutdown(cause: &Stop, keeps: bool, wait: impl FnOnce(Duration) -> Waited) -> ! {
     crate::live::restore();
     let waited = wait(ENGINE_STOP);
     let ended = waited == Waited::Done;
-    eprintln!("{}", stop_line(cause, waited));
+    eprintln!("{}", stop_line(cause, waited, keeps));
     event::emit(&event::Event::Stopped {
         cause: match cause {
             Stop::Sigint | Stop::Sigterm => event::Cause::Signal,
@@ -1391,13 +1444,27 @@ pub(crate) fn exit_shutdown(cause: &Stop, wait: impl FnOnce(Duration) -> Waited)
 
 /// The stop's stderr line: its cause, and what the wait left undone when
 /// [`ENGINE_STOP`] ran out first.
-pub(crate) fn stop_line(cause: &Stop, waited: Waited) -> String {
+///
+/// `keeps` is whether the server keeps its cache across a restart ([`restartcache`]): a wait that ran out then says
+/// that the cache was not kept, and that the file of the stop before it stays.
+pub(crate) fn stop_line(cause: &Stop, waited: Waited, keeps: bool) -> String {
     let s = ENGINE_STOP.as_secs();
     let tail = match waited {
+        Waited::Loop if keeps => format!(
+            "; the engine thread did not end within {s} s; cache not kept: no slot's state was read, \
+             and {} stays as the stop before it left it",
+            restartcache::Plan::file_name()
+        ),
         Waited::Loop => format!("; the engine thread did not end within {s} s"),
         Waited::Answers(n) => {
             format!("; {n} answer(s) were still being written at the {s} s bound")
         }
+        Waited::Keep => format!(
+            "; cache not kept: the save was still running at its {} s bound, and {} stays as the \
+             stop before it left it",
+            restartcache::SAVE_BOUND.as_secs(),
+            restartcache::Plan::file_name()
+        ),
         Waited::Done => String::new(),
     };
     format!("bloomery-serve: shutdown ({cause}){tail}")
@@ -11606,7 +11673,7 @@ mod tests {
                 "the loop was inside the call the stop arrived in"
             );
             assert_eq!(
-                stop_line(&Stop::Sigint, waited),
+                stop_line(&Stop::Sigint, waited, false),
                 "bloomery-serve: shutdown (SIGINT); the engine thread did not end within 5 s"
             );
             drop(go);
@@ -11988,7 +12055,7 @@ mod tests {
             let waited = sh.wait_stop(BOUND);
             assert_eq!(waited, Waited::Answers(1), "an answer was being written");
             assert_eq!(
-                stop_line(&Stop::Sigint, waited),
+                stop_line(&Stop::Sigint, waited, false),
                 "bloomery-serve: shutdown (SIGINT); 1 answer(s) were still being written at \
                  the 5 s bound"
             );
@@ -11996,7 +12063,7 @@ mod tests {
             let waited = sh.wait_stop(BOUND);
             assert_eq!(waited, Waited::Done, "the answer was written");
             assert_eq!(
-                stop_line(&Stop::Sigint, waited),
+                stop_line(&Stop::Sigint, waited, false),
                 "bloomery-serve: shutdown (SIGINT)"
             );
         }
@@ -12025,7 +12092,7 @@ mod tests {
                     "answers" => Waited::Answers(1),
                     other => panic!("no wait ends as {other}"),
                 };
-                exit_shutdown(&Stop::Sigterm, |_| waited);
+                exit_shutdown(&Stop::Sigterm, false, |_| waited);
             }
             let exe = std::env::current_exe().expect("the test binary");
             for (case, torn_down) in [("done", true), ("loop", false), ("answers", false)] {

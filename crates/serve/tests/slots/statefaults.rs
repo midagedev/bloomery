@@ -236,6 +236,7 @@ fn identity() -> Identity {
         digest: format!("sha256:{}", "0".repeat(64)),
         shards: Vec::new(),
         ctx: 64,
+        ctx_grows: false,
         encoder: None,
         state_format: "statefaults-v1".to_owned(),
     }

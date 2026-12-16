@@ -12,6 +12,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use serde_json::{Value, json};
@@ -151,6 +152,37 @@ pub struct Listener {
     /// Where the accept loop reports its end, which the server's own failures share.
     end: mpsc::Sender<End>,
     ended: mpsc::Receiver<End>,
+    /// Set to end the accept loop ([`Listener::stopper`]): the loop returns at the next connection it
+    /// takes and drops the socket. Nothing in a running server sets it.
+    stop: Arc<AtomicBool>,
+}
+
+/// What ends a listener's accept loop when it is dropped: the loop's `stop` flag is set and one
+/// connection to its own address wakes the loop out of its `accept`, so the loop returns and the
+/// socket closes. The in-crate tests' servers hold one on the thread that started them
+/// ([`crate::api`] `testserve`), so a test's server does not keep its descriptor to the end of the
+/// suite; a server a process runs has none.
+#[cfg(test)]
+pub(crate) struct AcceptStop {
+    stop: Arc<AtomicBool>,
+    addr: SocketAddr,
+}
+
+#[cfg(test)]
+impl Drop for AcceptStop {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut addr = self.addr;
+        if addr.ip().is_unspecified() {
+            addr.set_ip(if addr.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            });
+        }
+        // A failed connect means the loop is already gone.
+        let _ = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1));
+    }
 }
 
 impl Listener {
@@ -166,6 +198,7 @@ impl Listener {
             gate: Arc::new(Gate::new()),
             end,
             ended,
+            stop: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -198,6 +231,15 @@ impl Listener {
         Progress(Arc::clone(&self.gate))
     }
 
+    /// The handle that ends this listener's accept loop when it is dropped ([`AcceptStop`]).
+    #[cfg(test)]
+    pub(crate) fn stopper(&self) -> AcceptStop {
+        AcceptStop {
+            stop: Arc::clone(&self.stop),
+            addr: self.local,
+        }
+    }
+
     /// The channel the server's end is reported on: the accept loop's failure and the server's own.
     pub(crate) fn end(&self) -> mpsc::Sender<End> {
         self.end.clone()
@@ -207,9 +249,14 @@ impl Listener {
     fn accepting(&mut self) {
         if let Some(socket) = self.socket.take() {
             let gate = Arc::clone(&self.gate);
-            accept(socket, self.end.clone(), move |stream| {
-                gate.connection(stream);
-            });
+            accept(
+                socket,
+                self.end.clone(),
+                Arc::clone(&self.stop),
+                move |stream| {
+                    gate.connection(stream);
+                },
+            );
         }
     }
 
