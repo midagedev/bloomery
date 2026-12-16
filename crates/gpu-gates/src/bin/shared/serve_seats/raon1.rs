@@ -8,7 +8,7 @@
 //!     bloomery-serve --model raon1 [-m PATH | --hf <repo>[:<quant>]]
 //!                    [--host 127.0.0.1] [--port 8080] [--ctx C] [--alias NAME]
 //!                    [--chat-template-file PATH] [--place W] [--plan]
-//!                    [--queue-depth Q] [--slot-save-path DIR]
+//!                    [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
 //!                    [--api-key KEY] [--api-key-file FNAME]
 //!
 //! The flags are the nemotron seat's, read the same way: the model's first
@@ -111,7 +111,7 @@ const NAME: &str = "bloomery-serve-raon1";
 
 const USAGE: &str = "usage: bloomery-serve --model raon1 [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
-                     [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] \
+                     [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] \
                      [--api-key KEY] [--api-key-file FNAME]";
 

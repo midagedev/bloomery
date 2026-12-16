@@ -311,6 +311,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     )
     .map_err(|e| format!("{}: {e}", path.display()))?;
     let cache_ttl = a.cache_ttl();
+    let cache_keep = a.cache_keep();
     let server = bind_server(
         engine,
         Listen {
@@ -328,6 +329,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             side: None,
             script_filter: a.script_filter,
             cache_ttl,
+            cache_keep,
         },
     )?
     // The seat refuses `--embd-model`, `--embd-hf` and `--slot-save-path` ([`parse`], [`run`]), so

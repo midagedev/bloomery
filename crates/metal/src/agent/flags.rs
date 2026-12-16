@@ -36,7 +36,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             [--api-key KEY] [--api-key-file F]
                             [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]
                             [--output-lang-gloss on|off] [--checkpoint-budget SIZE] [--cache-ttl SECONDS]
-                            [--cache-ram MIB] [--slot-save-path DIR] [--parallel N]
+                            [--cache-ram MIB] [--slot-save-path DIR] [--no-keep-cache] [--parallel N]
                             [--draft lookup | --draft mtp [--mtp SIDECAR]]
                             [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
                             | --support [--json] | --version
@@ -80,6 +80,8 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             is held whole: a request restores all of it or none of it
   --slot-save-path DIR      the directory POST /cache/save and /cache/load and the slot actions keep files in
                             (it must exist; every family whose session keeps a byte form of its sequence)
+  --no-keep-cache           with --slot-save-path, do not write the cache to restart.bcache at the stop and
+                            do not read it back at the start (default: kept)
   --cache-ttl SECONDS       drop a cached sequence and the one the idle slot holds after SECONDS without a
                             request; the next request prefills again; 0, the default, keeps them until room
                             is needed or another request replaces them
@@ -560,6 +562,9 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
             s if flag::SCRIPT.contains(&s) => script.add(f, &val()?).map_err(usage)?,
             c if flag::CACHE.contains(&c) => a.cache.add(f, &val()?).map_err(usage)?,
             "--slot-save-path" => a.slot_save_path = Some(val()?.into()),
+            flag::NO_KEEP_CACHE => {
+                a.cache.take_keep(f);
+            }
             "--parallel" | "-np" => {
                 a.parallel = match flag::number(f, &val()?).map_err(usage)? {
                     0 => return Err(usage(format!("{f} 0: at least one slot"))),
@@ -593,6 +598,9 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
     a.image_bounds = image.bounds();
     a.script_filter = script.finish().map_err(usage)?;
     a.cache.refuse(NAME, OWNS).map_err(usage)?;
+    a.cache
+        .hold_keep(a.slot_save_path.is_some())
+        .map_err(usage)?;
     if !model.is_empty() {
         a.model = Some(
             model_arg::named(&model, PATH_FLAGS, None, "-m PATH or --hf REPO").map_err(usage)?,
@@ -983,6 +991,32 @@ mod tests {
         for flag in serve::flag::CACHE {
             assert!(USAGE.contains(flag), "{flag} is in the usage");
         }
+    }
+
+    /// `--no-keep-cache` takes no value (the flag after it is its own, and the agent scan leaves it
+    /// in the arguments), turns the keep of the cache across a restart off, is refused by name
+    /// with no `--slot-save-path` (it would turn off nothing), and is in the usage. Mutants: the
+    /// flag taking the next argument as its value, the keep left on, the refusal skipped, the
+    /// usage line left out.
+    #[test]
+    fn no_keep_cache_turns_the_keep_off_and_needs_the_folder() {
+        assert!(
+            parsed("--slot-save-path /d").unwrap().cache.keeps(),
+            "on by default"
+        );
+        let a = parsed("--slot-save-path /d --no-keep-cache --port 7").unwrap();
+        assert!(!a.cache.keeps());
+        assert_eq!(a.port, 7, "the flag after it is its own");
+        let e = parsed("--no-keep-cache").unwrap_err();
+        assert!(
+            e.message.contains("--no-keep-cache") && e.message.contains("--slot-save-path"),
+            "{}",
+            e.message
+        );
+        let (agent, rest) = take_agent(&line("--no-keep-cache --json")).expect("taken");
+        assert!(agent.json, "--json is a flag of its own");
+        assert_eq!(rest, line("--no-keep-cache"));
+        assert!(USAGE.contains(serve::flag::NO_KEEP_CACHE), "in the usage");
     }
 
     /// The model flags: `-m`, `--model-file` and `--hf` name the model once, none leaves it to a

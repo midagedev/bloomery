@@ -135,6 +135,11 @@ pub struct Listen<'a> {
     /// policy its flags were held against ([`HoldsCache::cache_ttl`]), so a seat that parses the
     /// flag cannot leave it out.
     pub cache_ttl: Option<std::time::Duration>,
+    /// Whether a server with `--slot-save-path` keeps its cache across a restart (off by
+    /// `--no-keep-cache`, [`serve::cachepolicy::CachePolicy::keeps`]). Every seat gives it from
+    /// the cache policy its flags were held against ([`HoldsCache::cache_keep`]), as it gives the
+    /// time to live; with no folder it keeps nothing either way.
+    pub cache_keep: bool,
 }
 
 /// The server over a seat's `engine` (a [`SeatEngine`], or any other
@@ -172,6 +177,7 @@ pub fn bind_server<E: Engine + 'static>(engine: E, l: Listen<'_>) -> Result<Serv
         None => server,
     }
     .with_starts(STARTS)
+    .with_cache_keep(l.cache_keep)
     .with_sampling_defaults(sampling);
     let server = match l.script_filter {
         Some(f) => server.with_script_filter(f),
@@ -585,6 +591,12 @@ pub trait HoldsCache {
     fn cache_ttl(&self) -> Option<std::time::Duration> {
         self.cache().ttl()
     }
+
+    /// Whether the seat's server keeps its cache across a restart: `false` under
+    /// `--no-keep-cache` ([`Listen::cache_keep`]).
+    fn cache_keep(&self) -> bool {
+        self.cache().keeps()
+    }
 }
 
 impl HoldsCache for SeatFlags {
@@ -719,6 +731,10 @@ impl SeatFlags {
                 a.plan_only = true;
                 continue;
             }
+            // `--no-keep-cache` has no value.
+            if a.cache.take_keep(flag) {
+                continue;
+            }
             let v = it
                 .next()
                 .ok_or_else(|| format!("{flag} needs a value, or is unknown: {usage}"))?;
@@ -756,6 +772,7 @@ impl SeatFlags {
         a.template_file.check()?;
         a.script_filter = script.finish()?;
         check_slot_ctx(a.ctx, a.parallel)?;
+        a.cache.hold_keep(a.slot_save_path.is_some())?;
         let seat = serve::cachepolicy::seat_word(usage).unwrap_or("this");
         hold_cache(seat, &a.cache, took_ram)?;
         Ok(a)
@@ -811,6 +828,7 @@ impl SeatFlags {
         side: Option<SideEngine>,
     ) -> Result<Server, GateError> {
         let cache_ttl = self.cache_ttl();
+        let cache_keep = self.cache_keep();
         let SeatFlags {
             host,
             port,
@@ -838,6 +856,7 @@ impl SeatFlags {
                 side,
                 script_filter,
                 cache_ttl,
+                cache_keep,
             },
         )
     }
@@ -982,6 +1001,12 @@ impl<T: HoldsCache> CheckedSeat<T> {
     /// slots start with, read before the model is fetched.
     pub fn cache_ttl(&self) -> Option<std::time::Duration> {
         self.args.cache_ttl()
+    }
+
+    /// Whether the checked flags keep the cache across a restart ([`HoldsCache::cache_keep`]):
+    /// what the seat's server starts with, read before the model is fetched.
+    pub fn cache_keep(&self) -> bool {
+        self.args.cache_keep()
     }
 }
 
@@ -1281,6 +1306,7 @@ pub fn cache_identity(
         digest: d.digest,
         shards: d.shard_bytes,
         ctx,
+        ctx_grows: false,
         encoder: None,
         state_format: state_format.to_owned(),
     })
@@ -5661,6 +5687,52 @@ mod tests {
         );
     }
 
+    /// `--no-keep-cache` is one flag of the common parse, with no value: the keep is on unless it is given and
+    /// `--slot-save-path` is, the flag with no folder is refused by name (a flag that did nothing), and the
+    /// next argument after it is the next flag. Mutants: the flag read as a value-taking one (`--cache-ttl` taken
+    /// as its value), the folder check dropped, the keep read from the wrong field.
+    #[test]
+    fn the_common_flags_take_no_keep_cache_with_no_value_and_hold_it_against_the_folder() {
+        use super::{HoldsCache, SeatFlags};
+        let _note = crate::start::slot_note_tests();
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            SeatFlags::parse(&args, "usage", |_, _| Ok(false))
+        };
+        assert!(
+            parse(&[]).expect("unset").cache_keep(),
+            "no folder, no flag"
+        );
+        assert!(
+            parse(&["--slot-save-path", "/slots"])
+                .expect("a folder")
+                .cache_keep(),
+            "a folder keeps by default"
+        );
+        let off = parse(&[
+            "--slot-save-path",
+            "/slots",
+            "--no-keep-cache",
+            "--cache-ttl",
+            "5",
+        ])
+        .expect("the flag with a folder");
+        assert!(!off.cache_keep());
+        assert_eq!(
+            off.cache_ttl(),
+            Some(std::time::Duration::from_secs(5)),
+            "the flag took no value"
+        );
+        let Err(e) = parse(&["--no-keep-cache"]) else {
+            panic!("--no-keep-cache with no folder was taken");
+        };
+        assert!(
+            e.to_string()
+                .starts_with("--no-keep-cache: there is no --slot-save-path"),
+            "{e}"
+        );
+    }
+
     /// `--checkpoint-budget` and `BLOOMERY_CKPT_BUDGET` read bytes as the lever's kind does, the
     /// grammar the start checks the variable by (`bloomery_levers::parse_bytes`, `Kind::Bytes`): a
     /// value the kind takes and the budget's own read does not ends the first price read, not the
@@ -5948,6 +6020,7 @@ mod tests {
                 side: None,
                 script_filter: None,
                 cache_ttl: None,
+                cache_keep: true,
             },
         )
         .expect("bind")
@@ -6021,6 +6094,7 @@ mod tests {
                     side: None,
                     script_filter: None,
                     cache_ttl: flags.cache_ttl(),
+                    cache_keep: flags.cache_keep(),
                 },
             )
             .expect("bind")

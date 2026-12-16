@@ -3270,6 +3270,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // The seat's own slots are the engine's: the seat made them at its open,
     // and the server steps them together.
     let cache_ttl = a.cache_ttl();
+    let cache_keep = a.cache_keep();
     let server = bind_server(
         engine,
         Listen {
@@ -3287,6 +3288,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             side,
             script_filter: a.script_filter,
             cache_ttl,
+            cache_keep,
         },
     )?
     // The seat's parser takes the side seat's flags but no `--slot-save-path`.

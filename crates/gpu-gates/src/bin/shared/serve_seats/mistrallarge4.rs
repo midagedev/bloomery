@@ -7,7 +7,7 @@
 //!                    [--host 127.0.0.1] [--port 8080] [--ctx C] [--alias NAME]
 //!                    [--chat-template-file PATH] [--place W] [--plan]
 //!                    [--parallel N] [--slot-ctx S] [--cache-ram MIB] [--queue-depth Q]
-//!                    [--slot-save-path DIR] [--api-key KEY] [--api-key-file FNAME]
+//!                    [--slot-save-path DIR] [--no-keep-cache] [--api-key KEY] [--api-key-file FNAME]
 //!                    [--mmproj FILE] [--image-min-tokens N] [--image-max-tokens N]
 //!
 //! The server takes `-m`/`--hf` out before this seat parses (its module doc); `--ctx-size` and
@@ -192,7 +192,7 @@ const NAME: &str = "bloomery-serve-mistrallarge4";
 const USAGE: &str = "usage: bloomery-serve --model mistrallarge4 [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--parallel N] [--slot-ctx S] [--cache-ram MIB] \
-                     [--queue-depth Q] [--slot-save-path DIR] [--output-lang LANG] \
+                     [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] \
                      [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--api-key KEY] \
                      [--api-key-file FNAME] [--mmproj FILE] [--image-min-tokens N] \
                      [--image-max-tokens N]";

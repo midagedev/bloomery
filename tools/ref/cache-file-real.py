@@ -6,8 +6,10 @@
     python3 tools/ref/cache-file-real.py <out dir> <model file> [--seat WORD] [--ctx-size N] [--prompt-ids N] [--n-predict N]
     python3 tools/ref/cache-file-real.py --self-test        (a stub server; runs anywhere)
 
-The server is `bloomery-serve --model <seat, default qwen38> -m <model file> --ctx-size N --parallel 1 --slot-save-path <out>/save`, every lever
-unset (the serving defaults) and the one flag the routes need, --slot-save-path. What the script does:
+The server is `bloomery-serve --model <seat, default qwen38> -m <model file> --ctx-size N --parallel 1 --slot-save-path <out>/save --no-keep-cache`, every
+lever unset (the serving defaults) and the one flag the routes need, --slot-save-path. --no-keep-cache turns the restart keep off
+(a stop with --slot-save-path writes restart.bcache and the next start reads it back by default): this script saves and loads its own
+file by name, and a kept cache of server A's stop would sit in server B's cache before its /cache/load. What the script does:
 
   server A  a document of --prompt-ids ids (default 8192) as ids, one token asked (the slot holds the document and
             nothing else), POST /cache/save {slot, name} into <out>/save, then the document plus a short question as one
@@ -194,7 +196,7 @@ def run(out, model, ctx, prompt_ids, n_predict, seat="qwen38"):
     os.makedirs(save)
     env = dict(os.environ)
     env.setdefault("BLOOMERY_GATE_BOUND", "3000")
-    args = ["--model", seat, "-m", model, "--ctx-size", str(ctx), "--parallel", "1", "--slot-save-path", save]
+    args = ["--model", seat, "-m", model, "--ctx-size", str(ctx), "--parallel", "1", "--slot-save-path", save, "--no-keep-cache"]
     facts, verdicts = {}, {}
 
     a = Server(out, "A", args, env)

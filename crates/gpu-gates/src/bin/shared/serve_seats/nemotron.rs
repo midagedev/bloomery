@@ -11,7 +11,7 @@
 //!     bloomery-serve --model nemotron [-m PATH | --hf <repo>[:<quant>]]
 //!                    [--host 127.0.0.1] [--port 8080] [--ctx C] [--alias NAME]
 //!                    [--chat-template-file PATH] [--place W] [--plan]
-//!                    [--queue-depth Q] [--slot-save-path DIR]
+//!                    [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
 //!                    [--api-key KEY] [--api-key-file FNAME]
 //!
 //! The server takes `-m`/`--hf` out before this seat parses (its module
@@ -150,7 +150,7 @@ const NAME: &str = "bloomery-serve-nemotron";
 
 const USAGE: &str = "usage: bloomery-serve --model nemotron [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
-                     [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] \
+                     [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] \
                      [--api-key KEY] [--api-key-file FNAME]";
 

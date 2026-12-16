@@ -5,7 +5,7 @@
 //! one-binary server).
 //!
 //!     [--host 127.0.0.1] [--port 8080] [--place a|gate|bp|<stage>[+<tier>…]] [--ctx C]
-//!     [--alias NAME] [--cache-ram MIB] [--slot-save-path DIR] [--chat-template-file PATH]
+//!     [--alias NAME] [--cache-ram MIB] [--slot-save-path DIR] [--no-keep-cache] [--chat-template-file PATH]
 //!     [--prefill batch|steps] [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--plan]
 //!     [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
 //!
@@ -324,7 +324,7 @@ const WHAT: &str = "bloomery-serve-glm";
 
 const USAGE: &str = "usage: bloomery-serve [--model glm] [--host H] [--port P] \
                      [--place a|gate|bp|<stage>[+<tier>…]] \
-                     [--ctx C] [--alias NAME] [--cache-ram MIB] [--slot-save-path DIR] \
+                     [--ctx C] [--alias NAME] [--cache-ram MIB] [--slot-save-path DIR] [--no-keep-cache] \
                      [--chat-template-file PATH] [--prefill batch|steps] [--parallel N|auto] \
                      [--slot-ctx S] [--queue-depth Q] [--plan] [--mmproj FILE | --no-mmproj] \
                      [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
@@ -797,6 +797,10 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
             a.plan_only = true;
             continue;
         }
+        // `--no-keep-cache` has no value.
+        if a.cache.take_keep(flag) {
+            continue;
+        }
         if a.vision.take(flag, &mut it)? {
             continue;
         }
@@ -833,6 +837,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
     a.script_filter = script.finish()?;
+    a.cache.hold_keep(a.slot_save_path.is_some())?;
     // The seat keeps a prompt cache: `--cache-ram` is its budget; the other cache flags are held
     // against the GLM support row (checkpoints, no K/V floor).
     bloomery_gpu_gates::bind::hold_cache("glm", &a.cache, true)?;
@@ -1202,6 +1207,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // server selects and steps them together (the engine declares its
     // per-slot draft), no turns and no park.
     let cache_ttl = a.cache_ttl();
+    let cache_keep = a.cache_keep();
     let server = bind_server(
         engine,
         Listen {
@@ -1219,6 +1225,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             side,
             script_filter: a.script_filter,
             cache_ttl,
+            cache_keep,
         },
     )?;
     Record::new(&record::LISTENING_GLM)

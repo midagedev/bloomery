@@ -206,10 +206,18 @@ use serve::ServeError;
 pub type Run = fn(&[String], &side_seat::Flags) -> Result<ServeError, GateError>;
 
 /// A generative seat's `check` before the fetch: the arguments, whether the levers are read, and whether the
-/// model comes from a `--hf` repo. `Ok` carries the cache time to live (`--cache-ttl`) the seat's slots
-/// would start with ([`bloomery_gpu_gates::bind::HoldsCache::cache_ttl`]), the one fact of the parse a
-/// test of the seats reads.
-pub type Check = fn(&[String], bool, bool) -> Result<Option<std::time::Duration>, GateError>;
+/// model comes from a `--hf` repo. `Ok` carries the two facts of the parse a test of the seats reads
+/// ([`Asked`]).
+pub type Check = fn(&[String], bool, bool) -> Result<Asked, GateError>;
+
+/// What a seat's checked flags ask of its server: the cache time to live (`--cache-ttl`) its slots would
+/// start with ([`bloomery_gpu_gates::bind::HoldsCache::cache_ttl`]) and whether it keeps its cache across a
+/// restart (`--no-keep-cache` turns it off, [`bloomery_gpu_gates::bind::HoldsCache::cache_keep`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub ttl: Option<std::time::Duration>,
+    pub keep: bool,
+}
 
 /// How a seat picks its files.
 pub enum Serves {
@@ -257,7 +265,12 @@ macro_rules! seat {
             serves: $serves,
             models: &$models,
             run: $m::run,
-            check: |args, read, _| $m::check(args, read).map(|c| c.cache_ttl()),
+            check: |args, read, _| {
+                $m::check(args, read).map(|c| Asked {
+                    ttl: c.cache_ttl(),
+                    keep: c.cache_keep(),
+                })
+            },
         }
     };
     ($m:ident, source, $word:literal, $serves:expr, $models:expr) => {
@@ -266,7 +279,12 @@ macro_rules! seat {
             serves: $serves,
             models: &$models,
             run: $m::run,
-            check: |args, read, from_repo| $m::check(args, read, from_repo).map(|c| c.cache_ttl()),
+            check: |args, read, from_repo| {
+                $m::check(args, read, from_repo).map(|c| Asked {
+                    ttl: c.cache_ttl(),
+                    keep: c.cache_keep(),
+                })
+            },
         }
     };
 }
@@ -615,11 +633,63 @@ mod tests {
                     Some(Duration::from_secs(7)),
                 ),
             ] {
-                match ttl(args) {
+                match ttl(args).map(|asked| asked.ttl) {
                     Ok(got) if got == want => {}
                     other => bad.push(format!(
                         "{word}: {args:?} reaches the seat's slots as {other:?}, want {want:?}"
                     )),
+                }
+            }
+            // --no-keep-cache: a flag with no value that turns the restart keep off, listed exactly when
+            // the usage lists the folder the keep needs; held against the folder by name (never an
+            // unknown argument, never a silent no-op), and given to the seat's server as `keep`.
+            let folder = help.contains("--slot-save-path");
+            if help.contains(serve::flag::NO_KEEP_CACHE) != folder {
+                bad.push(format!(
+                    "{word}: the usage lists --no-keep-cache exactly when it lists --slot-save-path \
+                     ({folder}):\n{help}"
+                ));
+            }
+            // A seat with no folder refuses it as the argument it does not know (the flag's name in the
+            // refusal); a seat with the folder holds it against the folder, in the common words.
+            match run(&[serve::flag::NO_KEEP_CACHE]) {
+                Ok(_) => bad.push(format!(
+                    "{word}: --no-keep-cache with no --slot-save-path is taken, want a refusal"
+                )),
+                Err(e) if folder && !e.starts_with(&serve::flag::no_keep_without_folder()) => {
+                    bad.push(format!(
+                        "{word}: --no-keep-cache with no --slot-save-path: want the folder's refusal, got {e}"
+                    ));
+                }
+                Err(e) if !e.contains(serve::flag::NO_KEEP_CACHE) => bad.push(format!(
+                    "{word}: --no-keep-cache with no --slot-save-path: the refusal does not name the flag: {e}"
+                )),
+                Err(_) => {}
+            }
+            if folder {
+                let with = |extra: &[&str]| {
+                    let mut args = vec!["--slot-save-path", "/slots"];
+                    args.extend_from_slice(extra);
+                    run(&args).map(|asked| asked.keep)
+                };
+                if with(&[]) != Ok(true) {
+                    bad.push(format!(
+                        "{word}: --slot-save-path alone keeps: {:?}",
+                        with(&[])
+                    ));
+                }
+                if with(&[serve::flag::NO_KEEP_CACHE]) != Ok(false) {
+                    bad.push(format!(
+                        "{word}: --slot-save-path with --no-keep-cache keeps nothing: {:?}",
+                        with(&[serve::flag::NO_KEEP_CACHE])
+                    ));
+                }
+                // The flag is valueless: the argument after it is the next flag, not its value.
+                if with(&[serve::flag::NO_KEEP_CACHE, "--cache-ttl", "5"]) != Ok(false) {
+                    bad.push(format!(
+                        "{word}: --no-keep-cache then --cache-ttl 5: {:?}",
+                        with(&[serve::flag::NO_KEEP_CACHE, "--cache-ttl", "5"])
+                    ));
                 }
             }
             // --kv-giveback reset: honoured where the support row attaches the give-back.
@@ -709,7 +779,8 @@ mod tests {
     /// A seat that binds its own server (`Listen { .. }`: ds41, glm, qwen38, qwen3 and the host seat;
     /// every other seat binds through `SeatFlags::bind`, which gives it from the same policy) gives
     /// the cache time to live from the flags it was checked with (`a.cache_ttl()`), as the walk above
-    /// read it, and never a literal. Mutants: a seat's `cache_ttl` set to `None`, the line dropped
+    /// read it, and never a literal; and gives `cache_keep` the same way (`a.cache_keep()`: `--no-keep-cache`).
+    /// Mutants: a seat's `cache_ttl` set to `None` or its `cache_keep` to `true`, the line dropped
     /// (the field is required, so a drop is the compiler's).
     #[test]
     fn a_seat_that_binds_its_own_server_gives_the_ttl_its_flags_took() {
@@ -734,6 +805,18 @@ mod tests {
                 .lines()
                 .filter(|l| l.trim_start().starts_with("Listen {"))
                 .count();
+            let keeps = text.lines().filter(|l| l.trim() == "cache_keep,").count();
+            let took_keep = text.matches("let cache_keep = a.cache_keep();").count();
+            if keeps != listens || took_keep != listens {
+                bad.push(format!(
+                    "{name}: {listens} Listen, {keeps} given as `cache_keep,` and {took_keep} read \
+                     by `let cache_keep = a.cache_keep();`: each Listen gives whether its flags \
+                     keep the cache"
+                ));
+            }
+            if text.contains("cache_keep: true") || text.contains("cache_keep: false") {
+                bad.push(format!("{name}: a literal `cache_keep`"));
+            }
             if given != listens || took != listens {
                 bad.push(format!(
                     "{name}: {listens} Listen, {given} given as `cache_ttl,` and {took} read by \
@@ -751,6 +834,52 @@ mod tests {
             "the seats that bind their own server: a new one is held to the same rule"
         );
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// A cache file's context is an identity field compared for equality, but for one seat: the DeepSeek V4.1 engine
+    /// opens a state saved at a smaller context (`body::snap::same_owner`), so its seat declares it
+    /// (`Identity::with_ctx_growth`) and a server restarted with a larger `--ctx-size` keeps its cache. No other seat
+    /// says it: a seat whose engine holds no such check would take a state its slots cannot place. Mutants: the call
+    /// dropped from ds41 (a restart at a larger context starts empty), the call added to another seat.
+    #[test]
+    fn only_the_ds41_seat_says_its_context_may_grow() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![root.join("bind.rs")];
+        for dir in [
+            root.join("bin"),
+            root.join("bin/shared"),
+            root.join("bin/shared/serve_seats"),
+        ] {
+            for entry in std::fs::read_dir(&dir).expect("a source folder") {
+                let path = entry.expect("an entry").path();
+                if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        // Written in two pieces so this file does not say it itself.
+        let needle = [".with_ctx", "_growth()"].concat();
+        let mut says: Vec<String> = files
+            .iter()
+            .filter(|p| {
+                std::fs::read_to_string(p)
+                    .expect("a source")
+                    .lines()
+                    .any(|l| l.contains(&needle))
+            })
+            .map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .expect("a name")
+                    .to_owned()
+            })
+            .collect();
+        says.sort_unstable();
+        assert_eq!(
+            says,
+            ["ds41.rs"],
+            "the files that declare a growing context"
+        );
     }
 
     /// The seats with a flag loop of their own and the decide seat, which no `SEATS` row carries

@@ -6,7 +6,7 @@
 //!
 //!     bloomery-serve-ds41 [--host 127.0.0.1] [--port 8080] [--place PLACE]
 //!                         [--ctx C] [--alias NAME] [--cache-ram MIB]
-//!                         [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--slot-save-path DIR]
+//!                         [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
 //!                         [--chat-template-file PATH]
 //!                         [--mmproj FILE | --no-mmproj] [--image-min-tokens N]
 //!                         [--image-max-tokens N] [--plan]
@@ -285,7 +285,7 @@ mod pin;
 const USAGE: &str = "usage: bloomery-serve-ds41 [--host H] [--port P] \
                      [--place a|gate|bp|<stage>[+<tier>…]] [--ctx C] [--alias NAME] \
                      [--cache-ram MIB] [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--plan] \
-                     [--slot-save-path DIR] [--chat-template-file PATH] \
+                     [--slot-save-path DIR] [--no-keep-cache] [--chat-template-file PATH] \
                      [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
                      [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off]";
@@ -392,6 +392,10 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
             a.plan_only = true;
             continue;
         }
+        // `--no-keep-cache` has no value.
+        if a.cache.take_keep(flag) {
+            continue;
+        }
         if a.vision.take(flag, &mut it)? {
             continue;
         }
@@ -420,6 +424,7 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
     a.script_filter = script.finish()?;
+    a.cache.hold_keep(a.slot_save_path.is_some())?;
     // The seat keeps a prompt cache: `--cache-ram` is its budget; the other cache flags are held
     // against the V4.1 support row (a K/V floor, no checkpoints).
     bloomery_gpu_gates::bind::hold_cache("ds41", &a.cache, true)?;
@@ -918,14 +923,18 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .eprint();
     // What this seat's cache files belong to (`state_format`: the byte form's tag and format number,
     // `STATE_TAG` and `STATE_FORMAT` of crates/gpu-deepseek41/src/body/snap.rs; the body's own check
-    // of a state's header, `body::check_state_head`, is the authority on the bytes).
+    // of a state's header, `body::check_state_head`, is the authority on the bytes). A state saved at
+    // a smaller context opens here: the bytes depend on the context only through the header's count,
+    // and the body refuses by name a state whose layout the larger context changes (a context under
+    // the window, `body::snap::same_owner`).
     let identity = cache_identity(
         "deepseek41",
         &shard_paths,
         &model,
         (inputs.hp.n_vocab as u64, ctx as u64),
         "BLMV41SQ-2",
-    )?;
+    )?
+    .with_ctx_growth();
     let props = EngineProps {
         cache_identity: Some(identity),
         model: Some(model),
@@ -961,6 +970,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // The seat's resident slots are the server's, one sequence each: the
     // server selects and steps them together, no turns and no park.
     let cache_ttl = a.cache_ttl();
+    let cache_keep = a.cache_keep();
     let server = bind_server(
         engine,
         Listen {
@@ -978,6 +988,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             side,
             script_filter: a.script_filter,
             cache_ttl,
+            cache_keep,
         },
     )?;
     Record::new(&record::LISTENING)

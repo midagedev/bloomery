@@ -7,7 +7,7 @@
 //!
 //!     bloomery-serve --model ergo [-m PATH | --hf <repo>[:<quant>]]
 //!                    [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH]
-//!                    [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR]
+//!                    [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
 //!                    [--api-key KEY] [--api-key-file FNAME]
 //!
 //! The server takes `-m`/`--hf` out before this seat parses (the one-binary server's module doc);
@@ -119,7 +119,7 @@ const NAME: &str = "bloomery-serve-ergo";
 
 const USAGE: &str = "usage: bloomery-serve --model ergo [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
-                     [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] \
+                     [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] \
                      [--api-key KEY] [--api-key-file FNAME]";
 

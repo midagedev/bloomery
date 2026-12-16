@@ -27,7 +27,7 @@ const NAME: &str = "bloomery-serve-flint";
 const USAGE: &str = "usage: bloomery-serve --model flint [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--parallel N|auto] [--slot-ctx S] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--queue-depth Q] \
-                     [--slot-save-path DIR] [--output-lang LANG] [--output-lang-bias BIAS] \
+                     [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] [--output-lang-bias BIAS] \
                      [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--api-key KEY] [--api-key-file FNAME]";
 
 /// The common placement, host load, residency, prompt-group, expert tier node and caller settings,

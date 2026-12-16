@@ -591,7 +591,8 @@ mod cli {
             slot_save_path: a.slot_save_path,
             api_keys: a.api_keys,
         };
-        let server = bind(engine, config, slots, listener, a.script_filter, &arch)?;
+        let server = bind(engine, config, slots, listener, a.script_filter, &arch)?
+            .with_cache_keep(a.cache.keeps());
         let addr = server.local_addr().map_err(|e| e.to_string())?;
         eprintln!("bloomery-serve-metal: listening on http://{addr}");
         Ok(server)
@@ -881,7 +882,8 @@ mod cli {
                 slot_save_path: a.slot_save_path,
                 api_keys: a.api_keys,
             };
-            let server = bind(engine, config, slots, listener, a.script_filter, ARCH)?;
+            let server = bind(engine, config, slots, listener, a.script_filter, ARCH)?
+                .with_cache_keep(a.cache.keeps());
             let addr = server.local_addr().map_err(|e| e.to_string())?;
             eprintln!("bloomery-serve-metal: listening on http://{addr}");
             Ok(server)
@@ -1421,7 +1423,8 @@ mod cli {
                 slot_save_path: a.slot_save_path,
                 api_keys: a.api_keys,
             };
-            let server = bind(engine, config, slots, listener, a.script_filter, ARCH)?;
+            let server = bind(engine, config, slots, listener, a.script_filter, ARCH)?
+                .with_cache_keep(a.cache.keeps());
             let addr = server.local_addr().map_err(|e| e.to_string())?;
             eprintln!("bloomery-serve-metal: listening on http://{addr}");
             Ok(server)
@@ -1634,6 +1637,19 @@ mod cli {
             assert_eq!(src.matches(&held("ARCH")).count(), 2, "the two families");
             assert_eq!(src.matches(&refused("arch")).count(), 1);
             assert_eq!(src.matches(&refused("ARCH")).count(), 2);
+        }
+
+        /// Each of the three starts hands the cache policy's keep to its server (`--no-keep-cache`).
+        /// Read as text, since a start needs a model. Mutant: a start that leaves it out.
+        #[test]
+        fn every_start_hands_the_cache_keep_to_its_server() {
+            let src = include_str!("bloomery_serve_metal.rs");
+            let call = [".with_cache_keep(a.", "cache.keeps())"].concat();
+            assert_eq!(
+                src.matches(&call).count(),
+                3,
+                "the three starts read {call}"
+            );
         }
 
         /// A server over the mock engine bound as the start of `family` binds it.
