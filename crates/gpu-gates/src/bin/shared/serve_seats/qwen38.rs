@@ -1096,8 +1096,8 @@ fn draft_store_short(slots: usize, store: (usize, usize), free: usize) -> Option
         .map(|short| (grow, short))
 }
 
-/// The bytes `growth`, what the pooled keys of every slot may still ask on a load with no
-/// residency machine, passes the card's `free` ones by; `None` when they hold it. Past them the
+/// The bytes `growth`, what the pooled keys of every slot may still ask on a load that holds for
+/// them (`Body38::held_growth`), passes the card's `free` ones by; `None` when they hold it. Past them the
 /// K/V planes take host pages from the first and a pooled key with no page ends the engine.
 fn pooled_growth_short(growth: Option<usize>, free: usize) -> Option<(usize, usize)> {
     let growth = growth?;
@@ -3569,12 +3569,15 @@ impl Q38 {
         if a.mtp {
             let (gpu, _, body) = q.s.model_mut().body_parts(WHAT)?;
             if let Some(store) = body.draft_store_card() {
+                // On a load that holds for the pooled keys the draft's stores give way to them.
+                let pooled = body.held_growth().unwrap_or(0);
                 let (free, _) = gpu.mem_info()?;
+                let free = free.saturating_sub(pooled);
                 if let Some((grow, short)) = draft_store_short(a.slots, store, free) {
                     eprint_noted(&format!(
                         "setup warning: the draft's stores of {} slots at ctx={} may ask {grow} B of \
-                         the card as the sequences grow, and the card has {free} B free after the \
-                         load, {short} B short: a slot whose draft store cannot grow proposes \
+                         the card as the sequences grow, and the card has {free} B free for them \
+                         after the load, {short} B short: a slot whose draft store cannot grow proposes \
                          nothing from there and its request goes on as plain steps; a smaller \
                          --ctx-size or --parallel, or BLOOMERY_DRAFT=off, leaves it room \
                          (runtime value)",
@@ -3585,7 +3588,7 @@ impl Q38 {
         }
         {
             let (gpu, _, body) = q.s.model_mut().body_parts(WHAT)?;
-            let growth = body.pooled_growth_without_machine();
+            let growth = body.held_growth();
             let (free, _) = gpu.mem_info()?;
             if let Some((growth, short)) = pooled_growth_short(growth, free) {
                 eprint_noted(&format!(

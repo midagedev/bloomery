@@ -1543,7 +1543,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               margin by the page (or the driver cannot make the card's for lack of free bytes), \
               and on a load with no residency machine once they would fall below that margin and \
               what the pooled keys may still back \
-              — the plan is `off`'s, growth past the floor is host pages once the margin is \
+              — the plan is `off`'s, growth past the floor is host pages once that is \
               reached, and a fit that runs out of host bytes names them \
               (`GpuError::NoRoom`); a host page is cheaper than the residency machine freeing \
               expert stacks for it, so under `spill` the machine's demote-for-bytes never \

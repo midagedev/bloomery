@@ -2224,14 +2224,18 @@ impl Body38 {
         // `kv_host` word where the planes' pages back, a spill keeping the
         // stage card's margin free under its budget, and on a load with no
         // residency machine to free card bytes later also what the pooled
-        // keys may still back (the draft's stores give way to both).
+        // keys may still back (the draft's stores give way to them). With
+        // the planes on the card alone (`off`) the plan counts their whole
+        // context, and holding for it would leave the draft no page.
         let kv = KvQ8::of(inputs.kv.is_q8());
         let stage = plan.machine.cards.first();
         let kv_levers = KvLevers {
             word: plan.kv_host,
             keep: stage.map_or_else(CardKeep::default, |c| {
-                CardKeep::of(plan, c, gpu.opened_free())
-                    .holding_growth(residency_glue.source().is_none())
+                CardKeep::of(plan, c, gpu.opened_free()).holding_growth(
+                    residency_glue.source().is_none()
+                        && plan.kv_host != bloomery_levers::KvHost::Off,
+                )
             }),
         };
         let card_page = stage.map_or(0, |c| c.granule_bytes.get());
@@ -2994,11 +2998,12 @@ impl Body38 {
         (self.slots_planned * whole).saturating_sub(mapped)
     }
 
-    /// The card bytes the pooled keys of every planned slot may still ask, on a load with no
-    /// residency machine, where no expert gives card bytes back for them: `None` with a machine.
+    /// The card bytes the pooled keys of every planned slot may still ask, on a load that holds
+    /// for them ([`CardKeep::hold_growth`]): no residency machine gives card bytes back, and the
+    /// K/V planes take host pages. `None` on any other load.
     #[must_use]
-    pub fn pooled_growth_without_machine(&self) -> Option<usize> {
-        self.residency_glue.source().is_none().then(|| {
+    pub fn held_growth(&self) -> Option<usize> {
+        self.kv_levers.keep.hold_growth.then(|| {
             let whole: usize = self.stores.iter().map(Store38::card_whole).sum();
             let mapped: usize = self.stores.iter().map(Store38::card_mapped).sum();
             (self.slots_planned * whole).saturating_sub(mapped)

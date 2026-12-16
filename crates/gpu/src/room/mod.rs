@@ -1310,7 +1310,8 @@ impl<V: Views> Roomed<V> {
 
     /// These rooms give way to the device's other card-only rooms: their pages to come leave
     /// [`Promised`], and a page that would leave the card under it is refused as one the card
-    /// has no memory for. For a store the load can go on without.
+    /// has no memory for. For a store the load can go on without. The plan's margin is not kept
+    /// against it: a spill stops at the margin, and what it leaves is where these pages go.
     pub(crate) fn defer(&mut self) {
         for r in &mut self.rooms {
             r.promise(false);
@@ -2922,6 +2923,15 @@ mod tests {
         ] {
             let a = source(side);
             let mut b = room(other);
+            let counted = Promised::on(ctx.cu_device());
+            let asked = |r: &Roomed<[DeviceBuffer<u32>; 1]>| -> u64 {
+                r.rooms
+                    .iter()
+                    .filter(|r| r.promises)
+                    .map(|r| r.to_come() as u64)
+                    .sum()
+            };
+            let others = counted.bytes() - asked(&a) - asked(&b);
             assert_eq!(
                 b.share(&a, 3).expect("a share across backings"),
                 SharedPages {
@@ -2933,7 +2943,18 @@ mod tests {
             for j in 0..rows {
                 assert_eq!(read(&b, j), read(&a, j), "{other:?} row {j} of the share");
             }
+            assert_eq!(
+                counted.bytes() - others,
+                asked(&a) + asked(&b),
+                "{other:?}: the count follows the share's pages"
+            );
             b.own_from(1).expect("an own from one");
+            assert_eq!(
+                counted.bytes() - others,
+                asked(&a) + asked(&b),
+                "{other:?}: the count follows the copy"
+            );
+            assert_eq!(asked(&b), 0, "{other:?}: every page has memory of its own");
             for j in 0..rows {
                 assert_eq!(
                     read(&b, j),
