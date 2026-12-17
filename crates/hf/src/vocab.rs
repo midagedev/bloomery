@@ -508,6 +508,13 @@ const TOKENIZER_CONFIG: &Fields = &[
             "the serving framework's tool-call parser; serving parses tool calls by the model's family",
         ),
     ),
+    (
+        "chat_control_tokens",
+        Ignore(
+            Type::Array,
+            "the chat template's markers; each is an added token of tokenizer.json",
+        ),
+    ),
     ("audio_bos_token", Ignore(Type::String, MEDIA)),
     ("audio_eos_token", Ignore(Type::String, MEDIA)),
     ("audio_token", Ignore(Type::String, MEDIA)),

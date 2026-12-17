@@ -81,6 +81,23 @@ def decode(get, stem):
     return values * blocks * get(stem + ".weight_scale_2").float()
 
 
+def cut_config(config):
+    """`config` for the cut: the count of its layers, and each layer's formats at its new number."""
+    new = {f"model.layers.{old}.": f"model.layers.{at}." for at, old in enumerate(LAYERS)}
+
+    def kept(module):
+        for old, to in new.items():
+            if module.startswith(old):
+                return to + module[len(old) :]
+        return None
+
+    config["num_hidden_layers"] = len(LAYERS)
+    quant = config["quantization_config"]
+    for group in quant["config_groups"].values():
+        group["targets"] = [k for m in group["targets"] if (k := kept(m))]
+    quant["quantized_layers"] = {k: v for m, v in quant["quantized_layers"].items() if (k := kept(m))}
+
+
 def trunk(config, cut, attention):
     """transformers' Ministral 3 over `cut`'s weights decoded to f32."""
     from transformers import Ministral3Config, Ministral3Model
@@ -147,7 +164,7 @@ def main():
         cut[name] = table
     save_file(cut, out / "cut" / "model.safetensors", {"format": "pt"})
     config = json.loads(urllib.request.urlopen(REPO.format(*NVFP4, "config.json")).read())
-    config["num_hidden_layers"] = len(LAYERS)
+    cut_config(config)
     (out / "cut" / "config.json").write_text(json.dumps(config, indent=1))
 
     # The decode against the unquantized release: the same rows of one NVFP4 and one FP8 weight.

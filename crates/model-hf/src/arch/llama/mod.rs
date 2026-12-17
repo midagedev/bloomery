@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use gguf::Value;
+use gguf::{GgmlType, Value};
 use hf::modelopt::{Normal, Plain, Use};
 use hf::schema::{Fields, Rule::*, Type};
 use model::arch::names as common;
@@ -439,13 +439,24 @@ impl FolderMap for Checkpoint {
                     format!("shape {shape:?} is empty, zero, or overflows usize"),
                 ));
             }
-            let Target { to, plain, step } = self.tensor(name)?;
+            let Target {
+                to,
+                mut plain,
+                step,
+            } = self.tensor(name)?;
+            // A decision's embedding rows and label rows are decoded on the host.
+            let mut origin = Origin::Made;
+            if self.family == Family::Decision
+                && [common::token_embd(), common::output()].contains(&to)
+            {
+                (plain, origin) = (Plain::Bf16, Origin::File(GgmlType::BF16));
+            }
             let mapped = Mapped {
                 sources: vec![name.to_string()],
                 role: Use::Matrix(plain),
                 steps: step.into_iter().collect(),
                 dims: shape.iter().rev().map(|&d| d as u64).collect(),
-                origin: Origin::Made,
+                origin,
             };
             if let Some(prev) = out.insert(to, mapped) {
                 return Err(refuse(
@@ -663,7 +674,6 @@ impl Checkpoint {
 
 #[cfg(test)]
 mod tests {
-    use gguf::GgmlType;
     use serde_json::json;
 
     use super::*;
