@@ -1,0 +1,32 @@
+# mtp-infile-q4-5090: Qwen4-35B-A3B's separate MTP sidecar (republished 2026-12-07, Q8_0) against the MTP layer the target
+# file itself carries, which is what an unset draft serves on this tree (the seat's in-file `blk.40.*` fallback; a start of
+# this binary with no draft lever recorded `load draft=mtp ... draft_from=file` on 2026-12-14). mtp1207-q4-5090 measured
+# the sidecar against plain on the 2026-12-04 trunk (+26.93 % at depth 512, rows partly [cpu-busy]); it did not run the
+# unset default, so it cannot say whether finding the sidecar by default would gain anything. The trunk here is the
+# 2026-12-07 upload's first shard with the unchanged table shard. No cell of ours prices the in-file layer against the
+# sidecar: the band is a guess that the Q8_0 sidecar drafts better than the in-file layer [a guess band, not derived].
+kind: ab
+question: does Qwen4-35B-A3B UD-Q4_K_XL (2026-12-07 trunk) decode faster drafting from the 2026-12-07 MTP sidecar than
+  from its own in-file MTP layer on the RTX 5090?
+term: tok/s (timings.predicted_per_second) @ depth 512 prose, qwen4exp profile with BLOOMERY_REF_MODEL the 2026-12-07
+  Qwen4-35B-A3B UD-Q4_K_XL split, this tree's bloomery-serve at its serving defaults, BLOOMERY_DRAFT=mtp with
+  BLOOMERY_MTP_DRAFT the sidecar against BLOOMERY_DRAFT=mtp alone (the in-file layer, same binary), RTX 5090; the
+  BLOOMERY_DRAFT=off rows and the depth 4096 rows are co-rows
+unit: %
+predict: 2..20
+rounds: 4
+condition: one lease, the 5090 alone; no row is [cpu-busy], [other-busy] or [cold]; each row's server log holds its
+  `load draft=` line and the drafted rows their counters
+decide-in: the sidecar gains over the in-file layer: open a round that makes an unset draft find the publisher's sidecar
+  layout for this target
+decide-below: under +2 %: the unset default already has the gain; no lookup round, and the docs sentence that says this
+  model runs plain is corrected
+decide-above: over +20 %: read both arms' counters before any default changes
+# outcome 2026-12-14, bloomery-serve bc905894b503 (main 402e7211b), RTX 5090 600 W, one lease, 4 rounds, no row
+#  [cpu-busy], [other-busy] or [cold]. Depth 512: sidecar 335.79 tok/s [335.26..336.44] against the in-file layer 346.52
+#  [334.61..350.87] = -3.10 % +- 2.81 % (the runner's pooled interval; the in-file arm's first row, 334.61, is the
+#  sitting's first server and the three after it read 350.20..350.87). Depth 4,096: 356.91 [354.11..358.19] against
+#  364.26 [361.10..365.44] = -2.02 % +- 0.95 %. Plain: 262.89 and 255.66, which is 24.13 % and 29.81 % below the
+#  in-file layer by the runner's diff lines. Counters: in-file 102/69 and 95/74, sidecar 102/65 and 93/72. Each drafted
+#  row's server log holds `load draft=mtp` (card_bytes 1602672132 for both drafts on this trunk). decide-below: the
+#  sidecar does not beat the layer the unset draft already serves; no lookup round.
