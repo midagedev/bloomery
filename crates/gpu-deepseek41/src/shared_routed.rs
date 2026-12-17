@@ -389,6 +389,7 @@ fn device_forms(forms: ffn::WideForms) -> site::WideForms {
         q128: forms.quant.q128,
         q32: forms.quant.q32,
         fp4: false,
+        mxfp8: false,
         f32: forms.f32,
     }
 }

@@ -129,11 +129,13 @@ impl Family {
     }
 
     /// The role of an attention or delta-rule projection. The dense Qwen3.5 body reads these as
-    /// Q8_0 whatever the checkpoint stores, so an HF dense family asks [`Use::Q8_0`] (an FP8
-    /// projection is decoded exactly and quantized again at load); the others keep the stored
-    /// format, and `Plain::Q8_0` writes an unquantized one as Q8_0.
-    fn projection(self) -> Use {
+    /// Q8_0, and as FP8 on a card with FP8 products (`fp8`), so an HF dense family asks
+    /// [`Use::Q8_0`] (an FP8 projection is decoded exactly and quantized again at load) or
+    /// [`Use::Fp8Rows`]; the others keep the stored format, and `Plain::Q8_0` writes an
+    /// unquantized one as Q8_0.
+    fn projection(self, fp8: bool) -> Use {
         match self {
+            Family::Qwen35Hf if fp8 => Use::Fp8Rows,
             Family::Qwen35Hf => Use::Q8_0,
             Family::Qwen38 | Family::Qwen36 | Family::Qwen35 | Family::Qwen35Text => {
                 Use::Matrix(Plain::Q8_0)
@@ -540,6 +542,23 @@ pub struct Geometry {
     experts: usize,
     /// The PLE table's parts (`split_ngram_parts`).
     ple_parts: usize,
+    /// Whether the dense HF family's FP8 projections keep their values
+    /// ([`FolderMap::for_fp8`]).
+    fp8: bool,
+}
+
+impl Geometry {
+    /// The role of an attention or delta-rule projection of inputs of `k` values that `steps` move
+    /// ([`Family::projection`]): FP8 rows are whole blocks of 128 values, and a move of their
+    /// columns moves whole blocks.
+    fn projection(&self, k: u64, steps: &[Step]) -> Use {
+        let blocks = k.is_multiple_of(128)
+            && steps.iter().all(|s| match s {
+                Step::VCols { head } => head.is_multiple_of(128),
+                _ => true,
+            });
+        self.family.projection(self.fp8 && blocks)
+    }
 }
 
 /// The checkpoint values used by preparation, checked before mapping or writing.
@@ -925,6 +944,7 @@ impl Checkpoint {
                 indexer_q: exp.as_ref().map_or(0, |e| e.indexer_q as usize),
                 experts: counts.get("num_experts").map_or(0, |&e| e as usize),
                 ple_parts,
+                fp8: false,
             },
             hidden: n("hidden_size"),
             dense_ff: counts.get("intermediate_size").copied(),
@@ -1232,6 +1252,11 @@ impl FolderMap for Checkpoint {
 
     fn architecture(&self) -> &'static str {
         self.geometry.family.gguf()
+    }
+
+    fn for_fp8(mut self) -> Self {
+        self.geometry.fp8 = true;
+        self
     }
 
     fn header(
@@ -1614,9 +1639,10 @@ fn layer(
         Ok(vec![(to, mapped(plain, steps, dims.clone()))])
     };
     // An attention or delta-rule projection, in the role the family reads it
-    // ([`Family::projection`]).
+    // ([`Geometry::projection`]).
     let projection = |to: String, steps: Vec<Step>| {
-        Ok(vec![(to, made(g.family.projection(), steps, dims.clone()))])
+        let role = g.projection(dims[0], &steps);
+        Ok(vec![(to, made(role, steps, dims.clone()))])
     };
     let qk = 2 * g.k_heads * g.head_k;
     let (exp, hf, routed) = (
@@ -2850,6 +2876,7 @@ mod tests {
             indexer_q: 1,
             experts: 1,
             ple_parts: 1,
+            fp8: false,
         };
         let f32s = |dims: Vec<u64>, v: &[f32]| Normal {
             type_id: 0,

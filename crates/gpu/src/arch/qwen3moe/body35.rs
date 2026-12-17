@@ -817,7 +817,7 @@ impl Forms {
             // An input's f32 rows are the arena's own normed rows.
             hid: wants(&hid).without_f32(),
             attn: wants(&attn).without_f32(),
-            h: wants(&h),
+            h: wants(&h).of_swiglu(),
             glu,
             glu_many,
             cols,
@@ -827,7 +827,7 @@ impl Forms {
             apart: (!apart.is_empty()).then(|| ApartForms {
                 h: crate::site::WideForms {
                     f32: true,
-                    ..wants(&apart)
+                    ..wants(&apart).of_swiglu()
                 },
             }),
             out_gate,

@@ -166,16 +166,18 @@ pub fn file_names(l: usize) -> FileNames {
 }
 
 /// The types a card projection site launches at: a projection of the normed
-/// rows or an output projection, a K-quant or Q8_0.
+/// rows or an output projection, a K-quant, Q8_0 or FP8_B128 (a checkpoint
+/// folder's FP8 projections).
 const PROJ: &[SiteTy] = &[
     SiteTy::Q3K,
     SiteTy::Q4K,
     SiteTy::Q5K,
     SiteTy::Q6K,
     SiteTy::Q8_0,
+    SiteTy::Fp8B128,
 ];
-/// The types a card dense FFN's gate, up and down launch at: [`PROJ`] and
-/// NVFP4, whose planes the gemv arm reads over the q8_1 rows and the wide
+/// The types a card dense FFN's gate, up and down launch at: [`PROJ`]'s but
+/// FP8_B128, and NVFP4, whose planes the gemv arm reads over the q8_1 rows and the wide
 /// GEMM over the q8 blocks of 32. A mixer's projection reads no NVFP4.
 const DENSE_FFN: &[SiteTy] = &[
     SiteTy::Q3K,
@@ -964,7 +966,9 @@ mod tests {
     use gguf::Split;
     use gguf::quant::GgmlType::{self, F16, F32, NVFP4, Q4_K, Q6_K, Q8_0};
     use gguf::write::TensorDecl;
-    use model::arch::coverage::{Q35_DENSE_FFN, qwen35_down, qwen35_gate_up, qwen35_shared};
+    use model::arch::coverage::{
+        Q35_DENSE_FFN, Q35_PROJ, qwen35_down, qwen35_gate_up, qwen35_shared,
+    };
     use model::arch::models::{Act, Ffn, LayerSpec, Mixer, ModelSpec, OutGate, Residual};
 
     /// Layer `l`'s routed FFN as the file holds it: the pre-FFN norm under `norm`, the stacks of
@@ -1752,17 +1756,20 @@ mod tests {
         assert!(neox.is_ok(), "a plain description under its plain kind");
     }
 
-    /// The card's dense FFN list is the coverage pin's types: a type the pin reads and the list
-    /// lacks is covered, then refused at the plan; the reverse is a type the plan reads that
-    /// coverage lists as an item.
+    /// The card's projection and dense FFN lists are the coverage pins' types: a type a pin reads
+    /// and its list lacks is covered, then refused at the plan; the reverse is a type the plan
+    /// reads that coverage lists as an item.
     #[test]
-    fn the_card_dense_ffn_list_is_the_coverage_pin() {
-        let pinned: Vec<SiteTy> = SiteTy::ALL
-            .iter()
-            .copied()
-            .filter(|s| Q35_DENSE_FFN.contains(&s.ggml()))
-            .collect();
-        assert_eq!(pinned, Sites35::CARD.dense);
+    fn the_card_projection_and_dense_ffn_lists_are_the_coverage_pins() {
+        for (pin, list) in [
+            (Q35_PROJ, Sites35::CARD.proj),
+            (Q35_DENSE_FFN, Sites35::CARD.dense),
+        ] {
+            for s in SiteTy::ALL {
+                assert_eq!(pin.contains(&s.ggml()), list.contains(s), "{s}");
+            }
+            assert_eq!(pin.len(), list.len());
+        }
     }
 
     /// A dense FFN reads NVFP4 at its gate, up and down; a card projection of a mixer does not,

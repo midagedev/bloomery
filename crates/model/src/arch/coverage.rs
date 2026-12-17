@@ -1210,7 +1210,7 @@ const TYPE_PINS: &[TypePin] = &[
         role: Role::Attention,
         matrices: true,
         names: None,
-        what: "attention and delta-rule matrices (the body reads q3_K, q4_K, q5_K, q6_K and q8_0)",
+        what: "attention and delta-rule matrices (the body reads q3_K, q4_K, q5_K, q6_K, q8_0 and fp8_b128)",
         reads: Q35_PROJ,
     },
     TypePin {
@@ -2061,17 +2061,22 @@ fn gated_block_site(ty: GgmlType) -> bool {
     )
 }
 
-/// `Body35`'s projection types (`PROJ`): every attention and delta-rule matrix.
-const Q35_PROJ: &[GgmlType] = &[
+/// `Body35`'s projection types (`Sites35::CARD.proj`, pinned to this list by the chain's test):
+/// every attention and delta-rule matrix.
+// PIN(2026-12-17): widened with FP8_B128; derivation: an FP8 projection launches `site::gemv` over
+// the f32 rows on the gemv arm and `site::gemm_into`'s FP8 tile on the wide arm, over the MXFP8
+// form where the build has the native product, over the f32 rows where it has none.
+pub const Q35_PROJ: &[GgmlType] = &[
     GgmlType::Q3_K,
     GgmlType::Q4_K,
     GgmlType::Q5_K,
     GgmlType::Q6_K,
     GgmlType::Q8_0,
+    GgmlType::FP8_B128,
 ];
 
 /// `Body35`'s dense FFN types (`Sites35::CARD.dense`, pinned to this list by the chain's test):
-/// The projection types and NVFP4.
+/// The projection types but FP8_B128, and NVFP4.
 // PIN(2026-10-29): widened with NVFP4; derivation: a dense FFN's NVFP4 gate, up and down launch
 // `site::kgemv`'s `nvfp4_gemv` on the gemv arm and `site::gated`'s `gemm_nvfp4p` on the wide arm
 // (`dispatch::slots_down`, `wide::slots_gemm`); an NVFP4 attention or delta-rule matrix still
@@ -3290,7 +3295,7 @@ mod tests {
                 &matrix("attn_qkv.weight", Role::Attention, bf16)
             ),
             [
-                "bf16 attention and delta-rule matrices (the body reads q3_K, q4_K, q5_K, q6_K and q8_0)"
+                "bf16 attention and delta-rule matrices (the body reads q3_K, q4_K, q5_K, q6_K, q8_0 and fp8_b128)"
             ]
         );
         assert_eq!(
@@ -3321,7 +3326,7 @@ mod tests {
             (
                 "attn_qkv.weight",
                 Role::Attention,
-                "nvfp4 attention and delta-rule matrices (the body reads q3_K, q4_K, q5_K, q6_K and q8_0)",
+                "nvfp4 attention and delta-rule matrices (the body reads q3_K, q4_K, q5_K, q6_K, q8_0 and fp8_b128)",
             ),
             (
                 "ffn_gate_shexp.weight",
