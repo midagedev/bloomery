@@ -1123,6 +1123,20 @@ struct TypePin {
     reads: &'static [GgmlType],
 }
 
+/// The decision encoder's projection types (`gpu-nemotron-decision/src/lib.rs` `SITES`): the
+/// release's two, FP8 as a file holds it and as a folder's blocks, and the GGUFs' own.
+const NEMOTRON_DECISION: &[GgmlType] = &[
+    GgmlType::NVFP4,
+    GgmlType::F8E4M3,
+    GgmlType::FP8_B128,
+    GgmlType::Q8_0,
+    GgmlType::Q6_K,
+    GgmlType::Q5_K,
+    GgmlType::Q4_K,
+    GgmlType::Q3_K,
+    GgmlType::BF16,
+];
+
 /// The types a gated block's matrices read: the q8_0 pair, or K-quants
 /// (`gpu-deepseek41/src/block.rs` `BLOCK_TYPES`, each a launch of
 /// `gpu/src/site.rs` or the fused K-quant gate·up).
@@ -1159,6 +1173,22 @@ const NEMOTRON_SITES: &[GgmlType] = &[
 /// head's q8_0, q6_K and q4_K arms; the gemma-embedding2 encoder's GEMMs,
 /// each `site::gemm` on the 32-value path).
 const TYPE_PINS: &[TypePin] = &[
+    TypePin {
+        programs: &[Program::NemotronDecisionBody],
+        role: Role::Attention,
+        matrices: true,
+        names: None,
+        what: "attention matrices (the decision encoder reads nvfp4, fp8, the K-quants of q3 to q6, q8_0 and bf16)",
+        reads: NEMOTRON_DECISION,
+    },
+    TypePin {
+        programs: &[Program::NemotronDecisionBody],
+        role: Role::DenseFfn,
+        matrices: true,
+        names: None,
+        what: "feed-forward matrices (the decision encoder reads nvfp4, fp8, the K-quants of q3 to q6, q8_0 and bf16)",
+        reads: NEMOTRON_DECISION,
+    },
     TypePin {
         programs: &[Program::Qwen3moeBody],
         role: Role::DenseFfn,
@@ -1682,6 +1712,22 @@ struct RowPin {
 /// and per-layer input projection (the host's rows), each `what` naming the
 /// types its row takes or the table row it follows.
 const ROW_PINS: &[RowPin] = &[
+    RowPin {
+        programs: &[Program::NemotronDecisionBody],
+        role: Role::TokenEmbedding,
+        matrices: true,
+        names: None,
+        what: "token embedding (the host's rows: the types dequant_row decodes)",
+        row: GgmlType::has_dequant,
+    },
+    RowPin {
+        programs: &[Program::NemotronDecisionBody],
+        role: Role::Head,
+        matrices: true,
+        names: None,
+        what: "output head (the label rows on the host: the types dequant_row decodes)",
+        row: GgmlType::has_dequant,
+    },
     // The Ergo body's sites: the head128 binding's projections (the fused stack split at the
     // load into the three stems), the dense block's and the shared expert's matrices by name
     // (`site::ByName`, [`dense_projected`]'s types), the common embedding and head.
@@ -2369,7 +2415,11 @@ fn check_for(
                 Some(Program::Qwen3moeBody | Program::Qwen35Body | Program::Raon1Body) => {}
                 Some(Program::KimiK3Body) => {}
                 // These bodies are dense: a routed stack is an item.
-                Some(Program::NemotronHBody | Program::GemmaEmbedding2Body) => {
+                Some(
+                    Program::NemotronHBody
+                    | Program::GemmaEmbedding2Body
+                    | Program::NemotronDecisionBody,
+                ) => {
                     at(t.layer, Need::RoutedFormat(t.ty));
                 }
                 // The latent MoE body's rule: a stack passes when the

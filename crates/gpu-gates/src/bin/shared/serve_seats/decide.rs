@@ -85,9 +85,10 @@ use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::vision_seat::{self, EncoderSeat, TextFacts};
 use bloomery_gpu_gates::{GateError, model_file, ref_model_path};
 use cuda_core::CudaContext;
-use decision::release::{clef, lev};
+use decision::release::{clef, lev, nemotron};
 use gguf::Split;
 use model::arch::is_qwen35_body;
+use model::placement::workstation::CardSpec;
 use serde_json::{Value, json};
 use serve::ServeError;
 use serve::decide::{
@@ -96,7 +97,7 @@ use serve::decide::{
 use serve::media::{MediaModel, Prepared};
 use tokenizer::Tokenizer;
 
-use crate::{clef_seat, lev_seat};
+use crate::{clef_seat, lev_seat, nemotron_decision_seat};
 
 #[allow(
     clippy::duplicate_mod,
@@ -147,6 +148,15 @@ pub const ROWS: &[Row<Open>] = &[
         unserved: &[],
         open: lev_seat::open,
     },
+    Row {
+        name: nemotron::NAME,
+        routes: nemotron::ROUTES,
+        backbones: nemotron::BACKBONES,
+        in_file: &[InFile::Decision(nemotron::DECISION_TYPE)],
+        head: None,
+        unserved: &[],
+        open: nemotron_decision_seat::open,
+    },
 ];
 
 /// A decision model's own part, opened: its head, and how a request body
@@ -171,6 +181,12 @@ pub trait Hidden {
     /// Every position's final-norm hidden state of `ids` from where the
     /// model stands, `ids.len()` rows of its width.
     fn prefill_hidden(&mut self, ids: &[u32]) -> Result<Vec<f32>, GpuError>;
+    /// The last of [`Hidden::prefill_hidden`]'s rows.
+    fn last_hidden(&mut self, ids: &[u32]) -> Result<Vec<f32>, GpuError> {
+        let mut rows = self.prefill_hidden(ids)?;
+        let width = rows.len() / ids.len().max(1);
+        Ok(rows.split_off(rows.len() - width))
+    }
     /// [`Hidden::prefill_hidden`] with `spans`' rows in place of their positions' embeddings and
     /// the sequence's rotation table shifted by them (a model opened for media).
     fn prefill_hidden_media(
@@ -204,18 +220,82 @@ impl Hidden for Qwen35moeModel {
     }
 }
 
-/// A backbone body opened from a file for a context of `ctx` positions, its hidden-state call and
-/// the file; `Some` seat is the image encoder's, whose reserve the whole-fit verdict counts and
-/// whose presence makes the sequences take a media call.
-type OpenBody =
-    fn(&Path, (usize, usize), Option<&EncoderSeat>) -> Result<(Box<dyn Hidden>, Split), GateError>;
+/// What the command line asks of a body's size.
+#[derive(Clone, Copy, Debug)]
+pub struct CtxAsk {
+    /// Set `--ctx`, the one context. `None` takes the seats' fit.
+    pub ctx: Option<usize>,
+    /// `-ub`, the prompt ubatch the user names.
+    pub ubatch: Option<usize>,
+}
 
-/// The file architectures a body opens.
-type Opens = fn(&str) -> bool;
+/// A backbone body: the file architectures it opens, the context and prompt ubatch it runs at on
+/// the card (chosen with the image encoder's seat beside it), and its open at them.
+struct Body {
+    opens: fn(&str) -> bool,
+    settle: Settle,
+    open: OpenBody,
+}
 
-/// The bodies a backbone can be, each with the predicate of the file
-/// architectures it opens.
-const BODIES: &[(Opens, OpenBody)] = &[(is_qwen35_body, open_qwen35)];
+type Settle = fn(&Split, &CtxAsk, Option<&EncoderSeat>) -> Result<(usize, usize), GateError>;
+
+/// A body opened from a file for a context of `ctx` positions, its hidden-state call and the file;
+/// `Some` seat is the image encoder's, whose reserve the whole-fit verdict counts and whose
+/// presence makes the sequences take a media call.
+type OpenBody = fn(
+    &Path,
+    (usize, usize),
+    Option<&EncoderSeat>,
+) -> Result<(Box<dyn Hidden>, Arc<Split>), GateError>;
+
+/// The bodies a backbone can be.
+const BODIES: &[Body] = &[
+    Body {
+        opens: is_qwen35_body,
+        settle: settle_qwen35,
+        open: open_qwen35,
+    },
+    Body {
+        opens: nemotron_decision_seat::opens,
+        settle: |file, asked, _| nemotron_decision_seat::settle(file, asked, card()?),
+        open: |path, (ctx, _), _| nemotron_decision_seat::open_encoder(path, ctx, card()?),
+    },
+];
+
+/// The card a backbone loads on.
+fn card() -> Result<CardSpec, GateError> {
+    let census = bloomery_gpu_gates::gpu_census::census()?;
+    Ok(Place::A.on(&census)?.card_specs()?[0])
+}
+
+/// The seats' fit of a Qwen3.5 dense file: the largest context, and the prompt ubatch, whose whole
+/// load the card holds beside the image encoder's reserve.
+fn settle_qwen35(
+    file: &Split,
+    asked: &CtxAsk,
+    image: Option<&EncoderSeat>,
+) -> Result<(usize, usize), GateError> {
+    let card = card()?;
+    let reserve = Beside {
+        image: image.and_then(|s| s.reserve),
+        embedding: None,
+    };
+    let rule = ubatch_rule(asked.ubatch)?;
+    let chosen = choose_ctx(
+        file,
+        (asked.ctx, 1),
+        (None, None),
+        |c| -> Result<_, GateError> {
+            let ctx = usize::try_from(c).map_err(|e| format!("a context of {c} positions: {e}"))?;
+            let shape = crate::qwen35_open::open_shape(ctx, image.is_some());
+            crate::qwen35_open::probe_whole(file, shape, card, rule, &|machine| {
+                beside::reserve_on(machine, reserve);
+            })
+        },
+    )?;
+    eprintln!("{}", chosen.line());
+    Ok((usize::try_from(chosen.slot_ctx)?, chosen.plan))
+}
 
 /// A Qwen3.5 dense file (`qwen35`, or `clef` with its head beside the trunk)
 /// whole on one card, the open [`crate::qwen35_open::open_shape`] names at
@@ -224,7 +304,7 @@ fn open_qwen35(
     path: &Path,
     (ctx, ubatch): (usize, usize),
     image: Option<&EncoderSeat>,
-) -> Result<(Box<dyn Hidden>, Split), GateError> {
+) -> Result<(Box<dyn Hidden>, Arc<Split>), GateError> {
     let reserve = Beside {
         image: image.and_then(|s| s.reserve),
         embedding: None,
@@ -233,7 +313,7 @@ fn open_qwen35(
         crate::qwen35_open::open_seated(path, ctx, ubatch, image.is_some(), &|machine| {
             beside::reserve_on(machine, reserve);
         })?;
-    Ok((Box::new(model), split))
+    Ok((Box::new(model), Arc::new(split)))
 }
 
 /// What the seat opened from the model file, lent to the row's own part
@@ -241,7 +321,7 @@ fn open_qwen35(
 pub struct Backbone {
     body: Box<dyn Hidden>,
     /// The model file (the head's output rows read it).
-    pub file: Split,
+    pub file: Arc<Split>,
     pub tokenizer: Tokenizer,
     /// The context the cache was sized for.
     pub ctx: usize,
@@ -268,6 +348,15 @@ impl Backbone {
         let t = Instant::now();
         let hidden = self.body.prefill_hidden(ids)?;
         Ok((hidden, t.elapsed().as_secs_f64() * 1e3))
+    }
+
+    /// The last position's final-norm hidden state of `ids` and the pass's wall, as
+    /// [`Backbone::hidden`].
+    pub fn last_hidden(&mut self, ids: &[u32]) -> Result<(Vec<f32>, f64), GpuError> {
+        self.body.reset()?;
+        let t = Instant::now();
+        let last = self.body.last_hidden(ids)?;
+        Ok((last, t.elapsed().as_secs_f64() * 1e3))
     }
 
     /// The model's image input, by which a request's images are prepared and laid out in its
@@ -444,6 +533,7 @@ fn ftype_name(v: u64) -> Option<&'static str> {
         18 => "Q6_K",
         30 => "IQ4_XS",
         32 => "BF16",
+        39 => "NVFP4",
         _ => return None,
     })
 }
@@ -486,10 +576,7 @@ struct Load {
     width: u64,
     head: Option<(PathBuf, PathBuf)>,
     open: Open,
-    /// Set `--ctx`, the one context. `None` takes the seats' fit.
-    ctx: Option<usize>,
-    /// `-ub`, the prompt ubatch the user names. `None` is `BLOOMERY_QWEN3_UBATCH`, else the card's room.
-    ubatch: Option<usize>,
+    asked: CtxAsk,
     /// The row's name, which a refusal names.
     row: &'static str,
     vision: vision_seat::Flags,
@@ -599,43 +686,20 @@ fn work(l: &Load, ready: &Sender<Result<(String, usize), String>>, jobs: &Receiv
             )
             .into());
         }
-        let tokenizer = Tokenizer::from_gguf(&l.model)?;
+        let tokenizer = model_file::with_tokenizer(&l.model, |_, t| t.clone())?;
         let image = open_image(l, &*head, &tokenizer)?;
         if let Some(at) = &image {
             vision_seat::seat_record(at).eprint();
         }
-        // The fit sees the encoder's reserve, which the later open counts too.
-        let file = Split::open(&l.model).map_err(|e| format!("open {}: {e}", l.model.display()))?;
-        let census = bloomery_gpu_gates::gpu_census::census()?;
-        let card = Place::A.on(&census)?.card_specs()?[0];
-        let reserve = Beside {
-            image: image.as_ref().and_then(|o| o.seat.reserve),
-            embedding: None,
-        };
-        let media = image.is_some();
-        let rule = ubatch_rule(l.ubatch)?;
-        let chosen = choose_ctx(
-            &file,
-            (l.ctx, 1),
-            (None, None),
-            |c| -> Result<_, GateError> {
-                let ctx =
-                    usize::try_from(c).map_err(|e| format!("a context of {c} positions: {e}"))?;
-                let shape = crate::qwen35_open::open_shape(ctx, media);
-                crate::qwen35_open::probe_whole(&file, shape, card, rule, &|machine| {
-                    beside::reserve_on(machine, reserve);
-                })
-            },
-        )?;
-        eprintln!("{}", chosen.line());
-        let ctx = usize::try_from(chosen.slot_ctx)?;
-        let ubatch = chosen.plan;
-        drop(file);
-        let (_, open_body) = BODIES
+        let body = BODIES
             .iter()
-            .find(|(opens, _)| opens(&l.arch))
+            .find(|b| (b.opens)(&l.arch))
             .ok_or_else(|| format!("no backbone body opens a {} file", l.arch))?;
-        let (body, file) = open_body(&l.model, (ctx, ubatch), image.as_ref().map(|o| &o.seat))?;
+        // The fit sees the image encoder's reserve, which the open counts too.
+        let seat = image.as_ref().map(|o| &o.seat);
+        let (ctx, ubatch) =
+            model_file::with_header(&l.model, |file| (body.settle)(file, &l.asked, seat))??;
+        let (body, file) = (body.open)(&l.model, (ctx, ubatch), seat)?;
         let vision = image
             .as_ref()
             .map(|at| open_encoder(body.context(), at))
@@ -762,8 +826,10 @@ pub fn run(args: &[String], from: Pick, hf: Option<&str>) -> Result<ServeError, 
     arm_screen(levers.screen());
     let (row, head) = head_files(from)?;
     let model = ref_model_path()?;
-    let split = Split::open(&model).map_err(|e| format!("open {}: {e}", model.display()))?;
-    let arch = split.architecture().unwrap_or("<missing>").to_owned();
+    let (arch, width) = model_file::with_header(&model, |split| {
+        let arch = split.architecture().unwrap_or("<missing>").to_owned();
+        (arch, split.arch_get_u64("embedding_length"))
+    })?;
     if !row.backbones.contains(&arch.as_str()) {
         return Err(format!(
             "{} is a {arch} file, and the {} row's head reads the hidden states of {}",
@@ -773,10 +839,7 @@ pub fn run(args: &[String], from: Pick, hf: Option<&str>) -> Result<ServeError, 
         )
         .into());
     }
-    let width = split
-        .arch_get_u64("embedding_length")
-        .ok_or_else(|| format!("{}: no {arch}.embedding_length", model.display()))?;
-    drop(split);
+    let width = width.ok_or_else(|| format!("{}: no {arch}.embedding_length", model.display()))?;
     let model_name = base_name(&model);
     let head_name = head
         .as_ref()
@@ -790,8 +853,10 @@ pub fn run(args: &[String], from: Pick, hf: Option<&str>) -> Result<ServeError, 
         width,
         head,
         open: row.open,
-        ctx: a.ctx,
-        ubatch: a.ubatch,
+        asked: CtxAsk {
+            ctx: a.ctx,
+            ubatch: a.ubatch,
+        },
         row: row.name,
         vision: a.vision,
     };

@@ -486,13 +486,15 @@ SEATS_RS = "crates/gpu-gates/src/bin/shared/serve_seats/mod.rs"
 
 
 def seat_words(root):
-    """The `--model` words of the generative seats (`serve_seats::SEATS`); None in a tree without it."""
+    """The `--model` words of the generative seats (`serve_seats::SEATS`) and the decide seat's, a
+    module of its own; None in a tree without them."""
     try:
         with open(os.path.join(root, SEATS_RS), encoding="utf-8") as fh:
             text = fh.read()
     except OSError:
         return None
-    return set(re.findall(r'seat!\(\s*\w+,\s*(?:source,\s*)?"(\w+)"', text))
+    words = set(re.findall(r'seat!\(\s*\w+,\s*(?:source,\s*)?"(\w+)"', text))
+    return words | set(re.findall(r"^pub mod (decide);", text, re.M))
 
 
 def seat_reds(root, table):
@@ -769,6 +771,8 @@ def self_test():
          seats_rs, 1, "b cuda: `--model zz` is no seat of"),
         ("seats: a seat that starts no row is red", table, seats_rs + 'seat!(\n    c,\n    "c",\n)\n',
          1, "the seat c (crates/gpu-gates/src/bin/shared/serve_seats/mod.rs) starts no row"),
+        ("seats: the decide seat's word starts a row", table.replace("--model b", "--model decide"),
+         seats_rs.replace('"b"', '"a"') + "pub mod decide;\n", 0, "green"),
     ):
         with tempfile.TemporaryDirectory() as d:
             fixture_tree(d, tbl, dict(good_files, **{SEATS_RS: rs}))

@@ -55,6 +55,9 @@ pub enum Program {
     /// The EmbeddingGemma encoders (`crates/gpu-gemma-embedding2`): one
     /// pass of a dense trunk on a card, no routed experts.
     GemmaEmbedding2Body,
+    /// The Nemotron 3.5 Decision encoder (`crates/gpu-nemotron-decision`): one pass of a dense
+    /// trunk on a card, whose readout row the decide seat scores; no routed experts.
+    NemotronDecisionBody,
     /// The raon1 body (`crates/gpu/src/arch/raon1` `Body`): whole-card, its
     /// RDA layers over the common KDA mixer, its gated latent layers, Raon_mHC's
     /// streams and SiTU blocks, and routed experts whose gate·up the common card
@@ -140,8 +143,7 @@ pub fn program_of(arch: Arch) -> Option<Program> {
         // No program runs lfm3 yet: a start that opens one of its files is refused by the
         // coverage check's one item, never sent down another family's path.
         Arch::Lfm3 => None,
-        // No program runs the decision encoder yet; the coverage check names it.
-        Arch::NemotronDecision => None,
+        Arch::NemotronDecision => Some(Program::NemotronDecisionBody),
         Arch::Ergo => Some(Program::ErgoBody),
     }
 }
@@ -164,6 +166,7 @@ impl Program {
             Self::NemotronHBody => "nemotron_h",
             Self::NemotronHMoeBody => "nemotron_h_moe",
             Self::GemmaEmbedding2Body => "gemma-embedding2",
+            Self::NemotronDecisionBody => "nemotron-decision",
             Self::Raon1Body => "raon1",
             Self::KimiK3Body => "kimi-k3",
             Self::MuseSparkBody => "musespark",
@@ -617,7 +620,10 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
             down: kernels::relu2_leg_runs,
         }),
         // The host stage holds every stack on the host: no card leg.
-        Program::NemotronHBody | Program::GemmaEmbedding2Body | Program::Host => None,
+        Program::NemotronHBody
+        | Program::GemmaEmbedding2Body
+        | Program::NemotronDecisionBody
+        | Program::Host => None,
     }
 }
 
@@ -762,9 +768,10 @@ pub fn routed_rule(p: Program) -> RoutedRule {
             pair: leg_pair(p),
         },
         // No routed stack: every one is refused by name.
-        Program::NemotronHBody | Program::GemmaEmbedding2Body | Program::Host => {
-            RoutedRule::PerType(|_| None)
-        }
+        Program::NemotronHBody
+        | Program::GemmaEmbedding2Body
+        | Program::NemotronDecisionBody
+        | Program::Host => RoutedRule::PerType(|_| None),
     }
 }
 

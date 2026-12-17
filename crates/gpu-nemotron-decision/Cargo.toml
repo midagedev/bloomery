@@ -1,0 +1,25 @@
+[package]
+name = "bloomery-gpu-nemotron-decision"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lints]
+workspace = true
+
+# NVIDIA Nemotron 3.5 Decision's encoder: host code only, no `#[cuda_module]` of its own. It composes
+# the kernels of `bloomery-gpu` (the typed GEMMs, the norms, the SwiGLU, the NORM rope-and-append at
+# head 128, the prefill flash of a group of four); it is built with `cargo oxide` because that crate is.
+[dependencies]
+cuda-core.workspace = true
+bloomery-gpu = { path = "../gpu" }
+# Host only: the header read and the token rows.
+bloomery-gguf = { path = "../gguf" }
+bloomery-model = { path = "../model" }
+
+[dev-dependencies]
+# The release's checkpoint folder and the rows the encoder is compared with.
+bloomery-model-hf = { path = "../model-hf" }
+bloomery-refset = { path = "../refset" }
+bloomery-safetensors = { path = "../safetensors" }

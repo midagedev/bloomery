@@ -222,6 +222,9 @@ pub enum Need {
     /// An encoder's output: the linear maps of `proj` widths after the output
     /// norm, then the mean of the token rows.
     Pooled { proj: Vec<u32> },
+    /// An encoder's queries scaled by their position past `every` positions
+    /// ([`crate::QueryScale`]).
+    QueryScale { every: u32 },
     /// A Mamba-2 mixer. The fields are the widths a scan kernel is built for.
     Mamba2 {
         d_inner: u32,
@@ -620,6 +623,9 @@ impl fmt::Display for Need {
                 write!(f, "a per-layer input of {width} values from the token rows")
             }
             Need::EmbedScale => f.write_str("token rows scaled by the root of the hidden width"),
+            Need::QueryScale { every } => {
+                write!(f, "queries scaled by their position past {every}")
+            }
             Need::Pooled { proj } => {
                 write!(
                     f,
@@ -1101,9 +1107,14 @@ pub fn needs(spec: &ModelSpec) -> Vec<(Need, Option<LayerIdx>)> {
         if e.embed_scale {
             model(Need::EmbedScale);
         }
-        model(Need::Pooled {
-            proj: e.proj.clone(),
-        });
+        if let Some(q) = e.query_scale {
+            model(Need::QueryScale { every: q.every });
+        }
+        if !e.proj.is_empty() {
+            model(Need::Pooled {
+                proj: e.proj.clone(),
+            });
+        }
     }
     out
 }

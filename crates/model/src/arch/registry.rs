@@ -407,7 +407,7 @@ pub static ROWS: &[ArchRow] = &[
         names: &["mistral3"],
         read: Some(nemotron_decision::read),
         draft: None,
-        coverage: None,
+        coverage: Some(nemotron_decision::AVAILABLE),
         fixture: None,
     },
     ArchRow {

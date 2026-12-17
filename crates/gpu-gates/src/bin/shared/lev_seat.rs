@@ -39,7 +39,7 @@ pub fn open(from: HeadSource<'_>) -> Result<Box<dyn Decision>, GateError> {
 }
 
 /// Whether a decision crate error is the request's (a 400) or the engine's (a 500).
-fn classify(e: DError) -> DecideError {
+pub fn classify(e: DError) -> DecideError {
     match e {
         DError::Json { .. }
         | DError::JsonTooDeep(_)

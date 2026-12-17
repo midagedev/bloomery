@@ -2454,6 +2454,13 @@ gate-gpu-gemma-embedding-head256:
 gate-gpu-gemma-embedding2-serve *ARGS:
     BLOOMERY_MODEL=qwen3moe ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-gemma-embedding2-serve && bash tools/gate.sh -p bloomery-gpu-gates --features hf --test sentence_prompts && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_gemma_embedding2_serve && D=target/embedding2-serve-gate-$(date +%s)-$$ && mkdir -p "$D" && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_gemma_embedding2_serve --dir "$D" {{ARGS}} && if [ -z "{{ARGS}}" ]; then BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_gemma_embedding2_serve --dir "$D/audio" --audio; fi'
 
+# Nemotron 3.5 Decision's encoder (gpu-nemotron-decision) on a four-layer cut of NVIDIA's NVFP4 release (one layer of
+# each projection mix): every layer's rows and the readout row of six reads against the release's own code
+# (tools/ref/nemotron_decision_layers.py, into $BLOOMERY_DATA/nemotron-decision/layers), and the first read again bit
+# for bit after a longer one.
+gate-gpu-nemotron-decision *ARGS:
+    ./tools/box.sh 'bash tools/gate.sh --gpu --oxide --release -p bloomery-gpu-nemotron-decision --lib -- --include-ignored {{ARGS}}'
+
 # EmbeddingGemma 2's encoder (gpu-gemma-embedding2) end to end on the Q8_0 file the sets are dumped from
 # (refset's gemma_embedding2::MODEL, held to its sha256; the sets' `# model` line names the same path): every
 # text case of mainline's card set (just dump-ref-emb2) through one pass, its taps within the CPU twin's band,

@@ -8,8 +8,9 @@
 //! temperatures are the decision crate's to read.
 
 use gguf::{GgmlType, Split, Value};
-use models::{Arch, EncoderSpec, Mixer, QueryScale};
+use models::{Arch, EncoderSpec, Mixer, Need, QueryScale, RopeMode as SpecRope};
 
+use super::coverage::Available;
 use super::llama::{
     hparams::{Hparams, RopeMode},
     roles,
@@ -19,10 +20,55 @@ use super::mistrallarge4::{hparams::YarnKeys, spec::yarn};
 use super::{
     Read, TrustTier, chat_from_template, finite_positive, meta_bool, meta_str, metadata, spec_u32,
 };
+use crate::placement::accepts::Program;
 use crate::placement::{PlacementError, Role};
 
 /// `decision.type`'s value.
 const DECISION_TYPE: &str = "nvidia-nemotron-decision";
+
+/// What the encoder (`crates/gpu-nemotron-decision`) runs of a description, each row citing its
+/// owner.
+pub const AVAILABLE: &[Available] = &[
+    Available {
+        programs: &[Program::NemotronDecisionBody],
+        at: "gpu/src/flash_gqa_prefill.rs enqueue_g4 (every key; four query heads a key head)",
+        runs: |n| {
+            matches!(
+                n,
+                Need::Bidirectional {
+                    head: 128,
+                    group: 4,
+                    reach: None
+                }
+            )
+        },
+    },
+    Available {
+        programs: &[Program::NemotronDecisionBody],
+        at: "gpu/src/rope_norm.rs enqueue_rope_norm_append (the NORM pairs of head 128, no q/k norm)",
+        runs: |n| {
+            matches!(
+                n,
+                Need::QkRope {
+                    qk_norm: false,
+                    head: 128,
+                    mode: SpecRope::NormTail,
+                    dims: 128
+                }
+            )
+        },
+    },
+    Available {
+        programs: &[Program::NemotronDecisionBody],
+        at: "gpu/src/elem.rs enqueue_swiglu between gpu/src/site.rs gemm launches",
+        runs: |n| matches!(n, Need::DenseFfn { ff } if ff.is_multiple_of(256)),
+    },
+    Available {
+        programs: &[Program::NemotronDecisionBody],
+        at: "gpu-nemotron-decision/src/lib.rs max_ctx (a pass ends where the scale leaves 1)",
+        runs: |n| matches!(n, Need::QueryScale { .. }),
+    },
+];
 
 /// `split`'s description, tensor roles and the defaults the key reads took.
 pub fn read(split: &Split) -> Result<Read, PlacementError> {
@@ -109,30 +155,41 @@ fn fp8_scale(split: &Split, name: &str, trunk: &dyn Fn(&str) -> roles::Claim) ->
 
 #[cfg(test)]
 mod tests {
-    use models::{Act, Ffn, RopeMode as SpecRope};
+    use models::{Act, Ffn};
 
     use super::*;
     use crate::arch::spec;
     use crate::arch::synthetic::{V, header_shaped};
 
-    const E: u64 = 64;
-    const FF: u64 = 96;
+    /// A trunk's hidden width, ff width, query heads, key heads and head width.
+    type Widths = [u64; 5];
+    const SMALL: Widths = [64, 96, 8, 2, 16];
+    const RELEASE: Widths = [4096, 14_336, 32, 8, 128];
 
-    /// The release's keys at a two-layer trunk of `E` values.
+    /// The release's keys at a small two-layer trunk.
     fn keys() -> Vec<(&'static str, V)> {
+        keys_of(SMALL)
+    }
+
+    fn tensors() -> Vec<(String, Vec<u64>)> {
+        tensors_of(SMALL)
+    }
+
+    fn keys_of(w: Widths) -> Vec<(&'static str, V)> {
+        let [e, ff, heads, kv, head] = w.map(|n| u32::try_from(n).expect("a width"));
         vec![
             ("block_count", V::U32(2)),
             ("context_length", V::U32(131_072)),
-            ("embedding_length", V::U32(E as u32)),
-            ("feed_forward_length", V::U32(FF as u32)),
-            ("attention.head_count", V::U32(8)),
-            ("attention.head_count_kv", V::U32(2)),
-            ("attention.key_length", V::U32(16)),
-            ("attention.value_length", V::U32(16)),
+            ("embedding_length", V::U32(e)),
+            ("feed_forward_length", V::U32(ff)),
+            ("attention.head_count", V::U32(heads)),
+            ("attention.head_count_kv", V::U32(kv)),
+            ("attention.key_length", V::U32(head)),
+            ("attention.value_length", V::U32(head)),
             ("attention.layer_norm_rms_epsilon", V::F32(1e-5)),
             ("attention.causal", V::Bool(false)),
             ("attention.temperature_scale", V::F32(0.1)),
-            ("rope.dimension_count", V::U32(16)),
+            ("rope.dimension_count", V::U32(head)),
             ("rope.freq_base", V::F32(5e6)),
             ("rope.scaling.type", V::Str("yarn")),
             ("rope.scaling.factor", V::F32(16.0)),
@@ -145,23 +202,24 @@ mod tests {
         ]
     }
 
-    fn tensors() -> Vec<(String, Vec<u64>)> {
+    fn tensors_of([e, ff, heads, kv, head]: Widths) -> Vec<(String, Vec<u64>)> {
+        let (q, kv) = (heads * head, kv * head);
         let mut t = vec![
-            ("token_embd.weight".to_string(), vec![E, 2]),
-            ("output_norm.weight".to_string(), vec![E]),
-            ("output.weight".to_string(), vec![E, 2]),
+            ("token_embd.weight".to_string(), vec![e, 2]),
+            ("output_norm.weight".to_string(), vec![e]),
+            ("output.weight".to_string(), vec![e, 2]),
         ];
         for l in 0..2 {
             for (stem, dims) in [
-                ("attn_norm", vec![E]),
-                ("attn_q", vec![E, 128]),
-                ("attn_k", vec![E, 32]),
-                ("attn_v", vec![E, 32]),
-                ("attn_output", vec![128, E]),
-                ("ffn_norm", vec![E]),
-                ("ffn_gate", vec![E, FF]),
-                ("ffn_up", vec![E, FF]),
-                ("ffn_down", vec![FF, E]),
+                ("attn_norm", vec![e]),
+                ("attn_q", vec![e, q]),
+                ("attn_k", vec![e, kv]),
+                ("attn_v", vec![e, kv]),
+                ("attn_output", vec![q, e]),
+                ("ffn_norm", vec![e]),
+                ("ffn_gate", vec![e, ff]),
+                ("ffn_up", vec![e, ff]),
+                ("ffn_down", vec![ff, e]),
             ] {
                 t.push((format!("blk.{l}.{stem}.weight"), dims));
             }
@@ -214,10 +272,50 @@ mod tests {
             assert_eq!(
                 layer.ffn,
                 Ffn::Dense {
-                    ff: FF as u32,
+                    ff: 96,
                     act: Act::SwiGlu { limit: None }
                 }
             );
+        }
+    }
+
+    /// The encoder runs every part of the release's description, and of one at widths its kernels
+    /// are not built for the check names the attention.
+    #[test]
+    fn the_release_is_covered() {
+        let missing = |tag, w| {
+            let read = read_of(tag, &keys_of(w), &tensors_of(w)).expect("the header reads");
+            crate::arch::coverage::check(&read.spec, &read.tensors)
+                .into_iter()
+                .map(|u| u.feature)
+                .collect::<Vec<_>>()
+        };
+        // The header's tensors are f32, which no projection reads; its shape is what is checked.
+        let shapes = |tag, w| {
+            let mut all = missing(tag, w);
+            all.retain(|f| !f.starts_with("f32 "));
+            all
+        };
+        assert_eq!(shapes("covered", RELEASE), Vec::<String>::new());
+        let small = shapes("uncovered", SMALL).join("; ");
+        assert!(
+            small.contains("bidirectional GQA flash, head 16"),
+            "{small}"
+        );
+    }
+
+    /// The published GGUFs (NVFP4 and FP8 with a scale beside each, Q4_K_M, Q3_K_M) read whole and
+    /// leave the encoder nothing it does not run. The files are their headers, the rest a hole.
+    #[test]
+    #[ignore = "reads $BLOOMERY_DATA/nemotron-decision/headers"]
+    fn the_published_files_are_covered() {
+        let data = std::env::var("BLOOMERY_DATA").expect("BLOOMERY_DATA");
+        for name in ["parasite6-nvfp4", "dbirks-q4km", "prithiv-q3km"] {
+            let path = format!("{data}/nemotron-decision/headers/{name}.gguf");
+            let split = Split::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let read = spec(&split).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let missing = crate::arch::coverage::check(&read.spec, &read.tensors);
+            assert!(missing.is_empty(), "{path}: {missing:?}");
         }
     }
 

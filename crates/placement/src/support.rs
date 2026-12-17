@@ -72,6 +72,7 @@ pub const fn backends(p: Program) -> &'static [Backend] {
         | Program::NemotronHBody
         | Program::NemotronHMoeBody
         | Program::GemmaEmbedding2Body
+        | Program::NemotronDecisionBody
         | Program::Raon1Body
         | Program::KimiK3Body
         | Program::MuseSparkBody
@@ -870,6 +871,35 @@ pub const ROWS: &[Row] = &[
         ctx_floor: na("an encoder: one pass a request, no token generated"),
         tools: na("an encoder: one pass a request, no token generated"),
         images: at("crates/gpu-gates/src/side_seat.rs", "vision_seat::"),
+        prompt_cache: na(ENCODER),
+        slot_file: na(ENCODER),
+        cache_file: na(ENCODER),
+        kv_share: na(ENCODER),
+        draft_sampled: na(ENCODER),
+        giveback: na(ENCODER),
+        cut: na(ENCODER),
+    }),
+    row!(NemotronDecisionBody, Cuda, "--model decide", ["Nemotron 3.5 Decision 8B"], [
+        "crates/gpu-nemotron-decision/",
+        "crates/gpu-gates/src/bin/shared/nemotron_decision_seat.rs",
+        "crates/model/src/arch/nemotron_decision.rs",
+        "crates/decision/src/nemotron.rs",
+    ], {
+        host: na("a dense trunk: no routed experts, so no expert leaves the card"),
+        nvme: na("a dense trunk: no routed experts, so no expert leaves the card"),
+        node: na("a dense trunk: no routed experts, so no expert leaves the card"),
+        xstream: na("a dense trunk: no routed experts, so no expert leaves the card"),
+        residency: na("a dense trunk: no routed experts, so no expert leaves the card"),
+        prompt_stream: na("a dense trunk: no routed experts, so no expert leaves the card"),
+        checkpoint: na(ENCODER),
+        draft_mtp: na(ENCODER),
+        draft_block: na(ENCODER),
+        draft_lookup: na(ENCODER),
+        parallel: na(ENCODER),
+        ctx: at("crates/gpu-gates/src/bin/shared/nemotron_decision_seat.rs", "choose_ctx("),
+        ctx_floor: na(ENCODER),
+        tools: na(ENCODER),
+        images: na("the release reads text alone: its checkpoint holds no image encoder"),
         prompt_cache: na(ENCODER),
         slot_file: na(ENCODER),
         cache_file: na(ENCODER),

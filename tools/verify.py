@@ -35,6 +35,7 @@ DEVICE_CRATES = {
     "bloomery-gpu-flint",
     "bloomery-gpu-ergo",
     "bloomery-gpu-gemma-embedding2",
+    "bloomery-gpu-nemotron-decision",
     "bloomery-gpu-gemma4a",
     "bloomery-gpu-vision",
     "bloomery-gpu-gates",

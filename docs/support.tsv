@@ -291,6 +291,30 @@ cell	gemma-embedding2	cuda	kv_share	na	an encoder: one pass a request, no token 
 cell	gemma-embedding2	cuda	draft_sampled	na	an encoder: one pass a request, no token generated	
 cell	gemma-embedding2	cuda	giveback	na	an encoder: one pass a request, no token generated	
 cell	gemma-embedding2	cuda	cut	na	an encoder: one pass a request, no token generated	
+row	nemotron-decision	cuda	crates/gpu-nemotron-decision/ crates/gpu-gates/src/bin/shared/nemotron_decision_seat.rs crates/model/src/arch/nemotron_decision.rs crates/decision/src/nemotron.rs
+name	nemotron-decision	cuda	--model decide	Nemotron 3.5 Decision 8B
+cell	nemotron-decision	cuda	host	na	a dense trunk: no routed experts, so no expert leaves the card	
+cell	nemotron-decision	cuda	nvme	na	a dense trunk: no routed experts, so no expert leaves the card	
+cell	nemotron-decision	cuda	node	na	a dense trunk: no routed experts, so no expert leaves the card	
+cell	nemotron-decision	cuda	xstream	na	a dense trunk: no routed experts, so no expert leaves the card	
+cell	nemotron-decision	cuda	residency	na	a dense trunk: no routed experts, so no expert leaves the card	
+cell	nemotron-decision	cuda	prompt_stream	na	a dense trunk: no routed experts, so no expert leaves the card	
+cell	nemotron-decision	cuda	checkpoint	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	draft_mtp	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	draft_block	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	draft_lookup	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	parallel	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/nemotron_decision_seat.rs	choose_ctx(
+cell	nemotron-decision	cuda	ctx_floor	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	tools	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	images	na	the release reads text alone: its checkpoint holds no image encoder	
+cell	nemotron-decision	cuda	prompt_cache	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	slot_file	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	cache_file	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	kv_share	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	draft_sampled	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	giveback	na	an encoder: one pass a request, no token generated	
+cell	nemotron-decision	cuda	cut	na	an encoder: one pass a request, no token generated	
 row	raon1	cuda	crates/gpu/src/arch/raon1/ crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs crates/model/src/arch/raon1/ crates/app/src/arch/raon1/
 name	raon1	cuda	--model raon1	Raon-1-mini-preview
 cell	raon1	cuda	host	na	whole on the card: its plan keeps nothing on the host tier	

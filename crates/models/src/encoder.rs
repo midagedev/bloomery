@@ -1,5 +1,6 @@
-//! An embedding model: a trunk every position of which attends both ways,
-//! then one row per input, the mean of the token rows.
+//! An encoder: a trunk every position of which attends both ways, then one row
+//! per input, the mean of the token rows (an embedding model) or the row of the
+//! position its caller reads (a decision model).
 
 /// What an encoder carries past the trunk its [`crate::ModelSpec`] lists.
 /// Its GQA layers have equal key and value widths, no attention sinks and no
@@ -18,7 +19,7 @@ pub struct EncoderSpec {
     pub per_layer: Option<u32>,
     /// The widths of the linear maps after the output norm, in order; the last
     /// is the embedding's. With no activation between them they commute with
-    /// the mean.
+    /// the mean. Empty: no map and no mean, the rows are read by position.
     pub proj: Vec<u32>,
     /// The token rows multiplied by the square root of the hidden width before
     /// the first layer.

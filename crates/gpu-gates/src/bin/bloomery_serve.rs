@@ -155,6 +155,11 @@ mod clef_seat;
 #[path = "shared/lev_seat.rs"]
 mod lev_seat;
 
+// Nemotron 3.5 Decision's row's own part and body (`crate::nemotron_decision_seat`).
+#[cfg(feature = "clef")]
+#[path = "shared/nemotron_decision_seat.rs"]
+mod nemotron_decision_seat;
+
 #[cfg(feature = "deepseek41")]
 #[path = "shared/ds41_serve_levers.rs"]
 mod serve_levers;
