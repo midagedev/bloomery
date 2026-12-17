@@ -224,6 +224,7 @@ Every flag has a sensible default — leave `--place` and `BLOOMERY_*` unset at 
 | **Nemotron 3 Nano 4B** / **Nemotron-3.5-Lightning 30B-A3B** / **Nemotron 3.5 Bolt 74B-A9B** | GGUF | `bloomery-serve -m <nemotron.gguf>` | Whole-card or hybrid card+CPU |
 | **Muse Spark Open 816B-A42B** / **Mistral Large 4** / **Solar-Open2-250B** / **Amazon Ergo** | GGUF | `bloomery-serve -m <first-shard.gguf>` | Workstation-scale GPU + RAM + NVMe paging ([`docs/models.md`](docs/models.md)) |
 | **Clef-Flash** / **lev** *(decision models)* | GGUF | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` | Structured decision endpoint |
+| **Nemotron 3.5 Decision 8B** *(decision model)* | NVFP4 safetensors folder, GGUF | `bloomery-serve -m /models/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` | Direct vendor NVFP4 load, text of up to 131,072 tokens |
 | **Standard GGUF dialects** *(Mistral, Mixtral, Yi, OLMo, SmolLM, StarCoder2, …)* | GGUF | `bloomery-serve-metal -m <model.gguf>` | Capability-matched loader (`trust=capability-matched`), strict feature refusal |
 
 Check the live feature matrix compiled into your binary with zero downloads:

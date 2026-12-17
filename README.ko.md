@@ -224,6 +224,7 @@ bin\bloomery-serve.exe --model inkling-2-mini --port 8080
 | **Nemotron 3 / 3.5** *(Nano 4B, Lightning 30B, Bolt 74B)* | GGUF | `bloomery-serve -m <nemotron.gguf>` | 전체 GPU 또는 GPU+CPU 하이브리드 |
 | **Muse Spark Open 816B** / **Mistral Large 4 (1T)** / **Solar-Open2 250B** / **Amazon Ergo** | GGUF | `bloomery-serve -m <first-shard.gguf>` | 워크스테이션급 GPU + RAM + NVMe 페이징 ([`docs/models.md`](docs/models.md)) |
 | **Clef-Flash** / **lev** *(의사결정 모델)* | GGUF | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` | 구조화 의사결정 엔드포인트 |
+| **Nemotron 3.5 Decision 8B** *(의사결정 모델)* | NVFP4 safetensors 폴더, GGUF | `bloomery-serve -m /models/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` | NVIDIA의 NVFP4 파일을 변환 없이 바로 로드, 최대 131,072토큰의 텍스트 |
 | **표준 GGUF 방언** *(Mistral, Mixtral, Yi, OLMo, SmolLM, StarCoder2 등)* | GGUF | `bloomery-serve-metal -m <model.gguf>` | 커널 능력 매칭 로드(`trust=capability-matched`), 미지원 기능 명시적 거부 |
 
 현재 바이너리가 지원하는 모델별 기능 매트릭스는 모델 다운로드 없이 바로 조회할 수 있습니다:

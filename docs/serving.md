@@ -1557,6 +1557,22 @@ request; it reads text alone, so an image is a 501. A read is at most the server
 tokens: a longer one is a 400 that names the question, and nothing is truncated. `--ubatch-size` is refused, a read
 being one pass.
 
+The time of one question on an RTX 5090 (driver 615.71.09, 600 W; the server's defaults; the median of five requests,
+of two from 64,021 tokens for the GGUF; the request's wall at the client):
+
+| Read | NVIDIA's NVFP4 folder | `Q4_K_M` GGUF |
+|---:|---:|---:|
+| 143 tokens | 42 ms | 22 ms |
+| 1,031 tokens | 126 ms | 95 ms |
+| 4,017 tokens | 0.51 s | 0.42 s |
+| 16,027 tokens | 3.0 s | 2.7 s |
+| 32,036 tokens | 8.7 s | 7.9 s |
+| 64,021 tokens | 27.8 s | 26.3 s |
+| 130,034 tokens | not measured | 96.8 s |
+
+Every position reads every other, so past about 16,000 tokens the time grows with the square of the read. A request of
+several questions reads the state once a question.
+
 `/v1/systemone` follows llama.cpp's decision server wire (`model` optional, `/v1/models`, 501 for video and for an
 image when the seat has no encoder, upstream's `confidence` formula). A generative seat answers the same route too,
 section 11.1.
