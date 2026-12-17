@@ -77,6 +77,9 @@
 //! m-column gemv, a part's rows alone through the wide GEMM, and rows past
 //! the weight refused by name.
 //!
+//! The scales an FP8_B128 weight is resident with (`row_scales`): one a row
+//! or one a block, after the load, a join and a split.
+//!
 //! The expert select (`sel`, through `site::resident_sel_f32`, the MTP
 //! draft's routed launch): a stack of 4 experts of 64 rows of 256 values in
 //! FP8_B128, and the same stack's shape in Q8_0 (the shared entry), at six
@@ -566,6 +569,7 @@ mod gate {
             ok &= plane_shapes(gpu, &g32, (scales_of(ty), tag))?;
         }
         ok &= normalized_head(gpu, dir)?;
+        ok &= row_scales(gpu, dir)?;
         ok &= autotune_case(gpu, &split, dir)?;
         Ok(ok)
     }
@@ -968,6 +972,53 @@ mod gate {
         let part = (rows - last, last);
         let named = by_name(gpu, wide_at, (tag, &w, JOINT), (rows, k), part, 0x5eed_0833)?;
         Ok(joined && named)
+    }
+
+    /// FP8_B128 parts whose rows hold one scale each, and one whose last row
+    /// holds two: the resident weight's scales after the load, a join of each
+    /// kind and a split.
+    fn row_scales(gpu: &Gpu, dir: &Path) -> Result<bool, GateError> {
+        let (rows, k) = (4, 256);
+        let raw = |last: f32| -> Vec<u8> {
+            (0..rows * k / 128)
+                .flat_map(|b| {
+                    let scale = [0.5f32, -0.25, 0.0, 2.0][b / 2];
+                    let scale = if b + 1 == rows * k / 128 { last } else { scale };
+                    scale.to_le_bytes().into_iter().chain([0x38; 128])
+                })
+                .collect()
+        };
+        let path = dir.join("fp8-row-scales.gguf");
+        let names = ["row_a", "row_b", "row_c", "tile"];
+        let tensors: Vec<_> = names
+            .iter()
+            .map(|&n| {
+                let last = if n == "tile" { 1.0 } else { 2.0 };
+                decl(n, GgmlType::FP8_B128, (rows, k), raw(last))
+            })
+            .collect();
+        write_gguf(&path, &[], &tensors)?;
+        let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let stream = gpu.stream();
+        let mut w = Weights::load_where(stream, &split, |n| names.contains(&n))?;
+        let scales = |w: &Weights, n: &str| w.e4m3("gate_mxfp8", n).map(|w| w.scales);
+        let mut ok = scales(&w, "row_a")? == E4m3Scales::Fp8Rows
+            && scales(&w, "tile")? == E4m3Scales::Fp8B128;
+        w.join_rows(stream, &["row_a", "row_b"], "derived.rows".to_string())?;
+        w.join_rows(stream, &["row_c", "tile"], "derived.mixed".to_string())?;
+        ok &= scales(&w, "derived.rows")? == E4m3Scales::Fp8Rows
+            && scales(&w, "derived.mixed")? == E4m3Scales::Fp8B128;
+        w.split_rows(
+            stream,
+            "derived.rows",
+            3,
+            "derived.head".to_string(),
+            "derived.rest".to_string(),
+        )?;
+        ok &= scales(&w, "derived.head")? == E4m3Scales::Fp8Rows
+            && scales(&w, "derived.rest")? == E4m3Scales::Fp8Rows;
+        println!("fp8_b128 clause=row_scales {}", verdict(ok));
+        Ok(ok)
     }
 
     fn normalized_head(gpu: &Gpu, dir: &Path) -> Result<bool, GateError> {

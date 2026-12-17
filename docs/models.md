@@ -57,7 +57,7 @@ A 32 GB card (RTX 5090) has no column here: [One 32 GB card](#one-32-gb-card-rtx
 | Amazon Ergo mixed (our GGUF) | one RTX 5090: the trunk and 317 of the 16,128 routed experts on the card at a context of 32,768 (474 at 2,048) | 251 GiB ran it: 245.4 GB of experts in RAM and 60.8 GB paged from NVMe at that context. No run on a smaller host is recorded | 336.04 GB (13 shards) |
 | Clef-Flash | 12 GB covers every quantization (the files run 4.80–9.68 GB) | any | 4.8–9.7 GB; a `qwen35`-layout file adds the release's head (243 MB, fetched) |
 | lev `Q4_K_M` | 6.12 GB at its default 16,384 context (the server's fit line) | any | 3.0 GB |
-| Nemotron 3.5 Decision 8B `NVFP4` | 11,194 MiB at its default 131,072 context, 7,106 MiB at `--ctx-size 16384` (nvidia-smi, RTX 5090) | any | 7.1 GB |
+| Nemotron 3.5 Decision 8B `NVFP4` | 11,096 MiB at its default 131,072 context, 7,008 MiB at `--ctx-size 16384` (nvidia-smi, RTX 5090) | any | 7.1 GB |
 | Qwen3.6-35B `Q4_K_M` | 24 GB whole, or 12–16 GB split (automatic) | 32 GB whole; about 10 GB free beside a small card | 21.2 GB |
 | Ornith-1.5-35B `Q4_K_M` | 24 GB whole, or 12–16 GB split (automatic) | 32 GB whole; about 10 GB free beside a small card | 21.7 GB |
 | Ornith-1.5-122B `Q4_K_M` | one 48 GB card (RTX A6000: the dense trunk and 6,623 of the 12,288 routed experts at the default 262,144 context, 7,737 at ctx 8,192); a 24 GB card alone was not tried | the routed experts the card does not hold: 5,665 at the default context, a host need of 36.6 GB (32.4 GB of expert cache, 4.3 GB of checkpoint pins; `--plan --place a`). With an RTX 3090 as the expert tier (`--place bp`) the 3090 holds 4,112, the host 1,553 and the need is 13.3 GB | 75.8 GB (one file) |

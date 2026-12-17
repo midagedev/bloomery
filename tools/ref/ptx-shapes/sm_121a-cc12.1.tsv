@@ -459,11 +459,11 @@ generate_ds41 mxfp8_gemv_mcol_staged 0 0
 generate_ds41 mxfp8_gemv_mcol_staged_wide 0 0
 generate_ds41 mxfp8_mma_gemm 0 0
 generate_ds41 mxfp8_tile_gemm 0 0
-# PIN(2026-10-31): JIT local 0 -> 8 bytes (cc 12.1 JIT on GB10 driver 595.84; ptxas 13.3.73 sm_121a spills 0), read
-# after the tile's last device-code change, which takes its stages by TMA on stage barriers.
-generate_ds41 mxfp8_w8a8_gemm 0 8
-# PIN(2026-10-31): mxfp8_w8a8_gemm_bf16 JIT local 8 B, spill 0 (sm_121a ptxas 13.3.73, cc 12.1 JIT on GB10 driver 595.84), as mxfp8_w8a8_gemm's: the same tile and a BF16 store.
-generate_ds41 mxfp8_w8a8_gemm_bf16 0 8
+# PIN(2026-12-17): mxfp8_w8a8_gemm and _bf16 JIT local 8 -> 0 B, spill 0: the tile takes its stages by cp.async, no bulk copy and no stage barrier. fp8_rows_w8a8_gemm and _bf16, new entries, the same tile with one scale a row: 0 and 0 (gate-ptx-spill, GB10, JIT cuda 13.0).
+generate_ds41 fp8_rows_w8a8_gemm 0 0
+generate_ds41 fp8_rows_w8a8_gemm_bf16 0 0
+generate_ds41 mxfp8_w8a8_gemm 0 0
+generate_ds41 mxfp8_w8a8_gemm_bf16 0 0
 # PIN(2026-10-25): MXFP8 W8A8 norm-gate spill and GB10 JIT local measured with ptxas 13.3.73, driver 595.84, sm_121a.
 # PIN(2026-10-25): 376 -> 364 spill bytes (ptxas 13.3.73 sm_121a, GB10 driver 595.84) when the epilogue also writes
 # the output's MXFP8 form. JIT local bytes remain unchanged.
