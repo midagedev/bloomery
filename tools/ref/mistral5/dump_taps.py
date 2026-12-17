@@ -9,8 +9,15 @@ position, every MoE layer's router picks and weights at every position, the fina
 decode steps taken one token at a time.
 
 Numerics contract ("path" in every manifest):
-  * residual streams fp32; wide read mixes in fp32, rounds the mix to bf16, RMS-norms in fp32 with one final
-    rounding (REF wide_residual.py:58-237); a standalone RMSNorm rounds twice (REF ir/ops/layernorm.py).
+  * residual streams in the dtype the reference picks: `bool(getattr(config, "residual_in_fp32", False))`
+    (REF model.py:700), false for this checkpoint (params.json has no such key and the config adapter never sets
+    one), so the streams are **bf16** (REF model.py:222, wide_residual.py:49): every write rounds the new stream to
+    bf16 (RNE, `.to(x.dtype)`, REF wide_residual.py:183) and every read rounds the factor to bf16 first (REF
+    wide_residual.py:196). `--streams fp32` is the explicit variant; `--streams auto` (default) follows params.json.
+    The fused kernel does the write arithmetic in fp32 (fma) and does not round the write or retention factors
+    (the torch fallback `connection.write` does, REF wide_residual.py:476-486; the CUDA path is the kernel).
+    The wide read mixes in fp32, rounds the mix to bf16, RMS-norms in fp32 with one final rounding (REF
+    wide_residual.py:58-237); a standalone RMSNorm rounds twice (REF ir/ops/layernorm.py).
   * FP8 linears (DSA q/k/v/o, indexer wq_b, shared experts, dense FFN): weight = e4m3(w / pow2 scale) * scale
     (REF model.py:152-181), activation = dynamic MXFP8 (e4m3, ue8m0 scale per 32, ceil-pow2 of amax/448;
     REF wide_residual.py:88-101, mxfp8_utils.py:_mxfp8_e4m3_quantize_torch). Both operands are exactly
@@ -35,7 +42,7 @@ Numerics contract ("path" in every manifest):
 usage:
   dump_taps.py prompts OUT.json [--tekken PATH]        write the three prompt id lists
   dump_taps.py dump --model DIR --prompts P.json --out DIR [--which p8,p64,p300] [--steps 4]
-                    [--acts on|off] [--mid fp32|bf16] [--mutate NAME] [--all-pos-p8] [--feed-from DIR]
+                    [--streams auto|bf16|fp32] [--acts on|off] [--mid fp32|bf16] [--mutate NAME] [--all-pos-p8] [--feed-from DIR]
   dump_taps.py stats --taps DIR --out FILE.json         router statistics from a dump's p300 pass
   dump_taps.py selfcheck --fork DIR --model DIR --taps DIR --prompts P.json --out FILE   the fork's own Triton kernels vs this code
   dump_taps.py compare A_DIR B_DIR [--which p8,..] [--sublayers N] [--passes K]   bit equality and first divergence
@@ -135,6 +142,7 @@ def timed(name):
 
 
 class Opts:
+    streams = "auto"  # residual stream dtype: auto = params.json `residual_in_fp32` (absent -> False -> bf16), or force bf16 / fp32
     timing = False
     acts = "on"  # MXFP8 activation quantization of the FP8 linears and routed experts
     mid = "fp32"  # routed experts' intermediate: fp32 (fused epilogue) or bf16 (fallback rounding point)
@@ -214,11 +222,12 @@ def clamped_relu2_fallback(x, scale):
 
 
 def wide_read(streams, read_logit, norm_w, eps):
-    """REF wide_residual.py:176-219 + _rms_norm_store: streams [T,S,D] fp32 -> normed bf16 [T,D]."""
-    f = torch.sigmoid(read_logit.float())
-    mix = torch.zeros_like(streams[:, 0])
+    """REF wide_residual.py:176-219 + _rms_norm_store: streams [T,S,D] (bf16 or fp32) -> normed bf16 [T,D].
+    The read factor is rounded to the stream dtype first (line 196 `factor.to(x.dtype)`), the mix accumulates in fp32."""
+    f = torch.sigmoid(read_logit.float()).to(streams.dtype).float()
+    mix = torch.zeros(streams.shape[0], streams.shape[2], dtype=F32, device=streams.device)
     for s in range(streams.shape[1]):
-        mix = fma(f[s], streams[:, s], mix)
+        mix = fma(f[s], streams[:, s].float(), mix)
     x = mix.to(BF16).float()
     d = x.shape[-1]
     var = (x * x).sum(-1, keepdim=True) / d
@@ -226,12 +235,14 @@ def wide_read(streams, read_logit, norm_w, eps):
 
 
 def wide_write(streams, update, write_logit, retention_logit, max_forget):
-    """REF wide_residual.py:164-191: update [T,D] fp32 -> new streams [T,S,D] fp32."""
+    """REF wide_residual.py:164-191: update [T,D] fp32 -> new streams [T,S,D] in the stream dtype. fp32 arithmetic,
+    one rounding to the stream dtype at the store (line 183 `.to(x.dtype)`); the write and retention factors stay fp32."""
     write = torch.sigmoid(write_logit.float()) * 2.0
     keep = fma(torch.sigmoid(-retention_logit.float()), torch.tensor(-max_forget, device=streams.device, dtype=F32), torch.ones((), device=streams.device))
     if Opts.mutate == "no_retention":
         keep = torch.ones_like(keep)
-    return fma(update[:, None, :], write[None, :, None], streams * keep[None, :, None])
+    new = fma(update[:, None, :], write[None, :, None], streams.float() * keep[None, :, None])
+    return new.to(streams.dtype)
 
 
 def route_logits(logits, bias, k, routed_scale):
@@ -317,6 +328,13 @@ class Oracle:
         self.S = p["residual"]["wide_residual"]["num_residuals"]
         assert not p["residual"]["wide_residual"]["wide_embedding"]
         self.max_forget = float(p["residual"]["wide_residual"]["retention"]["max_forget"])
+        # REF model.py:700 `bool(getattr(config, "residual_in_fp32", False))`; mistral.py's adapter never sets it, so only a
+        # top-level params.json key can (the reference's own tests: flash True, nano False).
+        rf = bool(p.get("residual_in_fp32", False))
+        self.streams_source = "params.json residual_in_fp32" if "residual_in_fp32" in p else "params.json has no residual_in_fp32 -> reference default False"
+        if Opts.streams != "auto":
+            rf, self.streams_source = Opts.streams == "fp32", f"--streams {Opts.streams} (params.json says {p.get('residual_in_fp32', 'nothing')})"
+        self.sdt = F32 if rf else BF16
         g = p["gdp"]
         self.g = g
         assert g["n_qk_heads"] == g["n_v_heads"], "grouped GDP heads are not part of this checkpoint"
@@ -334,6 +352,7 @@ class Oracle:
         self.ro_logit = self.f.get("wide_residual_readout.read_logit").to(DEV)
         self.norm_w = self.f.get("norm.weight").to(DEV)
         self.emb = self.f.get("tok_embeddings.weight")
+        assert self.emb.dtype == BF16, f"the stream dtype rule assumes a bf16 model dtype, embedding is {self.emb.dtype}"
         self.head = self.f.get("output.weight").to(DEV)
         self.vocab = self.head.shape[0]
         torch.cuda.synchronize()
@@ -525,15 +544,15 @@ class Oracle:
     @torch.no_grad()
     def run(self, ids, pos0, st, all_pos=False):
         T = len(ids)
-        x = self.emb[torch.as_tensor(ids)].to(DEV).float().unsqueeze(1).repeat(1, self.S, 1)  # REF model.py:796-798
+        x = self.emb[torch.as_tensor(ids)].to(DEV).to(self.sdt).unsqueeze(1).repeat(1, self.S, 1)  # REF model.py:796-798
         taps = dict(resid={}, update={}, router_ids={}, router_w={}, router_margin={}, resid_all={})
         mf = self.max_forget
 
         def tap(si, x, upd):
-            taps["resid"][si] = x[-1].cpu()
+            taps["resid"][si] = x[-1].float().cpu()
             taps["update"][si] = upd[-1].float().cpu()
             if all_pos:
-                taps["resid_all"][si] = x.cpu()
+                taps["resid_all"][si] = x.float().cpu()
 
         for bi, b in enumerate(self.blocks):
             mix_in = wide_read(x, b.a_read, b.attn_norm, self.eps)
@@ -584,7 +603,7 @@ def argmax_first(logits):
 def cmd_dump(a):
     from safetensors.torch import save_file
 
-    Opts.acts, Opts.mid, Opts.mutate, Opts.timing = a.acts, a.mid, a.mutate, a.timing
+    Opts.acts, Opts.mid, Opts.mutate, Opts.timing, Opts.streams = a.acts, a.mid, a.mutate, a.timing, a.streams
     prompts = json.loads(Path(a.prompts).read_text())
     o = Oracle(a.model)
     n_sub = o.p["n_layers"]
@@ -625,7 +644,7 @@ def cmd_dump(a):
         man = dict(
             prompt=name, n_prompt=len(ids), gen_ids=gen, argmax_ids=own, teacher_forced=bool(forced), steps=a.steps, n_sublayers=n_sub, pattern=o.pat,
             moe_tags=[b.fi for b in o.blocks if b.fk == "E"], vocab=o.vocab,
-            path=dict(acts=Opts.acts, mid=Opts.mid, mutate=Opts.mutate, kv_cache="fp8_ds_mla row rule (pow2 scale / 128), dequantized to bf16",
+            path=dict(streams=str(o.sdt).split(".")[1], streams_source=o.streams_source, acts=Opts.acts, mid=Opts.mid, mutate=Opts.mutate, kv_cache="fp8_ds_mla row rule (pow2 scale / 128), dequantized to bf16",
                       gdp="exact fp32 recurrence", dsa_indexer="not modelled (L <= dsa.topk)", matmul="fp32 accumulate, TF32 off",
                       head="torch.mm(bf16, bf16, out_dtype=float32)"),
             fp8_off_grid={k: v for k, v in o.fp8_off.items() if v[1]},
@@ -714,7 +733,12 @@ def cmd_compare(a):
             first = next((i for i in range(n) if float(diff[i] / ref[i]) > a.tol), None)
             tags = sorted(int(t.rsplit(".", 1)[1]) for t in A if t.startswith(f"pass{k}.router_ids.") and int(t.rsplit(".", 1)[1]) < n)
             r_eq = sum(bool((A[f"pass{k}.router_ids.{t}"] == B[f"pass{k}.router_ids.{t}"]).all()) for t in tags)
-            row = dict(prompt=name, pass_=k, resid_bit_equal=bool((ra == rb).all()), resid_max_rel=float((diff / ref).max()), first_div=first, router_layers_equal=f"{r_eq}/{len(tags)}")
+            changed = total = 0
+            for t in tags:  # rows whose set of 10 picks differs (order ignored)
+                ia, ib = A[f"pass{k}.router_ids.{t}"].sort(-1).values, B[f"pass{k}.router_ids.{t}"].sort(-1).values
+                changed += int((ia != ib).any(-1).sum())
+                total += ia.shape[0]
+            row = dict(prompt=name, pass_=k, resid_bit_equal=bool((ra == rb).all()), resid_max_rel=float((diff / ref).max()), first_div=first, router_layers_equal=f"{r_eq}/{len(tags)}", pick_rows_changed=f"{changed}/{total}")
             if not a.sublayers:
                 la, lb = A[f"pass{k}.logits"], B[f"pass{k}.logits"]
                 row.update(logits_bit_equal=bool((la == lb).all()), logits_max_abs=float((la - lb).abs().max()),
@@ -779,8 +803,9 @@ def cmd_selfcheck(a):
     T, S_, D = streams.shape
     g = torch.Generator(device=dev).manual_seed(7)
     upd = (torch.randn(T, D, device=dev, generator=g) * 0.7).to(BF16)
-    for quantize in (False, True):
-        flat = streams.reshape(T, S_ * D).contiguous()
+    for sdt, quantize in ((BF16, False), (BF16, True), (F32, False), (F32, True)):
+        st_in = streams.to(sdt)
+        flat = st_in.reshape(T, S_ * D).contiguous()
         new = torch.empty_like(flat)
         out = torch.empty(T, D, dtype=BF16, device=dev)
         q = torch.empty(T, D, dtype=E4M3, device=dev) if quantize else flat
@@ -792,15 +817,15 @@ def cmd_selfcheck(a):
             T, flat.stride(0), out.stride(0), out.stride(0), upd.stride(0), 0, o.eps, o.eps, o.max_forget,
             NUM_STREAMS=S_, HIDDEN_SIZE=D, BLOCK_SIZE=bs, STORE_NORMED=True, QUANTIZE=quantize, READ2=False, STORE_NORMED2=False,
             QUANTIZE2=False, WRITE=True, EXTRA_UPDATE=False, launch_pdl=False, num_warps=min(max(bs // 256, 4), 16), enable_fp_fusion=False)
-        mine = wide_write(streams, upd.float(), b0.a_write, b0.a_ret, o.max_forget)
+        mine = wide_write(st_in, upd.float(), b0.a_write, b0.a_ret, o.max_forget)
         mine_n = wide_read(mine, b0.a_read, b0.attn_norm, o.eps)
         row = dict(streams_bit_equal_fraction=float((mine.reshape(T, -1) == new).float().mean()),
-                   streams_max_abs=float((mine.reshape(T, -1) - new).abs().max()), streams_abs_rms=float(new.pow(2).mean().sqrt()),
+                   streams_max_abs=float((mine.reshape(T, -1).float() - new.float()).abs().max()), streams_abs_rms=float(new.float().pow(2).mean().sqrt()),
                    normed_bit_equal_fraction=float((mine_n == out).float().mean()), normed_max_abs=float((mine_n.float() - out.float()).abs().max()))
         if quantize:
             qm, _ = mx8_quant(mine_n)
             row["fp8_payload_bit_equal"] = bool((qm.reshape(T, D).view(torch.uint8) == q.view(torch.uint8)).all())
-        report(f"wide_read_write quantize={quantize}", **row)
+        report(f"wide_read_write streams={str(sdt).split('.')[1]} quantize={quantize}", **row)
     # B. the fork's clamped relu^2 kernel
     fk = extract(nv / "mlp.py", ["_clamped_relu2_kernel"], wd, "mlp")
     x = (torch.randn(64, 4096, device=dev, generator=g) * 9).to(BF16)
@@ -870,6 +895,7 @@ def main():
     d.add_argument("--out", required=True)
     d.add_argument("--which", default="p8,p64,p300")
     d.add_argument("--steps", type=int, default=4)
+    d.add_argument("--streams", choices=["auto", "bf16", "fp32"], default="auto", help="residual stream dtype; auto follows params.json residual_in_fp32 (absent = False = bf16, as the reference)")
     d.add_argument("--acts", choices=["on", "off"], default="on")
     d.add_argument("--mid", choices=["fp32", "bf16"], default="fp32")
     d.add_argument("--mutate", choices=["nibble", "shortcut_post", "gdp_steps1", "no_retention"], default=None)
