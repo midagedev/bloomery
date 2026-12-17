@@ -22,7 +22,7 @@ use bloomery_gpu::flash_gqa_prefill::{FlashGqaPrefill, GqaPrefillArgs};
 use bloomery_gpu::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
 use bloomery_gpu::rope_norm::{NormArgs, RopeNormKernels};
 use bloomery_gpu::rope_table::{RopeRows, RopeSpec, RopeTable};
-use bloomery_gpu::site::{self, SiteTy, SiteWeight, WideActs, WideForms, WideKernels};
+use bloomery_gpu::site::{self, DenseActs, SiteTy, SiteWeight, WideKernels};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, Window, WindowMut, to_host};
 use cuda_core::DeviceBuffer;
@@ -279,43 +279,15 @@ struct Kernels {
     flash: FlashGqaPrefill,
 }
 
-/// The quantized forms of one width's columns and the types that read them.
-struct Input {
-    acts: WideActs,
-    tys: Vec<SiteTy>,
-}
-
-impl Input {
-    fn new(gpu: &Gpu, (tys, width): (Vec<SiteTy>, usize), cols: usize) -> Result<Input, GpuError> {
-        let acts = WideActs::new(gpu.stream(), forms(&tys), cols, width)?;
-        Ok(Input { acts, tys })
-    }
-}
-
-/// The quantized forms sites of types `tys` read; their f32 rows are the pass's own buffers.
-fn forms(tys: &[SiteTy]) -> WideForms {
-    WideActs::wants_of(tys).without_f32()
-}
-
-/// The types that read each of a pass's three inputs, with the input's width: the stream's, the
-/// heads' and the block's.
-fn inputs(d: &Dims, layers: &[Layer]) -> [(Vec<SiteTy>, usize); 3] {
-    let tys = |of: &dyn Fn(&Layer) -> Vec<SiteTy>| {
-        let mut all: Vec<SiteTy> = Vec::new();
-        for ty in layers.iter().flat_map(of) {
-            if !all.contains(&ty) {
-                all.push(ty);
-            }
-        }
-        all
-    };
+/// The projections that read each of a pass's three inputs, with the input's width: the stream's,
+/// the heads' and the block's.
+fn inputs<'a>(d: &Dims, layers: &'a [Layer]) -> [(Vec<&'a Projection>, usize); 3] {
+    let of =
+        |sites: &dyn Fn(&'a Layer) -> Vec<&'a Projection>| layers.iter().flat_map(sites).collect();
     [
-        (
-            tys(&|l| vec![l.q.ty, l.k.ty, l.v.ty, l.gate.ty, l.up.ty]),
-            d.hidden,
-        ),
-        (tys(&|l| vec![l.o.ty]), d.heads * HEAD),
-        (tys(&|l| vec![l.down.ty]), d.ff),
+        (of(&|l| vec![&l.q, &l.k, &l.v, &l.gate, &l.up]), d.hidden),
+        (of(&|l| vec![&l.o]), d.heads * HEAD),
+        (of(&|l| vec![&l.down]), d.ff),
     ]
 }
 
@@ -324,9 +296,9 @@ fn inputs(d: &Dims, layers: &[Layer]) -> [(Vec<SiteTy>, usize); 3] {
 struct Scratch {
     chunk: usize,
     route: GemmRoute,
-    hidden: Input,
-    heads: Input,
-    ff: Input,
+    hidden: DenseActs,
+    heads: DenseActs,
+    ff: DenseActs,
     x: DeviceBuffer<f32>,
     xn: DeviceBuffer<f32>,
     sum: DeviceBuffer<f32>,
@@ -349,7 +321,10 @@ impl Scratch {
         let chunk = ctx.min(CHUNK);
         let acts: usize = inputs(d, layers)
             .iter()
-            .map(|(tys, width)| forms(tys).bytes(chunk, *width))
+            .map(|(sites, width)| {
+                let tys: Vec<SiteTy> = sites.iter().map(|p| p.ty).collect();
+                DenseActs::bytes_of(&tys, (chunk, *width))
+            })
             .sum();
         let (qw, kw) = (d.heads * HEAD, d.kv * HEAD);
         let whole = (d.hidden + qw) * size_of::<f32>() + 2 * kw * size_of::<u16>();
@@ -361,7 +336,7 @@ impl Scratch {
 
     /// The buffers of passes of up to `ctx` positions, `chunk` of them a launch.
     fn new(
-        gpu: &Gpu,
+        (gpu, w): (&Gpu, &Weights),
         d: &Dims,
         layers: &[Layer],
         (ctx, chunk): (usize, usize),
@@ -370,14 +345,17 @@ impl Scratch {
         let whole = |width: usize| DeviceBuffer::<f32>::zeroed(stream, width * ctx);
         let rows = |width: usize| DeviceBuffer::<f32>::zeroed(stream, width * chunk);
         let (qw, kw) = (d.heads * HEAD, d.kv * HEAD);
-        let [hidden, heads, ff] = inputs(d, layers);
+        let [hidden, heads, ff] = inputs(d, layers).map(|(sites, width)| {
+            let names: Vec<&str> = sites.iter().map(|p| &*p.name).collect();
+            DenseActs::of_sites(gpu, (w, &names), (chunk, width))
+        });
         let positions = u32::try_from(ctx).map_err(|_| shape(format!("{ctx} positions")))?;
         Ok(Scratch {
             chunk,
             route: GemmRoute::new(stream, chunk, 1)?,
-            hidden: Input::new(gpu, hidden, chunk)?,
-            heads: Input::new(gpu, heads, chunk)?,
-            ff: Input::new(gpu, ff, chunk)?,
+            hidden: hidden?,
+            heads: heads?,
+            ff: ff?,
             x: whole(d.hidden)?,
             xn: rows(d.hidden)?,
             sum: rows(d.hidden)?,
@@ -506,7 +484,7 @@ impl Encoder {
         let stream = gpu.stream();
         let w = load(&split, &gpu)?;
         let rope = RopeRows::new(stream, &RopeTable::new(&recipe)?, HEAD, ctx)?;
-        let s = Scratch::new(&gpu, &dims, &layers, (ctx, chunk.min(ctx)))?;
+        let s = Scratch::new((&gpu, &w), &dims, &layers, (ctx, chunk.min(ctx)))?;
         let k = Kernels {
             gemm: GemmKernels::load(gpu.context())?,
             g32: Gemm32Kernels::load(gpu.context())?,
@@ -671,7 +649,7 @@ impl Encoder {
             .enqueue_rms_norm(stream, &*c.of(&s.x, e)?, gain, dims.eps, e, n, &mut s.xn)?;
         let mut q = c.of_mut(&mut s.q, dims.heads * HEAD)?;
         let cx = Gemm { gpu, w, k, n };
-        cx.quantize(l, &mut s.hidden, &s.xn)?;
+        cx.quantize(l, &mut s.hidden, &s.xn, &[&layer.q, &layer.k, &layer.v])?;
         cx.run(&layer.q, &s.hidden, &s.xn, &s.route, &mut q)?;
         cx.run(&layer.k, &s.hidden, &s.xn, &s.route, &mut s.k)?;
         cx.run(&layer.v, &s.hidden, &s.xn, &s.route, &mut s.v)?;
@@ -726,7 +704,7 @@ impl Encoder {
             },
         )?;
         let cx = Gemm { gpu, w, k, n };
-        cx.quantize(l, &mut s.heads, &s.att)?;
+        cx.quantize(l, &mut s.heads, &s.att, &[&layer.o])?;
         cx.run(&layer.o, &s.heads, &s.att, &s.route, &mut s.out)?;
         gpu.elem()
             .enqueue_add(stream, &s.out, &*c.of(&s.x, e)?, e * n, &mut s.sum)
@@ -749,12 +727,12 @@ impl Encoder {
         gpu.elem()
             .enqueue_rms_norm(stream, &s.sum, gain, dims.eps, e, n, &mut s.xn)?;
         let cx = Gemm { gpu, w, k, n };
-        cx.quantize(l, &mut s.hidden, &s.xn)?;
+        cx.quantize(l, &mut s.hidden, &s.xn, &[&layer.gate, &layer.up])?;
         cx.run(&layer.gate, &s.hidden, &s.xn, &s.route, &mut s.gate)?;
         cx.run(&layer.up, &s.hidden, &s.xn, &s.route, &mut s.up)?;
         gpu.elem()
             .enqueue_swiglu(stream, &s.gate, &s.up, dims.ff * n, &mut s.glu)?;
-        cx.quantize(l, &mut s.ff, &s.glu)?;
+        cx.quantize(l, &mut s.ff, &s.glu, &[&layer.down])?;
         cx.run(&layer.down, &s.ff, &s.glu, &s.route, &mut s.out)?;
         gpu.elem()
             .enqueue_add(stream, &s.out, &s.sum, e * n, &mut *c.of_mut(&mut s.x, e)?)
@@ -777,18 +755,30 @@ impl Gemm<'_> {
         }
     }
 
-    /// `x`'s columns in every form the layers' sites of this width read.
-    fn quantize(&self, l: usize, input: &mut Input, x: &DeviceBuffer<f32>) -> Result<(), GpuError> {
-        let fault = self.gpu.layer_sink(l)?;
-        let Input { acts, tys } = input;
-        acts.quantize(self.gpu, &self.wide(), fault, x, self.n, tys)
+    /// `x`'s columns in every form `readers` read.
+    fn quantize(
+        &self,
+        l: usize,
+        acts: &mut DenseActs,
+        x: &DeviceBuffer<f32>,
+        readers: &[&Projection],
+    ) -> Result<(), GpuError> {
+        let names: Vec<&str> = readers.iter().map(|p| &*p.name).collect();
+        site::resident_quantize(
+            self.gpu,
+            &self.wide(),
+            (self.w, &names),
+            (x, self.n),
+            acts.out(),
+            self.gpu.layer_sink(l)?,
+        )
     }
 
     /// `y = W · x`, token-major, over the columns [`Gemm::quantize`] last wrote from `x`.
     fn run(
         &self,
         p: &Projection,
-        input: &Input,
+        acts: &DenseActs,
         x: &DeviceBuffer<f32>,
         route: &GemmRoute,
         y: &mut DeviceBuffer<f32>,
@@ -798,7 +788,7 @@ impl Gemm<'_> {
             &self.wide(),
             (p.ty, self.w, SiteWeight::Resident(&p.name)),
             p.rows,
-            &input.acts.input(x),
+            &acts.input(x),
             (route, GemmInput::PerSlot),
             self.n,
             y,

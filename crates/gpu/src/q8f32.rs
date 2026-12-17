@@ -4137,7 +4137,7 @@ impl Q8F32Kernels {
                     module
                         .mxfp8_gemv(stream, &prep, qs, e, x, n_rows, k, e_cols, n_rows, 1, 0, y)?;
                 }
-                E4m3Scales::Fp8B128 => {
+                E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => {
                     let prep = module.prepare_fp8_b128_gemv(cfg)?;
                     module.fp8_b128_gemv(stream, &prep, qs, e, x, n_rows, k, y)?;
                 }
@@ -4191,7 +4191,7 @@ impl Q8F32Kernels {
                     _ => self.mxfp8_cols(stream, &l, x, (cols, staged), y)?,
                 }
             }
-            E4m3Scales::Fp8B128 => {
+            E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => {
                 let prep = module.prepare_fp8_b128_gemv_mcol(cfg)?;
                 module
                     .fp8_b128_gemv_mcol(stream, &prep, qs, e, x, n_rows, k, m, y_row, y_col, y)?;
@@ -4522,7 +4522,7 @@ impl Q8F32Kernels {
     ) -> Result<(), GpuError> {
         let what = "enqueue_e4m3_gemv_sel_f32";
         let (rows, k) = w.dimensions(what)?;
-        if w.scales != E4m3Scales::Fp8B128 {
+        if w.scales.ggml() != GgmlType::FP8_B128 {
             return Err(GpuError::shape(
                 what,
                 format!("a {} stack has no expert-select entry", w.scales.ggml()),
@@ -4804,6 +4804,9 @@ pub enum E4m3Scales {
     /// FP8_B128 (`GgmlType::FP8_B128`): a 128-value block's f32 scale, one a
     /// word ([`Fp8B128Bytes`]).
     Fp8B128,
+    /// [`E4m3Scales::Fp8B128`]'s planes where every row holds one scale in
+    /// all its blocks, as a file with one scale a tensor or a row gives.
+    Fp8Rows,
 }
 
 impl E4m3Scales {
@@ -4812,7 +4815,7 @@ impl E4m3Scales {
     pub fn ggml(self) -> GgmlType {
         match self {
             E4m3Scales::Mxfp8 => GgmlType::MXFP8,
-            E4m3Scales::Fp8B128 => GgmlType::FP8_B128,
+            E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => GgmlType::FP8_B128,
         }
     }
 
@@ -4821,8 +4824,23 @@ impl E4m3Scales {
     pub(crate) fn planes(self) -> Format {
         match self {
             E4m3Scales::Mxfp8 => Format::Mxfp8,
-            E4m3Scales::Fp8B128 => Format::Fp8B128,
+            E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => Format::Fp8B128,
         }
+    }
+
+    /// The scales of FP8_B128 planes whose rows do, or do not, each hold one.
+    pub(crate) fn fp8(one_a_row: bool) -> E4m3Scales {
+        if one_a_row {
+            E4m3Scales::Fp8Rows
+        } else {
+            E4m3Scales::Fp8B128
+        }
+    }
+
+    /// Whether the native W8A8 tile takes the scales: a block's own power of
+    /// two, or one scale a row.
+    pub(crate) fn native(self) -> bool {
+        matches!(self, E4m3Scales::Mxfp8 | E4m3Scales::Fp8Rows)
     }
 
     /// The `e` plane's words a row of `k` values (a whole number of the

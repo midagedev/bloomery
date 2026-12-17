@@ -8,12 +8,14 @@ other. No activation is quantized, so a pass that quantizes its own is held to a
 
   python nemotron_decision_layers.py OUT READS.jsonl
   python nemotron_decision_layers.py long OUT
+  python nemotron_decision_layers.py --activations OUT
 
 OUT gets cut/{model.safetensors,config.json}, layers.safetensors (a read's ids, its hidden rows after
 each layer, its last normed row, its scores over the whole vocabulary rows kept) and check.txt. `long`
 adds long.safetensors over the cut OUT holds: a read of 20,000 ids (the reads end to end, repeated),
 past the positions where the release starts to scale its queries, and its normed rows at a few, with
-that scale and without.
+that scale and without. `--activations` runs OUT's reads again with every projection's input quantized
+as the release's calibration has a runtime do it, and prints the mean relative error of each layer's rows.
 """
 
 import json
@@ -143,9 +145,37 @@ def long(out, n=20_000):
     print(note)
 
 
+def activations(out):
+    from nemotron_decision_answers import quantized
+
+    cut, want = load_file(out / "cut" / "model.safetensors"), load_file(out / "layers.safetensors")
+    model = trunk(json.loads((out / "cut" / "config.json").read_text()), cut, "eager")
+    for name, module in model.named_modules():
+        if name.endswith("_proj"):
+            module.register_forward_pre_hook(quantized(cut.__getitem__, "model." + name))
+    rows = []
+    for layer in model.layers:
+        layer.register_forward_hook(lambda _m, _i, o: rows.append(o[0] if isinstance(o, tuple) else o))
+    for at in range(sum(k.endswith(".ids") for k in want)):
+        ids = want[f"{at}.ids"].long()
+        rows.clear()
+        with torch.no_grad():
+            model(ids[None], attention_mask=torch.zeros(1, 1, len(ids), len(ids)), use_cache=False)
+        errors = []
+        for got, exact in zip(rows, want[f"{at}.layers"]):
+            got, exact = got.reshape(-1, got.shape[-1]), exact.reshape(-1, got.shape[-1])
+            errors.append(((got - exact).norm(dim=1) / exact.norm(dim=1)).mean().item())
+        note = f"activations: read {at}, {len(ids)} ids, layers {[f'{e:.4f}' for e in errors]}"
+        with open(out / "check.txt", "a") as f:
+            f.write(note + "\n")
+        print(note)
+
+
 def main():
     if sys.argv[1] == "long":
         return long(Path(sys.argv[2]))
+    if sys.argv[1] == "--activations":
+        return activations(Path(sys.argv[2]))
     out, reads_file = Path(sys.argv[1]), Path(sys.argv[2])
     (out / "cut").mkdir(parents=True, exist_ok=True)
     reads = [r for line in reads_file.read_text().splitlines() for r in json.loads(line)["reads"]]

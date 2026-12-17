@@ -586,10 +586,9 @@ fn with_planes<R>(
         (SiteTy::Bf16, DevWeight::Bf16 { w, .. }) => f(Planes::Bf16(&*view(what, at, w)?)),
         (SiteTy::Mxfp8, DevWeight::Mxfp8 { qs, e, .. })
         | (SiteTy::Fp8B128, DevWeight::Fp8B128 { qs, e, .. }) => {
-            let scales = if ty == SiteTy::Mxfp8 {
-                E4m3Scales::Mxfp8
-            } else {
-                E4m3Scales::Fp8B128
+            let scales = match w {
+                DevWeight::Fp8B128 { scales, .. } => *scales,
+                _ => E4m3Scales::Mxfp8,
             };
             let (qs, e) = (view(what, at, qs)?, view(what, at, e)?);
             f(Planes::E4m3(E4m3Weight {
@@ -1811,6 +1810,7 @@ pub(crate) fn resident_gemm_norm_gate(
                 && out
                     .as_deref()
                     .is_some_and(|o| only_form(gpu, w, readers, o) == Some(MmaForm::Mxfp8))
+                && planes.scales == E4m3Scales::Mxfp8
                 && crate::gemm::mxfp8_w8a8_reads(&planes, act, input, m) =>
         {
             let out = out.ok_or(GpuError::state(what, "the readers' q8 blocks of 32"))?;
@@ -1917,27 +1917,29 @@ fn wide_by_name(
     )
 }
 
-/// Whether a site of type `ty` copies its input's `form` on the dense MMA
-/// tile when the input holds it ([`GemmAct32::with_form`]): a BF16 site the
-/// BF16 form; on a native block-scaled build an MXFP8 site the MXFP8 form.
-fn copies_form(gpu: &Gpu, ty: SiteTy, form: MmaForm) -> bool {
-    let reader = match form {
-        MmaForm::Bf16 => SiteTy::Bf16,
-        MmaForm::Mxfp8 if cfg!(bloomery_nvfp4_mma) => SiteTy::Mxfp8,
-        MmaForm::Mxfp8 => return false,
+/// Whether a site of the resident weight `w` copies its input's `form` on the
+/// dense MMA tile when the input holds it ([`GemmAct32::with_form`]): a BF16
+/// site the BF16 form; on a native block-scaled build an MXFP8 site, or an
+/// FP8_B128 one with one scale a row, the MXFP8 form.
+fn copies_form(gpu: &Gpu, w: &DevWeight, form: MmaForm) -> bool {
+    let reads = match (form, w) {
+        (MmaForm::Bf16, DevWeight::Bf16 { .. }) => true,
+        (MmaForm::Mxfp8, DevWeight::Mxfp8 { .. }) => cfg!(bloomery_nvfp4_mma),
+        (MmaForm::Mxfp8, DevWeight::Fp8B128 { scales, .. }) => {
+            cfg!(bloomery_nvfp4_mma) && scales.native()
+        }
+        _ => false,
     };
-    gpu.q8f32().dense_mma && ty == reader
+    gpu.q8f32().dense_mma && reads
 }
 
 /// Whether a site of one of the resident weights `names` copies `form`
-/// ([`copies_form`] of its resident type).
+/// ([`copies_form`]).
 #[must_use]
 pub(crate) fn reads_form(gpu: &Gpu, w: &Weights, names: &[&str], form: MmaForm) -> bool {
-    names.iter().any(|n| {
-        w.get(n)
-            .and_then(of_resident)
-            .is_some_and(|ty| copies_form(gpu, ty, form))
-    })
+    names
+        .iter()
+        .any(|n| w.get(n).is_some_and(|w| copies_form(gpu, w, form)))
 }
 
 /// The forms of the first `m` columns of the f32 rows `x` that a site of one
@@ -2016,6 +2018,28 @@ pub fn resident_wants(w: &Weights, names: &[&str]) -> WideForms {
         .fold(WideForms::NONE, |acc, ty| acc.union(WideActs::wants(ty)))
 }
 
+/// Who reads an input's 32-value columns in the native FP4 form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fp4Rows {
+    /// No NVFP4 site.
+    Unread,
+    /// NVFP4 sites, and sites of the q8 blocks of 32.
+    Beside,
+    /// NVFP4 sites alone.
+    Alone,
+}
+
+impl Fp4Rows {
+    fn of(tys: &[SiteTy]) -> Fp4Rows {
+        let blocks = |&ty: &SiteTy| ty != SiteTy::Nvfp4 && WideActs::wants(ty).q32;
+        match (tys.contains(&SiteTy::Nvfp4), tys.iter().any(blocks)) {
+            (false, _) => Fp4Rows::Unread,
+            (true, true) => Fp4Rows::Beside,
+            (true, false) => Fp4Rows::Alone,
+        }
+    }
+}
+
 /// The quantized forms of one wide input a body's resident dense sites read
 /// ([`resident_quantize`]): the q8_1 blocks of 128 when a K-quant site reads
 /// the rows, and the 32-value scratch, its q8 blocks of 32 held only when a
@@ -2047,6 +2071,71 @@ impl DenseActs {
                 .transpose()?,
             q32,
         })
+    }
+
+    /// `cols` columns of `k` values in the quantized forms the resident sites
+    /// `names` read: each [`MmaForm`] one copies, and where an NVFP4 site
+    /// reads them the native FP4 form on a build that has it, the q8 blocks
+    /// of 32 beside it only for a site of another type. Load-time only.
+    pub fn of_sites(
+        gpu: &Gpu,
+        (w, names): (&Weights, &[&str]),
+        (cols, k): (usize, usize),
+    ) -> Result<DenseActs, GpuError> {
+        let tys: Vec<SiteTy> = names
+            .iter()
+            .filter_map(|n| w.get(n).and_then(of_resident))
+            .collect();
+        let forms: Vec<MmaForm> = [MmaForm::Bf16, MmaForm::Mxfp8]
+            .into_iter()
+            .filter(|&f| reads_form(gpu, w, names, f))
+            .collect();
+        let stream = gpu.stream();
+        let wants = WideActs::wants_of(&tys);
+        let acts = DenseActs::new(
+            stream,
+            WideForms {
+                q32: false,
+                ..wants
+            },
+            (cols, k),
+            &[],
+        )?;
+        let q32 = match Fp4Rows::of(&tys) {
+            Fp4Rows::Alone => GemmAct32::new_native_input(stream, cols, k)?,
+            Fp4Rows::Beside => GemmAct32::new_routed(stream, cols, k)?,
+            Fp4Rows::Unread => GemmAct32::with_planes(stream, cols, k, wants.q32)?,
+        };
+        Ok(DenseActs {
+            q32: forms
+                .iter()
+                .try_fold(q32, |act, &f| act.with_form(stream, f))?,
+            ..acts
+        })
+    }
+
+    /// The most device bytes [`DenseActs::of_sites`] holds for sites of
+    /// types `tys`: an FP8_B128 site counted as one with a scale a row.
+    #[must_use]
+    pub fn bytes_of(tys: &[SiteTy], (cols, k): (usize, usize)) -> usize {
+        let native = cfg!(bloomery_nvfp4_mma);
+        let wants = WideActs::wants_of(tys);
+        let fp4 = native && k.is_multiple_of(64) && Fp4Rows::of(tys) != Fp4Rows::Unread;
+        let q32 = wants.q32 && !(fp4 && Fp4Rows::of(tys) == Fp4Rows::Alone);
+        let reads = |ty: SiteTy| tys.contains(&ty);
+        let mxfp8 = native && (reads(SiteTy::Mxfp8) || reads(SiteTy::Fp8B128));
+        let forms = WideForms {
+            q32,
+            f32: false,
+            ..wants
+        };
+        // FP4 codes, a scale byte a 16-value block and a scale a column; a
+        // BF16 or MXFP8 form's values, scale bytes and refusal word.
+        forms.bytes(cols, k)
+            + cols
+                * (usize::from(fp4) * (k / 2 + k / 16 + 4)
+                    + usize::from(reads(SiteTy::Bf16)) * (2 * k + 4)
+                    + usize::from(mxfp8) * (k + k / 32 + 4))
     }
 
     pub fn bytes(&self) -> usize {
@@ -2364,7 +2453,9 @@ fn swiglu(
             let y = rows.f32.as_deref_mut().ok_or_else(|| lacks("f32 rows"))?;
             gpu.elem().enqueue_swiglu(stream, g, u, cols * blk.ff, y)?;
             match rows.q32.as_deref_mut() {
-                Some(q32) => write_forms(k, stream, (&*y, cols), q32, |f| copies_form(gpu, ty, f)),
+                Some(q32) => write_forms(k, stream, (&*y, cols), q32, |f| {
+                    reads_form(gpu, blk.w, &[name], f)
+                }),
                 None => Ok(()),
             }
         }

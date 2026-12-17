@@ -9200,10 +9200,9 @@ mod gate {
                     run(&shifted, &e, mx, &act, &mut out),
                     "is not 16-byte aligned",
                 );
-                let other_scales = says(
-                    run(&qs, &e, E4m3Scales::Fp8B128, &act, &mut out),
-                    "not MXFP8's",
-                );
+                let other_scales = [E4m3Scales::Fp8B128, E4m3Scales::Fp8Rows]
+                    .into_iter()
+                    .all(|s| says(run(&qs, &e, s, &act, &mut out), "not MXFP8's"));
                 let stale = says(run(&qs, &e, mx, &bf16, &mut out), "MXFP8 form");
                 let other_k = says(run(&qs, &e, mx, &act, &mut out_k), "not 128");
                 let no_room = says(run(&qs, &e, mx, &act, &mut out_bf16), "with_form");
@@ -9966,7 +9965,17 @@ mod gate {
                 );
                 return Ok(refused);
             }
-            let mut ok = true;
+            // The first bulk copy a process runs makes the driver hold 3.4 GB
+            // of an RTX 5090 until the process ends (docs/perf-tried.md).
+            let bulk: usize = bloomery_gpu_gates::ptx::modules(&bundles)?
+                .iter()
+                .map(|m| bloomery_gpu_gates::ptx::count(m.text(), b"cp.async.bulk"))
+                .sum();
+            let mut ok = bulk == 0;
+            println!(
+                "gemm32 case=mxfp8_w8a8_no_bulk_copy found={bulk} {}",
+                verdict(ok)
+            );
             // Unit weights pick one activation each: every cell is one value of
             // the form, against the host's quantizer, over blocks of every
             // magnitude, rounding ties, E4M3 subnormals, zero blocks and amax on
@@ -10136,6 +10145,89 @@ mod gate {
                     verdict(pass)
                 );
                 ok &= pass;
+                // The same codes as an FP8_B128 weight of one scale a row: an
+                // exact sum times the scale, rounded once. A column the exact
+                // owner replays takes the planes' scales, off the tile's
+                // value by the rounding of its K terms.
+                {
+                    let scale = |r: usize| 0.011 * (1 + r % 7) as f32;
+                    let fh: Vec<u32> = (0..rows * k / 128)
+                        .map(|b| scale(b / (k / 128)).to_bits())
+                        .collect();
+                    let f = DeviceTensor::upload(stream, &fh, rows, k / 128)?;
+                    let of = |scales| E4m3Weight {
+                        qs: &qs,
+                        e: &f,
+                        scales,
+                    };
+                    let code = |at: usize| {
+                        let byte = (qh[at / 4] >> (8 * (at % 4))) & 255;
+                        match byte {
+                            0x38 => 1.0f64,
+                            0xb8 => -1.0,
+                            0x30 => 0.5,
+                            _ => 2.0,
+                        }
+                    };
+                    let run = |x: &DeviceBuffer<f32>| {
+                        let mut a =
+                            GemmAct32::new(stream, n, k)?.with_form(stream, MmaForm::Mxfp8)?;
+                        g32.enqueue_mxfp8_cols(stream, x, n, &mut a)?;
+                        let w = of(E4m3Scales::Fp8Rows);
+                        let mut y = DeviceBuffer::from_host(stream, &vec![SENT; rows * n + 16])?;
+                        g32.enqueue_mxfp8_w8a8(stream, w, x, &a, n, &mut y)?;
+                        let mut half =
+                            DeviceBuffer::from_host(stream, &vec![0x1234u16; rows * n + 16])?;
+                        g32.enqueue_mxfp8_w8a8(stream, w, x, &a, n, &mut half)?;
+                        let (y, half) = (y.to_host_vec(stream)?, half.to_host_vec(stream)?);
+                        let bf16 = (0..rows * n)
+                            .all(|at| same16(half[at], gguf::quant::fp32_to_bf16_bits(y[at])))
+                            && half[rows * n..].iter().all(|&h| h == 0x1234)
+                            && y[rows * n..].iter().all(|&v| v == SENT);
+                        // Planes whose rows hold several scales are refused.
+                        let mut z = DeviceBuffer::from_host(stream, &vec![SENT; rows * n])?;
+                        let mixed = of(E4m3Scales::Fp8B128);
+                        let refused = matches!(
+                            g32.enqueue_mxfp8_w8a8(stream, mixed, x, &a, n, &mut z),
+                            Err(e) if e.to_string().contains("native tile does not take")
+                        );
+                        Ok::<_, GateError>((y, bf16, refused))
+                    };
+                    let (clean, bf16, refused) = run(&x)?;
+                    let off = (0..rows * n)
+                        .filter(|&at| {
+                            let (r, c) = (at % rows, at / rows);
+                            let sum = (0..k)
+                                .map(|z| code(r * k + z) * f64::from(xq[c * k + z]))
+                                .sum::<f64>() as f32;
+                            clean[at] != sum * scale(r)
+                        })
+                        .count();
+                    let c = n.min(64) - 1;
+                    let mut dirty = xh.clone();
+                    dirty[c * k + 1] = f32::from_bits(0x5780_0000);
+                    let (got, bf16_dirty, _) = run(&DeviceBuffer::from_host(stream, &dirty)?)?;
+                    let cells = (0..rows * n).all(|at| {
+                        let (r, col) = (at % rows, at / rows);
+                        if col != c {
+                            return got[at].to_bits() == clean[at].to_bits();
+                        }
+                        let terms = (0..k).map(|z| code(r * k + z) * f64::from(dirty[c * k + z]));
+                        let (sum, size) =
+                            terms.fold((0.0f64, 0.0f64), |(s, a), t| (s + t, a + t.abs()));
+                        let s = f64::from(scale(r));
+                        (f64::from(got[at]) - sum * s).abs()
+                            <= size * s * k as f64 * f64::from(f32::EPSILON)
+                    });
+                    let pass = off == 0 && bf16 && bf16_dirty && refused && cells;
+                    println!(
+                        "gemm32 case=fp8_rows_w8a8 rows={rows} K={k} n={n} cells_off_oracle={off} bf16_store_bits={} \
+                         mixed_scales_refused={refused} replayed_column={cells} {}",
+                        bf16 && bf16_dirty,
+                        verdict(pass)
+                    );
+                    ok &= pass;
+                }
                 // A value the tensor cores cannot take sends its column to
                 // the exact owner; a scale byte out of 10..=165 its row.
                 // Every other cell keeps its W8A8 bits.

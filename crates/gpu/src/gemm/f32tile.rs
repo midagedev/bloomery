@@ -75,14 +75,6 @@ use cuda_device::shared::cvta_generic_to_shared_u32;
 use cuda_device::vector::{F32x2, F32x4, U32x4};
 use cuda_device::wmma::{ldmatrix_x4_shared_u32, mma_m16n8k16_f32_bf16};
 use cuda_device::{DisjointSlice, thread, warp};
-#[cfg(bloomery_nvfp4_mma)]
-use cuda_device::{
-    barrier::{
-        Barrier, fence_proxy_async_shared_cta, mbarrier_arrive, mbarrier_arrive_expect_tx,
-        mbarrier_init, mbarrier_try_wait_parity,
-    },
-    tma::{TmaDescriptor, cp_async_bulk_tensor_2d_g2s},
-};
 
 /// Columns and rows one block covers.
 pub(super) const TILE_COLS: usize = 32;
@@ -614,19 +606,6 @@ pub(crate) trait MmaRows: TileRows {
         0
     }
 
-    /// For a weight whose staged units are its stored bytes ([`tma_mma_tile`]),
-    /// whether the 64 units of a row from unit `at` (a multiple of 64) pass
-    /// the check [`Self::land`] makes when it lands their first piece.
-    ///
-    /// # Safety
-    ///
-    /// The units lie inside the weight's rows.
-    #[cfg(bloomery_nvfp4_mma)]
-    #[inline(always)]
-    unsafe fn span_fits(self, _at: usize) -> bool {
-        true
-    }
-
     /// One tensor-core step on a row fragment `a` and a column fragment `b`
     /// of 16 units each: BF16 `m16n8k16`, or for a scaled weight E4M3
     /// `m16n8k32` whose block scales are the low bytes of `sa` and `sb` in
@@ -1139,6 +1118,28 @@ impl MmaTile {
 }
 
 impl MmaTile {
+    /// Multiplies this thread's cells by their row's `gain(row)`, a row past
+    /// the last (`rows`) by the last one's: the part of a weight's scale its
+    /// staged units leave out.
+    #[cfg(bloomery_nvfp4_mma)]
+    #[inline(always)]
+    pub(crate) fn scale_rows(&mut self, rows: usize, gain: impl Fn(usize) -> f32) {
+        // Values 2h and 2h + 1 of a fragment share a row (`fragment_cell`),
+        // and so do the four fragments of a row tile.
+        for mi in 0..4 {
+            thread::__unroll_config::<0>();
+            for h in 0..2 {
+                thread::__unroll_config::<0>();
+                let g = gain(self.coordinates(16 * mi + 2 * h).0.min(rows - 1));
+                for j in 0..4 {
+                    thread::__unroll_config::<0>();
+                    self.values[mi][j][2 * h] *= g;
+                    self.values[mi][j][2 * h + 1] *= g;
+                }
+            }
+        }
+    }
+
     /// Whether any thread of the block staged an operand that fails
     /// [`mma_fits`]; if so, also marks this thread's cells whose row or column
     /// staged one, the cells [`Self::store`] leaves to [`Self::replay`].
@@ -1538,189 +1539,6 @@ pub(crate) unsafe fn bf16_mma_tile<W: MmaRows, X: MmaCols>(
             stage_pass!(s, s + 2 < stages);
         }
     }
-    Some(MmaTile {
-        values: acc,
-        row0,
-        col0,
-        warp,
-        lane,
-        lines: bad,
-        bad: 0,
-    })
-}
-
-/// Bytes of one operand's TMA box: 128 lines of one stage's 64 bytes.
-#[cfg(bloomery_nvfp4_mma)]
-pub(crate) const MMA_BOX_BYTES: u32 = (MMA_ROWS * MMA_LINE * 2) as u32;
-
-/// [`bf16_mma_tile`] for operands whose staged units are their stored bytes
-/// (MXFP8 codes), each stage's two 128-line boxes brought by TMA from
-/// `w_map` and `x_map` (UINT8 `[lines][K bytes]`, box 64 by 128 bytes,
-/// 64-byte swizzle, which is [`mma_piece_at`]'s layout). Lines past the last
-/// row or column arrive as zeros; their cells are never stored.
-///
-/// Thread 0 issues the copies: stages 0 and 1 first, stage s + 2 when stage
-/// s starts, into the buffer of stage s - 1 once every warp has released it.
-/// `bars` are [`STAGES`] `full` barriers (one arrival and the boxes' bytes)
-/// then [`STAGES`] `empty` barriers (one arrival a warp); stage s waits the
-/// parity of its round s / STAGES. No block barrier runs in the loop; one
-/// after it hands the stages to the epilogue. Scale words stay global reads,
-/// and each thread checks the spans of its two copy lines
-/// ([`MmaRows::span_fits`]) as [`MmaRows::land`] does for a fetched piece,
-/// so the tile's `lines` are [`bf16_mma_tile`]'s.
-///
-/// # Safety
-///
-/// [`bf16_mma_tile`]'s contract for scaled operands, `w_map` and `x_map`
-/// encoding w's rows and x's n columns of K bytes, sh 1024-byte aligned and
-/// bars 2·STAGES uninitialized barriers of this block.
-#[cfg(bloomery_nvfp4_mma)]
-#[inline(always)]
-#[allow(
-    clippy::needless_range_loop,
-    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
-)]
-#[allow(
-    clippy::question_mark,
-    reason = "the kernel's early return on the raster; a `?` would move its PTX"
-)]
-pub(crate) unsafe fn tma_mma_tile<W: MmaRows, X: MmaCols>(
-    (w, w_map): (W, &TmaDescriptor),
-    (x, x_map): (X, &TmaDescriptor),
-    (rows, k, n): (u32, u32, u32),
-    sh: *mut f32,
-    bars: *mut Barrier,
-) -> Option<MmaTile> {
-    const { assert!(W::SCALED && X::SCALED) };
-    let (rows, kk, n) = (rows as usize, k as usize, n as usize);
-    let Some((row0, col0)) = mma_tile_origin::<W>(rows, n) else {
-        return None;
-    };
-    let tid = thread::threadIdx_x() as usize;
-    let lane = warp::lane_id() as usize;
-    let warp = tid / 32;
-    let (wr, wc) = mma_warp_at(warp);
-    let stages = kk / MMA_LINE;
-    let words = sh.cast::<u32>();
-    // SAFETY: sh is this block's shared allocation (this fn's contract).
-    let shared = unsafe { cvta_generic_to_shared_u32(words.cast_const().cast::<u8>()) };
-    let (full, empty) = (bars, bars.wrapping_add(STAGES));
-    if tid == 0 {
-        for b in 0..STAGES {
-            // SAFETY: the block's own barriers, before any other use.
-            unsafe {
-                mbarrier_init(full.add(b), 1);
-                mbarrier_init(empty.add(b), MMA_THREADS / 32);
-            }
-        }
-        // SAFETY: makes the initialized barriers visible to the TMA unit.
-        unsafe { fence_proxy_async_shared_cta() };
-    }
-    thread::sync_threads();
-    // Thread 0's copies of stage $s into its buffer, completing on its full
-    // barrier.
-    macro_rules! issue {
-        ($s:expr) => {{
-            let s = $s;
-            let bar = full.wrapping_add(s % STAGES);
-            let stage = words.wrapping_add((s % STAGES) * STAGE_FLOATS);
-            let cols = stage.wrapping_add(MMA_COLS_AT);
-            let at = (2 * MMA_LINE * s) as i32;
-            // SAFETY: the stage's full barrier and buffer in sh, released by
-            // every warp, the maps of this fn's contract, and boxes inside the
-            // 2 * MMA_BOX_BYTES the arrival expects. A launch without a cluster
-            // is a cluster of this one block, so its shared addresses are the
-            // copies' cluster addresses.
-            unsafe {
-                let _ = mbarrier_arrive_expect_tx(bar, 1, 2 * MMA_BOX_BYTES);
-                cp_async_bulk_tensor_2d_g2s(stage.cast(), w_map, at, row0 as i32, bar);
-                cp_async_bulk_tensor_2d_g2s(cols.cast(), x_map, at, col0 as i32, bar);
-            }
-        }};
-    }
-    if tid == 0 {
-        issue!(0);
-        issue!(1);
-    }
-
-    let origin = (row0 + wr, col0 + wc);
-    // SAFETY: stage 0 starts a stage pair inside K.
-    let (mut sa, mut sb) = unsafe { mma_scale_words(w, x, origin, (rows, kk, n), lane, 0) };
-    // This thread's copy lines, as bf16_mma_tile's: bit i (2 + i) is set
-    // once weight (activation) line i holds a value that fails mma_fits.
-    let (slot, line) = (tid % MMA_PIECES, tid / MMA_PIECES);
-    let w_lines = [
-        (row0 + line).min(rows - 1) * kk,
-        (row0 + line + MMA_PASS_LINES).min(rows - 1) * kk,
-    ];
-    let mut bad = 0u32;
-    for i in 0..2 {
-        thread::__unroll_config::<0>();
-        let c = (col0 + line + i * MMA_PASS_LINES).min(n - 1);
-        // SAFETY: c < n is a live column.
-        bad |= u32::from(unsafe { x.refused(c) }) << (2 + i);
-    }
-
-    let mut acc = [[[0.0f32; 4]; 4]; 4];
-    let a_lane = mma_piece_at(lane % 16, lane / 16);
-    let b_lane = mma_piece_at(lane % 8 + 8 * (lane / 16), (lane / 8) % 2);
-    for s in 0..stages {
-        let buf = s % STAGES;
-        if tid == 0 && s + 2 < stages {
-            let next = s + 2;
-            if next >= STAGES {
-                let parity = ((next / STAGES - 1) % 2) as u32;
-                // SAFETY: the block's initialized barrier; every warp releases
-                // stage s - 1 after its products.
-                while !unsafe { mbarrier_try_wait_parity(empty.add(next % STAGES), parity) } {}
-                // The warps read the buffer through the generic proxy and the
-                // copies write it through the async one: the proxy fence
-                // orders the reads the barrier brought here before them.
-                // SAFETY: a fence, no memory named.
-                unsafe { fence_proxy_async_shared_cta() };
-            }
-            issue!(next);
-        }
-        warp::sync_mask(u32::MAX);
-        // SAFETY: the block's initialized barrier; thread 0 issued stage s.
-        while !unsafe { mbarrier_try_wait_parity(full.add(buf), ((s / STAGES) % 2) as u32) } {}
-        // Lanes leave the wait on different polls; the `.aligned` ldmatrix and
-        // mma below need the whole warp converged.
-        warp::sync_mask(u32::MAX);
-        let stage = shared + (4 * buf * STAGE_FLOATS) as u32;
-        for step in 0..2 {
-            thread::__unroll_config::<0>();
-            mma_step!(
-                W,
-                acc,
-                stage,
-                (s, step),
-                (wr, wc),
-                (a_lane, b_lane),
-                (sa, sb)
-            );
-        }
-        warp::sync_mask(u32::MAX);
-        if lane == 0 {
-            // SAFETY: the block's initialized barrier; the warp's reads of
-            // the stage are done.
-            let _ = unsafe { mbarrier_arrive(empty.add(buf)) };
-        }
-        if s % 2 == 0 && slot == 0 {
-            for i in 0..2 {
-                thread::__unroll_config::<0>();
-                // SAFETY: stage s starts a 64-unit span of the clamped row.
-                bad |= u32::from(!unsafe { w.span_fits(w_lines[i] + s * MMA_LINE) }) << i;
-            }
-        }
-        if s % 2 == 1 && s + 1 < stages {
-            // SAFETY: stage s + 1 < stages starts a stage pair inside K.
-            (sa, sb) = unsafe { mma_scale_words(w, x, origin, (rows, kk, n), lane, s + 1) };
-        }
-    }
-    // Every copy completed (each stage's full wait); after this no warp reads
-    // a stage, so the epilogue may reuse them.
-    thread::sync_threads();
     Some(MmaTile {
         values: acc,
         row0,
@@ -2372,7 +2190,7 @@ impl Gemm32Kernels {
                 let prep = module.prepare_mxfp8_tile_gemm(cfg)?;
                 module.mxfp8_tile_gemm(stream, &prep, qs, e, x, t.rows, t.k, t.n, y)?;
             }
-            E4m3Scales::Fp8B128 => {
+            E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => {
                 let prep = module.prepare_fp8_b128_tile_gemm(cfg)?;
                 module.fp8_b128_tile_gemm(stream, &prep, qs, e, x, t.rows, t.k, t.n, y)?;
             }
@@ -2402,7 +2220,7 @@ impl Gemm32Kernels {
                 let prep = module.prepare_mxfp8_mma_gemm(cfg)?;
                 module.mxfp8_mma_gemm(stream, &prep, qs, e, x, t.rows, t.k, t.n, y)?;
             }
-            E4m3Scales::Fp8B128 => {
+            E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => {
                 let prep = module.prepare_fp8_b128_mma_gemm(cfg)?;
                 module.fp8_b128_mma_gemm(stream, &prep, qs, e, x, t.rows, t.k, t.n, y)?;
             }
@@ -2498,8 +2316,9 @@ impl Gemm32Kernels {
     /// scales on the block-scaled tensor cores, F32 accumulation, each
     /// output's 32-value steps in increasing K. The cells of a row or column
     /// that holds an operand outside the tensor cores' range replay on the
-    /// exact owner over `x`, as [`Self::enqueue_e4m3_mma`]'s do. The planes
-    /// must be MXFP8 and 16-byte aligned ([`mxfp8_w8a8_reads`]); another, or a
+    /// exact owner over `x`, as [`Self::enqueue_e4m3_mma`]'s do. The weight is
+    /// one the tile takes ([`mxfp8_w8a8_reads`]): MXFP8, or FP8_B128 with one
+    /// scale a row, applied to the row's sums; another, or a
     /// form of other rows or of fewer columns, is a named error, and so is a
     /// build without the native block-scaled kernels. Each output is stored
     /// as its [`ProductOut`]'s cell. Asynchronous, allocation-free,
@@ -2538,7 +2357,8 @@ impl Gemm32Kernels {
     /// bit [`Self::enqueue_mxfp8_cols`]'s, so the next MXFP8 site reads it
     /// without a quantizer launch; `out`'s other form is left as another
     /// rows'. A memset of `out`'s refusal words, which the kernel's heads OR,
-    /// comes first: two graph nodes.
+    /// comes first: two graph nodes. The weight's scales are MXFP8's: another
+    /// format's are a named `Shape` error.
     #[cfg_attr(
         not(bloomery_nvfp4_mma),
         allow(unused_variables, reason = "the native build's launch reads them")
@@ -2558,6 +2378,12 @@ impl Gemm32Kernels {
             tail,
             out,
         } = a;
+        if w.scales != E4m3Scales::Mxfp8 {
+            return Err(GpuError::shape(
+                what,
+                format!("the weight's scales are {:?}, not MXFP8's", w.scales),
+            ));
+        }
         let t = mxfp8_mma_launch(what, w, x, n, z)?;
         tail.check_rows(what, t.rows as usize, n, z.len())?;
         let form = held_form(what, act, MmaForm::Mxfp8, x, &t)?;
@@ -2614,10 +2440,10 @@ impl Gemm32Kernels {
 #[cfg(not(bloomery_nvfp4_mma))]
 pub(super) const NATIVE_BUILD: &str = "a native block-scaled build (sm_120a or sm_121a)";
 
-/// Whether an MXFP8 site's product runs on the native W8A8 tile
-/// ([`Gemm32Kernels::enqueue_mxfp8_w8a8`]): `w`'s planes are MXFP8 and
-/// 16-byte aligned, and `act` holds the MXFP8 form of the first `n` columns
-/// of `x`.
+/// Whether an E4M3 site's product runs on the native W8A8 tile
+/// ([`Gemm32Kernels::enqueue_mxfp8_w8a8`]): the tile takes `w`'s scales
+/// ([`E4m3Scales::native`]), its values are 16-byte aligned, and `act` holds
+/// the MXFP8 form of the first `n` columns of `x`.
 #[must_use]
 pub(crate) fn mxfp8_w8a8_reads(
     w: &E4m3Weight<'_>,
@@ -2625,7 +2451,7 @@ pub(crate) fn mxfp8_w8a8_reads(
     x: &DeviceBuffer<f32>,
     n: usize,
 ) -> bool {
-    w.scales == E4m3Scales::Mxfp8
+    w.scales.native()
         && w.qs.buf().cu_deviceptr().is_multiple_of(16)
         && act.holds(MmaForm::Mxfp8, x, n)
 }
@@ -2655,9 +2481,9 @@ fn held_form<'a>(
     ))
 }
 
-/// [`mma_launch`] for an MXFP8 weight's planes as stored. The tile copies
-/// the value plane in 16-byte pieces; other scales or alignment are a named
-/// `Shape` error.
+/// [`mma_launch`] for an E4M3 weight's planes as stored. The tile copies
+/// the value plane in 16-byte pieces; scales it does not take or another
+/// alignment are a named `Shape` error.
 fn mxfp8_mma_launch<T>(
     what: &'static str,
     w: E4m3Weight<'_>,
@@ -2666,10 +2492,13 @@ fn mxfp8_mma_launch<T>(
     y: &DeviceBuffer<T>,
 ) -> Result<TileLaunch, GpuError> {
     let (rows, k) = w.records(what)?;
-    if w.scales != E4m3Scales::Mxfp8 {
+    if !w.scales.native() {
         return Err(GpuError::shape(
             what,
-            format!("the weight's scales are {:?}, not MXFP8's", w.scales),
+            format!(
+                "the weight's scales are {:?}, which the native tile does not take",
+                w.scales
+            ),
         ));
     }
     crate::tensor::check_alignment::<U32x4, _>(what, "w.qs", w.qs.buf())?;

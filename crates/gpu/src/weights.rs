@@ -145,11 +145,14 @@ pub enum DevWeight {
     },
     /// bloomery's FP8_B128 file tensor (`GgmlType::FP8_B128`) in the same
     /// two planes (`CardFormat::Fp8B128Planes`), `e` one f32 scale a word
-    /// (a 128-value block's). `k` is a multiple of 128.
+    /// (a 128-value block's). `k` is a multiple of 128. `scales` is
+    /// [`E4m3Scales::Fp8Rows`] where every row holds one scale, else
+    /// [`E4m3Scales::Fp8B128`].
     Fp8B128 {
         qs: DeviceTensor<u32>,
         e: DeviceTensor<u32>,
         k: usize,
+        scales: E4m3Scales,
     },
     /// A BF16 file tensor as the file stores it (`CardFormat::Bf16Raw`):
     /// rows × k/2 u32 words, value `2j` of a row in the low half of its word
@@ -882,15 +885,25 @@ impl Weights {
                 );
             }
             Some(DevWeight::Fp8B128 { .. }) => {
+                let one_a_row = parts.iter().all(|p| {
+                    matches!(
+                        self.by_name.get(*p),
+                        Some(DevWeight::Fp8B128 {
+                            scales: E4m3Scales::Fp8Rows,
+                            ..
+                        })
+                    )
+                });
+                let scales = E4m3Scales::fp8(one_a_row);
                 return self.join_byte_rows(
                     stream,
                     (parts, joint),
                     E4m3Scales::e_cols,
                     |w| match w {
-                        DevWeight::Fp8B128 { qs, e, k } => Some((qs, e, *k)),
+                        DevWeight::Fp8B128 { qs, e, k, .. } => Some((qs, e, *k)),
                         _ => None,
                     },
-                    |qs, e, k| DevWeight::Fp8B128 { qs, e, k },
+                    |qs, e, k| DevWeight::Fp8B128 { qs, e, k, scales },
                 );
             }
             _ => {}
@@ -1096,7 +1109,7 @@ impl Weights {
         (parts, joint): (&[&str], String),
         scale_cols: fn(usize) -> usize,
         planes: PartPlanes<S>,
-        wrap: fn(DeviceTensor<u32>, DeviceTensor<S>, usize) -> DevWeight,
+        wrap: impl FnOnce(DeviceTensor<u32>, DeviceTensor<S>, usize) -> DevWeight,
     ) -> Result<(), GpuError> {
         const WHAT: &str = "Weights::join_rows";
         let mut width: Option<usize> = None;
@@ -1308,13 +1321,15 @@ impl Weights {
                     k: *k,
                 },
             ),
-            DevWeight::Fp8B128 { qs, e, k } => (
+            DevWeight::Fp8B128 { qs, e, k, scales } => (
                 DevWeight::Fp8B128 {
+                    scales: *scales,
                     qs: Self::slice_plane(WHAT, stream, qs, 0, first_rows)?,
                     e: Self::slice_plane(WHAT, stream, e, 0, first_rows)?,
                     k: *k,
                 },
                 DevWeight::Fp8B128 {
+                    scales: *scales,
                     qs: Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?,
                     e: Self::slice_plane(WHAT, stream, e, first_rows, second_rows)?,
                     k: *k,
@@ -1655,7 +1670,7 @@ impl Weights {
     pub fn e4m3(&self, what: &'static str, name: &str) -> Result<E4m3Weight<'_>, GpuError> {
         let (qs, e, scales) = match self.resident(what, name)? {
             DevWeight::Mxfp8 { qs, e, .. } => (qs, e, E4m3Scales::Mxfp8),
-            DevWeight::Fp8B128 { qs, e, .. } => (qs, e, E4m3Scales::Fp8B128),
+            DevWeight::Fp8B128 { qs, e, scales, .. } => (qs, e, *scales),
             _ => return Err(GpuError::tensor(what, name, "an mxfp8 or fp8_b128 weight")),
         };
         Ok(E4m3Weight { qs, e, scales })
@@ -2654,7 +2669,18 @@ fn upload_rows_in(
             };
             match scales {
                 E4m3Scales::Mxfp8 => DevWeight::Mxfp8 { qs, e, k },
-                E4m3Scales::Fp8B128 => DevWeight::Fp8B128 { qs, e, k },
+                E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => {
+                    // The first row refuses a tiled file before the slices are joined.
+                    let row = |s: &&[u8]| one_scale_a_row(&s[..s.len().min(k / 128 * 132)], k);
+                    let one_a_row =
+                        src.first().is_none_or(row) && one_scale_a_row(&flat_of(src, take)?, k);
+                    DevWeight::Fp8B128 {
+                        qs,
+                        e,
+                        k,
+                        scales: E4m3Scales::fp8(one_a_row),
+                    }
+                }
             }
         }
         CardFormat::Bf16Raw => {
@@ -2861,6 +2887,16 @@ fn upload_split<C: DeviceCopy, H: DeviceCopy>(
     Ok((codes, heads))
 }
 
+/// Whether every row of `k` values of the FP8_B128 rows `bytes` holds one
+/// scale in all its blocks. DeepSeek's releases hold one a 128 by 128 tile.
+fn one_scale_a_row(bytes: &[u8], k: usize) -> bool {
+    const BLOCK: usize = 132;
+    bytes.chunks_exact(k / 128 * BLOCK).all(|row| {
+        let (blocks, _) = row.as_chunks::<BLOCK>();
+        blocks.iter().all(|block| block[..4] == row[..4])
+    })
+}
+
 /// The q8f32 two-plane layout of Q8_0 blocks: per block 8 code words (code j
 /// in word j/4, byte j%4) and the block's f16 scale bits unchanged. The
 /// kernels widen a scale with the hardware convert, and widening f16 to f32
@@ -2912,6 +2948,24 @@ mod tests {
             w.tensor(n, &[0u8; 32]).unwrap_or_else(|e| panic!("{e}"));
         }
         w.finish().unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn a_row_of_two_scales_is_not_one_scale_a_row() {
+        let rows = |scales: &[f32]| -> Vec<u8> {
+            scales
+                .iter()
+                .flat_map(|s| s.to_le_bytes().into_iter().chain([0x38; 128]))
+                .collect()
+        };
+        let one = |scales: &[f32]| super::one_scale_a_row(&rows(scales), 256);
+        assert!(one(&[0.5, 0.5, 0.5, 0.5]), "one a tensor");
+        assert!(one(&[0.5, 0.5, 0.25, 0.25]), "one a row");
+        assert!(!one(&[0.5, 0.25, 0.5, 0.25]), "one a column tile");
+        assert!(
+            !one(&[0.5, 0.5, 0.5, 0.25]),
+            "the last block of the last row"
+        );
     }
 
     #[test]

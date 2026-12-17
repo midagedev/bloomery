@@ -1572,16 +1572,22 @@ client, the median of five requests, or of two at 130,034 tokens and at the GGUF
 
 | Read | NVIDIA's NVFP4 folder | `Q4_K_M` GGUF |
 |---:|---:|---:|
-| 143 tokens | 42 ms | 22 ms |
-| 1,031 tokens | 126 ms | 95 ms |
-| 4,017 tokens | 0.51 s | 0.42 s |
-| 16,027 tokens | 3.0 s | 2.7 s |
-| 32,036 tokens | 8.7 s | 7.9 s |
-| 64,021 tokens | 27.8 s | 26.3 s |
-| 130,034 tokens | 99.8 s | 96.8 s |
+| 143 tokens | 14 ms | 22 ms |
+| 1,031 tokens | 49 ms | 95 ms |
+| 4,017 tokens | 0.24 s | 0.42 s |
+| 16,027 tokens | 1.95 s | 2.7 s |
+| 32,036 tokens | 6.5 s | 7.9 s |
+| 64,021 tokens | 23.4 s | 26.3 s |
+| 130,034 tokens | 91.2 s | 96.8 s |
 
-Every position reads every other, so the time grows faster than the read: twice the tokens cost 2.9 times the time at
-16,027 and 3.2 times at 32,036. A request of several questions reads the state once a question.
+Every position reads every other, so the time grows faster than the read: on the NVFP4 folder twice the tokens cost 3.3 times
+the time at 32,036 and 3.6 times at 64,021. A request of several questions reads the state once a question.
+
+On a GPU with FP4 and FP8 units (RTX 50 series, DGX Spark) the NVFP4 file's products run on them, and the rows they read
+are rounded to 4 and 8 bits, the widths NVIDIA's calibration names. That moves the probabilities: over 193 questions each
+one's furthest probability is 0.028 from a run of the same weights with unrounded rows on average and 0.226 at most.
+NVIDIA's own rounding in transformers gives 0.028 and 0.147 over the same questions. A close question can turn: on 160 of
+them the top answer differed in 7 here and in 9 with NVIDIA's, none here with a margin over 0.08.
 
 `/v1/systemone` follows llama.cpp's decision server wire (`model` optional, `/v1/models`, 501 for video and for an
 image when the seat has no encoder, upstream's `confidence` formula). A generative seat answers the same route too,
