@@ -765,8 +765,6 @@ fn each_in(
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -776,11 +774,21 @@ mod tests {
         dir
     }
 
-    /// An executable shell script `body` named `name` in `dir`.
+    /// An executable shell script `body` named `name` in `dir`. A child process writes it: a file
+    /// this process holds open to write is inherited by whatever another test forks meanwhile, and
+    /// running it then is `Text file busy`.
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 755 "$1""#,
+            ])
+            .arg("sh")
+            .args([path.as_os_str(), body.as_ref()])
+            .status()
+            .expect("sh");
+        assert!(written.success(), "script {}: {written}", path.display());
         path
     }
 

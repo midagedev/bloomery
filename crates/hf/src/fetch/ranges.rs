@@ -1091,12 +1091,14 @@ exec curl "$@""#,
             digest: hex(&sha2::Sha256::digest(&*BODY)),
         };
         let t = Instant::now();
-        let (r, seen) = run_split(&c, &e, Split::HUB);
+        let (r, mut seen) = run_split(&c, &e, Split::HUB);
         assert_eq!(fs::read(r.expect("fetch")).unwrap(), *BODY);
         // Two seconds the hub asked for, then one of backoff after the cut body.
         assert!(t.elapsed() >= Duration::from_secs(3), "{:?}", t.elapsed());
         let half = (BODY.len() / 2) as u64;
         assert_eq!(*starts.lock().unwrap(), [0, 0, half]);
+        // The waits alone are three seconds: a slow machine passes `PROGRESS_EVERY` here.
+        seen.retain(|s| s != "progress");
         assert_eq!(seen, ["file fetch 0", &format!("done {}", BODY.len())]);
     }
 }
