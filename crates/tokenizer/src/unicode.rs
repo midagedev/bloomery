@@ -6,6 +6,7 @@ use unicode_normalization_alignments::UnicodeNormalization;
 
 use crate::collapse_table::RUNS;
 use crate::letter_case_table::RUNS as LETTER_CASE_RUNS;
+use crate::unicode16_table::RUNS as UNICODE_16_RUNS;
 
 /// U+FFFD, what the reference substitutes for a byte it cannot decode.
 pub(crate) const REPLACEMENT: u32 = 0xFFFD;
@@ -192,6 +193,17 @@ pub(crate) fn letter_case(cpt: u32) -> u8 {
             // The runs start at 0x80 and `cpt` is at least that, so `i >= 1`.
             LETTER_CASE_RUNS[i - 1].1
         }
+    }
+}
+
+/// The class a regex run by tiktoken gives a codepoint Unicode 14.0.0 leaves unassigned and 16.0.0
+/// assigns as a letter, a mark or a number (`unicode16_table.rs`): 1 for `N`, 2 for `Lu` and `Lt`, 3 for
+/// `Ll`, 4 for `Lm` and `Lo`, 5 for `M`; `None` for any other codepoint.
+pub(crate) fn after_unicode_14_class(cpt: u32) -> Option<u8> {
+    let i = UNICODE_16_RUNS.partition_point(|&(_, last, _)| last < cpt);
+    match UNICODE_16_RUNS.get(i) {
+        Some(&(first, _, class)) if first <= cpt => Some(class),
+        _ => None,
     }
 }
 

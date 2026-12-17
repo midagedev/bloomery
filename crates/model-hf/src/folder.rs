@@ -552,21 +552,66 @@ fn fold<M: FolderMap>(
 }
 
 /// The map's keys `kvs` with the folder's tokenizer keys added, and serving's tokenizer built from
-/// them and checked against Hugging Face's ([`served_as_hf`]).
+/// them and checked against Hugging Face's ([`served_as_hf`]); a folder with `tekken.json` and no
+/// `tokenizer.json` is read as Mistral's file ([`tekken_tokenized`]).
 fn tokenized<M: FolderMap>(
     dir: &Path,
     checkpoint: &M,
     mut kvs: Vec<(String, Value)>,
 ) -> Result<(Vec<(String, Value)>, tokenizer::Tokenizer), Error> {
     if !dir.join("tokenizer.json").exists() && dir.join("tekken.json").exists() {
-        return Err(Error::Refused(format!(
-            "{}: tekken.json has no reader yet (the tokenizer's round); the folder has no              tokenizer.json",
-            dir.display()
-        )));
+        return tekken_tokenized(dir, checkpoint.vocab().size(), kvs);
     }
     let vocab = hf::vocab::keys(dir, checkpoint.vocab())?;
     kvs.extend(vocab.keys.iter().cloned());
     let tokenizer = served_as_hf(&kvs, &vocab)?;
+    Ok((kvs, tokenizer))
+}
+
+/// A folder whose vocabulary is Mistral's `tekken.json`, which ships with no `tokenizer.json`, no
+/// chat template and no sampling defaults: the file's own keys ([`tokenizer::Tekken`]), then the
+/// model's row for what the folder lacks (`models::mistral5::header_keys`: the template of
+/// tokenizer version `v15` and the card's sampling). Hugging Face has no tokenizer to check
+/// serving's against here; the reader checks the tokenizer it built against the file's own counts
+/// and special ids ([`tokenizer::Tekken::tokenizer`]), and this checks the file's size against the
+/// `vocab_size` the folder's config names, so an embedding row without a token or a token without
+/// an embedding row is refused by name.
+fn tekken_tokenized(
+    dir: &Path,
+    vocab_size: u32,
+    mut kvs: Vec<(String, Value)>,
+) -> Result<(Vec<(String, Value)>, tokenizer::Tokenizer), Error> {
+    use model::arch::models::mistral5;
+    let path = dir.join("tekken.json");
+    let refused = |what: String| Error::Refused(format!("{}: {what}", path.display()));
+    let file = tokenizer::Tekken::read_file(&path).map_err(|e| refused(e.to_string()))?;
+    if file.version() != mistral5::TEKKEN_VERSION {
+        return Err(refused(format!(
+            "tokenizer version {:?}; the chat template of this build is {:?}'s",
+            file.version(),
+            mistral5::TEKKEN_VERSION
+        )));
+    }
+    let tokenizer = file.tokenizer().map_err(|e| refused(e.to_string()))?;
+    if tokenizer.n_vocab() as u64 != u64::from(vocab_size) {
+        return Err(refused(format!(
+            "{} tokens, and the folder's vocab_size is {vocab_size}",
+            tokenizer.n_vocab()
+        )));
+    }
+    let added: Vec<_> = file
+        .keys()
+        .iter()
+        .cloned()
+        .chain(mistral5::header_keys())
+        .collect();
+    if let Some((key, _)) = added
+        .iter()
+        .find(|(k, _)| kvs.iter().any(|(have, _)| have == k))
+    {
+        return Err(refused(format!("the folder's header already has {key}")));
+    }
+    kvs.extend(added);
     Ok((kvs, tokenizer))
 }
 
@@ -2877,22 +2922,135 @@ mod tests {
         assert!(e.contains("+1 needs F32, not type"), "{e}");
     }
 
-    /// A folder that holds `tekken.json` and no `tokenizer.json` is refused by name before the
-    /// vocabulary's read, not as a missing `tokenizer.json`: the format has no reader yet.
+    /// The folder of Mistral 5's released shape with the fixture cut of its `tekken.json` and
+    /// `vocab_size` set to the cut's: `(directory, checkpoint)`.
+    fn tekken_folder(name: &str) -> (PathBuf, crate::arch::mistral5::Checkpoint) {
+        let dir = temp_dir(name);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(
+                &include_bytes!("../../tokenizer/tests/fixtures/mistral5/tekken.json.gz")[..],
+            ),
+            &mut bytes,
+        )
+        .unwrap();
+        std::fs::write(dir.join("tekken.json"), bytes).unwrap();
+        let mut p = crate::test_support::json("mistral5-params.json");
+        p["vocab_size"] = Json::from(FIXTURE_TOKENS);
+        let params = crate::arch::mistral5::from_params(p).unwrap();
+        (
+            dir,
+            crate::arch::mistral5::Checkpoint::parse(&params).unwrap(),
+        )
+    }
+
+    /// The ids of the fixture cut of Mistral 5's `tekken.json`: 3061 vocabulary tokens and the
+    /// 1000 special tokens.
+    const FIXTURE_TOKENS: u32 = 4061;
+
+    /// A folder that holds `tekken.json` and no `tokenizer.json` opens as Mistral's file: the
+    /// file's keys, the model's template and sampling, and serving's tokenizer built from them,
+    /// whose ids are the file's, `</s>` the one stop, and the template's `[THINK]`, `[INST]` and
+    /// `[TOOL_CALLS]` each one special token.
     #[test]
-    fn a_tekken_folder_is_refused_by_name_until_its_reader_exists() {
-        let dir = temp_dir("tekken");
+    fn a_tekken_folder_opens_as_mistrals_file() {
+        let (dir, checkpoint) = tekken_folder("tekken-open");
+        let (kvs, tok) = tokenized(&dir, &checkpoint, vec![]).unwrap();
+        let get = |name: &str| kvs.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+        assert_eq!(
+            get("tokenizer.ggml.pre").and_then(Value::as_str),
+            Some("tekken-num3")
+        );
+        assert_eq!(
+            get("tokenizer.chat_template").and_then(Value::as_str),
+            Some(model::arch::models::mistral5::CHAT_TEMPLATE)
+        );
+        for key in [
+            "general.sampling.temp",
+            "general.sampling.top_p",
+            "general.sampling.min_p",
+        ] {
+            assert!(matches!(get(key), Some(Value::F32(_))), "{key}");
+        }
+        assert_eq!(tok.n_vocab(), FIXTURE_TOKENS as usize);
+        assert_eq!(tok.eog(), [2]);
+        for (text, id) in [
+            ("[INST]", 3),
+            ("[THINK]", 34),
+            ("[TOOL_CALLS]", 9),
+            ("</s>", 2),
+        ] {
+            assert_eq!(tok.encode(text, false, true), [id], "{text}");
+        }
+        // The same keys build the same tokenizer through the GGUF header's reader.
+        let again = tokenizer::Tokenizer::from_keys(&kvs).unwrap();
+        assert_eq!(
+            again.encode("[INST]hi[/INST]", false, true),
+            tok.encode("[INST]hi[/INST]", false, true)
+        );
+        std::fs::remove_file(dir.join("tekken.json")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A `tekken.json` the reader cannot honour, a size the folder's config does not name, and a
+    /// header that already has a key the row writes are each a refusal that names the fault; a
+    /// folder with neither tokenizer file is still the vocabulary reader's refusal.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with the size check removed the second case opens
+    /// (`folder.rs:3025`).
+    #[test]
+    fn a_tekken_folder_that_does_not_fit_is_refused_by_name() {
+        let (dir, checkpoint) = tekken_folder("tekken-refused");
+        let e = |dir: &Path, vocab: Vec<(String, Value)>| {
+            tokenized(dir, &checkpoint, vocab)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        // A file that is not a tekken.json.
         std::fs::write(dir.join("tekken.json"), "{}").unwrap();
+        let not_a_tekken = e(&dir, vec![]);
+        assert!(
+            not_a_tekken.contains("tekken.json: ") && not_a_tekken.contains("config"),
+            "{not_a_tekken}"
+        );
+        // A size the config does not name: the real folder's vocab_size against the cut.
         let params =
             crate::arch::mistral5::from_params(crate::test_support::json("mistral5-params.json"))
                 .unwrap();
-        let checkpoint = crate::arch::mistral5::Checkpoint::parse(&params).unwrap();
-        let e = tokenized(&dir, &checkpoint, vec![])
+        let real = crate::arch::mistral5::Checkpoint::parse(&params).unwrap();
+        let (cut, _) = tekken_folder("tekken-size");
+        let size = tokenized(&cut, &real, vec![]).err().unwrap().to_string();
+        assert!(
+            size.contains("4061 tokens, and the folder's vocab_size is"),
+            "{size}"
+        );
+        // A header that already holds a key.
+        let dup = tokenized(
+            &cut,
+            &checkpoint,
+            vec![(
+                "tokenizer.chat_template".to_string(),
+                Value::String(String::new()),
+            )],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            dup.contains("the folder's header already has tokenizer.chat_template"),
+            "{dup}"
+        );
+        // Neither tokenizer file.
+        std::fs::remove_file(cut.join("tekken.json")).unwrap();
+        let none = tokenized(&cut, &checkpoint, vec![])
             .err()
             .unwrap()
             .to_string();
-        assert!(e.contains("tekken.json has no reader yet"), "{e}");
-        std::fs::remove_file(dir.join("tekken.json")).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
+        assert!(!none.contains("tekken"), "{none}");
+        for d in [&dir, &cut] {
+            let _ = std::fs::remove_file(d.join("tekken.json"));
+            std::fs::remove_dir(d).unwrap();
+        }
     }
 }

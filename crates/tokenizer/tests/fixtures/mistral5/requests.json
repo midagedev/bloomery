@@ -1,0 +1,1046 @@
+{
+ "about": "Inputs of the mistral5 tokenizer and chat goldens. tools/mistral5-oracle.py writes the ids mistral-common 2.0.0rc1 gives them.",
+ "texts": [
+  {
+   "name": "ascii",
+   "text": "Hello, world! The quick brown fox jumps over the lazy dog."
+  },
+  {
+   "name": "ascii-one",
+   "text": "a"
+  },
+  {
+   "name": "empty",
+   "text": ""
+  },
+  {
+   "name": "korean",
+   "text": "안녕하세요. 오늘은 날씨가 정말 좋네요! 한국어 토크나이저 시험 문장입니다."
+  },
+  {
+   "name": "japanese",
+   "text": "吾輩は猫である。名前はまだ無い。東京は晴れ、気温は23度。"
+  },
+  {
+   "name": "chinese",
+   "text": "你好，世界！今天天气很好，我们一起去公园散步吧。"
+  },
+  {
+   "name": "emoji",
+   "text": "Ship it 🚀🔥 👨‍👩‍👧‍👦 🇰🇷 ❤️ 👍🏽"
+  },
+  {
+   "name": "numbers",
+   "text": "1,234,567.89 12345678 3.14159e-10 -0012 +82-10-1234-5678 2026-12-18 0x1F"
+  },
+  {
+   "name": "digit-runs",
+   "text": "1 12 123 1234 12345 123456 1234567 12345678 123456789 1234567890"
+  },
+  {
+   "name": "unicode-digits",
+   "text": "x²³ ١٢٣٤ ४५६७ １２３４"
+  },
+  {
+   "name": "code-python",
+   "text": "def fib(n: int) -> int:\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n\nprint([fib(i) for i in range(10)])\n"
+  },
+  {
+   "name": "code-rust",
+   "text": "fn main() {\n    let v: Vec<u32> = (0..10).map(|x| x * x).collect();\n    println!(\"{:?}\", v); // squares\n}\n"
+  },
+  {
+   "name": "code-json",
+   "text": "{\"name\": \"x\", \"values\": [1, 2.5, -3e10, null, true], \"nested\": {\"k\": \"v\\n\"}}"
+  },
+  {
+   "name": "whitespace-runs",
+   "text": "a  b   c    d\t\te\n\nf\r\n\r\ng \n h   \n"
+  },
+  {
+   "name": "spaces-40",
+   "text": "x                                        y"
+  },
+  {
+   "name": "trailing-lines",
+   "text": "line  \n  \n"
+  },
+  {
+   "name": "leading-space",
+   "text": "  indented\n\ttabbed"
+  },
+  {
+   "name": "case-nonascii",
+   "text": "aÉ ЖивоТ αβΓΔ ÀB ÉcoleNormale naïveTest straße Straße ǅ ǆa"
+  },
+  {
+   "name": "camel",
+   "text": "HelloWorld iPhone camelCaseWord XMLHttpRequest"
+  },
+  {
+   "name": "marks",
+   "text": "éx ́. .́a"
+  },
+  {
+   "name": "scripts",
+   "text": "مرحبا بالعالم สวัสดีชาวโลก नमस्ते दुनिया שלום עולם"
+  },
+  {
+   "name": "url-markdown",
+   "text": "See https://example.com/a/b?c=d#e and **bold** `code`\n| a | b |\n|---|---|\n"
+  },
+  {
+   "name": "contractions",
+   "text": "don't I'm we'll they've it's"
+  },
+  {
+   "name": "symbols",
+   "text": "!!!??? ... --- *** ~~~ /// \\\\\\ @@@ ### $$$ %%% ^^^ &&&"
+  },
+  {
+   "name": "control-chars",
+   "text": "a\u0000b\u0001cd"
+  },
+  {
+   "name": "nbsp-and-unicode-space",
+   "text": "a b c　d"
+  },
+  {
+   "name": "long-repeat",
+   "text": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+  },
+  {
+   "name": "specials-as-text",
+   "text": "[INST] hello [/INST] <s> </s> [THINK]x[/THINK] [TOOL_CALLS] [ARGS] [IMG] [SYSTEM_PROMPT][MODEL_SETTINGS]"
+  }
+ ],
+ "chats": [
+  {
+   "name": "plain-default-high",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello, who are you?"
+     }
+    ]
+   }
+  },
+  {
+   "name": "system-low",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a terse assistant."
+     },
+     {
+      "role": "user",
+      "content": "Name a prime."
+     }
+    ],
+    "reasoning_effort": "low"
+   }
+  },
+  {
+   "name": "system-max",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful mathematician."
+     },
+     {
+      "role": "user",
+      "content": "Prove that sqrt(2) is irrational."
+     }
+    ],
+    "reasoning_effort": "max"
+   }
+  },
+  {
+   "name": "effort-high-explicit",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "2+2?"
+     }
+    ],
+    "reasoning_effort": "high"
+   }
+  },
+  {
+   "name": "multi-turn",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi."
+     },
+     {
+      "role": "assistant",
+      "content": "Hello! How can I help?"
+     },
+     {
+      "role": "user",
+      "content": "Tell me a joke."
+     }
+    ]
+   }
+  },
+  {
+   "name": "multi-turn-reasoning-low",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Is 91 prime?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "91 = 7 * 13, so no.",
+      "content": "No, 91 = 7 x 13."
+     },
+     {
+      "role": "user",
+      "content": "And 97?"
+     }
+    ],
+    "reasoning_effort": "low"
+   }
+  },
+  {
+   "name": "multi-turn-reasoning-field",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Is 91 prime?"
+     },
+     {
+      "role": "assistant",
+      "reasoning": "Check small factors: 7 divides 91.",
+      "content": "No."
+     },
+     {
+      "role": "user",
+      "content": "Thanks."
+     }
+    ]
+   }
+  },
+  {
+   "name": "tools-system-high",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Use tools when useful."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Paris?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "description": "Local time in a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "tools-no-description",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "ping it"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "ping"
+      }
+     }
+    ],
+    "reasoning_effort": "low"
+   }
+  },
+  {
+   "name": "tool-call-result-max",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Seoul?"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "c1AbC9xYz",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Seoul",
+          "unit": "celsius"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1AbC9xYz",
+      "name": "get_weather",
+      "content": "{\"temp\": 3, \"sky\": \"clear\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "max"
+   }
+  },
+  {
+   "name": "parallel-calls-out-of-order-results",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather and time in Tokyo?"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "aaaaaaaaa",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Tokyo"
+         }
+        }
+       },
+       {
+        "id": "bbbbbbbbb",
+        "type": "function",
+        "function": {
+         "name": "get_time",
+         "arguments": {
+          "city": "Tokyo"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "bbbbbbbbb",
+      "content": "09:15"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "aaaaaaaaa",
+      "content": "14 C, rain"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "description": "Local time in a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "full-tool-cycle",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     },
+     {
+      "role": "assistant",
+      "content": "Let me check.",
+      "tool_calls": [
+       {
+        "id": "zzzzzzzz1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Oslo"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "zzzzzzzz1",
+      "content": "-2 C, snow"
+     },
+     {
+      "role": "assistant",
+      "content": "It is -2 C with snow in Oslo."
+     },
+     {
+      "role": "user",
+      "content": "And in Rome?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "tool-call-nonascii-args",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "서울 날씨?"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "kor000001",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "서울",
+          "unit": "celsius"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "kor000001",
+      "content": "맑음, 3도"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "tool-call-string-args",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "서울 날씨?"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "kor000002",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\":\"서울\",\"unit\":\"celsius\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "kor000002",
+      "content": "맑음, 3도"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "tool-call-string-args-nested-and-empty",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Oslo and Rome?"
+     },
+     {
+      "role": "assistant",
+      "content": "Checking.",
+      "tool_calls": [
+       {
+        "id": "oslo00001",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\":\"Oslo\",\"tags\":[\"a\",1,{\"d\":null}],\"ok\":true,\"n\":1.5}"
+        }
+       },
+       {
+        "id": "rome00001",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": ""
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "oslo00001",
+      "content": "-2 C"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "rome00001",
+      "content": "18 C"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "unicode-content",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "한국어로 답하세요. 日本語もOK。🙂"
+     },
+     {
+      "role": "user",
+      "content": "안녕하세요! 오늘 날씨는? 東京は晴れ 🌞 1,234,567.89 USD"
+     }
+    ]
+   }
+  },
+  {
+   "name": "json-schema",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Make up a person."
+     }
+    ],
+    "response_format": {
+     "type": "json_schema",
+     "json_schema": {
+      "name": "p",
+      "schema": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "age": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "name",
+        "age"
+       ]
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "json-object-low",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Give me JSON."
+     }
+    ],
+    "reasoning_effort": "low",
+    "response_format": {
+     "type": "json_object"
+    }
+   }
+  },
+  {
+   "name": "developer-role",
+   "request": {
+    "messages": [
+     {
+      "role": "developer",
+      "content": "Answer in French."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   }
+  },
+  {
+   "name": "two-user-messages",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "First."
+     },
+     {
+      "role": "user",
+      "content": "Second."
+     }
+    ]
+   }
+  },
+  {
+   "name": "system-parts-and-user-parts",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": [
+       {
+        "type": "text",
+        "text": "Part one. "
+       },
+       {
+        "type": "text",
+        "text": "Part two."
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Look: "
+       },
+       {
+        "type": "text",
+        "text": "this."
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "image-turn",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "What is in this picture?"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAABUCAIAAABY0mNoAAAAYElEQVR4nO3OAQkAIBAAMZPYP4qxLCF4D4MF2Dp7j7C+D0RFRUVFRUVFRUUHEBWtExWtExWtExWtExWtExWtExWtExWtExWtExWtExWtExWtExWtExWtExWtExWtE33tAmY6qo8d6aI4AAAAAElFTkSuQmCC"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "images": [
+    [
+     56,
+     84
+    ]
+   ]
+  },
+  {
+   "name": "image-first-with-system-low",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Describe images briefly."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAIAAAD9b0jDAAAAJElEQVR4nGPgOqFBdcQwauiooaOGjho6auiooaOGjho6MgwFAHO1/b9j3nRHAAAAAElFTkSuQmCC"
+        }
+       },
+       {
+        "type": "text",
+        "text": "Colour?"
+       }
+      ]
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "images": [
+    [
+     28,
+     28
+    ]
+   ]
+  },
+  {
+   "name": "two-images",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAA4CAIAAABhUg/jAAAALElEQVR4nO3MsQ0AAAjAoP7/tH7g5kbCTDUPpFKpVCqVSqVSqVQqlUql0tMC2dMaO/+0x80AAAAASUVORK5CYII="
+        }
+       },
+       {
+        "type": "text",
+        "text": "versus"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "I see a blue image."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "and this one?"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFQAAAAcCAIAAABwAg+XAAAAOklEQVR4nO3PMQ0AAAzDsPIn3cHoMUsBEKfN2/YH8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8OuDYQceRk6vhqHDvgAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "images": [
+    [
+     28,
+     56
+    ],
+    [
+     84,
+     28
+    ]
+   ]
+  },
+  {
+   "name": "code-and-whitespace",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "def f(x):\n    return x  *  2\n\n\n\tprint(f(3))   \n"
+     }
+    ]
+   }
+  },
+  {
+   "name": "special-spelling-in-user-text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Is [INST] or [/INST] or [THINK] special? <s> </s> [IMG]"
+     }
+    ]
+   }
+  }
+ ],
+ "image_sizes": [
+  [
+   1,
+   1
+  ],
+  [
+   14,
+   14
+  ],
+  [
+   28,
+   28
+  ],
+  [
+   29,
+   29
+  ],
+  [
+   56,
+   84
+  ],
+  [
+   224,
+   224
+  ],
+  [
+   640,
+   480
+  ],
+  [
+   1540,
+   1540
+  ],
+  [
+   1541,
+   1541
+  ],
+  [
+   3080,
+   1540
+  ],
+  [
+   5000,
+   100
+  ],
+  [
+   4000,
+   3000
+  ],
+  [
+   100,
+   5000
+  ],
+  [
+   7,
+   3000
+  ]
+ ]
+}

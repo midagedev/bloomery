@@ -4028,11 +4028,15 @@ fn clip_budget(state: &State, msgs: &[Value]) -> usize {
 const PROBE_ARGUMENT: &str = "argument_needle";
 
 /// Whether the template wants a message's content parts as the list the request sent, not as
-/// one text: Inkling 2's, which writes a block for each part. llama-server keeps the typed list
-/// for these templates by the same two spellings (`is_inkling_template`,
-/// `common/parsers/inkling.cpp`).
+/// one text: Inkling 2's, which writes a block for each part, and Mistral 5's, whose chunks
+/// are written one after another with nothing between them (mistral-common concatenates a
+/// message's text chunks; a newline joined into them would be text the reference does not
+/// have). llama-server keeps the typed list for Inkling's by the same two spellings
+/// (`is_inkling_template`, `common/parsers/inkling.cpp`); Mistral 5's two are the markup only
+/// its `v15` template writes: the model settings block and the image placeholder.
 fn keeps_typed_content(source: &str) -> bool {
-    source.contains("<|message_user|>") && source.contains("<|content_image|>")
+    (source.contains("<|message_user|>") && source.contains("<|content_image|>"))
+        || (source.contains("[MODEL_SETTINGS]") && source.contains("[IMG]"))
 }
 
 /// Whether the chat template needs a tool call's `arguments` as an object
