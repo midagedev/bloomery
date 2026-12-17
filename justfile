@@ -2464,7 +2464,7 @@ gate-gpu-nemotron-decision *ARGS:
 # The decide seat of bloomery-serve on Nemotron 3.5 Decision (gate_nemotron_decision_serve's doc): NVIDIA's NVFP4 folder
 # and an NVFP4 GGUF of it, each served with no flag but its path, every request of
 # $BLOOMERY_DATA/nemotron-decision/answers.jsonl (tools/ref/nemotron_decision_answers.py: the release's weights run whole)
-# held by its tops and probabilities; a read past 16,384 tokens, one past the context, an image and the flags it takes
+# held by its tops and probabilities, one a read past 32,768 tokens; a read past the context, an image and the flags it takes
 # none of. ARGS `--model PATH` adds a model.
 gate-gpu-nemotron-decision-serve *ARGS:
     ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-nemotron-decision-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,vision,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_nemotron_decision_serve && D=target/nemotron-decision-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_nemotron_decision_serve --model /models/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 --model /models/NVIDIA-Nemotron-3.5-Decision-8B-GGUF/Nemotron-3.5-Decision-8B-NVFP4.gguf --answers $BLOOMERY_DATA/nemotron-decision/answers.jsonl --dir $D {{ARGS}}'

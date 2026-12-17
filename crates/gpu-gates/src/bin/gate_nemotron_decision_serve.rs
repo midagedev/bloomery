@@ -11,10 +11,10 @@
 //! - `tops_match` and `probabilities_within_band`: every request of the file answered, each
 //!   question's most likely option the release's (a question whose options the release holds within
 //!   [`TIE`] is printed, not held), and the largest |dp| over every probability at most [`DP_BAND`];
-//! - `a_repeat_is_the_same_body`: the first request again, after the others, byte for byte but the
+//! - `a_long_read_is_among_them`: one of those reads passed 32,768 tokens, where the model's scale of
+//!   its queries has stepped twice;
+//! - `a_repeat_is_the_same_body`: the first request again, after the long one, byte for byte but the
 //!   `timings`;
-//! - `a_long_read_is_answered`: a state of over 16,384 tokens, where the model starts to scale its
-//!   queries, is a 200 that says so in `prompt_n`;
 //! - `an_image_is_refused`: a 501 `not_supported_error`.
 //!
 //! And once, on the first model: `a_read_past_the_context_is_refused` (`--ctx-size 512`: a 400 that
@@ -65,8 +65,8 @@ mod gate {
     /// top: rounding decides it.
     const TIE: f64 = 0.01;
 
-    /// The tokens from which the model scales its queries.
-    const SCALED_FROM: u64 = 16_384;
+    /// The tokens a read must pass for the model's scale of its queries to have stepped twice.
+    const STEPPED_TWICE: u64 = 32_768;
 
     struct Args {
         models: Vec<PathBuf>,
@@ -158,7 +158,7 @@ mod gate {
             st == 200 && props["routes"] == json!(["/v1/systemone"]),
         );
 
-        let (mut tops, mut worst, mut first) = (true, 0f64, String::new());
+        let (mut tops, mut worst, mut first, mut longest) = (true, 0f64, String::new(), 0);
         for (at, row) in rows.iter().enumerate() {
             let (st, body) = post_raw(&url, &row["request"].to_string())?;
             if st != 200 {
@@ -166,7 +166,11 @@ mod gate {
                 tops = false;
                 continue;
             }
-            let (same, dp) = held(at, &serde_json::from_str(&body)?, row)?;
+            let ours: Value = serde_json::from_str(&body)?;
+            println!("{at}: timings {}", ours["timings"]);
+            let (same, dp) = held(at, &ours, row)?;
+            let reads = row["scores"].as_array().map_or(1, Vec::len) as u64;
+            longest = longest.max(ours["timings"]["prompt_n"].as_u64().unwrap_or(0) / reads);
             tops &= same;
             worst = worst.max(dp);
             if at == 0 {
@@ -180,21 +184,12 @@ mod gate {
         check(ok, "tops_match", tops);
         check(ok, "probabilities_within_band", worst <= DP_BAND);
 
+        println!("{name}: the longest read {longest} tokens");
+        check(ok, "a_long_read_is_among_them", longest > STEPPED_TWICE);
+
         let (_, again) = post_raw(&url, &rows[0]["request"].to_string())?;
         let same = untimed(&first).is_some() && untimed(&first) == untimed(&again);
         check(ok, "a_repeat_is_the_same_body", same);
-
-        let line = "The payment service is down in every region and no order can be placed. ";
-        let (st, body) = post_raw(&url, &ask(&line.repeat(1500)).to_string())?;
-        println!("a long read {st} {body}");
-        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-        let long = v["timings"]["prompt_n"]
-            .as_u64()
-            .is_some_and(|n| n > SCALED_FROM);
-        let outage = v["answers"]["outage"]["noul"]
-            .as_f64()
-            .is_some_and(|p| p > 0.5);
-        check(ok, "a_long_read_is_answered", st == 200 && long && outage);
 
         let mut image = ask("s");
         image["images"] = json!(["data:image/png;base64,iVBORw0KGgo="]);
@@ -228,7 +223,12 @@ mod gate {
 
         let model = utf8(&a.models[0])?;
         let head = ["-m", model, "--head", "/nonexistent/head.safetensors"];
-        let pass = refused(&a.dir, "head_refused", &head, &["--head"])?;
+        let pass = refused(
+            &a.dir,
+            "head_refused",
+            &head,
+            &["its head is the model file's own"],
+        )?;
         check(&mut ok, "head_refused", pass);
         let ubatch = ["-m", model, "--ubatch-size", "512"];
         let want = ["--ubatch-size 512", "takes no ubatch"];

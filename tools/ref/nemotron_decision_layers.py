@@ -115,7 +115,7 @@ def long(out, n=20_000):
         with torch.no_grad():
             everyone = torch.zeros(1, 1, n, n)
             rows.append(model(ids[None], attention_mask=everyone, use_cache=False).last_hidden_state[0, at])
-    save_file({"ids": ids.int(), "at": at.int(), "rows": rows[0].contiguous(), "unscaled": rows[1].contiguous()}, out / "long.safetensors")
+    save_file({"ids": ids, "at": at, "rows": rows[0].contiguous(), "unscaled": rows[1].contiguous()}, out / "long.safetensors")
     error = torch.linalg.norm(rows[1] - rows[0], dim=1) / torch.linalg.norm(rows[0], dim=1)
     note = f"long: {n} ids, rows {at.tolist()}, without the queries' scale {[f'{e:.4f}' for e in error.tolist()]}"
     with open(out / "check.txt", "a") as f:
@@ -177,7 +177,7 @@ def main():
             other = model(torch.tensor([read]), attention_mask=causal, use_cache=False).last_hidden_state
         for hook in hooks:
             hook.remove()
-        result[f"{at}.ids"] = torch.tensor(read, dtype=torch.int32)
+        result[f"{at}.ids"] = torch.tensor(read)
         result[f"{at}.layers"] = torch.stack([r.reshape(n, -1) for r in rows[: len(LAYERS)]])
         result[f"{at}.last"] = last[0, -1].clone()
         result[f"{at}.scores"] = head[labels] @ last[0, -1]

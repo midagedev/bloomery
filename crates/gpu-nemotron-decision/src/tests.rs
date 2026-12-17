@@ -26,7 +26,9 @@ fn hw_every_layer_is_the_releases() {
     let folder::Opened { header, source, .. } = folder::open(&dir.join("cut")).expect("the cut");
     let f32s = |name: String| want.tensor(&name).expect("a reference tensor");
     let reads: Vec<Vec<u32>> = (0..)
-        .map_while(|i| want.i64s(&format!("{i}.ids")).ok())
+        .map(|i| format!("{i}.ids"))
+        .take_while(|name| want.names().any(|n| n == name))
+        .map(|name| want.i64s(&name).expect("a read's ids"))
         .map(|ids| ids.iter().map(|&id| id as u32).collect())
         .collect();
     let longest = reads.iter().map(Vec::len).max().expect("a read");
@@ -65,7 +67,8 @@ fn hw_every_layer_is_the_releases() {
 
 /// A read past the positions where the release starts to scale its queries: the rows on both sides
 /// of the chunks' and the scale's edges are the release's, at the launch's chunk and at a small one,
-/// and nearer to it than to the same read with no scale, which moves a row less than [`BAND`].
+/// and where the queries are scaled, nearer to it than to the same read with no scale, which moves a
+/// row less than [`BAND`].
 #[test]
 #[ignore = "hw: needs a CUDA card and $BLOOMERY_DATA/nemotron-decision/layers on the box"]
 fn hw_a_long_read_is_the_releases() {
@@ -97,8 +100,10 @@ fn hw_a_long_read_is_the_releases() {
         );
         assert_eq!(to.len(), at.len());
         assert!(to.iter().all(|&e| e < BAND), "past the band of {BAND}");
+        let every = encoder.dims.scale.every as usize;
+        let scaled: Vec<usize> = (0..at.len()).filter(|&i| at[i] >= every).collect();
         assert!(
-            to.iter().zip(&off).all(|(to, off)| to < off),
+            !scaled.is_empty() && scaled.iter().all(|&i| to[i] < off[i]),
             "the queries' scale is not the release's"
         );
     }
