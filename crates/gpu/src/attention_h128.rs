@@ -946,8 +946,9 @@ fn layout(
         segs = segs.max(window_segments(b.window));
     }
     // The f32 source buffers are already owned above; no duplicate form is needed.
-    input.f32 = false;
-    output.f32 = false;
+    let (input, output) = (input.without_f32(), output.without_f32());
+    // `Head128Scratch`, the plan's count, has no native FP4 columns.
+    let (input, output) = (input.without_fp4(), output.without_fp4());
     Ok((first.hidden, first.heads, first.kv, segs, input, output))
 }
 

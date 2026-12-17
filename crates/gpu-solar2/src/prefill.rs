@@ -179,7 +179,7 @@ impl Extra {
             if k == d.embd {
                 continue;
             }
-            let want = WideActs::wants(s.ty()).without_f32();
+            let want = WideActs::wants(s.ty()).without_f32().without_fp4();
             match arms.iter_mut().find(|a| a.0 == k) {
                 Some(a) => a.1 = a.1.union(want),
                 None => arms.push((k, want)),

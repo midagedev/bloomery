@@ -274,7 +274,8 @@ impl GemmAct32 {
         self.forget(MmaForm::Mxfp8);
     }
 
-    /// Routed columns, including the native FP4 representation when the build supports it.
+    /// The q8 columns an NVFP4 product reads, and beside them the native FP4 ones when the
+    /// build supports it and `k` is a multiple of 64.
     pub fn new_routed(stream: &CudaStream, cols: usize, k: usize) -> Result<Self, GpuError> {
         let act = Self::new(stream, cols, k)?;
         #[cfg(bloomery_nvfp4_mma)]

@@ -237,6 +237,19 @@ pub const fn gemm_act32_bytes(cols: u64, k: u64) -> u64 {
     }
 }
 
+/// Bytes of one native FP4 column of `k` values, held beside the q8 blocks of 32
+/// where a build has the native FP4 products: a code nibble a value, a scale
+/// byte a 16-value block and the column's f32 scale. A width that is no
+/// multiple of 64 has no native form.
+#[must_use]
+pub const fn native_fp4_col_bytes(k: u64) -> u64 {
+    if k.is_multiple_of(64) {
+        k / 2 + k / 16 + 4
+    } else {
+        0
+    }
+}
+
 /// The card bytes `cols` columns of `k` values hold in the quantized forms
 /// the wide dense sites of file types `tys` read ([`SiteEntry::reads_wide`]):
 /// the q8_1 blocks of 128 ([`q8_act_bytes`]) when one reads them, the q8

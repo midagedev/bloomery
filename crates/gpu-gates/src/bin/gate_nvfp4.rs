@@ -51,7 +51,9 @@
 //! and up 17,408 rows of 5,120, down 5,120 rows of 17,408; both widths are whole 64-value blocks,
 //! the 32-value GEMM's rule on K) under `Act::SiluMul`, at m = 1, 8, 9, 64 and 512 columns of the
 //! one-expert table. The unit holds what the wide arm of its sites reads (`WideActs::wants_of`: q8
-//! blocks of 32, no q8_1 rows). Per count, at every column and at every 137th row of the 17,408,
+//! blocks of 32, no q8_1 rows), in two arms: `form=q8` without the native FP4 columns
+//! (`WideForms::without_fp4`), and `form=fp4` with them, on a build that has the native product.
+//! Per count, at every column and at every 137th row of the 17,408,
 //! every 41st of the 5,120 and the last row (odd steps, so the rows spread over the positions of a
 //! 128-row slab):
 //! - `written`: every output finite over a NaN sentinel, no fault raised;
@@ -62,11 +64,12 @@
 //!   i1, d0 · i0), acc)`, the store `scale · acc`) and within `γ(2K/32 + 4) · Σ |scale · d_a ·
 //!   (d0 · i0 + d1 · i1)|` of the f64 reference over `gguf::quant`'s dequantization (`d_s · code`
 //!   is `dequant_row`'s value bit for bit, checked per row), `gate_gemm`'s `g32_nvfp4_dense`
-//!   contract and band at these widths;
+//!   contract and band at these widths. On `form=fp4` each is within `2^-16 · Σ |terms|` of the
+//!   host transcription of the W4A4 product (`gemm32::dot32_nv_fp4`), `gate_gemm`'s
+//!   `nvfp4_native` band, the block-scaled MMA's sums having no bit contract;
 //! - `swiglu`: the q8 blocks of 32 the block's SwiGLU wrote for the down are the host quantizer's
 //!   over the card's own elementwise `silu(g) · u` of the gate and up it read back, bit for bit;
-//! - `down`: each output equal bit for bit to the contract over those rows and within the same
-//!   band at K = 17,408;
+//! - `down`: each output held to its arm's contract above over those rows, at K = 17,408;
 //! - `refusal`: a unit that holds the q8_1 rows and no q8 blocks of 32, as the input and as the SwiGLU
 //!   rows, is refused by name where it would feed an NVFP4 site (`reads q8 blocks of 32, which the
 //!   unit did not quantize`; `..., which the SwiGLU rows lack`), never read stale.
@@ -1500,7 +1503,7 @@ mod gate {
         };
         use bloomery_gpu::weights::Weights;
         use bloomery_gpu::{Gpu, GpuError};
-        use bloomery_gpu_gates::gemm32::{HostAct, Planes32, dot32_nv, host_act};
+        use bloomery_gpu_gates::gemm32::{HostAct, Planes32, dot32_nv, dot32_nv_fp4, host_act};
         use bloomery_gpu_gates::rounding::gamma;
         use bloomery_gpu_gates::{GateError, GateRng, par_map, verdict, write_gguf};
         use cuda_core::{CudaStream, DeviceBuffer};
@@ -1615,17 +1618,26 @@ mod gate {
             /// at the `m` columns of `a`, under the tensor scale `scale`, by [`judge`]: its bits
             /// against the 32-value GEMM's contract ([`dot32_nv`]) and its distance from the f64
             /// reference with the band `γ(2K/32 + 4) · Σ |scale · d_a · (d0 · i0 + d1 · i1)|`, the
-            /// contract's own roundings.
+            /// contract's own roundings. With `fp4`, its distance from the W4A4 product's host
+            /// transcription ([`dot32_nv_fp4`]) with the band `2^-16 · Σ |terms|`; that product
+            /// has no bit contract, so its bits read unequal.
             fn check(
                 &self,
                 y: &[f32],
                 (rows, k): (usize, usize),
                 scale: f32,
                 (a, m): (&HostAct, usize),
+                fp4: bool,
             ) -> Vec<(bool, f64, f64)> {
                 let n = self.rows.len();
                 par_map(m * n, |at| {
                     let (c, i) = (at / n, at % n);
+                    if fp4 {
+                        let (want, mag) = dot32_nv_fp4(&self.q[i], &self.ds[i], scale, a, c)
+                            .expect("the UE4M3 table decodes");
+                        let got = f64::from(y[c * rows + self.rows[i]]);
+                        return (false, (got - want).abs(), mag * 2.0f64.powi(-16));
+                    }
                     let (want, reference, mag) = dot32_nv(&self.q[i], &self.ds[i], scale, a, c);
                     let band = gamma(2 * (k / 32) + 4) * mag;
                     judge(y[c * rows + self.rows[i]], (want, reference, band))
@@ -1653,17 +1665,29 @@ mod gate {
                 && s[..n * 2 * st] == want.2[..])
         }
 
-        /// A stage's line: its [`tally`] over `per` and whether it passes.
-        fn stage(m: usize, name: &str, per: &[(bool, f64, f64)]) -> bool {
+        /// A stage's line: its [`tally`] over `per` and whether it passes, on the bits and the
+        /// band, or with `fp4` on the band alone.
+        fn stage((m, fp4): (usize, bool), name: &str, per: &[(bool, f64, f64)]) -> bool {
             let (bits, band, worst) = tally(per);
-            let pass = bits == per.len() && band;
+            let pass = (fp4 || bits == per.len()) && band;
+            let bits = if fp4 {
+                "n/a".to_string()
+            } else {
+                bits.to_string()
+            };
             println!(
-                "nvfp4 clause=nvfp4_gated_block m={m} stage={name} bits_equal={bits}/{} \
+                "nvfp4 clause=nvfp4_gated_block form={} m={m} stage={name} bits_equal={bits}/{} \
                  worst_err_over_band={worst:.3e} {}",
+                form(fp4),
                 per.len(),
                 verdict(pass)
             );
             pass
+        }
+
+        /// The arm's name on its lines.
+        const fn form(fp4: bool) -> &'static str {
+            if fp4 { "fp4" } else { "q8" }
         }
 
         /// The gated block over the three resident weights `names`, on the table `route`.
@@ -1735,6 +1759,10 @@ mod gate {
             fn counts(&mut self) -> Result<bool, GateError> {
                 let (gpu, ty) = (self.gpu, SiteTy::Nvfp4);
                 let stream = gpu.stream();
+                let fp4 = [&self.acts_in, &self.acts_h]
+                    .iter()
+                    .all(|a| a.q32.as_ref().is_some_and(GemmAct32::has_native_form));
+                let name = form(fp4);
                 let mut ok = true;
                 for m in MS {
                     let mut rng = GateRng(0x5eed_0410 ^ m as u64);
@@ -1772,7 +1800,7 @@ mod gate {
                     let fault = gpu.take_fault()?;
                     if let Err(e) = launched {
                         println!(
-                            "nvfp4 clause=nvfp4_gated_block m={m} refused={e} {}",
+                            "nvfp4 clause=nvfp4_gated_block form={name} m={m} refused={e} {}",
                             verdict(false)
                         );
                         ok = false;
@@ -1789,7 +1817,7 @@ mod gate {
                         .chain(&y_h)
                         .all(|v| v.is_finite());
                     println!(
-                        "nvfp4 clause=nvfp4_gated_block m={m} stage=written finite={written} \
+                        "nvfp4 clause=nvfp4_gated_block form={name} m={m} stage=written finite={written} \
                          fault_none={} {}",
                         fault.is_none(),
                         verdict(written && fault.is_none())
@@ -1802,15 +1830,16 @@ mod gate {
                         .ok_or("the input unit holds no q8 blocks of 32")?;
                     let input_eq = planes_equal(input_q32, m, &planes_x, stream)?;
                     println!(
-                        "nvfp4 clause=nvfp4_gated_block m={m} stage=input planes_eq_host={input_eq} {}",
+                        "nvfp4 clause=nvfp4_gated_block form={name} m={m} stage=input planes_eq_host={input_eq} {}",
                         verdict(input_eq)
                     );
                     let at = |i: usize| (PARTS[i].rows, PARTS[i].k);
                     let sampled = self.sampled;
-                    let gate_per = sampled[0].check(&gate_h, at(0), PARTS[0].scale, (&ha_x, m));
-                    let up_per = sampled[1].check(&up_h, at(1), PARTS[1].scale, (&ha_x, m));
-                    let gate_ok = stage(m, "gate", &gate_per);
-                    let up_ok = stage(m, "up", &up_per);
+                    let gate_per =
+                        sampled[0].check(&gate_h, at(0), PARTS[0].scale, (&ha_x, m), fp4);
+                    let up_per = sampled[1].check(&up_h, at(1), PARTS[1].scale, (&ha_x, m), fp4);
+                    let gate_ok = stage((m, fp4), "gate", &gate_per);
+                    let up_ok = stage((m, fp4), "up", &up_per);
                     // The SwiGLU's rows are the host quantizer's over the card's own elementwise
                     // `silu(g) · u` of the gate and up it read back, the composition the fused
                     // launch is held to (`gate_gemm`'s `g32_quant`).
@@ -1826,12 +1855,12 @@ mod gate {
                         .ok_or("the SwiGLU rows hold no q8 blocks of 32")?;
                     let rows_eq = planes_equal(rows_q32, m, &planes_h, stream)?;
                     println!(
-                        "nvfp4 clause=nvfp4_gated_block m={m} stage=swiglu \
+                        "nvfp4 clause=nvfp4_gated_block form={name} m={m} stage=swiglu \
                          planes_eq_host_of_card_swiglu={rows_eq} {}",
                         verdict(rows_eq)
                     );
-                    let down_per = sampled[2].check(&y_h, at(2), PARTS[2].scale, (&ha_h, m));
-                    let down = stage(m, "down", &down_per);
+                    let down_per = sampled[2].check(&y_h, at(2), PARTS[2].scale, (&ha_h, m), fp4);
+                    let down = stage((m, fp4), "down", &down_per);
                     ok &= written
                         && fault.is_none()
                         && input_eq
@@ -1930,28 +1959,43 @@ mod gate {
             let max = MS[MS.len() - 1];
             let gk = GemmKernels::load(gpu.context())?;
             let g32 = Gemm32Kernels::load(gpu.context())?;
-            let mut rig = Rig {
-                gpu,
-                gk: &gk,
-                wk: WideKernels {
-                    gemm: &gk,
-                    g32: Some(&g32),
-                },
-                w: &w,
-                names: &names,
-                sampled: &sampled,
-                route: GemmRoute::new(stream, max, 1)?,
-                acts_in: WideActs::new(
-                    stream,
-                    WideActs::wants_of(&[ty, ty]).without_f32(),
-                    max,
-                    HIDDEN,
-                )?,
-                acts_h: WideActs::new(stream, WideActs::wants_of(&[ty]), max, FF)?,
-            };
-            let counts = rig.counts()?;
-            let refusals = rig.refusals()?;
-            Ok(counts && refusals)
+            let wants = WideActs::wants_of(&[ty, ty]);
+            let mut ok = true;
+            for fp4 in [false, true] {
+                if fp4 && !bloomery_gpu::NATIVE_FP4 {
+                    println!(
+                        "nvfp4 clause=nvfp4_gated_block form=fp4 not run: the build has no native \
+                         FP4 product"
+                    );
+                    continue;
+                }
+                let wants = if fp4 { wants } else { wants.without_fp4() };
+                let mut rig = Rig {
+                    gpu,
+                    gk: &gk,
+                    wk: WideKernels {
+                        gemm: &gk,
+                        g32: Some(&g32),
+                    },
+                    w: &w,
+                    names: &names,
+                    sampled: &sampled,
+                    route: GemmRoute::new(stream, max, 1)?,
+                    acts_in: WideActs::new(stream, wants, max, HIDDEN)?,
+                    acts_h: WideActs::new(stream, wants, max, FF)?,
+                };
+                let native = rig
+                    .acts_h
+                    .q32
+                    .as_ref()
+                    .is_some_and(GemmAct32::has_native_form);
+                if native != fp4 {
+                    return Err(format!("the {} arm's rows hold native={native}", form(fp4)).into());
+                }
+                ok &= rig.counts()?;
+                ok &= rig.refusals()?;
+            }
+            Ok(ok)
         }
     }
 
