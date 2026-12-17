@@ -22,6 +22,7 @@
 //! different thing); and Bolt's host tier is GGUF-backed (`R8Source`, quantized rows) where these functions take f32 slices, so
 //! nothing here is reused from it but the arithmetic.
 
+use super::forward::{Shared, par_chunks};
 use super::wide::{RefError, ensure_finite, expect_len, rms_norm_row, round_bf16, sigmoid};
 
 /// `router_bias_space`: where the load-balancing bias is added.
@@ -154,19 +155,26 @@ pub fn clamped_relu2_routed_bf16(x: f32, scale: f32) -> f32 {
 }
 
 /// `W x` for a row-major `W[rows][cols]` (the checkpoint's `[out, in]`), each dot accumulated in f64. Lengths are the caller's.
+/// A product big enough to pay for a dispatch runs its rows on the pool ([`par_chunks`]); a row's value does not depend on the split.
 pub(super) fn matvec(w: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
     debug_assert!(
         w.len() == rows * cols && x.len() == cols,
         "callers check the lengths"
     );
-    w.chunks_exact(cols)
-        .map(|row| {
-            row.iter()
+    let mut out = vec![0.0f32; rows];
+    let shared = Shared::new(&mut out);
+    par_chunks(rows, rows * cols, |r| {
+        for j in r {
+            let v = w[j * cols..(j + 1) * cols]
+                .iter()
                 .zip(x)
                 .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                .sum::<f64>() as f32
-        })
-        .collect()
+                .sum::<f64>() as f32;
+            // SAFETY: `j` is inside this chunk's range of `0..rows`, which no other chunk has.
+            unsafe { shared.put(j, v) };
+        }
+    });
+    out
 }
 
 /// A non-gated clamped-relu² FFN: the dense `-` sublayer (`ffn.ffn.w1`, `w2`) and the MoE's shared expert (`shared_experts.w1`, `w2`).

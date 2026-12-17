@@ -65,6 +65,7 @@
 //! constant in context ([`Checked::reference_state_bytes`]). This host [`State`] keeps the conv state
 //! in f32: 989,184 B per layer ([`Checked::host_state_bytes`]).
 
+use super::forward::{Shared, par_chunks};
 use crate::mamba2::{self, Mamba2Error};
 
 /// `l2norm`'s epsilon in the FLA recurrence: `x / sqrt(sum(x * x) + L2_EPS)`.
@@ -522,16 +523,22 @@ fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
-/// `x [m, dim] * w^T` for `w [n, dim]`: `[m, n]`. Each weight row is read once for all `m` rows.
+/// `x [m, dim] * w^T` for `w [n, dim]`: `[m, n]`. Each weight row is read once for all `m` rows. A product big enough to pay for
+/// a dispatch splits the weight rows over the pool; an output's value does not depend on the split.
 fn project(x: &[f32], dim: usize, w: &[f32]) -> Vec<f32> {
     let n = w.len() / dim;
     let m = x.len() / dim;
     let mut out = vec![0.0f32; m * n];
-    for (j, w_row) in w.chunks_exact(dim).enumerate() {
-        for (t, x_row) in x.chunks_exact(dim).enumerate() {
-            out[t * n + j] = dot_f64(x_row, w_row) as f32;
+    let shared = Shared::new(&mut out);
+    par_chunks(n, n * m * dim, |r| {
+        for j in r {
+            let w_row = &w[j * dim..(j + 1) * dim];
+            for (t, x_row) in x.chunks_exact(dim).enumerate() {
+                // SAFETY: column `j` of every row is written by the one chunk whose range holds `j`.
+                unsafe { shared.put(t * n + j, dot_f64(x_row, w_row) as f32) };
+            }
         }
-    }
+    });
     out
 }
 

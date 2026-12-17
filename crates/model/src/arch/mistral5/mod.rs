@@ -19,6 +19,7 @@ pub const ARCH: &str = "mistral5";
 
 pub mod attn;
 pub mod block;
+pub mod forward;
 pub mod gdp;
 pub mod hparams;
 pub mod moe;
