@@ -561,3 +561,28 @@ fn a_scaled_tensor_is_read_whole_and_cut_through_the_part_source() {
     std::fs::remove_file(dir.join("a.safetensors")).unwrap();
     std::fs::remove_dir(&dir).unwrap();
 }
+
+/// A text-only cut of the model writes `vision_encoder: null` and, with no next-token block, `mtp: null`: the first is the image
+/// path's absence, the second a header that names no next-token block.
+#[test]
+fn a_cut_with_no_draft_and_no_image_path_parses() {
+    let mut p = json("mistral5-params.json");
+    p["vision_encoder"] = Json::Null;
+    p["mtp"] = Json::Null;
+    let cut = Checkpoint::parse(&from_params(p).unwrap()).unwrap();
+    assert_eq!(cut.hp.n_nextn, 0);
+    assert!(cut.hp.mtp.is_none());
+    assert_eq!(cut.hp.n_layer, cut.hp.n_trunk);
+    let whole = checkpoint();
+    assert_eq!(whole.hp.n_nextn, 1);
+    assert_eq!(whole.hp.n_layer, whole.hp.n_trunk + 1);
+    // The trunk is the same either way.
+    assert_eq!(cut.hp.layout.blocks().len(), whole.hp.layout.blocks().len());
+}
+
+/// An `mtp` of another type than an object or null is still refused by name.
+#[test]
+fn a_draft_that_is_no_object_is_refused() {
+    let e = params_refused(|p| p["mtp"] = json!(3));
+    assert!(e.contains("mtp") && e.contains("object"), "{e}");
+}

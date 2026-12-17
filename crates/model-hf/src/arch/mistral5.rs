@@ -418,6 +418,13 @@ pub fn from_params(params: Json) -> Result<Json, Error> {
                 .to_string(),
         ));
     }
+    let mut params = params;
+    // A text-only cut writes `vision_encoder: null`: no image path, the same as the key's absence.
+    if params.get("vision_encoder").is_some_and(Json::is_null)
+        && let Some(object) = params.as_object_mut()
+    {
+        object.remove("vision_encoder");
+    }
     Ok(json!({ "model_type": MODEL_TYPE, "params": params }))
 }
 
@@ -597,32 +604,39 @@ impl FolderMap for Checkpoint {
         Section::<Error>::new(root.field("converted")?, "params.json converted")?
             .check(&[CONVERTED])?;
 
-        let mtp_s = Section::<Error>::new(root.field("mtp")?, "params.json mtp")?;
-        mtp_s.check(&[MTP])?;
-        let (mtp_indexer, mtp_fp8_kv_cache) = dsa(
-            &Section::new(mtp_s.field("dsa")?, "params.json mtp.dsa")?,
-            None,
-        )?;
-        if mtp_indexer != attn.indexer {
-            return Err(mtp_s.bad(
-                "dsa",
-                &format!(
-                    "is {mtp_indexer:?}, the trunk's {:?}: the draft block runs the trunk's \
-                     indexer",
-                    attn.indexer
-                ),
-            ));
-        }
-        let mtp = Mtp {
-            depth: count(&mtp_s, "depth")?,
-            fp8_kv_cache: mtp_fp8_kv_cache,
+        // `mtp: null` is a folder with no next-token block (a text-only cut of the model): the header then names none.
+        let mtp = match root.field("mtp")? {
+            Json::Null => None,
+            value => {
+                let mtp_s = Section::<Error>::new(value, "params.json mtp")?;
+                mtp_s.check(&[MTP])?;
+                let (mtp_indexer, mtp_fp8_kv_cache) = dsa(
+                    &Section::new(mtp_s.field("dsa")?, "params.json mtp.dsa")?,
+                    None,
+                )?;
+                if mtp_indexer != attn.indexer {
+                    return Err(mtp_s.bad(
+                        "dsa",
+                        &format!(
+                            "is {mtp_indexer:?}, the trunk's {:?}: the draft block runs the \
+                             trunk's indexer",
+                            attn.indexer
+                        ),
+                    ));
+                }
+                Some(Mtp {
+                    depth: count(&mtp_s, "depth")?,
+                    fp8_kv_cache: mtp_fp8_kv_cache,
+                })
+            }
         };
 
         let blocks = layout.blocks().len();
+        let drafts = usize::from(mtp.is_some());
         let hp = Hparams {
-            n_layer: blocks + 1,
+            n_layer: blocks + drafts,
             n_trunk: blocks,
-            n_nextn: 1,
+            n_nextn: drafts,
             n_embd: count(&root, "dim")?,
             n_ctx: count(&root, "max_position_embeddings")?,
             n_vocab: count(&root, "vocab_size")?,
@@ -635,7 +649,7 @@ impl FolderMap for Checkpoint {
             moe,
             wide,
             logits_fp32: flag(&root, "unemb_logits_in_fp32")?,
-            mtp: Some(mtp),
+            mtp,
         };
         let mut keys = hp.keys().map_err(Error::Refused)?;
         // `moe.renorm_strategy` is `NORMALIZED_SIGMOID` (checked above), which the header

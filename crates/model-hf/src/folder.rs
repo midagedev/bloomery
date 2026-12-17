@@ -745,6 +745,57 @@ pub fn open_as<M: FolderMap>(dir: &Path, config: &Json, ask: Ask) -> Result<Open
     })
 }
 
+/// A folder opened for a reader of weights alone: [`Opened`] without its tokenizer, for a folder whose tokenizer file no reader
+/// takes yet (a Mistral `tekken.json`) or that has none (a cut fixture). The header, the part source and the row tables are the
+/// ones [`open`] builds: only [`tokenized`] is left out, so the header carries the map's keys and not the vocabulary's.
+pub struct OpenedHeader {
+    /// [`Opened::header`].
+    pub header: Split,
+    /// [`Opened::source`].
+    pub source: part::Checkpoint,
+    /// [`Opened::rows`].
+    pub rows: BTreeMap<String, StoredRows>,
+    /// [`Opened::skipped`].
+    pub skipped: BTreeMap<String, String>,
+}
+
+/// The folder `dir` opened as the map `M` reads it, with no tokenizer read ([`OpenedHeader`]); `ask` as in [`open_for`]. Any
+/// refusal of the map, of [`plan_tensors`] or of the places its tensors ask for is the folder's.
+pub fn open_untokenized<M: FolderMap>(dir: &Path, ask: Ask) -> Result<OpenedHeader, Error> {
+    let checkpoint = M::parse(&read_config(dir)?)?;
+    let checkpoint = if ask.fp8 {
+        checkpoint.for_fp8()
+    } else {
+        checkpoint
+    };
+    let Folded {
+        checkpoint,
+        folder,
+        plan,
+        planned,
+        skipped,
+        kvs,
+    } = fold(dir, checkpoint, ask.q8, Keep::InPlace, &Select::default())?;
+    let Assembled {
+        header,
+        source,
+        rows,
+        ..
+    } = assemble(
+        &checkpoint,
+        dir,
+        (folder, plan, planned),
+        &kvs,
+        scales::store().as_deref(),
+    )?;
+    Ok(OpenedHeader {
+        header,
+        source,
+        rows,
+        skipped,
+    })
+}
+
 /// The plan of an opened folder, a line each: the header's tensors and bytes by where a load reads
 /// them and by type, and the folder tensors the map skipped by reason. Every map prints its plan
 /// through this one function, so a new map's folder needs no printing of its own.

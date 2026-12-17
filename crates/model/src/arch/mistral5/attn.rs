@@ -67,6 +67,8 @@ use std::fmt;
 
 use thiserror::Error;
 
+use super::forward::{Shared, par_chunks};
+
 /// Values under one FP8 scale in the K/V rows and in the indexer's query heads and keys (`quant_block_size 128`).
 pub const FP8_GROUP: usize = 128;
 /// The largest finite e4m3 value; a group's scale is its `amax / E4M3_MAX` rounded up to a power of two.
@@ -1003,11 +1005,19 @@ pub fn is_valid_top_k(scores: &[f32], list: &[u32], top_k: usize) -> bool {
     }
 }
 
-/// `out = w x` for `w` row-major `[out.len()][x.len()]`: each value is a dot product accumulated in f64, rounded once to f32.
+/// `out = w x` for `w` row-major `[out.len()][x.len()]`: each value is a dot product accumulated in f64, rounded once to f32. A
+/// product big enough to pay for a dispatch runs its rows on the pool; a row's value does not depend on the split.
 fn project(w: &[f32], x: &[f32], out: &mut [f32]) {
-    for (o, row) in out.iter_mut().zip(w.chunks_exact(x.len())) {
-        *o = dot(row, x) as f32;
-    }
+    let k = x.len();
+    let rows = out.len().min(w.len() / k.max(1));
+    let shared = Shared::new(out);
+    par_chunks(rows, rows * k, |r| {
+        for j in r {
+            let v = dot(&w[j * k..(j + 1) * k], x) as f32;
+            // SAFETY: `j` is inside this chunk's range of `0..rows`, which no other chunk has.
+            unsafe { shared.put(j, v) };
+        }
+    });
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f64 {
