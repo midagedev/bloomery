@@ -80,7 +80,8 @@ REQUESTS = [
 ]
 
 
-def references(release):
+def release_tools(release):
+    """The release's decision_utils module, its tokenizer and its checked decision config."""
     from transformers import PreTrainedTokenizerFast
 
     spec = importlib.util.spec_from_file_location(
@@ -93,6 +94,11 @@ def references(release):
     config = utils.DecisionConfig(**json.loads((release / "decision.json").read_text()))
     config.chat_template = (release / "decision_template.jinja").read_text()
     config.validate()
+    return utils, tokenizer, config
+
+
+def references(release):
+    utils, tokenizer, config = release_tools(release)
     for request in REQUESTS:
         reads = [
             b.model_inputs
