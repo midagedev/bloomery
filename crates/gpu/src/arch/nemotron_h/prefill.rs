@@ -117,7 +117,7 @@ impl Prompt {
                 // `place::pass_bytes` counts no native FP4 columns.
                 acts: WideActs::new(
                     stream,
-                    WideActs::wants_of(&tys).without_f32().without_fp4(),
+                    WideActs::wants_of(&tys).without_f32().without_native(),
                     rows,
                     k,
                 )?,

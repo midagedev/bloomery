@@ -250,6 +250,18 @@ pub const fn native_fp4_col_bytes(k: u64) -> u64 {
     }
 }
 
+/// Bytes of one native FP8 column of `k` values (an MXFP8 form), which a build with the native
+/// FP8 products holds for its E4M3 sites: a byte a value, a scale byte a 32-value block and the
+/// column's refusal word. A width that is no multiple of 128 has no native form.
+#[must_use]
+pub const fn native_mxfp8_col_bytes(k: u64) -> u64 {
+    if k.is_multiple_of(128) {
+        k + k / 32 + 4
+    } else {
+        0
+    }
+}
+
 /// The card bytes `cols` columns of `k` values hold in the quantized forms
 /// the wide dense sites of file types `tys` read ([`SiteEntry::reads_wide`]):
 /// the q8_1 blocks of 128 ([`q8_act_bytes`]) when one reads them, the q8

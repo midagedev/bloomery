@@ -1447,11 +1447,14 @@ pub(crate) mod tests {
     }
 
     /// A served repo under `dir/hub` as `file://` resolves it, one file
-    /// `path` of `content`, and a client caching under `dir/cache`.
+    /// `path` of `content`, and a client caching under `dir/cache`. A file that holds
+    /// `content` already is left alone: another process may be reading it.
     pub(super) fn served(dir: &Path, repo: &str, path: &str, content: &[u8]) -> (Client, Entry) {
         let src = dir.join("hub").join(repo).join("resolve/main").join(path);
         fs::create_dir_all(src.parent().expect("parent")).expect("hub dir");
-        fs::write(&src, content).expect("hub file");
+        if fs::read(&src).ok().as_deref() != Some(content) {
+            fs::write(&src, content).expect("hub file");
+        }
         let client = Client {
             base: file_url(&dir.join("hub")),
             token: None,

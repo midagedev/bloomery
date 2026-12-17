@@ -385,10 +385,11 @@ pub(super) fn pass_launches_on(
 }
 
 /// The quantizer launches a wide input takes for sites of types `tys`: one
-/// for each of the q8_1-of-128 and q8-of-32 forms one of them reads.
+/// for each of the q8_1-of-128 and q8-of-32 forms one of them reads, and one
+/// for the MXFP8 form on a build that has it.
 pub(super) fn wide_quants(tys: &[SiteTy]) -> usize {
     let want = crate::site::WideActs::wants_of(tys);
-    usize::from(want.q128) + usize::from(want.q32)
+    usize::from(want.q128) + usize::from(want.q32) + usize::from(want.mxfp8 && crate::NATIVE_FP4)
 }
 
 /// A unit's front: its embedding rows with their positions and live key
@@ -1773,6 +1774,11 @@ mod tests {
         }
         assert_eq!(wide_quants(&[Q4K, Nvfp4]), 2);
         assert_eq!(wide_quants(&[Q8_0, Nvfp4]), 1);
+        // An FP8 projection reads the normed rows where the build has no FP8 product, else their
+        // MXFP8 form.
+        let fp8 = usize::from(crate::NATIVE_FP4);
+        assert_eq!(wide_quants(&[SiteTy::Fp8B128]), fp8);
+        assert_eq!(wide_quants(&[SiteTy::Fp8B128, Nvfp4]), 1 + fp8);
     }
 
     /// The FFN's norm joins the router's launch only where the fold's shared row holds the

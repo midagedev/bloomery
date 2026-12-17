@@ -1718,4 +1718,37 @@ mod tests {
         );
         assert!(bytes(SiteTy::Q5K) > bytes(SiteTy::Nvfp4));
     }
+
+    /// FP8_B128 attention beside an NVFP4 FFN: on a build with the native FP8 product the hidden
+    /// rows hold their MXFP8 form beside the FFN's forms, and the attention rows that form in place
+    /// of the q8 blocks of 32 a Q8_0 output reads. On another build its sites read the arena's own
+    /// f32 rows, so it holds less than the Q8_0 arena by those blocks. The bytes are what a plan
+    /// counts for the card (`arena_bytes`).
+    #[test]
+    fn fp8_attention_holds_the_mxfp8_form_its_wide_sites_read() {
+        use crate::model::fit::{act32_col_bytes, mxfp8_col_bytes};
+        let d = Dims {
+            hidden: 5120,
+            n_head: 32,
+            n_kv: 4,
+            head: HEAD,
+            q_rows: 32 * HEAD,
+            ff: 17408,
+            router: None,
+            lin: None,
+            ctx: 4096,
+        };
+        let bytes = |attn: SiteTy| {
+            let mut p = layer(GqaKind::Neox128, [attn; 4]);
+            p.ffn.route = FfnRoute::Dense;
+            [p.ffn.gate_ty, p.ffn.up_ty, p.ffn.down_ty] = [SiteTy::Nvfp4; 3];
+            arena_bytes(&d, 2 * GEMV_COLS, Forms::of(&[p], &d))
+        };
+        let att = d.n_head * d.head;
+        let cols = 2 * GEMV_COLS;
+        assert_eq!(
+            bytes(SiteTy::Fp8B128) + cols * act32_col_bytes(att),
+            bytes(SiteTy::Q8_0) + cols * (mxfp8_col_bytes(d.hidden) + mxfp8_col_bytes(att))
+        );
+    }
 }

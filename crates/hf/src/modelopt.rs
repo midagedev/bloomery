@@ -96,8 +96,25 @@ pub enum Use {
     /// ([`Q8Block::quantize_ref`]). No lever keeps the stored format, and a format with no such
     /// source (NVFP4, MXFP8, MLX) has no type here.
     Q8_0,
+    /// A matrix a card with FP8 products reads: an FP8 weight of one scale a row or the tensor
+    /// keeps its values ([`GgmlType::FP8_B128`], as [`Use::Matrix`] holds it); any other is
+    /// [`Use::Q8_0`]'s.
+    Fp8Rows,
     /// A table the host reads a row at a time ([`GgmlType::F8E4M3_ROWS`]).
     Rows,
+}
+
+impl Use {
+    /// The role a weight stored in `format` is read in: [`Use::Fp8Rows`] settled, every other
+    /// role itself.
+    #[must_use]
+    pub fn of(self, format: Format) -> Use {
+        match (self, format) {
+            (Use::Fp8Rows, Format::Fp8Channel | Format::Fp8Tensor) => Use::Matrix(Plain::Q8_0),
+            (Use::Fp8Rows, _) => Use::Q8_0,
+            (role, _) => role,
+        }
+    }
 }
 
 /// One tensor in its GGUF type.
@@ -127,12 +144,13 @@ pub struct Normal {
 /// | BF16, F32 | Q8_0, F32 or BF16 as [`Plain`] says | none |
 /// | F16 | F32 only, each value widened exactly; Q8_0 and BF16 have no type for it | none |
 /// | BF16, F32, or F8_E4M3 held as FP8_B128 | [`Use::Q8_0`]: Q8_0, an FP8 weight decoded exactly and quantized again | none |
+/// | as the row above | [`Use::Fp8Rows`]: as [`Use::of`] settles it | none |
 /// | FP8 with one tensor scale (its companion) | as above | [`GgmlType::F8E4M3_ROWS`], bytes as stored |
 ///
 /// Every other pair has no GGUF type here yet.
 #[must_use]
 pub fn type_of(format: Format, role: Use) -> Option<u32> {
-    match (format, role) {
+    match (format, role.of(format)) {
         (
             Format::Nvfp4 | Format::Nvfp4Csf | Format::Nvfp4Csf32 | Format::Nvfp4Ct,
             Use::Matrix(_),
@@ -253,6 +271,7 @@ pub fn normalize<'a>(
     role: Use,
 ) -> Result<Normal, Error> {
     let format = format_of(sources)?;
+    let role = role.of(format);
     let (name, placed) = sources[0];
     let refuse = |what: String| Error::Format {
         name: name.to_string(),
@@ -3715,6 +3734,36 @@ mod tests {
             &[("f.weight", &placed(Format::Fp8Block { rows: 32, cols: 48 }))],
             "FP8-block 32x48 read as Matrix(Q8_0) has no GGUF type here",
         );
+    }
+
+    /// [`Use::Fp8Rows`] keeps an FP8 weight of one scale a row or the tensor as FP8_B128, the type
+    /// [`Use::Matrix`] gives it, and reads every other format as [`Use::Q8_0`] does: one with a scale
+    /// a block and an unquantized one as Q8_0, and a format with no such source not at all.
+    #[test]
+    fn fp8_rows_keeps_one_scale_a_row_and_reads_the_rest_as_q8_0() {
+        let block = Format::Fp8Block {
+            rows: 128,
+            cols: 128,
+        };
+        let id = |ty: GgmlType| Some(ty.as_u32());
+        for (format, want) in [
+            (Format::Fp8Tensor, id(GgmlType::FP8_B128)),
+            (Format::Fp8Channel, id(GgmlType::FP8_B128)),
+            (block, id(GgmlType::Q8_0)),
+            (Format::Bf16, id(GgmlType::Q8_0)),
+            (Format::F32, id(GgmlType::Q8_0)),
+            (Format::Nvfp4, None),
+            (Format::Mxfp8, None),
+        ] {
+            assert_eq!(type_of(format, Use::Fp8Rows), want, "{format}");
+        }
+        for format in [block, Format::Bf16, Format::F32, Format::Nvfp4] {
+            assert_eq!(
+                type_of(format, Use::Fp8Rows),
+                type_of(format, Use::Q8_0),
+                "{format}"
+            );
+        }
     }
 
     /// An F8_E4M3 weight read as [`Use::Q8_0`] is its exact values rounded once more: each value

@@ -846,6 +846,71 @@ fn write_small_nvfp4_folder(dir: &Path, extra: Vec<Stored>) {
     write_folder(dir, &t, &config, &tokenizer("qwen35"));
 }
 
+/// The small folder in `dir` opened for a card with FP8 products: the FP8 projections are
+/// FP8_B128, each block of 128 values the weight's one scale and its bytes as stored, but the one
+/// whose V heads are half a block of columns, which stays Q8_0; every other tensor is declared as
+/// `plain`, the folder's own open, declares it.
+fn for_a_card_with_fp8_products(dir: &std::path::Path, plain: &gguf::Split) {
+    use model::part::{Source, Take};
+
+    let ask = folder::Ask {
+        q8: false,
+        fp8: true,
+    };
+    let opened = folder::open_for(dir, ask).unwrap_or_else(|e| panic!("{e}"));
+    let kept = [
+        ("blk.0.attn_qkv.weight", None),
+        ("blk.0.attn_gate.weight", None),
+        ("blk.1.attn_q.weight", Some("q_proj")),
+        ("blk.1.attn_k.weight", Some("k_proj")),
+        ("blk.1.attn_v.weight", Some("v_proj")),
+        ("blk.1.attn_output.weight", Some("o_proj")),
+    ];
+    for (_, t) in plain.iter_tensors() {
+        let got = opened.header.find(&t.name).unwrap().1;
+        let want = if kept.iter().any(|(name, _)| *name == t.name) {
+            GgmlType::FP8_B128
+        } else {
+            t.ty
+        };
+        assert_eq!((got.ty, &got.dims), (want, &t.dims), "{}", t.name);
+    }
+    assert_eq!(
+        opened.header.find("blk.0.ssm_out.weight").unwrap().1.ty,
+        GgmlType::Q8_0
+    );
+
+    let module = |name: &str| kept.iter().find(|(n, _)| *n == name).and_then(|(_, m)| *m);
+    let planned = opened
+        .source
+        .plan(|name, _, _| {
+            Ok::<_, String>(if module(name).is_some() {
+                Take::Whole
+            } else {
+                Take::Skip
+            })
+        })
+        .unwrap();
+    assert_eq!(planned.len(), 4);
+    let (_, fp8) = small_modules();
+    for p in &planned {
+        let name = p.info.name.as_str();
+        let stem = format!(
+            "model.language_model.layers.1.self_attn.{}",
+            module(name).unwrap()
+        );
+        let seed = fp8.iter().position(|(m, ..)| *m == stem).unwrap();
+        let want: Vec<u8> = fp8_codes(fp8[seed].1, fp8[seed].2, seed)
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .flat_map(|codes| [&fp8_scale(seed).to_le_bytes()[..], codes].concat())
+            .collect();
+        let bytes = opened.source.read(p).unwrap().spans().concat();
+        assert!(bytes == want, "{name}: the stored bytes");
+    }
+}
+
 /// A small folder in the export's layout opens as a `qwen35` file: the engine's own header reader
 /// takes it as the dense variant, the NVFP4 blocks and head keep their codes and read a `.scale`
 /// each, every FP8 projection is Q8_0 (the part source makes each block of 32 values of the
@@ -989,6 +1054,8 @@ fn a_small_nvfp4_folder_opens_as_a_qwen35_file() {
             }
         }
     }
+
+    for_a_card_with_fp8_products(&dir, &opened.header);
 
     let mut vision: Vec<&str> = opened
         .skipped

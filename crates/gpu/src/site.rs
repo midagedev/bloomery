@@ -85,7 +85,7 @@ use crate::gemm::{
     GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
 };
 use crate::kquant::{Act, SelDown};
-use crate::model::fit::{act_col_bytes, act32_col_bytes, fp4_col_bytes};
+use crate::model::fit::{act_col_bytes, act32_col_bytes, fp4_col_bytes, mxfp8_col_bytes};
 use crate::mxfp4::Nvfp4Kernels;
 use crate::mxfp4_sel::{Nvfp4Down, Nvfp4SelKernels, Nvfp4Stack};
 use crate::q5::Q8Blocks32;
@@ -1174,12 +1174,16 @@ impl WideKernels<'_> {
 /// for a K-quant site, q8 blocks of 32 for a Q8_0, Q5_0 or NVFP4 site, the f32
 /// rows for an F32, MXFP8, FP8_B128 or BF16 site ([`reads_wide`]). `fp4` asks
 /// the q8 blocks of 32 for the native FP4 columns beside them, which an NVFP4
-/// site's GEMM reads where the build has it ([`GemmAct32::new_routed`]).
+/// site's GEMM reads where the build has it ([`GemmAct32::new_routed`]);
+/// `mxfp8` asks for the rows' MXFP8 form, which an MXFP8 site's GEMM, and an
+/// FP8_B128 one's with one scale a row, reads in place of the f32 rows there
+/// ([`MmaForm::Mxfp8`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WideForms {
     pub q128: bool,
     pub q32: bool,
     pub fp4: bool,
+    pub mxfp8: bool,
     pub f32: bool,
 }
 
@@ -1194,15 +1198,31 @@ impl WideForms {
             q128,
             q32,
             fp4: false,
+            mxfp8: false,
             f32: false,
         }
     }
 
-    /// `self` without the native FP4 columns: an NVFP4 site's GEMM then reads
-    /// the q8 blocks of 32. For a unit whose plan counts those alone.
+    /// `self` without the native FP4 and FP8 columns: an NVFP4 site's GEMM
+    /// then reads the q8 blocks of 32 and an E4M3 site's the f32 rows. For a
+    /// unit whose plan counts those alone.
     #[must_use]
-    pub const fn without_fp4(self) -> WideForms {
-        WideForms { fp4: false, ..self }
+    pub const fn without_native(self) -> WideForms {
+        WideForms {
+            fp4: false,
+            mxfp8: false,
+            ..self
+        }
+    }
+
+    /// `self` for the rows a SwiGLU writes ([`WideActs::swiglu_rows`]): it
+    /// writes no MXFP8 form, so an E4M3 down's GEMM reads the f32 rows.
+    #[must_use]
+    pub const fn of_swiglu(self) -> WideForms {
+        WideForms {
+            mxfp8: false,
+            ..self
+        }
     }
 
     /// `self` without the f32 rows, for a unit's input: its f32 rows are the
@@ -1219,6 +1239,7 @@ impl WideForms {
             q128: self.q128 | other.q128,
             q32: self.q32 | other.q32,
             fp4: self.fp4 | other.fp4,
+            mxfp8: self.mxfp8 | other.mxfp8,
             f32: self.f32 | other.f32,
         }
     }
@@ -1230,14 +1251,16 @@ impl WideForms {
         cols * (usize::from(self.q128) * act_col_bytes(k)
             + usize::from(self.q32) * act32_col_bytes(k)
             + usize::from(self.q32 && self.fp4) * fp4_col_bytes(k)
+            + usize::from(self.mxfp8) * mxfp8_col_bytes(k)
             + usize::from(self.f32) * k * size_of::<f32>())
     }
 }
 
 /// One wide input's forms, each held when a site of the unit reads it: q8_1
 /// blocks of 128 for a K-quant site, q8 blocks of 32 for a Q8_0, Q5_0 or NVFP4
-/// site, and the f32 rows of a unit whose rows a SwiGLU writes (a down that
-/// reads f32). An input's f32 rows are the caller's ([`WideActs::input`]).
+/// site (the scratch `q32`, which also holds the rows' MXFP8 form, with no q8
+/// blocks beside it when no site reads those), and the f32 rows of a unit whose
+/// rows a SwiGLU writes (a down that reads f32). An input's f32 rows are the caller's ([`WideActs::input`]).
 pub struct WideActs {
     pub q128: Option<GemmAct>,
     pub q32: Option<GemmAct32>,
@@ -1250,7 +1273,8 @@ impl WideActs {
     /// for an NVFP4 site, whose gemv reads the q8_1 rows ([`reads_at`]) and
     /// whose GEMM reads these or the native FP4 columns, and for a Q5_0 site, whose gemv reads
     /// `Q8Blocks32` and whose GEMM reads the same blocks in the wide layout;
-    /// the f32 rows for a site that reads those.
+    /// the f32 rows for a site that reads those, an E4M3 one's GEMM their
+    /// MXFP8 form where the build has the native FP8 product.
     #[must_use]
     pub fn wants(ty: SiteTy) -> WideForms {
         let reads = reads_wide(ty);
@@ -1258,6 +1282,7 @@ impl WideActs {
             q128: reads == Form::Q8x128,
             q32: matches!(reads, Form::Q8x32 | Form::Q8Blocks32),
             fp4: ty == SiteTy::Nvfp4,
+            mxfp8: matches!(ty, SiteTy::Mxfp8 | SiteTy::Fp8B128),
             f32: reads == Form::F32,
         }
     }
@@ -1277,18 +1302,23 @@ impl WideActs {
         cols: usize,
         k: usize,
     ) -> Result<WideActs, GpuError> {
+        let mxfp8 = forms.mxfp8 && mxfp8_col_bytes(k) > 0;
         Ok(WideActs {
             q128: forms
                 .q128
                 .then(|| GemmAct::new(stream, cols, k))
                 .transpose()?,
-            q32: forms
-                .q32
+            q32: (forms.q32 || mxfp8)
                 .then(|| {
-                    if forms.fp4 {
-                        GemmAct32::new_routed(stream, cols, k)
+                    let act = if forms.q32 && forms.fp4 {
+                        GemmAct32::new_routed(stream, cols, k)?
                     } else {
-                        GemmAct32::new(stream, cols, k)
+                        GemmAct32::with_planes(stream, cols, k, forms.q32)?
+                    };
+                    if mxfp8 {
+                        act.with_form(stream, MmaForm::Mxfp8)
+                    } else {
+                        Ok(act)
                     }
                 })
                 .transpose()?,
@@ -1363,7 +1393,9 @@ pub(crate) struct WideActsMut<'a> {
 impl WideActsMut<'_> {
     /// Quantize `x`'s first `m` columns into exactly the forms `want` asks
     /// for. A requested form the unit does not hold, or q8 blocks of 32 on
-    /// a load with no 32-value kernels, is refused by name.
+    /// a load with no 32-value kernels, is refused by name; a native form the
+    /// unit has no room for is not written, and its sites read the other form
+    /// they have ([`WideForms`]).
     #[allow(
         clippy::too_many_arguments,
         reason = "the card, the kernels, the sink, the rows, their count and the requested forms (rust-quality R8)"
@@ -1395,6 +1427,13 @@ impl WideActsMut<'_> {
                 "the 32-value kernels q8 blocks of 32 are quantized by",
             )?
             .enqueue_quantize_gemm32(gpu.stream(), x, m, a, sink)?;
+        }
+        if want.mxfp8
+            && let Some(a) = self.q32.as_deref_mut()
+            && a.has(MmaForm::Mxfp8)
+        {
+            k.g32(WHAT_Q, "the 32-value kernels an MXFP8 form is written by")?
+                .enqueue_mxfp8_cols(gpu.stream(), x, m, a)?;
         }
         Ok(())
     }
@@ -1996,7 +2035,8 @@ fn quantize_readers(
     mut out: WideActsMut<'_>,
     sink: FaultSink,
 ) -> Result<(), GpuError> {
-    out.quantize(gpu, k, sink, x, m, resident_wants(w, names))?;
+    let q8 = resident_wants(w, names).without_native();
+    out.quantize(gpu, k, sink, x, m, q8)?;
     match out.q32 {
         Some(q32) => write_forms(k, gpu.stream(), (x, m), q32, |f| {
             reads_form(gpu, w, names, f)
@@ -2074,8 +2114,8 @@ pub struct DenseActs {
 impl DenseActs {
     /// `cols` columns of `k` values in the quantized forms of `wants` (its
     /// readers', [`resident_wants`]), with room for `forms`. The native FP4
-    /// columns `wants` may ask for are not held: [`DenseActs::of_sites`] holds
-    /// them. Load-time only.
+    /// columns `wants` may ask for are not held ([`DenseActs::of_sites`] holds
+    /// them), nor an MXFP8 form that `forms` does not name. Load-time only.
     pub fn new(
         stream: &cuda_core::CudaStream,
         wants: WideForms,
@@ -2140,23 +2180,21 @@ impl DenseActs {
     /// types `tys`: an FP8_B128 site counted as one with a scale a row.
     #[must_use]
     pub fn bytes_of(tys: &[SiteTy], (cols, k): (usize, usize)) -> usize {
-        let native = cfg!(bloomery_nvfp4_mma);
         let wants = WideActs::wants_of(tys);
         let fp4 = fp4_col_bytes(k) > 0 && Fp4Rows::of(tys) != Fp4Rows::Unread;
         let q32 = wants.q32 && !(fp4 && Fp4Rows::of(tys) == Fp4Rows::Alone);
         let reads = |ty: SiteTy| tys.contains(&ty);
-        let mxfp8 = native && (reads(SiteTy::Mxfp8) || reads(SiteTy::Fp8B128));
         let forms = WideForms {
             q32,
             f32: false,
-            ..wants.without_fp4()
+            ..wants.without_native()
         };
         // A BF16 or MXFP8 form's values, scale bytes and refusal word.
         forms.bytes(cols, k)
             + cols
                 * (usize::from(fp4) * fp4_col_bytes(k)
                     + usize::from(reads(SiteTy::Bf16)) * (2 * k + 4)
-                    + usize::from(mxfp8) * (k + k / 32 + 4))
+                    + usize::from(wants.mxfp8) * mxfp8_col_bytes(k))
     }
 
     pub fn bytes(&self) -> usize {
@@ -2491,10 +2529,10 @@ fn swiglu(
 #[cfg(test)]
 mod tests {
     use super::{
-        Form, Order, SiteTy, SwigluLaunch, WideActs, WideForms, by_name_extra, file_site,
-        gemm_weight, kgemv_order, reads_at, reads_wide, swiglu_launch,
+        Form, Order, SiteTy, SwigluLaunch, WideActs, WideForms, WideKernels, by_name_extra,
+        file_site, gemm_weight, kgemv_order, reads_at, reads_wide, swiglu_launch,
     };
-    use crate::gemm::GemmWeight;
+    use crate::gemm::{Gemm32Kernels, GemmKernels, GemmWeight, MmaForm};
     use crate::kquant::Act;
     use gguf::Split;
     use gguf::quant::GgmlType;
@@ -2835,10 +2873,54 @@ mod tests {
                 q128: false,
                 q32: false,
                 fp4: false,
+                mxfp8: false,
                 f32: true,
             }
         );
         assert_eq!(SiteTy::Bf16.to_string(), "BF16");
+    }
+
+    /// A unit's quantizer writes the MXFP8 form of the rows an FP8_B128 site reads, alone and beside
+    /// the q8 blocks of another site, on a build with the native FP8 product: the form is of those
+    /// rows and of the columns written, so the site's GEMM takes the native tile and not the f32
+    /// rows. A build without it holds no such form. The unit's bytes are the ones its forms count.
+    ///
+    /// FAIL-first: `WideActsMut::quantize` with its MXFP8 launch removed leaves the form unwritten.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_quantizer_writes_the_mxfp8_form_an_fp8_site_reads() {
+        let gpu = crate::Gpu::new().expect("a card");
+        let stream = gpu.stream();
+        let gemm = GemmKernels::load(gpu.context()).expect("the GEMM kernels");
+        let g32 = Gemm32Kernels::load(gpu.context()).expect("the 32-value kernels");
+        let kernels = WideKernels {
+            gemm: &gemm,
+            g32: Some(&g32),
+        };
+        let (cols, m, k) = (12, 9, 256);
+        let rows: Vec<f32> = (0..cols * k)
+            .map(|i| ((i * 37 % 257) as f32 - 128.0) / 64.0)
+            .collect();
+        let x = cuda_core::DeviceBuffer::from_host(stream, &rows).expect("the rows");
+        for tys in [
+            &[SiteTy::Fp8B128][..],
+            &[SiteTy::Fp8B128, SiteTy::Nvfp4],
+            &[SiteTy::Fp8B128, SiteTy::Q8_0],
+        ] {
+            let forms = WideActs::wants_of(tys).without_f32();
+            let mut acts = WideActs::new(stream, forms, cols, k).expect("the unit's forms");
+            assert_eq!(acts.bytes(), forms.bytes(cols, k), "{tys:?}");
+            acts.quantize(&gpu, &kernels, gpu.unlabelled_sink(), &x, m, tys)
+                .expect("the forms of m columns");
+            let held = |n: usize| {
+                acts.q32
+                    .as_ref()
+                    .is_some_and(|a| a.holds(MmaForm::Mxfp8, &x, n))
+            };
+            assert_eq!(held(m), crate::NATIVE_FP4, "{tys:?}");
+            assert!(!held(m + 1), "{tys:?}");
+        }
+        assert!(gpu.take_fault().expect("the fault word").is_none());
     }
 
     /// A unit holds the forms its sites read, f32 rows included: the SwiGLU
@@ -2854,6 +2936,7 @@ mod tests {
             q128: false,
             q32: false,
             fp4: false,
+            mxfp8: false,
             f32: true,
         };
         for &ty in SiteTy::ALL {
@@ -2862,9 +2945,20 @@ mod tests {
             assert_eq!(w.q128, reads_wide(ty) == Form::Q8x128, "{ty}");
         }
         for ty in [SiteTy::Mxfp8, SiteTy::Bf16, SiteTy::F32] {
-            assert_eq!(WideActs::wants_of(&[ty]), f32_rows, "{ty}");
-            assert_eq!(WideActs::wants_of(&[ty]).without_f32(), WideForms::NONE);
+            let wants = WideActs::wants_of(&[ty]);
+            assert_eq!(wants.without_native(), f32_rows, "{ty}");
+            assert_eq!(wants.without_native().without_f32(), WideForms::NONE);
         }
+        // The MXFP8 form beside them is an E4M3 site's alone, and counted only where the build has
+        // the product that reads it.
+        for &ty in SiteTy::ALL {
+            let e4m3 = matches!(ty, SiteTy::Mxfp8 | SiteTy::Fp8B128);
+            assert_eq!(WideActs::wants(ty).mxfp8, e4m3, "{ty}");
+        }
+        assert_eq!(WideActs::wants(SiteTy::Fp8B128).of_swiglu(), f32_rows);
+        let native = usize::from(crate::NATIVE_FP4) * 3 * (256 + 256 / 32 + 4);
+        let fp8 = WideActs::wants(SiteTy::Fp8B128).without_f32();
+        assert_eq!(fp8.bytes(3, 256), native);
         // A mixed set holds the union: a K-quant gate·up beside an MXFP8 down.
         assert_eq!(
             WideActs::wants_of(&[SiteTy::Q4K, SiteTy::Mxfp8, SiteTy::Q8_0]),
@@ -2872,6 +2966,7 @@ mod tests {
                 q128: true,
                 q32: true,
                 fp4: false,
+                mxfp8: true,
                 f32: true,
             }
         );

@@ -1362,7 +1362,7 @@ pub fn wide_acts_at<'s>(
         .filter(|s| s.k == k)
         .map(|s| s.ty)
         .collect();
-    let forms = WideActs::wants_of(&tys).without_f32().without_fp4();
+    let forms = WideActs::wants_of(&tys).without_f32().without_native();
     WideActs::new(stream, forms, cols, k)
 }
 

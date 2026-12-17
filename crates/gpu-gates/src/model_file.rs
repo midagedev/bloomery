@@ -98,9 +98,19 @@ pub fn open_folder(path: &Path) -> Result<model_hf::folder::Opened, GateError> {
     }
 }
 
+/// Whether this build's card runs FP8 products, which a folder's FP8 matrices are then kept for.
+#[cfg(all(feature = "checkpoint", feature = "gpu"))]
+const FP8: bool = bloomery_gpu::NATIVE_FP4;
+#[cfg(all(feature = "checkpoint", not(feature = "gpu")))]
+const FP8: bool = false;
+
 #[cfg(feature = "checkpoint")]
 fn read_folder(path: &Path) -> Result<model_hf::folder::Opened, GateError> {
-    model_hf::folder::open(path)
+    let ask = model_hf::folder::Ask {
+        q8: false,
+        fp8: FP8,
+    };
+    model_hf::folder::open_for(path, ask)
         .map_err(|e| format!("checkpoint folder {}: {e}", path.display()).into())
 }
 

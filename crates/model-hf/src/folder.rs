@@ -132,6 +132,13 @@ pub trait FolderMap: Sized {
         )))
     }
 
+    /// The map for a load on a card with FP8 products ([`Ask::fp8`]): a map whose body reads some
+    /// of its FP8 matrices as FP8 there asks [`Use::Fp8Rows`] of them.
+    #[must_use]
+    fn for_fp8(self) -> Self {
+        self
+    }
+
     /// The tensors of the header that no folder tensor holds, by the program's name: values the
     /// map makes of the config. A name a mapped tensor has is refused.
     fn constants(&self) -> Result<BTreeMap<String, Constant>, Error> {
@@ -437,6 +444,16 @@ struct Folded<M: FolderMap> {
     kvs: Vec<(String, Value)>,
 }
 
+/// What a load asks of the matrices a map reads as Q8_0 ([`open_for`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ask {
+    /// Each one stored BF16 or F32 is written as Q8_0 ([`read`]'s `q8`); else it stays as stored.
+    pub q8: bool,
+    /// The card has FP8 products: an FP8 one keeps its values where the map's body reads them
+    /// ([`FolderMap::for_fp8`]).
+    pub fp8: bool,
+}
+
 /// What a `prepare` run asks of the split beyond the folder's own plan.
 #[derive(Default)]
 pub struct Options {
@@ -461,10 +478,6 @@ impl Options {
     }
 }
 
-fn fold<M: FolderMap>(dir: &Path, config: &Json, q8: bool, keep: Keep) -> Result<Folded<M>, Error> {
-    fold_with(dir, config, q8, keep, &Options::default())
-}
-
 fn fold_with<M: FolderMap>(
     dir: &Path,
     config: &Json,
@@ -477,6 +490,17 @@ fn fold_with<M: FolderMap>(
         Some(word) => checkpoint.with_arch(word)?,
         None => checkpoint,
     };
+    fold(dir, checkpoint, q8, keep, &options.select)
+}
+
+/// [`fold_with`] past its config, which the map `checkpoint` is the reading of.
+fn fold<M: FolderMap>(
+    dir: &Path,
+    checkpoint: M,
+    q8: bool,
+    keep: Keep,
+    select: &Select,
+) -> Result<Folded<M>, Error> {
     let folder = Folder::open(dir)?;
     let entries: Vec<(String, Dtype, Vec<usize>)> = folder
         .names()
@@ -491,7 +515,7 @@ fn fold_with<M: FolderMap>(
         planned,
         skipped,
     } = plan_tensors(&checkpoint, &Config::read(dir)?, &entries, q8, keep)?;
-    let planned = options.select.apply(planned)?;
+    let planned = select.apply(planned)?;
     let kvs = checkpoint.header(
         &planned
             .iter()
@@ -596,8 +620,13 @@ pub fn open(dir: &Path) -> Result<Opened, Error> {
 /// [`open`], with each BF16 or F32 matrix the map reads as Q8_0 written as Q8_0 at load where
 /// `q8` asks ([`read`]'s `q8`), and every other part in its stored format.
 pub fn open_with(dir: &Path, q8: bool) -> Result<Opened, Error> {
+    open_for(dir, Ask { q8, fp8: false })
+}
+
+/// [`open`], the matrices a map reads as Q8_0 written as `ask` says.
+pub fn open_for(dir: &Path, ask: Ask) -> Result<Opened, Error> {
     let config = read_config(dir)?;
-    (map_of(&config, &dir.display())?.open)(dir, &config, q8)
+    (map_of(&config, &dir.display())?.open)(dir, &config, ask)
 }
 
 /// The `general.architecture` the header of a folder whose `config.json` holds `config` names,
@@ -650,11 +679,17 @@ fn model_type_of(config: &Json) -> Option<&str> {
         .as_str()
 }
 
-/// The folder `dir`, whose config is `config`, opened as the map `M` reads it ([`open_with`], `q8`
+/// The folder `dir`, whose config is `config`, opened as the map `M` reads it ([`open_for`], `ask`
 /// as there), and the draft it holds ([`FolderMap::draft`]). Any refusal of [`read`] or of the
 /// places the map's tensors ask for is the folder's; one of the draft is the draft's, held in
 /// [`Opened::draft`].
-pub fn open_as<M: FolderMap>(dir: &Path, config: &Json, q8: bool) -> Result<Opened, Error> {
+pub fn open_as<M: FolderMap>(dir: &Path, config: &Json, ask: Ask) -> Result<Opened, Error> {
+    let checkpoint = M::parse(config)?;
+    let checkpoint = if ask.fp8 {
+        checkpoint.for_fp8()
+    } else {
+        checkpoint
+    };
     let Folded {
         checkpoint,
         folder,
@@ -662,7 +697,7 @@ pub fn open_as<M: FolderMap>(dir: &Path, config: &Json, q8: bool) -> Result<Open
         planned,
         skipped,
         kvs,
-    } = fold::<M>(dir, config, q8, Keep::InPlace)?;
+    } = fold(dir, checkpoint, ask.q8, Keep::InPlace, &Select::default())?;
     let (kvs, tokenizer) = tokenized(dir, &checkpoint, kvs)?;
     let Assembled {
         header,
@@ -1277,6 +1312,7 @@ pub fn planned_tensors<S>(
     for (name, mut m) in mapped {
         let source = &m.sources[0];
         let format = modelopt::format_of(&m.placed(plan)?)?;
+        m.role = m.role.of(format);
         m.origin = match (keep, m.origin) {
             (Keep::Made | Keep::Source, _) => Origin::Made,
             (Keep::InPlace, Origin::Stack { ty, layout }) => {
@@ -1359,7 +1395,7 @@ pub fn planned_tensors<S>(
             .reads_scale()
             .then_some(match m.role {
                 Use::Rows => 1,
-                Use::Matrix(_) | Use::Q8_0 => {
+                Use::Matrix(_) | Use::Q8_0 | Use::Fp8Rows => {
                     if m.dims.len() == 3 {
                         m.dims[2] as usize
                     } else {
@@ -2139,7 +2175,7 @@ mod tests {
             planned,
             kvs,
             ..
-        } = fold::<Toy>(dir, &config, false, Keep::InPlace)?;
+        } = fold_with::<Toy>(dir, &config, false, Keep::InPlace, &Options::default())?;
         let store = dir.join("scales");
         assemble(
             &checkpoint,
@@ -2404,7 +2440,15 @@ mod tests {
             .unwrap();
             read_config(&dir).unwrap()
         };
-        let folded = |name: &str| fold::<Toy>(&dir, &config(name), false, Keep::InPlace);
+        let folded = |name: &str| {
+            fold_with::<Toy>(
+                &dir,
+                &config(name),
+                false,
+                Keep::InPlace,
+                &Options::default(),
+            )
+        };
         let Folded {
             checkpoint,
             folder,
@@ -2593,7 +2637,8 @@ mod tests {
         toy_folder(&dir, Experts::Planes, &[vision]);
         let planning = {
             let config = read_config(&dir).unwrap();
-            let Folded { skipped, .. } = fold::<Toy>(&dir, &config, false, Keep::InPlace).unwrap();
+            let Folded { skipped, .. } =
+                fold_with::<Toy>(&dir, &config, false, Keep::InPlace, &Options::default()).unwrap();
             skipped
         };
         assert_eq!(
@@ -2752,7 +2797,7 @@ mod tests {
             planned,
             skipped,
             kvs,
-        } = fold::<Toy>(&dir, &config, false, Keep::InPlace).unwrap();
+        } = fold_with::<Toy>(&dir, &config, false, Keep::InPlace, &Options::default()).unwrap();
         let a = assemble(&checkpoint, &dir, (folder, plan, planned), &kvs, None).unwrap();
         let name = |ty: GgmlType| ty.name().unwrap();
         // Header: token_embd BF16 64 B and ffn_gate_inp F32 64 B in place; exps NVFP4 3 x 144 B a

@@ -404,7 +404,7 @@ pub fn open_passes(dir: &Path, q8: bool, passes: Option<usize>) -> Result<folder
     if let Some(passes) = passes {
         with_passes(&mut config, passes)?;
     }
-    folder::open_as::<Checkpoint>(dir, &config, q8)
+    folder::open_as::<Checkpoint>(dir, &config, folder::Ask { q8, fp8: false })
 }
 
 impl FolderMap for Checkpoint {

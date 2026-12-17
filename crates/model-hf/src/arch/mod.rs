@@ -26,7 +26,7 @@ mod trunk;
 /// Q8_0 rewrite asked or not, [`folder::open_with`]) and the architecture it reads a config as.
 pub struct MapRow {
     pub model_types: &'static [&'static str],
-    pub open: fn(&Path, &Json, bool) -> Result<folder::Opened, folder::Error>,
+    pub open: fn(&Path, &Json, folder::Ask) -> Result<folder::Opened, folder::Error>,
     pub architecture: fn(&Json) -> Result<&'static str, folder::Error>,
 }
 

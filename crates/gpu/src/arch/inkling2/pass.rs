@@ -261,7 +261,7 @@ impl Bufs {
             None
         };
         // `place::pass_bytes` counts the dense sites' rows in q8 blocks alone.
-        let wants = |tys| WideActs::wants_of(tys).without_f32().without_fp4();
+        let wants = |tys| WideActs::wants_of(tys).without_f32().without_native();
         let side = || WideActs::new(stream, wants(inner), rows.min(SMALL_ROWS), n);
         Ok(Bufs {
             x: z(rn)?,

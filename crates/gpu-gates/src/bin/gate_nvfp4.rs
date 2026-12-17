@@ -52,7 +52,7 @@
 //! the 32-value GEMM's rule on K) under `Act::SiluMul`, at m = 1, 8, 9, 64 and 512 columns of the
 //! one-expert table. The unit holds what the wide arm of its sites reads (`WideActs::wants_of`: q8
 //! blocks of 32, no q8_1 rows), in two arms: `form=q8` without the native FP4 columns
-//! (`WideForms::without_fp4`), and `form=fp4` with them, on a build that has the native product.
+//! (`WideForms::without_native`), and `form=fp4` with them, on a build that has the native product.
 //! Per count, at every column and at every 137th row of the 17,408,
 //! every 41st of the 5,120 and the last row (odd steps, so the rows spread over the positions of a
 //! 128-row slab):
@@ -1969,7 +1969,7 @@ mod gate {
                     );
                     continue;
                 }
-                let wants = if fp4 { wants } else { wants.without_fp4() };
+                let wants = if fp4 { wants } else { wants.without_native() };
                 let mut rig = Rig {
                     gpu,
                     gk: &gk,

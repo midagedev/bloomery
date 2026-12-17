@@ -10,10 +10,12 @@
 //!
 //! The fixture tier's model is the NVFP4 cut of `nvidia/Qwen3.8-27B-NVFP4` (`tools/fixture-cuts/qwen38nv.json`: layers 0 to
 //! 3, a folder in its stored bits) and its GGUF twin, which mainline's converter makes of the cut (`tools/ref/models/
-//! qwen38nv.sh`); the twin is the file mainline reads, as it reads no folder and ik reads no NVFP4. Two fixture-oracle
+//! qwen38nv.sh`); the twin is the file mainline reads, as it reads no folder and ik reads no NVFP4. Three fixture-oracle
 //! clauses (module `nv`) hold that route: G3, ours on the twin against mainline's forced-logits rows, within bands that are
-//! multiples of the oracle's own CPU floor; G4, ours on the folder equal bit for bit to ours on the twin, which is the
-//! folder map's bytes held to the converter's. Clauses (a) to (f) run on the real file in the real tier only (the
+//! multiples of the oracle's own CPU floor; G4, ours on the folder with its FP8 projections read as Q8_0 equal bit for bit
+//! to ours on the twin, which is the folder map's bytes held to the converter's; G5, ours on the folder as a server opens
+//! it, which on a card with FP8 products keeps those projections as FP8, against ours on the twin within a derived band,
+//! and bit for bit on any other. Clauses (a) to (f) run on the real file in the real tier only (the
 //! family's rotation schedules them); the fixture tier holds no run of them on any file.
 
 #[cfg(feature = "gpu")]
@@ -137,12 +139,13 @@ mod nv {
     use bloomery_gpu::arch::qwen3moe::{Open35, Qwen35moeModel};
     use bloomery_gpu::kv_format::KvQ8;
     use bloomery_gpu::model::StepMode;
+    use bloomery_gpu::weights::DevWeight;
     use bloomery_gpu_gates::generate::Place;
     use bloomery_gpu_gates::tier::{self, Tag};
     use bloomery_gpu_gates::{GateError, checks_failed, data_dir, quantile, verdict};
     use bloomery_levers::{CARD_BUDGET, CardBudget};
     use refset::arch::qwen35::dense::{NV_P64, NV_P4096, NV_PROFILE, NV_TWIN, NvForcedLogits};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
     /// The gate's name: its first line and the `what` of its refusals.
@@ -150,7 +153,8 @@ mod nv {
     /// The fixture-oracle clauses this gate declares, in order.
     const G3: &str = "g3_twin_against_mainline";
     const G4: &str = "g4_folder_is_twin";
-    const DECLARED: usize = 2;
+    const G5: &str = "g5_served_folder_against_twin";
+    const DECLARED: usize = 3;
 
     /// The cache both clauses load with: the sets' context (a 4,096-id prompt and 31 forced steps fit) at the real
     /// file's gate ubatch, f16 K/V, the scalar flash (the model's group of 6 query heads runs the pairs' pass).
@@ -189,6 +193,21 @@ mod nv {
     /// CPU floor alone, so a count that moves means the sets or the twin moved, not the engine.
     const OTHER_ROWS: [usize; 2] = [1, 2];
 
+    /// PIN(2026-12-17): the FP8 products' rounding in a row's relative L2 from the twin's (median, largest row). Derived: a
+    /// wide prompt's FP8 products read the activations as E4M3 over a power-of-two scale a block of 32, whose rounding has
+    /// a relative root mean square of (1/8)/√12 over the root mean square 1.53 of a mantissa in [1, 2): 0.0236. A mixer's
+    /// input and output projections compose two of those in quadrature, 0.033; a decode step's FP8 products read f32, so
+    /// its rows carry it through the prompt's states alone; and the twin's own rounding of the weights to Q8_0 (0.006) is
+    /// small beside it. Carried to the logits at gain one, as the house's error model does, 0.033 bounds the median, and
+    /// the largest row takes the factor [`REL_FACTOR`] over it. A form of other rows, a dropped scale or a V head out of
+    /// place moves a row by order one.
+    const FP8_MEDIAN: f64 = 0.033;
+    const FP8_ROW: f64 = 0.044;
+    /// The mixer projections a layer of the cut stores FP8, by the program's name: a delta layer's and an attention
+    /// layer's.
+    const DELTA_FP8: [&str; 3] = ["attn_qkv", "attn_gate", "ssm_out"];
+    const ATTN_FP8: [&str; 4] = ["attn_q", "attn_k", "attn_v", "attn_output"];
+
     fn options() -> Open35 {
         Open35 {
             ctx: CTX,
@@ -199,9 +218,9 @@ mod nv {
         }
     }
 
-    /// The real tier leaves both clauses to the fixture tier, each a [`tier::FIXTURE_ONLY`] line the batch counts.
+    /// The real tier leaves the clauses to the fixture tier, each a [`tier::FIXTURE_ONLY`] line the batch counts.
     pub fn declare() -> Result<(), GateError> {
-        for clause in [G3, G4] {
+        for clause in [G3, G4, G5] {
             tier::run_clause(clause, Tag::FixtureOracle)?;
         }
         tier::expect_fixture_oracle(GATE, DECLARED)?;
@@ -209,9 +228,9 @@ mod nv {
         Ok(())
     }
 
-    /// The twin through ours, then the folder through ours, one model on the card at a time. Each side's weights are
-    /// held to the card budget the cut records (`BLOOMERY_CARD_BUDGET`, which the fixture tier exports): a dense cut
-    /// plans whole on one card, so its weights fit under that budget.
+    /// The twin through ours, then the folder through ours as each clause opens it, one model on the card at a time.
+    /// Each side's weights are held to the card budget the cut records (`BLOOMERY_CARD_BUDGET`, which the fixture tier
+    /// exports): a dense cut plans whole on one card, so its weights fit under that budget.
     pub fn run() -> Result<(), GateError> {
         let levers = bloomery_levers::at_main(&[CARD_BUDGET])?;
         let CardBudget::Every(budget) = levers.card_budget() else {
@@ -232,12 +251,12 @@ mod nv {
             )
             .into());
         }
-        // `--only g3|g4` runs one clause (the FAIL-first mutants' loop); no flag runs both.
+        // `--only g3|g4|g5` runs one clause (the FAIL-first mutants' loop); no flag runs all.
         let only = std::env::args().skip_while(|a| a != "--only").nth(1);
         if let Some(o) = &only
-            && !["g3", "g4"].contains(&o.as_str())
+            && !["g3", "g4", "g5"].contains(&o.as_str())
         {
-            return Err(format!("--only {o}: a clause is one of g3, g4").into());
+            return Err(format!("--only {o}: a clause is one of g3, g4, g5").into());
         }
         let want = |c: &str| only.as_deref().is_none_or(|o| o == c);
         let sets = [(NV_P64, 64usize), (NV_P4096, 4096usize)];
@@ -250,13 +269,23 @@ mod nv {
             twin_run = Some(side);
         }
         if want("g4") && tier::run_clause(G4, Tag::FixtureOracle)? {
-            let twin_side = match twin_run {
+            let twin_side = match twin_run.take() {
                 Some(side) => side,
                 None => run_side(twin, load_twin)?,
             };
             let folder_side = run_side(&folder, load_folder)?;
             within_budget("the folder", &folder_side, budget)?;
             ok &= g4(&folder_side, &twin_side, sets)?;
+            twin_run = Some(twin_side);
+        }
+        if want("g5") && tier::run_clause(G5, Tag::FixtureOracle)? {
+            let twin_side = match twin_run {
+                Some(side) => side,
+                None => run_side(twin, load_twin)?,
+            };
+            let served = run_side(&folder, load_served)?;
+            within_budget("the served folder", &served, budget)?;
+            ok &= g5(&served, &twin_side, sets)?;
         }
         if only.is_none() {
             tier::expect_fixture_oracle(GATE, DECLARED)?;
@@ -265,20 +294,42 @@ mod nv {
         if ok { Ok(()) } else { Err(checks_failed()) }
     }
 
-    /// One model's run of both sets: every row of each, and the weights the load holds.
+    /// One model's run of both sets: every row of each, the weights the load holds, and the names of those it holds as
+    /// FP8_B128.
     struct Side {
         rows: Vec<Vec<Vec<f32>>>,
         weights: BTreeMap<String, usize>,
+        fp8: BTreeSet<String>,
     }
 
     fn load_twin(path: &Path) -> Result<Qwen35moeModel, GateError> {
         super::qwen35_open::open_options(path, options(), &|_| {}).map(|(m, _)| m)
     }
 
-    /// The checkpoint folder at `path` on the card `open_options` would take, through the one folder open
-    /// (`serve_seats/qwen3_folder.rs`). The cut fits any card the twin fits, so no whole-fit probe runs first.
+    /// The checkpoint folder at `path` with every FP8 projection read as Q8_0, as the twin stores them.
+    #[cfg(feature = "checkpoint")]
     fn load_folder(path: &Path) -> Result<Qwen35moeModel, GateError> {
-        let model = super::qwen3_folder::model_at(path)?;
+        let f = super::folder::adopt(
+            path,
+            refset::arch::qwen35::ARCH,
+            model_hf::folder::open(path),
+        )?;
+        load(super::folder::model(f.header, f.source)?)
+    }
+
+    #[cfg(not(feature = "checkpoint"))]
+    fn load_folder(path: &Path) -> Result<Qwen35moeModel, GateError> {
+        Err(super::folder::without_checkpoint(path))
+    }
+
+    /// The checkpoint folder at `path` through the one open a server takes (`serve_seats/qwen3_folder.rs`).
+    fn load_served(path: &Path) -> Result<Qwen35moeModel, GateError> {
+        load(super::qwen3_folder::model_at(path)?)
+    }
+
+    /// `model` on the card `open_options` would take. The cut fits any card the twin fits, so no whole-fit probe runs
+    /// first.
+    fn load(model: bloomery_gpu::folder::Model) -> Result<Qwen35moeModel, GateError> {
         let census = bloomery_gpu_gates::gpu_census::census()?;
         let card = Place::A.on(&census)?.card_specs()?[0];
         let gpu = Gpu::open_card(card.name, card.device)?;
@@ -304,7 +355,12 @@ mod nv {
             .filter(|n| !n.starts_with("derived."))
             .filter_map(|n| w.get(n).map(|d| (n.to_string(), d.resident_bytes())))
             .collect();
-        Ok(Side { rows, weights })
+        let fp8 = w
+            .names()
+            .filter(|n| matches!(w.get(n), Some(DevWeight::Fp8B128 { .. })))
+            .map(str::to_string)
+            .collect();
+        Ok(Side { rows, weights, fp8 })
     }
 
     /// `side`'s resident weight bytes against the cut's card budget: over it is a named error, since the clauses would
@@ -415,6 +471,74 @@ mod nv {
         }
         d.rel = (num / den).sqrt();
         d
+    }
+
+    /// The projections a served folder holds as FP8 on this build: every one the cut stores FP8 ([`DELTA_FP8`],
+    /// [`ATTN_FP8`]) on a build with the FP8 products, none on another.
+    fn kept_fp8(twin: &Side) -> BTreeSet<String> {
+        if !bloomery_gpu::NATIVE_FP4 {
+            return BTreeSet::new();
+        }
+        let stem = |n: &str| n.split('.').nth(2).map(str::to_string);
+        twin.weights
+            .keys()
+            .filter(|n| {
+                stem(n).is_some_and(|s| DELTA_FP8.iter().chain(&ATTN_FP8).any(|&p| p == s))
+                    && n.ends_with(".weight")
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// G5: ours on the folder as a server opens it against ours on the twin. The projections it holds as FP8 are the ones
+    /// [`kept_fp8`] names, and every other weight holds the twin's bytes. The rows of both sets are within the band the
+    /// FP8 products' own rounding gives ([`FP8_ROW`], [`FP8_MEDIAN`]), and equal bit for bit where the folder keeps none.
+    fn g5(served: &Side, twin: &Side, sets: [(&str, usize); 2]) -> Result<bool, GateError> {
+        let kept = kept_fp8(twin);
+        if kept.is_empty() {
+            println!(
+                "(G5) this build has no FP8 product: the served folder is the twin, bit for bit"
+            );
+            return Ok(served.fp8.is_empty() && g4(served, twin, sets)?);
+        }
+        println!("(G5) the served folder, its FP8 projections kept, against the twin through ours");
+        // The twin alone lists an NVFP4 weight's `.scale` (G4's line names them).
+        let others = served
+            .weights
+            .iter()
+            .all(|(n, b)| kept.contains(n) || twin.weights.get(n) == Some(b))
+            && twin
+                .weights
+                .keys()
+                .all(|n| served.weights.contains_key(n) || n.ends_with(".scale"));
+        let mut ok = served.fp8 == kept && others;
+        println!(
+            "  weights: {} held as FP8 of {} stored so, the other weights the twin's bytes: {others} {}",
+            served.fp8.len(),
+            kept.len(),
+            verdict(ok)
+        );
+        for (i, (name, prompt)) in sets.iter().enumerate() {
+            let (a, b) = (&served.rows[i], &twin.rows[i]);
+            let rel: Vec<f64> = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| {
+                    let (l2, _, norm) = norms(x, y);
+                    l2 / norm
+                })
+                .collect();
+            let (median, p90, largest) = spread(&rel);
+            let pass = a.len() == b.len() && median <= FP8_MEDIAN && largest <= FP8_ROW;
+            println!(
+                "  {name}: {} rows after {prompt} ids; rel L2 median {median:.4} (band {FP8_MEDIAN}), p90 {p90:.4}, \
+                 largest {largest:.4} (band {FP8_ROW}) {}",
+                a.len(),
+                verdict(pass)
+            );
+            ok &= pass;
+        }
+        Ok(ok)
     }
 
     /// G4: ours on the folder equal bit for bit to ours on the twin, every row of both sets. The weights each load holds are

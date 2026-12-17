@@ -74,14 +74,15 @@ use crate::tensor::WindowMut;
 /// [`GEMV_COLS`] rows: the norm, one quantizer for each form the four
 /// projections read, the four, the five middle launches (the conv, the
 /// prompt form's three and the gated norm writing the one q8 form the output
-/// projection reads), the output projection and the residual add — thirteen
-/// for K-quants.
+/// projection reads; an FP8 one's form is a launch of its own), the output
+/// projection and the residual add — thirteen for K-quants.
 pub(super) fn launches(d: &DeltaPlan, m: usize, arena_rows: usize) -> usize {
     if m > GEMV_COLS {
         return 1
             + dispatch::wide_quants(&[d.qkv_ty, d.gate_ty, d.beta_ty, d.alpha_ty])
             + 4
             + 5
+            + usize::from(d.out_ty == SiteTy::Fp8B128 && crate::NATIVE_FP4)
             + 2;
     }
     let input = if input_fused(d) {

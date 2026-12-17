@@ -948,7 +948,7 @@ fn layout(
     // The f32 source buffers are already owned above; no duplicate form is needed.
     let (input, output) = (input.without_f32(), output.without_f32());
     // `Head128Scratch`, the plan's count, has no native FP4 columns.
-    let (input, output) = (input.without_fp4(), output.without_fp4());
+    let (input, output) = (input.without_native(), output.without_native());
     Ok((first.hidden, first.heads, first.kv, segs, input, output))
 }
 
