@@ -366,6 +366,8 @@ generate_ds41 gqa_prefill_flash_256_p4_gated_q8 0 0
 generate_ds41 gqa_prefill_flash_256_q8 0 0
 generate_ds41 gqa_prefill_flash_512_p4 0 0
 generate_ds41 gqa_prefill_flash_512_p4_lower 0 0
+# gqa_prefill_flash_g4 (4 query heads a K/V head, the encoder's pass): measured 0/0, gate-ptx-spill of 2026-12-17, RTX 5090, driver 615.71.09.
+generate_ds41 gqa_prefill_flash_g4 0 0
 generate_ds41 gqa_prefill_flash_g7 0 0
 generate_ds41 gqa_prefill_flash_q8 0 0
 generate_ds41 grouped_buckets 0 0

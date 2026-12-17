@@ -1,0 +1,7 @@
+# NVIDIA Nemotron 3.5 Decision 8B served by bloomery-serve at its defaults (no flag but -m): the wall and the read time
+# of one question over a state of about 100 tokens to 130,000, and the card bytes the server holds, then the bytes at
+# --ctx-size 16384. NVIDIA's NVFP4 folder, then the Q4_K_M GGUF. Five requests a length after one unread. Every position
+# attends every other, so past some length the time must grow with the square of it; the run says where.
+kind: exclusive
+reason: the model's published speed and memory need the whole card and a quiet host
+minutes: 15
