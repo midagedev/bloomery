@@ -133,7 +133,7 @@ pub fn with_header<R>(path: &Path, f: impl FnOnce(&Split) -> R) -> Result<R, Gat
 
 /// `f` of the model's header and its tokenizer: a GGUF file's, read from its metadata, or a
 /// checkpoint folder's, which is kept for its seat's open.
-#[cfg(feature = "clef")]
+#[cfg(all(feature = "deepseek41", feature = "clef"))]
 pub fn with_tokenizer<R>(
     path: &Path,
     f: impl FnOnce(&Split, &tokenizer::Tokenizer) -> R,
