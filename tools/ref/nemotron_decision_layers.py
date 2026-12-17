@@ -71,8 +71,11 @@ class File:
 
 def decode(get, stem):
     """A projection's values: each 4-bit code (the low nibble first) times its block's scale times
-    the tensor's, or each FP8 value times the tensor's."""
-    weight, scale = get(stem + ".weight"), get(stem + ".weight_scale")
+    the tensor's, or each FP8 value times the tensor's; a BF16 weight is its values."""
+    weight = get(stem + ".weight")
+    if weight.dtype == torch.bfloat16:
+        return weight.float()
+    scale = get(stem + ".weight_scale")
     if weight.dtype != torch.uint8:
         return weight.float() * scale.float()
     codes = torch.stack([weight & 15, weight >> 4], -1).flatten(-2).long()

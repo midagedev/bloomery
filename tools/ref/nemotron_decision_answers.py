@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""The answers of Nemotron 3.5 Decision over its whole NVFP4 release, on a CPU.
+"""The answers of Nemotron 3.5 Decision over a whole release of its weights, on a CPU.
 
   python nemotron_decision_answers.py RELEASE_CODE WEIGHTS OUT.jsonl REQUESTS.jsonl...
 
 RELEASE_CODE is nemotron_decision_ref.py's RELEASE_DIR (the release's own decision_utils.py, which
-writes the reads and turns the scores into answers). WEIGHTS is the NVFP4 release. A line of OUT is a
-request's `request`, its `answers` and each read's label scores. The trunk is transformers' Ministral 3
+writes the reads and turns the scores into answers). WEIGHTS is the NVFP4 or the BF16 release. A line
+of OUT is a request's `request`, its `answers` and each read's label scores. The trunk is transformers' Ministral 3
 over the weights decoded to f32, a layer at a time, every position attending every other; no
 activation is quantized, so an engine that quantizes its own is held to a band. A REQUESTS of `long`
 is one request of over 32,768 tokens, where the release's scale of its queries has stepped twice.
@@ -59,8 +59,12 @@ def main():
         keys.pop(key, None)
     trunk = Ministral3Config(**keys)
     trunk._attn_implementation = "sdpa"
-    file = safe_open(weights / "model.safetensors", "pt")
-    get = file.get_tensor
+    files = [safe_open(f, "pt") for f in sorted(weights.glob("*.safetensors"))]
+    held = {name: f for f in files for name in f.keys()}
+
+    def get(name):
+        return held[name].get_tensor(name)
+
     table = get("model.embed_tokens.weight")
     ids = [b.model_inputs["input_ids"][0] for _, b in batches]
     print(f"{len(ids)} reads, the longest {max(map(len, ids))} tokens", flush=True)
@@ -72,7 +76,7 @@ def main():
         for l in range(trunk.num_hidden_layers):
             prefix = f"model.layers.{l}."
             layer = ministral.Ministral3DecoderLayer(trunk, l).eval()
-            names = [n for n in file.keys() if n.startswith(prefix) and n.endswith(".weight")]
+            names = [n for n in held if n.startswith(prefix) and n.endswith(".weight")]
             layer.load_state_dict({
                 n[len(prefix):]: decode(get, n[: -len(".weight")]) if "_proj." in n else get(n).float()
                 for n in names

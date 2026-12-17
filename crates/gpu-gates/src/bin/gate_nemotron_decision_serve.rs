@@ -57,9 +57,9 @@ mod gate {
     const USAGE: &str = "usage: gate_nemotron_decision_serve --model <folder or gguf> [--model ..] \
                          --answers <answers.jsonl> --dir <dir>";
 
-    /// The band on the largest |dp| of the answers. [provisional: no card has run it yet; set from
-    /// the first run's largest]
-    const DP_BAND: f64 = 0.1;
+    /// The band on the largest |dp| of the answers, for a model of the weights the answers are of:
+    /// three times the largest measured (0.0094, the NVFP4 folder and GGUF alike, RTX 5090).
+    const DP_BAND: f64 = 0.03;
 
     /// The release's margin between a question's two most likely options under which either is a
     /// top: rounding decides it.

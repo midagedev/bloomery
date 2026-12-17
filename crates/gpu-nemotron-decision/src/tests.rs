@@ -143,6 +143,6 @@ fn a_chunk_holds_one_query_factor() {
     }
 }
 
-/// The largest relative error of a row. A causal mask's is at least 0.36 on these reads
-/// (`layers/check.txt`).
-const BAND: f32 = 0.1;
+/// The largest relative error of a row: twice and a bit the largest measured (0.0212, a layer of
+/// the cut, RTX 5090). A causal mask's is at least 0.36 on these reads (`layers/check.txt`).
+const BAND: f32 = 0.05;
