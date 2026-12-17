@@ -261,13 +261,13 @@ impl WideSpec {
 
 #[cfg(test)]
 pub(super) mod fixture {
-    //! The checked-in oracle fixture (`crates/model/data/mistral5_moe.{bin,json}`, written by
+    //! The checked-in oracle fixture (`crates/model/tests/mistral5_moe_fixture.{bin,json}`, written by
     //! `tools/ref/mistral5/moe_ref.py`): f32 little-endian arrays back to back and their index.
 
     use serde_json::Value;
 
-    const BIN: &[u8] = include_bytes!("../../../data/mistral5_moe.bin");
-    const JSON: &str = include_str!("../../../data/mistral5_moe.json");
+    const BIN: &[u8] = include_bytes!("../../../tests/mistral5_moe_fixture.bin");
+    const JSON: &str = include_str!("../../../tests/mistral5_moe_fixture.json");
 
     pub(in crate::arch::mistral5) struct Fixture {
         doc: Value,
