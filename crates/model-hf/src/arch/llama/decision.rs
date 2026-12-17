@@ -203,6 +203,8 @@ mod tests {
     use serde_json::{Value as Json, json};
 
     use super::*;
+    use crate::folder;
+    use crate::test_support::{bf16_tensor, temp_dir, tokenizer, write_folder};
 
     /// The release's keys at their values, with three labels.
     fn decision() -> Json {
@@ -275,5 +277,65 @@ mod tests {
             let why = header_of(&format!("decision-{tag}"), &json).expect_err(tag);
             assert!(why.contains("decision.json"), "{tag}: {why}");
         }
+    }
+
+    /// A small folder in the release's keys opens as the file the registry reads, and its embedding
+    /// and head read through the header at their stored bytes: the host decodes their rows.
+    #[test]
+    fn a_small_decision_folder_reads_its_embedding_and_head_in_place() {
+        let config = json!({
+            "architectures": ["NemotronForDecision"], "model_type": "ministral3",
+            "is_causal": false, "attention_bias": false, "mlp_bias": false,
+            "sliding_window": null, "tie_word_embeddings": false, "hidden_act": "silu",
+            "bos_token_id": 0, "eos_token_id": 2, "vocab_size": 8,
+            "mask_token_id": 100, "state_end_token_id": 101, "model_max_length": 131073,
+            "num_hidden_layers": 1, "max_position_embeddings": 262144, "hidden_size": 64,
+            "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 16,
+            "intermediate_size": 128, "rms_norm_eps": 1e-5,
+            "rope_parameters": {
+                "rope_type": "yarn", "rope_theta": 5e6, "factor": 16.0,
+                "original_max_position_embeddings": 16384, "beta_fast": 32.0, "beta_slow": 1.0,
+                "mscale": 1.0, "mscale_all_dim": 1.0, "llama_4_scaling_beta": 0.1
+            },
+        });
+        let dir = temp_dir("decision-open");
+        std::fs::write(dir.join("decision.json"), decision().to_string()).unwrap();
+        std::fs::write(dir.join("decision_template.jinja"), "{{ content }}").unwrap();
+        let tensors = [
+            ("embed_tokens", vec![8, 64]),
+            ("norm", vec![64]),
+            ("layers.0.input_layernorm", vec![64]),
+            ("layers.0.post_attention_layernorm", vec![64]),
+            ("layers.0.self_attn.q_proj", vec![64, 64]),
+            ("layers.0.self_attn.k_proj", vec![16, 64]),
+            ("layers.0.self_attn.v_proj", vec![16, 64]),
+            ("layers.0.self_attn.o_proj", vec![64, 64]),
+            ("layers.0.mlp.gate_proj", vec![128, 64]),
+            ("layers.0.mlp.up_proj", vec![128, 64]),
+            ("layers.0.mlp.down_proj", vec![64, 128]),
+        ]
+        .map(|(stem, shape)| (format!("model.{stem}.weight"), shape));
+        let head = ("lm_head.weight".to_string(), vec![8, 64]);
+        let value =
+            |name: &str, i: usize| i as u16 ^ if name.starts_with("lm") { 0x4000 } else { 0 };
+        let stored: Vec<_> = tensors
+            .into_iter()
+            .chain([head])
+            .map(|(name, shape)| bf16_tensor(&name, &shape, |i| value(&name, i)))
+            .collect();
+        write_folder(&dir, &stored, &config, &tokenizer("pixtral"));
+
+        let opened = folder::open(&dir).expect("the folder opens");
+        assert_eq!(opened.header.architecture(), Some("mistral3"));
+        for (name, from) in [
+            ("token_embd.weight", "model.embed_tokens.weight"),
+            ("output.weight", "lm_head.weight"),
+        ] {
+            let want: Vec<u8> = (0..8 * 64)
+                .flat_map(|i| value(from, i).to_le_bytes())
+                .collect();
+            assert_eq!(opened.header.data(name).expect(name), want, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

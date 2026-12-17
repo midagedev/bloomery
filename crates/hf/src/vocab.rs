@@ -2392,6 +2392,7 @@ mod tests {
             ["tokenizer_config.json", "", "local_files_only", false, "yes"],
             ["tokenizer_config.json", "", "processor_class", "Qwen3VLProcessor", 1],
             ["tokenizer_config.json", "", "tool_parser_type", "qwen3_coder", 1],
+            ["tokenizer_config.json", "", "chat_control_tokens", ["<|im_end|>"], "<|im_end|>"],
             ["tokenizer_config.json", "", "audio_bos_token", "<|audio_start|>", 1],
             ["tokenizer_config.json", "", "audio_eos_token", "<|audio_end|>", 1],
             ["tokenizer_config.json", "", "audio_token", "<|audio_pad|>", 1],
