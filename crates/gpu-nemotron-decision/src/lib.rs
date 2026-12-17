@@ -23,10 +23,11 @@ use bloomery_gpu::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
 use bloomery_gpu::rope_norm::{NormArgs, RopeNormKernels};
 use bloomery_gpu::rope_table::{RopeRows, RopeSpec, RopeTable};
 use bloomery_gpu::site::{self, SiteTy, SiteWeight, WideActs, WideForms, WideKernels};
-use bloomery_gpu::weights::{Weights, resident_size};
+use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, Window, WindowMut, to_host};
 use cuda_core::DeviceBuffer;
-use gguf::{GgmlType, Split};
+use gguf::card::CardFormat;
+use gguf::{GgmlType, Split, TensorInfo};
 use model::arch::models::{Act, Arch, Ffn, Gqa, Mixer, ModelSpec, QueryScale, Residual, RopeMode};
 use model::arch::names;
 use model::part::{Source, Take};
@@ -343,7 +344,7 @@ struct Scratch {
 }
 
 impl Scratch {
-    /// The bytes of [`Scratch::new`]'s buffers but the route's, a few words a position.
+    /// The bytes of [`Scratch::new`]'s buffers and of the key counts a pass uploads.
     fn bytes(d: &Dims, layers: &[Layer], ctx: usize) -> usize {
         let chunk = ctx.min(CHUNK);
         let acts: usize = inputs(d, layers)
@@ -353,7 +354,9 @@ impl Scratch {
         let (qw, kw) = (d.heads * HEAD, d.kv * HEAD);
         let whole = (d.hidden + qw) * size_of::<f32>() + 2 * kw * size_of::<u16>();
         let part = (3 * d.hidden + qw + 2 * kw + 3 * d.ff) * size_of::<f32>();
-        acts + ctx * (whole + size_of::<u32>()) + chunk * part
+        acts + GemmRoute::bytes_at(chunk, 1)
+            + ctx * (whole + size_of::<u32>())
+            + chunk * (part + size_of::<u32>())
     }
 
     /// The buffers of passes of up to `ctx` positions, `chunk` of them a launch.
@@ -423,10 +426,10 @@ pub fn card_bytes(split: &Split, ctx: usize) -> Result<u64, GpuError> {
     for (_, t) in split.iter_tensors().filter(|(_, t)| read_on_card(&t.name)) {
         let k = t.dims.first().copied().unwrap_or(1);
         let rows: u64 = t.dims.iter().skip(1).product();
-        bytes += usize::try_from(k)
-            .ok()
-            .zip(usize::try_from(rows).ok())
-            .and_then(|(k, rows)| resident_size(card_type(t.ty), k, rows))
+        let ty = card_type(t.ty);
+        bytes += own_format(t)
+            .or(CardFormat::of(ty))
+            .and_then(|format| usize::try_from(format.resident_bytes(ty, k, rows)?).ok())
             .ok_or_else(|| {
                 shape(format!(
                     "{} is {} of {:?}: no card format",
@@ -448,6 +451,12 @@ fn read_on_card(name: &str) -> bool {
     name == names::output_norm() || (name.starts_with("blk.") && name.ends_with(".weight"))
 }
 
+/// The card format of `t` where the pass reads another than its type's own: a BF16 projection's
+/// GEMM reads the file's words, not the f32 rows a BF16 vector decodes to.
+fn own_format(t: &TensorInfo) -> Option<CardFormat> {
+    (t.ty == GgmlType::BF16 && t.dims.len() == 2).then_some(CardFormat::Bf16Raw)
+}
+
 /// The tensors of `parts` a pass reads on the card ([`read_on_card`]).
 fn on_card<S: Source + Sync>(parts: &S, gpu: &Gpu) -> Result<Weights, GpuError> {
     let rule = |name: &str, _: GgmlType, _: &[u64]| {
@@ -457,7 +466,7 @@ fn on_card<S: Source + Sync>(parts: &S, gpu: &Gpu) -> Result<Weights, GpuError> 
             Take::Skip
         })
     };
-    bloomery_gpu::parts::load(gpu.stream(), parts, rule, |_| None, false)
+    bloomery_gpu::parts::load(gpu.stream(), parts, rule, own_format, false)
 }
 
 impl Encoder {

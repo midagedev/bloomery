@@ -233,6 +233,10 @@ name = "gate_lev_serve"
 required-features = ["deepseek41", "clef"]
 
 [[bin]]
+name = "gate_nemotron_decision_serve"
+required-features = ["deepseek41", "clef"]
+
+[[bin]]
 name = "soak_ds41_serve"
 required-features = ["deepseek41"]
 

@@ -12,7 +12,8 @@ other. No activation is quantized, so a pass that quantizes its own is held to a
 OUT gets cut/{model.safetensors,config.json}, layers.safetensors (a read's ids, its hidden rows after
 each layer, its last normed row, its scores over the whole vocabulary rows kept) and check.txt. `long`
 adds long.safetensors over the cut OUT holds: a read of 20,000 ids (the reads end to end, repeated),
-past the positions where the release starts to scale its queries, and its normed rows at a few.
+past the positions where the release starts to scale its queries, and its normed rows at a few, with
+that scale and without.
 """
 
 import json
@@ -114,7 +115,7 @@ def long(out, n=20_000):
         with torch.no_grad():
             everyone = torch.zeros(1, 1, n, n)
             rows.append(model(ids[None], attention_mask=everyone, use_cache=False).last_hidden_state[0, at])
-    save_file({"ids": ids.int(), "at": at.int(), "rows": rows[0].contiguous()}, out / "long.safetensors")
+    save_file({"ids": ids.int(), "at": at.int(), "rows": rows[0].contiguous(), "unscaled": rows[1].contiguous()}, out / "long.safetensors")
     error = torch.linalg.norm(rows[1] - rows[0], dim=1) / torch.linalg.norm(rows[0], dim=1)
     note = f"long: {n} ids, rows {at.tolist()}, without the queries' scale {[f'{e:.4f}' for e in error.tolist()]}"
     with open(out / "check.txt", "a") as f:

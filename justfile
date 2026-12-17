@@ -2461,6 +2461,14 @@ gate-gpu-gemma-embedding2-serve *ARGS:
 gate-gpu-nemotron-decision *ARGS:
     ./tools/box.sh 'bash tools/gate.sh --gpu --oxide --release -p bloomery-gpu-nemotron-decision --lib -- --include-ignored {{ARGS}}'
 
+# The decide seat of bloomery-serve on Nemotron 3.5 Decision (gate_nemotron_decision_serve's doc): NVIDIA's NVFP4 folder
+# and an NVFP4 GGUF of it, each served with no flag but its path, every request of
+# $BLOOMERY_DATA/nemotron-decision/answers.jsonl (tools/ref/nemotron_decision_answers.py: the release's weights run whole)
+# held by its tops and probabilities; a read past 16,384 tokens, one past the context, an image and the flags it takes
+# none of. ARGS `--model PATH` adds a model.
+gate-gpu-nemotron-decision-serve *ARGS:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-nemotron-decision-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,vision,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_nemotron_decision_serve && D=target/nemotron-decision-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_nemotron_decision_serve --model /models/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 --model /models/NVIDIA-Nemotron-3.5-Decision-8B-GGUF/Nemotron-3.5-Decision-8B-NVFP4.gguf --answers $BLOOMERY_DATA/nemotron-decision/answers.jsonl --dir $D {{ARGS}}'
+
 # EmbeddingGemma 2's encoder (gpu-gemma-embedding2) end to end on the Q8_0 file the sets are dumped from
 # (refset's gemma_embedding2::MODEL, held to its sha256; the sets' `# model` line names the same path): every
 # text case of mainline's card set (just dump-ref-emb2) through one pass, its taps within the CPU twin's band,
@@ -2835,8 +2843,8 @@ dump-ref-tokenizer VOCAB='all' *ARGS:
 gate-embed:
     ./tools/box.sh 'bash tools/gate.sh -p bloomery-embed --lib --test request --test oracle -- --nocapture'
 
-# Clef's and lev's host gates (crates/decision, host only), one cargo call in the release profile at the feature set the Clef head
-# reads its weights with: the lib's tests, then both test targets, every one run even when an earlier one is red.
+# Clef's, lev's and Nemotron 3.5 Decision's host gates (crates/decision, host only), one cargo call in the release profile at the feature set the Clef head
+# reads its weights with: the lib's tests, then every test target, each run even when an earlier one is red.
 # clef: Clef's request encoder, joint schema head and SystemOne answer against the
 # release's own Python (tools/ref/clef_ref.py's files under $BLOOMERY_DATA/clef/flash/ref): ids and spans
 # exact, f32 logits inside the derived band of the f64 referee, the body's shape and top options.
@@ -2844,8 +2852,10 @@ gate-embed:
 # under $BLOOMERY_DATA/lev/4b/ref): the label list and every prompt's ids of the 14 requests equal the server's, the
 # answer math by hand-computed cases (temperatures, buckets, the variants' softmax average, the rating scale), and the
 # policy (option order, prompt shape, refusals).
+# nemotron: Nemotron 3.5 Decision's reads against the release's own code (tools/ref/nemotron_decision_ref.py's files
+# under $BLOOMERY_DATA/nemotron-decision), the label ids and the requests it refuses.
 gate-decision:
-    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-decision --features safetensors --no-fail-fast --lib --test clef --test lev -- --include-ignored --nocapture'
+    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-decision --features safetensors --no-fail-fast --lib --test clef --test lev --test nemotron -- --include-ignored --nocapture'
 # lev's oracle: the patched mainline server answering tools/ref/lev/{suite,edge}.jsonl on the lev file, its prompts' ids
 # and bodies into $BLOOMERY_DATA/lev/4b/ref (tools/ref/lev_ref.py; the server is built by tools/ref/build-lcpp-lev.sh,
 # the file fetched into /root/models/lev-4b/). A functional dump, no lease: the server runs through tools/gpu-gate.sh

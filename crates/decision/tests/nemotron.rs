@@ -76,6 +76,16 @@ fn what_the_release_refuses_is_refused() {
         (format!(r#"{{{q}}}"#), "state is required"),
         (format!(r#"{{"state":"s","id":1,{q}}}"#), "unsupported field \"id\""),
         (format!(r#"{{"state":"s","assets":{{"i":1}},{q}}}"#), "assets"),
+        (
+            format!(r#"{{"state":"s","images":["data:image/png;base64,AA=="],{q}}}"#),
+            "image input is not supported",
+        ),
+        (
+            format!(
+                r#"{{"state":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,AA=="}}}}]}}],{q}}}"#
+            ),
+            "image input is not supported",
+        ),
         (r#"{"state":"s","questions":{}}"#.into(), "at least one question"),
         (r#"{"state":"s","questions":{"a":{"type":"noul"}}}"#.into(), "instructions"),
         (

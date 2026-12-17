@@ -140,7 +140,8 @@ fn decision_keys(split: &Split) -> Result<(), PlacementError> {
 /// The role of the scales a converter writes beside an F8_E4M3 projection: `<stem>.scale`, which
 /// the values are multiplied by, and `<stem>.input_scale`, which no load reads (the activations
 /// are quantized from their own blocks). ggml's type has no scale of its own, so the common table
-/// does not claim them.
+/// does not claim them. The token table and the head are decoded on the host, which reads no scale,
+/// so one beside them is left to the refusal.
 fn fp8_scale(split: &Split, name: &str, trunk: &dyn Fn(&str) -> roles::Claim) -> roles::Claim {
     let stem = name
         .strip_suffix(".input_scale")
@@ -150,7 +151,9 @@ fn fp8_scale(split: &Split, name: &str, trunk: &dyn Fn(&str) -> roles::Claim) ->
     if t.ty != GgmlType::F8E4M3 {
         return None;
     }
-    trunk(&weight).map(|(_, layer)| (Role::Unread, layer))
+    trunk(&weight)
+        .filter(|(_, layer)| layer.is_some())
+        .map(|(_, layer)| (Role::Unread, layer))
 }
 
 #[cfg(test)]

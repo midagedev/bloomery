@@ -19,7 +19,9 @@ use crate::json::Json;
 use crate::label::{Asked, LabelModel, Labels, Policy, Temperatures, read_template};
 use crate::release::nemotron::{BACKBONES, DECISION_TYPE, MAX_QUESTIONS};
 use crate::render::dumps_spaced;
-use crate::request::{Kind, Opt, Question, Request, Rules, parse_questions, request_state};
+use crate::request::{
+    Kind, Opt, Question, Request, Rules, parse_questions, request_state, take_images,
+};
 use crate::rows::output_rows;
 
 const NOUL_FALSE: &str = "No, the condition does not hold.";
@@ -148,7 +150,7 @@ impl Model {
         };
         for (key, value) in fields {
             match (key.as_str(), value) {
-                ("state" | "questions" | "model", _) => {}
+                ("state" | "questions" | "model" | "images", _) => {}
                 ("assets", Json::Object(o)) if o.is_empty() => {}
                 ("assets", _) => {
                     return Err(Error::Request(
@@ -161,6 +163,11 @@ impl Model {
                     )));
                 }
             }
+        }
+        if !take_images(body, &state)?.0.is_empty() {
+            return Err(Error::NotSupported(
+                "image input is not supported by this model: it decides on text".into(),
+            ));
         }
         if let Some(Json::Object(questions)) = body.get("questions") {
             if questions.len() > MAX_QUESTIONS {

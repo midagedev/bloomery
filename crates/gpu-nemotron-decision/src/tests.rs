@@ -64,7 +64,8 @@ fn hw_every_layer_is_the_releases() {
 }
 
 /// A read past the positions where the release starts to scale its queries: the rows on both sides
-/// of the chunks' and the scale's edges are the release's, at the launch's chunk and at a small one.
+/// of the chunks' and the scale's edges are the release's, at the launch's chunk and at a small one,
+/// and nearer to it than to the same read with no scale, which moves a row less than [`BAND`].
 #[test]
 #[ignore = "hw: needs a CUDA card and $BLOOMERY_DATA/nemotron-decision/layers on the box"]
 fn hw_a_long_read_is_the_releases() {
@@ -74,6 +75,7 @@ fn hw_a_long_read_is_the_releases() {
     let ids: Vec<u32> = whole("ids").iter().map(|&id| id as u32).collect();
     let at: Vec<usize> = whole("at").iter().map(|&p| p as usize).collect();
     let rows = want.tensor("rows").expect("the rows");
+    let unscaled = want.tensor("unscaled").expect("the rows without the scale");
     for chunk in [CHUNK, 1000] {
         let folder::Opened { header, source, .. } =
             folder::open(&dir.join("cut")).expect("the cut");
@@ -84,17 +86,21 @@ fn hw_a_long_read_is_the_releases() {
         .expect("the encoder of the cut");
         let k = encoder.dims.hidden;
         let got = encoder.pass(&ids, &at, false).expect("a pass").rows;
-        let errors: Vec<f32> = got
-            .iter()
-            .zip(rows.data.chunks_exact(k))
-            .map(|(got, want)| worst(got, want, k))
-            .collect();
+        let errors = |rows: &[f32]| -> Vec<f32> {
+            let pairs = got.iter().zip(rows.chunks_exact(k));
+            pairs.map(|(got, want)| worst(got, want, k)).collect()
+        };
+        let (to, off) = (errors(&rows.data), errors(&unscaled.data));
         println!(
-            "{} ids, {chunk} a launch: rows {at:?} {errors:.4?}",
+            "{} ids, {chunk} a launch: rows {at:?} {to:.4?}, to no scale {off:.4?}",
             ids.len()
         );
-        assert_eq!(errors.len(), at.len());
-        assert!(errors.iter().all(|&e| e < BAND), "past the band of {BAND}");
+        assert_eq!(to.len(), at.len());
+        assert!(to.iter().all(|&e| e < BAND), "past the band of {BAND}");
+        assert!(
+            to.iter().zip(&off).all(|(to, off)| to < off),
+            "the queries' scale is not the release's"
+        );
     }
 }
 

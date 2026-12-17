@@ -401,8 +401,9 @@ pub static ROWS: &[ArchRow] = &[
         fixture: None,
     },
     ArchRow {
-        // No `Arch` variant, so no generative program opens the string: the one model of it read
-        // here is an encoder, and a generative `mistral3` file is refused by its missing key.
+        // No `Arch` named here, so `Arch::from_name` gives none and no generative program opens the
+        // string: the one model of it read is an encoder ([`Arch::NemotronDecision`], its reader's),
+        // and a generative `mistral3` file is refused by its missing key.
         arch: None,
         names: &["mistral3"],
         read: Some(nemotron_decision::read),
