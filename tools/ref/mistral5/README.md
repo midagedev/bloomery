@@ -17,7 +17,7 @@ card next to it. The vLLM fork itself was not run (no sm_120 build of its custom
 
 | piece | what is computed |
 |---|---|
-| wide residual | 3 streams, fp32. Read: `sum_s sigmoid(read_logit_s) * x_s` (fp32 fma), the mix rounded to bf16, RMSNorm in fp32 with one final rounding. Write: `fma(update, 2 sigmoid(write_logit), x * (1 - 0.1 sigmoid(-retention_logit)))` |
+| wide residual | 3 streams in **bf16**: the reference takes `bool(getattr(config, "residual_in_fp32", False))` (`model.py:700`), this checkpoint's `params.json` has no such key and the config adapter never sets one (the reference's tests: flash True, nano False), so the stream dtype is the model dtype. Read: `sum_s bf16(sigmoid(read_logit_s)) * x_s` (fp32 fma), the mix rounded to bf16, RMSNorm in fp32 with one final rounding. Write: `fma(update, 2 sigmoid(write_logit), x * (1 - 0.1 sigmoid(-retention_logit)))` in fp32, then one rounding of each stream to bf16 (RNE), as the fused kernel does. `--streams fp32` is the explicit variant (`taps/var_streams_fp32/`); `--streams auto` (default) follows `params.json` |
 | FP8 linears (DSA q/k/v/o, indexer `wq_b`, shared experts, dense FFN) | weight = `e4m3(w / pow2 scale) * scale` (the fork's loader), activation = dynamic MXFP8 (**on**: e4m3, ue8m0 per 32, ceil-pow2 of amax/448), GEMM as an fp32-accumulating product of the exactly representable operands, bf16 out |
 | GDP (`M`) | bf16 projections, conv4+SiLU, L2-normalized q/k, `g = -exp(A_log) softplus(decay + dt_bias)`, 3 Householder steps per token with the decay applied once, exact fp32 recurrence, `RMSNormGated(group 64, norm after the gate)`, bf16 `wo` |
 | DSA (`*`) | K and V rows through the `fp8_ds_mla` row rule (e4m3 payload, pow2 scale per 128 values), dequantized to bf16; q bf16; fp32 base-2 softmax, p rounded to bf16 for the PV product. **The indexer is not modelled**: while a sequence has at most `dsa.topk` = 2048 positions every earlier row is selected, so the output does not depend on it; a longer sequence stops with a named error |
@@ -25,7 +25,7 @@ card next to it. The vLLM fork itself was not run (no sm_120 build of its custom
 | routed experts | latent 768 (bf16 `routed_expert_down_proj`) -> MXFP8 -> `w1` (MXFP4, fp32 GEMM) -> `relu(16 tanh(x/16))^2` in fp32 -> MXFP8 -> `w2` -> router weights, 10 slots summed in fp32, one rounding to bf16 -> `routed_expert_norm` (two roundings) -> `routed_expert_up_proj`. `update = routed + shared` summed in fp32 |
 | head | `torch.mm(bf16 hidden, bf16 head^T, out_dtype=float32)` after the readout + final norm, as the fork's logits processor does |
 
-Variants (sensitivity, not oracles): `--acts off` (no activation quantization, the Triton fallback's behaviour), `--mid bf16`
+Variants (sensitivity, not oracles): `--streams fp32` (fp32 residual streams, what Flash-size configs use), `--acts off` (no activation quantization, the Triton fallback's behaviour), `--mid bf16`
 (the torch fallback's rounding point in the experts, no MXFP8 inside them). Mutations (`--mutate nibble|shortcut_post|gdp_steps1|no_retention`)
 exist only for FAIL-first checks.
 
@@ -38,7 +38,7 @@ exist only for FAIL-first checks.
 |---|---|---|
 | `prompt_ids` | `[T]` i32 | token ids (tekken, BOS first) |
 | `gen_ids`, `argmax_ids` | `[5]` i32 | tokens fed at the decode steps (the model's own argmax unless teacher-forced, see `teacher_forced` in the manifest), and the argmax after each pass |
-| `passK.resid` | `[72, 3, 3072]` f32 | the 3 streams after sublayer write `i` (index = the pattern character's position), last position |
+| `passK.resid` | `[72, 3, 3072]` f32 | the 3 streams after sublayer write `i` (index = the pattern character's position), last position; bf16 values stored as f32 (manifest `path.streams`) |
 | `passK.update` | `[72, 3072]` f32 | what sublayer `i` wrote (bf16 values; for `E` the fp32 sum routed + shared) |
 | `passK.final_hidden` | `[3072]` f32 | readout + final norm, bf16 values |
 | `passK.logits`, `top20_ids`, `top20_val` | `[V]` f32, `[20]` i32, `[20]` f32 | full fp32 logits; `V` = 262144 for the real model |
@@ -66,6 +66,7 @@ dump_taps.py dump --model /models/NemoChonk-Nano-95B-A7B-Preview --prompts promp
 dump_taps.py stats --taps taps/real --out taps/real/router_stats_p300.json
 cut.py --src /models/NemoChonk-Nano-95B-A7B-Preview --dst cut --sublayers 7 --experts all --vocab-from taps/real:p8,p64,p300 --prompts prompts.json
 dump_taps.py dump --model cut --prompts cut/prompts.cut.json --out taps/cut --which p8,p64,p300 --steps 4 --all-pos-p8 --feed-from taps/real
+dump_taps.py dump --model /models/NemoChonk-Nano-95B-A7B-Preview --prompts prompts.json --out taps/var_streams_fp32/real --which p8,p64,p300 --steps 4 --all-pos-p8 --streams fp32
 dump_taps.py compare taps/real taps/cut --sublayers 7
 dump_taps.py selfcheck --fork <fork dir> --model cut --taps taps/real --prompts cut/prompts.cut.json --out selfcheck.json
 ```
