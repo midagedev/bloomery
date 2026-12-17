@@ -1,0 +1,31 @@
+# q8kv-shallow-q4-5090: what the q8_0 K/V cache costs Qwen4-35B-A3B at shallow depth on one RTX 5090. deepctx-q4-kvsplit
+# found q8_0 the faster cache at depth 245,000 (the f16 K/V spills to the host there), which makes "unset cache takes
+# q8_0 when f16 would spill" a candidate default (#1347). The unset context is 262,144 on this card, where the f16 plan
+# always carries a host K/V growth, so such a rule would pick q8_0 for every unset start: its price at depths 512 and
+# 4,096 decides whether the rule may read the plan or must wait for the depth. No row of ours times q8_0 on this file.
+# The band is a guess that the two-plane decode costs a little where nothing spills [a guess band, not derived].
+kind: ab
+question: at depths 512 and 4,096, where no K/V is on the host, how much slower (or faster) does Qwen4-35B-A3B decode
+  with the q8_0 K/V cache than with f16 at the serving defaults?
+term: tok/s (timings.predicted_per_second) @ depth 4,096 prose, qwen4exp profile with BLOOMERY_REF_MODEL the 2026-12-07
+  UD-Q4_K_XL split, this tree's bloomery-serve at its serving defaults (unset draft path, BLOOMERY_DRAFT=mtp),
+  BLOOMERY_QWEN3_KV=q8_0 against unset (f16), same binary, RTX 5090; depth 512 and the prompt rates are co-rows
+unit: %
+predict: -5..-1.1
+rounds: 4
+condition: one lease, the 5090 alone; no row is [cpu-busy], [other-busy] or [cold]
+decide-in: q8_0 costs a little shallow: the unset rule should take q8_0 only once K/V would actually leave the card, or
+  the cost is accepted for the deep gain; the lead decides with the deep rows beside these
+decide-below: under -5 %: q8_0 is not a default for shallow work; the rule must be depth-aware
+decide-above: over -1.1 %: q8_0 is free or faster shallow: the unset cache may be q8_0 wherever the f16 plan spills
+# outcome 2026-12-14, bloomery-serve bc905894b503 (main 402e7211b), RTX 5090 600 W, one lease, 4 rounds, no row
+#  [cpu-busy], [other-busy] or [cold]. Depth 4,096 (the term): q8_0 366.16 tok/s against f16 364.80 = +0.37 % +- 0.22 %,
+#  counters 95/74 both. decide-above by the term. The co-rows say more:
+#  - prompt: -5.71 % +- 0.22 % at depth 4,096 (13,406.51 against 14,219.03 ids/s) and -5.63 % +- 0.30 % at depth 512.
+#  - depth 512 decode: 303.97 against 350.75 = -13.34 % +- 1.07 %, but the two arms do not decode the same text there:
+#    counters 102/69 (f16) against 114/59, 121/58, 124/59 (q8_0). A separate untimed check (two fresh servers a format,
+#    temperature 0, 128 ids after the same 512 and 4,096 prose ids) reads: every arm repeats itself id for id; the
+#    drafted ids equal the plain ids in both formats; q8_0 leaves f16's ids at id 23 after 512 and at id 127 after
+#    4,096. So the depth 512 row compares two different continuations, and is not a price of the format.
+#  What stands as the shallow price of q8_0: about 5.7 % of the prompt rate, no decode loss on equal text, and an
+#  output that is not f16's.

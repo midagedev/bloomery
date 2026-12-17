@@ -1,0 +1,37 @@
+# deepctx-q4-5090: Qwen4-35B-A3B UD-Q4_K_XL decode at a prompt of 245,000 tokens on one RTX 5090. No row of ours times
+# decode past depth 4,096 on any model (docs/numbers.md holds 512 and 4,096 only). The prompt is the first D ids of the
+# wikitext-2 test file tokenized by this model's tokenizer through the server's /tokenize (297,193 ids,
+# DEPTH_SERVE_IDS), because the profile's prose file holds 76,180; the depth 4,096 rows of the same file are the
+# sitting's own base. Anchors [measured, mtp-infile-q4-5090, prose ids]: plain 255.66 tok/s and the default in-file MTP
+# draft 364.26 at depth 4,096, ctx 262,144. Terms that grow with depth [derived, not measured]: the pooled index-key
+# scan, about 0.1 ms of a 3.9 ms step at depth 262,144 (2.5 %), and the K/V read, which the plan places on the host
+# past the card floor (`kv_host=spill`) and which nothing of ours prices. The band is a guess between "only the scan
+# grows" and "the step doubles" [a guess band, not derived from a measurement of ours].
+kind: profile
+question: how fast does Qwen4-35B-A3B UD-Q4_K_XL decode at depth 245,000 on one RTX 5090 at the serving defaults, plain
+  and with its default draft, and how far below its depth 4,096 rate is that?
+term: tok/s (timings.predicted_per_second) @ depth 245,000 of the wikitext ids, n_predict 128, BLOOMERY_DRAFT=off, this
+  tree's bloomery-serve at its serving defaults (unset --ctx-size, 262,144), RTX 5090; the unset-draft rows and the depth
+  4,096 rows of the same ids are co-rows
+unit: tok/s
+predict: 125..250
+condition: one lease, the 5090 alone, 2 rounds; no row is [cpu-busy], [other-busy] or [cold]; each row's server log
+  holds its plan line (kv_host and host_kv_grow) and the drafted rows their counters
+decide-in: report the rows and the ratio to depth 4,096; a loss past 10 % opens a profile of the deep step (nsys) to
+  name the term
+decide-below: under 125 tok/s: the deep step more than doubles; read the plan's K/V placement and profile before any
+  claim about deep contexts
+decide-above: over 250 tok/s: depth costs nothing here; check the prompt really reached depth 245,000 (tokens_evaluated)
+# outcome 2026-12-14, bloomery-serve bc905894b503 (main 402e7211b), RTX 5090 600 W, one lease, 2 rounds, no row
+#  [cpu-busy], [other-busy] or [cold]; every deep row's server reports `prompt 245000 ids (0 reused)`, ctx 245127/262144.
+#  Plain: 180.23 tok/s [180.02..180.44] at depth 245,000 against 255.47 [255.35..255.59] at depth 4,096 of the same ids,
+#  a ratio of 0.705 [derived from the two means]. In band; the loss is past 10 %, so the deep step wants a profile.
+#  Unset-draft (in-file MTP layer): 183.58 at depth 245,000 (+1.86 % +- 0.52 % over plain) and 264.14 at depth 4,096
+#  (+3.40 % +- 3.33 %), counters 82/52 and 118/43 and 108/42: on these ids the draft gains a tenth of what it gains on the
+#  profile's prose ids (mtp-infile-q4-5090: 95/74 at depth 4,096).
+#  Not asked, and the larger finding: the prompt. Plain reads the 245,000 ids at 7,121.44 ids/s (34.4 s); with the
+#  draft loaded it is 2,016.64 ids/s (121.5 s), -71.68 % +- 0.56 %, against -3.81 % at depth 4,096. The servers' `kv room`
+#  records differ: plain mapped_bytes=4940890112 kv_host_bytes=260046848, drafted mapped_bytes=4060086272
+#  kv_host_bytes=1644167168. The draft's 1.6 GB on the card moves 1.38 GB more K/V to the host; that this is the cause
+#  of the prompt loss is a reading of the records, not a measurement. Both arms' `card bytes` records read
+#  verdict=past at the first prompt (made 3.88 GB and 2.42 GB over planned).
