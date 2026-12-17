@@ -63,6 +63,75 @@ fn hw_every_layer_is_the_releases() {
     assert_eq!(Some(again.rows), first, "a read after a longer one moved");
 }
 
+/// A read past the positions where the release starts to scale its queries: the rows on both sides
+/// of the chunks' and the scale's edges are the release's, at the launch's chunk and at a small one.
+#[test]
+#[ignore = "hw: needs a CUDA card and $BLOOMERY_DATA/nemotron-decision/layers on the box"]
+fn hw_a_long_read_is_the_releases() {
+    let dir = refset::data_dir().join("nemotron-decision/layers");
+    let want = Safetensors::open(&dir.join("long.safetensors")).expect("the release's long read");
+    let whole = |name: &str| want.i64s(name).expect("a reference tensor");
+    let ids: Vec<u32> = whole("ids").iter().map(|&id| id as u32).collect();
+    let at: Vec<usize> = whole("at").iter().map(|&p| p as usize).collect();
+    let rows = want.tensor("rows").expect("the rows");
+    for chunk in [CHUNK, 1000] {
+        let folder::Opened { header, source, .. } =
+            folder::open(&dir.join("cut")).expect("the cut");
+        let gpu = Gpu::new().expect("a card");
+        let mut encoder = Encoder::build(header, (ids.len(), chunk), gpu, |_, gpu| {
+            on_card(&source, gpu)
+        })
+        .expect("the encoder of the cut");
+        let k = encoder.dims.hidden;
+        let got = encoder.pass(&ids, &at, false).expect("a pass").rows;
+        let errors: Vec<f32> = got
+            .iter()
+            .zip(rows.data.chunks_exact(k))
+            .map(|(got, want)| worst(got, want, k))
+            .collect();
+        println!(
+            "{} ids, {chunk} a launch: rows {at:?} {errors:.4?}",
+            ids.len()
+        );
+        assert_eq!(errors.len(), at.len());
+        assert!(errors.iter().all(|&e| e < BAND), "past the band of {BAND}");
+    }
+}
+
+/// The chunks of a read cover it in order, none past the launch's positions or across a step of the
+/// queries' factor, and each carries the release's factor of its positions.
+#[test]
+fn a_chunk_holds_one_query_factor() {
+    let dims = Dims {
+        layers: 1,
+        hidden: 4096,
+        heads: 32,
+        kv: 8,
+        ff: 14_336,
+        vocab: 131_072,
+        eps: 1e-5,
+        scale: QueryScale {
+            beta: 0.1,
+            every: 16_384,
+        },
+        most: 131_072,
+    };
+    for (n, most) in [(1, 4096), (4096, 4096), (16_385, 4096), (131_072, 5000)] {
+        let chunks = dims.chunks(n, most);
+        let mut at = 0;
+        for c in &chunks {
+            assert_eq!(c.at, at);
+            assert!(c.n >= 1 && c.n <= most);
+            for p in [c.at, c.at + c.n - 1] {
+                let want = 1.0 + 0.1 * (1.0 + (p / 16_384) as f64).ln();
+                assert!((f64::from(c.scale) - want).abs() < 1e-6, "position {p}");
+            }
+            at += c.n;
+        }
+        assert_eq!(at, n);
+    }
+}
+
 /// The largest relative error of a row. A causal mask's is at least 0.36 on these reads
 /// (`layers/check.txt`).
 const BAND: f32 = 0.1;

@@ -14,7 +14,7 @@ use bloomery_gpu::media::ImageSpan;
 use bloomery_gpu::{Gpu, GpuError};
 use bloomery_gpu_gates::generate::choose_ctx;
 use bloomery_gpu_gates::{GateError, model_file};
-use bloomery_gpu_nemotron_decision::{Encoder, card_bytes, max_ctx};
+use bloomery_gpu_nemotron_decision::{Encoder, card_bytes};
 use cuda_core::CudaContext;
 use decision::nemotron::Model;
 use decision::release::nemotron as release;
@@ -47,7 +47,7 @@ pub fn opens(arch: &str) -> bool {
 }
 
 /// The context of a load of `file` on `card`: the one asked, or the largest whose load the card
-/// holds, at most what one pass takes. The encoder reads a question in one pass, so it has no
+/// holds. The encoder reads a question in one pass, so it has no
 /// prompt ubatch to size.
 pub fn settle(file: &Split, asked: &CtxAsk, card: CardSpec) -> Result<(usize, usize), GateError> {
     if let Some(n) = asked.ubatch {
@@ -57,7 +57,6 @@ pub fn settle(file: &Split, asked: &CtxAsk, card: CardSpec) -> Result<(usize, us
         )
         .into());
     }
-    let most = u64::try_from(max_ctx(file)?)?;
     let machine = workstation::placed_with_arena(card, 0, 0);
     let view = machine
         .whole_card()
@@ -65,7 +64,7 @@ pub fn settle(file: &Split, asked: &CtxAsk, card: CardSpec) -> Result<(usize, us
     let chosen = choose_ctx(
         file,
         (asked.ctx, 1),
-        (Some((most, "the encoder's unscaled queries")), None),
+        (None, None),
         |ctx| -> Result<_, GateError> {
             let need = view
                 .floor_bytes(card_bytes(file, usize::try_from(ctx)?)?, 0, 0)

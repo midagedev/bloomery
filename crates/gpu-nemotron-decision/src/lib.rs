@@ -7,24 +7,27 @@
 //! residual); the output norm. The head is not run here: a read is scored at one row over a few
 //! hundred labels, which the decision crate does on the host.
 //!
+//! A read longer than [`CHUNK`] runs each layer a chunk at a time, every chunk's keys and values
+//! first and then its rows, so only the stream, the queries and the layer's planes grow with the read.
+//!
 //! The release scales the queries of position `p` by `1 + beta · ln(1 + floor(p / every))`
-//! (`models::QueryScale`). That is 1 below `every`, the rope's original context, and a pass takes no
-//! more positions than that: past it the scale would be silently wrong, so the open refuses it.
+//! (`models::QueryScale`). The factor is one value over `every` positions, and a chunk ends where it
+//! steps ([`Dims::chunks`]), so the flash takes it in the scale of its logits.
 
 mod source;
 
 use std::sync::Arc;
 
 use bloomery_gpu::flash_gqa_prefill::{FlashGqaPrefill, GqaPrefillArgs};
-use bloomery_gpu::gemm::{GEMM_MAX_SLOTS, Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
+use bloomery_gpu::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
 use bloomery_gpu::rope_norm::{NormArgs, RopeNormKernels};
 use bloomery_gpu::rope_table::{RopeRows, RopeSpec, RopeTable};
 use bloomery_gpu::site::{self, SiteTy, SiteWeight, WideActs, WideForms, WideKernels};
 use bloomery_gpu::weights::{Weights, resident_size};
-use bloomery_gpu::{Gpu, GpuError, Window, to_host};
+use bloomery_gpu::{Gpu, GpuError, Window, WindowMut, to_host};
 use cuda_core::DeviceBuffer;
 use gguf::{GgmlType, Split};
-use model::arch::models::{Act, Arch, Ffn, Gqa, Mixer, ModelSpec, Residual, RopeMode};
+use model::arch::models::{Act, Arch, Ffn, Gqa, Mixer, ModelSpec, QueryScale, Residual, RopeMode};
 use model::arch::names;
 use model::part::{Source, Take};
 use source::{CardParts, card_type};
@@ -36,6 +39,9 @@ const PASS: &str = "nemotron_decision::Encoder::pass";
 const HEAD: usize = 128;
 /// Query heads a key head, the flash entry's.
 const GROUP: usize = 4;
+
+/// The most positions a launch takes: a longer read's layers run a chunk of it at a time.
+const CHUNK: usize = 4096;
 
 /// The types a projection's GEMM runs here: the release's NVFP4 and FP8, and the GGUFs' own.
 const SITES: &[SiteTy] = &[
@@ -63,18 +69,61 @@ struct Dims {
     ff: usize,
     vocab: usize,
     eps: f32,
-    /// The most positions a pass may take: the positions whose queries are not scaled.
-    unscaled: usize,
+    /// The factor on a row's queries by its position.
+    scale: QueryScale,
+    /// The most positions a pass may take: the trained context.
+    most: usize,
 }
 
 impl Dims {
-    /// The most positions one pass takes.
-    fn most(&self) -> usize {
-        self.unscaled.min(GEMM_MAX_SLOTS)
+    /// The reads of `n` positions in chunks of at most `most`, each with the factor on its queries:
+    /// a chunk ends where the factor steps, so one launch holds one.
+    fn chunks(&self, n: usize, most: usize) -> Vec<Chunk> {
+        let every = self.scale.every as usize;
+        let mut chunks = Vec::new();
+        let mut at = 0;
+        while at < n {
+            let end = n.min(at + most).min((at / every + 1) * every);
+            chunks.push(Chunk {
+                at,
+                n: end - at,
+                scale: 1.0 + self.scale.beta * (1.0 + (at / every) as f32).ln(),
+            });
+            at = end;
+        }
+        chunks
     }
 
     fn projections(&self, file: &Split) -> Result<Vec<Layer>, GpuError> {
         (0..self.layers).map(|l| Layer::of(file, self, l)).collect()
+    }
+}
+
+/// Positions `at .. at + n` of a read and the factor on their queries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Chunk {
+    at: usize,
+    n: usize,
+    scale: f32,
+}
+
+impl Chunk {
+    /// The chunk's rows of `width` values of `rows`.
+    fn of<'a, T>(
+        &self,
+        rows: &'a DeviceBuffer<T>,
+        width: usize,
+    ) -> Result<Window<'a, T>, GpuError> {
+        Window::of(rows, self.at * width * size_of::<T>(), self.n * width)
+    }
+
+    /// [`Chunk::of`] to write through.
+    fn of_mut<'a, T>(
+        &self,
+        rows: &'a mut DeviceBuffer<T>,
+        width: usize,
+    ) -> Result<WindowMut<'a, T>, GpuError> {
+        WindowMut::of_mut(rows, self.at * width * size_of::<T>(), self.n * width)
     }
 }
 
@@ -89,6 +138,9 @@ fn admit(spec: &ModelSpec) -> Result<(Dims, RopeSpec), GpuError> {
     let Some(scale) = encoder.query_scale else {
         return Err(shape("the queries' scale is not in the description".into()));
     };
+    if scale.every == 0 {
+        return Err(shape("a query scale that steps every 0 positions".into()));
+    }
     if encoder.reach.iter().any(Option::is_some) {
         return Err(shape("a layer that attends only near keys".into()));
     }
@@ -130,7 +182,8 @@ fn admit(spec: &ModelSpec) -> Result<(Dims, RopeSpec), GpuError> {
         ff: *ff as usize,
         vocab: spec.vocab as usize,
         eps: spec.rms_eps,
-        unscaled: (scale.every as usize).min(spec.ctx_train as usize),
+        scale,
+        most: spec.ctx_train as usize,
     };
     Ok((dims, rope))
 }
@@ -265,8 +318,10 @@ fn inputs(d: &Dims, layers: &[Layer]) -> [(Vec<SiteTy>, usize); 3] {
     ]
 }
 
-/// A pass's buffers, sized at the load's context. `x` is the stream, `xn` a normed copy of it.
+/// A pass's buffers. The stream `x`, the turned queries `q` and the layer's keys and values hold
+/// every position of the load's context; the rest hold a chunk. `xn` is a normed chunk of `x`.
 struct Scratch {
+    chunk: usize,
     route: GemmRoute,
     hidden: Input,
     heads: Input,
@@ -290,31 +345,41 @@ struct Scratch {
 impl Scratch {
     /// The bytes of [`Scratch::new`]'s buffers but the route's, a few words a position.
     fn bytes(d: &Dims, layers: &[Layer], ctx: usize) -> usize {
+        let chunk = ctx.min(CHUNK);
         let acts: usize = inputs(d, layers)
             .iter()
-            .map(|(tys, width)| forms(tys).bytes(ctx, *width))
+            .map(|(tys, width)| forms(tys).bytes(chunk, *width))
             .sum();
         let (qw, kw) = (d.heads * HEAD, d.kv * HEAD);
-        let f32s = 4 * d.hidden + 2 * qw + 2 * kw + 3 * d.ff;
-        acts + ctx * (f32s * size_of::<f32>() + 2 * kw * size_of::<u16>() + size_of::<u32>())
+        let whole = (d.hidden + qw) * size_of::<f32>() + 2 * kw * size_of::<u16>();
+        let part = (3 * d.hidden + qw + 2 * kw + 3 * d.ff) * size_of::<f32>();
+        acts + ctx * (whole + size_of::<u32>()) + chunk * part
     }
 
-    fn new(gpu: &Gpu, d: &Dims, layers: &[Layer], ctx: usize) -> Result<Scratch, GpuError> {
+    /// The buffers of passes of up to `ctx` positions, `chunk` of them a launch.
+    fn new(
+        gpu: &Gpu,
+        d: &Dims,
+        layers: &[Layer],
+        (ctx, chunk): (usize, usize),
+    ) -> Result<Scratch, GpuError> {
         let stream = gpu.stream();
-        let rows = |width: usize| DeviceBuffer::<f32>::zeroed(stream, width * ctx);
+        let whole = |width: usize| DeviceBuffer::<f32>::zeroed(stream, width * ctx);
+        let rows = |width: usize| DeviceBuffer::<f32>::zeroed(stream, width * chunk);
         let (qw, kw) = (d.heads * HEAD, d.kv * HEAD);
         let [hidden, heads, ff] = inputs(d, layers);
         let positions = u32::try_from(ctx).map_err(|_| shape(format!("{ctx} positions")))?;
         Ok(Scratch {
-            route: GemmRoute::new(stream, ctx, 1)?,
-            hidden: Input::new(gpu, hidden, ctx)?,
-            heads: Input::new(gpu, heads, ctx)?,
-            ff: Input::new(gpu, ff, ctx)?,
-            x: rows(d.hidden)?,
+            chunk,
+            route: GemmRoute::new(stream, chunk, 1)?,
+            hidden: Input::new(gpu, hidden, chunk)?,
+            heads: Input::new(gpu, heads, chunk)?,
+            ff: Input::new(gpu, ff, chunk)?,
+            x: whole(d.hidden)?,
             xn: rows(d.hidden)?,
             sum: rows(d.hidden)?,
             out: rows(d.hidden)?,
-            q: rows(qw)?,
+            q: whole(qw)?,
             att: rows(qw)?,
             k: rows(kw)?,
             v: rows(kw)?,
@@ -347,11 +412,6 @@ pub struct Encoder {
     rope: RopeRows,
     s: Scratch,
     ctx: usize,
-}
-
-/// The most positions a pass over `split` may take, by its description and the kernels.
-pub fn max_ctx(split: &Split) -> Result<usize, GpuError> {
-    Ok(described(split)?.0.most())
 }
 
 /// The bytes a load of `split` for passes of `ctx` positions holds on its card: the tensors a pass
@@ -402,10 +462,10 @@ fn on_card<S: Source + Sync>(parts: &S, gpu: &Gpu) -> Result<Weights, GpuError> 
 
 impl Encoder {
     /// The model of the GGUF `split` on `gpu`, for passes of up to `ctx` positions. A description
-    /// the pass does not run, a projection of a type it has no kernel for, and a context past
-    /// [`max_ctx`] are refused by name before any upload.
+    /// the pass does not run, a projection of a type it has no kernel for, and a context past the
+    /// trained one are refused by name before any upload.
     pub fn open(split: Split, ctx: usize, gpu: Gpu) -> Result<Encoder, GpuError> {
-        Encoder::build(split, ctx, gpu, |split, gpu| {
+        Encoder::build(split, (ctx, CHUNK), gpu, |split, gpu| {
             on_card(&CardParts(split), gpu)
         })
     }
@@ -417,29 +477,27 @@ impl Encoder {
         ctx: usize,
         gpu: Gpu,
     ) -> Result<Encoder, GpuError> {
-        Encoder::build(header, ctx, gpu, |_, gpu| on_card(parts, gpu))
+        Encoder::build(header, (ctx, CHUNK), gpu, |_, gpu| on_card(parts, gpu))
     }
 
     fn build(
         split: Split,
-        ctx: usize,
+        (ctx, chunk): (usize, usize),
         gpu: Gpu,
         load: impl FnOnce(&Split, &Gpu) -> Result<Weights, GpuError>,
     ) -> Result<Encoder, GpuError> {
         let (dims, recipe) = described(&split)?;
-        let most = dims.most();
-        if ctx == 0 || ctx > most {
+        if ctx == 0 || ctx > dims.most {
             return Err(shape(format!(
-                "a context of {ctx} positions: one pass takes 1 to {most} (the model scales its \
-                 queries past {}, which this pass does not)",
-                dims.unscaled
+                "a context of {ctx} positions: one pass takes 1 to {}",
+                dims.most
             )));
         }
         let layers = dims.projections(&split)?;
         let stream = gpu.stream();
         let w = load(&split, &gpu)?;
         let rope = RopeRows::new(stream, &RopeTable::new(&recipe)?, HEAD, ctx)?;
-        let s = Scratch::new(&gpu, &dims, &layers, ctx)?;
+        let s = Scratch::new(&gpu, &dims, &layers, (ctx, chunk.min(ctx)))?;
         let k = Kernels {
             gemm: GemmKernels::load(gpu.context())?,
             g32: Gemm32Kernels::load(gpu.context())?,
@@ -492,43 +550,36 @@ impl Encoder {
         if let Some(&p) = at.iter().find(|&&p| p >= n) {
             return Err(GpuError::shape(PASS, format!("row {p} of a read of {n}")));
         }
-        let rows = self.token_rows(ids)?;
+        let chunks = self.dims.chunks(n, self.s.chunk);
+        for c in &chunks {
+            let rows = self.token_rows(&ids[c.at..c.at + c.n])?;
+            c.of_mut(&mut self.s.x, e)?
+                .copy_from_host(self.gpu.stream(), &rows)?;
+        }
         let stream = self.gpu.stream();
-        let emb = DeviceBuffer::from_host(stream, &rows)?;
         // Every row's live keys are the whole read: that is what makes the pass bidirectional.
         let count = u32::try_from(n).map_err(|_| GpuError::shape(PASS, format!("{n} keys")))?;
-        let keys = DeviceBuffer::from_host(stream, &vec![count; n])?;
-        self.k.gemm.enqueue_route_dense(
-            stream,
-            n,
-            &mut self.s.route,
-            self.gpu.unlabelled_sink(),
-        )?;
+        let keys = DeviceBuffer::from_host(stream, &vec![count; self.s.chunk.min(n)])?;
         let mut layers = Vec::new();
         for l in 0..self.dims.layers {
-            self.attention(l, (l == 0).then_some(&emb), &keys, n)?;
-            self.feed_forward(l, n)?;
+            // Every row reads every key, so a layer's keys are all written before a row reads one.
+            for c in &chunks {
+                self.route(c.n)?;
+                self.heads(l, c)?;
+            }
+            for c in &chunks {
+                self.route(c.n)?;
+                self.attention(l, c, &keys)?;
+                self.feed_forward(l, c)?;
+            }
             if taps {
                 let x = Window::<f32>::of(&self.s.x, 0, n * e)?;
                 layers.push(to_host(self.gpu.stream(), &x)?);
             }
         }
-        let stream = self.gpu.stream();
-        self.gpu.elem().enqueue_rms_norm(
-            stream,
-            &self.s.x,
-            self.w.f32_buf(PASS, &names::output_norm())?,
-            self.dims.eps,
-            e,
-            n,
-            &mut self.s.xn,
-        )?;
         let rows = at
             .iter()
-            .map(|&p| {
-                let row = Window::<f32>::of(&self.s.xn, p * e * size_of::<f32>(), e)?;
-                to_host(stream, &row)
-            })
+            .map(|&p| self.normed(p))
             .collect::<Result<Vec<Vec<f32>>, GpuError>>()?;
         if let Some(fault) = self.gpu.take_fault()? {
             return Err(GpuError::fault(PASS, fault));
@@ -542,6 +593,33 @@ impl Encoder {
             }
         }
         Ok(Pass { rows, layers })
+    }
+
+    /// The output norm's row of position `p`.
+    fn normed(&mut self, p: usize) -> Result<Vec<f32>, GpuError> {
+        let (stream, e) = (self.gpu.stream(), self.dims.hidden);
+        let row = Window::<f32>::of(&self.s.x, p * e * size_of::<f32>(), e)?;
+        let gain = self.w.f32_buf(PASS, &names::output_norm())?;
+        self.gpu.elem().enqueue_rms_norm(
+            stream,
+            &row,
+            gain,
+            self.dims.eps,
+            e,
+            1,
+            &mut self.s.xn,
+        )?;
+        to_host(stream, &*Window::<f32>::of(&self.s.xn, 0, e)?)
+    }
+
+    /// The projections' columns: `n` dense ones.
+    fn route(&mut self, n: usize) -> Result<(), GpuError> {
+        self.k.gemm.enqueue_route_dense(
+            self.gpu.stream(),
+            n,
+            &mut self.s.route,
+            self.gpu.unlabelled_sink(),
+        )
     }
 
     /// The token rows of `ids`, decoded from the file's table.
@@ -563,15 +641,9 @@ impl Encoder {
         Ok(rows)
     }
 
-    /// Layer `l`'s attention: `sum` is the input (`emb` at the first layer, else `x`) plus the
-    /// output projection of the flash over every key of the read.
-    fn attention(
-        &mut self,
-        l: usize,
-        emb: Option<&DeviceBuffer<f32>>,
-        keys: &DeviceBuffer<u32>,
-        n: usize,
-    ) -> Result<(), GpuError> {
+    /// Layer `l`'s heads of the chunk: its queries turned into `q`, its keys turned and its values
+    /// into the layer's planes.
+    fn heads(&mut self, l: usize, c: &Chunk) -> Result<(), GpuError> {
         let Encoder {
             gpu,
             dims,
@@ -584,24 +656,24 @@ impl Encoder {
             ..
         } = self;
         let (stream, layer, fault) = (gpu.stream(), &layers[l], gpu.layer_sink(l)?);
-        let e = dims.hidden;
-        let x = emb.unwrap_or(&s.x);
+        let (e, n) = (dims.hidden, c.n);
         let gain = w.f32_buf(PASS, &layer.attn_norm)?;
         gpu.elem()
-            .enqueue_rms_norm(stream, x, gain, dims.eps, e, n, &mut s.xn)?;
+            .enqueue_rms_norm(stream, &*c.of(&s.x, e)?, gain, dims.eps, e, n, &mut s.xn)?;
+        let mut q = c.of_mut(&mut s.q, dims.heads * HEAD)?;
         let cx = Gemm { gpu, w, k, n };
         cx.quantize(l, &mut s.hidden, &s.xn)?;
-        cx.run(&layer.q, &s.hidden, &s.xn, &s.route, &mut s.q)?;
+        cx.run(&layer.q, &s.hidden, &s.xn, &s.route, &mut q)?;
         cx.run(&layer.k, &s.hidden, &s.xn, &s.route, &mut s.k)?;
         cx.run(&layer.v, &s.hidden, &s.xn, &s.route, &mut s.v)?;
         k.rope.enqueue_rope_norm_append(
             stream,
             NormArgs {
-                q: &mut s.q,
+                q: &mut q,
                 k: &mut s.k,
                 v: &s.v,
                 table: &rope.table,
-                pos: &s.pos,
+                pos: &*c.of(&s.pos, 1)?,
                 n_head: dims.heads,
                 n_kv: dims.kv,
                 ctx: *ctx,
@@ -610,15 +682,32 @@ impl Encoder {
                 cache_k: &mut s.cache_k,
                 cache_v: &mut s.cache_v,
             },
-        )?;
+        )
+    }
+
+    /// Layer `l`'s attention of the chunk: `sum` is its rows of `x` plus the output projection of
+    /// the flash over every key of the read.
+    fn attention(&mut self, l: usize, c: &Chunk, keys: &DeviceBuffer<u32>) -> Result<(), GpuError> {
+        let Encoder {
+            gpu,
+            dims,
+            layers,
+            w,
+            k,
+            s,
+            ctx,
+            ..
+        } = self;
+        let (stream, layer, fault) = (gpu.stream(), &layers[l], gpu.layer_sink(l)?);
+        let (e, n) = (dims.hidden, c.n);
         k.flash.enqueue_g4(
             stream,
             GqaPrefillArgs {
-                q: &s.q,
+                q: &*c.of(&s.q, dims.heads * HEAD)?,
                 kc: &s.cache_k,
                 vc: &s.cache_v,
                 n_keys: keys,
-                scale: 1.0 / (HEAD as f32).sqrt(),
+                scale: c.scale / (HEAD as f32).sqrt(),
                 n_head: dims.heads,
                 n_kv: dims.kv,
                 ctx: *ctx,
@@ -627,13 +716,15 @@ impl Encoder {
                 y: &mut s.att,
             },
         )?;
+        let cx = Gemm { gpu, w, k, n };
         cx.quantize(l, &mut s.heads, &s.att)?;
         cx.run(&layer.o, &s.heads, &s.att, &s.route, &mut s.out)?;
-        gpu.elem().enqueue_add(stream, &s.out, x, e * n, &mut s.sum)
+        gpu.elem()
+            .enqueue_add(stream, &s.out, &*c.of(&s.x, e)?, e * n, &mut s.sum)
     }
 
-    /// Layer `l`'s SwiGLU block: `x` is `sum` plus the block of its norm.
-    fn feed_forward(&mut self, l: usize, n: usize) -> Result<(), GpuError> {
+    /// Layer `l`'s SwiGLU block: the chunk's rows of `x` are `sum` plus the block of its norm.
+    fn feed_forward(&mut self, l: usize, c: &Chunk) -> Result<(), GpuError> {
         let Encoder {
             gpu,
             dims,
@@ -643,7 +734,8 @@ impl Encoder {
             s,
             ..
         } = self;
-        let (stream, layer, e) = (gpu.stream(), &layers[l], dims.hidden);
+        let (stream, layer) = (gpu.stream(), &layers[l]);
+        let (e, n) = (dims.hidden, c.n);
         let gain = w.f32_buf(PASS, &layer.ffn_norm)?;
         gpu.elem()
             .enqueue_rms_norm(stream, &s.sum, gain, dims.eps, e, n, &mut s.xn)?;
@@ -656,7 +748,7 @@ impl Encoder {
         cx.quantize(l, &mut s.ff, &s.glu)?;
         cx.run(&layer.down, &s.ff, &s.glu, &s.route, &mut s.out)?;
         gpu.elem()
-            .enqueue_add(stream, &s.out, &s.sum, e * n, &mut s.x)
+            .enqueue_add(stream, &s.out, &s.sum, e * n, &mut *c.of_mut(&mut s.x, e)?)
     }
 }
 

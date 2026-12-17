@@ -65,7 +65,7 @@ pub const AVAILABLE: &[Available] = &[
     },
     Available {
         programs: &[Program::NemotronDecisionBody],
-        at: "gpu-nemotron-decision/src/lib.rs max_ctx (a pass ends where the scale leaves 1)",
+        at: "gpu-nemotron-decision/src/lib.rs Dims::chunks (one factor a launch, in the flash's scale)",
         runs: |n| matches!(n, Need::QueryScale { .. }),
     },
 ];

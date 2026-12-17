@@ -7,9 +7,12 @@ transformers' Ministral 3 gives over the same weights decoded to f32, every posi
 other. No activation is quantized, so a pass that quantizes its own is held to a band, not to bits.
 
   python nemotron_decision_layers.py OUT READS.jsonl
+  python nemotron_decision_layers.py long OUT
 
 OUT gets cut/{model.safetensors,config.json}, layers.safetensors (a read's ids, its hidden rows after
-each layer, its last normed row, its scores over the whole vocabulary rows kept) and check.txt.
+each layer, its last normed row, its scores over the whole vocabulary rows kept) and check.txt. `long`
+adds long.safetensors over the cut OUT holds: a read of 20,000 ids (the reads end to end, repeated),
+past the positions where the release starts to scale its queries, and its normed rows at a few.
 """
 
 import json
@@ -20,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 REPO = "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-{}/resolve/{}/{}"
 NVFP4 = ("NVFP4", "ef1a265d1bb1cf78685ef48cf249a9e3e0b28535")
@@ -77,7 +80,51 @@ def decode(get, stem):
     return values * blocks * get(stem + ".weight_scale_2").float()
 
 
+def trunk(config, cut, attention):
+    """transformers' Ministral 3 over `cut`'s weights decoded to f32."""
+    from transformers import Ministral3Config, Ministral3Model
+
+    for key in ("architectures", "quantization_config", "model_type", "torch_dtype"):
+        config.pop(key, None)
+    model = Ministral3Model._from_config(
+        Ministral3Config(**config), attn_implementation=attention, dtype=torch.float32
+    ).eval()
+    state = {
+        name[len("model.") :]: decode(cut.__getitem__, name[: -len(".weight")])
+        if "_proj." in name
+        else tensor.float()
+        for name, tensor in cut.items()
+        if name.endswith(".weight") and name.startswith("model.")
+    }
+    model.load_state_dict(state, strict=True)
+    return model
+
+
+def long(out, n=20_000):
+    reads = load_file(out / "layers.safetensors")
+    ids = torch.cat([reads[f"{i}.ids"] for i in range(sum(k.endswith(".ids") for k in reads))]).long()
+    ids = ids.repeat(n // len(ids) + 1)[:n]
+    config = json.loads((out / "cut" / "config.json").read_text())
+    model = trunk(config, load_file(out / "cut" / "model.safetensors"), "sdpa")
+    at = torch.tensor([0, 4095, 4096, 16_383, 16_384, n - 1])
+    rows = []
+    # With the release's scale, then with none: how far a pass that drops it lands.
+    for beta in (model.config.rope_parameters["llama_4_scaling_beta"], 0.0):
+        model.config.rope_parameters["llama_4_scaling_beta"] = beta
+        with torch.no_grad():
+            everyone = torch.zeros(1, 1, n, n)
+            rows.append(model(ids[None], attention_mask=everyone, use_cache=False).last_hidden_state[0, at])
+    save_file({"ids": ids.int(), "at": at.int(), "rows": rows[0].contiguous()}, out / "long.safetensors")
+    error = torch.linalg.norm(rows[1] - rows[0], dim=1) / torch.linalg.norm(rows[0], dim=1)
+    note = f"long: {n} ids, rows {at.tolist()}, without the queries' scale {[f'{e:.4f}' for e in error.tolist()]}"
+    with open(out / "check.txt", "a") as f:
+        f.write(note + "\n")
+    print(note)
+
+
 def main():
+    if sys.argv[1] == "long":
+        return long(Path(sys.argv[2]))
     out, reads_file = Path(sys.argv[1]), Path(sys.argv[2])
     (out / "cut").mkdir(parents=True, exist_ok=True)
     reads = [r for line in reads_file.read_text().splitlines() for r in json.loads(line)["reads"]]
@@ -115,21 +162,7 @@ def main():
         if error > 0.2:
             raise SystemExit(notes[-1])
 
-    from transformers import Ministral3Config, Ministral3Model
-
-    for key in ("architectures", "quantization_config", "model_type", "torch_dtype"):
-        config.pop(key, None)
-    model = Ministral3Model._from_config(
-        Ministral3Config(**config), attn_implementation="eager", dtype=torch.float32
-    ).eval()
-    state = {
-        name[len("model.") :]: decode(cut.__getitem__, name[: -len(".weight")])
-        if "_proj." in name
-        else tensor.float()
-        for name, tensor in cut.items()
-        if name.endswith(".weight") and name.startswith("model.")
-    }
-    model.load_state_dict(state, strict=True)
+    model = trunk(config, cut, "eager")
     head, result = cut["lm_head.weight"].float(), {"labels": torch.tensor(labels, dtype=torch.int32)}
     for at, read in enumerate(reads):
         n = len(read)
