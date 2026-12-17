@@ -310,6 +310,8 @@ generate_ds41   gqa_flash_seg_k192_ring                  0           0
 generate_ds41   gqa_flash_seg_mma                        0           0
 generate_ds41   gqa_flash_seg_mma_g7                     0           0
 generate_ds41   gqa_flash_seg_mma_g7_q8                  0           0
+# derived, not measured on this card: gqa_prefill_flash_g4 is gqa_prefill_flash_g7's body at 4 heads a K/V row, with no local array; measured 0/0 on sm_120a (cc 12.0, 2026-12-17). The first scan on this card confirms the row or turns it red.
+generate_ds41   gqa_prefill_flash_g4                     0           0
 generate_ds41   gqa_prefill_flash_g7                     0           0
 generate_ds41   gqa_prefill_flash_g7_q8                  0           0
 generate_ds41   rope_norm_append                         0           0

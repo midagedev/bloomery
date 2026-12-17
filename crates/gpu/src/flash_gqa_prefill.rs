@@ -155,6 +155,9 @@
 //! hold these entries against the dequantized cache with the f16 rounding
 //! of the widened tiles said in their bands.
 //!
+//! `gqa_prefill_flash_g4` ([`FlashGqaPrefill::enqueue_g4`]) is the f16 walk for a group of
+//! [`GROUP_4`] query heads a key head, the group's other four staged rows zero.
+//!
 //! The `_g7` entries ([`FlashGqaPrefill::enqueue_g7`] and
 //! [`FlashGqaPrefill::enqueue_g7_q8`]) serve a group of [`GROUP_7`] query heads
 //! a key head with the eight-head walk: a position keeps its eight staged query
@@ -172,6 +175,7 @@ use crate::flash_gqa::{
     CachePlanes, F16Kv, GROUP, GROUP_7, GqaListArgs, HEAD, KvSrc, PACK_2, PACK_4, PACK_8, PACK_12,
     Q8Kv, SEL_NAN4, check_listed_256, q8_word_values, real_head,
 };
+use crate::flash_gqa_h128_swa::GROUP_4;
 use crate::rope_neox::{ROT_256 as ROPE_256, q8_plane_lens, query_scale_256, query_value_256};
 use crate::route_core::sigmoid;
 use crate::tensor::{Pitched, dtod_2d};
@@ -2309,6 +2313,7 @@ const DYN_BYTES_G7_Q8_U32: u32 = DYN_BYTES_G7_Q8 as u32;
 const _: () = assert!(DYN_BYTES_G7 == 32_768 && DYN_BYTES_G7_Q8 == 33_792);
 const _: () = assert!(DYN_BYTES_G7_U32 as usize == DYN_BYTES_G7);
 const _: () = assert!(DYN_BYTES_G7_Q8_U32 as usize == DYN_BYTES_G7_Q8);
+const _: () = assert!(GROUP_4 == 4 && GROUP_4 <= GROUP);
 const _: () = assert!(GROUP_7 + 1 == GROUP);
 
 /// The q8 staging of the head-128 walk: code 16-byte chunks a staged row takes,
@@ -2936,10 +2941,11 @@ macro_rules! prefill_128_walk {
 /// as the body of the head-128 entries: `gqa_prefill_flash` and
 /// `gqa_prefill_flash_q8` at `REAL = GROUP`, with the tiles in static shared
 /// memory, and `gqa_prefill_flash_g7` and `gqa_prefill_flash_g7_q8` at
-/// `REAL = GROUP_7`, with the tiles in dynamic shared memory. It is a macro, as
+/// `REAL = GROUP_7` and `gqa_prefill_flash_g4` at `REAL = GROUP_4`, with the
+/// tiles in dynamic shared memory. It is a macro, as
 /// the staging macros are, because a shared-memory pointer cannot cross a
 /// device fn boundary: each entry expands the walk with its own tiles, so one
-/// source serves four kernels.
+/// source serves five kernels.
 ///
 /// The group's eight staged rows a position hold `REAL` heads and `GROUP − REAL`
 /// zero rows: block `b` is key head `b % n_kv` and query tile `n_tiles − 1 − b /
@@ -4548,6 +4554,70 @@ mod flash_gqa_prefill_kernels {
         }
     }
 
+    /// [`gqa_prefill_flash`] for a group of [`GROUP_4`] query heads a key head
+    /// ([`prefill_128`] at `GROUP_4` over [`F16Kv`]): the same block of 128
+    /// threads, the same eight staged rows a position with the last four zero.
+    /// Row `t`'s heads `kh·4 ..` are read at `q[(t·n_head + kh·4 + g)·HEAD ..]`,
+    /// `n_head = n_kv · 4`, and its output written at the same index of `y`. The
+    /// key and value tiles live in the block's dynamic shared memory (32,768
+    /// bytes).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[allow(
+        clippy::needless_range_loop,
+        reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+    )]
+    #[kernel]
+    #[launch_bounds(128, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        dynamic_shared = 32768,
+        requires = (
+            n_keys_buf.len() >= t_rows,
+            q.len() >= t_rows * n_kv * 4 * 128,
+            kc.len() >= n_kv * ctx * 128,
+            vc.len() >= n_kv * ctx * 128,
+            y.len() >= t_rows * n_kv * 4 * 128
+        )
+    )]
+    pub fn gqa_prefill_flash_g4(
+        q: &[f32],
+        kc: &[u16],
+        vc: &[u16],
+        n_keys_buf: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        t_rows: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        // The block's dynamic shared memory (the launch contract): the key
+        // tile and the value tile at byte offsets 0 and TILE_WORDS·4, every
+        // write ordered before its reads by a block barrier (the cp.async
+        // copies by the wait before it). The base is declared 16-byte aligned
+        // — what the 16-byte copies and `ldmatrix` rows need; with no static
+        // shared memory here it is the window's start, so the tiles' 128-byte
+        // lines are the layout's.
+        let (kt, vt) = (
+            DynamicSharedArray::<u32, 16>::get(),
+            DynamicSharedArray::<u32, 16>::offset(TILE_WORDS * 4),
+        );
+
+        // The launch contract is `prefill_128`'s at GROUP_4 heads per key head
+        // over the f16 planes, and the block is THREADS threads with
+        // DYN_BYTES_G7 bytes of dynamic shared memory holding the two tiles.
+        prefill_128! {
+            f16: (kc, vc),
+            args: (q, n_keys_buf, scale, n_kv, ctx, t_rows, fault, y),
+            real: GROUP_4,
+            tiles: (kt, vt),
+        }
+    }
+
     /// [`gqa_prefill_flash`] for a group of [`GROUP_7`] query heads a key head
     /// ([`prefill_128`] at `GROUP_7` over [`F16Kv`]): the same block of 128
     /// threads, the same eight staged rows a position with the eighth zero.
@@ -5815,6 +5885,100 @@ impl FlashGqaPrefill {
         Ok(())
     }
 
+    /// [`FlashGqaPrefill::enqueue`] for a group of [`GROUP_4`] query heads a
+    /// key head (`gqa_prefill_flash_g4`): `args.q` and `args.y` hold `t · n_kv
+    /// · 4` rows of [`HEAD`] values, one launch of `blocks_for(t, n_kv)`
+    /// blocks of 128 threads with their dynamic shared memory (32,768 bytes).
+    /// A shape the kernel is not built for (`n_head ≠ n_kv · 4`), an empty
+    /// launch, a short buffer, or a `q` not 8-byte aligned or `kc`/`vc` not
+    /// 16-byte aligned is refused by name before any launch. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_g4(
+        &self,
+        stream: &CudaStream,
+        args: GqaPrefillArgs<'_>,
+    ) -> Result<(), GpuError> {
+        let what = "flash_gqa_prefill::enqueue_g4";
+        let GqaPrefillArgs {
+            q,
+            kc,
+            vc,
+            n_keys,
+            scale,
+            n_head,
+            n_kv,
+            ctx,
+            t,
+            fault,
+            y,
+        } = args;
+        if n_kv == 0 || ctx == 0 || t == 0 {
+            return Err(GpuError::shape(
+                what,
+                format!("need n_kv, ctx and t >= 1, got n_kv={n_kv} ctx={ctx} t={t}"),
+            ));
+        }
+        if n_head != n_kv * GROUP_4 {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "the kernel groups {GROUP_4} query heads per key head; got {n_head} over \
+                     {n_kv}"
+                ),
+            ));
+        }
+        let lens = [
+            ("q", q.len(), t * n_head * HEAD),
+            ("kc", kc.len(), n_kv * ctx * HEAD),
+            ("vc", vc.len(), n_kv * ctx * HEAD),
+            ("n_keys", n_keys.len(), t),
+            ("y", y.len(), t * n_head * HEAD),
+        ];
+        if let Some((name, got, need)) = lens.iter().find(|(_, got, need)| got < need) {
+            return Err(GpuError::shape(
+                what,
+                format!("{name}.len() {got} < {need}"),
+            ));
+        }
+        // A window at another offset is a misaligned access on the card.
+        let starts = [
+            ("q", q.cu_deviceptr(), 8u64),
+            ("kc", kc.cu_deviceptr(), 16),
+            ("vc", vc.cu_deviceptr(), 16),
+        ];
+        if let Some((name, at, align)) = starts
+            .iter()
+            .find(|(_, at, align)| !at.is_multiple_of(*align))
+        {
+            return Err(GpuError::shape(
+                what,
+                format!("{name} at {at:#x} is not {align}-byte aligned"),
+            ));
+        }
+        // The walk counts keys in u32 up to one tile past the largest count.
+        if ctx > u32::MAX as usize - KEY_TILE {
+            return Err(GpuError::shape(
+                what,
+                format!("ctx = {ctx}: the key walk counts to ctx + {KEY_TILE} in u32"),
+            ));
+        }
+        let grid = launch_u32(what, "grid", blocks_for(t, n_kv))?;
+        let n_kv = launch_u32(what, "n_kv", n_kv)?;
+        let ctx = launch_u32(what, "ctx", ctx)?;
+        let t = launch_u32(what, "t", t)?;
+        let prep = self
+            .module
+            .prepare_gqa_prefill_flash_g4(LaunchConfig1D::new(
+                grid,
+                THREADS_U32,
+                DYN_BYTES_G7_U32,
+            ))?;
+        self.module.gqa_prefill_flash_g4(
+            stream, &prep, q, kc, vc, n_keys, scale, n_kv, ctx, t, fault, y,
+        )?;
+        Ok(())
+    }
+
     /// [`FlashGqaPrefill::enqueue`] for a group of [`GROUP_7`] query heads a
     /// key head (`gqa_prefill_flash_g7`): `args.q` and `args.y` hold `t · n_kv
     /// · 7` rows of [`HEAD`] values, one launch of `blocks_for(t, n_kv)`
@@ -6073,6 +6237,90 @@ mod tests {
 
     fn same(a: &[f32], b: &[f32]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    /// The group-of-four entry against attention computed on the host in f64, over the f16 planes
+    /// it reads: rows that all see every key (an encoder's pass) and rows that see one more key
+    /// each, at counts inside a tile, on its edge and past it. Every output is within 0.2 % of its
+    /// row's largest value, and no row reads a key at or past its count (NaN there).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_g4_is_attention_over_each_rows_keys() {
+        const HEADS: usize = GROUP_4 * N_KV;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let k = FlashGqaPrefill::load(gpu.context()).expect("the prefill module");
+        let s = gpu.stream();
+        let mut st = 0x1234_5677u32;
+        let mut next = move || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from((st >> 16) & 0x3ff) / 512.0 - 1.0
+        };
+        let scale = 1.0 / (HEAD as f32).sqrt();
+        for (t, all) in [(1, true), (63, true), (64, true), (200, true), (200, false)] {
+            let ctx = t + 70;
+            let counts: Vec<u32> = (0..t)
+                .map(|i| if all { t as u32 } else { i as u32 + 1 })
+                .collect();
+            let mut plane = || -> Vec<f64> {
+                (0..N_KV * ctx * HEAD)
+                    .map(|i| {
+                        let live = i / HEAD % ctx < t;
+                        if live { next() } else { f64::NAN }
+                    })
+                    .collect()
+            };
+            let (kc, vc) = (plane(), plane());
+            let q: Vec<f64> = (0..t * HEADS * HEAD).map(|_| next()).collect();
+            let half =
+                |p: &[f64]| -> Vec<u16> { p.iter().map(|&v| f32_to_f16_bits(v as f32)).collect() };
+            let single: Vec<f32> = q.iter().map(|&v| v as f32).collect();
+            let q_card = DeviceBuffer::from_host(s, &single).expect("q");
+            let k_card = DeviceBuffer::from_host(s, &half(&kc)).expect("k");
+            let v_card = DeviceBuffer::from_host(s, &half(&vc)).expect("v");
+            let n_keys = DeviceBuffer::from_host(s, &counts).expect("counts");
+            let mut y = DeviceBuffer::<f32>::zeroed(s, q.len()).expect("y");
+            let args = GqaPrefillArgs {
+                q: &q_card,
+                kc: &k_card,
+                vc: &v_card,
+                n_keys: &n_keys,
+                scale,
+                n_head: HEADS,
+                n_kv: N_KV,
+                ctx,
+                t,
+                fault: gpu.unlabelled_sink(),
+                y: &mut y,
+            };
+            k.enqueue_g4(s, args).expect("the launch");
+            s.synchronize().expect("the launch ends");
+            let got = y.to_host_vec(s).expect("y back");
+            for (at, (row, got)) in q.chunks(HEAD).zip(got.chunks(HEAD)).enumerate() {
+                let (pos, kv) = (at / HEADS, at % HEADS / GROUP_4);
+                let keys = counts[pos] as usize;
+                let of = |p: &[f64], j: usize, d: usize| p[(kv * ctx + j) * HEAD + d];
+                let scores: Vec<f64> = (0..keys)
+                    .map(|j| {
+                        let dot: f64 = (0..HEAD).map(|d| row[d] * of(&kc, j, d)).sum();
+                        dot * f64::from(scale)
+                    })
+                    .collect();
+                let top = scores.iter().copied().fold(f64::MIN, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+                let total: f64 = weights.iter().sum();
+                let want: Vec<f64> = (0..HEAD)
+                    .map(|d| (0..keys).map(|j| weights[j] * of(&vc, j, d)).sum::<f64>() / total)
+                    .collect();
+                let size = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                for (d, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (f64::from(g) - w).abs() <= 0.002 * size,
+                        "t={t} all={all}: head row {at} value {d} is {g}, the host's {w}"
+                    );
+                }
+            }
+        }
+        assert!(gpu.take_fault().expect("the fault word").is_none());
     }
 
     /// The symmetric window of half-width `w` over `T` keys: row `i` sees `[i − w, i + w]`.

@@ -51,9 +51,12 @@ fn layer_role(stem: &str) -> Option<Role> {
     }
 }
 
+/// A tensor's role and its layer, when a table holds its name.
+pub(crate) type Claim = Option<(Role, Option<usize>)>;
+
 /// A tensor's role and layer by its name; `None` when the table does not
 /// hold it, or its layer is past `n_layer`.
-fn role(name: &str, n_layer: usize) -> Option<(Role, Option<usize>)> {
+fn role(name: &str, n_layer: usize) -> Claim {
     if let Some(model_level) = model_level_role(name).or_else(|| rope_freqs_role(name)) {
         return Some(model_level);
     }
@@ -64,9 +67,20 @@ fn role(name: &str, n_layer: usize) -> Option<(Role, Option<usize>)> {
 /// Every tensor of `split` with its role and header facts, and the model's
 /// layer count from `hp`, the file's [`Hparams`]; no expert.
 pub(crate) fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementError> {
+    classify_and(split, hp, |_, _| None)
+}
+
+/// [`classify`] for a family whose files hold tensors past the trunk's: `more` names the role of
+/// one the table does not hold, given the table itself.
+pub(crate) fn classify_and(
+    split: &Split,
+    hp: &Hparams,
+    more: impl Fn(&str, &dyn Fn(&str) -> Claim) -> Claim,
+) -> Result<ModelTensors, PlacementError> {
+    let trunk = |name: &str| role(name, hp.n_layer);
     let tensors = classify_with(
         split,
-        |name| role(name, hp.n_layer),
+        |name| trunk(name).or_else(|| more(name, &trunk)),
         Counts {
             layers: hp.n_layer,
             experts: 0,

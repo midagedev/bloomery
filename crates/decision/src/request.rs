@@ -253,7 +253,7 @@ fn strict_checks(
 /// comes back without those parts: a message keeps its other keys, in place, and its `content`
 /// keeps the parts that are not images (an empty array when all were). A state with no image part
 /// comes back as sent. A malformed image is the request's error, named.
-fn take_images(body: &Json, state: &Json) -> Result<(Vec<String>, Json), Error> {
+pub(crate) fn take_images(body: &Json, state: &Json) -> Result<(Vec<String>, Json), Error> {
     let mut images: Vec<String> = Vec::new();
     let mut load = |url: &Json| -> Result<(), Error> {
         let Some(url) = url.as_str().filter(|u| u.starts_with("data:image/")) else {

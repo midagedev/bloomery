@@ -5,7 +5,8 @@
 //! hidden states at each option's tokens. A label readout ([`label`]) is lev's, and the family's
 //! (nimble, pplx-decider, OpenJev): one prompt a question variant from the model's own `systemone`
 //! template, the answer the language-model head's logits at label tokens. [`d1`] packs questions
-//! after one state and reads groups of label tokens at each question's position.
+//! after one state and reads groups of label tokens at each question's position. [`nemotron`] reads one
+//! bidirectional prompt a question at the model's trained readout token.
 //!
 //! [`json`] reads a request as Python does, [`render`] writes JSON as Python does, [`request`]
 //! validates (under the model's [`request::Rules`]), [`encode`] builds Clef's ids, [`head`] runs Clef's head
@@ -23,6 +24,7 @@ pub mod gguf_head;
 pub mod head;
 pub mod json;
 pub mod label;
+pub mod nemotron;
 mod ops;
 mod pool;
 pub mod release;

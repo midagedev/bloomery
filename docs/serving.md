@@ -1542,9 +1542,10 @@ host's room on the NVMe tier (section 5.4).
 
 ### 9.5 Decision models
 
-The decide seat answers SystemOne requests, one at a time, for two decision models: Clef-Flash (a joint schema head,
-and images with an encoder) and lev (`--hf ggml-org/lev-GGUF:Q4_K_M`, a label readout; its file's
-`qwen35.decision.type` picks it, and its request is rendered by the file's own `systemone` template).
+The decide seat answers SystemOne requests, one at a time, for three decision models: Clef-Flash (a joint schema head,
+and images with an encoder), lev (`--hf ggml-org/lev-GGUF:Q4_K_M`, a label readout; its file's
+`qwen35.decision.type` picks it, and its request is rendered by the file's own `systemone` template) and NVIDIA
+Nemotron 3.5 Decision 8B.
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/systemone -d '{"state": "User: what is the weather in Seoul tomorrow? Tools available: web_search, calculator.",
@@ -1556,6 +1557,31 @@ curl -s http://127.0.0.1:8080/v1/systemone -d '{"state": "User: what is the weat
 current upload), so `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` needs no head flag. The earlier
 `qwen35` layout takes the release's head file: `--head joint_head.safetensors`, its `joint_head_config.json` beside
 it. A `--head` beside a `clef` file replaces the file's own head.
+
+**Nemotron 3.5 Decision 8B.** `-m` takes NVIDIA's own NVFP4 checkpoint folder (no conversion) or a GGUF of it
+(`mistral3.decision.type` picks the row; NVFP4 with FP8, Q3_K to Q6_K, Q8_0 or BF16 projections). It is an encoder:
+each question is one read of the state and the question, every position attending every other, and no K/V cache is
+kept between reads. Choice, score and yes/no (`noul`) questions are answered, up to 256 options and 512 questions a
+request; it reads text alone, so an image is a 501. A read is at most the server's context, up to the model's 131,072
+tokens: a longer one is a 400 that names the question, and nothing is truncated. `--ubatch-size` is refused, a read
+being one pass.
+
+The time of one question on an RTX 5090 (driver 615.71.09, 600 W; the server's defaults; the request's wall at the
+client, the median of five requests, or of two at 130,034 tokens and at the GGUF's 64,021). The GGUF is
+`NVIDIA-Nemotron-3.5-Decision-8B-Q4_K_M.gguf`:
+
+| Read | NVIDIA's NVFP4 folder | `Q4_K_M` GGUF |
+|---:|---:|---:|
+| 143 tokens | 42 ms | 22 ms |
+| 1,031 tokens | 126 ms | 95 ms |
+| 4,017 tokens | 0.51 s | 0.42 s |
+| 16,027 tokens | 3.0 s | 2.7 s |
+| 32,036 tokens | 8.7 s | 7.9 s |
+| 64,021 tokens | 27.8 s | 26.3 s |
+| 130,034 tokens | 99.8 s | 96.8 s |
+
+Every position reads every other, so the time grows faster than the read: twice the tokens cost 2.9 times the time at
+16,027 and 3.2 times at 32,036. A request of several questions reads the state once a question.
 
 `/v1/systemone` follows llama.cpp's decision server wire (`model` optional, `/v1/models`, 501 for video and for an
 image when the seat has no encoder, upstream's `confidence` formula). A generative seat answers the same route too,

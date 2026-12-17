@@ -104,22 +104,46 @@ fn read_folder(path: &Path) -> Result<model_hf::folder::Opened, GateError> {
         .map_err(|e| format!("checkpoint folder {}: {e}", path.display()).into())
 }
 
+/// `f` of the folder at `path`, which is kept for the next read of it.
+#[cfg(feature = "checkpoint")]
+fn with_folder<R>(
+    path: &Path,
+    f: impl FnOnce(&model_hf::folder::Opened) -> R,
+) -> Result<R, GateError> {
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let opened = match kept.take() {
+        Some((p, opened)) if p == path => opened,
+        _ => read_folder(path)?,
+    };
+    let result = f(&opened);
+    *kept = Some((path.to_path_buf(), opened));
+    Ok(result)
+}
+
 /// `f` of the model's header, keeping a checkpoint folder for its seat's open.
 pub fn with_header<R>(path: &Path, f: impl FnOnce(&Split) -> R) -> Result<R, GateError> {
     #[cfg(feature = "checkpoint")]
     if path.is_dir() {
-        let mut kept = KEPT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opened = match kept.take() {
-            Some((p, opened)) if p == path => opened,
-            _ => read_folder(path)?,
-        };
-        let result = f(&opened.header);
-        *kept = Some((path.to_path_buf(), opened));
-        return Ok(result);
+        return with_folder(path, |opened| f(&opened.header));
     }
     header(path).map(|header| f(&header))
+}
+
+/// `f` of the model's header and its tokenizer: a GGUF file's, read from its metadata, or a
+/// checkpoint folder's, which is kept for its seat's open.
+#[cfg(all(feature = "deepseek41", feature = "clef"))]
+pub fn with_tokenizer<R>(
+    path: &Path,
+    f: impl FnOnce(&Split, &tokenizer::Tokenizer) -> R,
+) -> Result<R, GateError> {
+    #[cfg(feature = "checkpoint")]
+    if path.is_dir() {
+        return with_folder(path, |opened| f(&opened.header, &opened.tokenizer));
+    }
+    let header = header(path)?;
+    Ok(f(&header, &tokenizer::Tokenizer::from_gguf(path)?))
 }
 
 /// The header of the model at `path`, which a server seats it by and `-ngl N` is compared with:

@@ -16,13 +16,14 @@
 //! a `rope_scaling` of another type, and Qwen3's unscaled rope beside a scaling block, are
 //! refused. Qwen3 norms each query and key head before the rope (`q_norm`, `k_norm`); Qwen2
 //! adds a bias to the query, key and value projections (`attn_q.bias`, `attn_k.bias`,
-//! `attn_v.bias`), moved with its projection's rows. The head is
+//! `attn_v.bias`), moved with its projection's rows. Nemotron 3.5 Decision (`ministral3`) is the
+//! Llama trunk and row move over a YaRN rope, read both ways ([`decision`]). The head is
 //! the folder's `lm_head` when it holds one and the embedding when `tie_word_embeddings` says so,
 //! and a folder whose flag and head disagree is refused ([`trunk::check_head`]).
 
 use std::collections::BTreeMap;
 
-use gguf::Value;
+use gguf::{GgmlType, Value};
 use hf::modelopt::{Normal, Plain, Use};
 use hf::schema::{Fields, Rule::*, Type};
 use model::arch::names as common;
@@ -30,6 +31,8 @@ use serde_json::Value as Json;
 
 use super::section::Section;
 use super::trunk;
+
+mod decision;
 use crate::folder::{Constant, Error, FolderMap, Mapped, Mapping, Origin, VocabSpec, refuse};
 
 /// Every layer's block is one dense SwiGLU of `intermediate_size`.
@@ -57,6 +60,9 @@ enum Family {
     /// file is a `llama` file with biases: llama.cpp's own `llama` reads `attn_q.bias`,
     /// `attn_k.bias` and `attn_v.bias` where a file holds them, on the pairing it moves to.
     Qwen2,
+    /// NVIDIA's Nemotron 3.5 Decision: Llama's trunk and NORM pairs, a YaRN rope and no causal
+    /// mask, with the decision's own keys ([`decision`]), written as a `mistral3` file.
+    Decision,
 }
 
 /// `config.json`'s keys beside [`trunk::KEYS`], the dense block's and [`ROOT`]'s that one family
@@ -117,9 +123,10 @@ impl Family {
             Some("llama") => Ok(Family::Llama),
             Some("qwen3") => Ok(Family::Qwen3),
             Some("qwen2") => Ok(Family::Qwen2),
+            Some("ministral3") => Ok(Family::Decision),
             other => Err(root.bad(
                 "model_type",
-                &format!("{other:?} is no family this map reads: llama, qwen3, qwen2"),
+                &format!("{other:?} is no family this map reads: llama, qwen3, qwen2, ministral3"),
             )),
         }
     }
@@ -130,6 +137,7 @@ impl Family {
             Family::Llama => FAMILY_LLAMA,
             Family::Qwen3 => FAMILY_QWEN3,
             Family::Qwen2 => FAMILY_QWEN2,
+            Family::Decision => decision::FIELDS,
         }
     }
 
@@ -147,7 +155,7 @@ impl Family {
     /// neighbours ([`Interleave`]): Llama's rope pairs neighbours, Qwen3's is HF's own pairing,
     /// and Qwen2's moves to Llama's so that its attention is the head-128 NORM flash.
     fn interleaves(self) -> bool {
-        matches!(self, Family::Llama | Family::Qwen2)
+        matches!(self, Family::Llama | Family::Qwen2 | Family::Decision)
     }
 
     /// The `general.architecture` the family's keys go under, and its tensors' GGUF names.
@@ -155,6 +163,7 @@ impl Family {
         match self {
             Family::Llama | Family::Qwen2 => "llama",
             Family::Qwen3 => "qwen3",
+            Family::Decision => "mistral3",
         }
     }
 
@@ -163,6 +172,7 @@ impl Family {
         match self {
             Family::Llama => "llama-bpe",
             Family::Qwen3 | Family::Qwen2 => "qwen2",
+            Family::Decision => "pixtral",
         }
     }
 
@@ -172,6 +182,7 @@ impl Family {
             Family::Llama => "Llama",
             Family::Qwen3 => "Qwen3",
             Family::Qwen2 => "Qwen2",
+            Family::Decision => "Nemotron Decision",
         }
     }
 }
@@ -319,6 +330,8 @@ pub struct Checkpoint {
     tied: bool,
     /// The rope's frequency factor of each pair, when `rope_scaling` has any.
     rope_factors: Option<Vec<f32>>,
+    /// The decision's token ids, of [`Family::Decision`] alone.
+    decision: Option<decision::Ids>,
     vocab: VocabSpec,
     /// The header's model keys by suffix, under the architecture's name.
     keys: Vec<(String, Value)>,
@@ -353,7 +366,7 @@ impl FolderMap for Checkpoint {
     /// The query and key projections' rows are the one move.
     type Step = Interleave;
 
-    const MODEL_TYPES: &'static [&'static str] = &["llama", "qwen3", "qwen2"];
+    const MODEL_TYPES: &'static [&'static str] = &["llama", "qwen3", "qwen2", "ministral3"];
 
     fn parse(config: &Json) -> Result<Self, Error> {
         let root = Section::<Error>::new(config, "config.json")?;
@@ -383,8 +396,14 @@ impl FolderMap for Checkpoint {
             return Err(root.bad("head_dim", "must be even: the rope turns pairs"));
         }
         let wide = |key: &str| u64::from(counts[key]);
-        let rope_base = root.number("rope_theta")?;
+        let (rope_base, rope_keys, ids) = if family == Family::Decision {
+            let (base, keys) = decision::rope(&root)?;
+            (base, keys, Some(decision::Ids::of(&root)?))
+        } else {
+            (root.number("rope_theta")?, Vec::new(), None)
+        };
         let mut keys = trunk::metadata(n, FFN, rope_base, root.number("rms_norm_eps")?);
+        keys.extend(rope_keys);
         keys.push((
             "rope.dimension_count".to_string(),
             Value::U32(n("head_dim")),
@@ -399,6 +418,7 @@ impl FolderMap for Checkpoint {
             head_dim: n("head_dim") as usize,
             tied: trunk::tied(&root)?,
             rope_factors: Self::factors(&root, n("head_dim"), rope_base)?,
+            decision: ids,
             vocab: hf::vocab::Config::parse(config)?.with_pre(family.pre())?,
             keys,
         })
@@ -419,13 +439,24 @@ impl FolderMap for Checkpoint {
                     format!("shape {shape:?} is empty, zero, or overflows usize"),
                 ));
             }
-            let Target { to, plain, step } = self.tensor(name)?;
+            let Target {
+                to,
+                mut plain,
+                step,
+            } = self.tensor(name)?;
+            // A decision's embedding rows and label rows are decoded on the host.
+            let mut origin = Origin::Made;
+            if self.family == Family::Decision
+                && [common::token_embd(), common::output()].contains(&to)
+            {
+                (plain, origin) = (Plain::Bf16, Origin::File(GgmlType::BF16));
+            }
             let mapped = Mapped {
                 sources: vec![name.to_string()],
                 role: Use::Matrix(plain),
                 steps: step.into_iter().collect(),
                 dims: shape.iter().rev().map(|&d| d as u64).collect(),
-                origin: Origin::Made,
+                origin,
             };
             if let Some(prev) = out.insert(to, mapped) {
                 return Err(refuse(
@@ -458,9 +489,14 @@ impl FolderMap for Checkpoint {
     fn header(
         &self,
         _planned: &[(&str, &[u64])],
-        _folder: &safetensors::Folder,
+        folder: &safetensors::Folder,
     ) -> Result<Vec<(String, Value)>, Error> {
-        Ok(trunk::header(self.family.architecture(), &self.keys))
+        let arch = self.family.architecture();
+        let keys = trunk::header(arch, &self.keys);
+        match self.decision {
+            Some(ids) => decision::header(folder.dir(), arch, ids, keys),
+            None => Ok(keys),
+        }
     }
 
     fn vocab(&self) -> &VocabSpec {
@@ -638,7 +674,6 @@ impl Checkpoint {
 
 #[cfg(test)]
 mod tests {
-    use gguf::GgmlType;
     use serde_json::json;
 
     use super::*;

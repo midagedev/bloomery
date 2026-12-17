@@ -23,6 +23,7 @@ pub enum Type {
     Number,
     String,
     Object,
+    Array,
 }
 
 impl Type {
@@ -32,6 +33,7 @@ impl Type {
             Type::Number => v.is_number(),
             Type::String => v.is_string(),
             Type::Object => v.is_object(),
+            Type::Array => v.is_array(),
         }
     }
 }

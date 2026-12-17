@@ -118,6 +118,25 @@ impl Labels {
         labels
     }
 
+    /// The labels a file lists by text, each of which must be one token of its own.
+    pub fn from_texts(
+        texts: Vec<String>,
+        mut encode: impl FnMut(&str) -> Vec<u32>,
+    ) -> Result<Labels, Error> {
+        let mut ids = Vec::with_capacity(texts.len());
+        for text in &texts {
+            match encode(text)[..] {
+                [id] if !ids.contains(&id) => ids.push(id),
+                _ => {
+                    return Err(Error::Label(format!(
+                        "the decision label {text:?} is not one token of its own"
+                    )));
+                }
+            }
+        }
+        Ok(Labels { ids, texts })
+    }
+
     /// The label tokens, in order.
     #[must_use]
     pub fn ids(&self) -> &[u32] {

@@ -320,7 +320,7 @@ mod gate {
             &["-m", utf8(&kev)?],
             &[
                 "a qwen35 file whose qwen35.decision.type is kev",
-                "this server serves no such decision model; it serves lev by decision type and clef by architecture",
+                "this server serves no such decision model; it serves lev, nvidia-nemotron-decision by decision type and clef by architecture",
             ],
         )?;
         check(&mut ok, "kev_file", pass);

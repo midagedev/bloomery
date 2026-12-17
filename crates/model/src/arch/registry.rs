@@ -19,7 +19,7 @@ use super::{
     Arch, DEEPSEEK4, GEMMA_EMBEDDING, GEMMA_EMBEDDING2, GLM5_NEXT_LLAMA_CPP, INKLING2_LOOP,
     QWEN35_BODY, Read, deepseek41, draft, ergo, ernie55, flint, gemma_embedding, gemma_embedding2,
     glm5next, hy4, inkling2, kimi_k3, lfm3, llama, mimo2, minimaxm3, mistrallarge4, musespark,
-    nemotron_h, nemotron_h_moe, qwen3moe, qwen35moe, raon1, solar2,
+    nemotron_decision, nemotron_h, nemotron_h_moe, qwen3moe, qwen35moe, raon1, solar2,
 };
 use crate::placement::PlacementError;
 
@@ -401,6 +401,17 @@ pub static ROWS: &[ArchRow] = &[
         fixture: None,
     },
     ArchRow {
+        // No `Arch` named here, so `Arch::from_name` gives none and no generative program opens the
+        // string: the one model of it read is an encoder ([`Arch::NemotronDecision`], its reader's),
+        // and a generative `mistral3` file is refused by its missing key.
+        arch: None,
+        names: &["mistral3"],
+        read: Some(nemotron_decision::read),
+        draft: None,
+        coverage: Some(nemotron_decision::AVAILABLE),
+        fixture: None,
+    },
+    ArchRow {
         arch: Some(Arch::Flint),
         names: &["flint"],
         read: Some(flint::spec::read),
@@ -714,6 +725,7 @@ mod tests {
             "minimax-m3" => minimaxm3::spec::read,
             "raon1" => raon1::spec::read,
             "solar-open2" => solar2::spec::read,
+            "mistral3" => nemotron_decision::read,
             "nemotron_h" => nemotron_h::spec::read,
             "nemotron_h_moe" => nemotron_h_moe::spec::read,
             GEMMA_EMBEDDING => gemma_embedding::spec::read,

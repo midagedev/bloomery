@@ -62,6 +62,7 @@ pub fn spec_of(hp: &Hparams, chat: ChatSpec) -> Result<ModelSpec, PlacementError
             value_norm: false,
             post_norms: true,
             layer_scale: false,
+            query_scale: None,
         }),
         mtp: Vec::new(),
         hc: None,
