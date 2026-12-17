@@ -423,9 +423,10 @@ pub(super) struct Qsa38 {
 }
 
 /// The PLE site's intermediates: the table's rows as read (`raw`, 9 bytes
-/// a 16 values: IQ4_NL and NVFP4 rows whole, F8 rows in parts) and decoded
-/// into `e` on the card ([`crate::rows::RowKernels::enqueue`]), the key and
-/// value projections, the gate's outputs.
+/// a 16 values: IQ4_NL and NVFP4 rows whole, Q5_1, Q8_0, F8 and BF16 rows in
+/// parts) and decoded into `e` on the card
+/// ([`crate::rows::RowKernels::enqueue`]), the key and value projections,
+/// the gate's outputs.
 pub(super) struct Ple38 {
     pub(super) e: DeviceBuffer<f32>,
     pub(super) raw: DeviceBuffer<u8>,

@@ -5,19 +5,28 @@
 //! meaning; this module neither knows nor cares which model asks.
 //!
 //! [`RowFormat`] names a row's encoding: IQ4_NL blocks (an f16 scale and 16
-//! code bytes a 32 values, `kvalues_iq4nl`), bloomery's F8 rows (one E4M3
-//! byte a value at the tensor's scale) or its NVFP4 rows (a UE4M3 scale byte
-//! and 8 code bytes a 16 values at the tensor's scale). Rows arrive
-//! [`Laid::Rows`], as the file holds them, or, for NVFP4 rows a split table
-//! stores apart, [`Laid::Planes`]: every code byte of the read, then every
-//! scale byte. The host decode ([`RowFormat::decode`]) and the card's
-//! ([`RowKernels::enqueue`]) give the same bits: each value is one exact
-//! product of the code's value and the block scale (IQ4_NL: the f16 scale and
-//! the code; F8: the doubled UE4M3 half and the sign; NVFP4: the UE4M3 half
-//! and the doubled E2M1 code) times the tensor scale where there is one,
-//! rounded once. A span the format leaves undefined (an E4M3 NaN, a UE4M3 byte
-//! that is no scale, a scaled value outside f32's range) is refused by name
-//! on the host before anything is enqueued; IQ4_NL defines every block.
+//! code bytes a 32 values, `kvalues_iq4nl`), Q8_0 blocks (an f16 scale and
+//! 32 i8 codes), Q5_1 blocks (an f16 scale, an f16 offset, a u32 of fifth
+//! bits and 16 code bytes a 32 values), BF16 values (a u16 a value),
+//! bloomery's F8 rows (one E4M3 byte a value at the tensor's scale) or its
+//! NVFP4 rows (a UE4M3 scale byte and 8 code bytes a 16 values at the
+//! tensor's scale). Rows arrive [`Laid::Rows`], as the file holds them, or,
+//! for NVFP4 rows a split table stores apart, [`Laid::Planes`]: every code
+//! byte of the read, then every scale byte. The host decode
+//! ([`RowFormat::decode`]) and the card's ([`RowKernels::enqueue`]) give
+//! the same bits: each value is one exact product of the code's value and
+//! the block scale (IQ4_NL: the f16 scale and the code; F8: the doubled
+//! UE4M3 half and the sign; NVFP4: the UE4M3 half and the doubled E2M1 code)
+//! times the tensor scale where there is one, rounded once; a Q8_0 value is
+//! its i8 code as f32 times the block's f16 scale widened to f32, one
+//! product rounded once; a Q5_1 value is the 5-bit code times the block's
+//! f16 scale plus the block's f16 offset, one rounding (`fma`, the host's
+//! `mul_add`: a 5-bit code by an f16 is exact in f32, so the sum alone
+//! rounds); a BF16 value is its 16 bits as the high half of an f32, exact.
+//! A span the format leaves undefined (an E4M3 NaN, a UE4M3 byte that is no
+//! scale, a scaled value outside f32's range, a BF16 NaN or infinity) is
+//! refused by name on the host before anything is enqueued; IQ4_NL, Q8_0 and
+//! Q5_1 define every block.
 //!
 //! [`RowRead`] is the NVMe tier's reader: engram's prefetcher over the table,
 //! whose helper advises and copies a call's rows off the calling thread, in
@@ -31,13 +40,13 @@ use crate::launch_u32;
 use crate::q8f32::{ByteBlocks, Mxfp8Bytes};
 use crate::tensor::WindowMut;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
-use cuda_device::float::mul_rn_f32;
+use cuda_device::float::{fma_rn_f32, mul_rn_f32};
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
 use engram::RowTables;
 use engram::prefetch::{FillMode, HelperOptions, Prefetcher, caller_sibling};
 use engram::rows::{PageAdvice, RunTable, SplitTable};
-use gguf::quant::{E4m3Rows, Nvfp4Rows, dequant_row};
+use gguf::quant::{E4m3Rows, Nvfp4Rows, QuantError, dequant_row};
 use gguf::{GgmlType, Split};
 use model::part::StoredRows;
 use std::collections::VecDeque;
@@ -53,6 +62,13 @@ const BLOCK: u32 = 256;
 pub enum RowFormat {
     /// GGML's IQ4_NL blocks.
     Iq4Nl,
+    /// GGML's Q8_0 blocks ([`GgmlType::Q8_0`]): an f16 scale, then 32 i8 codes.
+    Q8_0,
+    /// GGML's Q5_1 blocks ([`GgmlType::Q5_1`]): an f16 scale, an f16 offset,
+    /// the codes' fifth bits as a u32, then 16 code bytes.
+    Q5_1,
+    /// GGML's BF16 values ([`GgmlType::BF16`]), a u16 a value.
+    Bf16,
     /// bloomery's F8 rows ([`GgmlType::F8E4M3_ROWS`]) at the table's scale.
     F8(Box<E4m3Rows>),
     /// bloomery's NVFP4 rows ([`GgmlType::NVFP4_ROWS`]) at the table's scale.
@@ -77,6 +93,9 @@ impl RowFormat {
     ) -> Result<Option<RowFormat>, GpuError> {
         Ok(match ty {
             GgmlType::IQ4_NL => Some(RowFormat::Iq4Nl),
+            GgmlType::Q8_0 => Some(RowFormat::Q8_0),
+            GgmlType::Q5_1 => Some(RowFormat::Q5_1),
+            GgmlType::BF16 => Some(RowFormat::Bf16),
             GgmlType::F8E4M3_ROWS => Some(RowFormat::F8(Box::new(E4m3Rows::new(scale()?)))),
             GgmlType::NVFP4_ROWS => Some(RowFormat::Nvfp4(Box::new(Nvfp4Rows::new(scale()?)))),
             _ => None,
@@ -87,6 +106,9 @@ impl RowFormat {
     fn unit(&self) -> (usize, usize) {
         let row = match self {
             RowFormat::Iq4Nl => GgmlType::IQ4_NL,
+            RowFormat::Q8_0 => GgmlType::Q8_0,
+            RowFormat::Q5_1 => GgmlType::Q5_1,
+            RowFormat::Bf16 => GgmlType::BF16,
             RowFormat::F8(_) => GgmlType::F8E4M3_ROWS,
             RowFormat::Nvfp4(_) => GgmlType::NVFP4_ROWS,
         }
@@ -124,8 +146,15 @@ impl RowFormat {
         let e = e
             .get_mut(..values)
             .ok_or_else(|| GpuError::shape(WHAT, format!("{values} values into {held} decoded")))?;
+        // A BF16 NaN or infinity is refused before any value is written.
+        if matches!(self, RowFormat::Bf16) {
+            check_bf16(raw)?;
+        }
         match (self, laid) {
             (RowFormat::Iq4Nl, _) => dequant_row(GgmlType::IQ4_NL, raw, e),
+            (RowFormat::Q8_0, _) => dequant_row(GgmlType::Q8_0, raw, e),
+            (RowFormat::Q5_1, _) => dequant_row(GgmlType::Q5_1, raw, e),
+            (RowFormat::Bf16, _) => dequant_row(GgmlType::BF16, raw, e),
             (RowFormat::F8(f8), _) => f8.decode(raw, e),
             (RowFormat::Nvfp4(fp4), Laid::Rows) => fp4.decode(raw, e),
             (RowFormat::Nvfp4(fp4), Laid::Planes) => {
@@ -139,17 +168,36 @@ impl RowFormat {
     /// [`RowFormat::decode`]'s refusals of `raw` alone, by the same names.
     fn check(&self, raw: &[u8], laid: Laid) -> Result<(), GpuError> {
         let values = self.values(laid, raw.len())?;
+        let named = |err: QuantError| GpuError::shape(WHAT, err.to_string());
         match (self, laid) {
-            (RowFormat::Iq4Nl, _) => Ok(()),
-            (RowFormat::F8(f8), _) => f8.check(raw),
-            (RowFormat::Nvfp4(fp4), Laid::Rows) => fp4.check(raw, values),
+            (RowFormat::Iq4Nl, _) | (RowFormat::Q8_0, _) | (RowFormat::Q5_1, _) => Ok(()),
+            (RowFormat::Bf16, _) => check_bf16(raw),
+            (RowFormat::F8(f8), _) => f8.check(raw).map_err(named),
+            (RowFormat::Nvfp4(fp4), Laid::Rows) => fp4.check(raw, values).map_err(named),
             (RowFormat::Nvfp4(fp4), Laid::Planes) => {
                 let (codes, scales) = raw.split_at(values / 2);
-                fp4.check_planes(codes, scales, values)
+                fp4.check_planes(codes, scales, values).map_err(named)
             }
         }
-        .map_err(|err| GpuError::shape(WHAT, err.to_string()))
     }
+}
+
+/// `raw`'s BF16 values ([`RowFormat::Bf16`], whole values by
+/// [`RowFormat::values`]) all finite: the first with an exponent of all ones,
+/// a NaN or an infinity, is refused by its index and bits, as
+/// [`E4m3Rows::check`] refuses E4M3's NaN; a decode of the span writes no
+/// value before it.
+fn check_bf16(raw: &[u8]) -> Result<(), GpuError> {
+    for (at, c) in raw.as_chunks::<2>().0.iter().enumerate() {
+        let bits = u16::from_le_bytes(*c);
+        if bits & 0x7F80 == 0x7F80 {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("bf16 value {at} is bits {bits:#06x}, a NaN or an infinity"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The value of FP4 code byte `q`'s low nibble then its high under half scale
@@ -284,6 +332,81 @@ mod row_kernels {
         }
     }
 
+    /// Block `b` of Q8_0 rows (34 bytes: the f16 scale `d`, then 32 i8
+    /// codes) decoded into `e[at + 32b ..]` as `gguf::quant::dequant_row`
+    /// decodes it: value `i` the code `q` as f32 times `d` widened to f32,
+    /// the product rounded once.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (raw.len() >= 34 * blocks, e.len() >= at + 32 * blocks)
+    )]
+    pub fn rows_q8_0(raw: &[u8], blocks: u32, at: u32, mut e: DisjointSlice<f32>) {
+        let b = thread::index_1d().get();
+        if b >= blocks as usize {
+            return;
+        }
+        let (src, base) = (34 * b, at as usize + 32 * b);
+        // SAFETY: bytes 34b .. 34b + 34 lie in raw (34·blocks bytes) by the
+        // launch contract.
+        let byte = |i: usize| u32::from(unsafe { *raw.get_unchecked(src + i) });
+        let d = crate::cores::half_to_f32((byte(0) | (byte(1) << 8)) as u16);
+        for i in 0..32 {
+            ::cuda_device::thread::__unroll_config::<0>();
+            // SAFETY: code byte 34b + 2 + i < 34·blocks lies in raw by the
+            // launch contract.
+            let q = unsafe { *raw.get_unchecked(src + 2 + i) };
+            // SAFETY: value at + 32b + i lies below at + 32·blocks in e by
+            // the launch contract; thread b alone writes its block's 32
+            // values.
+            unsafe { *e.get_unchecked_mut(base + i) = mul_rn_f32(f32::from(q as i8), d) };
+        }
+    }
+
+    /// Block `b` of Q5_1 rows (24 bytes: the f16 scale `d`, the f16 offset
+    /// `m`, the u32 `qh` of the codes' fifth bits, then 16 code bytes)
+    /// decoded into `e[at + 32b ..]` as `gguf::quant::dequant_row` decodes
+    /// it: value `j` the low nibble of code byte `j` with bit `j` of `qh` as
+    /// its fifth bit, value `16 + j` the high nibble with bit `16 + j`, each
+    /// `fma(code, d, m)`: code times scale plus offset, one rounding, as the
+    /// host's `mul_add` (the product is exact, so the sum alone rounds).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (raw.len() >= 24 * blocks, e.len() >= at + 32 * blocks)
+    )]
+    pub fn rows_q5_1(raw: &[u8], blocks: u32, at: u32, mut e: DisjointSlice<f32>) {
+        let b = thread::index_1d().get();
+        if b >= blocks as usize {
+            return;
+        }
+        let (src, base) = (24 * b, at as usize + 32 * b);
+        // SAFETY: bytes 24b .. 24b + 8 lie in raw (24·blocks bytes) by the
+        // launch contract.
+        let byte = |i: usize| u32::from(unsafe { *raw.get_unchecked(src + i) });
+        let d = crate::cores::half_to_f32((byte(0) | (byte(1) << 8)) as u16);
+        let m = crate::cores::half_to_f32((byte(2) | (byte(3) << 8)) as u16);
+        let qh = byte(4) | (byte(5) << 8) | (byte(6) << 16) | (byte(7) << 24);
+        for j in 0..16 {
+            ::cuda_device::thread::__unroll_config::<0>();
+            // SAFETY: code byte 24b + 8 + j < 24·blocks lies in raw by the
+            // launch contract.
+            let q = unsafe { *raw.get_unchecked(src + 8 + j) };
+            let lo = u32::from(q & 0x0f) | (((qh >> j) << 4) & 0x10);
+            let hi = u32::from(q >> 4) | ((qh >> (j + 12)) & 0x10);
+            // SAFETY: value at + 32b + j lies below at + 32·blocks in e by
+            // the launch contract; thread b alone writes its block's 32
+            // values.
+            unsafe { *e.get_unchecked_mut(base + j) = fma_rn_f32(lo as f32, d, m) };
+            // SAFETY: value at + 32b + 16 + j, likewise.
+            unsafe { *e.get_unchecked_mut(base + 16 + j) = fma_rn_f32(hi as f32, d, m) };
+        }
+    }
+
     /// Value `i` of F8 rows (one E4M3FN byte a value) decoded into `e[at + i]`
     /// as `gguf::quant::E4m3Rows` decodes it: the byte's value (MXFP8's byte
     /// rule, [`Mxfp8Bytes::value`], exact) times the tensor scale, rounded
@@ -308,6 +431,31 @@ mod row_kernels {
         // alone writes it.
         unsafe { *e.get_unchecked_mut(at as usize + i) = v };
     }
+
+    /// Value `i` of BF16 rows (a u16 a value, little-endian) decoded into
+    /// `e[at + i]` as `gguf::quant::dequant_row` decodes it: the 16 bits as
+    /// the high half of an f32, exact. The host refused the NaNs and
+    /// infinities first ([`RowKernels::enqueue`]).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (raw.len() >= 2 * n, e.len() >= at + n)
+    )]
+    pub fn rows_bf16(raw: &[u8], n: u32, at: u32, mut e: DisjointSlice<f32>) {
+        let i = thread::index_1d().get();
+        if i >= n as usize {
+            return;
+        }
+        // SAFETY: bytes 2i and 2i + 1 lie in raw (2·n bytes) by the launch
+        // contract.
+        let byte = |k: usize| u32::from(unsafe { *raw.get_unchecked(k) });
+        let bits = (byte(2 * i) | (byte(2 * i + 1) << 8)) as u16;
+        // SAFETY: at + i < at + n lies in e by the launch contract; thread i
+        // alone writes it.
+        unsafe { *e.get_unchecked_mut(at as usize + i) = f32::from_bits(u32::from(bits) << 16) };
+    }
 }
 
 /// The loaded row decode module. Owns no stream: each enqueue takes the
@@ -328,12 +476,12 @@ impl RowKernels {
     /// `raw`, a read's rows of `format` laid as `laid`, decoded into the
     /// values of `e` from value `at` on, through `staging`, which receives
     /// the bytes as read: one copy and one launch (a thread a unit: an
-    /// NVFP4 group, an IQ4_NL block, an F8 value) for the read, or, for
-    /// rows past `staging`, one of each for every part of whole units it
-    /// holds, in order on `stream`. Planes are one copy: planes past
-    /// `staging` are refused. The rows' refusals ([`RowFormat::decode`]'s)
-    /// are made before anything is enqueued. The copies are from pageable
-    /// memory: `raw` is free once this returns.
+    /// NVFP4 group, an IQ4_NL, Q8_0 or Q5_1 block, an F8 or BF16 value) for
+    /// the read, or, for rows past `staging`, one of each for every part of
+    /// whole units it holds, in order on `stream`. Planes are one copy:
+    /// planes past `staging` are refused. The rows' refusals
+    /// ([`RowFormat::decode`]'s) are made before anything is enqueued. The
+    /// copies are from pageable memory: `raw` is free once this returns.
     pub fn enqueue(
         &self,
         stream: &CudaStream,
@@ -399,6 +547,18 @@ impl RowKernels {
                 (RowFormat::Iq4Nl, _) => {
                     let prep = self.module.prepare_rows_iq4nl(cfg)?;
                     self.module.rows_iq4nl(stream, &prep, staging, n, from, e)?;
+                }
+                (RowFormat::Q8_0, _) => {
+                    let prep = self.module.prepare_rows_q8_0(cfg)?;
+                    self.module.rows_q8_0(stream, &prep, staging, n, from, e)?;
+                }
+                (RowFormat::Q5_1, _) => {
+                    let prep = self.module.prepare_rows_q5_1(cfg)?;
+                    self.module.rows_q5_1(stream, &prep, staging, n, from, e)?;
+                }
+                (RowFormat::Bf16, _) => {
+                    let prep = self.module.prepare_rows_bf16(cfg)?;
+                    self.module.rows_bf16(stream, &prep, staging, n, from, e)?;
                 }
                 (RowFormat::F8(f8), _) => {
                     let prep = self.module.prepare_rows_f8(cfg)?;

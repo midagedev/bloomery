@@ -96,8 +96,9 @@
 //! The PLE rows are the host's: each position's n-gram hash
 //! (`engram::Hash::ple_rows_into`) names 16 rows of the table, which stays in
 //! the file; they are copied to the arena as the file holds them and decoded
-//! there (IQ4_NL rows, bloomery's F8 and NVFP4 rows at the table's scale,
-//! [`crate::rows`]) into the position's 2,560 values ahead of the step. The
+//! there (IQ4_NL, Q8_0, Q5_1 and BF16 rows, bloomery's F8 and NVFP4 rows at
+//! the table's scale, [`crate::rows`]) into the position's 2,560 values
+//! ahead of the step. The
 //! hash's history is the sequence's: a step at any position other than the
 //! next is refused by name, and `reset` starts a new one.
 //!
@@ -877,15 +878,16 @@ impl PleRows {
 }
 
 impl PleHost {
-    /// The table `per_layer_token_embd` of `file`, IQ4_NL rows or bloomery's
-    /// F8 or NVFP4 rows with the table's scale (`per_layer_token_embd.scale`, read by
-    /// [`tensor_scales`]) of the hash's width, and the hash from the first
-    /// shard's keys, for calls of up to
-    /// `cap` positions, read from `tier` — the plan's
+    /// The table `per_layer_token_embd` of `file`: IQ4_NL, Q8_0, Q5_1 or
+    /// BF16 rows, or bloomery's F8 or NVFP4 rows with the table's scale
+    /// (`per_layer_token_embd.scale`, read by [`tensor_scales`]), of the
+    /// hash's width, and the hash from the first shard's keys, for calls of
+    /// up to `cap` positions, read from `tier` — the plan's
     /// ([`Plan::row_tier`]): the host, or the NVMe tier through its reader
     /// ([`RowRead`]); any other tier is refused by name. A checkpoint
     /// folder's table (`file` its header) is read from its stored value and
-    /// optional block-scale planes, from the NVMe tier alone. Load-time only.
+    /// optional block-scale planes, from the NVMe tier alone, and is F8 or
+    /// NVFP4 rows alone: any other type is refused by name. Load-time only.
     fn new(
         file: Arc<Split>,
         stored: Option<&StoredRows>,
@@ -923,13 +925,15 @@ impl PleHost {
             .and_then(|s| s.first().copied())
             .ok_or_else(|| refuse("a scale beside its rows")),
         };
-        let format = match (info.ty, stored) {
-            (GgmlType::IQ4_NL, Some(_)) => None,
-            (ty, _) => RowFormat::of(ty, scale)?,
+        // A checkpoint folder stores F8 and NVFP4 rows alone: every other type is refused before
+        // its scale is asked for.
+        let format = match stored {
+            Some(_) if !matches!(info.ty, GgmlType::F8E4M3_ROWS | GgmlType::NVFP4_ROWS) => None,
+            _ => RowFormat::of(info.ty, scale)?,
         };
         let Some(format) = format else {
             return Err(match stored {
-                None => refuse("IQ4_NL, F8 or NVFP4 rows"),
+                None => refuse("IQ4_NL, Q8_0, Q5_1, BF16, F8 or NVFP4 rows"),
                 Some(_) => refuse("F8 or NVFP4 rows where a checkpoint folder stores them"),
             });
         };
@@ -8587,10 +8591,11 @@ mod tests {
     }
 
     /// The PLE host decodes the rows the hash names by the table's type: an
-    /// IQ4_NL table as `dequant_row` does, tables in bloomery's F8 and NVFP4
-    /// rows as `E4m3Rows` and `Nvfp4Rows` at the scale beside them, each row
-    /// at its place in the position's values. An F8 or NVFP4 table without
-    /// its scale is refused by name.
+    /// IQ4_NL, Q8_0, Q5_1 or BF16 table as `dequant_row` does, tables in
+    /// bloomery's F8 and NVFP4 rows as `E4m3Rows` and `Nvfp4Rows` at the
+    /// scale beside them, each row at its place in the position's values.
+    /// An F8 or NVFP4 table without its scale, and a table of any other type,
+    /// are refused by name.
     #[test]
     fn ple_rows_decode_by_the_tables_type() {
         let f8: Vec<u8> = (0..80 * 160u32)
@@ -8609,11 +8614,38 @@ mod tests {
                 [0x30 + (g % 16) as u8].into_iter().chain(qs)
             })
             .collect();
+        // A Q8_0 block: d = 1, then 32 codes. A Q5_1 block: d = 1, m = -2,
+        // fifth bits 0x7fff8000, then 16 code bytes.
+        let q8: Vec<u8> = (0..80 * 5u32)
+            .flat_map(|blk| {
+                let qs = (0..32u32).map(move |i| ((blk * 31 + i * 7) % 256) as u8);
+                [0x00, 0x3c].into_iter().chain(qs)
+            })
+            .collect();
+        let q5: Vec<u8> = (0..80 * 5u32)
+            .flat_map(|blk| {
+                let qs = (0..16u32).map(move |j| ((blk * 23 + j * 11) % 256) as u8);
+                [0x00, 0x3c, 0x00, 0xc0, 0x00, 0x80, 0xff, 0x7f]
+                    .into_iter()
+                    .chain(qs)
+            })
+            .collect();
+        // BF16 values below 0x7f80, every fifth one negative: finite, with
+        // subnormals and a negative zero among them.
+        let bf16: Vec<u8> = (0..80 * 160u32)
+            .flat_map(|i| {
+                let v = ((i * 37) % 0x7f80) as u16 | if i % 5 == 0 { 0x8000u16 } else { 0 };
+                v.to_le_bytes()
+            })
+            .collect();
         let tokens = [7u32, 3, 9, 2];
         for (ty, table, row_bytes) in [
             (GgmlType::F8E4M3_ROWS.as_u32(), &f8, 160),
             (GgmlType::NVFP4_ROWS.as_u32(), &fp4, 90),
             (GgmlType::IQ4_NL.as_u32(), &iq4, 90),
+            (GgmlType::Q8_0.as_u32(), &q8, 170),
+            (GgmlType::Q5_1.as_u32(), &q5, 120),
+            (GgmlType::BF16.as_u32(), &bf16, 320),
         ] {
             let mut host = ple_host(ty, table, Some(0.375), tokens.len()).unwrap();
             host.fill(0, &tokens).unwrap();
@@ -8622,12 +8654,10 @@ mod tests {
             for (i, &row) in host.ids[..host.named].iter().enumerate() {
                 let src = &table[row as usize * row_bytes..][..row_bytes];
                 let mut want = [0.0f32; 160];
-                if ty == GgmlType::IQ4_NL.as_u32() {
-                    dequant_row(GgmlType::IQ4_NL, src, &mut want).unwrap();
-                } else if ty == GgmlType::NVFP4_ROWS.as_u32() {
-                    Nvfp4Rows::new(0.375).decode(src, &mut want).unwrap();
-                } else {
-                    E4m3Rows::new(0.375).decode(src, &mut want).unwrap();
+                match GgmlType::from_u32(ty) {
+                    GgmlType::NVFP4_ROWS => Nvfp4Rows::new(0.375).decode(src, &mut want).unwrap(),
+                    GgmlType::F8E4M3_ROWS => E4m3Rows::new(0.375).decode(src, &mut want).unwrap(),
+                    file_ty => dequant_row(file_ty, src, &mut want).unwrap(),
                 }
                 let got = &e[i * 160..][..160];
                 assert!(
@@ -8649,6 +8679,49 @@ mod tests {
                 e.to_string()
                     .contains("per_layer_token_embd.scale is not in the file"),
                 "{e}"
+            );
+        }
+        // A Q4_0 table opens as no row format: refused by name, the types taken named.
+        let e = ple_host(GgmlType::Q4_0.as_u32(), &[0u8; 80 * 90], None, 1)
+            .err()
+            .expect("a Q4_0 table");
+        assert!(
+            e.to_string()
+                .contains("IQ4_NL, Q8_0, Q5_1, BF16, F8 or NVFP4 rows"),
+            "{e}"
+        );
+    }
+
+    /// A BF16 table holding an infinity or a NaN in every row decodes no row:
+    /// the gathered rows are refused by the value's index and bits, as an
+    /// E4M3 NaN is, and no value of the span is written.
+    #[test]
+    fn a_bf16_table_s_nan_or_infinity_is_refused_by_name() {
+        let table = |bad: u16, at: u32| -> Vec<u8> {
+            (0..80 * 160u32)
+                .flat_map(|i| {
+                    let v = if i % 160 == at { bad } else { 0x3f80 };
+                    v.to_le_bytes()
+                })
+                .collect()
+        };
+        for (bad, at) in [(0x7f80u16, 3u32), (0x7fc0, 77), (0xff80, 0)] {
+            let mut host = ple_host(GgmlType::BF16.as_u32(), &table(bad, at), None, 4).unwrap();
+            host.fill(0, &[7, 3]).unwrap();
+            let (raw, laid) = host.src.read(&host.ids[..host.named]).unwrap();
+            let mut e = vec![0.0f32; 2 * host.hidden];
+            let err = host
+                .format
+                .decode(raw, laid, &mut e)
+                .expect_err("a NaN or an infinity in every row");
+            let err = err.to_string();
+            assert!(
+                err.contains(&format!("bf16 value {at} is bits {bad:#06x}")),
+                "{err}"
+            );
+            assert!(
+                e.iter().all(|&v| v.to_bits() == 0),
+                "no value of the refused span is written"
             );
         }
     }
@@ -8683,7 +8756,7 @@ mod tests {
             scale: 0.375,
         };
         let open = |ty: GgmlType, tier| {
-            let row = if ty == GgmlType::F8E4M3_ROWS { 160 } else { 90 };
+            let row = 160 / ty.blck_size().unwrap() as usize * ty.type_size().unwrap() as usize;
             let layout = ple_layout(ty.as_u32(), 80 * row, true);
             let header = Split::header_only(dir.clone(), &layout).unwrap();
             PleHost::new(Arc::new(header), Some(&stored), 16, 2560, 8, tier)
@@ -8704,10 +8777,27 @@ mod tests {
                     .zip(&want_e)
                     .all(|(g, w)| g.to_bits() == w.to_bits())
         );
+        // A folder's table is F8 or NVFP4 rows alone: every other type a file may hold is
+        // refused by name.
         for (ty, tier, need) in [
             (GgmlType::F8E4M3_ROWS, Device::Host, "on the NVMe tier"),
             (
                 GgmlType::IQ4_NL,
+                Device::Nvme,
+                "F8 or NVFP4 rows where a checkpoint",
+            ),
+            (
+                GgmlType::Q8_0,
+                Device::Nvme,
+                "F8 or NVFP4 rows where a checkpoint",
+            ),
+            (
+                GgmlType::Q5_1,
+                Device::Nvme,
+                "F8 or NVFP4 rows where a checkpoint",
+            ),
+            (
+                GgmlType::BF16,
                 Device::Nvme,
                 "F8 or NVFP4 rows where a checkpoint",
             ),

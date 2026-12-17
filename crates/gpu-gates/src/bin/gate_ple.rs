@@ -41,12 +41,17 @@
 //! 9. `rows`: the row decode (`bloomery_gpu::rows`) over a 4,096-position
 //!    ubatch of each layout (NVFP4 planes and NVFP4 rows over every UE4M3
 //!    scale byte, IQ4_NL blocks over random f16 scales, F8 rows over every
-//!    byte but E4M3's NaNs, through a staging that takes them in parts), at
-//!    a unit and at a small tensor scale and from a position past the
-//!    first, is the host decode (`RowFormat::decode`) bit for bit, the
-//!    values before that position untouched; planes past the staging, an
-//!    undefined scale byte, an E4M3 NaN past the first part and a value past
-//!    f32's range are refused by name before the launch, `e` as it was.
+//!    byte but E4M3's NaNs, Q8_0 and Q5_1 blocks whose f16 scales cover zero,
+//!    a negative zero, the smallest subnormal and the largest, Q5_1 a negative
+//!    offset and the largest and smallest 5-bit codes, BF16 values with a
+//!    negative zero, subnormals and the largest finite values, through a
+//!    staging that takes them in parts), at a unit and at a small tensor scale
+//!    and from a position past the first, is the host decode
+//!    (`RowFormat::decode`) bit for bit, the values before that position
+//!    untouched; planes past the staging, planes of another row type, an
+//!    undefined scale byte, an E4M3 NaN past the first part, a BF16 NaN past
+//!    the first part and a value past f32's range are refused by name before
+//!    the launch, `e` as it was.
 //! 10. `shape`: every entry compiles with no local depot.
 
 #[cfg(feature = "gpu")]
@@ -371,7 +376,10 @@ mod gate {
             "rows_nvfp4_planes",
             "rows_nvfp4",
             "rows_iq4nl",
+            "rows_q8_0",
+            "rows_q5_1",
             "rows_f8",
+            "rows_bf16",
         ])?);
         let pass = failed == 0;
         println!(
@@ -935,11 +943,106 @@ mod gate {
                 b => b,
             })
             .collect();
-        // Half the rows' bytes: the F8 rows go up in two parts.
+        // A block's f16 scale by block: zero, the largest finite, the smallest subnormal, a
+        // negative subnormal, a negative zero, a negative largest finite, then pseudo-random
+        // over the finite f16s (`iq4`'s rule).
+        let scale_of = |b: usize| match b {
+            0 => 0x0000,
+            1 => 0x7BFF,
+            2 => 0x0001,
+            3 => 0x8001,
+            4 => 0x8000,
+            5 => 0xFBFF,
+            _ => {
+                let d = (b as u16).wrapping_mul(40_503);
+                if d & 0x7C00 == 0x7C00 { d & 0x83FF } else { d }
+            }
+        };
+        let mut q8 = Vec::with_capacity(values / 32 * 34);
+        let mut q5 = Vec::with_capacity(values / 32 * 24);
+        let mut bf16 = Vec::with_capacity(2 * values);
+        for b in 0..values / 32 {
+            // Q8_0: the scale, then 32 codes, the first blocks' the smallest and the largest.
+            q8.extend_from_slice(&scale_of(b).to_le_bytes());
+            for i in 0..32 {
+                let q = match i {
+                    0..=3 if b < 2 => [0x80, 0x7F, 0xFF, 0x01][i],
+                    _ => byte(),
+                };
+                q8.push(q);
+            }
+            // Q5_1: a zero scale, the largest scale over a negative zero offset, subnormals
+            // under negative offsets, a negative zero scale, a subnormal scale under a negative
+            // offset, then two pseudo-random scales; the largest code (31) in block 1 over the
+            // largest scale and the smallest (0) in block 2.
+            let (d, m) = match b {
+                0 => (0x0000, 0x3c00),
+                1 => (0x7bff, 0x8000),
+                2 => (0x0001, 0x8001),
+                3 => (0x8001, 0xfbff),
+                4 => (0x8000, 0x0000),
+                5 => (0x0001, 0xc000),
+                _ => (scale_of(b), scale_of(b + 1009)),
+            };
+            let qh = match b {
+                1 | 3 => u32::MAX,
+                2 => 0,
+                _ => (0..4).fold(0u32, |w, _| (w << 8) | u32::from(byte())),
+            };
+            q5.extend_from_slice(&d.to_le_bytes());
+            q5.extend_from_slice(&m.to_le_bytes());
+            q5.extend_from_slice(&qh.to_le_bytes());
+            for j in 0..16 {
+                let q = match (b, j) {
+                    (1, 0) => 0xFF,
+                    (2, 0) => 0x00,
+                    (3, 0) => 0xF0,
+                    _ => byte(),
+                };
+                q5.push(q);
+            }
+            // BF16: a negative zero, the smallest and the largest subnormals and their negatives,
+            // the smallest normal, the largest finite and its negative, 1; then seeded finite
+            // values.
+            for i in 0..32 {
+                let v = match i {
+                    0..=7 if b == 0 => [
+                        0x8000, 0x0001, 0x807F, 0x007F, 0x0080, 0x7F7F, 0xFF7F, 0x3F80,
+                    ][i],
+                    _ => {
+                        let v = (u16::from(byte()) << 8) | u16::from(byte());
+                        if v & 0x7F80 == 0x7F80 { v ^ 0x0800 } else { v }
+                    }
+                };
+                bf16.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        // 9 bytes a 16 values of staging: the NVFP4 and IQ4_NL rows whole; the F8, Q5_1, Q8_0
+        // and BF16 rows go up in parts.
         let mut staging = DeviceBuffer::<u8>::zeroed(s, 9 * groups)?;
         let at = 3 * ROW;
         let mut e = DeviceBuffer::<f32>::zeroed(s, at + values)?;
         let mut out = Vec::new();
+        // The card's decode of one read against the host's, `e` reset to -1 first so the values
+        // before `at` are checked untouched; `scale`, the tensor scale the line names.
+        let mut decoded = |what: &str,
+                           format: &RowFormat,
+                           laid: Laid,
+                           raw: &[u8],
+                           scale: Option<f32>|
+         -> Result<bool, GateError> {
+            let mut want = vec![-1.0f32; at + values];
+            format.decode(raw, laid, &mut want[at..])?;
+            e.copy_from_host(s, &vec![-1.0f32; at + values])?;
+            k.enqueue(s, (format, laid, raw), &mut staging, &mut e, at)?;
+            let pass = bits_equal(&e.to_host_vec(s)?, &want);
+            let scale = scale.map_or_else(String::new, |scale| format!(" scale={scale:e}"));
+            println!(
+                "rows {what}{scale} values={values} at={at} bits={pass} {}",
+                verdict(pass)
+            );
+            Ok(pass)
+        };
         for scale in [1.0f32, f32::from_bits(0x380B_6DB7)] {
             let cases: [(&str, RowFormat, Laid, &[u8]); 4] = [
                 (
@@ -963,17 +1066,16 @@ mod gate {
                 ),
             ];
             for (what, format, laid, raw) in cases {
-                let mut want = vec![-1.0f32; at + values];
-                format.decode(raw, laid, &mut want[at..])?;
-                e.copy_from_host(s, &vec![-1.0f32; at + values])?;
-                k.enqueue(s, (&format, laid, raw), &mut staging, &mut e, at)?;
-                let pass = bits_equal(&e.to_host_vec(s)?, &want);
-                println!(
-                    "rows {what} scale={scale:e} values={values} at={at} bits={pass} {}",
-                    verdict(pass)
-                );
-                out.push(pass);
+                out.push(decoded(what, &format, laid, raw, Some(scale))?);
             }
+        }
+        // The types with no tensor scale, once.
+        for (what, format, raw) in [
+            ("q8_0 rows", RowFormat::Q8_0, q8.as_slice()),
+            ("q5_1 rows", RowFormat::Q5_1, q5.as_slice()),
+            ("bf16 rows", RowFormat::Bf16, bf16.as_slice()),
+        ] {
+            out.push(decoded(what, &format, Laid::Rows, raw, None)?);
         }
         let before = e.to_host_vec(s)?;
         let mut short = DeviceBuffer::<u8>::zeroed(s, 9 * groups - 9)?;
@@ -1030,6 +1132,24 @@ mod gate {
         nan[6_000_000] = 0xFF;
         let f8_rows = RowFormat::F8(Box::new(E4m3Rows::new(1.0)));
         out.push(refused(f8_rows, Laid::Rows, &nan, &mut staging, "6000000")?);
+        // A BF16 NaN (0x7fc0) past the BF16 rows' first part, likewise; planes of a row type
+        // that has none.
+        let mut bad = bf16;
+        bad[2 * 6_000_000..][..2].copy_from_slice(&[0xc0, 0x7f]);
+        out.push(refused(
+            RowFormat::Bf16,
+            Laid::Rows,
+            &bad,
+            &mut staging,
+            "bf16 value 6000000",
+        )?);
+        out.push(refused(
+            RowFormat::Q8_0,
+            Laid::Planes,
+            &q8,
+            &mut staging,
+            "other than NVFP4",
+        )?);
         Ok(out)
     }
 

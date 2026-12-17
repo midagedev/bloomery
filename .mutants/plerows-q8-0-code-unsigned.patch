@@ -1,0 +1,13 @@
+diff --git a/crates/gpu/src/rows.rs b/crates/gpu/src/rows.rs
+index 1111111..2222222 100644
+--- a/crates/gpu/src/rows.rs
++++ b/crates/gpu/src/rows.rs
+@@ -361,7 +361,7 @@ mod row_kernels {
+             // SAFETY: value at + 32b + i lies below at + 32·blocks in e by
+             // the launch contract; thread b alone writes its block's 32
+             // values.
+-            unsafe { *e.get_unchecked_mut(base + i) = mul_rn_f32(f32::from(q as i8), d) };
++            unsafe { *e.get_unchecked_mut(base + i) = mul_rn_f32(f32::from(q), d) };
+         }
+     }
+ 

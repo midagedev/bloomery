@@ -1,0 +1,13 @@
+diff --git a/crates/gpu/src/rows.rs b/crates/gpu/src/rows.rs
+index 1111111..2222222 100644
+--- a/crates/gpu/src/rows.rs
++++ b/crates/gpu/src/rows.rs
+@@ -397,7 +397,7 @@ mod row_kernels {
+             // launch contract.
+             let q = unsafe { *raw.get_unchecked(src + 8 + j) };
+             let lo = u32::from(q & 0x0f) | (((qh >> j) << 4) & 0x10);
+-            let hi = u32::from(q >> 4) | ((qh >> (j + 12)) & 0x10);
++            let hi = u32::from(q >> 4) | ((qh >> (j + 13)) & 0x10);
+             // SAFETY: value at + 32b + j lies below at + 32·blocks in e by
+             // the launch contract; thread b alone writes its block's 32
+             // values.

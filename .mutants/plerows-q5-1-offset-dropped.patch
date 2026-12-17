@@ -1,0 +1,14 @@
+diff --git a/crates/gpu/src/rows.rs b/crates/gpu/src/rows.rs
+index 1111111..2222222 100644
+--- a/crates/gpu/src/rows.rs
++++ b/crates/gpu/src/rows.rs
+@@ -401,7 +401,8 @@ mod row_kernels {
+             // SAFETY: value at + 32b + j lies below at + 32·blocks in e by
+             // the launch contract; thread b alone writes its block's 32
+             // values.
+-            unsafe { *e.get_unchecked_mut(base + j) = fma_rn_f32(lo as f32, d, m) };
++            // mutant plerows-q5-1-offset-dropped: the offset dropped.
++            unsafe { *e.get_unchecked_mut(base + j) = mul_rn_f32(lo as f32, d) };
+             // SAFETY: value at + 32b + 16 + j, likewise.
+             unsafe { *e.get_unchecked_mut(base + 16 + j) = fma_rn_f32(hi as f32, d, m) };
+         }
