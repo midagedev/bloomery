@@ -573,6 +573,48 @@ impl PlanInputs {
         }
     }
 
+    /// The plan's terms of the hint of where the card stops holding one slot's K/V under the
+    /// default f16 cache and under q8_0 ([`slots::KvSpillTerms`]) for the `plan` this load runs:
+    /// `slots` resident sequences of `ctx` positions, `format_set` the user's own choice of cache
+    /// format. The loaded card gives the free bytes and whether its room holds for the pooled
+    /// keys' growth ([`slots::KvSpillTerms::hint`]), which then answers `None` where there is
+    /// nothing to say: the backing is not `spill` or no floor is in force, the user chose the
+    /// format, or f16 holds the whole context. `None` here where the layout declares no rooms (a
+    /// file without the selector) or the placement is not one card holding every layer with a
+    /// card of its own (several cards, a tier or a unified pool: the room's free bytes are
+    /// another card's there). q8_0 is priced against the same free bytes, not a plan of its own.
+    ///
+    /// # Errors
+    ///
+    /// The page a host-capable room takes unread ([`PlanInputs::kv_host_page`]).
+    pub fn kv_spill_terms(
+        &self,
+        plan: &Plan<'_>,
+        (ctx, slots): (u64, u64),
+        format_set: bool,
+    ) -> Result<Option<slots::KvSpillTerms>, PlacementError> {
+        let [card] = plan.machine.cards.as_slice() else {
+            return Ok(None);
+        };
+        if !plan.machine.tiers.is_empty() || plan.machine.unified().is_some() {
+            return Ok(None);
+        }
+        let (as_f16, as_q8) = (self.kv.in_format(false), self.kv.in_format(true));
+        let (Some(f16), Some(q8)) = (as_f16.rooms(), as_q8.rooms()) else {
+            return Ok(None);
+        };
+        Ok(Some(slots::KvSpillTerms {
+            f16: f16.times(slots),
+            q8: q8.times(slots),
+            floor: plan.kv_floor,
+            ctx,
+            host: plan.kv_host,
+            format_set,
+            margin_bytes: card.margin_bytes,
+            page: self.kv_host_page_of()?,
+        }))
+    }
+
     /// `machine`'s cards with the page rounding of room-backed stores reserved, each card its own
     /// ([`PlanInputs::card_room_padding`] over the layers it holds; the draft's planes on the
     /// first): what every plan of a load that backs its stores by room counts before admission.
@@ -2956,6 +2998,16 @@ impl KvLayout {
         if q8 { self.in_q8() } else { self }
     }
 
+    /// The same layout with an attention layer's K/V planes in q8_0's layout when `q8`, in f16's
+    /// otherwise, whichever the layout is in now: the two formats' rooms side by side.
+    #[must_use]
+    pub fn in_format(&self, q8: bool) -> KvLayout {
+        let mut layout = self.clone();
+        layout.q8 = q8;
+        layout.rooms = layout.rooms_of();
+        layout
+    }
+
     /// Whether an attention layer's K/V planes are in q8_0's layout
     /// ([`KvLayout::in_q8`]): the format the load's stores allocate.
     #[must_use]
@@ -5146,6 +5198,79 @@ mod tests {
             &over,
             PlaceError::Placement(PlacementError::KvHostOverHost { bytes, .. }) if *bytes == past_floor
         ));
+    }
+
+    /// The hint of where the card stops holding a slot's K/V ([`super::PlanInputs::kv_spill_terms`])
+    /// reads the plan's own terms: on a card with no free byte the card holds the floor alone in
+    /// either cache format, and the host bytes at the slot's context are exactly the plan's own
+    /// charge for the pages past the floor (`kv_host_bytes`, the same [`kv_host_room`] sum); fewer
+    /// free bytes, or a room that holds for the pooled keys, never add positions; q8_0 holds at
+    /// least what f16 holds. No hint where the user set the format, where the backing is `off` or
+    /// `all`, or where no floor is in force. The layout the plan counts is f16 unless the cache
+    /// format moved it: the default is the f16 the hint describes.
+    ///
+    /// FAIL-first: terms that read the q8_0 layout for f16 (`in_format(true)` for both) move the
+    /// first hint's host bytes off the plan's charge.
+    #[test]
+    fn the_kv_hint_reads_the_plans_terms() {
+        use crate::placement::{Machine, Plan, PlanLevers};
+        use bloomery_levers::KvHost;
+
+        fn plan<'a>(
+            inputs: &'a super::PlanInputs,
+            machine: &'a Machine,
+            host: KvHost,
+            floor: Option<u64>,
+        ) -> Plan<'a> {
+            let levers = PlanLevers {
+                kv_host: host,
+                kv_floor: floor,
+                ..PlanLevers::default()
+            };
+            inputs
+                .plan_with(machine, (65_536, 8), &levers, super::Experts::Card)
+                .expect("the plan")
+        }
+        let (inputs, machine) = kv_host_fixture("q4x-kvhint");
+        assert!(!inputs.kv.is_q8(), "the default cache is f16");
+        let hint_of = |plan: &Plan<'_>, free: u64, set: bool, hold: bool| {
+            inputs
+                .kv_spill_terms(plan, (65_536, 1), set)
+                .expect("the page was read")
+                .expect("one card with rooms")
+                .hint(free, hold)
+        };
+        let hint = |plan: &Plan<'_>, free: u64, set: bool| hint_of(plan, free, set, false);
+        let spill = plan(&inputs, &machine, KvHost::Spill, Some(4_096));
+        let none = hint(&spill, 0, false).expect("no free byte spills at the floor");
+        assert_eq!(none.ctx, 65_536);
+        assert_eq!(none.f16.positions, 4_096);
+        assert_eq!(none.q8.positions, 4_096);
+        assert_eq!(
+            none.f16.host_bytes, spill.host.kv_host_bytes,
+            "the host holds the plan's own pages past the floor"
+        );
+        let on = |free: u64| {
+            hint(&spill, free, false)
+                .map_or((65_536, 65_536), |h| (h.f16.positions, h.q8.positions))
+        };
+        let (plain, fewer) = (on(2 << 30), on(1 << 30));
+        assert!(fewer.0 <= plain.0, "fewer free bytes never add positions");
+        let held = hint_of(&spill, 2 << 30, false, true).map_or(65_536, |h| h.f16.positions);
+        assert!(
+            held <= plain.0,
+            "holding for the pooled keys never adds positions"
+        );
+        assert!(plain.1 >= plain.0, "q8_0 holds what f16 holds");
+        assert_eq!(hint(&spill, 0, true), None, "the user set the format");
+        for (host, floor, why) in [
+            (KvHost::Off, Some(4_096), "off"),
+            (KvHost::All, None, "all"),
+            (KvHost::Spill, None, "no floor in force"),
+        ] {
+            let held = plan(&inputs, &machine, host, floor);
+            assert_eq!(hint(&held, 0, false), None, "{why}");
+        }
     }
 
     /// A qwen4exp plan whose K/V pages under `spill` pass the host room reads as a short host, so

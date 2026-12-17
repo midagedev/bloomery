@@ -1,0 +1,11 @@
+--- a/crates/placement/src/slots.rs
++++ b/crates/placement/src/slots.rs
+@@ -268,7 +268,7 @@
+     let free = room.free_bytes;
+     let wanted = |at: u64| kv_host_room(rooms, at, Some(floor), KvHost::Spill, room.page);
+     let granted = |at: u64| {
+-        let grown = if room.hold_growth { ctx } else { at };
++        let grown = at;
+         let left = free.saturating_sub(card_growth(rooms, floor, grown));
+         card_budget::pages_before_margin(left, room.margin_bytes, room.page)
+             .saturating_mul(room.page)

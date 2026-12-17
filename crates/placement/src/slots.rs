@@ -12,6 +12,7 @@ use bloomery_levers::KvHost;
 use runtime::stores::{Class, PosLayout};
 
 use crate::placement::KvBytes;
+use crate::placement::card_budget;
 
 /// One sequence's per-layer stores on a load: the bytes each layer holds at
 /// a context, and how many layers the load runs, `0..count`. The count is a
@@ -194,6 +195,188 @@ pub fn kv_host_room(
     }
 }
 
+/// What the card leaves the K/V of a slot to grow into past the plan's floor, under `spill`: the
+/// terms [`kv_on_card`] reads, the loaded card's and the room's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvCardRoom {
+    /// The card's free bytes once the load has made its buffers, before a request: the reading
+    /// the room's pages are given from, the margin inside it. Not the plan's headroom, which
+    /// counts reserves a run does not make.
+    pub free_bytes: u64,
+    /// The free bytes a spill room keeps ([`Card::margin_bytes`]).
+    ///
+    /// [`Card::margin_bytes`]: crate::placement::Card::margin_bytes
+    pub margin_bytes: u64,
+    /// The page a host-capable room takes.
+    pub page: u64,
+    /// Whether a spill page also leaves free what the card-class buffers may still grow by, to the
+    /// slot's whole context (a load with no residency machine to give card bytes back, the room's
+    /// `CardKeep::hold_growth`): then the whole growth comes off the free bytes from the floor on,
+    /// not only what a position has reached.
+    pub hold_growth: bool,
+}
+
+/// Where the card stops holding a slot's K/V ([`kv_on_card`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvOnCard {
+    /// The positions of a slot the card holds: past them a page of a host-capable buffer is
+    /// backed on the host. The slot's whole context where the card holds it all.
+    pub positions: u64,
+    /// The host bytes the slots' pages hold once every slot reaches the context; 0 where the
+    /// card holds it all.
+    pub host_bytes: u64,
+}
+
+impl KvOnCard {
+    /// Whether the card holds a slot of `ctx` positions whole.
+    #[must_use]
+    pub fn holds(self, ctx: u64) -> bool {
+        self.positions >= ctx
+    }
+}
+
+/// The bytes the card-class buffers of `rooms` (the pooled keys, scanned whole every step: no
+/// page of them goes to the host) hold at `at` positions past what they held at the plan's
+/// `floor`: they grow on the card out of the same free bytes, beside the host-capable pages. Exact
+/// rows; the rounding of their own pages is under a page a run.
+fn card_growth(rooms: &PosLayout, floor: u64, at: u64) -> u64 {
+    let card_class = |positions: u64| {
+        (0..rooms.layers()).fold(0u64, |sum, layer| {
+            sum.saturating_add(
+                rooms
+                    .bytes(layer, positions)
+                    .saturating_sub(rooms.host_able(layer, positions)),
+            )
+        })
+    };
+    card_class(at).saturating_sub(card_class(floor.min(at)))
+}
+
+/// The positions of one slot the card holds of `rooms` (already times the slots, as
+/// [`kv_host_room`] reads them) before a page of a host-capable buffer is backed on the host,
+/// for a load whose plan read them at `floor` and a slot of `ctx` positions, under `spill`.
+///
+/// A page goes to the card while the free bytes the growth leaves (the card-class buffers' growth taken
+/// first, `card_growth`: to the position, or to the context where the room holds for it,
+/// [`KvCardRoom::hold_growth`]) keep the room's margin ([`card_budget::pages_before_margin`], the
+/// threshold the room applies page by page at run time), and to the host past it. The host
+/// bytes of the pages past the floor are [`kv_host_room`]'s, so this takes neither the bytes of a
+/// position nor the threshold from a second formula. The lowest-position page goes first, so
+/// the first position backed on the host is where the card's pages run out.
+#[must_use]
+pub fn kv_on_card(rooms: &PosLayout, (floor, ctx): (u64, u64), room: KvCardRoom) -> KvOnCard {
+    let free = room.free_bytes;
+    let wanted = |at: u64| kv_host_room(rooms, at, Some(floor), KvHost::Spill, room.page);
+    let granted = |at: u64| {
+        let grown = if room.hold_growth { ctx } else { at };
+        let left = free.saturating_sub(card_growth(rooms, floor, grown));
+        card_budget::pages_before_margin(left, room.margin_bytes, room.page)
+            .saturating_mul(room.page)
+    };
+    // The card's pages (`granted`) fall and the pages wanted (`wanted`) rise with the
+    // position, so the positions that fit are a prefix: bisect its end.
+    let fits = |at: u64| wanted(at) <= granted(at);
+    if fits(ctx) {
+        return KvOnCard {
+            positions: ctx,
+            host_bytes: 0,
+        };
+    }
+    let (mut held, mut past) = (floor.min(ctx), ctx);
+    while past - held > 1 {
+        let mid = held + (past - held) / 2;
+        if fits(mid) {
+            held = mid;
+        } else {
+            past = mid;
+        }
+    }
+    KvOnCard {
+        positions: held,
+        host_bytes: wanted(ctx).saturating_sub(granted(ctx)),
+    }
+}
+
+/// A slot whose f16 K/V spills inside its context: where the card stops holding it in each cache
+/// format ([`kv_spill_hint`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvSpill {
+    /// The slot's context.
+    pub ctx: u64,
+    /// Where the card stops holding the slot's K/V in the f16 layout.
+    pub f16: KvOnCard,
+    /// Where it stops holding it in the q8_0 layout, priced against the same free bytes the f16
+    /// load leaves: what q8_0's smaller floor would give back, and the experts a q8_0 plan would
+    /// re-spread, are not counted. An approximation, exact where the f16 plan already holds
+    /// every expert on the card.
+    pub q8: KvOnCard,
+}
+
+/// The terms of a load's hint ([`kv_spill_hint`]) that its plan gives, read before the load:
+/// the rooms in each layout (already times the slots), the floor, a slot's context, the backing,
+/// whether the user set the format, the room's margin and page. The loaded card gives the rest
+/// ([`KvSpillTerms::hint`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvSpillTerms {
+    /// The rooms in the f16 layout, times the slots.
+    pub f16: PosLayout,
+    /// The rooms in the q8_0 layout, times the slots.
+    pub q8: PosLayout,
+    /// The plan's floor, `None` where none is in force.
+    pub floor: Option<u64>,
+    /// A slot's context.
+    pub ctx: u64,
+    /// The planes' backing.
+    pub host: KvHost,
+    /// Whether the user set the cache format.
+    pub format_set: bool,
+    /// The free bytes a spill room keeps.
+    pub margin_bytes: u64,
+    /// The page a host-capable room takes.
+    pub page: u64,
+}
+
+impl KvSpillTerms {
+    /// The hint on a card with `free_bytes` free after the load, `hold_growth` whether its room
+    /// holds for the card-class growth ([`KvCardRoom::hold_growth`]).
+    #[must_use]
+    pub fn hint(&self, free_bytes: u64, hold_growth: bool) -> Option<KvSpill> {
+        kv_spill_hint(
+            (&self.f16, &self.q8),
+            (self.floor, self.ctx),
+            (self.host, self.format_set),
+            KvCardRoom {
+                free_bytes,
+                margin_bytes: self.margin_bytes,
+                page: self.page,
+                hold_growth,
+            },
+        )
+    }
+}
+
+/// What the default f16 cache costs on a card that cannot hold a slot's K/V whole, or `None`:
+/// where the card stops holding it in each of the two layouts (`f16`, `q8` are the load's rooms
+/// in them, already times the slots) over a plan with `floor` and a slot of `ctx` positions. Asked
+/// only when the planes' backing is `spill` with a floor in force and the cache format was not
+/// set by the user (`format_set`: their word, they chose it), and answered only when f16 spills
+/// inside the context.
+#[must_use]
+pub fn kv_spill_hint(
+    (f16, q8): (&PosLayout, &PosLayout),
+    (floor, ctx): (Option<u64>, u64),
+    (host, format_set): (KvHost, bool),
+    room: KvCardRoom,
+) -> Option<KvSpill> {
+    let floor = floor.filter(|_| host == KvHost::Spill && !format_set)?;
+    let on_f16 = kv_on_card(f16, (floor, ctx), room);
+    (!on_f16.holds(ctx)).then(|| KvSpill {
+        ctx,
+        f16: on_f16,
+        q8: kv_on_card(q8, (floor, ctx), room),
+    })
+}
+
 /// The card bytes `layer`'s rooms (times the slots) hold beside their exact rows at `positions`
 /// positions: every buffer rounded up to whole pages. A card-class buffer rounds at `card_page`;
 /// a host-class one at the card's page under `off`, at the page a host-capable room takes
@@ -328,7 +511,10 @@ mod tests {
 
     use bloomery_levers::KvHost;
 
-    use super::{SeqTerms, SplitError, Stores, kv_host_room, room_padding, split_ctx};
+    use super::{
+        KvCardRoom, KvOnCard, SeqTerms, SplitError, Stores, kv_host_room, kv_on_card,
+        kv_spill_hint, room_padding, split_ctx,
+    };
     use crate::placement::KvBytes;
 
     /// Layer 1's planes of the toy: 4 B a position, selected.
@@ -566,6 +752,264 @@ mod tests {
             room_padding(&rooms.times(2), 100_000, (2 * MIB, None), KvHost::Off),
             Some(2 * 2 * (143_360 + 1_662_976) + 2 * MIB),
             "the buffers round per slot, the spare page once"
+        );
+    }
+
+    /// The page of the toy rooms below, in bytes.
+    const PAGE: u64 = 1_024;
+
+    /// A slot of 4,096 positions over a floor of 256 (one page of the f16 toy below).
+    const SLOT: (u64, u64) = (256, 4_096);
+
+    /// One layer whose selected (host-capable) plane takes `row` bytes a position: 4 B is the f16
+    /// toy, 256 positions a 1,024 B page; 2 B is the q8_0 toy, 512 positions a page.
+    fn plane(row: u64) -> PosBuf {
+        PosBuf {
+            what: "planes",
+            row,
+            per: 1,
+            runs: 1,
+            access: Access::Select { rows: 1 },
+        }
+    }
+
+    fn f16_toy() -> PosLayout {
+        PosLayout::new(vec![vec![plane(4)]])
+    }
+
+    fn q8_toy() -> PosLayout {
+        PosLayout::new(vec![vec![plane(2)]])
+    }
+
+    /// The f16 toy with a scanned (card-only) buffer of 1 B a position beside its plane.
+    fn keyed_toy() -> PosLayout {
+        PosLayout::new(vec![vec![
+            plane(4),
+            PosBuf {
+                what: "keys",
+                row: 1,
+                per: 1,
+                runs: 1,
+                access: Access::Scan,
+            },
+        ]])
+    }
+
+    /// A card with `free` B free after the load (the margin of one page inside them).
+    fn room(free: u64) -> KvCardRoom {
+        KvCardRoom {
+            free_bytes: free,
+            margin_bytes: PAGE,
+            page: PAGE,
+            hold_growth: false,
+        }
+    }
+
+    /// The toy's pages past the floor [derived by hand]: a plane of 4 B a position fills a page
+    /// every 256 positions, so the floor's 256 positions are one page and a slot of 4,096 wants
+    /// 15 more, 15,360 B; at `p` positions it wants `ceil(p / 256) - 1` pages. `n` free
+    /// pages and the margin's one gives the card `n` of them. 16,384 B free (15 pages and
+    /// the margin) holds the whole slot, so nothing spills; one byte less is 14 pages past the
+    /// margin, so the card holds 15 x 256 = 3,840 positions (the floor's page and 14 more) and
+    /// the host the last page, 1,024 B.
+    #[test]
+    fn a_card_that_holds_the_whole_slot_spills_nothing() {
+        let whole = kv_on_card(&f16_toy(), SLOT, room(16_384));
+        assert_eq!(
+            whole,
+            KvOnCard {
+                positions: 4_096,
+                host_bytes: 0
+            }
+        );
+        assert!(whole.holds(4_096));
+        assert_eq!(
+            kv_spill_hint(
+                (&f16_toy(), &q8_toy()),
+                (Some(256), 4_096),
+                (KvHost::Spill, false),
+                room(16_384)
+            ),
+            None,
+            "no hint where f16 holds the whole context"
+        );
+        let short = kv_on_card(&f16_toy(), SLOT, room(16_383));
+        assert_eq!(
+            short,
+            KvOnCard {
+                positions: 3_840,
+                host_bytes: 1_024
+            }
+        );
+        assert!(!short.holds(4_096));
+    }
+
+    /// 11,264 B free is 10 pages past the margin: f16 wants `ceil(p / 256) - 1` of them,
+    /// so the card holds 11 x 256 = 2,816 positions and the host the other 5 pages, 5,120 B
+    /// [derived by hand]. q8_0's plane takes 2 B a position (512 positions a page, the floor still
+    /// one page), so the whole slot wants 7 pages, 7,168 B, and fits. A slot's hint is those
+    /// positions and the q8_0 answer.
+    ///
+    /// Mutant: q8_0 priced at f16's bytes (the f16 rooms read for both formats) reads q8_0 as
+    /// spilling at 2,816, reddening this and the next test.
+    #[test]
+    fn f16_spills_at_its_position_and_q8_fits() {
+        let hint = kv_spill_hint(
+            (&f16_toy(), &q8_toy()),
+            (Some(256), 4_096),
+            (KvHost::Spill, false),
+            room(11_264),
+        )
+        .expect("f16 spills inside the slot's context");
+        assert_eq!(hint.ctx, 4_096);
+        assert_eq!(
+            hint.f16,
+            KvOnCard {
+                positions: 2_816,
+                host_bytes: 5_120
+            }
+        );
+        assert_eq!(
+            hint.q8,
+            KvOnCard {
+                positions: 4_096,
+                host_bytes: 0
+            }
+        );
+        assert!(hint.q8.holds(hint.ctx));
+    }
+
+    /// 5,120 B free is 4 pages past the margin: f16 holds 5 x 256 = 1,280 positions, 11,264
+    /// B on the host; q8_0 holds 5 x 512 = 2,560 (7,168 B wanted, 3,072 B on the host) [derived by
+    /// hand], more but not the slot.
+    #[test]
+    fn both_formats_spill_and_q8_goes_further() {
+        let hint = kv_spill_hint(
+            (&f16_toy(), &q8_toy()),
+            (Some(256), 4_096),
+            (KvHost::Spill, false),
+            room(5_120),
+        )
+        .expect("f16 spills");
+        assert_eq!(
+            hint.f16,
+            KvOnCard {
+                positions: 1_280,
+                host_bytes: 11_264
+            }
+        );
+        assert_eq!(
+            hint.q8,
+            KvOnCard {
+                positions: 2_560,
+                host_bytes: 3_072
+            }
+        );
+        assert!(hint.q8.positions > hint.f16.positions);
+        assert!(!hint.q8.holds(hint.ctx));
+    }
+
+    /// A format the user set, a backing that is not `spill` and a plan with no floor ask no
+    /// hint, on a card where the default f16 would spill (the room of the test above).
+    ///
+    /// Mutant: the format-set guard dropped answers the second row.
+    #[test]
+    fn a_set_format_and_another_backing_ask_no_hint() {
+        let ask = |floor, host, set| {
+            kv_spill_hint(
+                (&f16_toy(), &q8_toy()),
+                (floor, 4_096),
+                (host, set),
+                room(11_264),
+            )
+        };
+        assert!(
+            ask(Some(256), KvHost::Spill, false).is_some(),
+            "the default asks"
+        );
+        assert_eq!(
+            ask(Some(256), KvHost::Spill, true),
+            None,
+            "the user set the format"
+        );
+        assert_eq!(
+            ask(Some(256), KvHost::Off, false),
+            None,
+            "off holds the cap on the card"
+        );
+        assert_eq!(
+            ask(Some(256), KvHost::All, false),
+            None,
+            "all backs every page on the host"
+        );
+        assert_eq!(
+            ask(None, KvHost::Spill, false),
+            None,
+            "no floor, the card holds the cap"
+        );
+    }
+
+    /// 2,048 B fewer free bytes are 8 pages instead of 10: the card holds 9 x 256 = 2,304
+    /// positions, 512 fewer, the bytes over the 4 B a position takes [derived by hand]. Free bytes
+    /// under the margin leave no page past the floor.
+    #[test]
+    fn fewer_free_bytes_move_the_position_down_by_their_positions() {
+        let on = |free| kv_on_card(&f16_toy(), SLOT, room(free)).positions;
+        assert_eq!(on(11_264), 2_816);
+        assert_eq!(on(9_216), 2_304);
+        assert_eq!(on(1_023), 256, "nothing left past the floor");
+        assert_eq!(on(0), 256, "no free byte holds the floor alone");
+    }
+
+    /// Every slot's share is counted the way the plan counts it: two slots hold two copies of the
+    /// rooms, so the same 10 free pages hold `ceil(p / 256) - 1 <= 5`, 6 x 256 = 1,536 positions
+    /// of each, and 2 x 15,360 - 10,240 = 20,480 B go to the host [derived by hand].
+    #[test]
+    fn every_slots_share_is_counted() {
+        assert_eq!(
+            kv_on_card(&f16_toy().times(2), SLOT, room(11_264)),
+            KvOnCard {
+                positions: 1_536,
+                host_bytes: 20_480
+            }
+        );
+    }
+
+    /// A scanned buffer (the pooled keys) grows on the card beside the pages, out of the same
+    /// free bytes, so its growth past the floor moves the position down: with a card-only buffer
+    /// of 1 B a position the 11,264 B room holds 2,304 positions, not 2,816 [derived by hand: at
+    /// 2,304 the pages want 8 and the card holds `(11,264 - 2,048 - 1,024) / 1,024` = 8; at 2,305
+    /// it wants 9 and holds 7], and 9,216 B go to the host at 4,096.
+    #[test]
+    fn card_only_buffers_grow_out_of_the_same_free_bytes() {
+        assert_eq!(
+            kv_on_card(&keyed_toy(), SLOT, room(11_264)),
+            KvOnCard {
+                positions: 2_304,
+                host_bytes: 9_216
+            }
+        );
+    }
+
+    /// A room that holds for the card-only buffers takes their whole growth to the slot's context
+    /// off the free bytes from the floor on: 3,840 B for the keyed toy (1 B a position past the
+    /// 256 of the floor), leaving `(11,264 - 3,840 - 1,024) / 1,024` = 6 pages, so the card holds
+    /// 7 x 256 = 1,792 positions, not the 2,304 of the test above [derived by hand]. At the context
+    /// both rooms have given the buffers the same bytes: the host holds 9,216 B either way.
+    ///
+    /// Mutant: the hold ignored (the growth taken to the position) reads 2,304.
+    #[test]
+    fn a_room_that_holds_for_the_card_only_growth_takes_it_whole_from_the_floor() {
+        let held = KvCardRoom {
+            hold_growth: true,
+            ..room(11_264)
+        };
+        assert_eq!(
+            kv_on_card(&keyed_toy(), SLOT, held),
+            KvOnCard {
+                positions: 1_792,
+                host_bytes: 9_216
+            }
         );
     }
 }

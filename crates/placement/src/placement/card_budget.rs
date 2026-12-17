@@ -212,12 +212,23 @@ pub fn free_under(free: u64, before: u64, budget: Option<u64>) -> u64 {
     })
 }
 
+/// How many whole pages of `page` bytes a card with `free` bytes (as [`free_under`] reads them)
+/// gives a spill room before one more would leave fewer than `margin` bytes free: `(free -
+/// margin) / page`, 0 under the margin. The one rule of the threshold: [`past_margin`] is its
+/// answer being 0, and the plan's reading of where a slot's K/V leaves the card
+/// (`slots::kv_on_card`) takes the pages from it. A `page` of 0 is refused by name.
+#[must_use]
+pub fn pages_before_margin(free: u64, margin: u64, page: u64) -> u64 {
+    assert!(page > 0, "the page a host-capable room takes is positive");
+    free.saturating_sub(margin) / page
+}
+
 /// Whether one more `page` of the card would leave fewer than `margin` of
 /// the free bytes [`free_under`] reads: a spill room's page past this goes to
 /// the host.
 #[must_use]
 pub fn past_margin(free: u64, before: u64, budget: Option<u64>, margin: u64, page: u64) -> bool {
-    free_under(free, before, budget) < margin.saturating_add(page)
+    pages_before_margin(free_under(free, before, budget), margin, page) == 0
 }
 
 #[cfg(test)]
@@ -506,6 +517,49 @@ mod tests {
         let tight = made + 1_000;
         assert_eq!(free_under(now, before, Some(tight)), 1_000);
         assert_eq!(free_under(now, total, Some(tight)), 0); // the old figure: short
+    }
+
+    /// The pages a card gives a spill room before its margin are `(free - margin) / page`, and
+    /// the room's per-page test ([`past_margin`]) agrees with them and with the inequality it
+    /// was written as (`free < margin + page`): filling a card page by page while the page is
+    /// not past the margin takes exactly that many, whatever the remainder.
+    ///
+    /// FAIL-first: a count that rounds up, or reads `free / page` without the margin, differs
+    /// from the loop on the rows with a remainder or a margin.
+    #[test]
+    fn the_pages_before_the_margin_are_the_pages_the_room_takes() {
+        const MIB: u64 = 1 << 20;
+        let page = 2 * MIB;
+        for (free, margin) in [
+            (0, 0),
+            (page - 1, 0),
+            (page, 0),
+            (10 * page + 1, 0),
+            (10 * page, 3 * page),
+            (10 * page + page - 1, 3 * page),
+            (3 * page, 3 * page),
+            (3 * page - 1, 3 * page),
+            (2 * page, 3 * page),
+            (24 * MIB, 5 * MIB),
+        ] {
+            let past = |left: u64| left < margin.saturating_add(page);
+            let (mut left, mut taken) = (free, 0u64);
+            while !past(left) {
+                assert!(
+                    !past_margin(left, left, None, margin, page),
+                    "free {left} B"
+                );
+                left -= page;
+                taken += 1;
+            }
+            assert!(past_margin(left, left, None, margin, page), "free {left} B");
+            assert_eq!(
+                pages_before_margin(free, margin, page),
+                taken,
+                "free {free} B, margin {margin} B"
+            );
+        }
+        assert_eq!(pages_before_margin(u64::MAX, u64::MAX, page), 0);
     }
 
     /// A budget reads in bytes in a line: `unset`, or the value and `B`.

@@ -2343,6 +2343,25 @@ pub static SETUP38: Kind = Kind {
     ],
 };
 
+/// Where the Qwen3.8 server's default f16 K/V cache leaves the card, and what to set.
+pub static KV_SPILL38: Kind = Kind {
+    name: "kv_spill38",
+    head: "kv spill",
+    doc: "Printed once at the load, before the expert stream starts, only where the K/V planes are backed `spill` (`BLOOMERY_KV_HOST`, the server's default), the user set no cache format (neither `--cache-type-k` nor `BLOOMERY_QWEN3_KV`) and the default f16 cache does not stay on the card for a whole slot: the cache format (cache, f16), a slot's context (slot_ctx), the card's free bytes the figures are read from (card_free), what the draft's stores may still take of them as the sequences grow (draft_grow, 0 with no draft), the positions of a slot the card holds before a K/V page is backed on the host (on_card_positions), the host bytes the slots' pages hold once every slot reaches its context (host_bytes_at_ctx), and whether `--cache-type-k q8_0` keeps a whole slot on the card (q8_0: fits, or spills at the position it would hold), then in plain words what that means for the prompt and the decode. The positions are read from the card's free bytes with the load's buffers made, less the draft's growth, against the margin the K/V room keeps free and, on a load with no residency machine, the pooled keys' growth to the context the room holds for, at the bytes a position takes in each format past the plan's floor; q8_0 is priced against the same free bytes. A prompt's buffers the first request makes are not in the reading and take a few positions off both figures.",
+    parts: &[
+        key("cache", Word, ""),
+        key("slot_ctx", U64, "positions"),
+        key("card_free", U64, "B"),
+        key("draft_grow", U64, "B"),
+        key("on_card_positions", U64, "positions"),
+        key("host_bytes_at_ctx", U64, "B"),
+        key("q8_0", Text, ""),
+        lit(" ("),
+        pos("hint", Text, ""),
+        lit(")"),
+    ],
+};
+
 /// The GLM server's address.
 pub static LISTENING_GLM: Kind = Kind {
     name: "listening_glm",
@@ -3667,6 +3686,7 @@ pub static BLOOMERY_SERVE_QWEN38: &[&Kind] = kinds![
         &HOST_ONLY,
         &PAGED_EXPERTS,
         &SETUP38,
+        &KV_SPILL38,
         &LISTENING38
     ],
     groups::bind::CACHE,
@@ -5842,6 +5862,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The `kv spill` line reads back whole in both forms of its text key (`fits`, `spills at N`)
+    /// with its sentence: the line the server prints is the line a gate reads.
+    #[test]
+    fn the_kv_spill_line_reads_back_in_both_forms() {
+        for q8 in ["fits", "spills at 180224"] {
+            let line = Record::new(&KV_SPILL38)
+                .w("cache", "f16")
+                .u("slot_ctx", 262_144)
+                .u("card_free", 6_028_328_960_u64)
+                .u("draft_grow", 0)
+                .u("on_card_positions", 167_936)
+                .u("host_bytes_at_ctx", 1_927_168_000)
+                .w("q8_0", q8)
+                .w("hint", "past 167936 positions the prompt slows")
+                .line();
+            assert!(
+                line.starts_with(
+                    "kv spill cache=f16 slot_ctx=262144 card_free=6028328960 draft_grow=0 \
+                     on_card_positions=167936 "
+                ),
+                "{line}"
+            );
+            let f = Log::of(&line, BLOOMERY_SERVE_QWEN38)
+                .one(&KV_SPILL38)
+                .unwrap();
+            assert_eq!(f.text("q8_0").unwrap(), q8, "{line}");
+            assert_eq!(f.u64("host_bytes_at_ctx").unwrap(), 1_927_168_000);
+            assert_eq!(
+                f.text("hint").unwrap(),
+                "past 167936 positions the prompt slows"
+            );
         }
     }
 
