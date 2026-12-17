@@ -1096,6 +1096,15 @@ fn draft_store_short(slots: usize, store: (usize, usize), free: usize) -> Option
         .map(|short| (grow, short))
 }
 
+/// The bytes `growth`, what the pooled keys of every slot may still ask on a load that holds for
+/// them (`Body38::held_growth`), passes the card's `free` ones by; `None` when they hold it. Past them the
+/// K/V planes take host pages from the first and a pooled key with no page ends the engine.
+fn pooled_growth_short(growth: Option<usize>, free: usize) -> Option<(usize, usize)> {
+    let growth = growth?;
+    let short = growth.checked_sub(free).filter(|&s| s > 0)?;
+    Some((growth, short))
+}
+
 /// The MTP draft's own lever set, which the lookup draft does not read:
 /// its head, its file and the cap on its store. `BLOOMERY_MTP_WIDTH` is the width chooser's,
 /// which both drafts run behind.
@@ -3560,18 +3569,36 @@ impl Q38 {
         if a.mtp {
             let (gpu, _, body) = q.s.model_mut().body_parts(WHAT)?;
             if let Some(store) = body.draft_store_card() {
+                // On a load that holds for the pooled keys the draft's stores give way to them.
+                let pooled = body.held_growth().unwrap_or(0);
                 let (free, _) = gpu.mem_info()?;
+                let free = free.saturating_sub(pooled);
                 if let Some((grow, short)) = draft_store_short(a.slots, store, free) {
                     eprint_noted(&format!(
                         "setup warning: the draft's stores of {} slots at ctx={} may ask {grow} B of \
-                         the card as the sequences grow, and the card has {free} B free after the \
-                         load, {short} B short: a slot whose draft store cannot grow proposes \
+                         the card as the sequences grow, and the card has {free} B free for them \
+                         after the load, {short} B short: a slot whose draft store cannot grow proposes \
                          nothing from there and its request goes on as plain steps; a smaller \
                          --ctx-size or --parallel, or BLOOMERY_DRAFT=off, leaves it room \
                          (runtime value)",
                         a.slots, a.ctx
                     ));
                 }
+            }
+        }
+        {
+            let (gpu, _, body) = q.s.model_mut().body_parts(WHAT)?;
+            let growth = body.held_growth();
+            let (free, _) = gpu.mem_info()?;
+            if let Some((growth, short)) = pooled_growth_short(growth, free) {
+                eprint_noted(&format!(
+                    "setup warning: the pooled keys of {} slots at ctx={} may ask {growth} B of the card \
+                     as the sequences grow, and the card has {free} B free after the load, {short} B short, with no residency machine to free \
+                     expert bytes: the K/V goes to the host from its next page, and the server \
+                     stops at a pooled key the card cannot hold; a smaller --ctx-size or \
+                     --parallel leaves them room (runtime value)",
+                    a.slots, a.ctx
+                ));
             }
         }
         Ok(q)
@@ -4789,6 +4816,7 @@ impl Seat for Q38 {
 mod tests {
     use super::draft_store_short;
     use super::parse_args;
+    use super::pooled_growth_short;
     use super::ubatch_rule;
     use bloomery_gpu::arch::qwen3moe::ubatch::UBATCH;
 
@@ -4814,6 +4842,15 @@ mod tests {
             None,
             "a store already whole asks nothing"
         );
+    }
+
+    /// The pooled keys' growth is short only past the free bytes, and never where a machine frees
+    /// expert bytes for it.
+    #[test]
+    fn the_pooled_keys_growth_is_short_only_without_a_machine_past_the_free_bytes() {
+        assert_eq!(pooled_growth_short(None, 0), None, "a machine's load");
+        assert_eq!(pooled_growth_short(Some(5), 5), None, "held to the byte");
+        assert_eq!(pooled_growth_short(Some(6), 5), Some((6, 1)), "one past");
     }
 
     /// The open's round shape is the body's fact: Qwen3.8's body settles a

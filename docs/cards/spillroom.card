@@ -1,0 +1,7 @@
+# #1353: does the server live through Qwen4 sequences grown side by side past the depth it died at (131,072 positions,
+# 4 slots, f16 K/V)? bloomery-serve-qwen38, MTP on, depth 16,384 to 196,608 by 16,384, n=128 a slot, one run each of two
+# shapes: --parallel 4 with f16 K/V (the shape that died), then --parallel 2 with q8_0 (the shape served day to day). The
+# verdict is that every depth answers; a decode rate is read beside it and, from one run, settles no difference.
+kind: exclusive
+reason: the reproduction of a server that ended for every slot needs the whole card and a quiet host
+minutes: 40

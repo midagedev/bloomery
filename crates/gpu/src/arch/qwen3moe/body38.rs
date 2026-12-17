@@ -2102,6 +2102,9 @@ impl Body38 {
                             mtp.map(|(_, _, p)| p.arena_bytes).unwrap_or_default(),
                         ),
                     )?;
+                    if body.kv_levers.keep.hold_growth {
+                        d.defer_store();
+                    }
                     body.mtp = Some(d);
                 }
                 Ok(body)
@@ -2219,13 +2222,20 @@ impl Body38 {
         let d = dims(router_dims, ctx, g);
         // The plan's cache format is the one the stores take, and its
         // `kv_host` word where the planes' pages back, a spill keeping the
-        // stage card's margin free under its budget.
+        // stage card's margin free under its budget, and on a load with no
+        // residency machine to free card bytes later also what the pooled
+        // keys may still back (the draft's stores give way to them). With
+        // the planes on the card alone (`off`) the plan counts their whole
+        // context, and holding for it would leave the draft no page.
         let kv = KvQ8::of(inputs.kv.is_q8());
         let stage = plan.machine.cards.first();
         let kv_levers = KvLevers {
             word: plan.kv_host,
             keep: stage.map_or_else(CardKeep::default, |c| {
-                CardKeep::of(plan, c, gpu.opened_free())
+                CardKeep::of(plan, c, gpu.opened_free()).holding_growth(
+                    residency_glue.source().is_none()
+                        && plan.kv_host != bloomery_levers::KvHost::Off,
+                )
             }),
         };
         let card_page = stage.map_or(0, |c| c.granule_bytes.get());
@@ -2986,6 +2996,18 @@ impl Body38 {
         let mapped = self.mtp.as_ref().map_or(0, Mtp38::store_card_mapped)
             + self.stores.iter().map(Store38::card_mapped).sum::<usize>();
         (self.slots_planned * whole).saturating_sub(mapped)
+    }
+
+    /// The card bytes the pooled keys of every planned slot may still ask, on a load that holds
+    /// for them ([`CardKeep::hold_growth`]): no residency machine gives card bytes back, and the
+    /// K/V planes take host pages. `None` on any other load.
+    #[must_use]
+    pub fn held_growth(&self) -> Option<usize> {
+        self.kv_levers.keep.hold_growth.then(|| {
+            let whole: usize = self.stores.iter().map(Store38::card_whole).sum();
+            let mapped: usize = self.stores.iter().map(Store38::card_mapped).sum();
+            (self.slots_planned * whole).saturating_sub(mapped)
+        })
     }
 
     /// The host tier.
