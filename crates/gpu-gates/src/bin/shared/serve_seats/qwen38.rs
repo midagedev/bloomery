@@ -127,7 +127,11 @@
 //! on the host once the card's margin is reached; `BLOOMERY_KV_FLOOR=off` and
 //! `BLOOMERY_KV_HOST=off` give the plan of the context alone (a device that cannot
 //! back a host page takes `off` for an unset `BLOOMERY_KV_HOST`, with a stderr line
-//! saying so). An unset MTP draft
+//! saying so). Where the backing is `spill`, the user set no cache format (no
+//! `--cache-type-k`, no `BLOOMERY_QWEN3_KV`) and the f16 cache does not stay on the card for a
+//! whole slot, one `kv spill` line at the load names the positions of a slot the card keeps,
+//! read from its free bytes with the load's buffers made, the host bytes at the context and
+//! whether `--cache-type-k q8_0` would keep the slot whole ([`kv_spill38`]). An unset MTP draft
 //! yields to the
 //! context:
 //! when the drafted plan fits a context at most half the one the plain plan
@@ -499,7 +503,7 @@ use bloomery_gpu::checkpoint::saved::SaveLane;
 use bloomery_gpu::host::costs::{Source, Store};
 use bloomery_gpu::host::route_trace::RouteTrace;
 use bloomery_gpu::host::swap::Residency;
-use bloomery_gpu::kv_format::{KvChoice, KvQ8};
+use bloomery_gpu::kv_format::{KvChoice, KvFrom, KvQ8};
 use bloomery_gpu::model::ChainBody;
 use bloomery_gpu::model::StepMode;
 use bloomery_gpu::{ElasticBody, Gpu, GpuError, GpuModel};
@@ -537,6 +541,7 @@ use model::arch::qwen35moe::place::{
 use model::placement::churn::ChurnPool;
 use model::placement::ctx_ask::{DEFAULT_SLOTS, Rule, card_experts_floor};
 use model::placement::graphs::CaptureRule;
+use model::placement::slots::{KvSpill, KvSpillTerms};
 use model::placement::workstation::{
     self, CardSpec, HostNeed, HostRead, POINT_ROWS_RESERVE, host_available_read,
 };
@@ -1090,10 +1095,17 @@ pub(crate) fn refuse_feed(
 /// slots hold none at the load's end). `None` when the card holds it all. The draft's planes sit
 /// on the card alone, so a page it cannot get is no page on the host: the slot's draft skips.
 fn draft_store_short(slots: usize, store: (usize, usize), free: usize) -> Option<(usize, usize)> {
-    let grow = slots.saturating_mul(store.0).saturating_sub(store.1);
+    let grow = draft_store_grow(slots, store);
     grow.checked_sub(free)
         .filter(|&short| short > 0)
         .map(|short| (grow, short))
+}
+
+/// What the draft stores of `slots` resident sequences may still ask of the card as they grow to
+/// the context ([`draft_store_short`]'s `grow`): every slot's store whole less what the live one
+/// maps now.
+fn draft_store_grow(slots: usize, store: (usize, usize)) -> usize {
+    slots.saturating_mul(store.0).saturating_sub(store.1)
 }
 
 /// The bytes `growth`, what the pooled keys of every slot may still ask on a load that holds for
@@ -2645,6 +2657,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             (with.plan, bytes, Some((with.store, with.store_why)))
         }
     };
+    // The plan's terms of where the default f16 cache leaves the card; the open reads the
+    // loaded card's free bytes against them and prints the hint ([`kv_spill38`]).
+    let kv_spill = inputs.kv_spill_terms(
+        &plan,
+        (u64::try_from(ctx)?, u64::try_from(slots)?),
+        kv_format_set(kv_cache),
+    )?;
     // PIN(2026-10-23): the planner's slot-aware arena floor replaces the one-column
     // refusal; a paged pass reads every slot's experts through the same arena.
     let line = Record::new(&record::PLAN38)
@@ -2787,6 +2806,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         autotune: a.autotune.unwrap_or(levers.autotune()),
         elastic: levers.elastic(),
         draft_store_cap: levers.draft_store_cap(),
+        kv_spill,
     };
     let engine = SeatEngine::spawn(
         move || Q38::open(open),
@@ -2895,6 +2915,48 @@ pub fn setup38(
             format!(
                 "{draft}; --parallel N sets the slots, --ctx-size N their context and \
                  --cache-type-k f16|q8_0 the KV cache"
+            ),
+        )
+}
+
+/// Whether the user set the cache format (`--cache-type-k` or `BLOOMERY_QWEN3_KV`): their word,
+/// which no hint about it overrules. Only the f16 default is hinted about.
+pub fn kv_format_set(cache: KvChoice) -> bool {
+    cache.from != KvFrom::Default
+}
+
+/// The `kv spill` record of a slot whose default f16 cache spills to the host inside its context
+/// (`spill`, from [`KvSpillTerms::hint`] on a card with `card_free` bytes free after the load, of
+/// which the draft's stores may still take `draft_grow`):
+/// the positions of a slot the card holds, the host bytes at the context, whether q8_0 keeps the
+/// slot whole or where it stops, and in plain words what that means. A prompt's buffers a run
+/// makes on its first request are not in the reading, so the card holds a little less.
+pub fn kv_spill38(spill: &KvSpill, (card_free, draft_grow): (u64, u64)) -> Record {
+    let q8 = if spill.q8.holds(spill.ctx) {
+        "fits".to_owned()
+    } else {
+        format!("spills at {}", spill.q8.positions)
+    };
+    let keeps = if spill.q8.holds(spill.ctx) {
+        format!("all {} positions of a slot", spill.ctx)
+    } else {
+        format!("{} positions of a slot", spill.q8.positions)
+    };
+    Record::new(&record::KV_SPILL38)
+        .w("cache", KvQ8::F16.name())
+        .u("slot_ctx", spill.ctx)
+        .u("card_free", card_free)
+        .u("draft_grow", draft_grow)
+        .u("on_card_positions", spill.f16.positions)
+        .u("host_bytes_at_ctx", spill.f16.host_bytes)
+        .w("q8_0", q8)
+        .w(
+            "hint",
+            format!(
+                "past about {} positions of a slot the prompt and the decode slow down, because the K/V \
+                 is read from the host; --cache-type-k q8_0 keeps {keeps} on the card, at a small \
+                 cost in shallow prompt speed and with output that differs from f16's",
+                spill.f16.positions
             ),
         )
 }
@@ -3061,6 +3123,9 @@ struct SeatArgs {
     /// `BLOOMERY_DRAFT_STORE_CAP`: the positions a slot's draft store may back
     /// at most, a test seam ([`Body38::cap_draft_store`]).
     draft_store_cap: Option<usize>,
+    /// The plan's terms of the `kv spill` hint ([`PlanInputs::kv_spill_terms`]), `None` where it
+    /// has none.
+    kv_spill: Option<KvSpillTerms>,
 }
 
 /// The Qwen3.8 session on the engine thread: the session over the model,
@@ -3516,6 +3581,21 @@ impl Q38 {
         let vision = vision_seat::open_resident(s.model().gpu().context(), a.vision)?;
         #[cfg(not(feature = "vision"))]
         let _ = a.vision;
+        // Where the default f16 cache leaves the card: the plan's terms read against what the
+        // card has free with the load's buffers made and before the ring takes its bytes, the
+        // reading the room's first pages are given from, less what the draft's stores still
+        // take as the sequences grow (they give way to the pooled keys, not to the K/V pages).
+        if let Some(terms) = &a.kv_spill {
+            let (gpu, _, body) = s.model_mut().body_parts(WHAT)?;
+            let (free, _) = gpu.mem_info()?;
+            let draft = body
+                .draft_store_card()
+                .map_or(0, |store| draft_store_grow(a.slots, store));
+            let room = u64::try_from(free.saturating_sub(draft))?;
+            if let Some(spill) = terms.hint(room, body.held_growth().is_some()) {
+                kv_spill38(&spill, (u64::try_from(free)?, u64::try_from(draft)?)).eprint();
+            }
+        }
         // The expert stream last: a started ring takes the card's free bytes
         // past its keep, so every card buffer the open makes comes before it.
         let (gpu, _, body) = s.model_mut().body_parts(WHAT)?;

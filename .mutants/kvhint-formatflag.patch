@@ -1,0 +1,11 @@
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs
+@@ -2901,7 +2901,7 @@
+ /// Whether the user set the cache format (`--cache-type-k` or `BLOOMERY_QWEN3_KV`): their word,
+ /// which no hint about it overrules. Only the f16 default is hinted about.
+ pub fn kv_format_set(cache: KvChoice) -> bool {
+-    cache.from != KvFrom::Default
++    cache.from != KvFrom::Default && false
+ }
+ 
+ /// The `kv spill` record of a slot whose default f16 cache spills to the host inside its context

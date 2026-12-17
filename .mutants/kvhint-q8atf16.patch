@@ -1,0 +1,11 @@
+--- a/crates/placement/src/slots.rs
++++ b/crates/placement/src/slots.rs
+@@ -333,7 +333,7 @@
+     (!on_f16.holds(ctx)).then(|| KvSpill {
+         ctx,
+         f16: on_f16,
+-        q8: kv_on_card(q8, (floor, ctx), room),
++        q8: kv_on_card([f16, q8][0], (floor, ctx), room),
+     })
+ }
+ 

@@ -94,8 +94,8 @@ mod tests {
     use model::placement::workstation::{A6000, RTX_3090};
 
     use super::qwen38::{
-        ACTS_ON, Feed38, Kind38, Place38, folder_draft_for, prompt_cuts, refuse_feed,
-        refuse_lookup_feed, refuse_media_feed, setup38,
+        ACTS_ON, Feed38, Kind38, Place38, folder_draft_for, kv_format_set, kv_spill38, prompt_cuts,
+        refuse_feed, refuse_lookup_feed, refuse_media_feed, setup38,
     };
 
     const STEPS: Feed38 = Feed38 {
@@ -406,6 +406,100 @@ mod tests {
                  BLOOMERY_DRAFT=mtp drafts with the MTP layer; {change})"
             )
         );
+    }
+
+    /// The `kv spill` hint is the default format's alone: no flag and no lever is still the f16
+    /// cache from the default, and a flag or the lever, whichever word it holds, is the user's
+    /// own choice, which gets no hint.
+    ///
+    /// Mutant: `kv_format_set` always false reds the second half.
+    #[test]
+    fn the_kv_hint_is_asked_of_the_default_cache_only() {
+        let default = KvChoice::choose(None, None).expect("no flag and no lever is the default");
+        assert_eq!(
+            (default.kv, default.from),
+            (KvQ8::F16, KvFrom::Default),
+            "the default cache is still f16"
+        );
+        assert!(!kv_format_set(default));
+        for (flag, lever) in [
+            (Some("q8_0"), None),
+            (Some("f16"), None),
+            (None, Some("q8_0")),
+            (None, Some("f16")),
+        ] {
+            let set = KvChoice::choose(flag, lever).expect("a cache format");
+            assert!(kv_format_set(set), "flag {flag:?}, lever {lever:?}");
+        }
+    }
+
+    /// The `kv spill` line is the hint's numbers and a sentence made of them: the card's free
+    /// bytes it read and the draft's growth, where f16 stops on the card, the host bytes at the
+    /// context, and q8_0 either holding the slot whole or stopping at its own position; the
+    /// sentence names those positions and no other number but the formats' own names.
+    #[test]
+    fn the_kv_spill_line_says_the_hints_positions() {
+        use model::placement::slots::{KvOnCard, KvSpill};
+
+        let spill = |q8: KvOnCard| KvSpill {
+            ctx: 262_144,
+            f16: KvOnCard {
+                positions: 167_936,
+                host_bytes: 1_927_168_000,
+            },
+            q8,
+        };
+        let tail = "slow down, because the K/V is read from the host; --cache-type-k q8_0 keeps";
+        let cost = "on the card, at a small cost in shallow prompt speed and with output that \
+                    differs from f16's)";
+        let whole = kv_spill38(
+            &spill(KvOnCard {
+                positions: 262_144,
+                host_bytes: 0,
+            }),
+            (6_028_328_960, 0),
+        )
+        .line();
+        assert_eq!(
+            whole,
+            format!(
+                "kv spill cache=f16 slot_ctx=262144 card_free=6028328960 draft_grow=0 \
+                 on_card_positions=167936 host_bytes_at_ctx=1927168000 q8_0=fits (past about \
+                 167936 positions of a slot the prompt and the decode {tail} all 262144 \
+                 positions of a slot {cost}"
+            )
+        );
+        let short = kv_spill38(
+            &spill(KvOnCard {
+                positions: 229_376,
+                host_bytes: 1_000_000,
+            }),
+            (6_028_328_960, 0),
+        )
+        .line();
+        assert_eq!(
+            short,
+            format!(
+                "kv spill cache=f16 slot_ctx=262144 card_free=6028328960 draft_grow=0 \
+                 on_card_positions=167936 host_bytes_at_ctx=1927168000 q8_0=spills at 229376 \
+                 (past about 167936 positions of a slot the prompt and the decode {tail} \
+                 229376 positions of a slot {cost}"
+            )
+        );
+        for line in [&whole, &short] {
+            let sentence = line.split_once(" (").expect("a sentence").1;
+            let words = sentence.replace("f16", "").replace("q8_0", "");
+            let numbers: Vec<&str> = words
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|n| !n.is_empty())
+                .collect();
+            assert!(
+                numbers
+                    .iter()
+                    .all(|n| ["167936", "262144", "229376"].contains(n)),
+                "a number the plan did not give: {numbers:?} in {line}"
+            );
+        }
     }
 
     // PIN(2026-10-29): the unset draft drafts on any slot count (a sampled request's window

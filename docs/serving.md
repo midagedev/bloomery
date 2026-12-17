@@ -146,7 +146,15 @@ has none) and backs a K/V page on the host once the card's free bytes would fall
 (`BLOOMERY_KV_HOST=spill`). The rest of the card holds experts, and a sequence that grows past the floor pays host
 pages instead of an expert's room. `BLOOMERY_KV_FLOOR=off` and `BLOOMERY_KV_HOST=off` give the plan of the whole
 context on the card's own memory; `BLOOMERY_KV_HOST=all` (every plane page on the host) is opt-in. The `plan` line
-prints `kv_floor=` and `kv_host=`.
+prints `kv_floor=` and `kv_host=`. Where the backing is `spill`, you set no cache format and the f16 cache would not stay
+on the card for a whole slot, one `kv spill` line at the load says from about which position of a slot K/V pages go
+to the host (`on_card_positions=`; the prompt and the decode slow down past it), the host bytes at the slot's context,
+and whether `--cache-type-k q8_0` would keep the whole slot on the card (`q8_0=fits`) or up to which position
+(`q8_0=spills at N`). The positions are read from the card's free bytes once the load has made its buffers
+(`card_free=`), less what the draft's stores still take as the sequences grow (`draft_grow=`), the margin the K/V room
+keeps and, with no residency machine, the pooled keys' growth to the context, at the bytes a position takes in each
+format. The buffers the first prompt makes are not in that reading, so the real position is somewhat lower. The line
+is not printed for a format you set, for `off` or `all`, or where f16 holds the whole slot.
 
 **`--slot-ctx S`** names one request's context apart from the slot count: `--parallel 4 --slot-ctx 32768` is the same
 load as `--parallel 4 --ctx-size 131072`. Alone it serves one slot of `S`. Beside `--ctx-size` it is refused, since
@@ -1207,7 +1215,8 @@ sets the format of both planes; `--cache-type-v` does not exist. Unset is f16, f
 alike. q8_0 takes 17/16 bytes a value against f16's 2, which nearly doubles the default context on the same card for
 the qwen3 seat; on a GB10 (Qwen3.8) and an RTX 5090 (Qwen3.6) its prompt pass ran slower than f16's, with no faster
 decode step. `setup` and the qwen3 seat's `load` line print the format as `cache=` and what chose it as
-`cache_from=flag|lever|default`.
+`cache_from=flag|lever|default`; the qwen38 seat's `kv spill` line says what the default costs on a card that cannot
+hold a slot's K/V whole (see the K/V of the context above).
 
 **The prompt batch size.** `-ub N` (`--ubatch-size`) is the most positions one prompt pass runs. On the qwen38 seat it
 takes 1 to 4096 (default 4096, also `BLOOMERY_QWEN3_UBATCH`). A smaller size frees card bytes for a context or slot

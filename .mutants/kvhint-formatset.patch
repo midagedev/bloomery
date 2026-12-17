@@ -1,0 +1,11 @@
+--- a/crates/placement/src/slots.rs
++++ b/crates/placement/src/slots.rs
+@@ -328,7 +328,7 @@
+     (host, format_set): (KvHost, bool),
+     room: KvCardRoom,
+ ) -> Option<KvSpill> {
+-    let floor = floor.filter(|_| host == KvHost::Spill && !format_set)?;
++    let floor = floor.filter(|_| host == KvHost::Spill && (format_set || !format_set))?;
+     let on_f16 = kv_on_card(f16, (floor, ctx), room);
+     (!on_f16.holds(ctx)).then(|| KvSpill {
+         ctx,
