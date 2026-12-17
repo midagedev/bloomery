@@ -18,6 +18,7 @@ nemotron_h	NemotronH	yes	no	nemotron
 nemotron_h_moe	NemotronHMoe	yes	no	nemotron-bolt
 gemma-embedding	GemmaEmbedding	yes	no	-
 gemma-embedding2	GemmaEmbedding2	yes	no	-
+mistral3	-	yes	no	-
 flint	Flint	yes	no	flint
 exaone-moe	ExaoneMoe	yes	no	exaoneh
 muse-spark	MuseSpark	yes	no	musespark

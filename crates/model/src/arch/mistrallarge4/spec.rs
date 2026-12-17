@@ -194,7 +194,7 @@ fn layer_of(hp: &Hparams, l: usize) -> Result<LayerSpec, PlacementError> {
 }
 
 /// The YaRN of the keys as the description's.
-fn yarn(keys: &YarnKeys) -> Yarn {
+pub(crate) fn yarn(keys: &YarnKeys) -> Yarn {
     Yarn {
         factor: keys.factor,
         orig_ctx: keys.orig_ctx as u32,

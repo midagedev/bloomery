@@ -5,7 +5,7 @@
 /// Its GQA layers have equal key and value widths, no attention sinks and no
 /// value scale.
 /// Its layers' [`crate::Gqa::window`] is `None`; the window is [`Self::reach`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EncoderSpec {
     /// One entry per [`crate::ModelSpec::layers`], in order: the keys a row
     /// attends on each side of its own position; `None`: every key.
@@ -30,4 +30,16 @@ pub struct EncoderSpec {
     pub post_norms: bool,
     /// Each layer's output multiplied by a trained scalar.
     pub layer_scale: bool,
+    /// The factor on a row's queries by its position; `None`: 1 at every position.
+    pub query_scale: Option<QueryScale>,
+}
+
+/// Llama 4's attention temperature: the turned queries of position `p` times
+/// `1 + beta · ln(1 + floor(p / every))`, so 1 at the first `every` positions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QueryScale {
+    /// `attention.temperature_scale`.
+    pub beta: f32,
+    /// The rope's original context, positions.
+    pub every: u32,
 }

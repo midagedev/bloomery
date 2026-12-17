@@ -123,6 +123,67 @@ pub struct YarnKeys {
 }
 
 impl YarnKeys {
+    /// The file's YaRN, refusing another scaling type and a log multiplier whose net magnitude is
+    /// not 1; an absent multiplier's default goes to `defaults`.
+    pub(crate) fn read(
+        split: &Split,
+        defaults: &mut Vec<String>,
+    ) -> Result<YarnKeys, PlacementError> {
+        let scaling = "rope.scaling.type";
+        let kind = meta_str(split, scaling)?;
+        if kind != "yarn" {
+            return Err(metadata(
+                split,
+                scaling,
+                format!("is {kind:?}; this reader runs the model's YaRN"),
+            ));
+        }
+        let factor = finite_positive(split, "rope.scaling.factor")?;
+        let orig_ctx = positive(split, "rope.scaling.original_context_length")?;
+        // ggml's `n_ctx_orig` is an `int`.
+        if i32::try_from(orig_ctx).is_err() {
+            return Err(metadata(
+                split,
+                "rope.scaling.original_context_length",
+                format!("is {orig_ctx}, past ggml's int"),
+            ));
+        }
+        let beta_fast = finite_positive(split, "rope.scaling.yarn_beta_fast")?;
+        let beta_slow = finite_positive(split, "rope.scaling.yarn_beta_slow")?;
+        let log_mul = match optional_f32(split, "rope.scaling.yarn_log_multiplier")? {
+            Some(v) => v,
+            None => {
+                defaults.push(
+                    "rope.scaling.yarn_log_multiplier = 0 (llama.cpp's default; the net \
+                     magnitude is 1 either way)"
+                        .to_string(),
+                );
+                0.0
+            }
+        };
+        let yarn = YarnKeys {
+            factor,
+            orig_ctx,
+            beta_fast,
+            beta_slow,
+            log_mul,
+        };
+        // The rope table is YaRN without magnitude scaling: a multiplier whose
+        // net magnitude is not 1 would rotate by values the table never applies.
+        let magnitude = yarn.magnitude();
+        if magnitude != 1.0 {
+            return Err(metadata(
+                split,
+                "rope.scaling.yarn_log_multiplier",
+                format!(
+                    "is {log_mul}, a net magnitude of {magnitude} on the rotated values; the \
+                     rope table applies none (net 1)"
+                ),
+            ));
+        }
+        Ok(yarn)
+    }
+
     /// The net magnitude on the rotated values, llama.cpp's
     /// `yarn_attn_factor` times ggml's own scale (llama-context.cpp:277-303):
     /// with no log multiplier, or one of 1, the two cancel and the net is 1 —
@@ -312,59 +373,8 @@ impl Hparams {
         }
         let indexer_top_k = positive(split, "attention.indexer.top_k")?;
         let rope_base = finite_positive(split, "rope.freq_base")?;
-        let scaling = "rope.scaling.type";
-        let kind = meta_str(split, scaling)?;
-        if kind != "yarn" {
-            return Err(metadata(
-                split,
-                scaling,
-                format!("is {kind:?}; this reader runs the model's YaRN"),
-            ));
-        }
-        let factor = finite_positive(split, "rope.scaling.factor")?;
-        let orig_ctx = positive(split, "rope.scaling.original_context_length")?;
-        // ggml's `n_ctx_orig` is an `int`.
-        if i32::try_from(orig_ctx).is_err() {
-            return Err(metadata(
-                split,
-                "rope.scaling.original_context_length",
-                format!("is {orig_ctx}, past ggml's int"),
-            ));
-        }
-        let beta_fast = finite_positive(split, "rope.scaling.yarn_beta_fast")?;
-        let beta_slow = finite_positive(split, "rope.scaling.yarn_beta_slow")?;
         let mut defaults = Vec::new();
-        let log_mul = match optional_f32(split, "rope.scaling.yarn_log_multiplier")? {
-            Some(v) => v,
-            None => {
-                defaults.push(
-                    "rope.scaling.yarn_log_multiplier = 0 (llama.cpp's default; the net \
-                     magnitude is 1 either way)"
-                        .to_string(),
-                );
-                0.0
-            }
-        };
-        let yarn = YarnKeys {
-            factor,
-            orig_ctx,
-            beta_fast,
-            beta_slow,
-            log_mul,
-        };
-        // The rope table is YaRN without magnitude scaling: a multiplier whose
-        // net magnitude is not 1 would rotate by values the table never applies.
-        let magnitude = yarn.magnitude();
-        if magnitude != 1.0 {
-            return Err(metadata(
-                split,
-                "rope.scaling.yarn_log_multiplier",
-                format!(
-                    "is {log_mul}, a net magnitude of {magnitude} on the rotated values; the \
-                     rope table applies none (net 1)"
-                ),
-            ));
-        }
+        let yarn = YarnKeys::read(split, &mut defaults)?;
         let (n_expert, n_used) = expert_counts(split)?;
         let expert_ff = positive(split, "expert_feed_forward_length")?;
         let n_shared = positive(split, "expert_shared_count")?;

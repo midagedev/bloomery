@@ -99,6 +99,7 @@ pub fn spec_of(hp: &Hparams, chat: ChatSpec) -> Result<ModelSpec, PlacementError
             value_norm: true,
             post_norms: true,
             layer_scale: true,
+            query_scale: None,
         }),
         logit_epilogue: None,
         chat,

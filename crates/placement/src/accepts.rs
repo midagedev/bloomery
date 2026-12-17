@@ -140,6 +140,8 @@ pub fn program_of(arch: Arch) -> Option<Program> {
         // No program runs lfm3 yet: a start that opens one of its files is refused by the
         // coverage check's one item, never sent down another family's path.
         Arch::Lfm3 => None,
+        // No program runs the decision encoder yet; the coverage check names it.
+        Arch::NemotronDecision => None,
         Arch::Ergo => Some(Program::ErgoBody),
     }
 }

@@ -38,6 +38,7 @@ pub mod minimaxm3;
 pub mod mistrallarge4;
 pub mod musespark;
 pub mod names;
+pub mod nemotron_decision;
 pub mod nemotron_h;
 pub mod nemotron_h_moe;
 pub mod noaux;

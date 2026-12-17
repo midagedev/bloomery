@@ -21,7 +21,7 @@ mod need;
 mod role;
 pub mod shape;
 
-pub use encoder::EncoderSpec;
+pub use encoder::{EncoderSpec, QueryScale};
 pub use need::{Need, Unimplemented, needs};
 pub use role::Role;
 
@@ -242,6 +242,10 @@ pub enum Arch {
     /// ([`PostExpNorm::PerExpert`]), beside a shared squared-ReLU expert with an output norm.
     /// No program runs it yet.
     Ergo,
+    /// NVIDIA Nemotron 3.5 Decision: Ministral 3's dense trunk (GQA layers with the pairwise rope
+    /// scaled by YaRN, a SwiGLU block) as an encoder, every position attending every other, read at
+    /// a request's readout tokens. No program runs it yet.
+    NemotronDecision,
 }
 
 impl Arch {
@@ -278,6 +282,7 @@ impl Arch {
             Arch::Inkling2 => "inkling2",
             Arch::Ernie55 => "ernie5_5",
             Arch::Ergo => "ergo",
+            Arch::NemotronDecision => "mistral3",
         }
     }
 }

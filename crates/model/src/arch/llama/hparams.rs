@@ -87,6 +87,13 @@ impl Hparams {
     /// not run, its rope pairing `pairing` — the family whose keys the file
     /// carries. Load-time only.
     pub fn read(split: &Split, pairing: RopeMode) -> Result<Hparams, PlacementError> {
+        plain_rope(split)?;
+        Hparams::read_scaled(split, pairing)
+    }
+
+    /// [`Hparams::read`] for a reader that reads the `rope.scaling.*` keys itself: they are not
+    /// looked at here.
+    pub(crate) fn read_scaled(split: &Split, pairing: RopeMode) -> Result<Hparams, PlacementError> {
         let mut defaults = Vec::new();
         let n_layer = positive(split, "block_count")?;
         let n_embd = positive(split, "embedding_length")?;
@@ -211,7 +218,6 @@ impl Rope {
                 format!("is {dims}, the head {head_dim}; this chain rotates whole heads"),
             ));
         }
-        plain_rope(split)?;
         let base = match split.value(&split.arch_key("rope.freq_base")) {
             Some(_) => finite_positive(split, "rope.freq_base")?,
             None => {
