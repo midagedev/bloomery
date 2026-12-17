@@ -1,9 +1,11 @@
 //! The r8 sidecar's command line (`model::r8file`): write it, check it against its source, or print where it goes.
 //! Two programs run it: `r8conv` from a source checkout and `bloomery-quantize r8` from a release archive.
 //!
-//!     convert <first shard> [<out>] [--tensors <name>,<name>...]
-//!     verify <first shard> [<sidecar>]
-//!     path <first shard>
+//! ```text
+//! convert <first shard> [<out>] [--tensors <name>,<name>...]
+//! verify <first shard> [<sidecar>]
+//! path <first shard>
+//! ```
 //!
 //! `convert` takes V4.1's own predicate: the gate and up stacks
 //! (`names::ffn_gate_exps`, `ffn_up_exps`) of every layer `Hparams` reads as

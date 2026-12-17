@@ -82,12 +82,13 @@ that build and run `tools/oxart-pack.sh target/release/bloomery-serve` before it
 and `tools/ulea-scan.py` checks each one).
 
 Recipes select `sm_121a` on a GB10 when `BLOOMERY_ARCH` is unset (`tools/arch.sh:15-35` at `c21e3b81`). That target
-turns on the native FP4 routed prompt path for NVFP4 and FP4-Local weights (`crates/gpu/build.rs:4-9` at `c21e3b81`;
-plain `sm_121` does not build it): both weights and activations use FP4 tensor cores. Dense MXFP8 prompt products use
-FP8 tensor cores the same way: each block of 32 activation values is rounded once to E4M3 with a shared power-of-two
-scale. Other routed formats keep their activation format, and decode is unchanged. An explicit `BLOOMERY_ARCH` still
-overrides the detected target; set it when invoking recipes from a machine without the target GPU. A machine whose every
-card is compute capability 12.0 (the RTX 50 series) builds `sm_120a`, and other machines keep `sm_86`.
+turns on the native FP4 prompt path for NVFP4 and FP4-Local routed experts and for the dense NVFP4 sites of the
+Qwen3.5/3.6/3.8 dense models (`crates/gpu/build.rs:4-9` at `c21e3b81`; plain `sm_121` does not build it): both weights
+and activations use FP4 tensor cores. Dense MXFP8 prompt products use FP8 tensor cores the same way: each block of 32
+activation values is rounded once to E4M3 with a shared power-of-two scale. Other routed formats keep their activation
+format, and decode is unchanged. An explicit `BLOOMERY_ARCH` still overrides the detected target; set it when invoking
+recipes from a machine without the target GPU. A machine whose every card is compute capability 12.0 (the RTX 50 series)
+builds `sm_120a`, and other machines keep `sm_86`.
 
 The release's GB10 archive (`bloomery-<version>-linux-aarch64-cuda-sm121a.tar.gz`) is this build, packed: `sm_121a`
 and the features above, `checkpoint` among them. The maintainers build it natively on a DGX Spark (`tools/release/build.sh` there with `BLOOMERY_BOX_LOCAL=1`, where
@@ -412,7 +413,7 @@ start. A machine whose every card is cc 12.0 builds `sm_120a`, and every other m
   byte. `sm_120a` PTX does not load on GB10 (`a PTX JIT compilation failed`; `ptxas` says a `sm_120a` program "cannot be
   compiled to future architecture"), so a Spark build names `sm_121a`, or `sm_120f` or `sm_121f` for a family build
   ([#19](https://github.com/midagedev/bloomery/issues/19#issuecomment-6104507343)). GB10 recipes select `sm_121a`
-  by default, enabling native W4A4 routed prompt products for NVFP4 and FP4-Local (section 2.1).
+  by default, enabling the native W4A4 prompt products for NVFP4 and FP4-Local (section 2.1).
 
 ## 7. One pool
 

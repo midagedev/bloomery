@@ -1350,8 +1350,8 @@ pub struct WideCx<'a> {
 /// The wide forms [`project_wide`] quantizes into for the `sites` of the
 /// model that read `k` values: `cols` columns of `k` values, one of each form
 /// the types of those sites read ([`WideActs::wants_of`], less the f32 rows,
-/// which are the caller's `x`); a site of another width is not counted.
-/// Load-time only.
+/// which are the caller's `x`, and the native FP4 columns, which no family's
+/// plan counts here); a site of another width is not counted. Load-time only.
 pub fn wide_acts_at<'s>(
     stream: &CudaStream,
     sites: impl IntoIterator<Item = &'s Site>,
@@ -1362,7 +1362,8 @@ pub fn wide_acts_at<'s>(
         .filter(|s| s.k == k)
         .map(|s| s.ty)
         .collect();
-    WideActs::new(stream, WideActs::wants_of(&tys).without_f32(), cols, k)
+    let forms = WideActs::wants_of(&tys).without_f32().without_fp4();
+    WideActs::new(stream, forms, cols, k)
 }
 
 /// `y = W · x` for each of `sites` over the batch's `m` rows of `x`, `rows`

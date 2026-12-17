@@ -114,7 +114,13 @@ impl Prompt {
         {
             acts.push(ActAt {
                 k,
-                acts: WideActs::new(stream, WideActs::wants_of(&tys).without_f32(), rows, k)?,
+                // `place::pass_bytes` counts no native FP4 columns.
+                acts: WideActs::new(
+                    stream,
+                    WideActs::wants_of(&tys).without_f32().without_fp4(),
+                    rows,
+                    k,
+                )?,
             });
         }
         let n_words = P_ROWS + sh.n_kv + rows;

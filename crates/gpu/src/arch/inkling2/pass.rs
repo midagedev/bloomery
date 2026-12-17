@@ -260,14 +260,9 @@ impl Bufs {
         } else {
             None
         };
-        let side = || {
-            WideActs::new(
-                stream,
-                WideActs::wants_of(inner).without_f32(),
-                rows.min(SMALL_ROWS),
-                n,
-            )
-        };
+        // `place::pass_bytes` counts the dense sites' rows in q8 blocks alone.
+        let wants = |tys| WideActs::wants_of(tys).without_f32().without_fp4();
+        let side = || WideActs::new(stream, wants(inner), rows.min(SMALL_ROWS), n);
         Ok(Bufs {
             x: z(rn)?,
             mix: [z(rn)?, z(rn)?, z(rn)?],
@@ -302,9 +297,9 @@ impl Bufs {
             pos: w(rows)?,
             n_keys: w(rows)?,
             picks: w(slots)?,
-            wide_n: WideActs::new(stream, WideActs::wants_of(inner).without_f32(), rows, n)?,
+            wide_n: WideActs::new(stream, wants(inner), rows, n)?,
             side_n: [side()?, side()?],
-            wide_q: WideActs::new(stream, WideActs::wants_of(outer).without_f32(), rows, q)?,
+            wide_q: WideActs::new(stream, wants(outer), rows, q)?,
             dense: GemmRoute::new(stream, rows, 1)?,
             x_rows: Rows::new(stream, rows, n, (s.forms.gate_up32, s.gate_up_nvfp4))?,
             g: z(slots * s.ff)?,

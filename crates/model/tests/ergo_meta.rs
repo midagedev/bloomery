@@ -42,7 +42,7 @@ const TENSORS: usize = 1_149;
 // expert's output normed and scaled by its own gain row, the shared expert 8192 wide with an
 // output norm, every sublayer joined by the gated residual at 1e-12 (bits 0x2b8cbccc), the head
 // the projection's values; a SentencePiece tokenizer whose file says `default`, the template of
-// 5,978 bytes whose markup selects no parser).
+// 5,978 bytes whose markup opens a thinking span and selects no tool parser).
 const VIEW: &[&str] = &[
     "arch Ergo",
     "hidden 8192 vocab 262144 ctx_train 1048576",
@@ -50,7 +50,8 @@ const VIEW: &[&str] = &[
     "layers 64 mtp 0",
     "hc None",
     "engram None",
-    "chat pre llama template bytes 5978 tools None reasoning None",
+    // PIN(2026-12-17): was `reasoning None`: the template's thinking span is ReasoningFormat::ERGO.
+    "chat pre llama template bytes 5978 tools None reasoning Some(ThinkSpan { open: \"<ctrl1>\", close: \"<ctrl2>\" })",
     "[0] gqa 64/8 x 128 rope NormTail 128 base 1000000 yarn - qk_norm true out_gate None win 512 || dense 32768 relusqr || gated",
     "[1-2,4-6,8-10,12-14,16-18,20-22,24-26,28-30,32-34,36-38,40-42,44-46,48-50,52-54,56-58,60-62] gqa 64/8 x 128 rope NormTail 128 base 1000000 yarn - qk_norm true out_gate None win 512 || moe 256/8 ff 4096 relusqr Sigmoid bias true norm true x2.828427 hash false expert-norm 0.000000000001 shared 8192 relusqr gate false out-norm 0.000000000001 || gated",
     "[3,7,11,15,19,23,27,31,35,39,43,47,51,55,59,63] gqa 64/8 x 128 rope None 0 base 0 yarn - qk_norm true out_gate None || moe 256/8 ff 4096 relusqr Sigmoid bias true norm true x2.828427 hash false expert-norm 0.000000000001 shared 8192 relusqr gate false out-norm 0.000000000001 || gated",

@@ -50,6 +50,17 @@ pub fn act32_col_bytes(k: usize) -> usize {
         .expect("the q8 blocks of 32's column bytes fit a usize")
 }
 
+/// Bytes of one native FP4 column of `k` values beside a `GemmAct32` one
+/// (`GemmAct32::new_routed`), 0 on a build without the native FP4 products.
+pub fn fp4_col_bytes(k: usize) -> usize {
+    if crate::NATIVE_FP4 {
+        usize::try_from(model::placement::kernels::native_fp4_col_bytes(k as u64))
+            .expect("the native FP4 column's bytes fit a usize")
+    } else {
+        0
+    }
+}
+
 /// Bytes of a `GemmRoute` table for `slots` slots over `experts` experts.
 pub fn route_bytes(slots: usize, experts: usize) -> usize {
     let tiles = slots / GEMM_BN + experts.min(slots);

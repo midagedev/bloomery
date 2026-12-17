@@ -85,7 +85,7 @@ use crate::gemm::{
     GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
 };
 use crate::kquant::{Act, SelDown};
-use crate::model::fit::{act_col_bytes, act32_col_bytes};
+use crate::model::fit::{act_col_bytes, act32_col_bytes, fp4_col_bytes};
 use crate::mxfp4::Nvfp4Kernels;
 use crate::mxfp4_sel::{Nvfp4Down, Nvfp4SelKernels, Nvfp4Stack};
 use crate::q5::Q8Blocks32;
@@ -123,8 +123,8 @@ pub fn reads_at(ty: SiteTy, k: usize) -> Form {
 
 /// The activation form a site of family `ty` reads on the wide arm ([`gemm`]): [`SiteTy::reads`],
 /// except NVFP4, whose GEMM reads the q8 blocks of 32 ([`Form::Q8x32`]) at any width of its
-/// 64-value blocks while its gemv reads the q8_1 rows ([`reads_at`]). [`WideActs::wants`] and the
-/// form a [`gated`] block's SwiGLU writes follow this, so the arm's forms have one owner.
+/// 64-value blocks, or the native FP4 columns held beside them ([`WideForms`]' `fp4`), while its
+/// gemv reads the q8_1 rows ([`reads_at`]). [`WideActs::wants`] and the form a [`gated`] block's SwiGLU writes follow this, so the arm's forms have one owner.
 #[must_use]
 pub fn reads_wide(ty: SiteTy) -> Form {
     kernels::dense(ty.ggml()).map_or_else(|| ty.reads(), kernels::SiteEntry::reads_wide)
@@ -1172,11 +1172,14 @@ impl WideKernels<'_> {
 
 /// Which forms of one wide input the sites of a unit read: q8_1 blocks of 128
 /// for a K-quant site, q8 blocks of 32 for a Q8_0, Q5_0 or NVFP4 site, the f32
-/// rows for an F32, MXFP8, FP8_B128 or BF16 site ([`reads_wide`]).
+/// rows for an F32, MXFP8, FP8_B128 or BF16 site ([`reads_wide`]). `fp4` asks
+/// the q8 blocks of 32 for the native FP4 columns beside them, which an NVFP4
+/// site's GEMM reads where the build has it ([`GemmAct32::new_routed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WideForms {
     pub q128: bool,
     pub q32: bool,
+    pub fp4: bool,
     pub f32: bool,
 }
 
@@ -1190,8 +1193,16 @@ impl WideForms {
         WideForms {
             q128,
             q32,
+            fp4: false,
             f32: false,
         }
+    }
+
+    /// `self` without the native FP4 columns: an NVFP4 site's GEMM then reads
+    /// the q8 blocks of 32. For a unit whose plan counts those alone.
+    #[must_use]
+    pub const fn without_fp4(self) -> WideForms {
+        WideForms { fp4: false, ..self }
     }
 
     /// `self` without the f32 rows, for a unit's input: its f32 rows are the
@@ -1207,6 +1218,7 @@ impl WideForms {
         WideForms {
             q128: self.q128 | other.q128,
             q32: self.q32 | other.q32,
+            fp4: self.fp4 | other.fp4,
             f32: self.f32 | other.f32,
         }
     }
@@ -1217,6 +1229,7 @@ impl WideForms {
     pub fn bytes(self, cols: usize, k: usize) -> usize {
         cols * (usize::from(self.q128) * act_col_bytes(k)
             + usize::from(self.q32) * act32_col_bytes(k)
+            + usize::from(self.q32 && self.fp4) * fp4_col_bytes(k)
             + usize::from(self.f32) * k * size_of::<f32>())
     }
 }
@@ -1235,7 +1248,7 @@ impl WideActs {
     /// The wide forms a site of type `ty` reads ([`reads_wide`]): q8_1 blocks
     /// of 128 for a K-quant site; q8 blocks of 32 (`GemmAct32`) for a Q8_0 site,
     /// for an NVFP4 site, whose gemv reads the q8_1 rows ([`reads_at`]) and
-    /// whose GEMM reads these, and for a Q5_0 site, whose gemv reads
+    /// whose GEMM reads these or the native FP4 columns, and for a Q5_0 site, whose gemv reads
     /// `Q8Blocks32` and whose GEMM reads the same blocks in the wide layout;
     /// the f32 rows for a site that reads those.
     #[must_use]
@@ -1244,6 +1257,7 @@ impl WideActs {
         WideForms {
             q128: reads == Form::Q8x128,
             q32: matches!(reads, Form::Q8x32 | Form::Q8Blocks32),
+            fp4: ty == SiteTy::Nvfp4,
             f32: reads == Form::F32,
         }
     }
@@ -1270,7 +1284,13 @@ impl WideActs {
                 .transpose()?,
             q32: forms
                 .q32
-                .then(|| GemmAct32::new(stream, cols, k))
+                .then(|| {
+                    if forms.fp4 {
+                        GemmAct32::new_routed(stream, cols, k)
+                    } else {
+                        GemmAct32::new(stream, cols, k)
+                    }
+                })
                 .transpose()?,
             f32: forms
                 .f32
@@ -1395,8 +1415,8 @@ impl WideActsMut<'_> {
 /// exactly `m` slots, and an F32 site runs only there (one column a slot);
 /// a form the site reads that `x` lacks is refused by name. `w` holds the
 /// resident weights `src` may name. An NVFP4 site's GEMM reads the q8 blocks
-/// of 32 ([`WideIn::q32`]), not the q8_1 blocks of 128 its gemv reads
-/// ([`reads_at`]); [`WideActs::wants`] names them, and a caller quantizes them
+/// of 32 or the native FP4 columns beside them ([`WideIn::q32`]), not the
+/// q8_1 blocks of 128 its gemv reads ([`reads_at`]); [`WideActs::wants`] names them, and a caller quantizes them
 /// for it as for a Q8_0 site.
 #[allow(
     clippy::too_many_arguments,
@@ -2053,7 +2073,9 @@ pub struct DenseActs {
 
 impl DenseActs {
     /// `cols` columns of `k` values in the quantized forms of `wants` (its
-    /// readers', [`resident_wants`]), with room for `forms`. Load-time only.
+    /// readers', [`resident_wants`]), with room for `forms`. The native FP4
+    /// columns `wants` may ask for are not held: [`DenseActs::of_sites`] holds
+    /// them. Load-time only.
     pub fn new(
         stream: &cuda_core::CudaStream,
         wants: WideForms,
@@ -2120,20 +2142,19 @@ impl DenseActs {
     pub fn bytes_of(tys: &[SiteTy], (cols, k): (usize, usize)) -> usize {
         let native = cfg!(bloomery_nvfp4_mma);
         let wants = WideActs::wants_of(tys);
-        let fp4 = native && k.is_multiple_of(64) && Fp4Rows::of(tys) != Fp4Rows::Unread;
+        let fp4 = fp4_col_bytes(k) > 0 && Fp4Rows::of(tys) != Fp4Rows::Unread;
         let q32 = wants.q32 && !(fp4 && Fp4Rows::of(tys) == Fp4Rows::Alone);
         let reads = |ty: SiteTy| tys.contains(&ty);
         let mxfp8 = native && (reads(SiteTy::Mxfp8) || reads(SiteTy::Fp8B128));
         let forms = WideForms {
             q32,
             f32: false,
-            ..wants
+            ..wants.without_fp4()
         };
-        // FP4 codes, a scale byte a 16-value block and a scale a column; a
-        // BF16 or MXFP8 form's values, scale bytes and refusal word.
+        // A BF16 or MXFP8 form's values, scale bytes and refusal word.
         forms.bytes(cols, k)
             + cols
-                * (usize::from(fp4) * (k / 2 + k / 16 + 4)
+                * (usize::from(fp4) * fp4_col_bytes(k)
                     + usize::from(reads(SiteTy::Bf16)) * (2 * k + 4)
                     + usize::from(mxfp8) * (k + k / 32 + 4))
     }
@@ -2519,15 +2540,19 @@ mod tests {
             };
             assert_eq!(reads_wide(ty), want, "{ty}");
         }
-        assert_eq!(WideActs::wants(SiteTy::Nvfp4), WideForms::q8(false, true));
+        let nvfp4 = WideForms {
+            fp4: true,
+            ..WideForms::q8(false, true)
+        };
+        assert_eq!(WideActs::wants(SiteTy::Nvfp4), nvfp4);
         assert_eq!(
             WideActs::wants_of(&[SiteTy::Nvfp4, SiteTy::Nvfp4, SiteTy::Nvfp4]),
-            WideForms::q8(false, true)
+            nvfp4
         );
         // A K-quant gate and up beside an NVFP4 down hold both quantized forms.
         assert_eq!(
             WideActs::wants_of(&[SiteTy::Q4K, SiteTy::Nvfp4]),
-            WideForms::q8(true, true)
+            nvfp4.union(WideForms::q8(true, false))
         );
     }
 
@@ -2809,6 +2834,7 @@ mod tests {
             WideForms {
                 q128: false,
                 q32: false,
+                fp4: false,
                 f32: true,
             }
         );
@@ -2827,6 +2853,7 @@ mod tests {
         let f32_rows = WideForms {
             q128: false,
             q32: false,
+            fp4: false,
             f32: true,
         };
         for &ty in SiteTy::ALL {
@@ -2844,6 +2871,7 @@ mod tests {
             WideForms {
                 q128: true,
                 q32: true,
+                fp4: false,
                 f32: true,
             }
         );

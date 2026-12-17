@@ -19,7 +19,7 @@ use super::spec;
 use crate::arch::coverage;
 use crate::arch::place_hybrid::{self, RingForms};
 use crate::placement::accepts::{Program, routed_rule};
-use crate::placement::kernels::wide_act_bytes;
+use crate::placement::kernels::{native_fp4_col_bytes, wide_act_bytes};
 use crate::placement::{
     Machine, ModelTensors, PlacementError, Plan, PlanLevers, Unimplemented, plan_routed_reserving,
 };
@@ -327,18 +327,6 @@ pub fn pass_shape(
     })
 }
 
-/// Bytes of one native FP4 column of `k` values beside a 32-value column ([`pass_bytes`]'s
-/// expert term, the planes `GemmAct32::new_routed` holds on a build with the native FP4
-/// products): a code nibble a value (`k / 8` words), a scale word a 64-value step (`k / 64`
-/// words) and the column's f32 scale. A width that is no multiple of 64 makes no native form.
-fn native_fp4_col_bytes(k: usize) -> usize {
-    if k.is_multiple_of(64) {
-        k / 2 + k / 16 + size_of::<f32>()
-    } else {
-        0
-    }
-}
-
 /// Rows up to which a prompt pass is a few-block grid on every launch (a wide GEMM's grid is a
 /// block a row tile and a column tile): its sibling projections run on side streams, the second
 /// and third inputs of a three-input visit hold forms of their own for that many columns
@@ -452,7 +440,7 @@ pub fn pass_bytes(s: &PassShape, rows: usize, native_fp4: bool) -> u64 {
     let route = place_hybrid::route_bytes(rows);
     let native = |cols: usize, k: usize, on: bool| {
         if native_fp4 && on {
-            cols * native_fp4_col_bytes(k)
+            cols * native_fp4_col_bytes(k as u64) as usize
         } else {
             0
         }

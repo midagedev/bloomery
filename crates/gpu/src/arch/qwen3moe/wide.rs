@@ -1688,9 +1688,10 @@ mod tests {
     }
 
     /// A dense layer's wide arena holds the forms its sites read on the wide arm
-    /// ([`crate::site::reads_wide`]): an NVFP4 FFN reads the q8 blocks of 32, so beside Q8_0
-    /// attention its arena is a Q8_0 FFN's, and a K-quant FFN's, which also reads the q8_1 blocks
-    /// of 128, is larger. The bytes are what a plan counts for the card (`arena_bytes`).
+    /// ([`crate::site::reads_wide`]): an NVFP4 FFN reads the q8 blocks of 32 and the native FP4
+    /// columns, so beside Q8_0 attention its arena is a Q8_0 FFN's and those columns of the
+    /// hidden and ff rows, and a K-quant FFN's, which also reads the q8_1 blocks of 128, is
+    /// larger. The bytes are what a plan counts for the card (`arena_bytes`).
     #[test]
     fn a_dense_nvfp4_ffn_holds_the_q32_forms_its_wide_sites_read() {
         let d = Dims {
@@ -1710,7 +1711,11 @@ mod tests {
             [p.ffn.gate_ty, p.ffn.up_ty, p.ffn.down_ty] = [ffn; 3];
             arena_bytes(&d, 2 * GEMV_COLS, Forms::of(&[p], &d))
         };
-        assert_eq!(bytes(SiteTy::Nvfp4), bytes(SiteTy::Q8_0));
+        let fp4 = [d.hidden, d.ff].map(crate::model::fit::fp4_col_bytes);
+        assert_eq!(
+            bytes(SiteTy::Nvfp4),
+            bytes(SiteTy::Q8_0) + 2 * GEMV_COLS * (fp4[0] + fp4[1])
+        );
         assert!(bytes(SiteTy::Q5K) > bytes(SiteTy::Nvfp4));
     }
 }
