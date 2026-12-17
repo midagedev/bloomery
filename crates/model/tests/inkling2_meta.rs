@@ -424,8 +424,8 @@ fn inkling2_small_header_reads_as_the_file_does() {
 /// layers 20-47 — 16,787,533,824 B in the file, 16,799,514,624 B of uploads — and 182,214,365,184
 /// B on the host [derived: on the gate machine (`workstation::plan_gate`, the 3090's
 /// 25,350,373,376 usable bytes) the card's dense bytes, the experts' uploads with their rounding,
-/// the K/V, the scratch and the context term leave a headroom of 1,570,570,240 B; less the 1 GiB
-/// margin and the pass's reserve (488,579,676 B) 8,248,740 B stay, under one expert's 10,203,392
+/// the K/V, the scratch, the context term and the pass's reserve (488,579,676 B, the card's prompt
+/// term) leave a headroom of 1,081,990,564 B; less the 1 GiB margin 8,248,740 B stay, under one expert's 10,203,392
 /// B, so the rule's 33rd round stops after its twentieth expert, layer 19's]. Before the pin
 /// every expert was the host's (the down arm read the 32-value forms alone). The 5090 gives the
 /// rule more room.
@@ -444,14 +444,17 @@ fn inkling2_small_reads_and_the_card_leg_takes_its_share() {
     let reserve = inputs
         .pass_reserve(4096, true)
         .expect("the pass's reserve counts");
-    // The derivation of the count: what the card holds past the margin and the pass's reserve
-    // after the rule stopped is under one expert's bytes, so the next expert did not fit.
+    // The derivation of the count: the headroom, which the pass's reserve is already out of, less
+    // the margin is, after the rule stopped, under one expert's bytes, so the next expert did not fit.
     let stage = &plan.cards[0];
+    assert_eq!(
+        stage.prompt_bytes, reserve,
+        "the plan holds the pass's reserve as the card's prompt term"
+    );
     let free = u64::try_from(stage.headroom_bytes)
         .ok()
         .and_then(|h| h.checked_sub(plan.machine.cards[0].margin_bytes))
-        .and_then(|h| h.checked_sub(reserve))
-        .expect("the headroom covers the margin and the pass's reserve");
+        .expect("the headroom covers the margin");
     assert_eq!(
         (stage.dense_bytes, stage.expert_bytes, stage.rounding_bytes),
         (5_339_522_304, 16_799_514_624, 644_422_400),
@@ -492,7 +495,8 @@ fn inkling2_small_reads_and_the_card_leg_takes_its_share() {
     assert_eq!(plan.host.experts, 16_876, "the host's experts");
     // The gate's own plan (`gate_inkling2_small`, `CTX` 2048 on the same machine): the rule's 33rd
     // round reaches layer 26. PIN(2026-12-04): 1,563 experts, 182,142,950,400 B on the host of
-    // 16,869; the headroom 1,564,278,784 B less the margin and the pass's reserve leaves 1,957,284 B.
+    // 16,869; the headroom 1,075,699,108 B, the pass's reserve out of it, less the margin leaves
+    // 1,957,284 B.
     let gate = inputs
         .plan(&machine, 2048, &PlanLevers::default(), true)
         .expect("the gate machine plans the Small at the gate's context");
@@ -514,8 +518,7 @@ fn inkling2_small_reads_and_the_card_leg_takes_its_share() {
     let free = u64::try_from(gate.cards[0].headroom_bytes)
         .ok()
         .and_then(|h| h.checked_sub(gate.machine.cards[0].margin_bytes))
-        .and_then(|h| h.checked_sub(reserve))
-        .expect("the headroom covers the margin and the pass's reserve");
+        .expect("the headroom covers the margin");
     assert_eq!(free, 1_957_284, "the gate card's room past its terms");
 }
 
