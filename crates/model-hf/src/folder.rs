@@ -112,6 +112,12 @@ pub trait FolderMap: Sized {
     /// The tokenizer's vocabulary fields of the config.
     fn vocab(&self) -> &VocabSpec;
 
+    /// The quantization config the folder's tensors are placed by: the folder's `config.json`
+    /// (and `hf_quant_config.json`) unless the map's folder has none of its own.
+    fn quant_config(&self, dir: &Path) -> Result<Config, Error> {
+        Ok(Config::read(dir)?)
+    }
+
     /// The tensors a folder of this config stores, and which of the index's other names the map
     /// skips; `None` for a map that cannot say them from the config alone. `prepare --follow`
     /// plans from them before the folder's shards are all there and holds each shard's own
@@ -422,7 +428,13 @@ pub fn read_staged<M: FolderMap>(
 
 /// A folder's config, read.
 pub(crate) fn read_config(dir: &Path) -> Result<Json, Error> {
-    read_json(&dir.join("config.json"))
+    let config = dir.join("config.json");
+    let params = dir.join("params.json");
+    // A Mistral consolidated folder has `params.json` where Hugging Face has `config.json`.
+    if !config.exists() && params.exists() {
+        return crate::arch::mistral5::from_params(read_json(&params)?);
+    }
+    read_json(&config)
 }
 
 /// The JSON file at `path`, read; a file that cannot be read or parsed is refused by its path.
@@ -514,7 +526,13 @@ fn fold<M: FolderMap>(
         plan,
         planned,
         skipped,
-    } = plan_tensors(&checkpoint, &Config::read(dir)?, &entries, q8, keep)?;
+    } = plan_tensors(
+        &checkpoint,
+        &checkpoint.quant_config(dir)?,
+        &entries,
+        q8,
+        keep,
+    )?;
     let planned = select.apply(planned)?;
     let kvs = checkpoint.header(
         &planned
@@ -540,6 +558,12 @@ fn tokenized<M: FolderMap>(
     checkpoint: &M,
     mut kvs: Vec<(String, Value)>,
 ) -> Result<(Vec<(String, Value)>, tokenizer::Tokenizer), Error> {
+    if !dir.join("tokenizer.json").exists() && dir.join("tekken.json").exists() {
+        return Err(Error::Refused(format!(
+            "{}: tekken.json has no reader yet (the tokenizer's round); the folder has no              tokenizer.json",
+            dir.display()
+        )));
+    }
     let vocab = hf::vocab::keys(dir, checkpoint.vocab())?;
     kvs.extend(vocab.keys.iter().cloned());
     let tokenizer = served_as_hf(&kvs, &vocab)?;
@@ -1312,6 +1336,14 @@ pub fn planned_tensors<S>(
     for (name, mut m) in mapped {
         let source = &m.sources[0];
         let format = modelopt::format_of(&m.placed(plan)?)?;
+        if m.role == Use::Mxfp8Scaled
+            && m.placed(plan)?.iter().any(|(_, p)| p.companions.is_empty())
+        {
+            return Err(refuse(
+                source,
+                "is read as MXFP8 under a qscale_weight, and none sits beside it",
+            ));
+        }
         m.role = m.role.of(format);
         m.origin = match (keep, m.origin) {
             (Keep::Made | Keep::Source, _) => Origin::Made,
@@ -1395,7 +1427,7 @@ pub fn planned_tensors<S>(
             .reads_scale()
             .then_some(match m.role {
                 Use::Rows => 1,
-                Use::Matrix(_) | Use::Q8_0 | Use::Fp8Rows => {
+                Use::Matrix(_) | Use::Q8_0 | Use::Fp8Rows | Use::Mxfp8Scaled => {
                     if m.dims.len() == 3 {
                         m.dims[2] as usize
                     } else {
@@ -2843,5 +2875,24 @@ mod tests {
         let mut n = gain(GgmlType::BF16.as_u32(), &[1.0]);
         let e = PlusOne.apply(&mut n).unwrap_err();
         assert!(e.contains("+1 needs F32, not type"), "{e}");
+    }
+
+    /// A folder that holds `tekken.json` and no `tokenizer.json` is refused by name before the
+    /// vocabulary's read, not as a missing `tokenizer.json`: the format has no reader yet.
+    #[test]
+    fn a_tekken_folder_is_refused_by_name_until_its_reader_exists() {
+        let dir = temp_dir("tekken");
+        std::fs::write(dir.join("tekken.json"), "{}").unwrap();
+        let params =
+            crate::arch::mistral5::from_params(crate::test_support::json("mistral5-params.json"))
+                .unwrap();
+        let checkpoint = crate::arch::mistral5::Checkpoint::parse(&params).unwrap();
+        let e = tokenized(&dir, &checkpoint, vec![])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("tekken.json has no reader yet"), "{e}");
+        std::fs::remove_file(dir.join("tekken.json")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

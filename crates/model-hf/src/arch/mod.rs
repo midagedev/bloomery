@@ -16,6 +16,7 @@ pub mod kimi_k3;
 pub mod lfm3;
 pub mod llama;
 pub mod minimaxm3;
+pub mod mistral5;
 pub mod nemotron_h;
 pub mod qwen35moe;
 pub mod qwen3moe;
@@ -92,6 +93,11 @@ pub const MAPS: &[MapRow] = &[
         model_types: <ergo::Checkpoint as FolderMap>::MODEL_TYPES,
         open: folder::open_as::<ergo::Checkpoint>,
         architecture: folder::architecture_as::<ergo::Checkpoint>,
+    },
+    MapRow {
+        model_types: <mistral5::Checkpoint as FolderMap>::MODEL_TYPES,
+        open: folder::open_as::<mistral5::Checkpoint>,
+        architecture: folder::architecture_as::<mistral5::Checkpoint>,
     },
 ];
 

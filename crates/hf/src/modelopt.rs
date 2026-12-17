@@ -102,6 +102,13 @@ pub enum Use {
     Fp8Rows,
     /// A table the host reads a row at a time ([`GgmlType::F8E4M3_ROWS`]).
     Rows,
+    /// A BF16 matrix that holds an F32 `qscale_weight` beside it (a Mistral consolidated
+    /// checkpoint's FP8-trained weights: its place names the scale), read as
+    /// [`GgmlType::MXFP8`] the way the checkpoint's own loader quantizes it: each 32 values of a
+    /// row divided by the block's power-of-two scale and rounded to E4M3 (ties to even), the
+    /// scale's exponent the block's E8M0 byte ([`mxfp8_scaled`]). The values are the master
+    /// weights, not FP8 ones: the rounding is the conversion, and most values move by it.
+    Mxfp8Scaled,
 }
 
 impl Use {
@@ -142,6 +149,7 @@ pub struct Normal {
 /// | MXFP4 (OCP): E2M1 pairs, one E8M0 a 32 values; as a stack of experts one bare 3-D tensor beside its scale plane ([`Format::Mxfp4Stacked`]) | [`GgmlType::MXFP4`], each block's scale byte as stored and its codes moved to ggml's order (`mxfp4_append`), a stack one matrix an expert | none |
 /// | MLX affine, 4 or 8 bits, groups of 64 | the card type the format is held in: [`GgmlType::MLX_A4`] or [`GgmlType::MLX_A8`] for BF16 scales and biases, [`GgmlType::MLX_A4H`] or [`GgmlType::MLX_A8H`] for F16 ones, each group's words, scale and bias as stored, a stack one tensor `[k, rows, n_expert]` (`mlx_affine`) | none |
 /// | BF16, F32 | Q8_0, F32 or BF16 as [`Plain`] says | none |
+/// | BF16 with a `qscale_weight` companion | [`Use::Mxfp8Scaled`]: [`GgmlType::MXFP8`], the values rounded to E4M3 under the block's power-of-two scale ([`mxfp8_scaled`]) | none |
 /// | F16 | F32 only, each value widened exactly; Q8_0 and BF16 have no type for it | none |
 /// | BF16, F32, or F8_E4M3 held as FP8_B128 | [`Use::Q8_0`]: Q8_0, an FP8 weight decoded exactly and quantized again | none |
 /// | as the row above | [`Use::Fp8Rows`]: as [`Use::of`] settles it | none |
@@ -187,6 +195,7 @@ pub fn type_of(format: Format, role: Use) -> Option<u32> {
         }
         (Format::Bf16, Use::Matrix(Plain::Bf16)) => Some(GgmlType::BF16.as_u32()),
         (Format::Mxfp4 | Format::Mxfp4Stacked, Use::Matrix(_)) => Some(GgmlType::MXFP4.as_u32()),
+        (Format::Bf16, Use::Mxfp8Scaled) => Some(GgmlType::MXFP8.as_u32()),
         (Format::Fp8Tensor, Use::Rows) => Some(GgmlType::F8E4M3_ROWS.as_u32()),
         (Format::Mxfp8, Use::Rows) => Some(GgmlType::MXFP8.as_u32()),
         _ => None,
@@ -270,6 +279,19 @@ pub fn normalize<'a>(
     sources: &[(&str, &Placed)],
     role: Use,
 ) -> Result<Normal, Error> {
+    if role == Use::Mxfp8Scaled {
+        let [source] = sources else {
+            return Err(Error::Format {
+                name: sources.first().map_or("a tensor", |s| s.0).to_string(),
+                format: Format::Bf16,
+                what: format!(
+                    "in a stack of {}: a pow2-scaled matrix is one source",
+                    sources.len()
+                ),
+            });
+        };
+        return mxfp8_scaled(&get, *source, None);
+    }
     let format = format_of(sources)?;
     let role = role.of(format);
     let (name, placed) = sources[0];
@@ -349,6 +371,20 @@ pub fn normalize_part<'a>(
     dims: &[u64],
     at: (usize, Range<u64>),
 ) -> Result<Normal, Error> {
+    if role == Use::Mxfp8Scaled {
+        let [source] = sources else {
+            return Err(Error::Format {
+                name: sources.first().map_or("a tensor", |s| s.0).to_string(),
+                format: Format::Bf16,
+                what: format!(
+                    "in a stack of {}: a pow2-scaled matrix is one source",
+                    sources.len()
+                ),
+            });
+        };
+        let cut = scaled_cut(&get, *source, dims, at)?;
+        return mxfp8_scaled(&get, *source, Some(cut));
+    }
     let cuts = match plan_part(&get, sources, role, dims, at)? {
         PartPlan::Sources(r) => return normalize(get, &sources[r], role),
         PartPlan::Stacked(r) => {
@@ -516,6 +552,19 @@ fn plan_part<'a>(
         what,
     };
     let first = sources[0].0;
+    if role == Use::Mxfp8Scaled {
+        let [source] = sources else {
+            return Err(refuse(
+                first,
+                format!(
+                    "in a stack of {}: a pow2-scaled matrix is one source",
+                    sources.len()
+                ),
+            ));
+        };
+        scaled_cut(get, *source, dims, (dim, at))?;
+        return Ok(PartPlan::Sources(0..1));
+    }
     if role == Use::Rows {
         return Err(refuse(first, "is a row table, which is read whole".into()));
     }
@@ -1855,6 +1904,223 @@ fn fp8_append<'a>(
         check(&out[at..]).map_err(|e| refuse(format!("row {row}: {e}")))?;
     }
     Ok([rows, k])
+}
+
+/// The byte of `x` in E4M3 (`float8_e4m3fn`: no infinity, S.1111.111 is NaN, the largest value
+/// 448), rounded to the nearest value with ties to even, as PyTorch's cast rounds. `x` is finite
+/// and `|x| <= 448`.
+fn e4m3_rne(x: f32) -> u8 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let a = bits & 0x7fff_ffff;
+    // Below the smallest normal (2^-6) the values are multiples of 2^-9: the byte is the
+    // multiple, and the rounding to 8 of them is the smallest normal's own byte (0x08).
+    if a < 0x3c80_0000 {
+        return sign | (f32::from_bits(a) * 512.0).round_ties_even() as u8;
+    }
+    // The 3 mantissa bits kept, the 20 dropped ones rounded to even in the integer; E4M3's
+    // exponent bias 7 is f32's 127 less 120, so the byte is the rounded field less 120 << 3.
+    let rounded = (a + 0x7_ffff + ((a >> 20) & 1)) >> 20;
+    sign | (rounded - (120 << 3)) as u8
+}
+
+/// A pow2-scaled matrix as its place reads it: the BF16 weight `[rows, k]` and its F32
+/// `qscale_weight` `[rows, k/32]`.
+struct Scaled<'a> {
+    weight: Raw<'a>,
+    scale: Raw<'a>,
+    rows: usize,
+    k: usize,
+}
+
+/// The part of a [`Scaled`] a read makes: rows, and 32-value blocks of each row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScaledCut {
+    rows: Range<usize>,
+    blocks: Range<usize>,
+}
+
+fn scaled_read<'a>(
+    get: &impl Fn(&str) -> Result<Raw<'a>, safetensors::Error>,
+    (weight, placed): (&str, &Placed),
+) -> Result<Scaled<'a>, Error> {
+    let refuse = |what: String| Error::Format {
+        name: weight.to_string(),
+        format: placed.format,
+        what,
+    };
+    if placed.format != Format::Bf16 {
+        return Err(refuse("is not BF16, which a pow2-scaled matrix is".into()));
+    }
+    let Some(sname) = placed.companions.first() else {
+        return Err(refuse("its place names no qscale_weight".into()));
+    };
+    let (w, s) = (get(weight)?, get(sname)?);
+    let &[rows, k] = w.shape else {
+        return Err(refuse(format!("shape {:?}, not [rows, k]", w.shape)));
+    };
+    if w.dtype != Dtype::Bf16
+        || rows == 0
+        || k == 0
+        || !k.is_multiple_of(32)
+        || Some(w.bytes.len()) != rows.checked_mul(k).and_then(|n| n.checked_mul(2))
+    {
+        return Err(refuse(format!(
+            "{} {:?} ({} bytes), not BF16 rows of whole 32-value blocks",
+            w.dtype.name(),
+            w.shape,
+            w.bytes.len()
+        )));
+    }
+    let blocks = k / 32;
+    if s.dtype != Dtype::F32
+        || s.shape != [rows, blocks]
+        || Some(s.bytes.len()) != rows.checked_mul(blocks).and_then(|n| n.checked_mul(4))
+    {
+        return Err(refuse(format!(
+            "{sname} {} {:?} ({} bytes): not one F32 scale a 32 values of [{rows}, {k}]",
+            s.dtype.name(),
+            s.shape,
+            s.bytes.len()
+        )));
+    }
+    Ok(Scaled {
+        weight: w,
+        scale: s,
+        rows,
+        k,
+    })
+}
+
+/// The cut `at` (values along dim `dim` of `dims`, the matrix's ggml `[k, rows]`) of a pow2-scaled
+/// matrix: whole rows, or whole 32-value blocks of every row. Checked against the stored shapes
+/// alone.
+///
+/// # Errors
+///
+/// A weight or scale of another shape, dtype or size than [`mxfp8_scaled`] reads, dims other than
+/// `[k, rows]`, a dim other than the two, a range off the matrix, and values that cut a block,
+/// each by name.
+pub(crate) fn scaled_cut<'a>(
+    get: &impl Fn(&str) -> Result<Raw<'a>, safetensors::Error>,
+    source: (&str, &Placed),
+    dims: &[u64],
+    (dim, at): (usize, Range<u64>),
+) -> Result<ScaledCut, Error> {
+    let m = scaled_read(get, source)?;
+    let refuse = |what: String| Error::Format {
+        name: source.0.to_string(),
+        format: source.1.format,
+        what,
+    };
+    if dims != [m.k as u64, m.rows as u64] {
+        return Err(refuse(format!(
+            "{dims:?} are not [k, rows] of the stored [{}, {}]",
+            m.rows, m.k
+        )));
+    }
+    let blocks = m.k / 32;
+    let (start, end) = (at.start as usize, at.end as usize);
+    let held = if dim == 0 { m.k } else { m.rows };
+    if dim > 1 || at.start >= at.end || end > held {
+        return Err(refuse(format!(
+            "values {at:?} along dim {dim} of {dims:?}: not a range inside the matrix"
+        )));
+    }
+    if dim == 0 {
+        if !start.is_multiple_of(32) || !end.is_multiple_of(32) {
+            return Err(refuse(format!(
+                "values {at:?} along dim 0 cut a 32-value scale block"
+            )));
+        }
+        return Ok(ScaledCut {
+            rows: 0..m.rows,
+            blocks: start / 32..end / 32,
+        });
+    }
+    Ok(ScaledCut {
+        rows: start..end,
+        blocks: 0..blocks,
+    })
+}
+
+/// The BF16 weight of `source` (the place's one companion its F32 `qscale_weight`) as
+/// [`GgmlType::MXFP8`] blocks, whole or the `cut` of it: for each 32 values of a row, the
+/// block's scale byte (E8M0, the exponent of its power-of-two scale) then the 32 values divided
+/// by the scale and rounded to E4M3, ties to even — the conversion the checkpoint's own loader
+/// makes (`quantize_weight_to_mxfp8` and `mxfp8_scale_exponents` of Mistral's vLLM fork). The
+/// division by a power of two is exact, so the rounding is the only step that moves a value, and
+/// it moves most of them: a BF16 master value lies on the E4M3 grid about once in sixteen.
+///
+/// # Errors
+///
+/// Shapes and dtypes [`scaled_read`] refuses; a scale that is not a positive normal power of two
+/// (its E8M0 byte would be wrong), a non-finite weight, and a quotient above 448 (which the
+/// loader would saturate: the scales are chosen so that none is), each naming the row and block.
+pub(crate) fn mxfp8_scaled<'a>(
+    get: &impl Fn(&str) -> Result<Raw<'a>, safetensors::Error>,
+    source: (&str, &Placed),
+    cut: Option<ScaledCut>,
+) -> Result<Normal, Error> {
+    let m = scaled_read(get, source)?;
+    let blocks = m.k / 32;
+    let cut = cut.unwrap_or(ScaledCut {
+        rows: 0..m.rows,
+        blocks: 0..blocks,
+    });
+    let refuse = |row: usize, block: usize, what: String| Error::Format {
+        name: source.0.to_string(),
+        format: source.1.format,
+        what: format!("row {row} block {block}: {what}"),
+    };
+    let n_blocks = cut.rows.len() * cut.blocks.len();
+    let mut out = Vec::new();
+    out.try_reserve_exact(n_blocks * 33)
+        .map_err(|e| Error::Format {
+            name: source.0.to_string(),
+            format: source.1.format,
+            what: format!("{} block bytes: {e}", n_blocks * 33),
+        })?;
+    let scales = m.scale.bytes.as_chunks::<4>().0;
+    let values = m.weight.bytes.as_chunks::<2>().0;
+    for row in cut.rows.clone() {
+        for block in cut.blocks.clone() {
+            let scale = f32::from_le_bytes(scales[row * blocks + block]);
+            let sbits = scale.to_bits();
+            let exp = (sbits >> 23) & 0xff;
+            if sbits & 0x807f_ffff != 0 || !(1..=254).contains(&exp) {
+                return Err(refuse(
+                    row,
+                    block,
+                    format!("scale {scale} is not a positive normal power of two"),
+                ));
+            }
+            out.push(exp as u8);
+            // Exact: 1 over a power of two in E8M0's range is a power of two f32 holds.
+            let inverse = 1.0 / scale;
+            let at = row * m.k + block * 32;
+            for (i, v) in values[at..at + 32].iter().enumerate() {
+                let w = f32::from_bits(u32::from(u16::from_le_bytes(*v)) << 16);
+                let q = w * inverse;
+                if !q.is_finite() || q.abs() > 448.0 {
+                    return Err(refuse(
+                        row,
+                        block,
+                        format!(
+                            "value {i} is {w}, {q} under its scale {scale}: E4M3 holds up to 448"
+                        ),
+                    ));
+                }
+                out.push(e4m3_rne(q));
+            }
+        }
+    }
+    Ok(Normal {
+        type_id: GgmlType::MXFP8.as_u32(),
+        dims: vec![(cut.blocks.len() * 32) as u64, cut.rows.len() as u64],
+        bytes: out,
+        scale: vec![],
+    })
 }
 
 /// Appends the MXFP4 (OCP) weight `weight`, U8 or I8 `[rows, k/2]` (value `2i` the low nibble of
@@ -5857,5 +6123,340 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("one tensor"), "{e}");
+    }
+}
+
+/// [`Use::Mxfp8Scaled`]: a BF16 master weight under an F32 power-of-two `qscale_weight`, written
+/// as MXFP8 blocks the way the checkpoint's own loader rounds it.
+#[cfg(test)]
+mod mxfp8_scaled_tests {
+    use gguf::quant::fp32_to_bf16_bits;
+    use safetensors::{Safetensors, write};
+
+    use super::*;
+
+    /// The value of the E4M3 byte `b` (`float8_e4m3fn`: S.EEEE.MMM, bias 7, no infinity; the byte
+    /// S.1111.111 is NaN and not asked for).
+    fn e4m3_value(b: u8) -> f64 {
+        let (exp, man) = (i32::from(b >> 3 & 0xf), f64::from(b & 7));
+        if exp == 0 {
+            man / 8.0 * 2f64.powi(-6)
+        } else {
+            (1.0 + man / 8.0) * 2f64.powi(exp - 7)
+        }
+    }
+
+    /// The byte of `x` found by brute force: the nearest of the 127 finite magnitudes, a tie to
+    /// the even one, the sign by its bit.
+    fn nearest(x: f64) -> u8 {
+        let a = x.abs();
+        let (mut best, mut gap) = (0u8, f64::MAX);
+        for b in 0..=0x7eu8 {
+            let d = (e4m3_value(b) - a).abs();
+            if d < gap || (d == gap && b % 2 == 0) {
+                (best, gap) = (b, d);
+            }
+        }
+        best | if x.is_sign_negative() { 0x80 } else { 0 }
+    }
+
+    /// `e4m3_rne` is the nearest E4M3 value with ties to even: on every BF16 value up to 448 (the
+    /// values a master weight is made of), on both sides of every midpoint between two
+    /// neighbours, and on the midpoints themselves, which are the ties. Mutant: the
+    /// `(a >> 20) & 1` of the rounding dropped (ties go up, not to even).
+    #[test]
+    fn e4m3_rne_is_the_nearest_value_with_ties_to_even() {
+        let mut checked = 0u32;
+        let mut check = |x: f32| {
+            assert_eq!(
+                e4m3_rne(x),
+                nearest(f64::from(x)),
+                "{x:e} ({:#010x})",
+                x.to_bits()
+            );
+            checked += 1;
+        };
+        for bits in 0..=u16::MAX {
+            let x = f32::from_bits(u32::from(bits) << 16);
+            if x.is_finite() && x.abs() <= 448.0 {
+                check(x);
+            }
+        }
+        for b in 0..0x7eu8 {
+            let mid = ((e4m3_value(b) + e4m3_value(b + 1)) / 2.0) as f32;
+            for x in [
+                mid,
+                f32::from_bits(mid.to_bits() - 1),
+                f32::from_bits(mid.to_bits() + 1),
+            ] {
+                check(x);
+                check(-x);
+            }
+        }
+        check(448.0);
+        check(-448.0);
+        check(f32::from_bits(448.0f32.to_bits() - 1));
+        // 65,536 patterns less the infinities, NaNs and the values past 448, and 6 values at each
+        // of the 126 midpoints, and four more.
+        assert!(checked > 30_000, "{checked}");
+        // The smallest subnormal, its half (a tie to the even zero) and just past it.
+        assert_eq!(e4m3_rne(2f32.powi(-9)), 0x01);
+        assert_eq!(e4m3_rne(2f32.powi(-10)), 0x00);
+        assert_eq!(e4m3_rne(f32::from_bits(2f32.powi(-10).to_bits() + 1)), 0x01);
+        assert_eq!(e4m3_rne(-0.0), 0x80);
+    }
+
+    /// The BF16 bytes of `values`.
+    fn bf16(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|&v| fp32_to_bf16_bits(v).to_le_bytes())
+            .collect()
+    }
+
+    fn f32s(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// 2 rows of 64 values: the blocks' scales 2^-8, 2^3, 2^-10 and 2^-7, the values a pseudo-random
+    /// spread over `[-448, 448]` times its block's scale, BF16-rounded.
+    fn matrix() -> (Vec<f32>, Vec<f32>) {
+        let scales = vec![2f32.powi(-8), 2f32.powi(3), 2f32.powi(-10), 2f32.powi(-7)];
+        let mut state = 0x9e37_79b9u32;
+        let mut weights = Vec::new();
+        for scale in &scales {
+            for _ in 0..32 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let unit = (state >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0;
+                weights.push(unit * 448.0 * scale);
+            }
+        }
+        // One block holds the extreme values themselves.
+        weights[0] = 448.0 * scales[0];
+        weights[1] = -448.0 * scales[0];
+        (weights, scales)
+    }
+
+    fn store(weight: &[u8], w_shape: &[usize], scale: &[u8], s_shape: &[usize]) -> Safetensors {
+        Safetensors::parse(write(&[
+            ("m.weight", "BF16", w_shape, weight),
+            ("m.qscale_weight", "F32", s_shape, scale),
+        ]))
+        .unwrap()
+    }
+
+    fn placed() -> Placed {
+        Placed {
+            format: Format::Bf16,
+            companions: vec!["m.qscale_weight".to_string()],
+        }
+    }
+
+    /// The expected blocks of `matrix()`: per block the scale's exponent byte, then the brute-force
+    /// nearest byte of each BF16 value over its scale.
+    fn expected(
+        weights: &[f32],
+        scales: &[f32],
+        blocks: std::ops::Range<usize>,
+        rows: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for row in 0..rows {
+            for block in blocks.clone() {
+                let scale = scales[row * 2 + block];
+                out.push((scale.to_bits() >> 23) as u8);
+                for v in &weights[row * 64 + block * 32..][..32] {
+                    let master = f32::from_bits(u32::from(fp32_to_bf16_bits(*v)) << 16);
+                    out.push(nearest(f64::from(master) / f64::from(scale)));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_scaled_weight_is_mxfp8_blocks_rounded_to_the_nearest_e4m3() {
+        let (weights, scales) = matrix();
+        let st = store(&bf16(&weights), &[2, 64], &f32s(&scales), &[2, 2]);
+        let get = |n: &str| st.raw(n);
+        assert_eq!(
+            type_of(Format::Bf16, Use::Mxfp8Scaled),
+            Some(GgmlType::MXFP8.as_u32())
+        );
+        let whole = normalize(get, &[("m.weight", &placed())], Use::Mxfp8Scaled).unwrap();
+        assert_eq!(
+            (whole.type_id, whole.dims.clone()),
+            (GgmlType::MXFP8.as_u32(), vec![64, 2])
+        );
+        assert_eq!(whole.bytes, expected(&weights, &scales, 0..2, 2));
+        assert!(whole.scale.is_empty());
+        // The values are rounded, not kept: the block of 2^-8 holds values off the grid.
+        let kept = whole.bytes[1..33]
+            .iter()
+            .zip(&weights[..32])
+            .filter(|&(&b, &w)| {
+                let master = f32::from_bits(u32::from(fp32_to_bf16_bits(w)) << 16);
+                e4m3_value(b & 0x7f) * f64::from(scales[0]) == f64::from(master.abs())
+            })
+            .count();
+        assert!(
+            kept < 32,
+            "{kept} of 32 on the grid: not a pseudo-random spread"
+        );
+        // The two cuts a part reads: a row, and 32-value blocks of every row; each is the
+        // whole's own bytes.
+        let part = |dim: usize, at: std::ops::Range<u64>| {
+            let cut = scaled_cut(&get, ("m.weight", &placed()), &[64, 2], (dim, at)).unwrap();
+            mxfp8_scaled(&get, ("m.weight", &placed()), Some(cut)).unwrap()
+        };
+        let row1 = part(1, 1..2);
+        assert_eq!(
+            (row1.dims, row1.bytes),
+            (vec![64, 1], whole.bytes[66..].to_vec())
+        );
+        let block1 = part(0, 32..64);
+        assert_eq!(block1.dims, vec![32, 2]);
+        assert_eq!(
+            block1.bytes,
+            [&whole.bytes[33..66], &whole.bytes[99..]].concat()
+        );
+    }
+
+    #[test]
+    fn a_cut_that_is_not_whole_blocks_or_rows_is_refused_by_name() {
+        let (weights, scales) = matrix();
+        let st = store(&bf16(&weights), &[2, 64], &f32s(&scales), &[2, 2]);
+        let get = |n: &str| st.raw(n);
+        let cut = |dims: &[u64], dim: usize, at: std::ops::Range<u64>| {
+            scaled_cut(&get, ("m.weight", &placed()), dims, (dim, at))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(cut(&[64, 2], 0, 16..64).contains("cut a 32-value scale block"));
+        assert!(cut(&[64, 2], 0, 32..96).contains("not a range inside"));
+        assert!(cut(&[64, 2], 1, 2..3).contains("not a range inside"));
+        assert!(cut(&[64, 2], 2, 0..1).contains("not a range inside"));
+        assert!(cut(&[2, 64], 0, 0..2).contains("not [k, rows]"));
+        for e in [cut(&[64, 2], 1, 1..1), cut(&[64, 2], 1, 1..3)] {
+            assert!(e.contains("m.weight"), "{e}");
+        }
+    }
+
+    /// A scale that is no positive normal power of two, a weight that is not finite, and a value
+    /// that the scale puts past 448 are refused naming the tensor, the row and the block.
+    #[test]
+    fn a_scale_or_a_weight_the_conversion_cannot_hold_is_refused_by_name() {
+        let (weights, scales) = matrix();
+        let run = |w: &[f32], s: &[f32]| {
+            let st = store(&bf16(w), &[2, 64], &f32s(s), &[2, 2]);
+            normalize(|n| st.raw(n), &[("m.weight", &placed())], Use::Mxfp8Scaled)
+        };
+        for (bad, why) in [
+            (3.0f32, "not a positive normal power of two"),
+            (-1.0, "not a positive normal power of two"),
+            (0.0, "not a positive normal power of two"),
+            (2f32.powi(-127), "not a positive normal power of two"),
+            (f32::INFINITY, "not a positive normal power of two"),
+            (f32::NAN, "not a positive normal power of two"),
+            (1.5 * 2f32.powi(-8), "not a positive normal power of two"),
+        ] {
+            let mut s = scales.clone();
+            s[3] = bad;
+            let e = run(&weights, &s).unwrap_err().to_string();
+            assert!(
+                e.contains("m.weight") && e.contains("row 1 block 1") && e.contains(why),
+                "{bad}: {e}"
+            );
+        }
+        // The extremes E8M0 holds: 2^-126 and 2^127.
+        for ok in [2f32.powi(-126), 2f32.powi(127)] {
+            let mut s = scales.clone();
+            s[3] = ok;
+            let w: Vec<f32> = weights.iter().map(|_| 0.0).collect();
+            assert!(run(&w, &s).is_ok(), "{ok:e}");
+        }
+        let mut w = weights.clone();
+        w[40] = f32::NAN;
+        let e = run(&w, &scales).unwrap_err().to_string();
+        assert!(e.contains("row 0 block 1") && e.contains("value 8"), "{e}");
+        let mut w = weights.clone();
+        // 456 is a BF16 value; 449 would round to 448 in the BF16 the weights are stored in.
+        w[96] = 456.0 * scales[3];
+        let e = run(&w, &scales).unwrap_err().to_string();
+        assert!(e.contains("row 1 block 1") && e.contains("448"), "{e}");
+        // 448 is the largest value that stays.
+        let mut w = weights;
+        w[96] = 448.0 * scales[3];
+        assert!(run(&w, &scales).is_ok());
+    }
+
+    /// The place's shape, dtype and companion are checked: refusals name the tensor.
+    #[test]
+    fn a_scaled_weight_with_no_scale_or_another_shape_is_refused_by_name() {
+        let (weights, scales) = matrix();
+        let ok = store(&bf16(&weights), &[2, 64], &f32s(&scales), &[2, 2]);
+        let go = |st: &Safetensors, placed: &Placed| {
+            normalize(|n| st.raw(n), &[("m.weight", placed)], Use::Mxfp8Scaled)
+                .unwrap_err()
+                .to_string()
+        };
+        let none = Placed {
+            format: Format::Bf16,
+            companions: vec![],
+        };
+        assert!(go(&ok, &none).contains("names no qscale_weight"));
+        let wrong = Placed {
+            format: Format::F32,
+            companions: placed().companions,
+        };
+        assert!(go(&ok, &wrong).contains("is not BF16"));
+        let short = store(&bf16(&weights), &[2, 64], &f32s(&scales[..3]), &[1, 3]);
+        assert!(go(&short, &placed()).contains("m.qscale_weight"));
+        let odd = store(&bf16(&weights[..100]), &[2, 50], &f32s(&scales), &[2, 2]);
+        assert!(go(&odd, &placed()).contains("whole 32-value blocks"));
+        let two = normalize(
+            |n| ok.raw(n),
+            &[("m.weight", &placed()), ("m.weight", &placed())],
+            Use::Mxfp8Scaled,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(two.contains("one"), "{two}");
+    }
+    /// The conversion's host cost per value, the one term the paper decomposition leaves to a
+    /// run: `cargo test -p bloomery-hf --release --lib mxfp8_scaled_cost -- --ignored --nocapture`.
+    /// Predicted before the first run: 1.0 to 3.0 ns a value on one aarch64 core (a shift, a
+    /// multiply and about a dozen integer operations, 3 to 9 cycles at 3 GHz), so the released
+    /// folder's 1,305,477,120 scaled values cost 1.3 to 3.9 s of one core. Development-loop
+    /// evidence on whatever machine runs it, not a published number.
+    #[test]
+    #[ignore = "a timing probe: run it in release with --nocapture"]
+    fn mxfp8_scaled_cost() {
+        let (rows, k) = (4096usize, 3072usize);
+        let mut state = 0x1234_5678u32;
+        let weights: Vec<f32> = (0..rows * k)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0) * 448.0 * 2f32.powi(-8)
+            })
+            .collect();
+        let scales = vec![2f32.powi(-8); rows * k / 32];
+        let st = store(&bf16(&weights), &[rows, k], &f32s(&scales), &[rows, k / 32]);
+        let get = |n: &str| st.raw(n);
+        let best = (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let out = mxfp8_scaled(&get, ("m.weight", &placed()), None).unwrap();
+                assert_eq!(out.bytes.len(), rows * k / 32 * 33);
+                t.elapsed().as_secs_f64()
+            })
+            .fold(f64::MAX, f64::min);
+        let ns = best * 1e9 / (rows * k) as f64;
+        println!(
+            "mxfp8_scaled: {rows}x{k}, best of 5 {:.1} ms, {ns:.2} ns a value, {:.2} s for \
+             1,305,477,120 values on one core",
+            best * 1e3,
+            ns * 1_305_477_120.0 / 1e9
+        );
     }
 }
