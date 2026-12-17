@@ -115,7 +115,7 @@ The GPU crates depend on `cuda-core` (Apache-2.0), the host crate cutile-rs and 
 
 ## Unicode Character Database
 
-`crates/tokenizer/src/letter_case_table.rs` is generated from Unicode 14.0.0's `UnicodeData.txt`.
+`crates/tokenizer/src/letter_case_table.rs` is generated from Unicode 14.0.0's `UnicodeData.txt`, and `crates/tokenizer/src/unicode16_table.rs` from the `UnicodeData.txt` of Unicode 14.0.0 and of 16.0.0.
 
 UNICODE LICENSE V3
 

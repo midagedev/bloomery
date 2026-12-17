@@ -17,6 +17,7 @@
 mod encoder;
 mod formats;
 pub mod headpick;
+pub mod mistral5;
 mod need;
 mod role;
 pub mod shape;
@@ -1336,6 +1337,13 @@ impl ReasoningFormat {
     pub const ERGO: ReasoningFormat = ReasoningFormat::ThinkSpan {
         open: "<ctrl1>",
         close: "<ctrl2>",
+    };
+
+    /// Mistral 5's thinking: `[THINK]…[/THINK]`, two special tokens (ids 34 and 35) the model
+    /// writes itself at the start of an answer: the prompt ends at `[/INST]`.
+    pub const MISTRAL: ReasoningFormat = ReasoningFormat::ThinkSpan {
+        open: "[THINK]",
+        close: "[/THINK]",
     };
 
     /// The tags of the reasoning span, of either format: what opens it and what ends it.

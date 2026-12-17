@@ -16,4 +16,10 @@ bloomery-gguf = { path = "../gguf" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# The chat row's template is rendered by the engine's own Jinja and its prompt tokenized by the
+# engine's own tokenizer, against ids mistral-common wrote (`tests/mistral5_chat.rs`).
+bloomery-jinja = { path = "../jinja" }
+bloomery-tokenizer = { path = "../tokenizer" }
+flate2 = "1.1.10"
+serde_json = "=1.0.151"
 sha2 = { workspace = true }

@@ -546,6 +546,10 @@ name = "bloomery-models"
 version = "0.1.0"
 dependencies = [
  "bloomery-gguf",
+ "bloomery-jinja",
+ "bloomery-tokenizer",
+ "flate2",
+ "serde_json",
  "sha2",
  "thiserror",
 ]

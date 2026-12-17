@@ -191,8 +191,11 @@
 //!
 //! `tekken-num3` is the same regex with the number run cut in words of three from its end
 //! (`\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`, raon's rule), so [`Pre::TekkenNum3`] runs the same
-//! matcher with that one [`DigitRule`] and no Hugging Face twin: Mistral publishes no
-//! `tokenizer.json` that spells it.
+//! matcher with that one [`DigitRule`]. Mistral 5's `tekken.json` (tokenizer version `v15`) spells
+//! that regex by category too, and tiktoken runs it, so [`Pre::TekkenNum3Hf`] is its twin: the same
+//! matcher over [`collapse_cased`]'s bytes, as [`Pre::TekkenHf`] is `tekken`'s, but with the classes
+//! of tiktoken's regex engine, Unicode 16.0.0's, where Oniguruma has 14.0's
+//! ([`collapse_cased_tiktoken`]).
 //!
 //! ## raon
 //!
@@ -289,7 +292,7 @@
 //! and Unicode 14.0's classes in the word regex as the other Hugging Face readings have them.
 
 use crate::spelling::Spelling;
-use crate::unicode::{collapse, collapse_hf, letter_case};
+use crate::unicode::{after_unicode_14_class, collapse, collapse_hf, letter_case};
 
 const NUMBER: u8 = 0xD1;
 const LETTER: u8 = 0xD2;
@@ -549,6 +552,28 @@ fn collapse_cased(cpt: u32) -> u8 {
             1 => UPPER_LETTER,
             2 => LOWER_LETTER,
             _ => LETTER,
+        },
+        c => c,
+    }
+}
+
+/// [`collapse_cased`] for a regex run by tiktoken, whose classes are Unicode 16.0.0's
+/// (`regex-syntax`): a codepoint that Unicode 14.0.0 leaves unassigned, and 16.0.0 makes a letter,
+/// a mark or a number, takes its 16.0.0 class ([`after_unicode_14_class`]). Measured against
+/// tiktoken 0.14.0 over every codepoint below U+32400 and in U+E0000..U+E0200: 9,485 codepoints
+/// (9,338 letters and marks, 27 capitals, 120 numbers) cut differently without it, none with it
+/// (`hw_tekken_num3_hf_boundaries_dump`).
+fn collapse_cased_tiktoken(cpt: u32) -> u8 {
+    match collapse_cased(cpt) {
+        // The byte of a codepoint that is assigned to no class: unassigned in 14.0.0, or a control,
+        // format, private-use or surrogate one, which no 16.0.0 letter, mark or number is.
+        0xD0 => match after_unicode_14_class(cpt) {
+            Some(1) => NUMBER,
+            Some(2) => UPPER_LETTER,
+            Some(3) => LOWER_LETTER,
+            Some(4) => LETTER,
+            Some(_) => MARK,
+            None => 0xD0,
         },
         c => c,
     }
@@ -1114,6 +1139,11 @@ pub(crate) enum Pre {
     /// lacks; a word that is itself a token is still taken whole. Never named in a header; a
     /// vocabulary with `tokenizer.bloomery.eog_token_ids` gets it.
     TekkenHf,
+    /// `tekken-num3` as a `tekken.json` spells and runs it (Mistral 5's): [`Pre::TekkenHf`]'s
+    /// category-spelled letters with the number run cut in words of three from its end, over
+    /// Unicode 16.0.0's classes, as tiktoken has them. Never named in a header; a vocabulary with
+    /// `tokenizer.bloomery.eog_token_ids` gets it.
+    TekkenNum3Hf,
     /// `minimax-m2`: GPT4O's one regex, run as a regex over the collapsed text.
     MiniMaxM2,
     /// `gpt-4o`: [`Pre::MiniMaxM2`]'s regex under the name of a tree whose UTF-8 reader is the
@@ -1193,6 +1223,7 @@ impl Pre {
             Pre::Qwen4 => Some(Pre::Qwen4Hf),
             Pre::Llama3 => Some(Pre::Llama3Hf),
             Pre::Tekken => Some(Pre::TekkenHf),
+            Pre::TekkenNum3 => Some(Pre::TekkenNum3Hf),
             Pre::MiniMaxM2 | Pre::Gpt4o => Some(Pre::MiniMaxM2Hf),
             Pre::ExaoneMoe => Some(Pre::ExaoneMoe),
             Pre::Ernie5 => Some(Pre::Ernie5Hf),
@@ -1221,6 +1252,7 @@ impl Pre {
                 | Pre::Tekken
                 | Pre::TekkenHf
                 | Pre::TekkenNum3
+                | Pre::TekkenNum3Hf
                 | Pre::Qwen4
                 | Pre::Qwen4Hf
         )
@@ -1277,6 +1309,7 @@ impl Pre {
             | Pre::Tekken
             | Pre::TekkenHf
             | Pre::TekkenNum3
+            | Pre::TekkenNum3Hf
             | Pre::MiniMaxM2
             | Pre::Gpt4o
             | Pre::Inkling2
@@ -1302,6 +1335,7 @@ pub(crate) fn split<'s>(pre: Pre, cpts: &[u32], s: &'s mut Scratch) -> &'s [usiz
         | Pre::DeepseekV3Hf
         | Pre::Ernie5Hf => collapse_hf,
         Pre::MiniMaxM2Hf | Pre::TekkenHf => collapse_cased,
+        Pre::TekkenNum3Hf => collapse_cased_tiktoken,
         _ => collapse,
     };
     s.collapsed.extend(cpts.iter().map(|&cp| class(cp)));
@@ -1331,6 +1365,7 @@ pub(crate) fn split<'s>(pre: Pre, cpts: &[u32], s: &'s mut Scratch) -> &'s [usiz
         Pre::Tekken => split_cased::<TekkenReference>(cpts, s, CasedShape::TEKKEN),
         Pre::TekkenHf => split_cased::<CasedHf>(cpts, s, CasedShape::TEKKEN),
         Pre::TekkenNum3 => split_cased::<TekkenReference>(cpts, s, CasedShape::TEKKEN_NUM3),
+        Pre::TekkenNum3Hf => split_cased::<CasedHf>(cpts, s, CasedShape::TEKKEN_NUM3),
         Pre::Gemma4 => {
             split_newlines(cpts, &mut s.b);
             &s.b
@@ -2881,6 +2916,12 @@ mod tests {
     ///
     /// FAIL-first: a missing row, `Pre::ignore_merges` without it, or `Pre::strict_utf8` without
     /// it fails it.
+    ///
+    /// PIN(2026-12-18): the name has a `tekken.json` twin now, [`Pre::TekkenNum3Hf`] (Mistral 5's
+    /// file spells `tekken-num3`'s regex by category), where this test held `None` while no file
+    /// did. The twin takes a word that is itself a token whole, and reads valid text alone as the
+    /// other twins do. FAIL-first for the twin: `hf_reading` without the row, or `ignore_merges`
+    /// without the twin, fails it.
     #[test]
     fn tekken_num3_names() {
         assert_eq!(
@@ -2890,7 +2931,101 @@ mod tests {
         assert!(crate::runs_pre_tokenizer("tekken-num3"));
         assert!(Pre::TekkenNum3.ignore_merges());
         assert!(Pre::TekkenNum3.strict_utf8());
-        assert_eq!(Pre::TekkenNum3.hf_reading(), None);
+        assert_eq!(Pre::TekkenNum3.hf_reading(), Some(Pre::TekkenNum3Hf));
+        assert!(Pre::TekkenNum3Hf.ignore_merges());
+        assert!(!Pre::TekkenNum3Hf.strict_utf8());
+        assert_eq!(Pre::TekkenNum3Hf.hf_reading(), None);
+    }
+
+    /// `tekken.json`'s regex spells the letters by category, so a non-ASCII capital is no
+    /// lowercase letter and a word cuts where a lowercase letter meets a capital whatever the
+    /// script. The reference reading (`[^a-z]` and `[^A-Z]` lookaheads) takes every non-ASCII
+    /// letter as both cases, and cuts `aÉ` nowhere and `ÀB` between its letters. Measured (the
+    /// two spellings of the pattern run as Python regexes over 100 000 random strings of one to
+    /// five characters, each a letter, a mark or a decimal digit below U+30000): 1209 strings are
+    /// cut differently.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with `TekkenReference` in place of `CasedHf` for
+    /// [`Pre::TekkenNum3Hf`] the test fails; with the digit rule `Front(3)` in place of
+    /// `ThreesFromEnd` it fails at the `x12345` row, the only one with digits.
+    #[test]
+    fn tekken_num3_hf_cases() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            //                       tekken.json (category)         reference spelling
+            ("aÉ", &["a", "É"], &["aÉ"]),
+            ("ЖивоТ", &["Живо", "Т"], &["ЖивоТ"]),
+            ("αβΓΔ", &["αβ", "ΓΔ"], &["αβΓΔ"]),
+            ("ÀB", &["ÀB"], &["À", "B"]),
+            ("x12345", &["x", "12", "345"], &["x", "12", "345"]),
+        ];
+        for &(text, hf, reference) in cases {
+            assert_eq!(words(Pre::TekkenNum3Hf, text), hf, "num3 hf {text:?}");
+            assert_eq!(words(Pre::TekkenNum3, text), reference, "num3 {text:?}");
+        }
+    }
+
+    /// Code points Unicode 14.0.0 leaves unassigned and 15.0 to 16.0 assign are letters, marks and
+    /// numbers to tiktoken's regex, which is the engine of a `tekken.json` pattern, and not to
+    /// Oniguruma's: a capital, a small letter, a letter with no case, a mark and a number of each of
+    /// those versions, each in the context that tells its class (`"A"+cp` one piece for a capital,
+    /// `"a"+cp` for a lower-case letter, a mark or a letter with no case, `cp+"1"` for a number). The
+    /// `Pre::TekkenNum3` reading, which has the reference's Unicode 15.1 table, is not asked.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with [`collapse_cased`] in place of
+    /// [`collapse_cased_tiktoken`] for [`Pre::TekkenNum3Hf`] this test fails and the 14.0 rows of
+    /// `tekken_num3_hf_cases` stay green.
+    #[test]
+    fn tekken_num3_hf_follows_unicode_16_where_tiktoken_does() {
+        for (text, pieces) in [
+            // 16.0 `Lu` CYRILLIC CAPITAL LETTER TJE after a capital.
+            ("A\u{1C89}", &["A\u{1C89}"][..]),
+            // 16.0 `Ll` CYRILLIC SMALL LETTER TJE after a small letter.
+            ("a\u{1C8A}", &["a\u{1C8A}"]),
+            // 16.0 `Lo` TODHRI LETTER A.
+            ("a\u{105C0}", &["a\u{105C0}"]),
+            // 16.0 `Mn` ARABIC PEPET, and 15.0 `Mc` KANNADA SIGN COMBINING ANUSVARA ABOVE RIGHT.
+            ("a\u{0897}\u{0CF3}", &["a\u{0897}\u{0CF3}"]),
+            // 15.0 `Lo` KAWI LETTER A, and 15.1 `Lo` CJK EXTENSION I.
+            ("a\u{11F04}\u{2EBF0}", &["a\u{11F04}\u{2EBF0}"]),
+            // 16.0 `Nd` GARAY DIGIT ZERO: a digit, so a number run of three cut from its end.
+            ("\u{10D40}1\u{10D41}2", &["\u{10D40}", "1\u{10D41}2"]),
+            // The edges of a run: the code point before and after stay what they were.
+            ("\u{0896}\u{0898}", &["\u{0896}\u{0898}"]),
+        ] {
+            assert_eq!(words(Pre::TekkenNum3Hf, text), pieces, "{text:?}");
+        }
+    }
+
+    /// The pieces of [`Pre::TekkenNum3Hf`] around every code point, as the Hugging Face pattern of
+    /// `tekken.json` (run by tiktoken) cuts them: a line `hex p1 p2 p3 p4 p5` per code point
+    /// (surrogates skipped; planes 0 to 2 up to U+32400, and U+E0000..U+E0200), each `p` one when
+    /// the probe is a single piece: `"a"+cp`, `cp+"A"`, `"A"+cp`, `cp+"1"`, `"!"+cp`. Between them
+    /// they tell a lower-case letter, an upper-case one, a mark, a number and a symbol apart.
+    /// `crates/tokenizer/tools/mistral5-unicode-probe.py` writes the same lines from tiktoken; the two
+    /// files are compared. Written to `$BLOOMERY_UNICODE_DUMP`.
+    #[test]
+    #[ignore = "probe: writes $BLOOMERY_UNICODE_DUMP, compared with tiktoken's by tools/mistral5-unicode-probe.py"]
+    fn hw_tekken_num3_hf_boundaries_dump() {
+        use std::fmt::Write as _;
+        let path = std::env::var("BLOOMERY_UNICODE_DUMP").expect("BLOOMERY_UNICODE_DUMP");
+        let one = |text: &str| u8::from(words(Pre::TekkenNum3Hf, text).len() == 1);
+        let mut out = String::new();
+        for cp in (0..0x3_2400u32).chain(0xE_0000..0xE_0200) {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            writeln!(
+                out,
+                "{cp:x} {} {} {} {} {}",
+                one(&format!("a{c}")),
+                one(&format!("{c}A")),
+                one(&format!("A{c}")),
+                one(&format!("{c}1")),
+                one(&format!("!{c}"))
+            )
+            .expect("a String takes writes");
+        }
+        std::fs::write(&path, out).unwrap_or_else(|e| panic!("{path}: {e}"));
     }
 
     /// The `tekken-num3` regex is `tekken`'s with the number alternative
