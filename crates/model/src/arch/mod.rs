@@ -35,6 +35,7 @@ pub mod lfm3;
 pub mod llama;
 pub mod mimo2;
 pub mod minimaxm3;
+pub mod mistral5;
 pub mod mistrallarge4;
 pub mod musespark;
 pub mod names;
