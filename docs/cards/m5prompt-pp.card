@@ -1,0 +1,23 @@
+# chonk-prompt (2026-12-18): the placed Nano's prompt as batched passes (Body::prompt -> placed::walk_pass, 384 rows a
+# unit, the host tier's batch port serving the host share) with the clamped square's subnormals flushed (relu2_clamp_rows;
+# the shared-expert and dense down GEMMs had replayed on the MMA tile's exact owner, 4.61 ms a call against 0.17 ms).
+# [derived from untimed looks of this tree, host wall]: 4096 ids at 384 rows 4.54 s (901 tok/s), 16384 ids 18.37 s
+# (892 tok/s), the host union 90 % of the walk (13.9 ms a block of a unit against the card's 4.5 ms). Step-walked before
+# this round: 95.9 / 93.9 / 94.2 tok/s (m5real-prompt.card). llama.cpp (bench round, fit): 930 @ 1024, 2168 @ 4096,
+# 2711 @ 16384.
+kind: baseline
+question: what is the placed Nano's prompt tok/s at 1k, 4k and 16k ids with the batched placed pass, beside llama.cpp?
+term: pp tok/s @ 1024, 4096 and 16384 ids of the bench round's ptext.txt, generate_mistral5 --placed (default 384 pass
+  rows) on /dev/shm/m5prompt/nano.gguf, RTX 5090: from the stamp of `prompt N ids` to the stamp of `step 0`; three loads
+  each (ctx 1280 -n 8, ctx 4608 -n 256, ctx 16640 -n 8)
+unit: tok/s
+predict: 780..960
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card; no compute process of
+  another round on the card at arm start; /proc/pressure/cpu recorded before and after each arm, an arm whose some avg10
+  passes 5 % re-run
+reason: the public prompt rows beside llama.cpp's after the placed pass and the flush, and the baseline the next lever
+  (host experts admitted to the card during the prompt) is priced against
+decide-in: write the rows beside llama.cpp's with the per-term split; price prompt_stream admit against the host union
+decide-below: read the plan and the prompt-stats split of the slow size before the row goes out (a unit shape or a host
+  pool short of its threads)
+decide-above: read whether the host union moved (another round's load gone from the host) before crediting the pass

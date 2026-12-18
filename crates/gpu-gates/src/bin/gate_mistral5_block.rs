@@ -42,7 +42,10 @@
 //!   `E` block runs another mixer leaves them and the routed output bit for bit unchanged while
 //!   its shared expert's output moves;
 //! - `wide_<dim>_<precision>`: the boundary at Nano's and Flash's widths (3072, 5632) with three
-//!   streams, a write with the extra update and two reads, bit for bit.
+//!   streams, a write with the extra update and two reads, bit for bit;
+//! - `clamp_rows_flush`: the clamped square's rows entry stores no subnormal (a square below
+//!   `2^-126` is 0, the prompt GEMM replays a column holding one on its exact owner) and every
+//!   other value the engine's rule, bit for bit.
 //!
 //! Every band below states its derivation; the measured maxima are printed per class at the end.
 
@@ -1231,6 +1234,51 @@ mod gate {
         Ok(())
     }
 
+    /// The clamped square's rows entry stores no subnormal: a square below `2^-126` is 0, every
+    /// other value the engine's rule (`relu2_clamp::clamped_relu2`) bit for bit. The prompt
+    /// GEMM that reads these rows replays every column holding a subnormal on its exact owner
+    /// (`mma_fits`), measured 27x slower for Nano's shared-expert down (2026-12-18). Inputs below
+    /// `2^-12 · 16` keep `tanh` exact on both sides.
+    fn clamp_flush(gpu: &Gpu, ck: &mut Checks) -> Result<(), GateError> {
+        use bloomery_gpu::relu2_clamp::{Relu2ClampKernels, clamped_relu2 as card_rule};
+        let x: [f32; 10] = [
+            1e-20, -1e-20, 5e-20, 1e-19, 1.08e-19, 1.1e-19, 2e-19, 1e-10, 1e-4, 0.0,
+        ];
+        let st = gpu.stream();
+        let k = Relu2ClampKernels::load(gpu.context())?;
+        let d_x = DeviceBuffer::from_host(st, &x)?;
+        let mut d_y = DeviceBuffer::<f32>::zeroed(st, x.len())?;
+        k.enqueue_rows(st, &d_x, x.len(), CLAMP, gpu.layer_sink(0)?, &mut d_y)?;
+        let y = d_y.to_host_vec(st)?;
+        let want: Vec<f32> = x
+            .iter()
+            .map(|&v| {
+                let r = card_rule(v, CLAMP);
+                if r < f32::MIN_POSITIVE { 0.0 } else { r }
+            })
+            .collect();
+        let subnormal = y.iter().filter(|v| v.is_subnormal()).count();
+        let flushed = x
+            .iter()
+            .filter(|&&v| card_rule(v, CLAMP).is_subnormal())
+            .count();
+        let diff = y
+            .iter()
+            .zip(&want)
+            .filter(|(c, h)| c.to_bits() != h.to_bits())
+            .count();
+        ck.line(
+            "clamp_rows_flush",
+            subnormal == 0 && diff == 0 && flushed >= 3,
+            &format!(
+                "{subnormal} subnormal outputs, {diff} of {} differ from the rule with the flush \
+                 ({flushed} inputs square below 2^-126)",
+                x.len()
+            ),
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let gpu = Gpu::new()?;
         let (host, file) = seed()?;
@@ -1238,6 +1286,7 @@ mod gate {
         drop(file);
         let mut ck = Checks::default();
         wide_dims(&gpu, &WideKernels::load(gpu.context())?, &mut ck)?;
+        clamp_flush(&gpu, &mut ck)?;
         for c in CONFIGS {
             let card_wide = CardWide {
                 dim: D,

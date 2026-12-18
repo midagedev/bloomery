@@ -1,0 +1,17 @@
+# chonk-prompt (2026-12-18): the decode re-take after the placed pass's reserve (384 rows: 670 MB beside the plan's terms
+# against 64 MB before). [derived] 606 MB more reserve is ~180 experts of 3.34 MB, ~7 a routed block (268-269 before), so
+# the host share rises by ~0.14 picks a token a block and the host leg stays mostly under the card's shadow (exposed
+# 1.80 ms a token before): the step moves by under 3 %. Before: 95.4 @ p32, 93.6 @ p4096 (m5real-decode.card); llama.cpp 70.8 / 66.7.
+kind: baseline
+question: does the placed Nano's decode hold its 95.4 / 93.6 tok/s with the prompt pass's reserve?
+term: tg tok/s @ n=256 after 32 ids (three loads, ctx 4608) and after 4096 ids (the three p4096 loads of
+  m5prompt-pp.card), generate_mistral5 --placed on /dev/shm/m5prompt/nano.gguf, RTX 5090, steps 1..255 of the stamped
+  `step` lines
+unit: tok/s
+predict: 88..98
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card; no compute process of
+  another round on the card at arm start; /proc/pressure/cpu recorded before and after each arm
+reason: the brief's no-regression row for decode after the reserve the pass takes
+decide-in: write the rows beside the m5real rows; keep 384 pass rows
+decide-below: price a smaller pass reserve (256 rows, 468 MB) against its prompt loss before keeping 384
+decide-above: read the plan's card experts before crediting it

@@ -3,9 +3,9 @@
 //! token each by the captured graph.
 //!
 //!     generate_mistral5 -m <folder> (--tokens a,b,c | --synthetic P) [-n N] [--ctx C] [--rows R]
-//!     generate_mistral5 -m <folder> --plan --ctx C [--room given|read]
+//!     generate_mistral5 -m <folder> --plan --ctx C [--room given|read] [--rows R]
 //!     generate_mistral5 -m <folder> --placed (--tokens a,b,c | --tokens-file F | --synthetic P)
-//!         [-n N] [--ctx C] [--room given|read] [--probe-host-off | --probe-host-cut K]
+//!         [-n N] [--ctx C] [--rows R] [--room given|read] [--probe-host-off | --probe-host-cut K]
 //!     generate_mistral5 -m <folder> --write-split <out.gguf>
 //!
 //! `--plan` prints the placement plan of the folder on the card in view at C positions (the common
@@ -13,10 +13,14 @@
 //! `BLOOMERY_CARD_EXPERTS_CAP` its experts a block, `BLOOMERY_EXPERT_RANK` orders them) and
 //! loads nothing. `--placed` loads by that plan (`Body::open_placed`): the trunk, the head and the
 //! state on the card, each `E` block's experts split between the card and the host tier, the
-//! embedding on the host; its prompt walks as steps. `--room read` plans by the host's available
-//! bytes as read now (the default), `given` by the planner's fixed room.
+//! embedding on the host; its prompt runs as passes of up to R rows through the host tier's batch
+//! port (R 1 walks it as steps), and the plan reserves the pass's rows. `--room read` plans by the
+//! host's available bytes as read now (the default), `given` by the planner's fixed room.
 //!
 //! `--tokens-file F` reads the prompt's ids from F, decimal numbers apart by anything else.
+//! `--prompt-stats` times a placed load's prompt pass (`Body::set_prompt_stats`: each hosted
+//! block's card parts by events, the host's serve times) and prints the `stat prompt lb` rows and
+//! the `stat prompt split` summary after the prompt; the events add to its wall.
 //! `--probe-host-off` is a timing probe of a placed load: the host tier runs none of its slots
 //! (`Body::cut_host_slots`), so the step's wall is the card's and the hand-offs'; its ids are not
 //! the model's. `--probe-host-cut K` runs only the host slots among each token's first `K` routed
@@ -203,7 +207,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         "--tokens-file",
         "--probe-host-cut",
     ];
-    let bare = ["--plan", "--placed", "--probe-host-off"];
+    let bare = ["--plan", "--placed", "--probe-host-off", "--prompt-stats"];
     let mut words = args.iter();
     while let Some(w) = words.next() {
         if bare.contains(&w.as_str()) {
@@ -265,7 +269,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             (None, true) => return Err("--plan needs --ctx".into()),
             (None, false) => 0,
         };
-        Some((plan_inputs_of(&header, &args)?, ctx))
+        Some((plan_inputs_of(&header, &args, rows)?, ctx))
     } else {
         None
     };
@@ -339,7 +343,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             let card = gate_card::room()?;
             let machine = model::placement::workstation::plan_on(card, inputs.model.layers);
             let (plan, host) = print_plan(&inputs, &machine, ctx, &levers)?;
-            let mut m = Body::open_placed(folder, (&plan, &inputs), 0, host, ctx)?;
+            let mut m = Body::open_placed(folder, (&plan, &inputs), 0, host, (ctx, rows))?;
             if let Some(k) = host_cut {
                 m.body_parts(WHAT)?.2.cut_host_slots(Some(k))?;
                 println!(
@@ -347,12 +351,19 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
                      not the model's"
                 );
             }
+            if args.iter().any(|a| a == "--prompt-stats") {
+                let (gpu, _, body) = m.body_parts(WHAT)?;
+                body.set_prompt_stats(gpu, true)?;
+            }
             let body = m.body(WHAT)?;
             println!(
-                "placed: card_experts={:?} hosted_blocks={:?} host_embedding={}",
+                "placed: card_experts={:?} hosted_blocks={:?} host_embedding={} pass_rows={rows} \
+                 beside_bytes={} reserve={}",
                 body.card_experts(),
                 body.hosted_blocks(),
-                body.host_embedding()
+                body.host_embedding(),
+                body.beside_bytes(),
+                inputs.prompt_reserve
             );
             m
         }
@@ -374,6 +385,11 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     let mut ids = vec![Body::prompt(&mut m, &prompt)?];
     let first = t.elapsed();
     println!("step 0 {}", ids[0]);
+    if let Some(stats) = m.body_parts(WHAT)?.2.take_prompt_stats() {
+        for r in bloomery_gpu_gates::record::prompt_stats(&stats) {
+            r.print();
+        }
+    }
     let stats = levers.step_stats() && m.body(WHAT)?.host_tier().is_some();
     let probe =
         |m: &bloomery_gpu::GpuModel<Body>, prev: Option<&Probe>| match m.body(WHAT)?.host_tier() {
@@ -412,14 +428,16 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     Ok(())
 }
 
-/// The plan inputs of `header` with the host room `--room` names (`read`, the default, or `given`).
+/// The plan inputs of `header` for passes of `rows` rows with the host room `--room` names
+/// (`read`, the default, or `given`).
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn plan_inputs_of(
     header: &gguf::Split,
     args: &[String],
+    rows: usize,
 ) -> Result<model::arch::mistral5::place::PlanInputs, bloomery_gpu_gates::GateError> {
     use model::placement::workstation::{self, HostRead, PLAN_ROOM};
-    let mut inputs = model::arch::mistral5::place::plan_inputs(header)?;
+    let mut inputs = model::arch::mistral5::place::plan_inputs(header, rows)?;
     inputs.room = match flag_value(args, "--room")?.as_deref().unwrap_or("read") {
         "read" => workstation::host_available_read()?,
         "given" => (PLAN_ROOM, HostRead::Given),

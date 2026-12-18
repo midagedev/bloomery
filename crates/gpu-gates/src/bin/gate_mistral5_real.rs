@@ -19,6 +19,11 @@
 //! (`card_experts_cap` 28 x 128, 25 %, and 0) give the plan's greedy ids and its logits within a band, free and with p8's
 //! routes forced so that each `E` block's first two slots name its last card expert and its first host expert.
 //!
+//! The prompt pass: each prompt as the load's pass (units of [`PASS_ROWS`] through the host tier's batch port,
+//! [`Body::prompt`]) and four steps after it against the prompt as steps (logits within a band, greedy ids equal), and
+//! p300's pass at the two smaller card shares (at 0 every routed slot is the host union's) against the plan's steps. Its
+//! FAIL-first: the GDP state zeroed at p300's first unit boundary turns the pass's logits red.
+//!
 //! FAIL-first: the reference with one defect each (`ref_mistral5_mut_*`: the MXFP4 nibbles swapped, the shortcut read after
 //! the mixer, one Householder step, no retention) must turn a clause red, and so must a host tier that returns zeros (the
 //! host's slots unrun, [`Body::cut_host_slots`]). A route sent to the wrong tier (the join reading the card's row for the
@@ -69,6 +74,9 @@ mod gate {
     const STREAMS: usize = 3;
     /// The passes a prompt runs: its prompt and four steps.
     const PASSES: usize = 5;
+    /// The load's prompt pass rows: p300 runs as units of 128, 128 and 44, so the pass arm crosses two unit boundaries
+    /// (the GDP and attention state carried across them), p64 is one unit past the gemv's eight columns, p8 one inside.
+    const PASS_ROWS: usize = 128;
 
     /// One arm's bands, the body gate's definitions over all 72 sublayers.
     struct Arm {
@@ -135,6 +143,14 @@ mod gate {
     /// when a route reaches the wrong tier.
     /// PIN(2026-12-18): 1.5 times the measured 1.665e-1 (RTX 5090, card shares 25 % and 0 % against the plan's).
     const SPLIT_BOUNDARY_LOGIT_MAX_ABS: f64 = 0.25;
+
+    /// The logits of the prompt as the load's pass (units of [`PASS_ROWS`] through the host tier's batch port) and four steps
+    /// after it, against the prompt as steps, max |delta|: the card's GEMM against its gemv past eight rows and the host's
+    /// union over a unit's columns against its one-column legs, which move the router's near-tie rows past p8 (p8, one unit
+    /// inside the gemv's eight columns, is bit for bit). Far below the carry dropped at a unit boundary (2.252).
+    /// PIN(2026-12-18): 1.5 times the measured 9.400e-1 (RTX 5090, the plan at ctx 512 and passes of 128 rows, p300's
+    /// second pass).
+    const PASS_LOGIT_MAX_ABS: f64 = 1.41;
 
     /// The residual `l2` of p8's prompt (routes forced) against the whole model's acts-off taps: the two tiers' arithmetic
     /// with the reference's activation rounding out of the comparison.
@@ -262,6 +278,55 @@ mod gate {
             out.push(seen(model, argmax, tapped)?);
         }
         Ok(out)
+    }
+
+    /// The prompt `ids` as the load's pass ([`Body::prompt`]) from a reset model, then a step a `fed` id; each pass's logits
+    /// and argmax. With `drop_at`, the prompt runs as two calls cut at that position with the GDP state zeroed between them
+    /// (the FAIL-first of a carry dropped at a unit boundary).
+    fn walk_pass(
+        model: &mut GpuModel<Body>,
+        (ids, fed): (&[u32], &[u32]),
+        drop_at: Option<usize>,
+    ) -> Result<Vec<(Vec<f32>, u32)>, GateError> {
+        model.reset()?;
+        let first = match drop_at {
+            None => Body::prompt(model, ids)?,
+            Some(cut) => {
+                Body::prompt(model, &ids[..cut])?;
+                let (gpu, _, body) = model.body_parts(NAME)?;
+                body.mixers_mut().reset(gpu)?;
+                Body::prompt(model, &ids[cut..])?
+            }
+        };
+        let mut out = vec![(model.logits()?, first)];
+        for k in 1..PASSES.min(fed.len() + 1) {
+            let argmax = model.step(&[fed[k - 1]])?;
+            out.push((model.logits()?, argmax));
+        }
+        Ok(out)
+    }
+
+    /// The pass arm's clauses: `got` (the prompt as the pass and its steps) against `want` (the prompt as steps), each
+    /// pass's logits within [`PASS_LOGIT_MAX_ABS`] and its greedy id equal; at p8 (one unit inside the gemv's eight
+    /// columns) the logits bit for bit as information.
+    fn judge_pass(ck: &mut Checks, at: &str, got: &[(Vec<f32>, u32)], want: &[(Vec<f32>, u32)]) {
+        for (k, ((gl, ga), (wl, wa))) in got.iter().zip(want).enumerate() {
+            ck.band(
+                &format!("{at}_pass{k}_logit_max_abs"),
+                "pass_logit_max_abs",
+                max_abs(gl, wl),
+                PASS_LOGIT_MAX_ABS,
+            );
+            ck.line(
+                &format!("{at}_pass{k}_greedy"),
+                ga == wa,
+                &format!("pass {ga} steps {wa}"),
+            );
+            if at.ends_with("p8") {
+                let (same, d) = bits(gl, wl);
+                println!("{at}_pass{k} (information): bit for bit {same} (max |delta| {d:.2e})");
+            }
+        }
     }
 
     /// The worst residual and update distances of a pass against tap `k` of `p`: `(resid, at, E update, other update)`.
@@ -449,7 +514,7 @@ mod gate {
 
     fn open(file: &str, cap: Option<u64>) -> Result<(GpuModel<Body>, Vec<u64>), GateError> {
         let header = gguf::Split::open(file).map_err(|e| format!("open {file}: {e}"))?;
-        let mut inputs = model::arch::mistral5::place::plan_inputs(&header)?;
+        let mut inputs = model::arch::mistral5::place::plan_inputs(&header, PASS_ROWS)?;
         inputs.room = workstation::host_available_read()?;
         let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
         let place = PlanLevers {
@@ -459,7 +524,7 @@ mod gate {
         let plan = inputs.plan(&machine, CTX as u64, &place)?;
         let n_l = plan.n_l.clone();
         let host = bloomery_levers::at_main(&[])?.host();
-        let model = Body::open_placed(header, (&plan, &inputs), 0, host, CTX)?;
+        let model = Body::open_placed(header, (&plan, &inputs), 0, host, (CTX, PASS_ROWS))?;
         Ok((model, n_l))
     }
 
@@ -509,6 +574,28 @@ mod gate {
                 free.into_iter()
                     .map(|s| (s.logits, s.argmax))
                     .collect::<Vec<_>>(),
+            );
+        }
+        // The prompt as the load's pass against the prompt as steps (the free walks above).
+        for ((name, p), want) in prompts.iter().zip(&plan_logits) {
+            let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
+            let t = Instant::now();
+            let got = walk_pass(&mut model, (&ids, &fed), None)?;
+            println!("{name}: pass walk in {:.2} s", t.elapsed().as_secs_f64());
+            judge_pass(&mut ck, &format!("pass_{name}"), &got, want);
+        }
+        // FAIL-first: the GDP state dropped at p300's first unit boundary must turn the pass's logits red.
+        {
+            let (name, p) = &prompts[prompts.len() - 1];
+            let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
+            let got = walk_pass(&mut model, (&ids, &fed[..0]), Some(PASS_ROWS))?;
+            let d = max_abs(&got[0].0, &plan_logits[prompts.len() - 1][0].0);
+            ck.line(
+                &format!("failfirst_pass_{name}_carry_dropped"),
+                d > PASS_LOGIT_MAX_ABS,
+                &format!(
+                    "the GDP state zeroed at position {PASS_ROWS}: logit max |delta| {d:.3e} red"
+                ),
             );
         }
         // The captured step against the eager one.
@@ -604,6 +691,27 @@ mod gate {
                 let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
                 let got = walk(&mut m, &lay, (&ids, &fed), None, false)?;
                 pairs.push((format!("split{cap}_{name}"), got, want.clone()));
+            }
+            // The pass at this card share (at 0 every routed slot is the host union's) against the plan's steps.
+            {
+                let (name, p) = &prompts[prompts.len() - 1];
+                let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
+                let got = walk_pass(&mut m, (&ids, &fed), None)?;
+                for (k, ((gl, ga), (wl, wa))) in
+                    got.iter().zip(&plan_logits[prompts.len() - 1]).enumerate()
+                {
+                    ck.band(
+                        &format!("split{cap}_pass_{name}_pass{k}_logit_max_abs"),
+                        "split_pass_logit_max_abs",
+                        max_abs(gl, wl),
+                        SPLIT_LOGIT_MAX_ABS,
+                    );
+                    ck.line(
+                        &format!("split{cap}_pass_{name}_pass{k}_greedy"),
+                        ga == wa,
+                        &format!("pass {ga} plan's steps {wa}"),
+                    );
+                }
             }
             arm(&mut m, &lay, true)?;
             let got = walk(&mut m, &lay, (&ids8, &fed8), at_boundary(p8, &n_l), false)?;

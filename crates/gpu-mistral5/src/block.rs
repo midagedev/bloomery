@@ -1036,6 +1036,18 @@ impl Program {
         (&self.bufs.one.ids, &self.bufs.one.weights)
     }
 
+    /// The routing of the block whose front ran last over the pass's `m` rows, `[m][N_USED]` ids
+    /// and weights: the step's ([`Program::route_one`]) at one row, the pass's rows past it (where
+    /// the card leg and the join read them).
+    #[must_use]
+    pub fn route(&self) -> (&DeviceBuffer<u32>, &DeviceBuffer<f32>) {
+        if self.m == 1 {
+            self.route_one()
+        } else {
+            (&self.bufs.ids, &self.bufs.weights)
+        }
+    }
+
     /// The latent rows the front's down-projection wrote, `[m][latent]`: the host tier's input.
     #[must_use]
     pub fn latent_rows(&self) -> &DeviceBuffer<f32> {

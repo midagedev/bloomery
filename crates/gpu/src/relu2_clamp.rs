@@ -67,9 +67,17 @@ impl<const S: u32> Load for TanhClampSqr<S> {
 mod relu2_clamp_kernels {
     use super::*;
 
-    /// `y[i] = relu(s · tanh(x[i] / s))²` over `n` values ([`clamped_relu2`]);
-    /// a non-finite value raises [`FaultSite::F32Product`] and is stored as it
-    /// is.
+    /// `y[i] = relu(s · tanh(x[i] / s))²` over `n` values ([`clamped_relu2`]),
+    /// a square below the f32 normal range stored as 0; a non-finite value
+    /// raises [`FaultSite::F32Product`] and is stored as it is.
+    ///
+    /// The flush is for the product that reads `y`: the prompt GEMM's MMA tile
+    /// replays every column holding a subnormal on its exact owner
+    /// (`gemm::f32tile::mma_fits`), and a clamped square below `2^-126` (a
+    /// clamp below `2^-63`) is common in Mistral 5's shared-expert and dense
+    /// FFN rows. Measured 2026-12-18 on the 5090, Nano's 4096-id prompt at 256
+    /// rows: the shared expert's down GEMM 4.61 ms a call with them, 0.17 ms
+    /// for the same shape on rows without; the value moves by under `2^-126`.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1), requires = (x.len() >= n, y.len() >= n))]
@@ -88,9 +96,12 @@ mod relu2_clamp_kernels {
         if !v.is_finite() {
             fault.raise(FaultSite::F32Product);
         }
+        // The square is never negative; a NaN fails the compare and is stored as it is.
+        let r = clamped_relu2(v, s);
+        let r = if r < f32::MIN_POSITIVE { 0.0 } else { r };
         // SAFETY: i < n <= y.len() by the launch contract; each thread owns i.
         unsafe {
-            *y.get_unchecked_mut(i) = clamped_relu2(v, s);
+            *y.get_unchecked_mut(i) = r;
         }
     }
 

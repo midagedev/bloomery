@@ -17,21 +17,30 @@
 //!   host's weighted sum joined before the routed norm (the sum is linear in the slots' rows), the
 //!   latent up-projection.
 //!
-//! Every other block runs whole in the front. A placed load walks its prompt as steps
-//! ([`Body::prompt`]).
+//! Every other block runs whole in the front.
+//!
+//! A prompt runs as units of up to the load's pass rows ([`Body::prompt`]), each unit through
+//! every block at once ([`walk_pass`], the walk `(1, m, Batch)`): a hosted block's front ends with
+//! the download of the unit's latent rows, ids and weights to the host tier's batch set; its
+//! shadow places the unit's slots over the slot map ([`PlacedSide::places_rows`]), runs the
+//! card's slots at those places and the mixer while the calling thread serves the host's union
+//! (each distinct host expert read once for every row of the unit that picked it); its back joins
+//! the card's slots with the host's sums the serve uploaded. A load opened with passes of one row
+//! walks its prompt as steps.
 
 use std::sync::Arc;
 
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::Head;
-use bloomery_gpu::host::StepLeg;
 use bloomery_gpu::host::placed::{PlacedHost, PlacedSide, SideShape};
 use bloomery_gpu::host::run::{HostRun, HostWidths};
 use bloomery_gpu::host::shell::TierShell;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::swap_source::{ResidencySpec, hosted_stacks_named};
+use bloomery_gpu::host::{BatchLeg, StepLeg};
 use bloomery_gpu::hybrid::{Hybrid, SlotMap};
 use bloomery_gpu::model::{HostServed, hosted_hybrid_at, refuse_reserve_past, stage_run};
+use bloomery_gpu::prompt_timing::{Mark, PromptStats, PromptTiming};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel, PinnedStage, Pitched, dtod_2d};
 use bloomery_levers::HostCfg;
@@ -58,46 +67,85 @@ const STEP_WALK: Overlap = Overlap {
     port: PortKind::Step,
 };
 
+/// What the pass's walk's refusals name.
+const PASS: &str = "mistral5 placed pass";
+
 /// The rows in flight the host boundary holds: the step's one.
 const LOAD_ROWS: usize = 1;
 
-/// The rows a placed load's block program and mixers take at once: the step's one (the prompt
-/// walks as steps).
-const PLACED_ROWS: usize = 1;
-
-/// The card bytes a placed load makes beside the plan's terms and the mixers' state: the block
-/// program's rows at [`PLACED_ROWS`], the embedding row, the placed side and the boundary. The
-/// plan reserves them (`model::arch::mistral5::place::PLACED_RESERVE`); the load refuses by
-/// name past it.
+/// The card bytes a placed load makes beside the plan's terms: the block program's and the mixers'
+/// rows at the load's pass rows, the embedding rows, the placed side and the boundary, and the
+/// hosted pass's buffers. The plan reserves them (`model::arch::mistral5::place::placed_reserve`);
+/// the load refuses by name past it.
 fn beside_bytes(body: &Body, placed: Option<&PlacedHost>) -> u64 {
     (body.prog.bytes()
+        + body.mixers.scratch_bytes()
         + body.emb.num_bytes()
         + body.emb_pos.num_bytes()
         + body.emb_nk.num_bytes()
+        + body.hosted.as_ref().map_or(0, HostedPass::bytes)
         + placed.map_or(0, PlacedHost::device_bytes)) as u64
 }
 
-/// The token embedding on the host and the pinned row a step uploads.
+/// The token embedding on the host and the pinned rows a pass uploads.
 pub struct HostEmbed {
     table: EmbedTable,
-    row: PinnedStage<f32>,
+    rows: PinnedStage<f32>,
     width: usize,
 }
 
 impl HostEmbed {
-    /// Token `token`'s row looked up on the host and uploaded into the first row of `emb`.
-    /// Refused by name: a token past the table.
+    /// The rows of `ids` looked up on the host and uploaded into the first rows of `emb` (one
+    /// copy). Refused by name: a token past the table, more ids than the pinned rows hold.
     pub(super) fn upload(
         &mut self,
         stream: &CudaStream,
-        token: u32,
+        ids: &[u32],
         emb: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let width = self.width;
-        self.table
-            .row_into(token, self.row.host_mut()?)
-            .map_err(|e| GpuError::shape(PLACED, format!("token {token}'s row: {e}")))?;
-        self.row.upload_into(stream, emb, width)
+        let host = self.rows.host_mut()?;
+        if ids.len() * width > host.len() {
+            return Err(GpuError::shape(
+                PLACED,
+                format!(
+                    "{} embedding rows; the pinned rows hold {}",
+                    ids.len(),
+                    host.len() / width
+                ),
+            ));
+        }
+        for (&token, row) in ids.iter().zip(host.chunks_exact_mut(width)) {
+            self.table
+                .row_into(token, row)
+                .map_err(|e| GpuError::shape(PLACED, format!("token {token}'s row: {e}")))?;
+        }
+        self.rows.upload_into(stream, emb, ids.len() * width)
+    }
+}
+
+/// The hosted prompt pass's buffers beside the placed side: the host's sums of a unit's rows (the
+/// latent's width a row, where the batch leg's upload lands them) and the places of a unit's
+/// routed slots in the card's stacks, or the host mark. The plan's reserve counts them
+/// (`model::arch::mistral5::place::placed_reserve`).
+pub(crate) struct HostedPass {
+    hsum: DeviceBuffer<f32>,
+    sel: DeviceBuffer<u32>,
+}
+
+impl HostedPass {
+    /// The buffers for units of up to `rows` rows of `latent` values routing [`N_USED`] slots a
+    /// row. Load-time only.
+    fn new(stream: &CudaStream, (rows, latent): (usize, usize)) -> Result<HostedPass, GpuError> {
+        Ok(HostedPass {
+            hsum: DeviceBuffer::zeroed(stream, rows * latent)?,
+            sel: DeviceBuffer::zeroed(stream, rows * N_USED)?,
+        })
+    }
+
+    /// The device bytes the buffers hold.
+    fn bytes(&self) -> usize {
+        self.hsum.num_bytes() + self.sel.num_bytes()
     }
 }
 
@@ -112,26 +160,30 @@ impl Body {
     /// Card `card` of `plan`, which `inputs` made from `model`'s header, resident: the trunk, the
     /// head, the mixers' state at `ctx` positions and each `E` block's card share of its stacks;
     /// the host tier over the blocks the plan hosts experts of; the embedding where the plan keeps
-    /// it. A folder's card tensors are read through its part source. Refused by name: a plan of
-    /// another block count or of more than one stage card, an expert tier card, a context past the
-    /// plan's, a block whose card stacks are not its card count's, buffers beside the plan's terms
-    /// past its reserve.
+    /// it; prompt passes of up to `rows` rows (one walks a prompt as steps), which the plan's
+    /// reserve must hold ([`PlanInputs`] made at the same rows). A folder's card tensors are read
+    /// through its part source. Refused by name: a plan of another block count or of more than one
+    /// stage card, an expert tier card, a context past the plan's, passes of no row, a block whose
+    /// card stacks are not its card count's, buffers beside the plan's terms past its reserve.
     pub fn open_placed(
         model: impl Into<Model>,
         (plan, inputs): (&Plan<'_>, &PlanInputs),
         card: usize,
         host: HostCfg,
-        ctx: usize,
+        (ctx, rows): (usize, usize),
     ) -> Result<GpuModel<Body>, GpuError> {
         let hp = &inputs.hp;
         let blocks = hp.layout.blocks();
         let n = blocks.len();
         let (model_file, origin) = model.into().into_origin(Residency::Off, plan)?;
         let (_, plan_ctx) = stage_run(PLACED, plan, card, n)?;
-        if ctx == 0 || ctx > plan_ctx {
+        if ctx == 0 || ctx > plan_ctx || rows == 0 {
             return Err(GpuError::shape(
                 PLACED,
-                format!("a context of {ctx} positions; the plan holds {plan_ctx}"),
+                format!(
+                    "a context of {ctx} positions and passes of {rows} rows; the plan holds \
+                     {plan_ctx} positions"
+                ),
             ));
         }
         if let Some(tier) = plan.machine.expert_tiers().next() {
@@ -178,7 +230,7 @@ impl Body {
                 for b in run.clone().filter(|&b| routed[b]) {
                     n_card[b] = map.on_card(b)?;
                 }
-                let mut body = Body::load(gpu, w, hp, (ctx, PLACED_ROWS), &n_card)?;
+                let mut body = Body::load(gpu, w, hp, (ctx, rows), &n_card)?;
                 if w.get(&names::token_embd()).is_none() {
                     let table = EmbedTable::new(Arc::clone(file), &names::token_embd(), hp.n_embd)
                         .map_err(|e| GpuError::shape(PLACED, format!("the embedding: {e}")))?;
@@ -194,7 +246,7 @@ impl Body {
                     }
                     body.embed = Some(HostEmbed {
                         table,
-                        row: PinnedStage::new(gpu.context(), hp.n_embd)?,
+                        rows: PinnedStage::new(gpu.context(), rows * hp.n_embd)?,
                         width: hp.n_embd,
                     });
                 }
@@ -251,7 +303,13 @@ impl Body {
                         TierShell::new(hybrid, glue, hp.n_embd, PLACED),
                         side,
                     )?;
-                    placed.prepare_step_union()?;
+                    if rows > 1 {
+                        // The batch sets and union slabs of a unit's rows also serve the step.
+                        placed.prepare_pass_rows(gpu, rows)?;
+                        body.hosted = Some(HostedPass::new(gpu.stream(), (rows, hp.moe.latent))?);
+                    } else {
+                        placed.prepare_step_union()?;
+                    }
                     placed.start_residency(gpu)?;
                     body.placed = Some(placed);
                 }
@@ -260,8 +318,8 @@ impl Body {
                     "step buffers",
                     reserve,
                     beside_bytes(&body, body.placed.as_ref()),
-                    "the block program's rows, the embedding row, the placed side and the \
-                     boundary",
+                    "the block program's and the mixers' rows, the embedding rows, the placed \
+                     side, the boundary and the hosted pass",
                 )?;
                 Ok(body)
             },
@@ -280,6 +338,13 @@ impl Body {
         self.placed
             .as_ref()
             .map_or_else(Vec::new, |p| p.side.hosted_set())
+    }
+
+    /// The card bytes the load made beside the plan's terms, which the plan's reserve holds
+    /// (`model::arch::mistral5::place::placed_reserve`).
+    #[must_use]
+    pub fn beside_bytes(&self) -> u64 {
+        beside_bytes(self, self.placed.as_ref())
     }
 
     /// Whether the embedding is the host's.
@@ -729,5 +794,215 @@ impl<'a> LayerProgram for StepWalk<'a> {
             .prog
             .enqueue_join_hosted(gpu, w, b, (self.side.sel(), hsum))?;
         hy.row_enqueued(b, 0)
+    }
+}
+
+/// One unit of a prompt pass of a placed load over every block, its `m` rows (the words staged
+/// and the embedding rows uploaded, [`Body::stage_pass`]), through `placed`'s batch port, then the
+/// readout and, given `head`, the head on the unit's last row. The hosted pass's buffers leave
+/// `body` for the walk and return whatever it returned. Refused by name: a load opened with no
+/// pass (one row), a hosted pass's buffers missing.
+pub(super) fn walk_pass(
+    (gpu, w): (&Gpu, &Weights),
+    body: &mut Body,
+    placed: &mut PlacedHost,
+    (m, head): (usize, Option<&mut Head>),
+) -> Result<(), GpuError> {
+    let rows = body.cap();
+    if rows == 1 {
+        return Err(GpuError::State {
+            what: PASS,
+            missing: "a load opened with passes of more than one row",
+        });
+    }
+    if body.embed.is_none() {
+        return Err(GpuError::shape(
+            PASS,
+            "a placed pass whose embedding is on the card: the plan keeps it on the host, whose \
+             rows the staged pass uploads",
+        ));
+    }
+    let mut hosted = body.hosted.take().ok_or(GpuError::State {
+        what: PASS,
+        missing: "the hosted pass's buffers (a load opened with passes over a plan that hosts \
+                  experts)",
+    })?;
+    let mut timing = body.timing.take();
+    let walked = (|| {
+        body.prog.begin(gpu, m)?;
+        let PlacedHost { shell, side, .. } = placed;
+        let mut leg = BatchLeg::new(gpu.stream(), &mut shell.hybrid, &mut hosted.hsum, rows);
+        leg.set_timer(timing.as_mut());
+        leg.begin_walk(1)?;
+        let n = body.walk.len();
+        let mut prog = PassWalk {
+            gpu,
+            w,
+            body: &mut *body,
+            side,
+            sel: &mut hosted.sel,
+            m,
+        };
+        sched::walk(
+            Overlap {
+                units: 1,
+                cols: m,
+                port: PortKind::Batch,
+            },
+            n,
+            &mut leg,
+            &mut prog,
+        )?;
+        leg.end_walk()?;
+        body.prog.enqueue_readout(gpu)?;
+        if let Some(head) = head {
+            let d = body.dim;
+            dtod_2d(
+                gpu.stream(),
+                (body.prog.taps().readout, (m - 1) * d * 4),
+                (head.input_mut(), 0),
+                Pitched {
+                    width: d * 4,
+                    rows: 1,
+                    dev_pitch: d * 4,
+                    host_pitch: d * 4,
+                },
+            )?;
+            head.enqueue(gpu, w)?;
+        }
+        Ok(())
+    })();
+    body.hosted = Some(hosted);
+    body.timing = timing;
+    walked
+}
+
+impl Body {
+    /// Arm (`on`) or drop the prompt pass's timing ([`PromptTiming`]: each hosted block's card
+    /// parts by event marks and the host's serve times, a row a block of a unit), read by
+    /// [`Body::take_prompt_stats`]. Armed, the hosted blocks' parts record events. Refused by name
+    /// on a load with no hosted pass.
+    pub fn set_prompt_stats(&mut self, gpu: &Gpu, on: bool) -> Result<(), GpuError> {
+        if on && self.hosted.is_none() {
+            return Err(GpuError::State {
+                what: PASS,
+                missing: "a placed load with a hosted pass to time",
+            });
+        }
+        self.timing = if on {
+            Some(PromptTiming::new(gpu.context(), self.walk.len(), 1)?)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    /// The timed passes' records since the last read, `None` unarmed or with none run.
+    pub fn take_prompt_stats(&mut self) -> Option<PromptStats> {
+        self.timing.as_mut().and_then(PromptTiming::take)
+    }
+}
+
+/// A prompt unit's walk `(1, m, Batch)`: its `m` rows through every block, a hosted block's three
+/// parts around the host tier's batch port.
+struct PassWalk<'a> {
+    gpu: &'a Gpu,
+    w: &'a Weights,
+    body: &'a mut Body,
+    side: &'a PlacedSide,
+    /// The places of the unit's routed slots ([`PlacedSide::places_rows`]).
+    sel: &'a mut DeviceBuffer<u32>,
+    m: usize,
+}
+
+impl PassWalk<'_> {
+    /// Block `b`'s mixer over the unit's rows.
+    fn mixer(&mut self, b: usize) -> Result<(), GpuError> {
+        let Body { prog, mixers, .. } = &mut *self.body;
+        prog.enqueue_mixer(self.gpu, b, &mut MixerCall { mixers, w: self.w })
+    }
+}
+
+impl<'a> LayerProgram for PassWalk<'a> {
+    type Port = BatchLeg<'a, HostRun>;
+
+    fn host_leg(&self, at: At) -> bool {
+        self.side.hosted(at.layer)
+    }
+
+    /// A block with no host share whole over the unit's rows; a hosted one up to the download of
+    /// its latent rows, ids and weights.
+    fn front(&mut self, port: &mut BatchLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
+        let (b, gpu, w) = (at.layer, self.gpu, self.w);
+        let hosted = self.side.hosted(b);
+        let enq = if hosted { port.part_start() } else { None };
+        if hosted {
+            port.mark(at, Mark::Front as usize)?;
+        }
+        {
+            let Body { prog, emb, .. } = &mut *self.body;
+            prog.enqueue_front(gpu, w, b, (b == 0).then_some(&*emb))?;
+        }
+        let wk = self.body.walk[b];
+        if !hosted {
+            if wk.moe {
+                self.body.prog.enqueue_card_experts(gpu, w, b, N_EXPERT)?;
+            }
+            self.mixer(b)?;
+            if wk.ffn {
+                self.body.prog.enqueue_back(gpu, w, b)?;
+                if wk.moe {
+                    self.body.prog.enqueue_join(gpu, w, b, None, N_EXPERT)?;
+                }
+            }
+            return Ok(());
+        }
+        port.mark(at, Mark::FrontEnd as usize)?;
+        let prog = &self.body.prog;
+        let (ids, weights) = prog.route();
+        self.side
+            .download_rows(port, at, (prog.latent_rows(), weights, ids), &[])?;
+        port.mark(at, Mark::Down as usize)?;
+        port.part_end(at, enq);
+        Ok(())
+    }
+
+    /// The places of the unit's slots, the card's slots at them, then the mixer, under the host's
+    /// union.
+    fn shadow(&mut self, port: &mut BatchLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
+        let b = at.layer;
+        if !self.side.hosted(b) {
+            return Ok(());
+        }
+        let enq = port.part_start();
+        port.mark(at, Mark::ShadowStart as usize)?;
+        let (ids, _) = self.body.prog.route();
+        self.side
+            .places_rows(self.gpu, b, (ids, self.m), self.sel)?;
+        self.body
+            .prog
+            .enqueue_card_experts_at(self.gpu, self.w, b, &*self.sel)?;
+        self.mixer(b)?;
+        port.mark(at, Mark::Shadow as usize)?;
+        port.part_end(at, enq);
+        Ok(())
+    }
+
+    /// The mixer's write and the shared expert, then the card's slots and the host's sums the
+    /// serve uploaded joined, normed and projected up.
+    fn back(&mut self, port: &mut BatchLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
+        let b = at.layer;
+        if !self.side.hosted(b) {
+            return Ok(());
+        }
+        let (gpu, w) = (self.gpu, self.w);
+        let enq = port.part_start();
+        self.body.prog.enqueue_back(gpu, w, b)?;
+        self.body
+            .prog
+            .enqueue_join_hosted(gpu, w, b, (&*self.sel, port.hsum()))?;
+        port.mark(at, Mark::Back as usize)?;
+        port.part_end(at, enq);
+        Ok(())
     }
 }

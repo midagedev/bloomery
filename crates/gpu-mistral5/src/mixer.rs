@@ -459,8 +459,16 @@ impl Mixers {
                 }
             };
         }
+        n + self.scratch_bytes()
+    }
+
+    /// The device bytes of the passes' scratch alone (rows of up to [`Mixers::cap`], the
+    /// indexer's scores over the context's positions a row): what a pass's rows make beside the
+    /// state.
+    #[must_use]
+    pub fn scratch_bytes(&self) -> usize {
         let s = &self.s;
-        n + [
+        [
             &s.proj, &s.qkv, &s.beta, &s.decay, &s.o, &s.yg, &s.lnq, &s.ikw, &s.iq, &s.q, &s.k,
             &s.v, &s.ik, &s.iw, &s.part_v, &s.part_ms, &s.att,
         ]

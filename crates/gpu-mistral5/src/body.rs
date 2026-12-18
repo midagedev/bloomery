@@ -23,6 +23,7 @@
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::{Head, HeadNorm};
 use bloomery_gpu::host::placed::PlacedHost;
+use bloomery_gpu::host::served::prompt_pass;
 use bloomery_gpu::model::{CardBytes, ChainBody, Resident};
 use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace;
@@ -51,8 +52,11 @@ pub mod placed;
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Body";
 
-/// Rows a prompt pass takes at once unless the open names another count.
-pub const PASS_ROWS: usize = 256;
+/// Rows a prompt pass takes at once unless the open names another count. A placed pass's host
+/// leg quantizes at most 4096 slots a unit (`Q8Blocks32`), which bounds it at 409 rows of 10
+/// picks; 384 rows walked Nano's 4096-id prompt in 4.54 s against 4.74 s at 256 on the 5090
+/// (untimed looks, 2026-12-18), the host's union per row falling as more rows share an expert.
+pub const PASS_ROWS: usize = 384;
 
 /// The input of one decode step.
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +129,11 @@ pub struct Body {
     embed: Option<placed::HostEmbed>,
     /// A placed load's taps, armed by a gate ([`Body::arm_taps`]).
     taps: Option<placed::PlacedTaps>,
+    /// A placed load's hosted prompt pass's buffers (a load with passes past one row and a host
+    /// share).
+    hosted: Option<placed::HostedPass>,
+    /// The prompt pass's timing, armed by an instrument ([`Body::set_prompt_stats`]).
+    timing: Option<bloomery_gpu::prompt_timing::PromptTiming>,
 }
 
 /// The card format of the file tensor `t` (module doc).
@@ -512,6 +521,8 @@ impl Body {
             placed: None,
             embed: None,
             taps: None,
+            hosted: None,
+            timing: None,
         })
     }
 
@@ -533,8 +544,9 @@ impl Body {
         &self.prog
     }
 
-    /// Write the words of a pass of `ids` from position `pos` (one upload), refused by name off
-    /// the position the state stands at or past the rows or positions. The state then stands at
+    /// Write the words of a pass of `ids` from position `pos` (one upload) and, where the
+    /// embedding is the host's, the pass's embedding rows (one upload), refused by name off the
+    /// position the state stands at or past the rows or positions. The state then stands at
     /// `pos + ids.len()`.
     pub fn stage_pass(
         &mut self,
@@ -551,6 +563,9 @@ impl Body {
                     self.held
                 ),
             ));
+        }
+        if let Some(e) = self.embed.as_mut() {
+            e.upload(stream, ids, &mut self.emb)?;
         }
         let len = WordsAt { cap: self.cap() }.total();
         let host = self.stage.host_mut()?;
@@ -573,15 +588,7 @@ impl Body {
     ) -> Result<(), GpuError> {
         let d = self.dim;
         let at = WordsAt { cap: self.cap() };
-        if self.embed.is_some() && m != 1 {
-            return Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "a pass of {m} rows on a load whose embedding is the host's: its step \
-                     uploads one row"
-                ),
-            ));
-        }
+        // A host embedding's rows are the staged pass's ([`Body::stage_pass`]).
         if self.embed.is_none() {
             let words = self.mixers.words();
             let ids = Window::<u32>::of(words, at.ids() * 4, m)?;
@@ -669,41 +676,60 @@ impl Body {
     }
 
     /// The prompt `ids` from the model's position as passes of up to [`Body::cap`] rows, the head
-    /// on the last row of the last; the argmax after it.
+    /// on the last row of the last; the argmax after it. A placed load's unit walks its blocks
+    /// around the host tier's batch port ([`placed::walk_pass`]) inside one residency pass
+    /// ([`prompt_pass`]); a load opened with passes of one row walks the prompt as steps. A call
+    /// that fails part-way leaves the state where no step continues from: the next call resets.
     pub fn prompt(model: &mut GpuModel<Body>, ids: &[u32]) -> Result<u32, GpuError> {
         const CALL: &str = "mistral5::Body::prompt";
         if ids.is_empty() {
             return Err(GpuError::shape(CALL, "a prompt of no id"));
         }
         let body = model.body_parts(CALL)?.2;
-        if body.placed.is_some() || body.embed.is_some() {
-            // A placed load walks its prompt as steps: the host tier's step port serves each, and
-            // a host embedding's row is uploaded by the step's refresh alone.
+        if body.cap() == 1 {
             let mut next = 0;
             for &id in ids {
                 next = model.step(&[id])?;
             }
             return Ok(next);
         }
-        let token = model.run_rows(ids.len(), CALL, |gpu, w, body, head, pos| {
-            let cap = body.cap();
-            let units = ids.len().div_ceil(cap);
-            let mut head = Some(head);
-            for (i, chunk) in ids.chunks(cap).enumerate() {
-                let at = pos + (i * cap) as u32;
-                body.stage_pass(gpu.stream(), chunk, at)?;
-                let last = i + 1 == units;
-                let h = if last { head.take() } else { None };
-                body.enqueue_pass(gpu, w, (h, chunk.len()), None)?;
-            }
-            Ok(true)
-        });
+        let token = if body.placed.is_some() {
+            prompt_pass(model, |model| Body::run_units(model, ids))
+        } else {
+            Body::run_units(model, ids)
+        };
         if token.is_err() {
-            // A failed call leaves the state where no step continues from: the next call resets.
             let (_, _, body) = model.body_parts(CALL)?;
             body.held = u32::MAX;
         }
         token?.ok_or_else(|| GpuError::shape(CALL, "a prompt pass that read no token"))
+    }
+
+    /// `ids` as units of up to [`Body::cap`] rows through the card's pass, or a placed load's walk
+    /// ([`placed::walk_pass`]), the head on the last unit's last row.
+    fn run_units(model: &mut GpuModel<Body>, ids: &[u32]) -> Result<Option<u32>, GpuError> {
+        const CALL: &str = "mistral5::Body::prompt";
+        model.run_rows(ids.len(), CALL, |gpu, w, body, head, pos| {
+            let cap = body.cap();
+            let units = ids.len().div_ceil(cap);
+            let mut head = Some(head);
+            for (i, chunk) in ids.chunks(cap).enumerate() {
+                let at = pos
+                    + u32::try_from(i * cap)
+                        .map_err(|_| GpuError::shape(CALL, "a unit past u32"))?;
+                body.stage_pass(gpu.stream(), chunk, at)?;
+                let h = if i + 1 == units { head.take() } else { None };
+                match body.placed.take() {
+                    Some(mut p) => {
+                        let walked = placed::walk_pass((gpu, w), body, &mut p, (chunk.len(), h));
+                        body.placed = Some(p);
+                        walked?;
+                    }
+                    None => body.enqueue_pass(gpu, w, (h, chunk.len()), None)?,
+                }
+            }
+            Ok(true)
+        })
     }
 
     /// The mixers' state (a gate's mutant of a dropped carry resets it between calls).
@@ -734,9 +760,6 @@ impl ChainBody for Body {
 
     /// The step's words, one upload; refused by name off the position the state stands at.
     fn refresh(&mut self, stream: &CudaStream, input: &StepIn) -> Result<(), GpuError> {
-        if let Some(e) = self.embed.as_mut() {
-            e.upload(stream, input.token, &mut self.emb)?;
-        }
         self.stage_pass(stream, &[input.token], input.pos)
     }
 
