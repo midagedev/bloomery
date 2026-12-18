@@ -80,6 +80,7 @@ use crate::kquant::SelDown;
 use crate::mamba2::{Mamba2Kernels, Mamba2PassScratch, PassScan};
 use crate::model::GpuModel;
 use crate::model::fit::{FIT_RESERVE, largest_fit};
+use crate::pass_call::Passes;
 use crate::q5::Q8Blocks32;
 use crate::q38::{EmbedArgs, EmbedRows};
 use crate::quant_sel::QuantSelKernels;
@@ -87,7 +88,7 @@ use crate::site::{self, Form, SiteTy};
 use crate::site::{KGemvKernels, SiteWeight, WideActs, WideForms, WideKernels};
 use crate::tensor::{Pitched, WindowMut, dtod_2d};
 use crate::weights::{DevWeight, Weights};
-use crate::{DeviceTensor, Gpu, GpuError, Q8Act, Window, launch_u32};
+use crate::{DeviceTensor, Gpu, GpuError, Q8Act, Window};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::GgmlType;
 use model::arch::nemotron_h_moe::place::{self, PassDims};
@@ -1782,27 +1783,9 @@ impl GpuModel<Body> {
     /// either step mode; a fault any pass raised is read behind the last
     /// pass's head (`GpuModel::run_rows`, the call-end read).
     pub fn prefill_with(&mut self, ids: &[u32], rows: usize) -> Result<u32, GpuError> {
-        if ids.is_empty() {
-            return Err(GpuError::shape(WHAT, "empty token slice"));
-        }
         let cap = self.body(WHAT)?.prompt.rows();
-        if rows == 0 || rows > cap {
-            return Err(GpuError::shape(
-                WHAT,
-                format!("passes of {rows} ids; the prompt buffers hold 1..={cap}"),
-            ));
-        }
-        let pos0 = self.pos();
-        self.check_pos(pos0 + launch_u32(WHAT, "ids", ids.len())? - 1, WHAT)?;
-        let n = ids.len().div_ceil(rows);
-        let mut next = None;
-        for (i, pass) in ids.chunks(rows).enumerate() {
-            let last = i + 1 == n;
-            next = self.run_rows(pass.len(), WHAT, |gpu, w, body, head, pos| {
-                body.enqueue_pass(gpu, w, (pass, pos), last.then_some(head))?;
-                Ok(last)
-            })?;
-        }
-        next.ok_or(GpuError::state(WHAT, "a token read after the last pass"))
+        Passes::new(self, WHAT, ids, (rows, cap))?.run(self, |gpu, w, body, pass, head| {
+            body.enqueue_pass(gpu, w, pass, head)
+        })
     }
 }

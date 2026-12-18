@@ -15,8 +15,10 @@
 //! walk picks the experts the card takes over.
 
 use bloomery_gpu::host::served::prompt_pass;
+use bloomery_gpu::pass_call::{CallStores, CallStream, PassCall};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
+use cuda_core::CudaStream;
 
 use crate::body::{Body, Run};
 use crate::step;
@@ -59,57 +61,54 @@ pub fn prompt(model: &mut GpuModel<Body>, tokens: &[u32]) -> Result<u32, GpuErro
     token.ok_or_else(|| GpuError::shape(CALL, "a prompt that read no token"))
 }
 
-/// The prompt `tokens` from the model's position as the pass's units, or stepped on a load with no
-/// pass; the argmax after the last. A waiting cut is carried out first.
+/// The prompt `tokens` from the model's position as the pass's units ([`PassCall::held`] inside
+/// [`PassCall::streamed`]), or stepped on a load with no pass; the argmax after the last. A waiting
+/// cut is carried out first.
 fn feed(model: &mut GpuModel<Body>, tokens: &[u32]) -> Result<u32, GpuError> {
-    if model.body(CALL)?.pass.is_none() {
+    let Some(rows) = model.body(CALL)?.pass else {
         return model.step(tokens);
-    }
-    let n = u32::try_from(tokens.len()).map_err(|_| GpuError::shape(CALL, "ids past u32"))?;
+    };
+    let call = PassCall::new(CALL, tokens)?;
     let token = prompt_pass(model, |model| {
-        let start = model.pos();
-        let history = {
-            let (gpu, _, body) = model.body_parts(CALL)?;
-            body.stream_begin(gpu.stream(), tokens.len(), start)?
-        };
-        let r = model.run_rows(tokens.len(), CALL, |gpu, w, body, head, pos| {
-            body.apply_cut(gpu.stream())?;
-            if pos != body.held {
-                return Err(GpuError::shape(
-                    CALL,
-                    format!(
-                        "a call at position {pos}; the stores stand at {} (reset after a call that \
-                         failed part-way)",
-                        body.held
-                    ),
-                ));
-            }
-            let rows = body.pass.ok_or(GpuError::State {
-                what: CALL,
-                missing: "the load's prompt pass",
-            })?;
-            body.held = u32::MAX;
-            let units = tokens.len().div_ceil(rows);
-            for (i, chunk) in tokens.chunks(rows).enumerate() {
-                let at = pos
-                    + u32::try_from(i * rows)
-                        .map_err(|_| GpuError::shape(CALL, "a unit past u32"))?;
-                unit((gpu, w), body, (chunk, at))?;
-                if i + 1 == units {
-                    step::head_of(gpu, w, body, head, chunk.len())?;
+        call.streamed(model, |model| {
+            call.held(model, rows, |gpu, w, body, head, u| {
+                unit((gpu, w), body, (u.ids, u.at))?;
+                if u.last {
+                    step::head_of(gpu, w, body, head, u.ids.len())?;
                 }
-            }
-            body.held = pos + n;
-            Ok(true)
-        });
-        // The call's own error first: an end refused after a failed call is its echo.
-        let (gpu, _, body) = model.body_parts(CALL)?;
-        let ended = body.stream_end(gpu.stream(), r.is_ok() && !history);
-        let v = r?;
-        ended?;
-        Ok(v)
+                Ok(())
+            })
+        })
     })?;
     token.ok_or_else(|| GpuError::shape(CALL, "a prompt pass that read no token"))
+}
+
+/// The stores a prompt call checks and marks ([`PassCall::held`]): the position they stand at and
+/// the waiting cut; the rooms are whole from the load.
+impl CallStores for Body {
+    fn held_mut(&mut self) -> &mut u32 {
+        &mut self.held
+    }
+
+    fn apply_cut(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        Body::apply_cut(self, stream)
+    }
+}
+
+/// The call's host streaming ([`PassCall::streamed`]): `BLOOMERY_XSTREAM` on a placed load.
+impl CallStream for Body {
+    fn stream_begin(
+        &mut self,
+        stream: &CudaStream,
+        n: usize,
+        start: u32,
+    ) -> Result<bool, GpuError> {
+        Body::stream_begin(self, stream, n, start)
+    }
+
+    fn stream_end(&mut self, stream: &CudaStream, kept: bool) -> Result<(), GpuError> {
+        Body::stream_end(self, stream, kept)
+    }
 }
 
 /// One unit of `ids` at positions `at ..`: the embedding into the streams, then every layer's

@@ -57,6 +57,7 @@ use bloomery_gpu::host::{BatchLeg, HybridStats};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::latent::{INDEX_HEAD, POOL};
 use bloomery_gpu::media::{CallRows, MediaBody, MediaSpan, check_spans};
+use bloomery_gpu::pass_call::{CallStores, CallStream, PassCall};
 use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
 use bloomery_gpu::site::WideForms;
 use bloomery_gpu::weights::Weights;
@@ -1103,48 +1104,16 @@ fn placed_call(
     media: Option<&CallRows<'_>>,
     call: &'static str,
 ) -> Result<Option<u32>, GpuError> {
-    if ids.is_empty() {
-        return Err(GpuError::shape(call, "a prompt of no id"));
-    }
+    let pass = PassCall::new(call, ids)?;
     let rows = model
         .body(call)?
         .pass_rows()
         .ok_or_else(|| GpuError::shape(call, "a load made without the placed pass"))?;
-    let n = u32::try_from(ids.len()).map_err(|_| GpuError::shape(call, "ids past u32"))?;
-    let start = model.pos();
-    let history = {
-        let (gpu, _, body) = model.body_parts(call)?;
-        body.stream_begin(gpu.stream(), ids.len(), start)?
-    };
-    let r = model.run_rows(ids.len(), call, |gpu, w, body, head, pos| {
-        body.apply_cut(gpu.stream())?;
-        if pos != body.held {
-            return Err(GpuError::shape(
-                call,
-                format!(
-                    "a call at position {pos}; the stores stand at {} (reset after a call that \
-                 failed part-way)",
-                    body.held
-                ),
-            ));
-        }
-        // The cache rooms backed through the call's last position before any walk launches.
-        body.fit(pos as usize, ids.len())?;
-        // Anything past this point that fails leaves the engram history and the stores part-way.
-        body.held = u32::MAX;
-        let walks = ids.len().div_ceil(rows);
-        for (i, chunk) in ids.chunks(rows).enumerate() {
-            let at = pos + (i * rows) as u32;
-            walk_pass(gpu, w, body, head, (chunk, at), i + 1 == walks, media)?;
-        }
-        body.held = pos + n;
-        Ok(true)
-    });
-    let (gpu, _, body) = model.body_parts(call)?;
-    let ended = body.stream_end(gpu.stream(), r.is_ok() && !history);
-    let v = r?;
-    ended?;
-    Ok(v)
+    pass.streamed(model, |model| {
+        pass.held(model, rows, |gpu, w, body, head, u| {
+            walk_pass(gpu, w, body, head, (u.ids, u.at), u.last, media)
+        })
+    })
 }
 
 /// The media prompt of a placed load: the walks of [`prompt_placed`] with each span's rows staged
@@ -1191,6 +1160,38 @@ impl MediaBody for crate::body::Body {
 
 /// The media call's name in its refusals.
 const MEDIA: &str = "hy4::batch::prefill_media";
+
+/// The stores a prompt call checks and marks ([`PassCall::held`]): the position the rings and the
+/// engram history stand at, the waiting cut, and the cache rooms fitted through the call.
+impl CallStores for crate::body::Body {
+    fn held_mut(&mut self) -> &mut u32 {
+        &mut self.held
+    }
+
+    fn apply_cut(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        crate::body::Body::apply_cut(self, stream)
+    }
+
+    fn fit(&mut self, pos: usize, rows: usize) -> Result<(), GpuError> {
+        crate::body::Body::fit(self, pos, rows)
+    }
+}
+
+/// The placed call's host streaming ([`PassCall::streamed`]): `BLOOMERY_XSTREAM` on a placed load.
+impl CallStream for crate::body::Body {
+    fn stream_begin(
+        &mut self,
+        stream: &CudaStream,
+        n: usize,
+        start: u32,
+    ) -> Result<bool, GpuError> {
+        crate::body::Body::stream_begin(self, stream, n, start)
+    }
+
+    fn stream_end(&mut self, stream: &CudaStream, kept: bool) -> Result<(), GpuError> {
+        crate::body::Body::stream_end(self, stream, kept)
+    }
+}
 
 impl crate::body::Body {
     /// The rows the load's placed pass holds; `None` on a load made without it.
