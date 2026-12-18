@@ -1526,12 +1526,24 @@ pub fn planned_tensors<S>(
                 {
                     m.role = Use::Matrix(Plain::F32);
                 }
-                modelopt::type_of(format, m.role).ok_or_else(|| {
+                let made = modelopt::type_of(format, m.role).ok_or_else(|| {
                     refuse(
                         source,
                         format!("{format} read as {:?} has no GGUF type here", m.role),
                     )
-                })?
+                })?;
+                // MXFP4 rows are the folder's own planes, kept in place: the writer has no made form of
+                // them, so a plan that made them would fail at the write.
+                if made == GgmlType::MXFP4_ROWS.as_u32() {
+                    return Err(refuse(
+                        source,
+                        format!(
+                            "{format} read as {:?} is MXFP4 rows, held in place only: a made tensor has no such form",
+                            m.role
+                        ),
+                    ));
+                }
+                made
             }
             Origin::File(ty) => kept_file(&name, &m, ty, format, stored)?,
             Origin::Stack { ty, .. } => kept_stack(&name, &m, ty)?,
@@ -3154,6 +3166,140 @@ mod tests {
             let _ = std::fs::remove_file(d.join("tekken.json"));
             std::fs::remove_dir(d).unwrap();
         }
+    }
+
+    /// An MLX stack kept in place holds a tensor scale an expert where its type reads one (nvfp4: the
+    /// expert's global scale over the formats' maxima) and none where it does not (mxfp8, whose E8M0
+    /// block scales are all it has): `gguf::Place::check` refuses a scale given to a type that reads none,
+    /// so a producer that wrote the 1.0 of the old comment would refuse every MLX mxfp8 folder.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with `mlx_expert_planes` answering `vec![1.0; experts]` for mxfp8 the
+    /// stack holds two scales and this is red.
+    #[test]
+    fn an_mlx_stack_in_place_holds_a_scale_only_where_its_type_reads_one() {
+        let dir = temp_dir("folder-mlx-stack");
+        let weight = vec![0x38u8; 2 * 2 * 8 * 4];
+        let groups = vec![0x38u8; 2 * 2 * 4];
+        let global = [3.0f32.to_le_bytes(), 5.0f32.to_le_bytes()].concat();
+        // Two experts of two rows of eight words: mxfp8 holds 32 values a row (one group), nvfp4 64 (four).
+        let tensors: Vec<(&str, &str, &[usize], &[u8])> = vec![
+            ("m.weight", "U32", &[2, 2, 8], &weight),
+            ("m.scales", "U8", &[2, 2, 1], &groups[..4]),
+            ("n.weight", "U32", &[2, 2, 8], &weight),
+            ("n.scales", "U8", &[2, 2, 4], &groups),
+            ("n.global_scale", "F32", &[2], &global),
+        ];
+        std::fs::write(dir.join("a.safetensors"), safetensors::write(&tensors)).unwrap();
+        std::fs::write(
+            dir.join(Folder::INDEX),
+            json!({"weight_map": tensors.iter().map(|t| (t.0, "a.safetensors"))
+                .collect::<BTreeMap<_, _>>()})
+            .to_string(),
+        )
+        .unwrap();
+        let folder = Folder::open(&dir).unwrap();
+        let mut plan = Plan::default();
+        for (name, format, companions) in [
+            ("m.weight", Format::MlxMxfp8, vec!["m.scales"]),
+            (
+                "n.weight",
+                Format::MlxNvfp4,
+                vec!["n.scales", "n.global_scale"],
+            ),
+        ] {
+            plan.placed.insert(
+                name.to_string(),
+                Placed {
+                    format,
+                    companions: companions.into_iter().map(String::from).collect(),
+                },
+            );
+        }
+        let mut wanted = scales::Wanted::new(&dir, None).unwrap();
+        let mut stack = |source: &str, ty: GgmlType, dims: Vec<u64>| {
+            let m = Mapped::<()> {
+                sources: vec![source.to_string()],
+                role: Use::Rows,
+                steps: vec![],
+                dims: dims.clone(),
+                origin: Origin::Stack {
+                    ty,
+                    layout: StackLayout::Planes,
+                },
+            };
+            let decl = TensorDecl {
+                name: "exps.weight".into(),
+                dims,
+                type_id: ty.as_u32(),
+                nbytes: 0,
+            };
+            match stack_in_place(&folder, &plan, &decl, &m, StackLayout::Planes, &mut wanted) {
+                Ok(Spot::Stack { scales, .. }) => scales,
+                Ok(_) => panic!("{source}: not a stack"),
+                Err(e) => panic!("{source}: {e}"),
+            }
+        };
+        assert!(
+            stack("m.weight", GgmlType::MXFP8, vec![32, 2, 2]).is_empty(),
+            "mxfp8 reads no tensor scale"
+        );
+        assert_eq!(
+            stack("n.weight", GgmlType::NVFP4_ROWS, vec![64, 2, 2]),
+            [3.0 / (6.0 * 448.0), 5.0 / (6.0 * 448.0)],
+            "nvfp4: the expert's global scale over the formats' maxima"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// MXFP4 rows are the folder's own planes, held in place: a tensor a plan would make as them (a map's
+    /// `Use::Rows` over an MXFP4 layer, under a keep that moves nothing or one that is in place without a
+    /// stack) is refused at the plan, naming the tensor, not at the write. The `Matrix` role of the same layer
+    /// still makes ggml's MXFP4 blocks.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with the refusal removed the `Use::Rows` read is planned as type 2009
+    /// (`MXFP4_ROWS`) and this is red.
+    #[test]
+    fn a_made_mxfp4_rows_tensor_is_refused_at_the_plan() {
+        let mut plan = Plan::default();
+        plan.placed.insert(
+            "m.weight".to_string(),
+            Placed {
+                format: Format::Mxfp4,
+                companions: vec!["m.weight_scale".to_string()],
+            },
+        );
+        let mapped = |role: Use| {
+            BTreeMap::from([(
+                "blk.0.ffn_up.weight".to_string(),
+                Mapped::<()> {
+                    sources: vec!["m.weight".to_string()],
+                    role,
+                    steps: vec![],
+                    dims: vec![64, 4],
+                    origin: Origin::Made,
+                },
+            )])
+        };
+        let stored = HashMap::new();
+        for keep in [Keep::Made, Keep::Source, Keep::InPlace] {
+            let e = planned_tensors(&plan, mapped(Use::Rows), false, &stored, keep)
+                .err()
+                .unwrap_or_else(|| panic!("{keep:?}: a made MXFP4 rows tensor is planned"))
+                .to_string();
+            assert!(
+                e.contains("m.weight") && e.contains("MXFP4 rows") && e.contains("in place only"),
+                "{keep:?}: {e}"
+            );
+        }
+        let read = planned_tensors(
+            &plan,
+            mapped(Use::Matrix(Plain::Q8_0)),
+            false,
+            &stored,
+            Keep::Made,
+        )
+        .expect("the Matrix role makes MXFP4 blocks");
+        assert_eq!(read[0].decl.type_id, GgmlType::MXFP4.as_u32());
     }
 
     /// A BF16 weight the plan places with a `qscale_weight` companion is read by [`Use::Mxfp8Scaled`] and by no other

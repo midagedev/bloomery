@@ -25,6 +25,10 @@
 //! to the rows it earned, against the walk as steps: the ids equal and the step after them bit for bit
 //! (`mistral5_taps::drafted_clauses`, the same clauses as the real tier's).
 //!
+//! Refusals: a [`Body::prompt`] past the context and a [`Body::verify`] at its end are refused by name before any launch, and the
+//! model then stands where it did (`refusal_clauses`): the position unmoved and the next step bit for bit the step of a run that
+//! never saw the refusal (`Body::poison_if_staged`; a refusal used to poison the position and end every later call until a reset).
+//!
 //! FAIL-first: the reference with one defect each (`ref_mistral5_mut_*`: one Householder step, the MXFP4 nibbles swapped, no
 //! retention, the shortcut read after the mixer) must turn a clause red, and so must a dropped state carry between calls (the GDP
 //! state zeroed between the prompt pass and the first step) and a draft's take-back that leaves the GDP state where the verify
@@ -459,6 +463,68 @@ mod gate {
         Ok(())
     }
 
+    /// Whether `r` is the model's context refusal.
+    fn refuses_the_context<T>(r: &Result<T, GpuError>) -> bool {
+        matches!(r, Err(GpuError::Shape { detail, .. }) if detail.contains("exceeds the resident cache"))
+    }
+
+    /// A call refused before its first pass leaves the state where it was: [`Body::prompt`] of [`CTX`] ids after `ids`, and a
+    /// [`Body::verify`] of two rows at the last position, are refused by name (the context), the position stands, and the step
+    /// after the refusal is bit for bit the step of a run that never saw it. `next` is the id of the step.
+    /// FAIL-first (a mutant, `Body::poison_if_staged` poisoning on every failure, the behaviour before 2026-12-18): the step after
+    /// the refusal is refused ("reset after a call that failed part-way") and the clause is red.
+    fn refusal_clauses(
+        ck: &mut Checks,
+        model: &mut GpuModel<Body>,
+        (ids, next): (&[u32], u32),
+    ) -> Result<(), GateError> {
+        let cycle = |n: usize| -> Vec<u32> { (0..n).map(|i| ids[i % ids.len()]).collect() };
+        for kind in ["prompt", "verify"] {
+            // What the model holds when the call is refused: the prompt's ids, or all but the context's last position.
+            let held_ids = cycle(if kind == "prompt" { ids.len() } else { CTX - 1 });
+            model.reset()?;
+            Body::prompt(model, &held_ids)?;
+            model.step(&[next])?;
+            let undisturbed = model.logits()?;
+            model.reset()?;
+            Body::prompt(model, &held_ids)?;
+            let at = model.body_parts(NAME)?.2.held();
+            let refused = if kind == "prompt" {
+                Body::prompt(model, &cycle(CTX)).map(drop)
+            } else {
+                Body::verify(model, &[next, next]).map(drop)
+            };
+            ck.line(
+                &format!("refusal_{kind}_named"),
+                refuses_the_context(&refused),
+                &format!("{kind} past the context refused by name: {refused:?}"),
+            );
+            let now = model.body_parts(NAME)?.2.held();
+            ck.line(
+                &format!("refusal_{kind}_keeps_position"),
+                now == at,
+                &format!("the position stood at {at} and stands at {now}"),
+            );
+            match model.step(&[next]) {
+                Ok(_) => {
+                    let (same, d) = bits(&model.logits()?, &undisturbed);
+                    ck.line(
+                        &format!("refusal_{kind}_step_bit_equal"),
+                        same,
+                        &format!("the step after the refusal bit for bit the undisturbed run's (max |delta| {d:.2e})"),
+                    );
+                }
+                Err(e) => ck.line(
+                    &format!("refusal_{kind}_step_bit_equal"),
+                    false,
+                    &format!("the step after the refusal is refused: {e}"),
+                ),
+            }
+        }
+        model.reset()?;
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let t0 = Instant::now();
         let set = TapSet::named(&taps::TAPS, taps::CUT)?;
@@ -564,6 +630,12 @@ mod gate {
                 (DRAFT_IDS, &DRAFT_KS),
                 NAME,
             )?;
+        }
+        // A call refused before its first pass leaves the state where it was.
+        {
+            let p = set.prompt("p64")?;
+            let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
+            refusal_clauses(&mut ck, &mut model, (&ids, fed[0]))?;
         }
         // The activation path: the card against the whole model's taps with activation quantization off, sublayers 0..6.
         let off = TapSet::named(&taps::REAL, taps::ACTS_OFF)?;

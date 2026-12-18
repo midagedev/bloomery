@@ -2479,11 +2479,6 @@ fn situ_into(gate: &[f32], up: &[f32], beta: f32, linear_beta: f32, out: &mut [f
     }
 }
 
-/// `relu(up)²` into `out`: `r = max(up[i], 0)` then `r · r` of the f32,
-/// written once — the one call every relu² combine makes, on a claimant or on
-/// the caller. A NaN or an infinity in `up` is refused by name after the loop
-/// (the `max` would turn a NaN, and a negative infinity, into zero before the
-/// quantizer could see it); the loop itself carries no branch.
 /// `relu(scale·tanh(u/scale))²` of each `up` value into `out` (Mistral 5's `clamped_relu2`, the
 /// host reference's `model::arch::mistral5::moe::clamped_relu2` value for value); a non-finite
 /// input panics by name, as [`relu2_into`]'s does.
@@ -2500,6 +2495,11 @@ fn relu2_clamp_into(up: &[f32], scale: f32, out: &mut [f32]) {
     }
 }
 
+/// `relu(up)²` into `out`: `r = max(up[i], 0)` then `r · r` of the f32,
+/// written once — the one call every relu² combine makes, on a claimant or on
+/// the caller. A NaN or an infinity in `up` is refused by name after the loop
+/// (the `max` would turn a NaN, and a negative infinity, into zero before the
+/// quantizer could see it); the loop itself carries no branch.
 fn relu2_into(up: &[f32], out: &mut [f32]) {
     let mut invalid = false;
     for (o, &u) in out.iter_mut().zip(up) {

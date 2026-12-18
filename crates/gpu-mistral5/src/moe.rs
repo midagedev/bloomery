@@ -14,6 +14,7 @@
 //! passes the card's rows for both and `n_card` the router's expert count.
 
 use crate::wide::norm_scale;
+use bloomery_gpu::relu2_clamp::CLAMP_SCALE;
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::{self, BiasSpace};
 use bloomery_gpu::{FaultSink, FaultSite, GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -54,7 +55,9 @@ pub struct MoeSpec {
 impl MoeSpec {
     /// Widths the launches run: the latent and the expert width multiples of 32 (the 32-value
     /// blocks of the experts' stacks and their activation), the shared width above 0, the scales
-    /// finite.
+    /// finite, and the clamp scale the one the routed experts' quantizer is compiled for
+    /// ([`CLAMP_SCALE`]): another is refused here, at the load, not by the quantizer's first
+    /// launch (`Relu2ClampKernels::enqueue_quantize_q8_sel_clamp_sqr`).
     pub fn check(&self, what: &'static str) -> Result<(), GpuError> {
         let ok = self.latent > 0
             && self.latent.is_multiple_of(32)
@@ -65,17 +68,26 @@ impl MoeSpec {
             && self.clamp_scale.is_finite()
             && self.clamp_scale > 0.0
             && self.eps.is_finite();
-        if ok {
-            Ok(())
-        } else {
-            Err(GpuError::shape(
+        if !ok {
+            return Err(GpuError::shape(
                 what,
                 format!(
                     "{self:?}: latent and expert width positive multiples of 32, a shared width, \
                      finite scales"
                 ),
-            ))
+            ));
         }
+        if self.clamp_scale.to_bits() != CLAMP_SCALE.to_bits() {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "squared_relu_tanh_clamp_scale {}: the routed experts' quantizer is compiled \
+                     for {CLAMP_SCALE} alone",
+                    self.clamp_scale
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -465,5 +477,52 @@ impl JoinKernels {
             fault,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bloomery_gpu::GpuError;
+    use bloomery_gpu::relu2_clamp::CLAMP_SCALE;
+    use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace;
+
+    use super::MoeSpec;
+
+    fn spec(clamp_scale: f32) -> MoeSpec {
+        MoeSpec {
+            latent: 64,
+            expert_ff: 128,
+            shared_ff: 64,
+            routed_scale: 3.16,
+            clamp_scale,
+            eps: 1e-5,
+            space: BiasSpace::Score,
+        }
+    }
+
+    /// A clamp scale the routed experts' quantizer is not compiled for is refused at the load, by
+    /// the name of the folder's key, and the compiled one passes; a scale that is no finite
+    /// positive value keeps the general refusal.
+    /// Mutant: `check` without the `CLAMP_SCALE` comparison takes the 8.
+    #[test]
+    fn a_clamp_scale_the_routed_quantizer_is_not_compiled_for_is_refused_at_the_load() {
+        spec(CLAMP_SCALE).check("test").expect("the compiled scale");
+        for scale in [8.0, 16.5, f32::from_bits(CLAMP_SCALE.to_bits() + 1)] {
+            match spec(scale).check("test") {
+                Err(GpuError::Shape { detail, .. }) => assert!(
+                    detail.contains("squared_relu_tanh_clamp_scale") && detail.contains("16"),
+                    "{detail}"
+                ),
+                other => panic!("a clamp scale of {scale} must be refused, got {other:?}"),
+            }
+        }
+        for scale in [0.0, -16.0, f32::NAN, f32::INFINITY] {
+            match spec(scale).check("test") {
+                Err(GpuError::Shape { detail, .. }) => {
+                    assert!(detail.contains("finite scales"), "{scale}: {detail}");
+                }
+                other => panic!("a clamp scale of {scale} must be refused, got {other:?}"),
+            }
+        }
     }
 }
