@@ -1472,6 +1472,10 @@ pub struct EngineProps {
     pub placement: Option<PlacementProps>,
     /// The speculative drafter, when one runs.
     pub draft: Option<DraftProps>,
+    /// Whether the drafter drafts a request that samples too (`engine.draft.sampled`); `false`
+    /// runs such a request as plain steps, its `timings` carrying `draft_off`. `None` leaves the
+    /// key out (an engine that does not say).
+    pub draft_sampled: Option<bool>,
     /// The deepest context, in positions, at which the engine's numbers are
     /// held to its reference engine's on this model. It bounds nothing: the
     /// server serves `n_ctx`.

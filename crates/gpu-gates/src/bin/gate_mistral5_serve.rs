@@ -72,6 +72,12 @@
 //!   ([`part_verdict_reads_each_leg`]): a part inside the band holds; a part at an id that is
 //!   not the runner-up, a runner-up past the band and an answer that ends early are red.
 //!
+//! The servers above draft with the file's next-token block where it is found (the seat's
+//! default). Then the drafted clauses (`shared/mistral5_serve_drafts.rs`): a server with the draft
+//! against one with `BLOOMERY_DRAFT=off` on the same plan, request for request (greedy ids, an
+//! answer `n_predict`, a stop string or the turn's end ends inside a window, a sampled request, a
+//! reuse after a cut).
+//!
 //! After that server stops, the NVMe tier (the plan inputs' `with_nvme_tier`), on a host room of
 //! half the body's host expert bytes (`BLOOMERY_HOST_ROOM`):
 //! - `nvme_room_plans_the_tier`: `--plan` under the room exits 0 and its plan record pages bytes
@@ -179,6 +185,10 @@ fn main() -> std::process::ExitCode {
 )]
 #[path = "shared/serve_gate.rs"]
 mod serve_gate;
+
+#[cfg(all(feature = "deepseek41", feature = "mistral5", feature = "checkpoint"))]
+#[path = "shared/mistral5_serve_drafts.rs"]
+mod mistral5_serve_drafts;
 
 #[cfg(all(
     feature = "deepseek41",
@@ -334,6 +344,11 @@ mod gate {
                 seat_clauses(url, d, (&prompt, &body_ids, &shape))
             },
         )?;
+        let seat = SeatGate {
+            model: c.model,
+            kinds: c.kinds,
+        };
+        ok &= crate::mistral5_serve_drafts::clauses(&seat, (&folder, CTX), &dir, &prompt)?;
         ok &= nvme_tier_answers_as_the_body(&c, &dir, (&prompt, &body_ids, &shape))?;
         ok &= default_runs_no_machine(&c, &dir)?;
         ok &= residency_lever_is_honoured(&c, &dir)?;

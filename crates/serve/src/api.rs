@@ -3114,7 +3114,11 @@ pub(crate) fn engine_object(p: &EngineProps) -> Value {
         "placement",
         p.placement.as_ref().map(placement_object),
     );
-    put(&mut o, "draft", p.draft.as_ref().map(draft_object));
+    put(
+        &mut o,
+        "draft",
+        p.draft.as_ref().map(|d| draft_object(d, p.draft_sampled)),
+    );
     put(&mut o, "ctx_verified", p.ctx_verified);
     put(&mut o, "autotune", p.autotune.as_ref().map(autotune_object));
     o.insert("server_pid".into(), json!(std::process::id()));
@@ -3183,13 +3187,16 @@ fn placement_object(p: &PlacementProps) -> Value {
     Value::Object(o)
 }
 
-fn draft_object(d: &DraftProps) -> Value {
+/// `engine.draft`: the drafter's props and, where the engine says, `sampled`
+/// ([`EngineProps::draft_sampled`]).
+fn draft_object(d: &DraftProps, sampled: Option<bool>) -> Value {
     let mut o = Map::new();
     o.insert("model".into(), Value::String(d.model.clone()));
     put(&mut o, "n_max", d.n_max);
     put(&mut o, "kind", d.kind.clone());
     put(&mut o, "path", d.path.clone());
     put(&mut o, "device", d.device.clone());
+    put(&mut o, "sampled", sampled);
     Value::Object(o)
 }
 

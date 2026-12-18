@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-26 rows, 572 cells: 249 yes, 161 n/a, 162 no.
+26 rows, 572 cells: 250 yes, 160 n/a, 162 no.
 
 ## How to read it
 
@@ -46,7 +46,7 @@ table without reading a model.
 | Mistral Large 4 (`--model mistrallarge4`) | yes | yes | yes | yes | yes | yes | yes | no [4] | n/a [1] | yes | yes | yes |
 | Hy4-Flash (`--model hy4`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | no [7] | no [8] | n/a [11] |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | yes | no [13] | yes | yes | yes | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
-| Mistral 5 Nano (`--model mistral5`) | yes | yes | no [13] | yes | yes | yes | yes | no [4] | no [19] | n/a [20] | no [8] | n/a [11] |
+| Mistral 5 Nano (`--model mistral5`) | yes | yes | no [13] | yes | yes | yes | yes | no [4] | yes | n/a [19] | no [8] | no [20] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
 | Amazon Ergo (`--model ergo`) | yes | yes | no [13] | no [2] | no [21] | no [6] | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | n/a [22] | n/a [22] | n/a [22] | n/a [22] | n/a [22] | n/a [22] | n/a [23] | n/a [22] | n/a [24] | no [7] | no [8] | n/a [11] |
@@ -220,7 +220,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Mistral Large 4 (`--model mistrallarge4`)**, 2 missing: K/V floor [4], K/V share between slots [56]
 - **Hy4-Flash (`--model hy4`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], Prompt cache [38], Slot files [34], Cache files [35], K/V share between slots [56], K/V give-back [31]
 - **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], Parallel slots [63], K/V floor [4], Prompt cache [38], Slot files [34], Cache files [35]
-- **Mistral 5 Nano (`--model mistral5`)**, 5 missing: Spark node [13], MTP draft [19], Lookup draft [8], Parallel slots [64], K/V floor [4]
+- **Mistral 5 Nano (`--model mistral5`)**, 5 missing: Spark node [13], Lookup draft [8], Parallel slots [64], K/V floor [4], Draft under sampling [20]
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Parallel slots [65], Prompt cache [32], Slot files [34], Cache files [35]
 - **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [2], Residency [21], Prompt stream [6], Checkpoints [45], Block draft [7], Lookup draft [8], Parallel slots [66], K/V floor [4], Prompt cache [32], Slot files [34], Cache files [35]
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [67], Prompt cache [46], Slot files [48], Cache files [48]
@@ -248,8 +248,8 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 16. an encoder: one pass a request, no token generated: a request's text is one pass of at most the trained context
 17. an encoder: one pass a request, no token generated
 18. whole on the card: its plan keeps nothing on the host tier
-19. the body verifies drafts and takes them back (Body::arm_verify, Rollback), but the seat names no MTP draft (Family::MTP is false)
-20. no DSpark/DFlash draft model is published for this family
+19. no DSpark/DFlash draft model is published for this family
+20. the draft verifies greedy requests only: its drafts_sampled is false (serve_seats/mistral5.rs Drafts), so a request that samples takes the plain step
 21. the seat picks no residency (ergo.rs residency returns None)
 22. no card: the host engine runs the whole model
 23. the host cache grows as positions are fed: no context is fitted, the trained context bounds it

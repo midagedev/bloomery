@@ -21,6 +21,25 @@ pub trait SeatDraft<B: ChainBody> {
     /// The ids a window proposes.
     fn width(&self) -> u64;
 
+    /// Whether a request that reads its rows (it samples) drafts too
+    /// ([`SeatDraft::pass_sampled`]); `false` sends it through plain steps. The default is false:
+    /// a draft that verifies greedy requests only.
+    fn drafts_sampled(&self) -> bool {
+        false
+    }
+
+    /// Whether a bounded answer's last ids are stepped, not passed
+    /// (`serve::Engine::steps_answer_tail`). The default is false.
+    fn steps_answer_tail(&self) -> bool {
+        false
+    }
+
+    /// The ids an answer ends on (`bloomery_gpu_gates::bind::Seat::answer_ends`): a draft that
+    /// keeps no window row past one is told them. The default keeps every row a window earns.
+    fn answer_ends(&mut self, ids: &[u32]) {
+        let _ = ids;
+    }
+
     /// The prompt call of `ids`, the draft's store walked over its units, the target's head run
     /// when `end` reads it.
     fn prompt_call(
@@ -102,6 +121,11 @@ where
 
     fn width(&self) -> u64 {
         <B as MtpBody>::WIDTH as u64
+    }
+
+    /// A running draft drafts a request that samples too ([`SlotDrafts::pass_sampled`]).
+    fn drafts_sampled(&self) -> bool {
+        SlotDrafts::drafts(self)
     }
 
     fn prompt_call(
