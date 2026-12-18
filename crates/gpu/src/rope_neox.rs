@@ -625,7 +625,7 @@ fn nearest_int(fval: f32) -> i32 {
     clippy::too_many_arguments,
     reason = "a device core's flat state, handed on (rust-quality R8)"
 )]
-unsafe fn q8_block_warp(
+pub(crate) unsafe fn q8_block_warp(
     x: f32,
     b: usize,
     row: usize,
