@@ -16,13 +16,49 @@
 //! ring runs a streamed expert's slots as the common ring pass, which has no form for this
 //! family's ungated clamped relu² experts (its MXFP4 blocks the route GEMM now reads, the
 //! clamped square between the two matrices it does not).
+//!
+//! With both levers unset a placed load runs the machine and `admit` ([`residency_at`],
+//! [`xstream_word`]): the speed levers are on by default where they damage no quality, and this
+//! pair's prompt is the real gate's `admit` arm's (its logits in the pass and the reference bands).
 
-use bloomery_gpu::host::swap::{CallPick, CallReport};
+use bloomery_gpu::host::swap::{CallPick, CallReport, Residency};
 use bloomery_gpu::host::xstream::{XMode, XSTREAM_FORM, XStreamBody};
 use bloomery_gpu::{Gpu, GpuError};
+use bloomery_levers::ResidencyAt;
 use cuda_core::CudaStream;
 
 use super::Body;
+
+/// What decides `BLOOMERY_RESIDENCY` unset on a placed load with passes of `rows` rows
+/// ([`bloomery_levers::Levers::residency_at`], then the pair rule over the plan,
+/// `bloomery_levers::residency_at_plan`): the serving word `mid-p0-s1` (a placed load is the
+/// placement the machine runs over), `off` where the load feeds its prompt as steps (passes of one
+/// row: each id would end a pass the rule counts) and, `fixed`, beside a check that compares two
+/// walks bit for bit (`--draft-check`, `--mtp-check`), whose placement must not move between them.
+#[must_use]
+pub fn residency_at(rows: usize, fixed: bool) -> ResidencyAt {
+    ResidencyAt {
+        serving_place: !fixed,
+        prefill_steps: rows <= 1,
+        ..ResidencyAt::FIXED
+    }
+}
+
+/// The prompt stream's word a placed load runs (`BLOOMERY_XSTREAM`): as set; unset, `admit`
+/// under a residency machine on a load with passes of more than one row, `off` otherwise (the
+/// pick moves the machine's pool, and a load that steps its prompt has no walk to pick in). Not
+/// the common rule's `split`: the family's ring pass has no form ([`ring_refusal`]).
+/// PIN(2026-12-18): `admit` read 1,718 / 2,023 / 2,248 tok/s at 1k / 4k / 16k ids against 894 /
+/// 904 / 895 off, and decode 103.3 / 109.2 against 93.9 / 96.6 (p32 / p4096), RTX 5090, a
+/// `--write-split` copy, lease (`docs/cards/m5stream-pp-admit.card`, `m5stream-tg.card`).
+#[must_use]
+pub fn xstream_word(set: Option<&'static str>, residency: Residency, rows: usize) -> &'static str {
+    set.unwrap_or(if residency == Residency::Off || rows <= 1 {
+        "off"
+    } else {
+        "admit"
+    })
+}
 
 /// The least count of a unit's rows a pick admits a host expert at, this family's own floor (the
 /// common `ADMIT_FLOOR`, 32, is for a family that gives none). An admit moves an expert for the
@@ -136,9 +172,31 @@ impl XStreamBody for Body {
 #[cfg(test)]
 mod tests {
     use bloomery_gpu::GpuError;
+    use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::host::xstream::XSTREAM_FORM;
+    use bloomery_levers::{RESIDENCY_SERVING, ResidencyWhy, residency_unset};
 
-    use super::ring_refusal;
+    use super::{residency_at, ring_refusal, xstream_word};
+
+    /// Both levers unset, a placed load with passes runs the serving word and `admit`; a load that
+    /// steps its prompt and a bit-for-bit check run `off`; a set word is the set word. Mutants:
+    /// `residency_at` reading `serving_place: false` (every unset load `off`), `xstream_word`
+    /// answering `off` unset (the stream never on by default) or `admit` at one row.
+    #[test]
+    fn unset_levers_run_the_machine_and_admit_on_a_load_with_passes() {
+        let on = residency_unset(residency_at(384, false));
+        assert_eq!((on.word, on.why), (RESIDENCY_SERVING, ResidencyWhy::Place));
+        let steps = residency_unset(residency_at(1, false));
+        assert_eq!((steps.word, steps.why), ("off", ResidencyWhy::PrefillSteps));
+        let fixed = residency_unset(residency_at(384, true));
+        assert_eq!((fixed.word, fixed.why), ("off", ResidencyWhy::FixedPlace));
+        let mid = Residency::parse(RESIDENCY_SERVING).expect("the serving word parses");
+        assert_eq!(xstream_word(None, mid, 384), "admit");
+        assert_eq!(xstream_word(None, mid, 1), "off");
+        assert_eq!(xstream_word(None, Residency::Off, 384), "off");
+        assert_eq!(xstream_word(Some("off"), mid, 384), "off");
+        assert_eq!(xstream_word(Some("admit"), Residency::Off, 384), "admit");
+    }
 
     /// `split` is refused in the form refusal the unset rule falls back from to `admit`: any other
     /// refusal fails the default load. Mutant: `ring_refusal` names another `what`.

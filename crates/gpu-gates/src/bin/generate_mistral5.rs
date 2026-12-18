@@ -45,14 +45,17 @@
 //! the drafted ids leave the plain ones, whether the step after them is bit for bit the plain
 //! walk's) and fails when the ids or those bits differ.
 //!
-//! A `--placed` load reads `BLOOMERY_RESIDENCY` (unset: `off`, no machine) and `BLOOMERY_XSTREAM`
-//! (unset: `off`): `mid-p<P>-s<S>` runs the common residency machine over the card's routed stacks
+//! A `--placed` load reads `BLOOMERY_RESIDENCY` and `BLOOMERY_XSTREAM` (`shared/mistral5_levers.rs`):
+//! `mid-p<P>-s<S>` runs the common residency machine over the card's routed stacks
 //! (`Body::open_placed_with`, the host set read in), which `admit` moves the host experts a
 //! prompt unit routes most into, for the call (`gpu_mistral5::body::stream`); `split` is refused
-//! by name. The machine runs on the folder in place (its MXFP4 rows staged as the card's blocks)
-//! and on a `.gguf` written by `--write-split`. A streaming prompt prints
-//! its `stream:` line (picks, admitted experts, their bytes and the host's pick time) after
-//! `step 0`.
+//! by name. Unset, the pair is on: `mid-p0-s1`, which the plan keeps, moves or turns `off` (the
+//! pair rule: no host expert, no room, no churn pool the host holds), and `admit` under it; `off`
+//! at `--rows 1` and, for the machine, beside `--draft-check` and `--mtp-check` (they compare two
+//! walks bit for bit). The load line says which and why (`xstream=… residency=… (why)`). The
+//! machine runs on the folder in place (its MXFP4 rows staged as the card's blocks) and on a
+//! `.gguf` written by `--write-split`. A streaming prompt prints its `stream:` line (picks,
+//! admitted experts, their bytes and the host's pick time) after `step 0`.
 //!
 //! `--write-split` writes the folder as one GGUF file of the header's tensors and keys (the
 //! `split.*` keys left out): each tensor a folder file holds whole copied as stored, each other
@@ -104,6 +107,10 @@ mod mistral5_split;
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_mtp.rs"]
 mod mistral5_mtp;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_levers.rs"]
+mod mistral5_levers;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
@@ -389,28 +396,20 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     let mut draft_reserve = None;
     let mut m = match planned {
         Some((inputs, _)) => {
-            use bloomery_gpu::host::swap::Residency;
-            use bloomery_gpu::host::xstream::{XMode, XStreamBody};
+            use bloomery_gpu::host::xstream::XStreamBody;
             let card = gate_card::room()?;
             let machine = model::placement::workstation::plan_on(card, inputs.model.layers);
             let (plan, host) = print_plan(&inputs, &machine, (ctx, id_order), &levers)?;
-            let residency = levers
-                .residency()
-                .map_or(Ok(Residency::Off), Residency::parse)?;
-            let host = bloomery_levers::HostCfg {
-                populate: host.populate || residency != Residency::Off,
-                ..host
-            };
+            // The draft and MTP checks compare two walks bit for bit: unset, the machine stays off beside them.
+            let fixed = draft_check.is_some() || mtp_check;
+            let picked =
+                mistral5_levers::pick((levers.residency(), levers.xstream()), &plan, rows, fixed)?;
             let mut m =
-                Body::open_placed_with(folder, (&plan, &inputs), 0, host, (ctx, rows, residency))?;
-            if let Some(word) = levers.xstream() {
-                let (gpu, _, body) = m.body_parts(WHAT)?;
-                body.set_xstream(gpu, XMode::parse(word)?)?;
-            }
+                mistral5_levers::open(folder, (&plan, &inputs), host, (ctx, rows), &picked)?;
             println!(
-                "xstream={} residency={}",
-                m.body(WHAT)?.xstream_word(),
-                levers.residency().unwrap_or("off")
+                "{} body_xstream={}",
+                picked.line(),
+                m.body(WHAT)?.xstream_word()
             );
             if let Some(k) = host_cut {
                 m.body_parts(WHAT)?.2.cut_host_slots(Some(k))?;

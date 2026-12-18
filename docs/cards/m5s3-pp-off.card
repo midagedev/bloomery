@@ -1,0 +1,20 @@
+# chonk-stream3 (2026-12-18): the off arms of the same sitting (BLOOMERY_RESIDENCY=off BLOOMERY_XSTREAM=off set), the
+# same folder load, drafts at depth 2 as in the unset arms. The copy sitting's off rows (m5stream-pp-off.card): 893.9 /
+# 903.6 / 894.5. On the folder the host union reads the MXFP4 rows as their two planes in place (not the copy's blocks)
+# and the drafted plan holds fewer card experts, so the row may sit lower than the copy's [unmeasured on the folder].
+kind: baseline
+question: what is the placed Nano's prompt tok/s on the folder load with the residency machine and the prompt stream set
+  off, the base of m5s3-pp-unset.card in the same sitting?
+term: pp tok/s @ 1024, 4096 and 16384 ids (as m5s3-pp-unset.card), generate_mistral5 --placed (384 pass rows) -n 8 on
+  /models/NemoChonk-Nano-95B-A7B-Preview, RTX 5090, BLOOMERY_RESIDENCY=off BLOOMERY_XSTREAM=off, ctx 4608 / 4608 / 16896
+unit: tok/s
+predict: 700..1000
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card, inside the round's
+  hold; the load line must read `xstream=off residency=off (set)`; no compute process of another round on the card at arm
+  start; an arm whose runner prints [cpu-busy] or whose witness names a build tool or another generate_mistral5 is
+  discarded and re-run
+reason: the same-sitting base of the unset rows, so the default's gain is read inside one sitting on the folder
+decide-in: use the rows as the unset arm's base
+decide-below: read the prompt-stats split of the same shape: a host union slower than the copy's 13.45 ms a block-unit
+  is the folder's planes or the host's load, not the default
+decide-above: read the plan line before crediting the folder with a rate above the copy's
