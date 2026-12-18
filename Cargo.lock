@@ -545,6 +545,7 @@ dependencies = [
  "bloomery-levers",
  "bloomery-model",
  "bloomery-os",
+ "bloomery-qdot",
  "bloomery-quantize",
  "bloomery-refset",
  "bloomery-runtime",

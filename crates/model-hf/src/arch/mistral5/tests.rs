@@ -161,7 +161,9 @@ fn every_released_name_maps_and_every_byte_is_accounted() {
 }
 
 /// The header's tensors are the params' tensors, and each is declared in the type its role gives:
-/// the experts MXFP4 as stored, the scaled weights MXFP8, the rest as the map reads them.
+/// the experts MXFP4 as stored, the scaled weights MXFP8, the rest as the map reads them. A load
+/// that keeps the folder in place declares the expert stacks [`GgmlType::MXFP4_ROWS`], the planes
+/// as stored, the same bytes a stack of MXFP4's blocks holds.
 #[test]
 fn the_header_declares_the_params_tensors_in_their_types() {
     let p = plan(&released()).unwrap();
@@ -191,7 +193,8 @@ fn the_header_declares_the_params_tensors_in_their_types() {
         e.1 += t.decl.nbytes;
     }
     let got = |ty| by_type.get(&ty).copied().unwrap_or_default().1;
-    assert_eq!(got(GgmlType::MXFP4), MXFP4_BYTES);
+    assert_eq!(got(GgmlType::MXFP4_ROWS), MXFP4_BYTES);
+    assert_eq!(got(GgmlType::MXFP4), 0);
     assert_eq!(got(GgmlType::MXFP8), MXFP8_BYTES);
     assert_eq!(got(GgmlType::BF16), BF16_BYTES);
     assert_eq!(got(GgmlType::F32), F32_BYTES);
@@ -202,8 +205,37 @@ fn the_header_declares_the_params_tensors_in_their_types() {
     assert_eq!(p.planned.len(), 60_861 - 276 - 29_696 - 112 - 29_696 + 58);
     assert_eq!(p.planned.len(), 1_139);
     // 28 MoE blocks and the draft's: a w1 and a w2 stack each; 112 FP8-trained weights.
-    assert_eq!(by_type[&GgmlType::MXFP4].0, 58);
+    assert_eq!(by_type[&GgmlType::MXFP4_ROWS].0, 58);
     assert_eq!(by_type[&GgmlType::MXFP8].0, 112);
+}
+
+/// The split a `prepare` writes makes the expert stacks MXFP4's blocks, the bytes the card reads;
+/// a load that keeps the folder declares them MXFP4_ROWS, the same count of bytes, and the same
+/// tensors.
+#[test]
+fn a_written_split_holds_mxfp4_blocks_and_a_kept_folder_holds_the_planes() {
+    let ck = checkpoint();
+    let config = ck.quant_config(Path::new("")).unwrap();
+    let made = folder::plan_tensors(&ck, &config, &released(), false, Keep::Made).unwrap();
+    let mut by_type: BTreeMap<GgmlType, (usize, u64)> = BTreeMap::new();
+    for t in &made.planned {
+        let e = by_type
+            .entry(GgmlType::from_u32(t.decl.type_id))
+            .or_default();
+        e.0 += 1;
+        e.1 += t.decl.nbytes;
+    }
+    assert_eq!(by_type[&GgmlType::MXFP4], (58, MXFP4_BYTES));
+    assert!(!by_type.contains_key(&GgmlType::MXFP4_ROWS));
+    // A kept stack reads no tensor scale, so its header holds no `.scale` tensor beside it.
+    let kept = plan(&released()).unwrap();
+    assert!(
+        kept.planned
+            .iter()
+            .filter(|t| t.decl.name.ends_with("_exps.weight"))
+            .all(|t| GgmlType::from_u32(t.decl.type_id) == GgmlType::MXFP4_ROWS)
+    );
+    assert_eq!(made.planned.len(), kept.planned.len());
 }
 
 /// A weight is read as MXFP8 exactly where a `qscale_weight` sits beside it, and an expert

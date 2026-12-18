@@ -32,9 +32,11 @@
 //! `--write-split` writes the folder as one GGUF file of the header's tensors and keys (the
 //! `split.*` keys left out): each tensor a folder file holds whole copied as stored, each other
 //! the part source's bytes (`model_hf::part::Checkpoint`), the same bytes a folder load uploads; a
-//! tensor the source scales is refused by name. `-m <file>.gguf` then opens that file: a load
-//! from a file splits a routed stack between the card and the host tier, where a load from the
-//! folder's part source holds every made tensor whole on the card (`bloomery_gpu::parts::OnCard`).
+//! tensor the source scales is refused by name. A routed stack the folder holds in place
+//! (`MXFP4_ROWS` planes) is written as the part source makes it, ggml's MXFP4 blocks: the
+//! prepared copy a file load reads those from, the arm a load of the folder itself is timed
+//! against. `-m <file>.gguf` opens that file; `-m <folder>` splits each routed stack between the
+//! card and the host tier where the folder stores it, with no copy.
 //!
 //! Defaults: N 32, C the prompt and N rounded up to 256, R 256 (the pass's rows). The folder opens
 //! through the front door (`model_hf::folder::open_untokenized`): a folder carries its tokenizer
@@ -76,6 +78,13 @@ fn flag_value(
         .transpose()
 }
 
+/// Whether a tensor the header states as `header` is written as the part source's `made` type: the same type,
+/// or the planes a folder holds in place (`MXFP4_ROWS`) as the blocks the source makes of them.
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn written_as(header: gguf::GgmlType, made: gguf::GgmlType) -> bool {
+    header == made || (header == gguf::GgmlType::MXFP4_ROWS && made == gguf::GgmlType::MXFP4)
+}
+
 /// The folder's header and part source written to `out` as one GGUF file (`--write-split`).
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn write_split(
@@ -111,7 +120,7 @@ fn write_split(
             )
             .into());
         };
-        if p.info.ty != t.ty || p.info.dims != t.dims || p.info.nbytes != t.nbytes {
+        if !written_as(t.ty, p.info.ty) || p.info.dims != t.dims || p.info.nbytes != t.nbytes {
             return Err(format!(
                 "--write-split: {}: the header states {} {:?} ({} B), the source makes {} {:?} \
                  ({} B)",
@@ -131,7 +140,7 @@ fn write_split(
         .map(|t| TensorDecl {
             name: t.name.clone(),
             dims: t.dims.clone(),
-            type_id: t.ty.file_id(),
+            type_id: made.get(&t.name).map_or(t.ty, |p| p.info.ty).file_id(),
             nbytes: t.nbytes,
         })
         .collect();

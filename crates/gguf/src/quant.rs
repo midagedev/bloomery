@@ -80,7 +80,9 @@ use crate::qtype::HostAct;
 /// bits: two storages of one affine rule, two types, since a block's bytes do not say which.
 /// F8E4M3=2008 is ggml's F8_E4M3 as a file stores it under id 43 (one byte a value, no tensor scale:
 /// [`GgmlType::F8E4M3`]), which [`crate::id43`] resolves by extent; F8E4M3_ROWS is bloomery's own
-/// storage of the same bytes with a scale beside them.
+/// storage of the same bytes with a scale beside them. MXFP4_ROWS=2009 is OCP's MXFP4 as a checkpoint
+/// folder stores it (E2M1 pairs `2i`, `2i + 1` in one byte, one E8M0 byte a 32 values, no tensor
+/// scale): MXFP4's block size and bytes, in its own nibble order, which only the planes layout holds.
 ///
 /// A named type is one this build can size ([`GgmlType::blck_size`],
 /// [`GgmlType::type_size`]): it has a row in [`crate::QROWS`], the one owner
@@ -139,6 +141,7 @@ pub enum GgmlType {
     MLX_A4H,
     MLX_A8H,
     F8E4M3,
+    MXFP4_ROWS,
     Unknown(u32),
 }
 
@@ -190,6 +193,7 @@ impl GgmlType {
             2006 => GgmlType::MLX_A4H,
             2007 => GgmlType::MLX_A8H,
             2008 => GgmlType::F8E4M3,
+            2009 => GgmlType::MXFP4_ROWS,
             other => GgmlType::Unknown(other),
         }
     }
@@ -240,6 +244,7 @@ impl GgmlType {
             GgmlType::MLX_A4H => 2006,
             GgmlType::MLX_A8H => 2007,
             GgmlType::F8E4M3 => 2008,
+            GgmlType::MXFP4_ROWS => 2009,
             GgmlType::Unknown(v) => v,
         }
     }
@@ -468,6 +473,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quan
         | GgmlType::Q8_K
         | GgmlType::F8E4M3_ROWS
         | GgmlType::NVFP4_ROWS
+        | GgmlType::MXFP4_ROWS
         | GgmlType::Unknown(_) => return Err(QuantError::Unsupported(ty)),
     }
     Ok(())
@@ -2625,6 +2631,7 @@ mod tests {
             (GgmlType::IQ4_XS, Some(Q8K)),
             (GgmlType::IQ4_NL, Some(Q8_2X4)),
             (GgmlType::NVFP4_ROWS, Some(Q8_2X4)),
+            (GgmlType::MXFP4_ROWS, Some(Q8_2X4)),
             (GgmlType::F32, None),
             (GgmlType::F16, None),
         ] {
