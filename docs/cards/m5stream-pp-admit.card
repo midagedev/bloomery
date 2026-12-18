@@ -1,0 +1,26 @@
+# chonk-stream (2026-12-18): the placed Nano's prompt with the prompt stream's `admit` (BLOOMERY_RESIDENCY=mid-p0-s1
+# BLOOMERY_XSTREAM=admit, the family floor 16) and the card's routed slots as the MXFP4 relu² route GEMM, on a
+# `--write-split` copy in /dev/shm. Untimed looks of this tree at 4096 ids, 384 rows (contended host): off 864-880 tok/s,
+# admit 1,940-2,007, the walk 6.6 ms a block-unit = host union 4.5 + the host's enqueue 2.0 (the pick and the copies),
+# the card's shadow 4.5 beside the union. Per length [derived from the looks]: 1k pays most of the call's admits in its
+# first of three units (~1,200-1,600); 16k serves its later units from experts already moved (~2,000-2,600); 32k at ctx
+# 33280 plans fewer card experts (~1,700-2,500). llama.cpp (bench round, fit): 930 @ 1024, 2168 @ 4096, 2711 @ 16384.
+kind: baseline
+question: what is the placed Nano's prompt tok/s at 1k, 4k, 16k and 32k ids with the prompt stream's admit, beside the
+  stream off on the same copy and beside llama.cpp?
+term: pp tok/s @ 1024, 4096, 16384 and 32768 ids (the bench round's ptext.txt; 32768 = ptext twice, the second without
+  its first id), generate_mistral5 --placed (384 pass rows) -n 8 on /dev/shm/chonk-stream/nano.gguf, RTX 5090,
+  BLOOMERY_RESIDENCY=mid-p0-s1 BLOOMERY_XSTREAM=admit, ctx 4608 (1k, 4k), 16896 (16k), 33280 (32k): from the stamp of
+  `prompt N ids` to the stamp of `step 0`
+unit: tok/s
+predict: 1100..2700
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card, inside the round's
+  hold; no compute process of another round on the card at arm start; an arm whose runner prints [cpu-busy] or whose
+  witness names a build tool or another generate_mistral5 is discarded and re-run
+reason: the public prompt rows of the admit stream beside the off arm and llama.cpp, and the base the split stream (the
+  next lever: every touched host expert through the card per unit) is priced against
+decide-in: write the rows beside the off arm and llama.cpp; flip admit on by default for a .gguf load after the tg rows
+  show no decode loss
+decide-below: read the arm's stream line (admits, bytes, pick and backlog time) and the per-term split before the row goes
+  out: a lane backlog or a host enqueue past the union names the next lever
+decide-above: read whether the host union moved (another round's load gone from the host) before crediting the stream

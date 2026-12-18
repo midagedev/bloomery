@@ -2099,6 +2099,7 @@ mod tests {
             Ok(super::super::swap::Piece {
                 bytes,
                 transform: Transform::Identity,
+                with: &[],
             })
         }
         fn release_read(&self, _layer: usize, _id: u32) -> Result<(), GpuError> {

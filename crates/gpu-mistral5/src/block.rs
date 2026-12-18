@@ -13,7 +13,9 @@
 //!    latent rows, the expert ids and the weights — are complete ([`Program::routed_inputs`]):
 //!    the routed branch reads nothing the mixer writes;
 //! 2. card experts ([`Program::enqueue_card_experts`]): the common relu² card leg with the
-//!    clamped square, four launches, over the slots whose expert id is below `n_card`;
+//!    clamped square, four launches, over the slots whose expert id is below `n_card`; from
+//!    [`Relu2Leg::GEMM_ROWS`] tokens its route-GEMM form, six launches that read a card expert
+//!    once a 64-slot tile instead of once a slot (`Relu2Leg::enqueue_clamped_gemm`);
 //! 3. the mixer ([`Program::enqueue_mixer`]);
 //! 4. back ([`Program::enqueue_back`]): the boundary that writes the mixer output and reads the
 //!    FFN row, then the shared expert (`E`) or the dense FFN: w1, the clamped square, w2;
@@ -29,7 +31,7 @@
 use crate::lin::Lin;
 use crate::moe::{Join, JoinHosted, JoinKernels, MoeSpec, N_EXPERT, N_USED};
 use crate::wide::{Coef, Read, WideKernels, WideSpec, Write};
-use bloomery_gpu::card_leg::{LegShape, Relu2Bufs, Relu2Leg, Relu2Run, Relu2Stacks};
+use bloomery_gpu::card_leg::{LegShape, Relu2Bufs, Relu2Gemm, Relu2Leg, Relu2Run, Relu2Stacks};
 use bloomery_gpu::relu2_clamp::Relu2ClampKernels;
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::{RouterKernels, RouterOut};
 use bloomery_gpu::weights::{DevWeight, Weights};
@@ -220,6 +222,9 @@ struct Bufs {
     weights: DeviceBuffer<f32>,
     one: RouterOut,
     leg: Relu2Bufs,
+    /// The card leg's route-GEMM form, for runs of [`Relu2Leg::GEMM_ROWS`] tokens or more: on a
+    /// program of that many rows whose card stacks all have one.
+    gemm: Option<Relu2Gemm>,
     readout: DeviceBuffer<f32>,
 }
 
@@ -353,6 +358,8 @@ impl Program {
         };
         let mut plans = Vec::with_capacity(blocks.len());
         let mut ff_max = 0usize;
+        // The card counts of the routed blocks, and whether every card stack has a route-GEMM form.
+        let (mut card_counts, mut gemm_forms) = (Vec::new(), true);
         for blk in blocks {
             let attn_read = read(&mut coef, "attn_norm", blk.attn_reader)?;
             let attn_write = coef.writer(blk.attn_writer)?;
@@ -395,7 +402,10 @@ impl Program {
                                 ));
                             }
                             if s.n_card > 0 {
-                                Relu2Stacks::of(w, s.experts)?.check(s.n_card, shape)?;
+                                let stacks = Relu2Stacks::of(w, s.experts)?;
+                                stacks.check(s.n_card, shape)?;
+                                gemm_forms &= stacks.gemm_runs();
+                                card_counts.push(s.n_card);
                             }
                             ff_max = ff_max.max(moe.shared_ff);
                             KindPlan::Moe(Box::new(MoePlan {
@@ -446,6 +456,11 @@ impl Program {
             weights: rows(N_USED)?,
             one: RouterOut::new(stream)?,
             leg: Relu2Bufs::new(stream, shape)?,
+            gemm: if cap >= Relu2Leg::GEMM_ROWS && gemm_forms && !card_counts.is_empty() {
+                Some(Relu2Gemm::new(stream, shape, card_counts)?)
+            } else {
+                None
+            },
             readout: rows(d)?,
         };
         Ok(Program {
@@ -510,6 +525,7 @@ impl Program {
             + b.ids.num_bytes()
             + b.one.bytes()
             + b.leg.bytes()
+            + b.gemm.as_ref().map_or(0, Relu2Gemm::bytes)
             + self.coef.num_bytes()
     }
 
@@ -802,9 +818,21 @@ impl Program {
             sel: ids,
             n_card,
         };
-        self.k
-            .leg
-            .enqueue_clamped(gpu, &mut self.bufs.leg, &run, self.moe.clamp_scale, None)?;
+        match self.bufs.gemm.as_mut() {
+            Some(gemm) if self.m >= Relu2Leg::GEMM_ROWS => self.k.leg.enqueue_clamped_gemm(
+                (gpu, self.lin.g32()),
+                (&mut self.bufs.leg, gemm),
+                &run,
+                self.moe.clamp_scale,
+            )?,
+            _ => self.k.leg.enqueue_clamped(
+                gpu,
+                &mut self.bufs.leg,
+                &run,
+                self.moe.clamp_scale,
+                None,
+            )?,
+        }
         self.stage.experts = true;
         Ok(())
     }

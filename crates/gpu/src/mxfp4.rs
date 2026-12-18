@@ -127,7 +127,7 @@ fn scale_of(e: u32) -> f32 {
 /// is `E − 1` (255 is `2^127`), and `E = 0`, `1` the subnormals
 /// `2^-129`, `2^-128`.
 #[inline(always)]
-fn scale_half(e: u32) -> f32 {
+pub(crate) fn scale_half(e: u32) -> f32 {
     f32::from_bits(if e >= 2 {
         (e - 1) << 23
     } else {

@@ -36,7 +36,7 @@ use bloomery_gpu::host::placed::{PlacedHost, PlacedSide, SideShape};
 use bloomery_gpu::host::run::{HostRun, HostWidths};
 use bloomery_gpu::host::shell::TierShell;
 use bloomery_gpu::host::swap::Residency;
-use bloomery_gpu::host::swap_source::{ResidencySpec, hosted_stacks_named};
+use bloomery_gpu::host::swap_source::{Convert, FileStacks, PlanStacks, ResidencySpec, StackFacts};
 use bloomery_gpu::host::{BatchLeg, StepLeg};
 use bloomery_gpu::hybrid::{Hybrid, SlotMap};
 use bloomery_gpu::model::{HostServed, hosted_hybrid_at, refuse_reserve_past, stage_run};
@@ -44,7 +44,8 @@ use bloomery_gpu::prompt_timing::{Mark, PromptStats, PromptTiming};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel, PinnedStage, Pitched, dtod_2d};
 use bloomery_levers::HostCfg;
-use cuda_core::{CudaStream, DeviceBuffer};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
+use gguf::GgmlType;
 use model::arch::mistral5::place::PlanInputs;
 use model::arch::mistral5::spec::Ffn;
 use model::arch::mistral5::{host as host_layer, names};
@@ -149,11 +150,49 @@ impl HostedPass {
     }
 }
 
-/// The names of block `b`'s routed stacks as the host tier's residency reads them: `[up, up,
-/// down]` (no gate: relu²).
+/// The names of block `b`'s routed stacks in the plan's three-stack read ([`PlanStacks`]): `[up,
+/// up, down]` (no gate: relu², the up in the gate's place).
 fn stack_names(b: usize) -> [String; 3] {
     let up = names::block_tensor(b, names::FFN_UP_EXPS);
     [up.clone(), up, names::block_tensor(b, names::FFN_DOWN_EXPS)]
+}
+
+/// The routed stacks as the residency machine's source reads them: an expert's up and down, the
+/// plan's three-stack read ([`stack_names`]) less the up it lists in the gate's place, so an admit
+/// copies the two matrices once each (3,342,336 bytes an expert, not 5,013,504).
+struct RoutedPair(PlanStacks);
+
+impl FileStacks for RoutedPair {
+    fn names(&self, layer: usize) -> Vec<String> {
+        self.0.names(layer).split_off(1)
+    }
+
+    fn types(&self, layer: usize) -> &[GgmlType] {
+        let types = self.0.types(layer);
+        types.get(1..).unwrap_or(types)
+    }
+
+    fn map_layers(&self) -> Option<usize> {
+        self.0.map_layers()
+    }
+
+    fn capacity(&self, layer: usize) -> Option<usize> {
+        self.0.capacity(layer)
+    }
+
+    fn unrouted(&self) -> Vec<usize> {
+        self.0.unrouted()
+    }
+
+    fn open(
+        &self,
+        dims: &[u64],
+        parts: &[usize],
+        sidecar: bool,
+        ctx: &Arc<CudaContext>,
+    ) -> Result<Option<Arc<dyn Convert>>, GpuError> {
+        self.0.open(dims, parts, sidecar, ctx)
+    }
 }
 
 impl Body {
@@ -172,10 +211,32 @@ impl Body {
         host: HostCfg,
         (ctx, rows): (usize, usize),
     ) -> Result<GpuModel<Body>, GpuError> {
+        Body::open_placed_with(
+            model,
+            (plan, inputs),
+            card,
+            host,
+            (ctx, rows, Residency::Off),
+        )
+    }
+
+    /// [`Body::open_placed`] with the common residency machine over the card's routed stacks under
+    /// `residency` (`BLOOMERY_RESIDENCY`), the machine the prompt stream's `admit` moves experts
+    /// with ([`stream`](super::stream)). Its source stages each host expert into the card's MXFP4
+    /// blocks: a `.gguf`'s blocks as the file holds them, a checkpoint folder's MXFP4 rows from
+    /// their code and scale planes (`Transform::Mxfp4Blocks`, the bytes the upload makes). Refused
+    /// by name: a machine over a plan whose card holds every expert.
+    pub fn open_placed_with(
+        model: impl Into<Model>,
+        (plan, inputs): (&Plan<'_>, &PlanInputs),
+        card: usize,
+        host: HostCfg,
+        (ctx, rows, residency): (usize, usize, Residency),
+    ) -> Result<GpuModel<Body>, GpuError> {
         let hp = &inputs.hp;
         let blocks = hp.layout.blocks();
         let n = blocks.len();
-        let (model_file, origin) = model.into().into_origin(Residency::Off, plan)?;
+        let (model_file, origin) = model.into().into_origin(residency, plan)?;
         let (_, plan_ctx) = stage_run(PLACED, plan, card, n)?;
         if ctx == 0 || ctx > plan_ctx || rows == 0 {
             return Err(GpuError::shape(
@@ -204,15 +265,21 @@ impl Body {
         };
         let run = first..last + 1;
         let spec = ResidencySpec::hosted(
-            Residency::Off,
+            residency,
             N_USED,
             LOAD_ROWS,
-            Arc::new(hosted_stacks_named(
+            Arc::new(RoutedPair(PlanStacks::of(
                 &inputs.model,
-                PLACED,
-                (n, true),
-                stack_names,
-            )?),
+                StackFacts {
+                    what: PLACED,
+                    names: stack_names,
+                    check: None,
+                    empty: true,
+                    map_layers: Some(run.len()),
+                    // The dense blocks inside the run hold no expert: no pass routes them.
+                    unrouted: run.clone().filter(|&b| !routed[b]).collect(),
+                },
+            )?)),
         );
         let reserve = inputs.prompt_reserve;
         GpuModel::load_placed_from(
@@ -312,6 +379,12 @@ impl Body {
                     }
                     placed.start_residency(gpu)?;
                     body.placed = Some(placed);
+                } else if residency != Residency::Off {
+                    return Err(GpuError::shape(
+                        PLACED,
+                        "a residency machine over a plan whose card holds every expert: the \
+                         machine moves host experts, and the plan hosts none",
+                    ));
                 }
                 refuse_reserve_past(
                     PLACED,
@@ -797,16 +870,20 @@ impl<'a> LayerProgram for StepWalk<'a> {
     }
 }
 
-/// One unit of a prompt pass of a placed load over every block, its `m` rows (the words staged
-/// and the embedding rows uploaded, [`Body::stage_pass`]), through `placed`'s batch port, then the
-/// readout and, given `head`, the head on the unit's last row. The hosted pass's buffers leave
-/// `body` for the walk and return whatever it returned. Refused by name: a load opened with no
-/// pass (one row), a hosted pass's buffers missing.
+/// One unit of a prompt pass of a placed load over every block, its `m` rows at positions `at ..`
+/// (the words staged and the embedding rows uploaded, [`Body::stage_pass`]), through `placed`'s
+/// batch port, then the readout and, given `head`, the head on the unit's last row. Under host
+/// streaming the walk's end returns the last returned block and refuses by name a pick still held
+/// or a join still waiting ([`PromptStream::end_walk`]). The hosted pass's buffers leave `body`
+/// for the walk and return whatever it returned. Refused by name: a load opened with no pass (one
+/// row), a hosted pass's buffers missing.
+///
+/// [`PromptStream::end_walk`]: bloomery_gpu::host::prompt_stream::PromptStream::end_walk
 pub(super) fn walk_pass(
     (gpu, w): (&Gpu, &Weights),
     body: &mut Body,
     placed: &mut PlacedHost,
-    (m, head): (usize, Option<&mut Head>),
+    (m, at, head): (usize, u32, Option<&mut Head>),
 ) -> Result<(), GpuError> {
     let rows = body.cap();
     if rows == 1 {
@@ -842,6 +919,7 @@ pub(super) fn walk_pass(
             side,
             sel: &mut hosted.sel,
             m,
+            walk_end: at as usize + m,
         };
         sched::walk(
             Overlap {
@@ -854,6 +932,8 @@ pub(super) fn walk_pass(
             &mut prog,
         )?;
         leg.end_walk()?;
+        prog.body.xs.stream.end_walk(leg.hybrid(), gpu.stream())?;
+        prog.body.xs.stream.walk_done();
         body.prog.enqueue_readout(gpu)?;
         if let Some(head) = head {
             let d = body.dim;
@@ -913,6 +993,13 @@ struct PassWalk<'a> {
     /// The places of the unit's routed slots ([`PlacedSide::places_rows`]).
     sel: &'a mut DeviceBuffer<u32>,
     m: usize,
+    /// The walk's last position: the unit's first plus its rows.
+    walk_end: usize,
+}
+
+/// Whether the stream's pick covers block `b`: a hosted block whose card holds experts.
+fn pick_covers(side: &PlacedSide, b: usize) -> bool {
+    side.hosted(b) && side.n_card(b) > 0
 }
 
 impl PassWalk<'_> {
@@ -967,8 +1054,15 @@ impl<'a> LayerProgram for PassWalk<'a> {
         Ok(())
     }
 
-    /// The places of the unit's slots, the card's slots at them, then the mixer, under the host's
-    /// union.
+    /// Under host streaming the block's pick ([`PromptStream::unit_pick`]), which moves host
+    /// experts into the card's stacks; the places of the unit's slots over the map the pick left,
+    /// the card's slots at them behind every landing batch's event, the unit's read of the block
+    /// ([`PromptStream::unit_read`]), then the mixer, under the host's union. The pick sits before
+    /// the places because the places name the slots it moved. Refused by name: a ring the stream
+    /// gave the block, which the body never starts.
+    ///
+    /// [`PromptStream::unit_pick`]: bloomery_gpu::host::prompt_stream::PromptStream::unit_pick
+    /// [`PromptStream::unit_read`]: bloomery_gpu::host::prompt_stream::PromptStream::unit_read
     fn shadow(&mut self, port: &mut BatchLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
         let b = at.layer;
         if !self.side.hosted(b) {
@@ -976,12 +1070,34 @@ impl<'a> LayerProgram for PassWalk<'a> {
         }
         let enq = port.part_start();
         port.mark(at, Mark::ShadowStart as usize)?;
+        let side = self.side;
+        let covers = |k: usize| pick_covers(side, k);
+        let (ring, land) =
+            self.body
+                .xs
+                .stream
+                .unit_pick(port, at, (self.m, 1), self.walk_end, covers)?;
+        if ring.is_some() {
+            return Err(GpuError::shape(
+                PASS,
+                format!("block {b}: the stream gave a ring to a body that starts none"),
+            ));
+        }
         let (ids, _) = self.body.prog.route();
         self.side
             .places_rows(self.gpu, b, (ids, self.m), self.sel)?;
+        // The pick's admits copy into the slots the map now names: the card's slots read them
+        // behind every landing batch's event.
+        for event in land.iter().filter_map(|l| l.event.as_deref()) {
+            self.gpu.stream().wait(event)?;
+        }
         self.body
             .prog
             .enqueue_card_experts_at(self.gpu, self.w, b, &*self.sel)?;
+        self.body
+            .xs
+            .stream
+            .unit_read(port, (at, 1), (land, None), covers)?;
         self.mixer(b)?;
         port.mark(at, Mark::Shadow as usize)?;
         port.part_end(at, enq);
@@ -1003,6 +1119,13 @@ impl<'a> LayerProgram for PassWalk<'a> {
             .enqueue_join_hosted(gpu, w, b, (&*self.sel, port.hsum()))?;
         port.mark(at, Mark::Back as usize)?;
         port.part_end(at, enq);
+        // A returning call's last walk owes the block's return once its host service ran
+        // ([`PromptStream::unit_back`]).
+        let covers = pick_covers(self.side, b);
+        self.body
+            .xs
+            .stream
+            .unit_back((at, 1), self.walk_end, covers);
         Ok(())
     }
 }

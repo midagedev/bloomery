@@ -15,9 +15,10 @@ use super::f32tile::{
 };
 use super::gemm32::{
     B32_ROW, B32_STAGE_W, D32_ROW, D32_STAGE_W, GEMM32_GROUP, GEMM32_RASTER_BYTES,
-    GEMM32_THREADS_U32, IQ4_NL_BLOCK_BYTES, NV_CODE_W, NV_STAGE_W, NV_STAGES, Q2_0_BLOCK_BYTES,
-    Q5_1_BLOCK_WORDS, Q8_0_BLOCK_BYTES, W32_ROW, W32_STAGE_W, iq4_nl_file_block,
-    mma_m16n8k16_s32_s8_zero, nv_half, nv_scale, q2_0_file_half, q8_0_file_block, raster32,
+    GEMM32_THREADS_U32, IQ4_NL_BLOCK_BYTES, MXFP4_BLOCK_BYTES, NV_CODE_W, NV_STAGE_W, NV_STAGES,
+    Q2_0_BLOCK_BYTES, Q5_1_BLOCK_WORDS, Q8_0_BLOCK_BYTES, W32_ROW, W32_STAGE_W, iq4_nl_file_block,
+    mma_m16n8k16_s32_s8_zero, mxfp4_file_block, nv_half, nv_scale, q2_0_file_half, q8_0_file_block,
+    raster32,
 };
 use super::grouped::{GEMM_BM, GEMM_NT, GEMM_THREADS, VOTE_WORDS};
 use super::remap::remap_id;
@@ -47,6 +48,7 @@ mod gemm32_kernels {
     use crate::kquant::act::apply;
     use crate::q5::{Load, ReluSqr};
     use crate::q5_1_sel::q5_1_codes;
+    use crate::relu2_clamp::{CLAMP_SCALE, clamped_relu2};
     use cuda_device::async_copy::{
         cp_async_ca_4, cp_async_cg_16, cp_async_commit_group, cp_async_wait_group,
     };
@@ -182,6 +184,101 @@ mod gemm32_kernels {
                 ReluSqr::value(*x.get_unchecked(base + 1)),
                 ReluSqr::value(*x.get_unchecked(base + 2)),
                 ReluSqr::value(*x.get_unchecked(base + 3)),
+            ]
+        };
+        // SAFETY: the warp enters with one (col, g), col < n_cols and g <
+        // groups = ceil(blocks / 4); the planes' bounds are the launch
+        // contract's.
+        let refused = unsafe {
+            quant32_group(
+                v,
+                col,
+                g,
+                blocks,
+                steps as usize,
+                lane,
+                &mut q,
+                &mut d,
+                &mut s,
+            )
+        };
+        if refused && lane & 7 == 0 {
+            fault.raise(FaultSite::QuantColumn);
+        }
+    }
+
+    /// [`relu_sqr_quant32`] over the clamped square `relu(s · tanh(v / s))²`
+    /// at [`CLAMP_SCALE`] (`relu2_clamp::clamped_relu2`, the value the relu²
+    /// `_sel` leg's clamped quantizer loads), over the slots a route left the
+    /// card as [`swiglu_quant32_sel`] takes them: the up GEMM's card slot
+    /// columns quantized into the input of a clamped relu² expert's down GEMM
+    /// in one launch. A column whose place `sel[col]` is `HOST` is the host's —
+    /// nothing of it is read, written or refused; one in `[n_card, HOST)`
+    /// raises [`FaultSite::ExpertId`] without a store. A non-finite value
+    /// passes the clamp as it is, refuses its block as [`quantize_gemm32`]
+    /// refuses it and raises [`FaultSite::QuantColumn`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            x.len() >= n_cols * 32 * blocks,
+            sel.len() >= n_cols,
+            2 * steps >= blocks,
+            q.len() >= n_cols * 16 * steps,
+            d.len() >= n_cols * 2 * steps,
+            s.len() >= n_cols * 2 * steps
+        )
+    )]
+    pub fn relu2_clamp_quant32_sel(
+        x: &[f32],
+        sel: &[u32],
+        n_card: u32,
+        n_cols: u32,
+        blocks: u32,
+        groups: u32,
+        steps: u32,
+        mut q: DisjointSlice<u32>,
+        mut d: DisjointSlice<f32>,
+        mut s: DisjointSlice<i32>,
+        fault: FaultSink,
+    ) {
+        let grp = thread::index_1d().get() / 32;
+        let groups = groups as usize;
+        if grp >= n_cols as usize * groups {
+            return; // warp-uniform: one warp per block
+        }
+        let col = grp / groups;
+        let g = grp - col * groups;
+        // SAFETY: col < n_cols <= sel.len() by the launch contract; the
+        // column is warp-uniform, so the branch is too.
+        let place = unsafe { *sel.get_unchecked(col) };
+        if place == crate::hybrid::HOST {
+            return;
+        }
+        if place >= n_card {
+            if warp::lane_id() == 0 {
+                fault.raise(FaultSite::ExpertId);
+            }
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        let blocks = blocks as usize;
+        let b = (4 * g + (lane >> 3)).min(blocks - 1);
+        let base = col * 32 * blocks + 32 * b + 4 * (lane & 7);
+        // SAFETY: b < blocks, so base + 3 < (col + 1)·32·blocks <= x.len()
+        // by the launch contract.
+        let v = unsafe {
+            [
+                clamped_relu2(*x.get_unchecked(base), CLAMP_SCALE),
+                clamped_relu2(*x.get_unchecked(base + 1), CLAMP_SCALE),
+                clamped_relu2(*x.get_unchecked(base + 2), CLAMP_SCALE),
+                clamped_relu2(*x.get_unchecked(base + 3), CLAMP_SCALE),
             ]
         };
         // SAFETY: the warp enters with one (col, g), col < n_cols and g <
@@ -956,6 +1053,60 @@ mod gemm32_kernels {
     ) {
         gemm32_block!(
             wt: iq4nl(w),
+            mins: false,
+            epi: plain,
+            params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,
+                n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
+    /// [`gemm_q8_0p`] for the file's `block_mxfp4` stream: `w` is
+    /// `n_experts · rows · blocks` blocks of 17 bytes, back to back, as u32
+    /// words; each staged row's eight code words are the block's nibbles
+    /// decoded through `mxfp4.rs`'s doubled E2M1 register table and its `d`
+    /// the block's E8M0 scale by ggml's half rule. No min term (`s` is not
+    /// read).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * w.len() >= n_experts * rows * 17 * blocks,
+            2 * steps >= blocks,
+            q.len() >= act_cols * 16 * steps,
+            d.len() >= act_cols * 2 * steps,
+            cols.len() >= n_slots,
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_mxfp4(
+        w: &[u32],
+        q: &[u32],
+        d: &[f32],
+        s: &[i32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        blocks: u32,
+        steps: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        gemm32_block!(
+            wt: mxfp4(w),
             mins: false,
             epi: plain,
             params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,

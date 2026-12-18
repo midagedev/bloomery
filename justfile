@@ -5729,6 +5729,11 @@ gate-gpu-mistral5-block:
 gate-gpu-mistral5-body:
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body'
 
+# The Mistral 5 prompt stream's `admit` (gpu-mistral5's body stream) on the cut fixture written as one GGUF file and placed
+# half on the host, against the stream off (gate_mistral5_stream's doc). Fixture tier only.
+gate-gpu-mistral5-stream:
+    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-stream && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_stream && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_stream'
+
 # The whole Mistral 5 Nano (/models/NemoChonk-Nano-95B-A7B-Preview) placed on one card and the host (gate_mistral5_real's doc)
 # against the reference's served-path taps (refset taps-mistral5-real, set ref_mistral5_real): free and teacher-forced routes
 # over all 72 sublayers, the reference's 15 greedy ids, the captured step against the eager one, split invariance over three

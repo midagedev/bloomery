@@ -29,6 +29,15 @@
 //! step and prints the `stat step` and `stat summary` records (`host_stats::print_stats`, the
 //! first four steps warm).
 //!
+//! A `--placed` load reads `BLOOMERY_RESIDENCY` (unset: `off`, no machine) and `BLOOMERY_XSTREAM`
+//! (unset: `off`): `mid-p<P>-s<S>` runs the common residency machine over the card's routed stacks
+//! (`Body::open_placed_with`, the host set read in), which `admit` moves the host experts a
+//! prompt unit routes most into, for the call (`gpu_mistral5::body::stream`); `split` is refused
+//! by name. The machine runs on the folder in place (its MXFP4 rows staged as the card's blocks)
+//! and on a `.gguf` written by `--write-split`. A streaming prompt prints
+//! its `stream:` line (picks, admitted experts, their bytes and the host's pick time) after
+//! `step 0`.
+//!
 //! `--write-split` writes the folder as one GGUF file of the header's tensors and keys (the
 //! `split.*` keys left out): each tensor a folder file holds whole copied as stored, each other
 //! the part source's bytes (`model_hf::part::Checkpoint`), the same bytes a folder load uploads; a
@@ -49,6 +58,10 @@
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/gate_card.rs"]
 mod gate_card;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_split.rs"]
+mod mistral5_split;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
@@ -76,119 +89,6 @@ fn flag_value(
                 .ok_or_else(|| format!("{name} needs a value").into())
         })
         .transpose()
-}
-
-/// Whether a tensor the header states as `header` is written as the part source's `made` type: the same type,
-/// or the planes a folder holds in place (`MXFP4_ROWS`) as the blocks the source makes of them.
-#[cfg(all(feature = "mistral5", feature = "hf"))]
-fn written_as(header: gguf::GgmlType, made: gguf::GgmlType) -> bool {
-    header == made || (header == gguf::GgmlType::MXFP4_ROWS && made == gguf::GgmlType::MXFP4)
-}
-
-/// The folder's header and part source written to `out` as one GGUF file (`--write-split`).
-#[cfg(all(feature = "mistral5", feature = "hf"))]
-fn write_split(
-    header: &gguf::Split,
-    source: &model_hf::part::Checkpoint,
-    out: &std::path::Path,
-) -> Result<(), bloomery_gpu_gates::GateError> {
-    use gguf::write::{Layout, TensorDecl, Writer};
-    use model::part::{Source, Take};
-    use std::collections::HashMap;
-
-    let t = std::time::Instant::now();
-    let stored = |name: &str| matches!(header.place(name), Some(gguf::Place::File { .. }));
-    let tensors: Vec<gguf::TensorInfo> = header.iter_tensors().map(|(_, t)| t.clone()).collect();
-    let planned = source
-        .plan(|name, _, _| {
-            Ok::<_, String>(if stored(name) {
-                Take::Skip
-            } else {
-                Take::Whole
-            })
-        })
-        .map_err(|e| format!("--write-split: the part source's plan: {e}"))?;
-    let mut made: HashMap<String, model::part::Planned> = planned
-        .into_iter()
-        .map(|p| (p.info.name.clone(), p))
-        .collect();
-    for t in tensors.iter().filter(|t| !stored(&t.name)) {
-        let Some(p) = made.get(&t.name) else {
-            return Err(format!(
-                "--write-split: {} is held by no folder file whole and the part source makes none",
-                t.name
-            )
-            .into());
-        };
-        if !written_as(t.ty, p.info.ty) || p.info.dims != t.dims || p.info.nbytes != t.nbytes {
-            return Err(format!(
-                "--write-split: {}: the header states {} {:?} ({} B), the source makes {} {:?} \
-                 ({} B)",
-                t.name, t.ty, t.dims, t.nbytes, p.info.ty, p.info.dims, p.info.nbytes
-            )
-            .into());
-        }
-    }
-    let kvs: Vec<(String, gguf::Value)> = header
-        .keys()
-        .iter()
-        .filter(|(k, _)| !k.starts_with("split."))
-        .cloned()
-        .collect();
-    let decls = tensors
-        .iter()
-        .map(|t| TensorDecl {
-            name: t.name.clone(),
-            dims: t.dims.clone(),
-            type_id: made.get(&t.name).map_or(t.ty, |p| p.info.ty).file_id(),
-            nbytes: t.nbytes,
-        })
-        .collect();
-    let layout = Layout::new(&kvs, decls).map_err(|e| format!("--write-split: {e}"))?;
-    let file = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let mut w = Writer::new(std::io::BufWriter::with_capacity(8 << 20, file), layout)
-        .map_err(|e| format!("--write-split: {e}"))?;
-    let (mut copied, mut wrote_made) = (0u64, 0u64);
-    for t in &tensors {
-        if stored(&t.name) {
-            let bytes = header
-                .data(&t.name)
-                .map_err(|e| format!("--write-split: {}: {e}", t.name))?;
-            w.tensor(&t.name, bytes)
-                .map_err(|e| format!("--write-split: {}: {e}", t.name))?;
-            copied += t.nbytes;
-            continue;
-        }
-        let p = made.remove(&t.name).expect("checked above");
-        let part = source
-            .read(&p)
-            .map_err(|e| format!("--write-split: {}: {e}", t.name))?;
-        if part.scale.is_some() {
-            return Err(format!(
-                "--write-split: {} carries tensor scales, which one GGUF tensor does not hold",
-                t.name
-            )
-            .into());
-        }
-        w.tensor_parts(&t.name, part.spans())
-            .map_err(|e| format!("--write-split: {}: {e}", t.name))?;
-        wrote_made += t.nbytes;
-    }
-    let out_file = w.finish().map_err(|e| format!("--write-split: {e}"))?;
-    out_file
-        .into_inner()
-        .map_err(|e| format!("--write-split: flush: {e}"))?
-        .sync_all()
-        .map_err(|e| format!("--write-split: sync: {e}"))?;
-    println!(
-        "wrote {}: {} tensors, {copied} B copied as stored, {wrote_made} B made by the part \
-         source, {} keys, in {:.1} s",
-        out.display(),
-        tensors.len(),
-        kvs.len(),
-        t.elapsed().as_secs_f64()
-    );
-    Ok(())
 }
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
@@ -245,6 +145,8 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         bloomery_levers::CARD_EXPERTS_CAP,
         bloomery_levers::EXPERT_RANK,
         bloomery_levers::STEP_STATS,
+        bloomery_levers::RESIDENCY,
+        bloomery_levers::XSTREAM,
     ])?;
     let placed = args.iter().any(|a| a == "--placed");
     if plan_only && placed {
@@ -269,7 +171,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         let Some(source) = &source else {
             return Err(format!("--write-split writes a folder; {path} is a file").into());
         };
-        return write_split(&header, source, Path::new(&out));
+        return mistral5_split::write_split(&header, source, Path::new(&out));
     }
     let vocab = hp.n_vocab as u64;
     let planned = if plan_only || placed {
@@ -349,10 +251,29 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     };
     let mut m = match planned {
         Some((inputs, _)) => {
+            use bloomery_gpu::host::swap::Residency;
+            use bloomery_gpu::host::xstream::{XMode, XStreamBody};
             let card = gate_card::room()?;
             let machine = model::placement::workstation::plan_on(card, inputs.model.layers);
             let (plan, host) = print_plan(&inputs, &machine, ctx, &levers)?;
-            let mut m = Body::open_placed(folder, (&plan, &inputs), 0, host, (ctx, rows))?;
+            let residency = levers
+                .residency()
+                .map_or(Ok(Residency::Off), Residency::parse)?;
+            let host = bloomery_levers::HostCfg {
+                populate: host.populate || residency != Residency::Off,
+                ..host
+            };
+            let mut m =
+                Body::open_placed_with(folder, (&plan, &inputs), 0, host, (ctx, rows, residency))?;
+            if let Some(word) = levers.xstream() {
+                let (gpu, _, body) = m.body_parts(WHAT)?;
+                body.set_xstream(gpu, XMode::parse(word)?)?;
+            }
+            println!(
+                "xstream={} residency={}",
+                m.body(WHAT)?.xstream_word(),
+                levers.residency().unwrap_or("off")
+            );
             if let Some(k) = host_cut {
                 m.body_parts(WHAT)?.2.cut_host_slots(Some(k))?;
                 println!(
@@ -394,6 +315,21 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     let mut ids = vec![Body::prompt(&mut m, &prompt)?];
     let first = t.elapsed();
     println!("step 0 {}", ids[0]);
+    if let (_, Some(r)) = m.body_parts(WHAT)?.2.take_stream_records() {
+        println!(
+            "stream: picks={} admitted={} bytes={} pick_us={} backlog_us={} kept={} restored={} \
+             return_us={} end_us={}",
+            r.picks,
+            r.admitted,
+            r.bytes,
+            r.pick_us,
+            r.backlog_us,
+            r.kept,
+            r.restored,
+            r.return_us,
+            r.end_us
+        );
+    }
     if let Some(stats) = m.body_parts(WHAT)?.2.take_prompt_stats() {
         for r in bloomery_gpu_gates::record::prompt_stats(&stats) {
             r.print();
