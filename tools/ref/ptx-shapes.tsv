@@ -569,6 +569,11 @@ generate_ds41   q5_quantize_q8                           0           0
 generate_ds41   q5_quantize_q8_rep                       0           0
 generate_ds41   q5_quantize_q8_sel                       0           0
 generate_ds41   q5_quantize_q8_sel_relu_sqr              0           0
+# PIN(2026-12-18): Mistral 5's four new entries (crates/gpu/src/relu2_clamp.rs, route_body.rs sigmoid_keyed_512_10): 0/0 [derived: the quantizer is q5_quantize_q8_sel_relu_sqr's body with a tanh, the router and pick sigmoid_split_512_10's with the key space and the tie rule as arguments; 0/0 measured on sm_120a], not measured on this arch until a scan on it runs.
+generate_ds41   q5_quantize_q8_sel_clamp_sqr             0           0
+generate_ds41   relu2_clamp_rows                         0           0
+generate_ds41   sigmoid_keyed_512_10_pick                0           0
+generate_ds41   sigmoid_keyed_512_10_router              0           0
 generate_ds41   q5k_gemv_sel                             0           0
 generate_ds41   q5k_gemv_sel_at                          0           0
 generate_ds41   q5k_gemv_tiles                           0           0

@@ -1,0 +1,85 @@
+//! A dense projection by the name of its resident weight, `y = W · x` over `m` token-major f32
+//! rows: up to [`GEMV_COLS`] tokens the m-column gemv of the weight's resident form
+//! ([`site::resident_gemv_cols`]); more the wide GEMM on the pass's one-expert route table
+//! ([`site::resident_gemm`]). Every dense site of the block (the latent down and up, the shared
+//! expert, the dense sublayer, the stand-in mixers of the gates) goes through here, so a site type
+//! the file holds (BF16, MXFP8, FP8, F32, Q8_0 up to eight tokens) is the common site's.
+
+use bloomery_gpu::gemm::{Gemm32Kernels, GemmKernels, GemmRoute};
+use bloomery_gpu::site::{self, WideIn, WideKernels};
+use bloomery_gpu::weights::Weights;
+use bloomery_gpu::{FaultSink, Gpu, GpuError};
+use cuda_core::DeviceBuffer;
+
+/// Tokens the gemv covers; past them the wide GEMM runs.
+pub const GEMV_COLS: usize = 8;
+
+/// The GEMM kernels of the wide arm and its one-expert route table for `cap` tokens.
+pub struct Lin {
+    gemm: GemmKernels,
+    g32: Gemm32Kernels,
+    route: GemmRoute,
+    /// Tokens the route table was last filled for.
+    filled: Option<usize>,
+}
+
+impl Lin {
+    /// Load the kernels and a route table for up to `cap` tokens. Load-time only.
+    pub fn new(gpu: &Gpu, cap: usize) -> Result<Lin, GpuError> {
+        Ok(Lin {
+            gemm: GemmKernels::load(gpu.context())?,
+            g32: Gemm32Kernels::load(gpu.context())?,
+            route: GemmRoute::new(gpu.stream(), cap, 1)?,
+            filled: None,
+        })
+    }
+
+    /// The 32-value GEMM kernels (the router's batch logits read them).
+    #[must_use]
+    pub fn g32(&self) -> &Gemm32Kernels {
+        &self.g32
+    }
+
+    /// Fill the route table for a pass of `m` tokens past [`GEMV_COLS`], once per `m`: one launch
+    /// the first time, none after. Asynchronous.
+    pub fn prepare(&mut self, gpu: &Gpu, m: usize, fault: FaultSink) -> Result<(), GpuError> {
+        if m > GEMV_COLS && self.filled != Some(m) {
+            self.gemm
+                .enqueue_route_dense(gpu.stream(), m, &mut self.route, fault)?;
+            self.filled = Some(m);
+        }
+        Ok(())
+    }
+
+    /// Enqueue `y = W · x` for the resident weight `name` over `m` rows (one launch). Past
+    /// [`GEMV_COLS`] the route table must have been filled for `m` ([`Lin::prepare`]), else a named
+    /// refusal. Asynchronous, allocation-free.
+    pub fn enqueue(
+        &self,
+        gpu: &Gpu,
+        (w, name): (&Weights, &str),
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        if m <= GEMV_COLS {
+            return site::resident_gemv_cols(gpu, None, (w, name), x, m, y);
+        }
+        if self.filled != Some(m) {
+            return Err(GpuError::State {
+                what: "mistral5::Lin::enqueue",
+                missing: "the route table filled for this pass's token count (Lin::prepare)",
+            });
+        }
+        let kernels = WideKernels {
+            gemm: &self.gemm,
+            g32: Some(&self.g32),
+        };
+        let input = WideIn {
+            q128: None,
+            q32: None,
+            f32: Some(x),
+        };
+        site::resident_gemm(gpu, &kernels, (w, name), &input, &self.route, m, y)
+    }
+}

@@ -1,0 +1,21 @@
+//! bloomery-gpu-mistral5 — Mistral 5 (Nano, NemoChonk-Nano-95B-A7B, Flash) on the card: the wide
+//! residual and the blocks around a mixer slot. Built with `cargo oxide`, as the device crates it
+//! links are.
+//!
+//! - [`wide`]: the 3-stream wide residual's boundary — a sublayer's write fused with the next
+//!   reads (reader, writer and retention factors resolved at load, the norm in the same launch) —
+//!   and the readout;
+//! - [`moe`]: the latent MoE's shapes and the join of the routed slots (the weighted slot sum and
+//!   the routed norm in one launch, over the card's rows and a host tier's);
+//! - [`lin`]: a dense projection by the name of its resident weight (the common sites);
+//! - [`block`]: the block program, the mixer slot ([`block::Mixer`]) and the early hand-off of the
+//!   routed branch's inputs ([`block::Program::routed_inputs`]).
+//!
+//! The router (`route_body::sigmoid_keyed_512_10`), the experts' card leg with the clamped square
+//! (`card_leg::Relu2Leg::enqueue_clamped`) and the dense sites are `bloomery-gpu`'s. The host
+//! reference every launch answers to is `model::arch::mistral5`.
+
+pub mod block;
+pub mod lin;
+pub mod moe;
+pub mod wide;

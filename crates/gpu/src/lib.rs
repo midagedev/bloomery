@@ -122,6 +122,7 @@ pub mod quant_sel;
 pub(crate) mod recur;
 pub mod rel_bias;
 pub mod rel_bias_prefill;
+pub mod relu2_clamp;
 pub mod replay_scratch;
 pub(crate) mod ring_gemm;
 pub(crate) mod room;

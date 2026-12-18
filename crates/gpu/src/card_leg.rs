@@ -35,7 +35,9 @@
 //! - the up `_sel`, writing `h` (`ff` rows a slot);
 //! - the q8_1 of the card slots' `max(h, 0)²` in the form the down reads
 //!   (`Q5Kernels::enqueue_quantize_q8_sel_relu_sqr`; a slot the run places
-//!   off the card is left alone);
+//!   off the card is left alone), or of `relu(s · tanh(h / s))²` for an
+//!   expert whose square is clamped ([`Relu2Leg::enqueue_clamped`],
+//!   [`crate::relu2_clamp`]);
 //! - the down `_sel`;
 //! - optionally ([`Relu2Leg::enqueue_post`]) the per-expert output norm: each
 //!   card slot's down row normed, then multiplied by its expert's own gain
@@ -98,6 +100,7 @@ use crate::q5_1_sel::{Q51SelDown, Q51SelKernels};
 use crate::q6k_sel::Q6kSelKernels;
 use crate::q8_0_sel32::{Q80SelDown, Q80SelKernels};
 use crate::quant_sel::QuantSelKernels;
+use crate::relu2_clamp::{CLAMP_SCALE, Relu2ClampKernels};
 use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError, Q8Act};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
@@ -1952,6 +1955,18 @@ pub struct Relu2Leg {
     mxfp4: Mxfp4SelKernels,
     norm: ExpertNormKernels,
     slots: CardSlotKernels,
+    clamp: Relu2ClampKernels,
+}
+
+/// The activation a relu² run quantizes its card slots' up rows through, as
+/// the input of the down `_sel`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SqAct {
+    /// `max(h, 0)²` (`Q5Kernels::enqueue_quantize_q8_sel_relu_sqr`).
+    Relu2,
+    /// `relu(s · tanh(h / s))²` at the scale `s`
+    /// (`Relu2ClampKernels::enqueue_quantize_q8_sel_clamp_sqr`).
+    Clamped(f32),
 }
 
 impl Relu2Leg {
@@ -1966,6 +1981,7 @@ impl Relu2Leg {
             mxfp4: Mxfp4SelKernels::load(ctx, word)?,
             norm: ExpertNormKernels::load(ctx)?,
             slots: CardSlotKernels::load(ctx)?,
+            clamp: Relu2ClampKernels::load(ctx)?,
         })
     }
 
@@ -2009,6 +2025,49 @@ impl Relu2Leg {
         gpu: &Gpu,
         bufs: &mut Relu2Bufs,
         run: &Relu2Run<'_>,
+        post: Option<Relu2Post<'_>>,
+        sum: Option<LegSum<'_>>,
+    ) -> Result<(), GpuError> {
+        self.enqueue_act(gpu, bufs, run, SqAct::Relu2, post, sum)
+    }
+
+    /// [`Relu2Leg::enqueue`] with the clamped square `relu(s · tanh(h / s))²`
+    /// in place of `max(h, 0)²` between the up and the down (the activation of
+    /// Mistral 5's routed experts, `squared_relu_tanh_clamp_scale` = `scale`;
+    /// [`crate::relu2_clamp`]): the same four launches, the third the clamped
+    /// quantizer. A scale the quantizer is not compiled for
+    /// ([`crate::relu2_clamp::CLAMP_SCALE`]) is refused by name before the
+    /// first launch, as are [`Relu2Leg::enqueue`]'s refusals. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_clamped(
+        &self,
+        gpu: &Gpu,
+        bufs: &mut Relu2Bufs,
+        run: &Relu2Run<'_>,
+        scale: f32,
+        sum: Option<LegSum<'_>>,
+    ) -> Result<(), GpuError> {
+        if scale.to_bits() != CLAMP_SCALE.to_bits() {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!(
+                    "a clamped relu² run at scale {scale}: the quantizer is compiled for \
+                     {CLAMP_SCALE} alone"
+                ),
+            });
+        }
+        self.enqueue_act(gpu, bufs, run, SqAct::Clamped(scale), None, sum)
+    }
+
+    /// The four launches (module doc) of `run` into `bufs` through the
+    /// activation `act`, with the per-expert output norm under `post` and the
+    /// card slots' sum under `sum`.
+    fn enqueue_act(
+        &self,
+        gpu: &Gpu,
+        bufs: &mut Relu2Bufs,
+        run: &Relu2Run<'_>,
+        act: SqAct,
         post: Option<Relu2Post<'_>>,
         sum: Option<LegSum<'_>>,
     ) -> Result<(), GpuError> {
@@ -2087,8 +2146,14 @@ impl Relu2Leg {
             sel: run.sel,
             n_card: run.n_card,
         };
-        gpu.q5()
-            .enqueue_quantize_q8_sel_relu_sqr(stream, &q, act_h, fault)?;
+        match act {
+            SqAct::Relu2 => gpu
+                .q5()
+                .enqueue_quantize_q8_sel_relu_sqr(stream, &q, act_h, fault)?,
+            SqAct::Clamped(scale) => self
+                .clamp
+                .enqueue_quantize_q8_sel_clamp_sqr(stream, &q, scale, act_h, fault)?,
+        }
         let dn = Sel32Run {
             entry: down_entry,
             stack: &st.down,
