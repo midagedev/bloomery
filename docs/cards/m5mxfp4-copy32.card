@@ -5,7 +5,7 @@ kind: calibration
 question: what does the prepared copy decode at p32 today, on this binary: the rate the in-place p32 arms are
   judged against?
 term: tg tok/s @ n=256 after a prompt of 32 ids, generate_mistral5 --placed --ctx 4608 on the prepared copy in
-  /dev/shm (made by --write-split from the same tree), RTX 5090, steps 2..256; three loads
+  /dev/shm (made by --write-split from the same tree), RTX 5090, steps 1..255 (n=256 stamps steps 0..255; rate = 254 intervals over the stamps of steps 1 and 255); three loads
 unit: tok/s
 predict: 92.5..98.5 tok/s
 condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card; no compute

@@ -9,7 +9,7 @@ question: does the placed Nano decode at the prepared copy's rate (real.md 3: 93
   tok/s) when the folder itself is opened, each routed stack held in place and split between the card and the
   host?
 term: tg tok/s @ n=256 after a prompt of 32 ids (the bench round's ptext.txt ids), generate_mistral5 --placed
-  --ctx 4608 on /models/NemoChonk-Nano-95B-A7B-Preview (the folder, no prepared copy), RTX 5090, steps 2..256
+  --ctx 4608 on /models/NemoChonk-Nano-95B-A7B-Preview (the folder, no prepared copy), RTX 5090, steps 1..255 (n=256 stamps steps 0..255; rate = 254 intervals over the stamps of steps 1 and 255)
   of the stamped step lines; three loads
 unit: tok/s
 predict: 92.5..98.5 tok/s
