@@ -628,6 +628,19 @@ impl Body {
         self.held
     }
 
+    /// A call of [`Body::prompt`] or [`Body::verify`] failed, having found the state at `held0`.
+    /// Until [`Body::stage_pass`] has moved the position no launch has run (a context or position
+    /// check, a row count, an id the embedding does not hold refuse before one): the state stands
+    /// where it did and the next call goes on from it. Past that a launch may have written state the
+    /// position does not stand on, and the next call is refused by name until a reset.
+    fn poison_if_staged(&mut self, held0: u32) {
+        let after = held_after_failure(self.held, held0);
+        if after != self.held {
+            self.held = after;
+            self.verified = None;
+        }
+    }
+
     /// The block program (its taps; a gate's reads).
     #[must_use]
     pub fn program(&self) -> &Program {
@@ -783,14 +796,16 @@ impl Body {
     /// ([`prompt_pass`]); a load opened with passes of one row walks the prompt as steps, and so
     /// does a placed load's one id (the captured step is the walk of one row, and the only walk
     /// that reads the taps' forced routes). A prompt pass on taps armed forced is refused by name:
-    /// it would take the router's routes where the gate asked for the forced ones. A call that
-    /// fails part-way leaves the state where no step continues from: the next call resets.
+    /// it would take the router's routes where the gate asked for the forced ones. A call refused
+    /// before its first pass (a prompt past the context) leaves the state where it was; one that
+    /// fails part-way leaves it where no step continues from: the next call resets.
     pub fn prompt(model: &mut GpuModel<Body>, ids: &[u32]) -> Result<u32, GpuError> {
         const CALL: &str = "mistral5::Body::prompt";
         if ids.is_empty() {
             return Err(GpuError::shape(CALL, "a prompt of no id"));
         }
         let body = model.body_parts(CALL)?.2;
+        let held0 = body.held;
         let steps = body.cap() == 1 || (ids.len() == 1 && body.embed.is_some());
         if !steps
             && body
@@ -834,7 +849,7 @@ impl Body {
         };
         if token.is_err() {
             let (_, _, body) = model.body_parts(CALL)?;
-            body.held = u32::MAX;
+            body.poison_if_staged(held0);
         }
         token?.ok_or_else(|| GpuError::shape(CALL, "a prompt pass that read no token"))
     }
@@ -946,8 +961,9 @@ impl Body {
     /// from the model's position as one pass, the head on every row; row `r`'s argmax is the
     /// model's next id after `ids[..=r]`. The model then stands past every row; the caller takes
     /// it back to the rows the draft earned (`GpuModel::rollback`). A placed load walks the pass
-    /// around the host tier's batch port inside one residency pass, as a prompt's. A call that
-    /// fails part-way leaves the state where no step continues from: the next call resets.
+    /// around the host tier's batch port inside one residency pass, as a prompt's. A call refused
+    /// before its pass (a verify past the context) leaves the state where it was; one that fails
+    /// part-way leaves it where no step continues from: the next call resets.
     pub fn verify(model: &mut GpuModel<Body>, ids: &[u32]) -> Result<Vec<u32>, GpuError> {
         const CALL: &str = "mistral5::Body::verify";
         let m = ids.len();
@@ -961,7 +977,7 @@ impl Body {
                 ),
             ));
         }
-        let placed = body.placed.is_some();
+        let (placed, held0) = (body.placed.is_some(), body.held);
         let mut out = Vec::new();
         let mut run = |model: &mut GpuModel<Body>| {
             model.run_rows(m, CALL, |gpu, w, body, _head, pos| {
@@ -1008,8 +1024,7 @@ impl Body {
         };
         if ran.is_err() {
             let (_, _, body) = model.body_parts(CALL)?;
-            body.held = u32::MAX;
-            body.verified = None;
+            body.poison_if_staged(held0);
         }
         ran?;
         if out.len() != m {
@@ -1131,5 +1146,33 @@ impl ChainBody for Body {
 
     fn host(&mut self) -> Option<&mut PlacedHost> {
         self.placed.as_mut()
+    }
+}
+
+/// The position a failed call leaves, `held` where it stopped, `held0` where it found the state:
+/// unmoved while no pass was staged (a refusal before any launch), [`u32::MAX`] once one was.
+fn held_after_failure(held: u32, held0: u32) -> u32 {
+    if held == held0 { held } else { u32::MAX }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::held_after_failure;
+
+    /// A call refused before its first pass leaves the position where it found it, one that failed
+    /// after a pass was staged (a unit of rows, a verify's rows) poisons it, and a state already
+    /// poisoned stays so. The card's side is `gate_mistral5_body`'s refusal clauses.
+    /// Mutant: the poison unconditional (the position moved to [`u32::MAX`] on any refusal).
+    #[test]
+    fn only_a_call_that_staged_a_pass_poisons_the_position() {
+        assert_eq!(held_after_failure(8, 8), 8, "refused before any pass");
+        assert_eq!(held_after_failure(0, 0), 0);
+        assert_eq!(held_after_failure(136, 8), u32::MAX, "one unit staged");
+        assert_eq!(
+            held_after_failure(10, 8),
+            u32::MAX,
+            "a verify's rows staged"
+        );
+        assert_eq!(held_after_failure(u32::MAX, u32::MAX), u32::MAX);
     }
 }

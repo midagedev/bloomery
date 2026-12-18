@@ -422,8 +422,15 @@ impl Transform {
 
     /// [`Transform::apply`] with the second plane `with` a transform reads beside `src`: the
     /// scale plane of [`Transform::Mxfp4Blocks`], a byte a 32 values of `src`'s; empty for every
-    /// other transform. Refused by name, before `dst` is written: a `with` of another length, and
-    /// [`Transform::apply`]'s refusals.
+    /// other transform. Refused by name, before `dst` is written: a `with` of another length, a
+    /// scale byte 0xFF (E8M0's NaN, no scale of any value; the made path of the same format
+    /// refuses it, `hf::modelopt::mxfp4_append`), and [`Transform::apply`]'s refusals.
+    ///
+    /// The folder's planes are kept in place and no load pass reads their scale bytes, so this is
+    /// where an in-place stack's scales are first in hand. The check is one `memchr` over the
+    /// part's scale plane ahead of the block loop that reads it next: 1/16 of the code plane's
+    /// bytes, about 98 KB against a 1.5 MB part at Nano's shapes ([derived]: 4096 rows of 768
+    /// values, 24 scale bytes and 384 code bytes a row).
     pub fn apply_with(self, src: &[u8], with: &[u8], dst: &mut [u8]) -> Result<(), GpuError> {
         const WHAT: &str = "Transform::apply_with";
         if self != Transform::Mxfp4Blocks {
@@ -443,6 +450,15 @@ impl Transform {
                     src.len(),
                     with.len(),
                     dst.len()
+                ),
+            ));
+        }
+        if with.contains(&0xFF) {
+            let at = with.iter().position(|&b| b == 0xFF).unwrap_or(0);
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "Mxfp4Blocks: scale byte {at} is 0xff, E8M0's NaN: no scale of its 32 values"
                 ),
             ));
         }
@@ -5890,10 +5906,12 @@ mod tests {
     /// blocks whose value `j` and `j + 16` differ give, per block, the scale byte and then
     /// value `j` in the low nibble and `j + 16` in the high of byte `j`, the layout
     /// `crate::mxfp4::decode_block` reads in value order. A scale plane of
-    /// another length, a code plane of no whole 16 bytes, a second plane under another transform
-    /// and the code plane alone through `apply` are refused by name with the slot unwritten.
+    /// another length, a code plane of no whole 16 bytes, a second plane under another transform,
+    /// the code plane alone through `apply` and a scale byte 0xFF (E8M0's NaN, in either block)
+    /// are refused by name with the slot unwritten.
     /// Mutant: the nibbles copied in the planes' order (value `2i` low, `2i + 1` high) — the
-    /// decode reads other values.
+    /// decode reads other values. Mutant: `apply_with` without the `contains(&0xFF)` check stages
+    /// the NaN scale into the slot.
     #[test]
     fn a_folder_mxfp4_expert_stages_as_ggml_blocks() {
         // Value v of block b: v and v + 16 differ, and so do v and 2v but at v = 0. The planes hold
@@ -5937,6 +5955,19 @@ mod tests {
                 .apply(&codes, &mut untouched)
                 .is_err()
         );
+        for (nan, block) in [([0xFFu8, 0x81], 0), ([0x7F, 0xFF], 1)] {
+            match Transform::Mxfp4Blocks.apply_with(&codes, &nan, &mut untouched) {
+                Err(GpuError::Shape { detail, .. }) => assert!(
+                    detail.contains(&format!("scale byte {block} is 0xff")),
+                    "{detail}"
+                ),
+                other => panic!("a scale byte 0xff in block {block} is no scale, got {other:?}"),
+            }
+        }
+        // The largest finite scale byte stages.
+        Transform::Mxfp4Blocks
+            .apply_with(&codes, &[0xFE, 0x00], &mut [0u8; 34])
+            .expect("0xfe is a scale");
         assert!(
             untouched.iter().all(|&b| b == 0xAA),
             "a refusal wrote the slot"

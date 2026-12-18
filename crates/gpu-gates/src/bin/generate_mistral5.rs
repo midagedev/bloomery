@@ -104,6 +104,7 @@ mod gate_card;
 #[path = "shared/mistral5_drafts.rs"]
 mod mistral5_drafts;
 
+#[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_split.rs"]
 mod mistral5_split;
 
