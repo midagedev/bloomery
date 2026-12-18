@@ -36,6 +36,16 @@
 //! most eight rows is the steps' arithmetic, as p8's pass) (`mistral5_taps::drafted_clauses`). Its FAIL-first: the
 //! take-back's row-state copy skipped turns that step red.
 //!
+//! The next-token draft (`Body::arm_draft`, `Body::draft`, the file's `blk.40`): a load of its own whose plan reserves the
+//! block (`model::arch::mistral5::place::plan_inputs_drafted`), the block read from the draft file (the recipe's
+//! `tools/ref/mistral5/draft-file.sh`). Each prompt as the load's pass, then the draft's depths 1..=3 off its last row and the
+//! trunk's first id against the reference's (`ref_mistral5_mtp`, `tools/ref/mistral5/dump_mtp.py`): the output row's cosine,
+//! the logits' max |delta|, the drafted id where the reference's gap allows. p300's greedy walk of [`MTP_WALK`] ids as the
+//! draft's windows of k = 1, 2, 3 drafts against the walk as steps: the ids equal, the step after them bit for bit, and the k = 3
+//! walk's drafts kept at depths 1 and 2 above floors. Its FAIL-first (`draft::Mutant`): each draft row reading the readout row
+//! of the position before, the input pack's norms dropped (depth 1 red), a step past the first reading the trunk's row again
+//! (depth 2 red).
+//!
 //! FAIL-first: the reference with one defect each (`ref_mistral5_mut_*`: the MXFP4 nibbles swapped, the shortcut read after
 //! the mixer, one Householder step, no retention) must turn a clause red, and so must a host tier that returns zeros (the
 //! host's slots unrun, [`Body::cut_host_slots`]). A route sent to the wrong tier (the join reading the card's row for the
@@ -53,6 +63,10 @@ mod mistral5_taps;
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_drafts.rs"]
 mod mistral5_drafts;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_mtp.rs"]
+mod mistral5_mtp;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
@@ -84,7 +98,12 @@ mod gate {
     use std::time::Instant;
 
     use super::gate_card;
-    use super::mistral5_taps::{Checks, bits, cosine, drafted_clauses, max_abs, rel, top20};
+    use super::mistral5_drafts::greedy_steps;
+    use super::mistral5_mtp::greedy_mtp;
+    use super::mistral5_taps::{
+        Checks, bits, cosine, drafted_clauses, judge_drafted, max_abs, rel, top20,
+    };
+    use bloomery_gpu_mistral5::body::draft::Mutant;
 
     pub const NAME: &str = "gate_mistral5_real";
 
@@ -584,11 +603,271 @@ mod gate {
         Ok((model, n_l))
     }
 
+    /// Drafts a window of the next-token draft's arm, at most (its verifies of `MTP_K + 1` rows).
+    const MTP_K: usize = 3;
+    /// Ids of the draft's greedy walks after p300.
+    const MTP_WALK: usize = 48;
+    /// A draft's output row against the reference's (depths 1..=3 off p8's, p64's and p300's last rows, each judged while
+    /// the drafted ids before it are the reference's): cosine at least, 1 - 1.5 times the largest measured loss. The
+    /// draft's inputs with one defect each read 0.647..0.853 (the arm's FAIL-first).
+    /// PIN(2026-12-18): measured on the RTX 5090, the drafted plan at ctx 512 (240-241 card experts a block), the block
+    /// from the folder's draft file: 1 - cosine 5.546e-3 (p64 d1; the six judged depths 2.1e-3..5.5e-3).
+    const MTP_OUT_COS: f64 = 0.99168;
+    /// A draft's logits against the reference's: max |delta| at most, 1.5 times the largest measured. The defects read
+    /// 9.25..10.96.
+    /// PIN(2026-12-18): measured as [`MTP_OUT_COS`]: 1.588 (p64 d1; the six judged depths 0.916..1.588), above the trunk's
+    /// own 1.053 ([`FREE`]): the draft reads the trunk's hidden row and adds its own block (q8_0 K/V planes against the
+    /// reference's bf16 rows).
+    const MTP_LOGIT_MAX_ABS: f64 = 2.38;
+    /// The k = 3 walk's drafts kept at depth 1 and 2 (p300's walk of [`MTP_WALK`] ids), at least: a coarse guard against a
+    /// draft that lost its inputs (the taps are the fine one), each the midpoint of the measured walk and the walk with the
+    /// input pack's norms dropped, which the arm's FAIL-first turns red.
+    /// PIN(2026-12-18): measured as [`MTP_OUT_COS`]: kept 0.433 / 0.167 (13 and 5 of 30 windows); norms dropped 0.175 /
+    /// 0.000 (40 windows); the hidden row of the position before 0.324 / 0.091, a step reading the trunk's row 0.433 / 0.133
+    /// (both red on the taps).
+    const MTP_ACCEPT: [f64; 2] = [0.30, 0.08];
+
+    /// One depth of the draft off a prompt's last row against the reference's: the output row's cosine and the logits' max
+    /// |delta|, the drafted id and the reference's, and the reference's top-1 gap.
+    struct Depth {
+        out_cos: f64,
+        logit_max: f64,
+        id: u32,
+        want: u32,
+        gap: f64,
+    }
+
+    /// The draft's depths 1 ..= [`MTP_K`] after `p`'s prompt ran as the load's pass and the trunk picked `first`, each
+    /// against the reference's (`mtp.out.d<j>`, `mtp.logits.d<j>`, `mtp.draft_ids`).
+    fn mtp_depths(
+        model: &mut GpuModel<Body>,
+        p: &Prompt,
+        first: u32,
+    ) -> Result<Vec<Depth>, GateError> {
+        let n = p.ids("prompt_ids")?.len();
+        let want = p.ids("mtp.draft_ids")?;
+        let mut out = Vec::with_capacity(MTP_K);
+        for j in 1..=MTP_K {
+            let drafts = Body::draft(model, (n - 1) as u32, &[first], j)?;
+            let (gpu, _, body) = model.body_parts(NAME)?;
+            let (row, logits) = body.draft_mut()?.read_last(gpu)?;
+            let wl = p.f32s(&format!("mtp.logits.d{j}"))?;
+            let top = top20(&wl);
+            out.push(Depth {
+                out_cos: cosine(&row, &p.f32s(&format!("mtp.out.d{j}"))?),
+                logit_max: max_abs(&logits, &wl),
+                id: drafts[j - 1],
+                want: want[j - 1],
+                gap: f64::from(wl[top[0] as usize] - wl[top[1] as usize]),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The placed load of `file` whose plan reserves the next-token draft (verifies of up to [`MTP_K`] + 1 rows), the draft
+    /// read from `draft` and armed.
+    fn open_drafted(file: &str, draft: &str) -> Result<GpuModel<Body>, GateError> {
+        let (header, source) = header_at(file)?;
+        let hp = Hparams::read(&header).map_err(|e| format!("{NAME}: header: {e}"))?;
+        let mut inputs =
+            model::arch::mistral5::place::plan_inputs_drafted(&header, PASS_ROWS, MTP_K + 1)?;
+        inputs.room = workstation::host_available_read()?;
+        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let plan = inputs.plan(&machine, CTX as u64, &PlanLevers::default())?;
+        let host = bloomery_levers::at_main(&[])?.host();
+        let load: Model = match source {
+            Some(source) => Folder::new(header, source).into(),
+            None => header.into(),
+        };
+        let mut model = Body::open_placed(load, (&plan, &inputs), 0, host, (CTX, PASS_ROWS))?;
+        {
+            let (gpu, w, body) = model.body_parts(NAME)?;
+            body.arm_verify(gpu, MTP_K + 1)?;
+            body.arm_verify_heads(gpu, w, MTP_K + 1)?;
+        }
+        let split = gguf::Split::open(draft).map_err(|e| format!("open {draft}: {e}"))?;
+        Body::arm_draft(&mut model, (&hp, &split), (CTX, inputs.prompt_reserve))?;
+        Ok(model)
+    }
+
+    /// The next-token draft's arm (module doc): its own load; each prompt's depths against the reference's taps; p300's
+    /// greedy walks as the draft's windows against the walk as steps; the FAIL-first of the draft's inputs.
+    fn mtp_arm(
+        ck: &mut Checks,
+        (file, draft): (&str, &str),
+        set: &TapSet,
+    ) -> Result<(), GateError> {
+        let t = Instant::now();
+        let mut model = open_drafted(file, draft)?;
+        println!(
+            "{NAME}: drafted load of {file} with {draft} in {:.1} s, resident {} bytes",
+            t.elapsed().as_secs_f64(),
+            model.resident_bytes()
+        );
+        for name in taps::PROMPTS {
+            let p = set.prompt(name)?;
+            model.reset()?;
+            let first = Body::prompt(&mut model, &p.ids("prompt_ids")?)?;
+            let want = p.ids("trunk.first")?[0];
+            ck.line(
+                &format!("mtp_{name}_first"),
+                first == want,
+                &format!("the trunk's {first}, the reference's {want}"),
+            );
+            let depths = mtp_depths(&mut model, &p, first)?;
+            let mut same = first == want;
+            for (i, d) in depths.iter().enumerate() {
+                let at = format!("mtp_{name}_d{}", i + 1);
+                if !same {
+                    println!("{at}: not judged (an earlier id is not the reference's)");
+                    continue;
+                }
+                ck.line(
+                    &format!("{at}_out_cos"),
+                    d.out_cos >= MTP_OUT_COS,
+                    &format!("{:.6} (band {MTP_OUT_COS})", d.out_cos),
+                );
+                ck.max("mtp_out_cos_loss", 1.0 - d.out_cos);
+                ck.band(
+                    &format!("{at}_logit_max_abs"),
+                    "mtp_logit_max_abs",
+                    d.logit_max,
+                    MTP_LOGIT_MAX_ABS,
+                );
+                // Each logit moves at most the band, so the id is judged where the reference's gap is above twice it.
+                let judged = d.gap > 2.0 * MTP_LOGIT_MAX_ABS;
+                ck.line(
+                    &format!("{at}_id"),
+                    d.id == d.want || !judged,
+                    &format!(
+                        "own {} reference {} (top-1 gap {:.3}, judged {judged})",
+                        d.id, d.want, d.gap
+                    ),
+                );
+                same = d.id == d.want;
+            }
+        }
+        let p300 = set.prompt("p300")?;
+        let ids = p300.ids("prompt_ids")?;
+        let mut start = |m: &mut GpuModel<Body>| {
+            m.reset()?;
+            Body::prompt(m, &ids)
+        };
+        let plain = greedy_steps(&mut model, &mut start, MTP_WALK)?;
+        for k in 1..=MTP_K {
+            let t = Instant::now();
+            let (got, acc) = greedy_mtp(&mut model, &mut start, MTP_WALK, k)?;
+            println!(
+                "p300: draft walk k={k} in {:.2} s: windows {} kept {:?} accept {}",
+                t.elapsed().as_secs_f64(),
+                got.windows,
+                got.kept,
+                acc.line()
+            );
+            judge_drafted(
+                ck,
+                &format!("mtp_walk_k{k}"),
+                (&got.ids, &got.logits, &got.kept),
+                (&plain.ids, &plain.logits),
+            );
+            if k == MTP_K {
+                for (j, floor) in MTP_ACCEPT.iter().enumerate() {
+                    ck.line(
+                        &format!("mtp_walk_k{k}_accept_d{}", j + 1),
+                        acc.rate(j) >= *floor,
+                        &format!(
+                            "{:.3} of {} kept (floor {floor})",
+                            acc.rate(j),
+                            acc.proposed[j]
+                        ),
+                    );
+                }
+            }
+        }
+        // The defects' walks: the ids stay the steps' whatever the drafts (the verify keeps them).
+        for (mutant, tag) in [
+            (Mutant::HiddenRow, "hidden_row_before"),
+            (Mutant::NoInputNorms, "no_input_norms"),
+            (Mutant::TrunkDepth, "trunk_row_at_depth2"),
+        ] {
+            model
+                .body_parts(NAME)?
+                .2
+                .draft_mut()?
+                .set_mutant(Some(mutant));
+            let got = greedy_mtp(&mut model, &mut start, MTP_WALK, MTP_K);
+            model.body_parts(NAME)?.2.draft_mut()?.set_mutant(None);
+            let (got, acc) = got?;
+            println!(
+                "p300: draft walk k={MTP_K}, {tag}: windows {} kept {:?} accept {}",
+                got.windows,
+                got.kept,
+                acc.line()
+            );
+            let diff = got.ids.iter().zip(&plain.ids).position(|(a, b)| a != b);
+            ck.line(
+                &format!("mtp_walk_{tag}_greedy"),
+                diff.is_none() && got.ids.len() == plain.ids.len(),
+                &format!(
+                    "{} ids against {}, first off at {diff:?}",
+                    got.ids.len(),
+                    plain.ids.len()
+                ),
+            );
+            if mutant == Mutant::NoInputNorms {
+                let below = (0..2).any(|j| acc.rate(j) < MTP_ACCEPT[j]);
+                ck.line(
+                    &format!("failfirst_mtp_{tag}_accept"),
+                    below,
+                    &format!(
+                        "kept {:.3} / {:.3} against the floors {:?} red",
+                        acc.rate(0),
+                        acc.rate(1),
+                        MTP_ACCEPT
+                    ),
+                );
+            }
+        }
+        // FAIL-first: each defect of the draft's inputs turns its depth's taps red on p300.
+        let mutants = [
+            (Mutant::HiddenRow, 1, "hidden_row_before"),
+            (Mutant::NoInputNorms, 1, "no_input_norms"),
+            (Mutant::TrunkDepth, 2, "trunk_row_at_depth2"),
+        ];
+        for (mutant, depth, tag) in mutants {
+            model
+                .body_parts(NAME)?
+                .2
+                .draft_mut()?
+                .set_mutant(Some(mutant));
+            let depths = start(&mut model)
+                .map_err(GateError::from)
+                .and_then(|first| mtp_depths(&mut model, &p300, first));
+            model.body_parts(NAME)?.2.draft_mut()?.set_mutant(None);
+            let d = &depths?[depth - 1];
+            let red = d.out_cos < MTP_OUT_COS || d.logit_max > MTP_LOGIT_MAX_ABS;
+            ck.line(
+                &format!("failfirst_mtp_{tag}"),
+                red,
+                &format!(
+                    "depth {depth}: out cosine {:.6} (band {MTP_OUT_COS}), logits max |delta| {:.3} (band \
+                     {MTP_LOGIT_MAX_ABS}) red",
+                    d.out_cos, d.logit_max
+                ),
+            );
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let t0 = Instant::now();
         let file = std::env::args()
             .nth(1)
-            .ok_or("usage: gate_mistral5_real <the real checkpoint folder, or a .gguf of it>")?;
+            .ok_or("usage: gate_mistral5_real <the real checkpoint folder, or a .gguf of it> <its draft file>")?;
+        let draft_file = std::env::args().nth(2).ok_or(
+            "usage: gate_mistral5_real <the real checkpoint folder, or a .gguf of it> <a GGUF of its next-token \
+             block (generate_mistral5 --write-draft)>",
+        )?;
         let set = TapSet::named(&taps::REAL, taps::REAL_SERVED)?;
         let hp = Hparams::read(&header_at(&file)?.0).map_err(|e| format!("{NAME}: header: {e}"))?;
         let blocks = hp.layout.blocks();
@@ -839,6 +1118,8 @@ mod gate {
                 }
             }
         }
+        let mtp_set = TapSet::named(&taps::MTP, taps::MTP_SERVED)?;
+        mtp_arm(&mut ck, (&file, &draft_file), &mtp_set)?;
         ck.summary(t0.elapsed().as_secs_f64());
         if ck.failed > 0 {
             return Err(checks_failed());

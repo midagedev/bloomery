@@ -8,7 +8,9 @@
 //!         [-n N] [--ctx C] [--rows R] [--room given|read] [--id-order]
 //!         [--probe-host-off | --probe-host-cut K]
 //!     generate_mistral5 -m <folder> --write-split <out.gguf>
+//!     generate_mistral5 -m <folder> --write-draft <out.gguf>
 //!     generate_mistral5 ... --draft-check K
+//!     generate_mistral5 ... --placed --draft-mtp K [--draft-file <draft.gguf>] [--mtp-check]
 //!
 //! `--plan` prints the placement plan of the folder on the card in view at C positions (the common
 //! hybrid planner's, `model::arch::mistral5::place`; `BLOOMERY_CARD_BUDGET` caps the card,
@@ -52,6 +54,25 @@
 //! against. `-m <file>.gguf` opens that file; `-m <folder>` splits each routed stack between the
 //! card and the host tier where the folder stores it, with no copy.
 //!
+//! `--write-draft` writes the folder's next-token block (`blk.{n_trunk}.*`, the keys whole) as one
+//! GGUF file the same way: the draft file a `--draft-mtp` load of the folder reads the block from.
+//! `--draft-mtp K` (1 ..= 7) decodes with the next-token block's `K` drafts a window
+//! (`Body::arm_draft`, `Body::draft`, verified by `Body::verify`; `mistral5_mtp::MtpWalk`): the plan
+//! reserves the block and its state (`model::arch::mistral5::place::plan_inputs_drafted`), the block
+//! is read from `--draft-file` (default: `-m` when it is a `.gguf`, else the folder's file under
+//! `$BLOOMERY_DATA/derived`, `tools/ref/mistral5/draft-file.sh`). The ids are the plain greedy
+//! walk's; each prints its `step` line as its window ends, then one `mtp` line (windows, rows kept,
+//! the drafts kept by depth). `--mtp-check` then walks the prompt again as plain steps and as the
+//! drafted windows and fails when the ids or the step after them differ by a bit.
+//!
+//! `BLOOMERY_DRAFT` (`model::arch::mistral5::place::draft_depth`): unset, a `--placed` run drafts
+//! `DEFAULT_DRAFT_DEPTH` a window where the folder's draft file is found, and runs plain steps
+//! where it is not or beside what reads plain steps (`--probe-host-*`, `--prompt-stats`,
+//! `--draft-check`, `BLOOMERY_STEP_STATS`), a `draft:` line saying which; `mtp` drafts (`--draft-mtp`
+//! names the depth) and is refused with no file; `off` runs plain steps. The drafted plan holds
+//! fewer card experts than the plain one (the block's bytes come out of the budget), so ids can
+//! part from a plain run's at a near tie; within one plan they are bit equal.
+//!
 //! Defaults: N 32, C the prompt and N rounded up to 256, R 256 (the pass's rows). The folder opens
 //! through the front door (`model_hf::folder::open_untokenized`): a folder carries its tokenizer
 //! apart (`tekken.json`), and the cut fixture none, so the prompt is ids. `--synthetic P` is P ids
@@ -67,6 +88,10 @@ mod gate_card;
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_drafts.rs"]
 mod mistral5_drafts;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_mtp.rs"]
+mod mistral5_mtp;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
@@ -109,6 +134,7 @@ fn write_split(
     header: &gguf::Split,
     source: &model_hf::part::Checkpoint,
     out: &std::path::Path,
+    keep: &dyn Fn(&str) -> bool,
 ) -> Result<(), bloomery_gpu_gates::GateError> {
     use gguf::write::{Layout, TensorDecl, Writer};
     use model::part::{Source, Take};
@@ -116,10 +142,14 @@ fn write_split(
 
     let t = std::time::Instant::now();
     let stored = |name: &str| matches!(header.place(name), Some(gguf::Place::File { .. }));
-    let tensors: Vec<gguf::TensorInfo> = header.iter_tensors().map(|(_, t)| t.clone()).collect();
+    let tensors: Vec<gguf::TensorInfo> = header
+        .iter_tensors()
+        .map(|(_, t)| t.clone())
+        .filter(|t| keep(&t.name))
+        .collect();
     let planned = source
         .plan(|name, _, _| {
-            Ok::<_, String>(if stored(name) {
+            Ok::<_, String>(if stored(name) || !keep(name) {
                 Take::Skip
             } else {
                 Take::Whole
@@ -215,6 +245,8 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     use bloomery_gpu::folder::Folder;
     use bloomery_gpu_gates::host_stats::{Probe, print_stats};
     use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
+    use bloomery_levers::DraftWord;
+    use model::arch::mistral5::place::draft_depth;
     use model_hf::arch::mistral5::Checkpoint;
     use model_hf::folder::{self, Ask};
     use std::path::Path;
@@ -234,6 +266,9 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         "--tokens-file",
         "--probe-host-cut",
         "--draft-check",
+        "--write-draft",
+        "--draft-mtp",
+        "--draft-file",
     ];
     let bare = [
         "--plan",
@@ -241,6 +276,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         "--probe-host-off",
         "--prompt-stats",
         "--id-order",
+        "--mtp-check",
     ];
     let mut words = args.iter();
     while let Some(w) = words.next() {
@@ -268,6 +304,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     let levers = bloomery_levers::at_main(&[
         bloomery_levers::CARD_BUDGET,
         bloomery_levers::CARD_EXPERTS_CAP,
+        bloomery_levers::DRAFT,
         bloomery_levers::EXPERT_RANK,
         bloomery_levers::STEP_STATS,
     ])?;
@@ -282,6 +319,64 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     let draft_check: Option<usize> = flag_value(&args, "--draft-check")?
         .map(|s| s.parse())
         .transpose()?;
+    let asked_depth: Option<usize> = flag_value(&args, "--draft-mtp")?
+        .map(|s| s.parse())
+        .transpose()?;
+    let word = levers.draft_word(&[DraftWord::Mtp, DraftWord::Off])?;
+    let asks = asked_depth.is_some() || word == Some(DraftWord::Mtp);
+    if asks && (!placed || draft_check.is_some()) {
+        return Err(
+            "--draft-mtp and BLOOMERY_DRAFT=mtp draft a --placed load, not with --draft-check"
+                .into(),
+        );
+    }
+    let named_file = flag_value(&args, "--draft-file")?;
+    let derived = derived_draft_file(&path);
+    let draft_file = named_file
+        .clone()
+        .or_else(|| (asks && path.ends_with(".gguf")).then(|| path.clone()))
+        .or_else(|| derived.is_file().then(|| derived.display().to_string()));
+    // Unset `BLOOMERY_DRAFT` drafts where the folder's draft file is found, and yields to what reads plain steps.
+    let probing = host_cut.is_some()
+        || draft_check.is_some()
+        || plan_only
+        || !placed
+        || args.iter().any(|a| a == "--prompt-stats")
+        || levers.step_stats();
+    let draft_mtp = draft_depth(
+        word,
+        asked_depth,
+        draft_file.is_some() && (asks || !probing),
+    )?;
+    if !asks {
+        match (draft_mtp, &draft_file) {
+            (Some(k), Some(f)) => println!(
+                "draft: BLOOMERY_DRAFT unset and {f} is there: {k} drafts a window (BLOOMERY_DRAFT=off runs plain steps)"
+            ),
+            _ if word == Some(DraftWord::Off) => println!("draft: BLOOMERY_DRAFT=off: plain steps"),
+            _ if probing => {
+                println!(
+                    "draft: plain steps (a run without --placed, or with --plan, --probe-host-*, \
+                     --prompt-stats, --draft-check or BLOOMERY_STEP_STATS, reads plain steps)"
+                )
+            }
+            _ => println!(
+                "draft: plain steps (no draft file at {}; --write-draft writes it)",
+                derived.display()
+            ),
+        }
+    }
+    if named_file.is_some() && draft_mtp.is_none() {
+        return Err(
+            "--draft-file names a drafted run's block file, and this run drafts none".into(),
+        );
+    }
+    let mtp_check = args.iter().any(|a| a == "--mtp-check");
+    if mtp_check && draft_mtp.is_none() {
+        return Err(
+            "--mtp-check checks a drafted walk (--draft-mtp, or BLOOMERY_DRAFT=mtp)".into(),
+        );
+    }
     let t = Instant::now();
     // A `.gguf` path is a split of the family's header names (no tool writes one of a folder yet:
     // `prepare` has no tekken reader); anything else a checkpoint folder.
@@ -298,7 +393,23 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         let Some(source) = &source else {
             return Err(format!("--write-split writes a folder; {path} is a file").into());
         };
-        return write_split(&header, source, Path::new(&out));
+        return write_split(&header, source, Path::new(&out), &|_| true);
+    }
+    if let Some(out) = flag_value(&args, "--write-draft")? {
+        let Some(source) = &source else {
+            return Err(format!("--write-draft writes a folder's block; {path} is a file").into());
+        };
+        if hp.n_nextn != 1 {
+            return Err(format!(
+                "{path} carries {} next-token blocks; the draft is one",
+                hp.n_nextn
+            )
+            .into());
+        }
+        let prefix = format!("blk.{}.", hp.n_trunk);
+        return write_split(&header, source, Path::new(&out), &|name| {
+            name.starts_with(&prefix)
+        });
     }
     let vocab = hp.n_vocab as u64;
     let planned = if plan_only || placed {
@@ -307,7 +418,10 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             (None, true) => return Err("--plan needs --ctx".into()),
             (None, false) => 0,
         };
-        Some((plan_inputs_of(&header, &args, rows)?, ctx))
+        Some((
+            plan_inputs_of(&header, &args, rows, draft_mtp.map(|k| k + 1))?,
+            ctx,
+        ))
     } else {
         None
     };
@@ -376,6 +490,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         Some(source) => Folder::new(header, source).into(),
         None => header.into(),
     };
+    let mut draft_reserve = None;
     let mut m = match planned {
         Some((inputs, _)) => {
             let card = gate_card::room()?;
@@ -393,6 +508,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
                 let (gpu, _, body) = m.body_parts(WHAT)?;
                 body.set_prompt_stats(gpu, true)?;
             }
+            draft_reserve = Some(inputs.prompt_reserve);
             let body = m.body(WHAT)?;
             println!(
                 "placed: card_experts={:?} hosted_blocks={:?} host_embedding={} pass_rows={rows} \
@@ -420,6 +536,22 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         let (gpu, _, body) = m.body_parts(WHAT)?;
         body.arm_verify(gpu, k + 1)?;
     }
+    if let (Some(k), Some(f), Some(reserve)) = (draft_mtp, &draft_file, draft_reserve) {
+        let t = Instant::now();
+        {
+            let (gpu, w, body) = m.body_parts(WHAT)?;
+            body.arm_verify(gpu, k + 1)?;
+            body.arm_verify_heads(gpu, w, k + 1)?;
+        }
+        let split = gguf::Split::open(f).map_err(|e| format!("--draft-file {f}: {e}"))?;
+        Body::arm_draft(&mut m, (&hp, &split), (ctx, reserve))?;
+        println!(
+            "draft: the next-token block of {f} armed in {:.1} s, {} drafts a window, resident_bytes={}",
+            t.elapsed().as_secs_f64(),
+            k,
+            m.resident_bytes()
+        );
+    }
     let nodes = m.capture_step()?;
     println!("step graph: {nodes} nodes (every launch and copy of one decode token)");
     println!("prompt {} ids", prompt.len());
@@ -443,6 +575,16 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         probes.push(probe(&m, None)?);
     }
     let t = Instant::now();
+    let mut walk = draft_mtp.map(|k| mistral5_mtp::MtpWalk::after_prompt(&m, ids[0], k));
+    while let (Some(w), Some(k)) = (walk.as_mut(), draft_mtp)
+        && ids.len() < n
+    {
+        let got = w.window(&mut m, ids[ids.len() - 1], (k, n - ids.len()))?;
+        for id in got {
+            println!("step {} {id}", ids.len());
+            ids.push(id);
+        }
+    }
     while ids.len() < n {
         let at = Instant::now();
         let next = m.step(&ids[ids.len() - 1..])?;
@@ -457,6 +599,18 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     if stats {
         print_stats(&probes, 4);
     }
+    if let Some(w) = &walk {
+        println!(
+            "mtp k={} windows={} kept={:?} tokens_per_window={:.3} accept {} (proposed {:?} kept {:?})",
+            draft_mtp.unwrap_or(0),
+            w.windows,
+            &w.kept[1..],
+            (ids.len() - 1) as f64 / w.windows.max(1) as f64,
+            w.acc.line(),
+            w.acc.proposed,
+            w.acc.kept
+        );
+    }
     println!(
         "look: prompt of {} ids in {:.1} ms ({:.0} tok/s), {} steps in {:.1} ms ({:.1} tok/s, host \
          wall, not a measurement)",
@@ -469,6 +623,70 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     );
     if let Some(k) = draft_check {
         draft_check_run(&mut m, &prompt, ids.len(), k)?;
+    }
+    if let (Some(k), true) = (draft_mtp, mtp_check) {
+        mtp_check_run(&mut m, &prompt, ids.len(), k)?;
+    }
+    Ok(())
+}
+
+/// The folder's draft file where `tools/ref/mistral5/draft-file.sh` writes it
+/// (`$BLOOMERY_DATA/derived/<folder name>.draft.gguf`, `--write-draft`).
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn derived_draft_file(folder: &str) -> std::path::PathBuf {
+    let name = std::path::Path::new(folder)
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    bloomery_gpu_gates::data_dir()
+        .join("derived")
+        .join(format!("{name}.draft.gguf"))
+}
+
+/// `--mtp-check` (module doc): from `prompt` as the load's pass, the greedy walk of `n` ids as
+/// steps and as the next-token draft's windows of `k` drafts, the drafted one judged against the
+/// plain one.
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn mtp_check_run(
+    m: &mut bloomery_gpu::GpuModel<bloomery_gpu_mistral5::body::Body>,
+    prompt: &[u32],
+    n: usize,
+    k: usize,
+) -> Result<(), bloomery_gpu_gates::GateError> {
+    use bloomery_gpu_mistral5::body::Body;
+    use mistral5_drafts::greedy_steps;
+    const WHAT: &str = "generate_mistral5 --mtp-check";
+    let mut start = |m: &mut bloomery_gpu::GpuModel<Body>| {
+        m.reset()?;
+        Body::prompt(m, prompt)
+    };
+    let plain = greedy_steps(m, &mut start, n)?;
+    let (got, acc) = mistral5_mtp::greedy_mtp(m, &mut start, n, k)?;
+    let diff = got.ids.iter().zip(&plain.ids).position(|(a, b)| a != b);
+    let same = got.logits.len() == plain.logits.len()
+        && got
+            .logits
+            .iter()
+            .zip(&plain.logits)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+    println!(
+        "mtp-check k={k} windows={} kept={:?} ids={n} first_diff={} next_step_bits={same} accept {}",
+        got.windows,
+        &got.kept[1..],
+        diff.map_or("none".to_owned(), |d| d.to_string()),
+        acc.line()
+    );
+    if let Some(d) = diff {
+        return Err(format!(
+            "{WHAT}: the drafted walk left the plain ids at index {d}: {} against {}",
+            got.ids[d], plain.ids[d]
+        )
+        .into());
+    }
+    if !same {
+        return Err(format!(
+            "{WHAT}: the step after the drafted walk is not the plain walk's bit for bit"
+        )
+        .into());
     }
     Ok(())
 }
@@ -527,16 +745,21 @@ fn draft_check_run(
     Ok(())
 }
 
-/// The plan inputs of `header` for passes of `rows` rows with the host room `--room` names
-/// (`read`, the default, or `given`).
+/// The plan inputs of `header` for passes of `rows` rows (and a next-token draft verifying up to
+/// `verify_rows` rows) with the host room `--room` names (`read`, the default, or `given`).
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn plan_inputs_of(
     header: &gguf::Split,
     args: &[String],
     rows: usize,
+    verify_rows: Option<usize>,
 ) -> Result<model::arch::mistral5::place::PlanInputs, bloomery_gpu_gates::GateError> {
+    use model::arch::mistral5::place::{plan_inputs, plan_inputs_drafted};
     use model::placement::workstation::{self, HostRead, PLAN_ROOM};
-    let mut inputs = model::arch::mistral5::place::plan_inputs(header, rows)?;
+    let mut inputs = match verify_rows {
+        Some(v) => plan_inputs_drafted(header, rows, v)?,
+        None => plan_inputs(header, rows)?,
+    };
     inputs.room = match flag_value(args, "--room")?.as_deref().unwrap_or("read") {
         "read" => workstation::host_available_read()?,
         "given" => (PLAN_ROOM, HostRead::Given),

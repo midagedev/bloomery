@@ -55,6 +55,9 @@ use crate::wide::WideSpec;
 #[path = "placed.rs"]
 pub mod placed;
 
+#[path = "draft.rs"]
+pub mod draft;
+
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Body";
 
@@ -158,6 +161,10 @@ pub struct Body {
     /// A take-back moves the position only, the row state not copied back: a gate's FAIL-first
     /// ([`Body::skip_take_back`]).
     skip_take_back: bool,
+    /// The next-token draft, when armed ([`Body::arm_draft`]).
+    draft: Option<draft::Draft>,
+    /// The last pass's first position and rows: the readout rows a draft refreshes from.
+    last_pass: (u32, usize),
 }
 
 /// The card format of the file tensor `t` (module doc).
@@ -550,6 +557,8 @@ impl Body {
             vheads: Vec::new(),
             verified: None,
             skip_take_back: false,
+            draft: None,
+            last_pass: (0, 0),
         })
     }
 
@@ -601,6 +610,7 @@ impl Body {
         self.stage
             .upload_into(stream, self.mixers.words_mut(), len)?;
         self.held = pos + ids.len() as u32;
+        self.last_pass = (pos, ids.len());
         Ok(())
     }
 
@@ -755,6 +765,9 @@ impl Body {
                     }
                     None => body.enqueue_pass(gpu, w, (h, chunk.len()), None)?,
                 }
+                // The draft's cache rows of the unit (its last row waits for the next unit's first
+                // id, or for the first draft).
+                body.draft_prefill((gpu, w), chunk, at, ids.get((i + 1) * cap).copied())?;
             }
             Ok(true)
         })
@@ -788,6 +801,38 @@ impl Body {
         self.mixers.arm_rows(gpu, rows - 1)?;
         self.vheads.resize_with(rows + 1, || None);
         Ok(())
+    }
+
+    /// Make the heads of verifies of 2 ..= `rows` rows over `w`'s head now, not at their first
+    /// verify (a drafted decode's load: the step makes nothing). After [`Body::arm_verify`] of
+    /// `rows` rows or more. Load-time only.
+    pub fn arm_verify_heads(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        rows: usize,
+    ) -> Result<(), GpuError> {
+        if rows < 2 || rows >= self.vheads.len() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "verify heads of 2 ..= {rows} rows; the verifies are armed for {}",
+                    self.vheads.len().saturating_sub(1)
+                ),
+            ));
+        }
+        for m in 2..=rows {
+            if self.vheads[m].is_none() {
+                self.vheads[m] = Some(Head::with_norm(gpu, w, self.eps, m, self.head_norm())?);
+            }
+        }
+        Ok(())
+    }
+
+    /// The card bytes of the verify heads ([`Body::arm_verify`]).
+    #[must_use]
+    pub fn verify_head_bytes(&self) -> usize {
+        self.vheads.iter().flatten().map(Head::resident_bytes).sum()
     }
 
     /// The draft's verify (module doc): the rows `ids` (`[last, draft…]`, 2 ..= the armed rows)
@@ -982,6 +1027,7 @@ impl ChainBody for Body {
             + self.emb_pos.num_bytes()
             + self.emb_nk.num_bytes()
             + self.placed.as_ref().map_or(0, PlacedHost::device_bytes)
+            + self.draft.as_ref().map_or(0, draft::Draft::bytes)
     }
 
     fn layers(&self) -> Range<usize> {

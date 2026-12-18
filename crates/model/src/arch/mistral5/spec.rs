@@ -219,7 +219,8 @@ fn u(what: &'static str, n: usize) -> Result<u32, PlacementError> {
 /// multi-query attention over the FP8 indexer's list (no rope: the file is `nope`), its
 /// feed-forward part the dense or the latent routed block in the tanh-clamped square, or none
 /// (a dense block of no width, the description's way of a mixer-only layer), on the wide
-/// residual.
+/// residual. The next-token block a file carries is the description's one `mtp` layer: the
+/// attention mixer and the MoE block on a plain residual (the draft's one stream).
 pub fn spec_of(hp: &Hparams, chat: models::ChatSpec) -> Result<models::ModelSpec, PlacementError> {
     use models::{
         Act, DeltaKind, DeltaRule, Gqa, IndexKeys, LayerSpec, Moe, OutGate, Residual, Rope,
@@ -229,9 +230,14 @@ pub fn spec_of(hp: &Hparams, chat: models::ChatSpec) -> Result<models::ModelSpec
         scale: hp.clamp_scale,
     };
     let (g, a, m) = (&hp.gdp, &hp.attn, &hp.moe);
-    let mut layers = Vec::with_capacity(hp.layout.blocks().len());
-    for block in hp.layout.blocks() {
-        let mixer = match block.mixer {
+    let n_trunk = hp.layout.blocks().len();
+    let mut layers = Vec::with_capacity(n_trunk + hp.n_nextn);
+    // The trunk's blocks on the wide residual, then the next-token block the file carries: an
+    // attention mixer and a MoE block on one plain stream ([`super::roles::nextn_stems`]).
+    let trunk = hp.layout.blocks().iter().map(|b| (b.mixer, b.ffn, false));
+    let nextn = (0..hp.n_nextn).map(|_| (Mixer::Dsa, Ffn::Moe, true));
+    for (mixer_kind, ffn_kind, plain) in trunk.chain(nextn) {
+        let mixer = match mixer_kind {
             Mixer::Gdp => models::Mixer::DeltaRule(DeltaRule {
                 kind: DeltaKind::Gdp {
                     steps: u("gdp.steps", g.steps)?,
@@ -271,7 +277,7 @@ pub fn spec_of(hp: &Hparams, chat: models::ChatSpec) -> Result<models::ModelSpec
                 value_scale: None,
             }),
         };
-        let ffn = match block.ffn {
+        let ffn = match ffn_kind {
             Ffn::None => models::Ffn::Dense { ff: 0, act },
             Ffn::Dense => models::Ffn::Dense {
                 ff: u("feed_forward_length", hp.dense_ff)?,
@@ -304,8 +310,12 @@ pub fn spec_of(hp: &Hparams, chat: models::ChatSpec) -> Result<models::ModelSpec
         layers.push(LayerSpec {
             mixer,
             ffn,
-            residual: Residual::Wide {
-                streams: u("wide.streams", hp.wide.streams)?,
+            residual: if plain {
+                Residual::Plain
+            } else {
+                Residual::Wide {
+                    streams: u("wide.streams", hp.wide.streams)?,
+                }
             },
             extras: Vec::new(),
         });
@@ -316,8 +326,8 @@ pub fn spec_of(hp: &Hparams, chat: models::ChatSpec) -> Result<models::ModelSpec
         vocab: u("vocab_size", hp.n_vocab)?,
         ctx_train: u("context_length", hp.n_ctx)?,
         rms_eps: hp.rms_eps,
+        mtp: layers.split_off(n_trunk),
         layers,
-        mtp: Vec::new(),
         hc: None,
         engram: None,
         encoder: None,

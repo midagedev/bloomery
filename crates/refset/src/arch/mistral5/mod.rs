@@ -56,6 +56,16 @@ pub const MUT_NO_RETENTION: &str = "ref_mistral5_mut_no_retention";
 /// The whole model with the `E` block's shortcut row read after the mixer instead of before it (p8, the prompt pass).
 pub const MUT_SHORTCUT_POST: &str = "ref_mistral5_mut_shortcut_post";
 
+/// The dumper of the [`MTP`] sets: `dump_taps-` (the prefix `freeze-taps.sh` writes) and the first 12 hex digits of the sha256 of
+/// `tools/ref/mistral5/dump_mtp.py`, which imports `dump_taps.py`'s trunk unchanged.
+// PIN(2026-12-18): the dumper chonk-mtp2 ran (f8f919836ba03c60194cd7d9bcd905d303c73e029102ea7fa6f35daca8cb4828). A changed dumper writes new sets.
+pub const MTP_DUMPER: &str = "dump_taps-f8f919836ba0";
+
+/// The next-token block's taps over the whole model's trunk on the served path (p8, p64, p300): its output rows and logits at
+/// depths 1..=3 off the prompt's last row and the trunk's first id (`mtp.out.d<j>`, `mtp.logits.d<j>`, `mtp.draft_ids`), its
+/// prompt pass's output rows (`mtp.out_all`) and the trunk's first id (`trunk.first`).
+pub const MTP_SERVED: &str = "ref_mistral5_mtp";
+
 /// The cut's prompts, in the order the dump writes them.
 pub const PROMPTS: &[&str] = &["p8", "p64", "p300"];
 
@@ -105,8 +115,22 @@ pub static REAL: Family = Family {
     consumers: &["gate-gpu-mistral5-body", "gate-gpu-mistral5-real"],
 };
 
+/// The whole model's next-token block (`tools/ref/mistral5/dump_mtp.py`), which the real-tier gate's draft arm reads.
+pub static MTP: Family = Family {
+    name: "taps-mistral5-mtp",
+    sets: &[MTP_SERVED],
+    resolve: None,
+    recipe: "bash tools/ref/mistral5/freeze-taps.sh",
+    identity: Identity::Taps,
+    arch: Some(ARCH),
+    build: Some(Build::Is(MTP_DUMPER)),
+    runs: Some(real),
+    draft_runs: None,
+    consumers: &["gate-gpu-mistral5-real"],
+};
+
 /// The architecture's families, in the order `refset-check` lists them.
-pub static FAMILIES: &[&Family] = &[&TAPS, &REAL];
+pub static FAMILIES: &[&Family] = &[&TAPS, &REAL, &MTP];
 
 /// A tap set's `MANIFEST.tsv`, checked against its family.
 #[derive(Debug, Clone, PartialEq, Eq)]

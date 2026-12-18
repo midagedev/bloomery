@@ -1,0 +1,25 @@
+# chonk-mtp2 (2026-12-18): the placed Nano's decode rows without drafts on this round's binary (the spec declares blk.40 as
+# its next-token layer; a plan without drafts does not read it, so the plan and the step are the shipped rank's). The rows
+# m5mtp-rows.card asked for (p32 and p4096, n=256, the shipped rank), taken here on the folder: its /dev/shm split is gone
+# and the folder is the family's open path since chonk-mxfp4 (m5mxfp4-p32: equal rate). Untimed looks of this binary
+# (host wall, not a measurement): 106.4 tok/s at p32, 108.4 at p4096, 262-263 card experts a block.
+# Taken on the binary before `BLOOMERY_DRAFT` was read by generate_mistral5; a re-run now sets BLOOMERY_DRAFT=off (unset drafts
+# where the folder's draft file is found).
+kind: baseline
+reason: the no-draft rows beside the drafted rows of the same sitting (m5mtp2-k1/k2/k3), and the regression check of
+  this round's spec change on the drafts-off plan, measured rather than derived
+question: what are the placed Nano's decode rows without drafts on this round's binary at p32 and p4096 (p32 104..110,
+  p4096 105..112 [derived from the looks]; the band covers both)
+term: decode tok/s @ n=256 after the bench text's first 32 and 4096 ids, generate_mistral5 --placed --ctx 4608 on the
+  folder /models/NemoChonk-Nano-95B-A7B-Preview (no draft flag, every lever unset: the shipped rank), RTX 5090, steps
+  1..255 of the stamped `step` lines, three runs each
+unit: tok/s
+predict: 104..112
+condition: one binary; one decode-measure.sh BLOOMERY_DECODE_ARGS arm a run in one lease under the round's hold
+  chonk_mtp3, interleaved with the drafted arms each round; no compute process of another round on the card and no build
+  tool in `busiest` (an arm that shows one is discarded and re-run); the load's host span is resident before the step
+  window (host_lock)
+decide-in: publish the rows beside llama.cpp's 70.8 / 66.7 and use them as the drafted rows' base
+decide-below: compare with m5mtp-rank's 110.3 (n=128) and read the plan line (card experts a block, expert_rank=shipped):
+  a plan that moved is this round's spec change reaching the planner, to fix before the drafted rows are read
+decide-above: check the plan record carries expert_rank=shipped and 262-263 card experts a block before crediting
