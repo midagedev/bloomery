@@ -49,6 +49,14 @@ mod gate_card;
 mod mistral5_taps;
 
 #[cfg(feature = "mistral5-chat")]
+#[path = "shared/mistral5_drafts.rs"]
+#[allow(
+    dead_code,
+    reason = "shared by the Mistral 5 gates; the taps module names it"
+)]
+mod mistral5_drafts;
+
+#[cfg(feature = "mistral5-chat")]
 #[path = "shared/vision_taps.rs"]
 #[allow(
     dead_code,
@@ -633,12 +641,21 @@ mod gate {
 
     fn open(file: &str) -> Result<GpuModel<Body>, GateError> {
         let header = gguf::Split::open(file).map_err(|e| format!("open {file}: {e}"))?;
-        let mut inputs = model::arch::mistral5::place::plan_inputs(&header)?;
+        let mut inputs = model::arch::mistral5::place::plan_inputs(
+            &header,
+            bloomery_gpu_mistral5::body::PASS_ROWS,
+        )?;
         inputs.room = workstation::host_available_read()?;
         let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
         let plan = inputs.plan(&machine, CTX as u64, &PlanLevers::default())?;
         let host = bloomery_levers::at_main(&[])?.host();
-        let model = Body::open_placed(header, (&plan, &inputs), 0, host, CTX)?;
+        let model = Body::open_placed(
+            header,
+            (&plan, &inputs),
+            0,
+            host,
+            (CTX, bloomery_gpu_mistral5::body::PASS_ROWS),
+        )?;
         println!("model: card experts a block {:?}", plan.n_l);
         Ok(model)
     }

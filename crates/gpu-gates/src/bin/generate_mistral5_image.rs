@@ -134,12 +134,19 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     let ctx = (ids.len() + n + 8).next_multiple_of(64).max(512);
     let t = Instant::now();
     let header = gguf::Split::open(&split).map_err(|e| format!("open {split}: {e}"))?;
-    let mut inputs = model::arch::mistral5::place::plan_inputs(&header)?;
+    let mut inputs =
+        model::arch::mistral5::place::plan_inputs(&header, bloomery_gpu_mistral5::body::PASS_ROWS)?;
     inputs.room = workstation::host_available_read()?;
     let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
     let plan = inputs.plan(&machine, ctx as u64, &PlanLevers::default())?;
     let host = bloomery_levers::at_main(&[])?.host();
-    let mut model = Body::open_placed(header, (&plan, &inputs), 0, host, ctx)?;
+    let mut model = Body::open_placed(
+        header,
+        (&plan, &inputs),
+        0,
+        host,
+        (ctx, bloomery_gpu_mistral5::body::PASS_ROWS),
+    )?;
     println!(
         "model: placed in {:.1} s, card experts a block {:?}, resident {} bytes, ctx {ctx}",
         t.elapsed().as_secs_f64(),
