@@ -1302,7 +1302,7 @@ required-features = ["mistral5", "hf"]
 # /completion, a tool call round trip (plain and streamed) and a streamed turn. Real tier only.
 [[bin]]
 name = "gate_mistral5_serve"
-required-features = ["deepseek41", "mistral5", "checkpoint"]
+required-features = ["deepseek41", "mistral5", "checkpoint", "mistral5-chat"]
 # --- end mistral5-body ---
 
 # --- mistral5-vision (round chonk-vision) ---

@@ -21,6 +21,17 @@
 //! extends the last prompt goes back to its end and feeds the rest
 //! (`bloomery_gpu_mistral5::body::seat`).
 //!
+//! Images: the folder holds the Pixtral tower (`params.json`'s `vision_encoder`, 3.34 GB of
+//! consolidated bf16 weights), so `--mmproj <folder>` (or the folder of `-m` itself, which the seat
+//! drops by name while the tower costs the plan card experts, `vision_seat::kept`) seats it as a
+//! stage-card reserve the plan counts, loaded after the model's captures (`vision_seat::Resident`).
+//! A phased load cannot do it: the placed model holds all but ~2 GB of the card, so the tower and
+//! the model never share the card unless the plan leaves the tower's bytes. The image rule is
+//! mistral-common's (`vision::arch::pixtral::mistral_common`): the server writes one `[IMG]` per
+//! image part (the template's block) and expands it to every position of the image's ids, the
+//! tower's rows and the `[IMG_END]` whose row the text embedding gives
+//! (`vision_seat::Resident::encode_closed`).
+//!
 //! The reply's think span is `[THINK]`/`[/THINK]` ([`Family::think_tags`]); the server parses
 //! the model's `[TOOL_CALLS]name[ARGS]{...}` calls by the template's tool format and gives the row's
 //! template its preparation (`serve::mistral5`). A `--chat-template-file` that is not the row's
@@ -52,7 +63,8 @@ const USAGE: &str = "usage: bloomery-serve --model mistral5 [-m PATH | --hf <rep
                      [--port P] [--ctx C] [--parallel 1] [--slot-ctx S] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--queue-depth Q] \
                      [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME] \
+                     [--mmproj FOLDER]";
 
 /// The placement, host load, residency, caller and start settings the seat acts on. There is no
 /// prompt group (a prompt runs as the pass's units) and no K/V lever (the stores declare no
@@ -190,6 +202,39 @@ impl Family for Mistral5 {
     /// from the file, so the seat names the one the row's template writes.
     fn think_tags(_inputs: &PlanInputs) -> Result<Option<ThinkTags>, GateError> {
         Ok(Some(tiered::think_tags_of(ReasoningFormat::MISTRAL)))
+    }
+
+    #[cfg(feature = "vision")]
+    const PROJECTORS: &'static [&'static str] = &[vision::arch::pixtral::PROJECTOR_TYPE];
+
+    /// The image rows at the positions of their span, the tower's rows and the closing `[IMG_END]`
+    /// row, through the placed pass (`vision_seat::Resident::encode_closed`).
+    #[cfg(feature = "vision")]
+    fn prompt_media(
+        s: &mut app::Session<Body>,
+        v: &mut bloomery_gpu_gates::vision_seat::Resident,
+        ids: &[u32],
+        feeds: &[serve::media::MediaFeed],
+    ) -> Result<u32, GateError> {
+        let encoded = v.encode_closed(
+            s.model().gpu().context(),
+            feeds
+                .iter()
+                .map(|f| bloomery_gpu_gates::vision_seat::Image::of(f.at, &f.prepared)),
+        )?;
+        // The body's own media call opens the residency pass (`Session::prompt_media` would open a
+        // second one inside it), under the prompt call's checkpoints.
+        encoded.prompt_by::<Body, _, _>(
+            |rows| rows.media_spans(),
+            |spans| {
+                if let Some(why) =
+                    <Body as bloomery_gpu::media::MediaBody>::media_refusal(s.model(), spans.len())
+                {
+                    return Err(why.into());
+                }
+                Ok(Body::prompt_media_kept(s.model_mut(), ids, spans)?)
+            },
+        )
     }
 }
 

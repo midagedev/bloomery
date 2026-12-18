@@ -19,8 +19,11 @@
 //! grid row but the last) take the first `rows_of` positions, and `[IMG_END]` keeps its
 //! embedding.
 
+use std::borrow::Cow;
+
 use super::media::{IMAGE_BREAK_ID, IMAGE_END_ID, IMAGE_TOKEN_ID};
 use super::rows_of;
+use crate::media::{MediaModel, PartJoin, Prepared};
 use crate::preprocess::{GridPlan, PatchLayout, Patches, cut_patches, f32_to_bf16};
 use crate::{Rgb8, VisionError};
 
@@ -231,6 +234,50 @@ pub fn preprocess(image: &Rgb8) -> Result<Patches, VisionError> {
     patches_of_chw(cols, rows, &chw)
 }
 
+/// The chunk the row's template writes for an image part (`[IMG]`, `render_content` of
+/// `models::mistral5::CHAT_TEMPLATE`): the server expands it to the image's positions.
+pub const IMAGE_PLACEHOLDER: &str = "[IMG]";
+
+/// Mistral 5's [`MediaModel`] for a server: the template reads each content part as a block of its
+/// own ([`PartJoin::Blocks`]) and writes `[IMG]` for an image part, which [`crate::media::expand_spans`]
+/// expands to [`Prepared::span_len`] positions of the same id. The span is every position of the
+/// image's ids ([`ids`]): the tower's rows ([`rows_span`]) and the closing `[IMG_END]`, whose row is
+/// the text model's own embedding and which the seat's splice appends, so the ids the server tokenizes
+/// carry `[IMG]` at the positions the reference writes `[IMG_BREAK]` and `[IMG_END]` at. Only the rows
+/// reach the model, so the answer is that of the reference's ids.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Media;
+
+/// The positions of an image of `cols × rows` merged tokens in a prompt: [`ids`]' length.
+#[must_use]
+pub const fn span_len(cols: usize, rows: usize) -> usize {
+    rows_span(cols, rows) + 1
+}
+
+impl MediaModel for Media {
+    fn image_placeholder(&self, _index: usize) -> Cow<'_, str> {
+        Cow::Borrowed(IMAGE_PLACEHOLDER)
+    }
+
+    fn image_marker(&self) -> &str {
+        IMAGE_PLACEHOLDER
+    }
+
+    fn image_token(&self) -> Option<u32> {
+        Some(IMAGE_TOKEN_ID)
+    }
+
+    fn part_join(&self) -> PartJoin {
+        PartJoin::Blocks
+    }
+
+    fn prepare(&self, image: &Rgb8) -> Result<Prepared, VisionError> {
+        let patches = preprocess(image)?;
+        let (cols, rows) = (patches.plan.n_llm_w, patches.plan.n_llm_h);
+        Ok(Prepared::of_grid(span_len(cols, rows), patches))
+    }
+}
+
 /// One image of a prompt's ids: where the tower's rows go and the grid they came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageSpan {
@@ -347,6 +394,52 @@ mod tests {
             ((7, 3000), (1, 55)),
         ] {
             assert_eq!(grid(w, h), want, "{w}x{h}");
+        }
+    }
+
+    /// The server's view of an image: one `[IMG]` block placeholder, and a span of every position of
+    /// the reference's ids for the image's grid (the tower's rows and the `[IMG_END]`).
+    #[test]
+    fn the_server_expands_one_img_to_the_references_positions() {
+        use crate::media::expand_spans;
+        let m = Media;
+        assert_eq!(m.image_placeholder(0), "[IMG]");
+        assert_eq!(m.image_placeholder(7), "[IMG]");
+        assert_eq!(m.image_marker(), "[IMG]");
+        assert_eq!(m.image_token(), Some(10));
+        assert_eq!(m.part_join(), PartJoin::Blocks);
+        for (w, h) in [
+            (1, 1),
+            (28, 28),
+            (640, 480),
+            (1000, 700),
+            (1540, 1540),
+            (5000, 100),
+        ] {
+            let image = Rgb8::filled(w, h, [10, 200, 30]);
+            let p = m.prepare(&image).expect("prepare");
+            let (cols, rows) = grid(w, h);
+            let reference = ids(cols, rows);
+            assert_eq!(p.span_len, reference.len(), "{w}x{h}");
+            assert_eq!(p.span_len, rows_of(cols, rows) + 1, "{w}x{h}");
+            let patches = p.grid().expect("one grid");
+            assert_eq!((patches.plan.n_llm_w, patches.plan.n_llm_h), (cols, rows));
+            // [INST][IMG]question[/INST] as ids: the one [IMG] becomes the span.
+            let got = expand_spans(&[3, IMAGE_TOKEN_ID, 99, 4], IMAGE_TOKEN_ID, &[p.span_len])
+                .expect("expand");
+            assert_eq!(got.ids.len(), 3 + p.span_len);
+            assert_eq!(got.spans, vec![1..1 + p.span_len]);
+            // The reference's ids differ from the server's only at the break and end positions.
+            let theirs = expand(&[3, IMAGE_TOKEN_ID, 99, 4], &[(cols, rows)]).expect("expand");
+            assert_eq!(theirs.len(), got.ids.len());
+            for (i, (a, b)) in theirs.iter().zip(&got.ids).enumerate() {
+                if a != b {
+                    assert!(
+                        matches!(*a, IMAGE_BREAK_ID | IMAGE_END_ID) && *b == IMAGE_TOKEN_ID,
+                        "position {i}: {a} against {b}"
+                    );
+                }
+            }
         }
     }
 

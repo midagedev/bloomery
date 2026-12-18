@@ -88,13 +88,41 @@
 //! - `xstream_split_is_refused_by_name`: `BLOOMERY_XSTREAM=split` under the residency word stops
 //!   the server before it listens with the form refusal, whose text says the ring pass has no
 //!   form for the family's experts (FAIL-first by reading: the text is the body's own).
+//! After the NVMe servers, the images (`--mmproj <folder>`: the folder's own Pixtral tower, seated as a
+//! stage-card reserve the plan counts):
+//! - `tower_reserve_is_planned`: `--plan` with `--mmproj <folder>` exits 0 and plans fewer card experts
+//!   than `--plan` without it (the card holds the tower's weights and activations,
+//!   `card::of` bytes), and `--plan` on the folder alone drops the tower by name
+//!   (`vision_seat ... seat=not-loaded`, `vision::kept`: an auto-discovered tower that costs the
+//!   plan experts stays off); both under no expert cap.
+//! - `image_chat_answers_as_the_cli`: one chat with `tools/ref/vision/scenes/photo-toaster.png`
+//!   (an OpenAI `image_url` part) answers, greedy, the ids `generate_mistral5_image`'s path answers in
+//!   this process on the same plan: the tower (`Encoder::load_from` over the folder's consolidated
+//!   weights) first, dropped, then the placed model, the prompt as the template and tekken write it
+//!   (`mistral5_image_prompt`), the call to one id short with the rows at the span's positions
+//!   (`Body::prefill_media`) and the last id stepped, as the server feeds a prompt. Both hold
+//!   [`image::EXPERTS_CAP`] card experts (the server's plan carries the tower's reserve, so under the
+//!   recipe's cap its card holds fewer than the plain plan's), the same plan record, the server's
+//!   prompt the same number of tokens as the reference's ids.
+//! - `image_rows_decide_the_answer`: FAIL-first by reading, in the same run: the reference's prompt ids
+//!   with no rows (the `[IMG]` ids as text) answer other ids than with the rows.
 
-#[cfg(all(feature = "deepseek41", feature = "mistral5", feature = "checkpoint"))]
+#[cfg(all(
+    feature = "deepseek41",
+    feature = "mistral5",
+    feature = "checkpoint",
+    feature = "mistral5-chat"
+))]
 fn main() -> std::process::ExitCode {
     bloomery_gpu_gates::exit_with("gate_mistral5_serve", gate::run())
 }
 
-#[cfg(all(feature = "deepseek41", feature = "mistral5", feature = "checkpoint"))]
+#[cfg(all(
+    feature = "deepseek41",
+    feature = "mistral5",
+    feature = "checkpoint",
+    feature = "mistral5-chat"
+))]
 #[allow(
     dead_code,
     reason = "the shared clauses serve several gates; each takes the helpers it reads"
@@ -102,7 +130,21 @@ fn main() -> std::process::ExitCode {
 #[path = "shared/serve_gate.rs"]
 mod serve_gate;
 
-#[cfg(all(feature = "deepseek41", feature = "mistral5", feature = "checkpoint"))]
+#[cfg(all(
+    feature = "deepseek41",
+    feature = "mistral5",
+    feature = "checkpoint",
+    feature = "mistral5-chat"
+))]
+#[path = "shared/mistral5_image_prompt.rs"]
+mod image_prompt;
+
+#[cfg(all(
+    feature = "deepseek41",
+    feature = "mistral5",
+    feature = "checkpoint",
+    feature = "mistral5-chat"
+))]
 mod gate {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -218,6 +260,7 @@ mod gate {
         ok &= residency_lever_is_honoured(&c, &dir)?;
         ok &= residency_levers(&c, &dir, (&prompt, &body_ids, &shape))?;
         ok &= xstream_refusals(&c, &dir)?;
+        ok &= image::clauses(&c, &dir, &folder)?;
         serve_gate::finish(&c, ok)
     }
 
@@ -1010,5 +1053,300 @@ mod gate {
             reasoning.len()
         );
         Ok(held)
+    }
+    /// The image clauses (module doc).
+    mod image {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use bloomery_gpu::folder::Folder;
+        use bloomery_gpu::media::{MediaBody, MediaSpan};
+        use bloomery_gpu_gates::generate::Place;
+        use bloomery_gpu_gates::record;
+        use bloomery_gpu_gates::serve_client::{
+            SeatGate, Served, answered, base64, check, curl, greedy_chat, server_log,
+        };
+        use bloomery_gpu_gates::{GateError, model_file};
+        use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
+        use bloomery_gpu_vision::pixtral::Encoder;
+        use model::arch::mistral5::place::{plan_inputs, shipped_rank};
+        use serde_json::json;
+        use vision::Rgb8;
+        use vision::arch::pixtral::TokenLimits;
+        use vision::arch::pixtral::consolidated::{self, Consolidated};
+        use vision::arch::pixtral::mistral_common as mc;
+
+        use super::{CTX, LISTEN_POLLS, Shape};
+        use crate::image_prompt;
+
+        /// The photo of the image clauses, from the repository.
+        const IMAGE: &str = "../../tools/ref/vision/scenes/photo-toaster.png";
+
+        /// The question the chat asks beside the image.
+        const ASK: &str = "What is in this picture? Answer in one sentence.";
+
+        /// The ids the two answers are compared on: the model's think span opens the answer, so this is
+        /// the start of its reasoning about the picture.
+        const IDS: usize = 24;
+
+        /// The most card experts the image clauses' plans hold, all cards together
+        /// (`BLOOMERY_CARD_EXPERTS_CAP`): under what the plan with the tower's reserve holds
+        /// [derived: 6,720 at [`CTX`] without it, less the tower's 4.1 GB at about 3.3 MB an
+        /// expert, about 5,470], so the in-process body (no reserve) and the server (the reserve)
+        /// hold the same experts.
+        pub const EXPERTS_CAP: u64 = 4200;
+
+        pub fn clauses(
+            c: &super::serve_gate::Clauses,
+            dir: &Path,
+            folder: &Path,
+        ) -> Result<bool, GateError> {
+            let mut ok = tower_reserve_is_planned(c, dir, folder)?;
+            let d = dir.join("image");
+            std::fs::create_dir_all(&d)?;
+            let reference = match reference(folder, &d) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("the reference run: {e}");
+                    check(&mut ok, "image_rows_decide_the_answer", false);
+                    check(&mut ok, "image_chat_answers_as_the_cli", false);
+                    return Ok(ok);
+                }
+            };
+            check(
+                &mut ok,
+                "image_rows_decide_the_answer",
+                reference.with_rows != reference.without_rows,
+            );
+            ok &= image_chat_answers_as_the_cli(c, &d, folder, &reference)?;
+            Ok(ok)
+        }
+
+        /// `tower_reserve_is_planned` (module doc).
+        fn tower_reserve_is_planned(
+            c: &super::serve_gate::Clauses,
+            dir: &Path,
+            folder: &Path,
+        ) -> Result<bool, GateError> {
+            let mut ok = true;
+            let seat = SeatGate {
+                model: c.model,
+                kinds: c.kinds,
+            };
+            let ctx = CTX.to_string();
+            let mmproj = folder.to_str().ok_or("the folder's path is not UTF-8")?;
+            // No cap: the plan's own card experts, with and without the tower's reserve.
+            let uncapped = [(bloomery_levers::CARD_EXPERTS_CAP, None)];
+            let experts = |name: &str, args: &[&str]| -> Result<(bool, u64, String), GateError> {
+                let (status, log, text) = seat.plan_under((dir, name), folder, args, &uncapped)?;
+                let held = match log.first(&record::PLAN)? {
+                    Some(r) => r.u64("card_experts")?,
+                    None => 0,
+                };
+                Ok((status.success(), held, text))
+            };
+            let (plain_ok, plain, dropped) =
+                experts("image-plan-folder", &["--ctx", ctx.as_str()])?;
+            let (with_ok, with, _) = experts(
+                "image-plan-mmproj",
+                &["--ctx", ctx.as_str(), "--mmproj", mmproj],
+            )?;
+            println!(
+                "image plan at ctx {CTX}: the folder alone plans {plain} card experts (exit ok \
+                 {plain_ok}); with --mmproj {with} (exit ok {with_ok}), the tower costs {} experts",
+                plain.saturating_sub(with)
+            );
+            let named = dropped.contains("seat=not-loaded");
+            println!(
+                "image plan: the folder's own tower dropped by name on the plan alone: {named}"
+            );
+            check(
+                &mut ok,
+                "tower_reserve_is_planned",
+                plain_ok && with_ok && with > 0 && with < plain && named,
+            );
+            Ok(ok)
+        }
+
+        /// What the in-process run answers: its plan's shape, the ids of the prompt, the ids with the
+        /// image's rows and without them.
+        struct Reference {
+            shape: Shape,
+            prompt_ids: usize,
+            with_rows: Vec<u32>,
+            without_rows: Vec<u32>,
+        }
+
+        /// The image of [`IMAGE`] through the tower and the placed body in this process, as
+        /// `generate_mistral5_image` runs it: the tower first, then dropped, then the model; the
+        /// body's plan at [`EXPERTS_CAP`] card experts.
+        fn reference(folder: &Path, dir: &Path) -> Result<Reference, GateError> {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(IMAGE);
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let rgb = Rgb8::from_bytes(&bytes)?;
+            let (cols, rows) = mc::grid(rgb.width, rgb.height);
+            let tekken = image_prompt::tekken_of(folder)?;
+            let tok = tekken.tokenizer()?;
+            let ids = image_prompt::image_prompt(&tok, ASK, (cols, rows))?;
+            let span = mc::spans(&ids)?
+                .into_iter()
+                .next()
+                .ok_or("the prompt holds no image run")?;
+            println!(
+                "image: {}x{} -> grid {cols}x{rows}, {} tower rows, prompt {} ids",
+                rgb.width,
+                rgb.height,
+                span.at.len(),
+                ids.len()
+            );
+            std::fs::write(
+                dir.join("prompt_ids.json"),
+                serde_json::to_string(&ids).map_err(|e| format!("prompt ids: {e}"))?,
+            )?;
+            // Phase 1: the tower on the card, then off it.
+            let rows_bf16 = {
+                let hp = consolidated::hparams_of(folder)?;
+                let src = Consolidated::open(folder, &hp)?;
+                let (ctx, stream) = bloomery_gpu::capsync::fresh_stream(0)?;
+                let limits = TokenLimits::new(1, cols * rows)?;
+                let mut enc = Encoder::load_from(&ctx, &stream, hp, &src, limits)?;
+                let patches = mc::preprocess(&rgb)?;
+                let encoded = enc.encode(&patches)?;
+                stream.synchronize()?;
+                encoded.rows.buf().to_host_vec(&stream)?
+            };
+            // Phase 2: the placed model at the seat's plan, capped.
+            let levers = bloomery_levers::at_main(&[
+                bloomery_levers::CARD_BUDGET,
+                bloomery_levers::CARD_EXPERTS_CAP,
+                bloomery_levers::EXPERT_RANK,
+            ])?;
+            let opened = model_file::open_folder(folder)?;
+            let inputs = plan_inputs(&opened.header, PASS_ROWS)?;
+            let a = Place::A.on_host()?;
+            let machine = a.machine(None, None)?(inputs.model.layers);
+            let mut place = inputs.plan_levers(&levers)?;
+            if place.expert_rank.is_none() {
+                place.expert_rank = shipped_rank(&inputs.model)?.map(Arc::new);
+            }
+            place.card_experts_cap = Some(EXPERTS_CAP);
+            let plan = inputs.plan(&machine, CTX, &place)?;
+            let shape = Shape::of_log(&record::plan(a.name(), &machine, &plan).emit(true))?
+                .ok_or("the gate's own plan record reads back as no plan record")?;
+            println!("image body: plan {shape:?}");
+            let model = Folder::new(opened.header, opened.source);
+            let ctx = usize::try_from(CTX)?;
+            let mut m =
+                Body::open_placed(model, (&plan, &inputs), 0, levers.host(), (ctx, PASS_ROWS))?;
+            m.capture_step()?;
+            let n = ids.len();
+            let walk = |m: &mut bloomery_gpu::GpuModel<Body>| -> Result<Vec<u32>, GateError> {
+                let mut out = vec![m.step(&ids[n - 1..])?];
+                while out.len() < IDS {
+                    out.push(m.step(&out[out.len() - 1..])?);
+                }
+                Ok(out)
+            };
+            // As the server feeds a prompt: the call to one id short, the last id stepped.
+            Body::prefill_media(
+                &mut m,
+                &ids[..n - 1],
+                &[MediaSpan {
+                    at: span.at.clone(),
+                    rows: &rows_bf16,
+                }],
+            )?;
+            let with_rows = walk(&mut m)?;
+            m.reset()?;
+            Body::prompt_kept(&mut m, &ids[..n - 1])?;
+            let without_rows = walk(&mut m)?;
+            println!("image body: ids with the rows {with_rows:?}; without {without_rows:?}");
+            drop(m);
+            Ok(Reference {
+                shape,
+                prompt_ids: n,
+                with_rows,
+                without_rows,
+            })
+        }
+
+        /// `image_chat_answers_as_the_cli` (module doc): a server with `--mmproj <folder>` under the
+        /// same card experts answers the photo chat with the reference's ids.
+        fn image_chat_answers_as_the_cli(
+            c: &super::serve_gate::Clauses,
+            dir: &Path,
+            folder: &Path,
+            r: &Reference,
+        ) -> Result<bool, GateError> {
+            let mut ok = true;
+            let seat = SeatGate {
+                model: c.model,
+                kinds: c.kinds,
+            };
+            let ctx = CTX.to_string();
+            let mmproj = folder.to_str().ok_or("the folder's path is not UTF-8")?;
+            let (mut cmd, mut all) = seat.command(folder)?;
+            cmd.env(bloomery_levers::CARD_EXPERTS_CAP, EXPERTS_CAP.to_string());
+            all.extend(
+                ["--port", "0", "--ctx", ctx.as_str(), "--mmproj", mmproj].map(str::to_owned),
+            );
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            let mut s = Served::spawn_cmd(cmd, &all, dir)?;
+            let err_log = dir.join("server.err");
+            let addr = match s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1)) {
+                Ok(addr) => addr,
+                Err(e) => {
+                    println!("the image server never listened: {e}");
+                    check(&mut ok, "image_chat_answers_as_the_cli", false);
+                    return Ok(ok);
+                }
+            };
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(IMAGE);
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let body = greedy_chat(
+                &json!({ "messages": [{ "role": "user", "content": [
+                    { "type": "text", "text": ASK },
+                    { "type": "image_url", "image_url": {
+                        "url": format!("data:image/png;base64,{}", base64(&bytes)) } },
+                ] }] }),
+                IDS,
+            );
+            let asked = curl(
+                &format!("http://{addr}/v1/chat/completions"),
+                Some(&body),
+                false,
+            );
+            println!("image server stopped: {}", s.stop()?);
+            let (st, text) = asked?;
+            std::fs::write(dir.join("image_chat.json"), &text)?;
+            let log = server_log(&err_log, c.kinds)?;
+            let seated = log.first(&record::VISION)?.is_some();
+            let served_shape = Shape::of_log(&std::fs::read_to_string(&err_log)?)?;
+            let same_plan = served_shape.as_ref() == Some(&r.shape);
+            let reply = match answered(st, &text) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    println!("image chat: {e}");
+                    check(&mut ok, "image_chat_answers_as_the_cli", false);
+                    return Ok(ok);
+                }
+            };
+            println!(
+                "image chat: the tower's vision record {seated}; the server's plan {served_shape:?}, the \
+                 reference's {:?}, the same {same_plan}; prompt {} tokens (the reference's {} ids); ids \
+                 {:?}; the reference {:?}",
+                r.shape, reply.prompt, r.prompt_ids, reply.ids, r.with_rows
+            );
+            check(
+                &mut ok,
+                "image_chat_answers_as_the_cli",
+                seated
+                    && same_plan
+                    && reply.prompt == u64::try_from(r.prompt_ids)?
+                    && reply.ids == r.with_rows,
+            );
+            Ok(ok)
+        }
     }
 }

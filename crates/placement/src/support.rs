@@ -1147,7 +1147,7 @@ pub const ROWS: &[Row] = &[
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "ChatSurface::read("),
-        images: missing("the seat names no projector (Family::PROJECTORS is empty), so it takes no --mmproj"),
+        images: at("crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs", "const PROJECTORS: &'static [&'static str] = &[vision"),
         prompt_cache: missing(HYBRID_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
         cache_file: missing(NO_CACHE_FILE),

@@ -205,6 +205,28 @@ pub fn hparams(params: &Json) -> Result<Hparams, VisionError> {
     })
 }
 
+/// The parsed `params.json` of the checkpoint folder `dir`.
+fn params_of(dir: &Path) -> Result<Json, VisionError> {
+    let at = dir.join("params.json");
+    let bytes = std::fs::read(&at).map_err(|e| bad(&at.display().to_string(), e.to_string()))?;
+    serde_json::from_slice(&bytes).map_err(|e| bad(&at.display().to_string(), e.to_string()))
+}
+
+/// Whether the checkpoint folder `dir` declares an image tower: a `params.json` whose
+/// `vision_encoder` is an object. A directory with no `params.json` (a GGUF split's) or a text-only
+/// cut (`vision_encoder` null or absent) declares none.
+#[must_use]
+pub fn declares_tower(dir: &Path) -> bool {
+    params_of(dir)
+        .ok()
+        .is_some_and(|p| matches!(p.get("vision_encoder"), Some(Json::Object(_))))
+}
+
+/// [`hparams`] of the `params.json` in the checkpoint folder `dir`.
+pub fn hparams_of(dir: &Path) -> Result<Hparams, VisionError> {
+    hparams(&params_of(dir)?)
+}
+
 /// The checkpoint's name of a tensor of [`super::names`], `None` for a name the tower has no
 /// tensor under (the `[IMG_BREAK]` row, which is not a tensor of the checkpoint).
 #[must_use]
@@ -391,12 +413,24 @@ impl Consolidated {
 
     /// The `[IMG_BREAK]` row: row [`IMAGE_BREAK_ID`] of the text embedding, bf16.
     pub fn img_break(&self) -> Result<Vec<u16>, VisionError> {
+        self.embedding_row(IMAGE_BREAK_ID)
+    }
+
+    /// The `[IMG_END]` row: row [`IMAGE_END_ID`] of the text embedding, bf16. The image's last
+    /// position keeps the text model's own embedding of it (`mistral_common::spans`), which a
+    /// serve seat that takes the whole span as rows appends to the tower's.
+    pub fn img_end(&self) -> Result<Vec<u16>, VisionError> {
+        self.embedding_row(IMAGE_END_ID)
+    }
+
+    /// Row `id` of the text embedding table, bf16.
+    fn embedding_row(&self, id: u32) -> Result<Vec<u16>, VisionError> {
         let emb = self
             .folder
             .raw(EMBEDDING)
             .map_err(|e| tensor_err(EMBEDDING, e.to_string()))?;
         let width = self.hp.out_dim;
-        let at = IMAGE_BREAK_ID as usize * width * 2;
+        let at = id as usize * width * 2;
         Ok(bf16_bits(&emb.bytes[at..at + width * 2]))
     }
 }
