@@ -322,6 +322,14 @@ check-recipes:
 affected BASE='origin/main' *ARGS:
     python3 tools/verify.py changed {{BASE}} {{ARGS}}
 
+# Mistral 5 Nano's `*` sublayer on the card (gate_mistral5_attn's doc): the 4-head FP8 indexer (key append, score, top-k) and the sparse MQA attention over
+# the listed rows, q8_0 K/V planes, at Nano's shapes with the hidden size cut to 64, against the host layer `model::arch::mistral5::attn` run live over the
+# fixture's seeded rows: the e4m3 codec and scale tables, the index-key rows' digest, the q8_0 planes, the step form and the prompt form at the fixture's
+# rows (scores, list, attention, output), the token's own projections on the card, the f16 planes' entry, the faults. [predicted wall: the run ~5 s
+# (host rule ~2 s, ~900 launches), ~4 min incremental build; no timing lease]
+gate-gpu-mistral5-attn:
+    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_mistral5_attn && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_attn'
+
 # `[group('v41-load')]`: 바이너리가 V4.1 전체를 적재하는(body::open — 호스트 세트 populate) 레시피. 지워진 tools/gate-batch.sh(eae0d60f2)가 한 레인(A)에 차례로 세웠다.
 # GPU 게이트 바이너리는 tools/gpu-gate.sh 아래에서 카드마다 하나인 게이트 락에 줄을 선다(빌드는 병렬, 실행만 직렬).
 # 게이트 하나가 모델을 12 GB 올리므로 둘이 같은 카드에 겹치면 OOM이다. 시간 러너의 임대(/root/bloomery-cpu.lock)와는

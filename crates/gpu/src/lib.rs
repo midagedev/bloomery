@@ -78,6 +78,7 @@ pub mod hybrid;
 pub mod imatrix;
 pub mod index_key;
 pub mod indexer;
+pub mod indexer_fp8;
 pub mod iq;
 pub mod iq_quant;
 pub mod iq_sel;

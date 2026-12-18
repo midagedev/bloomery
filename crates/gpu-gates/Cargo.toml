@@ -595,6 +595,10 @@ name = "gate_musespark_e2e"
 required-features = ["gpu"]
 
 [[bin]]
+name = "gate_mistral5_attn"
+required-features = ["gpu"]
+
+[[bin]]
 name = "gate_mistrallarge4_e2e"
 required-features = ["mistrallarge4"]
 

@@ -95,6 +95,12 @@
 //! `_p4` entries at count `n`, and every head's arithmetic is theirs; the gate
 //! holds the two bodies to the same bits there.
 //!
+//! The `_p16_sel` entries (`gqa_flash_seg_mma_256_p16_sel` and its `_q8` twin,
+//! reached through [`FlashGqaKernels::enqueue_pass_256_p16_sel`]) are
+//! `seg_mma_ps` at [`PACK_16`] and [`HEAD_256`] over the same listed walk:
+//! sixteen warps a block, no pad row in the query tile, the same merge. A
+//! group of sixteen with one key head is Mistral 5's attention layer.
+//!
 //! The `_p16_blocks` entry ([`FlashGqaKernels::enqueue_pass_p16_blocks`]) is
 //! the `_p12_sel` body at [`HEAD`] over block ids: a key head's own list of
 //! [`LISTED_BLOCK`]-position blocks (`BlockListed`) in place of one list of
@@ -204,7 +210,7 @@ use crate::flash::{
 };
 use crate::flash_gqa_prefill::{OutGate, SigmoidGate, Ungated};
 use crate::launch_u32;
-use crate::rope_neox::q8_plane_lens;
+use crate::rope_neox::{q8_block_warp, q8_plane_lens};
 use crate::seq_rows::{SEQ_WORDS, SeqRows};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::float::{add_rn_f32, mul_rn_f32};
@@ -5498,6 +5504,263 @@ mod flash_gqa_kernels {
         };
     }
 
+    /// [`gqa_flash_seg_mma_256_p12_sel`] at `PACK_16` (`seg_mma_ps` with the
+    /// listed walk): one block of sixteen warps a (row, key head, segment),
+    /// the key head's sixteen query heads filling the 16-row query tile
+    /// (`PAD_16 = 0`), so a tile of keys is staged once for the whole group.
+    /// Mistral 5's attention layers are this shape (16 query heads of 256 on
+    /// one key/value head); every step is the `_p12_sel` entry's, the list,
+    /// the counts and the faults included.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        requires = (
+            n_sel.len() >= m,
+            list.len() >= m * width,
+            segs >= 1,
+            q.len() >= m * n_kv * 16 * 256,
+            kc.len() >= n_kv * ctx * 256,
+            vc.len() >= n_kv * ctx * 256,
+            part_v.len() >= m * n_kv * 16 * segs * 256,
+            part_ms.len() >= m * n_kv * 16 * segs * 2
+        )
+    )]
+    pub fn gqa_flash_seg_mma_256_p16_sel(
+        q: &[f32],
+        kc: &[u16],
+        vc: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        segs: u32,
+        seg_keys: u32,
+        m: u32,
+        fault: FaultSink,
+        part_v: DisjointSlice<f32>,
+        part_ms: DisjointSlice<f32>,
+    ) {
+        static mut QT: SharedArray<u32, { MMA_ROWS * MMA_ROW_W_256 }> = SharedArray::UNINIT;
+        static mut KT: SharedArray<u32, { KEY_TILE * MMA_ROW_W_256 }> = SharedArray::UNINIT;
+        static mut VS: SharedArray<u64, { KEY_TILE * ROW_QWORDS_256 }> = SharedArray::UNINIT;
+        static mut WS: SharedArray<f32, { PACK_16 * KEY_TILE }> = SharedArray::UNINIT;
+
+        let walk = Listed {
+            list,
+            width: width as usize,
+            fault,
+        };
+        // SAFETY: each `static mut` above is this block's own shared
+        // allocation, sized for HEAD_256 and PACK_16; the raw form reaches it
+        // without a reference. The launch contract is `seg_mma_ps`'s at
+        // HEAD_256 and one pack of PACK_16 heads per key head, with the
+        // list's.
+        unsafe {
+            seg_mma_ps::<_, _, HEAD_256, QW_256, PACK_16, PAD_16>(
+                walk,
+                q,
+                F16Kv { k: kc, v: vc },
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                segs,
+                seg_keys,
+                m,
+                1,
+                part_v,
+                part_ms,
+                SharedArray::as_raw_mut_ptr(&raw mut QT),
+                SharedArray::as_raw_mut_ptr(&raw mut KT),
+                SharedArray::as_raw_mut_ptr(&raw mut VS),
+                SharedArray::as_raw_mut_ptr(&raw mut WS),
+            )
+        };
+    }
+
+    /// [`gqa_flash_seg_mma_256_p16_sel`] over the Q8_0 cache (`seg_mma_ps`
+    /// over [`Q8Kv`]): the tiles hold the dequantized f16, as
+    /// [`gqa_flash_seg_mma_256_p12_sel_q8`]'s do.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        requires = (
+            n_sel.len() >= m,
+            list.len() >= m * width,
+            segs >= 1,
+            q.len() >= m * n_kv * 16 * 256,
+            kq.len() >= n_kv * ctx * 64,
+            kd.len() >= n_kv * ctx * 8,
+            vq.len() >= n_kv * ctx * 64,
+            vd.len() >= n_kv * ctx * 8,
+            part_v.len() >= m * n_kv * 16 * segs * 256,
+            part_ms.len() >= m * n_kv * 16 * segs * 2
+        )
+    )]
+    pub fn gqa_flash_seg_mma_256_p16_sel_q8(
+        q: &[f32],
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        segs: u32,
+        seg_keys: u32,
+        m: u32,
+        fault: FaultSink,
+        part_v: DisjointSlice<f32>,
+        part_ms: DisjointSlice<f32>,
+    ) {
+        static mut QT: SharedArray<u32, { MMA_ROWS * MMA_ROW_W_256 }> = SharedArray::UNINIT;
+        static mut KT: SharedArray<u32, { KEY_TILE * MMA_ROW_W_256 }> = SharedArray::UNINIT;
+        static mut VS: SharedArray<u64, { KEY_TILE * ROW_QWORDS_256 }> = SharedArray::UNINIT;
+        static mut WS: SharedArray<f32, { PACK_16 * KEY_TILE }> = SharedArray::UNINIT;
+
+        let walk = Listed {
+            list,
+            width: width as usize,
+            fault,
+        };
+        // SAFETY: each `static mut` above is this block's own shared
+        // allocation, sized for HEAD_256 and PACK_16; the raw form reaches it
+        // without a reference. The launch contract is `seg_mma_ps`'s at
+        // HEAD_256 and one pack of PACK_16 heads per key head over the four
+        // Q8_0 planes, with the list's.
+        unsafe {
+            seg_mma_ps::<_, _, HEAD_256, QW_256, PACK_16, PAD_16>(
+                walk,
+                q,
+                Q8Kv { kq, kd, vq, vd },
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                segs,
+                seg_keys,
+                m,
+                1,
+                part_v,
+                part_ms,
+                SharedArray::as_raw_mut_ptr(&raw mut QT),
+                SharedArray::as_raw_mut_ptr(&raw mut KT),
+                SharedArray::as_raw_mut_ptr(&raw mut VS),
+                SharedArray::as_raw_mut_ptr(&raw mut WS),
+            )
+        };
+    }
+
+    /// Appends `m` tokens' key and value rows of one key head (`k`, `v`:
+    /// `[m][256]` f32, token-major, as the projections' token-major output
+    /// holds them) to the Q8_0 planes at cache row `pos[t]`: block `t` is
+    /// token `t`, warps `0..8` its key's eight 32-value blocks and warps
+    /// `8..16` its value's, each through [`q8_block_warp`] — the engine's one
+    /// Q8_0 quantizer, so a row is the bits `head_norm_neox_append_256_q8`
+    /// would write for the same values. No norm and no rotation: a NoPE
+    /// layer's rows are its projections'. A position at or past `ctx` stores
+    /// nothing and raises [`FaultSite::CachePos`]; a block holding a
+    /// non-finite value is stored as NaN scale and zero codes with
+    /// [`FaultSite::KvQuant`] raised.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        requires = (
+            k.len() >= m * 256,
+            v.len() >= m * 256,
+            pos.len() >= m,
+            kq.len() >= ctx * 64,
+            kd.len() >= ctx * 8,
+            vq.len() >= ctx * 64,
+            vd.len() >= ctx * 8
+        )
+    )]
+    pub fn gqa_kv_append_256_q8(
+        k: &[f32],
+        v: &[f32],
+        pos: &[u32],
+        ctx: u32,
+        m: u32,
+        fault: FaultSink,
+        mut kq: DisjointSlice<u32>,
+        mut kd: DisjointSlice<u16>,
+        mut vq: DisjointSlice<u32>,
+        mut vd: DisjointSlice<u16>,
+    ) {
+        let t = thread::blockIdx_x() as usize;
+        if t >= m as usize {
+            return; // block-uniform
+        }
+        let tid = thread::threadIdx_x() as usize;
+        // SAFETY: t < m <= pos.len() by the launch contract.
+        let p = unsafe { *pos.get_unchecked(t) } as usize;
+        if p >= ctx as usize {
+            if tid == 0 {
+                fault.raise(FaultSite::CachePos);
+            }
+            return; // block-uniform
+        }
+        let w = tid / 32;
+        let lane = warp::lane_id() as usize;
+        if w < 8 {
+            let b = 32 * w;
+            // SAFETY: t·256 + b + lane < m·256 <= k.len(); row p < ctx and
+            // the block (p, b) is this warp's alone (no other warp of any
+            // block names row p: the caller's positions are distinct), all 32
+            // lanes call together.
+            unsafe {
+                q8_block_warp(
+                    *k.get_unchecked(t * 256 + b + lane),
+                    b,
+                    p,
+                    256,
+                    lane,
+                    &mut kq,
+                    &mut kd,
+                    fault,
+                );
+            }
+        } else {
+            let b = 32 * (w - 8);
+            // SAFETY: as the key's, over the value planes.
+            unsafe {
+                q8_block_warp(
+                    *v.get_unchecked(t * 256 + b + lane),
+                    b,
+                    p,
+                    256,
+                    lane,
+                    &mut vq,
+                    &mut vd,
+                    fault,
+                );
+            }
+        }
+    }
+
     /// [`gqa_flash_seg_mma_256_p12_sel`]'s body at [`HEAD`] with block lists
     /// (`seg_mma_ps` at [`PACK_16`] over [`BlockListed`]), one block of sixteen
     /// warps a (row, key head, segment): the key head's sixteen query heads fill
@@ -6568,6 +6831,23 @@ pub struct GqaSelArgs<'a> {
     pub gate: Option<&'a DeviceBuffer<f32>>,
 }
 
+/// [`FlashGqaKernels::enqueue_kv_append_256_q8`]'s arguments: `m` tokens' key
+/// and value rows `[m][256]` (`k`, `v`), the cache row of each (`pos`, `m`
+/// words), the cache's rows `ctx`, and the four Q8_0 planes of one key head
+/// ([`q8_plane_lens`] at [`HEAD_256`], 1, `ctx`).
+pub struct KvAppendQ8Args<'a> {
+    pub k: &'a DeviceBuffer<f32>,
+    pub v: &'a DeviceBuffer<f32>,
+    pub pos: &'a DeviceBuffer<u32>,
+    pub ctx: usize,
+    pub m: usize,
+    pub fault: FaultSink,
+    pub kq: &'a mut DeviceBuffer<u32>,
+    pub kd: &'a mut DeviceBuffer<u16>,
+    pub vq: &'a mut DeviceBuffer<u32>,
+    pub vd: &'a mut DeviceBuffer<u16>,
+}
+
 /// [`FlashGqaKernels::enqueue_pass_256_p12_sel_seqs`]' arguments: those of
 /// [`GqaSelArgs`] over every sequence's rows without the cache planes, which
 /// each sequence's [`KvSeq`] gives its rows.
@@ -6908,11 +7188,30 @@ pub(crate) fn check_listed_256(
     a: &GqaListArgs<'_>,
     n_head: usize,
 ) -> Result<usize, GpuError> {
+    check_listed_256_groups(what, a, n_head, &SEL_GROUPS)
+}
+
+/// The key-head groups the `_p12_sel` entries and their prefill twin serve:
+/// [`PACK_8`] and [`PACK_12`] query heads in one block.
+const SEL_GROUPS: [usize; 2] = [PACK_8, PACK_12];
+
+/// The one group [`FlashGqaKernels::enqueue_pass_256_p16_sel`] serves:
+/// [`PACK_16`], Mistral 5's 16 query heads of 256 on one key head.
+const SEL_GROUPS_P16: [usize; 1] = [PACK_16];
+
+/// [`check_listed_256`] over the groups `groups` a launch serves.
+fn check_listed_256_groups(
+    what: &'static str,
+    a: &GqaListArgs<'_>,
+    n_head: usize,
+    groups: &[usize],
+) -> Result<usize, GpuError> {
     let segs = check_listed_rows_256(
         what,
         (a.q, a.list, a.n_sel, a.y),
         (a.n_kv, a.ctx, a.m, a.width),
         n_head,
+        groups,
     )?;
     a.kv.check_lens(what, HEAD_256, a.n_kv, a.ctx)?;
     Ok(segs)
@@ -6931,6 +7230,7 @@ fn check_listed_rows_256(
     ),
     (n_kv, ctx, m, width): (usize, usize, usize, usize),
     n_head: usize,
+    groups: &[usize],
 ) -> Result<usize, GpuError> {
     if n_kv == 0 || ctx == 0 || m == 0 || width == 0 {
         return Err(GpuError::shape(
@@ -6941,12 +7241,12 @@ fn check_listed_rows_256(
             ),
         ));
     }
-    if n_head != n_kv * PACK_12 && n_head != n_kv * PACK_8 {
+    if !groups.iter().any(|g| n_head == n_kv * g) {
         return Err(GpuError::shape(
             what,
             format!(
-                "the kernel takes a key head's {PACK_8} or {PACK_12} query heads in one block, so \
-                 the group must be {PACK_8} or {PACK_12}; got {n_head} heads over {n_kv}"
+                "the kernel takes a key head's query heads in one block, so the group must be one \
+                 of {groups:?}; got {n_head} heads over {n_kv}"
             ),
         ));
     }
@@ -7584,7 +7884,8 @@ impl FlashGqaKernels {
     /// row `t` attends the cache rows `list[t·width .. t·width + n_sel[t]]`
     /// (ascending, as `qsa`'s top-k writes them), `n_head` query heads over
     /// `args.attn.n_kv` in blocks of [`PACK_12`] — one block a key head, so
-    /// `n_head` must be `args.attn.n_kv · 12` (refused by name otherwise) — the
+    /// `n_head` must be `args.attn.n_kv · 12` (or `· 8`, the `p8` entries;
+    /// refused by name otherwise) — the
     /// segments cut over list positions: [`listed_segments`]`(width)` of them,
     /// so `args.part_v` is [`listed_partials_v_len_256`] and `args.part_ms`
     /// [`listed_partials_ms_len`] at `(m, n_head, width)`. The segment pass
@@ -7607,14 +7908,55 @@ impl FlashGqaKernels {
         args: GqaSelArgs<'_>,
         n_head: usize,
     ) -> Result<(), GpuError> {
-        let what = "flash_gqa::enqueue_256_p12_sel";
+        self.enqueue_listed_pass_256(
+            stream,
+            "flash_gqa::enqueue_256_p12_sel",
+            &SEL_GROUPS,
+            args,
+            n_head,
+        )
+    }
+
+    /// [`FlashGqaKernels::enqueue_pass_256_p12_sel`] at one key head's
+    /// [`PACK_16`] query heads: `n_head` must be `args.attn.n_kv · 16`
+    /// ([`PACK_16`] warps filling the 16-row `mma` tile: Mistral 5's 16 heads
+    /// of 256 on one key head; refused by name otherwise). The segment pass
+    /// `gqa_flash_seg_mma_256_p16_sel` (or `_q8` over a q8_0 cache) and
+    /// `gqa_flash_merge_256` over the lists: two launches, with that launch's
+    /// partials, faults and gate. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_pass_256_p16_sel(
+        &self,
+        stream: &CudaStream,
+        args: GqaSelArgs<'_>,
+        n_head: usize,
+    ) -> Result<(), GpuError> {
+        self.enqueue_listed_pass_256(
+            stream,
+            "flash_gqa::enqueue_256_p16_sel",
+            &SEL_GROUPS_P16,
+            args,
+            n_head,
+        )
+    }
+
+    /// The listed pass the `_p12_sel` and `_p16_sel` launchers share: `groups`
+    /// are the key-head groups the caller serves, and its name `what` heads
+    /// every refusal.
+    fn enqueue_listed_pass_256(
+        &self,
+        stream: &CudaStream,
+        what: &'static str,
+        groups: &[usize],
+        args: GqaSelArgs<'_>,
+        n_head: usize,
+    ) -> Result<(), GpuError> {
         let GqaSelArgs {
             attn,
             part_v,
             part_ms,
             gate,
         } = args;
-        let segs = check_listed_256(what, &attn, n_head)?;
+        let segs = check_listed_256_groups(what, &attn, n_head, groups)?;
         let GqaListArgs {
             q,
             kv,
@@ -7670,7 +8012,23 @@ impl FlashGqaKernels {
                     seg_keys, m, fault, part_v, part_ms,
                 )?;
             }
-            _ => unreachable!("check_listed_256 admitted only PACK_8 and PACK_12"),
+            (PACK_16, CachePlanes::F16 { kc, vc }) => {
+                let cfg = LaunchConfig1D::new(grid, THREADS_P16_U32, 0);
+                let prep = self.module.prepare_gqa_flash_seg_mma_256_p16_sel(cfg)?;
+                self.module.gqa_flash_seg_mma_256_p16_sel(
+                    stream, &prep, q, kc, vc, list, n_sel, scale, n_kv, ctx, width, segs, seg_keys,
+                    m, fault, part_v, part_ms,
+                )?;
+            }
+            (PACK_16, CachePlanes::Q8 { kq, kd, vq, vd }) => {
+                let cfg = LaunchConfig1D::new(grid, THREADS_P16_U32, 0);
+                let prep = self.module.prepare_gqa_flash_seg_mma_256_p16_sel_q8(cfg)?;
+                self.module.gqa_flash_seg_mma_256_p16_sel_q8(
+                    stream, &prep, q, kq, kd, vq, vd, list, n_sel, scale, n_kv, ctx, width, segs,
+                    seg_keys, m, fault, part_v, part_ms,
+                )?;
+            }
+            _ => unreachable!("check_listed_256_groups admitted only PACK_8, PACK_12 and PACK_16"),
         }
         self.merge_256_sel(
             stream,
@@ -7680,6 +8038,59 @@ impl FlashGqaKernels {
             fault,
             y,
         )
+    }
+
+    /// Enqueue `gqa_kv_append_256_q8` (see the kernel): `m` tokens' key and
+    /// value rows of one key head at the cache rows `a.pos` names, into the
+    /// Q8_0 planes of [`q8_plane_lens`] at [`HEAD_256`] and one key head. One
+    /// launch for the whole batch. Refused before the launch: no token or row,
+    /// short `k`, `v`, `pos` or planes. Asynchronous, allocation-free,
+    /// capturable.
+    pub fn enqueue_kv_append_256_q8(
+        &self,
+        stream: &CudaStream,
+        a: KvAppendQ8Args<'_>,
+    ) -> Result<(), GpuError> {
+        let what = "flash_gqa::enqueue_kv_append_256_q8";
+        let KvAppendQ8Args {
+            k,
+            v,
+            pos,
+            ctx,
+            m,
+            fault,
+            kq,
+            kd,
+            vq,
+            vd,
+        } = a;
+        if m == 0 || ctx == 0 {
+            return Err(GpuError::shape(
+                what,
+                format!("need m and ctx >= 1, got m={m} ctx={ctx}"),
+            ));
+        }
+        let (words, scales) = q8_plane_lens(HEAD_256, 1, ctx);
+        crate::short(
+            what,
+            &[
+                ("k", k.len(), m * HEAD_256),
+                ("v", v.len(), m * HEAD_256),
+                ("pos", pos.len(), m),
+                ("kq", kq.len(), words),
+                ("kd", kd.len(), scales),
+                ("vq", vq.len(), words),
+                ("vd", vd.len(), scales),
+            ],
+        )?;
+        let grid = launch_u32(what, "m", m)?;
+        let ctx = launch_u32(what, "ctx", ctx)?;
+        let prep = self
+            .module
+            .prepare_gqa_kv_append_256_q8(LaunchConfig1D::new(grid, THREADS_P16_U32, 0))?;
+        self.module
+            .gqa_kv_append_256_q8(stream, &prep, k, v, pos, ctx, grid, fault, kq, kd, vq, vd)?;
+        Ok(())
     }
 
     /// [`FlashGqaKernels::enqueue_pass_256_p12_sel`]'s f16 pass over several
@@ -7716,8 +8127,13 @@ impl FlashGqaKernels {
         } = args;
         let table = kv_seqs(what, seqs, n_kv * ctx * HEAD_256, 0)?;
         let m = table.rows();
-        let segs =
-            check_listed_rows_256(what, (q, list, n_sel, &*y), (n_kv, ctx, m, width), n_head)?;
+        let segs = check_listed_rows_256(
+            what,
+            (q, list, n_sel, &*y),
+            (n_kv, ctx, m, width),
+            n_head,
+            &SEL_GROUPS,
+        )?;
         check_sel_partials(what, (&*part_v, &*part_ms, gate), (m, n_head, width))?;
         let group = n_head / n_kv;
         let grid = launch_u32(what, "grid", m * n_kv * segs)?;

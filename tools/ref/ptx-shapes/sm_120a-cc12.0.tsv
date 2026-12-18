@@ -341,6 +341,12 @@ generate_ds41 gqa_flash_seg_mma 0 0
 generate_ds41 gqa_flash_seg_mma_256 0 0
 generate_ds41 gqa_flash_seg_mma_256_p12_sel 0 0
 generate_ds41 gqa_flash_seg_mma_256_p12_sel_q8 0 0
+# PIN(2026-12-18): the five Mistral 5 attention entries (crates/gpu/src/indexer_fp8.rs: m5_index_key_append, m5_indexer_score; crates/gpu/src/flash_gqa.rs: gqa_flash_seg_mma_256_p16_sel, _q8, gqa_kv_append_256_q8): 0/0 measured on this arch (scan of gate_mistral5_attn, ptxas 13.3.73, sm_120a, JIT on an RTX 5090 with CUDA 13.4: spill 0, jit_local 0, depot no).
+generate_ds41 gqa_flash_seg_mma_256_p16_sel 0 0
+generate_ds41 gqa_flash_seg_mma_256_p16_sel_q8 0 0
+generate_ds41 gqa_kv_append_256_q8 0 0
+generate_ds41 m5_index_key_append 0 0
+generate_ds41 m5_indexer_score 0 0
 generate_ds41 gqa_flash_seg_mma_256_p12_sel_seqs 0 0
 generate_ds41 gqa_flash_seg_mma_256_p4 0 0
 generate_ds41 gqa_flash_seg_mma_256_p4_q8 0 0
