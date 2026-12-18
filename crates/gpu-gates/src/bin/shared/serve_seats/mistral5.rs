@@ -8,18 +8,24 @@
 //! the common owner loads it from its located header and part source; the folder's header carries
 //! the row's chat template (`models::mistral5::CHAT_TEMPLATE`), which a GGUF without one is served
 //! too ([`Family::TEMPLATE`]). The plan takes the family's shipped router rank where the levers
-//! name none and it fits the model ([`Family::plan_levers`]), as `generate_mistral5` does. The
-//! body keeps every expert where the plan put it for its life unless `BLOOMERY_RESIDENCY` names
-//! the common machine (`mid-p<P>-s<S>`, on the folder in place and on a `.gguf`): the machine is
-//! asked for and never a default ([`Family::RESIDENCY_UNSET_RUNS`] false, so unset records no
-//! `residency lever` and loads `off`), and `BLOOMERY_XSTREAM` then reads by the common rule
-//! (`shared/xstream_rule.rs`, [`Family::xstream`]): each prompt unit's pick moves the host experts
-//! its rows route most into the card's stacks (`admit`), `split` is refused by name (the ring pass
-//! has no form for the family's clamped relu² experts) and the unset rule falls back to `admit`.
-//! A prompt runs as the pass's units (`app::arch::mistral5`), and each call takes a checkpoint of
-//! every GDP block's conv ring and recurrent state at its start and its end, so a request that
-//! extends the last prompt goes back to its end and feeds the rest
-//! (`bloomery_gpu_mistral5::body::seat`).
+//! name none and it fits the model ([`Family::plan_levers`]), as `generate_mistral5` does. With
+//! `BLOOMERY_RESIDENCY` unset the seat runs the common machine as `generate_mistral5 --placed`
+//! does (`shared/mistral5_levers.rs`; the body's own unset rule is
+//! `gpu_mistral5::body::placed::{residency_at, xstream_word}`): the serving word `mid-p0-s1` by
+//! the common pair rule (`tiered::residency_pick`, which ends in the same `residency::at_plan`
+//! the CLI's pick does: no host expert to move, no room on the card, no churn pool the host holds
+//! turn it `off`), on the folder in place and on a `.gguf`, the `residency lever` record saying
+//! `place` where the plan keeps the word. `BLOOMERY_RESIDENCY=off` keeps every expert where the
+//! plan put it for the load's life, and a word set is the word set. `BLOOMERY_XSTREAM` reads by the common rule
+//! (`shared/xstream_rule.rs`, [`Family::xstream`]): each prompt unit's pick moves the host
+//! experts its rows route most into the card's stacks (`admit`), `split` is refused by name (the
+//! ring pass has no form for the family's clamped relu² experts) and the unset rule falls back to
+//! `admit` beside a machine and ends at `off` beside none. The seat has no `--prefill` and loads
+//! passes of `PASS_ROWS` rows (`Body::open_placed`), so the CLI's `off` at passes of one row and
+//! beside its bit-for-bit checks has no seat counterpart. A prompt runs as the pass's units
+//! (`app::arch::mistral5`), and each call takes a checkpoint of every GDP block's conv ring and
+//! recurrent state at its start and its end, so a request that extends the last prompt goes back
+//! to its end and feeds the rest (`bloomery_gpu_mistral5::body::seat`).
 //!
 //! Images: the folder holds the Pixtral tower (`params.json`'s `vision_encoder`, 3.34 GB of
 //! consolidated bf16 weights), so `--mmproj <folder>` (or the folder of `-m` itself, which the seat
@@ -108,12 +114,6 @@ impl Family for Mistral5 {
     const FAMILY: &'static str = "mistral5";
     const SERVES: &'static str = model::arch::mistral5::ARCH;
 
-    /// The machine runs where `BLOOMERY_RESIDENCY` names it and never by default: no row yet
-    /// measures it safe on the folder load with no lever set, so unset stays `off`, as every load
-    /// did before the seat read the word. Deleting this line turns the common rule's serving word
-    /// on.
-    const RESIDENCY_UNSET_RUNS: bool = false;
-
     /// The row's chat template, for a model that carries none: a folder's header carries it.
     const TEMPLATE: Option<&'static str> = Some(CHAT_TEMPLATE);
 
@@ -133,10 +133,12 @@ impl Family for Mistral5 {
     }
 
     /// The stream by the common rule once the load is open: `BLOOMERY_XSTREAM` as set, unset what
-    /// the rule picks for the plan (`admit` at `--place a` beside a residency, `off` without
-    /// one: the machine is not a default here, so unset is `off`), the `xstream=` line naming
-    /// why. The body refuses `split` in the form refusal the rule answers with `admit`, and
-    /// refuses `admit` or `split` with no residency machine by name.
+    /// the rule picks for the plan (`admit` at `--place a` beside a residency, which the unset
+    /// `BLOOMERY_RESIDENCY` resolves to the serving word where the plan keeps it, and `off`
+    /// where the plan turned the word `off`), the `xstream=` line naming why. The same words as
+    /// `shared/mistral5_levers.rs`'s `xstream_word` at passes of more than one row. The body
+    /// refuses `split` in the form refusal the rule answers with `admit`, and refuses `admit` or
+    /// `split` with no residency machine by name.
     fn xstream(
         m: &mut GpuModel<Body>,
         set: Option<&str>,
