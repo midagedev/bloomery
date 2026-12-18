@@ -99,7 +99,7 @@ pub const BIAS_HALF_WIDTH: f32 = 0.05;
 pub const STEM: &str = "hy4-fixture";
 
 /// The real first shard `verify` opens when none is named: the profile's file.
-pub const DEFAULT_MODEL: &str = "/models/Hy4-flash-GGUF/Hy4-flash-Q4_K_M-00001-of-00002.gguf";
+pub const DEFAULT_MODEL: &str = "/data/models/Hy4-flash-GGUF/Hy4-flash-Q4_K_M-00001-of-00002.gguf";
 
 const ARCH: &str = super::ARCH;
 

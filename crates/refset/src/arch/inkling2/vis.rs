@@ -18,7 +18,7 @@ use crate::clefvis::{Kind, Profile, ProjectorKind, vis_families};
 use crate::family::{Build, Family, Identity};
 
 /// The projector every Inkling 2 Mini image-input set is dumped with: the Mini's bf16 mmproj beside its text file.
-pub const MMPROJ: &str = "/models/Inkling-2-Mini-GGUF/mmproj-BF16.gguf";
+pub const MMPROJ: &str = "/data/models/Inkling-2-Mini-GGUF/mmproj-BF16.gguf";
 
 /// The sha256 of [`MMPROJ`] (641,805,760 bytes).
 // PIN(2026-12-04): `sha256sum` of the file on the box, equal to the bytes the Mac's MLX folder's tower tensors were compared

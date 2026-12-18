@@ -25,6 +25,8 @@
 
 #[path = "common/ergo_quantize.rs"]
 mod common;
+#[path = "common/prepare_bin.rs"]
+mod prepare_bin;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -812,19 +814,24 @@ fn cut_folder() -> PathBuf {
     folder
 }
 
-/// The released folder (`ERGOQ_FULL`, else `/data/moved/models/Ergo-MXFP4`) planned as the bootstrap
+/// The released folder (`ERGOQ_FULL`, no default path: the box does not keep the vendor's folder,
+/// and `just gate-ergo-quant`, a fixture-tier gate, defers this clause by name) planned as the bootstrap
 /// set: headers alone, no tensor's bytes read, so it runs while a shard is still arriving (the
 /// print then names it). Every routed stack MXFP4 and copied at the bytes of its blocks, every
 /// other matrix Q8_0, the vectors F32; the print is the one `bloomery-quantize --plan` makes.
 #[test]
-#[ignore = "hw: the released MXFP4 folder (ERGOQ_FULL, default /data/moved/models/Ergo-MXFP4)"]
+#[ignore = "hw: the released MXFP4 folder (ERGOQ_FULL, no default; gate-ergo-quant defers it as deferred(no vendor folder))"]
 fn hw_the_full_folder_plan_prints_types_and_bytes() {
     let folder = std::env::var_os("ERGOQ_FULL")
         .filter(|d| !d.is_empty())
-        .map_or_else(
-            || PathBuf::from("/data/moved/models/Ergo-MXFP4"),
-            PathBuf::from,
-        );
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!(
+                "ERGOQ_FULL names the released MXFP4 folder and is not set: the box does not keep \
+                 the folder, so this clause has no default path and runs by hand, never from the \
+                 fixture-tier gate"
+            )
+        });
     let config = config_of(&folder);
     let f = |key: &str| config[key].as_u64().expect(key);
     let (layers, dense, hidden, experts, ff) = (
@@ -1004,8 +1011,7 @@ fn the_plan_prints_types_and_bytes_and_writes_nothing() {
 /// plane is read (a plan reads headers alone and cannot see it).
 /// `prepare` of `folder` into `prefix` with the Q8_0 rewrite lever (`BLOOMERY_PREPARE_Q8`) set or unset.
 fn prepare(folder: &Path, prefix: &Path, q8: bool) -> std::process::Output {
-    let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_prepare"));
-    run.env_remove("BLOOMERY_PREPARE_Q8");
+    let mut run = prepare_bin::command(env!("CARGO_BIN_EXE_prepare"));
     if q8 {
         run.env("BLOOMERY_PREPARE_Q8", "1");
     }

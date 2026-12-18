@@ -237,12 +237,12 @@ profile() {
       ;;
     glm5next)
       tree_tokref
-      SHARD=/models/GLM-5.3-Flash-UD-Q4_K_XL/GLM-5.3-Flash-UD-Q4_K_XL-00001-of-00006.gguf
+      SHARD=/data/models/GLM-5.3-Flash-UD-Q4_K_XL/GLM-5.3-Flash-UD-Q4_K_XL-00001-of-00006.gguf
       SET=ref-tokenizer-glm5next
       ;;
     qwen38)
       tree_tokref
-      SHARD=/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+      SHARD=/data/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
       SET=ref-tokenizer-qwen38
       ;;
     nemotron)
@@ -328,7 +328,7 @@ profile() {
       ORACLE_TREE=/home/user/ik_llama.cpp
       BUILD_PIN=c10fbbcccd69cb1c66ddeb39601b0cd71701f7c3 BUILD_PATCH=
       TREE_FLAGS=(--unversioned)
-      SHARD=/models/small/DeepSeek-V2-Lite-Chat.Q3_K_M.gguf
+      SHARD=/data/models/small/DeepSeek-V2-Lite-Chat.Q3_K_M.gguf
       SET=ref-tokenizer-ds2
       # The edges of the six regexes, and the digit and whitespace cases of this vocabulary, after the shared ones.
       EXTRA=$ROOT/crates/tokenizer/tests/cases-ds2.txt

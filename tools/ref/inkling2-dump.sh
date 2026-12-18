@@ -96,7 +96,7 @@
 # BLOOMERY_DUMP_BOUND only if a slower box needs it).
 set -euo pipefail
 export BLOOMERY_MODEL=inkling2
-SMALL_MODEL=/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf
+SMALL_MODEL=/data/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf
 if [ "${1:-}" = --small ]; then
   [ "${BLOOMERY_TIER:-real}" = real ] || { echo "inkling2-dump.sh --small: the Small has no fixture; the real tier only (exit 66)" >&2; exit 66; }
   export BLOOMERY_REF_MODEL=$SMALL_MODEL

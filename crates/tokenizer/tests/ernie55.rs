@@ -6,7 +6,7 @@
 //! read from that `tokenizer.json` as the header keys a GGUF file would carry (`tokenizer.ggml.pre` `ernie5`, and
 //! `tokenizer.bloomery.eog_token_ids`, which selects Hugging Face's reading of the pre-tokenizer).
 //!
-//! `hw_`: needs the model folder on the box (`BLOOMERY_REF_MODEL`, default `/models/ERNIE-5.5-Flash-Preview`): `bash
+//! `hw_`: needs the model folder on the box (`BLOOMERY_REF_MODEL`, default `/data/models/ERNIE-5.5-Flash-Preview`): `bash
 //! tools/gate.sh --release -p bloomery-tokenizer --test ernie55 -- --ignored --nocapture`. The vocabulary only: seconds.
 
 #[path = "common/pins.rs"]
@@ -18,7 +18,7 @@ use tokenizer::Tokenizer;
 
 /// The vendor's folder at its box path, where `BLOOMERY_REF_MODEL` names none (the gate's fixture tier
 /// names the cut, whose `tokenizer.json` is the folder's file).
-const FOLDER: &str = "/models/ERNIE-5.5-Flash-Preview";
+const FOLDER: &str = "/data/models/ERNIE-5.5-Flash-Preview";
 
 fn folder() -> String {
     std::env::var("BLOOMERY_REF_MODEL")

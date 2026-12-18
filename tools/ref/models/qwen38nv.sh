@@ -12,9 +12,9 @@
 #               The card budget is above the cut's tensor data (4.31 GB) with room for the cache and scratch of the longest
 #               context a gate runs, so the folder plans whole on one card as the real model does on a 24 GB card:
 #                 cargo build --release -p bloomery-model-hf --bin fixture
-#                 target/release/fixture cut /models/Qwen3.8-27B-NVFP4 /models/fixtures/qwen38nv --spec tools/fixture-cuts/qwen38nv.json \
+#                 target/release/fixture cut /data/models/Qwen3.8-27B-NVFP4 /models/fixtures/qwen38nv --spec tools/fixture-cuts/qwen38nv.json \
 #                   --card-budget 8G
-#                 target/release/fixture verify /models/fixtures/qwen38nv --source /models/Qwen3.8-27B-NVFP4
+#                 target/release/fixture verify /models/fixtures/qwen38nv --source /data/models/Qwen3.8-27B-NVFP4
 #   MODEL       the twin: `prepare` (crates/model-hf/src/bin/prepare.rs) over the cut folder, so each tensor is written by the folder map's
 #               own conversion (hf::modelopt::normalize), in a directory of its own under the cut's (the fixture's first-shard glob
 #               does not see it):

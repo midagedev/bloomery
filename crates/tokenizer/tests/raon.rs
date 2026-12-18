@@ -15,7 +15,7 @@ use tokenizer::Tokenizer;
 
 /// The Q4_K_M file on the box.
 fn vocabulary() -> PathBuf {
-    PathBuf::from("/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf")
+    PathBuf::from("/data/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf")
 }
 
 /// Every case encodes to the reference's ids, with special tokens parsed and without. FAIL-first:

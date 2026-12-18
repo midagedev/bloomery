@@ -14,7 +14,7 @@ const ROW: Row = Row {
     build: BUILD,
     arch: ARCH,
     other_files: &[
-        "/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf",
+        "/data/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf",
         "/models/elsewhere/Inkling-2-Mini-UD-Q4_K_XL.gguf",
         "/models/fixtures/inkling2/inkling2-fixture-00001-of-00001.gguf",
     ],
@@ -106,7 +106,7 @@ const SMALL_ROW: Row = Row {
         MODEL,
         "/models/fixtures/inkling2/inkling2-fixture-00001-of-00001.gguf",
         "/models/elsewhere/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf",
-        "/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00002-of-00006.gguf",
+        "/data/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00002-of-00006.gguf",
     ],
     other_builds: &[
         COMMIT,

@@ -21,8 +21,8 @@ source "$ROOT/tools/gate-bound.sh"
 main() {
   local dir=/root/raon1-dflash-ref out=/home/user/stage/raon1-dflash-ref
   local src=/home/user/llama.cpp-raon
-  local target=/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf
-  local draft=/models/Raon-1-mini-preview/dflash-raon-1-mini-preview-Q8_0.gguf
+  local target=/data/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf
+  local draft=/data/models/Raon-1-mini-preview/dflash-raon-1-mini-preview-Q8_0.gguf
   local p ids back
   mkdir -p "$dir" "$out"
   rm -f "$dir/rc"

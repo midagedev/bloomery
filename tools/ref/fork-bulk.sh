@@ -4,7 +4,7 @@
 # same 20 whole to a fresh server, and compare (tools/ref/fork-bulk.py).
 #
 #   BLOOMERY_MODEL=qwen4exp tools/box.sh 'cargo oxide build --arch sm_120a -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf,vision --release --bin bloomery-serve-qwen38 &&
-#     bash tools/ref/fork-bulk.sh $HOME/fork-bulk/<stamp> --mmproj /models/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf'
+#     bash tools/ref/fork-bulk.sh $HOME/fork-bulk/<stamp> --mmproj /data/models/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf'
 #   bash tools/ref/fork-bulk.sh <out dir> --mmproj FILE [--ctx-size N] [--parallel N] [--items N] [--base-tokens N] [--also DIR]
 #   --also DIR: an earlier run's out dir; its whole.json is compared with this run's (the whole arm twice).
 #

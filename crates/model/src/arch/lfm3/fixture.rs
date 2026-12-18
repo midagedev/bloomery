@@ -51,7 +51,7 @@ pub const CARD_BUDGET: u64 = 2 << 30;
 pub const STEM: &str = "lfm3-fixture";
 
 /// The real file `verify` opens when none is named: the profile's (`tools/ref/models/lfm3.sh`).
-pub const DEFAULT_MODEL: &str = "/models/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf";
+pub const DEFAULT_MODEL: &str = "/data/models/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf";
 
 const ARCH: &str = "lfm3";
 

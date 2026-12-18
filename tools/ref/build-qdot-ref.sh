@@ -23,8 +23,9 @@
 # blk.0.ffn_down_exps.weight — the reference model has no Q5_K tensor), and
 # also dumps ggml's to_float of that tensor's first rows
 # (q5k-v41-dequant.raw/.meta) for gate-qdot's dequant test. iq3xxs_ref reads the
-# file named by BLOOMERY_IQ3XXS_MODEL (default: the Qwen3.8 UD-Q3_K_XL second
-# shard, whose first IQ3_XXS tensor is blk.0.ffn_gate_exps.weight, k = 2560) and
+# file named by BLOOMERY_IQ3XXS_MODEL (default: the Inkling-2-Mini UD-IQ3_XXS file,
+# whose first IQ3_XXS tensor is blk.9.ffn_gate_up_exps.weight, k = 2304; PIN(2026-12-18): the Qwen3.8
+# UD-Q3_K_XL second shard it replaces left the box, and the dump on the box is still that shard's) and
 # mxfp4_x4_ref the file named by BLOOMERY_MXFP4_MODEL (default: the V4.1 DSpark
 # draft's tl37 file, whose first MXFP4 tensor is blk.0.ffn_gate_exps.weight,
 # k = 5120); gate-qdot reads the same variables with the same defaults.
@@ -149,9 +150,9 @@ OUT=${Q3K_OUT:-$REF_BIN}
 # shards of its split) unless BLOOMERY_Q5K_MODEL names another.
 Q5K_MODEL=${BLOOMERY_Q5K_MODEL:-${BLOOMERY_V41_MODEL:?BLOOMERY_V41_MODEL unset — run through tools/box.sh, which exports it from the deepseek41 profile}}
 DSPARK_MODEL=${BLOOMERY_DSPARK_MODEL:-/models/DeepSeek-V4.1-Flash-DSpark/DeepSeek-V4.1-Flash-Fp8-128x742M-MXFP4_MOE.tl37.gguf}
-IQ3XXS_MODEL=${BLOOMERY_IQ3XXS_MODEL:-/data/moved/models/Qwen3.8-Flash-Next-UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00002-of-00003.gguf}
+IQ3XXS_MODEL=${BLOOMERY_IQ3XXS_MODEL:-/data/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ3_XXS.gguf}
 MXFP4_MODEL=${BLOOMERY_MXFP4_MODEL:-/models/DeepSeek-V4.1-Flash-DSpark/DeepSeek-V4.1-Flash-Fp8-128x742M-MXFP4_MOE.tl37.gguf}
-QWEN_Q4_MODEL=${BLOOMERY_QWEN_Q4_MODEL:-/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf}
+QWEN_Q4_MODEL=${BLOOMERY_QWEN_Q4_MODEL:-/data/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf}
 QWEN_Q3_MODEL=${BLOOMERY_QWEN_Q3_MODEL:-/data/moved/models/Qwen3.8-Flash-Next-UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00002-of-00003.gguf}
 GLM_Q2_IQ2XS_MODEL=${GLM_Q2_IQ2XS_MODEL:-/data/moved/models/GLM-5.3-Flash-UD-Q2_K_XL/GLM-5.3-Flash-UD-Q2_K_XL-00002-of-00004.gguf}
 GLM_Q2_Q2K_MODEL=${GLM_Q2_Q2K_MODEL:-/data/moved/models/GLM-5.3-Flash-UD-Q2_K_XL/GLM-5.3-Flash-UD-Q2_K_XL-00004-of-00004.gguf}

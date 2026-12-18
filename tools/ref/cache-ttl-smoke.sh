@@ -4,7 +4,7 @@
 # way a gate is run (the recipe builds the server first):
 #
 #   bash tools/gpu-gate.sh --executable tools/ref/cache-ttl-smoke.sh [--ttl S] [--wait S] [--port P] [--second] -- \
-#       --model qwen38 -m /models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/<first shard>.gguf [--kv-floor 4096 ...]
+#       --model qwen38 -m /data/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/<first shard>.gguf [--kv-floor 4096 ...]
 #
 # --ttl S      the `--cache-ttl` the server starts with (default 5); it is added to the server's arguments, so the arguments after `--`
 #              never carry it.

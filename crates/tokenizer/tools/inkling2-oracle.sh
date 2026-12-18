@@ -22,7 +22,7 @@ set -euo pipefail
 
 PIN=6196d9802e0757a5218f16f91d9a6830793ba800
 LCPP=${LCPP:-/home/user/llama.cpp-pr32695}
-MODEL=${MODEL:-/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf}
+MODEL=${MODEL:-/data/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf}
 TOKENIZE=$LCPP/build/bin/llama-tokenize
 [ -x "$TOKENIZE" ] || { echo "inkling2-oracle: no $TOKENIZE" >&2; exit 66; }
 [ -f "$MODEL" ] || { echo "inkling2-oracle: no vocabulary file at $MODEL" >&2; exit 66; }

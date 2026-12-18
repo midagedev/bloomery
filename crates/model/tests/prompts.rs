@@ -15,12 +15,11 @@
 //! oracle dumper on purpose — see `tools/ref/argmax_ref.cpp`.
 //!
 //! `hw_` prefix: needs the box, the model file and ik's answers.
-use model::arch::deepseek2::forward::{argmax, forward_trace};
+#[path = "common/model_path.rs"]
+mod model_path;
 
-fn model_path() -> String {
-    std::env::var("BLOOMERY_MODEL")
-        .unwrap_or_else(|_| "/models/small/DeepSeek-V2-Lite-Chat.Q3_K_M.gguf".into())
-}
+use model::arch::deepseek2::forward::{argmax, forward_trace};
+use model_path::model_path;
 
 struct Row {
     id: usize,

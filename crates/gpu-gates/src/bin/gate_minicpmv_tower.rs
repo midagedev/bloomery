@@ -389,7 +389,7 @@ mod tower {
     use vision::{GridPlan, Patches, Rgb8};
 
     /// The checkpoint's mmproj.
-    const MMPROJ: &str = "/models/MiniCPM-V-4.7-35B-A3B/mmproj-model-f16.gguf";
+    const MMPROJ: &str = "/data/models/MiniCPM-V-4.7-35B-A3B/mmproj-model-f16.gguf";
     /// Weights on the card: bf16 matrices with the MLP padded to the GEMM tile, the patch kernel
     /// narrowed, the position table and the separator rows on the host.
     const WEIGHT_BYTES: u64 = 1_101_559_552;

@@ -21,7 +21,7 @@ use models::{Act, Ffn, Mixer, RopeMode, Score, ToolFormat};
 mod host_split;
 
 /// The box's path of the file.
-const FILE: &str = "/models/nemotron-3.5-bolt/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf";
+const FILE: &str = "/data/models/nemotron-3.5-bolt/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf";
 
 /// Its length (the Hugging Face listing), where the last tensor ends, so a
 /// different file at the same path fails before the pins.

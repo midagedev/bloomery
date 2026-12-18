@@ -14,9 +14,9 @@
 #           expert width 512, resolved by ref-paths.sh. The cut's card budget (8G) is above its tensor data, so the folder plans
 #           whole on one card; the first shard records it (bloomery.fixture.card_budget), which the fixture tier reads:
 #             cargo build --release -p bloomery-model-hf --bin fixture
-#             target/release/fixture cut /models/ERNIE-5.5-Flash-Preview /models/fixtures/ernie55 \
+#             target/release/fixture cut /data/models/ERNIE-5.5-Flash-Preview /models/fixtures/ernie55 \
 #               --spec tools/fixture-cuts/ernie55.json --card-budget 8G
-#             target/release/fixture verify /models/fixtures/ernie55 --source /models/ERNIE-5.5-Flash-Preview
+#             target/release/fixture verify /models/fixtures/ernie55 --source /data/models/ERNIE-5.5-Flash-Preview
 #   GGUF_MODEL
 #           the GGUF `bloomery-quantize --hf` writes of MODEL by the lossless rule (docs/quantize.md): every tensor the
 #           folder loader makes, the MXFP4 expert stacks as runs of the file. A folder's stacks are made at load, so no load
@@ -24,8 +24,8 @@
 #           hosted arms, its `--hosted-gguf`; the recipe takes the path from ref-paths.sh's gguf_model). BLOOMERY_REF_GGUF_MODEL
 #           moves it. The real tier's is shard 1 of the released folder's set (4 shards, `--keep-split`, 155.08 GB):
 #             cargo oxide build --arch $BLOOMERY_ARCH -- -p bloomery-gpu-gates --features gpu,hf --release --bin bloomery-quantize
-#             target/release/bloomery-quantize --hf /models/ERNIE-5.5-Flash-Preview --tensor-type-file RULES --allow-requantize \
-#               --keep-split --resume --cpu /models/ERNIE-5.5-Flash-Preview-GGUF/ERNIE-5.5-Flash-Preview-F8M4.gguf Q8_0
+#             target/release/bloomery-quantize --hf /data/models/ERNIE-5.5-Flash-Preview --tensor-type-file RULES --allow-requantize \
+#               --keep-split --resume --cpu /data/models/ERNIE-5.5-Flash-Preview-GGUF/ERNIE-5.5-Flash-Preview-F8M4.gguf Q8_0
 #   GGUF_FIXTURE
 #           ernie55-gguf/ernie55-cut.fp8.gguf: the cut's GGUF under the fixture root ($BLOOMERY_FIXTURE_ROOT, default
 #           /models/fixtures), in a directory of the family's own beside its fixture directory (ernie55), because
@@ -43,6 +43,6 @@
 MODEL_NAME=ernie5_5
 # The default IK is only so IKBIN can be formed: ik has no ernie5_5.
 : "${IK:=/home/user/ik-idxkey}"
-MODEL=${BLOOMERY_REF_MODEL:-/models/ERNIE-5.5-Flash-Preview}
-GGUF_MODEL=${BLOOMERY_REF_GGUF_MODEL:-/models/ERNIE-5.5-Flash-Preview-GGUF/ERNIE-5.5-Flash-Preview-F8M4-00001-of-00004.gguf}
+MODEL=${BLOOMERY_REF_MODEL:-/data/models/ERNIE-5.5-Flash-Preview}
+GGUF_MODEL=${BLOOMERY_REF_GGUF_MODEL:-/data/models/ERNIE-5.5-Flash-Preview-GGUF/ERNIE-5.5-Flash-Preview-F8M4-00001-of-00004.gguf}
 GGUF_FIXTURE=ernie55-gguf/ernie55-cut.fp8.gguf

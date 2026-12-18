@@ -58,7 +58,7 @@ pub const COMMIT: &str = "6196d9802";
 /// The Mini's UD-Q4_K_XL file every inkling2 set is dumped from and the tree runs: the identity each set's `# model` line
 /// states. A set of the file named by another path — the Small's shards, a requantization, the fixture — is stale by this
 /// line, not by its name.
-pub const MODEL: &str = "/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf";
+pub const MODEL: &str = "/data/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf";
 
 /// The build every inkling2 set names: llama.cpp [`COMMIT`] and the inkling2 scale patch,
 /// `<commit>+<tag>-<first 12 hex of the patch's sha256>` (`tools/ref/inkling2-dump.sh --build` records the whole sha256

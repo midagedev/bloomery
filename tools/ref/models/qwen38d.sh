@@ -30,7 +30,7 @@
 # shellcheck disable=SC2034
 MODEL_NAME=qwen38d
 : "${IK:=/home/user/ik-idxkey}"
-MODEL=${BLOOMERY_REF_MODEL:-/models/Qwen3.8-27B/Qwen3.8-27B-Q4_K_M.gguf}
+MODEL=${BLOOMERY_REF_MODEL:-/data/models/Qwen3.8-27B/Qwen3.8-27B-Q4_K_M.gguf}
 : "${LCPP:=/home/user/llama.cpp-mainline}"
 LCPP_PIN=53ed051ce5e8193652e449f43216ca3859454f49
 PROSE_IDS=${BLOOMERY_DATA:-/root/bloomery-data}/qwen35/corpus-prose.ids

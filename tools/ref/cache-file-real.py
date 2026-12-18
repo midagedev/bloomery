@@ -2,7 +2,7 @@
 """One functional run of the cache file routes on a real model file, across a server restart (no lease, no timing).
 
     tools/box.sh 'python3 tools/ref/cache-file-real.py /root/cache-file-real/<stamp> \
-        /models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/<first shard>.gguf'   (target/release/bloomery-serve built by a recipe)
+        /data/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/<first shard>.gguf'   (target/release/bloomery-serve built by a recipe)
     python3 tools/ref/cache-file-real.py <out dir> <model file> [--seat WORD] [--ctx-size N] [--prompt-ids N] [--n-predict N]
     python3 tools/ref/cache-file-real.py --self-test        (a stub server; runs anywhere)
 

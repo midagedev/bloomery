@@ -88,7 +88,7 @@ pub const DRAFT_FILE: &str = "draft/raon1-fixture-draft.gguf";
 const SOURCE_TAPS: [u64; 5] = [2, 7, 12, 17, 22];
 
 /// The real file `verify` opens when none is named: the profile's (`tools/ref/models/raon1.sh`).
-pub const DEFAULT_MODEL: &str = "/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf";
+pub const DEFAULT_MODEL: &str = "/data/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf";
 
 const ARCH: &str = "raon1";
 

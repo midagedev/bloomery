@@ -25,6 +25,6 @@
 MODEL_NAME=nemotron_h_moe
 : "${IK:=/home/user/ik-idxkey}"
 : "${LCPP:=/home/user/llama.cpp-mainline-bolt}"
-MODEL=${BLOOMERY_REF_MODEL:-/models/nemotron-3.5-bolt/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf}
+MODEL=${BLOOMERY_REF_MODEL:-/data/models/nemotron-3.5-bolt/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf}
 : "${LCPPBIN:=$LCPP/build-cuda/bin/llama-bench}"
 : "${LCPP_GPU_FLAGS:=-ngl 99 -fa on}"

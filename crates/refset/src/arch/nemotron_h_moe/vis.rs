@@ -12,13 +12,13 @@ use crate::RefError;
 use crate::clefvis::{Profile, ProjectorKind, vis_families};
 
 /// The projector every Bolt image-input set is dumped with: NVIDIA's bf16 mmproj from the repository the text model comes from,
-/// next to it under the box's `/models/nemotron-3.5-bolt`.
+/// next to it under the box's `/data/models/nemotron-3.5-bolt`.
 pub const MMPROJ: &str =
-    "/models/nemotron-3.5-bolt/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf";
+    "/data/models/nemotron-3.5-bolt/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf";
 
 /// The sha256 of [`MMPROJ`] (1,733,692,736 bytes).
 // PIN(2026-10-18): nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF's mmproj, equal to the `SHA256SUMS` the download wrote
-// beside the file (/models/nemotron-3.5-bolt) and to `clefvis.sh`'s own digest of it at every dump.
+// beside the file (/data/models/nemotron-3.5-bolt) and to `clefvis.sh`'s own digest of it at every dump.
 pub const MMPROJ_SHA256: &str = "0ee891eadc7bf0cae6289b249c74eb1ef420534351f6ef8b64d49f0ca6a926b0";
 
 /// The mainline commit the sets name in their `# build` line: `/home/user/llama.cpp-mainline-bolt`, the tree of the logits

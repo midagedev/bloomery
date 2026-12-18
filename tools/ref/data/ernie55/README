@@ -6,7 +6,7 @@ Made once, on the box, by the writer's `tokenize`: the vendor folder's renderer 
 enable_thinking=False, the one user turn) renders each user text, and the `tokenizers` package encodes the rendered text with the folder's
 tokenizer.json, no special token added (the rendered text opens with <|ERNIE_MASK|> itself):
 
-    python3 -B tools/ref/ernie55_ref.py tokenize --model /models/ERNIE-5.5-Flash-Preview --out DIR --pylib PYLIB \
+    python3 -B tools/ref/ernie55_ref.py tokenize --model /data/models/ERNIE-5.5-Flash-Preview --out DIR --pylib PYLIB \
         --short "$(cat tools/ref/data/ernie55/short.user.txt)" --long tools/ref/data/ernie55/long.user.txt --long-max 2400
 
 PYLIB is a numpy 2.x OpenBLAS directory that holds `tokenizers` too (tools/ref/ernie55-dump.sh's ERNIE55_PYLIB names the box's). The real

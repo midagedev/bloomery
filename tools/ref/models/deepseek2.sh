@@ -27,7 +27,7 @@
 # shellcheck disable=SC2034
 MODEL_NAME=deepseek2
 : "${IK:=/home/user/ik_llama.cpp}"
-MODEL=${BLOOMERY_REF_MODEL:-/models/small/DeepSeek-V2-Lite-Chat.Q3_K_M.gguf}
+MODEL=${BLOOMERY_REF_MODEL:-/data/models/small/DeepSeek-V2-Lite-Chat.Q3_K_M.gguf}
 : "${IK_BEST_FLAGS:=-mla 3 -fa 1 -fmoe 1 -rtr 1}"
 : "${IK_GPU_FLAGS:=-ngl 99 -mla 3 -fa 1 -fmoe 1}"
 : "${REF_PROMPTS:=$(cd "${BASH_SOURCE[0]%/*}/.." && pwd)/prompts.tsv}"

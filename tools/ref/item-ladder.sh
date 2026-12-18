@@ -41,7 +41,7 @@ if [ -n "${BLOOMERY_LEASE_HELD:-}" ]; then
 fi
 [ -f "$HERE/item-ladder.py" ] || { echo "item-ladder.sh: run it from the tree's root: no $HERE/item-ladder.py in $ROOT" >&2; exit 65; }
 
-OUT='' PORT=18200 SMOKE=0 ARMS='' ONLY='' NITEMS='' CELLS=default MODEL=/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+OUT='' PORT=18200 SMOKE=0 ARMS='' ONLY='' NITEMS='' CELLS=default MODEL=/data/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 while [ $# -gt 0 ]; do
   case $1 in
     --out) OUT=$2; shift 2 ;;

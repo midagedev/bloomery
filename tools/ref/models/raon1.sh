@@ -22,4 +22,4 @@ MODEL_NAME=raon1
 : "${IK:=/home/user/ik-idxkey}"
 : "${LCPP:=/home/user/llama.cpp-raon}"
 LCPP_COMMIT=fb895662d25868756a19253ca5e0688f99b18994
-MODEL=${BLOOMERY_REF_MODEL:-/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf}
+MODEL=${BLOOMERY_REF_MODEL:-/data/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf}
