@@ -84,7 +84,6 @@ use runtime::Target as _;
 use runtime::prompt::CallEnd;
 use runtime::width::Mode as WidthMode;
 use serve::Drafted;
-use serve::ServeError;
 use serve::reasoning::ThinkTags;
 use serve::{Saved, ServeError, StateError};
 
