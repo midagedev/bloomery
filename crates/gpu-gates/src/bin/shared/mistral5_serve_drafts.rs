@@ -317,7 +317,10 @@ fn served(
     };
     cmd.env(bloomery_levers::RESIDENCY, "off");
     let ctx = ctx.to_string();
-    all.extend(["--port", "0", "--ctx", ctx.as_str()].map(str::to_owned));
+    // No prompt cache on either arm: a drafting seat keeps no snapshot (its state does not carry the
+    // draft's store), so the plain arm's cache would keep positions the drafted arm's checkpoint
+    // cannot, and the two cuts would part by what the cache holds, not by the draft.
+    all.extend(["--port", "0", "--ctx", ctx.as_str(), "--cache-ram", "0"].map(str::to_owned));
     let all: Vec<&str> = all.iter().map(String::as_str).collect();
     let mut s = Served::spawn_cmd(cmd, &all, &d)?;
     let err_log = d.join("server.err");
