@@ -494,6 +494,12 @@ fn row(width: usize) -> Pitched {
 }
 
 impl PlacedTaps {
+    /// Whether the taps are armed forced. Only the step walk reads the forced rows: a prompt pass
+    /// ([`walk_pass`]) takes the router's routes.
+    pub(crate) fn is_forced(&self) -> bool {
+        self.forced
+    }
+
     /// Write the routes the next steps force, `[blocks][N_USED]` ids and weights (a block with no
     /// experts any value). Refused by name on taps armed free, or rows of another length.
     pub fn force(

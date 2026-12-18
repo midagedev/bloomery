@@ -23,14 +23,18 @@
 //! 3. Model. Each image prompt as the reference's ids with the tower's rows spliced in (`MediaBody::prefill_media`), then four
 //!    steps that feed the reference's ids: the logits (cosine, max |delta|, top 20, top 1 where the reference's gap allows) and the
 //!    greedy ids, in the bands pinned from this gate's own measurements (the consts' PIN comments); three arms, the card's own rows
-//!    with free routes (the product path), the reference's rows with its routes forced, and the same against the reference with the
-//!    activation quantization off.
+//!    with free routes (the product path: the prompt as the load's pass; the same prompt as steps is printed beside it, the
+//!    `own_steps_*` classes), the reference's rows with its routes forced, and the same against the reference with the activation
+//!    quantization off. The forced arms walk the prompt a step at a time (only the step reads forced routes) and read the taps
+//!    back after every call: `*_routes_forced` is green only where the experts of every `E` block read the forced rows bit for bit
+//!    at every call, so a position reached by a walk that does not read them is red here, where the logit bands (1.5 times what
+//!    the walk measured) cannot tell. A prompt pass on taps armed forced is refused by name (`Body::prompt`).
 //!
 //! FAIL-first: the reference tower with one defect each (`ref_mistral5_vision_mut_*`: the patch flattened channel-last, the RoPE
 //! halves swapped, the merger's block read column first, no pre-projector norm, every epsilon 1e-2) must be farther from the card's
-//! adapter rows than [`K_TAP`] times the controls (every epsilon 1e-4 is printed, not judged: bf16 hides it at K = 4); and the same
-//! prompt with its rows one position late, and with no rows (the
-//! `[IMG]` ids' own embeddings), must turn a logit clause red.
+//! adapter rows than [`K_TAP`] times the controls (every epsilon 1e-4 is printed, not judged: bf16 hides it at K = 4); the same
+//! prompt with its rows one position late, and with no rows (the `[IMG]` ids' own embeddings), must turn a logit clause red, in the
+//! forced arm and in the own arm; and a two-id prompt pass on the forced taps must be refused.
 
 #[cfg(feature = "mistral5-chat")]
 #[path = "shared/mistral5_image_prompt.rs"]
@@ -86,7 +90,7 @@ mod gate {
     use bloomery_gpu::GpuModel;
     use bloomery_gpu::media::{MediaBody, MediaSpan};
     use bloomery_gpu_gates::{GateError, checks_failed};
-    use bloomery_gpu_mistral5::body::Body;
+    use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
     use bloomery_gpu_mistral5::moe::N_USED;
     use bloomery_gpu_vision::f32_bf16;
     use bloomery_gpu_vision::pixtral::Encoder;
@@ -159,7 +163,12 @@ mod gate {
     /// it): worst 1 - cosine 3.651e-3, worst max |delta| 1.126, least top-20 overlap 18. Each band is 1.5 times its distance from
     /// the perfect value: cosine 1 - 1.5 * 3.651e-3 = 0.9945, max |delta| 1.5 * 1.126 = 1.69, overlap 20 - 1.5 * 2 = 17 (the real
     /// gate's floor). The rows one position late measured 1 - cosine 3.652e-2, max |delta| 4.883, overlap 16, and the missing rows
-    /// 3.478e-1, 7.563 and 12: each is red on all three bands.
+    /// 3.478e-1, 7.563 and 12: each is red on all three bands. Measured again on the merged tree (the prompt pass, a plan that
+    /// reserves its rows) with the walk forced at every call: 3.740e-3, 1.089, 2 (the first pin's load reads 3.651e-3, 1.126, 2
+    /// to four digits on it), inside these bands. The same tree with a placed load's one-id call taking the pass walk again
+    /// (which reads the router's routes, not the forced rows), with the guard of [`Body::prompt`] off as well, read 5.550e-3,
+    /// 1.274, 2: the image rows' positions took free routes, only 24 calls of each walk read the forced rows, four logit
+    /// clauses sat just under their bands, and `*_routes_forced` and the guard's clause were red.
     const FORCED: Bands = Bands {
         cosine_min: 0.9945,
         max_abs: 1.69,
@@ -172,7 +181,9 @@ mod gate {
     /// PIN(2026-12-18): measured on the 5090 over four images and five passes each, on the corrected sets (see [`FORCED`]): worst
     /// 1 - cosine 9.172e-4 (against [`FORCED`]'s 3.651e-3 on the same rows and routes), worst max |delta| 0.7062, least top-20
     /// overlap 19. Each band is 1.5 times its distance from the perfect value: cosine 1 - 1.5 * 9.172e-4 = 0.9986, max |delta|
-    /// 1.5 * 0.7062 = 1.06, overlap 20 - 1.5 * 1 = 18.5, taken as 18 (the integer below).
+    /// 1.5 * 0.7062 = 1.06, overlap 20 - 1.5 * 1 = 18.5, taken as 18 (the integer below). Measured again on the merged tree with
+    /// the walk forced at every call: 1.007e-3, 0.7082, 1 (the first pin's load: 9.172e-4, 0.7062, 1), inside these bands; with
+    /// the image rows' calls on the pass walk (see [`FORCED`]) 2.197e-3, 0.822, 1.
     const FORCED_OFF: Bands = Bands {
         cosine_min: 0.9986,
         max_abs: 1.06,
@@ -181,15 +192,27 @@ mod gate {
     /// The card's tower rows in the prompt with the model's own routes, the product path. The rows differ from the reference's by
     /// the tower's bf16 noise (adapter rows 0.10 to 0.16 rms relative, the sensitivity the tower clauses measure), and the routes
     /// flip where the reference's margin is small, so the logits sit farther from the reference's than [`FORCED`]'s.
-    /// PIN(2026-12-18): measured on the 5090 over four images and five passes each, on the corrected sets: worst 1 - cosine
-    /// 1.356e-2, worst max |delta| 3.072, least top-20 overlap 17. Each band is 1.5 times its distance from the perfect value:
-    /// cosine 1 - 1.5 * 1.356e-2 = 0.9797, max |delta| 1.5 * 3.072 = 4.61, overlap 20 - 1.5 * 3 = 15.5, taken as 15 (the integer
-    /// below). Two runs on the corrected sets read the same maxima to four digits (the first sets' two runs read 1 - cosine
-    /// 1.628e-2 and 1.894e-2, which this does not explain). This arm bounds the product path's distance from the reference; it has
-    /// no FAIL-first of its own, the forced arms carry the placement's.
+    /// PIN(2026-12-18, first pin; re-pinned the same day below): worst 1 - cosine 1.356e-2, worst max |delta| 3.072, least top-20
+    /// overlap 17 over four images and five passes each, on the corrected sets, with the prompt walked as steps on a plan that
+    /// held 269 card experts a routed block: cosine 0.9797, max |delta| 4.61, overlap 15.
+    /// PIN(2026-12-18, re-pinned): the product path is now the load's prompt pass on a plan that reserves the pass's 384 rows
+    /// (263 card experts a block), and its logits moved: worst 1 - cosine 2.093e-2 (tall, pass 0; the next is 1.075e-2, small,
+    /// pass 0), worst max |delta| 3.177, least overlap 17. The cause is arithmetic, not a defect: the same rows, routes free,
+    /// measured one variable at a time on this tree (`--rows`/`--plan-rows` arms of this gate, ws, 2026-12-18): the first pin's
+    /// load (a plan of one row, steps) reads 1.356e-2 / 3.072 / 17 again to four digits, so the other changes since the first pin
+    /// (the relu2 flush, the MXFP4 host leg, the drafts' GDP kernels, the image rows' overlay point) move nothing here; the plan
+    /// with the pass's reserve, still walked as steps (6 experts a block go from the card to the host), reads 1.811e-2 / 3.273 /
+    /// 17; the pass over that plan reads 2.093e-2 / 3.177 / 17 (the card's GEMM against its gemv and the host union over a
+    /// unit's columns move the router's near-tie rows, as `gate_mistral5_real`'s `PASS_LOGIT_MAX_ABS` says). The free routes make
+    /// this arm's worst value one image's one pass (tall, pass 0, in every arm), which a different rounding moves by tens of
+    /// percent. Each band is 1.5 times its distance from the perfect value: cosine 1 - 1.5 * 2.093e-2 = 0.9686, max |delta|
+    /// 1.5 * 3.177 = 4.77, overlap 20 - 1.5 * 3 = 15.5, taken as 15 (the integer below). FAIL-first, measured on the small image
+    /// against this band: no rows reads 1 - cosine 4.176e-1, max |delta| 14.86, overlap 8 (red on all three); the rows one
+    /// position late read 7.111e-2, 4.526, 16 (red on cosine, 2.3 times its limit, not on the other two). This arm bounds the
+    /// product path's distance from the reference; the forced arms carry the placement's.
     const OWN_ROWS: Bands = Bands {
-        cosine_min: 0.9797,
-        max_abs: 4.61,
+        cosine_min: 0.9686,
+        max_abs: 4.77,
         top20_min: 15,
     };
     /// A top-1 is judged where the reference's gap is above this (`gate_mistral5_real`'s).
@@ -639,23 +662,36 @@ mod gate {
         argmax: u32,
     }
 
-    fn open(file: &str) -> Result<GpuModel<Body>, GateError> {
+    /// `(plan rows, load rows)` from the arguments after the file: `--plan-rows N` (the pass's rows the plan reserves room for) and
+    /// `--rows N` (the rows the load's passes take; 1 walks a prompt as steps), each [`PASS_ROWS`] unless given. One variable at
+    /// a time attributes a distance to the plan or to the pass (the PIN comment of [`OWN_ROWS`]); a run with other than the
+    /// defaults is not the product's, and says so in its first line.
+    fn arms(rest: &[String]) -> Result<(usize, usize), GateError> {
+        let mut arms = (PASS_ROWS, PASS_ROWS);
+        let mut args = rest.iter();
+        while let Some(flag) = args.next() {
+            let slot = match flag.as_str() {
+                "--plan-rows" => &mut arms.0,
+                "--rows" => &mut arms.1,
+                other => return Err(format!("{NAME}: unknown argument {other}").into()),
+            };
+            *slot = args
+                .next()
+                .and_then(|v| v.parse().ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("{NAME}: {flag} takes a number of rows, at least 1"))?;
+        }
+        Ok(arms)
+    }
+
+    fn open(file: &str, (plan_rows, rows): (usize, usize)) -> Result<GpuModel<Body>, GateError> {
         let header = gguf::Split::open(file).map_err(|e| format!("open {file}: {e}"))?;
-        let mut inputs = model::arch::mistral5::place::plan_inputs(
-            &header,
-            bloomery_gpu_mistral5::body::PASS_ROWS,
-        )?;
+        let mut inputs = model::arch::mistral5::place::plan_inputs(&header, plan_rows)?;
         inputs.room = workstation::host_available_read()?;
         let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
         let plan = inputs.plan(&machine, CTX as u64, &PlanLevers::default())?;
         let host = bloomery_levers::at_main(&[])?.host();
-        let model = Body::open_placed(
-            header,
-            (&plan, &inputs),
-            0,
-            host,
-            (CTX, bloomery_gpu_mistral5::body::PASS_ROWS),
-        )?;
+        let model = Body::open_placed(header, (&plan, &inputs), 0, host, (CTX, rows))?;
         println!("model: card experts a block {:?}", plan.n_l);
         Ok(model)
     }
@@ -669,8 +705,57 @@ mod gate {
         model.reset()?;
         let argmax = match spliced {
             Some((at, rows)) => Body::prefill_media(model, ids, &[MediaSpan { at, rows }])?,
-            None => model.step(ids)?,
+            None => Body::prompt(model, ids)?,
         };
+        let mut out = vec![Seen {
+            logits: model.logits()?,
+            argmax,
+        }];
+        for k in 1..PASSES.min(fed.len() + 1) {
+            let argmax = model.step(&[fed[k - 1]])?;
+            out.push(Seen {
+                logits: model.logits()?,
+                argmax,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Prompt id `id` at position `t` as one step, the span's row in place of its embedding where `t` is inside the span (a
+    /// placed load's one-id call is its step: [`Body::prompt`]).
+    fn step_at(
+        model: &mut GpuModel<Body>,
+        (t, id): (usize, u32),
+        spliced: &Option<(std::ops::Range<usize>, &[u16])>,
+    ) -> Result<u32, GateError> {
+        match spliced {
+            Some((at, rows)) if at.contains(&t) => {
+                let row = &rows[(t - at.start) * DIM..(t - at.start + 1) * DIM];
+                Ok(Body::prefill_media(
+                    model,
+                    &[id],
+                    &[MediaSpan {
+                        at: 0..1,
+                        rows: row,
+                    }],
+                )?)
+            }
+            _ => Ok(model.step(&[id])?),
+        }
+    }
+
+    /// [`walk`] with the prompt fed one id at a time, a step each: the arithmetic of the walk before the prompt pass, on the same
+    /// rows and with free routes.
+    fn walk_steps(
+        model: &mut GpuModel<Body>,
+        (ids, fed): (&[u32], &[u32]),
+        spliced: Option<(std::ops::Range<usize>, &[u16])>,
+    ) -> Result<Vec<Seen>, GateError> {
+        model.reset()?;
+        let mut argmax = 0;
+        for (t, &id) in ids.iter().enumerate() {
+            argmax = step_at(model, (t, id), &spliced)?;
+        }
         let mut out = vec![Seen {
             logits: model.logits()?,
             argmax,
@@ -719,7 +804,7 @@ mod gate {
         lay: &Layout,
         p: &Prompt,
         (k, t): (usize, usize),
-    ) -> Result<(), GateError> {
+    ) -> Result<(Vec<u32>, Vec<f32>), GateError> {
         let (mut ids, mut w) = (
             vec![0u32; lay.blocks * N_USED],
             vec![0f32; lay.blocks * N_USED],
@@ -736,50 +821,90 @@ mod gate {
         }
         let (gpu, _, body) = model.body_parts(NAME)?;
         body.taps_mut()?.force(gpu.stream(), &ids, &w)?;
-        Ok(())
+        Ok((ids, w))
+    }
+
+    /// Whether every `E` block's experts of the call that just ran read the rows `force` wrote, ids and weights bit for bit
+    /// (the taps hold the routes as the experts read them).
+    fn routes_read(
+        model: &GpuModel<Body>,
+        lay: &Layout,
+        (ids, w): (&[u32], &[f32]),
+    ) -> Result<bool, GateError> {
+        let taps = model.body(NAME)?.read_taps(model.gpu().stream())?;
+        Ok(lay.moe.iter().all(|&(b, _)| {
+            let at = b * N_USED..(b + 1) * N_USED;
+            taps.ids[at.clone()] == ids[at.clone()]
+                && taps.weights[at.clone()]
+                    .iter()
+                    .zip(&w[at])
+                    .all(|(a, c)| a.to_bits() == c.to_bits())
+        }))
+    }
+
+    /// What a forced walk's taps showed: the calls walked and the first whose experts did not read the forced rows.
+    struct Forcing {
+        calls: usize,
+        unforced: Vec<usize>,
+    }
+
+    /// The `{label}_routes_forced` clause: every call of the walk read the forced rows. A walk that reaches a position through
+    /// a path that does not read them (a prompt pass) is red here, where the logit bands could not tell: they are 1.5 times
+    /// what the walk measured.
+    fn forced_clause(ck: &mut Checks, label: &str, f: &Forcing) {
+        ck.line(
+            &format!("{label}_routes_forced"),
+            f.unforced.is_empty(),
+            &format!(
+                "the experts read the forced rows at {} of {} calls (first call that did not: {:?})",
+                f.calls - f.unforced.len(),
+                f.calls,
+                f.unforced.first()
+            ),
+        );
     }
 
     /// [`walk`] with the reference's routes forced at every row of every pass, the image rows spliced one position at a time (a
-    /// forced route is set for one row, so the prompt is fed row by row, as `gate_mistral5_real`'s forced walk does).
+    /// forced route is set for one row, so the prompt is fed row by row, as `gate_mistral5_real`'s forced walk does), and the
+    /// taps read after every call ([`Forcing`]).
     fn walk_forced(
         model: &mut GpuModel<Body>,
         lay: &Layout,
         p: &Prompt,
         (ids, fed): (&[u32], &[u32]),
         spliced: Option<(std::ops::Range<usize>, &[u16])>,
-    ) -> Result<Vec<Seen>, GateError> {
+    ) -> Result<(Vec<Seen>, Forcing), GateError> {
         model.reset()?;
+        let mut forcing = Forcing {
+            calls: 0,
+            unforced: Vec::new(),
+        };
         let mut argmax = 0;
         for (t, &id) in ids.iter().enumerate() {
-            force(model, lay, p, (0, t))?;
-            argmax = match &spliced {
-                Some((at, rows)) if at.contains(&t) => {
-                    let row = &rows[(t - at.start) * DIM..(t - at.start + 1) * DIM];
-                    Body::prefill_media(
-                        model,
-                        &[id],
-                        &[MediaSpan {
-                            at: 0..1,
-                            rows: row,
-                        }],
-                    )?
-                }
-                _ => model.step(&[id])?,
-            };
+            let want = force(model, lay, p, (0, t))?;
+            argmax = step_at(model, (t, id), &spliced)?;
+            if !routes_read(model, lay, (&want.0, &want.1))? {
+                forcing.unforced.push(t);
+            }
+            forcing.calls += 1;
         }
         let mut out = vec![Seen {
             logits: model.logits()?,
             argmax,
         }];
         for k in 1..PASSES.min(fed.len() + 1) {
-            force(model, lay, p, (k, 0))?;
+            let want = force(model, lay, p, (k, 0))?;
             let argmax = model.step(&[fed[k - 1]])?;
+            if !routes_read(model, lay, (&want.0, &want.1))? {
+                forcing.unforced.push(ids.len() + k - 1);
+            }
+            forcing.calls += 1;
             out.push(Seen {
                 logits: model.logits()?,
                 argmax,
             });
         }
-        Ok(out)
+        Ok((out, forcing))
     }
 
     /// Every logit clause of one walk against the reference `p`; the number of red clauses.
@@ -856,12 +981,18 @@ mod gate {
         ck: &mut Checks,
         file: &str,
         set: &TapSet,
-        imgs: &[Img],
-        rows: &[Vec<u16>],
+        (imgs, rows): (&[Img], &[Vec<u16>]),
+        arms: (usize, usize),
     ) -> Result<(), GateError> {
         let t = Instant::now();
         let lay = layout(file)?;
-        let mut model = open(file)?;
+        if arms != (PASS_ROWS, PASS_ROWS) {
+            println!(
+                "model: an attribution arm, not the product's load: the plan reserves {} rows, the load's passes take {}",
+                arms.0, arms.1
+            );
+        }
+        let mut model = open(file, arms)?;
         println!(
             "model: placed in {:.1} s, resident {} bytes, ctx {CTX}",
             t.elapsed().as_secs_f64(),
@@ -888,6 +1019,59 @@ mod gate {
                 (&OWN_ROWS, true),
             )?;
         }
+        // The same rows and free routes with the prompt fed as steps, the walk the product took before the prompt pass: what
+        // the pass's arithmetic adds to the own arm's distance (information; the classes `own_steps_*` of the summary).
+        for (img, rows) in imgs.iter().zip(rows) {
+            let p = set.prompt(img.name)?;
+            let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
+            let span = mc::spans(&ids)?.remove(0);
+            let t = Instant::now();
+            let seen = walk_steps(&mut model, (&ids, &fed), Some((span.at, rows.as_slice())))?;
+            println!(
+                "{}_own_steps: {} ids walked in {:.2} s",
+                img.name,
+                ids.len(),
+                t.elapsed().as_secs_f64()
+            );
+            judge(
+                ck,
+                (&format!("{}_own_steps", img.name), "own_steps"),
+                &p,
+                &seen,
+                (&OWN_ROWS, false),
+            )?;
+        }
+        // The own arm's placements on the small image: the rows one position late and no rows, each of which must turn a logit
+        // clause red.
+        {
+            let k = imgs
+                .iter()
+                .position(|i| i.name == "small")
+                .ok_or("no small image")?;
+            let p = set.prompt("small")?;
+            let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
+            let span = mc::spans(&ids)?.remove(0);
+            let own = rows[k].as_slice();
+            let late = span.at.start + 1..span.at.end + 1;
+            for (label, spliced) in [("rows_one_late", Some((late, own))), ("no_rows", None)] {
+                let seen = walk(&mut model, (&ids, &fed), spliced)?;
+                let red = judge(
+                    ck,
+                    (&format!("failfirst_own_{label}"), &format!("own_{label}")),
+                    &p,
+                    &seen,
+                    (&OWN_ROWS, false),
+                )?;
+                ck.line(
+                    &format!("failfirst_own_{label}"),
+                    red > 0,
+                    &format!(
+                        "{red} red logit clauses over the {} passes (at least one required)",
+                        seen.len()
+                    ),
+                );
+            }
+        }
         // The model and the placement alone: the reference's rows and routes.
         {
             let (gpu, _, body) = model.body_parts(NAME)?;
@@ -903,7 +1087,7 @@ mod gate {
             let brk = to_bf16(&p.f32s("img_break")?);
             let reference = with_breaks(&to_bf16(&p.f32s("adapter")?), &brk, (img.cols, img.rows));
             let t = Instant::now();
-            let seen = walk_forced(
+            let (seen, forcing) = walk_forced(
                 &mut model,
                 &lay,
                 &p,
@@ -916,6 +1100,7 @@ mod gate {
                 ids.len(),
                 t.elapsed().as_secs_f64()
             );
+            forced_clause(ck, &format!("{}_forced", img.name), &forcing);
             judge(
                 ck,
                 (&format!("{}_forced", img.name), "forced"),
@@ -931,13 +1116,14 @@ mod gate {
                 ids_off == ids,
                 "the acts-off set holds the same prompt ids",
             );
-            let seen = walk_forced(
+            let (seen, forcing) = walk_forced(
                 &mut model,
                 &lay,
                 &p_off,
                 (&ids_off, &fed_off),
                 Some((span.at.clone(), reference.as_slice())),
             )?;
+            forced_clause(ck, &format!("{}_forced_off", img.name), &forcing);
             judge(
                 ck,
                 (&format!("{}_forced_off", img.name), "forced_off"),
@@ -951,6 +1137,24 @@ mod gate {
         }
         // FAIL-first on the placement, on the small image with the reference's routes: the rows one position late, and no rows.
         let (p, ids, fed, at, reference) = small.ok_or("no small image")?;
+        // The walk's own guard: a prompt pass on taps armed forced would take the router's routes where the walk asks for the
+        // forced rows, so it is refused by name.
+        if arms.1 > 1 {
+            model.reset()?;
+            let said = match Body::prompt(&mut model, &ids[..2]) {
+                Err(e) => e.to_string(),
+                Ok(_) => String::from("walked"),
+            };
+            ck.line(
+                "failfirst_pass_on_forced_taps_refused",
+                said.contains("armed forced"),
+                &format!("a two-id prompt pass on the forced taps: {said}"),
+            );
+        } else {
+            println!(
+                "failfirst_pass_on_forced_taps_refused: not run (a load of one-row passes has no pass to refuse)"
+            );
+        }
         for (label, spliced) in [
             (
                 "rows_one_late",
@@ -958,7 +1162,8 @@ mod gate {
             ),
             ("no_rows", None),
         ] {
-            let seen = walk_forced(&mut model, &lay, &p, (&ids, &fed), spliced)?;
+            let (seen, forcing) = walk_forced(&mut model, &lay, &p, (&ids, &fed), spliced)?;
+            forced_clause(ck, &format!("failfirst_{label}_walk"), &forcing);
             let red = judge(
                 ck,
                 (&format!("failfirst_{label}"), label),
@@ -980,9 +1185,11 @@ mod gate {
 
     pub fn run() -> Result<(), GateError> {
         let t0 = Instant::now();
-        let arg = std::env::args().nth(1).ok_or(
-            "usage: gate_mistral5_vision <the real folder written as one .gguf> | --tower-only",
+        let args: Vec<String> = std::env::args().collect();
+        let arg = args.get(1).ok_or(
+            "usage: gate_mistral5_vision <the real folder written as one .gguf> [--plan-rows N] [--rows N] | --tower-only",
         )?;
+        let arms = arms(&args[2..])?;
         let set = TapSet::named(&taps::VISION_TAPS, taps::VISION)?;
         let mut ck = Checks::default();
         let imgs = host(&mut ck, &set)?;
@@ -992,7 +1199,7 @@ mod gate {
                 "{NAME}: the model phase was not run (--tower-only): placement of the rows in the prompt is unjudged"
             );
         } else {
-            model_phase(&mut ck, &arg, &set, &imgs, &rows)?;
+            model_phase(&mut ck, arg, &set, (&imgs, &rows), arms)?;
         }
         ck.summary(t0.elapsed().as_secs_f64());
         if ck.failed == 0 {

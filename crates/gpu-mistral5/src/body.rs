@@ -741,15 +741,34 @@ impl Body {
     /// The prompt `ids` from the model's position as passes of up to [`Body::cap`] rows, the head
     /// on the last row of the last; the argmax after it. A placed load's unit walks its blocks
     /// around the host tier's batch port ([`placed::walk_pass`]) inside one residency pass
-    /// ([`prompt_pass`]); a load opened with passes of one row walks the prompt as steps. A call
-    /// that fails part-way leaves the state where no step continues from: the next call resets.
+    /// ([`prompt_pass`]); a load opened with passes of one row walks the prompt as steps, and so
+    /// does a placed load's one id (the captured step is the walk of one row, and the only walk
+    /// that reads the taps' forced routes). A prompt pass on taps armed forced is refused by name:
+    /// it would take the router's routes where the gate asked for the forced ones. A call that
+    /// fails part-way leaves the state where no step continues from: the next call resets.
     pub fn prompt(model: &mut GpuModel<Body>, ids: &[u32]) -> Result<u32, GpuError> {
         const CALL: &str = "mistral5::Body::prompt";
         if ids.is_empty() {
             return Err(GpuError::shape(CALL, "a prompt of no id"));
         }
         let body = model.body_parts(CALL)?.2;
-        if body.cap() == 1 {
+        let steps = body.cap() == 1 || (ids.len() == 1 && body.embed.is_some());
+        if !steps
+            && body
+                .taps
+                .as_ref()
+                .is_some_and(placed::PlacedTaps::is_forced)
+        {
+            return Err(GpuError::shape(
+                CALL,
+                format!(
+                    "a prompt pass of {} ids on taps armed forced: the pass walk takes the router's routes, not the \
+                     forced rows (walk the prompt as steps)",
+                    ids.len()
+                ),
+            ));
+        }
+        if steps {
             let mut next = 0;
             for &id in ids {
                 next = model.step(&[id])?;
