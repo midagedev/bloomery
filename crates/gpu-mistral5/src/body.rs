@@ -29,6 +29,7 @@ use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::{Head, HeadNorm};
 use bloomery_gpu::host::placed::PlacedHost;
 use bloomery_gpu::host::served::prompt_pass;
+use bloomery_gpu::host::stream_side::StreamSide;
 use bloomery_gpu::model::Rollback;
 use bloomery_gpu::model::{CardBytes, ChainBody, Resident};
 use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
@@ -54,6 +55,8 @@ use crate::wide::WideSpec;
 
 #[path = "placed.rs"]
 pub mod placed;
+#[path = "stream.rs"]
+mod stream;
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Body";
@@ -160,6 +163,8 @@ pub struct Body {
     skip_take_back: bool,
     /// The image rows of the prompt call being walked ([`crate::media`]); `None` outside one.
     media: Option<crate::media::MediaStage>,
+    /// The prompt calls' host streaming (`BLOOMERY_XSTREAM`, [`stream`]): off until set.
+    xs: StreamSide,
 }
 
 /// The card format of the file tensor `t` (module doc).
@@ -553,6 +558,7 @@ impl Body {
             verified: None,
             skip_take_back: false,
             media: None,
+            xs: StreamSide::default(),
         })
     }
 
@@ -746,7 +752,20 @@ impl Body {
             return Ok(next);
         }
         let token = if body.placed.is_some() {
-            prompt_pass(model, |model| Body::run_units(model, ids))
+            prompt_pass(model, |model| {
+                let start = model.pos();
+                let history = {
+                    let (gpu, _, body) = model.body_parts(CALL)?;
+                    body.stream_begin(gpu.stream(), ids.len(), start)?
+                };
+                let r = Body::run_units(model, ids);
+                // The call's own error first: an end refused after a failed call is its echo.
+                let (gpu, _, body) = model.body_parts(CALL)?;
+                let ended = body.stream_end(gpu.stream(), r.is_ok() && !history);
+                let v = r?;
+                ended?;
+                Ok(v)
+            })
         } else {
             Body::run_units(model, ids)
         };
@@ -773,7 +792,8 @@ impl Body {
                 let h = if i + 1 == units { head.take() } else { None };
                 match body.placed.take() {
                     Some(mut p) => {
-                        let walked = placed::walk_pass((gpu, w), body, &mut p, (chunk.len(), h));
+                        let walked =
+                            placed::walk_pass((gpu, w), body, &mut p, (chunk.len(), at, h));
                         body.placed = Some(p);
                         walked?;
                     }

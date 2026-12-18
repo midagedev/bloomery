@@ -1279,6 +1279,12 @@ required-features = ["mistral5"]
 [[bin]]
 name = "gate_mistral5_body"
 required-features = ["mistral5", "hf"]
+# gate_mistral5_stream: the Mistral 5 prompt stream's `admit` on the cut written as one GGUF file and placed half on the
+# host: the folder refused under a residency machine, `split` refused in the form refusal, and `admit` against `off`
+# (an admit premise, the bytes an admit moves, the logits within a band). Fixture tier only.
+[[bin]]
+name = "gate_mistral5_stream"
+required-features = ["mistral5", "hf"]
 # generate_mistral5: a Mistral 5 checkpoint folder whole on one card, the prompt as the body's passes and greedy steps by
 # the captured graph, one stamped line a step (the timing runners' BLOOMERY_DECODE_BIN arm).
 [[bin]]

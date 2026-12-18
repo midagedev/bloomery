@@ -732,6 +732,61 @@ impl Gemm32Kernels {
         Ok(())
     }
 
+    /// [`Gemm32Kernels::enqueue_quantize_gemm32_relu_sqr`] over the clamped
+    /// square `relu(s · tanh(v / s))²` (`relu2_clamp::clamped_relu2`) at the
+    /// one scale the entry is compiled for, [`crate::relu2_clamp::CLAMP_SCALE`],
+    /// over the columns whose place `sel[col]` is below `n_card` (the card
+    /// slots of a route; [`Gemm32Kernels::enqueue_swiglu_quant32_sel`]'s
+    /// rule: a `HOST` column untouched and unread, a place in `[n_card, HOST)`
+    /// raised as `ExpertId`): the input of a clamped relu² expert's down
+    /// GEMM. Another `scale` and buffers short of `n_cols` are refused by name
+    /// before the launch. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_quantize_gemm32_relu2_clamp_sel(
+        &self,
+        stream: &CudaStream,
+        (x, n_cols): (&DeviceBuffer<f32>, usize),
+        (sel, n_card): (&DeviceBuffer<u32>, usize),
+        scale: f32,
+        act: &mut GemmAct32,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        let what = "Gemm32Kernels::enqueue_quantize_gemm32_relu2_clamp_sel";
+        if scale.to_bits() != crate::relu2_clamp::CLAMP_SCALE.to_bits() {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "a clamped relu² at scale {scale}: the entry is compiled for {} alone",
+                    crate::relu2_clamp::CLAMP_SCALE
+                ),
+            ));
+        }
+        let (grid, m, blocks, groups, steps) = act.quant_launch(what, n_cols)?;
+        if x.len() < n_cols * act.k {
+            return Err(GpuError::shape(
+                what,
+                format!("x.len() {} < n_cols*k = {n_cols}*{}", x.len(), act.k),
+            ));
+        }
+        if sel.len() < n_cols {
+            return Err(GpuError::shape(
+                what,
+                format!("sel.len() {} < n_cols {n_cols}", sel.len()),
+            ));
+        }
+        let n_card = launch_u32(what, "n_card", n_card)?;
+        let prep = self
+            .module
+            .prepare_relu2_clamp_quant32_sel(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
+        self.module.relu2_clamp_quant32_sel(
+            stream, &prep, x, sel, n_card, m, blocks, groups, steps, &mut act.q, &mut act.d,
+            &mut act.s, fault,
+        )?;
+        act.fill(n_cols);
+        #[cfg(bloomery_nvfp4_mma)]
+        self.native.quantize(stream, act)?;
+        Ok(())
+    }
+
     /// Enqueue `act = q8_1_32(silu(g) · u)` over the first `n_cols` slot
     /// columns (`act.k()` values each, slot-major as the gate and up GEMMs
     /// write them): one launch, the bytes `ElemKernels::enqueue_swiglu` then

@@ -37,11 +37,13 @@ pub const PLACED_RESERVE: u64 = 64 << 20;
 /// `crates/gpu-mistral5` at 2026-12-18]: the block program's rows 232.5 KiB (streams 3 x 3,072,
 /// seven 3,072-wide rows, the dense FFN's hidden and activation 2 x 12,288, three latent rows, the
 /// router's 512 logits, ten ids and weights; f32), the card leg's ten slots ~246 KiB (`h` 10 x
-/// 4,096 f32, its q8 and the down rows), the mixers' rows 175.5 KiB (the GDP projection 18,528, its
+/// 4,096 f32, its q8 and the down rows) and its route-GEMM form's ~52 KiB (the ten slots' 4,096
+/// values in the GEMM's q8 form, the row's 768 in it, the route's ids and slot lists), the
+/// mixers' rows 175.5 KiB (the GDP projection 18,528, its
 /// channels 7,680 and gates, the attention's q, k, v, lists and output), the listed flash partials
 /// 516 KiB (16 heads x 32 segments x 256 f32, and their max/sum pairs), the indexer's codes and
 /// histogram ~9 KiB, the hosted pass's sums and places 3.1 KiB and the embedding row 12 KiB:
-/// ~1.17 MiB; rounded up to 1.5 MiB. A load past the reserve is refused with the bytes it made.
+/// ~1.22 MiB; rounded up to 1.5 MiB. A load past the reserve is refused with the bytes it made.
 pub const PASS_ROW_BYTES: u64 = 3 << 19;
 
 /// The indexer's score row of a pass's rows, bytes a position of the context a pass row: one f32

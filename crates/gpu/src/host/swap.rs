@@ -321,6 +321,12 @@ pub enum Transform {
     /// scale is refused by name, as the card's NVFP4 load refuses it
     /// ([`crate::mxfp4::repack`]).
     Ue4m3Scales(Nvfp4From),
+    /// A checkpoint folder's MXFP4 rows (`GgmlType::MXFP4_ROWS`, `gguf::Place::Stack`): the
+    /// expert's code plane, values `2i` and `2i + 1` in code byte `i`, with its E8M0 scale plane
+    /// ([`Piece::with`], a byte a 32 values) into ggml's MXFP4 blocks the card holds: per 32
+    /// values the scale byte, then 16 bytes with value `j` the low nibble of byte `j` and value
+    /// `j + 16` the high. The slot part is 17 bytes a 16 code bytes.
+    Mxfp4Blocks,
 }
 
 /// The form an NVFP4 source holds an expert's codes and block scales in.
@@ -354,6 +360,7 @@ impl Transform {
             Transform::Ue4m3Scales(Nvfp4From::Blocks) => {
                 plane_len(Format::Nvfp4, Side::Scales, src_len)
             }
+            Transform::Mxfp4Blocks => src_len.is_multiple_of(16).then_some(src_len / 16 * 17),
         }
     }
 
@@ -403,17 +410,65 @@ impl Transform {
                 }
                 dst.copy_from_slice(src);
             }
+            Transform::Mxfp4Blocks => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    "Mxfp4Blocks: the code plane alone, without its scale plane (Piece::apply)",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Transform::apply`] with the second plane `with` a transform reads beside `src`: the
+    /// scale plane of [`Transform::Mxfp4Blocks`], a byte a 32 values of `src`'s; empty for every
+    /// other transform. Refused by name, before `dst` is written: a `with` of another length, and
+    /// [`Transform::apply`]'s refusals.
+    pub fn apply_with(self, src: &[u8], with: &[u8], dst: &mut [u8]) -> Result<(), GpuError> {
+        const WHAT: &str = "Transform::apply_with";
+        if self != Transform::Mxfp4Blocks {
+            if !with.is_empty() {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("{self:?} reads no second plane, given {} bytes", with.len()),
+                ));
+            }
+            return self.apply(src, dst);
+        }
+        if self.target_len(src.len()) != Some(dst.len()) || with.len() * 16 != src.len() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "Mxfp4Blocks: {} code bytes and {} scale bytes into a slot part of {}",
+                    src.len(),
+                    with.len(),
+                    dst.len()
+                ),
+            ));
+        }
+        for ((block, codes), &scale) in dst.chunks_exact_mut(17).zip(src.chunks_exact(16)).zip(with)
+        {
+            block[0] = scale;
+            for j in 0..8 {
+                // Values 2j, 2j + 1 (byte j) and 2j + 16, 2j + 17 (byte j + 8) go to bytes 2j and
+                // 2j + 1: value v the low nibble of byte v, value v + 16 the high.
+                let (lo, hi) = (codes[j], codes[j + 8]);
+                block[1 + 2 * j] = (lo & 0x0F) | (hi << 4);
+                block[2 + 2 * j] = (lo >> 4) | (hi & 0xF0);
+            }
         }
         Ok(())
     }
 }
 
 /// One part of an expert as its source holds it: `bytes`, turned into the
-/// slot's by `transform`.
+/// slot's by `transform`, which reads `with` beside them where it takes a
+/// second plane ([`Transform::Mxfp4Blocks`]'s scales; empty otherwise).
 #[derive(Clone, Copy, Debug)]
 pub struct Piece<'a> {
     pub bytes: &'a [u8],
     pub transform: Transform,
+    pub with: &'a [u8],
 }
 
 impl Piece<'_> {
@@ -421,6 +476,11 @@ impl Piece<'_> {
     #[must_use]
     pub fn target_len(&self) -> Option<usize> {
         self.transform.target_len(self.bytes.len())
+    }
+
+    /// The piece into `dst`, its slot's bytes ([`Transform::apply_with`]).
+    pub fn apply(&self, dst: &mut [u8]) -> Result<(), GpuError> {
+        self.transform.apply_with(self.bytes, self.with, dst)
     }
 }
 
@@ -558,9 +618,7 @@ pub trait SwapSource: Send + Sync {
                         ),
                     ));
                 }
-                piece
-                    .transform
-                    .apply(piece.bytes, &mut dst[at..at + want])?;
+                piece.apply(&mut dst[at..at + want])?;
                 at += want;
             }
             Ok(())
@@ -5828,6 +5886,63 @@ mod tests {
         }
     }
 
+    /// A folder's MXFP4 rows stage as ggml's blocks ([`Transform::Mxfp4Blocks`]): two 32-value
+    /// blocks whose value `j` and `j + 16` differ give, per block, the scale byte and then
+    /// value `j` in the low nibble and `j + 16` in the high of byte `j`, the layout
+    /// `crate::mxfp4::decode_block` reads in value order. A scale plane of
+    /// another length, a code plane of no whole 16 bytes, a second plane under another transform
+    /// and the code plane alone through `apply` are refused by name with the slot unwritten.
+    /// Mutant: the nibbles copied in the planes' order (value `2i` low, `2i + 1` high) — the
+    /// decode reads other values.
+    #[test]
+    fn a_folder_mxfp4_expert_stages_as_ggml_blocks() {
+        // Value v of block b: v and v + 16 differ, and so do v and 2v but at v = 0. The planes hold
+        // values 2i, 2i + 1 in code byte i.
+        let value = |b: usize, v: usize| ((7 * v + 3 * b + 5 * (v / 16)) % 16) as u8;
+        let codes: Vec<u8> = (0..2)
+            .flat_map(|b| (0..16).map(move |i| value(b, 2 * i) | (value(b, 2 * i + 1) << 4)))
+            .collect();
+        let scales = [0x7Fu8, 0x81];
+        let piece = super::Piece {
+            bytes: &codes,
+            transform: Transform::Mxfp4Blocks,
+            with: &scales,
+        };
+        assert_eq!(piece.target_len(), Some(34));
+        let mut slot = [0u8; 34];
+        piece.apply(&mut slot).expect("two whole blocks");
+        for (b, block) in slot.chunks_exact(17).enumerate() {
+            assert_eq!(block[0], scales[b], "block {b}'s scale byte");
+            for j in 0..16 {
+                let q = block[1 + j];
+                assert_eq!(q & 0x0F, value(b, j), "block {b} value {j}");
+                assert_eq!(q >> 4, value(b, j + 16), "block {b} value {}", j + 16);
+            }
+        }
+        let mut untouched = [0xAAu8; 34];
+        for (src, with) in [(&codes[..], &scales[..1]), (&codes[..30], &scales[..])] {
+            assert!(
+                Transform::Mxfp4Blocks
+                    .apply_with(src, with, &mut untouched)
+                    .is_err()
+            );
+        }
+        assert!(
+            Transform::Identity
+                .apply_with(&codes, &scales, &mut [0u8; 32])
+                .is_err()
+        );
+        assert!(
+            Transform::Mxfp4Blocks
+                .apply(&codes, &mut untouched)
+                .is_err()
+        );
+        assert!(
+            untouched.iter().all(|&b| b == 0xAA),
+            "a refusal wrote the slot"
+        );
+    }
+
     /// A card table against its map and ledger: the map's own copy is off
     /// neither; a copy that kept a landed flip's victim in its old slot is
     /// off both there, and doubles the slot the admitted expert took; a check
@@ -6180,6 +6295,7 @@ mod tests {
                 Ok(Piece {
                     bytes: &[],
                     transform: Transform::Identity,
+                    with: &[],
                 })
             }
 

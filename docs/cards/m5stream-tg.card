@@ -1,0 +1,22 @@
+# chonk-stream (2026-12-18): decode after the prompt with the admit stream's machine running (BLOOMERY_RESIDENCY=mid-p0-s1
+# BLOOMERY_XSTREAM=admit) against the levers unset, same copy. Looks (7 steps, untimed): after a 4096-id admit prompt
+# 107-111 tok/s (the kept placement holds the prompt's hot experts) against 99.9 off; with the machine and no stream
+# 89.0. m5prompt-tg.card's rows: 95.5 (p32) / 93.4 (p4096).
+kind: baseline
+question: does decode lose rate with the residency machine and the admit stream on (tg after a p32 and a p4096 prompt),
+  against the levers unset?
+term: tg tok/s @ n=256 after a prompt of 32 and of 4096 ids (ptext.txt), generate_mistral5 --placed (ctx 4608) on
+  /dev/shm/chonk-stream/nano.gguf, RTX 5090, steps 1..255 of the stamped step lines; three loads per arm (admit, unset)
+unit: tok/s
+predict: 88..115
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card, inside the round's
+  hold; no compute process of another round on the card at arm start; /proc/pressure/cpu recorded before and after each
+  arm
+reason: the no-decode-regression rows the brief asks for beside the prompt rows; they decide whether admit can be the
+  default on a .gguf load
+decide-in: compare arm to arm: admit at or above unset makes it the .gguf default; below it, admit stays opt-in and the
+  machine's decode work is the next term
+decide-below: read the machine's flips and copies during the steps (BLOOMERY_STEP_STATS=1 look) before any default
+  changes: the machine's decode work is a cost the prompt gain must be weighed against
+decide-above: read the plan line and the stream line (kept placement, admitted experts) before crediting the decode gain
+  to the kept placement

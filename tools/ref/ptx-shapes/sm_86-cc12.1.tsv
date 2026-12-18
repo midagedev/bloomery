@@ -503,6 +503,9 @@ generate_ds41   q5_quantize_q8_sel_clamp_sqr             0           0
 generate_ds41   relu2_clamp_rows                         0           0
 generate_ds41   sigmoid_keyed_512_10_pick                0           0
 generate_ds41   sigmoid_keyed_512_10_router              0           0
+# PIN(2026-12-18): Mistral 5's MXFP4 route GEMM (crates/gpu/src/gemm/kernels32.rs gemm_mxfp4, relu2_clamp_quant32_sel): 0/0 [derived: gemm_iq4nl's body with the MXFP4 block decode, relu_sqr_quant32's body with the clamp's tanh and swiglu_quant32_sel's selection; 0/0 measured on sm_120a], not measured on this arch until a scan on it runs.
+generate_ds41   gemm_mxfp4                               0           0
+generate_ds41   relu2_clamp_quant32_sel                  0           0
 generate_ds41   q5k_gemv_sel                             0           0
 generate_ds41   q5k_gemv_sel_at                          0           0
 # PIN(2026-10-14): on cc 12.1 the driver JIT gives q5k_gemv_tiles 64 registers (.minnctapersm 4: 4 blocks of 256 threads an SM) and keeps 104 bytes a thread in local memory, where the cc 8.6 JIT keeps 0 (tools/ref/ptx-shapes.tsv).

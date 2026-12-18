@@ -1026,12 +1026,14 @@ mod gate {
                 return Ok(Piece {
                     bytes: &NAN_SCALES,
                     transform: Transform::Ue4m3Scales(Nvfp4From::Plane),
+                    with: &[],
                 });
             }
             let at = (li(layer) * E + id as usize) * PARTS + part;
             Ok(Piece {
                 bytes: &self.bytes[at],
                 transform: Transform::Identity,
+                with: &[],
             })
         }
 
