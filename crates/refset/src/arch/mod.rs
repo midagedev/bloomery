@@ -28,6 +28,7 @@ pub mod mimo2;
 pub mod minicpmv4_7;
 pub mod minimaxm3;
 pub mod minimaxm31;
+pub mod mistral5;
 pub mod mistrallarge4;
 pub mod musespark;
 pub mod nemotron_h;
@@ -78,6 +79,7 @@ static BY_ARCH: &[(&str, &[&Family])] = &[
     (gemma_embedding2::ARCH, gemma_embedding2::FAMILIES),
     (ernie55::ARCH, ernie55::FAMILIES),
     (ergo::ARCH, ergo::FAMILIES),
+    (mistral5::ARCH, mistral5::FAMILIES),
 ];
 
 /// The families of architecture `arch`; none for one the table does not hold.

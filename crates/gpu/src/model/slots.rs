@@ -1594,6 +1594,9 @@ mod tests {
                 format!("slot 6's rows {:?} of 4 ids", r.rows)
             );
         }
-        assert_eq!(range(6, 4..4).ids("slot admission", &ids).unwrap(), &[]);
+        assert_eq!(
+            range(6, 4..4).ids("slot admission", &ids).unwrap(),
+            &[] as &[u32]
+        );
     }
 }

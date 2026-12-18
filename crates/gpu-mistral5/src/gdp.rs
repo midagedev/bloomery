@@ -19,7 +19,7 @@
 //! y          = rms_norm_64(o ⊙ silu(z_h)) ⊙ w the gate first, then the norm of the head's 64
 //! ```
 //!
-//! What it shares with the Gated DeltaNet kernels ([`super::conv`], [`super::delta`]): the conv
+//! What it shares with the Gated DeltaNet kernels ([`bloomery_gpu::linear::conv`], [`bloomery_gpu::linear::delta`]): the conv
 //! ring and its indexing ([`ring_input`], [`RING_ROWS`] slots, one launch's units
 //! [`units`]), the delta step's column geometry and arithmetic (a value column's [`HEAD`] keys
 //! over [`LANES_PER_COLUMN`] lanes: [`lane_keys`], [`lane_dot`], [`column_sum`], [`decay_row`],
@@ -81,19 +81,19 @@
 //! non-finite input reaches it, and so does a state that stops being finite: `Sᵢ·qᵢ`), and the norm
 //! [`FaultSite::LinearGate`] for a non-finite `z`, gain or mean, its head written non-finite.
 
-use super::conv::units;
-use super::delta::{
+use bloomery_gpu::GpuError;
+use bloomery_gpu::check_alignment;
+use bloomery_gpu::cores::global_addr;
+use bloomery_gpu::fault::{FaultSink, FaultSite, quad_finite};
+use bloomery_gpu::launch_u32;
+use bloomery_gpu::linear::conv::units;
+use bloomery_gpu::linear::delta::{
     KEYS_PER_LANE, LANES_PER_COLUMN, column_sum, decay_row, key_of, lane_dot, lane_keys, update_row,
 };
-use super::{
+use bloomery_gpu::linear::{
     CONV_ROWS, CONV_TAPS, DECAY_HEAD, HEAD, Q_SCALE, RING_ROWS, expf_ik, ring_input, sigmoid, silu,
     softplus,
 };
-use crate::GpuError;
-use crate::cores::global_addr;
-use crate::fault::{FaultSink, FaultSite, quad_finite};
-use crate::launch_u32;
-use crate::tensor::check_alignment;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::float::{fma_rn_f32, mul_rn_f32};
 use cuda_device::vector::U32x4;
@@ -775,7 +775,7 @@ impl GdpKernels {
     pub fn load(ctx: &Arc<CudaContext>) -> Result<GdpKernels, GpuError> {
         // SAFETY: this package owns the embedded device bundle produced for the module above;
         // the launcher checks its launch contract.
-        let module = unsafe { crate::shared_module!(gdp_kernels, ctx)? };
+        let module = unsafe { bloomery_gpu::shared_module!(gdp_kernels, ctx)? };
         Ok(GdpKernels { module })
     }
 

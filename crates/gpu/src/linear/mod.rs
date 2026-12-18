@@ -7,8 +7,6 @@
 //! The gated short conv ([`shortconv`]) shares the conv ring's indexing
 //! ([`ring_input`]) and nothing else. [`seqs`] runs the conv and the delta
 //! step over several sequences' stores in one launch each.
-//! [`gdp`] holds the Gated DeltaProduct layer's conv and delta kernels (Mistral 5), which share
-//! the ring, the delta step's column arithmetic and the functions below.
 //! The projections around them (`W_qkv`, `w_β`, `w_α`, `W_gate`, `W_out`) are the tree's dense
 //! gemv/GEMM and are not here.
 //!
@@ -64,7 +62,6 @@ pub mod conv;
 pub mod conv_res;
 pub mod conv_tail;
 pub mod delta;
-pub mod gdp;
 pub mod mixer_kda;
 pub mod norm_gate;
 pub mod out_gate;
@@ -118,7 +115,7 @@ pub const CARRY_HEAD: usize = chain::linear::CARRY_HEAD;
 ///
 /// `ring` addresses `rows · ch` readable f32s, `c < ch` and `rows > d >= 1`.
 #[inline(always)]
-pub(crate) unsafe fn ring_input(
+pub unsafe fn ring_input(
     ring: *const f32,
     rows: usize,
     p: usize,

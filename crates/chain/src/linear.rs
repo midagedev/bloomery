@@ -245,7 +245,7 @@ pub const GDP_V: usize = 64;
 /// each a query of [`HEAD`] values and `steps` keys of [`HEAD`] and values of `v_dim`, absorbed
 /// in order by `steps` Householder updates a token under one decay. A head's state is
 /// `[v_dim][HEAD]`. The conv ring is [`DELTA_RING`]; the layer's rule and layouts are written
-/// with its kernels (`bloomery_gpu::linear::gdp`).
+/// with its kernels (`bloomery_gpu_mistral5::gdp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdpShape {
     /// Heads, for queries, keys and values alike (the reference requires `n_qk_heads ==

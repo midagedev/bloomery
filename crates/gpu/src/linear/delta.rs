@@ -181,7 +181,7 @@ pub fn key_of(j: usize, i: usize) -> usize {
 
 /// One lane's sum of `Σ a[i]·b[i]` over its sixteen values (module doc).
 #[inline(always)]
-pub(super) fn lane_dot(a: [f32; KEYS_PER_LANE], b: [f32; KEYS_PER_LANE]) -> f32 {
+pub fn lane_dot(a: [f32; KEYS_PER_LANE], b: [f32; KEYS_PER_LANE]) -> f32 {
     let mut p = [
         mul_rn_f32(a[0], b[0]),
         mul_rn_f32(a[1], b[1]),
@@ -242,7 +242,7 @@ unsafe fn ld4<const NC: bool>(g: u64) -> [f32; 4] {
 /// `NC` memory no thread writes while the kernel runs; `j <
 /// LANES_PER_COLUMN`.
 #[inline(always)]
-pub(super) unsafe fn lane_keys<const NC: bool>(g: u64, j: usize) -> [f32; KEYS_PER_LANE] {
+pub unsafe fn lane_keys<const NC: bool>(g: u64, j: usize) -> [f32; KEYS_PER_LANE] {
     let mut v = [0.0f32; KEYS_PER_LANE];
     for r in 0usize..4 {
         cuda_device::thread::__unroll_config::<0>();
@@ -260,7 +260,7 @@ pub(super) unsafe fn lane_keys<const NC: bool>(g: u64, j: usize) -> [f32; KEYS_P
 /// The eight lanes of a column summed by the xor butterfly; every lane of
 /// the column ends with the same bits.
 #[inline(always)]
-pub(super) fn column_sum(x: f32) -> f32 {
+pub fn column_sum(x: f32) -> f32 {
     let mut s = x;
     s += warp::shuffle_xor_f32(s, 4);
     s += warp::shuffle_xor_f32(s, 2);
@@ -301,7 +301,7 @@ fn rule_update<const DECAY: u32>(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(super) fn decay_row<const DECAY: u32>(
+pub fn decay_row<const DECAY: u32>(
     mut s: [f32; KEYS_PER_LANE],
     dk: [f32; KEYS_PER_LANE],
     dh: f32,
@@ -318,7 +318,7 @@ pub(super) fn decay_row<const DECAY: u32>(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(super) fn update_row(
+pub fn update_row(
     mut s: [f32; KEYS_PER_LANE],
     k: [f32; KEYS_PER_LANE],
     u: f32,

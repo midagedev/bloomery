@@ -14,7 +14,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 /// Check the base alignment of a buffer read or written as vectors of `V`.
-pub(crate) fn check_alignment<V, T>(
+pub fn check_alignment<V, T>(
     what: &'static str,
     name: &'static str,
     buf: &DeviceBuffer<T>,

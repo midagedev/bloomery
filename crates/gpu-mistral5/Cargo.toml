@@ -12,4 +12,8 @@ workspace = true
 cuda-device.workspace = true
 cuda-host.workspace = true
 cuda-core.workspace = true
+bloomery-chain = { path = "../chain" }
 bloomery-gpu = { path = "../gpu" }
+bloomery-gguf = { path = "../gguf" }
+bloomery-levers = { path = "../levers" }
+bloomery-model = { path = "../model" }

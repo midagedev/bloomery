@@ -142,6 +142,8 @@ pub mod rows;
 pub(crate) mod seq_rows;
 pub mod site;
 pub(crate) mod tensor;
+/// The base-alignment check of a vector launch's buffers, for the family crates' launchers.
+pub use tensor::check_alignment;
 pub mod token_major;
 pub(crate) mod upload;
 pub mod vha;
