@@ -32,7 +32,7 @@
 //! it stay text.
 
 use crate::callstream::Progress;
-use crate::constrain::{Call, CallMode, Fun, Part, Refusal, call};
+use crate::constrain::{Call, CallMode, Ends, Fun, Part, Refusal, Style, call};
 use crate::dsml::{Scanned, ToolCall};
 use crate::engine::Tokenizer;
 use crate::hermes::{self, HermesError};
@@ -186,9 +186,14 @@ impl ErgoScan {
 /// spells it (compact), the name a choice among `funs` when there are several, the arguments
 /// one JSON object of the function's parameters. The opener is `<ctrl3>`.
 pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refusal> {
+    // The scan cuts the call at the first close.
+    let inside = Style::JsonInMarkup(Ends {
+        close: CALL_CLOSE,
+        never: &[],
+    });
     let body = call(funs, "{\"name\":\"", str::to_owned, |f| {
         let mut parts = vec![Part::Text("\",\"arguments\":".to_owned())];
-        parts.extend(f.object()?);
+        parts.extend(f.object(inside)?);
         parts.push(Part::Text(format!("}}{CALL_CLOSE}")));
         Ok(parts)
     })?;

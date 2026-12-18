@@ -2,19 +2,22 @@
 //!
 //! A free string may take any token whose text its quoting lets through, so
 //! which tokens those are is a property of the vocabulary alone: one decode of
-//! every id at bind, not a scan a request or a step repeats. The class of a
-//! JSON string (no `"`, no `\`, no control character; and, where a tag could
-//! open or end a value, no `<`) is built here; a raw value's automaton
-//! ([`RawTags`]), which depends on its format's tags, is built on first use
-//! for each set of tags (a handful ever occur).
+//! every id at bind, not a scan a request or a step repeats. A JSON string's
+//! body ([`JsonStr`]: JSON's escapes, and inside markup none of the format's
+//! tags) and a raw value's automaton ([`RawTags`]) are built for each set of
+//! tags on first use (a handful ever occur); the plain JSON body's every state
+//! is read here, at bind.
 //! A token's text is its single-id decode: a byte-level token that is half a
 //! character decodes to the replacement character, which holds none of the
-//! bytes a class forbids, so the class reads the same either way.
+//! bytes a JSON body or a tag reads, and the automata refuse it only where a
+//! split character could matter (inside an escape, or where a tag could go on
+//! with one).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::Refusal;
+use super::jsonstr::JsonStr;
 use super::raw::{Ends, RawTags};
 use crate::engine::Tokenizer;
 
@@ -38,41 +41,12 @@ impl Bits {
     }
 }
 
-/// The tokens a free string may take, with each one's length in characters.
-#[derive(Clone, Debug)]
-pub(crate) struct Class {
-    ok: Arc<Bits>,
-    chars: Arc<[u8]>,
-}
-
 /// Characters a count holds exactly; a longer token counts as this many and
 /// fits no length limit.
-const CHARS_CAP: u8 = u8::MAX;
-
-impl Class {
-    /// Whether `id` is in the class and fits `room` more characters
-    /// (`usize::MAX` for a string with no limit).
-    pub(crate) fn fits(&self, id: u32, room: usize) -> bool {
-        if !self.ok.has(id) {
-            return false;
-        }
-        let n = self.chars[id as usize];
-        room == usize::MAX || (n < CHARS_CAP && usize::from(n) <= room)
-    }
-
-    /// The characters `id` adds to a string.
-    pub(crate) fn len_of(&self, id: u32) -> usize {
-        self.chars.get(id as usize).map_or(0, |&n| usize::from(n))
-    }
-
-    /// The vocabulary size the class was read over.
-    pub(crate) fn n_vocab(&self) -> usize {
-        self.chars.len()
-    }
-}
+pub(super) const CHARS_CAP: u8 = u8::MAX;
 
 /// The vocabulary read once: every id's text, its length in characters, the
-/// stop ids, the special ids, and the two JSON-string classes.
+/// stop ids, the special ids, and the JSON string bodies.
 pub(crate) struct Vocab {
     /// Every id's text, concatenated; id `i` is `text[at[i]..at[i + 1]]`.
     text: String,
@@ -86,9 +60,9 @@ pub(crate) struct Vocab {
     numeric: Vec<u32>,
     stops: Arc<[u32]>,
     special: Bits,
-    json: Class,
-    /// `json` without the tokens that hold a `<`.
-    json_in_markup: Class,
+    /// The JSON string bodies built so far, by the tags they keep clear of
+    /// (`None`: the plain body, built and read at bind).
+    json: Mutex<HashMap<Option<Ends>, Arc<JsonStr>>>,
     /// The raw values' automata built so far, by their tags.
     raw: Mutex<HashMap<Ends, Arc<RawTags>>>,
 }
@@ -103,8 +77,6 @@ impl Vocab {
         let mut chars = Vec::with_capacity(n);
         let mut first: Vec<Vec<u32>> = vec![Vec::new(); 256];
         let mut numeric = Vec::new();
-        let mut json = Bits::new(n);
-        let mut json_in_markup = Bits::new(n);
         let mut special = Bits::new(n);
         for id in 0..n {
             let id32 = u32::try_from(id).expect("a vocabulary fits u32");
@@ -127,15 +99,6 @@ impl Vocab {
             {
                 numeric.push(id32);
             }
-            let safe = !piece.is_empty()
-                && !stop
-                && !piece.bytes().any(|b| matches!(b, b'"' | b'\\') || b < 0x20);
-            if safe {
-                json.set(id);
-                if !piece.contains('<') {
-                    json_in_markup.set(id);
-                }
-            }
             text.push_str(&piece);
         }
         at.push(u32::try_from(text.len()).expect("the vocabulary's text fits u32"));
@@ -145,15 +108,12 @@ impl Vocab {
             .max()
             .expect("a model's vocabulary is non-empty");
         let chars: Arc<[u8]> = chars.into();
-        Vocab {
-            json: Class {
-                ok: Arc::new(json),
-                chars: Arc::clone(&chars),
-            },
-            json_in_markup: Class {
-                ok: Arc::new(json_in_markup),
-                chars: Arc::clone(&chars),
-            },
+        let plain = Arc::new(
+            JsonStr::new(None, Arc::clone(&chars))
+                .expect("a body that keeps clear of no tag builds"),
+        );
+        let vocab = Vocab {
+            json: Mutex::new(HashMap::from([(None, Arc::clone(&plain))])),
             text,
             at,
             longest,
@@ -163,7 +123,9 @@ impl Vocab {
             stops,
             special,
             raw: Mutex::new(HashMap::new()),
-        }
+        };
+        plain.read_all(&vocab);
+        vocab
     }
 
     /// The byte length of the longest piece.
@@ -179,15 +141,20 @@ impl Vocab {
         &self.stops
     }
 
-    /// The tokens a JSON string's body may take.
-    pub(crate) fn json_class(&self) -> Class {
-        self.json.clone()
-    }
-
-    /// The tokens a JSON string's body may take inside a chat format's
-    /// markup: [`Vocab::json_class`] without a token that holds a `<`.
-    pub(crate) fn json_class_in_markup(&self) -> Class {
-        self.json_in_markup.clone()
+    /// A JSON string's body that spells none of `tags`' (none for `None`),
+    /// built on first use.
+    pub(crate) fn json_str(&self, tags: Option<Ends>) -> Result<Arc<JsonStr>, Refusal> {
+        if let Some(t) = self
+            .json
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tags)
+        {
+            return Ok(Arc::clone(t));
+        }
+        let built = Arc::new(JsonStr::new(tags, Arc::clone(&self.chars))?);
+        let mut cache = self.json.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Arc::clone(cache.entry(tags).or_insert(built)))
     }
 
     /// The automaton of a raw value whose format reads it by `ends`, built

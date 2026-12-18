@@ -18,10 +18,12 @@
 //!   has to guess at. Only a choice that is the last part of its list carries
 //!   a continuation per option (a tool call's arguments differ by the tool);
 //!   every other choice returns to the parts after it.
-//! - A free JSON string takes any token of its class ([`Class`]) while it fits
-//!   the length limit, and ends on a token whose text is a non-empty prefix of
-//!   the forced text that can follow it: a token `",` ends a string and takes
-//!   the `,` after it. The rest of that text is tokenised canonically from
+//! - A free JSON string takes any token its body's automaton ([`JsonStr`])
+//!   takes at its state (JSON's escapes, across tokens; inside markup none of
+//!   the format's tags) while it fits the length limit, and, outside an
+//!   escape, ends on a token whose text is a non-empty prefix of the forced
+//!   text that can follow it: a token `",` ends a string and takes the `,`
+//!   after it. The rest of that text is tokenised canonically from
 //!   where the end token stopped. A number takes the tokens of a JSON number's
 //!   characters while they still spell the front of one, and ends the same
 //!   way once they spell a whole one.
@@ -63,8 +65,9 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 use super::Refusal;
+use super::jsonstr::{Join, JsonStr};
 use super::raw::{Ends, RawTags, Run};
-use super::vocab::{Class, Vocab};
+use super::vocab::Vocab;
 use crate::api::relock;
 use crate::engine::{Sampler, Tokenizer};
 use crate::sampling;
@@ -72,15 +75,18 @@ use crate::sampling;
 /// How a free string is quoted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Style {
-    /// A JSON string in a reply no tool-call scan reads: its quotes are the
-    /// surrounding text's, and its body takes no `"`, no `\` and no control
-    /// character.
+    /// A JSON string no scan cuts at a tag: a reply no tool-call scan reads,
+    /// or a call whose scan finds the arguments' end by the JSON itself
+    /// (Mistral's, Inkling 2's). Its quotes are the surrounding text's, and
+    /// its body is any JSON string body: no raw `"` or control character, and
+    /// each `\` the start of an escape ([`JsonStr`]).
     Json,
     /// A JSON string inside a chat format's markup, or in a reply the
-    /// request's tool-call scan reads: the body also takes no `<`, since a
-    /// tag begins with one and would end the markup's value, or open a call,
-    /// inside the string.
-    JsonInMarkup,
+    /// request's tool-call scan reads: the body also spells none of the tags
+    /// that scan reads there (the close and the never tags alike), which
+    /// would end the markup's value, or open a call, inside the string. A
+    /// `<` that begins none of them is text.
+    JsonInMarkup(Ends),
     /// Raw text that its format's scan reads up to its close: the body takes
     /// any text that spells none of the format's tags ([`Ends`]).
     Raw(Ends),
@@ -89,16 +95,16 @@ pub(crate) enum Style {
 impl Style {
     /// Whether a string is written as JSON, quoted and escaped.
     pub(crate) fn is_json(self) -> bool {
-        matches!(self, Style::Json | Style::JsonInMarkup)
+        matches!(self, Style::Json | Style::JsonInMarkup(_))
     }
 
     /// The style of a JSON string inside an object or array written in this
-    /// style: a raw value is markup's, so the strings in one it holds are in
-    /// markup.
+    /// style: a raw value is markup's, so the strings in one it holds keep
+    /// clear of the tags the raw value does.
     pub(crate) fn nested(self) -> Style {
         match self {
             Style::Json => Style::Json,
-            Style::JsonInMarkup | Style::Raw(_) => Style::JsonInMarkup,
+            Style::JsonInMarkup(tags) | Style::Raw(tags) => Style::JsonInMarkup(tags),
         }
     }
 }
@@ -275,8 +281,8 @@ struct FreeStep {
 /// What a free string's body may hold.
 #[derive(Debug)]
 enum Body {
-    /// A JSON string's: the tokens of its class.
-    Json(Class),
+    /// A JSON string's: its body's automaton.
+    Json(Arc<JsonStr>),
     /// A raw value's: the automaton of its format's tags, and the text of the
     /// tag before it that the value's first token writes (`None` where the
     /// tag is forced whole).
@@ -775,18 +781,17 @@ fn free_step(
         Some(Part::Text(t)) => Some(t.as_str()),
         _ => None,
     };
-    let class = match style {
-        Style::Json | Style::JsonInMarkup => {
+    let body = match style {
+        Style::Json | Style::JsonInMarkup(_) => {
             if tail.is_some_and(|t| !t.starts_with('"')) {
                 return Err(refuse(
                     "internal: a JSON string's closing text does not begin with a quote".to_owned(),
                 ));
             }
-            if style == Style::Json {
-                env.vocab.json_class()
-            } else {
-                env.vocab.json_class_in_markup()
-            }
+            env.vocab.json_str(match style {
+                Style::JsonInMarkup(tags) => Some(tags),
+                _ => None,
+            })?
         }
         Style::Raw(ends) => {
             if !tail.is_some_and(|t| t.starts_with(ends.close)) {
@@ -823,7 +828,7 @@ fn free_step(
     }
     Ok((
         FreeStep {
-            body: Body::Json(class),
+            body: Body::Json(body),
             max,
         },
         0,
@@ -1372,7 +1377,9 @@ enum Ctx {
         /// The ids that end it, ascending, read once it is picked from; a raw
         /// value's for the automaton's state they were read at.
         ends: Option<Arc<[u32]>>,
-        /// A raw value's automaton state ([`RawTags::run`]).
+        /// A raw value's automaton state ([`RawTags::run`]), or a JSON
+        /// string body's ([`JsonStr::run`]): where its escape and the tags
+        /// it keeps clear of stand.
         state: usize,
         /// The bytes of a raw value's lead written so far.
         led: usize,
@@ -1461,6 +1468,14 @@ fn free_of(prog: &Program, step: usize) -> &FreeStep {
     match &prog.steps[step] {
         Step::Free(f) => f,
         other => unreachable!("a free string's context stands on {other:?}"),
+    }
+}
+
+/// The JSON string body of a free step [`Walk::joining`] found.
+fn json_body(f: &FreeStep) -> &JsonStr {
+    match &f.body {
+        Body::Json(body) => body,
+        Body::Raw { .. } => unreachable!("a join opens a JSON string"),
     }
 }
 
@@ -1929,7 +1944,18 @@ impl Walk {
     /// The ids `h` allows, of a row of `n`.
     fn allowed<'a>(&'a self, h: &'a Head, n: usize) -> Box<dyn Iterator<Item = u32> + 'a> {
         if let Some(&id) = h.forced.last() {
-            return Box::new(std::iter::once(id));
+            let joins: Vec<u32> = self
+                .joining(h)
+                .map(|(f, _, joins)| {
+                    let room = f.room(0);
+                    joins
+                        .iter()
+                        .filter(|j| json_body(f).join_fits(j, room))
+                        .map(|j| j.0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Box::new(std::iter::once(id).chain(joins));
         }
         let ends = |e: &'a Option<Arc<[u32]>>| e.iter().flat_map(|e| e.iter().copied());
         match &h.ctx {
@@ -1949,12 +1975,19 @@ impl Walk {
                 let f = free_of(prog, *step);
                 let room = f.room(*chars);
                 match &f.body {
-                    Body::Json(class) => {
-                        let n = if room > 0 { n.min(class.n_vocab()) } else { 0 };
-                        let class = (0..n)
+                    Body::Json(body) => {
+                        let state = *state;
+                        let read = body.tokens(state, &self.vocab);
+                        let n = if room > 0 {
+                            n.min(self.vocab.n_vocab())
+                        } else {
+                            0
+                        };
+                        let value = (0..n)
                             .filter_map(|i| u32::try_from(i).ok())
-                            .filter(move |&id| class.fits(id, room));
-                        Box::new(class.chain(ends(e)))
+                            .filter(move |&id| body.fits(&read, state, id, room, &self.vocab));
+                        let closes = body.closes(state);
+                        Box::new(value.chain(ends(e).filter(move |_| closes)))
                     }
                     Body::Raw { tags, lead } => {
                         if let Some(rest) = lead.as_deref().map(|l| &l[*led..])
@@ -2008,6 +2041,31 @@ impl Walk {
             if f == id {
                 h.forced.pop();
                 push_new(out, h);
+                return;
+            }
+            // A token that writes the forced id and goes on into the string.
+            let joined = self.joining(&h).and_then(|(free, at, joins)| {
+                let k = joins.binary_search_by_key(&id, |j| j.0).ok()?;
+                let j = joins[k];
+                json_body(free)
+                    .join_fits(&j, free.room(0))
+                    .then_some((at, j.1, j.2))
+            });
+            if let Some((at, state, chars)) = joined
+                && let Some(frame) = h.frames.last_mut()
+            {
+                frame.at += 1;
+                let prog = Arc::clone(&frame.prog);
+                h.forced.clear();
+                h.ctx = Ctx::Free {
+                    prog,
+                    step: at,
+                    chars,
+                    ends: None,
+                    state,
+                    led: 0,
+                };
+                push_new(out, h);
             }
             return;
         }
@@ -2055,16 +2113,16 @@ impl Walk {
             } => {
                 let f = free_of(&prog, step);
                 match &f.body {
-                    Body::Json(class) => {
-                        if ends(&e) {
+                    Body::Json(body) => {
+                        if body.closes(state) && ends(&e) {
                             self.eat(h, self.vocab.piece(id), id, out);
-                        } else if class.fits(id, f.room(chars)) {
+                        } else if let Some(to) = body.take(state, id, f.room(chars), &self.vocab) {
                             h.ctx = Ctx::Free {
                                 prog: Arc::clone(&prog),
                                 step,
-                                chars: chars + class.len_of(id),
+                                chars: chars + body.len_of(id),
                                 ends: e,
-                                state,
+                                state: to,
                                 led,
                             };
                             push_new(out, h);
@@ -2152,7 +2210,46 @@ impl Walk {
     fn fixed_id(&self) -> Option<u32> {
         let (first, rest) = self.heads.split_first()?;
         let id = first.fixed()?;
+        if self.heads.iter().any(|h| self.joining(h).is_some()) {
+            return None;
+        }
         rest.iter().all(|h| h.fixed() == Some(id)).then_some(id)
+    }
+
+    /// Where `h`'s last forced id ends the text before a JSON string: the
+    /// string's step, its index, and the tokens that write that id and go on
+    /// into the string ([`JsonStr::joins`]), when there are any. The pick
+    /// there is the model's between the id and those tokens.
+    fn joining<'h>(&self, h: &'h Head) -> Option<(&'h FreeStep, usize, Arc<[Join]>)> {
+        let [last] = h.forced[..] else {
+            return None;
+        };
+        let frame = h.frames.last()?;
+        if !matches!(
+            frame.at.checked_sub(1).map(|b| &frame.prog.steps[b]),
+            Some(Step::Forced(_))
+        ) {
+            return None;
+        }
+        let Step::Free(f) = frame.prog.steps.get(frame.at)? else {
+            return None;
+        };
+        let Body::Json(body) = &f.body else {
+            return None;
+        };
+        let joins = body.joins(last, &self.vocab);
+        (!joins.is_empty()).then_some((f, frame.at, joins))
+    }
+
+    /// The forced id before a JSON string where the next pick is between it
+    /// and the tokens that join it and the string's start ([`Walk::joining`]).
+    #[cfg(test)]
+    pub(crate) fn opener(&mut self) -> Option<u32> {
+        self.settle();
+        self.heads
+            .iter()
+            .find(|h| self.joining(h).is_some())
+            .and_then(|h| h.forced.last().copied())
     }
 
     /// Whether the program is spent: nothing is left but the stop.
@@ -2365,6 +2462,14 @@ impl Walk {
             return Ok(id);
         };
         let picked = draw.pick(row, self.allowed(h, n));
+        if !h.forced.is_empty() {
+            // The forced id before a string, or a token that joins it and
+            // the string's start ([`Walk::joining`]).
+            let id =
+                picked.ok_or_else(|| self.stuck("the row holds none of a string's openers"))?;
+            self.picks.free += 1;
+            return Ok(id);
+        }
         match &h.ctx {
             Ctx::Done => picked.ok_or_else(|| self.stuck("the row holds none of the stop ids")),
             Ctx::Trie { prog, step, node } => {
