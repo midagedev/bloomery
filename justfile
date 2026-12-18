@@ -5738,3 +5738,31 @@ gate-gpu-mistral5-body:
 gate-gpu-mistral5-real:
     ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin generate_mistral5 --bin gate_mistral5_real && f=/dev/shm/bloomery-m5real-$$.gguf && trap "rm -f $f" EXIT && ./target/release/generate_mistral5 -m /models/NemoChonk-Nano-95B-A7B-Preview --write-split $f && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real $f'
 # --- end mistral5-body ---
+
+# --- mistral5-vision (round chonk-vision) ---
+# Mistral 5 Nano's image input (gate_mistral5_vision's doc) against the reference's frozen taps of four images (refset
+# taps-mistral5-vision, set ref_mistral5_vision; the tower's five mutants are the FAIL-first sets): the grid and the placement
+# of the image ids, the host preprocessing, the Pixtral tower from the consolidated folder tap by tap, the rows the text model
+# reads, the placed model's logits and greedy ids on the four image prompts, and the rows one position late or missing. The
+# tower (3.3 GB) loads first and is dropped before the placed model (the card holds one of them), and the folder is written as
+# one GGUF in /dev/shm first (58.5 GB of RAM, ~90 s; removed on exit; waited for and retried while other rounds' copies fill the
+# tmpfs: tools/ref/shm-split.sh) as gate-gpu-mistral5-real does. Real tier only; the 5090.
+gate-gpu-mistral5-vision:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-vision && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5-chat --release --bin generate_mistral5 --bin gate_mistral5_vision && f=/dev/shm/bloomery-m5vis-$$.gguf && trap "rm -f $f" EXIT && bash tools/ref/shm-split.sh /models/NemoChonk-Nano-95B-A7B-Preview $f && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_vision $f'
+
+# The tower half of the same gate: the host clauses, the tower tap by tap, the rows and the five mutants; no placed model, no
+# /dev/shm file, the model phase's clauses unjudged (the run says so). Real tier only; one card.
+gate-gpu-mistral5-vision-tower:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-vision-tower && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5-chat --release --bin gate_mistral5_vision && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_vision --tower-only'
+
+# One picture and a question through Mistral 5 Nano (generate_mistral5_image's doc): the answer's text and the greedy ids. IMAGE
+# is a path in the repository tree on the box (a tracked picture, or one copied into the tree); QUESTION takes no single quote.
+generate-mistral5-image IMAGE='tools/ref/vision/scenes/photo-toaster.png' QUESTION='Describe this image.' N='160' ARGS='':
+    ./tools/box.sh 'bash tools/ref/real-only.sh generate-mistral5-image && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5-chat --release --bin generate_mistral5 --bin generate_mistral5_image && f=/dev/shm/bloomery-m5img-$$.gguf && trap "rm -f $f" EXIT && bash tools/ref/shm-split.sh /models/NemoChonk-Nano-95B-A7B-Preview $f && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh generate_mistral5_image -m /models/NemoChonk-Nano-95B-A7B-Preview --split $f --image {{IMAGE}} --question "{{QUESTION}}" -n {{N}} {{ARGS}}'
+# gate_mistral5_media: image rows in the whole-card body's prompt pass (the overlay in `Body::enqueue_pass`), on the cut fixture with
+# no tower and no oracle: the p300 prompt with two spans across the pass boundaries written as [IMG] ids whose rows are the text
+# embedding rows of the ids they replace must give the text prompt's logits bit for bit (prompt and one step); FAIL-first: the rows
+# one position late and no rows. Fixture tier only. One card (any idle one).
+gate-gpu-mistral5-media:
+    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-media && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_media && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_media'
+# --- end mistral5-vision ---

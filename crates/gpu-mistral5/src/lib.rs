@@ -11,6 +11,8 @@
 //! - [`block`]: the block program, the mixer slot ([`block::Mixer`]) and the early hand-off of the
 //!   routed branch's inputs ([`block::Program::routed_inputs`]);
 //! - [`mixer`]: the GDP and DSA attention mixers with their sequence state and the pass's words;
+//! - [`media`]: image rows in a prompt call (`MediaBody` for the body: the spans' rows replace the
+//!   embeddings of their positions);
 //! - [`body`]: the whole model on one card, its load, step, prompt pass and reset
 //!   ([`body::Body`], a `ChainBody`).
 //!
@@ -22,6 +24,7 @@ pub mod block;
 pub mod body;
 pub mod gdp;
 pub mod lin;
+pub mod media;
 pub mod mixer;
 pub mod moe;
 pub mod wide;

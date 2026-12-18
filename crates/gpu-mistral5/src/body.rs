@@ -125,6 +125,8 @@ pub struct Body {
     embed: Option<placed::HostEmbed>,
     /// A placed load's taps, armed by a gate ([`Body::arm_taps`]).
     taps: Option<placed::PlacedTaps>,
+    /// The image rows of the prompt call being walked ([`crate::media`]); `None` outside one.
+    media: Option<crate::media::MediaStage>,
 }
 
 /// The card format of the file tensor `t` (module doc).
@@ -512,7 +514,19 @@ impl Body {
             placed: None,
             embed: None,
             taps: None,
+            media: None,
         })
+    }
+
+    /// The model's width: the values of an embedding row.
+    #[must_use]
+    pub fn n_embd(&self) -> usize {
+        self.dim
+    }
+
+    /// The image rows of the call about to run, or `None` after it ([`crate::media`]).
+    pub(crate) fn set_media(&mut self, media: Option<crate::media::MediaStage>) {
+        self.media = media;
     }
 
     /// Rows a pass takes at most.
@@ -583,26 +597,31 @@ impl Body {
             ));
         }
         if self.embed.is_none() {
-            let words = self.mixers.words();
-            let ids = Window::<u32>::of(words, at.ids() * 4, m)?;
-            let pos0 = Window::<u32>::of(words, at.pos0() * 4, 1)?;
-            let mut y = bloomery_gpu::WindowMut::<f32>::of_mut(&mut self.emb, 0, m * d)?;
-            let mut pos = bloomery_gpu::WindowMut::<u32>::of_mut(&mut self.emb_pos, 0, m)?;
-            let mut nk = bloomery_gpu::WindowMut::<u32>::of_mut(&mut self.emb_nk, 0, m)?;
-            self.q38.enqueue_embed_lookup(
-                gpu,
-                WHAT,
-                (w, &names::token_embd()),
-                EmbedIo {
-                    ids: &ids,
-                    pos0: &pos0,
-                    first: 0,
-                    width: d,
-                    y: &mut y,
-                    pos: &mut pos,
-                    n_keys: &mut nk,
-                },
-            )?;
+            {
+                let words = self.mixers.words();
+                let ids = Window::<u32>::of(words, at.ids() * 4, m)?;
+                let pos0 = Window::<u32>::of(words, at.pos0() * 4, 1)?;
+                let mut y = bloomery_gpu::WindowMut::<f32>::of_mut(&mut self.emb, 0, m * d)?;
+                let mut pos = bloomery_gpu::WindowMut::<u32>::of_mut(&mut self.emb_pos, 0, m)?;
+                let mut nk = bloomery_gpu::WindowMut::<u32>::of_mut(&mut self.emb_nk, 0, m)?;
+                self.q38.enqueue_embed_lookup(
+                    gpu,
+                    WHAT,
+                    (w, &names::token_embd()),
+                    EmbedIo {
+                        ids: &ids,
+                        pos0: &pos0,
+                        first: 0,
+                        width: d,
+                        y: &mut y,
+                        pos: &mut pos,
+                        n_keys: &mut nk,
+                    },
+                )?;
+            }
+            if let Some(media) = self.media.as_ref() {
+                media.overlay(gpu.stream(), &mut self.emb, self.held - m as u32, m)?;
+            }
         }
         self.prog.begin(gpu, m)?;
         // The sublayer whose write the next boundary carries, and where its update stands.
@@ -736,6 +755,9 @@ impl ChainBody for Body {
     fn refresh(&mut self, stream: &CudaStream, input: &StepIn) -> Result<(), GpuError> {
         if let Some(e) = self.embed.as_mut() {
             e.upload(stream, input.token, &mut self.emb)?;
+            if let Some(media) = self.media.as_ref() {
+                media.overlay(stream, &mut self.emb, input.pos, 1)?;
+            }
         }
         self.stage_pass(stream, &[input.token], input.pos)
     }

@@ -101,6 +101,9 @@ bloomery-verbs = { path = "../verbs", optional = true }
 # Text in and out through the file's own vocabulary: `bloomery-chat` (the `deepseek41`
 # feature) and `generate_qwen3moe --prompt` (the `gpu` feature). Host only.
 bloomery-tokenizer = { path = "../tokenizer", optional = true }
+# `generate_mistral5_image` (the `mistral5-chat` feature): the file's chat template and tekken vocabulary.
+bloomery-jinja = { path = "../jinja", optional = true }
+bloomery-models = { path = "../models", optional = true }
 bloomery-sampler = { path = "../sampler", optional = true }
 # `bloomery-serve-ds41`: the HTTP server's `Engine` over the V4.1 generator (`bind`), and its gate
 # `gate_ds41_serve`, which reads the server's JSON. Reached only through the `deepseek41` feature.
@@ -187,6 +190,10 @@ gemma4a = ["gpu", "dep:bloomery-gpu-gemma4a", "dep:bloomery-vision"]
 mistrallarge4 = ["gpu", "dep:bloomery-gpu-deepseek41", "dep:bloomery-gpu-mistrallarge4", "bloomery-app/mistrallarge4"]
 # The Mistral 5 card blocks (crates/gpu-mistral5) and their block gate.
 mistral5 = ["gpu", "dep:bloomery-gpu-mistral5"]
+# --- mistral5-vision (round chonk-vision) ---
+# `generate_mistral5_image`: Mistral 5 with an image and a question in text, which needs the tower, the chat template and the vocabulary.
+mistral5-chat = ["mistral5", "hf", "vision", "dep:bloomery-tokenizer", "dep:bloomery-jinja", "dep:bloomery-models"]
+# --- end mistral5-vision ---
 # The Hy4-flash program and its session (serve_seats/hy4.rs, the e2e and serve gates).
 hy4 = ["gpu", "dep:bloomery-gpu-hy4", "bloomery-app/hy4"]
 # The ERNIE 5.5 Flash program and its session (serve_seats/ernie55.rs, the component, e2e and serve gates).
@@ -1285,3 +1292,23 @@ required-features = ["mistral5", "hf"]
 name = "gate_mistral5_real"
 required-features = ["mistral5", "hf"]
 # --- end mistral5-body ---
+
+# --- mistral5-vision (round chonk-vision) ---
+# gate_mistral5_vision: Mistral 5 Nano's image input against the reference's frozen taps of four images (refset
+# taps-mistral5-vision, set ref_mistral5_vision): the grid and the placement of the image ids, the host preprocessing, the Pixtral
+# tower on the card from the consolidated folder tap by tap, the rows the text model reads, the placed model's logits and greedy
+# ids on the image prompts, and FAIL-first on the reference tower's six mutants and the rows one position late or missing. Real
+# tier only.
+[[bin]]
+name = "gate_mistral5_vision"
+required-features = ["mistral5-chat"]
+# gate_mistral5_media: image rows in the whole-card body's prompt pass (the cut fixture, an identity against the text prompt:
+# the rows are the embedding rows of the ids they replace; FAIL-first: rows one position late, no rows). Fixture tier only.
+[[bin]]
+name = "gate_mistral5_media"
+required-features = ["mistral5", "hf"]
+# generate_mistral5_image: one image and a question through Mistral 5 Nano, greedy, the answer printed.
+[[bin]]
+name = "generate_mistral5_image"
+required-features = ["mistral5-chat"]
+# --- end mistral5-vision ---

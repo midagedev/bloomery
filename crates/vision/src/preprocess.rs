@@ -156,6 +156,48 @@ pub fn patchify(image: &Rgb8, plan: GridPlan, layout: PatchLayout) -> Result<Pat
     patchify_with(image, plan, layout, &ChannelStats::HALF)
 }
 
+/// The patch tensor of a `width`×`height` frame cut in `layout`'s order: `value(c, y, x)` is the
+/// bf16 bits of channel `c` at pixel row `y`, column `x`. The frame is a whole number of merge
+/// groups on both sides (the callers check). One owner of the order for every pixel source: 8-bit
+/// pixels through a table ([`patchify_with`]) and f32 pixels
+/// (`arch::pixtral::mistral_common`).
+pub(crate) fn cut_patches(
+    width: usize,
+    height: usize,
+    layout: PatchLayout,
+    value: impl Fn(usize, usize, usize) -> u16,
+) -> Vec<u16> {
+    let PatchLayout {
+        patch: s,
+        merge: m,
+        frames,
+    } = layout;
+    let (n_vit_h, n_vit_w) = (height / s, width / s);
+    let one_frame = 3 * s * s;
+    let mut bf16 = Vec::with_capacity(n_vit_h * n_vit_w * layout.patch_len());
+    for gy in 0..n_vit_h / m {
+        for gx in 0..n_vit_w / m {
+            for dy in 0..m {
+                for dx in 0..m {
+                    let (ph, pw) = (gy * m + dy, gx * m + dx);
+                    let at = bf16.len();
+                    for c in 0..3 {
+                        for py in 0..s {
+                            for px in 0..s {
+                                bf16.push(value(c, ph * s + py, pw * s + px));
+                            }
+                        }
+                    }
+                    for _ in 1..frames {
+                        bf16.extend_from_within(at..at + one_frame);
+                    }
+                }
+            }
+        }
+    }
+    bf16
+}
+
 /// [`patchify`] with the projector's own channel statistics.
 pub fn patchify_with(
     image: &Rgb8,
@@ -195,29 +237,9 @@ pub fn patchify_with(
     let tables: [Vec<u16>; 3] =
         std::array::from_fn(|c| (0..=255u8).map(|v| stats.normalize(c, v)).collect());
     let (n_vit_h, n_vit_w) = (image.height / s, image.width / s);
-    let one_frame = 3 * s * s;
-    let mut bf16 = Vec::with_capacity(n_vit_h * n_vit_w * layout.patch_len());
-    for gy in 0..n_vit_h / m {
-        for gx in 0..n_vit_w / m {
-            for dy in 0..m {
-                for dx in 0..m {
-                    let (ph, pw) = (gy * m + dy, gx * m + dx);
-                    let at = bf16.len();
-                    for c in 0..3 {
-                        for py in 0..s {
-                            let row = ((ph * s + py) * image.width + pw * s) * 3;
-                            for px in 0..s {
-                                bf16.push(tables[c][usize::from(image.data[row + px * 3 + c])]);
-                            }
-                        }
-                    }
-                    for _ in 1..frames {
-                        bf16.extend_from_within(at..at + one_frame);
-                    }
-                }
-            }
-        }
-    }
+    let bf16 = cut_patches(image.width, image.height, layout, |c, y, x| {
+        tables[c][usize::from(image.data[(y * image.width + x) * 3 + c])]
+    });
     Ok(Patches {
         plan,
         n_vit_h,

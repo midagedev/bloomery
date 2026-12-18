@@ -105,8 +105,67 @@ pub static REAL: Family = Family {
     consumers: &["gate-gpu-mistral5-body", "gate-gpu-mistral5-real"],
 };
 
+// --- mistral5-vision (round chonk-vision) ---
+
+/// The dumper of the image sets: `dump_taps-` and the first 12 hex digits of the sha256 of `tools/ref/mistral5/dump_taps.py` as the
+/// vision round's tree held it, whose `Oracle` `tools/ref/mistral5/vision_taps.py` runs for the language-model passes.
+// PIN(2026-12-18): 1cc34c933f3c, the file `vision_taps.py` imported when the sets below were dumped. It is not [`DUMPER`]'s 477ab1d2388258d3:
+// the file changed after that pin (the indexer round's work), and the sets of [`TAPS`] and [`REAL`] were dumped by the earlier one; a
+// changed dumper writes new sets.
+pub const VISION_DUMPER: &str = "dump_taps-1cc34c933f3c";
+
+/// Four images through the whole model (`tools/ref/mistral5/vision_taps.py dump`, one `<image>.safetensors` each): the processed
+/// image, the tower's taps in its raster patch order (`patch_embed`, `ln_pre`, `blk.B` for every block of an image of at most 512
+/// patches and every fourth plus the last above that, `pre_norm`, `merged`, `adapter`), the `[IMG_BREAK]` row, and the language
+/// model's passes on the image prompt (`prompt_ids`, `gen_ids`, `pass0..4`, as [`REAL_SERVED`]'s keys). Acts on, bf16 streams.
+pub const VISION: &str = "ref_mistral5_vision";
+
+/// [`VISION`]'s four prompts again with the text model's activation quantization off (`vision_taps.py dump --acts off`): the
+/// language model's logits and routes without the oracle's MXFP8 rounding of the GEMM inputs, which on an image prompt move the
+/// logits and, for the wide image, the first greedy ids (`I need describe` where acts on write `The image is`).
+pub const VISION_ACTS_OFF: &str = "ref_mistral5_vision_acts_off";
+
+/// [`VISION`]'s images: a wide one (640x400, a red circle, a blue square and a line of text), a tall one (70x1500), a small one
+/// (200x200) and a photo (960x661).
+pub const VISION_IMAGES: &[&str] = &["wide", "tall", "small", "photo"];
+
+/// The tower with one defect each, taps of the small image only (`vision_taps.py dump --no-lm --mutate NAME`): the patch
+/// flattened channel-last, the RoPE halves swapped, the merger's block read column first, no pre-projector norm, every
+/// epsilon 1e-4 (the gate prints what it measures, 2.6 times its controls at the first block, and does not judge it) and
+/// every epsilon 1e-2.
+pub const VIS_MUT_PATCH_ORDER: &str = "ref_mistral5_vision_mut_patch_order";
+pub const VIS_MUT_ROPE_SWAP: &str = "ref_mistral5_vision_mut_rope_swap";
+pub const VIS_MUT_MERGE_ORDER: &str = "ref_mistral5_vision_mut_merge_order";
+pub const VIS_MUT_NO_PRE_NORM: &str = "ref_mistral5_vision_mut_no_pre_norm";
+pub const VIS_MUT_NORM_EPS: &str = "ref_mistral5_vision_mut_norm_eps";
+pub const VIS_MUT_NORM_EPS_BIG: &str = "ref_mistral5_vision_mut_norm_eps_big";
+
+/// The image sets of the whole model: the tower and the image prompt's passes the gate compares a card load with.
+pub static VISION_TAPS: Family = Family {
+    name: "taps-mistral5-vision",
+    sets: &[
+        VISION,
+        VISION_ACTS_OFF,
+        VIS_MUT_PATCH_ORDER,
+        VIS_MUT_ROPE_SWAP,
+        VIS_MUT_MERGE_ORDER,
+        VIS_MUT_NO_PRE_NORM,
+        VIS_MUT_NORM_EPS,
+        VIS_MUT_NORM_EPS_BIG,
+    ],
+    resolve: None,
+    recipe: "bash tools/ref/mistral5/freeze-taps.sh",
+    identity: Identity::Taps,
+    arch: Some(ARCH),
+    build: Some(Build::Is(VISION_DUMPER)),
+    runs: Some(real),
+    draft_runs: None,
+    consumers: &["gate-gpu-mistral5-vision"],
+};
+// --- end mistral5-vision ---
+
 /// The architecture's families, in the order `refset-check` lists them.
-pub static FAMILIES: &[&Family] = &[&TAPS, &REAL];
+pub static FAMILIES: &[&Family] = &[&TAPS, &REAL, &VISION_TAPS];
 
 /// A tap set's `MANIFEST.tsv`, checked against its family.
 #[derive(Debug, Clone, PartialEq, Eq)]
