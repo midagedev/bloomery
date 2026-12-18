@@ -5,7 +5,7 @@ use gguf::Value;
 use crate::tests::{from_header, ids};
 use crate::{Decoder, Error};
 
-fn header() -> Vec<(String, Value)> {
+pub(crate) fn header() -> Vec<(String, Value)> {
     let mut texts = vec!["<unk>".into(), "<s>".into(), "</s>".into(), "<mark>".into()];
     let mut types = vec![2, 3, 3, 4];
     texts.extend((0..=u8::MAX).map(|b| format!("<0x{b:02X}>")));

@@ -11,7 +11,7 @@ use crate::tests::from_header;
 
 /// A byte-level BPE vocabulary of the 256 byte tokens, one merge and `specials`, each with its
 /// GGUF token type (3 CONTROL, 4 USER_DEFINED).
-fn bpe(specials: &[(&str, i32)]) -> Tokenizer {
+pub(crate) fn bpe(specials: &[(&str, i32)]) -> Tokenizer {
     let mut texts: Vec<Value> = crate::unicode::byte_to_cpt_table()
         .into_iter()
         .map(|cp| Value::String(char::from_u32(cp).unwrap().to_string()))
@@ -36,7 +36,7 @@ fn bpe(specials: &[(&str, i32)]) -> Tokenizer {
     from_header(&header).unwrap()
 }
 
-const SPECIALS: &[(&str, i32)] = &[
+pub(crate) const SPECIALS: &[(&str, i32)] = &[
     ("<|im_start|>", 3),
     ("<|im_end|>", 3),
     ("<think>", 4),

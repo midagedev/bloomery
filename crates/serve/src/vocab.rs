@@ -123,6 +123,18 @@ impl Tokenizer for Vocab {
         self.tok.eog().to_vec()
     }
 
+    fn memo_stats(&self) -> Option<tokenizer::MemoStats> {
+        Some(self.tok.fragment_memo_stats())
+    }
+
+    fn memo_clear(&self) -> usize {
+        self.tok.clear_fragment_memo()
+    }
+
+    fn memo_limit(&self, bytes: usize) {
+        self.tok.set_fragment_memo_budget(bytes);
+    }
+
     fn add_bos(&self) -> bool {
         self.tok.add_bos()
     }

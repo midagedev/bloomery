@@ -12,6 +12,10 @@ name = "tokenizer"
 name = "bloomery-tokenize"
 path = "src/bin/bloomery-tokenize.rs"
 
+[[bin]]
+name = "bloomery-tokbench"
+path = "src/bin/bloomery-tokbench.rs"
+
 [lints]
 workspace = true
 
