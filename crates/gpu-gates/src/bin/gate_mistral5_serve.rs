@@ -24,6 +24,27 @@
 //! - `skipped_restore_is_red`: FAIL-first in the same run: the cut with the restore skipped
 //!   (`Body::skip_restore`, the stores left past the cut) answers other logits at the first step.
 //!
+//! The sequence state (`gpu-mistral5`'s `seq`: [`Seq5`], what the prompt cache, a slot file and a
+//! cache file hold), in the same process on the same model, which stands `mark + STEPS` positions
+//! past the walk above; its truth is [`STEPS`] more greedy steps from the walk's last id:
+//! - `state_bytes_are_the_derived`: the state taken there holds that position, a carried point at
+//!   `mark` (the prompt call's end), at most `SAVED_POINTS` points, and as many host bytes as
+//!   `seq_bytes` derives from the hparams alone (the DSA blocks' rows of the positions, the GDP
+//!   stores once for the position and once a point): the figure the seat's cache budget is sized by.
+//! - `state_resume_is_exact`: the model reset and the whole state put back stands at its
+//!   position, and the same steps answer the truth's ids with every step's logits equal bit for
+//!   bit.
+//! - `state_prefix_resume_is_exact`: the state cut to `mark` (`seq_resume_prefix`, the first
+//!   `mark` positions' rows and the point's GDP stores) stands at `mark`, and the prompt's last id
+//!   and the steps after it answer the first walk's ids and logits, bit for bit.
+//! - `state_file_restores_exact`: the state written as bytes straight from the card (`seq_put`),
+//!   read back as a host state (`seq_take`: the same positions and points) and restored into the
+//!   reset model as it is read (`seq_restore`), the steps again equal bit for bit.
+//! - `skipped_gdp_state_is_red`: FAIL-first in the same run: the whole state put back with each
+//!   GDP block's conv ring and recurrent state left zeroed (`seq::skip_gdp`, a restore that
+//!   skipped them) answers other logits at the first step. The server clauses' FAIL-first is the
+//!   round's mutant: that flag forced on in `Body::load`, every clause that puts a state back red.
+//!
 //! The server:
 //! - `parallel_above_one_is_refused`, `load_and_listen`, `chat_answers_a_turn`,
 //!   `chat_splits_the_reasoning_at_the_models_tags`, `chat_ends_at_the_turn_end`,
@@ -106,6 +127,35 @@
 //!   prompt the same number of tokens as the reference's ids.
 //! - `image_rows_decide_the_answer`: FAIL-first by reading, in the same run: the reference's prompt ids
 //!   with no rows (the `[IMG]` ids as text) answer other ids than with the rows.
+//! The prompt cache and the files, on servers with the seat's cache on (`cache ram=` above 0, which
+//! turns the shared `saved_state_returns` on too) and a `--slot-save-path` folder:
+//! - `saved_state_returns` (shared): conversation A (1,024 ids), B that takes the slot, A returned
+//!   from the saved state keeping every position but two (the head's prompt call ends one id short
+//!   at its checkpoint and the truth steps the last id, so the state's one point is A less two,
+//!   PIN(2026-12-18) in `shared/serve_gate.rs`) and answering the extended request's positions
+//!   from the state.
+//! - `prompt_cache_hit_answers_as_cold`: a prompt P of its own text ([`STATE_TEXT`]) cold, again on
+//!   the live slot, then another prompt Q (which opens on another id) that takes the slot, then P
+//!   again: its `cache_n` is the prompt call's end checkpoint (every id but the last, which only
+//!   the cache can give after Q) and its [`STATE_TOKENS`] ids (`ignore_eos`) are the cold run's.
+//!   The three runs end the prompt at the same checkpoint and step its last id: the same
+//!   arithmetic on the same rows, equal by construction (`restore_is_exact`).
+//! - `slot_file_saves_the_slot`, `slot_file_restores_into_a_fresh_server`: on a server, P and its
+//!   answer make the continuation C (P and its ids); `POST /slots/0?action=save` writes the slot
+//!   (`n_saved` the positions of C but its last id), and the truth is C answered on the live slot.
+//!   A fresh process restores the file (`n_restored` the positions, `n_read` the bytes written)
+//!   and answers C with those positions kept and the truth's ids.
+//! - `cache_file_round_trip`, `cache_file_load_is_the_straight_run`,
+//!   `cache_file_cut_short_is_refused_before_the_engine`: the same server's slot saved by `POST
+//!   /cache/save` into the folder as the cache `base` (mode 0600, the listing names no ids); a
+//!   fresh process lists the file loadable, loads it and answers C with the saved positions kept
+//!   and the truth's ids; a copy cut by its last byte is refused `cache_corrupt` (422) with the
+//!   server healthy and a fresh run of P giving P's first answer. C's last id is stepped on the
+//!   saved state in all three, so their ids are equal bit for bit.
+//!
+//! FAIL-first of the server clauses, one mutant build of the round: `skip_gdp` forced on in
+//! `Body::load` (every put-back leaves the GDP stores zeroed), run on the box: the cache hit's ids,
+//! the slot file's and the cache file's continuations answer other ids and those clauses are red.
 
 #[cfg(all(
     feature = "deepseek41",
@@ -150,15 +200,21 @@ mod gate {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use bloomery_gpu::checkpoint::bytes::{Put, Take};
     use bloomery_gpu::folder::Folder;
     use bloomery_gpu_gates::generate::Place;
     use bloomery_gpu_gates::record::Log;
     use bloomery_gpu_gates::serve_client::{
         ChatReply, SeatGate, Served, answered, check, curl, greedy_chat, ids_of, json_of,
-        no_residency_host, residency_lever_is, server_log,
+        no_residency_host, residency_lever_is, server_log, slot_action, tokenized,
     };
     use bloomery_gpu_gates::{GateError, model_file, record, ref_model_path};
+    use bloomery_gpu_mistral5::body::seq::{
+        SAVED_POINTS, seq_bytes, seq_put, seq_restore, seq_resume, seq_resume_prefix, seq_save,
+        seq_take, skip_gdp,
+    };
     use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
+    use model::arch::mistral5::hparams::Hparams;
     use model::arch::mistral5::place::{plan_inputs, shipped_rank};
     use serde_json::{Value, json};
 
@@ -217,6 +273,29 @@ mod gate {
 
     const WHAT: &str = "gate_mistral5_serve";
 
+    /// The tokens each request of the state clauses asks for (the server's `ignore_eos` on, so
+    /// all of them): past the conv ring's [`RING_ROWS`] slots, so a state put back that leaves
+    /// the ring where a fresh sequence has it reads slots the answer rewrote.
+    const STATE_TOKENS: usize = 24;
+    const _: () = assert!(STATE_TOKENS > RING_ROWS);
+
+    /// The prompt of the state clauses: text of its own, so the first request on a server finds
+    /// nothing of an earlier one kept, and long enough to span two of the pass's units.
+    const STATE_TEXT: &str = "The lighthouse keeper wrote down the tide, the wind and the name \
+                              of every ship that passed before dawn. ";
+    const STATE_REPEATS: usize = 20;
+
+    /// The prompt that takes the slot from [`STATE_TEXT`]'s: it opens on another id.
+    const OTHER_TEXT: &str = "Zebras run across the open plain while the lions watch from the \
+                              long grass beyond the river. ";
+    const OTHER_REPEATS: usize = 6;
+
+    /// The slot file and the cache file the file clauses write under `--slot-save-path`, and the
+    /// copy of the cache file with its last byte cut.
+    const SLOT_FILE: &str = "m5-slot.bin";
+    const CACHE_FILE: &str = "m5-cache";
+    const CACHE_CUT: &str = "m5-cache-cut";
+
     /// The body clauses' prompt, the ids the body answered and its plan's shape.
     type Body3 = (Vec<u32>, Vec<u32>, Shape);
 
@@ -261,6 +340,7 @@ mod gate {
         ok &= residency_levers(&c, &dir, (&prompt, &body_ids, &shape))?;
         ok &= xstream_refusals(&c, &dir)?;
         ok &= image::clauses(&c, &dir, &folder)?;
+        ok &= file_clauses(&c, &dir)?;
         serve_gate::finish(&c, ok)
     }
 
@@ -383,8 +463,184 @@ mod gate {
             rows[0].len()
         );
         check(ok, "skipped_restore_is_red", apart > 0);
+        state_clauses(&mut m, &prompt, mark, (&ids, &rows), &inputs.hp, ok)?;
         drop(m);
         Ok((prompt, ids, shape))
+    }
+
+    /// `steps` greedy steps of `m` from the ids `first` (the first is fed, the rest follow what
+    /// each step answered): the ids answered and the logits of each step.
+    fn steps_from(
+        m: &mut bloomery_gpu::GpuModel<Body>,
+        first: &[u32],
+        steps: usize,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), GateError> {
+        let mut ids = vec![m.step(first)?];
+        let mut rows = vec![m.logits()?];
+        while ids.len() < steps {
+            let next = m.step(&ids[ids.len() - 1..])?;
+            rows.push(m.logits()?);
+            ids.push(next);
+        }
+        Ok((ids, rows))
+    }
+
+    /// The first step at which the logits of `a` and `b` differ in a bit; `None` where every step's
+    /// are equal (and the runs are as long as each other).
+    fn first_apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> Option<usize> {
+        if a.len() != b.len() {
+            return Some(a.len().min(b.len()));
+        }
+        a.iter().zip(b).position(|(x, y)| {
+            x.len() != y.len()
+                || x.iter()
+                    .map(|v| v.to_bits())
+                    .ne(y.iter().map(|v| v.to_bits()))
+        })
+    }
+
+    /// The sequence-state clauses (module doc) on the body `m`, which stands past its
+    /// `skipped_restore_is_red` walk: cut back to the checkpoint at `mark` (the prompt call's end)
+    /// and walked again, it holds `mark + STEPS` positions, and `ids` / `rows` are the first
+    /// walk's answers from the prompt's last id.
+    fn state_clauses(
+        m: &mut bloomery_gpu::GpuModel<Body>,
+        prompt: &[u32],
+        mark: u32,
+        (ids, rows): (&[u32], &[Vec<f32>]),
+        hp: &Hparams,
+        ok: &mut bool,
+    ) -> Result<(), GateError> {
+        let n = prompt.len();
+        m.rollback(mark)?;
+        let (again, again_rows) = steps_from(m, &prompt[n - 1..], STEPS)?;
+        if again != ids || first_apart(rows, &again_rows).is_some() {
+            return Err(
+                "the state clauses' setup walk answers other bits than the first walk's \
+                        (restore_is_exact judges that)"
+                    .into(),
+            );
+        }
+        let pos = m.pos();
+        let last = ids[STEPS - 1];
+        // The state at `pos` first, then the truth: STEPS more steps on the live model.
+        let s = seq_save(m)?;
+        let derived = seq_bytes(hp, pos as usize, s.points().len())?;
+        let (truth, truth_rows) = steps_from(m, &[last], STEPS)?;
+        println!(
+            "state: saved {} positions with points {:?}, {} host bytes; the bytes derived from \
+             the hparams (the DSA blocks' rows of the positions, the GDP stores once for the \
+             position and once a point) {derived}; the truth's {STEPS} steps from the last id: \
+             {truth:?}",
+            s.positions(),
+            s.points(),
+            s.bytes()
+        );
+        check(
+            ok,
+            "state_bytes_are_the_derived",
+            s.positions() == pos
+                && s.bytes() as u64 == derived
+                && s.points().contains(&mark)
+                && s.points().len() <= SAVED_POINTS,
+        );
+
+        // The whole state put back on the reset model: the truth's steps again, bit for bit.
+        m.reset()?;
+        seq_resume(m, &s)?;
+        let put_at = m.pos();
+        let (back, back_rows) = steps_from(m, &[last], STEPS)?;
+        let apart = first_apart(&truth_rows, &back_rows);
+        println!(
+            "state: the whole state put back stands at {put_at}; its {STEPS} steps {back:?}; the \
+             first step whose logits differ in a bit: {apart:?}"
+        );
+        check(
+            ok,
+            "state_resume_is_exact",
+            put_at == pos && back == truth && apart.is_none(),
+        );
+
+        // The prefix at the checkpoint: the model stands at `mark`, and the prompt's last id and
+        // the steps after it are the first walk's, bit for bit (a cut back to the checkpoint).
+        m.reset()?;
+        let at = seq_resume_prefix(m, &s, mark)?;
+        let (cut, cut_rows) = steps_from(m, &prompt[n - 1..], STEPS)?;
+        let apart = first_apart(rows, &cut_rows);
+        println!(
+            "state: the state cut to {mark} stands at {at}; the {STEPS} steps from the prompt's \
+             last id {cut:?}; the first step whose logits differ in a bit: {apart:?}"
+        );
+        check(
+            ok,
+            "state_prefix_resume_is_exact",
+            at == mark && cut == ids && apart.is_none(),
+        );
+
+        // The state as bytes, written from the card and read back into the reset model as it is
+        // read, and the same bytes read as a host state ([`seq_take`]).
+        let mut bytes = Vec::new();
+        {
+            let mut w = Put::new(&mut bytes);
+            seq_put(m, &mut w)?;
+            w.flush()?;
+        }
+        let taken = {
+            let mut input: &[u8] = &bytes;
+            let mut r = Take::new(&mut input);
+            let t = seq_take(m, &mut r)?;
+            r.end()?;
+            t
+        };
+        m.reset()?;
+        let restored = {
+            let mut input: &[u8] = &bytes;
+            let mut r = Take::new(&mut input);
+            let at = seq_restore(m, &mut r)?;
+            r.end()?;
+            at
+        };
+        let (file, file_rows) = steps_from(m, &[last], STEPS)?;
+        let apart = first_apart(&truth_rows, &file_rows);
+        println!(
+            "state: {} bytes written (the host state's {}); read back as a host state {} positions \
+             with points {:?}; restored as read, the model stands at {restored}; its {STEPS} \
+             steps {file:?}; the first step whose logits differ in a bit: {apart:?}",
+            bytes.len(),
+            s.bytes(),
+            taken.positions(),
+            taken.points()
+        );
+        check(
+            ok,
+            "state_file_restores_exact",
+            taken.positions() == pos
+                && taken.points() == s.points()
+                && restored == pos
+                && file == truth
+                && apart.is_none(),
+        );
+
+        // FAIL-first: the whole state put back with each GDP block's ring and state left zeroed (a
+        // restore that skipped them) answers other logits at the first step.
+        m.reset()?;
+        skip_gdp(m, true)?;
+        let put = seq_resume(m, &s);
+        skip_gdp(m, false)?;
+        put?;
+        let (skipped, skipped_rows) = steps_from(m, &[last], STEPS)?;
+        let differ = truth_rows[0]
+            .iter()
+            .zip(&skipped_rows[0])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!(
+            "state: the state put back with the GDP stores skipped answers {skipped:?}; its first \
+             step's logits differ from the truth's at {differ} of {} entries",
+            truth_rows[0].len()
+        );
+        check(ok, "skipped_gdp_state_is_red", differ > 0);
+        Ok(())
     }
 
     /// The seat's own clauses (module doc) on the live server.
@@ -443,6 +699,269 @@ mod gate {
             }
         };
         check(&mut ok, "reuse_answers_as_cold", reused);
+        let hit = match prompt_cache_hit_answers_as_cold(url, dir) {
+            Ok(held) => held,
+            Err(e) => {
+                println!("prompt_cache_hit_answers_as_cold: {e}");
+                false
+            }
+        };
+        check(&mut ok, "prompt_cache_hit_answers_as_cold", hit);
+        Ok(ok)
+    }
+
+    /// One greedy `/completion` of `ids` for [`STATE_TOKENS`] tokens with the prompt cache on and
+    /// the model's end of turn ignored, its answer in `<dir>/<name>.json`: the ids, the positions
+    /// kept of what the slot or the cache held (`timings.cache_n`) and the answer.
+    fn generate(
+        url: &dyn Fn(&str) -> String,
+        ids: &[u32],
+        dir: &Path,
+        name: &str,
+    ) -> Result<(Vec<u32>, u64, Value), GateError> {
+        let body = json!({
+            "prompt": ids, "n_predict": STATE_TOKENS, "temperature": 0, "return_tokens": true,
+            "cache_prompt": true, "ignore_eos": true,
+        });
+        let (st, text) = curl(&url("/completion"), Some(&body), false)?;
+        std::fs::write(dir.join(format!("{name}.json")), &text)?;
+        let v = json_of("/completion", st, &text)?;
+        let tokens = ids_of(&v["tokens"])?;
+        let cache_n = v["timings"]["cache_n"]
+            .as_u64()
+            .ok_or("/completion: missing or invalid timings.cache_n")?;
+        println!(
+            "{name}: {} prompt ids, tokens {tokens:?}, cache_n {cache_n}",
+            ids.len()
+        );
+        Ok((tokens, cache_n, v))
+    }
+
+    /// The prompt of the state clauses and the one that takes its slot, as ids on `url`'s server.
+    fn state_prompts(url: &dyn Fn(&str) -> String) -> Result<(Vec<u32>, Vec<u32>), GateError> {
+        let p = tokenized(url, &STATE_TEXT.repeat(STATE_REPEATS))?;
+        let q = tokenized(url, &OTHER_TEXT.repeat(OTHER_REPEATS))?;
+        if p.len() <= PASS_ROWS || q.is_empty() || p[0] == q[0] {
+            return Err(format!(
+                "the state prompts: P holds {} ids (past {PASS_ROWS} wanted) and starts {:?}, Q \
+                 holds {} and starts {:?}; Q must start where P does not",
+                p.len(),
+                p.first(),
+                q.len(),
+                q.first()
+            )
+            .into());
+        }
+        Ok((p, q))
+    }
+
+    /// `prompt_cache_hit_answers_as_cold` (module doc), on the one-slot server at `url` with its
+    /// prompt cache on: P cold, then P again on the live slot (kept up to the checkpoint at the
+    /// prompt call's end, [`Body::kept`]), then Q, which takes the slot (P's state goes to the
+    /// cache), then P: its `cache_n` is the same checkpoint's, which only the cache can give, and
+    /// its ids are the cold run's. The three runs end the prompt at the same checkpoint and step
+    /// its last id, so their ids are equal bit for bit by construction (`restore_is_exact`).
+    fn prompt_cache_hit_answers_as_cold(
+        url: &dyn Fn(&str) -> String,
+        dir: &Path,
+    ) -> Result<bool, GateError> {
+        let d = dir.join("prompt-cache");
+        std::fs::create_dir_all(&d)?;
+        let (p, q) = state_prompts(url)?;
+        let kept = p.len() as u64 - 1;
+        let (cold, cold_n, _) = generate(url, &p, &d, "cache_cold")?;
+        let (live, live_n, _) = generate(url, &p, &d, "cache_live")?;
+        let (_, other_n, _) = generate(url, &q, &d, "cache_other")?;
+        let (back, back_n, _) = generate(url, &p, &d, "cache_back")?;
+        println!(
+            "prompt cache: P {} ids; cold kept {cold_n}; again on the live slot kept {live_n} (wants \
+             {kept}) answering {live:?}; Q kept {other_n}; P back from the cache kept {back_n} (wants \
+             {kept}) answering {back:?}; the cold run answered {cold:?}",
+            p.len()
+        );
+        Ok(live_n == kept
+            && other_n == 0
+            && back_n == kept
+            && live == cold
+            && back == cold
+            && cold.len() == STATE_TOKENS)
+    }
+
+    /// The file clauses (module doc), on three servers of their own in `<dir>/files`, one after
+    /// the other, over one `--slot-save-path` folder:
+    /// - one: P, whose answer makes the continuation C (P and its ids); the slot saved as the slot
+    ///   file ([`SLOT_FILE`]) and as the cache file ([`CACHE_FILE`], the cache `base`), then the
+    ///   truth, C's own answer on the live slot, which keeps every position of C but its last id.
+    ///   The process is killed.
+    /// - two (a fresh process): `GET /cache/files` lists the cache file loadable, `/cache/load`
+    ///   loads it, and C answers the truth's ids with the saved positions kept
+    ///   (`cache_file_load_is_the_straight_run`); a copy cut by its last byte is refused
+    ///   `cache_corrupt` (422) with the server healthy and a fresh run of P giving P's first
+    ///   answer.
+    /// - three (a fresh process): the slot file restored into slot 0 (`n_restored` the positions
+    ///   saved), then C answers the truth's ids with the saved positions kept.
+    ///
+    /// C's last id is stepped on the saved state in each, so the three answers are the same
+    /// arithmetic on the same rows and equal bit for bit.
+    fn file_clauses(c: &serve_gate::Clauses, dir: &Path) -> Result<bool, GateError> {
+        let own = dir.join("files");
+        let save = own.join("save");
+        std::fs::create_dir_all(&save)?;
+        let save_dir = save
+            .to_str()
+            .ok_or("the gate's directory is not UTF-8")?
+            .to_owned();
+        let file = ref_model_path()?;
+        let ctx = CTX.to_string();
+        let seat = SeatGate {
+            model: c.model,
+            kinds: c.kinds,
+        };
+        let start = |name: &str| -> Result<(Served, String, std::path::PathBuf), GateError> {
+            let d = own.join(name);
+            std::fs::create_dir_all(&d)?;
+            let (cmd, mut all) = seat.command(&file)?;
+            all.extend(
+                [
+                    "--port",
+                    "0",
+                    "--ctx",
+                    ctx.as_str(),
+                    "--slot-save-path",
+                    save_dir.as_str(),
+                ]
+                .map(str::to_owned),
+            );
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            let mut s = Served::spawn_cmd(cmd, &all, &d)?;
+            let err_log = d.join("server.err");
+            let addr = s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1))?;
+            Ok((s, addr, d))
+        };
+        let mut ok = true;
+
+        // One: P, the two saves, the truth, the kill.
+        let (mut one, addr, d1) = start("one")?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let (p, _) = state_prompts(&url)?;
+        let (a1, _, v1) = generate(&url, &p, &d1, "files_p")?;
+        let slot = serve_gate::slot_of(&v1)?;
+        let cont: Vec<u32> = p.iter().chain(&a1).copied().collect();
+        let positions = (cont.len() - 1) as u64;
+        let (st_slot, saved_slot) =
+            slot_action(&url, slot, "save", &json!({ "filename": SLOT_FILE }))?;
+        let (st_cache, saved_cache) = curl(
+            &url("/cache/save"),
+            Some(&json!({ "file": CACHE_FILE, "slot": slot, "name": "base" })),
+            false,
+        )?;
+        println!("cache save: HTTP {st_cache}: {saved_cache}");
+        let saved_cache: Value = serde_json::from_str(&saved_cache).unwrap_or(Value::Null);
+        let (truth, truth_n, _) = generate(&url, &cont, &d1, "files_truth")?;
+        println!("files one server stopped: {}", one.stop()?);
+        let cache_path = save.join(format!("{CACHE_FILE}.bcache"));
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&cache_path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .ok()
+        };
+        check(
+            &mut ok,
+            "slot_file_saves_the_slot",
+            st_slot == 200
+                && saved_slot["n_saved"] == json!(positions)
+                && save.join(SLOT_FILE).is_file()
+                && truth_n == positions,
+        );
+
+        // Two: the cache file, in a fresh process.
+        let (mut two, addr, d2) = start("two")?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let (st_list, listed) = curl(&url("/cache/files"), None, false)?;
+        println!("cache files: HTTP {st_list}: {listed}");
+        let listed: Value = serde_json::from_str(&listed).unwrap_or(Value::Null);
+        let listed_file = listed["files"]
+            .as_array()
+            .and_then(|f| f.iter().find(|f| f["file"] == CACHE_FILE));
+        let (st_load, loaded) = curl(
+            &url("/cache/load"),
+            Some(&json!({ "file": CACHE_FILE })),
+            false,
+        )?;
+        println!("cache load: HTTP {st_load}: {loaded}");
+        let loaded: Value = serde_json::from_str(&loaded).unwrap_or(Value::Null);
+        let (back, back_n, _) = generate(&url, &cont, &d2, "files_cache_back")?;
+        check(
+            &mut ok,
+            "cache_file_round_trip",
+            st_cache == 200
+                && saved_cache["entries"][0]["tokens"].as_u64() == Some(positions)
+                && mode == Some(0o600)
+                && st_list == 200
+                && listed_file.is_some_and(|f| f["loadable"] == true)
+                && !listed.to_string().contains("\"ids\"")
+                && st_load == 200
+                && loaded["loaded"][0]["name"] == "base"
+                && loaded["loaded"][0]["tokens"].as_u64() == Some(positions),
+        );
+        println!(
+            "cache file: {positions} positions saved from slot {slot}; the continuation after the \
+             load, in a fresh process, kept {back_n} ids with {back:?} against the truth's \
+             {truth:?} (kept {truth_n})"
+        );
+        check(
+            &mut ok,
+            "cache_file_load_is_the_straight_run",
+            back == truth && back_n == positions && truth_n == positions,
+        );
+        let bytes = std::fs::read(&cache_path)?;
+        std::fs::write(
+            save.join(format!("{CACHE_CUT}.bcache")),
+            &bytes[..bytes.len().saturating_sub(1)],
+        )?;
+        let (st_cut, cut) = curl(
+            &url("/cache/load"),
+            Some(&json!({ "file": CACHE_CUT, "overwrite": true })),
+            false,
+        )?;
+        println!("cache load of the cut copy: HTTP {st_cut}: {cut}");
+        let cut: Value = serde_json::from_str(&cut).unwrap_or(Value::Null);
+        let (hst, health) = curl(&url("/health"), None, false)?;
+        let (after, _, _) = generate(&url, &p, &d2, "files_p_after")?;
+        check(
+            &mut ok,
+            "cache_file_cut_short_is_refused_before_the_engine",
+            st_cut == 422
+                && cut["error"]["type"] == "cache_corrupt"
+                && hst == 200
+                && health.contains("\"ok\"")
+                && after == a1,
+        );
+        println!("files two server stopped: {}", two.stop()?);
+
+        // Three: the slot file, in a fresh process.
+        let (mut three, addr, d3) = start("three")?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let (st_restore, restored) =
+            slot_action(&url, 0, "restore", &json!({ "filename": SLOT_FILE }))?;
+        let (back, back_n, _) = generate(&url, &cont, &d3, "files_slot_back")?;
+        println!(
+            "slot file: {positions} positions saved from slot {slot} (written {}); restored into \
+             slot 0 of a fresh process (read {}, restored {}); the continuation kept {back_n} ids \
+             with {back:?} against the truth's {truth:?} (kept {truth_n})",
+            saved_slot["n_written"], restored["n_read"], restored["n_restored"]
+        );
+        check(
+            &mut ok,
+            "slot_file_restores_into_a_fresh_server",
+            st_restore == 200
+                && restored["n_restored"] == json!(positions)
+                && restored["n_read"] == saved_slot["n_written"]
+                && back == truth
+                && back_n == positions,
+        );
+        println!("files three server stopped: {}", three.stop()?);
         Ok(ok)
     }
 

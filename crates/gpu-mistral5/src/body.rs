@@ -26,6 +26,7 @@
 //! block's lane and moves the position. A later pass or step ends the take-back's window.
 
 use bloomery_gpu::checkpoint::Checkpoints;
+use bloomery_gpu::checkpoint::saved::Identity;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::{Head, HeadNorm};
 use bloomery_gpu::host::placed::PlacedHost;
@@ -64,6 +65,9 @@ pub mod draft;
 
 #[path = "seat.rs"]
 pub mod seat;
+
+#[path = "seq.rs"]
+pub mod seq;
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Body";
@@ -182,6 +186,12 @@ pub struct Body {
     /// A cut restores the position only, the stores left where they stand: a gate's FAIL-first
     /// ([`Body::skip_restore`]).
     skip_restore: bool,
+    /// What a sequence state of this load belongs to ([`seq`]): the file's first shard, the card
+    /// and the context. `None` where the file names no first shard, which refuses a save by name.
+    who: Option<Identity>,
+    /// A state's restore leaves the GDP blocks' rings and states as they stand: a gate's
+    /// FAIL-first ([`seq::skip_gdp`]).
+    skip_gdp: bool,
 }
 
 /// The card format of the file tensor `t` (module doc).
@@ -311,7 +321,8 @@ impl Body {
         };
         join_parts(stream, &mut w, &hp)?;
         let n_card = vec![N_EXPERT; hp.layout.blocks().len()];
-        let body = Body::load(&gpu, &w, &hp, (ctx, rows), &n_card)?;
+        let mut body = Body::load(&gpu, &w, &hp, (ctx, rows), &n_card)?;
+        body.who = Identity::of_load(model::arch::mistral5::ARCH, &file, &gpu, ctx).ok();
         let head = Head::of(&gpu, &w, body.eps, HeadNorm::Mixed)?;
         Ok(GpuModel::new(Resident {
             gpu,
@@ -582,6 +593,8 @@ impl Body {
             last_pass: (0, 0),
             ckpt,
             skip_restore: false,
+            who: None,
+            skip_gdp: false,
         })
     }
 

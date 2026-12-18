@@ -535,7 +535,8 @@ fn cache_ram_of(err_log: &Path) -> Result<Option<u64>, GateError> {
 /// The first half: A's head (its ids less the last) is answered, then A itself continues the live
 /// slot by that one id and is answered ([`SAVED_N`] tokens: the truth); B takes the slot; A
 /// returns. The return keeps every position but the one id every request feeds
-/// (`timings.cache_n` at least A's ids less one: restored from the saved state, not fed again)
+/// (`timings.cache_n` at least A's ids less one: restored from the saved state, not fed again;
+/// for [`Cut::CheckpointBand`], one more less: below)
 /// and, with the residency off (the server's `residency lever` record; any other word skips this
 /// half by name, the experts the two runs find on the card may differ), answers the truth's ids.
 /// The two runs are the same arithmetic on the same rows by construction: the head's rows (the
@@ -545,6 +546,17 @@ fn cache_ram_of(err_log: &Path) -> Result<Option<u64>, GateError> {
 ///
 /// The second half: B takes the slot again and A returns extended by its reply and a tail;
 /// `cache_n` at least A's ids, every position the saved state holds of A's answer.
+///
+/// PIN(2026-12-18, round chonk-seatcache; [`Cut::CheckpointBand`]): the least positions A's return
+/// keeps is A's ids less two, not less one. [derived] The head is A less its last id; a
+/// checkpointed body feeds a prompt as one call to one id short, which takes its checkpoint at
+/// its end, then steps the last id (`Body::prompt_kept`), so the head's one carried point is
+/// A's ids less two, and the truth request feeds one id, a step with no call and no checkpoint:
+/// the state saved after it carries that point alone, and a return to A less one position can only
+/// put the point back and feed the last two ids. [measured, mistral5 on the RTX 5090, the run of
+/// that day] A of 1,024 ids returned keeping 1,022. A seat whose prompt call ends on the last id
+/// keeps one more and is not this kind. FAIL-first: a return that keeps nothing of the state
+/// (`cache_n` 0) or fewer than that point is red here as before.
 ///
 /// FAIL-first: a resume that puts back one position leaves `cache_n` at 1, and the clause is red on
 /// it; one that stands at the positions asked over the rows of one is red on the ids (the
@@ -624,8 +636,13 @@ fn saved_state_returns(
     extended.extend_from_slice(&truth.tokens);
     extended.extend_from_slice(&tail);
     let (longer, _) = greedy(url, extended, SAVED_N, dir, "saved_a_extended", true)?;
+    let least = if matches!(c.cut, Cut::CheckpointBand) {
+        fed - 1
+    } else {
+        fed
+    };
     println!(
-        "saved: A {} ids, B {} ids took the slot; A returned kept {} (wants at least {fed}) and \
+        "saved: A {} ids, B {} ids took the slot; A returned kept {} (wants at least {least}) and \
          answers the truth's ids {same}; after B again, A extended kept {} (wants at least {})",
         fed + 1,
         SAVED_B_IDS,
@@ -636,7 +653,7 @@ fn saved_state_returns(
     check(
         &mut ok,
         SAVED,
-        back.cache_n >= fed && same && longer.cache_n > fed,
+        back.cache_n >= least && same && longer.cache_n > fed,
     );
     Ok(ok)
 }
