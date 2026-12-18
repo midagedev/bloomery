@@ -105,7 +105,7 @@ pub const STEM: &str = "nemotron-bolt-fixture";
 
 /// The real file `verify` opens when none is named: the profile of the box.
 pub const DEFAULT_MODEL: &str =
-    "/models/nemotron-3.5-bolt/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf";
+    "/data/models/nemotron-3.5-bolt/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf";
 
 const ARCH: &str = "nemotron_h_moe";
 

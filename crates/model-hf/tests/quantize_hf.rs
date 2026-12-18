@@ -13,11 +13,12 @@
 
 #[path = "common/kimi_toy.rs"]
 mod kimi_toy;
+#[path = "common/prepare_bin.rs"]
+mod prepare_bin;
 #[path = "../../quantize/tests/common/mod.rs"]
 mod qcommon;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use gguf::quant::GgmlType;
 use gguf::write::{Layout, TensorDecl, Writer};
@@ -61,8 +62,7 @@ fn first_shard(prefix: &Path) -> PathBuf {
 
 /// `prepare` of `folder` in K3's shape into `prefix`, shards of `gib` GiB: the pipeline's intermediate set.
 fn prepare_split(folder: &Path, prefix: &Path, gib: u64) -> PathBuf {
-    let o = Command::new(env!("CARGO_BIN_EXE_prepare"))
-        .env_remove("BLOOMERY_PREPARE_Q8")
+    let o = prepare_bin::command(env!("CARGO_BIN_EXE_prepare"))
         .arg(folder)
         .arg(prefix)
         .args(["--shard-gib", &gib.to_string()])

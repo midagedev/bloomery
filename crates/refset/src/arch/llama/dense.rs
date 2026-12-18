@@ -13,7 +13,7 @@ use crate::family::{Build, Family, Identity};
 
 /// The file every `logits-nanbeige43` set is dumped from: bartowski's Nanbeige4.3-33B Q4_K_M
 /// (`tools/ref/models/nanbeige43.sh`).
-pub const MODEL: &str = "/models/Nanbeige4.3-33B/Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf";
+pub const MODEL: &str = "/data/models/Nanbeige4.3-33B/Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf";
 
 /// The first 64 and 4,096 ids of the prose corpus as the prompt, each with the 32 ids after them forced.
 pub const P64: &str = "ref_nanbeige43_logits_p64";

@@ -26,11 +26,11 @@ use model::arch::inkling2::place;
 use model::placement::{KvBytes, PlanLevers, Role, workstation};
 
 /// The Mini: unsloth's UD-Q4_K_XL, one shard, the loop of the core [6, 18) three times.
-const MINI: &str = "/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf";
+const MINI: &str = "/data/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf";
 
 /// The Small: unsloth's UD-Q2_K_XL, six shards, no loop.
 const SMALL: &str =
-    "/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf";
+    "/data/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf";
 
 // PIN(2026-11-21): the Mini's description as `arch::inkling2::spec` reads it, line by line (the
 // key values checked against the UD-Q4_K_XL header: 24 stored layers of 48 visits, heads 24/8 of

@@ -12,13 +12,13 @@ use crate::family::{Build, Family, Identity};
 pub const ARCH: &str = "lfm3";
 
 /// The Q4_K_M file, the headline one.
-pub const MODEL: &str = "/models/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf";
+pub const MODEL: &str = "/data/models/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf";
 
 /// The Q8_0 file: the Q8_0 sites' reference.
-pub const MODEL_Q8: &str = "/models/LFM3-1.7B-GGUF/LFM3-1.7B-Q8_0.gguf";
+pub const MODEL_Q8: &str = "/data/models/LFM3-1.7B-GGUF/LFM3-1.7B-Q8_0.gguf";
 
 /// The BF16 file: every linear layer unquantized.
-pub const MODEL_BF16: &str = "/models/LFM3-1.7B-GGUF/LFM3-1.7B-BF16.gguf";
+pub const MODEL_BF16: &str = "/data/models/LFM3-1.7B-GGUF/LFM3-1.7B-BF16.gguf";
 
 /// Last-position logits of each prompt from [`MODEL`].
 pub const LOGITS_SET: &str = "ref-lfm3-logits";

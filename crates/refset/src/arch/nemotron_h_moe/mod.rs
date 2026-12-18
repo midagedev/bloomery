@@ -23,7 +23,7 @@ const BUILD: &str =
     "llama-tokenize f39e6d406cdb6232145cd30a85ca4fb0 libllama.so d846809bb9cd2cb8aa304ed4b9003fed";
 
 /// The Bolt file the set is dumped from (`tools/ref/models/nemotron_h_moe.sh`).
-pub const MODEL: &str = "/models/nemotron-3.5-bolt/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf";
+pub const MODEL: &str = "/data/models/nemotron-3.5-bolt/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf";
 
 fn model() -> Result<String, RefError> {
     Ok(MODEL.to_string())

@@ -111,7 +111,7 @@ case ${BLOOMERY_MODEL:-} in
     ROWS_FROM=node FAMILY=qvis SETPFX=ref_qwen4exp_vis ORACLE=$QVIS_LCPP BIN=$BINDIR/dump_mtmd_qvis
     MMPROJ=/models/mmproj/Qwen3.8-Flash-Next-GGUF/mmproj-BF16.gguf
     MMPROJ_SHA256=2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355
-    TEXT=/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+    TEXT=/data/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
     PROSE_IDS=$DATA/qwen4exp/corpus-prose.ids
     PROSE_SHA256=dca5f89b2903f9ffd2f4e20eec18a9fdf3561bcb531a721a114e4fab68e925be
     CASES=tools/ref/qvis/cases.tsv REQUESTS=tools/ref/qvis/requests.jsonl
@@ -147,9 +147,9 @@ case ${BLOOMERY_MODEL:-} in
     FAMILY=mcvis PREPROC=1 ARMS="hidden" SEAT=minicpmv4_7 SETPFX=ref_minicpmv47_vis ORACLE=$MC47_LCPP BIN=$BINDIR/dump_mtmd_mc47
     IMAGE_PAD_ID=248077 STAGE_NAME=minicpmv47 REF=${MCVIS_REF:-$DATA/mcvis/minicpmv47}
     NCMOE_3090=${MCVIS_NCMOE_3090:-4}
-    MMPROJ=/models/MiniCPM-V-4.7-35B-A3B/mmproj-model-f16.gguf
+    MMPROJ=/data/models/MiniCPM-V-4.7-35B-A3B/mmproj-model-f16.gguf
     MMPROJ_SHA256=bff3b688e14c300eca273092c37c50a0ddfcc2054e079af1a0480edeed5d20f1
-    TEXT=/models/MiniCPM-V-4.7-35B-A3B/MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf
+    TEXT=/data/models/MiniCPM-V-4.7-35B-A3B/MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf
     IMAGES_LIST=tools/ref/clefvis/images-minicpmv47.tsv
     CASES=tools/ref/clefvis/cases-minicpmv47.tsv REQUESTS=tools/ref/clefvis/requests-minicpmv47.jsonl
     THREADS=16
@@ -165,7 +165,7 @@ case ${BLOOMERY_MODEL:-} in
     # per-block nodes (TAPS=full). The sets: preproc and taps; the prompt arms are the media round's.
     FAMILY=qvis CPU_ONLY=1 TAPS=full PREPROC=1 ARMS="" SEAT=nemotron_omni SETPFX=ref_nemotron_h_moe_vis ORACLE=$L5_LCPP BIN=$BINDIR/dump_mtmd_l5
     IMAGE_PAD_ID=18 STAGE_NAME=nemotron_h_moe REF=${BOLTVIS_REF:-$DATA/qvis/nemotron_h_moe}
-    MMPROJ=/models/nemotron-3.5-bolt/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf
+    MMPROJ=/data/models/nemotron-3.5-bolt/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf
     MMPROJ_SHA256=0ee891eadc7bf0cae6289b249c74eb1ef420534351f6ef8b64d49f0ca6a926b0
     TEXT=$MODEL
     IMAGES_LIST=${BOLTVIS_IMAGES:-tools/ref/clefvis/images-bolt.tsv}
@@ -207,7 +207,7 @@ case ${BLOOMERY_MODEL:-} in
     # layer_out of the 23 blocks, projected). The sets: preproc and taps (with the twin) and the chat ids of requests-inkling2.jsonl (`--ids`).
     FAMILY=qvis TAPS=full PREPROC=1 ARMS="" SEAT=inkling2v SETPFX=ref_inkling2_vis ORACLE=$INK2V_LCPP BIN=$BINDIR/dump_mtmd_ink2v
     IMAGE_PAD_ID=200054 STAGE_NAME=inkling2 REF=${INK2VIS_REF:-$DATA/qvis/inkling2}
-    MMPROJ=/models/Inkling-2-Mini-GGUF/mmproj-BF16.gguf
+    MMPROJ=/data/models/Inkling-2-Mini-GGUF/mmproj-BF16.gguf
     MMPROJ_SHA256=2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7
     TEXT=$MODEL
     IMAGES_LIST=${INK2VIS_IMAGES:-tools/ref/clefvis/images-inkling2.tsv}

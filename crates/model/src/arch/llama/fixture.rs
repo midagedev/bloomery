@@ -56,7 +56,7 @@ pub const PROFILE_STEM: &str = "nanbeige43-fixture";
 
 /// The real file `verify` opens when none is named: the profile's
 /// (`tools/ref/models/nanbeige43.sh`).
-pub const DEFAULT_MODEL: &str = "/models/Nanbeige4.3-33B/Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf";
+pub const DEFAULT_MODEL: &str = "/data/models/Nanbeige4.3-33B/Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf";
 
 const ARCH: &str = "llama";
 

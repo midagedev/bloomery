@@ -11,7 +11,7 @@ use std::fs;
 use models::{Act, Ffn, Mixer, Need, OutGate, ReasoningFormat, Residual, RopeMode, ToolFormat};
 
 /// The file the gate reads.
-const FILE: &str = "/models/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf";
+const FILE: &str = "/data/models/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf";
 
 /// Its length, so a different file at the same path fails before the pins.
 const BYTES: u64 = 1_099_627_808;

@@ -18,7 +18,7 @@ use model::arch::models::needs;
 use model::placement::{Role, Unimplemented};
 
 /// The bartowski Q4_K_M file of Nanbeige4.3-33B.
-const FILE: &str = "/models/Nanbeige4.3-33B/Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf";
+const FILE: &str = "/data/models/Nanbeige4.3-33B/Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf";
 
 /// The description as `arch::llama::spec` reads the header, line by line. The
 /// rope is the pairwise (NORM) one over the whole head, no layer has a q/k norm

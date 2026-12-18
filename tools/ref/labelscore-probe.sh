@@ -4,7 +4,7 @@
 # against it, stop the server by its captured pid. Run under a card's lock, the way cache-ttl-smoke.sh is:
 #
 #   BLOOMERY_GATE_BOUND=1500 bash tools/gpu-gate.sh --executable tools/ref/labelscore-probe.sh [--out DIR] [--port P] [--n N] -- \
-#       --model qwen38 -m /models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/<first shard>.gguf --parallel 1 --ctx-size 32768 --cache-ram 0
+#       --model qwen38 -m /data/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/<first shard>.gguf --parallel 1 --ctx-size 32768 --cache-ram 0
 #
 # --out DIR   where the data, logs and results go (default $HOME/.cache/bloomery/c1probe-<epoch>); printed first.
 # --port P    the loopback port (default 18192).   --n N   items (default: all 200).   --data FILE   a prepared sample (default: fetched).

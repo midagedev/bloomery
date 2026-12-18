@@ -14,10 +14,10 @@ mod pins;
 use tokenizer::Tokenizer;
 
 /// The Mini's UD-Q4_K_XL file (pre `inkling2`).
-const MINI: &str = "/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf";
+const MINI: &str = "/data/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf";
 /// The Small's first shard (pre `gpt-4o`).
 const SMALL: &str =
-    "/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf";
+    "/data/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf";
 
 /// The vocabulary of `path`, held to be the one the file's pre-tokenizer name says: a file of another model is a named failure,
 /// not a count of differing rows.

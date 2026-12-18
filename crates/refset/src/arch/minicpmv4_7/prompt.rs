@@ -28,7 +28,7 @@ use crate::ik::{self, FileElem, Layout, RefManifest, RowKind};
 use std::path::Path;
 
 /// The text file every prompt set is dumped from: the checkpoint's Q4_K_M, a `qwen35moe` file with its own vocabulary.
-pub const TEXT_MODEL: &str = "/models/MiniCPM-V-4.7-35B-A3B/MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf";
+pub const TEXT_MODEL: &str = "/data/models/MiniCPM-V-4.7-35B-A3B/MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf";
 
 /// The architecture the text file states (`general.architecture`), the `# arch` line of a prompt set.
 pub const TEXT_ARCH: &str = "qwen35moe";

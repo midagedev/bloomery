@@ -14,7 +14,7 @@ pub const ARCH: &str = "dequant";
 
 /// The V2-Lite file `dequant_ref` opens by default (the `deepseek2` profile's
 /// model).
-pub const V2LITE_MODEL: &str = "/models/small/DeepSeek-V2-Lite-Chat.Q3_K_M.gguf";
+pub const V2LITE_MODEL: &str = "/data/models/small/DeepSeek-V2-Lite-Chat.Q3_K_M.gguf";
 
 /// The harness built by `tools/ref/build-dequant.sh` against ik's `libggml.so`
 /// (`/home/user/ik_llama.cpp`): the executable's bytes follow

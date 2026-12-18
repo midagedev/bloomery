@@ -18,7 +18,7 @@ use model::placement::{self, PlanLevers};
 use model_hf::folder::{self, Opened};
 
 /// The vendor's folder at its box path, where `BLOOMERY_REF_MODEL` names none.
-const REAL_FOLDER: &str = "/models/ERNIE-5.5-Flash-Preview";
+const REAL_FOLDER: &str = "/data/models/ERNIE-5.5-Flash-Preview";
 
 /// The layers of the vendor's folder, and of the cut of it (layers 0, 1 and 7).
 const REAL_LAYERS: usize = 43;
@@ -107,7 +107,7 @@ fn planned(inputs: &PlanInputs, ctx: u64) -> Planned {
 /// FAIL-first: the architecture string of the map or the description changed, a header key the
 /// map writes as another type, or a stem one side renames, refuses the header or moves a figure.
 #[test]
-#[ignore = "needs the folder at BLOOMERY_REF_MODEL (default /models/ERNIE-5.5-Flash-Preview)"]
+#[ignore = "needs the folder at BLOOMERY_REF_MODEL (default /data/models/ERNIE-5.5-Flash-Preview)"]
 fn hw_the_folder_header_plans_as_the_description_pinned() {
     let o = open();
     assert_eq!(o.header.architecture(), Some(ARCH));
@@ -170,7 +170,7 @@ fn hw_the_folder_header_plans_as_the_description_pinned() {
 /// bos id 1, it is added, the stops are the generation config's `[2, 8]`, and the vocabulary is
 /// the config's 201,216. FAIL-first: the BOS rule taking the config id, or the row dropped, moves a line.
 #[test]
-#[ignore = "needs the folder at BLOOMERY_REF_MODEL (default /models/ERNIE-5.5-Flash-Preview)"]
+#[ignore = "needs the folder at BLOOMERY_REF_MODEL (default /data/models/ERNIE-5.5-Flash-Preview)"]
 fn hw_the_folders_tokenizer_opens_as_ernie5() {
     let o = open();
     let t = &o.tokenizer;

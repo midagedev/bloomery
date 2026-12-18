@@ -25,4 +25,4 @@
 MODEL_NAME=hy_v4_flash
 : "${IK:=/home/user/ik-idxkey}"
 : "${LCPP:=/home/user/llama.cpp-hy4}"
-MODEL=${BLOOMERY_REF_MODEL:-/models/Hy4-flash-GGUF/Hy4-flash-Q4_K_M-00001-of-00002.gguf}
+MODEL=${BLOOMERY_REF_MODEL:-/data/models/Hy4-flash-GGUF/Hy4-flash-Q4_K_M-00001-of-00002.gguf}

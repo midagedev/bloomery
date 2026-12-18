@@ -14,7 +14,7 @@
 //! this server's rule for every markup, held by `hw_ernie55_reads_on_where_the_vendor_refuses` with its reason.
 //!
 //! `hw_`: the vocabulary clauses read the checkpoint folder's `tokenizer.json` on the box (`BLOOMERY_REF_MODEL`,
-//! default `/models/ERNIE-5.5-Flash-Preview`; the fixture cut's is the same file): the prompt ids, the markers read
+//! default `/data/models/ERNIE-5.5-Flash-Preview`; the fixture cut's is the same file): the prompt ids, the markers read
 //! only where their tokens wrote them, and the two ids a message ends on. The other clauses need no file.
 
 mod common;
@@ -38,7 +38,7 @@ fn folder() -> String {
     std::env::var("BLOOMERY_REF_MODEL")
         .ok()
         .filter(|d| !d.is_empty())
-        .unwrap_or_else(|| "/models/ERNIE-5.5-Flash-Preview".to_owned())
+        .unwrap_or_else(|| "/data/models/ERNIE-5.5-Flash-Preview".to_owned())
 }
 
 /// The added-token ids of the protocol's markers, the folder's `tokenizer.json`.

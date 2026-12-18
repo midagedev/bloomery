@@ -10,7 +10,7 @@ use crate::family::{Build, Family, Identity};
 
 /// The Small's first shard: the identity each set's `# model` line states.
 pub const MODEL: &str =
-    "/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf";
+    "/data/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf";
 
 /// [`super::A`] on the Small.
 pub const A: &str = "ref_inkling2s_a";

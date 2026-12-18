@@ -39,7 +39,7 @@ pub const COMMIT: &str = "0a054d0b0";
 /// The first shard of the Q4_K_M split set every hy4 set is dumped from and the tree runs: the identity each set's `# model` line
 /// states. Shard 1 holds the metadata and the trunk; the tree opens shard 2 from it. A set of the file named by another path is
 /// stale by this line, not by its name.
-pub const MODEL: &str = "/models/Hy4-flash-GGUF/Hy4-flash-Q4_K_M-00001-of-00002.gguf";
+pub const MODEL: &str = "/data/models/Hy4-flash-GGUF/Hy4-flash-Q4_K_M-00001-of-00002.gguf";
 
 /// The build every hy4 set names: llama.cpp [`COMMIT`] and the first 12 hex digits of the md5 of the `libllama.so` built from it
 /// (`/home/user/llama.cpp-hy4`, the tree the profile's `LCPP` names; `tools/ref/hy4-dump.sh --build` records the whole md5 beside the

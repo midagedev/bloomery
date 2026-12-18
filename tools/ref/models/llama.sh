@@ -9,4 +9,4 @@
 source "${BASH_SOURCE[0]%/*}/nanbeige43.sh"
 # The one line restated: tools/recipes.py profile_dirs reads the /models directory a profile defines from a literal in the profile's own file.
 # shellcheck disable=SC2034
-MODEL=${BLOOMERY_REF_MODEL:-/models/Nanbeige4.3-33B/Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf}
+MODEL=${BLOOMERY_REF_MODEL:-/data/models/Nanbeige4.3-33B/Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf}

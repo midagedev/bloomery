@@ -86,11 +86,11 @@ pub const STEM: &str = "inkling2-fixture";
 pub const PLAIN_STEM: &str = "inkling2-small-fixture";
 
 /// The real file `verify` opens when none is named: the Mini's UD-Q4_K_XL, one unsplit shard.
-pub const DEFAULT_MODEL: &str = "/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf";
+pub const DEFAULT_MODEL: &str = "/data/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf";
 
 /// The loopless spec's default source: the Small's UD-Q2_K_XL, six shards.
 pub const DEFAULT_PLAIN_MODEL: &str =
-    "/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf";
+    "/data/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf";
 
 const ARCH: &str = "inkling2";
 

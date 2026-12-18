@@ -661,7 +661,7 @@ mod gate {
     /// dense one). Fixture files and other real files do not, and the clause is pinned to these.
     const MTP_FILES: [&str; 2] = [
         "/data/moved/models/qwen36-hf/unsloth-mtp/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
-        "/models/Qwen3.8-27B/Qwen3.8-27B-Q4_K_M.gguf",
+        "/data/models/Qwen3.8-27B/Qwen3.8-27B-Q4_K_M.gguf",
     ];
 
     /// The chats `mtp_drafts_past_a_kept_prefix` sends in a row to one drafted server: a user turn
