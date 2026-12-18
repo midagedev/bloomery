@@ -34,7 +34,7 @@
 use serde_json::Value;
 
 use crate::callstream::Progress;
-use crate::constrain::{Call, CallMode, Fun, Part, Refusal, call};
+use crate::constrain::{Call, CallMode, Fun, Part, Refusal, Style, call};
 use crate::dsml::{Scanned, ToolCall};
 use crate::hermes::{compact_prefix, quote};
 use crate::mistral::{ValueEnd, value_end};
@@ -457,7 +457,9 @@ pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refus
     }
     let parts = call(funs, HEADER, str::to_owned, |f| {
         let mut parts = vec![Part::Text(format!("{TOOL_JSON}{}", prefix(f.name)))];
-        parts.extend(f.object()?);
+        // The scan ends the arguments by the JSON value itself: no tag cuts a
+        // string.
+        parts.extend(f.object(Style::Json)?);
         parts.push(Part::Text(format!("}}{END}")));
         Ok(parts)
     })?;

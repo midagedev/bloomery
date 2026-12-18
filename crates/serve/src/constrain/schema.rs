@@ -33,14 +33,17 @@
 //!
 //! The JSON text is compact with one space after `:` and `,`. A `<` in a JSON
 //! string's text (a constant, an enum option, a property name) is written as
-//! `\u003c`, and a free JSON string inside a tool call's markup, or in a reply
-//! the request's tool-call scan reads, takes no token with a `<`
-//! ([`Style::JsonInMarkup`]), so the text never spells a tag a chat format's
-//! scanner looks for; a free string in a reply no scan reads may hold one. A
-//! raw string literal (a tool argument in a format that writes strings
-//! unquoted) holding a `<` is a refusal. A tool call's arguments use the same
-//! subset, written in the style the chat format reads; its parameters are read
-//! as one object by [`value`].
+//! `\u003c`. A free JSON string takes JSON's escapes; inside a tool call's
+//! markup it spells none of the tags the format's scan reads there
+//! ([`Style::JsonInMarkup`]: `</tool_call>` in Hermes' call, a raw value's
+//! close in an object one holds), and in a reply the request's tool-call scan
+//! reads it takes no `<` at all ([`SCANNED`]; `\u003c` writes one), so the
+//! text never spells a tag a chat format's scanner looks for; a free string in
+//! a reply no scan reads, or in a call whose scan ends the arguments by the
+//! JSON itself, may hold any text. A raw string literal (a tool argument in a
+//! format that writes strings unquoted) holding a `<` is a refusal. A tool
+//! call's arguments use the same subset, written in the style the chat format
+//! reads; its parameters are read as one object by [`value`].
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -49,6 +52,7 @@ use serde_json::{Map, Value};
 
 use super::Refusal;
 use super::program::{self, Alt, Constraint, Env, Opener, Part, Style};
+use super::raw::Ends;
 use super::vocab::Vocab;
 use crate::dsml::{ToolFormat, parses_tools};
 use crate::engine::Tokenizer;
@@ -297,7 +301,7 @@ pub(crate) fn value(node: &Value, style: Style, path: &str) -> Result<Vec<Part>,
                 valid::max_length(v).expect("valid::schema passed a maxLength that is a length")
             });
             Ok(match style {
-                Style::Json | Style::JsonInMarkup => vec![
+                Style::Json | Style::JsonInMarkup(_) => vec![
                     Part::Text("\"".to_owned()),
                     Part::Free { max, style },
                     Part::Text("\"".to_owned()),
@@ -801,11 +805,22 @@ pub(crate) struct Fun<'a> {
 }
 
 impl Fun<'_> {
-    /// The arguments as one JSON object inside the call's markup.
-    pub(crate) fn object(&self) -> Result<Vec<Part>, Refusal> {
-        object_of(&self.args, Style::JsonInMarkup)
+    /// The arguments as one JSON object, its strings in `style`: the tags of
+    /// the call's markup its scan cuts the arguments at
+    /// ([`Style::JsonInMarkup`]), or none where the scan ends them by the JSON
+    /// itself ([`Style::Json`]).
+    pub(crate) fn object(&self, style: Style) -> Result<Vec<Part>, Refusal> {
+        object_of(&self.args, style)
     }
 }
+
+/// The tags a reply the request's tool-call scan reads keeps clear of: any
+/// `<`, which begins the openers of the tag-framed formats. A JSON string
+/// there writes one as `\u003c`.
+const SCANNED: Ends = Ends {
+    close: "<",
+    never: &[],
+};
 
 /// What a call's parts are for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -934,7 +949,7 @@ fn funs<'a>(tools: &'a Value) -> Result<Vec<Fun<'a>>, Refusal> {
                     r.entry("type")
                         .or_insert_with(|| Value::String("object".to_owned()));
                 }
-                value(&root, Style::JsonInMarkup, &here)?;
+                value(&root, Style::Json, &here)?;
                 let props = match root.get_mut("properties") {
                     Some(Value::Object(w)) => std::mem::take(w),
                     _ => Map::new(),
@@ -1205,7 +1220,7 @@ pub(crate) fn request(
     // The reply is read for a call's markup when the request has tools to
     // scan for, so its strings keep clear of a `<` then.
     let style = if parses_tools(o) {
-        Style::JsonInMarkup
+        Style::JsonInMarkup(SCANNED)
     } else {
         Style::Json
     };

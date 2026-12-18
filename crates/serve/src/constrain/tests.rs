@@ -1953,7 +1953,8 @@ fn a_literal_with_closing_tags_reads_back_through_each_scanner() {
 /// free string spell it. A raw value (the argument itself, in all but Hermes)
 /// ends where its text completes its close and never spells a tag its scanner
 /// cuts the call at; a JSON string inside a call's markup (Hermes's argument,
-/// or a string inside an object a parameter holds) takes no token with a `<`.
+/// or a string inside an object a parameter holds) spells none of the tags its
+/// scan reads there and holds the rest of their text, a `<` too.
 /// The call reads back as one call, over a vocabulary of bytes and over one
 /// where tags and their starts are special tokens, the string at its length
 /// limit too.
@@ -2009,7 +2010,10 @@ fn a_free_string_cannot_spell_its_formats_closing_tag() {
                 .unwrap_or_else(|| panic!("{format:?}: {}", o.content));
             assert!(!q.contains(tag), "{format:?}: {q:?}");
             if nested || format == ToolFormat::Hermes {
-                assert!(!q.contains('<'), "{format:?} nested {nested}: {q:?}");
+                // PIN(2026-12-18): a JSON string in markup keeps clear of the tags alone. It
+                // took no `<` before, which broke every HTML or code argument (Mistral 5's
+                // `write` lost its `<!doctype`, round chonk-jsonesc); the tag stays held above.
+                assert!(q.contains('<'), "{format:?} nested {nested}: {q:?}");
             }
         }
     }
@@ -2846,7 +2850,13 @@ fn a_free_strings_end_hands_the_rest_to_the_run() {
     made.extend(ids(&tok, "true, \"c\": \""));
     let at_end = made.len();
     let close = tok.encode("\"}")[0];
+    // Each string's opening quote is the model's pick beside `"}`, which
+    // joins it and a `}` (`a_json_strings_first_token_may_join_its_opening_quote`):
+    // the rows raise the quote alone.
+    let quote = made[at_free - 1];
     let peaks = vec![
+        (made[..at_free - 1].to_vec(), vec![(quote, 9.0)]),
+        (made[..at_end - 1].to_vec(), vec![(made[at_end - 1], 9.0)]),
         (made[..at_free].to_vec(), vec![(x, 9.0)]),
         (made[..=at_free].to_vec(), vec![(merged, 9.0)]),
         (made[..at_bool].to_vec(), vec![(made[at_bool], 9.0)]),
@@ -5934,4 +5944,185 @@ fn an_invalid_byte_mid_reply_is_still_a_replacement_character() {
     let (content, sent) = run_to_limit(&want, 5);
     assert_eq!(content, "a\u{FFFD}b");
     assert_eq!(sent, "a\u{FFFD}b");
+}
+
+/// Mistral 5's vocabulary: the fixture cut of its `tekken.json` (the ids its
+/// fixture chats use and their parts, the bytes among them).
+fn tekken_vocab() -> crate::vocab::Vocab {
+    let gz: &[u8] = include_bytes!("../../../tokenizer/tests/fixtures/mistral5/tekken.json.gz");
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut flate2::read::GzDecoder::new(gz), &mut bytes)
+        .expect("the fixture is gzip");
+    let tok = tokenizer::Tekken::read(&bytes)
+        .expect("the fixture reads")
+        .tokenizer()
+        .expect("the fixture loads");
+    crate::vocab::Vocab::new(tok).expect("the vocabulary names its EOS")
+}
+
+/// Pieces that hold an escape whole, end inside one (`a\`, `\u00`) or finish
+/// one (`3c`), a quote inside a token (`x"`), and one that joins a string's
+/// opening quote and its first character (`"<`).
+const ESC_PIECES: [&str; 10] = [
+    r#"\""#, r"\\", r"\n", r"\u00", "3c", "</p>", "x\"", "\"}", r"a\", "\"<",
+];
+
+/// A forced call of the `write` tool a coding agent declares.
+fn write_body() -> Value {
+    json!({"tool_choice": "required", "tools": [{"type": "function", "function": {
+        "name": "write", "parameters": {"type": "object", "properties": {
+            "content": {"type": "string"}}, "required": ["content"]}}}]})
+}
+
+/// JSON string bodies as a model writes them, and the text each holds: HTML
+/// with a line feed, an escaped quote and a backslash before the close; a `<`
+/// and an emoji as `\u` escapes, the emoji a surrogate pair.
+const BODIES: [(&str, &str); 2] = [
+    (
+        r#"<!doctype html>\n<p class=\"a\">x</p>\\"#,
+        "<!doctype html>\n<p class=\"a\">x</p>\\",
+    ),
+    (r"x\u003c\ud83d\ude00y", "x<\u{1F600}y"),
+];
+
+/// The walk of `c`'s program taking its fixed ids and, at each pick, the next
+/// of `free` from a row that favours it alone: the ids taken, or how many of
+/// `free` it took before it refused one, wanted one past them or ended. At a
+/// string's opening ([`Walk::opener`]) it takes the next of `free` where that
+/// token joins the forced id, the forced id alone otherwise.
+fn forced_walk(tok: &dyn Tokenizer, c: &Constraint, free: &[u32]) -> Result<Vec<u32>, usize> {
+    let mut w = Walk::new(c, false);
+    let mut taken = Vec::new();
+    let mut k = 0;
+    let pick = |w: &mut Walk, want: u32| {
+        let mut row = vec![0.0f32; tok.n_vocab()];
+        row[want as usize] = 1.0;
+        w.choose(&row).ok().filter(|&id| id == want)
+    };
+    while !w.spent() {
+        if w.fixed_next() {
+            taken.push(w.choose(&[]).expect("a fixed id"));
+            continue;
+        }
+        if let Some(opener) = w.opener() {
+            let head = tok.decode(&[opener]);
+            let joins = free
+                .get(k)
+                .is_some_and(|&id| id != opener && tok.decode(&[id]).starts_with(&head));
+            if !joins {
+                taken.push(pick(&mut w, opener).expect("the opener is allowed"));
+                continue;
+            }
+        }
+        let Some(&want) = free.get(k) else {
+            return Err(k);
+        };
+        match pick(&mut w, want) {
+            Some(id) => taken.push(id),
+            None => return Err(k),
+        }
+        k += 1;
+    }
+    if k == free.len() { Ok(taken) } else { Err(k) }
+}
+
+/// A JSON string's first token may join its opening quote, as a model's own
+/// tokenization does (tekken's ` "<` after `":`): the walk offers the forced
+/// quote and every token that writes it and goes on into the body, and the
+/// pick is the model's; a join past the string's limit is not offered. (2026-12-18: the quote was forced alone, so Mistral
+/// 5 wrote `<p>hi</p>` as ` <p>hi</p>`, round chonk-jsonesc.)
+#[test]
+fn a_json_strings_first_token_may_join_its_opening_quote() {
+    let tok: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&ESC_PIECES))));
+    let body = write_body();
+    let c = build(&tok, ToolFormat::Hermes, &body).expect("served");
+    let join = tok.encode("\"<")[0];
+    assert_eq!(tok.decode(&[join]), "\"<");
+    let mut free = vec![join];
+    free.extend(tok.encode("p>hi</p>"));
+    free.push(tok.encode("\"}")[0]);
+    let taken = forced_walk(&*tok, &c, &free).unwrap_or_else(|k| panic!("refused free id {k}"));
+    assert!(taken.contains(&join), "the join is taken");
+    assert_eq!(
+        scanned(ToolFormat::Hermes, &body["tools"], &tok.decode(&taken)),
+        vec![("write".to_owned(), json!({"content": "<p>hi</p>"}))]
+    );
+    // A string of at most no characters has no room for the join's `<`.
+    let mut tight = write_body();
+    tight["tools"][0]["function"]["parameters"]["properties"]["content"]["maxLength"] = json!(0);
+    let c = build(&tok, ToolFormat::Hermes, &tight).expect("served");
+    let mut w = Walk::new(&c, false);
+    while w.fixed_next() {
+        w.choose(&[]).expect("a fixed id");
+    }
+    assert!(
+        w.opener().is_some(),
+        "the walk stands at the string's opening"
+    );
+    let mut row = vec![0.0f32; tok.n_vocab()];
+    row[join as usize] = 1.0;
+    assert_ne!(w.choose(&row).ok(), Some(join), "no room for the join");
+}
+
+/// A free JSON string takes JSON's escapes, whole or split across tokens, token
+/// by token: over Mistral 5's tekken vocabulary in Mistral's call (whose scan
+/// ends the arguments by the JSON itself, so no tag cuts a string) and over
+/// Hermes' (bytes, and pieces that split escapes), each read back through its
+/// scan as the text it spells. A raw line feed or a quote inside a token is no
+/// body text, and Hermes' string spells no `</tool_call>`. (2026-12-18: the
+/// body took no `\`, so no escape: Mistral 5's `write` wrote its file's lines
+/// as one, round chonk-jsonesc.)
+#[test]
+fn a_json_string_takes_escapes_token_by_token() {
+    let tekken: Arc<dyn Tokenizer> = Arc::new(tekken_vocab());
+    let bytes = bytes_tok();
+    let pieces: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&ESC_PIECES))));
+    let body = write_body();
+    // Each with texts that hold a raw line feed, a quote inside a token or a
+    // whole close tag: the walk refuses the token that holds it.
+    let cases: [(_, _, &[&str]); 3] = [
+        (&tekken, ToolFormat::Mistral, &["ab\ncd"]),
+        (&bytes, ToolFormat::Hermes, &["ab\ncd", "a</tool_call>b"]),
+        (
+            &pieces,
+            ToolFormat::Hermes,
+            &["ab\ncd", "ax\"b", "a</tool_call>b"],
+        ),
+    ];
+    for (tok, format, bad) in cases {
+        let c = build(tok, format, &body).unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        for (escaped, text) in BODIES {
+            let mut free = tok.encode(escaped);
+            free.push(tok.encode("\"}")[0]);
+            let taken = forced_walk(&**tok, &c, &free).unwrap_or_else(|k| {
+                panic!(
+                    "{format:?}: the walk refused free id {k} of {:?}",
+                    free.iter().map(|&id| tok.decode(&[id])).collect::<Vec<_>>()
+                )
+            });
+            let out = tok.decode(&taken);
+            assert_eq!(
+                scanned(format, &body["tools"], &out),
+                vec![("write".to_owned(), json!({"content": text}))],
+                "{format:?}: {out}"
+            );
+        }
+        for text in bad {
+            let free = tok.encode(text);
+            let texts: Vec<String> = free.iter().map(|&id| tok.decode(&[id])).collect();
+            let at = (0..texts.len()).find(|&k| {
+                let p = &texts[k];
+                p.contains('\n')
+                    || (p.contains('"') && !p.starts_with('"'))
+                    || texts[..=k].concat().contains("</tool_call>")
+            });
+            let at =
+                at.unwrap_or_else(|| panic!("{format:?}: no token holds the fault in {texts:?}"));
+            assert_eq!(
+                forced_walk(&**tok, &c, &free),
+                Err(at),
+                "{format:?}: {texts:?}"
+            );
+        }
+    }
 }
