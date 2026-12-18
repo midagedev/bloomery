@@ -759,6 +759,10 @@ name = "gate_linear"
 required-features = ["gpu"]
 
 [[bin]]
+name = "gate_mistral5_gdp"
+required-features = ["gpu"]
+
+[[bin]]
 name = "gate_qwen3_dspark"
 required-features = ["deepseek41", "hf"]
 

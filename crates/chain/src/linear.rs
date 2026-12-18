@@ -2,6 +2,8 @@
 //! head counts a layer's plan and its kernels agree on. The layer's rule and layouts are written
 //! with the kernels that run them. The conv ring is [`Ring`], whatever the conv's width: the
 //! delta layers and Mamba-2 keep [`DELTA_RING`], four taps, and a short conv keeps its own.
+//! A Gated DeltaProduct layer (Mistral 5's `M` sublayer: values [`GDP_V`] wide, several
+//! Householder updates a token) has its head counts in [`GdpShape`] and the delta layers' ring.
 
 use crate::ChainError;
 use runtime::stores;
@@ -234,9 +236,153 @@ impl LinearShape {
     }
 }
 
+/// Width of a Gated DeltaProduct value head and of its state's rows, the one the card's GDP
+/// kernels are built for (Mistral 5 Nano and Flash, `v_head_dim`). Its queries and keys are
+/// [`HEAD`] wide.
+pub const GDP_V: usize = 64;
+
+/// The head counts of one Gated DeltaProduct layer (Mistral 5's `M` sublayer): `heads` heads,
+/// each a query of [`HEAD`] values and `steps` keys of [`HEAD`] and values of `v_dim`, absorbed
+/// in order by `steps` Householder updates a token under one decay. A head's state is
+/// `[v_dim][HEAD]`. The conv ring is [`DELTA_RING`]; the layer's rule and layouts are written
+/// with its kernels (`bloomery_gpu::linear::gdp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdpShape {
+    /// Heads, for queries, keys and values alike (the reference requires `n_qk_heads ==
+    /// n_v_heads`).
+    pub heads: usize,
+    /// Width of a value head (`v_head_dim`).
+    pub v_dim: usize,
+    /// Householder updates a token (`num_householder`).
+    pub steps: usize,
+}
+
+impl GdpShape {
+    /// Conv channels: `heads·(HEAD + steps·(HEAD + v_dim))`, the queries, then the keys
+    /// head-major then step, then the values in the same order (16,896 at Mistral 5 Nano).
+    #[must_use]
+    pub fn channels(&self) -> usize {
+        self.heads * (HEAD + self.steps * (HEAD + self.v_dim))
+    }
+
+    /// Values of the delta rule's output, of the gate `z` and of the gated norm's: `heads·v_dim`.
+    #[must_use]
+    pub fn out_width(&self) -> usize {
+        self.heads * self.v_dim
+    }
+
+    /// β of a token: `heads·steps`, head-major.
+    #[must_use]
+    pub fn betas(&self) -> usize {
+        self.heads * self.steps
+    }
+
+    /// Values of one token's joined in-projection row: the conv channels, `z`, the β logits and
+    /// the `heads` decay logits, in that order (the layer's six input projections joined in one
+    /// read).
+    #[must_use]
+    pub fn row_width(&self) -> usize {
+        self.channels() + self.out_width() + self.betas() + self.heads
+    }
+
+    /// f32s of one lane of the recurrent state: `heads·v_dim·HEAD`.
+    #[must_use]
+    pub fn state_len(&self) -> usize {
+        self.out_width() * HEAD
+    }
+
+    /// f32s of the conv ring: `RING_ROWS·C`.
+    #[must_use]
+    pub fn ring_len(&self) -> usize {
+        DELTA_RING.values(self.channels())
+    }
+
+    /// f32s of the state of `lanes` lanes and of the conv ring, as [`LinearShape::lens`].
+    #[must_use]
+    pub fn lens(&self, lanes: usize) -> [usize; 2] {
+        [lanes * self.state_len(), self.ring_len()]
+    }
+
+    /// Refuse by name a shape the kernels have no geometry for: no head or step, a value head
+    /// other than [`GDP_V`] wide, more steps than a warp has lanes for its β and decay (31), or
+    /// values that do not fill whole [`HEAD`]-wide conv chunks.
+    pub fn check(&self, what: &'static str) -> Result<(), ChainError> {
+        let refuse = |detail: String| Err(ChainError::shape(what, detail));
+        if self.heads == 0 || self.steps == 0 {
+            return refuse(format!(
+                "need heads >= 1 and steps >= 1, got heads={} steps={}",
+                self.heads, self.steps
+            ));
+        }
+        if self.v_dim != GDP_V {
+            return refuse(format!(
+                "v_dim={}: the GDP kernels are built for value heads {GDP_V} wide",
+                self.v_dim
+            ));
+        }
+        if self.steps > 31 {
+            return refuse(format!(
+                "steps={}: a head's β and decay are lanes of one warp, at most 31 steps",
+                self.steps
+            ));
+        }
+        if !(self.betas() * self.v_dim).is_multiple_of(HEAD) {
+            return refuse(format!(
+                "heads·steps·v_dim = {} values do not fill whole {HEAD}-channel conv chunks",
+                self.betas() * self.v_dim
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HEAD, KHeadMap, LinearShape, PASS_ROWS, Ring};
+    use super::{GDP_V, GdpShape, HEAD, KHeadMap, LinearShape, PASS_ROWS, Ring};
+
+    /// Mistral 5 Nano's `M` layer (24 heads, values 64 wide, 3 steps): 16,896 conv channels, an
+    /// in-projection row of 18,528 values, a state of 786,432 B and a ring of 11 rows (the
+    /// numbers the design report derives from `tensors.json`). The sibling Flash (40 heads) fits
+    /// too. Mutant: `channels` drops the steps (`HEAD + v_dim`), or `state_len` is square.
+    #[test]
+    fn the_nano_gdp_widths() {
+        let nano = GdpShape {
+            heads: 24,
+            v_dim: GDP_V,
+            steps: 3,
+        };
+        assert_eq!(nano.channels(), 16_896);
+        assert_eq!(nano.out_width(), 1536);
+        assert_eq!(nano.betas(), 72);
+        assert_eq!(nano.row_width(), 16_896 + 1536 + 72 + 24);
+        assert_eq!(nano.state_len() * 4, 786_432);
+        assert_eq!(nano.ring_len(), 11 * 16_896);
+        assert_eq!(nano.lens(2), [2 * 196_608, 11 * 16_896]);
+        assert!(nano.check("nano").is_ok());
+        let flash = GdpShape { heads: 40, ..nano };
+        assert!(flash.check("flash").is_ok());
+        assert_eq!(flash.channels(), 40 * (HEAD + 3 * (HEAD + GDP_V)));
+    }
+
+    /// Each shape the kernels have no geometry for is refused by name.
+    #[test]
+    fn a_gdp_shape_without_geometry_is_refused() {
+        let nano = GdpShape {
+            heads: 24,
+            v_dim: GDP_V,
+            steps: 3,
+        };
+        for (shape, needle) in [
+            (GdpShape { heads: 0, ..nano }, "heads >= 1"),
+            (GdpShape { steps: 0, ..nano }, "steps >= 1"),
+            (GdpShape { v_dim: 128, ..nano }, "v_dim=128"),
+            (GdpShape { steps: 32, ..nano }, "steps=32"),
+            (GdpShape { heads: 1, ..nano }, "whole 128-channel"),
+        ] {
+            let err = shape.check("gdp").unwrap_err().to_string();
+            assert!(err.contains(needle), "{shape:?}: {err}");
+        }
+    }
 
     /// A ring is the conv's reach and a pass: 8 rows at one tap, 10 at three, the delta layers'
     /// 11 at four (the delta layers'), and 14 at the seven taps of a short conv. Mutant: `Ring::rows` returns `taps + PASS_ROWS`,
