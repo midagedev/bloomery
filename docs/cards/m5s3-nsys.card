@@ -1,0 +1,23 @@
+# chonk-stream3 (2026-12-18): the next term after admit (r-stream3.md step 2). The copy sitting's stats look at 4k (floor 16,
+# per layer-batch of 384 rows): walk 6.58 ms = host union 4.50 + host "enqueue" 2.04; the card's marks: front 0.19, down 0.05,
+# shadow 4.50, upload 0.94, back 0.39. [derived] The enqueue is the pick's wait for the block's route ids (batch.rs
+# routed_ids), the card's serial segment after the last union (upload, back, unhosted blocks, front); the shadow waits for
+# every landing batch's event before one GEMM, then runs the mixer. Card compute a layer-batch [derived, unmeasured split]:
+# the route GEMM ~0.3-0.6 ms, the block's mixer ~0.5-1.0, front/back/down 0.63, unhosted blocks ~0.5, the sums' upload copy
+# ~0.2: 2.1-2.9 ms of 6.58, so the card waits most of the walk (copies landing, the host's union).
+kind: profile
+question: does the card compute or wait through the admit walk, and what do the host's CUDA calls inside the walk spend?
+term: card kernel busy (the union of kernel intervals) over the walk's window, tools/ref/m5prompt-nsys.sh on
+  /models/NemoChonk-Nano-95B-A7B-Preview with 4096 ptext ids, generate_mistral5 --placed --ctx 4608 -n 2, no lever set (the
+  machine and admit on), RTX 5090, nsys -t cuda
+unit: %
+predict: 30..60
+condition: the probe under the lease with this card, inside the round's hold; the run's load line reads `xstream=admit
+  residency=mid-p0-s1 (place)`; the window holds 300 or more shadows (4096 ids at 384 rows: 11 units x 28 hosted blocks)
+decide-in: the card mostly waits: order the shadow so the mixer runs before the landing waits and the route GEMM runs a batch
+  a landing event (the resident slots first), then re-tune the floor under it; predicted [derived] 5.0-5.7 ms a layer-batch
+  against 6.58
+decide-below: the card waits more than derived: read the host calls inside the window (the routed-ids wait, a copy-stream
+  enqueue that blocks, the lane) before any card change
+decide-above: the card's kernels bound the walk: the top kernels by time name the next term (the route GEMM, the mixer, the
+  unhosted blocks), not the order

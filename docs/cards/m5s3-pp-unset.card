@@ -1,0 +1,28 @@
+# chonk-stream3 (2026-12-18): the shipped path's prompt rows, the folder loaded in place with no lever set: the residency
+# machine at mid-p0-s1 (the pair rule's serving word) and the prompt stream's admit (floor 16), drafts at depth 2 where the
+# draft file is found. The copy sitting's admit rows (m5stream-pp-admit.card, a --write-split copy in /dev/shm, no drafts):
+# 1,718 / 2,023 / 2,248 at 1k / 4k / 16k. Per length [derived]: the folder's lane stages each admitted expert's MXFP4 code
+# and scale planes into ggml blocks (Transform::Mxfp4Blocks, a byte loop: 8-28 GB/s on the lane's 4 threads against the
+# 4.1 GB/s the copy's 2,481 admits at 4k averaged), so the first unit's burst sits beside the host union: up to ~15 % under
+# the copy; the drafted plan reserves the draft block (fewer card experts) and each unit writes the draft's cache rows,
+# a few % more. 1k 1,400-1,800, 4k 1,650-2,100, 16k 1,850-2,300.
+kind: baseline
+question: what is the placed Nano's prompt tok/s as users load it (the folder in place, no lever set) at 1k, 4k and 16k
+  ids, beside the levers set off in the same sitting?
+term: pp tok/s @ 1024, 4096 and 16384 ids (the bench round's ptext.txt, its first P ids), generate_mistral5 --placed (384
+  pass rows) -n 8 on /models/NemoChonk-Nano-95B-A7B-Preview, RTX 5090, no lever set, ctx 4608 / 4608 / 16896: from the
+  stamp of `prompt N ids` to the stamp of `step 0`
+unit: tok/s
+predict: 1300..2400
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card, inside the round's
+  hold; the load line must read `xstream=admit residency=mid-p0-s1 (place)`; no compute process of another round on the
+  card at arm start; an arm whose runner prints [cpu-busy] or whose witness names a build tool or another
+  generate_mistral5 is discarded and re-run
+reason: the shipped default's public prompt rows (residency and admit on by default for mistral5), beside the off arm
+  and llama.cpp (930 / 2,168 / 2,711)
+decide-in: keep the default on; write the rows beside the off arm and llama.cpp; the next term is admit's host enqueue
+  (2.04 ms a block-unit against 0.21 off)
+decide-below: read the arm's stream line and a --prompt-stats look on the folder: a lane backlog or a host enqueue past
+  the copy's names the folder's staging as the term; the default stays on only while the rows are above the off arm
+decide-above: read the plan line (card experts a block) and the stream line before crediting the folder with a rate
+  above the copy's

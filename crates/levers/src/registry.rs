@@ -1178,7 +1178,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              (`docs/cards/inkres-ab.card`: `mid-p0-s1` +30.0 % ± 3.9 % over `off` on the Small at \
              base 10.07 tok/s, D=512, ctx 32768, RTX 5090, 2026-12-06, a host running at half its \
              earlier rate that day for an unknown cause; +23.7 % [derived] at the earlier 21.03 \
-             tok/s base); `off` in every other binary",
+             tok/s base); a Mistral 5 placed load (`generate_mistral5 --placed`, \
+             `shared/mistral5_levers.rs`) `mid-p0-s1` by the same pair rule, `off` at passes of one \
+             row and beside `--draft-check` or `--mtp-check`; `off` in every other binary",
         ),
         doc: "Adaptive expert residency (`host::swap`): `off` keeps the load's slot map for the \
               model's life; `mid-p<P>-s<S>` runs the residency rule's `mid` parameters over the \
@@ -1380,8 +1382,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              MiniMax-M3.1's and Mistral Large 4's gates): `split` under `--place a` with a \
              residency (`admit` when the ring has no room or cannot hold the stack layout, which \
              is ERNIE 5.5's every time), `admit` under `--place bp` with one, `off` everywhere \
-             else; the Inkling 2 seat's mixed load: `admit` with a residency and the prompt pass \
-             (its pass streams no ring, `split` refused by name), `off` otherwise",
+             else; the Inkling 2 seat's mixed load and a Mistral 5 placed load \
+             (`generate_mistral5 --placed`): `admit` with a residency and the prompt pass (their \
+             passes stream no ring, `split` refused by name), `off` otherwise",
         ),
         doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, Hy4-flash, ERNIE 5.5 and \
               Inkling 2 prompt calls fed by ubatches or passes under adaptive residency \

@@ -30,6 +30,15 @@
 //! p300's pass at the two smaller card shares (at 0 every routed slot is the host union's) against the plan's steps. Its
 //! FAIL-first: the GDP state zeroed at p300's first unit boundary turns the pass's logits red.
 //!
+//! The shipped default (`admit`): a load of the plan as `generate_mistral5 --placed` opens it with its levers unset
+//! (`shared/mistral5_levers.rs`: the residency machine at the serving word, `mid-p0-s1`, and the prompt stream's `admit`,
+//! which moves the host experts a unit's rows route to at least 16 times into the card's stacks for the call). Each
+//! prompt as the load's pass and four steps after it, against the plan's steps (the pass arm's clauses) and against the
+//! reference's logits in the free arm's criteria (cosine, max |delta|, top-1, top 20, the greedy ids); the plain pass's
+//! distance to the reference prints beside it as information. Its premise: the calls admitted experts. A moved expert's
+//! slots run in the card's rounding where the plain pass ran them in the host's, so the ids may part from the plain
+//! load's after many steps (card rounding, not damage): these clauses say whether the logits stay in the bands.
+//!
 //! Drafts: p64's greedy walk of 32 ids as verifies of 2, 4 and 8 rows ([`Body::verify`]: the last id and `k` drafts, the
 //! walk's own next ids with some made wrong on a fixed pattern), each taken back to the rows it earned
 //! ([`GpuModel::rollback`]), against the walk as steps: the ids equal and the step after them bit for bit (a verify of at
@@ -69,6 +78,10 @@ mod mistral5_drafts;
 mod mistral5_mtp;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_levers.rs"]
+mod mistral5_levers;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
     bloomery_gpu_gates::exit_with(gate::NAME, gate::run())
 }
@@ -99,6 +112,7 @@ mod gate {
 
     use super::gate_card;
     use super::mistral5_drafts::greedy_steps;
+    use super::mistral5_levers;
     use super::mistral5_mtp::greedy_mtp;
     use super::mistral5_taps::{
         Checks, bits, cosine, drafted_clauses, judge_drafted, max_abs, rel, top20,
@@ -603,6 +617,134 @@ mod gate {
         Ok((model, n_l))
     }
 
+    /// The pass logits `got` (a prompt's pass and the steps after it) against the reference `p`'s, the free arm's
+    /// criteria over the logits alone ([`judge`]'s: cosine and max |delta| in [`FREE`]'s bands, top-1 where the
+    /// reference's gap is above [`TOP1_GAP`], the top 20, the greedy ids); `judged` false prints the worst of them as
+    /// information.
+    fn judge_ref_logits(
+        ck: &mut Checks,
+        at: &str,
+        p: &Prompt,
+        got: &[(Vec<f32>, u32)],
+        judged: bool,
+    ) -> Result<(), GateError> {
+        let greedy = p.ids("gen_ids")?;
+        let (mut worst_cos, mut worst_abs, mut fails) = (1.0f64, 0.0f64, Vec::new());
+        for (k, (logits, argmax)) in got.iter().enumerate() {
+            let want = p.f32s(&format!("pass{k}.logits"))?;
+            let (cos, d) = (cosine(logits, &want), max_abs(logits, &want));
+            let (mine, theirs) = (top20(logits), p.i32s(&format!("pass{k}.top20_ids"))?);
+            let tv = p.f32s(&format!("pass{k}.top20_val"))?;
+            let gap = f64::from(tv[0] - tv[1]);
+            let overlap = mine.iter().filter(|i| theirs.contains(i)).count();
+            let lines = [
+                (
+                    format!("{at}_pass{k}_ref_logit_cosine"),
+                    cos >= FREE.cosine_min,
+                    format!("{cos:.6} (at least {})", FREE.cosine_min),
+                ),
+                (
+                    format!("{at}_pass{k}_ref_top1"),
+                    mine[0] == theirs[0] || gap <= TOP1_GAP,
+                    format!(
+                        "own {} reference {} (reference gap {gap:.3}; judged above {TOP1_GAP})",
+                        mine[0], theirs[0]
+                    ),
+                ),
+                (
+                    format!("{at}_pass{k}_ref_top20"),
+                    overlap >= TOP20_MIN,
+                    format!("{overlap} of 20 (at least {TOP20_MIN})"),
+                ),
+                (
+                    format!("{at}_pass{k}_ref_greedy"),
+                    greedy.get(k) == Some(argmax),
+                    format!("own {argmax} reference {:?}", greedy.get(k)),
+                ),
+            ];
+            worst_cos = worst_cos.min(cos);
+            worst_abs = worst_abs.max(d);
+            if judged {
+                ck.band(
+                    &format!("{at}_pass{k}_ref_logit_max_abs"),
+                    "admit_ref_logit_max_abs",
+                    d,
+                    FREE.logit_max_abs,
+                );
+                for (name, ok, detail) in &lines {
+                    ck.line(name, *ok, detail);
+                }
+            } else {
+                fails.extend(lines.iter().filter(|l| !l.1).map(|l| l.0.clone()));
+            }
+        }
+        if !judged {
+            println!(
+                "{at} (information): against the reference, worst cosine {worst_cos:.6}, logit max |delta| \
+                 {worst_abs:.3e}, outside the free arm's criteria: {fails:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The shipped default's arm (module doc): the plan the levers unset open by (`shared/mistral5_levers.rs`, no lever
+    /// read: the residency machine at the serving word and the prompt stream's `admit`), each prompt as the load's pass
+    /// and four steps after it, against the plan's steps `plan_logits` ([`judge_pass`]) and the reference's logits in
+    /// the free arm's bands ([`judge_ref_logits`]). The premise that keeps it from proving nothing: the calls admitted
+    /// experts.
+    fn admit_arm(
+        ck: &mut Checks,
+        file: &str,
+        prompts: &[(&str, Prompt)],
+        plan_logits: &[Vec<(Vec<f32>, u32)>],
+    ) -> Result<(), GateError> {
+        let t = Instant::now();
+        let (header, source) = header_at(file)?;
+        let mut inputs = model::arch::mistral5::place::plan_inputs(&header, PASS_ROWS)?;
+        inputs.room = workstation::host_available_read()?;
+        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let plan = inputs.plan(&machine, CTX as u64, &PlanLevers::default())?;
+        let picked = mistral5_levers::pick((None, None), &plan, PASS_ROWS, false)?;
+        ck.line(
+            "admit_levers_unset_run_the_machine_and_admit",
+            picked.residency.word == bloomery_levers::RESIDENCY_SERVING
+                && picked.xstream == "admit",
+            &picked.line(),
+        );
+        let host = bloomery_levers::at_main(&[])?.host();
+        let load: Model = match source {
+            Some(source) => Folder::new(header, source).into(),
+            None => header.into(),
+        };
+        let mut m = mistral5_levers::open(load, (&plan, &inputs), host, (CTX, PASS_ROWS), &picked)?;
+        println!(
+            "admit: {} (opened in {:.1} s)",
+            picked.line(),
+            t.elapsed().as_secs_f64()
+        );
+        let mut admitted = 0;
+        for ((name, p), want) in prompts.iter().zip(plan_logits) {
+            let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
+            let got = walk_pass(&mut m, (&ids, &fed), None)?;
+            let (records, _) = m.body_parts(NAME)?.2.take_stream_records();
+            let n: usize = records.iter().map(|(_, r)| r.admitted).sum();
+            let bytes: u64 = records.iter().map(|(_, r)| r.bytes).sum();
+            println!(
+                "admit_{name}: {n} experts admitted ({bytes} bytes) in {} picks",
+                records.len()
+            );
+            admitted += n;
+            judge_pass(ck, &format!("admit_{name}"), &got, want);
+            judge_ref_logits(ck, &format!("admit_{name}"), p, &got, true)?;
+        }
+        ck.line(
+            "admit_premise_admitted",
+            admitted > 0,
+            &format!("{admitted} experts admitted over the prompts' calls"),
+        );
+        Ok(())
+    }
+
     /// Drafts a window of the next-token draft's arm, at most (its verifies of `MTP_K + 1` rows).
     const MTP_K: usize = 3;
     /// Ids of the draft's greedy walks after p300.
@@ -922,6 +1064,7 @@ mod gate {
             let got = walk_pass(&mut model, (&ids, &fed), None)?;
             println!("{name}: pass walk in {:.2} s", t.elapsed().as_secs_f64());
             judge_pass(&mut ck, &format!("pass_{name}"), &got, want);
+            judge_ref_logits(&mut ck, &format!("pass_{name}"), p, &got, false)?;
         }
         // FAIL-first: the GDP state dropped at p300's first unit boundary must turn the pass's logits red.
         {
@@ -1118,6 +1261,8 @@ mod gate {
                 }
             }
         }
+        // The shipped default: the residency machine and the prompt stream's `admit`, the levers unset.
+        admit_arm(&mut ck, &file, &prompts, &plan_logits)?;
         let mtp_set = TapSet::named(&taps::MTP, taps::MTP_SERVED)?;
         mtp_arm(&mut ck, (&file, &draft_file), &mtp_set)?;
         ck.summary(t0.elapsed().as_secs_f64());

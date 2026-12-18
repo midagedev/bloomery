@@ -53,6 +53,7 @@ use model::embed::EmbedTable;
 use model::placement::Plan;
 use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 
+pub use super::stream::{residency_at, xstream_word};
 use super::{Body, Update, join_parts};
 use crate::block::Program;
 use crate::mixer::MixerCall;
