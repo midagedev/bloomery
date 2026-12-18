@@ -1,0 +1,18 @@
+# chonk-real (2026-12-18): the placed Nano's prompt rate on the 5090 + host. A placed load walks its prompt as decode steps
+# (one id a step through the host tier's step port; no pass reads the host tier yet), so the prompt rate is the decode
+# rate at the prompt's depth [derived from the code: Body::prompt]: the untimed p300 look read 92 tok/s. llama.cpp (bench
+# round, fit, its best ubatch): 930 tok/s @ 1024, 2168 @ 4096, 2711 @ 16384.
+kind: baseline
+question: what is the placed Nano's prompt tok/s at 1k, 4k and 16k ids of real text, as the public table states it?
+term: pp tok/s @ 1024, 4096 and 16384 ids of the bench round's ptext.txt, generate_mistral5 --placed on
+  /dev/shm/m5real/nano.gguf, RTX 5090: from the stamp of `prompt N ids` to the stamp of `step 0`; 1k three loads (ctx 1280,
+  -n 8), 4k the three p4096 loads of m5real-decode.card, 16k one load (ctx 16640, -n 8)
+unit: tok/s
+predict: 75..110
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card; no compute process of
+  another round on the card; the witness's pressure-io names the md126 RAID5 resync on the HDDs
+reason: the public row beside llama.cpp's, and the size of the prompt lever (a placed pass through the host tier's batch
+  port) the derivation already says is 10-30x
+decide-in: write the rows; the placed prompt pass becomes the first prompt lever, priced against llama.cpp's 930-2711
+decide-below: read the 16k load's plan (card experts at ctx 16640) and the DSA blocks' depth cost before the row goes out
+decide-above: read whether the prompt took the pass path (a placed load must walk steps) before crediting it

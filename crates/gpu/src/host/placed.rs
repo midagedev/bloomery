@@ -78,11 +78,26 @@ impl PlacedSide {
         map: &SlotMap,
         (n, shape): (usize, SideShape),
         what: &'static str,
+        check: impl FnMut(usize, usize) -> Result<(), GpuError>,
+    ) -> Result<PlacedSide, GpuError> {
+        PlacedSide::new_routed(gpu, map, (n, shape), what, |_| true, check)
+    }
+
+    /// [`PlacedSide::new`] over a map whose run also holds layers with no routed block (a body
+    /// whose routed blocks are not consecutive, Mistral 5's): a layer of the run `routed` says
+    /// is not one keeps no card count and no host share, and its map row (all `HOST`) is never
+    /// read. Load-time only.
+    pub fn new_routed(
+        gpu: &Gpu,
+        map: &SlotMap,
+        (n, shape): (usize, SideShape),
+        what: &'static str,
+        routed: impl Fn(usize) -> bool,
         mut check: impl FnMut(usize, usize) -> Result<(), GpuError>,
     ) -> Result<PlacedSide, GpuError> {
         let (mut hosted, mut n_card, mut row_off) = (vec![false; n], vec![0; n], vec![0; n]);
         let run = map.layers();
-        for l in run.clone() {
+        for l in run.clone().filter(|&l| routed(l)) {
             let on_card = map.on_card(l)?;
             n_card[l] = on_card;
             row_off[l] = map.row_offset(l).ok_or_else(|| {

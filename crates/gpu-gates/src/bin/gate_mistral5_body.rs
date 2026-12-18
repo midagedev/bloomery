@@ -26,6 +26,10 @@
 //! state zeroed between the prompt pass and the first step).
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_taps.rs"]
+mod mistral5_taps;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
     bloomery_gpu_gates::exit_with(gate::NAME, gate::run())
 }
@@ -40,7 +44,7 @@ fn main() {
 mod gate {
     use bloomery_gpu::folder::Folder;
     use bloomery_gpu::{Gpu, GpuError, GpuModel, Window, WindowMut, to_host};
-    use bloomery_gpu_gates::{GateError, checks_failed, verdict};
+    use bloomery_gpu_gates::{GateError, checks_failed};
     use bloomery_gpu_mistral5::block::Program;
     use bloomery_gpu_mistral5::body::{Body, Probe, Update};
     use bloomery_gpu_mistral5::lin::GEMV_COLS;
@@ -51,6 +55,8 @@ mod gate {
     use refset::arch::mistral5::{self as taps, Prompt, TapSet};
     use std::path::Path;
     use std::time::Instant;
+
+    use super::mistral5_taps::{Checks, bits, cosine, max_abs, rel, top20};
 
     pub const NAME: &str = "gate_mistral5_body";
 
@@ -112,40 +118,6 @@ mod gate {
         weight_max_abs: 0.033,
         forced_moe_l2: 0.088,
     };
-
-    /// `max |a - b| / max |b|` and `|a - b|_2 / |b|_2`.
-    fn rel(a: &[f32], b: &[f32]) -> (f64, f64) {
-        let (mut dmax, mut bmax, mut d2, mut b2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        for (&x, &y) in a.iter().zip(b) {
-            let d = f64::from(x) - f64::from(y);
-            dmax = dmax.max(d.abs());
-            bmax = bmax.max(f64::from(y).abs());
-            d2 += d * d;
-            b2 += f64::from(y) * f64::from(y);
-        }
-        if a.len() != b.len() {
-            return (f64::INFINITY, f64::INFINITY);
-        }
-        (dmax / bmax.max(1e-30), (d2 / b2.max(1e-30)).sqrt())
-    }
-
-    fn cosine(a: &[f32], b: &[f32]) -> f64 {
-        let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
-        for (&x, &y) in a.iter().zip(b) {
-            ab += f64::from(x) * f64::from(y);
-            aa += f64::from(x) * f64::from(x);
-            bb += f64::from(y) * f64::from(y);
-        }
-        ab / (aa.sqrt() * bb.sqrt())
-    }
-
-    /// The ids of the 20 largest logits, largest first, ties to the lower id.
-    fn top20(logits: &[f32]) -> Vec<i32> {
-        let mut order: Vec<usize> = (0..logits.len()).collect();
-        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
-        order.truncate(20);
-        order.into_iter().map(|i| i as i32).collect()
-    }
 
     /// What one pass left at its last row, and every row's routes.
     #[derive(Default, Clone)]
@@ -308,37 +280,6 @@ mod gate {
         Ok(out)
     }
 
-    /// The clause ledger.
-    #[derive(Default)]
-    struct Checks {
-        failed: usize,
-        clauses: usize,
-        maxima: std::collections::BTreeMap<String, f64>,
-    }
-
-    impl Checks {
-        fn line(&mut self, name: &str, pass: bool, detail: &str) {
-            self.clauses += 1;
-            if !pass {
-                self.failed += 1;
-            }
-            println!("{name}: {detail} {}", verdict(pass));
-        }
-
-        fn max(&mut self, class: &str, v: f64) {
-            let m = self.maxima.entry(class.to_string()).or_insert(0.0);
-            *m = m.max(v);
-        }
-
-        /// A clause `name` with value `v` and band `band` (at most), its class's maximum kept.
-        fn band(&mut self, name: &str, class: &str, v: f64, band: f64) -> bool {
-            self.max(class, v);
-            let ok = v <= band;
-            self.line(name, ok, &format!("{v:.3e} (band {band:.2e})"));
-            ok
-        }
-    }
-
     /// The worst residual and update distances of a pass over `subs` sublayers against tap `k` of `p`; `tag` the `E` sublayer.
     fn layer_dist(
         seen: &Seen,
@@ -407,12 +348,7 @@ mod gate {
                 cos >= b.cosine_min,
                 &format!("{cos:.6} (at least {})", b.cosine_min),
             );
-            let lmax = s
-                .logits
-                .iter()
-                .zip(&want)
-                .map(|(a, w)| f64::from((a - w).abs()))
-                .fold(0.0, f64::max);
+            let lmax = max_abs(&s.logits, &want);
             ck.band(
                 &format!("{at}_logit_max_abs"),
                 "logit_max_abs",
@@ -508,17 +444,6 @@ mod gate {
             rows.1
         );
         Ok(())
-    }
-
-    /// The bits of `a` and `b` equal, and the largest difference.
-    fn bits(a: &[f32], b: &[f32]) -> (bool, f64) {
-        let same = a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-        let d = a
-            .iter()
-            .zip(b)
-            .map(|(x, y)| f64::from((x - y).abs()))
-            .fold(0.0, f64::max);
-        (same, d)
     }
 
     pub fn run() -> Result<(), GateError> {
@@ -686,16 +611,7 @@ mod gate {
             resid > BANDS.resid_l2,
             &format!("the GDP state zeroed before step 1: resid_l2 {resid:.3e}@{sub} red"),
         );
-        println!("measured maxima by class:");
-        for (class, v) in &ck.maxima {
-            println!("  {class}: {v:.3e}");
-        }
-        println!(
-            "{} clauses, {} failed, {:.1} s",
-            ck.clauses,
-            ck.failed,
-            t0.elapsed().as_secs_f64()
-        );
+        ck.summary(t0.elapsed().as_secs_f64());
         if ck.failed > 0 {
             return Err(checks_failed());
         }

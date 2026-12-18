@@ -22,7 +22,8 @@
 
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::{Head, HeadNorm};
-use bloomery_gpu::model::{CardBytes, ChainBody, NoHost, Resident};
+use bloomery_gpu::host::placed::PlacedHost;
+use bloomery_gpu::model::{CardBytes, ChainBody, Resident};
 use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace;
 use bloomery_gpu::weights::Weights;
@@ -43,6 +44,9 @@ use crate::mixer::{
 };
 use crate::moe::{MoeSpec, N_EXPERT, N_USED};
 use crate::wide::WideSpec;
+
+#[path = "placed.rs"]
+pub mod placed;
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Body";
@@ -113,6 +117,14 @@ pub struct Body {
     eps: f32,
     /// The position the sequence state stands at.
     held: u32,
+    /// A placed load's host tier and the card's side of it ([`placed`]); `None` on a whole-card
+    /// load.
+    placed: Option<PlacedHost>,
+    /// The token embedding on the host, where a placed load's plan keeps it off the card: the
+    /// step's row is looked up there and uploaded ([`ChainBody::refresh`]).
+    embed: Option<placed::HostEmbed>,
+    /// A placed load's taps, armed by a gate ([`Body::arm_taps`]).
+    taps: Option<placed::PlacedTaps>,
 }
 
 /// The card format of the file tensor `t` (module doc).
@@ -177,6 +189,42 @@ fn blk(b: usize, stem: &str) -> String {
     names::block_tensor(b, stem)
 }
 
+/// The three joins of the module doc over every block of `hp` in the loaded weights `w`: a GDP
+/// block's `q | k | v | z | beta | decay` into [`gdp_in`], an attention block's `wq | wk | wv`
+/// into [`attn_qkv`] and its indexer's `wk | weights_proj` into [`indexer_kw`]. Load-time only.
+pub(crate) fn join_parts(
+    stream: &CudaStream,
+    w: &mut Weights,
+    hp: &Hparams,
+) -> Result<(), GpuError> {
+    for (b, block) in hp.layout.blocks().iter().enumerate() {
+        match block.mixer {
+            MixerKind::Gdp => {
+                let parts = [
+                    names::GDP_Q,
+                    names::GDP_K,
+                    names::GDP_V,
+                    names::GDP_Z,
+                    names::GDP_BETA,
+                    names::GDP_DECAY,
+                ]
+                .map(|s| blk(b, s));
+                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                w.join_rows(stream, &refs, gdp_in(b))?;
+            }
+            MixerKind::Dsa => {
+                let qkv = [names::ATTN_Q, names::ATTN_K, names::ATTN_V].map(|s| blk(b, s));
+                let refs: Vec<&str> = qkv.iter().map(String::as_str).collect();
+                w.join_rows(stream, &refs, attn_qkv(b))?;
+                let kw = [names::INDEXER_K, names::INDEXER_W].map(|s| blk(b, s));
+                let refs: Vec<&str> = kw.iter().map(String::as_str).collect();
+                w.join_rows(stream, &refs, indexer_kw(b))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Body {
     /// The model `model` (a GGUF split or a checkpoint folder) whole on `gpu`'s card, with state
     /// for `ctx` positions and prompt passes of up to `rows` rows. Refused by name: a context of
@@ -204,7 +252,9 @@ impl Body {
             CardBytes::Parts(parts) => parts.load_whole(stream, &card_of)?,
             CardBytes::File => Weights::load_where_as(stream, &file, |_| true, &card_of)?,
         };
-        let body = Body::load(&gpu, &mut w, &hp, (ctx, rows))?;
+        join_parts(stream, &mut w, &hp)?;
+        let n_card = vec![N_EXPERT; hp.layout.blocks().len()];
+        let body = Body::load(&gpu, &w, &hp, (ctx, rows), &n_card)?;
         let head = Head::of(&gpu, &w, body.eps, HeadNorm::Mixed)?;
         Ok(GpuModel::new(Resident {
             gpu,
@@ -215,13 +265,15 @@ impl Body {
         }))
     }
 
-    /// The body over the loaded weights `w`: the joins, the small vectors read back, the block
-    /// program, the mixers and the pass's rows. Load-time only.
+    /// The body over the loaded and joined weights `w` ([`join_parts`]): the small vectors read
+    /// back, the block program (block `b`'s card stacks holding `n_card[b]` experts), the mixers
+    /// and the pass's rows. Load-time only.
     fn load(
         gpu: &Gpu,
-        w: &mut Weights,
+        w: &Weights,
         hp: &Hparams,
         (ctx, cap): (usize, usize),
+        n_card: &[usize],
     ) -> Result<Body, GpuError> {
         let stream = gpu.stream();
         let d = hp.n_embd;
@@ -277,17 +329,6 @@ impl Body {
         for (b, block) in blocks.iter().enumerate() {
             let layer = match block.mixer {
                 MixerKind::Gdp => {
-                    let parts = [
-                        names::GDP_Q,
-                        names::GDP_K,
-                        names::GDP_V,
-                        names::GDP_Z,
-                        names::GDP_BETA,
-                        names::GDP_DECAY,
-                    ]
-                    .map(|s| blk(b, s));
-                    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-                    w.join_rows(stream, &refs, gdp_in(b))?;
                     let mut conv_w = host(w, &blk(b, names::GDP_Q_CONV))?;
                     conv_w.extend(host(w, &blk(b, names::GDP_K_CONV))?);
                     conv_w.extend(host(w, &blk(b, names::GDP_V_CONV))?);
@@ -303,28 +344,20 @@ impl Body {
                         gain: host(w, &blk(b, names::GDP_OUT_NORM))?,
                     }
                 }
-                MixerKind::Dsa => {
-                    let qkv = [names::ATTN_Q, names::ATTN_K, names::ATTN_V].map(|s| blk(b, s));
-                    let refs: Vec<&str> = qkv.iter().map(String::as_str).collect();
-                    w.join_rows(stream, &refs, attn_qkv(b))?;
-                    let kw = [names::INDEXER_K, names::INDEXER_W].map(|s| blk(b, s));
-                    let refs: Vec<&str> = kw.iter().map(String::as_str).collect();
-                    w.join_rows(stream, &refs, indexer_kw(b))?;
-                    LayerIn::Attn {
-                        qkv: attn_qkv(b),
-                        ikw: indexer_kw(b),
-                        wq_b: blk(b, names::INDEXER_Q_B),
-                        wo: blk(b, names::ATTN_OUTPUT),
-                        q_norm: [
-                            host(w, &blk(b, names::INDEXER_Q_NORM))?,
-                            host(w, &blk(b, names::INDEXER_Q_NORM_B))?,
-                        ],
-                        k_norm: [
-                            host(w, &blk(b, names::INDEXER_K_NORM))?,
-                            host(w, &blk(b, names::INDEXER_K_NORM_B))?,
-                        ],
-                    }
-                }
+                MixerKind::Dsa => LayerIn::Attn {
+                    qkv: attn_qkv(b),
+                    ikw: indexer_kw(b),
+                    wq_b: blk(b, names::INDEXER_Q_B),
+                    wo: blk(b, names::ATTN_OUTPUT),
+                    q_norm: [
+                        host(w, &blk(b, names::INDEXER_Q_NORM))?,
+                        host(w, &blk(b, names::INDEXER_Q_NORM_B))?,
+                    ],
+                    k_norm: [
+                        host(w, &blk(b, names::INDEXER_K_NORM))?,
+                        host(w, &blk(b, names::INDEXER_K_NORM_B))?,
+                    ],
+                },
             };
             layers.push(Some(layer));
             let ffn = match block.ffn {
@@ -415,6 +448,7 @@ impl Body {
                                 bias: &m.bias,
                                 down_proj: &s[3],
                                 experts: [&s[4], &s[5]],
+                                n_card: n_card.get(b).copied().unwrap_or(0),
                                 norm: &m.latent_norm,
                                 up_proj: &s[6],
                                 shared: [&s[7], &shexp_down[b]],
@@ -475,6 +509,9 @@ impl Body {
             dim: d,
             eps: hp.rms_eps,
             held: 0,
+            placed: None,
+            embed: None,
+            taps: None,
         })
     }
 
@@ -536,7 +573,16 @@ impl Body {
     ) -> Result<(), GpuError> {
         let d = self.dim;
         let at = WordsAt { cap: self.cap() };
-        {
+        if self.embed.is_some() && m != 1 {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a pass of {m} rows on a load whose embedding is the host's: its step \
+                     uploads one row"
+                ),
+            ));
+        }
+        if self.embed.is_none() {
             let words = self.mixers.words();
             let ids = Window::<u32>::of(words, at.ids() * 4, m)?;
             let pos0 = Window::<u32>::of(words, at.pos0() * 4, 1)?;
@@ -629,6 +675,16 @@ impl Body {
         if ids.is_empty() {
             return Err(GpuError::shape(CALL, "a prompt of no id"));
         }
+        let body = model.body_parts(CALL)?.2;
+        if body.placed.is_some() || body.embed.is_some() {
+            // A placed load walks its prompt as steps: the host tier's step port serves each, and
+            // a host embedding's row is uploaded by the step's refresh alone.
+            let mut next = 0;
+            for &id in ids {
+                next = model.step(&[id])?;
+            }
+            return Ok(next);
+        }
         let token = model.run_rows(ids.len(), CALL, |gpu, w, body, head, pos| {
             let cap = body.cap();
             let units = ids.len().div_ceil(cap);
@@ -658,7 +714,7 @@ impl Body {
 
 impl ChainBody for Body {
     type Input = StepIn;
-    type Host = NoHost;
+    type Host = PlacedHost;
     const UNHOSTED_POOL: bloomery_levers::UnhostedPool = bloomery_levers::UnhostedPool::NotCarried;
 
     fn arch() -> Arch {
@@ -678,17 +734,30 @@ impl ChainBody for Body {
 
     /// The step's words, one upload; refused by name off the position the state stands at.
     fn refresh(&mut self, stream: &CudaStream, input: &StepIn) -> Result<(), GpuError> {
+        if let Some(e) = self.embed.as_mut() {
+            e.upload(stream, input.token, &mut self.emb)?;
+        }
         self.stage_pass(stream, &[input.token], input.pos)
     }
 
     fn enqueue_chain(&mut self, gpu: &Gpu, w: &Weights, head: &mut Head) -> Result<(), GpuError> {
-        self.enqueue_pass(gpu, w, (Some(head), 1), None)
+        match self.placed.take() {
+            Some(mut p) => {
+                let walked = placed::step(gpu, w, self, &mut p, head);
+                self.placed = Some(p);
+                walked
+            }
+            None => self.enqueue_pass(gpu, w, (Some(head), 1), None),
+        }
     }
 
     /// The GDP rings, states and lanes zeroed and the position to 0. The attention caches need
     /// nothing: a pass reads only rows below its live count, which the sequence wrote.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
         self.mixers.reset(gpu)?;
+        if let Some(p) = self.placed.as_mut() {
+            p.reset(gpu.stream())?;
+        }
         self.held = 0;
         Ok(())
     }
@@ -709,13 +778,14 @@ impl ChainBody for Body {
             + self.emb.num_bytes()
             + self.emb_pos.num_bytes()
             + self.emb_nk.num_bytes()
+            + self.placed.as_ref().map_or(0, PlacedHost::device_bytes)
     }
 
     fn layers(&self) -> Range<usize> {
         0..self.walk.len()
     }
 
-    fn host(&mut self) -> Option<&mut NoHost> {
-        None
+    fn host(&mut self) -> Option<&mut PlacedHost> {
+        self.placed.as_mut()
     }
 }

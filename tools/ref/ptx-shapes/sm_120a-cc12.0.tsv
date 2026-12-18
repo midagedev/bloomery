@@ -846,3 +846,11 @@ generate_ds41 qwen35moe_router_logits_bf16_mma 0 0
 generate_ds41 card_slot_expert_norm 0 0
 # PIN(2026-12-09): head_norm_rope_norm_append_ring, the Ergo attention's head norm + NORM-pair rotation + ring append of e2a38f474 (2026-12-05), at 0/0 [measured: as the entries above].
 generate_ds41 head_norm_rope_norm_append_ring 0 0
+# generate_mistral5 (--features mistral5,hf): bloomery-gpu-mistral5's own five entries, scanned one filter each stem (the
+# bloomery-gpu entries it links are generate_ds41's rows). Measured 2026-12-18 on ptxas 13.3.73, sm_120a, JIT on the RTX 5090
+# with driver 615.71.09, each unpinned (FAIL) first, then pinned at its 0/0.
+generate_mistral5 gdp_conv_prep 0 0
+generate_mistral5 gdp_delta 0 0
+generate_mistral5 latent_sum_norm 0 0
+generate_mistral5 latent_sum_norm_hsum 0 0
+generate_mistral5 wide_write_read 0 0

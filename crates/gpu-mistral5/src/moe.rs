@@ -191,6 +191,128 @@ mod moe_kernels {
             i += JOIN_THREADS as usize;
         }
     }
+
+    /// [`latent_sum_norm`] of a placed load: per latent index `i` of token `blockIdx.x`, `sum` is
+    /// the host tier's weighted sum of the token's host slots (`hsum`, `[m][l]`, already
+    /// `Σ w · row` over the slots whose place is `n_card` or above) plus `Σ_s w[s] · card_s[i]`
+    /// over the slots whose place is below `n_card`, in slot order (each product rounded, then
+    /// added); then the routed norm as there. A sum whose squares are not finite raises
+    /// [`FaultSite::F32Product`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            card.len() >= m * u * l,
+            hsum.len() >= m * l,
+            sel.len() >= m * u,
+            w.len() >= m * u,
+            gain.len() >= l,
+            sum.len() >= m * l,
+            out.len() >= m * l
+        )
+    )]
+    pub fn latent_sum_norm_hsum(
+        card: &[f32],
+        hsum: &[f32],
+        sel: &[u32],
+        w: &[f32],
+        gain: &[f32],
+        n_card: u32,
+        u: u32,
+        l: u32,
+        m: u32,
+        eps: f32,
+        mut sum: DisjointSlice<f32>,
+        mut out: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        static mut SS: SharedArray<f64, 256> = SharedArray::UNINIT;
+        static mut SCALE: SharedArray<f32, 1> = SharedArray::UNINIT;
+        let t = thread::blockIdx_x() as usize;
+        // Block-uniform: no barrier below is skipped by part of a block.
+        if t >= m as usize {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let (us, ls) = (u as usize, l as usize);
+        let mut ss = 0.0f64;
+        let mut i = tid;
+        while i < ls {
+            let mut acc = hsum[t * ls + i];
+            let mut s = 0usize;
+            while s < us {
+                let slot = t * us + s;
+                if sel[slot] < n_card {
+                    acc = add_rn_f32(acc, mul_rn_f32(w[slot], card[slot * ls + i]));
+                }
+                s += 1;
+            }
+            // SAFETY: t·l + i < m·l <= sum.len() by the launch contract; this thread owns i.
+            unsafe { *sum.get_unchecked_mut(t * ls + i) = acc };
+            ss += f64::from(mul_rn_f32(acc, acc));
+            i += JOIN_THREADS as usize;
+        }
+        // SAFETY: SS and SCALE are this block's own shared arrays; the raw form reaches each
+        // `static mut` without a reference.
+        let (ps, pk) = unsafe {
+            (
+                SharedArray::as_raw_mut_ptr(&raw mut SS),
+                SharedArray::as_raw_mut_ptr(&raw mut SCALE),
+            )
+        };
+        // SAFETY: tid < 256, the array's length; each thread writes its own slot before the
+        // barrier that publishes it.
+        unsafe { *ps.add(tid) = ss };
+        thread::sync_threads();
+        if tid == 0 {
+            let mut total = 0.0f64;
+            let mut j = 0usize;
+            while j < JOIN_THREADS as usize {
+                // SAFETY: j < 256; every slot was written before the barrier above.
+                total += unsafe { *ps.add(j) };
+                j += 1;
+            }
+            if !total.is_finite() {
+                fault.raise(FaultSite::F32Product);
+            }
+            // SAFETY: one slot, thread 0 alone writes it before the barrier below.
+            unsafe { *pk = norm_scale(total, l, eps) };
+        }
+        thread::sync_threads();
+        // SAFETY: thread 0 wrote the slot before the barrier above.
+        let k = unsafe { *pk };
+        let mut i = tid;
+        while i < ls {
+            // SAFETY: t·l + i < m·l, the index this thread wrote above, and inside out's m·l.
+            unsafe {
+                let v = *sum.get_unchecked_mut(t * ls + i);
+                *out.get_unchecked_mut(t * ls + i) = mul_rn_f32(mul_rn_f32(v, k), gain[i]);
+            }
+            i += JOIN_THREADS as usize;
+        }
+    }
+}
+
+/// What a placed load's join reads ([`JoinKernels::enqueue_hosted`]): the card slots' rows, the
+/// host tier's weighted sum of the rest, each slot's place in the card's stacks (or the host
+/// mark), the weights, the routed norm's gain, for `m` tokens of [`N_USED`] slots of `latent`
+/// values.
+pub struct JoinHosted<'a> {
+    pub card: &'a DeviceBuffer<f32>,
+    pub hsum: &'a DeviceBuffer<f32>,
+    pub sel: &'a DeviceBuffer<u32>,
+    pub weights: &'a DeviceBuffer<f32>,
+    pub gain: &'a DeviceBuffer<f32>,
+    pub n_card: usize,
+    pub latent: usize,
+    pub m: usize,
+    pub eps: f32,
 }
 
 /// What one join reads: the slots' rows on the card and on the host tier, their places and
@@ -268,6 +390,68 @@ impl JoinKernels {
             &prep,
             j.card,
             j.host,
+            j.sel,
+            j.weights,
+            j.gain,
+            launch_u32(WHAT, "n_card", j.n_card)?,
+            launch_u32(WHAT, "u", u)?,
+            launch_u32(WHAT, "l", l)?,
+            grid,
+            j.eps,
+            sum,
+            out,
+            fault,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue the placed join of `j` into `sum` (the host's sum and the card slots' weighted
+    /// rows) and `out` (normed). Shapes outside the buffers are refused by name before the launch.
+    /// One launch. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_hosted(
+        &self,
+        stream: &CudaStream,
+        j: &JoinHosted<'_>,
+        sum: &mut DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "mistral5::JoinKernels::enqueue_hosted";
+        let (m, l, u) = (j.m, j.latent, N_USED);
+        if m == 0
+            || l == 0
+            || j.card.len() < m * u * l
+            || j.hsum.len() < m * l
+            || j.sel.len() < m * u
+            || j.weights.len() < m * u
+            || j.gain.len() < l
+            || sum.len() < m * l
+            || out.len() < m * l
+        {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{m} tokens (at least one) of {u} slots of {l}: card rows {}, host sums {}, \
+                     places {}, weights {}, gain {}, sum {}, out {}",
+                    j.card.len(),
+                    j.hsum.len(),
+                    j.sel.len(),
+                    j.weights.len(),
+                    j.gain.len(),
+                    sum.len(),
+                    out.len()
+                ),
+            ));
+        }
+        let grid = launch_u32(WHAT, "m", m)?;
+        let prep = self
+            .module
+            .prepare_latent_sum_norm_hsum(LaunchConfig1D::new(grid, JOIN_THREADS, 0))?;
+        self.module.latent_sum_norm_hsum(
+            stream,
+            &prep,
+            j.card,
+            j.hsum,
             j.sel,
             j.weights,
             j.gain,

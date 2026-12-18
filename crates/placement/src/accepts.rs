@@ -110,6 +110,13 @@ pub enum Program {
     /// and the rest on the host tier, beside an ungated relu² shared expert with its output
     /// norm.
     ErgoBody,
+    /// The Mistral 5 body (`crates/gpu-mistral5`): one stage card running every block (the Gated
+    /// DeltaProduct mixers, the multi-query attention over the FP8 indexer's list, the wide
+    /// residual's boundaries, the dense and shared blocks in the tanh-clamped square, the router
+    /// and the latent projections), the plan's card experts of each `E` block by the common card
+    /// leg's relu² form in MXFP4 ([`kernels::relu2_leg_runs`], the clamp the body's launch adds)
+    /// and the rest on the host tier.
+    Mistral5Body,
     /// The host engine (`crates/model`): no card, every layer, the head and the embedding on the
     /// host stage, the matmuls the fused `qdot` kernels run and the routed stacks resident on
     /// the host. No architecture picks it ([`program_of`]): a start with no card, or one that asks
@@ -145,6 +152,7 @@ pub fn program_of(arch: Arch) -> Option<Program> {
         Arch::Lfm3 => None,
         Arch::NemotronDecision => Some(Program::NemotronDecisionBody),
         Arch::Ergo => Some(Program::ErgoBody),
+        Arch::Mistral5 => Some(Program::Mistral5Body),
     }
 }
 
@@ -176,6 +184,7 @@ impl Program {
             Self::Ernie55Body => "ernie55",
             Self::Inkling2Body => "inkling2",
             Self::ErgoBody => "ergo",
+            Self::Mistral5Body => "mistral5",
             Self::Host => "host",
         }
     }
@@ -615,7 +624,7 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
             gate_up: fused_gate_up_leg,
             down: fused_down_leg,
         }),
-        Program::ErgoBody => Some(LegArms {
+        Program::ErgoBody | Program::Mistral5Body => Some(LegArms {
             gate_up: kernels::relu2_leg_runs,
             down: kernels::relu2_leg_runs,
         }),
@@ -762,7 +771,7 @@ pub fn routed_rule(p: Program) -> RoutedRule {
         },
         // The relu² form's arm for both stacks, in the leg's card format (MXFP4, IQ1_S and
         // IQ2_XXS in the file's blocks).
-        Program::ErgoBody => RoutedRule::Leg {
+        Program::ErgoBody | Program::Mistral5Body => RoutedRule::Leg {
             gate_up: ergo_leg_card,
             down: ergo_leg_card,
             pair: leg_pair(p),
@@ -874,7 +883,7 @@ mod tests {
     use super::*;
     use crate::placement::{ModelTensor, ModelTensors, Role};
 
-    const PROGRAMS: [Program; 19] = [
+    const PROGRAMS: [Program; 20] = [
         Program::Deepseek41Chain,
         Program::Qwen3moeBody,
         Program::Qwen35Body,
@@ -894,6 +903,7 @@ mod tests {
         Program::Ernie55Body,
         Program::Inkling2Body,
         Program::ErgoBody,
+        Program::Mistral5Body,
     ];
 
     /// Every type the file format names.

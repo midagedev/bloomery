@@ -1,0 +1,25 @@
+# Lever (a)/(b) on the placed Nano decode (chonk-real, 2026-12-18): the card keeps each routed block's hottest experts by a
+# router rank (BLOOMERY_EXPERT_RANK) instead of the id prefix. The decisive probe (m5real-hostcut.card, lease, same day):
+# with the host's slots cut to ~67 a token the step falls from 10.60 to 8.85-8.93 ms p50 (108.8 / 112.3 tok/s against 88.9 in
+# that window, 93.1-99.6 in the morning sitting), so the exposed host is the leg's length. The rank file is written from the
+# frozen served-path taps (ref_mistral5_real: p8, p64, p300 and their steps, 384 positions, every routed block); in-sample the
+# hottest 269 of block 3 take 0.829 of its picks against the id prefix's 0.526. The bench text is another text, so its share
+# is lower [not measured]; at ~0.70 the host serves ~84 slots a token [derived], between the probe's K = 5 (66.8) and K = 7
+# (94.4) rows: ~9.1 ms + 0.14 ms for the card's extra slots [derived] against ~10.5 ms, +10..+16 %.
+kind: ab
+question: does a router-rank placement of the card's 269 experts a block shorten the placed Nano's decode step against
+  the id-prefix placement?
+term: decode tok/s @ n=128 after the 32 bench ids, generate_mistral5 --placed --ctx 4608 on /dev/shm/m5real/nano.gguf,
+  RTX 5090, steps 1..128 of the stamped `step` lines; arm rank = BLOOMERY_EXPERT_RANK=/dev/shm/m5real/rank-taps.tsv,
+  arm base unset; (rank - base) / base paired by round
+unit: %
+predict: +10..+16
+rounds: 4
+condition: one binary; the arms alternate base, rank, rank, base, ... in one lease, one decode-measure.sh arm each; no
+  compute process of another round on the card and under 1.5 busy cores at each arm's start (/proc/stat); the rank arm's
+  p8, p64 and p300 greedy ids equal the reference's before the sitting
+decide-in: report the lever as live with its numbers; the default (a rank file shipped per model, or one learned from the
+  served routes) is the lead's call
+decide-below: read both arms' stat summaries (host_slots, leg_us): a share on the bench text far under the in-sample 0.829
+  makes the rank's source the term (a rank from the served routes), not the placement
+decide-above: re-check the base arm against the morning sitting before crediting it

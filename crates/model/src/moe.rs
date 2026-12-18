@@ -1100,7 +1100,7 @@ fn serve_resolved(
         | ExpertForm::GatedGateFirst { .. }
         | ExpertForm::GatedOai { .. }
         | ExpertForm::Situ { .. } => (2 * n, "host_gate_up"),
-        ExpertForm::Relu2 => (n, "host_up"),
+        ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => (n, "host_up"),
     };
     let mut xl: Vec<&Tensor2> = relist(std::mem::take(xs));
     xl.extend(std::iter::repeat_n(x, first));
@@ -1115,7 +1115,7 @@ fn serve_resolved(
                 | ExpertForm::GatedGateFirst { .. }
                 | ExpertForm::GatedOai { .. }
                 | ExpertForm::Situ { .. } => (gate_up[2 * i].col(0), gate_up[2 * i + 1].col(0)),
-                ExpertForm::Relu2 => (&[][..], gate_up[i].col(0)),
+                ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => (&[][..], gate_up[i].col(0)),
             };
             run.form.combine_into(gate, up, pars[i].col_mut(0));
             scales[i] = run.input.protect(pars[i].col_mut(0));
@@ -1149,6 +1149,11 @@ fn serve_resolved(
                     sl.push(GroupInput::Relu2(up));
                 }
             }
+            ExpertForm::Relu2Clamp { scale } => {
+                for up in &gate_up[..n] {
+                    sl.push(GroupInput::Relu2Clamp(up, scale));
+                }
+            }
         }
         matmul_q_group_swiglu_into_on(
             run.lanes,
@@ -1170,7 +1175,7 @@ fn serve_resolved(
             }
         }
     }
-    if let ExpertForm::Relu2 = run.form {
+    if let ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } = run.form {
         // Back to back from the top: expert `i`'s up goes to slot `2 * i + 1`,
         // where `HostScratch::up` reads it, and no block moves twice.
         for i in (0..n).rev() {
@@ -2979,6 +2984,33 @@ impl HostLayer {
         )
     }
 
+    /// [`HostLayer::build_relu2`] whose combine is the tanh-clamped square at `scale`
+    /// ([`ExpertForm::Relu2Clamp`], Mistral 5's routed experts): the same stacks and passes, the
+    /// clamp picked here at the build so no other relu² layer pays a branch for it. A `scale`
+    /// not finite or not above 0 is refused by name.
+    pub fn build_relu2_clamped(
+        src: R8Source<'_>,
+        spec: &Relu2Spec<'_>,
+        scale: f32,
+    ) -> Result<HostLayer, ModelError> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(ModelError::Metadata {
+                key: "ffn_clamp_scale".to_owned(),
+                detail: format!("a clamped relu² layer of scale {scale}: finite and above 0"),
+            });
+        }
+        Self::build_form(
+            src,
+            StackNames {
+                gate: None,
+                up: spec.up,
+                down: spec.down,
+            },
+            (spec.n_expert, spec.embd, spec.ff),
+            ExpertForm::Relu2Clamp { scale },
+        )
+    }
+
     /// [`HostLayer::build`], [`HostLayer::build_oai`] and
     /// [`HostLayer::build_relu2`]'s one body over
     /// the named stacks: a gate name (`Some`) is a stack the layer holds, found,
@@ -3315,7 +3347,7 @@ impl HostLayer {
             ExpertForm::Situ { .. } => {
                 panic!("situ has no SwiGLU clamp: read the SiTU betas from the form")
             }
-            ExpertForm::Relu2 => 0.0,
+            ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => 0.0,
         }
     }
 
@@ -3727,7 +3759,7 @@ impl HostLayer {
             | ExpertForm::GatedGateFirst { .. }
             | ExpertForm::GatedOai { .. }
             | ExpertForm::Situ { .. } => &stacks[..],
-            ExpertForm::Relu2 => &stacks[1..],
+            ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => &stacks[1..],
         };
         'ids: for &id in ids {
             if id as usize >= self.n_expert {

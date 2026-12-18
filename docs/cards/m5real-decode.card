@@ -1,0 +1,25 @@
+# chonk-real (2026-12-18): the first timed decode of Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on one RTX 5090 + host,
+# placed (card: trunk, head, state and 269-270 of 512 experts a routed block by id prefix; host: the rest, MXFP4 clamped
+# relu2 on the AVX2 leg, early hand-off). The file is the folder written as one GGUF in /dev/shm (generate_mistral5
+# --write-split; same bytes as the folder's part source makes), so a step reads no NVMe. [derived] per token: card bytes
+# 7.35 GB trunk + 0.49 GB card experts at ~1.43 TB/s = 5.5 ms, ~724 graph nodes x 3-6 us = 2.2-4.3 ms; host 0.475 x 280
+# picks x 3.34 MB = 444 MB at 88 GB/s = 5.0 ms, mostly under the card's shadow (0.18 ms an E block against 0.16-0.19 ms of
+# GDP shadow) -> 8.5-10.6 ms a token, 94-118 tok/s. Untimed looks of the same load (4 steps, host wall): 77-95 tok/s.
+# llama.cpp on the same box (bench round, server, fit placement): 70.8 tok/s @ p32, 66.7 @ p4096.
+kind: baseline
+question: how fast does the placed Nano decode on the 5090 + host, against llama.cpp's 70.8 / 66.7 tok/s?
+term: tg tok/s @ n=256 after a prompt of 32 and of 4096 ids (the bench round's ptext.txt ids), generate_mistral5 --placed
+  --ctx 4608 on /dev/shm/m5real/nano.gguf, RTX 5090, steps 2..256 of the stamped `step` lines; three loads each; one
+  BLOOMERY_STEP_STATS=1 load and one --probe-host-off load at p32 for the per-token split (host leg, card alone)
+unit: tok/s
+predict: 80..110
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card; no compute process of
+  another round on the card; the witness's pressure-io names the md126 RAID5 resync on the HDDs (no file of the arm is on
+  them); the Flash download has ended (dl.rc)
+reason: the probe the brief puts before every lever: whether the placed decode is ahead of llama.cpp and which term (card,
+  host, hand-off) bounds it decides the lever order
+decide-in: write the row beside llama.cpp's with the breakdown; rank the levers by the breakdown's exposed terms
+decide-below: read the stats load's leg_us and go_early and the probe-host-off wall: a host leg above the card's shadow
+  makes the host leg (lever c) and the card share (levers a, b) first
+decide-above: read the plan and the probe-host-off wall before crediting it: the card's latency term may be smaller than
+  derived, which moves launches (lever d) down

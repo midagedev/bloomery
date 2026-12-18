@@ -15,6 +15,9 @@ use super::names::{
     SHORTCUT_CONN_READ, SHORTCUT_NORM,
 };
 use super::spec::{Block, Ffn, Mixer};
+use crate::arch::classify::{Counts, block_stem, classify_with, model_level_role};
+use crate::placement::{ModelTensor, ModelTensors, PlacementError, Role};
+use gguf::Split;
 
 /// The stems of the delta-product mixer.
 pub const GDP: &[&str] = &[
@@ -168,6 +171,85 @@ pub fn dims(h: &Hparams, stem: &str) -> Option<Vec<u64>> {
         NEXTN_EH_PROJ => vec![2 * e, e],
         _ => return None,
     })
+}
+
+/// The plan role of a trunk block's stem ([`classify`]): the mixers' projections, convs, gains and
+/// norms are the attention's; the residual connections' logits the hyper-connection's (a wide
+/// residual's reader and writer); the norms before the feed-forward block, the shortcut and the
+/// routed sum the feed-forward norm's; the dense block's sites and the latent projections the
+/// dense feed-forward's (every token reads them); the gate and its bias the router's; the two
+/// routed stacks the routed experts'; the shared expert's two sites its own. `None`: a stem no
+/// trunk block holds.
+#[must_use]
+pub fn stem_role(stem: &str) -> Option<Role> {
+    Some(match stem {
+        GDP_Q | GDP_K | GDP_V | GDP_Z | GDP_OUT | GDP_DECAY | GDP_BETA | GDP_Q_CONV
+        | GDP_K_CONV | GDP_V_CONV | GDP_A_LOG | GDP_DT_BIAS | GDP_OUT_NORM | ATTN_Q | ATTN_K
+        | ATTN_V | ATTN_OUTPUT | INDEXER_Q_B | INDEXER_K | INDEXER_W | INDEXER_Q_NORM
+        | INDEXER_Q_NORM_B | INDEXER_K_NORM | INDEXER_K_NORM_B | ATTN_NORM => Role::Attention,
+        ATTN_CONN_READ | ATTN_CONN_WRITE | ATTN_CONN_KEEP | FFN_CONN_READ | FFN_CONN_WRITE
+        | FFN_CONN_KEEP | SHORTCUT_CONN_READ => Role::HyperConnection,
+        FFN_NORM | SHORTCUT_NORM | FFN_LATENT_NORM => Role::FfnNorm,
+        FFN_UP | FFN_DOWN | FFN_LATENT_DOWN | FFN_LATENT_UP => Role::DenseFfn,
+        FFN_GATE_INP | EXP_PROBS_B => Role::Router,
+        FFN_UP_EXPS | FFN_DOWN_EXPS => Role::RoutedExperts,
+        FFN_UP_SHEXP | FFN_DOWN_SHEXP => Role::SharedExpert,
+        _ => return None,
+    })
+}
+
+/// The BF16 stems the card reads in their stored words (`CardFormat::Bf16Raw`): the GDP
+/// projections, the indexer's key and weight projections and the latent projections. Every other
+/// BF16 tensor a card holds (the router's gate, the convs, the gains) widens to the f32 values its
+/// launch reads.
+pub const RAW_STEMS: [&str; 11] = [
+    GDP_Q,
+    GDP_K,
+    GDP_V,
+    GDP_Z,
+    GDP_OUT,
+    GDP_DECAY,
+    GDP_BETA,
+    INDEXER_K,
+    INDEXER_W,
+    FFN_LATENT_DOWN,
+    FFN_LATENT_UP,
+];
+
+/// Whether the card reads plan tensor `t` in its BF16 words ([`RAW_STEMS`], and the head and the
+/// embedding, as the whole-card body loads them); the plan's `ModelTensors::bf16_words`.
+#[must_use]
+pub fn bf16_words(t: &ModelTensor) -> bool {
+    t.name == crate::arch::names::output()
+        || t.name == crate::arch::names::token_embd()
+        || t.name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split_once('.'))
+            .is_some_and(|(_, stem)| RAW_STEMS.contains(&stem))
+}
+
+/// Every tensor of `split` with its plan role: the embedding and the head (with the readout's
+/// connection, which the head's stage reads), each trunk block's stems by [`stem_role`], and the
+/// next-token blocks' tensors unused (no program here runs the draft). A name no role claims fails
+/// the file with every such name listed.
+pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementError> {
+    let mut m = classify_with(
+        split,
+        |name| {
+            model_level_role(name)
+                .or_else(|| (name == OUTPUT_CONN_READ).then_some((Role::Head, None)))
+                .or_else(|| {
+                    let (b, stem) = block_stem(name, hp.n_layer)?;
+                    if b >= hp.n_trunk {
+                        return Some((Role::Unused, None));
+                    }
+                    stem_role(stem).map(|r| (r, Some(b)))
+                })
+        },
+        Counts::new(hp.n_trunk, hp.moe.n_expert, hp.moe.top_k),
+    )?;
+    m.bf16_words = bf16_words;
+    Ok(m)
 }
 
 #[cfg(test)]

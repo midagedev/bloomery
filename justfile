@@ -4200,11 +4200,13 @@ ptx-scan BIN FEATURES='gpu' NOJIT='' *ARGS:
 # generate_ds41. One binary covers bloomery-gpu because gate_e2e, the other binary that links it, carries the same bundle: it links
 # no device crate generate_ds41 does not, with the same features on each, and declares no kernel of its own
 # (`tools/check-ptx-names.py` holds that, from the manifests).
+# The third, generate_mistral5 (--features mistral5,hf), is scanned for bloomery-gpu-mistral5's own five entries (`gdp_conv_prep`,
+# `gdp_delta`, `latent_sum_norm`, `latent_sum_norm_hsum`, `wide_write_read`), one filter each name stem.
 # [group('canary')]: the removed tools/gate-batch.sh (eae0d60f2) ran the canary recipes first in their lanes and stopped the batch at the first red one;
 # the group names the recipes that tool ran first: gate-ptx-spill and the lib-test gates of the crates carry it, the gates a half-applied change turns red first.
 [group('canary')]
 gate-ptx-spill:
-    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,deepseek41 --release --bin generate_ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features vision --release --bin gate_qwen3vl_tower --bin oxart_jit && cargo build --release -p bloomery-gpu-gates --bin oxart_ptx && bash tools/ptx-spill-check.sh tools/ref/ptx-shapes.tsv tools/ref/ptx-shapes/ generate_ds41 gate_qwen3vl_tower:vis_'
+    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,deepseek41 --release --bin generate_ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features vision --release --bin gate_qwen3vl_tower --bin oxart_jit && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin generate_mistral5 && cargo build --release -p bloomery-gpu-gates --bin oxart_ptx && bash tools/ptx-spill-check.sh tools/ref/ptx-shapes.tsv tools/ref/ptx-shapes/ generate_ds41 gate_qwen3vl_tower:vis_ generate_mistral5:gdp_ generate_mistral5:latent_sum_norm generate_mistral5:wide_write_read'
 
 # 인자: `<엔트리> n,t,…`(분기 결정 한 줄을 따라간 경로), `<엔트리> list`(목록).
 # SASS 스캔(ptx-scan의 짝, 계측기): 첫 대기 전에 발행된 전역 로드 수를 루프마다, 그리고 한 경로를 따라 센다.
@@ -5726,4 +5728,13 @@ gate-gpu-mistral5-block:
 # reference's four mutants and a dropped state carry. Fixture tier only. One card (any idle one).
 gate-gpu-mistral5-body:
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body'
+
+# The whole Mistral 5 Nano (/models/NemoChonk-Nano-95B-A7B-Preview) placed on one card and the host (gate_mistral5_real's doc)
+# against the reference's served-path taps (refset taps-mistral5-real, set ref_mistral5_real): free and teacher-forced routes
+# over all 72 sublayers, the reference's 15 greedy ids, the captured step against the eager one, split invariance over three
+# card shares, and FAIL-first on the reference's mutants and a host tier returning zeros. A load from the folder's part source
+# cannot split a made stack between the card and the host, so the recipe first writes the folder as one GGUF file in /dev/shm
+# (58.5 GB of RAM, ~90 s) and removes it on exit. Real tier only; one 32 GB card (the 5090).
+gate-gpu-mistral5-real:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin generate_mistral5 --bin gate_mistral5_real && f=/dev/shm/bloomery-m5real-$$.gguf && trap "rm -f $f" EXIT && ./target/release/generate_mistral5 -m /models/NemoChonk-Nano-95B-A7B-Preview --write-split $f && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real $f'
 # --- end mistral5-body ---

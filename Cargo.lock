@@ -391,6 +391,7 @@ dependencies = [
  "bloomery-gpu",
  "bloomery-levers",
  "bloomery-model",
+ "bloomery-runtime",
  "cuda-core",
  "cuda-device",
  "cuda-host",

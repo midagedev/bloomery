@@ -1620,13 +1620,23 @@ fn visit_count(layer: usize, loop_: Option<models::LoopSpec>) -> u64 {
 }
 
 /// The bytes of index key a position a GQA layer keeps: 0 for a layer that selects nothing, one f16
-/// key of the block selector's `d` values for a layer that selects blocks. A selector of another
-/// kind, or a block selector beside a window (the index keys span every position), is `Err` with
-/// the words a refusal names the mixer by.
+/// key of the selector's `d` values for a layer that selects blocks or ranks every position by the
+/// stream top-k over keys its indexer projects from the layer input (Mistral 5's attention). A
+/// selector of another kind, or either beside a window (the index keys span every position), is
+/// `Err` with the words a refusal names the mixer by.
 fn index_row(g: &Gqa) -> Result<u64, &'static str> {
     match (&g.select, g.window) {
         (None, _) => Ok(0),
         (Some(Selector::BlockMax { d, .. }), None) => Ok(u64::from(*d) * stores::F16_BYTES),
+        (
+            Some(Selector::StreamTopK {
+                d,
+                keys: Source::Own(IndexKeys::FromInput { .. }),
+                candidates: None,
+                ..
+            }),
+            None,
+        ) => Ok(u64::from(*d) * stores::F16_BYTES),
         (Some(Selector::BlockMax { .. }), Some(_)) => {
             Err("a GQA mixer with a block selector and a window")
         }

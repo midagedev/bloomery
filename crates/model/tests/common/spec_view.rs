@@ -51,6 +51,7 @@ fn act(a: &Act) -> String {
             gate_beta,
             value_beta,
         } => format!("situ {gate_beta}/{value_beta}"),
+        Act::ReluSqrClamp { scale } => format!("relusqr-clamp {scale}"),
     }
 }
 
@@ -255,6 +256,7 @@ pub fn layer_line(layer: &LayerSpec) -> String {
         Residual::Sandwich { .. } => "sandwich".to_string(),
         Residual::HcSandwich { .. } => "hc-sandwich".to_string(),
         Residual::Gated { .. } => "gated".to_string(),
+        Residual::Wide { streams } => format!("wide {streams}"),
         Residual::AttnRes { .. } => "attn-res".to_string(),
         Residual::AttnResMix { block, queries } => format!("attn-res-mix {block}/{queries}"),
     };
