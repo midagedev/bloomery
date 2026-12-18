@@ -382,9 +382,20 @@ pub fn served_with(c: &Clauses, dir: &Path, ask: Ask) -> Result<bool, GateError>
         c,
         dir,
         ask,
-        true,
+        (true, &[]),
         &mut |_: &dyn Fn(&str) -> String, _: &Path| Ok(true),
     )
+}
+
+/// Each of `levers` on `cmd`, set to its value, or removed from the environment where `None`, so a
+/// value in the gate's own environment cannot stand in for unset.
+fn set_levers(cmd: &mut Command, levers: &[(&str, Option<&str>)]) {
+    for &(lever, value) in levers {
+        match value {
+            Some(v) => cmd.env(lever, v),
+            None => cmd.env_remove(lever),
+        };
+    }
 }
 
 /// [`served_with`], and the seat's own clauses `more` on the same server after the shared ones,
@@ -393,18 +404,22 @@ pub fn served_with(c: &Clauses, dir: &Path, ask: Ask) -> Result<bool, GateError>
 /// and prints its `residency lever` record (every seat but one whose body keeps every expert where
 /// the plan put it): true, the record is required; false, the experts stay put as under `off` and
 /// the log holding a record is a failure, so a seat that starts to resolve a word is noticed.
+/// `levers` are set on both servers (the clauses' and the max-context one) to their value, or
+/// removed from their environment where `None`: a seat whose exact-ids holds need a lever's arm,
+/// `BLOOMERY_RESIDENCY=off` where its unset runs the machine, names it at the call.
 pub fn served_with_more(
     c: &Clauses,
     dir: &Path,
     ask: Ask,
-    records_residency: bool,
+    (records_residency, levers): (bool, &[(&str, Option<&str>)]),
     more: &mut dyn FnMut(&dyn Fn(&str) -> String, &Path) -> Result<bool, GateError>,
 ) -> Result<bool, GateError> {
     let mut ok = true;
     let d = dir.join("serve");
     std::fs::create_dir_all(&d)?;
     let file = ref_model_path()?;
-    let (cmd, mut all) = seat(c).command(&file)?;
+    let (mut cmd, mut all) = seat(c).command(&file)?;
+    set_levers(&mut cmd, levers);
     all.extend(
         ["--port", "0", "--ctx", &c.ctx.to_string()]
             .iter()
@@ -504,7 +519,8 @@ pub fn served_with_more(
             listening: c.listening,
         },
         || {
-            let (cmd, mut all) = seat(c).command(&ref_model_path()?)?;
+            let (mut cmd, mut all) = seat(c).command(&ref_model_path()?)?;
+            set_levers(&mut cmd, levers);
             all.extend(["--port", "0"].iter().map(|a| (*a).to_owned()));
             Ok((cmd, all))
         },
