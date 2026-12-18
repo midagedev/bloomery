@@ -607,6 +607,11 @@ impl Body {
         }
         if let Some(e) = self.embed.as_mut() {
             e.upload(stream, ids, &mut self.emb)?;
+            // A host embedding's rows are complete here, so the call's image rows go over them now; a card
+            // embedding's rows are looked up by the pass, which lays the image rows after its lookup.
+            if let Some(media) = self.media.as_ref() {
+                media.overlay(stream, &mut self.emb, pos, ids.len())?;
+            }
         }
         self.verified = None;
         let len = WordsAt { cap: self.cap() }.total();
@@ -958,11 +963,7 @@ impl ChainBody for Body {
 
     /// The step's words, one upload; refused by name off the position the state stands at.
     fn refresh(&mut self, stream: &CudaStream, input: &StepIn) -> Result<(), GpuError> {
-        self.stage_pass(stream, &[input.token], input.pos)?;
-        if let Some(media) = self.media.as_ref() {
-            media.overlay(stream, &mut self.emb, input.pos, 1)?;
-        }
-        Ok(())
+        self.stage_pass(stream, &[input.token], input.pos)
     }
 
     fn enqueue_chain(&mut self, gpu: &Gpu, w: &Weights, head: &mut Head) -> Result<(), GpuError> {
