@@ -116,7 +116,7 @@ mod gate {
     fn write_cut(out: &Path) -> Result<(), GateError> {
         let opened =
             folder::open_untokenized::<Checkpoint>(Path::new(taps::MODEL), Ask::default())?;
-        write_split(&opened.header, &opened.source, out)
+        write_split(&opened.header, &opened.source, out, &|_| true)
     }
 
     /// The cut at `path` (the folder, or the written file) placed with [`CARD_EXPERTS`] on the card, under `residency`.

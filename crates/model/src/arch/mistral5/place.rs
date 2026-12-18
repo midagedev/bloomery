@@ -69,6 +69,162 @@ pub fn plan_inputs(split: &Split, rows: usize) -> Result<PlanInputs, PlacementEr
         .with_position_scratch(PASS_SCORE_ROW * rows.max(1) as u64))
 }
 
+/// Rows a pass of the next-token draft takes at most: the prompt's draft rows run in chunks of it,
+/// a window's refresh and steps at most a verify's rows.
+pub const DRAFT_ROWS: usize = 64;
+
+/// The draft's card bytes a position of the context: its attention's q8_0 K and V planes (2 x
+/// (256 codes + 8 f16 scales) = 544 B), its index key (33 words, 132 B) and its indexer's score
+/// row at [`DRAFT_ROWS`] rows (64 x 4 B = 256 B): 932 B [derived from `crates/gpu-mistral5`'s
+/// mixer at 2026-12-18], rounded up.
+pub const DRAFT_POS_BYTES: u64 = 1024;
+
+/// The draft's card bytes beside its weights and its position terms, upper bound [derived]: its
+/// block program's and mixer's rows at [`DRAFT_ROWS`] rows ([`PASS_ROW_BYTES`] a row, 96 MiB), its
+/// input rows (embedding, hidden, the eh_proj pack and output, 5 x 64 x 12 KiB) and its one-row
+/// head (a vocabulary of f32 logits, ~1 MiB at 262,144); rounded up to 112 MiB. A load past it is
+/// refused with the bytes it made.
+pub const DRAFT_BUFFERS: u64 = 112 << 20;
+
+/// The card bytes a verify head of one row holds beside the vocabulary's f32 logits: its input and
+/// output rows and the argmax words, under 64 KiB [derived].
+const HEAD_ROW_EXTRA: u64 = 64 << 10;
+
+/// The plan inputs of `split` for a load with passes of up to `rows` rows that drafts with the
+/// file's next-token block and verifies up to `verify_rows` rows ([`plan_inputs`], plus the
+/// draft): the reserve grows by the block's tensors as the card holds them (the file's bytes, its
+/// router gate's twice: the card widens it to f32), [`DRAFT_BUFFERS`], each GDP block's row
+/// states for `verify_rows - 1` rows and the verify heads of 2 ..= `verify_rows` rows; the
+/// position scratch by [`DRAFT_POS_BYTES`]. Refused by name: a file with no next-token block, a
+/// verify of under two rows.
+pub fn plan_inputs_drafted(
+    split: &Split,
+    rows: usize,
+    verify_rows: usize,
+) -> Result<PlanInputs, PlacementError> {
+    let read = super::spec::read(split)?;
+    let hp = Hparams::read(split)?;
+    let refuse = |detail: String| PlacementError::Tensor {
+        name: "mistral5 draft".to_owned(),
+        detail,
+    };
+    if hp.n_nextn != 1 || verify_rows < 2 {
+        return Err(refuse(format!(
+            "a draft over {} next-token blocks verifying {verify_rows} rows: the draft is the \
+             file's one next-token block, a verify two rows or more",
+            hp.n_nextn
+        )));
+    }
+    let prefix = format!("blk.{}.", hp.n_trunk);
+    let gate = super::names::block_tensor(hp.n_trunk, super::names::FFN_GATE_INP);
+    let weights: u64 = read
+        .tensors
+        .tensors
+        .iter()
+        .filter(|t| t.name.starts_with(&prefix))
+        .map(|t| {
+            if t.name == gate {
+                2 * t.file_bytes
+            } else {
+                t.file_bytes
+            }
+        })
+        .sum();
+    let gdp_blocks = hp
+        .layout
+        .blocks()
+        .iter()
+        .filter(|b| b.mixer == super::spec::Mixer::Gdp)
+        .count() as u64;
+    let g = &hp.gdp;
+    let row_state = (g.n_v_heads * g.v_dim * g.qk_dim * 4) as u64;
+    let row_states = gdp_blocks * row_state * (verify_rows as u64 - 1);
+    let head_rows: u64 = (2..=verify_rows as u64).sum();
+    let heads = head_rows * (hp.n_vocab as u64 * 4 + HEAD_ROW_EXTRA);
+    let reserve = placed_reserve(rows) + weights + DRAFT_BUFFERS + row_states + heads;
+    Ok(PlanInputs::new("mistral5", hp, read.tensors, read.spec)?
+        .with_prompt_reserve(reserve)
+        .with_position_scratch(PASS_SCORE_ROW * rows.max(1) as u64 + DRAFT_POS_BYTES))
+}
+
+/// The drafts a window takes when nothing names a depth. PIN(2026-12-18): 2, the fastest of 1, 2 and 3 at p32 and at
+/// p4096 in the m5mtp2 sitting (`docs/cards/m5mtp2-*.card`, the RTX 5090, the mean of three interleaved runs): 131.83 and
+/// 126.89 tok/s, against 127.53 and 122.68 at 1, 107.50 and 125.66 at 3, and 108.02 and 108.41 with no drafts. The
+/// third draft's step costs more than the depth-3 drafts it keeps earn (p4096: 1.0 % under 2, inside the runs' spread;
+/// p32: 18 % under).
+pub const DEFAULT_DRAFT_DEPTH: usize = 2;
+
+/// The most drafts a window takes: a verify of eight rows, the most `Body::verify` takes.
+pub const MAX_DRAFT_DEPTH: usize = 7;
+
+/// What a run's draft words refuse ([`draft_depth`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftRefusal {
+    /// A depth outside `1 ..= MAX_DRAFT_DEPTH`.
+    Depth(usize),
+    /// A depth asked beside `BLOOMERY_DRAFT=off`.
+    DepthBesideOff(usize),
+    /// Drafts asked (`BLOOMERY_DRAFT=mtp` or a depth) and no draft file found.
+    NoFile,
+}
+
+impl std::fmt::Display for DraftRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DraftRefusal::Depth(k) => {
+                write!(f, "{k} drafts a window: 1 ..= {MAX_DRAFT_DEPTH}")
+            }
+            DraftRefusal::DepthBesideOff(k) => {
+                write!(
+                    f,
+                    "{k} drafts a window beside BLOOMERY_DRAFT=off, which drafts none"
+                )
+            }
+            DraftRefusal::NoFile => f.write_str(
+                "drafts asked, and the next-token block's draft file is not there (write it with \
+                 --write-draft)",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DraftRefusal {}
+
+/// The drafts a window takes for `BLOOMERY_DRAFT` (`word`, `mtp` or `off`; the caller refuses
+/// the other words by name) and a depth the run asked for (`asked`): `None` is the plain path.
+/// `off` is plain. `mtp` or a depth drafts, `asked` or [`DEFAULT_DRAFT_DEPTH`] a window, and is
+/// refused with no draft file (`file_found`). Neither drafts at the default depth where the file
+/// is found and runs plain steps where it is not.
+///
+/// # Errors
+///
+/// [`DraftRefusal`] naming the depth or the missing file.
+pub fn draft_depth(
+    word: Option<bloomery_levers::DraftWord>,
+    asked: Option<usize>,
+    file_found: bool,
+) -> Result<Option<usize>, DraftRefusal> {
+    use bloomery_levers::DraftWord;
+    if let Some(k) = asked {
+        if !(1..=MAX_DRAFT_DEPTH).contains(&k) {
+            return Err(DraftRefusal::Depth(k));
+        }
+        if word == Some(DraftWord::Off) {
+            return Err(DraftRefusal::DepthBesideOff(k));
+        }
+    }
+    if word == Some(DraftWord::Off) {
+        return Ok(None);
+    }
+    if word == Some(DraftWord::Mtp) || asked.is_some() {
+        if !file_found {
+            return Err(DraftRefusal::NoFile);
+        }
+        return Ok(Some(asked.unwrap_or(DEFAULT_DRAFT_DEPTH)));
+    }
+    Ok(file_found.then_some(DEFAULT_DRAFT_DEPTH))
+}
+
 /// The Nano's router rank as shipped: each of its 28 routed blocks' 512 experts, hottest first, by
 /// the router picks of 29 prompts (17,606 positions; `tools/ref/router-rank.py`'s file form). On the
 /// bench text, a prompt its 28-prompt sibling had not seen, the sibling took the RTX 5090's placed
@@ -101,6 +257,53 @@ pub fn shipped_rank(model: &ModelTensors) -> Result<Option<ExpertRank>, Placemen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `draft_depth`: off is plain, a depth or `mtp` drafts and needs the file, neither drafts at the default depth where
+    /// the file is found, a depth is in `1 ..= MAX_DRAFT_DEPTH`.
+    #[test]
+    fn the_draft_words_resolve_to_a_depth_or_the_plain_path() {
+        use bloomery_levers::DraftWord::{Mtp, Off};
+        let d = DEFAULT_DRAFT_DEPTH;
+        assert!((1..=MAX_DRAFT_DEPTH).contains(&d));
+        assert_eq!(
+            draft_depth(None, None, true),
+            Ok(Some(d)),
+            "unset, file found"
+        );
+        assert_eq!(
+            draft_depth(None, None, false),
+            Ok(None),
+            "unset, no file: plain"
+        );
+        assert_eq!(
+            draft_depth(Some(Off), None, true),
+            Ok(None),
+            "off with the file there"
+        );
+        assert_eq!(draft_depth(Some(Off), None, false), Ok(None));
+        assert_eq!(draft_depth(Some(Mtp), None, true), Ok(Some(d)));
+        assert_eq!(
+            draft_depth(Some(Mtp), None, false),
+            Err(DraftRefusal::NoFile)
+        );
+        assert_eq!(draft_depth(Some(Mtp), Some(3), true), Ok(Some(3)));
+        assert_eq!(draft_depth(None, Some(1), true), Ok(Some(1)));
+        assert_eq!(draft_depth(None, Some(1), false), Err(DraftRefusal::NoFile));
+        assert_eq!(
+            draft_depth(Some(Off), Some(2), true),
+            Err(DraftRefusal::DepthBesideOff(2))
+        );
+        for bad in [0, MAX_DRAFT_DEPTH + 1] {
+            assert_eq!(
+                draft_depth(None, Some(bad), true),
+                Err(DraftRefusal::Depth(bad))
+            );
+        }
+        assert_eq!(
+            draft_depth(Some(Off), Some(0), true),
+            Err(DraftRefusal::Depth(0))
+        );
+    }
 
     /// The shipped rank parses: 28 routed blocks of 512 ids, the blocks the Nano's pattern routes.
     #[test]

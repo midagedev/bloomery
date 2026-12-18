@@ -5739,9 +5739,11 @@ gate-gpu-mistral5-stream:
 # over all 72 sublayers, the reference's 15 greedy ids, the captured step against the eager one, split invariance over three
 # card shares, and FAIL-first on the reference's mutants and a host tier returning zeros. The gate opens the folder itself:
 # its header holds each routed stack in place (MXFP4_ROWS planes the host reads where the folder stores them), its part
-# source makes the card's blocks. Real tier only; one 32 GB card (the 5090).
+# source makes the card's blocks. Then the next-token draft's arm: a load whose plan reserves the block, the block read from
+# the draft file tools/ref/mistral5/draft-file.sh writes once ($BLOOMERY_DATA/derived), its depths against ref_mistral5_mtp,
+# its greedy windows against the steps, FAIL-first on its inputs. Real tier only; one 32 GB card (the 5090).
 gate-gpu-mistral5-real:
-    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_real && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real /models/NemoChonk-Nano-95B-A7B-Preview'
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_real --bin generate_mistral5 && draft=$(bash tools/ref/mistral5/draft-file.sh /models/NemoChonk-Nano-95B-A7B-Preview) && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real /models/NemoChonk-Nano-95B-A7B-Preview "$draft"'
 # --- end mistral5-body ---
 
 # --- mistral5-vision (round chonk-vision) ---

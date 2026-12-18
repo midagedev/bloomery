@@ -14,6 +14,7 @@ pub fn write_split(
     header: &gguf::Split,
     source: &model_hf::part::Checkpoint,
     out: &std::path::Path,
+    keep: &dyn Fn(&str) -> bool,
 ) -> Result<(), bloomery_gpu_gates::GateError> {
     use gguf::write::{Layout, TensorDecl, Writer};
     use model::part::{Source, Take};
@@ -21,10 +22,14 @@ pub fn write_split(
 
     let t = std::time::Instant::now();
     let stored = |name: &str| matches!(header.place(name), Some(gguf::Place::File { .. }));
-    let tensors: Vec<gguf::TensorInfo> = header.iter_tensors().map(|(_, t)| t.clone()).collect();
+    let tensors: Vec<gguf::TensorInfo> = header
+        .iter_tensors()
+        .map(|(_, t)| t.clone())
+        .filter(|t| keep(&t.name))
+        .collect();
     let planned = source
         .plan(|name, _, _| {
-            Ok::<_, String>(if stored(name) {
+            Ok::<_, String>(if stored(name) || !keep(name) {
                 Take::Skip
             } else {
                 Take::Whole

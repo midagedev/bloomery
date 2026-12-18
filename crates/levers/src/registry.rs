@@ -782,7 +782,11 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              plain path, with a `draft unset` record naming why (`bloomery_levers::glm_unset`); \
              the Inkling 2 seat of `bloomery-serve`: the DSpark draft where its folder is found, \
              else `recall`, on the whole-card load whose plan holds the draft beside the \
-             context, else the plain path, the `draft rule` record naming which and why",
+             context, else the plain path, the `draft rule` record naming which and why; \
+             `generate_mistral5` on a `--placed` Mistral 5 Nano folder: `mtp` at \
+             `DEFAULT_DRAFT_DEPTH` drafts a window where the folder's draft file is found \
+             (`$BLOOMERY_DATA/derived/<folder name>.draft.gguf`, `--write-draft`), else the \
+             plain path, a `draft:` line naming why",
         ),
         doc: "`generate_ds41` and `bloomery-serve-ds41`: `lookup` serves an n-gram lookup \
               draft, `dspark` the DSpark draft (`$BLOOMERY_DSPARK_MODEL`), through the skewed \
@@ -889,8 +893,17 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               reads no file and sets no bytes aside), and the plain path on a load that is \
               not the whole-card one or a plan with no room for a draft beside the context, \
               each miss named in the `draft rule` record's why; a found checkpoint folder that \
-              does not open is refused, as under a set word. Every other binary and \
-              family refuses each word by name, `off` included (the qwen3 and raon1 seats' apart).",
+              does not open is refused, as under a set word. `generate_mistral5` on the Mistral \
+              5 Nano takes `mtp` and `off`: `mtp` serves the folder's next-token block \
+              (`blk.40`, from `--draft-file`, else the derived draft file) through a verify of \
+              `K + 1` rows, `--draft-mtp K` naming the drafts a window (`DEFAULT_DRAFT_DEPTH` \
+              otherwise), refused by name with no draft file; the greedy ids are the plain run's \
+              on the same plan, and the drafted plan holds fewer card experts (the block's bytes \
+              come out of the budget), so its ids can part from a plain run's at a near tie; \
+              `off` is the plain path. Unset yields to `--probe-host-*`, `--prompt-stats`, \
+              `--draft-check` and `BLOOMERY_STEP_STATS`, which read the plain steps. Every other \
+              binary and family refuses each word by name, `off` included (the qwen3 and raon1 \
+              seats' apart).",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

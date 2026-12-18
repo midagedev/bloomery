@@ -668,6 +668,25 @@ pub(super) mod tests {
         );
         // The released pattern's block count is the checkpoint's 40.
         assert_eq!(Layout::parse(NANO).unwrap().blocks().len(), 40);
+        // The description: the trunk's blocks, and the next-token block as its one `mtp` layer on
+        // a plain residual. Mutant: the nextn chain dropped from `spec_of` leaves `mtp` empty.
+        let chat = models::ChatSpec {
+            pre: String::new(),
+            template: None,
+            tools: None,
+            reasoning: None,
+        };
+        let s = super::super::spec::spec_of(&with, chat.clone()).unwrap();
+        assert_eq!((s.layers.len(), s.mtp.len()), (4, 1));
+        assert_eq!(s.mtp[0].residual, models::Residual::Plain);
+        assert!(matches!(s.mtp[0].mixer, models::Mixer::Gqa(_)));
+        assert!(matches!(s.mtp[0].ffn, models::Ffn::Moe(_)));
+        assert!(
+            super::super::spec::spec_of(&hp, chat)
+                .unwrap()
+                .mtp
+                .is_empty()
+        );
     }
 
     #[test]
