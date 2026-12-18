@@ -61,6 +61,33 @@
 //!   hold read through the file mapping), its plan pages the same bytes, and the prompt of the
 //!   body's clauses as ids on `/completion` answers the ids the body answered in this process
 //!   (the same bytes through the same host kernels, so equal).
+//!
+//! Then the residency and expert-stream levers the seat reads like its siblings (the machine is
+//! asked for and never a default, so the default server above is the `off` arm):
+//! - `default_runs_no_machine`: the default server's stderr names `xstream=off` and its prompt
+//!   `tier census` records moved no expert (`streamed` and `promote_bytes` 0).
+//! - `residency_lever_is_honoured`: `--plan` under `BLOOMERY_RESIDENCY=mid-p0-s1` exits 0 and
+//!   prints the `residency lever` record at that word with why `set`, then the `plan` record, then
+//!   the churn pool's `residency host` record; under `off` the record says `off` and no pool; unset
+//!   prints neither (FAIL-first: the lever out of the seat's `ACTS_ON` refuses the word by name).
+//! - `residency_lever_streams_the_prompt` and `residency_levers_answer_as_the_body`: a server on
+//!   the folder under `BLOOMERY_RESIDENCY=mid-p0-s1` and no `BLOOMERY_XSTREAM` (the common rule
+//!   answers `admit`, the form refusal of `split` falling back) prints `xstream=admit`, and the
+//!   prompt call's `tier census` record moves bytes onto the card (`promote_bytes` > 0, the
+//!   premise that keeps the second from proving nothing); the body's prompt as ids on
+//!   `/completion` (the same plan, cache off, greedy) answers the ids the body answered with no
+//!   machine (FAIL-first: the expert stream out of the seat turns the premise red; the machine's
+//!   down copy skipped turns the ids red).
+//! - `residency_reuse_answers_as_cold`: on that same server the two-turn chat of
+//!   `reuse_answers_as_cold` (the end checkpoint restored where the second turn extends the first,
+//!   the empty slot's answer beside it) holds with the machine on: the cut, the restore and the
+//!   machine's kept placement meet in a client's conversation.
+//! - `xstream_without_residency_is_refused_by_name`: `BLOOMERY_XSTREAM=admit` with no residency
+//!   word stops the server before it listens, the stream's refusal naming the lever and the
+//!   machine it needs (FAIL-first: the expert stream out of the seat lets it listen).
+//! - `xstream_split_is_refused_by_name`: `BLOOMERY_XSTREAM=split` under the residency word stops
+//!   the server before it listens with the form refusal, whose text says the ring pass has no
+//!   form for the family's experts (FAIL-first by reading: the text is the body's own).
 
 #[cfg(all(feature = "deepseek41", feature = "mistral5", feature = "checkpoint"))]
 fn main() -> std::process::ExitCode {
@@ -77,7 +104,7 @@ mod serve_gate;
 
 #[cfg(all(feature = "deepseek41", feature = "mistral5", feature = "checkpoint"))]
 mod gate {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -86,7 +113,7 @@ mod gate {
     use bloomery_gpu_gates::record::Log;
     use bloomery_gpu_gates::serve_client::{
         ChatReply, SeatGate, Served, answered, check, curl, greedy_chat, ids_of, json_of,
-        server_log,
+        no_residency_host, residency_lever_is, server_log,
     };
     use bloomery_gpu_gates::{GateError, model_file, record, ref_model_path};
     use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
@@ -129,6 +156,10 @@ mod gate {
     /// Polls of a second that bound the wait for the paged server to listen: a load of the whole
     /// host set from the page cache.
     const LISTEN_POLLS: usize = 1000;
+
+    /// The residency word the lever clauses run: the common serving word (no seed expert pinned,
+    /// one slot a layer freed for flips), the one the sibling seats resolve unset.
+    const MID: &str = "mid-p0-s1";
 
     /// Steps past the checkpoint: past the ring's slots, so every slot is rewritten.
     const STEPS: usize = 16;
@@ -183,6 +214,10 @@ mod gate {
             },
         )?;
         ok &= nvme_tier_answers_as_the_body(&c, &dir, (&prompt, &body_ids, &shape))?;
+        ok &= default_runs_no_machine(&c, &dir)?;
+        ok &= residency_lever_is_honoured(&c, &dir)?;
+        ok &= residency_levers(&c, &dir, (&prompt, &body_ids, &shape))?;
+        ok &= xstream_refusals(&c, &dir)?;
         serve_gate::finish(&c, ok)
     }
 
@@ -449,6 +484,271 @@ mod gate {
             "nvme_tier_answers_as_the_body",
             served_paged == paged && served == body_ids,
         );
+        Ok(ok)
+    }
+
+    /// The seat's server and plan runner.
+    fn seat_gate(c: &serve_gate::Clauses) -> SeatGate {
+        SeatGate {
+            model: c.model,
+            kinds: c.kinds,
+        }
+    }
+
+    /// The word of the first `xstream=` line of a server's stderr `text` (`xstream=<word> (<why>)`),
+    /// `None` where it prints none.
+    fn xstream_word(text: &str) -> Option<&str> {
+        text.lines()
+            .find_map(|l| l.strip_prefix("xstream="))
+            .map(|rest| rest.split(' ').next().unwrap_or(""))
+    }
+
+    /// What the prompt calls' `tier census` records of `log` moved: the host slots the expert
+    /// stream copied onto the card (`streamed`) and the bytes the residency machine put on it
+    /// (`promote_bytes`), summed, and the records' count.
+    fn prompt_moves(log: &record::Log) -> Result<(usize, u64, u64), GateError> {
+        let (mut n, mut streamed, mut promoted) = (0, 0, 0);
+        for r in log.all(&record::TIER_CENSUS)? {
+            if r.word("phase")? == "prompt" {
+                n += 1;
+                streamed += r.u64("streamed")?;
+                promoted += r.u64("promote_bytes")?;
+            }
+        }
+        Ok((n, streamed, promoted))
+    }
+
+    /// `default_runs_no_machine` (module doc), on the stderr of the server [`serve_gate::served_with_more`]
+    /// ran in `<dir>/serve`.
+    fn default_runs_no_machine(c: &serve_gate::Clauses, dir: &Path) -> Result<bool, GateError> {
+        let mut ok = true;
+        let err = dir.join("serve").join("server.err");
+        let text =
+            std::fs::read_to_string(&err).map_err(|e| format!("read {}: {e}", err.display()))?;
+        let (n, streamed, promoted) = prompt_moves(&server_log(&err, c.kinds)?)?;
+        let word = xstream_word(&text);
+        println!(
+            "default: the load's xstream word {word:?}; {n} prompt census records moved {streamed} \
+             host slots to the card and {promoted} B onto it"
+        );
+        check(
+            &mut ok,
+            "default_runs_no_machine",
+            word == Some("off") && n > 0 && streamed == 0 && promoted == 0,
+        );
+        Ok(ok)
+    }
+
+    /// The `residency lever` record, then the `plan` record, then the churn pool's `residency
+    /// host` record.
+    fn hosted_in_order(log: &record::Log) -> Result<bool, GateError> {
+        let (lever, plan, host) = (
+            log.first(&record::RESIDENCY_LEVER)?,
+            log.first(&record::PLAN)?,
+            log.first(&record::RESIDENCY_HOST)?,
+        );
+        Ok(matches!(
+            (&lever, &plan, &host),
+            (Some(l), Some(p), Some(h)) if l.at() < p.at() && p.at() < h.at()
+        ))
+    }
+
+    /// `residency_lever_is_honoured` (module doc).
+    fn residency_lever_is_honoured(c: &serve_gate::Clauses, dir: &Path) -> Result<bool, GateError> {
+        let mut ok = true;
+        let file = ref_model_path()?;
+        let seat = seat_gate(c);
+        let ctx = CTX.to_string();
+        let plan_under = |name: &str, word: Option<&str>| {
+            seat.plan_under(
+                (dir, name),
+                &file,
+                &["--ctx", ctx.as_str()],
+                &[(bloomery_levers::RESIDENCY, word)],
+            )
+        };
+        let (mid_status, mid, _) = plan_under("plan-residency-mid", Some(MID))?;
+        let (off_status, off, _) = plan_under("plan-residency-off", Some("off"))?;
+        let (unset_status, unset, _) = plan_under("plan-residency-unset", None)?;
+        let mid_ok =
+            mid_status.success() && residency_lever_is(&mid, MID, "set")? && hosted_in_order(&mid)?;
+        let off_ok = off_status.success()
+            && residency_lever_is(&off, "off", "set")?
+            && no_residency_host(&off)?;
+        let unset_ok = unset_status.success()
+            && unset.first(&record::RESIDENCY_LEVER)?.is_none()
+            && no_residency_host(&unset)?;
+        println!(
+            "residency: {MID} set with the pool after the plan {mid_ok}; off set with no pool \
+             {off_ok}; unset records no lever and no pool {unset_ok}"
+        );
+        check(
+            &mut ok,
+            "residency_lever_is_honoured",
+            mid_ok && off_ok && unset_ok,
+        );
+        Ok(ok)
+    }
+
+    /// A server of the folder under `levers` (each set to its value, or removed from the
+    /// environment where `None`) in `<dir>/<name>`, on [`CTX`].
+    fn spawn_under(
+        c: &serve_gate::Clauses,
+        (dir, name): (&Path, &str),
+        levers: &[(&str, Option<&str>)],
+    ) -> Result<(Served, PathBuf), GateError> {
+        let d = dir.join(name);
+        std::fs::create_dir_all(&d)?;
+        let (mut cmd, mut all) = seat_gate(c).command(&ref_model_path()?)?;
+        for &(lever, value) in levers {
+            match value {
+                Some(v) => cmd.env(lever, v),
+                None => cmd.env_remove(lever),
+            };
+        }
+        all.extend(["--port", "0", "--ctx", CTX.to_string().as_str()].map(str::to_owned));
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let s = Served::spawn_cmd(cmd, &all, &d)?;
+        Ok((s, d))
+    }
+
+    /// `residency_lever_streams_the_prompt` and `residency_levers_answer_as_the_body` (module
+    /// doc).
+    fn residency_levers(
+        c: &serve_gate::Clauses,
+        dir: &Path,
+        (prompt, body_ids, shape): (&[u32], &[u32], &Shape),
+    ) -> Result<bool, GateError> {
+        let mut ok = true;
+        let (mut s, d) = spawn_under(
+            c,
+            (dir, "residency-levers"),
+            &[
+                (bloomery_levers::RESIDENCY, Some(MID)),
+                (bloomery_levers::XSTREAM, None),
+            ],
+        )?;
+        let err_log = d.join("server.err");
+        let addr = match s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1)) {
+            Ok(addr) => addr,
+            Err(e) => {
+                println!("the server under {MID} never listened: {e}");
+                check(&mut ok, "residency_lever_streams_the_prompt", false);
+                check(&mut ok, "residency_levers_answer_as_the_body", false);
+                check(&mut ok, "residency_reuse_answers_as_cold", false);
+                return Ok(ok);
+            }
+        };
+        let body = json!({
+            "prompt": prompt, "n_predict": STEPS, "temperature": 0, "return_tokens": true,
+            "cache_prompt": false, "ignore_eos": true,
+        });
+        let asked = curl(&format!("http://{addr}/completion"), Some(&body), false);
+        // The log as the one request left it: the premise reads its prompt call alone.
+        let log_text = std::fs::read_to_string(&err_log)
+            .map_err(|e| format!("read {}: {e}", err_log.display()))?;
+        let log = server_log(&err_log, c.kinds)?;
+        let chat_url = |path: &str| format!("http://{addr}{path}");
+        let reused = match reuse_answers_as_cold(&chat_url, &d) {
+            Ok(held) => held,
+            Err(e) => {
+                println!("residency_reuse_answers_as_cold: {e}");
+                false
+            }
+        };
+        println!("server stopped: {}", s.stop()?);
+        let (st, text) = asked?;
+        std::fs::write(d.join("as_the_body.json"), &text)?;
+        let served = ids_of(&json_of("/completion", st, &text)?["tokens"])?;
+        let lever = residency_lever_is(&log, MID, "set")?;
+        let word = xstream_word(&log_text);
+        let (n, streamed, promoted) = prompt_moves(&log)?;
+        println!(
+            "levers: residency lever {MID} set {lever}; the load's xstream word {word:?}; {n} \
+             prompt census records moved {streamed} host slots to the card and {promoted} B onto it"
+        );
+        check(
+            &mut ok,
+            "residency_lever_streams_the_prompt",
+            lever && word == Some("admit") && n > 0 && promoted > 0,
+        );
+        let same_plan = Shape::of_log(&log_text)?.as_ref() == Some(shape);
+        let first_apart = served.iter().zip(body_ids).position(|(a, b)| a != b);
+        println!(
+            "levers: the plan is the body's {same_plan}; the server's ids {served:?}; the body's \
+             (no machine) {body_ids:?}; the first id apart {first_apart:?}"
+        );
+        check(
+            &mut ok,
+            "residency_levers_answer_as_the_body",
+            same_plan && served == body_ids,
+        );
+        check(&mut ok, "residency_reuse_answers_as_cold", reused);
+        Ok(ok)
+    }
+
+    /// A server of the folder under `levers` that stops before it listens, failing, with `needle`
+    /// among its stderr's words (the refusal's own): whether it did, printed. A server that listens
+    /// is stopped and did not refuse.
+    fn refused_at_load(
+        c: &serve_gate::Clauses,
+        (dir, name): (&Path, &str),
+        levers: &[(&str, Option<&str>)],
+        needle: &str,
+    ) -> Result<bool, GateError> {
+        let (mut s, d) = spawn_under(c, (dir, name), levers)?;
+        let err_log = d.join("server.err");
+        let listened = s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1));
+        let refused = match &listened {
+            Ok(addr) => {
+                println!("{name}: the server listened at {addr}: nothing refused the levers");
+                false
+            }
+            Err(e) => {
+                let exited = s.child.try_wait()?.is_some_and(|st| !st.success());
+                let text = std::fs::read_to_string(&err_log).unwrap_or_default();
+                let named = text.contains(needle);
+                println!(
+                    "{name}: the server stopped before it listened ({e}): exited with a failure \
+                     {exited}; its stderr holds {needle:?} {named}"
+                );
+                exited && named
+            }
+        };
+        if listened.is_ok() {
+            println!("server stopped: {}", s.stop()?);
+        }
+        Ok(refused)
+    }
+
+    /// `xstream_without_residency_is_refused_by_name` and `xstream_split_is_refused_by_name`
+    /// (module doc).
+    fn xstream_refusals(c: &serve_gate::Clauses, dir: &Path) -> Result<bool, GateError> {
+        let mut ok = true;
+        let bare = refused_at_load(
+            c,
+            (dir, "xstream-no-residency"),
+            &[
+                (bloomery_levers::RESIDENCY, None),
+                (bloomery_levers::XSTREAM, Some("admit")),
+            ],
+            "BLOOMERY_XSTREAM: a residency machine",
+        )?;
+        check(
+            &mut ok,
+            "xstream_without_residency_is_refused_by_name",
+            bare,
+        );
+        let split = refused_at_load(
+            c,
+            (dir, "xstream-split"),
+            &[
+                (bloomery_levers::RESIDENCY, Some(MID)),
+                (bloomery_levers::XSTREAM, Some("split")),
+            ],
+            "the ring pass has no form for",
+        )?;
+        check(&mut ok, "xstream_split_is_refused_by_name", split);
         Ok(ok)
     }
 

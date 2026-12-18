@@ -243,6 +243,13 @@ pub trait Family: Sized + 'static {
     /// [`Family::ACTS_ON`], so a set word is refused by name.
     const RESIDENCY: bool = true;
 
+    /// Whether an unset `BLOOMERY_RESIDENCY` runs the machine by the common rule
+    /// ([`tiered::residency_pick`]'s serving word, the default). A family whose machine is asked
+    /// for and never a default says `false`: unset records no `residency lever` and the load is
+    /// `off`, as under [`Family::RESIDENCY`] false; a set word runs as given. Read only where
+    /// [`Family::RESIDENCY`].
+    const RESIDENCY_UNSET_RUNS: bool = true;
+
     /// The records the seat prints, registered once at `main`.
     fn register(args: &[String]);
 
@@ -1001,7 +1008,7 @@ impl<F: Family> Tiered for Hybrid<F> {
         place: Place,
         plan: &Plan<'_>,
     ) -> Result<Option<ResidencyPick>, GateError> {
-        if !F::RESIDENCY {
+        if !F::RESIDENCY || (!F::RESIDENCY_UNSET_RUNS && levers.residency().is_none()) {
             return Ok(None);
         }
         let steps = Self::prefill_steps(flags);

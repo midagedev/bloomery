@@ -9,7 +9,9 @@
 //! alone, so a cut keeps every held position, the empty model, or a checkpoint: each prompt call
 //! takes one at its start and at its end ([`Body::prompt_kept`]), which a request that extends
 //! the last prompt returns to. One resident sequence; the body keeps every expert where the plan
-//! put it for its life, so a residency word other than `off` is refused by name.
+//! put it for its life unless the session's residency word runs the common machine over the
+//! card's routed stacks ([`Body::open_placed_with`]), which the prompt stream's `admit` moves
+//! host experts with.
 
 use std::num::NonZeroUsize;
 
@@ -42,9 +44,10 @@ impl Batch for Body {
         plan_inputs(file, PASS_ROWS).map_err(|e| GpuError::plan(WHAT, e))
     }
 
-    /// The placed load on stage card 0 at the plan's context with the prompt pass. Refused by
-    /// name: a residency word other than `off` (the body runs no residency machine). An MTP draft
-    /// is the default refusal.
+    /// The placed load on stage card 0 at the plan's context with the prompt pass, under the
+    /// session's residency word (`off` keeps every expert where the plan put it). Refused by
+    /// name, by the body: a machine over a plan whose card holds every expert, and one over a
+    /// host set that was not read in. An MTP draft is the default refusal.
     fn open_placed(
         file: Model,
         plan: &Plan<'_>,
@@ -53,18 +56,9 @@ impl Batch for Body {
         asked: Residency,
         _slots: NonZeroUsize,
     ) -> Result<GpuModel<Body>, GpuError> {
-        if asked != Residency::Off {
-            return Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "residency {asked:?}: the mistral5 body keeps every expert where the plan \
-                     put it for its life and runs no residency machine; only off is served"
-                ),
-            ));
-        }
         let ctx = usize::try_from(plan.ctx_max)
             .map_err(|_| GpuError::shape(WHAT, format!("a plan of {} positions", plan.ctx_max)))?;
-        Body::open_placed(file, (plan, inputs), 0, host, (ctx, PASS_ROWS))
+        Body::open_placed_with(file, (plan, inputs), 0, host, (ctx, PASS_ROWS, asked))
     }
 
     /// Refused by name: the prompt is [`Batch::prompt`]'s pass units, so nothing calls a batch.

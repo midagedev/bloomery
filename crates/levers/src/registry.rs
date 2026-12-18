@@ -1178,7 +1178,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              (`docs/cards/inkres-ab.card`: `mid-p0-s1` +30.0 % ± 3.9 % over `off` on the Small at \
              base 10.07 tok/s, D=512, ctx 32768, RTX 5090, 2026-12-06, a host running at half its \
              earlier rate that day for an unknown cause; +23.7 % [derived] at the earlier 21.03 \
-             tok/s base); `off` in every other binary",
+             tok/s base); `off` on `generate_mistral5 --placed` and the Mistral 5 seat of \
+             `bloomery-serve` (the machine is asked for); `off` in every other binary",
         ),
         doc: "Adaptive expert residency (`host::swap`): `off` keeps the load's slot map for the \
               model's life; `mid-p<P>-s<S>` runs the residency rule's `mid` parameters over the \
@@ -1292,6 +1293,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               (its prompt steps one id at a time, each id a pass the rule counts). A set `mid-…` \
               word is refused by name on each of the three before anything loads, and on the \
               whole-card load and on one that holds no routed expert on the card. \
+              Mistral 5 (`Body::open_placed_with`, `generate_mistral5 --placed` and the Mistral 5 \
+              seat of `bloomery-serve`): set, the word runs the machine over the stage card's \
+              routed stacks, a host expert staged into the card's MXFP4 blocks (a checkpoint \
+              folder's code and scale planes in place, or a `.gguf`'s blocks as the file holds \
+              them), the churn pool hosted; the seat prints the `residency lever` record and \
+              `residency host`. Unset is `off` and records nothing: the machine is asked for, \
+              never a default there. Refused by name: on a plan whose card holds every expert, \
+              and beside `BLOOMERY_HOST_POPULATE=0` (no expert would be host-resident). \
               Every other binary refuses it set, by name.",
         site: Site::Parsed {
             left: &[],
@@ -1381,10 +1390,13 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              residency (`admit` when the ring has no room or cannot hold the stack layout, which \
              is ERNIE 5.5's every time), `admit` under `--place bp` with one, `off` everywhere \
              else; the Inkling 2 seat's mixed load: `admit` with a residency and the prompt pass \
-             (its pass streams no ring, `split` refused by name), `off` otherwise",
+             (its pass streams no ring, `split` refused by name), `off` otherwise; the Mistral 5 \
+             seat (`bloomery-serve`): `admit` beside a set `BLOOMERY_RESIDENCY` (`split` refused \
+             by name, the form refusal the rule answers with `admit`), `off` without one; \
+             `generate_mistral5 --placed`: `off`",
         ),
-        doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, Hy4-flash, ERNIE 5.5 and \
-              Inkling 2 prompt calls fed by ubatches or passes under adaptive residency \
+        doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, Hy4-flash, ERNIE 5.5, \
+              Inkling 2 and Mistral 5 prompt calls fed by ubatches or passes under adaptive residency \
               (`BLOOMERY_RESIDENCY=mid-…`): what each card layer's walk moves before its card \
               route. `admit` moves the residency's pool toward the ubatch's hottest host experts \
               (`host::swap` call mode, a count of at least the walk's floor), and the call's picks \
@@ -1418,7 +1430,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `BLOOMERY_HOSTSTREAM` under another name) and its expert stream (`split`). Beside an \
               expert tier card (`--place bp`) the Muse Spark, MiniMax-M3.1 and Mistral Large 4 \
               loads take `split` set: a tier layer's join sums the streamed experts beside the \
-              tier's slots.",
+              tier's slots. A Mistral 5 load (`generate_mistral5 --placed`, the Mistral 5 seat of \
+              `bloomery-serve`; its placed prompt pass of units) takes `admit`: each unit's pick \
+              moves the host experts its rows route to at least 16 times into the card's stacks, \
+              on the checkpoint folder in place and on a `.gguf`; its `split` is refused by name \
+              (the ring pass has no form for its clamped relu² experts), and `admit` set with no \
+              `BLOOMERY_RESIDENCY` word is refused by name at the load.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

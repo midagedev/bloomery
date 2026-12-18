@@ -488,9 +488,9 @@ name	mistral5	cuda	--model mistral5	Mistral 5 Nano
 cell	mistral5	cuda	host	attached	crates/gpu-mistral5/src/seat.rs	Hybrid<HostRun>
 cell	mistral5	cuda	nvme	attached	crates/gpu-mistral5/src/placed.rs	hosted_hybrid_at(
 cell	mistral5	cuda	node	missing	no LegFamily: the tier card and the Spark node do not serve its experts	
-cell	mistral5	cuda	xstream	missing	no XStreamBody: the seat names no expert stream (Family::xstream default)	
-cell	mistral5	cuda	residency	missing	the seat picks no residency (mistral5.rs RESIDENCY false: the body keeps every expert where the plan put it, BLOOMERY_RESIDENCY is not acted on)	
-cell	mistral5	cuda	prompt_stream	missing	host experts are served per block, never moved onto the card during a prompt call	
+cell	mistral5	cuda	xstream	attached	crates/gpu-mistral5/src/stream.rs	XMode
+cell	mistral5	cuda	residency	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs	residency: Residency
+cell	mistral5	cuda	prompt_stream	attached	crates/gpu-mistral5/src/body.rs	StreamSide
 cell	mistral5	cuda	checkpoint	attached	crates/gpu-mistral5/src/body.rs	Checkpoints
 cell	mistral5	cuda	draft_mtp	missing	the body verifies drafts and takes them back (Body::arm_verify, Rollback), but the seat names no MTP draft (Family::MTP is false)	
 cell	mistral5	cuda	draft_block	na	no DSpark/DFlash draft model is published for this family	
