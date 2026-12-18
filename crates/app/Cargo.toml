@@ -36,6 +36,8 @@ bloomery-gpu-hy4 = { path = "../gpu-hy4", optional = true }
 bloomery-gpu-ernie55 = { path = "../gpu-ernie55", optional = true }
 # The Mistral Large 4 session (`arch::mistrallarge4`).
 bloomery-gpu-mistrallarge4 = { path = "../gpu-mistrallarge4", optional = true }
+# The Mistral 5 session (`arch::mistral5`).
+bloomery-gpu-mistral5 = { path = "../gpu-mistral5", optional = true }
 # The levers the sessions' own configurations carry (the plan's card budget, the host set's load
 # settings). The crate has no dependency of its own, so every session reads it.
 bloomery-levers = { path = "../levers" }
@@ -52,3 +54,4 @@ flint = ["dep:bloomery-gpu-flint"]
 hy4 = ["dep:bloomery-gpu-hy4"]
 ernie55 = ["dep:bloomery-gpu-ernie55"]
 mistrallarge4 = ["dep:bloomery-gpu-mistrallarge4", "dspark"]
+mistral5 = ["dep:bloomery-gpu-mistral5"]

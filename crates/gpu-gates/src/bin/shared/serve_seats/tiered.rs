@@ -489,6 +489,16 @@ pub trait Tiered: Seat + Sized + 'static {
     /// The seat's `listening` record, which the run fills once the port is bound.
     fn listening() -> Record;
 
+    /// The plan levers every plan of the run takes, past the levers' reading
+    /// ([`PlanInputs::plan_levers`]): a family that ships an order of its experts sets it where
+    /// the levers name none. The default changes nothing.
+    fn plan_levers(
+        _inputs: &PlanInputs<Self::H>,
+        _levers: &mut PlanLevers,
+    ) -> Result<(), GateError> {
+        Ok(())
+    }
+
     /// The residency the seat opens with, resolved without reporting: [`run`] prints the
     /// selected load's `residency lever` record and plan-side detail after slot selection.
     /// `None` where the body keeps the experts the plan placed, which records nothing. The default
@@ -877,6 +887,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // the type's default otherwise ([`PlanInputs::plan_levers`]); the levers still act where the
     // family's [`Tiered::ACTS_ON`] names them and its stores declare rooms.
     let mut plan_levers = inputs.plan_levers(&levers)?;
+    S::plan_levers(&inputs, &mut plan_levers)?;
     // The slot count and what named it (`from` on the `parallel` line); a seat of one sequence
     // reads `--parallel` as the one slot it holds, with no note about a count it cannot offer.
     let draft = if S::DRAFTS {

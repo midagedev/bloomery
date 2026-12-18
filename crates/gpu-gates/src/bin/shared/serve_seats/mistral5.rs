@@ -1,0 +1,236 @@
+//! Mistral 5's placed body behind the common hybrid HTTP seat: the dense part of every block and
+//! the stores on the stage card, each routed block's card experts beside them, the host tier
+//! behind them, serving one sequence.
+//!
+//! What this file holds is what Mistral 5's architecture forces. The model ships as a checkpoint
+//! folder (bf16 dense weights, MXFP4 experts read in place, a `tekken.json` tokenizer), so the seat
+//! opens a folder once on the main thread ([`Family::read_model`], `serve_seats::folder::open`) and
+//! the common owner loads it from its located header and part source; the folder's header carries
+//! the row's chat template (`models::mistral5::CHAT_TEMPLATE`), which a GGUF without one is served
+//! too ([`Family::TEMPLATE`]). The plan takes the family's shipped router rank where the levers
+//! name none and it fits the model ([`Family::plan_levers`]), as `generate_mistral5` does. The
+//! body keeps every expert where the plan put it for its life, so the seat resolves no residency
+//! word ([`Family::RESIDENCY`] false; `BLOOMERY_RESIDENCY` is not in [`ACTS_ON`]). A prompt runs as
+//! the pass's units (`app::arch::mistral5`), and each call takes a checkpoint of every GDP block's
+//! conv ring and recurrent state at its start and its end, so a request that extends the last
+//! prompt goes back to its end and feeds the rest (`bloomery_gpu_mistral5::body::seat`).
+//!
+//! The reply's think span is `[THINK]`/`[/THINK]` ([`Family::think_tags`]); the server parses
+//! the model's `[TOOL_CALLS]name[ARGS]{...}` calls by the template's tool format and gives the row's
+//! template its preparation (`serve::mistral5`). A `--chat-template-file` that is not the row's
+//! template loses both silently, so the seat names it on stderr before it loads ([`run`]).
+
+use std::path::Path;
+
+use bloomery_gpu::GpuModel;
+use bloomery_gpu_gates::{GateError, record, side_seat};
+use bloomery_gpu_mistral5::body::Body;
+use gguf::Split;
+use model::arch::Arch;
+use model::arch::mistral5::hparams::Hparams;
+use model::arch::mistral5::place::{PlanInputs, plan_inputs, shipped_rank};
+use model::arch::models::ReasoningFormat;
+use model::arch::models::mistral5::{CHAT_TEMPLATE, owns_template};
+use model::placement::{PlacementError, PlanLevers};
+use serve::ServeError;
+use serve::reasoning::ThinkTags;
+
+use super::hybrid::Family;
+use super::tiered::{self, Read};
+
+const NAME: &str = "bloomery-serve-mistral5";
+const USAGE: &str = "usage: bloomery-serve --model mistral5 [-m PATH | --hf <repo>] [--host H] \
+                     [--port P] [--ctx C] [--parallel 1] [--slot-ctx S] [--alias NAME] \
+                     [--chat-template-file PATH] [--place W] [--plan] [--queue-depth Q] \
+                     [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] [--output-lang-bias BIAS] \
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]";
+
+/// The placement, host load, caller and start settings the seat acts on. There is no prompt group
+/// (a prompt runs as the pass's units), no K/V lever (the stores declare no rooms), no residency
+/// (the body keeps the plan's placement) and no expert stream.
+pub const ACTS_ON: &[&str] = &[
+    bloomery_levers::CARD_BUDGET,
+    bloomery_levers::CARD_MARGIN,
+    bloomery_levers::CARD_EXPERTS_CAP,
+    bloomery_levers::EXPERT_RANK,
+    bloomery_levers::HOST_POPULATE,
+    bloomery_levers::HOST_LOCK,
+    bloomery_levers::CARD_DONTNEED,
+    bloomery_levers::R8,
+    bloomery_levers::PIN_MAIN,
+    bloomery_levers::HOST_LANES,
+    bloomery_levers::SCREEN,
+    bloomery_levers::SCHEMAJUMP,
+];
+
+/// Architecture-specific facts; the common owner plans and serves the slot.
+pub struct Mistral5;
+
+impl Family for Mistral5 {
+    type Body = Body;
+    type H = Hparams;
+
+    const NAME: &'static str = self::NAME;
+    const USAGE: &'static str = self::USAGE;
+    const ACTS_ON: &'static [&'static str] = self::ACTS_ON;
+    const ALIAS: &'static str = "mistral-5-nano";
+    const FAMILY: &'static str = "mistral5";
+    const SERVES: &'static str = model::arch::mistral5::ARCH;
+    const RESIDENCY: bool = false;
+
+    /// The row's chat template, for a model that carries none: a folder's header carries it.
+    const TEMPLATE: Option<&'static str> = Some(CHAT_TEMPLATE);
+
+    /// A checkpoint folder of a `mistral5` model ([`super::folder::open`]): its located header
+    /// (the tokenizer's keys, the chat template and the sampling defaults among them), tokenizer
+    /// and part source; a path that is not a directory is a GGUF split.
+    fn read_model(path: &Path) -> Result<Read, GateError> {
+        if !path.is_dir() {
+            return tiered::read_file(path);
+        }
+        let f = super::folder::open(path, model::arch::mistral5::ARCH)?;
+        Ok(Read {
+            split: f.header,
+            tokenizer: Some(f.tokenizer),
+            source: Some(f.source),
+        })
+    }
+
+    /// The rows of the prompt pass the load holds (`Body::cap`); `None` for a load that steps.
+    fn pass_rows(m: &GpuModel<Body>) -> Result<Option<usize>, GateError> {
+        let rows = m.body(NAME)?.cap();
+        Ok((rows > 1).then_some(rows))
+    }
+
+    fn accepts(arch: Arch) -> bool {
+        matches!(arch, Arch::Mistral5)
+    }
+
+    /// The model as the plan reads it at the session's pass rows (`app::arch::mistral5`): every
+    /// part the program does not run is refused by name.
+    fn read(split: &Split) -> Result<PlanInputs, PlacementError> {
+        plan_inputs(split, bloomery_gpu_mistral5::body::PASS_ROWS)
+    }
+
+    /// A context of no position or past the one the file trains is refused by name.
+    fn check_ctx(inputs: &PlanInputs, ctx: usize) -> Result<(), GateError> {
+        if ctx == 0 || ctx > inputs.hp.n_ctx {
+            return Err(format!(
+                "a context of {ctx} positions: the {} file trains {}",
+                Self::FAMILY,
+                inputs.hp.n_ctx
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The shipped router rank (`model::arch::mistral5::place::shipped_rank`) where the levers
+    /// name no rank and it orders exactly this model's routed blocks; the plan record's
+    /// `expert_rank` names it.
+    fn plan_levers(inputs: &PlanInputs, levers: &mut PlanLevers) -> Result<(), GateError> {
+        if levers.expert_rank.is_none() {
+            levers.expert_rank = shipped_rank(&inputs.model)?.map(std::sync::Arc::new);
+        }
+        Ok(())
+    }
+
+    fn register(args: &[String]) {
+        record::at_main_with_flags(NAME, record::BLOOMERY_SERVE_HYBRID, |flag| {
+            bloomery_gpu_gates::llama_launch::serve_option(args, flag)
+        });
+    }
+
+    fn listening() -> record::Record {
+        record::Record::new(&record::LISTENING_HYBRID)
+    }
+
+    fn load_record() -> record::Record {
+        record::Record::new(&record::LOAD_HYBRID)
+    }
+
+    /// The row's think span (`[THINK]`/`[/THINK]`): the description reads no reasoning format
+    /// from the file, so the seat names the one the row's template writes.
+    fn think_tags(_inputs: &PlanInputs) -> Result<Option<ThinkTags>, GateError> {
+        Ok(Some(tiered::think_tags_of(ReasoningFormat::MISTRAL)))
+    }
+}
+
+/// The warning a `--chat-template-file` that is not the row's own template gets, `None` for the
+/// row's own: the server keeps typed content parts and runs Mistral 5's request preparation only
+/// for the row's template (`serve::mistral5`), so another one would lose both with no error.
+fn template_warning(path: &str, source: &str) -> Option<String> {
+    (!owns_template(source)).then(|| {
+        format!(
+            "warning: --chat-template-file {path} is not the mistral5 row's template \
+             (models::mistral5::CHAT_TEMPLATE): the server flattens typed content parts, writes no \
+             response_format into [MODEL_SETTINGS] and sends tool-call arguments as text, a \
+             prompt the model was not trained on"
+        )
+    })
+}
+
+/// The `--chat-template-file` value in `args` (`--chat-template-file PATH` or `=PATH`).
+fn template_file(args: &[String]) -> Option<&str> {
+    const FLAG: &str = "--chat-template-file";
+    args.iter().enumerate().find_map(|(i, a)| {
+        if a == FLAG {
+            args.get(i + 1).map(String::as_str)
+        } else {
+            a.strip_prefix(FLAG).and_then(|v| v.strip_prefix('='))
+        }
+    })
+}
+
+/// Opens the Mistral 5 session and serves its one sequence by select and step; a chat template
+/// file that is not the row's own is named on stderr first ([`template_warning`]).
+pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateError> {
+    if let Some(path) = template_file(args) {
+        let source = std::fs::read_to_string(path)
+            .map_err(|e| format!("--chat-template-file {path}: {e}"))?;
+        if let Some(warning) = template_warning(path, &source) {
+            eprintln!("{warning}");
+        }
+    }
+    super::hybrid::run::<Mistral5>(args, side)
+}
+
+/// The seat's levers (unless `read_levers` is false) and flags, checked before the model is fetched
+/// ([`super::hybrid::check`]).
+pub fn check(
+    args: &[String],
+    read_levers: bool,
+) -> Result<
+    bloomery_gpu_gates::bind::CheckedSeat<impl bloomery_gpu_gates::bind::HoldsCache>,
+    GateError,
+> {
+    super::hybrid::check::<Mistral5>(args, read_levers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The row's own template passes silent; another is named, with the path.
+    #[test]
+    fn a_template_file_not_the_rows_is_named() {
+        assert_eq!(template_warning("own.jinja", CHAT_TEMPLATE), None);
+        let w = template_warning("other.jinja", "{{ messages }}").expect("named");
+        assert!(w.contains("--chat-template-file other.jinja"), "{w}");
+    }
+
+    /// Both spellings of the flag are read; none is `None`.
+    #[test]
+    fn the_template_file_flag_is_read_in_both_spellings() {
+        let args = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(
+            template_file(&args("-m x --chat-template-file t.jinja")),
+            Some("t.jinja")
+        );
+        assert_eq!(
+            template_file(&args("-m x --chat-template-file=t.jinja")),
+            Some("t.jinja")
+        );
+        assert_eq!(template_file(&args("-m x")), None);
+    }
+}

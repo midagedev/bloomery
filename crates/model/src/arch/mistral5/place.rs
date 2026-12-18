@@ -6,8 +6,9 @@
 //! budget holds them, in the common relu² leg's MXFP4 form) and the host tier, the token embedding
 //! on the host (a row a token, gathered). The body runs a prompt as passes of up to its pass rows
 //! (one row walks it as steps), so the inputs reserve the pass's rows ([`placed_reserve`]) and the
-//! indexer's score rows a position ([`PASS_SCORE_ROW`]); it serves no NVMe tier and hangs no expert
-//! tier card.
+//! indexer's score rows a position ([`PASS_SCORE_ROW`]). The body's host run is the common one, so
+//! the plan pages the host experts a short room cannot hold through the NVMe tier
+//! ([`place_hybrid::PlanInputs::with_nvme_tier`]); it hangs no expert tier card.
 //!
 //! The family ships the Nano's router rank ([`shipped_rank`]): where no rank is named, a load of
 //! the Nano keeps each block's hottest experts on the card instead of the id prefix.
@@ -64,7 +65,8 @@ pub fn plan_inputs(split: &Split, rows: usize) -> Result<PlanInputs, PlacementEr
     let hp = Hparams::read(split)?;
     Ok(PlanInputs::new("mistral5", hp, read.tensors, read.spec)?
         .with_prompt_reserve(placed_reserve(rows))
-        .with_position_scratch(PASS_SCORE_ROW * rows.max(1) as u64))
+        .with_position_scratch(PASS_SCORE_ROW * rows.max(1) as u64)
+        .with_nvme_tier())
 }
 
 /// The Nano's router rank as shipped: each of its 28 routed blocks' 512 experts, hottest first, by

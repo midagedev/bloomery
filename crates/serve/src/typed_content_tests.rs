@@ -144,3 +144,49 @@ fn the_mistral_5_template_defaults_to_its_preparation() {
     );
     assert!(state_of(LARGE4, None).preparation.is_none());
 }
+
+/// An assistant turn with no text and no tool call is the template's own refusal, which the server carries as a 400
+/// naming it: the template is mistral-common's (`models::mistral5::CHAT_TEMPLATE`), whose message validation has no
+/// such turn, and the server renders no other prompt than the one the model was trained on (a turn dropped or sent
+/// as another text would be a prompt nothing wrote). A tool call with no text, and a text with no call, are turns.
+///
+/// FAIL-first (2026-12-18, Spark): with the template's refusal removed the first loop does not refuse and is red.
+#[test]
+fn mistral_5_refuses_an_empty_assistant_turn_with_the_templates_own_words() {
+    let state = state_of(::models::mistral5::CHAT_TEMPLATE, None);
+    let chat = |assistant: Value| {
+        json!({"messages": [
+            {"role": "user", "content": "Run it."},
+            assistant,
+            {"role": "user", "content": "Go on."},
+        ]})
+    };
+    for empty in [
+        json!({"role": "assistant", "content": ""}),
+        json!({"role": "assistant", "content": null}),
+        json!({"role": "assistant", "content": []}),
+    ] {
+        let body = chat(empty.clone());
+        let err = render_chat(&state, body.as_object().expect("an object"))
+            .err()
+            .unwrap_or_else(|| panic!("{empty} rendered"));
+        assert_eq!(err.code, 400, "{empty}");
+        assert!(
+            err.message
+                .contains("Assistant message must have a string or a list of chunks"),
+            "{empty}: {}",
+            err.message
+        );
+    }
+    let text = prompt(
+        &state,
+        &chat(json!({"role": "assistant", "content": "Done."})),
+    );
+    assert!(text.contains("Done."), "{text}");
+    let call = json!({"role": "assistant", "content": "", "tool_calls": [{
+        "id": "call00001", "type": "function",
+        "function": {"name": "run", "arguments": "{\"cmd\": \"ls\"}"},
+    }]});
+    let text = prompt(&state, &chat(call));
+    assert!(text.contains("[TOOL_CALLS]run"), "{text}");
+}

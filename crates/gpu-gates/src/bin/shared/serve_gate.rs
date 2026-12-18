@@ -97,6 +97,13 @@ pub enum Cut {
     /// window of 128 positions, a compressor's block of 128), and the requests after it ask
     /// `CHECKPOINT_AFTER`: a restore that leaves one ring out answers differently.
     Checkpoint,
+    /// [`Cut::Checkpoint`]'s cut, on a body whose prompt pass is its steps' arithmetic only
+    /// within a band past a few rows (Mistral 5: `gate_mistral5_real`'s `PASS_LOGIT_MAX_ABS`):
+    /// the request on an empty slot feeds as one pass the positions the live slot decoded as
+    /// steps, so its ids part from the live slot's at the first near-tie. The clause keeps every
+    /// count of [`Cut::Checkpoint`] and prints the same-answer reading as information; the
+    /// seat's gate judges the answers against its band in a clause of its own.
+    CheckpointBand,
 }
 
 /// The tokens the chat request asks for at most, and the reasoning tokens the
@@ -371,6 +378,28 @@ pub fn served(c: &Clauses, dir: &Path) -> Result<bool, GateError> {
 
 /// [`served`] with the chat request `ask` says.
 pub fn served_with(c: &Clauses, dir: &Path, ask: Ask) -> Result<bool, GateError> {
+    served_with_more(
+        c,
+        dir,
+        ask,
+        true,
+        &mut |_: &dyn Fn(&str) -> String, _: &Path| Ok(true),
+    )
+}
+
+/// [`served_with`], and the seat's own clauses `more` on the same server after the shared ones,
+/// before it stops: `more` gets the server's URL maker and the server's directory, and returns
+/// whether its clauses held. `records_residency` says whether the seat resolves a residency word
+/// and prints its `residency lever` record (every seat but one whose body keeps every expert where
+/// the plan put it): true, the record is required; false, the experts stay put as under `off` and
+/// the log holding a record is a failure, so a seat that starts to resolve a word is noticed.
+pub fn served_with_more(
+    c: &Clauses,
+    dir: &Path,
+    ask: Ask,
+    records_residency: bool,
+    more: &mut dyn FnMut(&dyn Fn(&str) -> String, &Path) -> Result<bool, GateError>,
+) -> Result<bool, GateError> {
     let mut ok = true;
     let d = dir.join("serve");
     std::fs::create_dir_all(&d)?;
@@ -443,10 +472,21 @@ pub fn served_with(c: &Clauses, dir: &Path, ask: Ask) -> Result<bool, GateError>
         }
     }
     if tier::run_clause(PREFIX, Tag::SelfConsistency)? {
-        let lever = records
-            .one(&record::RESIDENCY_LEVER)?
-            .word("residency")?
-            .to_owned();
+        let lever = if records_residency {
+            records
+                .one(&record::RESIDENCY_LEVER)?
+                .word("residency")?
+                .to_owned()
+        } else {
+            if records.first(&record::RESIDENCY_LEVER)?.is_some() {
+                return Err(format!(
+                    "the {} seat is declared to resolve no residency, and its log holds a                      `residency lever` record",
+                    c.model
+                )
+                .into());
+            }
+            "off".to_owned()
+        };
         check(
             &mut ok,
             PREFIX,
@@ -454,6 +494,7 @@ pub fn served_with(c: &Clauses, dir: &Path, ask: Ask) -> Result<bool, GateError>
         );
     }
     ok &= saved_state_returns(c, &err_log, &url, &d)?;
+    ok &= more(&url, &d)?;
     println!("server stopped: {}", s.stop()?);
     ok &= card_bytes_hold_at_max_ctx(
         MAX_CTX,
@@ -748,7 +789,7 @@ fn live_slot_keeps_the_prefix(
     dir: &Path,
     lever: &str,
 ) -> Result<bool, GateError> {
-    let checkpointed = matches!(c.cut, Cut::Checkpoint);
+    let checkpointed = matches!(c.cut, Cut::Checkpoint | Cut::CheckpointBand);
     let (reply, after) = if checkpointed {
         (CHECKPOINT_REPLY, CHECKPOINT_AFTER)
     } else {
@@ -791,7 +832,11 @@ fn live_slot_keeps_the_prefix(
         format!("{PREFIX_TEXT} {Q1} {answer} {Q2}")
     };
     let ids2 = tokenized(url, &p2)?;
-    if matches!(c.cut, Cut::EveryPosition | Cut::Checkpoint) && common(&ids1, &ids2) < n1 as usize {
+    if matches!(
+        c.cut,
+        Cut::EveryPosition | Cut::Checkpoint | Cut::CheckpointBand
+    ) && common(&ids1, &ids2) < n1 as usize
+    {
         return Err(format!(
             "the first answer's text re-tokenizes into a seam inside the first prompt: the \
              second prompt shares {} of the first's {n1} ids, and the clause needs a question \
@@ -853,7 +898,7 @@ fn live_slot_keeps_the_prefix(
                 );
             }
         }
-        Cut::Checkpoint => {
+        Cut::Checkpoint | Cut::CheckpointBand => {
             // A prompt that shares less than any checkpoint holds starts the model over, and the
             // checkpoints above the cut go with it.
             let p3 = format!("{PREFIX_TEXT} {Q3}");
@@ -892,7 +937,17 @@ fn live_slot_keeps_the_prefix(
                     fresh3.tokens == third.tokens,
                     third.tokens.len()
                 );
-                holds &= same;
+                if matches!(c.cut, Cut::CheckpointBand) {
+                    println!(
+                        "prefix same answer (information): the body's pass is its steps' \
+                         arithmetic within a band only (Cut::CheckpointBand); the cache-off \
+                         runs kept {} and {} (want 0); the seat's gate judges the answers",
+                        fresh.cache_n, fresh3.cache_n
+                    );
+                    holds &= fresh.cache_n == 0 && fresh3.cache_n == 0;
+                } else {
+                    holds &= same;
+                }
             } else {
                 println!(
                     "prefix same answer: skipped, the server's residency lever record is \

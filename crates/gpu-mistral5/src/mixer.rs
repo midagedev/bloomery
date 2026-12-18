@@ -522,6 +522,21 @@ impl Mixers {
         &self.words
     }
 
+    /// What a checkpoint copies of the sequence: each GDP block's conv ring and recurrent state,
+    /// in block order, ring before state. The lane word stays 0 (one lane), the row states belong
+    /// to the last verify alone, and the attention caches are rows by position that a cut leaves
+    /// below the live count.
+    pub fn copied(&mut self) -> Vec<&mut DeviceBuffer<f32>> {
+        let mut out = Vec::new();
+        for l in self.layers.iter_mut().flatten() {
+            if let Layer::Gdp(g) = l {
+                out.push(&mut g.ring);
+                out.push(&mut g.state);
+            }
+        }
+        out
+    }
+
     /// Every sequence state back to a fresh sequence's: each GDP block's conv ring, recurrent
     /// state and lane word zeroed (position 0 continues a zero ring). The attention caches need
     /// nothing: a pass reads only the rows below its live count, which it wrote. Asynchronous.
@@ -558,6 +573,14 @@ impl Mixers {
             };
         }
         n + self.scratch_bytes()
+    }
+
+    /// The device bytes of the indexer's scores alone (`[rows][positions]` f32), a part of
+    /// [`Mixers::scratch_bytes`]: the plan counts them by the position (its position scratch,
+    /// `model::arch::mistral5::place::PASS_SCORE_ROW` a row), not in the pass's reserve.
+    #[must_use]
+    pub fn score_bytes(&self) -> usize {
+        self.s.ix.scores.num_bytes()
     }
 
     /// The device bytes of the passes' scratch alone (rows of up to [`Mixers::cap`], the
