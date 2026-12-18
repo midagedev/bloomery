@@ -34,19 +34,26 @@ Numerics contract ("path" in every manifest):
     kernels of the reference differ from it at bf16 noise only.
   * DSA attention: K and V rows through the fp8_ds_mla cache rule (pow2 scale per 128 values, REF
     sparse_mqa_fp8_cache.py:22-66), q in bf16, scores and softmax in fp32 (base 2), p rounded to bf16 for the PV
-    product, divided by the fp32 sum (REF sparse_mqa_triton.py:61-122, 218-301). The indexer is not modelled:
-    while a sequence is at most `dsa.topk` (2048) long the top-k list is every earlier row, so the output does not
-    depend on it; longer sequences stop with a named error.
+    product, divided by the fp32 sum (REF sparse_mqa_triton.py:61-122, 218-301). While a sequence is at most `dsa.topk`
+    (2048) long the top-k list is every earlier row, so the output does not depend on the indexer and this transcription
+    is used. Past 2048 positions (`--indexer auto`, the default) the layer runs through `idx_oracle.py`: the reference's
+    own indexer kernels, top-k kernel and listed-row attention kernels execute on the card (what runs and what is a port
+    is the docstring of that file and `idx.executes` in the manifest). `--indexer on` runs that path for every length
+    (a kernel self-check on short prompts: the lists are every row); `--indexer off` keeps the old named error past 2048.
+    The indexer's scores come from DeepGEMM's own sm120 kernel when it is built (`--idx-scorer auto|dg`, see README), else from an fp64
+    port of its semantics (`port`); with DeepGEMM built the port runs beside it and every layer and pass records the difference.
   * logits: `torch.mm(bf16 hidden, bf16 head^T, out_dtype=float32)` exactly as REF logits_processor.py:155-178.
 
 usage:
   dump_taps.py prompts OUT.json [--tekken PATH]        write the three prompt id lists
   dump_taps.py dump --model DIR --prompts P.json --out DIR [--which p8,p64,p300] [--steps 4]
                     [--streams auto|bf16|fp32] [--acts on|off] [--mid fp32|bf16] [--mutate NAME] [--all-pos-p8] [--feed-from DIR]
+                    [--indexer auto|on|off] [--no-big] [--idx-ref DIR] [--idx-work DIR] [--idx-deepgemm DIR] [--idx-scorer auto|dg|port]
   dump_taps.py stats --taps DIR --out FILE.json         router statistics from a dump's p300 pass
   dump_taps.py selfcheck --fork DIR --model DIR --taps DIR --prompts P.json --out FILE   the fork's own Triton kernels vs this code
   dump_taps.py compare A_DIR B_DIR [--which p8,..] [--sublayers N] [--passes K]   bit equality and first divergence
-Mutations (FAIL-first checks, never used for a published dump): nibble, shortcut_post, gdp_steps1, no_retention.
+Mutations (FAIL-first checks, never used for a published dump): nibble, shortcut_post, gdp_steps1, no_retention, and for the indexer
+(they change the taps only past 2048 positions): idx_heads (head weights dropped), idx_kscale (key scale read one exponent high), topk2047.
 """
 import argparse
 import hashlib
@@ -147,6 +154,12 @@ class Opts:
     acts = "on"  # MXFP8 activation quantization of the FP8 linears and routed experts
     mid = "fp32"  # routed experts' intermediate: fp32 (fused epilogue) or bf16 (fallback rounding point)
     mutate = None
+    indexer = "auto"  # DSA indexer + listed-row attention through idx_oracle.py: auto = past dsa.topk positions, on = always, off = never
+    big = True  # write the ws-only `<prompt>.idxbig.safetensors` (indexer inputs, ragged scores, attention rows of every row past topk)
+    idx_ref = "/root/chonk/oracle/idx/ref"
+    idx_work = "/root/chonk/oracle/idx/work"
+    idx_deepgemm = "/root/chonk/oracle/idx/deepgemm"
+    idx_scorer = "auto"
 
 
 def fma(a, b, c):
@@ -346,6 +359,9 @@ class Oracle:
         self.moe = m
         self.blocks = []
         self.fp8_off = {}
+        self.idx_fp8_off = {}  # kept apart from fp8_off so the manifests of dumps that never touch the indexer keep their numbers
+        self.idxref = None
+        self.idx_dg = []  # per layer and pass: DeepGEMM's scores against the port's (idx_oracle.IdxRef._dg_cross)
         t0 = time.time()
         for b in walk_pattern(self.pat):
             self.blocks.append(self._load_block(b))
@@ -393,6 +409,13 @@ class Oracle:
         else:
             b.wqkv = torch.cat([self._fp8(a + n) for n in ("wq", "wk", "wv")])
             b.wo = self._fp8(a + "wo")
+            ia = a + "indexer."  # REF indexer.py:570-640; wk and weights_proj are the one merged BF16 projection [128 + 4]
+            b.iq_ln_w, b.iq_ln_b = self._w(ia + "q_input_norm.weight"), self._w(ia + "q_input_norm.bias")
+            w, off = fp8_grid(self.f.get(ia + "wq_b.weight"), self.f.get(ia + "wq_b.qscale_weight"))
+            b.iq_wb = w
+            self.idx_fp8_off[ia + "wq_b"] = (w.numel(), off)
+            b.ikw = torch.cat([self._w(ia + "wk.weight"), self._w(ia + "weights_proj.weight")])
+            b.ik_ln_w, b.ik_ln_b = self._w(ia + "k_norm.weight"), self._w(ia + "k_norm.bias")
         fk, fi = d["fk"], d["fi"]
         if fk is not None:
             own = fi if fk == "-" else mi  # REF model.py:276-303 and the checkpoint's own tensor names
@@ -424,7 +447,7 @@ class Oracle:
                 st.append(dict(conv=torch.zeros(g["conv_kernel_size"] - 1, ch, dtype=BF16, device=DEV),
                                S=torch.zeros(g["n_v_heads"], g["v_head_dim"], g["qk_head_dim"], dtype=F32, device=DEV)))
             else:
-                st.append(dict(K=torch.zeros(0, 256, dtype=BF16, device=DEV), V=torch.zeros(0, 256, dtype=BF16, device=DEV)))
+                st.append(dict(K=torch.zeros(0, 256, dtype=BF16, device=DEV), V=torch.zeros(0, 256, dtype=BF16, device=DEV), I=None))
         return st
 
     # -- mixers ---------------------------------------------------------------------------------------
@@ -472,15 +495,31 @@ class Oracle:
         x = x * torch.rsqrt(var + self.eps) * b.o_norm.float().reshape(H, DV)
         return lin(x.reshape(T, H * DV).to(BF16), b.wo)
 
-    def dsa(self, b, xn, st, pos0):
+    def _idx(self):
+        """The reference-kernel side of the DSA layer (idx_oracle.py), built on first use."""
+        if self.idxref is None:
+            import idx_oracle
+
+            mut = Opts.mutate if Opts.mutate in ("idx_heads", "idx_kscale", "topk2047") else None
+            # REF transformers_utils/configs/mistral.py:604-615: `indexer_norm_eps` = dsa.norm_eps, both amax floors `or 0.0`.
+            self.idxref = idx_oracle.IdxRef(Opts.idx_ref, Opts.idx_work, extract, mutate=mut, q_floor=0.0, k_floor=0.0, eps=float(self.p["dsa"]["norm_eps"]),
+                                           deepgemm=Opts.idx_deepgemm, scorer=Opts.idx_scorer)
+            assert self.p["dsa"]["n_heads"] == idx_oracle.HEADS and self.p["dsa"]["head_dim"] == idx_oracle.HDIM and self.p["dsa"]["fp8_indexer"], "idx_oracle models 4 indexer heads x 128 with the FP8 indexer"
+        return self.idxref
+
+    def dsa(self, b, xn, st, pos0, taps=None):
         T = xn.shape[0]
         qkv = fp8_lin(xn, b.wqkv)
         q = qkv[:, :4096].reshape(T, 16, 256)
+        use_idx = Opts.indexer == "on" or (Opts.indexer == "auto" and pos0 + T > self.topk)
+        if Opts.indexer == "off" and pos0 + T > self.topk:
+            raise NotImplementedError(f"sequence length {pos0 + T} exceeds dsa.topk {self.topk} and --indexer off")
+        if use_idx:
+            with timed("dsa_indexer_and_listed_rows"):
+                return self._dsa_idx(b, xn, qkv, st, pos0, taps)
         st["K"] = torch.cat([st["K"], kv_qdq(qkv[:, 4096:4352])])
         st["V"] = torch.cat([st["V"], kv_qdq(qkv[:, 4352:])])
         L = st["K"].shape[0]
-        if L > self.topk:
-            raise NotImplementedError(f"sequence length {L} exceeds dsa.topk {self.topk}: the DSA indexer is not modelled by this oracle")
         s = torch.einsum("thd,ld->thl", q.float(), st["K"].float()) * float(np.float32((256**-0.5) * LOG2E))
         pos = torch.arange(pos0, pos0 + T, device=DEV)[:, None, None]
         s = s.masked_fill(torch.arange(L, device=DEV)[None, None, :] > pos, float("-inf"))
@@ -490,6 +529,32 @@ class Oracle:
         acc = torch.einsum("thl,ld->thd", p.to(BF16).float(), st["V"].float())
         o = (acc / den).to(BF16).reshape(T, 4096)
         return fp8_lin(o, b.wo)
+
+    def _dsa_idx(self, b, xn, qkv, st, pos0, taps):
+        """One DSA layer through the reference's indexer and listed-row kernels (idx_oracle.IdxRef.step). The sequence has to be
+        built through this path from position 0 (the index-key cache cannot be rebuilt from the transcription's K/V state)."""
+        import idx_oracle
+
+        ir = self._idx()
+        T = xn.shape[0]
+        if st["I"] is None:
+            assert pos0 == 0 and st["K"].shape[0] == 0, f"layer {b.mi}: the indexer cache starts at position 0, this pass starts at {pos0} with {st['K'].shape[0]} rows already through the transcription (use --indexer on)"
+            st["I"] = ir.new_cache()
+        assert st["I"]["L"] == pos0, f"layer {b.mi}: indexer cache holds {st['I']['L']} rows, this pass starts at {pos0}"
+        # REF indexer.py:657-668: LayerNorm of the (bf16, unquantized) mixer input feeds wq_b; wk and weights_proj read it as it is.
+        q_in = F.layer_norm(xn.to(BF16), (self.D,), b.iq_ln_w, b.iq_ln_b, ir.eps)
+        qi = fp8_lin(q_in, b.iq_wb).reshape(T, idx_oracle.HEADS, idx_oracle.HDIM).contiguous()
+        kw = lin(xn, b.ikw)
+        k_idx = kw[:, : idx_oracle.HDIM].contiguous()
+        w_idx = kw[:, idx_oracle.HDIM :].contiguous()
+        o, info = ir.step(st["I"], qi, k_idx, w_idx, b.ik_ln_w, b.ik_ln_b, qkv[:, :4096].reshape(T, 16, 256).contiguous(),
+                          qkv[:, 4096:4352].contiguous(), qkv[:, 4352:].contiguous(), pos0, self.topk)
+        st["I"]["L"] = pos0 + T
+        if info["dg"] is not None:
+            self.idx_dg.append(dict(layer=b.mi, **info["dg"]))
+        if taps is not None:
+            taps["idx"][b.mi] = idx_oracle.collect(info, xn.to(BF16), o, self.topk, pos0, T, big=Opts.big)
+        return fp8_lin(o.reshape(T, 4096), b.wo)
 
     # -- ffn ------------------------------------------------------------------------------------------
     def dense(self, xn, w1, w2):
@@ -545,7 +610,7 @@ class Oracle:
     def run(self, ids, pos0, st, all_pos=False):
         T = len(ids)
         x = self.emb[torch.as_tensor(ids)].to(DEV).to(self.sdt).unsqueeze(1).repeat(1, self.S, 1)  # REF model.py:796-798
-        taps = dict(resid={}, update={}, router_ids={}, router_w={}, router_margin={}, resid_all={})
+        taps = dict(resid={}, update={}, router_ids={}, router_w={}, router_margin={}, resid_all={}, idx={})
         mf = self.max_forget
 
         def tap(si, x, upd):
@@ -557,7 +622,7 @@ class Oracle:
         for bi, b in enumerate(self.blocks):
             mix_in = wide_read(x, b.a_read, b.attn_norm, self.eps)
             shortcut = wide_read(x, b.sc_read, b.sc_norm, self.eps) if b.fk == "E" else None
-            mo = self.gdp(b, mix_in, st[bi]) if b.mk == "M" else self.dsa(b, mix_in, st[bi], pos0)
+            mo = self.gdp(b, mix_in, st[bi]) if b.mk == "M" else self.dsa(b, mix_in, st[bi], pos0, taps)
             x = wide_write(x, mo.float(), b.a_write, b.a_ret, mf)
             tap(b.mi, x, mo)
             if b.fk is None:
@@ -596,14 +661,42 @@ def pack(taps, n_sub, prefix, out):
         out[f"{prefix}.resid_all.{si}"] = v.contiguous()
 
 
+def pack_idx(idx, prefix, out, big_out):
+    """The indexer taps of one pass: small ones into the pass's file, the ws-only arrays into the side file."""
+    for si, d in idx.items():
+        for k, v in d.items():
+            if k != "big":
+                out[f"{prefix}.idx.{si}.{k}"] = v.contiguous()
+        for k, v in (d.get("big") or {}).items():
+            big_out[f"{prefix}.idx.{si}.{k}"] = v.contiguous()
+
+
 def argmax_first(logits):
     return int((logits == logits.max()).nonzero()[0])
+
+
+def dg_summary(log):
+    """Per layer: the worst of DeepGEMM's scores against the fp64 port's over this prompt's passes, and the list overlap the reference
+    top-k kernel gets from the two (rows with more than topk keys)."""
+    out = {}
+    for r in log:
+        o = out.setdefault(str(r["layer"]), dict(passes=0, scores_rel_l2_max=0.0, scores_max_abs_over_max_max=0.0, list_overlap_min=1.0, rows_with_other_list=0, rows_over_kk=0))
+        o["passes"] += 1
+        o["scores_rel_l2_max"] = max(o["scores_rel_l2_max"], r["scores_rel_l2"])
+        o["scores_max_abs_over_max_max"] = max(o["scores_max_abs_over_max_max"], r["scores_max_abs_over_max"])
+        o["rows_over_kk"] += r["rows_over_kk"]
+        if r["rows_over_kk"]:
+            o["list_overlap_min"] = min(o["list_overlap_min"], r["list_overlap_min"])
+            o["rows_with_other_list"] += r["rows_with_other_list"]
+    return out
 
 
 def cmd_dump(a):
     from safetensors.torch import save_file
 
     Opts.acts, Opts.mid, Opts.mutate, Opts.timing, Opts.streams = a.acts, a.mid, a.mutate, a.timing, a.streams
+    Opts.indexer, Opts.big, Opts.idx_ref, Opts.idx_work = a.indexer, not a.no_big, a.idx_ref, a.idx_work
+    Opts.idx_deepgemm, Opts.idx_scorer = a.idx_deepgemm, a.idx_scorer
     prompts = json.loads(Path(a.prompts).read_text())
     o = Oracle(a.model)
     n_sub = o.p["n_layers"]
@@ -614,8 +707,9 @@ def cmd_dump(a):
         ids = pr["ids"]
         assert max(ids) < o.vocab, f"prompt {name} holds id {max(ids)} but the model's vocab is {o.vocab}"
         t0 = time.time()
+        dg0 = len(o.idx_dg)
         st = o.new_state()
-        out, gen, own = {}, [], []
+        out, big_out, gen, own = {}, {}, [], []
         forced = None
         if a.feed_from:  # teacher forcing: feed another dump's greedy tokens (mapped into this folder's vocab)
             from safetensors.torch import load_file
@@ -628,12 +722,14 @@ def cmd_dump(a):
         taps = o.run(ids, 0, st, all_pos=a.all_pos_p8 and name == "p8")
         o.log(f"[{name}] prompt pass T={len(ids)} {time.time()-t0:.1f} s" + (f" sections {dict((k, round(v, 2)) for k, v in TIMES.items())}" if Opts.timing else ""))
         pack(taps, n_sub, "pass0", out)
+        pack_idx(taps["idx"], "pass0", out, big_out)
         own.append(argmax_first(taps["logits"]))
         gen.append(forced[0] if forced else own[-1])
         for s in range(1, a.steps + 1):
             t1 = time.time()
             taps = o.run([gen[-1]], len(ids) + s - 1, st)
             pack(taps, n_sub, f"pass{s}", out)
+            pack_idx(taps["idx"], f"pass{s}", out, big_out)
             own.append(argmax_first(taps["logits"]))
             gen.append(forced[s] if forced else own[-1])
             o.log(f"[{name}] decode step {s}: fed {gen[-2]} -> argmax {own[-1]} {time.time()-t1:.1f} s")
@@ -641,16 +737,24 @@ def cmd_dump(a):
         out["argmax_ids"] = torch.tensor(own, dtype=torch.int32)  # this model's own argmax after each pass
         out["prompt_ids"] = torch.tensor(ids, dtype=torch.int32)
         save_file({k: v.contiguous() for k, v in out.items()}, str(outdir / f"{name}.safetensors"))
+        if big_out:
+            save_file(big_out, str(outdir / f"{name}.idxbig.safetensors"))
         man = dict(
             prompt=name, n_prompt=len(ids), gen_ids=gen, argmax_ids=own, teacher_forced=bool(forced), steps=a.steps, n_sublayers=n_sub, pattern=o.pat,
             moe_tags=[b.fi for b in o.blocks if b.fk == "E"], vocab=o.vocab,
             path=dict(streams=str(o.sdt).split(".")[1], streams_source=o.streams_source, acts=Opts.acts, mid=Opts.mid, mutate=Opts.mutate, kv_cache="fp8_ds_mla row rule (pow2 scale / 128), dequantized to bf16",
-                      gdp="exact fp32 recurrence", dsa_indexer="not modelled (L <= dsa.topk)", matmul="fp32 accumulate, TF32 off",
+                      gdp="exact fp32 recurrence",
+                      dsa_indexer=f"--indexer {Opts.indexer}: {'reference kernels (idx_oracle.py) at every length' if Opts.indexer == 'on' else 'reference kernels past dsa.topk positions, the transcription below (lists are every row)' if Opts.indexer == 'auto' else 'not modelled (named error past dsa.topk)'}", matmul="fp32 accumulate, TF32 off",
                       head="torch.mm(bf16, bf16, out_dtype=float32)"),
             fp8_off_grid={k: v for k, v in o.fp8_off.items() if v[1]},
             fp8_elements=sum(v[0] for v in o.fp8_off.values()), fp8_off_total=sum(v[1] for v in o.fp8_off.values()),
             torch=torch.__version__, device=torch.cuda.get_device_name(0),
             source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            idx=(dict(used=True, indexer=Opts.indexer, mutate=Opts.mutate, big=bool(big_out), idx_oracle_sha256=hashlib.sha256((Path(__file__).parent / "idx_oracle.py").read_bytes()).hexdigest(),
+                      ref_files_sha256=o.idxref.sha, executes=o.idxref.executes(), nondeterminism=o.idxref.NONDETERMINISM,
+                      scorer=("deepgemm" if o.idxref.dg is not None else "port"), deepgemm=o.idxref.dg_info, deepgemm_note=o.idxref.dg_note, dg_vs_port=dg_summary(o.idx_dg[dg0:]), idx_fp8_off_grid=o.idx_fp8_off, topk=o.topk, amax_floors=0.0, norm_eps=o.idxref.eps,
+                      dsa_sublayers=[b.mi for b in o.blocks if b.mk != "M"])
+                 if o.idxref is not None else dict(used=False, indexer=Opts.indexer)),
         )
         (outdir / f"{name}.json").write_text(json.dumps(man, indent=1))
         o.log(f"[{name}] wrote {outdir}/{name}.safetensors gen={gen}")
@@ -898,7 +1002,13 @@ def main():
     d.add_argument("--streams", choices=["auto", "bf16", "fp32"], default="auto", help="residual stream dtype; auto follows params.json residual_in_fp32 (absent = False = bf16, as the reference)")
     d.add_argument("--acts", choices=["on", "off"], default="on")
     d.add_argument("--mid", choices=["fp32", "bf16"], default="fp32")
-    d.add_argument("--mutate", choices=["nibble", "shortcut_post", "gdp_steps1", "no_retention"], default=None)
+    d.add_argument("--mutate", choices=["nibble", "shortcut_post", "gdp_steps1", "no_retention", "idx_heads", "idx_kscale", "topk2047"], default=None)
+    d.add_argument("--indexer", choices=["auto", "on", "off"], default="auto", help="auto: reference indexer kernels past dsa.topk positions; on: at every length; off: named error past dsa.topk")
+    d.add_argument("--no-big", action="store_true", help="skip the ws-only <prompt>.idxbig.safetensors (indexer inputs, ragged scores, attention of every row)")
+    d.add_argument("--idx-ref", default=Opts.idx_ref, help="dir holding the files of the fork that idx_oracle.py names (vllm/..., csrc/...)")
+    d.add_argument("--idx-work", default=Opts.idx_work, help="build dir of idx_oracle.py (extracted kernels, the nvcc output)")
+    d.add_argument("--idx-deepgemm", default=Opts.idx_deepgemm, help="DeepGEMM checkout with the extension built in place (idx_oracle.py; the README builds it)")
+    d.add_argument("--idx-scorer", choices=["auto", "dg", "port"], default=Opts.idx_scorer, help="auto: DeepGEMM's kernel when built, else the fp64 port; dg: DeepGEMM or a named error; port: the fp64 port only")
     d.add_argument("--all-pos-p8", action="store_true")
     d.add_argument("--timing", action="store_true", help="print per-section wall seconds of each prompt pass (adds card syncs)")
     d.add_argument("--feed-from", help="dump dir whose gen_ids are fed at the decode steps (cut folders map them through cut.json)")
