@@ -86,6 +86,7 @@ dependencies = [
  "bloomery-gpu-hy4",
  "bloomery-gpu-mimo2",
  "bloomery-gpu-minimaxm3",
+ "bloomery-gpu-mistral5",
  "bloomery-gpu-mistrallarge4",
  "bloomery-gpu-solar2",
  "bloomery-levers",
