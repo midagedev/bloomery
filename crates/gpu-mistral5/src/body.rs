@@ -861,7 +861,7 @@ impl Body {
                 body.mixers.set_keep(m - 1)?;
                 let walked = match body.placed.take() {
                     Some(mut p) => {
-                        let walked = placed::walk_pass((gpu, w), body, &mut p, (m, None));
+                        let walked = placed::walk_pass((gpu, w), body, &mut p, (m, pos, None));
                         body.placed = Some(p);
                         walked
                     }
