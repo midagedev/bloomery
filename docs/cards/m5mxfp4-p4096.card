@@ -5,7 +5,7 @@ question: does the placed Nano decode at the prepared copy's depth-4096 rate (re
   the folder itself is opened with each routed stack held in place?
 term: tg tok/s @ n=256 after a prompt of 4096 ids (the bench round's ptext.txt ids), generate_mistral5
   --placed --ctx 4608 on /models/NemoChonk-Nano-95B-A7B-Preview (the folder, no prepared copy), RTX 5090,
-  steps 2..256 of the stamped step lines; three loads
+  steps 1..255 (n=256 stamps steps 0..255; rate = 254 intervals over the stamps of steps 1 and 255) of the stamped step lines; three loads
 unit: tok/s
 predict: 92.0..95.5 tok/s
 condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card; no compute
