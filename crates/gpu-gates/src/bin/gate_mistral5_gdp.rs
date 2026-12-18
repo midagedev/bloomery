@@ -1,4 +1,4 @@
-//! GPU gate for the Gated DeltaProduct kernels (`bloomery_gpu::linear::gdp`) at Mistral 5 Nano's
+//! GPU gate for the Gated DeltaProduct kernels (`bloomery_gpu_mistral5::gdp`) at Mistral 5 Nano's
 //! `M` layer shape (dim 3,072, 24 heads, queries and keys 128 wide, values 64, three Householder
 //! updates a token, four conv taps), with no model file: one synthetic layer from fixed seeds,
 //! every weight a BF16 value, held to the host reference `model::arch::mistral5::gdp` (the f32
@@ -41,14 +41,14 @@ fn main() -> std::process::ExitCode {
 mod gate {
     use bloomery_gpu::gemm::Gemm32Kernels;
     use bloomery_gpu::linear::RING_ROWS;
-    use bloomery_gpu::linear::gdp::{
-        GDP_V, GdpConvArgs, GdpDeltaArgs, GdpKernels, GdpShape, L2_EPS,
-    };
     use bloomery_gpu::site::{self, SiteTy};
     use bloomery_gpu::weights::Weights;
     use bloomery_gpu::{Fault, FaultSite, Gpu};
     use bloomery_gpu_gates::{
         GateError, GateRng, checks_failed, no_local_depot, par_map, verdict, write_gguf,
+    };
+    use bloomery_gpu_mistral5::gdp::{
+        GDP_V, GdpConvArgs, GdpDeltaArgs, GdpKernels, GdpShape, L2_EPS,
     };
     use cuda_core::DeviceBuffer;
     use gguf::Split;

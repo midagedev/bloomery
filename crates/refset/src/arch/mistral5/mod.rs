@@ -1,0 +1,288 @@
+//! The Mistral 5 family (`mistral5`): the reference's taps, dumped by `tools/ref/mistral5/dump_taps.py` (the vLLM fork's own model
+//! code run in torch, [`DUMPER`]) and frozen here as tap sets. A set is a directory under [`crate::data_dir`]: one
+//! `<prompt>.safetensors` and its `<prompt>.json` a prompt, and a `MANIFEST.tsv` that states what the set was dumped from (`# model`,
+//! the folder's full path), the architecture (`# arch`), the dumper (`# build`), the path the dump ran (`# path`: the residual
+//! streams' dtype, the activation quantization, a mutation), and the sha256 of every file (`file\t<name>\t<sha256>`), closed by
+//! `# complete`. [`TapSet::open`] refuses a set whose manifest names another folder, architecture or dumper, or whose files moved.
+//! `tools/ref/mistral5/freeze-taps.sh` writes a set from a dump directory.
+//!
+//! A prompt's tensors (`dump_taps.py`'s README): `prompt_ids`, `gen_ids` (the ids each decode pass feeds, teacher-forced), then per
+//! pass `k` (0 is the prompt pass, 1..=4 one id each) `passK.resid` (`[sublayers][3][dim]`, the streams after each sublayer's write
+//! at the last position, bf16 values as f32), `passK.update` (`[sublayers][dim]`, what each sublayer wrote; an `E` sublayer's is
+//! the routed and shared sum), `passK.final_hidden`, `passK.logits`, `passK.top20_ids`, `passK.top20_val`, and for each `E`
+//! sublayer `s` `passK.router_ids.s`, `passK.router_w.s` (the weights the experts take, the routed scale applied) and
+//! `passK.router_margin.s` (the 10th key less the 11th) at every position of the pass.
+//!
+//! Two families: [`TAPS`], the cut fixture's own dumps ([`MODEL`]), which the body gate compares whole; and [`REAL`], the whole
+//! model's variant and mutant dumps ([`REAL_MODEL`]), whose first seven sublayers the cut reproduces bit for bit on the same ids (the
+//! oracle's `compare real cut --sublayers 7`: 15 rows, 0 mismatching), so a gate on the cut reads their sublayers 0..6.
+
+use std::path::{Path, PathBuf};
+
+use safetensors::Safetensors;
+
+use crate::RefError;
+use crate::family::{Build, Family, Identity};
+
+/// The architecture every set names in its `# arch` line.
+pub const ARCH: &str = "mistral5";
+
+/// The cut fixture every [`TAPS`] set is dumped from and the body gate loads: the first seven sublayers of the checkpoint
+/// (`M-M-M*E`), every expert, the vocabulary cut to the ids the prompts and their greedy continuations use (1,336).
+pub const MODEL: &str = "/models/fixtures/mistral5-cut";
+
+/// The checkpoint every [`REAL`] set is dumped from.
+pub const REAL_MODEL: &str = "/models/NemoChonk-Nano-95B-A7B-Preview";
+
+/// The dumper every set names: `dump_taps-` and the first 12 hex digits of the sha256 of `tools/ref/mistral5/dump_taps.py`, which
+/// each prompt's JSON records whole (`source_sha256`).
+// PIN(2026-12-18): the dumper the chonk oracle round ran (477ab1d2388258d34f42eb3696ab03e0594c33c69762afbe9b17fc7b094b5544). A
+// changed dumper writes new sets.
+pub const DUMPER: &str = "dump_taps-477ab1d23882";
+
+/// The cut's taps on the served path: bf16 streams, MXFP8 activation quantization on (p8, p64, p300).
+pub const CUT: &str = "ref_mistral5_cut";
+/// The whole model with activation quantization off (p8, p64, p300).
+pub const ACTS_OFF: &str = "ref_mistral5_acts_off";
+/// The whole model with one Householder step a token in place of three (p8, the prompt pass).
+pub const MUT_GDP_STEPS1: &str = "ref_mistral5_mut_gdp_steps1";
+/// The whole model with the MXFP4 experts' nibbles swapped (p8, the prompt pass).
+pub const MUT_NIBBLE: &str = "ref_mistral5_mut_nibble";
+/// The whole model with the wide residual's retention at 1 (p8, the prompt pass).
+pub const MUT_NO_RETENTION: &str = "ref_mistral5_mut_no_retention";
+/// The whole model with the `E` block's shortcut row read after the mixer instead of before it (p8, the prompt pass).
+pub const MUT_SHORTCUT_POST: &str = "ref_mistral5_mut_shortcut_post";
+
+/// The cut's prompts, in the order the dump writes them.
+pub const PROMPTS: &[&str] = &["p8", "p64", "p300"];
+
+/// [`MODEL`], as a family's `runs`.
+fn cut() -> Result<String, RefError> {
+    Ok(MODEL.to_string())
+}
+
+/// [`REAL_MODEL`], as a family's `runs`.
+fn real() -> Result<String, RefError> {
+    Ok(REAL_MODEL.to_string())
+}
+
+/// The cut fixture's taps, which the body gate compares whole.
+pub static TAPS: Family = Family {
+    name: "taps-mistral5",
+    sets: &[CUT],
+    resolve: None,
+    recipe: "bash tools/ref/mistral5/freeze-taps.sh",
+    identity: Identity::Taps,
+    arch: Some(ARCH),
+    build: Some(Build::Is(DUMPER)),
+    runs: Some(cut),
+    draft_runs: None,
+    consumers: &["gate-gpu-mistral5-body"],
+};
+
+/// The whole model's variant and mutant taps, whose sublayers 0..6 the body gate reads.
+pub static REAL: Family = Family {
+    name: "taps-mistral5-real",
+    sets: &[
+        ACTS_OFF,
+        MUT_GDP_STEPS1,
+        MUT_NIBBLE,
+        MUT_NO_RETENTION,
+        MUT_SHORTCUT_POST,
+    ],
+    resolve: None,
+    recipe: "bash tools/ref/mistral5/freeze-taps.sh",
+    identity: Identity::Taps,
+    arch: Some(ARCH),
+    build: Some(Build::Is(DUMPER)),
+    runs: Some(real),
+    draft_runs: None,
+    consumers: &["gate-gpu-mistral5-body"],
+};
+
+/// The architecture's families, in the order `refset-check` lists them.
+pub static FAMILIES: &[&Family] = &[&TAPS, &REAL];
+
+/// A tap set's `MANIFEST.tsv`, checked against its family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapSet {
+    /// The set's directory.
+    pub dir: PathBuf,
+    /// `# model`.
+    pub model: Option<String>,
+    /// `# arch`.
+    pub arch: Option<String>,
+    /// `# build`.
+    pub build: Option<String>,
+    /// `# path`: the dump's path (`streams=… acts=… mutate=…`).
+    pub path: Option<String>,
+    /// `file` rows: name and sha256.
+    pub files: Vec<(String, String)>,
+    /// Whether `# complete` closed the manifest.
+    pub complete: bool,
+}
+
+impl TapSet {
+    /// The manifest of the set at `dir`, read with no check. A line that is no header, no `file` row and not blank is refused by
+    /// name.
+    pub fn read(dir: &Path) -> Result<TapSet, RefError> {
+        let at = dir.join("MANIFEST.tsv");
+        let text = std::fs::read_to_string(&at).map_err(|e| RefError::Missing {
+            path: at.clone(),
+            what: format!("a tap set's manifest ({e})"),
+        })?;
+        let mut set = TapSet {
+            dir: dir.to_path_buf(),
+            model: None,
+            arch: None,
+            build: None,
+            path: None,
+            files: Vec::new(),
+            complete: false,
+        };
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let malformed = || RefError::Malformed {
+                at: at.display().to_string(),
+                what: format!("a line that is no header and no file row: {line:?}"),
+            };
+            if line == "# complete" {
+                set.complete = true;
+                continue;
+            }
+            if let Some(head) = line.strip_prefix("# ") {
+                let (key, value) = head.split_once('\t').ok_or_else(malformed)?;
+                let slot = match key {
+                    "model" => &mut set.model,
+                    "arch" => &mut set.arch,
+                    "build" => &mut set.build,
+                    "path" => &mut set.path,
+                    _ => continue,
+                };
+                *slot = Some(value.to_string());
+                continue;
+            }
+            match line.split('\t').collect::<Vec<_>>()[..] {
+                ["file", name, sha] if sha.len() == 64 && !name.contains('/') => {
+                    set.files.push((name.to_string(), sha.to_string()));
+                }
+                _ => return Err(malformed()),
+            }
+        }
+        Ok(set)
+    }
+
+    /// The set at `dir` checked against `family` ([`Identity::Taps`]): closed by `# complete`, the folder, architecture and dumper
+    /// the family pins, and every file it lists present with its sha256.
+    pub fn open(dir: &Path, family: &Family) -> Result<TapSet, RefError> {
+        let set = TapSet::read(dir)?;
+        if !set.complete {
+            return Err(RefError::Unfinished {
+                set: dir.display().to_string(),
+            });
+        }
+        family.check_file(dir, "# model", set.model.as_deref())?;
+        family.check_arch(dir, set.arch.as_deref())?;
+        family.check_build(dir, set.build.as_deref())?;
+        if set.files.is_empty() {
+            return Err(RefError::Malformed {
+                at: dir.join("MANIFEST.tsv").display().to_string(),
+                what: "a tap set that lists no file".to_string(),
+            });
+        }
+        for (name, want) in &set.files {
+            let path = dir.join(name);
+            let got = gguf::digest::sha256_file(&path).map_err(|e| RefError::Missing {
+                path: path.clone(),
+                what: format!("a file the manifest lists ({e})"),
+            })?;
+            if &got != want {
+                return Err(RefError::Malformed {
+                    at: path.display().to_string(),
+                    what: format!("sha256 {got}; the manifest froze {want}"),
+                });
+            }
+        }
+        Ok(set)
+    }
+
+    /// The set `name` of `family` under [`crate::data_dir`], checked ([`TapSet::open`]).
+    pub fn named(family: &Family, name: &str) -> Result<TapSet, RefError> {
+        TapSet::open(&family.path(name), family)
+    }
+
+    /// The tensors of prompt `prompt` (`<prompt>.safetensors`, a file the manifest lists).
+    pub fn prompt(&self, prompt: &str) -> Result<Prompt, RefError> {
+        let name = format!("{prompt}.safetensors");
+        if !self.files.iter().any(|(f, _)| *f == name) {
+            return Err(RefError::Missing {
+                path: self.dir.join(&name),
+                what: "a prompt the set's manifest does not list".to_string(),
+            });
+        }
+        let path = self.dir.join(&name);
+        let st = Safetensors::open(&path).map_err(|e| RefError::Malformed {
+            at: path.display().to_string(),
+            what: e.to_string(),
+        })?;
+        Ok(Prompt { path, st })
+    }
+}
+
+/// One prompt's tensors.
+pub struct Prompt {
+    path: PathBuf,
+    st: Safetensors,
+}
+
+impl Prompt {
+    fn bytes(&self, name: &str, dtype: &str) -> Result<Vec<[u8; 4]>, RefError> {
+        let raw = self.st.raw(name).map_err(|e| RefError::Missing {
+            path: self.path.clone(),
+            what: format!("the tensor {name} ({e})"),
+        })?;
+        if raw.dtype.name() != dtype {
+            return Err(RefError::Malformed {
+                at: format!("{}:{name}", self.path.display()),
+                what: format!("{}; the reader takes {dtype}", raw.dtype.name()),
+            });
+        }
+        Ok(raw.bytes.as_chunks::<4>().0.to_vec())
+    }
+
+    /// The f32 tensor `name`.
+    pub fn f32s(&self, name: &str) -> Result<Vec<f32>, RefError> {
+        Ok(self
+            .bytes(name, "F32")?
+            .into_iter()
+            .map(f32::from_le_bytes)
+            .collect())
+    }
+
+    /// The i32 tensor `name`.
+    pub fn i32s(&self, name: &str) -> Result<Vec<i32>, RefError> {
+        Ok(self
+            .bytes(name, "I32")?
+            .into_iter()
+            .map(i32::from_le_bytes)
+            .collect())
+    }
+
+    /// The i32 tensor `name` as ids, a negative one refused by name.
+    pub fn ids(&self, name: &str) -> Result<Vec<u32>, RefError> {
+        self.i32s(name)?
+            .into_iter()
+            .map(|v| {
+                u32::try_from(v).map_err(|_| RefError::Malformed {
+                    at: format!("{}:{name}", self.path.display()),
+                    what: format!("the id {v}"),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the prompt holds the tensor `name`.
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
+        self.st.entry(name).is_some()
+    }
+}

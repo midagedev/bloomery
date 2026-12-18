@@ -386,7 +386,11 @@ dependencies = [
 name = "bloomery-gpu-mistral5"
 version = "0.1.0"
 dependencies = [
+ "bloomery-chain",
+ "bloomery-gguf",
  "bloomery-gpu",
+ "bloomery-levers",
+ "bloomery-model",
  "cuda-core",
  "cuda-device",
  "cuda-host",

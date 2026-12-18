@@ -9,13 +9,19 @@
 //!   the routed norm in one launch, over the card's rows and a host tier's);
 //! - [`lin`]: a dense projection by the name of its resident weight (the common sites);
 //! - [`block`]: the block program, the mixer slot ([`block::Mixer`]) and the early hand-off of the
-//!   routed branch's inputs ([`block::Program::routed_inputs`]).
+//!   routed branch's inputs ([`block::Program::routed_inputs`]);
+//! - [`mixer`]: the GDP and DSA attention mixers with their sequence state and the pass's words;
+//! - [`body`]: the whole model on one card, its load, step, prompt pass and reset
+//!   ([`body::Body`], a `ChainBody`).
 //!
 //! The router (`route_body::sigmoid_keyed_512_10`), the experts' card leg with the clamped square
 //! (`card_leg::Relu2Leg::enqueue_clamped`) and the dense sites are `bloomery-gpu`'s. The host
 //! reference every launch answers to is `model::arch::mistral5`.
 
 pub mod block;
+pub mod body;
+pub mod gdp;
 pub mod lin;
+pub mod mixer;
 pub mod moe;
 pub mod wide;

@@ -764,7 +764,7 @@ required-features = ["gpu"]
 
 [[bin]]
 name = "gate_mistral5_gdp"
-required-features = ["gpu"]
+required-features = ["mistral5"]
 
 [[bin]]
 name = "gate_qwen3_dspark"
@@ -1264,3 +1264,17 @@ required-features = ["deepseek41", "ergo"]
 name = "gate_mistral5_block"
 required-features = ["mistral5"]
 # --- end mistral5-block ---
+
+# --- mistral5-body (round chonk-body) ---
+# The whole Mistral 5 model on one card (bloomery-gpu-mistral5's Body) against the reference's frozen taps of the cut fixture
+# (refset taps-mistral5): the prompt pass, four decode steps, the captured graph, teacher-forced routes, FAIL-first on the
+# reference's mutants and a dropped state carry. Fixture tier only.
+[[bin]]
+name = "gate_mistral5_body"
+required-features = ["mistral5", "hf"]
+# generate_mistral5: a Mistral 5 checkpoint folder whole on one card, the prompt as the body's passes and greedy steps by
+# the captured graph, one stamped line a step (the timing runners' BLOOMERY_DECODE_BIN arm).
+[[bin]]
+name = "generate_mistral5"
+required-features = ["mistral5", "hf"]
+# --- end mistral5-body ---

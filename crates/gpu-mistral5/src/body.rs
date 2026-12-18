@@ -1,0 +1,721 @@
+//! The whole Mistral 5 model on one card: the load ([`Body::open`]), the decode step and the
+//! prompt pass ([`Body::enqueue_pass`]) and the sequence state, as a [`ChainBody`] the shared
+//! skeleton captures and replays.
+//!
+//! The load reads every tensor of the file or folder onto the card. The GDP projections, the
+//! latent projections, the indexer's key and weight projections, the embedding and the head stay
+//! in their stored BF16 words (`Bf16Raw`: two bytes a weight, which the BF16 site, embedding and
+//! head kernels read); the router's gate widens to the F32 its launch reads; the MXFP8 sites load
+//! in their planes; the routed MXFP4 stacks in the file's blocks, the common leg's form. Three
+//! joins then stack the projections that read one input into one weight (`q | k | v | z | beta |
+//! decay` of a GDP block; `wq | wk | wv` and the indexer's `wk | weights_proj` of an attention
+//! block), so each is one launch; the joins move the rows, the resident bytes are unchanged.
+//!
+//! A pass of `m` rows (`1..=cap`): the host writes the pass's words ([`Mixers::fill_words`]: ids,
+//! positions, live and listed key counts) in one upload, then one launch looks the embedding rows
+//! up, and every block runs as the block program's pieces in stream order: front, card experts
+//! (an `E` block), mixer, back, join (an `E` block); then the readout, and the head on the last
+//! row. The experts run before the mixer: their inputs are complete after the front, so a host
+//! expert tier that replaces the card leg starts under the mixer. A [`Probe`] (the verification
+//! side's) sees the routes after each `E` front, may overwrite them, and sees each sublayer once
+//! its write is in the streams.
+
+use bloomery_gpu::folder::Model;
+use bloomery_gpu::head::{Head, HeadNorm};
+use bloomery_gpu::model::{CardBytes, ChainBody, NoHost, Resident};
+use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
+use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace;
+use bloomery_gpu::weights::Weights;
+use bloomery_gpu::{Gpu, GpuError, GpuModel, PinnedStage, Pitched, Window, dtod_2d, to_host};
+use cuda_core::{CudaStream, DeviceBuffer};
+use gguf::{GgmlType, TensorInfo};
+use model::arch::Arch;
+use model::arch::mistral5::hparams::Hparams;
+use model::arch::mistral5::names;
+use model::arch::mistral5::spec::{Ffn, Mixer as MixerKind};
+use model::placement::{CardFormat, accepts};
+use std::ops::Range;
+
+use crate::block::{BlockIn, FfnIn, FfnSites, MoeSites, Program, ReaderIn, WriterIn};
+use crate::mixer::{
+    CONV_TAPS, Dims, INDEX_DIM, LayerIn, MixerCall, Mixers, WordsAt, attn_qkv, gdp_in, gdp_shape,
+    indexer_kw,
+};
+use crate::moe::{MoeSpec, N_EXPERT, N_USED};
+use crate::wide::WideSpec;
+
+/// What this file's errors name.
+const WHAT: &str = "mistral5::Body";
+
+/// Rows a prompt pass takes at once unless the open names another count.
+pub const PASS_ROWS: usize = 256;
+
+/// The input of one decode step.
+#[derive(Clone, Copy, Debug)]
+pub struct StepIn {
+    pub token: u32,
+    pub pos: u32,
+}
+
+/// What a verification side sees of a pass: the routes of each `E` block after its front (which
+/// it may overwrite, [`Program::routes_mut`]), and each sublayer once its write is in the streams
+/// (its update still in its rows, [`Program::taps`]). A blocking read here is the caller's.
+pub trait Probe {
+    /// Block `b`'s routes, its `E` sublayer `sub`'s, before its card experts read them.
+    fn routed(
+        &mut self,
+        gpu: &Gpu,
+        prog: &mut Program,
+        b: usize,
+        sub: usize,
+    ) -> Result<(), GpuError>;
+    /// Sublayer `sub`'s write is in the streams; its update rows are `update`.
+    fn written(
+        &mut self,
+        gpu: &Gpu,
+        prog: &Program,
+        sub: usize,
+        update: Update,
+    ) -> Result<(), GpuError>;
+}
+
+/// Where a sublayer's update stands when its write is in the streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Update {
+    /// A mixer's output ([`crate::block::Taps::mixer_out`]).
+    Mixer,
+    /// The dense FFN's output ([`crate::block::Taps::upd`]).
+    Dense,
+    /// The routed output plus the shared expert's ([`crate::block::Taps::upd`] + `extra`).
+    Moe,
+}
+
+/// One block as the pass walks it.
+#[derive(Clone, Copy, Debug)]
+struct Walk {
+    moe: bool,
+    ffn: bool,
+    mixer_at: usize,
+    ffn_at: Option<usize>,
+}
+
+/// The card's program of the whole model.
+pub struct Body {
+    prog: Program,
+    mixers: Mixers,
+    q38: Q38Kernels,
+    stage: PinnedStage<u32>,
+    emb: DeviceBuffer<f32>,
+    emb_pos: DeviceBuffer<u32>,
+    emb_nk: DeviceBuffer<u32>,
+    walk: Vec<Walk>,
+    dim: usize,
+    eps: f32,
+    /// The position the sequence state stands at.
+    held: u32,
+}
+
+/// The card format of the file tensor `t` (module doc).
+fn card_of(t: &TensorInfo) -> Option<CardFormat> {
+    if t.name.ends_with("_exps.weight") {
+        return Some(accepts::leg_card_format(t.ty));
+    }
+    if t.ty != GgmlType::BF16 {
+        return None;
+    }
+    let raw = t.name == names::token_embd()
+        || t.name == names::output()
+        || t.name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split_once('.'))
+            .is_some_and(|(_, stem)| RAW_STEMS.contains(&stem));
+    raw.then_some(CardFormat::Bf16Raw)
+}
+
+/// The BF16 stems the card reads in their stored words; every other BF16 tensor (the router's
+/// gate) widens to F32.
+const RAW_STEMS: [&str; 11] = [
+    names::GDP_Q,
+    names::GDP_K,
+    names::GDP_V,
+    names::GDP_Z,
+    names::GDP_OUT,
+    names::GDP_DECAY,
+    names::GDP_BETA,
+    names::INDEXER_K,
+    names::INDEXER_W,
+    names::FFN_LATENT_DOWN,
+    names::FFN_LATENT_UP,
+];
+
+/// One block's host vectors, read back from the card once at load.
+struct Vecs {
+    attn_norm: Vec<f32>,
+    attn_read: Vec<f32>,
+    attn_write: Vec<f32>,
+    attn_keep: Vec<f32>,
+    ffn: Option<FfnVecs>,
+}
+
+struct FfnVecs {
+    norm: Vec<f32>,
+    read: Vec<f32>,
+    write: Vec<f32>,
+    keep: Vec<f32>,
+    moe: Option<MoeVecs>,
+}
+
+struct MoeVecs {
+    short_norm: Vec<f32>,
+    short_read: Vec<f32>,
+    bias: Vec<f32>,
+    latent_norm: Vec<f32>,
+}
+
+/// The block's names of a stem.
+fn blk(b: usize, stem: &str) -> String {
+    names::block_tensor(b, stem)
+}
+
+impl Body {
+    /// The model `model` (a GGUF split or a checkpoint folder) whole on `gpu`'s card, with state
+    /// for `ctx` positions and prompt passes of up to `rows` rows. Refused by name: a context of
+    /// 0 or past the file's, a split of several shards, a geometry the card kernels have none
+    /// for, a tensor the header lacks.
+    pub fn open(
+        gpu: Gpu,
+        model: impl Into<Model>,
+        ctx: usize,
+        rows: usize,
+    ) -> Result<GpuModel<Body>, GpuError> {
+        let (file, origin) = model.into().into_whole();
+        let hp = Hparams::read(&file).map_err(|e| GpuError::plan(WHAT, e))?;
+        if ctx == 0 || ctx > hp.n_ctx || rows == 0 {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a context of {ctx} positions and passes of {rows} rows; the file trains {}",
+                    hp.n_ctx
+                ),
+            ));
+        }
+        let stream = gpu.stream();
+        let mut w = match origin.bytes() {
+            CardBytes::Parts(parts) => parts.load_whole(stream, &card_of)?,
+            CardBytes::File => Weights::load_where_as(stream, &file, |_| true, &card_of)?,
+        };
+        let body = Body::load(&gpu, &mut w, &hp, (ctx, rows))?;
+        let head = Head::of(&gpu, &w, body.eps, HeadNorm::Mixed)?;
+        Ok(GpuModel::new(Resident {
+            gpu,
+            weights: w,
+            body,
+            head: Some(head),
+            ctx_max: ctx,
+        }))
+    }
+
+    /// The body over the loaded weights `w`: the joins, the small vectors read back, the block
+    /// program, the mixers and the pass's rows. Load-time only.
+    fn load(
+        gpu: &Gpu,
+        w: &mut Weights,
+        hp: &Hparams,
+        (ctx, cap): (usize, usize),
+    ) -> Result<Body, GpuError> {
+        let stream = gpu.stream();
+        let d = hp.n_embd;
+        if hp.gdp.n_qk_heads != hp.gdp.n_v_heads || hp.gdp.conv_kernel != CONV_TAPS {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "GDP heads {} / {} and a {}-tap conv; the card runs equal heads and {CONV_TAPS} taps",
+                    hp.gdp.n_qk_heads, hp.gdp.n_v_heads, hp.gdp.conv_kernel
+                ),
+            ));
+        }
+        if hp.attn.n_kv != 1
+            || hp.attn.head_dim != bloomery_gpu::flash_gqa::HEAD_256
+            || hp.attn.n_head != crate::mixer::ATTN_HEADS
+            || hp.attn.indexer.dim != INDEX_DIM
+            || hp.attn.indexer.n_head != bloomery_gpu::indexer_fp8::HEADS_M5
+        {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "attention of {} heads of {} on {} key heads, an indexer of {} heads of {}; the \
+                     card runs 16 of 256 on 1, and 4 of 128",
+                    hp.attn.n_head,
+                    hp.attn.head_dim,
+                    hp.attn.n_kv,
+                    hp.attn.indexer.n_head,
+                    hp.attn.indexer.dim
+                ),
+            ));
+        }
+        if hp.moe.n_expert != N_EXPERT || hp.moe.top_k != N_USED {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{} experts, {} a token; the router runs {N_EXPERT} and {N_USED}",
+                    hp.moe.n_expert, hp.moe.top_k
+                ),
+            ));
+        }
+        let shape = gdp_shape(
+            hp.gdp.n_v_heads,
+            (hp.gdp.qk_dim, hp.gdp.v_dim),
+            hp.gdp.steps,
+        )?;
+        let host = |w: &Weights, name: &str| -> Result<Vec<f32>, GpuError> {
+            to_host(stream, w.f32_buf(WHAT, name)?)
+        };
+        let blocks = hp.layout.blocks();
+        let mut vecs = Vec::with_capacity(blocks.len());
+        let mut layers = Vec::with_capacity(blocks.len());
+        let mut walk = Vec::with_capacity(blocks.len());
+        for (b, block) in blocks.iter().enumerate() {
+            let layer = match block.mixer {
+                MixerKind::Gdp => {
+                    let parts = [
+                        names::GDP_Q,
+                        names::GDP_K,
+                        names::GDP_V,
+                        names::GDP_Z,
+                        names::GDP_BETA,
+                        names::GDP_DECAY,
+                    ]
+                    .map(|s| blk(b, s));
+                    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                    w.join_rows(stream, &refs, gdp_in(b))?;
+                    let mut conv_w = host(w, &blk(b, names::GDP_Q_CONV))?;
+                    conv_w.extend(host(w, &blk(b, names::GDP_K_CONV))?);
+                    conv_w.extend(host(w, &blk(b, names::GDP_V_CONV))?);
+                    LayerIn::Gdp {
+                        w_in: gdp_in(b),
+                        w_out: blk(b, names::GDP_OUT),
+                        conv_w,
+                        dt_bias: host(w, &blk(b, names::GDP_DT_BIAS))?,
+                        ssm_a: host(w, &blk(b, names::GDP_A_LOG))?
+                            .iter()
+                            .map(|a| -a.exp())
+                            .collect(),
+                        gain: host(w, &blk(b, names::GDP_OUT_NORM))?,
+                    }
+                }
+                MixerKind::Dsa => {
+                    let qkv = [names::ATTN_Q, names::ATTN_K, names::ATTN_V].map(|s| blk(b, s));
+                    let refs: Vec<&str> = qkv.iter().map(String::as_str).collect();
+                    w.join_rows(stream, &refs, attn_qkv(b))?;
+                    let kw = [names::INDEXER_K, names::INDEXER_W].map(|s| blk(b, s));
+                    let refs: Vec<&str> = kw.iter().map(String::as_str).collect();
+                    w.join_rows(stream, &refs, indexer_kw(b))?;
+                    LayerIn::Attn {
+                        qkv: attn_qkv(b),
+                        ikw: indexer_kw(b),
+                        wq_b: blk(b, names::INDEXER_Q_B),
+                        wo: blk(b, names::ATTN_OUTPUT),
+                        q_norm: [
+                            host(w, &blk(b, names::INDEXER_Q_NORM))?,
+                            host(w, &blk(b, names::INDEXER_Q_NORM_B))?,
+                        ],
+                        k_norm: [
+                            host(w, &blk(b, names::INDEXER_K_NORM))?,
+                            host(w, &blk(b, names::INDEXER_K_NORM_B))?,
+                        ],
+                    }
+                }
+            };
+            layers.push(Some(layer));
+            let ffn = match block.ffn {
+                Ffn::None => None,
+                Ffn::Dense | Ffn::Moe => Some(FfnVecs {
+                    norm: host(w, &blk(b, names::FFN_NORM))?,
+                    read: host(w, &blk(b, names::FFN_CONN_READ))?,
+                    write: host(w, &blk(b, names::FFN_CONN_WRITE))?,
+                    keep: host(w, &blk(b, names::FFN_CONN_KEEP))?,
+                    moe: if block.ffn == Ffn::Moe {
+                        Some(MoeVecs {
+                            short_norm: host(w, &blk(b, names::SHORTCUT_NORM))?,
+                            short_read: host(w, &blk(b, names::SHORTCUT_CONN_READ))?,
+                            bias: host(w, &blk(b, names::EXP_PROBS_B))?,
+                            latent_norm: host(w, &blk(b, names::FFN_LATENT_NORM))?,
+                        })
+                    } else {
+                        None
+                    },
+                }),
+            };
+            vecs.push(Vecs {
+                attn_norm: host(w, &blk(b, names::ATTN_NORM))?,
+                attn_read: host(w, &blk(b, names::ATTN_CONN_READ))?,
+                attn_write: host(w, &blk(b, names::ATTN_CONN_WRITE))?,
+                attn_keep: host(w, &blk(b, names::ATTN_CONN_KEEP))?,
+                ffn,
+            });
+            walk.push(Walk {
+                moe: block.ffn == Ffn::Moe,
+                ffn: block.ffn != Ffn::None,
+                mixer_at: block.mixer_at,
+                ffn_at: block.ffn_at,
+            });
+        }
+        let sites: Vec<[String; 8]> = (0..blocks.len())
+            .map(|b| {
+                [
+                    names::FFN_UP,
+                    names::FFN_DOWN,
+                    names::FFN_GATE_INP,
+                    names::FFN_LATENT_DOWN,
+                    names::FFN_UP_EXPS,
+                    names::FFN_DOWN_EXPS,
+                    names::FFN_LATENT_UP,
+                    names::FFN_UP_SHEXP,
+                ]
+                .map(|s| blk(b, s))
+            })
+            .collect();
+        let shexp_down: Vec<String> = (0..blocks.len())
+            .map(|b| blk(b, names::FFN_DOWN_SHEXP))
+            .collect();
+        let block_ins: Vec<BlockIn<'_>> = vecs
+            .iter()
+            .enumerate()
+            .map(|(b, v)| {
+                let s = &sites[b];
+                BlockIn {
+                    attn_reader: ReaderIn {
+                        read_logit: &v.attn_read,
+                        norm: &v.attn_norm,
+                    },
+                    attn_writer: WriterIn {
+                        write_logit: &v.attn_write,
+                        retention_logit: &v.attn_keep,
+                    },
+                    ffn: v.ffn.as_ref().map(|f| FfnIn {
+                        reader: ReaderIn {
+                            read_logit: &f.read,
+                            norm: &f.norm,
+                        },
+                        writer: WriterIn {
+                            write_logit: &f.write,
+                            retention_logit: &f.keep,
+                        },
+                        sites: match &f.moe {
+                            None => FfnSites::Dense {
+                                w: [&s[0], &s[1]],
+                                ff: hp.dense_ff,
+                            },
+                            Some(m) => FfnSites::Moe(MoeSites {
+                                shortcut: ReaderIn {
+                                    read_logit: &m.short_read,
+                                    norm: &m.short_norm,
+                                },
+                                gate: &s[2],
+                                bias: &m.bias,
+                                down_proj: &s[3],
+                                experts: [&s[4], &s[5]],
+                                norm: &m.latent_norm,
+                                up_proj: &s[6],
+                                shared: [&s[7], &shexp_down[b]],
+                            }),
+                        },
+                    }),
+                }
+            })
+            .collect();
+        let out_read = host(w, &names::output_conn_read())?;
+        let out_norm = host(w, &names::output_norm())?;
+        let wide = WideSpec {
+            dim: d,
+            streams: hp.wide.streams,
+            eps: hp.rms_eps,
+            max_forget: hp.wide.max_forget,
+            // Nano's streams are bf16 (no `residual_in_fp32` in its config).
+            bf16: true,
+        };
+        let moe = MoeSpec {
+            latent: hp.moe.latent,
+            expert_ff: hp.moe.ff,
+            shared_ff: hp.moe.shared_ff,
+            routed_scale: hp.moe.routed_scale,
+            clamp_scale: hp.clamp_scale,
+            eps: hp.rms_eps,
+            space: BiasSpace::Score,
+        };
+        let prog = Program::load(
+            gpu,
+            w,
+            (wide, moe),
+            &block_ins,
+            ReaderIn {
+                read_logit: &out_read,
+                norm: &out_norm,
+            },
+            cap,
+        )?;
+        let dims = Dims {
+            dim: d,
+            gdp: shape,
+            gdp_eps: hp.rms_eps,
+            index_eps: hp.attn.indexer.eps,
+            top_k: hp.attn.indexer.top_k,
+        };
+        let mixers = Mixers::new(gpu, dims, layers, (cap, ctx))?;
+        let at = WordsAt { cap };
+        Ok(Body {
+            prog,
+            mixers,
+            q38: Q38Kernels::load(gpu.context())?,
+            stage: PinnedStage::new(gpu.context(), at.total())?,
+            emb: DeviceBuffer::zeroed(stream, cap * d)?,
+            emb_pos: DeviceBuffer::zeroed(stream, cap)?,
+            emb_nk: DeviceBuffer::zeroed(stream, cap)?,
+            walk,
+            dim: d,
+            eps: hp.rms_eps,
+            held: 0,
+        })
+    }
+
+    /// Rows a pass takes at most.
+    #[must_use]
+    pub fn cap(&self) -> usize {
+        self.mixers.cap()
+    }
+
+    /// The position the sequence state stands at.
+    #[must_use]
+    pub fn held(&self) -> u32 {
+        self.held
+    }
+
+    /// The block program (its taps; a gate's reads).
+    #[must_use]
+    pub fn program(&self) -> &Program {
+        &self.prog
+    }
+
+    /// Write the words of a pass of `ids` from position `pos` (one upload), refused by name off
+    /// the position the state stands at or past the rows or positions. The state then stands at
+    /// `pos + ids.len()`.
+    pub fn stage_pass(
+        &mut self,
+        stream: &CudaStream,
+        ids: &[u32],
+        pos: u32,
+    ) -> Result<(), GpuError> {
+        if pos != self.held {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a pass at position {pos}; the state stands at {} (reset after a call that \
+                     failed part-way)",
+                    self.held
+                ),
+            ));
+        }
+        let len = WordsAt { cap: self.cap() }.total();
+        let host = self.stage.host_mut()?;
+        self.mixers.fill_words(ids, pos, &mut host[..len])?;
+        self.stage
+            .upload_into(stream, self.mixers.words_mut(), len)?;
+        self.held = pos + ids.len() as u32;
+        Ok(())
+    }
+
+    /// Enqueue the pass of `m` rows whose words [`Body::stage_pass`] wrote (module doc), and the
+    /// head on its last row when `head` is given. Asynchronous; with no probe, allocation-free and
+    /// capturable.
+    pub fn enqueue_pass(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        (head, m): (Option<&mut Head>, usize),
+        mut probe: Option<&mut dyn Probe>,
+    ) -> Result<(), GpuError> {
+        let d = self.dim;
+        let at = WordsAt { cap: self.cap() };
+        {
+            let words = self.mixers.words();
+            let ids = Window::<u32>::of(words, at.ids() * 4, m)?;
+            let pos0 = Window::<u32>::of(words, at.pos0() * 4, 1)?;
+            let mut y = bloomery_gpu::WindowMut::<f32>::of_mut(&mut self.emb, 0, m * d)?;
+            let mut pos = bloomery_gpu::WindowMut::<u32>::of_mut(&mut self.emb_pos, 0, m)?;
+            let mut nk = bloomery_gpu::WindowMut::<u32>::of_mut(&mut self.emb_nk, 0, m)?;
+            self.q38.enqueue_embed_lookup(
+                gpu,
+                WHAT,
+                (w, &names::token_embd()),
+                EmbedIo {
+                    ids: &ids,
+                    pos0: &pos0,
+                    first: 0,
+                    width: d,
+                    y: &mut y,
+                    pos: &mut pos,
+                    n_keys: &mut nk,
+                },
+            )?;
+        }
+        self.prog.begin(gpu, m)?;
+        // The sublayer whose write the next boundary carries, and where its update stands.
+        let mut pending: Option<(usize, Update)> = None;
+        for b in 0..self.walk.len() {
+            let wk = self.walk[b];
+            self.prog
+                .enqueue_front(gpu, w, b, (b == 0).then_some(&self.emb))?;
+            if let (Some(p), Some((sub, upd))) = (probe.as_deref_mut(), pending.take()) {
+                p.written(gpu, &self.prog, sub, upd)?;
+            }
+            if wk.moe {
+                let sub = wk
+                    .ffn_at
+                    .ok_or_else(|| GpuError::shape(WHAT, "an E block's index"))?;
+                if let Some(p) = probe.as_deref_mut() {
+                    p.routed(gpu, &mut self.prog, b, sub)?;
+                }
+                self.prog.enqueue_card_experts(gpu, w, b, N_EXPERT)?;
+            }
+            self.prog.enqueue_mixer(
+                gpu,
+                b,
+                &mut MixerCall {
+                    mixers: &mut self.mixers,
+                    w,
+                },
+            )?;
+            if wk.ffn {
+                self.prog.enqueue_back(gpu, w, b)?;
+                if let Some(p) = probe.as_deref_mut() {
+                    p.written(gpu, &self.prog, wk.mixer_at, Update::Mixer)?;
+                }
+                if wk.moe {
+                    self.prog.enqueue_join(gpu, w, b, None, N_EXPERT)?;
+                }
+                let sub = wk
+                    .ffn_at
+                    .ok_or_else(|| GpuError::shape(WHAT, "an FFN's index"))?;
+                pending = Some((sub, if wk.moe { Update::Moe } else { Update::Dense }));
+            } else {
+                pending = Some((wk.mixer_at, Update::Mixer));
+            }
+        }
+        self.prog.enqueue_readout(gpu)?;
+        if let (Some(p), Some((sub, upd))) = (probe, pending.take()) {
+            p.written(gpu, &self.prog, sub, upd)?;
+        }
+        if let Some(head) = head {
+            dtod_2d(
+                gpu.stream(),
+                (self.prog.taps().readout, (m - 1) * d * 4),
+                (head.input_mut(), 0),
+                Pitched {
+                    width: d * 4,
+                    rows: 1,
+                    dev_pitch: d * 4,
+                    host_pitch: d * 4,
+                },
+            )?;
+            head.enqueue(gpu, w)?;
+        }
+        Ok(())
+    }
+
+    /// The prompt `ids` from the model's position as passes of up to [`Body::cap`] rows, the head
+    /// on the last row of the last; the argmax after it.
+    pub fn prompt(model: &mut GpuModel<Body>, ids: &[u32]) -> Result<u32, GpuError> {
+        const CALL: &str = "mistral5::Body::prompt";
+        if ids.is_empty() {
+            return Err(GpuError::shape(CALL, "a prompt of no id"));
+        }
+        let token = model.run_rows(ids.len(), CALL, |gpu, w, body, head, pos| {
+            let cap = body.cap();
+            let units = ids.len().div_ceil(cap);
+            let mut head = Some(head);
+            for (i, chunk) in ids.chunks(cap).enumerate() {
+                let at = pos + (i * cap) as u32;
+                body.stage_pass(gpu.stream(), chunk, at)?;
+                let last = i + 1 == units;
+                let h = if last { head.take() } else { None };
+                body.enqueue_pass(gpu, w, (h, chunk.len()), None)?;
+            }
+            Ok(true)
+        });
+        if token.is_err() {
+            // A failed call leaves the state where no step continues from: the next call resets.
+            let (_, _, body) = model.body_parts(CALL)?;
+            body.held = u32::MAX;
+        }
+        token?.ok_or_else(|| GpuError::shape(CALL, "a prompt pass that read no token"))
+    }
+
+    /// The mixers' state (a gate's mutant of a dropped carry resets it between calls).
+    pub fn mixers_mut(&mut self) -> &mut Mixers {
+        &mut self.mixers
+    }
+}
+
+impl ChainBody for Body {
+    type Input = StepIn;
+    type Host = NoHost;
+    const UNHOSTED_POOL: bloomery_levers::UnhostedPool = bloomery_levers::UnhostedPool::NotCarried;
+
+    fn arch() -> Arch {
+        Arch::Mistral5
+    }
+
+    /// The step at `pos`; a position past the state is refused by name.
+    fn decode_input(&mut self, token: u32, pos: u32) -> Result<StepIn, GpuError> {
+        if pos as usize >= self.mixers.ctx() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("a step at position {pos} in state of {}", self.mixers.ctx()),
+            ));
+        }
+        Ok(StepIn { token, pos })
+    }
+
+    /// The step's words, one upload; refused by name off the position the state stands at.
+    fn refresh(&mut self, stream: &CudaStream, input: &StepIn) -> Result<(), GpuError> {
+        self.stage_pass(stream, &[input.token], input.pos)
+    }
+
+    fn enqueue_chain(&mut self, gpu: &Gpu, w: &Weights, head: &mut Head) -> Result<(), GpuError> {
+        self.enqueue_pass(gpu, w, (Some(head), 1), None)
+    }
+
+    /// The GDP rings, states and lanes zeroed and the position to 0. The attention caches need
+    /// nothing: a pass reads only rows below its live count, which the sequence wrote.
+    fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        self.mixers.reset(gpu)?;
+        self.held = 0;
+        Ok(())
+    }
+
+    /// `norm_eps`: every norm's, the final one included (the readout applies it).
+    fn head_eps(&self) -> f32 {
+        self.eps
+    }
+
+    /// The readout's last launch is the final norm: the head projects its rows as they are.
+    fn head_norm(&self) -> HeadNorm {
+        HeadNorm::Mixed
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.prog.bytes()
+            + self.mixers.bytes()
+            + self.emb.num_bytes()
+            + self.emb_pos.num_bytes()
+            + self.emb_nk.num_bytes()
+    }
+
+    fn layers(&self) -> Range<usize> {
+        0..self.walk.len()
+    }
+
+    fn host(&mut self) -> Option<&mut NoHost> {
+        None
+    }
+}

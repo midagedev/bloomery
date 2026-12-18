@@ -91,6 +91,10 @@ pub enum Identity {
     /// tree's commit and patch and `# arch` the target's: the draft's calls on each
     /// prompt and the rows it was fed ([`crate::lcppdspark`]).
     LcppDsparkCalls,
+    /// `# model\t<path>`, `# arch`, `# build` (the dumper) and one `file\t<name>\t<sha256>` row a file in a tap set's
+    /// `MANIFEST.tsv` (`tools/ref/mistral5/freeze-taps.sh`): a reference's taps frozen as safetensors and JSON, each file's
+    /// hash checked at open ([`crate::arch::mistral5::TapSet`]).
+    Taps,
 }
 
 impl Identity {
@@ -500,6 +504,14 @@ impl Family {
             }
             Identity::NemotronLogits | Identity::FixtureNemotronLogits => {
                 let set = crate::nemotron::LogitsSet::open(path, self)?;
+                Ok(Provenance {
+                    dumped_from: stated(set.model.as_deref()),
+                    draft: None,
+                    build: set.build,
+                })
+            }
+            Identity::Taps => {
+                let set = crate::arch::mistral5::TapSet::open(path, self)?;
                 Ok(Provenance {
                     dumped_from: stated(set.model.as_deref()),
                     draft: None,

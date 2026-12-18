@@ -338,7 +338,8 @@ mod gate {
     }
 
     /// The score, top-k and attention passes for tokens `t0 .. t0 + m` (token `t` sees `t + 1` rows) at `top_k`, the scale
-    /// `scale` (the gate's FAIL-first lever).
+    /// `scale` (the gate's FAIL-first lever), on an indexer scratch of `m + spare` tokens (a body's scratch is sized for its
+    /// longest pass and serves every shorter one).
     #[allow(
         clippy::too_many_arguments,
         reason = "gate helper: one argument per launch parameter (rust-quality R8)"
@@ -353,6 +354,7 @@ mod gate {
         top_k: usize,
         scale: f32,
         planes: Planes<'_>,
+        spare: usize,
     ) -> Result<Run, GateError> {
         let stream = gpu.stream();
         let n = st.ctx;
@@ -362,8 +364,9 @@ mod gate {
         ints.push(top_k as u32);
         let ints = DeviceBuffer::from_host(stream, &ints)?;
         let n_sel = DeviceBuffer::from_host(stream, &n_sel)?;
-        let mut scratch = IndexerFp8Scratch::new(stream, m, n)?;
-        scratch.scores = DeviceBuffer::from_host(stream, &vec![f32::from_bits(SENTINEL); m * n])?;
+        let mut scratch = IndexerFp8Scratch::new(stream, m + spare, n)?;
+        scratch.scores =
+            DeviceBuffer::from_host(stream, &vec![f32::from_bits(SENTINEL); (m + spare) * n])?;
         kn.ix.enqueue_score(
             stream,
             ScoreFp8Args {
@@ -935,7 +938,18 @@ mod gate {
             let mut stats = Stats::default();
             for (i, &p) in pos.iter().enumerate() {
                 let inp = host_inputs(gpu, &d, p, 1)?;
-                let r = launch(gpu, kn, &state, &inp, p, 1, top_k, ATTN_SCALE, Planes::Q8)?;
+                let r = launch(
+                    gpu,
+                    kn,
+                    &state,
+                    &inp,
+                    p,
+                    1,
+                    top_k,
+                    ATTN_SCALE,
+                    Planes::Q8,
+                    0,
+                )?;
                 let oracle = exact
                     .iter()
                     .find(|(q, _)| *q == p && top_k == SHAPE.top_k)
@@ -978,14 +992,30 @@ mod gate {
             st_total.exact = st_total.exact.max(stats.exact);
             // The prompt pass: CHUNK tokens a launch over the whole case.
             let mut same = true;
+            let mut bound_seen = false;
             for c0 in (0..n).step_by(CHUNK) {
                 let m = CHUNK.min(n - c0);
                 if !pos.iter().any(|&p| (c0..c0 + m).contains(&p)) {
                     continue;
                 }
                 let inp = host_inputs(gpu, &d, c0, m)?;
-                let r = launch(gpu, kn, &state, &inp, c0, m, top_k, ATTN_SCALE, Planes::Q8)?;
+                let r = launch(
+                    gpu,
+                    kn,
+                    &state,
+                    &inp,
+                    c0,
+                    m,
+                    top_k,
+                    ATTN_SCALE,
+                    Planes::Q8,
+                    0,
+                )?;
                 same &= r.hist_zero;
+                if c0 + m > top_k && !bound_seen {
+                    bound_seen = true;
+                    ok &= bound_clauses(gpu, kn, (&state, &inp), (c0, m, top_k), &r, &tag)?;
+                }
                 for (i, &p) in pos.iter().enumerate() {
                     if !(c0..c0 + m).contains(&p) {
                         continue;
@@ -1089,7 +1119,18 @@ mod gate {
                     },
                 )?;
             }
-            let r = launch(gpu, kn, &state, &inp, p, 1, top_k, ATTN_SCALE, Planes::Q8)?;
+            let r = launch(
+                gpu,
+                kn,
+                &state,
+                &inp,
+                p,
+                1,
+                top_k,
+                ATTN_SCALE,
+                Planes::Q8,
+                0,
+            )?;
             let host = layer.row(&cache, p, &d.x[p * HIDDEN..(p + 1) * HIDDEN], None)?;
             let n_vis = p + 1;
             let attn = &r.attn[..N_HEAD * HD];
@@ -1147,6 +1188,65 @@ mod gate {
 
     /// Clause 8: the f16 planes' entry (`gqa_flash_seg_mma_256_p16_sel`) over the same lists: K and V appended by the f16
     /// cache's append, the attention against the f64 rule over the f16 rows, within [`ATTN_BAND`].
+    /// Two clauses on the first prompt-pass launch whose last rows see more rows than `top_k` (the cut binds): the launch on
+    /// an indexer scratch of more tokens than it runs (`IndexerFp8Kernels::enqueue_score` takes one: a body sizes its scratch
+    /// for its longest pass) gives the exact-size launch's scores, list and attention bit for bit, and the histogram zero
+    /// again; and the FAIL-first of an off-by-one top-k: the same launch at `top_k - 1`, judged at `top_k` as the step
+    /// clauses judge it (`is_valid_top_k` over the card's own scores), is not a valid list at the last row.
+    fn bound_clauses(
+        gpu: &Gpu,
+        kn: &Kern,
+        (state, inp): (&State, &Inputs),
+        (c0, m, top_k): (usize, usize, usize),
+        exact: &Run,
+        tag: &str,
+    ) -> Result<bool, GateError> {
+        let n = state.ctx;
+        let wide = launch(gpu, kn, state, inp, c0, m, top_k, ATTN_SCALE, Planes::Q8, 5)?;
+        let same = wide.hist_zero
+            && wide.list == exact.list
+            && wide.attn == exact.attn
+            && wide.scores[..m * n]
+                .iter()
+                .zip(&exact.scores)
+                .all(|(x, y)| x.to_bits() == y.to_bits());
+        let mut ok = clause(
+            &format!("{tag} oversized scratch"),
+            same,
+            &format!(
+                "{m} tokens on a scratch of {}: the exact scratch's bits",
+                m + 5
+            ),
+        );
+        let short = launch(
+            gpu,
+            kn,
+            state,
+            inp,
+            c0,
+            m,
+            top_k - 1,
+            ATTN_SCALE,
+            Planes::Q8,
+            0,
+        )?;
+        let row = m - 1;
+        let n_vis = c0 + row + 1;
+        let card = &short.scores[row * n..row * n + n_vis];
+        let picked = &short.list[row * short.width..row * short.width + top_k];
+        let valid = is_valid_top_k(card, picked, top_k);
+        ok &= clause(
+            &format!("{tag} failfirst top-k off by one"),
+            !valid,
+            &format!(
+                "a launch at top_k {} judged at {top_k} over {n_vis} rows: valid {valid} (must be red)",
+                top_k - 1
+            ),
+        );
+        ok &= fault_clean(gpu, &format!("{tag} bound clauses"))?;
+        Ok(ok)
+    }
+
     fn f16_planes(gpu: &Gpu, kn: &Kern, case: &FxCase, top_k: usize) -> Result<bool, GateError> {
         let stream = gpu.stream();
         let mut ok = true;
@@ -1185,6 +1285,7 @@ mod gate {
                 top_k,
                 ATTN_SCALE,
                 Planes::F16(cache[0].buf(), cache[1].buf()),
+                0,
             )?;
             let k = top_k.min(p + 1);
             let want = attend_ref(
@@ -1223,7 +1324,7 @@ mod gate {
         let mut q = d.qi[40 * NIH * NID..41 * NIH * NID].to_vec();
         q[3] = f32::NAN;
         inp.q = DeviceBuffer::from_host(stream, &q)?;
-        launch(gpu, kn, &state, &inp, 40, 1, 16, ATTN_SCALE, Planes::Q8)?;
+        launch(gpu, kn, &state, &inp, 40, 1, 16, ATTN_SCALE, Planes::Q8, 0)?;
         let f = gpu.take_fault()?;
         ok &= clause(
             "fault NaN query",

@@ -1,0 +1,705 @@
+//! GPU gate for the whole Mistral 5 model on one card (`crates/gpu-mistral5`, [`Body`]) against the reference's taps of the cut
+//! fixture (`/models/fixtures/mistral5-cut`, `M-M-M*E`: three GDP mixers, two dense blocks, one DSA attention mixer, one latent
+//! MoE block with all 512 experts), frozen as the refset family `taps-mistral5` (set `ref_mistral5_cut`). No live tree is read.
+//!
+//! The folder opens through the front door (`model_hf::folder::open_untokenized`) and loads whole on the card ([`Body::open`]):
+//! the card's activation path is f32 (no MXFP8 activation rounding, the faster one), the residual streams bf16 as the reference's.
+//! Each prompt (p8, p64, p300) runs its prompt pass as passes of [`CAP`] rows (p300 crosses two pass boundaries, so the state
+//! carries between calls) and four decode steps feeding the reference's ids, in three arms:
+//!
+//! - `free`: the card's own router picks. Compared as the host forward's gate compares (`crates/model-hf/tests/mistral5_host.rs`):
+//!   the streams after every sublayer at the last position, what each sublayer wrote, the final hidden row, the logits (cosine,
+//!   max |delta|, top-1 where the reference's gap allows, top-20 overlap), and the router rows whose reference margin is above
+//!   the noise: equal pick sets, the weights of equal rows. The pick agreement rate of every row is printed as information.
+//! - `forced`: the reference's picks and weights written over the card's after each `E` front (teacher-forced), so the `E`
+//!   update is the experts' arithmetic alone.
+//! - `graph`: the prompt as the serving path runs it (no probe) and the steps by the captured graph: its logits bit for bit the
+//!   free arm's.
+//!
+//! Then `step_is_pass`: a prompt of at most [`GEMV_COLS`] ids as one pass and as single steps, bit for bit (the same kernels at
+//! every row count up to eight); past eight the dense sites run the wide GEMM, whose sums round apart from the gemv's, bounded by
+//! the logit band. The whole model's taps with activation quantization off (`ref_mistral5_acts_off`, sublayers 0..6, which the cut
+//! reproduces bit for bit) measure how much of the distance is the activation path.
+//!
+//! FAIL-first: the reference with one defect each (`ref_mistral5_mut_*`: one Householder step, the MXFP4 nibbles swapped, no
+//! retention, the shortcut read after the mixer) must turn a clause red, and so must a dropped state carry between calls (the GDP
+//! state zeroed between the prompt pass and the first step).
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn main() -> std::process::ExitCode {
+    bloomery_gpu_gates::exit_with(gate::NAME, gate::run())
+}
+
+#[cfg(not(all(feature = "mistral5", feature = "hf")))]
+fn main() {
+    eprintln!("gate_mistral5_body needs the mistral5 and hf features");
+    std::process::exit(2);
+}
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+mod gate {
+    use bloomery_gpu::folder::Folder;
+    use bloomery_gpu::{Gpu, GpuError, GpuModel, Window, WindowMut, to_host};
+    use bloomery_gpu_gates::{GateError, checks_failed, verdict};
+    use bloomery_gpu_mistral5::block::Program;
+    use bloomery_gpu_mistral5::body::{Body, Probe, Update};
+    use bloomery_gpu_mistral5::lin::GEMV_COLS;
+    use bloomery_gpu_mistral5::moe::{N_EXPERT, N_USED};
+    use model::arch::mistral5::hparams::Hparams;
+    use model_hf::arch::mistral5::Checkpoint;
+    use model_hf::folder::{self, Ask};
+    use refset::arch::mistral5::{self as taps, Prompt, TapSet};
+    use std::path::Path;
+    use std::time::Instant;
+
+    pub const NAME: &str = "gate_mistral5_body";
+
+    /// Positions the state holds: p300 and its four steps.
+    const CTX: usize = 320;
+    /// Rows a pass takes: p300 runs as 128 + 128 + 44.
+    const CAP: usize = 128;
+    const DIM: usize = 3072;
+    const STREAMS: usize = 3;
+    /// The cut's sublayers (`M-M-M*E`).
+    const SUBLAYERS: usize = 7;
+
+    /// The bands, the host forward's gate's definitions (`mistral5_host.rs` `Bands`), each 1.5 times the card's measured
+    /// maximum over p8, p64 and p300, every pass and every sublayer (the gate prints the maxima by class). They sit inside the
+    /// oracle's own variant spread (activation quantization off against on, cut and real: residual `l2` 0.202, update 0.283,
+    /// logit max |delta| 0.997, cosine 0.99764) and far below every defect the gate turns red (residual `l2` 0.29..0.81, `E`
+    /// update `l2` 0.73..1.18). The criteria `top1_gap`, `top20_min` and `router_margin` are the host gate's, not maxima.
+    /// PIN(2026-12-18): measured on the RTX 5090 (sm_120a), the card's f32 activation path against `ref_mistral5_cut` (acts
+    /// on): resid 2.719e-2, E update 1.227e-1 (free) and 5.812e-2 (forced), other updates 8.899e-2, hidden 2.324e-2, 1 - cosine
+    /// 5.036e-4, logit max |delta| 1.814e-1, route weights 2.174e-2. The card's distance to the taps is the host forward's
+    /// (resid 2.70e-2, E update 1.23e-1): the reference's MXFP8 activation rounding, which the card does not do (against the
+    /// acts-off taps the same card is at resid 3.6e-3, [`ACTS_OFF_RESID`]).
+    struct Bands {
+        resid_l2: f64,
+        update_moe_l2: f64,
+        update_other_l2: f64,
+        hidden_l2: f64,
+        cosine_min: f64,
+        logit_max_abs: f64,
+        top1_gap: f64,
+        top20_min: usize,
+        router_margin: f32,
+        weight_max_abs: f64,
+        /// The `E` update with the reference's routes forced: the experts' arithmetic alone (f32 against the reference's MXFP8
+        /// activations).
+        forced_moe_l2: f64,
+    }
+
+    /// The prompt as single steps against one pass, past the gemv's columns (the dense sites run the wide GEMM, whose sums
+    /// round apart from the gemv's): logit max |delta|.
+    /// PIN(2026-12-18): 1.5 times the measured 1.866e-2 (p64, RTX 5090).
+    const STEP_VS_PASS: f64 = 0.028;
+
+    /// The residual `l2` of p8's prompt pass against the whole model's acts-off taps (sublayers 0..6, routes forced): the card's
+    /// arithmetic with the activation rounding out of the comparison.
+    /// PIN(2026-12-18): 1.5 times the measured 3.623e-3 (RTX 5090).
+    const ACTS_OFF_RESID: f64 = 0.0055;
+
+    const BANDS: Bands = Bands {
+        resid_l2: 0.041,
+        update_moe_l2: 0.185,
+        update_other_l2: 0.134,
+        hidden_l2: 0.035,
+        cosine_min: 0.99924,
+        logit_max_abs: 0.273,
+        top1_gap: 0.36,
+        top20_min: 17,
+        router_margin: 0.01,
+        weight_max_abs: 0.033,
+        forced_moe_l2: 0.088,
+    };
+
+    /// `max |a - b| / max |b|` and `|a - b|_2 / |b|_2`.
+    fn rel(a: &[f32], b: &[f32]) -> (f64, f64) {
+        let (mut dmax, mut bmax, mut d2, mut b2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            let d = f64::from(x) - f64::from(y);
+            dmax = dmax.max(d.abs());
+            bmax = bmax.max(f64::from(y).abs());
+            d2 += d * d;
+            b2 += f64::from(y) * f64::from(y);
+        }
+        if a.len() != b.len() {
+            return (f64::INFINITY, f64::INFINITY);
+        }
+        (dmax / bmax.max(1e-30), (d2 / b2.max(1e-30)).sqrt())
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            ab += f64::from(x) * f64::from(y);
+            aa += f64::from(x) * f64::from(x);
+            bb += f64::from(y) * f64::from(y);
+        }
+        ab / (aa.sqrt() * bb.sqrt())
+    }
+
+    /// The ids of the 20 largest logits, largest first, ties to the lower id.
+    fn top20(logits: &[f32]) -> Vec<i32> {
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        order.truncate(20);
+        order.into_iter().map(|i| i as i32).collect()
+    }
+
+    /// What one pass left at its last row, and every row's routes.
+    #[derive(Default, Clone)]
+    struct Seen {
+        resid: Vec<Vec<f32>>,
+        update: Vec<Vec<f32>>,
+        ids: Vec<u32>,
+        weights: Vec<f32>,
+        hidden: Vec<f32>,
+        logits: Vec<f32>,
+    }
+
+    /// A pass's probe: reads the last row's taps and every row's routes, and in the forced arm writes the reference's routes.
+    struct Tap<'a> {
+        forced: Option<(&'a [u32], &'a [f32])>,
+        /// The pass's first row among the call's rows (a prompt runs as several passes).
+        row0: usize,
+        /// Whether this pass holds the call's last row.
+        last: bool,
+        seen: Seen,
+    }
+
+    fn read_row(
+        gpu: &Gpu,
+        buf: &cuda_core::DeviceBuffer<f32>,
+        (row, n): (usize, usize),
+    ) -> Result<Vec<f32>, GpuError> {
+        let w = Window::<f32>::of(buf, row * n * 4, n)?;
+        to_host(gpu.stream(), &*w)
+    }
+
+    impl Probe for Tap<'_> {
+        fn routed(
+            &mut self,
+            gpu: &Gpu,
+            prog: &mut Program,
+            _b: usize,
+            _sub: usize,
+        ) -> Result<(), GpuError> {
+            let m = prog.rows();
+            let (ids, weights) = prog.routes_mut(_b)?;
+            if let Some((fid, fw)) = self.forced {
+                let span = self.row0 * N_USED..(self.row0 + m) * N_USED;
+                let (fid, fw) = (&fid[span.clone()], &fw[span]);
+                WindowMut::<u32>::of_mut(ids, 0, m * N_USED)?.copy_from_host(gpu.stream(), fid)?;
+                WindowMut::<f32>::of_mut(weights, 0, m * N_USED)?
+                    .copy_from_host(gpu.stream(), fw)?;
+            }
+            self.seen.ids.extend(to_host(
+                gpu.stream(),
+                &*Window::<u32>::of(ids, 0, m * N_USED)?,
+            )?);
+            self.seen.weights.extend(to_host(
+                gpu.stream(),
+                &*Window::<f32>::of(weights, 0, m * N_USED)?,
+            )?);
+            Ok(())
+        }
+
+        fn written(
+            &mut self,
+            gpu: &Gpu,
+            prog: &Program,
+            sub: usize,
+            update: Update,
+        ) -> Result<(), GpuError> {
+            if !self.last {
+                return Ok(());
+            }
+            let row = prog.rows() - 1;
+            let t = prog.taps();
+            if self.seen.resid.len() != sub || self.seen.update.len() != sub {
+                return Err(GpuError::shape(
+                    NAME,
+                    format!("sublayer {sub} written out of order"),
+                ));
+            }
+            self.seen
+                .resid
+                .push(read_row(gpu, t.streams, (row, STREAMS * DIM))?);
+            self.seen.update.push(match update {
+                Update::Mixer => read_row(gpu, t.mixer_out, (row, DIM))?,
+                Update::Dense => read_row(gpu, t.upd, (row, DIM))?,
+                Update::Moe => {
+                    let (a, b) = (
+                        read_row(gpu, t.upd, (row, DIM))?,
+                        read_row(gpu, t.extra, (row, DIM))?,
+                    );
+                    a.iter().zip(&b).map(|(x, y)| x + y).collect()
+                }
+            });
+            if sub + 1 == SUBLAYERS {
+                self.seen.hidden = read_row(gpu, t.readout, (row, DIM))?;
+            }
+            Ok(())
+        }
+    }
+
+    /// How a walk runs.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Arm {
+        Free,
+        Forced,
+        /// The free arm with the GDP state zeroed between the prompt pass and the first step (FAIL-first).
+        DropCarry,
+    }
+
+    /// The reference's routes of pass `k` at sublayer `tag`, ids and weights.
+    fn routes_of(p: &Prompt, k: usize, tag: usize) -> Result<(Vec<u32>, Vec<f32>), GateError> {
+        Ok((
+            p.ids(&format!("pass{k}.router_ids.{tag}"))?,
+            p.f32s(&format!("pass{k}.router_w.{tag}"))?,
+        ))
+    }
+
+    /// The prompt pass of `ids` and one step a `fed` id, each eager with a probe, from a reset model; `routes` the forced arm's
+    /// per pass. Pass `k`'s [`Seen`].
+    fn walk(
+        model: &mut GpuModel<Body>,
+        (ids, fed): (&[u32], &[u32]),
+        arm: Arm,
+        routes: &[(Vec<u32>, Vec<f32>)],
+    ) -> Result<Vec<Seen>, GateError> {
+        model.reset()?;
+        let mut out = Vec::new();
+        for k in 0..=fed.len().min(4) {
+            let call: Vec<u32> = if k == 0 {
+                ids.to_vec()
+            } else {
+                vec![fed[k - 1]]
+            };
+            if k == 1 && arm == Arm::DropCarry {
+                let (gpu, _, body) = model.body_parts(NAME)?;
+                body.mixers_mut().reset(gpu)?;
+            }
+            let forced =
+                (arm == Arm::Forced).then(|| (routes[k].0.as_slice(), routes[k].1.as_slice()));
+            let mut seen = Seen::default();
+            model.run_rows(call.len(), NAME, |gpu, w, body, head, pos| {
+                let units = call.len().div_ceil(CAP);
+                let mut head = Some(head);
+                for (i, chunk) in call.chunks(CAP).enumerate() {
+                    let last = i + 1 == units;
+                    let mut tap = Tap {
+                        forced,
+                        row0: i * CAP,
+                        last,
+                        seen: std::mem::take(&mut seen),
+                    };
+                    body.stage_pass(gpu.stream(), chunk, pos + (i * CAP) as u32)?;
+                    let h = if last { head.take() } else { None };
+                    body.enqueue_pass(gpu, w, (h, chunk.len()), Some(&mut tap))?;
+                    seen = tap.seen;
+                }
+                Ok(true)
+            })?;
+            seen.logits = model.logits()?;
+            out.push(seen);
+        }
+        Ok(out)
+    }
+
+    /// The clause ledger.
+    #[derive(Default)]
+    struct Checks {
+        failed: usize,
+        clauses: usize,
+        maxima: std::collections::BTreeMap<String, f64>,
+    }
+
+    impl Checks {
+        fn line(&mut self, name: &str, pass: bool, detail: &str) {
+            self.clauses += 1;
+            if !pass {
+                self.failed += 1;
+            }
+            println!("{name}: {detail} {}", verdict(pass));
+        }
+
+        fn max(&mut self, class: &str, v: f64) {
+            let m = self.maxima.entry(class.to_string()).or_insert(0.0);
+            *m = m.max(v);
+        }
+
+        /// A clause `name` with value `v` and band `band` (at most), its class's maximum kept.
+        fn band(&mut self, name: &str, class: &str, v: f64, band: f64) -> bool {
+            self.max(class, v);
+            let ok = v <= band;
+            self.line(name, ok, &format!("{v:.3e} (band {band:.2e})"));
+            ok
+        }
+    }
+
+    /// The worst residual and update distances of a pass over `subs` sublayers against tap `k` of `p`; `tag` the `E` sublayer.
+    fn layer_dist(
+        seen: &Seen,
+        p: &Prompt,
+        k: usize,
+        subs: usize,
+        tag: usize,
+    ) -> Result<(f64, usize, f64, f64), GateError> {
+        let resid = p.f32s(&format!("pass{k}.resid"))?;
+        let update = p.f32s(&format!("pass{k}.update"))?;
+        let row = STREAMS * DIM;
+        let (mut worst, mut at, mut moe, mut other) = (0.0f64, 0usize, 0.0f64, 0.0f64);
+        for i in 0..subs {
+            let (_, l2) = rel(&seen.resid[i], &resid[i * row..(i + 1) * row]);
+            if l2 > worst {
+                (worst, at) = (l2, i);
+            }
+            let (_, u) = rel(&seen.update[i], &update[i * DIM..(i + 1) * DIM]);
+            if i == tag {
+                moe = moe.max(u);
+            } else {
+                other = other.max(u);
+            }
+        }
+        Ok((worst, at, moe, other))
+    }
+
+    /// Every clause of one arm's walk against the cut's taps.
+    fn judge(
+        ck: &mut Checks,
+        (prompt, arm): (&str, Arm),
+        p: &Prompt,
+        seen: &[Seen],
+        tag: usize,
+    ) -> Result<(), GateError> {
+        let b = &BANDS;
+        let mut rows = (0usize, 0usize, 0usize, 0usize);
+        for (k, s) in seen.iter().enumerate() {
+            let at = format!("{prompt}_{arm:?}_pass{k}");
+            let (resid, sub, moe, other) = layer_dist(s, p, k, SUBLAYERS, tag)?;
+            ck.band(
+                &format!("{at}_resid_l2@{sub}"),
+                "resid_l2",
+                resid,
+                b.resid_l2,
+            );
+            let (moe_band, moe_class) = if arm == Arm::Forced {
+                (b.forced_moe_l2, "forced_moe_l2")
+            } else {
+                (b.update_moe_l2, "update_moe_l2")
+            };
+            ck.band(&format!("{at}_update_moe_l2"), moe_class, moe, moe_band);
+            ck.band(
+                &format!("{at}_update_other_l2"),
+                "update_other_l2",
+                other,
+                b.update_other_l2,
+            );
+            let hidden = rel(&s.hidden, &p.f32s(&format!("pass{k}.final_hidden"))?).1;
+            ck.band(&format!("{at}_hidden_l2"), "hidden_l2", hidden, b.hidden_l2);
+            let want = p.f32s(&format!("pass{k}.logits"))?;
+            let cos = cosine(&s.logits, &want);
+            ck.max("1-cosine", 1.0 - cos);
+            ck.line(
+                &format!("{at}_logit_cosine"),
+                cos >= b.cosine_min,
+                &format!("{cos:.6} (at least {})", b.cosine_min),
+            );
+            let lmax = s
+                .logits
+                .iter()
+                .zip(&want)
+                .map(|(a, w)| f64::from((a - w).abs()))
+                .fold(0.0, f64::max);
+            ck.band(
+                &format!("{at}_logit_max_abs"),
+                "logit_max_abs",
+                lmax,
+                b.logit_max_abs,
+            );
+            let (mine, theirs) = (top20(&s.logits), p.i32s(&format!("pass{k}.top20_ids"))?);
+            let tv = p.f32s(&format!("pass{k}.top20_val"))?;
+            let gap = f64::from(tv[0] - tv[1]);
+            let top1 = mine[0] == theirs[0];
+            ck.line(
+                &format!("{at}_top1"),
+                top1 || gap <= b.top1_gap,
+                &format!(
+                    "own {} reference {} (reference gap {gap:.3}; judged above {})",
+                    mine[0], theirs[0], b.top1_gap
+                ),
+            );
+            let overlap = mine.iter().filter(|i| theirs.contains(i)).count();
+            ck.line(
+                &format!("{at}_top20"),
+                overlap >= b.top20_min,
+                &format!("{overlap} of 20 (at least {})", b.top20_min),
+            );
+            // The routes: every row of the pass.
+            let want_ids = p.ids(&format!("pass{k}.router_ids.{tag}"))?;
+            let want_w = p.f32s(&format!("pass{k}.router_w.{tag}"))?;
+            let margin = p.f32s(&format!("pass{k}.router_margin.{tag}"))?;
+            let n = margin.len();
+            if s.ids.len() != n * N_USED {
+                ck.line(
+                    &format!("{at}_routes"),
+                    false,
+                    &format!("{} route rows; the pass has {n}", s.ids.len() / N_USED),
+                );
+                continue;
+            }
+            let mut wmax = 0.0f64;
+            let mut judged_bad = 0usize;
+            for (t, &row_margin) in margin.iter().enumerate() {
+                let span = t * N_USED..(t + 1) * N_USED;
+                let (mut a, mut c) = (
+                    s.ids[span.clone()].to_vec(),
+                    want_ids[span.clone()].to_vec(),
+                );
+                a.sort_unstable();
+                c.sort_unstable();
+                let judged = row_margin > b.router_margin;
+                rows.0 += 1;
+                rows.1 += usize::from(judged);
+                if a == c {
+                    rows.2 += 1;
+                    for (id, w) in s.ids[span.clone()].iter().zip(&s.weights[span.clone()]) {
+                        let at = want_ids[span.clone()]
+                            .iter()
+                            .position(|e| e == id)
+                            .unwrap_or(0);
+                        wmax = wmax.max(f64::from((w - want_w[span.start + at]).abs()));
+                    }
+                } else if judged {
+                    judged_bad += 1;
+                }
+                rows.3 += usize::from(judged && a == c);
+            }
+            if arm != Arm::Forced {
+                ck.line(
+                    &format!("{at}_picks_judged"),
+                    judged_bad == 0,
+                    &format!(
+                        "{judged_bad} rows of margin above {} pick another set",
+                        b.router_margin
+                    ),
+                );
+            }
+            if arm != Arm::Forced {
+                ck.band(
+                    &format!("{at}_route_weights"),
+                    "weight_max_abs",
+                    wmax,
+                    b.weight_max_abs,
+                );
+            }
+        }
+        if arm == Arm::Forced {
+            return Ok(());
+        }
+        println!(
+            "{prompt}_{arm:?}: pick agreement {} of {} rows ({:.1} %), judged rows {} of {} equal (information)",
+            rows.2,
+            rows.0,
+            100.0 * rows.2 as f64 / rows.0.max(1) as f64,
+            rows.3,
+            rows.1
+        );
+        Ok(())
+    }
+
+    /// The bits of `a` and `b` equal, and the largest difference.
+    fn bits(a: &[f32], b: &[f32]) -> (bool, f64) {
+        let same = a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let d = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| f64::from((x - y).abs()))
+            .fold(0.0, f64::max);
+        (same, d)
+    }
+
+    pub fn run() -> Result<(), GateError> {
+        let t0 = Instant::now();
+        let set = TapSet::named(&taps::TAPS, taps::CUT)?;
+        let opened =
+            folder::open_untokenized::<Checkpoint>(Path::new(taps::MODEL), Ask::default())?;
+        let hp = Hparams::read(&opened.header).map_err(|e| format!("{NAME}: header: {e}"))?;
+        let tag = hp
+            .layout
+            .blocks()
+            .iter()
+            .find_map(|b| {
+                (b.ffn == model::arch::mistral5::spec::Ffn::Moe)
+                    .then_some(b.ffn_at)
+                    .flatten()
+            })
+            .ok_or("the cut has no E block")?;
+        let mut model = Body::open(
+            Gpu::new()?,
+            Folder::new(opened.header, opened.source),
+            CTX,
+            CAP,
+        )?;
+        println!(
+            "{NAME}: {} loaded in {:.1} s: {} sublayers, resident {} bytes, ctx {CTX}, passes of {CAP} rows",
+            taps::MODEL,
+            t0.elapsed().as_secs_f64(),
+            hp.layout.sublayers(),
+            model.resident_bytes()
+        );
+        let mut ck = Checks::default();
+        let mut p8_free: Option<Vec<Seen>> = None;
+        for &prompt in taps::PROMPTS {
+            let p = set.prompt(prompt)?;
+            let ids = p.ids("prompt_ids")?;
+            let fed = p.ids("gen_ids")?;
+            let routes = (0..=4)
+                .map(|k| routes_of(&p, k, tag))
+                .collect::<Result<Vec<_>, _>>()?;
+            let t = Instant::now();
+            let free = walk(&mut model, (&ids, &fed), Arm::Free, &routes)?;
+            println!("{prompt}: free walk in {:.2} s", t.elapsed().as_secs_f64());
+            judge(&mut ck, (prompt, Arm::Free), &p, &free, tag)?;
+            let forced = walk(&mut model, (&ids, &fed), Arm::Forced, &routes)?;
+            judge(&mut ck, (prompt, Arm::Forced), &p, &forced, tag)?;
+            // The serving path: the prompt with no probe, the steps by the captured graph.
+            model.reset()?;
+            Body::prompt(&mut model, &ids)?;
+            let (same, d) = bits(&model.logits()?, &free[0].logits);
+            ck.line(
+                &format!("{prompt}_graph_pass0"),
+                same,
+                &format!("logits bit for bit the free arm's (max |delta| {d:.2e})"),
+            );
+            for k in 1..=4.min(fed.len()) {
+                model.step(&[fed[k - 1]])?;
+                let (same, d) = bits(&model.logits()?, &free[k].logits);
+                ck.line(
+                    &format!("{prompt}_graph_step{k}"),
+                    same,
+                    &format!("logits bit for bit the free arm's (max |delta| {d:.2e})"),
+                );
+            }
+            // The prompt as single steps against the prompt as one pass.
+            if ids.len() <= GEMV_COLS || prompt == "p64" {
+                model.reset()?;
+                model.step(&ids)?;
+                let (same, d) = bits(&model.logits()?, &free[0].logits);
+                if ids.len() <= GEMV_COLS {
+                    ck.line(
+                        &format!("{prompt}_step_is_pass"),
+                        same,
+                        &format!(
+                            "{} steps against one pass of {}: bit for bit (max |delta| {d:.2e})",
+                            ids.len(),
+                            ids.len()
+                        ),
+                    );
+                } else {
+                    ck.band(
+                        &format!("{prompt}_step_vs_pass_logit_max_abs"),
+                        "step_vs_pass",
+                        d,
+                        STEP_VS_PASS,
+                    );
+                }
+            }
+            if prompt == "p8" {
+                p8_free = Some(free);
+            }
+        }
+        // The activation path: the card against the whole model's taps with activation quantization off, sublayers 0..6.
+        let off = TapSet::named(&taps::REAL, taps::ACTS_OFF)?;
+        let cut = set.prompt("p8")?;
+        let (ids, fed) = (cut.ids("prompt_ids")?, cut.ids("gen_ids")?);
+        let off_p8 = off.prompt("p8")?;
+        let routes_off = (0..=0)
+            .map(|k| routes_of(&off_p8, k, tag))
+            .collect::<Result<Vec<_>, _>>()?;
+        let forced_off = walk(&mut model, (&ids, &fed[..0]), Arm::Forced, &routes_off)?;
+        let (r_on, _, m_on, _) = layer_dist(
+            &p8_free.as_ref().ok_or("p8 ran")?[0],
+            &cut,
+            0,
+            SUBLAYERS,
+            tag,
+        )?;
+        let (r_off, s_off, m_off, o_off) = layer_dist(&forced_off[0], &off_p8, 0, SUBLAYERS, tag)?;
+        println!(
+            "activation path (information): p8 pass0 against acts on resid_l2 {r_on:.3e} E update {m_on:.3e}; against acts off \
+             (forced routes) resid_l2 {r_off:.3e}@{s_off} E update {m_off:.3e} other {o_off:.3e}"
+        );
+        ck.band(
+            "p8_acts_off_resid_l2",
+            "acts_off_resid_l2",
+            r_off,
+            ACTS_OFF_RESID,
+        );
+        // FAIL-first: each defect turns a clause red.
+        for (set_name, clause) in [
+            (taps::MUT_GDP_STEPS1, "resid_l2"),
+            (taps::MUT_NIBBLE, "update_moe_l2"),
+            (taps::MUT_NO_RETENTION, "resid_l2"),
+            (taps::MUT_SHORTCUT_POST, "update_moe_l2"),
+        ] {
+            let mutant = TapSet::named(&taps::REAL, set_name)?.prompt("p8")?;
+            let routes_m = vec![routes_of(&mutant, 0, tag)?];
+            let seen = walk(&mut model, (&ids, &fed[..0]), Arm::Forced, &routes_m)?;
+            let (resid, sub, moe, _) = layer_dist(&seen[0], &mutant, 0, SUBLAYERS, tag)?;
+            let red = match clause {
+                "resid_l2" => resid > BANDS.resid_l2,
+                _ => moe > BANDS.forced_moe_l2,
+            };
+            ck.line(
+                &format!("failfirst_{set_name}"),
+                red,
+                &format!("{clause} red against the defect: resid_l2 {resid:.3e}@{sub}, E update {moe:.3e}"),
+            );
+        }
+        let p = set.prompt("p8")?;
+        let routes = (0..=4)
+            .map(|k| routes_of(&p, k, tag))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rotated: Vec<(Vec<u32>, Vec<f32>)> = routes[..1]
+            .iter()
+            .map(|(ids, w)| {
+                (
+                    ids.iter().map(|&e| (e + 1) % N_EXPERT as u32).collect(),
+                    w.clone(),
+                )
+            })
+            .collect();
+        let wrong = walk(&mut model, (&ids, &fed[..0]), Arm::Forced, &rotated)?;
+        let (_, _, moe, _) = layer_dist(&wrong[0], &p, 0, SUBLAYERS, tag)?;
+        ck.line(
+            "failfirst_forced_routes_rotated",
+            moe > BANDS.forced_moe_l2,
+            &format!("each forced expert id one up: E update l2 {moe:.3e} red (the overwrite reaches the experts)"),
+        );
+        let dropped = walk(&mut model, (&ids, &fed), Arm::DropCarry, &routes)?;
+        let (resid, sub, _, _) = layer_dist(&dropped[1], &p, 1, SUBLAYERS, tag)?;
+        ck.line(
+            "failfirst_dropped_carry",
+            resid > BANDS.resid_l2,
+            &format!("the GDP state zeroed before step 1: resid_l2 {resid:.3e}@{sub} red"),
+        );
+        println!("measured maxima by class:");
+        for (class, v) in &ck.maxima {
+            println!("  {class}: {v:.3e}");
+        }
+        println!(
+            "{} clauses, {} failed, {:.1} s",
+            ck.clauses,
+            ck.failed,
+            t0.elapsed().as_secs_f64()
+        );
+        if ck.failed > 0 {
+            return Err(checks_failed());
+        }
+        println!("{NAME}: PASS");
+        Ok(())
+    }
+}

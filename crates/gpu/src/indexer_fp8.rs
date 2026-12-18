@@ -761,8 +761,10 @@ impl IndexerFp8Kernels {
     /// Enqueue the FP8 score pass (module doc): the grid comes from the token
     /// count and the device, so a captured graph replays it at any `n_vis`
     /// and `top_k`. Refused before the launch: no token or row, short `q`,
-    /// `w`, `ints`, `keys` or an `a.scratch` of another size. Asynchronous,
-    /// allocation-free, capturable.
+    /// `w`, `ints`, `keys`, or an `a.scratch` of fewer tokens or other rows (a
+    /// scratch of more tokens serves a shorter pass: token `t`'s values start
+    /// at `t` times the per-token width either way, and the rows past the
+    /// pass's stay as they were). Asynchronous, allocation-free, capturable.
     pub fn enqueue_score(&self, stream: &CudaStream, a: ScoreFp8Args<'_>) -> Result<(), GpuError> {
         let what = "IndexerFp8Kernels::enqueue_score";
         let (tokens, rows) = (a.tokens, a.rows);
@@ -772,11 +774,11 @@ impl IndexerFp8Kernels {
                 format!("need tokens and rows >= 1, got tokens={tokens} rows={rows}"),
             ));
         }
-        if a.scratch.tokens != tokens || a.scratch.rows != rows {
+        if a.scratch.tokens < tokens || a.scratch.rows != rows {
             return Err(GpuError::shape(
                 what,
                 format!(
-                    "the scratch serves {} tokens over {} rows, the launch {tokens} over {rows}",
+                    "the scratch serves up to {} tokens over {} rows, the launch {tokens} over {rows}",
                     a.scratch.tokens, a.scratch.rows
                 ),
             ));

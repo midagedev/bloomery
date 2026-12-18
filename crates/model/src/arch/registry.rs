@@ -531,6 +531,17 @@ pub static ROWS: &[ArchRow] = &[
         coverage: Some(ergo::coverage::AVAILABLE),
         fixture: Some(Fixture::Cut(CutRow { family: "ergo" })),
     },
+    ArchRow {
+        // Mistral 5 (NemoChonk Nano): a checkpoint folder the card body (`crates/gpu-mistral5`) opens
+        // through `model_hf::folder` directly; no reader builds its `ModelSpec` yet, so a placement
+        // or coverage read of a `mistral5` file is refused by name.
+        arch: Some(Arch::Mistral5),
+        names: &["mistral5"],
+        read: None,
+        draft: None,
+        coverage: None,
+        fixture: None,
+    },
 ];
 
 /// Every profile's cut fixture, in table order.
@@ -790,6 +801,7 @@ mod tests {
             Arch::Inkling2,
             Arch::Ernie55,
             Arch::Ergo,
+            Arch::Mistral5,
         ] {
             let rows = ROWS.iter().filter(|r| r.arch == Some(arch)).count();
             assert_eq!(rows, 1, "{arch:?} is in {rows} rows");

@@ -2348,13 +2348,13 @@ gate-gpu-gemm *ARGS:
 gate-gpu-linear *ARGS:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_linear && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_linear {{ARGS}}'
 
-# Mistral 5's Gated DeltaProduct kernels (bloomery_gpu::linear::gdp: conv and prep, then the three-step delta rule with its
+# Mistral 5's Gated DeltaProduct kernels (bloomery_gpu_mistral5::gdp: conv and prep, then the three-step delta rule with its
 # gated group norm) at Nano's M-layer shape on one synthetic BF16 layer, no model file, against the host reference
 # model::arch::mistral5::gdp: passes of 1, 4, 64 and 300 tokens and 300 as 7+100+1+192 chained calls (every tap and both
 # states within the derived bands, the split and four one-token steps bit for bit the one call), the layer through the BF16
 # dense site, planted faults, launcher refusals, no local depot.
 gate-gpu-mistral5-gdp:
-    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_mistral5_gdp && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_gdp'
+    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5 --release --bin gate_mistral5_gdp && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_gdp'
 
 # Qwen3.6-35B-A3B full-attention 카드 커널 — rope-256(q/k 노름 + 앞 64차원 NEOX), 디코드 flash 256(두 패스),
 # 프리필 flash 256, 게이트 접은 o-proj 양자화기 — 을 모델 없이 16/2×256, n_rot 64, θ 1e7 합성 입력으로 호스트 규칙에 맞추고,
@@ -5715,3 +5715,13 @@ gate-gpu-ergo-attn:
 gate-gpu-mistral5-block:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5 --release --bin gate_mistral5_block && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_block'
 # --- end mistral5-block ---
+
+# --- mistral5-body (round chonk-body) ---
+# The whole Mistral 5 model on one card (gate_mistral5_body's doc): the cut fixture (/models/fixtures/mistral5-cut, M-M-M*E,
+# every expert) loaded whole by bloomery-gpu-mistral5's Body, its prompt pass (p8, p64, p300 as passes of 128 rows) and four
+# decode steps against the reference's frozen taps (refset taps-mistral5), free and teacher-forced routes, the captured graph bit
+# for bit the eager pass, steps against one pass, the activation path measured on the acts-off taps, and FAIL-first on the
+# reference's four mutants and a dropped state carry. Fixture tier only. One card (any idle one).
+gate-gpu-mistral5-body:
+    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body'
+# --- end mistral5-body ---

@@ -552,6 +552,34 @@ impl Program {
         }))
     }
 
+    /// Block `b`'s expert ids and weights (`[m][N_USED]` each) after its front and before its card
+    /// experts, for a verification side's teacher-forced routes: what it writes here is what the
+    /// experts and the join read. Refused for a block without an `E` sublayer and out of order.
+    pub fn routes_mut(
+        &mut self,
+        b: usize,
+    ) -> Result<(&mut DeviceBuffer<u32>, &mut DeviceBuffer<f32>), GpuError> {
+        if !self.is_moe(b) || self.stage.block != Some(b) || !self.stage.front || self.stage.experts
+        {
+            return Err(order(
+                b,
+                "the routes after an E block's front, before its experts",
+            ));
+        }
+        let bufs = &mut self.bufs;
+        Ok(if self.m == 1 {
+            (&mut bufs.one.ids, &mut bufs.one.weights)
+        } else {
+            (&mut bufs.ids, &mut bufs.weights)
+        })
+    }
+
+    /// Rows the current pass runs.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.m
+    }
+
     /// Start a pass of `m` tokens (`1..=cap`): the next front is block 0's, which writes the
     /// embedding rows into every stream. Past eight tokens the dense route table is filled (one
     /// launch the first time a count is seen).
