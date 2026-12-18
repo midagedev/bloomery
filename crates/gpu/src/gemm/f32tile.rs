@@ -71,6 +71,8 @@ use core::marker::PhantomData;
 use cuda_core::{CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::async_copy::{cp_async_cg_16, cp_async_commit_group, cp_async_wait_group};
 use cuda_device::convert::cvt_bf16x2_f32;
+#[cfg(bloomery_mma_census)]
+use cuda_device::gpu_printf;
 use cuda_device::shared::cvta_generic_to_shared_u32;
 use cuda_device::vector::{F32x2, F32x4, U32x4};
 use cuda_device::wmma::{ldmatrix_x4_shared_u32, mma_m16n8k16_f32_bf16};
@@ -1071,6 +1073,29 @@ pub(crate) struct MmaTile {
     lines: u32,
     /// The cells [`Self::needs_replay`] marks for the exact owner.
     bad: u64,
+    /// The launch's rows and columns, for the census's replay line.
+    #[cfg(bloomery_mma_census)]
+    census_dims: (u32, u32),
+}
+
+/// The replay census, in a build with `BLOOMERY_MMA_CENSUS=1` (`crates/gpu/build.rs`) and no other: the device's printf
+/// writes one `MMACENSUS call` line a launch (block 0, from [`bf16_mma_tile`]) and one `MMACENSUS replay` line a block
+/// whose operands sent it to the exact owner (from [`MmaTile::needs_replay`]). A replay line belongs to the call line
+/// of its rows, units, columns and grid; units count 16-bit units of K, as the tile does. The narrow tile
+/// ([`bf16_mma_narrow`]) prints nothing.
+#[cfg(bloomery_mma_census)]
+#[inline(always)]
+fn census_call(rows: usize, units: usize, n: usize, scaled: bool) {
+    if thread::blockIdx_x() == 0 && thread::threadIdx_x() == 0 {
+        gpu_printf!(
+            "MMACENSUS call rows={} units={} n={} grid={} scaled={}\n",
+            rows as u32,
+            units as u32,
+            n as u32,
+            thread::gridDim_x(),
+            u32::from(scaled)
+        );
+    }
 }
 
 /// Row and column of value `i` (< 4) of an m16n8 accumulator fragment in
@@ -1165,6 +1190,18 @@ impl MmaTile {
         }
         if !any {
             return false;
+        }
+        #[cfg(bloomery_mma_census)]
+        if self.warp == 0 && self.lane == 0 {
+            gpu_printf!(
+                "MMACENSUS replay rows={} units={} n={} grid={} row0={} col0={}\n",
+                self.census_dims.0,
+                k as u32,
+                self.census_dims.1,
+                thread::gridDim_x(),
+                self.row0 as u32,
+                self.col0 as u32
+            );
         }
         // Each thread flags its four lines' pieces after the votes; a cell is
         // marked when a piece of its row or column is flagged.
@@ -1391,6 +1428,8 @@ pub(crate) unsafe fn bf16_mma_tile<W: MmaRows, X: MmaCols>(
         return None;
     };
     const { assert!(W::SCALED == X::SCALED) };
+    #[cfg(bloomery_mma_census)]
+    census_call(rows, kk, n, W::SCALED);
     let tid = thread::threadIdx_x() as usize;
     let lane = warp::lane_id() as usize;
     let warp = tid / 32;
@@ -1547,6 +1586,8 @@ pub(crate) unsafe fn bf16_mma_tile<W: MmaRows, X: MmaCols>(
         lane,
         lines: bad,
         bad: 0,
+        #[cfg(bloomery_mma_census)]
+        census_dims: (rows as u32, n as u32),
     })
 }
 
@@ -2691,6 +2732,8 @@ mod tests {
                     lane,
                     lines: 0,
                     bad: 0,
+                    #[cfg(bloomery_mma_census)]
+                    census_dims: (0, 0),
                 };
                 let (r0, c0) = tile.warp_origin();
                 for cell in 0..MMA_CELLS {

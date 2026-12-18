@@ -102,7 +102,18 @@ fn new_context(device: usize) -> Result<Arc<CudaContext>, GpuError> {
         clippy::disallowed_methods,
         reason = "the one owner: every fresh handle in the workspace goes through this module"
     )]
-    Ok(CudaContext::new(device)?)
+    let ctx = CudaContext::new(device)?;
+    // The replay census prints from kernels (`gemm/f32tile.rs`); its FIFO is circular and loses the oldest lines silently.
+    // The driver takes the write only before the first launch, so the first handle's call counts and a later one's
+    // refusal is expected; every handle prints what it asked for and what the driver now holds, and the census tool
+    // (`tools/ref/mma-census.py`) reads the first line.
+    #[cfg(bloomery_mma_census)]
+    {
+        let set = ctx.set_limit(cuda_core::ContextLimit::PrintfFifoSize, 256 << 20);
+        let applied = ctx.limit(cuda_core::ContextLimit::PrintfFifoSize).ok();
+        eprintln!("MMACENSUS fifo set={} applied={applied:?}", set.is_ok());
+    }
+    Ok(ctx)
 }
 
 /// Run `during` with `device`'s lock held exclusive, after refusing it on
