@@ -29,6 +29,7 @@
 //! below the live count, which the next pass's words set.
 
 use crate::gdp::{GDP_V, GdpConvArgs, GdpDeltaArgs, GdpKernels, GdpShape};
+use bloomery_gpu::checkpoint::saved::Spans;
 use bloomery_gpu::flash_gqa::{
     CachePlanes, FlashGqaKernels, GqaListArgs, GqaSelArgs, HEAD_256, KvAppendQ8Args,
     listed_partials_ms_len, listed_partials_v_len_256,
@@ -535,6 +536,49 @@ impl Mixers {
             }
         }
         out
+    }
+
+    /// What a sequence state copies ([`crate::seq`]), lent for one call: every attention block's
+    /// rows of the positions below `n` as [`Spans::by_position`] runs (the indexer's key words,
+    /// then the K and V planes' codes and scales, in block order), and the stores
+    /// [`Mixers::copied`] lists, in its order. One walk of the layers, so the borrows are one.
+    /// Refused by name past the stores' positions.
+    pub fn lend(
+        &mut self,
+        n: usize,
+    ) -> Result<(Vec<Spans<'_>>, Vec<&mut DeviceBuffer<f32>>), GpuError> {
+        if n > self.ctx {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{n} positions lent; the stores hold {}", self.ctx),
+            ));
+        }
+        let mut spans = Vec::new();
+        let mut recurrent = Vec::new();
+        for l in self.layers.iter_mut().flatten() {
+            match l {
+                Layer::Gdp(g) => {
+                    recurrent.push(&mut g.ring);
+                    recurrent.push(&mut g.state);
+                }
+                Layer::Attn(a) => {
+                    let AttnLayer {
+                        keys,
+                        kq,
+                        kd,
+                        vq,
+                        vd,
+                        ..
+                    } = &mut **a;
+                    spans.push(Spans::by_position(keys, 1, 0, n, KEY_WORDS_M5)?);
+                    spans.push(Spans::by_position(kq, 1, 0, n, HEAD_256 / 4)?);
+                    spans.push(Spans::by_position(kd, 1, 0, n, HEAD_256 / 32)?);
+                    spans.push(Spans::by_position(vq, 1, 0, n, HEAD_256 / 4)?);
+                    spans.push(Spans::by_position(vd, 1, 0, n, HEAD_256 / 32)?);
+                }
+            }
+        }
+        Ok((spans, recurrent))
     }
 
     /// Every sequence state back to a fresh sequence's: each GDP block's conv ring, recurrent

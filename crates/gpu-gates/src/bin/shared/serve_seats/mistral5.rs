@@ -20,20 +20,28 @@
 //! template its preparation (`serve::mistral5`). A `--chat-template-file` that is not the row's
 //! template loses both silently, so the seat names it on stderr before it loads ([`run`]).
 
+use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use bloomery_gpu::GpuModel;
+use bloomery_gpu::checkpoint::bytes::{Put, Take};
+use bloomery_gpu_gates::bind::{Cached, PutBack, byte_failure, put_back};
 use bloomery_gpu_gates::{GateError, record, side_seat};
 use bloomery_gpu_mistral5::body::Body;
+use bloomery_gpu_mistral5::body::seq::{
+    SAVED_POINTS, Seq5, seq_bytes, seq_put, seq_restore, seq_resume, seq_resume_prefix, seq_save,
+    seq_save_bytes, seq_take,
+};
 use gguf::Split;
 use model::arch::Arch;
 use model::arch::mistral5::hparams::Hparams;
 use model::arch::mistral5::place::{PlanInputs, plan_inputs, shipped_rank};
 use model::arch::models::ReasoningFormat;
 use model::arch::models::mistral5::{CHAT_TEMPLATE, owns_template};
-use model::placement::{PlacementError, PlanLevers};
-use serve::ServeError;
+use model::placement::{PlacementError, Plan, PlanLevers};
 use serve::reasoning::ThinkTags;
+use serve::{Saved, ServeError, StateError};
 
 use super::hybrid::Family;
 use super::tiered::{self, Read};
@@ -41,7 +49,7 @@ use super::tiered::{self, Read};
 const NAME: &str = "bloomery-serve-mistral5";
 const USAGE: &str = "usage: bloomery-serve --model mistral5 [-m PATH | --hf <repo>] [--host H] \
                      [--port P] [--ctx C] [--parallel 1] [--slot-ctx S] [--alias NAME] \
-                     [--chat-template-file PATH] [--place W] [--plan] [--queue-depth Q] \
+                     [--chat-template-file PATH] [--place W] [--plan] [--queue-depth Q] [--cache-ram MiB] \
                      [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] [--output-lang-bias BIAS] \
                      [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]";
 
@@ -154,6 +162,137 @@ impl Family for Mistral5 {
     fn think_tags(_inputs: &PlanInputs) -> Result<Option<ThinkTags>, GateError> {
         Ok(Some(tiered::think_tags_of(ReasoningFormat::MISTRAL)))
     }
+
+    /// The byte form of a cached state (`gpu-mistral5`'s `seq`), version 1 of the module's rows:
+    /// the cache files' identity carries it beside the family.
+    const CACHE_FORMAT: Option<&'static str> = Some("mistral5-seq-1");
+
+    /// [`tiered::cache_budget`] over the state's host bytes ([`seq_bytes`]: the DSA rows of the
+    /// positions and the GDP stores at the state's position and at the [`SAVED_POINTS`] a save
+    /// carries): a default under one saved state (one position) is off. A slot's context is the
+    /// state's most.
+    fn cache_budget(
+        ram: Option<u64>,
+        plan: &Plan<'_>,
+        pool: u64,
+        slot_ctx: usize,
+        inputs: &PlanInputs,
+    ) -> Result<u64, GateError> {
+        // The shape the card runs is the header's alone, so one position names a refusal for all.
+        seq_bytes(&inputs.hp, 1, SAVED_POINTS)?;
+        tiered::cache_budget(ram, plan, pool, slot_ctx, |n| {
+            seq_bytes(&inputs.hp, n, SAVED_POINTS).unwrap_or(u64::MAX)
+        })
+    }
+
+    fn snapshot_size(m: &mut GpuModel<Body>) -> Result<Option<u64>, GateError> {
+        Ok(Some(seq_save_bytes(m)?))
+    }
+
+    /// The sequence state ([`seq_save`]) as the prompt cache holds it, taken on the request path.
+    fn snapshot(m: &mut GpuModel<Body>) -> Result<Arc<dyn Saved>, GateError> {
+        Ok(Arc::new(
+            Cached::<Seq5, ()>::landed(seq_save(m)?, ()).with_put(put_seq),
+        ))
+    }
+
+    /// The state put back ([`seq_resume`]) after the model's reset.
+    fn resume(m: &mut GpuModel<Body>, state: &dyn Saved) -> Result<(), GateError> {
+        put_back(&mut Selected(m), state, WHOSE, |g, body| {
+            seq_resume(g.0, body).map(|()| body.positions())
+        })
+        .map(drop)
+    }
+
+    /// The first `n` positions the state can be cut to put back after the model's reset
+    /// ([`seq_resume_prefix`]): the next call runs as it would have after the whole state's
+    /// resume and a rollback to the returned position.
+    fn resume_prefix(
+        m: &mut GpuModel<Body>,
+        state: &dyn Saved,
+        n: usize,
+    ) -> Result<usize, GateError> {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        put_back(&mut Selected(m), state, WHOSE, |g, body| {
+            seq_resume_prefix(g.0, body, n)
+        })
+    }
+
+    /// A cache file entry's bytes ([`put_seq`]'s form) read for this load as a cached state, the
+    /// model and the card untouched: refused by name for a state of another model, card or
+    /// context, for bytes that run on past the state or end short, and for a state of other
+    /// positions than the entry's.
+    fn read_saved(
+        m: &mut GpuModel<Body>,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        let mut input: &[u8] = &state;
+        let mut r = Take::new(&mut input);
+        let seq = seq_take(m, &mut r).map_err(byte_failure)?;
+        r.end().map_err(byte_failure)?;
+        if seq.positions() as usize != n_tokens {
+            return Err(StateError::Format(format!(
+                "the state holds {} positions; the entry says {n_tokens}",
+                seq.positions()
+            )));
+        }
+        Ok(Arc::new(
+            Cached::<Seq5, ()>::landed(seq, ()).with_put(put_seq),
+        ))
+    }
+
+    /// The model's state written to `out` straight from the card and the checkpoints' host slots
+    /// ([`seq_put`]), the model unchanged; the bytes written.
+    fn save_state(m: &mut GpuModel<Body>, out: &mut dyn Write) -> Result<u64, StateError> {
+        let mut w = Put::new(out);
+        seq_put(m, &mut w).map_err(byte_failure)?;
+        w.flush().map_err(byte_failure)?;
+        Ok(w.bytes())
+    }
+
+    /// The state [`Family::save_state`] wrote, put into the model as it is read
+    /// ([`seq_restore`]); the positions restored.
+    fn restore_state(
+        m: &mut GpuModel<Body>,
+        input: &mut dyn std::io::Read,
+    ) -> Result<usize, StateError> {
+        let mut r = Take::new(input);
+        let n = seq_restore(m, &mut r).map_err(byte_failure)?;
+        Ok(n as usize)
+    }
+}
+
+/// What a refusal names for a saved state another seat took.
+const WHOSE: &str = "a mistral5 sequence state";
+
+/// The model a state is put back on: the selected sequence is the model's live one, reset before
+/// the put.
+struct Selected<'m>(&'m mut GpuModel<Body>);
+
+impl PutBack for Selected<'_> {
+    type Body = Seq5;
+    type Side = ();
+
+    fn takes(&self, _side: &()) -> Result<(), GateError> {
+        Ok(())
+    }
+
+    fn reset_selected(&mut self) -> Result<(), GateError> {
+        Ok(self.0.reset()?)
+    }
+
+    fn unpark(&mut self, _side: &()) -> Result<(), GateError> {
+        Ok(())
+    }
+}
+
+/// A cached state in its byte form, which [`Family::read_saved`] reads back ([`Seq5::put`]).
+fn put_seq(body: &Seq5, _side: &(), out: &mut dyn Write) -> Result<u64, StateError> {
+    let mut w = Put::new(out);
+    body.put(&mut w).map_err(byte_failure)?;
+    w.flush().map_err(byte_failure)?;
+    Ok(w.bytes())
 }
 
 /// The warning a `--chat-template-file` that is not the row's own template gets, `None` for the

@@ -500,9 +500,9 @@ cell	mistral5	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tier
 cell	mistral5	cuda	ctx_floor	missing	no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)	
 cell	mistral5	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	ChatSurface::read(
 cell	mistral5	cuda	images	missing	the seat names no projector (Family::PROJECTORS is empty), so it takes no --mmproj	
-cell	mistral5	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	
-cell	mistral5	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
-cell	mistral5	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
+cell	mistral5	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	takes_cache_ram(
+cell	mistral5	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	fn save_state(&mut self, out: &mut dyn Write)
+cell	mistral5	cuda	cache_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	fn read_saved(
 cell	mistral5	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	mistral5	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	mistral5	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	

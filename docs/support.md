@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-26 rows, 572 cells: 242 yes, 161 n/a, 169 no.
+26 rows, 572 cells: 245 yes, 161 n/a, 166 no.
 
 ## How to read it
 
@@ -77,7 +77,7 @@ table without reading a model.
 | Mistral Large 4 (`--model mistrallarge4`) | yes | n/a [47] | yes | yes | yes | n/a [39] |
 | Hy4-Flash (`--model hy4`) | no [41] | yes | no [37] | no [38] | yes | no [34] |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | no [41] | yes | no [37] | no [38] | yes | n/a [39] |
-| Mistral 5 Nano (`--model mistral5`) | no [41] | yes | no [37] | no [38] | yes | n/a [39] |
+| Mistral 5 Nano (`--model mistral5`) | yes | yes | yes | yes | yes | n/a [39] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [35] | yes | no [37] | no [38] | yes | yes |
 | Amazon Ergo (`--model ergo`) | no [35] | no [48] | no [37] | no [38] | yes | n/a [39] |
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [49] | n/a [50] | no [51] | no [51] | yes | n/a [52] |
@@ -220,7 +220,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Mistral Large 4 (`--model mistrallarge4`)**, 2 missing: K/V floor [4], K/V share between slots [60]
 - **Hy4-Flash (`--model hy4`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], Prompt cache [41], Slot files [37], Cache files [38], K/V share between slots [60], K/V give-back [34]
 - **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], Parallel slots [67], K/V floor [4], Prompt cache [41], Slot files [37], Cache files [38]
-- **Mistral 5 Nano (`--model mistral5`)**, 12 missing: Spark node [13], Expert stream [19], Residency [20], Prompt stream [21], MTP draft [22], Lookup draft [8], Parallel slots [68], K/V floor [4], Images [58], Prompt cache [41], Slot files [37], Cache files [38]
+- **Mistral 5 Nano (`--model mistral5`)**, 9 missing: Spark node [13], Expert stream [19], Residency [20], Prompt stream [21], MTP draft [22], Lookup draft [8], Parallel slots [68], K/V floor [4], Images [58]
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Parallel slots [69], Prompt cache [35], Slot files [37], Cache files [38]
 - **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [2], Residency [24], Prompt stream [6], Checkpoints [48], Block draft [7], Lookup draft [8], Parallel slots [70], K/V floor [4], Prompt cache [35], Slot files [37], Cache files [38]
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [71], Prompt cache [49], Slot files [51], Cache files [51]

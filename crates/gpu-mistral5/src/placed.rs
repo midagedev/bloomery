@@ -30,6 +30,7 @@
 
 use std::sync::Arc;
 
+use bloomery_gpu::checkpoint::saved::Identity;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::Head;
 use bloomery_gpu::host::placed::{PlacedHost, PlacedSide, SideShape};
@@ -301,6 +302,7 @@ impl Body {
                     n_card[b] = map.on_card(b)?;
                 }
                 let mut body = Body::load(gpu, w, hp, (ctx, rows), &n_card)?;
+                body.who = Identity::of_load(model::arch::mistral5::ARCH, file, gpu, ctx).ok();
                 if w.get(&names::token_embd()).is_none() {
                     let table = EmbedTable::new(Arc::clone(file), &names::token_embd(), hp.n_embd)
                         .map_err(|e| GpuError::shape(PLACED, format!("the embedding: {e}")))?;
