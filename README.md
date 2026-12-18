@@ -13,7 +13,7 @@
 <p align="center">
   <b>English</b> · <a href="README.ko.md">한국어</a>
   &nbsp;|&nbsp;
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.8">v0.4.8 Release Notes</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.9">v0.4.9 Release Notes</a> ·
   <a href="#status-048">Benchmarks</a> ·
   <a href="#install">Install</a> ·
   <a href="docs/models.md">Models</a> ·
@@ -100,9 +100,9 @@ flowchart LR
 
 ---
 
-## Status (0.4.8)
+## Status (0.4.9)
 
-0.4.8 makes the in-file MTP draft of Qwen3.8-27B and Qwen3.6-35B-A3B propose three tokens a step instead of one (on one RTX 5090, Qwen3.8-27B Q4_K_M at depth 512 decodes 162.2 tok/s at the default `cost` chooser, against 129.9 at width 1 and 88.5 with the draft off, [#1343](https://github.com/midagedev/bloomery/pull/1343)), and adds DeepSeek-V4.1-Flash-1214 deep-context serving upgrades: `bloomery-quantize r8 convert|verify|path`, CED last-group admission floor fix and 192-block wide router (0-KL), `BLOOMERY_NL_WEIGHTS` late-weighted expert placement, layer-ramped `BLOOMERY_ROUTE_RESIDENT_BONUS` (`lo:hi`), and automatic sensitivity-pyramid defaults for `midagedev/DeepSeek-V4.1-Flash-1214-GGUF:PyramidB` (on one RTX 5090 + 256 GB RAM: **100.4 tok/s** @ 16K prose, **106.2 tok/s** @ 128K code, **84.7 tok/s** @ 240K code at native `ctx=262144` with 0 page faults, **97.6% HumanEval-164**, **6/6 Three.js**, **65.8% KMMLU**; full ledger in [`docs/research/ds41-100tps.md`](docs/research/ds41-100tps.md)). The Responses API answers an unknown `previous_response_id` with `previous_response_not_found` ([`docs/serving.md`](docs/serving.md)), and the live terminal screen shows per-slot phase/rate, decode sparkline, server log, and request inspector. The tables below are the 0.4.6 release sitting's rows; 0.4.8 did not re-measure them. What was run and what was not is in the [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.8).
+0.4.9 adds Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`), served from the published folder with its MXFP4 experts read in place: on one RTX 5090 with host experts its prompt runs 1,736 / 1,870 / 2,006 tok/s at 1k / 4k / 16k ids with no flags (the residency machine and the prompt's expert admit on by default), `generate_mistral5` drafts with the model's own next-token block (131.8 tok/s at p32 against 108.0 plain), and `bloomery-serve` takes images (`--mmproj <folder>`), the prompt cache and slot and cache files. It fixes constrained JSON strings: since 0.3.5 a tool-call argument or a `response_format` string could not hold a quote, a backslash, a newline or `<`, so code written through a tool came out cut. It also adds a fragment memo to the tokenizer (a re-sent 203k-token chat's first token 96.5 -> 60.3 ms), Nemotron 3.5 Decision 8B, and one call frame for the prompt pass.
 
 Headline throughput in **tok/s** across representative machines. Every number is measured by `tools/ref/` or a contributor with full evidence. For full corpus tables, small-RAM RTX 3060 runs, dual-NVMe mirror A/B, `--output-lang` sweeps, Inkling 2 Small A/B, Amazon Ergo, and older cards, see [`docs/numbers.md`](docs/numbers.md).
 
@@ -165,7 +165,7 @@ Every model wholly on the GB10 (`sm_121a`). `Qwen4-35B-A3B` on 0.4.2 (`ctx=32768
 
 ## Install
 
-Prebuilt releases need **no CUDA toolkit and no Rust toolchain**. Every archive is on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.8](https://github.com/midagedev/bloomery/releases/tag/v0.4.8)). To build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) or [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt releases need **no CUDA toolkit and no Rust toolchain**. Every archive is on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.9](https://github.com/midagedev/bloomery/releases/tag/v0.4.9)). To build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) or [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended install | Details |
 |---|---|---|---|
@@ -190,7 +190,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (Linux x86-64; RTX 50 / Blackwell users should take the sm120a archive)
-tar -xzf bloomery-0.4.8-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.8-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.9-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.9-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 

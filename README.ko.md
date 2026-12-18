@@ -13,7 +13,7 @@
 <p align="center">
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.8">v0.4.8 릴리즈 노트</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.9">v0.4.9 릴리즈 노트</a> ·
   <a href="#현황-및-벤치마크-048">벤치마크</a> ·
   <a href="#설치">설치</a> ·
   <a href="docs/models.md">지원 모델</a> ·
@@ -100,9 +100,9 @@ flowchart LR
 
 ---
 
-## 현황 및 벤치마크 (0.4.8)
+## 현황 및 벤치마크 (0.4.9)
 
-0.4.8은 Qwen3.8-27B와 Qwen3.6-35B-A3B의 파일 안 MTP 드래프트가 한 번에 토큰 셋을 제안하게 했고(RTX 5090 한 장에서 Qwen3.8-27B Q4_K_M 깊이 512 기준 162.2 tok/s, 폭 1일 때 129.9, 드래프트 끌 때 88.5, [#1343](https://github.com/midagedev/bloomery/pull/1343)), DeepSeek-V4.1-Flash-1214 딥 컨텍스트 서빙 최적화를 담았습니다: `bloomery-quantize r8 convert|verify|path`, CED last-group admission floor 0-KL 수정 및 192-블록 와이드 라우터, `BLOOMERY_NL_WEIGHTS` 후반부 가중 배치, 레이어 램프 `BLOOMERY_ROUTE_RESIDENT_BONUS` (`lo:hi`), 그리고 `midagedev/DeepSeek-V4.1-Flash-1214-GGUF:PyramidB` 자동 감도 피라미드 기본값 적용(RTX 5090 1장 + 256 GB RAM에서 별도 플래그 없이 네이티브 `ctx=262144` · 페이지 폴트 `0`, 16K 산문 **100.4 tok/s**, 128K 코드 **106.2 tok/s**, 240K 코드 **84.7 tok/s**, **HumanEval-164 97.6%**, **Three.js 6/6**, **KMMLU 65.8%**, 상세 기록 [`docs/research/ds41-100tps.md`](docs/research/ds41-100tps.md)). Responses API는 모르는 `previous_response_id`에 `previous_response_not_found`로 답하며([`docs/serving.md`](docs/serving.md)), 터미널 `bloomery-serve` 실시간 화면은 슬롯별 단계·속도·디코드 추이·로그·요청 검사를 보여 줍니다. 아래 표는 0.4.6 릴리즈 때 잰 값이고, 0.4.8에서는 다시 재지 않았습니다. 이번 릴리즈에서 돌린 것과 돌리지 않은 것은 [릴리즈 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.8)에 있습니다.
+0.4.9는 Mistral 5 Nano(`mistralai/NemoChonk-Nano-95B-A7B-Preview`)를 공개된 폴더 그대로, MXFP4 전문가를 변환 없이 읽어 서빙합니다. RTX 5090 한 장과 호스트 전문가로 플래그 없이 프롬프트를 1k / 4k / 16k 토큰에서 1,736 / 1,870 / 2,006 tok/s로 처리하고(상주 머신과 프롬프트 전문가 끌어오기가 기본으로 켜짐), `generate_mistral5`는 모델 자신의 다음 토큰 블록으로 추측합니다(p32에서 131.8 tok/s, 추측 없이 108.0). `bloomery-serve`는 이미지(`--mmproj <폴더>`), 프롬프트 캐시, 슬롯·캐시 파일을 받습니다. 제약 디코딩의 JSON 문자열 결함도 고쳤습니다. 0.3.5부터 도구 호출 인자와 `response_format` 문자열에 따옴표, 역슬래시, 줄바꿈, `<`를 쓸 수 없어 도구로 쓴 코드가 잘려 나왔습니다. 그 밖에 토크나이저 조각 메모(다시 보낸 203k 토큰 대화의 첫 토큰 96.5 -> 60.3 ms), Nemotron 3.5 Decision 8B, 프롬프트 패스의 공통 호출 틀이 들어갔습니다.
 
 대표 머신의 **tok/s** 실측 요약입니다. 모든 수치는 `tools/ref/` 러너 또는 기여자의 검증된 실행 기록에서 가져왔습니다. 코퍼스별 전체 표, RTX 3060 소형 RAM 실행, 듀얼 NVMe 미러링 A/B, `--output-lang` 측정, Inkling 2 Small A/B, Amazon Ergo 및 이전 카드 기록은 [`docs/numbers.md`](docs/numbers.md)에 있습니다.
 
@@ -165,7 +165,7 @@ flowchart LR
 
 ## 설치
 
-미리 빌드된 릴리즈를 사용하면 **CUDA 툴킷도, Rust 툴체인도 필요 없습니다.** 모든 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.8](https://github.com/midagedev/bloomery/releases/tag/v0.4.8))에 있습니다. 소스 빌드 방법: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows), [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 릴리즈를 사용하면 **CUDA 툴킷도, Rust 툴체인도 필요 없습니다.** 모든 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.9](https://github.com/midagedev/bloomery/releases/tag/v0.4.9))에 있습니다. 소스 빌드 방법: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows), [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 방법 | 상세 문서 |
 |---|---|---|---|
@@ -190,7 +190,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 사용 권장)
-tar -xzf bloomery-0.4.8-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.8-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.9-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.9-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
