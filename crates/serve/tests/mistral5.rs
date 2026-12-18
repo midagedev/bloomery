@@ -96,8 +96,8 @@ fn request(name: &str) -> Value {
 /// kept as text.
 ///
 /// FAIL-first (2026-12-18, Spark), three mutations in one run, each its own chats: with the
-/// Mistral 5 branch of `keeps_typed_content` removed, `system-parts-and-user-parts` differs (the parts
-/// joined by a newline); with the `response_format` insertion of `serve::mistral5::prepare`
+/// row's branch of `keeps_typed_content` (`models::mistral5::owns_template`) removed, `system-parts-and-user-parts` differs
+/// (the parts joined by a newline); with the `response_format` insertion of `serve::mistral5::prepare`
 /// removed, `json-schema` and `json-object-low` differ; with `tool_arguments` removed,
 /// `tool-call-string-args` and `tool-call-string-args-nested-and-empty` differ.
 #[test]

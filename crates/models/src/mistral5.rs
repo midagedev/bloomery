@@ -35,6 +35,22 @@ pub const PRE: &str = "tekken-num3";
 /// `tokenizer.chat_template`: mistral-common's `v15` template.
 pub const CHAT_TEMPLATE: &str = include_str!("mistral5-chat-template.jinja");
 
+/// Whether `source` is this row's own chat template ([`CHAT_TEMPLATE`], byte for byte): the template a server serves with this
+/// row's request handling, which is two statements.
+///
+/// - A message's text parts reach the template as the list the request sent. mistral-common concatenates a message's text chunks
+///   with nothing between them and the template does the same, so a newline joined into the parts would be text the reference
+///   does not have.
+/// - The request goes through `serve::mistral5::prepare` first: the `response_format` the template writes into
+///   `[MODEL_SETTINGS]` and a tool call's arguments in the spelling the model was trained on.
+///
+/// The test is the template's text, never a marker spelling: Mistral Large 4's template holds the same `[MODEL_SETTINGS]` and
+/// `[IMG]` markers and reads its parts as one text. A client's own template, any other bytes, is read as the template it is.
+#[must_use]
+pub fn owns_template(source: &str) -> bool {
+    source == CHAT_TEMPLATE
+}
+
 /// The efforts a prompt can carry, in `model_settings_builder`'s order.
 pub const REASONING_EFFORTS: [&str; 3] = ["low", "high", "max"];
 

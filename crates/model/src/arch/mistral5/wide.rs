@@ -9,7 +9,8 @@
 //! - write: `x_s <- update * 2 sigmoid(write_logit_s) + x_s * (1 - max_forget * sigmoid(-retention_logit_s))`.
 //!   A producing sublayer writes with its own connection; a consuming sublayer reads with its own.
 //!
-//! [`Precision::F32`] rounds nowhere: the exact arithmetic of the reference's torch branch. [`Precision::Bf16Served`] adds the
+//! [`Precision::F32`] rounds nowhere: the exact arithmetic of the reference's torch branch (not the oracle's `--streams fp32` taps,
+//! whose read still rounds its mix and its output to bf16). [`Precision::Bf16Served`] adds the
 //! rounding points of the fused kernel with bf16 streams, which is how Nano runs (`params.json` has no `residual_in_fp32`; the
 //! reference defaults it to False, `model.py:700`): the read factor, the stored stream, the mix before the norm and the norm output
 //! go to bf16, and the update is a bf16 value. The sublayers' own arithmetic is outside this module and stays f32.

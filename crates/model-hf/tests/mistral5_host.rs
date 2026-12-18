@@ -258,6 +258,17 @@ fn compare(
 /// oracle's own variant spread above and far below what a mutant reaches (the oracle's mutants on the same inputs, first 7
 /// sublayers of p8: residual `l2` 0.43..0.67 for the GDP step count; `E` update `l2` 0.80..1.00, logit cosine 0.77..0.85 and
 /// logit max |delta| above 10 for the nibble order and the shortcut row).
+///
+/// What the bands cannot see (derived from the constants here, not a defect that was run): `resid_l2` keeps 0.30 - 0.1997 = 0.10 of
+/// headroom over the real run, so a defect that moves the worst residual by less than that (a norm `eps`, a slightly wrong
+/// retention) passes, where the oracle's mutants above (0.43 and up) do not. `router_margin` leaves 28 of the real run's 10752 rows
+/// (0.26 %) to judge the picks on, so a defect that shifts the router keys by less than the margin 0.1 shows in no pick and only in
+/// the residual and update bands, once it compounds. Nothing here reaches the indexer or the top-k: every prompt of p8, p64 and p300
+/// (8, 64 and 300 tokens, asserted in `tools/ref/mistral5/dump_taps.py`, and 4 decode steps) is shorter than `top_k` 2048 (Nano's
+/// `attn::Shape::NANO`), where [`select_top_k`] lists every row, so the indexer's scores never change a logit. That clause is the
+/// attention layer's own tests (`arch::mistral5::attn`).
+///
+/// [`select_top_k`]: model::arch::mistral5::attn::select_top_k
 struct Bands {
     /// Worst residual `l2` over the sublayers. measured: cut 2.70e-2, real 1.997e-1.
     resid_l2: f64,

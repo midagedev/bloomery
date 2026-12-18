@@ -530,7 +530,9 @@ impl Server {
             typed_content: keeps_typed_content(template.source()),
             thinking_off,
             answer_open,
-            preparation: config.chat_preparation,
+            preparation: config
+                .chat_preparation
+                .or_else(|| crate::mistral5::default_preparation(template.source())),
             think: ThinkTags::THINK,
             template,
             alias: config.model_alias,
@@ -4032,11 +4034,13 @@ const PROBE_ARGUMENT: &str = "argument_needle";
 /// are written one after another with nothing between them (mistral-common concatenates a
 /// message's text chunks; a newline joined into them would be text the reference does not
 /// have). llama-server keeps the typed list for Inkling's by the same two spellings
-/// (`is_inkling_template`, `common/parsers/inkling.cpp`); Mistral 5's two are the markup only
-/// its `v15` template writes: the model settings block and the image placeholder.
+/// (`is_inkling_template`, `common/parsers/inkling.cpp`). Mistral 5's is the one its row states
+/// ([`::models::mistral5::owns_template`]): the template's text, not a marker spelling, since
+/// Mistral Large 4's template holds the same `[MODEL_SETTINGS]` and `[IMG]` markers and reads
+/// one text.
 fn keeps_typed_content(source: &str) -> bool {
     (source.contains("<|message_user|>") && source.contains("<|content_image|>"))
-        || (source.contains("[MODEL_SETTINGS]") && source.contains("[IMG]"))
+        || ::models::mistral5::owns_template(source)
 }
 
 /// Whether the chat template needs a tool call's `arguments` as an object
@@ -6628,6 +6632,12 @@ mod ctl_tests;
 #[cfg(test)]
 #[path = "jsonstart_tests.rs"]
 mod jsonstart_tests;
+
+/// Which templates take a message's text parts as the list the request sent, and the preparation the
+/// Mistral 5 row's template is served with.
+#[cfg(test)]
+#[path = "typed_content_tests.rs"]
+mod typed_content_tests;
 
 #[cfg(test)]
 mod tests {

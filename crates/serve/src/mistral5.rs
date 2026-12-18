@@ -12,10 +12,23 @@
 //! (`keeps_typed_content` in `api.rs`): the template concatenates a message's text chunks as the
 //! reference does. The tool results of a turn are put in the order of the calls by the template.
 //! A tool call's `arguments` string is this preparation's ([`tool_arguments`]).
+//!
+//! Both belong to the row's own template ([`::models::mistral5::owns_template`]): a server on it
+//! takes the typed parts and, when its seat names no preparation, this one
+//! ([`default_preparation`]); a seat that does name this one changes nothing.
 
 use serde_json::Value;
 
-use crate::ChatRequest;
+use crate::{ChatPreparation, ChatRequest};
+
+/// The preparation a server gives the chat template `source` when its seat names none: Mistral
+/// 5's for the row's own template, none for any other. A seat that forgot the registration would
+/// otherwise serve the schema-less settings block and compact tool arguments, a prompt the
+/// model was not trained on, with nothing failing.
+#[must_use]
+pub(crate) fn default_preparation(source: &str) -> Option<ChatPreparation> {
+    ::models::mistral5::owns_template(source).then_some(prepare)
+}
 
 /// Mistral 5's request preparation: the request as mistral-common reads it.
 ///

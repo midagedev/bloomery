@@ -2892,12 +2892,14 @@ dump-lev OUT='$BLOOMERY_DATA/lev/4b/ref':
 # The cache time to live (`--cache-ttl`, cache_ttl) end to end through the engine thread's idle wait on the mock engine: a prompt-cache
 # state and an idle slot's sequence dropped once they idled that long with no request to wake the thread, the next request prefills
 # again, `/metrics` counts both, and with no time to live nothing idles out.
+# Mistral 5's chat on the fixture cut of its tekken vocabulary (mistral5): the 23 text chats' prompt ids against mistral-common's, the reply split into
+# reasoning, content and calls, and the effort words, through the request preparation the row's template is served with.
 # A chat clip and an embeddings clip against a mock decoder (src/media, src/api, src/arch/gemma4v): both part spellings, the
 # plan before the text, the placeholders paired by id and order, an embeddings input's images and audio charged before its clips
 # are planned, every named refusal, `/props` `modalities.video`. The decoder's own subprocess rules (src/video): an ffprobe past
 # its limit and an ffmpeg that does not end after its last frame are killed and named; a decode is taken only when ffmpeg ended well.
 gate-serve:
-    ./tools/box.sh 'bash tools/gate.sh -p bloomery-serve --lib --test serve --test dsml --test glmxml --test hermes --test qwenxml --test mistral --test callstream --test limits --test fields --test samplers --test anthropic --test penalty --test sampdraft --test contract --test hy4 --test inkling2 --test ergocall --test cache_ttl --test jsonstart -- --include-ignored --nocapture'
+    ./tools/box.sh 'bash tools/gate.sh -p bloomery-serve --lib --test serve --test dsml --test glmxml --test hermes --test qwenxml --test mistral --test callstream --test limits --test fields --test samplers --test anthropic --test penalty --test sampdraft --test contract --test hy4 --test inkling2 --test ergocall --test cache_ttl --test jsonstart --test mistral5 -- --include-ignored --nocapture'
 
 # The server's video decode against a real ffmpeg (crates/serve/tests/video.rs): a lossless clip whose every frame is one colour
 # naming its index, probed (its frame count counted by decoding where the container states none), planned by a tick rule

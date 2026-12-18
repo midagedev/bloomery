@@ -1440,6 +1440,18 @@ pub fn planned_tensors<S>(
                 "is read as MXFP8 under a qscale_weight, and none sits beside it",
             ));
         }
+        // The scale a BF16 weight was placed with ([`quant_config::plan`]'s `qscale_weight` branch) is read by one role. Any
+        // other would write the weight alone and drop its scale: a conversion that looks whole and is not.
+        if m.role != Use::Mxfp8Scaled
+            && m.placed(plan)?
+                .iter()
+                .any(|(_, p)| p.format == Format::Bf16 && !p.companions.is_empty())
+        {
+            return Err(refuse(
+                source,
+                "has a qscale_weight beside it, and its role does not read it: the weight alone would be written and the scale dropped",
+            ));
+        }
         m.role = m.role.of(format);
         m.origin = match (keep, m.origin) {
             (Keep::Made | Keep::Source, _) => Origin::Made,
@@ -3103,5 +3115,71 @@ mod tests {
             let _ = std::fs::remove_file(d.join("tekken.json"));
             std::fs::remove_dir(d).unwrap();
         }
+    }
+
+    /// A BF16 weight the plan places with a `qscale_weight` companion is read by [`Use::Mxfp8Scaled`] and by no other
+    /// role: any other would write the BF16 weight and drop the scale it was placed with, a conversion that looks whole
+    /// and is not. The refusal names the tensor and the scale. A BF16 weight placed with no companion is read by any role.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with the refusal removed the `Matrix(Plain::Bf16)` read is planned and this is red.
+    #[test]
+    fn a_qscale_weight_no_role_reads_is_refused() {
+        let place = |companions: Vec<String>| {
+            let mut plan = Plan::default();
+            plan.placed.insert(
+                "m.weight".to_string(),
+                Placed {
+                    format: Format::Bf16,
+                    companions,
+                },
+            );
+            plan
+        };
+        let mapped = |role: Use| {
+            BTreeMap::from([(
+                "blk.0.attn_q.weight".to_string(),
+                Mapped::<()> {
+                    sources: vec!["m.weight".to_string()],
+                    role,
+                    steps: vec![],
+                    dims: vec![64, 4],
+                    origin: Origin::Made,
+                },
+            )])
+        };
+        let stored = HashMap::new();
+        let scaled = place(vec!["m.qscale_weight".to_string()]);
+        let read = planned_tensors(
+            &scaled,
+            mapped(Use::Mxfp8Scaled),
+            false,
+            &stored,
+            Keep::Made,
+        )
+        .expect("the scaled role reads the scale");
+        assert_eq!(read[0].decl.type_id, GgmlType::MXFP8.as_u32());
+        let e = planned_tensors(
+            &scaled,
+            mapped(Use::Matrix(Plain::Bf16)),
+            false,
+            &stored,
+            Keep::Made,
+        )
+        .err()
+        .expect("a role that reads the weight alone is refused")
+        .to_string();
+        assert!(
+            e.contains("m.weight") && e.contains("qscale_weight") && e.contains("does not read"),
+            "{e}"
+        );
+        let bare = place(vec![]);
+        planned_tensors(
+            &bare,
+            mapped(Use::Matrix(Plain::Bf16)),
+            false,
+            &stored,
+            Keep::Made,
+        )
+        .expect("a BF16 weight with no companion is read as BF16");
     }
 }

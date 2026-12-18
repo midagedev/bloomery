@@ -27,8 +27,11 @@
 //! # Precision
 //!
 //! Nano's params name no `residual_in_fp32` and the reference defaults it to False, so its streams are bf16: [`Options::residual`]
-//! is [`Precision::Bf16Served`] by default ([`wide`] states the rounding points) and [`Precision::F32`] is the other reading, for
-//! a tap set made with fp32 streams. Everything inside a sublayer is f32 with f64-accumulated dots, as the owners state; none of
+//! is [`Precision::Bf16Served`] by default ([`wide`] states the rounding points) and [`Precision::F32`] is the other reading: the
+//! reference's torch branch, which rounds nowhere. A tap set made with the oracle's `--streams fp32` is not that arithmetic: it keeps
+//! bf16 weights and still rounds the read's mix and normed output to bf16 (`tools/ref/mistral5/dump_taps.py` `wide_read`), so a gate
+//! that runs [`Precision::F32`] on such taps meets those two roundings in its bands. Everything inside a sublayer is f32 with
+//! f64-accumulated dots, as the owners state; none of
 //! the reference's bf16 roundings inside sublayers, and not its MXFP8 activation quantization, is modelled, so a gate against the
 //! reference's taps carries a band that includes them.
 //!
@@ -447,6 +450,12 @@ impl<'s> Model<'s> {
         options: Options,
     ) -> Result<Model<'s>, ForwardError> {
         let e = hp.n_embd as u64;
+        if !hp.logits_fp32 {
+            return Err(ForwardError::Unsupported(
+                "logits_fp32 is false (params.json unemb_logits_in_fp32): the forward returns f32 logits and does not run the other case"
+                    .to_owned(),
+            ));
+        }
         if hp.gdp.n_qk_heads != hp.gdp.n_v_heads {
             return Err(ForwardError::Unsupported(format!(
                 "gdp.head_count {} and gdp.head_count_v {} differ: the reference runs equal head counts",
@@ -496,7 +505,7 @@ impl<'s> Model<'s> {
             resident += w.bytes();
             blocks.push(w);
         }
-        Ok(Model {
+        let model = Model {
             hp,
             options,
             embed,
@@ -506,7 +515,18 @@ impl<'s> Model<'s> {
             blocks,
             gdp,
             resident,
-        })
+        };
+        // The dims check above passes a header whose attention shape no layer runs (an FP8 K/V row over a head that is
+        // not whole groups of 128, an FP8 indexer over other heads than 128), so each layer is built once here, and
+        // [`Model::attn_layer`]'s `expect` is proven.
+        for (b, w) in model.blocks.iter().enumerate() {
+            if matches!(w.mixer, MixerW::Dsa(_)) {
+                model.try_attn_layer(b).map_err(|e| {
+                    ForwardError::Unsupported(format!("block {b}'s attention layer: {e}"))
+                })?;
+            }
+        }
+        Ok(model)
     }
 
     fn bind_block(
@@ -707,8 +727,14 @@ impl<'s> Model<'s> {
         }
     }
 
-    /// Block `b`'s attention layer. The header was checked against the shapes at bind, so a refusal here is a bug.
+    /// Block `b`'s attention layer. [`Model::bind`] built every one, so a refusal here is a bug.
     fn attn_layer(&self, b: usize) -> attn::Layer<'_> {
+        self.try_attn_layer(b)
+            .expect("bind built this block's attention layer once")
+    }
+
+    /// Block `b`'s attention layer, or the refusal of the shape or weights the header gave it.
+    fn try_attn_layer(&self, b: usize) -> Result<attn::Layer<'_>, attn::AttnError> {
         let MixerW::Dsa(w) = &self.blocks[b].mixer else {
             unreachable!("attn_layer is called on attention blocks");
         };
@@ -731,7 +757,6 @@ impl<'s> Model<'s> {
             },
             self.attn_precision(),
         )
-        .expect("the bound shapes are the layer's")
     }
 
     /// Expert `e`'s two matrices widened into `w1` (`[ff][latent]`) and `w2` (`[latent][ff]`).
@@ -1057,7 +1082,11 @@ impl Model<'_> {
             self.wide()
                 .readout(&streams[(n - 1) * row..], &self.out_read, &self.out_norm)?;
         let logits = self.logits(&hidden)?;
-        debug_assert_eq!(hidden.len(), d);
+        debug_assert_eq!(
+            hidden.len(),
+            d,
+            "the readout is one row of the model's width"
+        );
         Ok(Out {
             final_hidden: hidden,
             logits,
@@ -1578,6 +1607,60 @@ mod tests {
             e.to_string().contains("blk.0.ffn_up.weight") && e.to_string().contains("dims"),
             "{e}"
         );
+    }
+
+    /// A header the attention layer cannot run (an FP8 K/V row over a head of 8 values, an FP8 indexer over heads of 8)
+    /// is refused at bind by name. The tensors of such a header have the dims it gives, so the dims check passes, and
+    /// the first `new_session` used to panic through `attn_layer`'s `expect`.
+    #[test]
+    fn a_header_the_attention_layer_refuses_is_refused_at_bind() {
+        let refusal = |edit: &dyn Fn(&mut Hparams)| {
+            let mut hp = tiny();
+            edit(&mut hp);
+            let made = Made::new(&hp, 7);
+            Model::bind(hp, &made, Options::default()).unwrap_err()
+        };
+        let e = refusal(&|hp| hp.attn.fp8_kv_cache = true);
+        assert!(
+            matches!(e, ForwardError::Unsupported(_))
+                && e.to_string().contains("head_dim is a multiple of 128"),
+            "{e}"
+        );
+        let e = refusal(&|hp| hp.attn.indexer.fp8 = true);
+        assert!(
+            matches!(e, ForwardError::Unsupported(_))
+                && e.to_string().contains("heads of exactly 128 values"),
+            "{e}"
+        );
+    }
+
+    /// `unemb_logits_in_fp32 false` is refused at bind: the forward returns f32 logits whatever the header says, so a
+    /// header that asks for the other case must not load as if it were run.
+    #[test]
+    fn a_header_that_turns_the_f32_logits_off_is_refused_at_bind() {
+        let mut hp = tiny();
+        hp.logits_fp32 = false;
+        let made = Made::new(&hp, 7);
+        let e = Model::bind(hp, &made, Options::default()).unwrap_err();
+        assert!(
+            matches!(e, ForwardError::Unsupported(_)) && e.to_string().contains("logits_fp32"),
+            "{e}"
+        );
+    }
+
+    /// The header keys a description writes refuse a count the header cannot hold by its key, in the crate's own error
+    /// (R9: a public function of `model` does not return a `String`).
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_count_past_u32_is_refused_by_its_key() {
+        let mut hp = tiny();
+        hp.n_vocab = usize::try_from(u64::from(u32::MAX) + 1).expect("a 64-bit usize");
+        let e = hp.keys().unwrap_err();
+        assert!(
+            matches!(&e, crate::placement::PlacementError::Metadata { key, .. } if key == "vocab_size"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("is not a u32"), "{e}");
     }
 
     /// Two models of different residual precision differ (the option reaches the arithmetic), and each is deterministic.

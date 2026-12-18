@@ -228,7 +228,10 @@ pub fn byte_to_cpt_table() -> [u32; 256] {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_lenient, decode_strict, encode_cpt, normalize_nfc};
+    use super::{
+        UNICODE_16_RUNS, after_unicode_14_class, decode_lenient, decode_strict, encode_cpt,
+        normalize_nfc,
+    };
 
     #[test]
     fn upper_unicode_boundary_round_trips() {
@@ -270,5 +273,73 @@ mod tests {
     #[should_panic(expected = "above U+10FFFF")]
     fn refuses_codepoint_above_unicode_limit() {
         decode_lenient(b"\xF4\x90\x80\x80", &mut Vec::new());
+    }
+
+    /// The Unicode 16 overlay is the table `crates/tokenizer/tools/gen-unicode16-table.py` wrote and
+    /// `crates/tokenizer/tools/mistral5-unicode-probe.py` compared with tiktoken once (9,485 code points, 0 differing, 2026-12-18): 75
+    /// runs in ascending order that do not touch, 9,485 code points in all, the classes in the counts below, the first
+    /// run U+0897 and the last U+323AF. A hand edit or a regeneration from another input moves one of them, and the
+    /// digest (FNV-1a 64 over each run's first, last and class as little-endian u32, u32, u8) moves with any change.
+    ///
+    /// The counts and the digest are measured on the table as checked in, by a script over its text (2026-12-18); they
+    /// are not a second derivation from `UnicodeData.txt`, which the generator reads.
+    ///
+    /// FAIL-first (2026-12-18, Spark): one class digit of one run changed (`(0x01E4F0, 0x01E4F9, 1)` to `2`) fails the class
+    /// counts (`[110, 37, 31, 9214, 93]` for `[120, 27, 31, 9214, 93]`); the same run's last code point moved by one
+    /// (`0x01E4F9` to `0x01E4FA`) fails the total (9486 for 9485). The digest is asserted after both and moves with
+    /// either.
+    #[test]
+    fn the_unicode_16_overlay_is_the_table_the_probe_compared() {
+        assert_eq!(UNICODE_16_RUNS.len(), 75);
+        let (mut total, mut per_class, mut digest) = (0u32, [0u32; 6], 0xCBF2_9CE4_8422_2325u64);
+        let mut previous_last = None::<u32>;
+        for &(first, last, class) in &UNICODE_16_RUNS {
+            assert!(
+                first <= last && (1..=5).contains(&class),
+                "{first:X}..{last:X} class {class}"
+            );
+            // Each run starts strictly after the one before it ends.
+            if let Some(p) = previous_last {
+                assert!(first > p, "{first:X} is not after {p:X}");
+            }
+            previous_last = Some(last);
+            total += last - first + 1;
+            per_class[usize::from(class)] += last - first + 1;
+            let bytes = [
+                first.to_le_bytes().as_slice(),
+                &last.to_le_bytes(),
+                &[class],
+            ]
+            .concat();
+            for b in bytes {
+                digest = (digest ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+        assert_eq!(total, 9485);
+        assert_eq!(
+            per_class[1..],
+            [120, 27, 31, 9214, 93],
+            "N, Lu/Lt, Ll, Lm/Lo, M"
+        );
+        assert_eq!(digest, 0xFBA6_5F7B_F05A_008E);
+        assert_eq!(UNICODE_16_RUNS[0], (0x897, 0x897, 5));
+        assert_eq!(UNICODE_16_RUNS[74], (0x3_1350, 0x3_23AF, 4));
+        // The lookup agrees with the table at every run's edges and at the code point either side of it.
+        for &(first, last, class) in &UNICODE_16_RUNS {
+            assert_eq!(after_unicode_14_class(first), Some(class), "{first:X}");
+            assert_eq!(after_unicode_14_class(last), Some(class), "{last:X}");
+            assert_ne!(
+                after_unicode_14_class(first - 1),
+                Some(class),
+                "{:X}",
+                first - 1
+            );
+            assert_ne!(
+                after_unicode_14_class(last + 1),
+                Some(class),
+                "{:X}",
+                last + 1
+            );
+        }
     }
 }

@@ -408,10 +408,13 @@ impl Hparams {
 
     /// The header keys, by suffix, that [`Hparams::read`] reads back as `self`; a count that is
     /// not a u32 is refused by key.
-    pub fn keys(&self) -> Result<Vec<(String, Value)>, String> {
+    pub fn keys(&self) -> Result<Vec<(String, Value)>, PlacementError> {
         let mut out = Vec::new();
-        let mut count = |key: &str, v: usize| -> Result<(), String> {
-            let v = u32::try_from(v).map_err(|_| format!("{key} {v} is not a u32"))?;
+        let mut count = |key: &str, v: usize| -> Result<(), PlacementError> {
+            let v = u32::try_from(v).map_err(|_| PlacementError::Metadata {
+                key: key.to_string(),
+                detail: format!("{v} is not a u32"),
+            })?;
             out.push((key.to_string(), Value::U32(v)));
             Ok(())
         };

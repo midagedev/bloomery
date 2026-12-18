@@ -491,7 +491,8 @@ impl<'a> Layer<'a> {
     }
 
     /// Projects K, V and (with an indexer) the index key of every row of `x` (`[t][hidden]`) and caches them at the next
-    /// positions.
+    /// positions. A row whose K, V or index key is not finite (a dot product of finite values that overflows f32) is refused by
+    /// name before anything of it is cached; the rows of `x` before it stay cached.
     pub fn append(&self, cache: &mut Cache, x: &[f32]) -> Result<(), AttnError> {
         let hidden = self.shape.hidden;
         self.check_cache(cache)?;
@@ -502,9 +503,20 @@ impl<'a> Layer<'a> {
             let xr = &x[t * hidden..(t + 1) * hidden];
             project(self.weights.wk, xr, &mut k);
             project(self.weights.wv, xr, &mut v);
+            let key = match &self.lists {
+                Lists::Own(ix) => Some(self.index_key(ix, xr)),
+                Lists::Previous => None,
+            };
+            // A dot of finite values can still overflow f32. The row is whole or not cached: the three values are
+            // checked before any store moves, so a refused row leaves K/V and the index keys as they were.
+            ensure_finite("a K row", &k)?;
+            ensure_finite("a V row", &v)?;
+            if let Some(key) = &key {
+                ensure_finite("an index key", key)?;
+            }
             self.push_kv(cache, &k, &v);
-            if let Lists::Own(ix) = &self.lists {
-                self.push_index_key(cache, ix, xr);
+            if let Some(key) = &key {
+                self.push_index_key(cache, key);
             }
             cache.rows += 1;
         }
@@ -665,7 +677,8 @@ impl<'a> Layer<'a> {
         }
     }
 
-    fn push_index_key(&self, cache: &mut Cache, ix: &IndexerWeights<'_>, x: &[f32]) {
+    /// The index key of the row `x`: its projection through the indexer's `wk`, LayerNormed.
+    fn index_key(&self, ix: &IndexerWeights<'_>, x: &[f32]) -> Vec<f32> {
         let nd = self.shape.index_head_dim;
         let mut raw = vec![0.0f32; nd];
         project(ix.wk, x, &mut raw);
@@ -677,13 +690,19 @@ impl<'a> Layer<'a> {
             self.shape.index_norm_eps,
             &mut key,
         );
+        key
+    }
+
+    /// Caches `key` (finite, from `index_key`) in the store's format.
+    fn push_index_key(&self, cache: &mut Cache, key: &[f32]) {
+        let nd = self.shape.index_head_dim;
         match &mut cache.index {
-            IndexStore::Exact(keys) => keys.extend_from_slice(&key),
+            IndexStore::Exact(keys) => keys.extend_from_slice(key),
             IndexStore::Fp8 { bytes, row_bytes } => {
                 let start = bytes.len();
                 bytes.resize(start + *row_bytes, 0);
                 let (codes, scale) = bytes[start..].split_at_mut(nd);
-                let s = quantize_group(&key, self.precision.floors.index_k_amax, codes);
+                let s = quantize_group(key, self.precision.floors.index_k_amax, codes);
                 scale.copy_from_slice(&s.to_le_bytes());
             }
             IndexStore::None => {}
@@ -1007,9 +1026,19 @@ pub fn is_valid_top_k(scores: &[f32], list: &[u32], top_k: usize) -> bool {
 
 /// `out = w x` for `w` row-major `[out.len()][x.len()]`: each value is a dot product accumulated in f64, rounded once to f32. A
 /// product big enough to pay for a dispatch runs its rows on the pool; a row's value does not depend on the split.
+///
+/// # Panics
+///
+/// When `w` is not `out.len()` rows of `x.len()` whole: every caller passes a slice [`check_weights`] or [`check_indexer`]
+/// measured, so a short one is a bug, and a shorter product would leave the tail of `out` as it was.
 fn project(w: &[f32], x: &[f32], out: &mut [f32]) {
     let k = x.len();
-    let rows = out.len().min(w.len() / k.max(1));
+    let rows = out.len();
+    assert_eq!(
+        w.len(),
+        rows * k,
+        "project: the weight slice holds the product's {rows} rows of {k} whole; its callers pass slices `check_weights` and `check_indexer` measured"
+    );
     let shared = Shared::new(out);
     par_chunks(rows, rows * k, |r| {
         for j in r {
@@ -1018,6 +1047,15 @@ fn project(w: &[f32], x: &[f32], out: &mut [f32]) {
             unsafe { shared.put(j, v) };
         }
     });
+}
+
+/// `values` all finite, else [`AttnError::NonFinite`] naming `what`.
+fn ensure_finite(what: &'static str, values: &[f32]) -> Result<(), AttnError> {
+    if values.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(AttnError::NonFinite { what })
+    }
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f64 {
@@ -1705,5 +1743,66 @@ mod tests {
             Err(AttnError::CacheMismatch)
         );
         assert_eq!(other.append(&mut cache, &x), Err(AttnError::CacheMismatch));
+    }
+
+    /// A K, V or index-key row that overflows f32 (a dot product of finite values) is refused by name before any
+    /// cache moves, on the FP8 store (where the encoder asserted) and on the exact one (which took the infinity or
+    /// the NaN silently); a refused row leaves the cache as it was, so the next row appends to what a fresh cache
+    /// would hold.
+    ///
+    /// Derived: with `|w| = |x| = 3e19` a row of 64 products is `64 * 9e38 = 5.8e40`, past f32's 3.4e38 and
+    /// well inside f64, where the dots accumulate.
+    #[test]
+    fn a_row_that_overflows_f32_is_refused_before_any_cache_moves() {
+        let huge = vec![3e19f32; HIDDEN];
+        let zero = vec![0.0f32; HIDDEN];
+        for precision in [Precision::NANO, Precision::EXACT] {
+            for (what, which) in [("a K row", 0), ("a V row", 1), ("an index key", 2)] {
+                let mut owned = Owned::generate(false);
+                match which {
+                    0 => owned.wk.fill(3e19),
+                    1 => owned.wv.fill(3e19),
+                    _ => owned.iwk.fill(3e19),
+                }
+                let layer = owned.full(precision);
+                let mut cache = layer.new_cache();
+                assert_eq!(
+                    layer.append(&mut cache, &huge),
+                    Err(AttnError::NonFinite { what }),
+                    "{what}, {precision:?}"
+                );
+                assert!(cache.is_empty(), "{what}: a refused row caches nothing");
+                layer
+                    .append(&mut cache, &zero)
+                    .expect("a zero row is finite");
+                let mut fresh = layer.new_cache();
+                layer
+                    .append(&mut fresh, &zero)
+                    .expect("a zero row is finite");
+                assert_eq!(
+                    (cache.len(), cache.kv_digest(), cache.index_digest()),
+                    (fresh.len(), fresh.kv_digest(), fresh.index_digest()),
+                    "{what}, {precision:?}: the refused row left the cache as it was"
+                );
+                // The exact stores keep no digest: their rows are read back through a pass.
+                let (a, b) = (
+                    layer.row(&cache, 0, &zero, None).expect("a pass"),
+                    layer.row(&fresh, 0, &zero, None).expect("a pass"),
+                );
+                assert_eq!(a.y, b.y, "{what}, {precision:?}");
+            }
+        }
+    }
+
+    /// `project` over a weight slice that is not its rows whole is a bug of the caller, never a shorter product
+    /// whose tail stays at its old value.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with `rows = out.len().min(w.len() / k)` this returns and the second output
+    /// keeps its 7.0.
+    #[test]
+    #[should_panic(expected = "project: the weight slice")]
+    fn a_product_over_a_short_weight_slice_is_refused() {
+        let mut out = [7.0f32; 2];
+        project(&[1.0, 2.0, 3.0], &[1.0, 1.0], &mut out);
     }
 }

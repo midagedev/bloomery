@@ -651,7 +651,7 @@ impl FolderMap for Checkpoint {
             logits_fp32: flag(&root, "unemb_logits_in_fp32")?,
             mtp,
         };
-        let mut keys = hp.keys().map_err(Error::Refused)?;
+        let mut keys = hp.keys().map_err(|e| Error::Refused(e.to_string()))?;
         // `moe.renorm_strategy` is `NORMALIZED_SIGMOID` (checked above), which the header
         // spells as the sigmoid router (`expert_gating_func`) and the renormalized weights.
         keys.sort_by(|a, b| a.0.cmp(&b.0));
