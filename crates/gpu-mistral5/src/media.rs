@@ -12,9 +12,9 @@
 //! A call stages its spans once ([`MediaStage`]: every row widened to f32 and uploaded back to back,
 //! `rows · n_embd · 4` bytes) and each embedding the pass writes is overlaid with the rows of its
 //! positions: a whole-card load's pass after the lookup of its rows ([`Body::enqueue_pass`]), a
-//! placed load's one-row step after the upload of its host embedding ([`Body::refresh`]). The
-//! stage lives for the call: [`Body::prompt`] runs as it does on text, so a call leaves the
-//! state a text prompt of the same length leaves.
+//! placed load's pass or step after the upload of its host embedding rows ([`Body::stage_pass`]).
+//! The stage lives for the call: [`Body::prompt`] runs as it does on text (a placed load's one id
+//! is its step), so a call leaves the state a text prompt of the same length leaves.
 
 use std::ops::Range;
 
