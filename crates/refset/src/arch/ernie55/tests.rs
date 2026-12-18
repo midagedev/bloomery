@@ -6,7 +6,7 @@ use crate::fixture::with_root;
 use std::path::{Path, PathBuf};
 
 /// The vendor's folder's first shard, the real file the profile names: a set of it is stale for the fixture family.
-const VENDOR_SHARD: &str = "/models/ERNIE-5.5-Flash-Preview/model-00001-of-00128.safetensors";
+const VENDOR_SHARD: &str = "/data/models/ERNIE-5.5-Flash-Preview/model-00001-of-00128.safetensors";
 
 /// The keys of the cut's first shard, as `tools/fixture-cuts/ernie55.json` and the cutter write them.
 const CUT_META: [(&str, &str); 9] = [

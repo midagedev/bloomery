@@ -464,6 +464,11 @@ impl Server {
         if tok.stops().is_empty() {
             return Err(ServeError::NoStops);
         }
+        // A server with no prompt cache (`--cache-ram 0`, or a seat whose default is none) keeps no
+        // copy of past requests' text in the tokenizer either.
+        if engine.cache_ram() == 0 {
+            tok.memo_limit(0);
+        }
         let props = engine.props_engine();
         let cache_identity = props.cache_identity.clone();
         let engine_props = engine_object(&props);

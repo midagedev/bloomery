@@ -18,7 +18,7 @@ use crate::family::{Build, Family, Identity};
 
 /// The file every `logits-qwen38d` set is dumped from: lmstudio-community's Qwen3.8-27B Q4_K_M
 /// (`tools/ref/models/qwen38d.sh`).
-pub const MODEL: &str = "/models/Qwen3.8-27B/Qwen3.8-27B-Q4_K_M.gguf";
+pub const MODEL: &str = "/data/models/Qwen3.8-27B/Qwen3.8-27B-Q4_K_M.gguf";
 
 /// The first 64 and 4,096 ids of the prose corpus as the prompt, each with the 32 ids after them forced.
 pub const P64: &str = "ref_qwen38d_logits_p64";

@@ -1719,7 +1719,7 @@ dump-ref-nemotron-moe:
 build-lfm3-lcpp:
     BLOOMERY_BOX_ENV='LCPP_BUILD_PIN=19cce6919992fdffd92e0ac152caaf1e2b8f254e LCPP_BUILD_TREE=/home/user/llama.cpp-19cce691 LCPP_BUILD_DIR=/root/lcpp-lfm3 LCPP_BUILD_TARGETS=llama,mtmd,llama-common,llama-tokenize,llama-bench' ./tools/box.sh '[ "$(id -u)" = 0 ] || { echo "build-lfm3-lcpp: this recipe requires root on the box (/root/lcpp-lfm3 and /home/user); run build-lcpp-qvis.sh directly with writable LCPP_BUILD_DIR and LCPP_BUILD_TREE on a local machine" >&2; exit 2; }; setsid -f bash tools/ref/qvis/build-lcpp-qvis.sh </dev/null >/dev/null 2>&1'
 
-# LFM3-1.7B's three GGUF files (Q4_K_M, Q8_0, BF16) at the profile's Hugging Face revision into /models/LFM3-1.7B-GGUF, checked against
+# LFM3-1.7B's three GGUF files (Q4_K_M, Q8_0, BF16) at the profile's Hugging Face revision into /data/models/LFM3-1.7B-GGUF, checked against
 # the table's bytes and sha256, and the REVISION file beside them (tools/ref/fetch-lfm3.sh). A file that matches stays. The queue's
 # 300 s is derived (6.41 GB at an assumed 100 MB/s plus the sha256 pass); the box's link is not measured.
 fetch-lfm3:
@@ -2801,8 +2801,11 @@ gate-qwen3-plan:
 # 순수 게이트(rejects_unaligned_k)는 #[ignore]가 아니라 --include-ignored로 같이 돈다.
 # `--test generic` holds the generic host dot (qdot::generic) to the hand kernels' bits and the type rows' activation
 # forms to the kernel list.
+# `hw_iq3xxs_kernel_predicts_ik` is a named `deferred(stale reference)` line and `--skip`: its ik dump ($BLOOMERY_DATA/ref/iq3xxs-ik-dot.txt)
+# is of the Qwen3.8 UD-Q3_K_XL shard that left the box with the old HDD, and the test now reads the Inkling-2-Mini UD-IQ3_XXS file;
+# `bash tools/ref/build-qdot-ref.sh iq3xxs_ref` (ik, lab) dumps the pair again and lifts the skip.
 gate-qdot:
-    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-qdot --test qdot --test generic -- --include-ignored --nocapture'
+    ./tools/box.sh 'echo "deferred(stale reference): qdot hw_iq3xxs_kernel_predicts_ik compares with the ik dump of the Qwen3.8 UD-Q3_K_XL shard, which the box no longer has; build-qdot-ref.sh iq3xxs_ref dumps the file the test now reads" && bash tools/gate.sh --release -p bloomery-qdot --test qdot --test generic -- --include-ignored --nocapture --skip hw_iq3xxs_kernel_predicts_ik'
 
 # The quant gate: every gguf::QROWS row against llama.cpp mainline's quant oracle ($BLOOMERY_DATA/ref-quant, `just dump-ref-quant`):
 # (a) the sizes the harness wrote, (b) dequant_row bit-equal to to_float, (c) the host activation encoder bit-equal to from_float
@@ -3169,11 +3172,11 @@ gate-ernie55-quant:
 # The Amazon Ergo fixture cut (tools/fixture-cuts/ergo.json; tools/ref/models/ergo.sh): the folder's first four layers (the dense block, two
 # window-512 layers, the full NoPE layer) with the dense width 1,024 and the expert width 512, every plane cut on whole 32-value MXFP4 blocks,
 # into /models/fixtures/ergo (`fixture cut` refuses an existing directory), then `fixture verify` against the source. ERGO_HF_FOLDER names
-# the source (default the released MXFP4 folder). The reads are the shards of layers 0 to 3 and the unlayered tensors, from the HDD that
-# holds the folder. Predicted wall [derived: 12.9 GB of embedding and head and four layers' shards of 9.7 GB at the HDD's sequential
+# the source (required: the box does not keep the released MXFP4 folder, so with none set the recipe ends by name). The reads are the shards of
+# layers 0 to 3 and the unlayered tensors, from the drive that holds the folder. Predicted wall [derived: 12.9 GB of embedding and head and four layers' shards of 9.7 GB at the HDD's sequential
 # rate, a cut writing 18.4 GB]: under 10 min.
 cut-ergo:
-    BLOOMERY_MODEL=ergo ./tools/box.sh 'cargo build --release -p bloomery-model-hf --bin fixture && target/release/fixture cut ${ERGO_HF_FOLDER:-/data/moved/models/Ergo-MXFP4} /models/fixtures/ergo --spec tools/fixture-cuts/ergo.json --card-budget 12G && target/release/fixture verify /models/fixtures/ergo --source ${ERGO_HF_FOLDER:-/data/moved/models/Ergo-MXFP4}'
+    BLOOMERY_MODEL=ergo ./tools/box.sh 'cargo build --release -p bloomery-model-hf --bin fixture && target/release/fixture cut ${ERGO_HF_FOLDER:?ERGO_HF_FOLDER names the vendor Ergo folder, which the box does not keep} /models/fixtures/ergo --spec tools/fixture-cuts/ergo.json --card-budget 12G && target/release/fixture verify /models/fixtures/ergo --source ${ERGO_HF_FOLDER:?ERGO_HF_FOLDER names the vendor Ergo folder, which the box does not keep}'
 
 # The Amazon Ergo cut's GGUF twin, the file tools/ref/models/ergo.sh names in GGUF_FIXTURE and the oracle (`just dump-ref-ergo`) reads:
 # /models/fixtures/ergo-gguf/ergo-cut.gguf, written from the cut folder (`just cut-ergo`) by the quantize gate's cut test
@@ -3192,13 +3195,15 @@ cut-ergo-gguf:
 # printing and writing nothing, a folder whose shards are still arriving planned from its config, every refusal by name; then the fixture
 # cut (`just cut-ergo`, the fixture root's ergo, ERGOQ_CUT names another) written to a GGUF and held to the same clauses and to its
 # `bloomery.fixture.*` keys. The GGUF goes under the temp dir and is removed (ERGOQ_WORK moves it; ERGOQ_OUT keeps one). Fixture-only
-# (tools/ref/fixture-only.sh): the cut is four layers, the vendor's 64-layer folder is refused by name. Predicted wall [derived: the ERNIE
-# gate's build 32 s and its two runs over a 5.5 GB cut 17.5 s, scaled by bytes to this 18.4 GB cut]: under 5 min.
+# (tools/ref/fixture-only.sh): the cut is four layers, the vendor's 64-layer folder is refused by name. Its one clause that reads the vendor's
+# folder, hw_the_full_folder_plan_prints_types_and_bytes, is a named `deferred(no vendor folder)` line and `--skip`: the box does not keep the
+# folder and this recipe has no real tier, so no automatic run covers the clause; run it by hand with ERGOQ_FULL=<folder>. Predicted wall [derived:
+# the ERNIE gate's build 32 s and its two runs over a 5.5 GB cut 17.5 s, scaled by bytes to this 18.4 GB cut]: under 5 min.
 gate-ergo-quant:
-    BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-ergo-quant && bash tools/gate.sh --release -p bloomery-model-hf --test ergo_quantize -- --include-ignored --nocapture --test-threads=1'
+    BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-ergo-quant && echo "deferred(no vendor folder): ergo_quantize hw_the_full_folder_plan_prints_types_and_bytes reads the released folder, which the box does not keep (ERGOQ_FULL names it by hand); no automatic run covers it" && bash tools/gate.sh --release -p bloomery-model-hf --test ergo_quantize -- --include-ignored --nocapture --test-threads=1 --skip hw_the_full_folder_plan_prints_types_and_bytes'
 
 # ERNIE 5.5 Flash Preview's two halves in one pass (host only, no card; the model folder is the profile's, tools/ref/models/ernie5_5.sh:
-# /models/ERNIE-5.5-Flash-Preview in the real tier, the cut tools/fixture-cuts/ernie55.json makes in /models/fixtures/ernie55 in the fixture tier).
+# /data/models/ERNIE-5.5-Flash-Preview in the real tier, the cut tools/fixture-cuts/ernie55.json makes in /models/fixtures/ernie55 in the fixture tier).
 # The description: the config's keys, the header's reading, the layers' stores, the plan on one 32 GB card, the stems both halves name and the
 # refusals by name (crates/model/tests/ernie55_desc.rs and arch::ernie55, on a header built here from the loader's stem table). The loader: the
 # quantization config's 128 by 128 FP8 scales (a bare `linear_o_group_proj` among them) and MXFP4 experts (crates/hf), the `ernie5` pre-tokenizer
@@ -5066,7 +5071,7 @@ gate-inkling2-mix:
 # host tier's batch service computing exactly each table's host slots. Real tier only; the gate names the file itself (refset::arch::inkling2::small::MODEL),
 # planned at the gate plan's bytes.
 gate-inkling2-mix-small:
-    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-inkling2-mix-small && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_mix && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_mix --file /models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf --placed-only'
+    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-inkling2-mix-small && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_mix && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_mix --file /data/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf --placed-only'
 
 # The official Inkling 2 Mini folder on the card (gate_inkling2_official's doc): the folder opened in both arms of
 # BLOOMERY_INK2_DENSE (bf16: the dense as stored, q8_0: written as Q8_0 at load); the arms' dense types and resident bytes
@@ -5618,7 +5623,7 @@ gate-inkling2-serve:
 # --- inkling2vserve ---
 
 # Inkling 2's image input served (gate_inkling2v_serve's doc): the Inkling 2 seat of bloomery-serve under --mmproj on the Mini's real
-# file and its real encoder (the profile's /models/Inkling-2-Mini-GGUF/mmproj-BF16.gguf). A draft word beside --mmproj stops before any
+# file and its real encoder (the profile's /data/models/Inkling-2-Mini-GGUF/mmproj-BF16.gguf). A draft word beside --mmproj stops before any
 # plan, the unset word plans the recall draft (a media load takes no DSpark draft); one server under --mmproj 8192 renders the oracle's
 # 192 chat ids (ref_inkling2_vis_chatids_i1) for the picture's request, answers it at usage.prompt_tokens 192 three times at temperature 0
 # with the shapes named, answers the same count on /v1/messages (count_tokens and the usage's sum), keeps a shared prefix whole (a second

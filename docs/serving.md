@@ -676,12 +676,20 @@ which hold their own state; `orphaned` names the ones left with their parent gon
 ```json
 {"cleared": [{"id": "p0", "kind": "prompt", "name": null, "pinned": false, "tokens": 10, "bytes": 56},
              {"id": "s0", "kind": "slot", "slot": 0, "tokens": 10, "bytes": null}],
- "freed": {"host_bytes": 56, "slot_positions": 10},
+ "freed": {"host_bytes": 56, "slot_positions": 10, "fragment_memo_bytes": 0},
  "left_pinned": 0,
  "orphaned": [],
  "gave_back": null,
  "timings": {"clear_ms": 0.1}}
 ```
+
+The tokenizer keeps one more thing of past requests: a memo of the ids of each stretch of text of 64 bytes or more that
+lies between two special tokens (two generations, 64 MiB at most, `crates/tokenizer/src/memo.rs`), so that a conversation
+sent again is not encoded again. It holds the clients' text, so the cache controls reach it. `GET /cache` lists it as
+`fragment_memo` (`limit_bytes`, `used_bytes`, `entries`, `hits`, `hit_bytes`, `misses`; `null` where a vocabulary keeps
+none). `POST /cache/clear` with `{"all": true}` drops it and `freed.fragment_memo_bytes` says how much it held (0 for any
+other selector, `null` where there is none). A server whose prompt cache is off (`--cache-ram 0`, or a seat whose default
+is 0) starts with its limit at 0 and keeps no text. `--cache-ttl` does not age it: its bounds are its limit and a clear.
 
 `freed.host_bytes` is the prompt-cache bytes that went. `gave_back` is the card bytes the clear's own resets gave back
 to the pool by `--kv-giveback reset` (below): `null`, not 0, on a seat that has no give-back, and 0 where it has one and

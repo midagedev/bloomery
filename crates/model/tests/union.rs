@@ -110,6 +110,8 @@
 
 #[path = "common/columns.rs"]
 mod columns;
+#[path = "common/model_path.rs"]
+mod model_path;
 #[path = "common/panics.rs"]
 mod panics;
 #[path = "common/r8layer.rs"]
@@ -1043,17 +1045,10 @@ fn hw_union_tail_matches_batches_v41() {
     );
 }
 
-/// V2-Lite, the file the stage-1 gates open: `$BLOOMERY_MODEL` or the box's
-/// default path.
-fn v2lite_path() -> String {
-    std::env::var("BLOOMERY_MODEL")
-        .unwrap_or_else(|_| "/models/small/DeepSeek-V2-Lite-Chat.Q3_K_M.gguf".into())
-}
-
 #[test]
 #[ignore = "hw: needs the box and the V2-Lite model file"]
 fn hw_union_file_matches_per_column_v2lite() {
-    let g = gguf::Gguf::open(v2lite_path()).unwrap();
+    let g = gguf::Gguf::open(model_path::model_path()).unwrap();
     let derived = model::arch::deepseek2::derived::Derived::new(&g).unwrap();
     let plan = derived.block_plan(1).unwrap().moe().unwrap();
     let embd = plan.gate_views[0].dims[0] as usize;

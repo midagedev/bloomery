@@ -22,7 +22,7 @@
 # shellcheck disable=SC2034
 MODEL_NAME=qwen35moe
 : "${IK:=/home/user/ik-idxkey}"
-MODEL=${BLOOMERY_REF_MODEL:-/models/MiniCPM-V-4.7-35B-A3B/MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf}
+MODEL=${BLOOMERY_REF_MODEL:-/data/models/MiniCPM-V-4.7-35B-A3B/MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf}
 : "${REF_CTX:=512}"
 : "${REF_SET_CPU:=ref_minicpmv47}"
 : "${REF_SET_CUDA:=ref_cuda_minicpmv47}"

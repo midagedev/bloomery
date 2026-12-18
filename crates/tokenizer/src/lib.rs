@@ -21,6 +21,7 @@ mod decode;
 mod encoder;
 mod guard;
 mod letter_case_table;
+mod memo;
 mod merge;
 mod pretok;
 mod spelling;
@@ -36,6 +37,7 @@ use std::path::Path;
 use memchr::memmem::Finder;
 
 pub use decode::{Decoder, SpaceCleaner, byte_decoder};
+pub use memo::MemoStats;
 pub use tekken::{Image, Setting, Tekken};
 pub use unicode::byte_to_cpt_table;
 pub use vocab::{Specials, attr};
@@ -124,9 +126,10 @@ pub struct Tokenizer {
     specials: Vec<u32>,
     finders: Vec<Finder<'static>>,
     /// Single-pass prefilter for `partition` / `partition_leftmost`: maps each
-    /// leading byte to the indices into `specials`/`finders` whose needle starts
-    /// with that byte, plus the distinct leading bytes when there are at most 3
-    /// (allowing SIMD `memchr`/`memchr2`/`memchr3` scans).
+    /// position's first two bytes to the indices into `specials`/`finders` whose
+    /// needle starts with them (a one-byte needle, with its leading byte), plus the
+    /// distinct leading bytes when there are at most 3 (allowing SIMD
+    /// `memchr`/`memchr2`/`memchr3` scans).
     special_prefilter: SpecialPrefilter,
     /// Whether the partition cuts leftmost-longest, as Hugging Face's `tokenizers` splits on its
     /// added tokens (a vocabulary marked as one, [`Pre::hf_reading`]), where the reference's
@@ -135,11 +138,14 @@ pub struct Tokenizer {
     /// The special tokens' spellings, as [`Tokenizer::guard`] searches them.
     spellings: guard::Spellings,
     pieces: Vec<Box<[u8]>>,
+    /// Text fragments already encoded ([`Tokenizer::with_fragment_memo`], [`Tokenizer::clear_fragment_memo`],
+    /// [`Tokenizer::set_fragment_memo_budget`]); a clone starts empty.
+    memo: memo::FragmentMemo,
 }
 
-/// Single-pass prefilter indexing special tokens by their first byte so
-/// `partition` and `partition_leftmost` only run `memmem` over special tokens
-/// that actually occur in `text`.
+/// Single-pass prefilter indexing special tokens by their first two bytes (a one-byte one by its
+/// first) so `partition` and `partition_leftmost` only run `memmem` over special tokens that
+/// actually occur in `text`.
 #[derive(Clone)]
 struct SpecialPrefilter {
     /// 256-bit mask of leading bytes present in any special token.
@@ -147,8 +153,15 @@ struct SpecialPrefilter {
     /// Up to 3 distinct leading bytes (enables SIMD `memchr`/`memchr2`/`memchr3`).
     few: [u8; 3],
     few_len: u8,
-    /// Per leading byte: indices into `specials`/`finders`.
+    /// Per leading byte: indices into `specials`/`finders` of the one-byte needles.
     by_first: Box<[Vec<u32>; 256]>,
+    /// The needles of two bytes or more, by their first two bytes: `pair_slot[b0 << 8 | b1]` is one
+    /// more than the index in `pairs` of their indices, 0 where there are none. A text position
+    /// then tries the few needles that begin like the text does and not every needle with its
+    /// leading byte (a vocabulary with thousands of `<unusedN>` tokens has a `<` in every turn
+    /// marker, and each `<` tried them all).
+    pair_slot: Box<[u32]>,
+    pairs: Vec<Vec<u32>>,
 }
 
 impl SpecialPrefilter {
@@ -157,6 +170,8 @@ impl SpecialPrefilter {
         let mut by_first: Box<[Vec<u32>; 256]> = Box::new(std::array::from_fn(|_| Vec::new()));
         let mut few = [0u8; 3];
         let mut few_len = 0usize;
+        let mut pair_slot = vec![0u32; 1 << 16].into_boxed_slice();
+        let mut pairs: Vec<Vec<u32>> = Vec::new();
         for (k, finder) in finders.iter().enumerate() {
             let needle = finder.needle();
             let Some(&b0) = needle.first() else {
@@ -170,13 +185,25 @@ impl SpecialPrefilter {
                 }
                 few_len += 1;
             }
-            by_first[b0 as usize].push(k as u32);
+            if let Some(&b1) = needle.get(1) {
+                let slot = &mut pair_slot[usize::from(b0) << 8 | usize::from(b1)];
+                if *slot == 0 {
+                    pairs.push(Vec::new());
+                    *slot = u32::try_from(pairs.len())
+                        .expect("a pair group per pair of bytes: at most 65,536");
+                }
+                pairs[*slot as usize - 1].push(k as u32);
+            } else {
+                by_first[b0 as usize].push(k as u32);
+            }
         }
         Self {
             first_mask,
             few,
             few_len: few_len.min(4) as u8,
             by_first,
+            pair_slot,
+            pairs,
         }
     }
 
@@ -198,7 +225,13 @@ impl SpecialPrefilter {
         let mut check_at = |pos: usize| {
             let b0 = text[pos];
             let tail = &text[pos..];
-            for &k_u32 in &self.by_first[b0 as usize] {
+            let pair = tail.get(1).map_or(&[][..], |&b1| {
+                match self.pair_slot[usize::from(b0) << 8 | usize::from(b1)] {
+                    0 => &[],
+                    slot => &self.pairs[slot as usize - 1],
+                }
+            });
+            for &k_u32 in self.by_first[b0 as usize].iter().chain(pair) {
                 let k = k_u32 as usize;
                 if seen[k] {
                     continue;
@@ -290,7 +323,39 @@ impl Tokenizer {
             leftmost,
             spellings,
             pieces,
+            memo: memo::FragmentMemo::new(memo::DEFAULT_BUDGET),
         })
+    }
+
+    /// This tokenizer with a fragment memo of `budget` bytes (keys and ids together; the default is
+    /// 64 MiB, 0 turns it off). `encode` keeps each text fragment of at least 64 bytes (what lies
+    /// between two special tokens) with its ids, and serves a fragment it holds from that, so a chat
+    /// sent again with its history costs the new turn's encode and a hash of the old turns, not the
+    /// whole conversation's encode. The ids are the same either way: a fragment's ids depend on its
+    /// bytes alone, and a hit compares the whole fragment.
+    #[must_use]
+    pub fn with_fragment_memo(mut self, budget: usize) -> Tokenizer {
+        self.memo = memo::FragmentMemo::new(budget);
+        self
+    }
+
+    /// What the fragment memo has served and kept so far, and the most it may keep.
+    pub fn fragment_memo_stats(&self) -> MemoStats {
+        self.memo.stats()
+    }
+
+    /// Drops every fragment the memo holds and returns the bytes it held. The memo keeps copies
+    /// of the text it was asked to encode, so a server that drops what it keeps of past requests
+    /// calls this with it. What the memo has served so far stays counted.
+    pub fn clear_fragment_memo(&self) -> usize {
+        self.memo.clear()
+    }
+
+    /// Sets the most bytes the memo may keep (keys and ids together), at once and through a shared
+    /// handle: it drops what it held, and 0 turns it off. [`Tokenizer::with_fragment_memo`] sets it
+    /// before the tokenizer is shared.
+    pub fn set_fragment_memo_budget(&self, budget: usize) {
+        self.memo.set_budget(budget);
     }
 
     /// Token ids of `text`. `add_special` adds BOS/EOS where the vocabulary
@@ -397,12 +462,11 @@ impl Tokenizer {
             match frag {
                 Frag::Token(id) => out.push(id),
                 Frag::Text { start, len } => {
-                    self.encoder.text(
-                        &text[start..start + len],
-                        &self.vocab.token_to_id,
-                        &mut scratch,
-                        &mut out,
-                    );
+                    let fragment = &text[start..start + len];
+                    self.memo.text(fragment, &mut out, |out| {
+                        self.encoder
+                            .text(fragment, &self.vocab.token_to_id, &mut scratch, out);
+                    });
                 }
             }
         }
@@ -2217,6 +2281,70 @@ mod tests {
         );
     }
 
+    /// The pair index finds the specials a scan with `memmem` finds, for random needle sets that
+    /// share prefixes (one to six lead bytes, so that every branch of `present` runs), one-byte needles
+    /// among them, with `parse_special` both ways.
+    #[test]
+    fn special_prefilter_pair_index_finds_what_a_scan_finds() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = move |n: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
+        };
+        let leads = b"<>[]{@";
+        let rest = b"<>ab[]x";
+        for round in 0..2000 {
+            let lead_count = 1 + below(6);
+            let n = 1 + below(40);
+            let needles: Vec<Vec<u8>> = (0..n)
+                .map(|_| {
+                    let mut v = vec![leads[below(lead_count)]];
+                    v.extend((0..below(6)).map(|_| rest[below(rest.len())]));
+                    v
+                })
+                .collect();
+            let finders: Vec<super::Finder<'static>> = needles
+                .iter()
+                .map(|n| super::Finder::new(n).into_owned())
+                .collect();
+            let specials: Vec<u32> = (0..n as u32).collect();
+            let attrs: Vec<u32> = (0..n)
+                .map(|_| [attr::CONTROL, attr::USER_DEFINED, attr::UNKNOWN][below(3)])
+                .collect();
+            let pre = super::SpecialPrefilter::new(&finders);
+            let text: Vec<u8> = (0..below(200))
+                .map(|_| {
+                    if below(3) == 0 {
+                        leads[below(lead_count)]
+                    } else {
+                        rest[below(rest.len())]
+                    }
+                })
+                .collect();
+            for parse_special in [true, false] {
+                let want: Vec<usize> = (0..n)
+                    .filter(|&k| {
+                        parse_special
+                            || attrs[specials[k] as usize] & (attr::CONTROL | attr::UNKNOWN) == 0
+                    })
+                    .filter(|&k| finders[k].find(&text).is_some())
+                    .collect();
+                assert_eq!(
+                    pre.present(&text, &specials, &attrs, &finders, parse_special),
+                    want,
+                    "round {round} parse_special {parse_special}: needles {:?} text {:?}",
+                    needles
+                        .iter()
+                        .map(|n| String::from_utf8_lossy(n))
+                        .collect::<Vec<_>>(),
+                    String::from_utf8_lossy(&text)
+                );
+            }
+        }
+    }
+
     #[test]
     fn special_prefilter_mask_path_matches_four_plus_lead_bytes() {
         let needles = [b"<|a|>".as_slice(), b"[BOS]", b"{END}", b"@SEP@"];
@@ -2269,5 +2397,7 @@ mod tests {
 
 #[cfg(test)]
 mod guard_tests;
+#[cfg(test)]
+mod memo_tests;
 #[cfg(test)]
 mod spm_tests;

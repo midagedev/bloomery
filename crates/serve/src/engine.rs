@@ -264,6 +264,25 @@ pub trait Tokenizer: Send + Sync {
     fn user_start(&self) -> Vec<u32> {
         Vec::new()
     }
+    /// What the vocabulary keeps of the texts it has encoded, for the server's cache controls: the
+    /// tokenizer's fragment memo ([`tokenizer::MemoStats`]) holds the text of each long stretch a
+    /// request sent, with its ids, so that a conversation sent again is not encoded again. `None`
+    /// (the default) where the vocabulary keeps none.
+    fn memo_stats(&self) -> Option<tokenizer::MemoStats> {
+        None
+    }
+    /// Drops what [`Tokenizer::memo_stats`] reports and returns the bytes it held; 0 where the
+    /// vocabulary keeps none.
+    fn memo_clear(&self) -> usize {
+        0
+    }
+    /// Sets the most bytes the memo may keep, 0 turning it off, and drops what it held. The server
+    /// calls it with 0 at its start when its prompt cache is off ([`Engine::cache_ram`]), so that a
+    /// server asked to keep nothing of past requests keeps no copy of their text either. A
+    /// vocabulary that keeps no memo does nothing (the default).
+    fn memo_limit(&self, bytes: usize) {
+        let _ = bytes;
+    }
 }
 
 /// What the server needs from a model.

@@ -14,7 +14,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TESTS=$HERE/../tests
 LCPP=${LCPP:-/home/user/llama.cpp-raon}
-MODEL=${MODEL:-/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf}
+MODEL=${MODEL:-/data/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf}
 TOKENIZE=$LCPP/build/bin/llama-tokenize
 [ -x "$TOKENIZE" ] || { echo "raon-oracle: no $TOKENIZE" >&2; exit 66; }
 [ -f "$MODEL" ] || { echo "raon-oracle: no vocabulary file at $MODEL" >&2; exit 66; }

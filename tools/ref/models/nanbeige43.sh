@@ -36,7 +36,7 @@
 # shellcheck disable=SC2034
 MODEL_NAME=nanbeige43
 : "${IK:=/home/user/ik-idxkey}"
-MODEL=${BLOOMERY_REF_MODEL:-/models/Nanbeige4.3-33B/Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf}
+MODEL=${BLOOMERY_REF_MODEL:-/data/models/Nanbeige4.3-33B/Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf}
 : "${LCPP:=/home/user/llama.cpp-mainline}"
 LCPP_PIN=53ed051ce5e8193652e449f43216ca3859454f49
 : "${LCPPBIN:=$LCPP/build/bin/llama-bench}"

@@ -507,6 +507,13 @@ impl MockEngine {
         }
     }
 
+    /// The same mock over `tok`'s vocabulary, for a test of what the server asks of a vocabulary
+    /// ([`Tokenizer::memo_clear`]) or reads of it.
+    #[must_use]
+    pub fn with_tokenizer(self, tok: Arc<dyn Tokenizer>) -> Self {
+        MockEngine { tok, ..self }
+    }
+
     /// The same mock naming `quantum` as the grid its prompt calls are
     /// bit-neutral to cut on ([`Engine::prompt_quantum`]), so the server may
     /// run one of its prompts a call a round between the other busy slots'

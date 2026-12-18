@@ -5,10 +5,12 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 #[path = "common/kimi_toy.rs"]
 mod kimi_toy;
+#[path = "common/prepare_bin.rs"]
+mod prepare_bin;
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("prepare-kimi-{tag}-{}", std::process::id()));
@@ -19,8 +21,7 @@ fn scratch(tag: &str) -> PathBuf {
 
 /// `prepare` run with `args`.
 fn prepare(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_prepare"))
-        .env_remove("BLOOMERY_PREPARE_Q8")
+    prepare_bin::command(env!("CARGO_BIN_EXE_prepare"))
         .args(args)
         .output()
         .unwrap()

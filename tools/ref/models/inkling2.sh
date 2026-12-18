@@ -11,7 +11,7 @@
 #
 #   MODEL   the Mini's UD-Q4_K_XL file (17.6 GB, one shard, the loop of the core [6, 18) three
 #           times). BLOOMERY_REF_MODEL moves it; a caller's own MODEL= is ignored. The Small's
-#           six-shard UD-Q2_K_XL under /models/Inkling-2-Small-GGUF/ is the loopless case; the
+#           six-shard UD-Q2_K_XL under /data/models/Inkling-2-Small-GGUF/ is the loopless case; the
 #           meta gate reads it by its own path.
 #   LCPP    the family's oracle tree: PR #32695 at its head 6196d9802 ("convert: register the looped
 #           Inkling 2 architecture separately", the naming the Mini's file uses) carrying
@@ -29,7 +29,7 @@
 #   The fixture the fixture tier's model: thirteen layers of the Mini — the stem block whole, one
 #           whole core block, a coda layer of the Q8_0 experts — at the experts narrowed to 512,
 #           crates/model/src/arch/inkling2/fixture.rs `spec`, planted by:
-#             target/release/fixture generate /models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf /models/fixtures/inkling2
+#             target/release/fixture generate /data/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf /models/fixtures/inkling2
 #             target/release/fixture verify /models/fixtures/inkling2/inkling2-fixture-00001-of-00001.gguf
 #
 # SC2034: every name here is read by the file that sources this one.
@@ -38,5 +38,5 @@ MODEL_NAME=inkling2
 # The default IK is only so IKBIN can be formed: ik has no inkling2.
 : "${IK:=/home/user/ik-idxkey}"
 : "${LCPP:=/home/user/llama.cpp-pr32695-scale}"
-MODEL=${BLOOMERY_REF_MODEL:-/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf}
-DSPARK_HF=${BLOOMERY_INKLING2_HF:-/models/Inkling-2-Mini}
+MODEL=${BLOOMERY_REF_MODEL:-/data/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf}
+DSPARK_HF=${BLOOMERY_INKLING2_HF:-/data/models/Inkling-2-Mini}

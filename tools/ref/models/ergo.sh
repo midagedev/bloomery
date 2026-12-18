@@ -8,15 +8,16 @@
 #
 #   MODEL   the vendor's MXFP4 checkpoint folder (65 safetensors shards, 626 GB: BF16 attention, dense block, head and shared
 #           experts, the F32 token embedding, MXFP4 routed experts as one 3-D U8 plane a projection beside its E8M0 scales). The
-#           quantizer and the folder loader read it in its own formats. BLOOMERY_REF_MODEL moves it. The fixture tier's model is
+#           quantizer and the folder loader read it in its own formats. The box does not keep it, so MODEL has no default path:
+#           BLOOMERY_REF_MODEL names it, and a real-tier command with none set ends by name in the gates' `model_file::none`. The fixture tier's model is
 #           the folder `fixture cut` writes (tools/fixture-dirs.tsv, tools/fixture-cuts/ergo.json): layers 0 (the dense block),
 #           1 and 2 (window-512 layers, the router, the per-expert output norm) and 3 (the full NoPE layer) of the checkpoint's own
 #           first four, in their stored bits, the dense width 1,024 and the expert width 512; the card budget is the first shard's
 #           (bloomery.fixture.card_budget, `fixture rebudget` moves it):
 #             cargo build --release -p bloomery-model-hf --bin fixture
-#             target/release/fixture cut /data/moved/models/Ergo-MXFP4 /models/fixtures/ergo \
+#             target/release/fixture cut <vendor folder> /models/fixtures/ergo \
 #               --spec tools/fixture-cuts/ergo.json --card-budget 12G
-#             target/release/fixture verify /models/fixtures/ergo --source /data/moved/models/Ergo-MXFP4
+#             target/release/fixture verify /models/fixtures/ergo --source <vendor folder>
 #   GGUF_MODEL
 #           none: the real tier's GGUF is not written yet, so a command that needs it ends at `gguf_model`'s named 66
 #           (BLOOMERY_REF_GGUF_MODEL names one). The bootstrap set `bloomery-quantize --hf` writes of MODEL (`docs/quantize.md`,
@@ -48,7 +49,7 @@
 MODEL_NAME=ergo
 # The default IK is only so IKBIN can be formed: ik has no ergo.
 : "${IK:=/home/user/ik-idxkey}"
-MODEL=${BLOOMERY_REF_MODEL:-/data/moved/models/Ergo-MXFP4}
+MODEL=${BLOOMERY_REF_MODEL:-}
 GGUF_MODEL=${BLOOMERY_REF_GGUF_MODEL:-}
 GGUF_FIXTURE=ergo-gguf/ergo-cut.gguf
 GGUF_FIXTURE_IQ=ergo-iq-gguf/ergo-iq-fixture-00001-of-00001.gguf

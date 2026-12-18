@@ -10,6 +10,9 @@
 //! The gates assert with `assert!` (not `debug_assert!`) because they run in release.
 
 mod common;
+/// The model crate's one owner of the file the gates open (the oracle's, `deepseek2`).
+#[path = "../../model/tests/common/model_path.rs"]
+mod model_path;
 
 use common::{q82_blocks, restore_q82x4};
 use gguf::GgmlType;
@@ -17,16 +20,12 @@ use gguf::quant::{
     ActivationFormat, Nvfp4Rows, activation_format, dequant_row, half_to_f32,
     quantize_row_q8_0_roundtrip, quantize_row_q8_2_x4_roundtrip, quantize_row_q8_k_roundtrip,
 };
+use model_path::model_path;
 #[cfg(target_arch = "x86_64")]
 use qdot::dot_row_avx2;
 use qdot::{
     QdotError, col_bytes, dot_row, dot_row_scalar, quantize_col, quantize_col_scalar, supports,
 };
-
-fn model_path() -> String {
-    std::env::var("BLOOMERY_MODEL")
-        .unwrap_or_else(|_| "/models/small/DeepSeek-V2-Lite-Chat.Q3_K_M.gguf".into())
-}
 
 /// The oracle's f32 dump of one tensor, byte length checked against expected value count.
 fn oracle_f32(name: &str, expect: usize) -> Vec<f32> {
@@ -1306,7 +1305,7 @@ fn hw_q5k_dequant_matches_ggml() {
 // ------------------------------------------- IQ3_XXS x Q8_K and MXFP4 x Q8_2_X4
 // The routed-expert formats of Qwen3.8-Flash-Next (IQ3_XXS) and V4.1 (MXFP4). The reference
 // model carries neither, so each type reads the first aligned tensor of a file of its own
-// ([`model_file`]): IQ3_XXS the UD-Q3_K_XL second shard's blk.0.ffn_gate_exps.weight (k = 2560),
+// ([`model_file`]): IQ3_XXS the Inkling-2-Mini UD-IQ3_XXS file's blk.9.ffn_gate_up_exps.weight (k = 2304),
 // MXFP4 the DSpark draft's blk.0.ffn_gate_exps.weight (k = 5120). A tensor is found through the
 // header-only inventory and its rows read at `data_base + offset`, as the Q5_K case does.
 // Gate A: the AVX2 kernel equals its mirror bit for bit on the tensor's first rows. Gate B:
@@ -1326,10 +1325,11 @@ fn model_file(ty: GgmlType) -> String {
          MXFP4 file with BLOOMERY_MXFP4_MODEL"
     );
     match ty {
-        GgmlType::IQ3_XXS => std::env::var("BLOOMERY_IQ3XXS_MODEL").unwrap_or_else(|_| {
-            "/data/moved/models/Qwen3.8-Flash-Next-UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00002-of-00003.gguf"
-                .into()
-        }),
+        // PIN(2026-12-18): the Qwen3.8 UD-Q3_K_XL second shard (k = 2560) left the box with the old
+        // HDD; the first aligned IQ3_XXS tensor of this file replaces it. Gate B reads ik's dump of
+        // the old tensor, so it waits for `tools/ref/build-qdot-ref.sh iq3xxs_ref` to dump this one.
+        GgmlType::IQ3_XXS => std::env::var("BLOOMERY_IQ3XXS_MODEL")
+            .unwrap_or_else(|_| "/data/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ3_XXS.gguf".into()),
         GgmlType::MXFP4 => std::env::var("BLOOMERY_MXFP4_MODEL").unwrap_or_else(|_| {
             "/models/DeepSeek-V4.1-Flash-DSpark/DeepSeek-V4.1-Flash-Fp8-128x742M-MXFP4_MOE.tl37.gguf"
                 .into()
@@ -1471,14 +1471,14 @@ impl FileCase {
 /// IQ3_XXS gate A: kernel vs mirror on the first aligned IQ3_XXS tensor.
 #[cfg(target_arch = "x86_64")]
 #[test]
-#[ignore = "hw: needs the box, the Qwen3.8 UD-Q3_K_XL shard and $BLOOMERY_DATA/ref"]
+#[ignore = "hw: needs the box and the Inkling-2-Mini UD-IQ3_XXS file"]
 fn hw_iq3xxs_kernel_matches_mirror() {
     FileCase::load(GgmlType::IQ3_XXS, ROWS).gate_a();
 }
 
 /// IQ3_XXS gate B: within 1 ULP of ik's `mul_mat_qX_K_q8_K_IQ_N<DequantizerIQ3XXS, 1>`.
 #[test]
-#[ignore = "hw: needs the box, the Qwen3.8 UD-Q3_K_XL shard and $BLOOMERY_DATA/ref"]
+#[ignore = "hw: needs the box, the IQ3_XXS file and ik's dump of it ($BLOOMERY_DATA/ref/iq3xxs-ik-dot.txt)"]
 fn hw_iq3xxs_kernel_predicts_ik() {
     FileCase::load(GgmlType::IQ3_XXS, 64).gate_b(
         "iq3xxs-ik-dot.txt",
@@ -5879,10 +5879,22 @@ fn hw_q8f0_tile_matches_dot_row() {
 }
 
 // ------------------------------------- IQ3_XXS, IQ4_XS and IQ4_NL tiles
-// The Qwen3.8 UD-Q3_K_XL routed experts: IQ3_XXS and IQ4_XS gate/up
+// The synthetic rows follow the Qwen3.8 UD-Q3_K_XL routed experts: IQ3_XXS and IQ4_XS gate/up
 // (k = 2560, Q8_K columns), IQ4_NL down (k = 640, Q8_2_X4 columns). Each clause
-// runs random rows, end rows and the file's real rows through
-// `assert_tile_matches`.
+// runs random rows, end rows and the real rows of a file that carries the type
+// (the `IQ_*_REAL` consts) through `assert_tile_matches`.
+
+// PIN(2026-12-18): the real rows came from the Qwen3.8 UD-Q3_K_XL file, which left the box with
+// the old HDD. Each clause reads the first routed-expert tensor of its type in a file the box
+// keeps; the clause is tile = `dot_row` per column on any real rows, so no value is pinned to a file.
+/// The Inkling-2-Mini UD-IQ3_XXS file: IQ3_XXS gate/up (k = 2304) and IQ4_NL down (k = 1152).
+const IQ_3XXS_NL_REAL: &str = "/data/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ3_XXS.gguf";
+/// The Qwen4-35B-A3B UD-IQ4_XS first shard: IQ4_XS routed experts (k = 2048).
+const IQ4XS_REAL: &str =
+    "/data/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
+/// The Qwen4-35B-A3B UD-Q4_K_XL first shard: Q6_K routed down (k = 512).
+const Q6K_REAL: &str =
+    "/data/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
 
 /// A kind of end block: its bytes, whole.
 type IqEnd = fn() -> Vec<u8>;
@@ -6001,11 +6013,9 @@ fn iq_tile_synthetic(ty: GgmlType, block: usize, gran: usize, ks: &[usize], ends
     }
 }
 
-/// The first [`TILE_ROWS`] rows of the Qwen3.8 UD-Q3_K_XL routed-expert
-/// tensor of `ty` against the seeded columns: tile = `dot_row` per column.
-fn iq_tile_real(ty: GgmlType, block: usize, gran: usize) {
-    // The first shard of the file `tools/ref/build-qdot-ref.sh` names for the dumps.
-    let first = "/data/moved/models/Qwen3.8-Flash-Next-UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf";
+/// The first [`TILE_ROWS`] rows of the first routed-expert tensor of `ty` in the file whose first
+/// shard is `first`, against the seeded columns: tile = `dot_row` per column.
+fn iq_tile_real(first: &str, ty: GgmlType, block: usize, gran: usize) {
     let (name, k, row_bytes, bytes) = split_rows(first, ty, block, gran, "exps", TILE_ROWS);
     let calls = assert_tile_matches(
         ty,
@@ -6022,10 +6032,10 @@ fn iq_tile_real(ty: GgmlType, block: usize, gran: usize) {
 /// 2560 (gate/up), 768 and 256, then the file's first routed-expert rows —
 /// tile = `dot_row` per column, bit for bit.
 #[test]
-#[ignore = "hw: needs the box (AVX2) and the Qwen3.8 UD-Q3_K_XL file"]
+#[ignore = "hw: needs the box (AVX2) and the file its real-rows clause reads (see IQ_*_REAL)"]
 fn hw_iq3xxs_tile_matches_dot_row() {
     iq_tile_synthetic(GgmlType::IQ3_XXS, 98, 256, &[2560, 768, 256], &IQ3XXS_ENDS);
-    iq_tile_real(GgmlType::IQ3_XXS, 98, 256);
+    iq_tile_real(IQ_3XXS_NL_REAL, GgmlType::IQ3_XXS, 98, 256);
 }
 
 /// IQ3_XXS gate A on generated rows, no file (the file-backed gate reads one k of a real
@@ -6073,10 +6083,10 @@ fn hw_iq3xxs_generated_rows_match_mirror() {
 /// 2560, 768 and 256, then the file's first routed-expert rows — tile =
 /// `dot_row` per column, bit for bit.
 #[test]
-#[ignore = "hw: needs the box (AVX2) and the Qwen3.8 UD-Q3_K_XL file"]
+#[ignore = "hw: needs the box (AVX2) and the file its real-rows clause reads (see IQ_*_REAL)"]
 fn hw_iq4xs_tile_matches_dot_row() {
     iq_tile_synthetic(GgmlType::IQ4_XS, 136, 256, &[2560, 768, 256], &IQ4XS_ENDS);
-    iq_tile_real(GgmlType::IQ4_XS, 136, 256);
+    iq_tile_real(IQ4XS_REAL, GgmlType::IQ4_XS, 136, 256);
 }
 
 /// IQ3_S tile clause: random rows and the ends of [`IQ3S_ENDS`] at k = 4096 (gate/up), 768
@@ -6286,10 +6296,10 @@ fn dot_row_cols_wide_refuses_bad_shapes() {
 /// then the file's first routed-expert rows — tile = `dot_row` per column, bit
 /// for bit.
 #[test]
-#[ignore = "hw: needs the box (AVX2) and the Qwen3.8 UD-Q3_K_XL file"]
+#[ignore = "hw: needs the box (AVX2) and the file its real-rows clause reads (see IQ_*_REAL)"]
 fn hw_iq4nl_tile_matches_dot_row() {
     iq_tile_synthetic(GgmlType::IQ4_NL, 18, 32, &LEGACY_TILE_KS, &IQ4NL_ENDS);
-    iq_tile_real(GgmlType::IQ4_NL, 18, 32);
+    iq_tile_real(IQ_3XXS_NL_REAL, GgmlType::IQ4_NL, 18, 32);
 }
 
 /// A synthetic Q6_K block: `ql(i)` the 128 low-nibble bytes, `qh(i)` the 64
@@ -6353,9 +6363,9 @@ const Q6K_ENDS: [IqEnd; 9] = [
 /// aligned Q6_K tensor of the model file on ik's dumped column — also within
 /// 1 ULP of ik's own x4 kernel, as `hw_q6k_dot_row_matches_scalar_and_predicts`
 /// holds `dot_row` — the V4.1 set's `output.weight` and the Q6_K routed down
-/// of a Q4_K_M Qwen3.6 file: tile = `dot_row` per column, bit for bit.
+/// of the Qwen4-35B-A3B UD-Q4_K_XL file ([`Q6K_REAL`]): tile = `dot_row` per column, bit for bit.
 #[test]
-#[ignore = "hw: needs the box (AVX2), the model file, the V4.1 shards, the Qwen3.6 Q4_K_M file and $BLOOMERY_DATA/ref"]
+#[ignore = "hw: needs the box (AVX2), the model file, the V4.1 shards, the Qwen4-35B-A3B UD-Q4_K_XL file and $BLOOMERY_DATA/ref"]
 fn hw_q6k_tile_matches_dot_row() {
     let ty = GgmlType::Q6_K;
     let mut rng = Lcg(0x6_7113);
@@ -6431,8 +6441,8 @@ fn hw_q6k_tile_matches_dot_row() {
     );
     eprintln!("q6k tile: {name} (k = {k}): {calls} calls, c = 1..=8, bit-identical");
 
-    let first = "/data/moved/models/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-Q4_K_M.gguf";
-    let (name, k, row_bytes, bytes) = split_rows(first, ty, 210, 256, "ffn_down_exps", TILE_ROWS);
+    let (name, k, row_bytes, bytes) =
+        split_rows(Q6K_REAL, ty, 210, 256, "ffn_down_exps", TILE_ROWS);
     let calls = assert_tile_matches(
         ty,
         &name,

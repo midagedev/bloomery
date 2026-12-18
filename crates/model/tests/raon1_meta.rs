@@ -15,7 +15,7 @@ use gguf::Split;
 
 /// The Q4_K_M file (KRAFTON's conversion, one shard): Q4_K gate and up expert stacks, Q8_0 and Q5_0
 /// down stacks, Q6_K and Q8_0 attention, F16 and F32 for the small mixers' tensors.
-const Q4KM: &str = "/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf";
+const Q4KM: &str = "/data/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf";
 
 // PIN(2026-10-21): the file's description as `arch::raon1::spec` reads it, line by line (the key
 // values checked against the Q4_K_M header dump, 25 layers; `attention.head_count_kv` is 1 at

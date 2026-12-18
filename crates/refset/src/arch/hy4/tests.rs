@@ -13,8 +13,8 @@ const ROW: Row = Row {
     build: LCPP_BUILD,
     arch: ARCH,
     other_files: &[
-        "/models/Hy4-flash-GGUF/Hy4-flash-Q8_0-00001-of-00003.gguf",
-        "/models/Hy4-flash-GGUF/Hy4-flash-Q4_K_M-00002-of-00002.gguf",
+        "/data/models/Hy4-flash-GGUF/Hy4-flash-Q8_0-00001-of-00003.gguf",
+        "/data/models/Hy4-flash-GGUF/Hy4-flash-Q4_K_M-00002-of-00002.gguf",
         "/models/elsewhere/Hy4-flash-Q4_K_M-00001-of-00002.gguf",
         "/models/fixtures/hy4/hy4-fixture-00001-of-00001.gguf",
     ],

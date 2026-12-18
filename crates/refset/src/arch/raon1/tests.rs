@@ -11,8 +11,8 @@ const ROW: Row = Row {
     build: LCPP_BUILD,
     arch: ARCH,
     other_files: &[
-        "/models/Raon-1-mini-preview/raon-1-mini-preview-Q8_0.gguf",
-        "/models/Raon-1-mini-preview/dflash-raon-1-mini-preview-Q8_0.gguf",
+        "/data/models/Raon-1-mini-preview/raon-1-mini-preview-Q8_0.gguf",
+        "/data/models/Raon-1-mini-preview/dflash-raon-1-mini-preview-Q8_0.gguf",
         "/models/elsewhere/raon-1-mini-preview-Q4_K_M.gguf",
     ],
     other_builds: &[

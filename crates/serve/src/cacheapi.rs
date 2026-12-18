@@ -19,6 +19,14 @@
 //! `{"all":true,"pinned":true}`; `{"kind":"prompt"}` and `{"all":true}` leave
 //! the pinned states and say how many.
 //!
+//! The tokenizer keeps one more thing of past requests: the text of each long
+//! stretch a request sent, with its ids (its fragment memo), so that a
+//! conversation sent again is not encoded again. It is no state with an id, so
+//! `GET /cache` lists it as `fragment_memo` (its bytes against its limit, its
+//! entries and what it has served; `null` where the vocabulary keeps none),
+//! `{"all":true}` drops it and `freed.fragment_memo_bytes` says how much, and a
+//! server whose prompt cache is off (`--cache-ram 0`) starts with it off.
+//!
 //! The same code serves every seat: the slots and the prompt cache are the
 //! serve crate's, so a seat attaches nothing for either route.
 
@@ -64,7 +72,18 @@ pub(super) fn get(state: &State) -> Value {
         .map(|s| (s.state, s.view.n_past))
         .collect();
     let view = relock(&state.shared.stats).cache.clone();
-    render(&view, &slots, Instant::now())
+    let mut listing = render(&view, &slots, Instant::now());
+    listing["fragment_memo"] = state.tok.memo_stats().map_or(Value::Null, |m| {
+        json!({
+            "limit_bytes": m.limit_bytes,
+            "used_bytes": m.held_bytes,
+            "entries": m.entries,
+            "hits": m.hits,
+            "hit_bytes": m.hit_bytes,
+            "misses": m.misses,
+        })
+    });
+    listing
 }
 
 /// The listing of `view` and the board's `slots` (each one's use and the
@@ -422,9 +441,18 @@ fn reserve(state: &State, sel: Selector) -> Result<Value, ApiError> {
         _ => None,
     };
     let what = lone.map_or(Reserve::All, Reserve::One);
-    on_engine(state, what, lone.is_some(), move |slot| {
+    let everything = matches!(sel, Selector::All { .. });
+    let mut done = on_engine(state, what, lone.is_some(), move |slot| {
         job(slot, sel, lone)
-    })
+    })?;
+    // The tokenizer's memo of text is not a state with an id: it goes with `all`, once the clear
+    // has run, so that a clear that fails leaves it.
+    done["freed"]["fragment_memo_bytes"] = match state.tok.memo_stats() {
+        None => Value::Null,
+        Some(_) if everything => json!(state.tok.memo_clear()),
+        Some(_) => json!(0),
+    };
+    Ok(done)
 }
 
 /// What a clear takes of the prompt cache.
@@ -1431,3 +1459,8 @@ mod origin_tests;
 #[cfg(test)]
 #[path = "cacheapi_giveback_tests.rs"]
 mod giveback_tests;
+
+/// The tokenizer's memo of text, in `GET /cache` and in an `all` clear.
+#[cfg(test)]
+#[path = "cacheapi_memo_tests.rs"]
+mod memo_tests;

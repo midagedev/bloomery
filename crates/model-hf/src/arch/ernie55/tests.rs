@@ -1434,9 +1434,9 @@ fn a_quantization_that_is_not_ernies_is_refused() {
 /// MXFP4 `[2048, 2048, 512]` of 512 experts' I8 codes and E8M0 scales a 32 values, and the header
 /// states the head mix's rank. Prints each role's line.
 #[test]
-#[ignore = "needs the ERNIE-5.5-Flash-Preview folder at /models/ERNIE-5.5-Flash-Preview"]
+#[ignore = "needs the ERNIE-5.5-Flash-Preview folder at /data/models/ERNIE-5.5-Flash-Preview"]
 fn hw_the_ernie55_folder_plans_as_the_map_reads_it() {
-    let dir = Path::new("/models/ERNIE-5.5-Flash-Preview");
+    let dir = Path::new("/data/models/ERNIE-5.5-Flash-Preview");
     let config: Json =
         serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
     let folder = Folder::open(dir).unwrap_or_else(|e| panic!("{e}"));

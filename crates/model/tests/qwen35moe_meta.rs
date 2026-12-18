@@ -180,7 +180,7 @@ fn hw_qwen35moe_spec() {
 }
 
 /// The dense Qwen3.8-27B (`qwen35`, lmstudio's Q4_K_M): the same reader, no routed expert.
-const DENSE_27B: &str = "/models/Qwen3.8-27B/Qwen3.8-27B-Q4_K_M.gguf";
+const DENSE_27B: &str = "/data/models/Qwen3.8-27B/Qwen3.8-27B-Q4_K_M.gguf";
 
 // PIN(2026-10-19): the dense file's chat line, as the Qwen3.6 files' above: the family's bound
 // parsers (`arch::qwen35moe::spec::chat`), the template's bytes this file's own.
@@ -266,7 +266,7 @@ fn hw_qwen35_dense_nextn_draft() {
 /// A4 has no key. Headers only.
 const A1_UNSLOTH_MTP: &str =
     "/data/moved/models/qwen36-hf/unsloth-mtp/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf";
-const A2_MINICPM: &str = "/models/MiniCPM-V-4.7-35B-A3B/MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf";
+const A2_MINICPM: &str = "/data/models/MiniCPM-V-4.7-35B-A3B/MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf";
 const A4_Q4KM: &str = "/data/moved/models/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-Q4_K_M.gguf";
 
 #[test]

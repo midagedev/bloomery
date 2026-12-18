@@ -32,7 +32,7 @@ use std::path::Path;
 pub const TOWER_ARCH: &str = "clip";
 
 /// The projector every set is dumped with: openbmb's f16 file, under the box's `/models`.
-pub const MMPROJ_F16: &str = "/models/MiniCPM-V-4.7-35B-A3B/mmproj-model-f16.gguf";
+pub const MMPROJ_F16: &str = "/data/models/MiniCPM-V-4.7-35B-A3B/mmproj-model-f16.gguf";
 
 /// The sha256 of [`MMPROJ_F16`] (1,119,575,840 bytes).
 // PIN(2026-10-13): `sha256sum` of the file on the box; the file came with the checkpoint's download and no remote digest

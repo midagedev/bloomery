@@ -32,7 +32,7 @@ case $order in
   *) echo "giveback-pair-run: --order is LSL or SLSS (a new order gets its own card), got '$order'" >&2; exit 64 ;;
 esac
 tree=$(basename "$PWD")
-small=/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf
+small=/data/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf
 echo "giveback-pair-run: arm $arm, order $order; predicted wall $wall" >&2
 BLOOMERY_MODEL=inkling2 BLOOMERY_AB_ROUNDS=1 BLOOMERY_BOX_ENV="BLOOMERY_LEASE_CARD=docs/cards/$card BLOOMERY_REF_MODEL=$small DEPTH_SERVE_CTX=98304 DEPTH_SERVE_N=128 DEPTH_SERVE_SERVER_ARGS=--kv-giveback,$arm BLOOMERY_ARM_BOUND=3000 DEPTH_SERVE_AFTER_BOUND=2800 DEPTH_SERVE_AFTER=tools/ref/giveback-pair-hook.sh GIVEBACK_PAIR_ARM=$arm GIVEBACK_PAIR_ORDER=$order GIVEBACK_PAIR_BOUND=1500 ${BLOOMERY_BOX_ENV:-}" \
   exec just depth-serve "$tree:512"

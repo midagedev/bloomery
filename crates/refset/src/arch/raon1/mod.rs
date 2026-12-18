@@ -19,10 +19,10 @@ pub const ARCH: &str = "raon1";
 
 /// The Q4_K_M file every raon1 set is dumped from and the engine runs: the identity each set's `# model` line states. A set of the file
 /// moved elsewhere is stale by this line, not by its name.
-pub const MODEL: &str = "/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf";
+pub const MODEL: &str = "/data/models/Raon-1-mini-preview/raon-1-mini-preview-Q4_K_M.gguf";
 
 /// Raon-1-mini's DFlash2 draft (Q8_0), whose file name is its identity beside a target.
-pub const DFLASH: &str = "/models/Raon-1-mini-preview/dflash-raon-1-mini-preview-Q8_0.gguf";
+pub const DFLASH: &str = "/data/models/Raon-1-mini-preview/dflash-raon-1-mini-preview-Q8_0.gguf";
 
 /// Raon-1's beside-file draft: [`DFLASH`] beside the target, or the file `BLOOMERY_DSPARK_MODEL`
 /// names. Not a row of [`beside_drafts`](super::beside_drafts) while no `--hf` fetch rule
