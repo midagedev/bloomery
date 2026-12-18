@@ -23,6 +23,14 @@
 mod mistral5_taps;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_drafts.rs"]
+#[allow(
+    dead_code,
+    reason = "shared by the Mistral 5 gates; the taps module names it"
+)]
+mod mistral5_drafts;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
     bloomery_gpu_gates::exit_with(gate::NAME, gate::run())
 }
