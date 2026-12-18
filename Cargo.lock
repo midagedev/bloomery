@@ -267,6 +267,7 @@ dependencies = [
  "bloomery-gpu-hy4",
  "bloomery-gpu-mimo2",
  "bloomery-gpu-minimaxm3",
+ "bloomery-gpu-mistral5",
  "bloomery-gpu-mistrallarge4",
  "bloomery-gpu-nemotron-decision",
  "bloomery-gpu-solar2",
@@ -376,6 +377,16 @@ dependencies = [
  "bloomery-model",
  "bloomery-models",
  "bloomery-runtime",
+ "cuda-core",
+ "cuda-device",
+ "cuda-host",
+]
+
+[[package]]
+name = "bloomery-gpu-mistral5"
+version = "0.1.0"
+dependencies = [
+ "bloomery-gpu",
  "cuda-core",
  "cuda-device",
  "cuda-host",

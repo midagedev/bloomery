@@ -79,6 +79,8 @@ bloomery-gpu-nemotron-decision = { path = "../gpu-nemotron-decision", optional =
 bloomery-gpu-gemma4a = { path = "../gpu-gemma4a", optional = true }
 # The Mistral Large 4 program, reached only through the `mistrallarge4` feature (its end-to-end gate).
 bloomery-gpu-mistrallarge4 = { path = "../gpu-mistrallarge4", optional = true }
+# The Mistral 5 card blocks, reached only through the `mistral5` feature (their block gate).
+bloomery-gpu-mistral5 = { path = "../gpu-mistral5", optional = true }
 # The Hy4-flash program, reached only through the `hy4` feature (its end-to-end gate).
 bloomery-gpu-hy4 = { path = "../gpu-hy4", optional = true }
 # The ERNIE 5.5 Flash program, reached only through the `ernie55` feature.
@@ -183,6 +185,8 @@ kimik3 = ["gpu"]
 gemma-embedding2 = ["gpu", "gemma4a", "dep:bloomery-gpu-vision", "dep:bloomery-gpu-gemma-embedding2", "dep:bloomery-serve"]
 gemma4a = ["gpu", "dep:bloomery-gpu-gemma4a", "dep:bloomery-vision"]
 mistrallarge4 = ["gpu", "dep:bloomery-gpu-deepseek41", "dep:bloomery-gpu-mistrallarge4", "bloomery-app/mistrallarge4"]
+# The Mistral 5 card blocks (crates/gpu-mistral5) and their block gate.
+mistral5 = ["gpu", "dep:bloomery-gpu-mistral5"]
 # The Hy4-flash program and its session (serve_seats/hy4.rs, the e2e and serve gates).
 hy4 = ["gpu", "dep:bloomery-gpu-hy4", "bloomery-app/hy4"]
 # The ERNIE 5.5 Flash program and its session (serve_seats/ernie55.rs, the component, e2e and serve gates).
@@ -1245,3 +1249,10 @@ required-features = ["ergo"]
 name = "gate_ergo_serve"
 required-features = ["deepseek41", "ergo"]
 # --- end ergoserve ---
+
+# --- mistral5-block (round chonk-moecard) ---
+# Mistral 5's card blocks against the host reference (`model::arch::mistral5::block`) on seeded weights.
+[[bin]]
+name = "gate_mistral5_block"
+required-features = ["mistral5"]
+# --- end mistral5-block ---

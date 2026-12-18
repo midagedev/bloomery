@@ -5689,3 +5689,13 @@ gate-gpu-inkling2v-tower:
 gate-gpu-ergo-attn:
     BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-attn && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_ergo_attn && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_attn'
 # --- end ergo4 ---
+
+# --- mistral5-block (round chonk-moecard) ---
+# Mistral 5's card blocks (gate_mistral5_block's doc): the wide residual's boundaries, the keyed sigmoid router at 512/10, the
+# latent routed experts through the common relu² card leg with the clamped square, the shared expert and the dense sublayer, on a
+# three-block stack of seeded weights with a stand-in mixer, against the host reference (model::arch::mistral5) at m = 1, 4 and
+# 64 and both residual precisions; the early hand-off clause and the wide boundary at Nano's and Flash's widths. Seeded weights,
+# no reference set: no tier. One card (any idle one).
+gate-gpu-mistral5-block:
+    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5 --release --bin gate_mistral5_block && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_block'
+# --- end mistral5-block ---
