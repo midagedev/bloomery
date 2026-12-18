@@ -45,6 +45,8 @@ pub mod kimi_k3;
 pub mod mimo2;
 #[cfg(feature = "minimaxm3")]
 pub mod minimaxm3;
+#[cfg(feature = "mistral5")]
+pub mod mistral5;
 #[cfg(feature = "mistrallarge4")]
 pub mod mistrallarge4;
 /// The muse-spark family's session pieces: the body lives in the gpu crate's

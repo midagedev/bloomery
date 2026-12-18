@@ -44,7 +44,7 @@ use model::arch::Arch;
 use model::arch::place_hybrid::PlanInputs;
 use model::placement::ctx_ask::DEFAULT_SLOTS;
 use model::placement::workstation::TierBatchBytes;
-use model::placement::{Machine, PlacementError, Plan};
+use model::placement::{Machine, PlacementError, Plan, PlanLevers};
 use runtime::Target as _;
 use runtime::prompt::CallEnd;
 use runtime::width::Mode as WidthMode;
@@ -227,6 +227,21 @@ pub trait Family: Sized + 'static {
     fn configure(_inputs: &mut PlanInputs<Self::H>, _group: usize) -> Result<(), GateError> {
         Ok(())
     }
+
+    /// The plan levers past the levers' reading ([`Tiered::plan_levers`]): a family that ships an
+    /// order of its experts sets it where the levers name none. The default changes nothing.
+    fn plan_levers(
+        _inputs: &PlanInputs<Self::H>,
+        _levers: &mut PlanLevers,
+    ) -> Result<(), GateError> {
+        Ok(())
+    }
+
+    /// Whether the body runs the common residency machine over its placement. A body that keeps
+    /// every expert where the plan put it for its life says `false`: the seat resolves no word and
+    /// records none ([`Tiered::residency`] `None`), and leaves `BLOOMERY_RESIDENCY` out of its
+    /// [`Family::ACTS_ON`], so a set word is refused by name.
+    const RESIDENCY: bool = true;
 
     /// The records the seat prints, registered once at `main`.
     fn register(args: &[String]);
@@ -986,6 +1001,9 @@ impl<F: Family> Tiered for Hybrid<F> {
         place: Place,
         plan: &Plan<'_>,
     ) -> Result<Option<ResidencyPick>, GateError> {
+        if !F::RESIDENCY {
+            return Ok(None);
+        }
         let steps = Self::prefill_steps(flags);
         tiered::residency_pick(levers, place, plan, steps, Self::UNHOSTED_POOL).map(Some)
     }
@@ -1078,6 +1096,10 @@ impl<F: Family> Tiered for Hybrid<F> {
 
     fn listening() -> Record {
         F::listening()
+    }
+
+    fn plan_levers(inputs: &PlanInputs<F::H>, levers: &mut PlanLevers) -> Result<(), GateError> {
+        F::plan_levers(inputs, levers)
     }
 
     fn open(a: Open<Self::Flags>) -> Result<Self, GateError> {

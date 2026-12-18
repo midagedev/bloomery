@@ -25,6 +25,7 @@
 //! take-back to the rows the draft earned ([`Rollback`]) copies one row state into each GDP
 //! block's lane and moves the position. A later pass or step ends the take-back's window.
 
+use bloomery_gpu::checkpoint::Checkpoints;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::{Head, HeadNorm};
 use bloomery_gpu::host::placed::PlacedHost;
@@ -60,6 +61,9 @@ mod stream;
 
 #[path = "draft.rs"]
 pub mod draft;
+
+#[path = "seat.rs"]
+pub mod seat;
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Body";
@@ -172,6 +176,12 @@ pub struct Body {
     draft: Option<draft::Draft>,
     /// The last pass's first position and rows: the readout rows a draft refreshes from.
     last_pass: (u32, usize),
+    /// Each GDP block's conv ring and recurrent state on the host at chosen positions
+    /// ([`Mixers::copied`]): what a cut goes back to ([`seat`]).
+    ckpt: Checkpoints,
+    /// A cut restores the position only, the stores left where they stand: a gate's FAIL-first
+    /// ([`Body::skip_restore`]).
+    skip_restore: bool,
 }
 
 /// The card format of the file tensor `t` (module doc).
@@ -542,7 +552,9 @@ impl Body {
             index_eps: hp.attn.indexer.eps,
             top_k: hp.attn.indexer.top_k,
         };
-        let mixers = Mixers::new(gpu, dims, layers, (cap, ctx))?;
+        let mut mixers = Mixers::new(gpu, dims, layers, (cap, ctx))?;
+        let lens = mixers.copied().iter().map(|b| b.len()).collect();
+        let ckpt = Checkpoints::sequence(gpu.context(), lens, ctx, seat::CHECKPOINT_EVERY)?;
         let at = WordsAt { cap };
         Ok(Body {
             prog,
@@ -568,6 +580,8 @@ impl Body {
             xs: StreamSide::default(),
             draft: None,
             last_pass: (0, 0),
+            ckpt,
+            skip_restore: false,
         })
     }
 
@@ -994,33 +1008,20 @@ impl Rollback for Body {
 
     /// Take the positions from `pos` on back: nothing at the position the state stands at; past
     /// the start of the last verify and short of its end (no pass since), each GDP block's state
-    /// becomes its row state of row `pos - pos0 - 1` and the position `pos`. Any other position is
+    /// becomes its row state of row `pos - pos0 - 1` and the position `pos`; anywhere else, the
+    /// cut to a checkpoint or the empty model ([`seat`], copied back here). Any other position is
     /// refused by name (the recurrent state holds no other).
     fn rollback_on(&mut self, gpu: &Gpu, pos: u32) -> Result<(), GpuError> {
         if pos == self.held {
             return Ok(());
         }
-        let v = self.verified.ok_or_else(|| {
-            GpuError::shape(
-                WHAT,
-                format!(
-                    "a take-back to {pos} from {} with no verify before it: the recurrent state \
-                     keeps the row states of a verify only",
-                    self.held
-                ),
-            )
-        })?;
-        let end = v.pos0 as usize + v.m;
-        if pos <= v.pos0 || pos as usize >= end || self.held as usize != end {
-            return Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "a take-back to {pos}: the last verify ran positions {} ..< {end} and the \
-                     state stands at {}",
-                    v.pos0, self.held
-                ),
-            ));
-        }
+        let held = self.held as usize;
+        let inside = self.verified.filter(|v| {
+            pos > v.pos0 && (pos as usize) < v.pos0 as usize + v.m && held == v.pos0 as usize + v.m
+        });
+        let Some(v) = inside else {
+            return self.cut_on(gpu, pos);
+        };
         if !self.skip_take_back {
             self.mixers.rollback(gpu, (pos - v.pos0 - 1) as usize)?;
         }
@@ -1070,6 +1071,7 @@ impl ChainBody for Body {
     /// nothing: a pass reads only rows below its live count, which the sequence wrote.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
         self.mixers.reset(gpu)?;
+        self.ckpt.clear();
         self.verified = None;
         if let Some(p) = self.placed.as_mut() {
             p.reset(gpu.stream())?;

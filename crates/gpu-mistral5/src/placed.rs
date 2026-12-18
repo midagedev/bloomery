@@ -77,10 +77,13 @@ const LOAD_ROWS: usize = 1;
 /// The card bytes a placed load makes beside the plan's terms: the block program's and the mixers'
 /// rows at the load's pass rows, the embedding rows, the placed side and the boundary, and the
 /// hosted pass's buffers. The plan reserves them (`model::arch::mistral5::place::placed_reserve`);
-/// the load refuses by name past it.
+/// the load refuses by name past it. The indexer's scores over the context's positions are the
+/// plan's position scratch, counted at the context (`plan_inputs`), so they are not these bytes:
+/// counted here too, a load past ctx ~70k was refused (883,365,112 bytes against 669,515,776 at
+/// ctx 262,144 and 384 rows, 2026-12-18) where the plan held them.
 fn beside_bytes(body: &Body, placed: Option<&PlacedHost>) -> u64 {
     (body.prog.bytes()
-        + body.mixers.scratch_bytes()
+        + (body.mixers.scratch_bytes() - body.mixers.score_bytes())
         + body.emb.num_bytes()
         + body.emb_pos.num_bytes()
         + body.emb_nk.num_bytes()

@@ -188,8 +188,8 @@ kimik3 = ["gpu"]
 gemma-embedding2 = ["gpu", "gemma4a", "dep:bloomery-gpu-vision", "dep:bloomery-gpu-gemma-embedding2", "dep:bloomery-serve"]
 gemma4a = ["gpu", "dep:bloomery-gpu-gemma4a", "dep:bloomery-vision"]
 mistrallarge4 = ["gpu", "dep:bloomery-gpu-deepseek41", "dep:bloomery-gpu-mistrallarge4", "bloomery-app/mistrallarge4"]
-# The Mistral 5 card blocks (crates/gpu-mistral5) and their block gate.
-mistral5 = ["gpu", "dep:bloomery-gpu-mistral5"]
+# The Mistral 5 card blocks (crates/gpu-mistral5), their gates and its session (serve_seats/mistral5.rs).
+mistral5 = ["gpu", "dep:bloomery-gpu-mistral5", "bloomery-app/mistral5"]
 # --- mistral5-vision (round chonk-vision) ---
 # `generate_mistral5_image`: Mistral 5 with an image and a question in text, which needs the tower, the chat template and the vocabulary.
 mistral5-chat = ["mistral5", "hf", "vision", "dep:bloomery-tokenizer", "dep:bloomery-jinja", "dep:bloomery-models"]
@@ -1297,6 +1297,12 @@ required-features = ["mistral5", "hf"]
 [[bin]]
 name = "gate_mistral5_real"
 required-features = ["mistral5", "hf"]
+# gate_mistral5_serve: the Mistral 5 seat of bloomery-serve on the Nano's folder: the body's checkpoint restore bit for bit
+# (FAIL-first on a skipped restore), then the seat: the shared serve clauses at the checkpoint cut, the body's greedy ids on
+# /completion, a tool call round trip (plain and streamed) and a streamed turn. Real tier only.
+[[bin]]
+name = "gate_mistral5_serve"
+required-features = ["deepseek41", "mistral5", "checkpoint"]
 # --- end mistral5-body ---
 
 # --- mistral5-vision (round chonk-vision) ---
