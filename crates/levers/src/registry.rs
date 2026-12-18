@@ -786,7 +786,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              `generate_mistral5` on a `--placed` Mistral 5 Nano folder: `mtp` at \
              `DEFAULT_DRAFT_DEPTH` drafts a window where the folder's draft file is found \
              (`$BLOOMERY_DATA/derived/<folder name>.draft.gguf`, `--write-draft`), else the \
-             plain path, a `draft:` line naming why",
+             plain path, a `draft:` line naming why; the Mistral 5 seat of `bloomery-serve`: \
+             `mtp` at `DEFAULT_DRAFT_DEPTH` drafts a window on one slot where the model's \
+             next-token block is found (`bloomery_gpu_mistral5::body::walk::draft_source`), with \
+             a `load draft=mtp` record, else the plain path",
         ),
         doc: "`generate_ds41` and `bloomery-serve-ds41`: `lookup` serves an n-gram lookup \
               draft, `dspark` the DSpark draft (`$BLOOMERY_DSPARK_MODEL`), through the skewed \
@@ -901,7 +904,15 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               on the same plan, and the drafted plan holds fewer card experts (the block's bytes \
               come out of the budget), so its ids can part from a plain run's at a near tie; \
               `off` is the plain path. Unset yields to `--probe-host-*`, `--prompt-stats`, \
-              `--draft-check` and `BLOOMERY_STEP_STATS`, which read the plain steps. Every other \
+              `--draft-check` and `BLOOMERY_STEP_STATS`, which read the plain steps. The \
+              Mistral 5 seat of `bloomery-serve` takes `mtp` and `off` the same way on one slot \
+              (`--parallel 1`), refused by name with no block found: greedy requests pass windows \
+              whose ids are the plain ones on the same plan, a request that reads its rows \
+              (sampling, `logprobs`, `logit_bias`, `ignore_eos`) or follows a constraint runs \
+              plain steps (`/props` `engine.draft.sampled` false, `timings.draft_off`), a window \
+              keeps no row past the turn's end id, a bounded answer's last ids are stepped, and a \
+              window's rows past an answer a stop string ended are taken back when the next \
+              request cuts there. Every other \
               binary and family refuses each word by name, `off` included (the qwen3 and raon1 \
               seats' apart).",
         site: Site::Parsed {

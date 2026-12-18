@@ -93,19 +93,31 @@ pub const DRAFT_BUFFERS: u64 = 112 << 20;
 const HEAD_ROW_EXTRA: u64 = 64 << 10;
 
 /// The plan inputs of `split` for a load with passes of up to `rows` rows that drafts with the
-/// file's next-token block and verifies up to `verify_rows` rows ([`plan_inputs`], plus the
-/// draft): the reserve grows by the block's tensors as the card holds them (the file's bytes, its
-/// router gate's twice: the card widens it to f32), [`DRAFT_BUFFERS`], each GDP block's row
-/// states for `verify_rows - 1` rows and the verify heads of 2 ..= `verify_rows` rows; the
-/// position scratch by [`DRAFT_POS_BYTES`]. Refused by name: a file with no next-token block, a
-/// verify of under two rows.
+/// file's next-token block and verifies up to `verify_rows` rows: [`plan_inputs`] and the draft's
+/// terms ([`add_draft`]).
 pub fn plan_inputs_drafted(
     split: &Split,
     rows: usize,
     verify_rows: usize,
 ) -> Result<PlanInputs, PlacementError> {
-    let read = super::spec::read(split)?;
-    let hp = Hparams::read(split)?;
+    let mut inputs = plan_inputs(split, rows)?;
+    add_draft(&mut inputs, rows, verify_rows)?;
+    Ok(inputs)
+}
+
+/// The draft's terms added to `inputs` ([`plan_inputs`] at passes of `rows` rows) for a load that
+/// drafts with the file's next-token block and verifies up to `verify_rows` rows: the reserve grows
+/// by the block's tensors as the card holds them (the file's bytes, its router gate's twice: the
+/// card widens it to f32), [`DRAFT_BUFFERS`], each GDP block's row states for `verify_rows - 1`
+/// rows and the verify heads of 2 ..= `verify_rows` rows; the position scratch by
+/// [`DRAFT_POS_BYTES`]. Refused by name: a file with no next-token block, a verify of under two
+/// rows.
+pub fn add_draft(
+    inputs: &mut PlanInputs,
+    rows: usize,
+    verify_rows: usize,
+) -> Result<(), PlacementError> {
+    let hp = &inputs.hp;
     let refuse = |detail: String| PlacementError::Tensor {
         name: "mistral5 draft".to_owned(),
         detail,
@@ -119,8 +131,8 @@ pub fn plan_inputs_drafted(
     }
     let prefix = format!("blk.{}.", hp.n_trunk);
     let gate = super::names::block_tensor(hp.n_trunk, super::names::FFN_GATE_INP);
-    let weights: u64 = read
-        .tensors
+    let weights: u64 = inputs
+        .model
         .tensors
         .iter()
         .filter(|t| t.name.starts_with(&prefix))
@@ -132,6 +144,11 @@ pub fn plan_inputs_drafted(
             }
         })
         .sum();
+    if weights == 0 {
+        return Err(refuse(format!(
+            "no tensor of the next-token block {prefix}* in the file's table"
+        )));
+    }
     let gdp_blocks = hp
         .layout
         .blocks()
@@ -144,9 +161,12 @@ pub fn plan_inputs_drafted(
     let head_rows: u64 = (2..=verify_rows as u64).sum();
     let heads = head_rows * (hp.n_vocab as u64 * 4 + HEAD_ROW_EXTRA);
     let reserve = placed_reserve(rows) + weights + DRAFT_BUFFERS + row_states + heads;
-    Ok(PlanInputs::new("mistral5", hp, read.tensors, read.spec)?
+    let scratch = PASS_SCORE_ROW * rows.max(1) as u64 + DRAFT_POS_BYTES;
+    *inputs = inputs
+        .clone()
         .with_prompt_reserve(reserve)
-        .with_position_scratch(PASS_SCORE_ROW * rows.max(1) as u64 + DRAFT_POS_BYTES))
+        .with_position_scratch(scratch);
+    Ok(())
 }
 
 /// The drafts a window takes when nothing names a depth. PIN(2026-12-18): 2, the fastest of 1, 2 and 3 at p32 and at

@@ -184,6 +184,13 @@ pub trait Family: Sized + 'static {
     /// `BLOOMERY_DRAFT=mtp` ([`Family::mtp`]); the lever is refused by name where this is false.
     const MTP: bool = false;
 
+    /// Whether the seat drafts with its MTP layer when `BLOOMERY_DRAFT` is unset: the model
+    /// [`Family::read_model`] read carries a layer the family drafts with by default. Asked only
+    /// after the read. The default is false: unset runs the plain path.
+    fn mtp_default() -> bool {
+        false
+    }
+
     /// The `load draft=mtp` record of the loaded model `m`, `took` the draft window's open. Asked
     /// only of a family with [`Family::MTP`].
     fn draft_record(_m: &GpuModel<Self::Body>, _took: Duration) -> Result<Record, GateError> {
@@ -475,12 +482,16 @@ impl<F: Family> Log<F> {
 }
 
 /// `BLOOMERY_DRAFT` as a hybrid seat reads it: `mtp` (with the width mode `BLOOMERY_MTP_WIDTH`
-/// names) drafts with the file's MTP layer, `off` and unset run the plain path; any other word, and
-/// `mtp` on a family with no MTP layer, are refused by name.
+/// names) drafts with the file's MTP layer, `off` runs the plain path, and unset drafts where the
+/// family drafts by default ([`Family::mtp_default`]), else runs the plain path; any other word,
+/// and `mtp` on a family with no MTP layer, are refused by name.
 fn mtp_asked<F: Family>() -> Result<Option<WidthMode>, GateError> {
     let levers = Levers::from_env().map_err(|e| e.to_string())?;
     match levers.draft_word(&[DraftWord::Mtp, DraftWord::Off]) {
         Ok(Some(DraftWord::Mtp)) if F::MTP => Ok(Some(
+            WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
+        )),
+        Ok(None) if F::MTP && F::mtp_default() => Ok(Some(
             WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
         )),
         Ok(Some(DraftWord::Mtp)) => Err(format!(
@@ -528,8 +539,8 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
     let mtp = mtp_asked::<F>()?;
     if mtp.is_some() && a.slots.get() != 1 {
         return Err(format!(
-            "BLOOMERY_DRAFT=mtp on the {} seat drafts one slot: --parallel {} is refused \
-             (--parallel 1)",
+            "the MTP draft (BLOOMERY_DRAFT=mtp, or unset where the {} seat drafts by default) \
+             drafts one slot: --parallel {} is refused (--parallel 1, or BLOOMERY_DRAFT=off)",
             F::FAMILY,
             a.slots
         )
@@ -814,7 +825,19 @@ impl<F: Family> Seat for Hybrid<F> {
     }
 
     fn drafts_sampled(&self) -> bool {
-        self.drafted.as_ref().is_some_and(|d| d.drafts())
+        self.drafted.as_ref().is_some_and(|d| d.drafts_sampled())
+    }
+
+    /// The draft's declaration ([`SeatDraft::steps_answer_tail`]); false on the plain path.
+    fn steps_answer_tail(&self) -> bool {
+        self.drafted.as_ref().is_some_and(|d| d.steps_answer_tail())
+    }
+
+    /// Told to the draft ([`SeatDraft::answer_ends`]); nothing on the plain path.
+    fn answer_ends(&mut self, ids: &[u32]) {
+        if let Some(d) = self.drafted.as_mut() {
+            d.answer_ends(ids);
+        }
     }
 
     fn pass(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, GateError> {
@@ -873,8 +896,12 @@ impl<F: Family> Seat for Hybrid<F> {
         }
     }
 
-    /// `/props`' `engine.draft` under a draft: the target file, whose next-token layer it is.
+    /// `/props`' `engine.draft` under a draft: the target file, whose next-token layer it is, and
+    /// whether a request that samples drafts too (`sampled`, [`SeatDraft::drafts_sampled`]).
     fn props(&self, mut p: EngineProps) -> EngineProps {
+        if let Some(d) = &self.drafted {
+            p.draft_sampled = Some(d.drafts_sampled());
+        }
         if self.drafted.is_some() {
             p.draft = Some(DraftProps {
                 model: self.path.file_name().map_or_else(

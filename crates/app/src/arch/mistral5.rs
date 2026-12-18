@@ -9,7 +9,11 @@
 //! alone, so a cut keeps every held position, the empty model, or a checkpoint: each prompt call
 //! takes one at its start and at its end ([`Body::prompt_kept`]), which a request that extends
 //! the last prompt returns to. One resident sequence; the body keeps every expert where the plan
-//! put it for its life, so a residency word other than `off` is refused by name.
+//! put it for its life, so a residency word other than `off` is refused by name. A load that
+//! drafts with the file's next-token block ([`HybridCfg::draft`](super::HybridCfg)) plans its
+//! bytes out of the expert budget ([`add_draft`]) and arms verifies of
+//! [`DEFAULT_DRAFT_DEPTH`]` + 1` rows with their heads at the open; the seat arms the block
+//! itself from its source after the load.
 
 use std::num::NonZeroUsize;
 
@@ -21,7 +25,7 @@ use bloomery_gpu::{Gpu, GpuError, GpuModel};
 use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
 use bloomery_levers::HostCfg;
 use gguf::Split;
-use model::arch::mistral5::place::{PlanInputs, plan_inputs};
+use model::arch::mistral5::place::{DEFAULT_DRAFT_DEPTH, PlanInputs, add_draft, plan_inputs};
 use model::placement::Plan;
 use runtime::seqstate::Kept;
 
@@ -43,8 +47,7 @@ impl Batch for Body {
     }
 
     /// The placed load on stage card 0 at the plan's context with the prompt pass. Refused by
-    /// name: a residency word other than `off` (the body runs no residency machine). An MTP draft
-    /// is the default refusal.
+    /// name: a residency word other than `off` (the body runs no residency machine).
     fn open_placed(
         file: Model,
         plan: &Plan<'_>,
@@ -65,6 +68,31 @@ impl Batch for Body {
         let ctx = usize::try_from(plan.ctx_max)
             .map_err(|_| GpuError::shape(WHAT, format!("a plan of {} positions", plan.ctx_max)))?;
         Body::open_placed(file, (plan, inputs), 0, host, (ctx, PASS_ROWS))
+    }
+
+    /// [`Batch::open_placed`] with verifies of [`DEFAULT_DRAFT_DEPTH`]` + 1` rows armed and their
+    /// heads made ([`Body::arm_verify`], [`Body::arm_verify_heads`]) before the step's capture.
+    fn open_placed_drafted(
+        file: Model,
+        plan: &Plan<'_>,
+        inputs: &PlanInputs,
+        host: HostCfg,
+        asked: Residency,
+        slots: NonZeroUsize,
+    ) -> Result<GpuModel<Body>, GpuError> {
+        let mut m = <Body as Batch>::open_placed(file, plan, inputs, host, asked, slots)?;
+        let rows = DEFAULT_DRAFT_DEPTH + 1;
+        let (gpu, w, body) = m.body_parts(WHAT)?;
+        body.arm_verify(gpu, rows)?;
+        body.arm_verify_heads(gpu, w, rows)?;
+        Ok(m)
+    }
+
+    /// The draft's terms ([`add_draft`]) at passes of [`PASS_ROWS`] rows and verifies of
+    /// [`DEFAULT_DRAFT_DEPTH`]` + 1` rows: the block, its buffers, the row states and the verify
+    /// heads out of the expert budget. Refused by name: a file with no next-token block.
+    fn configure_draft(inputs: &mut PlanInputs) -> Result<(), GpuError> {
+        add_draft(inputs, PASS_ROWS, DEFAULT_DRAFT_DEPTH + 1).map_err(|e| GpuError::plan(WHAT, e))
     }
 
     /// Refused by name: the prompt is [`Batch::prompt`]'s pass units, so nothing calls a batch.

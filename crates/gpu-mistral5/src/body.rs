@@ -65,6 +65,9 @@ pub mod draft;
 #[path = "seat.rs"]
 pub mod seat;
 
+#[path = "walk.rs"]
+pub mod walk;
+
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Body";
 
@@ -917,6 +920,16 @@ impl Body {
         self.vheads.iter().flatten().map(Head::resident_bytes).sum()
     }
 
+    /// Whether a take-back to `pos` reads the last verify's row states: past its first row and
+    /// short of the position the state stands at, which lies within its rows, with no pass since
+    /// (every pass clears it, [`Body::stage_pass`]).
+    #[must_use]
+    pub fn verify_keeps(&self, pos: u32) -> bool {
+        self.verified.is_some_and(|v| {
+            pos > v.pos0 && pos < self.held && self.held as usize <= v.pos0 as usize + v.m
+        })
+    }
+
     /// The draft's verify (module doc): the rows `ids` (`[last, draft…]`, 2 ..= the armed rows)
     /// from the model's position as one pass, the head on every row; row `r`'s argmax is the
     /// model's next id after `ids[..=r]`. The model then stands past every row; the caller takes
@@ -1007,26 +1020,26 @@ impl Rollback for Body {
     }
 
     /// Take the positions from `pos` on back: nothing at the position the state stands at; past
-    /// the start of the last verify and short of its end (no pass since), each GDP block's state
-    /// becomes its row state of row `pos - pos0 - 1` and the position `pos`; anywhere else, the
-    /// cut to a checkpoint or the empty model ([`seat`], copied back here). Any other position is
-    /// refused by name (the recurrent state holds no other).
+    /// the start of the last verify and short of where the state stands (no pass since: a
+    /// take-back inside it leaves its row states, so a later one may take back further), each GDP
+    /// block's state becomes its row state of row `pos - pos0 - 1` and the position `pos`
+    /// ([`Body::verify_keeps`]); anywhere else, the cut to a checkpoint or the empty model
+    /// ([`seat`], copied back here). Any other position is refused by name (the recurrent state
+    /// holds no other).
     fn rollback_on(&mut self, gpu: &Gpu, pos: u32) -> Result<(), GpuError> {
         if pos == self.held {
             return Ok(());
         }
-        let held = self.held as usize;
-        let inside = self.verified.filter(|v| {
-            pos > v.pos0 && (pos as usize) < v.pos0 as usize + v.m && held == v.pos0 as usize + v.m
-        });
-        let Some(v) = inside else {
+        if !self.verify_keeps(pos) {
+            return self.cut_on(gpu, pos);
+        }
+        let Some(v) = self.verified else {
             return self.cut_on(gpu, pos);
         };
         if !self.skip_take_back {
             self.mixers.rollback(gpu, (pos - v.pos0 - 1) as usize)?;
         }
         self.held = pos;
-        self.verified = None;
         Ok(())
     }
 }

@@ -5776,9 +5776,11 @@ gate-gpu-mistral5-media:
 # --- mistral5-serve (round chonk-serve) ---
 # The Mistral 5 seat of bloomery-serve on the Nano's folder (gate_mistral5_serve's doc): the body's checkpoint restore bit for bit
 # (FAIL-first on a skipped restore), then the seat: the shared serve clauses at the checkpoint cut, the body's greedy ids on
-# /completion, a tool call round trip (plain and streamed) and a streamed turn. Real tier only; one 32 GB card (the 5090). The cap
-# (28 x 200) sits under the card experts every plan the gate makes holds (6,720 at ctx 8,192 under a 28 x 240 cap; 6,171 at the
-# shared clauses' largest context, 2026-12-18), so the gate's in-process body and its servers hold the same card experts.
+# /completion, a tool call round trip (plain and streamed) and a streamed turn; then the seat drafting by default against
+# BLOOMERY_DRAFT=off (shared/mistral5_serve_drafts.rs). Real tier only; one 32 GB card (the 5090). The cap (28 x 196) sits under
+# the card experts every plan the gate makes holds (6,720 at ctx 8,192 under a 28 x 240 cap; 6,171 at the shared clauses' largest
+# context undrafted, 2026-12-18; PIN(2026-12-18): 5,524 there with the next-token block drafting by default, whose bytes the plan
+# reserves on the card, so 28 x 200 was refused), so the gate's in-process body and its servers hold the same card experts.
 gate-gpu-mistral5-serve:
-    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,mistral5 --release --bin bloomery-serve --bin gate_mistral5_serve && D=target/mistral5-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_REF_MODEL=/models/NemoChonk-Nano-95B-A7B-Preview BLOOMERY_CARD_EXPERTS_CAP=5600 BLOOMERY_GATE_BOUND=1800 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_serve --dir $D'
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,mistral5 --release --bin bloomery-serve --bin gate_mistral5_serve && D=target/mistral5-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_REF_MODEL=/models/NemoChonk-Nano-95B-A7B-Preview BLOOMERY_CARD_EXPERTS_CAP=5488 BLOOMERY_GATE_BOUND=1800 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_serve --dir $D'
 # --- end mistral5-serve ---

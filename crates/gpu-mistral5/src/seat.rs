@@ -40,11 +40,17 @@ impl Body {
     }
 
     /// What a cut to at most `n` positions of a model standing at `pos` keeps, and why: every
-    /// position, the empty model, or the nearest checkpoint at or below `n`. After a call that
-    /// failed part-way the stores hold other positions than `pos`, so only a checkpoint is kept.
+    /// position, the empty model, a position the last verify's row states hold
+    /// ([`Body::verify_keeps`]: a drafted window's rows past an answer that ended inside it, taken
+    /// back when the next request cuts there), or the nearest checkpoint at or below `n`. After a
+    /// call that failed part-way the stores hold other positions than `pos`, so only a checkpoint
+    /// is kept.
     #[must_use]
     pub fn kept(&self, n: u32, pos: u32) -> Kept {
         if self.held == pos {
+            if n < pos && self.verify_keeps(n) {
+                return Kept::rule(n, pos, n);
+            }
             self.ckpt.kept(n, pos)
         } else {
             self.ckpt.kept(n.min(pos), self.held)
