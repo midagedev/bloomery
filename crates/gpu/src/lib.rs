@@ -103,6 +103,7 @@ pub mod mxfp8_sel;
 pub mod norm_proj;
 pub mod norm_proj_bf16;
 pub mod parts;
+pub mod pass_call;
 pub mod planes;
 pub mod ple;
 pub mod probe;

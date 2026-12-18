@@ -47,6 +47,7 @@ use bloomery_gpu::kquant::Act;
 use bloomery_gpu::latent::{INDEX_HEAD, IndexKeyRmsArgs, IndexPoolRopeArgs, IndexProj, POOL, Rows};
 use bloomery_gpu::linear::out_gate::OutGateArgs;
 use bloomery_gpu::media::{CallRows, widen_bf16};
+use bloomery_gpu::pass_call::PassCall;
 use bloomery_gpu::q8f32::Q8_0GemvHeadsMcolArgs;
 use bloomery_gpu::qsa::TopkTailArgs;
 use bloomery_gpu::rope_table::{Direction, RopeRows};
@@ -1755,34 +1756,10 @@ fn ffn(env: &Env<'_>, p: &mut Prompt, l: usize, sp: Span) -> Result<(), GpuError
 /// stores to a reset.
 pub fn prompt(model: &mut GpuModel<Body>, p: &mut Prompt, tokens: &[u32]) -> Result<u32, GpuError> {
     const CALL: &str = "hy4::batch::prompt";
-    if tokens.is_empty() {
-        return Err(GpuError::shape(CALL, "a prompt of no id"));
-    }
-    let n = u32::try_from(tokens.len()).map_err(|_| GpuError::shape(CALL, "ids past u32"))?;
-    let token = model.run_rows(tokens.len(), CALL, |gpu, w, body, head, pos| {
-        body.apply_cut(gpu.stream())?;
-        if pos != body.held {
-            return Err(GpuError::shape(
-                CALL,
-                format!(
-                    "a call at position {pos}; the stores stand at {} (reset after a call that \
-                     failed part-way)",
-                    body.held
-                ),
-            ));
-        }
-        // The cache rooms backed through the call's last position before any walk launches.
-        body.fit(pos as usize, tokens.len())?;
-        // Anything past this point that fails leaves the engram history and the stores part-way.
-        body.held = u32::MAX;
-        let cap = p.cfg.cap;
-        let walks = tokens.len().div_ceil(cap);
-        for (i, chunk) in tokens.chunks(cap).enumerate() {
-            let at = pos + (i * cap) as u32;
-            walk(gpu, w, body, head, p, (chunk, at), i + 1 == walks)?;
-        }
-        body.held = pos + n;
-        Ok(true)
+    let call = PassCall::new(CALL, tokens)?;
+    let cap = p.cfg.cap;
+    let token = call.held(model, cap, |gpu, w, body, head, u| {
+        walk(gpu, w, body, head, p, (u.ids, u.at), u.last)
     })?;
     token.ok_or_else(|| GpuError::shape(CALL, "a prompt pass that read no token"))
 }
