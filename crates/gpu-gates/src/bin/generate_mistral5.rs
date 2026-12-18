@@ -64,21 +64,24 @@
 //! card and the host tier where the folder stores it, with no copy.
 //!
 //! `--write-draft` writes the folder's next-token block (`blk.{n_trunk}.*`, the keys whole) as one
-//! GGUF file the same way: the draft file a `--draft-mtp` load of the folder reads the block from.
+//! GGUF file the same way: a draft file a `--draft-file` load reads the block from (a tool: a
+//! folder's block is read in place, no file needed).
 //! `--draft-mtp K` (1 ..= 7) decodes with the next-token block's `K` drafts a window
 //! (`Body::arm_draft`, `Body::draft`, verified by `Body::verify`; `mistral5_mtp::MtpWalk`): the plan
 //! reserves the block and its state (`model::arch::mistral5::place::plan_inputs_drafted`), the block
-//! is read from `--draft-file` (default: `-m` when it is a `.gguf`, else the folder's file under
-//! `$BLOOMERY_DATA/derived`, `tools/ref/mistral5/draft-file.sh`). The ids are the plain greedy
+//! is read from `--draft-file` when it is named, else by `bloomery_gpu_mistral5::body::draft::draft_source`:
+//! the folder's own files in place (the part source of the trunk's load), or for a `.gguf` its own
+//! `blk.{n_trunk}`, else the file under `$BLOOMERY_DATA/derived`
+//! (`tools/ref/mistral5/draft-file.sh`). The ids are the plain greedy
 //! walk's; each prints its `step` line as its window ends, then one `mtp` line (windows, rows kept,
 //! the drafts kept by depth). `--mtp-check` then walks the prompt again as plain steps and as the
 //! drafted windows and fails when the ids or the step after them differ by a bit.
 //!
 //! `BLOOMERY_DRAFT` (`model::arch::mistral5::place::draft_depth`): unset, a `--placed` run drafts
-//! `DEFAULT_DRAFT_DEPTH` a window where the folder's draft file is found, and runs plain steps
-//! where it is not or beside what reads plain steps (`--probe-host-*`, `--prompt-stats`,
+//! `DEFAULT_DRAFT_DEPTH` a window where the model holds a next-token block, and runs plain steps
+//! where it holds none or beside what reads plain steps (`--probe-host-*`, `--prompt-stats`,
 //! `--draft-check`, `BLOOMERY_STEP_STATS`), a `draft:` line saying which; `mtp` drafts (`--draft-mtp`
-//! names the depth) and is refused with no file; `off` runs plain steps. The drafted plan holds
+//! names the depth) and is refused with no block; `off` runs plain steps. The drafted plan holds
 //! fewer card experts than the plain one (the block's bytes come out of the budget), so ids can
 //! part from a plain run's at a near tie; within one plan they are bit equal.
 //!
@@ -138,6 +141,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     use bloomery_gpu::Gpu;
     use bloomery_gpu::folder::Folder;
     use bloomery_gpu_gates::host_stats::{Probe, print_stats};
+    use bloomery_gpu_mistral5::body::draft::{draft_source, draft_source_file};
     use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
     use bloomery_levers::DraftWord;
     use model::arch::mistral5::place::draft_depth;
@@ -227,27 +231,32 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         );
     }
     let named_file = flag_value(&args, "--draft-file")?;
-    let derived = derived_draft_file(&path);
-    let draft_file = named_file
-        .clone()
-        .or_else(|| (asks && path.ends_with(".gguf")).then(|| path.clone()))
-        .or_else(|| derived.is_file().then(|| derived.display().to_string()));
-    // Unset `BLOOMERY_DRAFT` drafts where the folder's draft file is found, and yields to what reads plain steps.
+    // Unset `BLOOMERY_DRAFT` drafts where the model holds a next-token block, and yields to what reads plain steps.
     let probing = host_cut.is_some()
         || draft_check.is_some()
         || plan_only
         || !placed
         || args.iter().any(|a| a == "--prompt-stats")
-        || levers.step_stats();
-    let draft_mtp = draft_depth(
-        word,
-        asked_depth,
-        draft_file.is_some() && (asks || !probing),
-    )?;
+        || levers.step_stats()
+        || word == Some(DraftWord::Off);
+    let looked = Instant::now();
+    let draft_src = if (asks || !probing) && named_file.is_some() {
+        named_file
+            .as_deref()
+            .map(|f| draft_source_file(Path::new(f)))
+            .transpose()?
+    } else if asks || !probing {
+        draft_source(Path::new(&path))?
+    } else {
+        None
+    };
+    let draft_mtp = draft_depth(word, asked_depth, draft_src.is_some())?;
     if !asks {
-        match (draft_mtp, &draft_file) {
-            (Some(k), Some(f)) => println!(
-                "draft: BLOOMERY_DRAFT unset and {f} is there: {k} drafts a window (BLOOMERY_DRAFT=off runs plain steps)"
+        match (draft_mtp, &draft_src) {
+            (Some(k), Some(src)) => println!(
+                "draft: BLOOMERY_DRAFT unset and the next-token block is in {} (found in {:.2} s): {k} drafts a window (BLOOMERY_DRAFT=off runs plain steps)",
+                src.describe(),
+                looked.elapsed().as_secs_f64()
             ),
             _ if word == Some(DraftWord::Off) => println!("draft: BLOOMERY_DRAFT=off: plain steps"),
             _ if probing => {
@@ -257,8 +266,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
                 )
             }
             _ => println!(
-                "draft: plain steps (no draft file at {}; --write-draft writes it)",
-                derived.display()
+                "draft: plain steps ({path} holds no next-token block, and no derived draft file is there)"
             ),
         }
     }
@@ -451,20 +459,27 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         let (gpu, _, body) = m.body_parts(WHAT)?;
         body.arm_verify(gpu, k + 1)?;
     }
-    if let (Some(k), Some(f), Some(reserve)) = (draft_mtp, &draft_file, draft_reserve) {
+    if let (Some(k), Some(src), Some(reserve)) = (draft_mtp, &draft_src, draft_reserve) {
         let t = Instant::now();
         {
             let (gpu, w, body) = m.body_parts(WHAT)?;
             body.arm_verify(gpu, k + 1)?;
             body.arm_verify_heads(gpu, w, k + 1)?;
         }
-        let split = gguf::Split::open(f).map_err(|e| format!("--draft-file {f}: {e}"))?;
-        Body::arm_draft(&mut m, (&hp, &split), (ctx, reserve))?;
+        let (before, resident) = (t.elapsed(), m.resident_bytes());
+        let (rss0, hwm0) = rss_kib();
+        let t = Instant::now();
+        Body::arm_draft(&mut m, (&hp, src), (ctx, reserve))?;
+        let arm = t.elapsed();
+        let (rss1, hwm1) = rss_kib();
         println!(
-            "draft: the next-token block of {f} armed in {:.1} s, {} drafts a window, resident_bytes={}",
-            t.elapsed().as_secs_f64(),
+            "draft: the next-token block of {} armed in {:.3} s (the verify arms {:.3} s before), {} drafts a window, resident_bytes={} (+{} for the block), host rss_kib {rss0} -> {rss1}, peak {hwm0} -> {hwm1}",
+            src.describe(),
+            arm.as_secs_f64(),
+            before.as_secs_f64(),
             k,
-            m.resident_bytes()
+            m.resident_bytes(),
+            m.resident_bytes() - resident,
         );
     }
     let nodes = m.capture_step()?;
@@ -560,16 +575,24 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     Ok(())
 }
 
-/// The folder's draft file where `tools/ref/mistral5/draft-file.sh` writes it
-/// (`$BLOOMERY_DATA/derived/<folder name>.draft.gguf`, `--write-draft`).
+/// The process's resident set and its peak, in KiB, from `/proc/self/status` (`VmRSS`, `VmHWM`): the host cost of a load step.
 #[cfg(all(feature = "mistral5", feature = "hf"))]
-fn derived_draft_file(folder: &str) -> std::path::PathBuf {
-    let name = std::path::Path::new(folder)
-        .file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    bloomery_gpu_gates::data_dir()
-        .join("derived")
-        .join(format!("{name}.draft.gguf"))
+fn rss_kib() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |key: &str| {
+        status
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix(key)?
+                    .trim()
+                    .strip_suffix("kB")?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0)
+    };
+    (field("VmRSS:"), field("VmHWM:"))
 }
 
 /// `--mtp-check` (module doc): from `prompt` as the load's pass, the greedy walk of `n` ids as

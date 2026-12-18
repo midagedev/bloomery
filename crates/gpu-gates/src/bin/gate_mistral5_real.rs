@@ -37,14 +37,19 @@
 //! take-back's row-state copy skipped turns that step red.
 //!
 //! The next-token draft (`Body::arm_draft`, `Body::draft`, the file's `blk.40`): a load of its own whose plan reserves the
-//! block (`model::arch::mistral5::place::plan_inputs_drafted`), the block read from the draft file (the recipe's
-//! `tools/ref/mistral5/draft-file.sh`). Each prompt as the load's pass, then the draft's depths 1..=3 off its last row and the
+//! block (`model::arch::mistral5::place::plan_inputs_drafted`), the block read in place from the folder's own files
+//! (`draft::draft_source`). Each prompt as the load's pass, then the draft's depths 1..=3 off its last row and the
 //! trunk's first id against the reference's (`ref_mistral5_mtp`, `tools/ref/mistral5/dump_mtp.py`): the output row's cosine,
 //! the logits' max |delta|, the drafted id where the reference's gap allows. p300's greedy walk of [`MTP_WALK`] ids as the
 //! draft's windows of k = 1, 2, 3 drafts against the walk as steps: the ids equal, the step after them bit for bit, and the k = 3
 //! walk's drafts kept at depths 1 and 2 above floors. Its FAIL-first (`draft::Mutant`): each draft row reading the readout row
 //! of the position before, the input pack's norms dropped (depth 1 red), a step past the first reading the trunk's row again
 //! (depth 2 red).
+//!
+//! The twin: a second drafted load whose block is read from the draft file the recipe's `tools/ref/mistral5/draft-file.sh`
+//! gives (`generate_mistral5 --write-draft`, the same tensors made once and written), against the folder's in place: p300's
+//! draft output rows and logits at depths 1..=3 and the k = 2 window walk's ids, windows kept, acceptance and next step, each
+//! bit for bit equal. Its FAIL-first: the twin with the input pack's norms dropped must read unequal.
 //!
 //! FAIL-first: the reference with one defect each (`ref_mistral5_mut_*`: the MXFP4 nibbles swapped, the shortcut read after
 //! the mixer, one Householder step, no retention) must turn a clause red, and so must a host tier that returns zeros (the
@@ -98,12 +103,14 @@ mod gate {
     use std::time::Instant;
 
     use super::gate_card;
-    use super::mistral5_drafts::greedy_steps;
-    use super::mistral5_mtp::greedy_mtp;
+    use super::mistral5_drafts::{Greedy, greedy_steps};
+    use super::mistral5_mtp::{Acceptance, greedy_mtp};
     use super::mistral5_taps::{
         Checks, bits, cosine, drafted_clauses, judge_drafted, max_abs, rel, top20,
     };
-    use bloomery_gpu_mistral5::body::draft::Mutant;
+    use bloomery_gpu_mistral5::body::draft::{
+        DraftSource, Mutant, draft_source, draft_source_file,
+    };
 
     pub const NAME: &str = "gate_mistral5_real";
 
@@ -611,7 +618,7 @@ mod gate {
     /// the drafted ids before it are the reference's): cosine at least, 1 - 1.5 times the largest measured loss. The
     /// draft's inputs with one defect each read 0.647..0.853 (the arm's FAIL-first).
     /// PIN(2026-12-18): measured on the RTX 5090, the drafted plan at ctx 512 (240-241 card experts a block), the block
-    /// from the folder's draft file: 1 - cosine 5.546e-3 (p64 d1; the six judged depths 2.1e-3..5.5e-3).
+    /// from the folder's draft file (the twin arm reads the same bytes: its clauses): 1 - cosine 5.546e-3 (p64 d1; the six judged depths 2.1e-3..5.5e-3).
     const MTP_OUT_COS: f64 = 0.99168;
     /// A draft's logits against the reference's: max |delta| at most, 1.5 times the largest measured. The defects read
     /// 9.25..10.96.
@@ -666,7 +673,7 @@ mod gate {
 
     /// The placed load of `file` whose plan reserves the next-token draft (verifies of up to [`MTP_K`] + 1 rows), the draft
     /// read from `draft` and armed.
-    fn open_drafted(file: &str, draft: &str) -> Result<GpuModel<Body>, GateError> {
+    fn open_drafted(file: &str, draft: &DraftSource) -> Result<GpuModel<Body>, GateError> {
         let (header, source) = header_at(file)?;
         let hp = Hparams::read(&header).map_err(|e| format!("{NAME}: header: {e}"))?;
         let mut inputs =
@@ -685,9 +692,108 @@ mod gate {
             body.arm_verify(gpu, MTP_K + 1)?;
             body.arm_verify_heads(gpu, w, MTP_K + 1)?;
         }
-        let split = gguf::Split::open(draft).map_err(|e| format!("open {draft}: {e}"))?;
-        Body::arm_draft(&mut model, (&hp, &split), (CTX, inputs.prompt_reserve))?;
+        Body::arm_draft(&mut model, (&hp, draft), (CTX, inputs.prompt_reserve))?;
         Ok(model)
+    }
+
+    /// What the twin compares: p300's draft output rows and logits at depths 1..=[`MTP_K`] (with the ids), and the k = 2
+    /// window walk.
+    struct DraftReads {
+        depths: Vec<(u32, Vec<f32>, Vec<f32>)>,
+        walk: (Greedy, Acceptance),
+    }
+
+    /// The reads of the armed `model` ([`DraftReads`]) after p300's prompt `ids`.
+    fn draft_reads(model: &mut GpuModel<Body>, ids: &[u32]) -> Result<DraftReads, GateError> {
+        let mut start = |m: &mut GpuModel<Body>| {
+            m.reset()?;
+            Body::prompt(m, ids)
+        };
+        let first = start(model)?;
+        let mut depths = Vec::with_capacity(MTP_K);
+        for j in 1..=MTP_K {
+            let drafts = Body::draft(model, (ids.len() - 1) as u32, &[first], j)?;
+            let (gpu, _, body) = model.body_parts(NAME)?;
+            let (row, logits) = body.draft_mut()?.read_last(gpu)?;
+            depths.push((drafts[j - 1], row, logits));
+        }
+        let walk = greedy_mtp(model, &mut start, MTP_WALK, 2)?;
+        Ok(DraftReads { depths, walk })
+    }
+
+    /// The twin's clauses: `a` and `b` equal, each depth's id, output row and logits and the walk's ids, next step and
+    /// counts bit for bit (name, whether equal, the detail).
+    fn twin_clauses(a: &DraftReads, b: &DraftReads) -> Vec<(String, bool, String)> {
+        let mut out = Vec::new();
+        for (j, (x, y)) in a.depths.iter().zip(&b.depths).enumerate() {
+            let (rows, dr) = bits(&x.1, &y.1);
+            let (logits, dl) = bits(&x.2, &y.2);
+            out.push((
+                format!("d{}", j + 1),
+                x.0 == y.0 && rows && logits,
+                format!(
+                    "ids {} / {}, output rows max |delta| {dr:.2e}, logits max |delta| {dl:.2e}",
+                    x.0, y.0
+                ),
+            ));
+        }
+        let ((g, ga), (h, ha)) = (&a.walk, &b.walk);
+        let (next, d) = bits(&g.logits, &h.logits);
+        out.push((
+            "walk_k2".to_string(),
+            g.ids == h.ids
+                && next
+                && g.kept == h.kept
+                && ga.proposed == ha.proposed
+                && ga.kept == ha.kept,
+            format!(
+                "{} ids, windows {} / {}, kept {:?} / {:?}, accept {} / {}, next step max |delta| {d:.2e}",
+                g.ids.len(),
+                g.windows,
+                h.windows,
+                g.kept,
+                h.kept,
+                ga.line(),
+                ha.line()
+            ),
+        ));
+        out
+    }
+
+    /// The twin arm (module doc): the block read from `draft`, a file of the same tensors, against `folder`'s reads.
+    fn twin_arm(
+        ck: &mut Checks,
+        (file, draft): (&str, &str),
+        folder: &DraftReads,
+        ids: &[u32],
+    ) -> Result<(), GateError> {
+        let t = Instant::now();
+        let source = draft_source_file(Path::new(draft))?;
+        let mut model = open_drafted(file, &source)?;
+        println!(
+            "{NAME}: twin load of {file} with {draft} in {:.1} s, resident {} bytes",
+            t.elapsed().as_secs_f64(),
+            model.resident_bytes()
+        );
+        let twin = draft_reads(&mut model, ids)?;
+        for (name, same, detail) in twin_clauses(folder, &twin) {
+            ck.line(&format!("mtp_folder_is_file_{name}"), same, &detail);
+        }
+        // FAIL-first: the twin with a defect in the draft must read unequal.
+        model
+            .body_parts(NAME)?
+            .2
+            .draft_mut()?
+            .set_mutant(Some(Mutant::NoInputNorms));
+        let mutated = draft_reads(&mut model, ids);
+        model.body_parts(NAME)?.2.draft_mut()?.set_mutant(None);
+        let equal = twin_clauses(folder, &mutated?).iter().all(|c| c.1);
+        ck.line(
+            "failfirst_mtp_twin_mutant_reads_unequal",
+            !equal,
+            "the twin with the input pack's norms dropped differs from the folder's reads",
+        );
+        Ok(())
     }
 
     /// The next-token draft's arm (module doc): its own load; each prompt's depths against the reference's taps; p300's
@@ -698,9 +804,23 @@ mod gate {
         set: &TapSet,
     ) -> Result<(), GateError> {
         let t = Instant::now();
-        let mut model = open_drafted(file, draft)?;
+        let found = Instant::now();
+        let source = draft_source(Path::new(file))?
+            .ok_or_else(|| format!("{NAME}: {file} holds no next-token block"))?;
         println!(
-            "{NAME}: drafted load of {file} with {draft} in {:.1} s, resident {} bytes",
+            "{NAME}: the next-token block is in {} (found in {:.2} s)",
+            source.describe(),
+            found.elapsed().as_secs_f64()
+        );
+        ck.line(
+            "mtp_block_read_in_place",
+            source.in_place() == !file.ends_with(".gguf"),
+            &source.describe(),
+        );
+        let mut model = open_drafted(file, &source)?;
+        println!(
+            "{NAME}: drafted load of {file} with {} in {:.1} s, resident {} bytes",
+            source.describe(),
             t.elapsed().as_secs_f64(),
             model.resident_bytes()
         );
@@ -856,17 +976,19 @@ mod gate {
                 ),
             );
         }
-        Ok(())
+        let reads = draft_reads(&mut model, &ids)?;
+        drop(model);
+        twin_arm(ck, (file, draft), &reads, &ids)
     }
 
     pub fn run() -> Result<(), GateError> {
         let t0 = Instant::now();
         let file = std::env::args()
             .nth(1)
-            .ok_or("usage: gate_mistral5_real <the real checkpoint folder, or a .gguf of it> <its draft file>")?;
+            .ok_or("usage: gate_mistral5_real <the real checkpoint folder, or a .gguf of it> <the twin arm's draft file>")?;
         let draft_file = std::env::args().nth(2).ok_or(
             "usage: gate_mistral5_real <the real checkpoint folder, or a .gguf of it> <a GGUF of its next-token \
-             block (generate_mistral5 --write-draft)>",
+             block (generate_mistral5 --write-draft), the twin arm's source>",
         )?;
         let set = TapSet::named(&taps::REAL, taps::REAL_SERVED)?;
         let hp = Hparams::read(&header_at(&file)?.0).map_err(|e| format!("{NAME}: header: {e}"))?;
