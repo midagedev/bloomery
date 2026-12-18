@@ -18,7 +18,10 @@
 //!    each call's taps and states against the reference's at that point, as clause 1; and every
 //!    output, the final state and the final ring bit for bit the one 300-token call's (the token
 //!    loop is per token and the ring holds the inputs themselves, so a call boundary moves no
-//!    bit). `steps`: four one-token calls chained, bit for bit the 4-token call.
+//!    bit). `steps`: four one-token calls chained, bit for bit the 4-token call. `rows`: the
+//!    4-token call keeping three row states (a draft's verify) stores, as row `t`, the state of
+//!    the chain after its call `t` bit for bit, and its outputs and final state are the plain
+//!    call's bit for bit.
 //! 3. `sublayer`: the engine's BF16 dense site (`site::gemv`) for the joined in-projection (one
 //!    weight of `GdpShape::row_width` rows: wq, wk, wv, wo_gate, w_beta, w_decay) and for `W_o`
 //!    around the two launches, all on the card: eight one-token steps, then a 4-token pass, each
@@ -27,8 +30,9 @@
 //!    NaN, and reaches the delta (`linear_delta`) and the gate (`linear_gate`) through it; a NaN
 //!    `z` raises `linear_gate` alone and writes its head of `y` non-finite; a lane word past the
 //!    lanes raises `delta_lane` alone. The word is clean before and after each.
-//! 5. `refusal`: a value head 128 wide, two lanes, a pitch short of the row, a floor above zero
-//!    and a zero-token call, each refused by name before any launch.
+//! 5. `refusal`: a value head 128 wide, two lanes, a pitch short of the row, a floor above zero,
+//!    a zero-token call and a call keeping as many row states as it has tokens, each refused by
+//!    name before any launch.
 //! 6. `shape`: both entries compile with no local depot.
 //!
 //! The deviation of a tap is `max|card − reference| / max(1, max|reference|)`, in units of
@@ -393,6 +397,8 @@ mod gate {
         decay: Vec<f32>,
         o: Vec<f32>,
         y: Vec<f32>,
+        /// The row states of the call's first `keep` tokens (none at `keep` 0).
+        rows: Vec<f32>,
     }
 
     /// The layer's constant inputs on the card.
@@ -404,12 +410,13 @@ mod gate {
         gain: DeviceBuffer<f32>,
     }
 
-    /// The two launches over `m` joined rows `x_dev` from position `p0`, on `seq`, with `sink`.
+    /// The two launches over `m` joined rows `x_dev` from position `p0`, on `seq`, with `sink`,
+    /// keeping the first `keep` tokens' row states.
     fn launch(
         gpu: &Gpu,
         card: &Card,
         seq: &mut Seq,
-        (x_dev, p0, m): (&DeviceBuffer<f32>, usize, usize),
+        (x_dev, p0, m, keep): (&DeviceBuffer<f32>, usize, usize, usize),
         sink: bloomery_gpu::FaultSink,
     ) -> Result<Outs, GateError> {
         let s = gpu.stream();
@@ -422,6 +429,7 @@ mod gate {
             nan(m * SHAPE.heads)?,
         );
         let (mut o, mut y) = (nan(m * SHAPE.out_width())?, nan(m * SHAPE.out_width())?);
+        let mut rows_dev = nan(keep.max(1) * SHAPE.state_len())?;
         card.k.enqueue_conv_prep(
             s,
             GdpConvArgs {
@@ -460,15 +468,20 @@ mod gate {
                 o: &mut o,
                 y: &mut y,
                 state: &mut seq.state,
+                keep,
+                rows: &mut rows_dev,
             },
         )?;
         s.synchronize()?;
+        let mut rows_host = rows_dev.to_host_vec(s)?;
+        rows_host.truncate(keep * SHAPE.state_len());
         Ok(Outs {
             qkv: qkv.to_host_vec(s)?,
             beta: beta.to_host_vec(s)?,
             decay: decay.to_host_vec(s)?,
             o: o.to_host_vec(s)?,
             y: y.to_host_vec(s)?,
+            rows: rows_host,
         })
     }
 
@@ -563,7 +576,7 @@ mod gate {
         for m in [1usize, 4, 64, TOKENS] {
             let mut seq = Seq::new(gpu)?;
             let x = upload(0, m)?;
-            let out = launch(gpu, card, &mut seq, (&x, 0, m), unl)?;
+            let out = launch(gpu, card, &mut seq, (&x, 0, m, 0), unl)?;
             ok &= compare(gpu, "pass", (r, &seq), &out, (0, m))?;
             if m == TOKENS {
                 let s = gpu.stream();
@@ -577,19 +590,34 @@ mod gate {
                     decay: vec![],
                     o: vec![],
                     y: vec![],
+                    rows: vec![],
                 };
+                let s = gpu.stream();
+                // The chain's state after each call: the row states a keeping call must store.
+                let mut chain = Vec::new();
                 for t in 0..4 {
                     let xt = upload(t, t + 1)?;
-                    let o1 = launch(gpu, card, &mut one, (&xt, t, 1), unl)?;
+                    let o1 = launch(gpu, card, &mut one, (&xt, t, 1, 0), unl)?;
                     cat.o.extend(o1.o);
                     cat.y.extend(o1.y);
+                    chain.extend(one.state.to_host_vec(s)?);
                 }
-                let s = gpu.stream();
                 ok &= bits("steps o", &cat.o, &out.o);
                 ok &= bits("steps y", &cat.y, &out.y);
                 ok &= bits(
                     "steps state",
                     &one.state.to_host_vec(s)?,
+                    &seq.state.to_host_vec(s)?,
+                );
+                // The same call keeping three row states (a verify of four rows).
+                let mut kept = Seq::new(gpu)?;
+                let ko = launch(gpu, card, &mut kept, (&x, 0, m, 3), unl)?;
+                ok &= bits("rows row states", &ko.rows, &chain[..3 * SHAPE.state_len()]);
+                ok &= bits("rows o", &ko.o, &out.o);
+                ok &= bits("rows y", &ko.y, &out.y);
+                ok &= bits(
+                    "rows state",
+                    &kept.state.to_host_vec(s)?,
                     &seq.state.to_host_vec(s)?,
                 );
             }
@@ -602,11 +630,12 @@ mod gate {
             decay: vec![],
             o: vec![],
             y: vec![],
+            rows: vec![],
         };
         let mut t0 = 0;
         for m in [7usize, 100, 1, 192] {
             let x = upload(t0, t0 + m)?;
-            let out = launch(gpu, card, &mut seq, (&x, t0, m), unl)?;
+            let out = launch(gpu, card, &mut seq, (&x, t0, m, 0), unl)?;
             ok &= compare(gpu, "split", (r, &seq), &out, (t0, t0 + m))?;
             cat.qkv.extend(out.qkv);
             cat.beta.extend(out.beta);
@@ -710,7 +739,7 @@ mod gate {
             let x = DeviceBuffer::from_host(stream, rows(&s.x, DIM, t0, t0 + m))?;
             let mut proj = DeviceBuffer::from_host(stream, &vec![f32::NAN; m * width])?;
             site::gemv(gpu, &g32, (SiteTy::Bf16, &w, W_IN), &x, m, &mut proj)?;
-            let out = launch(gpu, card, &mut seq, (&proj, t0, m), unl)?;
+            let out = launch(gpu, card, &mut seq, (&proj, t0, m, 0), unl)?;
             let yn = DeviceBuffer::from_host(stream, &out.y)?;
             let mut y = DeviceBuffer::from_host(stream, &vec![f32::NAN; m * DIM])?;
             site::gemv(gpu, &g32, (SiteTy::Bf16, &w, W_OUT), &yn, m, &mut y)?;
@@ -770,7 +799,7 @@ mod gate {
                 x[at] = f32::NAN;
             }
             let x_dev = DeviceBuffer::from_host(stream, &x)?;
-            let out = launch(gpu, card, &mut seq, (&x_dev, 0, m), sink)?;
+            let out = launch(gpu, card, &mut seq, (&x_dev, 0, m, 0), sink)?;
             let word = gpu.take_fault()?;
             let after = gpu.fault()?;
             let hit = match sites[0] {
@@ -819,6 +848,7 @@ mod gate {
             lanes: usize,
             floor: Option<f32>,
             m: usize,
+            keep: usize,
             needle: &'static str,
             owner: Owner,
         }
@@ -830,6 +860,7 @@ mod gate {
             lanes: 1,
             floor: None,
             m: 1,
+            keep: 0,
             needle: "",
             owner: Owner::Both,
         };
@@ -866,6 +897,13 @@ mod gate {
                 needle: "m >= 1",
                 ..ok_call
             },
+            Refusal {
+                what: "keep every token",
+                keep: 1,
+                needle: "keep < m",
+                owner: Owner::Delta,
+                ..ok_call
+            },
         ];
         let before = gpu.take_fault()?;
         for Refusal {
@@ -875,6 +913,7 @@ mod gate {
             lanes,
             floor,
             m,
+            keep,
             needle,
             owner,
         } in cases
@@ -887,6 +926,7 @@ mod gate {
                 nan(SHAPE.heads)?,
             );
             let (mut o, mut y) = (nan(SHAPE.out_width())?, nan(SHAPE.out_width())?);
+            let mut rows_dev = nan(keep * SHAPE.state_len())?;
             let pos = DeviceBuffer::from_host(stream, &[0u32])?;
             let conv = (owner != Owner::Delta).then(|| {
                 card.k.enqueue_conv_prep(
@@ -929,6 +969,8 @@ mod gate {
                         o: &mut o,
                         y: &mut y,
                         state: &mut seq.state,
+                        keep,
+                        rows: &mut rows_dev,
                     },
                 )
             });

@@ -1,0 +1,20 @@
+# Mistral 5 Nano's decode rows on the shipped router rank (chonk-mtp, 2026-12-18): the rows that sit beside llama.cpp's
+# (70.8 tok/s at p32, 66.7 at p4096, n=256; MTP k=1 71.1 / 78.2). The rank A/B (m5mtp-rank.card) ran rank28 at n=128 and
+# p32 only: base 96.2, rank 110.3 (3 and 4 clean arms). The step is the card floor plus the exposed host leg (real.md 4: a
+# leg under ~2.8 ms is hidden; rank28's looks read a 2.78 ms leg at 46 host slots); rank29 holds the pydoc prompt the bench
+# text comes from, so its rows are in sample and its host slots at most rank28's. At p4096 the step adds the attention's
+# deeper reads: the m5real rows read 95.4 at p32 and 93.6 at p4096 under the id order, -2 %.
+kind: baseline
+reason: the family's default order changed (shipped rank29), so the published rows are re-taken on it; no arm to compare
+question: what are the placed Nano's decode rows on the shipped rank at p32 and p4096 (p32 108..113, p4096 105..111 [derived]; the band covers both)
+term: decode tok/s @ n=256 after the bench text's first 32 and 4096 ids, generate_mistral5 --placed --ctx 4608 (lever
+  unset: the shipped rank) on a /dev/shm split of /models/NemoChonk-Nano-95B-A7B-Preview, RTX 5090, steps 1..255 of the
+  stamped `step` lines, three runs each
+unit: tok/s
+predict: 105..113
+condition: one binary; one decode-measure.sh arm a run in one lease under the round's hold; no compute process of another
+  round on the card, no build tool in `busiest`, under 1.5 busy cores at each arm's start (/proc/stat)
+decide-in: publish the rows in the family's table beside llama.cpp's (1.5x and 1.6x ahead at the band's middle)
+decide-below: read the arm's host slots (BLOOMERY_STEP_STATS=1 in one extra untimed run): a share far under rank28's
+  0.834 card share means rank29's order lost what rank28's held on this text; report before publishing
+decide-above: check that the plan record carries expert_rank=shipped and the card's 263-268 experts a block

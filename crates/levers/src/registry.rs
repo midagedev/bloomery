@@ -501,7 +501,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         kind: Kind::Path,
         default: Unset::Means(
             "id order: the stage card keeps each layer's id prefix and each expert tier the ids \
-             after it",
+             after it (generate_mistral5 on the Mistral 5 Nano: the family's shipped rank, \
+             `--id-order` for the id order)",
         ),
         doc: "Placement: a router-rank file (`tools/ref/router-rank.py rank`): each routed \
               layer's experts, every id once, hottest first. The stage card's prefix becomes \

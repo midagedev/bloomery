@@ -8,13 +8,18 @@
 //! (one row walks it as steps), so the inputs reserve the pass's rows ([`placed_reserve`]) and the
 //! indexer's score rows a position ([`PASS_SCORE_ROW`]); it serves no NVMe tier and hangs no expert
 //! tier card.
+//!
+//! The family ships the Nano's router rank ([`shipped_rank`]): where no rank is named, a load of
+//! the Nano keeps each block's hottest experts on the card instead of the id prefix.
+
+use std::collections::BTreeSet;
 
 use gguf::Split;
 
 use super::hparams::Hparams;
 use crate::arch::place_hybrid;
 pub use crate::arch::place_hybrid::PlaceError;
-use crate::placement::PlacementError;
+use crate::placement::{ExpertRank, ModelTensors, PlacementError, Role};
 
 /// The body's plan inputs: the common hybrid plan over the description, carrying the file's
 /// hyperparameters for the body.
@@ -60,4 +65,87 @@ pub fn plan_inputs(split: &Split, rows: usize) -> Result<PlanInputs, PlacementEr
     Ok(PlanInputs::new("mistral5", hp, read.tensors, read.spec)?
         .with_prompt_reserve(placed_reserve(rows))
         .with_position_scratch(PASS_SCORE_ROW * rows.max(1) as u64))
+}
+
+/// The Nano's router rank as shipped: each of its 28 routed blocks' 512 experts, hottest first, by
+/// the router picks of 29 prompts (17,606 positions; `tools/ref/router-rank.py`'s file form). On the
+/// bench text, a prompt its 28-prompt sibling had not seen, the sibling took the RTX 5090's placed
+/// decode from 96.2 to 110.3 tok/s @ n=128, p32, ctx 4608 (the m5mtp-rank sitting, 2026-12-18: 3
+/// and 4 clean arms, pairs +11.0, +19.0 and +15.3 %).
+pub const NANO_RANK: &str = include_str!("nano-router-rank.tsv");
+
+/// The name the shipped rank carries in a plan's record (`expert_rank`).
+pub const NANO_RANK_NAME: &str = "shipped:mistral5/nano-router-rank.tsv";
+
+/// The shipped rank ([`NANO_RANK`]) when it orders exactly `model`'s routed layers over their
+/// experts (the Nano); `None` for another model of the family, whose order stays the id prefix. A
+/// shipped file that is not a rank is refused by name.
+pub fn shipped_rank(model: &ModelTensors) -> Result<Option<ExpertRank>, PlacementError> {
+    let rank = ExpertRank::parse(NANO_RANK_NAME, NANO_RANK)?;
+    let routed: BTreeSet<usize> = model
+        .tensors
+        .iter()
+        .filter(|t| t.role == Role::RoutedExperts)
+        .filter_map(|t| t.layer)
+        .collect();
+    let fits = rank.layers().eq(routed.iter().copied())
+        && routed.iter().all(|&l| {
+            rank.ranked(l)
+                .is_some_and(|ids| ids.len() as u64 == model.layer_experts(l))
+        });
+    Ok(fits.then_some(rank))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shipped rank parses: 28 routed blocks of 512 ids, the blocks the Nano's pattern routes.
+    #[test]
+    fn the_shipped_rank_orders_the_nanos_routed_blocks() {
+        let rank = ExpertRank::parse(NANO_RANK_NAME, NANO_RANK).unwrap();
+        let layers: Vec<usize> = rank.layers().collect();
+        assert_eq!(layers.len(), 28, "{layers:?}");
+        for l in layers {
+            assert_eq!(rank.ranked(l).unwrap().len(), 512, "block {l}");
+        }
+        assert_eq!(rank.positions(), 17_606);
+    }
+
+    /// A model of `layers` routed blocks of `experts` experts each, one stack a block.
+    fn routed(layers: &[usize], experts: u64) -> ModelTensors {
+        ModelTensors {
+            tensors: layers
+                .iter()
+                .map(|&l| crate::placement::ModelTensor {
+                    name: format!("blk.{l}.ffn_up_exps.weight"),
+                    shard: 0,
+                    layer: Some(l),
+                    role: Role::RoutedExperts,
+                    ty: gguf::GgmlType::MXFP4,
+                    dims: vec![3072, 2560, experts],
+                    file_bytes: 0,
+                    gathered_rows: None,
+                })
+                .collect(),
+            layers: 41,
+            experts,
+            experts_used: 10,
+            bf16_words: |_| false,
+        }
+    }
+
+    /// The Nano's routed blocks take the shipped rank; a block set or an expert count of another
+    /// model takes none (its order stays the id prefix). Mutant: `fits` always true hands the rank
+    /// to the one-block model.
+    #[test]
+    fn the_shipped_rank_goes_to_the_nano_alone() {
+        let rank = ExpertRank::parse(NANO_RANK_NAME, NANO_RANK).unwrap();
+        let nano: Vec<usize> = rank.layers().collect();
+        let got = shipped_rank(&routed(&nano, 512)).unwrap();
+        assert_eq!(got.as_ref().map(ExpertRank::path), Some(NANO_RANK_NAME));
+        assert!(shipped_rank(&routed(&nano[..27], 512)).unwrap().is_none());
+        assert!(shipped_rank(&routed(&[3], 512)).unwrap().is_none());
+        assert!(shipped_rank(&routed(&nano, 256)).unwrap().is_none());
+    }
 }

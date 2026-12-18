@@ -1,7 +1,14 @@
 //! The measures and the clause ledger the Mistral 5 tap gates share (`gate_mistral5_body` on the cut, `gate_mistral5_real`
-//! on the whole model): the host forward's gate's definitions (`crates/model-hf/tests/mistral5_host.rs`).
+//! on the whole model): the host forward's gate's definitions (`crates/model-hf/tests/mistral5_host.rs`), and the drafted
+//! walks' clauses ([`drafted_clauses`], over `mistral5_drafts`).
 
-use bloomery_gpu_gates::verdict;
+use std::time::Instant;
+
+use bloomery_gpu::GpuModel;
+use bloomery_gpu_gates::{GateError, verdict};
+use bloomery_gpu_mistral5::body::Body;
+
+use super::mistral5_drafts::{greedy_drafted, greedy_steps};
 
 /// `max |a - b| / max |b|` and `|a - b|_2 / |b|_2`; rows of two lengths are infinitely apart.
 pub fn rel(a: &[f32], b: &[f32]) -> (f64, f64) {
@@ -100,4 +107,90 @@ impl Checks {
             self.clauses, self.failed
         );
     }
+}
+
+/// A drafted walk's clauses (`mistral5_drafts`: its ids, the logits of the step after them, how many windows kept each
+/// count of rows) against the walk as steps (`want`): the ids equal, that step bit for bit (a verify of at most eight rows
+/// is the steps' arithmetic, as a pass of at most eight rows is), and a take-back that ran (a window that kept fewer rows
+/// than it verified).
+pub fn judge_drafted(
+    ck: &mut Checks,
+    at: &str,
+    (ids, logits, kept): (&[u32], &[f32], &[usize]),
+    (want_ids, want_logits): (&[u32], &[f32]),
+) {
+    let diff = ids.iter().zip(want_ids).position(|(a, b)| a != b);
+    ck.line(
+        &format!("{at}_greedy"),
+        diff.is_none() && ids.len() == want_ids.len(),
+        &format!(
+            "{} ids against {}, first off at {diff:?}",
+            ids.len(),
+            want_ids.len()
+        ),
+    );
+    let (same, d) = bits(logits, want_logits);
+    ck.line(
+        &format!("{at}_next_step_bits"),
+        same,
+        &format!("the step after the walk bit for bit (max |delta| {d:.2e})"),
+    );
+    let rows = kept.len().saturating_sub(1);
+    let short: usize = kept[..rows].iter().sum();
+    let windows: usize = kept.iter().sum();
+    ck.line(
+        &format!("{at}_took_back"),
+        short > 0,
+        &format!("{short} of {windows} windows kept fewer than {rows} rows"),
+    );
+}
+
+/// The drafted walks' clauses both gates run: the prompt `ids`'s greedy walk (the prompt as steps) of `n` ids taken again as verifies of `k + 1`
+/// rows for each `k` of `ks` (`mistral5_drafts::greedy_drafted`) against the walk as steps ([`judge_drafted`]); then the
+/// FAIL-first, the take-back's row-state copy skipped (`Body::skip_take_back`), which must turn the step after the walk
+/// red. The model has verifies of the largest `k + 1` rows armed (`Body::arm_verify`); `what` names the caller.
+pub fn drafted_clauses(
+    ck: &mut Checks,
+    model: &mut GpuModel<Body>,
+    (name, ids): (&str, &[u32]),
+    (n, ks): (usize, &[usize]),
+    what: &'static str,
+) -> Result<(), GateError> {
+    let mut start = |m: &mut GpuModel<Body>| {
+        m.reset()?;
+        m.step(ids)
+    };
+    let plain = greedy_steps(model, &mut start, n)?;
+    for &k in ks {
+        let t = Instant::now();
+        let got = greedy_drafted(model, &mut start, &plain.ids, k)?;
+        println!(
+            "{name}: drafted walk k={k} in {:.2} s: windows {} kept {:?}",
+            t.elapsed().as_secs_f64(),
+            got.windows,
+            got.kept
+        );
+        judge_drafted(
+            ck,
+            &format!("draft_{name}_k{k}"),
+            (&got.ids, &got.logits, &got.kept),
+            (&plain.ids, &plain.logits),
+        );
+    }
+    let k = *ks.first().ok_or("drafted_clauses: no draft length")?;
+    model.body_parts(what)?.2.skip_take_back(true);
+    let got = greedy_drafted(model, &mut start, &plain.ids, k);
+    model.body_parts(what)?.2.skip_take_back(false);
+    let got = got?;
+    let (same, d) = bits(&got.logits, &plain.logits);
+    let diff = got.ids.iter().zip(&plain.ids).position(|(a, b)| a != b);
+    ck.line(
+        &format!("failfirst_draft_{name}_take_back_skipped"),
+        !same,
+        &format!(
+            "k={k}, the GDP row state not copied back: the step after the walk max |delta| {d:.3e} red, first id off at \
+             {diff:?}"
+        ),
+    );
+    Ok(())
 }

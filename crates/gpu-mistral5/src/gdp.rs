@@ -75,6 +75,13 @@
 //! raises [`FaultSite::DeltaLane`] and the call reads lane `word mod lanes`. The launcher builds
 //! one lane, as `DeltaKernels::enqueue_delta`.
 //!
+//! Row states (a draft's verify): with `keep >= 1` the call also stores the state after each of
+//! its first `keep` tokens (`keep < m`) into `rows` (`[keep][heads][64 v][HEAD k]`, one lane's
+//! layout), the registers the loop carries, so row `t` is bit for bit the state a call of the
+//! first `t + 1` tokens leaves. A verify that keeps `k < m` tokens takes row `k - 1` back into the
+//! lane (`Mixers::rollback`); the last token's state is the lane itself. `keep` 0 (every step and
+//! prompt pass) stores nothing.
+//!
 //! No silent failure: the conv raises [`FaultSite::LinearConv`] for a non-finite input, a conv sum,
 //! a norm sum, β or decay that is not finite, or a position other than `pos[0] + t`, and writes the
 //! value there non-finite; the delta raises [`FaultSite::LinearDelta`] for a non-finite `o` (a
@@ -391,9 +398,9 @@ unsafe fn conv_warp(
 ///
 /// # Safety
 ///
-/// `gdp_delta`'s launch contract: the slices hold the lengths it names, `o`, `y` and `state`
-/// address the values it names and no other launch touches them; `lane` holds word `lane_at`;
-/// `lanes >= 1`; the block is [`DELTA_THREADS`] threads, and `part`, `gated` the block's shared
+/// `gdp_delta`'s launch contract: the slices hold the lengths it names, `o`, `y`, `state` and
+/// `rows` address the values it names and no other launch touches them; `lane` holds word
+/// `lane_at`; `lanes >= 1`; `keep < m`; the block is [`DELTA_THREADS`] threads, and `part`, `gated` the block's shared
 /// arrays of `NORM_ROWS·DELTA_WARPS` and `NORM_ROWS·GDP_V` f32s.
 #[allow(
     clippy::too_many_arguments,
@@ -409,9 +416,9 @@ unsafe fn delta_head(
     (qkv, beta, decay): (&[f32], &[f32], &[f32]),
     (x, pitch, gain, eps): (&[f32], usize, &[f32], f32),
     (lane_word, lane_at, lanes): (&[u32], u32, u32),
-    m: usize,
+    (m, keep): (usize, usize),
     fault: FaultSink,
-    (o, y, state): (*mut f32, *mut f32, *mut f32),
+    (o, y, state, rows): (*mut f32, *mut f32, *mut f32, *mut f32),
     (part, gated): (*mut f32, *mut f32),
 ) {
     let tid = thread::threadIdx_x() as usize;
@@ -458,6 +465,16 @@ unsafe fn delta_head(
             let u = mul_rn_f32(vt - column_sum(lane_dot(s, k)), bt);
             s = update_row(s, k, u);
             st += 1;
+        }
+        if t < keep {
+            let r_at = ((t * r.heads + h) * GDP_V + col) * HEAD;
+            for i in 0..KEYS_PER_LANE {
+                cuda_device::thread::__unroll_config::<0>();
+                // SAFETY: t < keep and (h, col) inside one lane's heads·64·HEAD values, so the
+                // key lies inside rows' keep·heads·64·HEAD (the contract); written by this lane
+                // alone, read by no launch while this one runs.
+                unsafe { *rows.add(r_at + key_of(j, i)) = s[i] };
+            }
         }
         // SAFETY: head h's query of token t, inside qkv as the keys above.
         let q = unsafe { lane_keys::<true>(qkv_g + 4 * (row + h * HEAD) as u64, j) };
@@ -638,9 +655,11 @@ mod gdp_kernels {
             gain.len() >= heads * 64,
             lane.len() >= lane_at + 1,
             lanes >= 1,
+            keep < m,
             o.len() >= m * heads * 64,
             y.len() >= m * heads * 64,
-            state.len() >= lanes * heads * 8192
+            state.len() >= lanes * heads * 8192,
+            rows.len() >= keep * heads * 8192
         )
     )]
     pub fn gdp_delta(
@@ -657,10 +676,12 @@ mod gdp_kernels {
         heads: u32,
         steps: u32,
         m: u32,
+        keep: u32,
         fault: FaultSink,
         mut o: DisjointSlice<f32>,
         mut y: DisjointSlice<f32>,
         mut state: DisjointSlice<f32>,
+        mut rows: DisjointSlice<f32>,
     ) {
         static mut PART: SharedArray<f32, { NORM_ROWS * DELTA_WARPS }> = SharedArray::UNINIT;
         static mut GATED: SharedArray<f32, { NORM_ROWS * GDP_V }> = SharedArray::UNINIT;
@@ -671,19 +692,24 @@ mod gdp_kernels {
                 SharedArray::as_raw_mut_ptr(&raw mut GATED),
             )
         };
-        // SAFETY: the launch contract holds the lengths the body names and `lanes >= 1`; `o`, `y`
-        // and `state` are this launch's own outputs, `state` read and written in place by the
-        // thread that owns each key; the launcher checks the block width, the grid and the
-        // vector bases.
+        // SAFETY: the launch contract holds the lengths the body names, `lanes >= 1` and
+        // `keep < m`; `o`, `y`, `state` and `rows` are this launch's own outputs, `state` read and
+        // written in place by the thread that owns each key; the launcher checks the block width,
+        // the grid and the vector bases.
         unsafe {
             delta_head(
                 Row::new(heads, steps),
                 (qkv, beta, decay),
                 (x, pitch as usize, gain, eps),
                 (lane, lane_at, lanes),
-                m as usize,
+                (m as usize, keep as usize),
                 fault,
-                (o.as_mut_ptr(), y.as_mut_ptr(), state.as_mut_ptr()),
+                (
+                    o.as_mut_ptr(),
+                    y.as_mut_ptr(),
+                    state.as_mut_ptr(),
+                    rows.as_mut_ptr(),
+                ),
                 shared,
             );
         }
@@ -715,8 +741,10 @@ pub struct GdpConvArgs<'a> {
 /// [`GdpKernels::enqueue_delta`]'s arguments: the conv's outputs (`qkv`, β, decay, as
 /// [`GdpConvArgs`] leaves them), the in-projection rows `x` again for `z`, the norm's gain
 /// (`[heads·64]`) and epsilon, the lane word `lane[lane_at]`, and the outputs `o` (the delta
-/// rule's, `[m][heads·64]`), `y` (the gated norm's, `W_o`'s input) and the state
-/// (`[lanes][heads][64][HEAD]`), whose lane the call reads and overwrites.
+/// rule's, `[m][heads·64]`), `y` (the gated norm's, `W_o`'s input), the state
+/// (`[lanes][heads][64][HEAD]`), whose lane the call reads and overwrites, and the row states of
+/// the first `keep` tokens (`[keep][heads][64][HEAD]`, module doc; `keep` 0 writes none of
+/// `rows`, which may then be any buffer).
 pub struct GdpDeltaArgs<'a> {
     pub shape: GdpShape,
     pub m: usize,
@@ -734,6 +762,8 @@ pub struct GdpDeltaArgs<'a> {
     pub o: &'a mut DeviceBuffer<f32>,
     pub y: &'a mut DeviceBuffer<f32>,
     pub state: &'a mut DeviceBuffer<f32>,
+    pub keep: usize,
+    pub rows: &'a mut DeviceBuffer<f32>,
 }
 
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
@@ -855,8 +885,9 @@ impl GdpKernels {
     }
 
     /// Enqueue the delta rule and gated norm of `args.m` tokens: `heads` blocks of
-    /// [`DELTA_THREADS`] threads, the state read and written in place. Refuses `lanes` other than
-    /// 1 by name. Asynchronous, allocation-free, capturable.
+    /// [`DELTA_THREADS`] threads, the state read and written in place, the first `keep` tokens'
+    /// states stored into `rows`. Refuses `lanes` other than 1 and `keep >= m` (but `keep` 0) by
+    /// name. Asynchronous, allocation-free, capturable.
     pub fn enqueue_delta(
         &self,
         stream: &CudaStream,
@@ -880,14 +911,25 @@ impl GdpKernels {
             o,
             y,
             state,
+            keep,
+            rows,
         } = args;
         check_call(WHAT, shape, m, pitch)?;
+        if keep >= m {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "keep={keep} row states of a call of m={m} tokens: the last token's state is \
+                     the lane itself, so keep < m"
+                ),
+            ));
+        }
         if lanes != 1 {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "lanes={lanes}: only one state lane is built; a verify's lanes need the \
-                     per-token lane store, which is not"
+                    "lanes={lanes}: only one state lane is built; a verify keeps its rows' \
+                     states in `rows` (`keep`) instead"
                 ),
             ));
         }
@@ -910,6 +952,7 @@ impl GdpKernels {
                 ("o", o.len(), m * out),
                 ("y", y.len(), m * out),
                 ("state", state.len(), lanes * shape.state_len()),
+                ("rows", rows.len(), keep * shape.state_len()),
             ],
         )?;
         check_alignment::<U32x4, _>(WHAT, "qkv", qkv)?;
@@ -932,10 +975,12 @@ impl GdpKernels {
             launch_u32(WHAT, "heads", shape.heads)?,
             launch_u32(WHAT, "steps", shape.steps)?,
             launch_u32(WHAT, "m", m)?,
+            launch_u32(WHAT, "keep", keep)?,
             fault,
             o,
             y,
             state,
+            rows,
         )?;
         Ok(())
     }

@@ -5,14 +5,19 @@
 //!     generate_mistral5 -m <folder> (--tokens a,b,c | --synthetic P) [-n N] [--ctx C] [--rows R]
 //!     generate_mistral5 -m <folder> --plan --ctx C [--room given|read] [--rows R]
 //!     generate_mistral5 -m <folder> --placed (--tokens a,b,c | --tokens-file F | --synthetic P)
-//!         [-n N] [--ctx C] [--rows R] [--room given|read] [--probe-host-off | --probe-host-cut K]
+//!         [-n N] [--ctx C] [--rows R] [--room given|read] [--id-order]
+//!         [--probe-host-off | --probe-host-cut K]
 //!     generate_mistral5 -m <folder> --write-split <out.gguf>
+//!     generate_mistral5 ... --draft-check K
 //!
 //! `--plan` prints the placement plan of the folder on the card in view at C positions (the common
 //! hybrid planner's, `model::arch::mistral5::place`; `BLOOMERY_CARD_BUDGET` caps the card,
 //! `BLOOMERY_CARD_EXPERTS_CAP` its experts a block, `BLOOMERY_EXPERT_RANK` orders them) and
-//! loads nothing. `--placed` loads by that plan (`Body::open_placed`): the trunk, the head and the
-//! state on the card, each `E` block's experts split between the card and the host tier, the
+//! loads nothing. With no rank named, a plan that puts routed experts on the card orders them by
+//! the family's shipped rank where it fits the model (`model::arch::mistral5::place::shipped_rank`,
+//! the Nano's; the plan record's `expert_rank` names it); `--id-order` keeps the id prefix.
+//! `--placed` loads by that plan (`Body::open_placed`): the trunk, the head and the state on the
+//! card, each `E` block's experts split between the card and the host tier, the
 //! embedding on the host; its prompt runs as passes of up to R rows through the host tier's batch
 //! port (R 1 walks it as steps), and the plan reserves the pass's rows. `--room read` plans by the
 //! host's available bytes as read now (the default), `given` by the planner's fixed room.
@@ -28,6 +33,15 @@
 //! the slots; its ids are not the model's either. Under `BLOOMERY_STEP_STATS=1` a placed load reads the host tier around each decode
 //! step and prints the `stat step` and `stat summary` records (`host_stats::print_stats`, the
 //! first four steps warm).
+//!
+//! `--draft-check K` checks the draft's verify and take-back (`Body::verify`, `GpuModel::rollback`)
+//! against the plain steps after the run (`mistral5_drafts`, the walk the Mistral 5 gates judge):
+//! from the prompt again (as the load's pass), the greedy walk of `N` ids as steps, then the same
+//! walk as verifies of `K + 1` rows whose `K` drafts are its own next ids with some made wrong on
+//! a fixed pattern (`mistral5_drafts::wrong`), each taken back to the rows it earned. It prints
+//! one `draft-check` line (the windows, how many kept each count of rows, the first index where
+//! the drafted ids leave the plain ones, whether the step after them is bit for bit the plain
+//! walk's) and fails when the ids or those bits differ.
 //!
 //! `--write-split` writes the folder as one GGUF file of the header's tensors and keys (the
 //! `split.*` keys left out): each tensor a folder file holds whole copied as stored, each other
@@ -47,6 +61,10 @@
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/gate_card.rs"]
 mod gate_card;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_drafts.rs"]
+mod mistral5_drafts;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
@@ -206,8 +224,15 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         "--write-split",
         "--tokens-file",
         "--probe-host-cut",
+        "--draft-check",
     ];
-    let bare = ["--plan", "--placed", "--probe-host-off", "--prompt-stats"];
+    let bare = [
+        "--plan",
+        "--placed",
+        "--probe-host-off",
+        "--prompt-stats",
+        "--id-order",
+    ];
     let mut words = args.iter();
     while let Some(w) = words.next() {
         if bare.contains(&w.as_str()) {
@@ -238,12 +263,16 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         bloomery_levers::STEP_STATS,
     ])?;
     let placed = args.iter().any(|a| a == "--placed");
+    let id_order = args.iter().any(|a| a == "--id-order");
     if plan_only && placed {
         return Err("--plan loads nothing; --placed loads by the plan: one of them".into());
     }
     let path = flag_value(&args, "-m")?.ok_or("-m <folder> names the checkpoint")?;
     let n: usize = flag_value(&args, "-n")?.map_or(Ok(32), |s| s.parse())?;
     let rows: usize = flag_value(&args, "--rows")?.map_or(Ok(PASS_ROWS), |s| s.parse())?;
+    let draft_check: Option<usize> = flag_value(&args, "--draft-check")?
+        .map(|s| s.parse())
+        .transpose()?;
     let t = Instant::now();
     // A `.gguf` path is a split of the family's header names (no tool writes one of a folder yet:
     // `prepare` has no tekken reader); anything else a checkpoint folder.
@@ -278,7 +307,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     {
         let card = gate_card::room()?;
         let machine = model::placement::workstation::plan_on(card, inputs.model.layers);
-        print_plan(inputs, &machine, *ctx, &levers)?;
+        print_plan(inputs, &machine, (*ctx, id_order), &levers)?;
         // How the header holds the first E block's routed stacks: a part source splits a stack
         // between the card and the host only where the header holds it in place (a stack).
         if let Some(b) = hp
@@ -342,7 +371,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         Some((inputs, _)) => {
             let card = gate_card::room()?;
             let machine = model::placement::workstation::plan_on(card, inputs.model.layers);
-            let (plan, host) = print_plan(&inputs, &machine, ctx, &levers)?;
+            let (plan, host) = print_plan(&inputs, &machine, (ctx, id_order), &levers)?;
             let mut m = Body::open_placed(folder, (&plan, &inputs), 0, host, (ctx, rows))?;
             if let Some(k) = host_cut {
                 m.body_parts(WHAT)?.2.cut_host_slots(Some(k))?;
@@ -378,6 +407,10 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         t.elapsed().as_secs_f64(),
         m.resident_bytes()
     );
+    if let Some(k) = draft_check {
+        let (gpu, _, body) = m.body_parts(WHAT)?;
+        body.arm_verify(gpu, k + 1)?;
+    }
     let nodes = m.capture_step()?;
     println!("step graph: {nodes} nodes (every launch and copy of one decode token)");
     println!("prompt {} ids", prompt.len());
@@ -425,6 +458,63 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         steps.as_secs_f64() * 1e3,
         (ids.len() - 1) as f64 / steps.as_secs_f64()
     );
+    if let Some(k) = draft_check {
+        draft_check_run(&mut m, &prompt, ids.len(), k)?;
+    }
+    Ok(())
+}
+
+/// `--draft-check K` (module doc): from `prompt` as the load's pass, the greedy walk of `n` ids as
+/// steps and as verifies of `K + 1` rows, the drafted one judged against the plain one.
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn draft_check_run(
+    m: &mut bloomery_gpu::GpuModel<bloomery_gpu_mistral5::body::Body>,
+    prompt: &[u32],
+    n: usize,
+    k: usize,
+) -> Result<(), bloomery_gpu_gates::GateError> {
+    use bloomery_gpu_mistral5::body::Body;
+    use mistral5_drafts::{greedy_drafted, greedy_steps};
+    use std::time::Instant;
+    const WHAT: &str = "generate_mistral5 --draft-check";
+    let mut start = |m: &mut bloomery_gpu::GpuModel<Body>| {
+        m.reset()?;
+        Body::prompt(m, prompt)
+    };
+    let plain = greedy_steps(m, &mut start, n)?;
+    let t = Instant::now();
+    let got = greedy_drafted(m, &mut start, &plain.ids, k)?;
+    let wall = t.elapsed();
+    let diff = got.ids.iter().zip(&plain.ids).position(|(a, b)| a != b);
+    let same = got.logits.len() == plain.logits.len()
+        && got
+            .logits
+            .iter()
+            .zip(&plain.logits)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+    println!(
+        "draft-check k={k} windows={} kept={:?} ids={n} tokens_per_window={:.3} first_diff={} \
+         next_step_bits={same} wall_ms={:.1} (the prompt pass and the walk, host wall, not a \
+         measurement)",
+        got.windows,
+        &got.kept[1..],
+        (n - 1) as f64 / got.windows.max(1) as f64,
+        diff.map_or("none".to_owned(), |d| d.to_string()),
+        wall.as_secs_f64() * 1e3
+    );
+    if let Some(d) = diff {
+        return Err(format!(
+            "{WHAT}: the drafted walk left the plain ids at index {d}: {} against {}",
+            got.ids[d], plain.ids[d]
+        )
+        .into());
+    }
+    if !same {
+        return Err(format!(
+            "{WHAT}: the step after the drafted walk is not the plain walk's bit for bit"
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -447,16 +537,26 @@ fn plan_inputs_of(
 }
 
 /// The plan of `inputs` on `machine` at `ctx` positions under the card budget lever, printed (the
-/// plan record, the needs and the card's experts a block), with the host levers a load takes.
+/// plan record, the needs and the card's experts a block), with the host levers a load takes. With
+/// no rank named and not `id_order`, a plan that puts routed experts on the card takes the shipped
+/// rank where it fits the model (module doc); the card's counts are the rank's either way (a rank
+/// orders the ids, the budget sets how many).
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn print_plan<'a>(
     inputs: &'a model::arch::mistral5::place::PlanInputs,
     machine: &'a model::placement::Machine,
-    ctx: usize,
+    (ctx, id_order): (usize, bool),
     levers: &bloomery_levers::Levers,
 ) -> Result<(model::placement::Plan<'a>, bloomery_levers::HostCfg), bloomery_gpu_gates::GateError> {
     use bloomery_gpu_gates::{need, record};
-    let place = model::placement::PlanLevers::from_levers(levers)?;
+    let mut place = model::placement::PlanLevers::from_levers(levers)?;
+    if place.expert_rank.is_none() && !id_order {
+        let by_id = inputs.plan(machine, u64::try_from(ctx)?, &place)?;
+        if by_id.n_l.iter().any(|&n| n > 0) {
+            place.expert_rank =
+                model::arch::mistral5::place::shipped_rank(&inputs.model)?.map(std::sync::Arc::new);
+        }
+    }
     let plan = inputs.plan(machine, u64::try_from(ctx)?, &place)?;
     record::plan("mistral5", machine, &plan).eprint();
     need::print(&plan, 0, 0, true)?;
