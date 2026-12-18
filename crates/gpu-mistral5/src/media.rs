@@ -132,6 +132,14 @@ impl MediaBody for Body {
         let first = m.pos();
         let n_embd = {
             let (_, _, body) = m.body_parts(WHAT)?;
+            // A card embedding is looked up inside a pass (`Body::enqueue_pass`), which a load of
+            // one-row steps never runs: its steps would walk the prompt without the image rows.
+            if body.cap() == 1 && !body.host_embed() {
+                return Err(GpuError::State {
+                    what: WHAT,
+                    missing: "a load with prompt passes (more than one row) or a host embedding, for image rows",
+                });
+            }
             body.n_embd()
         };
         check_spans(WHAT, spans, ids.len(), n_embd)?;

@@ -575,6 +575,11 @@ impl Body {
 
     /// Rows a pass takes at most.
     #[must_use]
+    /// Whether the embedding rows are looked up on the host and uploaded by [`Body::stage_pass`].
+    pub fn host_embed(&self) -> bool {
+        self.embed.is_some()
+    }
+
     pub fn cap(&self) -> usize {
         self.mixers.cap()
     }
