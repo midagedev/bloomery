@@ -146,7 +146,7 @@ pub struct Normal {
 /// | NVFP4 compressed-tensors | as NVFP4, `.scale` the reciprocal of `weight_global_scale` | as NVFP4 |
 /// | F8_E4M3 with one scale a block (MXFP8's E8M0 a 32 values, an FP8 block format's), a row or the tensor | the card type the format is held in ([`Format::card_type`]): [`GgmlType::FP8_B128`] or [`GgmlType::MXFP8`], values as stored, each row block the scale of the checkpoint's block it lies in (`fp8_append`) | MXFP8 alone: [`GgmlType::MXFP8`], each row's blocks as the matrix's |
 /// | NVFP4 or MXFP8 experts of an `inkling2` checkpoint, one 3-D tensor a matrix ([`Format::Nvfp4Amax`], [`Format::Mxfp8Stacked`]) | NVFP4 (40), `.scale` an expert (its `amax` over the outer denominator), or [`GgmlType::MXFP8`], the stack's experts written one after another (`stacked_experts`) | none |
-/// | MXFP4 (OCP): E2M1 pairs, one E8M0 a 32 values; as a stack of experts one bare 3-D tensor beside its scale plane ([`Format::Mxfp4Stacked`]) | [`GgmlType::MXFP4`], each block's scale byte as stored and its codes moved to ggml's order (`mxfp4_append`), a stack one matrix an expert | none |
+/// | MXFP4 (OCP): E2M1 pairs, one E8M0 a 32 values; as a stack of experts one bare 3-D tensor beside its scale plane ([`Format::Mxfp4Stacked`]) | [`GgmlType::MXFP4`], each block's scale byte as stored and its codes moved to ggml's order (`mxfp4_append`), a stack one matrix an expert | [`GgmlType::MXFP4_ROWS`] for a per-expert stack kept in place ([`Format::Mxfp4`] alone), its code and scale planes as stored ([`mxfp4_rows_scale`]) |
 /// | MLX affine, 4 or 8 bits, groups of 64 | the card type the format is held in: [`GgmlType::MLX_A4`] or [`GgmlType::MLX_A8`] for BF16 scales and biases, [`GgmlType::MLX_A4H`] or [`GgmlType::MLX_A8H`] for F16 ones, each group's words, scale and bias as stored, a stack one tensor `[k, rows, n_expert]` (`mlx_affine`) | none |
 /// | BF16, F32 | Q8_0, F32 or BF16 as [`Plain`] says | none |
 /// | BF16 with a `qscale_weight` companion | [`Use::Mxfp8Scaled`]: [`GgmlType::MXFP8`], the values rounded to E4M3 under the block's power-of-two scale ([`mxfp8_scaled`]) | none |
@@ -164,6 +164,7 @@ pub fn type_of(format: Format, role: Use) -> Option<u32> {
             Use::Matrix(_),
         ) => Some(GgmlType::NVFP4.as_u32()),
         (Format::Nvfp4 | Format::Nvfp4Ct, Use::Rows) => Some(GgmlType::NVFP4_ROWS.as_u32()),
+        (Format::Mxfp4, Use::Rows) => Some(GgmlType::MXFP4_ROWS.as_u32()),
         (
             Format::Mxfp8
             | Format::Fp8Block { .. }
@@ -1280,6 +1281,63 @@ pub fn mxfp8_rows_scale<'a, 'p>(
                 s.dtype.name(),
                 s.shape,
                 k / 32
+            ),
+        });
+    }
+    Ok(sname)
+}
+
+/// The block-scale name of MXFP4 rows ([`GgmlType::MXFP4_ROWS`], OCP's planes as the folder stores
+/// them): checks that `weight` is U8 or I8 E2M1 pairs `[rows, k/2]` of whole 32-value blocks and
+/// its scale, the one its place names, U8 or F8_E8M0 `[rows, k/32]`, shapes and byte counts only,
+/// copying neither. The format has no tensor scale.
+pub fn mxfp4_rows_scale<'a, 'p>(
+    get: &impl Fn(&str) -> Result<Raw<'a>, safetensors::Error>,
+    weight: &str,
+    placed: &'p Placed,
+) -> Result<&'p str, Error> {
+    let refuse = |what: String| Error::Format {
+        name: weight.to_string(),
+        format: placed.format,
+        what,
+    };
+    if placed.format != Format::Mxfp4 {
+        return Err(refuse("not MXFP4 code and scale rows".into()));
+    }
+    let Some(sname) = placed.companions.first() else {
+        return Err(refuse("its place names no scale".into()));
+    };
+    let (w, s) = (get(weight)?, get(sname)?);
+    let (rows, half) = match *w.shape {
+        [rows, half]
+            if matches!(w.dtype, Dtype::U8 | Dtype::I8)
+                && rows > 0
+                && half > 0
+                && half.is_multiple_of(16)
+                && Some(w.bytes.len()) == rows.checked_mul(half) =>
+        {
+            (rows, half)
+        }
+        _ => {
+            return Err(refuse(format!(
+                "{} {:?} ({} bytes), not E2M1 pairs of whole 32-value blocks",
+                w.dtype.name(),
+                w.shape,
+                w.bytes.len()
+            )));
+        }
+    };
+    let blocks = half / 16;
+    if !matches!(s.dtype, Dtype::U8 | Dtype::F8E8M0)
+        || s.shape != [rows, blocks]
+        || Some(s.bytes.len()) != rows.checked_mul(blocks)
+    {
+        return Err(Error::Shape {
+            name: sname.clone(),
+            what: format!(
+                "{} {:?}; the blocks are E8M0 [{rows}, {blocks}]",
+                s.dtype.name(),
+                s.shape
             ),
         });
     }

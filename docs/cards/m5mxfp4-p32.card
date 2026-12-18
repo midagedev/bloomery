@@ -1,0 +1,29 @@
+# chonk-mxfp4 (2026-12-18): the placed Nano's routed MXFP4 stacks held in place as the folder's OCP planes
+# (MXFP4_ROWS), the host leg on the planes kernel,
+# the card's share uploaded as MXFP4 blocks. [derived] the host reads the same 17 B a 32 values (real.md
+# 0.1/3: 449 MB a token at 87 GB/s = 5.17 ms, under
+# the card's shadow); the planes kernel is ~13 uops a block against ~10, ~20 % of the 22-cycle DRAM budget a
+# block, so it stays DRAM-bound: equal rate.
+kind: baseline
+question: does the placed Nano decode at the prepared copy's rate (real.md 3: 93.5 / 99.6 / 93.1, mean 95.4
+  tok/s) when the folder itself is opened, each routed stack held in place and split between the card and the
+  host?
+term: tg tok/s @ n=256 after a prompt of 32 ids (the bench round's ptext.txt ids), generate_mistral5 --placed
+  --ctx 4608 on /models/NemoChonk-Nano-95B-A7B-Preview (the folder, no prepared copy), RTX 5090, steps 2..256
+  of the stamped step lines; three loads
+unit: tok/s
+predict: 92.5..98.5 tok/s
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card; no compute
+  process of another round on the card at the arm start (the witness lists them); the witness records
+  /proc/pressure/cpu and io at start and end; the load's host span is resident (the load faults it,
+  host_lock), so no arm reads the NVMe in its step window
+reason: sets the in-place rate at p32 against real.md's prepared-copy 95.4 and the same sitting's
+  prepared-copy calibration arms, the one term the derivation cannot close: the host leg's rate over the
+  folder's file-backed pages and the planes kernel's few more uops
+decide-in: record the row beside real.md's 95.4 and the calibration arms: equal or faster, the in-place path
+  stands
+decide-below: read the same sitting's prepared-copy arms: if they fell too the day moved, not the dot; if only
+  the in-place arms fell, run qdot-rate on the planes and the blocks kernels to price the dot and read the
+  step stats' leg_us
+decide-above: read the plan line (card experts a block) before crediting: a larger card share than the
+  prepared copy's moves bytes off the host and is not the dot

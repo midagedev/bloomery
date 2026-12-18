@@ -9609,3 +9609,441 @@ fn chunked_dot_rows_cols_and_f32_match_single_row_bit_for_bit() {
         );
     }
 }
+
+// ------------------------------------------------- MXFP4 planes (OCP pair order) x Q8_2_X4
+// The routed experts of a consolidated OCP MXFP4 folder (Mistral 5 Nano's) as the folder holds them: a row is `k / 2`
+// code bytes (value `2i` the low nibble of byte `i`, `2i + 1` the high) and `k / 32` E8M0 bytes, read in place as two
+// planes by `dot_mxfp4_planes_row`. The same row in ggml's MXFP4 blocks (17 bytes, value `j` the low nibble of byte `j`
+// and `j + 16` the high) is the card's and `dot_row`'s, so the plane kernel must give that kernel's bits for every row
+// and column, and the exact dot's within the band of the MXFP4 clause above.
+
+/// Row widths: a tail block alone, three, one x4 group, a group and a tail, five groups and three tails, and the
+/// widths of the Nano's routed rows (2048 and 4096, Ergo's 8192 too).
+const MXFP4_PLANE_KS: [usize; 9] = [32, 96, 128, 160, 224, 736, 2048, 4096, 8192];
+
+/// A row's planes: every nibble drawn, the scale byte of block `b` from `scale(b)`.
+fn mxfp4_plane_row(
+    rng: &mut Lcg,
+    k: usize,
+    scale: impl Fn(&mut Lcg, usize) -> u8,
+) -> (Vec<u8>, Vec<u8>) {
+    let codes = (0..k / 2).map(|_| rng.next_u32() as u8).collect();
+    let scales = (0..k / 32).map(|b| scale(rng, b)).collect();
+    (codes, scales)
+}
+
+/// The rows of one width: four at the scales real files hold (E 112..=143), one at each of [`MXFP4_EDGE_SCALES`], one
+/// whose blocks step through the scales, and the code ends (the largest, the smallest, zero and negative zero at E 127).
+fn mxfp4_plane_rows(rng: &mut Lcg, k: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut rows: Vec<(Vec<u8>, Vec<u8>)> = (0..4)
+        .map(|_| mxfp4_plane_row(rng, k, |rng, _| 112 + (rng.next_u32() % 32) as u8))
+        .collect();
+    for e in MXFP4_EDGE_SCALES {
+        rows.push(mxfp4_plane_row(rng, k, |_, _| e));
+    }
+    rows.push(mxfp4_plane_row(rng, k, |_, b| 100 + (b % 40) as u8));
+    for code in [0x77u8, 0xFF, 0x00, 0x88] {
+        rows.push((vec![code; k / 2], vec![127; k / 32]));
+    }
+    rows
+}
+
+/// The planes as ggml's MXFP4 blocks: per block its scale byte, then the 16 code bytes with value `j` the low nibble of
+/// byte `j` and value `j + 16` the high nibble, where the planes hold value `2i` and `2i + 1`.
+fn mxfp4_plane_blocks(codes: &[u8], scales: &[u8]) -> Vec<u8> {
+    let value = |b: usize, v: usize| {
+        let byte = codes[16 * b + v / 2];
+        if v.is_multiple_of(2) {
+            byte & 0xF
+        } else {
+            byte >> 4
+        }
+    };
+    scales
+        .iter()
+        .enumerate()
+        .flat_map(|(b, &e)| {
+            let qs = (0..16).map(move |j| value(b, j) | (value(b, j + 16) << 4));
+            std::iter::once(e).chain(qs).collect::<Vec<u8>>()
+        })
+        .collect()
+}
+
+/// `(v, T)` of one planes row against a Q8_2_X4 column, straight from the format's definition (value `j` of block `b`
+/// is `2^(E−128) · kvalue(nibble)`, the nibble the low half of code byte `j / 2` for an even `j`, the high half for an
+/// odd one) and not through any layout of ours: the exact dot in f64 and the band's magnitude, as [`mxfp4_exact`].
+fn mxfp4_plane_exact(codes: &[u8], scales: &[u8], col: &[u8], k: usize) -> (f64, f64) {
+    let (mut v, mut t) = (0.0f64, 0.0f64);
+    for (b, (acodes, bits, _)) in q82_blocks(col, k / 32).into_iter().enumerate() {
+        let dw = 2f64.powi(i32::from(scales[b]) - 128);
+        let da = f64::from(f32::from_bits(u32::from(bits) << 16));
+        for (j, &code) in acodes.iter().enumerate() {
+            let byte = codes[16 * b + j / 2];
+            let nib = if j % 2 == 0 { byte & 0xF } else { byte >> 4 };
+            let q = f64::from(gguf::quant::KVALUES_MXFP4[usize::from(nib)]);
+            let a = f64::from(code);
+            v += dw * q * da * a;
+            t += dw * da * (q + 24.0) * a.abs();
+        }
+    }
+    (v, t)
+}
+
+/// The two results are the same f32: the same bits, or both NaN.
+fn same_f32(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}
+
+/// Every row of every width against every column of [`mxfp4_band_columns`], through the plane kernel (AVX2 on x86_64),
+/// its scalar mirror, and `dot_row` on the same row in ggml's blocks (kernel and mirror): all four the same f32, and
+/// within the derived band of the exact dot wherever finite, finite wherever no product leaves f32's range. The plane
+/// tile over the same columns gives the plane kernel's value for each. A wrong nibble order, scale lane, group
+/// stride or scale exponent moves whole blocks, far past the band and off the blocks kernel's bits.
+#[test]
+fn mxfp4_planes_dot_is_the_blocks_dot_and_the_exact_dot() {
+    let mut rng = Lcg(0x4d58_5046_5034);
+    let (mut cells, mut beyond, mut worst) = (0usize, 0usize, 0.0f64);
+    for k in MXFP4_PLANE_KS {
+        let rows = mxfp4_plane_rows(&mut rng, k);
+        let cols = mxfp4_band_columns(&mut rng, k);
+        let refs: Vec<&[u8]> = cols.iter().map(Vec::as_slice).collect();
+        for (r, (codes, scales)) in rows.iter().enumerate() {
+            let blocks = mxfp4_plane_blocks(codes, scales);
+            let mut tile = vec![f32::NAN; cols.len()];
+            qdot::dot_mxfp4_planes_rows_cols(
+                (codes, scales),
+                0..1,
+                k,
+                (refs.len(), |j| refs[j]),
+                |_, j, v| tile[j] = v,
+            );
+            for (c, col) in cols.iter().enumerate() {
+                let at = format!("k = {k} row {r} (first E {}) column {c}", scales[0]);
+                let planes = qdot::dot_mxfp4_planes_row(codes, scales, col, k);
+                let mirror = qdot::dot_mxfp4_planes_row_scalar(codes, scales, col, k);
+                let via_blocks = dot_row(GgmlType::MXFP4, &blocks, col, k).unwrap();
+                let via_blocks_mirror = dot_row_scalar(GgmlType::MXFP4, &blocks, col, k).unwrap();
+                assert!(
+                    same_f32(planes, mirror),
+                    "{at}: kernel {planes:e} against its mirror {mirror:e}"
+                );
+                assert!(
+                    same_f32(planes, via_blocks),
+                    "{at}: planes {planes:e} against ggml's blocks {via_blocks:e}"
+                );
+                assert!(
+                    same_f32(mirror, via_blocks_mirror),
+                    "{at}: the mirror {mirror:e} against the blocks' mirror {via_blocks_mirror:e}"
+                );
+                assert!(
+                    same_f32(planes, tile[c]),
+                    "{at}: the tile {:e} against the row {planes:e}",
+                    tile[c]
+                );
+                let (v, t) = mxfp4_plane_exact(codes, scales, col, k);
+                let in_range = scales.iter().all(|&e| e <= 252) && t < 2f64.powi(127);
+                if !planes.is_finite() {
+                    assert!(
+                        !in_range,
+                        "{at}: {planes} where every product stays in f32's range (exact {v:e})"
+                    );
+                    beyond += 1;
+                } else {
+                    let (err, band) = ((f64::from(planes) - v).abs(), mxfp4_band(k, t));
+                    assert!(
+                        err <= band,
+                        "{at}: {planes:e} is {err:e} from the exact {v:e}, band {band:e}"
+                    );
+                    if band > 0.0 {
+                        worst = worst.max(err / band);
+                    }
+                }
+                cells += 1;
+            }
+        }
+    }
+    assert!(beyond > 0, "the clause reaches the range's end");
+    eprintln!("mxfp4 planes: {cells} cells, {beyond} past f32's range, worst err/band {worst:.3}");
+    assert!(worst < 1.0);
+}
+
+/// The nibble order the planes and the blocks split between them: code bytes all `0x42` (low nibble the doubled value
+/// 2, high nibble 4), scale 128 (`dw` 1), a column that is 1 on even values and 0 on odd. The planes put the low
+/// nibbles on the even values, so every even value is 2: `16 · 2 = 32 a` a block. The blocks, on the same bytes, put
+/// the low nibbles on values 0..15 and the high ones on 16..31: eight even values of 2 and eight of 4, `48 a` a block.
+#[test]
+fn mxfp4_planes_read_pair_order_where_the_blocks_read_split_order() {
+    for k in [64usize, 128, 160, 4096] {
+        let (codes, scales) = (vec![0x42u8; k / 2], vec![128u8; k / 32]);
+        let x: Vec<f32> = (0..k).map(|v| if v % 2 == 0 { 1.0 } else { 0.0 }).collect();
+        let mut col = vec![0u8; col_bytes(GgmlType::MXFP4_ROWS, k)];
+        quantize_col(GgmlType::MXFP4_ROWS, &x, &mut col);
+        let a = restore_q82x4(&col)[0];
+        assert!(a > 0.0);
+        let (exact, _) = mxfp4_plane_exact(&codes, &scales, &col, k);
+        assert!(
+            (exact / a - k as f64).abs() < 1e-9,
+            "k = {k}: the reference reads pair order: {} a",
+            exact / a
+        );
+        let band = mxfp4_band(k, mxfp4_plane_exact(&codes, &scales, &col, k).1);
+        for (path, got) in [
+            (
+                "planes",
+                qdot::dot_mxfp4_planes_row(&codes, &scales, &col, k),
+            ),
+            (
+                "scalar",
+                qdot::dot_mxfp4_planes_row_scalar(&codes, &scales, &col, k),
+            ),
+        ] {
+            assert!(
+                (f64::from(got) - k as f64 * a).abs() <= band,
+                "k = {k} {path}: {got:e}, pair order wants {:e}, split order {:e}",
+                k as f64 * a,
+                1.5 * k as f64 * a
+            );
+        }
+        // The blocks' read of the same bytes (not the planes' bytes in blocks: the same bytes as blocks).
+        let mut raw = Vec::new();
+        for _ in 0..k / 32 {
+            raw.extend(mxfp4_block(128, |_| 0x42));
+        }
+        let (blocks_exact, _) = mxfp4_exact(&raw, &col, k);
+        assert!(
+            (blocks_exact / a - 1.5 * k as f64).abs() < 1e-9,
+            "k = {k}: the blocks read split order"
+        );
+    }
+}
+
+/// Every E8M0 byte at every block position of a row of one tail block, of one x4 group, and of a group and a tail
+/// (the other blocks at E 127), the plane kernel, its mirror and its tile the bits `dot_row` gives the blocks of the
+/// same row, 0xFF (2^127, as the blocks read it) included.
+#[test]
+fn mxfp4_planes_every_scale_byte_gives_the_blocks_bits() {
+    let mut rng = Lcg(0x5343_4c42_5954);
+    for nb in [1usize, 4, 5] {
+        let k = 32 * nb;
+        let codes: Vec<u8> = (0..k / 2).map(|_| rng.next_u32() as u8).collect();
+        let x: Vec<f32> = (0..k).map(|i| (i as f32 - 40.0) / 17.0).collect();
+        let mut col = vec![0u8; col_bytes(GgmlType::MXFP4_ROWS, k)];
+        quantize_col(GgmlType::MXFP4_ROWS, &x, &mut col);
+        for pos in 0..nb {
+            for e in 0..=255u8 {
+                let scales: Vec<u8> = (0..nb).map(|b| if b == pos { e } else { 127 }).collect();
+                let blocks = mxfp4_plane_blocks(&codes, &scales);
+                let at = format!("nb {nb} block {pos} scale {e:#04x}");
+                let want = dot_row(GgmlType::MXFP4, &blocks, &col, k).unwrap();
+                let want_mirror = dot_row_scalar(GgmlType::MXFP4, &blocks, &col, k).unwrap();
+                let mut tile = [0.0f32; 2];
+                qdot::dot_mxfp4_planes_rows_cols(
+                    (&codes, &scales),
+                    0..1,
+                    k,
+                    (2, |_| &col[..]),
+                    |_, j, v| tile[j] = v,
+                );
+                for (path, got, want) in [
+                    (
+                        "planes",
+                        qdot::dot_mxfp4_planes_row(&codes, &scales, &col, k),
+                        want,
+                    ),
+                    (
+                        "mirror",
+                        qdot::dot_mxfp4_planes_row_scalar(&codes, &scales, &col, k),
+                        want_mirror,
+                    ),
+                    ("tile 0", tile[0], want),
+                    ("tile 1", tile[1], want),
+                ] {
+                    assert!(
+                        same_f32(got, want),
+                        "{at}: {path} {got:e} against the blocks' {want:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The rows entry over a matrix of more rows than one row block and over sub-ranges, at column counts that take one,
+/// two and three runs (1, 2, 8, 9, 17, 20): every emitted `(r, j)` once, with the value the one-row kernel gives it.
+#[test]
+fn mxfp4_planes_rows_cols_emit_every_cell_as_the_row_kernel_does() {
+    let mut rng = Lcg(0x524f_5753_4d58);
+    let (k, nrows) = (224usize, 70usize);
+    let mut codes = Vec::new();
+    let mut scales = Vec::new();
+    for _ in 0..nrows {
+        let (c, s) = mxfp4_plane_row(&mut rng, k, |rng, _| 112 + (rng.next_u32() % 32) as u8);
+        codes.extend(c);
+        scales.extend(s);
+    }
+    let cols = mxfp4_band_columns(&mut rng, k);
+    for ncols in [1usize, 2, 3, 8, 9, 17, 20] {
+        let refs: Vec<&[u8]> = (0..ncols)
+            .map(|j| cols[j % cols.len()].as_slice())
+            .collect();
+        for rows in [0..nrows, 3..67, 69..70, 5..5] {
+            let mut seen = vec![0u8; nrows * ncols];
+            qdot::dot_mxfp4_planes_rows_cols(
+                (&codes, &scales),
+                rows.clone(),
+                k,
+                (ncols, |j| refs[j]),
+                |r, j, v| {
+                    let want = qdot::dot_mxfp4_planes_row(
+                        &codes[r * k / 2..(r + 1) * k / 2],
+                        &scales[r * k / 32..(r + 1) * k / 32],
+                        refs[j],
+                        k,
+                    );
+                    assert!(
+                        same_f32(v, want),
+                        "ncols {ncols} rows {rows:?} cell ({r}, {j}): {v:e} against {want:e}"
+                    );
+                    seen[r * ncols + j] += 1;
+                },
+            );
+            for r in 0..nrows {
+                for j in 0..ncols {
+                    assert_eq!(
+                        seen[r * ncols + j],
+                        u8::from(rows.contains(&r)),
+                        "ncols {ncols} rows {rows:?} cell ({r}, {j}) emitted"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The type's entries and its row agree: Q8_2_X4 columns of MXFP4's shape and bytes, 32-value granularity, no tile of
+/// ggml's blocks, one-slice dots refused by name (the type is planes only), and the plane entries, which panic by name on
+/// a layout or a row range they cannot read.
+#[test]
+fn mxfp4_planes_entries_and_refusals() {
+    let ty = GgmlType::MXFP4_ROWS;
+    assert!(supports(ty) && qdot::fuses(ty, 32) && !qdot::fuses(ty, 48));
+    assert_eq!(qdot::k_granularity(ty), 32);
+    assert!(!qdot::has_tile(ty));
+    assert_eq!(activation_format(ty), Ok(Some(ActivationFormat::Q8_2X4)));
+    let mut rng = Lcg(0x4d58_454e_5452);
+    for k in [32, 64, 96, 128, 160, 4128] {
+        assert_eq!(col_bytes(ty, k), col_bytes(GgmlType::MXFP4, k), "k = {k}");
+        let x: Vec<f32> = (0..k).map(|_| rng.unit()).collect();
+        let (mut a, mut b) = (vec![0u8; col_bytes(ty, k)], vec![0u8; col_bytes(ty, k)]);
+        quantize_col(ty, &x, &mut a);
+        quantize_col(GgmlType::MXFP4, &x, &mut b);
+        assert_eq!(a, b, "k = {k}: MXFP4's column");
+        let mut c = vec![0u8; col_bytes(ty, k)];
+        quantize_col_scalar(ty, &x, &mut c);
+        assert_eq!(a, c, "k = {k}: the scalar encoder's column");
+    }
+    let (codes, scales) = mxfp4_plane_row(&mut rng, 64, |rng, _| 112 + (rng.next_u32() % 32) as u8);
+    let col = mxfp4_band_columns(&mut rng, 64).remove(0);
+    let row = mxfp4_plane_blocks(&codes, &scales);
+    assert_eq!(dot_row(ty, &row, &col, 64), Err(QdotError::PlanesOnly(ty)));
+    assert_eq!(
+        dot_row_scalar(ty, &row, &col, 64),
+        Err(QdotError::PlanesOnly(ty))
+    );
+    let outs = [&col[..], &col[..]];
+    let mut cols = [0.0f32; 2];
+    assert_eq!(
+        qdot::dot_row_cols(ty, &row, &outs, 64, &mut cols),
+        Err(QdotError::PlanesOnly(ty))
+    );
+    assert!(
+        QdotError::PlanesOnly(ty)
+            .to_string()
+            .contains("dot_mxfp4_planes_row")
+    );
+
+    let panic_text = |f: &dyn Fn() -> f32| -> String {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        match r.expect_err("the plane entry must refuse") {
+            e if e.is::<String>() => *e.downcast::<String>().unwrap(),
+            e => (*e.downcast::<&str>().unwrap()).to_owned(),
+        }
+    };
+    let run = |c: &[u8], s: &[u8], a: &[u8], k: usize| qdot::dot_mxfp4_planes_row(c, s, a, k);
+    for (what, text) in [
+        (
+            "an unaligned k",
+            panic_text(&|| run(&codes, &scales, &col, 48)),
+        ),
+        (
+            "a short code plane",
+            panic_text(&|| run(&codes[..31], &scales, &col, 64)),
+        ),
+        (
+            "a short scale plane",
+            panic_text(&|| run(&codes, &scales[..1], &col, 64)),
+        ),
+        (
+            "a short column",
+            panic_text(&|| run(&codes, &scales, &col[..col.len() - 1], 64)),
+        ),
+    ] {
+        assert!(text.contains("dot_mxfp4_planes_row"), "{what}: {text}");
+    }
+    let short = &col[..col.len() - 1];
+    let rows_entry = |rows: std::ops::Range<usize>, cols: &[&[u8]], k: usize| {
+        let mut last = 0.0f32;
+        qdot::dot_mxfp4_planes_rows_cols(
+            (&codes, &scales),
+            rows,
+            k,
+            (cols.len(), |j| cols[j]),
+            |_, _, v| last = v,
+        );
+        last
+    };
+    for (what, text, name) in [
+        (
+            "a row past the planes",
+            panic_text(&|| rows_entry(0..2, &[&col[..], &col[..]], 64)),
+            "dot_mxfp4_planes_rows_cols",
+        ),
+        (
+            "a short second column",
+            panic_text(&|| rows_entry(0..1, &[&col[..], short], 64)),
+            "dot_mxfp4_planes_row",
+        ),
+    ] {
+        assert!(text.contains(name), "{what}: {text}");
+    }
+}
+
+/// The AVX2 plane kernel against its mirror and the blocks kernel, bit for bit, on columns that need not come from the
+/// encoder (any code bytes, any sums, finite bf16 scales a group).
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "hw: needs the box (AVX2)"]
+fn hw_mxfp4_planes_avx2_is_its_mirror_on_any_column() {
+    let mut rng = Lcg(0x4156_5850_4c4e);
+    for &k in &MXFP4_PLANE_KS {
+        let mut cols = mxfp4_band_columns(&mut rng, k);
+        cols.extend((0..4).map(|_| nvfp4_raw_column(&mut rng, k)));
+        for (r, (codes, scales)) in mxfp4_plane_rows(&mut rng, k).iter().enumerate() {
+            let blocks = mxfp4_plane_blocks(codes, scales);
+            for (c, col) in cols.iter().enumerate() {
+                let at = format!("k = {k} row {r} column {c}");
+                let avx = qdot::dot_mxfp4_planes_row_avx2(codes, scales, col, k);
+                let mirror = qdot::dot_mxfp4_planes_row_scalar(codes, scales, col, k);
+                let via_blocks = dot_row_avx2(GgmlType::MXFP4, &blocks, col, k).unwrap();
+                assert!(
+                    same_f32(avx, mirror),
+                    "{at}: AVX2 {avx:e} against the mirror {mirror:e}"
+                );
+                assert!(
+                    same_f32(avx, via_blocks),
+                    "{at}: AVX2 {avx:e} against the blocks' {via_blocks:e}"
+                );
+            }
+        }
+    }
+}

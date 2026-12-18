@@ -40,5 +40,7 @@ bloomery-refset = { path = "../refset" }
 [dev-dependencies]
 # The GLM name map's tests read the hf crate's gzipped checkpoint fixtures.
 flate2 = "1.1.10"
+# The MXFP4 in-place test dots the folder's own planes with the host's kernel.
+bloomery-qdot = { path = "../qdot" }
 # The fixture test holds a written file to the digest of its bytes.
 sha2 = { workspace = true }

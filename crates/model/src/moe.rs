@@ -7070,6 +7070,125 @@ mod planes_union_tests {
         }
     }
 
+    /// The relu² leg over a checkpoint folder's MXFP4 experts, held in place as OCP's planes
+    /// (`MXFP4_ROWS`, no tensor scale): the union call over located up and down stacks gives the
+    /// bits of the same experts in one contiguous planes run each and the bits of the leg written
+    /// out on the source matrices through `qdot::dot_mxfp4_planes_row`, at 1, 3 and 9 columns in
+    /// each order the folder may store the matrices.
+    #[test]
+    fn a_located_mxfp4_relu2_layer_gives_the_union_call_the_transcription_bits() {
+        use crate::ops::planes_tests::{contiguous_of, place_of, planes_matrix_of, stack_info_of};
+        let ty = GgmlType::MXFP4_ROWS;
+        let quant = |v: &[f32]| {
+            let mut q = vec![0u8; qdot::col_bytes(ty, v.len())];
+            qdot::quantize_col(ty, v, &mut q);
+            q
+        };
+        let dots = |m: &[u8], k: usize, n: usize, acol: &[u8]| -> Vec<f32> {
+            let (codes, scales) = m.split_at(n * k / 2);
+            (0..n)
+                .map(|r| {
+                    qdot::dot_mxfp4_planes_row(
+                        &codes[r * k / 2..][..k / 2],
+                        &scales[r * k / 32..][..k / 32],
+                        acol,
+                        k,
+                    )
+                })
+                .collect()
+        };
+        let infos = [
+            stack_info_of(ty, "up_exps", [EMBD, FF, N_EXPERT]),
+            stack_info_of(ty, "down_exps", [FF, EMBD, N_EXPERT]),
+        ];
+        for order in ORDERS {
+            let mats: Vec<[Vec<u8>; 2]> = (0..N_EXPERT)
+                .map(|e| {
+                    let s = 1000 * e as u64;
+                    [
+                        planes_matrix_of(ty, EMBD, FF, s + 2),
+                        planes_matrix_of(ty, FF, EMBD, s + 3),
+                    ]
+                })
+                .collect();
+            let stack = |s: usize| -> Vec<Vec<u8>> { mats.iter().map(|m| m[s].clone()).collect() };
+            let mut span = vec![0xEE; 24];
+            let located = [
+                place_of(ty, &mut span, &stack(0), (EMBD, FF), order),
+                place_of(ty, &mut span, &stack(1), (FF, EMBD), order),
+            ];
+            let plain_bytes = [stack(0).concat(), stack(1).concat()];
+            let plain = [
+                contiguous_of(ty, EMBD, FF, N_EXPERT),
+                contiguous_of(ty, FF, EMBD, N_EXPERT),
+            ];
+            let run = |spans: [&[u8]; 2],
+                       runs: &[StackRuns; 2],
+                       x: &Tensor2,
+                       lists: &[Vec<(u32, f32)>]| {
+                let files = spans.map(|span| Shards(vec![span]));
+                let part = |at: usize| {
+                    ExpertStack::located(&infos[at], &files[at], &runs[at], None)
+                        .expect("a stack that fits its runs")
+                };
+                let stacks = [part(0), part(0), part(1)];
+                let cols = x.ne1;
+                let mut us = UnionScratch::new_routed(EMBD, FF, cols, 2).unwrap();
+                let refs: Vec<&[(u32, f32)]> = lists.iter().map(Vec::as_slice).collect();
+                let mut out = vec![0.0f32; cols * EMBD];
+                let relu2 = LegRun {
+                    form: ExpertForm::Relu2,
+                    input: ExpertInput::Direct,
+                    lanes: Lanes::Flat,
+                    post: None,
+                    tap: None,
+                };
+                serve_union(stacks, relu2, x.view(), &refs, &mut out, &mut us, None)
+                    .expect("the union call runs");
+                out
+            };
+            for cols in [1usize, 3, 9] {
+                let lists = lists(cols);
+                let xs: Vec<Vec<f32>> = (0..cols).map(column).collect();
+                let x = Tensor2::from_vec(EMBD, cols, xs.concat());
+                let got = run([&span, &span], &located, &x, &lists);
+                let want = run([&plain_bytes[0], &plain_bytes[1]], &plain, &x, &lists);
+                assert!(
+                    got.iter().all(|v| v.is_finite()) && got.iter().any(|v| v.abs() > 1e-3),
+                    "{order:?} {cols} columns: the call's values are finite and not all zero"
+                );
+                assert_eq!(
+                    bits(&got),
+                    bits(&want),
+                    "{order:?} {cols} columns: located against contiguous"
+                );
+                for (j, (xc, list)) in xs.iter().zip(&lists).enumerate() {
+                    let xq = quant(xc);
+                    let mut leg = vec![0.0f32; EMBD];
+                    for &(e, w) in list {
+                        let m = &mats[e as usize];
+                        let par: Vec<f32> = dots(&m[0], EMBD, FF, &xq)
+                            .iter()
+                            .map(|&v| {
+                                let r = v.max(0.0);
+                                r * r
+                            })
+                            .collect();
+                        let down = dots(&m[1], FF, EMBD, &quant(&par));
+                        for (o, d) in leg.iter_mut().zip(&down) {
+                            *o += w * d;
+                        }
+                    }
+                    assert_eq!(
+                        bits(&got[j * EMBD..(j + 1) * EMBD]),
+                        bits(&leg),
+                        "{order:?} {cols} columns: column {j} against the relu² leg on the source matrices"
+                    );
+                }
+            }
+        }
+    }
+
     /// A tier whose slots lend every `(id, part)` as one run of the matrix as
     /// made — a planes expert's codes then its scales, what the arena holds —
     /// or, `filled` off, nothing. The `slot` of the trait and no more: a

@@ -203,6 +203,31 @@ pub enum Origin {
     Stack { ty: GgmlType, layout: StackLayout },
 }
 
+/// The origin a map's [`Origin::Stack`] of type `ty` takes in a folder whose tensor is `format`.
+/// The stack is kept in the rows type its format gives ([`modelopt::type_of`]). The map names it
+/// where its folder holds one form; a folder whose layers hold another (an MLX folder whose
+/// experts mix `nvfp4` and `mxfp8`) keeps the type its plan places; a format with no rows type is
+/// made, not kept. MXFP4 rows are kept only where the map names them: a plan of another type is
+/// never moved to them, so a folder's MXFP4 layer under such a map is made as it always was.
+fn stack_kept_as(format: Format, ty: GgmlType, layout: StackLayout) -> Origin {
+    match modelopt::type_of(format, Use::Rows) {
+        Some(rows) if rows == ty.as_u32() => Origin::Stack { ty, layout },
+        Some(rows)
+            if rows != GgmlType::MXFP4_ROWS.as_u32()
+                && matches!(
+                    ty,
+                    GgmlType::NVFP4_ROWS | GgmlType::MXFP8 | GgmlType::F8E4M3_ROWS
+                ) =>
+        {
+            Origin::Stack {
+                ty: GgmlType::from_u32(rows),
+                layout,
+            }
+        }
+        _ => Origin::Made,
+    }
+}
+
 /// Where a plan reads a tensor its map keeps in place ([`Origin::File`], [`Origin::Stack`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
@@ -1121,8 +1146,9 @@ fn scale_name(name: &str) -> String {
 /// The stack `decl`, mapped as `m`, where `folder` stores it: each expert's code plane and its
 /// block-scale plane, two runs wherever the folder keeps them, each in its own shard
 /// ([`StackLayout::Planes`]), with the expert's tensor scale, the factor its results are
-/// multiplied by; a block scale stored compressed is the plain one `wanted` places in the scale
-/// store. Every code plane has the stack's size, and every block-scale plane.
+/// multiplied by (none for OCP's MXFP4, which has no tensor scale); a block scale stored
+/// compressed is the plain one `wanted` places in the scale store. Every code plane has the
+/// stack's size, and every block-scale plane.
 fn stack_in_place<S>(
     folder: &Folder,
     plan: &Plan,
@@ -1154,12 +1180,17 @@ fn stack_in_place<S>(
     let mut scales = Vec::with_capacity(m.sources.len());
     let mut per: Option<(u64, u64)> = None;
     for (source, placed) in m.placed(plan)? {
-        let (scale, scale_file, planes) = if placed.format == placed.format.decoded() {
+        let (scale, scale_file, planes) = if placed.format == Format::Mxfp4 {
+            let block_scale = modelopt::mxfp4_rows_scale(&get, source, placed)?;
+            let (file, planes) = folder.file_range(block_scale)?;
+            (None, file, planes)
+        } else if placed.format == placed.format.decoded() {
             let (scale, block_scale) = modelopt::nvfp4_rows_scale(&get, source, placed)?;
             let (file, planes) = folder.file_range(block_scale)?;
-            (scale, file, planes)
+            (Some(scale), file, planes)
         } else {
-            wanted.push(folder, source, placed)?
+            let (scale, file, planes) = wanted.push(folder, source, placed)?;
+            (Some(scale), file, planes)
         };
         let (codes_file, codes) = folder.file_range(source)?;
         let sizes = (codes.end - codes.start, planes.end - planes.start);
@@ -1175,7 +1206,7 @@ fn stack_in_place<S>(
         codes_at.push(codes.start);
         scales_in.push(scale_file);
         scales_at.push(planes.start);
-        scales.push(scale);
+        scales.extend(scale);
     }
     let Some((codes_per, scales_per)) = per else {
         return Err(format!("{name}: a stack of no matrix").into());
@@ -1456,25 +1487,7 @@ pub fn planned_tensors<S>(
         m.origin = match (keep, m.origin) {
             (Keep::Made | Keep::Source, _) => Origin::Made,
             (Keep::InPlace, Origin::Stack { ty, layout }) => {
-                // The stack is kept in the rows type its format gives ([`modelopt::type_of`]).
-                // The map names it where its folder holds one form; a folder whose layers hold
-                // another (an MLX folder whose experts mix `nvfp4` and `mxfp8`) keeps the type
-                // its plan places; a format with no rows type is made, not kept.
-                match modelopt::type_of(format.decoded(), Use::Rows) {
-                    Some(rows) if rows == ty.as_u32() => Origin::Stack { ty, layout },
-                    Some(rows)
-                        if matches!(
-                            ty,
-                            GgmlType::NVFP4_ROWS | GgmlType::MXFP8 | GgmlType::F8E4M3_ROWS
-                        ) =>
-                    {
-                        Origin::Stack {
-                            ty: GgmlType::from_u32(rows),
-                            layout,
-                        }
-                    }
-                    _ => Origin::Made,
-                }
+                stack_kept_as(format.decoded(), ty, layout)
             }
             (Keep::InPlace, origin) => origin,
         };
@@ -1839,6 +1852,32 @@ mod tests {
     use crate::test_support::temp_dir;
 
     use super::*;
+
+    /// A stack a map names as MXFP4 rows is kept in place where the folder holds MXFP4 pairs,
+    /// and made where it holds another format; a stack a map names as another rows type keeps
+    /// its plan over an MXFP4 layer's format as a format with no rows type of its own would:
+    /// made, never moved to MXFP4 rows. The mix of NVFP4 and MXFP8 stays as it was.
+    #[test]
+    fn mxfp4_rows_are_kept_only_where_the_map_names_them() {
+        let planes = StackLayout::Planes;
+        let kept = |format, ty| stack_kept_as(format, ty, planes);
+        let stack = |ty| Origin::Stack { ty, layout: planes };
+        assert_eq!(
+            kept(Format::Mxfp4, GgmlType::MXFP4_ROWS),
+            stack(GgmlType::MXFP4_ROWS)
+        );
+        assert_eq!(kept(Format::Bf16, GgmlType::MXFP4_ROWS), Origin::Made);
+        assert_eq!(kept(Format::Mxfp4, GgmlType::NVFP4_ROWS), Origin::Made);
+        assert_eq!(kept(Format::Mxfp4, GgmlType::MXFP8), Origin::Made);
+        assert_eq!(
+            kept(Format::Nvfp4, GgmlType::NVFP4_ROWS),
+            stack(GgmlType::NVFP4_ROWS)
+        );
+        assert_eq!(
+            kept(Format::Mxfp8, GgmlType::NVFP4_ROWS),
+            stack(GgmlType::MXFP8)
+        );
+    }
 
     /// A table in F8 parts across two shards is read where the folder stores it: each part's
     /// byte range in its shard, in the parts' order, at the one tensor scale. Parts at unequal

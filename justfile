@@ -5732,9 +5732,9 @@ gate-gpu-mistral5-body:
 # The whole Mistral 5 Nano (/models/NemoChonk-Nano-95B-A7B-Preview) placed on one card and the host (gate_mistral5_real's doc)
 # against the reference's served-path taps (refset taps-mistral5-real, set ref_mistral5_real): free and teacher-forced routes
 # over all 72 sublayers, the reference's 15 greedy ids, the captured step against the eager one, split invariance over three
-# card shares, and FAIL-first on the reference's mutants and a host tier returning zeros. A load from the folder's part source
-# cannot split a made stack between the card and the host, so the recipe first writes the folder as one GGUF file in /dev/shm
-# (58.5 GB of RAM, ~90 s) and removes it on exit. Real tier only; one 32 GB card (the 5090).
+# card shares, and FAIL-first on the reference's mutants and a host tier returning zeros. The gate opens the folder itself:
+# its header holds each routed stack in place (MXFP4_ROWS planes the host reads where the folder stores them), its part
+# source makes the card's blocks. Real tier only; one 32 GB card (the 5090).
 gate-gpu-mistral5-real:
-    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin generate_mistral5 --bin gate_mistral5_real && f=/dev/shm/bloomery-m5real-$$.gguf && trap "rm -f $f" EXIT && ./target/release/generate_mistral5 -m /models/NemoChonk-Nano-95B-A7B-Preview --write-split $f && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real $f'
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_real && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real /models/NemoChonk-Nano-95B-A7B-Preview'
 # --- end mistral5-body ---

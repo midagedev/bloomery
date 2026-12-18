@@ -1,8 +1,10 @@
 //! GPU gate for the whole Mistral 5 Nano placed on one card and the host (`crates/gpu-mistral5`, [`Body::open_placed`])
 //! against the reference's served-path taps of the real model (`/models/NemoChonk-Nano-95B-A7B-Preview`, bf16 streams, MXFP8
 //! activations), frozen as the refset set `ref_mistral5_real` of the family `taps-mistral5-real`. No live tree is read. The
-//! real tier only: the recipe writes the folder as one GGUF file first (a load from the folder's part source cannot split a
-//! made stack between the card and the host) and passes its path.
+//! real tier only: the recipe passes the folder, which opens through the front door as `generate_mistral5 --placed` opens
+//! it: its header holds each routed stack in place as the folder stores it (MXFP4_ROWS planes, split between the card and
+//! the host without a copy of the folder) and its part source makes the card's bytes. A `.gguf` path (a folder written as
+//! one file) opens as a split.
 //!
 //! The plan is the workstation's at [`CTX`] positions (the card's id prefix of each routed block, the rest on the host). The
 //! taps a placed load arms ([`Body::arm_taps`]) are copies inside the captured step, so every pass below is the serving
@@ -47,6 +49,7 @@ fn main() {
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 mod gate {
     use bloomery_gpu::GpuModel;
+    use bloomery_gpu::folder::{Folder, Model};
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::{GateError, checks_failed};
     use bloomery_gpu_mistral5::body::Body;
@@ -55,7 +58,10 @@ mod gate {
     use model::arch::mistral5::hparams::Hparams;
     use model::arch::mistral5::spec::Ffn;
     use model::placement::{PlanLevers, workstation};
+    use model_hf::arch::mistral5::Checkpoint;
+    use model_hf::folder::{self, Ask};
     use refset::arch::mistral5::{self as taps, Prompt, TapSet};
+    use std::path::Path;
     use std::time::Instant;
 
     use super::gate_card;
@@ -447,8 +453,22 @@ mod gate {
         Ok(())
     }
 
+    /// The header at `path` and, for a checkpoint folder, its part source: a `.gguf` is a split of the family's header names,
+    /// anything else the folder, opened through the front door.
+    fn header_at(
+        path: &str,
+    ) -> Result<(gguf::Split, Option<model_hf::part::Checkpoint>), GateError> {
+        if path.ends_with(".gguf") {
+            let split = gguf::Split::open(path).map_err(|e| format!("open {path}: {e}"))?;
+            return Ok((split, None));
+        }
+        let opened = folder::open_untokenized::<Checkpoint>(Path::new(path), Ask::default())
+            .map_err(|e| format!("open {path}: {e}"))?;
+        Ok((opened.header, Some(opened.source)))
+    }
+
     fn open(file: &str, cap: Option<u64>) -> Result<(GpuModel<Body>, Vec<u64>), GateError> {
-        let header = gguf::Split::open(file).map_err(|e| format!("open {file}: {e}"))?;
+        let (header, source) = header_at(file)?;
         let mut inputs = model::arch::mistral5::place::plan_inputs(&header)?;
         inputs.room = workstation::host_available_read()?;
         let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
@@ -459,7 +479,11 @@ mod gate {
         let plan = inputs.plan(&machine, CTX as u64, &place)?;
         let n_l = plan.n_l.clone();
         let host = bloomery_levers::at_main(&[])?.host();
-        let model = Body::open_placed(header, (&plan, &inputs), 0, host, CTX)?;
+        let load: Model = match source {
+            Some(source) => Folder::new(header, source).into(),
+            None => header.into(),
+        };
+        let model = Body::open_placed(load, (&plan, &inputs), 0, host, CTX)?;
         Ok((model, n_l))
     }
 
@@ -467,10 +491,9 @@ mod gate {
         let t0 = Instant::now();
         let file = std::env::args()
             .nth(1)
-            .ok_or("usage: gate_mistral5_real <the real folder written as one .gguf>")?;
+            .ok_or("usage: gate_mistral5_real <the real checkpoint folder, or a .gguf of it>")?;
         let set = TapSet::named(&taps::REAL, taps::REAL_SERVED)?;
-        let hp = Hparams::read(&gguf::Split::open(&file).map_err(|e| format!("open {file}: {e}"))?)
-            .map_err(|e| format!("{NAME}: header: {e}"))?;
+        let hp = Hparams::read(&header_at(&file)?.0).map_err(|e| format!("{NAME}: header: {e}"))?;
         let blocks = hp.layout.blocks();
         let lay = Layout {
             blocks: blocks.len(),

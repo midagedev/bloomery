@@ -15,9 +15,13 @@
 //!   mixer's index, a dense block's under the `-`'s own, and an `E` index holds nothing. The
 //!   header numbers blocks.
 //! - **Routed experts** are stored packed, `layers.N.experts.E.w{1,2}.weight` U8 with a
-//!   `weight_scale` U8 of E8M0 bytes a 32 values: OCP MXFP4, read as [`Format::Mxfp4`] through
-//!   the mover every packed MXFP4 map shares, the experts of a layer stacked in one tensor. No
-//!   requantization: the bytes written are the bytes stored, nibbles in ggml's order.
+//!   `weight_scale` U8 of E8M0 bytes a 32 values: OCP MXFP4 ([`Format::Mxfp4`]), the experts of a
+//!   layer one stack. A load that keeps the folder in place declares the stack
+//!   [`GgmlType::MXFP4_ROWS`] in [`StackLayout::Planes`]: the host reads each expert's code and
+//!   scale planes where the folder stores them, and a card's experts are made at upload through
+//!   the mover every packed MXFP4 map shares, with the nibbles moved to ggml's order. A load that
+//!   writes the file (`Keep::Made`) makes MXFP4's blocks the same way. No requantization: every
+//!   code and scale byte is the one stored.
 //! - **FP8-trained weights** (the `*` attention, the indexer's `wq_b`, the shared experts, the
 //!   dense blocks' feed-forward and the next-token block's join) are BF16 with an F32
 //!   `qscale_weight` a 32 values of a row. The BF16 values are master weights, not dequantized
@@ -31,7 +35,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use gguf::{GgmlType, Value};
+use gguf::{GgmlType, StackLayout, Value};
 use hf::modelopt::{Plain, Use};
 use hf::quant_config::{Config, ModuleClass};
 use hf::schema::{Fields, Rule::*, Type};
@@ -763,7 +767,10 @@ impl FolderMap for Checkpoint {
                     role: Use::Matrix(Plain::Q8_0),
                     steps: vec![],
                     dims,
-                    origin: Origin::Made,
+                    origin: Origin::Stack {
+                        ty: GgmlType::MXFP4_ROWS,
+                        layout: StackLayout::Planes,
+                    },
                 },
             );
         }

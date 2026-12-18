@@ -204,6 +204,14 @@ pub(crate) const OWN_ROWS: &[QRow] = &[
     // `<stem>.scale` is a file's demand. Tencent's Hy4 per-layer table is one, its rows scaled to the format's
     // amax at write time and the scale dropped. No kernel reads it yet.
     QRow { ty: T::F8E4M3, name: "f8e4m3", blck: 1, bytes: 1, dequant: true, host_act: H::None, card: Card::NONE },
+    // mxfp4_rows: OCP's MXFP4 as a checkpoint folder stores a matrix: the block's E8M0 scale byte and its 16 code bytes in OCP's
+    // pair order (value 2i the low nibble of byte i, 2i + 1 the high; MXFP4's own block moves them to value j low, j + 16 high),
+    // no tensor scale. Block size and bytes are MXFP4's; the bytes lie only in the planes layout (every row's codes, then every
+    // row's scales), which qdot's `dot_mxfp4_planes_row` reads against the Q8_2_X4 column MXFP4's dot does, so no decode of a
+    // row (`dequant_row` has no planes) and no card column of its own: a routed stack loads on the card as MXFP4 does, its
+    // nibbles moved into ggml's order by the part source, and the leg and the entries read the file's blocks.
+    QRow { ty: T::MXFP4_ROWS, name: "mxfp4_rows", blck: 32, bytes: 17, dequant: false, host_act: H::Q8_2X4,
+           card: card!(-             -             Mxfp4   (Mxfp4, Q8Act)      -      -       -    -) },
 ];
 
 /// The build refuses an own row whose type `from_u32` does not name, whose tag ggml's table
