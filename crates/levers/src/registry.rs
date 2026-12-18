@@ -787,7 +787,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              `DEFAULT_DRAFT_DEPTH` drafts a window where the folder's draft file is found \
              (`$BLOOMERY_DATA/derived/<folder name>.draft.gguf`, `--write-draft`), else the \
              plain path, a `draft:` line naming why; the Mistral 5 seat of `bloomery-serve`: \
-             `mtp` at `DEFAULT_DRAFT_DEPTH` drafts a window on one slot where the model's \
+             the plain path (the seat drafts only under `mtp`: its saved state does not carry \
+             the draft's store); `mtp` at `DEFAULT_DRAFT_DEPTH` drafts a window on one slot where the model's \
              next-token block is found (`bloomery_gpu_mistral5::body::walk::draft_source`), with \
              a `load draft=mtp` record, else the plain path",
         ),

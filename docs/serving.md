@@ -1530,8 +1530,10 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   weights, the target's `output` it copies, its rings and a scratch allowance) are a reserve of the plan on its card
   before the context is fitted: the unset context is the largest that leaves the draft its room, and a `--ctx` that
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
-- **The mistral5 seat (Mistral 5 Nano).** Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block,
-  two ids a window, on one slot (`--parallel` above 1 is refused; `BLOOMERY_DRAFT=off` serves the plain path). The
+- **The mistral5 seat (Mistral 5 Nano).** `BLOOMERY_DRAFT=mtp` drafts the model's own next-token block,
+  two ids a window, on one slot; unset, the seat serves the plain path (0.4.9: a drafting seat refuses the prompt cache,
+  slot and cache files and image prompts by name, since its saved state does not carry the draft's store). `--parallel`
+  above 1 is refused. The
   plan reserves the block's card bytes before the context and the experts are fitted, so a drafted load holds fewer
   card experts than a plain one. Greedy ids are the plain path's on the same plan. A request that reads its rows
   (sampling, `logprobs`, `logit_bias`, `ignore_eos`) or follows a constraint runs plain steps (`engine.draft.sampled`

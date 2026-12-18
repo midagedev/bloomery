@@ -108,6 +108,8 @@
 //!   environment exits 0 and prints the same three records at the serving word with why `place`,
 //!   the lever before the plan and the pool after it (FAIL-first: `RESIDENCY_UNSET_RUNS` false on
 //!   the seat prints no lever record and no pool).
+//! - `default_runs_no_draft`: that default server loads no draft (no `load draft=mtp` record): the
+//!   seat drafts only under `BLOOMERY_DRAFT=mtp` (FAIL-first: the seat's unset drafting again).
 //! - `default_streams_the_prompt` and `default_answers_as_the_body`: a server on the folder with
 //!   no `BLOOMERY_RESIDENCY` and no `BLOOMERY_XSTREAM` records the `residency lever` at the serving
 //!   word with why `place`, prints `xstream=admit` (the common rule answers `admit`, the form
@@ -1247,6 +1249,7 @@ mod gate {
             &[
                 (bloomery_levers::RESIDENCY, None),
                 (bloomery_levers::XSTREAM, None),
+                (bloomery_levers::DRAFT, None),
             ],
         )?;
         let err_log = d.join("server.err");
@@ -1288,6 +1291,11 @@ mod gate {
             "default: residency lever {MID} place {lever}; the load's xstream word {word:?}; {n} \
              prompt census records moved {streamed} host slots to the card and {promoted} B onto it"
         );
+        let drafted = log.first(&record::LOAD_DRAFT_HYBRID)?.is_some();
+        println!(
+            "default: a draft loaded {drafted} (the seat drafts only under BLOOMERY_DRAFT=mtp)"
+        );
+        check(&mut ok, "default_runs_no_draft", !drafted);
         check(
             &mut ok,
             "default_streams_the_prompt",

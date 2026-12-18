@@ -144,8 +144,8 @@ struct Found {
 }
 
 /// The model at `path` read for its next-token block ([`FOUND`]): the drafts a window by
-/// `place::draft_depth` (the rule `generate_mistral5` takes: `off` plain, `mtp` refused by name
-/// where no block is found, unset drafting at `DEFAULT_DRAFT_DEPTH` where one is), the block's
+/// `place::draft_depth` under `BLOOMERY_DRAFT=mtp` (refused by name where no block is found; unset
+/// and `off` run plain steps, the seat's own default), the block's
 /// source found (`walk::draft_source`, not looked for under `off` or a header of no next-token
 /// block) and the drafted plan's reserve at passes of `PASS_ROWS` rows and verifies of
 /// `depth + 1` rows; `None` where the seat runs plain steps.
@@ -154,6 +154,15 @@ fn found_of(path: &Path, header: &Split) -> Result<Option<Found>, GateError> {
     let word = levers
         .draft_word(&[DraftWord::Mtp, DraftWord::Off])
         .map_err(|e| e.to_string())?;
+    // The seat drafts only where `BLOOMERY_DRAFT=mtp` asks (unset is `off`, unlike
+    // `generate_mistral5`): the seat's saved state does not carry the draft's store, so a drafting
+    // seat refuses the prompt cache, slot and cache files and image prompts by name.
+    // PIN(2026-12-19): opt-in for 0.4.9; the untimed look at the default context read drafts 102.1
+    // against 106.7 tok/s off, and the timed A/B that would flip it has not run.
+    let Some(word) = word else {
+        return Ok(None);
+    };
+    let word = Some(word);
     let found = word != Some(DraftWord::Off)
         && Hparams::read(header)?.n_nextn == 1
         && walk::draft_source(path)?.is_some();

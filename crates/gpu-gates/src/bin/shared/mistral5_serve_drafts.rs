@@ -1,8 +1,11 @@
 //! `gate_mistral5_serve`'s drafted clauses: the seat with the file's next-token block drafting
-//! (`BLOOMERY_DRAFT` unset, where the block is found) against the same seat with
-//! `BLOOMERY_DRAFT=off`, one server after the other on the same plan (the recipe's
+//! (`BLOOMERY_DRAFT=mtp`: the seat drafts only where the lever asks) against the same seat with
+//! `BLOOMERY_DRAFT=off`, both with `BLOOMERY_RESIDENCY=off` (the comparison's premise: the machine
+//! moves experts between the card and the host by each run's own picks, so two runs' placements,
+//! and the near ties they round, may differ, as `generate_mistral5` turns it off beside
+//! `--mtp-check`), one server after the other on the same plan (the recipe's
 //! `BLOOMERY_CARD_EXPERTS_CAP` holds both plans' card experts equal), the same requests to each:
-//! - `draft_loads_by_default`: the unset server prints its `load draft=mtp` record and names the
+//! - `draft_loads_under_the_lever`: the `mtp` server prints its `load draft=mtp` record and names the
 //!   draft in `/props` (`engine.draft.kind` `mtp`, `n_max` the depth, `sampled` false: a request
 //!   that samples runs plain steps); the `off` server names none.
 //! - `drafted_answers_as_plain`: a greedy `/completion` of the body's prompt as ids answers the
@@ -312,6 +315,7 @@ fn served(
         Some(w) => cmd.env(bloomery_levers::DRAFT, w),
         None => cmd.env_remove(bloomery_levers::DRAFT),
     };
+    cmd.env(bloomery_levers::RESIDENCY, "off");
     let ctx = ctx.to_string();
     all.extend(["--port", "0", "--ctx", ctx.as_str()].map(str::to_owned));
     let all: Vec<&str> = all.iter().map(String::as_str).collect();
@@ -340,7 +344,7 @@ pub fn clauses(
         seat,
         (file, ctx),
         (dir, "drafts-on"),
-        None,
+        Some("mtp"),
         (prompt, &mut stops),
     )?;
     let off = served(
@@ -363,7 +367,7 @@ pub fn clauses(
     );
     check(
         &mut ok,
-        "draft_loads_by_default",
+        "draft_loads_under_the_lever",
         on.loaded
             && !off.loaded
             && dn["kind"] == "mtp"
