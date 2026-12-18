@@ -16,6 +16,7 @@ use bloomery_gpu::host::placed::PlacedHost;
 use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::host::served::{ResidencyParts, TierBody};
 use bloomery_gpu::hybrid::{Chain, Hybrid};
+use bloomery_gpu::media::{MediaBody, MediaSpan};
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
 use cuda_core::DeviceBuffer;
 use runtime::seqstate::{Kept, Take};
@@ -37,6 +38,32 @@ impl Body {
     /// ([`prompt_marked`]): one at its start where the model holds any position, one at its end.
     pub fn prompt_kept(model: &mut GpuModel<Body>, ids: &[u32]) -> Result<u32, GpuError> {
         prompt_marked(model, ids, Body::prompt)
+    }
+
+    /// [`Body::prompt_kept`] of a call that carries image rows: the body's own media call
+    /// ([`MediaBody::prefill_media`], which opens the call's residency pass itself, so it is never
+    /// called beside `app::Session::prompt_media`'s) under the same checkpoints. The checkpoints
+    /// are a call's start and end ([`CHECKPOINT_EVERY`] 0), so the marks leave the call whole; a
+    /// call a mark would cut is refused by name, as the spans' positions are the call's.
+    pub fn prompt_media_kept(
+        model: &mut GpuModel<Body>,
+        ids: &[u32],
+        spans: &[MediaSpan<'_>],
+    ) -> Result<u32, GpuError> {
+        let n = ids.len();
+        prompt_marked(model, ids, |m, seg| {
+            if seg.len() != n {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "a media prompt call of {n} ids cut by a checkpoint mark into a segment \
+                         of {}: the spans' positions are the whole call's",
+                        seg.len()
+                    ),
+                ));
+            }
+            <Body as MediaBody>::prefill_media(m, seg, spans)
+        })
     }
 
     /// What a cut to at most `n` positions of a model standing at `pos` keeps, and why: every

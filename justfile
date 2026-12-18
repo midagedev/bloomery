@@ -5779,6 +5779,8 @@ gate-gpu-mistral5-media:
 # /completion, a tool call round trip (plain and streamed) and a streamed turn. Real tier only; one 32 GB card (the 5090). The cap
 # (28 x 200) sits under the card experts every plan the gate makes holds (6,720 at ctx 8,192 under a 28 x 240 cap; 6,171 at the
 # shared clauses' largest context, 2026-12-18), so the gate's in-process body and its servers hold the same card experts.
+# Images (round chonk-seatimg, `mistral5-chat` is the prompt of the image clauses): the folder's tower seated by --mmproj as a stage-card
+# reserve, one photo chat against the same prompt run in the gate's own process (its own cap, 4,200, under the reserve's plan).
 gate-gpu-mistral5-serve:
-    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,mistral5 --release --bin bloomery-serve --bin gate_mistral5_serve && D=target/mistral5-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_REF_MODEL=/models/NemoChonk-Nano-95B-A7B-Preview BLOOMERY_CARD_EXPERTS_CAP=5600 BLOOMERY_GATE_BOUND=1800 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_serve --dir $D'
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,mistral5,mistral5-chat --release --bin bloomery-serve --bin gate_mistral5_serve && D=target/mistral5-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_REF_MODEL=/models/NemoChonk-Nano-95B-A7B-Preview BLOOMERY_CARD_EXPERTS_CAP=5600 BLOOMERY_GATE_BOUND=1800 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_serve --dir $D'
 # --- end mistral5-serve ---
