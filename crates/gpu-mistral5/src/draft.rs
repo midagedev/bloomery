@@ -21,16 +21,29 @@
 //! drafts the first token off the last of them, then takes its own steps ([`Body::draft`]). A
 //! position's row is written again by the next refresh, so the steps past the kept rows leave
 //! nothing behind.
+//!
+//! The block's tensors come from a [`DraftSource`] ([`draft_source`]): a checkpoint folder's own
+//! files, read in place through the folder's part source as the trunk's placed load reads them (the
+//! routed stacks' MXFP4 planes made into the card's blocks as they are staged, no copy of the folder
+//! written), or a GGUF file that holds the block whole (the model's own split, or the draft file
+//! `generate_mistral5 --write-draft` writes, which the lookup of a `.gguf` path finds under
+//! `$BLOOMERY_DATA/derived`). Both give the card the same bytes.
 
 use bloomery_gpu::head::{Head, HeadNorm};
 use bloomery_gpu::mtp::{MtpInputArgs, MtpKernels};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel, PinnedStage, Pitched, dtod_2d, to_host};
-use cuda_core::DeviceBuffer;
-use gguf::Split;
+use cuda_core::{CudaStream, DeviceBuffer};
+use gguf::{GgmlType, Split};
 use model::arch::mistral5::hparams::Hparams;
 use model::arch::mistral5::names;
 use model::arch::mistral5::place::{DRAFT_POS_BYTES, DRAFT_ROWS, PASS_SCORE_ROW};
+use model::part::{Filtered, Source, Take};
+use model_hf::arch::mistral5::Checkpoint as Mistral5Folder;
+use model_hf::folder::{self, Ask};
+use model_hf::part::Checkpoint;
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
 
 use super::{Body, card_of};
 use crate::block::{BlockIn, FfnIn, FfnSites, MoeSites, Program, ReaderIn, WriterIn};
@@ -79,6 +92,256 @@ pub struct Draft {
     dim: usize,
     eps: f32,
     mutant: Option<Mutant>,
+}
+
+/// Where the draft block's tensors are read from ([`draft_source`], [`draft_source_file`]).
+pub struct DraftSource {
+    read: Read,
+    /// The folder or file the block is read from, as a refusal and a log line name it.
+    from: String,
+}
+
+enum Read {
+    /// A GGUF file that holds the block's tensors whole (and, for a model's own split, the
+    /// trunk's).
+    File(Split),
+    /// A checkpoint folder's part source, which makes the block's tensors in the card's types as
+    /// they are read; `n_trunk` is the block's index in the folder's header.
+    Folder { source: Checkpoint, n_trunk: usize },
+}
+
+impl DraftSource {
+    /// The source as a log line names it.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match &self.read {
+            Read::File(_) => format!("the file {}", self.from),
+            Read::Folder { .. } => format!("the folder {} (read in place)", self.from),
+        }
+    }
+
+    /// Whether the block is read from a checkpoint folder's own files, with no file written of it.
+    #[must_use]
+    pub fn in_place(&self) -> bool {
+        matches!(self.read, Read::Folder { .. })
+    }
+
+    /// Refused by name unless the source holds exactly the block `hp` describes: every tensor
+    /// of it, of the header's dims, and none beside.
+    fn check(&self, hp: &Hparams) -> Result<(), GpuError> {
+        let want = block_tensors(hp);
+        match &self.read {
+            Read::File(split) => {
+                let prefix = format!("blk.{}.", hp.n_trunk);
+                let held: Vec<(String, Vec<u64>)> = split
+                    .iter_tensors()
+                    .filter(|(_, t)| t.name.starts_with(&prefix))
+                    .map(|(_, t)| (t.name.clone(), t.dims.clone()))
+                    .collect();
+                check_block(&self.from, &want, &held)
+            }
+            Read::Folder { n_trunk, .. } if *n_trunk != hp.n_trunk => Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{}: its next-token block is blk.{n_trunk}, the trunk's header puts it at \
+                     blk.{}",
+                    self.from, hp.n_trunk
+                ),
+            )),
+            // A folder's block was checked against its own header when the source was made.
+            Read::Folder { .. } => Ok(()),
+        }
+    }
+
+    /// The block's tensors (the names that start with `prefix`) on the card, each in the card
+    /// format [`card_of`] gives it: a file's by [`Weights::load_where_as`], a folder's by the one
+    /// load of a part source ([`bloomery_gpu::parts::load`]), whole.
+    fn load(&self, stream: &CudaStream, prefix: &str) -> Result<Weights, GpuError> {
+        match &self.read {
+            Read::File(split) => {
+                Weights::load_where_as(stream, split, |n| n.starts_with(prefix), &card_of)
+            }
+            Read::Folder { source, .. } => {
+                let blocks = Filtered {
+                    source,
+                    keep: |n: &str| n.starts_with(prefix),
+                };
+                bloomery_gpu::parts::load(
+                    stream,
+                    &blocks,
+                    |_, _, _| Ok::<_, Infallible>(Take::Whole),
+                    card_of,
+                    false,
+                )
+            }
+        }
+    }
+}
+
+/// The draft block of the model at `model_path`, `None` when it holds none. A checkpoint folder:
+/// its next-token block read in place from the folder's own files (the part source of the trunk's
+/// load; the block is checked against the folder's header here, before any card byte is touched).
+/// A `.gguf` file: its own `blk.{n_trunk}` when it holds one, else the derived draft file
+/// (`$BLOOMERY_DATA/derived/<file name>.draft.gguf`, `generate_mistral5 --write-draft`) when that
+/// is there. Refused by name: a folder or file that cannot be opened as this family's, and a block
+/// with a tensor missing, of other dims than the header gives it, or that the part source makes in
+/// another type or size than the header states.
+pub fn draft_source(model_path: &Path) -> Result<Option<DraftSource>, GpuError> {
+    let from = model_path.display().to_string();
+    if model_path.extension().is_some_and(|e| e == "gguf") {
+        let split = Split::open(model_path)?;
+        let hp = Hparams::read(&split).map_err(|e| GpuError::plan(WHAT, format!("{from}: {e}")))?;
+        if hp.n_nextn == 1 {
+            let source = DraftSource {
+                read: Read::File(split),
+                from,
+            };
+            source.check(&hp)?;
+            return Ok(Some(source));
+        }
+        return match derived_file(model_path).filter(|f| f.is_file()) {
+            Some(f) => draft_source_file(&f).map(Some),
+            None => Ok(None),
+        };
+    }
+    let opened = folder::open_untokenized::<Mistral5Folder>(model_path, Ask::default())
+        .map_err(|e| GpuError::plan(WHAT, format!("{from}: {e}")))?;
+    let hp = Hparams::read(&opened.header)
+        .map_err(|e| GpuError::plan(WHAT, format!("{from}: header: {e}")))?;
+    if hp.n_nextn == 0 {
+        return Ok(None);
+    }
+    let prefix = format!("blk.{}.", hp.n_trunk);
+    let held = made_block(&from, &opened.source, &opened.header, &prefix)?;
+    check_block(&from, &block_tensors(&hp), &held)?;
+    Ok(Some(DraftSource {
+        read: Read::Folder {
+            source: opened.source,
+            n_trunk: hp.n_trunk,
+        },
+        from,
+    }))
+}
+
+/// A GGUF file that holds the next-token block whole, with no other tensor needed: the draft file
+/// `generate_mistral5 --write-draft` writes, or a model's own split. [`Body::arm_draft`] checks its
+/// block against the trunk's header.
+pub fn draft_source_file(path: &Path) -> Result<DraftSource, GpuError> {
+    Ok(DraftSource {
+        read: Read::File(Split::open(path)?),
+        from: path.display().to_string(),
+    })
+}
+
+/// The derived draft file of the model at `path` (`tools/ref/mistral5/draft-file.sh`): under
+/// `$BLOOMERY_DATA`, `None` with it unset.
+fn derived_file(path: &Path) -> Option<PathBuf> {
+    derived_in(std::env::var_os("BLOOMERY_DATA"), path)
+}
+
+/// [`derived_file`] for the data directory `data`.
+fn derived_in(data: Option<std::ffi::OsString>, path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy();
+    Some(
+        Path::new(&data?)
+            .join("derived")
+            .join(format!("{name}.draft.gguf")),
+    )
+}
+
+/// The block's tensors (`prefix`) as `source` makes them for the card, each the header's: its
+/// name and ggml dims. Refused by name: a tensor the header does not hold, or that the source
+/// makes in another type (the header's `MXFP4_ROWS` planes made as ggml's `MXFP4` blocks are the
+/// one change a card load makes) or another size than the header states.
+fn made_block(
+    from: &str,
+    source: &Checkpoint,
+    header: &Split,
+    prefix: &str,
+) -> Result<Vec<(String, Vec<u64>)>, GpuError> {
+    let planned = source
+        .plan(|name, _, _| {
+            Ok::<_, Infallible>(if name.starts_with(prefix) {
+                Take::Whole
+            } else {
+                Take::Skip
+            })
+        })
+        .map_err(|e| GpuError::plan(WHAT, format!("{from}: the part source's plan: {e}")))?;
+    let mut out = Vec::with_capacity(planned.len());
+    for p in planned {
+        let made = &p.info;
+        let Some((_, stated)) = header.find(&made.name) else {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{from}: {} is made by the part source and in no header entry",
+                    made.name
+                ),
+            ));
+        };
+        let same_type = stated.ty == made.ty
+            || (stated.ty == GgmlType::MXFP4_ROWS && made.ty == GgmlType::MXFP4);
+        if !same_type || stated.dims != made.dims || stated.nbytes != made.nbytes {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{from}: {}: the header states {} {:?} ({} B), the part source makes {} {:?} \
+                     ({} B)",
+                    made.name,
+                    stated.ty,
+                    stated.dims,
+                    stated.nbytes,
+                    made.ty,
+                    made.dims,
+                    made.nbytes
+                ),
+            ));
+        }
+        out.push((made.name.clone(), made.dims.clone()));
+    }
+    Ok(out)
+}
+
+/// Every tensor of the next-token block `hp` describes, with its ggml dims.
+fn block_tensors(hp: &Hparams) -> Vec<(String, Vec<u64>)> {
+    let prefix = format!("blk.{}.", hp.n_trunk);
+    hp.tensors()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(&prefix))
+        .collect()
+}
+
+/// Refused by name unless `held` is `want`: a tensor missing, one of other dims, one beside.
+fn check_block(
+    from: &str,
+    want: &[(String, Vec<u64>)],
+    held: &[(String, Vec<u64>)],
+) -> Result<(), GpuError> {
+    for (name, dims) in want {
+        match held.iter().find(|(n, _)| n == name) {
+            None => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("{from}: the next-token block's {name} is missing"),
+                ));
+            }
+            Some((_, have)) if have != dims => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("{from}: {name} has dims {have:?}, the header's keys give {dims:?}"),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some((name, _)) = held.iter().find(|(n, _)| !want.iter().any(|(w, _)| w == n)) {
+        return Err(GpuError::shape(
+            WHAT,
+            format!("{from}: {name} is no tensor of the next-token block"),
+        ));
+    }
+    Ok(())
 }
 
 /// The name of stem `stem` of the next-token block `b`.
@@ -247,17 +510,18 @@ impl Draft {
 
 impl Body {
     /// Arm the next-token draft of the model of header `hp`: the block `blk.{n_trunk}` read from
-    /// `file` (a GGUF holding the block's tensors: the model's own split, or a draft file written
-    /// from a folder, which holds no other tensor) onto the
-    /// card with its state for `ctx` positions, after the verify heads ([`Body::arm_verify_heads`]).
+    /// `source` ([`draft_source`]: the folder's own files in place, a file that holds the block)
+    /// onto the card with its state for `ctx` positions, after the verify heads
+    /// ([`Body::arm_verify_heads`]).
     /// The plan's `reserve` (`model::arch::mistral5::place::plan_inputs_drafted`'s
     /// `prompt_reserve`) and position scratch at `ctx` must hold the trunk's buffers beside its
-    /// terms, the draft's and the verify heads. Load-time only. Refused by name: a file with no next-token block, a load
+    /// terms, the draft's and the verify heads. Load-time only. Refused by name: a source whose block is
+    /// not the one `hp` describes (a tensor missing, of other dims or beside it), a load
     /// whose embedding is on the card (the draft reads its rows from the host's table), a load
     /// whose prompt runs as steps, a block of another shape, buffers past the reserve.
     pub fn arm_draft(
         model: &mut GpuModel<Body>,
-        (hp, file): (&Hparams, &Split),
+        (hp, source): (&Hparams, &DraftSource),
         (ctx, reserve): (usize, u64),
     ) -> Result<(), GpuError> {
         let (gpu, w_trunk, body) = model.body_parts(WHAT)?;
@@ -281,7 +545,8 @@ impl Body {
         let b = hp.n_trunk;
         let stream = gpu.stream();
         let prefix = format!("blk.{b}.");
-        let mut w = Weights::load_where_as(stream, file, |n| n.starts_with(&prefix), &card_of)?;
+        source.check(hp)?;
+        let mut w = source.load(stream, &prefix)?;
         let qkv = [names::ATTN_Q, names::ATTN_K, names::ATTN_V].map(|s| nb(b, s));
         let refs: Vec<&str> = qkv.iter().map(String::as_str).collect();
         w.join_rows(stream, &refs, attn_qkv(b))?;
@@ -554,5 +819,76 @@ impl Draft {
     /// Set or clear a gate's FAIL-first defect ([`Mutant`]).
     pub fn set_mutant(&mut self, mutant: Option<Mutant>) {
         self.mutant = mutant;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DraftSource, check_block, derived_in};
+    use std::path::Path;
+
+    /// A source made on one thread arms a model on the engine's (the serve seat's load).
+    #[test]
+    fn a_source_moves_to_the_engine_thread() {
+        fn thread_safe<T: Send + Sync>() {}
+        thread_safe::<DraftSource>();
+    }
+
+    fn block() -> Vec<(String, Vec<u64>)> {
+        vec![
+            ("blk.4.attn_norm.weight".to_string(), vec![8]),
+            ("blk.4.nextn.eh_proj.weight".to_string(), vec![16, 8]),
+        ]
+    }
+
+    /// A block held as the header gives it is accepted; a tensor missing (a renamed one is a
+    /// missing one and an extra one), one of other dims and one beside the block are each refused
+    /// naming the tensor. Mutant: `check_block` that skips the dims comparison turns the dims
+    /// case red.
+    #[test]
+    fn a_block_unlike_the_headers_is_refused_by_name() {
+        let want = block();
+        check_block("folder", &want, &want).unwrap();
+
+        let mut renamed = block();
+        renamed[1].0 = "blk.4.nextn.eh_proj.renamed".to_string();
+        let e = check_block("folder", &want, &renamed)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("blk.4.nextn.eh_proj.weight") && e.contains("missing"),
+            "{e}"
+        );
+
+        let mut shaped = block();
+        shaped[1].1 = vec![16, 9];
+        let e = check_block("folder", &want, &shaped)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("blk.4.nextn.eh_proj.weight") && e.contains("[16, 9]"),
+            "{e}"
+        );
+
+        let mut extra = block();
+        extra.push(("blk.4.beside.weight".to_string(), vec![1]));
+        let e = check_block("folder", &want, &extra)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("blk.4.beside.weight"), "{e}");
+    }
+
+    /// The derived draft file is named by the model's file name under `$BLOOMERY_DATA/derived`,
+    /// as `tools/ref/mistral5/draft-file.sh` writes it, and there is none with no data directory.
+    #[test]
+    fn the_derived_file_is_named_as_the_script_writes_it() {
+        let model = Path::new("/models/NemoChonk-Nano-95B-A7B-Preview");
+        assert_eq!(
+            derived_in(Some("/d".into()), model).as_deref(),
+            Some(Path::new(
+                "/d/derived/NemoChonk-Nano-95B-A7B-Preview.draft.gguf"
+            ))
+        );
+        assert_eq!(derived_in(None, model), None);
     }
 }
