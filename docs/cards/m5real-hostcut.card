@@ -1,0 +1,30 @@
+# The decisive probe for levers (a) adaptive residency and (b) the per-layer room split by skew on the placed Nano decode
+# (chonk-real, 2026-12-18). Measured at p32 (m5real-decode.card): step wall 10.48 ms, host slots unrun 8.68 ms, host leg
+# 5.17 ms a token over 28 services (134.4 host slots, 185 us a service), go_early 0. So 1.80 ms is the host leg's tail
+# past the card's shadow, 64 us a service [derived]. A router-rank placement at the planned 269 card experts a block
+# takes the card share from 0.525 to 0.740 on the oracle's p300 routes, host slots 134 -> ~73 [derived]. This probe takes
+# that host load without building the rank load: `--probe-host-cut K` runs only the host slots among each token's first
+# K routed slots, so K = 5 leaves ~67 host slots and K = 3 ~40, K = 7 ~94 [derived, slots independent of position under
+# the id-prefix split]. Model: a service's leg 20 + 34 us a slot [fit through 185 us at 4.8 slots, the 20 us intercept
+# assumed], the shadow 121 us a service; K = 5 -> leg ~102 us < shadow -> step ~8.7-9.1 ms -> 110-115 tok/s; K = 7 ->
+# ~134 us, 13 us a service exposed -> ~9.05 ms -> ~110 tok/s; K = 3 -> ~card alone, 113-116. The rank load also moves
+# ~61 slots x 3.34 MB = 204 MB onto the card, +0.14 ms [derived], which this probe does not pay.
+kind: baseline
+question: does the placed Nano's step shrink toward the card's 8.68 ms when the host runs about the slots a router-rank
+  placement would leave it (~73 a token), i.e. is the 1.80 ms exposed host the leg's length or a fixed hand-off latency?
+term: tg tok/s @ n=128 after the 32 bench ids, generate_mistral5 --placed --ctx 4608 --probe-host-cut 5 on
+  /dev/shm/m5real/nano.gguf, RTX 5090, steps 1..128 of the stamped `step` lines, BLOOMERY_STEP_STATS=1 (its 50 us probe
+  read is inside the step, 0.5 %); beside it K = 3 and K = 7 on the same lease for the curve (one load each)
+unit: tok/s
+predict: 106..116
+condition: one decode-measure.sh BLOOMERY_DECODE_ARGS arm per K under the lease with this card; no compute process of
+  another round on the card at each arm's start; the stats lines' host_slots_mean near the derived 67 at K = 5 (else
+  the slot count is the finding, not the rate)
+reason: the rank load needs an id-to-card-row map on the card leg and a rank file per routed layer (a build); this number
+  says whether that build can pay before it is made
+decide-in: build the rank placement for mistral5 (lever a/b): the card leg's id map and the rank file from routes, then
+  a same-lease A/B against the index-order load
+decide-below: the exposed host is the hand-off's latency, not the leg's length: the rank build waits; read the stats
+  lines' gap and straggle terms and go to the hand-off and launch path (lever d)
+decide-above: the step is under the derived card floor: re-read the probe-host-off wall (8.68 ms) and the card's term
+  before crediting it, then build the rank load as in decide-in

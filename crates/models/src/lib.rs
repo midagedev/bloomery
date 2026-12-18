@@ -247,6 +247,12 @@ pub enum Arch {
     /// scaled by YaRN, a SwiGLU block) as an encoder, every position attending every other, read at
     /// a request's readout tokens. No program runs it yet.
     NemotronDecision,
+    /// Mistral 5 (Nano "NemoChonk"): blocks of a Gated DeltaProduct mixer ([`DeltaKind::Gdp`]) or a
+    /// multi-query attention over the keys an FP8 indexer lists ([`Selector::StreamTopK`]), each
+    /// with no feed-forward part, a dense squared-ReLU block or latent routed experts beside a
+    /// shared expert, all activations the tanh-clamped square ([`Act::ReluSqrClamp`]), on a wide
+    /// residual of several streams ([`Residual::Wide`]). Its program is `crates/gpu-mistral5`.
+    Mistral5,
 }
 
 impl Arch {
@@ -284,6 +290,7 @@ impl Arch {
             Arch::Ernie55 => "ernie5_5",
             Arch::Ergo => "ergo",
             Arch::NemotronDecision => "mistral3",
+            Arch::Mistral5 => "mistral5",
         }
     }
 }
@@ -773,6 +780,10 @@ pub enum DeltaKind {
     /// by `sigmoid(ssm_g x)`. The write gate is `sigmoid(ssm_beta x)`, unscaled. `gate` is how
     /// the decay is made.
     KdaFullGate { gate: KdaGate },
+    /// Gated DeltaProduct (Mistral 5): `steps` delta-rule updates a token, each with its own key,
+    /// value and write strength, under one per-head decay `-exp(A_log)·softplus(x + dt_bias)`; a
+    /// conv per q, k and v; the heads' output RMS-normed per head and gated by `silu(z)`.
+    Gdp { steps: u32 },
 }
 
 /// How a KDA layer's decay gate is made.
@@ -990,6 +1001,9 @@ pub enum Act {
     /// `situ`: `gate_beta·tanh(g/gate_beta)·sigmoid(g) · value_beta·tanh(u/value_beta)`; both
     /// betas are above 0 and finite.
     Situ { gate_beta: f32, value_beta: f32 },
+    /// `relu(scale·tanh(x/scale))^2`, with no gate: the squared ReLU of the input soft-clamped to
+    /// `±scale` (Mistral 5's `clamped_relu2`); `scale` is above 0 and finite.
+    ReluSqrClamp { scale: f32 },
 }
 
 impl Act {
@@ -1003,6 +1017,7 @@ impl Act {
             Act::GeGlu => "GELU GLU",
             Act::SwigluOai { .. } => "swigluoai",
             Act::Situ { .. } => "situ",
+            Act::ReluSqrClamp { .. } => "clamped squared ReLU",
         }
     }
 
@@ -1022,6 +1037,13 @@ impl Act {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Residual {
     Plain,
+    /// A wide residual of `streams` rows a token (Mistral 5's): each sublayer reads one row as the
+    /// softmax of its `read_logit` over the streams, normed, and writes its output back into every
+    /// stream through its `write_logit` and a per-stream retention `sigmoid(retention_logit)`
+    /// bounded by the model's `max_forget`; the readout reads the streams once more.
+    Wide {
+        streams: u32,
+    },
     /// The owning spec's [`HcSpec`].
     Hc,
     /// Per-channel α·stream + β·branch (`attn_resid_alpha`/`beta`,

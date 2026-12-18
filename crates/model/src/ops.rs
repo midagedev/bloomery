@@ -716,6 +716,9 @@ pub enum GroupInput<'a> {
     /// (`up`) — `relu(up)²` feeds the pair's weight: the ungated expert form
     /// ([`ExpertForm::Relu2`]), whose layer holds no gate stack.
     Relu2(&'a Tensor2),
+    /// (`up`, `scale`) — `relu(scale·tanh(up/scale))²` feeds the pair's weight
+    /// ([`ExpertForm::Relu2Clamp`]), whose layer holds no gate stack.
+    Relu2Clamp(&'a Tensor2, f32),
 }
 
 /// The combine a [`GroupInput::Swiglu`], [`GroupInput::SwigluClamp`],
@@ -752,6 +755,8 @@ enum InputCombine<'a> {
     },
     /// `relu(up)²`.
     Relu2 { up: &'a Tensor2 },
+    /// `relu(scale·tanh(up/scale))²`.
+    Relu2Clamp { up: &'a Tensor2, scale: f32 },
 }
 
 impl InputCombine<'_> {
@@ -777,6 +782,7 @@ impl InputCombine<'_> {
                 linear_beta,
             } => situ_into(&gate.data, &up.data, *beta, *linear_beta, out),
             InputCombine::Relu2 { up } => relu2_into(&up.data, out),
+            InputCombine::Relu2Clamp { up, scale } => relu2_clamp_into(&up.data, *scale, out),
         }
     }
 
@@ -802,6 +808,7 @@ impl InputCombine<'_> {
                 linear_beta,
             } => situ_into(gate.col(t), up.col(t), *beta, *linear_beta, out),
             InputCombine::Relu2 { up } => relu2_into(up.col(t), out),
+            InputCombine::Relu2Clamp { up, scale } => relu2_clamp_into(up.col(t), *scale, out),
         }
     }
 
@@ -813,6 +820,7 @@ impl InputCombine<'_> {
             | InputCombine::SwigluOai { .. }
             | InputCombine::Situ { .. } => "swiglu",
             InputCombine::Relu2 { .. } => "relu2",
+            InputCombine::Relu2Clamp { .. } => "relu2_clamp",
         }
     }
 }
@@ -829,7 +837,7 @@ impl<'a> GroupInput<'a> {
             | GroupInput::SwigluGateFirst(gate, _, _)
             | GroupInput::SwigluOai(gate, _, _, _)
             | GroupInput::Situ(gate, _, _, _) => gate.view(),
-            GroupInput::Relu2(up) => up.view(),
+            GroupInput::Relu2(up) | GroupInput::Relu2Clamp(up, _) => up.view(),
         }
     }
 
@@ -877,6 +885,7 @@ impl<'a> GroupInput<'a> {
                 linear_beta,
             }),
             GroupInput::Relu2(up) => Some(InputCombine::Relu2 { up }),
+            GroupInput::Relu2Clamp(up, scale) => Some(InputCombine::Relu2Clamp { up, scale }),
         }
     }
 }
@@ -2461,6 +2470,22 @@ fn situ_into(gate: &[f32], up: &[f32], beta: f32, linear_beta: f32, out: &mut [f
 /// the caller. A NaN or an infinity in `up` is refused by name after the loop
 /// (the `max` would turn a NaN, and a negative infinity, into zero before the
 /// quantizer could see it); the loop itself carries no branch.
+/// `relu(scale·tanh(u/scale))²` of each `up` value into `out` (Mistral 5's `clamped_relu2`, the
+/// host reference's `model::arch::mistral5::moe::clamped_relu2` value for value); a non-finite
+/// input panics by name, as [`relu2_into`]'s does.
+fn relu2_clamp_into(up: &[f32], scale: f32, out: &mut [f32]) {
+    let mut invalid = false;
+    for (o, &u) in out.iter_mut().zip(up) {
+        invalid |= !u.is_finite();
+        let r = (scale * (u / scale).tanh()).max(0.0);
+        *o = r * r;
+    }
+    if invalid {
+        let bad = up.iter().find(|u| !u.is_finite());
+        panic!("relu2_clamp: non-finite activation value {bad:?}");
+    }
+}
+
 fn relu2_into(up: &[f32], out: &mut [f32]) {
     let mut invalid = false;
     for (o, &u) in out.iter_mut().zip(up) {
@@ -2493,7 +2518,7 @@ fn combine_timed(combine: InputCombine<'_>) -> (Tensor2, u64) {
         | InputCombine::SwigluGateFirst { gate, .. }
         | InputCombine::SwigluOai { gate, .. }
         | InputCombine::Situ { gate, .. } => (gate.ne0, gate.ne1),
-        InputCombine::Relu2 { up } => (up.ne0, up.ne1),
+        InputCombine::Relu2 { up } | InputCombine::Relu2Clamp { up, .. } => (up.ne0, up.ne1),
     };
     let mut out = Tensor2::scratch(rows, cols);
     combine.write_par(&mut out.data);
@@ -5480,6 +5505,10 @@ pub enum ExpertForm {
     /// ([`relu2_into`]). A layer of this form holds no gate stack, and the
     /// union reads its up where the gated form reads the gate and the up.
     Relu2,
+    /// Ungated tanh-clamped relu²: `[up, down]`, the combine `relu(scale·tanh(up·x/scale))²`
+    /// ([`relu2_clamp_into`], `scale` finite and above 0): Mistral 5's routed experts. Its
+    /// stacks and passes are [`ExpertForm::Relu2`]'s; only the combine differs.
+    Relu2Clamp { scale: f32 },
 }
 
 /// How an activated routed expert enters its down projection.
@@ -5537,6 +5566,7 @@ impl ExpertForm {
             ExpertForm::GatedOai { alpha, limit } => swiglu_oai_into(gate, up, alpha, limit, out),
             ExpertForm::Situ { beta, linear_beta } => situ_into(gate, up, beta, linear_beta, out),
             ExpertForm::Relu2 => relu2_into(up, out),
+            ExpertForm::Relu2Clamp { scale } => relu2_clamp_into(up, scale, out),
         }
     }
 }
@@ -6129,6 +6159,10 @@ impl CombineRows<'_> {
                 let up = &self.gu[q * self.ff..][..self.ff];
                 relu2_into(up, par);
             }
+            ExpertForm::Relu2Clamp { scale } => {
+                let up = &self.gu[q * self.ff..][..self.ff];
+                relu2_clamp_into(up, scale, par);
+            }
         }
     }
 }
@@ -6708,7 +6742,7 @@ impl<'c, 'w> UnionCall<'c, 'w> {
             | ExpertForm::GatedGateFirst { .. }
             | ExpertForm::GatedOai { .. }
             | ExpertForm::Situ { .. } => 2 * cells,
-            ExpertForm::Relu2 => cells,
+            ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => cells,
         }
     }
 
@@ -6988,7 +7022,9 @@ impl<'c, 'w> UnionCall<'c, 'w> {
             | ExpertForm::Situ { .. } => {
                 (UnionPass::GateUp, "host_gate_up", &[self.gate, self.up][..])
             }
-            ExpertForm::Relu2 => (UnionPass::Up, "host_up", &[self.up][..]),
+            ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => {
+                (UnionPass::Up, "host_up", &[self.up][..])
+            }
         };
         // SAFETY (construction site, referenced by every access): the slabs are
         // the caller's, borrowed for the whole dispatch, each holding the call's
@@ -7692,6 +7728,26 @@ pub fn warm_share(
 
 #[cfg(test)]
 mod tests {
+
+    /// `relu2_clamp_into` is Mistral 5's `clamped_relu2` value for value (the host reference's), the
+    /// clamp bites past the scale and a negative input is 0; a non-finite input panics by name.
+    #[test]
+    fn relu2_clamp_is_the_reference_clamp() {
+        let up = [-40.0f32, -1.5, 0.0, 0.25, 3.0, 15.9, 16.0, 40.0, 1.0e4];
+        let mut out = [0.0f32; 9];
+        super::relu2_clamp_into(&up, 16.0, &mut out);
+        for (o, u) in out.iter().zip(up) {
+            let want = crate::arch::mistral5::moe::clamped_relu2(u, 16.0);
+            assert_eq!(o.to_bits(), want.to_bits(), "{u}: {o} vs {want}");
+        }
+        assert_eq!(out[0], 0.0);
+        assert!(out[8] <= 256.0 && out[8] > 255.0, "{}", out[8]);
+        let bad = std::panic::catch_unwind(|| {
+            let mut o = [0.0f32; 1];
+            super::relu2_clamp_into(&[f32::NAN], 16.0, &mut o);
+        });
+        assert!(bad.is_err());
+    }
     use super::{
         ExpertStack, GatedJoin, GroupInput, PostNorm, RowLayout, Tensor2, UnionCall, UnionPlanView,
         UnionStack, Weight, first_non_finite_col, matmul_q, matmul_q_group, matmul_q_group_into,

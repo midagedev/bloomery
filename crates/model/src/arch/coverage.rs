@@ -2442,7 +2442,7 @@ fn check_for(
                 // The Ergo body's rule, the same cut over the common leg's relu² form
                 // ([`relu2_leg_runs`]: MXFP4 in the file's blocks among its types): a layer with a
                 // stack the leg does not read keeps every expert on the host.
-                Some(Program::ErgoBody) => {
+                Some(Program::ErgoBody | Program::Mistral5Body) => {
                     if routed_unrun(t, relu2_leg_runs) {
                         at(t.layer, Need::RoutedFormat(t.ty));
                     }

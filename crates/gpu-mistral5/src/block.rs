@@ -27,7 +27,7 @@
 //! host's rows before the join; nothing else in the block waits on it.
 
 use crate::lin::Lin;
-use crate::moe::{Join, JoinKernels, MoeSpec, N_EXPERT, N_USED};
+use crate::moe::{Join, JoinHosted, JoinKernels, MoeSpec, N_EXPERT, N_USED};
 use crate::wide::{Coef, Read, WideKernels, WideSpec, Write};
 use bloomery_gpu::card_leg::{LegShape, Relu2Bufs, Relu2Leg, Relu2Run, Relu2Stacks};
 use bloomery_gpu::relu2_clamp::Relu2ClampKernels;
@@ -64,9 +64,12 @@ pub struct MoeSites<'a> {
     pub bias: &'a [f32],
     /// `routed_expert_down_proj.weight`, `[latent][dim]`.
     pub down_proj: &'a str,
-    /// The routed stacks `[up, down]`: every expert's `w1` `[ff][latent]` and `w2` `[latent][ff]`,
-    /// resident as the card leg reads them.
+    /// The routed stacks `[up, down]`: the card's experts' `w1` `[ff][latent]` and `w2`
+    /// `[latent][ff]`, resident as the card leg reads them.
     pub experts: [&'a str; 2],
+    /// The experts the card's stacks hold: [`N_EXPERT`] on a whole-card load, the plan's id
+    /// prefix on a placed one (0: no stack on the card, every slot the host tier's).
+    pub n_card: usize,
     /// `routed_expert_norm.weight`, `[latent]`.
     pub norm: &'a [f32],
     /// `routed_expert_up_proj.weight`, `[dim][latent]`.
@@ -152,6 +155,7 @@ struct MoePlan {
     bias: DeviceBuffer<f32>,
     down_proj: String,
     experts: [String; 2],
+    n_card: usize,
     norm: DeviceBuffer<f32>,
     up_proj: String,
     shared: [String; 2],
@@ -384,7 +388,15 @@ impl Program {
                             dense_site(w, s.up_proj, d, moe.latent)?;
                             dense_site(w, s.shared[0], moe.shared_ff, d)?;
                             dense_site(w, s.shared[1], d, moe.shared_ff)?;
-                            Relu2Stacks::of(w, s.experts)?.check(N_EXPERT, shape)?;
+                            if s.n_card > N_EXPERT {
+                                return Err(GpuError::shape(
+                                    WHAT,
+                                    format!("{} card experts of {N_EXPERT}", s.n_card),
+                                ));
+                            }
+                            if s.n_card > 0 {
+                                Relu2Stacks::of(w, s.experts)?.check(s.n_card, shape)?;
+                            }
                             ff_max = ff_max.max(moe.shared_ff);
                             KindPlan::Moe(Box::new(MoePlan {
                                 shortcut: read(&mut coef, "shortcut_norm", s.shortcut)?,
@@ -392,6 +404,7 @@ impl Program {
                                 bias: upload(gpu, "router_biases", s.bias, N_EXPERT)?,
                                 down_proj: s.down_proj.to_owned(),
                                 experts: s.experts.map(str::to_owned),
+                                n_card: s.n_card,
                                 norm: upload(gpu, "routed_expert_norm", s.norm, moe.latent)?,
                                 up_proj: s.up_proj.to_owned(),
                                 shared: s.shared.map(str::to_owned),
@@ -718,16 +731,69 @@ impl Program {
         b: usize,
         n_card: usize,
     ) -> Result<(), GpuError> {
+        self.card_experts(gpu, w, b, None, n_card)
+    }
+
+    /// [`Program::enqueue_card_experts`] of a placed load: the slots whose place in the card's
+    /// stacks (`sel`, written by the host handoff) is below the block's card count, each read at
+    /// that place. Nothing on a block whose experts are all the host tier's. Refused as there,
+    /// and for places of other than this program's rows.
+    pub fn enqueue_card_experts_at(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        b: usize,
+        sel: &DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        if sel.len() < self.m * N_USED {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "block {b}: {} places for {} rows of {N_USED} slots",
+                    sel.len(),
+                    self.m
+                ),
+            ));
+        }
+        let n_card = moe_plan(&self.blocks, b)?.n_card;
+        if n_card == 0 {
+            if self.stage.block != Some(b) || !self.stage.front || self.stage.experts {
+                return Err(order(b, "the card experts once, after the block's front"));
+            }
+            return Ok(());
+        }
+        self.card_experts(gpu, w, b, Some(sel), n_card)
+    }
+
+    /// The card leg over block `b`'s slots whose place (`sel`, or the router's ids) is below
+    /// `n_card`.
+    fn card_experts(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        b: usize,
+        sel: Option<&DeviceBuffer<u32>>,
+        n_card: usize,
+    ) -> Result<(), GpuError> {
         if self.stage.block != Some(b) || !self.stage.front || self.stage.experts {
             return Err(order(b, "the card experts once, after the block's front"));
         }
         let p = moe_plan(&self.blocks, b)?;
+        if n_card > p.n_card {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "block {b}: card experts below {n_card}; its stacks hold {}",
+                    p.n_card
+                ),
+            ));
+        }
         let stacks = Relu2Stacks::of(w, [&p.experts[0], &p.experts[1]])?;
-        let ids = if self.m == 1 {
+        let ids = sel.unwrap_or(if self.m == 1 {
             &self.bufs.one.ids
         } else {
             &self.bufs.ids
-        };
+        });
         let run = Relu2Run {
             layer: b,
             stacks: &stacks,
@@ -899,6 +965,93 @@ impl Program {
         self.pending = Pending::Upd { extra: true, at };
         self.stage.done = true;
         Ok(())
+    }
+
+    /// Enqueue block `b`'s join of a placed load: the card slots at their places (`sel`, below
+    /// the block's card count) and the host tier's weighted sum of the rest (`hsum`, `[m][latent]`)
+    /// summed and normed ([`JoinKernels::enqueue_hosted`]), then the latent up-projection. Two
+    /// launches. Refused out of order, as [`Program::enqueue_join`] is.
+    pub fn enqueue_join_hosted(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        b: usize,
+        (sel, hsum): (&DeviceBuffer<u32>, &DeviceBuffer<f32>),
+    ) -> Result<(), GpuError> {
+        let p = moe_plan(&self.blocks, b)?;
+        let n_card = p.n_card;
+        if self.stage.block != Some(b)
+            || !self.stage.back
+            || self.stage.done
+            || (n_card > 0 && !self.stage.experts)
+        {
+            return Err(order(
+                b,
+                "the join once, after the block's back and its card experts",
+            ));
+        }
+        let m = self.m;
+        let fault = gpu.layer_sink(b)?;
+        let at = self.blocks[b]
+            .ffn
+            .as_ref()
+            .map(|f| f.write)
+            .ok_or_else(|| order(b, "a join of an E block"))?;
+        let weights = if m == 1 {
+            &self.bufs.one.weights
+        } else {
+            &self.bufs.weights
+        };
+        let j = JoinHosted {
+            card: self.bufs.leg.down(),
+            hsum,
+            sel,
+            weights,
+            gain: &p.norm,
+            n_card,
+            latent: self.moe.latent,
+            m,
+            eps: self.moe.eps,
+        };
+        let (sum, normed) = (&mut self.bufs.latent_sum, &mut self.bufs.latent_normed);
+        self.k
+            .join
+            .enqueue_hosted(gpu.stream(), &j, sum, normed, fault)?;
+        self.lin.enqueue(
+            gpu,
+            (w, &p.up_proj),
+            &self.bufs.latent_normed,
+            m,
+            &mut self.bufs.upd,
+        )?;
+        self.pending = Pending::Upd { extra: true, at };
+        self.stage.done = true;
+        Ok(())
+    }
+
+    /// The step's routing of the block whose front ran last (`m` = 1): the ids and the weights
+    /// the host handoff reads.
+    #[must_use]
+    pub fn route_one(&self) -> (&DeviceBuffer<u32>, &DeviceBuffer<f32>) {
+        (&self.bufs.one.ids, &self.bufs.one.weights)
+    }
+
+    /// The latent rows the front's down-projection wrote, `[m][latent]`: the host tier's input.
+    #[must_use]
+    pub fn latent_rows(&self) -> &DeviceBuffer<f32> {
+        &self.bufs.latent
+    }
+
+    /// The latent's width.
+    #[must_use]
+    pub fn latent(&self) -> usize {
+        self.moe.latent
+    }
+
+    /// Block `b`'s card experts (0 on a block without an `E` sublayer).
+    #[must_use]
+    pub fn n_card(&self, b: usize) -> usize {
+        moe_plan(&self.blocks, b).map_or(0, |p| p.n_card)
     }
 
     /// Enqueue block `b` whole with every expert on the card: front, card experts, mixer, back,

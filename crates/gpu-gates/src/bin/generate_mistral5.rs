@@ -3,6 +3,34 @@
 //! token each by the captured graph.
 //!
 //!     generate_mistral5 -m <folder> (--tokens a,b,c | --synthetic P) [-n N] [--ctx C] [--rows R]
+//!     generate_mistral5 -m <folder> --plan --ctx C [--room given|read]
+//!     generate_mistral5 -m <folder> --placed (--tokens a,b,c | --tokens-file F | --synthetic P)
+//!         [-n N] [--ctx C] [--room given|read] [--probe-host-off | --probe-host-cut K]
+//!     generate_mistral5 -m <folder> --write-split <out.gguf>
+//!
+//! `--plan` prints the placement plan of the folder on the card in view at C positions (the common
+//! hybrid planner's, `model::arch::mistral5::place`; `BLOOMERY_CARD_BUDGET` caps the card,
+//! `BLOOMERY_CARD_EXPERTS_CAP` its experts a block, `BLOOMERY_EXPERT_RANK` orders them) and
+//! loads nothing. `--placed` loads by that plan (`Body::open_placed`): the trunk, the head and the
+//! state on the card, each `E` block's experts split between the card and the host tier, the
+//! embedding on the host; its prompt walks as steps. `--room read` plans by the host's available
+//! bytes as read now (the default), `given` by the planner's fixed room.
+//!
+//! `--tokens-file F` reads the prompt's ids from F, decimal numbers apart by anything else.
+//! `--probe-host-off` is a timing probe of a placed load: the host tier runs none of its slots
+//! (`Body::cut_host_slots`), so the step's wall is the card's and the hand-offs'; its ids are not
+//! the model's. `--probe-host-cut K` runs only the host slots among each token's first `K` routed
+//! slots (`K` = 0 is `--probe-host-off`), a probe of the step's wall against the host's share of
+//! the slots; its ids are not the model's either. Under `BLOOMERY_STEP_STATS=1` a placed load reads the host tier around each decode
+//! step and prints the `stat step` and `stat summary` records (`host_stats::print_stats`, the
+//! first four steps warm).
+//!
+//! `--write-split` writes the folder as one GGUF file of the header's tensors and keys (the
+//! `split.*` keys left out): each tensor a folder file holds whole copied as stored, each other
+//! the part source's bytes (`model_hf::part::Checkpoint`), the same bytes a folder load uploads; a
+//! tensor the source scales is refused by name. `-m <file>.gguf` then opens that file: a load
+//! from a file splits a routed stack between the card and the host tier, where a load from the
+//! folder's part source holds every made tensor whole on the card (`bloomery_gpu::parts::OnCard`).
 //!
 //! Defaults: N 32, C the prompt and N rounded up to 256, R 256 (the pass's rows). The folder opens
 //! through the front door (`model_hf::folder::open_untokenized`): a folder carries its tokenizer
@@ -11,6 +39,10 @@
 //! needs. Every step prints one `step <i> <id>` line, so a runner that stamps lines
 //! (`tools/ref/decode-measure.sh` under `BLOOMERY_DECODE_BIN`) reads the rate off them; the footer's
 //! rates are the host wall: a look, not a measurement.
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/gate_card.rs"]
+mod gate_card;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
@@ -40,10 +72,117 @@ fn flag_value(
         .transpose()
 }
 
+/// The folder's header and part source written to `out` as one GGUF file (`--write-split`).
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn write_split(
+    header: &gguf::Split,
+    source: &model_hf::part::Checkpoint,
+    out: &std::path::Path,
+) -> Result<(), bloomery_gpu_gates::GateError> {
+    use gguf::write::{Layout, TensorDecl, Writer};
+    use model::part::{Source, Take};
+    use std::collections::HashMap;
+
+    let t = std::time::Instant::now();
+    let stored = |name: &str| matches!(header.place(name), Some(gguf::Place::File { .. }));
+    let tensors: Vec<gguf::TensorInfo> = header.iter_tensors().map(|(_, t)| t.clone()).collect();
+    let planned = source
+        .plan(|name, _, _| {
+            Ok::<_, String>(if stored(name) {
+                Take::Skip
+            } else {
+                Take::Whole
+            })
+        })
+        .map_err(|e| format!("--write-split: the part source's plan: {e}"))?;
+    let mut made: HashMap<String, model::part::Planned> = planned
+        .into_iter()
+        .map(|p| (p.info.name.clone(), p))
+        .collect();
+    for t in tensors.iter().filter(|t| !stored(&t.name)) {
+        let Some(p) = made.get(&t.name) else {
+            return Err(format!(
+                "--write-split: {} is held by no folder file whole and the part source makes none",
+                t.name
+            )
+            .into());
+        };
+        if p.info.ty != t.ty || p.info.dims != t.dims || p.info.nbytes != t.nbytes {
+            return Err(format!(
+                "--write-split: {}: the header states {} {:?} ({} B), the source makes {} {:?} \
+                 ({} B)",
+                t.name, t.ty, t.dims, t.nbytes, p.info.ty, p.info.dims, p.info.nbytes
+            )
+            .into());
+        }
+    }
+    let kvs: Vec<(String, gguf::Value)> = header
+        .keys()
+        .iter()
+        .filter(|(k, _)| !k.starts_with("split."))
+        .cloned()
+        .collect();
+    let decls = tensors
+        .iter()
+        .map(|t| TensorDecl {
+            name: t.name.clone(),
+            dims: t.dims.clone(),
+            type_id: t.ty.file_id(),
+            nbytes: t.nbytes,
+        })
+        .collect();
+    let layout = Layout::new(&kvs, decls).map_err(|e| format!("--write-split: {e}"))?;
+    let file = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut w = Writer::new(std::io::BufWriter::with_capacity(8 << 20, file), layout)
+        .map_err(|e| format!("--write-split: {e}"))?;
+    let (mut copied, mut wrote_made) = (0u64, 0u64);
+    for t in &tensors {
+        if stored(&t.name) {
+            let bytes = header
+                .data(&t.name)
+                .map_err(|e| format!("--write-split: {}: {e}", t.name))?;
+            w.tensor(&t.name, bytes)
+                .map_err(|e| format!("--write-split: {}: {e}", t.name))?;
+            copied += t.nbytes;
+            continue;
+        }
+        let p = made.remove(&t.name).expect("checked above");
+        let part = source
+            .read(&p)
+            .map_err(|e| format!("--write-split: {}: {e}", t.name))?;
+        if part.scale.is_some() {
+            return Err(format!(
+                "--write-split: {} carries tensor scales, which one GGUF tensor does not hold",
+                t.name
+            )
+            .into());
+        }
+        w.tensor_parts(&t.name, part.spans())
+            .map_err(|e| format!("--write-split: {}: {e}", t.name))?;
+        wrote_made += t.nbytes;
+    }
+    let out_file = w.finish().map_err(|e| format!("--write-split: {e}"))?;
+    out_file
+        .into_inner()
+        .map_err(|e| format!("--write-split: flush: {e}"))?
+        .sync_all()
+        .map_err(|e| format!("--write-split: sync: {e}"))?;
+    println!(
+        "wrote {}: {} tensors, {copied} B copied as stored, {wrote_made} B made by the part \
+         source, {} keys, in {:.1} s",
+        out.display(),
+        tensors.len(),
+        kvs.len(),
+        t.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     use bloomery_gpu::Gpu;
     use bloomery_gpu::folder::Folder;
+    use bloomery_gpu_gates::host_stats::{Probe, print_stats};
     use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
     use model_hf::arch::mistral5::Checkpoint;
     use model_hf::folder::{self, Ask};
@@ -52,32 +191,129 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
 
     const WHAT: &str = "generate_mistral5";
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let known = ["-m", "--tokens", "--synthetic", "-n", "--ctx", "--rows"];
+    let known = [
+        "-m",
+        "--tokens",
+        "--synthetic",
+        "-n",
+        "--ctx",
+        "--rows",
+        "--room",
+        "--write-split",
+        "--tokens-file",
+        "--probe-host-cut",
+    ];
+    let bare = ["--plan", "--placed", "--probe-host-off"];
     let mut words = args.iter();
     while let Some(w) = words.next() {
+        if bare.contains(&w.as_str()) {
+            continue;
+        }
         if !known.contains(&w.as_str()) {
-            return Err(format!("{w}: the flags are {}", known.join(", ")).into());
+            return Err(format!(
+                "{w}: the flags are {} and {}",
+                known.join(", "),
+                bare.join(", ")
+            )
+            .into());
         }
         words.next();
+    }
+    let plan_only = args.iter().any(|a| a == "--plan");
+    let host_cut: Option<usize> = match flag_value(&args, "--probe-host-cut")? {
+        Some(_) if args.iter().any(|a| a == "--probe-host-off") => {
+            return Err("--probe-host-off is --probe-host-cut 0: one of them".into());
+        }
+        Some(k) => Some(k.parse()?),
+        None => args.iter().any(|a| a == "--probe-host-off").then_some(0),
+    };
+    let levers = bloomery_levers::at_main(&[
+        bloomery_levers::CARD_BUDGET,
+        bloomery_levers::CARD_EXPERTS_CAP,
+        bloomery_levers::EXPERT_RANK,
+        bloomery_levers::STEP_STATS,
+    ])?;
+    let placed = args.iter().any(|a| a == "--placed");
+    if plan_only && placed {
+        return Err("--plan loads nothing; --placed loads by the plan: one of them".into());
     }
     let path = flag_value(&args, "-m")?.ok_or("-m <folder> names the checkpoint")?;
     let n: usize = flag_value(&args, "-n")?.map_or(Ok(32), |s| s.parse())?;
     let rows: usize = flag_value(&args, "--rows")?.map_or(Ok(PASS_ROWS), |s| s.parse())?;
     let t = Instant::now();
-    let opened = folder::open_untokenized::<Checkpoint>(Path::new(&path), Ask::default())?;
-    let hp = model::arch::mistral5::hparams::Hparams::read(&opened.header)
+    // A `.gguf` path is a split of the family's header names (no tool writes one of a folder yet:
+    // `prepare` has no tekken reader); anything else a checkpoint folder.
+    let (header, source): (gguf::Split, Option<_>) = if path.ends_with(".gguf") {
+        let split = gguf::Split::open(&path).map_err(|e| format!("open {path}: {e}"))?;
+        (split, None)
+    } else {
+        let opened = folder::open_untokenized::<Checkpoint>(Path::new(&path), Ask::default())?;
+        (opened.header, Some(opened.source))
+    };
+    let hp = model::arch::mistral5::hparams::Hparams::read(&header)
         .map_err(|e| format!("{path}: header: {e}"))?;
+    if let Some(out) = flag_value(&args, "--write-split")? {
+        let Some(source) = &source else {
+            return Err(format!("--write-split writes a folder; {path} is a file").into());
+        };
+        return write_split(&header, source, Path::new(&out));
+    }
     let vocab = hp.n_vocab as u64;
+    let planned = if plan_only || placed {
+        let ctx: usize = match (flag_value(&args, "--ctx")?, plan_only) {
+            (Some(c), _) => c.parse()?,
+            (None, true) => return Err("--plan needs --ctx".into()),
+            (None, false) => 0,
+        };
+        Some((plan_inputs_of(&header, &args)?, ctx))
+    } else {
+        None
+    };
+    if let Some((inputs, ctx)) = &planned
+        && plan_only
+    {
+        let card = gate_card::room()?;
+        let machine = model::placement::workstation::plan_on(card, inputs.model.layers);
+        print_plan(inputs, &machine, *ctx, &levers)?;
+        // How the header holds the first E block's routed stacks: a part source splits a stack
+        // between the card and the host only where the header holds it in place (a stack).
+        if let Some(b) = hp
+            .layout
+            .blocks()
+            .iter()
+            .position(|b| b.ffn == model::arch::mistral5::spec::Ffn::Moe)
+        {
+            let name = model::arch::mistral5::names::block_tensor(
+                b,
+                model::arch::mistral5::names::FFN_DOWN_EXPS,
+            );
+            let held = match header.place(&name) {
+                Some(gguf::Place::File { .. }) => "file run",
+                Some(gguf::Place::Stack { .. }) => "stack in place",
+                Some(gguf::Place::Made) => "made by the part source",
+                None => "not located",
+            };
+            eprintln!("place {name}: {held}");
+        }
+        return Ok(());
+    }
     let prompt: Vec<u32> = match (
         flag_value(&args, "--tokens")?,
+        flag_value(&args, "--tokens-file")?,
         flag_value(&args, "--synthetic")?,
     ) {
-        (Some(ids), None) => ids.split(',').map(str::parse).collect::<Result<_, _>>()?,
-        (None, Some(p)) => {
+        (Some(ids), None, None) => ids.split(',').map(str::parse).collect::<Result<_, _>>()?,
+        (None, Some(f), None) => std::fs::read_to_string(&f)
+            .map_err(|e| format!("--tokens-file {f}: {e}"))?
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|w| !w.is_empty())
+            .map(str::parse)
+            .collect::<Result<_, _>>()?,
+        (None, None, Some(p)) => {
             let p: u64 = p.parse()?;
             (0..p).map(|i| ((7 * i + 3) % vocab) as u32).collect()
         }
-        _ => return Err("one of --tokens and --synthetic".into()),
+        _ => return Err("one of --tokens, --tokens-file and --synthetic".into()),
     };
     if prompt.is_empty() {
         return Err("the prompt is empty".into());
@@ -94,12 +330,37 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         )
         .into());
     }
-    let mut m = Body::open(
-        Gpu::new()?,
-        Folder::new(opened.header, opened.source),
-        ctx,
-        rows,
-    )?;
+    let folder: bloomery_gpu::folder::Model = match source {
+        Some(source) => Folder::new(header, source).into(),
+        None => header.into(),
+    };
+    let mut m = match planned {
+        Some((inputs, _)) => {
+            let card = gate_card::room()?;
+            let machine = model::placement::workstation::plan_on(card, inputs.model.layers);
+            let (plan, host) = print_plan(&inputs, &machine, ctx, &levers)?;
+            let mut m = Body::open_placed(folder, (&plan, &inputs), 0, host, ctx)?;
+            if let Some(k) = host_cut {
+                m.body_parts(WHAT)?.2.cut_host_slots(Some(k))?;
+                println!(
+                    "probe: host slots past each token's first {k} routed slots unrun; the ids are \
+                     not the model's"
+                );
+            }
+            let body = m.body(WHAT)?;
+            println!(
+                "placed: card_experts={:?} hosted_blocks={:?} host_embedding={}",
+                body.card_experts(),
+                body.hosted_blocks(),
+                body.host_embedding()
+            );
+            m
+        }
+        None if host_cut.is_some() => {
+            return Err("--probe-host-off and --probe-host-cut probe a --placed load".into());
+        }
+        None => Body::open(Gpu::new()?, folder, ctx, rows)?,
+    };
     println!(
         "opened {path} on {} in {:.1} s, resident_bytes={}, ctx {ctx}, passes of {rows} rows",
         m.body_parts(WHAT)?.0.device_name()?,
@@ -113,13 +374,31 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     let mut ids = vec![Body::prompt(&mut m, &prompt)?];
     let first = t.elapsed();
     println!("step 0 {}", ids[0]);
+    let stats = levers.step_stats() && m.body(WHAT)?.host_tier().is_some();
+    let probe =
+        |m: &bloomery_gpu::GpuModel<Body>, prev: Option<&Probe>| match m.body(WHAT)?.host_tier() {
+            Some(tier) => Probe::read(tier, m.gpu(), prev),
+            None => Err("a probe of a load with no host tier".into()),
+        };
+    let mut probes = Vec::new();
+    if stats {
+        probes.push(probe(&m, None)?);
+    }
     let t = Instant::now();
     while ids.len() < n {
+        let at = Instant::now();
         let next = m.step(&ids[ids.len() - 1..])?;
+        if stats {
+            let p = probe(&m, probes.last())?.timed(at.elapsed());
+            probes.push(p);
+        }
         println!("step {} {next}", ids.len());
         ids.push(next);
     }
     let steps = t.elapsed();
+    if stats {
+        print_stats(&probes, 4);
+    }
     println!(
         "look: prompt of {} ids in {:.1} ms ({:.0} tok/s), {} steps in {:.1} ms ({:.1} tok/s, host \
          wall, not a measurement)",
@@ -131,4 +410,43 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         (ids.len() - 1) as f64 / steps.as_secs_f64()
     );
     Ok(())
+}
+
+/// The plan inputs of `header` with the host room `--room` names (`read`, the default, or `given`).
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn plan_inputs_of(
+    header: &gguf::Split,
+    args: &[String],
+) -> Result<model::arch::mistral5::place::PlanInputs, bloomery_gpu_gates::GateError> {
+    use model::placement::workstation::{self, HostRead, PLAN_ROOM};
+    let mut inputs = model::arch::mistral5::place::plan_inputs(header)?;
+    inputs.room = match flag_value(args, "--room")?.as_deref().unwrap_or("read") {
+        "read" => workstation::host_available_read()?,
+        "given" => (PLAN_ROOM, HostRead::Given),
+        other => return Err(format!("--room is read or given, got {other:?}").into()),
+    };
+    Ok(inputs)
+}
+
+/// The plan of `inputs` on `machine` at `ctx` positions under the card budget lever, printed (the
+/// plan record, the needs and the card's experts a block), with the host levers a load takes.
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn print_plan<'a>(
+    inputs: &'a model::arch::mistral5::place::PlanInputs,
+    machine: &'a model::placement::Machine,
+    ctx: usize,
+    levers: &bloomery_levers::Levers,
+) -> Result<(model::placement::Plan<'a>, bloomery_levers::HostCfg), bloomery_gpu_gates::GateError> {
+    use bloomery_gpu_gates::{need, record};
+    let place = model::placement::PlanLevers::from_levers(levers)?;
+    let plan = inputs.plan(machine, u64::try_from(ctx)?, &place)?;
+    record::plan("mistral5", machine, &plan).eprint();
+    need::print(&plan, 0, 0, true)?;
+    let card: u64 = plan.n_l.iter().sum();
+    eprintln!(
+        "plan card_experts_per_block={:?} card_experts={card} host_experts={} nvme_bytes={} \
+         host_room={} prompt_reserve={} ctx={ctx}",
+        plan.n_l, plan.host.experts, plan.nvme_bytes, inputs.room.0, inputs.prompt_reserve
+    );
+    Ok((plan, levers.host()))
 }

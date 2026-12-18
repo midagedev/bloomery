@@ -199,6 +199,9 @@ pub enum Need {
     DenseSwigluGateFirst { ff: u32 },
     /// A dense squared-ReLU layer of `ff` values, with no gate.
     ReluSqr { ff: u32 },
+    /// A dense layer of `ff` values of the tanh-clamped square ([`Act::ReluSqrClamp`]), with no
+    /// gate.
+    ReluSqrClamp { ff: u32 },
     /// A dense GELU GLU layer of `ff` values.
     GeGlu { ff: u32 },
     /// A dense layer of `ff` values of an activation with a clamped gate and
@@ -249,6 +252,9 @@ pub enum Need {
     /// Gated-residual hyper-connections of `streams` streams through a
     /// `rank`-value bottleneck.
     HcGated { streams: u32, rank: u32 },
+    /// A wide residual of `streams` rows a token ([`Residual::Wide`]): each sublayer's reader and
+    /// writer over the streams.
+    Wide { streams: u32 },
     /// The trained hyper-connection head.
     HcHead,
     /// The gated-residual hyper-connection head.
@@ -529,6 +535,10 @@ impl fmt::Display for Need {
                         KdaGate::Softplus => f.write_str(", softplus gate"),
                     }
                 }
+                DeltaKind::Gdp { steps } => write!(
+                    f,
+                    "gated delta product: {steps} updates a token, d {d}, {v_heads} heads, conv {conv}"
+                ),
             },
             Need::Router(MoeShape {
                 rule,
@@ -611,6 +621,10 @@ impl fmt::Display for Need {
                 write!(f, "dense gate-first SwiGLU layer: ff {ff}")
             }
             Need::ReluSqr { ff } => write!(f, "squared-ReLU dense layer: ff {ff}"),
+            Need::ReluSqrClamp { ff } => {
+                write!(f, "tanh-clamped squared-ReLU dense layer: ff {ff}")
+            }
+            Need::Wide { streams } => write!(f, "wide residual of {streams} streams"),
             Need::GeGlu { ff } => write!(f, "dense GELU GLU layer: ff {ff}"),
             Need::SwigluOai { ff } => write!(f, "dense swigluoai layer: ff {ff}"),
             Need::Situ { ff } => write!(f, "dense situ layer: ff {ff}"),
@@ -943,6 +957,8 @@ pub fn needs(spec: &ModelSpec) -> Vec<(Need, Option<LayerIdx>)> {
                 // ReLU of a positive width is the block.
                 Act::ReluSqr if *ff > 0 => at(Need::ReluSqr { ff: *ff }),
                 Act::ReluSqr => {}
+                Act::ReluSqrClamp { .. } if *ff > 0 => at(Need::ReluSqrClamp { ff: *ff }),
+                Act::ReluSqrClamp { .. } => {}
                 Act::GeGlu => at(Need::GeGlu { ff: *ff }),
                 Act::SwigluOai { .. } => at(Need::SwigluOai { ff: *ff }),
                 Act::Situ { .. } => at(Need::Situ { ff: *ff }),
@@ -950,6 +966,7 @@ pub fn needs(spec: &ModelSpec) -> Vec<(Need, Option<LayerIdx>)> {
         }
         match layer.residual {
             Residual::Plain => {}
+            Residual::Wide { streams } => at(Need::Wide { streams }),
             // `spec.hc` is None only where no layer is `Hc`.
             Residual::Hc => {
                 if let Some(hc) = spec.hc {

@@ -80,7 +80,8 @@ pub const fn backends(p: Program) -> &'static [Backend] {
         | Program::MistralLarge4Body
         | Program::Hy4Body
         | Program::Ernie55Body
-        | Program::ErgoBody => &[Backend::Cuda],
+        | Program::ErgoBody
+        | Program::Mistral5Body => &[Backend::Cuda],
     }
 }
 

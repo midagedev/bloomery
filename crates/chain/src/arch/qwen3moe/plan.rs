@@ -846,6 +846,11 @@ fn delta_shape(d: &DeltaRule) -> Result<LinearShape, String> {
                 "a Kimi delta rule with a full-width gate, which no kernel here runs".into(),
             );
         }
+        DeltaKind::Gdp { .. } => {
+            return Err(
+                "a gated delta product (Mistral 5's), which crates/gpu-mistral5 runs".into(),
+            );
+        }
     };
     let shape = LinearShape {
         n_k: d.k_heads as usize,

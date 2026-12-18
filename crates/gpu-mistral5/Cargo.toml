@@ -17,3 +17,4 @@ bloomery-gpu = { path = "../gpu" }
 bloomery-gguf = { path = "../gguf" }
 bloomery-levers = { path = "../levers" }
 bloomery-model = { path = "../model" }
+bloomery-runtime = { path = "../runtime" }

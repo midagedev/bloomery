@@ -1,0 +1,103 @@
+//! The measures and the clause ledger the Mistral 5 tap gates share (`gate_mistral5_body` on the cut, `gate_mistral5_real`
+//! on the whole model): the host forward's gate's definitions (`crates/model-hf/tests/mistral5_host.rs`).
+
+use bloomery_gpu_gates::verdict;
+
+/// `max |a - b| / max |b|` and `|a - b|_2 / |b|_2`; rows of two lengths are infinitely apart.
+pub fn rel(a: &[f32], b: &[f32]) -> (f64, f64) {
+    if a.len() != b.len() {
+        return (f64::INFINITY, f64::INFINITY);
+    }
+    let (mut dmax, mut bmax, mut d2, mut b2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        let d = f64::from(x) - f64::from(y);
+        dmax = dmax.max(d.abs());
+        bmax = bmax.max(f64::from(y).abs());
+        d2 += d * d;
+        b2 += f64::from(y) * f64::from(y);
+    }
+    (dmax / bmax.max(1e-30), (d2 / b2.max(1e-30)).sqrt())
+}
+
+pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        ab += f64::from(x) * f64::from(y);
+        aa += f64::from(x) * f64::from(x);
+        bb += f64::from(y) * f64::from(y);
+    }
+    ab / (aa.sqrt() * bb.sqrt())
+}
+
+/// The ids of the 20 largest logits, largest first, ties to the lower id.
+pub fn top20(logits: &[f32]) -> Vec<i32> {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+    order.truncate(20);
+    order.into_iter().map(|i| i as i32).collect()
+}
+
+/// The bits of `a` and `b` equal, and the largest difference.
+pub fn bits(a: &[f32], b: &[f32]) -> (bool, f64) {
+    let same = a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let d = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| f64::from((x - y).abs()))
+        .fold(0.0, f64::max);
+    (same, d)
+}
+
+/// The largest `|a - b|`.
+pub fn max_abs(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() {
+        return f64::INFINITY;
+    }
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| f64::from((x - y).abs()))
+        .fold(0.0, f64::max)
+}
+
+/// The clause ledger.
+#[derive(Default)]
+pub struct Checks {
+    pub failed: usize,
+    pub clauses: usize,
+    pub maxima: std::collections::BTreeMap<String, f64>,
+}
+
+impl Checks {
+    pub fn line(&mut self, name: &str, pass: bool, detail: &str) {
+        self.clauses += 1;
+        if !pass {
+            self.failed += 1;
+        }
+        println!("{name}: {detail} {}", verdict(pass));
+    }
+
+    pub fn max(&mut self, class: &str, v: f64) {
+        let m = self.maxima.entry(class.to_string()).or_insert(0.0);
+        *m = m.max(v);
+    }
+
+    /// A clause `name` with value `v` and band `band` (at most), its class's maximum kept.
+    pub fn band(&mut self, name: &str, class: &str, v: f64, band: f64) -> bool {
+        self.max(class, v);
+        let ok = v <= band;
+        self.line(name, ok, &format!("{v:.3e} (band {band:.2e})"));
+        ok
+    }
+
+    /// The maxima by class, then the count line.
+    pub fn summary(&self, secs: f64) {
+        println!("measured maxima by class:");
+        for (class, v) in &self.maxima {
+            println!("  {class}: {v:.3e}");
+        }
+        println!(
+            "{} clauses, {} failed, {secs:.1} s",
+            self.clauses, self.failed
+        );
+    }
+}

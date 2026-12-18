@@ -42,6 +42,9 @@ pub const DUMPER: &str = "dump_taps-477ab1d23882";
 
 /// The cut's taps on the served path: bf16 streams, MXFP8 activation quantization on (p8, p64, p300).
 pub const CUT: &str = "ref_mistral5_cut";
+/// The whole model on the served path: bf16 streams, MXFP8 activation quantization on (p8, p64, p300, all 72 sublayers and four
+/// teacher-forced steps), which the real-tier gate compares a placed load with.
+pub const REAL_SERVED: &str = "ref_mistral5_real";
 /// The whole model with activation quantization off (p8, p64, p300).
 pub const ACTS_OFF: &str = "ref_mistral5_acts_off";
 /// The whole model with one Householder step a token in place of three (p8, the prompt pass).
@@ -80,10 +83,12 @@ pub static TAPS: Family = Family {
     consumers: &["gate-gpu-mistral5-body"],
 };
 
-/// The whole model's variant and mutant taps, whose sublayers 0..6 the body gate reads.
+/// The whole model's served, variant and mutant taps: the real-tier gate reads them whole, the body gate sublayers 0..6 of the
+/// variants and mutants.
 pub static REAL: Family = Family {
     name: "taps-mistral5-real",
     sets: &[
+        REAL_SERVED,
         ACTS_OFF,
         MUT_GDP_STEPS1,
         MUT_NIBBLE,
@@ -97,7 +102,7 @@ pub static REAL: Family = Family {
     build: Some(Build::Is(DUMPER)),
     runs: Some(real),
     draft_runs: None,
-    consumers: &["gate-gpu-mistral5-body"],
+    consumers: &["gate-gpu-mistral5-body", "gate-gpu-mistral5-real"],
 };
 
 /// The architecture's families, in the order `refset-check` lists them.

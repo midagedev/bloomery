@@ -7,6 +7,9 @@
 //! nothing), while a dense block's feed-forward tensors sit under the `-`'s own index. The
 //! header numbers blocks instead ([`super::names`]).
 
+use super::hparams::Hparams;
+use crate::placement::PlacementError;
+
 /// A block's token mixer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mixer {
@@ -173,6 +176,155 @@ impl Layout {
         }
         n
     }
+}
+
+/// The file `split` read for a plan ([`crate::arch::registry`]'s reader): its typed description
+/// ([`spec_of`]) and every tensor with its role ([`super::roles::classify`]). The chat surface is
+/// the header's own words (`tokenizer.ggml.pre`, `tokenizer.chat_template`) with no parser named:
+/// the chat path reads the folder's tekken vocabulary itself.
+pub fn read(split: &gguf::Split) -> Result<crate::arch::Read, PlacementError> {
+    let hp = Hparams::read(split)?;
+    let tensors = super::roles::classify(split, &hp)?;
+    let text = |key: &str| {
+        split
+            .value(key)
+            .and_then(gguf::Value::as_str)
+            .map(str::to_owned)
+    };
+    let chat = models::ChatSpec {
+        pre: text("tokenizer.ggml.pre").unwrap_or_default(),
+        template: text("tokenizer.chat_template"),
+        tools: None,
+        reasoning: None,
+    };
+    Ok(crate::arch::Read {
+        spec: spec_of(&hp, chat)?,
+        tensors,
+        defaults: Vec::new(),
+        trust: crate::arch::TrustTier::Verified,
+    })
+}
+
+/// A count of the header's as the description's `u32`, refused by name past it.
+fn u(what: &'static str, n: usize) -> Result<u32, PlacementError> {
+    u32::try_from(n).map_err(|_| PlacementError::Tensor {
+        name: what.to_owned(),
+        detail: format!("{n} does not fit the description's u32"),
+    })
+}
+
+/// The typed description of the file `hp` was read from: one layer a block of the header's
+/// ([`Layout::blocks`]), its mixer a Gated DeltaProduct ([`models::DeltaKind::Gdp`]; the state
+/// term sized at the wider of the key and value widths, an upper bound of the body's) or the
+/// multi-query attention over the FP8 indexer's list (no rope: the file is `nope`), its
+/// feed-forward part the dense or the latent routed block in the tanh-clamped square, or none
+/// (a dense block of no width, the description's way of a mixer-only layer), on the wide
+/// residual.
+pub fn spec_of(hp: &Hparams, chat: models::ChatSpec) -> Result<models::ModelSpec, PlacementError> {
+    use models::{
+        Act, DeltaKind, DeltaRule, Gqa, IndexKeys, LayerSpec, Moe, OutGate, Residual, Rope,
+        RopeMode, Router, RouterNorm, Score, Selector, Shared, Source,
+    };
+    let act = Act::ReluSqrClamp {
+        scale: hp.clamp_scale,
+    };
+    let (g, a, m) = (&hp.gdp, &hp.attn, &hp.moe);
+    let mut layers = Vec::with_capacity(hp.layout.blocks().len());
+    for block in hp.layout.blocks() {
+        let mixer = match block.mixer {
+            Mixer::Gdp => models::Mixer::DeltaRule(DeltaRule {
+                kind: DeltaKind::Gdp {
+                    steps: u("gdp.steps", g.steps)?,
+                },
+                k_heads: u("gdp.qk_heads", g.n_qk_heads)?,
+                v_heads: u("gdp.v_heads", g.n_v_heads)?,
+                d: u("gdp.key_length", g.qk_dim.max(g.v_dim))?,
+                conv: u("gdp.conv_kernel", g.conv_kernel)?,
+            }),
+            Mixer::Dsa => models::Mixer::Gqa(Gqa {
+                heads: u("attention.head_count", a.n_head)?,
+                kv_heads: u("attention.head_count_kv", a.n_kv)?,
+                head_dim: u("attention.key_length", a.head_dim)?,
+                value_dim: u("attention.key_length", a.head_dim)?,
+                rope: Rope {
+                    mode: RopeMode::None,
+                    dims: 0,
+                    base: 0.0,
+                    yarn: None,
+                    factors: false,
+                },
+                qk_norm: false,
+                o_norm: false,
+                out_gate: OutGate::None,
+                select: Some(Selector::StreamTopK {
+                    heads: u("indexer.head_count", a.indexer.n_head)?,
+                    d: u("indexer.key_length", a.indexer.dim)?,
+                    k: u("indexer.top_k", a.indexer.top_k)?,
+                    keys: Source::Own(IndexKeys::FromInput {
+                        norm_eps: a.indexer.eps,
+                    }),
+                    list: Source::Own(()),
+                    candidates: None,
+                }),
+                window: None,
+                sinks: false,
+                value_scale: None,
+            }),
+        };
+        let ffn = match block.ffn {
+            Ffn::None => models::Ffn::Dense { ff: 0, act },
+            Ffn::Dense => models::Ffn::Dense {
+                ff: u("feed_forward_length", hp.dense_ff)?,
+                act,
+            },
+            Ffn::Moe => models::Ffn::Moe(Moe {
+                experts: u("expert_count", m.n_expert)?,
+                top_k: u("expert_used_count", m.top_k)?,
+                expert_ff: u("expert_feed_forward_length", m.ff)?,
+                latent: Some(u("expert_latent_length", m.latent)?),
+                pre_exp_norm: false,
+                post_exp_norm: None,
+                sum_norm: true,
+                act,
+                router: Router {
+                    score: Score::Sigmoid,
+                    bias: true,
+                    norm: RouterNorm::SelectedSum,
+                    scale: m.routed_scale,
+                    hash: false,
+                },
+                shared: Some(Shared {
+                    ff: u("expert_shared_feed_forward_length", m.shared_ff)?,
+                    act,
+                    sigmoid_gate: false,
+                    out_norm: None,
+                }),
+            }),
+        };
+        layers.push(LayerSpec {
+            mixer,
+            ffn,
+            residual: Residual::Wide {
+                streams: u("wide.streams", hp.wide.streams)?,
+            },
+            extras: Vec::new(),
+        });
+    }
+    Ok(models::ModelSpec {
+        arch: models::Arch::Mistral5,
+        hidden: u("embedding_length", hp.n_embd)?,
+        vocab: u("vocab_size", hp.n_vocab)?,
+        ctx_train: u("context_length", hp.n_ctx)?,
+        rms_eps: hp.rms_eps,
+        layers,
+        mtp: Vec::new(),
+        hc: None,
+        engram: None,
+        encoder: None,
+        logit_epilogue: None,
+        loop_: None,
+        chat,
+    })
 }
 
 #[cfg(test)]

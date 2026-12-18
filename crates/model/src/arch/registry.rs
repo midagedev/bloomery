@@ -18,8 +18,8 @@ use super::draft::Rule;
 use super::{
     Arch, DEEPSEEK4, GEMMA_EMBEDDING, GEMMA_EMBEDDING2, GLM5_NEXT_LLAMA_CPP, INKLING2_LOOP,
     QWEN35_BODY, Read, deepseek41, draft, ergo, ernie55, flint, gemma_embedding, gemma_embedding2,
-    glm5next, hy4, inkling2, kimi_k3, lfm3, llama, mimo2, minimaxm3, mistrallarge4, musespark,
-    nemotron_decision, nemotron_h, nemotron_h_moe, qwen3moe, qwen35moe, raon1, solar2,
+    glm5next, hy4, inkling2, kimi_k3, lfm3, llama, mimo2, minimaxm3, mistral5, mistrallarge4,
+    musespark, nemotron_decision, nemotron_h, nemotron_h_moe, qwen3moe, qwen35moe, raon1, solar2,
 };
 use crate::placement::PlacementError;
 
@@ -533,11 +533,11 @@ pub static ROWS: &[ArchRow] = &[
     },
     ArchRow {
         // Mistral 5 (NemoChonk Nano): a checkpoint folder the card body (`crates/gpu-mistral5`) opens
-        // through `model_hf::folder` directly; no reader builds its `ModelSpec` yet, so a placement
-        // or coverage read of a `mistral5` file is refused by name.
+        // through `model_hf::folder`; its reader builds the description and the roles a plan reads
+        // (`mistral5::place`). No coverage table names its features yet.
         arch: Some(Arch::Mistral5),
         names: &["mistral5"],
-        read: None,
+        read: Some(mistral5::spec::read),
         draft: None,
         coverage: None,
         fixture: None,

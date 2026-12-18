@@ -499,6 +499,7 @@ mod gate {
                             bias: &h.bias,
                             down_proj: DOWN_PROJ,
                             experts: EXPS,
+                            n_card: bloomery_gpu_mistral5::moe::N_EXPERT,
                             norm: &h.rnorm,
                             up_proj: UP_PROJ,
                             shared: SHARED,
