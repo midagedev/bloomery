@@ -1,0 +1,23 @@
+# Rank default for mistral5 Nano (chonk-mtp, 2026-12-18): the card keeps each routed block's hottest experts by a router
+# rank built from router_picks.npz (29 prompts, 17,606 tokens). The bench text is a pydoc text, so the arm's rank leaves
+# en_pydoc out (28 prompts, 16,874 tokens): the run is out of sample. Paper: leave-one-prompt-out on router_picks gives
+# en_pydoc 59.8 host slots a token at 269 card experts a block (overlap.py). Untimed looks of this tree (probe1, a peer's
+# process on the card and 12-15 busy cores at their starts): id order 137.4 host slots, leg 5.69 ms, step p50 10.05 ms;
+# rank28 46.4 slots, leg 2.78 ms, step p50 8.95 ms. The K-curve (real.md 4) puts a 2.8 ms leg at the card floor (8.56-8.68
+# ms), so the step falls to the floor: (10.0..10.5) / (8.9..9.0) = +11..+17 %.
+kind: ab
+question: does the router_picks rank (without the pydoc prompt) shorten the placed Nano's decode step on the bench text
+  against the id-prefix placement?
+term: decode tok/s @ n=128 after the 32 bench ids, generate_mistral5 --placed --ctx 4608 on /dev/shm/m5mtp/nano.gguf,
+  RTX 5090, steps 1..128 of the stamped `step` lines; arm rank = BLOOMERY_EXPERT_RANK=specs/handoff/mtp/rank28.tsv, arm
+  base unset; (rank - base) / base paired by round
+unit: %
+predict: +11..+17
+rounds: 4
+condition: one binary; the arms alternate base, rank, rank, base, ... in one lease, one decode-measure.sh arm each; no
+  compute process of another round on the card and under 1.5 busy cores at each arm's start (/proc/stat)
+decide-in: make the 29-prompt rank the family's default placement order (a rank shipped in the tree, used when
+  BLOOMERY_EXPERT_RANK is unset and the model's routed layers match it), gates re-run on it
+decide-below: read both arms' stat summaries (host_slots, leg_us): a bench-text share far under the looks' 0.834 means
+  the router_picks prompts miss this text's routes; keep the lever opt-in and report the share
+decide-above: re-check the base arm against the m5real and m5prompt sittings (93.1-100.2 at p32) before crediting it

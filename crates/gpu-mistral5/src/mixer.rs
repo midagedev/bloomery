@@ -19,6 +19,14 @@
 //! before the pass): row `t`'s position, its live key count `n_vis = pos + 1`, its listed count
 //! `min(n_vis, top_k)`, and `top_k`. A captured step reads them where they sit, so one capture
 //! serves every position.
+//!
+//! A draft's verify takes positions back ([`Mixers::rollback`]): a pass that keeps row states
+//! ([`Mixers::set_keep`], armed by [`Mixers::arm_rows`]) has each GDP block's delta store the
+//! state after each of its first rows (`crate::gdp`'s row states), and a take-back to `k` of its
+//! rows copies row `k - 1` into the block's lane. Nothing else holds a position: the conv ring
+//! holds the input of position `p` in slot `p mod RING_ROWS` (a pass of up to `RING_ROWS - 3`
+//! rows leaves the slots a kept position reads untouched), and the attention caches are read only
+//! below the live count, which the next pass's words set.
 
 use crate::gdp::{GDP_V, GdpConvArgs, GdpDeltaArgs, GdpKernels, GdpShape};
 use bloomery_gpu::flash_gqa::{
@@ -90,6 +98,9 @@ pub struct GdpLayer {
     ring: DeviceBuffer<f32>,
     state: DeviceBuffer<f32>,
     lane: DeviceBuffer<u32>,
+    /// The row states a verify keeps (`[keep_max][heads][64][HEAD]`); one value until
+    /// [`Mixers::arm_rows`].
+    rows: DeviceBuffer<f32>,
 }
 
 /// A `*` block's resolved inputs and its cache.
@@ -184,6 +195,10 @@ pub struct Mixers {
     /// `[pos: cap | n_vis: cap | n_sel: cap | top_k | ids: cap | pos0]`, written by the host before
     /// a pass ([`Mixers::words_of`]).
     words: DeviceBuffer<u32>,
+    /// The row states a GDP block's buffer holds ([`Mixers::arm_rows`]); 0 until armed.
+    keep_max: usize,
+    /// The row states the next passes keep ([`Mixers::set_keep`]); 0 for steps and prompts.
+    keep: usize,
 }
 
 /// Where the position words sit in [`Mixers::words`], for a pass of `cap` rows.
@@ -287,6 +302,7 @@ impl Mixers {
                         ring: zeros(gpu, g.ring_len())?,
                         state: zeros(gpu, g.state_len())?,
                         lane: DeviceBuffer::zeroed(stream, 1)?,
+                        rows: zeros(gpu, 1)?,
                     }))
                 }
                 Some(LayerIn::Attn {
@@ -365,7 +381,87 @@ impl Mixers {
             },
             s,
             words: DeviceBuffer::from_host(stream, &words)?,
+            keep_max: 0,
+            keep: 0,
         })
+    }
+
+    /// Give each GDP block room for `keep_max` row states (a verify of up to `keep_max + 1` rows):
+    /// `keep_max · heads · 64 · HEAD` f32s a block. Refused by name past `cap - 1` or past
+    /// `RING_ROWS - 3` (the conv ring's slots a kept position reads, module doc). Load-time only,
+    /// before the step's capture: the captured delta names the buffer it held.
+    pub fn arm_rows(&mut self, gpu: &Gpu, keep_max: usize) -> Result<(), GpuError> {
+        let ring_room = bloomery_gpu::linear::RING_ROWS - (CONV_TAPS - 1);
+        if keep_max == 0 || keep_max >= self.cap || keep_max >= ring_room {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{keep_max} row states: 1 ..= {} (passes of {} rows, a ring of {} slots)",
+                    (self.cap - 1).min(ring_room - 1),
+                    self.cap,
+                    bloomery_gpu::linear::RING_ROWS
+                ),
+            ));
+        }
+        let n = keep_max * self.dims.gdp.state_len();
+        for l in self.layers.iter_mut().flatten() {
+            if let Layer::Gdp(g) = l {
+                g.rows = zeros(gpu, n)?;
+            }
+        }
+        self.keep_max = keep_max;
+        Ok(())
+    }
+
+    /// The row states the next passes keep: `keep` below their rows, at most the armed count
+    /// ([`Mixers::arm_rows`]); 0 keeps none. Refused by name past the armed count.
+    pub fn set_keep(&mut self, keep: usize) -> Result<(), GpuError> {
+        if keep > self.keep_max {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{keep} row states kept; the blocks hold {}", self.keep_max),
+            ));
+        }
+        self.keep = keep;
+        Ok(())
+    }
+
+    /// The row states the next passes keep.
+    #[must_use]
+    pub fn keep(&self) -> usize {
+        self.keep
+    }
+
+    /// Take each GDP block's recurrent state back to the state after row `row` of the last pass,
+    /// which the caller ran keeping at least `row + 1` row states (a verify): one copy of row
+    /// `row` into the lane a block. Refused by name past the armed rows. Asynchronous.
+    pub fn rollback(&mut self, gpu: &Gpu, row: usize) -> Result<(), GpuError> {
+        if row >= self.keep_max {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a take-back to row {row}; the blocks hold {} row states",
+                    self.keep_max
+                ),
+            ));
+        }
+        let n = self.dims.gdp.state_len();
+        for l in self.layers.iter_mut().flatten() {
+            if let Layer::Gdp(g) = l {
+                dtod_2d(
+                    gpu.stream(),
+                    (&g.rows, row * n * 4),
+                    (&mut g.state, 0),
+                    Pitched {
+                        width: n * 4,
+                        rows: 1,
+                        dev_pitch: n * 4,
+                        host_pitch: n * 4,
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Rows a pass takes.
@@ -446,10 +542,12 @@ impl Mixers {
         let mut n = self.words.num_bytes();
         for l in self.layers.iter().flatten() {
             n += match l {
-                Layer::Gdp(g) => [&g.conv_w, &g.dt_bias, &g.ssm_a, &g.gain, &g.ring, &g.state]
-                    .iter()
-                    .map(|b| b.num_bytes())
-                    .sum::<usize>(),
+                Layer::Gdp(g) => [
+                    &g.conv_w, &g.dt_bias, &g.ssm_a, &g.gain, &g.ring, &g.state, &g.rows,
+                ]
+                .iter()
+                .map(|b| b.num_bytes())
+                .sum::<usize>(),
                 Layer::Attn(a) => {
                     a.keys.num_bytes()
                         + a.kq.num_bytes()
@@ -536,6 +634,8 @@ impl Mixers {
                 o: &mut s.o,
                 y: &mut s.yg,
                 state: &mut l.state,
+                keep: self.keep.min(m - 1),
+                rows: &mut l.rows,
             },
         )?;
         cx.lin.enqueue(gpu, (w, &l.w_out), &s.yg, m, y)

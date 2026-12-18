@@ -21,13 +21,22 @@
 //! the logit band. The whole model's taps with activation quantization off (`ref_mistral5_acts_off`, sublayers 0..6, which the cut
 //! reproduces bit for bit) measure how much of the distance is the activation path.
 //!
+//! Drafts: p64's greedy walk of 32 ids as verifies of 2, 4 and 8 rows ([`Body::verify`], the whole-card pass), each taken back
+//! to the rows it earned, against the walk as steps: the ids equal and the step after them bit for bit
+//! (`mistral5_taps::drafted_clauses`, the same clauses as the real tier's).
+//!
 //! FAIL-first: the reference with one defect each (`ref_mistral5_mut_*`: one Householder step, the MXFP4 nibbles swapped, no
 //! retention, the shortcut read after the mixer) must turn a clause red, and so must a dropped state carry between calls (the GDP
-//! state zeroed between the prompt pass and the first step).
+//! state zeroed between the prompt pass and the first step) and a draft's take-back that leaves the GDP state where the verify
+//! left it.
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_taps.rs"]
 mod mistral5_taps;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_drafts.rs"]
+mod mistral5_drafts;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
@@ -56,7 +65,7 @@ mod gate {
     use std::path::Path;
     use std::time::Instant;
 
-    use super::mistral5_taps::{Checks, bits, cosine, max_abs, rel, top20};
+    use super::mistral5_taps::{Checks, bits, cosine, drafted_clauses, max_abs, rel, top20};
 
     pub const NAME: &str = "gate_mistral5_body";
 
@@ -68,6 +77,10 @@ mod gate {
     const STREAMS: usize = 3;
     /// The cut's sublayers (`M-M-M*E`).
     const SUBLAYERS: usize = 7;
+    /// The greedy ids a drafted walk is judged on (the prompt's argmax first).
+    const DRAFT_IDS: usize = 32;
+    /// The drafts a window carries in the drafted walks: verifies of 2, 4 and 8 rows (the most [`Body::verify`] takes).
+    const DRAFT_KS: [usize; 3] = [1, 3, 7];
 
     /// The bands, the host forward's gate's definitions (`mistral5_host.rs` `Bands`), each 1.5 times the card's measured
     /// maximum over p8, p64 and p300, every pass and every sublayer (the gate prints the maxima by class). They sit inside the
@@ -468,6 +481,11 @@ mod gate {
             CTX,
             CAP,
         )?;
+        // The drafted walks' row states, before the first capture (the step's delta names the buffer it holds).
+        {
+            let (gpu, _, body) = model.body_parts(NAME)?;
+            body.arm_verify(gpu, DRAFT_KS[DRAFT_KS.len() - 1] + 1)?;
+        }
         println!(
             "{NAME}: {} loaded in {:.1} s: {} sublayers, resident {} bytes, ctx {CTX}, passes of {CAP} rows",
             taps::MODEL,
@@ -535,6 +553,17 @@ mod gate {
             if prompt == "p8" {
                 p8_free = Some(free);
             }
+        }
+        // Drafts: p64's greedy walk as verifies, against the walk as steps, and the take-back's FAIL-first.
+        {
+            let ids = set.prompt("p64")?.ids("prompt_ids")?;
+            drafted_clauses(
+                &mut ck,
+                &mut model,
+                ("p64", &ids),
+                (DRAFT_IDS, &DRAFT_KS),
+                NAME,
+            )?;
         }
         // The activation path: the card against the whole model's taps with activation quantization off, sublayers 0..6.
         let off = TapSet::named(&taps::REAL, taps::ACTS_OFF)?;
