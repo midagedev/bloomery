@@ -341,6 +341,12 @@ generate_ds41 gqa_flash_seg_mma 0 0
 generate_ds41 gqa_flash_seg_mma_256 0 0
 generate_ds41 gqa_flash_seg_mma_256_p12_sel 0 0
 generate_ds41 gqa_flash_seg_mma_256_p12_sel_q8 0 0
+# PIN(2026-12-18): the five Mistral 5 attention entries (crates/gpu/src/indexer_fp8.rs: m5_index_key_append, m5_indexer_score; crates/gpu/src/flash_gqa.rs: gqa_flash_seg_mma_256_p16_sel, _q8, gqa_kv_append_256_q8): 0/0 measured on this arch (scan of gate_mistral5_attn, ptxas 13.3.73, sm_120a, JIT on an RTX 5090 with CUDA 13.4: spill 0, jit_local 0, depot no).
+generate_ds41 gqa_flash_seg_mma_256_p16_sel 0 0
+generate_ds41 gqa_flash_seg_mma_256_p16_sel_q8 0 0
+generate_ds41 gqa_kv_append_256_q8 0 0
+generate_ds41 m5_index_key_append 0 0
+generate_ds41 m5_indexer_score 0 0
 generate_ds41 gqa_flash_seg_mma_256_p12_sel_seqs 0 0
 generate_ds41 gqa_flash_seg_mma_256_p4 0 0
 generate_ds41 gqa_flash_seg_mma_256_p4_q8 0 0
@@ -543,6 +549,14 @@ generate_ds41 q5_quantize_q8 0 0
 generate_ds41 q5_quantize_q8_rep 0 0
 generate_ds41 q5_quantize_q8_sel 0 0
 generate_ds41 q5_quantize_q8_sel_relu_sqr 0 0
+# PIN(2026-12-18): Mistral 5's four new entries in crates/gpu (relu2_clamp.rs: the clamped relu² quantizer of the card leg and the clamped rows; route_body.rs: the keyed sigmoid router at 512/10 and its pick): 0 spill and 0 JIT local on sm_120a (ptxas 13.3.73, measured on the RTX 5090 at cc 12.0, driver 615.71.09: `generate_ds41 <entry> unpinned spill=0 jit_local=0`, gate-ptx-spill's only reds); the other tables carry the same 0/0 [derived: the quantizer is q5_quantize_q8_sel_relu_sqr's body with a tanh, the router and pick sigmoid_split_512_10's with the key space and the tie rule as arguments], not measured there until a scan on them runs.
+generate_ds41 q5_quantize_q8_sel_clamp_sqr 0 0
+generate_ds41 relu2_clamp_rows 0 0
+generate_ds41 sigmoid_keyed_512_10_pick 0 0
+generate_ds41 sigmoid_keyed_512_10_router 0 0
+# PIN(2026-12-18): Mistral 5's MXFP4 route GEMM (crates/gpu/src/gemm/kernels32.rs: gemm_mxfp4, gemm32's int8 mma over MXFP4 blocks, and relu2_clamp_quant32_sel, the clamped relu² sel quantizer of its up): 0 spill and 0 JIT local on sm_120a (ptxas 13.3.73, measured on the RTX 5090 at cc 12.0, driver 615.71.09: `generate_ds41 <entry> unpinned spill=0 jit_local=0`, gate-ptx-spill's only reds); the other tables carry the same 0/0 [derived: gemm_iq4nl's body with the MXFP4 block decode, relu_sqr_quant32's body with the clamp's tanh and swiglu_quant32_sel's selection], not measured there until a scan on them runs.
+generate_ds41 gemm_mxfp4 0 0
+generate_ds41 relu2_clamp_quant32_sel 0 0
 generate_ds41 q5k_gemv_sel 0 0
 generate_ds41 q5k_gemv_sel_at 0 0
 generate_ds41 q6k_gate_up_sel 0 0
@@ -835,3 +849,11 @@ generate_ds41 qwen35moe_router_logits_bf16_mma 0 0
 generate_ds41 card_slot_expert_norm 0 0
 # PIN(2026-12-09): head_norm_rope_norm_append_ring, the Ergo attention's head norm + NORM-pair rotation + ring append of e2a38f474 (2026-12-05), at 0/0 [measured: as the entries above].
 generate_ds41 head_norm_rope_norm_append_ring 0 0
+# generate_mistral5 (--features mistral5,hf): bloomery-gpu-mistral5's own five entries, scanned one filter each stem (the
+# bloomery-gpu entries it links are generate_ds41's rows). Measured 2026-12-18 on ptxas 13.3.73, sm_120a, JIT on the RTX 5090
+# with driver 615.71.09, each unpinned (FAIL) first, then pinned at its 0/0.
+generate_mistral5 gdp_conv_prep 0 0
+generate_mistral5 gdp_delta 0 0
+generate_mistral5 latent_sum_norm 0 0
+generate_mistral5 latent_sum_norm_hsum 0 0
+generate_mistral5 wide_write_read 0 0

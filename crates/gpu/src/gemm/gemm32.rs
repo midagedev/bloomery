@@ -1,8 +1,8 @@
-//! The 32-value-block GEMM: Q8_0, IQ4_NL, Q5_1 and Q5_0 weights times
+//! The 32-value-block GEMM: Q8_0, IQ4_NL, MXFP4, Q5_1 and Q5_0 weights times
 //! [`GemmAct32`] activations over a route table — one block per (tile,
 //! [`GEMM_BM`]-row slab), as the K-quant family runs, for the weights whose
-//! scales come per 32 values. Seven entries, declared in `kernels32.rs`,
-//! differ only in how the weight bytes reach shared memory, and an eighth
+//! scales come per 32 values. Eight entries, declared in `kernels32.rs`,
+//! differ only in how the weight bytes reach shared memory, and a ninth
 //! only in its store:
 //! - `gemm_q8_0p`: Q8_0 in the q8f32 planes (`qs` u32 words, eight per
 //!   block, and `d` the blocks' f16 bits, `q8f32.rs`'s layout) — the dense
@@ -17,6 +17,13 @@
 //!   16 code bytes whose nibbles index `kvalues_iq4nl`), its codes decoded
 //!   to the table's int8 values and its `d` staged as f32 — the same staged
 //!   row `gemm_q8_0f` fills;
+//! - `gemm_mxfp4`: the file's 17-byte `block_mxfp4` stream (the E8M0 scale
+//!   byte, then 16 code bytes whose nibbles are E2M1 values), its codes
+//!   decoded to `KVALUES_MXFP4`'s int8 values (the doubled E2M1 table,
+//!   `crate::mxfp4::decode_block`) and its scale staged as the f32 `2^(E −
+//!   128)` by ggml's half rule for every byte (`crate::mxfp4::scale_half`) —
+//!   IQ4_NL's staged row with another table and scale, so the same contract:
+//!   `d_w · f32(isum)` is exact, `d_w` a power of two;
 //! - `gemm_q2_0`: the file's 18-byte `block_q2_0` stream (f16 `d`, then 16
 //!   code bytes of four 2-bit codes; 64 values, so each 32-value pair reads its
 //!   half of the block), its codes staged as the signed values `code − 1`
@@ -48,13 +55,14 @@
 //!
 //! Numeric contract, every entry. Per 32-value block `b` of an output
 //! `(slot, row)`: `isum` the exact i32 dot of the weight codes (Q8_0 int8;
-//! IQ4_NL the signed `kvalues_iq4nl` entry of each nibble, |kv| ≤ 127; Q5_1
-//! the unsigned 5-bit code, 0..31; Q5_0 the signed `q − 16`, −16..15) with
-//! the column's int8 codes, one `mma.m16n8k32` (mainline MMQ's Q8_0 way);
-//! `d_w` (and `m_w`) the block's f16 values, exact in f32; `d_a`, `s_a` the
-//! column's block scale and code sum.
+//! IQ4_NL the signed `kvalues_iq4nl` entry of each nibble, |kv| ≤ 127; MXFP4
+//! the doubled E2M1 value of each nibble, |kv| ≤ 12; Q5_1 the unsigned 5-bit
+//! code, 0..31; Q5_0 the signed `q − 16`, −16..15) with the column's int8
+//! codes, one `mma.m16n8k32` (mainline MMQ's Q8_0 way); `d_w` (and `m_w`) the
+//! block's f16 values, exact in f32 (MXFP4's the power of two `2^(E − 128)`);
+//! `d_a`, `s_a` the column's block scale and code sum.
 //! The block enters the f32 accumulator as
-//! `acc = fma(d_a, d_w·f32(isum), acc)` for Q8_0, IQ4_NL and Q5_0 and
+//! `acc = fma(d_a, d_w·f32(isum), acc)` for Q8_0, IQ4_NL, MXFP4 and Q5_0 and
 //! `acc = fma(d_a, fma(m_w, f32(s_a), d_w·f32(isum)), acc)` for Q5_1 —
 //! the value `d_w·d_a·isum + m_w·d_a·s_a` — from `acc = 0`, blocks in
 //! increasing k. That order is a function of K alone: never of the grid,
@@ -185,6 +193,8 @@ pub(super) const Q5_1_BLOCK_WORDS: usize = 6;
 pub(super) const IQ4_NL_BLOCK_BYTES: usize = 18;
 /// Bytes of one `block_q2_0` (64 values, two of the 32-value blocks a stage holds).
 pub(super) const Q2_0_BLOCK_BYTES: usize = 18;
+/// Bytes of one `block_mxfp4`: the E8M0 scale byte and 16 code bytes (32 values).
+pub(super) const MXFP4_BLOCK_BYTES: usize = crate::mxfp4::BLOCK_BYTES;
 
 const _: () = assert!(GEMM32_STEP == 64 && W32_ROW == 16 + 4 && B32_ROW >= 16);
 const _: () = assert!((W32_ROW / 4) % 2 == 1 && (B32_ROW / 4) % 2 == 1);
@@ -199,6 +209,7 @@ const _: () = assert!(
         && Q5_1_BLOCK_WORDS == 6
         && IQ4_NL_BLOCK_BYTES == 18
         && Q2_0_BLOCK_BYTES == 18
+        && MXFP4_BLOCK_BYTES == 17
         && GEMM_THREADS == 256
 );
 // Every staged tile fits a block's static shared memory with room for two
@@ -244,6 +255,24 @@ pub(super) fn iq4_nl_file_block(w: [u32; 5], x: usize) -> (u16, [u32; 8]) {
     let (l2, h2) = iq4_word(win(2));
     let (l3, h3) = iq4_word(win(3));
     ((w[0] as u64 >> o) as u16, [l0, l1, l2, l3, h0, h1, h2, h3])
+}
+
+/// An MXFP4 file block's staged scale and its eight staged code words from the
+/// five words `w` that cover it, the block starting at byte `x` of the stream
+/// (any `x`, a block being 17 bytes: from the word holding byte `x`, five words
+/// reach its last byte and none lies past that byte's word): the scale byte by
+/// ggml's half rule ([`crate::mxfp4::scale_half`], every byte taken), the low
+/// nibbles of the 16 code bytes values `0..16` and the high ones `16..32`, each
+/// decoded to its doubled E2M1 value ([`crate::mxfp4::decode_block`]).
+#[inline(always)]
+pub(super) fn mxfp4_file_block(w: [u32; 5], x: usize) -> (f32, [u32; 8]) {
+    let o = 8 * (x & 3) as u64;
+    let c = o + 8;
+    let win = |i: usize| (((u64::from(w[i + 1]) << 32) | u64::from(w[i])) >> c) as u32;
+    (
+        crate::mxfp4::scale_half(((u64::from(w[0]) >> o) & 0xff) as u32),
+        crate::mxfp4::decode_block([win(0), win(1), win(2), win(3)]),
+    )
 }
 
 /// A Q2_0 file block's `d` bits and the eight staged code words of its
@@ -519,6 +548,26 @@ macro_rules! w32 {
             [0u32; 5]
         }
     }};
+    (@load mxfp4($w:ident), $live:expr, $n:expr, $pv:ident) => {{
+        if $live {
+            let a = MXFP4_BLOCK_BYTES * $n / 4;
+            // SAFETY: the block's 17 bytes end at byte `17n + 16`, inside the
+            // stream (launch contract), and `4a > 17n − 4`, so the fifth word
+            // `a + 4` starts at or before that byte: the five covering words
+            // `a ..= a + 4` are inside `w`.
+            unsafe {
+                [
+                    *$w.get_unchecked(a),
+                    *$w.get_unchecked(a + 1),
+                    *$w.get_unchecked(a + 2),
+                    *$w.get_unchecked(a + 3),
+                    *$w.get_unchecked(a + 4),
+                ]
+            }
+        } else {
+            [0u32; 5]
+        }
+    }};
     (@load q20($w:ident), $live:expr, $n:expr, $pv:ident) => {{
         if $live {
             let a = (Q2_0_BLOCK_BYTES * ($n >> 1)) / 4;
@@ -628,6 +677,25 @@ macro_rules! w32 {
                 *p.add(6) = c[6];
                 *p.add(7) = c[7];
                 *$dst.add(16 + $pj) = half_bits_to_f32(d).to_bits();
+            }
+        }
+    }};
+    (@store mxfp4($w:ident), $raw:ident, $live:expr, $n:expr, $dst:expr, $pj:expr, $pv:ident) => {{
+        if $live {
+            let (d, c) = mxfp4_file_block($raw, MXFP4_BLOCK_BYTES * $n);
+            // SAFETY: the pair's eight code words and its `d` word of its
+            // staged row, which no warp reads before the next barrier.
+            unsafe {
+                let p = $dst.add(8 * $pj);
+                *p = c[0];
+                *p.add(1) = c[1];
+                *p.add(2) = c[2];
+                *p.add(3) = c[3];
+                *p.add(4) = c[4];
+                *p.add(5) = c[5];
+                *p.add(6) = c[6];
+                *p.add(7) = c[7];
+                *$dst.add(16 + $pj) = d.to_bits();
             }
         }
     }};
@@ -1412,6 +1480,11 @@ pub enum Gemm32Weight<'a> {
     /// zero-padded at its end to a whole number of words per row, as the
     /// K-quant stacks are.
     Iq4NlFile(&'a DeviceTensor<u32>),
+    /// The file's `block_mxfp4` stream (17 bytes per 32 values: the E8M0
+    /// scale byte, then 16 code bytes whose nibbles are E2M1 values) as u32
+    /// words, zero-padded at its end to a whole number of words per row, as
+    /// the K-quant stacks are.
+    Mxfp4File(&'a DeviceTensor<u32>),
     /// The file's `block_q2_0` stream (18 bytes per 64 values: f16 `d`, then
     /// 16 code bytes of four 2-bit codes, value `j` the bits `2(j % 4)` of
     /// byte `j / 4`, `code − 1` times `d`) as u32 words, zero-padded at its end
@@ -1534,6 +1607,7 @@ impl Gemm32Launch {
             | Gemm32Weight::Q8_0File(qs)
             | Gemm32Weight::Q5_1File(qs)
             | Gemm32Weight::Iq4NlFile(qs)
+            | Gemm32Weight::Mxfp4File(qs)
             | Gemm32Weight::Q2_0File(qs)
             | Gemm32Weight::Q5_0Packed(qs)
             | Gemm32Weight::Nvfp4Planes(Nvfp4Stack { qs, .. })
@@ -1607,6 +1681,21 @@ impl Gemm32Launch {
                         what,
                         format!(
                             "IQ4_NL rows at K = {k} are {words} words, got {} words over {} \
+                             bytes",
+                            w.cols(),
+                            4 * w.buf().len()
+                        ),
+                    ));
+                }
+            }
+            Gemm32Weight::Mxfp4File(w) => {
+                let bytes = n_rows * MXFP4_BLOCK_BYTES * kb;
+                let words = bytes.div_ceil(4).div_ceil(n_rows);
+                if w.cols() != words || 4 * w.buf().len() < bytes {
+                    return Err(GpuError::shape(
+                        what,
+                        format!(
+                            "MXFP4 rows at K = {k} are {words} words, got {} words over {} \
                              bytes",
                             w.cols(),
                             4 * w.buf().len()
@@ -1843,6 +1932,7 @@ impl Gemm32Kernels {
             Gemm32Weight::Q8_0File(w) => launch!(prepare_gemm_q8_0f, gemm_q8_0f, w.buf()),
             Gemm32Weight::Q5_1File(w) => launch!(prepare_gemm_q5_1, gemm_q5_1, w.buf()),
             Gemm32Weight::Iq4NlFile(w) => launch!(prepare_gemm_iq4nl, gemm_iq4nl, w.buf()),
+            Gemm32Weight::Mxfp4File(w) => launch!(prepare_gemm_mxfp4, gemm_mxfp4, w.buf()),
             Gemm32Weight::Q2_0File(w) => launch!(prepare_gemm_q2_0, gemm_q2_0, w.buf()),
             Gemm32Weight::Q5_0Packed(w) => {
                 let s_words = launch_u32(
@@ -1970,6 +2060,12 @@ impl Gemm32Kernels {
                 return Err(GpuError::shape(
                     what,
                     "MXFP8 planes have no BF16-output entry (`gemm_mxfp8p` stores F32)",
+                ));
+            }
+            Gemm32Weight::Mxfp4File(_) => {
+                return Err(GpuError::shape(
+                    what,
+                    "MXFP4 file blocks have no BF16-output entry (`gemm_mxfp4` stores F32)",
                 ));
             }
         }

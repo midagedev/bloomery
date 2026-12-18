@@ -115,7 +115,7 @@ pub const CARRY_HEAD: usize = chain::linear::CARRY_HEAD;
 ///
 /// `ring` addresses `rows · ch` readable f32s, `c < ch` and `rows > d >= 1`.
 #[inline(always)]
-pub(crate) unsafe fn ring_input(
+pub unsafe fn ring_input(
     ring: *const f32,
     rows: usize,
     p: usize,

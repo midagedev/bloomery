@@ -79,6 +79,8 @@ bloomery-gpu-nemotron-decision = { path = "../gpu-nemotron-decision", optional =
 bloomery-gpu-gemma4a = { path = "../gpu-gemma4a", optional = true }
 # The Mistral Large 4 program, reached only through the `mistrallarge4` feature (its end-to-end gate).
 bloomery-gpu-mistrallarge4 = { path = "../gpu-mistrallarge4", optional = true }
+# The Mistral 5 card blocks, reached only through the `mistral5` feature (their block gate).
+bloomery-gpu-mistral5 = { path = "../gpu-mistral5", optional = true }
 # The Hy4-flash program, reached only through the `hy4` feature (its end-to-end gate).
 bloomery-gpu-hy4 = { path = "../gpu-hy4", optional = true }
 # The ERNIE 5.5 Flash program, reached only through the `ernie55` feature.
@@ -99,6 +101,9 @@ bloomery-verbs = { path = "../verbs", optional = true }
 # Text in and out through the file's own vocabulary: `bloomery-chat` (the `deepseek41`
 # feature) and `generate_qwen3moe --prompt` (the `gpu` feature). Host only.
 bloomery-tokenizer = { path = "../tokenizer", optional = true }
+# `generate_mistral5_image` (the `mistral5-chat` feature): the file's chat template and tekken vocabulary.
+bloomery-jinja = { path = "../jinja", optional = true }
+bloomery-models = { path = "../models", optional = true }
 bloomery-sampler = { path = "../sampler", optional = true }
 # `bloomery-serve-ds41`: the HTTP server's `Engine` over the V4.1 generator (`bind`), and its gate
 # `gate_ds41_serve`, which reads the server's JSON. Reached only through the `deepseek41` feature.
@@ -183,6 +188,12 @@ kimik3 = ["gpu"]
 gemma-embedding2 = ["gpu", "gemma4a", "dep:bloomery-gpu-vision", "dep:bloomery-gpu-gemma-embedding2", "dep:bloomery-serve"]
 gemma4a = ["gpu", "dep:bloomery-gpu-gemma4a", "dep:bloomery-vision"]
 mistrallarge4 = ["gpu", "dep:bloomery-gpu-deepseek41", "dep:bloomery-gpu-mistrallarge4", "bloomery-app/mistrallarge4"]
+# The Mistral 5 card blocks (crates/gpu-mistral5), their gates and its session (serve_seats/mistral5.rs).
+mistral5 = ["gpu", "dep:bloomery-gpu-mistral5", "bloomery-app/mistral5"]
+# --- mistral5-vision (round chonk-vision) ---
+# `generate_mistral5_image`: Mistral 5 with an image and a question in text, which needs the tower, the chat template and the vocabulary.
+mistral5-chat = ["mistral5", "hf", "vision", "dep:bloomery-tokenizer", "dep:bloomery-jinja", "dep:bloomery-models"]
+# --- end mistral5-vision ---
 # The Hy4-flash program and its session (serve_seats/hy4.rs, the e2e and serve gates).
 hy4 = ["gpu", "dep:bloomery-gpu-hy4", "bloomery-app/hy4"]
 # The ERNIE 5.5 Flash program and its session (serve_seats/ernie55.rs, the component, e2e and serve gates).
@@ -595,6 +606,10 @@ name = "gate_musespark_e2e"
 required-features = ["gpu"]
 
 [[bin]]
+name = "gate_mistral5_attn"
+required-features = ["gpu"]
+
+[[bin]]
 name = "gate_mistrallarge4_e2e"
 required-features = ["mistrallarge4"]
 
@@ -753,6 +768,10 @@ required-features = ["gpu"]
 [[bin]]
 name = "gate_linear"
 required-features = ["gpu"]
+
+[[bin]]
+name = "gate_mistral5_gdp"
+required-features = ["mistral5"]
 
 [[bin]]
 name = "gate_qwen3_dspark"
@@ -1245,3 +1264,63 @@ required-features = ["ergo"]
 name = "gate_ergo_serve"
 required-features = ["deepseek41", "ergo"]
 # --- end ergoserve ---
+
+# --- mistral5-block (round chonk-moecard) ---
+# Mistral 5's card blocks against the host reference (`model::arch::mistral5::block`) on seeded weights.
+[[bin]]
+name = "gate_mistral5_block"
+required-features = ["mistral5"]
+# --- end mistral5-block ---
+
+# --- mistral5-body (round chonk-body) ---
+# The whole Mistral 5 model on one card (bloomery-gpu-mistral5's Body) against the reference's frozen taps of the cut fixture
+# (refset taps-mistral5): the prompt pass, four decode steps, the captured graph, teacher-forced routes, FAIL-first on the
+# reference's mutants and a dropped state carry. Fixture tier only.
+[[bin]]
+name = "gate_mistral5_body"
+required-features = ["mistral5", "hf"]
+# gate_mistral5_stream: the Mistral 5 prompt stream's `admit` on the cut written as one GGUF file and placed half on the
+# host: the folder refused under a residency machine, `split` refused in the form refusal, and `admit` against `off`
+# (an admit premise, the bytes an admit moves, the logits within a band). Fixture tier only.
+[[bin]]
+name = "gate_mistral5_stream"
+required-features = ["mistral5", "hf"]
+# generate_mistral5: a Mistral 5 checkpoint folder whole on one card, the prompt as the body's passes and greedy steps by
+# the captured graph, one stamped line a step (the timing runners' BLOOMERY_DECODE_BIN arm).
+[[bin]]
+name = "generate_mistral5"
+required-features = ["mistral5", "hf"]
+# gate_mistral5_real: the whole Mistral 5 Nano placed on one card and the host against the reference's served-path taps
+# (refset taps-mistral5-real, set ref_mistral5_real): free and teacher-forced routes over all 72 sublayers, the reference's
+# greedy ids, the graph against the eager step, split invariance over three card shares, FAIL-first on the reference's
+# mutants and a host tier returning zeros. Real tier only.
+[[bin]]
+name = "gate_mistral5_real"
+required-features = ["mistral5", "hf"]
+# gate_mistral5_serve: the Mistral 5 seat of bloomery-serve on the Nano's folder: the body's checkpoint restore bit for bit
+# (FAIL-first on a skipped restore), then the seat: the shared serve clauses at the checkpoint cut, the body's greedy ids on
+# /completion, a tool call round trip (plain and streamed) and a streamed turn. Real tier only.
+[[bin]]
+name = "gate_mistral5_serve"
+required-features = ["deepseek41", "mistral5", "checkpoint", "mistral5-chat"]
+# --- end mistral5-body ---
+
+# --- mistral5-vision (round chonk-vision) ---
+# gate_mistral5_vision: Mistral 5 Nano's image input against the reference's frozen taps of four images (refset
+# taps-mistral5-vision, set ref_mistral5_vision): the grid and the placement of the image ids, the host preprocessing, the Pixtral
+# tower on the card from the consolidated folder tap by tap, the rows the text model reads, the placed model's logits and greedy
+# ids on the image prompts, and FAIL-first on the reference tower's six mutants and the rows one position late or missing. Real
+# tier only.
+[[bin]]
+name = "gate_mistral5_vision"
+required-features = ["mistral5-chat"]
+# gate_mistral5_media: image rows in the whole-card body's prompt pass (the cut fixture, an identity against the text prompt:
+# the rows are the embedding rows of the ids they replace; FAIL-first: rows one position late, no rows). Fixture tier only.
+[[bin]]
+name = "gate_mistral5_media"
+required-features = ["mistral5", "hf"]
+# generate_mistral5_image: one image and a question through Mistral 5 Nano, greedy, the answer printed.
+[[bin]]
+name = "generate_mistral5_image"
+required-features = ["mistral5-chat"]
+# --- end mistral5-vision ---

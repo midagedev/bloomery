@@ -18,6 +18,7 @@
 //! is open ([`Family::xstream`]); the seat plans the pass beside the ring, the ring's bytes after
 //! the pass's, or without it where the ring leaves the pass no room.
 
+use std::io::{Read, Write};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
@@ -44,10 +45,11 @@ use model::arch::Arch;
 use model::arch::place_hybrid::PlanInputs;
 use model::placement::ctx_ask::DEFAULT_SLOTS;
 use model::placement::workstation::TierBatchBytes;
-use model::placement::{Machine, PlacementError, Plan};
+use model::placement::{Machine, PlacementError, Plan, PlanLevers};
 use runtime::Target as _;
 use runtime::prompt::CallEnd;
 use runtime::width::Mode as WidthMode;
+use serve::StateError;
 use serve::reasoning::ThinkTags;
 use serve::{CacheNote, DraftProps, Drafted, EngineProps, Saved, ServeError};
 #[cfg(feature = "vision")]
@@ -184,6 +186,13 @@ pub trait Family: Sized + 'static {
     /// `BLOOMERY_DRAFT=mtp` ([`Family::mtp`]); the lever is refused by name where this is false.
     const MTP: bool = false;
 
+    /// Whether the seat drafts with its MTP layer when `BLOOMERY_DRAFT` is unset: the model
+    /// [`Family::read_model`] read carries a layer the family drafts with by default. Asked only
+    /// after the read. The default is false: unset runs the plain path.
+    fn mtp_default() -> bool {
+        false
+    }
+
     /// The `load draft=mtp` record of the loaded model `m`, `took` the draft window's open. Asked
     /// only of a family with [`Family::MTP`].
     fn draft_record(_m: &GpuModel<Self::Body>, _took: Duration) -> Result<Record, GateError> {
@@ -227,6 +236,28 @@ pub trait Family: Sized + 'static {
     fn configure(_inputs: &mut PlanInputs<Self::H>, _group: usize) -> Result<(), GateError> {
         Ok(())
     }
+
+    /// The plan levers past the levers' reading ([`Tiered::plan_levers`]): a family that ships an
+    /// order of its experts sets it where the levers name none. The default changes nothing.
+    fn plan_levers(
+        _inputs: &PlanInputs<Self::H>,
+        _levers: &mut PlanLevers,
+    ) -> Result<(), GateError> {
+        Ok(())
+    }
+
+    /// Whether the body runs the common residency machine over its placement. A body that keeps
+    /// every expert where the plan put it for its life says `false`: the seat resolves no word and
+    /// records none ([`Tiered::residency`] `None`), and leaves `BLOOMERY_RESIDENCY` out of its
+    /// [`Family::ACTS_ON`], so a set word is refused by name.
+    const RESIDENCY: bool = true;
+
+    /// Whether an unset `BLOOMERY_RESIDENCY` runs the machine by the common rule
+    /// ([`tiered::residency_pick`]'s serving word, the default). A family whose machine is asked
+    /// for and never a default says `false`: unset records no `residency lever` and the load is
+    /// `off`, as under [`Family::RESIDENCY`] false; a set word runs as given. Read only where
+    /// [`Family::RESIDENCY`].
+    const RESIDENCY_UNSET_RUNS: bool = true;
 
     /// The records the seat prints, registered once at `main`.
     fn register(args: &[String]);
@@ -291,6 +322,78 @@ pub trait Family: Sized + 'static {
         _feeds: &[MediaFeed],
     ) -> Result<u32, GateError> {
         Err(format!("the {} seat takes no image", Self::FAMILY).into())
+    }
+
+    /// The name of the byte form this family's cached states are written in ([`Tiered::CACHE_FORMAT`]);
+    /// a family that names one keeps a prompt cache and takes the slot and cache files through the
+    /// hooks below, and the seat takes `--cache-ram`. `None` (the default): the seat keeps no
+    /// saved state, its cache budget is 0 and every hook below refuses by name.
+    const CACHE_FORMAT: Option<&'static str> = None;
+
+    /// The prompt cache's byte budget ([`Tiered::cache_budget`]), 0 by default: nothing is saved.
+    /// `ram` is `--cache-ram`'s figure in bytes, `pool` the host bytes the residency counted.
+    fn cache_budget(
+        _ram: Option<u64>,
+        _plan: &Plan<'_>,
+        _pool: u64,
+        _slot_ctx: usize,
+        _inputs: &PlanInputs<Self::H>,
+    ) -> Result<u64, GateError> {
+        Ok(0)
+    }
+
+    /// The host bytes a snapshot of the model's sequence would hold, without reading the card
+    /// ([`Seat::snapshot_size`]); `None` (the default) names none.
+    fn snapshot_size(_m: &mut GpuModel<Self::Body>) -> Result<Option<u64>, GateError> {
+        Ok(None)
+    }
+
+    /// The model's sequence state as the prompt cache holds it ([`Seat::snapshot`]): a refusal by
+    /// name, a [`GpuError`] of kind `State` or `Shape`, is the request's. The default refuses.
+    fn snapshot(_m: &mut GpuModel<Self::Body>) -> Result<Arc<dyn Saved>, GateError> {
+        Err(format!("a snapshot: {}", no_cache::<Self>()).into())
+    }
+
+    /// `state`, which [`Family::snapshot`] took of this load, put back on the model after its
+    /// reset ([`Seat::resume`]). The default refuses.
+    fn resume(_m: &mut GpuModel<Self::Body>, _state: &dyn Saved) -> Result<(), GateError> {
+        Err(format!("a resume: {}", no_cache::<Self>()).into())
+    }
+
+    /// The first `n` positions `state` can be cut to put back ([`Seat::resume_prefix`]); the
+    /// positions the model holds after. The default is the whole state's [`Family::resume`].
+    fn resume_prefix(
+        m: &mut GpuModel<Self::Body>,
+        state: &dyn Saved,
+        _n: usize,
+    ) -> Result<usize, GateError> {
+        Self::resume(m, state)?;
+        Ok(state.n_tokens())
+    }
+
+    /// The bytes of a cache file entry held as a state [`Family::resume`] puts back
+    /// ([`Seat::read_saved`]). The default refuses with `Unsupported`.
+    fn read_saved(
+        _m: &mut GpuModel<Self::Body>,
+        _state: Vec<u8>,
+        _n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        Err(StateError::Unsupported("a cache file entry"))
+    }
+
+    /// The model's sequence state written to `out` ([`Seat::save_state`]). The default refuses
+    /// with `Unsupported`.
+    fn save_state(_m: &mut GpuModel<Self::Body>, _out: &mut dyn Write) -> Result<u64, StateError> {
+        Err(StateError::Unsupported("slot save/restore"))
+    }
+
+    /// The state [`Family::save_state`] wrote, read from `input` and put into the model
+    /// ([`Seat::restore_state`]); the positions restored. The default refuses with `Unsupported`.
+    fn restore_state(
+        _m: &mut GpuModel<Self::Body>,
+        _input: &mut dyn Read,
+    ) -> Result<usize, StateError> {
+        Err(StateError::Unsupported("slot save/restore"))
     }
 }
 
@@ -460,12 +563,16 @@ impl<F: Family> Log<F> {
 }
 
 /// `BLOOMERY_DRAFT` as a hybrid seat reads it: `mtp` (with the width mode `BLOOMERY_MTP_WIDTH`
-/// names) drafts with the file's MTP layer, `off` and unset run the plain path; any other word, and
-/// `mtp` on a family with no MTP layer, are refused by name.
+/// names) drafts with the file's MTP layer, `off` runs the plain path, and unset drafts where the
+/// family drafts by default ([`Family::mtp_default`]), else runs the plain path; any other word,
+/// and `mtp` on a family with no MTP layer, are refused by name.
 fn mtp_asked<F: Family>() -> Result<Option<WidthMode>, GateError> {
     let levers = Levers::from_env().map_err(|e| e.to_string())?;
     match levers.draft_word(&[DraftWord::Mtp, DraftWord::Off]) {
         Ok(Some(DraftWord::Mtp)) if F::MTP => Ok(Some(
+            WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
+        )),
+        Ok(None) if F::MTP && F::mtp_default() => Ok(Some(
             WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
         )),
         Ok(Some(DraftWord::Mtp)) => Err(format!(
@@ -513,8 +620,8 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
     let mtp = mtp_asked::<F>()?;
     if mtp.is_some() && a.slots.get() != 1 {
         return Err(format!(
-            "BLOOMERY_DRAFT=mtp on the {} seat drafts one slot: --parallel {} is refused \
-             (--parallel 1)",
+            "the MTP draft (BLOOMERY_DRAFT=mtp, or unset where the {} seat drafts by default) \
+             drafts one slot: --parallel {} is refused (--parallel 1, or BLOOMERY_DRAFT=off)",
             F::FAMILY,
             a.slots
         )
@@ -799,7 +906,19 @@ impl<F: Family> Seat for Hybrid<F> {
     }
 
     fn drafts_sampled(&self) -> bool {
-        self.drafted.as_ref().is_some_and(|d| d.drafts())
+        self.drafted.as_ref().is_some_and(|d| d.drafts_sampled())
+    }
+
+    /// The draft's declaration ([`SeatDraft::steps_answer_tail`]); false on the plain path.
+    fn steps_answer_tail(&self) -> bool {
+        self.drafted.as_ref().is_some_and(|d| d.steps_answer_tail())
+    }
+
+    /// Told to the draft ([`SeatDraft::answer_ends`]); nothing on the plain path.
+    fn answer_ends(&mut self, ids: &[u32]) {
+        if let Some(d) = self.drafted.as_mut() {
+            d.answer_ends(ids);
+        }
     }
 
     fn pass(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, GateError> {
@@ -858,8 +977,12 @@ impl<F: Family> Seat for Hybrid<F> {
         }
     }
 
-    /// `/props`' `engine.draft` under a draft: the target file, whose next-token layer it is.
+    /// `/props`' `engine.draft` under a draft: the target file, whose next-token layer it is, and
+    /// whether a request that samples drafts too (`sampled`, [`SeatDraft::drafts_sampled`]).
     fn props(&self, mut p: EngineProps) -> EngineProps {
+        if let Some(d) = &self.drafted {
+            p.draft_sampled = Some(d.drafts_sampled());
+        }
         if self.drafted.is_some() {
             p.draft = Some(DraftProps {
                 model: self.path.file_name().map_or_else(
@@ -892,13 +1015,48 @@ impl<F: Family> Seat for Hybrid<F> {
         Vec::new()
     }
 
-    /// Never asked: the seat's prompt cache budget is 0.
-    fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
-        Err(format!("a snapshot: {}", no_cache::<F>()).into())
+    /// The family's host bytes of a snapshot ([`Family::snapshot_size`]); none under a draft.
+    fn snapshot_size(&mut self) -> Result<Option<u64>, GateError> {
+        if self.drafted.is_some() {
+            return Ok(None);
+        }
+        F::snapshot_size(self.s.model_mut())
     }
 
-    fn resume(&mut self, _state: &dyn Saved) -> Result<(), GateError> {
-        Err(format!("a resume: {}", no_cache::<F>()).into())
+    /// The family's sequence state ([`Family::snapshot`]), refused by name under a draft (whose
+    /// store the state does not carry); a family with no prompt cache never reaches it (budget 0).
+    fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
+        self.no_draft("a snapshot")?;
+        F::snapshot(self.s.model_mut())
+    }
+
+    fn resume(&mut self, state: &dyn Saved) -> Result<(), GateError> {
+        self.no_draft("a resume")?;
+        F::resume(self.s.model_mut(), state)
+    }
+
+    fn resume_prefix(&mut self, state: &dyn Saved, n: usize) -> Result<usize, GateError> {
+        self.no_draft("a resume")?;
+        F::resume_prefix(self.s.model_mut(), state, n)
+    }
+
+    fn read_saved(
+        &mut self,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        self.no_draft("a cache file entry").map_err(draft_refusal)?;
+        F::read_saved(self.s.model_mut(), state, n_tokens)
+    }
+
+    fn save_state(&mut self, out: &mut dyn Write) -> Result<u64, StateError> {
+        self.no_draft("a slot save").map_err(draft_refusal)?;
+        F::save_state(self.s.model_mut(), out)
+    }
+
+    fn restore_state(&mut self, input: &mut dyn Read) -> Result<usize, StateError> {
+        self.no_draft("a slot restore").map_err(draft_refusal)?;
+        F::restore_state(self.s.model_mut(), input)
     }
 
     /// Whether the seat counts its rounds of several slots and prints its `stat step` records:
@@ -925,6 +1083,32 @@ fn no_cache<F: Family>() -> String {
     format!("the {} seat runs no prompt cache", F::FAMILY)
 }
 
+impl<F: Family> Hybrid<F> {
+    /// Refused by name under `BLOOMERY_DRAFT=mtp`: a sequence state does not carry the draft's
+    /// store, so a state taken or put back beside a draft would leave it standing elsewhere. A
+    /// family with no cache format is the family's own refusal's ([`Family::snapshot`] and the
+    /// other hooks refuse by name), so its drafted seat answers as it always has.
+    fn no_draft(&self, what: &str) -> Result<(), GateError> {
+        if F::CACHE_FORMAT.is_some() && self.drafted.is_some() {
+            return Err(GpuError::shape(
+                F::NAME,
+                format!(
+                    "{what} under BLOOMERY_DRAFT=mtp: the {} seat's state does not carry the \
+                     draft's store",
+                    F::FAMILY
+                ),
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// A refusal of [`Hybrid::no_draft`] as the slot and cache files carry it: the request's.
+fn draft_refusal(e: GateError) -> StateError {
+    StateError::Format(e.to_string())
+}
+
 impl<F: Family> Tiered for Hybrid<F> {
     type H = F::H;
     type Flags = Flags<F>;
@@ -936,6 +1120,7 @@ impl<F: Family> Tiered for Hybrid<F> {
     const FAMILY: &'static str = F::FAMILY;
     const SERVES: &'static str = F::SERVES;
     const TIER_RULE: TierRule = F::TIER_RULE;
+    const CACHE_FORMAT: Option<&'static str> = F::CACHE_FORMAT;
     const RESIDENT: bool = <<F::Body as Batch>::Sequences as SequenceSlots<F::Body>>::RESIDENT;
     const ONE_PASS: bool = false;
 
@@ -986,6 +1171,9 @@ impl<F: Family> Tiered for Hybrid<F> {
         place: Place,
         plan: &Plan<'_>,
     ) -> Result<Option<ResidencyPick>, GateError> {
+        if !F::RESIDENCY || (!F::RESIDENCY_UNSET_RUNS && levers.residency().is_none()) {
+            return Ok(None);
+        }
         let steps = Self::prefill_steps(flags);
         tiered::residency_pick(levers, place, plan, steps, Self::UNHOSTED_POOL).map(Some)
     }
@@ -993,6 +1181,10 @@ impl<F: Family> Tiered for Hybrid<F> {
     /// `--prefill pass|steps`, for a family whose body has a prompt pass; any other word, and the
     /// flag on a family with none, refused by name.
     fn flags(flag: &str, value: &str, out: &mut Flags<F>) -> Result<bool, GateError> {
+        // A family that keeps a prompt cache takes `--cache-ram`, the common parser's to hold.
+        if F::CACHE_FORMAT.is_some() && tiered::takes_cache_ram(flag) {
+            return Ok(true);
+        }
         if flag != "--prefill" {
             // The image flags are llama-server's, each with a value: the shared parser hands a
             // flag its next argument, so `--no-mmproj` (valueless) is an unknown argument here.
@@ -1010,6 +1202,18 @@ impl<F: Family> Tiered for Hybrid<F> {
             other => return Err(format!("--prefill is pass or steps, not {other}").into()),
         });
         Ok(true)
+    }
+
+    /// The family's prompt-cache budget ([`Family::cache_budget`]), 0 for a family with none.
+    fn cache_budget(
+        _flags: &Flags<F>,
+        ram: Option<u64>,
+        plan: &Plan<'_>,
+        pool: u64,
+        slot_ctx: usize,
+        inputs: &PlanInputs<F::H>,
+    ) -> Result<u64, GateError> {
+        F::cache_budget(ram, plan, pool, slot_ctx, inputs)
     }
 
     /// The family's pass at `ctx` ([`Family::pass`]), its open kept in `flags` for the engine
@@ -1078,6 +1282,10 @@ impl<F: Family> Tiered for Hybrid<F> {
 
     fn listening() -> Record {
         F::listening()
+    }
+
+    fn plan_levers(inputs: &PlanInputs<F::H>, levers: &mut PlanLevers) -> Result<(), GateError> {
+        F::plan_levers(inputs, levers)
     }
 
     fn open(a: Open<Self::Flags>) -> Result<Self, GateError> {

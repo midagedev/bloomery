@@ -70,6 +70,9 @@ pub enum ResidualKind {
     /// The plain stream scaled per channel before each sub-layer's weight-normed output joins it
     /// (`models::Residual::Gated`, Ergo's).
     Gated,
+    /// Several streams a token, each sub-layer reading one row off them and writing its output
+    /// back into each (`models::Residual::Wide`, Mistral 5's).
+    Wide,
 }
 
 /// One layer's sub-layer programs.
@@ -107,6 +110,7 @@ impl Layer {
                     panic!("an AttnResMix layer runs in no program yet")
                 }
                 Residual::Gated { .. } => ResidualKind::Gated,
+                Residual::Wide { .. } => ResidualKind::Wide,
             },
         }
     }

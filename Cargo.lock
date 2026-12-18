@@ -86,6 +86,7 @@ dependencies = [
  "bloomery-gpu-hy4",
  "bloomery-gpu-mimo2",
  "bloomery-gpu-minimaxm3",
+ "bloomery-gpu-mistral5",
  "bloomery-gpu-mistrallarge4",
  "bloomery-gpu-solar2",
  "bloomery-levers",
@@ -267,14 +268,17 @@ dependencies = [
  "bloomery-gpu-hy4",
  "bloomery-gpu-mimo2",
  "bloomery-gpu-minimaxm3",
+ "bloomery-gpu-mistral5",
  "bloomery-gpu-mistrallarge4",
  "bloomery-gpu-nemotron-decision",
  "bloomery-gpu-solar2",
  "bloomery-gpu-vision",
  "bloomery-hf",
+ "bloomery-jinja",
  "bloomery-levers",
  "bloomery-model",
  "bloomery-model-hf",
+ "bloomery-models",
  "bloomery-os",
  "bloomery-qdot",
  "bloomery-quantize",
@@ -375,6 +379,22 @@ dependencies = [
  "bloomery-levers",
  "bloomery-model",
  "bloomery-models",
+ "bloomery-runtime",
+ "cuda-core",
+ "cuda-device",
+ "cuda-host",
+]
+
+[[package]]
+name = "bloomery-gpu-mistral5"
+version = "0.1.0"
+dependencies = [
+ "bloomery-chain",
+ "bloomery-gguf",
+ "bloomery-gpu",
+ "bloomery-levers",
+ "bloomery-model",
+ "bloomery-model-hf",
  "bloomery-runtime",
  "cuda-core",
  "cuda-device",
@@ -529,6 +549,7 @@ dependencies = [
  "bloomery-levers",
  "bloomery-model",
  "bloomery-os",
+ "bloomery-qdot",
  "bloomery-quantize",
  "bloomery-refset",
  "bloomery-runtime",
@@ -546,6 +567,10 @@ name = "bloomery-models"
 version = "0.1.0"
 dependencies = [
  "bloomery-gguf",
+ "bloomery-jinja",
+ "bloomery-tokenizer",
+ "flate2",
+ "serde_json",
  "sha2",
  "thiserror",
 ]
@@ -692,7 +717,9 @@ dependencies = [
  "bloomery-gguf",
  "bloomery-os",
  "bloomery-refset",
+ "bloomery-safetensors",
  "png",
+ "serde_json",
  "sha2",
  "thiserror",
  "zune-core",

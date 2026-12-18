@@ -27,7 +27,7 @@
 //! ones.
 
 use crate::q8f32::f32_lane_partial_1col_w32;
-use crate::route_core::{Score, floor_divisor, renorm_divisor, router_score, take};
+use crate::route_core::{Score, Sigmoid, floor_divisor, renorm_divisor, router_score, take};
 use crate::{FaultSink, FaultSite};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 use cuda_device::{DisjointSlice, thread, threadfence, warp};
@@ -125,6 +125,44 @@ pub unsafe fn select_n<
     weights: &mut DisjointSlice<f32>,
     at: usize,
 ) {
+    // SAFETY: this fn's contract is select_ord_n's.
+    unsafe {
+        select_ord_n::<E, U, REFUSE_NAN, FLOOR, true>(
+            score, sel_v, slot_p, lane, scale, fault, ids, weights, at,
+        )
+    }
+}
+
+/// [`select_n`] under the tie rule `LARGER_ID`: equal selection values go to
+/// the larger expert id with it ([`select_n`]'s rule, V4.1's), to the smaller
+/// without it (the rule of a reference whose top-k packs the reversed index
+/// into its key, Mistral 5's `moe.py`). Everything else is [`select_n`]'s.
+///
+/// # Safety
+///
+/// [`select_n`]'s contract.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the selecting block's shared arrays, its lane and scale, the fault and the outputs"
+)]
+#[inline(always)]
+pub unsafe fn select_ord_n<
+    const E: usize,
+    const U: usize,
+    const REFUSE_NAN: bool,
+    const FLOOR: bool,
+    const LARGER_ID: bool,
+>(
+    score: *const f32,
+    sel_v: *const f32,
+    slot_p: *mut f32,
+    lane: usize,
+    scale: f32,
+    fault: FaultSink,
+    ids: &mut DisjointSlice<u32>,
+    weights: &mut DisjointSlice<f32>,
+    at: usize,
+) {
     let mut taken = 0u32;
     let mut s = 0usize;
     while s < U {
@@ -141,7 +179,7 @@ pub unsafe fn select_n<
                     // of 32, the guard otherwise), published by the caller's
                     // barrier.
                     let v = unsafe { *sel_v.add(ej) };
-                    if take::<true>(v, ej as u32, bv, bi) {
+                    if take::<LARGER_ID>(v, ej as u32, bv, bi) {
                         bv = v;
                         bi = ej as u32;
                     }
@@ -152,7 +190,7 @@ pub unsafe fn select_n<
         let mut off = 16u32;
         while off > 0 {
             let (ov, oi) = (warp::shuffle_xor_f32(bv, off), warp::shuffle_xor(bi, off));
-            if take::<true>(ov, oi, bv, bi) {
+            if take::<LARGER_ID>(ov, oi, bv, bi) {
                 bv = ov;
                 bi = oi;
             }
@@ -638,6 +676,236 @@ pub unsafe fn pick_body_scaled<
                 slot_p,
                 escale,
                 lane,
+                fault,
+                ids,
+                weights,
+                token * U,
+            )
+        };
+    }
+}
+
+/// Publish `E` sigmoid scores from their logits with the selection value in
+/// one of two key spaces: thread `tid` parks `score[e] =`
+/// [`router_score`]`::<Sigmoid>(logit)` of `logit = logits[at + e]` (a
+/// volatile load) and `sel_v[e] = key + bias[e]`, `key` the score or, with
+/// `logit_key`, the logit itself, for `e = tid + ROUTER_THREADS · i`. A
+/// nonfinite selection value raises [`FaultSite::Router`].
+///
+/// # Safety
+///
+/// `logits` addresses at least `at + E` values, `bias` holds `E`, `score`
+/// and `sel_v` are the block's shared arrays of `E`, and the caller's barrier
+/// follows before any read of them.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the logits, the bias and its space, the block's shared arrays, the thread and the fault"
+)]
+#[inline(always)]
+pub unsafe fn publish_keyed_n<const E: usize>(
+    logits: *const f32,
+    bias: &[f32],
+    logit_key: bool,
+    at: usize,
+    score: *mut f32,
+    sel_v: *mut f32,
+    tid: usize,
+    fault: FaultSink,
+) {
+    let mut e = tid;
+    while e < E {
+        // SAFETY: at + e < at + E, inside logits by this fn's contract.
+        let logit = unsafe { core::ptr::read_volatile(logits.add(at + e)) };
+        let p = router_score::<Sigmoid>(logit);
+        let key = if logit_key { logit } else { p };
+        // SAFETY: e < E and bias holds E entries.
+        let v = key + unsafe { *bias.get_unchecked(e) };
+        if !v.is_finite() {
+            fault.raise(FaultSite::Router);
+        }
+        // SAFETY: e < E; thread `tid` writes entries tid + ROUTER_THREADS·i
+        // only, before the caller's barrier.
+        unsafe {
+            *score.add(e) = p;
+            *sel_v.add(e) = v;
+        }
+        e += ROUTER_THREADS;
+    }
+}
+
+/// A sigmoid router's body over `E` experts and `U` slots whose selection
+/// bias lives in either key space ([`publish_keyed_n`]) and whose equal keys
+/// go to the smaller expert id ([`select_ord_n`] without `LARGER_ID`): the row
+/// walk of [`router_body`] (`f32_gemv`'s m = 1 row, the logit into `logits`,
+/// its sigmoid score into `probs`), the fence and the block's ticket, and in
+/// the block that draws the last one [`publish_keyed_n`] over `logits` and the
+/// selection into `ids` and `weights` from 0 — a non-finite selection value
+/// writes NaN weights — then the ticket count back to zero.
+///
+/// # Safety
+///
+/// [`router_body`]'s contract, with `bias` required.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a kernel entry's arguments and the shared arrays it declares (rust-quality R8)"
+)]
+#[inline(always)]
+pub unsafe fn router_body_keyed<const E: usize, const U: usize>(
+    w: &[f32],
+    x: &[f32],
+    bias: &[f32],
+    logit_key: bool,
+    n_expert: u32,
+    k: u32,
+    scale: f32,
+    logits: &mut DisjointSlice<f32>,
+    probs: &mut DisjointSlice<f32>,
+    ids: &mut DisjointSlice<u32>,
+    weights: &mut DisjointSlice<f32>,
+    done: &mut DisjointSlice<u32>,
+    fault: FaultSink,
+    last: *mut u32,
+    score: *mut f32,
+    sel_v: *mut f32,
+    slot_p: *mut f32,
+) {
+    let tid = thread::threadIdx_x() as usize;
+    let lane = warp::lane_id() as usize;
+    let row = thread::blockIdx_x() as usize * ROWS_PER_BLOCK + tid / 32;
+    if row < n_expert as usize {
+        // `f32_gemv`'s m = 1 row: the same sum order and the same tree.
+        // SAFETY: row < n_expert, so w.len() >= n_expert * k >= (row + 1) *
+        // k, and x.len() >= k, by this fn's contract; k is a positive
+        // multiple of 32; lane < 32.
+        let partial = unsafe { f32_lane_partial_1col_w32(w, x, k, row, lane) };
+        let logit = warp::reduce_sum_f32(partial);
+        if lane == 0 {
+            // SAFETY: row < n_expert <= logits.len() and probs.len() by this
+            // fn's contract; lane 0 of the row's warp is each slot's only
+            // writer.
+            unsafe {
+                *logits.get_unchecked_mut(row) = logit;
+                *probs.get_unchecked_mut(row) = router_score::<Sigmoid>(logit);
+            }
+        }
+    }
+    threadfence();
+    thread::sync_threads();
+
+    let ticket = done.as_mut_ptr();
+    if tid == 0 {
+        // SAFETY: `ticket` is done[0], inside `done` by this fn's contract;
+        // every access to it is atomic.
+        let count = unsafe { DeviceAtomicU32::from_ptr(ticket) };
+        let is_last = count.fetch_add(1, AtomicOrdering::AcqRel) + 1 == thread::gridDim_x();
+        // SAFETY: block-shared, one element, written before the barrier that
+        // publishes it.
+        unsafe { *last = u32::from(is_last) };
+    }
+    thread::sync_threads();
+    // SAFETY: block-shared, one element, written by thread 0 before the
+    // barrier above.
+    if unsafe { *last } == 0 {
+        return;
+    }
+
+    // The last block: every block's rows are published.
+    // SAFETY: logits holds n_expert = E logits by this fn's contract; score,
+    // sel_v and slot_p are this block's shared arrays of E, E and U entries.
+    unsafe {
+        publish_keyed_n::<E>(
+            logits.as_mut_ptr(),
+            bias,
+            logit_key,
+            0,
+            score,
+            sel_v,
+            tid,
+            fault,
+        )
+    };
+    thread::sync_threads();
+    if tid < 32 {
+        // SAFETY: the barrier above published score and sel_v; ids and
+        // weights hold U entries from 0 by this fn's contract.
+        unsafe {
+            select_ord_n::<E, U, true, false, false>(
+                score, sel_v, slot_p, lane, scale, fault, ids, weights, 0,
+            )
+        };
+        if lane == 0 {
+            // SAFETY: `ticket` is done[0], inside `done` by this fn's
+            // contract; every block has drawn its ticket by now.
+            let count = unsafe { DeviceAtomicU32::from_ptr(ticket) };
+            count.store(0, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+/// [`router_body_keyed`]'s selection for token `blockIdx.x` of a batch from
+/// its logits (`logits[token · E ..]`, as the pass's F32 product wrote them)
+/// into `ids` and `weights` at `U · token`: the score and the key are
+/// computed here from the logit by the same functions, so a token's ids and
+/// weights are what the one-token router writes for the same logits, bit for
+/// bit.
+///
+/// # Safety
+///
+/// the block is [`ROUTER_THREADS`] threads, converged; `n_expert == E` (else
+/// the block returns), `logits` holds `n_expert · t` values, `bias`
+/// `n_expert`, `ids` and `weights` `U · t`; `score`, `sel_v` and `slot_p` are
+/// this block's own shared arrays of `E`, `E` and `U` entries.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a kernel entry's arguments and the shared arrays it declares (rust-quality R8)"
+)]
+#[inline(always)]
+pub unsafe fn pick_body_keyed<const E: usize, const U: usize>(
+    logits: &[f32],
+    bias: &[f32],
+    logit_key: bool,
+    n_expert: u32,
+    t: u32,
+    scale: f32,
+    ids: &mut DisjointSlice<u32>,
+    weights: &mut DisjointSlice<f32>,
+    fault: FaultSink,
+    score: *mut f32,
+    sel_v: *mut f32,
+    slot_p: *mut f32,
+) {
+    let tid = thread::threadIdx_x() as usize;
+    let lane = warp::lane_id() as usize;
+    let token = thread::blockIdx_x() as usize;
+    if token >= t as usize || n_expert as usize != E {
+        return;
+    }
+    // SAFETY: token < t, so the token's E logits are inside logits
+    // (logits.len() >= n_expert * t by this fn's contract).
+    unsafe {
+        publish_keyed_n::<E>(
+            logits.as_ptr(),
+            bias,
+            logit_key,
+            token * E,
+            score,
+            sel_v,
+            tid,
+            fault,
+        )
+    };
+    thread::sync_threads();
+    if tid < 32 {
+        // SAFETY: the barrier above published score and sel_v; token < t, so
+        // ids and weights hold U entries from U · token by this fn's
+        // contract.
+        unsafe {
+            select_ord_n::<E, U, true, false, false>(
+                score,
+                sel_v,
+                slot_p,
+                lane,
+                scale,
                 fault,
                 ids,
                 weights,
@@ -2292,6 +2560,422 @@ pub mod sigmoid_split_512_10 {
                 ))?;
             self.module.sigmoid_split_512_10_pick(
                 stream, &pick, probs, bias, escale, n_expert, tt, ids, weights, fault,
+            )?;
+            Ok(())
+        }
+    }
+}
+
+/// The sigmoid router at 512 experts and the top 10 with the selection bias in
+/// a key space the launch names ([`BiasSpace`]) and equal keys to the smaller
+/// expert id: Mistral 5's (`nvidia/moe.py`, `sigmoid_bias_routing`): Nano's
+/// bias is added to the score (`router_bias_space "score"`), Flash's to the
+/// logit (`"logit"`); either way the kept unbiased scores are renormalized
+/// over their `1e-20`-guarded sum ([`renorm_divisor`]) and multiplied by the
+/// launch's `scale` (`routed_scale`). Its bodies are [`router_body_keyed`] and
+/// [`pick_body_keyed`]; its selection is the common one ([`select_ord_n`]). A
+/// non-finite selection value writes NaN weights and raises
+/// [`FaultSite::Router`], so the finite rank order is not a defined pick.
+///
+/// The rows launch is two: the logits over `t` tokens as the common F32
+/// product (`Gemm32Kernels::enqueue_f32_cols`, bit for bit the one-token
+/// row walk), and the pick, whose scores and keys are computed from those
+/// logits as the one-token launch computes them.
+pub mod sigmoid_keyed_512_10 {
+    use super::{
+        ROUTER_THREADS, ROUTER_THREADS_U32, ROWS_PER_BLOCK, pick_body_keyed, router_body_keyed,
+    };
+    use crate::gemm::Gemm32Kernels;
+    use crate::{DeviceTensor, FaultSink, Gpu, GpuError, launch_u32};
+    use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+    use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract};
+    use cuda_host::cuda_module;
+    use std::sync::Arc;
+
+    /// Experts the router scores (`moe.num_experts`).
+    pub const N_EXPERT: usize = 512;
+    /// Experts each token routes to (`moe.num_experts_per_tok`).
+    pub const N_USED: usize = 10;
+
+    const _: () = assert!(N_EXPERT.is_multiple_of(ROWS_PER_BLOCK));
+    // The selecting lane keeps its taken entries as bits of one u32.
+    const _: () = assert!(N_EXPERT.div_ceil(32) <= 32);
+    // The entries' `launch_bounds` and `launch_contract` block are literals.
+    const _: () = assert!(ROUTER_THREADS == 128);
+
+    /// Where the selection bias is added (`moe.router_bias_space`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum BiasSpace {
+        /// The key is `sigmoid(logit) + bias` (Nano).
+        Score,
+        /// The key is `logit + bias` (Flash).
+        Logit,
+    }
+
+    impl BiasSpace {
+        /// The entries' `logit_key` argument.
+        fn arg(self) -> u32 {
+            u32::from(self == BiasSpace::Logit)
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "#[cuda_module] derives an `_unchecked` launcher per entry that no caller uses"
+    )]
+    #[cuda_module]
+    mod sigmoid_keyed_512_10_kernels {
+        use super::*;
+
+        /// The router for one token ([`router_body_keyed`] at [`N_EXPERT`],
+        /// [`N_USED`]): `n_expert` rows of `k` f32 in `w`, the token's `k`
+        /// activations in `x`, the selection bias in `bias` in the key space
+        /// `logit_key` names (0 the score, 1 the logit). Writes `logits[e]`
+        /// and `probs[e]` (the score) for every expert and `ids[s]`/
+        /// `weights[s]` for the slots in rank order. `done[0]` is the block
+        /// ticket count: zero before the launch, zero again after it. Grid
+        /// `n_expert / 4` blocks of 128, warp `r % 4` of block `r / 4` owning
+        /// row `r`.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+        )]
+        #[kernel]
+        #[launch_bounds(128)]
+        #[launch_contract(
+            domain = 1,
+            block = (128, 1, 1),
+            requires = (
+                n_expert == 512,
+                w.len() >= n_expert * k,
+                x.len() >= k,
+                bias.len() >= n_expert,
+                logits.len() >= n_expert,
+                probs.len() >= n_expert,
+                ids.len() >= 10,
+                weights.len() >= 10,
+                done.len() >= 1
+            )
+        )]
+        pub fn sigmoid_keyed_512_10_router(
+            w: &[f32],
+            x: &[f32],
+            bias: &[f32],
+            logit_key: u32,
+            n_expert: u32,
+            k: u32,
+            scale: f32,
+            mut logits: DisjointSlice<f32>,
+            mut probs: DisjointSlice<f32>,
+            mut ids: DisjointSlice<u32>,
+            mut weights: DisjointSlice<f32>,
+            mut done: DisjointSlice<u32>,
+            fault: FaultSink,
+        ) {
+            static mut SCORE: SharedArray<f32, N_EXPERT> = SharedArray::UNINIT;
+            static mut SEL_V: SharedArray<f32, N_EXPERT> = SharedArray::UNINIT;
+            static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+            static mut SLOT_P: SharedArray<f32, N_USED> = SharedArray::UNINIT;
+            // SAFETY: SCORE, SEL_V, LAST and SLOT_P are this block's own
+            // shared arrays of N_EXPERT, N_EXPERT, 1 and N_USED entries (the
+            // raw form reaches each `static mut` without a reference); the
+            // grid is N_EXPERT / 4 blocks of 128 (the launcher's), every
+            // thread arrives converged; the lengths are the launch
+            // contract's, the launcher passes k a positive multiple of 32,
+            // and `done[0]` is zero before the launch.
+            unsafe {
+                router_body_keyed::<N_EXPERT, N_USED>(
+                    w,
+                    x,
+                    bias,
+                    logit_key != 0,
+                    n_expert,
+                    k,
+                    scale,
+                    &mut logits,
+                    &mut probs,
+                    &mut ids,
+                    &mut weights,
+                    &mut done,
+                    fault,
+                    SharedArray::as_raw_mut_ptr(&raw mut LAST),
+                    SharedArray::as_raw_mut_ptr(&raw mut SCORE),
+                    SharedArray::as_raw_mut_ptr(&raw mut SEL_V),
+                    SharedArray::as_raw_mut_ptr(&raw mut SLOT_P),
+                );
+            }
+        }
+
+        /// The selection of token `blockIdx.x` of a batch from its logits
+        /// (`logits`, [`N_EXPERT`] a token) and `bias` into `ids` and
+        /// `weights` at `N_USED · token` ([`pick_body_keyed`]): the router
+        /// entry's last block on those logits.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+        )]
+        #[kernel]
+        #[launch_bounds(128)]
+        #[launch_contract(
+            domain = 1,
+            block = (128, 1, 1),
+            requires = (
+                n_expert == 512,
+                logits.len() >= n_expert * t,
+                bias.len() >= n_expert,
+                ids.len() >= 10 * t,
+                weights.len() >= 10 * t
+            )
+        )]
+        pub fn sigmoid_keyed_512_10_pick(
+            logits: &[f32],
+            bias: &[f32],
+            logit_key: u32,
+            n_expert: u32,
+            t: u32,
+            scale: f32,
+            mut ids: DisjointSlice<u32>,
+            mut weights: DisjointSlice<f32>,
+            fault: FaultSink,
+        ) {
+            static mut SCORE: SharedArray<f32, N_EXPERT> = SharedArray::UNINIT;
+            static mut SEL_V: SharedArray<f32, N_EXPERT> = SharedArray::UNINIT;
+            static mut SLOT_P: SharedArray<f32, N_USED> = SharedArray::UNINIT;
+            // SAFETY: SCORE, SEL_V and SLOT_P are this block's own shared
+            // arrays of N_EXPERT, N_EXPERT and N_USED entries (the raw form
+            // reaches each `static mut` without a reference); the block is
+            // 128 threads, converged; the lengths are the launch contract's.
+            unsafe {
+                pick_body_keyed::<N_EXPERT, N_USED>(
+                    logits,
+                    bias,
+                    logit_key != 0,
+                    n_expert,
+                    t,
+                    scale,
+                    &mut ids,
+                    &mut weights,
+                    fault,
+                    SharedArray::as_raw_mut_ptr(&raw mut SCORE),
+                    SharedArray::as_raw_mut_ptr(&raw mut SEL_V),
+                    SharedArray::as_raw_mut_ptr(&raw mut SLOT_P),
+                );
+            }
+        }
+    }
+
+    /// Where one [`RouterKernels::enqueue_router`] launch leaves its results:
+    /// per expert the logit and the score, per slot the expert id and the
+    /// weight, and the block ticket count the launch returns to zero. The
+    /// count serves one launch at a time, so launches that share a
+    /// `RouterOut` must be ordered on one stream.
+    pub struct RouterOut {
+        pub logits: DeviceBuffer<f32>,
+        pub probs: DeviceBuffer<f32>,
+        pub ids: DeviceBuffer<u32>,
+        pub weights: DeviceBuffer<f32>,
+        done: DeviceBuffer<u32>,
+    }
+
+    impl RouterOut {
+        /// Allocate the buffers, the ticket count zeroed. Load-time only.
+        pub fn new(stream: &CudaStream) -> Result<RouterOut, GpuError> {
+            Ok(RouterOut {
+                logits: DeviceBuffer::zeroed(stream, N_EXPERT)?,
+                probs: DeviceBuffer::zeroed(stream, N_EXPERT)?,
+                ids: DeviceBuffer::zeroed(stream, N_USED)?,
+                weights: DeviceBuffer::zeroed(stream, N_USED)?,
+                done: DeviceBuffer::zeroed(stream, 1)?,
+            })
+        }
+
+        /// Device bytes of the buffers.
+        #[must_use]
+        pub fn bytes(&self) -> usize {
+            self.logits.num_bytes()
+                + self.probs.num_bytes()
+                + self.ids.num_bytes()
+                + self.weights.num_bytes()
+                + self.done.num_bytes()
+        }
+
+        /// The ticket count as it stands: zero between launches.
+        pub fn tickets(&self, stream: &CudaStream) -> Result<u32, GpuError> {
+            Ok(self.done.to_host_vec(stream)?[0])
+        }
+    }
+
+    /// The loaded router module. Owns no context and no stream: every enqueue
+    /// takes the caller's stream, so launches order with the rest of the step
+    /// and are capturable.
+    pub struct RouterKernels {
+        module: sigmoid_keyed_512_10_kernels::LoadedModule,
+    }
+
+    /// The router weight's shape: [`N_EXPERT`] rows of a positive multiple of
+    /// 32.
+    fn weight_k(what: &'static str, w: &DeviceTensor<f32>) -> Result<usize, GpuError> {
+        let k = w.cols();
+        if w.rows() != N_EXPERT || k == 0 || !k.is_multiple_of(32) {
+            return Err(GpuError::Shape {
+                what,
+                detail: format!(
+                    "router weight is {} x {k}, want {N_EXPERT} rows of a positive multiple of 32",
+                    w.rows()
+                ),
+            });
+        }
+        Ok(k)
+    }
+
+    impl RouterKernels {
+        /// Load this module's device bundle into `ctx`. Load-time only.
+        pub fn load(ctx: &Arc<CudaContext>) -> Result<RouterKernels, GpuError> {
+            // SAFETY: this package owns the embedded device bundle produced
+            // for the module above; the launcher checks its launch contract.
+            let module = unsafe { crate::shared_module!(sigmoid_keyed_512_10_kernels, ctx)? };
+            Ok(RouterKernels { module })
+        }
+
+        /// Enqueue the router for one token: `w` the router weight as f32
+        /// ([`N_EXPERT`] rows of `k`, a positive multiple of 32), `x` the
+        /// token's `k` activations, `bias` the [`N_EXPERT`] selection biases in
+        /// `space`, `scale` the file's `routed_scale`; results into `out`. A
+        /// selection it cannot make raises `fault`. One launch. Asynchronous,
+        /// allocation-free, capturable.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "the launcher's inputs are the kernel's (rust-quality R8)"
+        )]
+        pub fn enqueue_router(
+            &self,
+            stream: &CudaStream,
+            w: &DeviceTensor<f32>,
+            x: &DeviceBuffer<f32>,
+            (bias, space): (&DeviceBuffer<f32>, BiasSpace),
+            scale: f32,
+            out: &mut RouterOut,
+            fault: FaultSink,
+        ) -> Result<(), GpuError> {
+            let what = "sigmoid_keyed_512_10::enqueue_router";
+            let k = weight_k(what, w)?;
+            if x.len() < k || bias.len() < N_EXPERT {
+                return Err(GpuError::Shape {
+                    what,
+                    detail: format!(
+                        "x.len() {} < k {k} or bias.len() {} < {N_EXPERT}",
+                        x.len(),
+                        bias.len()
+                    ),
+                });
+            }
+            let k = launch_u32(what, "k", k)?;
+            let n_expert = launch_u32(what, "n_expert", N_EXPERT)?;
+            let grid = launch_u32(what, "grid", N_EXPERT / ROWS_PER_BLOCK)?;
+            let prep = self
+                .module
+                .prepare_sigmoid_keyed_512_10_router(LaunchConfig1D::new(
+                    grid,
+                    ROUTER_THREADS_U32,
+                    0,
+                ))?;
+            let RouterOut {
+                logits,
+                probs,
+                ids,
+                weights,
+                done,
+            } = out;
+            self.module.sigmoid_keyed_512_10_router(
+                stream,
+                &prep,
+                w.buf(),
+                x,
+                bias,
+                space.arg(),
+                n_expert,
+                k,
+                scale,
+                logits,
+                probs,
+                ids,
+                weights,
+                done,
+                fault,
+            )?;
+            Ok(())
+        }
+
+        /// Enqueue the router for `t` tokens of a batch in two launches: `x`
+        /// their activations, `k` a token and token-major; the logits into
+        /// `logits` ([`N_EXPERT`] a token) by the common F32 product
+        /// (`Gemm32Kernels::enqueue_f32_cols`: up to eight tokens `k` a
+        /// positive multiple of 32, past eight the F32 tile's, a multiple of
+        /// 64 with `w` and `x` 16-byte aligned, another a named `Shape`
+        /// refusal), then each token's ids and weights into `ids` and
+        /// `weights` ([`N_USED`] a token) — what `t`
+        /// [`RouterKernels::enqueue_router`] launches write, bit for bit. A
+        /// selection value or a weight that is not finite raises `fault`.
+        /// Asynchronous, allocation-free.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "enqueue_router's inputs, the token count and the batch's buffers (rust-quality R8)"
+        )]
+        pub fn enqueue_router_rows(
+            &self,
+            (stream, gpu, wide): (&CudaStream, &Gpu, &Gemm32Kernels),
+            w: &DeviceTensor<f32>,
+            x: &DeviceBuffer<f32>,
+            (bias, space): (&DeviceBuffer<f32>, BiasSpace),
+            scale: f32,
+            t: usize,
+            logits: &mut DeviceBuffer<f32>,
+            (ids, weights): (&mut DeviceBuffer<u32>, &mut DeviceBuffer<f32>),
+            fault: FaultSink,
+        ) -> Result<(), GpuError> {
+            let what = "sigmoid_keyed_512_10::enqueue_router_rows";
+            let k = weight_k(what, w)?;
+            if t == 0
+                || x.len() < k * t
+                || bias.len() < N_EXPERT
+                || logits.len() < N_EXPERT * t
+                || ids.len() < N_USED * t
+                || weights.len() < N_USED * t
+            {
+                return Err(GpuError::Shape {
+                    what,
+                    detail: format!(
+                        "{t} tokens of {k} (at least one): x {}, bias {}, logits {}, ids {}, weights {}",
+                        x.len(),
+                        bias.len(),
+                        logits.len(),
+                        ids.len(),
+                        weights.len()
+                    ),
+                });
+            }
+            let n_expert = launch_u32(what, "n_expert", N_EXPERT)?;
+            let tt = launch_u32(what, "t", t)?;
+            Gemm32Kernels::enqueue_f32_cols(Some(wide), gpu.q8f32(), stream, w, x, t, logits)?;
+            let prep = self
+                .module
+                .prepare_sigmoid_keyed_512_10_pick(LaunchConfig1D::new(
+                    tt,
+                    ROUTER_THREADS_U32,
+                    0,
+                ))?;
+            self.module.sigmoid_keyed_512_10_pick(
+                stream,
+                &prep,
+                logits,
+                bias,
+                space.arg(),
+                n_expert,
+                tt,
+                scale,
+                ids,
+                weights,
+                fault,
             )?;
             Ok(())
         }

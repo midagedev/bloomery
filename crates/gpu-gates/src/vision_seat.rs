@@ -226,6 +226,20 @@ impl Flags {
                 model_path.display()
             );
         }
+        // A checkpoint folder whose `params.json` declares the Pixtral tower holds its own weights:
+        // the folder is the encoder ([`Projector::open_folder`]).
+        if discovered.is_none()
+            && model_path.is_dir()
+            && projectors.contains(&pixtral::PROJECTOR_TYPE)
+            && pixtral::consolidated::declares_tower(model_path)
+        {
+            eprintln!(
+                "vision: the checkpoint folder {} holds its own image tower (--mmproj {} names it)",
+                model_path.display(),
+                model_path.display()
+            );
+            return Ok(Some(model_path.to_owned()));
+        }
         Ok(discovered)
     }
 
@@ -499,6 +513,9 @@ impl Projector {
     /// steer a projector that plans its own sizes. The limits are `flags`' over the projector's
     /// own defaults, once: the host crate, the cap and the tower all read [`Projector::limits`].
     pub fn open(path: &Path, flags: &Flags, takes: &[&str]) -> Result<Projector, GateError> {
+        if path.is_dir() {
+            return Projector::open_folder(path, flags, takes);
+        }
         let at = |e: &dyn Display| format!("--mmproj {}: {e}", path.display());
         let file = Gguf::open(path).map_err(|e| at(&e))?;
         let kind = vision::arch::projector_type(&file).map_err(|e| at(&e))?;
@@ -537,6 +554,54 @@ impl Projector {
             out_dim,
             limits,
             cap,
+        })
+    }
+
+    /// The projector of a checkpoint folder that holds its own Pixtral tower (Mistral 5's
+    /// `params.json` and consolidated weights, `--mmproj <folder>` or the folder of `-m` itself):
+    /// the projector type is `pixtral`'s, refused by name unless the seat takes it, and the folder's
+    /// `params.json` read as the tower's hyperparameters. The image rule is mistral-common's
+    /// ([`pixtral::mistral_common`]), which plans an image from its own grid (the longest side at
+    /// most 1540 px), so a token limit steers nothing and is refused by name; the tower is sized for
+    /// the largest image that rule allows.
+    fn open_folder(path: &Path, flags: &Flags, takes: &[&str]) -> Result<Projector, GateError> {
+        use pixtral::mistral_common as mc;
+        let at = |e: &dyn Display| format!("--mmproj {}: {e}", path.display());
+        let kind = pixtral::PROJECTOR_TYPE;
+        if !takes.contains(&kind) {
+            return Err(at(&format!(
+                "a checkpoint folder holds the {kind} tower; this seat's text model takes {takes:?}"
+            ))
+            .into());
+        }
+        if flags.sets_limits() {
+            return Err(at(&format!(
+                "the {kind} tower of a checkpoint folder plans an image from mistral-common's own \
+                 grid (the longest side at most {} px); --image-min-tokens and --image-max-tokens \
+                 steer none",
+                mc::MAX_SIZE
+            ))
+            .into());
+        }
+        let rule = rules()
+            .iter()
+            .find(|r| r.projector == kind)
+            .ok_or_else(|| {
+                at(&format!(
+                    "projector type {kind:?} has no rule in the vision seat's table"
+                ))
+            })?;
+        let hp = pixtral::consolidated::hparams_of(path).map_err(|e| at(&e))?;
+        let (cols, rows) = mc::grid(mc::MAX_SIZE, mc::MAX_SIZE);
+        let limits = TokenLimits::new(1, cols * rows).map_err(|e| at(&e))?;
+        Ok(Projector {
+            path: path.to_owned(),
+            rule,
+            card: pixtral::card::of(&hp, limits),
+            media: Arc::new(mc::Media),
+            out_dim: hp.out_dim,
+            limits,
+            cap: limits.max(),
         })
     }
 
@@ -856,6 +921,54 @@ pub fn on_encoder_card<T>(
     out
 }
 
+/// The tower of the checkpoint folder `at.path` (Mistral 5's consolidated weights) loaded on its
+/// seat's card as [`open_tower`] loads a file's, with the row of the text model's own embedding of
+/// the id that closes an image's span (`[IMG_END]`), which the folder's table holds.
+#[cfg(feature = "vision")]
+#[allow(
+    clippy::type_complexity,
+    reason = "the one place the three parts come back together"
+)]
+fn open_folder_tower(
+    model: &CudaContext,
+    at: &Opened,
+) -> Result<
+    (
+        Arc<cuda_core::CudaStream>,
+        Box<dyn bloomery_gpu_vision::Tower>,
+        Arc<[u16]>,
+    ),
+    GateError,
+> {
+    let on = |e: &dyn Display| format!("--mmproj {}: {e}", at.path.display());
+    let hp = pixtral::consolidated::hparams_of(&at.path).map_err(|e| on(&e))?;
+    let src = pixtral::consolidated::Consolidated::open(&at.path, &hp).map_err(|e| on(&e))?;
+    let close: Arc<[u16]> = src.img_end().map_err(|e| on(&e))?.into();
+    let ordinal = usize::try_from(at.seat.ordinal)
+        .map_err(|_| on(&format!("the card's ordinal {}", at.seat.ordinal)))?;
+    let (stream, tower) = on_encoder_card(model, || {
+        let (ctx, stream) = bloomery_gpu::capsync::fresh_stream(ordinal)
+            .map_err(|e| on(&format!("the card {}: {e}", at.seat.name)))?;
+        let tower: Box<dyn bloomery_gpu_vision::Tower> = Box::new(
+            bloomery_gpu_vision::pixtral::Encoder::load_from(&ctx, &stream, hp, &src, at.limits)
+                .map_err(|e| on(&e))?,
+        );
+        let loaded = tower.weight_bytes() + tower.scratch_bytes();
+        if loaded != at.card.total() {
+            return Err(on(&format!(
+                "the tower holds {} B of weights and {} B of activations, {loaded} B; the plan \
+                 reserved {} B for it",
+                tower.weight_bytes(),
+                tower.scratch_bytes(),
+                at.card.total()
+            ))
+            .into());
+        }
+        Ok((stream, tower))
+    })?;
+    Ok((stream, tower, close))
+}
+
 /// The tower of `at`'s file loaded on its seat's card, with the stream its readbacks run on
 /// ([`span_rows`]): the card bound for the load and the model's context (`model`) bound back
 /// ([`on_encoder_card`]), refused by name when the load's weight and activation bytes are not the
@@ -1002,6 +1115,9 @@ pub struct Resident {
     stream: Arc<cuda_core::CudaStream>,
     n_embd: usize,
     media: SharedMedia,
+    /// The row an image's span closes on, for a tower of a checkpoint folder
+    /// ([`Resident::encode_closed`]); `None` for a file's.
+    close: Option<Arc<[u16]>>,
 }
 
 #[cfg(feature = "vision")]
@@ -1010,12 +1126,19 @@ impl Resident {
     /// back, refused by name when the load's bytes are not the card figure the plan reserved; the
     /// row width is the tower's.
     pub fn open(model: &CudaContext, at: &Opened) -> Result<Resident, GateError> {
-        let (stream, tower) = open_tower(model, at)?;
+        let (stream, tower, close) = if at.path.is_dir() {
+            let (stream, tower, close) = open_folder_tower(model, at)?;
+            (stream, tower, Some(close))
+        } else {
+            let (stream, tower) = open_tower(model, at)?;
+            (stream, tower, None)
+        };
         Ok(Resident {
             n_embd: tower.out_dim(),
             tower,
             stream,
             media: at.media.clone(),
+            close,
         })
     }
 
@@ -1092,6 +1215,33 @@ impl Resident {
         let rows = on_encoder_card(model, || {
             self.span_rows(images, Kept::Span, |rows, _| {
                 Ok((rows.to_vec(), vec![(); rows.len() / width]))
+            })
+        })?;
+        Ok(Encoded { rows })
+    }
+
+    /// [`Resident::encode_with`] of a tower that writes its span but the last position
+    /// ([`Kept::Closed`]) and a closing row of the text model's own, the one a checkpoint folder's
+    /// tower carries ([`open_folder_tower`]): each image's rows as the tower wrote them, then the
+    /// closing row, one position a row of the image's span. Refused by name for a tower of a file,
+    /// which has no closing row.
+    pub fn encode_closed<'a>(
+        &mut self,
+        model: &CudaContext,
+        images: impl IntoIterator<Item = Image<'a>>,
+    ) -> Result<Encoded, GateError> {
+        let close = self.close.clone().ok_or(
+            "the encoder has no closing row: only the tower of a checkpoint folder closes its span \
+             on the text model's own row",
+        )?;
+        let width = self.n_embd;
+        let rows = on_encoder_card(model, || {
+            self.span_rows(images, Kept::Closed, |rows, _| {
+                let mut all = Vec::with_capacity(rows.len() + close.len());
+                all.extend_from_slice(rows);
+                all.extend_from_slice(&close);
+                let positions = all.len() / width;
+                Ok((all, vec![(); positions]))
             })
         })?;
         Ok(Encoded { rows })
@@ -1230,6 +1380,10 @@ pub enum Kept {
     /// The first `span_len` rows the image's prepare named: a tower that writes the whole span
     /// itself, its break rows between grid rows included (`pixtral`).
     Span,
+    /// The first `span_len - 1` rows the image's prepare named: a tower that writes its span but
+    /// the last position, which the seat's splice closes with a row of its own (Mistral 5's
+    /// `[IMG_END]`: the text model's embedding of it, `Resident::encode_closed`).
+    Closed,
 }
 
 /// [`span_rows_of`] keeping the rows `kept` names of each image's encoded rows.
@@ -1259,6 +1413,7 @@ pub fn span_rows_by<'a, K, E: Display>(
         let want = match kept {
             Kept::Cells => h * w,
             Kept::Span => span_len,
+            Kept::Closed => span_len.saturating_sub(1),
         } * width;
         let image = all.get(..want).ok_or_else(|| {
             format!(

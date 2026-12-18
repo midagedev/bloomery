@@ -202,6 +202,13 @@
 //!   square overflows each refuse their block (NaN scale, zero codes and sum)
 //!   and raise `QuantColumn`, where a `max` before the quantizer would have
 //!   made the NaN and the negative infinity a zero.
+//! - `g32_relu2_clamp`: `relu2_clamp_quant32_sel`, Mistral 5's clamped square
+//!   `relu(16 · tanh(v / 16))²` over a route's card slots, at K ∈ {96, 768,
+//!   4096} for 1, 9 and 640 columns with every fourth column the host's: each
+//!   card column's planes bit for bit `Relu2ClampKernels::enqueue_rows` then
+//!   `quantize_gemm32` on inputs past the clamp, each host column's planes as
+//!   they were with NaN inputs unread (no fault), and a place past the card
+//!   raising `ExpertId` without a store.
 //! - `g32_dense`: at every K above and m ∈ {1, 8, 9, 512, 4096}, one
 //!   quantization and the three entries over the dense table, 272 rows (two
 //!   full slabs and one of 16): every checked output inside its band of the f64
@@ -298,6 +305,10 @@
 //!   K-quant cases' token counts; its decode against ggml's `dequant_row`,
 //!   a NaN `d` block's outputs NaN, a rerun bit-identical, and the host
 //!   API's refusal of the stack at another K.
+//! - `m5_mxfp4`: the MXFP4 route of Mistral 5's relu² experts (`gemm_mxfp4`)
+//!   — `g38_iq4nl`'s clauses over a synthetic MXFP4 stack of its shape
+//!   (random nibble codes, E8M0 scales `2^-10 .. 2^-1`), less the BF16 store
+//!   (no BF16 entry) and the NaN `d` (an E8M0 byte has none).
 //! - `g32_remap`: `enqueue_route_remap` over 48 experts, every third on a
 //!   16-expert card stack in reversed slots and the rest `HOST`: the listed
 //!   slots and tiles the host grouping of the mapped ids less the host slots,
@@ -2942,6 +2953,8 @@ mod gate {
                     | "g32_slab"
                     | "g32_routed"
                     | "g38_iq4nl"
+                    | "m5_mxfp4"
+                    | "g32_relu2_clamp"
                     | "g38_q2_0"
                     | "q5_0p_is_the_gemv"
                     | "norm_form"
@@ -4341,7 +4354,7 @@ mod gate {
         };
         use cuda_core::{CudaStream, DeviceBuffer};
         use gguf::iq_tables::KVALUES_IQ4NL;
-        use gguf::quant::{GgmlType, KVALUES_MXFP4, dequant_row, half_to_f32};
+        use gguf::quant::{GgmlType, KVALUES_MXFP4, dequant_row, e8m0_to_f32_half, half_to_f32};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// `each` over the slots `0..slots`, spread over the machine's threads
@@ -4395,12 +4408,13 @@ mod gate {
         /// Rows of a dense case: two full 128-row slabs and one of 16.
         const ROWS: usize = 272;
 
-        /// The five layouts under test.
+        /// The six layouts under test.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Lay {
             Q8Plane,
             Q8File,
             Iq4Nl,
+            Mxfp4,
             Q2_0,
             Q51,
         }
@@ -4517,6 +4531,60 @@ mod gate {
                 dequant_row(
                     GgmlType::IQ4_NL,
                     &bytes[r * kb * 18..(r + 1) * kb * 18],
+                    &mut want,
+                )?;
+                for (v, &w) in want.iter().enumerate() {
+                    let b = r * kb + v / 32;
+                    let mine = f64::from(d[b]) * f64::from(q[r * k + v]);
+                    decode_ok &= mine as f32 == w;
+                }
+            }
+            Ok((
+                Wts {
+                    k,
+                    bytes,
+                    d,
+                    m: vec![0.0; n_rows * kb],
+                    q,
+                },
+                decode_ok,
+            ))
+        }
+
+        /// `n_rows` rows of MXFP4 blocks from `seed`, decoded: per block an
+        /// E8M0 scale byte in 118..=127 (`2^-10 .. 2^-1` by ggml's half rule)
+        /// and 16 random code bytes, their low nibbles values `0..16` and
+        /// their high nibbles `16..32`, each a `KVALUES_MXFP4` entry (the
+        /// doubled E2M1 value); the decode is checked against ggml's
+        /// `dequant_row` bit for bit (`d · kv` is one exact f32 product on
+        /// both sides, `d` a power of two).
+        fn weights_mxfp4(n_rows: usize, k: usize, seed: u64) -> Result<(Wts, bool), GateError> {
+            let mut g = Lcg(seed);
+            let kb = k / 32;
+            let mut bytes = vec![0u8; n_rows * kb * 17];
+            let (mut d, mut q) = (
+                Vec::with_capacity(n_rows * kb),
+                Vec::with_capacity(n_rows * k),
+            );
+            for blk in bytes.as_chunks_mut::<17>().0 {
+                for b in blk.iter_mut() {
+                    *b = g.next() as u8;
+                }
+                blk[0] = 118 + g.below(10) as u8;
+                d.push(e8m0_to_f32_half(blk[0]));
+                for j in 0..16 {
+                    q.push(KVALUES_MXFP4[usize::from(blk[1 + j] & 0x0f)]);
+                }
+                for j in 0..16 {
+                    q.push(KVALUES_MXFP4[usize::from(blk[1 + j] >> 4)]);
+                }
+            }
+            let mut want = vec![0.0f32; k];
+            let mut decode_ok = true;
+            for r in 0..n_rows {
+                dequant_row(
+                    GgmlType::MXFP4,
+                    &bytes[r * kb * 17..(r + 1) * kb * 17],
                     &mut want,
                 )?;
                 for (v, &w) in want.iter().enumerate() {
@@ -4932,6 +5000,7 @@ mod gate {
                     }
                     Lay::Q8File => Gemm32Weight::Q8_0File(&self.file),
                     Lay::Iq4Nl => Gemm32Weight::Iq4NlFile(&self.file),
+                    Lay::Mxfp4 => Gemm32Weight::Mxfp4File(&self.file),
                     Lay::Q2_0 => Gemm32Weight::Q2_0File(&self.file),
                     Lay::Q51 => Gemm32Weight::Q5_1File(&self.file),
                 })
@@ -5600,6 +5669,151 @@ mod gate {
             Ok(ok)
         }
 
+        /// The clamped relu² quantizer over a route's card slots
+        /// (`relu2_clamp_quant32_sel`, Mistral 5's routed experts at scale 16):
+        /// every card column's planes bit for bit the two launches it replaces
+        /// (`Relu2ClampKernels::enqueue_rows`, `quantize_gemm32`) on inputs
+        /// reaching past the clamp (40 × the activations, so `tanh` bends the
+        /// square by more than 1 % on some), every host column's planes as
+        /// they were and its NaN inputs unread (no fault), and a place past the
+        /// card raised as `ExpertId` without a store.
+        fn relu2_clamp_case(dev: &Dev<'_>) -> Result<bool, GateError> {
+            use bloomery_gpu::relu2_clamp::{CLAMP_SCALE, Relu2ClampKernels, clamped_relu2};
+            if !wanted("g32_relu2_clamp") {
+                return Ok(true);
+            }
+            let gpu = dev.gpu;
+            let stream = gpu.stream();
+            let sink = gpu.unlabelled_sink();
+            let clamp = Relu2ClampKernels::load(gpu.context())?;
+            let n_card = 8usize;
+            let mut ok = true;
+            gpu.clear_fault()?;
+            let planes = |act: &GemmAct32, n: usize| -> Result<Planes32, GateError> {
+                let st = act.steps();
+                Ok((
+                    act.q().to_host_vec(stream)?[..n * 16 * st].to_vec(),
+                    act.d().to_host_vec(stream)?[..n * 2 * st].to_vec(),
+                    act.s().to_host_vec(stream)?[..n * 2 * st].to_vec(),
+                ))
+            };
+            let col_eq = |a: &Planes32, b: &Planes32, st: usize, c: usize| -> bool {
+                let (q, h) = (c * 16 * st..(c + 1) * 16 * st, c * 2 * st..(c + 1) * 2 * st);
+                a.0[q.clone()] == b.0[q]
+                    && a.1[h.clone()]
+                        .iter()
+                        .zip(&b.1[h.clone()])
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                    && a.2[h.clone()] == b.2[h]
+            };
+            // One case: the planes before (another quantization's), the sel launch over `xin`,
+            // and the two launches over `xh`; the card columns' and host columns' findings.
+            let one = |k: usize, places: &[u32], xh: &[f32], xin: &[f32]| {
+                let n = places.len();
+                let mut act = GemmAct32::new(stream, n, k)?;
+                let pre = DeviceBuffer::from_host(stream, &activations(k, n, 9980))?;
+                dev.g32
+                    .enqueue_quantize_gemm32(stream, &pre, n, &mut act, sink)?;
+                let before = planes(&act, n)?;
+                let x = DeviceBuffer::from_host(stream, xin)?;
+                let sel = DeviceBuffer::from_host(stream, places)?;
+                dev.g32.enqueue_quantize_gemm32_relu2_clamp_sel(
+                    stream,
+                    (&x, n),
+                    (&sel, n_card),
+                    CLAMP_SCALE,
+                    &mut act,
+                    sink,
+                )?;
+                let got = planes(&act, n)?;
+                stream.synchronize()?;
+                let fault = gpu.take_fault()?;
+                let xd = DeviceBuffer::from_host(stream, xh)?;
+                let mut sq = DeviceBuffer::<f32>::zeroed(stream, n * k)?;
+                clamp.enqueue_rows(stream, &xd, n * k, CLAMP_SCALE, sink, &mut sq)?;
+                let mut two = GemmAct32::new(stream, n, k)?;
+                dev.g32
+                    .enqueue_quantize_gemm32(stream, &sq, n, &mut two, sink)?;
+                let want = planes(&two, n)?;
+                stream.synchronize()?;
+                let fault2 = gpu.take_fault()?;
+                let st = act.steps();
+                let (mut card_off, mut host_moved) = (0usize, 0usize);
+                for (c, &p) in places.iter().enumerate() {
+                    if p == HOST || p as usize >= n_card {
+                        host_moved += usize::from(!col_eq(&got, &before, st, c));
+                    } else {
+                        card_off += usize::from(!col_eq(&got, &want, st, c));
+                    }
+                }
+                Ok::<_, GateError>((card_off, host_moved, fault, fault2))
+            };
+            for k in [96usize, 768, 4096] {
+                for n in [1usize, 9, 640] {
+                    let places: Vec<u32> = (0..n)
+                        .map(|c| {
+                            if c % 4 == 3 {
+                                HOST
+                            } else {
+                                (c % n_card) as u32
+                            }
+                        })
+                        .collect();
+                    let xh: Vec<f32> = activations(k, n, 9970 + (k + n) as u32)
+                        .into_iter()
+                        .map(|v| 40.0 * v)
+                        .collect();
+                    let mut xin = xh.clone();
+                    for (c, &p) in places.iter().enumerate() {
+                        if p == HOST {
+                            xin[c * k..(c + 1) * k].fill(f32::NAN);
+                        }
+                    }
+                    let (card_off, host_moved, fault, fault2) = one(k, &places, &xh, &xin)?;
+                    let bent = xh
+                        .iter()
+                        .filter(|&&v| {
+                            let sq = f64::from(v.max(0.0)) * f64::from(v.max(0.0));
+                            sq > 0.0
+                                && (f64::from(clamped_relu2(v, CLAMP_SCALE)) - sq).abs() > 0.01 * sq
+                        })
+                        .count();
+                    let pass = card_off == 0
+                        && host_moved == 0
+                        && fault.is_none()
+                        && fault2.is_none()
+                        && (n == 1 || bent > 0);
+                    println!(
+                        "gemm32 case=g32_relu2_clamp K={k} cols={n} card_cols_off={card_off} \
+                         host_cols_moved={host_moved} clamp_bent_inputs={bent} fault={} {}",
+                        fault.map_or_else(|| "none".into(), |f| f.to_string()),
+                        verdict(pass)
+                    );
+                    ok &= pass;
+                }
+            }
+            // A place past the card: raised as `ExpertId`, its column's planes as they were.
+            {
+                let (k, n) = (96usize, 9usize);
+                let mut places: Vec<u32> = (0..n).map(|c| (c % n_card) as u32).collect();
+                places[5] = n_card as u32;
+                let xh: Vec<f32> = activations(k, n, 9990)
+                    .into_iter()
+                    .map(|v| 40.0 * v)
+                    .collect();
+                let (card_off, host_moved, fault, _) = one(k, &places, &xh, &xh)?;
+                let site = fault == Some(Fault::at(LAYER_NONE, FaultSite::ExpertId));
+                let pass = card_off == 0 && host_moved == 0 && site;
+                println!(
+                    "gemm32 case=g32_relu2_clamp fault=place_past_card card_cols_off={card_off} \
+                     column_moved={host_moved} site_expert_id={site} {}",
+                    verdict(pass)
+                );
+                ok &= pass;
+            }
+            Ok(ok)
+        }
+
         /// The dense cases: per K a Q8_0 stack (planes and file words from
         /// the same bytes) and a Q5_1 stack of [`ROWS`] rows, per column
         /// count one quantization and the three entries through the dense
@@ -5664,7 +5878,7 @@ mod gate {
                                 "-".to_string()
                             }
                             Lay::Q8File => bits_equal(&got, &y8).to_string(),
-                            Lay::Iq4Nl | Lay::Q2_0 | Lay::Q51 => "-".to_string(),
+                            Lay::Iq4Nl | Lay::Mxfp4 | Lay::Q2_0 | Lay::Q51 => "-".to_string(),
                         };
                         let fault = gpu.take_fault()?;
                         let pass = act_ok
@@ -7555,6 +7769,27 @@ mod gate {
             )
         }
 
+        /// The MXFP4 card route of Mistral 5's clamped relu² experts
+        /// (`gemm_mxfp4`): the IQ4_NL case's clauses over a synthetic MXFP4
+        /// stack of the same shape (64 experts × 2560 rows at K 640, random
+        /// nibble codes, E8M0 scales `2^-10 .. 2^-1`), less the two an MXFP4
+        /// stack has no subject for: the BF16 store (no BF16 entry) and the
+        /// NaN `d` (an E8M0 byte is a finite power of two by ggml's half rule,
+        /// every byte).
+        fn mxfp4_case(dev: &Dev<'_>) -> Result<bool, GateError> {
+            if !wanted("m5_mxfp4") {
+                return Ok(true);
+            }
+            let (n_exp, rows, k) = (64usize, 2560usize, 640usize);
+            let (w, dec) = weights_mxfp4(n_exp * rows, k, 0x3602)?;
+            file_block_down_case(
+                dev,
+                (("m5_mxfp4", Lay::Mxfp4), (w, dec)),
+                (n_exp, rows),
+                "MXFP4 rows at K = 672",
+            )
+        }
+
         /// The clauses of the Qwen3.8 card route's file-block down GEMMs over
         /// the stack `w` (decoded, `dec` its decode checked against ggml) of
         /// `n_exp` experts × `rows` rows read in layout `lay`, printed as case
@@ -7620,19 +7855,25 @@ mod gate {
                         n_slots,
                     )?;
                     let wgt = res.weight(lay)?;
-                    let bf16 = bf16_product32(dev, wgt, rows, (&act, &route), &got)?;
+                    // MXFP4 has no BF16 entry: no clause, printed `-`.
+                    let bf16 = if lay == Lay::Mxfp4 {
+                        None
+                    } else {
+                        Some(bf16_product32(dev, wgt, rows, (&act, &route), &got)?)
+                    };
                     let fault = gpu.take_fault()?;
                     let pass = dec
                         && unwritten == 0
                         && band_off == 0
                         && bits_off == 0
-                        && bf16
+                        && bf16 != Some(false)
                         && fault.is_none();
                     println!(
                         "gemm32 case={tag} down T={t} routing={r:?} slots={n_slots} \
                          decode_vs_ggml={dec} unwritten={unwritten} checked={checked} \
                          worst_err_over_band={worst:.3} band_off={band_off} \
-                         contract_bits_differ={bits_off} bf16_eq_f32_rne={bf16} y_fnv={:016x} {}",
+                         contract_bits_differ={bits_off} bf16_eq_f32_rne={} y_fnv={:016x} {}",
+                        bf16.map_or_else(|| "-".to_string(), |b| b.to_string()),
                         Fnv1a64::default().f32s(&got).value(),
                         verdict(pass)
                     );
@@ -7681,8 +7922,8 @@ mod gate {
             }
             // A NaN f16 `d` in block 0 of expert 0's row 0: the outputs of
             // the slots on that expert's row 0 are NaN, every other output
-            // finite — no silent failure.
-            {
+            // finite — no silent failure. MXFP4's scale byte has no NaN.
+            if lay != Lay::Mxfp4 {
                 let mut bytes = w.bytes.clone();
                 bytes[0..2].copy_from_slice(&0x7e00u16.to_le_bytes());
                 let wn = Wts {
@@ -11204,6 +11445,7 @@ mod gate {
             let mut ok = quant_case(&dev)?;
             ok &= swiglu_act_case(&dev)?;
             ok &= relu_sqr_case(&dev)?;
+            ok &= relu2_clamp_case(&dev)?;
             ok &= dense_case(&dev)?;
             ok &= slab_case(&dev)?;
             ok &= routed_case(&dev)?;
@@ -11215,6 +11457,7 @@ mod gate {
             ok &= nvfp4_gate_up_case(&dev)?;
             ok &= q5_0p_case(&dev)?;
             ok &= iq4nl_case(&dev)?;
+            ok &= mxfp4_case(&dev)?;
             ok &= q2_0_case(&dev)?;
             ok &= remap_case(&dev)?;
             ok &= f32tile_case(&dev)?;

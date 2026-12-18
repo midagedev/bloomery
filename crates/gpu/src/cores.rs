@@ -106,9 +106,13 @@ pub(crate) fn funnel16(lo: u32, hi: u32) -> u32 {
 }
 
 /// The global-space address of `p`, for a PTX instruction on the global
-/// state space.
+/// state space. Public for the family crates' kernels (`bloomery_gpu_mistral5::gdp`).
 #[inline(always)]
-pub(crate) fn global_addr<T>(p: *const T) -> u64 {
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "a register-only address conversion: the asm reads the pointer's bits, never its memory"
+)]
+pub fn global_addr<T>(p: *const T) -> u64 {
     let g: u64;
     // SAFETY: a register-only address conversion; nothing is dereferenced.
     unsafe {

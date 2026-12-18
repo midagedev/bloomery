@@ -112,6 +112,12 @@ pub trait FolderMap: Sized {
     /// The tokenizer's vocabulary fields of the config.
     fn vocab(&self) -> &VocabSpec;
 
+    /// The quantization config the folder's tensors are placed by: the folder's `config.json`
+    /// (and `hf_quant_config.json`) unless the map's folder has none of its own.
+    fn quant_config(&self, dir: &Path) -> Result<Config, Error> {
+        Ok(Config::read(dir)?)
+    }
+
     /// The tensors a folder of this config stores, and which of the index's other names the map
     /// skips; `None` for a map that cannot say them from the config alone. `prepare --follow`
     /// plans from them before the folder's shards are all there and holds each shard's own
@@ -195,6 +201,31 @@ pub enum Origin {
     /// scales are stored compressed, read back once into the scale store ([`scales`]); a stack
     /// stored in another (BF16) is made.
     Stack { ty: GgmlType, layout: StackLayout },
+}
+
+/// The origin a map's [`Origin::Stack`] of type `ty` takes in a folder whose tensor is `format`.
+/// The stack is kept in the rows type its format gives ([`modelopt::type_of`]). The map names it
+/// where its folder holds one form; a folder whose layers hold another (an MLX folder whose
+/// experts mix `nvfp4` and `mxfp8`) keeps the type its plan places; a format with no rows type is
+/// made, not kept. MXFP4 rows are kept only where the map names them: a plan of another type is
+/// never moved to them, so a folder's MXFP4 layer under such a map is made as it always was.
+fn stack_kept_as(format: Format, ty: GgmlType, layout: StackLayout) -> Origin {
+    match modelopt::type_of(format, Use::Rows) {
+        Some(rows) if rows == ty.as_u32() => Origin::Stack { ty, layout },
+        Some(rows)
+            if rows != GgmlType::MXFP4_ROWS.as_u32()
+                && matches!(
+                    ty,
+                    GgmlType::NVFP4_ROWS | GgmlType::MXFP8 | GgmlType::F8E4M3_ROWS
+                ) =>
+        {
+            Origin::Stack {
+                ty: GgmlType::from_u32(rows),
+                layout,
+            }
+        }
+        _ => Origin::Made,
+    }
 }
 
 /// Where a plan reads a tensor its map keeps in place ([`Origin::File`], [`Origin::Stack`]).
@@ -422,7 +453,13 @@ pub fn read_staged<M: FolderMap>(
 
 /// A folder's config, read.
 pub(crate) fn read_config(dir: &Path) -> Result<Json, Error> {
-    read_json(&dir.join("config.json"))
+    let config = dir.join("config.json");
+    let params = dir.join("params.json");
+    // A Mistral consolidated folder has `params.json` where Hugging Face has `config.json`.
+    if !config.exists() && params.exists() {
+        return crate::arch::mistral5::from_params(read_json(&params)?);
+    }
+    read_json(&config)
 }
 
 /// The JSON file at `path`, read; a file that cannot be read or parsed is refused by its path.
@@ -514,7 +551,13 @@ fn fold<M: FolderMap>(
         plan,
         planned,
         skipped,
-    } = plan_tensors(&checkpoint, &Config::read(dir)?, &entries, q8, keep)?;
+    } = plan_tensors(
+        &checkpoint,
+        &checkpoint.quant_config(dir)?,
+        &entries,
+        q8,
+        keep,
+    )?;
     let planned = select.apply(planned)?;
     let kvs = checkpoint.header(
         &planned
@@ -534,15 +577,66 @@ fn fold<M: FolderMap>(
 }
 
 /// The map's keys `kvs` with the folder's tokenizer keys added, and serving's tokenizer built from
-/// them and checked against Hugging Face's ([`served_as_hf`]).
+/// them and checked against Hugging Face's ([`served_as_hf`]); a folder with `tekken.json` and no
+/// `tokenizer.json` is read as Mistral's file ([`tekken_tokenized`]).
 fn tokenized<M: FolderMap>(
     dir: &Path,
     checkpoint: &M,
     mut kvs: Vec<(String, Value)>,
 ) -> Result<(Vec<(String, Value)>, tokenizer::Tokenizer), Error> {
+    if !dir.join("tokenizer.json").exists() && dir.join("tekken.json").exists() {
+        return tekken_tokenized(dir, checkpoint.vocab().size(), kvs);
+    }
     let vocab = hf::vocab::keys(dir, checkpoint.vocab())?;
     kvs.extend(vocab.keys.iter().cloned());
     let tokenizer = served_as_hf(&kvs, &vocab)?;
+    Ok((kvs, tokenizer))
+}
+
+/// A folder whose vocabulary is Mistral's `tekken.json`, which ships with no `tokenizer.json`, no
+/// chat template and no sampling defaults: the file's own keys ([`tokenizer::Tekken`]), then the
+/// model's row for what the folder lacks (`models::mistral5::header_keys`: the template of
+/// tokenizer version `v15` and the card's sampling). Hugging Face has no tokenizer to check
+/// serving's against here; the reader checks the tokenizer it built against the file's own counts
+/// and special ids ([`tokenizer::Tekken::tokenizer`]), and this checks the file's size against the
+/// `vocab_size` the folder's config names, so an embedding row without a token or a token without
+/// an embedding row is refused by name.
+fn tekken_tokenized(
+    dir: &Path,
+    vocab_size: u32,
+    mut kvs: Vec<(String, Value)>,
+) -> Result<(Vec<(String, Value)>, tokenizer::Tokenizer), Error> {
+    use model::arch::models::mistral5;
+    let path = dir.join("tekken.json");
+    let refused = |what: String| Error::Refused(format!("{}: {what}", path.display()));
+    let file = tokenizer::Tekken::read_file(&path).map_err(|e| refused(e.to_string()))?;
+    if file.version() != mistral5::TEKKEN_VERSION {
+        return Err(refused(format!(
+            "tokenizer version {:?}; the chat template of this build is {:?}'s",
+            file.version(),
+            mistral5::TEKKEN_VERSION
+        )));
+    }
+    let tokenizer = file.tokenizer().map_err(|e| refused(e.to_string()))?;
+    if tokenizer.n_vocab() as u64 != u64::from(vocab_size) {
+        return Err(refused(format!(
+            "{} tokens, and the folder's vocab_size is {vocab_size}",
+            tokenizer.n_vocab()
+        )));
+    }
+    let added: Vec<_> = file
+        .keys()
+        .iter()
+        .cloned()
+        .chain(mistral5::header_keys())
+        .collect();
+    if let Some((key, _)) = added
+        .iter()
+        .find(|(k, _)| kvs.iter().any(|(have, _)| have == k))
+    {
+        return Err(refused(format!("the folder's header already has {key}")));
+    }
+    kvs.extend(added);
     Ok((kvs, tokenizer))
 }
 
@@ -718,6 +812,57 @@ pub fn open_as<M: FolderMap>(dir: &Path, config: &Json, ask: Ask) -> Result<Open
         rows,
         skipped,
         tokenizer,
+    })
+}
+
+/// A folder opened for a reader of weights alone: [`Opened`] without its tokenizer, for a folder whose tokenizer file no reader
+/// takes yet (a Mistral `tekken.json`) or that has none (a cut fixture). The header, the part source and the row tables are the
+/// ones [`open`] builds: only [`tokenized`] is left out, so the header carries the map's keys and not the vocabulary's.
+pub struct OpenedHeader {
+    /// [`Opened::header`].
+    pub header: Split,
+    /// [`Opened::source`].
+    pub source: part::Checkpoint,
+    /// [`Opened::rows`].
+    pub rows: BTreeMap<String, StoredRows>,
+    /// [`Opened::skipped`].
+    pub skipped: BTreeMap<String, String>,
+}
+
+/// The folder `dir` opened as the map `M` reads it, with no tokenizer read ([`OpenedHeader`]); `ask` as in [`open_for`]. Any
+/// refusal of the map, of [`plan_tensors`] or of the places its tensors ask for is the folder's.
+pub fn open_untokenized<M: FolderMap>(dir: &Path, ask: Ask) -> Result<OpenedHeader, Error> {
+    let checkpoint = M::parse(&read_config(dir)?)?;
+    let checkpoint = if ask.fp8 {
+        checkpoint.for_fp8()
+    } else {
+        checkpoint
+    };
+    let Folded {
+        checkpoint,
+        folder,
+        plan,
+        planned,
+        skipped,
+        kvs,
+    } = fold(dir, checkpoint, ask.q8, Keep::InPlace, &Select::default())?;
+    let Assembled {
+        header,
+        source,
+        rows,
+        ..
+    } = assemble(
+        &checkpoint,
+        dir,
+        (folder, plan, planned),
+        &kvs,
+        scales::store().as_deref(),
+    )?;
+    Ok(OpenedHeader {
+        header,
+        source,
+        rows,
+        skipped,
     })
 }
 
@@ -1001,8 +1146,9 @@ fn scale_name(name: &str) -> String {
 /// The stack `decl`, mapped as `m`, where `folder` stores it: each expert's code plane and its
 /// block-scale plane, two runs wherever the folder keeps them, each in its own shard
 /// ([`StackLayout::Planes`]), with the expert's tensor scale, the factor its results are
-/// multiplied by; a block scale stored compressed is the plain one `wanted` places in the scale
-/// store. Every code plane has the stack's size, and every block-scale plane.
+/// multiplied by (none for OCP's MXFP4, which has no tensor scale); a block scale stored
+/// compressed is the plain one `wanted` places in the scale store. Every code plane has the
+/// stack's size, and every block-scale plane.
 fn stack_in_place<S>(
     folder: &Folder,
     plan: &Plan,
@@ -1034,12 +1180,17 @@ fn stack_in_place<S>(
     let mut scales = Vec::with_capacity(m.sources.len());
     let mut per: Option<(u64, u64)> = None;
     for (source, placed) in m.placed(plan)? {
-        let (scale, scale_file, planes) = if placed.format == placed.format.decoded() {
+        let (scale, scale_file, planes) = if placed.format == Format::Mxfp4 {
+            let block_scale = modelopt::mxfp4_rows_scale(&get, source, placed)?;
+            let (file, planes) = folder.file_range(block_scale)?;
+            (None, file, planes)
+        } else if placed.format == placed.format.decoded() {
             let (scale, block_scale) = modelopt::nvfp4_rows_scale(&get, source, placed)?;
             let (file, planes) = folder.file_range(block_scale)?;
-            (scale, file, planes)
+            (Some(scale), file, planes)
         } else {
-            wanted.push(folder, source, placed)?
+            let (scale, file, planes) = wanted.push(folder, source, placed)?;
+            (Some(scale), file, planes)
         };
         let (codes_file, codes) = folder.file_range(source)?;
         let sizes = (codes.end - codes.start, planes.end - planes.start);
@@ -1055,7 +1206,7 @@ fn stack_in_place<S>(
         codes_at.push(codes.start);
         scales_in.push(scale_file);
         scales_at.push(planes.start);
-        scales.push(scale);
+        scales.extend(scale);
     }
     let Some((codes_per, scales_per)) = per else {
         return Err(format!("{name}: a stack of no matrix").into());
@@ -1312,29 +1463,31 @@ pub fn planned_tensors<S>(
     for (name, mut m) in mapped {
         let source = &m.sources[0];
         let format = modelopt::format_of(&m.placed(plan)?)?;
+        if m.role == Use::Mxfp8Scaled
+            && m.placed(plan)?.iter().any(|(_, p)| p.companions.is_empty())
+        {
+            return Err(refuse(
+                source,
+                "is read as MXFP8 under a qscale_weight, and none sits beside it",
+            ));
+        }
+        // The scale a BF16 weight was placed with ([`quant_config::plan`]'s `qscale_weight` branch) is read by one role. Any
+        // other would write the weight alone and drop its scale: a conversion that looks whole and is not.
+        if m.role != Use::Mxfp8Scaled
+            && m.placed(plan)?
+                .iter()
+                .any(|(_, p)| p.format == Format::Bf16 && !p.companions.is_empty())
+        {
+            return Err(refuse(
+                source,
+                "has a qscale_weight beside it, and its role does not read it: the weight alone would be written and the scale dropped",
+            ));
+        }
         m.role = m.role.of(format);
         m.origin = match (keep, m.origin) {
             (Keep::Made | Keep::Source, _) => Origin::Made,
             (Keep::InPlace, Origin::Stack { ty, layout }) => {
-                // The stack is kept in the rows type its format gives ([`modelopt::type_of`]).
-                // The map names it where its folder holds one form; a folder whose layers hold
-                // another (an MLX folder whose experts mix `nvfp4` and `mxfp8`) keeps the type
-                // its plan places; a format with no rows type is made, not kept.
-                match modelopt::type_of(format.decoded(), Use::Rows) {
-                    Some(rows) if rows == ty.as_u32() => Origin::Stack { ty, layout },
-                    Some(rows)
-                        if matches!(
-                            ty,
-                            GgmlType::NVFP4_ROWS | GgmlType::MXFP8 | GgmlType::F8E4M3_ROWS
-                        ) =>
-                    {
-                        Origin::Stack {
-                            ty: GgmlType::from_u32(rows),
-                            layout,
-                        }
-                    }
-                    _ => Origin::Made,
-                }
+                stack_kept_as(format.decoded(), ty, layout)
             }
             (Keep::InPlace, origin) => origin,
         };
@@ -1373,12 +1526,24 @@ pub fn planned_tensors<S>(
                 {
                     m.role = Use::Matrix(Plain::F32);
                 }
-                modelopt::type_of(format, m.role).ok_or_else(|| {
+                let made = modelopt::type_of(format, m.role).ok_or_else(|| {
                     refuse(
                         source,
                         format!("{format} read as {:?} has no GGUF type here", m.role),
                     )
-                })?
+                })?;
+                // MXFP4 rows are the folder's own planes, kept in place: the writer has no made form of
+                // them, so a plan that made them would fail at the write.
+                if made == GgmlType::MXFP4_ROWS.as_u32() {
+                    return Err(refuse(
+                        source,
+                        format!(
+                            "{format} read as {:?} is MXFP4 rows, held in place only: a made tensor has no such form",
+                            m.role
+                        ),
+                    ));
+                }
+                made
             }
             Origin::File(ty) => kept_file(&name, &m, ty, format, stored)?,
             Origin::Stack { ty, .. } => kept_stack(&name, &m, ty)?,
@@ -1395,7 +1560,7 @@ pub fn planned_tensors<S>(
             .reads_scale()
             .then_some(match m.role {
                 Use::Rows => 1,
-                Use::Matrix(_) | Use::Q8_0 | Use::Fp8Rows => {
+                Use::Matrix(_) | Use::Q8_0 | Use::Fp8Rows | Use::Mxfp8Scaled => {
                     if m.dims.len() == 3 {
                         m.dims[2] as usize
                     } else {
@@ -1699,6 +1864,32 @@ mod tests {
     use crate::test_support::temp_dir;
 
     use super::*;
+
+    /// A stack a map names as MXFP4 rows is kept in place where the folder holds MXFP4 pairs,
+    /// and made where it holds another format; a stack a map names as another rows type keeps
+    /// its plan over an MXFP4 layer's format as a format with no rows type of its own would:
+    /// made, never moved to MXFP4 rows. The mix of NVFP4 and MXFP8 stays as it was.
+    #[test]
+    fn mxfp4_rows_are_kept_only_where_the_map_names_them() {
+        let planes = StackLayout::Planes;
+        let kept = |format, ty| stack_kept_as(format, ty, planes);
+        let stack = |ty| Origin::Stack { ty, layout: planes };
+        assert_eq!(
+            kept(Format::Mxfp4, GgmlType::MXFP4_ROWS),
+            stack(GgmlType::MXFP4_ROWS)
+        );
+        assert_eq!(kept(Format::Bf16, GgmlType::MXFP4_ROWS), Origin::Made);
+        assert_eq!(kept(Format::Mxfp4, GgmlType::NVFP4_ROWS), Origin::Made);
+        assert_eq!(kept(Format::Mxfp4, GgmlType::MXFP8), Origin::Made);
+        assert_eq!(
+            kept(Format::Nvfp4, GgmlType::NVFP4_ROWS),
+            stack(GgmlType::NVFP4_ROWS)
+        );
+        assert_eq!(
+            kept(Format::Mxfp8, GgmlType::NVFP4_ROWS),
+            stack(GgmlType::MXFP8)
+        );
+    }
 
     /// A table in F8 parts across two shards is read where the folder stores it: each part's
     /// byte range in its shard, in the parts' order, at the one tensor scale. Parts at unequal
@@ -2843,5 +3034,337 @@ mod tests {
         let mut n = gain(GgmlType::BF16.as_u32(), &[1.0]);
         let e = PlusOne.apply(&mut n).unwrap_err();
         assert!(e.contains("+1 needs F32, not type"), "{e}");
+    }
+
+    /// The folder of Mistral 5's released shape with the fixture cut of its `tekken.json` and
+    /// `vocab_size` set to the cut's: `(directory, checkpoint)`.
+    fn tekken_folder(name: &str) -> (PathBuf, crate::arch::mistral5::Checkpoint) {
+        let dir = temp_dir(name);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(
+                &include_bytes!("../../tokenizer/tests/fixtures/mistral5/tekken.json.gz")[..],
+            ),
+            &mut bytes,
+        )
+        .unwrap();
+        std::fs::write(dir.join("tekken.json"), bytes).unwrap();
+        let mut p = crate::test_support::json("mistral5-params.json");
+        p["vocab_size"] = Json::from(FIXTURE_TOKENS);
+        let params = crate::arch::mistral5::from_params(p).unwrap();
+        (
+            dir,
+            crate::arch::mistral5::Checkpoint::parse(&params).unwrap(),
+        )
+    }
+
+    /// The ids of the fixture cut of Mistral 5's `tekken.json`: 3061 vocabulary tokens and the
+    /// 1000 special tokens.
+    const FIXTURE_TOKENS: u32 = 4061;
+
+    /// A folder that holds `tekken.json` and no `tokenizer.json` opens as Mistral's file: the
+    /// file's keys, the model's template and sampling, and serving's tokenizer built from them,
+    /// whose ids are the file's, `</s>` the one stop, and the template's `[THINK]`, `[INST]` and
+    /// `[TOOL_CALLS]` each one special token.
+    #[test]
+    fn a_tekken_folder_opens_as_mistrals_file() {
+        let (dir, checkpoint) = tekken_folder("tekken-open");
+        let (kvs, tok) = tokenized(&dir, &checkpoint, vec![]).unwrap();
+        let get = |name: &str| kvs.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+        assert_eq!(
+            get("tokenizer.ggml.pre").and_then(Value::as_str),
+            Some("tekken-num3")
+        );
+        assert_eq!(
+            get("tokenizer.chat_template").and_then(Value::as_str),
+            Some(model::arch::models::mistral5::CHAT_TEMPLATE)
+        );
+        for key in [
+            "general.sampling.temp",
+            "general.sampling.top_p",
+            "general.sampling.min_p",
+        ] {
+            assert!(matches!(get(key), Some(Value::F32(_))), "{key}");
+        }
+        assert_eq!(tok.n_vocab(), FIXTURE_TOKENS as usize);
+        assert_eq!(tok.eog(), [2]);
+        for (text, id) in [
+            ("[INST]", 3),
+            ("[THINK]", 34),
+            ("[TOOL_CALLS]", 9),
+            ("</s>", 2),
+        ] {
+            assert_eq!(tok.encode(text, false, true), [id], "{text}");
+        }
+        // The same keys build the same tokenizer through the GGUF header's reader.
+        let again = tokenizer::Tokenizer::from_keys(&kvs).unwrap();
+        assert_eq!(
+            again.encode("[INST]hi[/INST]", false, true),
+            tok.encode("[INST]hi[/INST]", false, true)
+        );
+        std::fs::remove_file(dir.join("tekken.json")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A `tekken.json` the reader cannot honour, a size the folder's config does not name, and a
+    /// header that already has a key the row writes are each a refusal that names the fault; a
+    /// folder with neither tokenizer file is still the vocabulary reader's refusal.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with the size check removed the second case opens
+    /// (`folder.rs:3025`).
+    #[test]
+    fn a_tekken_folder_that_does_not_fit_is_refused_by_name() {
+        let (dir, checkpoint) = tekken_folder("tekken-refused");
+        let e = |dir: &Path, vocab: Vec<(String, Value)>| {
+            tokenized(dir, &checkpoint, vocab)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        // A file that is not a tekken.json.
+        std::fs::write(dir.join("tekken.json"), "{}").unwrap();
+        let not_a_tekken = e(&dir, vec![]);
+        assert!(
+            not_a_tekken.contains("tekken.json: ") && not_a_tekken.contains("config"),
+            "{not_a_tekken}"
+        );
+        // A size the config does not name: the real folder's vocab_size against the cut.
+        let params =
+            crate::arch::mistral5::from_params(crate::test_support::json("mistral5-params.json"))
+                .unwrap();
+        let real = crate::arch::mistral5::Checkpoint::parse(&params).unwrap();
+        let (cut, _) = tekken_folder("tekken-size");
+        let size = tokenized(&cut, &real, vec![]).err().unwrap().to_string();
+        assert!(
+            size.contains("4061 tokens, and the folder's vocab_size is"),
+            "{size}"
+        );
+        // A header that already holds a key.
+        let dup = tokenized(
+            &cut,
+            &checkpoint,
+            vec![(
+                "tokenizer.chat_template".to_string(),
+                Value::String(String::new()),
+            )],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            dup.contains("the folder's header already has tokenizer.chat_template"),
+            "{dup}"
+        );
+        // Neither tokenizer file.
+        std::fs::remove_file(cut.join("tekken.json")).unwrap();
+        let none = tokenized(&cut, &checkpoint, vec![])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!none.contains("tekken"), "{none}");
+        for d in [&dir, &cut] {
+            let _ = std::fs::remove_file(d.join("tekken.json"));
+            std::fs::remove_dir(d).unwrap();
+        }
+    }
+
+    /// An MLX stack kept in place holds a tensor scale an expert where its type reads one (nvfp4: the
+    /// expert's global scale over the formats' maxima) and none where it does not (mxfp8, whose E8M0
+    /// block scales are all it has): `gguf::Place::check` refuses a scale given to a type that reads none,
+    /// so a producer that wrote the 1.0 of the old comment would refuse every MLX mxfp8 folder.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with `mlx_expert_planes` answering `vec![1.0; experts]` for mxfp8 the
+    /// stack holds two scales and this is red.
+    #[test]
+    fn an_mlx_stack_in_place_holds_a_scale_only_where_its_type_reads_one() {
+        let dir = temp_dir("folder-mlx-stack");
+        let weight = vec![0x38u8; 2 * 2 * 8 * 4];
+        let groups = vec![0x38u8; 2 * 2 * 4];
+        let global = [3.0f32.to_le_bytes(), 5.0f32.to_le_bytes()].concat();
+        // Two experts of two rows of eight words: mxfp8 holds 32 values a row (one group), nvfp4 64 (four).
+        let tensors: Vec<(&str, &str, &[usize], &[u8])> = vec![
+            ("m.weight", "U32", &[2, 2, 8], &weight),
+            ("m.scales", "U8", &[2, 2, 1], &groups[..4]),
+            ("n.weight", "U32", &[2, 2, 8], &weight),
+            ("n.scales", "U8", &[2, 2, 4], &groups),
+            ("n.global_scale", "F32", &[2], &global),
+        ];
+        std::fs::write(dir.join("a.safetensors"), safetensors::write(&tensors)).unwrap();
+        std::fs::write(
+            dir.join(Folder::INDEX),
+            json!({"weight_map": tensors.iter().map(|t| (t.0, "a.safetensors"))
+                .collect::<BTreeMap<_, _>>()})
+            .to_string(),
+        )
+        .unwrap();
+        let folder = Folder::open(&dir).unwrap();
+        let mut plan = Plan::default();
+        for (name, format, companions) in [
+            ("m.weight", Format::MlxMxfp8, vec!["m.scales"]),
+            (
+                "n.weight",
+                Format::MlxNvfp4,
+                vec!["n.scales", "n.global_scale"],
+            ),
+        ] {
+            plan.placed.insert(
+                name.to_string(),
+                Placed {
+                    format,
+                    companions: companions.into_iter().map(String::from).collect(),
+                },
+            );
+        }
+        let mut wanted = scales::Wanted::new(&dir, None).unwrap();
+        let mut stack = |source: &str, ty: GgmlType, dims: Vec<u64>| {
+            let m = Mapped::<()> {
+                sources: vec![source.to_string()],
+                role: Use::Rows,
+                steps: vec![],
+                dims: dims.clone(),
+                origin: Origin::Stack {
+                    ty,
+                    layout: StackLayout::Planes,
+                },
+            };
+            let decl = TensorDecl {
+                name: "exps.weight".into(),
+                dims,
+                type_id: ty.as_u32(),
+                nbytes: 0,
+            };
+            match stack_in_place(&folder, &plan, &decl, &m, StackLayout::Planes, &mut wanted) {
+                Ok(Spot::Stack { scales, .. }) => scales,
+                Ok(_) => panic!("{source}: not a stack"),
+                Err(e) => panic!("{source}: {e}"),
+            }
+        };
+        assert!(
+            stack("m.weight", GgmlType::MXFP8, vec![32, 2, 2]).is_empty(),
+            "mxfp8 reads no tensor scale"
+        );
+        assert_eq!(
+            stack("n.weight", GgmlType::NVFP4_ROWS, vec![64, 2, 2]),
+            [3.0 / (6.0 * 448.0), 5.0 / (6.0 * 448.0)],
+            "nvfp4: the expert's global scale over the formats' maxima"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// MXFP4 rows are the folder's own planes, held in place: a tensor a plan would make as them (a map's
+    /// `Use::Rows` over an MXFP4 layer, under a keep that moves nothing or one that is in place without a
+    /// stack) is refused at the plan, naming the tensor, not at the write. The `Matrix` role of the same layer
+    /// still makes ggml's MXFP4 blocks.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with the refusal removed the `Use::Rows` read is planned as type 2009
+    /// (`MXFP4_ROWS`) and this is red.
+    #[test]
+    fn a_made_mxfp4_rows_tensor_is_refused_at_the_plan() {
+        let mut plan = Plan::default();
+        plan.placed.insert(
+            "m.weight".to_string(),
+            Placed {
+                format: Format::Mxfp4,
+                companions: vec!["m.weight_scale".to_string()],
+            },
+        );
+        let mapped = |role: Use| {
+            BTreeMap::from([(
+                "blk.0.ffn_up.weight".to_string(),
+                Mapped::<()> {
+                    sources: vec!["m.weight".to_string()],
+                    role,
+                    steps: vec![],
+                    dims: vec![64, 4],
+                    origin: Origin::Made,
+                },
+            )])
+        };
+        let stored = HashMap::new();
+        for keep in [Keep::Made, Keep::Source, Keep::InPlace] {
+            let e = planned_tensors(&plan, mapped(Use::Rows), false, &stored, keep)
+                .err()
+                .unwrap_or_else(|| panic!("{keep:?}: a made MXFP4 rows tensor is planned"))
+                .to_string();
+            assert!(
+                e.contains("m.weight") && e.contains("MXFP4 rows") && e.contains("in place only"),
+                "{keep:?}: {e}"
+            );
+        }
+        let read = planned_tensors(
+            &plan,
+            mapped(Use::Matrix(Plain::Q8_0)),
+            false,
+            &stored,
+            Keep::Made,
+        )
+        .expect("the Matrix role makes MXFP4 blocks");
+        assert_eq!(read[0].decl.type_id, GgmlType::MXFP4.as_u32());
+    }
+
+    /// A BF16 weight the plan places with a `qscale_weight` companion is read by [`Use::Mxfp8Scaled`] and by no other
+    /// role: any other would write the BF16 weight and drop the scale it was placed with, a conversion that looks whole
+    /// and is not. The refusal names the tensor and the scale. A BF16 weight placed with no companion is read by any role.
+    ///
+    /// FAIL-first (2026-12-18, Spark): with the refusal removed the `Matrix(Plain::Bf16)` read is planned and this is red.
+    #[test]
+    fn a_qscale_weight_no_role_reads_is_refused() {
+        let place = |companions: Vec<String>| {
+            let mut plan = Plan::default();
+            plan.placed.insert(
+                "m.weight".to_string(),
+                Placed {
+                    format: Format::Bf16,
+                    companions,
+                },
+            );
+            plan
+        };
+        let mapped = |role: Use| {
+            BTreeMap::from([(
+                "blk.0.attn_q.weight".to_string(),
+                Mapped::<()> {
+                    sources: vec!["m.weight".to_string()],
+                    role,
+                    steps: vec![],
+                    dims: vec![64, 4],
+                    origin: Origin::Made,
+                },
+            )])
+        };
+        let stored = HashMap::new();
+        let scaled = place(vec!["m.qscale_weight".to_string()]);
+        let read = planned_tensors(
+            &scaled,
+            mapped(Use::Mxfp8Scaled),
+            false,
+            &stored,
+            Keep::Made,
+        )
+        .expect("the scaled role reads the scale");
+        assert_eq!(read[0].decl.type_id, GgmlType::MXFP8.as_u32());
+        let e = planned_tensors(
+            &scaled,
+            mapped(Use::Matrix(Plain::Bf16)),
+            false,
+            &stored,
+            Keep::Made,
+        )
+        .err()
+        .expect("a role that reads the weight alone is refused")
+        .to_string();
+        assert!(
+            e.contains("m.weight") && e.contains("qscale_weight") && e.contains("does not read"),
+            "{e}"
+        );
+        let bare = place(vec![]);
+        planned_tensors(
+            &bare,
+            mapped(Use::Matrix(Plain::Bf16)),
+            false,
+            &stored,
+            Keep::Made,
+        )
+        .expect("a BF16 weight with no companion is read as BF16");
     }
 }

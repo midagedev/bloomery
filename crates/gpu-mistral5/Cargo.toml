@@ -1,0 +1,22 @@
+[package]
+name = "bloomery-gpu-mistral5"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lints]
+workspace = true
+
+[dependencies]
+cuda-device.workspace = true
+cuda-host.workspace = true
+cuda-core.workspace = true
+bloomery-chain = { path = "../chain" }
+bloomery-gpu = { path = "../gpu" }
+bloomery-gguf = { path = "../gguf" }
+bloomery-levers = { path = "../levers" }
+bloomery-model = { path = "../model" }
+# The draft block is read in place from a checkpoint folder's part source (`draft::draft_source`).
+bloomery-model-hf = { path = "../model-hf" }
+bloomery-runtime = { path = "../runtime" }

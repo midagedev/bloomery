@@ -212,6 +212,7 @@ mod gate {
             Ok(Piece {
                 bytes: self.part(layer, id, part),
                 transform: Transform::Identity,
+                with: &[],
             })
         }
 

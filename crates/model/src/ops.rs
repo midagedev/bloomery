@@ -716,6 +716,9 @@ pub enum GroupInput<'a> {
     /// (`up`) — `relu(up)²` feeds the pair's weight: the ungated expert form
     /// ([`ExpertForm::Relu2`]), whose layer holds no gate stack.
     Relu2(&'a Tensor2),
+    /// (`up`, `scale`) — `relu(scale·tanh(up/scale))²` feeds the pair's weight
+    /// ([`ExpertForm::Relu2Clamp`]), whose layer holds no gate stack.
+    Relu2Clamp(&'a Tensor2, f32),
 }
 
 /// The combine a [`GroupInput::Swiglu`], [`GroupInput::SwigluClamp`],
@@ -752,6 +755,8 @@ enum InputCombine<'a> {
     },
     /// `relu(up)²`.
     Relu2 { up: &'a Tensor2 },
+    /// `relu(scale·tanh(up/scale))²`.
+    Relu2Clamp { up: &'a Tensor2, scale: f32 },
 }
 
 impl InputCombine<'_> {
@@ -777,6 +782,7 @@ impl InputCombine<'_> {
                 linear_beta,
             } => situ_into(&gate.data, &up.data, *beta, *linear_beta, out),
             InputCombine::Relu2 { up } => relu2_into(&up.data, out),
+            InputCombine::Relu2Clamp { up, scale } => relu2_clamp_into(&up.data, *scale, out),
         }
     }
 
@@ -802,6 +808,7 @@ impl InputCombine<'_> {
                 linear_beta,
             } => situ_into(gate.col(t), up.col(t), *beta, *linear_beta, out),
             InputCombine::Relu2 { up } => relu2_into(up.col(t), out),
+            InputCombine::Relu2Clamp { up, scale } => relu2_clamp_into(up.col(t), *scale, out),
         }
     }
 
@@ -813,6 +820,7 @@ impl InputCombine<'_> {
             | InputCombine::SwigluOai { .. }
             | InputCombine::Situ { .. } => "swiglu",
             InputCombine::Relu2 { .. } => "relu2",
+            InputCombine::Relu2Clamp { .. } => "relu2_clamp",
         }
     }
 }
@@ -829,7 +837,7 @@ impl<'a> GroupInput<'a> {
             | GroupInput::SwigluGateFirst(gate, _, _)
             | GroupInput::SwigluOai(gate, _, _, _)
             | GroupInput::Situ(gate, _, _, _) => gate.view(),
-            GroupInput::Relu2(up) => up.view(),
+            GroupInput::Relu2(up) | GroupInput::Relu2Clamp(up, _) => up.view(),
         }
     }
 
@@ -877,6 +885,7 @@ impl<'a> GroupInput<'a> {
                 linear_beta,
             }),
             GroupInput::Relu2(up) => Some(InputCombine::Relu2 { up }),
+            GroupInput::Relu2Clamp(up, scale) => Some(InputCombine::Relu2Clamp { up, scale }),
         }
     }
 }
@@ -1412,12 +1421,14 @@ pub enum RowLayout {
     /// sidecar's layout, read only by [`qdot::dot_q3k_r8_cols`], a group at a
     /// time. Only the host tier's r8 stack makes a matrix of it.
     R8,
-    /// [`GgmlType::NVFP4_ROWS`] rows as a checkpoint stores a matrix: a run
-    /// of the codes of every row (`k / 2` bytes a row, value `2i` the low
-    /// nibble of byte `i`) and a run of the UE4M3 scale of every 16-value
-    /// group (`k / 16` bytes a row). The two runs lie wherever the file keeps
-    /// them, so a row is not one slice: only the planes row dot reads it,
-    /// given its code row and its scale row.
+    /// [`GgmlType::NVFP4_ROWS`] and [`GgmlType::MXFP4_ROWS`] rows as a
+    /// checkpoint stores a matrix: a run of the codes of every row (`k / 2`
+    /// bytes a row, value `2i` the low nibble of byte `i`) and a run of the
+    /// block scale of every group (the UE4M3 of each 16 values of NVFP4, the
+    /// E8M0 of each 32 of MXFP4: [`plane_group`]; `k / group` bytes a row). The
+    /// two runs lie wherever the file keeps them, so a row is not one slice:
+    /// only the planes row dot of the type reads it, given its code row and
+    /// its scale row.
     Planes,
 }
 
@@ -1441,15 +1452,27 @@ impl RowLayout {
     }
 }
 
-/// Bytes of the codes run of an `n`-row matrix of `k`-value
-/// [`GgmlType::NVFP4_ROWS`] rows in [`RowLayout::Planes`]: `n · k / 2`.
+/// The values one block-scale byte covers in a type held in [`RowLayout::Planes`]: 16 for
+/// [`GgmlType::NVFP4_ROWS`] (UE4M3), 32 for [`GgmlType::MXFP4_ROWS`] (E8M0). `None` for a type
+/// with no planes layout, which is read in no other.
+fn plane_group(ty: GgmlType) -> Option<usize> {
+    match ty {
+        GgmlType::NVFP4_ROWS => Some(16),
+        GgmlType::MXFP4_ROWS => Some(32),
+        _ => None,
+    }
+}
+
+/// Bytes of the codes run of an `n`-row matrix of `k`-value rows of a planes type
+/// ([`plane_group`]) in [`RowLayout::Planes`]: `n · k / 2`.
 fn planes_codes_bytes(k: usize, n: usize) -> usize {
     n * (k / 2)
 }
 
-/// Bytes of the group scales run of the same matrix: `n · k / 16`.
-fn planes_scales_bytes(k: usize, n: usize) -> usize {
-    n * (k / 16)
+/// Bytes of the block scales run of the same matrix of type `ty`: `n · k / group`. A type with
+/// no planes layout has none.
+fn planes_scales_bytes(ty: GgmlType, k: usize, n: usize) -> usize {
+    plane_group(ty).map_or(0, |group| n * (k / group))
 }
 
 /// Where a stack's matrices lie in the files that hold them, when they are
@@ -1575,10 +1598,10 @@ impl StackRuns {
     /// The stack `info`'s `n_expert` and the bytes of one matrix, checked
     /// against these runs over `files`. Refused by name: a header that is
     /// not a stack, an offset count other than `n_expert`, the planes layout
-    /// on a type that is not `NVFP4_ROWS` (or the reverse), runs whose sizes
-    /// are not the header's matrix (planes: `n · k / 2` code bytes and
-    /// `n · k / 16` scale bytes), a run in a shard the files lack, and a run
-    /// that ends past its file.
+    /// on a type that is not `NVFP4_ROWS` or `MXFP4_ROWS` (or the reverse),
+    /// runs whose sizes are not the header's matrix (planes: `n · k / 2` code
+    /// bytes and `n · k / group` scale bytes, [`plane_group`]), a run in a
+    /// shard the files lack, and a run that ends past its file.
     fn shape(
         &self,
         info: &TensorInfo,
@@ -1594,17 +1617,17 @@ impl StackRuns {
                 got_ne1: 1,
             });
         }
-        if (self.layout == RowLayout::Planes) != (info.ty == GgmlType::NVFP4_ROWS) {
+        if (self.layout == RowLayout::Planes) != plane_group(info.ty).is_some() {
             return Err(crate::ModelError::HostLayout {
-                what: "located stack: the planes layout holds NVFP4_ROWS rows, and NVFP4_ROWS \
-                       rows are located in no other layout",
+                what: "located stack: the planes layout holds NVFP4_ROWS and MXFP4_ROWS rows, and \
+                       those rows are located in no other layout",
                 tensor: info.name.clone(),
                 layout: self.layout.name(),
             });
         }
         let (k, n) = (k_of(info), n_of(info));
         let (want_codes, want_scales) = match self.layout {
-            RowLayout::Planes => (planes_codes_bytes(k, n), planes_scales_bytes(k, n)),
+            RowLayout::Planes => (planes_codes_bytes(k, n), planes_scales_bytes(info.ty, k, n)),
             RowLayout::Rows | RowLayout::R8 => (per, 0),
         };
         if (self.codes_per, self.scales_per) != (want_codes as u64, want_scales as u64) {
@@ -2456,6 +2479,22 @@ fn situ_into(gate: &[f32], up: &[f32], beta: f32, linear_beta: f32, out: &mut [f
     }
 }
 
+/// `relu(scale·tanh(u/scale))²` of each `up` value into `out` (Mistral 5's `clamped_relu2`, the
+/// host reference's `model::arch::mistral5::moe::clamped_relu2` value for value); a non-finite
+/// input panics by name, as [`relu2_into`]'s does.
+fn relu2_clamp_into(up: &[f32], scale: f32, out: &mut [f32]) {
+    let mut invalid = false;
+    for (o, &u) in out.iter_mut().zip(up) {
+        invalid |= !u.is_finite();
+        let r = (scale * (u / scale).tanh()).max(0.0);
+        *o = r * r;
+    }
+    if invalid {
+        let bad = up.iter().find(|u| !u.is_finite());
+        panic!("relu2_clamp: non-finite activation value {bad:?}");
+    }
+}
+
 /// `relu(up)²` into `out`: `r = max(up[i], 0)` then `r · r` of the f32,
 /// written once — the one call every relu² combine makes, on a claimant or on
 /// the caller. A NaN or an infinity in `up` is refused by name after the loop
@@ -2493,7 +2532,7 @@ fn combine_timed(combine: InputCombine<'_>) -> (Tensor2, u64) {
         | InputCombine::SwigluGateFirst { gate, .. }
         | InputCombine::SwigluOai { gate, .. }
         | InputCombine::Situ { gate, .. } => (gate.ne0, gate.ne1),
-        InputCombine::Relu2 { up } => (up.ne0, up.ne1),
+        InputCombine::Relu2 { up } | InputCombine::Relu2Clamp { up, .. } => (up.ne0, up.ne1),
     };
     let mut out = Tensor2::scratch(rows, cols);
     combine.write_par(&mut out.data);
@@ -2645,12 +2684,13 @@ fn group_core(
         );
         assert!(
             layout != RowLayout::Planes
-                || (ty == GgmlType::NVFP4_ROWS
+                || (plane_group(ty).is_some()
                     && fused
                     && b.rows.len() == planes_codes_bytes(k, n)
-                    && b.scale_plane.len() == planes_scales_bytes(k, n)),
-            "a planes matrix is made only for fused NVFP4_ROWS rows, a codes run and a scales \
-             run (StackRuns::shape): {ty} with {} and {} bytes for {n} rows of {k} values",
+                    && b.scale_plane.len() == planes_scales_bytes(ty, k, n)),
+            "a planes matrix is made only for fused NVFP4_ROWS or MXFP4_ROWS rows, a codes run \
+             and a scales run (StackRuns::shape): {ty} with {} and {} bytes for {n} rows of {k} \
+             values",
             b.rows.len(),
             b.scale_plane.len()
         );
@@ -3449,9 +3489,11 @@ impl<'a> PairWork<'a> {
     /// against the quantized columns `acol` of `cb` bytes: each row's code
     /// row and scale row, one in each run of the matrix, in one call of the
     /// planes entry over the chunk's rows and every column
-    /// ([`qdot::dot_nvfp4_planes_rows_cols`], each column's
-    /// [`qdot::dot_nvfp4_planes_row`] value bit for bit), times the matrix's
-    /// tensor scale.
+    /// ([`qdot::dot_nvfp4_planes_rows_cols`] or
+    /// [`qdot::dot_mxfp4_planes_rows_cols`] by the type, each column's
+    /// [`qdot::dot_nvfp4_planes_row`] or [`qdot::dot_mxfp4_planes_row`] value
+    /// bit for bit), times the matrix's tensor scale (1 for MXFP4_ROWS, which
+    /// has none).
     fn compute_planes(
         &self,
         rows: Range<usize>,
@@ -3461,7 +3503,9 @@ impl<'a> PairWork<'a> {
         acc: &mut profile::CallAcc,
     ) -> Result<(), crate::ModelError> {
         let (k, n) = (self.k, self.n);
-        let (code_row, scale_row) = (k / 2, k / 16);
+        let group = plane_group(self.ty)
+            .unwrap_or_else(|| panic!("a planes pair of {}: no planes type", self.ty));
+        let (code_row, scale_row) = (k / 2, k / group);
         let (codes, scales) = (self.bytes, self.scale_plane);
         assert!(
             codes.len() == n * code_row && scales.len() == n * scale_row,
@@ -3472,19 +3516,20 @@ impl<'a> PairWork<'a> {
             scales.len()
         );
         let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
-        qdot::dot_nvfp4_planes_rows_cols(
-            (codes, scales),
-            rows,
-            k,
-            (self.ne1, |t| {
-                let c = self.col(t);
-                &acol[c * cb..(c + 1) * cb]
-            }),
-            |r, t, v| {
-                // SAFETY: cell `t * n + r` is inside this chunk's row range — see the SharedOut construction site.
-                unsafe { self.out.write(t * n + r, v * self.scale) };
-            },
-        );
+        let col = |t: usize| {
+            let c = self.col(t);
+            &acol[c * cb..(c + 1) * cb]
+        };
+        let emit = |r: usize, t: usize, v: f32| {
+            // SAFETY: cell `t * n + r` is inside this chunk's row range — see the SharedOut construction site.
+            unsafe { self.out.write(t * n + r, v * self.scale) };
+        };
+        match self.ty {
+            GgmlType::MXFP4_ROWS => {
+                qdot::dot_mxfp4_planes_rows_cols((codes, scales), rows, k, (self.ne1, col), emit)
+            }
+            _ => qdot::dot_nvfp4_planes_rows_cols((codes, scales), rows, k, (self.ne1, col), emit),
+        }
         if let Some(t_dot) = t_dot {
             acc.add_dot(t_dot.elapsed().as_nanos() as u64);
         }
@@ -4298,8 +4343,8 @@ fn unit_tile_cost(ty: GgmlType, layout: RowLayout, k: usize, ne1: usize) -> Opti
     match layout {
         RowLayout::Rows => tile_cost_of(ty, k, ne1),
         RowLayout::R8 => r8_tile_cost(k, ne1),
-        // The planes tile (`qdot::dot_nvfp4_planes_rows_cols`) has no `tile_units` row, so a planes pair is cut
-        // by `row_cost`.
+        // The planes tiles (`qdot::dot_nvfp4_planes_rows_cols`, `qdot::dot_mxfp4_planes_rows_cols`) have no
+        // `tile_units` row, so a planes pair is cut by `row_cost`.
         RowLayout::Planes => None,
     }
 }
@@ -5480,6 +5525,10 @@ pub enum ExpertForm {
     /// ([`relu2_into`]). A layer of this form holds no gate stack, and the
     /// union reads its up where the gated form reads the gate and the up.
     Relu2,
+    /// Ungated tanh-clamped relu²: `[up, down]`, the combine `relu(scale·tanh(up·x/scale))²`
+    /// ([`relu2_clamp_into`], `scale` finite and above 0): Mistral 5's routed experts. Its
+    /// stacks and passes are [`ExpertForm::Relu2`]'s; only the combine differs.
+    Relu2Clamp { scale: f32 },
 }
 
 /// How an activated routed expert enters its down projection.
@@ -5537,6 +5586,7 @@ impl ExpertForm {
             ExpertForm::GatedOai { alpha, limit } => swiglu_oai_into(gate, up, alpha, limit, out),
             ExpertForm::Situ { beta, linear_beta } => situ_into(gate, up, beta, linear_beta, out),
             ExpertForm::Relu2 => relu2_into(up, out),
+            ExpertForm::Relu2Clamp { scale } => relu2_clamp_into(up, scale, out),
         }
     }
 }
@@ -5933,8 +5983,8 @@ impl UnionStack {
     /// without a fused kernel at `k` is
     /// [`crate::ModelError::HostStack`], naming `what`, the stack, its type
     /// and `k`, which every expert of the stack shares. Also refused by name:
-    /// the planes layout on a type that is not `NVFP4_ROWS`, and `NVFP4_ROWS`
-    /// in any other layout. (A type that reads a tensor scale never reaches a
+    /// the planes layout on a type that is not `NVFP4_ROWS` or `MXFP4_ROWS`,
+    /// and those types in any other layout. (A type that reads a tensor scale never reaches a
     /// stack without one an expert: [`ExpertStack::of`] refuses it.)
     pub(crate) fn of(
         s: &ExpertStack<'_>,
@@ -5958,12 +6008,12 @@ impl UnionStack {
                 layout: s.layout.name(),
             });
         }
-        // The planes layout is NVFP4_ROWS' and NVFP4_ROWS has no other the
+        // The planes layout is NVFP4_ROWS' and MXFP4_ROWS', which have no other the
         // host reads: a mismatch would dot bytes as rows they are not.
-        if (s.layout == RowLayout::Planes) != (s.ty == GgmlType::NVFP4_ROWS) {
+        if (s.layout == RowLayout::Planes) != plane_group(s.ty).is_some() {
             return Err(crate::ModelError::HostLayout {
-                what: "host union: the planes layout holds NVFP4_ROWS rows, and NVFP4_ROWS rows \
-                       are read in no other layout",
+                what: "host union: the planes layout holds NVFP4_ROWS and MXFP4_ROWS rows, and \
+                       those rows are read in no other layout",
                 tensor: s.name.to_owned(),
                 layout: s.layout.name(),
             });
@@ -6128,6 +6178,10 @@ impl CombineRows<'_> {
             ExpertForm::Relu2 => {
                 let up = &self.gu[q * self.ff..][..self.ff];
                 relu2_into(up, par);
+            }
+            ExpertForm::Relu2Clamp { scale } => {
+                let up = &self.gu[q * self.ff..][..self.ff];
+                relu2_clamp_into(up, scale, par);
             }
         }
     }
@@ -6708,7 +6762,7 @@ impl<'c, 'w> UnionCall<'c, 'w> {
             | ExpertForm::GatedGateFirst { .. }
             | ExpertForm::GatedOai { .. }
             | ExpertForm::Situ { .. } => 2 * cells,
-            ExpertForm::Relu2 => cells,
+            ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => cells,
         }
     }
 
@@ -6988,7 +7042,9 @@ impl<'c, 'w> UnionCall<'c, 'w> {
             | ExpertForm::Situ { .. } => {
                 (UnionPass::GateUp, "host_gate_up", &[self.gate, self.up][..])
             }
-            ExpertForm::Relu2 => (UnionPass::Up, "host_up", &[self.up][..]),
+            ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => {
+                (UnionPass::Up, "host_up", &[self.up][..])
+            }
         };
         // SAFETY (construction site, referenced by every access): the slabs are
         // the caller's, borrowed for the whole dispatch, each holding the call's
@@ -7692,6 +7748,26 @@ pub fn warm_share(
 
 #[cfg(test)]
 mod tests {
+
+    /// `relu2_clamp_into` is Mistral 5's `clamped_relu2` value for value (the host reference's), the
+    /// clamp bites past the scale and a negative input is 0; a non-finite input panics by name.
+    #[test]
+    fn relu2_clamp_is_the_reference_clamp() {
+        let up = [-40.0f32, -1.5, 0.0, 0.25, 3.0, 15.9, 16.0, 40.0, 1.0e4];
+        let mut out = [0.0f32; 9];
+        super::relu2_clamp_into(&up, 16.0, &mut out);
+        for (o, u) in out.iter().zip(up) {
+            let want = crate::arch::mistral5::moe::clamped_relu2(u, 16.0);
+            assert_eq!(o.to_bits(), want.to_bits(), "{u}: {o} vs {want}");
+        }
+        assert_eq!(out[0], 0.0);
+        assert!(out[8] <= 256.0 && out[8] > 255.0, "{}", out[8]);
+        let bad = std::panic::catch_unwind(|| {
+            let mut o = [0.0f32; 1];
+            super::relu2_clamp_into(&[f32::NAN], 16.0, &mut o);
+        });
+        assert!(bad.is_err());
+    }
     use super::{
         ExpertStack, GatedJoin, GroupInput, PostNorm, RowLayout, Tensor2, UnionCall, UnionPlanView,
         UnionStack, Weight, first_non_finite_col, matmul_q, matmul_q_group, matmul_q_group_into,
@@ -9404,25 +9480,40 @@ pub(crate) mod planes_tests {
     /// as made: random code bytes, then a defined UE4M3 scale a group (exponent
     /// 3 to 10, any mantissa).
     pub(crate) fn planes_matrix(k: usize, n: usize, seed: u64) -> Vec<u8> {
+        planes_matrix_of(GgmlType::NVFP4_ROWS, k, n, seed)
+    }
+
+    /// [`planes_matrix`] of the planes type `ty`: `MXFP4_ROWS` takes an E8M0 scale a 32-value
+    /// block, 2^(e - 128) with `e` 100 to 139.
+    pub(crate) fn planes_matrix_of(ty: GgmlType, k: usize, n: usize, seed: u64) -> Vec<u8> {
         let mut st = seed;
         let mut m: Vec<u8> = (0..planes_codes_bytes(k, n))
             .map(|_| next(&mut st) as u8)
             .collect();
-        m.extend(
-            (0..planes_scales_bytes(k, n))
-                .map(|_| (((3 + next(&mut st) % 8) << 3) | (next(&mut st) % 8)) as u8),
-        );
+        m.extend((0..planes_scales_bytes(ty, k, n)).map(|_| match ty {
+            GgmlType::MXFP4_ROWS => (100 + next(&mut st) % 40) as u8,
+            _ => (((3 + next(&mut st) % 8) << 3) | (next(&mut st) % 8)) as u8,
+        }));
         m
     }
 
     /// The header of an `NVFP4_ROWS` stack `{k, n, n_expert}`.
-    pub(crate) fn stack_info(name: &str, [k, n, n_expert]: [usize; 3]) -> TensorInfo {
+    pub(crate) fn stack_info(name: &str, dims: [usize; 3]) -> TensorInfo {
+        stack_info_of(GgmlType::NVFP4_ROWS, name, dims)
+    }
+
+    /// The header of a planes stack of type `ty` `{k, n, n_expert}`.
+    pub(crate) fn stack_info_of(
+        ty: GgmlType,
+        name: &str,
+        [k, n, n_expert]: [usize; 3],
+    ) -> TensorInfo {
         TensorInfo {
             name: name.to_string(),
             dims: vec![k as u64, n as u64, n_expert as u64],
-            ty: GgmlType::NVFP4_ROWS,
+            ty,
             offset: 0,
-            nbytes: (n_expert * (planes_codes_bytes(k, n) + planes_scales_bytes(k, n))) as u64,
+            nbytes: (n_expert * (planes_codes_bytes(k, n) + planes_scales_bytes(ty, k, n))) as u64,
         }
     }
 
@@ -9453,10 +9544,21 @@ pub(crate) mod planes_tests {
     pub(crate) fn place(
         span: &mut Vec<u8>,
         mats: &[Vec<u8>],
+        kn: (usize, usize),
+        order: Order,
+    ) -> StackRuns {
+        place_of(GgmlType::NVFP4_ROWS, span, mats, kn, order)
+    }
+
+    /// [`place`] of matrices of the planes type `ty`.
+    pub(crate) fn place_of(
+        ty: GgmlType,
+        span: &mut Vec<u8>,
+        mats: &[Vec<u8>],
         (k, n): (usize, usize),
         order: Order,
     ) -> StackRuns {
-        let (cp, sp) = (planes_codes_bytes(k, n), planes_scales_bytes(k, n));
+        let (cp, sp) = (planes_codes_bytes(k, n), planes_scales_bytes(ty, k, n));
         let n_expert = mats.len();
         let scrambled: Vec<usize> = (0..n_expert)
             .rev()
@@ -9501,9 +9603,14 @@ pub(crate) mod planes_tests {
     /// after expert, each expert's codes then its scales: the stack a GGUF
     /// would hold, named as located runs.
     pub(crate) fn contiguous(k: usize, n: usize, n_expert: usize) -> StackRuns {
+        contiguous_of(GgmlType::NVFP4_ROWS, k, n, n_expert)
+    }
+
+    /// [`contiguous`] of matrices of the planes type `ty`.
+    pub(crate) fn contiguous_of(ty: GgmlType, k: usize, n: usize, n_expert: usize) -> StackRuns {
         let (cp, sp) = (
             planes_codes_bytes(k, n) as u64,
-            planes_scales_bytes(k, n) as u64,
+            planes_scales_bytes(ty, k, n) as u64,
         );
         let at = |e: usize| e as u64 * (cp + sp);
         StackRuns::new(
@@ -9592,7 +9699,10 @@ pub(crate) mod planes_tests {
         // Over two files: expert `e`'s codes in file `e % 2`, its scales in
         // the other, each file's runs at the same offsets.
         let mats: Vec<Vec<u8>> = (0..5).map(|e| planes_matrix(k, n, 100 + e)).collect();
-        let (cp, sp) = (planes_codes_bytes(k, n), planes_scales_bytes(k, n));
+        let (cp, sp) = (
+            planes_codes_bytes(k, n),
+            planes_scales_bytes(GgmlType::NVFP4_ROWS, k, n),
+        );
         let mut spans = [vec![0xEE; 5 * (cp + sp)], vec![0xDD; 5 * (cp + sp)]];
         let (codes_at, scales_at): (Vec<u64>, Vec<u64>) = (0..5)
             .map(|e| ((e * cp) as u64, (5 * cp + e * sp) as u64))
@@ -9642,7 +9752,7 @@ pub(crate) mod planes_tests {
         let scale = scales_of_five();
         let (cp, sp) = (
             planes_codes_bytes(k, n) as u64,
-            planes_scales_bytes(k, n) as u64,
+            planes_scales_bytes(GgmlType::NVFP4_ROWS, k, n) as u64,
         );
         let files = Shards(vec![&span]);
         let refused = |info: &TensorInfo, runs: &StackRuns, scale: Option<&[f32]>| {
@@ -9960,7 +10070,10 @@ pub(crate) mod planes_tests {
     fn a_union_stack_refuses_what_would_be_dotted_at_the_wrong_layout_or_scale() {
         let (k, n) = (128, 4);
         let info = stack_info("exps", [k, n, 3]);
-        let (cp, sp) = (planes_codes_bytes(k, n), planes_scales_bytes(k, n));
+        let (cp, sp) = (
+            planes_codes_bytes(k, n),
+            planes_scales_bytes(GgmlType::NVFP4_ROWS, k, n),
+        );
         let bytes = vec![0u8; 3 * (cp + sp)];
         let scale = [1.0f32; 3];
         let rows = ExpertStack::of(&info, &bytes, Some(&scale)).unwrap();
@@ -10108,6 +10221,172 @@ pub(crate) mod planes_tests {
                 }
             }
         }
+    }
+
+    /// One `MXFP4_ROWS` planes row as ggml's MXFP4 blocks: per 32-value block its scale byte, then
+    /// 16 bytes with value `j` the low nibble of byte `j` and value `j + 16` the high, where the
+    /// planes hold value `2i` and `2i + 1` of code byte `i`.
+    fn mxfp4_blocks(codes: &[u8], scales: &[u8], k: usize) -> Vec<u8> {
+        let mut row = Vec::new();
+        for b in 0..k / 32 {
+            let code = |j: usize| {
+                let byte = codes[16 * b + j / 2];
+                if j.is_multiple_of(2) {
+                    byte & 0xF
+                } else {
+                    byte >> 4
+                }
+            };
+            row.push(scales[b]);
+            row.extend((0..16).map(|j| code(j) | (code(j + 16) << 4)));
+        }
+        row
+    }
+
+    /// An `MXFP4_ROWS` stack is the folder's own planes of OCP MXFP4 and holds no tensor scale:
+    /// located over scattered runs it cuts each matrix at its two runs with the scale 1, and every
+    /// (row, column) the dispatch writes is qdot's planes dot and, bit for bit, its MXFP4 kernel's on
+    /// the same row in ggml's blocks, whether the scales run follows the codes run or lies a region
+    /// away and whether the columns take one tile run or two. That value is within the activation's
+    /// half step of the dequantized row against the unquantized column. Runs sized as NVFP4's (a scale
+    /// a 16 values) or a rows layout are refused by name. FAIL-first: the scale plane cut at k / 16
+    /// bytes a row reads another block's scale for every row but the first.
+    #[test]
+    fn a_located_mxfp4_stack_holds_no_tensor_scale_and_dots_as_the_blocks_do() {
+        let ty = GgmlType::MXFP4_ROWS;
+        for (order, (k, cols)) in super::planes_tests::ORDERS
+            .into_iter()
+            .flat_map(|o| [(96, 1), (160, 3), (640, 2), (160, 11)].map(|kc| (o, kc)))
+        {
+            let n = 9;
+            let mats: Vec<Vec<u8>> = (0..3)
+                .map(|e| planes_matrix_of(ty, k, n, 7 + e + k as u64))
+                .collect();
+            let info = stack_info_of(ty, "w", [k, n, 3]);
+            let mut span = vec![0xEE; 3];
+            let runs = place_of(ty, &mut span, &mats, (k, n), order);
+            let files = Shards(vec![&span]);
+            let stack = ExpertStack::located(&info, &files, &runs, None).unwrap();
+            for (e, m) in mats.iter().enumerate() {
+                let (codes, scales) = m.split_at(n * k / 2);
+                let got = stack.matrix(e as u32);
+                assert_eq!(
+                    (got.rows, got.scale_plane),
+                    (codes, scales),
+                    "{order:?} k {k} expert {e}'s runs"
+                );
+                assert_eq!(stack.scale(e as u32), 1.0, "{order:?} k {k} expert {e}");
+                let w = runs.cut(&info, &files, e, 1.0).unwrap();
+                assert_eq!(
+                    (w.ty, w.layout, w.scale, w.bytes, w.scale_plane),
+                    (ty, RowLayout::Planes, 1.0, codes, scales),
+                    "{order:?} k {k} expert {e}'s weight"
+                );
+            }
+            let m = &mats[1];
+            let w = runs.cut(&info, &files, 1, 1.0).unwrap();
+            let xs: Vec<Vec<f32>> = (0..cols).map(|c| column(k, c, 53)).collect();
+            let x = Tensor2::from_vec(k, cols, xs.concat());
+            let mut out = [Tensor2::zeros(n, cols)];
+            matmul_q_group_into("test", &[w], &[&x], &mut out).unwrap();
+            let (codes, scales) = m.split_at(n * k / 2);
+            for (c, xc) in xs.iter().enumerate() {
+                let mut acol = vec![0u8; qdot::col_bytes(ty, k)];
+                qdot::quantize_col(ty, xc, &mut acol);
+                for r in 0..n {
+                    let (cr, sr) = (
+                        &codes[r * k / 2..][..k / 2],
+                        &scales[r * k / 32..][..k / 32],
+                    );
+                    let at = format!("{order:?} k {k} row {r} column {c}");
+                    let got = out[0].data[c * n + r];
+                    let planes = qdot::dot_mxfp4_planes_row(cr, sr, &acol, k);
+                    assert_eq!(
+                        got.to_bits(),
+                        planes.to_bits(),
+                        "{at}: dispatch against the planes dot"
+                    );
+                    let blocks = mxfp4_blocks(cr, sr, k);
+                    let via = qdot::dot_row(GgmlType::MXFP4, &blocks, &acol, k).unwrap();
+                    assert_eq!(
+                        planes.to_bits(),
+                        via.to_bits(),
+                        "{at}: planes against ggml's blocks"
+                    );
+                    let mut w = vec![0.0f32; k];
+                    gguf::quant::dequant_row(GgmlType::MXFP4, &blocks, &mut w).unwrap();
+                    let exact: f64 = w
+                        .iter()
+                        .zip(xc)
+                        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                        .sum();
+                    let half_step: f64 = (0..k / 32)
+                        .map(|b| {
+                            let xb = &xc[32 * b..32 * b + 32];
+                            let amax = xb.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+                            let wsum: f32 = w[32 * b..32 * b + 32].iter().map(|v| v.abs()).sum();
+                            f64::from(wsum) * f64::from(amax) / 127.0 / 2.0
+                        })
+                        .sum();
+                    let band = half_step * 1.05 + 1e-5 * exact.abs() + 1e-4;
+                    assert!(
+                        (f64::from(got) - exact).abs() <= band,
+                        "{at}: {got} against the dequantized {exact}"
+                    );
+                }
+            }
+        }
+        // Runs of NVFP4's scale plane (a scale a 16 values), and the rows layout, fit no MXFP4_ROWS stack.
+        let (k, n) = (96, 4);
+        let info = stack_info_of(ty, "w", [k, n, 3]);
+        let bytes = vec![0u8; 3 * (planes_codes_bytes(k, n) + planes_scales_bytes(ty, k, n))];
+        let files = Shards(vec![&bytes]);
+        let (cp, sp) = (
+            planes_codes_bytes(k, n) as u64,
+            planes_scales_bytes(ty, k, n) as u64,
+        );
+        let runs = |layout, sp: u64, scales: Vec<u64>| {
+            StackRuns::new(
+                layout,
+                (vec![0; 3], (0..3).map(|e| e as u64 * (cp + sp)).collect()),
+                (vec![0; scales.len()], scales),
+                cp,
+                sp,
+            )
+            .unwrap()
+        };
+        let at = |sp: u64| {
+            (0..3)
+                .map(|e| e as u64 * (cp + sp) + cp)
+                .collect::<Vec<_>>()
+        };
+        let nvfp4_sized = runs(RowLayout::Planes, sp * 2, at(sp * 2));
+        let e = ExpertStack::located(&info, &files, &nvfp4_sized, None)
+            .map(drop)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("the runs' bytes are the header's matrix"), "{e}");
+        let rows = StackRuns::new(
+            RowLayout::Rows,
+            (vec![0; 3], (0..3).map(|e| e * (cp + sp)).collect()),
+            (vec![], vec![]),
+            cp + sp,
+            0,
+        )
+        .unwrap();
+        let e = ExpertStack::located(&info, &files, &rows, None)
+            .map(drop)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("located in no other layout"), "{e}");
+        let mut blocks = info;
+        blocks.ty = GgmlType::MXFP4;
+        let good = runs(RowLayout::Planes, sp, at(sp));
+        let e = ExpertStack::located(&blocks, &files, &good, None)
+            .map(drop)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("located in no other layout"), "{e}");
     }
 
     #[test]

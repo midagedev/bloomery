@@ -322,6 +322,14 @@ check-recipes:
 affected BASE='origin/main' *ARGS:
     python3 tools/verify.py changed {{BASE}} {{ARGS}}
 
+# Mistral 5 Nano's `*` sublayer on the card (gate_mistral5_attn's doc): the 4-head FP8 indexer (key append, score, top-k) and the sparse MQA attention over
+# the listed rows, q8_0 K/V planes, at Nano's shapes with the hidden size cut to 64, against the host layer `model::arch::mistral5::attn` run live over the
+# fixture's seeded rows: the e4m3 codec and scale tables, the index-key rows' digest, the q8_0 planes, the step form and the prompt form at the fixture's
+# rows (scores, list, attention, output), the token's own projections on the card, the f16 planes' entry, the faults. [predicted wall: the run ~5 s
+# (host rule ~2 s, ~900 launches), ~4 min incremental build; no timing lease]
+gate-gpu-mistral5-attn:
+    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_mistral5_attn && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_attn'
+
 # `[group('v41-load')]`: 바이너리가 V4.1 전체를 적재하는(body::open — 호스트 세트 populate) 레시피. 지워진 tools/gate-batch.sh(eae0d60f2)가 한 레인(A)에 차례로 세웠다.
 # GPU 게이트 바이너리는 tools/gpu-gate.sh 아래에서 카드마다 하나인 게이트 락에 줄을 선다(빌드는 병렬, 실행만 직렬).
 # 게이트 하나가 모델을 12 GB 올리므로 둘이 같은 카드에 겹치면 OOM이다. 시간 러너의 임대(/root/bloomery-cpu.lock)와는
@@ -2340,6 +2348,14 @@ gate-gpu-gemm *ARGS:
 gate-gpu-linear *ARGS:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_linear && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_linear {{ARGS}}'
 
+# Mistral 5's Gated DeltaProduct kernels (bloomery_gpu_mistral5::gdp: conv and prep, then the three-step delta rule with its
+# gated group norm) at Nano's M-layer shape on one synthetic BF16 layer, no model file, against the host reference
+# model::arch::mistral5::gdp: passes of 1, 4, 64 and 300 tokens and 300 as 7+100+1+192 chained calls (every tap and both
+# states within the derived bands, the split and four one-token steps bit for bit the one call), the layer through the BF16
+# dense site, planted faults, launcher refusals, no local depot.
+gate-gpu-mistral5-gdp:
+    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5 --release --bin gate_mistral5_gdp && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_gdp'
+
 # Qwen3.6-35B-A3B full-attention 카드 커널 — rope-256(q/k 노름 + 앞 64차원 NEOX), 디코드 flash 256(두 패스),
 # 프리필 flash 256, 게이트 접은 o-proj 양자화기 — 을 모델 없이 16/2×256, n_rot 64, θ 1e7 합성 입력으로 호스트 규칙에 맞추고,
 # ik 배치 세트의 층 3 탭 넷과 비교한다.
@@ -2879,12 +2895,14 @@ dump-lev OUT='$BLOOMERY_DATA/lev/4b/ref':
 # The cache time to live (`--cache-ttl`, cache_ttl) end to end through the engine thread's idle wait on the mock engine: a prompt-cache
 # state and an idle slot's sequence dropped once they idled that long with no request to wake the thread, the next request prefills
 # again, `/metrics` counts both, and with no time to live nothing idles out.
+# Mistral 5's chat on the fixture cut of its tekken vocabulary (mistral5): the 23 text chats' prompt ids against mistral-common's, the reply split into
+# reasoning, content and calls, and the effort words, through the request preparation the row's template is served with.
 # A chat clip and an embeddings clip against a mock decoder (src/media, src/api, src/arch/gemma4v): both part spellings, the
 # plan before the text, the placeholders paired by id and order, an embeddings input's images and audio charged before its clips
 # are planned, every named refusal, `/props` `modalities.video`. The decoder's own subprocess rules (src/video): an ffprobe past
 # its limit and an ffmpeg that does not end after its last frame are killed and named; a decode is taken only when ffmpeg ended well.
 gate-serve:
-    ./tools/box.sh 'bash tools/gate.sh -p bloomery-serve --lib --test serve --test dsml --test glmxml --test hermes --test qwenxml --test mistral --test callstream --test limits --test fields --test samplers --test anthropic --test penalty --test sampdraft --test contract --test hy4 --test inkling2 --test ergocall --test cache_ttl --test jsonstart -- --include-ignored --nocapture'
+    ./tools/box.sh 'bash tools/gate.sh -p bloomery-serve --lib --test serve --test dsml --test glmxml --test hermes --test qwenxml --test mistral --test callstream --test limits --test fields --test samplers --test anthropic --test penalty --test sampdraft --test contract --test hy4 --test inkling2 --test ergocall --test cache_ttl --test jsonstart --test mistral5 -- --include-ignored --nocapture'
 
 # The server's video decode against a real ffmpeg (crates/serve/tests/video.rs): a lossless clip whose every frame is one colour
 # naming its index, probed (its frame count counted by decoding where the container states none), planned by a tick rule
@@ -4187,11 +4205,13 @@ ptx-scan BIN FEATURES='gpu' NOJIT='' *ARGS:
 # generate_ds41. One binary covers bloomery-gpu because gate_e2e, the other binary that links it, carries the same bundle: it links
 # no device crate generate_ds41 does not, with the same features on each, and declares no kernel of its own
 # (`tools/check-ptx-names.py` holds that, from the manifests).
+# The third, generate_mistral5 (--features mistral5,hf), is scanned for bloomery-gpu-mistral5's own five entries (`gdp_conv_prep`,
+# `gdp_delta`, `latent_sum_norm`, `latent_sum_norm_hsum`, `wide_write_read`), one filter each name stem.
 # [group('canary')]: the removed tools/gate-batch.sh (eae0d60f2) ran the canary recipes first in their lanes and stopped the batch at the first red one;
 # the group names the recipes that tool ran first: gate-ptx-spill and the lib-test gates of the crates carry it, the gates a half-applied change turns red first.
 [group('canary')]
 gate-ptx-spill:
-    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,deepseek41 --release --bin generate_ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features vision --release --bin gate_qwen3vl_tower --bin oxart_jit && cargo build --release -p bloomery-gpu-gates --bin oxart_ptx && bash tools/ptx-spill-check.sh tools/ref/ptx-shapes.tsv tools/ref/ptx-shapes/ generate_ds41 gate_qwen3vl_tower:vis_'
+    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,deepseek41 --release --bin generate_ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features vision --release --bin gate_qwen3vl_tower --bin oxart_jit && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin generate_mistral5 && cargo build --release -p bloomery-gpu-gates --bin oxart_ptx && bash tools/ptx-spill-check.sh tools/ref/ptx-shapes.tsv tools/ref/ptx-shapes/ generate_ds41 gate_qwen3vl_tower:vis_ generate_mistral5:gdp_ generate_mistral5:latent_sum_norm generate_mistral5:wide_write_read'
 
 # 인자: `<엔트리> n,t,…`(분기 결정 한 줄을 따라간 경로), `<엔트리> list`(목록).
 # SASS 스캔(ptx-scan의 짝, 계측기): 첫 대기 전에 발행된 전역 로드 수를 루프마다, 그리고 한 경로를 따라 센다.
@@ -5694,3 +5714,80 @@ gate-gpu-inkling2v-tower:
 gate-gpu-ergo-attn:
     BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-attn && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_ergo_attn && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_attn'
 # --- end ergo4 ---
+
+# --- mistral5-block (round chonk-moecard) ---
+# Mistral 5's card blocks (gate_mistral5_block's doc): the wide residual's boundaries, the keyed sigmoid router at 512/10, the
+# latent routed experts through the common relu² card leg with the clamped square, the shared expert and the dense sublayer, on a
+# three-block stack of seeded weights with a stand-in mixer, against the host reference (model::arch::mistral5) at m = 1, 4 and
+# 64 and both residual precisions; the early hand-off clause and the wide boundary at Nano's and Flash's widths. Seeded weights,
+# no reference set: no tier. One card (any idle one).
+gate-gpu-mistral5-block:
+    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5 --release --bin gate_mistral5_block && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_block'
+# --- end mistral5-block ---
+
+# --- mistral5-body (round chonk-body) ---
+# The whole Mistral 5 model on one card (gate_mistral5_body's doc): the cut fixture (/models/fixtures/mistral5-cut, M-M-M*E,
+# every expert) loaded whole by bloomery-gpu-mistral5's Body, its prompt pass (p8, p64, p300 as passes of 128 rows) and four
+# decode steps against the reference's frozen taps (refset taps-mistral5), free and teacher-forced routes, the captured graph bit
+# for bit the eager pass, steps against one pass, the activation path measured on the acts-off taps, and FAIL-first on the
+# reference's four mutants and a dropped state carry. Fixture tier only. One card (any idle one).
+gate-gpu-mistral5-body:
+    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body'
+
+# The Mistral 5 prompt stream's `admit` (gpu-mistral5's body stream) on the cut fixture written as one GGUF file and placed
+# half on the host, against the stream off (gate_mistral5_stream's doc). Fixture tier only.
+gate-gpu-mistral5-stream:
+    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-stream && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_stream && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_stream'
+
+# The whole Mistral 5 Nano (/models/NemoChonk-Nano-95B-A7B-Preview) placed on one card and the host (gate_mistral5_real's doc)
+# against the reference's served-path taps (refset taps-mistral5-real, set ref_mistral5_real): free and teacher-forced routes
+# over all 72 sublayers, the reference's 15 greedy ids, the captured step against the eager one, split invariance over three
+# card shares, and FAIL-first on the reference's mutants and a host tier returning zeros. The gate opens the folder itself:
+# its header holds each routed stack in place (MXFP4_ROWS planes the host reads where the folder stores them), its part
+# source makes the card's blocks. Then the next-token draft's arm: a load whose plan reserves the block, the block read from
+# the draft file tools/ref/mistral5/draft-file.sh writes once ($BLOOMERY_DATA/derived), its depths against ref_mistral5_mtp,
+# its greedy windows against the steps, FAIL-first on its inputs. Real tier only; one 32 GB card (the 5090).
+gate-gpu-mistral5-real:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_real --bin generate_mistral5 && draft=$(bash tools/ref/mistral5/draft-file.sh /models/NemoChonk-Nano-95B-A7B-Preview) && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real /models/NemoChonk-Nano-95B-A7B-Preview "$draft"'
+# --- end mistral5-body ---
+
+# --- mistral5-vision (round chonk-vision) ---
+# Mistral 5 Nano's image input (gate_mistral5_vision's doc) against the reference's frozen taps of four images (refset
+# taps-mistral5-vision, set ref_mistral5_vision; the tower's five mutants are the FAIL-first sets): the grid and the placement
+# of the image ids, the host preprocessing, the Pixtral tower from the consolidated folder tap by tap, the rows the text model
+# reads, the placed model's logits and greedy ids on the four image prompts, and the rows one position late or missing. The
+# tower (3.3 GB) loads first and is dropped before the placed model (the card holds one of them), and the folder is written as
+# one GGUF in /dev/shm first (58.5 GB of RAM, ~90 s; removed on exit; waited for and retried while other rounds' copies fill the
+# tmpfs: tools/ref/shm-split.sh) as gate-gpu-mistral5-real does. Real tier only; the 5090.
+gate-gpu-mistral5-vision:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-vision && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5-chat --release --bin generate_mistral5 --bin gate_mistral5_vision && f=/dev/shm/bloomery-m5vis-$$.gguf && trap "rm -f $f" EXIT && bash tools/ref/shm-split.sh /models/NemoChonk-Nano-95B-A7B-Preview $f && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_vision $f'
+
+# The tower half of the same gate: the host clauses, the tower tap by tap, the rows and the five mutants; no placed model, no
+# /dev/shm file, the model phase's clauses unjudged (the run says so). Real tier only; one card.
+gate-gpu-mistral5-vision-tower:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-vision-tower && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5-chat --release --bin gate_mistral5_vision && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_vision --tower-only'
+
+# One picture and a question through Mistral 5 Nano (generate_mistral5_image's doc): the answer's text and the greedy ids. IMAGE
+# is a path in the repository tree on the box (a tracked picture, or one copied into the tree); QUESTION takes no single quote.
+generate-mistral5-image IMAGE='tools/ref/vision/scenes/photo-toaster.png' QUESTION='Describe this image.' N='160' ARGS='':
+    ./tools/box.sh 'bash tools/ref/real-only.sh generate-mistral5-image && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5-chat --release --bin generate_mistral5 --bin generate_mistral5_image && f=/dev/shm/bloomery-m5img-$$.gguf && trap "rm -f $f" EXIT && bash tools/ref/shm-split.sh /models/NemoChonk-Nano-95B-A7B-Preview $f && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh generate_mistral5_image -m /models/NemoChonk-Nano-95B-A7B-Preview --split $f --image {{IMAGE}} --question "{{QUESTION}}" -n {{N}} {{ARGS}}'
+# gate_mistral5_media: image rows in the whole-card body's prompt pass (the overlay in `Body::enqueue_pass`), on the cut fixture with
+# no tower and no oracle: the p300 prompt with two spans across the pass boundaries written as [IMG] ids whose rows are the text
+# embedding rows of the ids they replace must give the text prompt's logits bit for bit (prompt and one step); FAIL-first: the rows
+# one position late and no rows. Fixture tier only. One card (any idle one).
+gate-gpu-mistral5-media:
+    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-media && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_media && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_media'
+# --- end mistral5-vision ---
+# --- mistral5-serve (round chonk-serve) ---
+# The Mistral 5 seat of bloomery-serve on the Nano's folder (gate_mistral5_serve's doc): the body's checkpoint restore bit for bit
+# (FAIL-first on a skipped restore), then the seat: the shared serve clauses at the checkpoint cut, the body's greedy ids on
+# /completion, a tool call round trip (plain and streamed) and a streamed turn; then the seat drafting by default against
+# BLOOMERY_DRAFT=off (shared/mistral5_serve_drafts.rs). Real tier only; one 32 GB card (the 5090). The cap (28 x 196) sits under
+# the card experts every plan the gate makes holds (6,720 at ctx 8,192 under a 28 x 240 cap; 6,171 at the shared clauses' largest
+# context undrafted, 2026-12-18; PIN(2026-12-18): 5,524 there with the next-token block drafting by default, whose bytes the plan
+# reserves on the card, so 28 x 200 was refused), so the gate's in-process body and its servers hold the same card experts.
+# Images (round chonk-seatimg, `mistral5-chat` is the prompt of the image clauses): the folder's tower seated by --mmproj as a stage-card
+# reserve, one photo chat against the same prompt run in the gate's own process (its own cap, 4,200, under the reserve's plan).
+gate-gpu-mistral5-serve:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,mistral5,mistral5-chat --release --bin bloomery-serve --bin gate_mistral5_serve && D=target/mistral5-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_REF_MODEL=/models/NemoChonk-Nano-95B-A7B-Preview BLOOMERY_CARD_EXPERTS_CAP=5488 BLOOMERY_GATE_BOUND=1800 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_serve --dir $D'
+# --- end mistral5-serve ---

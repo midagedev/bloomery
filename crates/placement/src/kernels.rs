@@ -701,7 +701,7 @@ mod tests {
 
     /// Every `GgmlType` variant in declaration order, then one id the enum
     /// does not name.
-    const ALL: [GgmlType; 45] = [
+    const ALL: [GgmlType; 46] = [
         GgmlType::F32,
         GgmlType::F16,
         GgmlType::Q5_0,
@@ -746,6 +746,7 @@ mod tests {
         GgmlType::MLX_A4H,
         GgmlType::MLX_A8H,
         GgmlType::F8E4M3,
+        GgmlType::MXFP4_ROWS,
         GgmlType::Unknown(99),
     ];
 
@@ -797,7 +798,8 @@ mod tests {
             GgmlType::MLX_A4H => 41,
             GgmlType::MLX_A8H => 42,
             GgmlType::F8E4M3 => 43,
-            GgmlType::Unknown(_) => 44,
+            GgmlType::MXFP4_ROWS => 44,
+            GgmlType::Unknown(_) => 45,
         }
     }
 
@@ -853,6 +855,14 @@ mod tests {
     // MXFP8 (`mxfp8_gate_up_sel`, `mxfp8_gemv_sel32` over its two planes, the
     // Inkling 2 checkpoint's coda experts); its routed column and the run sets
     // stay empty, so only the Inkling 2 body's plan arm places it.
+    // PIN(2026-12-18): the gate·up, down, activation-form pairs, the routed
+    // K unit of 32, the relu² step leg, `card_runs` and its gate·up and down
+    // sets and the file-block layout gain MXFP4_ROWS (the OCP MXFP4 planes of
+    // a checkpoint folder, held in place), which takes MXFP4's card columns
+    // whole (`card!(- - Mxfp4 (Mxfp4, Q8Act) - - - -)`): the card reads the
+    // MXFP4 blocks the part source makes of the folder's planes
+    // (`modelopt::mxfp4_append`), so every column of its row is MXFP4's. Every
+    // other pair is unchanged. Each pin test failed first on the list without it.
     #[test]
     fn gate_up_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -874,6 +884,7 @@ mod tests {
                 (GgmlType::IQ1_M, GateUpEntry::Iq1m),
                 (GgmlType::MXFP8, GateUpEntry::Mxfp8),
                 (GgmlType::NVFP4_ROWS, GateUpEntry::Nvfp4),
+                (GgmlType::MXFP4_ROWS, GateUpEntry::Mxfp4),
             ]
         );
     }
@@ -907,6 +918,7 @@ mod tests {
                 (GgmlType::Q2_0, DownEntry::Q2_0),
                 (GgmlType::MXFP8, DownEntry::Mxfp8),
                 (GgmlType::NVFP4_ROWS, DownEntry::Nvfp4),
+                (GgmlType::MXFP4_ROWS, DownEntry::Mxfp4),
             ]
         );
     }
@@ -943,6 +955,7 @@ mod tests {
                 (GgmlType::Q2_0, DownAct::Q8Blocks32),
                 (GgmlType::MXFP8, DownAct::Q8Blocks32),
                 (GgmlType::NVFP4_ROWS, DownAct::Q8Blocks32),
+                (GgmlType::MXFP4_ROWS, DownAct::Q8Act),
             ]
         );
     }
@@ -980,6 +993,7 @@ mod tests {
                 GgmlType::Q2_0,
                 GgmlType::MXFP8,
                 GgmlType::NVFP4_ROWS,
+                GgmlType::MXFP4_ROWS,
             ]
         );
         assert_eq!(
@@ -1100,7 +1114,8 @@ mod tests {
                 GgmlType::IQ2_XXS,
                 GgmlType::IQ1_S,
                 GgmlType::IQ4_NL,
-                GgmlType::NVFP4_ROWS
+                GgmlType::NVFP4_ROWS,
+                GgmlType::MXFP4_ROWS
             ]
         );
         let iq: Vec<GgmlType> = ALL.into_iter().filter(|&ty| relu2_iq_runs(ty)).collect();
@@ -1353,6 +1368,7 @@ mod tests {
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
                 GgmlType::Q2_0,
+                GgmlType::MXFP4_ROWS,
             ]
         );
         // PIN(2026-10-25): and the four i-quants whose layout is now the file's
@@ -1451,6 +1467,7 @@ mod tests {
                 GgmlType::IQ2_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
+                GgmlType::MXFP4_ROWS,
             ]
         );
         for ty in runs {
@@ -1485,7 +1502,8 @@ mod tests {
                 GgmlType::IQ3_S,
                 GgmlType::IQ2_S,
                 GgmlType::IQ4_XS,
-                GgmlType::IQ1_M
+                GgmlType::IQ1_M,
+                GgmlType::MXFP4_ROWS
             ]
         );
         assert_eq!(
@@ -1506,7 +1524,8 @@ mod tests {
                 GgmlType::IQ2_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
-                GgmlType::Q2_0
+                GgmlType::Q2_0,
+                GgmlType::MXFP4_ROWS
             ]
         );
         assert!(gate_up(GgmlType::Q8_0).is_some() && !card_gate_up_runs(GgmlType::Q8_0));

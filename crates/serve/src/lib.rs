@@ -54,6 +54,7 @@ pub mod inkling;
 pub mod live;
 pub mod media;
 pub mod mistral;
+pub mod mistral5;
 pub mod mock;
 mod models;
 pub mod museatem;

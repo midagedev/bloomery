@@ -1,0 +1,25 @@
+# Mistral 5 Nano's cut fixture (M-M-M*E, every expert) whole on the RTX 5090 through the card body (crates/gpu-mistral5): the
+# first decode and prompt rates, labelled a fixture smoke. One arm, generate_mistral5 under decode-measure.sh's stamped lines.
+kind: calibration
+question: is the cut's decode step launch-latency bound near the paper's ~53 launches a token, and does the 4k prompt pass run in
+  its derived 50-90 ms
+term: decode tok/s @ prompt 4096 (synthetic ids), n 512, ctx 4608, passes of 256 rows, cut fixture /models/fixtures/mistral5-cut,
+  RTX 5090, captured graph, generate_mistral5's step lines
+unit: tok/s
+predict: 1100..1600
+condition: tools/ref/decode-measure.sh with BLOOMERY_DECODE_BIN the tree's target/release/generate_mistral5 and
+  BLOOMERY_DECODE_ARGS "-m /models/fixtures/mistral5-cut --synthetic 4096 -n 512"; no other compute process on the 5090 inside
+  the window (the witness block's card lines); the rate read off the stamped `step` lines past step 16
+reason: [derived] one decode token of the cut is one captured graph of 52 nodes (measured: GpuModel::capture_step). Its
+  bytes, 645 MB, at the 5090's effective 1.2-1.5 TB/s for m = 1 weight streams are 0.43-0.54 ms; the ~35 nodes that move
+  little pay 5-8 us of launch and dependency latency each, 0.18-0.28 ms; the host's refresh, replay and argmax read about
+  0.04 ms: 0.64-0.86 ms a token, 1,160-1,560 tok/s. Two untimed looks (host wall, capture outside the span): 974 tok/s over 7
+  steps at depth 300, 1,322 over 63 steps at depth 4096 (where the score pass and the 2048-row list run). The prompt rate is
+  read, not predicted: the untimed look read 4096 ids in 610 ms (16 passes of 256 rows); the paper's 50-90 ms missed the GDP
+  delta's sequential walk over a pass's tokens (three Householder steps a token, one launch a block), to be priced from
+  this run's prompt line.
+decide-in: the fixture smoke row stands in reports/body.md; the next lever is the launch count (fuse the GDP conv-prep into the
+  delta, stack the attention's ln + projections), not bytes
+decide-below: under 1200: an nsys of 64 steps (tools/ref/nsys-gpu.sh) names the launches that dominate before any kernel changes
+decide-above: above 2200: read the witness block and the step lines first; then re-derive the per-launch latency term from the
+  measured rate before crediting

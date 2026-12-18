@@ -125,7 +125,8 @@ pub mod mistrallarge4;
         feature = "flint",
         feature = "kimik3",
         feature = "hy4",
-        feature = "ernie55"
+        feature = "ernie55",
+        feature = "mistral5"
     )
 ))]
 pub mod hybrid;
@@ -137,7 +138,8 @@ pub mod hybrid;
         feature = "flint",
         feature = "kimik3",
         feature = "hy4",
-        feature = "ernie55"
+        feature = "ernie55",
+        feature = "mistral5"
     )
 ))]
 pub mod hybrid_draft;
@@ -152,6 +154,10 @@ pub mod hy4;
 // prompt the pass's units where the card holds every expert, else stepped.
 #[cfg(all(feature = "deepseek41", feature = "ernie55"))]
 pub mod ernie55;
+// The Mistral 5 seat, on the hybrid seat's owner: one sequence of a checkpoint folder, its prompt
+// the pass's units, its prefix kept at each prompt call's checkpoints.
+#[cfg(all(feature = "deepseek41", feature = "mistral5"))]
+pub mod mistral5;
 // The nemotron seat sits behind `deepseek41` for the same reason: the server
 // surface it binds through is scoped to it, and it runs no V4.1 code. The
 // body it serves is in the gpu crate, so it needs no feature of its own.
@@ -398,6 +404,14 @@ pub const SEATS: &[Seat] = &[
         "mistrallarge4",
         Serves::Arch(&[Arch::MistralLarge4]),
         ["  mistrallarge4 Mistral Large 4 1T-A52B -m <path>"]
+    ),
+    // The row with its module: a build without the `mistral5` feature serves no mistral5 seat.
+    #[cfg(feature = "mistral5")]
+    seat!(
+        mistral5,
+        "mistral5",
+        Serves::Arch(&[Arch::Mistral5]),
+        ["  mistral5 Mistral 5 Nano               -m <folder>"]
     ),
     // The row with its module: a build without the `ergo` feature serves no ergo seat.
     #[cfg(feature = "ergo")]

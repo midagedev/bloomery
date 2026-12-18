@@ -1100,7 +1100,7 @@ fn serve_resolved(
         | ExpertForm::GatedGateFirst { .. }
         | ExpertForm::GatedOai { .. }
         | ExpertForm::Situ { .. } => (2 * n, "host_gate_up"),
-        ExpertForm::Relu2 => (n, "host_up"),
+        ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => (n, "host_up"),
     };
     let mut xl: Vec<&Tensor2> = relist(std::mem::take(xs));
     xl.extend(std::iter::repeat_n(x, first));
@@ -1115,7 +1115,7 @@ fn serve_resolved(
                 | ExpertForm::GatedGateFirst { .. }
                 | ExpertForm::GatedOai { .. }
                 | ExpertForm::Situ { .. } => (gate_up[2 * i].col(0), gate_up[2 * i + 1].col(0)),
-                ExpertForm::Relu2 => (&[][..], gate_up[i].col(0)),
+                ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => (&[][..], gate_up[i].col(0)),
             };
             run.form.combine_into(gate, up, pars[i].col_mut(0));
             scales[i] = run.input.protect(pars[i].col_mut(0));
@@ -1149,6 +1149,11 @@ fn serve_resolved(
                     sl.push(GroupInput::Relu2(up));
                 }
             }
+            ExpertForm::Relu2Clamp { scale } => {
+                for up in &gate_up[..n] {
+                    sl.push(GroupInput::Relu2Clamp(up, scale));
+                }
+            }
         }
         matmul_q_group_swiglu_into_on(
             run.lanes,
@@ -1170,7 +1175,7 @@ fn serve_resolved(
             }
         }
     }
-    if let ExpertForm::Relu2 = run.form {
+    if let ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } = run.form {
         // Back to back from the top: expert `i`'s up goes to slot `2 * i + 1`,
         // where `HostScratch::up` reads it, and no block moves twice.
         for i in (0..n).rev() {
@@ -2979,6 +2984,33 @@ impl HostLayer {
         )
     }
 
+    /// [`HostLayer::build_relu2`] whose combine is the tanh-clamped square at `scale`
+    /// ([`ExpertForm::Relu2Clamp`], Mistral 5's routed experts): the same stacks and passes, the
+    /// clamp picked here at the build so no other relu² layer pays a branch for it. A `scale`
+    /// not finite or not above 0 is refused by name.
+    pub fn build_relu2_clamped(
+        src: R8Source<'_>,
+        spec: &Relu2Spec<'_>,
+        scale: f32,
+    ) -> Result<HostLayer, ModelError> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(ModelError::Metadata {
+                key: "ffn_clamp_scale".to_owned(),
+                detail: format!("a clamped relu² layer of scale {scale}: finite and above 0"),
+            });
+        }
+        Self::build_form(
+            src,
+            StackNames {
+                gate: None,
+                up: spec.up,
+                down: spec.down,
+            },
+            (spec.n_expert, spec.embd, spec.ff),
+            ExpertForm::Relu2Clamp { scale },
+        )
+    }
+
     /// [`HostLayer::build`], [`HostLayer::build_oai`] and
     /// [`HostLayer::build_relu2`]'s one body over
     /// the named stacks: a gate name (`Some`) is a stack the layer holds, found,
@@ -3315,7 +3347,7 @@ impl HostLayer {
             ExpertForm::Situ { .. } => {
                 panic!("situ has no SwiGLU clamp: read the SiTU betas from the form")
             }
-            ExpertForm::Relu2 => 0.0,
+            ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => 0.0,
         }
     }
 
@@ -3727,7 +3759,7 @@ impl HostLayer {
             | ExpertForm::GatedGateFirst { .. }
             | ExpertForm::GatedOai { .. }
             | ExpertForm::Situ { .. } => &stacks[..],
-            ExpertForm::Relu2 => &stacks[1..],
+            ExpertForm::Relu2 | ExpertForm::Relu2Clamp { .. } => &stacks[1..],
         };
         'ids: for &id in ids {
             if id as usize >= self.n_expert {
@@ -7031,6 +7063,125 @@ mod planes_union_tests {
                     assert_eq!(
                         bits(&got[j * EMBD..(j + 1) * EMBD]),
                         bits(&transcription_relu2(&f, xc, list)),
+                        "{order:?} {cols} columns: column {j} against the relu² leg on the source matrices"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The relu² leg over a checkpoint folder's MXFP4 experts, held in place as OCP's planes
+    /// (`MXFP4_ROWS`, no tensor scale): the union call over located up and down stacks gives the
+    /// bits of the same experts in one contiguous planes run each and the bits of the leg written
+    /// out on the source matrices through `qdot::dot_mxfp4_planes_row`, at 1, 3 and 9 columns in
+    /// each order the folder may store the matrices.
+    #[test]
+    fn a_located_mxfp4_relu2_layer_gives_the_union_call_the_transcription_bits() {
+        use crate::ops::planes_tests::{contiguous_of, place_of, planes_matrix_of, stack_info_of};
+        let ty = GgmlType::MXFP4_ROWS;
+        let quant = |v: &[f32]| {
+            let mut q = vec![0u8; qdot::col_bytes(ty, v.len())];
+            qdot::quantize_col(ty, v, &mut q);
+            q
+        };
+        let dots = |m: &[u8], k: usize, n: usize, acol: &[u8]| -> Vec<f32> {
+            let (codes, scales) = m.split_at(n * k / 2);
+            (0..n)
+                .map(|r| {
+                    qdot::dot_mxfp4_planes_row(
+                        &codes[r * k / 2..][..k / 2],
+                        &scales[r * k / 32..][..k / 32],
+                        acol,
+                        k,
+                    )
+                })
+                .collect()
+        };
+        let infos = [
+            stack_info_of(ty, "up_exps", [EMBD, FF, N_EXPERT]),
+            stack_info_of(ty, "down_exps", [FF, EMBD, N_EXPERT]),
+        ];
+        for order in ORDERS {
+            let mats: Vec<[Vec<u8>; 2]> = (0..N_EXPERT)
+                .map(|e| {
+                    let s = 1000 * e as u64;
+                    [
+                        planes_matrix_of(ty, EMBD, FF, s + 2),
+                        planes_matrix_of(ty, FF, EMBD, s + 3),
+                    ]
+                })
+                .collect();
+            let stack = |s: usize| -> Vec<Vec<u8>> { mats.iter().map(|m| m[s].clone()).collect() };
+            let mut span = vec![0xEE; 24];
+            let located = [
+                place_of(ty, &mut span, &stack(0), (EMBD, FF), order),
+                place_of(ty, &mut span, &stack(1), (FF, EMBD), order),
+            ];
+            let plain_bytes = [stack(0).concat(), stack(1).concat()];
+            let plain = [
+                contiguous_of(ty, EMBD, FF, N_EXPERT),
+                contiguous_of(ty, FF, EMBD, N_EXPERT),
+            ];
+            let run = |spans: [&[u8]; 2],
+                       runs: &[StackRuns; 2],
+                       x: &Tensor2,
+                       lists: &[Vec<(u32, f32)>]| {
+                let files = spans.map(|span| Shards(vec![span]));
+                let part = |at: usize| {
+                    ExpertStack::located(&infos[at], &files[at], &runs[at], None)
+                        .expect("a stack that fits its runs")
+                };
+                let stacks = [part(0), part(0), part(1)];
+                let cols = x.ne1;
+                let mut us = UnionScratch::new_routed(EMBD, FF, cols, 2).unwrap();
+                let refs: Vec<&[(u32, f32)]> = lists.iter().map(Vec::as_slice).collect();
+                let mut out = vec![0.0f32; cols * EMBD];
+                let relu2 = LegRun {
+                    form: ExpertForm::Relu2,
+                    input: ExpertInput::Direct,
+                    lanes: Lanes::Flat,
+                    post: None,
+                    tap: None,
+                };
+                serve_union(stacks, relu2, x.view(), &refs, &mut out, &mut us, None)
+                    .expect("the union call runs");
+                out
+            };
+            for cols in [1usize, 3, 9] {
+                let lists = lists(cols);
+                let xs: Vec<Vec<f32>> = (0..cols).map(column).collect();
+                let x = Tensor2::from_vec(EMBD, cols, xs.concat());
+                let got = run([&span, &span], &located, &x, &lists);
+                let want = run([&plain_bytes[0], &plain_bytes[1]], &plain, &x, &lists);
+                assert!(
+                    got.iter().all(|v| v.is_finite()) && got.iter().any(|v| v.abs() > 1e-3),
+                    "{order:?} {cols} columns: the call's values are finite and not all zero"
+                );
+                assert_eq!(
+                    bits(&got),
+                    bits(&want),
+                    "{order:?} {cols} columns: located against contiguous"
+                );
+                for (j, (xc, list)) in xs.iter().zip(&lists).enumerate() {
+                    let xq = quant(xc);
+                    let mut leg = vec![0.0f32; EMBD];
+                    for &(e, w) in list {
+                        let m = &mats[e as usize];
+                        let par: Vec<f32> = dots(&m[0], EMBD, FF, &xq)
+                            .iter()
+                            .map(|&v| {
+                                let r = v.max(0.0);
+                                r * r
+                            })
+                            .collect();
+                        let down = dots(&m[1], FF, EMBD, &quant(&par));
+                        for (o, d) in leg.iter_mut().zip(&down) {
+                            *o += w * d;
+                        }
+                    }
+                    assert_eq!(
+                        bits(&got[j * EMBD..(j + 1) * EMBD]),
+                        bits(&leg),
                         "{order:?} {cols} columns: column {j} against the relu² leg on the source matrices"
                     );
                 }

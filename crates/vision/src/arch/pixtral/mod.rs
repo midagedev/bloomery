@@ -13,8 +13,10 @@
 //! statistics and cuts it in merge order, one frame a patch.
 
 pub mod card;
+pub mod consolidated;
 pub mod hparams;
 pub mod media;
+pub mod mistral_common;
 pub mod names;
 pub mod tensors;
 

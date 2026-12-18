@@ -334,6 +334,12 @@ generate_ds41 gqa_flash_seg_mma 0 0
 generate_ds41 gqa_flash_seg_mma_256 0 0
 generate_ds41 gqa_flash_seg_mma_256_p12_sel 0 0
 generate_ds41 gqa_flash_seg_mma_256_p12_sel_q8 0 0
+# PIN(2026-12-18): the five Mistral 5 attention entries (crates/gpu/src/indexer_fp8.rs: m5_index_key_append, m5_indexer_score; crates/gpu/src/flash_gqa.rs: gqa_flash_seg_mma_256_p16_sel, _q8, gqa_kv_append_256_q8): 0/0 [derived: measured 0/0 on sm_120a, and no local depot, ld.local 0 and st.local 0 in the PTX the scan reads], not measured on sm_121a cc12.1; the first scan of this table replaces the pin.
+generate_ds41 gqa_flash_seg_mma_256_p16_sel 0 0
+generate_ds41 gqa_flash_seg_mma_256_p16_sel_q8 0 0
+generate_ds41 gqa_kv_append_256_q8 0 0
+generate_ds41 m5_index_key_append 0 0
+generate_ds41 m5_indexer_score 0 0
 generate_ds41 gqa_flash_seg_mma_256_p12_sel_seqs 0 0
 generate_ds41 gqa_flash_seg_mma_256_p4 0 0
 generate_ds41 gqa_flash_seg_mma_256_p4_q8 0 0
@@ -535,6 +541,14 @@ generate_ds41 q5_quantize_q8 0 0
 generate_ds41 q5_quantize_q8_rep 0 0
 generate_ds41 q5_quantize_q8_sel 0 0
 generate_ds41 q5_quantize_q8_sel_relu_sqr 0 0
+# PIN(2026-12-18): Mistral 5's four new entries (crates/gpu/src/relu2_clamp.rs, route_body.rs sigmoid_keyed_512_10): 0/0 [derived: the quantizer is q5_quantize_q8_sel_relu_sqr's body with a tanh, the router and pick sigmoid_split_512_10's with the key space and the tie rule as arguments; 0/0 measured on sm_120a], not measured on this arch until a scan on it runs.
+generate_ds41 q5_quantize_q8_sel_clamp_sqr 0 0
+generate_ds41 relu2_clamp_rows 0 0
+generate_ds41 sigmoid_keyed_512_10_pick 0 0
+generate_ds41 sigmoid_keyed_512_10_router 0 0
+# PIN(2026-12-18): Mistral 5's MXFP4 route GEMM (crates/gpu/src/gemm/kernels32.rs gemm_mxfp4, relu2_clamp_quant32_sel): 0/0 [derived: gemm_iq4nl's body with the MXFP4 block decode, relu_sqr_quant32's body with the clamp's tanh and swiglu_quant32_sel's selection; 0/0 measured on sm_120a], not measured on this arch until a scan on it runs.
+generate_ds41 gemm_mxfp4 0 0
+generate_ds41 relu2_clamp_quant32_sel 0 0
 generate_ds41 q5k_gemv_sel 0 0
 generate_ds41 q5k_gemv_sel_at 0 0
 # PIN(2026-10-14): on cc 12.1 the driver JIT gives q5k_gemv_tiles 64 registers (.minnctapersm 4: 4 blocks of 256 threads an SM) and keeps 104 bytes a thread in local memory, where the cc 8.6 JIT keeps 0 (tools/ref/ptx-shapes.tsv); ptxas -arch=sm_121 assembles it at the same registers and spills 412 bytes.

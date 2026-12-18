@@ -60,7 +60,7 @@
 use crate::attn::{AttnArgs, QkvLayout};
 use crate::attn_h128::{Attn128Kernels, HEAD_DIM_128};
 use crate::chain::{
-    Encoded, NoTaps, TapSink, linear, read_bf16_narrowed, side, tap, tap_cols, to_host, up_f32,
+    Encoded, NoTaps, TapSink, linear, read_bf16_narrowed, read_f32, side, tap, tap_cols, to_host,
 };
 use crate::gelu_tanh::GeluTanhKernels;
 use crate::gemm_bf16::GemmKernels;
@@ -214,6 +214,46 @@ fn err(what: &'static str, e: impl std::error::Error + Send + Sync + 'static) ->
     GpuError::plan(what, e)
 }
 
+/// Where the tower's weights are read from: the values of the tensors of
+/// [`vision::arch::pixtral::names`], whatever the file format spells them as. A file's tensors are
+/// checked against [`tensors::expected`] before the read; the order of the values is the encoder
+/// file's (llama.cpp's), which both formats of Mistral's tower hold ([`Gguf`] and
+/// `vision::arch::pixtral::consolidated::Consolidated`).
+pub trait TowerWeights {
+    /// A matrix as bf16 bits: a bf16 tensor as it is, an f32 or f16 one only when every value
+    /// round-trips through bf16, else refused naming the tensor.
+    fn narrowed(&self, name: &str) -> Result<Vec<u16>, GpuError>;
+    /// A tensor as f32 (the norm gains).
+    fn f32s(&self, name: &str) -> Result<Vec<f32>, GpuError>;
+    /// The `[IMG_BREAK]` row of the text model's width, bf16.
+    fn img_break(&self) -> Result<Vec<u16>, GpuError>;
+}
+
+impl TowerWeights for Gguf {
+    fn narrowed(&self, name: &str) -> Result<Vec<u16>, GpuError> {
+        read_bf16_narrowed(self, name, WHAT)
+    }
+    fn f32s(&self, name: &str) -> Result<Vec<f32>, GpuError> {
+        read_f32(self, name, WHAT)
+    }
+    fn img_break(&self) -> Result<Vec<u16>, GpuError> {
+        read_bf16_narrowed(self, &names::img_break(), WHAT)
+    }
+}
+
+impl TowerWeights for vision::arch::pixtral::consolidated::Consolidated {
+    fn narrowed(&self, name: &str) -> Result<Vec<u16>, GpuError> {
+        self.bf16(name).map_err(|e| err(WHAT, e))
+    }
+    fn f32s(&self, name: &str) -> Result<Vec<f32>, GpuError> {
+        vision::arch::pixtral::consolidated::Consolidated::f32s(self, name)
+            .map_err(|e| err(WHAT, e))
+    }
+    fn img_break(&self) -> Result<Vec<u16>, GpuError> {
+        vision::arch::pixtral::consolidated::Consolidated::img_break(self).map_err(|e| err(WHAT, e))
+    }
+}
+
 impl Encoder {
     /// Read the file's hyperparameters and tensor table (both refused by name when they are not
     /// a `pixtral` encoder's), upload every weight — refused by name when the uploads are not
@@ -232,6 +272,20 @@ impl Encoder {
                 .map(|t| (t.name.as_str(), t.dims.as_slice(), t.ty)),
         )
         .map_err(|e| err(WHAT, e))?;
+        Encoder::load_from(ctx, stream, hp, file, limits)
+    }
+
+    /// The tower of `hp` with the weights `src` reads, whose names are [`vision::arch::pixtral::
+    /// names`] and whose tensors the caller has already checked against [`tensors::expected`]:
+    /// the upload, its figure check and the allocation of [`Encoder::load`], whatever the file
+    /// format holds the weights in.
+    pub fn load_from(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        hp: Hparams,
+        src: &impl TowerWeights,
+        limits: TokenLimits,
+    ) -> Result<Encoder, GpuError> {
         if hp.dim != hp.n_head * HEAD_DIM_128 {
             return Err(GpuError::Shape {
                 what: WHAT,
@@ -241,8 +295,10 @@ impl Encoder {
                 ),
             });
         }
-        let narrow = |name: String| read_bf16_narrowed(file, &name, WHAT);
-        let f32s = |name: String| up_f32(stream, file, &name, WHAT);
+        let narrow = |name: String| src.narrowed(&name);
+        let f32s = |name: String| -> Result<DeviceBuffer<f32>, GpuError> {
+            Ok(DeviceBuffer::from_host(stream, &src.f32s(&name)?)?)
+        };
         let bf16 = |name: String| -> Result<DeviceBuffer<u16>, GpuError> {
             Ok(DeviceBuffer::from_host(stream, &narrow(name)?)?)
         };
@@ -287,7 +343,7 @@ impl Encoder {
             });
         }
         let lens = ScratchLens::of(&hp, limits);
-        let s = Scratch::new(stream, lens, &narrow(names::img_break())?)?;
+        let s = Scratch::new(stream, lens, &src.img_break()?)?;
         stream.synchronize()?;
         Ok(Encoder {
             chain: Chain {

@@ -17,8 +17,10 @@
 //!   a fork's options are followed side by side until the ids part them.
 //! - [`raw`]: a raw value's automaton over its format's tags, which says
 //!   what text the value may hold and where it ends.
-//! - [`vocab`]: the vocabulary read once at bind, which the free-string
-//!   classes and the raw values' automata come from.
+//! - [`jsonstr`]: a free JSON string body's automaton — JSON's escapes across
+//!   tokens, and inside markup none of the format's tags.
+//! - [`vocab`]: the vocabulary read once at bind, which the JSON string bodies
+//!   and the raw values' automata are read over.
 //!
 //! The tool-call text comes from the chat format's own module (`hermes`,
 //! `qwenxml`, `glmxml`, `dsml`): each has an inverse of its parser, a
@@ -48,6 +50,7 @@
 //! from the row of the step that closes the run. It takes the same picks as
 //! the step arm from the same rows: nothing is taken back.
 
+mod jsonstr;
 mod program;
 mod raw;
 mod schema;

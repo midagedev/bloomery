@@ -31,7 +31,7 @@
 use serde_json::Value;
 
 use crate::callstream::{self, Progress};
-use crate::constrain::{Call, CallMode, Fun, Part, Refusal, call};
+use crate::constrain::{Call, CallMode, Ends, Fun, Part, Refusal, Style, call};
 use crate::dsml::{Scanned, ToolCall};
 use crate::engine::Tokenizer;
 use crate::reasoning::{Marked, SpecialTags, partial_suffix};
@@ -424,11 +424,17 @@ pub(crate) fn compact_prefix(s: &str) -> String {
 /// The call this markup spells, as the parts structured output forces: the
 /// inverse of [`HermesScan`]. `{"name": NAME, "arguments": {…}}` between the
 /// tags, the name a choice among `funs` when there are several, the arguments
-/// one JSON object of the function's parameters. The opener is `<tool_call>`.
+/// one JSON object of the function's parameters, whose strings spell no
+/// `</tool_call>` (the scan cuts the call at the first). The opener is
+/// `<tool_call>`.
 pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refusal> {
+    let inside = Style::JsonInMarkup(Ends {
+        close: CALL_CLOSE,
+        never: &[],
+    });
     let body = call(funs, "\n{\"name\": \"", str::to_owned, |f| {
         let mut parts = vec![Part::Text("\", \"arguments\": ".to_owned())];
-        parts.extend(f.object()?);
+        parts.extend(f.object(inside)?);
         parts.push(Part::Text(format!("}}\n{CALL_CLOSE}")));
         Ok(parts)
     })?;

@@ -26,7 +26,9 @@ mod merge;
 mod pretok;
 mod spelling;
 mod spm;
+mod tekken;
 mod unicode;
+mod unicode16_table;
 mod vocab;
 
 use std::borrow::Cow;
@@ -36,6 +38,7 @@ use memchr::memmem::Finder;
 
 pub use decode::{Decoder, SpaceCleaner, byte_decoder};
 pub use memo::MemoStats;
+pub use tekken::{Image, Setting, Tekken};
 pub use unicode::byte_to_cpt_table;
 pub use vocab::{Specials, attr};
 
@@ -80,6 +83,8 @@ pub enum Error {
     AmbiguousHfByte { id: usize, text: String },
     #[error("the vocabulary has no byte token <0x{0:02X}>")]
     MissingByteToken(u8),
+    #[error("tekken.json: {0}")]
+    Tekken(String),
 }
 
 /// Whether this crate runs the spec's tokenizer name: a BPE pre-tokenizer,

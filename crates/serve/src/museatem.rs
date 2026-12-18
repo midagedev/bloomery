@@ -372,7 +372,11 @@ pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refus
                     never: &[INVOKE_CLOSE, EOM, EOT],
                 })
             } else {
-                Style::JsonInMarkup
+                // The same tags cut a JSON value, inside its strings too.
+                Style::JsonInMarkup(Ends {
+                    close: PARAM_CLOSE,
+                    never: &[INVOKE_CLOSE, EOM, EOT],
+                })
             },
             &a.path,
         )?);

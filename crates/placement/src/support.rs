@@ -80,7 +80,8 @@ pub const fn backends(p: Program) -> &'static [Backend] {
         | Program::MistralLarge4Body
         | Program::Hy4Body
         | Program::Ernie55Body
-        | Program::ErgoBody => &[Backend::Cuda],
+        | Program::ErgoBody
+        | Program::Mistral5Body => &[Backend::Cuda],
     }
 }
 
@@ -1123,6 +1124,37 @@ pub const ROWS: &[Row] = &[
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/ernie55/mod.rs", "cut_checkpointed("),
+    }),
+    row!(Mistral5Body, Cuda, "--model mistral5", ["Mistral 5 Nano"], [
+        "crates/gpu-mistral5/",
+        "crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs",
+        "crates/model/src/arch/mistral5/",
+        "crates/app/src/arch/mistral5.rs",
+        "crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs",
+        "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
+    ], {
+        host: at("crates/gpu-mistral5/src/seat.rs", "Hybrid<HostRun>"),
+        nvme: at("crates/gpu-mistral5/src/placed.rs", "hosted_hybrid_at("),
+        node: waived("no LegFamily: the tier card and the Spark node do not serve its experts", "lead", "2026-12-19", "0.4.9 ships the family on one card with host experts; the Spark leg (a LegFamily for the MXFP4 experts) is its next step"),
+        xstream: at("crates/gpu-mistral5/src/stream.rs", "XMode"),
+        residency: at("crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs", "residency: Residency"),
+        prompt_stream: at("crates/gpu-mistral5/src/body.rs", "StreamSide"),
+        checkpoint: at("crates/gpu-mistral5/src/body.rs", "Checkpoints"),
+        draft_mtp: at("crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs", "const MTP: bool = true"),
+        draft_block: na("no DSpark/DFlash draft model is published for this family"),
+        draft_lookup: waived("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)", "lead", "2026-12-19", "the MTP draft (2 drafts a window) is the family's draft in 0.4.9; lookup beside it is not built"),
+        parallel: waived("the body has no Slots impl (app::arch::mistral5 Sequences = SingleSequence; its GDP and DSA state is one resident sequence's), so the one-chain seat refuses --parallel above 1 by name", "lead", "2026-12-19", "one resident GDP + DSA sequence in 0.4.9; slots need a per-sequence store, after the release"),
+        ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: waived("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)", "lead", "2026-12-19", "the DSA stores take every K/V byte at the context's cap (676 B a position a block, small beside the experts); rooms are not built"),
+        tools: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "ChatSurface::read("),
+        images: at("crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs", "const PROJECTORS: &'static [&'static str] = &[vision"),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "takes_cache_ram("),
+        slot_file: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn save_state(&mut self, out: &mut dyn Write)"),
+        cache_file: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn read_saved("),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: waived("the draft verifies greedy requests only: its drafts_sampled is false (serve_seats/mistral5.rs Drafts), so a request that samples takes the plain step", "lead", "2026-12-19", "0.4.9 drafts greedy requests; a sampled verify (the rejection rule over the draft's probabilities) comes after"),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/mistral5.rs", "cut_checkpointed("),
     }),
     row!(Inkling2Body, Cuda, "--model inkling2", ["Inkling 2 Small", "Inkling 2 Mini"], [
         "crates/gpu/src/arch/inkling2/",

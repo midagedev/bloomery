@@ -1,0 +1,21 @@
+# chonk-stream (2026-12-18): the stream-off arms of the same sitting on the same copy, the base of m5stream-pp-admit.card.
+# m5prompt-pp.card's rows (the prompt round's copy, before the MXFP4 route GEMM): 889.0 / 899.0 / 892.2 at 1k / 4k / 16k.
+# The route GEMM shortened the card's shadow (look: 1.15 s -> 0.71 s at 4k) under the host union, so the off wall is
+# predicted unchanged; 32k at ctx 33280 plans fewer card experts, so its row may sit lower.
+kind: baseline
+question: is the stream-off prompt rate on this tree the prompt round's (889 / 899 / 892 tok/s), the card's route GEMM
+  under the host union?
+term: pp tok/s @ 1024, 4096, 16384 and 32768 ids (as m5stream-pp-admit.card), generate_mistral5 --placed (384 pass rows)
+  -n 8 on /dev/shm/chonk-stream/nano.gguf, RTX 5090, levers unset, ctx 4608 / 4608 / 16896 / 33280: from the stamp of
+  `prompt N ids` to the stamp of `step 0`
+unit: tok/s
+predict: 750..960
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card, inside the round's
+  hold; no compute process of another round on the card at arm start; an arm whose runner prints [cpu-busy] or whose
+  witness names a build tool or another generate_mistral5 is discarded and re-run
+reason: the same-sitting base of the admit rows, so the stream's gain is read inside one sitting
+decide-in: use the rows as the admit arm's base; the route GEMM stays under the host's shadow, as derived
+decide-below: read the prompt-stats split of the same shape: a host union slower than the prompt round's 13.45 ms a
+  block-unit is the host's load, not the tree
+decide-above: read the card's shadow and the host union before crediting the GEMM with a wall gain it was derived not to
+  give

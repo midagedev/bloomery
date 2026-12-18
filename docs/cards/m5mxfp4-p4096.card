@@ -1,0 +1,21 @@
+# chonk-mxfp4 (2026-12-18): as m5mxfp4-p32.card at depth 4096: the step-walked prompt of 4096 ids is the
+# decode rate at depth (real.md 3: 93.6 / 93.2 / 94.1).
+kind: baseline
+question: does the placed Nano decode at the prepared copy's depth-4096 rate (real.md 3: mean 93.6 tok/s) when
+  the folder itself is opened with each routed stack held in place?
+term: tg tok/s @ n=256 after a prompt of 4096 ids (the bench round's ptext.txt ids), generate_mistral5
+  --placed --ctx 4608 on /models/NemoChonk-Nano-95B-A7B-Preview (the folder, no prepared copy), RTX 5090,
+  steps 1..255 (n=256 stamps steps 0..255; rate = 254 intervals over the stamps of steps 1 and 255) of the stamped step lines; three loads
+unit: tok/s
+predict: 92.0..95.5 tok/s
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card; no compute
+  process of another round on the card at the arm start (the witness lists them); the witness records
+  /proc/pressure/cpu and io at start and end; the load's host span is resident (host_lock), so no arm reads
+  the NVMe in its step window
+reason: sets the in-place rate at depth 4096 against real.md's 93.6: the attention state grows, the host leg's
+  bytes do not, so the rate is the p32 row's less the card's depth term
+decide-in: record the row beside real.md's 93.6: equal or faster, the in-place path stands
+decide-below: read the same sitting's p32 arms and the prepared-copy calibration arms: a p32 row in band with
+  p4096 below it is the card's depth term, not the in-place read; otherwise as the p32 card
+decide-above: read the plan line (card experts a block) before crediting: a larger card share moves bytes off
+  the host and is not the dot

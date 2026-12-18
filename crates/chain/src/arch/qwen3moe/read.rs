@@ -810,6 +810,7 @@ pub fn plan_residual(
         | Residual::HcSandwich { .. }
         | Residual::AlphaBeta { .. }
         | Residual::Gated { .. }
+        | Residual::Wide { .. }
         | Residual::AttnRes { .. }
         | Residual::AttnResMix { .. }) => Err(ChainError::shape(
             what,

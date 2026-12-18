@@ -1,0 +1,24 @@
+# chonk-stream3 (2026-12-18): decode after the prompt on the folder load, no lever set (the residency machine and admit
+# on, drafts at depth 2) against BLOOMERY_RESIDENCY=off BLOOMERY_XSTREAM=off (drafts at depth 2). The drafted rows on the
+# folder without the machine (m5mtp2-k2.card, chonk-mtp3's sitting): 131.8 (p32) / 126.9 (p4096). The copy sitting
+# without drafts read admit +10 % / +13 % over off (m5stream-tg.card: 103.3 / 109.2 against 93.9 / 96.6), the prompt's
+# kept placement serving the steps' hot experts; a drafted window's verify of 3 rows meets the same placement [derived:
+# unset 125..150, off 120..140].
+kind: baseline
+question: does the shipped default (residency and admit on) lose decode rate on the folder load against the two levers
+  set off, both drafting two tokens a window?
+term: tg tok/s @ n=256 after a prompt of 32 and of 4096 ids (ptext.txt), generate_mistral5 --placed (ctx 4608) on
+  /models/NemoChonk-Nano-95B-A7B-Preview, RTX 5090, steps 1..255 of the stamped step lines; three loads per arm (no
+  lever set; BLOOMERY_RESIDENCY=off BLOOMERY_XSTREAM=off)
+unit: tok/s
+predict: 110..150
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card, inside the round's
+  hold; the load and draft lines name the arm's words; no compute process of another round on the card at arm start;
+  /proc/pressure/cpu recorded before and after each arm
+reason: the no-decode-regression rows the default needs beside the prompt rows (the user's rule: speed levers on by
+  default unless they damage quality or speed)
+decide-in: compare arm to arm: unset at or above off keeps the default on; below it by more than the spread, the
+  machine's decode work under drafts is the next term and the default is reported as a trade
+decide-below: read the mtp line (acceptance) and the machine's flips in a BLOOMERY_STEP_STATS look before changing the
+  default
+decide-above: read the plan, stream and mtp lines before crediting the kept placement

@@ -1329,6 +1329,44 @@ pub fn plan<'a>(
         else {
             continue;
         };
+        // A BF16 weight with an F32 `qscale_weight` beside it (a Mistral consolidated checkpoint:
+        // FP8-trained weights stored as BF16 masters, with the power-of-two scale their loader
+        // rounds them under) stays BF16 and the scale is its companion. The role reads the two as
+        // one matrix (`modelopt::Use::Mxfp8Scaled`); any other role reads the weight alone.
+        if dtype == Dtype::Bf16
+            && name.ends_with(".weight")
+            && let Some(&(scale_dtype, scale_shape)) =
+                table.get(format!("{module}.qscale_weight").as_str())
+        {
+            let scale = format!("{module}.qscale_weight");
+            match shape {
+                &[rows, k]
+                    if scale_dtype == Dtype::F32
+                        && k.is_multiple_of(32)
+                        && scale_shape == [rows, k / 32] =>
+                {
+                    claimed.insert(scale.clone());
+                    out.placed.insert(
+                        name.to_string(),
+                        Placed {
+                            format: Format::Bf16,
+                            companions: vec![scale],
+                        },
+                    );
+                }
+                _ => {
+                    out.refused.insert(
+                        name.to_string(),
+                        format!(
+                            "BF16 {shape:?} with {scale} {} {scale_shape:?}: not one F32 scale a \
+                             32 values of a row",
+                            scale_dtype.name()
+                        ),
+                    );
+                }
+            }
+            continue;
+        }
         if plain(dtype).is_some() {
             continue;
         }
@@ -4127,5 +4165,63 @@ mod tests {
             e.contains(first.as_str().unwrap()) && e.contains("two groups"),
             "{e}"
         );
+    }
+
+    /// A BF16 weight with an F32 `qscale_weight` a 32 values of a row (a Mistral consolidated
+    /// checkpoint's FP8-trained weights, stored as BF16 masters) is BF16 with the scale as its
+    /// one companion; the scale is placed nowhere on its own, and a scale of another shape or
+    /// dtype refuses the weight by name.
+    #[test]
+    fn a_qscale_weight_is_the_bf16_weights_companion() {
+        use Dtype::{Bf16, F32, U8};
+        let mxfp4 = Config::parse(
+            &serde_json::json!({"quantization_config": {"quant_method": "mxfp4"}}),
+            None,
+        )
+        .unwrap();
+        let tensors = [
+            ("l.wq.weight", Bf16, &[4, 64][..]),
+            ("l.wq.qscale_weight", F32, &[4, 2][..]),
+            ("l.norm.weight", Bf16, &[64][..]),
+            ("l.experts.0.w1.weight", U8, &[4, 32][..]),
+            ("l.experts.0.w1.weight_scale", U8, &[4, 2][..]),
+        ];
+        let p = plan(&mxfp4, tensors.iter().copied(), |_| None);
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        let wq = &p.placed["l.wq.weight"];
+        assert_eq!(wq.format, Format::Bf16);
+        assert_eq!(wq.companions, ["l.wq.qscale_weight"]);
+        assert!(!p.placed.contains_key("l.wq.qscale_weight"));
+        assert!(p.placed["l.norm.weight"].companions.is_empty());
+        assert_eq!(p.placed["l.experts.0.w1.weight"].format, Format::Mxfp4);
+        for (scale, dtype, shape, why) in [
+            (
+                "l.wq.qscale_weight",
+                F32,
+                &[4, 3][..],
+                "not one F32 scale a 32 values",
+            ),
+            (
+                "l.wq.qscale_weight",
+                F32,
+                &[2, 4][..],
+                "not one F32 scale a 32 values",
+            ),
+            (
+                "l.wq.qscale_weight",
+                Bf16,
+                &[4, 2][..],
+                "not one F32 scale a 32 values",
+            ),
+        ] {
+            let mut t = tensors.to_vec();
+            t[1] = (scale, dtype, shape);
+            let p = plan(&mxfp4, t.iter().copied(), |_| None);
+            let e = &p.refused["l.wq.weight"];
+            assert!(e.contains("l.wq.qscale_weight") && e.contains(why), "{e}");
+        }
+        // A weight with no scale beside it is a plain BF16 weight, as before.
+        let p = plan(&mxfp4, tensors[2..3].iter().copied(), |_| None);
+        assert!(p.placed["l.norm.weight"].companions.is_empty());
     }
 }

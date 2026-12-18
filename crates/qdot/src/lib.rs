@@ -158,6 +158,9 @@ pub enum QdotError {
     /// The weight type has no row-lane kernel on this machine
     /// ([`has_lanes`]: Q4_K, Q5_K and Q6_K).
     NoLanes(GgmlType),
+    /// The weight type holds its bytes in planes only ([`GgmlType::MXFP4_ROWS`]): a row is two
+    /// slices, which [`dot_mxfp4_planes_row`] takes, and no one-slice row dot reads it.
+    PlanesOnly(GgmlType),
 }
 
 impl fmt::Display for QdotError {
@@ -221,6 +224,13 @@ impl fmt::Display for QdotError {
                      (Q4_K, Q5_K and Q6_K with AVX2+FMA+F16C)"
                 )
             }
+            QdotError::PlanesOnly(w) => {
+                write!(
+                    f,
+                    "weight type {w:?} holds its rows as two planes (codes, scales), read by \
+                     dot_mxfp4_planes_row and dot_mxfp4_planes_rows_cols, not as one slice a row"
+                )
+            }
         }
     }
 }
@@ -250,6 +260,7 @@ fn has_kernel(w: GgmlType) -> bool {
             | GgmlType::IQ3_XXS
             | GgmlType::IQ3_S
             | GgmlType::MXFP4
+            | GgmlType::MXFP4_ROWS
             | GgmlType::NVFP4
             | GgmlType::NVFP4_ROWS
             | GgmlType::IQ4_NL
@@ -295,8 +306,10 @@ fn has_features(w: GgmlType) -> bool {
     match w {
         // dot_q3k_q8k_avx2: enable = "avx2", "f16c"
         GgmlType::Q3_K => avx2() && f16c(),
-        // dot_mxfp4_q82x4_avx2, dot_nvfp4_q82x4_avx2: enable = "avx2", "fma"
-        GgmlType::MXFP4 | GgmlType::NVFP4 | GgmlType::NVFP4_ROWS => avx2() && fma(),
+        // dot_mxfp4_q82x4_avx2, dot_mxfp4_planes_q82x4_avx2, dot_nvfp4_q82x4_avx2: enable = "avx2", "fma"
+        GgmlType::MXFP4 | GgmlType::MXFP4_ROWS | GgmlType::NVFP4 | GgmlType::NVFP4_ROWS => {
+            avx2() && fma()
+        }
         // dot_q4k/q5k/q6k_q82x4_avx2, dot_q5f0/q5f1/q8f0_q82x4_avx2, dot_q2k_q8k_avx2,
         // dot_iq2xs_q8k_avx2, dot_iq2xxs_q8k_avx2, dot_iq1s_q8k_avx2, dot_iq1m_q8k_avx2,
         // dot_iq3xxs_q8k_avx2, dot_iq3s_q8k_avx2, dot_iq4nl_q82x4_avx2, dot_iq4xs_q8k_avx2,
@@ -368,6 +381,7 @@ pub fn k_granularity(w: GgmlType) -> usize {
         | GgmlType::Q5_1
         | GgmlType::Q8_0
         | GgmlType::MXFP4
+        | GgmlType::MXFP4_ROWS
         | GgmlType::NVFP4_ROWS
         | GgmlType::IQ4_NL => 32,
         GgmlType::Q2_0 | GgmlType::NVFP4 => 64,
@@ -402,6 +416,7 @@ pub fn col_bytes(w: GgmlType, k: usize) -> usize {
         | GgmlType::Q5_1
         | GgmlType::Q8_0
         | GgmlType::MXFP4
+        | GgmlType::MXFP4_ROWS
         | GgmlType::NVFP4
         | GgmlType::NVFP4_ROWS
         | GgmlType::IQ4_NL => (k / 128) * Q82X4_STRIDE + ((k % 128) / 32) * Q82_BLOCK,
@@ -444,6 +459,7 @@ pub fn quantize_col(w: GgmlType, x: &[f32], out: &mut [u8]) {
         | GgmlType::Q8_0
         | GgmlType::Q6_K
         | GgmlType::MXFP4
+        | GgmlType::MXFP4_ROWS
         | GgmlType::NVFP4
         | GgmlType::NVFP4_ROWS
         | GgmlType::IQ4_NL => {
@@ -507,6 +523,7 @@ pub fn quantize_col_scalar(w: GgmlType, x: &[f32], out: &mut [u8]) {
         | GgmlType::Q8_0
         | GgmlType::Q6_K
         | GgmlType::MXFP4
+        | GgmlType::MXFP4_ROWS
         | GgmlType::NVFP4
         | GgmlType::NVFP4_ROWS
         | GgmlType::IQ4_NL => {
@@ -1756,6 +1773,9 @@ fn lanes<const C: usize>(_: LaneKind, _: &[u8], _: &[&[u8]], _: usize, _: &mut [
 
 /// Shape validation shared by every `dot_row` entry point.
 fn check_row(w: GgmlType, wrow_len: usize, acol_len: usize, k: usize) -> Result<usize, QdotError> {
+    if w == GgmlType::MXFP4_ROWS {
+        return Err(QdotError::PlanesOnly(w));
+    }
     if !has_kernel(w) {
         return Err(QdotError::UnsupportedType(w));
     }
@@ -9836,6 +9856,587 @@ fn dot_mxfp4_q82x4_emul(wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
         x[l] = (acc[l] + acc[4 + l]) + accm[l];
     }
     (x[0] + x[2]) + (x[1] + x[3])
+}
+
+// ------------------------------------------------- MXFP4 planes (OCP pair order) x Q8_2_X4
+
+/// The byte shuffle that turns [`mxfp4_pair_codes`]' `[E0 O0 | E1 O1]` qwords into value order:
+/// each lane's even-value half and odd-value half interleaved, byte `2m` from byte `m` and byte
+/// `2m + 1` from byte `8 + m`.
+#[cfg(target_arch = "x86_64")]
+static MXFP4_PAIR_PLACE: [u8; 32] = {
+    let mut t = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        let m = (i % 16) / 2;
+        t[i] = (if i % 2 == 1 { 8 + m } else { m }) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// One 32-value block's codes from OCP's pair order through the offset table: byte `i` of the 16
+/// code bytes at `qs` holds value `2i` in its low nibble and `2i + 1` in its high, where
+/// [`lut4_codes`]' block holds value `j` low and `j + 16` high. The table lookup runs on
+/// `[low nibbles | high nibbles]` (the even values, then the odd ones), a qword permute puts each
+/// lane's even and odd halves side by side, and one byte shuffle interleaves them: the bytes are
+/// `[v0 .. v15 | v16 .. v31]`, [`lut4_codes`]' result for the same values.
+///
+/// # Safety
+/// `qs` must point at 16 readable bytes; AVX2 must be present.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn mxfp4_pair_codes(qs: *const u8, m4: __m256i, table: __m256i, place: __m256i) -> __m256i {
+    // SAFETY: 16 readable bytes per contract; the rest is register-only.
+    unsafe {
+        let aux = _mm_loadu_si128(qs as *const __m128i);
+        let nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16::<4>(aux), aux), m4);
+        // [E0 E1 | O0 O1] qwords: E the even values, O the odd ones; qword order 0, 2, 1, 3.
+        let t = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_shuffle_epi8(table, nib));
+        _mm256_shuffle_epi8(t, place)
+    }
+}
+
+/// `ScaleHelperQ_0_1_MXFP4::prepare4`: the four E8M0 bytes packed in `packed` as the four half
+/// scales `2^(e - 128)`, `(e - 1) << 23` with the two subnormal halves for `e = 0` and `e = 1`.
+///
+/// # Safety
+/// SSE4.1 must be present.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn mxfp4_scales4(packed: u32) -> __m128 {
+    // SAFETY: register-only.
+    unsafe {
+        let ones = _mm_set1_epi32(1);
+        let e32 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(packed as i32));
+        let r = _mm_slli_epi32::<23>(_mm_sub_epi32(e32, ones));
+        let r = _mm_blendv_epi8(
+            r,
+            _mm_set1_epi32(0x0020_0000),
+            _mm_cmpeq_epi32(e32, _mm_setzero_si128()),
+        );
+        let r = _mm_blendv_epi8(r, _mm_set1_epi32(0x0040_0000), _mm_cmpeq_epi32(e32, ones));
+        _mm_castsi128_ps(r)
+    }
+}
+
+/// AVX2+FMA row dot: one MXFP4 row held in place as two planes (OCP's pair order, `codes` its
+/// `k / 2` bytes, `sc` its `k / 32` E8M0 bytes) against a Q8_2_X4 column.
+///
+/// TWIN of [`dot_mxfp4_q82x4_avx2`], whose float and integer steps it repeats operation for
+/// operation, so a row gives the bits the same row gives in MXFP4's blocks: they differ in the
+/// code load only ([`mxfp4_pair_codes`] over 16 contiguous code bytes a block, against
+/// [`lut4_codes`] over a block's bytes at its 17-byte stride) and the scale gather (one 4-byte
+/// load of a x4 group's scales, against four byte loads at the stride). Every edit outside those two
+/// must be made in both, and in [`dot_mxfp4_planes_q82x4_tile_avx2`] and
+/// [`dot_mxfp4_planes_q82x4_emul`]. i16: codes 0..24 against activations in [-128, 127], a maddubs
+/// pair peaks at 2 * 24 * 128 = 6144; saturation is unreachable. Every scale byte reads as in
+/// the blocks (`e8m0_to_f32_half`: 0xFF is 2^127, whose product with the sums overflows).
+///
+/// # Safety
+/// Caller must ensure AVX2+FMA are available, `codes` and `sc` hold `nb` blocks' code and scale
+/// bytes and `acol` `col_bytes(MXFP4_ROWS, 32 * nb)` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_mxfp4_planes_q82x4_avx2(
+    codes: *const u8,
+    sc: *const u8,
+    acol: &[u8],
+    nb: usize,
+) -> f32 {
+    // SAFETY: AVX2+FMA present per contract; the planes hold nb blocks and the column the
+    // validated lengths.
+    unsafe {
+        let m4 = _mm256_set1_epi8(0xF);
+        // SAFETY: 16 readable bytes of the static table.
+        let t128 = _mm_loadu_si128(KVALUES_MXFP4_U.as_ptr() as *const __m128i);
+        let table = _mm256_set_m128i(t128, t128);
+        // SAFETY: 32 readable bytes of the static table.
+        let place = _mm256_loadu_si256(MXFP4_PAIR_PLACE.as_ptr() as *const __m256i);
+        let m1 = _mm256_set1_epi16(1);
+        let min12 = _mm_set1_ps(-12.0f32);
+        let mut acc = _mm256_setzero_ps();
+        let mut accm = _mm_setzero_ps();
+
+        let nbg = nb / 4;
+        for i in 0..nbg {
+            let b0 = codes.add(64 * i);
+            let qx0 = mxfp4_pair_codes(b0, m4, table, place);
+            let qx1 = mxfp4_pair_codes(b0.add(16), m4, table, place);
+            let qx2 = mxfp4_pair_codes(b0.add(32), m4, table, place);
+            let qx3 = mxfp4_pair_codes(b0.add(48), m4, table, place);
+            // SAFETY: 4 readable scale bytes at the group's place in the scale plane.
+            let s4 = mxfp4_scales4((sc.add(4 * i) as *const u32).read_unaligned());
+            let other = _mm256_set_m128(_mm_mul_ps(s4, min12), s4);
+
+            // SAFETY: 8 readable bytes at the head of the validated group.
+            let g = acol.as_ptr().add(i * Q82X4_STRIDE);
+            let aux_d = _mm_castsi128_ps(_mm_slli_epi32::<16>(_mm_cvtepu16_epi32(
+                _mm_loadl_epi64(g as *const __m128i),
+            )));
+            // SAFETY: 8 readable bytes at offset 8 of the group.
+            let aux_m = _mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_loadl_epi64(
+                g.add(8) as *const __m128i
+            )));
+            let prep = _mm256_set_m128(_mm_mul_ps(aux_d, aux_m), aux_d);
+            let s12 = _mm256_mul_ps(other, prep);
+            accm = _mm_add_ps(accm, _mm256_extractf128_ps(s12, 1));
+            let lo = _mm256_castps256_ps128(s12);
+            let dall = _mm256_set_m128(lo, lo);
+
+            // SAFETY: 32 readable bytes at each offset inside the group.
+            let p0 = _mm256_madd_epi16(
+                m1,
+                _mm256_maddubs_epi16(qx0, _mm256_loadu_si256(g.add(16) as *const __m256i)),
+            );
+            let p1 = _mm256_madd_epi16(
+                m1,
+                _mm256_maddubs_epi16(qx1, _mm256_loadu_si256(g.add(48) as *const __m256i)),
+            );
+            let p2 = _mm256_madd_epi16(
+                m1,
+                _mm256_maddubs_epi16(qx2, _mm256_loadu_si256(g.add(80) as *const __m256i)),
+            );
+            let p3 = _mm256_madd_epi16(
+                m1,
+                _mm256_maddubs_epi16(qx3, _mm256_loadu_si256(g.add(112) as *const __m256i)),
+            );
+            let p01 =
+                _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+            let p23 =
+                _mm256_add_epi32(_mm256_unpacklo_epi32(p2, p3), _mm256_unpackhi_epi32(p2, p3));
+            let pall = _mm256_add_epi32(
+                _mm256_unpacklo_epi64(p01, p23),
+                _mm256_unpackhi_epi64(p01, p23),
+            );
+            acc = _mm256_fmadd_ps(dall, _mm256_cvtepi32_ps(pall), acc);
+        }
+
+        let nb4 = 4 * nbg;
+        for i in nb4..nb {
+            let dw = e8m0_to_f32_half(*sc.add(i));
+            let qx0 = mxfp4_pair_codes(codes.add(16 * i), m4, table, place);
+            let tb = nb4 / 4 * Q82X4_STRIDE + (i - nb4) * Q82_BLOCK;
+            let da = bf16_bits_to_f32(u16::from_le_bytes([acol[tb], acol[tb + 1]]));
+            let ma = i16::from_le_bytes([acol[tb + 2], acol[tb + 3]]) as f32;
+            let d = dw * da;
+            let corr = (-12.0f32 * dw) * (da * ma) * 0.25f32;
+            accm = _mm_add_ps(accm, _mm_set1_ps(corr));
+            // SAFETY: 32 readable bytes at offset 4 of the tail block.
+            let qs = _mm256_loadu_si256(acol.as_ptr().add(tb + 4) as *const __m256i);
+            let p0 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(qx0, qs));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(p0), acc);
+        }
+
+        // Reduction order is load-bearing.
+        let sum = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+        let x = _mm_add_ps(sum, accm);
+        let x = _mm_add_ps(x, _mm_movehl_ps(x, x));
+        _mm_cvtss_f32(_mm_add_ss(x, _mm_movehdup_ps(x)))
+    }
+}
+
+/// The MXFP4 planes tile: one row held as two planes against up to [`TILE_COLS`] Q8_2_X4
+/// columns. Per x4 group the four blocks' codes and the E8M0 scale pair (`s4`, `s4 * -12`) once;
+/// per column its bf16 scales and sums, its `accm` add and its one FMA; per tail block the codes
+/// and `dw` once, then per column the one-column kernel's tail step. Each column keeps its own
+/// `acc` and `accm` and ends in the one-column kernel's reduction, so column `c` sees the
+/// one-column kernel's float operations in its order.
+///
+/// TWIN of [`dot_mxfp4_planes_q82x4_avx2`] and of [`dot_mxfp4_q82x4_tile_avx2`]: any edit to the
+/// float or integer steps of one is made in all three.
+///
+/// # Safety
+/// CPU must support AVX2+FMA; `codes` and `sc` must hold `nb` blocks' code and scale bytes and
+/// each `acols[c]` point at `col_bytes(MXFP4_ROWS, 32 * nb)` readable bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_mxfp4_planes_q82x4_tile_avx2<const C: usize>(
+    codes: *const u8,
+    sc: *const u8,
+    acols: &[*const u8; C],
+    nb: usize,
+) -> [f32; C] {
+    const { assert!(C != 0 && C <= TILE_COLS) };
+    // SAFETY: AVX2+FMA present, the planes hold nb blocks and every column the Q8_2_X4 groups and
+    // q8_2 tails of nb blocks per contract.
+    unsafe {
+        let m4 = _mm256_set1_epi8(0xF);
+        // SAFETY: 16 readable bytes of the static table.
+        let t128 = _mm_loadu_si128(KVALUES_MXFP4_U.as_ptr() as *const __m128i);
+        let table = _mm256_set_m128i(t128, t128);
+        // SAFETY: 32 readable bytes of the static table.
+        let place = _mm256_loadu_si256(MXFP4_PAIR_PLACE.as_ptr() as *const __m256i);
+        let m1 = _mm256_set1_epi16(1);
+        let min12 = _mm_set1_ps(-12.0f32);
+        let mut acc = [_mm256_setzero_ps(); C];
+        let mut accm = [_mm_setzero_ps(); C];
+
+        let nbg = nb / 4;
+        for i in 0..nbg {
+            let b0 = codes.add(64 * i);
+            let qx0 = mxfp4_pair_codes(b0, m4, table, place);
+            let qx1 = mxfp4_pair_codes(b0.add(16), m4, table, place);
+            let qx2 = mxfp4_pair_codes(b0.add(32), m4, table, place);
+            let qx3 = mxfp4_pair_codes(b0.add(48), m4, table, place);
+            // SAFETY: 4 readable scale bytes at the group's place in the scale plane.
+            let s4 = mxfp4_scales4((sc.add(4 * i) as *const u32).read_unaligned());
+            let other = _mm256_set_m128(_mm_mul_ps(s4, min12), s4);
+
+            for ((col, a), am) in acols.iter().zip(acc.iter_mut()).zip(accm.iter_mut()) {
+                // SAFETY: 8 readable bytes at the head of the column's group i.
+                let g = col.add(i * Q82X4_STRIDE);
+                let aux_d = _mm_castsi128_ps(_mm_slli_epi32::<16>(_mm_cvtepu16_epi32(
+                    _mm_loadl_epi64(g as *const __m128i),
+                )));
+                // SAFETY: 8 readable bytes at offset 8 of the group.
+                let aux_m = _mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_loadl_epi64(
+                    g.add(8) as *const __m128i
+                )));
+                let prep = _mm256_set_m128(_mm_mul_ps(aux_d, aux_m), aux_d);
+                let s12 = _mm256_mul_ps(other, prep);
+                *am = _mm_add_ps(*am, _mm256_extractf128_ps(s12, 1));
+                let lo = _mm256_castps256_ps128(s12);
+                let dall = _mm256_set_m128(lo, lo);
+
+                // SAFETY: 32 readable bytes at each offset inside the group.
+                let p0 = _mm256_madd_epi16(
+                    m1,
+                    _mm256_maddubs_epi16(qx0, _mm256_loadu_si256(g.add(16) as *const __m256i)),
+                );
+                let p1 = _mm256_madd_epi16(
+                    m1,
+                    _mm256_maddubs_epi16(qx1, _mm256_loadu_si256(g.add(48) as *const __m256i)),
+                );
+                let p2 = _mm256_madd_epi16(
+                    m1,
+                    _mm256_maddubs_epi16(qx2, _mm256_loadu_si256(g.add(80) as *const __m256i)),
+                );
+                let p3 = _mm256_madd_epi16(
+                    m1,
+                    _mm256_maddubs_epi16(qx3, _mm256_loadu_si256(g.add(112) as *const __m256i)),
+                );
+                let p01 =
+                    _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+                let p23 =
+                    _mm256_add_epi32(_mm256_unpacklo_epi32(p2, p3), _mm256_unpackhi_epi32(p2, p3));
+                let pall = _mm256_add_epi32(
+                    _mm256_unpacklo_epi64(p01, p23),
+                    _mm256_unpackhi_epi64(p01, p23),
+                );
+                *a = _mm256_fmadd_ps(dall, _mm256_cvtepi32_ps(pall), *a);
+            }
+        }
+
+        let nb4 = 4 * nbg;
+        for i in nb4..nb {
+            let dw = e8m0_to_f32_half(*sc.add(i));
+            let qx0 = mxfp4_pair_codes(codes.add(16 * i), m4, table, place);
+            let tb = nb4 / 4 * Q82X4_STRIDE + (i - nb4) * Q82_BLOCK;
+            for ((col, a), am) in acols.iter().zip(acc.iter_mut()).zip(accm.iter_mut()) {
+                // SAFETY: the tail block's 36 bytes are inside the column.
+                let t = col.add(tb);
+                let da = bf16_bits_to_f32(u16::from_le_bytes([*t, *t.add(1)]));
+                let ma = i16::from_le_bytes([*t.add(2), *t.add(3)]) as f32;
+                let d = dw * da;
+                let corr = (-12.0f32 * dw) * (da * ma) * 0.25f32;
+                *am = _mm_add_ps(*am, _mm_set1_ps(corr));
+                let qs = _mm256_loadu_si256(t.add(4) as *const __m256i);
+                let p0 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(qx0, qs));
+                *a = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(p0), *a);
+            }
+        }
+
+        // Reduction order is load-bearing: the one-column kernel's, per column.
+        let mut out = [0.0f32; C];
+        for ((o, a), am) in out.iter_mut().zip(&acc).zip(&accm) {
+            let sum = _mm_add_ps(_mm256_castps256_ps128(*a), _mm256_extractf128_ps(*a, 1));
+            let x = _mm_add_ps(sum, *am);
+            let x = _mm_add_ps(x, _mm_movehl_ps(x, x));
+            *o = _mm_cvtss_f32(_mm_add_ss(x, _mm_movehdup_ps(x)));
+        }
+        out
+    }
+}
+
+/// Scalar decode of one 32-value block's codes from OCP's pair order, [`mxfp4_pair_codes`] lane
+/// for lane: byte `i` of `qs` is value `2i` (low nibble) and `2i + 1` (high).
+#[inline]
+fn pair_codes_scalar(qs: &[u8], table: &[u8; 16]) -> [u8; 32] {
+    std::array::from_fn(|v| {
+        let b = qs[v / 2];
+        table[usize::from(if v % 2 == 0 { b & 0xF } else { b >> 4 })]
+    })
+}
+
+/// Emulates [`dot_mxfp4_planes_q82x4_avx2`] with bit identity: [`dot_mxfp4_q82x4_emul`] with the
+/// code decode and the scale gather of the planes.
+fn dot_mxfp4_planes_q82x4_emul(codes: &[u8], sc: &[u8], acol: &[u8], nb: usize) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let mut accm = [0.0f32; 4];
+
+    let nbg = nb / 4;
+    for i in 0..nbg {
+        let mut qx = [[0u8; 32]; 4];
+        let mut dw = [0.0f32; 4];
+        for j in 0..4 {
+            let b = 4 * i + j;
+            qx[j] = pair_codes_scalar(&codes[16 * b..16 * b + 16], &KVALUES_MXFP4_U);
+            dw[j] = e8m0_to_f32_half(sc[b]);
+        }
+        let g = &acol[i * Q82X4_STRIDE..(i + 1) * Q82X4_STRIDE];
+        let mut da = [0.0f32; 4];
+        let mut ma = [0.0f32; 4];
+        for l in 0..4 {
+            da[l] = bf16_bits_to_f32(u16::from_le_bytes([g[2 * l], g[2 * l + 1]]));
+            ma[l] = i16::from_le_bytes([g[8 + 2 * l], g[9 + 2 * l]]) as f32;
+        }
+        let mut lo = [0.0f32; 4];
+        for l in 0..4 {
+            lo[l] = dw[l] * da[l];
+            accm[l] += (dw[l] * -12.0f32) * (da[l] * ma[l]);
+        }
+        let mut p = [[0i32; 8]; 4];
+        for (j, pj) in p.iter_mut().enumerate() {
+            let mut qs = [0u8; 32];
+            qs.copy_from_slice(&g[16 + 32 * j..16 + 32 * j + 32]);
+            *pj = emul_madd1(emul_maddubs(qx[j], qs));
+        }
+        let p01 = emul_add_epi32(
+            emul_unpacklo_epi32_i32(p[0], p[1]),
+            emul_unpackhi_epi32_i32(p[0], p[1]),
+        );
+        let p23 = emul_add_epi32(
+            emul_unpacklo_epi32_i32(p[2], p[3]),
+            emul_unpackhi_epi32_i32(p[2], p[3]),
+        );
+        let pall = emul_add_epi32(
+            emul_unpacklo_epi64_i32(p01, p23),
+            emul_unpackhi_epi64_i32(p01, p23),
+        );
+        for l in 0..8 {
+            acc[l] = lo[l % 4].mul_add(pall[l] as f32, acc[l]);
+        }
+    }
+
+    let nb4 = 4 * nbg;
+    for i in nb4..nb {
+        let dw = e8m0_to_f32_half(sc[i]);
+        let code = pair_codes_scalar(&codes[16 * i..16 * i + 16], &KVALUES_MXFP4_U);
+        let tb = nb4 / 4 * Q82X4_STRIDE + (i - nb4) * Q82_BLOCK;
+        let blk = &acol[tb..tb + Q82_BLOCK];
+        let da = bf16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let ma = i16::from_le_bytes([blk[2], blk[3]]) as f32;
+        let d = dw * da;
+        let corr = (-12.0f32 * dw) * (da * ma) * 0.25f32;
+        for a in &mut accm {
+            *a += corr;
+        }
+        let mut qs = [0u8; 32];
+        qs.copy_from_slice(&blk[4..36]);
+        let p0 = emul_madd1(emul_maddubs(code, qs));
+        for l in 0..8 {
+            acc[l] = d.mul_add(p0[l] as f32, acc[l]);
+        }
+    }
+
+    let mut x = [0.0f32; 4];
+    for l in 0..4 {
+        x[l] = (acc[l] + acc[4 + l]) + accm[l];
+    }
+    (x[0] + x[2]) + (x[1] + x[3])
+}
+
+/// The shape contract of the MXFP4 plane entries: `k` whole 32-value blocks, a code plane of
+/// `k / 2` bytes, a scale plane of `k / 32` and a column of `col_bytes(MXFP4_ROWS, k)` at least. A
+/// caller that breaks it has a layout bug, so each refusal is a named panic. Returns the block
+/// count.
+fn check_mxfp4_planes(codes: usize, scales: usize, acol: usize, k: usize) -> usize {
+    const FN: &str = "dot_mxfp4_planes_row";
+    assert!(
+        k.is_multiple_of(32),
+        "{FN}: k = {k} is not a whole number of 32-value blocks"
+    );
+    assert!(
+        codes >= k / 2,
+        "{FN}: the code plane holds {codes} bytes, k = {k} needs {}",
+        k / 2
+    );
+    assert!(
+        scales >= k / 32,
+        "{FN}: the scale plane holds {scales} bytes, k = {k} needs {}",
+        k / 32
+    );
+    let need = col_bytes(GgmlType::MXFP4_ROWS, k);
+    assert!(
+        acol >= need,
+        "{FN}: the activation column holds {acol} bytes, k = {k} needs {need}"
+    );
+    k / 32
+}
+
+/// One MXFP4 row, held in place as two planes, against a quantized activation column: `codes` the
+/// row's `k / 2` code bytes (OCP's pair order: value `2i` the low nibble of byte `i`, `2i + 1` the
+/// high), `scales` its `k / 32` E8M0 bytes (one a 32-value block), `acol` a [`quantize_col`] column
+/// of [`GgmlType::MXFP4_ROWS`] (Q8_2_X4, MXFP4's). Each value is `e2m1 * 2^(e - 127)`; the format
+/// has no tensor scale. The result is the bits [`dot_row`] gives the same row in
+/// [`GgmlType::MXFP4`]'s blocks.
+///
+/// AVX2 where the CPU has AVX2 and FMA, else its bit-identical scalar mirror
+/// ([`dot_mxfp4_planes_row_scalar`]). Every scale byte reads as `e8m0_to_f32_half` reads it in
+/// the blocks (0xFF is 2^127, which overflows the dot). A plane shorter than `k` implies, a `k`
+/// that is not a multiple of 32 or a short column is a named panic: each is a layout bug at the
+/// caller.
+#[must_use]
+pub fn dot_mxfp4_planes_row(codes: &[u8], scales: &[u8], acol: &[u8], k: usize) -> f32 {
+    let nb = check_mxfp4_planes(codes.len(), scales.len(), acol.len(), k);
+    #[cfg(target_arch = "x86_64")]
+    if has_features(GgmlType::MXFP4_ROWS) {
+        // SAFETY: AVX2+FMA were just detected; check_mxfp4_planes sized both planes and the column.
+        return unsafe { dot_mxfp4_planes_q82x4_avx2(codes.as_ptr(), scales.as_ptr(), acol, nb) };
+    }
+    dot_mxfp4_planes_q82x4_emul(codes, scales, acol, nb)
+}
+
+/// The scalar mirror behind [`dot_mxfp4_planes_row`]: the fallback without AVX2 and the oracle its
+/// bit-identity tests compare against.
+#[must_use]
+pub fn dot_mxfp4_planes_row_scalar(codes: &[u8], scales: &[u8], acol: &[u8], k: usize) -> f32 {
+    let nb = check_mxfp4_planes(codes.len(), scales.len(), acol.len(), k);
+    dot_mxfp4_planes_q82x4_emul(codes, scales, acol, nb)
+}
+
+/// The AVX2 kernel of [`dot_mxfp4_planes_row`], called directly. Panics without AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[must_use]
+pub fn dot_mxfp4_planes_row_avx2(codes: &[u8], scales: &[u8], acol: &[u8], k: usize) -> f32 {
+    let nb = check_mxfp4_planes(codes.len(), scales.len(), acol.len(), k);
+    assert!(
+        has_features(GgmlType::MXFP4_ROWS),
+        "dot_mxfp4_planes_row_avx2 called on a CPU without avx2+fma"
+    );
+    // SAFETY: asserted just above; check_mxfp4_planes sized both planes and the column.
+    unsafe { dot_mxfp4_planes_q82x4_avx2(codes.as_ptr(), scales.as_ptr(), acol, nb) }
+}
+
+/// [`dot_mxfp4_planes_q82x4_tile_avx2`] at a run of `m` columns, 2 to [`TILE_COLS`]: the run's
+/// first `m` slots of `cols`, its values in the first `m` slots of the result.
+///
+/// # Safety
+/// AVX2+FMA must be present and the tile's contract hold for the row at `codes`/`sc` and the run's
+/// columns.
+#[cfg(target_arch = "x86_64")]
+unsafe fn mxfp4_planes_tile_run(
+    m: usize,
+    (codes, sc): (*const u8, *const u8),
+    cols: &[*const u8; TILE_COLS],
+    nb: usize,
+) -> [f32; TILE_COLS] {
+    /// # Safety
+    /// As [`mxfp4_planes_tile_run`], with `m == C`.
+    unsafe fn run<const C: usize>(
+        (codes, sc): (*const u8, *const u8),
+        cols: &[*const u8; TILE_COLS],
+        nb: usize,
+    ) -> [f32; TILE_COLS] {
+        let c: [*const u8; C] = std::array::from_fn(|j| cols[j]);
+        // SAFETY: per contract.
+        let v = unsafe { dot_mxfp4_planes_q82x4_tile_avx2::<C>(codes, sc, &c, nb) };
+        let mut out = [0.0f32; TILE_COLS];
+        out[..C].copy_from_slice(&v);
+        out
+    }
+    // SAFETY: per contract; each arm's `C` is the run's column count.
+    unsafe {
+        match m {
+            2 => run::<2>((codes, sc), cols, nb),
+            3 => run::<3>((codes, sc), cols, nb),
+            4 => run::<4>((codes, sc), cols, nb),
+            5 => run::<5>((codes, sc), cols, nb),
+            6 => run::<6>((codes, sc), cols, nb),
+            7 => run::<7>((codes, sc), cols, nb),
+            8 => run::<8>((codes, sc), cols, nb),
+            c => panic!("dot_mxfp4_planes_rows_cols: no tile of {c} columns"),
+        }
+    }
+}
+
+/// The rows a planes call dots against one run of columns before the next run when its columns take
+/// more than one run, so a block's weight bytes are read from DRAM once and from the core's cache
+/// for every later run.
+#[cfg(target_arch = "x86_64")]
+const MXFP4_ROW_BLOCK: usize = 64;
+
+/// Rows `rows` of an MXFP4 matrix held as two planes (`codes`, `k / 2` bytes a row; `scales`,
+/// `k / 32`) against `ncols` quantized activation columns, `col(j)` column `j`: `emit(r, j, v)`
+/// with `v` the value [`dot_mxfp4_planes_row`] gives row `r` and column `j`, bit for bit.
+///
+/// With two or more columns and AVX2 and FMA, the columns go in balanced runs of up to
+/// [`TILE_COLS`] through the planes tile ([`dot_mxfp4_planes_q82x4_tile_avx2`]): each x4 group of
+/// a row is unpacked once a run. One column, or a CPU without AVX2 and FMA, dots each row through
+/// [`dot_mxfp4_planes_row`]. Rows past either plane are a named panic, as is every shape refusal
+/// of [`dot_mxfp4_planes_row`] for any column.
+pub fn dot_mxfp4_planes_rows_cols<'a>(
+    (codes, scales): (&[u8], &[u8]),
+    rows: Range<usize>,
+    k: usize,
+    (ncols, col): (usize, impl Fn(usize) -> &'a [u8]),
+    mut emit: impl FnMut(usize, usize, f32),
+) {
+    let (code_row, scale_row) = (k / 2, k / 32);
+    for j in 0..ncols {
+        check_mxfp4_planes(code_row, scale_row, col(j).len(), k);
+    }
+    assert!(
+        rows.end * code_row <= codes.len() && rows.end * scale_row <= scales.len(),
+        "dot_mxfp4_planes_rows_cols: rows {rows:?} of {k} values pass the planes' {} code and {} \
+         scale bytes",
+        codes.len(),
+        scales.len()
+    );
+    #[cfg(target_arch = "x86_64")]
+    if ncols > 1 && has_features(GgmlType::MXFP4_ROWS) {
+        let nb = k / 32;
+        let runs = ncols.div_ceil(TILE_COLS);
+        let (base, extra) = (ncols / runs, ncols % runs);
+        let block = if runs == 1 {
+            rows.len()
+        } else {
+            MXFP4_ROW_BLOCK
+        };
+        let mut r0 = rows.start;
+        while r0 < rows.end {
+            let r1 = (r0 + block).min(rows.end);
+            let mut t0 = 0;
+            for run in 0..runs {
+                let m = base + usize::from(run < extra);
+                let cols: [*const u8; TILE_COLS] =
+                    std::array::from_fn(|j| col(t0 + j.min(m - 1)).as_ptr());
+                for r in r0..r1 {
+                    let row = (
+                        codes[r * code_row..].as_ptr(),
+                        scales[r * scale_row..].as_ptr(),
+                    );
+                    // SAFETY: AVX2+FMA present; row r lies inside both planes and every column of
+                    // the run passed check_mxfp4_planes at k.
+                    let v = unsafe { mxfp4_planes_tile_run(m, row, &cols, nb) };
+                    for (j, &v) in v[..m].iter().enumerate() {
+                        emit(r, t0 + j, v);
+                    }
+                }
+                t0 += m;
+            }
+            r0 = r1;
+        }
+        return;
+    }
+    for r in rows {
+        let row_codes = &codes[r * code_row..(r + 1) * code_row];
+        let row_scales = &scales[r * scale_row..(r + 1) * scale_row];
+        for j in 0..ncols {
+            emit(r, j, dot_mxfp4_planes_row(row_codes, row_scales, col(j), k));
+        }
+    }
 }
 
 // ------------------------------------------------------------- NVFP4 x Q8_2_X4

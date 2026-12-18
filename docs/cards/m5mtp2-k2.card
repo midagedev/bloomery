@@ -1,0 +1,21 @@
+# chonk-mtp2 (2026-12-18): as m5mtp2-k1 with two drafts a window (the second from the draft's own output row), the window
+# a verify of 3 rows then two draft steps. [derived] 13.7 + 3.0 + 0.15 ms (reports/mtp2.md 1.3) at the measured
+# acceptance: the looks kept 81 of 127 depth-1 and 49 of 127 depth-2 drafts at p32 (2.016 tokens a window), 86 of 130 and
+# 41 of 129 at p4096 (1.969), and read 130.9 / 125.7 tok/s (host wall, not a measurement).
+kind: baseline
+reason: sets the k=2 drafted rows beside llama.cpp's MTP rows and this sitting's no-draft rows; the default depth's
+  candidate (the looks' best at both depths)
+question: what are the placed Nano's decode rows drafting two tokens a window at p32 and p4096 (p32 126..135, p4096
+  121..130 [derived from the looks]; the band covers both)
+term: decode tok/s @ n=256 after the bench text's first 32 and 4096 ids, generate_mistral5 --placed --ctx 4608
+  --draft-mtp 2 --draft-file <the folder's draft file> on /models/NemoChonk-Nano-95B-A7B-Preview (the drafted plan),
+  RTX 5090, steps 1..255 of the stamped `step` lines, three runs each; the run's `mtp` line gives the acceptance per
+  depth
+unit: tok/s
+predict: 121..136
+condition: as m5mtp2-k1
+decide-in: turn the drafts on by default at depth 2 where the draft is found (generate_mistral5's BLOOMERY_DRAFT unset
+  means mtp), the rows beside llama.cpp's MTP k=1 71.1 / 78.2
+decide-below: compare with the same sitting's k=1 rows: the deeper verify's cost (m=3 13.7 ms) against the second
+  depth's 0.32-0.39 kept; if k=1 wins, the default depth is 1
+decide-above: check the `mtp` line's acceptance against the looks' and the plan line before crediting

@@ -621,10 +621,13 @@ impl FoundStack {
     }
 
     /// Whether the weight is a resident stack of type `want`: its file
-    /// blocks, or NVFP4 planes for either NVFP4 file type.
+    /// blocks, NVFP4 planes for either NVFP4 file type, or ggml's MXFP4
+    /// blocks for a folder's MXFP4 rows (the upload makes them, and the
+    /// source stages them, [`Transform::Mxfp4Blocks`]).
     fn holds(&self, want: GgmlType) -> bool {
         match self.nvfp4 {
             Some(_) => matches!(want, GgmlType::NVFP4 | GgmlType::NVFP4_ROWS),
+            None if want == GgmlType::MXFP4_ROWS => self.ty == Some(GgmlType::MXFP4),
             None => self.ty == Some(want),
         }
     }
@@ -1472,7 +1475,13 @@ impl FileSwap {
             .ok_or_else(|| GpuError::shape(WHAT, format!("part {part} of an expert")))?;
         let per = *per;
         let t = &p.tensors[stack];
+        let mut with: &[u8] = &[];
         let (bytes, transform) = match plane {
+            Plane::Whole if t.ty == GgmlType::MXFP4_ROWS => {
+                let (codes, scales) = self.matrix(WHAT, layer, id, t, mode)?;
+                with = scales;
+                (Some(codes), Transform::Mxfp4Blocks)
+            }
             Plane::Whole => (
                 Some(self.run(layer, id, t, per, mode)?),
                 Transform::Identity,
@@ -1505,7 +1514,11 @@ impl FileSwap {
                 }
             }
         };
-        match bytes.map(|bytes| Piece { bytes, transform }) {
+        match bytes.map(|bytes| Piece {
+            bytes,
+            transform,
+            with,
+        }) {
             Some(piece) if piece.target_len() == Some(per) => Ok(piece),
             got => Err(GpuError::shape(
                 WHAT,
@@ -1539,6 +1552,8 @@ impl FileSwap {
         let direct = match plane {
             Plane::Scale => None,
             _ if self.sidecar_of(t).is_some() => None,
+            // A folder's MXFP4 rows stage from both planes at once: the mapping's path.
+            Plane::Whole if t.ty == GgmlType::MXFP4_ROWS => None,
             Plane::Whole => Some((DirectPart::Codes, Transform::Identity)),
             Plane::Half(h) => Some((
                 DirectPart::CodesSlice {
@@ -1599,13 +1614,13 @@ impl FileSwap {
             for (part, req) in req_parts.into_iter().zip(reqs) {
                 if !req.handled {
                     let piece = self.piece_of(layer, id, part, SourceRead::MappingOnly)?;
-                    piece.transform.apply(piece.bytes, req.dst)?;
+                    piece.apply(req.dst)?;
                 }
             }
         }
         for (part, slice) in fallback {
             let piece = self.piece_of(layer, id, part, SourceRead::MappingOnly)?;
-            piece.transform.apply(piece.bytes, slice)?;
+            piece.apply(slice)?;
         }
         Ok(())
     }
@@ -1670,9 +1685,7 @@ impl SwapSource for FileSwap {
             let mut at = 0usize;
             for (part, &want) in parts.iter().enumerate() {
                 let piece = self.piece_of(layer, id, part, SourceRead::MappingOnly)?;
-                piece
-                    .transform
-                    .apply(piece.bytes, &mut dst[at..at + want])?;
+                piece.apply(&mut dst[at..at + want])?;
                 at += want;
             }
             return Ok(());
@@ -1683,9 +1696,7 @@ impl SwapSource for FileSwap {
                 let mut at = 0usize;
                 for (part, &want) in parts.iter().enumerate() {
                     let piece = self.piece_of(layer, id, part, SourceRead::ArenaOrMapping)?;
-                    piece
-                        .transform
-                        .apply(piece.bytes, &mut dst[at..at + want])?;
+                    piece.apply(&mut dst[at..at + want])?;
                     at += want;
                 }
                 Ok(())

@@ -1,0 +1,21 @@
+# chonk-mtp2 (2026-12-18): as m5mtp2-k2 with three drafts a window, a verify of 4 rows then three draft steps. [derived]
+# 14.4 + 4.5 + 0.15 ms (reports/mtp2.md 1.3) at the measured acceptance: the looks kept 73/32/14 of 137/136/135 at p32
+# (1.869 tokens a window) and 73/42/26 of 116/115/114 at p4096 (2.207), and read 104.5 / 120.8 tok/s (host wall, not a
+# measurement): the third depth's 0.10-0.23 kept does not pay its step at p32.
+kind: baseline
+reason: sets the k=3 drafted rows beside llama.cpp's MTP k=3 acceptance (32 / 54 %), the depth past the default's
+  candidate, measured so the default depth is chosen from three rows rather than derived
+question: what are the placed Nano's decode rows drafting three tokens a window at p32 and p4096 (p32 100..109, p4096
+  116..125 [derived from the looks]; the band covers both)
+term: decode tok/s @ n=256 after the bench text's first 32 and 4096 ids, generate_mistral5 --placed --ctx 4608
+  --draft-mtp 3 --draft-file <the folder's draft file> on /models/NemoChonk-Nano-95B-A7B-Preview (the drafted plan),
+  RTX 5090, steps 1..255 of the stamped `step` lines, three runs each; the run's `mtp` line gives the acceptance per
+  depth
+unit: tok/s
+predict: 100..126
+condition: as m5mtp2-k1
+decide-in: record the rows; depth 3 is not the default (below k=2's rows at p32 by the looks' 20 %)
+decide-below: read the third draft step's wall (BLOOMERY_STEP_STATS=1, one untimed run): a step above 1.5 ms is the
+  draft head's 1.61 GB read, the reduced head's lever
+decide-above: if k=3 beats k=2 at p4096 by more than the runs' spread, the default depth becomes the width chooser's
+  (runtime::width) per depth, reported for the next round

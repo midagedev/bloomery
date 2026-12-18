@@ -24,6 +24,8 @@ bloomery-gguf = { path = "../gguf" }
 # Special-token partition scans the whole text once per special token, as the
 # reference does; memmem keeps that scan at memory speed.
 memchr = "=2.8.3"
+# Mistral's tekken.json (33 MB of JSON) is read once, at load, by `Tekken::read`.
+serde_json = "=1.0.151"
 thiserror.workspace = true
 # Hugging Face's tokenizers normalizes with this crate, whose tables are Unicode 9.0's; NFC runs
 # only for a header that declares it (an imported tokenizer.json), so its codepoints are HF's.
@@ -34,4 +36,3 @@ unicode-normalization-alignments = "=0.1.12"
 bloomery-refset = { path = "../refset" }
 # Hugging Face's pre-tokenizer pieces, pinned in crates/hf/tests/fixtures, are kept gzipped.
 flate2 = "1.1.10"
-serde_json = "=1.0.151"

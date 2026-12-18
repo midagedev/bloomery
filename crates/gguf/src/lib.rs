@@ -667,7 +667,8 @@ pub enum Place {
     /// bytes at file offset `codes_at[e]` of shard `codes_in[e]`. Under [`StackLayout::Planes`]
     /// its block scales are the `scales_per` bytes at `scales_at[e]` of shard `scales_in[e]`,
     /// and `scales[e]` is the factor its results are multiplied by (what the `.scale` tensor of
-    /// the stack holds for it, one finite positive value an expert); under [`StackLayout::Rows`]
+    /// the stack holds for it, one finite positive value an expert; empty for a type that reads
+    /// no tensor scale, [`GgmlType::reads_scale`], as MXFP4_ROWS'); under [`StackLayout::Rows`]
     /// those four are empty or 0. A run lies in any shard, apart from its matrix's other run and
     /// from the stack's other matrices; no two runs of a shard overlap, and no order of codes and
     /// scales is assumed. The first matrix's codes shard lists the stack in its table.
@@ -709,9 +710,9 @@ impl Place {
         }
     }
 
-    /// Whether this place describes `nbytes` declared bytes inside the files of `lens` bytes
-    /// (by shard; unread for [`Place::Made`]): the refusal names what is wrong.
-    fn check(&self, name: &str, lens: &[u64], nbytes: u64) -> Result<(), String> {
+    /// Whether this place describes `nbytes` declared bytes of type `ty` inside the files of `lens`
+    /// bytes (by shard; unread for [`Place::Made`]): the refusal names what is wrong.
+    fn check(&self, name: &str, lens: &[u64], nbytes: u64, ty: GgmlType) -> Result<(), String> {
         let len = |shard: usize| {
             lens.get(shard)
                 .copied()
@@ -772,7 +773,8 @@ impl Place {
                                 scales_at.len()
                             ));
                         }
-                        if scales.len() as u64 != n {
+                        // A type that reads no tensor scale holds none: its results are never multiplied.
+                        if scales.len() as u64 != n && !(scales.is_empty() && !ty.reads_scale()) {
                             return Err(format!("{name}: {n} matrices, {} scales", scales.len()));
                         }
                     }
@@ -1010,7 +1012,9 @@ impl Split {
         let mut placed = HashMap::with_capacity(places.len());
         for (mut info, place) in tensors.into_iter().zip(places) {
             let name = info.name.clone();
-            place.check(&name, &lens, info.nbytes).map_err(bad)?;
+            place
+                .check(&name, &lens, info.nbytes, info.ty)
+                .map_err(bad)?;
             let shard = place.listed_in().unwrap_or(0);
             match &place {
                 Place::File { range, .. } => info.offset = range.start,
@@ -2824,6 +2828,7 @@ mod private_tests {
         let a8: Vec<u8> = (0..136u32).map(|i| (i * 17 + 8) as u8).collect();
         let a4h: Vec<u8> = (0..72u32).map(|i| (i * 19 + 10) as u8).collect();
         let a8h: Vec<u8> = (0..136u32).map(|i| (i * 23 + 12) as u8).collect();
+        let mr: Vec<u8> = (0..68u32).map(|i| (i * 29 + 14) as u8).collect();
         let decl = |name: &str, dims: Vec<u64>, ty: GgmlType, nbytes| TensorDecl {
             name: name.to_string(),
             dims,
@@ -2834,6 +2839,7 @@ mod private_tests {
         let b8_ty = GgmlType::FP8_B128;
         let (a4_ty, a8_ty) = (GgmlType::MLX_A4, GgmlType::MLX_A8);
         let (a4h_ty, a8h_ty) = (GgmlType::MLX_A4H, GgmlType::MLX_A8H);
+        let mr_ty = GgmlType::MXFP4_ROWS;
         write_file(
             &p,
             &[],
@@ -2846,6 +2852,7 @@ mod private_tests {
                 (decl("a8", vec![128, 1], a8_ty, 136), a8.clone()),
                 (decl("a4h", vec![128, 1], a4h_ty, 72), a4h.clone()),
                 (decl("a8h", vec![128, 1], a8h_ty, 136), a8h.clone()),
+                (decl("mr", vec![64, 2], mr_ty, 68), mr.clone()),
             ],
         );
         assert!(
@@ -2859,6 +2866,7 @@ mod private_tests {
             ("a8", a8_ty, vec![128, 1], &a8),
             ("a4h", a4h_ty, vec![128, 1], &a4h),
             ("a8h", a8h_ty, vec![128, 1], &a8h),
+            ("mr", mr_ty, vec![64, 2], &mr),
         ] {
             let only = d.join(format!("{name}-only.gguf"));
             let t = decl(name, dims, ty, bytes.len() as u64);
@@ -2877,6 +2885,7 @@ mod private_tests {
             ("a8", a8_ty, 2005, [128, 1], &a8),
             ("a4h", a4h_ty, 2006, [128, 1], &a4h),
             ("a8h", a8h_ty, 2007, [128, 1], &a8h),
+            ("mr", mr_ty, 2009, [64, 2], &mr),
         ] {
             let (s, t) = split.find(name).unwrap();
             assert_eq!(
@@ -2902,21 +2911,25 @@ mod private_tests {
             (a8h_ty.blck_size(), a8h_ty.type_size()),
             (Some(64), Some(68))
         );
+        assert_eq!((mr_ty.blck_size(), mr_ty.type_size()), (Some(32), Some(17)));
+        // PIN(2026-12-18): id 2009 is MXFP4_ROWS now, so the first id no table names is 2010. The
+        // derivation: the table's ids run 2000..=2009, one a type; FAIL-first, with 2009 here the
+        // writer refuses the 66 bytes as 2 blocks of 17.
         let other = d.join("other.gguf");
         write_file(
             &other,
             &[],
             &[(
-                decl("o", vec![32, 2], GgmlType::Unknown(2009), 66),
+                decl("o", vec![32, 2], GgmlType::Unknown(2010), 66),
                 vec![0; 66],
             )],
         );
         assert!(matches!(
             Split::open(&other),
             Err(LoadError::Shard { ref source, .. })
-                if matches!(**source, LoadError::UnsupportedType { ty: GgmlType::Unknown(2009), .. })
+                if matches!(**source, LoadError::UnsupportedType { ty: GgmlType::Unknown(2010), .. })
         ));
-        for id in [2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008] {
+        for id in [2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009] {
             let table = [PrivateType {
                 id,
                 blck: 1,
@@ -3011,7 +3024,9 @@ mod value_offset_tests {
 
 #[cfg(test)]
 mod located_tests {
-    use super::{GENERAL_ARCHITECTURE, LoadError, Place, Split, StackLayout, Value, write};
+    use super::{
+        GENERAL_ARCHITECTURE, GgmlType, LoadError, Place, Split, StackLayout, Value, write,
+    };
     use std::fmt::Debug;
     use std::path::{Path, PathBuf};
 
@@ -3414,6 +3429,64 @@ mod located_tests {
             .err()
             .unwrap();
         assert!(matches!(e, LoadError::MissingShard { .. }), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A stack of planes holds one tensor scale a matrix when its type reads one
+    /// ([`GgmlType::reads_scale`]: NVFP4_ROWS) and may hold none when it does not (MXFP4_ROWS,
+    /// whose E8M0 scales are all the format has): a scale-less stack of MXFP4_ROWS locates and its
+    /// runs read back, a wrong count of scales is refused by name, and the same shape declared
+    /// NVFP4_ROWS without its scales is refused. FAIL-first: a check that wants `n` scales of every
+    /// type refuses the MXFP4_ROWS stack; one that takes an empty `scales` of any type locates the
+    /// NVFP4_ROWS one.
+    #[test]
+    fn a_planes_stack_of_a_type_that_reads_no_scale_holds_none() {
+        let d = dir("scaleless");
+        let files = files(&d);
+        let kvs = [(
+            GENERAL_ARCHITECTURE.to_string(),
+            Value::String("test".into()),
+        )];
+        // Two matrices of 2 rows of 64 values. MXFP4_ROWS: 4 blocks of 17 bytes a matrix, planes of
+        // 64 code bytes (2 rows x 32) and 4 scale bytes (2 rows x 2). NVFP4_ROWS: 16-value groups of
+        // 9 bytes, 72 bytes a matrix: 64 code bytes and 8 scale bytes (2 rows x 4).
+        let go = |ty: GgmlType, per: (u64, u64), scales: Vec<f32>| {
+            let layout = write::Layout::new(
+                &kvs,
+                vec![write::TensorDecl {
+                    name: "e.weight".into(),
+                    dims: vec![64, 2, 2],
+                    type_id: ty.as_u32(),
+                    nbytes: 2 * (per.0 + per.1),
+                }],
+            )
+            .unwrap();
+            let place = Place::Stack {
+                codes_in: vec![0, 1],
+                codes_at: vec![0, 0],
+                scales_in: vec![1, 1],
+                scales_at: vec![64, 64 + per.1],
+                codes_per: per.0,
+                scales_per: per.1,
+                layout: StackLayout::Planes,
+                scales,
+            };
+            Split::located(files[0].clone(), &layout, &files, vec![place])
+        };
+        let s = go(GgmlType::MXFP4_ROWS, (64, 4), vec![]).unwrap();
+        let m = s.matrix("e.weight", 1).unwrap();
+        assert_eq!(m.codes, &file_bytes(1)[0..64]);
+        assert_eq!(m.block_scales, &file_bytes(1)[68..72]);
+        drop(s);
+        named(
+            go(GgmlType::MXFP4_ROWS, (64, 4), vec![1.0]).map(drop),
+            &["e.weight: 2 matrices, 1 scales"],
+        );
+        named(
+            go(GgmlType::NVFP4_ROWS, (64, 8), vec![]).map(drop),
+            &["e.weight: 2 matrices, 0 scales"],
+        );
+        drop(go(GgmlType::NVFP4_ROWS, (64, 8), vec![1.0, 1.0]).unwrap());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

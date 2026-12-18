@@ -501,7 +501,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         kind: Kind::Path,
         default: Unset::Means(
             "id order: the stage card keeps each layer's id prefix and each expert tier the ids \
-             after it",
+             after it (generate_mistral5 on the Mistral 5 Nano: the family's shipped rank, \
+             `--id-order` for the id order)",
         ),
         doc: "Placement: a router-rank file (`tools/ref/router-rank.py rank`): each routed \
               layer's experts, every id once, hottest first. The stage card's prefix becomes \
@@ -781,7 +782,15 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              plain path, with a `draft unset` record naming why (`bloomery_levers::glm_unset`); \
              the Inkling 2 seat of `bloomery-serve`: the DSpark draft where its folder is found, \
              else `recall`, on the whole-card load whose plan holds the draft beside the \
-             context, else the plain path, the `draft rule` record naming which and why",
+             context, else the plain path, the `draft rule` record naming which and why; \
+             `generate_mistral5` on a `--placed` Mistral 5 Nano folder: `mtp` at \
+             `DEFAULT_DRAFT_DEPTH` drafts a window where the folder's draft file is found \
+             (`$BLOOMERY_DATA/derived/<folder name>.draft.gguf`, `--write-draft`), else the \
+             plain path, a `draft:` line naming why; the Mistral 5 seat of `bloomery-serve`: \
+             the plain path (the seat drafts only under `mtp`: its saved state does not carry \
+             the draft's store); `mtp` at `DEFAULT_DRAFT_DEPTH` drafts a window on one slot where the model's \
+             next-token block is found (`bloomery_gpu_mistral5::body::walk::draft_source`), with \
+             a `load draft=mtp` record, else the plain path",
         ),
         doc: "`generate_ds41` and `bloomery-serve-ds41`: `lookup` serves an n-gram lookup \
               draft, `dspark` the DSpark draft (`$BLOOMERY_DSPARK_MODEL`), through the skewed \
@@ -888,8 +897,25 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               reads no file and sets no bytes aside), and the plain path on a load that is \
               not the whole-card one or a plan with no room for a draft beside the context, \
               each miss named in the `draft rule` record's why; a found checkpoint folder that \
-              does not open is refused, as under a set word. Every other binary and \
-              family refuses each word by name, `off` included (the qwen3 and raon1 seats' apart).",
+              does not open is refused, as under a set word. `generate_mistral5` on the Mistral \
+              5 Nano takes `mtp` and `off`: `mtp` serves the folder's next-token block \
+              (`blk.40`, from `--draft-file`, else the derived draft file) through a verify of \
+              `K + 1` rows, `--draft-mtp K` naming the drafts a window (`DEFAULT_DRAFT_DEPTH` \
+              otherwise), refused by name with no draft file; the greedy ids are the plain run's \
+              on the same plan, and the drafted plan holds fewer card experts (the block's bytes \
+              come out of the budget), so its ids can part from a plain run's at a near tie; \
+              `off` is the plain path. Unset yields to `--probe-host-*`, `--prompt-stats`, \
+              `--draft-check` and `BLOOMERY_STEP_STATS`, which read the plain steps. The \
+              Mistral 5 seat of `bloomery-serve` takes `mtp` and `off` the same way on one slot \
+              (`--parallel 1`), refused by name with no block found: greedy requests pass windows \
+              whose ids are the plain ones on the same plan, a request that reads its rows \
+              (sampling, `logprobs`, `logit_bias`, `ignore_eos`) or follows a constraint runs \
+              plain steps (`/props` `engine.draft.sampled` false, `timings.draft_off`), a window \
+              keeps no row past the turn's end id, a bounded answer's last ids are stepped, and a \
+              window's rows past an answer a stop string ended are taken back when the next \
+              request cuts there. Every other \
+              binary and family refuses each word by name, `off` included (the qwen3 and raon1 \
+              seats' apart).",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -1164,7 +1190,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              (`docs/cards/inkres-ab.card`: `mid-p0-s1` +30.0 % ± 3.9 % over `off` on the Small at \
              base 10.07 tok/s, D=512, ctx 32768, RTX 5090, 2026-12-06, a host running at half its \
              earlier rate that day for an unknown cause; +23.7 % [derived] at the earlier 21.03 \
-             tok/s base); `off` in every other binary",
+             tok/s base); a Mistral 5 placed load (`generate_mistral5 --placed` and the Mistral 5 seat of \
+             `bloomery-serve`, `shared/mistral5_levers.rs`) `mid-p0-s1` by the same pair rule, `off` at passes \
+             of one row and beside `--draft-check` or `--mtp-check`; `off` in every other binary",
         ),
         doc: "Adaptive expert residency (`host::swap`): `off` keeps the load's slot map for the \
               model's life; `mid-p<P>-s<S>` runs the residency rule's `mid` parameters over the \
@@ -1278,6 +1306,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               (its prompt steps one id at a time, each id a pass the rule counts). A set `mid-…` \
               word is refused by name on each of the three before anything loads, and on the \
               whole-card load and on one that holds no routed expert on the card. \
+              Mistral 5 (`Body::open_placed_with`, `generate_mistral5 --placed` and the Mistral 5 \
+              seat of `bloomery-serve`): set, the word runs the machine over the stage card's \
+              routed stacks, a host expert staged into the card's MXFP4 blocks (a checkpoint \
+              folder's code and scale planes in place, or a `.gguf`'s blocks as the file holds \
+              them), the churn pool hosted; the seat prints the `residency lever` record and \
+              `residency host`. Unset is `off` and records nothing: the machine is asked for, \
+              never a default there. Refused by name: on a plan whose card holds every expert, \
+              and beside `BLOOMERY_HOST_POPULATE=0` (no expert would be host-resident). \
               Every other binary refuses it set, by name.",
         site: Site::Parsed {
             left: &[],
@@ -1366,11 +1402,13 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              MiniMax-M3.1's and Mistral Large 4's gates): `split` under `--place a` with a \
              residency (`admit` when the ring has no room or cannot hold the stack layout, which \
              is ERNIE 5.5's every time), `admit` under `--place bp` with one, `off` everywhere \
-             else; the Inkling 2 seat's mixed load: `admit` with a residency and the prompt pass \
-             (its pass streams no ring, `split` refused by name), `off` otherwise",
+             else; the Inkling 2 seat's mixed load and a Mistral 5 placed load \
+             (`generate_mistral5 --placed` and the Mistral 5 seat of `bloomery-serve`): `admit` with a \
+             residency and the prompt pass (their passes stream no ring, `split` refused by name), `off` \
+             otherwise",
         ),
-        doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, Hy4-flash, ERNIE 5.5 and \
-              Inkling 2 prompt calls fed by ubatches or passes under adaptive residency \
+        doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, Hy4-flash, ERNIE 5.5, \
+              Inkling 2 and Mistral 5 prompt calls fed by ubatches or passes under adaptive residency \
               (`BLOOMERY_RESIDENCY=mid-…`): what each card layer's walk moves before its card \
               route. `admit` moves the residency's pool toward the ubatch's hottest host experts \
               (`host::swap` call mode, a count of at least the walk's floor), and the call's picks \
@@ -1404,7 +1442,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `BLOOMERY_HOSTSTREAM` under another name) and its expert stream (`split`). Beside an \
               expert tier card (`--place bp`) the Muse Spark, MiniMax-M3.1 and Mistral Large 4 \
               loads take `split` set: a tier layer's join sums the streamed experts beside the \
-              tier's slots.",
+              tier's slots. A Mistral 5 load (`generate_mistral5 --placed`, the Mistral 5 seat of \
+              `bloomery-serve`; its placed prompt pass of units) takes `admit`: each unit's pick \
+              moves the host experts its rows route to at least 16 times into the card's stacks, \
+              on the checkpoint folder in place and on a `.gguf`; its `split` is refused by name \
+              (the ring pass has no form for its clamped relu² experts), and `admit` set with no \
+              `BLOOMERY_RESIDENCY` word is refused by name at the load.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

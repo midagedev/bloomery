@@ -1,0 +1,19 @@
+# chonk-mxfp4 (2026-12-18): the prepared copy (generate_mistral5 --write-split into /dev/shm, the stacks as
+# MXFP4 blocks in file runs) timed in the same sitting, so the in-place rows are judged against the day's own
+# prepared-copy rate.
+kind: calibration
+question: what does the prepared copy decode at p32 today, on this binary: the rate the in-place p32 arms are
+  judged against?
+term: tg tok/s @ n=256 after a prompt of 32 ids, generate_mistral5 --placed --ctx 4608 on the prepared copy in
+  /dev/shm (made by --write-split from the same tree), RTX 5090, steps 1..255 (n=256 stamps steps 0..255; rate = 254 intervals over the stamps of steps 1 and 255); three loads
+unit: tok/s
+predict: 92.5..98.5 tok/s
+condition: each load one decode-measure.sh BLOOMERY_DECODE_ARGS arm under the lease with this card; no compute
+  process of another round on the card at the arm start; the witness records /proc/pressure/cpu and io at
+  start and end
+reason: real.md 3 measured the prepared copy 93.5 / 99.6 / 93.1 on a build before this tree: the in-place rows
+  need today's copy rate on today's binary to be judged equal or faster
+decide-in: judge the in-place p32 rows against these three arms and real.md's 95.4
+decide-below: the day or the binary is slower than real.md's: judge the in-place rows against these arms only,
+  and say so
+decide-above: judge the in-place rows against these arms; real.md's 95.4 is the lower reference

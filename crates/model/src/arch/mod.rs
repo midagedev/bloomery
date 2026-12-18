@@ -35,6 +35,7 @@ pub mod lfm3;
 pub mod llama;
 pub mod mimo2;
 pub mod minimaxm3;
+pub mod mistral5;
 pub mod mistrallarge4;
 pub mod musespark;
 pub mod names;
@@ -291,6 +292,11 @@ pub enum Arch {
     /// a gain of their own beside a shared expert with an output norm. No executable program is
     /// registered.
     Ergo,
+    /// Mistral 5 (`mistral5`, Nano "NemoChonk"): Gated DeltaProduct and DSA sparse multi-query
+    /// attention mixers over a three-stream wide residual, latent routed experts read from the
+    /// block-start shortcut row beside a shared expert, and dense squared-ReLU blocks. Its card
+    /// program is `crates/gpu-mistral5`.
+    Mistral5,
 }
 
 impl Arch {
@@ -333,6 +339,7 @@ impl Arch {
             "inkling2" | INKLING2_LOOP => Ok(Arch::Inkling2),
             gguf::arch::ernie55::ARCH => Ok(Arch::Ernie55),
             "ergo" => Ok(Arch::Ergo),
+            mistral5::ARCH => Ok(Arch::Mistral5),
             other => Err(ModelError::UnknownArchitecture(other.to_string())),
         }
     }
@@ -368,6 +375,7 @@ impl Arch {
             Arch::Inkling2 => "inkling2",
             Arch::Ernie55 => gguf::arch::ernie55::ARCH,
             Arch::Ergo => "ergo",
+            Arch::Mistral5 => mistral5::ARCH,
         }
     }
 }
@@ -1466,6 +1474,7 @@ mod tests {
             Arch::Inkling2,
             Arch::Ernie55,
             Arch::Ergo,
+            Arch::Mistral5,
         ] {
             assert_eq!(Arch::from_name(a.name()).unwrap(), a);
         }

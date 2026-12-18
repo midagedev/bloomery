@@ -105,6 +105,7 @@ fn family_of(arch: Arch) -> Option<&'static dyn Adapter> {
         | Arch::Inkling2
         | Arch::Ernie55
         | Arch::Ergo
+        | Arch::Mistral5
         | Arch::NemotronDecision => None,
     }
 }
@@ -137,6 +138,7 @@ fn skip_of(arch: Arch) -> &'static str {
         | Arch::Inkling2
         | Arch::Ernie55
         | Arch::Ergo
+        | Arch::Mistral5
         | Arch::NemotronDecision => "no program",
         // Whole-card: its routed stacks load as the file holds them and no plan splits them.
         Arch::KimiK3 => "no adapter",

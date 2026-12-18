@@ -97,6 +97,13 @@ pub enum Cut {
     /// window of 128 positions, a compressor's block of 128), and the requests after it ask
     /// `CHECKPOINT_AFTER`: a restore that leaves one ring out answers differently.
     Checkpoint,
+    /// [`Cut::Checkpoint`]'s cut, on a body whose prompt pass is its steps' arithmetic only
+    /// within a band past a few rows (Mistral 5: `gate_mistral5_real`'s `PASS_LOGIT_MAX_ABS`):
+    /// the request on an empty slot feeds as one pass the positions the live slot decoded as
+    /// steps, so its ids part from the live slot's at the first near-tie. The clause keeps every
+    /// count of [`Cut::Checkpoint`] and prints the same-answer reading as information; the
+    /// seat's gate judges the answers against its band in a clause of its own.
+    CheckpointBand,
 }
 
 /// The tokens the chat request asks for at most, and the reasoning tokens the
@@ -371,11 +378,48 @@ pub fn served(c: &Clauses, dir: &Path) -> Result<bool, GateError> {
 
 /// [`served`] with the chat request `ask` says.
 pub fn served_with(c: &Clauses, dir: &Path, ask: Ask) -> Result<bool, GateError> {
+    served_with_more(
+        c,
+        dir,
+        ask,
+        (true, &[]),
+        &mut |_: &dyn Fn(&str) -> String, _: &Path| Ok(true),
+    )
+}
+
+/// Each of `levers` on `cmd`, set to its value, or removed from the environment where `None`, so a
+/// value in the gate's own environment cannot stand in for unset.
+fn set_levers(cmd: &mut Command, levers: &[(&str, Option<&str>)]) {
+    for &(lever, value) in levers {
+        match value {
+            Some(v) => cmd.env(lever, v),
+            None => cmd.env_remove(lever),
+        };
+    }
+}
+
+/// [`served_with`], and the seat's own clauses `more` on the same server after the shared ones,
+/// before it stops: `more` gets the server's URL maker and the server's directory, and returns
+/// whether its clauses held. `records_residency` says whether the seat resolves a residency word
+/// and prints its `residency lever` record (every seat but one whose body keeps every expert where
+/// the plan put it): true, the record is required; false, the experts stay put as under `off` and
+/// the log holding a record is a failure, so a seat that starts to resolve a word is noticed.
+/// `levers` are set on both servers (the clauses' and the max-context one) to their value, or
+/// removed from their environment where `None`: a seat whose exact-ids holds need a lever's arm,
+/// `BLOOMERY_RESIDENCY=off` where its unset runs the machine, names it at the call.
+pub fn served_with_more(
+    c: &Clauses,
+    dir: &Path,
+    ask: Ask,
+    (records_residency, levers): (bool, &[(&str, Option<&str>)]),
+    more: &mut dyn FnMut(&dyn Fn(&str) -> String, &Path) -> Result<bool, GateError>,
+) -> Result<bool, GateError> {
     let mut ok = true;
     let d = dir.join("serve");
     std::fs::create_dir_all(&d)?;
     let file = ref_model_path()?;
-    let (cmd, mut all) = seat(c).command(&file)?;
+    let (mut cmd, mut all) = seat(c).command(&file)?;
+    set_levers(&mut cmd, levers);
     all.extend(
         ["--port", "0", "--ctx", &c.ctx.to_string()]
             .iter()
@@ -443,10 +487,21 @@ pub fn served_with(c: &Clauses, dir: &Path, ask: Ask) -> Result<bool, GateError>
         }
     }
     if tier::run_clause(PREFIX, Tag::SelfConsistency)? {
-        let lever = records
-            .one(&record::RESIDENCY_LEVER)?
-            .word("residency")?
-            .to_owned();
+        let lever = if records_residency {
+            records
+                .one(&record::RESIDENCY_LEVER)?
+                .word("residency")?
+                .to_owned()
+        } else {
+            if records.first(&record::RESIDENCY_LEVER)?.is_some() {
+                return Err(format!(
+                    "the {} seat is declared to resolve no residency, and its log holds a                      `residency lever` record",
+                    c.model
+                )
+                .into());
+            }
+            "off".to_owned()
+        };
         check(
             &mut ok,
             PREFIX,
@@ -454,6 +509,7 @@ pub fn served_with(c: &Clauses, dir: &Path, ask: Ask) -> Result<bool, GateError>
         );
     }
     ok &= saved_state_returns(c, &err_log, &url, &d)?;
+    ok &= more(&url, &d)?;
     println!("server stopped: {}", s.stop()?);
     ok &= card_bytes_hold_at_max_ctx(
         MAX_CTX,
@@ -463,7 +519,8 @@ pub fn served_with(c: &Clauses, dir: &Path, ask: Ask) -> Result<bool, GateError>
             listening: c.listening,
         },
         || {
-            let (cmd, mut all) = seat(c).command(&ref_model_path()?)?;
+            let (mut cmd, mut all) = seat(c).command(&ref_model_path()?)?;
+            set_levers(&mut cmd, levers);
             all.extend(["--port", "0"].iter().map(|a| (*a).to_owned()));
             Ok((cmd, all))
         },
@@ -494,7 +551,8 @@ fn cache_ram_of(err_log: &Path) -> Result<Option<u64>, GateError> {
 /// The first half: A's head (its ids less the last) is answered, then A itself continues the live
 /// slot by that one id and is answered ([`SAVED_N`] tokens: the truth); B takes the slot; A
 /// returns. The return keeps every position but the one id every request feeds
-/// (`timings.cache_n` at least A's ids less one: restored from the saved state, not fed again)
+/// (`timings.cache_n` at least A's ids less one: restored from the saved state, not fed again;
+/// for [`Cut::CheckpointBand`], one more less: below)
 /// and, with the residency off (the server's `residency lever` record; any other word skips this
 /// half by name, the experts the two runs find on the card may differ), answers the truth's ids.
 /// The two runs are the same arithmetic on the same rows by construction: the head's rows (the
@@ -504,6 +562,17 @@ fn cache_ram_of(err_log: &Path) -> Result<Option<u64>, GateError> {
 ///
 /// The second half: B takes the slot again and A returns extended by its reply and a tail;
 /// `cache_n` at least A's ids, every position the saved state holds of A's answer.
+///
+/// PIN(2026-12-18, round chonk-seatcache; [`Cut::CheckpointBand`]): the least positions A's return
+/// keeps is A's ids less two, not less one. [derived] The head is A less its last id; a
+/// checkpointed body feeds a prompt as one call to one id short, which takes its checkpoint at
+/// its end, then steps the last id (`Body::prompt_kept`), so the head's one carried point is
+/// A's ids less two, and the truth request feeds one id, a step with no call and no checkpoint:
+/// the state saved after it carries that point alone, and a return to A less one position can only
+/// put the point back and feed the last two ids. [measured, mistral5 on the RTX 5090, the run of
+/// that day] A of 1,024 ids returned keeping 1,022. A seat whose prompt call ends on the last id
+/// keeps one more and is not this kind. FAIL-first: a return that keeps nothing of the state
+/// (`cache_n` 0) or fewer than that point is red here as before.
 ///
 /// FAIL-first: a resume that puts back one position leaves `cache_n` at 1, and the clause is red on
 /// it; one that stands at the positions asked over the rows of one is red on the ids (the
@@ -583,8 +652,13 @@ fn saved_state_returns(
     extended.extend_from_slice(&truth.tokens);
     extended.extend_from_slice(&tail);
     let (longer, _) = greedy(url, extended, SAVED_N, dir, "saved_a_extended", true)?;
+    let least = if matches!(c.cut, Cut::CheckpointBand) {
+        fed - 1
+    } else {
+        fed
+    };
     println!(
-        "saved: A {} ids, B {} ids took the slot; A returned kept {} (wants at least {fed}) and \
+        "saved: A {} ids, B {} ids took the slot; A returned kept {} (wants at least {least}) and \
          answers the truth's ids {same}; after B again, A extended kept {} (wants at least {})",
         fed + 1,
         SAVED_B_IDS,
@@ -595,7 +669,7 @@ fn saved_state_returns(
     check(
         &mut ok,
         SAVED,
-        back.cache_n >= fed && same && longer.cache_n > fed,
+        back.cache_n >= least && same && longer.cache_n > fed,
     );
     Ok(ok)
 }
@@ -748,7 +822,7 @@ fn live_slot_keeps_the_prefix(
     dir: &Path,
     lever: &str,
 ) -> Result<bool, GateError> {
-    let checkpointed = matches!(c.cut, Cut::Checkpoint);
+    let checkpointed = matches!(c.cut, Cut::Checkpoint | Cut::CheckpointBand);
     let (reply, after) = if checkpointed {
         (CHECKPOINT_REPLY, CHECKPOINT_AFTER)
     } else {
@@ -791,7 +865,11 @@ fn live_slot_keeps_the_prefix(
         format!("{PREFIX_TEXT} {Q1} {answer} {Q2}")
     };
     let ids2 = tokenized(url, &p2)?;
-    if matches!(c.cut, Cut::EveryPosition | Cut::Checkpoint) && common(&ids1, &ids2) < n1 as usize {
+    if matches!(
+        c.cut,
+        Cut::EveryPosition | Cut::Checkpoint | Cut::CheckpointBand
+    ) && common(&ids1, &ids2) < n1 as usize
+    {
         return Err(format!(
             "the first answer's text re-tokenizes into a seam inside the first prompt: the \
              second prompt shares {} of the first's {n1} ids, and the clause needs a question \
@@ -853,7 +931,7 @@ fn live_slot_keeps_the_prefix(
                 );
             }
         }
-        Cut::Checkpoint => {
+        Cut::Checkpoint | Cut::CheckpointBand => {
             // A prompt that shares less than any checkpoint holds starts the model over, and the
             // checkpoints above the cut go with it.
             let p3 = format!("{PREFIX_TEXT} {Q3}");
@@ -892,7 +970,17 @@ fn live_slot_keeps_the_prefix(
                     fresh3.tokens == third.tokens,
                     third.tokens.len()
                 );
-                holds &= same;
+                if matches!(c.cut, Cut::CheckpointBand) {
+                    println!(
+                        "prefix same answer (information): the body's pass is its steps' \
+                         arithmetic within a band only (Cut::CheckpointBand); the cache-off \
+                         runs kept {} and {} (want 0); the seat's gate judges the answers",
+                        fresh.cache_n, fresh3.cache_n
+                    );
+                    holds &= fresh.cache_n == 0 && fresh3.cache_n == 0;
+                } else {
+                    holds &= same;
+                }
             } else {
                 println!(
                     "prefix same answer: skipped, the server's residency lever record is \

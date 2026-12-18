@@ -535,7 +535,9 @@ impl Server {
             typed_content: keeps_typed_content(template.source()),
             thinking_off,
             answer_open,
-            preparation: config.chat_preparation,
+            preparation: config
+                .chat_preparation
+                .or_else(|| crate::mistral5::default_preparation(template.source())),
             think: ThinkTags::THINK,
             template,
             alias: config.model_alias,
@@ -3117,7 +3119,11 @@ pub(crate) fn engine_object(p: &EngineProps) -> Value {
         "placement",
         p.placement.as_ref().map(placement_object),
     );
-    put(&mut o, "draft", p.draft.as_ref().map(draft_object));
+    put(
+        &mut o,
+        "draft",
+        p.draft.as_ref().map(|d| draft_object(d, p.draft_sampled)),
+    );
     put(&mut o, "ctx_verified", p.ctx_verified);
     put(&mut o, "autotune", p.autotune.as_ref().map(autotune_object));
     o.insert("server_pid".into(), json!(std::process::id()));
@@ -3186,13 +3192,16 @@ fn placement_object(p: &PlacementProps) -> Value {
     Value::Object(o)
 }
 
-fn draft_object(d: &DraftProps) -> Value {
+/// `engine.draft`: the drafter's props and, where the engine says, `sampled`
+/// ([`EngineProps::draft_sampled`]).
+fn draft_object(d: &DraftProps, sampled: Option<bool>) -> Value {
     let mut o = Map::new();
     o.insert("model".into(), Value::String(d.model.clone()));
     put(&mut o, "n_max", d.n_max);
     put(&mut o, "kind", d.kind.clone());
     put(&mut o, "path", d.path.clone());
     put(&mut o, "device", d.device.clone());
+    put(&mut o, "sampled", sampled);
     Value::Object(o)
 }
 
@@ -4033,11 +4042,17 @@ fn clip_budget(state: &State, msgs: &[Value]) -> usize {
 const PROBE_ARGUMENT: &str = "argument_needle";
 
 /// Whether the template wants a message's content parts as the list the request sent, not as
-/// one text: Inkling 2's, which writes a block for each part. llama-server keeps the typed list
-/// for these templates by the same two spellings (`is_inkling_template`,
-/// `common/parsers/inkling.cpp`).
+/// one text: Inkling 2's, which writes a block for each part, and Mistral 5's, whose chunks
+/// are written one after another with nothing between them (mistral-common concatenates a
+/// message's text chunks; a newline joined into them would be text the reference does not
+/// have). llama-server keeps the typed list for Inkling's by the same two spellings
+/// (`is_inkling_template`, `common/parsers/inkling.cpp`). Mistral 5's is the one its row states
+/// ([`::models::mistral5::owns_template`]): the template's text, not a marker spelling, since
+/// Mistral Large 4's template holds the same `[MODEL_SETTINGS]` and `[IMG]` markers and reads
+/// one text.
 fn keeps_typed_content(source: &str) -> bool {
-    source.contains("<|message_user|>") && source.contains("<|content_image|>")
+    (source.contains("<|message_user|>") && source.contains("<|content_image|>"))
+        || ::models::mistral5::owns_template(source)
 }
 
 /// Whether the chat template needs a tool call's `arguments` as an object
@@ -6629,6 +6644,12 @@ mod ctl_tests;
 #[cfg(test)]
 #[path = "jsonstart_tests.rs"]
 mod jsonstart_tests;
+
+/// Which templates take a message's text parts as the list the request sent, and the preparation the
+/// Mistral 5 row's template is served with.
+#[cfg(test)]
+#[path = "typed_content_tests.rs"]
+mod typed_content_tests;
 
 #[cfg(test)]
 mod tests {
