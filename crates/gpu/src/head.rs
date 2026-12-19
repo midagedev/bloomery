@@ -1248,8 +1248,9 @@ impl Head {
     /// [`Head::logits_to_host`] are unchanged.
     /// Pure enqueues, so the same body is what a capture records. Public
     /// because an architecture crate's chain writes its own tail (a fused
-    /// projection the shared one holds no launch of); a logit epilogue over
-    /// the head's own projection is [`Head::enqueue_with_epilogue`]'s.
+    /// projection the shared one holds no launch of); a scale or softcap of
+    /// the logits is [`Head::enqueue_mapped`]'s, another kernel over the head's
+    /// own projection [`Head::enqueue_with_epilogue`]'s.
     pub fn enqueue_with_tail<F>(&mut self, gpu: &Gpu, w: &Weights, tail: F) -> Result<(), GpuError>
     where
         F: FnOnce(
