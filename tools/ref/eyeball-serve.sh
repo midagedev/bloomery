@@ -3,7 +3,7 @@
 # prompts with the answers the model decoded, so a person can read whether the file answers sensibly. No timing: the
 # numbers are the sitting runners' (tools/ref/depth-serve.sh); this prints text.
 #
-#   tools/ref/eyeball-serve.sh <seat> <model file> <prompts file> [--place P] [--ctx C] [--max-tokens N] [--port PORT]
+#   tools/ref/eyeball-serve.sh <seat> <model file or checkpoint folder> <prompts file> [--place P] [--ctx C] [--max-tokens N] [--port PORT]
 #
 # The prompts file holds one prompt a line (a blank line or a `#` line is skipped). Each prompt is one user turn with no
 # system prompt, temperature 0, `max_tokens` N (default 400). The answer's `reasoning_content`, when the model gives one, is
@@ -24,7 +24,7 @@ while [ $# -gt 0 ]; do
     *) usage ;;
   esac
 done
-[ -f "$model" ] || { echo "no model file $model" >&2; exit 65; }
+[ -f "$model" ] || [ -d "$model" ] || { echo "no model file or checkpoint folder $model" >&2; exit 65; }
 [ -f "$prompts" ] || { echo "no prompts file $prompts" >&2; exit 65; }
 bin=target/release/bloomery-serve
 [ -x "$bin" ] || { echo "no $bin: build the tree first" >&2; exit 65; }

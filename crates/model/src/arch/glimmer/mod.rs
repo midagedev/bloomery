@@ -9,11 +9,13 @@
 //! The file's keys (`hparams`), every tensor's role (`roles`), the tensor names (`names`) and the
 //! typed description (`spec`). The rope's pairing is the file's own key (`rope.pairing`): Meta's
 //! GGUF holds NORM rows (its converter un-permutes q and k), a checkpoint folder's rows are in
-//! the rotate-half layout. No program runs the description yet: the coverage check lists each
-//! part of it by name. The dialect's authority is llama.cpp's `src/models/muse-glimmer.cpp`.
+//! the rotate-half layout. The Glimmer body (`crates/gpu-glimmer`) runs the description: the
+//! placement inputs in `place`, its own coverage rows in `coverage`. The dialect's authority is llama.cpp's `src/models/muse-glimmer.cpp`.
 
+pub mod coverage;
 pub mod hparams;
 pub mod names;
+pub mod place;
 pub mod roles;
 pub mod spec;
 

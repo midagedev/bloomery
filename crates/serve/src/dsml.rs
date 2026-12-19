@@ -650,9 +650,8 @@ impl ToolFormat {
     /// spells Qwen3-Coder's markup) from a rendered call.
     fn spelled(source: &str, framing: impl FnOnce() -> Option<Framing>) -> ToolFormat {
         // The recipient protocol's two markers, as llama.cpp's template
-        // detection reads them (`to=commentary` and `<|eom|>`): Muse
-        // Glimmer's template carries the end token but no commentary
-        // recipient.
+        // detection reads them (`to=commentary` and `<|eom|>`): Muse Spark's
+        // template carries both, and so does Muse Glimmer's.
         if source.contains("to=commentary") && source.contains("<|eom|>") {
             ToolFormat::MuseSpark
         } else if let Some(spelling) = KvSpelling::of_template(source) {

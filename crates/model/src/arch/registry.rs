@@ -533,15 +533,15 @@ pub static ROWS: &[ArchRow] = &[
         fixture: Some(Fixture::Cut(CutRow { family: "ergo" })),
     },
     ArchRow {
-        // Muse Glimmer 1.5: the description and the roles are read; no card body runs it yet, so
-        // the coverage check lists each part by name. The family's fixture is a checkpoint cut
+        // Muse Glimmer 1.5: the Glimmer body (`crates/gpu-glimmer`) runs it, its own rows in
+        // `glimmer::coverage`. The family's fixture is a checkpoint cut
         // (`tools/fixture-cuts/glimmer-nvfp4.json`: layers 0..3, three sliding and one full, with
         // the embedding and the head in the checkpoint's NVFP4 bits).
         arch: Some(Arch::MuseGlimmer),
         names: &[glimmer::ARCH],
         read: Some(glimmer::spec::read),
         draft: None,
-        coverage: None,
+        coverage: Some(glimmer::coverage::AVAILABLE),
         fixture: Some(Fixture::Cut(CutRow {
             family: "glimmer-nvfp4",
         })),

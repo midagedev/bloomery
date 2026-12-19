@@ -14,8 +14,10 @@
 //! (the post norm at eps 1e-8, where the rest read 1e-5), `ffn_inp`, `ffn_norm`, `ffn_out`, `ffn_post_norm`, the layer output
 //! `l_out`, `result_norm` and the softcapped logits at `result_output`.
 //!
-//! No fixture file of the GGUF exists: llama.cpp reads no safetensors, so the cut of the NVFP4 folder (`fixture cut`) cannot be
-//! its input, and the fixture tier's oracle is [`nvfp4::FX`] alone.
+//! The GGUF's fixture tier is a cut of the file itself (`tools/fixture-cuts/glimmer-q4k.py`): layers 0 to 3, the embedding and
+//! the head in the file's stored bytes. Layer l of the cut is layer l of the file, so these sets hold the cut's `embd_norm` and
+//! each kept layer's taps, and the body gate reads them as the cut's oracle on the GGUF route; the cut's `result_output` is the
+//! four-layer head's, which none of these 52-layer sets holds. The NVFP4 folder's cut is [`nvfp4::FX`]'s.
 
 pub mod nvfp4;
 
@@ -75,7 +77,8 @@ fn model() -> Result<String, RefError> {
     Ok(MODEL.to_string())
 }
 
-/// Mainline's node dumps. No gate reads them yet: the consumers join when the body's end-to-end gate exists.
+/// Mainline's node dumps. The body gate reads them on a cut of the file (`tools/fixture-cuts/glimmer-q4k.py`), the taps of
+/// the cut's layers; the whole file's `result_output` and tables are for the real tier's end-to-end gate.
 pub static LCPP: Family = Family {
     name: "lcpp-glimmer",
     sets: SETS,
@@ -86,7 +89,7 @@ pub static LCPP: Family = Family {
     build: Some(Build::Is(LCPP_BUILD)),
     runs: Some(model),
     draft_runs: None,
-    consumers: &[],
+    consumers: &["gate-gpu-glimmer-body"],
 };
 
 /// The architecture's families, in the order `refset-check` lists them: mainline's node dumps first ([`super::node_dumps`] answers

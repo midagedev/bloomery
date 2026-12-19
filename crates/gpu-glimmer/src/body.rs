@@ -1,0 +1,719 @@
+//! Checked placed load and the common model seam of the Glimmer body: the plan's card weights, each
+//! layer's head-128 GQA binding, store and two sandwich joins, the dense block's three sites by
+//! name and the card's embedding lookup. Weights, kernels and scratch belong to the load; the
+//! stores and their high-water mark to the sequence.
+
+use std::ops::Range;
+
+use bloomery_gpu::attention_h128::{Binding, Cache, Kernels, Scratch as AttnScratch};
+use bloomery_gpu::elem::GatedJoin;
+use bloomery_gpu::folder::Model;
+use bloomery_gpu::gemm::Gemm32Kernels;
+use bloomery_gpu::head::Head;
+use bloomery_gpu::host::swap::Residency;
+use bloomery_gpu::model::{ChainBody, NoHost, Rollback, StepMode, refuse_scratch_past, stage_run};
+use bloomery_gpu::pass_call::CallStores;
+use bloomery_gpu::q38::Q38Kernels;
+use bloomery_gpu::rope_table::{RopeRows, RopeSpec, RopeTable};
+use bloomery_gpu::site::{ByName, ByNameKernels};
+use bloomery_gpu::weights::Weights;
+use bloomery_gpu::{Gpu, GpuError, GpuModel};
+
+use bloomery_levers::HostCfg;
+use cuda_core::{CudaStream, DeviceBuffer};
+use gguf::Split;
+use model::arch::Arch;
+use model::arch::glimmer::names;
+use model::arch::glimmer::place::PlanInputs;
+use model::placement::Plan;
+use models::{Ffn, Mixer, ModelSpec, RopeMode};
+
+pub(crate) const WHAT: &str = "glimmer Body";
+
+/// The rows a step holds in flight: the one token's.
+pub const STEP_ROWS: usize = 1;
+
+/// The head width every Glimmer attention layer runs at (`attention_h128`).
+pub(crate) const HEAD: usize = 128;
+
+/// The per-replay position and token. The token and position words are written by [`refresh`]
+/// ([`ChainBody::refresh`]) ahead of the step's launches; the embedding lookup is the step's own
+/// first launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepInput {
+    pub token: u32,
+    pub pos: u32,
+}
+
+/// A unit's running rows and position words: the layer's input, the attention join's output (the
+/// block's input and residual), a normed row, the ids the embedding lookup reads, its position
+/// word and the rows' positions and key counts. The step holds one row of each, the pass its
+/// unit's.
+pub(crate) struct Rows {
+    pub x: DeviceBuffer<f32>,
+    pub x1: DeviceBuffer<f32>,
+    pub xn: DeviceBuffer<f32>,
+    pub ids: DeviceBuffer<u32>,
+    pub pos0: DeviceBuffer<u32>,
+    pub pos: DeviceBuffer<u32>,
+    pub n_keys: DeviceBuffer<u32>,
+}
+
+impl Rows {
+    pub(crate) fn new(stream: &CudaStream, rows: usize, hidden: usize) -> Result<Self, GpuError> {
+        let f = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n);
+        let u = |n: usize| DeviceBuffer::<u32>::zeroed(stream, n);
+        Ok(Self {
+            x: f(rows * hidden)?,
+            x1: f(rows * hidden)?,
+            xn: f(rows * hidden)?,
+            ids: u(rows)?,
+            pos0: u(1)?,
+            pos: u(rows)?,
+            n_keys: u(rows)?,
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        [&self.x, &self.x1, &self.xn]
+            .into_iter()
+            .map(DeviceBuffer::num_bytes)
+            .sum::<usize>()
+            + [&self.ids, &self.pos0, &self.pos, &self.n_keys]
+                .into_iter()
+                .map(DeviceBuffer::num_bytes)
+                .sum::<usize>()
+    }
+}
+
+/// The step's dense block rows: the gate and up outputs, the SwiGLU's rows and the down row.
+pub(crate) struct FfnRows {
+    pub g: DeviceBuffer<f32>,
+    pub u: DeviceBuffer<f32>,
+    pub glu: DeviceBuffer<f32>,
+    pub d: DeviceBuffer<f32>,
+}
+
+impl FfnRows {
+    pub(crate) fn new(
+        stream: &CudaStream,
+        rows: usize,
+        (hidden, ff): (usize, usize),
+    ) -> Result<Self, GpuError> {
+        let f = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n);
+        Ok(Self {
+            g: f(rows * ff)?,
+            u: f(rows * ff)?,
+            glu: f(rows * ff)?,
+            d: f(rows * hidden)?,
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        [&self.g, &self.u, &self.glu, &self.d]
+            .into_iter()
+            .map(DeviceBuffer::num_bytes)
+            .sum()
+    }
+}
+
+/// The buffers one walk of up to `rows` rows runs over: the running rows, the dense block's rows
+/// and the attention's scratch. The step holds one row's, the pass its unit's.
+pub(crate) struct Bufs {
+    pub s: Rows,
+    pub f: FfnRows,
+    pub attention: AttnScratch,
+}
+
+impl Bufs {
+    pub(crate) fn new(
+        gpu: &Gpu,
+        bindings: &[Binding],
+        rows: usize,
+        (hidden, ff): (usize, usize),
+    ) -> Result<Self, GpuError> {
+        Ok(Self {
+            s: Rows::new(gpu.stream(), rows, hidden)?,
+            f: FfnRows::new(gpu.stream(), rows, (hidden, ff))?,
+            attention: AttnScratch::new(gpu, bindings, rows)?,
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.s.bytes() + self.f.bytes() + self.attention.bytes()
+    }
+}
+
+/// One layer's own parts beside its binding and store: the two sandwich joins and the dense
+/// block's tensor names, made once at the load and checked there (the step builds none).
+pub(crate) struct Layer {
+    pub attn_join: GatedJoin,
+    pub ffn_join: GatedJoin,
+    pub ffn_norm: String,
+    /// The gate, up and down sites.
+    pub sites: [String; 3],
+}
+
+/// What a tap reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TapKind {
+    /// The embedding's weightless norm: the rows layer 0 reads.
+    EmbdNorm,
+    /// The layer's attention pre-norm rows.
+    AttnNorm,
+    /// The attention's output projection, before the post-norm and the join.
+    AttnOProj,
+    /// The attention join's output: the block's input.
+    FfnInp,
+    /// The block's pre-norm rows.
+    FfnNorm,
+    /// The block's down rows, before the post-norm and the join.
+    FfnOut,
+    /// The layer's output: the next layer's input.
+    LOut,
+}
+
+impl TapKind {
+    /// Whether the tap is at the layers a gate names ([`set_taps`]) and not every layer's.
+    fn optional(self) -> bool {
+        !matches!(self, TapKind::EmbdNorm | TapKind::LOut)
+    }
+}
+
+/// One tap's rows: `rows` rows of the tap `kind` of layer `layer` from position `pos`
+/// (`layer` 0 for [`TapKind::EmbdNorm`]), row-major.
+#[derive(Clone, Debug)]
+pub struct Tap {
+    pub kind: TapKind,
+    pub layer: usize,
+    pub pos: u32,
+    pub rows: usize,
+    pub values: Vec<f32>,
+}
+
+/// The armed taps ([`set_taps`]): the layers the optional taps are kept at, the first position
+/// kept, and the rows read so far.
+pub(crate) struct Taps {
+    optional: Vec<usize>,
+    from: u32,
+    log: Vec<Tap>,
+}
+
+impl Taps {
+    /// Record `rows` rows of `width` values of `buf` as tap `kind` of layer `layer`, the first at
+    /// position `at`: a tap the gate does not ask for at this layer, and rows before the first
+    /// position kept, are left. Waits for the stream.
+    pub(crate) fn record(
+        &mut self,
+        stream: &CudaStream,
+        (kind, layer): (TapKind, usize),
+        buf: &DeviceBuffer<f32>,
+        (at, rows, width): (u32, usize, usize),
+    ) -> Result<(), GpuError> {
+        if kind.optional() && !self.optional.contains(&layer) {
+            return Ok(());
+        }
+        let skip = (self.from.saturating_sub(at) as usize).min(rows);
+        if skip == rows {
+            return Ok(());
+        }
+        let mut values = buf.to_host_vec(stream)?;
+        values.truncate(rows * width);
+        values.drain(..skip * width);
+        self.log.push(Tap {
+            kind,
+            layer,
+            pos: at + skip as u32,
+            rows: rows - skip,
+            values,
+        });
+        Ok(())
+    }
+}
+
+/// The Glimmer body. Weights, kernels and scratch belong to the load; the stores and their
+/// high-water mark to the one resident sequence.
+pub struct GlimmerBody {
+    pub(crate) bindings: Vec<Binding>,
+    pub(crate) stores: Vec<Cache>,
+    pub(crate) k: Kernels,
+    pub(crate) step: Bufs,
+    pub(crate) rope: RopeRows,
+    pub(crate) by: ByName,
+    pub(crate) by_k: ByNameKernels,
+    pub(crate) g32: Gemm32Kernels,
+    pub(crate) q38: Q38Kernels,
+    pub(crate) layers: Vec<Layer>,
+    /// The embedding's weightless norm's gain: ones.
+    pub(crate) ones: DeviceBuffer<f32>,
+    /// The embedding lookup's table.
+    pub(crate) embed: String,
+    /// The position the stores stand at: the next call's start, `u32::MAX` while a call writes
+    /// them.
+    pub(crate) held: u32,
+    /// The greatest written end: every position below it was written, whatever a rollback took
+    /// back.
+    pub(crate) at: u32,
+    pub(crate) ctx: usize,
+    pub(crate) vocab: usize,
+    pub(crate) hidden: usize,
+    pub(crate) ff: usize,
+    /// The norms' epsilon: the pre-norms', the head's and the embedding norm's.
+    pub(crate) eps: f32,
+    /// The head's logit epilogue: the scale, then the tanh softcap's bound.
+    pub(crate) epilogue: (f32, f32),
+    pub(crate) taps: Option<Taps>,
+    /// The prompt pass's buffers once made ([`crate::pass::attach`]); `None` steps a prompt.
+    pub(crate) pass: Option<crate::pass::Pass>,
+}
+
+pub type GlimmerModel = GpuModel<GlimmerBody>;
+
+/// Layer `l`'s attention, or a named refusal.
+fn gqa(spec: &ModelSpec, l: usize) -> Result<&models::Gqa, GpuError> {
+    match &spec.layers.get(l).map(|s| &s.mixer) {
+        Some(Mixer::Gqa(g)) => Ok(g),
+        other => Err(shape(format!("layer {l}: {other:?}, not GQA"))),
+    }
+}
+
+/// The rope base of the description's roped layers, held to one over them: the table every
+/// windowed layer reads (a NoPE layer reads none).
+fn rope_base(spec: &ModelSpec) -> Result<f32, GpuError> {
+    let mut base = None;
+    for l in 0..spec.layers.len() {
+        let g = gqa(spec, l)?;
+        if g.rope.mode == RopeMode::None {
+            continue;
+        }
+        if g.rope.dims as usize != HEAD {
+            return Err(shape(format!(
+                "layer {l}: rope over {} dims; the body turns all {HEAD}",
+                g.rope.dims
+            )));
+        }
+        match base {
+            None => base = Some(g.rope.base),
+            Some(b) if b == g.rope.base => {}
+            Some(b) => {
+                return Err(shape(format!(
+                    "layer {l}: rope base {} beside {b}; the body holds one table",
+                    g.rope.base
+                )));
+            }
+        }
+    }
+    base.ok_or_else(|| shape("no roped layer: no window table to build"))
+}
+
+/// The row `name` of the resident weights `w` as the host's: a norm gain the joins hold in their
+/// own buffers. Load-time only.
+fn host_row(gpu: &Gpu, w: &Weights, name: &str, n: usize) -> Result<Vec<f32>, GpuError> {
+    let row = w.f32_buf(WHAT, name)?.to_host_vec(gpu.stream())?;
+    if row.len() != n {
+        return Err(shape(format!(
+            "{name}: {} values, the width is {n}",
+            row.len()
+        )));
+    }
+    Ok(row)
+}
+
+/// `row`, the resident values of the tensor `name`, refused by name at its first value that is not
+/// finite.
+fn finite_or_named(name: &str, row: &[f32]) -> Result<(), GpuError> {
+    match row.iter().position(|x| !x.is_finite()) {
+        Some(i) => Err(shape(format!("{name}[{i}] is not finite"))),
+        None => Ok(()),
+    }
+}
+
+/// [`host_row`], with a value that is not finite refused by name. A checkpoint folder's map makes
+/// these rows (a gain stored as a delta and read plus one, a constant the folder does not store), so
+/// the file's bytes never held them and the shared binding's check of stored values
+/// (`attention_h128`'s `vector`) does not see them: the check runs here, on the values the load
+/// made resident. The folder's own `+1` step refuses a non-finite stored value before it.
+fn checked_row(gpu: &Gpu, w: &Weights, name: &str, n: usize) -> Result<Vec<f32>, GpuError> {
+    let row = host_row(gpu, w, name, n)?;
+    finite_or_named(name, &row)?;
+    Ok(row)
+}
+
+impl GlimmerBody {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the checked placed load's disjoint common loader parts"
+    )]
+    fn load(
+        gpu: &Gpu,
+        file: &Split,
+        w: &Weights,
+        (plan, inputs, card): (&Plan<'_>, &PlanInputs, usize),
+    ) -> Result<Self, GpuError> {
+        gpu.context().bind_to_thread()?;
+        let spec = &inputs.spec;
+        let (layers, ctx) = stage_run(WHAT, plan, card, spec.layers.len())?;
+        if layers != (0..spec.layers.len()) {
+            return Err(shape(format!(
+                "card {card} carries layers {layers:?} of {}; the body runs the whole trunk on one card",
+                spec.layers.len()
+            )));
+        }
+        let hidden = spec.hidden as usize;
+        let bindings = spec
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(l, s)| Binding::load(file, w, l, s, hidden, spec.rms_eps, ctx))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (l, b) in bindings.iter().enumerate() {
+            if !b.has_gate() {
+                return Err(shape(format!(
+                    "layer {l}: no output gate; the body's layers gate"
+                )));
+            }
+        }
+        let stores = bindings
+            .iter()
+            .map(|b| Cache::new(gpu, b))
+            .collect::<Result<Vec<_>, _>>()?;
+        let held: usize = stores.iter().map(Cache::bytes).sum();
+        let planned = inputs.kv.bytes(layers, plan.ctx_max);
+        if held as u64 != planned {
+            return Err(shape(format!(
+                "stores hold {held} bytes; the plan counts {planned}"
+            )));
+        }
+        for (l, b) in bindings.iter().enumerate() {
+            let counted = inputs.kv.rows_at(l, plan.ctx_max);
+            if b.capacity() as u64 != counted {
+                return Err(shape(format!(
+                    "layer {l}: {} physical rows; the plan counts {counted}",
+                    b.capacity()
+                )));
+            }
+        }
+        let table = RopeTable::new(&RopeSpec::window(rope_base(spec)?, HEAD))?;
+        let rope = RopeRows::new(gpu.stream(), &table, HEAD, ctx)?;
+        let mut glimmer_layers = Vec::with_capacity(spec.layers.len());
+        let mut sites = Vec::new();
+        let mut ff_width = None;
+        for (l, s) in spec.layers.iter().enumerate() {
+            let Ffn::Dense { ff, act } = &s.ffn else {
+                return Err(shape(format!("layer {l}: {:?}, not a dense block", s.ffn)));
+            };
+            if !matches!(act, models::Act::SwiGlu { limit: None }) {
+                return Err(shape(format!(
+                    "layer {l}: a dense {act:?} block; the body runs the plain SwiGLU"
+                )));
+            }
+            if *ff_width.get_or_insert(*ff as usize) != *ff as usize {
+                return Err(shape(format!(
+                    "layer {l}: a block of {ff} values beside {ff_width:?}; the rows hold one width"
+                )));
+            }
+            let join = |sublayer: usize, name: String| -> Result<GatedJoin, GpuError> {
+                GatedJoin::of_sandwich(
+                    gpu.stream(),
+                    &s.residual,
+                    sublayer,
+                    &checked_row(gpu, w, &name, hidden)?,
+                )
+            };
+            let ffn_norm = names::blk(l, names::FFN_NORM);
+            for (stem, n) in [
+                (names::ATTN_NORM, hidden),
+                (names::ATTN_Q_NORM, HEAD),
+                (names::ATTN_K_NORM, HEAD),
+                (names::FFN_NORM, hidden),
+            ] {
+                checked_row(gpu, w, &names::blk(l, stem), n)?;
+            }
+            let dense = [
+                names::blk(l, names::FFN_GATE),
+                names::blk(l, names::FFN_UP),
+                names::blk(l, names::FFN_DOWN),
+            ];
+            sites.extend(dense.iter().cloned());
+            glimmer_layers.push(Layer {
+                attn_join: join(0, names::blk(l, names::POST_ATTN_NORM))?,
+                ffn_join: join(1, names::blk(l, names::POST_FFW_NORM))?,
+                ffn_norm,
+                sites: dense,
+            });
+        }
+        checked_row(gpu, w, &names::output_norm(), hidden)?;
+        let ff = ff_width.ok_or_else(|| shape("a description of no layer"))?;
+        let by = ByName::for_sites(gpu, w, sites.iter().map(String::as_str), STEP_ROWS)?;
+        let epilogue = spec
+            .logit_epilogue
+            .map(|e| (e.scale, e.softcap))
+            .ok_or_else(|| shape("a head with no logit epilogue"))?;
+        let body = Self {
+            k: Kernels::load(gpu)?,
+            step: Bufs::new(gpu, &bindings, STEP_ROWS, (hidden, ff))?,
+            by,
+            by_k: ByNameKernels::load(gpu)?,
+            g32: Gemm32Kernels::load(gpu.context())?,
+            q38: Q38Kernels::load(gpu.context())?,
+            layers: glimmer_layers,
+            ones: DeviceBuffer::from_host(gpu.stream(), &vec![1.0f32; hidden])?,
+            embed: names::token_embd(),
+            bindings,
+            stores,
+            rope,
+            held: 0,
+            at: 0,
+            ctx,
+            vocab: spec.vocab as usize,
+            hidden,
+            ff,
+            eps: spec.rms_eps,
+            epilogue,
+            taps: None,
+            pass: None,
+        };
+        refuse_scratch_past(
+            WHAT,
+            plan,
+            card,
+            body.scratch_bytes(),
+            "step rows, attention, joins, by-name sites, rope and the norm's ones",
+        )?;
+        Ok(body)
+    }
+
+    /// A single-sequence placed load: `file` a GGUF split or a checkpoint folder
+    /// ([`Model`]), the whole trunk on one card of `plan`. Refused by name: a plan of other than
+    /// one stage card, a store the plan counts other than the load made, scratch past the plan's
+    /// term for it.
+    pub fn open_placed(
+        file: impl Into<Model>,
+        plan: &Plan<'_>,
+        inputs: &PlanInputs,
+        card: usize,
+        host: HostCfg,
+    ) -> Result<GlimmerModel, GpuError> {
+        let (file, origin) = file.into().into_origin(Residency::Off, plan)?;
+        GpuModel::load_placed_bytes(
+            file,
+            origin.bytes(),
+            plan,
+            card,
+            host,
+            |_, _, _, _| Ok(()),
+            |gpu, file, w, _set| Self::load(gpu, &file, w, (plan, inputs, card)),
+        )
+    }
+
+    pub fn ctx(&self) -> usize {
+        self.ctx
+    }
+    pub fn store_bytes(&self) -> usize {
+        self.stores.iter().map(Cache::bytes).sum()
+    }
+    pub fn scratch_bytes(&self) -> usize {
+        self.step.bytes()
+            + self.by.bytes()
+            + self
+                .layers
+                .iter()
+                .map(|l| l.attn_join.bytes() + l.ffn_join.bytes())
+                .sum::<usize>()
+            + self.k.bytes()
+            + self.rope.table.num_bytes()
+            + self.ones.num_bytes()
+    }
+    /// The prompt pass's buffers once made ([`crate::pass::attach`]); `None` steps a prompt.
+    pub fn pass(&self) -> Option<&crate::pass::Pass> {
+        self.pass.as_ref()
+    }
+    /// Whether a cut to `n` positions keeps what a prompt at `n` reads: a full layer's plane holds
+    /// every position, and a windowed layer's ring holds `[end - rows, end)`, of which the prompt
+    /// at `n` reads down to `n - window + 1` ([`runtime::stores::cut_depth_keeps`]). The depth is
+    /// measured from the greatest written end (`at`), not the position the model stands at: a
+    /// rollback never restores a ring, and rows written past a cut stay there until written over.
+    /// Every layer must keep its keys; a layer that does not refuses the cut for the body.
+    pub fn cut_keeps(&self, pos: u32, n: u32) -> bool {
+        let end = self.at.max(pos);
+        n <= end
+            && self.bindings.iter().all(|b| {
+                runtime::stores::cut_depth_keeps(
+                    u64::from(end - n),
+                    b.capacity() as u64,
+                    self.ctx as u64,
+                    b.window() as u64,
+                )
+            })
+    }
+}
+
+impl ChainBody for GlimmerBody {
+    type Input = StepInput;
+    type Host = NoHost;
+    const UNHOSTED_POOL: bloomery_levers::UnhostedPool = bloomery_levers::UnhostedPool::NotCarried;
+    fn arch() -> Arch {
+        Arch::MuseGlimmer
+    }
+    fn decode_input(&mut self, token: u32, pos: u32) -> Result<StepInput, GpuError> {
+        if pos as usize >= self.ctx {
+            return Err(shape(format!("position {pos} past context {}", self.ctx)));
+        }
+        Ok(StepInput { token, pos })
+    }
+    /// The token and position words the step's embedding lookup reads, after the stores are
+    /// checked to stand at `pos`: the launches advance them to `pos + 1`, which a failure past the
+    /// enqueue leaves held for the next call to refuse.
+    fn refresh(&mut self, stream: &CudaStream, input: &StepInput) -> Result<(), GpuError> {
+        if self.held != input.pos {
+            return Err(shape(format!(
+                "a step at position {}; the stores stand at {} (reset after a call that failed \
+                 part-way)",
+                input.pos, self.held
+            )));
+        }
+        bloomery_gpu::write_u32_async(stream, &mut self.step.s.ids, input.token)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.step.s.pos0, input.pos)?;
+        self.held = input.pos + 1;
+        self.at = self.at.max(input.pos + 1);
+        Ok(())
+    }
+    fn enqueue_chain(&mut self, gpu: &Gpu, w: &Weights, head: &mut Head) -> Result<(), GpuError> {
+        crate::step::enqueue(gpu, w, self, head)
+    }
+    fn reset(&mut self, _gpu: &Gpu) -> Result<(), GpuError> {
+        self.held = 0;
+        self.at = 0;
+        Ok(())
+    }
+    fn head_eps(&self) -> f32 {
+        self.eps
+    }
+    fn resident_bytes(&self) -> usize {
+        self.store_bytes()
+            + self.scratch_bytes()
+            + self.pass.as_ref().map_or(0, crate::pass::Pass::bytes)
+    }
+    fn layers(&self) -> Range<usize> {
+        0..self.bindings.len()
+    }
+    fn host(&mut self) -> Option<&mut NoHost> {
+        None
+    }
+}
+
+impl CallStores for GlimmerBody {
+    fn held_mut(&mut self) -> &mut u32 {
+        &mut self.held
+    }
+    /// The body carries no waiting cut: a cut is a rollback, taken at once.
+    fn apply_cut(&mut self, _stream: &CudaStream) -> Result<(), GpuError> {
+        Ok(())
+    }
+}
+
+/// Take back the positions from `pos` on, so the next step runs at `pos`: the ring's rows are
+/// addressed by position, so the prompt at `pos` writes over the rows it took back and reads the
+/// keys below `pos` where every layer still holds them ([`GlimmerBody::cut_keeps`]). Refused by
+/// name, the body standing where it did and nothing enqueued: a cut a window layer's ring cannot
+/// serve, and a cut of stores a call left part-way ([`held_after_rollback`]).
+impl Rollback for GlimmerBody {
+    fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
+        let held = held_after_rollback(self.held, pos).map_err(shape)?;
+        if !self.cut_keeps(pos, pos) {
+            return Err(shape(format!(
+                "rollback to {pos} from the written end {} loses ring keys; reset and refeed",
+                self.at
+            )));
+        }
+        self.held = held;
+        Ok(())
+    }
+}
+
+/// The position the stores stand at after a rollback to `pos` from `held`: `pos`. Stores a call
+/// left part-way (`held` is `u32::MAX`, [`CallStores::held_mut`]) are refused by name and keep
+/// that guard: how much of the failed unit's rows reached the planes and rings is not known, so
+/// only a reset clears it.
+fn held_after_rollback(held: u32, pos: u32) -> Result<u32, String> {
+    if held == u32::MAX {
+        return Err(format!(
+            "rollback to {pos}: a call failed part-way and left the stores written to an unknown \
+             depth; reset and refeed"
+        ));
+    }
+    Ok(pos)
+}
+
+/// Arm or disarm the taps of a loaded body, under eager steps (a capture then carries them): the
+/// embedding norm's and each layer's output rows, and the attention's, the block's and the join's
+/// at the layers `optional` names, from position `from` on. Each tap waits for the stream, so
+/// the walks that take them are the gates'.
+pub fn set_taps(
+    m: &mut GlimmerModel,
+    on: bool,
+    (optional, from): (&[usize], u32),
+) -> Result<(), GpuError> {
+    m.set_mode(StepMode::Eager);
+    let (_, _, body) = m.body_parts(WHAT)?;
+    body.taps = on.then(|| Taps {
+        optional: optional.to_vec(),
+        from,
+        log: Vec::new(),
+    });
+    Ok(())
+}
+
+/// The taps the armed walks recorded since the last take, in the order they were read; empty
+/// while the taps are not armed.
+pub fn take_taps(m: &mut GlimmerModel) -> Result<Vec<Tap>, GpuError> {
+    let (_, _, body) = m.body_parts(WHAT)?;
+    Ok(body
+        .taps
+        .as_mut()
+        .map(|t| std::mem::take(&mut t.log))
+        .unwrap_or_default())
+}
+
+pub(crate) fn shape(detail: impl Into<String>) -> GpuError {
+    GpuError::shape(WHAT, detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{finite_or_named, held_after_rollback};
+
+    /// A rollback moves the stores' position to its target, and stores a call left part-way
+    /// (`held` at `u32::MAX`) refuse it by name whatever the target, so the guard a failed call
+    /// set is never cleared by a cut. Mutant: the `u32::MAX` test removed (the cut then stands at its
+    /// target).
+    #[test]
+    fn a_rollback_does_not_clear_the_part_way_guard() {
+        assert_eq!(held_after_rollback(3000, 2487), Ok(2487));
+        assert_eq!(held_after_rollback(0, 0), Ok(0));
+        for pos in [0, 5, u32::MAX - 1] {
+            let e = held_after_rollback(u32::MAX, pos).unwrap_err();
+            assert!(e.contains("failed part-way"), "{e}");
+            assert!(e.contains(&format!("rollback to {pos}")), "{e}");
+        }
+    }
+
+    /// A value that is not finite in a made norm row is refused by the tensor's name and the
+    /// value's index; a finite row passes. Mutants: the test `is_finite` removed; the index of the
+    /// first replaced by the last; the tensor's name dropped from the refusal.
+    #[test]
+    fn a_made_norm_row_with_a_value_that_is_not_finite_is_refused_by_name() {
+        let name = "blk.0.post_attention_norm.weight";
+        assert!(finite_or_named(name, &[1.0, 2.0, 3.0]).is_ok());
+        assert!(finite_or_named(name, &[]).is_ok());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let e = finite_or_named(name, &[1.0, bad, bad])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("blk.0.post_attention_norm.weight[1] is not finite"),
+                "{e}"
+            );
+        }
+    }
+}

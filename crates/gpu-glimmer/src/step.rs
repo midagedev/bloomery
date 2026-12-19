@@ -1,0 +1,327 @@
+//! The walk of a unit of rows: the embedding lookup and its weightless norm, then per layer the
+//! gated attention with its sandwich join and the dense SwiGLU block with its own, the step's one
+//! row and the pass's up to [`crate::pass::PASS_ROWS`] over the same launches (the dense sites by
+//! name, [`BY_NAME_COLS`] columns a launch), and the step's head with the logit epilogue.
+
+use bloomery_gpu::attention_h128::{Binding, Cache, Kernels};
+use bloomery_gpu::gemm::Gemm32Kernels;
+use bloomery_gpu::head::Head;
+use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
+use bloomery_gpu::rope_table::RopeRows;
+use bloomery_gpu::site::{BY_NAME_COLS, ByName, ByNameKernels, Out};
+use bloomery_gpu::weights::Weights;
+use bloomery_gpu::{Gpu, GpuError, Window, WindowMut};
+use cuda_core::DeviceBuffer;
+
+use crate::body::{Bufs, GlimmerBody, Layer, TapKind, Taps, WHAT, shape};
+
+/// What a walk reads and never writes: the load's resident parts.
+pub(crate) struct Fixed<'a> {
+    pub gpu: &'a Gpu,
+    pub w: &'a Weights,
+    pub bindings: &'a [Binding],
+    pub k: &'a Kernels,
+    pub rope: &'a RopeRows,
+    pub layers: &'a [Layer],
+    pub by_k: &'a ByNameKernels,
+    pub g32: &'a Gemm32Kernels,
+    pub q38: &'a Q38Kernels,
+    pub ones: &'a DeviceBuffer<f32>,
+    pub embed: &'a str,
+    pub eps: f32,
+    pub hidden: usize,
+    pub ff: usize,
+}
+
+/// A walk's rows `m` from position `at`, with the taps and the dense block's sites.
+pub(crate) struct Walk<'a> {
+    pub m: usize,
+    pub at: u32,
+    pub stores: &'a mut [Cache],
+    pub b: &'a mut Bufs,
+    pub by: &'a mut ByName,
+    pub taps: &'a mut Option<Taps>,
+}
+
+impl Fixed<'_> {
+    /// The embedding of `b.s.ids` (every id of the buffer; a unit short of the buffer's rows
+    /// leaves the tail's rows unread) into `b.s.x1`, the positions and key counts the rows
+    /// carry, then the weightless norm of the first `m` rows into `b.s.x`: the rows layer 0 reads.
+    pub(crate) fn embed(&self, walk: &mut Walk<'_>) -> Result<(), GpuError> {
+        let (gpu, stream) = (self.gpu, self.gpu.stream());
+        let s = &mut walk.b.s;
+        self.q38.enqueue_embed_lookup(
+            gpu,
+            WHAT,
+            (self.w, self.embed),
+            EmbedIo {
+                ids: &s.ids,
+                pos0: &s.pos0,
+                first: 0,
+                width: self.hidden,
+                y: &mut s.x1,
+                pos: &mut s.pos,
+                n_keys: &mut s.n_keys,
+            },
+        )?;
+        gpu.elem().enqueue_rms_norm(
+            stream,
+            &s.x1,
+            self.ones,
+            self.eps,
+            self.hidden,
+            walk.m,
+            &mut s.x,
+        )?;
+        walk.tap(self, (TapKind::EmbdNorm, 0), Source::X)
+    }
+
+    /// Every layer over `walk`'s rows: the layer's output into `b.s.x`, or for the last layer into
+    /// `head_in` where the walk is the step's.
+    pub(crate) fn layers(
+        &self,
+        walk: &mut Walk<'_>,
+        mut head_in: Option<&mut DeviceBuffer<f32>>,
+    ) -> Result<(), GpuError> {
+        let n = self.layers.len();
+        for l in 0..n {
+            self.attention(walk, l)?;
+            let dest = if l + 1 == n { head_in.take() } else { None };
+            self.ffn(walk, l, dest)?;
+        }
+        Ok(())
+    }
+
+    /// Layer `l`'s attention over `b.s.x` into `b.s.x1` by its sandwich join; with the taps armed
+    /// the four stages one by one, each tap read between them.
+    fn attention(&self, walk: &mut Walk<'_>, l: usize) -> Result<(), GpuError> {
+        let (gpu, binding, layer) = (self.gpu, &self.bindings[l], &self.layers[l]);
+        let m = walk.m;
+        // SAFETY: the rows' positions are consecutive from `at` and each key count is its
+        // position + 1 (the embedding lookup writes both); the unit fits one append-then-attend
+        // chunk of every layer (the pass's rows are the least chunk, the step's is one row) and
+        // the stores hold every earlier position the call continues from.
+        let staged = walk.taps.is_some();
+        if !staged {
+            unsafe {
+                binding.enqueue_gated(
+                    gpu,
+                    self.w,
+                    self.k,
+                    &mut walk.b.attention,
+                    &mut walk.stores[l],
+                    (&walk.b.s.x, &mut walk.b.s.x1),
+                    (&walk.b.s.pos, &walk.b.s.n_keys),
+                    m,
+                    self.rope,
+                    &layer.attn_join,
+                )?;
+            }
+        } else {
+            binding.enqueue_norm(gpu, self.w, &mut walk.b.attention, &walk.b.s.x, m)?;
+            walk.tap(self, (TapKind::AttnNorm, l), Source::Normed)?;
+            binding.enqueue_qkv(gpu, self.w, self.k, &mut walk.b.attention, m)?;
+            unsafe {
+                binding.enqueue_attend(
+                    gpu,
+                    self.w,
+                    self.k,
+                    &mut walk.b.attention,
+                    &mut walk.stores[l],
+                    &walk.b.s.pos,
+                    &walk.b.s.n_keys,
+                    m,
+                    self.rope,
+                )?;
+            }
+            binding.enqueue_out(gpu, self.w, self.k, &mut walk.b.attention, m)?;
+            walk.tap(self, (TapKind::AttnOProj, l), Source::Delta)?;
+            gpu.elem().enqueue_gated_join(
+                gpu.stream(),
+                &layer.attn_join,
+                (walk.b.attention.delta(), &walk.b.s.x),
+                m,
+                &mut walk.b.s.x1,
+            )?;
+        }
+        walk.tap(self, (TapKind::FfnInp, l), Source::X1)
+    }
+
+    /// Layer `l`'s dense block over `b.s.x1` joined into `dest`, or `b.s.x` where there is none.
+    fn ffn(
+        &self,
+        walk: &mut Walk<'_>,
+        l: usize,
+        dest: Option<&mut DeviceBuffer<f32>>,
+    ) -> Result<(), GpuError> {
+        let (gpu, layer) = (self.gpu, &self.layers[l]);
+        let (stream, m, hidden, ff) = (gpu.stream(), walk.m, self.hidden, self.ff);
+        let gain = self.w.f32_buf(WHAT, &layer.ffn_norm)?;
+        gpu.elem().enqueue_rms_norm(
+            stream,
+            &walk.b.s.x1,
+            gain,
+            self.eps,
+            hidden,
+            m,
+            &mut walk.b.s.xn,
+        )?;
+        walk.tap(self, (TapKind::FfnNorm, l), Source::Xn)?;
+        let [gate, up, down] = &layer.sites;
+        let kernels = (Some(self.by_k), Some(self.g32));
+        let f32 = size_of::<f32>();
+        {
+            let Bufs { s, f, .. } = &mut *walk.b;
+            let mut c0 = 0;
+            while c0 < m {
+                let c = (m - c0).min(BY_NAME_COLS);
+                let xw = Window::<f32>::of(&s.xn, c0 * hidden * f32, c * hidden)?;
+                let mut gw = WindowMut::<f32>::of_mut(&mut f.g, c0 * ff * f32, c * ff)?;
+                walk.by
+                    .gemv(gpu, kernels, (self.w, gate), l, &xw, c, Out::whole(&mut gw))?;
+                let mut uw = WindowMut::<f32>::of_mut(&mut f.u, c0 * ff * f32, c * ff)?;
+                walk.by
+                    .gemv(gpu, kernels, (self.w, up), l, &xw, c, Out::whole(&mut uw))?;
+                c0 += c;
+            }
+            gpu.elem()
+                .enqueue_swiglu(stream, &f.g, &f.u, m * ff, &mut f.glu)?;
+            let mut c0 = 0;
+            while c0 < m {
+                let c = (m - c0).min(BY_NAME_COLS);
+                let hw = Window::<f32>::of(&f.glu, c0 * ff * f32, c * ff)?;
+                let mut dw = WindowMut::<f32>::of_mut(&mut f.d, c0 * hidden * f32, c * hidden)?;
+                walk.by
+                    .gemv(gpu, kernels, (self.w, down), l, &hw, c, Out::whole(&mut dw))?;
+                c0 += c;
+            }
+        }
+        walk.tap(self, (TapKind::FfnOut, l), Source::D)?;
+        let Bufs { s, f, .. } = &mut *walk.b;
+        match dest {
+            Some(head_in) => {
+                gpu.elem().enqueue_gated_join(
+                    stream,
+                    &layer.ffn_join,
+                    (&f.d, &s.x1),
+                    m,
+                    head_in,
+                )?;
+                if let Some(t) = walk.taps.as_mut() {
+                    t.record(stream, (TapKind::LOut, l), &*head_in, (walk.at, m, hidden))?;
+                }
+                Ok(())
+            }
+            None => {
+                gpu.elem().enqueue_gated_join(
+                    stream,
+                    &layer.ffn_join,
+                    (&f.d, &s.x1),
+                    m,
+                    &mut s.x,
+                )?;
+                walk.tap(self, (TapKind::LOut, l), Source::X)
+            }
+        }
+    }
+}
+
+/// Which buffer of the walk a tap reads.
+#[derive(Clone, Copy)]
+enum Source {
+    X,
+    X1,
+    Xn,
+    D,
+    Normed,
+    Delta,
+}
+
+impl Walk<'_> {
+    /// Record `kind`'s rows of `source` when the taps are armed.
+    fn tap(
+        &mut self,
+        fx: &Fixed<'_>,
+        key: (TapKind, usize),
+        source: Source,
+    ) -> Result<(), GpuError> {
+        let Some(taps) = self.taps.as_mut() else {
+            return Ok(());
+        };
+        let b = &mut *self.b;
+        let buf: &DeviceBuffer<f32> = match source {
+            Source::X => &b.s.x,
+            Source::X1 => &b.s.x1,
+            Source::Xn => &b.s.xn,
+            Source::D => &b.f.d,
+            Source::Normed => &*b.attention.normed_mut(),
+            Source::Delta => b.attention.delta(),
+        };
+        taps.record(fx.gpu.stream(), key, buf, (self.at, self.m, fx.hidden))
+    }
+}
+
+/// The one-token step into `head`: the embedding of the refreshed token, every layer, then the
+/// head with the logit epilogue.
+pub(crate) fn enqueue(
+    gpu: &Gpu,
+    w: &Weights,
+    body: &mut GlimmerBody,
+    head: &mut Head,
+) -> Result<(), GpuError> {
+    let GlimmerBody {
+        bindings,
+        stores,
+        k,
+        step,
+        rope,
+        by,
+        by_k,
+        g32,
+        q38,
+        layers,
+        ones,
+        embed,
+        held,
+        hidden,
+        ff,
+        eps,
+        epilogue,
+        taps,
+        ..
+    } = body;
+    let fx = Fixed {
+        gpu,
+        w,
+        bindings,
+        k,
+        rope,
+        layers,
+        by_k,
+        g32,
+        q38,
+        ones,
+        embed,
+        eps: *eps,
+        hidden: *hidden,
+        ff: *ff,
+    };
+    // A graph capture runs the chain at load, before any token is held: its launches read the
+    // device's token and position words, and `at` only labels the rows of a tap, which a model
+    // that records them (eager) never meets before its refresh.
+    if *held == 0 && taps.is_some() {
+        return Err(shape("a tapped step before its refresh"));
+    }
+    let at = held.saturating_sub(1);
+    let mut walk = Walk {
+        m: 1,
+        at,
+        stores,
+        b: step,
+        by,
+        taps,
+    };
+    fx.embed(&mut walk)?;
+    fx.layers(&mut walk, Some(head.input_mut()))?;
+    head.enqueue_softcapped(gpu, w, *epilogue)
+}

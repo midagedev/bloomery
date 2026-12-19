@@ -2444,6 +2444,9 @@ models (the --model word is optional with a model file: the file's architecture 
                 // The ergo seat with its module: a build without the `ergo` feature has neither.
                 #[cfg(feature = "ergo")]
                 (seat("ergo"), "ergo"),
+                // The glimmer seat with its module: a build without the `glimmer` feature has neither.
+                #[cfg(feature = "glimmer")]
+                (seat("glimmer"), "glimmer"),
             ] {
                 for n in ["2", "auto"] {
                     let e = refusal(Some(Word::Seat(seat)), &format!("--hf o/r --parallel {n}"));

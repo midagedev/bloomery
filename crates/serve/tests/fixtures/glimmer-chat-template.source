@@ -1,0 +1,11 @@
+Source of glimmer-chat-template.jinja (kept byte-exact; this file records it):
+
+Muse Glimmer 1.5's chat template, 17,034 bytes: the NVFP4 folder's `chat_template.jinja`
+(meta-models/Muse-Glimmer-1.5-30B-NVFP4 rev 10be8b0abc62) and the `tokenizer.chat_template` of Meta's INT4 Q4_K
+GGUF (Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) are the same bytes.
+sha256 ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3  glimmer-chat-template.jinja
+
+It spells the recipient protocol's two markers (`to=commentary` once, `<|eom|>` five times) and writes an assistant
+message's reasoning as a `to=self` message, so `serve::dsml::ToolFormat` reads it as Muse Spark's
+(`glimmer_template_reads_as_the_muse_spark_recipient_protocol` in `tests/dsml.rs`). The generation prompt is
+`<|start|>assistant`, so the model writes its own ` to=…<|message|>`. Only that test reads the file.

@@ -192,6 +192,12 @@ pub struct Binding {
     gate: Option<Projection>,
 }
 
+/// The resident f32 vector `name` of `len` values, its stored values read and checked finite. A
+/// vector a checkpoint folder's map makes (a gain stored as a delta and read plus one) has no bytes
+/// in `file`: its values are the part source's, held resident, whose length [`site::vector`] checks.
+/// The finite check of such a row needs a readback, which this binding has no stream for: the
+/// folder's own step refuses a non-finite stored value, and the body that opens the folder checks
+/// the resident rows (the Glimmer body's `checked_row`).
 fn vector(file: &Split, w: &Weights, name: String, len: usize) -> Result<String, GpuError> {
     let (_, t) = file
         .find(&name)
@@ -202,11 +208,13 @@ fn vector(file: &Split, w: &Weights, name: String, len: usize) -> Result<String,
             format!("{name} has shape {:?}; need [{len}]", t.dims),
         ));
     }
-    let mut values = vec![0.0; len];
-    gguf::quant::dequant_row(t.ty, file.data(&name)?, &mut values)
-        .map_err(::model::ModelError::from)?;
-    if let Some(i) = values.iter().position(|x| !x.is_finite()) {
-        return Err(GpuError::shape(WHAT, format!("{name}[{i}] is not finite")));
+    if !matches!(file.place(&name), Some(gguf::Place::Made)) {
+        let mut values = vec![0.0; len];
+        gguf::quant::dequant_row(t.ty, file.data(&name)?, &mut values)
+            .map_err(::model::ModelError::from)?;
+        if let Some(i) = values.iter().position(|x| !x.is_finite()) {
+            return Err(GpuError::shape(WHAT, format!("{name}[{i}] is not finite")));
+        }
     }
     site::vector(w, WHAT, name, len)
 }
