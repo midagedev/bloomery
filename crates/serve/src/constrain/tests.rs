@@ -3863,6 +3863,172 @@ fn a_watched_call_is_held_to_its_schema_once_it_opens() {
     }
 }
 
+/// A vocabulary that joins the `=` of `<function=` to a name's first letter
+/// (`=s` `hell`, as Cascade-3's does) and holds the name whole (`shell`), with
+/// a call tool `read` and `shell`, each with one string parameter.
+fn spelled_tools() -> (Arc<dyn Tokenizer>, Value) {
+    let tok: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&[
+        CALL_OPEN, CALL_CLOSE, "=s", "hell", "shell", "read",
+    ]))));
+    let param = |key: &str| json!({"type": "object", "properties": {key: {"type": "string"}}, "required": [key]});
+    let tools = json!([
+        {"type": "function", "function": {"name": "read", "parameters": param("path")}},
+        {"type": "function", "function": {"name": "shell", "parameters": param("command")}}]);
+    (tok, tools)
+}
+
+/// A watched call takes a tool's name in each spelling the vocabulary gives
+/// it: the joined text's canonical tokens (`=s` `hell`) and the name apart
+/// from the `=` before it (`=` `shell`), the spelling a model writes when its
+/// training tokenised names on their own. Each is a call to `shell`, and `=`
+/// `read` stays a call to `read`, on the step arm and on the jump arm, which
+/// feeds a forced run whole. Mutant: a fork that takes each option in the
+/// canonical ids of its joined text alone reads `=` `shell` as `read`.
+#[test]
+fn a_watched_call_takes_a_tool_name_in_each_spelling() {
+    let (tok, tools) = spelled_tools();
+    let body = json!({"tools": tools, "tool_choice": "auto"});
+    let apart = [ids(&tok, "="), ids(&tok, "shell")].concat();
+    assert_eq!(apart.len(), 2, "`=` and `shell` are one id each");
+    assert_ne!(
+        ids(&tok, "=shell"),
+        apart,
+        "the joined text's tokens differ"
+    );
+    let spellings = [
+        (apart, "shell", "command"),
+        (ids(&tok, "=shell"), "shell", "command"),
+        (ids(&tok, "=read"), "read", "path"),
+    ];
+    for ((spelled, name, key), jump) in spellings
+        .iter()
+        .flat_map(|s| [false, true].map(|jump| (s, jump)))
+    {
+        let c = build(&tok, QWEN, &body).expect("served");
+        let mut want = ids(&tok, "sure. ");
+        want.extend(ids(&tok, CALL_OPEN));
+        want.extend(ids(&tok, "\n<function"));
+        want.extend(spelled);
+        want.extend(ids(
+            &tok,
+            &format!(">\n<parameter={key}>\nls\n</parameter>\n</function>\n"),
+        ));
+        want.extend(ids(&tok, CALL_CLOSE));
+        let want = with_eos(&tok, want);
+        // Each wanted id peaks on the row after the ids before it.
+        let peaks: Peaks = (0..want.len())
+            .map(|k| (want[..k].to_vec(), vec![(want[k], 10.0)]))
+            .collect();
+        let p = params(Some(c), ThinkEntry::Closed);
+        let o = scripted_in(&tok, &p, 0, peaks, jump, 4096).out;
+        let mut m = parser(QWEN, &tools).reading_specials(&*tok);
+        m.try_push(&o.content, &o.specials)
+            .and_then(|_| m.try_finish())
+            .unwrap_or_else(|e| panic!("{name}, jump {jump}: {e}: {}", o.content));
+        let m = m.message();
+        assert_eq!(m.calls.len(), 1, "jump {jump}: {}", o.content);
+        assert_eq!(m.calls[0].name, *name, "jump {jump}: {}", o.content);
+        assert_eq!(
+            m.calls[0].arguments,
+            format!(r#"{{"{key}":"ls"}}"#),
+            "jump {jump}: {}",
+            o.content
+        );
+    }
+}
+
+/// The probability of each name a watched call's walk reaches from `walk`,
+/// its text so far `text` and its probability `p`, into `out`: at each
+/// decision the row is `rows(text)` (ids and their probabilities, every other
+/// id none) and the pick a draw from it over the ids the walk allows,
+/// renormalised — a temperature of 1 with no cut, as a character-level
+/// grammar draws (llama.cpp's).
+fn name_odds(
+    tok: &Arc<dyn Tokenizer>,
+    walk: &Walk,
+    text: &str,
+    p: f64,
+    rows: &dyn Fn(&str) -> Vec<(u32, f64)>,
+    out: &mut std::collections::BTreeMap<String, f64>,
+) {
+    let mut walk = walk.ahead();
+    let run = walk.forced_run(usize::MAX).expect("a fixed run");
+    let text = format!("{text}{}", tok.decode(&run));
+    if let Some((name, _)) = text
+        .split_once("<function=")
+        .and_then(|(_, t)| t.split_once('>'))
+    {
+        *out.entry(name.to_owned()).or_default() += p;
+        return;
+    }
+    let one_hot = |id: u32| {
+        let mut row = vec![-1e9f32; tok.n_vocab()];
+        row[id as usize] = 0.0;
+        row
+    };
+    let taken: Vec<(Walk, u32, f64)> = rows(&text)
+        .into_iter()
+        .filter_map(|(id, q)| {
+            let mut next = walk.ahead();
+            let row = one_hot(id);
+            let got = next.choose_by(&row, &row, &mut program::Draw::Greedy);
+            got.is_ok_and(|got| got == id).then_some((next, id, q))
+        })
+        .collect();
+    let total: f64 = taken.iter().map(|t| t.2).sum();
+    assert!(total > 0.0, "no id of the row is allowed after {text:?}");
+    for (next, id, q) in taken {
+        let text = format!("{text}{}", tok.decode(&[id]));
+        name_odds(tok, &next, &text, p * q / total, rows, out);
+    }
+}
+
+/// A watched call gives each tool the model's probability summed over the
+/// spellings its tokens give the name, as a character-level grammar does:
+/// over rows that put 0.995 on `=` and 0.005 on `=s` after `<function`, and
+/// 0.5 each on `read` and `shell` after `=`, `shell` is drawn with 0.005 +
+/// 0.995 × 0.5 = 0.5025 and `read` with 0.4975. Cascade-3's rows on a tool
+/// prompt are of this shape (`=` ≥ 0.979 and `=s` ≤ 0.021 after `<function`,
+/// `shell` 0.006–0.21 after `=`). Mutant: a fork that takes each option in the
+/// canonical ids of its joined text alone gives `shell` 0.005, all its mass
+/// after `=` moved to `read`.
+#[test]
+fn a_watched_calls_tool_odds_sum_over_the_names_spellings() {
+    let (tok, tools) = spelled_tools();
+    let body = json!({"tools": tools, "tool_choice": "auto"});
+    let c = build(&tok, QWEN, &body).expect("served");
+    let mut walk = Walk::new(&c, false);
+    let [open] = ids(&tok, CALL_OPEN)[..] else {
+        panic!("the opener is one special id");
+    };
+    walk.saw(open, CALL_OPEN)
+        .expect("the opener opens the call");
+    let [eq] = ids(&tok, "=")[..] else {
+        panic!("`=` is one id");
+    };
+    let [eq_s, _] = ids(&tok, "=shell")[..] else {
+        panic!("`=shell` is `=s` `hell`");
+    };
+    let (read, shell) = (ids(&tok, "read")[0], ids(&tok, "shell")[0]);
+    let rows = |text: &str| -> Vec<(u32, f64)> {
+        if text.ends_with("<function") {
+            vec![(eq, 0.995), (eq_s, 0.005)]
+        } else if text.ends_with("<function=") {
+            vec![(read, 0.5), (shell, 0.5)]
+        } else {
+            panic!("a decision after {text:?}")
+        }
+    };
+    let mut odds = std::collections::BTreeMap::new();
+    name_odds(&tok, &walk, "", 1.0, &rows, &mut odds);
+    let shell_p = odds.get("shell").copied().unwrap_or(0.0);
+    let read_p = odds.get("read").copied().unwrap_or(0.0);
+    assert!(
+        (shell_p - 0.5025).abs() < 1e-9 && (read_p - 0.4975).abs() < 1e-9,
+        "the names' odds {odds:?}: shell 0.5025 and read 0.4975"
+    );
+}
+
 /// Every format wired for a watched call holds its typed value: the opener
 /// each format's own markup spells, then a Python literal at an argument the
 /// schema types an array, gives one call whose arguments the schema accepts.

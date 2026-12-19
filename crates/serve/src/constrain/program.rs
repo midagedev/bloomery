@@ -39,8 +39,12 @@
 //!   into each of its options, so every option is tokenised whole. The walk
 //!   then follows every option whose ids the tokens taken so far match (its
 //!   heads), and a fork's options that begin alike share their ids until they
-//!   part. An array or object repeats its item after `, ` until it takes its
-//!   closing text.
+//!   part. Where they part, a head also takes any other token that spells a
+//!   prefix of its forced text, and goes on with the canonical ids of the
+//!   rest ([`Walk::split_rest`]): a model may spell an option apart from the
+//!   text before it (`=` `shell`), which no one tokenization of the joined
+//!   text (`=s` `hell`) holds. An array or object repeats its item after `, `
+//!   until it takes its closing text.
 //! - Once the program is spent the only allowed ids are the vocabulary's
 //!   stops. A stop id inside the program would end the generation with the
 //!   program unspent, so [`compile`] refuses any text that tokenises to one
@@ -189,7 +193,9 @@ struct Forced {
     first_special: Option<(usize, u32)>,
     /// For each token-reachable character boundary inside the text, by byte
     /// offset ascending, the ids after it. No end token reaches beyond the
-    /// longest vocabulary piece. Empty for a text no end token reaches.
+    /// longest vocabulary piece. A fork's option also holds the boundaries
+    /// within the longest piece of where it parts from the other options
+    /// ([`parted`]). Empty for a text no end token reaches.
     rests: Vec<(usize, Vec<u32>)>,
 }
 
@@ -536,6 +542,79 @@ fn forced(text: &str, reached: bool, env: &Env<'_>) -> Result<Forced, Refusal> {
     })
 }
 
+/// Adds to `f` the rest after each character boundary within the longest
+/// piece of a point in `points` that it does not hold yet.
+fn rests_near(f: &mut Forced, points: &[usize], env: &Env<'_>) -> Result<(), Refusal> {
+    let reach = env.vocab.longest_piece();
+    let mut added = Vec::new();
+    for (at, _) in f.text.char_indices().skip(1) {
+        if f.rest(at).is_none() && points.iter().any(|&p| at + reach > p && at <= p + reach) {
+            let rest = env.encode(&f.text[at..])?;
+            no_stop(&rest, &f.text, env)?;
+            added.push((at, rest));
+        }
+    }
+    f.rests.extend(added);
+    f.rests.sort_unstable_by_key(|r| r.0);
+    Ok(())
+}
+
+/// `progs`, a fork's options, with each first text's rests near where it
+/// parts from the other options' first texts ([`parting_points`]). The walk
+/// follows the options together up to there, and at a decision a head takes
+/// any token that spells a prefix of its text and goes on with the rest after
+/// it ([`Walk::split_rest`]).
+fn parted(mut progs: Vec<Program>, env: &Env<'_>) -> Result<Vec<Arc<Program>>, Refusal> {
+    let firsts: Vec<Option<&str>> = progs.iter().map(first_text).collect();
+    let points = parting_points(&firsts);
+    for (p, points) in progs.iter_mut().zip(&points) {
+        if let Some(Step::Forced(f)) = p.steps.first_mut()
+            && !points.is_empty()
+        {
+            rests_near(f, points, env)?;
+        }
+    }
+    Ok(progs.into_iter().map(Arc::new).collect())
+}
+
+/// For each text, the byte offsets where it parts from another text of
+/// `texts`: the lengths of its common prefixes with the texts that differ
+/// from it, distinct. A text equal to another never parts from it.
+fn parting_points(texts: &[Option<&str>]) -> Vec<Vec<usize>> {
+    let mut order: Vec<(usize, &str)> = texts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| Some((i, (*t)?)))
+        .collect();
+    order.sort_unstable_by_key(|&(_, t)| t);
+    // The common prefix of two texts in sorted order is the least of the
+    // common prefixes of the neighbours between them.
+    let next: Vec<usize> = order
+        .windows(2)
+        .map(|w| common_prefix(w[0].1, w[1].1))
+        .collect();
+    let mut points = vec![Vec::new(); texts.len()];
+    for (k, &(i, text)) in order.iter().enumerate() {
+        let mut found = Vec::new();
+        let walk = |run: &mut usize, cp: usize, other: &str, found: &mut Vec<usize>| {
+            *run = (*run).min(cp);
+            if other != text && !found.contains(run) {
+                found.push(*run);
+            }
+        };
+        let mut run = usize::MAX;
+        for j in k + 1..order.len() {
+            walk(&mut run, next[j - 1], order[j].1, &mut found);
+        }
+        let mut run = usize::MAX;
+        for j in (0..k).rev() {
+            walk(&mut run, next[j], order[j].1, &mut found);
+        }
+        points[i] = found;
+    }
+    points
+}
+
 /// A program of one forced text that an end token can reach.
 fn text_program(text: &str, env: &Env<'_>) -> Result<Arc<Program>, Refusal> {
     Ok(Arc::new(Program {
@@ -556,11 +635,11 @@ fn fork(part: &Part, pre: &str, post: &str, env: &Env<'_>) -> Result<Step, Refus
                     let mut parts = vec![Part::Text(pre.to_owned())];
                     parts.extend(a.iter().cloned());
                     parts.push(Part::Text(post.to_owned()));
-                    compile_in(&parts, env, true).map(Arc::new)
+                    compile_in(&parts, env, true)
                 })
-                .collect::<Result<_, Refusal>>()?;
+                .collect::<Result<Vec<_>, Refusal>>()?;
             Ok(Step::Fork {
-                progs,
+                progs: parted(progs, env)?,
                 array: false,
             })
         }
@@ -600,16 +679,33 @@ fn fork(part: &Part, pre: &str, post: &str, env: &Env<'_>) -> Result<Step, Refus
             };
             let mut first = item_after(format!("{pre}[{lead}"))?;
             first.push(rep);
+            let empty = Program {
+                steps: vec![Step::Forced(forced(&format!("{pre}[]{post}"), true, env)?)],
+            };
             Ok(Step::Fork {
-                progs: vec![
-                    text_program(&format!("{pre}[]{post}"), env)?,
-                    Arc::new(Program { steps: first }),
-                ],
+                progs: parted(vec![empty, Program { steps: first }], env)?,
                 array: true,
             })
         }
         _ => Err(refuse("internal: a fork of no options".to_owned())),
     }
+}
+
+/// The text a program forces first, when it starts with forced text.
+fn first_text(p: &Program) -> Option<&str> {
+    match p.steps.first() {
+        Some(Step::Forced(f)) => Some(&f.text),
+        _ => None,
+    }
+}
+
+/// The byte length of the longest run of whole characters `a` and `b` both
+/// start with.
+fn common_prefix(a: &str, b: &str) -> usize {
+    a.char_indices()
+        .zip(b.chars())
+        .find(|&((_, x), y)| x != y)
+        .map_or_else(|| a.len().min(b.len()), |((at, _), _)| at)
 }
 
 /// `alts` as a choice's trie; `quoted` says the program writes the options
@@ -1955,7 +2051,7 @@ impl Walk {
                         .collect()
                 })
                 .unwrap_or_default();
-            return Box::new(std::iter::once(id).chain(joins));
+            return Box::new(std::iter::once(id).chain(joins).chain(self.splits(h)));
         }
         let ends = |e: &'a Option<Arc<[u32]>>| e.iter().flat_map(|e| e.iter().copied());
         match &h.ctx {
@@ -2065,6 +2161,15 @@ impl Walk {
                     state,
                     led: 0,
                 };
+                push_new(out, h);
+                return;
+            }
+            // A token that spells another prefix of the forced text.
+            let rest: Option<Vec<u32>> = self
+                .split_rest(&h, id)
+                .map(|rest| rest.iter().rev().copied().collect());
+            if let Some(rest) = rest {
+                h.forced = rest;
                 push_new(out, h);
             }
             return;
@@ -2239,6 +2344,84 @@ impl Walk {
         };
         let joins = body.joins(last, &self.vocab);
         (!joins.is_empty()).then_some((f, frame.at, joins))
+    }
+
+    /// The forced text `h`'s forced ids spell the end of, and the byte where
+    /// they start in it: the step before its frame's place. `None` for ids no
+    /// step's text ends with (a think span's forced close).
+    fn forced_text<'h>(&self, h: &'h Head) -> Option<(&'h Forced, usize)> {
+        let frame = h.frames.last()?;
+        let Step::Forced(f) = &frame.prog.steps[frame.at.checked_sub(1)?] else {
+            return None;
+        };
+        let text = f.text.as_bytes();
+        let mut at = text.len();
+        // The ids are held next one last: the first is the text's end.
+        for &id in &h.forced {
+            let piece = self.vocab.piece(id).as_bytes();
+            at = at.checked_sub(piece.len())?;
+            if !text[at..].starts_with(piece) {
+                return None;
+            }
+        }
+        f.text.is_char_boundary(at).then_some((f, at))
+    }
+
+    /// The ids `h` goes on with once it takes `id`, a token other than its
+    /// next forced id whose text spells a prefix of its forced text from
+    /// where it stands: the canonical ids of the rest of that text, none
+    /// where `id` ends it. The model's own spelling of a text need not be
+    /// the canonical one of the text joined to what comes before it
+    /// (Cascade-3 writes `<function=` `shell` as `=` `shell`, where the
+    /// tokenizer joins `=s` `hell`), and a pick from one spelling alone moves
+    /// a choice's mass to the options that spelling still reaches. `None`
+    /// for a token that is no such prefix, writes part of a special token's
+    /// text, or ends where the step holds no rest ([`Forced::rest`]).
+    fn split_rest<'h>(&self, h: &'h Head, id: u32) -> Option<&'h [u32]> {
+        let (f, at) = self.forced_text(h)?;
+        self.split_at(f, at, h.forced.last().copied(), id)
+    }
+
+    /// [`Walk::split_rest`] for a head whose forced ids spell `f`'s text
+    /// from byte `at` on, `next` the first of them.
+    fn split_at<'f>(
+        &self,
+        f: &'f Forced,
+        at: usize,
+        next: Option<u32>,
+        id: u32,
+    ) -> Option<&'f [u32]> {
+        if next == Some(id) || !self.vocab.is_text(id) {
+            return None;
+        }
+        let piece = self.vocab.piece(id);
+        let end = at + piece.len();
+        if piece.contains(char::REPLACEMENT_CHARACTER)
+            || !f.text.as_bytes()[at..].starts_with(piece.as_bytes())
+            || f.first_special.is_some_and(|(special, _)| end > special)
+        {
+            return None;
+        }
+        if end == f.text.len() {
+            return Some(&[]);
+        }
+        f.rest(end)
+    }
+
+    /// Every id `h` takes as another spelling of its forced text
+    /// ([`Walk::split_rest`]).
+    fn splits<'a>(&'a self, h: &'a Head) -> impl Iterator<Item = u32> + 'a {
+        let next = h.forced.last().copied();
+        self.forced_text(h)
+            .and_then(|(f, at)| Some((f, at, *f.text.as_bytes().get(at)?)))
+            .into_iter()
+            .flat_map(move |(f, at, b)| {
+                self.vocab
+                    .starting_with(b)
+                    .iter()
+                    .copied()
+                    .filter(move |&id| self.split_at(f, at, next, id).is_some())
+            })
     }
 
     /// The forced id before a JSON string where the next pick is between it
@@ -2463,8 +2646,9 @@ impl Walk {
         };
         let picked = draw.pick(row, self.allowed(h, n));
         if !h.forced.is_empty() {
-            // The forced id before a string, or a token that joins it and
-            // the string's start ([`Walk::joining`]).
+            // The forced id before a string, a token that joins it and the
+            // string's start ([`Walk::joining`]), or another spelling of the
+            // forced text ([`Walk::split_rest`]).
             let id =
                 picked.ok_or_else(|| self.stuck("the row holds none of a string's openers"))?;
             self.picks.free += 1;
@@ -2564,6 +2748,60 @@ mod tests {
                     <= max_bytes * tail.ids.len(),
                 "suffix ids must grow linearly with literal length"
             );
+        }
+    }
+
+    /// Each option parts from the others at its common prefix with each
+    /// text that differs from it; an equal text and a step that is no text
+    /// part from nothing.
+    #[test]
+    fn options_part_where_their_texts_stop_agreeing() {
+        let mut points =
+            parting_points(&[Some("xyz2"), Some("ab"), None, Some("xyz1"), Some("xyz2")]);
+        for p in &mut points {
+            p.sort_unstable();
+        }
+        assert_eq!(
+            points,
+            [vec![0, 3], vec![0], vec![], vec![0, 3], vec![0, 3]]
+        );
+        assert_eq!(
+            parting_points(&[Some("same"), Some("same")]),
+            [Vec::<usize>::new(), Vec::new()]
+        );
+    }
+
+    /// A fork's options under a long shared text hold rests only near where
+    /// they part, so their storage grows with the text after that point,
+    /// not with the shared text.
+    #[test]
+    fn a_forks_rests_stay_near_where_its_options_part() {
+        let tok = MockTokenizer;
+        let vocab = Vocab::read(&tok);
+        let env = Env::new(&tok, &vocab);
+        let reach = vocab.longest_piece();
+        let key = "k".repeat(4096);
+        let alts: Vec<Vec<Part>> = ["null", "true", "false"]
+            .iter()
+            .map(|v| vec![Part::Text((*v).to_owned())])
+            .collect();
+        let Step::Fork { progs, .. } = fork(&Part::Any(alts), &format!("{{\"{key}\": "), "}", &env)
+            .expect("rests near the parting point fit the budget")
+        else {
+            panic!("a choice compiles to a fork");
+        };
+        let parts = key.len() + 5;
+        for p in &progs {
+            let Some(Step::Forced(f)) = p.steps.first() else {
+                panic!("each option starts with forced text");
+            };
+            assert!(
+                f.rests
+                    .iter()
+                    .all(|&(at, _)| at <= reach || (at + reach > parts && at <= parts + reach)),
+                "rests only at the start and near the parting point"
+            );
+            assert!(f.rest(parts).is_some(), "a rest where the options part");
         }
     }
 
