@@ -679,6 +679,7 @@ generate_ds41 swiglu 0 0
 generate_ds41 swiglu_act_quant32 0 0
 generate_ds41 swiglu_nvfp4_32 0 0
 generate_ds41 swiglu_nvfp4_32_sel 0 0
+generate_ds41 swiglu_nvfp4_32_wide 0 0
 generate_ds41 swiglu_quant32 0 0
 generate_ds41 swiglu_quant32_sel 0 0
 generate_ds41 swiglu_rule_rows 0 0

@@ -237,9 +237,18 @@ source_pages() {
 }
 
 if [ "$FORM" = gemm ]; then
-  GEMM_BIN=${BLOOMERY_NCU_GEMM_BIN:-target/release/gate_gemm}
   GEMM_ARM=${BLOOMERY_NCU_GEMM_ARM:-gemm_q4k_moe_t4096}
-  GEMM_KERNELS=${BLOOMERY_NCU_KERNELS:-^gemm_q4k}
+  # The arm names its bench bin and the kernels it launches: a grouped int8 GEMM arm is gate_gemm's, a Glimmer-sized dense NVFP4 arm
+  # (nvfp4_glim_<unit>_<path>_m<m>, shared/bench_glimmer.rs) is gate_nvfp4's. The nvfp4 kind reads the NVFP4 counters of the RTX 5090
+  # (sm_120a has no int8 tensor-pipe metric of the GA10x names) and runs at the card's own clocks (--clock-control none): the
+  # question is how much of the DRAM's real rate the kernel reaches, which a locked base clock does not answer.
+  case $GEMM_ARM in
+    gemm_q4k_*_t*) KIND=q4k; NCU_CLOCK=base; DEF_BIN=target/release/gate_gemm; DEF_KERNELS=^gemm_q4k ;;
+    nvfp4_glim_*) KIND=nvfp4; NCU_CLOCK=none; DEF_BIN=target/release/gate_nvfp4; DEF_KERNELS='^(gemm_nvfp4_mma|nvfp4_gemv|gate_up_nvfp4_mma)$' ;;
+    *) echo "ncu-gpu.sh: BLOOMERY_NCU_GEMM_ARM is a gate_gemm grouped-GEMM arm (gemm_q4k_<label>_t<T>) or a gate_nvfp4 Glimmer arm (nvfp4_glim_<unit>_<path>_m<m>), got '$GEMM_ARM'" >&2; exit 64 ;;
+  esac
+  GEMM_BIN=${BLOOMERY_NCU_GEMM_BIN:-$DEF_BIN}
+  GEMM_KERNELS=${BLOOMERY_NCU_KERNELS:-$DEF_KERNELS}
   GEMM_SKIP=${BLOOMERY_NCU_SKIP:-64}
   GEMM_SECTIONS=${BLOOMERY_NCU_SECTIONS:-SpeedOfLight WarpStateStats MemoryWorkloadAnalysis}
   source_parse
@@ -254,13 +263,21 @@ if [ "$FORM" = gemm ]; then
   GEMM_METRICS+=,l1tex__data_pipe_lsu_wavefronts.avg.pct_of_peak_sustained_elapsed
   GEMM_METRICS+=,l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum
   GEMM_METRICS+=,smsp__issue_active.avg.pct_of_peak_sustained_active
-  GEMM_METRICS+=,sm__pipe_tensor_op_imma_cycles_active.avg.pct_of_peak_sustained_active
+  if [ "$KIND" = nvfp4 ]; then
+    # The tensor pipe as a whole (the GB202 list has the hmma and imma sub-pipes only), the instructions it issued, the cp.async
+    # copies (instructions, L1 sectors they request, L2 sectors read and their hit rate) and DRAM: bytes read, the share of its
+    # cycles active against the share of its peak bytes (a DRAM busy for more cycles than its bytes explain is paying for access
+    # shape, not volume).
+    GEMM_METRICS+=,sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active,sm__inst_executed_pipe_tensor.sum
+    GEMM_METRICS+=,smsp__inst_executed_op_ldgsts.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_ldgsts_cache_access.sum
+    GEMM_METRICS+=,l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum,lts__t_sectors_srcunit_tex_op_read.sum,lts__t_sector_hit_rate.pct
+    GEMM_METRICS+=,dram__bytes_op_read.sum,dram__cycles_active.avg.pct_of_peak_sustained_elapsed
+    GEMM_METRICS+=,sm__warps_active.avg.pct_of_peak_sustained_active
+  else
+    GEMM_METRICS+=,sm__pipe_tensor_op_imma_cycles_active.avg.pct_of_peak_sustained_active
+  fi
   GEMM_METRICS+=,sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_active
   GEMM_METRICS+=,dram__throughput.avg.pct_of_peak_sustained_elapsed
-  case $GEMM_ARM in
-    gemm_q4k_*_t*) ;;
-    *) echo "ncu-gpu.sh: BLOOMERY_NCU_GEMM_ARM is a gate_gemm grouped-GEMM arm (gemm_q4k_<label>_t<T>), got '$GEMM_ARM'" >&2; exit 64 ;;
-  esac
   case "$GEMM_SKIP:$COUNT" in
     *[!0-9:]* | :* | *:) echo "ncu-gpu.sh: BLOOMERY_NCU_SKIP and BLOOMERY_NCU_COUNT are whole numbers, got '$GEMM_SKIP' and '$COUNT'" >&2; exit 64 ;;
   esac
@@ -270,7 +287,7 @@ if [ "$FORM" = gemm ]; then
   for s in $STALLS; do list="$list,smsp__warp_issue_stalled_${s}_per_warp_active"; done
   out="$OUTDIR/ncu-gemm-${GEMM_ARM}-$(date -u +%H%M%S)"
   source_setup "$out"
-  CMD=(timeout --kill-after=10 "$BOUND" "$NCU" --target-processes application-only --clock-control base
+  CMD=(timeout --kill-after=10 "$BOUND" "$NCU" --target-processes application-only --clock-control "$NCU_CLOCK"
        --launch-skip "$GEMM_SKIP" --launch-count "$COUNT"
        --kernel-name "regex:$GEMM_KERNELS" --kernel-name-base function
        "${sec_args[@]}" --metrics "$list" --csv --log-file "$out.csv"
@@ -303,7 +320,7 @@ if [ "$FORM" = gemm ]; then
   source_pages "$out"
   if [ -s "$out.csv" ]; then
     echo "--- summary (median over the collected launches; the durations are not numbers of record). Raw: $out.csv"
-    lease_bounded "$LEASE_ARM_BOUND" python3 - "$out.csv" <<'PY'
+    lease_bounded "$LEASE_ARM_BOUND" python3 - "$out.csv" "$KIND" <<'PY'
 import csv, statistics, sys
 rows = [r for r in csv.reader(open(sys.argv[1])) if len(r) > 14 and r[0] not in ("ID", "")]
 by, shape, ids = {}, {}, {}
@@ -335,6 +352,19 @@ PIPE = (
     ("LSU instruction pipe %", "sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_active"),
     ("DRAM %", "dram__throughput.avg.pct_of_peak_sustained_elapsed"),
 )
+if sys.argv[2] == "nvfp4":
+    PIPE = tuple(p for p in PIPE if "imma" not in p[1]) + (
+        ("tensor pipe %", "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"),
+        ("tensor instructions / launch", "sm__inst_executed_pipe_tensor.sum"),
+        ("cp.async instructions / launch", "smsp__inst_executed_op_ldgsts.sum"),
+        ("L1 cp.async sectors / launch", "l1tex__t_sectors_pipe_lsu_mem_global_op_ldgsts_cache_access.sum"),
+        ("L1 global ld sectors / launch", "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum"),
+        ("L2 sectors read from L1 / launch", "lts__t_sectors_srcunit_tex_op_read.sum"),
+        ("L2 sector hit rate %", "lts__t_sector_hit_rate.pct"),
+        ("DRAM bytes read / launch", "dram__bytes_op_read.sum"),
+        ("DRAM cycles active %", "dram__cycles_active.avg.pct_of_peak_sustained_elapsed"),
+        ("warps active % of peak", "sm__warps_active.avg.pct_of_peak_sustained_active"),
+    )
 missing = 0
 for kernel in sorted({k for k, _, _ in by}):
     def variants(m):

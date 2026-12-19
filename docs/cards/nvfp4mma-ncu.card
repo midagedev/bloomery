@@ -1,0 +1,49 @@
+# Why does the 16-column dense NVFP4 FP4 MMA (`gemm_nvfp4_mma`) stream 1.0-1.17 TB/s where the gemv streams 1.5-1.7 TB/s over the same planes?
+# Paper terms [derived from the code and G4's measured means; no ncu number exists yet]. Bytes a launch reads: gate and up 19968 x 6656
+# (qs 66.45 MB + e 8.31 MB = 74.76 MB), down 6656 x 19968 (74.76 MB), head 202048 x 6656 (qs 672.42 MB + e 84.05 MB = 756.47 MB); the
+# 16 activation columns are 59.8 KB a block from L2 (head: 94 MB of L2 hits, no DRAM). Measured: gate 64.0 us = 1.168 TB/s, down 77.8 us
+# = 0.961 TB/s, head 740.6 us = 1.021 TB/s, against the roof 1.792 TB/s and the gemv's 1.5-1.7.
+# The walk. A block is 128 weight rows and 64 activation rows (16 live), 8 warps; a step is 128 values = 64 B of each weight row, copied
+# by 16-byte cp.async (four threads a row) and 4-byte cp.async for the two scale words; three shared stages, two steps in flight, one
+# bar.sync a step. A step moves 8,192 B of codes + 1,024 B of scales = 9.2 KB a block. Blocks: gate and up 156, down 52, head 1,579
+# (two resident an SM: 340 slots, 4.64 waves). Steps: gate and up 52, down 156, head 52.
+# Seconds a step, from the measured means: gate 1.19 us (156 SMs, 7.7 GB/s an SM), down 0.48 us (52 SMs, 19.3 GB/s an SM), head 3.05 us
+# with two blocks an SM (6.0 GB/s an SM). Bytes in flight [derived]: gate 156 x 18.4 KB = 2.9 MB, head 340 x 18.4 KB = 6.3 MB, down 52 x
+# 18.4 KB = 0.96 MB, against the 1.8 MB that 1.79 TB/s x 1 us of loaded latency needs. So the head and the gate carry 1.6-3.5x the bytes
+# the roof needs in flight and still stream 57-65 %: they are not limited by bytes in flight (Little's law would allow 2.9-6.3 TB/s at
+# 1 us), a shared resource is saturated below the roof. The down carries 0.96 MB and sits at 0.96 TB/s: in flight it is exactly Little's
+# law at 1 us, so the down has a second, per-block cap (52 blocks) that the roof does not show.
+# The three kernels, with 52, 156 and 340 resident blocks, land at 1.0-1.2 TB/s together: one global ceiling at ~1.1 TB/s. The access
+# shape differs from the gemv's in one way: the gemv's warp reads 512 contiguous bytes of one row at an instruction; the MMA's warp reads
+# 64 B of each of eight rows (two sectors of eight different 128 B lines), 128 row streams a block each advancing 64 B a step, 20,000
+# streams in the gate's wave. Candidates for the ceiling: (a) DRAM over-fetch (L2 sector promotion past what the copy asks): bytes read
+# well above 756.47 MB; (b) DRAM busy in cycles but short in bytes (a 64 B read per row-buffer activation; GDDR random 64 B reads reach
+# ~55-65 % of peak [assumed, not measured here]): dram cycles active above 70 % against bytes ~57 %; (c) the request path upstream of
+# DRAM (L1 miss slots, a line a tag): dram cycles active near the byte share, 55-65 %, with the L1 cp.async sectors as many as the ideal.
+# Resource timeline for one dense layer at 16 columns, from the arms (m = 16 FP4 / m = 1 gemv): host CPU 0 in a graph (about 12 nodes a
+# layer, a few us of launch gaps each at most); card SMs: tensor pipe 12.8 GFLOP a MLP unit = 8 us of the 240 us [derived at 1.68 PFLOP/s
+# assumed], LSU/issue a few %; DRAM 271 MB a layer = 152 us at the roof, 338 us measured (240.1 + 98.0), 196 us at the gemv (148.2 + 47.8);
+# PCIe, host DRAM, NVMe 0 (weights resident). The wall is the card's serial chain of dependent kernels, each its own max(DRAM bytes at
+# the kernel's own rate, its block chain), not a sum over resources: the DRAM and the SMs are never both the bottleneck. The levers
+# that are flow, not a term: fuse the gate and up and SwiGLU into the one launch that exists (`gate_up_nvfp4_mma`) so the 29 us glue (16
+# blocks a launch) leaves the chain; fuse q|gate|k|v into one launch (66 tiles); a wider grid for the down.
+kind: profile
+question: is `gemm_nvfp4_mma`'s ceiling at ~1.0-1.2 TB/s over-fetch, a DRAM busy for access shape, or a request path upstream of DRAM,
+  so that the streaming fix is the piece size or the pipeline depth?
+term: dram__cycles_active.avg.pct_of_peak_sustained_elapsed, the median over 16 eager launches (after the 64-launch warm-up burst) of
+  `gemm_nvfp4_mma` in arm nvfp4_glim_head_fp4_m16 (grid 1579, block 256, 756.47 MB of planes), ncu 2025.3.1 on the RTX 5090 sm_120a,
+  --clock-control none, the L2 flushed before each pass
+unit: %
+predict: 70..95
+condition: one lease on the 5090 with no other compute process (the witness block's gpu-apps line; a run with one is read as
+  [other-busy] and not judged); the binary is the one assert_fresh_binary calls newer than its sources and the first glim line says
+  native_fp4_build=true; the collected launches are all `gemm_nvfp4_mma` with grid 1579; the same run's dram__bytes_op_read is read
+  against 756.47 MB (a ratio over 1.10 is over-fetch whatever the cycles say, and the next action is decide-above)
+decide-in: 70..95: the DRAM is busy beyond its bytes, so the cost is the access shape (64 B a row a step, scattered). The round's
+  step 2 widens the contiguous piece each row streams (a 256-value step, or an L2 bulk prefetch of 256 B a row ahead of the
+  walk) and A/Bs it against the gate and head arms; a deeper pipeline alone is not tried first
+decide-below: below 70: the DRAM waits on requests and the ceiling is upstream (L1 miss slots, the cp.async path, in-flight bytes per
+  SM). The round's step 2 deepens the stages (dynamic shared memory, 5-6 stages) and adds a split-K for the 52-block down, and
+  reads the L1 cp.async sector counts against the ideal
+decide-above: above 95: the DRAM is saturated in cycles; with the byte ratio near 1.0 it is read as decide-in, with the ratio over 1.10
+  it is over-fetch: the scale plane's 4-byte copies and the 64 B pieces are the suspects and step 2 aligns them to whole 128 B lines

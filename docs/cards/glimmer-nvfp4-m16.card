@@ -1,0 +1,40 @@
+# One Glimmer-sized dense layer (30B dense NVFP4, hidden 6656, FFN 19968, q/gate 4096 rows, k/v 256 rows) at 16 columns through the
+# paths that exist, against the same layer at one column. The unit is the matrices and the quantizes between them: gate, up, SwiGLU,
+# down and the q, out-gate, k, v, o projections; no attention kernel, norm or head, which cost the same at either column count, so
+# the ratio is an upper bound on the step's c_v(16).
+# Paper terms [derived]. Bytes: gate, up, down 74.76 MB each = 224.28 MB = 125.2 us at 1,792 GB/s (147 us at 0.85); q, gate, o 15.34
+# MB each and k, v 0.96 MB each = 47.0 MB = 26.3 us (31 us at 0.85). The m = 1 gemv unit: 147 + three small nodes ~156 us (140..175)
+# for the MLP, ~50 us (40..60) for the attention projections (k and v are two-block-of-eight-warp launches, 3..5 us each).
+# The 16-column FP4 MMA (`gemm_nvfp4_mma`, one 128-row tile a block, 8 warps, a 3-stage cp.async K walk of 128 values a step, one
+# block a row tile): the MMA is 12.8 GFLOP a MLP unit = 8 us at the FP4 dense peak [assumed 1.68 PFLOP/s], under the HBM shadow;
+# the wall is blocks a card, not bytes. Row tiles: gate, up 156, down 52, q and out-gate 32, o 52, k and v 2, against 170 SMs. A
+# block holds 2 steps x 9.2 KB in flight, so at a loaded latency of 0.7..1.0 us a block streams 18..26 GB/s [derived]: gate and up
+# are one wave at 11.5 GB/s a block (byte-bound, 45..52 us each), the down is 52 blocks x 18..26 GB/s = 0.94..1.35 TB/s
+# (55..80 us), q and out-gate 32 blocks (18..30 us), k and v 2 blocks of 52 steps (18..30 us each), o 52 blocks of 32 steps
+# (11..19 us). MLP unit 150..200 us, attention unit 97..153 us; with the m = 1 units above the layer ratio is 1.05..1.96, central
+# (175 + 125) / (156 + 50) = 1.46.
+# The q8 arm (`gemm_nvfp4p`, dp4a): 399 M weights x 16 columns = 1.6 G dp4a x 4.6 instructions [assumed, plan 3.4] over 26 T lane
+# instructions a second = 280 us an MLP unit; the A6000 Q4_K wide arm measured 1.84 steps and the 5090's Q4_K wide arm 3.05
+# (solo-cv32.card), so the q8 arm is read as a co-row, not judged here.
+# Which kernel each arm runs is printed (`bench glim op=... kernel=`): on this binary NATIVE_FP4 is `native_fp4_build=true`.
+kind: profile
+question: does the existing 16-column NVFP4 unit of a Glimmer-sized layer (FP4 MMA on a routed scratch) cost under 1.25 x the same
+  layer's one-column gemv unit, so that G4 is wiring or not needed, or does it sit where the block count of the narrow
+  projections puts it?
+term: c_layer(16) = (graph_us_mean of nvfp4_glim_mlp_fp4_m16 + nvfp4_glim_attn_fp4_m16) / (graph_us_mean of
+  nvfp4_glim_mlp_gemv_m1 + nvfp4_glim_attn_gemv_m1), gate_nvfp4 --bench-kernels --bench-arm nvfp4_glim (bench_glimmer.rs, 64-unit
+  graphs, 7 rounds, weight sets cycled past the L2), RTX 5090 sm_120a, one lease
+unit: ratio
+predict: 1.2..1.8
+condition: one lease on the 5090 with no other compute process (the witness block's gpu-apps line records ComfyUI and any other
+  process; a run with one is read as [other-busy] and not judged); the binary built for sm_120a (the run's first glim line says
+  native_fp4_build=true and every fp4 arm prints kernel=gemm_nvfp4_mma); the untimed --bench-check of the same binary passed
+  first (no fault, finite outputs, the FP4 and q8 arms within the derived bands of the gemv); nvfp4_glim_mlp_gemv_m1 inside
+  140..175 us, else the layer ratio is read against that arm and not against the paper's 156
+decide-in: 1.25 to 1.8: the existing wide arm misses the bar and G4 builds, aimed at the arm that misses: the per-arm times name it
+  (down 52 blocks, q and out-gate 32, k and v 2, o 52); the design is the narrow-grid fix (split-K or a 64-row tile on the FP4 MMA,
+  or one fused q|gate|k|v projection of 8,448 rows = 66 blocks) before any new kernel
+decide-below: under 1.25: G4 is not needed for the verify; stop and report the arms, and the prefill bar is the only reason left
+  for the one-pass work
+decide-above: over 1.8: below the paper's block-bandwidth model; ncu (tools/ref/ncu-gpu.sh) the worst arm of the layer for its
+  stall reason before choosing between the tile fix and a dedicated narrow kernel

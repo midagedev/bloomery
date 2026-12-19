@@ -993,6 +993,20 @@ prof-gpu-p8:
 bench-gpu-kernels *ARGS:
     ./tools/box.sh '{{precheck}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_p8 --bin gate_gemm && bash tools/ref/time-gate.sh gate_p8 --bench-kernels && bash tools/ref/time-gate.sh gate_gemm --bench-kernels {{ARGS}}'
 
+# The Glimmer-sized dense NVFP4 arms (`gate_nvfp4 --bench-kernels --bench-arm nvfp4_glim`, shared/bench_glimmer.rs): an MLP unit, the
+# attention projections and the single gate, down and head products at one, eight and sixteen columns through the gemv, the native
+# FP4 MMA and the dp4a wide path, under the lease and the card BLOOMERY_LEASE_CARD names (docs/cards/glimmer-nvfp4-m16.card).
+# `bash tools/gpu-gate.sh gate_nvfp4 --bench-check` runs every arm once untimed and judges it. Lead-only on the box.
+bench-gpu-nvfp4-glimmer *ARGS:
+    ./tools/box.sh '{{precheck}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_nvfp4 && bash tools/ref/time-gate.sh gate_nvfp4 --bench-kernels --bench-arm nvfp4_glim {{ARGS}}'
+
+# The counters of one Glimmer-sized dense NVFP4 arm (ncu, RTX 5090, under the lease and the card BLOOMERY_LEASE_CARD names, lead-only):
+# gate_nvfp4 --bench-kernels --bench-arm ARM, 16 of its eager launches after the 64-launch warm-up burst, at the card's own clocks; the
+# form's levers are in the header of tools/ref/ncu-gpu.sh (the gemm form: BLOOMERY_NCU_KERNELS, BLOOMERY_NCU_SOURCE=1). BUILD=yes builds
+# gate_nvfp4 first; the default profiles the binary on the box (assert_fresh_binary refuses one older than its sources).
+ncu-gpu-nvfp4 ARM='nvfp4_glim_head_fp4_m16' BUILD='no':
+    ./tools/box.sh '{{precheck}} && if [ -z "${BLOOMERY_DRY:-}" ] && [ "{{BUILD}}" = yes ]; then cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_nvfp4; fi && BLOOMERY_NCU_FORM=gemm BLOOMERY_NCU_GEMM_ARM={{ARM}} bash tools/ref/ncu-gpu.sh'
+
 # The kernel-pick calibration bench (lead-only; docs/research/kernel-picks.md section 6 step 0): each candidate of a pick pair
 # forced on the same real shape and timed against its partner and an A/A arm of itself, on the A6000 under the lease and a
 # prediction card (`BLOOMERY_BOX_ENV='BLOOMERY_LEASE_CARD=docs/cards/kcal-a6000.card'`). The pairs: the MXFP8 gemv's plain walk

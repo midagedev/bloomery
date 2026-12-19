@@ -346,18 +346,24 @@ unsafe fn arrive(p: *mut u32) -> u32 {
 }
 
 /// Dynamic shared bytes of `fused_swiglu` for a K-wide column: its Q8 words,
-/// block scales and eight warp maxima.
+/// block scales and the warp maxima of the widest block (24 warps).
 const fn act_shared_bytes(k: u32) -> u32 {
-    (k / 4 + k / 32 + 8) * 4
+    (k / 4 + k / 32 + 24) * 4
 }
-// `#[launch_contract(dynamic_shared_range = ...)]` takes literals: the two SwiGLU kernel entries
-// spell out the cap's byte count, and this is the three agreeing.
-// PIN(2026-12-09): 38_048 = (33_792 / 4 + 33_792 / 32 + 8) * 4 = (8_448 + 1_056 + 8) * 4 (min 104
-// at K = 64), widened from 2 warps (`+ 2`, 80..=38_024) to 8 warps (`+ 8`) for 256-thread blocks;
-// still well inside the 48 KiB default, so no opt-in.
+// `#[launch_contract(dynamic_shared_range = ...)]` takes literals: the SwiGLU kernel entries
+// spell out the cap's byte count, and this is the four agreeing.
+// PIN(2026-12-19): 38_112 = (33_792 / 4 + 33_792 / 32 + 24) * 4 = (8_448 + 1_056 + 24) * 4 (min 168
+// at K = 64), widened from 8 warps (`+ 8`, 104..=38_048) to the 24 warps of the 768-thread entry
+// (`+ 24`); still well inside the 48 KiB default, so no opt-in. 768 threads cap a thread at 85 registers (ptxas allocates in steps of 8, so 80 in practice): the entry needs 70,
+// and 1024 threads (cap 64) spilled 24 B for 0.4 us of the unit.
 const _: () = assert!(
-    act_shared_bytes(64) == 104 && act_shared_bytes(crate::tensor::Q8ACT_MAX_K as u32) == 38_048
+    act_shared_bytes(64) == 168 && act_shared_bytes(crate::tensor::Q8ACT_MAX_K as u32) == 38_112
 );
+
+/// Columns up to which the SwiGLU/quantize glue runs one 768-thread block a column (`swiglu_nvfp4_32_wide`): a decode or verify batch
+/// has so few columns that a 256-thread block's loop over the column's K is the launch's whole wall; past it the 256-thread entry
+/// keeps six blocks resident an SM to hide the barriers.
+const WIDE_SWIGLU_COLS: u32 = 64;
 
 /// # Safety
 /// The input spans contain four values at `base`. SwiGLU inputs are
@@ -399,6 +405,7 @@ unsafe fn act_quad(g: &[f32], u: &[f32], base: usize, code: u32, limit: f32) -> 
 mod swiglu {
     use super::*;
 
+    /// One column a block of `warps` warps (8 or 24: the entries' block widths over 32).
     #[cuda_device::device]
     pub(super) fn fused_swiglu(
         g: &[f32],
@@ -407,6 +414,7 @@ mod swiglu {
         limit: f32,
         k: u32,
         write_q8: bool,
+        warps: usize,
         mut q: DisjointSlice<u32>,
         mut d: DisjointSlice<f32>,
         mut sums: DisjointSlice<i32>,
@@ -461,7 +469,7 @@ mod swiglu {
                     largest
                 };
             }
-            group += 8;
+            group += warps;
         }
         let mut delta = 16;
         while delta > 0 {
@@ -469,18 +477,17 @@ mod swiglu {
             delta /= 2;
         }
         if lane == 0 {
-            // SAFETY: each warp owns one of the eight shared reduction words after the cached prefix.
+            // SAFETY: each warp owns one of the shared reduction words (8 or 24, one per warp) after the cached prefix.
             unsafe {
                 *cache.add(words + blocks + tid / 32) = largest.to_bits();
             }
         }
         thread::sync_threads();
-        // SAFETY: the eight warps published these adjacent reduction words after the cached prefix.
-        let maxima = unsafe { cache.add(words + blocks).cast::<[u32; 8]>().read() };
-        let mut largest = f32::from_bits(maxima[0]);
-        let mut w = 1usize;
-        while w < 8 {
-            largest = largest.max(f32::from_bits(maxima[w]));
+        let mut largest = 0.0f32;
+        let mut w = 0usize;
+        while w < warps {
+            // SAFETY: the block's warps published these adjacent reduction words after the cached prefix.
+            largest = largest.max(f32::from_bits(unsafe { *cache.add(words + blocks + w) }));
             w += 1;
         }
         let gs = if !largest.is_finite() {
@@ -523,11 +530,31 @@ mod swiglu {
                     *scales.get_unchecked_mut(col * steps + block / 4) = word;
                 }
             }
-            block += 256;
+            block += 32 * warps;
         }
     }
 }
 use swiglu::fused_swiglu;
+
+/// K-steps of one prefetch burst: every `L2_BURST` steps each thread asks L2 for its 128-byte line of the next burst's 512 bytes of each
+/// of its two weight rows, and half a burst later one line of the row's scale words. Measured on the RTX 5090 at the Glimmer arms
+/// (m = 16): a longer burst (1 or 2 KB) or one bulk request a row is no faster, a lead of 16 or 32 steps loses part of the gain.
+const L2_BURST: usize = 8;
+/// Words a row's code plane advances over [`L2_BURST`] steps, and the scale plane over half of them.
+const L2_WORDS: usize = HALVES * 8 * L2_BURST;
+const L2_SCALE_WORDS: usize = HALVES * L2_BURST / 2;
+
+/// A hint that the 128-byte line holding `p` is wanted in L2: it reads nothing into registers and changes no value.
+///
+/// # Safety
+/// `p` addresses a byte of a live global allocation.
+#[inline(always)]
+unsafe fn l2_line(p: *const u32) {
+    // SAFETY: a prefetch hint at a mapped global address (this fn's contract); it writes no register.
+    unsafe {
+        ptx_asm!("prefetch.global.L2 [%0];", in("l") crate::cores::global_addr(p));
+    }
+}
 
 #[inline(always)]
 fn mma(c: [f32; 4], a: [u32; 4], b: [u32; 2], sa: u32, sb: u32) -> [f32; 4] {
@@ -700,7 +727,9 @@ const _: () = {
 /// row `$wrow` (shared row `$sr`) and, for `$sr < 64`, of activation column
 /// `$col`. One group, empty for a step past the last. `$full` (a literal)
 /// says every step below `$steps` has both halves, so only the step itself
-/// is checked.
+/// is checked. `$l2` (a literal) turns on the `prefetch.global.L2` hints for
+/// the next burst's weight and scale lines (every address inside a row this
+/// walk copies one burst later).
 macro_rules! nvfp4_copy {
     (
         $full:literal,
@@ -713,7 +742,7 @@ macro_rules! nvfp4_copy {
             $cq:ident
         ),
         (($we:ident, $wrow:ident), ($ae:ident, $col:ident)),
-        ($steps:ident, $sr:ident, $half:ident, $bc:expr),
+        ($steps:ident, $sr:ident, $half:ident, $bc:expr, $l2:literal),
         ($wp:ident, $bp:ident, $sp:ident)
     ) => {{
         let s: usize = $s;
@@ -724,23 +753,37 @@ macro_rules! nvfp4_copy {
                 // words into the step's.
                 let at = HALVES * s * 8 + 4 * $cq;
                 // SAFETY: the weight row's aligned chunk of step s is in the checked plane (K divides
-                // 64, the chunk's half is below steps); cr < 64 and cq < 4 put the destination, this
-                // thread's own aligned four-word chunk, inside row cr of stage st of W, read by no
-                // other thread before the barrier after the wait that completes it.
+                // 64, the chunk's half is below steps).
+                let src0 = unsafe { $wq0.as_ptr().add($wr0 * $steps * 8 + at) };
+                // SAFETY: cr < 64 and cq < 4 put the destination, this thread's own aligned four-word
+                // chunk, inside row cr of stage st of W, read by no other thread before the barrier
+                // after the wait that completes it.
                 unsafe {
                     cuda_device::async_copy::cp_async_cg_16(
                         $wp.add(st * W_STAGE + chunk($cr, $cq)),
-                        $wq0.as_ptr().add($wr0 * $steps * 8 + at),
+                        src0,
                     )
                 };
-                // SAFETY: wr1's aligned chunk is within its checked plane; st < STAGES, cr < 64 and
-                // cq < 4 select unique words in row cr + 64, read only after the copy wait and barrier.
+                // SAFETY: wr1's aligned chunk is within its checked plane.
+                let src1 = unsafe { $wq1.as_ptr().add($wr1 * $steps * 8 + at) };
+                // SAFETY: st < STAGES, cr < 64 and cq < 4 select unique words in row cr + 64, read only
+                // after the copy wait and barrier.
                 unsafe {
                     cuda_device::async_copy::cp_async_cg_16(
                         $wp.add(st * W_STAGE + chunk($cr + 64, $cq)),
-                        $wq1.as_ptr().add($wr1 * $steps * 8 + at),
+                        src1,
                     )
                 };
+                // With `$l2`, every L2_BURST steps ask L2 for the next burst's line of this thread's two weight rows (the copies'
+                // own addresses a burst on), one burst ahead of the copies that read it. The fused gate-up walk leaves it off: its
+                // epilogue's registers leave no room for it (a spill).
+                if $l2 && s % L2_BURST == 0 && at + L2_WORDS + 28 * $cq < $steps * 8 {
+                    // SAFETY: a prefetch hint at the line chunk cq of the next burst starts, inside the two rows of the checked planes.
+                    unsafe {
+                        l2_line(src0.add(L2_WORDS + 28 * $cq));
+                        l2_line(src1.add(L2_WORDS + 28 * $cq));
+                    }
+                }
                 if $cr < $bc {
                     // SAFETY: acol is a live column whose aligned chunk of step s is in the plane;
                     // cr < bc <= 64 and cq < 4 put the destination, this thread's own aligned
@@ -756,14 +799,20 @@ macro_rules! nvfp4_copy {
             }
             let k = HALVES * s + $half;
             if $full || k < $steps {
-                // SAFETY: the weight row's scale word of step k is in the plane; this thread owns
-                // that half's word of the row in stage st.
+                // SAFETY: the weight row's scale word of step k is in the plane.
+                let src = unsafe { $we.as_ptr().add($wrow * $steps + k) };
+                // SAFETY: this thread owns that half's word of the row in stage st.
                 unsafe {
                     cuda_device::async_copy::cp_async_ca_4(
                         $sp.add(st * S_STAGE + $half * S_HALF + $sr),
-                        $we.as_ptr().add($wrow * $steps + k),
+                        src,
                     )
                 };
+                // Half a burst on, the line the next burst's scale words start in (the copy's own address HALVES * L2_BURST / 2 words on).
+                if $l2 && $half == 0 && s % L2_BURST == L2_BURST / 2 && k + L2_SCALE_WORDS < $steps {
+                    // SAFETY: a prefetch hint at the next burst's first scale word, inside the row's checked plane.
+                    unsafe { l2_line(src.add(L2_SCALE_WORDS)) };
+                }
                 if $sr < 64 {
                     // SAFETY: the live column's scale word of step k is in the plane; this thread
                     // owns that half's word of the column in stage st.
@@ -799,7 +848,7 @@ macro_rules! nvfp4_walk {
         $full:literal,
         $codes:tt,
         $scales:tt,
-        ($steps:ident, $sr:ident, $half:ident, $bc:expr),
+        ($steps:ident, $sr:ident, $half:ident, $bc:expr, $l2:literal),
         ($wp:ident, $bp:ident, $sp:ident, $h:ident),
         $body:block
     ) => {{
@@ -808,7 +857,7 @@ macro_rules! nvfp4_walk {
             (0, 0),
             $codes,
             $scales,
-            ($steps, $sr, $half, $bc),
+            ($steps, $sr, $half, $bc, $l2),
             ($wp, $bp, $sp)
         );
         nvfp4_copy!(
@@ -816,7 +865,7 @@ macro_rules! nvfp4_walk {
             (1, 1),
             $codes,
             $scales,
-            ($steps, $sr, $half, $bc),
+            ($steps, $sr, $half, $bc, $l2),
             ($wp, $bp, $sp)
         );
         // The stage this step reads, and the one its copies of step + 2 fill.
@@ -845,7 +894,7 @@ macro_rules! nvfp4_walk {
                 (step + 2, fill),
                 $codes,
                 $scales,
-                ($steps, $sr, $half, $bc),
+                ($steps, $sr, $half, $bc, $l2),
                 ($wp, $bp, $sp)
             );
             let ($wp, $bp) = (ws, bs);
@@ -1335,7 +1384,7 @@ mod native {
     )]
     #[kernel]
     #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (104, 38048))]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (168, 38112))]
     pub fn swiglu_nvfp4_32(
         g: &[f32],
         u: &[f32],
@@ -1352,7 +1401,36 @@ mod native {
         fault: crate::fault::FaultSink,
     ) {
         fused_swiglu(
-            g, u, code, limit, k, write_q8, q, d, sums, out, scales, global, fault,
+            g, u, code, limit, k, write_q8, 8, q, d, sums, out, scales, global, fault,
+        );
+    }
+
+    /// `swiglu_nvfp4_32` with a 768-thread block a column: the few columns of a decode or verify batch leave most of the card idle
+    /// under 256-thread blocks, whose loops over the column's K are the launch's wall.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(768, 1)]
+    #[launch_contract(domain = 1, block = (768, 1, 1), dynamic_shared_range = (168, 38112))]
+    pub fn swiglu_nvfp4_32_wide(
+        g: &[f32],
+        u: &[f32],
+        code: u32,
+        limit: f32,
+        k: u32,
+        write_q8: bool,
+        q: DisjointSlice<u32>,
+        d: DisjointSlice<f32>,
+        sums: DisjointSlice<i32>,
+        out: DisjointSlice<u32>,
+        scales: DisjointSlice<u32>,
+        global: DisjointSlice<f32>,
+        fault: crate::fault::FaultSink,
+    ) {
+        fused_swiglu(
+            g, u, code, limit, k, write_q8, 24, q, d, sums, out, scales, global, fault,
         );
     }
 
@@ -1362,7 +1440,7 @@ mod native {
     )]
     #[kernel]
     #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (104, 38048))]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (168, 38112))]
     pub fn swiglu_nvfp4_32_sel(
         g: &[f32],
         u: &[f32],
@@ -1390,7 +1468,7 @@ mod native {
             return;
         }
         fused_swiglu(
-            g, u, code, limit, k, true, q, d, sums, out, scales, global, fault,
+            g, u, code, limit, k, true, 8, q, d, sums, out, scales, global, fault,
         );
     }
 
@@ -1643,7 +1721,7 @@ mod native {
                     $full,
                     ((wq, wr0), (wq, wr1), (aq, acol), cr, cq),
                     ((we, wr), (ae, col)),
-                    (steps, sr, half, live_rows($live)),
+                    (steps, sr, half, live_rows($live), true),
                     (wp, bp, sp, h),
                     {
                         if $full || row < rows {
@@ -1843,7 +1921,7 @@ mod native {
                     $full,
                     ((gq, crow), (uq, crow), (aq, acol), cr, cq),
                     ((we, wrow), (ae, col)),
-                    (steps, sr, half, live_rows($live)),
+                    (steps, sr, half, live_rows($live), false),
                     (wp, bp, sp, h),
                     {
                         if $live <= 4 && wc != 0 {
@@ -2540,6 +2618,57 @@ mod native {
     }
 }
 
+/// Launch `swiglu_nvfp4_32_wide` for up to [`WIDE_SWIGLU_COLS`] columns and `swiglu_nvfp4_32` past them: one argument list, the block
+/// width of each.
+macro_rules! launch_swiglu {
+    (
+        $module:expr, $stream:expr, $cols:expr, $shared:expr,
+        ($g:expr, $u:expr, $code:expr, $limit:expr, $k:expr, $write_q8:expr),
+        ($act:ident, $out:ident), $fault:expr
+    ) => {{
+        if $cols <= WIDE_SWIGLU_COLS {
+            let prep =
+                $module.prepare_swiglu_nvfp4_32_wide(LaunchConfig1D::new($cols, 768, $shared))?;
+            $module.swiglu_nvfp4_32_wide(
+                $stream,
+                &prep,
+                $g,
+                $u,
+                $code,
+                $limit,
+                $k,
+                $write_q8,
+                &mut $act.q,
+                &mut $act.d,
+                &mut $act.s,
+                &mut $out.q,
+                &mut $out.e,
+                &mut $out.scale,
+                $fault,
+            )?;
+        } else {
+            let prep = $module.prepare_swiglu_nvfp4_32(LaunchConfig1D::new($cols, 256, $shared))?;
+            $module.swiglu_nvfp4_32(
+                $stream,
+                &prep,
+                $g,
+                $u,
+                $code,
+                $limit,
+                $k,
+                $write_q8,
+                &mut $act.q,
+                &mut $act.d,
+                &mut $act.s,
+                &mut $out.q,
+                &mut $out.e,
+                &mut $out.scale,
+                $fault,
+            )?;
+        }
+    }};
+}
+
 pub(super) struct Kernels {
     module: native::LoadedModule,
 }
@@ -2637,30 +2766,19 @@ impl Kernels {
     ) -> Result<(), GpuError> {
         let k = crate::launch_u32("NVFP4 activation", "k", act.k)?;
         let shared = act_shared_bytes(k);
-        let prep = self
-            .module
-            .prepare_swiglu_nvfp4_32(LaunchConfig1D::new(cols, 256, shared))?;
         let out = act
             .native
             .as_mut()
             .ok_or_else(|| GpuError::shape("NVFP4 activation", "native scratch required"))?;
-        self.module.swiglu_nvfp4_32(
+        launch_swiglu!(
+            self.module,
             stream,
-            &prep,
-            x,
-            x,
-            u32::MAX,
-            0.0,
-            k,
-            act.q8_required,
-            &mut act.q,
-            &mut act.d,
-            &mut act.s,
-            &mut out.q,
-            &mut out.e,
-            &mut out.scale,
-            fault,
-        )?;
+            cols,
+            shared,
+            (x, x, u32::MAX, 0.0, k, act.q8_required),
+            (act, out),
+            fault
+        );
         Ok(())
     }
 
@@ -2717,24 +2835,15 @@ impl Kernels {
                 fault,
             )?;
         } else {
-            let prep = self.module.prepare_swiglu_nvfp4_32(config)?;
-            self.module.swiglu_nvfp4_32(
+            launch_swiglu!(
+                self.module,
                 stream,
-                &prep,
-                g,
-                u,
-                code,
-                limit,
-                k,
-                true,
-                &mut act.q,
-                &mut act.d,
-                &mut act.s,
-                &mut out.q,
-                &mut out.e,
-                &mut out.scale,
-                fault,
-            )?;
+                cols,
+                shared,
+                (g, u, code, limit, k, true),
+                (act, out),
+                fault
+            );
         }
         Ok(())
     }
@@ -3024,8 +3133,11 @@ mod tests {
         let kernels = Gemm32Kernels::load(gpu.context())?;
         let sink = gpu.unlabelled_sink();
         let bits = |xs: Vec<f32>| xs.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-        let cols = 7;
-        for k in [64, 128, 192, 448, 2560, crate::tensor::Q8ACT_MAX_K] {
+        // 8 columns run the 768-thread entry (`swiglu_nvfp4_32_wide`), 65 the 256-thread one: both against the two-launch reference.
+        for (k, cols) in [64, 128, 192, 448, 2560, crate::tensor::Q8ACT_MAX_K]
+            .into_iter()
+            .flat_map(|k| [(k, 8), (k, WIDE_SWIGLU_COLS as usize + 1)])
+        {
             let values: Vec<f32> = (0..cols * k)
                 .map(|i| match i / k {
                     0 => 0.0,
@@ -3046,6 +3158,8 @@ mod tests {
                         }
                     }
                     5 => f32::MAX * ((i % 3) as f32 - 1.0),
+                    // The column's largest block is its last, in the highest warp of a wide block.
+                    7 => 1.0 + (i % k) as f32 / k as f32,
                     _ => ((i % 31) as f32 - 15.0) * 2.0f32.powi(-120),
                 })
                 .collect();

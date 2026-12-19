@@ -1,0 +1,25 @@
+# Does the scale-line prefetch, issued half a burst after the weight lines, keep the MLP unit at its 182 us without a spill?
+# Sittings of the unit (graph_us_mean of nvfp4_glim_mlp_fp4_m16, RTX 5090, m = 16): the walk with the weight lines and the two scale lines
+# in one burst, 1024-thread glue: 182.0 us (gate arm 53.4, down arm 70.8, head 647.8), spill 32 B in gemm_nvfp4_mma(_bf16); the walk with the
+# weight lines alone: 193.0 / 191.3 / 190.9 us with 512 / 768 / 1024-thread glue (gate 52.7, down 68.9, head 590.9), spill 0. So the
+# glue's block width is not the term (three widths read within 2 us); the scale lines are: 9 us of the unit, which the isolated gate,
+# down and head arms do not show (they read the lines as a loss of 0.7, 2.0 and 57 us). This sitting moves the scale lines to s % 8 == 4,
+# half a burst from the weight lines, so their addresses are not live with the weight lines' two. The first scan of that (both lines of the
+# burst's scale words) read spill 16 B / jit_local 8 B in the product entries, and so did one scale line issued on its own; this build
+# derives every prefetch address from the copy's own source pointer (src + 128 + 28 cq words for the weight lines, src + 8 for the scale
+# line), so no address of its own is live.
+# Prediction. Scan: the product entries spill 0 (their V1 scan had 0 without the lines, 32 B with them issued together; the stagger
+# shortens the live range by half a burst). Unit: 180..184 us (182.0 +- the sittings' 1.3 %) if the lines keep what they bought, 189..192 if
+# the stagger lost it (as the 190.9 read).
+kind: profile
+question: does the staggered scale-line prefetch hold the MLP unit at 182 us with the product entries at spill 0?
+term: graph_us_mean of nvfp4_glim_mlp_fp4_m16 in one process, gate_nvfp4 --bench-kernels --bench-arm nvfp4_glim, RTX 5090 sm_120a, one lease
+unit: us
+predict: 180..184
+condition: one lease on the 5090 with no other compute process (the witness block's gpu-apps line; a run with one is read as [other-busy]
+  and not judged); the untimed --bench-check passed on this binary; the scan of this binary reads spill 0 and jit_local 0 for
+  gemm_nvfp4_mma, gemm_nvfp4_mma_bf16, gate_up_nvfp4_mma and swiglu_nvfp4_32_wide (read: yes, before the run)
+decide-in: 180..184: the lines bought the unit's 9 us at spill 0; the tree keeps this walk
+decide-below: below 180: keep as in; the gate and down arms say where it came from
+decide-above: above 184: the walk keeps its spill-free prefetch (the unit reads what it reads; the two earlier reads are 186.7 for one
+  staggered scale line at spill 16 B and 191.3 for the weight lines alone) and the report states the unit as measured, over the 185 target

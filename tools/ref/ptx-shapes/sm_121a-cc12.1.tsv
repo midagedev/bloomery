@@ -223,6 +223,7 @@ generate_ds41 fp8_b128_tile_gemm 0 0
 generate_ds41 gap_coop 0 0
 generate_ds41 gap_coop_sync 0 0
 generate_ds41 gap_plain 0 0
+# PIN(2026-12-19): gate_up_nvfp4_mma's PTX moved (G4b: the shared walk macro takes an L2-prefetch switch, off here); 0/0 is the sm_120a scan's, not yet scanned on sm_121a (the walk sat at 16 B spill / 8 B jit_local in earlier forms: scan on GB10 before trusting this row).
 generate_ds41 gate_up_nvfp4_mma 0 0
 generate_ds41 gate_up_swiglu_q3k 0 0
 generate_ds41 gather_pairs 0 0
@@ -265,9 +266,11 @@ generate_ds41 gemm_iq4nl_bf16 0 0
 generate_ds41 gemm_iq4xs 0 0
 # PIN(2026-11-01): each new gemm_*_bf16 entry is its F32 entry's body with the BF16 store, pinned at that entry's values until a scan on this table's arch and capability.
 generate_ds41 gemm_iq4xs_bf16 0 0
+# PIN(2026-12-19): gemm_nvfp4_mma's PTX moved (G4b: L2 prefetch of the next weight burst); 0/0 is the sm_120a scan's, not yet scanned on sm_121a (the walk sat at 16 B spill / 8 B jit_local in earlier forms: scan on GB10 before trusting this row).
 generate_ds41 gemm_nvfp4_mma 0 0
 # PIN(2026-10-28): gemm_nvfp4_mma_bf16, a new entry: 0 spill and 0 JIT local bytes
 # (sm_121a ptxas 13.3.73, cc 12.1 JIT on GB10 driver 595.84, gate-ptx-spill).
+# PIN(2026-12-19): gemm_nvfp4_mma_bf16's PTX moved (G4b: L2 prefetch of the next weight burst); 0/0 is the sm_120a scan's, not yet scanned on sm_121a (the walk sat at 16 B spill / 8 B jit_local in earlier forms: scan on GB10 before trusting this row).
 generate_ds41 gemm_nvfp4_mma_bf16 0 0
 # PIN(2026-10-23): ptxas and the cc 12.1 JIT on GB10, driver 595.84, CUDA 13.3.1. The bytes over 32 and 16 are the exact walk's, which runs only for a tile whose F32 walk leaves the F32 range: the same scan at sm_121a with that walk compiled out holds 32 and 16.
 # PIN(2026-10-24): staged NVFP4 weights: 64 spill bytes at sm_121a (ptxas 13.3.73),
@@ -661,8 +664,12 @@ generate_ds41 situ_rows 0 0
 generate_ds41 softplus_rows 0 0
 generate_ds41 swiglu 0 0
 generate_ds41 swiglu_act_quant32 0 0
+# PIN(2026-12-19): swiglu_nvfp4_32's PTX moved (G4b: the shared glue body takes a runtime warp count); 0/0 is the sm_120a scan's, not yet scanned on sm_121a (the walk sat at 16 B spill / 8 B jit_local in earlier forms: scan on GB10 before trusting this row).
 generate_ds41 swiglu_nvfp4_32 0 0
+# PIN(2026-12-19): swiglu_nvfp4_32_sel's PTX moved (G4b: the shared glue body takes a runtime warp count); 0/0 is the sm_120a scan's, not yet scanned on sm_121a (the walk sat at 16 B spill / 8 B jit_local in earlier forms: scan on GB10 before trusting this row).
 generate_ds41 swiglu_nvfp4_32_sel 0 0
+# PIN(2026-12-19): swiglu_nvfp4_32_wide is new; the strict 0/0 is the sm_120a scan's (768 threads, 70 registers, spill 0, jit_local 0), not yet scanned on sm_121a.
+generate_ds41 swiglu_nvfp4_32_wide 0 0
 generate_ds41 swiglu_quant32 0 0
 generate_ds41 swiglu_quant32_sel 0 0
 # PIN(2026-11-25): tier_copy_spans at 0/0, scanned on the GB10 (sm_121a, cc 12.1, driver 580.178.04, ptxas 13.3.73) by tools/ptx-spill-check.sh.

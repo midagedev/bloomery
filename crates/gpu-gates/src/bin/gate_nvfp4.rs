@@ -131,10 +131,14 @@
 //! (`bench op=nvfp4_sel_gate_up`, `bench op=nvfp4_sel_down`), through
 //! `shared/bench.rs`'s burst and replay, timed by `tools/ref/time-gate.sh`
 //! under the lease; `--bench-arm <op>` keeps the arms whose name starts with
-//! `<op>` (`nvfp4` is all four). Nothing there asserts on a result.
+//! `<op>` (`nvfp4_glim` is the Glimmer-sized dense arms of
+//! `shared/bench_glimmer.rs`, which `--bench-check` runs once untimed and
+//! judges). Nothing else there asserts on a result.
 
 #[path = "shared/bench.rs"]
 mod bench_arm;
+#[path = "shared/bench_glimmer.rs"]
+mod bench_glimmer;
 
 fn main() -> std::process::ExitCode {
     bloomery_gpu_gates::exit_with("gate_nvfp4", gate::run())
@@ -334,12 +338,16 @@ mod gate {
                 SHAPES
                     .iter()
                     .map(|s| format!("nvfp4_{}", s.rows))
-                    .chain(bench::ROUTED_ARMS.into_iter().map(str::to_owned)),
+                    .chain(bench::ROUTED_ARMS.into_iter().map(str::to_owned))
+                    .chain(crate::bench_glimmer::ARMS.into_iter().map(str::to_owned)),
             )?
         } else {
             None
         };
         let gpu = Gpu::new()?;
+        if std::env::args().any(|a| a == "--bench-check") {
+            return crate::bench_glimmer::check(&gpu);
+        }
         if bench {
             return bench::run(&gpu, only.as_deref());
         }
@@ -2183,7 +2191,8 @@ mod gate {
                         as u64;
                 print_arm(&op, rows, bytes, g.node_count(), eager, graph);
             }
-            routed(gpu, only)
+            routed(gpu, only)?;
+            crate::bench_glimmer::run(gpu, only)
         }
     }
 }
