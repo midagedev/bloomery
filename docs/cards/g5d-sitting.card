@@ -1,0 +1,19 @@
+# Round g5d's sitting: Muse Glimmer 1.5 drafted (Meta's DFlash2 draft) against plain, both targets, the three museinf
+# prompts, n=512, after the round's verify change: the attention's q, output gate, k and v as one tensor-core launch
+# at the verify's columns on NVFP4 (63.5 us a layer against the four gemvs' 104, nsys) and Q4_K's k and v on the
+# tensor-core entry (7.5 us against 15.7). Paper [derived from the G5c sitting and the g5d-mma2 tables]: the NVFP4
+# round 26.1..26.5 ms less 2.1 is 23.9..24.4 (code prompt), drafted 156.9 -> ~170 tok/s; the Q4_K round 26.9..27.4
+# less 0.85 is ~26.3; plain unchanged (the step's graph is untouched).
+kind: profile
+question: what drafted rate and round does the round's verify change give on both targets against the plain step
+  and against muse-inference's bar?
+term: NVFP4 served drafted round time at the code prompt (gate_glimmer_dflash --draft split T_round), n=512,
+  RTX 5090 sm_120a; every cell's drafted and plain tok/s beside it
+unit: ms
+predict: 23.5..25.0
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no compute process on the card at
+  start and end (witness lines), the binary built before the lease, two runs a cell
+decide-in: report the table against the bar; the draft (5.9..7.3 ms, Q8_0 weights) and the verify MLP's form are
+  the next round's terms
+decide-below: under 23.5: the verify gained more than the paper; read the split before naming the next lever
+decide-above: over 25.0: the quad's gain did not reach the served round; read the served verify's split first

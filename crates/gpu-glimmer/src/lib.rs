@@ -18,7 +18,8 @@ mod wide;
 
 pub use body::{
     GlimmerBody, GlimmerModel, StepInput, Tap, TapKind, attention_narrow_held,
-    attention_take_arm_sites, rows_wide, set_attention_narrow, set_rows_exact, set_taps, take_taps,
+    attention_take_arm_sites, pass_take_arm_sites, rows_wide, set_attention_narrow, set_rows_exact,
+    set_taps, take_taps,
 };
 pub use pass::{PASS_ROWS, attach as attach_pass, pass_bytes, prompt_tapped, unit_rows};
 pub use prefill::{PrefillMode, prefill_inputs, prefill_mode, prompt, prompt_steps};

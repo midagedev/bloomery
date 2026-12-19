@@ -712,6 +712,16 @@ pub fn attention_take_arm_sites(m: &mut GlimmerModel) -> Result<ArmSites, GpuErr
     Ok(body.step.attention.take_arm_sites())
 }
 
+/// The attention projection launches the load's prompt pass enqueued since the last call (its units and the verifies,
+/// which walk the pass's scratch), by arm, and zero them: all zero on a load without the pass.
+pub fn pass_take_arm_sites(m: &mut GlimmerModel) -> Result<ArmSites, GpuError> {
+    let (_, _, body) = m.body_parts(WHAT)?;
+    Ok(body
+        .pass
+        .as_mut()
+        .map_or_else(ArmSites::default, |p| p.b.attention.take_arm_sites()))
+}
+
 /// Arm or disarm the taps of a loaded body, under eager steps (a capture then carries them): the
 /// embedding norm's and each layer's output rows, and the attention's, the block's and the join's
 /// at the layers `optional` names, from position `from` on. Each tap waits for the stream, so

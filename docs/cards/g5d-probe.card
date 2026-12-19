@@ -1,0 +1,27 @@
+# Round g5d: where a served drafted Glimmer round's verify goes, per kernel class, after G3d and G5c (code prompt,
+# n=256, depth 215..471). Paper [derived from the G5c split and the shapes]: a layer reads 272.2 MB of weights
+# (q, gate, o 15.33 MB each, k and v 0.96, gate, up and down 74.76 at 4.5 bits), 14.15 GB over 52 layers, 7.9 ms at
+# 1.79 TB/s. G5c read the NVFP4 verify as MLP 9.9 (W4A4 GEMM, 1.18 TB/s) + attention projections 6.8 (the by-name
+# gemv at 8 columns, 47.9 MB a layer at 0.37 TB/s: each lane reloads the 8 columns' words for every unit, 16 bytes
+# of activation per weight byte, and k and v run 32 blocks) + head 0.76 + glue 2.1; Q4_K verify 20.1 with every
+# site on the q4k 8-column gemv (gate 67, down and o 57 mean, q 20, k 16 us at G5b).
+kind: profile
+question: what share of a served drafted round's verify graph do the attention projections take on the NVFP4
+  folder, and how do the MLP, head and glue split the rest on both targets, so each verify lever is priced
+  before it is built?
+term: attention projection kernel time a round in the verify graph (q, output gate, k, v and o sites at 8
+  columns), NVFP4 folder target with Meta's DFlash2 draft, code prompt (215 ids, chat template), served arms,
+  n=256, nsys of gate_glimmer_dflash --draft, RTX 5090 sm_120a; the Q4_K target's table beside it
+unit: ms
+predict: 5.8..7.6
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no compute process on the card at
+  start and end (witness lines, ComfyUI down), the binary built before the lease; the trace holds at least 20
+  drafted rounds (segments of 20 or more kernels between two verify-graph launches) and the analysis is the
+  round's nsys_rounds.py on the box's export
+decide-in: build the 8-column tensor-core product (int8 mma over the FP4 codes against the q8_1 columns, one
+  weight read for all columns, activation fragments shared by 16 rows) for the attention's sites first and
+  price the MLP's arm against the W4A4 GEMM's measured time
+decide-below: under 5.8: the attention projections are not the verify's largest term; take the MLP and the
+  Q4_K MLP (8-column mma) first, and read the glue and head rows before any attention kernel
+decide-above: over 7.6: the graph has a term the G5c split did not price (depth cost of the flash rows or
+  gaps); read the table's top rows before building anything

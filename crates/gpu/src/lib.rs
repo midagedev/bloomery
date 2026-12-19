@@ -843,6 +843,12 @@ mod chain_error_tests {
 /// kernel that writes q8_1 activations reaches it, so their bytes agree by
 /// construction rather than by inspection.
 ///
+/// The most rows a Q4_K weight has where its two to eight columns take the tensor-core entry
+/// (`q4k_gemv_mma`, 16 rows a block, every value the m-column entry's): [measured, RTX 5090, 8
+/// columns, Glimmer] k and v (256 rows) 7.5 us against the m-column entry's 15.7, q (4,096 rows)
+/// 21.1 against 20.0, the FFN's gate (19,968 rows) 75.7 against 67.7.
+pub const Q4K_MMA_MAX_ROWS: usize = 1024;
+
 /// Lives outside the `#[cuda_module]` for the reason `cores` does: a
 /// device-callable body. It is not in `cores` because its stores need the
 /// module's `DisjointSlice` outputs, which no core takes.
@@ -1453,7 +1459,11 @@ pub(crate) unsafe fn q6k_gemv_walk<const PREFETCH: bool>(
 #[cuda_module]
 mod kernels {
     use super::*;
-    use crate::cores::{l2_prefetch, q3k_row_dot, q3k_row_dot_1col, q4k_row_dot, q4k_row_dot_1col};
+    use crate::cores::{
+        MMA_TILE_PITCH, MMA_TILE_ROWS, l2_prefetch, q3k_row_dot, q3k_row_dot_1col, q4k_mma_tile,
+        q4k_row_dot, q4k_row_dot_1col,
+    };
+    use cuda_device::SharedArray;
 
     // Q3_K packing recap (decode verified against ggml's
     // `dequantize_row_q3_K` in the round-1 kernel at 1e-7):
@@ -1769,6 +1779,60 @@ mod kernels {
             unsafe {
                 *y.get_unchecked_mut(row) = s0;
             }
+        }
+    }
+
+    /// [`q4k_gemv_mcol`] on the tensor cores: 16 rows a block (`cores::q4k_mma_tile`), every value
+    /// the m-column entry's bit for bit, at 2 to 8 columns. The weight is read once for every
+    /// column in 8-byte pieces a lane, and the columns' words once for the block's 16 rows, where the
+    /// m-column entry has each of its eight rows' lanes reload them.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w.len() >= n_rows * 36 * n_sb,
+            q.len() >= m_cols * 256 * iters,
+            s8.len() >= m_cols * 8 * n_sb,
+            d8.len() >= m_cols * 2 * n_sb,
+            y.len() >= n_rows * m_cols,
+            4 * iters >= n_sb,
+            m_cols >= 1,
+            m_cols <= 8
+        )
+    )]
+    pub fn q4k_gemv_mma(
+        w: &[u32],
+        q: &[u32],
+        s8: &[i32],
+        d8: &[f32],
+        n_rows: u32,
+        m_cols: u32,
+        n_sb: u32,
+        iters: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut PART: SharedArray<f32, { 32 * MMA_TILE_PITCH }> = SharedArray::UNINIT;
+        // SAFETY: PART is this block's own shared allocation; the raw form reaches it without a
+        // reference to a `static mut`.
+        let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
+        let row0 = thread::blockIdx_x() as usize * MMA_TILE_ROWS;
+        // SAFETY: the launch contract is the tile's; the host checks the weight's and the columns'
+        // 16-byte alignment, and every thread of the block passes the block's row0.
+        unsafe {
+            q4k_mma_tile(
+                (w, n_rows as usize, row0),
+                (q, s8, d8),
+                (m_cols as usize, n_sb as usize, iters as usize),
+                part,
+                &mut y,
+                thread::threadIdx_x() as usize,
+            );
         }
     }
 
@@ -3735,6 +3799,22 @@ impl Gpu {
         Ok(())
     }
 
+    /// Whether [`Gpu::enqueue_gemv_q4k_on`]'s two to eight columns take the tensor-core entry
+    /// (`q4k_gemv_mma`): a weight of at most [`Q4K_MMA_MAX_ROWS`] rows, whose m-column grid of
+    /// eight rows a block leaves the card's SMs idle, and the weight's, the columns' words' and
+    /// their sums' bases 16-byte aligned, for the tile's wide loads. Elsewhere the m-column entry
+    /// runs, the same bits.
+    fn q4k_mma_fits(&self, w: &DeviceTensor<u32>, act: &Q8Act) -> bool {
+        w.rows() <= Q4K_MMA_MAX_ROWS
+            && [
+                w.buf().cu_deviceptr(),
+                act.q4.cu_deviceptr(),
+                act.s8.cu_deviceptr(),
+            ]
+            .iter()
+            .all(|a| a.is_multiple_of(16))
+    }
+
     /// Enqueue `y = w · act` for a Q4_K weight of `w.rows()` rows — 36 u32
     /// words per super-block, `36 * n_sb` per row — against the quantized
     /// activations in `act`, which supply K. `y` holds `rows * m` f32,
@@ -3813,6 +3893,24 @@ impl Gpu {
                     y,
                 )?;
             }
+        } else if self.q4k_mma_fits(w, act) {
+            // The tensor-core entry, each value the m-column entry's bit for bit.
+            let m = launch_u32(what, "m", m)?;
+            let cfg = LaunchConfig1D::new(n_rows.div_ceil(cores::MMA_TILE_ROWS as u32), 256, 0);
+            let prep = self.module.prepare_q4k_gemv_mma(cfg)?;
+            self.module.q4k_gemv_mma(
+                stream,
+                &prep,
+                w.buf(),
+                &act.q4,
+                &act.s8,
+                &act.d8,
+                n_rows,
+                m,
+                n_sb,
+                n_sb.div_ceil(4),
+                y,
+            )?;
         } else {
             let m = launch_u32(what, "m", m)?;
             let prep = self.module.prepare_q4k_gemv_mcol(cfg)?;
@@ -4527,4 +4625,128 @@ pub(crate) fn current_mem_info() -> Result<(usize, usize), GpuError> {
     let rc = unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) };
     graph::cu(rc, "cuMemGetInfo")?;
     Ok((free, total))
+}
+
+#[cfg(test)]
+mod q4k_mma_tests {
+    use super::{Gpu, cores};
+    use crate::tensor::{DeviceTensor, Q8Act};
+    use crate::test_gguf::Rng;
+    use cuda_core::{DeviceBuffer, LaunchConfig1D};
+
+    /// Random Q4_K rows: finite positive `d` and `dmin` halves, every scale and nibble byte drawn.
+    fn q4k_words(rows: usize, n_sb: usize, rng: &mut Rng) -> Vec<u32> {
+        let mut words = Vec::with_capacity(rows * 36 * n_sb);
+        for _ in 0..rows * n_sb {
+            let d = 0x2000 + rng.below(0x0c00) as u32;
+            let dmin = 0x1c00 + rng.below(0x0c00) as u32;
+            words.push(d | (dmin << 16));
+            for _ in 0..35 {
+                words.push(rng.next() as u32);
+            }
+        }
+        words
+    }
+
+    /// The tensor-core entry is the m-column entry, every value's bits, at two to eight columns:
+    /// Glimmer's attention and FFN shapes (k and v, q, the FFN's down at 78 super-blocks, whose
+    /// last iteration holds two), rows off the tile's sixteen and one to five super-blocks a row.
+    /// The route fires where it should: [`Gpu::enqueue_gemv_q4k_on`] takes the tensor-core entry at
+    /// up to [`super::Q4K_MMA_MAX_ROWS`] rows and the m-column entry above, the same bits either
+    /// way. Mutants: a sub-block's nibble shift is its sibling's; the split of a pair's first term
+    /// is dropped.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_q4k_mma_entry_is_the_mcol_entry_bit_for_bit() {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let mut rng = Rng(0x0d4c_3a11_7e5e_a5ed);
+        for (rows, n_sb, ms) in [
+            (256usize, 26usize, &[2usize, 8][..]),
+            (4096, 26, &[3, 8]),
+            (6656, 78, &[8]),
+            (100, 1, &[2, 5, 8]),
+            (37, 2, &[7]),
+            (16, 3, &[4]),
+            (300, 5, &[2, 8]),
+        ] {
+            let k = 256 * n_sb;
+            let words = q4k_words(rows, n_sb, &mut rng);
+            let w = DeviceTensor::upload(stream, &words, rows, 36 * n_sb).expect("weight");
+            for &m in ms {
+                let x: Vec<f32> = (0..m * k).map(|_| rng.uni(-3.0, 3.0)).collect();
+                let x = DeviceBuffer::from_host(stream, &x).expect("activation rows");
+                let mut act = Q8Act::with_k(stream, m, k).expect("q8_1 form");
+                gpu.enqueue_quantize_q8_1_on(stream, &x, &mut act, gpu.unlabelled_sink())
+                    .expect("quantize");
+                assert_eq!(
+                    gpu.q4k_mma_fits(&w, &act),
+                    rows <= super::Q4K_MMA_MAX_ROWS,
+                    "{rows}x{k}: the tensor-core route"
+                );
+                let mut got = DeviceBuffer::<f32>::zeroed(stream, rows * m).expect("output");
+                let mut want = DeviceBuffer::<f32>::zeroed(stream, rows * m).expect("reference");
+                let mut routed = DeviceBuffer::<f32>::zeroed(stream, rows * m).expect("routed");
+                gpu.enqueue_gemv_q4k_on(stream, &w, &act, &mut routed)
+                    .expect("the routed launch");
+                let cfg = LaunchConfig1D::new(rows.div_ceil(cores::MMA_TILE_ROWS) as u32, 256, 0);
+                let prep = gpu.module.prepare_q4k_gemv_mma(cfg).expect("mma entry");
+                gpu.module
+                    .q4k_gemv_mma(
+                        stream,
+                        &prep,
+                        w.buf(),
+                        &act.q4,
+                        &act.s8,
+                        &act.d8,
+                        rows as u32,
+                        m as u32,
+                        n_sb as u32,
+                        n_sb.div_ceil(4) as u32,
+                        &mut got,
+                    )
+                    .expect("mma launch");
+                let cfg = LaunchConfig1D::new(rows.div_ceil(8) as u32, 256, 0);
+                let prep = gpu.module.prepare_q4k_gemv_mcol(cfg).expect("mcol entry");
+                gpu.module
+                    .q4k_gemv_mcol(
+                        stream,
+                        &prep,
+                        w.buf(),
+                        &act.q4,
+                        &act.s8,
+                        &act.d8,
+                        rows as u32,
+                        m as u32,
+                        n_sb as u32,
+                        n_sb.div_ceil(4) as u32,
+                        &mut want,
+                    )
+                    .expect("mcol launch");
+                stream.synchronize().expect("synchronized");
+                let (got, want, routed) = (
+                    got.to_host_vec(stream).expect("mma values"),
+                    want.to_host_vec(stream).expect("mcol values"),
+                    routed.to_host_vec(stream).expect("routed values"),
+                );
+                assert!(
+                    routed
+                        .iter()
+                        .zip(&want)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{rows}x{k} at {m}: the routed launch against the m-column entry"
+                );
+                assert!(got.iter().any(|v| *v != 0.0), "{rows}x{k} at {m}: all zero");
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{rows}x{k} at {m} columns, row {} column {}: {a} against {b}",
+                        i / m,
+                        i % m
+                    );
+                }
+            }
+        }
+    }
 }

@@ -1021,6 +1021,275 @@ pub(crate) fn q4k_row_dot(
     f
 }
 
+/// One m16n8k32 integer product on the tensor cores: `a` the 16 x 32 int8 weight fragment, `b`
+/// the 32 x 8 int8 column fragment, in PTX's fragment layouts (lane `(g, t)` holds `a` rows `g`
+/// and `g + 8` at `k = 4t ..` and `k = 16 + 4t ..`, `b` column `g` at the same `k`); the exact i32
+/// sums at rows `g`, `g + 8` and columns `2t`, `2t + 1` (the accumulator starts at zero). A dot is
+/// a sum over `k`, so a walk may hand both fragments any one permutation of `k`.
+#[inline(always)]
+pub(crate) fn mma_s8_16x8x32(a: [u32; 4], b: [u32; 2]) -> [i32; 4] {
+    let (d0, d1, d2, d3): (u32, u32, u32, u32);
+    let (z0, z1, z2, z3) = (0u32, 0u32, 0u32, 0u32);
+    // SAFETY: a register-only instruction; the caller runs it in every lane of its warp.
+    unsafe {
+        ptx_asm!(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};",
+            out("=r") d0, out("=r") d1, out("=r") d2, out("=r") d3,
+            in("r") a[0], in("r") a[1], in("r") a[2], in("r") a[3],
+            in("r") b[0], in("r") b[1],
+            in("r") z0, in("r") z1, in("r") z2, in("r") z3,
+        );
+    }
+    [d0 as i32, d1 as i32, d2 as i32, d3 as i32]
+}
+
+/// Two words at global address `g` in one 64-bit cache-streaming load (a weight word is read
+/// once a step, as [`ld4_u32`]'s).
+///
+/// # Safety
+///
+/// `g` is 8-byte aligned and addresses two words of global memory.
+#[inline(always)]
+unsafe fn ld2_u32_cs(g: u64) -> [u32; 2] {
+    let (a, b): (u32, u32);
+    // SAFETY: the caller's contract.
+    unsafe {
+        ptx_asm!(
+            "ld.global.cs.v2.u32 {%0, %1}, [%2];",
+            out("=r") a,
+            out("=r") b,
+            in("l") g,
+        );
+    }
+    [a, b]
+}
+
+/// Four words at global address `g` in one 128-bit load through L1: the columns' words, which
+/// the block's warps read again.
+///
+/// # Safety
+///
+/// `g` is 16-byte aligned and addresses four words of global memory.
+#[inline(always)]
+unsafe fn ld4_u32_ca(g: u64) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    // SAFETY: the caller's contract.
+    unsafe {
+        ptx_asm!(
+            "ld.global.v4.u32 {%0, %1, %2, %3}, [%4];",
+            out("=r") a,
+            out("=r") b,
+            out("=r") c,
+            out("=r") d,
+            in("l") g,
+        );
+    }
+    [a, b, c, d]
+}
+
+/// The rows of a tensor-core gemv block ([`q4k_mma_tile`]).
+pub(crate) const MMA_TILE_ROWS: usize = 16;
+/// A lane's partials in the tile's shared array: 16 rows x 8 columns and one pad word, so the 32
+/// lanes' partials of one value sit in 32 banks.
+pub(crate) const MMA_TILE_PITCH: usize = MMA_TILE_ROWS * 8 + 1;
+
+/// Rows `row0 .. row0 + 16` of a Q4_K tensor against the `m` (2..=8) q8_1 columns on the tensor
+/// cores, each value [`q4k_row_dot`]'s bit for bit, written row-major (`y[r · m + c]`).
+///
+/// [`q4k_row_dot`]'s lane `L` folds sub-block `L & 7` of super-blocks `L >> 3, 4 + (L >> 3), …`,
+/// a term a column (the sub-block's exact A and B sums through [`q4k_sub_value`], then
+/// [`q4k_acc`] with the walk's split), and the warp butterfly sums the 32 lanes. Here warp `w` of
+/// the block folds the sub-blocks of lanes `4w .. 4w + 4` (sub-blocks `4(w & 1) ..` of super-block
+/// `w >> 1` an iteration) in the same order, one partial a (lane, row, column), with each A from
+/// one m16n8k32 product: the sub-block's 32 nibbles less 8 against the column's 32 q8 values,
+/// lane `t` of the fragment taking words `2t` and `2t + 1` of both (one permutation of `k` on both
+/// sides). The partials meet in shared memory, and a warp's 32 lanes take one value's 32 partials
+/// through the same butterfly.
+///
+/// # Safety
+///
+/// Every thread of a 256-thread block calls this with the same `row0`; `part` is the block's
+/// shared array of `32 · MMA_TILE_PITCH` values; `w` is 16-byte aligned and holds `n_rows · 36 ·
+/// n_sb` words; `iters = ceil(n_sb / 4)`; every column `c < m <= 8` has `256 · iters` words of `q`
+/// at `c · 256 · iters`, `8 n_sb` sums of `s8` at `c · 8 n_sb` and `2 n_sb` scales of `d8` at `c ·
+/// 2 n_sb`, `q` and `s8` 16-byte aligned; `y` holds `m · n_rows` values, of which this block writes
+/// those of its rows.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
+)]
+#[inline(always)]
+pub(crate) unsafe fn q4k_mma_tile(
+    (w, n_rows, row0): (&[u32], usize, usize),
+    (q, s8, d8): (&[u32], &[i32], &[f32]),
+    (m, n_sb, iters): (usize, usize, usize),
+    part: *mut f32,
+    y: &mut cuda_device::DisjointSlice<f32>,
+    tid: usize,
+) {
+    let (wp, lane) = (tid / 32, tid % 32);
+    let (g, t) = (lane >> 2, lane & 3);
+    let (q_col, s8_col, d8_col) = (256 * iters, 8 * n_sb, 2 * n_sb);
+    let (ra, rb) = (row0 + g, row0 + g + 8);
+    let (oka, okb) = (ra < n_rows, rb < n_rows);
+    let (c0, c1) = (2 * t, 2 * t + 1);
+    // This warp's lanes of the walk: L = 4 wp + i, sub-block s = 4 (wp & 1) + i of super-block
+    // 4 it + grp.
+    let l0 = 4 * wp;
+    let grp = wp >> 1;
+    let s_base = 4 * (wp & 1);
+    let full = n_sb / 4;
+    let gw = global_addr(w.as_ptr());
+    let gq = global_addr(q.as_ptr());
+    let gs = global_addr(s8.as_ptr());
+    let (mut acc0, mut acc1, mut acc2, mut acc3) =
+        ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+    // The header and the two sub-block pairs' qs words (this warp's 64 bytes) of rows g and g + 8 at
+    // iteration `it`; a row past n_rows reads row0's, its products never written. Loaded one
+    // iteration ahead, so a warp keeps the next iteration's words in flight while its tensor cores
+    // take this one's.
+    let (ra_l, rb_l) = (if oka { ra } else { row0 }, if okb { rb } else { row0 });
+    let qs_off = 4 + 4 * s_base + 2 * t;
+    let load = |it: usize| -> ([u32; 4], [u32; 4], [u32; 2], [u32; 2], [u32; 2], [u32; 2]) {
+        let sbp = 4 * it + grp;
+        if it >= iters || sbp >= n_sb {
+            return ([0; 4], [0; 4], [0; 2], [0; 2], [0; 2], [0; 2]);
+        }
+        let wa = ra_l * 36 * n_sb + 36 * sbp;
+        let wb = rb_l * 36 * n_sb + 36 * sbp;
+        // SAFETY: wa, wb are super-block bases inside `w` (sbp < n_sb, rows < n_rows), each a
+        // multiple of 4 words, so the header is 16-byte and qs_off (even) 8-byte aligned, and
+        // qs_off + 9 <= 35 stays inside the super-block.
+        unsafe {
+            (
+                ld4_u32(gw + 4 * wa as u64),
+                ld4_u32(gw + 4 * wb as u64),
+                ld2_u32_cs(gw + 4 * (wa + qs_off) as u64),
+                ld2_u32_cs(gw + 4 * (wa + qs_off + 8) as u64),
+                ld2_u32_cs(gw + 4 * (wb + qs_off) as u64),
+                ld2_u32_cs(gw + 4 * (wb + qs_off + 8) as u64),
+            )
+        }
+    };
+    let mut cur = load(0);
+    let mut it = 0;
+    while it < iters {
+        let nxt = load(it + 1);
+        let sbp = 4 * it + grp;
+        if sbp < n_sb {
+            let split = it & 1 == 0 && it + Q4K_ITER_UNROLL as usize <= full;
+            let (ha, hb, pa0, pa1, pb0, pb1) = cur;
+            // Column g's q8 words 2t and 2t + 1 of the four lanes (word i of lane L at 256 it +
+            // 32 i + L), and columns 2t, 2t + 1's B sums of the four lanes.
+            let gcol = if g < m { g } else { 0 };
+            let qb = gcol * q_col + 256 * it + l0 + 64 * t;
+            let (sb0, sb1) = (
+                (if c0 < m { c0 } else { 0 }) * s8_col + 32 * it + l0,
+                (if c1 < m { c1 } else { 0 }) * s8_col + 32 * it + l0,
+            );
+            // SAFETY: column gcol < m has its 256 · iters words at gcol · q_col, and qb + 35 <
+            // (gcol + 1) · q_col (l0 + 64 t + 35 <= 255); 16-byte aligned (q_col, 256 it, l0 and
+            // 64 t multiples of 4). Columns c0, c1 (or 0) have 8 n_sb sums, 32 it + l0 + 3 < 8 n_sb
+            // (sbp < n_sb), 16-byte aligned.
+            let (qa, qb1, ba, bb) = unsafe {
+                (
+                    ld4_u32_ca(gq + 4 * qb as u64),
+                    ld4_u32_ca(gq + 4 * (qb + 32) as u64),
+                    ld4_u32_ca(gs + 4 * sb0 as u64),
+                    ld4_u32_ca(gs + 4 * sb1 as u64),
+                )
+            };
+            let blk = 2 * sbp + (s_base >> 2);
+            // SAFETY: blk < 2 n_sb, inside each live column's scales.
+            let (e0, e1) = unsafe {
+                (
+                    if c0 < m {
+                        *d8.get_unchecked(c0 * d8_col + blk)
+                    } else {
+                        0.0
+                    },
+                    if c1 < m {
+                        *d8.get_unchecked(c1 * d8_col + blk)
+                    } else {
+                        0.0
+                    },
+                )
+            };
+            let (da, dmina) = (
+                half_to_f32((ha[0] & 0xffff) as u16),
+                half_to_f32((ha[0] >> 16) as u16),
+            );
+            let (db, dminb) = (
+                half_to_f32((hb[0] & 0xffff) as u16),
+                half_to_f32((hb[0] >> 16) as u16),
+            );
+            // One sub-block of the four (lane L = l0 + $i), its products folded into `$acc`.
+            macro_rules! sub {
+                ($i:literal, $acc:ident) => {{
+                    let s = s_base + $i;
+                    let sh = 4 * ($i & 1) as u32;
+                    let (wa2, wb2) = if $i < 2 { (pa0, pb0) } else { (pa1, pb1) };
+                    let frag = [
+                        q4k_nibble(wa2[0], sh),
+                        q4k_nibble(wb2[0], sh),
+                        q4k_nibble(wa2[1], sh),
+                        q4k_nibble(wb2[1], sh),
+                    ];
+                    let b = if g < m { [qa[$i], qb1[$i]] } else { [0, 0] };
+                    let a = mma_s8_16x8x32(frag, b);
+                    let (sca, mia) = q4k_scale_min(s, ha[1], ha[2], ha[3]);
+                    let (scb, mib) = q4k_scale_min(s, hb[1], hb[2], hb[3]);
+                    let (cdaa, cdba) = q4k_coeff(da, dmina, sca, mia);
+                    let (cdab, cdbb) = q4k_coeff(db, dminb, scb, mib);
+                    let (bs0, bs1) = (ba[$i] as i32, bb[$i] as i32);
+                    $acc[0] = q4k_acc($acc[0], q4k_sub_value(a[0], bs0, cdaa, cdba), e0, split);
+                    $acc[1] = q4k_acc($acc[1], q4k_sub_value(a[1], bs1, cdaa, cdba), e1, split);
+                    $acc[2] = q4k_acc($acc[2], q4k_sub_value(a[2], bs0, cdab, cdbb), e0, split);
+                    $acc[3] = q4k_acc($acc[3], q4k_sub_value(a[3], bs1, cdab, cdbb), e1, split);
+                }};
+            }
+            sub!(0, acc0);
+            sub!(1, acc1);
+            sub!(2, acc2);
+            sub!(3, acc3);
+        }
+        cur = nxt;
+        it += 1;
+    }
+    // SAFETY: part holds 32 · MMA_TILE_PITCH values (this fn's contract); lane L = 4 wp + i writes
+    // its values g · 8 + c and (g + 8) · 8 + c, c < 8, inside its pitch, one writer each.
+    unsafe {
+        macro_rules! store {
+            ($i:literal, $acc:ident) => {{
+                let at = part.add((l0 + $i) * MMA_TILE_PITCH);
+                *at.add(g * 8 + c0) = $acc[0];
+                *at.add(g * 8 + c1) = $acc[1];
+                *at.add((g + 8) * 8 + c0) = $acc[2];
+                *at.add((g + 8) * 8 + c1) = $acc[3];
+            }};
+        }
+        store!(0, acc0);
+        store!(1, acc1);
+        store!(2, acc2);
+        store!(3, acc3);
+    }
+    cuda_device::thread::sync_threads();
+    // Warp wp sums the tile's values wp · 16 .. wp · 16 + 16 (row v / 8, column v % 8).
+    let mut i = 0;
+    while i < 16 {
+        let v = wp * 16 + i;
+        let (r, c) = (v / 8, v % 8);
+        // SAFETY: lane < 32 and v < 128 < MMA_TILE_PITCH, written before the barrier.
+        let s = cuda_device::warp::reduce_sum_f32(unsafe { *part.add(lane * MMA_TILE_PITCH + v) });
+        if lane == 0 && c < m && row0 + r < n_rows {
+            // SAFETY: c < m and row0 + r < n_rows, so (row0 + r) · m + c < m · n_rows <= y.len();
+            // lane 0 of this warp is the value's only writer.
+            unsafe { *y.get_unchecked_mut((row0 + r) * m + c) = s };
+        }
+        i += 1;
+    }
+}
+
 // ---- Q3_K ----
 
 /// The aux[] shuffle of ggml's dequantize_row_q3_K over the three funneled

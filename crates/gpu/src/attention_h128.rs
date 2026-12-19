@@ -702,17 +702,16 @@ impl Binding {
             arms,
             ..
         } = s;
-        // q, out gate, k and v of a one-column step, all NVFP4: one launch over the four tensors'
-        // rows (`site::kgemv_quad_on`, each value the one-column gemv's bit for bit). `arms.gemv`
-        // counts the four projections it replaces, `arms.quad` the launch.
-        if m == 1
-            && let (Some(n), Some(g), Some(sg)) = (n.as_ref(), self.gate.as_ref(), sg.as_mut())
+        // q, out gate, k and v of a walk on the gemv, all NVFP4: one launch over the four tensors'
+        // rows at the walk's columns (`site::kgemv_quad_on`, each value the gemv's of that column bit
+        // for bit). `arms.gemv` counts the four projections it replaces, `arms.quad` the launch.
+        if let (Some(n), Some(g), Some(sg)) = (n.as_ref(), self.gate.as_ref(), sg.as_mut())
             && [&self.q, g, &self.k, &self.v].into_iter().all(gemv)
             && site::kgemv_quad_fits([self.q.ty, g.ty, self.k.ty, self.v.ty])
         {
             if let Some(c) = crate::imatrix::collector() {
                 for p in [&self.q, g, &self.k, &self.v] {
-                    c.feed_dense(gpu, &p.name, xn, (1, p.k))?;
+                    c.feed_dense(gpu, &p.name, xn, (m, p.k))?;
                 }
             }
             arms.gemv += 4;
@@ -726,7 +725,7 @@ impl Binding {
                     (self.k.ty, w, &self.k.name),
                     (self.v.ty, w, &self.v.name),
                 ],
-                &n.input[0],
+                &n.input[m - 1],
                 [q, sg, sk, v],
             );
         }
@@ -1136,11 +1135,12 @@ pub struct Scratch {
 /// graph replays them without enqueueing).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArmSites {
-    /// Projections that ran the one-column gemv, the four of a quad launch among them.
+    /// Projections that ran the gemv (one launch a column count), the four of a quad launch among them.
     pub gemv: u64,
     /// Projections that ran the wide arm.
     pub wide: u64,
-    /// `nvfp4_gemv1_quad` launches: a layer's q, output gate, k and v read as one launch (each counted in `gemv` too).
+    /// Quad launches (`nvfp4_gemv1_quad` at one column, `nvfp4_gemv_mma_quad` at more): a layer's q, output gate, k
+    /// and v read as one launch (each counted in `gemv` too).
     pub quad: u64,
 }
 
@@ -1863,15 +1863,15 @@ mod tests {
             binding
                 .enqueue_out(&gpu, &w, &kernels, &mut s, m)
                 .expect("stage 4");
-            // The five sites (q, k, v, gate, output) took one arm each: the gemv's up to its eight columns (at one
-            // column q, k, v and gate as one quad launch), the wide arm's above.
+            // The five sites (q, k, v, gate, output) took one arm each: the gemv's up to its eight columns (q, k, v
+            // and gate as one quad launch at every width), the wide arm's above.
             assert_eq!(
                 s.take_arm_sites(),
                 if gemv {
                     ArmSites {
                         gemv: 5,
                         wide: 0,
-                        quad: u64::from(m == 1),
+                        quad: 1,
                     }
                 } else {
                     ArmSites {
