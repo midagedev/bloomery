@@ -11,7 +11,7 @@
 //! - [`q38_kernels::embed_rows_bf16`] — the same over a BF16 table in its
 //!   words (`DevWeight::Bf16`), each value widened to f32 (exact).
 //!   [`Q38Kernels::enqueue_embed_lookup`] picks between these two and the
-//!   K-quant rows' lookups (`crate::elem`) by the resident table's form.
+//!   K-quant and Q5_0 rows' lookups (`crate::elem`) by the resident table's form.
 //! - [`q38_kernels::gqa_out_gate_f32`] — one thread per value: `attn ·
 //!   σ(gate)`, the gate at `[q | gate]`'s head stride, `σ` the Qwen3.6 gated
 //!   quantizer's (`route_core::sigmoid`); the output projection reads the f32
@@ -1382,7 +1382,9 @@ impl Q38Kernels {
     /// `w`, by its form: Q8_0 planes and BF16 words run this module's
     /// lookups, a K-quant word plane of the table's rows
     /// ([`kernels::embed`]: Q3_K, Q4_K, Q5_K, Q6_K and IQ4_XS)
-    /// [`ElemKernels::enqueue_embed_rows_kquant`](crate::elem::ElemKernels::enqueue_embed_rows_kquant),
+    /// [`ElemKernels::enqueue_embed_rows_kquant`](crate::elem::ElemKernels::enqueue_embed_rows_kquant)
+    /// and Q5_0 packed rows
+    /// [`ElemKernels::enqueue_embed_rows_q5_0`](crate::elem::ElemKernels::enqueue_embed_rows_q5_0),
     /// each an id past the table a [`FaultSite::TokenId`] and a NaN row. A
     /// table of another form, or whose rows are not `io.width` values wide, is
     /// refused by name as `what`'s. One launch. Asynchronous,
@@ -1429,8 +1431,30 @@ impl Q38Kernels {
                     },
                 );
             }
+            DevWeight::Q5_0 { w: packed, k } => {
+                if *k != width {
+                    return Err(wide(*k));
+                }
+                return gpu.elem().enqueue_embed_rows_q5_0(
+                    stream,
+                    EmbedRowsArgs {
+                        w: packed,
+                        ids,
+                        pos0,
+                        first,
+                        y,
+                        pos,
+                        n_keys,
+                    },
+                    *k,
+                );
+            }
             dw => EmbedRows::of_weight(dw).ok_or_else(|| {
-                GpuError::tensor(what, name, "Q3_K..Q6_K rows, Q8_0 planes or BF16 words")
+                GpuError::tensor(
+                    what,
+                    name,
+                    "Q3_K..Q6_K rows, Q5_0 packed rows, Q8_0 planes or BF16 words",
+                )
             })?,
         };
         let got = table.shape().map_err(|e| GpuError::shape(what, e))?.1;

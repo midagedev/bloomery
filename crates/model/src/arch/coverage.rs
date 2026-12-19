@@ -1506,13 +1506,18 @@ const TYPE_PINS: &[TypePin] = &[
         what: "output normalization gain (the head reads f32 and bf16)",
         reads: &[GgmlType::F32, GgmlType::BF16],
     },
+    // PIN(2026-12-19): widened from `[Q8_0]` with Q5_0 and Q4_K; derivation: the body's table is
+    // read by `Q38Kernels::enqueue_embed_lookup`, which runs Q8_0 planes, Q5_0 packed rows
+    // (`embed_rows_q5_0`) and Q4_K words (`embed_rows_q4k`); Cascade-3's plain Q4_K_M holds a Q5_0
+    // table at its width of 2,688 (llama-quantize's fallback of Q4_K where a row is not whole
+    // super-blocks), a file of a 256-multiple width a Q4_K one.
     TypePin {
         programs: &[Program::NemotronHMoeBody],
         role: Role::TokenEmbedding,
         matrices: false,
         names: None,
-        what: "token embedding (the card reads q8_0 planes and q5_0 rows)",
-        reads: &[GgmlType::Q8_0, GgmlType::Q5_0],
+        what: "token embedding (the card reads q8_0 planes, q5_0 rows and q4_K words)",
+        reads: &[GgmlType::Q8_0, GgmlType::Q5_0, GgmlType::Q4_K],
     },
     TypePin {
         programs: &[Program::NemotronHMoeBody],
@@ -1520,16 +1525,7 @@ const TYPE_PINS: &[TypePin] = &[
         matrices: false,
         names: Some(|n| {
             use super::nemotron_h_moe::names as nm;
-            [
-                nm::SSM_IN,
-                nm::SSM_OUT,
-                nm::ATTN_Q,
-                nm::ATTN_K,
-                nm::ATTN_V,
-                nm::ATTN_OUTPUT,
-            ]
-            .into_iter()
-            .any(|stem| n.ends_with(stem))
+            nm::TRUNK_SITES.into_iter().any(|stem| n.ends_with(stem))
         }),
         what: "Mamba-2 and attention projections (the body reads nvfp4, q8_0, q5_0 and q4_K)",
         reads: NEMOTRON_MOE_SITES,

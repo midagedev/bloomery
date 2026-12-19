@@ -59,7 +59,6 @@
 use super::body::{Body, Layer};
 use super::moe::{MoeLayer, MoeShape, Shared};
 use super::placed::{Placed, PlacedSide};
-use super::program::embed_table;
 use super::router::Routers;
 use super::router::{COUNTS, MAX_TOP_K};
 use crate::DeviceBufferRaw;
@@ -116,6 +115,7 @@ const _: () = assert!(crate::flash_gqa::SEGMENTS == place::FLASH_SEGMENTS);
 const _: () = assert!(crate::model::MAX_PASS_ROWS == place::MAX_PASS_ROWS);
 const _: () = assert!(crate::gemm::GEMM_BN == place::GEMM_BN);
 const _: () = assert!(crate::gemm::GEMM32_STEP == place::GEMM32_STEP);
+const _: () = assert!(crate::tensor::Q8ACT_SB == place::Q8_128_UNIT);
 const _: () = {
     let mut widest = 0;
     let mut i = 0;
@@ -1711,9 +1711,9 @@ impl Body {
         {
             let ids_w = Window::<u32>::of(&b.words, at * size_of::<u32>(), m)?;
             let pos0 = Window::<u32>::of(&b.words, P_POS * size_of::<u32>(), 1)?;
-            embed_table(
+            self.q38.enqueue_embed_lookup(
                 gpu,
-                &self.q38,
+                WHAT,
                 (w, &self.embed),
                 EmbedIo {
                     ids: &ids_w,

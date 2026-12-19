@@ -19,7 +19,7 @@
 use gguf::{GgmlType, Split};
 
 use super::hparams::{Hparams, Kind};
-use super::spec;
+use super::{names, spec};
 pub use crate::arch::hybrid::{Experts, Holds, KvLayout, PlaceError, PlanInputs};
 use crate::placement::PlacementError;
 use crate::placement::kernels::{
@@ -148,8 +148,9 @@ fn route_bytes(slots: usize, experts: usize) -> usize {
 /// ids, the places, the shared expert's slots and the positions; the GEMM routes and activation
 /// forms, the 32-value GEMMs' among them and the native FP4 columns beside those of NVFP4 stacks;
 /// the gemv run forms, the q8_1 ones and the 32-value ones of an NVFP4 site at a width the q8_1
-/// form does not take; the wide forms of the sites' widths, the q8 blocks of 32 and, where a site is a K-quant,
-/// the q8_1 blocks of 128; the flash split's sub-group rows; and the Mamba-2 pass scratch.
+/// form does not take; the wide forms of the sites' widths, the q8 blocks of 32 and, where a site
+/// is a K-quant, the q8_1 blocks of 128; the flash split's sub-group rows; and the Mamba-2 pass
+/// scratch.
 #[must_use]
 pub fn pass_bytes(d: &PassDims, rows: usize) -> usize {
     let cut = rows.next_multiple_of(COLS);
@@ -219,9 +220,9 @@ pub fn pass_bytes(d: &PassDims, rows: usize) -> usize {
     f32s + u32s + gemm + forms + split + mamba2
 }
 
-/// The values of one q8_1 block of 128 group a K-quant site's row holds: a K-quant site's width is
-/// a whole number of them.
-const Q8_128_UNIT: usize = 256;
+/// The values of one q8_1 super-block (two blocks of 128 values, `Q8Act`'s `k / 256` geometry): a
+/// K-quant site's width is a whole number of them. The body's `prefill.rs` pins it to the kernel's.
+pub const Q8_128_UNIT: usize = 256;
 
 /// `item` pushed to `list` unless it is there.
 fn add<T: PartialEq>(list: &mut Vec<T>, item: T) {
@@ -269,20 +270,16 @@ fn reads_q8_128(ty: GgmlType) -> bool {
     dense(ty).is_some_and(|entry| entry.reads_wide() == SiteAct::Q8x128)
 }
 
-/// The dense projection stems of a trunk layer: the Mamba-2 pair, the attention four, the shared
-/// expert's pair and the latent pair.
-const SITE_STEMS: [&str; 10] = [
-    super::names::SSM_IN,
-    super::names::SSM_OUT,
-    super::names::ATTN_Q,
-    super::names::ATTN_K,
-    super::names::ATTN_V,
-    super::names::ATTN_OUTPUT,
-    super::names::FFN_UP_SHEXP,
-    super::names::FFN_DOWN_SHEXP,
-    super::names::FFN_LATENT_DOWN,
-    super::names::FFN_LATENT_UP,
-];
+/// The dense projection stems of a trunk layer: [`names::TRUNK_SITES`] (the coverage pin's list),
+/// the shared expert's pair and the latent pair.
+fn site_stems() -> impl Iterator<Item = &'static str> {
+    names::TRUNK_SITES.into_iter().chain([
+        names::FFN_UP_SHEXP,
+        names::FFN_DOWN_SHEXP,
+        names::FFN_LATENT_DOWN,
+        names::FFN_LATENT_UP,
+    ])
+}
 
 /// The forms `split`'s routed up stacks take, over every MoE layer of `hp`: a layer whose up is
 /// IQ2_XXS counts the first, one of a type the relu² form runs the second ([`Forms::with_up`]). A
@@ -299,7 +296,7 @@ pub fn forms_of(split: &Split, hp: &Hparams) -> Forms {
         }
     }
     forms.kquant = (0..hp.n_trunk).any(|l| {
-        SITE_STEMS.iter().any(|stem| {
+        site_stems().any(|stem| {
             split
                 .find(&crate::arch::names::blk(l, stem))
                 .is_some_and(|(_, t)| reads_q8_128(t.ty))

@@ -50,10 +50,14 @@
 //!    over a list with repeats and the last row; an id past the matrix
 //!    raises `FaultSite::TokenId` and writes its row NaN, the other rows
 //!    their bits.
-//! 6. embed: the BF16 token embedding (`Q38Kernels::enqueue_embed_rows`,
-//!    `EmbedRows::Bf16`) gathers each id's widened row bit for bit, with each
-//!    row's position and live key count; the Q8_0 table the same against
-//!    its dequant, the shared path.
+//! 6. embed: the token embedding through the common owner
+//!    (`Q38Kernels::enqueue_embed_lookup`) in each resident form it reads: the
+//!    BF16 words, Q8_0 planes, Q5_0 packed rows and Q4_K words each gather an
+//!    id's row bit for bit against `dequant_row`, with each row's position and
+//!    live key count and no fault; a table whose rows are not the unit's width
+//!    is refused by name in every one of the four forms (`embed.width`), and a
+//!    table of a form the owner does not read (the BF16 values widened to f32)
+//!    is refused by name (`embed.form`).
 //! 7. refusal: the BF16 tile refuses a row of 96 values (not a whole staged
 //!    line) by name; the gemv runs it, every output checked as above.
 //! 8. shape: the four BF16 entries compile with no local depot.
@@ -78,9 +82,9 @@ mod gate {
     use bloomery_gpu::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
     use bloomery_gpu::head::{Head, HeadNorm};
     use bloomery_gpu::q8f32::Bf16GemvIdsArgs;
-    use bloomery_gpu::q38::{EmbedArgs, EmbedRows, Q38Kernels};
+    use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
     use bloomery_gpu::site::{self, SiteTy, SiteWeight, WideIn, WideKernels};
-    use bloomery_gpu::weights::Weights;
+    use bloomery_gpu::weights::{DevWeight, Weights};
     use bloomery_gpu::{Fault, FaultSite, Gpu, LAYER_NONE};
     use bloomery_gpu_gates::rounding::check_mma;
     use bloomery_gpu_gates::{
@@ -151,6 +155,32 @@ mod gate {
                 bits.to_le_bytes()
             })
             .collect()
+    }
+
+    /// `rows` rows of `k` values of the 22-byte Q5_0 blocks or the 144-byte Q4_K super-blocks
+    /// (`k` a multiple of 256) from `seed`: every byte random but the f16 scales (`d` at 0, and
+    /// Q4_K's `dmin` at 2), positive and normal so no NaN or Inf enters.
+    fn blocks_bytes(ty: GgmlType, rows: usize, k: usize, seed: u64) -> Vec<u8> {
+        let (values, size, halves): (usize, usize, &[usize]) = match ty {
+            GgmlType::Q5_0 => (32, 22, &[0]),
+            GgmlType::Q4_K => (256, 144, &[0, 2]),
+            other => panic!("blocks_bytes: {other} is not a type of this helper"),
+        };
+        assert!(
+            k.is_multiple_of(values),
+            "{k} values are not whole {ty} blocks"
+        );
+        let mut rng = GateRng(seed);
+        let mut out = Vec::with_capacity(rows * k / values * size);
+        for _ in 0..rows * k / values {
+            let at = out.len();
+            out.extend((0..size).map(|_| rng.below(256) as u8));
+            for &h in halves {
+                let bits = ((7 + rng.below(9)) << 10 | rng.below(1024)) as u16;
+                out[at + h..at + h + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        out
     }
 
     /// The role a tensor of this gate's files plays.
@@ -271,10 +301,30 @@ mod gate {
         ];
         let q8_path = dir.join("q8_0.gguf");
         write_gguf(&q8_path, &[], &q8_decls)?;
+        // The token tables the nemotron_h_moe body reads beyond Q8_0 (Q5_0 rows, Q4_K at a width
+        // of whole super-blocks): the embedding alone, as the owner reads it.
+        let q5_decls = [decl(
+            EMBD,
+            GgmlType::Q5_0,
+            (VOCAB, HIDDEN),
+            blocks_bytes(GgmlType::Q5_0, VOCAB, HIDDEN, 0x5eed_b042),
+        )];
+        let q4k_decls = [decl(
+            EMBD,
+            GgmlType::Q4_K,
+            (VOCAB, HIDDEN),
+            blocks_bytes(GgmlType::Q4_K, VOCAB, HIDDEN, 0x5eed_b043),
+        )];
+        let q5_path = dir.join("q5_0.gguf");
+        write_gguf(&q5_path, &[], &q5_decls)?;
+        let q4k_path = dir.join("q4_k.gguf");
+        write_gguf(&q4k_path, &[], &q4k_decls)?;
         let open = |p: &Path| Split::open(p).map_err(|e| format!("open {}: {e}", p.display()));
         let (split, q8_split) = (open(&bf16_path)?, open(&q8_path)?);
         let w = load_placed(gpu, &split, |_| true)?;
         let q8_w = load_placed(gpu, &q8_split, |_| true)?;
+        let q5_w = load_placed(gpu, &open(&q5_path)?, |_| true)?;
+        let q4k_w = load_placed(gpu, &open(&q4k_path)?, |_| true)?;
 
         let g32 = Gemm32Kernels::load(gpu.context())?;
         let gemm = GemmKernels::load(gpu.context())?;
@@ -305,8 +355,18 @@ mod gate {
         ok &= head_case(gpu, &q8_w, "q8_0", &q8_head, q8_dot)?;
         ok &= ids_case(gpu, &w, &head_rows)?;
         let q38 = Q38Kernels::load(gpu.context())?;
-        ok &= embed_case(gpu, &q38, &w, "bf16", &embd_rows)?;
-        ok &= embed_case(gpu, &q38, &q8_w, "q8_0", &q8_embd)?;
+        let (q5_embd, q4k_embd) = (host(&q5_decls[0]), host(&q4k_decls[0]));
+        let widened = Weights::load_where(gpu.stream(), &split, |n| n == EMBD)?;
+        for (ty, table, rows) in [
+            ("bf16", &w, &embd_rows),
+            ("q8_0", &q8_w, &q8_embd),
+            ("q5_0", &q5_w, &q5_embd),
+            ("q4_k", &q4k_w, &q4k_embd),
+        ] {
+            ok &= embed_case(gpu, &q38, (ty, table), rows)?;
+            ok &= embed_width_case(gpu, &q38, (ty, table))?;
+        }
+        ok &= embed_form_case(gpu, &q38, &widened)?;
         Ok(ok)
     }
 
@@ -681,40 +741,78 @@ mod gate {
         Ok(ok && pass)
     }
 
-    /// Clause 6 at one table type (module doc).
-    fn embed_case(
+    /// The resident form each table type of clause 6 is read as.
+    fn resident_as(w: &Weights, ty: &str) -> bool {
+        matches!(
+            (ty, w.get(EMBD)),
+            ("bf16", Some(DevWeight::Bf16 { .. }))
+                | ("q8_0", Some(DevWeight::Q8_0 { .. }))
+                | ("q5_0", Some(DevWeight::Q5_0 { .. }))
+                | (
+                    "q4_k",
+                    Some(DevWeight::KQuant {
+                        ty: GgmlType::Q4_K,
+                        ..
+                    })
+                )
+        )
+    }
+
+    /// One `enqueue_embed_lookup` of `ids` from `w`'s token table over `width` values a row:
+    /// the outputs read back, or the owner's refusal.
+    fn lookup(
         gpu: &Gpu,
         q38: &Q38Kernels,
         w: &Weights,
-        ty: &str,
-        rows: &[Vec<f32>],
-    ) -> Result<bool, GateError> {
+        (ids, pos0, first, width): (&[u32], u32, usize, usize),
+    ) -> Result<(Vec<f32>, Vec<u32>, Vec<u32>), bloomery_gpu::GpuError> {
         let stream = gpu.stream();
-        let ids = [0u32, 17, VOCAB as u32 - 1, 5, 17];
-        let (pos0, first) = (7u32, 2usize);
-        let ids_dev = DeviceBuffer::from_host(stream, &ids)?;
+        let ids_dev = DeviceBuffer::from_host(stream, ids)?;
         let pos0_dev = DeviceBuffer::from_host(stream, &[pos0])?;
         let mut y = DeviceBuffer::from_host(stream, &vec![f32::NAN; ids.len() * HIDDEN])?;
-        let mut pos = DeviceBuffer::from_host(stream, &[0u32; 5])?;
-        let mut n_keys = DeviceBuffer::from_host(stream, &[0u32; 5])?;
-        let table = EmbedRows::of(w, WHAT, EMBD)?;
-        let is_bf16 = matches!(table, EmbedRows::Bf16(_));
-        q38.enqueue_embed_rows(
-            stream,
-            EmbedArgs {
-                table,
+        let mut pos = DeviceBuffer::from_host(stream, &vec![0u32; ids.len()])?;
+        let mut n_keys = DeviceBuffer::from_host(stream, &vec![0u32; ids.len()])?;
+        q38.enqueue_embed_lookup(
+            gpu,
+            WHAT,
+            (w, EMBD),
+            EmbedIo {
                 ids: &ids_dev,
                 pos0: &pos0_dev,
                 first,
-                fault: gpu.unlabelled_sink(),
+                width,
                 y: &mut y,
                 pos: &mut pos,
                 n_keys: &mut n_keys,
             },
         )?;
         stream.synchronize()?;
-        let y = y.to_host_vec(stream)?;
-        let (pos, n_keys) = (pos.to_host_vec(stream)?, n_keys.to_host_vec(stream)?);
+        Ok((
+            y.to_host_vec(stream)?,
+            pos.to_host_vec(stream)?,
+            n_keys.to_host_vec(stream)?,
+        ))
+    }
+
+    /// Clause 6's gather at one table type (module doc).
+    fn embed_case(
+        gpu: &Gpu,
+        q38: &Q38Kernels,
+        (ty, w): (&str, &Weights),
+        rows: &[Vec<f32>],
+    ) -> Result<bool, GateError> {
+        let ids = [0u32, 17, VOCAB as u32 - 1, 5, 17];
+        let (pos0, first) = (7u32, 2usize);
+        let (y, pos, n_keys) = match lookup(gpu, q38, w, (&ids, pos0, first, HIDDEN)) {
+            Ok(got) => got,
+            Err(e) => {
+                println!(
+                    "bf16 clause=embed type={ty} the owner refused the table: {e} {}",
+                    verdict(false)
+                );
+                return Ok(false);
+            }
+        };
         let fault = gpu.take_fault()?;
         let bits = ids.iter().enumerate().all(|(t, &id)| {
             y[t * HIDDEN..][..HIDDEN]
@@ -726,11 +824,48 @@ mod gate {
             .map(|t| pos0 + first as u32 + t)
             .collect();
         let want_keys: Vec<u32> = want_pos.iter().map(|p| p + 1).collect();
-        let resident = is_bf16 == (ty == "bf16");
+        let resident = resident_as(w, ty);
         let pass = bits && pos == want_pos && n_keys == want_keys && fault.is_none() && resident;
         println!(
             "bf16 clause=embed type={ty} ids={ids:?} rows_bit_equal={bits} pos={pos:?} \
              n_keys={n_keys:?} fault={fault:?} read_as_{ty}={resident} {}",
+            verdict(pass)
+        );
+        Ok(pass)
+    }
+
+    /// Clause 6's width refusal at one table type: a unit whose rows hold more values than the
+    /// table's is refused, the table named, and the outputs left unwritten.
+    fn embed_width_case(
+        gpu: &Gpu,
+        q38: &Q38Kernels,
+        (ty, w): (&str, &Weights),
+    ) -> Result<bool, GateError> {
+        let refused = lookup(gpu, q38, w, (&[0u32, 1], 7, 0, HIDDEN + 256)).err();
+        let text = refused.as_ref().map(ToString::to_string);
+        let named = text.as_deref().is_some_and(|t| {
+            t.contains(EMBD) && t.contains(&format!("rows are {HIDDEN} values wide"))
+        });
+        let pass = named && gpu.take_fault()?.is_none();
+        println!(
+            "bf16 clause=embed.width type={ty} unit_width={} refusal={text:?} {}",
+            HIDDEN + 256,
+            verdict(pass)
+        );
+        Ok(pass)
+    }
+
+    /// Clause 6's form refusal: the BF16 values widened to f32 are a form the owner does not
+    /// read, refused by name with the forms it does.
+    fn embed_form_case(gpu: &Gpu, q38: &Q38Kernels, widened: &Weights) -> Result<bool, GateError> {
+        let refused = lookup(gpu, q38, widened, (&[0u32, 1], 7, 0, HIDDEN)).err();
+        let text = refused.as_ref().map(ToString::to_string);
+        let named = text
+            .as_deref()
+            .is_some_and(|t| t.contains(EMBD) && t.contains("Q5_0 packed rows"));
+        let pass = named && gpu.take_fault()?.is_none();
+        println!(
+            "bf16 clause=embed.form type=f32 refusal={text:?} {}",
             verdict(pass)
         );
         Ok(pass)

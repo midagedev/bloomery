@@ -543,6 +543,29 @@ mod tests {
         );
     }
 
+    /// The token embedding is read in the three forms the common embedding owner runs: Q8_0 planes,
+    /// Q5_0 packed rows (a plain Q4_K_M at a width that is not whole super-blocks, where
+    /// llama-quantize's Q4_K falls back to Q5_0) and Q4_K words (a 256-multiple width), and any other
+    /// type is refused by name with those three. FAIL-first: before the owner served Q4_K here the
+    /// Q4_K table was a coverage item, and Q6_K stays one.
+    #[test]
+    fn the_token_embedding_is_read_in_the_owners_three_forms() {
+        for (tag, ty) in [
+            ("nhm-embd-q8", Ty::Q8_0),
+            ("nhm-embd-q5", Ty::Q5_0),
+            ("nhm-embd-q4k", Ty::Q4K),
+        ] {
+            let (_, items) = read_retyped(tag, &[(names::token_embd(), ty)]);
+            assert!(items.is_empty(), "{tag}: {items:#?}");
+        }
+        let (_, items) = read_retyped("nhm-embd-q6k", &[(names::token_embd(), Ty::Q6K)]);
+        assert!(
+            items.iter().any(|f| f.starts_with("q6_K token embedding")
+                && f.contains("the card reads q8_0 planes, q5_0 rows and q4_K words")),
+            "{items:#?}"
+        );
+    }
+
     /// The prompt pass's reserve counts the q8_1 blocks of 128 only for a file with a K-quant
     /// site: [`Forms::kquant`] is set by the plain mix's Q4_K projections and by no Bolt type
     /// map, and `pass_dims` then holds them at the site widths a K-quant takes (256 and 4,096

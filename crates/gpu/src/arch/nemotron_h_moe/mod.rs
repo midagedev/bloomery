@@ -15,8 +15,8 @@
 //! - latent MoE: the router, the latent pair around the kept experts and the
 //!   shared expert ([`moe`]'s module doc has the order).
 //!
-//! The token embedding is a Q8_0 table (`q38`'s `embed_rows_q8_0`) or Q5_0
-//! packed rows (`elem`'s `embed_rows_q5_0`), and the
+//! The token embedding is a Q8_0, Q5_0 or Q4_K table, read by the common owner
+//! ([`crate::q38::Q38Kernels::enqueue_embed_lookup`]) on the step and the prompt, and the
 //! output head a Q8_0 one ([`crate::head::Head`]). Every per-step value lives
 //! in device words refreshed before the enqueue or replay, so one captured
 //! graph serves every position. The body holds one sequence in one slot; a

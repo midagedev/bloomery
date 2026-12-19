@@ -54,12 +54,15 @@ const _: () = assert!(PLACED_ROWS == place::PASS_ROWS);
 
 /// The file types a Mamba-2 or attention projection launches: NVFP4 through
 /// its gemv on the q8_1 rows, Q8_0 through the f32 one, Q5_0 through its gemv
-/// on the q8 blocks of 32 and Q4_K through its gemv on the q8_1 rows; on the
-/// prompt each is a GEMM ([`site::gemm`](crate::site::gemm)).
+/// on the q8 blocks of 32 and Q4_K through its gemv on the q8_1 rows. On the
+/// prompt a Q5_0 or Q4_K site is a GEMM at any row count, a Q8_0 or NVFP4 one
+/// past [`place::COLS`] rows ([`site::gemm`](crate::site::gemm)).
 const SITE_TYPES: &[SiteTy] = &[SiteTy::Nvfp4, SiteTy::Q8_0, SiteTy::Q5_0, SiteTy::Q4K];
 
-/// The token table's file types: Q8_0 planes, or Q5_0 packed rows.
-const EMBED_TYPES: &[SiteTy] = &[SiteTy::Q8_0, SiteTy::Q5_0];
+/// The token table's file types, each a resident form of
+/// [`Q38Kernels::enqueue_embed_lookup`]: Q8_0 planes, Q5_0 packed rows or Q4_K
+/// words.
+const EMBED_TYPES: &[SiteTy] = &[SiteTy::Q8_0, SiteTy::Q5_0, SiteTy::Q4K];
 
 /// A layer, by the kind the file's per-layer arrays give it.
 pub(super) enum Layer {
@@ -80,7 +83,7 @@ impl Layer {
 
 /// The nemotron_h_moe chain over one sequence on one card.
 pub struct Body {
-    /// The token table's name (Q8_0 planes or Q5_0 packed rows).
+    /// The token table's name ([`EMBED_TYPES`]).
     pub(super) embed: String,
     pub(super) sh: hybrid::Shape,
     /// The chain's plans, one a layer: the walk's order, from the file's header.

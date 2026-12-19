@@ -45,7 +45,10 @@
 //! - `card32_prompt_near_steps` (self-consistency): on the `card` and `whole` arms (the placed
 //!   arm of a file no card form runs), the prompt
 //!   path over the walk at passes of [`moe_arm::COLS`] rows and at the load's pass rows (the
-//!   32-value GEMMs at both) keeps the same floor and argmax band against the arm's own steps.
+//!   32-value GEMMs at both) keeps the same floor and argmax band against the arm's own steps. The
+//!   one exception is the `cas5` fixture variant (every role a plain Q4_K_M file retypes, at once),
+//!   whose prompt-against-steps floor is pinned lower with its derivation in `shared/nemotron_h_moe_arm.rs`;
+//!   its parts, cas5a to cas5c, run at the shared floor.
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
