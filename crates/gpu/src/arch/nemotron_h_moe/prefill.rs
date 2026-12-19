@@ -645,6 +645,17 @@ impl Prompt {
         self.rows
     }
 
+    /// Turns the native FP4 act columns of every routed form on or off
+    /// ([`GemmAct32::set_native`]); whether some form holds them after the call.
+    pub(super) fn set_native(&mut self, on: bool) -> bool {
+        let mut held = false;
+        for (_, _, act) in &mut self.b.ex.acts32 {
+            act.set_native(on);
+            held |= act.has_native_form();
+        }
+        held
+    }
+
     /// The slots' up rows back to zero. A placed pass's up launch skips the
     /// slots the host serves and the quantize after it reads every slot's
     /// row, so rows a faulted pass left non-finite fault the next valid one.
@@ -1787,6 +1798,18 @@ impl GpuModel<Body> {
     /// chose from the card's room ([`choose_pass_rows`]).
     pub fn pass_rows(&self) -> Result<usize, GpuError> {
         Ok(self.body(WHAT)?.prompt.rows())
+    }
+
+    /// The act columns the prompt pass's routed GEMMs read from the next pass on, on the layers
+    /// whose experts are NVFP4 and a build with the native FP4 product: `true` the native FP4 codes
+    /// (W4A4, how a load starts, the faster path), `false` the q8 blocks of 32 the step's gemv reads
+    /// (W4A8), the pass as it ran before the FP4 columns. The verification side's exact form: the
+    /// FP4 rounding of a row is about 15 times the q8 blocks' (derived: 7.6 to 9.5 % rms against 0.5
+    /// to 0.6 %), and the routers read it, so the pass-against-step clauses compare at `false`.
+    /// Returns whether a form holds the native columns after the call; a load with no such layer
+    /// and a build without the product answer `false` to either word. A decode step reads neither.
+    pub fn set_pass_native(&mut self, on: bool) -> Result<bool, GpuError> {
+        Ok(self.body_parts(WHAT)?.2.prompt.set_native(on))
     }
 
     /// [`GpuModel::prefill_with`] in passes of the most ids the prompt

@@ -1,13 +1,16 @@
 //! The arm harness of the nemotron_h_moe card gates (`gate_nemotron_h_moe_card32`,
 //! `gate_nemotron_h_moe_folder`): one placed load of a model on one card, its eager walk and its
-//! replay, and the two readings every arm gets, its last logits against the host arm's
-//! ([`near_host`]) and its prompt path against its own steps ([`prompt_arm`]). A gate includes it
+//! replay, and the readings every arm gets, its last logits against the host arm's
+//! ([`near_host`]) and its prompt path against its own steps ([`prompt_arm`]): the pass with its
+//! routed act columns at q8, the form the steps read, so the two compare like with like, and where
+//! the load holds native FP4 act columns the native pass against that q8 pass. A gate includes it
 //! by `#[path]` (as `shared/e2e.rs` is) and holds what differs: where the model comes from, the
 //! plan's levers, the cards, and its own clauses.
 
-use crate::e2e::{Run, argmax, cosine, fresh, max_delta, or_fault, same, second};
+use crate::e2e::{Run, argmax, cosine, fresh, max_delta, or_fault, same, same_bits, second};
 use bloomery_gpu::NemotronHMoeModel;
 use bloomery_gpu::model::StepMode;
+use bloomery_gpu_gates::tier::Tier;
 use bloomery_gpu_gates::{GateError, verdict};
 use model::arch::nemotron_h_moe::hparams::Hparams;
 use model::arch::nemotron_h_moe::place::{self as moe_place, Experts};
@@ -61,6 +64,40 @@ fn prompt_floor_of(variant: Option<&str>) -> f64 {
 fn prompt_floor() -> f64 {
     let variant = refset::fixture::selected().ok().flatten();
     prompt_floor_of(variant.as_deref())
+}
+
+/// Walks the native clause ([`native_near_q8`]) reads, each a pass of the load's pass size: the
+/// first is the walk every other clause runs.
+pub const NATIVE_WALKS: usize = 8;
+
+/// The cosine the median of the native pass's [`NATIVE_WALKS`] readings keeps against the q8
+/// pass's, in the tier `tier`. The FP4 codes round a routed GEMM's input rows at about 15 times the
+/// q8 blocks' rms [derived: E2M1 codes under UE4M3 scales a 16 values against q8 blocks of 32, a
+/// simulation over 2^16 normal draws, 9.5 % on gate·up rows and 7.6 % on relu² rows against 0.5 %
+/// and 0.6 %], and the routers read that noise: near-tied experts of about equal weight swap.
+/// PIN(2026-12-19): new clause, measured on the RTX 5090 (sm_120a) at f8d42cde1. Real tier: over
+/// 24 walks of 16 ids, passes of 1, 2, 4, 8 and 16 rows, both arms (240 readings), the last row's
+/// kept set differs from the q8 pass's in 7.7 of the 23 MoE layers on average (0 to 17; the q8 pass
+/// against the steps 0 to 5 on the gate's walk) and 1 - cos grows about 1.12 times a swap (median
+/// 4.6e-4 at 0 to 2 swaps, 2.4e-3 at 15 to 17): it is log-normal over the walks, median 1.04e-3,
+/// sigma 1.07, p99 1.1e-2, worst 1.58e-2 (cos 0.9842). One reading is therefore no instrument: a
+/// 6.25 % error in the act columns' scales reads 1.2e-2 (whole arm) and 4.5e-3 (split arm) a
+/// walk, inside that tail. The walks are independent draws, so the clause reads the median of 8
+/// at the pass size: per arm its log-sd is 1.2533 sigma / sqrt(8) = 0.43 (split) and 0.44
+/// (whole), over per-walk medians of 7.8e-4 and 1.5e-3, and 1 - 0.994 = 6e-3 sits 4.8 and 3.1 of
+/// them above (a false red 1e-6 and 1e-3 a run, from the log-normal fit); the gate's own readings
+/// are 6.4e-4 and 1.2e-3. The defects it must see, read by this clause on the whole arm:
+/// act-scale errors of 6.25 % 1.3e-2 (FAIL; the split arm reads 4.3e-3 and passes), of 25 % 7.1e-2
+/// and of 2x 3.9e-1 (FAIL on both). Fixture tier, one MoE layer and no swap: per-walk medians
+/// 4.8e-4 and 7.3e-4, sigma 0.67 and 0.52; 1 - 0.9982 = 1.8e-3 sits 4.4 and 4.0 log-sds
+/// above them, the gate reads 3.2e-4 and 5.4e-4, and a 6.25 % scale defect reads 2.6e-3 (whole
+/// arm, FAIL). A defect inside the noise (a few percent of one layer's scale) is the product
+/// kernels' gate, `gate_gemm`'s `nvfp4_native`, which reads exact sums.
+pub const fn native_floor(tier: Tier) -> f64 {
+    match tier {
+        Tier::Real => 0.994,
+        Tier::Fixture => 0.9982,
+    }
 }
 
 /// Tokens of the walk every clause runs.
@@ -256,26 +293,41 @@ pub fn near_host(clause: &str, name: &str, steps: Option<&Run>, host: Option<&[f
     pass
 }
 
-/// The prompt clause on arm `name`'s `run` over `ids`: the prompt path at passes of [`COLS`] rows
-/// and at the load's pass rows keeps the floor and the argmax band against the arm's own steps. The
-/// model is released at the end; an arm that did not run fails.
+/// The prompt clauses on arm `name`'s `run` over `ids`: the prompt path at passes of [`COLS`] rows
+/// and at the load's pass rows keeps [`COSINE_FLOOR`] and the argmax band against the arm's own
+/// steps, its routed act columns at q8 as the steps read them (`clause`); and, where `native` names
+/// a clause and its floor, the native FP4 pass keeps that floor against the q8 pass
+/// ([`native_near_q8`]). The model is released at the end; an arm that did not run fails.
 pub fn prompt_arm(
     clause: &str,
     name: &str,
     run: Option<(Model, Run)>,
     ids: &[u32],
+    native: Option<(&str, f64)>,
 ) -> Result<bool, GateError> {
-    let pass = match run {
-        Some((mut m, steps)) => prompt_near_steps(clause, name, &mut m, ids, &steps)?,
-        None => false,
+    let (steps_ok, native_ok) = match run {
+        Some((mut m, steps)) => {
+            let steps_ok = prompt_near_steps(clause, name, &mut m, ids, &steps)?;
+            let native_ok = match native {
+                Some((nclause, floor)) => native_near_q8(nclause, name, &mut m, floor)?,
+                None => true,
+            };
+            (steps_ok, native_ok)
+        }
+        None => (false, false),
     };
-    if !pass {
+    if !steps_ok {
         println!("clause {clause} FAIL (arm {name})");
     }
-    Ok(pass)
+    if let (false, Some((nclause, _))) = (native_ok, native) {
+        println!("clause {nclause} FAIL (arm {name})");
+    }
+    Ok(steps_ok && native_ok)
 }
 
-/// The prompt clause on arm `name`'s model `m`, its steps `steps` over `ids`.
+/// The prompt clause on arm `name`'s model `m`, its steps `steps` over `ids`, with the routed act
+/// columns at q8 (`set_pass_native(false)`): the step's gemv reads q8 blocks, so the pass is
+/// held to it where it reads the same rounding, whatever the build's native FP4 product does.
 fn prompt_near_steps(
     clause: &str,
     name: &str,
@@ -286,6 +338,7 @@ fn prompt_near_steps(
     let want = steps.logits.last().ok_or("an arm's walk is empty")?;
     let cap = m.pass_rows()?;
     let floor = prompt_floor();
+    m.set_pass_native(false)?;
     let mut pass = true;
     for rows in [COLS.min(cap), cap] {
         m.reset()?;
@@ -302,5 +355,65 @@ fn prompt_near_steps(
             floor,
         );
     }
+    Ok(pass)
+}
+
+/// The walk `k`: [`NATIVE_WALKS`] walks of [`PROMPT_LEN`] ids over `vocab`, the first the
+/// multiplicative walk every gate runs (`e2e::walk`), the others the same walk shifted by 104729 a
+/// step of `k` (a prime past the walk's own stride), each a draw of the routers' near-ties.
+fn walk_k(k: usize, vocab: usize) -> Vec<u32> {
+    (0..PROMPT_LEN)
+        .map(|i| {
+            u32::try_from(1_000 + (i * 7_919 + 13 + 104_729 * k) % (vocab - 1_000)).unwrap_or(1)
+        })
+        .collect()
+}
+
+/// The native clause on arm `name`'s model `m`: over [`NATIVE_WALKS`] walks, each at one pass of
+/// the load's pass rows, the cosine of the native FP4 pass's last logits against the q8 pass's;
+/// the median of the walks keeps `floor` ([`native_floor`]), and the two passes differ (a native
+/// pass bit-equal to the q8 pass did not read the native columns). A load none of whose routed
+/// layers holds native act columns (a build without the product, or experts that are not NVFP4)
+/// has nothing to compare and says so.
+fn native_near_q8(clause: &str, name: &str, m: &mut Model, floor: f64) -> Result<bool, GateError> {
+    if !m.set_pass_native(true)? {
+        println!(
+            "{clause}: arm {name}: not run: no routed layer of this load holds native FP4 act \
+             columns (a build without the product, or experts that are not NVFP4)"
+        );
+        return Ok(true);
+    }
+    let cap = m.pass_rows()?;
+    let vocab = m.logits()?.len();
+    let mut cosines = Vec::with_capacity(NATIVE_WALKS);
+    let mut differs = false;
+    for k in 0..NATIVE_WALKS {
+        let ids = walk_k(k, vocab);
+        let mut logits = Vec::with_capacity(2);
+        for native in [false, true] {
+            m.set_pass_native(native)?;
+            m.reset()?;
+            if or_fault(clause, "the prompt", m.prefill_with(&ids, cap))?.is_none() {
+                return Ok(false);
+            }
+            logits.push(m.logits()?);
+        }
+        differs |= !same_bits(&logits[0], &logits[1]);
+        cosines.push(cosine(&logits[1], &logits[0]));
+    }
+    m.set_pass_native(true)?;
+    cosines.sort_by(f64::total_cmp);
+    let median = f64::midpoint(cosines[NATIVE_WALKS / 2 - 1], cosines[NATIVE_WALKS / 2]);
+    let pass = differs && median >= floor;
+    println!(
+        "{clause}: arm {name}, native pass against the q8 pass at passes of {cap} rows over {NATIVE_WALKS} \
+         walks: cosines {} median {median:.6} (floor {floor}), the passes differ {differs} {}",
+        cosines
+            .iter()
+            .map(|c| format!("{c:.6}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        verdict(pass)
+    );
     Ok(pass)
 }

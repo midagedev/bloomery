@@ -26,7 +26,11 @@
 //! activations' rounding and their sums' order alone, in the folder's NVFP4 planes as in the
 //! 32-value stacks, so the floor is [`moe_arm::COSINE_FLOOR`] and the argmax is held wherever the
 //! host arm's top-1 margin passes twice the max |Δ| [derived from that precedent, not tuned; the
-//! first box run prints each cosine beside the floor].
+//! first box run prints each cosine beside the floor]. That holds for the steps and for the prompt
+//! pass with its routed act columns at q8, the steps' own rounding. A native FP4 build's prompt
+//! pass reads FP4 codes there by default (W4A4), about 15 times that rounding, and the routers
+//! of the real folder swap near-tied experts on it, so it is read by its own clause against the
+//! q8 pass ([`moe_arm::native_floor`]).
 //!
 //! The clauses, each printing lines ending in PASS or FAIL (a step that raises the card's fault
 //! word is a FAIL naming the fault). A mutant that moves every arm's bits alike (a scale the map
@@ -47,9 +51,16 @@
 //!   keep the same floor and argmax band against the `host` arm's. Mutant (red): the same two.
 //! - `folder_prompt_near_steps` (self-consistency): on the `split` and `whole` arms, the prompt
 //!   path over the walk at passes of [`moe_arm::COLS`] rows and at the load's pass rows (the NVFP4
-//!   GEMMs at both) keeps the same floor and argmax band against the arm's own steps. Mutant
-//!   (red): the prompt route's restore over the stack's scales given 1.0 while the step keeps
-//!   them, or the pass's relu² read as relu where the step reads relu².
+//!   GEMMs at both, their routed act columns at q8 as the steps read them) keeps the same floor
+//!   and argmax band against the arm's own steps. Mutant (red): the prompt route's restore over
+//!   the stack's scales given 1.0 while the step keeps them, or the pass's relu² read as relu
+//!   where the step reads relu².
+//! - `folder_prompt_native_near_q8` (self-consistency): on the same arms, on a build with the
+//!   native FP4 product, the prompt pass with its routed act columns as FP4 codes keeps
+//!   [`moe_arm::native_floor`] against the q8 pass, as the median of eight walks at the pass size
+//!   (one reading of a real-depth load is a draw of the routers' near-ties), and differs from it
+//!   (a pass bit-equal to the q8 one did not read the FP4 codes). Mutant (red): the act columns'
+//!   scales off by 6.25 % or more.
 //! - `folder_near_twin` (a diagnostic: it prints and decides nothing): the folder's last-position
 //!   logits on the `whole` arm against the twin's on its own whole placed load, over the same ids.
 //!   The two files round the same weights differently (NVFP4 against Q5_0, Q5_1 and Q8_0), so no
@@ -100,7 +111,8 @@ mod gate {
 
     use crate::e2e::{argmax, cosine, max_delta, walk};
     use crate::moe_arm::{
-        CTX_SPARE, PROMPT_LEN, Premise, Words, arm, last_logits, near_host, prompt_arm, whole_fits,
+        CTX_SPARE, PROMPT_LEN, Premise, Words, arm, last_logits, native_floor, near_host,
+        prompt_arm, whole_fits,
     };
     use crate::{folder, gate_card};
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
@@ -124,6 +136,9 @@ mod gate {
     const PROMPT: &str = "folder_prompt_near_steps";
     /// The prompt clause's part on the `whole` arm, left where the card has no room for the arm.
     const PROMPT_WHOLE: &str = "folder_prompt_near_steps (whole arm)";
+    const NATIVE: &str = "folder_prompt_native_near_q8";
+    /// The native clause's part on the `whole` arm, left where the card has no room for the arm.
+    const NATIVE_WHOLE: &str = "folder_prompt_native_near_q8 (whole arm)";
     const TWIN: &str = "folder_near_twin";
 
     /// What the split arm is called in the clauses' lines.
@@ -270,6 +285,7 @@ mod gate {
         let ctx = u64::try_from(PROMPT_LEN + CTX_SPARE)?;
         let split = tier::run_clause(SPLIT, Tag::SelfConsistency)?;
         let prompt = tier::run_clause(PROMPT, Tag::SelfConsistency)?;
+        let native = tier::run_clause(NATIVE, Tag::SelfConsistency)?;
         let gate = gate_card::card()?;
         let room = gate_card::room()?;
         // The `whole` arm's premise, read from the plan before any load: a card whose plan keeps
@@ -282,8 +298,11 @@ mod gate {
         );
         let whole = tier::room_clause(WHOLE, fits)?;
         if prompt && !fits {
-            // The prompt clause reads the `whole` arm too: that part is left by name.
+            // The prompt clauses read the `whole` arm too: that part is left by name.
             tier::room_clause(PROMPT_WHOLE, false)?;
+        }
+        if native && !fits {
+            tier::room_clause(NATIVE_WHOLE, false)?;
         }
         let source = || model_at(&path);
         let words = Words::clause();
@@ -322,7 +341,9 @@ mod gate {
             (WHOLE, "whole", Premise::Whole, whole),
         ] {
             let arm_runs = premise != Premise::Whole || fits;
-            if !arm_runs || (!on && !prompt && !(twin.is_some() && premise == Premise::Whole)) {
+            if !arm_runs
+                || (!on && !prompt && !native && !(twin.is_some() && premise == Premise::Whole))
+            {
                 continue;
             }
             let levers = if premise == Premise::Split {
@@ -350,7 +371,8 @@ mod gate {
                     .and_then(|(_, steps)| steps.logits.last().cloned());
             }
             if prompt {
-                ok &= prompt_arm(PROMPT, name, run, &ids)?;
+                let native = native.then_some((NATIVE, native_floor(Tier::from_env()?)));
+                ok &= prompt_arm(PROMPT, name, run, &ids, native)?;
             }
         }
         match (twin, whole_last) {
@@ -391,8 +413,9 @@ mod gate {
         println!(
             "PASSED: {NAME} the checkpoint folder's NVFP4 routed experts: the split and whole arms' \
              logits keep the floor and the argmax band against every expert on the host, each arm's \
-             eager and replayed walks are bit-identical, and the prompt path keeps the floor \
-             against each arm's steps"
+             eager and replayed walks are bit-identical, the prompt path keeps the floor \
+             against each arm's steps, and the native FP4 prompt pass keeps its band against the \
+             q8 pass"
         );
         Ok(())
     }
