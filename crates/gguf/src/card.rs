@@ -480,6 +480,9 @@ pub enum EmbedEntry {
     Q8_0,
     /// `Q38Kernels::enqueue_embed_rows` (`embed_rows_bf16`) over BF16 words.
     Bf16,
+    /// `Q38Kernels::enqueue_embed_rows_nvfp4` (`embed_rows_nvfp4`) over the matrix's planes and
+    /// the tensor's scale, in `crates/gpu/src/q38.rs`.
+    Nvfp4,
 }
 
 impl DownEntry {

@@ -1276,6 +1276,9 @@ mod tests {
 
     // PIN(2026-12-04): IQ4_NL joined `EmbedEntry` (`embed_rows_iq4nl`, 8 × 18 B
     // blocks per 256 values) so unsloth GGUFs with IQ4_NL `token_embd` load on card.
+    // PIN(2026-12-19): NVFP4 joined `EmbedEntry` (`embed_rows_nvfp4` over the resident planes
+    // and the tensor's scale, bit for bit `scale · dequant_row`) so an NVFP4 `token_embd`
+    // (Muse Glimmer's 756 MB table) loads on card; every other pair is unchanged.
     #[test]
     fn embed_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -1287,6 +1290,7 @@ mod tests {
                 (GgmlType::Q5_K, EmbedEntry::Q5k),
                 (GgmlType::Q6_K, EmbedEntry::Q6k),
                 (GgmlType::BF16, EmbedEntry::Bf16),
+                (GgmlType::NVFP4, EmbedEntry::Nvfp4),
                 (GgmlType::IQ4_NL, EmbedEntry::Iq4nl),
                 (GgmlType::IQ4_XS, EmbedEntry::Iq4xs),
             ]

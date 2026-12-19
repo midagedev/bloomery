@@ -220,6 +220,7 @@ generate_ds41 embed_rows 0 0
 generate_ds41 embed_rows_bf16 0 0
 # PIN(2026-11-14): embed_rows_iq4xs: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned (the sm_86 cc 8.6 scan reads 0/0), not a measured no-spill claim.
 generate_ds41   embed_rows_iq4xs                         0           0
+generate_ds41 embed_rows_nvfp4 0 0
 generate_ds41 embed_rows_q3k 0 0
 generate_ds41 embed_rows_q4k 0 0
 generate_ds41 embed_rows_q5_0 0 0
@@ -334,8 +335,10 @@ generate_ds41 gqa_flash_seg_64 0 0
 generate_ds41 gqa_flash_seg_g5 0 0
 generate_ds41 gqa_flash_seg_h128_swa 0 0
 generate_ds41 gqa_flash_seg_h128_swa_g4 0 0
+generate_ds41 gqa_flash_seg_h128_swa_p2 0 0
 generate_ds41 gqa_flash_seg_h128_swa_ring 0 0
 generate_ds41 gqa_flash_seg_h128_swa_ring_g4 0 0
+generate_ds41 gqa_flash_seg_h128_swa_ring_p2 0 0
 generate_ds41 gqa_flash_seg_k192 0 0
 generate_ds41 gqa_flash_seg_mma 0 0
 generate_ds41 gqa_flash_seg_mma_256 0 0

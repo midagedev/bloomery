@@ -206,9 +206,12 @@ pub fn launch(name: &str, ty: GgmlType) -> Result<Launch, String> {
             .ok_or_else(|| lacks("dense site")),
         Reader::KB => k_b(name, ty).map(|()| Launch::KUp),
         Reader::VB => v_b(name, ty).map(Launch::VUp),
-        Reader::Embed => kernels::embed(ty)
-            .map(Launch::Embed)
-            .ok_or_else(|| lacks("embedding")),
+        // The body embeds on the host (`EmbedTable`), whose `dequant_row` rows carry no NVFP4
+        // tensor scale: an NVFP4 table stays refused here though the card's row table holds it.
+        Reader::Embed => match kernels::embed(ty) {
+            Some(EmbedEntry::Nvfp4) | None => Err(lacks("embedding")),
+            Some(entry) => Ok(Launch::Embed(entry)),
+        },
         Reader::Head => kernels::head(ty)
             .map(Launch::Head)
             .ok_or_else(|| lacks("head")),
@@ -484,6 +487,22 @@ mod tests {
                 other => panic!("{ty}: {other:?}"),
             }
         }
+    }
+
+    /// The embedding is a host walk's: an NVFP4 table, which the card's row table holds, is
+    /// refused by name because the host rows carry no tensor scale; the K-quant rows run.
+    /// Mutant: the arm answers `kernels::embed` for every type it names.
+    #[test]
+    fn an_nvfp4_embedding_is_refused_by_name() {
+        let name = "token_embd.weight";
+        match launch(name, GgmlType::NVFP4) {
+            Err(e) if e.contains(name) && e.contains(&GgmlType::NVFP4.to_string()) => {}
+            other => panic!("NVFP4: {other:?}"),
+        }
+        assert_eq!(
+            launch(name, GgmlType::Q5_K),
+            Ok(Launch::Embed(EmbedEntry::Q5k))
+        );
     }
 
     /// A routed stack of a type the table gives no gate·up or down entry is refused by name, and

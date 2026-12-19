@@ -55,18 +55,22 @@ pub struct Head128Scratch {
     pub segments: u64,
     pub input: Forms,
     pub output: Forms,
+    /// A layer's output gate is a projection of its own: its rows and the attended rows gated by
+    /// them are two more buffers of the width of the query.
+    pub gate: bool,
 }
 
 impl Head128Scratch {
-    /// Checked bytes for Q/K/V, normalized/residual rows, attention/partials,
-    /// selected wide forms and the one-matrix route table.
+    /// Checked bytes for Q/K/V, normalized/residual rows, attention/partials, the output gate's
+    /// two rows when the layers have one, selected wide forms and the one-matrix route table.
     #[must_use]
     pub fn bytes(self, rows: u64) -> Option<u64> {
         let partial = self.heads.checked_mul(self.segments)?.checked_mul(130)?;
+        let gate = if self.gate { 2 } else { 0 };
         let values = self
             .hidden
             .checked_mul(2)?
-            .checked_add(self.query.checked_mul(2)?)?
+            .checked_add(self.query.checked_mul(2 + gate)?)?
             .checked_add(self.key_value.checked_mul(2)?)?
             .checked_add(partial)?;
         let floats = values.checked_mul(rows)?.checked_mul(4)?;

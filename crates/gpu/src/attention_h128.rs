@@ -5,10 +5,10 @@
 //! between slots. Ring appends are cut to `capacity - window + 1` rows before attention, so
 //! a later row never overwrites a key still readable by the first row of the chunk.
 //!
-//! The flash takes eight query heads a key head, with or without per-head sinks, or four with
-//! none. The rope table the caller passes to [`Binding::enqueue`] is built from the layer's own
-//! `Rope`, factors included when the layer has them: the kernels read the table, whatever made
-//! it. A layer's heads turn after their RMS norms one of three ways ([`Turn`]): not at all, in
+//! The flash takes eight query heads a key head, with or without per-head sinks, or four or
+//! sixteen with none (sixteen as two packs of eight over each key head's plane). The rope table
+//! the caller passes to [`Binding::enqueue`] is built from the layer's own `Rope`, factors
+//! included when the layer has them: the kernels read the table, whatever made it. A layer's heads turn after their RMS norms one of three ways ([`Turn`]): not at all, in
 //! NeoX halves over the whole head, or in NORM pairs over the whole head — the table is the same
 //! for both turns; which values pair up is the append kernel's.
 //!
@@ -23,11 +23,19 @@
 //! [`Binding::enqueue_norm`], [`Binding::enqueue_qkv`], [`Binding::enqueue_attend`],
 //! [`Binding::enqueue_out`], in that order, each reading what the one before wrote into the
 //! [`Scratch`].
+//!
+//! A layer whose output gate is a projection of the layer input of its own ([`OutGate::Proj`],
+//! one gate value for each value the attention writes: `attn_gate`) loads that fourth projection
+//! beside q, k and v: [`Binding::enqueue_qkv`] writes it ([`Scratch::gate`]) and
+//! [`Binding::enqueue_out`] gates the attended rows by it (`attn · sigmoid(gate)`, the common
+//! out-gate kernel of `linear::out_gate`) into [`Scratch::gated`] before the O projection reads
+//! them. [`Scratch::attended`] stays the flash's own rows.
 
 use crate::attention_h128_ring;
 use crate::flash_gqa::{HEAD, window_segments};
 use crate::flash_gqa_h128_swa::{H128SwaArgs, H128SwaKernels, group_sinks_refusal, served_group};
 use crate::gemm::{GEMM_MAX_SLOTS, Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
+use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
 use crate::qk_rms::{QkRmsArgs, QkRmsKernels};
 use crate::rope_neox::{NeoxArgs, RopeNeoxKernels};
 use crate::rope_table::RopeRows;
@@ -67,6 +75,7 @@ const SITES: &[SiteTy] = &[
     SiteTy::Mxfp8,
     SiteTy::Fp8B128,
     SiteTy::Bf16,
+    SiteTy::Nvfp4,
 ];
 
 struct Projection {
@@ -177,6 +186,9 @@ pub struct Binding {
     k: Projection,
     v: Projection,
     o: Projection,
+    /// The output gate's projection of the layer input (`attn_gate`), for a layer whose gate is
+    /// [`OutGate::Proj`].
+    gate: Option<Projection>,
 }
 
 fn vector(file: &Split, w: &Weights, name: String, len: usize) -> Result<String, GpuError> {
@@ -208,6 +220,8 @@ struct Admitted {
     capacity: usize,
     turn: Turn,
     sinks: bool,
+    /// The layer's output gate is a projection of its own ([`OutGate::Proj`]).
+    gate: bool,
 }
 
 fn admit(layer: usize, g: &Gqa, hidden: usize, eps: f32, ctx: usize) -> Result<Admitted, GpuError> {
@@ -233,13 +247,16 @@ fn admit(layer: usize, g: &Gqa, hidden: usize, eps: f32, ctx: usize) -> Result<A
             ));
         }
     };
-    if g.out_gate != OutGate::None {
+    // The gate of its own projection is the one the common out-gate kernel gates by here; a gate
+    // packed into q's rows, one a head or a latent's has another shape, refused by name.
+    if !matches!(g.out_gate, OutGate::None | OutGate::Proj) {
         return Err(GpuError::shape(
             WHAT,
             format!(
-                "layer {layer} has output gate {:?}; the gate is the output-gate kernel's launch, \
-                 which this binding does not run",
-                g.out_gate
+                "layer {layer} has output gate {:?}; this binding runs no gate or {:?}, a \
+                 projection of the layer input of its own gated by the output-gate kernel",
+                g.out_gate,
+                OutGate::Proj
             ),
         ));
     }
@@ -278,6 +295,7 @@ fn admit(layer: usize, g: &Gqa, hidden: usize, eps: f32, ctx: usize) -> Result<A
         capacity,
         turn,
         sinks: g.sinks,
+        gate: g.out_gate == OutGate::Proj,
     })
 }
 
@@ -345,6 +363,10 @@ impl Binding {
             k,
             v,
             o: Projection::load(file, w, names::attn_output(layer), hidden, qwidth)?,
+            gate: a
+                .gate
+                .then(|| Projection::load(file, w, names::attn_gate(layer), qwidth, hidden))
+                .transpose()?,
         })
     }
 
@@ -360,6 +382,11 @@ impl Binding {
     #[must_use]
     pub fn turn(&self) -> Turn {
         self.turn
+    }
+    /// Whether the layer gates its attended rows by a projection of its own.
+    #[must_use]
+    pub fn has_gate(&self) -> bool {
+        self.gate.is_some()
     }
     /// Maximum append-then-attend chunk. Plane rows have no overwrite hazard.
     #[must_use]
@@ -499,6 +526,7 @@ impl Binding {
             || s.hidden != self.hidden
             || s.heads != self.heads
             || s.kv != self.kv
+            || (self.gate.is_some() && s.gate.is_none())
         {
             return Err(self.misfit(m));
         }
@@ -552,7 +580,8 @@ impl Binding {
 
     /// Stage 2: the dense route of `m` rows (which [`Binding::enqueue_out`] reads too), the
     /// input's typed forms, and the q, k and v projections of the scratch's normed rows into its
-    /// q, k and v rows ([`Scratch::q`], [`Scratch::k`], [`Scratch::v`]).
+    /// q, k and v rows ([`Scratch::q`], [`Scratch::k`], [`Scratch::v`]), and a gated layer's gate
+    /// projection of the same rows into [`Scratch::gate`].
     pub fn enqueue_qkv(
         &self,
         gpu: &Gpu,
@@ -570,20 +599,26 @@ impl Binding {
         k.gemm
             .enqueue_route_dense(gpu.stream(), m, &mut s.route, fault)?;
         s.routed = m;
-        s.input.quantize(
-            gpu,
-            &wide,
-            fault,
-            &s.xn,
-            m,
-            &[self.q.ty, self.k.ty, self.v.ty],
-        )?;
+        let (tys, n) = (
+            [
+                self.q.ty,
+                self.k.ty,
+                self.v.ty,
+                self.gate.as_ref().map_or(self.q.ty, |g| g.ty),
+            ],
+            3 + usize::from(self.gate.is_some()),
+        );
+        s.input.quantize(gpu, &wide, fault, &s.xn, m, &tys[..n])?;
         self.q
             .enqueue(gpu, w, &wide, &s.input, &s.xn, &s.route, m, &mut s.q)?;
         self.k
             .enqueue(gpu, w, &wide, &s.input, &s.xn, &s.route, m, &mut s.k)?;
         self.v
-            .enqueue(gpu, w, &wide, &s.input, &s.xn, &s.route, m, &mut s.v)
+            .enqueue(gpu, w, &wide, &s.input, &s.xn, &s.route, m, &mut s.v)?;
+        if let (Some(gate), Some(rows)) = (&self.gate, s.gate.as_mut()) {
+            gate.enqueue(gpu, w, &wide, &s.input, &s.xn, &s.route, m, rows)?;
+        }
+        Ok(())
     }
 
     /// Stage 3: the head RMS norms and the layer's turn of the scratch's q and k rows in place,
@@ -668,7 +703,8 @@ impl Binding {
         )
     }
 
-    /// Stage 4: the O projection of the scratch's attended rows into its delta rows
+    /// Stage 4: the O projection of the scratch's attended rows (a gated layer's, gated first:
+    /// `attended · sigmoid(gate)` into [`Scratch::gated`]) into its delta rows
     /// ([`Scratch::delta`]), over the route [`Binding::enqueue_qkv`] wrote for the same `m`
     /// (another `m` is refused by name).
     pub fn enqueue_out(
@@ -695,18 +731,32 @@ impl Binding {
             gemm: &k.gemm,
             g32: Some(&k.g32),
         };
+        if self.gate.is_some() {
+            let (Some(gate), Some(gated)) = (s.gate.as_ref(), s.gated.as_mut()) else {
+                return Err(self.misfit(m));
+            };
+            k.out_gate.enqueue_out_gate(
+                gpu.stream(),
+                OutGateArgs {
+                    kind: OutGate::Proj,
+                    attn: &s.attended,
+                    gate,
+                    n_head: self.heads,
+                    m,
+                    fault,
+                    y: gated,
+                },
+            )?;
+        }
+        let into_o = if self.gate.is_some() {
+            s.gated.as_ref().ok_or_else(|| self.misfit(m))?
+        } else {
+            &s.attended
+        };
         s.output
-            .quantize(gpu, &wide, fault, &s.attended, m, &[self.o.ty])?;
-        self.o.enqueue(
-            gpu,
-            w,
-            &wide,
-            &s.output,
-            &s.attended,
-            &s.route,
-            m,
-            &mut s.delta,
-        )
+            .quantize(gpu, &wide, fault, into_o, m, &[self.o.ty])?;
+        self.o
+            .enqueue(gpu, w, &wide, &s.output, into_o, &s.route, m, &mut s.delta)
     }
 }
 
@@ -791,6 +841,7 @@ pub struct Kernels {
     rope: RopeNeoxKernels,
     flash: H128SwaKernels,
     ring: attention_h128_ring::Kernels,
+    out_gate: OutGateKernels,
 }
 
 impl Kernels {
@@ -802,6 +853,7 @@ impl Kernels {
             rope: RopeNeoxKernels::load(gpu.context())?,
             flash: H128SwaKernels::load(gpu.context())?,
             ring: attention_h128_ring::Kernels::load(gpu.context())?,
+            out_gate: OutGateKernels::load(gpu.context())?,
         })
     }
     #[must_use]
@@ -910,6 +962,10 @@ pub struct Scratch {
     k: DeviceBuffer<f32>,
     v: DeviceBuffer<f32>,
     attended: DeviceBuffer<f32>,
+    /// The gate projection's rows and the attended rows gated by them: held when a binding of the
+    /// scratch's layers has an output gate ([`Binding::has_gate`]).
+    gate: Option<DeviceBuffer<f32>>,
+    gated: Option<DeviceBuffer<f32>>,
     delta: DeviceBuffer<f32>,
     part_v: DeviceBuffer<f32>,
     part_ms: DeviceBuffer<f32>,
@@ -920,10 +976,19 @@ pub struct Scratch {
     routed: usize,
 }
 
-fn layout(
-    bindings: &[Binding],
-    rows: usize,
-) -> Result<(usize, usize, usize, usize, WideForms, WideForms), GpuError> {
+/// The widths, forms and buffers a scratch of `bindings` holds ([`Scratch::new`],
+/// [`Scratch::planned_bytes`]).
+struct Layout {
+    hidden: usize,
+    heads: usize,
+    kv: usize,
+    segs: usize,
+    input: WideForms,
+    output: WideForms,
+    gate: bool,
+}
+
+fn layout(bindings: &[Binding], rows: usize) -> Result<Layout, GpuError> {
     let first = bindings
         .first()
         .ok_or_else(|| GpuError::shape(WHAT, "at least one binding required"))?;
@@ -942,6 +1007,9 @@ fn layout(
     let mut segs = 1;
     for b in bindings {
         input = input.union(WideActs::wants_of(&[b.q.ty, b.k.ty, b.v.ty]));
+        if let Some(g) = &b.gate {
+            input = input.union(WideActs::wants(g.ty));
+        }
         output = output.union(WideActs::wants(b.o.ty));
         segs = segs.max(window_segments(b.window));
     }
@@ -949,14 +1017,37 @@ fn layout(
     let (input, output) = (input.without_f32(), output.without_f32());
     // `Head128Scratch`, the plan's count, has no native FP4 columns.
     let (input, output) = (input.without_native(), output.without_native());
-    Ok((first.hidden, first.heads, first.kv, segs, input, output))
+    Ok(Layout {
+        hidden: first.hidden,
+        heads: first.heads,
+        kv: first.kv,
+        segs,
+        input,
+        output,
+        gate: bindings.iter().any(Binding::has_gate),
+    })
 }
 
 impl Scratch {
     pub fn new(gpu: &Gpu, bindings: &[Binding], rows: usize) -> Result<Self, GpuError> {
-        let (hidden, heads, kv, segs, input, output) = layout(bindings, rows)?;
+        let Layout {
+            hidden,
+            heads,
+            kv,
+            segs,
+            input,
+            output,
+            gate,
+        } = layout(bindings, rows)?;
         let _ = Self::planned_bytes(bindings, rows)?;
         let stream = gpu.stream();
+        let wide = |n: bool| -> Result<Option<DeviceBuffer<f32>>, GpuError> {
+            Ok(if n {
+                Some(DeviceBuffer::zeroed(stream, rows * heads * HEAD)?)
+            } else {
+                None
+            })
+        };
         Ok(Self {
             rows,
             hidden,
@@ -967,6 +1058,8 @@ impl Scratch {
             k: DeviceBuffer::zeroed(stream, rows * kv * HEAD)?,
             v: DeviceBuffer::zeroed(stream, rows * kv * HEAD)?,
             attended: DeviceBuffer::zeroed(stream, rows * heads * HEAD)?,
+            gate: wide(gate)?,
+            gated: wide(gate)?,
             delta: DeviceBuffer::zeroed(stream, rows * hidden)?,
             part_v: DeviceBuffer::zeroed(stream, rows * heads * segs * HEAD)?,
             part_ms: DeviceBuffer::zeroed(stream, rows * heads * segs * 2)?,
@@ -1006,6 +1099,18 @@ impl Scratch {
     pub fn attended(&self) -> &DeviceBuffer<f32> {
         &self.attended
     }
+    /// The gate projection's rows, `heads` heads of [`HEAD`] values a token
+    /// ([`Binding::enqueue_qkv`]): `None` when no layer of the scratch has an output gate.
+    #[must_use]
+    pub fn gate(&self) -> Option<&DeviceBuffer<f32>> {
+        self.gate.as_ref()
+    }
+    /// The attended rows gated by [`Scratch::gate`], as [`Scratch::attended`]'s shape: what a
+    /// gated layer's O projection reads ([`Binding::enqueue_out`]); `None` as [`Scratch::gate`].
+    #[must_use]
+    pub fn gated(&self) -> Option<&DeviceBuffer<f32>> {
+        self.gated.as_ref()
+    }
     /// The O projection's rows, `hidden` f32 a token ([`Binding::enqueue_out`]).
     #[must_use]
     pub fn delta(&self) -> &DeviceBuffer<f32> {
@@ -1013,7 +1118,15 @@ impl Scratch {
     }
     /// Exact device allocation, including typed activation forms and the dense route table.
     pub fn planned_bytes(bindings: &[Binding], rows: usize) -> Result<usize, GpuError> {
-        let (hidden, heads, kv, segs, input, output) = layout(bindings, rows)?;
+        let Layout {
+            hidden,
+            heads,
+            kv,
+            segs,
+            input,
+            output,
+            gate,
+        } = layout(bindings, rows)?;
         let shape = Head128Scratch {
             hidden: hidden as u64,
             query: (heads * HEAD) as u64,
@@ -1028,6 +1141,7 @@ impl Scratch {
                 q128: output.q128,
                 q32: output.q32,
             },
+            gate,
         };
         shape
             .bytes(rows as u64)
@@ -1049,6 +1163,11 @@ impl Scratch {
         .iter()
         .map(|b| b.num_bytes())
         .sum::<usize>()
+            + [&self.gate, &self.gated]
+                .iter()
+                .filter_map(|b| b.as_ref())
+                .map(|b| b.num_bytes())
+                .sum::<usize>()
             + self.input.bytes()
             + self.output.bytes()
             + self.route.bytes()
@@ -1189,20 +1308,298 @@ mod tests {
         );
     }
 
-    /// The per-head output gate is the gate kernel's launch: refused by name, not run silently
-    /// without it.
+    /// A group of sixteen (32 query heads over 2 key heads, the Muse family's) runs sliding on the
+    /// ring in either turn and full on the plane without one, with no sinks; the gate of its own
+    /// projection is carried.
     #[test]
-    fn an_output_gate_is_refused_by_name() {
-        for gate in [OutGate::ProjHead, OutGate::Proj, OutGate::Packed] {
+    fn a_group_of_sixteen_runs_sliding_and_full() {
+        let glimmer = |rope: Rope, window: Option<u32>| Gqa {
+            heads: 32,
+            kv_heads: 2,
+            out_gate: OutGate::Proj,
+            ..layer(rope, window)
+        };
+        let norm = Rope {
+            mode: RopeMode::NormTail,
+            ..neox(false)
+        };
+        let nope = Rope {
+            mode: RopeMode::None,
+            dims: 0,
+            base: 0.0,
+            yarn: None,
+            factors: false,
+        };
+        for (rope, turn) in [(neox(false), Turn::Neox), (norm, Turn::NormPair)] {
+            let sliding = admitted(&glimmer(rope, Some(2048))).expect("sliding");
+            assert_eq!((sliding.heads, sliding.kv, sliding.window), (32, 2, 2048));
+            assert_eq!(sliding.capacity, 2560);
+            assert!(sliding.turn == turn && !sliding.sinks && sliding.gate);
+        }
+        let full = admitted(&glimmer(nope, None)).expect("full");
+        assert_eq!((full.window, full.capacity), (0, 4096));
+        assert!(full.turn == Turn::None && !full.sinks && full.gate);
+    }
+
+    /// Sinks at a group of sixteen are refused by name, as at four: no entry folds them.
+    #[test]
+    fn a_group_of_sixteen_with_sinks_is_refused() {
+        for window in [Some(2048), None] {
             let g = Gqa {
-                out_gate: gate,
-                ..layer(neox(false), Some(256))
+                heads: 32,
+                kv_heads: 2,
+                sinks: true,
+                ..layer(neox(false), window)
             };
             let e = refusal(admitted(&g));
+            assert!(
+                e.contains("layer 3")
+                    && e.contains("a group of 16 query heads a key head folds no per-head sinks"),
+                "{e}"
+            );
+        }
+    }
+
+    /// An output gate that is a projection of the layer input of its own is admitted and carried;
+    /// every other gate (packed into q's rows, one a head, a latent's) is refused by name, not run
+    /// silently without it. A layer with none carries none.
+    // PIN(2026-12-19): replaces `an_output_gate_is_refused_by_name`, which refused every gate.
+    // Derivation: `OutGate::Proj` is the gate whose projection (`attn_gate`) the binding loads and
+    // whose gating `enqueue_out` runs through the common `OutGateKernels`; the other three gates
+    // have no launch here and stay refused by name.
+    #[test]
+    fn only_the_projection_output_gate_is_admitted() {
+        let with = |gate: OutGate| Gqa {
+            out_gate: gate,
+            ..layer(neox(false), Some(256))
+        };
+        assert!(admitted(&with(OutGate::Proj)).expect("the projection").gate);
+        assert!(!admitted(&with(OutGate::None)).expect("no gate").gate);
+        for gate in [OutGate::ProjHead, OutGate::Packed, OutGate::QLatent] {
+            let e = refusal(admitted(&with(gate)));
             assert!(
                 e.contains(&format!("{gate:?}")) && e.contains("output-gate kernel"),
                 "{e}"
             );
+        }
+    }
+
+    /// A layer of Glimmer's shape (32 query heads over 2 key heads of 128, a window of 2,048 on
+    /// the ring, an output gate of its own projection) over a file of the given `shapes`.
+    fn glimmer_spec() -> LayerSpec {
+        use model::arch::models::{Act, Ffn, Residual};
+        LayerSpec {
+            mixer: Mixer::Gqa(Gqa {
+                heads: 32,
+                kv_heads: 2,
+                out_gate: OutGate::Proj,
+                ..layer(neox(false), Some(2048))
+            }),
+            ffn: Ffn::Dense {
+                ff: 64,
+                act: Act::SwiGlu { limit: None },
+            },
+            residual: Residual::Plain,
+            extras: Vec::new(),
+        }
+    }
+
+    /// The `(name, tensor scale)` of Glimmer's attention projections of layer 0, with the
+    /// `(rows, k)` each reads at a hidden width of `hidden`. The gate's scale puts its pre-sigmoid
+    /// values within a few units.
+    fn glimmer_projections(hidden: usize) -> [(String, f32, (usize, usize)); 5] {
+        let (qw, kvw) = (32 * HEAD, 2 * HEAD);
+        [
+            (names::attn_q(0), 0.05, (qw, hidden)),
+            (names::attn_k(0), 0.05, (kvw, hidden)),
+            (names::attn_v(0), 0.05, (kvw, hidden)),
+            (names::attn_gate(0), 0.12, (qw, hidden)),
+            (names::attn_output(0), 0.05, (hidden, qw)),
+        ]
+    }
+
+    /// NVFP4 q, k, v, gate and output projections at Glimmer's shapes are the binding's sites:
+    /// the file's types are read off the header as `SiteTy::Nvfp4`, before any upload. Mutant:
+    /// `SiteTy::Nvfp4` out of `SITES` (every projection is refused by name).
+    #[test]
+    fn nvfp4_projections_are_sites_of_the_binding() {
+        use gguf::quant::GgmlType;
+        use gguf::write::{Layout, TensorDecl};
+        const HIDDEN: usize = 6656;
+        let projections = glimmer_projections(HIDDEN);
+        let decls = projections
+            .iter()
+            .map(|(name, _, (rows, k))| TensorDecl {
+                name: name.clone(),
+                dims: vec![*k as u64, *rows as u64],
+                type_id: GgmlType::NVFP4.as_u32(),
+                nbytes: (rows * k / 64 * 36) as u64,
+            })
+            .collect();
+        let layout = Layout::new(&[], decls).expect("a layout");
+        let split = Split::header_only("glimmer.gguf".into(), &layout).expect("a header");
+        for (name, _, shape) in &projections {
+            let ty = site::file_site(&split, WHAT, name, *shape, SITES)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(ty, SiteTy::Nvfp4, "{name}");
+        }
+    }
+
+    /// Glimmer's layer on the card at its hidden width of 6,656 (32 heads over 2 key heads, NVFP4 q, k,
+    /// v, gate and o): stage 2 writes the four projections of the normed rows, each within the
+    /// activation's q8 rounding of the host's `x · W` over the dequantized rows (six standard
+    /// deviations of the rounding noise `Σ_blocks d²/12 · Σ w²`, `d` the 128-block's `amax/127`,
+    /// plus 6e-4 of `Σ|w·x|` for the scale's own rounding at half precision and the f32 sums), and
+    /// stage 4 gates the attended rows by `sigmoid(gate)` (`Scratch::gated`, each value within the
+    /// product's rounding of the host's) and projects the gated rows through the output. At the
+    /// band's size a skipped gate (the output over `attended` alone) or a gate not through the
+    /// sigmoid reads far outside it. Mutant: `enqueue_out` projecting the attended rows, not the
+    /// gated ones.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_glimmer_layer_projects_gates_and_outputs_in_nvfp4() {
+        use crate::test_gguf::{
+            Rng, f32_tensor, nvfp4_host_rows, nvfp4_random_scales, nvfp4_tensors, write_file,
+        };
+        use gguf::Split;
+        const HIDDEN: usize = 6656;
+        const QW: usize = 32 * HEAD;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let mut rng = Rng(0x61d_1a77e5);
+        let mut tensors = vec![
+            f32_tensor(&names::attn_norm(0), &vec![1.0; HIDDEN]),
+            f32_tensor(&names::attn_q_norm(0), &vec![1.0; HEAD]),
+            f32_tensor(&names::attn_k_norm(0), &vec![1.0; HEAD]),
+        ];
+        let mut host = std::collections::HashMap::new();
+        for (name, scale, (rows, k)) in glimmer_projections(HIDDEN) {
+            let bytes = nvfp4_random_scales(rows, k, &mut rng, 0x30..0x38);
+            host.insert(name.clone(), nvfp4_host_rows(&bytes, rows, k, scale));
+            let stem = name.strip_suffix(".weight").expect("a weight's name");
+            tensors.extend(nvfp4_tensors(stem, (rows, k), bytes, scale));
+        }
+        let path = write_file("h128-glimmer-layer", &tensors);
+        let split = Split::open(&path).expect("the file opens");
+        let w = Weights::load_where(stream, &split, |_| true).expect("resident");
+        let binding = Binding::load(&split, &w, 0, &glimmer_spec(), HIDDEN, 1e-5, 4096)
+            .expect("Glimmer's layer binds");
+        assert!(binding.has_gate());
+        let kernels = Kernels::load(&gpu).expect("the kernels");
+        let _ = std::fs::remove_dir_all(path.parent().expect("the file's directory"));
+
+        // The band of one dot of weight row `w` against the activations `x` (6 sigma of the q8
+        // noise over 128-value blocks, plus the scale's own rounding and the f32 sums).
+        let band = |w: &[f32], x: &[f32]| -> f64 {
+            let mut var = 0.0f64;
+            for (wb, xb) in w.chunks(128).zip(x.chunks(128)) {
+                let d = xb.iter().fold(0.0f32, |a, v| a.max(v.abs())) / 127.0;
+                let sq: f64 = wb.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                var += f64::from(d) * f64::from(d) / 12.0 * sq;
+            }
+            let abs: f64 = w.iter().zip(x).map(|(&a, &b)| f64::from(a * b).abs()).sum();
+            6.0 * var.sqrt() + 6e-4 * abs
+        };
+        let dot = |w: &[f32], x: &[f32]| -> f64 {
+            w.iter()
+                .zip(x)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum()
+        };
+        for m in [1usize, 3] {
+            let mut s = Scratch::new(&gpu, std::slice::from_ref(&binding), m).expect("a scratch");
+            let x: Vec<f32> = (0..m * HIDDEN).map(|_| rng.uni(-2.0, 2.0)).collect();
+            s.normed_mut()
+                .copy_from_host(stream, &x)
+                .expect("the normed rows");
+            binding
+                .enqueue_qkv(&gpu, &w, &kernels, &mut s, m)
+                .expect("stage 2");
+            let outs = [
+                (names::attn_q(0), s.q().to_host_vec(stream).expect("q"), QW),
+                (
+                    names::attn_k(0),
+                    s.k().to_host_vec(stream).expect("k"),
+                    2 * HEAD,
+                ),
+                (
+                    names::attn_v(0),
+                    s.v().to_host_vec(stream).expect("v"),
+                    2 * HEAD,
+                ),
+                (
+                    names::attn_gate(0),
+                    s.gate().expect("a gate").to_host_vec(stream).expect("gate"),
+                    QW,
+                ),
+            ];
+            let mut gate_rows = Vec::new();
+            for (name, got, rows) in &outs {
+                let wm = &host[name];
+                let mut worst = 0.0f64;
+                for t in 0..m {
+                    let xt = &x[t * HIDDEN..(t + 1) * HIDDEN];
+                    for r in 0..*rows {
+                        let wr = &wm[r * HIDDEN..(r + 1) * HIDDEN];
+                        let (want, b) = (dot(wr, xt), band(wr, xt));
+                        let err = (f64::from(got[t * rows + r]) - want).abs();
+                        worst = worst.max(err / b);
+                        assert!(
+                            err <= b,
+                            "m {m} {name} row {t}/{r}: {} vs {want}, band {b}",
+                            got[t * rows + r]
+                        );
+                    }
+                }
+                eprintln!("m {m} {name}: worst error over its band {worst:.3}");
+                if *name == names::attn_gate(0) {
+                    gate_rows = got.clone();
+                }
+            }
+
+            // Stage 4 over attended rows of our own.
+            let attended: Vec<f32> = (0..m * QW).map(|_| rng.uni(-1.0, 1.0)).collect();
+            s.attended
+                .copy_from_host(stream, &attended)
+                .expect("attended rows");
+            binding
+                .enqueue_out(&gpu, &w, &kernels, &mut s, m)
+                .expect("stage 4");
+            let gated = s
+                .gated()
+                .expect("gated rows")
+                .to_host_vec(stream)
+                .expect("gated");
+            let sigma = |g: f32| 1.0 / (1.0 + (-f64::from(g)).exp());
+            let want_gated: Vec<f32> = attended
+                .iter()
+                .zip(&gate_rows)
+                .map(|(&a, &g)| (f64::from(a) * sigma(g)) as f32)
+                .collect();
+            for (i, (&got, &want)) in gated.iter().zip(&want_gated).enumerate() {
+                assert!(
+                    (f64::from(got) - f64::from(want)).abs() <= 4e-6 * f64::from(want).abs() + 1e-9,
+                    "m {m} gated value {i}: {got} vs attended·σ(gate) {want}"
+                );
+            }
+            let delta = s.delta().to_host_vec(stream).expect("delta");
+            let wo = &host[&names::attn_output(0)];
+            let mut worst = 0.0f64;
+            for t in 0..m {
+                let xt = &want_gated[t * QW..(t + 1) * QW];
+                for r in 0..HIDDEN {
+                    let wr = &wo[r * QW..(r + 1) * QW];
+                    let (want, b) = (dot(wr, xt), band(wr, xt));
+                    let err = (f64::from(delta[t * HIDDEN + r]) - want).abs();
+                    worst = worst.max(err / b);
+                    assert!(
+                        err <= b,
+                        "m {m} output row {t}/{r}: {} vs {want}, band {b}",
+                        delta[t * HIDDEN + r]
+                    );
+                }
+            }
+            eprintln!("m {m} output: worst error over its band {worst:.3}");
         }
     }
 

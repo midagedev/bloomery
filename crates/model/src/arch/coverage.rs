@@ -18,8 +18,8 @@
 //! any program's pin reads, is not an item; the program itself is one.
 
 use bloomery_placement::accepts::{
-    BOLT_LEG, MUSESPARK_LEG, dense_by_name, dense_projected, embed_of_widened, fused_w13_runs,
-    head_of_widened, latent_leg_runs, leg_arms, qwen3moe_dense, resident_down_runs,
+    BOLT_LEG, MUSESPARK_LEG, dense_by_name, dense_projected, embed_of_rows_walk, embed_of_widened,
+    fused_w13_runs, head_of_widened, latent_leg_runs, leg_arms, qwen3moe_dense, resident_down_runs,
 };
 pub use bloomery_placement::accepts::{Program, program_of, qwen35_down, qwen35_gate_up};
 use bloomery_placement::accepts::{prompt_leg_down, prompt_leg_gate_up};
@@ -1713,7 +1713,8 @@ struct RowPin {
 /// body's attention sites ([`qwen3moe_dense`]: the table's dense row kept to
 /// the forms that body's arena carries, the fused Q4_K ones among them), head
 /// ([`head_of_widened`]: `head.rs`) and token embedding ([`embed_of_widened`]:
-/// `elem.rs`), each the table's row but BF16, the qwen4exp body's head and
+/// `elem.rs`, `q38.rs`), each the table's row but BF16, the Ergo, Flint, latent-trunk and Muse
+/// Spark bodies' embedding ([`embed_of_rows_walk`]) that row but NVFP4 too, the qwen4exp body's head and
 /// token embedding (`kernels::head`, `kernels::embed`: the table's rows,
 /// BF16's among them, which that load keeps in its words), and routed stacks
 /// (the qwen3moe body's and `Body35`'s [`prompt_leg_gate_up`], [`prompt_leg_down`]: the
@@ -1773,7 +1774,7 @@ const ROW_PINS: &[RowPin] = &[
         matrices: true,
         names: None,
         what: "common token embedding",
-        row: |ty| embed_of_widened(ty).is_some(),
+        row: |ty| embed_of_rows_walk(ty).is_some(),
     },
     RowPin {
         programs: &[Program::ErgoBody],
@@ -1813,7 +1814,7 @@ const ROW_PINS: &[RowPin] = &[
         matrices: true,
         names: None,
         what: "common token embedding",
-        row: |ty| embed_of_widened(ty).is_some(),
+        row: |ty| embed_of_rows_walk(ty).is_some(),
     },
     RowPin {
         programs: &[Program::FlintBody],
@@ -2006,8 +2007,8 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::TokenEmbedding,
         matrices: true,
         names: None,
-        what: "token embedding (the card's rows: the types embed_of_widened names)",
-        row: |ty| embed_of_widened(ty).is_some(),
+        what: "token embedding (the card's rows: the types embed_of_rows_walk names)",
+        row: |ty| embed_of_rows_walk(ty).is_some(),
     },
     RowPin {
         programs: LATENT_TRUNK,
@@ -2039,11 +2040,17 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::TokenEmbedding,
         matrices: true,
         names: None,
-        what: "token embedding (the card's rows: the types embed_of_widened names)",
-        row: |ty| embed_of_widened(ty).is_some(),
+        what: "token embedding (the card's rows: the types embed_of_rows_walk names)",
+        row: |ty| embed_of_rows_walk(ty).is_some(),
     },
 ];
 
+/// The projection types the head-128 binding's site list reads (`attention_h128::SITES`).
+// PIN(2026-12-19): widened with NVFP4; derivation: an NVFP4 projection is `SiteTy::Nvfp4`
+// in the binding's list, launched by `site::gemm` over the q8 blocks of 32 (`WideActs`' q32 form,
+// the forms `Scratch::planned_bytes` counts) and the planes with the tensor's scale; a tensor
+// the file spells as the fused q|k|v stack of NVFP4 is refused by name at load
+// (`Weights::split_rows` cuts no NVFP4 stack).
 fn h128_projection(ty: GgmlType) -> bool {
     matches!(
         ty,
@@ -2058,6 +2065,7 @@ fn h128_projection(ty: GgmlType) -> bool {
             | GgmlType::MXFP8
             | GgmlType::FP8_B128
             | GgmlType::BF16
+            | GgmlType::NVFP4
     )
 }
 
@@ -4428,6 +4436,60 @@ mod tests {
             );
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// An NVFP4 `token_embd` is no item for the two qwen3moe-family bodies whose lookups run the
+    /// card's NVFP4 rows (`Q38Kernels::enqueue_embed_rows_nvfp4`), and an item that names the type
+    /// for every walk that embeds on the host or through the K-quant rows, whose `dequant_row`
+    /// rows carry no `<stem>.scale`.
+    // PIN(2026-12-19): NVFP4 joined the card table's embedding rows (`EmbedEntry::Nvfp4`).
+    // Derivation: `embed_rows_nvfp4` reads the resident planes and the tensor's scale;
+    // `embed_of_rows_walk` keeps every host walk's refusal.
+    #[test]
+    fn an_nvfp4_embedding_is_the_qwen3moe_bodies_alone() {
+        let ty = GgmlType::NVFP4;
+        let embed = |program: Program| {
+            items(
+                program,
+                &global("token_embd.weight", Role::TokenEmbedding, ty),
+            )
+        };
+        assert_eq!(embed(Program::Qwen3moeBody), Vec::<String>::new());
+        assert_eq!(embed(Program::Qwen38Body), Vec::<String>::new());
+        for program in [Program::ErgoBody, Program::FlintBody] {
+            assert_eq!(
+                embed(program),
+                [format!("{ty} common token embedding")],
+                "{program:?}"
+            );
+        }
+        for program in [
+            Program::MuseSparkBody,
+            Program::KimiK3Body,
+            Program::Raon1Body,
+        ] {
+            assert_eq!(
+                embed(program),
+                [format!(
+                    "{ty} token embedding (the card's rows: the types embed_of_rows_walk names)"
+                )],
+                "{program:?}"
+            );
+        }
+    }
+
+    /// An NVFP4 attention projection is no item for Ergo and Flint: the head128 binding's site
+    /// list holds `SiteTy::Nvfp4`. Mutant: NVFP4 out of `h128_projection`.
+    // PIN(2026-12-19): NVFP4 joined `h128_projection`; derivation in its comment.
+    #[test]
+    fn an_nvfp4_attention_projection_is_no_item_for_the_head128_bodies() {
+        for program in [Program::ErgoBody, Program::FlintBody] {
+            let attention = items(
+                program,
+                &matrix("attn_q.weight", Role::Attention, GgmlType::NVFP4),
+            );
+            assert_eq!(attention, Vec::<String>::new(), "{program:?}");
+        }
     }
 
     /// MiMo-V2.6-Flash at the shapes `mimo2_meta` pins (48 layers, the nine

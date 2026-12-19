@@ -9,11 +9,13 @@ use crate::fault::{FaultSink, FaultSite};
 use crate::flash::cache_f16_pair;
 use crate::flash::{MERGE_BATCH, online_fold};
 use crate::flash_gqa::{
-    GROUP, HEAD, KEY_TILE, SEG_KEYS, merge_sink_body, seg_span, window_cut, window_segments,
+    GROUP, GROUP_16, HEAD, KEY_TILE, SEG_KEYS, merge_sink_body, seg_span, window_cut,
+    window_segments,
 };
 use crate::flash_gqa_h128_swa::{
-    GROUP_4, H128SwaArgs, K_STRIDE, MERGE_THREADS, ROW_QWORDS, THREADS_G4_U32, THREADS_U32,
-    group_sinks_refusal, live_keys, seg_h128, served_group,
+    GROUP_4, H128SwaArgs, K_STRIDE, MERGE_THREADS, PACKS_16, ROW_QWORDS, THREADS_G4_U32,
+    THREADS_U32, group_refusal, group_sinks_refusal, launch_key_heads, live_keys, seg_h128,
+    served_group,
 };
 use crate::launch_u32;
 use crate::rope_neox::NeoxArgs;
@@ -589,7 +591,7 @@ mod flash_kernels {
         // without a reference. The launch contract is `seg_h128`'s under
         // RING at GROUP, and the block is GROUP · 32 threads.
         unsafe {
-            seg_h128::<GROUP, true>(
+            seg_h128::<GROUP, true, 1>(
                 q,
                 kc,
                 vc,
@@ -663,7 +665,83 @@ mod flash_kernels {
         // without a reference. The launch contract is `seg_h128`'s under
         // RING at GROUP_4, and the block is GROUP_4 · 32 threads.
         unsafe {
-            seg_h128::<GROUP_4, true>(
+            seg_h128::<GROUP_4, true, 1>(
+                q,
+                kc,
+                vc,
+                n_keys_buf,
+                scale,
+                n_kv,
+                ctx,
+                rows,
+                segs,
+                seg_keys,
+                m,
+                window,
+                part_v,
+                part_ms,
+                SharedArray::as_raw_mut_ptr(&raw mut QS),
+                SharedArray::as_raw_mut_ptr(&raw mut KS),
+                SharedArray::as_raw_mut_ptr(&raw mut VS),
+                SharedArray::as_raw_mut_ptr(&raw mut WS),
+            )
+        };
+    }
+
+    /// [`gqa_flash_seg_h128_swa_ring`] over `n_kv` virtual key heads, two a
+    /// ring (`seg_h128` under `RING` at `PACKS` 2): the group-16 launch. Block
+    /// key head `kh` reads the ring of key head `kh / 2`, warp `w` is query
+    /// head `kh·8 + w`, and a head's partials are the group of eight's for the
+    /// same keys. `n_kv` is even.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            rows >= 1,
+            rows <= ctx,
+            n_keys_buf.len() >= m,
+            segs >= 1,
+            q.len() >= m * n_kv * 8 * 128,
+            kc.len() >= n_kv * rows * 64,
+            vc.len() >= n_kv * rows * 64,
+            part_v.len() >= m * n_kv * 8 * segs * 128,
+            part_ms.len() >= m * n_kv * 8 * segs * 2
+        )
+    )]
+    pub fn gqa_flash_seg_h128_swa_ring_p2(
+        q: &[f32],
+        kc: &[u16],
+        vc: &[u16],
+        n_keys_buf: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        segs: u32,
+        seg_keys: u32,
+        rows: u32,
+        m: u32,
+        window: u32,
+        part_v: DisjointSlice<f32>,
+        part_ms: DisjointSlice<f32>,
+    ) {
+        static mut QS: SharedArray<f32, { GROUP * HEAD }> = SharedArray::UNINIT;
+        static mut KS: SharedArray<u32, { KEY_TILE * K_STRIDE }> = SharedArray::UNINIT;
+        static mut VS: SharedArray<u64, { KEY_TILE * ROW_QWORDS }> = SharedArray::UNINIT;
+        static mut WS: SharedArray<f32, { GROUP * KEY_TILE }> = SharedArray::UNINIT;
+
+        // SAFETY: each `static mut` above is this block's own shared
+        // allocation, sized for GROUP query heads; the raw form reaches it
+        // without a reference. The launch contract is `seg_h128`'s under
+        // RING at GROUP with two key heads a ring, and the block is GROUP ·
+        // 32 threads.
+        unsafe {
+            seg_h128::<GROUP, true, PACKS_16>(
                 q,
                 kc,
                 vc,
@@ -984,9 +1062,10 @@ impl Kernels {
     }
 
     /// Enqueue `m` rows of a window layer over a ring of `rows` rows. `n_head`
-    /// is `8 · n_kv` or `4 · n_kv`; any other group is refused by name.
-    /// `sinks` `None` runs the merge with no sink term; sinks at a group of
-    /// four are refused by name (`group_sinks_refusal`).
+    /// is `8 · n_kv`, `4 · n_kv` or `16 · n_kv` (two blocks a key head); any
+    /// other group is refused by name. `sinks` `None` runs the merge with no
+    /// sink term; sinks at a group of four or sixteen are refused by name
+    /// (`group_sinks_refusal`).
     pub(crate) fn attention(
         &self,
         stream: &CudaStream,
@@ -1031,10 +1110,7 @@ impl Kernels {
         let Some(group) = served_group(n_head, n_kv) else {
             return Err(GpuError::shape(
                 WHAT,
-                format!(
-                    "the ring kernels take {GROUP} or {GROUP_4} query heads a key head; got \
-                     {n_head} heads over {n_kv}"
-                ),
+                group_refusal("ring kernels", n_head, n_kv),
             ));
         };
         if let Some(why) = group_sinks_refusal(group, sinks.is_some()) {
@@ -1081,14 +1157,15 @@ impl Kernels {
                 format!("sinks.len() {} < {n_head}", sinks.len()),
             ));
         }
+        let key_heads = launch_key_heads(group, n_kv);
         let grid = launch_u32(
             WHAT,
             "grid",
-            m.checked_mul(n_kv)
+            m.checked_mul(key_heads)
                 .and_then(|n| n.checked_mul(segs))
                 .ok_or_else(|| GpuError::shape(WHAT, "grid overflow"))?,
         )?;
-        let nkv = launch_u32(WHAT, "kv", n_kv)?;
+        let nkv = launch_u32(WHAT, "kv", key_heads)?;
         let ctx = launch_u32(WHAT, "ctx", ctx)?;
         let rows = launch_u32(WHAT, "rows", rows)?;
         let ns = launch_u32(WHAT, "segments", segs)?;
@@ -1096,54 +1173,94 @@ impl Kernels {
         let mu = launch_u32(WHAT, "m", m)?;
         let window = launch_u32(WHAT, "window", window)?;
         let nh = launch_u32(WHAT, "heads", n_head)?;
-        if group == GROUP_4 {
-            let prep = self
-                .flash
-                .prepare_gqa_flash_seg_h128_swa_ring_g4(LaunchConfig1D::new(
-                    grid,
-                    THREADS_G4_U32,
-                    0,
-                ))?;
-            self.flash.gqa_flash_seg_h128_swa_ring_g4(
-                stream,
-                &prep,
-                q,
-                kc,
-                vc,
-                n_keys,
-                scale,
-                nkv,
-                ctx,
-                ns,
-                sk,
-                rows,
-                mu,
-                window,
-                &mut *part_v,
-                &mut *part_ms,
-            )?;
-        } else {
-            let prep = self
-                .flash
-                .prepare_gqa_flash_seg_h128_swa_ring(LaunchConfig1D::new(grid, THREADS_U32, 0))?;
-            self.flash.gqa_flash_seg_h128_swa_ring(
-                stream,
-                &prep,
-                q,
-                kc,
-                vc,
-                n_keys,
-                scale,
-                nkv,
-                ctx,
-                ns,
-                sk,
-                rows,
-                mu,
-                window,
-                &mut *part_v,
-                &mut *part_ms,
-            )?;
+        match group {
+            GROUP_4 => {
+                let prep =
+                    self.flash
+                        .prepare_gqa_flash_seg_h128_swa_ring_g4(LaunchConfig1D::new(
+                            grid,
+                            THREADS_G4_U32,
+                            0,
+                        ))?;
+                self.flash.gqa_flash_seg_h128_swa_ring_g4(
+                    stream,
+                    &prep,
+                    q,
+                    kc,
+                    vc,
+                    n_keys,
+                    scale,
+                    nkv,
+                    ctx,
+                    ns,
+                    sk,
+                    rows,
+                    mu,
+                    window,
+                    &mut *part_v,
+                    &mut *part_ms,
+                )?;
+            }
+            GROUP => {
+                let prep = self
+                    .flash
+                    .prepare_gqa_flash_seg_h128_swa_ring(LaunchConfig1D::new(
+                        grid,
+                        THREADS_U32,
+                        0,
+                    ))?;
+                self.flash.gqa_flash_seg_h128_swa_ring(
+                    stream,
+                    &prep,
+                    q,
+                    kc,
+                    vc,
+                    n_keys,
+                    scale,
+                    nkv,
+                    ctx,
+                    ns,
+                    sk,
+                    rows,
+                    mu,
+                    window,
+                    &mut *part_v,
+                    &mut *part_ms,
+                )?;
+            }
+            GROUP_16 => {
+                let prep =
+                    self.flash
+                        .prepare_gqa_flash_seg_h128_swa_ring_p2(LaunchConfig1D::new(
+                            grid,
+                            THREADS_U32,
+                            0,
+                        ))?;
+                self.flash.gqa_flash_seg_h128_swa_ring_p2(
+                    stream,
+                    &prep,
+                    q,
+                    kc,
+                    vc,
+                    n_keys,
+                    scale,
+                    nkv,
+                    ctx,
+                    ns,
+                    sk,
+                    rows,
+                    mu,
+                    window,
+                    &mut *part_v,
+                    &mut *part_ms,
+                )?;
+            }
+            other => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("no segment entry for a group of {other}, which served_group admitted"),
+                ));
+            }
         }
         let merge = LaunchConfig1D::new(launch_u32(WHAT, "merge grid", heads)?, MERGE_THREADS, 0);
         if let Some(sinks) = sinks {

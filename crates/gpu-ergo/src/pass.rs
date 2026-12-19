@@ -171,6 +171,7 @@ impl Geometry {
             segments: self.segments as u64,
             input: every,
             output: every,
+            gate: false,
         }
         .bytes(rows as u64)
         .ok_or_else(|| shape("the attention scratch's bytes overflow"))?;

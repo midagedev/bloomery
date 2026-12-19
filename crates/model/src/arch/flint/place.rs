@@ -181,6 +181,7 @@ pub fn attention_scratch(
         segments: 0,
         input: Forms::default(),
         output: Forms::default(),
+        gate: false,
     };
     for (l, layer) in spec.layers.iter().enumerate() {
         let Mixer::Gqa(g) = &layer.mixer else {

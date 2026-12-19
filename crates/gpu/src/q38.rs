@@ -1,5 +1,5 @@
-//! Qwen3.8's own element kernels, the ones no other body launches: the Q8_0
-//! and BF16 embedding rows, the attention output under its sigmoid gate in f32,
+//! Qwen3.8's own element kernels, the ones no other body launches: the Q8_0,
+//! BF16 and NVFP4 embedding rows, the attention output under its sigmoid gate in f32,
 //! and the shared expert's gated sum, alone or with the card's routed slots'
 //! sum.
 //!
@@ -10,7 +10,11 @@
 //!   `t`'s position `pos0[0] + first + t` and live key count one more.
 //! - [`q38_kernels::embed_rows_bf16`] — the same over a BF16 table in its
 //!   words (`DevWeight::Bf16`), each value widened to f32 (exact).
-//!   [`Q38Kernels::enqueue_embed_lookup`] picks between these two and the
+//! - [`q38_kernels::embed_rows_nvfp4`] — the same over an NVFP4 table in its
+//!   planes (`DevWeight::Nvfp4`): each value the code's doubled E2M1 value times its
+//!   sub-block's `ue4m3(d) / 2` (exact: a 4-bit significand times a 4-bit one) times the
+//!   tensor's F32 scale, one rounding, the bits of the host's `scale · dequant_row`.
+//!   [`Q38Kernels::enqueue_embed_lookup`] picks between these three and the
 //!   K-quant and Q5_0 rows' lookups (`crate::elem`) by the resident table's form.
 //! - [`q38_kernels::gqa_out_gate_f32`] — one thread per value: `attn ·
 //!   σ(gate)`, the gate at `[q | gate]`'s head stride, `σ` the Qwen3.6 gated
@@ -76,8 +80,9 @@ use crate::elem::EmbedRowsArgs;
 use crate::fault::{FaultSink, FaultSite};
 use crate::flash::half_bits_to_f32;
 use crate::hybrid::HOST;
-use crate::q8f32::{Bf16Words, RowValues};
+use crate::q8f32::{Bf16Words, Nvfp4Values, RowValues};
 use crate::route_core::sigmoid;
+use crate::tensor::DeviceTensor;
 use crate::weights::{DevWeight, Weights};
 use crate::{Gpu, GpuError, launch_u32, short};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -109,6 +114,22 @@ pub const W_PITCH: usize = SLOTS + 1;
 /// Slot counts the tier-join kernels serve.
 pub const SLOT_COUNTS: &[usize] = &[SLOTS_8, SLOTS];
 const _: () = assert!(SLOTS == 10 && SLOTS_8 == 8 && W_PITCH == 11);
+
+/// An NVFP4 table's planes and its tensor's scale.
+#[derive(Clone, Copy)]
+struct Nvfp4Table<'a> {
+    values: Nvfp4Values<'a>,
+    scale: f32,
+}
+
+impl RowValues for Nvfp4Table<'_> {
+    #[inline(always)]
+    unsafe fn at(self, i: usize) -> f32 {
+        // SAFETY: i is a value of the table, so its code word and scale word lie within the
+        // planes.
+        unsafe { self.values.at(i) * self.scale }
+    }
+}
 
 /// A Q8_0 table's contiguous value and scale planes.
 #[derive(Clone, Copy)]
@@ -436,6 +457,60 @@ mod q38_kernels {
                 thread::index_1d().get(),
                 Bf16Words(w),
                 (n_rows, 2 * k2),
+                (ids, pos0, first),
+                fault,
+                (&mut y, &mut pos, &mut n_keys),
+            );
+        }
+    }
+
+    /// [`embed_rows_q8_0`] over an NVFP4 table in its planes: `qs` `8·k64` code words and
+    /// `e` `k64` scale words a row (`64·k64` values), each value the code's doubled E2M1 value
+    /// times its sub-block's `ue4m3(d) / 2`, then times `scale`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= 8 * k64 * n_rows,
+            e.len() >= k64 * n_rows,
+            y.len() >= 64 * k64 * ids.len(),
+            pos0.len() >= 1,
+            pos.len() >= ids.len(),
+            n_keys.len() >= ids.len()
+        )
+    )]
+    pub fn embed_rows_nvfp4(
+        qs: &[u32],
+        e: &[u32],
+        ids: &[u32],
+        pos0: &[u32],
+        first: u32,
+        n_rows: u32,
+        k64: u32,
+        scale: f32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+        mut pos: DisjointSlice<u32>,
+        mut n_keys: DisjointSlice<u32>,
+    ) {
+        let k64 = k64 as usize;
+        // SAFETY: by the launch contract pos0 holds a word, pos and n_keys
+        // `ids.len()`, y `64·k64·ids.len()`, and the planes `n_rows` rows of `8·k64` code
+        // words and `k64` scale words.
+        unsafe {
+            embed_rows_body(
+                thread::index_1d().get(),
+                Nvfp4Table {
+                    values: Nvfp4Values { qs, e },
+                    scale,
+                },
+                (n_rows, 64 * k64),
                 (ids, pos0, first),
                 fault,
                 (&mut y, &mut pos, &mut n_keys),
@@ -1166,6 +1241,58 @@ pub struct EmbedArgs<'a> {
     pub n_keys: &'a mut DeviceBuffer<u32>,
 }
 
+/// An NVFP4 embedding table as [`Q38Kernels::enqueue_embed_rows_nvfp4`] reads it: the code
+/// and scale planes of `DevWeight::Nvfp4` and the tensor's scale.
+#[derive(Clone, Copy)]
+pub struct Nvfp4Rows<'a> {
+    pub qs: &'a DeviceTensor<u32>,
+    pub e: &'a DeviceTensor<u32>,
+    pub scale: f32,
+}
+
+impl<'a> Nvfp4Rows<'a> {
+    /// The resident NVFP4 matrix `dw`; `None` for another format.
+    #[must_use]
+    pub fn of_weight(dw: &'a DevWeight) -> Option<Self> {
+        match dw {
+            DevWeight::Nvfp4 { qs, e, scale, .. } => Some(Nvfp4Rows {
+                qs,
+                e,
+                scale: *scale,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Its rows and row width, or what is wrong with its planes.
+    pub(crate) fn shape(&self) -> Result<(usize, usize), String> {
+        let (qs, e) = (self.qs, self.e);
+        if qs.rows() == e.rows() && qs.cols() == 8 * e.cols() && e.cols() > 0 {
+            Ok((e.rows(), 64 * e.cols()))
+        } else {
+            Err(format!(
+                "NVFP4 planes qs {}x{} and e {}x{}: equal rows, 8 code words a scale word",
+                qs.rows(),
+                qs.cols(),
+                e.rows(),
+                e.cols()
+            ))
+        }
+    }
+}
+
+/// [`Q38Kernels::enqueue_embed_rows_nvfp4`]'s arguments: [`EmbedArgs`]' over an NVFP4 table.
+pub struct EmbedNvfp4Args<'a> {
+    pub table: Nvfp4Rows<'a>,
+    pub ids: &'a DeviceBuffer<u32>,
+    pub pos0: &'a DeviceBuffer<u32>,
+    pub first: usize,
+    pub fault: FaultSink,
+    pub y: &'a mut DeviceBuffer<f32>,
+    pub pos: &'a mut DeviceBuffer<u32>,
+    pub n_keys: &'a mut DeviceBuffer<u32>,
+}
+
 /// [`Q38Kernels::enqueue_embed_lookup`]'s arguments: [`EmbedArgs`]' but the
 /// table, which the resident weight's own form picks, and the fault sink, the
 /// engine's unlabelled one; `width` is the values a row of the outputs holds.
@@ -1288,6 +1415,47 @@ fn grid(what: &'static str, n: usize) -> Result<LaunchConfig1D, GpuError> {
     Ok(LaunchConfig1D::new(blocks, THREADS, 0))
 }
 
+/// The checks and the launch geometry every embedding lookup shares: a table of `n_rows` rows
+/// of `width` values, the unit's ids, the position word and the three outputs sized to them.
+/// Returns the launch (one thread a value), `first` and `n_rows` as launch words.
+fn embed_geometry(
+    what: &'static str,
+    (n_rows, width): (usize, usize),
+    (ids, pos0, pos, n_keys, y): (
+        &DeviceBuffer<u32>,
+        &DeviceBuffer<u32>,
+        &DeviceBuffer<u32>,
+        &DeviceBuffer<u32>,
+        &DeviceBuffer<f32>,
+    ),
+    first: usize,
+) -> Result<(LaunchConfig1D, u32, u32), GpuError> {
+    if n_rows == 0 || width == 0 {
+        return Err(GpuError::shape(
+            what,
+            format!("embedding table {n_rows}x{width}: no rows or no values"),
+        ));
+    }
+    let n = ids.len();
+    if n == 0 {
+        return Err(GpuError::shape(what, "empty ids"));
+    }
+    short(
+        what,
+        &[
+            ("y", y.len(), width * n),
+            ("pos0", pos0.len(), 1),
+            ("pos", pos.len(), n),
+            ("n_keys", n_keys.len(), n),
+        ],
+    )?;
+    Ok((
+        grid(what, width * n)?,
+        launch_u32(what, "first", first)?,
+        launch_u32(what, "rows", n_rows)?,
+    ))
+}
+
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
 pub struct Q38Kernels {
     module: q38_kernels::LoadedModule,
@@ -1314,28 +1482,12 @@ impl Q38Kernels {
     ) -> Result<(), GpuError> {
         let what = "q38::enqueue_embed_rows";
         let (n_rows, width) = a.table.shape().map_err(|e| GpuError::shape(what, e))?;
-        if n_rows == 0 || width == 0 {
-            return Err(GpuError::shape(
-                what,
-                format!("embedding table {n_rows}x{width}: no rows or no values"),
-            ));
-        }
-        let n = a.ids.len();
-        if n == 0 {
-            return Err(GpuError::shape(what, "empty ids"));
-        }
-        short(
+        let (cfg, first, n_rows) = embed_geometry(
             what,
-            &[
-                ("y", a.y.len(), width * n),
-                ("pos0", a.pos0.len(), 1),
-                ("pos", a.pos.len(), n),
-                ("n_keys", a.n_keys.len(), n),
-            ],
+            (n_rows, width),
+            (a.ids, a.pos0, &*a.pos, &*a.n_keys, &*a.y),
+            a.first,
         )?;
-        let cfg = grid(what, width * n)?;
-        let first = launch_u32(what, "first", a.first)?;
-        let n_rows = launch_u32(what, "rows", n_rows)?;
         match a.table {
             EmbedRows::Q8_0 { qs, d } => {
                 let k32 = launch_u32(what, "k32", d.cols())?;
@@ -1378,8 +1530,52 @@ impl Q38Kernels {
         Ok(())
     }
 
+    /// [`Q38Kernels::enqueue_embed_rows`] over an NVFP4 table ([`EmbedNvfp4Args`]): `k = 64 ·
+    /// e.cols()` values a row, `qs.cols()` its `8 · e.cols()` words. Each row is `scale ·
+    /// gguf::quant::dequant_row`'s bits (module doc). One launch. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_embed_rows_nvfp4(
+        &self,
+        stream: &CudaStream,
+        a: EmbedNvfp4Args<'_>,
+    ) -> Result<(), GpuError> {
+        let what = "q38::enqueue_embed_rows_nvfp4";
+        let (n_rows, width) = a.table.shape().map_err(|e| GpuError::shape(what, e))?;
+        if !a.table.scale.is_finite() {
+            return Err(GpuError::shape(
+                what,
+                format!("the tensor scale must be finite, got {}", a.table.scale),
+            ));
+        }
+        let (cfg, first, n_rows) = embed_geometry(
+            what,
+            (n_rows, width),
+            (a.ids, a.pos0, &*a.pos, &*a.n_keys, &*a.y),
+            a.first,
+        )?;
+        let k64 = launch_u32(what, "k64", width / 64)?;
+        let prep = self.module.prepare_embed_rows_nvfp4(cfg)?;
+        self.module.embed_rows_nvfp4(
+            stream,
+            &prep,
+            a.table.qs.buf(),
+            a.table.e.buf(),
+            a.ids,
+            a.pos0,
+            first,
+            n_rows,
+            k64,
+            a.table.scale,
+            a.fault,
+            a.y,
+            a.pos,
+            a.n_keys,
+        )?;
+        Ok(())
+    }
+
     /// [`Q38Kernels::enqueue_embed_rows`] for the resident table `name` of
-    /// `w`, by its form: Q8_0 planes and BF16 words run this module's
+    /// `w`, by its form: Q8_0 planes, NVFP4 planes and BF16 words run this module's
     /// lookups, a K-quant word plane of the table's rows
     /// ([`kernels::embed`]: Q3_K, Q4_K, Q5_K, Q6_K and IQ4_XS)
     /// [`ElemKernels::enqueue_embed_rows_kquant`](crate::elem::ElemKernels::enqueue_embed_rows_kquant)
@@ -1449,11 +1645,32 @@ impl Q38Kernels {
                     *k,
                 );
             }
+            dw @ DevWeight::Nvfp4 { .. } => {
+                let table = Nvfp4Rows::of_weight(dw)
+                    .ok_or_else(|| GpuError::tensor(what, name, "NVFP4 code and scale planes"))?;
+                let got = table.shape().map_err(|e| GpuError::shape(what, e))?.1;
+                if got != width {
+                    return Err(wide(got));
+                }
+                return self.enqueue_embed_rows_nvfp4(
+                    stream,
+                    EmbedNvfp4Args {
+                        table,
+                        ids,
+                        pos0,
+                        first,
+                        fault: gpu.unlabelled_sink(),
+                        y,
+                        pos,
+                        n_keys,
+                    },
+                );
+            }
             dw => EmbedRows::of_weight(dw).ok_or_else(|| {
                 GpuError::tensor(
                     what,
                     name,
-                    "Q3_K..Q6_K rows, Q5_0 packed rows, Q8_0 planes or BF16 words",
+                    "Q3_K..Q6_K rows, Q5_0 packed rows, Q8_0 planes, NVFP4 planes or BF16 words",
                 )
             })?,
         };
@@ -1979,5 +2196,180 @@ impl Q38Kernels {
             out,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fault::FaultSite;
+    use crate::test_gguf::{
+        NV_BLOCK_BYTES, NV_BLOCK_VALUES, Rng, f32_tensor, nvfp4_host_rows, nvfp4_random,
+        nvfp4_tensors, write_file,
+    };
+    use gguf::Split;
+
+    /// Rows of the table of the embedding test and their width: four blocks a row.
+    const ROWS: usize = 16;
+    const K: usize = 4 * NV_BLOCK_VALUES;
+    /// The tensor scale of Muse Glimmer's embedding.
+    const SCALE: f32 = 0.001_069_568_437_346_800_8;
+
+    /// A table of `ROWS` NVFP4 rows whose bytes run every code byte (`0..=255`) and every defined
+    /// scale byte (`0..=0x7E`): code byte `n` of the table is `167·n mod 256` (167 is odd, so each run
+    /// of 256 bytes holds every value once) and scale byte `n` is `n mod 127`.
+    fn every_byte() -> Vec<u8> {
+        let (mut codes, mut scales) = (0usize, 0usize);
+        let mut out = Vec::with_capacity(ROWS * K / NV_BLOCK_VALUES * NV_BLOCK_BYTES);
+        for _ in 0..ROWS * K / NV_BLOCK_VALUES {
+            for _ in 0..4 {
+                out.push((scales % 127) as u8);
+                scales += 1;
+            }
+            for _ in 0..32 {
+                out.push((codes.wrapping_mul(167) % 256) as u8);
+                codes += 1;
+            }
+        }
+        out
+    }
+
+    /// The embedding rows of an NVFP4 table are the host's `scale · dequant_row` bit for bit, at
+    /// every code byte and every defined scale byte, with the position and live key count of each
+    /// row; an id past the table raises `TokenId` and writes a NaN row and no other row. Mutant:
+    /// the tensor scale left out of the value.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_embed_rows_nvfp4_are_the_hosts_rows_bit_for_bit() {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let mut random = Rng(0x9e37_79b9_7f4a_7c15);
+        for (tag, bytes) in [
+            ("embed-nvfp4-every", every_byte()),
+            ("embed-nvfp4-random", nvfp4_random(ROWS, K, &mut random)),
+        ] {
+            let mut tensors = nvfp4_tensors("token_embd", (ROWS, K), bytes.clone(), SCALE).to_vec();
+            tensors.push(f32_tensor("unrelated.weight", &[1.0]));
+            let path = write_file(tag, &tensors);
+            let dir = path.parent().expect("the file's directory").to_path_buf();
+            let split = Split::open(&path).expect("the file opens");
+            let w = Weights::load_where(gpu.stream(), &split, |n| n.starts_with("token_embd"))
+                .expect("resident");
+            let want = nvfp4_host_rows(&bytes, ROWS, K, SCALE);
+            let kernels = Q38Kernels::load(gpu.context()).expect("the kernels");
+            let stream = gpu.stream();
+
+            // Every row, in reverse order, then an id past the table.
+            let mut ids: Vec<u32> = (0..ROWS as u32).rev().collect();
+            ids.push(ROWS as u32);
+            let n = ids.len();
+            let ids_dev = DeviceBuffer::from_host(stream, &ids).expect("ids");
+            let pos0 = DeviceBuffer::from_host(stream, &[40u32]).expect("pos0");
+            let mut y = DeviceBuffer::<f32>::zeroed(stream, n * K).expect("y");
+            let mut pos = DeviceBuffer::<u32>::zeroed(stream, n).expect("pos");
+            let mut n_keys = DeviceBuffer::<u32>::zeroed(stream, n).expect("n_keys");
+            gpu.take_fault().expect("a clean fault word");
+            kernels
+                .enqueue_embed_lookup(
+                    &gpu,
+                    "hw_embed_rows_nvfp4",
+                    (&w, "token_embd.weight"),
+                    EmbedIo {
+                        ids: &ids_dev,
+                        pos0: &pos0,
+                        first: 3,
+                        width: K,
+                        y: &mut y,
+                        pos: &mut pos,
+                        n_keys: &mut n_keys,
+                    },
+                )
+                .expect("the lookup");
+            stream.synchronize().expect("synchronized");
+            let (y, pos, n_keys) = (
+                y.to_host_vec(stream).expect("y"),
+                pos.to_host_vec(stream).expect("pos"),
+                n_keys.to_host_vec(stream).expect("n_keys"),
+            );
+            for (t, &id) in ids.iter().enumerate().take(ROWS) {
+                let row = &y[t * K..(t + 1) * K];
+                let host = &want[id as usize * K..(id as usize + 1) * K];
+                let differing = row
+                    .iter()
+                    .zip(host)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(differing, 0, "{tag}: row {id}: values off the host's bits");
+            }
+            assert!(
+                y[ROWS * K..].iter().all(|v| v.is_nan()),
+                "{tag}: the row of an id past the table is NaN"
+            );
+            for t in 0..n {
+                assert_eq!(
+                    (pos[t], n_keys[t]),
+                    (43 + t as u32, 44 + t as u32),
+                    "{tag}: row {t}"
+                );
+            }
+            let fault = gpu
+                .take_fault()
+                .expect("a readable fault")
+                .expect("a fault");
+            assert_eq!(
+                (fault.code, fault.sites),
+                (FaultSite::TokenId as u32, 1 << FaultSite::TokenId as u32),
+                "{tag}"
+            );
+            drop(w);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A planes table that is no NVFP4 weight, or whose width is not the unit's, is refused by
+    /// name before any launch.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_embed_rows_nvfp4_refuse_a_width_the_unit_does_not_hold() {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let mut rng = Rng(7);
+        let bytes = nvfp4_random(ROWS, K, &mut rng);
+        let path = write_file(
+            "embed-nvfp4-width",
+            &nvfp4_tensors("token_embd", (ROWS, K), bytes, SCALE),
+        );
+        let dir = path.parent().expect("the file's directory").to_path_buf();
+        let split = Split::open(&path).expect("the file opens");
+        let w = Weights::load_where(gpu.stream(), &split, |_| true).expect("resident");
+        let stream = gpu.stream();
+        let ids = DeviceBuffer::from_host(stream, &[0u32]).expect("ids");
+        let pos0 = DeviceBuffer::from_host(stream, &[0u32]).expect("pos0");
+        let mut y = DeviceBuffer::<f32>::zeroed(stream, 2 * K).expect("y");
+        let mut pos = DeviceBuffer::<u32>::zeroed(stream, 1).expect("pos");
+        let mut n_keys = DeviceBuffer::<u32>::zeroed(stream, 1).expect("n_keys");
+        let kernels = Q38Kernels::load(gpu.context()).expect("the kernels");
+        let e = kernels
+            .enqueue_embed_lookup(
+                &gpu,
+                "hw_embed_width",
+                (&w, "token_embd.weight"),
+                EmbedIo {
+                    ids: &ids,
+                    pos0: &pos0,
+                    first: 0,
+                    width: 2 * K,
+                    y: &mut y,
+                    pos: &mut pos,
+                    n_keys: &mut n_keys,
+                },
+            )
+            .expect_err("a table of another width");
+        let text = e.to_string();
+        assert!(
+            text.contains("token_embd.weight rows are 256 values wide")
+                && text.contains("the unit's rows hold 512"),
+            "{text}"
+        );
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

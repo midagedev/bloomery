@@ -884,6 +884,26 @@ impl Head {
         self.enqueue_over_with(gpu, w, w, &mut epilogue)
     }
 
+    /// [`Head::enqueue_with_epilogue`] with the Muse family's logit epilogue: each of the `n_vocab ·
+    /// m` logits times `scale` (the model's output multiplier), then `cap · tanh(x / cap)`
+    /// (`ElemKernels::enqueue_scale_rows`, `enqueue_softcap_rows`), before the argmax reads them.
+    /// Two launches over the projection's logits, whatever file type `output.weight` is. A scale
+    /// or cap that is not finite and nonzero is refused by name. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_softcapped(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        (scale, cap): (f32, f32),
+    ) -> Result<(), GpuError> {
+        let n = self.n_vocab * self.m;
+        let (elem, stream) = (gpu.elem(), gpu.stream());
+        self.enqueue_with_epilogue(gpu, w, |logits: &mut DeviceBuffer<f32>| {
+            elem.enqueue_scale_rows(stream, logits, n, scale)?;
+            elem.enqueue_softcap_rows(stream, logits, n, cap)
+        })
+    }
+
     /// [`Head::enqueue`] with the norm's gain read from `gain` and the
     /// projection from `out`: the two sets [`Head::with_gain`] was made over.
     pub fn enqueue_over(
@@ -1630,6 +1650,93 @@ mod tests {
                 );
             }
             assert_eq!(tokens[c], head.token(&gpu).expect("the token"), "row {c}");
+        }
+    }
+
+    /// The Muse family's logit epilogue on an NVFP4 head, at one row and at three: each logit
+    /// is `cap · tanh(scale · x / cap)` of the projection's own logit `x` (the plain head's, bit
+    /// for bit the same projection), within the device `tanh`'s rounding, and the argmax reads
+    /// the capped logits. The tensor's scale puts the scaled logits across the cap's knee, so a
+    /// head that skips the epilogue, scales without capping or caps without scaling reads far
+    /// off. Mutant: the epilogue over `n_vocab` logits, not `n_vocab · m` (red at three rows).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_an_nvfp4_head_applies_the_scale_and_softcap_epilogue() {
+        use crate::test_gguf::{f32_tensor, nvfp4_random_scales, nvfp4_tensors};
+        const K: usize = 256;
+        const N_VOCAB: usize = 640;
+        // A logit's rms is ~48 at a tensor scale of one (256 terms of a code's ~3 rms by a unit
+        // normed value), so at 1.25 and the multiplier below the scaled logits have an rms near 12
+        // against the cap's 20.
+        const OUT_SCALE: f32 = 1.25;
+        const MULT: f32 = 0.196_116_135_138_184_04;
+        const CAP: f32 = 20.0;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let mut tensors = nvfp4_tensors(
+            "output",
+            (N_VOCAB, K),
+            // Scale bytes in one octave (0x30..0x38), so a logit's spread is a few tens before the
+            // tensor's scale.
+            nvfp4_random_scales(
+                N_VOCAB,
+                K,
+                &mut crate::test_gguf::Rng(0x2545_f491_4f6c_dd1d),
+                0x30..0x38,
+            ),
+            OUT_SCALE,
+        )
+        .to_vec();
+        tensors.push(f32_tensor(&output_norm(), &vec![1.0f32; K]));
+        let path = crate::test_gguf::write_file("nvfp4-head-softcap", &tensors);
+        let dir = path.parent().expect("the file's directory").to_path_buf();
+        let split = Split::open(&path).expect("the file opens");
+        let w = Weights::load_where(gpu.stream(), &split, |_| true).expect("resident");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for m in [1usize, 3] {
+            let x: Vec<f32> = (0..m * K)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+                .collect();
+            let mut plain = Head::with_m(&gpu, &w, 1e-6, m).expect("an NVFP4 head");
+            plain.set_input(&gpu, &x).expect("the input");
+            plain.enqueue(&gpu, &w).expect("the head");
+            let raw = plain.logits_to_host(&gpu).expect("the logits");
+
+            let mut capped = Head::with_m(&gpu, &w, 1e-6, m).expect("an NVFP4 head");
+            capped.set_input(&gpu, &x).expect("the input");
+            capped
+                .enqueue_softcapped(&gpu, &w, (MULT, CAP))
+                .expect("the capped head");
+            let got = capped.logits_to_host(&gpu).expect("the capped logits");
+            assert_eq!(got.len(), m * N_VOCAB);
+            let (mut worst, mut knee) = (0.0f64, 0usize);
+            for (i, (&g, &r)) in got.iter().zip(&raw).enumerate() {
+                let scaled = f64::from(r) * f64::from(MULT);
+                let want = f64::from(CAP) * (scaled / f64::from(CAP)).tanh();
+                let err = (f64::from(g) - want).abs();
+                worst = worst.max(err / (want.abs() + 1e-3));
+                assert!(
+                    err <= 2e-6 * want.abs() + 1e-6,
+                    "m {m} logit {i}: the card's {g}, cap·tanh(scale·{r}/cap) = {want}"
+                );
+                knee += usize::from(scaled.abs() > 0.5 * f64::from(CAP));
+            }
+            // A fifth of the logits or more sit past the cap's half, where tanh is far from the line.
+            assert!(
+                knee * 5 >= got.len(),
+                "m {m}: {knee} of {} logits past the knee",
+                got.len()
+            );
+            let tokens = capped.tokens(&gpu).expect("the tokens");
+            for (c, &t) in tokens.iter().enumerate() {
+                let best = (0..N_VOCAB)
+                    .max_by(|&a, &b| got[a * m + c].total_cmp(&got[b * m + c]).then(b.cmp(&a)))
+                    .expect("a vocabulary");
+                assert_eq!(t as usize, best, "m {m} row {c}");
+            }
+            eprintln!(
+                "m {m}: worst relative error of the epilogue {worst:.3e}, {knee} logits past the knee"
+            );
         }
     }
 
