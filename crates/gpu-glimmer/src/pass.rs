@@ -24,6 +24,7 @@ use model::placement::kernels::attention::{Forms, Head128Scratch};
 use models::{Ffn, Mixer};
 
 use crate::body::{Bufs, GlimmerBody, GlimmerModel, HEAD, shape};
+use crate::prefill::refuse_past_vocab;
 use crate::step::{Fixed, Walk};
 
 /// What the pass's refusals name.
@@ -248,16 +249,7 @@ pub fn prompt(m: &mut GlimmerModel, ids: &[u32]) -> Result<u32, GpuError> {
         what: CALL,
         missing: "the load's prompt pass (pass::attach)",
     })?;
-    let vocab = body.vocab;
-    if let Some((i, id)) = ids
-        .iter()
-        .enumerate()
-        .find(|&(_, id)| *id as usize >= vocab)
-    {
-        return Err(shape(format!(
-            "prompt token {id} at index {i} past vocabulary {vocab}: no unit ran"
-        )));
-    }
+    refuse_past_vocab(body.vocab, ids, "unit")?;
     let call = PassCall::new(CALL, ids)?;
     let token = call.held(m, rows, |gpu, w, body, head, unit| {
         let Unit { ids, at, last } = unit;

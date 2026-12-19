@@ -23,14 +23,31 @@ pub fn prompt(m: &mut GlimmerModel, ids: &[u32]) -> Result<u32, GpuError> {
     prompt_steps(m, ids)
 }
 
-/// Run `ids` one step each from the model's position; the last step's argmax. An empty prompt is
-/// refused by name.
+/// Run `ids` one step each from the model's position; the last step's argmax. Refused by name
+/// before the first step runs: an empty prompt and an id past the vocabulary (a refused call
+/// leaves the stores as it found them, as [`crate::pass::prompt`]'s does).
 pub fn prompt_steps(m: &mut GlimmerModel, ids: &[u32]) -> Result<u32, GpuError> {
+    refuse_past_vocab(m.body(WHAT)?.vocab, ids, "step")?;
     let mut last = None;
     for &id in ids {
         last = Some(m.step(&[id])?);
     }
     last.ok_or_else(|| shape("an empty prompt: no step to run"))
+}
+
+/// `ids` refused by name at the first one past `vocab`: a call's every id is checked before its
+/// first `launch` (a unit or a step) runs, so a refused call writes no store row.
+pub(crate) fn refuse_past_vocab(vocab: usize, ids: &[u32], launch: &str) -> Result<(), GpuError> {
+    match ids
+        .iter()
+        .enumerate()
+        .find(|&(_, &id)| id as usize >= vocab)
+    {
+        Some((i, id)) => Err(shape(format!(
+            "prompt token {id} at index {i} past vocabulary {vocab}: no {launch} ran"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// How a load feeds its prompt, as `levers` read `BLOOMERY_PREFILL` (`Levers::prefill`; unset is

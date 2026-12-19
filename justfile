@@ -5020,8 +5020,9 @@ gate-gpu-ergo-prefill:
 # --- glimmer-body (round g3b) ---
 # The Muse Glimmer body's gate on the cut of the NVFP4 folder (tools/fixture-cuts/glimmer-nvfp4.json, layers 0 to 3) against the
 # frozen f32 oracle's W4A16 sets (refset::arch::glimmer::nvfp4, FX): the steps and the prompt pass against the oracle's taps and
-# logits, the join recomputed from the body's taps, the pass against the steps, the window ring's wrap, the refusals. Fixture
-# tier only. One card (any idle one).
+# logits, the join recomputed from the body's taps, the pass against the steps, the window ring's wrap, the rollback's reach, the
+# refusals; and on the cut of Meta's Q4_K file (tools/fixture-cuts/glimmer-q4k.py, /models/fixtures/glimmer-q4k/) the taps of its
+# four layers against mainline llama.cpp's frozen node dumps (refset family lcpp-glimmer). Fixture tier only. One card (any idle one).
 gate-gpu-glimmer-body:
     BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glimmer --release --bin gate_glimmer_body && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glimmer_body'
 # --- end glimmer-body ---

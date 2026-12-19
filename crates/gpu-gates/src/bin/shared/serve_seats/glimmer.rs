@@ -412,8 +412,10 @@ impl Tiered for Glimmer {
         }))))
     }
 
-    /// The file's description names no think span of its own, so the server's default `<think>` and `</think>` tags split the
-    /// reply (`Server::with_think_tags` names others).
+    /// The file's description names no think span of its own, and its template (the folder's and Meta's GGUF's are the same
+    /// text) spells `to=commentary` and `<|eom|>`, so the server reads it as Muse Spark's recipient protocol: a reply's `to=self`
+    /// message is the reasoning and the others the content, whether or not the request carries tools. The server's default
+    /// `<think>` tags then split nothing.
     fn think(_inputs: &PlanInputs<Self::H>) -> Result<Option<ThinkTags>, GateError> {
         Ok(None)
     }

@@ -1,34 +1,78 @@
 //! The Muse Glimmer body gate: `bloomery_gpu_glimmer`'s step (one token a launch chain) and prompt pass (units of up to 512 rows)
-//! on the cut of the vendor's NVFP4 folder (`tools/fixture-cuts/glimmer-nvfp4.json`, layers 0 to 3) against the frozen f32 forward
-//! of that cut (`refset::arch::glimmer::nvfp4::FX`, sets a to e, the W4A16 arm: every activation f32 in the oracle, the body's
-//! sites quantize theirs to 8 bits). Each sequence is fed whole, teacher-forced on the ids of its `.full.ids` file, so a tap row
-//! is the oracle's row of the same position.
+//! on the two routes the body serves. The folder route runs the cut of the vendor's NVFP4 folder
+//! (`tools/fixture-cuts/glimmer-nvfp4.json`, layers 0 to 3) against the frozen f32 forward of that cut
+//! (`refset::arch::glimmer::nvfp4::FX`, sets a to e, the W4A16 arm: every activation f32 in the oracle, the body's sites quantize
+//! theirs to 8 bits). The GGUF route runs the cut of Meta's Q4_K file (`tools/fixture-cuts/glimmer-q4k.py`, layers 0 to 3 in the
+//! file's stored bytes, in `<fixture root>/glimmer-q4k/`) against mainline llama.cpp's frozen node dumps of the whole
+//! file (`refset::arch::glimmer::LCPP`, sets a to d): layer l of the cut is layer l of the file, so the dumps' taps of layers 0 to 3
+//! are the cut's. Each sequence is fed whole, teacher-forced on its ids, so a tap row is the oracle's row of the same position.
 //!
 //! The clauses (each line ends in PASS or FAIL):
 //!
 //! - `taps_<set>_<walk>`: every tap the body keeps (the embedding norm and each layer's output at every position from the set's
 //!   first tapped one; the attention's pre-norm rows, its output projection, the join's output, the block's pre-norm rows and its
 //!   down rows at layers 0 to 3) within [`TAP_BAND`] of the oracle's row, relative L2 over the row; the walks are the steps
-//!   and the pass (the prompt as units of 512 rows, then steps).
+//!   and the pass (the prompt as units of 512 rows, then steps). A row with a value that is not finite is at distance infinity.
 //! - `logits_<set>_<walk>`: `result_output` at every row from the prompt's last position within [`LOGITS_BAND`]; the pass
-//!   walk's first row is the pass tail's (`Head::enqueue_softcapped`: a tail that skips the epilogue is no softcap of 20).
+//!   walk's first row is the pass tail's (`Head::enqueue_softcapped`, the softcap of 20 in its epilogue). Every
+//!   row whose oracle top-1 margin is past [`ARGMAX_MARGIN`] has the body's argmax equal to the oracle's: the relative distance
+//!   spreads over 202,048 values and does not bound the top-1.
 //! - `join_<set>`: each sandwich join recomputed on the host from the body's own taps (the post norm at the description's epsilon
 //!   over the output projection's rows, times the resident gain, added to the layer's input) agrees with the body's join output
 //!   within [`JOIN_BAND`]. The post norm's epsilon moves a tap by 4.9e-3 of a row at most on the cut (set e, layer 2), below the
 //!   body's own quantization noise against an f32 oracle, so the oracle's taps cannot hold it; this clause does.
 //! - `pass_is_steps_<set>`: the pass walk's taps and logits against the steps walk's, within [`WALK_BAND`], bit counts printed.
 //! - `wrap_pass_is_steps`: [`WRAP_IDS`] ids (set d's, repeated) past the window ring's physical rows (the cut's `ring_rows(2048,
-//!   ctx)`), the pass's last row against the steps' within [`WALK_BAND`].
+//!   ctx)`), the pass's last row against the steps' within [`WALK_BAND`]. It compares the two walks and nothing else: the
+//!   oracle's rows end at position 2,207, inside the ring's 2,560.
+//! - `rollback_reach`: a turn of [`WRAP_IDS`] ids, rolled back [`REACH`] positions (the ring's whole reach), continued by steps and
+//!   by a pass on ids other than the ones it wrote there, against a fresh run of the same ids within [`WALK_BAND`]; one position
+//!   deeper is refused by name, the body standing where it did.
 //! - `graph_is_eager`: the captured step (the graph the seat and the timed row replay, taps off) from position 0 over set a's ids,
 //!   each position's logits row against the eager walk's within [`WALK_BAND`], the graph's node count printed.
-//! - `refusals`: an id past the vocabulary refused by name before any unit, an empty prompt, and the model steps after them.
-//! - `finite_and_fault_clean`: every row read is finite and the fault word clean.
+//! - `gguf_taps_<set>_<walk>`, `gguf_pass_is_steps_<set>`: the GGUF cut's taps of layers 0 to 3 (set a: the embedding norm and
+//!   every tap of the six the body keeps; sets b, c and d: each layer's output; d at its one step, position 2,199, past the
+//!   window's reach of the BOS) within [`GGUF_TAP_BAND`] of the node dumps' rows, and the pass against the steps. The cut's
+//!   `result_output` is the four-layer head's: no frozen set holds it.
+//! - `refusals`: an id past the vocabulary refused by name before any unit or step, an empty prompt, and the model steps after them.
+//! - `finite_and_fault_clean`: every row read (taps and logits, both models) is finite and the fault words clean.
 //!
-//! Fixture-only here (`tools/ref/fixture-only.sh`): the sets are the cut's.
+//! Fixture-only here (`tools/ref/fixture-only.sh`): the sets are the cuts'.
 //!
-//! FAIL-first (each mutant of the body applied on the box as a patch file and reverted by it): rope on the full layers, no window
-//! on the sliding layers, the join's epsilon read from the pre-norm's (`rms_eps`), the pass tail without the softcap, the step's
-//! `checked_sub` guard back (a capture before any token is held), a made gain read back with a NaN (the load's named refusal).
+//! Mutants, each applied to the tree on the box, run, and reverted (2026-12-19); the clauses that went red, the reading that
+//! decides, and what stayed green:
+//! - a NaN in the first row of every `l_out-1` tap read (`body.rs`): `taps_*` (`worst l_out-1 inf`), `join_*`, `pass_is_steps_*`,
+//!   `wrap_pass_is_steps`, `gguf_taps_*` red and `finite_and_fault_clean` (`417 not finite (first: tap l_out-1 at position 0)`);
+//!   this gate's predecessor on the same body: 34 of 34 clauses PASS, exit 0.
+//! - the absent `rope.pairing`'s default changed from NORM to NEOX (`hparams.rs`): `gguf_taps_{a,b,c,d}_*` red, worst 1.158e0 (a),
+//!   7.284e-1 (b), 9.019e-1 (c), 6.638e-1 (d) against 5e-2; the folder route, whose file names its pairing, green.
+//! - gate and up swapped at the dense sites (`body.rs`): `taps_*` red on every set (worst 3.4e1 to 4.2e1), `logits_*` red, and
+//!   `gguf_taps_*` red (worst 3.706e1 at set a).
+//! - the window dropped on every sliding layer (`muse.rs`): `taps_d_*` red (worst 7.939e-2 at ffn_norm-1, position 2,201) and
+//!   `logits_d_*` (4.444e-2); sets a, b, c and e green (their positions stay inside the window). `gguf_taps_d_*` stays green at
+//!   2.134e-2: the file's set d holds one row, the window is held by the folder's set d. `rollback_reach` goes red as well: a
+//!   body with no ring accepts the cut one past the ring's reach.
+//! - rope on the full layers too (`muse.rs`): `taps_{a,b,c,d}_*` red (worst 3.683e-1 at ffn_norm-3, set a; 2.290e-1 b, 2.636e-1
+//!   c, 3.455e-1 d), `logits_{a,b,c,d}_*` red (worst 2.990e-1) and `gguf_taps_*` red (9.150e-2 at set d to 1.555e-1 at set c);
+//!   set e green (it holds positions 0 and 1 only, where the rotation is the identity or nearly), the walk clauses green.
+//! - the post norm's epsilon 1e-5 in the body alone (`body.rs`): `join_*` red, 2.661e-4 (set c) to 1.809e-3 (set e) against
+//!   1e-4; every `taps_*` green. (The gate reads the epsilon from the description it loaded, so a change in the description moves
+//!   body and host together and shows nothing here.)
+//! - the ring's reach one deeper (`cut_keeps`): `rollback_reach` red (`514 deep refused by name false, body stands at 3000 false`);
+//!   with this clause's `REACH` at 514 as well, so the cut is accepted and continued, the comparison itself is red: `9 continued
+//!   rows, 0 bit for bit, worst 9.827e-2` against 1e-6 (the first row reads ring row 439, which position 2,999 overwrote, and
+//!   the rows after it read the key that row wrote), the 515-deep cut refused by name.
+//! - the vocabulary check of `prompt_steps` removed: `refusals` red (`by steps named false with the model at position 0 false`)
+//!   and `finite_and_fault_clean` red (the stray id faulted the model).
+//! - the pass walk's rows scaled by 1 + 3e-6 in this gate: `pass_is_steps_*`, `gguf_pass_is_steps_*`, `wrap_pass_is_steps` red
+//!   (worst 3.016e-6 against 1e-6; the band before the re-pin, 1e-5, passed it).
+//! - the top logit of every row lowered by 1.2 in this gate: `logits_*` red (`worst max-abs 1.250e0`, on the rows the margin
+//!   decides; the argmax of those rows itself stays equal at that size) and `graph_is_eager` (the graph's rows are not lowered).
+//!
+//! Host tests: the part-way guard's test in `crates/gpu-glimmer/src/body.rs` is red with the `u32::MAX` test removed
+//! (`unwrap_err() on an Ok value: 0`); the template pin in `crates/serve/tests/dsml.rs` is red with `to=commentary` changed.
+//! Not rerun this round, so not listed with red lines: the tail without the softcap, `checked_sub` and the NaN gain of the G2b
+//! header.
 
 #[cfg(feature = "glimmer")]
 fn main() -> std::process::ExitCode {
@@ -42,44 +86,74 @@ mod gate_card;
 #[cfg(feature = "glimmer")]
 mod gate {
     use crate::gate_card;
-    use bloomery_gpu::folder::Folder;
+    use bloomery_gpu::folder::{Folder, Model};
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::{GateError, RefManifest, data_dir, ref_tensor_logical_in, verdict};
     use bloomery_gpu_glimmer::{
         GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, Tap, TapKind, attach_pass,
-        prefill_inputs, prompt, set_taps, take_taps,
+        prefill_inputs, prompt, prompt_steps, set_taps, take_taps,
     };
+    use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
     use model::arch::models::Residual;
     use model::placement::PlanLevers;
     use model::placement::workstation::{self, HostRead, PLAN_ROOM};
     use refset::arch::glimmer::nvfp4::{self, FX, FX_SETS, Seq};
+    use refset::arch::glimmer::{self as lcpp_sets, LCPP};
+    use refset::arch::prompt_tables;
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
     pub const NAME: &str = "gate_glimmer_body";
 
     /// The relative L2 distance of a tap row from the oracle's the body may keep.
-    // PIN(2026-12-19): provisional, derived before the first run. The body's sites quantize their activations to 8 bits in blocks
-    // of 128 (dp4a): the relative error of a dot product from that is (amax / rms of the block) / (127 * sqrt(12)), about 6e-3
-    // for a Gaussian block (amax / rms = 2.8) and 2.5e-2 on a massive-activation row (amax / rms = 11); over the cut's four
-    // layers [derived] 6e-3 to 2e-2 per tap. The band is 3e-2: above that floor, below the recorded effect of the mutants on
-    // the taps it covers: rope on the full layers 2.96e-1 at l_out-3 (set a, w4a16), the window dropped 5.20e-2 at l_out-1
-    // (set d, position 2,201), both [measured, tools/ref/glimmer-mutants.py on the cut's sets 2026-12-19].
+    // PIN(2026-12-19): kept at 3e-2, now from readings. The body's sites quantize their activations to 8 bits in blocks of 128
+    // (dp4a), the oracle's are f32: per tap [derived] 6e-3 to 2e-2 over the four layers, which under-reads. [measured, the
+    // round's fixture run on the box, 25 taps x 5 sets x 2 walks] the worst row is 2.765e-2 (set d, ffn_out-2, position 2,099),
+    // the other sets' worst 2.702e-2 (a), 2.609e-2 (b), 2.628e-2 (c), 1.811e-2 (e): the band is 1.08 times over the worst. Above
+    // it, the effect of the mutants the taps cover: the window dropped 7.939e-2 at ffn_norm-1 (set d, position 2,201, 2.6 times
+    // the band) [measured on the body, the round's run] and 5.20e-2 at l_out-1 there [the oracle's mutant]; rope on the full
+    // layers 3.683e-1 at ffn_norm-3 (set a) [measured on the body, the round's run] and 2.96e-1 at l_out-3 (set a, w4a16) [the
+    // oracle's mutant, tools/ref/glimmer-mutants.py]. The unmutated runs of the round read the same bits (2.765e-2 each time):
+    // the headroom prices a compiler or card change.
     const TAP_BAND: f64 = 3.0e-2;
 
-    /// The relative L2 distance of a logits row from the oracle's. PIN(2026-12-19): provisional as TAP_BAND (the head
-    /// is one more quantized site and a norm; rope on the full layers moves `result_output` 2.96e-1 on set a [measured]).
+    /// The relative L2 distance of a logits row from the oracle's. PIN(2026-12-19): kept at 3e-2 [measured] worst 2.575e-2
+    /// (set c, position 34, 1.17 times under the band; the head adds one more quantized site and a norm to the taps' noise);
+    /// rope on the full layers moves `result_output` 2.96e-1 on set a, the window dropped 4.444e-2 on set d.
     const LOGITS_BAND: f64 = 3.0e-2;
 
     /// The distance of the host's recomputed join from the body's. PIN(2026-12-19): f32 arithmetic of a norm over 6,656 values and
-    /// one add [derived: 1e-6 of a row]; the post norm at 1e-5 where the graph reads 1e-8 moves the join by 4.9e-3 of a row
-    /// of the delta (set e, layer 2, [measured] by the oracle's mutant), 49 times the band.
+    /// one add [derived: 1e-6 of a row]; [measured] worst 2.047e-7 (set d, layer 0 attention join, position 2,060), five times
+    /// under that; the post norm at 1e-5 where the graph reads 1e-8 moves the join by 4.9e-3 of a row of the delta (set e,
+    /// layer 2, [measured] by the oracle's mutant), 49 times the band, and by 2.661e-4 (set c) to 1.809e-3 (set e) of the join
+    /// as this gate reads it when the body alone takes it [measured, the round's run], 2.7 to 18 times the band.
     const JOIN_BAND: f64 = 1.0e-4;
 
-    /// The distance of the pass walk from the steps walk. PIN(2026-12-19): provisional [derived]: a wide launch computes a row as
-    /// the one-row launch does (the Ergo pass held that bit for bit on the same binding); f32 reorderings would give 1e-6
-    /// over four layers, the band is 10 times that.
-    const WALK_BAND: f64 = 1.0e-5;
+    /// The distance of the pass walk from the steps walk. PIN(2026-12-19): tightened from 1e-5 to 1e-6. [derived] a wide launch
+    /// computes a row as the one-row launch does (the Ergo pass held that bit for bit on the same binding), f32 reorderings
+    /// would give 1e-6 over four layers; [measured] 0.000e0 on every row of every walk clause (pass against steps on the five
+    /// folder sets and the four file sets, the wrap, the rollback's continuations, the graph), so the band prices the
+    /// reordering a later kernel may bring, not a reading. A pass walk nudged by 3e-6 passes the old band and is red now.
+    const WALK_BAND: f64 = 1.0e-6;
+
+    /// The relative L2 distance of a GGUF cut's tap row from mainline llama.cpp's node dump of the whole file.
+    // PIN(2026-12-19): 5e-2, from the first readings. The two sides quantize their activations independently, the body's sites to
+    // 8 bits in blocks of 128 and llama.cpp's Q4_K dot to 8 bits in blocks of 256 (`Q8_K`), so a tap differs by the two noises
+    // added in quadrature [derived: 1.4 times the folder route's]. [measured] the worst row is 3.360e-2 (set a, ffn_norm-3,
+    // position 12), the other sets' worst 2.417e-2 (b), 2.176e-2 (c), 1.187e-2 (d): 1.5 times under the band. Above it the
+    // mutants the clauses cover [measured, this header's list]: the NORM/NEOX swap at 6.638e-1 (set d) to 1.158e0 (set a), a
+    // mispaired site at 9.046e-1 (d) to 3.706e1 (a), rope on the full layers at 9.150e-2 (d) to 1.555e-1 (c): the smallest is
+    // 1.8 times the band, 2.7 times the healthy worst.
+    const GGUF_TAP_BAND: f64 = 5.0e-2;
+
+    /// How far apart the oracle's two largest logits of a row must be for the body's argmax to be held to the oracle's.
+    // PIN(2026-12-19): 0.8, from the readings. [measured] the largest max-abs logit difference of a decided row against the f32
+    // oracle is 3.388e-1 (set a, the run at a margin of 0.5, 8 rows; 2.984e-1 at 0.8, 2 rows), so a row whose top-1 margin passes
+    // twice that (0.678) cannot flip; the margin is that rounded up to 0.8 [derived]. Rows decided: 2 of 25 (a), 4 of 25 (b), 5
+    // of 25 (c), 0 of 9 (d), 0 of 1 (e): the rows under the margin are counted and not held, since the body's noise can order
+    // two near-equal logits either way.
+    const ARGMAX_MARGIN: f64 = 0.8;
 
     /// The ids of the wrap clause: set d's 2,208 repeated to this many, past a 2,048-key window ring's physical rows.
     const WRAP_IDS: usize = 3000;
@@ -87,18 +161,56 @@ mod gate {
     /// The positions a load holds: [`WRAP_IDS`] and the steps after.
     const CTX: usize = 3072;
 
+    /// The positions a window layer's ring takes back below its written end on a load of [`CTX`] positions: the ring is
+    /// `ring_rows(2048, 3072)` = ceil((2048 + 511) / 256) * 256 = 2,560 rows, and `ring_cut_reach` is rows - window + 1 [derived,
+    /// `runtime::stores`]. A cut of that depth keeps every key the next position reads, the oldest at position `end - REACH -
+    /// 2,047`; one deeper has a stale row where that key lies.
+    const REACH: u32 = 513;
+
+    /// The ids a continuation after a rollback runs.
+    const CONT: usize = 8;
+
+    /// The GGUF cut's place under the fixture root and its name (`tools/fixture-cuts/glimmer-q4k.py`), and its layers.
+    const GGUF_CUT_DIR: &str = "glimmer-q4k";
+    const GGUF_CUT_FILE: &str = "Muse-Glimmer-1.5-30B-INT4-Q4_K-cut4.gguf";
+    const GGUF_LAYERS: usize = 4;
+
+    /// The rows a run reads and how many of them hold a value that is not finite.
+    #[derive(Default)]
+    struct Health {
+        rows: usize,
+        bad: usize,
+        first: Option<String>,
+    }
+
+    impl Health {
+        /// Count `row`, named by `what` if it is the first not finite.
+        fn note(&mut self, what: impl FnOnce() -> String, row: &[f32]) {
+            self.rows += 1;
+            if row.iter().any(|v| !v.is_finite()) {
+                self.bad += 1;
+                self.first.get_or_insert_with(what);
+            }
+        }
+    }
+
     fn check(ok: &mut bool, name: &str, detail: &str, pass: bool) {
         println!("{name} {detail} {}", verdict(pass));
         *ok &= pass;
     }
 
+    /// The relative L2 distance of `ours` from `want`: infinity for rows of two lengths, a row with a value that is not
+    /// finite on either side (a NaN would otherwise fall out of every `max` and `>`), and an oracle row of no norm.
     fn rel(ours: &[f32], want: &[f32]) -> f64 {
+        if ours.len() != want.len() || ours.iter().chain(want).any(|v| !v.is_finite()) {
+            return f64::INFINITY;
+        }
         let (mut d, mut n) = (0.0f64, 0.0f64);
         for (&a, &b) in ours.iter().zip(want) {
             d += (f64::from(a) - f64::from(b)).powi(2);
             n += f64::from(b).powi(2);
         }
-        if ours.len() != want.len() || n == 0.0 {
+        if n == 0.0 {
             return f64::INFINITY;
         }
         (d / n).sqrt()
@@ -145,27 +257,62 @@ mod gate {
         }
     }
 
-    fn open(folder_path: &Path) -> Result<(GlimmerModel, PlanInputs), GateError> {
-        let levers = bloomery_levers::at_main(&[])?;
-        let opened = bloomery_gpu_gates::model_file::open_folder(folder_path)?;
-        let mut inputs = plan_inputs(&opened.header)?;
+    /// The plan's inputs of a file's header: the room, and the pass's bytes as the prompt reserve.
+    fn plan_of(header: &Split) -> Result<PlanInputs, GateError> {
+        let mut inputs = plan_inputs(header)?;
         inputs.room = (PLAN_ROOM, HostRead::Given);
-        let inputs = prefill_inputs(inputs, PrefillMode::Batch, PASS_ROWS)?;
+        Ok(prefill_inputs(inputs, PrefillMode::Batch, PASS_ROWS)?)
+    }
+
+    /// `file` placed on the gate's card at [`CTX`] positions under `inputs`, the pass made.
+    fn load(
+        inputs: PlanInputs,
+        file: impl Into<Model>,
+    ) -> Result<(GlimmerModel, PlanInputs), GateError> {
+        let levers = bloomery_levers::at_main(&[])?;
         gate_card::init()?;
         let mut machine = gate_card::plan_gate(inputs.model.layers);
         workstation::token_on_stage(&mut machine);
         let place = PlanLevers::from_levers(&levers)?;
         let plan = inputs.plan(&machine, CTX as u64, &place)?;
-        let model = Folder::new(opened.header, opened.source);
-        let mut m = GlimmerBody::open_placed(model, &plan, &inputs, 0, levers.host())?;
+        let mut m = GlimmerBody::open_placed(file, &plan, &inputs, 0, levers.host())?;
         attach_pass(&mut m, &inputs)?;
         Ok((m, inputs))
+    }
+
+    fn open(folder_path: &Path) -> Result<(GlimmerModel, PlanInputs), GateError> {
+        let opened = bloomery_gpu_gates::model_file::open_folder(folder_path)?;
+        let inputs = plan_of(&opened.header)?;
+        load(inputs, Folder::new(opened.header, opened.source))
+    }
+
+    /// Meta's Q4_K file's cut under the fixture root ([`GGUF_CUT_DIR`]), or a named refusal where it is not there.
+    fn gguf_cut() -> Result<PathBuf, GateError> {
+        let path = Path::new(&refset::fixture::root()?)
+            .join(GGUF_CUT_DIR)
+            .join(GGUF_CUT_FILE);
+        if !path.is_file() {
+            return Err(format!(
+                "{}: no cut of Meta's Q4_K file; write it with `PYTHONPATH=<llama.cpp>/gguf-py python3 \
+                 tools/fixture-cuts/glimmer-q4k.py <the GGUF> <fixture root>/{GGUF_CUT_DIR}`",
+                path.display()
+            )
+            .into());
+        }
+        Ok(path)
+    }
+
+    fn open_gguf(path: &Path) -> Result<(GlimmerModel, PlanInputs), GateError> {
+        let split = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let inputs = plan_of(&split)?;
+        load(inputs, split)
     }
 
     /// Feed `ids` from position 0 on a reset model: the steps one id each, or the pass over the first `prompt` ids then steps;
     /// the taps from position `from` at the layers `layers`, the logits row of each position from `prompt - 1`.
     fn feed(
         m: &mut GlimmerModel,
+        health: &mut Health,
         ids: &[u32],
         (prompt_len, from, layers): (usize, u32, &[usize]),
         walk: Walk,
@@ -200,6 +347,14 @@ mod gate {
             }
         }
         let taps = rows_of(&take_taps(m)?, hidden);
+        for (name, rows) in &taps {
+            for (pos, row) in rows {
+                health.note(|| format!("tap {name} at position {pos}"), row);
+            }
+        }
+        for (i, row) in logits.iter().enumerate() {
+            health.note(|| format!("logits row {i}"), row);
+        }
         Ok(Fed { taps, logits })
     }
 
@@ -220,19 +375,23 @@ mod gate {
         }
     }
 
-    /// The worst row distance of `taps` from the oracle's, by tap name: (distance, position).
+    /// The worst row distance of `taps` from the oracle's, by tap name: (distance, position). `row_of` is the oracle's row of a
+    /// position. A tap the oracle's set does not hold is an error where `strict`, and left out where not.
     fn tap_distances(
         taps: &Rows,
         man: &RefManifest,
-        seq: &Seq,
+        row_of: &dyn Fn(usize) -> Option<usize>,
         hidden: usize,
-    ) -> Result<std::collections::BTreeMap<String, (f64, usize)>, GateError> {
-        let mut worst = std::collections::BTreeMap::new();
+        strict: bool,
+    ) -> Result<BTreeMap<String, (f64, usize)>, GateError> {
+        let mut worst = BTreeMap::new();
         for (name, rows) in taps {
+            if !strict && man.tensor(name, 0).is_err() {
+                continue;
+            }
             let want = oracle(man, name, hidden)?;
             for (&pos, row) in rows {
-                let w = seq
-                    .tap_row(pos)
+                let w = row_of(pos)
                     .and_then(|r| want.get(r))
                     .ok_or_else(|| format!("{name}: no oracle row at position {pos}"))?;
                 let d = rel(row, w);
@@ -245,25 +404,74 @@ mod gate {
         Ok(worst)
     }
 
+    /// The logits rows against the oracle's: the worst relative distance and where, and the argmax counts.
+    struct Logits {
+        worst: f64,
+        at: usize,
+        rows: usize,
+        agree: usize,
+        /// The rows whose oracle top-1 margin is past [`ARGMAX_MARGIN`], and how many of those the body's argmax equals.
+        decided: usize,
+        decided_agree: usize,
+        /// The largest max-abs difference of a decided row.
+        decided_maxabs: f64,
+    }
+
     fn logits_distance(
         fed: &Fed,
         man: &RefManifest,
         seq: &Seq,
         vocab: usize,
-    ) -> Result<(f64, usize, usize), GateError> {
+    ) -> Result<Logits, GateError> {
         let rows = oracle(man, "result_output", vocab)?;
-        let (mut worst, mut at, mut agree) = (0.0f64, 0usize, 0usize);
+        let mut l = Logits {
+            worst: 0.0,
+            at: 0,
+            rows: fed.logits.len(),
+            agree: 0,
+            decided: 0,
+            decided_agree: 0,
+            decided_maxabs: 0.0,
+        };
         for (i, got) in fed.logits.iter().enumerate() {
             let want = rows
                 .get(i)
                 .ok_or_else(|| format!("result_output: no oracle row {i}"))?;
             let d = rel(got, want);
-            if d > worst {
-                (worst, at) = (d, seq.prompt - 1 + i);
+            if d > l.worst {
+                (l.worst, l.at) = (d, seq.prompt - 1 + i);
             }
-            agree += usize::from(argmax(got) == argmax(want));
+            let same = argmax(got) == argmax(want);
+            l.agree += usize::from(same);
+            if margin(want) > ARGMAX_MARGIN {
+                l.decided += 1;
+                l.decided_agree += usize::from(same);
+                let maxabs = got
+                    .iter()
+                    .zip(want)
+                    .map(|(&a, &b)| f64::from((a - b).abs()))
+                    .fold(
+                        0.0f64,
+                        |m, v| if v.is_nan() { f64::INFINITY } else { m.max(v) },
+                    );
+                l.decided_maxabs = l.decided_maxabs.max(maxabs);
+            }
         }
-        Ok((worst, at, agree))
+        Ok(l)
+    }
+
+    /// The oracle's largest logit less its second largest.
+    fn margin(row: &[f32]) -> f64 {
+        let (mut first, mut second) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &v in row {
+            let v = f64::from(v);
+            if v > first {
+                (first, second) = (v, first);
+            } else if v > second {
+                second = v;
+            }
+        }
+        first - second
     }
 
     fn argmax(row: &[f32]) -> usize {
@@ -370,6 +578,200 @@ mod gate {
         (worst, same, total)
     }
 
+    /// The logits row the head holds, counted for the health clause.
+    fn read_row(
+        m: &GlimmerModel,
+        health: &mut Health,
+        vocab: usize,
+        what: &str,
+    ) -> Result<Vec<f32>, GateError> {
+        let mut row = vec![0.0f32; vocab];
+        m.logits_into(&mut row)?;
+        health.note(|| what.to_string(), &row);
+        Ok(row)
+    }
+
+    /// The worst distance of `got`'s rows from `want`'s and how many are bit for bit.
+    fn rows_distance(got: &[Vec<f32>], want: &[Vec<f32>]) -> (f64, usize) {
+        let mut worst = if got.len() == want.len() {
+            0.0f64
+        } else {
+            f64::INFINITY
+        };
+        let mut same = 0usize;
+        for (a, b) in got.iter().zip(want) {
+            worst = worst.max(rel(a, b));
+            same += usize::from(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+        (worst, same)
+    }
+
+    /// The model's logits rows after `cont` fed by steps, or (`by_pass`) as one prompt call: one row.
+    fn continued(
+        m: &mut GlimmerModel,
+        health: &mut Health,
+        cont: &[u32],
+        (by_pass, vocab): (bool, usize),
+    ) -> Result<Vec<Vec<f32>>, GateError> {
+        let mut rows = Vec::new();
+        if by_pass {
+            prompt(m, cont)?;
+            rows.push(read_row(m, health, vocab, "continued pass row")?);
+        } else {
+            for &id in cont {
+                m.step(&[id])?;
+                rows.push(read_row(m, health, vocab, "continued step row")?);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The rollback clause: a turn of `ids`, taken back [`REACH`] positions and continued on ids other than the ones it wrote
+    /// there, against a fresh run of the ids below the cut; one position deeper refused by name, the body standing where it did.
+    fn rollback_reach(
+        m: &mut GlimmerModel,
+        health: &mut Health,
+        ids: &[u32],
+        vocab: usize,
+    ) -> Result<(bool, String), GateError> {
+        set_taps(m, false, (&[], 0))?;
+        let end = u32::try_from(ids.len())?;
+        let at = (end - REACH) as usize;
+        let from = at / 2;
+        let cont = ids[from..from + CONT].to_vec();
+        if cont == ids[at..at + CONT] {
+            return Err("the continuation is the ids the turn wrote at its cut".into());
+        }
+        let (mut worst, mut same, mut rows) = (0.0f64, 0usize, 0usize);
+        for by_pass in [false, true] {
+            m.reset()?;
+            prompt(m, ids)?;
+            m.rollback(at as u32)?;
+            let rolled = continued(m, health, &cont, (by_pass, vocab))?;
+            m.reset()?;
+            prompt(m, &ids[..at])?;
+            let fresh = continued(m, health, &cont, (by_pass, vocab))?;
+            let (w, s) = rows_distance(&rolled, &fresh);
+            worst = worst.max(w);
+            same += s;
+            rows += rolled.len();
+        }
+        m.reset()?;
+        prompt(m, ids)?;
+        let refused = m.rollback(end - REACH - 1).err().map(|e| e.to_string());
+        let named = refused
+            .as_deref()
+            .is_some_and(|s| s.contains("loses ring keys"));
+        let stands = m.pos() == end;
+        m.step(&cont[..1])?;
+        let after = read_row(m, health, vocab, "row after a refused rollback")?;
+        m.reset()?;
+        prompt(m, ids)?;
+        m.step(&cont[..1])?;
+        let want = read_row(m, health, vocab, "row of the run with no refused rollback")?;
+        let (refused_worst, refused_same) = rows_distance(&[after], &[want]);
+        let pass = worst < WALK_BAND && named && stands && refused_worst < WALK_BAND;
+        Ok((
+            pass,
+            format!(
+                "{} ids rolled back {REACH}: {rows} continued rows, {same} bit for bit, worst {worst:.3e} (band {WALK_BAND:.0e}); \
+                 {} deep refused by name {named}, body stands at {end} {stands}, its next row bit for bit {refused_same}/1 worst \
+                 {refused_worst:.3e}",
+                ids.len(),
+                REACH + 1
+            ),
+        ))
+    }
+
+    /// The GGUF cut's clauses: the taps of its layers against mainline llama.cpp's node dump of each prompt, the pass against the
+    /// steps. Sets a to d of [`lcpp_sets`].
+    fn gguf_clauses(
+        g: &mut GlimmerModel,
+        inputs: &PlanInputs,
+        health: &mut Health,
+        ok: &mut bool,
+    ) -> Result<(), GateError> {
+        let hidden = inputs.spec.hidden as usize;
+        let vocab = inputs.spec.vocab as usize;
+        let layers: Vec<usize> = (0..inputs.spec.layers.len()).collect();
+        if layers.len() != GGUF_LAYERS {
+            return Err(format!(
+                "the GGUF cut has {} layers, the clauses are written for {GGUF_LAYERS}",
+                layers.len()
+            )
+            .into());
+        }
+        for set in lcpp_sets::SETS {
+            let dir = data_dir().join(set);
+            LCPP.check_set(&dir)?;
+            let man = RefManifest::open(&dir, &LCPP)?;
+            let ids = prompt_tables::tokens(&man)?.to_vec();
+            // Set d is a decode-step set: its taps are the one step at the last position; the others hold every position.
+            let first = if *set == lcpp_sets::D {
+                ids.len() - 1
+            } else {
+                0
+            };
+            // Set a holds every tap of the six the body keeps per layer and the embedding norm; the others each layer's output.
+            let held = if *set == lcpp_sets::A {
+                1 + 6 * layers.len()
+            } else {
+                layers.len()
+            };
+            let name = set.strip_prefix("ref_glimmer_").unwrap_or(set);
+            let mut walks = Vec::new();
+            for walk in [Walk::Steps, Walk::Pass] {
+                g.set_mode(StepMode::Eager);
+                let fed = feed(
+                    g,
+                    health,
+                    &ids,
+                    (ids.len(), first as u32, &layers),
+                    walk,
+                    (vocab, hidden),
+                )?;
+                let worst = tap_distances(
+                    &fed.taps,
+                    &man,
+                    &|pos| pos.checked_sub(first),
+                    hidden,
+                    false,
+                )?;
+                let (tap, (dist, pos)) = worst
+                    .iter()
+                    .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                    .map(|(n, d)| (n.clone(), *d))
+                    .ok_or("no tap compared")?;
+                for (n, (d, p)) in &worst {
+                    println!(
+                        "  gguf {name} {} {n}: worst row distance {d:.3e} at position {p}",
+                        walk.word()
+                    );
+                }
+                check(
+                    ok,
+                    &format!("gguf_taps_{name}_{}", walk.word()),
+                    &format!(
+                        "{} of {held} taps compared, worst {tap} {dist:.3e} at position {pos} (band {GGUF_TAP_BAND:.0e})",
+                        worst.len()
+                    ),
+                    worst.len() == held && dist < GGUF_TAP_BAND,
+                );
+                walks.push(fed);
+            }
+            let (worst, same, total) = walk_distance(&walks[0], &walks[1]);
+            check(
+                ok,
+                &format!("gguf_pass_is_steps_{name}"),
+                &format!(
+                    "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} (band {WALK_BAND:.0e})"
+                ),
+                total > 0 && walks[0].taps.len() == walks[1].taps.len() && worst < WALK_BAND,
+            );
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let folder_path = match std::env::args().nth(1) {
             Some(p) => PathBuf::from(p),
@@ -386,6 +788,7 @@ mod gate {
         let vocab = inputs.spec.vocab as usize;
         let layers: Vec<usize> = (0..4).collect();
         let mut ok = true;
+        let mut health = Health::default();
         println!(
             "{NAME}: {} loaded, resident {} bytes, ctx {CTX}, pass rows {}",
             folder_path.display(),
@@ -408,12 +811,13 @@ mod gate {
                 m.set_mode(StepMode::Eager);
                 let fed = feed(
                     &mut m,
+                    &mut health,
                     &ids,
                     (seq.prompt, seq.tap_from as u32, &layers),
                     walk,
                     (vocab, hidden),
                 )?;
-                let worst = tap_distances(&fed.taps, &man, seq, hidden)?;
+                let worst = tap_distances(&fed.taps, &man, &|pos| seq.tap_row(pos), hidden, true)?;
                 let (name, (dist, pos)) = worst
                     .iter()
                     .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
@@ -435,16 +839,25 @@ mod gate {
                     ),
                     dist < TAP_BAND,
                 );
-                let (d, at, agree) = logits_distance(&fed, &man, seq, vocab)?;
+                let l = logits_distance(&fed, &man, seq, vocab)?;
                 check(
                     &mut ok,
                     &format!("logits_{}_{}", seq.name, walk.word()),
                     &format!(
-                        "{} rows, worst {d:.3e} at position {at}, argmax agrees {agree}/{} (band {LOGITS_BAND:.0e})",
-                        fed.logits.len(),
-                        fed.logits.len()
+                        "{} rows, worst {:.3e} at position {} (band {LOGITS_BAND:.0e}), argmax agrees {}/{}, {} rows with an \
+                         oracle margin past {ARGMAX_MARGIN}: argmax agrees {}, worst max-abs {:.3e}",
+                        l.rows,
+                        l.worst,
+                        l.at,
+                        l.agree,
+                        l.rows,
+                        l.decided,
+                        l.decided_agree,
+                        l.decided_maxabs
                     ),
-                    d < LOGITS_BAND,
+                    l.worst < LOGITS_BAND
+                        && l.decided_agree == l.decided
+                        && 2.0 * l.decided_maxabs < ARGMAX_MARGIN,
                 );
                 if walk == Walk::Steps {
                     let (jd, at) = join_distance(&mut m, &inputs, &fed, &layers, hidden)?;
@@ -468,22 +881,28 @@ mod gate {
                 steps.taps.len() == pass.taps.len() && worst < WALK_BAND,
             );
         }
-        // The wrap clause: ids past the ring's physical rows, the pass against the steps at the last row.
-        {
+        // The wrap clause: ids past the ring's physical rows, the pass against the steps at the last row. It compares the two
+        // walks: the oracle's rows end at position 2,207, inside the ring's 2,560.
+        let wrap_ids: Vec<u32> = {
             let base = ids_of(nvfp4::SEQS[3].ids);
-            let ids: Vec<u32> = base.iter().copied().cycle().take(WRAP_IDS).collect();
+            base.iter().copied().cycle().take(WRAP_IDS).collect()
+        };
+        {
+            let ids = &wrap_ids;
             let prompt_len = WRAP_IDS - 8;
             let from = (WRAP_IDS - 1) as u32;
             let steps = feed(
                 &mut m,
-                &ids,
+                &mut health,
+                ids,
                 (prompt_len, from, &[]),
                 Walk::Steps,
                 (vocab, hidden),
             )?;
             let pass = feed(
                 &mut m,
-                &ids,
+                &mut health,
+                ids,
                 (prompt_len, from, &[]),
                 Walk::Pass,
                 (vocab, hidden),
@@ -493,11 +912,16 @@ mod gate {
                 &mut ok,
                 "wrap_pass_is_steps",
                 &format!(
-                    "{WRAP_IDS} ids, {same}/{total} tap rows bit for bit, {} logits rows, worst {worst:.3e} (band {WALK_BAND:.0e})",
+                    "{WRAP_IDS} ids, walks only, {same}/{total} tap rows bit for bit, {} logits rows, worst {worst:.3e} (band {WALK_BAND:.0e})",
                     steps.logits.len()
                 ),
                 total > 0 && steps.taps.len() == pass.taps.len() && worst < WALK_BAND,
             );
+        }
+        // The rollback clause.
+        {
+            let (pass, detail) = rollback_reach(&mut m, &mut health, &wrap_ids, vocab)?;
+            check(&mut ok, "rollback_reach", &detail, pass);
         }
         // The captured step: the seat and the timed row replay a graph of the chain, which the tapped eager walks above never
         // run. Capture it with the taps off, step set a's ids from position 0, and hold each position's logits row to the eager
@@ -507,6 +931,7 @@ mod gate {
             let ids = ids_of(seq.ids);
             let eager = feed(
                 &mut m,
+                &mut health,
                 &ids,
                 (1, u32::try_from(ids.len())?, &[]),
                 Walk::Steps,
@@ -520,8 +945,7 @@ mod gate {
             let (mut worst, mut same) = (0.0f64, 0usize);
             for (i, &id) in ids.iter().enumerate() {
                 m.step(&[id])?;
-                let mut got = vec![0.0f32; vocab];
-                m.logits_into(&mut got)?;
+                let got = read_row(&m, &mut health, vocab, "graph logits row")?;
                 let want = eager
                     .logits
                     .get(i)
@@ -547,27 +971,57 @@ mod gate {
             let named = e
                 .as_deref()
                 .is_some_and(|s| s.contains("past vocabulary") && s.contains("no unit ran"));
+            let e = prompt_steps(&mut m, &[1, 2, past])
+                .err()
+                .map(|e| e.to_string());
+            let steps_named = e
+                .as_deref()
+                .is_some_and(|s| s.contains("past vocabulary") && s.contains("no step ran"));
+            let unmoved = m.pos() == 0;
             let empty = prompt(&mut m, &[]).is_err();
+            let steps_empty = prompt_steps(&mut m, &[]).is_err();
             let steps_after = m.step(&[1]).is_ok();
             check(
                 &mut ok,
                 "refusals",
                 &format!(
-                    "id past vocabulary named {named}, empty prompt refused {empty}, step after {steps_after}"
+                    "id past vocabulary named {named}, by steps named {steps_named} with the model at position 0 {unmoved}, empty \
+                     prompt refused {empty}, empty steps refused {steps_empty}, step after {steps_after}"
                 ),
-                named && empty && steps_after,
+                named && steps_named && unmoved && empty && steps_empty && steps_after,
             );
         }
+        // The GGUF route: its cut on a second load beside the folder's.
+        let cut = gguf_cut()?;
+        let (mut g, ginputs) = open_gguf(&cut)?;
+        println!(
+            "{NAME}: {} loaded, resident {} bytes, ctx {CTX}, pass rows {}",
+            cut.display(),
+            g.resident_bytes(),
+            g.body(NAME)?.pass().map_or(0, |p| p.rows())
+        );
+        gguf_clauses(&mut g, &ginputs, &mut health, &mut ok)?;
         // Health.
         {
-            let poisoned = m.poisoned();
-            let (gpu, _, _) = m.body_parts(NAME)?;
-            let fault = gpu.fault()?;
+            let (poisoned, gpoisoned) = (m.poisoned(), g.poisoned());
+            let (fault, gfault) = (
+                m.body_parts(NAME)?.0.fault()?,
+                g.body_parts(NAME)?.0.fault()?,
+            );
+            let first = health.first.as_deref().unwrap_or("none");
             check(
                 &mut ok,
                 "finite_and_fault_clean",
-                &format!("poisoned {poisoned:?}, fault word {fault:?}"),
-                poisoned.is_none() && fault.is_none(),
+                &format!(
+                    "{} rows read, {} not finite (first: {first}), poisoned {poisoned:?} and {gpoisoned:?}, fault word {fault:?} and {gfault:?}",
+                    health.rows, health.bad
+                ),
+                health.rows > 0
+                    && health.bad == 0
+                    && poisoned.is_none()
+                    && gpoisoned.is_none()
+                    && fault.is_none()
+                    && gfault.is_none(),
             );
         }
         if ok {

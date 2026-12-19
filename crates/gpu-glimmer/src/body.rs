@@ -26,7 +26,7 @@ use model::arch::Arch;
 use model::arch::glimmer::names;
 use model::arch::glimmer::place::PlanInputs;
 use model::placement::Plan;
-use models::{Ffn, Mixer, ModelSpec, Residual, RopeMode};
+use models::{Ffn, Mixer, ModelSpec, RopeMode};
 
 pub(crate) const WHAT: &str = "glimmer Body";
 
@@ -441,12 +441,6 @@ impl GlimmerBody {
                 ffn_norm,
                 sites: dense,
             });
-            if !matches!(s.residual, Residual::Sandwich { .. }) {
-                return Err(shape(format!(
-                    "layer {l}: {:?}, not a sandwich",
-                    s.residual
-                )));
-            }
         }
         checked_row(gpu, w, &names::output_norm(), hidden)?;
         let ff = ff_width.ok_or_else(|| shape("a description of no layer"))?;
@@ -620,20 +614,35 @@ impl CallStores for GlimmerBody {
 
 /// Take back the positions from `pos` on, so the next step runs at `pos`: the ring's rows are
 /// addressed by position, so the prompt at `pos` writes over the rows it took back and reads the
-/// keys below `pos` where every layer still holds them ([`GlimmerBody::cut_keeps`]). A cut a
-/// window layer's ring cannot serve is refused by name and the body stands where it did; nothing
-/// is enqueued.
+/// keys below `pos` where every layer still holds them ([`GlimmerBody::cut_keeps`]). Refused by
+/// name, the body standing where it did and nothing enqueued: a cut a window layer's ring cannot
+/// serve, and a cut of stores a call left part-way ([`held_after_rollback`]).
 impl Rollback for GlimmerBody {
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
+        let held = held_after_rollback(self.held, pos).map_err(shape)?;
         if !self.cut_keeps(pos, pos) {
             return Err(shape(format!(
                 "rollback to {pos} from the written end {} loses ring keys; reset and refeed",
                 self.at
             )));
         }
-        self.held = pos;
+        self.held = held;
         Ok(())
     }
+}
+
+/// The position the stores stand at after a rollback to `pos` from `held`: `pos`. Stores a call
+/// left part-way (`held` is `u32::MAX`, [`CallStores::held_mut`]) are refused by name and keep
+/// that guard: how much of the failed unit's rows reached the planes and rings is not known, so
+/// only a reset clears it.
+fn held_after_rollback(held: u32, pos: u32) -> Result<u32, String> {
+    if held == u32::MAX {
+        return Err(format!(
+            "rollback to {pos}: a call failed part-way and left the stores written to an unknown \
+             depth; reset and refeed"
+        ));
+    }
+    Ok(pos)
 }
 
 /// Arm or disarm the taps of a loaded body, under eager steps (a capture then carries them): the
@@ -672,7 +681,22 @@ pub(crate) fn shape(detail: impl Into<String>) -> GpuError {
 
 #[cfg(test)]
 mod tests {
-    use super::finite_or_named;
+    use super::{finite_or_named, held_after_rollback};
+
+    /// A rollback moves the stores' position to its target, and stores a call left part-way
+    /// (`held` at `u32::MAX`) refuse it by name whatever the target, so the guard a failed call
+    /// set is never cleared by a cut. Mutant: the `u32::MAX` test removed (the cut then stands at its
+    /// target).
+    #[test]
+    fn a_rollback_does_not_clear_the_part_way_guard() {
+        assert_eq!(held_after_rollback(3000, 2487), Ok(2487));
+        assert_eq!(held_after_rollback(0, 0), Ok(0));
+        for pos in [0, 5, u32::MAX - 1] {
+            let e = held_after_rollback(u32::MAX, pos).unwrap_err();
+            assert!(e.contains("failed part-way"), "{e}");
+            assert!(e.contains(&format!("rollback to {pos}")), "{e}");
+        }
+    }
 
     /// A value that is not finite in a made norm row is refused by the tensor's name and the
     /// value's index; a finite row passes. Mutants: the test `is_finite` removed; the index of the

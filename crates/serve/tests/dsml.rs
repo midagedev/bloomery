@@ -27,7 +27,7 @@ use common::{
     tool_call as call,
 };
 use serde_json::{Map, Value, json};
-use serve::dsml::{ChatParser, Message, Spelling, respell};
+use serve::dsml::{ChatParser, Message, Spelling, ToolFormat, respell};
 use serve::reasoning::ReasoningFormat;
 use serve::{ChatTemplate, ScriptedEngine};
 
@@ -797,6 +797,28 @@ fn hw_a_joined_template_serves_joined_calls() {
 /// `respell` writes, from the template the V4.1 GGUF carries, the one llama.cpp ships
 /// for V4.1, and back; a source that spells no tag, or the spelling asked for, is left
 /// alone; a form it does not read is refused by name.
+/// Muse Glimmer 1.5's chat template (the folder's file and Meta's GGUF's template are the same
+/// 17,034 bytes, `tests/fixtures/glimmer-chat-template.source`) spells the recipient protocol's two
+/// markers, `to=commentary` and `<|eom|>`, so the server reads it as Muse Spark's: the reply's
+/// `to=self` span is its reasoning, whether or not the request carries tools. Mutants: the
+/// detection's `to=commentary` test removed or renamed, `<|eom|>` likewise; a template without
+/// either marker is not Muse Spark's.
+#[test]
+fn glimmer_template_reads_as_the_muse_spark_recipient_protocol() {
+    const TEMPLATE: &str = include_str!("fixtures/glimmer-chat-template.jinja");
+    assert_eq!(TEMPLATE.len(), 17_034);
+    assert_eq!(ToolFormat::of_template(TEMPLATE), ToolFormat::MuseSpark);
+    let parsed = ChatTemplate::parse(TEMPLATE).expect("template parses");
+    assert_eq!(ToolFormat::of_chat_template(&parsed), ToolFormat::MuseSpark);
+    for (marker, other) in [("to=commentary", "to=comment"), ("<|eom|>", "<|eo|>")] {
+        assert_ne!(
+            ToolFormat::of_template(&TEMPLATE.replace(marker, other)),
+            ToolFormat::MuseSpark,
+            "without `{marker}` the template is not the recipient protocol's"
+        );
+    }
+}
+
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_respell_is_the_released_template_and_back() {
