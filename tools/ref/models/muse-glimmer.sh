@@ -23,7 +23,8 @@
 #           own graph, so the oracle and the public baseline are one engine. The tree and its out-of-tree build directory are two
 #           directories on the box (LCPP_BUILD_DIR, which cb-dump.sh reads as CB_BUILD_DIR). ik has no muse-glimmer; the default IK
 #           is only so IKBIN can be formed.
-#   GLIMMER_PY  a Python with torch (CPU), numpy and safetensors, which the NVFP4 oracle runs under.
+#   GLIMMER_PY  a Python with torch (CPU), numpy and safetensors, which the NVFP4 oracle runs under: `python3` unless the caller
+#           names one (BLOOMERY_BOX_ENV='GLIMMER_PY=<venv>/bin/python' on a machine whose python3 has no torch).
 #
 # SC2034: every name here is read by the file that sources this one.
 # shellcheck disable=SC2034
@@ -31,6 +32,6 @@ MODEL_NAME=muse-glimmer
 : "${IK:=/home/user/ik-idxkey}"
 : "${LCPP:=/root/llamacpp-glimmer/llama.cpp}"
 : "${LCPP_BUILD_DIR:=/root/llamacpp-glimmer/build}"
-: "${GLIMMER_PY:=/home/user/hfref-venv/bin/python}"
+: "${GLIMMER_PY:=python3}"
 FOLDER=/models/Muse-Glimmer-1.5-30B-NVFP4
 MODEL=${BLOOMERY_REF_MODEL:-/models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf}

@@ -4,7 +4,9 @@
 //! which `model::arch::Arch::name` spells — through [`families`] and
 //! [`node_dumps`], never by module path.
 
+use crate::RefError;
 use crate::family::{Family, Identity};
+use crate::ik::RefManifest;
 
 pub use draft::{BesideDraft, DraftFrom, beside_draft, beside_drafts};
 
@@ -289,6 +291,31 @@ pub fn deferred(f: &Family) -> Option<&'static str> {
         .map(|&(_, var, _)| var)
 }
 
+/// A [`INPUT_CHECKS`] row's reader: a family's check of one set's lines and rows, given the set's name in [`Family::sets`].
+type InputCheck = fn(&RefManifest, &str) -> Result<(), RefError>;
+
+/// The families whose readers hold a set to its whole content (the sequence's ids, the arm, the layers, every tap row), which the
+/// family row's identity check does not read, each with the reader its module's tests and its gates call as `check_inputs`.
+/// [`Family::check_set`], and so `refset-check`, runs it on every set of these families that it can name.
+static INPUT_CHECKS: &[(&Family, InputCheck)] = &[
+    (&glimmer::LCPP, glimmer::check_inputs),
+    (&glimmer::nvfp4::HF, glimmer::nvfp4::check_inputs),
+    (&glimmer::nvfp4::FX, glimmer::nvfp4::check_inputs),
+];
+
+/// The set of family `f` at `path`, whose manifest is `man`, held to the family's content check ([`INPUT_CHECKS`]). The set's
+/// name is the one of [`Family::sets`] that `path` ends in, whole components, so a set copied under another directory name is read
+/// by its identity only; a family with no row, or a path that names none of its sets, is `Ok`.
+pub fn check_inputs(f: &Family, path: &std::path::Path, man: &RefManifest) -> Result<(), RefError> {
+    let Some(&(_, check)) = INPUT_CHECKS.iter().find(|(g, _)| std::ptr::eq(*g, f)) else {
+        return Ok(());
+    };
+    match f.sets.iter().copied().find(|set| path.ends_with(set)) {
+        Some(set) => check(man, set),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod node_dump_contract;
 #[cfg(test)]
@@ -299,8 +326,8 @@ mod qwen_vis_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        BY_ARCH, NEEDS_ENV, RETIRED, all, deferred, families, minimaxm3, minimaxm31, named,
-        node_dumps, retired,
+        BY_ARCH, INPUT_CHECKS, NEEDS_ENV, RETIRED, all, deferred, families, minimaxm3, minimaxm31,
+        named, node_dumps, retired,
     };
     use crate::family::Identity;
 
@@ -320,6 +347,24 @@ mod tests {
         "fx_ref_glm5next_d256kdsa",
         "the real file's CPU prefill of 262,142 ids runs past the dump bound",
     )];
+
+    /// Each content-check row names a family of the table, once: a row of a family the table does not hold, or listed twice, reads
+    /// nothing or reads a set twice.
+    #[test]
+    fn each_input_check_row_is_a_family_of_the_table_once() {
+        for (i, (f, _)) in INPUT_CHECKS.iter().enumerate() {
+            assert!(
+                all().any(|g| std::ptr::eq(g, *f)),
+                "{}: not in the table",
+                f.name
+            );
+            assert!(
+                INPUT_CHECKS[..i].iter().all(|(g, _)| !std::ptr::eq(*g, *f)),
+                "{}: listed twice",
+                f.name
+            );
+        }
+    }
 
     /// Each retired row names a set its family lists, once, and [`retired`] finds it at that set's
     /// path and at no other set's. Mutant: a row naming a set the family does not list (a renamed
@@ -510,7 +555,7 @@ mod tests {
         );
     }
 
-    /// The fixture families are the table of eleven, each the mirror of one real
+    /// The fixture families are the rows of `sets_of` below, each the mirror of one real
     /// family: its name is `fx-` and the real family's, and it takes the real
     /// family's architecture, ik build and consumers (for a real family of
     /// [`NEEDS_ENV`], recipes that open with `fixture-only.sh`), the fixture twin of its

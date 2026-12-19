@@ -1,7 +1,9 @@
 //! The Muse Glimmer 1.5 NVFP4 oracle: the f32 forward of the vendor's ModelOpt NVFP4 folder, on the CPU, one decoder layer
 //! dequantized at a time (`tools/ref/glimmer-nvfp4-oracle.py`, run by `tools/ref/glimmer-nvfp4-dump.sh`). Its sets are in
 //! dump_ref's layout and carry mainline's tap names ([`super`]), so a gate reads them as it reads [`super::LCPP`]'s, with the
-//! ids of the prompts of `tools/ref/data/glimmer`: each prompt followed by the tokens llama.cpp's dump of it continued with.
+//! ids of `tools/ref/data/glimmer/<sequence>.full.ids`, which the reader holds a set's `# tokens` to id by id: each prompt
+//! followed by the tokens llama.cpp continued it with (24 of its dump for a, b and c, 8 of its server for d), and for `e` the two
+//! ids of a scan, which no prompt gives.
 //!
 //! A sequence is dumped in two arms, [`ARMS`]: `w4a16` keeps every activation f32, and `w4a4` puts the MLP's inputs through the
 //! vendor's static-`input_scale` NVFP4 quantization (the form the checkpoint is calibrated for). A third arm, dynamic per-token
@@ -16,7 +18,7 @@
 //! shows in `attn_post_norm-2` by 4.9e-3 of its row; `d` is the only context past the 2,048-position window; rope on the full
 //! layers moves every tap from layer 3 on. `tools/ref/glimmer-mutants.py` runs each wrong graph and states what it moved.
 
-use super::{ARCH, BOS, HIDDEN, LAYERS, VOCAB};
+use super::{ARCH, HIDDEN, LAYERS, VOCAB, check_ids};
 use crate::RefError;
 use crate::family::{Build, Family, Identity};
 use crate::ik::RefManifest;
@@ -56,14 +58,15 @@ pub const TAP_LAYERS: &str = "0,1,2,3";
 /// The layers of [`OPTIONAL_TAPS`] in the real sequences other than `d`: [`TAP_LAYERS`] and 36 to 41.
 pub const WIDE_TAP_LAYERS: &str = "0,1,2,3,36,37,38,39,40,41";
 
-/// One dumped sequence: its name, the prompt's ids, all its ids (the prompt and llama.cpp's continuation), and the first
-/// position the taps cover.
+/// One dumped sequence: its name, the prompt's ids, all its ids (the prompt and llama.cpp's continuation), the first position
+/// the taps cover, and the text of `tools/ref/data/glimmer/<name>.full.ids`, the `tokens` ids a set of it is dumped on.
 #[derive(Debug, Clone, Copy)]
 pub struct Seq {
     pub name: &'static str,
     pub prompt: usize,
     pub tokens: usize,
     pub tap_from: usize,
+    pub ids: &'static str,
 }
 
 /// The sequences, in the order the dump writes them: three short prompts (English, Korean, Python) with 24 greedy tokens, the
@@ -75,34 +78,38 @@ pub const SEQS: [Seq; 5] = [
         prompt: 16,
         tokens: 40,
         tap_from: 0,
+        ids: include_str!("../../../../../tools/ref/data/glimmer/a.full.ids"),
     },
     Seq {
         name: "b",
         prompt: 11,
         tokens: 35,
         tap_from: 0,
+        ids: include_str!("../../../../../tools/ref/data/glimmer/b.full.ids"),
     },
     Seq {
         name: "c",
         prompt: 14,
         tokens: 38,
         tap_from: 0,
+        ids: include_str!("../../../../../tools/ref/data/glimmer/c.full.ids"),
     },
     Seq {
         name: "d",
         prompt: 2200,
         tokens: 2208,
         tap_from: 2040,
+        ids: include_str!("../../../../../tools/ref/data/glimmer/d.full.ids"),
     },
     Seq {
         name: "e",
         prompt: 2,
         tokens: 2,
         tap_from: 0,
+        ids: include_str!("../../../../../tools/ref/data/glimmer/e.full.ids"),
     },
 ];
 
-/// The ten sets of a sequence and arm each, under directory `$dir`.
 impl Seq {
     /// The row of a tap at position `pos` (`embd_norm`, `l_out-N`, the optional taps), `None` before the first tapped position or
     /// past the sequence's end.
@@ -123,6 +130,7 @@ impl Seq {
     }
 }
 
+/// The ten sets of a sequence and arm each, under directory `$dir`.
 macro_rules! sets {
     ($dir:literal) => {
         &[
@@ -207,19 +215,15 @@ fn line<'a>(man: &'a RefManifest, key: &str) -> Option<&'a str> {
         .find_map(|l| l.strip_prefix(head.as_str()))
 }
 
-/// The set the oracle wrote for `set` (a name of [`SETS`] or [`FX_SETS`]) is whole: its sequence's ids and prompt, its arm, the
-/// layers it ran of the folder's all (the cut's four of four, never a prefix of the real stack), the taps and the layers they
-/// were written at, and every tap row of the dimensions the sequence gives, none beyond them. A set a mutated oracle wrote
-/// (`# mutant`) is refused.
+/// The set the oracle wrote for `set` (a name of [`SETS`] or [`FX_SETS`]) is whole: its sequence's ids (those of the sequence's
+/// `tools/ref/data/glimmer/<name>.full.ids`, id by id) and prompt, its arm, the layers it ran of the folder's all (the cut's four
+/// of four, never a prefix of the real stack), the taps and the layers they were written at, and every tap row of the dimensions
+/// the sequence gives, none beyond them. `Family::check_set` runs it on a set whose path ends in one of the family's set names,
+/// after the family's identity check, which refuses a set a mutated oracle wrote (`# mutant`).
 pub fn check_inputs(man: &RefManifest, set: &str) -> Result<(), RefError> {
     let bad = |why: String| RefError::malformed(set, why);
     let (fx, seq, arm) =
         parse(set).ok_or_else(|| bad("unknown Glimmer NVFP4 oracle set".into()))?;
-    if let Some(m) = line(man, "mutant") {
-        return Err(bad(format!(
-            "a set of the mutated oracle `{m}`, never a reference"
-        )));
-    }
     let want = |key: &str, value: String| match line(man, key) {
         Some(got) if got == value => Ok(()),
         got => Err(bad(format!("`# {key}` is {got:?}, want {value:?}"))),
@@ -253,17 +257,10 @@ pub fn check_inputs(man: &RefManifest, set: &str) -> Result<(), RefError> {
             .join(","),
     )?;
     want("layers", format!("{layers} of {layers}"))?;
-    match man.header.tokens.as_deref() {
-        Some(t) if t.len() == seq.tokens && t[0] == BOS => {}
-        got => {
-            return Err(bad(format!(
-                "`# tokens` holds {} ids opening with {:?}, want {} opening with the BOS {BOS}",
-                got.map_or(0, <[u32]>::len),
-                got.and_then(<[u32]>::first),
-                seq.tokens
-            )));
-        }
-    }
+    let Some(tokens) = man.header.tokens.as_deref() else {
+        return Err(bad("no `# tokens` line".into()));
+    };
+    check_ids(set, tokens, &format!("{}.full.ids", seq.name), seq.ids)?;
     let tapped = (seq.tokens - seq.tap_from) as u64;
     let rows = (seq.tokens - (seq.prompt - 1)) as u64;
     let row = |name: String, ne0: u64, ne1: u64| {
@@ -294,10 +291,11 @@ pub fn check_inputs(man: &RefManifest, set: &str) -> Result<(), RefError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{LCPP, MODEL as GGUF};
+    use super::super::tests::{data_ids, tokens_line};
+    use super::super::{BOS, LCPP, MODEL as GGUF, ids_of};
     use super::{
-        ARMS, BOS, CUT_LAYERS, FX, FX_SETS, HARNESS, HF, HIDDEN, LAYERS, MODEL, OPTIONAL_TAPS,
-        SEQS, SETS, TAP_LAYERS, VOCAB, WIDE_TAP_LAYERS, check_inputs, parse,
+        ARMS, CUT_LAYERS, FX, FX_SETS, HARNESS, HF, HIDDEN, LAYERS, MODEL, OPTIONAL_TAPS, SEQS,
+        SETS, TAP_LAYERS, VOCAB, WIDE_TAP_LAYERS, check_inputs, parse,
     };
     use crate::RefError;
     use crate::ik::RefManifest;
@@ -332,15 +330,13 @@ mod tests {
         } else {
             MODEL
         };
-        let ids: Vec<String> = (0..seq.tokens)
-            .map(|i| (if i == 0 { BOS } else { 7 + i as u32 }).to_string())
-            .collect();
+        let ids = data_ids(&format!("{}.full.ids", seq.name));
         let mut out = vec![
             "# hf_dump: f32 forward of the ModelOpt NVFP4 folder of Muse Glimmer 1.5 30B".into(),
             format!("# model\t{model}"),
             format!("# build\t{HARNESS}"),
             "# arch\tmuse-glimmer".into(),
-            format!("# tokens\t{}", ids.join(",")),
+            tokens_line(&ids),
             format!("# tokens_count\t{}", seq.tokens),
             format!("# prompt\t{}", seq.prompt),
             format!("# logit_rows\t{}", seq.prompt - 1),
@@ -373,17 +369,23 @@ mod tests {
         out
     }
 
+    /// `lines` and their trailer as the MANIFEST.tsv of `dir`, made if it is not there.
+    fn write_at(dir: &Path, lines: &[String]) -> Result<(), RefError> {
+        std::fs::create_dir_all(dir).map_err(|e| RefError::missing(dir, e.to_string()))?;
+        let n = lines.iter().filter(|l| l.starts_with("tensor\t")).count();
+        let path = dir.join("MANIFEST.tsv");
+        std::fs::write(&path, format!("{}\n# complete\t{n}\t0\n", lines.join("\n")))
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Ok(())
+    }
+
     /// A manifest of `lines` and its trailer, in a directory of its own.
     fn manifest(tag: &str, lines: &[String]) -> Result<(PathBuf, RefManifest), RefError> {
         let dir = std::env::temp_dir().join(format!(
             "bloomery-refset-glimmer-{tag}-{}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&dir).map_err(|e| RefError::missing(&dir, e.to_string()))?;
-        let n = lines.iter().filter(|l| l.starts_with("tensor\t")).count();
-        let path = dir.join("MANIFEST.tsv");
-        std::fs::write(&path, format!("{}\n# complete\t{n}\t0\n", lines.join("\n")))
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        write_at(&dir, lines)?;
         let man = RefManifest::read(&dir)?;
         Ok((dir, man))
     }
@@ -411,7 +413,13 @@ mod tests {
         let tensor = |name: &str, ne0: u64, ne1: u64, op: &str| {
             format!("tensor\t{name}\t0\tf32\t{ne0}\t{ne1}\t1\t1\t1\t0\t{op}\t1\t0\t-\t-")
         };
-        let cases: [(&str, &str, String, &str); 13] = [
+        // the sequence's length and its BOS, one id of the greedy continuation another: no set of the ids the oracle was given
+        let moved = {
+            let mut ids = data_ids("a.full.ids");
+            ids[20] += 1;
+            tokens_line(&ids)
+        };
+        let cases: [(&str, &str, String, &str); 15] = [
             (real, "# arm\t", "# arm\tw4a4".into(), "arm"),
             (real, "# prompt\t", "# prompt\t15".into(), "prompt"),
             (
@@ -441,6 +449,13 @@ mod tests {
                 "tokens_count",
             ),
             (real, "# tokens\t", "# tokens\t1,2,3".into(), "tokens"),
+            (real, "# tokens\t", moved, "position 20"),
+            (
+                cut,
+                "# tokens\t",
+                tokens_line(&data_ids("e.full.ids")[..1]),
+                "one is the other's prefix",
+            ),
             (
                 cut,
                 "tensor\tattn_o_proj-2\t",
@@ -486,12 +501,6 @@ mod tests {
             );
             std::fs::remove_dir_all(&dir).map_err(|e| RefError::missing(&dir, e.to_string()))?;
         }
-        let mut text = lines(real);
-        text.insert(1, "# mutant\trope_full".into());
-        let (dir, man) = manifest("mutant", &text)?;
-        let err = check_inputs(&man, real).expect_err("a mutated oracle's set");
-        assert!(err.to_string().contains("rope_full"), "{err}");
-        std::fs::remove_dir_all(&dir).map_err(|e| RefError::missing(&dir, e.to_string()))?;
         let (dir, man) = manifest("extra", &{
             let mut t = lines(real);
             t.push("tensor\tattn_gated-0\t0\tf32\t6656\t40\t1\t1\t1\t0\thf\t1\t0\t-\t-".into());
@@ -503,6 +512,103 @@ mod tests {
             .expect_err("an unknown sequence");
         assert!(err.to_string().contains("unknown"), "{err}");
         std::fs::remove_dir_all(&dir).map_err(|e| RefError::missing(&dir, e.to_string()))
+    }
+
+    /// A directory `<root>/<set>` holding `lines` as the MANIFEST.tsv, `root` made for it: the path a family's check names a set by.
+    fn named_set(tag: &str, set: &str, lines: &[String]) -> Result<(PathBuf, PathBuf), RefError> {
+        let root = std::env::temp_dir().join(format!(
+            "bloomery-refset-glimmer-named-{tag}-{}",
+            std::process::id()
+        ));
+        let dir = root.join(set);
+        write_at(&dir, lines)?;
+        Ok((root, dir))
+    }
+
+    /// A set of a mutated oracle (`# mutant`, the line `tools/ref/glimmer-mutants.py` has the oracle write) is refused by the
+    /// family's check of both tiers, naming the mutant and the set; the same set without the line passes (the real family's: the
+    /// cut's identity is the file of the fixture root). A family whose check stopped at the set's identity and `# build` took it,
+    /// as the mutants tool's sets, which stated the harness's build, were taken for the frozen ones.
+    #[test]
+    fn a_set_of_a_mutated_oracle_is_refused_by_the_family_check() -> Result<(), RefError> {
+        for (family, set) in [(&HF, SETS[0]), (&FX, FX_SETS[8])] {
+            let text = lines(set);
+            let (root, dir) = named_set("mutant", set, &text)?;
+            if family.name == HF.name {
+                family.check_set(&dir)?;
+            }
+            let mut mutated = text;
+            mutated.insert(1, "# mutant\trope_full".into());
+            write_at(&dir, &mutated)?;
+            let err = family
+                .check_set(&dir)
+                .expect_err("a mutated oracle's set")
+                .to_string();
+            assert!(
+                err.contains(&dir.display().to_string()) && err.contains("`rope_full`"),
+                "{}: {err}",
+                family.name
+            );
+            std::fs::remove_dir_all(&root).map_err(|e| RefError::missing(&root, e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// The family's check reads a set it can name by its content, as `check_inputs` does: the sequence's ids, its rows. A set under
+    /// the name of `a` that holds `e`'s rows or one id moved is refused by `check_set` naming the set; a copy under another
+    /// directory name is read by its identity only, which `refset-check <family> <path>` takes to be a set of the family.
+    #[test]
+    fn the_family_check_reads_a_set_by_the_name_of_its_directory() -> Result<(), RefError> {
+        let set = SETS[0];
+        let (root, dir) = named_set("content", set, &lines(set))?;
+        HF.check_set(&dir)?;
+        let mut moved = lines(set);
+        let at = moved
+            .iter()
+            .position(|l| l.starts_with("# tokens\t"))
+            .expect("a tokens line");
+        let mut ids = data_ids("a.full.ids");
+        ids[3] += 1;
+        moved[at] = tokens_line(&ids);
+        write_at(&dir, &moved)?;
+        let err = HF.check_set(&dir).expect_err("a moved id").to_string();
+        assert!(err.contains(set) && err.contains("position 3"), "{err}");
+        let other = SETS[8];
+        write_at(&dir, &lines(other))?;
+        let err = HF
+            .check_set(&dir)
+            .expect_err("another sequence's set")
+            .to_string();
+        assert!(err.contains(set), "{err}");
+        let elsewhere = root.join("elsewhere");
+        write_at(&elsewhere, &moved)?;
+        HF.check_set(&elsewhere)?;
+        std::fs::remove_dir_all(&root).map_err(|e| RefError::missing(&root, e.to_string()))
+    }
+
+    /// The ids a reader holds are the files of the tree, by name (read here, not through the reader's constant): each file opens
+    /// with the BOS and has the sequence's length, a, b, c and d continue the prompt file of the llama.cpp sets, and the two ids
+    /// of `e` have none.
+    #[test]
+    fn each_sequences_pinned_ids_are_its_file_in_the_tree() {
+        for seq in &SEQS {
+            let file = data_ids(&format!("{}.full.ids", seq.name));
+            assert_eq!(
+                ids_of(seq.ids),
+                file,
+                "{}: the reader holds other ids",
+                seq.name
+            );
+            assert_eq!(file.len(), seq.tokens, "{}: length", seq.name);
+            assert_eq!(file[0], BOS, "{}: opens with the BOS", seq.name);
+            if seq.name == "e" {
+                assert_eq!(seq.prompt, seq.tokens, "e has no continuation");
+            } else {
+                let prompt = data_ids(&format!("{}.ids", seq.name));
+                assert_eq!(prompt.len(), seq.prompt, "{}: prompt length", seq.name);
+                assert_eq!(file[..seq.prompt], prompt[..], "{}: the prompt", seq.name);
+            }
+        }
     }
 
     /// The family takes a set of the folder and the writer and refuses the GGUF's or another writer's.

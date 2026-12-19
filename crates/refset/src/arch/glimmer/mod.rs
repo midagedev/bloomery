@@ -93,8 +93,58 @@ pub static LCPP: Family = Family {
 /// with them), then the NVFP4 folder's oracle and the cut's.
 pub static FAMILIES: &[&Family] = &[&LCPP, &nvfp4::HF, &nvfp4::FX];
 
-/// The ids of each prompt, BOS included: the three short prompts and the README's first 2,200.
-const PROMPT_IDS: [(&str, usize); 4] = [(A, 16), (B, 11), (C, 14), (D, 2200)];
+/// The prompts of the sets, each as `tools/ref/data/glimmer` keeps it (BOS included, one id a line): the set, the file's name and
+/// its text. The three short prompts and the README's first 2,200 ids.
+const PROMPTS: [(&str, &str, &str); 4] = [
+    (
+        A,
+        "a.ids",
+        include_str!("../../../../../tools/ref/data/glimmer/a.ids"),
+    ),
+    (
+        B,
+        "b.ids",
+        include_str!("../../../../../tools/ref/data/glimmer/b.ids"),
+    ),
+    (
+        C,
+        "c.ids",
+        include_str!("../../../../../tools/ref/data/glimmer/c.ids"),
+    ),
+    (
+        D,
+        "d.ids",
+        include_str!("../../../../../tools/ref/data/glimmer/d.ids"),
+    ),
+];
+
+/// The ids of a file of `tools/ref/data/glimmer`: decimal ids separated by white space.
+fn ids_of(file: &str) -> Vec<u32> {
+    file.split_whitespace()
+        .map(|id| id.parse().expect("an id of a tools/ref/data/glimmer file"))
+        .collect()
+}
+
+/// `tokens`, a set's `# tokens`, are the ids of `file` (the data file `name`), id by id: a set dumped on other ids than the ones
+/// the frozen oracles were given is no oracle of them, whatever its length and opening BOS. The refusal names the first position
+/// that differs, or, when one is the other's prefix, the two lengths.
+fn check_ids(set: &str, tokens: &[u32], name: &str, file: &str) -> Result<(), RefError> {
+    let want = ids_of(file);
+    if tokens == want {
+        return Ok(());
+    }
+    let (got, held) = (tokens.len(), want.len());
+    let why = match tokens.iter().zip(&want).position(|(a, b)| a != b) {
+        Some(i) => format!(
+            "`# tokens` differs from tools/ref/data/glimmer/{name} at position {i}: {} where the file has {}",
+            tokens[i], want[i]
+        ),
+        None => format!(
+            "`# tokens` holds {got} ids, tools/ref/data/glimmer/{name} {held}: one is the other's prefix"
+        ),
+    };
+    Err(RefError::malformed(set, why))
+}
 
 /// A per-layer tap of set a: its name, its leading width, the heads between that and the rows (the q and k taps are
 /// `[128, heads, rows]`; 1 for the rest), the op that produced it on a sliding layer and on a full one (`None`: the layer has no
@@ -173,25 +223,20 @@ const fn is_full(l: u32) -> bool {
     l % 4 == 3
 }
 
-/// The node dump of `set` (a name of [`SETS`]) is the whole one its prompt gives: the prompt's ids (the decode-step set's last
-/// id is its one step, 2,199 quiet before it), every tap of the set's list with the dimensions and the op the graph gives it
-/// (a full layer's `Qcur_rope` is no ROPE; the last layer keeps only the output rows after its attention output), and none
-/// beyond them. Set a holds every tap, b and c each layer's output, d each layer's output and attention output at its one
-/// step.
+/// The node dump of `set` (a name of [`SETS`]) is the whole one its prompt gives: the prompt's ids, those of its
+/// `tools/ref/data/glimmer/<name>.ids` (the decode-step set's last id is its one step, 2,199 quiet before it), every tap of the
+/// set's list with the dimensions and the op the graph gives it (a full layer's `Qcur_rope` is no ROPE; the last layer keeps only
+/// the output rows after its attention output), and none beyond them. Set a holds every tap, b and c each layer's output, d each
+/// layer's output and attention output at its one step.
 pub fn check_inputs(man: &RefManifest, set: &str) -> Result<(), RefError> {
     let bad = |why: String| RefError::malformed(set, why);
-    let ids = PROMPT_IDS
+    let (file_name, file) = PROMPTS
         .iter()
-        .find_map(|&(s, n)| (s == set).then_some(n))
+        .find_map(|&(s, name, file)| (s == set).then_some((name, file)))
         .ok_or_else(|| bad("unknown Glimmer llama.cpp oracle set".into()))?;
     let tokens = read::tokens(man)?;
-    if tokens.len() != ids || tokens[0] != BOS {
-        return Err(bad(format!(
-            "`# tokens` holds {} ids opening with {}, want {ids} opening with the BOS {BOS}",
-            tokens.len(),
-            tokens[0]
-        )));
-    }
+    check_ids(set, tokens, file_name, file)?;
+    let ids = tokens.len();
     let step = set == D;
     if step {
         let (pos, last, prefill) = man.step().map_err(|e| bad(e.to_string()))?;

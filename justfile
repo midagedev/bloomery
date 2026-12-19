@@ -1825,7 +1825,8 @@ dump-ref-glimmer:
 # $BLOOMERY_DATA/hf-glimmer-nvfp4/hf_glimmer_nvfp4_<sequence>_<arm> (tools/ref/glimmer-nvfp4-dump.sh has the sequences and taps).
 # BLOOMERY_TIER=fixture runs the same forward on the profile's cut of four layers (tools/fixture-cuts/glimmer-nvfp4.json) into
 # $BLOOMERY_DATA/fx_hf-glimmer-nvfp4/ (refset family fx-hf-glimmer-nvfp4), each set naming the cut's first shard and its `# fixture`
-# line. CPU only, no card, no lease. Wall [measured]: real 4 min (1.6 GB), the cut 25 s (610 MB).
+# line. CPU only, no card, no lease. GLIMMER_PY (in BLOOMERY_BOX_ENV) names a Python with torch (CPU), numpy and safetensors; `python3` when unset.
+# Wall [measured]: real 4 min (1.6 GB), the cut 25 s (610 MB).
 dump-ref-glimmer-nvfp4:
     BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=300 BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/glimmer-nvfp4-dump.sh'
 

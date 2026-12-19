@@ -5,8 +5,9 @@
 # and its `# fixture` line). Two arms a sequence: w4a16 (f32 activations at every linear) and w4a4 (the MLP's inputs through the
 # vendor's static-input_scale NVFP4 quantization); a third, w4a4dyn, is the oracle's --arms away and is not frozen.
 #
-# The sequences (tools/ref/data/glimmer; the oracle takes `<name>.full.ids`, the prompt and the greedy tokens llama.cpp's dump
-# of the same prompt continued with, at the prompt's length):
+# The sequences (tools/ref/data/glimmer; the oracle takes `<name>.full.ids` at the prompt's length: a, b and c are the prompt and the
+# greedy tokens llama.cpp's dump of it continued with, d the prompt and the 8 tokens llama.cpp's server continued it with, e two ids
+# of a scan with no prompt file and no llama.cpp dump):
 #   a  English, 16 + 24 ids     b  Korean, 11 + 24     c  Python, 14 + 24     the three short prompts of the llama.cpp sets
 #   d  the first 2,200 ids of the repository README + 8: the only context past the 2,048-position window. Its taps cover the
 #      positions from 2,040 (eight before the first position that loses the BOS) to the end.

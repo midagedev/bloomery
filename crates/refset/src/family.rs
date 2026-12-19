@@ -381,12 +381,15 @@ impl Family {
     /// The set at `path` checked against this family through the family's
     /// reader: a directory for a manifest family, the tsv for
     /// [`Identity::ArgmaxHeader`], and for [`Identity::RunLog`] the base's
-    /// `.kld` file or its tag's path. The error is the reader's or the check's.
+    /// `.kld` file or its tag's path. A manifest set of a family whose
+    /// reader checks the set's whole content ([`crate::arch::check_inputs`])
+    /// is held to it too. The error is the reader's or the check's.
     pub fn check_set(&self, path: &Path) -> Result<Provenance, RefError> {
         let stated = |s: Option<&str>| s.unwrap_or("-").to_string();
         match self.identity {
             Identity::Manifest | Identity::FixtureManifest => {
                 let man = crate::ik::RefManifest::open(path, self)?;
+                crate::arch::check_inputs(self, path, &man)?;
                 Ok(Provenance {
                     dumped_from: stated(man.header.model()),
                     draft: None,

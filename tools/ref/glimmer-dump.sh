@@ -19,10 +19,12 @@
 # (LCPP_BUILD_DIR in tools/ref/models/muse-glimmer.sh).
 #
 # The ids are the prompts' tokens by the NVFP4 folder's tokenizer (the `tokenizers` library on its tokenizer.json, the BOS 200000 the
-# post-processor prepends) and kept in tools/ref/data/glimmer as <name>.ids, with <name>.txt the prompt text; <name>.full.ids is the
-# prompt and the greedy tokens this dump continues with, the sequence the NVFP4 oracle runs. The dumper never tokenizes (a tokenizer
-# difference would read as a kernel bug). d has no .txt: its
-# ids are the first 2,200 of this repository's README.md, kept as ids.
+# post-processor prepends) and kept in tools/ref/data/glimmer as <name>.ids, with <name>.txt the prompt text. The dumper never
+# tokenizes (a tokenizer difference would read as a kernel bug). d has no .txt: its ids are the first 2,200 of this repository's
+# README.md, kept as ids. <name>.full.ids is the sequence the NVFP4 oracle runs (tools/ref/glimmer-nvfp4-dump.sh): for a, b and c
+# the prompt and the 24 greedy tokens this dump continues with (greedy.tsv); for d the prompt and the 8 tokens llama.cpp's server
+# continued it with on the same file (this dump of d is one decode step and continues nothing); e has only a .full.ids, two ids
+# that no prompt of this dump gives.
 #
 # The taps are the graph's cb() names (src/models/muse-glimmer.cpp), a layer's name `<node>-<il>`:
 #   embd_norm, result_norm                      the weightless embedding norm and the head's norm

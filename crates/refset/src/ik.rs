@@ -303,6 +303,13 @@ impl RefHeader {
     pub fn model(&self) -> Option<&str> {
         self.other.iter().find_map(|l| l.strip_prefix("# model\t"))
     }
+
+    /// `# mutant`: the name of the wrong graph a mutated oracle ran, one of the lines kept verbatim in [`RefHeader::other`].
+    /// Only a tool that runs a wrong graph on purpose writes it (`tools/ref/glimmer-mutants.py`), and the set is no reference.
+    #[must_use]
+    pub fn mutant(&self) -> Option<&str> {
+        self.other.iter().find_map(|l| l.strip_prefix("# mutant\t"))
+    }
 }
 
 /// Where each row sits in its vector, keyed the way readers look rows up:
@@ -498,7 +505,9 @@ impl RefManifest {
     }
 
     /// This set against its family's row: the completion trailer
-    /// ([`RefError::Unfinished`]), then the model file its `# model` line
+    /// ([`RefError::Unfinished`]), a `# mutant` line (a set of a mutated
+    /// oracle is no reference of any family, [`RefError::Malformed`] naming
+    /// the mutant), then the model file its `# model` line
     /// states and, for a fixture family, the generation its `# fixture` line
     /// states ([`RefError::Stale`]), its `# arch` and its `# build`
     /// ([`RefError::Foreign`]).
@@ -507,6 +516,12 @@ impl RefManifest {
             return Err(RefError::Unfinished {
                 set: self.dir.display().to_string(),
             });
+        }
+        if let Some(mutant) = self.header.mutant() {
+            return Err(RefError::malformed(
+                self.dir.display(),
+                format!("a set of the mutated oracle `{mutant}`, never a reference"),
+            ));
         }
         family.check_file(&self.dir, "# model", self.header.model())?;
         family.check_fixture(&self.dir, self.header.fixture.as_deref())?;
