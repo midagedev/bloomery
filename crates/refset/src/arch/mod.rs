@@ -18,6 +18,7 @@ pub mod exaone_moe;
 pub mod forced_logits;
 pub mod gemma_embedding;
 pub mod gemma_embedding2;
+pub mod glimmer;
 pub mod glm5next;
 pub mod hy4;
 pub mod inkling2;
@@ -67,6 +68,7 @@ static BY_ARCH: &[(&str, &[&Family])] = &[
     (nemotron_h_moe::ARCH, nemotron_h_moe::FAMILIES),
     (lfm3::ARCH, lfm3::FAMILIES),
     (musespark::ARCH, musespark::FAMILIES),
+    (glimmer::ARCH, glimmer::FAMILIES),
     (mistrallarge4::ARCH, mistrallarge4::FAMILIES),
     (kimi_k3::ARCH, kimi_k3::FAMILIES),
     (hy4::ARCH, hy4::FAMILIES),
@@ -528,6 +530,7 @@ mod tests {
             ("fx-mtp-glm5next", 1),
             ("fx-ik-qwen4exp", 5),
             ("fx-hf-qwen4exp-nvfp4", 4),
+            ("fx-hf-glimmer-nvfp4", 10),
             ("fx-mtp-qwen4exp", 1),
             ("fx-ik-qwen35moe", 3),
             ("fx-ref-nemotron-moe-logits", 1),

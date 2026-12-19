@@ -1803,6 +1803,32 @@ build-ref-musespark:
 dump-ref-musespark:
     BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=900 BLOOMERY_MODEL=muse-spark ./tools/box.sh 'bash tools/ref/musespark-dump.sh'
 
+# Muse Glimmer 1.5 oracle: glimmer_dump (the shared tools/ref/cb_dump.cpp) linked against the existing mainline build (llama.cpp
+# e922afc6e, PR 35153's merge, CPU, no patch, /root/llamacpp-glimmer, whose tracked files must be clean and whose build directory is
+# the profile's LCPP_BUILD_DIR), which this does not rebuild (tools/ref/glimmer-dump-build.sh); the binary and its build record land
+# in $BLOOMERY_DATA/bin.
+build-ref-glimmer:
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=60 BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/glimmer-dump-build.sh'
+
+# The Muse Glimmer 1.5 oracle sets of mainline llama.cpp (refset family lcpp-glimmer; tools/ref/glimmer-dump.sh has the layout and
+# the taps): the CPU forward over the four prompts of tools/ref/data/glimmer on Meta's INT4 Q4_K file, from one load, into
+# $BLOOMERY_DATA/ref_glimmer_{a,b,c,d}: every per-layer tap for a, each layer's output for b and c, d (2,200 ids, a decode-step
+# prompt past the 2,048 window) each layer's output and attention output at its last position, the top-40 logprobs and the 24 greedy
+# tokens. No lease (a functional dump, nothing in it timed; REF_DUMP_LEASE=1 in BLOOMERY_BOX_ENV takes it). The file is GGUF, which
+# the fixture tier cannot cut: BLOOMERY_TIER=fixture stops by name (the cut's oracle is `just dump-ref-glimmer-nvfp4`).
+dump-ref-glimmer:
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=300 BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/real-only.sh dump-ref-glimmer && bash tools/ref/glimmer-dump.sh'
+
+# The Muse Glimmer 1.5 NVFP4 oracle (tools/ref/glimmer-nvfp4-oracle.py, refset family hf-glimmer-nvfp4): the f32 CPU forward of the
+# vendor's ModelOpt NVFP4 folder, one decoder layer dequantized at a time, on five sequences (tools/ref/data/glimmer), in two arms
+# (w4a16: f32 activations; w4a4: the MLP's inputs through the vendor's static input_scale quantization), into
+# $BLOOMERY_DATA/hf-glimmer-nvfp4/hf_glimmer_nvfp4_<sequence>_<arm> (tools/ref/glimmer-nvfp4-dump.sh has the sequences and taps).
+# BLOOMERY_TIER=fixture runs the same forward on the profile's cut of four layers (tools/fixture-cuts/glimmer-nvfp4.json) into
+# $BLOOMERY_DATA/fx_hf-glimmer-nvfp4/ (refset family fx-hf-glimmer-nvfp4), each set naming the cut's first shard and its `# fixture`
+# line. CPU only, no card, no lease. Wall [measured]: real 4 min (1.6 GB), the cut 25 s (610 MB).
+dump-ref-glimmer-nvfp4:
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=300 BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/glimmer-nvfp4-dump.sh'
+
 # Mistral Large 4 oracle: mistrallarge4_dump (the shared tools/ref/cb_dump.cpp) linked against the existing mainline
 # build (llama.cpp 78feec062, PR 31376's merge, CPU, no patch, /home/user/llama.cpp-ml4, `just build-ml4-lcpp`, whose
 # tracked files must be clean), which this does not rebuild (tools/ref/mistrallarge4-dump.sh --build); the binary and its
