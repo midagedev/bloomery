@@ -64,7 +64,7 @@ const PIECES: u32 = BYTES + 256;
 
 /// The mock's vocabulary with merged pieces on top: special tokens split
 /// first, then ordinary pieces take the longest match, so `",` is one id.
-struct PieceTok(&'static [&'static str]);
+pub(super) struct PieceTok(pub(super) &'static [&'static str]);
 
 impl PieceTok {
     fn bytes_of(&self, id: u32) -> Vec<u8> {
@@ -81,10 +81,10 @@ impl PieceTok {
 }
 
 /// A stop id besides the end of sequence, as a piece.
-const STOP_PIECE: &str = "[END]";
+pub(super) const STOP_PIECE: &str = "[END]";
 
 /// A [`PieceTok`] shared with the tests that name its ids.
-struct Pieces(Arc<PieceTok>);
+pub(super) struct Pieces(pub(super) Arc<PieceTok>);
 
 impl Tokenizer for Pieces {
     fn encode(&self, text: &str) -> Vec<u32> {
@@ -3866,7 +3866,7 @@ fn a_watched_call_is_held_to_its_schema_once_it_opens() {
 /// A vocabulary that joins the `=` of `<function=` to a name's first letter
 /// (`=s` `hell`, as Cascade-3's does) and holds the name whole (`shell`), with
 /// a call tool `read` and `shell`, each with one string parameter.
-fn spelled_tools() -> (Arc<dyn Tokenizer>, Value) {
+pub(super) fn spelled_tools() -> (Arc<dyn Tokenizer>, Value) {
     let tok: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&[
         CALL_OPEN, CALL_CLOSE, "=s", "hell", "shell", "read",
     ]))));
