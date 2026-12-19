@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fixture-requant.sh FAMILY TAG — write the fixture variant TAG of FAMILY's fixture (`just fixture-requant FAMILY TAG`).
 #
-# A variant is the family's fixture requantized by ik's llama-quantize to the type map of TAG's row in tools/fixture-variants.tsv,
+# A variant is the family's fixture requantized by ik's (or, REQUANT_FLAVOR=mainline, llama.cpp's) llama-quantize to the type map of TAG's row in tools/fixture-variants.tsv,
 # every other tensor kept bit for bit: a quant type's train gate then runs on a small file instead of the family's download. It is
 # written to fixture-variants/TAG/<fixture dir>/ beside the fixture root (tools/ref/ref-paths.sh owns the path), in the same shards as the fixture,
 # named <fixture stem>-TAG-0000N-of-0000M.gguf, with the header key bloomery.fixture.variant = TAG and every other
@@ -34,6 +34,10 @@
 #
 # Needs BLOOMERY_TIER=fixture and no BLOOMERY_FIXTURE_VARIANT (the justfile recipe sets both); runs under the profile of FAMILY.
 # REQUANT_THREADS (default 24) is the quantizer's thread count; REQUANT_BOUND (default 1500) its bound in seconds.
+# REQUANT_QUANT names the llama-quantize to run (default: the profile's ik tree's), and REQUANT_FLAVOR=mainline says it is llama.cpp's:
+# the rules go to --tensor-type-file, one `^name$=type` a line (the same rules, whose pattern and type words mainline reads as ik's
+# --custom-q does), where ik's takes them as --custom-q; step 4 holds the written file to the fixture either way, so a quantizer that
+# re-quantized a tensor whose rule names its own type is refused there by name.
 set -euo pipefail
 HERE=${BASH_SOURCE[0]%/*}
 REPO=$(cd "$HERE/../.." && pwd)
@@ -63,8 +67,9 @@ OUT=$(BLOOMERY_MODEL=$FAMILY FIXTURE_NEW=1 BLOOMERY_FIXTURE_VARIANT=$TAG bash -c
 TMP=$OUT.tmp.$$
 STEM=$(basename "$SRC" | sed -E 's/-[0-9]{5}-of-[0-9]{5}\.gguf$//')
 [ "$STEM" != "$(basename "$SRC")" ] || die "$SRC is not a first shard named <stem>-0000N-of-0000M.gguf" 65
-QUANT=$IK/build/bin/llama-quantize
-[ -x "$QUANT" ] || die "no llama-quantize at $QUANT (the $FAMILY profile's ik tree)" 2
+QUANT=${REQUANT_QUANT:-$IK/build/bin/llama-quantize}
+[ -x "$QUANT" ] || die "no llama-quantize at $QUANT (the $FAMILY profile's ik tree, or REQUANT_QUANT)" 2
+case ${REQUANT_FLAVOR:-ik} in ik | mainline) ;; *) die "REQUANT_FLAVOR is ik or mainline, got ${REQUANT_FLAVOR}" ;; esac
 
 # Disk: the variant is smaller than its source; the source's bytes are the bound asked for.
 NEED=$(find "$(dirname "$SRC")" -maxdepth 1 -name '*.gguf' -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
@@ -114,8 +119,13 @@ mkdir "$TMP"
 START=$(date +%s)
 echo "fixture-requant.sh: quantizing (log $LOG, ${REQUANT_THREADS:-24} threads, bound ${REQUANT_BOUND:-1500} s)"
 # The type argument is the quantizer's own and moves no tensor: every tensor has a rule. The output is the shards' prefix (--keep-split).
+RULE_ARGS=(--custom-q "$CUSTOM_Q")
+if [ "${REQUANT_FLAVOR:-ik}" = mainline ]; then
+  tr , '\n' <<< "$CUSTOM_Q" > "$LOG.rules"
+  RULE_ARGS=(--tensor-type-file "$LOG.rules")
+fi
 LEASE_BOUNDED_OUT=$LOG lease_bounded "${REQUANT_BOUND:-1500}" "$QUANT" --allow-requantize --keep-split "${LEAVE_OUTPUT[@]}" \
-  "${IMATRIX_ARGS[@]}" --custom-q "$CUSTOM_Q" --override-kv "$OVERRIDE_KV" "$SRC" "$TMP/$STEM-$TAG" Q4_K_M "${REQUANT_THREADS:-24}" ||
+  "${IMATRIX_ARGS[@]}" "${RULE_ARGS[@]}" --override-kv "$OVERRIDE_KV" "$SRC" "$TMP/$STEM-$TAG" Q4_K_M "${REQUANT_THREADS:-24}" ||
   { tail -20 "$LOG" >&2; die "llama-quantize failed (log $LOG)" 70; }
 echo "fixture-requant.sh: llama-quantize done in $(($(date +%s) - START)) s; log $LOG"
 grep -c 'converting to' "$LOG" | xargs echo "fixture-requant.sh: tensors the quantizer converted:"

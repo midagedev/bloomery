@@ -23,7 +23,8 @@ use super::spec;
 pub use crate::arch::hybrid::{Experts, Holds, KvLayout, PlaceError, PlanInputs};
 use crate::placement::PlacementError;
 use crate::placement::kernels::{
-    card_planes_runs, card_relu2_runs, gemm_act32_bytes, q8_act_bytes, q8_blocks32_bytes,
+    SiteAct, card_planes_runs, card_relu2_runs, dense, gemm_act32_bytes, q8_act_bytes,
+    q8_blocks32_bytes,
 };
 
 /// The rows the plan keeps a prompt pass's buffers for: the host union's columns, the most a
@@ -99,8 +100,10 @@ pub struct PassDims {
     /// The NVFP4 gemv run forms' widths at the widths it does not: [`COLS`] columns of q8 blocks
     /// of 32 for the `_sel` gemv.
     pub run32_k: Vec<usize>,
-    /// The q8 blocks of 32 the wide GEMMs read, one a site width.
+    /// The q8 blocks of 32 the wide GEMMs of the Q8_0, Q5_0 and NVFP4 sites read, one a site width.
     pub wide_k: Vec<usize>,
+    /// The q8_1 blocks of 128 the wide GEMMs of the K-quant sites read, one a site width.
+    pub wide128_k: Vec<usize>,
     /// Whether the pass runs on a placed load: its rows' places and the host's sums are buffers of
     /// the pass.
     pub placed: bool,
@@ -145,7 +148,8 @@ fn route_bytes(slots: usize, experts: usize) -> usize {
 /// ids, the places, the shared expert's slots and the positions; the GEMM routes and activation
 /// forms, the 32-value GEMMs' among them and the native FP4 columns beside those of NVFP4 stacks;
 /// the gemv run forms, the q8_1 ones and the 32-value ones of an NVFP4 site at a width the q8_1
-/// form does not take; the flash split's sub-group rows; and the Mamba-2 pass scratch.
+/// form does not take; the wide forms of the sites' widths, the q8 blocks of 32 and, where a site is a K-quant,
+/// the q8_1 blocks of 128; the flash split's sub-group rows; and the Mamba-2 pass scratch.
 #[must_use]
 pub fn pass_bytes(d: &PassDims, rows: usize) -> usize {
     let cut = rows.next_multiple_of(COLS);
@@ -205,11 +209,19 @@ pub fn pass_bytes(d: &PassDims, rows: usize) -> usize {
         + d.wide_k
             .iter()
             .map(|&k| cut * act32_col_bytes(k))
+            .sum::<usize>()
+        + d.wide128_k
+            .iter()
+            .map(|&k| cut * act_col_bytes(k))
             .sum::<usize>();
     let split = 2 * rows * d.n_kv * SPLIT_GROUP * HEAD * f;
     let mamba2 = rows * d.conv_dim * f + 2 * rows * d.ssm_heads * f;
     f32s + u32s + gemm + forms + split + mamba2
 }
+
+/// The values of one q8_1 block of 128 group a K-quant site's row holds: a K-quant site's width is
+/// a whole number of them.
+const Q8_128_UNIT: usize = 256;
 
 /// `item` pushed to `list` unless it is there.
 fn add<T: PartialEq>(list: &mut Vec<T>, item: T) {
@@ -223,11 +235,14 @@ fn add<T: PartialEq>(list: &mut Vec<T>, item: T) {
 /// 32-value-block type or NVFP4 in its planes (the 32-value GEMM's forms; the relu² form's step
 /// buffers are scratch, not the pass's). `fp4` marks the NVFP4 planes among the second: their
 /// 32-value GEMM forms may hold the native FP4 columns beside them ([`PassDims::native32_acts`]).
+/// `kquant` marks a dense projection site (the trunk's, the shared expert's or the latent's) of a
+/// K-quant type: its wide GEMM reads the q8_1 blocks of 128 ([`PassDims::wide128_k`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Forms {
     pub iq2: bool,
     pub sel32: bool,
     pub fp4: bool,
+    pub kquant: bool,
 }
 
 impl Forms {
@@ -248,10 +263,32 @@ impl Forms {
     }
 }
 
+/// Whether a dense projection site of file type `ty` reads the q8_1 blocks of 128 on the wide arm:
+/// a K-quant ([`SiteAct::Q8x128`]).
+fn reads_q8_128(ty: GgmlType) -> bool {
+    dense(ty).is_some_and(|entry| entry.reads_wide() == SiteAct::Q8x128)
+}
+
+/// The dense projection stems of a trunk layer: the Mamba-2 pair, the attention four, the shared
+/// expert's pair and the latent pair.
+const SITE_STEMS: [&str; 10] = [
+    super::names::SSM_IN,
+    super::names::SSM_OUT,
+    super::names::ATTN_Q,
+    super::names::ATTN_K,
+    super::names::ATTN_V,
+    super::names::ATTN_OUTPUT,
+    super::names::FFN_UP_SHEXP,
+    super::names::FFN_DOWN_SHEXP,
+    super::names::FFN_LATENT_DOWN,
+    super::names::FFN_LATENT_UP,
+];
+
 /// The forms `split`'s routed up stacks take, over every MoE layer of `hp`: a layer whose up is
 /// IQ2_XXS counts the first, one of a type the relu² form runs the second ([`Forms::with_up`]). A
 /// layer of another type counts neither (its experts stay on the host: the coverage pin names it,
-/// and the load refuses a pair of two forms by name).
+/// and the load refuses a pair of two forms by name). A K-quant dense projection site of any trunk
+/// layer counts `kquant`.
 #[must_use]
 pub fn forms_of(split: &Split, hp: &Hparams) -> Forms {
     let mut forms = Forms::default();
@@ -261,6 +298,13 @@ pub fn forms_of(split: &Split, hp: &Hparams) -> Forms {
             forms = forms.with_up(t.ty);
         }
     }
+    forms.kquant = (0..hp.n_trunk).any(|l| {
+        SITE_STEMS.iter().any(|stem| {
+            split
+                .find(&crate::arch::names::blk(l, stem))
+                .is_some_and(|(_, t)| reads_q8_128(t.ty))
+        })
+    });
     forms
 }
 
@@ -288,7 +332,8 @@ pub fn card_runs_experts(split: &Split, hp: &Hparams) -> u64 {
 /// does not know how many experts of each layer the card holds. Every routed layer's table and
 /// each form's activations are counted (the body's, only the layers with experts on the card, in
 /// their own form), a router table at the layer's whole expert count, and every site width as a
-/// gemv run form and as a wide GEMM form (the body's, the NVFP4 and the Q8_0 sites' only): the
+/// gemv run form and as a wide GEMM form (the body's, its sites' types only; for a file with a
+/// K-quant site, also the q8_1 blocks of 128 at the widths a K-quant takes): the
 /// Mamba-2 in-projection's `hidden` and the out-projection's `d_inner`, the attention's `hidden`
 /// and `n_head · value_len`, the latent pair and the shared expert. The q8_1 run form of a width
 /// holds at least the 32-value run form an NVFP4 site at a width the q8_1 form does not take
@@ -361,6 +406,15 @@ pub fn pass_dims(hp: &Hparams, forms: Forms) -> PassDims {
         gemm32_acts,
         run_k: sites.clone(),
         run32_k: Vec::new(),
+        wide128_k: if forms.kquant {
+            sites
+                .iter()
+                .copied()
+                .filter(|k| k.is_multiple_of(Q8_128_UNIT))
+                .collect()
+        } else {
+            Vec::new()
+        },
         wide_k: sites,
         placed: true,
     }
@@ -454,6 +508,7 @@ mod tests {
             run_k: vec![4096, 8192, 1024, 5376],
             run32_k: Vec::new(),
             wide_k: vec![4096, 8192, 1024, 5376],
+            wide128_k: Vec::new(),
             placed,
         }
     }
@@ -518,6 +573,21 @@ mod tests {
             let blocks32 = q8_blocks32_bytes(COLS as u64, k as u64) as usize;
             assert!(COLS * act_col_bytes(k) >= blocks32, "k = {k}");
         }
+    }
+
+    /// The q8_1 blocks of 128 a K-quant site's wide GEMM reads are 6,619,136 B of the pass at the
+    /// union's 512 rows [derived] at a 4,096-wide site (the attention's `n_head · value_len`:
+    /// 16 super-blocks of 256, the three code planes of 4,096 B, the sums 512 B and the scales
+    /// 128 B, 12,928 B a column): the formula's third form beside the 32-value ones, which hold
+    /// 5,120 B a column at that width. Mutant: the term left out of `pass_bytes`, or counted as q8
+    /// blocks of 32.
+    #[test]
+    fn the_q8_1_wide_forms_are_their_columns_at_the_unions_rows() {
+        let mut d = bolt(true);
+        let base = pass_bytes(&d, PASS_ROWS);
+        d.wide128_k = vec![4096];
+        assert_eq!(act_col_bytes(4096), 12_928);
+        assert_eq!(pass_bytes(&d, PASS_ROWS) - base, 6_619_136);
     }
 
     /// A routed up stack counts the form its file type takes: IQ2_XXS the first, the four

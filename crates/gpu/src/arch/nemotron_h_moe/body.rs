@@ -53,8 +53,13 @@ const STEP: &str = "nemotron_h_moe::Body::enqueue_chain";
 const _: () = assert!(PLACED_ROWS == place::PASS_ROWS);
 
 /// The file types a Mamba-2 or attention projection launches: NVFP4 through
-/// its gemv on the q8_1 rows, Q8_0 through the f32 one.
-const SITE_TYPES: &[SiteTy] = &[SiteTy::Nvfp4, SiteTy::Q8_0];
+/// its gemv on the q8_1 rows, Q8_0 through the f32 one, Q5_0 through its gemv
+/// on the q8 blocks of 32 and Q4_K through its gemv on the q8_1 rows; on the
+/// prompt each is a GEMM ([`site::gemm`](crate::site::gemm)).
+const SITE_TYPES: &[SiteTy] = &[SiteTy::Nvfp4, SiteTy::Q8_0, SiteTy::Q5_0, SiteTy::Q4K];
+
+/// The token table's file types: Q8_0 planes, or Q5_0 packed rows.
+const EMBED_TYPES: &[SiteTy] = &[SiteTy::Q8_0, SiteTy::Q5_0];
 
 /// A layer, by the kind the file's per-layer arrays give it.
 pub(super) enum Layer {
@@ -75,7 +80,7 @@ impl Layer {
 
 /// The nemotron_h_moe chain over one sequence on one card.
 pub struct Body {
-    /// The Q8_0 token table's name.
+    /// The token table's name (Q8_0 planes or Q5_0 packed rows).
     pub(super) embed: String,
     pub(super) sh: hybrid::Shape,
     /// The chain's plans, one a layer: the walk's order, from the file's header.
@@ -315,7 +320,7 @@ impl Body {
         let read = spec::read(file).map_err(|e| GpuError::plan(WHAT, e))?;
         let plans = layer_plans(file, WHAT, &read.spec.layers, hidden, SITE_TYPES)?;
         let embed = names::token_embd();
-        names.site(&embed, (hp.n_vocab, hidden), &[SiteTy::Q8_0])?;
+        names.site(&embed, (hp.n_vocab, hidden), EMBED_TYPES)?;
         let mut layers = Vec::with_capacity(hp.n_trunk);
         for (l, plan) in plans.iter().enumerate() {
             let n_card = |n_expert: usize| match &map {

@@ -221,7 +221,7 @@ bin\bloomery-serve.exe --model inkling-2-mini --port 8080
 | **MiMo-V2.6-Flash** | GGUF | `bloomery-serve --hf ggml-org/MiMo-V2.6-Flash-MOPD-GGUF:MXFP4` | 멀티 슬롯 CUDA 서빙 |
 | **Inkling 2** *(Mini / Small)* | GGUF, 체크포인트 폴더, MLX *(Mac)* | `bloomery-serve --model inkling-2-mini` | Prompt stream, K/V floor, recall/DSpark 드래프트, CUDA Mini 비전 |
 | **MiniMax-M3.1-Flash** | NVFP4 safetensors 폴더 | `bloomery-serve -m /models/MiniMax-M3.1-Flash-NVFP4` | 공식 NVFP4 폴더 무변환 로드, Adaptive 상주, NVMe 페이징 |
-| **Nemotron 3 / 3.5** *(Nano 4B, Lightning 30B, Bolt 74B)* | GGUF | `bloomery-serve -m <nemotron.gguf>` | 전체 GPU 또는 GPU+CPU 하이브리드 |
+| **Nemotron 3 / 3.5** *(Nano 4B, Lightning 30B, Bolt 74B)* · **Nemotron-Labs-Cascade-3 30B-A3B** | GGUF | `bloomery-serve -m <nemotron.gguf>` | 전체 GPU 또는 GPU+CPU 하이브리드 |
 | **Muse Spark Open 816B** / **Mistral Large 4 (1T)** / **Solar-Open2 250B** / **Amazon Ergo** | GGUF | `bloomery-serve -m <first-shard.gguf>` | 워크스테이션급 GPU + RAM + NVMe 페이징 ([`docs/models.md`](docs/models.md)) |
 | **Clef-Flash** / **lev** *(의사결정 모델)* | GGUF | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` | 구조화 의사결정 엔드포인트 |
 | **Nemotron 3.5 Decision 8B** *(의사결정 모델)* | NVFP4 safetensors 폴더, GGUF | `bloomery-serve -m /models/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` | NVIDIA의 NVFP4 파일을 변환 없이 바로 로드, 최대 131,072토큰의 텍스트 |

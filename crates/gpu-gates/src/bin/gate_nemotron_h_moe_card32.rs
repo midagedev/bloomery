@@ -125,11 +125,13 @@ mod gate {
                 iq2: false,
                 sel32: true,
                 fp4: false,
+                ..
             } => Ok(Kind::Card32),
             Forms {
                 iq2: false,
                 sel32: false,
                 fp4: false,
+                ..
             } => Ok(Kind::HostOnly),
             _ => Err(format!(
                 "{NAME} runs a file whose routed stacks are all of a 32-value-block type or none \

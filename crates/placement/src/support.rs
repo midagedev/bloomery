@@ -823,7 +823,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: missing("Mamba-2 state cannot step back: the seat keeps a prefix only where the sequence stands (NO_STEP_BACK), so a request that diverges earlier resets"),
     }),
-    row!(NemotronHMoeBody, Cuda, "--model nemotron", ["Nemotron-3.5-Lightning 30B-A3B", "Nemotron 3.5 Bolt 74B-A9B"], [
+    row!(NemotronHMoeBody, Cuda, "--model nemotron", ["Nemotron-3.5-Lightning 30B-A3B", "Nemotron 3.5 Bolt 74B-A9B", "Nemotron-Labs-Cascade-3-30B-A3B"], [
         "crates/gpu/src/arch/nemotron_h_moe/",
         "crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs",
         "crates/model/src/arch/nemotron_h_moe/",
