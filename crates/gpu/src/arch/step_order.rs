@@ -366,6 +366,8 @@ pub fn of(arch: model::arch::Arch) -> StepOrder {
         // The mistral5 program (`crates/gpu-mistral5`) launches no ordered table of its own: the
         // listing is neutral, every site once, so a fault word still decodes.
         Arch::Mistral5 => ("Mistral5", FaultSite::ALL),
+        // Reader only: no program runs muse-glimmer yet, a neutral decoding order.
+        Arch::MuseGlimmer => ("MuseGlimmer", FaultSite::ALL),
     };
     StepOrder { arch: name, sites }
 }
@@ -377,7 +379,7 @@ mod tests {
 
     /// Every architecture; a new one is a compile error here until it is
     /// listed (and [`of`] gives it a table).
-    fn every_arch() -> [Arch; 23] {
+    fn every_arch() -> [Arch; 24] {
         let all = [
             Arch::Deepseek2,
             Arch::Deepseek41,
@@ -402,6 +404,7 @@ mod tests {
             Arch::Ernie55,
             Arch::Ergo,
             Arch::Mistral5,
+            Arch::MuseGlimmer,
         ];
         for a in all {
             match a {
@@ -427,7 +430,8 @@ mod tests {
                 | Arch::Inkling2
                 | Arch::Ernie55
                 | Arch::Ergo
-                | Arch::Mistral5 => {}
+                | Arch::Mistral5
+                | Arch::MuseGlimmer => {}
             }
         }
         all

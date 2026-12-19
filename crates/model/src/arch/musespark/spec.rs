@@ -19,12 +19,13 @@
 
 use gguf::{Split, Value};
 use models::{
-    Act, Arch, ChatSpec, Ffn, Gqa, LayerSpec, LogitEpilogue, Mixer, ModelSpec, Moe, OutGate,
-    Residual, Rope, RopeMode, Router, Score, ToolFormat,
+    Act, Arch, ChatSpec, Ffn, LayerSpec, Mixer, ModelSpec, Moe, Residual, RopeMode, Router, Score,
+    ToolFormat,
 };
 
 use super::hparams::Hparams;
 use super::roles;
+use crate::arch::muse::HeadOutputs;
 use crate::arch::{Read, spec_u32, template_of};
 use crate::placement::PlacementError;
 
@@ -80,38 +81,17 @@ fn chat(split: &Split) -> Result<ChatSpec, PlacementError> {
 
 /// The description of the file `hp` was read from.
 pub fn spec_of(hp: &Hparams, chat: ChatSpec) -> Result<ModelSpec, PlacementError> {
+    let attn = hp.attention();
     let layer = |l: usize| -> Result<LayerSpec, PlacementError> {
-        let sliding = hp.sliding[l];
         Ok(LayerSpec {
-            mixer: Mixer::Gqa(Gqa {
-                heads: spec_u32("attention.head_count", hp.n_head)?,
-                kv_heads: spec_u32("attention.head_count_kv", hp.n_head_kv)?,
-                head_dim: spec_u32("attention.key_length", hp.head_dim)?,
-                value_dim: spec_u32("attention.value_length", hp.head_dim)?,
-                // Rope is the sliding layers' own: the full layers are NoPE.
-                rope: Rope {
-                    mode: if sliding {
-                        RopeMode::NormTail
-                    } else {
-                        RopeMode::None
-                    },
-                    dims: if sliding {
-                        spec_u32("rope.dimension_count", hp.rope_dims)?
-                    } else {
-                        0
-                    },
-                    base: if sliding { hp.rope_base } else { 0.0 },
-                    yarn: None,
-                    factors: false,
-                },
-                qk_norm: true,
-                o_norm: true,
-                out_gate: OutGate::Proj,
-                select: None,
-                window: sliding.then_some(spec_u32("attention.sliding_window", hp.window)?),
-                sinks: false,
-                value_scale: None,
-            }),
+            // The sliding layers rope in NORM pairs at the sliding base, the heads' outputs normed
+            // per head before the gate: the attention of the Muse families' common owner.
+            mixer: Mixer::Gqa(attn.gqa(
+                l,
+                RopeMode::NormTail,
+                hp.rope_base,
+                HeadOutputs::Normed,
+            )?),
             ffn: Ffn::Moe(Moe {
                 experts: spec_u32("expert_count", hp.n_expert)?,
                 top_k: spec_u32("expert_used_count", hp.n_used)?,
@@ -145,11 +125,7 @@ pub fn spec_of(hp: &Hparams, chat: ChatSpec) -> Result<ModelSpec, PlacementError
         hc: None,
         engram: None,
         encoder: None,
-        logit_epilogue: Some(LogitEpilogue {
-            scale: hp.logit_scale,
-            softcap: hp.softcap,
-            cut: None,
-        }),
+        logit_epilogue: Some(attn.epilogue()),
         chat,
         loop_: None,
     })
@@ -666,7 +642,8 @@ mod tests {
     fn other_muse_strings_are_unknown() {
         assert_eq!(Arch::from_name("muse-spark").unwrap(), Arch::MuseSpark);
         assert_eq!(Arch::MuseSpark.name(), "muse-spark");
-        for arch in ["muse_spark", "muse-spark-open", "muse-glimmer", "musespark"] {
+        // `muse-glimmer` is the Glimmer family's own string, no near-miss of this one's.
+        for arch in ["muse_spark", "muse-spark-open", "musespark"] {
             assert!(Arch::from_name(arch).is_err(), "{arch} is known");
             let err = load_with(arch, arch, vec![], &[], &[]).expect_err(arch);
             assert_eq!(err, format!("unsupported architecture \"{arch}\""));

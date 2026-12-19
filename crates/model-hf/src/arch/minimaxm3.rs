@@ -17,14 +17,16 @@
 use std::collections::BTreeMap;
 
 use gguf::{GgmlType, StackLayout, Value};
-use hf::modelopt::{Normal, Plain, Use};
+use hf::modelopt::{Plain, Use};
 use hf::quant_config::ModuleClass;
 use hf::schema::{self, Fields, Rule::*, Type};
 use model::arch::minimaxm3::names;
 use safetensors::Folder;
 use serde_json::Value as Json;
 
-use crate::folder::{Error, FolderMap, Mapping, Origin, PlusOne, VocabSpec, refuse};
+use crate::folder::{
+    Error, FolderMap, Mapping, Origin, PlusOne, VocabSpec, plus_one_mover, refuse,
+};
 use crate::part;
 
 const ARCHITECTURE: &str = "MiniMaxM3SparseForConditionalGeneration";
@@ -666,14 +668,7 @@ impl FolderMap for Checkpoint {
     }
 
     fn mover(&self, name: &str, steps: &[PlusOne]) -> Option<part::Step> {
-        (!steps.is_empty()).then(|| {
-            let (name, steps) = (name.to_string(), steps.to_vec());
-            Box::new(move |n: &mut Normal| {
-                steps
-                    .iter()
-                    .try_for_each(|s| s.apply(n).map_err(|why| format!("{name}: {why}")))
-            }) as part::Step
-        })
+        plus_one_mover(name, steps)
     }
 
     fn architecture(&self) -> &'static str {
@@ -709,6 +704,7 @@ mod tests {
     use std::path::Path;
 
     use gguf::Place;
+    use hf::modelopt::Normal;
     use hf::quant_config::Config;
     use model::arch::minimaxm3::hparams::{Attn, FfnKind, Hparams};
     use model::arch::minimaxm3::roles::classify;

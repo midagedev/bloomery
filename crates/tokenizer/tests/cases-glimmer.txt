@@ -1,0 +1,79 @@
+# Muse Glimmer 1.5's own cases: one case a line, escapes \n \t \r \\ \xHH \uHHHH \UHHHHHHHH decoded to codepoints by tools/glimmer_pins.py
+# (a lone surrogate or an invalid UTF-8 byte is no text Hugging Face's package takes, so none is here).
+# The chat markup the template writes, and special tokens in running text (parsed and not).
+<|begin_of_text|><|start|>system<|message|>You are Muse.<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant<|message|>
+<|start|>user<|message|>서울 날씨 알려줘<|eot|><|start|>assistant<|message|>
+<|start|>assistant<|message|>Checking.<|eom|><|start|>tool<|message|>{"temp": 21}<|eot|>
+text <|reserved_special_token_100|> between <|finetune_right_pad|><|end_of_text|> and <|reserved_special_token_2047|>
+<|eot|><|eot|>x<|eom|>
+<|begin_of_text|>
+<|start|
+<|eot|
+# English, Korean, mixed scripts.
+Hello world
+The quick brown fox jumps over the lazy dog.
+안녕하세요, 오늘 서울 날씨는 어때요?
+한국어와 English가 섞인 문장입니다. GPT-4o's tokenizer: don't, I'll, they're, 'TIS, ok.
+가나다라마바사 ㄱㄴㄷ ㅏㅑㅓ ㅋㅋㅋㅋ ㅠㅠ 감사합니다!!! ...?
+日本語abc カタカナ ひらがな 漢字 Ωmega café naïve Привет мир مرحبا שלום עולם नमस्ते दुनिया สวัสดีชาวโลก
+# Code.
+def fibonacci(n: int) -> int:\n    """Return the n-th number."""\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n
+#include <stdio.h>\nint main(void) {\n  printf("%d\\n", 0x1F + 077);\n  return 0;\n}\n
+fn main() {\n\tlet v: Vec<u8> = vec![1, 2, 3];\n\tprintln!("{:?}", v.iter().map(|x| x * 2).collect::<Vec<_>>());\n}\n
+{"key": [1, 2.5e-3, null, true], "nested": {"한글": "값", "emoji": "\\ud83d\\ude00"}}
+SELECT u.id, COUNT(*) AS n FROM users u JOIN posts p ON p.uid = u.id WHERE p.created_at >= '2026-01-01' GROUP BY u.id;
+https://example.com/path/to/page?x=1&y=%ED%95%9C#frag user@host.tld ~/.config/app.toml C:\\Users\\me
+x = y;  # comment\n\n\n    indented\n\t\ttabs
+# Emoji.
+😀😃😄😁 🚀✨ 🇰🇷🇺🇸 👩🏽‍💻 ❤️‍🔥 🏳️‍🌈 #️⃣
+👨‍👩‍👧‍👦 👍🏽 🎉! 🧑‍🤝‍🧑
+# Numbers.
+7
+12
+123
+1234
+12345
+123456
+1234567
+12345678901234567890
+3.14159 1e10 0xDEADBEEF 1,234,567원 2026년 11월 22일 오후 3시 45분
+abc1234def x9 7x 12ab
+x²³ ١٢٣٤ ٠١٢٣٤٥٦٧ ２０２６ ① ½ ⅷ
+1.0.0-rc.1+build.5 192.168.0.1:8080 +82-10-1234-5678
+# Whitespace.
+  lead and trail  
+\n\n\n
+  \n\n x\r\n\ty
+line1\r\nline2\r\n
+a  b
+a  123
+x                    y
+\u2028\u2029\x85\x0b\x0c\u00a0\u3000\u200b end
+# Contractions.
+It's we're they've I'm you'll he'd IT'S WE'RE THEY'VE I'M YOU'LL HE'D 'S 'x don't can't've it'sa rock'n'roll 'Sorry 'Tis
+it\u017f ſ'ſ İ's I\u0307'm
+# Where Hugging Face's reading and a reference reading of the same expression part: a capital that is no ASCII capital beside capitals and lowercase letters, a mark that opens or joins a word, and letters with no case.
+HÉLLO WÖRLD
+ÉÀ's ÀÉa ÀÉA aÀÉ
+ΑΒΓ αβγ ΑΒΓα Αα
+ПРИВЕТ мир Привет ПриВет
+Ünïcödé ÜNÏCÖDÉ ÜnÏcödÉ
+中文ABC 한AB API를 ABC한 ab한 AB한AB 你好 世界 한국어 텍스트
+e\u0301x E\u0301X é\u0301 \u0301.
+a \u0301b \u0301\u0301 .\u0301 !\u0301x
+नमस्ते दुनिया क्‍ष ि
+Ǆǅǆ ǈ ǅa Aǅ Ǆa
+ʰello Hʰ ªb Fªb Fº
+ⅰⅱⅲ ⅠⅡⅢ ⒶⒷ ⓐⓑ
+HelloWorld ABCdef HELLOWorld iPhone NULL ptr
+\u0e01\u0e32 \u0e01\u0e34\u0e49 \u0e01\u0e34\u0e49\u0e32 \u0e01a
+# Codepoints newer than Unicode 14.0 (letters, a case pair and a mark of 15.0 and 16.0): the classes of Hugging Face's regex engine and of ours are of one version only if these split alike.
+a\U00011F04b \U0001E4D0\U0001E4D1 x A\U0001DF25b \U0001E030x x\U00011F00 \U00011F04\U00011F00
+\u1C89\u1C8A \uA7CB\uA7CC\uA7CD \U00010D4A\U00010D4B \U00016D40a Aa\u1C8A
+# Symbols and newlines inside a symbol run.
+a/b\n x/\n/y .//\n\n x = y; (foo) [bar] {baz} a+b !! ?! ... -- 3.5% $12
+~/ ~/foo x ~= y; `~/.cargo`; a~~b ~한 !한 ~~ 'hello ~x $x +y
+# Repeated and long words, for ids that merge deep.
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+supercalifragilisticexpialidocious Pneumonoultramicroscopicsilicovolcanoconiosis
+Donaudampfschifffahrtsgesellschaftskapitän 무궁화꽃이피었습니다무궁화꽃이피었습니다

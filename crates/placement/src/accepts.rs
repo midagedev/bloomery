@@ -147,9 +147,9 @@ pub fn program_of(arch: Arch) -> Option<Program> {
         Arch::Hy4 => Some(Program::Hy4Body),
         Arch::Ernie55 => Some(Program::Ernie55Body),
         Arch::Inkling2 => Some(Program::Inkling2Body),
-        // No program runs lfm3 yet: a start that opens one of its files is refused by the
-        // coverage check's one item, never sent down another family's path.
-        Arch::Lfm3 => None,
+        // No program runs lfm3 or muse-glimmer yet: a start that opens one of their files is
+        // refused by the coverage check's one item, never sent down another family's path.
+        Arch::Lfm3 | Arch::MuseGlimmer => None,
         Arch::NemotronDecision => Some(Program::NemotronDecisionBody),
         Arch::Ergo => Some(Program::ErgoBody),
         Arch::Mistral5 => Some(Program::Mistral5Body),

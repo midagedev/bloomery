@@ -3142,25 +3142,52 @@ fn map_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError
     Ok(V::from(Value::Array(out)))
 }
 
-/// jinja2's `unique`: each item once, at its first place, two items one where `==` says so
-/// ([`eq`]: `1` and `1.0`). An item Python cannot hash (a list, an object) is refused by name, as
-/// `unique()` raises; so are the filter's `case_sensitive` and `attribute` arguments.
+/// `unique(case_sensitive=False, attribute=None)` as jinja2's `do_unique`: each item once, at its
+/// first place and in its own spelling; two items are one where their keys are `==` ([`eq`]: `1`
+/// and `1.0`), the key being the item, or its `attribute` (a dotted path or an index, as
+/// [`attribute_of`] reads it), with a string key put in lower case unless `case_sensitive` (a
+/// number is no string, so it never folds). A key Python cannot hash (a list, an object) is
+/// refused by name, as `unique()` raises; so is an item without the attribute, where jinja2 keys
+/// it by an undefined value (no list here holds one, as for [`map_filter`]).
 fn unique_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
-    if !args.is_empty() || !kwargs.is_empty() {
-        return err("|unique takes no arguments");
-    }
+    let slots = bind_args("|unique", ["case_sensitive", "attribute"], args, kwargs)?;
+    let case_sensitive = slots[0].is_some_and(V::truthy);
+    let path = match slots[1] {
+        None => None,
+        Some(a) if matches!(a.view(), VRef::J(Value::Null)) => None,
+        Some(a) => Some(attribute_path("unique", a)?),
+    };
     let items = elements(v).map_err(|other| {
         TemplateError(format!(
             "|unique needs a list, a mapping, a string or a range, not {}",
             kind_of(&other)
         ))
     })?;
+    let mut seen: Vec<Value> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
     for item in items {
-        if matches!(item, Value::Array(_) | Value::Object(_)) {
-            return err(format!("|unique: {item} is not a value Python can hash"));
+        let key = match &path {
+            None => item.clone(),
+            Some(path) => match attribute_of("unique", path, V::from(item.clone()))? {
+                V::Undef => {
+                    let spelled: Vec<String> = path.iter().map(Step::label).collect();
+                    return err(format!(
+                        "|unique: attribute `{}` of an item is undefined",
+                        spelled.join(".")
+                    ));
+                }
+                key => key.into_json(JsonUse::Element)?,
+            },
+        };
+        if matches!(key, Value::Array(_) | Value::Object(_)) {
+            return err(format!("|unique: {key} is not a value Python can hash"));
         }
-        if !out.iter().any(|kept| json_eq(kept, &item)) {
+        let key = match key {
+            Value::String(s) if !case_sensitive => Value::String(s.to_lowercase()),
+            key => key,
+        };
+        if !seen.iter().any(|kept| json_eq(kept, &key)) {
+            seen.push(key);
             out.push(item);
         }
     }
@@ -5876,6 +5903,115 @@ mod tests {
         renders_as_jinja2(LFM3, LFM3_RENDERS, 13);
     }
 
+    const GLIMMER: &str = include_str!("../tests/fixtures/glimmer-chat-template.jinja");
+    const GLIMMER_RENDERS: &str = include_str!("../tests/fixtures/glimmer-renders.json");
+
+    /// Muse Glimmer 1.5's chat template (the folder's `chat_template.jinja`, which is the GGUF's own
+    /// `tokenizer.chat_template` byte for byte) renders as Python's jinja2 renders it in the Hugging
+    /// Face environment, on every case of `glimmer-renders.json`: the effort knob at its default
+    /// (`xhigh`) and at low, medium and high, a system and a developer turn, one tool, two, and the
+    /// namespaces whose names repeat or differ by case only (the valid-recipients line reads
+    /// `rt.names | unique(case_sensitive=true) | sort(case_sensitive=true)`), a call and its answer
+    /// by id, a `json_schema` response format, the media parts, and the template's own refusals by
+    /// their texts. FAIL-first (2026-12-19): on the engine that refused every `unique` argument
+    /// (`|unique takes no arguments`) each case that carries a tool is red, the one-tool case the
+    /// first; a `unique` that ignored case or kept every item fails the namespace cases.
+    #[test]
+    fn glimmer_template_renders_as_jinja2() {
+        renders_as_jinja2(GLIMMER, GLIMMER_RENDERS, 16);
+    }
+
+    /// `unique(case_sensitive=False, attribute=None)` as jinja2's `do_unique`: strings compare in
+    /// their lower case unless `case_sensitive`, the first of equals is kept in its own spelling,
+    /// `attribute` reads each item's key or index (a dotted path), and a number is no string, so it
+    /// never case-folds.
+    #[test]
+    fn unique_takes_case_sensitive_and_attribute_as_jinja2_does() {
+        let vars = json!({"rows": [
+            {"n": "B", "k": 1}, {"n": "b", "k": 1}, {"n": "a", "k": 2}, {"n": "A", "k": 2}, {"n": "B", "k": 3}
+        ], "pairs": [["x", 1], ["y", 2], ["X", 3]]});
+        for (src, want) in [
+            // The default is jinja2's: case-insensitive, the first spelling kept.
+            (
+                "{{ ['B', 'b', 'a', 'A', 'B'] | unique | join(',') }}",
+                "B,a",
+            ),
+            (
+                "{{ ['B', 'b', 'a', 'A', 'B'] | unique(case_sensitive=false) | join(',') }}",
+                "B,a",
+            ),
+            (
+                "{{ ['B', 'b', 'a', 'A', 'B'] | unique(case_sensitive=true) | join(',') }}",
+                "B,b,a,A",
+            ),
+            ("{{ ['B', 'b', 'a'] | unique(true) | join(',') }}", "B,b,a"),
+            (
+                "{{ ['b', 'B', 'a'] | unique(case_sensitive=true) | sort(case_sensitive=true) \
+                 | join(',') }}",
+                "B,a,b",
+            ),
+            ("{{ 'aAbB' | unique | join }}", "ab"),
+            ("{{ 'aAbB' | unique(case_sensitive=true) | join }}", "aAbB"),
+            (
+                "{{ [1, 1.0, 2, true] | unique(case_sensitive=true) | list | tojson }}",
+                "[1, 2]",
+            ),
+            // `attribute` picks the key each item is compared by; the item itself is kept.
+            (
+                "{{ rows | unique(attribute='k') | map(attribute='n') | join(',') }}",
+                "B,a,B",
+            ),
+            (
+                "{{ rows | unique(attribute='n') | map(attribute='k') | join(',') }}",
+                "1,2",
+            ),
+            (
+                "{{ rows | unique(case_sensitive=true, attribute='n') | map(attribute='k') \
+                 | join(',') }}",
+                "1,1,2,2",
+            ),
+            (
+                "{{ pairs | unique(attribute=0) | list | tojson }}",
+                r#"[["x", 1], ["y", 2]]"#,
+            ),
+            (
+                "{{ pairs | unique(case_sensitive=true, attribute=0) | list | tojson }}",
+                r#"[["x", 1], ["y", 2], ["X", 3]]"#,
+            ),
+        ] {
+            assert_eq!(render(src, vars.clone()), want, "{src}");
+        }
+        for (src, want) in [
+            (
+                "{{ [1] | unique(attribute='x') }}",
+                "|unique: attribute `x` of an item is undefined",
+            ),
+            (
+                "{{ [{'a': 1}] | unique(attribute='b') }}",
+                "|unique: attribute `b` of an item is undefined",
+            ),
+            (
+                "{{ [1] | unique(1, 2, 3) }}",
+                "|unique takes at most 2 arguments",
+            ),
+            (
+                "{{ [1] | unique(nope=1) }}",
+                "|unique takes no argument nope",
+            ),
+            (
+                "{{ [1] | unique(attribute={}) }}",
+                "|unique: the attribute must be a string or an integer",
+            ),
+            (
+                "{{ [{'a': [1]}] | unique(attribute='a') }}",
+                "|unique: [1] is not a value Python can hash",
+            ),
+        ] {
+            let e = render_err(src, vars.clone());
+            assert!(e.contains(want), "{src}: {e}");
+        }
+    }
+
     const ERGO: &str = include_str!("../../serve/tests/fixtures/ergo-chat-template.jinja");
     const ERGO_RENDERS: &str = include_str!("../../serve/tests/fixtures/ergo-renders.json");
 
@@ -5997,10 +6133,11 @@ mod tests {
     /// `| map(attribute='a.b')` is jinja2's `make_attrgetter` over each item (where jinja2 gives an
     /// undefined value for an item without the attribute, this refuses it by name: no list here
     /// holds one), and `| unique` keeps each item once at its first place, as Python's set holds
-    /// it (`1` and `1.0` one item; a list or an object, which Python cannot hash, refused by name).
-    /// The other forms of both (`map('filter')`, `default=`, `case_sensitive=`, `attribute=` on
-    /// `unique`) are refused by name. Amazon Ergo's chat template reads the ids of a history's
-    /// calls with `selectattr('id', 'defined') | map(attribute='id') | unique | list`.
+    /// it (`1` and `1.0` one item; a list or an object, which Python cannot hash, refused by name;
+    /// strings by their lower case, which `unique_takes_case_sensitive_and_attribute_as_jinja2_does`
+    /// pins with its arguments). The other forms of `map` (`map('filter')`, `default=`) are refused
+    /// by name. Amazon Ergo's chat template reads the ids of a history's calls with
+    /// `selectattr('id', 'defined') | map(attribute='id') | unique | list`.
     #[test]
     fn map_and_unique_follow_jinja2() {
         let vars = json!({"calls": [{"id": "a"}, {"id": "b"}, {"id": "a"}, {}]});
@@ -6043,10 +6180,6 @@ mod tests {
             (
                 "{{ [[1]] | unique }}",
                 "|unique: [1] is not a value Python can hash",
-            ),
-            (
-                "{{ [1] | unique(attribute='x') }}",
-                "|unique takes no arguments",
             ),
             ("{{ none | unique }}", "|unique needs a list"),
         ] {

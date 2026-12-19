@@ -18,8 +18,9 @@ use super::draft::Rule;
 use super::{
     Arch, DEEPSEEK4, GEMMA_EMBEDDING, GEMMA_EMBEDDING2, GLM5_NEXT_LLAMA_CPP, INKLING2_LOOP,
     QWEN35_BODY, Read, deepseek41, draft, ergo, ernie55, flint, gemma_embedding, gemma_embedding2,
-    glm5next, hy4, inkling2, kimi_k3, lfm3, llama, mimo2, minimaxm3, mistral5, mistrallarge4,
-    musespark, nemotron_decision, nemotron_h, nemotron_h_moe, qwen3moe, qwen35moe, raon1, solar2,
+    glimmer, glm5next, hy4, inkling2, kimi_k3, lfm3, llama, mimo2, minimaxm3, mistral5,
+    mistrallarge4, musespark, nemotron_decision, nemotron_h, nemotron_h_moe, qwen3moe, qwen35moe,
+    raon1, solar2,
 };
 use crate::placement::PlacementError;
 
@@ -532,6 +533,20 @@ pub static ROWS: &[ArchRow] = &[
         fixture: Some(Fixture::Cut(CutRow { family: "ergo" })),
     },
     ArchRow {
+        // Muse Glimmer 1.5: the description and the roles are read; no card body runs it yet, so
+        // the coverage check lists each part by name. The family's fixture is a checkpoint cut
+        // (`tools/fixture-cuts/glimmer-nvfp4.json`: layers 0..3, three sliding and one full, with
+        // the embedding and the head in the checkpoint's NVFP4 bits).
+        arch: Some(Arch::MuseGlimmer),
+        names: &[glimmer::ARCH],
+        read: Some(glimmer::spec::read),
+        draft: None,
+        coverage: None,
+        fixture: Some(Fixture::Cut(CutRow {
+            family: "glimmer-nvfp4",
+        })),
+    },
+    ArchRow {
         // Mistral 5 (NemoChonk Nano): a checkpoint folder the card body (`crates/gpu-mistral5`) opens
         // through `model_hf::folder`; its reader builds the description and the roles a plan reads
         // (`mistral5::place`). No coverage table names its features yet.
@@ -749,6 +764,7 @@ mod tests {
             "inkling2" | INKLING2_LOOP => inkling2::spec::read,
             "ernie5_5" => ernie55::spec::read,
             "ergo" => ergo::spec::read,
+            "muse-glimmer" => glimmer::spec::read,
             other => panic!("{other}: no reader is named for it"),
         }
     }
@@ -801,6 +817,7 @@ mod tests {
             Arch::Inkling2,
             Arch::Ernie55,
             Arch::Ergo,
+            Arch::MuseGlimmer,
             Arch::Mistral5,
         ] {
             let rows = ROWS.iter().filter(|r| r.arch == Some(arch)).count();
@@ -856,9 +873,17 @@ mod tests {
         );
         // PIN(2026-12-05): "ergo" joins the cut rows with its rules file (tools/fixture-cuts/ergo.json,
         // the row's fixture family in tools/fixture-dirs.tsv); the three before it are unchanged.
+        // PIN(2026-12-19): "muse-glimmer" joins them with its rules file
+        // (tools/fixture-cuts/glimmer-nvfp4.json, family `glimmer-nvfp4` in tools/fixture-dirs.tsv).
         assert_eq!(
             archs_of(false),
-            ["minimax-m3", "exaone-moe", "ernie5_5", "ergo"]
+            [
+                "minimax-m3",
+                "exaone-moe",
+                "ernie5_5",
+                "ergo",
+                "muse-glimmer"
+            ]
         );
     }
 

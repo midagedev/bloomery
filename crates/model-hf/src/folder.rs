@@ -359,6 +359,19 @@ impl PlusOne {
     }
 }
 
+/// [`FolderMap::mover`] of a map whose only step is [`PlusOne`]: the steps in order over the
+/// normalized tensor `name`, a refusal naming it; `None` when there are no steps.
+pub fn plus_one_mover(name: &str, steps: &[PlusOne]) -> Option<part::Step> {
+    (!steps.is_empty()).then(|| {
+        let (name, steps) = (name.to_string(), steps.to_vec());
+        Box::new(move |n: &mut Normal| {
+            steps
+                .iter()
+                .try_for_each(|s| s.apply(n).map_err(|why| format!("{name}: {why}")))
+        }) as part::Step
+    })
+}
+
 /// The one unit dim of a 3-D tensor dropped, its bytes as they are: an MLX convolution stores its
 /// taps `[channels, kernel, 1]` (ggml dims `[1, kernel, channels]`), rows of `kernel` values once
 /// it is gone. A map whose only move is this one takes it as its [`FolderMap::Step`]; a map with
@@ -3034,6 +3047,29 @@ mod tests {
         let mut n = gain(GgmlType::BF16.as_u32(), &[1.0]);
         let e = PlusOne.apply(&mut n).unwrap_err();
         assert!(e.contains("+1 needs F32, not type"), "{e}");
+    }
+
+    /// The mover of a map whose only step is `+1`: no steps, no mover; the steps run in order over
+    /// the gain, and a refusal names the tensor. Mutants: the tensor's name dropped from the
+    /// refusal, only the first step run.
+    #[test]
+    fn plus_one_mover_runs_every_step_and_names_the_tensor_it_refuses() {
+        let gain = |v: &[f32]| Normal {
+            type_id: GgmlType::F32.as_u32(),
+            dims: vec![v.len() as u64],
+            bytes: v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            scale: vec![],
+        };
+        assert!(plus_one_mover("g", &[]).is_none());
+        let mover = plus_one_mover("blk.0.attn_norm.weight", &[PlusOne, PlusOne]).unwrap();
+        let mut n = gain(&[0.5, -1.0]);
+        mover(&mut n).unwrap();
+        assert_eq!(n.bytes, gain(&[2.5, 1.0]).bytes);
+        let e = mover(&mut gain(&[f32::NAN])).unwrap_err();
+        assert!(
+            e.starts_with("blk.0.attn_norm.weight: +1 of non-finite input"),
+            "{e}"
+        );
     }
 
     /// The folder of Mistral 5's released shape with the fixture cut of its `tekken.json` and
