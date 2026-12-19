@@ -14,9 +14,10 @@
 //!    the rule, and the dense gemv (`q8_0_gemv_mcol`, `bf16_gemv`) of the
 //!    `[rank·4 × 2560]` view its own rule (`Site::gemv_dot`); `lo` the silu of the partials in stream order; the inject
 //!    partials; the weights; `mixed` the up rows' sigmoid gate and mean over
-//!    the card's `lo` and `xn`, and again with the up rows through
-//!    `q8_0_gemv_mcol`; then the head after the site: its `xn` and `mixed`
-//!    the rules', the site's weights left in the scratch.
+//!    the card's `lo` and `xn`, and again with the up rows through the dense
+//!    gemv (`q8_0_gemv_mcol`, `bf16_gemv`), each held to the rule of the walk
+//!    it takes (`Site::gemv_dot`); then the head after the site: its `xn` and
+//!    `mixed` the rules', the site's weights left in the scratch.
 //! 3. cols: an eight-column mix is each column's one-column mix bit for bit
 //!    in every output (streams, `xn`, partials, `lo`, weights, `mixed`), and
 //!    a rerun is bit-identical.
@@ -476,7 +477,7 @@ mod gate {
     pub fn run() -> Result<(), GateError> {
         let gpu = Gpu::new()?;
         let hc = HcGatedKernels::load(gpu.context())?;
-        let q8 = Q8F32Kernels::load(gpu.context())?;
+        let q8 = Q8F32Kernels::load(gpu.context(), gpu.fault_word())?;
         let geo = Geometry::new(S as u32, R as u32, D as u32)?;
         let scratch = HcScratch::new(gpu.stream(), geo)?;
         let mut c = Ctx {
@@ -686,7 +687,25 @@ mod gate {
                 mx[k * D + i] = acc * (1.0 / S as f32);
             }
         }
-        line(&format!("mixed_vs_{}", site.gemv_name()), &o.mixed, &mx);
+        // PIN(2026-12-19): this clause held the fused up's `mixed` (`site.dot`, the F32 lane order)
+        // equal to the host gate and mean over the dense gemv's up rows. That holds only where the
+        // gemv takes the F32 walk: at rank 320 it does, at a rank that is a multiple of 256 (the
+        // 4x256 instance) a BF16 gemv takes the vector walk, so the two are different sums of the
+        // same terms. The gemv's rows are held to the rule of the walk it takes at that width
+        // (`Site::gemv_dot(R)`, as the clause above holds the down view's), through the same gate and
+        // mean, bit for bit; the fused `mixed` keeps its own clause above. Q8_0's two rules are one
+        // order, so its clause holds what it held. FAIL-first: at R = 256 the old clause is red on
+        // the BF16 site, this one is not.
+        let mx_rule = per_col(&|k| {
+            card::up_mix_by(
+                geo,
+                site.gemv_dot(R),
+                (&site.up, col(&o.lo, R, k)),
+                col(&o.xn, WIDE, k),
+                ACT,
+            )
+        });
+        line(&format!("mixed_vs_{}", site.gemv_name()), &mx, &mx_rule);
         // The head after the site: no inject, its own stages, the site's
         // weights left in the scratch for the next combine.
         let head_res = activations(WIDE, 1, 0x57a7);

@@ -86,7 +86,7 @@ fn run() -> Result<(), GateError> {
     let file = Split::open(ref_model_path()?)?;
     let gpu = Gpu::new()?;
     let q5 = Q5Kernels::load(gpu.context(), gpu.fault_word())?;
-    let q8f32 = Q8F32Kernels::load(gpu.context())?;
+    let q8f32 = Q8F32Kernels::load(gpu.context(), gpu.fault_word())?;
     let stream = gpu.stream();
     let mut ok = true;
 

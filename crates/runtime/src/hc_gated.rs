@@ -444,7 +444,7 @@ pub mod card {
         assert!(
             !w.is_empty() && w.len().is_multiple_of(STEP) && x.len() >= w.len(),
             "bf16_vec_dot: {} values against {} activations; the vector walk takes a positive \
-             multiple of {STEP}",
+             multiple of {STEP} values and at least as many activations",
             w.len(),
             x.len()
         );
@@ -701,8 +701,9 @@ mod tests {
 
     /// A row of 1.0 then seven values of half an ulp of 1.0 (2^-24), against all-ones activations.
     /// The vector walk puts the eight values in lane 0, each add a tie that rounds back to 1.0.
-    /// The F32 walk puts values 1..8 in lanes 1..8: the butterfly's first add into lane 0 is that
-    /// tie, the next two are exact (+2^-23, +2^-22), so it ends on 1 + 3·2^-23.
+    /// The F32 walk puts the seven values in lanes 1..7, one each: the butterfly's first add into
+    /// lane 0 (offset 4, lane 4's value) is that tie, the next two (offset 2: +2^-23, offset 1:
+    /// +2^-22) are exact, so it ends on 1 + 3·2^-23.
     #[test]
     fn the_vector_walk_gives_a_lane_eight_consecutive_values_and_the_f32_walk_does_not() {
         let tiny = 2.0f32.powi(-24);

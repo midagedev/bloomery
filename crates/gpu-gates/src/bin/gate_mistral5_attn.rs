@@ -1415,7 +1415,7 @@ mod gate {
         let kn = Kern {
             ix: IndexerFp8Kernels::load(gpu.context(), NIH, NID)?,
             fl: FlashGqaKernels::load(gpu.context())?,
-            q8: Q8F32Kernels::load(gpu.context())?,
+            q8: Q8F32Kernels::load(gpu.context(), gpu.fault_word())?,
             elem: ElemKernels::load(gpu.context(), gpu.fault_word())?,
             f16: FlashKernels::load(gpu.context())?,
         };

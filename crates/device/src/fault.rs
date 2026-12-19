@@ -175,6 +175,11 @@ pub enum FaultSite {
     /// non-finite input, a state that stopped being finite, or a grouped
     /// norm whose mean square is not finite.
     Mamba2Scan = 28,
+    /// A BF16 vector-walk gemv (`bf16_gemv_1col_vec`, `bf16_gemv_mcol_vec`,
+    /// `bf16_gemv_ids_vec`) was handed an activation with no 16-byte vector
+    /// view: its base is not 16-byte aligned. The launcher checks that base,
+    /// so a raise means a launch that bypassed it; the outputs are NaN.
+    VectorView = 29,
 }
 
 // A site is one bit of a u32 mask, and no site's code is 0, so a raise never
@@ -238,6 +243,7 @@ impl FaultSite {
         FaultSite::CandMask,
         FaultSite::KvQuant,
         FaultSite::Mamba2Scan,
+        FaultSite::VectorView,
     ];
 
     /// The site's name as an error prints it.
@@ -269,6 +275,7 @@ impl FaultSite {
             FaultSite::CandMask => "cand_mask",
             FaultSite::KvQuant => "kv_quant",
             FaultSite::Mamba2Scan => "mamba2_scan",
+            FaultSite::VectorView => "vector_view",
         }
     }
 
@@ -334,6 +341,9 @@ impl FaultSite {
                 "a Mamba-2 step output not finite: a non-finite input, a scan state no longer \
                  finite, or a grouped norm whose mean square is not finite"
             }
+            FaultSite::VectorView => {
+                "an activation with no 16-byte vector view handed to a BF16 vector-walk gemv"
+            }
         }
     }
 
@@ -367,6 +377,7 @@ impl FaultSite {
             26 => FaultSite::CandMask,
             27 => FaultSite::KvQuant,
             28 => FaultSite::Mamba2Scan,
+            29 => FaultSite::VectorView,
             _ => return None,
         })
     }

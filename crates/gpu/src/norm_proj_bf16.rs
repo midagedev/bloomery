@@ -4,7 +4,7 @@
 //! word, `k / 2` words a row) and the three F32 sites (`sink`, `kt`, `vt`) as there. Each
 //! output is bit for bit what `rms_norm` followed by the site's own gemv (`bf16_gemv`,
 //! `f32_gemv`) writes. A BF16 gemv has two walks, and the dispatch
-//! (`Q8F32Kernels::enqueue_bf16_gemv`) picks one a launch by [`bf16_vec_ok`]: the vector walk
+//! (`Q8F32Kernels::enqueue_bf16_gemv`) picks one a launch by [`bf16_vec_walk`]: the vector walk
 //! ([`bf16_vec_lane_partial_1col`], [`bf16_vec_lane_partials`]) where the row width is a
 //! multiple of 256 and the words are 16-byte aligned, else the F32 row walk. The host reads
 //! the same rule a launch, one bit a BF16 site in the `bf16_vec` word, and each warp walks its
@@ -27,7 +27,7 @@
 use crate::elem::{RMS_THREADS, RMS_WARPS, rms_scale_checked, rms_warp_tree};
 use crate::fault::FaultSink;
 use crate::q8f32::{
-    Bf16Words, bf16_vec_lane_partial_1col, bf16_vec_lane_partials, bf16_vec_ok,
+    Bf16Words, bf16_vec_lane_partial_1col, bf16_vec_lane_partials, bf16_vec_walk,
     f32_lane_partial_1col, f32_lane_partials, gemv_lane_sums,
 };
 use crate::{DeviceTensor, GpuError, launch_u32};
@@ -235,7 +235,7 @@ mod norm_proj_bf16_kernels {
         // SAFETY: (every arm) row < the site's rows (the block's rows are the site's, ROWS |
         // rows) puts the row's values inside its words or rows by the contract, xs holds k values
         // (16-byte aligned, its shared array's), k a multiple of 32 (host-checked) and of 256
-        // where a `bf16_vec` bit is set (`bf16_vec_ok`, which also checks the words'
+        // where a `bf16_vec` bit is set (`bf16_vec_walk`, which also checks the words'
         // alignment), lane < 32.
         let s = warp::reduce_sum_f32(unsafe {
             if site < 5 {
@@ -435,7 +435,7 @@ mod norm_proj_bf16_kernels {
         let row = (blk - first) * ROWS + tid / 32;
         // SAFETY: (every arm) row < the site's rows puts the row's values inside its words or
         // rows by the contract, xs holds m · k values (16-byte aligned, its shared array's), k a
-        // multiple of 32 (host-checked) and of 256 where a `bf16_vec` bit is set (`bf16_vec_ok`,
+        // multiple of 32 (host-checked) and of 256 where a `bf16_vec` bit is set (`bf16_vec_walk`,
         // which also checks the words' alignment), m in 1..=4 and lane < 32.
         let partials = unsafe {
             if site < 5 {
@@ -639,13 +639,13 @@ impl NormProjBf16Kernels {
             crate::norm_proj::F32Site { w: w_vt, y: y_vt },
         ) = (sink, kt, vt);
         // One bit a BF16 site: the site's words are read on the vector walk, as the unfused gemv's
-        // dispatch decides it (`bf16_vec_ok`; the normed row is the block's shared array, which
-        // is 16-byte aligned).
+        // dispatch decides it (`bf16_vec_walk`; the normed row is the block's shared array, which
+        // is 16-byte aligned: address 0 stands for its base).
         let bf16_vec = [sq.w, sk.w, sv.w, sr.w, sg.w]
             .iter()
             .enumerate()
             .fold(0u32, |mask, (i, w)| {
-                mask | (u32::from(bf16_vec_ok(k, w.buf().cu_deviceptr())) << i)
+                mask | (u32::from(bf16_vec_walk(k, w.buf().cu_deviceptr(), 0)) << i)
             });
         let cfg = LaunchConfig1D::new(u("grid", blocks)?, THREADS as u32, 0);
         macro_rules! launch {
@@ -878,7 +878,7 @@ mod tests {
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
     fn hw_norm_proj_bf16_is_the_norm_then_the_gemv() {
-        assert!(bf16_vec_ok(2304, 0));
+        assert!(bf16_vec_walk(2304, 0, 0));
         norm_proj_bf16_is_the_norm_then_the_gemv(2304);
     }
 
@@ -887,7 +887,7 @@ mod tests {
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
     fn hw_norm_proj_bf16_on_the_row_walk_is_the_norm_then_the_gemv() {
-        assert!(!bf16_vec_ok(2272, 0));
+        assert!(!bf16_vec_walk(2272, 0, 0));
         norm_proj_bf16_is_the_norm_then_the_gemv(2272);
     }
 }

@@ -19,7 +19,13 @@
 //!   `256s + 8L + j` of each step `s`, one fused multiply-add each in increasing `j`, the
 //!   steps in increasing `s`, then the warp butterfly), every other row and the tile the F32
 //!   walk (`card::f32_dot`: lane `L` the values `32i + L` in increasing `i`, the same fused
-//!   multiply-adds, the same butterfly). No clause holds one launch's outputs to another's.
+//!   multiply-adds, the same butterfly). A clause holds two launches' outputs to one another only
+//!   where both take one walk: `ids.full` (the row list against the full gemv), `by_name` (the
+//!   m-column gemv against its columns alone, the wide GEMM against its rows alone) and
+//!   `graph.bits` (a replay against the eager launch). A launch on another walk than its want
+//!   prints FAIL on its `entry` clause and the run goes on to its summary: the walk's rule is
+//!   read from the entry and the width (`walk_rule`), so no host rule is asked for a width it
+//!   refuses by panic.
 //!
 //! 1. site: projection shapes (8,192 × 2,560, 2,560 × 4,096 and
 //!    1,024 × 128), plus a 19 × 128 tail, through `site::gemv` at every
@@ -147,7 +153,7 @@ mod gate {
     /// Columns of the wide tile.
     const WIDE: usize = 64;
     /// The head's and the embedding's rows and width: a row count off the
-    /// gemv's eight rows a block.
+    /// gemvs' blocks of eight rows (four rows for the `_vec` entries).
     const VOCAB: usize = 4099;
     const HIDDEN: usize = 2560;
     const HEAD: &str = bloomery_gpu::weights::HEAD_TENSOR;
@@ -191,10 +197,13 @@ mod gate {
         }
     }
 
-    /// The host rule of the walk a launch of `entry` takes: the vector walk's for a `_vec` entry,
-    /// the F32 lane walk's for every other (an entry that is none is held to its want by name).
-    fn walk_rule(entry: Option<&str>) -> Dot {
-        if entry.is_some_and(|e| e.ends_with("_vec")) {
+    /// The host rule of the walk a launch of `entry` over rows of `k` values takes: the vector
+    /// walk's for a `_vec` entry at a width it is defined at (a positive multiple of 256), the F32
+    /// lane walk's for every other. An entry on the wrong walk is held to its want by name
+    /// (`entry_clause`), so a `_vec` entry at another width reads the F32 rule here and its bits
+    /// FAIL there; `bf16_vec_dot` is never asked for a width it panics on.
+    fn walk_rule(entry: Option<&str>, k: usize) -> Dot {
+        if entry.is_some_and(|e| e.ends_with("_vec")) && k > 0 && k.is_multiple_of(256) {
             bf16_vec_dot
         } else {
             f32_dot
@@ -550,7 +559,7 @@ mod gate {
             let dot: Dot = if m == WIDE {
                 f32_dot
             } else {
-                walk_rule(entry.as_deref())
+                walk_rule(entry.as_deref(), k)
             };
             let rule = |r: usize, c: usize| dot(&wf[r], &x[c * k..][..k]);
             if m != WIDE {
@@ -565,7 +574,7 @@ mod gate {
             {
                 // PIN(2026-12-19): `f32.bits` and `tile.bits` held the BF16 site's outputs equal
                 // to another launch's. A BF16 gemv over rows of a multiple of 256 values walks
-                // the vector order (`bf16_vec_ok`, `site.entry` names the launch), the F32 site
+                // the vector order (`bf16_vec_walk`, `site.entry` names the launch), the F32 site
                 // and the tile the F32 lane order, so those two outputs are different sums of
                 // the same terms and no longer equal to one another. Each launch is held to its
                 // own host rule instead: the BF16 site to the rule of the walk it took
@@ -689,7 +698,7 @@ mod gate {
             "f32_gemv"
         };
         let entry_ok = entry_clause(tag, &format!("join.entry {shown}"), entry.as_deref(), want);
-        let dot = walk_rule(entry.as_deref());
+        let dot = walk_rule(entry.as_deref(), k);
         let rule = |r: usize, c: usize| dot(&wf[r], &x[c * k..][..k]);
         let joined = check((tag, "join"), &shown, (&y, &x, k), wf, &|at| (at, 0), &rule);
         let part = (JOIN[0].1, JOIN[1].1);
@@ -797,7 +806,7 @@ mod gate {
                         gemv.as_deref(),
                         gemv_entry(HIDDEN, m),
                     );
-                    walk_rule(gemv.as_deref())
+                    walk_rule(gemv.as_deref(), HIDDEN)
                 }
             };
             head.enqueue(gpu, w)?;
@@ -863,7 +872,7 @@ mod gate {
             let same = (0..ids.len() * m)
                 .all(|at| y[at].to_bits() == full[ids[at / m] as usize * m + at % m].to_bits());
             let fault = gpu.take_fault()?;
-            let dot = walk_rule(entry.as_deref());
+            let dot = walk_rule(entry.as_deref(), k);
             let rule = |r: usize, c: usize| dot(&wf[r], &x[c * k..][..k]);
             let listed = |at: usize| (ids[at / m] as usize, at % m);
             let tag = format!("rows={} k={k} m={m}", ids.len());

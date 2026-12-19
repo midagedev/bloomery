@@ -20,7 +20,10 @@
 //!   token-major past it, bit for bit equal on a column), FP8_B128
 //!   (`GgmlType::FP8_B128`) the same walk's FP8_B128 entries
 //!   (`fp8_b128_gemv`, `fp8_b128_gemv_mcol`). BF16 uses `bf16_gemv`
-//!   token-major over widened words, bit for bit the F32 entries.
+//!   token-major over widened words: bit for bit the F32 entries where it runs the row
+//!   walk, and, where `k` is a multiple of 256 and the words and the activation are 16-byte
+//!   aligned, the vector walk (`bf16_gemv_1col_vec`, `bf16_gemv_mcol_vec`), the same terms in
+//!   another order, within rounding of them.
 //!   A K-quant site's gemv is [`kgemv`]. A Q5_0 site's is [`blocks32_gemv`]. An
 //!   NVFP4 site's is [`kgemv`] at a width of whole q8_1 super-blocks of 256
 //!   values and [`nvfp4_sel32_gemv`] at another ([`reads_at`]).

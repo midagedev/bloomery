@@ -55,6 +55,10 @@ generate_ds41 short_conv            0 0
 generate_ds41 bf16_cols 0 0
 generate_ds41 bf16_gemv 0 0
 generate_ds41 bf16_gemv_ids 0 0
+# PIN(2026-12-19): bf16_gemv_1col_vec, bf16_gemv_ids_vec and bf16_gemv_mcol_vec, the BF16 gemv's vector walk (crates/gpu/src/q8f32.rs), spill 0 measured by the ws ptxas 13.3.73 scan at sm_121a (`ptx-scan.sh --no-jit generate_ds41`, tree bb11783df plus this round's edits); jit_local 0 [derived: the scan shows regs 42, 64 and 72, ld.local 0 and st.local 0, and the same entries read jit_local 0 in tools/ref/ptx-shapes/sm_120a-cc12.0.tsv], not measured at cc 12.1 until a scan with the driver JIT on that capability runs.
+generate_ds41 bf16_gemv_1col_vec 0 0
+generate_ds41 bf16_gemv_ids_vec 0 0
+generate_ds41 bf16_gemv_mcol_vec 0 0
 generate_ds41 bf16_mma_cols_gemm 0 0
 generate_ds41 bf16_mma_cols_gemm_bf16 0 0
 # PIN(2026-10-25): formed BF16 norm-gate spill and GB10 JIT local measured with ptxas 13.3.73, driver 595.84, sm_121a.

@@ -3142,7 +3142,7 @@ impl Gpu {
             row_prefetch: row_prefetch(&ctx)?,
             q4k_sel: q4k_sel::Q4kSelKernels::load(&ctx, &fault)?,
             q5: q5::Q5Kernels::load(&ctx, &fault)?,
-            q8f32: q8f32::Q8F32Kernels::load(&ctx)?,
+            q8f32: q8f32::Q8F32Kernels::load(&ctx, &fault)?,
             elem: elem::ElemKernels::load(&ctx, &fault)?,
             flash: flash::FlashKernels::load(&ctx)?,
             router: router::RouterKernels::load(&ctx)?,
