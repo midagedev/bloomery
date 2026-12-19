@@ -102,6 +102,12 @@ NV = 36 / 64  # NVFP4 bytes a value: a 64-value block is 36 bytes
 def weight_bytes(n, gx):
     # The Glimmer NVFP4 shapes (hidden 6656, ffn 19968, q and gate 4096 rows, k and v 256, vocab 202048); the gemv takes eight
     # rows a block, the FP4 mma 128.
+    if n == "nvfp4_gate_up_silu":
+        # Four gate rows and the four up rows of their indices a block: two tensors of gx * 4 rows.
+        return 2 * gx * 4 * 6656 * NV if gx * 4 == 19968 else None
+    if n == "nvfp4_gemv1_quad":
+        # q, out gate, k and v of one layer: 4096 + 4096 + 256 + 256 rows of 6656 values, 512 + 512 + 32 + 32 blocks.
+        return 8704 * 6656 * NV if gx == 1088 else None
     if n.startswith("nvfp4_gemv"):
         rows = gx * 8
         k = {19968: 6656, 6656: 19968, 202048: 6656}.get(rows)

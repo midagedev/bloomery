@@ -1,0 +1,36 @@
+# G3d's A/B (kind ab): Glimmer's one-column decode step with the glue and gemv entries of this tree (rms_norm_narrow and gated_join_narrow, nvfp4_gemv1, the
+# fused nvfp4_gate_up_silu with one quantize of the FFN's row) against 4dbba5773's binary, the same sources less those. Decomposition, from g3c's nsys of
+# 4dbba5773 (91 replays, kernel sum 11,983 us, first-start to last-end 12,192, served 12.16 ms a token = 82.23 tok/s at depth 128, 12.30 ms at 4096):
+#   W1 norm/join narrow    -300 us (-150..-450): 2 x 4.01 + 2 x 4.36 us a layer of one-block rows whose apply loop took ~7 serial cold round trips -> ~3 (ptxas
+#                          issues 31 of 56 / 28 of 112 loads before the first wait, 49 / 85 before the barrier and 7 / 27 after it)
+#   W2 one-column gemv     -850 us (-400..-1000): k/v 6.06 -> ~3.3 (-290), down grid 832 = 1.22 waves at 4 blocks/SM -> 1 wave at 5 (-245), q/gate -100, o -55
+#   W3 gate|up|silu fused  -150 us (-100..-350): one launch and one quantize less (~115 us), the rest only if the pair's blocks read faster (its loop has the old
+#                          entry's cadence, 2 of 44 loads before the first wait)
+# Sum -0.65..-1.8 ms of 12.16: 11.51..10.36 ms = +5.6..+17.4 %, centre -0.9..-1.3 ms = +8..+12 %; at depth 4096 (12.30 ms; flash grows ~0.1 ms, none of the
+# levers moves it) the same -ms is +5.5..+17 %. The prompt pass: norm/join narrow take at most 16 rows a launch, gemv1 and the fused entry one column, so a
+# prompt chunk of more than 16 columns runs the base's kernels (0 %) and a chunk of 8 gains the norm/join term alone: the prompt rate is read beside the decode
+# rate, predicted 0..+3 %, a drop past -1 % is a regression. One serial stream: every term is on the critical path (HBM busy 152 us of ~210 a layer, the rest ramp, tail and glue
+# the levers cut), so the sum is the wall, not a max. Bits: each new entry equals the one it replaces value for value (the hw tests in mxfp4.rs and elem.rs and
+# gate_nvfp4's host-rule clauses; gate-gpu-glimmer-body's pass_is_steps clauses read the tap rows of the one-column steps equal to the multi-column pass), which
+# is what holds the tokens equal: this run reads tok/s and does not compare ids (depth-serve prints none).
+# Ruler: base arm sd 0.09 % a run at depth 128 (the g3c route card's sitting); at 4 rounds the paired half-interval is 0.156 % (card.py), the band's lower edge 45x it.
+kind: ab
+question: does the fused glue plus the one-column NVFP4 entries shorten Glimmer's decode step from 12.16 ms to the ~10.4..11.5 ms the paper gives, serve seat,
+  graph replay, depth 128 and 4096?
+term: decode tok/s @ n=128 (timings.predicted_per_second), depth 128 and 4096, RTX 5090 600 W, NVFP4 folder (/models/Muse-Glimmer-1.5-30B-NVFP4), greedy, no draft,
+  graph steps, serving-default ctx; changed arm = this tree's bloomery-serve, base arm = 4dbba5773's bloomery-serve (~/repo/bloomery-g3d-base)
+unit: %
+predict: 5.5..17
+rounds: 4
+sd: 0.09 % docs/cards/glimmer-g3c-route.card, AFTER THE RUN: the base arm's run-to-run sd at depth 128 over four rounds (0.07 % the changed arm)
+condition: the lease held with this card and the 5090 empty before and after (the witness block's gpu-apps line records ComfyUI and any other compute process;
+  a row read as [other-busy] is not judged), the witness block opens with the card name and power limit and the Xid count is unchanged, /proc/pressure/io quiet
+  at start and end, both arms' servers print graph_nodes (base 1152; changed 52 x 19 + 8 = 996, printed and read), every request answers http 200 with
+  predicted_n 128 at temperature 0, the base arm reads inside g3c's band (82.23 tok/s at 128, 81.28 at 4096, +-1 %), else the effect is read against that
+  arm, the prompt rate of the two arms is read beside the decode rate (predicted 0..+3 %); the rounds' order rotates
+decide-in: 5.5 to 17 %: the levers are the term; keep them and take the nsys of the changed binary (docs/cards/glimmer-g3d-nsys.card) for the residue; the
+  attention-side fusions (norm + quantize, gated_join + the next norm, the q|gate|k|v grouping) wait for g5b's attention_h128.rs
+decide-below: under 5.5 %: read the nsys table of the changed binary per kernel against the base table; the lever whose rows did not move is the miss (bench
+  `*_gemvw_m1` against `*_gemv_m1` per site isolates W2); keep the levers that moved, revert the one that did not
+decide-above: over 17 %: the base arm read slow or a launch gap closed with the fused node (996 nodes against 1152); check the base arm's band and the nsys
+  first-start to last-end against the kernel sum before trusting the paper

@@ -701,6 +701,12 @@ generate_ds41   scale_rows                               0           0
 generate_ds41   gain_rms_norm                            0           0
 # PIN(2026-12-05): gated_join and gated_join_sum (crates/gpu/src/elem.rs), the gated residual join fused with its norm: 0/0 [derived: the rms_norm shape (one block a row, a per-thread stride loop, one 8-float shared array, no local array), measured spill 0 on sm_120a (38 registers); not measured on this arch until a scan on it runs].
 generate_ds41   gated_join                               0           0
+# PIN(2026-12-19): nvfp4_gemv1, nvfp4_gemv1_quad, nvfp4_gate_up_silu (crates/gpu/src/mxfp4.rs), rms_norm_narrow and gated_join_narrow (crates/gpu/src/elem.rs) at 0/0 [derived from the sm_120a reading (0 stack frame, 0 spill; the bodies hold no local array: named scalars only) until a scan on this table's arch and capability].
+generate_ds41   nvfp4_gemv1                               0           0
+generate_ds41   nvfp4_gemv1_quad                               0           0
+generate_ds41   nvfp4_gate_up_silu                               0           0
+generate_ds41   rms_norm_narrow                               0           0
+generate_ds41   gated_join_narrow                               0           0
 generate_ds41   gated_join_sum                           0           0
 generate_ds41   sigmoid_16_8_router                      0           0
 generate_ds41   sigmoid_16_8_router_pick                 0           0

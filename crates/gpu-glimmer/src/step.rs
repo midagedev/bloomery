@@ -174,20 +174,25 @@ impl Fixed<'_> {
         let f32 = size_of::<f32>();
         {
             let Bufs { s, f, .. } = &mut *walk.b;
-            let mut c0 = 0;
-            while c0 < m {
-                let c = (m - c0).min(BY_NAME_COLS);
-                let xw = Window::<f32>::of(&s.xn, c0 * hidden * f32, c * hidden)?;
-                let mut gw = WindowMut::<f32>::of_mut(&mut f.g, c0 * ff * f32, c * ff)?;
+            if m == 1 && walk.by.gate_up_fused(self.w, gate, up) {
                 walk.by
-                    .gemv(gpu, kernels, (self.w, gate), l, &xw, c, Out::whole(&mut gw))?;
-                let mut uw = WindowMut::<f32>::of_mut(&mut f.u, c0 * ff * f32, c * ff)?;
-                walk.by
-                    .gemv(gpu, kernels, (self.w, up), l, &xw, c, Out::whole(&mut uw))?;
-                c0 += c;
+                    .gate_up_swiglu(gpu, kernels.0, (self.w, gate, up), l, &s.xn, &mut f.glu)?;
+            } else {
+                let mut c0 = 0;
+                while c0 < m {
+                    let c = (m - c0).min(BY_NAME_COLS);
+                    let xw = Window::<f32>::of(&s.xn, c0 * hidden * f32, c * hidden)?;
+                    let mut gw = WindowMut::<f32>::of_mut(&mut f.g, c0 * ff * f32, c * ff)?;
+                    walk.by
+                        .gemv(gpu, kernels, (self.w, gate), l, &xw, c, Out::whole(&mut gw))?;
+                    let mut uw = WindowMut::<f32>::of_mut(&mut f.u, c0 * ff * f32, c * ff)?;
+                    walk.by
+                        .gemv(gpu, kernels, (self.w, up), l, &xw, c, Out::whole(&mut uw))?;
+                    c0 += c;
+                }
+                gpu.elem()
+                    .enqueue_swiglu(stream, &f.g, &f.u, m * ff, &mut f.glu)?;
             }
-            gpu.elem()
-                .enqueue_swiglu(stream, &f.g, &f.u, m * ff, &mut f.glu)?;
             let mut c0 = 0;
             while c0 < m {
                 let c = (m - c0).min(BY_NAME_COLS);

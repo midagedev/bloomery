@@ -1,0 +1,36 @@
+# G3d's second A/B (kind ab): the one-column attention projections of a Glimmer layer, q, the output gate, k and v, as ONE launch (`nvfp4_gemv1_quad`,
+# crates/gpu/src/mxfp4.rs; wired in attention_h128.rs's enqueue_qkv through site::kgemv_quad_on) in place of their four launches (`nvfp4_gemv1`).
+# Measured by nsys of this round's first change (docs/cards/glimmer-g3d-nsys.card, 91 replays, sitting of 2026-12-19): q 10.53 us and out gate 10.53 us (512 blocks
+# each, 15.3 MB each: 1,456 GB/s), k 4.37 us and v 4.37 us (32 blocks, 0.96 MB each: 219 GB/s, a launch's latency, not a rate): 29.80 us a layer in four launches.
+# One launch reads the four tensors' 32.6 MB in one wave-and-a-bit of 1,088 blocks at the rate the big two already read (1.55..1.66 TB/s) with the small two's blocks
+# in their waves: 19.6..21.0 us + ~1 us of ramp = ~21..22 us, [derived] -7.8..-8.8 us a layer, -405..-460 us a step, and three launches less a layer
+# (996 nodes -> 840 = 52 x 16 + 8) at the 0.18 us a gap the trace measured (-28 us). The band is wider on both sides than that arithmetic: -250 us (the small
+# tensors' blocks do not hide behind the big ones' and the launch takes 25 us) to -520 us (21 us at the roof). Against the 10.935 ms step (91.45 tok/s at depth 128,
+# the first A/B's changed arm) that is +2.4..+5.0 %, centre +4.0 % (95.1 tok/s). The arms of this run are the first A/B's (4dbba5773 and this tree), so the quad is read
+# through the common base: the first sitting gave +11.13 % at depth 128 and +11.11 % at 4096 for the tree before the quad (docs/cards/glimmer-g3d-ab.card), and
+# 1.1113 x (1.024 .. 1.050) - 1 = +13.8..+16.7 % is the band against 4dbba5773 now. The value of every row is the one-column gemv's bit for bit (the hw test of mxfp4.rs
+# against the column-loop entry, and gate-gpu-glimmer-body's pass_is_steps clauses), so the tokens are the same and this run reads tok/s.
+# Resource timeline of the unit: HBM busy 20 us of 21 (the bytes), SMs the same warps, PCIe 0, host 0 (the graph holds it); one serial stream, the wall the sum.
+# Ruler: sd 0.09 % (the g3c route card's sitting; 0.05..0.16 % in the first g3d A/B), h = 0.156 % at 4 rounds; the band's lower edge sits 2.7 points above the first
+# sitting's +11.13 %, 17x h.
+kind: ab
+question: does one launch for q, the output gate, k and v take Glimmer's decode step from 10.94 ms to ~10.5 ms (+13.8..+16.7 % against 4dbba5773), serve seat, graph
+  replay, depth 128 and 4096?
+term: decode tok/s @ n=128 (timings.predicted_per_second), depth 128 and 4096, RTX 5090 600 W, NVFP4 folder (/models/Muse-Glimmer-1.5-30B-NVFP4), greedy, no draft,
+  graph steps, serving-default ctx; base arm = 4dbba5773's bloomery-serve (~/repo/bloomery-g3d-base, sha 797925c00046), changed arm = ~/repo/bloomery-g3d (this tree with the
+  quad)
+unit: %
+predict: 13.8..16.7
+rounds: 4
+sd: 0.09 % docs/cards/glimmer-g3c-route.card, AFTER THE RUN: the base arm's run-to-run sd at depth 128 over four rounds (0.07 % the changed arm)
+condition: the lease held with this card and the 5090 empty before and after (the witness block's gpu-apps line records ComfyUI and any other compute process; a row
+  read as [other-busy] is not judged), the witness block opens with the card name and power limit and the Xid count is unchanged, /proc/pressure/io quiet at start and
+  end, the base arm reads inside the first sitting's band (82.29 tok/s at 128, 81.30 at 4096, +-1 %), the changed arm's load line prints graph_nodes 840 and the base
+  arm's 1152 (read), every request answers http 200 with predicted_n 128 at temperature 0, the prompt rate of the two arms is read beside the decode rate (predicted 0 %:
+  the quad is a one-column entry); the rounds' order rotates
+decide-in: 13.8 to 16.7 %: the quad carries the unit (+2.4..+5.0 % beyond the first sitting's +11.1 %); keep it and take the nsys of the changed binary
+  (docs/cards/glimmer-g3d-nsys-quad.card) for the next residue
+decide-below: under 13.8 %: read the nsys table of the changed binary: the quad's mean against 21..22 us; if it reads above 25 us the small tensors' blocks are not
+  riding in the big ones' waves (the grid order q, gate, k, v puts them last: try k, v first), if it reads 21..22 the launch gaps were already hidden and the gain is only
+  the bytes' ramp
+decide-above: over 16.7 %: the base arm read slow or the four launches' ramps cost more than the trace's 29.8 us said; check the base arm's band first

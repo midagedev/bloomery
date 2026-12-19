@@ -697,6 +697,32 @@ impl Binding {
             arms,
             ..
         } = s;
+        // q, out gate, k and v of a one-column layer, all NVFP4: one launch over the four tensors'
+        // rows (`site::kgemv_quad_on`, each value the one-column gemv's bit for bit). The arm
+        // counters count the four projections it replaces.
+        if let (Some(n), Some(g), Some(sg)) = (n.as_ref(), self.gate.as_ref(), sg.as_mut())
+            && [&self.q, g, &self.k, &self.v].into_iter().all(gemv)
+            && site::kgemv_quad_fits([self.q.ty, g.ty, self.k.ty, self.v.ty])
+        {
+            if let Some(c) = crate::imatrix::collector() {
+                for p in [&self.q, g, &self.k, &self.v] {
+                    c.feed_dense(gpu, &p.name, xn, (1, p.k))?;
+                }
+            }
+            arms.gemv += 4;
+            return site::kgemv_quad_on(
+                gpu.stream(),
+                &k.kgemv,
+                [
+                    (self.q.ty, w, &self.q.name),
+                    (g.ty, w, &g.name),
+                    (self.k.ty, w, &self.k.name),
+                    (self.v.ty, w, &self.v.name),
+                ],
+                &n.input,
+                [q, sg, sk, v],
+            );
+        }
         for (p, y) in [
             (Some(&self.q), Some(q)),
             (Some(&self.k), Some(sk)),

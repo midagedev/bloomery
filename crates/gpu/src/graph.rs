@@ -1352,6 +1352,28 @@ pub struct KernelNode {
     pub words: Vec<u64>,
 }
 
+/// The shape-chosen variants of one computation, each with the entry it equals bit for bit:
+/// `enqueue_rms_norm` takes `rms_norm_narrow` for a narrow row, `enqueue_gated_join`
+/// `gated_join_narrow`, `Nvfp4Kernels::enqueue_gemv` `nvfp4_gemv1` at one column.
+pub const KERNEL_VARIANTS: [(&str, &str); 3] = [
+    ("rms_norm_narrow", "rms_norm"),
+    ("gated_join_narrow", "gated_join"),
+    ("nvfp4_gemv1", "nvfp4_gemv"),
+];
+
+impl KernelNode {
+    /// The entry a census counts this launch under: a variant in [`KERNEL_VARIANTS`] counts as the
+    /// entry it equals bit for bit, so a census asserts on what the step computes, not on which
+    /// variant its shape took (the gates print the split beside the count).
+    #[must_use]
+    pub fn family(&self) -> &str {
+        KERNEL_VARIANTS
+            .iter()
+            .find(|(variant, _)| *variant == self.name)
+            .map_or(self.name.as_str(), |(_, family)| family)
+    }
+}
+
 impl Drop for Graph {
     fn drop(&mut self) {
         // Destroyed under the context it was captured in; an error is kept on
@@ -1373,7 +1395,8 @@ impl Drop for Graph {
 #[cfg(test)]
 mod tests {
     use super::{
-        Branch, FLAG_WAIT_OPS, Graph, HostFlags, StagedRows, capturing, cu, in_place_flags,
+        Branch, FLAG_WAIT_OPS, Graph, HostFlags, KernelNode, StagedRows, capturing, cu,
+        in_place_flags,
     };
     use crate::DeviceBufferRaw;
     use crate::{DeviceTensor, Gpu, GpuError, Q8Act, capsync};
@@ -1382,6 +1405,29 @@ mod tests {
     use std::panic::AssertUnwindSafe;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    /// A census counts the one-column and narrow variants under the entry they equal bit for bit,
+    /// and every other entry under its own name. Mutant: `nvfp4_gemv1` listed as itself.
+    #[test]
+    fn a_shape_chosen_variant_counts_as_its_family() {
+        let node = |name: &str| KernelNode {
+            name: name.to_string(),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            words: Vec::new(),
+        };
+        for (name, family) in [
+            ("rms_norm_narrow", "rms_norm"),
+            ("gated_join_narrow", "gated_join"),
+            ("nvfp4_gemv1", "nvfp4_gemv"),
+            ("rms_norm", "rms_norm"),
+            ("nvfp4_gemv", "nvfp4_gemv"),
+            ("nvfp4_gate_up_silu", "nvfp4_gate_up_silu"),
+            ("gated_join_sum", "gated_join_sum"),
+        ] {
+            assert_eq!(node(name).family(), family, "{name}");
+        }
+    }
 
     /// Memory the card and the CPU both read is write-combined on an
     /// integrated device alone: on a card across PCIe the CPU's reads of

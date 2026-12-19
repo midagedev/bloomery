@@ -433,13 +433,62 @@ pub fn same(a: &Run, b: &Run) -> bool {
             .all(|(x, y)| bits_equal(x, y))
 }
 
-/// The kernel entries of `nodes` with their counts.
+/// The kernel entries of `nodes` with their counts, each launch under its
+/// [`bloomery_gpu::KernelNode::family`]: a census names what the step computes, so a
+/// norm that took its narrow variant is a `rms_norm`.
+///
+/// PIN(2026-12-19): the census counted `k.name`; `enqueue_rms_norm` now takes `rms_norm_narrow`
+/// for a row of at most 7,168 values (bit for bit the entry it replaces, the hw tests in
+/// `elem.rs`), and `gate_mistrallarge4_e2e`'s structure clause went red on it: `rms_norm=0/6
+/// ... unlisted=1/0 [rms_norm_narrow=6] span=169/169 FAIL`, the red line this alias is FAIL-first
+/// against (it reads `rms_norm=6/6 ... span=169/169 PASS` with it). No band moved: every count
+/// the censuses derive is unchanged. The cost is that no census tells which variant ran; the
+/// variant's own gates (`gate-gpu-lib`'s hw tests, `gate-ptx-spill`) and nsys do.
 pub fn histogram(nodes: &[bloomery_gpu::NodeInfo]) -> std::collections::BTreeMap<String, usize> {
     let mut h = std::collections::BTreeMap::new();
     for k in nodes.iter().filter_map(|n| n.kernel.as_ref()) {
-        *h.entry(k.name.clone()).or_insert(0) += 1;
+        *h.entry(k.family().to_string()).or_insert(0) += 1;
     }
     h
+}
+
+/// The split [`histogram`] folds away, one entry a family that a variant of [`bloomery_gpu::KERNEL_VARIANTS`]
+/// or the family's own entry launched: `rms_norm=6 [rms_norm_narrow 6, base 0]`, the family's count
+/// then each variant's and the base entry's. Empty when the step launched none of them.
+pub fn variants(nodes: &[bloomery_gpu::NodeInfo]) -> String {
+    let count = |name: &str| {
+        nodes
+            .iter()
+            .filter_map(|n| n.kernel.as_ref())
+            .filter(|k| k.name == name)
+            .count()
+    };
+    let mut families: Vec<&str> = bloomery_gpu::KERNEL_VARIANTS
+        .iter()
+        .map(|(_, f)| *f)
+        .collect();
+    families.dedup();
+    families
+        .into_iter()
+        .filter_map(|family| {
+            let parts: Vec<(&str, usize)> = bloomery_gpu::KERNEL_VARIANTS
+                .iter()
+                .filter(|(_, f)| *f == family)
+                .map(|(v, _)| (*v, count(v)))
+                .collect();
+            let base = count(family);
+            let total = base + parts.iter().map(|(_, n)| n).sum::<usize>();
+            (total > 0).then(|| {
+                let split: Vec<String> = parts
+                    .iter()
+                    .map(|(v, n)| format!("{v} {n}"))
+                    .chain([format!("base {base}")])
+                    .collect();
+                format!("{family}={total} [{}]", split.join(", "))
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The ids of the `k` largest values, largest first, lower id first on a tie.

@@ -83,7 +83,8 @@ mod e2e;
 #[cfg(feature = "gpu")]
 mod gate {
     use crate::e2e::{
-        Run, cosine, feed, finite, fresh, histogram, max_delta, or_fault, same, top_ids, walk,
+        Run, cosine, feed, finite, fresh, histogram, max_delta, or_fault, same, top_ids, variants,
+        walk,
     };
     use bloomery_gpu::arch::nemotron_h::PASS_ROWS;
     use bloomery_gpu::model::StepMode;
@@ -192,6 +193,7 @@ mod gate {
         let nodes = m.capture_step()?;
         let list = m.step_graph_nodes()?;
         let hist = histogram(&list);
+        println!("structure: variants {}", variants(&list));
         let ([host], _) = count_kinds(&list, [sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_HOST]);
         let kinds = |k: Kind| case.hp.kinds.iter().filter(|&&x| x == k).count();
         let (mamba, attn, mlp) = (kinds(Kind::Mamba), kinds(Kind::Attention), kinds(Kind::Mlp));

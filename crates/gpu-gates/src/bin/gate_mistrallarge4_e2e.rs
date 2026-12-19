@@ -171,7 +171,7 @@ mod gate_card;
 mod gate {
     use crate::e2e::{
         argmax, cosine, feed, finite, fresh, histogram, ik_last, or_fault, outcome, refused_by,
-        same, tap_at, walk,
+        same, tap_at, variants, walk,
     };
     use crate::gate_card;
     use bloomery_gpu::GpuModel;
@@ -1758,6 +1758,7 @@ mod gate {
             .collect::<Vec<_>>()
             .join(" ");
         println!("structure: kernel entries {kernels}");
+        println!("structure: variants {}", variants(&list));
         Ok(pass)
     }
 
