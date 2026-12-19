@@ -1,0 +1,23 @@
+# Round g5d: the tensor-core 8-column products with their weight loads one step ahead. The g5d-mma probe read them
+# latency-bound: no spill, 100 registers, 2 blocks (16 warps) an SM, and a step of ~3.5..4.6 us (NVFP4) or an
+# iteration of ~2.5 us (Q4_K) where a DRAM round trip is ~1 us: the NVFP4 tile loaded each unit after the previous
+# unit's mma (the asm orders them), and neither tile had the next step's words in flight while it computed. Paper
+# [derived from the g5d-mma tables]: with the loads batched and one step ahead a step costs ~max(latency, compute),
+# about half: NVFP4 quad 66.5 -> ~35 us, o 30.5 -> ~16, head 1020 -> ~500, so the served verify's kernels 17.35 ->
+# ~14.4 ms; Q4_K gate and up 77 -> ~45, down and o 53 -> ~35, head 748 -> ~450.
+kind: profile
+question: do the tensor-core 8-column products reach the bandwidth once their weight loads are batched and one
+  step ahead, so the verify's sites and head can all take them?
+term: served verify graph kernel time a round, NVFP4 folder target with Meta's DFlash2 draft, code prompt (215
+  ids), n=256, nsys of gate_glimmer_dflash --draft, RTX 5090 sm_120a; the twin verify's MLP rows and the Q4_K
+  verify beside it
+unit: ms
+predict: 13.0..15.5
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no compute process on the card at
+  start and end (witness lines), the binary built before the lease; the trace holds at least 20 drafted rounds
+  and the analysis is the round's nsys_rounds.py on the box's export
+decide-in: route every site whose product beats the gemv it replaces to the tensor-core entry by its measured
+  per-launch time, decide the verify's MLP between the twin's rows and the W4A4 GEMM, then the sitting
+decide-below: under 13.0: as in, and price the draft next
+decide-above: over 15.5: the tiles stay latency-bound; keep the tensor-core entry only for the quad launch and
+  Q4_K's k and v, return the rest to the gemv, and report the tile's occupancy as the next lever

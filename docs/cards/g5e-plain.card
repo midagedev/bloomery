@@ -1,0 +1,34 @@
+# Round g5e step 0: Glimmer's plain one-column step (no draft) on this tree (g5d: main 55a0de3a3 + G5..G5d, the verify's
+# 8-column products, the quad launch at the verify's columns, the W4A4 MLP route) against main 55a0de3a3's binary.
+# Decomposition [derived]: every G5..G5d change sits on the m > 1 path (site.rs routes at a verify's columns,
+# attention_h128.rs's quad at m <= BY_NAME_COLS through nvfp4_gemv_mma_quad, gemm's 8-column products, the dflash seat); the
+# m == 1 step keeps nvfp4_gemv1_quad, gemv1 and the fused gate|up|silu of G3d, so the step's graph and its kernels are
+# the base's: effect 0 %, band -0.3..+0.3 % for what a shared struct's size or a launch's argument order may move. The
+# dflash gate's plain line (92.6 tok/s, 10.80 ms a step) is read at depth 215 + 512 through the gate's host loop; G3d's
+# depth-serve row of the same step is 95.59 tok/s at depth 128 (docs/cards/glimmer-g3d-rebased-ab.card): the gap is the
+# instrument's (depth and loop), which this run settles against the serving path itself.
+# Resource timeline per token (plain decode, one stream): card SMs/HBM ~10.34 ms (weights ~17 GB at 1.79 TB/s, a 9.4 ms
+# floor), host one graph launch + sampler + HTTP stream 0.12..0.17 ms after the last kernel, PCIe the 808 KB logits row
+# inside that gap, DRAM and NVMe 0: the wall is the card chain plus the serial gap, nothing overlaps.
+kind: noninf
+question: is this tree's plain Glimmer step (serve seat, graph replay, depth 128) no slower than main 55a0de3a3's?
+term: decode tok/s @ n=128 (timings.predicted_per_second), depth 128, RTX 5090 600 W, NVFP4 folder
+  (/models/Muse-Glimmer-1.5-30B-NVFP4), greedy, no draft, graph steps, serving-default ctx; changed arm = this tree's
+  bloomery-serve (~/repo/bloomery-g5), base arm = 55a0de3a3's bloomery-serve (~/repo/bloomery-g5main)
+unit: %
+predict: -0.3..+0.3
+rounds: 4
+sd: 0.09 % docs/cards/glimmer-g3c-route.card, the base arm's run-to-run sd at depth 128 over four rounds
+margin: 1.0 % the default ruler spread; a plain-step loss past it is a regression this round must find before any lever
+condition: the prompt is the first 128 ids of tools/ref/data/glimmer/d.ids (DEPTH_SERVE_IDS: the profile has no prose
+  corpus on the box); the lease held with this card and the 5090 empty before and after (the witness block's gpu-apps line; a row
+  read as [other-busy] is not judged), both binaries built before the lease with the same feature list (the build logs
+  show Compiling bloomery-gpu), both arms' servers print graph_nodes (52 x 16 + 8 = 840 each, printed and read), every
+  request answers http 200 with predicted_n 128 at temperature 0, the base arm reads inside G3d's band (95.59 tok/s
+  +-1 %), else the effect is read against that arm; the rounds' order rotates
+decide-in: no regression on the m == 1 path; the dflash gate's plain line is its instrument's, and the round goes on to
+  the W4A4 verdict and the levers
+decide-below: below -0.3 %: compare the arms' graph_nodes; equal nodes mean a kernel moved, so diff the m == 1 routes
+  of attention_h128.rs and site.rs between the trees and fix the one that changed before any lever
+decide-above: above +0.3 %: a shared change sped the step; name it from the graph_nodes and the route diff and record it,
+  no action on the round's levers

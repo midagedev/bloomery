@@ -47,6 +47,9 @@
 //!   gate, k and v at one column, each counted in `gemv` too) are exact: `steps` holds one per layer whose four are NVFP4 (the
 //!   description's tensor types) at every position, `pass_seat` and `rows` one per such layer at every tail step, the
 //!   wide-arm walks none.
+//! - `rows_quad_<set>`: the quad launches of the `rows` and `rows_served` walks' prompt passes of [`VERIFY_ROWS`] rows (the
+//!   pass's own scratch, `pass_take_arm_sites`): one a unit and quad layer, none on the wide arm. The quad at a verify's
+//!   columns is the gemv's bit for bit, so a route that stops firing moves no distance and only this count sees it.
 //! - `rows_are_steps_<set>`: the prompt as passes of [`VERIFY_ROWS`] rows, a verify's width (each attention projection a
 //!   column of the gemv, as the step's), against the steps walk: every tap row bit for bit, the logits within [`WALK_BAND`].
 //!   Every walk clause runs on the twin (`set_rows_exact` on, the dense block's sites the step's gemv).
@@ -148,8 +151,8 @@ mod gate {
     use bloomery_gpu_gates::{GateError, RefManifest, data_dir, ref_tensor_logical_in, verdict};
     use bloomery_gpu_glimmer::{
         GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, Tap, TapKind, VERIFY_ROWS, attach_pass,
-        attention_narrow_held, attention_take_arm_sites, prefill_inputs, prompt, prompt_steps,
-        rows_wide, set_attention_narrow, set_rows_exact, set_taps, take_taps,
+        attention_narrow_held, attention_take_arm_sites, pass_take_arm_sites, prefill_inputs,
+        prompt, prompt_steps, rows_wide, set_attention_narrow, set_rows_exact, set_taps, take_taps,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -1233,6 +1236,7 @@ mod gate {
             // steps ([`served_clause`]).
             let mut walks = Vec::new();
             let mut arms = Vec::new();
+            let mut unit_arms = Vec::new();
             let mut served_wide = false;
             for (walk, narrow, exact) in [
                 (Walk::Steps, true, true),
@@ -1246,6 +1250,7 @@ mod gate {
                 set_attention_narrow(&mut m, narrow)?;
                 set_rows_exact(&mut m, exact)?;
                 attention_take_arm_sites(&mut m)?;
+                pass_take_arm_sites(&mut m)?;
                 let fed = feed(
                     &mut m,
                     &mut health,
@@ -1255,6 +1260,7 @@ mod gate {
                     (vocab, hidden),
                 )?;
                 arms.push(attention_take_arm_sites(&mut m)?);
+                unit_arms.push(pass_take_arm_sites(&mut m)?);
                 let (tap_band, logits_band) = match (narrow, exact) {
                     (_, false) => (SERVED_TAP_BAND, SERVED_LOGITS_BAND),
                     (true, true) => (TAP_BAND_NARROW, LOGITS_BAND_NARROW),
@@ -1373,6 +1379,31 @@ mod gate {
                     && verify.quad == seat_quad
                     && off.quad == 0
                     && twin.quad == 0,
+            );
+            // The quad launch at a verify's columns is the gemv's bit for bit, so no distance sees it skipped: the `rows`
+            // and `rows_served` walks' prompt passes of a verify's rows (on the pass's scratch) are counted instead, one
+            // quad launch a unit and quad layer, none on the wide arm.
+            let units = seq.prompt.div_ceil(VERIFY_ROWS);
+            let units_quad = (units * quad_layers) as u64;
+            let (rows_pass, served_pass) = (unit_arms[4], unit_arms[5]);
+            check(
+                &mut ok,
+                &format!("rows_quad_{}", seq.name),
+                &format!(
+                    "rows {} gemv {} wide {}/{units_quad} quad, rows_served {} gemv {} wide {}/{units_quad} quad ({units} \
+                     prompt units of up to {VERIFY_ROWS} rows)",
+                    rows_pass.gemv,
+                    rows_pass.wide,
+                    rows_pass.quad,
+                    served_pass.gemv,
+                    served_pass.wide,
+                    served_pass.quad,
+                ),
+                units_quad > 0
+                    && rows_pass.wide == 0
+                    && served_pass.wide == 0
+                    && rows_pass.quad == units_quad
+                    && served_pass.quad == units_quad,
             );
             let (steps, wide, pass) = (&walks[0], &walks[1], &walks[3]);
             let (worst, same, total) = walk_distance(wide, pass);

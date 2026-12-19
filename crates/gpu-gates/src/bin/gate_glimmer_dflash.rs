@@ -7,6 +7,10 @@
 //! names the twin (`set_rows_exact` on: each verify row the step's row bit for bit), on which every `ids identical` clause
 //! runs: the wide arms' rows are not the step's bits, so their argmax may differ where two logits nearly tie.
 //!
+//! 0. `served_near_twin` (any target): on the plain run's load, the plain run's own next [`VERIFY_ROWS`] ids verified at
+//!    [`NEAR_WALKS`] depths on the twin and on the served arms, each row's logits against the twin's by cosine: the
+//!    median row keeps [`NEAR_FLOOR`], every row [`NEAR_WORST`]. The served NVFP4 verify reads the dense block's activations
+//!    as FP4 codes (W4A4), and this is its quality clause.
 //! 1. `replay` (any target, the fixture's cut included, on the twin): the verify keeps the plain run's ids.
 //!    A plain greedy run of `n` ids, then a drafted run whose draft proposes that run's own next
 //!    ids, one of them wrong every third pass (so rows past a rejection run and are taken back).
@@ -98,7 +102,7 @@ mod gate {
     use model::placement::PlanLevers;
     use model::placement::workstation::{self, HostRead, PLAN_ROOM};
     use refset::arch::glimmer::nvfp4;
-    use runtime::{Advance, Draft, TapNeed, Target, Verify, Want};
+    use runtime::{Advance, Draft, RowLogits, TapNeed, Target, Verify, Want};
 
     use crate::{dflash2_open, gate_card};
 
@@ -275,6 +279,102 @@ mod gate {
                 false
             }
         }
+    }
+
+    /// Verify windows [`served_near_twin`] reads, spread over the plain run.
+    const NEAR_WALKS: usize = 8;
+
+    /// The cosine the median row of [`served_near_twin`] keeps against the twin's, both tiers: the floor of the NVFP4
+    /// native product against the q8 pass (`nemotron_h_moe_arm::native_floor`'s form and its real tier's value).
+    /// PIN(2026-12-20): new clause, measured on the RTX 5090 (sm_120a) on the g5d tree. Real tier, the NVFP4 folder, the
+    /// museinf prose, code and agentic prompts at n=512 (192 rows): 1 - cos is log-normal over the rows with medians
+    /// 3.18e-4, 1.93e-4 and 1.69e-4 (sigma 0.49, 0.72, 0.66), the worst row 1.78e-3 (cos 0.99822), the argmax shared in
+    /// 187 of 192 rows; the Q4_K file's served verify is the twin's bit for bit (cos 1, 192 of 192). The median of 64
+    /// readings has a log-sd of at most 1.2533 x 0.72 / 8 = 0.11 (the widest sigma), and 1 - 0.994 = 6e-3 sits
+    /// ln(6e-3 / 3.18e-4) / 0.11 = 26 of them above the widest median: a defect must raise the W4A4 rows' error about 20
+    /// times to be red here. Fixture tier, the cut of four layers, sequence a's 16-id prompt at n=64: median 2.05e-3
+    /// (sigma 0.19), worst 3.8e-3 (cos 0.9962), argmax shared in 59 of 64; 6e-3 is 2.9 times the median, 36 log-sds of
+    /// it. The wide arm's gate and up sites swapped read a median of 0.930 (real, code) and 0.698 (fixture), red; a few
+    /// percent of one scale is not (the body gate's served bands and `gate_gemm`'s `nvfp4_native` hold those).
+    const NEAR_FLOOR: f64 = 0.994;
+
+    /// The cosine every row of [`served_near_twin`] keeps, both tiers: a row that reads garbage while the median reads
+    /// well. PIN(2026-12-20): the measurements of [`NEAR_FLOOR`]: 1 - 0.99 = 1e-2 is 5.5 sigma above the code prompt's
+    /// median at its sigma (ln(1e-2 / 1.93e-4) / 0.72, the widest), a 2e-8 tail a row, and 8.3 sigma above the fixture's
+    /// (ln(1e-2 / 2.05e-3) / 0.19); the worst rows read 1.78e-3 (real) and 3.8e-3 (fixture).
+    const NEAR_WORST: f64 = 0.99;
+
+    /// Clause `served_near_twin`: on the load the plain run left (the twin's steps), a verify of the plain run's own next
+    /// [`VERIFY_ROWS`] ids at [`NEAR_WALKS`] depths spread over the run, deepest first (a verify writes only past its
+    /// window's start, so each window's context is the steps'), on the twin and then on the served arms, every row's logits
+    /// against the twin's by cosine: the median of the rows keeping [`NEAR_FLOOR`], every row [`NEAR_WORST`] and finite.
+    /// The rows whose argmax the two arms share and the log-normal fit of 1 - cos are printed beside it.
+    fn served_near_twin(
+        seat: &mut Seat,
+        prompt_len: usize,
+        plain_ids: &[u32],
+    ) -> Result<bool, GateError> {
+        let n = plain_ids.len();
+        let Some(span) = n.checked_sub(VERIFY_ROWS + 1) else {
+            println!("served_near_twin: a plain run of {n} ids holds no verify window: not read");
+            return Ok(true);
+        };
+        let mut cos = Vec::with_capacity(NEAR_WALKS * VERIFY_ROWS);
+        let (mut same_argmax, mut finite) = (0usize, true);
+        for w in (0..NEAR_WALKS).rev() {
+            let k = w * span / (NEAR_WALKS - 1);
+            let p = u32::try_from(prompt_len + k).map_err(|_| "a window past u32")?;
+            let rows: [u32; VERIFY_ROWS] = plain_ids[k..k + VERIFY_ROWS]
+                .try_into()
+                .map_err(|_| "a verify window of other than VERIFY_ROWS ids")?;
+            let mut arms: [Vec<Vec<f32>>; 2] = [Vec::new(), Vec::new()];
+            for (arm, on) in arms.iter_mut().zip([true, false]) {
+                exact(seat, on)?;
+                Target::cut(seat, p)?;
+                let _ = Verify::verify::<VERIFY_ROWS>(seat, rows)?;
+                for r in 0..VERIFY_ROWS {
+                    arm.push(RowLogits::row_logits(seat, r)?.to_vec());
+                }
+                Verify::commit(seat, 1)?;
+            }
+            Target::cut(seat, p)?;
+            for (t, s) in arms[0].iter().zip(&arms[1]) {
+                finite &= s.iter().all(|v| v.is_finite());
+                let (mut dot, mut tt, mut ss) = (0f64, 0f64, 0f64);
+                for (&a, &b) in t.iter().zip(s) {
+                    dot += f64::from(a) * f64::from(b);
+                    tt += f64::from(a) * f64::from(a);
+                    ss += f64::from(b) * f64::from(b);
+                }
+                cos.push(dot / (tt.sqrt() * ss.sqrt()));
+                let top = |v: &[f32]| {
+                    v.iter()
+                        .enumerate()
+                        .max_by(|x, y| x.1.total_cmp(y.1))
+                        .map(|(i, _)| i)
+                };
+                same_argmax += usize::from(top(t) == top(s));
+            }
+        }
+        exact(seat, true)?;
+        let mut sorted = cos.clone();
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        let worst = sorted[0];
+        let logs: Vec<f64> = cos.iter().map(|c| (1.0 - c).max(1e-12).ln()).collect();
+        let mean = logs.iter().sum::<f64>() / logs.len() as f64;
+        let sd =
+            (logs.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / (logs.len() - 1) as f64).sqrt();
+        let ok = finite && median >= NEAR_FLOOR && worst >= NEAR_WORST;
+        println!(
+            "served_near_twin: {} rows at {NEAR_WALKS} depths, cosine median {median:.6} (floor {NEAR_FLOOR}) worst {worst:.6} (floor {NEAR_WORST}), \
+             1 - cos log-normal median {:.3e} sigma {sd:.2}, argmax shared {same_argmax} of {}, finite {finite} {}",
+            cos.len(),
+            mean.exp(),
+            cos.len(),
+            verdict(ok)
+        );
+        Ok(ok)
     }
 
     /// The replay draft: the plain run's own next ids, one wrong every [`MISS_EVERY`] passes.
@@ -656,7 +756,8 @@ mod gate {
             a.prompt.len(),
             ms(plain_wall) / (plain_ids.len() - 1) as f64
         );
-        let mut ok = replay(&mut seat, &plain_ids, (&a.prompt, a.n, vocab))?;
+        let mut ok = served_near_twin(&mut seat, a.prompt.len(), &plain_ids)?;
+        ok &= replay(&mut seat, &plain_ids, (&a.prompt, a.n, vocab))?;
         if let Some(draft) = &a.draft {
             ok &= dflash2(
                 &mut seat,

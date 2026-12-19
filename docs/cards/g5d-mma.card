@@ -1,0 +1,25 @@
+# Round g5d: the verify after the 8-column tensor-core products (int8 m16n8k32 over the weights' codes against the
+# q8_1 columns, 16 rows a block, every value the step's gemv bit for bit): NVFP4's q, output gate, k and v as one
+# launch at the verify's columns and its o, down and head on the same entry; Q4_K's every site and head on its own.
+# Paper [derived from the g5d probe]: NVFP4 served verify 18.75 ms kernels = W4A4 MLP 9.94 + attention gemv 6.75 +
+# head 0.71 + glue 1.35; the attention's 47.9 MB a layer at ~1.4 TB/s is 1.8 ms (-5.0), the head 757 MB 0.5 ms
+# (-0.2): 13.5. The twin's verify (exact rows) runs the MLP on the same entry, 224 MB a layer at ~1.4 TB/s, 8.3 ms
+# against the W4A4 GEMM's 9.94. Q4_K verify 19.38 = gemv 16.72 + head 0.63 + glue 2.0; at ~1.4 TB/s the gemv's
+# 14.15 GB are ~10.1 ms and the head ~0.5: 12.7.
+kind: profile
+question: how much verify time do the tensor-core 8-column products take off a served drafted round on both
+  targets, and does the exact MLP on them beat the W4A4 GEMM at 8 rows?
+term: served verify graph kernel time a round, NVFP4 folder target with Meta's DFlash2 draft, code prompt (215
+  ids), n=256, nsys of gate_glimmer_dflash --draft, RTX 5090 sm_120a; the twin verify graph's MLP rows and the
+  Q4_K target's verify beside it
+unit: ms
+predict: 12.5..14.5
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no compute process on the card at
+  start and end (witness lines), the binary built before the lease; the trace holds at least 20 drafted rounds
+  and the analysis is the round's nsys_rounds.py on the box's export
+decide-in: the products run near the bandwidth; compare the twin's MLP rows with the served W4A4 GEMM's and
+  take the faster as the verify's default MLP, then price the draft
+decide-below: under 12.5: the products beat the paper's bandwidth; take the same default decision and go to the
+  draft first
+decide-above: over 14.5: the tensor-core entry is not at the bandwidth; read its per-launch time against its
+  bytes and fix the tile's load pipeline (loads in flight a warp) before anything else

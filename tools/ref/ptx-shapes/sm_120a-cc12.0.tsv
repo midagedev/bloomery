@@ -266,6 +266,10 @@ generate_ds41 gather_pairs 0 0
 generate_ds41 gdn_carry_keep 0 0
 generate_ds41 gdn_chunk_prepare 0 0
 generate_ds41 gdn_conv_prep 0 0
+# PIN(2026-12-20): nvfp4_gemv_mma, nvfp4_gemv_mma_quad (crates/gpu/src/mxfp4.rs) and q4k_gemv_mma (crates/gpu/src/lib.rs, the tile in crates/gpu/src/cores.rs) at 0/0 [measured: the g5d gate-ptx-spill scan on the RTX 5090 at cc 12.0, `generate_ds41 <entry> unpinned spill=0 jit_local=0` for the three, its only reds (entries=719 pinned=716); ptxas 13.3.73 sm_120a (tools/ptx-scan.sh --no-jit gate_glimmer_dflash): 100, 100 and 98 registers, 16,512 B shared, two blocks an SM].
+generate_ds41 nvfp4_gemv_mma 0 0
+generate_ds41 nvfp4_gemv_mma_quad 0 0
+generate_ds41 q4k_gemv_mma 0 0
 # PIN(2026-11-01): gdn_conv_prep_bf16 48 -> 0 B spill, 24 -> 0 B JIT local (sm_120a ptxas 13.3.73, cc 12.0 JIT on RTX 5090 driver 595.99.02, gate-ptx-spill): the conv's warp body is one function (conv_warp) the plain and per-sequence entries share, and the BF16 entry's registers now fit under its launch bound.
 generate_ds41 gdn_conv_prep_bf16 0 0
 generate_ds41 gdn_conv_prep_seqs 0 0

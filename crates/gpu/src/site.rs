@@ -756,10 +756,10 @@ pub fn kgemv_quad_fits(tys: [SiteTy; 4]) -> bool {
     tys.iter().all(|t| matches!(t, SiteTy::Nvfp4))
 }
 
-/// The four NVFP4 sites `parts` (an attention layer's q, output gate, k and v) against the one
-/// column `act` in one launch, `ys[i]` the site `i`'s rows: each value is [`kgemv_on`]'s for that
-/// site, bit for bit ([`Nvfp4Kernels::enqueue_gemv_quad`]). A site of another type, or a second
-/// column, is a named error; [`kgemv_quad_fits`] asks first.
+/// The four NVFP4 sites `parts` (an attention layer's q, output gate, k and v) against the
+/// `act.m()` (1..=8) columns `act` in one launch, `ys[i]` the site `i`'s rows, token-major: each
+/// value is [`kgemv_on`]'s for that site, bit for bit ([`Nvfp4Kernels::enqueue_gemv_quad`]). A site
+/// of another type, or more than eight columns, is a named error; [`kgemv_quad_fits`] asks first.
 pub fn kgemv_quad_on(
     stream: &cuda_core::CudaStream,
     kk: &KGemvKernels,
