@@ -373,6 +373,11 @@ sidecar (the arena's fills read the source's bytes, and `GpuModel::nvme_tier` re
 ends as `deferred(real) no-sidecar-plan: <clause>` (`tier::sidecar_clause`), in either tier, with rc 0. A plan with no
 arena reads the sidecar through the file mappings, the paged ids too, and runs it: `gate-ds41-load`'s (vii) does so.
 
+A clause that reads the native FP4 activation columns asks the build first: a build without the native FP4 product (a card
+below sm_120a, `bloomery_gpu::NATIVE_FP4`) holds no such column, so there the clause ends as
+`deferred(real) no-native-fp4: <clause>` (`tier::native_fp4_clause`), in either tier, with rc 0. On a build with the product a
+load that holds none is the clause's red, never its deferral: `gate_nemotron_h_moe_folder`'s `folder_prompt_native_near_q8`.
+
 ## 4. Fixtures and reference sets
 
 A fixture-tier gate reads two inputs: the family's fixture and the `fx_` reference sets. Three families have a fixture

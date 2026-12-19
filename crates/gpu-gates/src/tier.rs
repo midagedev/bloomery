@@ -44,6 +44,9 @@
 //!   plan reserves an NVMe tier arena ([`sidecar_clause`]): the arena's fills
 //!   read the source's bytes and the load refuses the pair. Neither tier runs
 //!   it there; both leave it, by name, to a host whose plan reserves none.
+//! - [`Tag::NoNativeFp4`]: a clause that reads the native FP4 activation columns, on a build
+//!   without the native FP4 product ([`native_fp4_clause`]): there are no columns to read. Neither
+//!   tier runs it there; both leave it, by name, to a build with the product.
 //!
 //! The `real` tier runs every clause except the fixture's oracle comparisons,
 //! tagged or not: nothing changes for a gate that declares no tags. Each of
@@ -134,11 +137,15 @@ pub enum Tag {
     /// fills read the source's bytes: the clause has no input there, in either tier, and a host
     /// whose plan reserves no arena answers it.
     NoSidecarPlan,
+    /// A clause that reads the native FP4 activation columns, on a build without the native FP4
+    /// product (`bloomery_gpu::NATIVE_FP4`): no load holds the columns, so the clause has no input
+    /// there, in either tier, and a build with the product answers it.
+    NoNativeFp4,
 }
 
 impl Tag {
     /// Every tag, in the order the module doc names them.
-    pub const ALL: [Tag; 10] = [
+    pub const ALL: [Tag; 11] = [
         Tag::SelfConsistency,
         Tag::Oracle,
         Tag::FileBound,
@@ -149,6 +156,7 @@ impl Tag {
         Tag::NoLayoutLayer,
         Tag::NoCardRoom,
         Tag::NoSidecarPlan,
+        Tag::NoNativeFp4,
     ];
 
     /// The tag's name as a [`DEFERRED`] line prints it.
@@ -165,6 +173,7 @@ impl Tag {
             Tag::NoLayoutLayer => "no-layout-layer",
             Tag::NoCardRoom => "no-card-room",
             Tag::NoSidecarPlan => "no-sidecar-plan",
+            Tag::NoNativeFp4 => "no-native-fp4",
         }
     }
 }
@@ -278,15 +287,15 @@ impl Tier {
         }
     }
 
-    /// Whether this tier runs a clause carrying `tag`. A [`Tag::NoCardRoom`] or
-    /// [`Tag::NoSidecarPlan`] clause is run by neither: its tag says the machine lacks what the
+    /// Whether this tier runs a clause carrying `tag`. A [`Tag::NoCardRoom`], [`Tag::NoSidecarPlan`]
+    /// or [`Tag::NoNativeFp4`] clause is run by neither: its tag says the machine lacks what the
     /// clause reads, whatever the tier.
     #[must_use]
     pub fn runs(self, tag: Tag) -> bool {
         match self {
             Tier::Real => !matches!(
                 tag,
-                Tag::FixtureOracle | Tag::NoCardRoom | Tag::NoSidecarPlan
+                Tag::FixtureOracle | Tag::NoCardRoom | Tag::NoSidecarPlan | Tag::NoNativeFp4
             ),
             Tier::Fixture => matches!(tag, Tag::SelfConsistency | Tag::FixtureOracle),
         }
@@ -296,7 +305,8 @@ impl Tier {
     /// tag). The real tier runs every clause but a fixture-oracle one, which
     /// it leaves to the fixture tier. The fixture tier runs a self-consistency
     /// or fixture-oracle clause, defers the others, and refuses an untagged
-    /// one. A [`Tag::NoCardRoom`] or [`Tag::NoSidecarPlan`] clause is deferred in both tiers.
+    /// one. A [`Tag::NoCardRoom`], [`Tag::NoSidecarPlan`] or [`Tag::NoNativeFp4`] clause is deferred
+    /// in both tiers.
     ///
     /// # Errors
     /// [`TierError::Untagged`] for a clause with no tag in the fixture tier.
@@ -304,7 +314,9 @@ impl Tier {
         match (self, tag) {
             (Tier::Fixture, None) => Err(TierError::Untagged(clause.to_string())),
             (_, None) => Ok(Decision::Run),
-            (_, Some(tag @ (Tag::NoCardRoom | Tag::NoSidecarPlan))) => Ok(Decision::Deferred(tag)),
+            (_, Some(tag @ (Tag::NoCardRoom | Tag::NoSidecarPlan | Tag::NoNativeFp4))) => {
+                Ok(Decision::Deferred(tag))
+            }
             (_, Some(tag)) if self.runs(tag) => Ok(Decision::Run),
             // `runs` leaves only a fixture-oracle clause to the fixture tier.
             (Tier::Real, Some(_)) => Ok(Decision::FixtureOnly),
@@ -707,6 +719,47 @@ fn sidecar_clause_in(
     };
     let runs = run_clause_in(tier, name, tag, tally, out)?;
     if runs || tag == Tag::NoSidecarPlan {
+        Ok(runs)
+    } else {
+        Err(format!("the self-consistency clause {name:?} was deferred").into())
+    }
+}
+
+/// Declare the self-consistency clause `name`, which reads the native FP4 activation columns, and
+/// run it when `built` says the build has the native FP4 product (`bloomery_gpu::NATIVE_FP4`).
+/// Without it no load holds the columns and the clause declares [`Tag::NoNativeFp4`]: both tiers
+/// leave it, its [`DEFERRED`] line naming the tag. `built` is a fact of the build, never of a load:
+/// a load that holds no column on a build with the product is the clause's red, not its deferral.
+/// `Ok(false)`: the clause was left, skip it.
+///
+/// # Errors
+/// As [`run_clause`].
+pub fn native_fp4_clause(name: &str, built: bool) -> Result<bool, GateError> {
+    native_fp4_clause_in(
+        Tier::from_env()?,
+        built,
+        name,
+        &TALLY,
+        &mut std::io::stdout().lock(),
+    )
+}
+
+/// [`native_fp4_clause`] of its inputs: the tier, whether the build has the product, the tally and
+/// the sink.
+fn native_fp4_clause_in(
+    tier: Tier,
+    built: bool,
+    name: &str,
+    tally: &Tally,
+    out: &mut impl std::io::Write,
+) -> Result<bool, GateError> {
+    let tag = if built {
+        Tag::SelfConsistency
+    } else {
+        Tag::NoNativeFp4
+    };
+    let runs = run_clause_in(tier, name, tag, tally, out)?;
+    if runs || tag == Tag::NoNativeFp4 {
         Ok(runs)
     } else {
         Err(format!("the self-consistency clause {name:?} was deferred").into())
@@ -1487,10 +1540,10 @@ mod tests {
     use super::*;
     use refset::family::Identity;
 
-    /// The ten tags are the ten kinds of clause the module doc names, once
+    /// The eleven tags are the eleven kinds of clause the module doc names, once
     /// each, and every name prints as one word.
     #[test]
-    fn ten_tags_in_the_docs_order() {
+    fn eleven_tags_in_the_docs_order() {
         let names: Vec<&str> = Tag::ALL.iter().map(|t| t.name()).collect();
         assert_eq!(
             names,
@@ -1504,7 +1557,8 @@ mod tests {
                 "no-host-layer",
                 "no-layout-layer",
                 "no-card-room",
-                "no-sidecar-plan"
+                "no-sidecar-plan",
+                "no-native-fp4"
             ]
         );
         assert!(names.iter().all(|n| !n.contains(' ')));
@@ -1526,10 +1580,10 @@ mod tests {
         }
     }
 
-    /// The rule: the real tier runs every tag but the fixture's oracle, the card's lack of room and
-    /// a plan that cannot carry the sidecar, the fixture tier runs self-consistency and the
-    /// fixture's oracle. Mutant: the real tier running `FixtureOracle`, `NoCardRoom` or
-    /// `NoSidecarPlan`, or the fixture tier `Oracle`.
+    /// The rule: the real tier runs every tag but the fixture's oracle, the card's lack of room, a
+    /// plan that cannot carry the sidecar and a build without the native FP4 product, the fixture
+    /// tier runs self-consistency and the fixture's oracle. Mutant: the real tier running
+    /// `FixtureOracle`, `NoCardRoom`, `NoSidecarPlan` or `NoNativeFp4`, or the fixture tier `Oracle`.
     #[test]
     fn each_tier_runs_its_tags() {
         for tag in Tag::ALL {
@@ -1537,7 +1591,7 @@ mod tests {
                 Tier::Real.runs(tag),
                 !matches!(
                     tag,
-                    Tag::FixtureOracle | Tag::NoCardRoom | Tag::NoSidecarPlan
+                    Tag::FixtureOracle | Tag::NoCardRoom | Tag::NoSidecarPlan | Tag::NoNativeFp4
                 ),
                 "real and {}",
                 tag.name()
@@ -1551,10 +1605,10 @@ mod tests {
         }
     }
 
-    /// A clause's fate in each tier, the ten tags and an untagged clause:
+    /// A clause's fate in each tier, the eleven tags and an untagged clause:
     /// the real tier runs everything but a fixture-oracle clause, which it
-    /// leaves to the fixture tier, and a no-card-room or no-sidecar-plan
-    /// clause, which it defers; the fixture tier runs self-consistency and
+    /// leaves to the fixture tier, and a no-card-room, no-sidecar-plan or
+    /// no-native-fp4 clause, which it defers; the fixture tier runs self-consistency and
     /// fixture-oracle clauses, defers the others with their tag, and refuses
     /// an untagged one. Mutant: any cell changed.
     #[test]
@@ -1593,6 +1647,11 @@ mod tests {
                 Tag::NoSidecarPlan,
                 Decision::Deferred(Tag::NoSidecarPlan),
                 Decision::Deferred(Tag::NoSidecarPlan),
+            ),
+            (
+                Tag::NoNativeFp4,
+                Decision::Deferred(Tag::NoNativeFp4),
+                Decision::Deferred(Tag::NoNativeFp4),
             ),
         ];
         assert_eq!(table.len(), Tag::ALL.len());
@@ -1778,6 +1837,32 @@ mod tests {
                 (
                     false,
                     "deferred(real) no-sidecar-plan: (vii) r8 off\n".to_string(),
+                    (0, 1, 0)
+                )
+            );
+        }
+    }
+
+    /// The native FP4 clause runs as a self-consistency clause whenever the build has the product,
+    /// in either tier; a build without it leaves the clause in both tiers by its own tag, the line
+    /// the batch counts, and counts it with the deferrals. Mutant: `built` taken in place of
+    /// `!built`, the real tier running the clause, the tag borrowed from another kind (the line
+    /// names it), or the deferral not counted.
+    #[test]
+    fn the_native_fp4_clause_is_left_only_on_a_build_without_the_product() {
+        let call = |tier: Tier, built: bool| {
+            let (tally, mut out) = (Tally::new(), Vec::new());
+            let runs = native_fp4_clause_in(tier, built, "(n) native pass", &tally, &mut out)
+                .expect("a native FP4 clause");
+            (runs, String::from_utf8(out).expect("UTF-8"), tally.counts())
+        };
+        for tier in [Tier::Real, Tier::Fixture] {
+            assert_eq!(call(tier, true), (true, String::new(), (1, 0, 0)));
+            assert_eq!(
+                call(tier, false),
+                (
+                    false,
+                    "deferred(real) no-native-fp4: (n) native pass\n".to_string(),
                     (0, 1, 0)
                 )
             );

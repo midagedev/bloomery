@@ -251,7 +251,7 @@ mod gate {
                 );
             }
             if prompt_on {
-                ok &= prompt_arm(PROMPT, name, run, &ids)?;
+                ok &= prompt_arm(PROMPT, name, run, &ids, None)?;
             }
         }
         println!("{}", tier::tally_line());
