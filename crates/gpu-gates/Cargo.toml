@@ -185,7 +185,7 @@ flint = ["gpu", "dep:bloomery-gpu-flint", "bloomery-app/flint"]
 # The Ergo body (crates/gpu-ergo): its greedy CLI and end-to-end gate.
 ergo = ["gpu", "dep:bloomery-gpu-ergo"]
 # The Muse Glimmer body (crates/gpu-glimmer): its end-to-end gate and its seat of `bloomery-serve` (serve_seats/glimmer.rs).
-glimmer = ["gpu", "checkpoint", "dep:bloomery-gpu-glimmer"]
+glimmer = ["gpu", "checkpoint", "dep:bloomery-gpu-glimmer", "dep:bloomery-app", "bloomery-app/glimmer"]
 # The Kimi K3 seat of `bloomery-serve` (serve_seats/kimi_k3.rs) and its gate: the body lives in `bloomery-gpu` itself, so the
 # feature adds no dependency; `deepseek41` brings the serve crate and the app crate the seat sits on.
 kimik3 = ["gpu"]
@@ -1257,6 +1257,14 @@ required-features = ["ergo"]
 name = "gate_glimmer_body"
 required-features = ["glimmer"]
 # --- end glimmer-body ---
+
+# --- glimmer-dflash (round g5) ---
+# gate_glimmer_dflash: the Glimmer verify behind the session (a replay draft keeps the plain run's ids) and Meta's DFlash2
+# draft beside a GGUF target (lossless against the plain run, the pass's split printed).
+[[bin]]
+name = "gate_glimmer_dflash"
+required-features = ["glimmer"]
+# --- end glimmer-dflash ---
 
 # --- ergopp (round ergopp, appended; the lead merges in order) ---
 # gate_ergo_prefill: the Ergo body's batched prompt pass (crates/gpu-ergo/src/pass.rs) against the step path of the same load and

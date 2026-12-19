@@ -94,11 +94,11 @@ impl<L: DraftLayers> CardDspark<L> {
         let verify_rows = <Session<B> as Verify>::MAX_ROWS;
         let width = shape.width(verify_rows);
         let rows = shape.rows(width);
-        if width == 0 || rows > L::MAX_ROWS {
+        let block_rows = body.layers().block_rows().min(L::MAX_ROWS);
+        if width == 0 || rows > block_rows {
             return Err(SessionError::Refused(format!(
                 "{WHAT}: the target verifies {verify_rows} rows, a proposal of {width} ids; its \
-                 block of {rows} rows needs 1..={} (the layers' rows)",
-                L::MAX_ROWS
+                 block of {rows} rows needs 1..={block_rows} (the layers' rows)"
             )));
         }
         let resident = usize::try_from(held.resident(GRANULE)).map_err(|_| {
@@ -300,6 +300,21 @@ impl<L: DraftLayers> CardDspark<L> {
         self.on_card(|gpu, body| {
             let first = body.committed();
             body.append_as(gpu, first, rows).map(|_| ())
+        })
+    }
+
+    /// The last block's head: its normed input rows (token-major, `hidden`
+    /// each) and its projection's logits (`logits[v · m + c]`) over its `m`
+    /// rows ([`DsparkBody::head_rows`]), and `m`. Blocking; gate use.
+    pub fn head_to_host(&mut self) -> Result<(Vec<f32>, Vec<f32>, usize), GpuError> {
+        self.on_card(|gpu, body| {
+            let m = body.head_rows();
+            let head = body.head();
+            Ok((
+                head.normed_to_host(gpu.stream(), m)?,
+                head.logits(gpu.stream(), m)?,
+                m,
+            ))
         })
     }
 

@@ -1,0 +1,27 @@
+# Round g5b: Muse Glimmer 1.5 with Meta's DFlash2 draft on the 5090, after the verify's attention projections run
+# the gemv at up to 8 columns (each column the step's launch: drafted ids == plain ids) and the draft's head reads
+# only the 8 block rows the proposal takes, from the target's own matrix in place (Q4_K or NVFP4).
+# Derivation (untimed gate runs on the card alone, code prompt chat-templated, 215 ids, n=256, Q4_K target):
+# plain 11.45 ms a step; T_round 34.50 ms = draft 13.82 + verify(8 rows) 20.01 + host 0.68; tau 4.94 at 8 rows;
+# drafted 143.2 tok/s. At n=512 the code reply keeps its shape, tau 4.3..5.2 [derived], so 4.3/34.5 .. 5.2/33.5.
+# Prose and agentic run the same round at their own tau (prose ~2.5..3.2, agentic ~3.5..4.5 [derived from
+# the bar's 16-row tau scaled to 8 rows]).
+kind: profile
+question: what drafted and plain greedy decode rates does Muse Glimmer 1.5 reach with Meta's DFlash2 draft on the
+  museinf client's three prompts (chat-templated), for the Q4_K GGUF and the NVFP4 folder, and what is the round's
+  split (draft, verify, host) and tau?
+term: drafted tok/s, code prompt (215 ids, chat template applied), greedy, n=512, Q4_K GGUF target, 8 verify
+  rows, RTX 5090, gate_glimmer_dflash --draft (wall over blocking calls, decode only)
+unit: tok/s
+predict: 125..160
+condition: the binaries are built before the lease; inside tools/ref/lease-hold.sh only gate_glimmer_dflash runs
+  on the card, 2 targets (Q4_K GGUF, NVFP4 folder) x 3 prompts (prose, code, agentic; the museinf client's
+  messages through the checkpoint's chat template, 190 / 215 / 786 ids) x 2 runs of 512 ids; each run prints
+  plain, the drafted split, tau and both rates; lease-hold's witness brackets the runs
+decide-in: the round is draft 13.8 + verify 20 ms at tau ~5: both terms bound it; the next round takes the verify's
+  MLP at 8 columns onto the tensor cores (an n=8 int8 mma skinny product at the byte rate), then the draft's
+  16-row Q8_0 layers as one read
+decide-below: tau at n=512 or the verify's depth cost is worse than the n=256 run: nsys one drafted pass and price
+  the verify's MLP and attention per layer before any kernel round
+decide-above: the round is shorter under the lease than untimed (host jitter): re-derive the next term from the
+  timed split before choosing between the verify and the draft

@@ -4,17 +4,22 @@
 //! projection-written output gate), the sandwich joins (`GatedJoin::of_sandwich`), the dense
 //! SwiGLU block by name and the softcapped head, whole on one card over the common placement
 //! plan. The step walks a token through the by-name gemvs ([`body`]'s chain, [`step`]); a prompt
-//! walks units of up to [`PASS_ROWS`] rows over the same launches ([`pass`]). Device-linked
+//! walks units of up to [`PASS_ROWS`] rows over the same sites, each weight read once for the unit's
+//! rows on the wide arms ([`pass`]), and a verify of up to [`VERIFY_ROWS`] drafted rows one such unit
+//! with every row through the head ([`rows`]), which also holds the taps a block draft reads. Device-linked
 //! consumers build this crate with `cargo oxide`.
 
 pub mod body;
 pub mod pass;
 pub mod prefill;
+pub mod rows;
 mod step;
+mod wide;
 
 pub use body::{
     GlimmerBody, GlimmerModel, StepInput, Tap, TapKind, attention_narrow_held,
-    attention_take_arm_sites, set_attention_narrow, set_taps, take_taps,
+    attention_take_arm_sites, rows_wide, set_attention_narrow, set_rows_exact, set_taps, take_taps,
 };
-pub use pass::{PASS_ROWS, attach as attach_pass, pass_bytes, unit_rows};
+pub use pass::{PASS_ROWS, attach as attach_pass, pass_bytes, prompt_tapped, unit_rows};
 pub use prefill::{PrefillMode, prefill_inputs, prefill_mode, prompt, prompt_steps};
+pub use rows::{VERIFY_ROWS, draft_tap_width, draft_taps, set_draft_taps};

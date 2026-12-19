@@ -1,8 +1,11 @@
 //! The prompt pass: a prompt's ids as units of up to [`PASS_ROWS`] rows, each unit through every
 //! layer at once over the step's own launches ([`crate::step`]), the head on the last unit's last
 //! row. A unit's rows go to the attention as one append-then-attend chunk, so a unit is at most
-//! the least chunk a layer's ring keeps ([`Binding::chunk_rows`]); the dense block's sites run
-//! [`BY_NAME_COLS`] columns a launch, each column the step's one-column launch bit for bit.
+//! the least chunk a layer's ring keeps ([`Binding::chunk_rows`]). A unit of more than one row takes the dense block's wide
+//! arm where it is the faster ([`crate::body::rows_wide`]), which reads a weight once for all its rows; held to the step's arms
+//! ([`crate::body::set_rows_exact`]) the dense block's sites run [`BY_NAME_COLS`] columns a launch, each column the step's
+//! one-column launch bit for bit. The attention projections take the by-name gemv up to [`BY_NAME_COLS`] rows (their
+//! fastest arm there) and their wide arm past it, under their own switch either way.
 //!
 //! The pass's buffers are made once ([`attach`]) and counted before the plan by [`pass_bytes`],
 //! the plan's prompt reserve; a load refuses a pass the reserve does not hold, by that count
@@ -14,18 +17,22 @@ use std::mem::size_of;
 
 use bloomery_gpu::DeviceBufferRaw;
 use bloomery_gpu::attention_h128::Binding;
+use bloomery_gpu::draft_taps::TapRowsSink;
 use bloomery_gpu::flash_gqa::window_segments;
 use bloomery_gpu::model::refuse_reserve_past;
 use bloomery_gpu::pass_call::{PassCall, Unit};
 use bloomery_gpu::site::{BY_NAME_COLS, ByName};
 use bloomery_gpu::{Gpu, GpuError, Window, WindowMut};
+use cuda_core::CudaStream;
 use model::arch::glimmer::place::PlanInputs;
 use model::placement::kernels::attention::{Forms, Head128Scratch};
+use model::placement::kernels::ffn::dense_route_bytes;
 use models::{Ffn, Mixer};
 
 use crate::body::{Bufs, GlimmerBody, GlimmerModel, HEAD, shape};
 use crate::prefill::refuse_past_vocab;
 use crate::step::{Fixed, Walk};
+use crate::wide::FfnWide;
 
 /// What the pass's refusals name.
 const CALL: &str = "glimmer::pass::prompt";
@@ -81,15 +88,16 @@ impl Geometry {
 
     /// The device bytes the pass makes for units of `rows` rows, at most: the unit's rows and the
     /// dense block's, the attention's scratch with every activation form a site may read (the
-    /// scratch holds those its sites read) and the by-name forms of the two input widths at four
-    /// bytes a value for each column count `1 ..= BY_NAME_COLS` with the staging of the widest
-    /// output.
+    /// scratch holds those its sites read) and its gemv arm for walks of up to `rows` or
+    /// `BY_NAME_COLS` rows, the by-name forms of the two input widths at four bytes a value for
+    /// each column count `1 ..= BY_NAME_COLS` with the staging of the widest output, and the dense
+    /// block's wide arm: its one-expert table and every form a site may read of the two input widths.
     fn bytes(&self, rows: usize) -> Result<u64, GpuError> {
         let every = Forms {
             q128: true,
             q32: true,
         };
-        let attention = Head128Scratch {
+        let head128 = Head128Scratch {
             hidden: self.hidden as u64,
             query: (self.heads * HEAD) as u64,
             key_value: (self.kv * HEAD) as u64,
@@ -98,14 +106,21 @@ impl Geometry {
             input: every,
             output: every,
             gate: true,
-        }
-        .bytes(rows as u64)
-        .ok_or_else(|| shape("the attention scratch's bytes overflow"))?;
+        };
+        let attention = head128
+            .bytes(rows as u64)
+            .and_then(|n| n.checked_add(head128.narrow_bytes(rows.min(BY_NAME_COLS) as u64)?))
+            .ok_or_else(|| shape("the attention scratch's bytes overflow"))?;
         let (h, f) = (self.hidden, self.ff);
         let words = 3 * rows * h + 3 * rows * f + rows * h + 3 * rows + 1;
         let cols: usize = (1..=BY_NAME_COLS).sum();
         let by = (cols * (h + f) + 2 * f.max(h) * BY_NAME_COLS) * size_of::<f32>();
-        Ok(attention + (words * size_of::<f32>() + by) as u64)
+        let r = rows as u64;
+        let wide = dense_route_bytes(r)
+            .and_then(|n| n.checked_add(every.bytes(r, h as u64)?))
+            .and_then(|n| n.checked_add(every.bytes(r, f as u64)?))
+            .ok_or_else(|| shape("the wide dense block's bytes overflow"))?;
+        Ok(attention + wide + (words * size_of::<f32>() + by) as u64)
     }
 }
 
@@ -153,10 +168,11 @@ pub fn unit_rows(inputs: &PlanInputs, ctx: usize) -> usize {
 /// The pass's buffers: a unit's rows, the dense block's sites by name at [`BY_NAME_COLS`]
 /// columns, and the ids' host stage.
 pub struct Pass {
-    rows: usize,
-    b: Bufs,
-    by: ByName,
-    ids_h: Vec<u32>,
+    pub(crate) rows: usize,
+    pub(crate) b: Bufs,
+    pub(crate) by: ByName,
+    pub(crate) wide: FfnWide,
+    pub(crate) ids_h: Vec<u32>,
     planned: u64,
 }
 
@@ -169,7 +185,7 @@ impl Pass {
     /// The device bytes the pass holds.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.b.bytes() + self.by.bytes()
+        self.b.bytes() + self.by.bytes() + self.wide.bytes()
     }
     /// The bytes [`pass_bytes`] counted for the pass's rows.
     #[must_use]
@@ -184,8 +200,8 @@ impl Pass {
 /// pass does not fit.
 pub fn attach(m: &mut GlimmerModel, inputs: &PlanInputs) -> Result<(), GpuError> {
     const WHAT_A: &str = "glimmer::pass::attach";
-    const PARTS: &str =
-        "a unit's rows, the dense block's rows, the attention scratch and the by-name forms";
+    const PARTS: &str = "a unit's rows, the dense block's rows, the attention scratch, the by-name forms and the \
+         dense block's wide arm";
     let (gpu, w, body) = m.body_parts(WHAT_A)?;
     if body.pass.is_some() {
         return Err(shape("a second prompt pass on one load"));
@@ -224,6 +240,7 @@ pub fn attach(m: &mut GlimmerModel, inputs: &PlanInputs) -> Result<(), GpuError>
         rows,
         b: Bufs::new(gpu, &body.bindings, rows, (body.hidden, body.ff))?,
         by: ByName::for_sites(gpu, w, sites, BY_NAME_COLS)?,
+        wide: FfnWide::new(gpu, w, &body.layers, rows, (body.hidden, body.ff))?,
         ids_h: vec![0; rows],
         planned,
     };
@@ -244,12 +261,43 @@ pub fn attach(m: &mut GlimmerModel, inputs: &PlanInputs) -> Result<(), GpuError>
 /// as it walks, and a call refused inside its third unit would leave the first two units' rows
 /// written), and the run's own refusals (a position past the stores among them).
 pub fn prompt(m: &mut GlimmerModel, ids: &[u32]) -> Result<u32, GpuError> {
+    prompt_with(m, ids, None)
+}
+
+/// [`prompt`] with the draft taps' rows of the call's last `window` positions handed to `sink`
+/// after each unit that holds any of them: the first position they hold, then one tapped row a
+/// position ([`bloomery_gpu::draft_taps::DraftTaps::read_into`]). The stores and the argmax are [`prompt`]'s, bit for bit:
+/// the taps copy rows the walk leaves as they are. Refused by name with no draft taps set
+/// ([`crate::rows::set_draft_taps`]), as [`prompt`] refuses.
+pub fn prompt_tapped(
+    m: &mut GlimmerModel,
+    ids: &[u32],
+    window: usize,
+    sink: &mut TapRowsSink<'_>,
+) -> Result<u32, GpuError> {
+    if m.body(CALL)?.draft.is_none() {
+        return Err(GpuError::State {
+            what: CALL,
+            missing: "the draft taps (rows::set_draft_taps)",
+        });
+    }
+    prompt_with(m, ids, Some((window, sink)))
+}
+
+/// [`prompt`], the taps' rows of the last `window` positions to the sink when one is given.
+fn prompt_with(
+    m: &mut GlimmerModel,
+    ids: &[u32],
+    mut tapped: Option<(usize, &mut TapRowsSink<'_>)>,
+) -> Result<u32, GpuError> {
     let body = m.body(CALL)?;
     let rows = body.pass.as_ref().map(Pass::rows).ok_or(GpuError::State {
         what: CALL,
         missing: "the load's prompt pass (pass::attach)",
     })?;
     refuse_past_vocab(body.vocab, ids, "unit")?;
+    let start = m.pos();
+    let n = u32::try_from(ids.len()).map_err(|_| shape("a call past u32"))?;
     let call = PassCall::new(CALL, ids)?;
     let token = call.held(m, rows, |gpu, w, body, head, unit| {
         let Unit { ids, at, last } = unit;
@@ -257,34 +305,80 @@ pub fn prompt(m: &mut GlimmerModel, ids: &[u32]) -> Result<u32, GpuError> {
             what: CALL,
             missing: "the load's prompt pass (pass::attach)",
         })?;
-        let r = run_unit(gpu, w, body, &mut pass, (ids, at), last.then_some(head));
+        upload_on(gpu.stream(), &mut pass, (ids, at))?;
+        let r = walk_unit(
+            gpu,
+            w,
+            body,
+            &mut pass,
+            (ids.len(), at),
+            last.then_some(head),
+        );
         body.pass = Some(pass);
         r?;
         let m = u32::try_from(ids.len()).map_err(|_| shape("a unit past u32"))?;
         body.at = body.at.max(at + m);
+        if let Some((window, sink)) = tapped.as_mut() {
+            // The window's first position, from the call's end: rows of this unit at or past it
+            // go to the sink, the earlier ones are left.
+            let from = (start + n).saturating_sub(u32::try_from(*window).unwrap_or(u32::MAX));
+            let skip = from.saturating_sub(at).min(m);
+            if skip < m {
+                let d = body.draft.as_mut().ok_or(GpuError::State {
+                    what: CALL,
+                    missing: "the draft taps (rows::set_draft_taps)",
+                })?;
+                let rows = d.read_into(gpu.stream(), skip as usize, (m - skip) as usize)?;
+                (**sink)(at + skip, rows)?;
+            }
+        }
         Ok(())
     })?;
     token.ok_or_else(|| shape("a prompt pass that read no token"))
 }
 
-/// One unit of `ids` at positions `at ..`: the ids uploaded, the walk of every layer, and on the
-/// call's last unit the head on its last row.
-fn run_unit(
+/// A unit's `ids` at positions `at ..` into the pass's id and position words: host work, never
+/// inside a capture. The lookup reads every id of the buffer: the unit's, then zeros (a valid
+/// token) past them.
+pub(crate) fn upload_on(
+    stream: &CudaStream,
+    p: &mut Pass,
+    (ids, at): (&[u32], u32),
+) -> Result<(), GpuError> {
+    let (m, cap) = (ids.len(), p.rows);
+    if m == 0 || m > cap {
+        return Err(shape(format!(
+            "a unit of {m} rows; the pass holds 1..={cap}"
+        )));
+    }
+    p.ids_h[..m].copy_from_slice(ids);
+    p.ids_h[m..].fill(0);
+    WindowMut::<u32>::of_mut(&mut p.b.s.ids, 0, cap)?.copy_from_host(stream, &p.ids_h)?;
+    bloomery_gpu::write_u32_async(stream, &mut p.b.s.pos0, at)
+}
+
+/// The walk of a unit of `m` rows from position `at` over the ids [`upload_on`] staged: every layer,
+/// the draft taps laid in where they are set (planned at `m` rows), and with a head its last
+/// `head.m()` rows through it with the step's logit epilogue — the call's last row for a prompt,
+/// every row for a verify ([`crate::rows`]). A unit takes the dense block's wide arm where
+/// [`crate::body::rows_wide`] says, unless the rows are held to the step's ([`crate::body::set_rows_exact`]). Launches only: a capture
+/// records it as an eager walk runs it.
+pub(crate) fn walk_unit(
     gpu: &Gpu,
     w: &bloomery_gpu::weights::Weights,
     body: &mut GlimmerBody,
     p: &mut Pass,
-    (ids, at): (&[u32], u32),
+    (m, at): (usize, u32),
     head: Option<&mut bloomery_gpu::head::Head>,
 ) -> Result<(), GpuError> {
-    let (m, h) = (ids.len(), body.hidden);
+    let h = body.hidden;
     let stream = gpu.stream();
-    // The lookup reads every id of the buffer: the unit's, then zeros (a valid token) past them.
-    p.ids_h[..m].copy_from_slice(ids);
-    p.ids_h[m..].fill(0);
-    let cap = p.rows;
-    WindowMut::<u32>::of_mut(&mut p.b.s.ids, 0, cap)?.copy_from_host(stream, &p.ids_h)?;
-    bloomery_gpu::write_u32_async(stream, &mut p.b.s.pos0, at)?;
+    // The attention projections keep their own switch: at a verify's rows the by-name gemv is their fastest arm.
+    let wide = !body.rows_exact && p.wide.takes(m);
+    p.b.attention.set_narrow(body.attn_narrow);
+    if wide {
+        p.wide.fill(gpu, m)?;
+    }
     let GlimmerBody {
         bindings,
         stores,
@@ -300,8 +394,12 @@ fn run_unit(
         ff,
         eps,
         taps,
+        draft,
         ..
     } = body;
+    if let Some(d) = draft.as_mut() {
+        d.plan(m);
+    }
     let fx = Fixed {
         gpu,
         w,
@@ -325,12 +423,18 @@ fn run_unit(
         b: &mut p.b,
         by: &mut p.by,
         taps,
+        draft: draft.as_mut(),
+        wide: wide.then_some(&mut p.wide),
     };
     fx.embed(&mut walk)?;
     fx.layers(&mut walk, None)?;
     if let Some(head) = head {
-        let row = Window::<f32>::of(&p.b.s.x, (m - 1) * h * size_of::<f32>(), h)?;
-        head.input_mut().copy_from_device_raw(&row, stream)?;
+        let hm = head.m();
+        if hm > m {
+            return Err(shape(format!("a head of {hm} rows over a unit of {m}")));
+        }
+        let rows = Window::<f32>::of(&p.b.s.x, (m - hm) * h * size_of::<f32>(), hm * h)?;
+        head.input_mut().copy_from_device_raw(&rows, stream)?;
         head.enqueue_softcapped(gpu, w, body.epilogue)?;
     }
     Ok(())

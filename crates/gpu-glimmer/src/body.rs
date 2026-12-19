@@ -6,6 +6,7 @@
 use std::ops::Range;
 
 use bloomery_gpu::attention_h128::{ArmSites, Binding, Cache, Kernels, Scratch as AttnScratch};
+use bloomery_gpu::draft_taps::DraftTaps;
 use bloomery_gpu::elem::GatedJoin;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::gemm::Gemm32Kernels;
@@ -263,8 +264,14 @@ pub struct GlimmerBody {
     /// The head's logit epilogue: the scale, then the tanh softcap's bound.
     pub(crate) epilogue: (f32, f32),
     pub(crate) taps: Option<Taps>,
+    /// The rows a block draft reads ([`crate::rows::set_draft_taps`]), laid in by every walk.
+    pub(crate) draft: Option<DraftTaps>,
     /// The prompt pass's buffers once made ([`crate::pass::attach`]); `None` steps a prompt.
     pub(crate) pass: Option<crate::pass::Pass>,
+    /// Whether the attention projections of a walk of up to the gemv arm's rows take it ([`set_attention_narrow`]).
+    pub(crate) attn_narrow: bool,
+    /// Whether a walk of more than one row runs the step's arms ([`set_rows_exact`]).
+    pub(crate) rows_exact: bool,
 }
 
 pub type GlimmerModel = GpuModel<GlimmerBody>;
@@ -471,7 +478,10 @@ impl GlimmerBody {
             eps: spec.rms_eps,
             epilogue,
             taps: None,
+            draft: None,
             pass: None,
+            attn_narrow: true,
+            rows_exact: false,
         };
         refuse_scratch_past(
             WHAT,
@@ -574,6 +584,9 @@ impl ChainBody for GlimmerBody {
         }
         bloomery_gpu::write_u32_async(stream, &mut self.step.s.ids, input.token)?;
         bloomery_gpu::write_u32_async(stream, &mut self.step.s.pos0, input.pos)?;
+        if let Some(d) = self.draft.as_mut() {
+            d.plan(1);
+        }
         self.held = input.pos + 1;
         self.at = self.at.max(input.pos + 1);
         Ok(())
@@ -593,6 +606,7 @@ impl ChainBody for GlimmerBody {
         self.store_bytes()
             + self.scratch_bytes()
             + self.pass.as_ref().map_or(0, crate::pass::Pass::bytes)
+            + self.draft.as_ref().map_or(0, DraftTaps::bytes)
     }
     fn layers(&self) -> Range<usize> {
         0..self.bindings.len()
@@ -645,14 +659,44 @@ fn held_after_rollback(held: u32, pos: u32) -> Result<u32, String> {
     Ok(pos)
 }
 
-/// Whether the step's attention projections run the gemv (the default) or the wide arm the pass runs
-/// ([`bloomery_gpu::attention_h128::Scratch::set_narrow`]): the exact twin a gate holds the pass's rows to bit for
-/// bit. Eager mode only: a graph captured under one setting keeps it.
+/// Whether the attention projections of the step and of a pass unit or verify of up to eight rows run the gemv (the
+/// default) or the wide arm a longer unit runs ([`bloomery_gpu::attention_h128::Scratch::set_narrow`]): off, every walk
+/// is the exact twin a gate holds the pass's rows to bit for bit. Eager mode only: a graph captured under one setting
+/// keeps it.
 pub fn set_attention_narrow(m: &mut GlimmerModel, on: bool) -> Result<(), GpuError> {
     m.set_mode(StepMode::Eager);
     let (_, _, body) = m.body_parts(WHAT)?;
     body.step.attention.set_narrow(on);
+    body.attn_narrow = on;
     Ok(())
+}
+
+/// Whether a pass unit or a verify of more than one row runs the step's arms, each of its rows then the step's row bit for
+/// bit under one [`set_attention_narrow`] setting (the twin a gate holds a drafted run's ids to), or the load's default:
+/// the dense block's wide arm where [`rows_wide`] takes it, which reads each weight once for all the rows. The captures
+/// are dropped and the mode kept, so the next graph walk records the setting.
+pub fn set_rows_exact(m: &mut GlimmerModel, exact: bool) -> Result<(), GpuError> {
+    let (_, _, body) = m.body_parts(WHAT)?;
+    if body.rows_exact == exact {
+        return Ok(());
+    }
+    body.rows_exact = exact;
+    let mode = m.mode();
+    m.set_mode(match mode {
+        StepMode::Graph => StepMode::Eager,
+        StepMode::Eager => StepMode::Graph,
+    });
+    m.set_mode(mode);
+    Ok(())
+}
+
+/// Whether a pass unit or a verify of `rows` rows takes the dense block's wide arm ([`crate::wide`]): never while
+/// [`set_rows_exact`] holds the rows to the step's or with no prompt pass attached; else past
+/// [`BY_NAME_COLS`](bloomery_gpu::site::BY_NAME_COLS) rows, and at verify widths where every site's GEMM is the native FP4
+/// product.
+pub fn rows_wide(m: &GlimmerModel, rows: usize) -> Result<bool, GpuError> {
+    let body = m.body(WHAT)?;
+    Ok(!body.rows_exact && body.pass.as_ref().is_some_and(|p| p.wide.takes(rows)))
 }
 
 /// Whether the loaded step's scratch holds the gemv arm ([`bloomery_gpu::attention_h128::Scratch::narrow_held`]): `false`

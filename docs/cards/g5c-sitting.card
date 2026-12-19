@@ -1,0 +1,28 @@
+# Round g5c: Muse Glimmer 1.5 drafted by Meta's DFlash2 on the 5090 after the draft's joined K/V and block
+# GEMM and the
+# verify's wide MLP (NVFP4 native FP4; Q4_K keeps the gemv at 8 rows). Untimed gate runs, code prompt, n=256
+# [measured]:
+# Q4_K draft 9.04 ms (K/V join) less the block GEMM's 2.8 [derived from the lease bench: gemm_q8_0p t16 vs two
+# gemv
+# launches, gate/up 157 vs 321 us, down 242 vs 428, o 29 vs 73, q 47 vs 61] = 6.2..6.8; verify 19.95 (Q4_K)
+# and
+# 19.50 (NVFP4, served); host 0.2..0.6. Round 26.5 ms Q4_K at tau 4.9 = 185 tok/s; prose and agentic at their
+# own tau
+# (G5b n=512: drafted 81.5/143.9/121.1 Q4_K at 34 ms rounds) scaled by 34/26.5.
+kind: profile
+question: what drafted and plain greedy decode rates does Muse Glimmer 1.5 reach with Meta's DFlash2 draft on
+  the museinf client's three prompts for the Q4_K GGUF and the NVFP4 folder after round g5c, and what is the
+  round's split?
+term: drafted tok/s, code prompt (215 ids, chat template), greedy, n=512, Q4_K GGUF target, 8 verify rows,
+  served arms, RTX 5090, gate_glimmer_dflash --draft (wall over blocking calls, decode only)
+unit: tok/s
+predict: 165..205
+condition: binaries built before the lease; inside tools/ref/lease-hold.sh only gate_glimmer_dflash runs on
+  the card, 2 targets x 3 prompts (190/215/786 ids) x 2 runs of 512 ids; each run prints plain, the twin and
+  served drafted splits, tau and both rates; the witness brackets the runs with no other compute process
+decide-in: the round is draft ~6.5 + verify ~20 ms: the verify bounds it; the next round takes the verify's
+  attention projections and head at 8 rows onto the tensor cores (fused qkv, the native FP4 head) and a Q4_K
+  MLP mma at 8 columns
+decide-below: tau at n=512 or the verify's depth cost is worse than the n=256 runs: nsys one served drafted
+  pass and price the verify per layer before any kernel round
+decide-above: the round is shorter than derived: re-derive the next term from the timed split before choosing

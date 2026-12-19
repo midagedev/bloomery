@@ -1,0 +1,32 @@
+# Round g5c: can the DFlash2 draft's 16-row block read each Q8_0 matrix once? Today dspark/dense.rs gemv()
+# runs
+# enqueue_q8_0_gemv_wide: two launches of eight f32 columns, each reading the whole planes. The draft's five
+# layers hold 2.48 GB of
+# planes a block read twice = 4.95 GB [derived from the shapes: q 4096, k and v 1024, o 6656x4096, gate and up
+# 19968, down 6656x19968,
+# K 6656, 34 bytes a 32-value block]. The existing int8 32-value GEMM over the same planes (gemm_q8_0p,
+# Gemm32Weight::Q8_0Plane, one
+# tile of 16 columns on a one-expert table, 128-row slabs) reads them once. dfgu is 141.2 MB of planes (past
+# the 96 MB L2): the
+# row kernel at 16 columns 2 x 141.2 MB at 1.0..1.4 TB/s = 200..280 us; the GEMM 141.2 MB over 156 slabs, one
+# wave, at the
+# per-block streaming rate G4b read for gemm_nvfp4_mma's gate (74.8 MB in 51.8 us = 1.44 TB/s) to 0.9 TB/s =
+# 98..157 us. dfq/dfkv/dfo
+# fit the L2 and are read as co-rows only.
+kind: profile
+question: does the existing Q8_0-plane GEMM read a draft-sized matrix at 16 columns in under 0.7 of the row
+  kernel's two launches, so the draft's one-read block is wiring, or is a kernel of our own needed?
+term: graph_us_mean of gemm_q8_0p_dfgu_t16 / graph_us_mean of gemv_q8_0_dfgu_t16, gate_gemm --bench-kernels
+  --bench-arm (one arm a process), RTX 5090 sm_120a, one lease each; dfdown beside it
+unit: ratio
+predict: 0.35..0.7
+condition: each arm under time-gate.sh's lease with this card, the witness block shows no other compute
+  process (ComfyUI down) and the binary built for sm_120a before the lease; the gemv arm's two-launch count
+  shows as nodes = 2 x N in its row
+decide-in: 0.35..0.7: wire the draft's projections past eight rows to gemm_q8_0p over a quantized block (q8
+  blocks of 32), price the draft after as 5 x (sum of the five GEMM arms) and gate tau and the head twin
+decide-below: under 0.35: wire it, and read why the row kernel is that slow (it then also bounds the 8-row
+  verify of a Q8_0 site)
+decide-above: over 0.7: the existing GEMM does not stream a 16-column tile at byte rate; write a 16-column
+  int8 mma product of our own at q8f32 (weights as the A operand, two n8 tiles a block) and price it by its
+  own arm

@@ -1584,6 +1584,9 @@ pub(crate) const STAGED_COLS: usize = 4;
 /// launch's idle.
 pub(crate) const STAGED_MAX_COLS: usize = 8;
 
+/// The most columns [`Q8F32Kernels::enqueue_q8_0_gemv_wide`] takes: a DFlash2 block of 16 rows.
+pub const WIDE_COLS: usize = 16;
+
 /// The values every row's `k` is a multiple of for [`blocks_gemv_mcol_staged`].
 pub(crate) const STAGED_K: usize = 512;
 
@@ -4128,12 +4131,97 @@ impl Q8F32Kernels {
         } = a;
         let what = "enqueue_q8_0_gemv_mcol";
         let (n_rows, k) = q8_0_launch_dims(what, qs, d, x.len(), m, y.len())?;
-        let cols = m;
-        let m = launch_u32(what, "m", m)?;
         let (y_row, y_col) = match out {
-            GemvOut::RowMajor => (m, 1),
+            GemvOut::RowMajor => (launch_u32(what, "m", m)?, 1),
             GemvOut::TokenMajor => (1, n_rows),
         };
+        self.q8_0_mcol_launch(stream, (qs, d, x), (n_rows, k, m), (y_row, y_col), y)
+    }
+
+    /// [`Self::enqueue_q8_0_gemv_mcol`] at any `m` in 1..=[`WIDE_COLS`]: up to 8 columns one
+    /// launch, more as launches of 8 columns and the rest, each reading the whole weight, every
+    /// column's outputs at the place one launch of `m` columns would write them. A column is the
+    /// one-launch column bit for bit: the launches of fewer columns sum each column alike.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_q8_0_gemv_wide(
+        &self,
+        stream: &CudaStream,
+        a: Q8_0GemvMcolArgs<'_>,
+    ) -> Result<(), GpuError> {
+        let Q8_0GemvMcolArgs {
+            qs,
+            d,
+            x,
+            m,
+            out,
+            y,
+        } = a;
+        if m <= STAGED_MAX_COLS {
+            return self.enqueue_q8_0_gemv_mcol(
+                stream,
+                Q8_0GemvMcolArgs {
+                    qs,
+                    d,
+                    x,
+                    m,
+                    out,
+                    y,
+                },
+            );
+        }
+        let what = "enqueue_q8_0_gemv_wide";
+        if m > WIDE_COLS {
+            return Err(GpuError::shape(
+                what,
+                format!("{m} columns; the wide entry takes 1..={WIDE_COLS}"),
+            ));
+        }
+        // The weight's own geometry; the columns' spans are checked below.
+        let (n_rows, k) = q8_0_launch_dims(what, qs, d, d.cols() * 32, 1, d.rows())?;
+        let (rows, kk) = (n_rows as usize, k as usize);
+        let need = m * kk;
+        let y_need = rows * m;
+        if x.len() < need || y.len() < y_need {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "x holds {} values and y {}; {m} columns of {kk} need {need} and {y_need}",
+                    x.len(),
+                    y.len()
+                ),
+            ));
+        }
+        let m_u = launch_u32(what, "m", m)?;
+        for c0 in (0..m).step_by(STAGED_MAX_COLS) {
+            let cols = (m - c0).min(STAGED_MAX_COLS);
+            let (at, y_row, y_col) = match out {
+                GemvOut::RowMajor => (c0, m_u, 1),
+                GemvOut::TokenMajor => (c0 * rows, 1, n_rows),
+            };
+            let xw = Window::<f32>::of(x, c0 * kk * size_of::<f32>(), cols * kk)?;
+            let mut yw = WindowMut::<f32>::of_mut(y, at * size_of::<f32>(), y.len() - at)?;
+            self.q8_0_mcol_launch(
+                stream,
+                (qs, d, &xw),
+                (n_rows, k, cols),
+                (y_row, y_col),
+                &mut yw,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// One `q8_0_gemv_mcol` launch of `cols` (1..=8) columns, output `r` of column `c` at
+    /// `y[r · y_row + c · y_col]`: the staged entries where `k` and `x` take them.
+    fn q8_0_mcol_launch(
+        &self,
+        stream: &CudaStream,
+        (qs, d, x): (&DeviceTensor<u32>, &DeviceTensor<u16>, &DeviceBuffer<f32>),
+        (n_rows, k, cols): (u32, u32, usize),
+        (y_row, y_col): (u32, u32),
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let m = launch_u32("q8_0_mcol_launch", "m", cols)?;
         let cfg = LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0);
         let staged = (k as usize).is_multiple_of(STAGED_K) && x.cu_deviceptr().is_multiple_of(16);
         if staged && cols == STAGED_COLS {

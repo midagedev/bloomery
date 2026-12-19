@@ -115,7 +115,9 @@ pub struct Hparams {
     /// `target_layers` — the target layers whose entering rows the draft
     /// reads (llama.cpp's layer input: the rows layer `L − 1` leaves).
     pub target_layers: Vec<usize>,
-    /// `target_hidden_size` — values of one tapped row.
+    /// `target_hidden_size` — values of one tapped row; the draft's own width
+    /// when the file has no such key (Meta's Muse Glimmer draft, as
+    /// llama.cpp reads it: `target_layers × n_embd` features into `fc`).
     pub target_hidden: usize,
     /// `tokenizer.ggml.mask_token_id`.
     pub mask_token: u32,
@@ -185,7 +187,13 @@ impl Hparams {
                 top_k: positive(split, "selector_top_k")?,
             },
             target_layers: super::dspark::target_layers(split)?,
-            target_hidden: positive(split, "target_hidden_size")?,
+            target_hidden: match super::optional_usize(split, "target_hidden_size")? {
+                Some(0) => {
+                    return Err(metadata(split, "target_hidden_size", "is 0"));
+                }
+                Some(w) => w,
+                None => n_embd,
+            },
             mask_token: super::dspark::mask_token(split)?,
             n_vocab: n_vocab(split)?,
         })
@@ -318,15 +326,22 @@ pub struct Tensor {
 pub enum Ty {
     /// A gain or a convolution base: f32.
     F32,
-    /// A matrix: Q8_0, the card's draft row kernel's type.
+    /// A matrix: Q8_0 rows on the card, the draft row kernel's type, read from a Q8_0 matrix as the
+    /// file stores it or decoded and quantized to Q8_0 at load from one of [`MATRIX_TYPES`]' others
+    /// (Meta's Muse Glimmer draft stores Q4_K and BF16 matrices).
     Q8_0,
 }
 
+/// The file types a matrix is read from, as [`Ty::Q8_0`] takes them.
+pub const MATRIX_TYPES: &str = "Q8_0, or Q4_K or BF16 quantized to Q8_0 at load";
+
 impl Ty {
-    fn takes(self, ty: GgmlType) -> bool {
+    /// Whether a tensor of the file's type `ty` is read as this type.
+    #[must_use]
+    pub fn takes(self, ty: GgmlType) -> bool {
         match self {
             Ty::F32 => ty == GgmlType::F32,
-            Ty::Q8_0 => ty == GgmlType::Q8_0,
+            Ty::Q8_0 => matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::BF16),
         }
     }
 }
@@ -418,6 +433,21 @@ pub fn check(split: &Split, hp: &Hparams) -> Result<(), PlacementError> {
 #[cfg(test)]
 mod tests {
     use super::{Conv, Hparams, Selector, Ty, tensors};
+    use gguf::GgmlType;
+
+    /// A matrix is read from Q8_0 as stored and from Meta's Q4_K and BF16 (quantized at load); any
+    /// other type, and a matrix type for a gain, is refused.
+    #[test]
+    fn matrices_take_meta_s_types() {
+        for ty in [GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::BF16] {
+            assert!(Ty::Q8_0.takes(ty), "{ty:?}");
+            assert!(!Ty::F32.takes(ty), "a gain of {ty:?}");
+        }
+        for ty in [GgmlType::F16, GgmlType::Q6_K, GgmlType::F32, GgmlType::Q4_0] {
+            assert!(!Ty::Q8_0.takes(ty), "{ty:?}");
+        }
+        assert!(Ty::F32.takes(GgmlType::F32));
+    }
 
     /// Raon-1-mini's draft as its header states it.
     fn raon() -> Hparams {
@@ -471,5 +501,48 @@ mod tests {
         assert_eq!(dims("selector_hidden.weight"), vec![2560, 256]);
         let f32s = t.iter().filter(|x| x.ty == Ty::F32).count();
         assert_eq!(f32s, 5 * 6 + 2);
+    }
+
+    /// Meta's Muse Glimmer 1.5 draft (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`): a block of 16,
+    /// taps at the inputs of layers 2, 14, 26, 38, 50, no `target_hidden_size` (the draft's own
+    /// 6656), and the 81 tensors with the dims its header lists.
+    #[test]
+    fn statement_matches_meta_s_glimmer_header() {
+        let hp = Hparams {
+            n_embd: 6656,
+            n_ff: 19_968,
+            n_head: 32,
+            n_head_kv: 8,
+            rope_base: 5e5,
+            n_ctx_train: 1_048_576,
+            block_size: 16,
+            target_layers: vec![2, 14, 26, 38, 50],
+            target_hidden: 6656,
+            mask_token: 201_818,
+            n_vocab: 202_048,
+            ..raon()
+        };
+        assert_eq!(hp.fc_in(), 33_280);
+        let t = tensors(&hp);
+        assert_eq!(t.len(), 81);
+        let dims = |name: &str| {
+            t.iter()
+                .find(|x| x.name == name)
+                .map(|x| x.dims.clone())
+                .unwrap_or_else(|| panic!("{name} not stated"))
+        };
+        for (name, want) in [
+            ("fc.weight", vec![33_280, 6656]),
+            ("blk.0.attn_conv_proj.weight", vec![6656, 1664]),
+            ("blk.0.attn_conv_base", vec![6656, 2, 2]),
+            ("blk.0.attn_q.weight", vec![6656, 4096]),
+            ("blk.0.attn_k.weight", vec![6656, 1024]),
+            ("blk.0.attn_output.weight", vec![4096, 6656]),
+            ("blk.0.ffn_down.weight", vec![19_968, 6656]),
+            ("selector_successor.weight", vec![256, 202_048]),
+            ("selector_hidden.weight", vec![6656, 256]),
+        ] {
+            assert_eq!(dims(name), want, "{name}");
+        }
     }
 }

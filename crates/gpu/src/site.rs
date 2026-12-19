@@ -883,7 +883,7 @@ pub fn by_name_extra(ty: SiteTy, m: usize) -> usize {
 /// The launches a [`ByName`] projection makes beyond the f32-row gemv: the
 /// K-quant `_sel` family and the row-major copy into token-major rows.
 pub struct ByNameKernels {
-    kgemv: KGemvKernels,
+    pub(crate) kgemv: KGemvKernels,
     tm: TokenMajor,
 }
 
@@ -896,6 +896,42 @@ impl ByNameKernels {
             tm: TokenMajor::load(gpu.context())?,
         })
     }
+
+    /// The device bytes the kernels hold beside their modules: the K-quant
+    /// family's one-expert ids.
+    #[must_use]
+    pub fn device_bytes(&self) -> usize {
+        self.kgemv.device_bytes()
+    }
+}
+
+/// [`kgemv_on`] into token-major rows, `y[c · rows + r]` (the layout [`gemm`]
+/// writes), whatever the type's [`kgemv_order`]: a row-major gemv of more than
+/// one column writes `stage` (`rows · act.m()` values) and copies it
+/// token-major; any other writes `y` itself. Each column is the type's
+/// one-column launch on that column bit for bit.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card, the stream, the kernels, the site, the activation, the sink, the staging and the output (rust-quality R8)"
+)]
+pub fn kgemv_tokens_on(
+    gpu: &Gpu,
+    stream: &cuda_core::CudaStream,
+    k: &ByNameKernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    act: &Q8Act,
+    fault: FaultSink,
+    stage: &mut DeviceBuffer<f32>,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::kgemv_tokens_on";
+    let m = act.m();
+    if m > 1 && kgemv_order(ty) == Some(Order::RowMajor) {
+        let rows = w.resident(WHAT, name)?.rows();
+        kgemv_on(gpu, stream, &k.kgemv, (ty, w, name), act, fault, stage)?;
+        return k.tm.enqueue(stream, stage, rows, m, y);
+    }
+    kgemv_on(gpu, stream, &k.kgemv, (ty, w, name), act, fault, y)
 }
 
 /// Where a [`ByName`] projection's output goes: column `c`, row `r` to
@@ -1091,14 +1127,11 @@ impl ByName {
                     let mut win = WindowMut::<f32>::of_mut(y, at * size_of::<f32>(), rows)?;
                     return kgemv_on(gpu, stream, &k.kgemv, key, act, fault, &mut win);
                 }
-                if !row_major && whole {
-                    return kgemv_on(gpu, stream, &k.kgemv, key, act, fault, y);
+                if whole {
+                    return kgemv_tokens_on(gpu, stream, k, key, act, fault, &mut self.stage, y);
                 }
                 if row_major {
                     kgemv_on(gpu, stream, &k.kgemv, key, act, fault, &mut self.stage)?;
-                    if whole {
-                        return k.tm.enqueue(stream, &self.stage, rows, m, y);
-                    }
                     k.tm.enqueue(stream, &self.stage, rows, m, &mut self.rows)?;
                     return scatter(stream, &self.rows, (rows, m), y, (at, stride));
                 }
