@@ -5,8 +5,9 @@
 //! every id at bind, not a scan a request or a step repeats. A JSON string's
 //! body ([`JsonStr`]: JSON's escapes, and inside markup none of the format's
 //! tags) and a raw value's automaton ([`RawTags`]) are built for each set of
-//! tags on first use (a handful ever occur); the plain JSON body's every state
-//! is read here, at bind.
+//! tags on first use (a handful ever occur); the plain JSON body's every
+//! state and the index of ids by their text ([`Vocab::with_text`]) are read
+//! here, at bind.
 //! A token's text is its single-id decode: a byte-level token that is half a
 //! character decodes to the replacement character, which holds none of the
 //! bytes a JSON body or a tag reads, and the automata refuse it only where a
@@ -58,6 +59,8 @@ pub(crate) struct Vocab {
     /// The ids whose text is only a JSON number's characters (digits, sign,
     /// point, exponent), ascending.
     numeric: Vec<u32>,
+    /// The ids with a non-empty text, by that text, each list ascending.
+    by_text: HashMap<Box<str>, Vec<u32>>,
     stops: Arc<[u32]>,
     special: Bits,
     /// The JSON string bodies built so far, by the tags they keep clear of
@@ -77,6 +80,7 @@ impl Vocab {
         let mut chars = Vec::with_capacity(n);
         let mut first: Vec<Vec<u32>> = vec![Vec::new(); 256];
         let mut numeric = Vec::new();
+        let mut by_text: HashMap<Box<str>, Vec<u32>> = HashMap::new();
         let mut special = Bits::new(n);
         for id in 0..n {
             let id32 = u32::try_from(id).expect("a vocabulary fits u32");
@@ -86,6 +90,12 @@ impl Vocab {
             chars.push(u8::try_from(n_chars).unwrap_or(CHARS_CAP));
             if let Some(&b) = piece.as_bytes().first() {
                 first[usize::from(b)].push(id32);
+                match by_text.get_mut(piece.as_str()) {
+                    Some(ids) => ids.push(id32),
+                    None => {
+                        by_text.insert(piece.as_str().into(), vec![id32]);
+                    }
+                }
             }
             let stop = stops.contains(&id32);
             if tok.is_special(id32) {
@@ -120,6 +130,7 @@ impl Vocab {
             chars,
             first,
             numeric,
+            by_text,
             stops,
             special,
             raw: Mutex::new(HashMap::new()),
@@ -195,6 +206,12 @@ impl Vocab {
     /// The ids whose text begins with `b`, ascending.
     pub(crate) fn starting_with(&self, b: u8) -> &[u32] {
         &self.first[usize::from(b)]
+    }
+
+    /// The ids whose text is exactly `text`, ascending: one lookup, where a
+    /// scan of [`Vocab::starting_with`] reads every id of a first byte.
+    pub(crate) fn with_text(&self, text: &str) -> &[u32] {
+        self.by_text.get(text).map_or(&[], Vec::as_slice)
     }
 
     /// The ids whose text is only a JSON number's characters, ascending.

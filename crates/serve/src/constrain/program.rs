@@ -2409,19 +2409,35 @@ impl Walk {
     }
 
     /// Every id `h` takes as another spelling of its forced text
-    /// ([`Walk::split_rest`]).
-    fn splits<'a>(&'a self, h: &'a Head) -> impl Iterator<Item = u32> + 'a {
-        let next = h.forced.last().copied();
-        self.forced_text(h)
-            .and_then(|(f, at)| Some((f, at, *f.text.as_bytes().get(at)?)))
-            .into_iter()
-            .flat_map(move |(f, at, b)| {
-                self.vocab
-                    .starting_with(b)
-                    .iter()
-                    .copied()
-                    .filter(move |&id| self.split_at(f, at, next, id).is_some())
-            })
+    /// ([`Walk::split_rest`]), ascending.
+    fn splits(&self, h: &Head) -> Vec<u32> {
+        self.forced_text(h).map_or_else(Vec::new, |(f, at)| {
+            self.spellings(f, at, h.forced.last().copied())
+        })
+    }
+
+    /// The ids [`Walk::split_at`] takes for a head standing at byte `at` of
+    /// `f`'s text, `next` its next forced id, ascending. A piece is no longer
+    /// than the vocabulary's longest and the step holds a rest only at the
+    /// boundaries an end token reaches, so the ends to try are the step's
+    /// rests within that reach of `at` and the text's end, and each end's
+    /// text is one lookup of the ids that spell it.
+    fn spellings(&self, f: &Forced, at: usize, next: Option<u32>) -> Vec<u32> {
+        let reach = self.vocab.longest_piece();
+        let rests = &f.rests[f.rests.partition_point(|&(end, _)| end <= at)..];
+        let ends = rests
+            .iter()
+            .map(|&(end, _)| end)
+            .take_while(|&end| end - at <= reach);
+        let last = (at < f.text.len() && f.text.len() - at <= reach).then_some(f.text.len());
+        let mut ids: Vec<u32> = ends
+            .chain(last)
+            .flat_map(|end| self.vocab.with_text(&f.text[at..end]))
+            .copied()
+            .filter(|&id| self.split_at(f, at, next, id).is_some())
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// The forced id before a JSON string where the next pick is between it
@@ -2711,8 +2727,10 @@ impl Walk {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{PieceTok, Pieces, STOP_PIECE, spelled_tools};
     use super::*;
     use crate::mock::{MockTokenizer, SPECIALS};
+    use crate::qwenxml::CALL_OPEN;
     use serde_json::json;
 
     #[test]
@@ -2803,6 +2821,250 @@ mod tests {
             );
             assert!(f.rest(parts).is_some(), "a rest where the options part");
         }
+    }
+
+    /// A walk over `tok`'s vocabulary, and that vocabulary.
+    fn walk_over(tok: &Arc<dyn Tokenizer>) -> (Walk, Arc<Vocab>) {
+        let vocab = Arc::new(Vocab::read(&**tok));
+        let prog = compile(&[Part::Text("x".to_owned())], &Env::new(&**tok, &vocab))
+            .expect("one forced text compiles");
+        let c = Constraint::new(prog, Vec::new(), Vec::new(), Arc::clone(&vocab));
+        (Walk::new(&c, false), vocab)
+    }
+
+    /// The reference [`Walk::spellings`] replaced: every id that starts with
+    /// the byte at `at`, kept if [`Walk::split_at`] takes it.
+    fn scanned(walk: &Walk, f: &Forced, at: usize, next: Option<u32>) -> Vec<u32> {
+        let Some(&b) = f.text.as_bytes().get(at) else {
+            return Vec::new();
+        };
+        walk.vocab
+            .starting_with(b)
+            .iter()
+            .copied()
+            .filter(|&id| walk.split_at(f, at, next, id).is_some())
+            .collect()
+    }
+
+    /// What the comparison reached, so a fuzz that stops reaching a case fails.
+    #[derive(Default)]
+    struct Reached {
+        cases: usize,
+        found: usize,
+        /// Cases whose ids end at two or more different places.
+        apart: usize,
+        /// Cases with an id as long as the vocabulary's longest piece.
+        longest: usize,
+        /// Cases with an id that ends the text.
+        whole: usize,
+    }
+
+    /// `walk.spellings` against the scan at every character boundary of `f`'s
+    /// text, for no next id and for an id that spells the character there.
+    fn same_as_scan(walk: &Walk, f: &Forced, got: &mut Reached) {
+        let reach = walk.vocab.longest_piece();
+        for (at, c) in f.text.char_indices() {
+            let char_id = walk.vocab.with_text(&f.text[at..at + c.len_utf8()]).first();
+            for next in [None, char_id.copied()] {
+                let ids = walk.spellings(f, at, next);
+                assert_eq!(
+                    ids,
+                    scanned(walk, f, at, next),
+                    "the lookup takes the ids the scan takes: text {:?} at {at} next {next:?}",
+                    f.text
+                );
+                let lens: Vec<usize> = ids.iter().map(|&id| walk.vocab.piece(id).len()).collect();
+                got.cases += 1;
+                got.found += usize::from(!ids.is_empty());
+                got.apart += usize::from(lens.iter().any(|&l| l != lens[0]));
+                got.longest += usize::from(lens.contains(&reach));
+                got.whole += usize::from(lens.iter().any(|&l| at + l == f.text.len()));
+            }
+        }
+    }
+
+    /// A deterministic stream of numbers (xorshift64), so a failing case replays.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % u64::try_from(n).expect("a count")).expect("below n")
+        }
+
+        fn text(&mut self, from: &[&str], pieces: usize) -> String {
+            (0..pieces).map(|_| from[self.below(from.len())]).collect()
+        }
+    }
+
+    /// The characters of the fuzz's pieces: ASCII that a joined spelling
+    /// splits at many places, a two-byte character (whose byte ids decode to
+    /// the replacement character), and a newline.
+    const LETTERS: [&str; 9] = ["a", "b", "=", "s", "h", " ", "é", ">", "\n"];
+
+    /// A random vocabulary of pieces over [`LETTERS`], with repeats, one tag
+    /// that is special and one stop, and two pieces longer than the mock's
+    /// special tokens, so the longest piece is a text a forced text can hold.
+    fn fuzz_pieces(rng: &mut Rng) -> &'static [&'static str] {
+        let mut pieces: Vec<String> = (0..60 + rng.below(60))
+            .map(|_| {
+                let n = 1 + rng.below(6);
+                rng.text(&LETTERS, n)
+            })
+            .collect();
+        pieces.extend((0..2).map(|_| {
+            let n = 32 + rng.below(8);
+            rng.text(&LETTERS[..5], n)
+        }));
+        pieces.extend([CALL_OPEN.to_owned(), STOP_PIECE.to_owned()]);
+        let pieces: Vec<&'static str> = pieces
+            .into_iter()
+            .map(|p| &*Box::leak(p.into_boxed_str()))
+            .collect();
+        Box::leak(pieces.into_boxed_slice())
+    }
+
+    /// The ids a forced text's lookup takes are the ids its scan takes: on the
+    /// constrain tests' vocabularies, and on random vocabularies with random
+    /// names in forks, where each option holds rests near its parting points,
+    /// and in plain forced texts, with rests near random points. Mutant: a
+    /// lookup that leaves out one rest of the step, stops one byte short of the
+    /// reach, leaves out the text's end or leaves its ids unsorted, differs from
+    /// the scan.
+    #[test]
+    fn a_forced_texts_spellings_are_the_ids_the_scan_takes() {
+        let mut got = Reached::default();
+        let mut vocabs: Vec<Arc<dyn Tokenizer>> = vec![
+            Arc::new(MockTokenizer),
+            spelled_tools().0,
+            Arc::new(Pieces(Arc::new(PieceTok(&[STOP_PIECE])))),
+        ];
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        vocabs.extend((0..8).map(|_| {
+            let pieces = fuzz_pieces(&mut rng);
+            Arc::new(Pieces(Arc::new(PieceTok(pieces)))) as Arc<dyn Tokenizer>
+        }));
+        for tok in &vocabs {
+            let (walk, vocab) = walk_over(tok);
+            let env = Env::new(&**tok, &vocab);
+            let reach = vocab.longest_piece();
+            // What the vocabulary spells as text: the texts below hold its pieces.
+            let pool: Vec<&str> = (0..vocab.n_vocab())
+                .map(|i| u32::try_from(i).expect("an id"))
+                .filter(|&id| vocab.is_text(id))
+                .map(|id| vocab.piece(id))
+                .filter(|p| !p.contains(char::REPLACEMENT_CHARACTER))
+                .collect();
+            // A fork of tools' names (`<function=` and a name apart, as
+            // Cascade-3's vocabulary joins them), and forks of random names.
+            let mut names: Vec<Vec<String>> = vec![vec!["shell".to_owned(), "read".to_owned()]];
+            names.extend((0..12).map(|_| {
+                (0..2 + rng.below(5))
+                    .map(|_| {
+                        let n = 1 + rng.below(3);
+                        rng.text(&pool, n)
+                    })
+                    .collect()
+            }));
+            for options in names {
+                let alts: Vec<Vec<Part>> = options
+                    .iter()
+                    .map(|n| vec![Part::Text(n.clone())])
+                    .collect();
+                let Ok(Step::Fork { progs, .. }) = fork(&Part::Any(alts), "<function=", ">", &env)
+                else {
+                    continue;
+                };
+                for p in &progs {
+                    if let Some(Step::Forced(f)) = p.steps.first() {
+                        same_as_scan(&walk, f, &mut got);
+                    }
+                }
+            }
+            // Forced texts, a special tag among their pieces, with rests near
+            // random points, and texts that hold a longest piece after a
+            // prefix, with rests near where it starts.
+            let longest: Vec<&str> = pool
+                .iter()
+                .copied()
+                .filter(|p| p.len() == reach)
+                .take(2)
+                .collect();
+            let mut spoken = pool.clone();
+            spoken.push(CALL_OPEN);
+            let mut texts: Vec<(String, Vec<usize>)> = (0..20)
+                .map(|_| {
+                    let n = 1 + rng.below(8);
+                    let text = rng.text(&spoken, n);
+                    let points = (0..rng.below(3))
+                        .map(|_| rng.below(text.len() + reach))
+                        .collect();
+                    (text, points)
+                })
+                .collect();
+            for piece in longest {
+                let n = rng.below(4);
+                let prefix = rng.text(&pool, n);
+                let n = rng.below(4);
+                let suffix = rng.text(&pool, n);
+                texts.push((format!("{prefix}{piece}{suffix}"), vec![prefix.len()]));
+            }
+            for (text, points) in texts {
+                if let Ok(mut f) = forced(&text, true, &env)
+                    && rests_near(&mut f, &points, &env).is_ok()
+                {
+                    same_as_scan(&walk, &f, &mut got);
+                }
+            }
+        }
+        assert!(
+            got.found > 5000 && got.apart > 500 && got.longest > 10 && got.whole > 500,
+            "the cases reach the lookup's branches: {} cases, {} with an id, {} with ids ending apart, \
+             {} with a longest-piece id, {} ending the text",
+            got.cases,
+            got.found,
+            got.apart,
+            got.longest,
+            got.whole
+        );
+    }
+
+    /// An id's text finds the id in the index, in ascending order beside the
+    /// ids that spell it alike (the byte ids of half a character all decode to
+    /// the replacement character), and a text no id spells, or none, finds
+    /// nothing.
+    #[test]
+    fn the_vocabulary_finds_ids_by_their_text() {
+        let tok = MockTokenizer;
+        let vocab = Vocab::read(&tok);
+        let mut spelled = 0;
+        for id in (0..vocab.n_vocab()).map(|i| u32::try_from(i).expect("an id")) {
+            let piece = vocab.piece(id);
+            let ids = vocab.with_text(piece);
+            assert_eq!(
+                ids.is_empty(),
+                piece.is_empty(),
+                "an id with a text is found by it: id {id} {piece:?}"
+            );
+            assert!(
+                ids.windows(2).all(|w| w[0] < w[1]) && ids.iter().all(|&i| vocab.piece(i) == piece),
+                "the ids of a text ascend and spell it: {piece:?} {ids:?}"
+            );
+            spelled += usize::from(ids.first() == Some(&id));
+        }
+        let half_characters = vocab.with_text(&char::REPLACEMENT_CHARACTER.to_string());
+        assert_eq!(
+            half_characters.len(),
+            128,
+            "the 128 byte ids from 0x80 on all decode to the replacement character"
+        );
+        assert!(vocab.with_text("zz").is_empty(), "no id spells `zz`");
+        assert!(
+            spelled > 0,
+            "the loop reached an id that is first of its text"
+        );
     }
 
     /// A watched choice's decision reads its logits from the evidence row while the pick

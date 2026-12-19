@@ -10,7 +10,13 @@ content, calls and finish reason to OUT.jsonl. It prints one line per sample
 and a `RESULT` line with the first call's counts. Any engine that serves the
 route works (bloomery-serve, llama-server), so the same body and N give two
 engines' counts side by side. `--max-tokens` sets the body's `max_tokens`, so
-two engines stop a long answer at the same length.
+two engines stop a long answer at the same length. tools/ref/first-call-serve.sh
+starts the tree's bloomery-serve on a model under a card's lock, runs this
+against it and stops it.
+
+Exit codes: 0 every band holds, 1 a band is red, 2 a bad argument, 3 a sample failed by name (`FAIL sample i: ...`
+on stderr: the server did not answer, answered an HTTP error or an error event, sent a line no SSE stream holds,
+or ended its stream with no finish reason). A failed sample ends the run before any RESULT line.
 
 `--band NAME=LO:HI` exits 1 when NAME's first-call count is outside LO..HI
 (inclusive). The band is a binomial interval at N around the rate the other
@@ -24,10 +30,47 @@ an engine that draws `shell` at 0.005 a sample is green with probability
 
 import argparse
 import collections
+import http.client
 import json
 import sys
 import time
+import urllib.error
 import urllib.request
+
+
+class SampleError(Exception):
+    """A sample that gave no answer to count, with the reason."""
+
+
+def call_key(tc, calls, last):
+    """The call a tool_calls delta belongs to. A delta with an `index` is that call's. One with none opens a call
+    when it carries an `id` (the first delta of a call always does) or when no call is open, and goes on with the
+    last call otherwise."""
+    if tc.get("index") is not None:
+        return tc["index"]
+    if tc.get("id") or last is None:
+        return max(calls, default=-1) + 1
+    return last
+
+
+def stream_lines(req):
+    """The `data:` payloads of one streamed answer; any line that is no SSE field is a named failure."""
+    try:
+        with urllib.request.urlopen(req, timeout=900) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line or line.startswith((":", "event:", "id:", "retry:")):
+                    continue
+                if not line.startswith("data:"):
+                    raise SampleError(f"a line that is no SSE field: {line[:200]!r}")
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    return
+                yield data
+    except urllib.error.HTTPError as e:
+        raise SampleError(f"HTTP {e.code} {e.reason}: {e.read(200)!r}") from e
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        raise SampleError(f"{req.full_url}: {type(e).__name__}: {e}") from e
 
 
 def sample(url, body):
@@ -37,25 +80,27 @@ def sample(url, body):
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
-    calls, reasoning, content, finish = {}, [], [], None
-    with urllib.request.urlopen(req, timeout=900) as r:
-        for raw in r:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            for ch in json.loads(data).get("choices", []):
-                delta = ch.get("delta", {})
-                reasoning.append(delta.get("reasoning_content") or "")
-                content.append(delta.get("content") or "")
-                for tc in delta.get("tool_calls") or []:
-                    c = calls.setdefault(tc.get("index", 0), {"name": "", "arguments": ""})
-                    fn = tc.get("function") or {}
-                    c["name"] += fn.get("name") or ""
-                    c["arguments"] += fn.get("arguments") or ""
-                finish = ch.get("finish_reason") or finish
+    calls, reasoning, content, finish, last = {}, [], [], None, None
+    for data in stream_lines(req):
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError as e:
+            raise SampleError(f"a data line that is no JSON: {data[:200]!r}") from e
+        if "error" in chunk:
+            raise SampleError(f"an error event: {json.dumps(chunk['error'])[:300]}")
+        for ch in chunk.get("choices", []):
+            delta = ch.get("delta", {})
+            reasoning.append(delta.get("reasoning_content") or "")
+            content.append(delta.get("content") or "")
+            for tc in delta.get("tool_calls") or []:
+                last = call_key(tc, calls, last)
+                c = calls.setdefault(last, {"name": "", "arguments": ""})
+                fn = tc.get("function") or {}
+                c["name"] += fn.get("name") or ""
+                c["arguments"] += fn.get("arguments") or ""
+            finish = ch.get("finish_reason") or finish
+    if finish is None:
+        raise SampleError("the stream ended with no finish reason (cut off)")
     return [calls[k] for k in sorted(calls)], finish, "".join(reasoning), "".join(content)
 
 
@@ -82,7 +127,11 @@ def main():
     first, finishes, t0 = collections.Counter(), collections.Counter(), time.time()
     with open(a.out, "w") as w:
         for i in range(a.n):
-            calls, finish, reasoning, content = sample(a.url.rstrip("/"), body)
+            try:
+                calls, finish, reasoning, content = sample(a.url.rstrip("/"), body)
+            except SampleError as e:
+                print(f"FAIL sample {i}: {e}", file=sys.stderr)
+                sys.exit(3)
             name = calls[0]["name"] if calls else "none"
             first[name] += 1
             finishes[finish] += 1
