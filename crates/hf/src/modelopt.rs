@@ -146,7 +146,7 @@ pub struct Normal {
 /// | NVFP4 compressed-tensors | as NVFP4, `.scale` the reciprocal of `weight_global_scale` | as NVFP4 |
 /// | F8_E4M3 with one scale a block (MXFP8's E8M0 a 32 values, an FP8 block format's), a row or the tensor | the card type the format is held in ([`Format::card_type`]): [`GgmlType::FP8_B128`] or [`GgmlType::MXFP8`], values as stored, each row block the scale of the checkpoint's block it lies in (`fp8_append`) | MXFP8 alone: [`GgmlType::MXFP8`], each row's blocks as the matrix's |
 /// | NVFP4 or MXFP8 experts of an `inkling2` checkpoint, one 3-D tensor a matrix ([`Format::Nvfp4Amax`], [`Format::Mxfp8Stacked`]) | NVFP4 (40), `.scale` an expert (its `amax` over the outer denominator), or [`GgmlType::MXFP8`], the stack's experts written one after another (`stacked_experts`) | none |
-/// | MXFP4 (OCP): E2M1 pairs, one E8M0 a 32 values; as a stack of experts one bare 3-D tensor beside its scale plane ([`Format::Mxfp4Stacked`]) | [`GgmlType::MXFP4`], each block's scale byte as stored and its codes moved to ggml's order (`mxfp4_append`), a stack one matrix an expert | [`GgmlType::MXFP4_ROWS`] for a per-expert stack kept in place ([`Format::Mxfp4`] alone), its code and scale planes as stored ([`mxfp4_rows_scale`]) |
+/// | MXFP4 (OCP): E2M1 pairs, one E8M0 a 32 values; as a stack of experts one bare 3-D tensor beside its scale plane ([`Format::Mxfp4Stacked`]) | [`GgmlType::MXFP4`], each block's scale byte as stored and its codes moved to ggml's order (`mxfp4_append`), a stack one matrix an expert | [`GgmlType::MXFP4_ROWS`] for a per-expert stack kept in place ([`Format::Mxfp4`] alone), its code and scale planes as stored ([`mxfp4_rows_scale`]); no made form, so a plan that would make them is refused (`folder::planned_tensors`) |
 /// | MLX affine, 4 or 8 bits, groups of 64 | the card type the format is held in: [`GgmlType::MLX_A4`] or [`GgmlType::MLX_A8`] for BF16 scales and biases, [`GgmlType::MLX_A4H`] or [`GgmlType::MLX_A8H`] for F16 ones, each group's words, scale and bias as stored, a stack one tensor `[k, rows, n_expert]` (`mlx_affine`) | none |
 /// | BF16, F32 | Q8_0, F32 or BF16 as [`Plain`] says | none |
 /// | BF16 with a `qscale_weight` companion | [`Use::Mxfp8Scaled`]: [`GgmlType::MXFP8`], the values rounded to E4M3 under the block's power-of-two scale ([`mxfp8_scaled`]) | none |
@@ -1290,7 +1290,11 @@ pub fn mxfp8_rows_scale<'a, 'p>(
 /// The block-scale name of MXFP4 rows ([`GgmlType::MXFP4_ROWS`], OCP's planes as the folder stores
 /// them): checks that `weight` is U8 or I8 E2M1 pairs `[rows, k/2]` of whole 32-value blocks and
 /// its scale, the one its place names, U8 or F8_E8M0 `[rows, k/32]`, shapes and byte counts only,
-/// copying neither. The format has no tensor scale.
+/// copying neither. The format has no tensor scale. A scale byte 0xFF (E8M0's NaN, which
+/// `mxfp4_append` refuses in the made form) is not looked for here: that reads every scale byte
+/// of the folder at load. The card's staging refuses it by name where the bytes are in hand
+/// (`bloomery_gpu::host::swap::Transform::apply_with`); the host's planes dot reads it as 2^127
+/// (`qdot::dot_mxfp4_planes_row`).
 pub fn mxfp4_rows_scale<'a, 'p>(
     get: &impl Fn(&str) -> Result<Raw<'a>, safetensors::Error>,
     weight: &str,
@@ -1350,8 +1354,9 @@ pub struct MlxExperts<'p> {
     pub block: &'p str,
     /// One multiplier an expert: what the header's `.scale` holds for it. NVFP4's is its
     /// `global_scale[e]` over the two formats' maxima (mlx quantizes each expert against its own
-    /// global scale, and dequantizes by it over the same product); MXFP8's is 1, its type
-    /// reading no scale.
+    /// global scale, and dequantizes by it over the same product); MXFP8's type reads no tensor
+    /// scale, so its stack holds none (empty: a header refuses a scale given to a type that reads
+    /// none, `gguf::Place::check`).
     pub scales: Vec<f32>,
     /// The stack's experts, rows and values a row (`words × 8` for nvfp4, `× 4` for mxfp8).
     pub experts: usize,
@@ -1458,7 +1463,7 @@ pub fn mlx_expert_planes<'a, 'p>(
                 })
                 .collect::<Result<Vec<_>, _>>()?
         }
-        Format::MlxMxfp8 => vec![1.0; experts],
+        Format::MlxMxfp8 => Vec::new(),
         _ => unreachable!("the match above refused every other format"),
     };
     Ok(MlxExperts {

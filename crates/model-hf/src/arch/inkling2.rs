@@ -2142,7 +2142,12 @@ mod tests {
             if nvfp4 {
                 assert_eq!(scales, &[1.0, 2.0, 3.0, 4.0], "{name}");
             } else {
-                assert_eq!(scales, &[1.0; 4], "{name}");
+                // PIN(2026-12-18): empty, where it held four ones. MXFP8 reads no tensor scale
+                // ([`GgmlType::reads_scale`]), so `Place::check` refuses a stack that holds one and
+                // `modelopt::mlx_expert_planes` gives it none; the ones were a placeholder nothing read
+                // (the arena of the Metal backend takes none for an MXFP8 layout). FAIL-first: the
+                // producer given four ones again refuses the folder at open.
+                assert!(scales.is_empty(), "{name}: {scales:?}");
             }
             let matrix = opened.header.matrix(name, 1).unwrap();
             let (words, groups) = if nvfp4 {
