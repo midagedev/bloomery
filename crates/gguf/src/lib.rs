@@ -1581,6 +1581,13 @@ pub fn tensor_bytes(blck: u64, tsz: u64, dims: &[u64]) -> Option<u64> {
     dims[1..].iter().try_fold(row, |acc, &d| acc.checked_mul(d))
 }
 
+/// `ggml_n_dims`: the dims up to the last one above 1 (at least one), the trailing unit dims dropped.
+#[must_use]
+pub fn ggml_n_dims(dims: &[u64]) -> &[u64] {
+    let n = dims.iter().rposition(|&d| d != 1).map_or(1, |p| p + 1);
+    &dims[..n.min(dims.len())]
+}
+
 /// The byte runs, in order, that hold the values `at` along dim `dim` of a tensor of `dims` held as
 /// `tsz`-byte blocks of `blck` values along dim 0 ([`tensor_bytes`]' layout): along dim 0 one run a
 /// row, whole blocks; along a dim past it one run of whole rows for each index of the dims past
@@ -1990,14 +1997,12 @@ fn parse_header(b: &[u8], len: u64) -> Result<Header, LoadError> {
             }
             dims.push(d);
         }
-        // ggml's writer stores all four dims, trailing 1s included (`[2688, 128, 1, 1]`), where
-        // its older `ggml_n_dims` writes stopped at the last dim above 1. The tensor is the same;
-        // hold the short form, the one every shape match in this workspace reads. A file that
-        // stores fewer dims keeps them as stored (this workspace's writer keeps a `[3, 1]`).
+        // A tensor stored with all four dims (`[2688, 128, 1, 1]`, as ggml's writer stores every
+        // tensor) is held in its `ggml_n_dims` form (`[2688, 128]`), the form the shape matches
+        // read; fewer dims stay as stored (this workspace's writer keeps a `[3, 1]`).
         if dims.len() == 4 {
-            while dims.len() > 1 && dims.last() == Some(&1) {
-                dims.pop();
-            }
+            let n = ggml_n_dims(&dims).len();
+            dims.truncate(n);
         }
         let type_id = rd.u32()?;
         let offset = rd.u64()?;

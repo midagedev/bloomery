@@ -529,8 +529,7 @@ impl Plan {
 /// `ggml_n_dims`: the dims a tensor header lists, trailing 1s dropped.
 #[must_use]
 pub fn ggml_dims(dims: &[u64]) -> Vec<u64> {
-    let n = dims.iter().rposition(|&d| d != 1).map_or(1, |p| p + 1);
-    dims[..n].to_vec()
+    gguf::ggml_n_dims(dims).to_vec()
 }
 
 /// The plan's row of one tensor.

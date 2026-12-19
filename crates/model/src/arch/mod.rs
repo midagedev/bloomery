@@ -734,16 +734,6 @@ pub(crate) fn one_expert_group(split: &Split, router: &str) -> Result<(), Placem
     Ok(())
 }
 
-/// A dims vector as ggml sees it: the trailing unit dims of the end are not there (a converter
-/// may write `[n]` where the loader asks `{n, 1}`, and llama.cpp's `create_tensor` takes it).
-fn ggml_dims(dims: &[u64]) -> &[u64] {
-    let mut end = dims.len();
-    while end > 1 && dims[end - 1] == 1 {
-        end -= 1;
-    }
-    &dims[..end]
-}
-
 /// Required tensors at their expected dimensions; missing names precede dimension errors.
 fn tensors_agree(split: &Split, want: Vec<(String, Vec<u64>)>) -> Result<(), PlacementError> {
     let mut missing = Vec::new();
@@ -751,7 +741,8 @@ fn tensors_agree(split: &Split, want: Vec<(String, Vec<u64>)>) -> Result<(), Pla
     for (name, dims) in want {
         match split.find(&name) {
             None => missing.push(name),
-            Some((_, info)) if ggml_dims(&info.dims) != ggml_dims(&dims) => {
+            // In the `ggml_n_dims` form: a converter may write `[n]` where the loader asks `{n, 1}`.
+            Some((_, info)) if gguf::ggml_n_dims(&info.dims) != gguf::ggml_n_dims(&dims) => {
                 let detail = format!("{name} {:?} (want {dims:?})", info.dims);
                 off.push((name, detail));
             }
