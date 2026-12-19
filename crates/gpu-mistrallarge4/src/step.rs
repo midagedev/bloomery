@@ -12,7 +12,7 @@
 
 use bloomery_gpu::arch::hybrid::{Acts, GqaCx};
 use bloomery_gpu::draft_taps::DraftTaps;
-use bloomery_gpu::head::Head;
+use bloomery_gpu::head::{Head, LogitMap};
 use bloomery_gpu::host::StepLeg;
 use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::routed_block::{RouteIn, RouterEntry};
@@ -373,17 +373,13 @@ impl<'a> LayerProgram for Step<'a> {
         self.enter(self.sh.n_layer, unit)?;
         let (gpu, softcap) = (self.gpu, self.sh.softcap);
         let head = &mut self.heads[unit];
-        let n = head.n_vocab() * head.m();
         // The projection and the argmax are the head's, of the file's type;
-        // the softcap is the one launch between them.
-        head.enqueue_with_epilogue(gpu, self.w, |logits| {
-            // 0 is no cap: the reference graph caps only on a nonzero bound.
-            if softcap > 0.0 {
-                gpu.elem()
-                    .enqueue_softcap_rows(gpu.stream(), logits, n, softcap)
-            } else {
-                Ok(())
-            }
-        })
+        // the softcap is the one launch between them. 0 is no cap: the
+        // reference graph caps only on a nonzero bound.
+        if softcap > 0.0 {
+            head.enqueue_mapped(gpu, self.w, LogitMap::softcap(softcap)?)
+        } else {
+            head.enqueue(gpu, self.w)
+        }
     }
 }

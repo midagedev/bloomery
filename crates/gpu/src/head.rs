@@ -39,9 +39,13 @@
 //! launch writes its input as for a card head, the head enqueues nothing, and
 //! the readback ([`Head::token`], [`Head::logits_to_host`]) waits for the
 //! stream, refuses a raised fault, copies the row to the host and runs the
-//! final norm, the projection and the argmax there, over the host's workers.
-//! The card holds no readback words of such a head, so a chain that reads
-//! them on the card ([`Head::copy_tokens`]) is refused by name.
+//! final norm, the projection, the head's logit epilogue and the argmax there,
+//! over the host's workers. The epilogue is the [`LogitMap`] the last launch
+//! named ([`Head::enqueue_mapped`]); a device closure
+//! ([`Head::enqueue_with_epilogue`]) has no card logits to run on and is
+//! refused by name. The card holds no readback words of such a head, so a
+//! chain that reads them on the card ([`Head::copy_tokens`]) is refused by
+//! name.
 
 use crate::Gpu;
 use crate::GpuError;
@@ -294,6 +298,83 @@ impl HeadLaunches {
     }
 }
 
+/// A logit epilogue that is a function of the logits alone: each logit times `scale` when one is
+/// set, then `cap · tanh(x / cap)`. One type holds both runs of the rule. A card head launches the
+/// `scale_rows` and `softcap_rows` kernels over its `n_vocab · m` logits between the projection and
+/// the argmax ([`Head::enqueue_mapped`]), and a host head applies [`LogitMap::apply_host`] to the
+/// logits it projects, so the argmax and the sampling read the mapped logits on either. The host's
+/// `tanh` is the standard library's, which differs from the device's by ulps. A scale or cap that is
+/// not finite and nonzero is refused by name when the map is made: the kernels refuse it too, and
+/// it would read every logit as ±inf or NaN.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogitMap {
+    scale: Option<f32>,
+    cap: f32,
+}
+
+impl LogitMap {
+    /// The softcap `cap · tanh(x / cap)` alone.
+    ///
+    /// # Errors
+    /// A `cap` that is not finite and nonzero.
+    pub fn softcap(cap: f32) -> Result<LogitMap, GpuError> {
+        LogitMap::new(None, cap)
+    }
+
+    /// Each logit times `scale` (the model's output multiplier), then the softcap at `cap`.
+    ///
+    /// # Errors
+    /// A `scale` or `cap` that is not finite and nonzero.
+    pub fn scaled_softcap(scale: f32, cap: f32) -> Result<LogitMap, GpuError> {
+        LogitMap::new(Some(scale), cap)
+    }
+
+    fn new(scale: Option<f32>, cap: f32) -> Result<LogitMap, GpuError> {
+        for (name, v) in scale
+            .map(|s| ("scale", s))
+            .into_iter()
+            .chain([("softcap", cap)])
+        {
+            if !v.is_finite() || v == 0.0 {
+                return Err(GpuError::shape(
+                    "LogitMap",
+                    format!("the {name} {v} must be finite and nonzero"),
+                ));
+            }
+        }
+        Ok(LogitMap { scale, cap })
+    }
+
+    /// The map over the first `n` values of the card's `logits`, in place: the scale's launch, then
+    /// the softcap's. Asynchronous, allocation-free, capturable.
+    fn enqueue(&self, gpu: &Gpu, logits: &mut DeviceBuffer<f32>, n: usize) -> Result<(), GpuError> {
+        let (elem, stream) = (gpu.elem(), gpu.stream());
+        if let Some(scale) = self.scale {
+            elem.enqueue_scale_rows(stream, logits, n, scale)?;
+        }
+        elem.enqueue_softcap_rows(stream, logits, n, self.cap)
+    }
+
+    /// The map over host `logits`, in place, each rounded as the card's launches round it.
+    pub fn apply_host(&self, logits: &mut [f32]) {
+        for v in logits {
+            let x = *v;
+            let scaled = self.scale.map_or(x, |s| x * s);
+            *v = (scaled / self.cap).tanh() * self.cap;
+        }
+    }
+}
+
+/// What runs over the logits between a head's projection and its argmax.
+enum Epilogue<'a> {
+    /// Nothing.
+    Plain,
+    /// A function of the logits alone: a card head launches it, a host head applies it.
+    Map(LogitMap),
+    /// Launches over the card's logits: a host head holds none to run them on.
+    Device(&'a mut dyn FnMut(&mut DeviceBuffer<f32>) -> Result<(), GpuError>),
+}
+
 /// The output head a plan reads on the host: `output_norm.weight` and `output.weight` of the
 /// file, which the plan leaves where they lie ([`Head::host`]). One row: the decode step's.
 pub struct HostHead {
@@ -318,6 +399,9 @@ struct HostState {
     /// The input row `normed` and `logits` were made from; they hold it only while `held`.
     from: Vec<f32>,
     held: bool,
+    /// The epilogue the last launch named: `logits` are the projection's under it, and a change
+    /// of it ends `held`.
+    map: Option<LogitMap>,
     normed: Tensor2,
     logits: Tensor2,
 }
@@ -377,6 +461,7 @@ impl HostHead {
                 },
                 from: vec![0.0; hidden],
                 held: false,
+                map: None,
                 normed: Tensor2 {
                     ne0: hidden,
                     ne1: 1,
@@ -391,12 +476,22 @@ impl HostHead {
         })
     }
 
+    /// The epilogue the readback applies to the projected logits, from the last launch (`None`
+    /// after a plain one). A change of it ends the held readback.
+    fn set_map(&self, map: Option<LogitMap>) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.map != map {
+            st.map = map;
+            st.held = false;
+        }
+    }
+
     /// `read` over the normed row and the logits of the card's input row `x`. The row is copied
     /// down, and the projection (the final RMS norm by the gain, then `output.weight`'s own type,
-    /// `model::ops::matmul_q`, which quantizes the row into the format that type reads) runs only
-    /// when it is not the row the held result was made from, so a second readback of one step is
-    /// a copy. Refused by name: a row of another width than the head's and the projection's own
-    /// refusals.
+    /// `model::ops::matmul_q`, which quantizes the row into the format that type reads, then the
+    /// epilogue of the last launch) runs only when it is not the row the held result was made
+    /// from under that epilogue, so a second readback of one step is a copy. Refused by name: a
+    /// row of another width than the head's and the projection's own refusals.
     fn with_row<R>(
         &self,
         stream: &CudaStream,
@@ -441,6 +536,9 @@ impl HostHead {
                 GpuError::shape(WHAT, format!("no shard {} in the file", self.shard))
             })?;
             matmul_q_into(gguf, &self.out, &st.normed, &mut st.logits)?;
+            if let Some(map) = st.map {
+                map.apply_host(&mut st.logits.data);
+            }
             st.from.copy_from_slice(&st.x.data);
             st.held = true;
         }
@@ -455,14 +553,16 @@ impl HostHead {
     /// The logits of `rows` token-major rows at the start of the card's `x`, row-major (`rows`
     /// rows of `n_vocab`): the rows copied down, the final RMS norm by the gain on each, then one
     /// projection of every row by `output.weight`'s own type ([`matmul_q`], each column's dot the
-    /// one-row call's), so the weight is read once for all of them. Leaves the held row of
-    /// [`HostHead::with_row`] as it was. Refused by name: no rows, more than [`HOST_HEAD_ROWS`],
-    /// a buffer shorter than the rows, and the projection's own refusals.
+    /// one-row call's), so the weight is read once for all of them, and `map` applied to every
+    /// logit. Leaves the held row of [`HostHead::with_row`] as it was. Refused by name: no rows,
+    /// more than [`HOST_HEAD_ROWS`], a buffer shorter than the rows, and the projection's own
+    /// refusals.
     fn logits_rows(
         &self,
         stream: &CudaStream,
         x: &DeviceBuffer<f32>,
         rows: usize,
+        map: Option<LogitMap>,
     ) -> Result<Vec<f32>, GpuError> {
         const WHAT: &str = "Head::host_logits_rows";
         let hidden = self.gain.len();
@@ -498,6 +598,9 @@ impl HostHead {
                     logits.ne0, logits.ne1, self.n_vocab
                 ),
             ));
+        }
+        if let Some(map) = map {
+            map.apply_host(&mut logits.data);
         }
         Ok(std::mem::take(&mut logits.data))
     }
@@ -745,8 +848,8 @@ impl Head {
 
     /// The decode head, `m = 1`, of a plan that leaves the head on the host: the input row on
     /// the card, written by the chain's last launch, and everything past it `host`'s
-    /// ([`Head::enqueue`] launches nothing; the readback runs the norm, the projection and the
-    /// argmax on the host). Load-time only.
+    /// ([`Head::enqueue`] launches nothing, and a [`LogitMap`] is only noted; the readback runs
+    /// the norm, the projection, the map and the argmax on the host). Load-time only.
     pub fn host(gpu: &Gpu, host: HostHead) -> Result<Head, GpuError> {
         let stream = gpu.stream();
         let (hidden, n_vocab) = (host.gain.len(), host.n_vocab);
@@ -867,11 +970,14 @@ impl Head {
 
     /// [`Head::enqueue`] with `epilogue` run over the logits between the
     /// projection and the argmax, for a chain whose logits take a function of
-    /// their own (a softcap): the projection and the argmax are those of the
-    /// file's `output.weight` type, and the argmax reads what `epilogue`
-    /// leaves. The logits are `n_vocab · m` values as the projection writes
-    /// them. Allocation-free and asynchronous when `epilogue` is, so capture
-    /// records the same body.
+    /// their own (MultiMax, a padded vocabulary's tail): the projection and the
+    /// argmax are those of the file's `output.weight` type, and the argmax reads
+    /// what `epilogue` leaves. The logits are `n_vocab · m` values as the
+    /// projection writes them. Allocation-free and asynchronous when `epilogue`
+    /// is, so capture records the same body. A closure runs over the card's
+    /// logits, which a head read on the host never holds: it is refused by name
+    /// there, and an epilogue that is a function of the logits alone is a
+    /// [`LogitMap`], [`Head::enqueue_mapped`].
     pub fn enqueue_with_epilogue<E>(
         &mut self,
         gpu: &Gpu,
@@ -881,34 +987,35 @@ impl Head {
     where
         E: FnMut(&mut DeviceBuffer<f32>) -> Result<(), GpuError>,
     {
-        self.enqueue_over_with(gpu, w, w, &mut epilogue)
+        self.enqueue_over_with(gpu, w, w, Epilogue::Device(&mut epilogue))
     }
 
-    /// [`Head::enqueue_with_epilogue`] with the Muse family's logit epilogue: each of the `n_vocab ·
+    /// [`Head::enqueue`] with `map` over the logits between the projection and
+    /// the argmax: a card head launches it, a host head applies it on the logits
+    /// its readback projects, so the argmax and the sampling read the mapped
+    /// logits on either. A later plain launch ends the map. Asynchronous,
+    /// allocation-free and capturable on a card head.
+    pub fn enqueue_mapped(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        map: LogitMap,
+    ) -> Result<(), GpuError> {
+        self.enqueue_over_with(gpu, w, w, Epilogue::Map(map))
+    }
+
+    /// [`Head::enqueue_mapped`] with the Muse family's logit epilogue: each of the `n_vocab ·
     /// m` logits times `scale` (the model's output multiplier), then `cap · tanh(x / cap)`
-    /// (`ElemKernels::enqueue_scale_rows`, `enqueue_softcap_rows`), before the argmax reads them.
-    /// Two launches over the projection's logits, whatever file type `output.weight` is. A scale
-    /// or cap that is not finite and nonzero is refused by name, and so is a host head, whose
-    /// logits the card never holds. Asynchronous, allocation-free, capturable.
+    /// ([`LogitMap::scaled_softcap`]), before the argmax reads them. Two launches over the
+    /// projection's logits on a card head, whatever file type `output.weight` is. A scale or cap
+    /// that is not finite and nonzero is refused by name.
     pub fn enqueue_softcapped(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
         (scale, cap): (f32, f32),
     ) -> Result<(), GpuError> {
-        if self.reads_on_host() {
-            return Err(GpuError::state(
-                "Head::enqueue_softcapped",
-                "a head whose logits are on the card: this one is read on the host, where the \
-                 scale and the softcap would never run",
-            ));
-        }
-        let n = self.n_vocab * self.m;
-        let (elem, stream) = (gpu.elem(), gpu.stream());
-        self.enqueue_with_epilogue(gpu, w, |logits: &mut DeviceBuffer<f32>| {
-            elem.enqueue_scale_rows(stream, logits, n, scale)?;
-            elem.enqueue_softcap_rows(stream, logits, n, cap)
-        })
+        self.enqueue_mapped(gpu, w, LogitMap::scaled_softcap(scale, cap)?)
     }
 
     /// [`Head::enqueue`] with the norm's gain read from `gain` and the
@@ -919,21 +1026,37 @@ impl Head {
         gain: &Weights,
         out: &Weights,
     ) -> Result<(), GpuError> {
-        self.enqueue_over_with(gpu, gain, out, &mut |_: &mut DeviceBuffer<f32>| Ok(()))
+        self.enqueue_over_with(gpu, gain, out, Epilogue::Plain)
     }
 
     /// The one body of the head's launches past the input row: the norm, the
-    /// projection of `out`'s type, `epilogue` over the logits, the argmax.
+    /// projection of `out`'s type, `epilogue` over the logits, the argmax. A
+    /// host head launches nothing: its readback runs all of it, so the body
+    /// notes the map there and refuses a closure.
     fn enqueue_over_with(
         &mut self,
         gpu: &Gpu,
         gain: &Weights,
         out: &Weights,
-        epilogue: &mut dyn FnMut(&mut DeviceBuffer<f32>) -> Result<(), GpuError>,
+        epilogue: Epilogue<'_>,
     ) -> Result<(), GpuError> {
-        if self.host.is_some() {
-            // The host holds the norm's gain and the projection: the readback runs them.
-            return Ok(());
+        if let Some(host) = &self.host {
+            return match epilogue {
+                Epilogue::Plain => {
+                    host.set_map(None);
+                    Ok(())
+                }
+                Epilogue::Map(map) => {
+                    host.set_map(Some(map));
+                    Ok(())
+                }
+                Epilogue::Device(_) => Err(GpuError::state(
+                    "Head::enqueue_with_epilogue",
+                    "a head whose logits are on the card: this one is read on the host, which \
+                     runs no device epilogue (a function of the logits alone is a LogitMap, \
+                     Head::enqueue_mapped)",
+                )),
+            };
         }
         let stream = gpu.stream();
         let shape = (self.eps, self.hidden, self.m);
@@ -1061,7 +1184,11 @@ impl Head {
                 true
             }
         };
-        epilogue(&mut self.logits)?;
+        match epilogue {
+            Epilogue::Plain => {}
+            Epilogue::Map(map) => map.enqueue(gpu, &mut self.logits, self.n_vocab * self.m)?,
+            Epilogue::Device(launches) => launches(&mut self.logits)?,
+        }
         if finite_argmax {
             return self.argmax_finite(gpu, fault);
         }
@@ -1121,8 +1248,9 @@ impl Head {
     /// [`Head::logits_to_host`] are unchanged.
     /// Pure enqueues, so the same body is what a capture records. Public
     /// because an architecture crate's chain writes its own tail (a fused
-    /// projection the shared one holds no launch of); a logit epilogue over
-    /// the head's own projection is [`Head::enqueue_with_epilogue`]'s.
+    /// projection the shared one holds no launch of); a scale or softcap of
+    /// the logits is [`Head::enqueue_mapped`]'s, another kernel over the head's
+    /// own projection [`Head::enqueue_with_epilogue`]'s.
     pub fn enqueue_with_tail<F>(&mut self, gpu: &Gpu, w: &Weights, tail: F) -> Result<(), GpuError>
     where
         F: FnOnce(
@@ -1189,7 +1317,8 @@ impl Head {
 
     /// `read` over the normed row and the logits of the input row as it stands, a host head's
     /// readback: the engine stream waited for, a raised fault refused, the row copied and
-    /// projected on the host unless the held projection is of it.
+    /// projected on the host, the last launch's [`LogitMap`] applied, unless the held projection
+    /// is of it.
     fn host_row<R>(
         &self,
         gpu: &Gpu,
@@ -1207,14 +1336,16 @@ impl Head {
 
     /// The logits of `rows` token-major rows at the start of `x` (a pass's final mix), row-major,
     /// projected on the host at once, when the head is the host's ([`HOST_HEAD_ROWS`] rows at
-    /// most); `None` for a card head, whose rows a caller runs through [`Head::enqueue`] one at a
-    /// time. Waits for the stream and refuses a raised fault first, as the host head's readback
-    /// does.
+    /// most), `map` applied to each; `None` for a card head, whose rows a caller runs through
+    /// [`Head::enqueue`] (or [`Head::enqueue_mapped`]) one at a time. A caller whose head has an
+    /// epilogue names it here, as the launches of the card head would. Waits for the stream and
+    /// refuses a raised fault first, as the host head's readback does.
     pub fn host_logits_rows(
         &self,
         gpu: &Gpu,
         x: &DeviceBuffer<f32>,
         rows: usize,
+        map: Option<LogitMap>,
     ) -> Result<Option<Vec<f32>>, GpuError> {
         const WHAT: &str = "Head::host_logits_rows";
         let Some(h) = &self.host else {
@@ -1225,7 +1356,7 @@ impl Head {
         if let Some(fault) = gpu.fault_settled()? {
             return Err(GpuError::fault(WHAT, fault));
         }
-        h.logits_rows(stream, x, rows).map(Some)
+        h.logits_rows(stream, x, rows, map).map(Some)
     }
 
     /// The head is read on the host: its normed rows and logits are not on the card.
@@ -1921,32 +2052,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().expect("the temp dir"));
     }
 
-    /// A host head reads its logits back on the host, where the scale and the softcap of
-    /// [`Head::enqueue_softcapped`] never run: the call is refused by name, not answered with the
-    /// raw logits. Mutant: `enqueue_softcapped` without the `reads_on_host` check.
-    #[test]
-    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_a_host_head_refuses_the_softcap_epilogue_by_name() {
-        const K: usize = 256;
-        const N_VOCAB: usize = 8;
-        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
-        let rows = q6k_rows(N_VOCAB, K);
-        let gain_bytes: Vec<u8> = vec![1.0f32; K]
+    /// A Q6_K host head over `n_vocab` random rows of width `k` (a unit gain), the weights holding
+    /// the gain beside it, and the file's path for the caller to remove.
+    fn host_head_of(
+        gpu: &Gpu,
+        tag: &str,
+        (k, n_vocab): (usize, usize),
+    ) -> (Head, Weights, std::path::PathBuf) {
+        let rows = q6k_rows(n_vocab, k);
+        let gain_bytes: Vec<u8> = vec![1.0f32; k]
             .iter()
             .flat_map(|g| g.to_le_bytes())
             .collect();
         let path = write_file(
-            "host-head-softcap",
+            tag,
             &[
                 (
                     HEAD_TENSOR,
-                    vec![K as u64, N_VOCAB as u64],
+                    vec![k as u64, n_vocab as u64],
                     GgmlType::Q6_K,
                     &rows,
                 ),
                 (
                     "output_norm.weight",
-                    vec![K as u64],
+                    vec![k as u64],
                     GgmlType::F32,
                     &gain_bytes,
                 ),
@@ -1956,17 +2085,237 @@ mod tests {
         let w = Weights::load_where(gpu.stream(), &split, |n| n == output_norm())
             .expect("the gain resident");
         let host = HostHead::open(Arc::clone(&split), 1e-6).expect("a host head");
-        let mut head = Head::host(&gpu, host).expect("a host head");
+        (Head::host(gpu, host).expect("a host head"), w, path)
+    }
+
+    /// The input row the host head tests read: the fixture's plain head over it, its logits, and a
+    /// cap at 0.6 of their rms, which puts logits scaled by 0.75 at 1.25 caps rms.
+    fn host_head_logits(head: &mut Head, gpu: &Gpu, w: &Weights, k: usize) -> (Vec<f32>, f32) {
+        let x: Vec<f32> = (0..k)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        head.set_input(gpu, &x).expect("the input");
+        head.enqueue(gpu, w).expect("the plain host head");
+        let raw = head.logits_to_host(gpu).expect("the raw logits");
+        let rms =
+            (raw.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / raw.len() as f64).sqrt();
+        (raw, (0.6 * rms) as f32)
+    }
+
+    /// A host head reads its logits back on the host, so the scale and the softcap of
+    /// [`Head::enqueue_softcapped`] run on the logits it projects: each is `cap · tanh(scale · x /
+    /// cap)` of the plain head's own logit `x`, within the host `tanh`'s rounding, the cap set
+    /// from the raw logits' spread so a fifth of them or more sit past its knee (a head that
+    /// hands the sampler the raw logits reads far off). The logits are asserted, not the token:
+    /// the softcap keeps the order, and a token is the same with or without it. Mutant: the
+    /// epilogue dropped on the host (red at the first capped logit).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_host_head_applies_the_scale_and_softcap_epilogue() {
+        const K: usize = 256;
+        const N_VOCAB: usize = 640;
+        const SCALE: f32 = 0.75;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let (mut head, w, path) = host_head_of(&gpu, "host-head-epilogue", (K, N_VOCAB));
+        assert!(head.reads_on_host());
+        let (raw, cap) = host_head_logits(&mut head, &gpu, &w, K);
+
+        head.enqueue_softcapped(&gpu, &w, (SCALE, cap))
+            .expect("the capped host head");
+        let got = head.logits_to_host(&gpu).expect("the capped logits");
+        assert_eq!(got.len(), N_VOCAB);
+        let mut knee = 0usize;
+        for (i, (&g, &r)) in got.iter().zip(&raw).enumerate() {
+            let scaled = f64::from(r) * f64::from(SCALE);
+            let want = f64::from(cap) * (scaled / f64::from(cap)).tanh();
+            assert!(
+                (f64::from(g) - want).abs() <= 2e-6 * want.abs() + 1e-6,
+                "logit {i}: the host's {g}, cap·tanh(scale·{r}/cap) = {want}"
+            );
+            knee += usize::from(scaled.abs() > 0.5 * f64::from(cap));
+        }
+        assert!(
+            knee * 5 >= N_VOCAB,
+            "{knee} of {N_VOCAB} logits past the knee: the cap does not tell the epilogue from none"
+        );
+        let best = (0..N_VOCAB).fold(0, |b, i| if got[i] > got[b] { i } else { b });
+        assert_eq!(
+            head.token(&gpu).expect("the token") as usize,
+            best,
+            "the token is the first largest of the capped logits"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("the temp dir"));
+    }
+
+    /// The host head holds its readback by the input row, so a launch that changes the epilogue
+    /// over the same row ends the hold: raw, then capped, on one head and one row, reads the
+    /// capped logits the second time. Mutant: `set_map` leaving the readback held (red here).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_host_head_reads_a_new_epilogue_over_the_row_it_holds() {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let (mut head, w, path) = host_head_of(&gpu, "host-head-held-map", (256, 640));
+        let (raw, cap) = host_head_logits(&mut head, &gpu, &w, 256);
+        head.enqueue_softcapped(&gpu, &w, (1.0, cap))
+            .expect("the capped host head");
+        let got = head.logits_to_host(&gpu).expect("the capped logits");
+        let moved = got
+            .iter()
+            .zip(&raw)
+            .filter(|(g, r)| (*g - *r).abs() > 1e-3)
+            .count();
+        assert!(
+            moved * 5 >= raw.len(),
+            "{moved} of {} logits moved: the capped read answered with the held raw logits",
+            raw.len()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("the temp dir"));
+    }
+
+    /// A plain launch ends the epilogue of an earlier one: capped, then plain, on one head and one
+    /// row, reads the first read's raw logits again, bit for bit. Mutant: a plain launch that
+    /// leaves the stored epilogue (red here).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_plain_launch_ends_a_host_heads_epilogue() {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let (mut head, w, path) = host_head_of(&gpu, "host-head-plain-after", (256, 640));
+        let (raw, cap) = host_head_logits(&mut head, &gpu, &w, 256);
+        head.enqueue_softcapped(&gpu, &w, (1.0, cap))
+            .expect("the capped host head");
+        let _ = head.logits_to_host(&gpu).expect("the capped logits");
+        head.enqueue(&gpu, &w).expect("the plain host head again");
+        let again = head.logits_to_host(&gpu).expect("the raw logits again");
+        assert!(
+            again
+                .iter()
+                .zip(&raw)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "a plain launch after a capped one reads the raw logits, the first read's bit for bit"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("the temp dir"));
+    }
+
+    /// A host head's batch of rows ([`Head::host_logits_rows`]) applies the epilogue it is handed
+    /// to every logit once: the capped batch is the plain batch's logits through
+    /// [`LogitMap::apply_host`], bit for bit, and a fifth of them or more moved. Mutant: the map
+    /// ignored in `HostHead::logits_rows` (red at the capped batch).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_host_heads_row_batch_applies_the_epilogue_it_is_handed() {
+        const K: usize = 256;
+        const N_VOCAB: usize = 640;
+        const ROWS: usize = 3;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let (mut head, w, path) = host_head_of(&gpu, "host-head-rows", (K, N_VOCAB));
+        let (_, cap) = host_head_logits(&mut head, &gpu, &w, K);
+        let x: Vec<f32> = (0..ROWS * K)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        let rows = DeviceBuffer::from_host(gpu.stream(), &x).expect("the rows on the card");
+        let map = LogitMap::scaled_softcap(0.75, cap).expect("a map");
+        let batch = |map: Option<LogitMap>| {
+            head.host_logits_rows(&gpu, &rows, ROWS, map)
+                .expect("the rows")
+                .expect("a host head")
+        };
+        let plain = batch(None);
+        let capped = batch(Some(map));
+        assert_eq!(
+            (plain.len(), capped.len()),
+            (ROWS * N_VOCAB, ROWS * N_VOCAB)
+        );
+        let mut want = plain.clone();
+        map.apply_host(&mut want);
+        assert!(
+            capped
+                .iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "the capped batch is the plain batch through the map, every row"
+        );
+        let moved = capped
+            .iter()
+            .zip(&plain)
+            .filter(|(c, p)| (*c - *p).abs() > 1e-3)
+            .count();
+        assert!(
+            moved * 5 >= capped.len(),
+            "{moved} of {} logits moved: the batch answered with the raw logits",
+            capped.len()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("the temp dir"));
+    }
+
+    /// A host head runs no device closure: [`Head::enqueue_with_epilogue`] on one is refused by
+    /// name, not answered with the raw logits. Mutant: the early `Ok(())` for a host head.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_host_head_refuses_a_device_epilogue_by_name() {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let (mut head, w, path) = host_head_of(&gpu, "host-head-closure", (256, 8));
         assert!(head.reads_on_host());
         let err = head
-            .enqueue_softcapped(&gpu, &w, (0.25, 20.0))
-            .expect_err("a host head runs no epilogue")
+            .enqueue_with_epilogue(&gpu, &w, |_| Ok(()))
+            .expect_err("a host head runs no device epilogue")
             .to_string();
         assert!(
-            err.contains("Head::enqueue_softcapped") && err.contains("host"),
+            err.contains("Head::enqueue_with_epilogue") && err.contains("host"),
             "{err}"
         );
         let _ = std::fs::remove_dir_all(path.parent().expect("the temp dir"));
+    }
+
+    /// A [`LogitMap`] on host logits is the scale and then the softcap, in that order (the card's
+    /// two launches), each logit `cap · tanh(scale · x / cap)` within the host `tanh`'s rounding; the
+    /// softcap alone is the same with no scale; and a scale or cap that is not finite and nonzero
+    /// is refused by name when the map is made, as the kernels refuse it. Mutants: the softcap
+    /// before the scale (red at the scaled map's first logit past the knee), the scale ignored.
+    #[test]
+    fn a_logit_map_scales_then_caps_and_refuses_what_the_card_refuses() {
+        let raw = [-90.0f32, -40.0, -12.0, -1.5, 0.0, 0.7, 6.0, 12.0, 90.0];
+        let (scale, cap) = (0.25f32, 3.0f32);
+        let check = |map: LogitMap, scale: f64| {
+            let mut got = raw;
+            map.apply_host(&mut got);
+            for (&g, &r) in got.iter().zip(&raw) {
+                let want = f64::from(cap) * (f64::from(r) * scale / f64::from(cap)).tanh();
+                assert!(
+                    (f64::from(g) - want).abs() <= 2e-6 * want.abs() + 1e-7,
+                    "{map:?}: {r} maps to {g}, cap·tanh(scale·x/cap) = {want}"
+                );
+            }
+            got
+        };
+        let capped = check(LogitMap::softcap(cap).expect("a softcap"), 1.0);
+        let scaled = check(
+            LogitMap::scaled_softcap(scale, cap).expect("a scaled softcap"),
+            f64::from(scale),
+        );
+        assert!(
+            capped.iter().zip(&scaled).any(|(a, b)| (a - b).abs() > 0.1),
+            "the scale moves the capped logits: {capped:?} against {scaled:?}"
+        );
+        for bad in [0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for err in [
+                LogitMap::softcap(bad).expect_err("a cap").to_string(),
+                LogitMap::scaled_softcap(scale, bad)
+                    .expect_err("a cap")
+                    .to_string(),
+            ] {
+                assert!(
+                    err.contains("softcap") && err.contains("finite and nonzero"),
+                    "{bad}: {err}"
+                );
+            }
+            let err = LogitMap::scaled_softcap(bad, cap)
+                .expect_err("a scale")
+                .to_string();
+            assert!(
+                err.contains("scale") && err.contains("finite and nonzero"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     /// The host head's argmax is the first index of the largest logit, ties included, and a

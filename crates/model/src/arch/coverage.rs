@@ -1721,8 +1721,9 @@ struct RowPin {
 /// FFN dispatch and the common card leg), and `Body35`'s shared expert
 /// ([`qwen35_shared`]),
 /// and the glm5next, mimo2 and solar2 bodies' token embedding (the host's rows,
-/// `GgmlType::dequants_alone`), and the gemma-embedding2 encoder's token table
-/// and per-layer input projection (the host's rows), each `what` naming the
+/// `GgmlType::dequants_alone`), the gemma-embedding2 encoder's token table
+/// and per-layer input projection (the host's rows), and the nemotron decision
+/// body's token table and output head (the host's rows), each `what` naming the
 /// types its row takes or the table row it follows.
 const ROW_PINS: &[RowPin] = &[
     RowPin {
@@ -1738,8 +1739,8 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::Head,
         matrices: true,
         names: None,
-        what: "output head (the label rows on the host: the types dequant_row decodes)",
-        row: GgmlType::has_dequant,
+        what: "output head (the label rows on the host: the types dequant_row decodes, none that reads a tensor scale)",
+        row: GgmlType::dequants_alone,
     },
     // The Ergo body's sites: the head128 binding's projections (the fused stack split at the
     // load into the three stems), the dense block's and the shared expert's matrices by name
@@ -4294,10 +4295,14 @@ mod tests {
         }
     }
 
-    /// The gemma-embedding2 per-layer input projection and the nemotron-decision token table are
-    /// host rows too: an NVFP4 one is an item naming the type, a BF16 one (the published NVFP4
-    /// release's own `token_embd`) is none. Mutant: either pin's row back to `has_dequant`.
+    /// The gemma-embedding2 per-layer input projection and the nemotron-decision token table and
+    /// output head are host rows too: an NVFP4 one is an item naming the type, a BF16 one (the
+    /// published NVFP4 release's own `token_embd`) is none. Mutant: any of the three pins' row
+    /// back to `has_dequant`.
     // PIN(2026-12-19): the two pins left NVFP4 out with the embedding pins above; same derivation.
+    // PIN(2026-12-19): the nemotron-decision head left NVFP4 out too; derivation: its label rows
+    // are read by `decision::rows::output_rows`, one `dequant_row` a row, and no walk there
+    // multiplies the `<stem>.scale` an NVFP4 `output.weight` carries.
     #[test]
     fn the_other_host_row_pins_refuse_a_type_that_reads_a_tensor_scale() {
         let ty = GgmlType::NVFP4;
@@ -4335,6 +4340,25 @@ mod tests {
             )]
         );
         assert_eq!(table(GgmlType::BF16), Vec::<String>::new());
+        let head = |ty: GgmlType| {
+            items(
+                Program::NemotronDecisionBody,
+                &ModelTensor {
+                    name: "output.weight".into(),
+                    layer: None,
+                    ..matrix("", Role::Head, ty)
+                },
+            )
+        };
+        assert_eq!(
+            head(ty),
+            [format!(
+                "{ty} output head (the label rows on the host: the types dequant_row decodes, none that reads a tensor scale)"
+            )]
+        );
+        for ty in [GgmlType::BF16, GgmlType::Q8_0, GgmlType::Q6_K] {
+            assert_eq!(head(ty), Vec::<String>::new(), "{ty}");
+        }
     }
 
     // PIN(2026-10-22): MXFP8/FP8_B128 dense and Q8_0 indexer refusals were wrong: both walks launch them.

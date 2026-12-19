@@ -6,7 +6,7 @@
 #   tools/mac-setup.sh --self-test   every check against stub tools on a scratch PATH; no install, no cargo (check-recipes runs it)
 #
 # The pieces and their owners:
-#   python3 ≥ 3.11     tools/check-ptx-names.py reads tomllib (3.11); every tools/*.py runs under it
+#   python3 ≥ 3.11     every tools/*.py runs under it
 #   Python modules     the python3-* packages tools/nightly/install.sh puts on the Linux host nightly for the same self-tests
 #                      (check-recipes' pytools units), read from that file: one list for both hosts. python3-numpy is the
 #                      module numpy, python3-pil is PIL (pip and Homebrew name it pillow); a package this script cannot name
