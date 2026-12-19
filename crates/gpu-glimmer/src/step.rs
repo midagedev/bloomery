@@ -97,12 +97,13 @@ impl Fixed<'_> {
     fn attention(&self, walk: &mut Walk<'_>, l: usize) -> Result<(), GpuError> {
         let (gpu, binding, layer) = (self.gpu, &self.bindings[l], &self.layers[l]);
         let m = walk.m;
-        // SAFETY: the rows' positions are consecutive from `at` and each key count is its
-        // position + 1 (the embedding lookup writes both); the unit fits one append-then-attend
-        // chunk of every layer (the pass's rows are the least chunk, the step's is one row) and
-        // the stores hold every earlier position the call continues from.
+        // The contract both arms below rest on: the rows' positions are consecutive from `at` and
+        // each key count is its position + 1 (the embedding lookup writes both); the unit fits one
+        // append-then-attend chunk of every layer (the pass's rows are the least chunk, the step's
+        // is one row) and the stores hold every earlier position the call continues from.
         let staged = walk.taps.is_some();
         if !staged {
+            // SAFETY: the contract above holds for the fused call.
             unsafe {
                 binding.enqueue_gated(
                     gpu,
@@ -121,6 +122,7 @@ impl Fixed<'_> {
             binding.enqueue_norm(gpu, self.w, &mut walk.b.attention, &walk.b.s.x, m)?;
             walk.tap(self, (TapKind::AttnNorm, l), Source::Normed)?;
             binding.enqueue_qkv(gpu, self.w, self.k, &mut walk.b.attention, m)?;
+            // SAFETY: the contract above holds for the staged append-then-attend.
             unsafe {
                 binding.enqueue_attend(
                     gpu,

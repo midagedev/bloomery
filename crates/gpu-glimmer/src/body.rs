@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use bloomery_gpu::attention_h128::{Binding, Cache, Kernels, Scratch as AttnScratch};
+use bloomery_gpu::attention_h128::{ArmSites, Binding, Cache, Kernels, Scratch as AttnScratch};
 use bloomery_gpu::elem::GatedJoin;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::gemm::Gemm32Kernels;
@@ -643,6 +643,29 @@ fn held_after_rollback(held: u32, pos: u32) -> Result<u32, String> {
         ));
     }
     Ok(pos)
+}
+
+/// Whether the step's attention projections run the gemv (the default) or the wide arm the pass runs
+/// ([`bloomery_gpu::attention_h128::Scratch::set_narrow`]): the exact twin a gate holds the pass's rows to bit for
+/// bit. Eager mode only: a graph captured under one setting keeps it.
+pub fn set_attention_narrow(m: &mut GlimmerModel, on: bool) -> Result<(), GpuError> {
+    m.set_mode(StepMode::Eager);
+    let (_, _, body) = m.body_parts(WHAT)?;
+    body.step.attention.set_narrow(on);
+    Ok(())
+}
+
+/// Whether the loaded step's scratch holds the gemv arm ([`bloomery_gpu::attention_h128::Scratch::narrow_held`]): `false`
+/// means every attention projection of a step runs the wide arm, [`set_attention_narrow`] or not.
+pub fn attention_narrow_held(m: &GlimmerModel) -> Result<bool, GpuError> {
+    Ok(m.body(WHAT)?.step.attention.narrow_held())
+}
+
+/// The attention projection launches the loaded step's scratch enqueued since the last call, by arm, and zero them
+/// ([`bloomery_gpu::attention_h128::Scratch::take_arm_sites`]): a gate's proof that a walk ran one arm at every site.
+pub fn attention_take_arm_sites(m: &mut GlimmerModel) -> Result<ArmSites, GpuError> {
+    let (_, _, body) = m.body_parts(WHAT)?;
+    Ok(body.step.attention.take_arm_sites())
 }
 
 /// Arm or disarm the taps of a loaded body, under eager steps (a capture then carries them): the

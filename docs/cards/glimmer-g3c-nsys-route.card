@@ -1,0 +1,25 @@
+# G3c's second profile (kind profile): the serve seat's graph replays of the Glimmer NVFP4 folder after the attention projections took the
+# gemv at one column (docs/cards/glimmer-g3c-route.card), one nsys, the table of docs/cards/glimmer-g3c-nsys.card. Paper [derived] from the
+# first trace: 31,305 us kernel sum less 21,471 (gemm_nvfp4p) less 150 (gemm_route) less 100 (quantize_gemm32) is 9,584 us; the 52 layers'
+# q, gate, k, v and o gemvs plus the two q8_1 quantizes (+ 104 x 1.1 us) are 2,486 us as G4 measured that unit at m = 1 (47.8 us), so the
+# replay is 12,070 us; the nvfp4_gemv table rows at grids 512 (q, gate: 4096 rows), 32 (k, v: 256 rows) and 832 (o: 6,656 rows, K 4,096)
+# are the new terms: q and gate 15.3 MB each at ~1.5 TB/s = 10 us, k and v 0.96 MB each at 4..8 us (one warp walks K = 6,656 per row),
+# o 15.3 MB at ~1.5 TB/s = 10 us; with the quantizes 48 us a layer.
+# AFTER THE RUN (2026-12-19; the card below is the prediction as written): 91 replays, 1152 kernels a launch (95 of 95 whole, the call-time cut agrees on 95 of 95),
+# kernel sum 11,983.1 us (min 11,968.1, max 11,992.3) inside 11.6..13.5 (decide-in), 0.7 % under the paper's 12,070; first-start to last-end 12,192.0 us, in-chain gaps
+# 208.9 us, period 12,462.1 us; no gemm_nvfp4p; nvfp4_gemv grids 2496 (46.51 us, 1,607 GB/s), 832 (down 51 us and o 10.7 us), 512 (10.87 us), 32 (6.06 us) and 25256 (447.4 us).
+# The sitting's nsys-serve.sh lost its report to the lease's 9 s stop grace (nsys writes after the SIGINT): the .nsys-rep was exported by hand (nsys 2026.1.3).
+kind: profile
+question: what do the one-column attention gemvs cost in the graph replay, and what is left between the replay and the 8.32 ms byte floor?
+term: graph-kernel sum of one decode replay (ms), NVFP4 folder, RTX 5090, depth 128, the serve seat's captured step with the gemv route
+unit: ms
+predict: 11.6..13.5
+condition: the lease held with this card and the 5090 empty before and after, the witness block opens with the card name and power limit
+  and the Xid count is unchanged, the table names nvfp4_gemv at grids 2496 (gate, up), 832 (down and o), 512 (q, gate), 32 (k, v) and 25256
+  (head) and no gemm_nvfp4p, kernels a launch modal at 1152, the call-time cut agrees with the correlation cut, at least 80 whole replays,
+  http 200 with predicted_n 96
+decide-in: 11.6 to 13.5 ms: the route is at its paper; write the residue as the floor's gap (MLP gemv 7.96 ms at 1,602 GB/s, attention
+  ~2.5 ms, glue ~1.5 ms, head 0.45 ms) and decide the fork of k, v and the gate beside q on the measured k and v rows
+decide-below: under 11.6 ms: a kernel dropped out of the walk or a site did not run; read the per-site rows against the model's tensors
+decide-above: over 13.5 ms: a narrow gemv (k, v at 32 blocks, or q at 512) runs far below its bytes; read the rows' GB/s and fix that
+  shape's launch (rows a block, split K) at the gemv's owner before any other change

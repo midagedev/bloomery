@@ -1,0 +1,27 @@
+# G3c's control: the same trace on Meta's Q4_K file, the seat the folder's table is read against. Header read on the box
+# (tools of the round, 731 tensors, every weight tensor type 12 = Q4_K, the norms F32): per-token bytes = total 15,673.1 MB less the
+# token embedding 756.5 MB = 14,916.7 MB (the head's 756.5 MB included), against the folder's 14,910.8 MB: one byte roof, 8.32 ms at
+# 1,792 GB/s. G3b read 17.4 ms a token untimed (857 GB/s, 48 % of the roof); the 8-column pass 14.2 ms. The Q4_K sites run the K-quant
+# gemv on q8_1 rows (the by-name MLP, `gemv_q4k`) and the grouped int8 GEMM at one column (attention, `gemm_q4k`); neither has an
+# isolated rate measured on this card in this round's reach, so the step's terms are bytes over an assumed rate: MLP 11.66 GB and
+# attention 2.49 GB at 1.2..1.4 TB/s [assumed; no Q4_K rate of this card was read for this round] = 10.1..11.8 ms, head 0.76 GB 0.5..0.6 ms,
+# glue 8 nodes a layer 1.0..1.7 ms: kernel sum 11.6..14.1 ms. The step 17.4 ms less that is 3.3..5.8 ms outside the kernels (node
+# boundaries ~1.2 ms, the host's turn 0.1..0.3 ms, the rest idle): the control says how much of the folder's 31.4 ms such an
+# idle can be. Resource timeline as the folder card's: one serial stream, the wall the sum of the kernel chain and the host turn.
+kind: profile
+question: how far is Meta's Q4_K seat from its byte roof, and is its replay kernel-bound (a control for the NVFP4 table, whose
+  step has 12..15 ms the derivation does not place)?
+term: graph-kernel sum of one decode replay (ms, mean over the replays after the first three), nsys of bloomery-serve on
+  /models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf, 128 ids and 96 tokens, temperature 0, RTX 5090 600 W
+unit: ms
+predict: 11.6..14.1
+condition: taken in the folder card's hold, straight after its trace (the lease held with docs/cards/glimmer-g3c-nsys.card), the
+  runner's [apps-before] and [health] lines showing no other compute process, the modal kernels a launch the capture's node count
+  less any non-kernel node, the call-time cut agreeing with the correlation cut, at least 80 whole replays after skipping three,
+  http 200 with predicted_n 96
+decide-in: 11.6..14.1: the Q4_K step is kernel-bound with 3.3..5.8 ms outside the kernels; the folder's missing 12..15 ms is then
+  not a term both seats share, and the NVFP4 kernel rows against these name its own
+decide-below: below 11.6: the Q4_K kernels read above 1.4 TB/s; its outside-kernel time is then larger than 5.8 ms and is the
+  common term (graph node boundaries or the host's turn), which the folder's table prices with the same rows
+decide-above: above 14.1: the Q4_K gemvs read under 1.2 TB/s; its own term (the table's top rows with bytes and GB/s) is a second
+  finding beside the NVFP4 one, reported as a line, not chased in this round
