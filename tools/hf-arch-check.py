@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every GGUF row of the model catalog (tools/catalog.tsv) is checked against what Hugging Face serves now, and so is every row of the README's Use table whose seat the catalog names no model of (the decide seat): the quant's shard 1 is range-read and its `general.architecture` goes through a mirror of the serve router, because a file's architecture string can differ from the module name and only the file the hub serves today shows it.
+"""Every GGUF row of the model catalog (tools/catalog.tsv) is checked against what Hugging Face serves now, and so is every row of the README's Use table whose `--hf` file the catalog names no model of (a decision model, say): the quant's shard 1 is range-read and its `general.architecture` goes through a mirror of the serve router, because a file's architecture string can differ from the module name and only the file the hub serves today shows it.
 
     tools/hf-arch-check.py --live         read the hub, check every row (network: huggingface.co only)
     tools/hf-arch-check.py --live --box [--box-hash]
@@ -9,8 +9,9 @@
                                           what --live --box runs on the box
 
 --live reads the catalog (the rows are tools/catalog.tsv's, through tools/bloomery/catalog.py, never a list of this
-tool's) and README.md's Use table (rows of a seat the catalog has no model of; the Use table's other rows are held to the
-catalog by tools/check-catalog-docs.sh). Each row is read at its revision: the commit the catalog pins, `main` where it pins
+tool's) and README.md's Use table (rows of a file the catalog has no model of, which the router seats by the file's own
+architecture and a refusal is red; a row started by a path or a model name is named on stderr, not read; the Use table's
+other rows are held to the catalog by tools/check-catalog-docs.sh). Each row is read at its revision: the commit the catalog pins, `main` where it pins
 none. A catalog row is started by name, so the router is asked as that start asks it, with the seat's word beside the file.
 A checkpoint-folder row has no GGUF header and is named on stderr, not read. For each row it reads the listing of the repo
 (`api/models/<repo>/tree/<revision>?recursive=true`), picks the quant's set as the hf crate does, and range-reads shard 1's
@@ -128,7 +129,7 @@ SERVES_NO_READER = {"host": ("deepseek2",)}
 SERVES_VIA_FROM_NAME = {"glm": ("Glm5next",), "solar2": ("SolarOpen2",), "minimaxm3": ("MiniMaxM3",), "nemotron": ("NemotronH", "NemotronHMoe"),
                         "raon1": ("Raon1",), "inkling2": ("Inkling2",), "musespark": ("MuseSpark",), "flint": ("Flint", "ExaoneMoe"),
                         "mistrallarge4": ("MistralLarge4",), "kimik3": ("KimiK3",), "hy4": ("Hy4",),
-                        "ernie55": ("Ernie55",)}
+                        "ernie55": ("Ernie55",), "mistral5": ("Mistral5",), "ergo": ("Ergo",)}
 # crates/gpu-gates/src/qwen_seat.rs:Family::pick — the programs a program-served seat serves (the `Serves::File` row asks
 # Family::of). crates/placement/src/accepts.rs:program_of — the program that runs each crates/models Arch variant, here
 # the variants of those programs; crates/models/src/lib.rs:Arch::name — the architecture string of each variant.
@@ -141,7 +142,7 @@ MODELS_ARCH_NAME = {"Qwen3Moe": "qwen3moe", "Qwen35Moe": "qwen35moe", "Qwen35": 
 # crates/gpu-gates/src/bin/shared/serve_seats/mod.rs:SEATS — the generative seats in the order
 # the refusal of an unserved file lists them; crates/serve/src/decide.rs:WORD is the decide seat's word.
 SEAT_ORDER = ("ds41", "qwen38", "glm", "qwen3", "mimo2", "solar2", "minimaxm3", "nemotron", "raon1", "inkling2", "musespark", "flint",
-              "kimik3", "hy4", "ernie55", "mistrallarge4", "host")
+              "kimik3", "hy4", "ernie55", "mistrallarge4", "mistral5", "ergo", "host")
 DECIDE_WORD = "decide"
 # tools/arch-registry.tsv, the registry's print: FROM_NAME is crates/model/src/arch/mod.rs:Arch::from_name — variant -> the
 # strings that name it; SPEC is crates/model/src/arch/mod.rs:spec — the architectures the model reader takes (the
@@ -183,13 +184,15 @@ def load_registry():
 
 FROM_NAME, SPEC = load_registry()
 # crates/gpu-gates/src/bin/shared/serve_seats/decide.rs:ROWS with the constants of
-# crates/decision/src/release/{clef,lev}.rs.
+# crates/decision/src/release/{clef,lev,nemotron}.rs.
 DECIDE_ROWS = (
     {"name": "clef", "backbones": ("qwen35", "clef"), "in_file_arch": ("clef",), "in_file_decision": (),
      "head_repo": "Cloudflare/clef-flash", "quant_repo": "bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M",
      "unserved": ()},
     {"name": "lev", "backbones": ("qwen35",), "in_file_arch": (), "in_file_decision": ("lev",),
      "head_repo": None, "quant_repo": None, "unserved": ()},
+    {"name": "nemotron-decision", "backbones": ("mistral3",), "in_file_arch": (),
+     "in_file_decision": ("nvidia-nemotron-decision",), "head_repo": None, "quant_repo": None, "unserved": ()},
 )
 # The decide seat's backbone body has one owner list of the weight types each site kind launches: its `const` lists of
 # SiteTy. The layers' lists are the chain crate's plan reader's (BODY35_LAYERS_RS: PROJ, DENSE_FFN and PROJ_F32, read at
@@ -227,9 +230,10 @@ BODY35_SITES = (
     (r"blk\.\d+\.ffn_(?:gate|up|down)_exps\.weight", "PROJ_F32"),
     (r"blk\.\d+\.ffn_(?:gate|up|down)_shexp\.weight", "PROJ_F32"),
 )
-# crates/gpu-gates/src/bin/shared/serve_seats/decide.rs:BODIES — the one backbone body the decide seat opens, by the
-# predicate that selects it (`is_qwen35_body`: BODY35_ARCHS).
-DECIDE_BODY_PREDICATES = ("is_qwen35_body",)
+# crates/gpu-gates/src/bin/shared/serve_seats/decide.rs:BODIES — the backbone bodies the decide seat opens, by the
+# predicate that selects each: `is_qwen35_body` (BODY35_ARCHS, whose type lists this tool follows) and the Nemotron
+# decision row's own encoder (`nemotron_decision_seat::opens`: its types are that seat's, followed by no list here).
+DECIDE_BODY_PREDICATES = ("is_qwen35_body", "nemotron_decision_seat::opens")
 BODY35_EMBED_TENSOR = "token_embd.weight"
 BODY35_HEAD_TENSOR = "output.weight"
 # The other seats have no one owner list: each decides in several places, (file, anchor) pairs with the line found by
@@ -468,10 +472,14 @@ def card_quantizes(text):
 # ------------------------------------------------------------------------------------------------
 # The README's Use table.
 
-def use_rows(text):
-    """The rows of the first table under `## Use`: (seat word, repo, quant, line number). Every data row must hold
-    `bloomery-serve --hf <repo>:<quant>` in its last cell; a table with no row, or a row that does not, is a
-    Refuse(65) naming the line."""
+def use_rows(text, hf_seats=None):
+    """The rows of the first table under `## Use`: (seat, repo, quant, line number). The command is the cell under the
+    header `Quick start`. A `bloomery-serve --hf <repo>:<quant>` row's seat is the catalog's for a `repo:quant` it
+    names (`hf_seats`: {repo:quant: seat}), else None: a model the catalog lacks, which check_row seats by the file's
+    own architecture as the server does. A row started by a path or a model name (`-m`, `--model`) has no hub file:
+    repo and quant None, which live prints as not read. A table with no rows, no `Quick start` column, a cell with no
+    `bloomery-serve` command or a malformed `--hf` is a Refuse(65) naming the line."""
+    hf_seats = hf_seats or {}
     lines = text.splitlines()
     start = next((i for i, l in enumerate(lines) if l.rstrip() == "## Use"), None)
     if start is None:
@@ -496,23 +504,25 @@ def use_rows(text):
 
     if not all(re.fullmatch(r":?-+:?", c) for c in cells(table[1][1])):
         raise Refuse(65, f"{README}:{table[1][0]}: the second line of the Use table is no separator row")
+    col = next((i for i, c in enumerate(cells(table[0][1])) if c.lower() == "quick start"), None)
+    if col is None:
+        raise Refuse(65, f"{README}:{table[0][0]}: the Use table has no `Quick start` column")
     rows = []
     for no, line in table[2:]:
         c = cells(line)
-        if len(c) < 3:
-            raise Refuse(65, f"{README}:{no}: a Use row of {len(c)} cells; want the seat, what it serves and the command")
-        word = c[0].strip("`")
-        if word not in SEAT_WORDS:
-            raise Refuse(65, f"{README}:{no}: the seat word {word!r} is none of {', '.join(SEAT_WORDS)}")
-        m = re.search(r"`bloomery-serve --hf (\S+)`", c[-1])
-        if not m:
-            raise Refuse(65, f"{README}:{no}: the last cell of the {word} row holds no `bloomery-serve --hf "
-                             f"<repo>:<quant>`: {c[-1]!r}")
-        ref = parse_repo(m.group(1))
-        if ref is None or ref[1] is None:
-            raise Refuse(65, f"{README}:{no}: the --hf text {m.group(1)!r} of the {word} row is not "
-                             "<owner>/<name>:<quant> (each part of letters, digits, '-', '_' and '.')")
-        rows.append((word, ref[0], ref[1], no))
+        cmd = c[col] if col < len(c) else ""
+        m = re.search(r"`bloomery-serve(?:-metal)? --hf (\S+)`", cmd)
+        if m:
+            ref = parse_repo(m.group(1))
+            if ref is None or ref[1] is None:
+                raise Refuse(65, f"{README}:{no}: the --hf text {m.group(1)!r} is not <owner>/<name>:<quant> "
+                                 "(each part of letters, digits, '-', '_' and '.')")
+            rows.append((hf_seats.get(f"{ref[0]}:{ref[1]}"), ref[0], ref[1], no))
+        elif re.search(r"`bloomery-serve(?:-metal)? [^`]*(?:-m|--model) ", cmd):
+            rows.append((None, None, None, no))
+        else:
+            raise Refuse(65, f"{README}:{no}: the Quick start cell holds no `bloomery-serve` command with --hf, -m or "
+                             f"--model: {cmd!r}")
     return rows
 
 
@@ -655,7 +665,7 @@ def check_row(row, hub, scratch, picked=None):
     seat, repo, quant, revision = row.seat, row.repo, row.quant, row.revision
     unread = "unread"
     shard1, arch = "none", unread
-    head = f"hf-arch {seat} {repo}:{quant}"
+    head = f"hf-arch {seat or 'readme'} {repo}:{quant}"
     spent = [0]
 
     def fetch(p):
@@ -679,9 +689,13 @@ def check_row(row, hub, scratch, picked=None):
         arch = meta_str(meta, "general.architecture")
         decision = meta_str(meta, f"{arch}.decision.type") if arch else None
         seat_of, why = route(arch, decision, repo, lambda r: hub.card(r, entries), word=row.word)
-        if why is None and seat_of != seat:
+        if seat is None:
+            seat = seat_of  # a README model the catalog lacks: the file's own architecture seats it, a refusal is red
+        elif why is None and seat_of != seat:
             why = f"the router seats a {arch} file in the {seat_of} seat, and the {row.origin} row says {seat}"
-        shown_route = "ok" if why is None else f"REFUSED: {why}"
+        if picked is not None:
+            picked["seat"] = seat
+        shown_route = ("ok" + (f" seat={seat_of}" if row.seat is None else "")) if why is None else f"REFUSED: {why}"
     except Red as e:
         return (f"{head} shard1={shard1} arch={arch} route=REFUSED: {e} embd={unread} exps={unread} "
                 f"types={unread}"), False
@@ -712,6 +726,8 @@ def check_row(row, hub, scratch, picked=None):
                 types = (f"ok ({n} site tensors against the lists at "
                          f"{body35_where('PROJ', 'the lists are declared in')} and "
                          f"{body35_where('EMBED', 'the lists are declared in')})")
+    elif types is None and seat is None:
+        types = "not-reached (no seat takes the file)"
     elif types is None:
         types = ("printed (no one owner: " + ", ".join(places(seat)) + ")") if seat in TYPE_PLACES else (
             f"printed (the {seat} seat decides its types in its own code; this tool lists no place for it)")
@@ -1156,18 +1172,20 @@ def read_text_of(path, given=None):
 
 def live(readme_path=None, text=None, box=False, box_hash=False, hub_factory=None, runner=None, cache_path=BOX_CACHE,
          catalog_text=None):
-    """The live check: every GGUF row of the catalog and the README's Use rows of seats the catalog has no model of. The
+    """The live check: every GGUF row of the catalog and the README's Use rows of models the catalog lacks. The
     box comparison is of the README's rows, the files the gates load."""
     text = read_text_of(readme_path or os.path.join(ROOT, README), text)
     try:
         cat = catalog.read(read_text_of(os.path.join(ROOT, catalog.CATALOG_TSV), catalog_text), catalog.CATALOG_TSV)
     except catalog.Invalid as e:
         raise Refuse(65, str(e))
-    use = use_rows(text)
+    use = use_rows(text, {r.hf: r.seat for r in cat})
     catalog_live, folders = catalog_rows(cat)
-    seats = {r.seat for r in cat}
-    rows = catalog_live + [Row(*u) for u in use if u[0] not in seats]
-    boxed = {(u[0], u[1], u[2]) for u in use}
+    rows = catalog_live + [Row(*u) for u in use if u[0] is None and u[1] is not None]
+    boxed = {(u[1], u[2]) for u in use}
+    if any(u[1] is None for u in use):
+        print("hf-arch: not read, README rows started by a path or a model name (no hub file): lines " + ", ".join(
+            str(u[3]) for u in use if u[1] is None), file=sys.stderr, flush=True)
     if folders:
         print("hf-arch: not read, checkpoint folders (no GGUF header): " + ", ".join(
             f"{r.seat} {r.hf}" for r in folders), file=sys.stderr, flush=True)
@@ -1182,8 +1200,8 @@ def live(readme_path=None, text=None, box=False, box_hash=False, hub_factory=Non
             print(f"hf-arch: {row.repo}:{row.quant} {hub.requests - before[0]} requests, {hub.bytes - before[1]} bytes",
                   file=sys.stderr, flush=True)
             green_rows.append(green)
-            if "files" in got and (row.seat, row.repo, row.quant) in boxed:
-                picked[len(green_rows) - 1] = (row.seat, row.repo, row.quant, got["files"])
+            if "files" in got and (row.repo, row.quant) in boxed:
+                picked[len(green_rows) - 1] = (got.get("seat") or row.seat, row.repo, row.quant, got["files"])
     if box:
         boxed, _ = box_compare(picked, runner or box_runner, cache_path, box_hash, sys.stdout)
         green_rows = [g and boxed.get(i, True) for i, g in enumerate(green_rows)]
@@ -1207,7 +1225,8 @@ DECIDE_SEAT_RS = "crates/gpu-gates/src/bin/shared/serve_seats/decide.rs"
 QUANT_RS = "crates/gguf/src/quant.rs"
 SITE_RS = "crates/chain/src/site.rs"
 QTYPE_RS = "crates/gguf/src/qtype.rs"
-RELEASE_RS = {"clef": "crates/decision/src/release/clef.rs", "lev": "crates/decision/src/release/lev.rs"}
+RELEASE_RS = {"clef": "crates/decision/src/release/clef.rs", "lev": "crates/decision/src/release/lev.rs",
+              "nemotron": "crates/decision/src/release/nemotron.rs"}
 
 
 def mask(src):
@@ -1725,21 +1744,28 @@ def src_body35(bodies, site, qtype):
                 if v not in names:
                     raise body.err(lo, f"SiteTy::{v} is no family of {SITE_RS}:SiteTy::entry")
             lists[hit.group(1)], at[hit.group(1)] = [names[v] for v in items], body.path
-        for hit in re.finditer(r"(?<!fn )\b(?:ty_of|routed_ty|file_site)\(", body.m):
+        for hit in re.finditer(r"(?<!fn )\b(ty_of|routed_ty|file_site)\(", body.m):
             open_at = hit.end() - 1
             args = [sp for sp in body.split_top(open_at + 1, body.close(open_at), ",") if body.m[sp[0]:sp[1]].strip()]
-            last = body.m[args[-1][0]:args[-1][1]].strip()
+            # The list a call reads is its last argument, but for `ty_of`'s sixth: `requant_q8_0` follows it.
+            if hit.group(1) == "ty_of":
+                if len(args) != 7:
+                    raise body.err(open_at, f"a ty_of call of {len(args)} arguments, not the 7 whose sixth is the list")
+                arg = args[5]
+            else:
+                arg = args[-1]
+            last = body.m[arg[0]:arg[1]].strip()
             field = re.fullmatch(r"sites\.(\w+)", last)
             if field:
                 if field.group(1) not in card:
-                    raise body.err(args[-1][0], f"a site call reads {last!r}, which Sites35::CARD does not name")
+                    raise body.err(arg[0], f"a site call reads {last!r}, which Sites35::CARD does not name")
                 last = card[field.group(1)]
                 if not re.fullmatch(r"[A-Z][A-Z_0-9]*", last):
-                    raise body.err(args[-1][0], f"Sites35::CARD's {field.group(1)} is no named list: {last!r}")
+                    raise body.err(arg[0], f"Sites35::CARD's {field.group(1)} is no named list: {last!r}")
             if re.fullmatch(r"[A-Z][A-Z_0-9]*", last):
                 calls[last] = calls.get(last, 0) + 1
             elif not re.fullmatch(r"[a-z_]\w*", last):
-                raise body.err(args[-1][0], f"a site call whose list this tool cannot read: {last!r}")
+                raise body.err(arg[0], f"a site call whose list this tool cannot read: {last!r}")
     return lists, calls
 
 
@@ -1749,7 +1775,7 @@ def src_bodies(seat):
     if not hit:
         raise SourceError(f"{seat.path}: no `const BODIES: ... = &[`")
     lo = hit.end() - 1
-    return re.findall(r"\(\s*(\w+)\s*,", seat.m[lo + 1:seat.close(lo)])
+    return re.findall(r"\bopens\s*:\s*([\w:]+)\s*,", seat.m[lo + 1:seat.close(lo)])
 
 
 def diff_sets(label, mirror, source, where):
@@ -1759,16 +1785,45 @@ def diff_sets(label, mirror, source, where):
     return out
 
 
+ARCH_DIR = os.path.dirname(ARCH_RS)
+
+
+def arch_const_paths(qualifier, mod):
+    """The files that may hold `const NAME` of the module a `from_name` pattern `<qualifier>::<mod>::NAME` names:
+    `gguf::arch::<mod>::NAME` is a file of the gguf crate's arch directory, a bare `<mod>::NAME` is a module
+    declared beside Arch (a `<mod>/mod.rs` or a `<mod>.rs` of its directory)."""
+    if qualifier == "gguf::arch":
+        return [f"{GGUF_ARCH_DIR}/{mod}.rs"]
+    return [f"{ARCH_DIR}/{mod}/mod.rs", f"{ARCH_DIR}/{mod}.rs"]
+
+
 def src_from_name(arch, read):
-    """Arch::from_name: {variant: [names]}. A `module::NAME` pattern is a constant of the gguf crate's arch module of
-    that name (`hy_v4_flash::ARCH`)."""
+    """Arch::from_name: {variant: [names]}. A `module::NAME` pattern is a constant of the module of that name
+    (`gguf::arch::hy_v4_flash::ARCH` of the gguf crate's arch directory, `mistral5::ARCH` of a module of this
+    crate's)."""
     lo, hi = arch.one_body("from_name")
     consts = dict(arch.consts())
-    for mod, name in sorted(set(re.findall(r"\b([a-z_][a-z_0-9]*)::([A-Z_][A-Z_0-9]*)\b", arch.m[lo:hi]))):
-        path = f"{GGUF_ARCH_DIR}/{mod}.rs"
-        val = Src(path, read(path)).consts().get(name)
-        if val is not None:
-            consts[f"{mod}::{name}"] = val
+    # `pub use models::INKLING2_LOOP;`: a constant the models crate declares.
+    imported = {n for hit in re.finditer(r"\buse\s+models::(\{[^}]*\}|\w+)\s*;", arch.m)
+                for n in re.findall(r"\b[A-Z][A-Z_0-9]*\b", hit.group(1))}
+    if imported:
+        models_consts = Src(MODELS_RS, read(MODELS_RS)).consts()
+        consts.update({n: models_consts[n] for n in sorted(imported) if n in models_consts})
+    spelled = re.findall(r"\b((?:[a-z_][a-z_0-9]*::)*?)([a-z_][a-z_0-9]*)::([A-Z_][A-Z_0-9]*)\b", arch.m[lo:hi])
+    for qualifier, mod, name in sorted({(q.removesuffix("::"), m, n) for q, m, n in spelled}):
+        found = None
+        for path in arch_const_paths(qualifier, mod):
+            try:
+                text = read(path)
+            except SourceError:
+                continue
+            found = Src(path, text).consts().get(name)
+            break
+        else:
+            raise SourceError(f"{arch.path}: `{mod}::{name}` is a constant of no file of "
+                              f"{' or '.join(arch_const_paths(qualifier, mod))}")
+        if found is not None:
+            consts[f"{mod}::{name}"] = found
     out = {}
     for pat, (a, b) in arch.match_arms(lo, hi, r"\bmatch\s+name\b"):
         if re.fullmatch(r"\s*[a-z_]\w*\s*", arch.m[pat[0]:pat[1]]):
@@ -2031,11 +2086,14 @@ def self_test():
         ("an id added to GgmlType::from_u32 is named", QUANT_RS, "            40 => GgmlType::NVFP4,\n",
          "            40 => GgmlType::NVFP4,\n            43 => GgmlType::Q1_0,\n", "'43'"),
         ("a new site read against a body35 list is named", BODY35_LAYERS_RS,
-         "v_ty: ty_of(file, what, &v, kv, h, sites.proj)?,",
-         "v_ty: ty_of(file, what, &v, kv, h, sites.proj)?, x_ty: ty_of(file, what, &v, kv, h, sites.proj)?,",
+         "v_ty: ty_of(file, what, &v, kv, h, sites.proj, sites.requant_q8_0)?,",
+         "v_ty: ty_of(file, what, &v, kv, h, sites.proj, sites.requant_q8_0)?, "
+         "x_ty: ty_of(file, what, &v, kv, h, sites.proj, sites.requant_q8_0)?,",
          "sites per list PROJ"),
         ("a second backbone body of the decide seat is named", DECIDE_SEAT_RS,
-         "&[(is_qwen35_body, open_qwen35)]", "&[(is_qwen35_body, open_qwen35), (is_other_body, open_other)]",
+         "const BODIES: &[Body] = &[\n",
+         "const BODIES: &[Body] = &[\n    Body {\n        opens: is_other_body,\n        settle: settle_qwen35,\n"
+         "        open: open_qwen35,\n    },\n",
          "is_other_body"),
         ("a name added to QWEN35_BODY is named", ARCH_RS, 'pub const QWEN35_BODY: &[&str] = &["qwen35", "clef"];',
          'pub const QWEN35_BODY: &[&str] = &["qwen35", "clef", "qwen36"];', "qwen36"),
@@ -2072,7 +2130,7 @@ def self_test():
 
     def unnamed_field():
         text = read_source(BODY35_LAYERS_RS)
-        old = "v_ty: ty_of(file, what, &v, kv, h, sites.proj)?,"
+        old = "v_ty: ty_of(file, what, &v, kv, h, sites.proj, sites.requant_q8_0)?,"
         if old not in text:
             raise SourceError(f"{BODY35_LAYERS_RS}: the self-test's doctoring text is gone: {old!r}")
         doc = Src(BODY35_LAYERS_RS, text.replace(old, old.replace("sites.proj", "sites.nope"), 1))
@@ -2119,8 +2177,14 @@ def self_test():
         line, green, _ = row_line("glm", "glm5nextx", small)
         check("a glm5nextx file is refused by name",
               not green and "arch=glm5nextx route=REFUSED: a glm5nextx file, which no seat serves; the seats are "
-              "--model ds41, qwen38, glm, qwen3, mimo2, solar2, minimaxm3, nemotron, raon1, inkling2, musespark, flint, kimik3, hy4, ernie55, mistrallarge4, "
-              "host, decide" in line, line)
+              "--model " + ", ".join(SEAT_WORDS) in line, line)
+        line, green, _ = row_line(None, "glm5-next", small)
+        check("a README file the catalog lacks is seated by its architecture", green and "arch=glm5-next route=ok" in line
+              and line.startswith("hf-arch readme "), line)
+        line, green, _ = row_line(None, "glm5nextx", small)
+        check("a README file the catalog lacks, of an architecture no seat serves, stays red",
+              not green and "arch=glm5nextx route=REFUSED: a glm5nextx file, which no seat serves" in line
+              and "types=not-reached (no seat takes the file)" in line, line)
         line, green, _ = row_line("glm", "deepseek41", small)
         check("a file the router seats elsewhere is refused for the row's seat",
               not green and "in the ds41 seat, and the README row says glm" in line, line)
@@ -2345,30 +2409,35 @@ def self_test():
     check("a header with no architecture is refused by name", seat is None and "names no architecture" in why, str(why))
 
     # -- the README's Use table
-    good = ("## Use\n\n| Seat | Serves | One command |\n|---|---|---|\n"
-            "| `glm` | [GLM](https://x/y) | `bloomery-serve --hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL` |\n"
-            "| `decide` | a, b | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` |\n\n## Numbers\n")
-    check("a good Use table parses", use_rows(good) == [("glm", "unsloth/GLM-5.3-Flash-GGUF", "UD-Q4_K_XL", 5),
-                                                         ("decide", "bartowski/Cloudflare_clef-flash-GGUF", "Q5_K_M", 6)],
-          str(use_rows(good)))
+    good = ("## Use\n\n| Model family | Formats | Quick start | Highlights |\n|---|---|---|---|\n"
+            "| **GLM** | GGUF | `bloomery-serve --hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL` | a |\n"
+            "| **Clef** | GGUF | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` | b |\n"
+            "| **Inkling** | GGUF | `bloomery-serve --model inkling-2-mini` | c |\n\n## Numbers\n")
+    glm_seats = {"unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL": "glm"}
+    check("a good Use table parses: a catalog file takes the catalog's seat, another none, a name no hub file",
+          use_rows(good, glm_seats) == [("glm", "unsloth/GLM-5.3-Flash-GGUF", "UD-Q4_K_XL", 5),
+                                        (None, "bartowski/Cloudflare_clef-flash-GGUF", "Q5_K_M", 6),
+                                        (None, None, None, 7)],
+          str(use_rows(good, glm_seats)))
     for name, text, needle in (
-        ("a row with no --hf command is refused", good.replace("`bloomery-serve --hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL`",
-                                                               "`bloomery-serve -m x.gguf`"), "holds no `bloomery-serve --hf"),
+        ("a row with no bloomery-serve command is refused", good.replace("`bloomery-serve --model inkling-2-mini`", "run it"),
+         "holds no `bloomery-serve` command"),
         ("a row whose --hf has no quant is refused", good.replace(":UD-Q4_K_XL`", "`"), "is not <owner>/<name>:<quant>"),
         ("a row whose --hf is malformed is refused", good.replace("unsloth/GLM", "unsloth/a/GLM"),
          "is not <owner>/<name>:<quant>"),
-        ("a row with an unknown seat word is refused", good.replace("`glm`", "`glx`"), "the seat word 'glx'"),
+        ("a table with no Quick start column is refused", good.replace("Quick start", "Command"), "no `Quick start` column"),
         ("a README with no Use heading is refused", good.replace("## Use", "## Using"), "no `## Use` heading"),
-        ("a table with no rows is refused", good.split("| `glm`")[0], "not a header, a separator and rows"),
+        ("a table with no rows is refused", good.split("| **GLM**")[0], "not a header, a separator and rows"),
     ):
         got = raises(lambda: use_rows(text), Refuse, needle)
         check(name, got[0], got[1])
     try:
         with open(os.path.join(ROOT, README), encoding="utf-8") as f:
             rows = use_rows(f.read())
-        check("the README's own Use table parses into rows of known seats", len(rows) >= 1, str(rows))
+        check("the README's own Use table parses into rows of hub files and named starts",
+              any(r[1] for r in rows) and any(r[1] is None for r in rows), str(rows))
     except (OSError, Refuse) as e:
-        check("the README's own Use table parses into rows of known seats", False, str(e))
+        check("the README's own Use table parses into rows of hub files and named starts", False, str(e))
 
     # -- the hf crate's picking, on its own fixtures and examples (crates/hf/src/lib.rs tests)
     def fixture(name):
@@ -2658,9 +2727,9 @@ def box_checks(check, raises):
                      for i in range(1, 7)}
         clef_file = {"Cloudflare_clef-flash-Q5_K_M.gguf": blob("c.gguf", "clef")}
         hub = lambda scratch: FakeHub({"unsloth/GLM-5.3-Flash-GGUF": glm_files, "bartowski/Cloudflare_clef-flash-GGUF": clef_file})
-        readme = ("## Use\n\n| Seat | Serves | One command |\n|---|---|---|\n"
-                  "| `glm` | x | `bloomery-serve --hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL` |\n"
-                  "| `decide` | y | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` |\n")
+        readme = ("## Use\n\n| Model family | Formats | Quick start | Highlights |\n|---|---|---|---|\n"
+                  "| x | GGUF | `bloomery-serve --hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL` | a |\n"
+                  "| y | GGUF | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` | b |\n")
         box = {}
         for name, b in glm_files.items():
             box[f"/data/models/GLM-5.3-Flash-UD-Q4_K_XL/{name.rsplit('/', 1)[-1]}"] = (len(b), hashlib.sha256(b).hexdigest())
@@ -2758,23 +2827,31 @@ def box_checks(check, raises):
               and [r.hf for r in folders] == ["o/b-nvfp4"], str((gguf, folders)))
         one = blob("a.gguf", "glm5-next")
         hub2 = FakeHub({"o/a-GGUF": {"a-Q4_K_M.gguf": one, "a-Q8_0.gguf": one},
-                        "bartowski/Cloudflare_clef-flash-GGUF": clef_file})
+                        "unsloth/GLM-5.3-Flash-GGUF": glm_files, "bartowski/Cloudflare_clef-flash-GGUF": clef_file})
         import contextlib
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = live(text=readme, box=True, hub_factory=lambda scratch: hub2, cache_path=os.path.join(tmp, "cat.tsv"),
                       catalog_text=cat_text, runner=runner_of(box))
         text = out.getvalue()
-        check("a catalog row is a row of the run, and the README's row of a seat the catalog names no model of is one too",
-              rc == 0 and "hf-arch rows=3 ok=3 red=0" in text and text.count("hf-arch glm o/a-GGUF:") == 2
-              and "hf-arch decide bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M " in text, text)
-        check("a README row of a seat the catalog names a model of is not read twice", "unsloth/GLM-5.3-Flash-GGUF" not in text, text)
+        check("a catalog row is a row of the run, and so is the README's row of a file the catalog names no model of",
+              rc == 0 and "hf-arch rows=4 ok=4 red=0" in text and text.count("hf-arch glm o/a-GGUF:") == 2
+              and "hf-arch readme unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL " in text and "route=ok seat=glm" in text
+              and "hf-arch readme bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M " in text and "route=ok seat=decide" in text,
+              text)
+        in_catalog = ("## Use\n\n| Model family | Formats | Quick start | Highlights |\n|---|---|---|---|\n"
+                      "| x | GGUF | `bloomery-serve --hf o/a-GGUF:Q4_K_M` | a |\n")
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(io.StringIO()):
+            live(text=in_catalog, hub_factory=lambda scratch: hub2, catalog_text=cat_text)
+        check("a README row of a file the catalog names is not read twice",
+              "hf-arch rows=2 ok=2 red=0" in out2.getvalue() and out2.getvalue().count("o/a-GGUF:Q4_K_M ") == 1, out2.getvalue())
         check("each row is read at its own revision", ("listing", "o/a-GGUF", "c" * 40) in hub2.revisions
               and ("listing", "o/a-GGUF", "main") in hub2.revisions, str(hub2.revisions))
         check("a checkpoint folder is named on stderr and not read",
               "not read, checkpoint folders (no GGUF header): qwen3 o/b-nvfp4" in err.getvalue()
               and not any(r[1] == "o/b-nvfp4" for r in hub2.revisions), err.getvalue())
-        check("the box is compared for the README's rows only", "hf-arch-box files=2 " in text and "o/a-GGUF" not in "".join(
+        check("the box is compared for the README's rows only", "hf-arch-box files=8 " in text and "o/a-GGUF" not in "".join(
             l for l in text.splitlines() if l.startswith("hf-arch-box")), text)
         got = raises(lambda: live(text=readme, catalog_text="not a catalog\n", hub_factory=hub), Refuse, "the header is")
         check("an unreadable catalog is a refusal that names it", got[0] and "tools/catalog.tsv" in got[1], got[1])
