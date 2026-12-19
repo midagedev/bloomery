@@ -181,7 +181,7 @@ pub fn attention_scratch(
         segments: 0,
         input: Forms::default(),
         output: Forms::default(),
-        gate: false,
+        gate: spec.projects_out_gate(),
     };
     for (l, layer) in spec.layers.iter().enumerate() {
         let Mixer::Gqa(g) = &layer.mixer else {
@@ -597,6 +597,27 @@ mod planning_tests {
             mixed.bytes(rows).unwrap() - plain.bytes(rows).unwrap(),
             mixed.input.bytes(rows, mixed.hidden).unwrap()
                 + mixed.output.bytes(rows, mixed.query).unwrap()
+        );
+    }
+
+    /// A layer whose output gate is a projection of its own adds the gate's two rows of the
+    /// query's width to the attention scratch; the packed or absent gate adds none. Mutant:
+    /// `gate` fixed to false.
+    #[test]
+    fn a_projected_out_gate_adds_its_rows_to_the_attention_scratch() {
+        let mut read = check("place-out-gate-rows", &keys(), &tensors()).unwrap();
+        let plain = attention_scratch(&read.spec, &read.tensors).unwrap();
+        assert!(!plain.gate);
+        let Mixer::Gqa(g) = &mut read.spec.layers[0].mixer else {
+            panic!("GQA");
+        };
+        g.out_gate = models::OutGate::Proj;
+        let gated = attention_scratch(&read.spec, &read.tensors).unwrap();
+        assert!(gated.gate);
+        let rows = PROMPT_ROWS as u64;
+        assert_eq!(
+            gated.bytes(rows).unwrap() - plain.bytes(rows).unwrap(),
+            2 * plain.query * rows * 4
         );
     }
 

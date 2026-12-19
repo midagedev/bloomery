@@ -888,14 +888,21 @@ impl Head {
     /// m` logits times `scale` (the model's output multiplier), then `cap · tanh(x / cap)`
     /// (`ElemKernels::enqueue_scale_rows`, `enqueue_softcap_rows`), before the argmax reads them.
     /// Two launches over the projection's logits, whatever file type `output.weight` is. A scale
-    /// or cap that is not finite and nonzero is refused by name. Asynchronous,
-    /// allocation-free, capturable.
+    /// or cap that is not finite and nonzero is refused by name, and so is a host head, whose
+    /// logits the card never holds. Asynchronous, allocation-free, capturable.
     pub fn enqueue_softcapped(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
         (scale, cap): (f32, f32),
     ) -> Result<(), GpuError> {
+        if self.reads_on_host() {
+            return Err(GpuError::state(
+                "Head::enqueue_softcapped",
+                "a head whose logits are on the card: this one is read on the host, where the \
+                 scale and the softcap would never run",
+            ));
+        }
         let n = self.n_vocab * self.m;
         let (elem, stream) = (gpu.elem(), gpu.stream());
         self.enqueue_with_epilogue(gpu, w, |logits: &mut DeviceBuffer<f32>| {
@@ -1910,6 +1917,54 @@ mod tests {
         assert!(
             head.copy_tokens(&gpu).is_err(),
             "a host head has no readback words on the card"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("the temp dir"));
+    }
+
+    /// A host head reads its logits back on the host, where the scale and the softcap of
+    /// [`Head::enqueue_softcapped`] never run: the call is refused by name, not answered with the
+    /// raw logits. Mutant: `enqueue_softcapped` without the `reads_on_host` check.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_host_head_refuses_the_softcap_epilogue_by_name() {
+        const K: usize = 256;
+        const N_VOCAB: usize = 8;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let rows = q6k_rows(N_VOCAB, K);
+        let gain_bytes: Vec<u8> = vec![1.0f32; K]
+            .iter()
+            .flat_map(|g| g.to_le_bytes())
+            .collect();
+        let path = write_file(
+            "host-head-softcap",
+            &[
+                (
+                    HEAD_TENSOR,
+                    vec![K as u64, N_VOCAB as u64],
+                    GgmlType::Q6_K,
+                    &rows,
+                ),
+                (
+                    "output_norm.weight",
+                    vec![K as u64],
+                    GgmlType::F32,
+                    &gain_bytes,
+                ),
+            ],
+        );
+        let split = Arc::new(Split::open(&path).expect("the file opens"));
+        let w = Weights::load_where(gpu.stream(), &split, |n| n == output_norm())
+            .expect("the gain resident");
+        let host = HostHead::open(Arc::clone(&split), 1e-6).expect("a host head");
+        let mut head = Head::host(&gpu, host).expect("a host head");
+        assert!(head.reads_on_host());
+        let err = head
+            .enqueue_softcapped(&gpu, &w, (0.25, 20.0))
+            .expect_err("a host head runs no epilogue")
+            .to_string();
+        assert!(
+            err.contains("Head::enqueue_softcapped") && err.contains("host"),
+            "{err}"
         );
         let _ = std::fs::remove_dir_all(path.parent().expect("the temp dir"));
     }

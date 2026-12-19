@@ -141,15 +141,19 @@ pub struct EmbedTable {
 impl EmbedTable {
     /// The tensor `name` of `file` as a table of rows `n_embd` values wide,
     /// refused as [`RowLayout::open`] refuses it, and by name when its type
-    /// is one [`dequant_row`] does not decode (`GgmlType::has_dequant`, the
-    /// set a coverage pin of a body that reads this table holds too).
+    /// is one [`dequant_row`] does not decode, or decodes only before the
+    /// tensor's `<stem>.scale` (`GgmlType::dequants_alone`, the set a
+    /// coverage pin of a body that reads this table holds too).
     pub fn new(file: Arc<Split>, name: &str, n_embd: usize) -> Result<EmbedTable, ModelError> {
         let layout = RowLayout::open(&file, name, n_embd)?;
-        if !layout.ty().has_dequant() {
-            return Err(layout.refuse(format!(
-                "is {ty}, whose rows the host reader does not decode",
-                ty = layout.ty()
-            )));
+        let ty = layout.ty();
+        if !ty.dequants_alone() {
+            let why = if ty.has_dequant() {
+                "whose rows the host reader would decode without the tensor's `.scale`"
+            } else {
+                "whose rows the host reader does not decode"
+            };
+            return Err(layout.refuse(format!("is {ty}, {why}")));
         }
         Ok(EmbedTable { file, layout })
     }
@@ -381,6 +385,23 @@ mod tests {
                 "{e:?}"
             );
         }
+    }
+
+    /// A type that decodes but reads a tensor scale (NVFP4) is refused by name: `row_into` would
+    /// hand out the rows before the `<stem>.scale` factor. Mutant: `EmbedTable::new` asks
+    /// `has_dequant`.
+    #[test]
+    fn a_type_that_reads_a_tensor_scale_is_refused_by_name() {
+        let ty = GgmlType::NVFP4;
+        assert!(ty.has_dequant() && ty.reads_scale(), "{ty}");
+        let Err(e) = opened_as(ty.as_u32(), NAME, &[64, 2], 64) else {
+            panic!("an {ty} table opens");
+        };
+        let e = e.to_string();
+        assert!(
+            e.contains(NAME) && e.contains(&format!("is {ty}, ")) && e.contains(".scale"),
+            "{e:?}"
+        );
     }
 
     /// A first dimension other than the width is refused by name.

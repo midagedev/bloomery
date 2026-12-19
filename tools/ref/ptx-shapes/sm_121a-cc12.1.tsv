@@ -185,6 +185,8 @@ generate_ds41 embed_rows_q3k 0 0
 generate_ds41 embed_rows_q4k 0 0
 generate_ds41 embed_rows_q5_0 0 0
 generate_ds41 embed_rows_q5k 0 0
+# PIN(2026-12-19): embed_rows_nvfp4, spill 0 measured by the ws ptxas 13.3.73 scan at sm_121a (`ptx-scan.sh --no-jit generate_ds41`, tree dbcd79b8a); jit_local 0 [derived: the scan shows regs 17, ld.local 0 and st.local 0, as the pinned embed_rows_q6k rows, and the same entry reads jit_local 0 in tools/ref/ptx-shapes/sm_120a-cc12.0.tsv], not measured at cc 12.1 until a scan with the driver JIT on that capability runs.
+generate_ds41 embed_rows_nvfp4 0 0
 generate_ds41 embed_rows_q6k 0 0
 generate_ds41 embed_rows_q8_0 0 0
 generate_ds41 expert_gate_up_swiglu_q3k 0 0
@@ -674,6 +676,8 @@ generate_ds41   gqa_flash_merge_h128_swa                 0           0
 generate_ds41   gqa_flash_merge_h128_swa_nosink          0           0
 generate_ds41   gqa_flash_seg_h128_swa                   0           0
 generate_ds41   gqa_flash_seg_h128_swa_g4                0           0
+# PIN(2026-12-19): gqa_flash_seg_h128_swa_p2, spill 0 measured by the ws ptxas 13.3.73 scan at sm_121a (`ptx-scan.sh --no-jit generate_ds41`, tree dbcd79b8a); jit_local 0 [derived: the scan shows the ptxas columns of the pinned gqa_flash_seg_h128_swa (fma 13, regs 64, smem 21632, ld.local 0, st.local 0), and the same entry reads jit_local 0 in tools/ref/ptx-shapes/sm_120a-cc12.0.tsv], not measured at cc 12.1 until a scan with the driver JIT on that capability runs.
+generate_ds41   gqa_flash_seg_h128_swa_p2                0           0
 generate_ds41   gqa_prefill_flash_512_p4_lower           0           0
 generate_ds41   qk_rms_append                            0           0
 generate_ds41   qwen3moe_combine_tier                    0           0
@@ -766,6 +770,8 @@ generate_ds41   gqa_flash_merge_h128_swa_ring             0           0
 generate_ds41   gqa_flash_merge_h128_swa_ring_nosink      0           0
 generate_ds41   gqa_flash_seg_h128_swa_ring               0           0
 generate_ds41   gqa_flash_seg_h128_swa_ring_g4            0           0
+# PIN(2026-12-19): gqa_flash_seg_h128_swa_ring_p2, spill 0 measured by the ws ptxas 13.3.73 scan at sm_121a (`ptx-scan.sh --no-jit generate_ds41`, tree dbcd79b8a); jit_local 0 [derived: the scan shows the ptxas columns of the pinned gqa_flash_seg_h128_swa_ring (fma 13, regs 64, smem 21632, ld.local 0, st.local 0), and the same entry reads jit_local 0 in tools/ref/ptx-shapes/sm_120a-cc12.0.tsv], not measured at cc 12.1 until a scan with the driver JIT on that capability runs.
+generate_ds41   gqa_flash_seg_h128_swa_ring_p2            0           0
 generate_ds41   head_norm_neox_append_ring               0           0
 generate_ds41   normalize                                0           0
 generate_ds41   qk_rms_append_ring                        0           0

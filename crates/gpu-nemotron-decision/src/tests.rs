@@ -241,3 +241,19 @@ const NATIVE_BAND: f32 = 0.2;
 /// The relative error of the readout's row under [`Products::Native`]: 1.5 times the largest measured
 /// (0.2353), under a causal mask's 0.362.
 const NATIVE_ROW_BAND: f32 = 0.35;
+
+/// A token table whose rows read a tensor scale is refused by name, not decoded without it; a BF16
+/// table, which the release holds, is decoded. Mutant: `host_rows` admits every type.
+#[test]
+fn a_token_table_that_reads_a_tensor_scale_is_refused_by_name() {
+    let err = host_rows(GgmlType::NVFP4, "token_embd.weight")
+        .expect_err("an NVFP4 table is refused")
+        .to_string();
+    assert!(
+        err.contains(PASS)
+            && err.contains("token_embd.weight")
+            && err.contains(&GgmlType::NVFP4.to_string()),
+        "{err}"
+    );
+    assert!(host_rows(GgmlType::BF16, "token_embd.weight").is_ok());
+}

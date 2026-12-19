@@ -1720,8 +1720,8 @@ struct RowPin {
 /// (the qwen3moe body's and `Body35`'s [`prompt_leg_gate_up`], [`prompt_leg_down`]: the
 /// FFN dispatch and the common card leg), and `Body35`'s shared expert
 /// ([`qwen35_shared`]),
-/// and the glm5next and mimo2 bodies' token embedding (the host's rows,
-/// `GgmlType::has_dequant`), and the gemma-embedding2 encoder's token table
+/// and the glm5next, mimo2 and solar2 bodies' token embedding (the host's rows,
+/// `GgmlType::dequants_alone`), and the gemma-embedding2 encoder's token table
 /// and per-layer input projection (the host's rows), each `what` naming the
 /// types its row takes or the table row it follows.
 const ROW_PINS: &[RowPin] = &[
@@ -1730,8 +1730,8 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::TokenEmbedding,
         matrices: true,
         names: None,
-        what: "token embedding (the host's rows: the types dequant_row decodes)",
-        row: GgmlType::has_dequant,
+        what: "token embedding (the host's rows: the types dequant_row decodes, none that reads a tensor scale)",
+        row: GgmlType::dequants_alone,
     },
     RowPin {
         programs: &[Program::NemotronDecisionBody],
@@ -1919,40 +1919,40 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::TokenEmbedding,
         matrices: true,
         names: None,
-        what: "token embedding (the host's rows: the types dequant_row decodes)",
-        row: GgmlType::has_dequant,
+        what: "token embedding (the host's rows: the types dequant_row decodes, none that reads a tensor scale)",
+        row: GgmlType::dequants_alone,
     },
     RowPin {
         programs: &[Program::Mimo2Body],
         role: Role::TokenEmbedding,
         matrices: true,
         names: None,
-        what: "token embedding (the host's rows: the types dequant_row decodes)",
-        row: GgmlType::has_dequant,
+        what: "token embedding (the host's rows: the types dequant_row decodes, none that reads a tensor scale)",
+        row: GgmlType::dequants_alone,
     },
     RowPin {
         programs: &[Program::Solar2Body],
         role: Role::TokenEmbedding,
         matrices: true,
         names: None,
-        what: "token embedding (the host's rows: the types dequant_row decodes)",
-        row: GgmlType::has_dequant,
+        what: "token embedding (the host's rows: the types dequant_row decodes, none that reads a tensor scale)",
+        row: GgmlType::dequants_alone,
     },
     RowPin {
         programs: &[Program::GemmaEmbedding2Body],
         role: Role::TokenEmbedding,
         matrices: true,
         names: None,
-        what: "token embedding (the host's rows: the types dequant_row decodes)",
-        row: GgmlType::has_dequant,
+        what: "token embedding (the host's rows: the types dequant_row decodes, none that reads a tensor scale)",
+        row: GgmlType::dequants_alone,
     },
     RowPin {
         programs: &[Program::GemmaEmbedding2Body],
         role: Role::EngramDense,
         matrices: true,
         names: Some(per_layer_model_proj),
-        what: "per-layer input projection (the host's rows: the types dequant_row decodes)",
-        row: GgmlType::has_dequant,
+        what: "per-layer input projection (the host's rows: the types dequant_row decodes, none that reads a tensor scale)",
+        row: GgmlType::dequants_alone,
     },
     RowPin {
         programs: &[Program::Qwen3moeBody],
@@ -4234,14 +4234,18 @@ mod tests {
         }
     }
 
-    /// The glm5next, mimo2 and gemma-embedding2 embedding pins read the set
-    /// the host row reader decodes for the table (`GgmlType::has_dequant`, which
+    /// The glm5next, mimo2, solar2 and gemma-embedding2 embedding pins read the set
+    /// the host row reader decodes for the table (`GgmlType::dequants_alone`, which
     /// `EmbedTable::new` checks too), pinned here by type name; a type
     /// outside it is an item naming the type.
     // PIN(2026-10-11): q4_K, q5_K, q6_K and the other types `dequant_row`
     // decodes joined the embedding's set (it was q8_0 alone) so a file whose
     // `token_embd` is any of them loads; derivation: the row is dequantized
     // on the host, one row a step, so no card launch reads the type.
+    // PIN(2026-12-19): NVFP4 left the set: its `dequant_row` rows carry no `<stem>.scale`, so
+    // each walk would read the table unscaled; derivation: `GgmlType::reads_scale` types leave the
+    // tensor's factor to the caller, and the host walks (`EmbedTable::row_into`, gemma-embedding2's
+    // `decode_rows`) multiply none.
     #[test]
     fn the_embedding_pins_read_the_host_rows_set() {
         let embed = |program: Program, ty: GgmlType| {
@@ -4278,16 +4282,59 @@ mod tests {
             // PIN(2026-10-16): IQ2_XXS joined the embedding's set when `dequant_row` began to decode it.
             // PIN(2026-10-25): IQ1_S left the refused list and IQ2_S, IQ1_S and IQ1_M joined the embedding's set for the
             // same reason; q4_0 is a type `dequant_row` still refuses.
-            for ty in [GgmlType::Q4_0, GgmlType::I8] {
+            for ty in [GgmlType::Q4_0, GgmlType::I8, GgmlType::NVFP4] {
                 assert_eq!(
                     embed(program, ty),
                     [format!(
-                        "{ty} token embedding (the host's rows: the types dequant_row decodes)"
+                        "{ty} token embedding (the host's rows: the types dequant_row decodes, none that reads a tensor scale)"
                     )],
                     "{program:?} {ty}"
                 );
             }
         }
+    }
+
+    /// The gemma-embedding2 per-layer input projection and the nemotron-decision token table are
+    /// host rows too: an NVFP4 one is an item naming the type, a BF16 one (the published NVFP4
+    /// release's own `token_embd`) is none. Mutant: either pin's row back to `has_dequant`.
+    // PIN(2026-12-19): the two pins left NVFP4 out with the embedding pins above; same derivation.
+    #[test]
+    fn the_other_host_row_pins_refuse_a_type_that_reads_a_tensor_scale() {
+        let ty = GgmlType::NVFP4;
+        let projection = |ty: GgmlType| {
+            items(
+                Program::GemmaEmbedding2Body,
+                &ModelTensor {
+                    name: "per_layer_model_proj.weight".into(),
+                    layer: None,
+                    ..matrix("", Role::EngramDense, ty)
+                },
+            )
+        };
+        assert_eq!(
+            projection(ty),
+            [format!(
+                "{ty} per-layer input projection (the host's rows: the types dequant_row decodes, none that reads a tensor scale)"
+            )]
+        );
+        assert_eq!(projection(GgmlType::BF16), Vec::<String>::new());
+        let table = |ty: GgmlType| {
+            items(
+                Program::NemotronDecisionBody,
+                &ModelTensor {
+                    name: "token_embd.weight".into(),
+                    layer: None,
+                    ..matrix("", Role::TokenEmbedding, ty)
+                },
+            )
+        };
+        assert_eq!(
+            table(ty),
+            [format!(
+                "{ty} token embedding (the host's rows: the types dequant_row decodes, none that reads a tensor scale)"
+            )]
+        );
+        assert_eq!(table(GgmlType::BF16), Vec::<String>::new());
     }
 
     // PIN(2026-10-22): MXFP8/FP8_B128 dense and Q8_0 indexer refusals were wrong: both walks launch them.

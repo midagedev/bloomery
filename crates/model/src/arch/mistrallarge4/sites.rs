@@ -6,6 +6,7 @@
 //! before any step runs; the body's launches and the header gate ask this one function.
 
 use super::names;
+use crate::placement::accepts::embed_of_host_walk;
 use crate::placement::kernels::{
     self, DownAct, DownEntry, EmbedEntry, GateUpEntry, HeadEntry, SiteEntry,
 };
@@ -208,10 +209,9 @@ pub fn launch(name: &str, ty: GgmlType) -> Result<Launch, String> {
         Reader::VB => v_b(name, ty).map(Launch::VUp),
         // The body embeds on the host (`EmbedTable`), whose `dequant_row` rows carry no NVFP4
         // tensor scale: an NVFP4 table stays refused here though the card's row table holds it.
-        Reader::Embed => match kernels::embed(ty) {
-            Some(EmbedEntry::Nvfp4) | None => Err(lacks("embedding")),
-            Some(entry) => Ok(Launch::Embed(entry)),
-        },
+        Reader::Embed => embed_of_host_walk(ty)
+            .map(Launch::Embed)
+            .ok_or_else(|| lacks("embedding")),
         Reader::Head => kernels::head(ty)
             .map(Launch::Head)
             .ok_or_else(|| lacks("head")),
@@ -502,6 +502,16 @@ mod tests {
         assert_eq!(
             launch(name, GgmlType::Q5_K),
             Ok(Launch::Embed(EmbedEntry::Q5k))
+        );
+    }
+
+    /// The host decodes a BF16 embedding, so the arm keeps the table's BF16 row: the walk is the
+    /// host's, not a widening load's. Mutant: the arm asks `embed_of_rows_walk`, which drops BF16.
+    #[test]
+    fn a_bf16_embedding_runs() {
+        assert_eq!(
+            launch("token_embd.weight", GgmlType::BF16),
+            Ok(Launch::Embed(EmbedEntry::Bf16))
         );
     }
 

@@ -1266,19 +1266,20 @@ impl Body {
     }
 }
 
-/// The embedding's type and bytes a row: `[hidden, vocab]`, read on the host; another shape is
-/// refused by name.
+/// The embedding's type and bytes a row: `[hidden, vocab]`, read on the host; another shape, and a
+/// type the host does not decode whole (NVFP4's rows carry a tensor scale `dequant_row` leaves
+/// out), are refused by name.
 fn embd_rows(file: &Split, hidden: usize, vocab: usize) -> Result<(GgmlType, usize), GpuError> {
     let name = names::token_embd();
     let Some((_, t)) = file.find(&name) else {
         return Err(GpuError::tensor(WHAT, name, "the token embedding"));
     };
     let dims: Vec<usize> = t.dims.iter().map(|&d| d as usize).collect();
-    if dims != [hidden, vocab] || !t.ty.has_dequant() {
+    if dims != [hidden, vocab] || !t.ty.dequants_alone() {
         return Err(GpuError::tensor(
             WHAT,
             name,
-            "a [hidden, vocab] embedding the host dequantizes",
+            "a [hidden, vocab] embedding the host dequantizes with no tensor scale",
         ));
     }
     let bytes = usize::try_from(t.nbytes)
@@ -1639,5 +1640,56 @@ impl Slots for Body {
 
     fn seq_bytes(&self) -> usize {
         self.store_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gguf::write::{Layout, TensorDecl, Writer};
+
+    /// A file of one `token_embd` of type `ty`, `[hidden, vocab]`, its bytes zero.
+    fn embedding_file(ty: GgmlType, hidden: u64, vocab: u64) -> Split {
+        let dir =
+            std::env::temp_dir().join(format!("bloomery-hy4-embd-{}-{ty}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let path = dir.join("embd.gguf");
+        let dims = vec![hidden, vocab];
+        let nbytes = gguf::tensor_bytes(
+            ty.blck_size().expect("a block size"),
+            ty.type_size().expect("a type size"),
+            &dims,
+        )
+        .expect("the tensor's bytes");
+        let decl = TensorDecl {
+            name: names::token_embd(),
+            dims,
+            type_id: ty.as_u32(),
+            nbytes,
+        };
+        let layout = Layout::new(&[], vec![decl]).expect("a layout");
+        let file = std::io::BufWriter::new(std::fs::File::create(&path).expect("the file"));
+        let mut writer = Writer::new(file, layout).expect("a writer");
+        writer
+            .tensor(&names::token_embd(), &vec![0u8; nbytes as usize])
+            .expect("the tensor");
+        writer.finish().expect("a finished file");
+        let split = Split::open(&path).expect("the file opens");
+        std::fs::remove_dir_all(&dir).expect("the temp dir");
+        split
+    }
+
+    /// An embedding of a type that reads a tensor scale (NVFP4) is refused by name, since the
+    /// host's `dequant_row` rows would leave the scale out; a q8_0 one is read as its rows.
+    /// Mutant: `embd_rows` asks `has_dequant`.
+    #[test]
+    fn an_embedding_that_reads_a_tensor_scale_is_refused_by_name() {
+        let err = embd_rows(&embedding_file(GgmlType::NVFP4, 64, 2), 64, 2)
+            .expect_err("an NVFP4 embedding is refused")
+            .to_string();
+        assert!(err.contains(&names::token_embd()), "{err}");
+        let (ty, row_bytes) =
+            embd_rows(&embedding_file(GgmlType::Q8_0, 32, 2), 32, 2).expect("a q8_0 embedding");
+        assert_eq!((ty, row_bytes), (GgmlType::Q8_0, 34));
     }
 }

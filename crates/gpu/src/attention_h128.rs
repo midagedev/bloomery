@@ -8,9 +8,10 @@
 //! The flash takes eight query heads a key head, with or without per-head sinks, or four or
 //! sixteen with none (sixteen as two packs of eight over each key head's plane). The rope table
 //! the caller passes to [`Binding::enqueue`] is built from the layer's own `Rope`, factors
-//! included when the layer has them: the kernels read the table, whatever made it. A layer's heads turn after their RMS norms one of three ways ([`Turn`]): not at all, in
-//! NeoX halves over the whole head, or in NORM pairs over the whole head — the table is the same
-//! for both turns; which values pair up is the append kernel's.
+//! included when the layer has them: the kernels read the table, whatever made it. A layer's
+//! heads turn after their RMS norms one of three ways ([`Turn`]): not at all, in NeoX halves
+//! over the whole head, or in NORM pairs over the whole head — the table is the same for both
+//! turns; which values pair up is the append kernel's.
 //!
 //! A file spells the q, k and v projections as three tensors or as one fused stack
 //! (`attn_qkv.weight`, the q rows, then the k rows, then the v rows: llama.cpp's
@@ -1261,7 +1262,7 @@ mod tests {
         }
     }
 
-    /// A group other than eight and four is refused by name, whatever else holds.
+    /// A group other than four, eight and sixteen is refused by name, whatever else holds.
     #[test]
     fn another_group_is_refused() {
         for (heads, kv) in [(20, 4), (24, 4), (16, 8), (4, 4), (16, 3)] {

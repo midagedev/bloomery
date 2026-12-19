@@ -1705,6 +1705,23 @@ mod tests {
         s
     }
 
+    /// A spec projects its output gate when a layer's is [`OutGate::Proj`]: the per-head
+    /// projection, the packed gate and no gate leave the head-128 scratch without gate rows.
+    /// Mutant: `projects_out_gate` answers false.
+    #[test]
+    fn a_projected_out_gate_is_read_off_the_layers() {
+        let residual = Residual::Plain;
+        for (gate, want) in [
+            (OutGate::Proj, true),
+            (OutGate::ProjHead, false),
+            (OutGate::Packed, false),
+            (OutGate::None, false),
+        ] {
+            let s = lfm3_spec(false, gate, residual);
+            assert_eq!(s.projects_out_gate(), want, "{gate:?}");
+        }
+    }
+
     /// The short conv, the rope factors, the per-head gate and the sandwich residual each need a
     /// row of their own, on the layer that carries them. FAIL-first: with any emission removed,
     /// its row fails; with the factors riding the rope's row (a `QkRope` that names no factors),

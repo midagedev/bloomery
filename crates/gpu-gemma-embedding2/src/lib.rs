@@ -116,12 +116,13 @@ fn on_card(name: &str) -> bool {
 }
 
 /// The tensor types the pass reads, refused by name otherwise: the token
-/// table and `per_layer_model_proj` any type the host decodes, every other
-/// matrix q8_0 (the GEMM's 32-value path), every vector f32.
+/// table and `per_layer_model_proj` any type the host decodes whole (no
+/// tensor scale to apply), every other matrix q8_0 (the GEMM's 32-value
+/// path), every vector f32.
 fn check_types(split: &Split) -> Result<(), GpuError> {
     for (_, t) in split.iter_tensors() {
         let ok = if t.name == names::token_embd() || t.name == names::PER_LAYER_MODEL_PROJ {
-            t.ty.has_dequant()
+            t.ty.dequants_alone()
         } else if t.dims.len() >= 2 {
             t.ty == GgmlType::Q8_0
         } else {
@@ -131,8 +132,8 @@ fn check_types(split: &Split) -> Result<(), GpuError> {
             return Err(GpuError::Tensor {
                 what: OPEN,
                 name: t.name.clone(),
-                need: "q8_0 for a matrix, f32 for a vector, a host-decoded type for the token \
-                       table and per_layer_model_proj",
+                need: "q8_0 for a matrix, f32 for a vector, a host-decoded type with no tensor \
+                       scale for the token table and per_layer_model_proj",
             });
         }
     }
@@ -665,6 +666,16 @@ mod tests {
         ff: usize,
         check: impl FnOnce(Split, &Hparams) -> T,
     ) -> T {
+        with_model_of(GgmlType::F32, hidden, ff, check)
+    }
+
+    /// [`with_model`] with the token table of type `token_ty` (its bytes are never decoded).
+    pub(super) fn with_model_of<T>(
+        token_ty: GgmlType,
+        hidden: usize,
+        ff: usize,
+        check: impl FnOnce(Split, &Hparams) -> T,
+    ) -> T {
         use gguf::Value as V;
         use gguf::write::{Layout, TensorDecl, Writer};
         use model::arch::names::blk;
@@ -772,10 +783,9 @@ mod tests {
         let tensors: Vec<_> = tensors
             .into_iter()
             .map(|(name, dims)| {
-                let ty = if dims.len() >= 2
-                    && name != names::token_embd()
-                    && name != names::PER_LAYER_MODEL_PROJ
-                {
+                let ty = if name == names::token_embd() {
+                    token_ty
+                } else if dims.len() >= 2 && name != names::PER_LAYER_MODEL_PROJ {
                     GgmlType::Q8_0
                 } else {
                     GgmlType::F32
@@ -795,7 +805,7 @@ mod tests {
             .collect();
         let layout = Layout::new(&kvs, tensors.clone()).unwrap();
         let path = std::env::temp_dir().join(format!(
-            "gemma-embedding2-coverage-{}-{:?}-{hidden}-{ff}.gguf",
+            "gemma-embedding2-coverage-{}-{:?}-{hidden}-{ff}-{token_ty}.gguf",
             std::process::id(),
             std::thread::current().id(),
         ));
@@ -843,6 +853,22 @@ mod tests {
                 assert!(result.unwrap() > 0);
             }
         }
+    }
+
+    /// A token table or per-layer projection of a type that reads a tensor scale (NVFP4) is
+    /// refused by name: `decode_rows` multiplies no `<stem>.scale`. Mutant: `check_types` asks
+    /// `has_dequant`.
+    #[test]
+    fn a_token_table_that_reads_a_tensor_scale_is_refused_by_name() {
+        let ty = GgmlType::NVFP4;
+        let err = with_model_of(ty, 64, 2048, |split, _| check_types(&split))
+            .expect_err("an NVFP4 token table is refused")
+            .to_string();
+        assert!(
+            err.contains(OPEN) && err.contains(&names::token_embd()),
+            "{err}"
+        );
+        assert!(with_model(64, 2048, |split, _| check_types(&split)).is_ok());
     }
 
     #[test]
