@@ -182,36 +182,34 @@ fn nearest(table: &[f64], x: f64) -> usize {
     })
 }
 
-/// One output of the native NVFP4 product (`gemm_nvfp4_mma`, W4A4): weight
-/// row `(wq, wsc, scale)` as [`dot32_nv`] takes it, against column `col` of
-/// `a` packed as that product's activation producer packs it. The column
-/// scale `gs` is `max_b d_b · (127/6)` over the blocks holding a nonzero
-/// code, 1 when none does. Each 16-value sub-block of values `code·d_b`
-/// takes the UE4M3 scale nearest `amax / (6·gs)`, and each value divided by
-/// that scale times `gs` takes the nearest E2M1 level, ties to even both
-/// times. A sub-block whose scale does not decode to a normal f32 is packed
-/// again from `code · (d_b/gs)` against `amax / 6` and the scale alone.
-/// Returns the f64 value `scale · gs · Σ_s w_s·a_s·Σ codes` and its band's
-/// magnitude; both are NaN when a block of the column was refused.
+/// One column's native FP4 form as the prompt pass's quantizer (`quantize_nvfp4_32`, over the Q8
+/// planes the 32-value quantizers leave) and the product's activation producer store it.
+pub struct NvFp4Column {
+    /// The column scale: `max_b d_b · (127/6)` over the blocks holding a nonzero code, 1 when
+    /// none does.
+    pub gs: f32,
+    /// Each 16-value sub-block's UE4M3 scale byte.
+    pub bytes: Vec<u8>,
+    /// Each value's E2M1 code as twice its level (a [`KVALUES_MXFP4`] entry, signed).
+    pub codes: Vec<i8>,
+}
+
+/// The host transcription of the native FP4 form of one column from its 32-value Q8 codes `codes`
+/// (value order) and block scales `d`. Each 16-value sub-block of values `code·d_b` takes the
+/// UE4M3 scale nearest `amax / (6·gs)`, and each value divided by that scale times `gs` takes the
+/// nearest E2M1 level, ties to even both times. A sub-block whose scale does not decode to a
+/// normal f32 is packed again from `code · (d_b/gs)` against `amax / 6` and the scale alone.
+/// `None` for a column a block of which was refused (a non-finite `d`).
 ///
 /// # Errors
 ///
 /// [`QuantError::NotUe4m3`] from the scale table, whose bytes are all
 /// UE4M3 scales.
-pub fn dot32_nv_fp4(
-    wq: &[i8],
-    wsc: &[f32],
-    scale: f32,
-    a: &HostAct,
-    col: usize,
-) -> Result<(f64, f64), QuantError> {
-    let (k, kb) = (a.k, a.k / 32);
-    let codes = &a.codes[col * k..(col + 1) * k];
-    let d = &a.d[col * kb..(col + 1) * kb];
+pub fn nv_fp4_column(codes: &[i8], d: &[f32]) -> Result<Option<NvFp4Column>, QuantError> {
     if d.iter().any(|v| !v.is_finite()) {
-        return Ok((f64::NAN, f64::NAN));
+        return Ok(None);
     }
-    let max = (0..kb)
+    let max = (0..d.len())
         .filter(|&b| codes[32 * b..32 * b + 32].iter().any(|&c| c != 0))
         .fold(0.0f32, |m, b| m.max(d[b]));
     let gs = if max > 0.0 { max * (127.0 / 6.0) } else { 1.0 };
@@ -223,7 +221,11 @@ pub fn dot32_nv_fp4(
         .iter()
         .map(|&v| f64::from(v) / 2.0)
         .collect();
-    let (mut y, mut mag) = (0.0f64, 0.0f64);
+    let mut column = NvFp4Column {
+        gs,
+        bytes: Vec::with_capacity(codes.len() / 16),
+        codes: Vec::with_capacity(codes.len()),
+    };
     for (s, q) in codes.as_chunks::<16>().0.iter().enumerate() {
         let pack = |unit: f32, g: f32| {
             let v = q.map(|c| f32::from(c) * unit);
@@ -241,20 +243,53 @@ pub fn dot32_nv_fp4(
             (v, _, byte, decoded) = pack(if nonzero { d[s / 2] / gs } else { 0.0 }, 1.0);
         }
         let inv = if decoded > 0.0 { 1.0 / decoded } else { 0.0 };
-        let isum: i32 = v
+        column.bytes.push(byte as u8);
+        column.codes.extend(v.iter().map(|&x| {
+            let t = x * inv;
+            let code = KVALUES_MXFP4[nearest(&levels, f64::from(t.abs()))];
+            if t < 0.0 { -code } else { code }
+        }));
+    }
+    Ok(Some(column))
+}
+
+/// One output of the native NVFP4 product (`gemm_nvfp4_mma`, W4A4): weight
+/// row `(wq, wsc, scale)` as [`dot32_nv`] takes it, against column `col` of
+/// `a` packed as that product's activation producer packs it
+/// ([`nv_fp4_column`]). Returns the f64 value `scale · gs · Σ_s w_s·a_s·Σ codes`
+/// and its band's magnitude; both are NaN when a block of the column was refused.
+///
+/// # Errors
+///
+/// [`QuantError::NotUe4m3`] from the scale table, whose bytes are all
+/// UE4M3 scales.
+pub fn dot32_nv_fp4(
+    wq: &[i8],
+    wsc: &[f32],
+    scale: f32,
+    a: &HostAct,
+    col: usize,
+) -> Result<(f64, f64), QuantError> {
+    let (k, kb) = (a.k, a.k / 32);
+    let Some(packed) = nv_fp4_column(
+        &a.codes[col * k..(col + 1) * k],
+        &a.d[col * kb..(col + 1) * kb],
+    )?
+    else {
+        return Ok((f64::NAN, f64::NAN));
+    };
+    let (mut y, mut mag) = (0.0f64, 0.0f64);
+    for (s, &byte) in packed.bytes.iter().enumerate() {
+        let isum: i32 = packed.codes[16 * s..16 * s + 16]
             .iter()
             .zip(&wq[16 * s..16 * s + 16])
-            .map(|(&x, &w)| {
-                let t = x * inv;
-                let code = KVALUES_MXFP4[nearest(&levels, f64::from(t.abs()))];
-                i32::from(w) * i32::from(if t < 0.0 { -code } else { code })
-            })
+            .map(|(&code, &w)| i32::from(w) * i32::from(code))
             .sum();
-        let t = f64::from(wsc[s]) * f64::from(halves[byte]) * f64::from(isum);
+        let t = f64::from(wsc[s]) * f64::from(ue4m3_to_f32_half(byte)?) * f64::from(isum);
         y += t;
         mag += t.abs();
     }
-    let g = f64::from(scale) * f64::from(gs);
+    let g = f64::from(scale) * f64::from(packed.gs);
     Ok((g * y, g.abs() * mag))
 }
 
@@ -404,6 +439,32 @@ mod tests {
                 "{got:e} against {want:e}"
             );
         }
+    }
+
+    /// The native FP4 form of a column whose first sub-block holds 6, 3.1 and -6 (Q8 scale 6/127):
+    /// column scale 1, that sub-block's UE4M3 scale byte 0x38 (1.0), codes 12, 6 (3.1 rounds to the
+    /// level 3) and -12, every other sub-block and value zero; a column with a refused block has no
+    /// form. Mutant: the scale byte read from the block scale alone, a tie of the level table
+    /// broken the other way, or a refused column packed.
+    #[test]
+    fn the_native_fp4_form_of_a_known_column() {
+        let mut x = vec![0.0f32; 64];
+        x[..3].copy_from_slice(&[6.0, 3.1, -6.0]);
+        let (a, _) = host_act(&x, 64, 1);
+        let col = nv_fp4_column(&a.codes, &a.d)
+            .expect("UE4M3 scales")
+            .expect("a finite column");
+        assert!((col.gs - 1.0).abs() < 1e-6, "{}", col.gs);
+        assert_eq!(col.bytes, [0x38, 0, 0, 0]);
+        assert_eq!(&col.codes[..4], &[12i8, 6, -12, 0][..]);
+        assert!(col.codes[4..].iter().all(|&c| c == 0));
+        x[40] = f32::NAN;
+        let (a, _) = host_act(&x, 64, 1);
+        assert!(
+            nv_fp4_column(&a.codes, &a.d)
+                .expect("UE4M3 scales")
+                .is_none()
+        );
     }
 
     /// A Q5_1 step whose product leaves the F32 normal range: `d_a` 2^-149,

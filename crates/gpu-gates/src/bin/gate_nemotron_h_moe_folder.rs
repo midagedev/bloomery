@@ -30,7 +30,7 @@
 //! pass with its routed act columns at q8, the steps' own rounding. A native FP4 build's prompt
 //! pass reads FP4 codes there by default (W4A4), about 15 times that rounding, and the routers
 //! of the real folder swap near-tied experts on it, so it is read by its own clause against the
-//! q8 pass ([`moe_arm::native_floor`]).
+//! q8 pass ([`moe_arm::native_floor`], [`moe_arm::native_walk_floor`]).
 //!
 //! The clauses, each printing lines ending in PASS or FAIL (a step that raises the card's fault
 //! word is a FAIL naming the fault). A mutant that moves every arm's bits alike (a scale the map
@@ -56,11 +56,17 @@
 //!   the stack's scales given 1.0 while the step keeps them, or the pass's relu² read as relu
 //!   where the step reads relu².
 //! - `folder_prompt_native_near_q8` (self-consistency): on the same arms, on a build with the
-//!   native FP4 product, the prompt pass with its routed act columns as FP4 codes keeps
-//!   [`moe_arm::native_floor`] against the q8 pass, as the median of eight walks at the pass size
-//!   (one reading of a real-depth load is a draw of the routers' near-ties), and differs from it
-//!   (a pass bit-equal to the q8 one did not read the FP4 codes). Mutant (red): the act columns'
-//!   scales off by 6.25 % or more.
+//!   native FP4 product (`bloomery_gpu::NATIVE_FP4`; a build without it leaves the clause by name,
+//!   `no-native-fp4`, in either tier, and the PASSED line says so), the prompt pass with its
+//!   routed act columns as FP4 codes, at passes of [`moe_arm::COLS`] rows and at the load's pass
+//!   rows (one pass of the walk), over eight walks each (one reading of a real-depth load is a
+//!   draw of the routers' near-ties): every reading finite, the median keeping
+//!   [`moe_arm::native_floor`], the worst walk [`moe_arm::native_walk_floor`], and the pass
+//!   differing from the q8 one (a pass bit-equal to it did not read the FP4 codes). A load that
+//!   holds no native column on a build with the product fails the clause by name. Mutant (red):
+//!   the act columns' scales read 6.25 % high is red on the `whole` arm alone (the `split` arm's
+//!   median stays inside the band), 25 % or more on both; the routed scratch holding no native
+//!   form, a NaN reading or a walk under its floor, each by name.
 //! - `folder_near_twin` (a diagnostic: it prints and decides nothing): the folder's last-position
 //!   logits on the `whole` arm against the twin's on its own whole placed load, over the same ids.
 //!   The two files round the same weights differently (NVFP4 against Q5_0, Q5_1 and Q8_0), so no
@@ -111,8 +117,7 @@ mod gate {
 
     use crate::e2e::{argmax, cosine, max_delta, walk};
     use crate::moe_arm::{
-        CTX_SPARE, PROMPT_LEN, Premise, Words, arm, last_logits, native_floor, near_host,
-        prompt_arm, whole_fits,
+        CTX_SPARE, PROMPT_LEN, Premise, Words, arm, last_logits, near_host, prompt_arm, whole_fits,
     };
     use crate::{folder, gate_card};
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
@@ -285,7 +290,9 @@ mod gate {
         let ctx = u64::try_from(PROMPT_LEN + CTX_SPARE)?;
         let split = tier::run_clause(SPLIT, Tag::SelfConsistency)?;
         let prompt = tier::run_clause(PROMPT, Tag::SelfConsistency)?;
-        let native = tier::run_clause(NATIVE, Tag::SelfConsistency)?;
+        // The build's fact, read before any load: a build without the native FP4 product holds no
+        // column to read and leaves the clause by name; a build with it that loads none fails it.
+        let native = tier::native_fp4_clause(NATIVE, bloomery_gpu::NATIVE_FP4)?;
         let gate = gate_card::card()?;
         let room = gate_card::room()?;
         // The `whole` arm's premise, read from the plan before any load: a card whose plan keeps
@@ -341,9 +348,7 @@ mod gate {
             (WHOLE, "whole", Premise::Whole, whole),
         ] {
             let arm_runs = premise != Premise::Whole || fits;
-            if !arm_runs
-                || (!on && !prompt && !native && !(twin.is_some() && premise == Premise::Whole))
-            {
+            if !arm_runs || (!on && !prompt && !(twin.is_some() && premise == Premise::Whole)) {
                 continue;
             }
             let levers = if premise == Premise::Split {
@@ -371,7 +376,7 @@ mod gate {
                     .and_then(|(_, steps)| steps.logits.last().cloned());
             }
             if prompt {
-                let native = native.then_some((NATIVE, native_floor(Tier::from_env()?)));
+                let native = native.then_some((NATIVE, Tier::from_env()?));
                 ok &= prompt_arm(PROMPT, name, run, &ids, native)?;
             }
         }
@@ -410,12 +415,17 @@ mod gate {
         if !ok {
             return Err(checks_failed());
         }
+        let native_said = if native {
+            "and the native FP4 prompt pass keeps its band against the q8 pass"
+        } else {
+            "and the native FP4 prompt pass was left by name (`no-native-fp4`: this build has no \
+             native FP4 product), not run"
+        };
         println!(
             "PASSED: {NAME} the checkpoint folder's NVFP4 routed experts: the split and whole arms' \
              logits keep the floor and the argmax band against every expert on the host, each arm's \
              eager and replayed walks are bit-identical, the prompt path keeps the floor \
-             against each arm's steps, and the native FP4 prompt pass keeps its band against the \
-             q8 pass"
+             against each arm's steps, {native_said}"
         );
         Ok(())
     }

@@ -1800,14 +1800,17 @@ impl GpuModel<Body> {
         Ok(self.body(WHAT)?.prompt.rows())
     }
 
-    /// The act columns the prompt pass's routed GEMMs read from the next pass on, on the layers
-    /// whose experts are NVFP4 and a build with the native FP4 product: `true` the native FP4 codes
-    /// (W4A4, how a load starts, the faster path), `false` the q8 blocks of 32 the step's gemv reads
-    /// (W4A8), the pass as it ran before the FP4 columns. The verification side's exact form: the
-    /// FP4 rounding of a row is about 15 times the q8 blocks' (derived: 7.6 to 9.5 % rms against 0.5
-    /// to 0.6 %), and the routers read it, so the pass-against-step clauses compare at `false`.
-    /// Returns whether a form holds the native columns after the call; a load with no such layer
-    /// and a build without the product answer `false` to either word. A decode step reads neither.
+    /// The act columns the prompt pass's routed GEMMs read from the next pass on, model-wide (every
+    /// layer whose experts are NVFP4, on a build with the native FP4 product): `true` the native FP4
+    /// codes (W4A4, how a load starts, the faster path), `false` the q8 blocks of 32 the step's gemv
+    /// reads (W4A8), the pass as it ran before the FP4 columns. A verification lever for the gates,
+    /// the shape of inkling2's `set_pass_act`: no serving path calls it, a [`GpuModel::reset`]
+    /// leaves the word as it is, and a decode step reads neither form. The FP4 rounding of a row is
+    /// about 15 times the q8 blocks' (derived: 7.6 to 9.5 % rms against 0.5 to 0.6 %), and the
+    /// routers read it, so the pass-against-step clauses compare at `false`. Returns whether a form
+    /// holds the native columns after the call: `false` after `false`, and after `true` only where
+    /// some layer has the columns (a load with no such layer and a build without the product
+    /// answer `false` to either word).
     pub fn set_pass_native(&mut self, on: bool) -> Result<bool, GpuError> {
         Ok(self.body_parts(WHAT)?.2.prompt.set_native(on))
     }

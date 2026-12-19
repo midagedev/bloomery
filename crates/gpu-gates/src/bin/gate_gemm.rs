@@ -201,7 +201,14 @@
 //!   and positive inputs both met; a NaN, either infinity and a value whose
 //!   square overflows each refuse their block (NaN scale, zero codes and sum)
 //!   and raise `QuantColumn`, where a `max` before the quantizer would have
-//!   made the NaN and the negative infinity a zero.
+//!   made the NaN and the negative infinity a zero. A routed scratch
+//!   (`GemmAct32::new_routed`) takes the same launch: its Q8 planes the plain
+//!   quantizer's and, where the build has the native FP4 product and K is a
+//!   multiple of 64 (K 1856 and 3712; its form is held exactly there), its FP4
+//!   planes (column scales, UE4M3 scale bytes, E2M1 codes) bit for bit the host
+//!   transcription of the product's activation producer
+//!   (`gemm32::nv_fp4_column`), a refused column's scale NaN: the down GEMM's
+//!   input on the prompt pass, whose native planes follow the Q8 launch.
 //! - `g32_relu2_clamp`: `relu2_clamp_quant32_sel`, Mistral 5's clamped square
 //!   `relu(16 · tanh(v / 16))²` over a route's card slots, at K ∈ {96, 768,
 //!   4096} for 1, 9 and 640 columns with every fourth column the host's: each
@@ -2954,6 +2961,7 @@ mod gate {
                     | "g32_routed"
                     | "g38_iq4nl"
                     | "m5_mxfp4"
+                    | "g32_relu_sqr"
                     | "g32_relu2_clamp"
                     | "g38_q2_0"
                     | "q5_0p_is_the_gemv"
@@ -4345,7 +4353,7 @@ mod gate {
         use bloomery_gpu::q8f32::{F32GemvMcolArgs, GemvOut};
         use bloomery_gpu::{DeviceTensor, Fault, FaultSite, Gpu, GpuError, LAYER_NONE};
         use bloomery_gpu_gates::gemm32::{
-            HostAct, Planes32, dot32, dot32_nv, dot32_nv_fp4, gate_up_fp4, host_act,
+            HostAct, Planes32, dot32, dot32_nv, dot32_nv_fp4, gate_up_fp4, host_act, nv_fp4_column,
         };
         use bloomery_gpu_gates::rounding::gamma;
         use bloomery_gpu_gates::swiglu_host;
@@ -4742,6 +4750,57 @@ mod gate {
             Ok(q[..n * 16 * st] == want.0[..]
                 && nan_bits_equal(&d[..n * 2 * st], &want.1)
                 && s[..n * 2 * st] == want.2[..])
+        }
+
+        /// The native FP4 planes of the first `n` columns of `act` against the host transcription
+        /// of the column scales, UE4M3 scale bytes and E2M1 codes of `ha`'s columns
+        /// ([`nv_fp4_column`]), bit for bit (a code as twice its level, so a negative zero is the
+        /// zero); a refused column holds a NaN column scale, its codes and bytes unread. Reads
+        /// `false` where `act` holds no native form.
+        fn fp4_planes_equal(
+            act: &GemmAct32,
+            n: usize,
+            ha: &HostAct,
+            stream: &cuda_core::CudaStream,
+        ) -> Result<bool, GateError> {
+            let Some((q, e, g)) = act.fp4_planes() else {
+                return Ok(false);
+            };
+            let (q, e, g) = (
+                q.to_host_vec(stream)?,
+                e.to_host_vec(stream)?,
+                g.to_host_vec(stream)?,
+            );
+            let (k, steps) = (ha.k, ha.k / 64);
+            let mut same = true;
+            for col in 0..n {
+                let want = nv_fp4_column(
+                    &ha.codes[col * k..(col + 1) * k],
+                    &ha.d[col * k / 32..(col + 1) * k / 32],
+                )
+                .map_err(|e| format!("the host FP4 transcription: {e}"))?;
+                let Some(want) = want else {
+                    same &= g[col].is_nan();
+                    continue;
+                };
+                // Byte i of a sub-block's word pair holds values i (low nibble) and i + 8.
+                let mut codes = vec![0i8; k];
+                for (w, &word) in q[col * k / 8..(col + 1) * k / 8].iter().enumerate() {
+                    for b in 0..4 {
+                        let at = 16 * (w / 2) + 4 * (w % 2) + b;
+                        let byte = (word >> (8 * b)) & 255;
+                        codes[at] = KVALUES_MXFP4[(byte & 15) as usize];
+                        codes[at + 8] = KVALUES_MXFP4[(byte >> 4) as usize];
+                    }
+                }
+                let bytes: Vec<u8> = (0..4 * steps)
+                    .map(|b| (e[col * steps + b / 4] >> (8 * (b % 4))) as u8)
+                    .collect();
+                same &= codes == want.codes
+                    && bytes == want.bytes
+                    && g[col].to_bits() == want.gs.to_bits();
+            }
+            Ok(same)
         }
 
         /// Two planes equal: each pair the same bits, or both NaN (a refused
@@ -5590,6 +5649,12 @@ mod gate {
             for k in [96usize, 1856, 3712] {
                 let mut act = GemmAct32::new(stream, max, k)?;
                 let mut two = GemmAct32::new(stream, max, k)?;
+                // The routed scratch holds the native FP4 form beside the Q8 planes where the build
+                // has the product and K is a multiple of 64: the down GEMM's input on the prompt
+                // pass (`native.quantize` after the Q8 launch).
+                let mut routed = GemmAct32::new_routed(stream, max, k)?;
+                let native = routed.fp4_planes().is_some();
+                let native_held = native == (bloomery_gpu::NATIVE_FP4 && k % 64 == 0);
                 for n in [1usize, 9, max] {
                     let xh: Vec<f32> = activations(k, n, 9950 + (k + n) as u32)
                         .into_iter()
@@ -5598,6 +5663,8 @@ mod gate {
                     let x = DeviceBuffer::from_host(stream, &xh)?;
                     dev.g32
                         .enqueue_quantize_gemm32_relu_sqr(stream, &x, n, &mut act, sink)?;
+                    dev.g32
+                        .enqueue_quantize_gemm32_relu_sqr(stream, &x, n, &mut routed, sink)?;
                     let mut sq = DeviceBuffer::<f32>::zeroed(stream, n * k)?;
                     gpu.elem().enqueue_relu_sqr(stream, &x, n * k, &mut sq)?;
                     dev.g32
@@ -5605,8 +5672,12 @@ mod gate {
                     stream.synchronize()?;
                     let fault = gpu.take_fault()?;
                     let want_h: Vec<f32> = xh.iter().map(|&v| rule(v)).collect();
-                    let (_, want) = host_act(&want_h, k, n);
+                    let (ha, want) = host_act(&want_h, k, n);
                     let same_host = planes_equal(&act, n, &want, stream)?;
+                    // The routed scratch's Q8 planes are the plain quantizer's, and its FP4 planes
+                    // the host transcription of the product's activation producer.
+                    let same_routed = planes_equal(&routed, n, &want, stream)?;
+                    let fp4 = !native || fp4_planes_equal(&routed, n, &ha, stream)?;
                     let st = two.steps();
                     let want2: Planes32 = (
                         two.q().to_host_vec(stream)?[..n * 16 * st].to_vec(),
@@ -5618,11 +5689,21 @@ mod gate {
                         xh.iter().filter(|v| **v < 0.0).count(),
                         xh.iter().filter(|v| **v > 0.0).count(),
                     );
-                    let pass = same_host && same_two && fault.is_none() && neg > 0 && pos > 0;
+                    let pass = same_host
+                        && same_two
+                        && same_routed
+                        && native_held
+                        && fp4
+                        && fault.is_none()
+                        && neg > 0
+                        && pos > 0;
                     println!(
                         "gemm32 case=g32_relu_sqr K={k} cols={n} planes_eq_host_rule={same_host} \
-                         planes_eq_relu_sqr_then_quantize_gemm32={same_two} negative={neg} \
-                         positive={pos} fault={} {}",
+                         planes_eq_relu_sqr_then_quantize_gemm32={same_two} \
+                         routed_q8_planes_eq_host_rule={same_routed} native_form={native} \
+                         native_form_as_the_build_and_k_say={native_held} \
+                         fp4_planes_eq_host_transcription={fp4} negative={neg} positive={pos} \
+                         fault={} {}",
                         fault.map_or_else(|| "none".into(), |f| f.to_string()),
                         verdict(pass)
                     );
@@ -5634,6 +5715,9 @@ mod gate {
             // non-finite there.
             let (k, n) = (1856usize, 9usize);
             let mut act = GemmAct32::new(stream, n, k)?;
+            let mut routed = GemmAct32::new_routed(stream, n, k)?;
+            let native = routed.fp4_planes().is_some();
+            let native_held = native == bloomery_gpu::NATIVE_FP4;
             let at = 3 * k + 33;
             let blk = 3 * act.steps() * 2 + 1;
             for (what, bad) in [
@@ -5650,18 +5734,24 @@ mod gate {
                 let x = DeviceBuffer::from_host(stream, &xh)?;
                 dev.g32
                     .enqueue_quantize_gemm32_relu_sqr(stream, &x, n, &mut act, sink)?;
+                dev.g32
+                    .enqueue_quantize_gemm32_relu_sqr(stream, &x, n, &mut routed, sink)?;
                 stream.synchronize()?;
                 let fault = gpu.take_fault()?;
                 let want_h: Vec<f32> = xh.iter().map(|&v| rule(v)).collect();
-                let (_, want) = host_act(&want_h, k, n);
+                let (ha, want) = host_act(&want_h, k, n);
                 let same = planes_equal(&act, n, &want, stream)?;
                 let refused = act.d().to_host_vec(stream)?[blk].is_nan();
                 let site = fault == Some(Fault::at(LAYER_NONE, FaultSite::QuantColumn));
-                let pass = same && refused && site;
+                // The refused column's scale is NaN, every other column's planes the host
+                // transcription's.
+                let fp4 = !native || fp4_planes_equal(&routed, n, &ha, stream)?;
+                let pass = same && refused && site && native_held && fp4;
                 println!(
                     "gemm32 case=g32_relu_sqr fault={what} K={k} \
                      planes_eq_host(block refused)={same} d_nan={refused} \
-                     site_quant_column={site} {}",
+                     site_quant_column={site} native_form={native} \
+                     fp4_planes_eq_host_transcription={fp4} {}",
                     verdict(pass)
                 );
                 ok &= pass;
