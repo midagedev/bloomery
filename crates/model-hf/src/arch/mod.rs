@@ -10,6 +10,7 @@ pub mod deepseek41;
 pub mod ergo;
 pub mod ernie55;
 pub mod exaone_moe;
+pub mod glimmer;
 pub mod glm5next;
 pub mod inkling2;
 pub mod kimi_k3;
@@ -98,6 +99,11 @@ pub const MAPS: &[MapRow] = &[
         model_types: <mistral5::Checkpoint as FolderMap>::MODEL_TYPES,
         open: folder::open_as::<mistral5::Checkpoint>,
         architecture: folder::architecture_as::<mistral5::Checkpoint>,
+    },
+    MapRow {
+        model_types: <glimmer::Checkpoint as FolderMap>::MODEL_TYPES,
+        open: folder::open_as::<glimmer::Checkpoint>,
+        architecture: folder::architecture_as::<glimmer::Checkpoint>,
     },
 ];
 

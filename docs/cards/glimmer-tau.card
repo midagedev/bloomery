@@ -1,0 +1,25 @@
+# Muse Glimmer 1.5 30B (Meta's INT4 Q4_K + the INT4 DFlash-2 drafter) on llama.cpp master, RTX 5090, batch 1: the acceptance
+# (tau) of the drafter on Glimmer text, the number that orders the attach plan's rounds (attach-plan.md 3.5, 4.4). The band is
+# the plan's middle band (3.8..5.2: a 16-column mma verify is needed) as the paper decomposition reads it: the drafter is Meta's
+# network, so the only anchors are other drafters' offline rates (prose 2.71, code 4.45, gsm8k 6.17) and Meta's Glimmer 1.0
+# speedup in llama.cpp (233.4 / 74.9 = 3.1x), which with a 1.7..2.0 plain-step llama.cpp round reads tau 5.3..6.2 [derived].
+# Point estimate of the verdict term 4.7; ~60 % inside the band, tails to 3.4 and 5.8. Per cell (kind x sampling) the bands are
+# in tau-report.md section 0.1; the verdict is read on the mean of the three greedy kinds.
+kind: baseline
+question: what is the acceptance of Meta's DFlash-2 drafter on Glimmer 1.5 text on llama.cpp master, and what do plain and drafted decode run at?
+term: tau = generated tokens / verify rounds, the mean of the three greedy kinds (prose, code, agentic) x 3 runs, llama-server
+  --spec-type draft-dflash --spec-draft-n-max 15, batch 1, ~128 input tokens, 512 generated, RTX 5090 (the same window gives the
+  tok/s rows)
+unit: tokens per round
+predict: 3.8..5.2
+condition: one lease hold on the 5090 (TIMING_GPU), the server loaded and warm (one untimed request first), cache_prompt false,
+  -np 1, the three runs of a cell back to back in one server instance, no other compute process on the card (the witness
+  gpu-apps line at both ends); the box's /vault rsync and md resync are not ours and are read in the witness pressure-io and
+  loadavg at both ends
+reason: sets the order of the Glimmer rounds (which kernel round comes first) and the llama.cpp row of the public Glimmer table;
+  why now: the attach plan's 3.6 names tau as the one term the derivation cannot fix and G4 is justified on it
+decide-in: open G4, the 16-column mma verify, before G5; the existing wide path cannot reach 258.6 at this tau
+decide-below: 258.6 is out of reach on this card: take it out of G4's justification (G4 stays for prefill, whose bar is
+  independent), re-plan G5 against the plain 85..99 tok/s headline and say so in the plan
+decide-above: the existing wide verify path (c_v 1.6) meets 258.6: G4 drops to the prefill bar only and G5, the drafter on an
+  NVFP4/Q4_K target, becomes the critical path

@@ -203,6 +203,11 @@ pub enum Arch {
     /// Muse Spark: GQA layers whose sliding half ropes and full half does not, all of them routed
     /// in a latent, no dense layer.
     MuseSpark,
+    /// Muse Glimmer 1.5: Muse Spark's attention (q/k norm, a projection-written output gate, rope on
+    /// the sliding layers only, three sliding to one full) over a dense SwiGLU block, each sublayer's
+    /// output normed before it joins the residual (the sandwich). No executable program is
+    /// registered.
+    MuseGlimmer,
     /// A dense Llama: GQA layers with the pairwise (NORM) rope and a SwiGLU
     /// feed-forward block of `feed_forward_length`, on an untied head.
     Llama,
@@ -280,6 +285,7 @@ impl Arch {
             Arch::Flint => "flint",
             Arch::ExaoneMoe => "exaone-moe",
             Arch::MuseSpark => "muse-spark",
+            Arch::MuseGlimmer => "muse-glimmer",
             Arch::Llama => "llama",
             Arch::Qwen3 => "qwen3",
             Arch::Lfm3 => "lfm3",

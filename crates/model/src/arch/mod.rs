@@ -25,6 +25,7 @@ pub mod gemma_embedding;
 pub mod gemma_embedding2;
 mod gemma_encoder;
 pub mod generic;
+pub mod glimmer;
 pub mod glm5next;
 pub mod hy4;
 pub mod hybrid;
@@ -37,6 +38,7 @@ pub mod mimo2;
 pub mod minimaxm3;
 pub mod mistral5;
 pub mod mistrallarge4;
+pub mod muse;
 pub mod musespark;
 pub mod names;
 pub mod nemotron_decision;
@@ -264,6 +266,9 @@ pub enum Arch {
     /// keys do not.
     ExaoneMoe,
     MuseSpark,
+    /// Muse Glimmer 1.5 (`muse-glimmer`): Muse Spark's attention over a dense SwiGLU block with the
+    /// sandwich residual. No executable program is registered.
+    MuseGlimmer,
     /// Mistral Large 4: MLA with no query latent, SSMax, a lightning indexer
     /// over keys from the layer input, KV sharing and NoPE layers the file's
     /// arrays name, over softmax-routed experts with one shared. No
@@ -333,6 +338,7 @@ impl Arch {
             "flint" => Ok(Arch::Flint),
             "exaone-moe" => Ok(Arch::ExaoneMoe),
             "muse-spark" => Ok(Arch::MuseSpark),
+            glimmer::ARCH => Ok(Arch::MuseGlimmer),
             "mistral-large4" => Ok(Arch::MistralLarge4),
             "kimi-k3" | "kimi-k31" => Ok(Arch::KimiK3),
             gguf::arch::hy_v4_flash::ARCH => Ok(Arch::Hy4),
@@ -369,6 +375,7 @@ impl Arch {
             Arch::Flint => "flint",
             Arch::ExaoneMoe => "exaone-moe",
             Arch::MuseSpark => "muse-spark",
+            Arch::MuseGlimmer => glimmer::ARCH,
             Arch::MistralLarge4 => "mistral-large4",
             Arch::KimiK3 => "kimi-k3",
             Arch::Hy4 => gguf::arch::hy_v4_flash::ARCH,
@@ -1459,6 +1466,7 @@ mod tests {
             Arch::Flint,
             Arch::ExaoneMoe,
             Arch::MuseSpark,
+            Arch::MuseGlimmer,
             Arch::MistralLarge4,
             Arch::KimiK3,
             Arch::Hy4,

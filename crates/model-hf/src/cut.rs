@@ -2856,6 +2856,40 @@ pub(crate) mod tests {
         fs::remove_dir_all(&w.root).unwrap();
     }
 
+    /// Every rules file checked in under `tools/fixture-cuts` is a spec the cut reads: it parses
+    /// (a misspelled or missing key is refused by name), its `name` is its file's stem and its
+    /// `arch` is an architecture string of the registry. A rules file whose cut would fail on its
+    /// first byte of source fails here, off the box. Mutant: a key misspelled in a rules file.
+    #[test]
+    fn every_checked_in_rules_file_is_a_spec_the_cut_reads() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/fixture-cuts");
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{dir}: {e}")) {
+            let path = entry.unwrap().path();
+            let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            let spec = Spec::parse(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            assert_eq!(spec.name, stem, "{path:?}: the spec's name is its file's");
+            assert!(
+                model::arch::registry::row_of(&spec.arch).is_some(),
+                "{path:?}: arch {:?} is no row of the registry",
+                spec.arch
+            );
+            assert!(
+                spec.layers.windows(2).all(|w| w[0] < w[1]),
+                "{path:?}: the kept layers are not ascending"
+            );
+            seen += 1;
+        }
+        // The registry's `a_cut_fixture_is_its_rules_file` holds the directory's names to its cut
+        // rows; this count holds the loop above to reading every one of them.
+        let rows = model::arch::registry::cuts().count();
+        assert_eq!(
+            seen, rows,
+            "{seen} rules files read for {rows} cut rows of the registry"
+        );
+    }
+
     /// The spec and the source must agree by name: a tensor no keep or drop rule claims, a kept
     /// tensor or layer the source lacks, a source of another size than the spec was written for,
     /// and an existing output directory are each refused before a byte is written.

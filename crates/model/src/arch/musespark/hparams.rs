@@ -10,19 +10,20 @@
 //! Two keys the header carries are not what the graph reads
 //! (`muse-spark.feed_forward_length`, `muse-spark.rope.freq_base`: the graph
 //! takes the sliding base), so the reader leaves them unread
-//! ([`unread_keys`]) rather than taking them as facts.
+//! ([`unread_keys`]) rather than taking them as facts. The attention keys are
+//! the Muse families' common owner's ([`crate::arch::muse::Attention`]).
 
 use gguf::Split;
 
 use super::names::{
-    ATTN_GATE, ATTN_K, ATTN_K_NORM, ATTN_NORM, ATTN_OUTPUT, ATTN_Q, ATTN_Q_NORM, ATTN_RESID_ALPHA,
-    ATTN_RESID_BETA, ATTN_V, EXP_PROBS_B, FFN_DOWN_EXPS, FFN_GATE_EXPS, FFN_GATE_INP,
+    ATTN_RESID_ALPHA, ATTN_RESID_BETA, EXP_PROBS_B, FFN_DOWN_EXPS, FFN_GATE_EXPS, FFN_GATE_INP,
     FFN_LATENT_DOWN, FFN_LATENT_UP, FFN_NORM, FFN_POST_EXP_NORM, FFN_PRE_EXP_NORM, FFN_RESID_ALPHA,
     FFN_RESID_BETA, FFN_UP_EXPS, POST_FFW_NORM,
 };
+use crate::arch::muse::{self, Attention};
 use crate::arch::{
-    check_kv, expert_counts, finite_positive, meta_bool, metadata, n_vocab, one_expert_group,
-    optional_usize, per_layer_count, per_layer_items, positive, sigmoid_gating, unread_keys_of,
+    expert_counts, finite_positive, meta_bool, metadata, n_vocab, one_expert_group,
+    per_layer_count, positive, sigmoid_gating, unread_keys_of,
 };
 
 use crate::placement::PlacementError;
@@ -76,24 +77,16 @@ pub struct Hparams {
     pub defaults: Vec<String>,
 }
 
-/// Every `muse-spark.` key [`Hparams::read`] reads, by suffix.
+/// Every `muse-spark.` key [`Hparams::read`] reads, by suffix, beside the attention keys
+/// ([`muse::KEYS`]).
 const READ: &[&str] = &[
     "block_count",
     "context_length",
     "embedding_length",
     "vocab_size",
-    "attention.head_count",
-    "attention.head_count_kv",
-    "attention.key_length",
-    "attention.value_length",
     "attention.layer_norm_rms_epsilon",
-    "attention.sliding_window",
-    "attention.sliding_window_pattern",
-    "rope.dimension_count",
     "rope.freq_base_swa",
     "post_norm_epsilon",
-    "logit_scale",
-    "final_logit_softcapping",
     "expert_count",
     "expert_used_count",
     "expert_feed_forward_length",
@@ -107,7 +100,7 @@ const READ: &[&str] = &[
 /// [`Hparams::read`] does not read: listed, not refused.
 #[must_use]
 pub fn unread_keys(split: &Split) -> Vec<String> {
-    unread_keys_of(split, READ)
+    unread_keys_of(split, &[READ, muse::KEYS].concat())
 }
 
 impl Hparams {
@@ -124,37 +117,13 @@ impl Hparams {
         // The weightless post-sublayer norms run at their own epsilon, not
         // the block norm's (muse-spark.cpp reads `post_norm_epsilon`).
         let post_eps = finite_positive(split, "post_norm_epsilon")?;
-        let n_head = positive(split, "attention.head_count")?;
-        let n_head_kv = positive(split, "attention.head_count_kv")?;
-        check_kv(split, n_head, 0, n_head_kv)?;
-        let head_dim = positive(split, "attention.key_length")?;
-        let value_len = positive(split, "attention.value_length")?;
-        if value_len != head_dim {
-            return Err(metadata(
-                split,
-                "attention.value_length",
-                format!("is {value_len}, the key length {head_dim}; one width serves q, k and v"),
-            ));
-        }
-        // The file carries no rope width key: the graph takes the head
-        // (llama-hparams.cpp), recorded as the default it is.
+        // The attention keys are the Muse owner's: where the file carries no
+        // rope width key it takes the head, recorded in `defaults`.
         let mut defaults = Vec::new();
-        let rope_dims = match optional_usize(split, "rope.dimension_count")? {
-            Some(v) => v,
-            None => {
-                defaults.push(format!(
-                    "rope.dimension_count = {head_dim} (the head, llama-hparams.cpp)"
-                ));
-                head_dim
-            }
-        };
-        if rope_dims > head_dim || rope_dims % 2 != 0 {
-            return Err(metadata(
-                split,
-                "rope.dimension_count",
-                format!("is {rope_dims}, for a head of {head_dim}"),
-            ));
-        }
+        let attn = Attention::read(split, n_layer, &mut defaults)?;
+        // The same at every layer: the attention's tensors, before `attn` is spread into the
+        // fields below.
+        let attention_dims = attn.want(n_embd);
         let (n_expert, n_used) = expert_counts(split)?;
         // Every layer routes, so no layer's expert width is 0.
         let expert_ff = per_layer_count(split, "expert_feed_forward_length", n_layer)?;
@@ -184,10 +153,7 @@ impl Hparams {
         sigmoid_gating(split, None, &mut defaults)?;
         let weights_norm = meta_bool(split, "expert_weights_norm")?;
         let weights_scale = finite_positive(split, "expert_weights_scale")?;
-        let logit_scale = finite_positive(split, "logit_scale")?;
-        let softcap = finite_positive(split, "final_logit_softcapping")?;
         one_expert_group(split, "the muse-spark router")?;
-        let sliding = sliding(split, n_layer)?;
         let hp = Hparams {
             n_layer,
             n_embd,
@@ -195,21 +161,21 @@ impl Hparams {
             n_vocab: n_vocab(split)?,
             rms_eps,
             post_eps,
-            n_head,
-            n_head_kv,
-            head_dim,
-            rope_dims,
+            n_head: attn.n_head,
+            n_head_kv: attn.n_head_kv,
+            head_dim: attn.head_dim,
+            rope_dims: attn.rope_dims,
             rope_base: finite_positive(split, "rope.freq_base_swa")?,
-            window: positive(split, "attention.sliding_window")?,
-            sliding,
+            window: attn.window,
+            sliding: attn.sliding,
             n_expert,
             n_used,
             expert_ff,
             latent,
             weights_norm,
             weights_scale,
-            logit_scale,
-            softcap,
+            logit_scale: attn.logit_scale,
+            softcap: attn.softcap,
             defaults,
         };
         // Every tensor the keys name, present at its dims: a missing one is
@@ -222,7 +188,7 @@ impl Hparams {
         ];
         for l in 0..hp.n_layer {
             want.extend(
-                hp.want(l)
+                hp.want(l, &attention_dims)
                     .into_iter()
                     .map(|(stem, dims)| (crate::arch::names::blk(l, stem), dims)),
             );
@@ -239,26 +205,34 @@ impl Hparams {
         self.expert_ff[0]
     }
 
-    /// The dims the keys give layer `l`, ggml order. Every layer carries the
-    /// same stems.
-    fn want(&self, l: usize) -> Vec<(&'static str, Vec<u64>)> {
-        let _ = l;
+    /// The attention facts, as the Muse families' common owner holds them.
+    #[must_use]
+    pub fn attention(&self) -> Attention {
+        Attention {
+            n_head: self.n_head,
+            n_head_kv: self.n_head_kv,
+            head_dim: self.head_dim,
+            rope_dims: self.rope_dims,
+            window: self.window,
+            sliding: self.sliding.clone(),
+            logit_scale: self.logit_scale,
+            softcap: self.softcap,
+        }
+    }
+
+    /// The dims the keys give layer `l`, ggml order, the attention's (`attention`, from
+    /// [`Attention::want`]) then the rest. Every layer carries the same stems.
+    fn want(
+        &self,
+        l: usize,
+        attention: &[(&'static str, Vec<u64>)],
+    ) -> Vec<(&'static str, Vec<u64>)> {
         let e = self.n_embd as u64;
-        let d = self.head_dim as u64;
-        let q = d * self.n_head as u64;
-        let kv = d * self.n_head_kv as u64;
         let x = self.n_expert as u64;
         let w = self.expert_ff[l] as u64;
         let lat = self.latent as u64;
-        vec![
-            (ATTN_NORM, vec![e]),
-            (ATTN_Q, vec![e, q]),
-            (ATTN_K, vec![e, kv]),
-            (ATTN_V, vec![e, kv]),
-            (ATTN_Q_NORM, vec![d]),
-            (ATTN_K_NORM, vec![d]),
-            (ATTN_GATE, vec![e, q]),
-            (ATTN_OUTPUT, vec![q, e]),
+        let mut want = attention.to_vec();
+        want.extend([
             (ATTN_RESID_ALPHA, vec![e]),
             (ATTN_RESID_BETA, vec![e]),
             (FFN_NORM, vec![e]),
@@ -274,22 +248,7 @@ impl Hparams {
             (POST_FFW_NORM, vec![e]),
             (FFN_RESID_ALPHA, vec![e]),
             (FFN_RESID_BETA, vec![e]),
-        ]
+        ]);
+        want
     }
-}
-
-/// `attention.sliding_window_pattern` as one bool per layer. A scalar, a
-/// length other than `n_layer` or a value that is no bool is refused by
-/// name: the file's own form is the per-layer array, and its entries decide
-/// which layers rope.
-fn sliding(split: &Split, n_layer: usize) -> Result<Vec<bool>, PlacementError> {
-    let key = "attention.sliding_window_pattern";
-    per_layer_items(split, key, n_layer)?
-        .iter()
-        .enumerate()
-        .map(|(l, v)| {
-            v.as_bool()
-                .ok_or_else(|| metadata(split, key, format!("has no bool at layer {l}")))
-        })
-        .collect()
 }

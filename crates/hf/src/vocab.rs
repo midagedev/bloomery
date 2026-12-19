@@ -38,7 +38,9 @@
 //! regex folds a contraction's case by Unicode, and BPE skips a byte the vocabulary lacks.
 //! `post_processor` is read like the rows: absent, a ByteLevel that moves no id, or Llama 3's
 //! Sequence of one and a template that adds the BOS first — the token the exported BOS id names,
-//! and what makes the header's `add_bos_token` true.
+//! and what makes the header's `add_bos_token` true. A bare template is read only for a row of
+//! [`BARE_BOS`], whose token the header exports as the BOS, or a model whose map asks for it
+//! ([`VocabSpec::with_bare_bos`]), whose token is the BOS the config names.
 //!
 //! A folder with `tiktoken.model` and no `tokenizer.json`, or a model whose [`VocabSpec`] names a
 //! tiktoken row (`kimi-k2`), is read by [`tiktoken`] into the same [`Keys`].
@@ -683,6 +685,9 @@ pub struct VocabSpec {
     pre: Option<&'static str>,
     /// The folder's tokenizer is SentencePiece: [`keys`] reads `tokenizer.model`.
     spm: bool,
+    /// The model's `tokenizer.json` writes the BOS with a bare template whatever its row
+    /// ([`VocabSpec::with_bare_bos`]).
+    bare_bos: bool,
 }
 
 /// The name of [`VocabSpec`] before a folder's map held it.
@@ -731,6 +736,7 @@ impl VocabSpec {
                 .map(str::to_string),
             pre: None,
             spm: false,
+            bare_bos: false,
         };
         for (i, (kind, _)) in SPECIAL.iter().enumerate() {
             let key = format!("{kind}_token_id");
@@ -763,6 +769,17 @@ impl VocabSpec {
     #[must_use]
     pub const fn with_spm(mut self) -> Self {
         self.spm = true;
+        self
+    }
+
+    /// The model's `tokenizer.json` writes the BOS with a bare `TemplateProcessing` (no ByteLevel
+    /// before it) over a row whose files usually do not (Muse Glimmer's `gpt-4o` pipeline): the
+    /// spelling is accepted, and its token must still be the BOS the config names (a row of
+    /// [`BARE_BOS`] exports the template's token instead). A map says so for its model alone; a
+    /// folder of any other model under the same row still refuses the spelling.
+    #[must_use]
+    pub const fn with_bare_bos(mut self) -> Self {
+        self.bare_bos = true;
         self
     }
 
@@ -1122,7 +1139,7 @@ fn post_processor<'a>(
     rule: Bos,
 ) -> Result<Option<(&'a str, u32)>, Error> {
     let bad = |what: String| Error::Vocab(what);
-    let bare = rule == Bos::Template;
+    let bare = rule.is_bare();
     let Some(post) = post.filter(|v| !v.is_null()) else {
         return if bare {
             Err(bad(
@@ -1244,7 +1261,7 @@ fn post_processor<'a>(
             "tokenizer.json.post_processor names {token:?}, no token of this vocabulary"
         ))
     })?;
-    if !bare && Some(id) != bos {
+    if rule != Bos::Template && Some(id) != bos {
         return Err(bad(format!(
             "tokenizer.json.post_processor names {token:?} (id {id}), not the exported bos \
              token (id {bos:?})"
@@ -1327,9 +1344,18 @@ fn byte_alphabet(
 enum Bos {
     /// A Sequence of a ByteLevel and a template whose token is the BOS the config names.
     Exported,
+    /// A bare template ([`VocabSpec::with_bare_bos`]) whose token is the BOS the config names.
+    Bare,
     /// A bare template ([`BARE_BOS`]): its token is the BOS, the header exports it, and the
     /// config's `bos_token_id` is what the chat protocol writes itself.
     Template,
+}
+
+impl Bos {
+    /// The post-processor is the template alone, with no ByteLevel before it.
+    fn is_bare(self) -> bool {
+        self != Bos::Exported
+    }
 }
 
 /// The chat template of the repo at `dir`: `chat_template.jinja`, else `tokenizer_config.json`'s
@@ -1474,6 +1500,8 @@ pub fn keys(dir: &Path, spec: &VocabSpec) -> Result<Keys, Error> {
     // the key the config writes stands.
     let rule = if BARE_BOS.contains(&pre) {
         Bos::Template
+    } else if spec.bare_bos {
+        Bos::Bare
     } else {
         Bos::Exported
     };
@@ -3694,6 +3722,69 @@ mod tests {
         let e = super::keys(&dir, &spec).unwrap_err().to_string();
         assert!(
             e.contains("post_processor") && e.contains("is unsupported"),
+            "{e}"
+        );
+        remove(&dir);
+    }
+
+    /// The `ernie_repo` files under the `gpt-4o` row: the pre-tokenizer is the row's, the rest is
+    /// ERNIE's, whose bare template writes `<|ERNIE_MASK|>` (id 2) where the config names
+    /// `<|ERNIE_BEGIN|>` (id 1). With `glimmer_shaped` the config, the tokenizer config and the
+    /// generation config all name `<|ERNIE_MASK|>` as the BOS, as Muse Glimmer's files name
+    /// `<|begin_of_text|>` for the template's token.
+    fn bare_bos_over_gpt4o(glimmer_shaped: bool) -> std::path::PathBuf {
+        let dir = ernie_repo(|t, tc, config| {
+            let row = PRE
+                .iter()
+                .find(|r| r.0 == "gpt-4o")
+                .expect("the gpt-4o row");
+            t["pre_tokenizer"] = serde_json::from_str(row.1).unwrap();
+            t["model"]["ignore_merges"] = Json::Bool(true);
+            if glimmer_shaped {
+                tc["bos_token"] = Json::String("<|ERNIE_MASK|>".into());
+                config["bos_token_id"] = serde_json::json!(2);
+            }
+        });
+        if glimmer_shaped {
+            let generation =
+                serde_json::json!({"bos_token_id":2,"eos_token_id":[2,8],"pad_token_id":0});
+            std::fs::write(dir.join("generation_config.json"), generation.to_string()).unwrap();
+        }
+        dir
+    }
+
+    /// Muse Glimmer's files are the `gpt-4o` row with a bare BOS template whose token is the
+    /// config's BOS: the row alone refuses the bare template as unsupported, and the model's
+    /// [`VocabSpec::with_bare_bos`] accepts it and adds that BOS. Mutants (each red at this
+    /// clause): the flag not read in `keys` (the second `keys` call refuses), the flag read as
+    /// always on (the first call opens).
+    #[test]
+    fn a_model_that_asks_for_the_bare_bos_template_reads_it_over_the_gpt4o_row() {
+        let dir = bare_bos_over_gpt4o(true);
+        let spec = spec_of(&dir).with_pre("gpt-4o").unwrap();
+        let e = super::keys(&dir, &spec).unwrap_err().to_string();
+        assert!(
+            e.contains("post_processor") && e.contains("is unsupported"),
+            "{e}"
+        );
+        let keys = super::keys(&dir, &spec.with_bare_bos()).unwrap();
+        let value = |key: &str| get(&keys.keys, &format!("tokenizer.ggml.{key}")).cloned();
+        assert_eq!(value("pre"), Some(Value::String("gpt-4o".into())));
+        assert_eq!(value("bos_token_id"), Some(Value::U32(2)));
+        assert_eq!(value("add_bos_token"), Some(Value::Bool(true)));
+        remove(&dir);
+    }
+
+    /// `with_bare_bos` accepts the bare spelling and nothing else: a template whose token is not
+    /// the BOS the config names is refused by name, where a row of [`BARE_BOS`] exports that token
+    /// as the BOS. Mutant: the token check skipped for the flag (the call opens).
+    #[test]
+    fn a_bare_bos_template_over_the_gpt4o_row_names_the_configs_bos() {
+        let dir = bare_bos_over_gpt4o(false);
+        let spec = spec_of(&dir).with_pre("gpt-4o").unwrap().with_bare_bos();
+        let e = super::keys(&dir, &spec).unwrap_err().to_string();
+        assert!(
+            e.contains("<|ERNIE_MASK|>\" (id 2), not the exported bos token (id Some(1))"),
             "{e}"
         );
         remove(&dir);

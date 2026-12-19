@@ -1,0 +1,41 @@
+{
+  "name": "glimmer-nvfp4",
+  "arch": "muse-glimmer",
+  "source": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+  "rev": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+  "expect": {"tensors": 2778, "data_bytes": 17401086400},
+  "layers": [0, 1, 2, 3],
+  "layer_prefix": "model.language_model.layers.",
+  "keep": [
+    "model.language_model.embed_tokens.weight",
+    "model.language_model.embed_tokens.weight_scale",
+    "model.language_model.embed_tokens.weight_scale_2",
+    "model.language_model.norm.weight",
+    "lm_head.weight",
+    "lm_head.weight_scale",
+    "lm_head.weight_scale_2"
+  ],
+  "drop": [
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection."
+  ],
+  "copy": [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "generation_config.json",
+    "chat_template.jinja",
+    "hf_quant_config.json"
+  ],
+  "widths": {},
+  "planes": [],
+  "config": {
+    "layer_count": "text_config.num_hidden_layers",
+    "widths": {},
+    "per_layer": [
+      "text_config.layer_types",
+      "text_config.layer_rope_theta"
+    ],
+    "layer_names": []
+  }
+}
