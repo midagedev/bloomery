@@ -61,8 +61,8 @@ pub const RMS_NARROW_STRIDES: usize = 28;
 pub const RMS_NARROW_K: usize = RMS_NARROW_STRIDES * RMS_THREADS;
 /// The most rows of one launch the narrow entries take: the decode step's one row and a draft or
 /// verify block of a few (up to 16). Past it the launch is a prompt pass, which stays on the wide
-/// entry it was measured on: the register-held row (113 and 140 registers, two blocks an SM) is not
-/// timed there.
+/// entry it was measured on: the register-held row (`rms_norm_narrow` 112 registers, two blocks an SM;
+/// `gated_join_narrow` 140, one: ptx-scan at sm_120a) is not timed there.
 pub const RMS_NARROW_ROWS: usize = 16;
 
 /// f32 patterns `half_encode_check` also runs through the device build of
@@ -4877,8 +4877,9 @@ mod tests {
     /// The rows the narrow norm and join entries are held to the wide ones at: the widths of a
     /// partial first stride (32), one stride (256), Glimmer's (6,656), a V4.1 hidden row's (5,120), the
     /// narrow cap (7,168, a Kimi hidden row) and the width past it that runs wide whichever entry is asked (7,200);
-    /// row counts of one, a few, the narrow cap's and the one past it (which runs wide).
-    const NARROW_SHAPES: [(usize, usize); 10] = [
+    /// row counts of one, a few, the narrow cap's and the one past it (which runs wide); then the widths whose
+    /// last stride is part full after full ones (2,880: eleven strides and 64 values; 6,688: twenty-six and 32).
+    const NARROW_SHAPES: [(usize, usize); 12] = [
         (32, 1),
         (256, 3),
         (6656, 1),
@@ -4889,6 +4890,8 @@ mod tests {
         (7168, 1),
         (7168, 4),
         (7200, 2),
+        (2880, 2),
+        (6688, 1),
     ];
 
     /// A row of `n` values over several decades of magnitude and some exact zeros: the squares'

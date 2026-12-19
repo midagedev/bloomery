@@ -170,8 +170,8 @@ mod gate_card;
 #[cfg(feature = "mistrallarge4")]
 mod gate {
     use crate::e2e::{
-        argmax, cosine, feed, finite, fresh, histogram, ik_last, or_fault, outcome, refused_by,
-        same, tap_at, variants, walk,
+        argmax, cosine, feed, finite, fresh, histogram, ik_last, narrow_clause, or_fault, outcome,
+        refused_by, same, tap_at, variants, walk,
     };
     use crate::gate_card;
     use bloomery_gpu::GpuModel;
@@ -1642,6 +1642,7 @@ mod gate {
         let list = m.step_graph_nodes()?;
         let span = m.step_graph_span()?;
         let hist = histogram(&list);
+        let census = variants(&list);
         let ([host, memop], _) = count_kinds(
             &list,
             [
@@ -1730,6 +1731,8 @@ mod gate {
             .collect();
         let mut pass =
             host == 0 && memop == 2 * routed && card_sel == 3 * card && unlisted.is_empty();
+        // The step's norms read the hidden row: its width is the bound the narrow entries are held to.
+        pass &= narrow_clause(&census, hp.n_embd);
         for (name, n) in &want {
             pass &= got(name) == *n;
         }
@@ -1758,7 +1761,7 @@ mod gate {
             .collect::<Vec<_>>()
             .join(" ");
         println!("structure: kernel entries {kernels}");
-        println!("structure: variants {}", variants(&list));
+        println!("structure: variants {census}");
         Ok(pass)
     }
 

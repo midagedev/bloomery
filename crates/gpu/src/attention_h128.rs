@@ -698,8 +698,8 @@ impl Binding {
             ..
         } = s;
         // q, out gate, k and v of a one-column layer, all NVFP4: one launch over the four tensors'
-        // rows (`site::kgemv_quad_on`, each value the one-column gemv's bit for bit). The arm
-        // counters count the four projections it replaces.
+        // rows (`site::kgemv_quad_on`, each value the one-column gemv's bit for bit). `arms.gemv`
+        // counts the four projections it replaces, `arms.quad` the launch.
         if let (Some(n), Some(g), Some(sg)) = (n.as_ref(), self.gate.as_ref(), sg.as_mut())
             && [&self.q, g, &self.k, &self.v].into_iter().all(gemv)
             && site::kgemv_quad_fits([self.q.ty, g.ty, self.k.ty, self.v.ty])
@@ -710,6 +710,7 @@ impl Binding {
                 }
             }
             arms.gemv += 4;
+            arms.quad += 1;
             return site::kgemv_quad_on(
                 gpu.stream(),
                 &k.kgemv,
@@ -1125,10 +1126,12 @@ pub struct Scratch {
 /// graph replays them without enqueueing).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArmSites {
-    /// Projections that ran the one-column gemv.
+    /// Projections that ran the one-column gemv, the four of a quad launch among them.
     pub gemv: u64,
     /// Projections that ran the wide arm.
     pub wide: u64,
+    /// `nvfp4_gemv1_quad` launches: a layer's q, output gate, k and v read as one launch (each counted in `gemv` too).
+    pub quad: u64,
 }
 
 /// The q8_1 columns of a one-row scratch: the normed rows (`hidden` values) every q, k, v and gate gemv reads, and the
@@ -1793,13 +1796,21 @@ mod tests {
             binding
                 .enqueue_out(&gpu, &w, &kernels, &mut s, m)
                 .expect("stage 4");
-            // The five sites (q, k, v, gate, output) took one arm each: the gemv's at one row, the wide arm's above.
+            // The five sites (q, k, v, gate, output) took one arm each: the gemv's at one row (q, k, v and gate as one quad launch), the wide arm's above.
             assert_eq!(
                 s.take_arm_sites(),
                 if m == 1 {
-                    ArmSites { gemv: 5, wide: 0 }
+                    ArmSites {
+                        gemv: 5,
+                        wide: 0,
+                        quad: 1,
+                    }
                 } else {
-                    ArmSites { gemv: 0, wide: 5 }
+                    ArmSites {
+                        gemv: 0,
+                        wide: 5,
+                        quad: 0,
+                    }
                 },
                 "m {m}: the arm each of the five sites took"
             );
@@ -1901,7 +1912,11 @@ mod tests {
                 assert!(moved > 0, "the output projection's wide arm is the gemv's");
                 assert_eq!(
                     s.take_arm_sites(),
-                    ArmSites { gemv: 0, wide: 5 },
+                    ArmSites {
+                        gemv: 0,
+                        wide: 5,
+                        quad: 0
+                    },
                     "the wide twin ran every site on the wide arm"
                 );
             }

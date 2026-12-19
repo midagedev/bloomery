@@ -7,6 +7,7 @@
 use std::time::Instant;
 
 use bloomery_gpu::GpuError;
+use bloomery_gpu::elem::{RMS_NARROW_K, RMS_NARROW_ROWS};
 use bloomery_gpu::route_core::sigmoid;
 use bloomery_gpu_gates::flip::Flip;
 use bloomery_gpu_gates::tier;
@@ -434,7 +435,7 @@ pub fn same(a: &Run, b: &Run) -> bool {
 }
 
 /// The kernel entries of `nodes` with their counts, each launch under its
-/// [`bloomery_gpu::KernelNode::family`]: a census names what the step computes, so a
+/// [`bloomery_gpu::KernelNode::family`]: a structure clause names what the step computes, so a
 /// norm that took its narrow variant is a `rms_norm`.
 ///
 /// PIN(2026-12-19): the census counted `k.name`; `enqueue_rms_norm` now takes `rms_norm_narrow`
@@ -442,53 +443,48 @@ pub fn same(a: &Run, b: &Run) -> bool {
 /// `elem.rs`), and `gate_mistrallarge4_e2e`'s structure clause went red on it: `rms_norm=0/6
 /// ... unlisted=1/0 [rms_norm_narrow=6] span=169/169 FAIL`, the red line this alias is FAIL-first
 /// against (it reads `rms_norm=6/6 ... span=169/169 PASS` with it). No band moved: every count
-/// the censuses derive is unchanged. The cost is that no census tells which variant ran; the
-/// variant's own gates (`gate-gpu-lib`'s hw tests, `gate-ptx-spill`) and nsys do.
+/// the structure clauses derive is unchanged. Which variant ran is [`variants`]' answer, and
+/// [`narrow_clause`] holds it to the kernels' own bounds.
 pub fn histogram(nodes: &[bloomery_gpu::NodeInfo]) -> std::collections::BTreeMap<String, usize> {
-    let mut h = std::collections::BTreeMap::new();
-    for k in nodes.iter().filter_map(|n| n.kernel.as_ref()) {
-        *h.entry(k.family().to_string()).or_insert(0) += 1;
-    }
-    h
+    bloomery_gpu::histogram(nodes)
 }
 
-/// The split [`histogram`] folds away, one entry a family that a variant of [`bloomery_gpu::KERNEL_VARIANTS`]
-/// or the family's own entry launched: `rms_norm=6 [rms_norm_narrow 6, base 0]`, the family's count
-/// then each variant's and the base entry's. Empty when the step launched none of them.
-pub fn variants(nodes: &[bloomery_gpu::NodeInfo]) -> String {
-    let count = |name: &str| {
-        nodes
-            .iter()
-            .filter_map(|n| n.kernel.as_ref())
-            .filter(|k| k.name == name)
-            .count()
+/// The split [`histogram`] folds away: per family of [`bloomery_gpu::KERNEL_VARIANTS`] that a launch
+/// ran, its count and each entry's (`rms_norm=6 [rms_norm_narrow 6, base 0]`).
+pub fn variants(nodes: &[bloomery_gpu::NodeInfo]) -> bloomery_gpu::VariantCensus {
+    bloomery_gpu::variant_census(nodes)
+}
+
+/// The narrow-variant clause of a one-token step's census `v`, `widest` the most values of a row any
+/// norm or join of the step reads. The kernels' own bounds decide which launches must take a narrow
+/// entry: `enqueue_rms_norm` and `enqueue_gated_join` run `rms_norm_narrow` and `gated_join_narrow`
+/// for a row of at most [`RMS_NARROW_K`] values over at most [`RMS_NARROW_ROWS`] rows, and
+/// `Nvfp4Kernels::enqueue_gemv` runs `nvfp4_gemv1` at one column, which is every gemv of a one-token
+/// step. So no `nvfp4_gemv` own-entry launch may be in the graph, and where `widest <=
+/// RMS_NARROW_K` no `rms_norm` or `gated_join` own-entry launch over at most [`RMS_NARROW_ROWS`]
+/// rows (a launch's grid x is its row count): a step that took the wide entries at those shapes
+/// still computes the same values and is slower, which no count of the family shows. Prints its
+/// line; true when the clause holds.
+pub fn narrow_clause(v: &bloomery_gpu::VariantCensus, widest: usize) -> bool {
+    let rows = RMS_NARROW_ROWS as u32;
+    let fits = widest <= RMS_NARROW_K;
+    let (norm, join) = (
+        v.base_within_rows("rms_norm", rows),
+        v.base_within_rows("gated_join", rows),
+    );
+    let gemv = v.base("nvfp4_gemv");
+    let pass = gemv == 0 && (!fits || (norm == 0 && join == 0));
+    let rows_clause = if fits {
+        format!("own-entry rms_norm {norm}/0 gated_join {join}/0")
+    } else {
+        "own-entry rms_norm and gated_join not asked (a row past the bound)".to_string()
     };
-    let mut families: Vec<&str> = bloomery_gpu::KERNEL_VARIANTS
-        .iter()
-        .map(|(_, f)| *f)
-        .collect();
-    families.dedup();
-    families
-        .into_iter()
-        .filter_map(|family| {
-            let parts: Vec<(&str, usize)> = bloomery_gpu::KERNEL_VARIANTS
-                .iter()
-                .filter(|(_, f)| *f == family)
-                .map(|(v, _)| (*v, count(v)))
-                .collect();
-            let base = count(family);
-            let total = base + parts.iter().map(|(_, n)| n).sum::<usize>();
-            (total > 0).then(|| {
-                let split: Vec<String> = parts
-                    .iter()
-                    .map(|(v, n)| format!("{v} {n}"))
-                    .chain([format!("base {base}")])
-                    .collect();
-                format!("{family}={total} [{}]", split.join(", "))
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    println!(
+        "structure: narrow variants (widest row {widest} against {RMS_NARROW_K}, rows <= {RMS_NARROW_ROWS}): \
+         {rows_clause} nvfp4_gemv {gemv}/0 {}",
+        verdict(pass)
+    );
+    pass
 }
 
 /// The ids of the `k` largest values, largest first, lower id first on a tie.

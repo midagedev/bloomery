@@ -1363,8 +1363,8 @@ pub const KERNEL_VARIANTS: [(&str, &str); 3] = [
 
 impl KernelNode {
     /// The entry a census counts this launch under: a variant in [`KERNEL_VARIANTS`] counts as the
-    /// entry it equals bit for bit, so a census asserts on what the step computes, not on which
-    /// variant its shape took (the gates print the split beside the count).
+    /// entry it equals bit for bit, so a structure clause asserts on what the step computes, not on
+    /// which variant its shape took ([`variant_census`] says which ran).
     #[must_use]
     pub fn family(&self) -> &str {
         KERNEL_VARIANTS
@@ -1372,6 +1372,145 @@ impl KernelNode {
             .find(|(variant, _)| *variant == self.name)
             .map_or(self.name.as_str(), |(_, family)| family)
     }
+}
+
+/// Every kernel launch of `nodes` counted under its [`KernelNode::family`]: the census a structure
+/// clause holds its per-entry counts to.
+#[must_use]
+pub fn histogram(nodes: &[NodeInfo]) -> std::collections::BTreeMap<String, usize> {
+    let mut h = std::collections::BTreeMap::new();
+    for k in nodes.iter().filter_map(|n| n.kernel.as_ref()) {
+        *h.entry(k.family().to_string()).or_insert(0) += 1;
+    }
+    h
+}
+
+/// What a graph launched of one family of [`KERNEL_VARIANTS`]: the family's own entry and each of
+/// its variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyLaunches {
+    /// The family's own entry, which each variant equals bit for bit.
+    pub family: &'static str,
+    /// Each variant of the family with its launches, in table order.
+    pub variants: Vec<(&'static str, usize)>,
+    /// Launches of the family's own entry.
+    pub base: usize,
+    /// The grid x of each own-entry launch: the row count of a norm or join launch (one block a
+    /// row), and for a gemv its block count.
+    pub base_grid_x: Vec<u32>,
+}
+
+impl FamilyLaunches {
+    /// The launches of the family under every entry.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.base + self.variants.iter().map(|(_, n)| n).sum::<usize>()
+    }
+}
+
+/// [`variant_census`]'s answer: one [`FamilyLaunches`] a family some launch ran, in the order of the
+/// family's first row of the table.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VariantCensus {
+    pub families: Vec<FamilyLaunches>,
+}
+
+impl VariantCensus {
+    /// What `family` launched, `None` when no launch ran it.
+    #[must_use]
+    pub fn family(&self, family: &str) -> Option<&FamilyLaunches> {
+        self.families.iter().find(|f| f.family == family)
+    }
+
+    /// The launches of `family`'s own entry.
+    #[must_use]
+    pub fn base(&self, family: &str) -> usize {
+        self.family(family).map_or(0, |f| f.base)
+    }
+
+    /// The launches of the variant entry `variant`.
+    #[must_use]
+    pub fn variant(&self, variant: &str) -> usize {
+        self.families
+            .iter()
+            .flat_map(|f| &f.variants)
+            .find(|(v, _)| *v == variant)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    /// The launches of `family`'s own entry over at most `rows` grid blocks: for a norm or a join
+    /// the launches that took the wide entry at a row count the narrow entries hold, so the ones a
+    /// row wider than the narrow bound alone may explain.
+    #[must_use]
+    pub fn base_within_rows(&self, family: &str, rows: u32) -> usize {
+        self.family(family)
+            .map_or(0, |f| f.base_grid_x.iter().filter(|&&g| g <= rows).count())
+    }
+}
+
+impl std::fmt::Display for VariantCensus {
+    /// `rms_norm=6 [rms_norm_narrow 6, base 0] ...`: each family's count, then each variant's and the
+    /// own entry's; empty when the graph launched none of them.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, fam) in self.families.iter().enumerate() {
+            if i > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{}={} [", fam.family, fam.total())?;
+            for (variant, n) in &fam.variants {
+                write!(f, "{variant} {n}, ")?;
+            }
+            write!(f, "base {}]", fam.base)?;
+        }
+        Ok(())
+    }
+}
+
+/// The census of `nodes` over [`KERNEL_VARIANTS`]: per family, the launches of its own entry and of
+/// each variant.
+#[must_use]
+pub fn variant_census(nodes: &[NodeInfo]) -> VariantCensus {
+    census_over(&KERNEL_VARIANTS, nodes)
+}
+
+/// [`variant_census`] over `table` (variant, family rows, in any order: a family's rows need not
+/// be adjacent).
+fn census_over(table: &[(&'static str, &'static str)], nodes: &[NodeInfo]) -> VariantCensus {
+    let kernels: Vec<&KernelNode> = nodes.iter().filter_map(|n| n.kernel.as_ref()).collect();
+    let mut order: Vec<&'static str> = Vec::new();
+    for (_, family) in table {
+        if !order.contains(family) {
+            order.push(family);
+        }
+    }
+    let families = order
+        .into_iter()
+        .map(|family| {
+            let own: Vec<u32> = kernels
+                .iter()
+                .filter(|k| k.name == family)
+                .map(|k| k.grid[0])
+                .collect();
+            let variants: Vec<(&'static str, usize)> = table
+                .iter()
+                .filter(|(_, f)| *f == family)
+                .map(|(variant, _)| {
+                    (
+                        *variant,
+                        kernels.iter().filter(|k| k.name == *variant).count(),
+                    )
+                })
+                .collect();
+            FamilyLaunches {
+                family,
+                variants,
+                base: own.len(),
+                base_grid_x: own,
+            }
+        })
+        .filter(|f| f.total() > 0)
+        .collect();
+    VariantCensus { families }
 }
 
 impl Drop for Graph {
@@ -1395,8 +1534,8 @@ impl Drop for Graph {
 #[cfg(test)]
 mod tests {
     use super::{
-        Branch, FLAG_WAIT_OPS, Graph, HostFlags, KernelNode, StagedRows, capturing, cu,
-        in_place_flags,
+        Branch, FLAG_WAIT_OPS, Graph, HostFlags, KernelNode, NodeInfo, StagedRows, capturing,
+        census_over, cu, histogram, in_place_flags, variant_census,
     };
     use crate::DeviceBufferRaw;
     use crate::{DeviceTensor, Gpu, GpuError, Q8Act, capsync};
@@ -1427,6 +1566,99 @@ mod tests {
         ] {
             assert_eq!(node(name).family(), family, "{name}");
         }
+    }
+
+    /// A kernel node of entry `name` over `grid_x` blocks.
+    fn launch(name: &str, grid_x: u32) -> NodeInfo {
+        NodeInfo {
+            kind: sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL,
+            host_sync: None,
+            kernel: Some(KernelNode {
+                name: name.to_string(),
+                grid: [grid_x, 1, 1],
+                block: [256, 1, 1],
+                words: Vec::new(),
+            }),
+        }
+    }
+
+    /// A step's launches: a norm over one row and over 32 (the second one wide), six narrow norms,
+    /// three narrow joins, one-column gemvs and a node that is no kernel.
+    fn step_nodes() -> Vec<NodeInfo> {
+        let mut nodes = vec![
+            launch("rms_norm", 1),
+            launch("rms_norm", 32),
+            launch("add", 1),
+        ];
+        nodes.extend((0..6).map(|_| launch("rms_norm_narrow", 1)));
+        nodes.extend((0..3).map(|_| launch("gated_join_narrow", 1)));
+        nodes.extend((0..2).map(|_| launch("nvfp4_gemv1", 832)));
+        nodes.push(NodeInfo {
+            kind: sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_HOST,
+            host_sync: Some(0),
+            kernel: None,
+        });
+        nodes
+    }
+
+    /// The histogram counts a variant under its family and every other entry under its name, and a
+    /// node that is no kernel in none. Mutant: the fold counts `k.name`.
+    #[test]
+    fn the_histogram_folds_a_variant_into_its_family() {
+        let h = histogram(&step_nodes());
+        let got: Vec<(&str, usize)> = h.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+        assert_eq!(
+            got,
+            [
+                ("add", 1),
+                ("gated_join", 3),
+                ("nvfp4_gemv", 2),
+                ("rms_norm", 8)
+            ]
+        );
+    }
+
+    /// The census names each family's own launches and each variant's, prints them as the gates do,
+    /// and answers the narrow clauses' questions: the own entry's launches over at most 16 rows is
+    /// the one wide launch of a row, the 32-row launch being no narrow candidate. Mutants: a
+    /// variant counted in `base`; `base_within_rows` counting every own launch.
+    #[test]
+    fn the_census_splits_a_family_into_its_entries() {
+        let c = variant_census(&step_nodes());
+        assert_eq!(
+            c.to_string(),
+            "rms_norm=8 [rms_norm_narrow 6, base 2] gated_join=3 [gated_join_narrow 3, base 0] \
+             nvfp4_gemv=2 [nvfp4_gemv1 2, base 0]"
+        );
+        assert_eq!((c.base("rms_norm"), c.variant("rms_norm_narrow")), (2, 6));
+        assert_eq!(c.base_within_rows("rms_norm", 16), 1);
+        assert_eq!(c.base_within_rows("rms_norm", 32), 2);
+        assert_eq!((c.base("gated_join"), c.base("nvfp4_gemv")), (0, 0));
+        assert_eq!(c.variant("nvfp4_gemv1"), 2);
+        assert!(c.family("add").is_none() && c.base("add") == 0);
+        assert!(variant_census(&[launch("add", 1)]).families.is_empty());
+        assert_eq!(variant_census(&[]).to_string(), "");
+    }
+
+    /// A family whose rows are not adjacent in the table is one entry of the census, its variants
+    /// in table order. Mutant: the families deduplicated unsorted (`a` twice).
+    #[test]
+    fn a_family_with_rows_apart_in_the_table_is_one_entry() {
+        let table = [("a_narrow", "a"), ("b_narrow", "b"), ("a_quad", "a")];
+        let nodes = [
+            launch("a_quad", 1),
+            launch("b_narrow", 1),
+            launch("a", 4),
+            launch("a_narrow", 1),
+            launch("a_narrow", 1),
+        ];
+        let c = census_over(&table, &nodes);
+        let families: Vec<&str> = c.families.iter().map(|f| f.family).collect();
+        assert_eq!(families, ["a", "b"]);
+        assert_eq!(
+            c.to_string(),
+            "a=4 [a_narrow 2, a_quad 1, base 1] b=1 [b_narrow 1, base 0]"
+        );
     }
 
     /// Memory the card and the CPU both read is write-combined on an

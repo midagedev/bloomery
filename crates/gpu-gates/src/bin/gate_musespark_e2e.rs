@@ -145,8 +145,8 @@ mod gate_card;
 #[cfg(feature = "gpu")]
 mod gate {
     use crate::e2e::{
-        Run, Selection, argmax, cosine, cross_band, feed, finite, fresh, histogram, or_fault, same,
-        selection_order, variants, walk,
+        Run, Selection, argmax, cosine, cross_band, feed, finite, fresh, histogram, narrow_clause,
+        or_fault, same, selection_order, variants, walk,
     };
     use crate::gate_card;
     use bloomery_gpu::arch::musespark::{Body, LayerNodes};
@@ -628,7 +628,8 @@ mod gate {
         let list = m.step_graph_nodes()?;
         let span = m.step_graph_span()?;
         let hist = histogram(&list);
-        println!("structure: variants {}", variants(&list));
+        let census = variants(&list);
+        println!("structure: variants {census}");
         let ([host], _) = count_kinds(&list, [sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_HOST]);
         let router = format!("sigmoid_{}_{}_router", hp.n_expert, hp.n_used);
         // The handoff and the card slots' sum at the layer's slot count.
@@ -668,6 +669,9 @@ mod gate {
         ];
         // A load with no host share has no host node; a hosted one is not asked.
         let mut pass = hosted > 0 || host == 0;
+        // The step's norms read the hidden row, or a head's (`head_dim`, over the heads' rows): the narrow
+        // entries' bounds hold the launches over at most 16 rows to the narrow entry.
+        pass &= narrow_clause(&census, hp.n_embd.max(hp.head_dim));
         for (name, n) in &want {
             pass &= got(name) == *n;
         }

@@ -1,0 +1,36 @@
+# G3d's rebased A/B (kind ab): Glimmer's one-column NVFP4 decode step on this tree (g3d, 2ed3cab81 and the review fixes: ArmSites.quad, the census helper, the gates)
+# against main 30bbe056b's binary, the commit g3d is rebased on. The earlier A/B (docs/cards/glimmer-g3d-ab.card, quad run) measured the same levers against
+# 4dbba5773, the pre-merge form of #1390; the merge changed attention_h128.rs, step.rs and body.rs (the review's fixes), so the base is read again.
+# Decomposition, from g3d's nsys of the changed tree (docs/cards/glimmer-g3d-nsys-quad.card, 91 replays) and its A/B at 4dbba5773 (82.27 -> 95.59 tok/s at depth 128):
+#   base step           12.156 ms = 1 / 82.27 tok/s; kernel sum 11,983 us, first-start to last-end 12,192 us, in-chain gaps 173 us (wall less kernel sum)
+#   changed step        10.461 ms = 1 / 95.59 tok/s; kernel sum 10,341 us (nsys, 840 nodes = 52 x 16 + 8), gaps 120 us
+#   delta               -1,642 us of kernels (norm/join narrow, gemv1, gate|up|silu, the quad launch) and -53 us of gaps (312 fewer nodes) = -1.695 ms = +16.2 %
+# The levers sit in code this tree shares with 4dbba5773 and 30bbe056b except the review's edits of the attention path, so the effect is the same terms read on a
+# different base: predicted +14..+17 % (the earlier +16.19 % +- 0.11 with 2 points each way for what the review's edits moved in the base arm).
+# Resource timeline per decode token (plain decode, one stream): card SMs/HBM 10.34 ms changed / 11.98 ms base (weights ~17 GB at 1.79 TB/s is a 9.4 ms floor, so the
+# changed step is within 10 % of the byte bound); host CPU one graph launch plus the sampler and the HTTP stream, 0.12..0.17 ms exposed after the card's last kernel;
+# PCIe the 808 KB logits row (~0.03 ms, inside that gap); host DRAM and NVMe 0 (weights resident). The wall is the sum card chain + serial gap, not a max: nothing
+# overlaps in plain decode. No flow lever remains under this round's scope: the glue fusions are the flow change, and the gap an async step could hide is <= 0.12 ms
+# (1.2 % of the step). Prompt rate: norm/join narrow take at most 16 rows and gemv1 one column, so a prompt chunk runs the base's kernels: prompt tok/s is read
+# beside the decode rate, predicted 0 % (a drop past -1 % is a regression).
+# Ruler: base arm sd 0.09 % a run at depth 128 (the g3c route card's sitting); at 4 rounds the pooled half-interval is 0.156 % (card.py), the band's lower edge 90x it.
+kind: ab
+question: does this tree's one-column Glimmer step still run 14..17 % faster than main 30bbe056b's binary, serve seat, graph replay, depth 128?
+term: decode tok/s @ n=128 (timings.predicted_per_second), depth 128, RTX 5090 600 W, NVFP4 folder (/models/Muse-Glimmer-1.5-30B-NVFP4), greedy, no draft,
+  graph steps, serving-default ctx; changed arm = this tree's bloomery-serve (~/repo/bloomery-g3d), base arm = 30bbe056b's bloomery-serve (~/repo/bloomery-g3d-base)
+unit: %
+predict: 14..17
+rounds: 4
+sd: 0.09 % docs/cards/glimmer-g3c-route.card, the base arm's run-to-run sd at depth 128 over four rounds (0.07 % the changed arm in the 4dbba5773 A/B)
+condition: the lease held with this card and the 5090 empty before and after (the witness block's gpu-apps line records ComfyUI and any other compute process; a row
+  read as [other-busy] is not judged), the witness block opens with the card name and power limit and the Xid count is unchanged, /proc/pressure/io quiet at start and
+  end, both arms' servers print graph_nodes (changed 52 x 16 + 8 = 840, base 52 x 22 + 8 = 1152, printed and read), the base binary was built from the git archive of
+  30bbe056b (its attention_h128.rs and elem.rs md5 equal that commit's, the build log shows Compiling bloomery-gpu), every request answers http 200 with predicted_n 128
+  at temperature 0, the base arm reads inside g3c's band (82.23 tok/s, +-1 %), else the effect is read against that arm, the prompt rate of the two arms is read beside
+  the decode rate; the rounds' order rotates
+decide-in: 14 to 17 %: the rebased levers hold; report the row, the lead lands the tree; no residue to chase before the gates
+decide-below: under 14 %: read the base arm first (above 83.1 tok/s means 30bbe056b gained part of it, and the effect stands against that arm);
+  with the base at 82.2 and the changed arm below 93.7 tok/s, take docs/cards/glimmer-g3d-nsys-quad.card's trace of this tree and read the quad, gate|up|silu and narrow
+  rows against the earlier table: the row that did not move is the review's edit that cost it
+decide-above: over 17 %: the base arm read slow (below 81.4 tok/s) or the review's edits slowed the base path; check the base arm's band and graph_nodes (1152) before
+  trusting the paper

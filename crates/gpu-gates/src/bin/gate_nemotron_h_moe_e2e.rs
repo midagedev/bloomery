@@ -185,8 +185,8 @@ mod gate_card;
 #[cfg(feature = "gpu")]
 mod gate {
     use crate::e2e::{
-        Run, argmax, cosine, feed, finite, fresh, histogram, max_delta, or_fault, same, same_bits,
-        second, top_ids, variants, walk,
+        Run, argmax, cosine, feed, finite, fresh, histogram, max_delta, narrow_clause, or_fault,
+        same, same_bits, second, top_ids, variants, walk,
     };
     use crate::gate_card;
     use bloomery_gpu::arch::nemotron_h_moe::Routing;
@@ -393,7 +393,8 @@ mod gate {
         let nodes = m.capture_step()?;
         let list = m.step_graph_nodes()?;
         let hist = histogram(&list);
-        println!("structure: variants {}", variants(&list));
+        let census = variants(&list);
+        println!("structure: variants {census}");
         let ([host], _) = count_kinds(&list, [sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_HOST]);
         let kinds = |k: Kind| hp.kinds.iter().filter(|&&x| x == k).count();
         let (mamba, attn, moe) = (kinds(Kind::Mamba), kinds(Kind::Attention), kinds(Kind::Moe));
@@ -427,6 +428,9 @@ mod gate {
             want.push((format!("nemotron_moe_router_{n}"), *count));
         }
         let mut pass = host == 0;
+        // The step's norms read the hidden row or the latent row the routed experts act on, and every gemv
+        // is one column: the narrow entries' bounds apply to both widths.
+        pass &= narrow_clause(&census, hp.n_embd.max(hp.latent.unwrap_or(0)));
         for (name, n) in &want {
             pass &= got(name) == *n;
         }
