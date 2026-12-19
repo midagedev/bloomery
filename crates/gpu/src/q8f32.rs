@@ -213,10 +213,12 @@ impl RowValues for &[f32] {
 #[derive(Clone, Copy)]
 pub(crate) struct Bf16Words<'a>(pub &'a [u32]);
 
+/// An NVFP4 weight's planes (`DevWeight::Nvfp4`): value `i` of the rows back to back is the
+/// code's doubled E2M1 value times its sub-block's `ue4m3(d) / 2`, before the tensor's scale.
 #[derive(Clone, Copy)]
-struct Nvfp4Values<'a> {
-    qs: &'a [u32],
-    e: &'a [u32],
+pub(crate) struct Nvfp4Values<'a> {
+    pub(crate) qs: &'a [u32],
+    pub(crate) e: &'a [u32],
 }
 
 impl RowValues for Nvfp4Values<'_> {

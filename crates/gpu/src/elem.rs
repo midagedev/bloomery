@@ -39,6 +39,7 @@ use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
 use cuda_host::cuda_module;
+use model::arch::models::Residual;
 use std::sync::Arc;
 
 /// Threads a norm gives one token. The row's serial memory depth is
@@ -2737,6 +2738,22 @@ impl GatedJoin {
         })
     }
 
+    /// The join that is sublayer `sublayer`'s of a [`Residual::Sandwich`] (0 the mixer, 1 the
+    /// feed-forward block): the stream joins as `x + gain ⊙ rms_norm(out)`, which is this join with
+    /// a `scale` of ones, `gain` the sublayer's post-norm row (`post_attention_norm`,
+    /// `post_ffw_norm`). A residual that is no sandwich, a sublayer past the two, an `add` other
+    /// than one and a bad epsilon are refused by name ([`sandwich_eps`]). Load-time only.
+    pub fn of_sandwich(
+        stream: &CudaStream,
+        residual: &Residual,
+        sublayer: usize,
+        gain: &[f32],
+    ) -> Result<GatedJoin, GpuError> {
+        let eps = sandwich_eps(residual, sublayer)
+            .map_err(|e| GpuError::shape("GatedJoin::of_sandwich", e))?;
+        GatedJoin::load(stream, gain, &vec![1.0; gain.len()], eps)
+    }
+
     /// The width of the rows it joins.
     #[must_use]
     pub fn width(&self) -> usize {
@@ -2748,6 +2765,30 @@ impl GatedJoin {
     pub fn bytes(&self) -> usize {
         self.gain.num_bytes() + self.scale.num_bytes()
     }
+}
+
+/// The epsilon of sublayer `sublayer`'s join under `residual` when that join is [`GatedJoin`] at a
+/// scale of ones: a [`Residual::Sandwich`] whose `add` for the sublayer is exactly 1, since the join
+/// carries no factor on the branch term. Any other residual, a sublayer past the mixer (0) and the
+/// feed-forward block (1), or an `add` other than 1 is refused by name.
+pub fn sandwich_eps(residual: &Residual, sublayer: usize) -> Result<f32, String> {
+    let Residual::Sandwich { eps, add } = residual else {
+        return Err(format!(
+            "the join of a sandwich residual needs Residual::Sandwich, got {residual:?}"
+        ));
+    };
+    let Some(&a) = add.get(sublayer) else {
+        return Err(format!(
+            "sublayer {sublayer}: a sandwich has two sublayers, the mixer 0 and the feed-forward block 1"
+        ));
+    };
+    if a != 1.0 {
+        return Err(format!(
+            "sublayer {sublayer} adds its branch at {a}: the join takes the branch term at 1 only \
+             (a scale of ones)"
+        ));
+    }
+    Ok(*eps)
 }
 
 /// The loaded P4 device module. Owns no context and no stream — the caller
@@ -4248,6 +4289,94 @@ impl ElemKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Gpu;
+
+    /// A sandwich residual's join is the gated join at a scale of ones for a sublayer whose `add`
+    /// is exactly 1; every other residual, a sublayer past the two and any other `add` is refused
+    /// by name, never run as a join with the factor dropped.
+    #[test]
+    fn a_sandwich_join_takes_its_eps_and_refuses_what_it_does_not_run() {
+        let sandwich = |add| Residual::Sandwich { eps: 1e-5, add };
+        assert_eq!(sandwich_eps(&sandwich([1.0, 1.0]), 0), Ok(1e-5));
+        assert_eq!(sandwich_eps(&sandwich([1.0, 1.0]), 1), Ok(1e-5));
+        // A sublayer reads its own `add`.
+        assert_eq!(sandwich_eps(&sandwich([0.5, 1.0]), 1), Ok(1e-5));
+        let e = sandwich_eps(&sandwich([0.5, 1.0]), 0).expect_err("the mixer adds at 0.5");
+        assert!(e.contains("sublayer 0 adds its branch at 0.5"), "{e}");
+        let e = sandwich_eps(&sandwich([1.0, 1.0]), 2).expect_err("a third sublayer");
+        assert!(e.contains("two sublayers"), "{e}");
+        for other in [Residual::Plain, Residual::Gated { eps: 1e-5 }, Residual::Hc] {
+            let e = sandwich_eps(&other, 0).expect_err("no sandwich");
+            assert!(e.contains("needs Residual::Sandwich"), "{e}");
+        }
+    }
+
+    /// The Sandwich join on the card is `x + gain ⊙ rms_norm(out)` computed directly on the host
+    /// (not the host join with ones, which would take a wrong mapping at its word): `GatedJoin::of_sandwich`
+    /// at Glimmer's width and epsilon over three rows, within the four roundings and the device's
+    /// order of summing the squares (the root is good to about `(K/256 + 8)·2⁻²⁴`, a few 1e-7 of
+    /// itself; the band is 3e-6 of the two terms). Mutant: the scale row zeros (the stream is dropped).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_sandwich_join_is_the_stream_plus_the_gained_norm_of_the_branch() {
+        const K: usize = 6656;
+        const M: usize = 3;
+        // Glimmer's `post_norm_eps`; the smallest row's mean square (3e-9) is under it, so the
+        // epsilon sets that row's root.
+        const EPS: f32 = 1e-8;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let mut rng = crate::test_gguf::Rng(0x51ab_dead_beef);
+        let gain: Vec<f32> = (0..K).map(|_| rng.uni(0.1, 3.0)).collect();
+        // Rows whose scales differ by orders, so the root is not near one.
+        let branch: Vec<f32> = (0..M * K)
+            .map(|i| rng.uni(-1.0, 1.0) * [1e-4, 3.0, 400.0][i / K])
+            .collect();
+        let resid: Vec<f32> = (0..M * K).map(|_| rng.uni(-5.0, 5.0)).collect();
+        let join = GatedJoin::of_sandwich(
+            stream,
+            &Residual::Sandwich {
+                eps: EPS,
+                add: [1.0, 1.0],
+            },
+            1,
+            &gain,
+        )
+        .expect("a sandwich join");
+        let (b, r) = (
+            DeviceBuffer::from_host(stream, &branch).expect("branch"),
+            DeviceBuffer::from_host(stream, &resid).expect("residual"),
+        );
+        let mut y = DeviceBuffer::<f32>::zeroed(stream, M * K).expect("y");
+        gpu.elem()
+            .enqueue_gated_join(stream, &join, (&b, &r), M, &mut y)
+            .expect("the join");
+        stream.synchronize().expect("synchronized");
+        let got = y.to_host_vec(stream).expect("y");
+        let mut worst = 0.0f64;
+        for t in 0..M {
+            let row = &branch[t * K..(t + 1) * K];
+            let mean = row
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                / K as f64;
+            let root = 1.0 / (mean + f64::from(EPS)).sqrt();
+            for i in 0..K {
+                let normed = f64::from(row[i]) * root * f64::from(gain[i]);
+                let want = f64::from(resid[t * K + i]) + normed;
+                let err = (f64::from(got[t * K + i]) - want).abs();
+                let band = 3e-6 * (normed.abs() + f64::from(resid[t * K + i]).abs()) + 1e-30;
+                worst = worst.max(err / band);
+                assert!(
+                    err <= band,
+                    "row {t} value {i}: the card's {}, x + gain·norm(out) = {want}",
+                    got[t * K + i]
+                );
+            }
+        }
+        eprintln!("worst error over its band {worst:.3}");
+    }
 
     /// The scale a norm with no row behind it would write if `1/∞ = 0` stood:
     /// an overflowed mean, a non-finite one, and a zero mean with no `eps` are

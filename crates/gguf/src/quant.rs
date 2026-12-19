@@ -301,6 +301,15 @@ impl GgmlType {
             GgmlType::NVFP4 | GgmlType::F8E4M3_ROWS | GgmlType::NVFP4_ROWS
         )
     }
+
+    /// Whether a host walk that decodes a row with [`dequant_row`] alone reads the tensor's
+    /// values: [`GgmlType::has_dequant`] and no `<stem>.scale` beside the weight
+    /// ([`GgmlType::reads_scale`]), whose factor `dequant_row` leaves to its caller. NVFP4 is
+    /// the type that decodes and reads a scale.
+    #[must_use]
+    pub fn dequants_alone(self) -> bool {
+        self.has_dequant() && !self.reads_scale()
+    }
 }
 
 /// ggml's name for a type this enum names, so a refusal of such a tensor names its type;
@@ -4143,6 +4152,28 @@ mod tests {
             &A8_F32,
             &A8_MX_DEQ,
         );
+    }
+
+    /// A type whose `<stem>.scale` `dequant_row` leaves to its caller is no type a walk that
+    /// decodes with `dequant_row` alone reads: NVFP4 decodes and reads a scale, so only the
+    /// other decoded types qualify. Mutant: `dequants_alone` as `has_dequant`.
+    #[test]
+    fn a_type_that_reads_a_scale_is_not_dequantized_alone() {
+        assert!(GgmlType::NVFP4.has_dequant() && GgmlType::NVFP4.reads_scale());
+        assert!(!GgmlType::NVFP4.dequants_alone());
+        for ty in [
+            GgmlType::Q8_0,
+            GgmlType::Q4_K,
+            GgmlType::BF16,
+            GgmlType::F16,
+            GgmlType::MXFP4,
+            GgmlType::F8E4M3,
+        ] {
+            assert!(ty.dequants_alone(), "{ty}");
+        }
+        for ty in [GgmlType::Q4_0, GgmlType::I8, GgmlType::F8E4M3_ROWS] {
+            assert!(!ty.dequants_alone(), "{ty}: no decode");
+        }
     }
 
     /// An MLX affine block whose BF16 scale or bias is not finite, or whose

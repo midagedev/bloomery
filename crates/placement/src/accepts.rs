@@ -391,6 +391,30 @@ pub const fn embed_of_widened(ty: GgmlType) -> Option<EmbedEntry> {
     }
 }
 
+/// The embedding rows a body that embeds on the host (`EmbedTable`) or through the K-quant and
+/// Q8_0 row lookups reads a `token_embd` of `ty` with: the table's [`kernels::embed`] row but
+/// NVFP4. NVFP4's lookup (`Q38Kernels::enqueue_embed_rows_nvfp4`) reads the resident planes and
+/// the tensor's scale, which only `enqueue_embed_lookup`'s walks and the qwen3moe body's run; a
+/// host walk's `dequant_row` rows carry no `<stem>.scale`, so it would read an NVFP4 table
+/// unscaled. BF16's row stays: the host decodes it.
+#[must_use]
+pub const fn embed_of_host_walk(ty: GgmlType) -> Option<EmbedEntry> {
+    match kernels::embed(ty) {
+        Some(EmbedEntry::Nvfp4) | None => None,
+        Some(e) => Some(e),
+    }
+}
+
+/// [`embed_of_host_walk`] for a body whose load widens BF16 to f32 ([`embed_of_widened`]): the
+/// table's row but BF16 and NVFP4.
+#[must_use]
+pub const fn embed_of_rows_walk(ty: GgmlType) -> Option<EmbedEntry> {
+    match embed_of_host_walk(ty) {
+        Some(EmbedEntry::Bf16) | None => None,
+        Some(e) => Some(e),
+    }
+}
+
 /// Whether a card leg whose buffers hold the form each layer's down reads
 /// runs a routed gate or up stack of `ty`: the common leg's gate·up arms in
 /// the file's blocks ([`kernels::card_gate_up_runs`]) or in NVFP4's planes
@@ -1787,6 +1811,23 @@ mod tests {
         assert_eq!(embed_of_widened(GgmlType::BF16), None);
         assert!(head_of_widened(GgmlType::Q8_0).is_some());
         assert!(embed_of_widened(GgmlType::Q8_0).is_some());
+        assert_eq!(
+            embed_of_widened(GgmlType::NVFP4),
+            Some(EmbedEntry::Nvfp4),
+            "the planes lookup is a row of the table"
+        );
+        assert_eq!(embed_of_rows_walk(GgmlType::NVFP4), None);
+        assert_eq!(embed_of_host_walk(GgmlType::NVFP4), None);
+        assert_eq!(
+            embed_of_host_walk(GgmlType::BF16),
+            Some(EmbedEntry::Bf16),
+            "the host decodes BF16 rows"
+        );
+        assert_eq!(embed_of_rows_walk(GgmlType::BF16), None);
+        assert_eq!(
+            embed_of_rows_walk(GgmlType::Q6_K),
+            embed_of_widened(GgmlType::Q6_K)
+        );
         assert_eq!(qwen3moe_dense(GgmlType::Q3_K), Some(SiteEntry::Q3k));
         assert_eq!(qwen3moe_dense(GgmlType::Q4_K), Some(SiteEntry::Q4k));
         assert_eq!(qwen3moe_dense(GgmlType::Q5_K), Some(SiteEntry::Q5k));

@@ -2584,7 +2584,9 @@ gate-gpu-hy4-hc:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_hy4_hc && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_hc'
 
 # LFM3's head-128 flash at a group of four query heads a key head (window 256 and none, plane and ring, no sinks), against an f64
-# reference and bit for bit against the group of eight. Model-free: seeded inputs. No model file.
+# reference and bit for bit against the group of eight; and at a group of sixteen (Muse Glimmer's 32 over 2, as two packs of eight
+# over each key head's plane: window 2048 on the plane and the 2,560-row ring, none to depth 4,160), against the same reference and
+# bit for bit against the group of eight over planes held twice. Model-free: seeded inputs. No model file.
 gate-gpu-lfm3-kernels:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_lfm3_kernels && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_lfm3_kernels'
 

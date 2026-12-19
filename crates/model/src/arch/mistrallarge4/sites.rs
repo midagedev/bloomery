@@ -6,6 +6,7 @@
 //! before any step runs; the body's launches and the header gate ask this one function.
 
 use super::names;
+use crate::placement::accepts::embed_of_host_walk;
 use crate::placement::kernels::{
     self, DownAct, DownEntry, EmbedEntry, GateUpEntry, HeadEntry, SiteEntry,
 };
@@ -206,7 +207,9 @@ pub fn launch(name: &str, ty: GgmlType) -> Result<Launch, String> {
             .ok_or_else(|| lacks("dense site")),
         Reader::KB => k_b(name, ty).map(|()| Launch::KUp),
         Reader::VB => v_b(name, ty).map(Launch::VUp),
-        Reader::Embed => kernels::embed(ty)
+        // The body embeds on the host (`EmbedTable`), whose `dequant_row` rows carry no NVFP4
+        // tensor scale: an NVFP4 table stays refused here though the card's row table holds it.
+        Reader::Embed => embed_of_host_walk(ty)
             .map(Launch::Embed)
             .ok_or_else(|| lacks("embedding")),
         Reader::Head => kernels::head(ty)
@@ -484,6 +487,32 @@ mod tests {
                 other => panic!("{ty}: {other:?}"),
             }
         }
+    }
+
+    /// The embedding is a host walk's: an NVFP4 table, which the card's row table holds, is
+    /// refused by name because the host rows carry no tensor scale; the K-quant rows run.
+    /// Mutant: the arm answers `kernels::embed` for every type it names.
+    #[test]
+    fn an_nvfp4_embedding_is_refused_by_name() {
+        let name = "token_embd.weight";
+        match launch(name, GgmlType::NVFP4) {
+            Err(e) if e.contains(name) && e.contains(&GgmlType::NVFP4.to_string()) => {}
+            other => panic!("NVFP4: {other:?}"),
+        }
+        assert_eq!(
+            launch(name, GgmlType::Q5_K),
+            Ok(Launch::Embed(EmbedEntry::Q5k))
+        );
+    }
+
+    /// The host decodes a BF16 embedding, so the arm keeps the table's BF16 row: the walk is the
+    /// host's, not a widening load's. Mutant: the arm asks `embed_of_rows_walk`, which drops BF16.
+    #[test]
+    fn a_bf16_embedding_runs() {
+        assert_eq!(
+            launch("token_embd.weight", GgmlType::BF16),
+            Ok(Launch::Embed(EmbedEntry::Bf16))
+        );
     }
 
     /// A routed stack of a type the table gives no gate·up or down entry is refused by name, and

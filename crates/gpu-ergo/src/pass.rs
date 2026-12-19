@@ -75,7 +75,8 @@ const LEG_ROWS: usize = 64;
 
 /// The widths the pass's buffers are made of, read off the description: the model's width, the
 /// widest squared-ReLU block (the dense block's and the shared expert's), the routed experts'
-/// width, the attention's heads and segments, and the by-name sites' input widths.
+/// width, the attention's heads and segments, whether a layer's output gate is a projection of its
+/// own, and the by-name sites' input widths.
 struct Geometry {
     hidden: usize,
     widest: usize,
@@ -83,6 +84,7 @@ struct Geometry {
     heads: usize,
     kv: usize,
     segments: usize,
+    gate: bool,
     by_ks: Vec<usize>,
 }
 
@@ -129,6 +131,7 @@ impl Geometry {
             heads,
             kv,
             segments,
+            gate: spec.projects_out_gate(),
             by_ks,
         })
     }
@@ -171,6 +174,7 @@ impl Geometry {
             segments: self.segments as u64,
             input: every,
             output: every,
+            gate: self.gate,
         }
         .bytes(rows as u64)
         .ok_or_else(|| shape("the attention scratch's bytes overflow"))?;

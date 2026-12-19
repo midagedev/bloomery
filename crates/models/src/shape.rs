@@ -871,6 +871,21 @@ pub const GQA: &[GqaInst] = &[
         value_scale: false,
         at: "gpu/src/flash_gqa.rs GROUP_16 (two GROUP segment passes a key head, one merge)",
     },
+    // Head 128, value 128, two blocks of eight a key head (two packs over its plane or ring),
+    // with a window and no sinks: the head-128 flash at a group of sixteen
+    // (`gpu/src/attention_h128.rs`'s binding). After the row above: a shape that cuts no window
+    // keeps that row. Full layers launch window 0. It claims no sinks: no entry folds them.
+    GqaInst {
+        head: 128,
+        value: 128,
+        pack: 16,
+        group: GroupRule::One,
+        window: true,
+        sinks: false,
+        value_scale: false,
+        at: "gpu/src/flash_gqa_h128_swa.rs gqa_flash_seg_h128_swa_p2 (the ring: \
+             gpu/src/attention_h128_ring.rs gqa_flash_seg_h128_swa_ring_p2)",
+    },
     GqaInst {
         head: 256,
         value: 256,
@@ -1996,6 +2011,36 @@ mod tests {
             "head 128 at four query heads takes the new row"
         );
         assert_eq!(gqa_row_v(128, 128, 8).map(|r| r.pack), Some(8));
+    }
+
+    /// A window at a group of sixteen selects the head-128 window row (the Muse family's 32
+    /// query heads over 2 key heads), and no window keeps the plane row ahead of it; sinks at
+    /// sixteen are refused, the window row claims none. Mutant: the window row is
+    /// dropped (the window is refused).
+    #[test]
+    fn a_window_at_a_group_of_sixteen_selects_the_window_row() {
+        let windowed = AttnShape {
+            window: Some(2048),
+            ..attn(32, 2, 128)
+        };
+        let row = select_gqa(windowed).expect("the window row");
+        assert!(row.pack == 16 && row.window && !row.sinks, "{}", row.at);
+        assert!(row.at.contains("gqa_flash_seg_h128_swa_p2"), "{}", row.at);
+        let plain = select_gqa(attn(32, 2, 128)).expect("the plane row");
+        assert!(plain.pack == 16 && !plain.window, "{}", plain.at);
+        let sinks = AttnShape {
+            sinks: true,
+            ..attn(32, 2, 128)
+        };
+        assert_eq!(
+            select_gqa(sinks).expect_err("sinks at sixteen").why,
+            Refusal::Sinks
+        );
+        let both = AttnShape {
+            window: Some(2048),
+            ..sinks
+        };
+        assert!(select_gqa(both).is_err(), "no row folds sinks at sixteen");
     }
 
     #[test]

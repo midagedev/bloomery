@@ -802,6 +802,9 @@ impl From<chain::ChainError> for GpuError {
 }
 
 #[cfg(test)]
+mod test_gguf;
+
+#[cfg(test)]
 mod chain_error_tests {
     use super::GpuError;
     use chain::ChainError;

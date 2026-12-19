@@ -620,6 +620,7 @@ impl Encoder {
         }
         let name = names::token_embd();
         let layout = model::embed::RowLayout::open(&self.split, &name, e)?;
+        host_rows(layout.ty(), &name)?;
         let mut rows = vec![0.0; ids.len() * e];
         for (row, &id) in rows.chunks_exact_mut(e).zip(ids) {
             gguf::quant::dequant_row(layout.ty(), layout.row(&self.split, id)?, row)
@@ -794,6 +795,21 @@ impl Gemm<'_> {
             y,
         )
     }
+}
+
+/// Refuses a table of type `ty` the host cannot decode row by row alone: a type that reads a
+/// tensor scale (NVFP4) would decode unscaled, a type with no decode has no rows.
+fn host_rows(ty: GgmlType, name: &str) -> Result<(), GpuError> {
+    if ty.dequants_alone() {
+        return Ok(());
+    }
+    Err(GpuError::shape(
+        PASS,
+        format!(
+            "{name} is {ty}: the host decodes rows alone only of a type with no tensor scale \
+             (`GgmlType::dequants_alone`)"
+        ),
+    ))
 }
 
 #[cfg(test)]

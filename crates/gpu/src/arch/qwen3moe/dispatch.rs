@@ -38,7 +38,7 @@ use crate::head::Head;
 use crate::kquant::{Act, GateUpAct, SelDown};
 use crate::model::lookup::{f32_gain, f32_tensor, kq_weight};
 use crate::q4k_sel::QuantSel;
-use crate::q38::{EmbedArgs, EmbedRows, OutGateArgs};
+use crate::q38::{EmbedArgs, EmbedNvfp4Args, EmbedRows, Nvfp4Rows, OutGateArgs};
 use crate::quant_sel::QuantSelKernels;
 use crate::route_softmax::NORM_K;
 use crate::site::{self, Order};
@@ -423,8 +423,9 @@ pub(super) fn two_kinds(layer: usize) -> GpuError {
 /// A unit's front, one launch: the embedding rows of `io`'s ids into `s.x`
 /// and each row's position and live key count into `s.pos` and `s.n_keys` —
 /// the rows every later launch of the unit reads. The table's resident type
-/// picks the lookup: Q3_K, Q4_K, Q5_K or Q6_K rows, or Q8_0 planes (the load
-/// admits these). Q5_0 packed rows are served here for a body that admits them.
+/// picks the lookup: Q3_K, Q4_K, Q5_K or Q6_K rows, Q8_0 planes, BF16 words,
+/// or NVFP4 planes with the tensor's scale (the load admits these). Q5_0 packed
+/// rows are served here for a body that admits them.
 pub(super) fn embed_rows(
     gpu: &Gpu,
     w: &Weights,
@@ -473,6 +474,21 @@ pub(super) fn embed_into(
             },
         );
     }
+    if let Some(table) = w.get(&name).and_then(Nvfp4Rows::of_weight) {
+        return k.q35(WHAT)?.q38.enqueue_embed_rows_nvfp4(
+            gpu.stream(),
+            EmbedNvfp4Args {
+                table,
+                ids: io.ids,
+                pos0: io.pos0,
+                first: io.first,
+                fault: gpu.unlabelled_sink(),
+                y,
+                pos,
+                n_keys,
+            },
+        );
+    }
     if let Some(DevWeight::Q5_0 { w, k }) = w.get(&name) {
         return gpu.elem().enqueue_embed_rows_q5_0(
             gpu.stream(),
@@ -494,7 +510,7 @@ pub(super) fn embed_into(
             return Err(GpuError::tensor(
                 WHAT,
                 &name,
-                "K-quant rows, Q8_0 planes or BF16 words; Q5_0 packed rows when the body admits them",
+                "K-quant rows, Q8_0 or NVFP4 planes or BF16 words; Q5_0 packed rows when the body admits them",
             ));
         }
     };

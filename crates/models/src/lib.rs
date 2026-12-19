@@ -1571,6 +1571,16 @@ impl ModelSpec {
         })
     }
 
+    /// Whether any layer's output gate is a projection of the layer input of its own
+    /// ([`OutGate::Proj`]): the head-128 binding's scratch then holds the gate's rows and the
+    /// attended rows gated by them.
+    #[must_use]
+    pub fn projects_out_gate(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(&l.mixer, Mixer::Gqa(g) if g.out_gate == OutGate::Proj))
+    }
+
     /// The layers before the first routed one.
     #[must_use]
     pub fn dense_lead(&self) -> u32 {

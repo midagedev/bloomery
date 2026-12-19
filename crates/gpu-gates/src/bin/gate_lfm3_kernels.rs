@@ -2,8 +2,10 @@
 //! query heads a key head (16 query heads over 4 key heads), with a window of
 //! 256 and with none, on a plane (`rows == ctx`) and on a ring (`rows < ctx`),
 //! through the binding's launch (`attention_h128::Kernels::enqueue_attention`),
-//! with no sink term (a group of four folds none); the gated short conv and the per-head output
-//! gate.
+//! with no sink term (a group of four folds none); the same flash at a group of sixteen (32
+//! query heads over 2 key heads, two packs of eight over each key head's plane, the Muse
+//! family's shape) with a window of 2048 and with none; the gated short conv and the per-head
+//! output gate.
 //!
 //! The flash is not bit-identical to an f64 softmax; it is held to the
 //! first-order band of `flash_band::scalar_bound` (the scalar pass's, the one
@@ -25,12 +27,20 @@
 //!   plane bit for bit, with no sinks, on the plane and the ring: the per-head
 //!   arithmetic is the group's alone, so the block's head indexing is the only
 //!   thing that differs.
+//! - `flash_h128_group16_window`: the group-of-four band clause at a group of sixteen over a
+//!   window-2048 ring of 2,560 rows (and a window-2048 plane, and a full plane), with counts at
+//!   depth 1 and 17, around the window (2,048), the ring (2,560 and twice it) and a depth of
+//!   4,096, and prompt chunks that cross the ring's wrap.
+//! - `flash_h128_group16_is_group8`: a group-of-sixteen launch over `n_kv` planes equals the
+//!   group-of-eight launch over `2 · n_kv` key heads that hold each plane twice, bit for bit,
+//!   with no sinks, on the plane and the ring: the two packs of a key head are two group-of-eight
+//!   blocks over one plane.
 //! - `flash_h128_no_sink_term`: a launch with no sinks equals one whose sinks
 //!   are `-inf` (neutral), at the group of eight.
-//! - `flash_h128_group_refusal`: a group other than eight and four is refused
+//! - `flash_h128_group_refusal`: a group other than eight, four and sixteen is refused
 //!   by name on the plane and on the ring before any launch.
-//! - `flash_h128_group4_sinks_refusal`: a group of four with sinks is refused
-//!   by name on the plane and on the ring before any launch.
+//! - `flash_h128_group4_sinks_refusal` and `flash_h128_group16_sinks_refusal`: a group of four or
+//!   sixteen with sinks is refused by name on the plane and on the ring before any launch.
 //!
 //! The short conv is held to its host rule bit for bit (`chain::shortconv::short_conv`,
 //! one arithmetic order), the per-head gate to the card's own sigmoid rule and within a band
@@ -59,6 +69,7 @@ mod gate {
     use bloomery_gpu::Gpu;
     use bloomery_gpu::attention_h128::Kernels;
     use bloomery_gpu::fault::{Fault, FaultSite, LAYER_NONE};
+    use bloomery_gpu::flash_gqa::GROUP_16;
     use bloomery_gpu::flash_gqa::{HEAD, KEY_TILE, SEG_KEYS, seg_span, window_segments};
     use bloomery_gpu::flash_gqa_h128_swa::{GROUP_4, H128SwaArgs};
     use bloomery_gpu::linear::out_gate::{OutGateArgs, OutGateKernels, out_gate_host};
@@ -80,6 +91,9 @@ mod gate {
     /// LFM3-1.7B's heads: 16 query heads over 4 key heads.
     const N_HEAD: usize = 16;
     const N_KV: usize = 4;
+    /// The Muse family's: 32 query heads over 2 key heads, a group of sixteen.
+    const N_HEAD_16: usize = 32;
+    const N_KV_16: usize = 2;
     /// A prompt chunk's rows in the band clause, and in the group clause.
     const CHUNK: usize = 64;
     const SMALL_CHUNK: usize = 8;
@@ -100,6 +114,8 @@ mod gate {
         rows: usize,
         /// First positions of the prompt chunks.
         starts: &'static [usize],
+        /// Counts of one row a launch beyond [`counts_of`]'s, the kind's own edges.
+        extra: &'static [usize],
     }
 
     const KINDS: [Kind; 3] = [
@@ -109,6 +125,7 @@ mod gate {
             ctx: 1300,
             rows: 1300,
             starts: &[0, 700, 1236],
+            extra: &[],
         },
         Kind {
             name: "sliding 256, plane",
@@ -116,6 +133,7 @@ mod gate {
             ctx: 600,
             rows: 600,
             starts: &[0, 224, 536],
+            extra: &[],
         },
         Kind {
             name: "sliding 256, ring 768",
@@ -123,6 +141,38 @@ mod gate {
             ctx: 3000,
             rows: 768,
             starts: &[0, 760, 1500, 2936],
+            extra: &[],
+        },
+    ];
+
+    /// A group of sixteen's layer kinds at the Muse family's window of 2,048: the ring holds the
+    /// window plus a prompt batch of 512 less one (2,560 rows), the plane every position. The
+    /// chunk starts put a 64-row prompt chunk across the ring's wrap (2,560 and 5,120) and the
+    /// window's edge; a full layer's cache is the plane at 4,160 positions, past depth 4,096.
+    const KINDS_16: [Kind; 3] = [
+        Kind {
+            name: "full, plane",
+            window: 0,
+            ctx: 4160,
+            rows: 4160,
+            starts: &[0, 2040, 4096],
+            extra: &[17, 4095, 4096, 4097],
+        },
+        Kind {
+            name: "sliding 2048, plane",
+            window: 2048,
+            ctx: 2600,
+            rows: 2600,
+            starts: &[0, 2030, 2536],
+            extra: &[17, 2047, 2048, 2049],
+        },
+        Kind {
+            name: "sliding 2048, ring 2560",
+            window: 2048,
+            ctx: 5400,
+            rows: 2560,
+            starts: &[0, 2040, 2540, 5100, 5336],
+            extra: &[17, 2047, 2048, 2049, 4095, 4096, 4097],
         },
     ];
 
@@ -269,6 +319,7 @@ mod gate {
             2 * k.rows + 1,
         ]);
         c.extend([k.ctx - 1, k.ctx]);
+        c.extend(k.extra);
         c.retain(|&n| (1..=k.ctx).contains(&n));
         c.sort_unstable();
         c.dedup();
@@ -317,22 +368,28 @@ mod gate {
             .collect()
     }
 
-    /// `flash_h128_group4_window`.
-    fn group4_window(gpu: &Gpu, kernels: &Kernels) -> Result<bool, GateError> {
+    /// `flash_h128_group4_window` and `flash_h128_group16_window`: `n_head` query heads over
+    /// `n_kv` key heads, each kind of `kinds`.
+    fn group_window(
+        gpu: &Gpu,
+        kernels: &Kernels,
+        (clause, n_head, n_kv): (&str, usize, usize),
+        kinds: &[Kind],
+    ) -> Result<bool, GateError> {
         let mut all = true;
-        for kind in &KINDS {
-            let p = planes(N_KV, kind.ctx, 11);
+        for kind in kinds {
+            let p = planes(n_kv, kind.ctx, 11);
             let (mut ok, mut worst, mut launches) = (true, 0.0f64, 0usize);
             let mut run = |counts: Vec<u32>, seed: u32| -> Result<(), GateError> {
                 let hi = counts.iter().copied().max().map_or(0, |n| n as usize);
                 let (k, v) = (
-                    layout(&p.k, N_KV, kind.ctx, kind.rows, resident(hi, kind.rows)),
-                    layout(&p.v, N_KV, kind.ctx, kind.rows, resident(hi, kind.rows)),
+                    layout(&p.k, n_kv, kind.ctx, kind.rows, resident(hi, kind.rows)),
+                    layout(&p.v, n_kv, kind.ctx, kind.rows, resident(hi, kind.rows)),
                 );
-                let q = query(counts.len(), N_HEAD, seed);
+                let q = query(counts.len(), n_head, seed);
                 let c = Case {
-                    n_kv: N_KV,
-                    n_head: N_HEAD,
+                    n_kv,
+                    n_head,
                     ctx: kind.ctx,
                     rows: kind.rows,
                     window: kind.window,
@@ -347,7 +404,7 @@ mod gate {
                 let clean = fault.is_none();
                 if !(in_band && clean) {
                     println!(
-                        "flash_h128_group4_window {}: counts {:?}..: band={in_band} (measured/bound \
+                        "{clause} {}: counts {:?}..: band={in_band} (measured/bound \
                          {w:.3e}) fault={fault:?} FAIL",
                         kind.name,
                         &counts[..counts.len().min(3)]
@@ -366,7 +423,7 @@ mod gate {
                 run(counts, 7 + start as u32)?;
             }
             println!(
-                "flash_h128_group4_window {} 16/4 window {}: {launches} launches, band (measured/bound \
+                "{clause} {} {n_head}/{n_kv} window {}: {launches} launches, band (measured/bound \
                  {worst:.3e}), no fault {}",
                 kind.name,
                 kind.window,
@@ -442,6 +499,88 @@ mod gate {
             println!(
                 "flash_h128_group4_is_group8 {}: {launches} launches, 2 x 4 heads == 8 heads bit \
                  for bit {}",
+                kind.name,
+                verdict(ok)
+            );
+            all &= ok;
+        }
+        Ok(all)
+    }
+
+    /// Every key head's plane of `bits` (`n_kv` planes of equal length) twice in a row, plane 0
+    /// twice, then plane 1 twice, and so on: a launch of `2 · n_kv` key heads over the planes
+    /// a group of sixteen reads as one.
+    fn twice_each(bits: &[u16], n_kv: usize) -> Vec<u16> {
+        let per = bits.len() / n_kv;
+        bits.chunks(per)
+            .flat_map(|p| p.iter().chain(p))
+            .copied()
+            .collect()
+    }
+
+    /// `flash_h128_group16_is_group8`: 32 query heads over 2 key heads at a group of sixteen,
+    /// and the same 32 over the planes held twice each (4 key heads) at a group of eight, both
+    /// with no sinks.
+    fn group16_is_group8(gpu: &Gpu, kernels: &Kernels) -> Result<bool, GateError> {
+        let mut all = true;
+        for kind in &KINDS_16 {
+            let p = planes(N_KV_16, kind.ctx, 37);
+            let (mut ok, mut launches) = (true, 0usize);
+            let mut starts: Vec<usize> = kind.starts.to_vec();
+            starts.push(kind.rows - 1);
+            for start in starts {
+                let counts: Vec<u32> = (start + 1..=start + SMALL_CHUNK)
+                    .filter(|&n| n <= kind.ctx)
+                    .map(|n| n as u32)
+                    .collect();
+                let hi = counts.iter().copied().max().map_or(0, |n| n as usize);
+                let (k, v) = (
+                    layout(&p.k, N_KV_16, kind.ctx, kind.rows, resident(hi, kind.rows)),
+                    layout(&p.v, N_KV_16, kind.ctx, kind.rows, resident(hi, kind.rows)),
+                );
+                let q = query(counts.len(), N_HEAD_16, 41 + start as u32);
+                let case = |n_kv: usize, k: &[u16], v: &[u16]| -> Result<Vec<f32>, GateError> {
+                    let (y, fault) = launch(
+                        gpu,
+                        kernels,
+                        &Case {
+                            n_kv,
+                            n_head: N_HEAD_16,
+                            ctx: kind.ctx,
+                            rows: kind.rows,
+                            window: kind.window,
+                            q: &q,
+                            k,
+                            v,
+                            counts: &counts,
+                            sinks: None,
+                        },
+                    )?;
+                    if fault.is_some() {
+                        return Err(format!("fault {fault:?} at start {start}").into());
+                    }
+                    Ok(y)
+                };
+                let g16 = case(N_KV_16, &k, &v)?;
+                let g8 = case(
+                    2 * N_KV_16,
+                    &twice_each(&k, N_KV_16),
+                    &twice_each(&v, N_KV_16),
+                )?;
+                let same = bits_equal(&g16, &g8) && g16.iter().all(|x| x.is_finite());
+                if !same {
+                    println!(
+                        "flash_h128_group16_is_group8 {} start {start}: group of sixteen != group \
+                         of eight FAIL",
+                        kind.name
+                    );
+                }
+                ok &= same;
+                launches += 1;
+            }
+            println!(
+                "flash_h128_group16_is_group8 {}: {launches} launches, 32 heads over 2 planes == 32 \
+                 heads over 4 planes held twice, bit for bit {}",
                 kind.name,
                 verdict(ok)
             );
@@ -529,10 +668,14 @@ mod gate {
     }
 
     /// `flash_h128_group_refusal`: five query heads over one key head, on a
-    /// plane and on a ring.
+    /// plane and on a ring; the refusal names eight, four and sixteen.
     fn group_refusal(gpu: &Gpu, kernels: &Kernels) -> Result<bool, GateError> {
         const HEADS: usize = 5;
-        let phrase = "8 or 4 query heads a key head";
+        // PIN(2026-12-19): the phrase gained ", or 16 as two packs of 8" when the launchers began to
+        // serve a group of sixteen; derivation: `group_refusal` is the one text of both launchers
+        // and names every group `served_group` admits, so a refusal that left sixteen out would
+        // misname what runs.
+        let phrase = "8 or 4 query heads a key head, or 16 as two packs of 8";
         let mut ok = true;
         for (label, window, ctx, rows) in
             [("plane", 0usize, 8usize, 8usize), ("ring", 256, 1024, 512)]
@@ -561,25 +704,28 @@ mod gate {
         Ok(ok)
     }
 
-    /// `flash_h128_group4_sinks_refusal`: four query heads over one key head
-    /// with per-head sinks, on a plane and on a ring.
-    fn group4_sinks_refusal(gpu: &Gpu, kernels: &Kernels) -> Result<bool, GateError> {
-        const HEADS: usize = GROUP_4;
+    /// `flash_h128_group4_sinks_refusal` and `flash_h128_group16_sinks_refusal`: `heads` query
+    /// heads over one key head with per-head sinks, on a plane and on a ring.
+    fn group_sinks_refusal(
+        gpu: &Gpu,
+        kernels: &Kernels,
+        (clause, heads): (&str, usize),
+    ) -> Result<bool, GateError> {
         let phrase = "folds no per-head sinks";
         let mut ok = true;
         for (label, window, ctx, rows) in
             [("plane", 0usize, 8usize, 8usize), ("ring", 256, 1024, 512)]
         {
             let k = vec![0u16; rows * HEAD];
-            let q = vec![0.0f32; HEADS * HEAD];
-            let sinks = vec![0.0f32; HEADS];
+            let q = vec![0.0f32; heads * HEAD];
+            let sinks = vec![0.0f32; heads];
             let counts = [1u32];
             let r = launch(
                 gpu,
                 kernels,
                 &Case {
                     n_kv: 1,
-                    n_head: HEADS,
+                    n_head: heads,
                     ctx,
                     rows,
                     window,
@@ -590,7 +736,7 @@ mod gate {
                     sinks: Some(&sinks),
                 },
             );
-            ok &= refused("flash_h128_group4_sinks_refusal", label, r, phrase);
+            ok &= refused(clause, label, r, phrase);
         }
         Ok(ok)
     }
@@ -1009,15 +1155,32 @@ mod gate {
         let gpu = Gpu::new()?;
         println!("gate_lfm3_kernels: device {}", gpu.device_name()?);
         let kernels = Kernels::load(&gpu)?;
-        let mut ok = group4_window(&gpu, &kernels)?;
+        let mut ok = group_window(
+            &gpu,
+            &kernels,
+            ("flash_h128_group4_window", N_HEAD, N_KV),
+            &KINDS,
+        )?;
+        ok &= group_window(
+            &gpu,
+            &kernels,
+            ("flash_h128_group16_window", N_HEAD_16, N_KV_16),
+            &KINDS_16,
+        )?;
         // PIN(2026-10-29): the sinks arm of `flash_h128_group4_is_group8` is removed with the group
         // of four's sinks: a group of four takes none, so there is no sinks launch of four to
         // compare with eight's. `flash_h128_group4_sinks_refusal` holds the refusal; the sinks
         // merge is the group of eight's, held against its reference by `gate_flint_attn`.
         ok &= group4_is_group8(&gpu, &kernels)?;
+        ok &= group16_is_group8(&gpu, &kernels)?;
         ok &= no_sink_term(&gpu, &kernels)?;
         ok &= group_refusal(&gpu, &kernels)?;
-        ok &= group4_sinks_refusal(&gpu, &kernels)?;
+        ok &= group_sinks_refusal(&gpu, &kernels, ("flash_h128_group4_sinks_refusal", GROUP_4))?;
+        ok &= group_sinks_refusal(
+            &gpu,
+            &kernels,
+            ("flash_h128_group16_sinks_refusal", GROUP_16),
+        )?;
         let short = ShortConvKernels::load(gpu.context())?;
         let gate = OutGateKernels::load(gpu.context())?;
         ok &= short_conv_twin(&gpu, &short)?;
