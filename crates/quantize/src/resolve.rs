@@ -319,11 +319,7 @@ fn is_attn_v(c: Category) -> bool {
 /// arch-free checks every [`ARCHS`] set needs, and the rows keyed to the set's own architecture
 /// ([`ARCH_KEPT`]), none of another's.
 fn allows_quantization(arch: &str, name: &str, dims: &[u64]) -> bool {
-    let n_dims = dims
-        .iter()
-        .rposition(|&d| d != 1)
-        .map_or(1, |p| p + 1)
-        .max(1);
+    let n_dims = gguf::ggml_n_dims(dims).len();
     if n_dims < 2 || !name.ends_with("weight") {
         return false;
     }

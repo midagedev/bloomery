@@ -29,7 +29,9 @@
 //!   * KVs: `key` string, u32 value type tag, value (GGUF value tags 0-12,
 //!     see [`Value`]);
 //!   * tensor infos: name string, u32 n_dims, n_dims × u64 `ne` (ne[0] first),
-//!     u32 ggml type tag, u64 offset **relative to the data base**;
+//!     u32 ggml type tag, u64 offset **relative to the data base**; of a tensor
+//!     stored with all four `ne`, trailing 1s are dropped on read (`[2688, 128, 1, 1]`
+//!     is held as `[2688, 128]`), and fewer `ne` are held as stored;
 //!   * alignment: `general.alignment` KV (u32) or 32; the data base is the
 //!     end of the tensor-info section rounded up to that alignment
 //!     (ggml.c:31436-31447).
@@ -1579,6 +1581,13 @@ pub fn tensor_bytes(blck: u64, tsz: u64, dims: &[u64]) -> Option<u64> {
     dims[1..].iter().try_fold(row, |acc, &d| acc.checked_mul(d))
 }
 
+/// `ggml_n_dims`: the dims up to the last one above 1 (at least one), the trailing unit dims dropped.
+#[must_use]
+pub fn ggml_n_dims(dims: &[u64]) -> &[u64] {
+    let n = dims.iter().rposition(|&d| d != 1).map_or(1, |p| p + 1);
+    &dims[..n.min(dims.len())]
+}
+
 /// The byte runs, in order, that hold the values `at` along dim `dim` of a tensor of `dims` held as
 /// `tsz`-byte blocks of `blck` values along dim 0 ([`tensor_bytes`]' layout): along dim 0 one run a
 /// row, whole blocks; along a dim past it one run of whole rows for each index of the dims past
@@ -1988,6 +1997,13 @@ fn parse_header(b: &[u8], len: u64) -> Result<Header, LoadError> {
             }
             dims.push(d);
         }
+        // A tensor stored with all four dims (`[2688, 128, 1, 1]`, as ggml's writer stores every
+        // tensor) is held in its `ggml_n_dims` form (`[2688, 128]`), the form the shape matches
+        // read; fewer dims stay as stored (this workspace's writer keeps a `[3, 1]`).
+        if dims.len() == 4 {
+            let n = ggml_n_dims(&dims).len();
+            dims.truncate(n);
+        }
         let type_id = rd.u32()?;
         let offset = rd.u64()?;
         let nbytes = ggml_type_info(type_id)
@@ -2214,6 +2230,44 @@ mod split_tests {
     use super::{GENERAL_ARCHITECTURE, Gguf, LoadError, Place, Split, Value};
     use crate::write::{TensorDecl, write_file};
     use std::path::{Path, PathBuf};
+
+    /// A tensor stored with all four dims, trailing 1s included, opens with the shape a file
+    /// that stores only the dims up to the last one above 1 has; fewer dims stay as stored.
+    #[test]
+    fn trailing_unit_dims_are_dropped_on_read() {
+        let d = set_dir("unit-dims");
+        let path = d.join("m.gguf");
+        let decl = |name: &str, dims: Vec<u64>| {
+            let n: u64 = dims.iter().product();
+            (
+                TensorDecl {
+                    name: name.to_string(),
+                    dims,
+                    type_id: 0,
+                    nbytes: n * 4,
+                },
+                vec![0u8; (n * 4) as usize],
+            )
+        };
+        write_file(
+            &path,
+            &[kv(GENERAL_ARCHITECTURE, Value::String("test".into()))],
+            &[
+                decl("router", vec![4, 2, 1, 1]),
+                decl("norm", vec![4, 1, 1, 1]),
+                decl("one", vec![1, 1, 1, 1]),
+                decl("mid", vec![4, 1, 2, 1]),
+                decl("col", vec![4, 1]),
+            ],
+        );
+        let g = Gguf::open(&path).unwrap();
+        let dims: Vec<Vec<u64>> = (0..5).map(|i| g.tensor(i).unwrap().dims.clone()).collect();
+        assert_eq!(
+            dims,
+            vec![vec![4, 2], vec![4], vec![1], vec![4, 1, 2], vec![4, 1]]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn duplicate_header_keys_are_refused() {
