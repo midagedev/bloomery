@@ -2,7 +2,7 @@
 """The fixture cut of Meta's Muse Glimmer 1.5 INT4 Q4_K GGUF: its first decoder layers, the embedding, the output norm and the
 head, every tensor in the file's stored bytes.
 
-    PYTHONPATH=<llama.cpp>/gguf-py python3 tools/fixture-cuts/glimmer-q4k.py SRC.gguf OUT_DIR [--layers 4]
+    PYTHONPATH=<llama.cpp>/gguf-py python3 tools/ref/glimmer-q4k-cut.py SRC.gguf OUT_DIR [--layers 4]
 
 It writes `OUT_DIR/Muse-Glimmer-1.5-30B-INT4-Q4_K-cut<N>.gguf` (the box's fixture root keeps it as
 `/models/fixtures/glimmer-q4k/`, which `gate_glimmer_body` reads) and then reads the cut back against the source tensor by
@@ -25,7 +25,7 @@ import numpy as np
 try:
     import gguf
 except ImportError:
-    sys.exit("glimmer-q4k.py: no `gguf` module: put llama.cpp's gguf-py on PYTHONPATH")
+    sys.exit("glimmer-q4k-cut.py: no `gguf` module: put llama.cpp's gguf-py on PYTHONPATH")
 
 ARCH = "muse-glimmer"
 LAYER_KEY = f"{ARCH}.block_count"
@@ -65,7 +65,7 @@ def cut(src: Path, out: Path, layers: int) -> None:
         elif field.name == "general.name":
             value = f"{value} (cut: layers 0 to {layers - 1})"
         elif field.name == "general.description":
-            value = f"{value} A fixture cut of its first {layers} layers in the file's stored bytes (tools/fixture-cuts/glimmer-q4k.py)."
+            value = f"{value} A fixture cut of its first {layers} layers in the file's stored bytes (tools/ref/glimmer-q4k-cut.py)."
         writer.add_key_value(field.name, value, vtype, sub_type=sub)
     tensors = [t for t in reader.tensors if kept(t.name, layers)]
     want = len(WHOLE) + 14 * layers
@@ -115,7 +115,7 @@ def main() -> None:
     out = args.out_dir / f"Muse-Glimmer-1.5-30B-INT4-Q4_K-cut{args.layers}.gguf"
     cut(args.src, out, args.layers)
     n = verify(args.src, out, args.layers)
-    print(f"glimmer-q4k.py: {out}: {n} tensors, {out.stat().st_size} bytes, layers 0..{args.layers - 1}, every tensor the source's bytes")
+    print(f"glimmer-q4k-cut.py: {out}: {n} tensors, {out.stat().st_size} bytes, layers 0..{args.layers - 1}, every tensor the source's bytes")
 
 
 if __name__ == "__main__":

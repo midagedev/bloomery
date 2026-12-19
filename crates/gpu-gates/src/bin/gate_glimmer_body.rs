@@ -2,7 +2,7 @@
 //! on the two routes the body serves. The folder route runs the cut of the vendor's NVFP4 folder
 //! (`tools/fixture-cuts/glimmer-nvfp4.json`, layers 0 to 3) against the frozen f32 forward of that cut
 //! (`refset::arch::glimmer::nvfp4::FX`, sets a to e, the W4A16 arm: every activation f32 in the oracle, the body's sites quantize
-//! theirs to 8 bits). The GGUF route runs the cut of Meta's Q4_K file (`tools/fixture-cuts/glimmer-q4k.py`, layers 0 to 3 in the
+//! theirs to 8 bits). The GGUF route runs the cut of Meta's Q4_K file (`tools/ref/glimmer-q4k-cut.py`, layers 0 to 3 in the
 //! file's stored bytes, in `<fixture root>/glimmer-q4k/`) against mainline llama.cpp's frozen node dumps of the whole
 //! file (`refset::arch::glimmer::LCPP`, sets a to d): layer l of the cut is layer l of the file, so the dumps' taps of layers 0 to 3
 //! are the cut's. Each sequence is fed whole, teacher-forced on its ids, so a tap row is the oracle's row of the same position.
@@ -248,7 +248,7 @@ mod gate {
     /// The ids a continuation after a rollback runs.
     const CONT: usize = 8;
 
-    /// The GGUF cut's place under the fixture root and its name (`tools/fixture-cuts/glimmer-q4k.py`), and its layers.
+    /// The GGUF cut's place under the fixture root and its name (`tools/ref/glimmer-q4k-cut.py`), and its layers.
     const GGUF_CUT_DIR: &str = "glimmer-q4k";
     const GGUF_CUT_FILE: &str = "Muse-Glimmer-1.5-30B-INT4-Q4_K-cut4.gguf";
     const GGUF_LAYERS: usize = 4;
@@ -395,7 +395,7 @@ mod gate {
         if !path.is_file() {
             return Err(format!(
                 "{}: no cut of Meta's Q4_K file; write it with `PYTHONPATH=<llama.cpp>/gguf-py python3 \
-                 tools/fixture-cuts/glimmer-q4k.py <the GGUF> <fixture root>/{GGUF_CUT_DIR}`",
+                 tools/ref/glimmer-q4k-cut.py <the GGUF> <fixture root>/{GGUF_CUT_DIR}`",
                 path.display()
             )
             .into());
