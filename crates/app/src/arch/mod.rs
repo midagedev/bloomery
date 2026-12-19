@@ -31,6 +31,8 @@ pub mod deepseek41;
 pub mod ernie55;
 #[cfg(feature = "flint")]
 pub mod flint;
+#[cfg(feature = "glimmer")]
+pub mod glimmer;
 #[cfg(feature = "glm5next")]
 pub mod glm5next;
 #[cfg(feature = "hy4")]

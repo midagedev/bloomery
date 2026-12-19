@@ -1,0 +1,32 @@
+# Round g5c: where a drafted Glimmer round's 34 ms go (G5b untimed, Q4_K target, code prompt: draft 13.5 +
+# verify 20.0 + host 0.6).
+# Paper [derived]: the draft reads its five layers' Q8_0 rows (2.33 G weights, 2.48 GB) twice a round
+# (enqueue_q8_0_gemv_wide runs 16 rows
+# as two launches of 8), fc 0.24 GB over the accepted rows, the target's head 0.76 GB over the 8 proposed
+# rows, the selector's
+# codebooks 0.21 GB: 6.2 GB = 3.4 ms at 1,792 GB/s, 4.4..8.9 ms at 0.7..1.4 TB/s. The other 4.6..9.1 ms of the
+# 13.5 are not bytes:
+# the block attention over the context, the conv kernels, the norms and the host turns inside Draft::propose.
+# The verify (8 rows) is
+# placed by the same trace: G4b's isolated NVFP4 arms (bench8.log, lease) put MLP 304 + attention 132 us a
+# layer at m = 8 by the gemv,
+# 52 layers = 22.7 ms + head 0.76 + glue ~2 = 25.4 ms, the NVFP4 verify G5b read; the Q4_K kgemv at 8 columns
+# is not measured.
+kind: profile
+question: what share of a drafted round's draft segment (the kernels between one verify graph and the next) do
+  the Q8_0 matrix products take, and which kernels hold the rest of the 13.5 ms?
+term: share of the draft segment's kernel time a round in q8_0_gemv* kernels, nsys of gate_glimmer_dflash
+  --draft on the Q4_K GGUF target, code prompt (215 ids, chat template), n=128, RTX 5090, one lease; the NVFP4
+  folder's trace beside it
+unit: %
+predict: 25..55
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no compute process on the card at
+  start and end (witness lines; ComfyUI not running), the binary built before the lease; the trace holds at
+  least 20 drafted rounds (segments of 20 or more kernels between two verify-graph launches) and the verify
+  graph is the 8-row capture; the analysis is the scratch nsys_rounds.py run on the box's export
+decide-in: 25..55: the draft is split between the matrices and the rest; build the 16-column one-read Q8_0
+  product (int8 mma) at q8f32 and fix the largest non-matrix row the table names, each after its own number
+decide-below: under 25: the matrices do not bound the draft; defer the 16-column product and fix the top
+  non-matrix row (kernel or idle) first
+decide-above: over 55: the one-read 16-column product is the draft's lever; predict the draft after as the
+  segment less the matrix time plus 2.48 GB at 1.6 TB/s and build it

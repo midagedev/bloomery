@@ -1,0 +1,675 @@
+//! Muse Glimmer 1.5's drafted decode through the common drafted path: the body's verify of
+//! [`VERIFY_ROWS`] rows (`bloomery_gpu_glimmer::rows`) behind `Session<GlimmerBody>`, and Meta's
+//! DFlash2 draft (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, `app::dspark::CardDspark` over the
+//! common dense layers) beside a GGUF target on its card.
+//!
+//! The verify runs the served arms (the wide ones at its rows, `bloomery_gpu_glimmer::set_rows_exact` off) unless a clause
+//! names the twin (`set_rows_exact` on: each verify row the step's row bit for bit), on which every `ids identical` clause
+//! runs: the wide arms' rows are not the step's bits, so their argmax may differ where two logits nearly tie.
+//!
+//! 1. `replay` (any target, the fixture's cut included, on the twin): the verify keeps the plain run's ids.
+//!    A plain greedy run of `n` ids, then a drafted run whose draft proposes that run's own next
+//!    ids, one of them wrong every third pass (so rows past a rejection run and are taken back).
+//!    The drafted ids equal the plain ones: `replay: ids identical <n>`, or the first divergence.
+//!    Every pass but the corrupted ones keeps all its rows, so the line also counts the passes and
+//!    the ids they kept.
+//! 2. `dflash2` (`--draft`; a GGUF target or a checkpoint folder): Meta's draft proposes. On the twin the
+//!    drafted ids equal the plain run's (`dflash2: ids identical <n>`) and the passes keep at least
+//!    [`TAU_FLOOR`] ids each on average (`dflash2_tau`), and the last block's head scores its rows as
+//!    the host's twin of its projection does (`dflash2_head`, within [`HEAD_BAND`]: the head's normed
+//!    rows times the target's output rows decoded on the host); then on the served arms the same run
+//!    prints how far its ids agree with the plain run's (`dflash2 served: ...`, no verdict) and keeps
+//!    the floor (`dflash2_tau_served`), and the split of a served drafted pass is printed: the draft's
+//!    proposal (`Draft::propose`: the taps' read, the context append, the block, the head and the
+//!    selector, the readback), the rest of the pass (the verify of the window, the pick, the accept,
+//!    the commit), and the verify alone, timed after the run on the same load at the same depth
+//!    (verify 8 rows, keep 1, 16 times), and the same 8 rows as a prompt continuation (the pass with
+//!    a head of its last row); the accepted ids per pass; both runs' decode rates.
+//!
+//!     gate_glimmer_dflash [--target PATH] [--draft GGUF] [--prompt-ids FILE] [-n N] [--ctx C]
+//!
+//! `--target` defaults to the NVFP4 fixture's cut folder (the body gate's), `--prompt-ids` to the
+//! fixture's sequence `a` prompt (its first 16 ids); a file holds whitespace-separated ids. Times
+//! are wall clock around blocking calls on an untimed card: development numbers, not published ones.
+//!
+//! Mutants, applied to the tree on the box, run on the real files (code prompt, 215 ids, `-n 256`)
+//! and reverted:
+//! - the verify-width route off (`attention_h128.rs`, `Scratch::narrow_takes` true at one row
+//!   only): `replay` and `dflash2` red, first divergence at 79 on the Q4_K file (plain 13940,
+//!   drafted 2963) and at 160 on the NVFP4 folder (plain 163636, drafted 5707).
+//! - the NVFP4 head's layout copy skipped (the gemv's token-major columns read as the selector's
+//!   row-major logits): `dflash2_tau` red, 1.00 ids a pass against the floor, drafted 18.5 tok/s.
+//! - the Q4_K head quantizing and multiplying one column at every width (`head.rs`, its in-place
+//!   arm's activation `acts[0]`), alone: `dflash2_tau` red, 1.00 ids a pass on the Q4_K file, ids
+//!   still identical (the verify keeps the target's), drafted 30.5 tok/s.
+//! - the NVFP4 folder's host embedding decode (`dflash2_open.rs`, `nvfp4_rows_bf16`) with each unit's
+//!   nibble halves swapped: `dflash2_tau` red, 1.10 ids a pass, drafted 29.2 tok/s. With the two
+//!   sub-blocks' scale bytes swapped instead `dflash2_tau` stayed green (4.32 ids a pass against
+//!   4.47); `dflash2_head` is red, 1.642e-1 against its band of 4e-3 (the twin decodes the head's
+//!   rows by the same function).
+//! - the Q4_K head quantizing the block's rows before the draft's norm: `dflash2_tau` stayed green
+//!   (3.74 ids a pass against 4.94, with the first mutant on); `dflash2_head` is red, 3.368e2.
+//!   `dflash2_tau` holds a head that scores the wrong rows, `dflash2_head` one that scores the right
+//!   rows a little worse.
+//! - the draft's block GEMM with its gate and up products swapped (`dspark/dense.rs`, `BlockGemm`):
+//!   `dflash2_tau` red, 1.00 ids a pass on both targets (with the two head mutants on); the hw test
+//!   `hw_dflash2_layers_are_the_host_network` red alone.
+//! - the served verify's wide MLP with its gate and up sites swapped (`gpu-glimmer/src/wide.rs`):
+//!   the body gate's served clauses red (`gate_glimmer_body`).
+
+#[cfg(feature = "glimmer")]
+fn main() -> std::process::ExitCode {
+    bloomery_gpu_gates::exit_with(gate::NAME, gate::run())
+}
+
+#[cfg(not(feature = "glimmer"))]
+fn main() {
+    eprintln!("gate_glimmer_dflash needs the glimmer feature");
+}
+
+#[cfg(feature = "glimmer")]
+#[path = "shared/gate_card.rs"]
+mod gate_card;
+
+#[cfg(feature = "glimmer")]
+#[path = "shared/dflash2_open.rs"]
+#[allow(
+    dead_code,
+    reason = "the gate opens the draft; the seats' plan reserve is not read here"
+)]
+mod dflash2_open;
+
+#[cfg(feature = "glimmer")]
+mod gate {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use app::PhaseBytes;
+    use app::{RowsLog, Session, SessionError};
+    use bloomery_gpu::folder::Folder;
+    use bloomery_gpu::model::StepMode;
+    use bloomery_gpu_gates::{GateError, verdict};
+    use bloomery_gpu_glimmer::{
+        GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, VERIFY_ROWS, attach_pass,
+        prefill_inputs, set_rows_exact,
+    };
+    use gguf::Split;
+    use model::arch::glimmer::place::{PlanInputs, plan_inputs};
+    use model::placement::PlanLevers;
+    use model::placement::workstation::{self, HostRead, PLAN_ROOM};
+    use refset::arch::glimmer::nvfp4;
+    use runtime::{Advance, Draft, TapNeed, Target, Verify, Want};
+
+    use crate::{dflash2_open, gate_card};
+
+    pub const NAME: &str = "gate_glimmer_dflash";
+
+    /// Ids each run decodes unless `-n` says otherwise.
+    const DECODE: usize = 64;
+
+    /// The positions a load holds unless `--ctx` says otherwise.
+    const CTX: usize = 4096;
+
+    /// Every this many passes the replay draft proposes one wrong id.
+    const MISS_EVERY: usize = 3;
+
+    /// The verifies the split's verify-alone line times.
+    const VERIFY_REPS: usize = 16;
+    /// The fewest ids a drafted pass keeps on average for `dflash2` to pass: a draft that works keeps 2.83 a pass on the
+    /// fixture's 16-id prompt and 3.85 on a raw code prompt (8 verify rows), Meta's own 2.79 to 4.09 on the served prompts at
+    /// 16 rows; a head or selector that scores the wrong rows keeps the bonus id alone, 1 a pass.
+    const TAU_FLOOR: f64 = 1.5;
+
+    /// The draft head's logits against the host's product of its normed rows with the target's output rows (decoded on the
+    /// host from the resident matrix), relative L2 over [`HEAD_IDS`] ids and the head's rows. PIN(2026-12-19): [derived] the
+    /// card's product reads the normed rows as q8_1 blocks of 32, each value rounded by at most half a step of its block's
+    /// max / 127, about 1e-3 of a row's norm as a relative L2; the host's NVFP4 rows round to bf16 (2^-9 a weight, averaged
+    /// over 6,656). [measured, the round's run, code prompt n=256] 6.902e-4 (Q4_K file), 7.867e-4 (NVFP4 folder); the band
+    /// is 4e-3, 5 times the worst. [measured, FAIL-first 2026-12-19] the Q4_K head fed the rows before its norm reads
+    /// 3.368e2; the NVFP4 decode's two sub-block scale bytes swapped (the embedding's decode, which the twin shares)
+    /// 1.642e-1, 41 times the band.
+    const HEAD_BAND: f64 = 4.0e-3;
+
+    /// Ids a row of [`HEAD_BAND`]'s twin scores beyond each row's argmax: spread evenly over the vocabulary.
+    const HEAD_IDS: usize = 24;
+
+    type Seat = Session<GlimmerBody>;
+
+    /// No line for the verify's captures.
+    struct Quiet;
+
+    impl RowsLog for Quiet {
+        fn capture_rows(
+            &mut self,
+            _rows: usize,
+            _nodes: usize,
+            _bytes: PhaseBytes,
+        ) -> Result<(), SessionError> {
+            Ok(())
+        }
+    }
+
+    struct Args {
+        target: PathBuf,
+        draft: Option<PathBuf>,
+        prompt: Vec<u32>,
+        n: usize,
+        ctx: usize,
+    }
+
+    fn ids_of(text: &str) -> Result<Vec<u32>, GateError> {
+        text.split_whitespace()
+            .map(|t| t.parse().map_err(|e| format!("an id {t:?}: {e}").into()))
+            .collect()
+    }
+
+    fn args() -> Result<Args, GateError> {
+        let mut it = std::env::args().skip(1);
+        let (mut target, mut draft, mut prompt, mut n, mut ctx) = (None, None, None, DECODE, CTX);
+        while let Some(a) = it.next() {
+            let mut val = || it.next().ok_or_else(|| format!("{a} takes a value"));
+            match a.as_str() {
+                "--target" => target = Some(PathBuf::from(val()?)),
+                "--draft" => draft = Some(PathBuf::from(val()?)),
+                "--prompt-ids" => {
+                    let p = val()?;
+                    let text = std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
+                    prompt = Some(ids_of(&text)?);
+                }
+                "-n" => n = val()?.parse().map_err(|e| format!("-n: {e}"))?,
+                "--ctx" => ctx = val()?.parse().map_err(|e| format!("--ctx: {e}"))?,
+                other => return Err(format!("{NAME}: unknown flag {other}").into()),
+            }
+        }
+        let target = match target {
+            Some(t) => t,
+            None => {
+                let shard = refset::fixture::first_shard(nvfp4::PROFILE)?;
+                Path::new(&shard)
+                    .parent()
+                    .ok_or_else(|| format!("{shard}: no folder"))?
+                    .to_path_buf()
+            }
+        };
+        let prompt = match prompt {
+            Some(p) => p,
+            None => {
+                let seq = &nvfp4::SEQS[0];
+                ids_of(seq.ids)?[..seq.prompt].to_vec()
+            }
+        };
+        if prompt.is_empty() || n < 2 {
+            return Err(format!("{NAME}: a prompt of at least one id and -n of at least 2").into());
+        }
+        Ok(Args {
+            target,
+            draft,
+            prompt,
+            n,
+            ctx,
+        })
+    }
+
+    /// The model at `path` (a GGUF file or a checkpoint folder) on the gate card, the prompt pass
+    /// made, in graph mode with its step captured; and its vocabulary.
+    fn open(path: &Path, ctx: usize) -> Result<(GlimmerModel, u32), GateError> {
+        let levers = bloomery_levers::at_main(&[])?;
+        let (inputs, model): (PlanInputs, bloomery_gpu::folder::Model) = if path.is_dir() {
+            let opened = bloomery_gpu_gates::model_file::open_folder(path)?;
+            let inputs = plan_inputs(&opened.header)?;
+            (inputs, Folder::new(opened.header, opened.source).into())
+        } else {
+            let split = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+            (plan_inputs(&split)?, split.into())
+        };
+        let vocab = inputs.spec.vocab;
+        let mut inputs = inputs;
+        inputs.room = (PLAN_ROOM, HostRead::Given);
+        let inputs = prefill_inputs(inputs, PrefillMode::Batch, PASS_ROWS)?;
+        gate_card::init()?;
+        let mut machine = gate_card::plan_gate(inputs.model.layers);
+        workstation::token_on_stage(&mut machine);
+        let place = PlanLevers::from_levers(&levers)?;
+        let plan = inputs.plan(&machine, ctx as u64, &place)?;
+        let mut m = GlimmerBody::open_placed(model, &plan, &inputs, 0, levers.host())?;
+        attach_pass(&mut m, &inputs)?;
+        m.set_mode(StepMode::Graph);
+        m.capture_step()?;
+        Ok((m, vocab))
+    }
+
+    /// `n` greedy ids from `prompt` by plain steps, from a reset model, and the decode's wall.
+    fn plain(seat: &mut Seat, prompt: &[u32], n: usize) -> Result<(Vec<u32>, Duration), GateError> {
+        Target::reset(seat)?;
+        let first = Target::prompt(seat, prompt, Want::Argmax)?.argmax();
+        let t = Instant::now();
+        let mut ids = vec![first];
+        while ids.len() < n {
+            let last = ids[ids.len() - 1];
+            ids.push(seat.model_mut().step(&[last])?);
+        }
+        Ok((ids, t.elapsed()))
+    }
+
+    /// The verify's rows held to the step's (`on`, the twin) or on the served arms, the step's capture made again.
+    fn exact(seat: &mut Seat, on: bool) -> Result<(), GateError> {
+        set_rows_exact(seat.model_mut(), on)?;
+        seat.model_mut().capture_step()?;
+        Ok(())
+    }
+
+    /// The drafted ids' first divergence from the plain ones, printed as the clause's line.
+    fn same(clause: &str, plain: &[u32], drafted: &[u32], n: usize) -> bool {
+        match (0..n).find(|&i| plain.get(i) != drafted.get(i)) {
+            None => {
+                println!("{clause}: ids identical {n} {}", verdict(true));
+                true
+            }
+            Some(i) => {
+                println!(
+                    "{clause}: first divergence at {i} (plain {:?} drafted {:?}) {}",
+                    plain.get(i),
+                    drafted.get(i),
+                    verdict(false)
+                );
+                false
+            }
+        }
+    }
+
+    /// The replay draft: the plain run's own next ids, one wrong every [`MISS_EVERY`] passes.
+    struct Replay {
+        ids: Vec<u32>,
+        /// The plain run's index of the id after the last committed one.
+        next: usize,
+        passes: usize,
+        vocab: u32,
+    }
+
+    impl Draft<Seat> for Replay {
+        const WIDTH: usize = VERIFY_ROWS - 1;
+        const TAPS: TapNeed = TapNeed::None;
+
+        fn begin(&mut self, _t: &Seat, _prompt: &[u32], _first: u32) -> Result<(), SessionError> {
+            self.next = 1;
+            self.passes = 0;
+            Ok(())
+        }
+
+        fn propose(
+            &mut self,
+            _t: &mut Seat,
+            _last: u32,
+            out: &mut [u32],
+        ) -> Result<usize, SessionError> {
+            let left = self.ids.len().saturating_sub(self.next);
+            let k = out.len().min(left);
+            out[..k].copy_from_slice(&self.ids[self.next..self.next + k]);
+            self.passes += 1;
+            if k > 0 && self.passes.is_multiple_of(MISS_EVERY) {
+                let r = self.passes % k;
+                out[r] = (out[r] + 1) % self.vocab;
+            }
+            Ok(k)
+        }
+
+        fn accept(
+            &mut self,
+            _t: &mut Seat,
+            _rows: &[u32],
+            _out: &[u32],
+            accepted: usize,
+        ) -> Result<(), SessionError> {
+            self.next += accepted;
+            Ok(())
+        }
+
+        fn stepped(&mut self, _t: &mut Seat, _last: u32, _next: u32) -> Result<(), SessionError> {
+            self.next += 1;
+            Ok(())
+        }
+    }
+
+    /// `dflash2_head`: the last block's head logits against a host twin. The twin reads the head's own normed rows (so a head
+    /// fed other rows than its norm's is caught) and decodes the target's output rows from the resident matrix on the host
+    /// (Q4_K by the GGUF reader's rule, NVFP4 by `dflash2_open`'s decode, the one the NVFP4 folder's embedding takes, so a
+    /// fault in that decode is caught too). Each row's argmax and [`HEAD_IDS`] ids spread over the vocabulary are scored.
+    fn head_twin(
+        target: &GlimmerModel,
+        draft: &mut dflash2_open::Dflash2Draft,
+    ) -> Result<bool, GateError> {
+        let (normed, logits, m) = draft.head_to_host()?;
+        target.gpu().context().bind_to_thread()?;
+        let name = model::arch::names::output();
+        let w = target
+            .weights()
+            .get(&name)
+            .ok_or_else(|| format!("dflash2_head: the target holds no {name}"))?;
+        let hidden = normed.len() / m;
+        let vocab = logits.len() / m;
+        let mut ids: Vec<usize> = (0..HEAD_IDS).map(|i| i * (vocab / HEAD_IDS) + 7).collect();
+        for c in 0..m {
+            let top = (0..vocab)
+                .max_by(|&a, &b| logits[a * m + c].total_cmp(&logits[b * m + c]))
+                .unwrap_or(0);
+            ids.push(top);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let rows = dflash2_open::host_rows(target, w, &ids, hidden)?;
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (j, &id) in ids.iter().enumerate() {
+            let row = &rows[j * hidden..][..hidden];
+            for c in 0..m {
+                let x = &normed[c * hidden..][..hidden];
+                let want: f64 = x
+                    .iter()
+                    .zip(row)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
+                let got = f64::from(logits[id * m + c]);
+                num += (got - want).powi(2);
+                den += want.powi(2);
+            }
+        }
+        let dist = (num / den.max(f64::MIN_POSITIVE)).sqrt();
+        let held = dist < HEAD_BAND;
+        println!(
+            "dflash2_head: {} ids x {m} rows against the host twin, distance {dist:.3e} (band {HEAD_BAND:.0e}) {}",
+            ids.len(),
+            verdict(held)
+        );
+        Ok(held)
+    }
+
+    /// A draft with its proposals timed: the wall of every [`Draft::propose`] call.
+    struct Timed<D> {
+        d: D,
+        propose: Duration,
+        calls: usize,
+    }
+
+    impl<D: Draft<Seat>> Draft<Seat> for Timed<D> {
+        const WIDTH: usize = D::WIDTH;
+        const TAPS: TapNeed = D::TAPS;
+        const CHAIN: bool = D::CHAIN;
+
+        fn prompt(&mut self, t: &mut Seat, ids: &[u32]) -> Result<u32, SessionError> {
+            self.d.prompt(t, ids)
+        }
+
+        fn begin(&mut self, t: &Seat, prompt: &[u32], first: u32) -> Result<(), SessionError> {
+            self.d.begin(t, prompt, first)
+        }
+
+        fn propose(
+            &mut self,
+            t: &mut Seat,
+            last: u32,
+            out: &mut [u32],
+        ) -> Result<usize, SessionError> {
+            let at = Instant::now();
+            let n = self.d.propose(t, last, out);
+            self.propose += at.elapsed();
+            self.calls += 1;
+            n
+        }
+
+        fn propose_p(
+            &mut self,
+            t: &mut Seat,
+            last: u32,
+            out: &mut [u32],
+            p: &mut [f32],
+        ) -> Result<usize, SessionError> {
+            let at = Instant::now();
+            let n = self.d.propose_p(t, last, out, p);
+            self.propose += at.elapsed();
+            self.calls += 1;
+            n
+        }
+
+        fn unproposed(&mut self) {
+            self.d.unproposed();
+        }
+
+        fn accept(
+            &mut self,
+            t: &mut Seat,
+            rows: &[u32],
+            out: &[u32],
+            accepted: usize,
+        ) -> Result<(), SessionError> {
+            self.d.accept(t, rows, out, accepted)
+        }
+
+        fn stepped(&mut self, t: &mut Seat, last: u32, next: u32) -> Result<(), SessionError> {
+            self.d.stepped(t, last, next)
+        }
+
+        fn held(&mut self, t: &mut Seat, last: u32, next: u32) -> Result<(), SessionError> {
+            self.d.held(t, last, next)
+        }
+
+        fn before_plain(&mut self, t: &mut Seat, last: u32) -> Result<(), SessionError> {
+            self.d.before_plain(t, last)
+        }
+    }
+
+    /// What a drafted run decoded and how its passes went.
+    struct Run {
+        ids: Vec<u32>,
+        wall: Duration,
+        passes: usize,
+        kept: usize,
+    }
+
+    /// `n` drafted ids from `prompt` through `spec`, from a reset model.
+    fn drafted<A: Advance<Seat>>(
+        spec: &mut A,
+        seat: &mut Seat,
+        prompt: &[u32],
+        n: usize,
+    ) -> Result<Run, GateError> {
+        Target::reset(seat)?;
+        let first = Advance::prompt(spec, seat, prompt)?;
+        Advance::begin(spec, seat, prompt, first)?;
+        let t = Instant::now();
+        let mut ids = vec![first];
+        let (mut passes, mut kept) = (0, 0);
+        while ids.len() < n {
+            let before = ids.len();
+            let last = ids[before - 1];
+            let c = Advance::pass(spec, seat, last, &mut ids)?;
+            if ids.len() - before != c.kept {
+                return Err(
+                    format!("a pass kept {} and appended {}", c.kept, ids.len() - before).into(),
+                );
+            }
+            passes += 1;
+            kept += c.kept;
+        }
+        Ok(Run {
+            ids,
+            wall: t.elapsed(),
+            passes,
+            kept,
+        })
+    }
+
+    fn ms(d: Duration) -> f64 {
+        d.as_secs_f64() * 1e3
+    }
+
+    /// Clause 1 on `seat`.
+    fn replay(
+        seat: &mut Seat,
+        plain_ids: &[u32],
+        (prompt, n, vocab): (&[u32], usize, u32),
+    ) -> Result<bool, GateError> {
+        let draft = Replay {
+            ids: plain_ids.to_vec(),
+            next: 1,
+            passes: 0,
+            vocab,
+        };
+        let mut spec = seat.with_draft::<Replay, VERIFY_ROWS>(draft, &mut Quiet)?;
+        let run = drafted(&mut spec, seat, prompt, n)?;
+        println!(
+            "replay: {} passes kept {} ids (a wrong id every {MISS_EVERY} passes)",
+            run.passes, run.kept
+        );
+        Ok(same("replay", plain_ids, &run.ids, n))
+    }
+
+    /// Clause 2 on `seat`, Meta's draft at `draft` beside the GGUF target at `target`.
+    fn dflash2(
+        seat: &mut Seat,
+        (target, draft): (&Path, &Path),
+        (plain_ids, plain_wall): (&[u32], Duration),
+        (prompt, n, ctx): (&[u32], usize, usize),
+    ) -> Result<bool, GateError> {
+        let card = gate_card::init()?;
+        let gpu = bloomery_gpu::Gpu::open_card(card.name, card.device)?;
+        let t = Instant::now();
+        let (hp, spark) = dflash2_open::open(gpu, draft, target, seat.model(), ctx, card.name)?;
+        println!(
+            "dflash2: draft loaded in {:.1} s: block {} taps {:?} feature width {} resident {} B taken {} B",
+            t.elapsed().as_secs_f64(),
+            hp.block_size,
+            hp.target_layers,
+            hp.fc_in(),
+            spark.resident_bytes(),
+            spark.taken_bytes()
+        );
+        seat.model().gpu().context().bind_to_thread()?;
+        bloomery_gpu_glimmer::set_draft_taps(seat.model_mut(), &hp.target_layers)?;
+        seat.model_mut().capture_step()?;
+        let timed = Timed {
+            d: spark,
+            propose: Duration::ZERO,
+            calls: 0,
+        };
+        let mut spec =
+            seat.with_draft::<Timed<dflash2_open::Dflash2Draft>, VERIFY_ROWS>(timed, &mut Quiet)?;
+        exact(seat, true)?;
+        let run = drafted(&mut spec, seat, prompt, n)?;
+        spec.draft_mut().d.check_fault()?;
+        let mut ok = same("dflash2", plain_ids, &run.ids, n);
+        ok &= head_twin(seat.model(), &mut spec.draft_mut().d)?;
+        let tau = run.kept as f64 / run.passes.max(1) as f64;
+        let kept = tau >= TAU_FLOOR;
+        println!(
+            "dflash2_tau: {tau:.2} ids a pass, the floor {TAU_FLOOR} {}",
+            verdict(kept)
+        );
+        ok &= kept;
+        // The served arms: the same run, its agreement with the plain ids printed, the floor kept, and the timings below.
+        exact(seat, false)?;
+        spec.draft_mut().propose = Duration::ZERO;
+        spec.draft_mut().calls = 0;
+        let run = drafted(&mut spec, seat, prompt, n)?;
+        spec.draft_mut().d.check_fault()?;
+        let first = (0..n)
+            .find(|&i| plain_ids.get(i) != run.ids.get(i))
+            .unwrap_or(n);
+        let equal = (0..n)
+            .filter(|&i| plain_ids.get(i) == run.ids.get(i))
+            .count();
+        println!(
+            "dflash2 served: the first {first} of {n} ids the plain run's, {equal} of {n} equal at their position (the \
+             wide arms' rows are not the step's bits)"
+        );
+        let tau = run.kept as f64 / run.passes.max(1) as f64;
+        let kept = tau >= TAU_FLOOR;
+        println!(
+            "dflash2_tau_served: {tau:.2} ids a pass, the floor {TAU_FLOOR} {}",
+            verdict(kept)
+        );
+        ok &= kept;
+        let (propose, calls) = (spec.draft().propose, spec.draft().calls);
+        // The verify alone, on the load the run left, at its depth: 8 rows, 1 kept, each time.
+        let last = run.ids[run.ids.len() - 1];
+        let rows = [last; VERIFY_ROWS];
+        let mut verify = Duration::ZERO;
+        for _ in 0..VERIFY_REPS {
+            let t = Instant::now();
+            let _ = Verify::verify::<VERIFY_ROWS>(seat, rows)?;
+            verify += t.elapsed();
+            Verify::commit(seat, 1)?;
+            let back = seat.model().pos() - 1;
+            Target::cut(seat, back)?;
+        }
+        // The same rows as a prompt continuation at the same depth: the pass of 8 rows with a head of
+        // its last row, beside the verify's head of all 8.
+        let mut prompt = Duration::ZERO;
+        for _ in 0..VERIFY_REPS {
+            let back = seat.model().pos();
+            let t = Instant::now();
+            let _ = Target::prompt(seat, &rows, Want::Argmax)?.argmax();
+            prompt += t.elapsed();
+            Target::cut(seat, back)?;
+        }
+        let per = |d: Duration, k: usize| ms(d) / k.max(1) as f64;
+        let pass = per(run.wall, run.passes);
+        let draft_ms = per(propose, calls);
+        let verify_ms = per(verify, VERIFY_REPS);
+        println!(
+            "dflash2: {} passes, {} ids kept, {:.2} ids a pass (tau); {} proposals",
+            run.passes,
+            run.kept,
+            run.kept as f64 / run.passes.max(1) as f64,
+            calls
+        );
+        println!(
+            "dflash2 split: T_round {pass:.2} ms = draft {draft_ms:.2} + verify {verify_ms:.2} \
+             [verify alone, {VERIFY_REPS} at depth {}] + host {:.2} [the rest]",
+            seat.model().pos(),
+            pass - draft_ms - verify_ms
+        );
+        println!(
+            "dflash2 verify: {verify_ms:.2} ms as the verify (head of {VERIFY_ROWS} rows), {:.2} ms as a \
+             prompt continuation of the same rows (head of 1 row)",
+            per(prompt, VERIFY_REPS)
+        );
+        println!(
+            "dflash2 rate: plain {:.1} tok/s ({:.2} ms a step), drafted {:.1} tok/s over {} ids",
+            (plain_ids.len() - 1) as f64 / plain_wall.as_secs_f64(),
+            per(plain_wall, plain_ids.len() - 1),
+            (run.ids.len() - 1) as f64 / run.wall.as_secs_f64(),
+            run.ids.len() - 1
+        );
+        Ok(ok)
+    }
+
+    pub fn run() -> Result<(), GateError> {
+        let a = args()?;
+        let (m, vocab) = open(&a.target, a.ctx)?;
+        let ctx = u32::try_from(a.ctx).map_err(|_| "a context past u32")?;
+        let mut seat = Session::from_model(m, ctx);
+        // The plain run on the twin: its prompt pass is the drafted twin's, so the two runs' rows are the step's bit for bit.
+        exact(&mut seat, true)?;
+        let (plain_ids, plain_wall) = plain(&mut seat, &a.prompt, a.n)?;
+        println!(
+            "plain: {} ids from a prompt of {} ({:.2} ms a step)",
+            plain_ids.len(),
+            a.prompt.len(),
+            ms(plain_wall) / (plain_ids.len() - 1) as f64
+        );
+        let mut ok = replay(&mut seat, &plain_ids, (&a.prompt, a.n, vocab))?;
+        if let Some(draft) = &a.draft {
+            ok &= dflash2(
+                &mut seat,
+                (&a.target, draft),
+                (&plain_ids, plain_wall),
+                (&a.prompt, a.n, a.ctx),
+            )?;
+        }
+        if ok {
+            println!("{NAME}: PASS");
+            Ok(())
+        } else {
+            Err(format!("{NAME}: FAIL").into())
+        }
+    }
+}

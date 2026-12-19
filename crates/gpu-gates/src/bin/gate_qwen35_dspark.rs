@@ -99,8 +99,8 @@ mod gate {
     const FIRST: u32 = 0;
     /// The token ids of the block's row 0 (the others are the mask token).
     const ANCHOR_ID: usize = 1000;
-    /// The rows of a block pass and of an append: the layers' widest.
-    const BLOCK: usize = <DenseLayers as DraftLayers>::MAX_ROWS;
+    /// The rows of an append: the layers' widest. A block pass's widest is the load's
+    /// ([`DraftLayers::block_rows`]), which the owner captures up to.
     const APPEND: usize = <DenseLayers as DraftLayers>::APPEND_GROUP;
     /// The Q8_0 rule's error per weight, in the block's scale `d = amax/127` (the module doc of
     /// `decision`'s Q8_0 head bound has the same two terms): the rounding `d/2`, and the scale's own
@@ -592,7 +592,7 @@ mod gate {
     ) -> Result<bool, GateError> {
         let dims = layers.dims();
         let h = dims.hidden;
-        let m = BLOCK;
+        let m = layers.block_rows();
         let stream = gpu.stream();
         let spec = layers.spec().clone();
         let (eps, theta) = (f64::from(spec.eps), f64::from(spec.rope_theta));
@@ -730,19 +730,20 @@ mod gate {
     /// one `stage_kv` the replay is allowed. The layers are reset again before return.
     fn staging_clause(gpu: &Gpu, layers: &mut DenseLayers) -> Result<bool, GateError> {
         layers.reset(gpu)?;
-        let rows = vec![0.0f32; BLOCK.max(APPEND) * layers.dims().hidden];
+        let block_rows = layers.block_rows();
+        let rows = vec![0.0f32; block_rows.max(APPEND) * layers.dims().hidden];
         let mut x = DeviceBuffer::from_host(gpu.stream(), &rows)?;
         let names = |r: Result<(), GpuError>, call: &str| {
             r.err().is_some_and(|e| e.to_string().contains(call))
         };
-        let block = names(layers.enqueue_block(gpu, &mut x, BLOCK), "stage_block");
+        let block = names(layers.enqueue_block(gpu, &mut x, block_rows), "stage_block");
         let append = names(layers.append_kv(gpu, &x, APPEND), "stage_kv");
         let replay_text = layers.replayable().err().map(|e| e.to_string());
         let replay = replay_text
             .as_deref()
             .is_some_and(|s| s.contains("stage_kv") && s.contains("stage_block"));
         let block_captured = gpu
-            .capture(|_| layers.enqueue_block(gpu, &mut x, BLOCK))
+            .capture(|_| layers.enqueue_block(gpu, &mut x, block_rows))
             .is_ok();
         let append_captured = gpu.capture(|_| layers.append_kv(gpu, &x, APPEND)).is_ok();
         layers.stage_kv(gpu, 0, APPEND)?;

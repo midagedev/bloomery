@@ -1,9 +1,11 @@
 //! The walk of a unit of rows: the embedding lookup and its weightless norm, then per layer the
 //! gated attention with its sandwich join and the dense SwiGLU block with its own, the step's one
 //! row and the pass's up to [`crate::pass::PASS_ROWS`] over the same launches (the dense sites by
-//! name, [`BY_NAME_COLS`] columns a launch), and the step's head with the logit epilogue.
+//! name, [`BY_NAME_COLS`] columns a launch), or a pass's rows on the wide arm ([`crate::wide`]) where
+//! the walk carries it, and the step's head with the logit epilogue.
 
 use bloomery_gpu::attention_h128::{Binding, Cache, Kernels};
+use bloomery_gpu::draft_taps::DraftTaps;
 use bloomery_gpu::gemm::Gemm32Kernels;
 use bloomery_gpu::head::Head;
 use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
@@ -14,6 +16,7 @@ use bloomery_gpu::{Gpu, GpuError, Window, WindowMut};
 use cuda_core::DeviceBuffer;
 
 use crate::body::{Bufs, GlimmerBody, Layer, TapKind, Taps, WHAT, shape};
+use crate::wide::FfnWide;
 
 /// What a walk reads and never writes: the load's resident parts.
 pub(crate) struct Fixed<'a> {
@@ -33,7 +36,7 @@ pub(crate) struct Fixed<'a> {
     pub ff: usize,
 }
 
-/// A walk's rows `m` from position `at`, with the taps and the dense block's sites.
+/// A walk's rows `m` from position `at`, with the taps, the draft taps and the dense block's sites.
 pub(crate) struct Walk<'a> {
     pub m: usize,
     pub at: u32,
@@ -41,6 +44,10 @@ pub(crate) struct Walk<'a> {
     pub b: &'a mut Bufs,
     pub by: &'a mut ByName,
     pub taps: &'a mut Option<Taps>,
+    /// The rows a block draft reads: each tapped layer's entering rows (`b.s.x`) copied in.
+    pub draft: Option<&'a mut DraftTaps>,
+    /// The dense block's wide arm, which the walk's rows take in place of the by-name sites.
+    pub wide: Option<&'a mut FfnWide>,
 }
 
 impl Fixed<'_> {
@@ -77,7 +84,8 @@ impl Fixed<'_> {
     }
 
     /// Every layer over `walk`'s rows: the layer's output into `b.s.x`, or for the last layer into
-    /// `head_in` where the walk is the step's.
+    /// `head_in` where the walk is the step's. A layer the draft taps name has its entering rows
+    /// (`b.s.x`, HF's `hidden_states[l]`) copied into its slot first.
     pub(crate) fn layers(
         &self,
         walk: &mut Walk<'_>,
@@ -85,6 +93,11 @@ impl Fixed<'_> {
     ) -> Result<(), GpuError> {
         let n = self.layers.len();
         for l in 0..n {
+            if let Some(d) = walk.draft.as_deref_mut()
+                && let Some(slot) = d.slot(l)
+            {
+                d.enter(self.gpu.stream(), slot, &walk.b.s.x, walk.m)?;
+            }
             self.attention(walk, l)?;
             let dest = if l + 1 == n { head_in.take() } else { None };
             self.ffn(walk, l, dest)?;
@@ -172,7 +185,18 @@ impl Fixed<'_> {
         let [gate, up, down] = &layer.sites;
         let kernels = (Some(self.by_k), Some(self.g32));
         let f32 = size_of::<f32>();
-        {
+        if let Some(wide) = walk.wide.as_deref_mut() {
+            let Bufs { s, f, .. } = &mut *walk.b;
+            wide.run(
+                gpu,
+                self.w,
+                self.g32,
+                (l, &layer.sites),
+                (&s.xn, m),
+                (&mut f.g, &mut f.u),
+                &mut f.d,
+            )?;
+        } else {
             let Bufs { s, f, .. } = &mut *walk.b;
             if m == 1 && walk.by.gate_up_fused(self.w, gate, up) {
                 walk.by
@@ -295,6 +319,7 @@ pub(crate) fn enqueue(
         eps,
         epilogue,
         taps,
+        draft,
         ..
     } = body;
     let fx = Fixed {
@@ -327,6 +352,8 @@ pub(crate) fn enqueue(
         b: step,
         by,
         taps,
+        draft: draft.as_mut(),
+        wide: None,
     };
     fx.embed(&mut walk)?;
     fx.layers(&mut walk, Some(head.input_mut()))?;

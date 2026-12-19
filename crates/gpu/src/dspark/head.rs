@@ -111,7 +111,9 @@
 
 use crate::elem::ElemKernels;
 use crate::mtp::{ArgmaxPArgs, MtpKernels};
+use crate::mxfp4::{NV_BLOCK_VALUES, Nvfp4Kernels, Nvfp4Weight};
 use crate::q8f32::{Bf16GemvMcolArgs, GemvOut, Q8_0GemvMcolArgs};
+use crate::token_major::TokenMajor;
 use crate::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError, Q8Act, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread};
@@ -296,6 +298,16 @@ impl RnnTail {
         }
         out
     }
+}
+
+/// An NVFP4 matrix's projection, a head on one alone: the gemv over the
+/// q8_1 rows (one weight read for up to eight columns), and the copy of its
+/// token-major output into the logits' row-major layout.
+struct NvProjection {
+    gemv: Nvfp4Kernels,
+    tm: TokenMajor,
+    /// The gemv's output, token-major: `rows · n_head` values.
+    stage: DeviceBuffer<f32>,
 }
 
 /// The recurrent loop's kernels and its buffers, a recurrent head's alone.
@@ -969,15 +981,23 @@ pub struct Head {
     sel: Option<Selector>,
     /// The recurrent loop's kernels and buffers: the recurrent kind's alone.
     rnn: Option<Rnn>,
+    /// An NVFP4 matrix's projection: its gemv, which writes token-major,
+    /// and the copy of a block's columns into the logits' row-major layout.
+    nv: Option<NvProjection>,
     /// The head's context row, `hidden` values: a recurrent head whose joint
     /// row reads one ([`RnnTail::ANCHOR`]). The owner's append writes it.
     ctx: Option<DeviceBuffer<f32>>,
 }
 
 impl Head {
-    /// The most rows a block holds: the projection kernels take eight
-    /// columns.
-    pub const MAX_ROWS: usize = 8;
+    /// The most rows a block holds: a DFlash2 block of 16 over Q8_0 rows
+    /// ([`Head::NARROW_ROWS`] over any other projection).
+    pub const MAX_ROWS: usize = 16;
+
+    /// The most rows a block over a projection other than Q8_0 rows holds: its
+    /// row kernels take eight columns. Q8_0 rows (the draft's own, or the
+    /// target's in place) take [`Head::MAX_ROWS`] as launches of eight.
+    pub const NARROW_ROWS: usize = 8;
 
     /// Launches of a block of any row count before the Markov loop, on the
     /// target's Q6_K matrix (norm, quantizer, projection); the draft's own
@@ -989,10 +1009,16 @@ impl Head {
     /// only.
     pub fn new(gpu: &Gpu, w: HeadWeights, hidden: usize, rows: usize) -> Result<Head, GpuError> {
         let refuse = |detail: String| GpuError::shape(WHAT, detail);
-        if !(1..=Head::MAX_ROWS).contains(&rows) {
-            return Err(refuse(format!(
-                "blocks of up to {rows} rows; the head's projection kernels take 1..={}",
+        let most = match &w.source {
+            HeadSource::Own(_) | HeadSource::Target(TargetHead::Q8_0InPlace { .. }) => {
                 Head::MAX_ROWS
+            }
+            HeadSource::Target(_) => Head::NARROW_ROWS,
+        };
+        if !(1..=most).contains(&rows) {
+            return Err(refuse(format!(
+                "blocks of up to {rows} rows; the head's projection kernels take 1..={most} \
+                 over this matrix"
             )));
         }
         let n_head = match &w.source {
@@ -1009,6 +1035,43 @@ impl Head {
                 match target {
                     TargetHead::Q6K(w) => w.rows(),
                     TargetHead::Q6KInPlace(p) => p.w.rows(),
+                    TargetHead::Nvfp4InPlace { qs, e, .. } => {
+                        let (qs, e) = (&qs.w, &e.w);
+                        if qs.rows() == 0
+                            || qs.rows() != e.rows()
+                            || !hidden.is_multiple_of(256)
+                            || qs.cols() * 8 != hidden
+                            || e.cols() * NV_BLOCK_VALUES != hidden
+                        {
+                            return Err(refuse(format!(
+                                "an NVFP4 target matrix of {}x{} code words and {}x{} scale \
+                                 words; {hidden}-wide rows (a multiple of 256) need n x {} and \
+                                 n x {}",
+                                qs.rows(),
+                                qs.cols(),
+                                e.rows(),
+                                e.cols(),
+                                hidden / 8,
+                                hidden / NV_BLOCK_VALUES
+                            )));
+                        }
+                        qs.rows()
+                    }
+                    TargetHead::Q4KInPlace(p) => {
+                        if p.w.rows() == 0
+                            || !hidden.is_multiple_of(256)
+                            || p.w.cols() != 36 * (hidden / 256)
+                        {
+                            return Err(refuse(format!(
+                                "a Q4_K target matrix of {}x{} words; {hidden}-wide rows need \
+                                 n x {} words (36 a super-block of 256)",
+                                p.w.rows(),
+                                p.w.cols(),
+                                36 * (hidden / 256)
+                            )));
+                        }
+                        p.w.rows()
+                    }
                     TargetHead::Q8_0InPlace { qs, d } => {
                         let (qs, d) = (&qs.w, &d.w);
                         if qs.rows() == 0
@@ -1124,13 +1187,21 @@ impl Head {
             }
         };
         let acts = match &w.source {
-            HeadSource::Target(target) if target.q6k().is_some() => (1..=rows)
+            HeadSource::Target(target) if target.reads_q8_1() => (1..=rows)
                 .map(|m| Q8Act::with_k(s, m, hidden))
                 .collect::<Result<Vec<_>, _>>()?,
             HeadSource::Target(_) | HeadSource::Own(_) => Vec::new(),
         };
         let ctx = match &w.tail {
             HeadTail::MarkovRnn(t) if t.row.ctx => Some(DeviceBuffer::zeroed(s, hidden)?),
+            _ => None,
+        };
+        let nv = match &w.source {
+            HeadSource::Target(TargetHead::Nvfp4InPlace { .. }) => Some(NvProjection {
+                gemv: Nvfp4Kernels::load(gpu.context())?,
+                tm: TokenMajor::load(gpu.context())?,
+                stage: DeviceBuffer::zeroed(s, rows * n_head)?,
+            }),
             _ => None,
         };
         Ok(Head {
@@ -1156,6 +1227,7 @@ impl Head {
             n_head,
             sel,
             rnn,
+            nv,
             ctx,
             w,
         })
@@ -1173,10 +1245,11 @@ impl Head {
     }
 
     /// Launches of the norm and the projection: the quantizer between them
-    /// on the Q6_K matrix, none on a Q8_0 or BF16 one.
+    /// on a matrix read over q8_1 rows (Q6_K, Q4_K, NVFP4; an NVFP4 block of
+    /// more than one row adds its layout copy), none on a Q8_0 or BF16 one.
     fn logit_launches(&self) -> usize {
         match &self.w.source {
-            HeadSource::Target(t) if t.q6k().is_some() => Head::LOGIT_LAUNCHES,
+            HeadSource::Target(t) if t.reads_q8_1() => Head::LOGIT_LAUNCHES,
             HeadSource::Target(_) | HeadSource::Own(_) => Head::LOGIT_LAUNCHES - 1,
         }
     }
@@ -1210,7 +1283,9 @@ impl Head {
         match &self.w.tail {
             HeadTail::Markov(_) => Head::launches(m),
             HeadTail::Selector(_) if m == 1 => Head::LOGIT_LAUNCHES,
-            HeadTail::Selector(_) => Head::LOGIT_LAUNCHES + selector::LAUNCHES,
+            HeadTail::Selector(_) => {
+                Head::LOGIT_LAUNCHES + selector::launches(m) + (m.div_ceil(Head::NARROW_ROWS) - 1)
+            }
             HeadTail::MarkovRnn(t) if t.row == RnnTail::ANCHOR => {
                 self.logit_launches() + rnn::ROW_LAUNCHES * m.saturating_sub(t.start())
             }
@@ -1247,6 +1322,8 @@ impl Head {
             // The target's buffer, not the draft's.
             HeadSource::Target(
                 TargetHead::Q6KInPlace(_)
+                | TargetHead::Q4KInPlace(_)
+                | TargetHead::Nvfp4InPlace { .. }
                 | TargetHead::Q8_0InPlace { .. }
                 | TargetHead::Bf16InPlace(_)
                 | TargetHead::Mxfp8InPlace { .. },
@@ -1321,7 +1398,7 @@ impl Head {
         )?;
         match &self.w.source {
             HeadSource::Target(TargetHead::Q8_0InPlace { qs, d }) => {
-                gpu.q8f32().enqueue_q8_0_gemv_mcol(
+                gpu.q8f32().enqueue_q8_0_gemv_wide(
                     s,
                     Q8_0GemvMcolArgs {
                         qs: &qs.w,
@@ -1359,6 +1436,32 @@ impl Head {
                     },
                 )
             }
+            HeadSource::Target(TargetHead::Q4KInPlace(p)) => {
+                let act = &mut self.acts[m - 1];
+                gpu.enqueue_quantize_q8_1(&self.normed, act)?;
+                gpu.enqueue_gemv_q4k(&p.w, act, &mut self.logits)
+            }
+            HeadSource::Target(TargetHead::Nvfp4InPlace { qs, e, scale }) => {
+                let nv = self.nv.as_mut().ok_or(GpuError::State {
+                    what: WHAT,
+                    missing: "the NVFP4 projection's kernels",
+                })?;
+                let act = &mut self.acts[m - 1];
+                gpu.enqueue_quantize_q8_1(&self.normed, act)?;
+                let w = Nvfp4Weight {
+                    qs: &qs.w,
+                    e: &e.w,
+                    scale: *scale,
+                };
+                // One column is the same in both layouts; more are written
+                // token-major and copied to `logits[v · m + c]`.
+                if m == 1 {
+                    return nv.gemv.enqueue_gemv(s, w, act, &mut self.logits);
+                }
+                nv.gemv.enqueue_gemv(s, w, act, &mut nv.stage)?;
+                nv.tm
+                    .enqueue(s, &nv.stage, m, self.n_head, &mut self.logits)
+            }
             HeadSource::Target(target) => {
                 let proj = target.q6k().ok_or(GpuError::State {
                     what: WHAT,
@@ -1368,7 +1471,7 @@ impl Head {
                 gpu.enqueue_quantize_q8_1(&self.normed, act)?;
                 gpu.enqueue_gemv_q6k(proj, act, &mut self.logits)
             }
-            HeadSource::Own(q) => gpu.q8f32().enqueue_q8_0_gemv_mcol(
+            HeadSource::Own(q) => gpu.q8f32().enqueue_q8_0_gemv_wide(
                 s,
                 Q8_0GemvMcolArgs {
                     qs: &q.qs,

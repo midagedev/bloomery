@@ -39,12 +39,22 @@
 //!   rows, which no projection has touched. `pass_is_steps_<set>` and the wrap clause hold the wide pass to the wide-arm steps. The
 //!   clause measures how far the arms are apart, and not that every site ran the gemv: a route that takes the q site alone moves
 //!   every row past the first site as well (the mutants below), which is what `arm_sites_<set>` is for.
-//! - `arm_sites_<set>`: the attention projection launches of each walk counted by arm at enqueue (`Scratch::take_arm_sites`): the
-//!   seat's steps are all gemv (some, and no wide launch), the wide-arm steps all wide, `pass_seat`'s tail steps all gemv (none
-//!   when the set has no tail) and `pass_wide`'s tail steps no gemv. The pass's own units run on the pass's scratch of more than
-//!   one row, which holds no gemv arm. The quad launches (`ArmSites::quad`, one launch for a layer's q, output gate, k and v, each
-//!   counted in `gemv` too) are exact: `steps` holds one per layer whose four are NVFP4 (the description's tensor types) at every
-//!   position, `pass_seat` one per such layer at every tail step, the wide-arm walks none.
+//! - `arm_sites_<set>`: the attention projection launches of the step's scratch counted by arm at enqueue
+//!   (`Scratch::take_arm_sites`): the seat's steps are all gemv (some, and no wide launch), the wide-arm steps all wide,
+//!   `pass_seat`'s and `rows`'s tail steps all gemv (none when the set has no tail) and `pass_wide`'s tail steps no gemv. The
+//!   units of a pass run on the pass's own scratch, which this count does not read (`rows_are_steps_<set>` holds those of a
+//!   verify's width to the gemv steps bit for bit). The quad launches (`ArmSites::quad`, one launch for a layer's q, output
+//!   gate, k and v at one column, each counted in `gemv` too) are exact: `steps` holds one per layer whose four are NVFP4 (the
+//!   description's tensor types) at every position, `pass_seat` and `rows` one per such layer at every tail step, the
+//!   wide-arm walks none.
+//! - `rows_are_steps_<set>`: the prompt as passes of [`VERIFY_ROWS`] rows, a verify's width (each attention projection a
+//!   column of the gemv, as the step's), against the steps walk: every tap row bit for bit, the logits within [`WALK_BAND`].
+//!   Every walk clause runs on the twin (`set_rows_exact` on, the dense block's sites the step's gemv).
+//! - `taps_<set>_rows_served`, `logits_<set>_rows_served`, `served_rows_are_steps_<set>` (and `gguf_served_rows_are_steps_<set>`):
+//!   the same passes as served (`set_rows_exact` off), the dense block on its wide arm where `rows_wide` takes it (the
+//!   folder's NVFP4 sites on a native FP4 build): held to the oracle within [`SERVED_TAP_BAND`] and [`SERVED_LOGITS_BAND`],
+//!   and to the steps within [`SERVED_BAND`] with every row of the last layer's output moved; where the arm is not taken
+//!   (the GGUF cut's Q4_K at a verify's width), to the steps bit for bit. The argmax agreement with the steps is printed.
 //! - `graph_is_eager`: the captured step (the graph the seat and the timed row replay, taps off) from position 0 over set a's ids,
 //!   each position's logits row against the eager walk's within [`WALK_BAND`], the graph's node count printed.
 //! - `graph_census`: that graph's launches counted by entry against what the description's tensor types give a one-row step:
@@ -53,13 +63,14 @@
 //!   every layer, the head), `rms_norm_narrow` two a layer and the embedding's and the head's, `gated_join_narrow` two a layer,
 //!   and none of the entries they replace (`rms_norm`, `gated_join`, `nvfp4_gemv`, `swiglu`): a condition that stops a route from
 //!   firing leaves every value and every other clause as it was and is read here.
-//! - `gguf_taps_<set>_<walk>`, `gguf_pass_is_steps_<set>`: the GGUF cut's taps of layers 0 to 3 (set a: the embedding norm and
-//!   every tap of the six the body keeps; sets b, c and d: each layer's output; d at its one step, position 2,199, past the
-//!   window's reach of the BOS) within [`GGUF_TAP_BAND`] of the node dumps' rows, and the pass against the steps. The cut's
-//!   `result_output` is the four-layer head's: no frozen set holds it. As on the folder, `gguf_pass_is_steps_<set>` holds the
-//!   pass to the wide-arm steps, `gguf_narrow_is_wide_<set>` the seat's steps to them within [`GGUF_NARROW_BAND`] on the same terms
-//!   as the folder's clause (gemv arm held, no row the same past the first attention site), and `gguf_arm_sites_<set>` the launches by
-//!   arm as `arm_sites_<set>` reads them, with no quad launch on any walk (the quad entry is NVFP4's, the cut's sites are Q4_K).
+//! - `gguf_taps_<set>_<walk>`, `gguf_pass_is_steps_<set>`, `gguf_rows_are_steps_<set>`: the GGUF cut's taps of layers 0 to 3
+//!   (set a: the embedding norm and every tap of the six the body keeps; sets b, c and d: each layer's output; d at its one
+//!   step, position 2,199, past the window's reach of the BOS) within [`GGUF_TAP_BAND`] of the node dumps' rows, the wide-arm
+//!   pass against the wide-arm steps, and passes of [`VERIFY_ROWS`] rows against the steps, each bit for bit. As on the folder,
+//!   `gguf_narrow_is_wide_<set>` holds the seat's steps to the wide-arm steps within [`GGUF_NARROW_BAND`] on the same terms as
+//!   the folder's clause (gemv arm held, no row the same past the first attention site), and `gguf_arm_sites_<set>` the launches
+//!   by arm as `arm_sites_<set>` reads them, with no quad launch on any walk (the quad entry is NVFP4's, the cut's sites are
+//!   Q4_K). The cut's `result_output` is the four-layer head's: no frozen set holds it.
 //! - `refusals`: an id past the vocabulary refused by name before any unit or step, an empty prompt, and the model steps after them.
 //! - `finite_and_fault_clean`: every row read (taps and logits, both models) is finite and the fault words clean.
 //!
@@ -90,8 +101,12 @@
 //!   the rows after it read the key that row wrote), the 515-deep cut refused by name.
 //! - the vocabulary check of `prompt_steps` removed: `refusals` red (`by steps named false with the model at position 0 false`)
 //!   and `finite_and_fault_clean` red (the stray id faulted the model).
+//! - the verify-width route off (`attention_h128.rs`, `Scratch::narrow_takes` true at one row only, the rule before it): every
+//!   `rows_are_steps_*` red, 80/1000 (a) to 4/50 (e) tap rows bit for bit, worst 2.426e-2 to 2.800e-2 against 1e-6, and every
+//!   `gguf_rows_are_steps_*` red, 32/400 (a) to 2/25 (d), worst 1.047e-2 to 1.769e-2; every other clause green.
 //! - the pass walk's rows scaled by 1 + 3e-6 in this gate: `pass_is_steps_*`, `gguf_pass_is_steps_*`, `wrap_pass_is_steps` red
-//!   (worst 3.016e-6 against 1e-6; the band before the re-pin, 1e-5, passed it).
+//!   (worst 3.016e-6 against 1e-6; the band before the re-pin, 1e-5, passed it); scaled in `walk_distance`, every walk
+//!   comparison: those and every `rows_are_steps_*` and `gguf_rows_are_steps_*` red, 19 clauses, every other one green.
 //! - the top logit of every row lowered by 1.2 in this gate: `logits_*` red (`worst max-abs 1.250e0`, on the rows the margin
 //!   decides; the argmax of those rows itself stays equal at that size) and `graph_is_eager` (the graph's rows are not lowered).
 //! - the narrow arm (`attention_h128.rs`; one temporary build of the gate, the variant picked by an environment variable and the hook
@@ -132,9 +147,9 @@ mod gate {
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::{GateError, RefManifest, data_dir, ref_tensor_logical_in, verdict};
     use bloomery_gpu_glimmer::{
-        GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, Tap, TapKind, attach_pass,
+        GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, Tap, TapKind, VERIFY_ROWS, attach_pass,
         attention_narrow_held, attention_take_arm_sites, prefill_inputs, prompt, prompt_steps,
-        set_attention_narrow, set_taps, take_taps,
+        rows_wide, set_attention_narrow, set_rows_exact, set_taps, take_taps,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -241,6 +256,32 @@ mod gate {
     /// band is a re-pin on a fresh reading with those numbers.
     const GGUF_NARROW_BAND: f64 = 2.5e-2;
 
+    /// The distance of the served rows (the prompt as passes of a verify's rows, `set_rows_exact` off: the dense block on its
+    /// wide arm where `rows_wide` takes it) from the seat's steps, taps and logits. PIN(2026-12-19): [measured, the round's
+    /// run, the folder's NVFP4 sites on the native FP4 product] worst 8.425e-2 (set a), 1.064e-1 (b), 9.489e-2 (c), 1.209e-1
+    /// (d), 1.031e-1 (e); the band is 1.8e-1, 1.49 times the worst. [derived] The served block reads its activation as NVFP4
+    /// (e2m1 under one e4m3 scale a 16): a block's relative rounding is about 1e-1 of its norm, so each layer's MLP output
+    /// moves by about that much and the taps past it read 1e-1. The rows' defects the band does not see (a dropped window
+    /// reads 4.444e-2) lie in the code the twin shares, and the twin is held to the oracle and to the steps bit for bit
+    /// (`rows_are_steps_<set>`); the band holds the served block's own defects, [measured, FAIL-first 2026-12-19] gate and
+    /// up swapped in the wide arm read 2.337e1 (set b) to 4.124e1 (set d), 130 times the band at least, and every served
+    /// clause red with the twin's green; the arm never taken leaves the rows the steps' bit for bit, which the clause
+    /// refuses. A load whose sites' GEMM is not the native FP4 product (the GGUF cut's Q4_K) takes the gemv at a
+    /// verify's rows, and its served rows are held to the steps bit for bit.
+    const SERVED_BAND: f64 = 1.8e-1;
+
+    /// The served rows' tap distance from the oracle (folder). PIN(2026-12-19): [measured] worst 8.216e-2 (a), 8.881e-2 (b),
+    /// 9.462e-2 (c), 1.217e-1 (d), 1.003e-1 (e), the band 1.8e-1 as [`SERVED_BAND`] (the served rows' own rounding, which
+    /// the steps' bands do not hold).
+    const SERVED_TAP_BAND: f64 = 1.8e-1;
+
+    /// The served rows' logits distance from the oracle (folder). PIN(2026-12-19): [measured] worst 5.030e-2 (a), 4.099e-2
+    /// (b), 5.753e-2 (c), 3.057e-2 (d), 4.307e-2 (e); the band 8.5e-2, 1.48 times the worst. The rows the oracle decides by
+    /// more than [`ARGMAX_MARGIN`] keep their argmax (2, 4, 5, 0, 0 of them [measured]), held as for every walk; the bound
+    /// `2 · max-abs < margin` that proves it for the steps is not one the served rounding keeps (max-abs 3.558e-1 to
+    /// 5.366e-1 [measured]), so it is not held here.
+    const SERVED_LOGITS_BAND: f64 = 8.5e-2;
+
     /// The ids of the wrap clause: set d's 2,208 repeated to this many, past a 2,048-key window ring's physical rows.
     const WRAP_IDS: usize = 3000;
 
@@ -332,6 +373,8 @@ mod gate {
     enum Walk {
         Steps,
         Pass,
+        /// The prompt as passes of [`VERIFY_ROWS`] rows, a verify's width, then steps.
+        Rows,
     }
 
     impl Walk {
@@ -339,6 +382,7 @@ mod gate {
             match self {
                 Walk::Steps => "steps",
                 Walk::Pass => "pass",
+                Walk::Rows => "rows",
             }
         }
     }
@@ -441,6 +485,8 @@ mod gate {
         let plan = inputs.plan(&machine, CTX as u64, &place)?;
         let mut m = GlimmerBody::open_placed(file, &plan, &inputs, 0, levers.host())?;
         attach_pass(&mut m, &inputs)?;
+        // Every walk clause holds a unit's rows to the step's arms; the served walk turns the wide arms on for itself.
+        set_rows_exact(&mut m, true)?;
         Ok((m, inputs))
     }
 
@@ -503,6 +549,16 @@ mod gate {
             }
             Walk::Pass => {
                 prompt(m, &ids[..prompt_len])?;
+                row(m)?;
+                for &id in &ids[prompt_len..] {
+                    m.step(&[id])?;
+                    row(m)?;
+                }
+            }
+            Walk::Rows => {
+                for chunk in ids[..prompt_len].chunks(VERIFY_ROWS) {
+                    prompt(m, chunk)?;
+                }
                 row(m)?;
                 for &id in &ids[prompt_len..] {
                     m.step(&[id])?;
@@ -938,17 +994,27 @@ mod gate {
                 layers.len()
             };
             let name = set.strip_prefix("ref_glimmer_").unwrap_or(set);
-            // Three walks: the seat's steps (the one-row attention projections on the gemv), the pass, and the steps with the
-            // wide arm. The first two are held to the oracle; the pass to the wide-arm steps bit for bit, as on the folder.
+            // Five walks: the seat's steps (the one-row attention projections on the gemv) and pass, the wide-arm steps and
+            // pass, and the seat's passes of a verify's rows. The seat's steps and pass are held to the oracle; the wide pass to
+            // the wide steps bit for bit, as on the folder; the verify-width passes to the seat's steps bit for bit.
+            // A sixth, the seat's passes of a verify's rows as served (`set_rows_exact` off), held to the steps.
             let mut walks = Vec::new();
             let mut arms = Vec::new();
-            for (walk, narrow) in [
-                (Walk::Steps, true),
-                (Walk::Pass, true),
-                (Walk::Steps, false),
+            let mut served_wide = false;
+            for (walk, narrow, exact) in [
+                (Walk::Steps, true, true),
+                (Walk::Pass, true, true),
+                (Walk::Steps, false, true),
+                (Walk::Pass, false, true),
+                (Walk::Rows, true, true),
+                (Walk::Rows, true, false),
             ] {
                 g.set_mode(StepMode::Eager);
                 set_attention_narrow(g, narrow)?;
+                set_rows_exact(g, exact)?;
+                if !exact {
+                    served_wide = rows_wide(g, VERIFY_ROWS)? && ids.len() > 1;
+                }
                 attention_take_arm_sites(g)?;
                 let fed = feed(
                     g,
@@ -959,6 +1025,10 @@ mod gate {
                     (vocab, hidden),
                 )?;
                 arms.push(attention_take_arm_sites(g)?);
+                if !narrow || walk == Walk::Rows {
+                    walks.push(fed);
+                    continue;
+                }
                 let worst = tap_distances(
                     &fed.taps,
                     &man,
@@ -966,10 +1036,6 @@ mod gate {
                     hidden,
                     false,
                 )?;
-                if !narrow {
-                    walks.push(fed);
-                    continue;
-                }
                 let (tap, (dist, pos)) = worst
                     .iter()
                     .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
@@ -993,43 +1059,49 @@ mod gate {
                 walks.push(fed);
             }
             set_attention_narrow(g, true)?;
+            set_rows_exact(g, true)?;
             let held = attention_narrow_held(g)?;
-            let (on, pass_arms, off) = (arms[0], arms[1], arms[2]);
+            let (on, pass_arms, off, wide_pass_arms) = (arms[0], arms[1], arms[2], arms[3]);
+            let quad: u64 = arms.iter().map(|a| a.quad).sum();
             check(
                 ok,
                 &format!("gguf_arm_sites_{name}"),
                 &format!(
-                    "steps {} gemv {} wide, pass {} gemv {} wide, steps_wide {} gemv {} wide, quad launches {}/{}/{} \
-                     (want 0: the quad launch is NVFP4's)",
+                    "steps {} gemv {} wide, pass {} gemv {} wide, steps_wide {} gemv {} wide, pass_wide {} gemv {} wide, \
+                     quad launches {} over the six walks (want 0: the quad launch is NVFP4's)",
                     on.gemv,
                     on.wide,
                     pass_arms.gemv,
                     pass_arms.wide,
                     off.gemv,
                     off.wide,
-                    on.quad,
-                    pass_arms.quad,
-                    off.quad
+                    wide_pass_arms.gemv,
+                    wide_pass_arms.wide,
+                    quad,
                 ),
                 on.gemv > 0
                     && on.wide == 0
                     && pass_arms.gemv == 0
                     && off.gemv == 0
                     && off.wide > 0
-                    && on.quad + pass_arms.quad + off.quad == 0,
+                    && wide_pass_arms.gemv == 0
+                    && quad == 0,
             );
-            let (steps, pass, wide) = (&walks[0], &walks[1], &walks[2]);
-            let (worst, same, total) = walk_distance(wide, pass);
+            let (steps, wide_steps, wide_pass, rows) = (&walks[0], &walks[2], &walks[3], &walks[4]);
+            // The seat's pass runs a unit of up to a verify's rows on the gemv, so it is held to the oracle and the wide pass,
+            // the wide arm end to end, to the wide steps.
+            let (worst, same, total) = walk_distance(wide_steps, wide_pass);
             check(
                 ok,
                 &format!("gguf_pass_is_steps_{name}"),
                 &format!(
-                    "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} (band {WALK_BAND:.0e})"
+                    "{same}/{total} tap rows bit for bit (both walks the wide arm), worst distance {worst:.3e} (band \
+                     {WALK_BAND:.0e})"
                 ),
-                total > 0 && wide.taps.len() == pass.taps.len() && worst < WALK_BAND,
+                total > 0 && wide_steps.taps.len() == wide_pass.taps.len() && worst < WALK_BAND,
             );
-            let (worst, same, total) = walk_distance(steps, wide);
-            let by_tap = tap_walk(steps, wide);
+            let (worst, same, total) = walk_distance(steps, wide_steps);
+            let by_tap = tap_walk(steps, wide_steps);
             let unmoved = unmoved_after_first_site(&by_tap);
             for (n, t) in &by_tap {
                 println!(
@@ -1045,13 +1117,68 @@ mod gate {
                      {worst:.3e} (band {GGUF_NARROW_BAND:.1e}), gemv arm held {held}"
                 ),
                 held && total > 0
-                    && steps.taps.len() == wide.taps.len()
+                    && steps.taps.len() == wide_steps.taps.len()
                     && unmoved == 0
                     && worst > 0.0
                     && worst < GGUF_NARROW_BAND,
             );
+            let (worst, same, total) = walk_distance(steps, rows);
+            check(
+                ok,
+                &format!("gguf_rows_are_steps_{name}"),
+                &format!(
+                    "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} with the logits (band \
+                     {WALK_BAND:.0e})"
+                ),
+                total > 0
+                    && steps.taps.len() == rows.taps.len()
+                    && same == total
+                    && worst < WALK_BAND,
+            );
+            served_clause(
+                ok,
+                &format!("gguf_served_rows_are_steps_{name}"),
+                (steps, &walks[5]),
+                served_wide,
+            );
         }
         Ok(())
+    }
+
+    /// The served rows against the seat's steps: where a unit took the wide arm (`wide`), within [`SERVED_BAND`] (taps and
+    /// logits, relative L2 of a row) with no row of the last layer's output bit for bit, the proof the arm ran (every row's
+    /// last layer reads a moved row); else bit for bit. The logits rows' argmax agreement is printed.
+    fn served_clause(ok: &mut bool, name: &str, (steps, served): (&Fed, &Fed), wide: bool) {
+        let (worst, same, total) = walk_distance(steps, served);
+        let by_tap = tap_walk(steps, served);
+        let last = by_tap
+            .iter()
+            .filter_map(|(n, t)| Some((n.strip_prefix("l_out-")?.parse::<usize>().ok()?, t)))
+            .max_by_key(|(l, _)| *l)
+            .map(|(_, t)| t);
+        let unmoved = last.map_or(usize::MAX, |t| t.same);
+        let agree = steps
+            .logits
+            .iter()
+            .zip(&served.logits)
+            .filter(|(a, b)| argmax(a) == argmax(b))
+            .count();
+        check(
+            ok,
+            name,
+            &format!(
+                "{same}/{total} tap rows bit for bit, {unmoved} of them the last layer's output, worst distance {worst:.3e} \
+                 with the logits (band {SERVED_BAND:.1e}), argmax agrees {agree}/{} rows, the wide arm taken {wide}",
+                steps.logits.len()
+            ),
+            total > 0
+                && steps.taps.len() == served.taps.len()
+                && if wide {
+                    unmoved == 0 && worst > 0.0 && worst < SERVED_BAND
+                } else {
+                    same == total && worst < WALK_BAND
+                },
+        );
     }
 
     pub fn run() -> Result<(), GateError> {
@@ -1094,22 +1221,30 @@ mod gate {
                     format!("{set}: {} ids, the sequence has {}", ids.len(), seq.tokens).into(),
                 );
             }
-            // Four walks: `steps` (the one-row attention projections on the gemv), `steps_wide` (the same steps on the wide arm),
-            // `pass_seat` (the prompt as units, then the tail by steps on the gemv: the mix the seat serves) and `pass_wide` (the
-            // same pass with the tail on the wide arm: the wide arm's walk end to end, the exact twin of `steps_wide`). The two
-            // walks that run gemv steps are held to the oracle within the narrow bands (`pass_seat` is the same noise as `steps`
-            // from the pass's last row on, which the narrow bands' derivation covers), the two wide-arm walks within the
-            // original ones, `pass_wide` to `steps_wide` bit for bit, `steps` to `steps_wide` within NARROW_BAND.
+            // Five walks: `steps` (the one-row attention projections on the gemv), `steps_wide` (the same steps on the wide arm),
+            // `pass_seat` (the prompt as units, a unit of up to a verify's rows on the gemv, then the tail by steps on the gemv:
+            // the mix the seat serves), `pass_wide` (the same pass with every unit and the tail on the wide arm: the wide arm's
+            // walk end to end, the exact twin of `steps_wide`) and `rows` (the prompt as passes of a verify's rows, every unit
+            // on the gemv, then the tail by steps on the gemv). The walks that run the gemv are held to the oracle within the
+            // narrow bands (`pass_seat` is the same noise as `steps` from the pass's last row on, which the narrow bands'
+            // derivation covers), the two wide-arm walks within the original ones, `pass_wide` to `steps_wide` bit for bit,
+            // `steps` to `steps_wide` within NARROW_BAND, `rows` to `steps` bit for bit.
+            // A sixth, `rows_served`: `rows` as served (`set_rows_exact` off), held to the oracle by its own bands and to the
+            // steps ([`served_clause`]).
             let mut walks = Vec::new();
             let mut arms = Vec::new();
-            for (walk, narrow) in [
-                (Walk::Steps, true),
-                (Walk::Steps, false),
-                (Walk::Pass, true),
-                (Walk::Pass, false),
+            let mut served_wide = false;
+            for (walk, narrow, exact) in [
+                (Walk::Steps, true, true),
+                (Walk::Steps, false, true),
+                (Walk::Pass, true, true),
+                (Walk::Pass, false, true),
+                (Walk::Rows, true, true),
+                (Walk::Rows, true, false),
             ] {
                 m.set_mode(StepMode::Eager);
                 set_attention_narrow(&mut m, narrow)?;
+                set_rows_exact(&mut m, exact)?;
                 attention_take_arm_sites(&mut m)?;
                 let fed = feed(
                     &mut m,
@@ -1120,16 +1255,22 @@ mod gate {
                     (vocab, hidden),
                 )?;
                 arms.push(attention_take_arm_sites(&mut m)?);
-                let (tap_band, logits_band) = if narrow {
-                    (TAP_BAND_NARROW, LOGITS_BAND_NARROW)
-                } else {
-                    (TAP_BAND, LOGITS_BAND)
+                let (tap_band, logits_band) = match (narrow, exact) {
+                    (_, false) => (SERVED_TAP_BAND, SERVED_LOGITS_BAND),
+                    (true, true) => (TAP_BAND_NARROW, LOGITS_BAND_NARROW),
+                    (false, true) => (TAP_BAND, LOGITS_BAND),
                 };
-                let word = match (walk, narrow) {
-                    (Walk::Steps, true) => "steps",
-                    (Walk::Steps, false) => "steps_wide",
-                    (Walk::Pass, true) => "pass_seat",
-                    (Walk::Pass, false) => "pass_wide",
+                if !exact {
+                    served_wide = rows_wide(&m, VERIFY_ROWS)? && seq.prompt > 1;
+                }
+                let word = match (walk, narrow, exact) {
+                    (Walk::Rows, _, false) => "rows_served",
+                    (Walk::Steps, true, _) => "steps",
+                    (Walk::Steps, false, _) => "steps_wide",
+                    (Walk::Pass, true, _) => "pass_seat",
+                    (Walk::Pass, false, _) => "pass_wide",
+                    (Walk::Rows, true, _) => "rows",
+                    (Walk::Rows, false, _) => "rows_wide",
                 };
                 let worst = tap_distances(&fed.taps, &man, &|pos| seq.tap_row(pos), hidden, true)?;
                 let (name, (dist, pos)) = worst
@@ -1170,7 +1311,7 @@ mod gate {
                     ),
                     l.worst < logits_band
                         && l.decided_agree == l.decided
-                        && 2.0 * l.decided_maxabs < ARGMAX_MARGIN,
+                        && (!exact || 2.0 * l.decided_maxabs < ARGMAX_MARGIN),
                 );
                 if walk == Walk::Steps && narrow {
                     let (jd, at) = join_distance(&mut m, &inputs, &fed, &layers, hidden)?;
@@ -1184,11 +1325,12 @@ mod gate {
                 walks.push(fed);
             }
             set_attention_narrow(&mut m, true)?;
-            let (on, off, seat, twin) = (arms[0], arms[1], arms[2], arms[3]);
+            set_rows_exact(&mut m, true)?;
+            let (on, off, seat, twin, verify) = (arms[0], arms[1], arms[2], arms[3], arms[4]);
             let tail = ids.len() - seq.prompt;
             // The quad launch reads q, the output gate, k and v of a layer whose four are NVFP4 in one launch a one-row
             // step: `quad_layers` of them a step, the steps of each walk as many as its walk makes (every id of `steps`,
-            // the tail of `pass_seat`), none on the wide arm.
+            // the tail of `pass_seat` and of `rows`), none on the wide arm.
             let (steps_quad, seat_quad) = (
                 (ids.len() * quad_layers) as u64,
                 (tail * quad_layers) as u64,
@@ -1198,7 +1340,8 @@ mod gate {
                 &format!("arm_sites_{}", seq.name),
                 &format!(
                     "steps {} gemv {} wide {}/{steps_quad} quad, steps_wide {} gemv {} wide {} quad, pass_seat {} gemv {} wide \
-                     {}/{seat_quad} quad ({tail} tail steps), pass_wide {} gemv {} wide {} quad ({quad_layers} quad layers)",
+                     {}/{seat_quad} quad ({tail} tail steps), pass_wide {} gemv {} wide {} quad, rows {} gemv {} wide \
+                     {}/{seat_quad} quad ({quad_layers} quad layers)",
                     on.gemv,
                     on.wide,
                     on.quad,
@@ -1210,7 +1353,10 @@ mod gate {
                     seat.quad,
                     twin.gemv,
                     twin.wide,
-                    twin.quad
+                    twin.quad,
+                    verify.gemv,
+                    verify.wide,
+                    verify.quad,
                 ),
                 on.gemv > 0
                     && on.wide == 0
@@ -1219,9 +1365,12 @@ mod gate {
                     && seat.wide == 0
                     && (seat.gemv > 0) == (tail > 0)
                     && twin.gemv == 0
+                    && verify.wide == 0
+                    && (verify.gemv > 0) == (tail > 0)
                     && quad_layers > 0
                     && on.quad == steps_quad
                     && seat.quad == seat_quad
+                    && verify.quad == seat_quad
                     && off.quad == 0
                     && twin.quad == 0,
             );
@@ -1257,6 +1406,26 @@ mod gate {
                     && unmoved == 0
                     && worst > 0.0
                     && worst < NARROW_BAND,
+            );
+            let rows = &walks[4];
+            let (worst, same, total) = walk_distance(steps, rows);
+            check(
+                &mut ok,
+                &format!("rows_are_steps_{}", seq.name),
+                &format!(
+                    "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} with the logits (band \
+                     {WALK_BAND:.0e})"
+                ),
+                total > 0
+                    && steps.taps.len() == rows.taps.len()
+                    && same == total
+                    && worst < WALK_BAND,
+            );
+            served_clause(
+                &mut ok,
+                &format!("served_rows_are_steps_{}", seq.name),
+                (steps, &walks[5]),
+                served_wide,
             );
         }
         // The wrap clause: ids past the ring's physical rows, the pass against the steps at the last row. It compares the two

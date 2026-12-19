@@ -107,6 +107,15 @@ impl GemmAct32 {
         Self::with_planes(stream, cols, k, true)
     }
 
+    /// The device bytes [`GemmAct32::new`] allocates for `cols` columns of `k` values: per 64-value
+    /// step of a column 16 quant words, and a scale and a sum for each of its two blocks of 32. A
+    /// plan's count before the scratch is made.
+    #[must_use]
+    pub const fn bytes_at(cols: usize, k: usize) -> usize {
+        cols * k.div_ceil(GEMM32_STEP)
+            * (16 * size_of::<u32>() + 2 * size_of::<f32>() + 2 * size_of::<i32>())
+    }
+
     /// [`GemmAct32::new`]'s scratch, its Q8 planes empty unless `q8` (a Q8
     /// reader and a launch that stores them are then refused by name).
     pub(crate) fn with_planes(

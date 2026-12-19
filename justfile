@@ -5027,6 +5027,14 @@ gate-gpu-glimmer-body:
     BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glimmer --release --bin gate_glimmer_body && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glimmer_body'
 # --- end glimmer-body ---
 
+# --- glimmer-dflash (round g5) ---------------------------------------------------------------------------------------------------------
+# Muse Glimmer's verify of 8 rows behind the session (gate_glimmer_dflash's doc): on the NVFP4 fixture cut, a replay draft that
+# proposes the plain run's own ids (one wrong every third pass) decodes the plain run's ids. Meta's DFlash2 draft beside the Q4_K
+# target is the real tier's: `gate_glimmer_dflash --target <gguf> --draft <dflash gguf> --prompt-ids <file>`.
+gate-gpu-glimmer-dflash:
+    BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-dflash && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glimmer --release --bin gate_glimmer_dflash && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glimmer_dflash'
+# --- end glimmer-dflash ---
+
 # --- ergo-serve (round ergoserve) ---
 # The ergo seat of bloomery-serve on the fixture's GGUF twin (gate_ergo_serve's doc): the seat serves one sequence on one card and
 # feeds its prompt through the body's batched pass. `--plan` names the default context and prices the pass (`prompt_pass`), and

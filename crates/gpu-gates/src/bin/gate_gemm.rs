@@ -3949,7 +3949,14 @@ mod gate {
         /// `shgu` (640 × 2560) and down `shdown` (2560 × 640); a hyper-connection
         /// mix's down `hcdown` (320 × 10240) and up `hcup` (10240 × 320). Each at
         /// T ∈ {16, 512, 2048} columns: a unit just past the gemv's eight
-        /// columns and the prompt's two ubatch sizes. Then K 2560 stacks around
+        /// columns and the prompt's two ubatch sizes. A DFlash2 draft layer's
+        /// projections at Muse Glimmer's width (hidden 6656, 32 query and 8 key
+        /// heads of 128, FFN 19968): `dfq` (4096 × 6656), `dfkv` (1024 × 6656),
+        /// `dfo` (6656 × 4096), `dfgu` (19968 × 6656) and `dfdown` (6656 ×
+        /// 19968), at T ∈ {8, 16} (the draft's block is 16 rows), each beside
+        /// the row kernel the draft runs today over the same planes and f32
+        /// columns (`gemv_q8_0_<label>_t<T>`, `enqueue_q8_0_gemv_wide`: two
+        /// launches of eight columns at T 16). Then K 2560 stacks around
         /// one resident-block wave read from the loaded slab entry, a block per
         /// 128-row slab and tile: at T 16 (one tile) one block under (`wavem1`),
         /// one wave (`wave`) and one block over (`wavep1`); at T 65 (two tiles,
@@ -3963,6 +3970,7 @@ mod gate {
                 Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
                 GemmRoute,
             };
+            use bloomery_gpu::q8f32::{GemvOut, Q8_0GemvMcolArgs};
             let stream = gpu.stream();
             let mut ran = false;
             let sink = gpu.unlabelled_sink();
@@ -3982,6 +3990,11 @@ mod gate {
                 ("shdown", 2560, 640, &[16, 512, 2048]),
                 ("hcdown", 320, 10240, &[16, 512, 2048]),
                 ("hcup", 10240, 320, &[16, 512, 2048]),
+                ("dfq", 4096, 6656, &[8, 16]),
+                ("dfkv", 1024, 6656, &[8, 16]),
+                ("dfo", 6656, 4096, &[8, 16]),
+                ("dfgu", 19968, 6656, &[8, 16]),
+                ("dfdown", 6656, 19968, &[8, 16]),
                 ("wavem1", 128 * (wave - 1), 2560, &[16]),
                 ("wave", 128 * wave, 2560, &[16]),
                 ("wavep1", 128 * (wave + 1), 2560, &[16]),
@@ -3990,7 +4003,11 @@ mod gate {
                 ("wave2p", 128 * (wave2 + 1), 2560, &[65]),
             ] {
                 let prefix = format!("gemm_q8_0p_{label}_t");
-                if only.is_some_and(|o| !o.starts_with(&prefix)) {
+                let row_prefix = format!("gemv_q8_0_{label}_t");
+                let draft = label.starts_with("df");
+                if only.is_some_and(|o| {
+                    !o.starts_with(&prefix) && !(draft && o.starts_with(&row_prefix))
+                }) {
                     continue;
                 }
                 let kb = k / 32;
@@ -4005,6 +4022,33 @@ mod gate {
                 let d = DeviceTensor::<u16>::upload(stream, &d_bits, rows, kb)?;
                 for &t in ts {
                     let op = format!("{prefix}{t}");
+                    let row_op = format!("{row_prefix}{t}");
+                    if draft && only.is_none_or(|o| o == row_op) {
+                        ran = true;
+                        let xs = DeviceBuffer::<f32>::from_host(stream, &fill_pattern_f32(t * k))?;
+                        let mut y = DeviceBuffer::<f32>::zeroed(stream, t * rows)?;
+                        let mut enq = |s: &CudaStream| {
+                            gpu.q8f32().enqueue_q8_0_gemv_wide(
+                                s,
+                                Q8_0GemvMcolArgs {
+                                    qs: &qs,
+                                    d: &d,
+                                    x: &xs,
+                                    m: t,
+                                    out: GemvOut::TokenMajor,
+                                    y: &mut y,
+                                },
+                            )
+                        };
+                        let e = burst(stream, &mut enq)?;
+                        let g = gpu.capture(|s| (0..N).try_for_each(|_| enq(s)))?;
+                        let r = replay(stream, &g)?;
+                        // The planes once a launch, the f32 columns and the outputs.
+                        let launches = t.div_ceil(8);
+                        let bytes =
+                            (launches * rows * (k + 2 * kb) + 4 * t * k + 4 * t * rows) as u64;
+                        print_arm(&row_op, rows, bytes, g.node_count(), e, r);
+                    }
                     if only.is_some_and(|o| o != op) {
                         continue;
                     }

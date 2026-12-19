@@ -61,18 +61,37 @@ pub struct Head128Scratch {
 }
 
 impl Head128Scratch {
-    /// The two q8_1 columns of the one-row gemv arm: the normed rows (`hidden` values) every q, k, v and gate gemv reads, and the
-    /// output projection's input (`query` values), [`try_q8_act_bytes`] of one column each. [`Head128Scratch::bytes`] counts
-    /// neither: only a scratch of one row whose layers have a projection with a gemv, at widths of whole 256-value
-    /// super-blocks, holds them, and the card kernel crate (`attention_h128::Scratch::planned_bytes`) adds them where it does.
+    /// The gemv arm of `cols` columns (0 for a scratch that holds none): for each walk width `m` in `1..=cols` the q8_1
+    /// columns of the normed rows (`hidden` values) every q, k, v and gate gemv reads and of the output projection's input
+    /// (`query` values), [`try_q8_act_bytes`] of `m` columns each; and the f32 staging a row-major gemv writes before its
+    /// token-major copy, the widest projection's rows (`hidden`, `query` or `key_value`) at `cols` columns, one value where
+    /// `cols` is 1 (no copy runs). [`Head128Scratch::bytes`] counts none of it: only a scratch whose layers have a
+    /// projection with a gemv, at widths of whole 256-value super-blocks, holds it, and the card kernel crate
+    /// (`attention_h128::Scratch::planned_bytes`) adds it where it does, at the scratch's rows or the gemv's eight
+    /// columns, whichever is fewer.
     #[must_use]
-    pub fn narrow_bytes(self) -> Option<u64> {
-        try_q8_act_bytes(1, self.hidden)?.checked_add(try_q8_act_bytes(1, self.query)?)
+    pub fn narrow_bytes(self, cols: u64) -> Option<u64> {
+        if cols == 0 {
+            return Some(0);
+        }
+        let mut bytes = 0u64;
+        for m in 1..=cols {
+            bytes = bytes
+                .checked_add(try_q8_act_bytes(m, self.hidden)?)?
+                .checked_add(try_q8_act_bytes(m, self.query)?)?;
+        }
+        let widest = self.hidden.max(self.query).max(self.key_value);
+        let stage = if cols > 1 {
+            widest.checked_mul(cols)?
+        } else {
+            1
+        };
+        bytes.checked_add(stage.checked_mul(4)?)
     }
 
     /// Checked bytes for Q/K/V, normalized/residual rows, attention/partials, the output gate's
-    /// two rows when the layers have one, selected wide forms and the one-matrix route table; not the one-row gemv arm's two
-    /// columns ([`Head128Scratch::narrow_bytes`]).
+    /// two rows when the layers have one, selected wide forms and the one-matrix route table; not the gemv arm
+    /// ([`Head128Scratch::narrow_bytes`]).
     #[must_use]
     pub fn bytes(self, rows: u64) -> Option<u64> {
         let partial = self.heads.checked_mul(self.segments)?.checked_mul(130)?;
@@ -96,12 +115,14 @@ impl Head128Scratch {
 mod tests {
     use super::*;
 
-    /// Glimmer's widths (hidden 6,656; 32 query heads of 128 values): the gemv arm's two columns are the q8_1 planes of 6,656
-    /// and of 4,096 values, 21,520 and 12,928 bytes [derived: n_sb = 26 and 16 super-blocks; the q3 and q6 planes
-    /// 512 * ceil(n_sb / 2) each, the q4 plane 1,024 * ceil(n_sb / 4), the sums 32 * n_sb and the scales 8 * n_sb]. Mutant:
-    /// `narrow_bytes` over the normed rows' column alone (21,520).
+    /// Glimmer's widths (hidden 6,656; 32 query heads of 128 values): a one-column arm is the q8_1 planes of 6,656 and of
+    /// 4,096 values, 21,520 and 12,928 bytes [derived: n_sb = 26 and 16 super-blocks; the q3 and q6 planes
+    /// 512 * ceil(n_sb / 2) each, the q4 plane 1,024 * ceil(n_sb / 4), the sums 32 * n_sb and the scales 8 * n_sb], and the
+    /// one staging value; an arm of eight columns holds the forms of 1 to 8 columns (36 columns of each width) and the
+    /// staging of the widest projection (6,656 values) at eight columns. Mutants: `narrow_bytes` over the normed rows'
+    /// column alone (21,520 + 4), over the eight-column form alone (8 * 34,448 + 212,992), without the staging.
     #[test]
-    fn the_gemv_arms_two_columns_are_the_q8_1_planes_of_the_two_widths() {
+    fn the_gemv_arm_counts_each_walk_widths_columns_and_the_staging() {
         let glimmer = Head128Scratch {
             hidden: 6656,
             query: 32 * 128,
@@ -120,7 +141,10 @@ mod tests {
         };
         assert_eq!(try_q8_act_bytes(1, 6656), Some(21_520));
         assert_eq!(try_q8_act_bytes(1, 4096), Some(12_928));
-        assert_eq!(glimmer.narrow_bytes(), Some(34_448));
+        assert_eq!(glimmer.narrow_bytes(0), Some(0));
+        assert_eq!(glimmer.narrow_bytes(1), Some(34_448 + 4));
+        assert_eq!(glimmer.narrow_bytes(3), Some(6 * 34_448 + 6656 * 3 * 4));
+        assert_eq!(glimmer.narrow_bytes(8), Some(36 * 34_448 + 6656 * 8 * 4));
         // The q4 plane pads to a multiple of four super-blocks (26 -> 28 above), so the count is not linear in the width: at
         // 13,312 values (52 super-blocks) the three code planes are 13,312 bytes each, the sums 1,664 and the scales 416.
         let wider = Head128Scratch {
@@ -128,8 +152,8 @@ mod tests {
             ..glimmer
         };
         assert_eq!(
-            wider.narrow_bytes(),
-            Some(3 * 13_312 + 1_664 + 416 + 12_928)
+            wider.narrow_bytes(1),
+            Some(3 * 13_312 + 1_664 + 416 + 12_928 + 4)
         );
     }
 }

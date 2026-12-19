@@ -170,9 +170,11 @@ pub enum TapRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadMatrix {
     Q6K,
+    Q4K,
     Q8_0,
     Bf16,
     Mxfp8,
+    Nvfp4,
 }
 
 /// Where a draft's head reads the target's output matrix.
@@ -196,15 +198,20 @@ pub struct BaseHead {
 
 impl BaseHead {
     /// The head planned for `matrix` at `place`: a Q6_K matrix copied or in
-    /// place, a Q8_0 or BF16 matrix in place. A copy of a Q8_0 or BF16 matrix
-    /// is refused by name: the matrix is read where the target holds it, and
+    /// place, a Q4_K, Q8_0, BF16, MXFP8 or NVFP4 matrix in place. A copy of any of
+    /// those is refused by name: the matrix is read where the target holds it, and
     /// a copy would only take the draft's card its bytes.
     pub fn plan(matrix: HeadMatrix, place: HeadPlace) -> Result<BaseHead, DsparkError> {
         match (matrix, place) {
             (HeadMatrix::Q6K, _) | (_, HeadPlace::InPlace) => Ok(BaseHead { matrix, place }),
-            (HeadMatrix::Q8_0 | HeadMatrix::Bf16 | HeadMatrix::Mxfp8, HeadPlace::Copy) => {
-                Err(DsparkError::HeadCopy(matrix))
-            }
+            (
+                HeadMatrix::Q4K
+                | HeadMatrix::Q8_0
+                | HeadMatrix::Bf16
+                | HeadMatrix::Mxfp8
+                | HeadMatrix::Nvfp4,
+                HeadPlace::Copy,
+            ) => Err(DsparkError::HeadCopy(matrix)),
         }
     }
 
@@ -217,9 +224,11 @@ impl BaseHead {
         match (self.place, self.matrix) {
             (HeadPlace::InPlace, _) => 0,
             (HeadPlace::Copy, HeadMatrix::Q6K) => values / 256 * 210,
+            (HeadPlace::Copy, HeadMatrix::Q4K) => values / 256 * 144,
             (HeadPlace::Copy, HeadMatrix::Q8_0) => values / 32 * 34,
             (HeadPlace::Copy, HeadMatrix::Bf16) => values * 2,
             (HeadPlace::Copy, HeadMatrix::Mxfp8) => values + values / 32,
+            (HeadPlace::Copy, HeadMatrix::Nvfp4) => values / 2 + values / 16,
         }
     }
 }
@@ -923,7 +932,12 @@ mod tests {
     /// constant a scored id; a head on its own `markov_w2` folds nothing.
     #[test]
     fn the_target_head_is_planned_in_place_and_folded() {
-        for matrix in [HeadMatrix::Q6K, HeadMatrix::Q8_0, HeadMatrix::Bf16] {
+        for matrix in [
+            HeadMatrix::Q6K,
+            HeadMatrix::Q4K,
+            HeadMatrix::Q8_0,
+            HeadMatrix::Bf16,
+        ] {
             let base = BaseHead::plan(matrix, HeadPlace::InPlace);
             assert_eq!(
                 base,
@@ -938,7 +952,12 @@ mod tests {
             BaseHead::plan(HeadMatrix::Q6K, HeadPlace::Copy).map(|b| b.own_bytes(256, 4)),
             Ok(840)
         );
-        for matrix in [HeadMatrix::Q8_0, HeadMatrix::Bf16] {
+        for matrix in [
+            HeadMatrix::Q4K,
+            HeadMatrix::Q8_0,
+            HeadMatrix::Bf16,
+            HeadMatrix::Nvfp4,
+        ] {
             assert_eq!(
                 BaseHead::plan(matrix, HeadPlace::Copy),
                 Err(DsparkError::HeadCopy(matrix))

@@ -66,8 +66,11 @@ const WHAT: &str = "dspark::selector";
 pub const RANK: usize = 256;
 /// Candidates a row keeps: the width the kernels are built for.
 pub const TOP_K: usize = 16;
-/// The most block rows: the head's projection kernels take eight columns.
-pub const MAX_ROWS: usize = 8;
+/// The most block rows: a DFlash2 block of 16 (Muse Glimmer's draft), which the gate's gemv and
+/// the part launches take [`PART_ROWS`] rows at a time.
+pub const MAX_ROWS: usize = 16;
+/// Rows one part launch stages: the Q8_0 row kernel's columns, and the tile's rows.
+pub const PART_ROWS: usize = 8;
 /// Words of one scored row of the lattice buffer: the ids, then the scores
 /// of every candidate after each of [`TOP_K`] predecessors.
 pub const ROW_WORDS: usize = TOP_K + TOP_K * TOP_K;
@@ -81,8 +84,8 @@ const WARPS: usize = THREADS as usize / 32;
 /// a warp holds of them.
 const TILE: usize = 1024;
 const TILE_LANE: usize = TILE / 32;
-/// Floats of a part launch block's shared tile: [`TILE`] ids of every row.
-const TILE_FLOATS: usize = TILE * MAX_ROWS;
+/// Floats of a part launch block's shared tile: [`TILE`] ids of each of its [`PART_ROWS`] rows.
+const TILE_FLOATS: usize = TILE * PART_ROWS;
 /// Parts the merge holds: its threads' 16 entries each cover `MAX_PARTS ·
 /// TOP_K` candidates.
 const MAX_PARTS: usize = 256;
@@ -98,13 +101,21 @@ const SCALES: usize = RANK / 32;
 const PREDS: usize = TOP_K;
 const SCORE_LANE: usize = RANK / 32;
 
-const _: () = assert!(MAX_ROWS == 8 && TOP_K == 16 && RANK == 256 && THREADS == 256);
+const _: () = assert!(MAX_ROWS == 16 && PART_ROWS == 8 && TOP_K == 16 && RANK == 256);
+const _: () = assert!(THREADS == 256 && PART_ROWS == WARPS);
 const _: () = assert!(TILE.is_multiple_of(32) && MERGE_LANE == 16 && LISTS_LANE == 4);
 const _: () = assert!(SCORE_LANE * 32 == RANK && SCORE_LANE == 8 && ROW_WORDS == 272);
 
-/// The device ABI's launches of one block: the gate's gemv, the two top-k
-/// launches and the scoring launch.
+/// The device ABI's launches of a block of at most [`PART_ROWS`] rows: the gate's gemv, the two
+/// top-k launches and the scoring launch; a wider block adds a gemv and a part launch for each
+/// further [`PART_ROWS`] rows ([`launches`]).
 pub const LAUNCHES: usize = 4;
+
+/// The launches of a block of `m` rows: [`LAUNCHES`], and two more for each further [`PART_ROWS`].
+#[must_use]
+pub fn launches(m: usize) -> usize {
+    LAUNCHES + 2 * (m.div_ceil(PART_ROWS).max(1) - 1)
+}
 
 // ------------------------------------------------------------------ cores
 
@@ -120,13 +131,12 @@ fn code(word: u32, q: usize) -> f32 {
 mod selector_kernels {
     use super::*;
 
-    /// Part `blockIdx.x` of every row `1..m`: the 16 best of the [`TILE`] ids
-    /// `part · TILE ..`, written to slot `((c − 1) · n_parts + part) · 16` of
-    /// `cv` (their logits) and `ci` (their ids). The tile of all `m` rows is
-    /// staged in shared memory in the logits' layout `x[v · m + c]`, so the
-    /// block's loads are contiguous; warp `c` then reads its row's column
-    /// and runs the tournament. Warp 0 (the anchor's row) and the warps past
-    /// `m` take no part. A logit that is not finite raises
+    /// Part `blockIdx.x` of the rows `r0 .. r0 + PART_ROWS` of `1..m`: the 16 best of the [`TILE`]
+    /// ids `part · TILE ..`, written to slot `((c − 1) · n_parts + part) · 16` of `cv` (their
+    /// logits) and `ci` (their ids). The tile of the launch's rows is staged in shared memory in
+    /// the logits' layout `x[v · m + c]` (a block of at most [`PART_ROWS`] rows, `r0` 0, reads it
+    /// contiguously); warp `w` then reads row `r0 + w`'s column and runs the tournament. The
+    /// anchor's row 0 and the rows past `m` take no part. A logit that is not finite raises
     /// [`FaultSite::Logit`]; ids past `n` are −∞ entries.
     #[allow(
         clippy::too_many_arguments,
@@ -139,7 +149,8 @@ mod selector_kernels {
         block = (256, 1, 1),
         requires = (
             m >= 2,
-            m <= 8,
+            m <= 16,
+            r0 < m,
             n >= 16,
             n_parts >= 1,
             n_parts * 1024 >= n,
@@ -152,6 +163,7 @@ mod selector_kernels {
         x: &[f32],
         n: u32,
         m: u32,
+        r0: u32,
         n_parts: u32,
         fault: FaultSink,
         mut cv: DisjointSlice<f32>,
@@ -164,32 +176,35 @@ mod selector_kernels {
             return; // block-uniform, before any barrier
         }
         let tid = thread::threadIdx_x() as usize;
-        let (n, m) = (n as usize, m as usize);
+        let (n, m, r0) = (n as usize, m as usize, r0 as usize);
+        let rows = (m - r0).min(PART_ROWS);
         let base = part as usize * TILE;
         // SAFETY: TILE_V is this block's own shared allocation; the raw form
         // is the only way to reach it without a reference to a `static mut`.
         let tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut TILE_V) };
         let mut i = tid;
-        while i < TILE * m {
-            let valid = base + i / m < n;
+        while i < TILE * rows {
+            let (v_at, c) = (i / rows, r0 + i % rows);
+            let valid = base + v_at < n;
             let v = if valid {
-                // SAFETY: id = base + i / m < n, so id · m + i % m = base · m
-                // + i < n · m <= x.len() by the launch contract.
-                unsafe { *x.get_unchecked(base * m + i) }
+                // SAFETY: id = base + v_at < n and c < m, so id · m + c < n · m
+                // <= x.len() by the launch contract.
+                unsafe { *x.get_unchecked((base + v_at) * m + c) }
             } else {
                 f32::NEG_INFINITY
             };
             if valid && !v.is_finite() {
                 fault.raise(FaultSite::Logit);
             }
-            // SAFETY: i < TILE · m <= TILE_FLOATS; slot i is this thread's
+            // SAFETY: i < TILE · rows <= TILE_FLOATS; slot i is this thread's
             // alone (i is tid mod THREADS).
             unsafe { *tile.add(i) = v };
             i += THREADS as usize;
         }
         thread::sync_threads();
         let w = tid / 32;
-        if w == 0 || w >= m {
+        let row = r0 + w;
+        if row == 0 || w >= rows {
             return; // warp-uniform; no barrier follows
         }
         let lane = tid % 32;
@@ -198,16 +213,16 @@ mod selector_kernels {
         for j in 0..TILE_LANE {
             thread::__unroll_config::<0>();
             let local = lane + 32 * j;
-            // SAFETY: local < TILE and w < m, so local · m + w < TILE · m
-            // <= TILE_FLOATS, a slot written above and visible past the
+            // SAFETY: local < TILE and w < rows, so local · rows + w < TILE ·
+            // rows <= TILE_FLOATS, a slot written above and visible past the
             // barrier.
-            v[j] = unsafe { *tile.add(local * m + w) };
+            v[j] = unsafe { *tile.add(local * rows + w) };
             id[j] = (base + local) as u32;
         }
-        let at = ((w - 1) * n_parts as usize + part as usize) * TOP_K;
-        // SAFETY: at + TOP_K <= (m - 1) · n_parts · TOP_K <= cv.len(), ci.len()
-        // by the launch contract; the slots of (row w, this part) are this
-        // warp's alone.
+        let at = ((row - 1) * n_parts as usize + part as usize) * TOP_K;
+        // SAFETY: 1 <= row < m, so at + TOP_K <= (m - 1) · n_parts · TOP_K <=
+        // cv.len(), ci.len() by the launch contract; the slots of (row, this
+        // part) are this warp's alone.
         unsafe {
             warp_best::<TILE_LANE, TOP_K>(v, id, cv.as_mut_ptr().add(at), ci.as_mut_ptr().add(at))
         };
@@ -226,7 +241,7 @@ mod selector_kernels {
         block = (256, 1, 1),
         requires = (
             m >= 2,
-            m <= 8,
+            m <= 16,
             n_parts >= 1,
             n_parts <= 256,
             cv.len() >= (m - 1) * n_parts * 16,
@@ -327,7 +342,7 @@ mod selector_kernels {
         block = (256, 1, 1),
         requires = (
             m >= 2,
-            m <= 8,
+            m <= 16,
             gate.len() >= m * 256,
             unary.len() >= (m - 1) * 16,
             first.len() >= 1,
@@ -666,7 +681,7 @@ impl Selector {
             ));
         }
         let s = gpu.stream();
-        gpu.q8f32().enqueue_q8_0_gemv_mcol(
+        gpu.q8f32().enqueue_q8_0_gemv_wide(
             s,
             crate::q8f32::Q8_0GemvMcolArgs {
                 qs: &tail.hidden.qs,
@@ -682,21 +697,24 @@ impl Selector {
             launch_u32(WHAT, "m", m)?,
             launch_u32(WHAT, "n_parts", self.parts)?,
         );
-        let prep = self
-            .kernels
-            .module
-            .prepare_sel_topk_part(LaunchConfig1D::new(parts, THREADS, 0))?;
-        self.kernels.module.sel_topk_part(
-            s,
-            &prep,
-            logits,
-            n,
-            mm,
-            parts,
-            fault,
-            &mut self.cand_v,
-            &mut self.cand_i,
-        )?;
+        for r0 in (0..m).step_by(PART_ROWS) {
+            let prep = self
+                .kernels
+                .module
+                .prepare_sel_topk_part(LaunchConfig1D::new(parts, THREADS, 0))?;
+            self.kernels.module.sel_topk_part(
+                s,
+                &prep,
+                logits,
+                n,
+                mm,
+                launch_u32(WHAT, "r0", r0)?,
+                parts,
+                fault,
+                &mut self.cand_v,
+                &mut self.cand_i,
+            )?;
+        }
         let prep = self
             .kernels
             .module
@@ -967,6 +985,9 @@ mod tests {
             (1024, 8),
             (1025, 3),
             (2049, 7),
+            (3037, 16),
+            (1025, 9),
+            (2049, 13),
         ] {
             let case = format!("{n} ids, {m} rows");
             let t = Tables::new(n);
@@ -1076,13 +1097,21 @@ mod tests {
 
     /// A selector head runs end to end: its tokens are the host's walk over
     /// the card's own logits and gate, the probabilities the walk's softmax,
-    /// row 0 the anchor with no id.
+    /// row 0 the anchor with no id; at a block of 8 rows and at Muse
+    /// Glimmer's 16, whose projection and gate run as launches of eight.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_selector_head_returns_the_host_walk() {
+        for m in [8, MAX_ROWS] {
+            selector_head_walks(m);
+        }
+    }
+
+    /// [`hw_selector_head_returns_the_host_walk`] at blocks of `m` rows.
+    fn selector_head_walks(m: usize) {
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
         let stream = gpu.stream();
-        let (n, m) = (3037, 8);
+        let n = 3037;
         let t = Tables::new(n);
         let own = Table::new(n, HIDDEN, 44);
         let gain = vec![1.0f32; HIDDEN];
@@ -1131,7 +1160,10 @@ mod tests {
         }
         let mut head = Head::new(&gpu, w, HIDDEN, MAX_ROWS).expect("the head");
         assert_eq!(head.kind(), want);
-        assert_eq!(head.launches_of(m), Head::LOGIT_LAUNCHES + LAUNCHES);
+        assert_eq!(
+            head.launches_of(m),
+            Head::LOGIT_LAUNCHES + launches(m) + (m.div_ceil(PART_ROWS) - 1)
+        );
         let x: Vec<f32> = normed(m, 3);
         let xb = DeviceBuffer::from_host(stream, &x).expect("rows");
         let anchor = 123u32;

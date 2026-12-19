@@ -92,9 +92,17 @@ enum ContextIn {
 /// inputs from device addresses and stand from the layers' construction.
 pub trait DraftLayers {
     /// The most rows a block holds: the widest block these layers' scratch
-    /// takes. The owner records one block graph per row count in
-    /// `1..=MAX_ROWS`.
+    /// takes.
     const MAX_ROWS: usize;
+
+    /// The most rows a block of this load holds, at most
+    /// [`DraftLayers::MAX_ROWS`]: a load of narrower blocks than its type
+    /// takes sizes and captures only its own. The owner records one block
+    /// graph per row count in `1..=block_rows()` and sizes the head's rows
+    /// by it.
+    fn block_rows(&self) -> usize {
+        Self::MAX_ROWS
+    }
 
     /// The most context rows one append graph takes. The owner records one
     /// append graph per row count in `1..=APPEND_GROUP`; an append of more
@@ -196,6 +204,13 @@ pub enum TargetHead {
     /// The target's resident Q6_K matrix, read in place ([`InPlace`]): no
     /// copy, and none of its bytes the draft's.
     Q6KInPlace(InPlace),
+    /// The target's resident Q4_K matrix, read in place: the super-blocks'
+    /// words the K-quant gemv takes over the head's q8_1 rows.
+    Q4KInPlace(InPlace),
+    /// The target's resident NVFP4 matrix, read in place: its code and scale
+    /// planes (`DevWeight::Nvfp4`) and the tensor's scale, which the NVFP4
+    /// gemv takes over the head's q8_1 rows.
+    Nvfp4InPlace { qs: InPlace, e: InPlace, scale: f32 },
     /// Q8_0 rows in the form the row kernel takes, copied: refused by the
     /// plan.
     Q8_0(Q8Rows),
@@ -215,11 +230,31 @@ impl TargetHead {
         match self {
             TargetHead::Q6K(w) => Some(w),
             TargetHead::Q6KInPlace(p) => Some(&p.w),
-            TargetHead::Q8_0(_)
+            TargetHead::Q4KInPlace(_)
+            | TargetHead::Nvfp4InPlace { .. }
+            | TargetHead::Q8_0(_)
             | TargetHead::Q8_0InPlace { .. }
             | TargetHead::Bf16InPlace(_)
             | TargetHead::Mxfp8InPlace { .. } => None,
         }
+    }
+
+    /// The Q4_K words the head's row kernel reads in place; `None` for
+    /// another type.
+    pub(crate) fn q4k(&self) -> Option<&DeviceTensor<u32>> {
+        match self {
+            TargetHead::Q4KInPlace(p) => Some(&p.w),
+            _ => None,
+        }
+    }
+
+    /// Whether the projection reads the head's rows as q8_1 columns: a
+    /// K-quant matrix (Q6_K, Q4_K) or an NVFP4 one, whose gemv the quantizer
+    /// feeds.
+    pub(crate) fn reads_q8_1(&self) -> bool {
+        self.q6k().is_some()
+            || self.q4k().is_some()
+            || matches!(self, TargetHead::Nvfp4InPlace { .. })
     }
 
     /// The matrix's type and place, in the plan's terms.
@@ -228,6 +263,8 @@ impl TargetHead {
         let (matrix, place) = match self {
             TargetHead::Q6K(_) => (HeadMatrix::Q6K, HeadPlace::Copy),
             TargetHead::Q6KInPlace(_) => (HeadMatrix::Q6K, HeadPlace::InPlace),
+            TargetHead::Q4KInPlace(_) => (HeadMatrix::Q4K, HeadPlace::InPlace),
+            TargetHead::Nvfp4InPlace { .. } => (HeadMatrix::Nvfp4, HeadPlace::InPlace),
             TargetHead::Q8_0(_) => (HeadMatrix::Q8_0, HeadPlace::Copy),
             TargetHead::Q8_0InPlace { .. } => (HeadMatrix::Q8_0, HeadPlace::InPlace),
             TargetHead::Bf16InPlace(_) => (HeadMatrix::Bf16, HeadPlace::InPlace),
@@ -399,6 +436,10 @@ pub struct DsparkBody<L: DraftLayers> {
     /// A block's inputs: the id after which it runs at word 0, then under
     /// [`EmbedSource::OwnHost`] its `hidden`-wide embedded rows.
     block_in: Inbox,
+    /// The most block rows the head reads: rows `0 ..` the first drafting row
+    /// plus the widest proposal the load takes. A block of more rows runs
+    /// every row through the layers and the head over these alone.
+    head_rows: usize,
 }
 
 impl<L: DraftLayers> DsparkBody<L> {
@@ -425,7 +466,29 @@ impl<L: DraftLayers> DsparkBody<L> {
         head: HeadWeights,
         embed: EmbedSource,
     ) -> Result<DsparkBody<L>, GpuError> {
-        Self::build(gpu, shape, layers, ContextIn::Fc(fc), head, embed)
+        let widest = shape.ids_per_block();
+        Self::build(gpu, shape, layers, ContextIn::Fc(fc), head, embed, widest)
+    }
+
+    /// [`DsparkBody::new`] for proposals of at most `widest` ids (1..= the
+    /// block's ids): the head reads the block's rows up to the first drafting
+    /// row plus `widest`, its scratch and captures sized by them; the layers
+    /// still run every row of a block. A wider proposal is refused by name.
+    /// Load-time only.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "DsparkBody::new's arguments and the widest proposal (rust-quality R8)"
+    )]
+    pub fn new_proposing(
+        gpu: &Gpu,
+        shape: &DsparkShape,
+        layers: L,
+        fc: FcWeights,
+        head: HeadWeights,
+        embed: EmbedSource,
+        widest: usize,
+    ) -> Result<DsparkBody<L>, GpuError> {
+        Self::build(gpu, shape, layers, ContextIn::Fc(fc), head, embed, widest)
     }
 
     /// [`DsparkBody::new`] for a draft of a fused context ([`Context::Fuse`]):
@@ -447,9 +510,14 @@ impl<L: DraftLayers> DsparkBody<L> {
         };
         let k = FuseKernels::load(gpu.context())?;
         let context = ContextIn::Fuse { w: fuse, k, mixes };
-        Self::build(gpu, shape, layers, context, head, embed)
+        let widest = shape.ids_per_block();
+        Self::build(gpu, shape, layers, context, head, embed, widest)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the constructors' arguments and the widest proposal (rust-quality R8)"
+    )]
     fn build(
         gpu: &Gpu,
         shape: &DsparkShape,
@@ -457,6 +525,7 @@ impl<L: DraftLayers> DsparkBody<L> {
         context: ContextIn,
         head: HeadWeights,
         embed: EmbedSource,
+        widest: usize,
     ) -> Result<DsparkBody<L>, GpuError> {
         let () = Self::COUNTS;
         let refuse = |detail: String| GpuError::shape(WHAT, detail);
@@ -468,11 +537,11 @@ impl<L: DraftLayers> DsparkBody<L> {
             )));
         }
         head.check_against(gpu, &shape.head, &shape.vocab)?;
-        if shape.rows(1) > L::MAX_ROWS {
+        let block_rows = layers.block_rows().min(L::MAX_ROWS);
+        if shape.rows(1) > block_rows {
             return Err(refuse(format!(
-                "a block of {} rows for the shortest proposal; the layers hold {}",
-                shape.rows(1),
-                L::MAX_ROWS
+                "a block of {} rows for the shortest proposal; the layers hold {block_rows}",
+                shape.rows(1)
             )));
         }
         let hidden = layers.hidden();
@@ -541,7 +610,14 @@ impl<L: DraftLayers> DsparkBody<L> {
                 Embed::Host(table)
             }
         };
-        let head = Head::new(gpu, head, hidden, L::MAX_ROWS)?;
+        if !(1..=shape.ids_per_block()).contains(&widest) {
+            return Err(refuse(format!(
+                "proposals of up to {widest} ids; a block drafts 1..={}",
+                shape.ids_per_block()
+            )));
+        }
+        let head_rows = block_rows.min(shape.first_row() + widest);
+        let head = Head::new(gpu, head, hidden, head_rows)?;
         if matches!(context, ContextIn::Fuse { .. }) != head.ctx_row().is_some() {
             return Err(refuse(
                 "a fused context and a head that takes a context row come together: the head's \
@@ -582,10 +658,11 @@ impl<L: DraftLayers> DsparkBody<L> {
             fc_out,
             feats,
             block_in,
+            head_rows,
         };
-        for m in 1..=L::MAX_ROWS {
+        for m in 1..=block_rows {
             let g = gpu.capture(|_| body.enqueue_block(gpu, m))?;
-            body.counted(&g, body.head.launches_of(m))?;
+            body.counted(&g, body.head.launches_of(m.min(head_rows)))?;
             body.graphs.block.push(g);
         }
         for n in 1..=L::APPEND_GROUP {
@@ -611,13 +688,15 @@ impl<L: DraftLayers> DsparkBody<L> {
         ))
     }
 
-    /// Enqueue a block of `m` rows: the layers, then the head's norm and
-    /// projection, and its tail (the Markov loop or the selector). Capturable.
+    /// Enqueue a block of `m` rows: the layers, then over the first
+    /// [`DsparkBody::head_rows`] of them the head's norm and projection, and
+    /// its tail (the Markov loop or the selector). Capturable.
     fn enqueue_block(&mut self, gpu: &Gpu, m: usize) -> Result<(), GpuError> {
         self.layers.enqueue_block(gpu, &mut self.x, m)?;
-        self.head.enqueue_logits(gpu, &self.x, m)?;
+        let h = m.min(self.head_rows);
+        self.head.enqueue_logits(gpu, &self.x, h)?;
         let first = self.block_in.u32s(0, 1)?;
-        self.head.enqueue_tail(gpu, m, &first)
+        self.head.enqueue_tail(gpu, h, &first)
     }
 
     /// Enqueue an append of `n` rows over the staged tapped rows: fc and the
@@ -804,10 +883,18 @@ impl<L: DraftLayers> DsparkBody<L> {
             )));
         }
         let m = self.shape.rows(width);
-        if m > L::MAX_ROWS {
+        let block_rows = self.layers.block_rows().min(L::MAX_ROWS);
+        if m > block_rows {
             return Err(refuse(format!(
-                "a proposal of {width} ids is a block of {m} rows; the layers hold {}",
-                L::MAX_ROWS
+                "a proposal of {width} ids is a block of {m} rows; the layers hold {block_rows}"
+            )));
+        }
+        // The head reads the rows up to the proposal's last; a block of more rows leaves the rest to the layers.
+        let first = self.shape.first_row();
+        let h = m.min(self.head_rows);
+        if first + width > h {
+            return Err(refuse(format!(
+                "a proposal of {width} ids from block row {first}; the head reads {h} rows"
             )));
         }
         if out.len() < width || (!p.is_empty() && p.len() < width) {
@@ -855,15 +942,14 @@ impl<L: DraftLayers> DsparkBody<L> {
         }
         let asked = !p.is_empty();
         let (ids, probs) = if asked {
-            self.head.enqueue_p(gpu, m)?;
-            let (ids, probs) = self.head.tokens_p(s, m)?;
+            self.head.enqueue_p(gpu, h)?;
+            let (ids, probs) = self.head.tokens_p(s, h)?;
             (ids, Some(probs))
         } else {
-            (self.head.tokens(s, m)?, None)
+            (self.head.tokens(s, h)?, None)
         };
         // A row 0 that is only the anchor drafts no id: the ids start at the
         // shape's first drafting row.
-        let first = self.shape.first_row();
         for (i, &d) in ids[first..first + width].iter().enumerate() {
             out[i] = self
                 .shape
@@ -998,6 +1084,13 @@ impl<L: DraftLayers> DsparkBody<L> {
         &self.head
     }
 
+    /// The rows the head reads of a block ([`DsparkBody::head`]'s columns):
+    /// the first drafting row's and the widest proposal's.
+    #[must_use]
+    pub fn head_rows(&self) -> usize {
+        self.head_rows
+    }
+
     /// The head, writable: the gates' way to run its launches over rows of
     /// their own.
     pub fn head_mut(&mut self) -> &mut Head {
@@ -1032,7 +1125,7 @@ impl<L: DraftLayers> DsparkBody<L> {
     /// quantizer and the projection, then its tail's ([`Head::launches_of`]).
     #[must_use]
     pub fn head_launches(&self, m: usize) -> usize {
-        self.head.launches_of(m)
+        self.head.launches_of(m.min(self.head_rows))
     }
 
     /// Launches of the owner's part of an append of `n` rows: fc and the
