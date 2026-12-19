@@ -2434,8 +2434,8 @@ mod tests {
     }
 
     use super::{
-        GgmlType, QuantError, activation_format, check_fp8_b128, check_mlx_affine, check_mxfp8,
-        dequant_row,
+        ActivationFormat, GgmlType, QuantError, activation_format, check_fp8_b128,
+        check_mlx_affine, check_mxfp8, dequant_row,
     };
     use crate::qtype::{HostAct, QROWS};
 
@@ -3242,8 +3242,8 @@ mod tests {
     /// sign of zero included, up to the largest finite product (1.875 · 2^127).
     /// A NaN scale byte, a NaN value byte, a scale a value of its block
     /// leaves f32's range at, a partial block and a short source are refused
-    /// by name, and a refusal writes no value. The host tier's matmul has no
-    /// MXFP8 kernel and refuses the type by name.
+    /// by name, and a refusal writes no value. The host tier's
+    /// matmul reads the type against Q8_2_X4 columns.
     #[test]
     fn mxfp8_blocks_decode_to_the_reference() {
         use crate::write::{TensorDecl, write_file};
@@ -3370,10 +3370,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
-            activation_format(ty),
-            Err(QuantError::NoActivationFormat(ty))
-        );
+        assert_eq!(activation_format(ty), Ok(Some(ActivationFormat::Q8_2X4)));
     }
 
     /// bloomery's FP8 blocks of 128 read through a split (its row sizes the

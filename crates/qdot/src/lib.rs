@@ -103,6 +103,7 @@ use gguf::quant::{
 use gguf::quant::{f32_to_f16_bits, non_finite_activation, q80_inverse};
 
 pub mod generic;
+mod mxfp8;
 
 /// `sizeof(block_q3_K)` (ggml-common.h): 110 bytes / 256 values.
 const Q3K_BLOCK: usize = 110;
@@ -263,6 +264,7 @@ fn has_kernel(w: GgmlType) -> bool {
             | GgmlType::MXFP4_ROWS
             | GgmlType::NVFP4
             | GgmlType::NVFP4_ROWS
+            | GgmlType::MXFP8
             | GgmlType::IQ4_NL
             | GgmlType::IQ4_XS
             | GgmlType::Q2_0
@@ -295,7 +297,7 @@ pub fn fuses(w: GgmlType, k: usize) -> bool {
 
 /// The per-type ISA table matching each fused kernel's `#[target_feature]` requirements.
 ///
-/// Q3_K needs avx2+f16c; MXFP4, NVFP4, NVFP4 rows and the generic decoders need avx2+fma; every other type avx2+fma+f16c.
+/// Q3_K needs avx2+f16c; MXFP4, NVFP4, NVFP4 rows, MXFP8 and the generic decoders need avx2+fma; every other type avx2+fma+f16c.
 #[cfg(target_arch = "x86_64")]
 fn has_features(w: GgmlType) -> bool {
     // Per arm, so a call checks only the features its kernel needs: `dot_row`
@@ -306,10 +308,13 @@ fn has_features(w: GgmlType) -> bool {
     match w {
         // dot_q3k_q8k_avx2: enable = "avx2", "f16c"
         GgmlType::Q3_K => avx2() && f16c(),
-        // dot_mxfp4_q82x4_avx2, dot_mxfp4_planes_q82x4_avx2, dot_nvfp4_q82x4_avx2: enable = "avx2", "fma"
-        GgmlType::MXFP4 | GgmlType::MXFP4_ROWS | GgmlType::NVFP4 | GgmlType::NVFP4_ROWS => {
-            avx2() && fma()
-        }
+        // dot_mxfp4_q82x4_avx2, dot_mxfp4_planes_q82x4_avx2, dot_nvfp4_q82x4_avx2,
+        // mxfp8::dot_avx2: enable = "avx2", "fma"
+        GgmlType::MXFP4
+        | GgmlType::MXFP4_ROWS
+        | GgmlType::NVFP4
+        | GgmlType::NVFP4_ROWS
+        | GgmlType::MXFP8 => avx2() && fma(),
         // dot_q4k/q5k/q6k_q82x4_avx2, dot_q5f0/q5f1/q8f0_q82x4_avx2, dot_q2k_q8k_avx2,
         // dot_iq2xs_q8k_avx2, dot_iq2xxs_q8k_avx2, dot_iq1s_q8k_avx2, dot_iq1m_q8k_avx2,
         // dot_iq3xxs_q8k_avx2, dot_iq3s_q8k_avx2, dot_iq4nl_q82x4_avx2, dot_iq4xs_q8k_avx2,
@@ -373,7 +378,7 @@ pub fn q4k_avx512() -> bool {
 
 /// The `k` contract: `k` must be a multiple of the weight format's block size
 /// (256 for K-quants, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S and IQ4_XS, 64 for Q2_0 and NVFP4, 32 for Q5_0, Q5_1, Q8_0,
-/// MXFP4, NVFP4 rows and IQ4_NL), a generic decoder's block values. A type with no kernel here gets the K-quant contract: its
+/// MXFP4, NVFP4 rows, MXFP8 and IQ4_NL), a generic decoder's block values. A type with no kernel here gets the K-quant contract: its
 /// callers outside this crate ask the size contract of weight types that never reach a kernel.
 pub fn k_granularity(w: GgmlType) -> usize {
     match w {
@@ -383,6 +388,7 @@ pub fn k_granularity(w: GgmlType) -> usize {
         | GgmlType::MXFP4
         | GgmlType::MXFP4_ROWS
         | GgmlType::NVFP4_ROWS
+        | GgmlType::MXFP8
         | GgmlType::IQ4_NL => 32,
         GgmlType::Q2_0 | GgmlType::NVFP4 => 64,
         other => generic::entry(other).map_or(256, |e| e.values),
@@ -419,6 +425,7 @@ pub fn col_bytes(w: GgmlType, k: usize) -> usize {
         | GgmlType::MXFP4_ROWS
         | GgmlType::NVFP4
         | GgmlType::NVFP4_ROWS
+        | GgmlType::MXFP8
         | GgmlType::IQ4_NL => (k / 128) * Q82X4_STRIDE + ((k % 128) / 32) * Q82_BLOCK,
         GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K => (k / 128) * Q82X4_STRIDE,
         GgmlType::Q2_0 => (k / 32) * Q8F0_BLOCK,
@@ -462,6 +469,7 @@ pub fn quantize_col(w: GgmlType, x: &[f32], out: &mut [u8]) {
         | GgmlType::MXFP4_ROWS
         | GgmlType::NVFP4
         | GgmlType::NVFP4_ROWS
+        | GgmlType::MXFP8
         | GgmlType::IQ4_NL => {
             if avx2 {
                 // SAFETY: AVX2 detected just above; quantize_col_check pinned
@@ -526,6 +534,7 @@ pub fn quantize_col_scalar(w: GgmlType, x: &[f32], out: &mut [u8]) {
         | GgmlType::MXFP4_ROWS
         | GgmlType::NVFP4
         | GgmlType::NVFP4_ROWS
+        | GgmlType::MXFP8
         | GgmlType::IQ4_NL => {
             quantize_q82x4_col(x, out);
         }
@@ -606,6 +615,7 @@ unsafe fn dot_row_avx2_inner(w: GgmlType, wrow: &[u8], acol: &[u8], nb: usize) -
             GgmlType::NVFP4_ROWS => {
                 dot_nvfp4_q82x4_avx2::<NV_ROWS>(wrow.as_ptr(), wrow.as_ptr(), acol, nb)
             }
+            GgmlType::MXFP8 => mxfp8::dot_avx2(wrow, acol, nb),
             GgmlType::IQ4_NL => dot_iq4nl_q82x4_avx2(wrow, acol, nb),
             GgmlType::IQ4_XS => dot_iq4xs_q8k_avx2(wrow, acol, nb),
             GgmlType::Q3_K => dot_q3k_q8k_avx2(wrow, acol, nb),
@@ -682,6 +692,7 @@ fn dot_row_scalar_ty(w: GgmlType, wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
         GgmlType::MXFP4 => dot_mxfp4_q82x4_emul(wrow, acol, nb),
         GgmlType::NVFP4 => dot_nvfp4_q82x4_emul::<NV_BLOCKS>(wrow, wrow, acol, nb),
         GgmlType::NVFP4_ROWS => dot_nvfp4_q82x4_emul::<NV_ROWS>(wrow, wrow, acol, nb),
+        GgmlType::MXFP8 => mxfp8::dot_scalar(wrow, acol, nb),
         GgmlType::IQ4_NL => dot_iq4nl_q82x4_emul(wrow, acol, nb),
         GgmlType::IQ4_XS => dot_iq4xs_q8k_emul(wrow, acol, nb),
         GgmlType::Q2_0 => dot_q2f0_q8f0_scalar(wrow, acol, nb),
@@ -701,7 +712,7 @@ pub fn dot_row_avx2(w: GgmlType, wrow: &[u8], acol: &[u8], k: usize) -> Result<f
     assert!(
         has_features(w),
         "dot_row_avx2 called on a CPU without the kernel's ISA \
-         (avx2+f16c for Q3_K, avx2+fma for MXFP4, NVFP4 and NVFP4 rows, avx2+fma+f16c for the rest)"
+         (avx2+f16c for Q3_K, avx2+fma for MXFP4, NVFP4, NVFP4 rows and MXFP8, avx2+fma+f16c for the rest)"
     );
     // SAFETY: asserted just above; lengths validated by check_row.
     Ok(unsafe { dot_row_avx2_inner(w, wrow, acol, nb) })
@@ -732,6 +743,7 @@ enum TileKind {
     Iq4Xs,
     Iq4Nl,
     Mxfp4,
+    Mxfp8,
 }
 
 /// The tile kernel `w` takes on this machine: a type with one and the ISA its
@@ -755,13 +767,14 @@ fn tile_kind(w: GgmlType) -> Option<TileKind> {
         GgmlType::IQ4_XS => TileKind::Iq4Xs,
         GgmlType::IQ4_NL => TileKind::Iq4Nl,
         GgmlType::MXFP4 => TileKind::Mxfp4,
+        GgmlType::MXFP8 => TileKind::Mxfp8,
         _ => return None,
     };
     has_features(w).then_some(kind)
 }
 
 /// Whether [`dot_row_cols`] runs a tile kernel for `w` on this machine
-/// (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, IQ2_XS, IQ2_S, IQ2_XXS, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL and MXFP4 with their ISA); otherwise it dots each column
+/// (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, IQ2_XS, IQ2_S, IQ2_XXS, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, MXFP4 and MXFP8 with their ISA); otherwise it dots each column
 /// through [`dot_row`].
 #[must_use]
 pub fn has_tile(w: GgmlType) -> bool {
@@ -864,6 +877,7 @@ unsafe fn tile_ptrs<const C: usize>(
             TileKind::Iq4Xs => dot_iq4xs_q8k_tile_avx2::<C>(wrow, cols, nb),
             TileKind::Iq4Nl => dot_iq4nl_q82x4_tile_avx2::<C>(wrow, cols, nb),
             TileKind::Mxfp4 => dot_mxfp4_q82x4_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Mxfp8 => mxfp8::dot_tile_avx2::<C>(wrow, cols, nb),
         }
     }
 }
@@ -1801,6 +1815,7 @@ fn check_row(w: GgmlType, wrow_len: usize, acol_len: usize, k: usize) -> Result<
         GgmlType::MXFP4 => (k / 32, (k / 32) * MXFP4_BLOCK),
         GgmlType::NVFP4 => (k / 32, (k / 64) * NVFP4_BLOCK),
         GgmlType::NVFP4_ROWS => (k / 32, (k / 16) * NVFP4_GROUP),
+        GgmlType::MXFP8 => (k / 32, (k / 32) * mxfp8::BLOCK),
         GgmlType::IQ4_NL => (k / 32, (k / 32) * IQ4NL_BLOCK),
         GgmlType::IQ4_XS => (k / 256, (k / 256) * IQ4XS_BLOCK),
         GgmlType::Q2_0 => (k / 64, (k / 64) * Q2F0_BLOCK),
