@@ -49,28 +49,34 @@ const ATTN_SETS: usize = 4;
 const TENSOR_SCALE: f32 = 0.01;
 
 /// Every arm's name: unit, path, columns.
-pub const ARMS: [&str; 28] = [
+pub const ARMS: [&str; 34] = [
     "nvfp4_glim_mlp_gemv_m1",
+    "nvfp4_glim_mlp_gemvw_m1",
+    "nvfp4_glim_mlpg_gemv_m1",
     "nvfp4_glim_mlp_gemv_m8",
     "nvfp4_glim_mlp_fp4_m8",
     "nvfp4_glim_mlp_fp4_m16",
     "nvfp4_glim_mlp_q8_m8",
     "nvfp4_glim_mlp_q8_m16",
     "nvfp4_glim_attn_gemv_m1",
+    "nvfp4_glim_attn_gemvw_m1",
     "nvfp4_glim_attn_gemv_m8",
     "nvfp4_glim_attn_fp4_m8",
     "nvfp4_glim_attn_fp4_m16",
     "nvfp4_glim_attn_q8_m8",
     "nvfp4_glim_attn_q8_m16",
     "nvfp4_glim_gate_gemv_m1",
+    "nvfp4_glim_gate_gemvw_m1",
     "nvfp4_glim_gate_gemv_m8",
     "nvfp4_glim_gate_fp4_m16",
     "nvfp4_glim_gate_q8_m16",
     "nvfp4_glim_down_gemv_m1",
+    "nvfp4_glim_down_gemvw_m1",
     "nvfp4_glim_down_gemv_m8",
     "nvfp4_glim_down_fp4_m16",
     "nvfp4_glim_down_q8_m16",
     "nvfp4_glim_head_gemv_m1",
+    "nvfp4_glim_head_gemvw_m1",
     "nvfp4_glim_head_gemv_m8",
     "nvfp4_glim_head_fp4_m8",
     "nvfp4_glim_head_fp4_m16",
@@ -83,6 +89,8 @@ pub const ARMS: [&str; 28] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Unit {
     Mlp,
+    /// `Mlp` with the gate, up and SwiGLU as the one launch of `enqueue_gate_up_silu` (one column).
+    MlpG,
     /// `Mlp` with the gate, up, SwiGLU and the down's quantize in the one
     /// launch `enqueue_gate_up_sel32` runs (`gate_up_nvfp4_mma`).
     MlpF,
@@ -98,6 +106,9 @@ enum Unit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Path {
     Gemv,
+    /// `Gemv` through the column-loop entry at one column (`enqueue_gemv_cols`): the reference the
+    /// one-column entry is timed against.
+    GemvCols,
     Fp4,
     Q8,
 }
@@ -117,6 +128,7 @@ fn arms() -> Vec<Arm> {
             let mut parts = name["nvfp4_glim_".len()..].split('_');
             let unit = match parts.next() {
                 Some("mlp") => Unit::Mlp,
+                Some("mlpg") => Unit::MlpG,
                 Some("mlpf") => Unit::MlpF,
                 Some("attn") => Unit::Attn,
                 Some("attnf") => Unit::AttnF,
@@ -126,6 +138,7 @@ fn arms() -> Vec<Arm> {
             };
             let path = match parts.next() {
                 Some("gemv") => Path::Gemv,
+                Some("gemvw") => Path::GemvCols,
                 Some("fp4") => Path::Fp4,
                 _ => Path::Q8,
             };
@@ -232,7 +245,12 @@ impl Sets {
     fn new(stream: &CudaStream, arms: &[Arm]) -> Result<Sets, GateError> {
         let has = |f: fn(Unit) -> bool| arms.iter().any(|a| f(a.unit));
         let mut sets = Sets::default();
-        if has(|u| matches!(u, Unit::Mlp | Unit::MlpF | Unit::Gate | Unit::Down)) {
+        if has(|u| {
+            matches!(
+                u,
+                Unit::Mlp | Unit::MlpG | Unit::MlpF | Unit::Gate | Unit::Down
+            )
+        }) {
             for s in 0..MLP_SETS as u64 {
                 sets.mlp.push(MlpSet {
                     gate: Mat::new(stream, FF, HID, 0x61_0000 + s)?,
@@ -284,6 +302,25 @@ impl<'a> Rig<'a> {
     }
 }
 
+impl Rig<'_> {
+    /// One NVFP4 product through the entry `path` names: the routed one (one column runs the
+    /// one-column kernel) or, for `GemvCols`, the column-loop kernel at the same column count.
+    fn gemv(
+        &self,
+        st: &CudaStream,
+        path: Path,
+        w: Nvfp4Weight<'_>,
+        act: &Q8Act,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        if path == Path::GemvCols {
+            self.nv.enqueue_gemv_cols(st, w, act, y)
+        } else {
+            self.nv.enqueue_gemv(st, w, act, y)
+        }
+    }
+}
+
 fn zeros(stream: &CudaStream, n: usize) -> Result<DeviceBuffer<f32>, GpuError> {
     Ok(DeviceBuffer::zeroed(stream, n)?)
 }
@@ -320,7 +357,7 @@ impl<'a> Run<'a> {
         let m = arm.m;
         // The input width of each quantize, and the rows of each product.
         let (widths, outs): (&[usize], &[usize]) = match arm.unit {
-            Unit::Mlp | Unit::MlpF => (&[HID, FF], &[FF, FF, FF, HID]),
+            Unit::Mlp | Unit::MlpG | Unit::MlpF => (&[HID, FF], &[FF, FF, FF, HID]),
             Unit::Attn => (&[HID, ATTN], &[ATTN, ATTN, KV, KV, HID]),
             Unit::AttnF => (&[HID, ATTN], &[2 * ATTN + 2 * KV, HID]),
             Unit::Gate => (&[HID], &[FF]),
@@ -329,7 +366,7 @@ impl<'a> Run<'a> {
         };
         let x_width = if arm.unit == Unit::Down { FF } else { HID };
         let (mut q8, mut wide) = (Vec::new(), None);
-        if arm.path == Path::Gemv {
+        if matches!(arm.path, Path::Gemv | Path::GemvCols) {
             for &k in widths {
                 q8.push(Q8Act::with_k(stream, m, k)?);
             }
@@ -370,7 +407,7 @@ impl<'a> Run<'a> {
     /// The bytes of the weights one launch of the unit reads.
     fn bytes(&self) -> u64 {
         match self.arm.unit {
-            Unit::Mlp | Unit::MlpF => {
+            Unit::Mlp | Unit::MlpG | Unit::MlpF => {
                 let s = &self.sets.mlp[0];
                 s.gate.bytes() + s.up.bytes() + s.down.bytes()
             }
@@ -392,7 +429,7 @@ impl<'a> Run<'a> {
         // The products of the unit, each (weights, rows, input scratch index,
         // output index): the quantizes between them are the paths'.
         match (self.arm.unit, self.arm.path) {
-            (Unit::Mlp, Path::Gemv) => {
+            (Unit::Mlp, Path::Gemv | Path::GemvCols) => {
                 let s = &sets.mlp[set % sets.mlp.len()];
                 let [g, u, h, y] = self.out.as_mut_slice() else {
                     unreachable!("the mlp unit has four outputs")
@@ -400,11 +437,27 @@ impl<'a> Run<'a> {
                 let [ax, ah] = self.q8.as_mut_slice() else {
                     unreachable!("the mlp unit has two widths")
                 };
+                let path = self.arm.path;
                 rig.gpu
                     .enqueue_quantize_q8_1_on(st, &self.x, ax, rig.sink)?;
-                rig.nv.enqueue_gemv(st, s.gate.gemv(), ax, g)?;
-                rig.nv.enqueue_gemv(st, s.up.gemv(), ax, u)?;
+                rig.gemv(st, path, s.gate.gemv(), ax, g)?;
+                rig.gemv(st, path, s.up.gemv(), ax, u)?;
                 rig.gpu.elem().enqueue_swiglu(st, g, u, m * FF, h)?;
+                rig.gpu.enqueue_quantize_q8_1_on(st, h, ah, rig.sink)?;
+                rig.gemv(st, path, s.down.gemv(), ah, y)
+            }
+            (Unit::MlpG, _) => {
+                let s = &sets.mlp[set % sets.mlp.len()];
+                let [_, _, h, y] = self.out.as_mut_slice() else {
+                    unreachable!("the mlp unit has four outputs")
+                };
+                let [ax, ah] = self.q8.as_mut_slice() else {
+                    unreachable!("the mlp unit has two widths")
+                };
+                rig.gpu
+                    .enqueue_quantize_q8_1_on(st, &self.x, ax, rig.sink)?;
+                rig.nv
+                    .enqueue_gate_up_silu(st, (s.gate.gemv(), s.up.gemv()), ax, h)?;
                 rig.gpu.enqueue_quantize_q8_1_on(st, h, ah, rig.sink)?;
                 rig.nv.enqueue_gemv(st, s.down.gemv(), ah, y)
             }
@@ -480,7 +533,7 @@ impl<'a> Run<'a> {
                     .enqueue_quantize_gemm32(st, &self.a, m, aa, rig.sink)?;
                 wide_product(rig, st, (&s.o, &*route, &*aa), y)
             }
-            (Unit::Attn, Path::Gemv) => {
+            (Unit::Attn, Path::Gemv | Path::GemvCols) => {
                 let s = &sets.attn[set % sets.attn.len()];
                 let [q, g, k, v, y] = self.out.as_mut_slice() else {
                     unreachable!("the attn unit has five outputs")
@@ -488,15 +541,16 @@ impl<'a> Run<'a> {
                 let [ax, aa] = self.q8.as_mut_slice() else {
                     unreachable!("the attn unit has two widths")
                 };
+                let path = self.arm.path;
                 rig.gpu
                     .enqueue_quantize_q8_1_on(st, &self.x, ax, rig.sink)?;
-                rig.nv.enqueue_gemv(st, s.q.gemv(), ax, q)?;
-                rig.nv.enqueue_gemv(st, s.g.gemv(), ax, g)?;
-                rig.nv.enqueue_gemv(st, s.k.gemv(), ax, k)?;
-                rig.nv.enqueue_gemv(st, s.v.gemv(), ax, v)?;
+                rig.gemv(st, path, s.q.gemv(), ax, q)?;
+                rig.gemv(st, path, s.g.gemv(), ax, g)?;
+                rig.gemv(st, path, s.k.gemv(), ax, k)?;
+                rig.gemv(st, path, s.v.gemv(), ax, v)?;
                 rig.gpu
                     .enqueue_quantize_q8_1_on(st, &self.a, aa, rig.sink)?;
-                rig.nv.enqueue_gemv(st, s.o.gemv(), aa, y)
+                rig.gemv(st, path, s.o.gemv(), aa, y)
             }
             (Unit::Attn, _) => {
                 let s = &sets.attn[set % sets.attn.len()];
@@ -527,8 +581,8 @@ impl<'a> Run<'a> {
                 let [y] = self.out.as_mut_slice() else {
                     unreachable!("a single product has one output")
                 };
-                if path == Path::Gemv {
-                    rig.nv.enqueue_gemv(st, w.gemv(), &self.q8[0], y)
+                if matches!(path, Path::Gemv | Path::GemvCols) {
+                    rig.gemv(st, path, w.gemv(), &self.q8[0], y)
                 } else {
                     let Some(Wide { route, act }) = self.wide.as_mut() else {
                         unreachable!("a wide arm holds its table")
@@ -546,7 +600,7 @@ impl<'a> Run<'a> {
             return Ok(());
         }
         let rig = self.rig;
-        if self.arm.path == Path::Gemv {
+        if matches!(self.arm.path, Path::Gemv | Path::GemvCols) {
             rig.gpu
                 .enqueue_quantize_q8_1_on(st, &self.x, &mut self.q8[0], rig.sink)
         } else if let Some(w) = self.wide.as_mut() {
@@ -582,7 +636,8 @@ fn wide_product(
 /// The kernel a path's product launches name.
 fn kernel_of(path: Path) -> &'static str {
     match (path, NATIVE_FP4) {
-        (Path::Gemv, _) => "nvfp4_gemv",
+        (Path::Gemv, _) => "nvfp4_gemv1",
+        (Path::GemvCols, _) => "nvfp4_gemv",
         (Path::Fp4, true) => "gemm_nvfp4_mma",
         (Path::Fp4, false) => "gemm_nvfp4p(no native FP4 in this build)",
         (Path::Q8, _) => "gemm_nvfp4p",

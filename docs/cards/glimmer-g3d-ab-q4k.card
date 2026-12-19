@@ -1,0 +1,27 @@
+# G3d's A/B on Meta's Q4_K GGUF (kind ab): the same two binaries as docs/cards/glimmer-g3d-ab.card (4dbba5773 against this tree), on the file whose
+# projections are K-quant gemvs. Only W1 reaches it: `rms_norm_narrow` and `gated_join_narrow` (2 x 4.01 + 2 x 4.36 us a layer in the NVFP4 table, the
+# same norm and join kernels at the same width 6,656 and one row) take the hoisted loads, -150..-450 us a step [derived: the NVFP4 paper term, the
+# kernels are the same]; `nvfp4_gemv1` and `nvfp4_gate_up_silu` are not launched (`ByName::gate_up_fused` is false for a Q4_K site, the FFN keeps its
+# two gemvs and the swiglu entry). The Q4_K step is ~11.8 ms [derived in docs/cards/glimmer-g3c-route.card, not timed there]: -0.15..-0.45 ms is
+# +1.3..+4.0 %; the band is +1.2..+4.5 % with the unmeasured base step (docs/cards/glimmer-g3c-nsys-gguf.card holds no after-the-run row, so no Q4_K step has
+# been timed: the base arm of this run is its first timing). The ptxas reading of the two kernels is 31 of 56 and 28 of 112 loads before the first wait (49 and 85 before the barrier).
+# The narrow entries are bit-exact (the hw tests), so the tokens are the same; this run reads tok/s only.
+# Ruler: sd 0.09 % (g3c route card's sitting, NVFP4 folder; not measured on this file), h = 0.156 % at 4 rounds; the lower edge 1.2 % is 7.7x it.
+kind: ab
+question: do the hoisted-load norm and join entries shorten the Q4_K GGUF's one-column decode step (the only lever of this tree that file reaches), serve
+  seat, graph replay, depth 128?
+term: decode tok/s @ n=128 (timings.predicted_per_second), depth 128, RTX 5090 600 W, /models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+  (the profile's default file), greedy, no draft, graph steps, serving-default ctx; changed arm = this tree's bloomery-serve, base arm = 4dbba5773's
+  bloomery-serve (~/repo/bloomery-g3d-base)
+unit: %
+predict: 1.2..4.5
+rounds: 4
+sd: 0.09 % docs/cards/glimmer-g3c-route.card, AFTER THE RUN: the base arm's run-to-run sd at depth 128 over four rounds on the NVFP4 folder (the Q4_K file's is not in hand)
+condition: the lease held with this card and the 5090 empty before and after (the witness block's gpu-apps line records ComfyUI and any other compute
+  process; a row read as [other-busy] is not judged), the witness block opens with the card name and power limit and the Xid count is unchanged,
+  /proc/pressure/io quiet at start and end, both arms print the same graph_nodes (the Q4_K path adds or removes no kernel: 1152), every request answers
+  http 200 with predicted_n 128 at temperature 0, the rounds' order rotates
+decide-in: 1.2 to 4.5 %: W1 is the term on this file; keep it, and read the NVFP4 table's W2 and W3 rows as the carriers of the folder's gain
+decide-below: under 1.2 %: the norm and join are not the cost the NVFP4 table put on them in this file's step (Q4_K's gemvs hide the cold-gain round trips
+  behind longer kernels?) or the base step is longer than 11.8 ms; read the changed arm's nsys table of the two kernels before the NVFP4 W1 prediction is reused
+decide-above: over 4.5 %: the base arm read slow or the Q4_K step is shorter than the 11.8 ms derived; check the base arm's tok/s against 84 first

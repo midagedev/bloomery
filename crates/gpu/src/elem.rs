@@ -34,7 +34,7 @@ use crate::tensor::DeviceTensor;
 use crate::view::{Apply, Elem, Elem2, Elem3, RopePair};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
-use cuda_device::float::{add_rn_f32, mul_rn_f32};
+use cuda_device::float::{add_rn_f32, fma_rn_f32, mul_rn_f32};
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
@@ -53,6 +53,17 @@ pub(crate) const RMS_THREADS_U32: u32 = RMS_THREADS as u32;
 const _: () = assert!(RMS_THREADS_U32 as usize == RMS_THREADS);
 /// Warps in that block, and so the width of the second-stage combine.
 pub const RMS_WARPS: usize = RMS_THREADS / 32;
+/// Strides of a row (values `tid + j · RMS_THREADS`) the narrow norm and join entries
+/// ([`ElemKernels::enqueue_rms_norm`], [`ElemKernels::enqueue_gated_join`]) hold in registers, and
+/// the row width that is: 7,168 values (Glimmer's 6,656, V4.1's 5,120 and Kimi's 7,168 fit).
+pub const RMS_NARROW_STRIDES: usize = 28;
+/// The widest row the narrow entries take.
+pub const RMS_NARROW_K: usize = RMS_NARROW_STRIDES * RMS_THREADS;
+/// The most rows of one launch the narrow entries take: the decode step's one row and a draft or
+/// verify block of a few (up to 16). Past it the launch is a prompt pass, which stays on the wide
+/// entry it was measured on: the register-held row (113 and 140 registers, two blocks an SM) is not
+/// timed there.
+pub const RMS_NARROW_ROWS: usize = 16;
 
 /// f32 patterns `half_encode_check` also runs through the device build of
 /// `f32_to_f16_bits` alone, for the host to hold against its own: the
@@ -1378,6 +1389,189 @@ mod elem_kernels {
         apply.map(move |g, v| (scale * g) * v);
     }
 
+    /// [`rms_norm`] for a row that fits [`RMS_NARROW_K`] values and a launch of at most
+    /// [`RMS_NARROW_ROWS`] rows: every load of the row's values and the gain is written before the
+    /// first is used. ptxas (13.3.73, sm_120a) issues 31 of the kernel's 56 loads before its first
+    /// wait, 49 before its barrier and the last 7 (gain strides) after it: about three memory
+    /// round trips where `rms_norm`'s apply loop, the cold gain a four-stride batch at a time,
+    /// makes about seven in a row. The sum is the same squares in the same order (a stride
+    /// past `k` adds an exact zero), the scale and every product are `rms_norm`'s, so each value
+    /// is its bit for bit; the entry holds a row in registers, so a launch of many rows stays
+    /// on `rms_norm`.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (x.len() >= k * m, gain.len() >= k, y.len() >= k * m)
+    )]
+    pub fn rms_norm_narrow(
+        x: &[f32],
+        gain: &[f32],
+        eps: f32,
+        k: u32,
+        m: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut WSUM: SharedArray<f32, RMS_WARPS> = SharedArray::UNINIT;
+
+        let t = thread::blockIdx_x() as usize;
+        if t >= m as usize {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let k = k as usize;
+        let base = t * k;
+        // The squares are added with an explicit fused multiply-add, `rms_partial_sq`'s fold: the
+        // contraction of `acc += v * v` is left to ptxas, which left some unfused in this entry (the SASS holds 20 more FADD than `gated_join`'s).
+        // Stride `$j` of the row: its value and its gain, zeros past the row (a thread's stride past
+        // `k` adds an exact zero to the sum and writes nothing). Named scalars in one tuple, read by
+        // literal index only: an array indexed in a loop is placed in a local depot.
+        macro_rules! at {
+            ($j:literal) => {{
+                let it = tid + $j * RMS_THREADS;
+                if it < k {
+                    // SAFETY: it < k <= gain.len(), and base + it < (t + 1)·k <= m·k <= x.len()
+                    // (the `t < m` guard and the launcher-checked `requires`).
+                    unsafe { (*x.get_unchecked(base + it), *gain.get_unchecked(it)) }
+                } else {
+                    (0.0f32, 0.0f32)
+                }
+            }};
+        }
+        let xg = (
+            at!(0),
+            at!(1),
+            at!(2),
+            at!(3),
+            at!(4),
+            at!(5),
+            at!(6),
+            at!(7),
+            at!(8),
+            at!(9),
+            at!(10),
+            at!(11),
+            at!(12),
+            at!(13),
+            at!(14),
+            at!(15),
+            at!(16),
+            at!(17),
+            at!(18),
+            at!(19),
+            at!(20),
+            at!(21),
+            at!(22),
+            at!(23),
+            at!(24),
+            at!(25),
+            at!(26),
+            at!(27),
+        );
+        let mut acc = 0.0f32;
+        macro_rules! sq {
+            ($j:tt) => {
+                acc = fma_rn_f32(xg.$j.0, xg.$j.0, acc);
+            };
+        }
+        sq!(0);
+        sq!(1);
+        sq!(2);
+        sq!(3);
+        sq!(4);
+        sq!(5);
+        sq!(6);
+        sq!(7);
+        sq!(8);
+        sq!(9);
+        sq!(10);
+        sq!(11);
+        sq!(12);
+        sq!(13);
+        sq!(14);
+        sq!(15);
+        sq!(16);
+        sq!(17);
+        sq!(18);
+        sq!(19);
+        sq!(20);
+        sq!(21);
+        sq!(22);
+        sq!(23);
+        sq!(24);
+        sq!(25);
+        sq!(26);
+        sq!(27);
+        // SAFETY: WSUM is this block's own shared allocation; the raw form is the only way to
+        // reach it without a reference to a `static mut`. Every access is below RMS_WARPS and
+        // ordered by `sync_threads`.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+        let part = warp::reduce_sum_f32(acc);
+        if warp::lane_id() == 0 {
+            // SAFETY: tid / 32 < RMS_WARPS; one lane per warp writes its slot.
+            unsafe {
+                *ws.add(tid / 32) = part;
+            }
+        }
+        thread::sync_threads();
+        // SAFETY: every slot was written above and is visible past the barrier.
+        let sums = unsafe {
+            [
+                *ws.add(0),
+                *ws.add(1),
+                *ws.add(2),
+                *ws.add(3),
+                *ws.add(4),
+                *ws.add(5),
+                *ws.add(6),
+                *ws.add(7),
+            ]
+        };
+        let scale = rms_scale_checked(rms_warp_tree(sums), k as u32, eps, fault, tid == 0);
+        macro_rules! put {
+            ($j:tt) => {
+                let it = tid + $j * RMS_THREADS;
+                if it < k {
+                    // SAFETY: it < k and base + it < m·k <= y.len() by the launch contract; thread
+                    // `tid` owns values tid, tid + RMS_THREADS, … of the row.
+                    unsafe {
+                        *y.get_unchecked_mut(base + it) = (scale * xg.$j.1) * xg.$j.0;
+                    }
+                }
+            };
+        }
+        put!(0);
+        put!(1);
+        put!(2);
+        put!(3);
+        put!(4);
+        put!(5);
+        put!(6);
+        put!(7);
+        put!(8);
+        put!(9);
+        put!(10);
+        put!(11);
+        put!(12);
+        put!(13);
+        put!(14);
+        put!(15);
+        put!(16);
+        put!(17);
+        put!(18);
+        put!(19);
+        put!(20);
+        put!(21);
+        put!(22);
+        put!(23);
+        put!(24);
+        put!(25);
+        put!(26);
+        put!(27);
+    }
+
     /// Apply the host-computed rope cos/sin cache: one thread per (column,
     /// pair). Column `c = t*n_vec + v` covers `nd` values; token `t`'s cache
     /// is `nd` f32 at `cs[t*nd ..]`, interleaved `[cos0, sin0, …]`. `nd`
@@ -2070,6 +2264,203 @@ mod elem_kernels {
             }
             it += RMS_THREADS;
         }
+    }
+
+    /// [`gated_join`] for a row that fits [`RMS_NARROW_K`] values and a launch of at most
+    /// [`RMS_NARROW_ROWS`] rows: the branch, gain, stream and scale values are all loaded before the
+    /// first is used ([`rms_norm_narrow`]'s order of loads; ptxas issues 28 of the kernel's 112 loads
+    /// before its first wait, 85 before its barrier and 27 after it), the sum, the root and every rounded step
+    /// of [`gated_value`] are `gated_join`'s, so each value is its bit for bit.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            branch.len() >= k * m,
+            gain.len() >= k,
+            stream.len() >= k * m,
+            scale.len() >= k,
+            y.len() >= k * m
+        )
+    )]
+    pub fn gated_join_narrow(
+        branch: &[f32],
+        gain: &[f32],
+        stream: &[f32],
+        scale: &[f32],
+        eps: f32,
+        k: u32,
+        m: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut WSUM: SharedArray<f32, RMS_WARPS> = SharedArray::UNINIT;
+
+        let t = thread::blockIdx_x() as usize;
+        if t >= m as usize {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let k = k as usize;
+        let base = t * k;
+        // Stride `$j` of the row: branch, gain, stream and scale values, zeros past the row; named
+        // scalars in one tuple, read by literal index only ([`rms_norm_narrow`]'s).
+        macro_rules! at {
+            ($j:literal) => {{
+                let it = tid + $j * RMS_THREADS;
+                if it < k {
+                    // SAFETY: it < k <= gain.len(), scale.len(), and base + it < (t + 1)·k <= m·k <=
+                    // branch.len(), stream.len() (the `t < m` guard and the launcher-checked
+                    // `requires`).
+                    unsafe {
+                        (
+                            *branch.get_unchecked(base + it),
+                            *gain.get_unchecked(it),
+                            *stream.get_unchecked(base + it),
+                            *scale.get_unchecked(it),
+                        )
+                    }
+                } else {
+                    (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                }
+            }};
+        }
+        let row = (
+            at!(0),
+            at!(1),
+            at!(2),
+            at!(3),
+            at!(4),
+            at!(5),
+            at!(6),
+            at!(7),
+            at!(8),
+            at!(9),
+            at!(10),
+            at!(11),
+            at!(12),
+            at!(13),
+            at!(14),
+            at!(15),
+            at!(16),
+            at!(17),
+            at!(18),
+            at!(19),
+            at!(20),
+            at!(21),
+            at!(22),
+            at!(23),
+            at!(24),
+            at!(25),
+            at!(26),
+            at!(27),
+        );
+        let mut acc = 0.0f32;
+        macro_rules! sq {
+            ($j:tt) => {
+                acc = fma_rn_f32(row.$j.0, row.$j.0, acc);
+            };
+        }
+        sq!(0);
+        sq!(1);
+        sq!(2);
+        sq!(3);
+        sq!(4);
+        sq!(5);
+        sq!(6);
+        sq!(7);
+        sq!(8);
+        sq!(9);
+        sq!(10);
+        sq!(11);
+        sq!(12);
+        sq!(13);
+        sq!(14);
+        sq!(15);
+        sq!(16);
+        sq!(17);
+        sq!(18);
+        sq!(19);
+        sq!(20);
+        sq!(21);
+        sq!(22);
+        sq!(23);
+        sq!(24);
+        sq!(25);
+        sq!(26);
+        sq!(27);
+        // SAFETY: WSUM is this block's own shared allocation; the raw form is the only way to
+        // reach it without a reference to a `static mut`. Every access is below RMS_WARPS and
+        // ordered by `sync_threads`.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+        let part = warp::reduce_sum_f32(acc);
+        if warp::lane_id() == 0 {
+            // SAFETY: tid / 32 < RMS_WARPS; one lane per warp writes its slot.
+            unsafe {
+                *ws.add(tid / 32) = part;
+            }
+        }
+        thread::sync_threads();
+        // SAFETY: every slot was written above and is visible past the barrier.
+        let sums = unsafe {
+            [
+                *ws.add(0),
+                *ws.add(1),
+                *ws.add(2),
+                *ws.add(3),
+                *ws.add(4),
+                *ws.add(5),
+                *ws.add(6),
+                *ws.add(7),
+            ]
+        };
+        let root = rms_scale_checked(rms_warp_tree(sums), k as u32, eps, fault, tid == 0);
+        macro_rules! put {
+            ($j:tt) => {
+                let it = tid + $j * RMS_THREADS;
+                if it < k {
+                    // SAFETY: it < k and base + it < m·k <= y.len() by the launch contract; thread
+                    // `tid` owns values tid, tid + RMS_THREADS, … of the row.
+                    unsafe {
+                        *y.get_unchecked_mut(base + it) =
+                            gated_value(row.$j.0, root, row.$j.1, row.$j.2, row.$j.3);
+                    }
+                }
+            };
+        }
+        put!(0);
+        put!(1);
+        put!(2);
+        put!(3);
+        put!(4);
+        put!(5);
+        put!(6);
+        put!(7);
+        put!(8);
+        put!(9);
+        put!(10);
+        put!(11);
+        put!(12);
+        put!(13);
+        put!(14);
+        put!(15);
+        put!(16);
+        put!(17);
+        put!(18);
+        put!(19);
+        put!(20);
+        put!(21);
+        put!(22);
+        put!(23);
+        put!(24);
+        put!(25);
+        put!(26);
+        put!(27);
     }
 
     /// [`gated_join`] of a feed-forward block's output: the branch is the row's routed sum plus its shared output,
@@ -3222,7 +3613,10 @@ impl ElemKernels {
 
     /// Enqueue `y = rms_norm(x, gain, eps)` over `m` tokens of `k` values
     /// (token-major). `k` a positive multiple of 32; `x`, `y` hold `k * m`
-    /// f32, `gain` holds `k`. Asynchronous, allocation-free, capturable.
+    /// f32, `gain` holds `k`. A row of at most [`RMS_NARROW_K`] values in a
+    /// launch of at most [`RMS_NARROW_ROWS`] rows runs `rms_norm_narrow`, any
+    /// other shape `rms_norm`: the same bits either way. Asynchronous,
+    /// allocation-free, capturable.
     #[allow(
         clippy::too_many_arguments,
         reason = "host launcher: one argument per kernel argument it binds (rust-quality R8)"
@@ -3236,6 +3630,37 @@ impl ElemKernels {
         k: usize,
         m: usize,
         y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let narrow = k <= RMS_NARROW_K && m <= RMS_NARROW_ROWS;
+        self.rms_norm_on(stream, (x, gain, eps), (k, m), y, narrow)
+    }
+
+    /// [`Self::enqueue_rms_norm`] on `rms_norm` whatever the shape: the reference the narrow entry
+    /// is held to bit for bit.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "host launcher: one argument per kernel argument it binds (rust-quality R8)"
+    )]
+    pub fn enqueue_rms_norm_wide(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<f32>,
+        gain: &DeviceBuffer<f32>,
+        eps: f32,
+        k: usize,
+        m: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.rms_norm_on(stream, (x, gain, eps), (k, m), y, false)
+    }
+
+    fn rms_norm_on(
+        &self,
+        stream: &CudaStream,
+        (x, gain, eps): (&DeviceBuffer<f32>, &DeviceBuffer<f32>, f32),
+        (k, m): (usize, usize),
+        y: &mut DeviceBuffer<f32>,
+        narrow: bool,
     ) -> Result<(), GpuError> {
         if k == 0 || !k.is_multiple_of(32) {
             return Err(GpuError::shape(
@@ -3259,10 +3684,26 @@ impl ElemKernels {
         let what = "enqueue_rms_norm";
         let k = launch_u32(what, "k", k)?;
         let m = launch_u32(what, "m", m)?;
+        let fault = crate::sink_over(&self.fault, LAYER_NONE);
+        if narrow {
+            if k as usize > RMS_NARROW_K {
+                return Err(GpuError::shape(
+                    what,
+                    format!(
+                        "the narrow entry holds a row of at most {RMS_NARROW_K} values, got {k}"
+                    ),
+                ));
+            }
+            let prep =
+                self.module
+                    .prepare_rms_norm_narrow(LaunchConfig1D::new(m, RMS_THREADS_U32, 0))?;
+            self.module
+                .rms_norm_narrow(stream, &prep, x, gain, eps, k, m, fault, y)?;
+            return Ok(());
+        }
         let prep = self
             .module
             .prepare_rms_norm(LaunchConfig1D::new(m, RMS_THREADS_U32, 0))?;
-        let fault = crate::sink_over(&self.fault, LAYER_NONE);
         self.module
             .rms_norm(stream, &prep, x, gain, eps, k, m, fault, y)?;
         Ok(())
@@ -3839,7 +4280,9 @@ impl ElemKernels {
 
     /// Enqueue the gated residual join of `m` rows ([`gated_join`]): `y = (rms_norm(branch)·gain) +
     /// residual·scale`, rows of `join.width()` values, token-major; `branch`, `residual` and `y` hold `m` rows
-    /// each, and `y` is neither input's buffer. Asynchronous, allocation-free, capturable.
+    /// each, and `y` is neither input's buffer. A row of at most [`RMS_NARROW_K`] values in a launch of at most
+    /// [`RMS_NARROW_ROWS`] rows runs `gated_join_narrow`, any other shape `gated_join`: the same bits either way.
+    /// Asynchronous, allocation-free, capturable.
     pub fn enqueue_gated_join(
         &self,
         stream: &CudaStream,
@@ -3847,6 +4290,32 @@ impl ElemKernels {
         (branch, residual): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
         m: usize,
         y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let narrow = join.width() <= RMS_NARROW_K && m <= RMS_NARROW_ROWS;
+        self.gated_join_on(stream, join, (branch, residual), m, y, narrow)
+    }
+
+    /// [`Self::enqueue_gated_join`] on `gated_join` whatever the shape: the reference the narrow entry
+    /// is held to bit for bit.
+    pub fn enqueue_gated_join_wide(
+        &self,
+        stream: &CudaStream,
+        join: &GatedJoin,
+        (branch, residual): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        m: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.gated_join_on(stream, join, (branch, residual), m, y, false)
+    }
+
+    fn gated_join_on(
+        &self,
+        stream: &CudaStream,
+        join: &GatedJoin,
+        (branch, residual): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        m: usize,
+        y: &mut DeviceBuffer<f32>,
+        narrow: bool,
     ) -> Result<(), GpuError> {
         let what = "enqueue_gated_join";
         let k = join.width();
@@ -3862,12 +4331,39 @@ impl ElemKernels {
                 ),
             ));
         }
+        if narrow && k > RMS_NARROW_K {
+            return Err(GpuError::shape(
+                what,
+                format!("the narrow entry holds a row of at most {RMS_NARROW_K} values, got {k}"),
+            ));
+        }
         let k = launch_u32(what, "k", k)?;
         let m = launch_u32(what, "m", m)?;
+        let fault = crate::sink_over(&self.fault, LAYER_NONE);
+        if narrow {
+            let prep = self.module.prepare_gated_join_narrow(LaunchConfig1D::new(
+                m,
+                RMS_THREADS_U32,
+                0,
+            ))?;
+            self.module.gated_join_narrow(
+                stream,
+                &prep,
+                branch,
+                &join.gain,
+                residual,
+                &join.scale,
+                join.eps,
+                k,
+                m,
+                fault,
+                y,
+            )?;
+            return Ok(());
+        }
         let prep = self
             .module
             .prepare_gated_join(LaunchConfig1D::new(m, RMS_THREADS_U32, 0))?;
-        let fault = crate::sink_over(&self.fault, LAYER_NONE);
         self.module.gated_join(
             stream,
             &prep,
@@ -4376,6 +4872,113 @@ mod tests {
             }
         }
         eprintln!("worst error over its band {worst:.3}");
+    }
+
+    /// The rows the narrow norm and join entries are held to the wide ones at: the widths of a
+    /// partial first stride (32), one stride (256), Glimmer's (6,656), a V4.1 hidden row's (5,120), the
+    /// narrow cap (7,168, a Kimi hidden row) and the width past it that runs wide whichever entry is asked (7,200);
+    /// row counts of one, a few, the narrow cap's and the one past it (which runs wide).
+    const NARROW_SHAPES: [(usize, usize); 10] = [
+        (32, 1),
+        (256, 3),
+        (6656, 1),
+        (6656, 3),
+        (6656, RMS_NARROW_ROWS),
+        (6656, RMS_NARROW_ROWS + 1),
+        (5120, 2),
+        (7168, 1),
+        (7168, 4),
+        (7200, 2),
+    ];
+
+    /// A row of `n` values over several decades of magnitude and some exact zeros: the squares'
+    /// sum is order-sensitive, and a zero stride is the case the narrow entry adds an exact zero for.
+    fn wide_range_row(n: usize, rng: &mut crate::test_gguf::Rng) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                if i % 97 == 5 {
+                    0.0
+                } else {
+                    rng.uni(-1.0, 1.0) * [1e-3, 1.0, 40.0, 3e3][rng.below(4)]
+                }
+            })
+            .collect()
+    }
+
+    /// `rms_norm_narrow` is `rms_norm`, every value's bits, at [`NARROW_SHAPES`] (the shapes past the
+    /// narrow cap run the wide entry in both). Mutant: the narrow sum adds its strides in reverse.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_narrow_norm_is_the_wide_norm_bit_for_bit() {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let mut rng = crate::test_gguf::Rng(0x7a77_0a11_d00d_0002);
+        for (k, m) in NARROW_SHAPES {
+            let x = DeviceBuffer::from_host(stream, &wide_range_row(k * m, &mut rng)).expect("x");
+            let gain: Vec<f32> = (0..k).map(|_| rng.uni(0.1, 3.0)).collect();
+            let gain = DeviceBuffer::from_host(stream, &gain).expect("gain");
+            let mut wide = DeviceBuffer::<f32>::zeroed(stream, k * m).expect("wide");
+            let mut auto = DeviceBuffer::<f32>::zeroed(stream, k * m).expect("auto");
+            let elem = gpu.elem();
+            elem.enqueue_rms_norm_wide(stream, &x, &gain, 1e-6, k, m, &mut wide)
+                .expect("wide norm");
+            elem.enqueue_rms_norm(stream, &x, &gain, 1e-6, k, m, &mut auto)
+                .expect("routed norm");
+            stream.synchronize().expect("synchronized");
+            let (wide, auto) = (
+                wide.to_host_vec(stream).expect("wide values"),
+                auto.to_host_vec(stream).expect("routed values"),
+            );
+            assert!(wide.iter().any(|v| *v != 0.0), "{k}x{m}: all zero");
+            for (i, (a, b)) in auto.iter().zip(&wide).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{k}x{m} value {i}: {a} against {b}"
+                );
+            }
+            eprintln!("norm {k} x {m}: {} values equal bit for bit", k * m);
+        }
+    }
+
+    /// `gated_join_narrow` is `gated_join`, every value's bits, at [`NARROW_SHAPES`]. Mutant: the
+    /// narrow join reads the scale row at the gain's index.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_narrow_join_is_the_wide_join_bit_for_bit() {
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let mut rng = crate::test_gguf::Rng(0x7a77_0a11_d00d_0003);
+        for (k, m) in NARROW_SHAPES {
+            let gain: Vec<f32> = (0..k).map(|_| rng.uni(0.1, 3.0)).collect();
+            let scale: Vec<f32> = (0..k).map(|_| rng.uni(0.5, 1.5)).collect();
+            let join = GatedJoin::load(stream, &gain, &scale, 1e-8).expect("a join");
+            let branch =
+                DeviceBuffer::from_host(stream, &wide_range_row(k * m, &mut rng)).expect("branch");
+            let resid = DeviceBuffer::from_host(stream, &wide_range_row(k * m, &mut rng))
+                .expect("residual");
+            let mut wide = DeviceBuffer::<f32>::zeroed(stream, k * m).expect("wide");
+            let mut auto = DeviceBuffer::<f32>::zeroed(stream, k * m).expect("auto");
+            let elem = gpu.elem();
+            elem.enqueue_gated_join_wide(stream, &join, (&branch, &resid), m, &mut wide)
+                .expect("wide join");
+            elem.enqueue_gated_join(stream, &join, (&branch, &resid), m, &mut auto)
+                .expect("routed join");
+            stream.synchronize().expect("synchronized");
+            let (wide, auto) = (
+                wide.to_host_vec(stream).expect("wide values"),
+                auto.to_host_vec(stream).expect("routed values"),
+            );
+            assert!(wide.iter().any(|v| *v != 0.0), "{k}x{m}: all zero");
+            for (i, (a, b)) in auto.iter().zip(&wide).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{k}x{m} value {i}: {a} against {b}"
+                );
+            }
+            eprintln!("join {k} x {m}: {} values equal bit for bit", k * m);
+        }
     }
 
     /// The scale a norm with no row behind it would write if `1/∞ = 0` stood:

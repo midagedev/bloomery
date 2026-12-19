@@ -68,16 +68,25 @@
 //! scale (mmvq.cu:811-818); here the activation is the engine's 128-value
 //! q8_1, and the sub-block product `d_s · s_s` is formed exactly before the
 //! one rounding.
+//!
+//! One column has its own entries, the same rule with the loads moved: `nvfp4_gemv1` issues the weight
+//! loads of four units together before folding them (the order of the folds is the rule's), holds no
+//! column loop and fits five blocks an SM, and `nvfp4_gate_up_silu` is two such products of one input
+//! and the SwiGLU join in one launch. Each value is the column-loop entry's, bit for bit.
 
 use crate::cores::{table16, table16_word};
+use crate::elem::silu_mul;
 use crate::kquant::q8_0::q8_0_code;
 use crate::planes::{self, Format};
 use crate::tensor::Q8Act;
 use crate::{DeviceTensor, GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::dotprod::dp4a_s32;
+use cuda_device::float::mul_rn_f32;
 use cuda_device::vector::{U32x4, as_vectors};
-use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, warp};
+use cuda_device::{
+    DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
+};
 use cuda_host::cuda_module;
 use gguf::quant::{KVALUES_MXFP4, e8m0_to_f32_half, fp4_pair, ue4m3_to_f32_half};
 use std::sync::Arc;
@@ -555,6 +564,103 @@ pub unsafe fn lane_partials<const M: usize, F: Fp4, const D_SHIFT: usize>(
     f
 }
 
+/// Units a lane of [`lane_partial_1col`] reads before it folds any: the weight loads of one batch are
+/// the memory round trip of the batch, and a row of `n` units takes `ceil(n / 32 / 4)` of them.
+pub const ONE_COL_BATCH: usize = 4;
+
+/// Lane `lane`'s partial of one row of format `F` against one q8_1 column (`q`, `d8` from their word
+/// 0): the sum [`lane_partials`] gives at one column, bit for bit — the lane's units ascending, each
+/// folded by [`Fp4::decode`] and [`Fp4::fma`] in the module doc's order — with the weight loads of
+/// [`ONE_COL_BATCH`] units issued together before the first of them is folded, and no column mask.
+/// The entry that holds it has no column count to carry: its registers are its walk's alone.
+///
+/// # Safety
+///
+/// As [`lane_partials`] at `M = 1`, `q0 = d0 = 0`: `n_units` the row's 32-value units, a multiple of
+/// `1 << D_SHIFT` and of the units an `e` word covers; `qs` holds at least `(row + 1) · n_units`
+/// vectors and `e` at least the word `F::scale_word((row + 1) · n_units − 1)`; `q.len() >= 256 ·
+/// ceil(n_units / 32)` and `d8.len() >= n_units >> D_SHIFT`; `lane < 32`; every scale byte of the row
+/// passes `F::scale_ok`.
+#[inline(always)]
+pub unsafe fn lane_partial_1col<F: Fp4, const D_SHIFT: usize>(
+    qs: &[U32x4],
+    e: &[u32],
+    row: usize,
+    n_units: usize,
+    q: &[u32],
+    d8: &[f32],
+    lane: usize,
+) -> f32 {
+    const {
+        assert!(D_SHIFT == 0 || D_SHIFT == 2);
+        assert!(ONE_COL_BATCH == 4);
+    };
+    let blk0 = row * n_units;
+    // Unit `b` of the row against the column, folded into `$f`.
+    macro_rules! fold {
+        ($f:ident, $v:expr, $ew:expr, $b:expr) => {{
+            let b: usize = $b;
+            let dec = F::decode($v.0, $ew, b);
+            let qb = 256 * (b >> 5) + (b & 31);
+            // SAFETY: b < n_units, so slot qb + 224 < 256·ceil(n_units/32) and the
+            // eight words qb + 32i are inside the column, and its scale b >> D_SHIFT
+            // inside the scales, both by this fn's contract.
+            let (x, dx) = unsafe {
+                (
+                    [
+                        *q.get_unchecked(qb),
+                        *q.get_unchecked(qb + 32),
+                        *q.get_unchecked(qb + 64),
+                        *q.get_unchecked(qb + 96),
+                        *q.get_unchecked(qb + 128),
+                        *q.get_unchecked(qb + 160),
+                        *q.get_unchecked(qb + 192),
+                        *q.get_unchecked(qb + 224),
+                    ],
+                    *d8.get_unchecked(b >> D_SHIFT),
+                )
+            };
+            $f = F::fma(&dec, &x, dx, $f);
+        }};
+    }
+    let mut f = 0.0f32;
+    let mut b = lane;
+    while b + 3 * 32 < n_units {
+        // SAFETY: b + 96 < n_units, so the vectors blk0 + b + 32i and their scale words
+        // (i < 4) are inside the row, inside qs and e by this fn's contract.
+        let (v0, v1, v2, v3, e0, e1, e2, e3) = unsafe {
+            (
+                *qs.get_unchecked(blk0 + b),
+                *qs.get_unchecked(blk0 + b + 32),
+                *qs.get_unchecked(blk0 + b + 64),
+                *qs.get_unchecked(blk0 + b + 96),
+                *e.get_unchecked(F::scale_word(blk0 + b)),
+                *e.get_unchecked(F::scale_word(blk0 + b + 32)),
+                *e.get_unchecked(F::scale_word(blk0 + b + 64)),
+                *e.get_unchecked(F::scale_word(blk0 + b + 96)),
+            )
+        };
+        fold!(f, v0, e0, b);
+        fold!(f, v1, e1, b + 32);
+        fold!(f, v2, e2, b + 64);
+        fold!(f, v3, e3, b + 96);
+        b += 4 * 32;
+    }
+    while b < n_units {
+        // SAFETY: b < n_units, so vector blk0 + b and its scale word are inside the row,
+        // inside qs and e by this fn's contract.
+        let (v, ew) = unsafe {
+            (
+                *qs.get_unchecked(blk0 + b),
+                *e.get_unchecked(F::scale_word(blk0 + b)),
+            )
+        };
+        fold!(f, v, ew, b);
+        b += 32;
+    }
+    f
+}
+
 // ------------------------------------------------------------------ host
 
 /// The MXFP4 block sum on the host: the 32 codes of a file block
@@ -633,9 +739,14 @@ pub fn repack<F: Fp4>(bytes: &[u8], rows: usize, k: usize) -> Result<Planes, Gpu
 const NV_BLOCK: u32 = 256;
 /// Rows a block computes: one per warp.
 const NV_ROWS_PER_BLOCK: usize = NV_BLOCK as usize / 32;
+/// Row pairs a block of the gate·up entry computes: four gate rows and the four up rows of the same
+/// indices.
+const NV_GATE_UP_ROWS: usize = NV_ROWS_PER_BLOCK / 2;
 
 // The entry's launch attributes spell the block as a literal.
 const _: () = assert!(NV_BLOCK == 256);
+// The gate·up entry pairs each gate warp with the up warp NV_GATE_UP_ROWS above it.
+const _: () = assert!(NV_ROWS_PER_BLOCK == 2 * NV_GATE_UP_ROWS);
 
 #[cuda_module]
 mod nvfp4_kernels {
@@ -737,6 +848,297 @@ mod nvfp4_kernels {
         col!(6);
         col!(7);
     }
+
+    /// [`nvfp4_gemv`] at one column: `y[r] = scale · Σ` row `r` against q8_1 column 0, one warp per
+    /// row, eight rows per block, the lane's units ascending ([`lane_partial_1col`], the weight
+    /// loads of four units issued together) and the warp butterfly: every row's value is
+    /// [`nvfp4_gemv`]'s at `m = 1`, bit for bit. The entry holds no column loop and no mask, so its
+    /// registers are its one walk's and five blocks stay resident on an SM.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 5)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= n_rows * 32 * n_sb,
+            e.len() >= n_rows * 4 * n_sb,
+            q.len() >= 256 * iters,
+            d8.len() >= 2 * n_sb,
+            4 * iters >= n_sb,
+            y.len() >= n_rows
+        )
+    )]
+    pub fn nvfp4_gemv1(
+        qs: &[u32],
+        e: &[u32],
+        q: &[u32],
+        d8: &[f32],
+        n_rows: u32,
+        n_sb: u32,
+        iters: u32,
+        scale: f32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let t = thread::index_1d().get() % NV_BLOCK as usize;
+        let row = (thread::index_1d().get() / NV_BLOCK as usize) * NV_ROWS_PER_BLOCK + t / 32;
+        let n_rows = n_rows as usize;
+        if row >= n_rows {
+            return;
+        }
+        // The launcher hands a plane of whole vectors (`k / 8` words a row,
+        // a multiple of 32), so the view exists; the return is grid-uniform.
+        let Some(qv) = as_vectors::<U32x4>(qs) else {
+            return;
+        };
+        let _ = iters;
+        // SAFETY: n_units = 8·n_sb is a multiple of 4; row < n_rows, so the row's 8·n_sb
+        // vectors and its 4·n_sb scale words (one a block, word g >> 1 for unit g) are inside
+        // qs and e (the first two bounds); the column has 256·iters >= 256·ceil(n_units/32) q
+        // words (the iters bound) and 2·n_sb = n_units/4 scales (the d8 bound); lane < 32; the
+        // repack took every scale byte.
+        let f = unsafe {
+            lane_partial_1col::<Nvfp4, 2>(
+                qv,
+                e,
+                row,
+                8 * n_sb as usize,
+                q,
+                d8,
+                warp::lane_id() as usize,
+            )
+        };
+        let s = warp::reduce_sum_f32(f);
+        if warp::lane_id() == 0 {
+            // SAFETY: row < n_rows <= y.len() by the launch contract; lane 0 of the row's warp
+            // is its only writer.
+            unsafe { *y.get_unchecked_mut(row) = s * scale };
+        }
+    }
+
+    /// The dense feed-forward's first half at one column: `y[r] = silu(g_r) · u_r`, `g_r` and `u_r`
+    /// the rows `r` of two NVFP4 tensors of one shape against q8_1 column 0, each a row's value
+    /// [`nvfp4_gemv1`]'s (times its tensor's scale, one rounding), joined by `silu_mul` the way
+    /// the `swiglu` entry joins two buffers. A block is eight warps: four gate rows and the four up
+    /// rows of the same indices, so the two matrices stream in one launch and the products meet in
+    /// shared memory.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 5)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            gqs.len() >= n_rows * 32 * n_sb,
+            ge.len() >= n_rows * 4 * n_sb,
+            uqs.len() >= n_rows * 32 * n_sb,
+            ue.len() >= n_rows * 4 * n_sb,
+            q.len() >= 256 * iters,
+            d8.len() >= 2 * n_sb,
+            4 * iters >= n_sb,
+            y.len() >= n_rows
+        )
+    )]
+    pub fn nvfp4_gate_up_silu(
+        gqs: &[u32],
+        ge: &[u32],
+        uqs: &[u32],
+        ue: &[u32],
+        q: &[u32],
+        d8: &[f32],
+        n_rows: u32,
+        n_sb: u32,
+        iters: u32,
+        gate_scale: f32,
+        up_scale: f32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut PAIR: SharedArray<f32, NV_ROWS_PER_BLOCK> = SharedArray::UNINIT;
+
+        let tid = thread::threadIdx_x() as usize;
+        let warp_id = tid / 32;
+        let lane = warp::lane_id() as usize;
+        let n_rows = n_rows as usize;
+        let row = thread::blockIdx_x() as usize * NV_GATE_UP_ROWS + (warp_id % NV_GATE_UP_ROWS);
+        let up = warp_id >= NV_GATE_UP_ROWS;
+        // The planes are whole vectors by the launcher's check; the view is grid-uniform.
+        let (Some(gv), Some(uv)) = (as_vectors::<U32x4>(gqs), as_vectors::<U32x4>(uqs)) else {
+            return;
+        };
+        let (qv, ew, scale) = if up {
+            (uv, ue, up_scale)
+        } else {
+            (gv, ge, gate_scale)
+        };
+        let _ = iters;
+        // A row past `n_rows` contributes an exact zero and its value is never written.
+        let f = if row < n_rows {
+            // SAFETY: as `nvfp4_gemv1`'s, the warp's plane pair chosen by `up` (both bounded alike
+            // by the launch contract) and row < n_rows checked here.
+            unsafe { lane_partial_1col::<Nvfp4, 2>(qv, ew, row, 8 * n_sb as usize, q, d8, lane) }
+        } else {
+            0.0
+        };
+        let s = warp::reduce_sum_f32(f);
+        // SAFETY: PAIR is this block's own shared allocation; the raw form is the only way to
+        // reach it without a reference to a `static mut`. Slot warp_id < NV_ROWS_PER_BLOCK, one lane a
+        // warp writes it, and the barrier orders it before the reads.
+        let pair = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PAIR) };
+        if lane == 0 {
+            // SAFETY: warp_id < NV_ROWS_PER_BLOCK is inside the array.
+            unsafe { *pair.add(warp_id) = mul_rn_f32(s, scale) };
+        }
+        thread::sync_threads();
+        if tid < NV_GATE_UP_ROWS {
+            let r = thread::blockIdx_x() as usize * NV_GATE_UP_ROWS + tid;
+            if r < n_rows {
+                // SAFETY: slots tid and tid + NV_GATE_UP_ROWS are below NV_ROWS_PER_BLOCK and were written before the
+                // barrier; r < n_rows <= y.len() by the launch contract, and thread tid of this
+                // block is its row's only writer.
+                unsafe {
+                    *y.get_unchecked_mut(r) =
+                        silu_mul(*pair.add(tid), *pair.add(tid + NV_GATE_UP_ROWS));
+                }
+            }
+        }
+    }
+
+    /// Four NVFP4 tensors of one input width against one q8_1 column, in one launch: the blocks
+    /// `[0, ceil(n0/8))` run tensor 0's rows, the next `ceil(n1/8)` tensor 1's, and so on, each warp
+    /// one row exactly as [`nvfp4_gemv1`] runs it ([`lane_partial_1col`], the butterfly, one multiply
+    /// by that tensor's scale): every row of every tensor is [`nvfp4_gemv1`]'s value, bit for bit.
+    /// The four share the column, so the activation is read once a block and the small tensors'
+    /// blocks ride in the big ones' waves instead of paying a launch's ramp and tail of their own.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 5)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs0.len() >= n0 * 32 * n_sb,
+            e0.len() >= n0 * 4 * n_sb,
+            y0.len() >= n0,
+            qs1.len() >= n1 * 32 * n_sb,
+            e1.len() >= n1 * 4 * n_sb,
+            y1.len() >= n1,
+            qs2.len() >= n2 * 32 * n_sb,
+            e2.len() >= n2 * 4 * n_sb,
+            y2.len() >= n2,
+            qs3.len() >= n3 * 32 * n_sb,
+            e3.len() >= n3 * 4 * n_sb,
+            y3.len() >= n3,
+            q.len() >= 256 * iters,
+            d8.len() >= 2 * n_sb,
+            4 * iters >= n_sb
+        )
+    )]
+    pub fn nvfp4_gemv1_quad(
+        qs0: &[u32],
+        e0: &[u32],
+        qs1: &[u32],
+        e1: &[u32],
+        qs2: &[u32],
+        e2: &[u32],
+        qs3: &[u32],
+        e3: &[u32],
+        q: &[u32],
+        d8: &[f32],
+        n0: u32,
+        n1: u32,
+        n2: u32,
+        n3: u32,
+        n_sb: u32,
+        iters: u32,
+        s0: f32,
+        s1: f32,
+        s2: f32,
+        s3: f32,
+        mut y0: DisjointSlice<f32>,
+        mut y1: DisjointSlice<f32>,
+        mut y2: DisjointSlice<f32>,
+        mut y3: DisjointSlice<f32>,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let (n0, n1, n2, n3) = (n0 as usize, n1 as usize, n2 as usize, n3 as usize);
+        let (b0, b1, b2) = (
+            n0.div_ceil(NV_ROWS_PER_BLOCK),
+            n1.div_ceil(NV_ROWS_PER_BLOCK),
+            n2.div_ceil(NV_ROWS_PER_BLOCK),
+        );
+        let block = thread::blockIdx_x() as usize;
+        // The tensor this block runs and the block's index inside it: grid-uniform.
+        let (which, rb) = if block < b0 {
+            (0u32, block)
+        } else if block < b0 + b1 {
+            (1, block - b0)
+        } else if block < b0 + b1 + b2 {
+            (2, block - b0 - b1)
+        } else {
+            (3, block - b0 - b1 - b2)
+        };
+        let row = rb * NV_ROWS_PER_BLOCK + tid / 32;
+        let n_rows = match which {
+            0 => n0,
+            1 => n1,
+            2 => n2,
+            _ => n3,
+        };
+        if row >= n_rows {
+            return;
+        }
+        // The planes are whole vectors by the launcher's check; the views are grid-uniform.
+        let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
+            as_vectors::<U32x4>(qs0),
+            as_vectors::<U32x4>(qs1),
+            as_vectors::<U32x4>(qs2),
+            as_vectors::<U32x4>(qs3),
+        ) else {
+            return;
+        };
+        let (qv, ew) = match which {
+            0 => (v0, e0),
+            1 => (v1, e1),
+            2 => (v2, e2),
+            _ => (v3, e3),
+        };
+        let _ = iters;
+        // SAFETY: as `nvfp4_gemv1`'s, the plane pair chosen by `which` (each bounded by the
+        // launch contract at its own row count) and row < that count checked above.
+        let f = unsafe {
+            lane_partial_1col::<Nvfp4, 2>(
+                qv,
+                ew,
+                row,
+                8 * n_sb as usize,
+                q,
+                d8,
+                warp::lane_id() as usize,
+            )
+        };
+        let s = warp::reduce_sum_f32(f);
+        if warp::lane_id() == 0 {
+            // SAFETY: row < the tensor's row count <= its y's length by the launch contract;
+            // lane 0 of the row's warp is its only writer.
+            unsafe {
+                match which {
+                    0 => *y0.get_unchecked_mut(row) = s * s0,
+                    1 => *y1.get_unchecked_mut(row) = s * s1,
+                    2 => *y2.get_unchecked_mut(row) = s * s2,
+                    _ => *y3.get_unchecked_mut(row) = s * s3,
+                }
+            }
+        }
+    }
 }
 
 /// An NVFP4 weight resident in the card layout: the two planes of
@@ -767,9 +1169,11 @@ impl Nvfp4Kernels {
 
     /// Enqueue `y = scale · W · act` over the `act.m()` (1..=8) columns of
     /// the q8_1 rows `act`, token-major (`y[c · rows + r]`), `W` the planes
-    /// of `w` with `act.k()` values a row. Another plane width, a row count
-    /// the planes disagree on, more than eight columns or a short `y` is a
-    /// named error. Asynchronous, allocation-free, capturable.
+    /// of `w` with `act.k()` values a row: one column runs the one-column
+    /// entry, more the column-loop entry, each row's value the same bits
+    /// either way ([`Self::enqueue_gemv_cols`]). Another plane width, a row
+    /// count the planes disagree on, more than eight columns or a short `y`
+    /// is a named error. Asynchronous, allocation-free, capturable.
     pub fn enqueue_gemv(
         &self,
         stream: &CudaStream,
@@ -778,6 +1182,155 @@ impl Nvfp4Kernels {
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let what = "Nvfp4Kernels::enqueue_gemv";
+        let rows = self.check_gemv(what, w, act, y)?;
+        if act.m() == 1 {
+            self.launch_gemv1(what, stream, w, act, rows, y)
+        } else {
+            self.launch_gemv_cols(what, stream, w, act, rows, y)
+        }
+    }
+
+    /// [`Self::enqueue_gemv`] through the column-loop entry at any column
+    /// count, one included: the reference the one-column entry is held to
+    /// bit for bit, and a bench arm.
+    pub fn enqueue_gemv_cols(
+        &self,
+        stream: &CudaStream,
+        w: Nvfp4Weight<'_>,
+        act: &Q8Act,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_gemv_cols";
+        let rows = self.check_gemv(what, w, act, y)?;
+        self.launch_gemv_cols(what, stream, w, act, rows, y)
+    }
+
+    /// Enqueue `y[r] = silu(g_r) · u_r` over the rows of two NVFP4 tensors of one shape against the
+    /// one-column q8_1 form `act`: `g_r` and `u_r` are `gate`'s and `up`'s row `r` as
+    /// [`Self::enqueue_gemv`] gives it at one column, and the join is the `swiglu` entry's
+    /// (`ElemKernels::enqueue_swiglu` over the two rows' buffers), bit for bit, in one launch.
+    /// Two shapes, a second column, a plane width other than `act`'s or a short `y` is a named error.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gate_up_silu(
+        &self,
+        stream: &CudaStream,
+        (gate, up): (Nvfp4Weight<'_>, Nvfp4Weight<'_>),
+        act: &Q8Act,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_gate_up_silu";
+        let rows = self.check_gemv(what, gate, act, y)?;
+        let up_rows = self.check_gemv(what, up, act, y)?;
+        if act.m() != 1 || up_rows != rows {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "one column over two tensors of one row count; got {} columns, {rows} and \
+                     {up_rows} rows",
+                    act.m()
+                ),
+            ));
+        }
+        let n_sb = act.n_sb();
+        let grid = launch_u32(what, "grid", rows.div_ceil(NV_GATE_UP_ROWS))?;
+        let prep = self
+            .module
+            .prepare_nvfp4_gate_up_silu(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.nvfp4_gate_up_silu(
+            stream,
+            &prep,
+            gate.qs.buf(),
+            gate.e.buf(),
+            up.qs.buf(),
+            up.e.buf(),
+            &act.q4,
+            &act.d8,
+            launch_u32(what, "n_rows", rows)?,
+            launch_u32(what, "n_sb", n_sb)?,
+            launch_u32(what, "iters", n_sb.div_ceil(4))?,
+            gate.scale,
+            up.scale,
+            y,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue four projections of one input in one launch: `ys[i] = scale_i · W_i · act` over the
+    /// one-column q8_1 form `act`, each `W_i` of `parts[i]` with `act.k()` values a row, each value
+    /// [`Self::enqueue_gemv`]'s at one column bit for bit (the `nvfp4_gemv1_quad` entry runs
+    /// [`Self::enqueue_gemv`]'s row walk over the four tensors' rows in one grid). The shape of an
+    /// attention layer's q, output gate, k and v. A second column, a plane width other than `act`'s
+    /// or a short output is a named error. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gemv_quad(
+        &self,
+        stream: &CudaStream,
+        parts: [Nvfp4Weight<'_>; 4],
+        act: &Q8Act,
+        [y0, y1, y2, y3]: [&mut DeviceBuffer<f32>; 4],
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_gemv_quad";
+        if act.m() != 1 {
+            return Err(GpuError::shape(
+                what,
+                format!("one column, got {}", act.m()),
+            ));
+        }
+        let rows = [
+            self.check_gemv(what, parts[0], act, y0)?,
+            self.check_gemv(what, parts[1], act, y1)?,
+            self.check_gemv(what, parts[2], act, y2)?,
+            self.check_gemv(what, parts[3], act, y3)?,
+        ];
+        let n_sb = act.n_sb();
+        let grid = launch_u32(
+            what,
+            "grid",
+            rows.iter().map(|r| r.div_ceil(NV_ROWS_PER_BLOCK)).sum(),
+        )?;
+        let prep = self
+            .module
+            .prepare_nvfp4_gemv1_quad(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.nvfp4_gemv1_quad(
+            stream,
+            &prep,
+            parts[0].qs.buf(),
+            parts[0].e.buf(),
+            parts[1].qs.buf(),
+            parts[1].e.buf(),
+            parts[2].qs.buf(),
+            parts[2].e.buf(),
+            parts[3].qs.buf(),
+            parts[3].e.buf(),
+            &act.q4,
+            &act.d8,
+            launch_u32(what, "n_rows 0", rows[0])?,
+            launch_u32(what, "n_rows 1", rows[1])?,
+            launch_u32(what, "n_rows 2", rows[2])?,
+            launch_u32(what, "n_rows 3", rows[3])?,
+            launch_u32(what, "n_sb", n_sb)?,
+            launch_u32(what, "iters", n_sb.div_ceil(4))?,
+            parts[0].scale,
+            parts[1].scale,
+            parts[2].scale,
+            parts[3].scale,
+            y0,
+            y1,
+            y2,
+            y3,
+        )?;
+        Ok(())
+    }
+
+    /// The launch checks every gemv entry shares: the code plane's 16-byte
+    /// alignment, the planes' widths against `act`'s `K`, one row count, one
+    /// to eight columns and an output of `m · rows` values. The row count.
+    fn check_gemv(
+        &self,
+        what: &'static str,
+        w: Nvfp4Weight<'_>,
+        act: &Q8Act,
+        y: &DeviceBuffer<f32>,
+    ) -> Result<usize, GpuError> {
         crate::tensor::check_alignment::<U32x4, _>(what, "qs", w.qs.buf())?;
         let (k, m, rows) = (act.k(), act.m(), w.qs.rows());
         if w.qs.cols() != k / 8 || w.e.cols() != k / NV_BLOCK_VALUES || w.e.rows() != rows {
@@ -804,6 +1357,48 @@ impl Nvfp4Kernels {
                 ),
             ));
         }
+        Ok(rows)
+    }
+
+    fn launch_gemv1(
+        &self,
+        what: &'static str,
+        stream: &CudaStream,
+        w: Nvfp4Weight<'_>,
+        act: &Q8Act,
+        rows: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let n_sb = act.n_sb();
+        let grid = launch_u32(what, "grid", rows.div_ceil(NV_ROWS_PER_BLOCK))?;
+        let prep = self
+            .module
+            .prepare_nvfp4_gemv1(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.nvfp4_gemv1(
+            stream,
+            &prep,
+            w.qs.buf(),
+            w.e.buf(),
+            &act.q4,
+            &act.d8,
+            launch_u32(what, "n_rows", rows)?,
+            launch_u32(what, "n_sb", n_sb)?,
+            launch_u32(what, "iters", n_sb.div_ceil(4))?,
+            w.scale,
+            y,
+        )?;
+        Ok(())
+    }
+
+    fn launch_gemv_cols(
+        &self,
+        what: &'static str,
+        stream: &CudaStream,
+        w: Nvfp4Weight<'_>,
+        act: &Q8Act,
+        rows: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
         let n_sb = act.n_sb();
         let grid = launch_u32(what, "grid", rows.div_ceil(NV_ROWS_PER_BLOCK))?;
         let prep = self
@@ -817,7 +1412,7 @@ impl Nvfp4Kernels {
             &act.q4,
             &act.d8,
             launch_u32(what, "n_rows", rows)?,
-            launch_u32(what, "m", m)?,
+            launch_u32(what, "m", act.m())?,
             launch_u32(what, "n_sb", n_sb)?,
             launch_u32(what, "iters", n_sb.div_ceil(4))?,
             w.scale,
@@ -934,6 +1529,222 @@ mod tests {
         match repack::<Mxfp4>(&mx, 2, 128) {
             Err(e) => assert!(e.to_string().contains("row 1 block 1"), "{e}"),
             Ok(_) => panic!("MXFP4 scale 255 repacked"),
+        }
+    }
+
+    /// A random NVFP4 tensor of `rows` x `k` on the card (scales in an octave-wide band so a row's
+    /// terms stay in f32's range) and its one-column q8_1 activation of a random f32 row.
+    fn random_site(
+        gpu: &crate::Gpu,
+        (rows, k): (usize, usize),
+        rng: &mut crate::test_gguf::Rng,
+    ) -> (DeviceTensor<u32>, DeviceTensor<u32>, Q8Act) {
+        let stream = gpu.stream();
+        let bytes = crate::test_gguf::nvfp4_random_scales(rows, k, rng, 0x30..0x48);
+        let planes = repack::<Nvfp4>(&bytes, rows, k).unwrap_or_else(|e| panic!("{e}"));
+        let qs = DeviceTensor::upload(stream, &planes.qs, rows, k / 8).expect("code plane");
+        let e = DeviceTensor::upload(stream, &planes.e, rows, k / 64).expect("scale plane");
+        let x: Vec<f32> = (0..k).map(|_| rng.uni(-3.0, 3.0)).collect();
+        let x = DeviceBuffer::from_host(stream, &x).expect("activation row");
+        let mut act = Q8Act::with_k(stream, 1, k).expect("q8_1 form");
+        gpu.enqueue_quantize_q8_1_on(stream, &x, &mut act, gpu.unlabelled_sink())
+            .expect("quantize");
+        (qs, e, act)
+    }
+
+    /// The shapes the one-column entries are held at: Glimmer's sites (k and v, q and the out gate,
+    /// o, down, the head's width), and widths that end a lane's batch loop each way (a lane with
+    /// no unit, only the single-unit tail, whole batches, batches and a tail), a row count off the
+    /// block's eight and off the gate·up block's four.
+    const ONE_COL_SHAPES: [(usize, usize); 9] = [
+        (256, 6656),
+        (4096, 6656),
+        (6656, 4096),
+        (800, 19968),
+        (16, 256),
+        (24, 1280),
+        (40, 16384),
+        (13, 3584),
+        (7, 768),
+    ];
+
+    /// The one-column entry is the column-loop entry at one column, every value's bits, at every
+    /// shape of [`ONE_COL_SHAPES`]. Mutant: the batch folds its second and third units swapped.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_nvfp4_one_column_entry_is_the_column_loop_entry_bit_for_bit() {
+        let gpu = crate::Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let kernels = Nvfp4Kernels::load(gpu.context()).expect("NVFP4 kernels");
+        let mut rng = crate::test_gguf::Rng(0x1c01_c01c_01c0_1c01);
+        for (rows, k) in ONE_COL_SHAPES {
+            let (qs, e, act) = random_site(&gpu, (rows, k), &mut rng);
+            let w = Nvfp4Weight {
+                qs: &qs,
+                e: &e,
+                scale: 0.01,
+            };
+            let mut one = DeviceBuffer::<f32>::zeroed(stream, rows).expect("one-column output");
+            let mut cols = DeviceBuffer::<f32>::zeroed(stream, rows).expect("column-loop output");
+            kernels
+                .enqueue_gemv(stream, w, &act, &mut one)
+                .expect("one-column entry");
+            kernels
+                .enqueue_gemv_cols(stream, w, &act, &mut cols)
+                .expect("column-loop entry");
+            stream.synchronize().expect("synchronized");
+            let (one, cols) = (
+                one.to_host_vec(stream).expect("one-column values"),
+                cols.to_host_vec(stream).expect("column-loop values"),
+            );
+            assert!(one.iter().any(|v| *v != 0.0), "{rows}x{k}: all zero");
+            for (r, (a, b)) in one.iter().zip(&cols).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{rows}x{k} row {r}: {a} against {b}"
+                );
+            }
+            eprintln!("one-column entry {rows}x{k}: {rows} rows equal bit for bit");
+        }
+    }
+
+    /// The fused gate·up·SwiGLU entry is two column-loop gemvs and the `swiglu` entry's join, every
+    /// value's bits, at [`ONE_COL_SHAPES`]. Mutant: the up tensor's scale is the gate's.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_nvfp4_gate_up_silu_is_two_gemvs_and_the_swiglu_bit_for_bit() {
+        let gpu = crate::Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let kernels = Nvfp4Kernels::load(gpu.context()).expect("NVFP4 kernels");
+        let mut rng = crate::test_gguf::Rng(0x5a5a_c0de_f00d_0001);
+        for (rows, k) in ONE_COL_SHAPES {
+            let (gqs, ge, act) = random_site(&gpu, (rows, k), &mut rng);
+            let (uqs, ue, _) = random_site(&gpu, (rows, k), &mut rng);
+            let (gate, up) = (
+                Nvfp4Weight {
+                    qs: &gqs,
+                    e: &ge,
+                    scale: 0.02,
+                },
+                Nvfp4Weight {
+                    qs: &uqs,
+                    e: &ue,
+                    scale: 0.015,
+                },
+            );
+            let mut g = DeviceBuffer::<f32>::zeroed(stream, rows).expect("gate rows");
+            let mut u = DeviceBuffer::<f32>::zeroed(stream, rows).expect("up rows");
+            let mut want = DeviceBuffer::<f32>::zeroed(stream, rows).expect("reference");
+            let mut got = DeviceBuffer::<f32>::zeroed(stream, rows).expect("fused");
+            kernels
+                .enqueue_gemv_cols(stream, gate, &act, &mut g)
+                .expect("gate");
+            kernels
+                .enqueue_gemv_cols(stream, up, &act, &mut u)
+                .expect("up");
+            gpu.elem()
+                .enqueue_swiglu(stream, &g, &u, rows, &mut want)
+                .expect("swiglu");
+            kernels
+                .enqueue_gate_up_silu(stream, (gate, up), &act, &mut got)
+                .expect("fused entry");
+            stream.synchronize().expect("synchronized");
+            let (want, got) = (
+                want.to_host_vec(stream).expect("reference values"),
+                got.to_host_vec(stream).expect("fused values"),
+            );
+            assert!(got.iter().any(|v| *v != 0.0), "{rows}x{k}: all zero");
+            for (r, (a, b)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{rows}x{k} row {r}: {a} against {b}"
+                );
+            }
+            eprintln!("gate·up·silu {rows}x{k}: {rows} rows equal bit for bit");
+        }
+    }
+
+    /// Row counts of the four tensors of a quad launch at one input width: Glimmer's q, out gate, k
+    /// and v; tensors with a partial block (13, 5, 3), blocks that straddle the tensor boundaries and
+    /// tensors of one row.
+    const QUAD_SHAPES: [([usize; 4], usize); 5] = [
+        ([4096, 4096, 256, 256], 6656),
+        ([13, 7, 5, 3], 256),
+        ([16, 8, 8, 8], 1280),
+        ([40, 1, 9, 24], 3584),
+        ([1, 1, 1, 17], 768),
+    ];
+
+    /// The quad entry is four one-column gemvs, every value's bits, at [`QUAD_SHAPES`] (the
+    /// reference is the column-loop entry). Mutant: the third tensor's scale is the second's.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_nvfp4_quad_entry_is_four_column_loop_gemvs_bit_for_bit() {
+        let gpu = crate::Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let kernels = Nvfp4Kernels::load(gpu.context()).expect("NVFP4 kernels");
+        let mut rng = crate::test_gguf::Rng(0x0a0d_4444_0000_0001);
+        for (rows, k) in QUAD_SHAPES {
+            let (qs0, e0, act) = random_site(&gpu, (rows[0], k), &mut rng);
+            let sites = [
+                (qs0, e0),
+                {
+                    let (qs, e, _) = random_site(&gpu, (rows[1], k), &mut rng);
+                    (qs, e)
+                },
+                {
+                    let (qs, e, _) = random_site(&gpu, (rows[2], k), &mut rng);
+                    (qs, e)
+                },
+                {
+                    let (qs, e, _) = random_site(&gpu, (rows[3], k), &mut rng);
+                    (qs, e)
+                },
+            ];
+            let scales = [0.011f32, 0.017, 0.023, 0.029];
+            let part = |i: usize| Nvfp4Weight {
+                qs: &sites[i].0,
+                e: &sites[i].1,
+                scale: scales[i],
+            };
+            let out = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n).expect("output");
+            let mut got = [out(rows[0]), out(rows[1]), out(rows[2]), out(rows[3])];
+            let mut want = [out(rows[0]), out(rows[1]), out(rows[2]), out(rows[3])];
+            for (i, w) in want.iter_mut().enumerate() {
+                kernels
+                    .enqueue_gemv_cols(stream, part(i), &act, w)
+                    .expect("column-loop entry");
+            }
+            let [g0, g1, g2, g3] = &mut got;
+            kernels
+                .enqueue_gemv_quad(
+                    stream,
+                    [part(0), part(1), part(2), part(3)],
+                    &act,
+                    [g0, g1, g2, g3],
+                )
+                .expect("quad entry");
+            stream.synchronize().expect("synchronized");
+            for i in 0..4 {
+                let (g, w) = (
+                    got[i].to_host_vec(stream).expect("quad values"),
+                    want[i].to_host_vec(stream).expect("column-loop values"),
+                );
+                for (r, (a, b)) in g.iter().zip(&w).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{rows:?}x{k} tensor {i} row {r}: {a} against {b}"
+                    );
+                }
+                assert!(
+                    g.iter().any(|v| *v != 0.0),
+                    "{rows:?}x{k} tensor {i}: all zero"
+                );
+            }
+            eprintln!("quad {rows:?} x {k}: every row equal bit for bit");
         }
     }
 }

@@ -1,0 +1,40 @@
+# G3d: what the one-column NVFP4 step is made of after g3c's route (nsys of 4dbba5773's serve seat, 91 replays, 1152 nodes = 52 x 22 + 8, kernel sum
+# 11,983 us of 12,192 us first-start to last-end, 8,323 us the byte floor at 1,792 GB/s for 14,910.8 MB a token). The terms that are not weight bytes [derived
+# from that table and the SASS/ptxas reading of 2026-12-19, sm_120a ptxas 13.3.73]:
+#   weights at the roof 8.32 ms; the gemvs ran 1,463..1,691 GB/s (gate/up 1,607, down 1,463, head 1,691), 8 gemvs a layer = 189 us of 221 us a layer
+#   glue 33 us a layer: rms_norm 2 x 4.01, gated_join 2 x 4.36 (the one-block rows: ~7 serial round trips for the cold gain), 5 quantizes ~1.05,
+#     swiglu 0.83, sigmoid 0.6, append 1.5, flash seg+merge 7.7
+# Levers in this tree (all bit-exact against the entries they replace; tests in mxfp4.rs and elem.rs):
+#   W1 rms_norm_narrow / gated_join_narrow (row <= 7,168 values, <= 16 rows): the loads written ahead of their use; ptxas (sass-scan --raw listing, sm_120a
+#     13.3.73) issues 31 of the norm's 56 loads before the first wait, 49 before its barrier (0x1260) and 7 after it; the join's 28 of 112, 85 and 27 (barrier
+#     0x1eb0): ~3 round trips (two before the barrier, one for the loads ptxas sank behind it) against ~7 -> 4.0 -> ~2.8 us, 4.36 -> ~3.1 us:
+#     -300 us (-150..-450)
+#   W2 nvfp4_gemv1: 48 registers (the old entry 64) so 5 blocks/SM (the 832-block down and o grids become one wave), 6 of the loop's 44 loads before its first
+#     wait (the old entry 2 of 74): k/v 6.06 -> ~3.3, down -245, q/gate -100, o -55: -850 us (-400..-1000)
+#   W3 nvfp4_gate_up_silu: gate, up and SwiGLU one launch over x quantized once. Its loop reads 2 of 44 loads before the first wait (the old entry's cadence,
+#     not gemv1's 6), so the gain is the launches and the quantize it removes (swiglu 0.83 + quantize 1.05 + two ~0.18 gaps = ~2.2 us a layer, ~115 us) plus
+#     what the pair's blocks gain at the roof: -150 us (-100..-350)
+# Sum -0.65..-1.8 ms, centre -0.9..-1.3 (-300 - 700 - 150 = -1.15): kernel sum 11.98 -> 10.2..11.4, centre 10.7..11.1 ms. Nodes 52 x 19 + 8 = 996 (-3 a layer: one quantize, gate, up
+# and swiglu become one launch). The wall is the one serial stream (single-stream chain of dependent kernels) plus ~0.2 ms of replay turn: a max of
+# nothing, a sum; HBM busy 152 us of ~210 us a layer, so every term here is on the critical path and none is in another resource's shadow.
+# This card's term is the graph kernels' sum a replay; the same table names which of W1..W3 moved (per-kernel means against the base table above).
+kind: profile
+question: after the glue and one-column gemv changes, does the replay's kernel sum fall from 11.98 ms to the 10.2..11.4 ms the paper gives, and which
+  of the three levers (norm/join narrow, one-column gemv, fused gate-up-silu) carries it?
+term: graph-kernel sum of one decode replay (ms, mean over the replays after the first three), nsys of bloomery-serve on /models/Muse-Glimmer-1.5-30B-NVFP4,
+  one /completion of 128 ids and 96 tokens (depth 128..224), temperature 0, RTX 5090 600 W, this tree's binary
+unit: ms
+predict: 10.2..11.4
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no other compute process on the 5090 before the request and after the trace (the
+  runner's [apps-before] and [health] lines; ComfyUI not running); the build is sm_120a; the load line prints graph_nodes 996 (52 x 19 + 8) and the table
+  names `nvfp4_gate_up_silu` 52 launches a replay, `nvfp4_gemv1` 313 (q, out gate, k, v, o and down a layer, and the head's one), `rms_norm_narrow` 106
+  and `gated_join_narrow` 104 (the base table's counts of `rms_norm` and `gated_join`), no `nvfp4_gemv` left and no `swiglu`; at least 80 whole replays after skipping three; the server answered http 200 with predicted_n 96; the witness block opens with the card name and
+  power limit and the Xid count is unchanged; /proc/pressure/io quiet at start and end
+decide-in: 10.2..11.4: the levers carry the sum; read each kernel's mean against the base table (norm 4.01, join 4.36, down 51.2, k/v 6.06, gate/up 46.51 us)
+  and A/B the changed binary against 4dbba5773 (docs/cards/glimmer-g3d-ab.card); the residue to name is the table's next largest non-weight term
+  (flash seg+merge ~400 us and the attention glue, in attention_h128.rs, g5b's file)
+decide-below: below 10.2: a lever beat its paper; check the per-kernel means for a sum that does not add up (a kernel missing from the table) before
+  the A/B, and the node count
+decide-above: above 11.4: one lever did not land; the per-kernel table names it (a mean at or above its base row). If it is W2 (gemv1 down/o at the
+  base rate), the wave-tail premise was wrong: keep the one-column kernel only where its row is faster (k, v, q, gate) and bench `*_gemvw_m1` against
+  `*_gemv_m1` per site; if W1, the arrays were in a local depot (ptxas -v stack frame) and the narrow kernels go to named scalars

@@ -1,0 +1,21 @@
+# G3d's second nsys: the same trace as docs/cards/glimmer-g3d-nsys.card on the tree with `nvfp4_gemv1_quad` (q, output gate, k and v one launch a layer). The first trace
+# (this round, 91 replays, 996 kernels a replay, kernel sum 10,781.9 us, first-start to last-end 10,963.1 us, in-chain gaps 181.1 us) holds the four launches at
+# 10.53, 10.53, 4.37 and 4.37 us (29.80 us a layer, 1,550 us a step). The quad launch reads their 32.6 MB (1,088 blocks: 512 + 512 + 32 + 32) in ~21..22 us [derived:
+# the bytes at 1.55..1.66 TB/s plus ~1 us of ramp]: -7.8..-8.8 us a layer, 52 layers: -405..-460 us, and 3 nodes a layer less (840 = 52 x 16 + 8), -28 us of gaps.
+# The term is the quad's mean us a launch, the kernel sum beside it; every other row of the table is the first trace's (read for a row that moved).
+kind: profile
+question: does the quad launch read the four attention projections in ~21..22 us, and does the replay's kernel sum fall from 10.78 ms by 0.25..0.52 ms?
+term: mean us of one `nvfp4_gemv1_quad` launch (grid 1088, block 256) over the replays after skipping three, nsys of bloomery-serve on /models/Muse-Glimmer-1.5-30B-NVFP4,
+  one /completion of 128 ids and 96 tokens (depth 128..224), temperature 0, RTX 5090 600 W, this tree's binary
+unit: us
+predict: 19.6..25
+condition: the lease held with this card, no other compute process on the 5090 before the request and after the trace (the runner's [apps-before] and [health] lines;
+  ComfyUI not running); the build is sm_120a; the table names `nvfp4_gemv1_quad` 52 launches a replay at grid 1088 and no `nvfp4_gemv1` at grid 512 or 32; the load line
+  prints graph_nodes 840; at least 80 whole replays after skipping three; the server answered http 200 with predicted_n 96; the witness block opens with the card name and
+  power limit and the Xid count is unchanged; /proc/pressure/io quiet at start and end
+decide-in: 19.6..25: the quad reads at the bytes' rate; the kernel sum (10.78 less 0.25..0.52 ms) and the A/B (docs/cards/glimmer-g3d-quad.card) say what the step gained;
+  the next residue is the table's largest non-weight row (flash seg + merge ~400 us, the joins and norms 410 us, the quantizes 230 us)
+decide-below: below 19.6: faster than the 1.66 TB/s read the bytes allow; check that the table's bytes (8,704 rows x 6,656 values) are the launch's and the rows' values
+  (the hw test says they are)
+decide-above: above 25: the blocks of k and v do not ride in the big ones' waves, or the 1.09 waves cost a tail; read the min and max of the launches and try k, v first in the
+  grid

@@ -750,6 +750,48 @@ pub fn kgemv_on(
     }
 }
 
+/// Whether four sites can take [`kgemv_quad_on`]: every one an NVFP4 site.
+#[must_use]
+pub fn kgemv_quad_fits(tys: [SiteTy; 4]) -> bool {
+    tys.iter().all(|t| matches!(t, SiteTy::Nvfp4))
+}
+
+/// The four NVFP4 sites `parts` (an attention layer's q, output gate, k and v) against the one
+/// column `act` in one launch, `ys[i]` the site `i`'s rows: each value is [`kgemv_on`]'s for that
+/// site, bit for bit ([`Nvfp4Kernels::enqueue_gemv_quad`]). A site of another type, or a second
+/// column, is a named error; [`kgemv_quad_fits`] asks first.
+pub fn kgemv_quad_on(
+    stream: &cuda_core::CudaStream,
+    kk: &KGemvKernels,
+    parts: [(SiteTy, &Weights, &str); 4],
+    act: &Q8Act,
+    ys: [&mut DeviceBuffer<f32>; 4],
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::kgemv_quad";
+    fn weight<'w>(
+        (ty, w, name): (SiteTy, &'w Weights, &str),
+    ) -> Result<crate::mxfp4::Nvfp4Weight<'w>, GpuError> {
+        match ty {
+            SiteTy::Nvfp4 => w.nvfp4(WHAT, name),
+            other => Err(GpuError::shape(
+                WHAT,
+                format!("{name} is {other}: the quad entry runs NVFP4 sites"),
+            )),
+        }
+    }
+    kk.nv.enqueue_gemv_quad(
+        stream,
+        [
+            weight(parts[0])?,
+            weight(parts[1])?,
+            weight(parts[2])?,
+            weight(parts[3])?,
+        ],
+        act,
+        ys,
+    )
+}
+
 /// `y = W · act` for Q5_0 site `name` over the `act.m()` columns of the
 /// `Q8Blocks32` rows `act`, row-major (`y[r · m + c]`). The weight is the
 /// packed plane [`Weights::load_where`] uploads (`pack_q5_0`, the one
@@ -1070,6 +1112,67 @@ impl ByName {
                 ),
             )),
         }
+    }
+}
+
+impl ByName {
+    /// Whether `gate` and `up` are NVFP4 sites of one shape: the pair [`ByName::gate_up_swiglu`] runs
+    /// as one launch at one column. Any other pair, or a name `w` does not hold, is no such pair (the
+    /// caller runs the two projections and the SwiGLU, which name a missing weight themselves).
+    #[must_use]
+    pub fn gate_up_fused(&self, w: &Weights, gate: &str, up: &str) -> bool {
+        let shape = |name: &str| {
+            let weight = w.resident("site::ByName::gate_up_fused", name).ok()?;
+            (of_resident(weight) == Some(SiteTy::Nvfp4)).then(|| (weight.rows(), weight.k()))
+        };
+        shape(gate).is_some() && shape(gate) == shape(up)
+    }
+
+    /// `glu = silu(gate · x) ⊙ (up · x)` over the one f32 row `x`, for a pair
+    /// [`ByName::gate_up_fused`] holds: the row quantized to q8_1 once and one launch over both
+    /// tensors, each value the by-name gemv's at that site followed by the SwiGLU entry's, bit for
+    /// bit. A pair that is not such a pair, or a form the load made no q8_1 row of, is refused by
+    /// name; a fault of the quantization raises into layer `layer`'s sink.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, the kernels, the pair, the layer, the row and the output (rust-quality R8)"
+    )]
+    pub fn gate_up_swiglu(
+        &mut self,
+        gpu: &Gpu,
+        kernels: Option<&ByNameKernels>,
+        (w, gate, up): (&Weights, &str, &str),
+        layer: usize,
+        x: &DeviceBuffer<f32>,
+        glu: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "site::ByName::gate_up_swiglu";
+        if !self.gate_up_fused(w, gate, up) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{gate} and {up} are not NVFP4 sites of one shape"),
+            ));
+        }
+        let k = kernels.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
+        let wk = w.resident(WHAT, gate)?.k();
+        let act = self
+            .acts
+            .iter_mut()
+            .find(|a| a.k() == wk && a.m() == 1)
+            .ok_or_else(|| {
+                GpuError::shape(
+                    WHAT,
+                    format!("{gate}: no q8_1 form of 1 column of {wk} values was made"),
+                )
+            })?;
+        let (stream, fault) = (gpu.stream(), gpu.layer_sink(layer)?);
+        gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+        k.kgemv.nv.enqueue_gate_up_silu(
+            stream,
+            (w.nvfp4(WHAT, gate)?, w.nvfp4(WHAT, up)?),
+            act,
+            glu,
+        )
     }
 }
 
