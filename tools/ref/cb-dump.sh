@@ -10,6 +10,7 @@
 #   CB_SCRIPT   its script's file name, as the messages and fixture_dump_tier name it
 #   CB_TREE     the llama.cpp tree the binary links (include/, ggml/include/, build/bin/libllama.so); not rebuilt here, since a
 #               rebuild moves the libllama md5 the sets name
+#   CB_BUILD_DIR  optional: the tree's build directory when it is not $CB_TREE/build (an out-of-tree build: bin/libllama.so lives there)
 #   CB_PATCH    optional: the patch file a patched tree carries (its sha256 and CB_PATCH_TAG name it in the sets' `# build`);
 #               unset for an unpatched tree, whose tracked files must then be clean and whose library md5 names the build
 #   CB_ARCH     the general.architecture the file must state;  CB_TITLE  the manifest's first comment line
@@ -30,7 +31,7 @@ cb_tree_record() {
   if [ -n "${CB_PATCH:-}" ]; then
     patch_sha=$(sha256sum "$CB_PATCH") || return
   fi
-  lib_path=$(readlink -f "$CB_TREE/build/bin/libllama.so") || return
+  lib_path=$(readlink -f "${CB_BUILD_DIR:-$CB_TREE/build}/bin/libllama.so") || return
   lib_md5=$(md5sum < "$lib_path") || return
   printf 'tree_commit %s\n' "$commit"
   if [ -n "${CB_PATCH:-}" ]; then
@@ -67,7 +68,7 @@ cb_source_sha() {
 cb_dump_build() {
   local out_var=${CB_ENV}_OUT out libdir src_sha tree dirty
   out=${!out_var:-$BLOOMERY_DATA/bin}
-  libdir=$CB_TREE/build/bin
+  libdir=${CB_BUILD_DIR:-$CB_TREE/build}/bin
   [ -f "$libdir/libllama.so" ] || { echo "$CB_SCRIPT: no libllama.so in $libdir (the tree is built there)" >&2; exit 66; }
   if [ -n "${CB_PATCH:-}" ]; then
     [ -f "$CB_PATCH" ] || { echo "$CB_SCRIPT: no $CB_PATCH (the patch the tree carries)" >&2; exit 66; }

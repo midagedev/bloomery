@@ -396,6 +396,34 @@ fn a_set_of_another_file_is_stale_by_name() -> Result<(), RefError> {
     Ok(())
 }
 
+/// A set whose header carries `# mutant` (the line a tool that runs a wrong graph on purpose writes) is no reference of any family,
+/// whatever file, build and architecture it states: the check refuses it naming the mutant, and the same lines without it pass.
+#[test]
+fn a_set_of_a_mutated_oracle_is_refused_by_name() -> Result<(), RefError> {
+    let dir = set_dir("mutant")?;
+    let row = "tensor\tx\t0\tf32\t1\t1\t1\t1\t4\t0\tNONE";
+    let lines = [
+        "# model\t/models/P/M-00001-of-00009.gguf",
+        "# build\tb0",
+        "# arch\ta",
+        KIND_V1,
+        row,
+        "# complete\t1\t0",
+    ];
+    manifest(&dir, &lines)?.check_family(&FAMILY)?;
+    let mut mutated = lines.to_vec();
+    mutated.insert(1, "# mutant\trope_full");
+    let err = manifest(&dir, &mutated)?
+        .check_family(&FAMILY)
+        .expect_err("a mutated oracle's set");
+    let err = err.to_string();
+    assert!(
+        err.contains(&dir.display().to_string()) && err.contains("`rope_full`"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&dir).map_err(|e| RefError::missing(&dir, e.to_string()))
+}
+
 /// The mask reader maps `0.0` and `-inf` to their f16 bits and refuses
 /// every other value — `-0.0` and NaN too — naming the row and the first
 /// offending value, a row that is not f16, and one whose plain file is not
