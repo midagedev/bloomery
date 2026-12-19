@@ -1,0 +1,11 @@
+Source of nemotron-cascade-chat-template.jinja (kept byte-exact; this file records it):
+
+The `tokenizer.chat_template` value of
+/models/Nemotron-Labs-Cascade-3-30B-A3B-GGUF/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-dense8.gguf
+(the file the nemotron turns probe, tools/ref/turns-timed.sh, serves), read with a GGUF reader.
+sha256 86775a351c546cdc86ed2125c263aefe6decf74be0c5643f05832acb3625583e  nemotron-cascade-chat-template.jinja
+
+The template keeps `truncate_history_thinking` false, so a history message keeps its `<think>` block; a
+tool message opens `<|im_start|>tool\n` (consecutive tool messages share one start); the generation
+prompt is `<|im_start|>assistant\n<think>`. The serve tests render a multi-turn agent prompt through it
+to read off the message starts a prompt call is cut at (`message_start_tests` in genloop.rs).

@@ -35,8 +35,10 @@
 //!   every Mamba-2 layer's scan state and conv ring in host memory (`checkpoint::Checkpoints`,
 //!   the one owner every hybrid family takes its points from). A prompt call takes one at each
 //!   of its marks: its end, every 16384 positions inside it, and the message starts the server
-//!   cuts it at ([`Seat::splits`]: the call's runs keep at least [`CUT_RUN`] ids either side,
-//!   so a run is the pass the uncut call runs). A request keeps the prefix it shares with what
+//!   cuts it at ([`Seat::splits`]: the server hands the seat the call's first message start and
+//!   its last three, which for a ChatML prompt are the generation header it ends on, that no
+//!   cut keeps, and the two messages before it; the call's runs keep at least [`CUT_RUN`] ids
+//!   either side, so a run is the pass the uncut call runs). A request keeps the prefix it shares with what
 //!   the slot holds as far as the whole held sequence, or the nearest checkpoint at or below
 //!   the shared prefix, and feeds the rest; with none below it the slot is reset and the
 //!   prompt fed again. The K/V planes are by position and are not copied. The checkpoints pin
@@ -451,8 +453,9 @@ impl<B: Marked + Rollback + Scans + 'static> Seat for Nemotron<B> {
         (at, (at < n.min(held as usize)).then(|| kept.to_string()))
     }
 
-    /// The call's cuts ([`prompt_cuts`]): the message starts the server marked, so the sequence
-    /// of the last message's turn and the one before it have their checkpoints.
+    /// The call's cuts ([`prompt_cuts`]): the message starts the server marked (the call's first
+    /// and its last three), so a conversation resumed from the last message's turn or from the
+    /// one before it restarts from that message's start.
     fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
         prompt_cuts(first, end, marks)
     }
@@ -738,4 +741,206 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .w("addr", server.local_addr()?)
         .eprint();
     Ok(server.run())
+}
+
+#[cfg(test)]
+mod tests {
+    use runtime::seqstate::{self, Ledger};
+    use serde_json::{Value, json};
+    use serve::{ChatTemplate, agent_messages, message_starts, render_messages, word_ids};
+
+    use super::prompt_cuts;
+
+    /// The chat templates the seat serves an agent with: Nemotron 3.5 Cascade's own (a `<think>`
+    /// generation header, tool results under the role `tool`) and the Nano's.
+    const TEMPLATES: [(&str, &str); 2] = [
+        (
+            "cascade",
+            include_str!(
+                "../../../../../serve/tests/fixtures/nemotron-cascade-chat-template.jinja"
+            ),
+        ),
+        (
+            "nano",
+            include_str!("../../../../../serve/tests/fixtures/nemotron-chat-template.jinja"),
+        ),
+    ];
+
+    /// The spacing of a prompt call's inner points: past every prompt here.
+    const EVERY: u32 = 4096;
+
+    /// Every mark `message_starts` hands back.
+    fn all(marks: Vec<usize>) -> Vec<usize> {
+        marks
+    }
+
+    /// The marks a prompt call got when the server handed back a call's first and last message
+    /// start only: the ends of `message_starts`'s answer.
+    fn first_and_last(marks: Vec<usize>) -> Vec<usize> {
+        let mut ends: Vec<usize> = marks
+            .first()
+            .into_iter()
+            .chain(marks.last())
+            .copied()
+            .collect();
+        ends.dedup();
+        ends
+    }
+
+    /// The seat's slot as the server drives it: the ids it holds and the ledger of its
+    /// checkpoints, which `marks` of a prompt call feed.
+    #[derive(Clone)]
+    struct Slot {
+        held: Vec<u32>,
+        ledger: Ledger,
+        marks: fn(Vec<usize>) -> Vec<usize>,
+    }
+
+    impl Slot {
+        fn new(marks: fn(Vec<usize>) -> Vec<usize>) -> Slot {
+            Slot {
+                held: Vec::new(),
+                ledger: Ledger::new(8, EVERY).expect("a ledger"),
+                marks,
+            }
+        }
+
+        /// One request for the prompt `ids`: the held sequence cut back to the checkpoint at or
+        /// below what it shares with `ids` (one position short of them, the last id being
+        /// stepped), the rest fed as prompt calls cut where [`prompt_cuts`] says, a point at each
+        /// call's end, and a reply of `reply` ids stepped. The position the request restarted at.
+        fn request(&mut self, ids: &[u32], marker: &[u32], reply: usize) -> usize {
+            let held = u32::try_from(self.held.len()).expect("positions");
+            let shared = self
+                .held
+                .iter()
+                .zip(ids)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let to = ids.len() - 1;
+            let kept = self
+                .ledger
+                .keep(u32::try_from(shared.min(to)).expect("positions"), held);
+            let at = kept.at as usize;
+            if kept.at < held {
+                self.ledger.cut(kept.at, held).expect("the cut");
+                self.ledger.applied();
+                self.held.truncate(at);
+            }
+            let marks = (self.marks)(message_starts(&ids[..to], marker, at));
+            let mut from = at;
+            for end in prompt_cuts(at, to, &marks).into_iter().chain([to]) {
+                self.ledger.call(u32::try_from(from).expect("positions"));
+                let call = (from, end);
+                for p in seqstate::marks(
+                    u32::try_from(call.0).expect("positions"),
+                    u32::try_from(call.1).expect("positions"),
+                    EVERY,
+                ) {
+                    self.ledger.take(p).expect("a take");
+                }
+                from = end;
+            }
+            self.held = ids.to_vec();
+            self.held
+                .extend((0..reply).map(|i| (1 << 30) | u32::try_from(i).expect("a few")));
+            at
+        }
+
+        fn points(&self) -> Vec<usize> {
+            self.ledger
+                .positions()
+                .into_iter()
+                .map(|p| p as usize)
+                .collect()
+        }
+    }
+
+    /// A prompt call's cut rule on marks: a mark keeps [`super::CUT_RUN`] ids either side, within
+    /// the call and past the last cut.
+    #[test]
+    fn a_cut_keeps_a_pass_of_ids_either_side() {
+        assert_eq!(prompt_cuts(0, 100, &[3, 9, 40, 91, 92]), [9, 40, 91]);
+        assert_eq!(prompt_cuts(0, 100, &[9, 17, 18, 26]), [9, 18]);
+        assert_eq!(prompt_cuts(50, 100, &[49, 50, 58, 59, 91, 92]), [59, 91]);
+    }
+
+    /// An agent turn's restart on the Cascade and Nano chat templates' prompts of two tool
+    /// rounds, the marks the server hands the seat and the cuts it makes of them: a cold prompt
+    /// call takes a checkpoint at the user's message, at the assistant's call, at the tool's
+    /// result and at its end (the generation header, five ids from the end, is a mark no cut
+    /// keeps); the next turn of the conversation restarts from the end of the prompt it extends;
+    /// a retry of the tool call (another result) restarts from the result's start, and a
+    /// regenerated call from the call's start, where the first-and-last rule restarted from the
+    /// user's message for both. Mutant: `LAST_STARTS` of 1 in `message_starts`.
+    #[test]
+    fn a_retry_of_the_last_turn_restarts_from_its_message() {
+        for (name, source) in TEMPLATES {
+            let t = ChatTemplate::parse(source).expect("the template parses");
+            let ids = |messages: &[Value]| word_ids(&render_messages(&t, messages, true));
+            let marker = word_ids("<|im_start|>");
+            let messages = agent_messages(2, "tool");
+            let start = |k: usize| word_ids(&render_messages(&t, &messages[..k], false)).len();
+            let a = ids(&messages);
+            let to = a.len() - 1;
+            let (user, call, result) = (start(1), start(4), start(5));
+            assert!(
+                user >= super::CUT_RUN && result + super::CUT_RUN <= to,
+                "{name}: the prompt's shape"
+            );
+
+            // A retry: the tool's last result is another one. A regenerated call: the assistant's
+            // last message reasons another way.
+            let mut retried = messages.clone();
+            retried[5]["content"] = json!("fn f2() { another body of file 2 }");
+            let mut regenerated = messages[..4].to_vec();
+            regenerated.push(json!({
+                "role": "assistant",
+                "content": "Opening file 2.",
+                "reasoning_content": "The bug is in file 2.",
+                "tool_calls": messages[4]["tool_calls"],
+            }));
+            // The next turn: the held prompt, then ids the reply did not make.
+            let next: Vec<u32> = a.iter().copied().chain([7, 8, 9]).collect();
+
+            type Rule = (&'static str, fn(Vec<usize>) -> Vec<usize>, [usize; 3]);
+            let rules: [Rule; 2] = [
+                ("the last three starts", all, [to, result, call]),
+                (
+                    "the first and the last start",
+                    first_and_last,
+                    [to, user, user],
+                ),
+            ];
+            for (rule, marks, restarts) in rules {
+                let mut cold = Slot::new(marks);
+                assert_eq!(
+                    cold.request(&a, &marker, 6),
+                    0,
+                    "{name} {rule}: a cold request"
+                );
+                let points = if rule == "the first and the last start" {
+                    vec![user, to]
+                } else {
+                    vec![user, call, result, to]
+                };
+                assert_eq!(
+                    cold.points(),
+                    points,
+                    "{name} {rule}: the points of a cold prompt"
+                );
+                for (what, prompt, want) in [
+                    ("the next turn", next.clone(), restarts[0]),
+                    ("a retried result", ids(&retried), restarts[1]),
+                    ("a regenerated call", ids(&regenerated), restarts[2]),
+                ] {
+                    assert_eq!(
+                        cold.clone().request(&prompt, &marker, 6),
+                        want,
+                        "{name} {rule}: {what}"
+                    );
+                }
+            }
+        }
+    }
 }

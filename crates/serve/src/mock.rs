@@ -767,6 +767,97 @@ fn encode_pieces(tok: &dyn Tokenizer, text: &str, mark: &str) -> Vec<u32> {
         .collect()
 }
 
+/// The ids of `text` as a vocabulary of whole words counts it, a unit test's model of a BPE
+/// where a rule reads how many ids a span holds: each special span (`<|…|>`, `<｜…｜>`,
+/// `<think>`, `</think>`) is one id, each run of letters and digits one id, every other
+/// character one id. An id is a hash of its text, so equal words are equal ids. A role header
+/// (`<|im_start|>assistant\n`) counts as the real vocabularies count it, three or four ids.
+#[must_use]
+pub fn word_ids(text: &str) -> Vec<u32> {
+    fn special(s: &str) -> Option<usize> {
+        for (open, close) in [("<|", "|>"), ("<｜", "｜>")] {
+            if let Some(rest) = s.strip_prefix(open) {
+                let end = rest.find(close)?;
+                if !rest[..end].contains(['\n', ' ', '<']) {
+                    return Some(open.len() + end + close.len());
+                }
+            }
+        }
+        ["<think>", "</think>"]
+            .into_iter()
+            .find(|t| s.starts_with(t))
+            .map(str::len)
+    }
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let n = special(rest).unwrap_or_else(|| {
+            if c.is_alphanumeric() {
+                rest.find(|c: char| !c.is_alphanumeric())
+                    .unwrap_or(rest.len())
+            } else {
+                c.len_utf8()
+            }
+        });
+        out.push(rest.as_bytes()[..n].iter().fold(0x811c_9dc5_u32, |h, &b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        }));
+        rest = &rest[n..];
+    }
+    out
+}
+
+/// The prompt `template` renders for `messages`, with the generation prompt when `generation`:
+/// the request's variables a unit test of a template's prompt needs (no BOS text, no tools).
+///
+/// # Panics
+///
+/// When the template refuses the messages.
+#[must_use]
+pub fn render_messages(
+    template: &crate::ChatTemplate,
+    messages: &[serde_json::Value],
+    generation: bool,
+) -> String {
+    let mut vars = serde_json::Map::new();
+    vars.insert("messages".into(), messages.to_vec().into());
+    vars.insert("bos_token".into(), "".into());
+    vars.insert("add_generation_prompt".into(), generation.into());
+    template.render(&vars).expect("the template renders")
+}
+
+/// An agent's conversation as a client sends it: a system prompt, the user's request, then
+/// `rounds` of an assistant message that calls `read_file` (with its reasoning) and the tool's
+/// result, the tool message's role `tool_role`. Tool arguments are objects, as the chat
+/// templates require.
+#[must_use]
+pub fn agent_messages(rounds: usize, tool_role: &str) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let mut messages = vec![
+        json!({"role": "system", "content": "You are a coding agent."}),
+        json!({"role": "user", "content": "Fix the failing test."}),
+    ];
+    for r in 1..=rounds {
+        messages.push(json!({
+            "role": "assistant",
+            "content": format!("Reading file {r}."),
+            "reasoning_content": format!("The failure points at file {r}."),
+            "tool_calls": [{
+                "id": format!("call_{r}"),
+                "type": "function",
+                "function": {"name": "read_file", "arguments": {"path": format!("src/f{r}.rs")}},
+            }],
+        }));
+        messages.push(json!({
+            "role": tool_role,
+            "tool_call_id": format!("call_{r}"),
+            "name": "read_file",
+            "content": format!("fn f{r}() {{ body of file {r} }}"),
+        }));
+    }
+    messages
+}
+
 /// The mock's vocabulary (see the module header).
 pub struct MockTokenizer;
 

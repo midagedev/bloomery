@@ -1552,9 +1552,16 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
 
 The nemotron seat serves Nemotron 3 Nano 4B (`--model nemotron -m PATH`), Nemotron 3.5 Bolt 74B-A9B and
 Nemotron-3.5-Lightning 30B-A3B, one sequence: `--parallel` above 1, a placement of more than one card or with a tier
-card, and a draft lever are refused. A Mamba-2 state cannot step back, so a request keeps what the slot holds only
-when its prompt extends the whole held sequence; any other prompt resets the slot. The seat runs no prompt cache. A
-Bolt or Lightning load the card cannot hold keeps the rest of its routed experts on the host, and pages past the
+card, and a draft lever are refused. A Mamba-2 state cannot step back, so the seat keeps it at checkpoints: host
+copies of every Mamba-2 layer's scan state and conv ring (`--checkpoint-budget` sets the bytes), taken at the end of
+each prompt call, every 16,384 positions inside it, and at the message starts a prompt call is cut at (its first
+message start and its last three, a cut only where both runs keep at least 9 ids). A request keeps the prefix it
+shares with the held sequence as far as the whole of it or the nearest checkpoint at or below the shared prefix, and
+feeds the rest; with no checkpoint below the shared prefix the slot resets. A load keeps as many checkpoints as its
+context has marks (every 16,384 positions, and its end) and one more: 17 at the default 262,144 positions, 2 at 1,024, so
+a small `--ctx-size` evicts message cuts and restarts from the nearest checkpoint that stands. An agent turn that extends the last
+prompt restarts from that prompt's end, and a retry of the last turn or of the call before it from the start of that
+message. The seat runs no prompt cache. A Bolt or Lightning load the card cannot hold keeps the rest of its routed experts on the host, and pages past the
 host's room on the NVMe tier (section 5.4).
 
 ### 9.5 Decision models

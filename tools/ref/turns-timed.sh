@@ -5,8 +5,9 @@
 #
 #   BLOOMERY_LEASE_CARD=docs/cards/<slug>.card tools/ref/turns-timed.sh -m FILE [-t TURNS] [-o OUT.json] [-- <server flags…>]
 #
-# The server is target/release/bloomery-serve --model nemotron at the serving defaults beside what follows `--`; its binary must be
-# newer than its sources (timing-card.sh's assert_fresh_binary). TURNS defaults to 5. The client's knobs are
+# The server is target/release/bloomery-serve --model nemotron at the serving defaults beside what follows `--`, under `timeout
+# --kill-after=10 $LEASE_ARM_BOUND` (BLOOMERY_ARM_BOUND, default 900 s) so a hung server never keeps the lease (fd 9) past the bound;
+# its binary must be newer than its sources (timing-card.sh's assert_fresh_binary). TURNS defaults to 5. The client's knobs are
 # TURNS_SYSTEM_LINES and TURNS_BLOCK_LINES (turns-serve.py's header). Exit: the client's, 64 for a bad
 # argument, 69 when the server never answers /health, the lease's and the guards' own codes before it starts.
 set -uo pipefail
@@ -54,7 +55,7 @@ echo "[config] model=$file turns=$turns port=$PORT system_lines=${TURNS_SYSTEM_L
 witness pre
 guard_other
 
-env -u BLOOMERY_REF_MODEL target/release/bloomery-serve --model nemotron -m "$file" --host 127.0.0.1 --port "$PORT" ${server_args[@]+"${server_args[@]}"} > "$LOG" 2>&1 &
+timeout --kill-after=10 "$LEASE_ARM_BOUND" env -u BLOOMERY_REF_MODEL target/release/bloomery-serve --model nemotron -m "$file" --host 127.0.0.1 --port "$PORT" ${server_args[@]+"${server_args[@]}"} > "$LOG" 2>&1 &
 spid=$!
 t0=$SECONDS
 until curl -sf -o /dev/null --max-time 10 "http://127.0.0.1:$PORT/health"; do

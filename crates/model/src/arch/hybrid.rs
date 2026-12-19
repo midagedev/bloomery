@@ -720,9 +720,7 @@ impl KvLayout {
             .collect();
         KvLayout { layers }
     }
-}
 
-impl KvLayout {
     /// The bytes one checkpoint of the file's Mamba-2 layers copies: every layer's scan state and
     /// conv ring ([`mamba2_bytes`]); the attention layers' rows are by position and no layer of
     /// another kind holds any.

@@ -88,9 +88,11 @@ pub use engine::{
     SamplingParams, SaveInFlight, Saved, SavedState, SharedPrefix, SlotDraw, SlotPass, SlotRow,
     StateBytes, StateError, Tokenizer, Waits,
 };
+pub use genloop::message_starts;
 pub use jinja::{ChatTemplate, TemplateError};
 pub use mock::{
     DraftMock, FileHooks, MockEngine, MockGiveback, MockTokenizer, SaveStats, ScriptedEngine,
+    agent_messages, render_messages, word_ids,
 };
 pub use sched::{FifoPicker, SlotConfig, SlotPicker, SlotSummary, WaitingRequest};
 pub use swap::{Park, QUANTUM, SwapEngine};

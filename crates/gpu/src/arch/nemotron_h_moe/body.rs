@@ -404,7 +404,7 @@ impl Body {
             }
         };
         let ctx_ = gpu.context();
-        let lens: Vec<usize> = scan_stores(super::seat::mambas(&mut layers))
+        let lens: Vec<usize> = scan_stores(super::seat::mambas(&mut layers).map(|m| &mut m.store))
             .iter()
             .map(|store| store.len())
             .collect();

@@ -27,6 +27,8 @@ SYSTEM_LINES = int(os.environ.get("TURNS_SYSTEM_LINES", "0"))
 # TURNS_THINKING=off asks for no thinking (reasoning_effort "none"): the generation prompt then carries the template's own
 # no-thinking form, so the history re-render and the held sequence part at a different place than in the thinking mode.
 THINKING_OFF = os.environ.get("TURNS_THINKING", "on") == "off"
+# TURNS_RETRY=1 adds the retry arm after the cold arm (see main): an edited last tool result, then an edited assistant message.
+RETRY = os.environ.get("TURNS_RETRY", "0") == "1"
 
 TOOLS = [
     {
@@ -126,6 +128,20 @@ def main():
         _, row = ask(m, False)
         rows["cold"].append(row)
         print(json.dumps({"arm": "cold", "turn": k + 1, **row}), flush=True)
+    if RETRY:
+        # The last cold request left the slot holding turn TURNS' prompt, cut at the marks a cold call takes. A retry of the
+        # last turn's tool results (a turn may call more than one tool, and its results then share one message start) and then
+        # of the assistant message before them shares the prompt up to that message and restarts from the nearest checkpoint at
+        # or below it: a call cut at each of its last message starts keeps nearly the whole prompt, one cut only at its first
+        # message start keeps the 16,384-position point.
+        last = json.loads(json.dumps(asked[-1]))
+        asst = max(i for i, m in enumerate(last) if m["role"] == "assistant")
+        rows["retry"] = []
+        for name, at in (("retry_tool", len(last) - 1), ("retry_assistant", asst)):
+            last[at] = {**last[at], "content": block(97 + at)}
+            _, row = ask(last, True)
+            rows["retry"].append({"edited": name, "index": at, **row})
+            print(json.dumps({"arm": "retry", "edited": name, "index": at, **row}), flush=True)
     with open(OUT, "w") as f:
         json.dump(rows, f, indent=1)
     print("turn prompt_tokens | reuse: prompt_n cache_n prompt_ms host_ms | cold: prompt_n cache_n prompt_ms host_ms")
