@@ -3900,7 +3900,8 @@ pub static BLOOMERY_SERVE_MISTRALLARGE4: &[&Kind] = kinds![
 /// named, a `--hf` repo's resolve lines (printed by the server before the seat
 /// registers), the plan, the load and its phases, the NVMe tier's record, the
 /// address and each request's note of the prefix it kept less of than it shared
-/// (the Mamba-2 state keeps a prefix only at the position it stands).
+/// (the Mamba-2 state keeps a prefix only at a checkpoint: the end of a prompt call, every
+/// 16,384 positions and the message starts the call is cut at).
 pub static BLOOMERY_SERVE_NEMOTRON: &[&Kind] = kinds![
     groups::side_seat::SEAT,
     &[&PLACE_UNSET, &PLAN, &NEED],

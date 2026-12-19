@@ -1,0 +1,17 @@
+# The Nemotron seat's checkpoints on a tongs-shaped five-turn session (tools/ref/turns-serve.py, run by tools/ref/turns-timed.sh).
+# One turn's prompt is the last turn's held sequence, a reply and a tool result more, so the next request restores the checkpoint at
+# the end of the last prompt call (or the reply's own) and feeds the rest.
+# Derivation [derived, calibrated on the untimed run of this tree, 2026-12-19, probe1: turn 5 fed 3,672 ids in 224.5 ms; the cold
+# arm's turn 5 fed 27,108 ids in 1,515 ms]: warm prompt_ms = new ids / the prompt rate + the restore (54,452,224 B, the need line's
+# 925,687,808 B / 17 points, over PCIe at ~24 GB/s: ~2.3 ms) + the last id's step (~3 ms) + the call's checkpoint copies (two or three
+# of ~2.3 ms) + the sync between them. At the cold arm's rate (17.9k ids/s) 3,672 new ids take 205 ms; the untimed run's remainder
+# over that is 20 ms. Band 200..260 ms around the untimed 224.5 ms; the cold arm at the same rate is 1,450..1,600 ms (not the term).
+kind: profile
+question: what does a tool turn's prefill cost at the fifth turn of a 27k-token session once the seat keeps the last prompt call's checkpoint (about 3.7k new ids), against the same prompt fed whole
+term: server timings.prompt_ms of turn 5 with the cache on, Cascade-3-30B-A3B Q4_K_M dense8, ctx 262144 (the serving default), the 5090, bloomery-serve at the serving defaults, TURNS_SYSTEM_LINES=230 TURNS_BLOCK_LINES=70
+unit: ms
+predict: 200..260
+condition: tools/ref/turns-timed.sh holds the lease (local mode, the card in view) around one fresh server and turns-serve.py for 5 turns; the witness block names the card, its power limit and the quiet-machine reading at the start and the end, and timing_cards_arm fails the row on an Xid; the cache-off arm (same requests, cache_prompt false) is the cold prompt and is read beside it, so the row carries its own before; no compute process on the card but ours
+decide-in: the checkpoint's cost is the prompt rate plus a small fixed restore: report reuse and prompt_ms per turn from this row, and land
+decide-below: under 200 ms the new ids ran faster than the cold arm's rate (the 3.7k-id call hits a better GEMM size): report it as a reading, no change
+decide-above: over 260 ms read the call's host-side work beside the prefill (the restore, the checkpoint copies, the sync) in the server's own log before crediting the checkpoint; a cost past 60 ms there is a lever

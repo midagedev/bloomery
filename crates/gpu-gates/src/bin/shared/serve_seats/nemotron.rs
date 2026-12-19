@@ -12,7 +12,7 @@
 //!                    [--host 127.0.0.1] [--port 8080] [--ctx C] [--alias NAME]
 //!                    [--chat-template-file PATH] [--place W] [--plan]
 //!                    [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
-//!                    [--api-key KEY] [--api-key-file FNAME]
+//!                    [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]
 //!
 //! The server takes `-m`/`--hf` out before this seat parses (its module
 //! doc); `--ctx-size` and `-c` are `--ctx` under llama-server's spellings. The
@@ -31,12 +31,20 @@
 //!   above 1 is refused by name before any plan.
 //! - The prompt path is the body's batched one (`GpuModel::prefill`, passes
 //!   of many rows); one id is a step.
-//! - A Mamba-2 state cannot step back. A request keeps the prefix it shares
-//!   with what the slot holds only when that prefix is the whole held
-//!   sequence (the position the model stands at); any other shared prefix is
-//!   kept 0, the slot is reset and the prompt fed again. A rollback to a
-//!   position the model does not stand at, a snapshot and a resume are
-//!   refused by name, and the seat runs no prompt cache.
+//! - A Mamba-2 state cannot step back, so the body keeps its history in checkpoints: a copy of
+//!   every Mamba-2 layer's scan state and conv ring in host memory (`checkpoint::Checkpoints`,
+//!   the one owner every hybrid family takes its points from). A prompt call takes one at each
+//!   of its marks: its end, every 16384 positions inside it, and the message starts the server
+//!   cuts it at ([`Seat::splits`]: the server hands the seat the call's first message start and
+//!   its last three, which for a ChatML prompt are the generation header it ends on, that no
+//!   cut keeps, and the two messages before it; the call's runs keep at least [`CUT_RUN`] ids
+//!   either side, so a run is the pass the uncut call runs). A request keeps the prefix it shares with what
+//!   the slot holds as far as the whole held sequence, or the nearest checkpoint at or below
+//!   the shared prefix, and feeds the rest; with none below it the slot is reset and the
+//!   prompt fed again. The K/V planes are by position and are not copied. The checkpoints pin
+//!   host memory the plan reserves at the slot's context (`Price::budget`; `--checkpoint-budget`
+//!   sets the bytes a sequence may pin), and the seat runs no prompt cache: a snapshot and a
+//!   resume are refused by name.
 //!
 //! `--place W` is the shared placement word (`generate::Place`): `a` (the
 //! largest visible card), `gate`, or one card of the census by name or
@@ -109,9 +117,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use app::arch::cut_checkpointed;
+use bloomery_gpu::arch::hybrid::Scans;
+use bloomery_gpu::checkpoint::{self, Marked, prompt_marked};
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::host::served::{TierBody, prompt_pass};
-use bloomery_gpu::model::{ChainBody, StepMode};
+use bloomery_gpu::model::{ChainBody, Rollback, StepMode};
 use bloomery_gpu::{Gpu, GpuError, GpuModel, NemotronHModel, NemotronHMoeModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
@@ -121,6 +132,7 @@ use bloomery_gpu_gates::bind::{
 use bloomery_gpu_gates::generate::{Place, SEAT_STEPS, choose_ctx};
 use bloomery_gpu_gates::need;
 use bloomery_gpu_gates::record::{self, Record};
+use bloomery_gpu_gates::residency38::{Seqs, check_reserve, reserve_checkpoints};
 use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::{GateError, gpu_census, model_file, ref_model_path};
 use bloomery_levers::HostCfg;
@@ -131,6 +143,7 @@ use model::arch::nemotron_h_moe::place::{self as moe_place, Experts, PlanInputs}
 use model::placement::ctx_ask::{DEFAULT_SLOTS, probe_of};
 use model::placement::workstation::{self, DeviceId};
 use model::placement::{Machine, PlanLevers};
+use runtime::seqstate::Price;
 use serve::{CacheNote, EngineProps, Saved, ServeError};
 use tokenizer::Tokenizer;
 
@@ -152,7 +165,7 @@ const USAGE: &str = "usage: bloomery-serve --model nemotron [-m PATH | --hf <rep
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] \
-                     [--api-key KEY] [--api-key-file FNAME]";
+                     [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget, the start screen, how a
 /// structured-output request's fixed runs are fed, the engine thread's pin
@@ -171,9 +184,10 @@ pub const ACTS_ON: &[&str] = &[
 /// Why the seat takes no sequence state: it runs no prompt cache.
 const NO_CACHE: &str = "the nemotron seat runs no prompt cache";
 
-/// Why a prefix shorter than the held sequence is not kept.
-const NO_STEP_BACK: &str =
-    "the Mamba-2 state cannot step back: a prefix is kept only where the sequence stands";
+/// The fewest ids a cut prompt call's run keeps on either side of a cut: the Bolt's passes run a
+/// GEMM past [`moe_place::COLS`] rows and the multi-column gemv at or below, so a run of fewer is
+/// another arithmetic than the uncut call's rows ([`prompt_cuts`]).
+const CUT_RUN: usize = moe_place::COLS + 1;
 
 /// Where the seat's model is read from, decided once by the path: a directory is a checkpoint
 /// folder, anything else a GGUF file. Each is opened on the main thread for its header, which the
@@ -252,6 +266,9 @@ struct OpenSeat {
     /// `BLOOMERY_PIN_MAIN`'s ask: the engine thread this open runs on is
     /// pinned to the pool's dispatcher slot under it ([`pin::engine`]).
     pin_main: bool,
+    /// What the plan's machine reserved a point of the body's checkpoints at: the body's own
+    /// sequence is held to it ([`Nemotron::open`]).
+    price: Price,
 }
 
 /// What a placed Bolt load is opened from on the engine thread: the plan's
@@ -289,27 +306,31 @@ struct Nemotron<B: ChainBody> {
     prefill: fn(&mut GpuModel<B>, &[u32]) -> Result<u32, GpuError>,
 }
 
-/// The Nano's prompt path: several ids run the batched
-/// [`GpuModel::prefill`] (passes of many rows); one id is a step.
+/// The Nano's prompt call: the batched [`GpuModel::prefill`] (passes of many rows) for several
+/// ids, a step for one, cut at the body's checkpoints ([`prompt_marked`]).
 fn prefill_nano(m: &mut NemotronHModel, ids: &[u32]) -> Result<u32, GpuError> {
-    if ids.len() > 1 {
-        m.prefill(ids)
-    } else {
-        m.step(ids)
-    }
+    prompt_marked(m, ids, |m, run| {
+        if run.len() > 1 {
+            m.prefill(run)
+        } else {
+            m.step(run)
+        }
+    })
 }
 
-/// The Bolt's prompt path, the Nano's split: several ids the batched
-/// [`GpuModel::prefill`], one id a step, as one prompt call of the host tier
-/// ([`prompt_pass`]: a placed load's passes run through the tier's batch
-/// port; a whole-card load has no tier and the call adds nothing).
+/// The Bolt's prompt call, the Nano's split: several ids the batched
+/// [`GpuModel::prefill`], one id a step, cut at the body's checkpoints ([`prompt_marked`]), as
+/// one prompt call of the host tier ([`prompt_pass`]: a placed load's passes run through the
+/// tier's batch port; a whole-card load has no tier and the call adds nothing).
 fn prefill_bolt(m: &mut NemotronHMoeModel, ids: &[u32]) -> Result<u32, GpuError> {
     let next = prompt_pass(m, |m| {
-        if ids.len() > 1 {
-            m.prefill(ids)
-        } else {
-            m.step(ids)
-        }
+        prompt_marked(m, ids, |m, run| {
+            if run.len() > 1 {
+                m.prefill(run)
+            } else {
+                m.step(run)
+            }
+        })
     })?;
     print_nvtier(m)?;
     Ok(next)
@@ -334,7 +355,7 @@ fn whole_card_file(model: Model) -> Result<Split, GpuError> {
     }
 }
 
-impl<B: ChainBody> Nemotron<B> {
+impl<B: ChainBody + Scans> Nemotron<B> {
     /// The model `a.model` opens (the file, or the folder the seat opened), built by
     /// `open` (the family's `GpuModel::open` on the planned card, or a placed load, which opens
     /// the card its plan names) and carrying its prompt path `prefill`,
@@ -352,6 +373,15 @@ impl<B: ChainBody> Nemotron<B> {
         let model = (a.model)()?;
         let opened = t.elapsed();
         let mut m = open(model)?;
+        let made = m.body(NAME)?.checkpoints_of().bytes();
+        if made != a.price.point_bytes {
+            return Err(format!(
+                "the body's checkpoint copies {made} B of stores; the plan's machine priced \
+                 {} B a point",
+                a.price.point_bytes
+            )
+            .into());
+        }
         m.set_mode(StepMode::Graph);
         let nodes = m.capture_step()?;
         let ctx = m.ctx_max();
@@ -372,7 +402,7 @@ impl<B: ChainBody> Nemotron<B> {
     }
 }
 
-impl<B: ChainBody + 'static> Seat for Nemotron<B> {
+impl<B: Marked + Rollback + Scans + 'static> Seat for Nemotron<B> {
     fn pos(&self) -> usize {
         self.m.pos() as usize
     }
@@ -381,7 +411,8 @@ impl<B: ChainBody + 'static> Seat for Nemotron<B> {
         self.m.ctx_max()
     }
 
-    /// The body's prompt path, the `prefill` its `open` chose.
+    /// The body's prompt path, the `prefill` its `open` chose: the call's checkpoints taken at
+    /// its marks.
     fn prefill(&mut self, ids: &[u32]) -> Result<u32, GateError> {
         Ok((self.prefill)(&mut self.m, ids)?)
     }
@@ -395,35 +426,38 @@ impl<B: ChainBody + 'static> Seat for Nemotron<B> {
     }
 
     /// The model's reset ([`bloomery_gpu::GpuModel::reset`]): the scan state
-    /// and the conv rings back to zero, the position to 0.
+    /// and the conv rings back to zero, the position to 0, no checkpoint held.
     fn reset(&mut self) -> Result<(), GateError> {
         Ok(self.m.reset()?)
     }
 
-    /// Never asked for a position other than the one the model stands at
-    /// ([`Seat::keep`] grants no other, and the engine answers a cut to the
-    /// standing position itself); any other is refused by name.
+    /// The model's cut to a position [`Seat::keep`] granted: nothing at the position it stands
+    /// at, the empty model at 0, else the checkpoint there ([`cut_checkpointed`]).
     fn rollback(&mut self, pos: u32) -> Result<(), GateError> {
-        Err(format!(
-            "a rollback to position {pos} from {}: {NO_STEP_BACK}",
-            self.m.pos()
-        )
-        .into())
+        Ok(cut_checkpointed(&mut self.m, pos)?)
     }
 
-    /// `n` when it is the whole held sequence, else nothing: the caller then
-    /// resets the slot and feeds the prompt again.
+    /// The longest prefix of at most `n` positions a cut keeps: the whole held sequence when `n`
+    /// reaches it, else the nearest checkpoint at or below `n`, else nothing (the slot is reset
+    /// and the prompt fed again). The sentence that kept less is the ledger's own.
     fn keep(&self, n: usize) -> (usize, Option<String>) {
-        if n == self.pos() {
-            (n, None)
-        } else {
-            (0, Some(NO_STEP_BACK.to_owned()))
-        }
+        let held = self.m.pos();
+        let body = match self.m.body(NAME) {
+            Ok(body) => body,
+            Err(e) => return (0, Some(e.to_string())),
+        };
+        let kept = body
+            .checkpoints_of()
+            .kept(u32::try_from(n).unwrap_or(u32::MAX), held);
+        let at = kept.at as usize;
+        (at, (at < n.min(held as usize)).then(|| kept.to_string()))
     }
 
-    /// Nowhere: no prompt call is cut for a prefix a later request keeps.
-    fn splits(&self, _first: usize, _end: usize, _marks: &[usize]) -> Vec<usize> {
-        Vec::new()
+    /// The call's cuts ([`prompt_cuts`]): the message starts the server marked (the call's first
+    /// and its last three), so a conversation resumed from the last message's turn or from the
+    /// one before it restarts from that message's start.
+    fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
+        prompt_cuts(first, end, marks)
     }
 
     /// Never asked: the seat's prompt cache budget is 0.
@@ -438,6 +472,21 @@ impl<B: ChainBody + 'static> Seat for Nemotron<B> {
     fn note(note: &CacheNote) {
         note_line(NAME, note);
     }
+}
+
+/// The cuts of a prompt call of the positions `first..end`: the message starts (`marks`) inside
+/// the call where both runs keep at least [`CUT_RUN`] ids, so each run is a pass of the arithmetic
+/// the uncut call's rows run, and each cut ends a prompt call that takes a checkpoint at its end.
+fn prompt_cuts(first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
+    let mut cuts = Vec::new();
+    let mut last = first;
+    for &mark in marks {
+        if mark >= last + CUT_RUN && mark + CUT_RUN <= end {
+            cuts.push(mark);
+            last = mark;
+        }
+    }
+    cuts
 }
 
 /// The levers (unless `read_levers` is false) and flags [`run`] reads first, checked before the
@@ -509,6 +558,11 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         embedding: side_seat.as_ref().and_then(|s| s.reserve),
     };
     let layers = inputs.model.layers;
+    // The sequence's checkpoints pin host bytes (`Price::budget` of the plan's price at the slot's
+    // context), which every machine reserves at the context it is laid for: each probe of the
+    // context choice at its own, the load's at the context it is granted.
+    let price = inputs.checkpoint_price();
+    let seqs = Seqs::priced(slots, price);
     // A Bolt file the card cannot hold whole at the least context a seat asks
     // loads placed: the plan keeps the experts the card's room holds and the
     // host tier serves the rest. A checkpoint folder always loads placed (it has no
@@ -516,42 +570,70 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // probe and the placed machine both carry the side seat's reserve. The whole-card load uploads
     // the token table with every other tensor, so its plan counts it on the card
     // ([`Place::machine_whole`]); the placed machine counts it there too.
-    let mut whole = place.machine_whole()?(layers);
-    beside::reserve_on(&mut whole, held);
+    let whole_of = place.machine_whole()?;
+    let whole_at = |ctx: u64| -> Result<Machine, GateError> {
+        let mut machine = whole_of(layers);
+        beside::reserve_on(&mut machine, held);
+        reserve_checkpoints(&mut machine, seqs, ctx)?;
+        Ok(machine)
+    };
     let placed = weights.is_folder()
         || (arch == Arch::NemotronHMoe
-            && inputs.plan(&whole, SEAT_STEPS.floor, &plan_levers).is_err());
-    let (mut machine, experts) = if placed {
-        let mut machine = place.machine_placed()?(layers);
-        beside::reserve_on(&mut machine, held);
-        (machine, Experts::Placed)
+            && inputs
+                .plan(&whole_at(SEAT_STEPS.floor)?, SEAT_STEPS.floor, &plan_levers)
+                .is_err());
+    let placed_of = placed.then(|| place.machine_placed()).transpose()?;
+    let experts = if placed {
+        Experts::Placed
     } else {
-        (whole, Experts::Card)
+        Experts::Card
+    };
+    let machine_with = |ctx: u64, reads: Option<u64>| -> Result<Machine, GateError> {
+        let Some(placed_of) = &placed_of else {
+            return whole_at(ctx);
+        };
+        let mut machine = placed_of(layers);
+        beside::reserve_on(&mut machine, held);
+        reserve_checkpoints(&mut machine, seqs, ctx)?;
+        if let Some(reads) = reads {
+            workstation::reserve_part_reads(&mut machine, reads);
+        }
+        Ok(machine)
     };
     // A folder's load reads its card's parts before its host set: the plan reserves the least of
     // those reads on the host, read from the plan at the least context a seat asks (the most
     // card tensors any context holds), so the NVMe expert tier's split leaves them room and the
     // load holds the plan's need. A plan the floor cannot make is refused by the choice below.
-    if let Weights::Folder(f) = &weights
-        && let Some(reads) = workstation::least_part_reads(|ctx| {
+    let reads = match &weights {
+        Weights::Folder(f) => workstation::least_part_reads(|ctx| {
+            let machine = machine_with(ctx, None).ok()?;
             let probe = inputs
                 .plan_with(&machine, ctx, &plan_levers, experts)
                 .ok()?;
             Some(folder::least_reads(&f.header, &f.source, &probe, 0))
-        })?
-    {
-        workstation::reserve_part_reads(&mut machine, reads);
-    }
+        })?,
+        Weights::File(_) => None,
+    };
     // The context, then the plan around it (`choose_ctx`, every seat's): a
     // tier card, a second card, a context the card cannot hold and a budget
     // that binds are refused here by name, before any load.
     let asked = choose_ctx(split, (a.ctx, slots), (None, None), |c| {
-        probe_of(inputs.plan_with(&machine, c, &plan_levers, experts))
+        let machine = machine_with(c, reads)?;
+        let planned = inputs
+            .plan_with(&machine, c, &plan_levers, experts)
+            .map(|_| ());
+        probe_of(planned)
             .map_err(|e| beside::refusal(held, format!("--place {}: {e}", place.name())))
     })?;
+    let machine = machine_with(asked.slot_ctx, reads)?;
+    // The sequence the load makes pins the body's budget at this context; the plan's machine must
+    // reserve at least that.
+    check_reserve(&machine, slots, checkpoint::budget(price, asked.slot_ctx)?)?;
     eprintln!("{}{}", asked.line(), beside::note(&machine.cards[0]));
     let slot_ctx = usize::try_from(asked.slot_ctx)?;
-    let plan = asked.plan;
+    let plan = inputs
+        .plan_with(&machine, asked.slot_ctx, &plan_levers, experts)
+        .map_err(|e| beside::refusal(held, format!("--place {}: {e}", place.name())))?;
     record::plan(place.name(), &machine, &plan).eprint();
     need::print(&plan, 0, 0, true)?;
     parallel_line(slots, slot_ctx, from, Pass::One);
@@ -578,8 +660,11 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         model,
         ctx: slot_ctx,
         pin_main: levers.pin_main(),
+        price,
     };
-    let vocab = Arc::new(Vocab::new(tokenizer)?);
+    // The chat template's message marker names the starts the server cuts a prompt call at, so a
+    // checkpoint stands at the last message's start ([`Seat::splits`]).
+    let vocab = Arc::new(Vocab::new(tokenizer)?.with_chat_template(&chat.template)?);
     // The family's `GpuModel::open` and prompt path, the engine thread's body.
     let engine = match arch {
         Arch::NemotronH => SeatEngine::spawn(
@@ -656,4 +741,206 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .w("addr", server.local_addr()?)
         .eprint();
     Ok(server.run())
+}
+
+#[cfg(test)]
+mod tests {
+    use runtime::seqstate::{self, Ledger};
+    use serde_json::{Value, json};
+    use serve::{ChatTemplate, agent_messages, message_starts, render_messages, word_ids};
+
+    use super::prompt_cuts;
+
+    /// The chat templates the seat serves an agent with: Nemotron 3.5 Cascade's own (a `<think>`
+    /// generation header, tool results under the role `tool`) and the Nano's.
+    const TEMPLATES: [(&str, &str); 2] = [
+        (
+            "cascade",
+            include_str!(
+                "../../../../../serve/tests/fixtures/nemotron-cascade-chat-template.jinja"
+            ),
+        ),
+        (
+            "nano",
+            include_str!("../../../../../serve/tests/fixtures/nemotron-chat-template.jinja"),
+        ),
+    ];
+
+    /// The spacing of a prompt call's inner points: past every prompt here.
+    const EVERY: u32 = 4096;
+
+    /// Every mark `message_starts` hands back.
+    fn all(marks: Vec<usize>) -> Vec<usize> {
+        marks
+    }
+
+    /// The marks a prompt call got when the server handed back a call's first and last message
+    /// start only: the ends of `message_starts`'s answer.
+    fn first_and_last(marks: Vec<usize>) -> Vec<usize> {
+        let mut ends: Vec<usize> = marks
+            .first()
+            .into_iter()
+            .chain(marks.last())
+            .copied()
+            .collect();
+        ends.dedup();
+        ends
+    }
+
+    /// The seat's slot as the server drives it: the ids it holds and the ledger of its
+    /// checkpoints, which `marks` of a prompt call feed.
+    #[derive(Clone)]
+    struct Slot {
+        held: Vec<u32>,
+        ledger: Ledger,
+        marks: fn(Vec<usize>) -> Vec<usize>,
+    }
+
+    impl Slot {
+        fn new(marks: fn(Vec<usize>) -> Vec<usize>) -> Slot {
+            Slot {
+                held: Vec::new(),
+                ledger: Ledger::new(8, EVERY).expect("a ledger"),
+                marks,
+            }
+        }
+
+        /// One request for the prompt `ids`: the held sequence cut back to the checkpoint at or
+        /// below what it shares with `ids` (one position short of them, the last id being
+        /// stepped), the rest fed as prompt calls cut where [`prompt_cuts`] says, a point at each
+        /// call's end, and a reply of `reply` ids stepped. The position the request restarted at.
+        fn request(&mut self, ids: &[u32], marker: &[u32], reply: usize) -> usize {
+            let held = u32::try_from(self.held.len()).expect("positions");
+            let shared = self
+                .held
+                .iter()
+                .zip(ids)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let to = ids.len() - 1;
+            let kept = self
+                .ledger
+                .keep(u32::try_from(shared.min(to)).expect("positions"), held);
+            let at = kept.at as usize;
+            if kept.at < held {
+                self.ledger.cut(kept.at, held).expect("the cut");
+                self.ledger.applied();
+                self.held.truncate(at);
+            }
+            let marks = (self.marks)(message_starts(&ids[..to], marker, at));
+            let mut from = at;
+            for end in prompt_cuts(at, to, &marks).into_iter().chain([to]) {
+                self.ledger.call(u32::try_from(from).expect("positions"));
+                let call = (from, end);
+                for p in seqstate::marks(
+                    u32::try_from(call.0).expect("positions"),
+                    u32::try_from(call.1).expect("positions"),
+                    EVERY,
+                ) {
+                    self.ledger.take(p).expect("a take");
+                }
+                from = end;
+            }
+            self.held = ids.to_vec();
+            self.held
+                .extend((0..reply).map(|i| (1 << 30) | u32::try_from(i).expect("a few")));
+            at
+        }
+
+        fn points(&self) -> Vec<usize> {
+            self.ledger
+                .positions()
+                .into_iter()
+                .map(|p| p as usize)
+                .collect()
+        }
+    }
+
+    /// A prompt call's cut rule on marks: a mark keeps [`super::CUT_RUN`] ids either side, within
+    /// the call and past the last cut.
+    #[test]
+    fn a_cut_keeps_a_pass_of_ids_either_side() {
+        assert_eq!(prompt_cuts(0, 100, &[3, 9, 40, 91, 92]), [9, 40, 91]);
+        assert_eq!(prompt_cuts(0, 100, &[9, 17, 18, 26]), [9, 18]);
+        assert_eq!(prompt_cuts(50, 100, &[49, 50, 58, 59, 91, 92]), [59, 91]);
+    }
+
+    /// An agent turn's restart on the Cascade and Nano chat templates' prompts of two tool
+    /// rounds, the marks the server hands the seat and the cuts it makes of them: a cold prompt
+    /// call takes a checkpoint at the user's message, at the assistant's call, at the tool's
+    /// result and at its end (the generation header, five ids from the end, is a mark no cut
+    /// keeps); the next turn of the conversation restarts from the end of the prompt it extends;
+    /// a retry of the tool call (another result) restarts from the result's start, and a
+    /// regenerated call from the call's start, where the first-and-last rule restarted from the
+    /// user's message for both. Mutant: `LAST_STARTS` of 1 in `message_starts`.
+    #[test]
+    fn a_retry_of_the_last_turn_restarts_from_its_message() {
+        for (name, source) in TEMPLATES {
+            let t = ChatTemplate::parse(source).expect("the template parses");
+            let ids = |messages: &[Value]| word_ids(&render_messages(&t, messages, true));
+            let marker = word_ids("<|im_start|>");
+            let messages = agent_messages(2, "tool");
+            let start = |k: usize| word_ids(&render_messages(&t, &messages[..k], false)).len();
+            let a = ids(&messages);
+            let to = a.len() - 1;
+            let (user, call, result) = (start(1), start(4), start(5));
+            assert!(
+                user >= super::CUT_RUN && result + super::CUT_RUN <= to,
+                "{name}: the prompt's shape"
+            );
+
+            // A retry: the tool's last result is another one. A regenerated call: the assistant's
+            // last message reasons another way.
+            let mut retried = messages.clone();
+            retried[5]["content"] = json!("fn f2() { another body of file 2 }");
+            let mut regenerated = messages[..4].to_vec();
+            regenerated.push(json!({
+                "role": "assistant",
+                "content": "Opening file 2.",
+                "reasoning_content": "The bug is in file 2.",
+                "tool_calls": messages[4]["tool_calls"],
+            }));
+            // The next turn: the held prompt, then ids the reply did not make.
+            let next: Vec<u32> = a.iter().copied().chain([7, 8, 9]).collect();
+
+            type Rule = (&'static str, fn(Vec<usize>) -> Vec<usize>, [usize; 3]);
+            let rules: [Rule; 2] = [
+                ("the last three starts", all, [to, result, call]),
+                (
+                    "the first and the last start",
+                    first_and_last,
+                    [to, user, user],
+                ),
+            ];
+            for (rule, marks, restarts) in rules {
+                let mut cold = Slot::new(marks);
+                assert_eq!(
+                    cold.request(&a, &marker, 6),
+                    0,
+                    "{name} {rule}: a cold request"
+                );
+                let points = if rule == "the first and the last start" {
+                    vec![user, to]
+                } else {
+                    vec![user, call, result, to]
+                };
+                assert_eq!(
+                    cold.points(),
+                    points,
+                    "{name} {rule}: the points of a cold prompt"
+                );
+                for (what, prompt, want) in [
+                    ("the next turn", next.clone(), restarts[0]),
+                    ("a retried result", ids(&retried), restarts[1]),
+                    ("a regenerated call", ids(&regenerated), restarts[2]),
+                ] {
+                    assert_eq!(
+                        cold.clone().request(&prompt, &marker, 6),
+                        want,
+                        "{name} {rule}: {what}"
+                    );
+                }
+            }
+        }
+    }
 }

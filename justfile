@@ -737,7 +737,10 @@ gate-gpu-solar2-serve:
 # refused by name (the body holds one sequence); one server with no flag listens at the context its ctx line named, answers
 # /completion at temperature 0 with the ids NemotronHModel gives stepped directly on the same ids (prose, and the chat turn the
 # server's template renders), serves that turn on /v1/chat/completions (usage counts its ids), resends an edited prompt as a
-# fresh run that keeps nothing and an extended one that keeps the held positions. One card.
+# fresh run that keeps nothing and an extended one that keeps the held positions, and, for each of five pairs of prompts (one
+# call, one call off the scan's chunk grid, and three of a prompt cut at its message starts), restarts the second from the
+# standing checkpoint at or below what it shares (the call's end, or a message start) with the session's run of the same split
+# bit for bit in its ids and logits, the Nano's and the chunk-aligned pair's equal to the whole prompt's. One card.
 gate-gpu-nemotron-serve:
     BLOOMERY_MODEL=nemotron_h ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,vision,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_nemotron_serve && D=target/nemotron-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_nemotron_serve --dir $D'
 

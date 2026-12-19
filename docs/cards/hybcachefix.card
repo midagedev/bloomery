@@ -1,0 +1,24 @@
+# The seat's marks now include the last three message starts of a call (genloop message_starts); a linear
+# 5-turn session restarts every turn from the previous call's end, so the expected change from the HEAD
+# reading (224.5 / 225.6 ms untimed, hybcache.card) is none: a cold call gains at most two extra async 2.3 ms
+# checkpoint copies (turn 1 only).
+kind: profile
+question: what does a tool turn's prefill cost at the fifth turn of a 27k-token session after the seat's marks
+  cover the last message's turn and the one before it (about 3.7k new ids), against the same prompt fed whole
+term: server timings.prompt_ms of turn 5 with the cache on, Cascade-3-30B-A3B Q4_K_M dense8, ctx 262144 (the
+  serving default), the 5090, bloomery-serve at the serving defaults, TURNS_SYSTEM_LINES=230
+  TURNS_BLOCK_LINES=70
+unit: ms
+predict: 200..260
+condition: tools/ref/turns-timed.sh holds the lease (local mode, the card in view) around one fresh server and
+  turns-serve.py for 5 turns; the witness block names the card, its power limit and the quiet-machine reading
+  at the start and the end, and timing_cards_arm fails the row on an Xid; the cache-off arm (same requests,
+  cache_prompt false) is the cold prompt and is read beside it; no compute process on the card but ours
+decide-in: the extra cuts of a cold multi-message call cost nothing a linear session sees (a warm turn
+  restores the last call's end and feeds its new ids): land, and report reuse and prompt_ms per turn from this
+  row beside the HEAD reading (76.6, 81.0, 84.0, 86.5 percent at turns 2..5)
+decide-below: under 200 ms the 3.7k-id call ran faster than the cold arm's rate: report it as a reading, no
+  change
+decide-above: over 260 ms read the server's own splits and restore lines for the turn: more than one split
+  before the call's end means the new marks cut the warm call (the cut run rule is wrong for this prompt), a
+  restore or copy past 60 ms there is a lever; do not land until the extra marks are read

@@ -8,8 +8,10 @@
 //!     gate_nemotron_serve --dir <dir>
 //!
 //! The seat serves one sequence on one card (`--parallel` above 1 is refused by name), feeds a
-//! prompt one decode step an id, and keeps a prefix a request shares with the slot only where it is
-//! the whole held sequence (the Mamba-2 state cannot step back). Every server is `bloomery-serve
+//! prompt through the body's batched prompt call, and keeps a prefix a request shares with the
+//! slot where it is the whole held sequence or a checkpoint of the Mamba-2 state stands at or
+//! below it (the state cannot step back; a prompt call takes a checkpoint at its end, at its
+//! marks and every 16384 positions). Every server is `bloomery-serve
 //! --model nemotron -m <file> …` beside this binary, `BLOOMERY_REF_MODEL` removed from its
 //! environment. Logs per server in `<dir>/<name>/` (`server.err`, the responses).
 //!
@@ -57,8 +59,25 @@
 //! - `edit_resend_is_a_fresh_run`: the prose prompt answered with `cache_prompt: true`, then
 //!   resent with its second half changed, answers the ids of the same request at `cache_prompt:
 //!   false` and keeps nothing (`cache_n` 0): the shared prefix is shorter than the held sequence
-//!   and the state cannot step back, so the slot is reset. FAIL-first: a `keep` that grants the
-//!   shared prefix reaches the refused rollback, the request fails and the clause is red.
+//!   and no checkpoint stands at or below it (the prompt call's only one is at its end), so the
+//!   slot is reset. FAIL-first: a `keep` that grants the shared prefix reaches a rollback to a
+//!   position no checkpoint holds, which the body refuses by name, the request fails and the
+//!   clause is red.
+//! - `shared_prompt_keeps_its_checkpoint`: a second request that shares part of the first's prompt
+//!   and not its generated tail (the first answer's first token is not the id the second goes on
+//!   with, so the held sequence is longer than the shared prefix) keeps the standing checkpoint
+//!   at or below the shared prefix (`cache_n` is that position). Five pairs: the first prompt
+//!   and a tail of [`RESUME_TAIL`] ids, for a chunk-aligned first prompt ([`RESUME_ALIGNED`] ids)
+//!   and an off-grid one ([`RESUME_OFF_GRID`]), the checkpoint the first call's end, the prompt
+//!   but its last id; and three pairs of a prompt of five runs with a message start between each
+//!   ([`MARKED_RUNS`], 62 ids), which the seat cuts into calls at the first three starts (the
+//!   fourth, 5 ids from the end, stands where a generation header does and is no cut), so its
+//!   checkpoints stand at 14, 28, 42 and 61: a second that extends it restarts at 61 with three
+//!   points below, one that parts from it 3 ids past the third start restarts at 42, and one 3
+//!   past the second at 28. FAIL-first, on the tree before the checkpoints: the state cannot step
+//!   back, the slot is reset and `cache_n` is 0 (red, every pair); with the seat handed a call's
+//!   first and last message start only (the rule before round hybcachefix, which ignored the
+//!   two messages before the generation header), the last two pairs restart at 14 (red).
 //! - `extension_keeps_the_held_sequence`: the prose prompt resent with its answer appended keeps
 //!   the held positions (`cache_n` above 0): the shared prefix is the whole held sequence.
 //! - `extension_is_the_held_run`: that resent answer is the body's run of the same split, the
@@ -66,6 +85,37 @@
 //!   more. The held split (the body's batched prompt call, then steps) differs from a fresh one
 //!   pass over the longer prompt by the q8 rounding of the activations at the Q8_0 sites, so the
 //!   split is the reference.
+//! - `resumed_answer_is_the_same_split_run`: for each pair, (1) the server's answer from the
+//!   checkpoint is the ids of the session's run of the same split — the first prompt (its calls
+//!   cut where the seat cuts them) and its answer, the model cut back to the checkpoint the
+//!   server restarted from (`GpuModel::rollback`), the second prompt's ids from there as one
+//!   prompt call and the last id a step — which pins the server's marks, keep, rollback and call
+//!   split to the body (the session opens at [`RESUME_CTX`] positions, so its ledger holds the
+//!   four points of a marked pair, which the clauses' [`SESSION_CTX`] load of 2 would not); (2) that session run is, bit for bit in the ids and the first token's
+//!   logits, the run of the same split with no restore: the first prompt's calls below the
+//!   restart fed as they were, then the second prompt's call, with no answer, no checkpoint
+//!   copy and no rollback in between (the server and the session both restore through
+//!   `hybrid::restore`, so only a run that does not restore says what the restore must give
+//!   back); and (3) where the restart's arithmetic is the whole prompt's — a Nano, whose prompt
+//!   pass runs the scan step by step and has no chunk grid (`enqueue_steps`), and a Bolt's
+//!   chunk-aligned pair, whose restart sits on the scan's 32-id chunk grid with both calls
+//!   keeping more than `COLS` rows — the second prompt fed whole from an empty cache (cut at
+//!   its message starts as the server cuts it) is the same run in the session (ids and logits
+//!   bit for bit) and in the server (ids and the logprobs it prints at `n_probs` 1, equal text,
+//!   of its cache-on and cache-off runs). Measured 2026-12-19 on the Nano 4B file (both
+//!   first pairs) and the Bolt fixture's chunk-aligned pair: the logits of the first token are
+//!   apart by 0 (the bound is 0, not a tolerance). The Bolt's off-grid pairs part from the whole
+//!   prompt's arithmetic by the scan's chunk grid alone (6.6e-2 on the first token, 2026-12-19):
+//!   the clause prints how far and the first id that parts (information) and holds them to (1)
+//!   and (2); no tolerance is invented for the resumed run against the whole prompt.
+//!   FAIL-first, three restore mutants of the tree (each red on the Nano 4B file and on the Bolt
+//!   fixture, 2026-12-19, round hybcachefix; the server and the session restore through the same
+//!   code, so (1) reads true under each and (2) is the red): the conv ring zeroed after a
+//!   restore's copy (every pair, the first token's logits apart by 1.8e0 to 4.0e0 on the Nano),
+//!   the model's cut-back standing one position past the checkpoint (`GpuModel::rollback`
+//!   standing at `pos + 1`: every pair, 5.1e-1 to 2.3e0), and a restore from the point below the
+//!   one asked (the three marked pairs, the only ones with a point below the restart: 1.2e0 to
+//!   3.0e0).
 //! - `load_holds_the_plan`: the server's `load` record's `resident_bytes` is inside its plan's
 //!   card terms at the context it loaded (`plan_hold::judge`): at least the plan's four formulas
 //!   (dense, experts, kv, stage_rows) and at most the plan's card bytes, which the `need` record
@@ -179,7 +229,8 @@ mod gate {
     use std::time::Duration;
 
     use bloomery_gpu::arch::nemotron_h_moe::PASS_ROWS_MAX;
-    use bloomery_gpu::model::ChainBody;
+    use bloomery_gpu::checkpoint::{Marked, prompt_marked};
+    use bloomery_gpu::model::{ChainBody, Rollback};
     use bloomery_gpu::{Gpu, GpuError, GpuModel, NemotronHModel, NemotronHMoeModel};
     use bloomery_gpu_gates::ctx_ladder::{
         Asked, above_default, ctx_line, default_line_held, field,
@@ -188,8 +239,8 @@ mod gate {
     use bloomery_gpu_gates::plan_hold;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
-        Answer, SeatGate, Served, agree, chat_is_those_ids, check, greedy, rendered, server_log,
-        tokenized,
+        Answer, SeatGate, Served, agree, chat_is_those_ids, check, curl, greedy, ids_of, json_of,
+        rendered, server_log, stop_of, tokenized,
     };
     use bloomery_gpu_gates::{GateError, checks_failed, generate, gpu_census, ref_model_path};
     use gguf::Split;
@@ -213,6 +264,13 @@ mod gate {
     /// answer.
     const SESSION_CTX: usize = 1024;
 
+    /// The cache rows of the session the checkpoint clauses run on: a load keeps as many
+    /// checkpoints as `seqstate::marks` of its context counts, and one more, and the marked
+    /// pairs stand four points (three cuts and the call's end). 1,024 positions keep 2 [derived:
+    /// 1 mark + 1]; 65,536 keep 5 [derived: marks at 16,384, 32,768, 49,152 and 65,536 + 1], the
+    /// server's seventeen at 262,144 less what a pair does not stand.
+    const RESUME_CTX: usize = 65_536;
+
     /// The default is one slot.
     const DEFAULT_SLOTS: u64 = 1;
 
@@ -221,6 +279,41 @@ mod gate {
 
     /// The chat turn the file answers.
     const TURN: &str = "Name three primary colours.";
+
+    /// The text the checkpoint clauses' prompts are the ids of, twice over ([`resume_pairs`]): it
+    /// opens with a word no other prompt here does, so no checkpoint the clauses before it left
+    /// stands at or below the prefix it shares with the slot, and a first prompt is one call from
+    /// an empty model (the session's run of the pair feeds it so).
+    const RESUME_TEXT: &str = "Quartz gears turned slowly inside the observatory clock, counting minutes that nobody watched, while below the tower the harbour lamps went out one by one";
+
+    /// The checkpoint clauses' two first prompts, in ids of [`RESUME_TEXT`] doubled
+    /// ([`resume_pairs`]): a call's checkpoint stands one id short of its prompt (the server steps
+    /// the last), so the cut is at 32, the Bolt's SSD chunk of 32 ids from a pass's start
+    /// (`PassScan::Ssd`) — the second call's chunks are the uncut call's — and at 37, which moves
+    /// the chunk grid of the rows after it by 5.
+    const RESUME_ALIGNED: usize = 33;
+    const RESUME_OFF_GRID: usize = 38;
+
+    /// The ids the second prompt of a pair adds: its second call keeps at least `COLS` + 1 = 9 rows,
+    /// so a Bolt's projections run their GEMM there as in the uncut call (and not the multi-column
+    /// gemv of at most 8 rows).
+    const RESUME_TAIL: usize = 12;
+
+    /// The message start every Nemotron chat template opens a message with, one id in the file's
+    /// vocabulary: the marker the server hands the seat as the marks of a prompt call.
+    const MESSAGE_START: &str = "<|im_start|>";
+
+    /// The ids a cut's two runs each keep at least: `COLS` + 1, so the projections of a run run
+    /// the GEMM of the uncut call and not the multi-column gemv of at most `COLS` rows
+    /// (`CUT_RUN` of the seat).
+    const CUT_RUN: usize = 9;
+
+    /// The runs of ids the marked pairs' first prompt is made of, a [`MESSAGE_START`] between
+    /// each (62 ids): the starts stand at 14, 28, 42 and 56, the last of them a generation
+    /// header's place, 5 ids short of the call's end, so the seat cuts at the first three
+    /// (runs of 14, 13 and 13 ids) and not the fourth. The seat hands a call's first start and
+    /// its last three to the cut rule: all four here.
+    const MARKED_RUNS: [usize; 5] = [14, 13, 13, 13, 5];
 
     /// The words of the refusal of a second slot.
     const ONE_SEQUENCE: &str = "holds one sequence";
@@ -447,7 +540,7 @@ mod gate {
     /// The Bolt session. A file the whole-card plan holds opens whole, as
     /// before. A file that plan refuses at the seat's least context opens
     /// placed: the seat's rule (`serve_seats/nemotron.rs`), and the open the
-    /// server just ran. The placed plan is made again at [`SESSION_CTX`].
+    /// server just ran. The placed plan is made again at the session's context.
     /// FAIL-first: the whole-card open of a file whose routed stacks are not
     /// IQ2_XXS, which names the stack and stops before any id.
     fn bolt_session(
@@ -455,6 +548,13 @@ mod gate {
         prompts: &[&[u32]],
         prose: &[u32],
     ) -> Result<(Vec<Vec<u32>>, Vec<u32>), GateError> {
+        let mut m = bolt_model(file, SESSION_CTX)?;
+        answers(&mut m, prompts, prose, bolt_head)
+    }
+
+    /// The Bolt session's model at `ctx` positions, opened as the seat opens the file
+    /// ([`bolt_session`]).
+    fn bolt_model(file: &Path, ctx: usize) -> Result<NemotronHMoeModel, GateError> {
         let split = Split::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
         let inputs = moe_place::read(&split).map_err(|e| format!("{}: {e}", file.display()))?;
         let levers = bloomery_levers::at_main(SEAT_ACTS)?;
@@ -465,23 +565,118 @@ mod gate {
         let whole = (place.machine_whole()?)(n_layers);
         if let Err(e) = inputs.plan(&whole, SEAT_STEPS.floor, &plan_levers) {
             println!(
-                "session: the whole plan at {} positions refuses ({e}); placed at {SESSION_CTX}",
+                "session: the whole plan at {} positions refuses ({e}); placed at {ctx}",
                 SEAT_STEPS.floor
             );
         } else {
-            drop(split);
-            println!("session: whole at {SESSION_CTX} positions");
-            return session_ids(file, prompts, prose, NemotronHMoeModel::open, bolt_head);
+            println!("session: whole at {ctx} positions");
+            return Ok(NemotronHMoeModel::open(Gpu::new()?, split, ctx)?);
         }
         let machine = (place.machine_placed()?)(n_layers);
-        let plan = inputs.plan_with(
-            &machine,
-            u64::try_from(SESSION_CTX)?,
-            &plan_levers,
-            Experts::Placed,
-        )?;
-        let mut m = NemotronHMoeModel::open_placed(split, &plan, 0, levers.host())?;
-        answers(&mut m, prompts, prose, bolt_head)
+        let plan =
+            inputs.plan_with(&machine, u64::try_from(ctx)?, &plan_levers, Experts::Placed)?;
+        Ok(NemotronHMoeModel::open_placed(
+            split,
+            &plan,
+            0,
+            levers.host(),
+        )?)
+    }
+
+    /// The Nano's prompt call as the seat feeds it: the batched [`GpuModel::prefill`] for several
+    /// ids, a step for one.
+    fn nano_feed(m: &mut NemotronHModel, ids: &[u32]) -> Result<u32, GpuError> {
+        if ids.len() > 1 {
+            m.prefill(ids)
+        } else {
+            m.step(ids)
+        }
+    }
+
+    /// The Bolt's prompt call as the seat feeds it: the batched [`GpuModel::prefill`] for several
+    /// ids, a step for one.
+    fn bolt_feed(m: &mut NemotronHMoeModel, ids: &[u32]) -> Result<u32, GpuError> {
+        if ids.len() > 1 {
+            m.prefill(ids)
+        } else {
+            m.step(ids)
+        }
+    }
+
+    /// What the session's model gives for a pair, each the answer's ids and the logits that chose
+    /// its first token: the second prompt resumed from the first's checkpoint ([`resumed`]), the
+    /// same prompt from an empty cache, and the same split run with no checkpoint, no answer and no
+    /// rollback in between (the reference a restore is held to).
+    struct Resumed {
+        warm: (Vec<u32>, Vec<f32>),
+        cold: (Vec<u32>, Vec<f32>),
+        split: (Vec<u32>, Vec<f32>),
+    }
+
+    /// `ids` fed as prompt calls ended at `cuts` (positions in `ids`, ascending, inside it), each
+    /// taking its checkpoints at its marks ([`prompt_marked`]).
+    fn feed_calls<B: Marked + Rollback>(
+        m: &mut GpuModel<B>,
+        ids: &[u32],
+        cuts: &[usize],
+        feed: fn(&mut GpuModel<B>, &[u32]) -> Result<u32, GpuError>,
+    ) -> Result<(), GateError> {
+        let mut from = 0;
+        for end in cuts.iter().copied().chain([ids.len()]) {
+            if end > from {
+                prompt_marked(m, &ids[from..end], feed)?;
+            }
+            from = end;
+        }
+        Ok(())
+    }
+
+    /// `m`'s answer to `ids` from where it stands, as the server runs a prompt's last call: every
+    /// id but the last through the body's prompt calls, cut at `cuts` (the server's message-start
+    /// cuts) and taking their checkpoints at their marks, the last as a step, then [`N`] greedy
+    /// ids; and the logits of that step.
+    fn marked_answer<B: Marked + Rollback>(
+        m: &mut GpuModel<B>,
+        ids: &[u32],
+        cuts: &[usize],
+        feed: fn(&mut GpuModel<B>, &[u32]) -> Result<u32, GpuError>,
+    ) -> Result<(Vec<u32>, Vec<f32>), GateError> {
+        let (&last, head) = ids.split_last().ok_or("an empty prompt")?;
+        feed_calls(m, head, cuts, feed)?;
+        let first = m.step(&[last])?;
+        let mut row = vec![0f32; m.n_vocab()?];
+        m.logits_into(&mut row)?;
+        Ok((continue_from(m, first, N)?, row))
+    }
+
+    /// The pair's session run, the server's split exactly: the first prompt and its answer, the
+    /// model cut back to the checkpoint the server restarts from (`pair.kept`), the second
+    /// prompt's ids from there; the second prompt from an empty cache; and the second prompt's
+    /// split with no restore: the first prompt's calls below `pair.kept` fed as they were, the
+    /// second prompt's ids from there.
+    fn resumed<B: Marked + Rollback>(
+        m: &mut GpuModel<B>,
+        pair: &Resume,
+        feed: fn(&mut GpuModel<B>, &[u32]) -> Result<u32, GpuError>,
+    ) -> Result<Resumed, GateError> {
+        let at = pair.kept;
+        let from_at = |cuts: &[usize]| cuts.iter().map(|c| c - at).collect::<Vec<_>>();
+        let lead: Vec<usize> = pair
+            .first_cuts
+            .iter()
+            .copied()
+            .filter(|&c| c < at)
+            .collect();
+        m.reset()?;
+        marked_answer(m, &pair.first, &pair.first_cuts, feed)?;
+        m.rollback(u32::try_from(at)?)?;
+        let warm = marked_answer(m, &pair.second[at..], &from_at(&pair.warm_cuts), feed)?;
+        m.reset()?;
+        let cold = marked_answer(m, &pair.second, &pair.cold_cuts, feed)?;
+        m.reset()?;
+        feed_calls(m, &pair.second[..at], &lead, feed)?;
+        let split = marked_answer(m, &pair.second[at..], &from_at(&pair.warm_cuts), feed)?;
+        Ok(Resumed { warm, cold, split })
     }
 
     /// The file's body, read once from its `general.architecture` at `run` — the gate's one
@@ -538,6 +733,28 @@ mod gate {
             Ok(u64::try_from(n)?)
         }
 
+        /// What the body's model gives for each pair of the checkpoint clauses ([`resumed`]).
+        fn resume_session(&self, file: &Path, pairs: &[Resume]) -> Result<Vec<Resumed>, GateError> {
+            match self {
+                Body::Nano => {
+                    let split =
+                        Split::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
+                    let mut m = NemotronHModel::open(Gpu::new()?, split, RESUME_CTX)?;
+                    pairs
+                        .iter()
+                        .map(|p| resumed(&mut m, p, nano_feed))
+                        .collect()
+                }
+                Body::Bolt => {
+                    let mut m = bolt_model(file, RESUME_CTX)?;
+                    pairs
+                        .iter()
+                        .map(|p| resumed(&mut m, p, bolt_feed))
+                        .collect()
+                }
+            }
+        }
+
         /// The ids the body's model gives directly ([`session_ids`]), the prompt fed the way the
         /// seat feeds that body, and the extension's run of the held split.
         fn session_ids(
@@ -563,6 +780,50 @@ mod gate {
         turn_answer: Answer,
         /// The extension's resent answer, held to the session's run of the same split.
         resent: Option<Answer>,
+        /// The checkpoint clauses' pairs ([`resume_pairs`]), their answers held to the session's
+        /// runs.
+        resumes: Vec<Resume>,
+    }
+
+    /// One pair of the checkpoint clauses: a first prompt, a second request that shares part of
+    /// it and not the first's answer, and what the server answered the second with the cache on
+    /// (from the checkpoint at or below what it shares) and off (from an empty slot).
+    struct Resume {
+        name: &'static str,
+        /// Whether the restart sits on the Bolt's scan chunk grid (32 ids from a pass's start).
+        aligned: bool,
+        first: Vec<u32>,
+        second: Vec<u32>,
+        /// The positions the seat cuts the first prompt's call at (its message starts, where both
+        /// runs keep [`CUT_RUN`] ids): the gate's own statement of the rule ([`message_cuts`]).
+        first_cuts: Vec<usize>,
+        /// Where the second request restarts: the standing checkpoint at or below what the
+        /// second shares with the held sequence, which are the first call's cuts and its end
+        /// (one id short of the prompt, the server steps the last).
+        kept: usize,
+        /// The cuts of the second prompt's call from `kept`, and of the whole prompt from 0.
+        warm_cuts: Vec<usize>,
+        cold_cuts: Vec<usize>,
+        warm: Answer,
+        cold: Answer,
+        /// Each answer's tokens with the logprob the server printed for them (`n_probs`).
+        warm_probs: Vec<(u32, String)>,
+        cold_probs: Vec<(u32, String)>,
+    }
+
+    /// Where the seat cuts the prompt call `ids[from..ids.len() - 1]`: at each position holding
+    /// `marker` strictly inside it where both runs keep [`CUT_RUN`] ids.
+    fn message_cuts(ids: &[u32], marker: u32, from: usize) -> Vec<usize> {
+        let to = ids.len() - 1;
+        let mut cuts = Vec::new();
+        let mut last = from;
+        for u in from + 1..to {
+            if ids[u] == marker && u >= last + CUT_RUN && u + CUT_RUN <= to {
+                cuts.push(u);
+                last = u;
+            }
+        }
+        cuts
     }
 
     /// The prose prompt with its second half replaced by ids the file's vocabulary holds.
@@ -773,6 +1034,15 @@ mod gate {
             "extension_keeps_the_held_sequence",
             resent.as_ref().is_some_and(|r| r.cache_n > 0),
         );
+        let resumes = match resume_pairs(&url, &d) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("shared_prompt_keeps_its_checkpoint: {e}");
+                Vec::new()
+            }
+        };
+        let kept = !resumes.is_empty() && resumes.iter().all(|r| r.warm.cache_n == r.kept as u64);
+        check(&mut ok, "shared_prompt_keeps_its_checkpoint", kept);
         println!("server stopped: {}", s.stop()?);
         Ok((
             Some(Answers {
@@ -782,9 +1052,203 @@ mod gate {
                 prose_answer,
                 turn_answer,
                 resent,
+                resumes,
             }),
             ok,
         ))
+    }
+
+    /// How a pair's second prompt goes on from its first.
+    enum Goes {
+        /// The first and [`RESUME_TAIL`] ids of the text from this position.
+        Text(usize),
+        /// The first's ids to this position, then ids it does not hold.
+        Parts(usize),
+    }
+
+    /// [`greedy`] with `n_probs: 1`: the answer, and each token with the logprob the server printed
+    /// for it as the server's JSON text (equal logits give equal text).
+    fn greedy_probs(
+        url: &dyn Fn(&str) -> String,
+        prompt: Vec<u32>,
+        dir: &Path,
+        name: &str,
+        cache: bool,
+    ) -> Result<(Answer, Vec<(u32, String)>), GateError> {
+        let body = json!({
+            "prompt": prompt, "n_predict": N, "temperature": 0, "return_tokens": true,
+            "cache_prompt": cache, "n_probs": 1,
+        });
+        let (st, text) = curl(&url("/completion"), Some(&body), false)?;
+        std::fs::write(dir.join(format!("{name}.json")), &text)?;
+        let v = json_of("/completion", st, &text)?;
+        let tokens = ids_of(&v["tokens"])?;
+        let stop = stop_of(&v)?.to_owned();
+        let cache_n = v["timings"]["cache_n"]
+            .as_u64()
+            .ok_or("/completion: missing or invalid timings.cache_n")?;
+        let probs = v["completion_probabilities"]
+            .as_array()
+            .ok_or("/completion: no completion_probabilities at n_probs 1")?
+            .iter()
+            .map(|e| {
+                let id = e["id"].as_u64().ok_or("a probabilities entry with no id")?;
+                Ok((u32::try_from(id)?, e["logprob"].to_string()))
+            })
+            .collect::<Result<Vec<_>, GateError>>()?;
+        println!("{name} completion tokens {tokens:?} stop {stop} cache_n {cache_n}");
+        Ok((
+            Answer {
+                prompt,
+                tokens,
+                stop,
+                cache_n,
+            },
+            probs,
+        ))
+    }
+
+    /// `shared_prompt_keeps_its_checkpoint` (the module header), the server's half: for each
+    /// pair, the first prompt answered with the cache on, then a second that shares part of it
+    /// and not the answer, with the cache on (the second shares the first's prompt and not its
+    /// generated tail, so the slot's held sequence is longer than the shared prefix) and with it
+    /// off. The ids come from [`RESUME_TEXT`] doubled. The first two pairs are one call each
+    /// (the second extends the first by [`RESUME_TAIL`] ids); the marked pairs' first prompt
+    /// carries message starts ([`MARKED_RUNS`]), so the seat cuts it into calls and a second that
+    /// parts from it between two cuts restarts at the nearer one below.
+    fn resume_pairs(url: &dyn Fn(&str) -> String, dir: &Path) -> Result<Vec<Resume>, GateError> {
+        let base = tokenized(url, &format!("{RESUME_TEXT} {RESUME_TEXT}"))?;
+        let marker = match tokenized(url, MESSAGE_START)?.as_slice() {
+            &[id] => id,
+            other => {
+                return Err(format!(
+                    "{MESSAGE_START} tokenizes to {other:?}, not one id: no message start to mark"
+                )
+                .into());
+            }
+        };
+        let short = |end: usize| {
+            format!(
+                "the doubled text tokenizes to {} ids, short of {end}",
+                base.len()
+            )
+        };
+        // A marked prompt: the runs of ids of the text, a start between each; its first id moved
+        // by `salt` so no pair's prompt shares a prefix with another's held sequence.
+        let runs: usize = MARKED_RUNS.iter().sum();
+        let marked = |salt: u32| -> Result<Vec<u32>, GateError> {
+            let words = base.get(..runs).ok_or_else(|| short(runs))?;
+            let mut ids = Vec::new();
+            let mut taken = 0;
+            for (i, run) in MARKED_RUNS.iter().enumerate() {
+                if i > 0 {
+                    ids.push(marker);
+                }
+                ids.extend_from_slice(&words[taken..taken + run]);
+                taken += run;
+            }
+            ids[0] += salt;
+            Ok(ids)
+        };
+        // (name, restart grid-aligned, first prompt, how the second goes on from it)
+        let mut specs: Vec<(&'static str, bool, Vec<u32>, Goes)> = Vec::new();
+        for (name, aligned, at) in [
+            ("aligned", true, RESUME_ALIGNED),
+            ("off_grid", false, RESUME_OFF_GRID),
+        ] {
+            let ids = base.get(..at).ok_or_else(|| short(at))?;
+            specs.push((name, aligned, ids.to_vec(), Goes::Text(at)));
+        }
+        // The first prompt's starts stand at 14, 28, 42 (cut) and 56 (header-like, not cut); its
+        // call ends at 61. The pairs resume at the end (more than one point stands below it), at
+        // the last cut (the last message's turn, 3 ids short of the divergence) and at the one
+        // before it.
+        specs.push(("marked_end", false, marked(1)?, Goes::Text(20)));
+        specs.push(("marked_last", false, marked(2)?, Goes::Parts(45)));
+        specs.push(("marked_before", false, marked(3)?, Goes::Parts(31)));
+        let mut out = Vec::new();
+        for (name, aligned, first, goes) in specs {
+            let first_cuts = message_cuts(&first, marker, 0);
+            let end = first.len() - 1;
+            let (answer, _) = greedy(
+                url,
+                first.clone(),
+                N,
+                dir,
+                &format!("resume-{name}-first"),
+                true,
+            )?;
+            let second = match goes {
+                // The first and a tail: the text's ids from `from`, the first of them not the
+                // answer's first token, so the held sequence is longer than the shared prefix.
+                Goes::Text(from) => {
+                    let mut ids = first.clone();
+                    ids.extend_from_slice(
+                        base.get(from..from + RESUME_TAIL)
+                            .ok_or_else(|| short(from + RESUME_TAIL))?,
+                    );
+                    if answer.tokens.first() == Some(&ids[first.len()]) {
+                        ids[first.len()] += 1;
+                    }
+                    ids
+                }
+                // The first's ids to `at` and 8 other ids, so the call from the checkpoint below
+                // `at` is a GEMM's: ids the vocabulary holds, none the first's.
+                Goes::Parts(at) => {
+                    let mut ids = first[..at].to_vec();
+                    ids.extend(first[at..at + 8].iter().map(|&id| id + 1));
+                    ids
+                }
+            };
+            let shared = first
+                .iter()
+                .zip(&second)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let kept = first_cuts
+                .iter()
+                .copied()
+                .chain([end])
+                .filter(|&p| p <= shared)
+                .max()
+                .unwrap_or(0);
+            let (warm, warm_probs) = greedy_probs(
+                url,
+                second.clone(),
+                dir,
+                &format!("resume-{name}-warm"),
+                true,
+            )?;
+            let (cold, cold_probs) = greedy_probs(
+                url,
+                second.clone(),
+                dir,
+                &format!("resume-{name}-cold"),
+                false,
+            )?;
+            println!(
+                "resume {name}: the first prompt {} ids cut at {first_cuts:?}, the second {} ids                  shares {shared}; the second kept {} (the standing checkpoint below it is {kept})                  and its answer equals the cache-off run's {}",
+                first.len(),
+                second.len(),
+                warm.cache_n,
+                warm.tokens == cold.tokens
+            );
+            out.push(Resume {
+                name,
+                aligned,
+                warm_cuts: message_cuts(&second, marker, kept),
+                cold_cuts: message_cuts(&second, marker, 0),
+                first,
+                second,
+                first_cuts,
+                kept,
+                warm,
+                cold,
+                warm_probs,
+                cold_probs,
+            });
+        }
+        Ok(out)
     }
 
     /// `edit_resend_is_a_fresh_run` (the module header): the slot holds the prose prompt and its
@@ -912,7 +1376,83 @@ mod gate {
              prompt and its answer, the answer's last id, {N} more) {held}"
         );
         check(&mut ok, "extension_is_the_held_run", held);
+        let resumed = body
+            .resume_session(file, &a.resumes)
+            .and_then(|runs| resumed_answers(body, &a.resumes, &runs))
+            .unwrap_or_else(|e| {
+                println!("resumed_answer_is_the_same_split_run: {e}");
+                false
+            });
+        check(&mut ok, "resumed_answer_is_the_same_split_run", resumed);
         Ok(ok)
+    }
+
+    /// The server's answer is the session's [`N`] ids when it ran to its limit, and their head
+    /// when it stopped on the end token (the session runs on past it and the server's list stops
+    /// before it).
+    fn answered(served: &Answer, session: &[u32]) -> bool {
+        if served.stop == "eos" {
+            session.len() > served.tokens.len() && session.starts_with(&served.tokens)
+        } else {
+            served.tokens == session
+        }
+    }
+
+    /// Two session runs' ids and first-token logits, bit for bit.
+    fn same_run(a: &(Vec<u32>, Vec<f32>), b: &(Vec<u32>, Vec<f32>)) -> bool {
+        a.0 == b.0
+            && a.1.len() == b.1.len()
+            && a.1
+                .iter()
+                .zip(&b.1)
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    /// The largest absolute difference of two runs' first-token logits.
+    fn drift(a: &(Vec<u32>, Vec<f32>), b: &(Vec<u32>, Vec<f32>)) -> f32 {
+        a.1.iter()
+            .zip(&b.1)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max)
+    }
+
+    /// `resumed_answer_is_the_same_split_run` (the module header), the comparison: for each pair
+    /// the server's answer from the checkpoint is the session's run of the same split (ids); the
+    /// session's resumed run is the same split run with no restore (ids and the first token's
+    /// logits, bit for bit): the checkpoint gives back what the first call left, whichever the
+    /// restart; and where the restart's arithmetic is the whole prompt's (a Nano's, whose
+    /// prompt pass is the step scan with no chunk grid, and a Bolt's chunk-aligned pair) the
+    /// whole prompt fed from an empty cache is the same bit for bit in the session, and in the
+    /// server by ids and the printed logprobs of its cache-on and cache-off runs. A Bolt's
+    /// off-grid pair parts from the whole prompt's arithmetic by the scan's chunk grid alone: the
+    /// clause prints how far (information; no tolerance is invented for it).
+    fn resumed_answers(body: Body, pairs: &[Resume], runs: &[Resumed]) -> Result<bool, GateError> {
+        if pairs.is_empty() {
+            return Err("no pair of the checkpoint clauses ran".into());
+        }
+        let mut holds = true;
+        for (pair, run) in pairs.iter().zip(runs) {
+            let served = answered(&pair.warm, &run.warm.0);
+            let restored = same_run(&run.warm, &run.split);
+            let whole_arithmetic = pair.aligned || matches!(body, Body::Nano);
+            let whole_session = same_run(&run.warm, &run.cold);
+            let whole_server = answered(&pair.cold, &run.cold.0)
+                && pair.warm.tokens == pair.cold.tokens
+                && pair.warm_probs == pair.cold_probs;
+            let first_apart = run.warm.0.iter().zip(&run.cold.0).position(|(a, b)| a != b);
+            println!(
+                "resume {}: the server's resumed answer is the session's run of the same split \
+                 {served}; the session's resumed run is the split run with no restore {restored} \
+                 (logits apart by at most {:e}); the whole prompt's run in the session {whole_session} \
+                 (logits apart by at most {:e}, first id apart {first_apart:?}) and in the server {whole_server} \
+                 (held to it: {whole_arithmetic})",
+                pair.name,
+                drift(&run.warm, &run.split),
+                drift(&run.warm, &run.cold),
+            );
+            holds &= served && restored && (!whole_arithmetic || (whole_session && whole_server));
+        }
+        Ok(holds)
     }
 
     pub fn run() -> Result<(), GateError> {
@@ -938,7 +1478,7 @@ mod gate {
         println!(
             "PASSED: gate_nemotron_serve the seat plans its default and says so, refuses a second \
              slot, loads at the context it named, answers the session's ids, serves the chat turn, \
-             and keeps a prefix only where the sequence stands"
+             and keeps a prefix where the sequence stands or a checkpoint of it"
         );
         Ok(())
     }

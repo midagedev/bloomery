@@ -2350,8 +2350,8 @@ impl Slot {
     }
 
     /// The marks of the prompt call `ids[from..to]`, the messages the prompt
-    /// opens ([`Tokenizer::user_start`]): its first and its last inside the
-    /// range, and the start and end of each image span of `media` inside it
+    /// opens ([`Tokenizer::user_start`]): its first and its last three inside the
+    /// range ([`message_starts`]), and the start and end of each image span of `media` inside it
     /// ([`image_bounds`]); and where the engine cuts the call into calls among
     /// them ([`Engine::prefill_splits`]). An answer not among those marks in
     /// order is the engine's error.
@@ -3120,17 +3120,37 @@ struct Marks {
 /// feeds and the prompt call's marks.
 type Call<'a> = (&'a [u32], usize, &'a [MediaFeed], &'a [usize]);
 
+/// How many of a prompt call's last message starts [`message_starts`] hands
+/// back beside the first. A ChatML prompt ends on the generation header, which
+/// is a message start too (`<|im_start|>assistant`) and a position no engine
+/// cuts at, a few ids from the end; three reach past it to the two messages a
+/// conversation resumes from: the last turn's (a tool result, the user's
+/// question) and the one before it (the assistant's call). The header is not
+/// told apart from the ids here, and each seat's own run rule (a cut keeps a
+/// run of ids either side: `prompt_cuts`, `splits`) drops it. A marker only the
+/// user's messages open (`<｜User｜>`, `<|message_user|>`) hands back the last
+/// three of those, one more than the rule needs.
+const LAST_STARTS: usize = 3;
+
 /// The positions in `from + 1 .. ids.len()` where `marker` starts: the first
-/// and the last of them (one when they are the same). An empty marker marks
-/// nothing.
-fn message_starts(ids: &[u32], marker: &[u32], from: usize) -> Vec<usize> {
+/// of them and the last [`LAST_STARTS`], ascending (all of them when they are
+/// that few). An empty marker marks nothing.
+#[must_use]
+pub fn message_starts(ids: &[u32], marker: &[u32], from: usize) -> Vec<usize> {
     if marker.is_empty() {
         return Vec::new();
     }
-    let mut at = (from + 1..ids.len()).filter(|&u| ids[u..].starts_with(marker));
-    let first = at.next();
-    let last = at.next_back();
-    first.into_iter().chain(last).collect()
+    let at: Vec<usize> = (from + 1..ids.len())
+        .filter(|&u| ids[u..].starts_with(marker))
+        .collect();
+    let mut marks: Vec<usize> = at
+        .first()
+        .into_iter()
+        .chain(&at[at.len().saturating_sub(LAST_STARTS)..])
+        .copied()
+        .collect();
+    marks.dedup();
+    marks
 }
 
 /// The start and the end of each image span of `media` strictly inside
@@ -8335,5 +8355,200 @@ mod sampled_tests {
         // decode steps defer logits and only step 2 (EOS argmax) calls last_logits.
         assert_eq!(eager.load(Ordering::Relaxed), 1);
         assert_eq!(deferred.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod message_start_tests {
+    use serde_json::Value;
+
+    use super::{LAST_STARTS, message_starts};
+    use crate::mock::{agent_messages, render_messages as render, word_ids};
+    use jinja::ChatTemplate;
+
+    /// A prompt's first message start and its last [`LAST_STARTS`], ascending, with what the
+    /// range `from + 1 ..` leaves out: the scan reads positions past `from` only, and a prompt of
+    /// fewer starts than that hands back all of them once. Mutant: `LAST_STARTS` of 1 (the first
+    /// and the last start only).
+    #[test]
+    fn the_first_start_and_the_last_three_are_handed_back() {
+        let marker = [7, 8];
+        let mut ids = vec![1_u32; 60];
+        for at in [0, 5, 12, 20, 33, 47] {
+            ids[at..at + 2].copy_from_slice(&marker);
+        }
+        assert_eq!(message_starts(&ids, &marker, 0), [5, 20, 33, 47]);
+        assert_eq!(
+            message_starts(&ids, &marker, 5),
+            [12, 20, 33, 47],
+            "past `from`"
+        );
+        assert_eq!(
+            message_starts(&ids, &marker, 20),
+            [33, 47],
+            "no more than there are"
+        );
+        assert_eq!(message_starts(&ids, &marker, 33), [47]);
+        assert_eq!(message_starts(&ids, &marker, 47), Vec::<usize>::new());
+        assert_eq!(
+            message_starts(&ids, &[], 0),
+            Vec::<usize>::new(),
+            "no marker, no mark"
+        );
+        assert_eq!(LAST_STARTS, 3);
+    }
+
+    /// What a chat template opens a message with, and which roles open with it.
+    struct Family {
+        name: &'static str,
+        template: &'static str,
+        marker: &'static str,
+        /// The role of a tool message in a request for this template.
+        tool_role: &'static str,
+        /// The roles whose message starts with the marker.
+        opens: &'static [&'static str],
+        /// Whether the generation prompt starts with the marker too.
+        header: bool,
+    }
+
+    const FAMILIES: [Family; 4] = [
+        Family {
+            name: "nemotron cascade (<think> header, tool role `tool`)",
+            template: include_str!("../tests/fixtures/nemotron-cascade-chat-template.jinja"),
+            marker: "<|im_start|>",
+            tool_role: "tool",
+            opens: &["system", "user", "assistant", "tool"],
+            header: true,
+        },
+        Family {
+            name: "qwen3.8 (ChatML)",
+            template: include_str!("../tests/fixtures/qwen38-chat-template.jinja"),
+            marker: "<|im_start|>",
+            tool_role: "tool",
+            opens: &["system", "user", "assistant", "tool"],
+            header: true,
+        },
+        Family {
+            name: "v4.1 (`<｜User｜>` opens the user and the tool message)",
+            template: include_str!("../tests/fixtures/v41-chat-template.jinja"),
+            marker: "<｜User｜>",
+            tool_role: "tool",
+            opens: &["user", "tool"],
+            header: false,
+        },
+        Family {
+            name: "inkling 2 (`<|message_user|>` opens the user message alone)",
+            template: include_str!("../tests/fixtures/inkling2-mini-chat-template.jinja"),
+            marker: "<|message_user|>",
+            tool_role: "tool",
+            opens: &["user"],
+            header: false,
+        },
+    ];
+
+    /// A conversation's prompt ids, the position each of its messages starts at (the ids of the
+    /// messages before it, read off the rendering of those alone), and where the generation
+    /// prompt starts.
+    struct Prompt {
+        ids: Vec<u32>,
+        starts: Vec<usize>,
+        header: usize,
+    }
+
+    fn prompt(template: &ChatTemplate, messages: &[Value]) -> Prompt {
+        let full = render(template, messages, true);
+        let starts = (0..messages.len())
+            .map(|k| {
+                if k == 0 {
+                    return 0;
+                }
+                let before = render(template, &messages[..k], false);
+                assert!(
+                    full.starts_with(&before),
+                    "message {k}: the rendering is no prefix"
+                );
+                word_ids(&before).len()
+            })
+            .collect();
+        Prompt {
+            ids: word_ids(&full),
+            starts,
+            header: word_ids(&render(template, messages, false)).len(),
+        }
+    }
+
+    fn positions(ids: &[u32], marker: &[u32]) -> Vec<usize> {
+        (0..ids.len())
+            .filter(|&u| ids[u..].starts_with(marker))
+            .collect()
+    }
+
+    /// The marks a prompt call `from..` takes by the rule: its first start past `from` and
+    /// the last three.
+    fn rule(starts: &[usize], from: usize) -> Vec<usize> {
+        let at: Vec<usize> = starts.iter().copied().filter(|&u| u > from).collect();
+        let mut marks: Vec<usize> = at
+            .first()
+            .into_iter()
+            .chain(&at[at.len().saturating_sub(3)..])
+            .copied()
+            .collect();
+        marks.dedup();
+        marks
+    }
+
+    /// An agent's prompt of two tool rounds, rendered by each family's chat template: the marks
+    /// a cold prompt call gets are its first message start and the last three starts — for a
+    /// ChatML prompt the last two messages (the assistant's call, the tool's result) and the
+    /// generation header the prompt ends on, which no engine cuts at — and the call a next turn
+    /// resumes from the end of this prompt gets the new tool message and the header. Mutant:
+    /// `LAST_STARTS` of 1, where a ChatML prompt's marks are its first start and its header alone.
+    #[test]
+    fn an_agent_prompts_marks_are_read_off_its_rendered_template() {
+        for f in &FAMILIES {
+            let template = ChatTemplate::parse(f.template).expect("the template parses");
+            let marker = word_ids(f.marker);
+            assert_eq!(marker.len(), 1, "{}: one id", f.name);
+            let messages = agent_messages(2, f.tool_role);
+            let at = prompt(&template, &messages);
+            let mut opens: Vec<usize> = (1..messages.len())
+                .filter(|&k| {
+                    f.opens
+                        .contains(&messages[k]["role"].as_str().expect("a role"))
+                })
+                .map(|k| at.starts[k])
+                .collect();
+            if f.header {
+                opens.push(at.header);
+            }
+            let opening_system = usize::from(f.opens.contains(&"system"));
+            assert_eq!(
+                positions(&at.ids, &marker).len(),
+                opens.len() + opening_system,
+                "{}: the template writes the marker where its messages start and nowhere else",
+                f.name
+            );
+            let cold = message_starts(&at.ids, &marker, 0);
+            assert_eq!(cold, rule(&opens, 0), "{}: a cold prompt call", f.name);
+            if f.header {
+                // system, user, assistant, tool, assistant, tool, header
+                assert_eq!(
+                    cold,
+                    [at.starts[1], at.starts[4], at.starts[5], at.header],
+                    "{}",
+                    f.name
+                );
+            }
+
+            // The turn after this one's first round: the prompt of the first round ends where the
+            // call resumes, one position short of it (the server steps the last id).
+            let first_round = prompt(&template, &messages[..4]);
+            let from = first_round.ids.len() - 1;
+            let resumed = message_starts(&at.ids, &marker, from);
+            assert_eq!(resumed, rule(&opens, from), "{}: the resumed call", f.name);
+            if f.header {
+                assert_eq!(resumed, [at.starts[5], at.header], "{}", f.name);
+            }
+        }
     }
 }

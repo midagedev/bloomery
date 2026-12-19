@@ -9,6 +9,7 @@
 
 use gguf::Split;
 use models::{Act, Ffn, Gqa, Mamba2, ModelSpec, OutGate, Rope, RopeMode, ToolFormat};
+use runtime::seqstate::Price;
 use runtime::stores::{dense_kv_bytes, mamba2_bytes};
 
 use crate::arch::coverage;
@@ -529,7 +530,24 @@ impl PlanRefusal for PlaceError {
     }
 }
 
+/// The spacing of the checkpoints a prompt call takes inside itself (`seqstate::marks`): one every
+/// 16384 positions beside the marks the server asks for. A point is every Mamba-2 layer's state
+/// ([`KvLayout::scan_bytes`]); the budget at a context is [`Price::budget`]'s.
+pub const CHECKPOINT_EVERY: u32 = 16_384;
+
 impl PlanInputs {
+    /// What the sequences' checkpoints cost on the host: one point of every Mamba-2 layer's
+    /// stores, taken every [`CHECKPOINT_EVERY`] positions. The body makes its sequence's
+    /// `Checkpoints` by this price ([`Price::budget`]), so a plan that reserves it holds what the
+    /// body pins.
+    #[must_use]
+    pub fn checkpoint_price(&self) -> Price {
+        Price {
+            point_bytes: self.kv.scan_bytes(),
+            every: CHECKPOINT_EVERY,
+        }
+    }
+
     /// The inputs of a file whose roles `model`, description `spec`, stores `kv` and prompt
     /// reserve a family read, with the host's room ([`workstation::host_available_read`]) and the
     /// arena's given bytes beside them; a room that cannot be read is refused by name.
@@ -702,6 +720,20 @@ impl KvLayout {
             .collect();
         KvLayout { layers }
     }
+
+    /// The bytes one checkpoint of the file's Mamba-2 layers copies: every layer's scan state and
+    /// conv ring ([`mamba2_bytes`]); the attention layers' rows are by position and no layer of
+    /// another kind holds any.
+    #[must_use]
+    pub fn scan_bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|store| match store {
+                Store::State(bytes) => *bytes,
+                Store::Rows(_) | Store::Nothing => 0,
+            })
+            .sum()
+    }
 }
 
 impl KvBytes for KvLayout {
@@ -713,5 +745,45 @@ impl KvBytes for KvLayout {
             Some(Store::State(bytes)) => *bytes,
             Some(Store::Nothing) | None => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Nemotron 3 Nano 30B-A3B-shaped trunk's Mamba-2 widths.
+    const NANO_30B: Ssm = Ssm {
+        d_conv: 4,
+        d_inner: 4096,
+        d_state: 128,
+        n_groups: 8,
+        n_heads: 64,
+        head_dim: 64,
+        d_in_proj: 2 * 4096 + 2 * 8 * 128 + 64,
+        conv_dim: 4096 + 2 * 8 * 128,
+    };
+
+    /// One checkpoint copies each Mamba-2 layer's state and conv ring and nothing of the attention
+    /// or feed-forward layers: 23 layers of `(4096 * 128 + 11 * 6144)` f32, the ring `3 + 8` rows
+    /// ([`mamba2_bytes`]).
+    #[test]
+    fn a_checkpoint_is_the_mamba_layers_stores_alone() {
+        let trunk = [
+            Holds::Scan,
+            Holds::Nothing,
+            Holds::Attention { kv_heads: 2 },
+        ]
+        .into_iter()
+        .cycle()
+        .take(3 * 23);
+        let layout = KvLayout::of(&NANO_30B, 128, trunk);
+        assert_eq!(layout.scan_bytes(), 23 * (4096 * 128 + 11 * 6144) * 4);
+        let none = KvLayout::of(
+            &NANO_30B,
+            128,
+            [Holds::Nothing, Holds::Attention { kv_heads: 2 }],
+        );
+        assert_eq!(none.scan_bytes(), 0);
     }
 }

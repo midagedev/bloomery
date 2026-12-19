@@ -623,6 +623,24 @@ impl Checkpoints {
         Ok(())
     }
 
+    /// A cut to `n` for a body that is not told the position the model stands at
+    /// ([`Rollback::rollback_on`]): `GpuModel::rollback` refuses a position past it before the
+    /// body is asked, and a cut to that position is not asked of the body, so what is planned
+    /// is a copy back of the checkpoint at `n`, or the empty model at 0, against no held limit.
+    /// A position that holds no checkpoint is refused by name with the positions that do, so
+    /// the planning's stand-in for the held position never reaches a message.
+    pub fn restore(&mut self, n: u32) -> Result<(), GpuError> {
+        const NOT_TOLD: u32 = u32::MAX;
+        let points = self.positions();
+        if self.ledger.is_some() && n != 0 && !points.contains(&n) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("a restore to position {n}: no checkpoint stands there, only {points:?}"),
+            ));
+        }
+        self.cut(n, NOT_TOLD)
+    }
+
     /// A cut to `n` of the `held` positions that the body takes by position, its copied stores
     /// holding what a step at `n` reads ([`Ledger::by_position`]): every point past `n` is
     /// dropped as another branch's, nothing is planned, and a restore already waiting stays.

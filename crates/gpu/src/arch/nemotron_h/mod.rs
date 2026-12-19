@@ -34,6 +34,7 @@
 mod body;
 mod prefill;
 mod program;
+mod seat;
 mod step;
 
 pub use crate::arch::hybrid::DecodeInput;

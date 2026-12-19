@@ -25,6 +25,7 @@
 //! projection (`project_wide`) are the pieces the Nemotron-H prompt passes
 //! share with it.
 
+use crate::checkpoint::{Checkpoints, Marked};
 use crate::fault::FaultSink;
 use crate::flash::PlaneAppend;
 use crate::flash_gqa::{FlashGqaKernels, GROUP, GqaArgs, HEAD, partials_ms_len, partials_v_len};
@@ -34,6 +35,7 @@ use crate::graph::Branch;
 use crate::head::Head;
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
 use crate::mamba2::{Mamba2Kernels, Mamba2Scratch, StepArgs};
+use crate::model::{ChainBody, Rollback};
 use crate::q5::Q8Blocks32;
 use crate::recur::RecStore;
 use crate::site::{self, Form, KGemvKernels, SiteTy, SiteWeight, WideActs, WideKernels};
@@ -43,10 +45,11 @@ use crate::{DeviceTensor, Gpu, GpuError, Q8Act, Window};
 use chain::hybrid::plan::{MambaPlan, NopeGqaPlan};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
-use model::arch::hybrid::{SSM_CONV_BIAS, Ssm};
+use model::arch::hybrid::{CHECKPOINT_EVERY, SSM_CONV_BIAS, Ssm};
 use model::arch::models::OutGate;
 use model::arch::names::blk as layer_name;
 use model::mamba2::{Checked, Geom};
+use runtime::seqstate::Take;
 use runtime::stores;
 
 use crate::linear::CONV_TAPS;
@@ -1524,4 +1527,184 @@ pub(crate) fn append_plane(
         |h| Window::<f32>::of(scratch, off + h * m * HEAD * f, m * HEAD),
         plane,
     )
+}
+
+/// A hybrid body whose checkpoints copy its Mamba-2 layers' stores: the body's own
+/// [`Checkpoints`] and, beside them, every layer's scan state then its conv ring in layer order,
+/// so a slot holds each store at its index. The attention layers' K/V rows are by position and
+/// are not copied: a restore to a position leaves the rows below it as they are, and the next
+/// pass writes every row from there before any read. The checkpoint traits ([`Marked`], the
+/// points a prompt call takes, and [`Rollback`], a cut to one) are implemented once, over this
+/// trait.
+pub trait Scans: ChainBody {
+    /// The checkpoints and the stores they copy.
+    fn scans(&mut self) -> (&mut Checkpoints, Vec<&mut DeviceBuffer<f32>>);
+
+    /// The checkpoints.
+    fn checkpoints_of(&self) -> &Checkpoints;
+
+    /// The checkpoints, mutably.
+    fn checkpoints_mut(&mut self) -> &mut Checkpoints;
+}
+
+impl<B: Scans> Marked for B {
+    fn marks(&self, from: u32, to: u32) -> Vec<u32> {
+        self.checkpoints_of().marks(from, to)
+    }
+
+    fn call(&mut self, from: u32) {
+        self.checkpoints_mut().call(from);
+    }
+
+    fn checkpoint(&mut self, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
+        checkpoint(self, gpu, pos)
+    }
+}
+
+impl<B: Scans> Rollback for B {
+    /// Refused by name: the restore is a copy onto the card ([`Rollback::rollback_on`]).
+    fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
+        Err(GpuError::shape(
+            std::any::type_name::<B>(),
+            format!("a cut to position {pos} copies a checkpoint onto the card: rollback_on"),
+        ))
+    }
+
+    /// The scan stores back to the checkpoint at `pos` ([`restore`]): a position that holds none
+    /// is refused by name. The model refuses a position past the one it stands at, and a cut to
+    /// the position it stands at is not asked of the body.
+    fn rollback_on(&mut self, gpu: &Gpu, pos: u32) -> Result<(), GpuError> {
+        restore(self, gpu, pos)
+    }
+}
+
+/// The stores a checkpoint copies: each Mamba-2 layer's scan state, then its conv ring.
+pub(crate) fn scan_stores<'a>(
+    layers: impl Iterator<Item = &'a mut RecStore>,
+) -> Vec<&'a mut DeviceBuffer<f32>> {
+    layers
+        .flat_map(|RecStore { state, ring, .. }| [state, ring])
+        .collect()
+}
+
+/// A sequence's checkpoints over stores of `lens` f32s in a load of `ctx` positions, spaced
+/// [`CHECKPOINT_EVERY`] and held to the budget of the plan's price
+/// (`PlanInputs::checkpoint_price`, [`Checkpoints::sequence`]).
+pub(crate) fn sequence(gpu: &Gpu, lens: Vec<usize>, ctx: usize) -> Result<Checkpoints, GpuError> {
+    Checkpoints::sequence(gpu.context(), lens, ctx, CHECKPOINT_EVERY)
+}
+
+/// A checkpoint of `body`'s stores at `pos`, the position it stands at: a copy into a free, new
+/// or evicted slot, or nothing where one stands ([`Checkpoints::take`]). The copies finish
+/// behind the engine stream's work so far, and the next read waits for them.
+pub(crate) fn checkpoint<B: Scans>(body: &mut B, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
+    let (ckpt, mut stores) = body.scans();
+    ckpt.take(gpu.stream(), pos, &mut stores)
+}
+
+/// `body`'s stores put back to the checkpoint at `pos` (the empty model at 0), now
+/// ([`restore_stores`]).
+pub(crate) fn restore<B: Scans>(body: &mut B, gpu: &Gpu, pos: u32) -> Result<(), GpuError> {
+    let (ckpt, mut stores) = body.scans();
+    restore_stores(ckpt, gpu.stream(), pos, &mut stores)
+}
+
+/// `stores` put back to the checkpoint at `pos`: the copies are enqueued on `stream` and waited
+/// for ([`Checkpoints::apply`]), so the next step or pass reads them. The body does not know the
+/// position the model stands at (the model does, and refuses a position past it before this
+/// runs), so the cut is [`Checkpoints::restore`]: a position that holds no checkpoint is refused
+/// by name, and every point past `pos` is dropped as another branch's.
+pub(crate) fn restore_stores(
+    ckpt: &mut Checkpoints,
+    stream: &CudaStream,
+    pos: u32,
+    stores: &mut [&mut DeviceBuffer<f32>],
+) -> Result<(), GpuError> {
+    ckpt.restore(pos)?;
+    ckpt.apply(stream, stores)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{restore_stores, scan_stores};
+    use crate::checkpoint::Checkpoints;
+    use crate::recur::RecStore;
+
+    /// What a scan state or a conv ring holds at the `tag`th write: every store of every layer
+    /// its own values, so a copy that crosses stores or layers reads wrong.
+    fn pattern(tag: f32, layer: usize, store: usize, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| tag * 1000.0 + layer as f32 * 100.0 + store as f32 * 10.0 + i as f32)
+            .collect()
+    }
+
+    /// A checkpoint takes both stores of every Mamba-2 layer, the scan state and the conv ring,
+    /// and a restore puts every one back from the slot of the point asked, whichever points
+    /// stand: two layers' stores written, a point taken at 3, the stores overwritten, a point
+    /// taken at 5, and the stores overwritten again; a restore to 5 returns all four buffers to
+    /// the second write and then one to 3 to the first. A position that holds no checkpoint is
+    /// refused by name with the ones that do. Mutants, each red (2026-12-19, round hybcachefix): a
+    /// restore that zeroes every layer's ring after the copy (the ring at 5), one from the point
+    /// below the one asked (the state at 5 reads the first write).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_restore_gives_back_the_state_and_the_ring_of_every_layer() {
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let mut layers: Vec<RecStore> = (0..2)
+            .map(|_| RecStore::new(&stream, [6, 4], 1).expect("a layer's store"))
+            .collect();
+        let lens: Vec<usize> = scan_stores(layers.iter_mut())
+            .iter()
+            .map(|s| s.len())
+            .collect();
+        assert_eq!(lens, [6, 4, 6, 4], "each layer's state, then its ring");
+        let write = |layers: &mut [RecStore], tag: f32| {
+            for (l, layer) in layers.iter_mut().enumerate() {
+                layer
+                    .state
+                    .copy_from_host(&stream, &pattern(tag, l, 0, 6))
+                    .expect("a state");
+                layer
+                    .ring
+                    .copy_from_host(&stream, &pattern(tag, l, 1, 4))
+                    .expect("a ring");
+            }
+        };
+        let mut ckpt = Checkpoints::sequence(&ctx, lens, 512, 512).expect("checkpoints");
+        write(&mut layers, 1.0);
+        ckpt.take(&stream, 3, &mut scan_stores(layers.iter_mut()))
+            .expect("a take at 3");
+        write(&mut layers, 2.0);
+        ckpt.take(&stream, 5, &mut scan_stores(layers.iter_mut()))
+            .expect("a take at 5");
+        write(&mut layers, 3.0);
+        let err = ckpt.restore(4).expect_err("no checkpoint at 4");
+        assert!(
+            err.to_string()
+                .contains("no checkpoint stands there, only [3, 5]"),
+            "{err}"
+        );
+        let stood = |layers: &[RecStore], tag: f32, at: u32| {
+            for (l, layer) in layers.iter().enumerate() {
+                let state = layer.state.to_host_vec(&stream).expect("a state");
+                let ring = layer.ring.to_host_vec(&stream).expect("a ring");
+                assert_eq!(state, pattern(tag, l, 0, 6), "layer {l}'s state at {at}");
+                assert_eq!(ring, pattern(tag, l, 1, 4), "layer {l}'s conv ring at {at}");
+            }
+        };
+        // The later point first, with one below it: a restore from the point below reads the
+        // earlier tag here.
+        restore_stores(&mut ckpt, &stream, 5, &mut scan_stores(layers.iter_mut()))
+            .expect("a restore to 5");
+        stood(&layers, 2.0, 5);
+        write(&mut layers, 3.0);
+        restore_stores(&mut ckpt, &stream, 3, &mut scan_stores(layers.iter_mut()))
+            .expect("a restore to 3");
+        stood(&layers, 1.0, 3);
+        assert_eq!(
+            ckpt.positions(),
+            [3],
+            "every point past the restore is dropped"
+        );
+    }
 }

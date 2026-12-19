@@ -72,7 +72,9 @@ pub const fn ring_fits(rows: usize, lanes: usize) -> Result<(), RingRefusal> {
 }
 
 /// Copies of the state lane and the conv ring one rows launch may take after
-/// rows inside it: a prompt call's first and last message start.
+/// rows inside it. A prompt call's marks (its first message start and its last three) past
+/// this count are cut at the next one, whose point the first part's end is
+/// (`session::prompt::Call::run`).
 pub const SNAPS: usize = 2;
 
 /// The geometry the delta kernels are written for, held for `g`'s delta axes
