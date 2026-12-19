@@ -12,18 +12,32 @@ pub fn reset_on_close(stream: &TcpStream) -> Result<(), OsError> {
     sys::reset_on_close(stream)
 }
 
-/// The error that ended `stream`'s connection, when one has: a reset or an
-/// abort the peer or the network caused. Nothing is read: bytes the peer sent
+/// What a connection's peer has done, as [`peer`] finds it.
+#[derive(Debug)]
+pub enum Peer {
+    /// The connection stands: the peer is quiet or has bytes pending, which stay
+    /// to be read.
+    Present,
+    /// The peer closed its sending side in order and sends nothing more. A peer
+    /// that quit looks the same as one that only shut its write side and still
+    /// reads, so a caller that waits to answer takes it as gone.
+    Closed,
+    /// The error that ended the connection: a reset or an abort the peer or the
+    /// network caused.
+    Failed(std::io::Error),
+}
+
+/// Asks what `stream`'s peer has done. Nothing is read: bytes the peer sent
 /// stay to be read, and the socket's blocking mode is as it was, so another
-/// thread may be reading it meanwhile. `None` while the connection stands, and
-/// after the peer's orderly close, which still permits an answer.
+/// thread may be reading it meanwhile.
 ///
 /// Unix: the socket's pending error, which the call takes, so a second ask
-/// finds none. Windows has no pending error to take, so the call asks whether
-/// the socket has anything to report and, if it has, peeks at it: a reset is
-/// the peek's error, and every ask reports it.
-pub fn connection_error(stream: &TcpStream) -> Result<Option<std::io::Error>, OsError> {
-    sys::connection_error(stream)
+/// does not find it again, then a non-blocking peek. Windows has no pending
+/// error to take, so the call asks whether the socket has anything to report
+/// and, if it has, peeks at it: a reset is the peek's error, and every ask
+/// reports it.
+pub fn peer(stream: &TcpStream) -> Result<Peer, OsError> {
+    sys::peer(stream)
 }
 
 /// A second handle on the connection `stream` stands for, as
@@ -45,10 +59,36 @@ mod sys {
     use std::net::TcpStream;
     use std::os::fd::AsRawFd;
 
+    use super::Peer;
     use crate::OsError;
 
-    pub(super) fn connection_error(stream: &TcpStream) -> Result<Option<std::io::Error>, OsError> {
-        stream.take_error().map_err(OsError::Io)
+    pub(super) fn peer(stream: &TcpStream) -> Result<Peer, OsError> {
+        if let Some(e) = stream.take_error().map_err(OsError::Io)? {
+            return Ok(Peer::Failed(e));
+        }
+        let mut byte = 0u8;
+        // SAFETY: the socket is live and `byte` is one writable byte, the length asked.
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&raw mut byte).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        match n {
+            0 => Ok(Peer::Closed),
+            1.. => Ok(Peer::Present),
+            _ => {
+                let e = std::io::Error::last_os_error();
+                match e.kind() {
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => {
+                        Ok(Peer::Present)
+                    }
+                    _ => Ok(Peer::Failed(e)),
+                }
+            }
+        }
     }
 
     pub(super) fn try_clone(stream: &TcpStream) -> std::io::Result<TcpStream> {
@@ -89,6 +129,7 @@ mod sys {
         setsockopt,
     };
 
+    use super::Peer;
     use crate::OsError;
 
     pub(super) fn try_clone(stream: &TcpStream) -> std::io::Result<TcpStream> {
@@ -106,7 +147,7 @@ mod sys {
         Ok(clone)
     }
 
-    pub(super) fn connection_error(stream: &TcpStream) -> Result<Option<std::io::Error>, OsError> {
+    pub(super) fn peer(stream: &TcpStream) -> Result<Peer, OsError> {
         let mut ask = WSAPOLLFD {
             fd: stream.as_raw_socket() as SOCKET,
             events: POLLRDNORM,
@@ -120,21 +161,22 @@ mod sys {
             return Err(OsError::Io(std::io::Error::from_raw_os_error(code)));
         }
         if ready == 0 {
-            return Ok(None);
+            return Ok(Peer::Present);
         }
         // Something is ready: bytes, an orderly end or an error. A peek
         // answers at once for each, and says which.
         match stream.peek(&mut [0u8; 1]) {
-            Ok(_) => Ok(None),
+            Ok(0) => Ok(Peer::Closed),
+            Ok(_) => Ok(Peer::Present),
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                Ok(None)
+                Ok(Peer::Present)
             }
-            Err(e) => Ok(Some(e)),
+            Err(e) => Ok(Peer::Failed(e)),
         }
     }
 
@@ -215,17 +257,20 @@ mod tests {
         }
     }
 
-    /// A quiet peer, one with bytes pending and one that closed in order are
-    /// no error, and the check reads nothing; a peer that reset is one, as many
-    /// times as it is asked.
+    /// A quiet peer and one with bytes pending are present, and the check reads
+    /// nothing; a peer that closed in order is closed, and one that reset is
+    /// failed, as many times as it is asked on Windows.
     #[test]
-    fn a_reset_is_reported_and_a_quiet_orderly_or_pending_peer_is_not() {
+    fn a_quiet_or_pending_peer_is_present_a_closed_one_is_closed_and_a_reset_one_failed() {
         let (mut client, mut server) = pair();
-        assert!(super::connection_error(&server).expect("ask").is_none());
+        assert!(matches!(
+            super::peer(&server).expect("ask"),
+            super::Peer::Present
+        ));
         client.write_all(b"hi").expect("write");
         until("the bytes", || server.peek(&mut [0u8; 1]).is_ok());
         assert!(
-            super::connection_error(&server).expect("ask").is_none(),
+            matches!(super::peer(&server).expect("ask"), super::Peer::Present),
             "pending bytes are a client"
         );
         let mut got = [0u8; 2];
@@ -233,9 +278,19 @@ mod tests {
         assert_eq!(&got, b"hi", "the check consumed nothing");
         drop(client);
         until("the end", || server.peek(&mut [0u8; 1]).is_ok());
+        // PIN(2026-12-20): an orderly close is Closed (#1392); #742 had it permit an answer.
         assert!(
-            super::connection_error(&server).expect("ask").is_none(),
-            "an orderly close still permits an answer"
+            matches!(super::peer(&server).expect("ask"), super::Peer::Closed),
+            "an orderly close is the peer's end"
+        );
+
+        let (mut client, server) = pair();
+        client.write_all(b"hi").expect("write");
+        until("the bytes", || server.peek(&mut [0u8; 1]).is_ok());
+        drop(client);
+        assert!(
+            matches!(super::peer(&server).expect("ask"), super::Peer::Present),
+            "bytes the peer sent before it closed are still to read"
         );
 
         let (client, server) = pair();
@@ -243,7 +298,9 @@ mod tests {
         drop(client);
         let mut seen = None;
         until("the reset", || {
-            seen = super::connection_error(&server).expect("ask");
+            if let super::Peer::Failed(e) = super::peer(&server).expect("ask") {
+                seen = Some(e);
+            }
             seen.is_some()
         });
         let kind = seen.expect("an error").kind();
@@ -256,9 +313,10 @@ mod tests {
         );
         #[cfg(windows)]
         assert!(
-            super::connection_error(&server)
-                .expect("ask again")
-                .is_some(),
+            matches!(
+                super::peer(&server).expect("ask again"),
+                super::Peer::Failed(_)
+            ),
             "a reset is reported on every ask"
         );
     }

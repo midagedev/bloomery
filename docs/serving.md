@@ -1395,6 +1395,13 @@ does not serve) has no suffix.
 A request that generates for more than 30 s prints a shorter `generating` line every 30 s. A request of several choices
 prints one line a choice.
 
+A request whose client left while the answer was not yet whole (it closed its connection, in order or by a reset; a
+client that only shuts its write side counts as closed) ends within 100 ms and at the engine's next event, and prints
+one line before its finish line: `bloomery-serve: request <task id> <endpoint path>: <cause>; the request is
+cancelled`, `<cause>` being `the client closed its connection` or `the client went away`. A request that had taken a
+slot then prints its finish line with `stop cancel`, which counts the ids generated; one still queued prints none. A
+request whose client already received a streamed event ends at the failed write instead.
+
 **`/metrics`** carries llama-server's counters and these of bloomery's:
 
 - The decode rounds by `width`, the slots one round stepped: `rounds_total`, `round_seconds_total`,

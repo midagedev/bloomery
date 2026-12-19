@@ -42,7 +42,7 @@ mod tty;
 pub use clock::{LocalTime, local_time};
 pub use home::{HOME_VAR, home_dir};
 pub use names::thread_names;
-pub use net::{connection_error, reset_on_close, try_clone};
+pub use net::{Peer, peer, reset_on_close, try_clone};
 pub use process::{output, own_group, spawn};
 #[cfg(unix)]
 pub use stop::handle_signal;

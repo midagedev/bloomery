@@ -1080,7 +1080,7 @@ fn phase(n: usize, ms: f64, reused: Option<usize>) -> String {
 
 /// The request's own part of its stderr lines: `<id> <path>`, the choice's
 /// index after the id for one choice of several.
-fn req_tag(name: &ReqName) -> String {
+pub(crate) fn req_tag(name: &ReqName) -> String {
     if name.choices > 1 {
         format!("{}.{} {}", name.id, name.choice, name.route)
     } else {
