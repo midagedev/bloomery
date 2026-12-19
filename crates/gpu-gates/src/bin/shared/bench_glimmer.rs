@@ -633,11 +633,14 @@ fn wide_product(
     )
 }
 
-/// The kernel a path's product launches name.
-fn kernel_of(path: Path) -> &'static str {
-    match (path, NATIVE_FP4) {
-        (Path::Gemv, _) => "nvfp4_gemv1",
-        (Path::GemvCols, _) => "nvfp4_gemv",
+/// The kernel an arm's product launches name: the routed gemv entry by the arm's column count
+/// (`Nvfp4Kernels::enqueue_gemv`: the one-column entry at one column, the column loop above), the
+/// column-loop entry for `GemvCols`, the fused gate, up and SwiGLU launch for `MlpG`.
+fn kernel_of(arm: &Arm) -> &'static str {
+    match (arm.path, NATIVE_FP4) {
+        (Path::Gemv, _) if arm.unit == Unit::MlpG => "nvfp4_gate_up_silu",
+        (Path::Gemv, _) if arm.m == 1 => "nvfp4_gemv1",
+        (Path::Gemv | Path::GemvCols, _) => "nvfp4_gemv",
         (Path::Fp4, true) => "gemm_nvfp4_mma",
         (Path::Fp4, false) => "gemm_nvfp4p(no native FP4 in this build)",
         (Path::Q8, _) => "gemm_nvfp4p",
@@ -679,7 +682,7 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<(), GateError> {
         println!(
             "bench glim op={} kernel={} launches_a_unit={}",
             arm.name,
-            kernel_of(arm.path),
+            kernel_of(&arm),
             g.node_count() / N
         );
         if let Some(f) = gpu.take_fault()? {

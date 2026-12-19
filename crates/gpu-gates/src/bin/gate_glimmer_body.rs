@@ -42,16 +42,24 @@
 //! - `arm_sites_<set>`: the attention projection launches of each walk counted by arm at enqueue (`Scratch::take_arm_sites`): the
 //!   seat's steps are all gemv (some, and no wide launch), the wide-arm steps all wide, `pass_seat`'s tail steps all gemv (none
 //!   when the set has no tail) and `pass_wide`'s tail steps no gemv. The pass's own units run on the pass's scratch of more than
-//!   one row, which holds no gemv arm.
+//!   one row, which holds no gemv arm. The quad launches (`ArmSites::quad`, one launch for a layer's q, output gate, k and v, each
+//!   counted in `gemv` too) are exact: `steps` holds one per layer whose four are NVFP4 (the description's tensor types) at every
+//!   position, `pass_seat` one per such layer at every tail step, the wide-arm walks none.
 //! - `graph_is_eager`: the captured step (the graph the seat and the timed row replay, taps off) from position 0 over set a's ids,
 //!   each position's logits row against the eager walk's within [`WALK_BAND`], the graph's node count printed.
+//! - `graph_census`: that graph's launches counted by entry against what the description's tensor types give a one-row step:
+//!   `nvfp4_gemv1_quad` one per layer whose q, output gate, k and v are NVFP4, `nvfp4_gate_up_silu` one per layer whose gate and
+//!   up are NVFP4 of one shape, `nvfp4_gemv1` one per other NVFP4 product (the attention's output and the dense block's down of
+//!   every layer, the head), `rms_norm_narrow` two a layer and the embedding's and the head's, `gated_join_narrow` two a layer,
+//!   and none of the entries they replace (`rms_norm`, `gated_join`, `nvfp4_gemv`, `swiglu`): a condition that stops a route from
+//!   firing leaves every value and every other clause as it was and is read here.
 //! - `gguf_taps_<set>_<walk>`, `gguf_pass_is_steps_<set>`: the GGUF cut's taps of layers 0 to 3 (set a: the embedding norm and
 //!   every tap of the six the body keeps; sets b, c and d: each layer's output; d at its one step, position 2,199, past the
 //!   window's reach of the BOS) within [`GGUF_TAP_BAND`] of the node dumps' rows, and the pass against the steps. The cut's
 //!   `result_output` is the four-layer head's: no frozen set holds it. As on the folder, `gguf_pass_is_steps_<set>` holds the
 //!   pass to the wide-arm steps, `gguf_narrow_is_wide_<set>` the seat's steps to them within [`GGUF_NARROW_BAND`] on the same terms
 //!   as the folder's clause (gemv arm held, no row the same past the first attention site), and `gguf_arm_sites_<set>` the launches by
-//!   arm as `arm_sites_<set>` reads them.
+//!   arm as `arm_sites_<set>` reads them, with no quad launch on any walk (the quad entry is NVFP4's, the cut's sites are Q4_K).
 //! - `refusals`: an id past the vocabulary refused by name before any unit or step, an empty prompt, and the model steps after them.
 //! - `finite_and_fault_clean`: every row read (taps and logits, both models) is finite and the fault words clean.
 //!
@@ -356,6 +364,61 @@ mod gate {
             .map(|(ty, n)| format!("{ty} x{n}"))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// Whether tensor `stem` (`attn_q`, `ffn_down`, ...) of layer `layer` is NVFP4; a model-level tensor (`output`) for `None`.
+    fn nvfp4_at(inputs: &PlanInputs, layer: Option<usize>, stem: &str) -> bool {
+        let want = match layer {
+            Some(_) => format!(".{stem}.weight"),
+            None => format!("{stem}.weight"),
+        };
+        inputs
+            .model
+            .tensors
+            .iter()
+            .any(|t| t.layer == layer && t.name.ends_with(&want) && t.ty == gguf::GgmlType::NVFP4)
+    }
+
+    /// The layers all of whose `stems` tensors are NVFP4: the layers a one-column launch over those sites runs.
+    fn nvfp4_layers(inputs: &PlanInputs, stems: &[&str]) -> usize {
+        (0..inputs.model.layers)
+            .filter(|&l| stems.iter().all(|s| nvfp4_at(inputs, Some(l), s)))
+            .count()
+    }
+
+    /// The one-column launches a one-row step of the folder cut makes, derived from the description's tensor types: the
+    /// attention's q, output gate, k and v as one quad launch a layer where all four are NVFP4; the dense block's gate and up
+    /// as one fused launch a layer where both are NVFP4 of one shape; every other NVFP4 product (the attention's output and
+    /// the dense block's down a layer, the head) one `nvfp4_gemv1`; the norms and joins on their narrow entries: the
+    /// embedding's, every layer's two and the head's of the norms, every layer's two joins. `(entry, launches)`.
+    fn step_launches(inputs: &PlanInputs) -> Vec<(&'static str, usize)> {
+        let layers = inputs.model.layers;
+        let shape = |l: usize, stem: &str| {
+            inputs
+                .model
+                .tensors
+                .iter()
+                .find(|t| t.layer == Some(l) && t.name.ends_with(&format!(".{stem}.weight")))
+                .map(|t| t.dims.clone())
+        };
+        let fused = (0..layers)
+            .filter(|&l| {
+                nvfp4_at(inputs, Some(l), "ffn_gate")
+                    && nvfp4_at(inputs, Some(l), "ffn_up")
+                    && shape(l, "ffn_gate") == shape(l, "ffn_up")
+            })
+            .count();
+        let quad = nvfp4_layers(inputs, &["attn_q", "attn_gate", "attn_k", "attn_v"]);
+        let ones = nvfp4_layers(inputs, &["attn_output"])
+            + nvfp4_layers(inputs, &["ffn_down"])
+            + usize::from(nvfp4_at(inputs, None, "output"));
+        vec![
+            ("nvfp4_gemv1_quad", quad),
+            ("nvfp4_gate_up_silu", fused),
+            ("nvfp4_gemv1", ones),
+            ("rms_norm_narrow", 2 * layers + 2),
+            ("gated_join_narrow", 2 * layers),
+        ]
     }
 
     /// The plan's inputs of a file's header: the room, and the pass's bytes as the prompt reserve.
@@ -936,10 +999,24 @@ mod gate {
                 ok,
                 &format!("gguf_arm_sites_{name}"),
                 &format!(
-                    "steps {} gemv {} wide, pass {} gemv {} wide, steps_wide {} gemv {} wide",
-                    on.gemv, on.wide, pass_arms.gemv, pass_arms.wide, off.gemv, off.wide
+                    "steps {} gemv {} wide, pass {} gemv {} wide, steps_wide {} gemv {} wide, quad launches {}/{}/{} \
+                     (want 0: the quad launch is NVFP4's)",
+                    on.gemv,
+                    on.wide,
+                    pass_arms.gemv,
+                    pass_arms.wide,
+                    off.gemv,
+                    off.wide,
+                    on.quad,
+                    pass_arms.quad,
+                    off.quad
                 ),
-                on.gemv > 0 && on.wide == 0 && pass_arms.gemv == 0 && off.gemv == 0 && off.wide > 0,
+                on.gemv > 0
+                    && on.wide == 0
+                    && pass_arms.gemv == 0
+                    && off.gemv == 0
+                    && off.wide > 0
+                    && on.quad + pass_arms.quad + off.quad == 0,
             );
             let (steps, pass, wide) = (&walks[0], &walks[1], &walks[2]);
             let (worst, same, total) = walk_distance(wide, pass);
@@ -992,6 +1069,7 @@ mod gate {
         let hidden = inputs.spec.hidden as usize;
         let vocab = inputs.spec.vocab as usize;
         let layers: Vec<usize> = (0..4).collect();
+        let quad_layers = nvfp4_layers(&inputs, &["attn_q", "attn_gate", "attn_k", "attn_v"]);
         let mut ok = true;
         let mut health = Health::default();
         println!(
@@ -1108,20 +1186,31 @@ mod gate {
             set_attention_narrow(&mut m, true)?;
             let (on, off, seat, twin) = (arms[0], arms[1], arms[2], arms[3]);
             let tail = ids.len() - seq.prompt;
+            // The quad launch reads q, the output gate, k and v of a layer whose four are NVFP4 in one launch a one-row
+            // step: `quad_layers` of them a step, the steps of each walk as many as its walk makes (every id of `steps`,
+            // the tail of `pass_seat`), none on the wide arm.
+            let (steps_quad, seat_quad) = (
+                (ids.len() * quad_layers) as u64,
+                (tail * quad_layers) as u64,
+            );
             check(
                 &mut ok,
                 &format!("arm_sites_{}", seq.name),
                 &format!(
-                    "steps {} gemv {} wide, steps_wide {} gemv {} wide, pass_seat {} gemv {} wide ({tail} tail steps), \
-                     pass_wide {} gemv {} wide",
+                    "steps {} gemv {} wide {}/{steps_quad} quad, steps_wide {} gemv {} wide {} quad, pass_seat {} gemv {} wide \
+                     {}/{seat_quad} quad ({tail} tail steps), pass_wide {} gemv {} wide {} quad ({quad_layers} quad layers)",
                     on.gemv,
                     on.wide,
+                    on.quad,
                     off.gemv,
                     off.wide,
+                    off.quad,
                     seat.gemv,
                     seat.wide,
+                    seat.quad,
                     twin.gemv,
-                    twin.wide
+                    twin.wide,
+                    twin.quad
                 ),
                 on.gemv > 0
                     && on.wide == 0
@@ -1129,7 +1218,12 @@ mod gate {
                     && off.wide > 0
                     && seat.wide == 0
                     && (seat.gemv > 0) == (tail > 0)
-                    && twin.gemv == 0,
+                    && twin.gemv == 0
+                    && quad_layers > 0
+                    && on.quad == steps_quad
+                    && seat.quad == seat_quad
+                    && off.quad == 0
+                    && twin.quad == 0,
             );
             let (steps, wide, pass) = (&walks[0], &walks[1], &walks[3]);
             let (worst, same, total) = walk_distance(wide, pass);
@@ -1247,6 +1341,38 @@ mod gate {
                     ids.len()
                 ),
                 nodes > 0 && worst < WALK_BAND,
+            );
+            // The same graph's launches: what a one-row step runs as one launch and on its narrow entries, the counts the
+            // description's tensor types give (`step_launches`), and no launch of the entries they replace.
+            let list = m.step_graph_nodes()?;
+            let census = bloomery_gpu::variant_census(&list);
+            let want = step_launches(&inputs);
+            let got = |entry: &str| {
+                list.iter()
+                    .filter_map(|n| n.kernel.as_ref())
+                    .filter(|k| k.name == entry)
+                    .count()
+            };
+            let listed: Vec<String> = want
+                .iter()
+                .map(|(entry, n)| format!("{entry} {}/{n}", got(entry)))
+                .collect();
+            let wide = ["rms_norm", "gated_join", "nvfp4_gemv", "swiglu"]
+                .iter()
+                .map(|e| (*e, got(e)))
+                .collect::<Vec<_>>();
+            check(
+                &mut ok,
+                "graph_census",
+                &format!(
+                    "{} (got/want), the entries they replace {} (want 0 each), variants {census}",
+                    listed.join(" "),
+                    wide.iter()
+                        .map(|(e, n)| format!("{e} {n}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                want.iter().all(|(entry, n)| got(entry) == *n) && wide.iter().all(|(_, n)| *n == 0),
             );
         }
         // Refusals.
