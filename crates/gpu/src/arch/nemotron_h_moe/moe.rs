@@ -24,7 +24,7 @@
 //!    has a latent; without one the experts' sum is the hidden row;
 //! 7. the shared expert on the normed row: up (IQ2_XXS, `hidden → 5376`), the
 //!    squared ReLU, down (:336-341), each a one-expert `iq2_xxs_gemv_sel`; a
-//!    file whose shared expert is Q8_0 or NVFP4 runs it as a dense site instead;
+//!    file whose shared expert is Q8_0, NVFP4 or Q5_0 runs it as a dense site instead;
 //! 8. `moe_out + shared` (:344), then the residual add (:243) — one three-input add,
 //!    `(moe_out + shared) + residual`.
 //!
@@ -57,12 +57,12 @@ const LATENT_TYPES: &[SiteTy] = &[SiteTy::Q8_0];
 
 /// The shared expert's site types: Q8_0 through the f32 gemv, NVFP4 through
 /// the gemv or, at a width the q8_1 form does not take, the 32-value `_sel`
-/// gemv ([`crate::site::reads_at`]).
-const SHARED_TYPES: &[SiteTy] = &[SiteTy::Q8_0, SiteTy::Nvfp4];
+/// gemv ([`crate::site::reads_at`]), Q5_0 through its gemv on the q8 blocks of 32.
+const SHARED_TYPES: &[SiteTy] = &[SiteTy::Q8_0, SiteTy::Nvfp4, SiteTy::Q5_0];
 
 /// The shared expert's two projections: the IQ2_XXS stack the card's
 /// one-expert sel reads (Bolt), or the dense sites its gemv reads (a file
-/// whose shared expert is Q8_0 or NVFP4, Lightning).
+/// whose shared expert is Q8_0, NVFP4 or Q5_0, Lightning and Cascade-3).
 pub(super) enum Shared {
     /// The IQ2_XXS stacks, in the file's blocks.
     Sel { up: String, down: String },
@@ -420,7 +420,7 @@ impl MoeLayer {
                 up: iq2_xxs(w, what, &p.shared_up, (shf, hidden))?,
                 down: iq2_xxs(w, what, &p.shared_down, (hidden, shf))?,
             },
-            Some(GgmlType::Q8_0 | GgmlType::NVFP4) => Shared::Site {
+            Some(GgmlType::Q8_0 | GgmlType::NVFP4 | GgmlType::Q5_0) => Shared::Site {
                 up: names.site(&p.shared_up, (shf, hidden), SHARED_TYPES)?,
                 down: names.site(&p.shared_down, (hidden, shf), SHARED_TYPES)?,
             },
@@ -429,7 +429,7 @@ impl MoeLayer {
                     what,
                     format!(
                         "layer {l}: the shared expert is {other:?}, neither the iq2_xxs stack the \
-                         card's sel reads nor the q8_0 or nvfp4 site its gemv reads"
+                         card's sel reads nor the q8_0, nvfp4 or q5_0 site its gemv reads"
                     ),
                 ));
             }

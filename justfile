@@ -2461,8 +2461,13 @@ gate-gpu-minimaxm3-twocard:
 # prompt): host, card (the experts capped at half of those a card form runs, so every layer runs the card's share beside the
 # host's) and whole (the card in view's own room) arms near the host path, on the nemotron-light profile's fixture
 # (nemlight: crates/model/src/arch/nemotron_h_moe/fixture.rs `light_spec`, made from the hub's UD-Q4_K_XL header by
-# `fixture fetch nemlight`), and on its `nemmx` variant (MXFP4 ups: no card form, every expert on the host, the placed arm
-# beside the host's; `just fixture-requant nemotron-light nemmx`) [derived: 4..8 min, mostly the build; 2.9 GB loads].
+# `fixture fetch nemlight`), on its `nemmx` variant (MXFP4 ups: no card form, every expert on the host, the placed arm
+# beside the host's; `just fixture-requant nemotron-light nemmx`) and on the variants of a plain llama-quantize Q4_K_M
+# (cas5a: the Q5_0 token embedding and Mamba-2 input with the Q4_K Mamba-2 output; cas5b: the Q5_0 attention q, k, v and
+# Q4_K attention output; cas5c: the Q5_0 shared expert; cas5: all of them at once, whose prompt-against-steps floor is
+# pinned, shared/nemotron_h_moe_arm.rs). A cas5 variant's requant needs a llama.cpp llama-quantize:
+# `BLOOMERY_BOX_ENV='REQUANT_FLAVOR=mainline REQUANT_QUANT=<llama-quantize>' just fixture-requant nemotron-light cas5`
+# [derived: 4..8 min, mostly the build; 2.9 GB loads].
 # The whole arm's plan is read before it loads: a card whose plan keeps an expert on the host leaves the clauses that read the arm
 # (`deferred(real) no-card-room`). Fixture-only (tools/ref/fixture-only.sh): since 2026-11-18 no gate loads Lightning's file
 # (the UD-Q4_K_XL and MXFP4_MOE files left /models); a contributor's own file runs the binary under BLOOMERY_REF_MODEL.

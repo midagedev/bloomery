@@ -237,6 +237,7 @@ mod gate {
             iq2: false,
             sel32: true,
             fp4: true,
+            kquant: false,
         };
         let header = header_at(&path)?;
         let (hp, inputs) = described(&header, folder_forms, "a folder")?;
@@ -250,6 +251,7 @@ mod gate {
                         iq2: false,
                         sel32: true,
                         fp4: false,
+                        kquant: false,
                     },
                     "a twin",
                 )?;

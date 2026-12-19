@@ -1104,6 +1104,10 @@ impl<T> Drop for TensorWindow<'_, T> {
 /// ([`model::placement::kernels::Q8_ACT_MAX_K`]).
 pub(crate) const Q8ACT_MAX_K: usize = model::placement::kernels::Q8_ACT_MAX_K;
 
+/// The values of one q8_1 super-block of a [`Q8Act`] or a `GemmAct` column: two blocks of 128, the
+/// unit a K-quant site's width is whole in.
+pub(crate) const Q8ACT_SB: usize = 256;
+
 /// The most columns a per-slot [`Q8Act`] takes ([`Q8Act::with_slots`]):
 /// every routed slot of a prompt batch — the host union's `UNION_MAX_COLS`
 /// tokens at eight slots each, GLM-5.3-Flash's (V4.1 routes six) — the down
@@ -1187,13 +1191,15 @@ impl Q8Act {
 
     /// The super-blocks of a column of `k` values, `k` checked as `what`.
     fn super_blocks(what: &'static str, k: usize) -> Result<usize, GpuError> {
-        if !k.is_multiple_of(256) || !(256..=Q8ACT_MAX_K).contains(&k) {
+        if !k.is_multiple_of(Q8ACT_SB) || !(Q8ACT_SB..=Q8ACT_MAX_K).contains(&k) {
             return Err(GpuError::shape(
                 what,
-                format!("k must be a multiple of 256 in 256..={Q8ACT_MAX_K}, got {k}"),
+                format!(
+                    "k must be a multiple of {Q8ACT_SB} in {Q8ACT_SB}..={Q8ACT_MAX_K}, got {k}"
+                ),
             ));
         }
-        Ok(k / 256)
+        Ok(k / Q8ACT_SB)
     }
 
     /// A column's q3 plane words and scales of `k` values, as the planes
@@ -1244,7 +1250,7 @@ impl Q8Act {
     /// of this engine launches with.
     #[must_use]
     pub fn n_sb(&self) -> usize {
-        self.k / 256
+        self.k / Q8ACT_SB
     }
 
     /// The codes `cores::q3k_row_dot` reads: `64 * ceil(n_sb/2)` u64 per

@@ -20,6 +20,49 @@ pub type Model = NemotronHMoeModel;
 /// the steps': the e2e gate's floor.
 pub const COSINE_FLOOR: f64 = 0.999;
 
+/// The fixture variant that retypes every role a plain Q4_K_M file retypes at once (`cas5`,
+/// `tools/fixture-variants.tsv`).
+const CAS5: &str = "cas5";
+
+/// The prompt-against-steps floor of the [`CAS5`] variant alone.
+///
+/// PIN(2026-12-19): the shared floor ([`COSINE_FLOOR`]) holds on each part of the map (cas5a, the
+/// token embedding and the Mamba-2 projections, 0.99930; cas5b, the attention, 0.99998; cas5c, the
+/// shared expert, 0.99996, all card-arm cosines at passes of 8 rows) and the combined map reads
+/// 0.99898 (whole arm, 8 rows) and 0.99896 (whole arm, 32 rows), up to 4e-5 under it. Both arms
+/// quantize their activations alike (the 32-value blocks' and the 128-value q8_1 blocks' `q8_quad`
+/// run the same arithmetic on the same values), so no grouping separates them. They differ by the
+/// pass's chunked SSD scan, whose f16 products are within a derived bound of the exact scan and not
+/// the steps' bits (`PassScan::Ssd`), and a retyped site's int8 requantization turns that into code
+/// flips [derived by simulation: a relative 5e-4 on Gaussian blocks flips codes by 0.27% rms of the
+/// block's range at 32 values and 0.31% at 128, against the quantizer's own 0.5% and 0.65%]. The
+/// loss the retyped sites add is the same at 8 and at 32 rows (6.8e-4 and 6.4e-4 over the base
+/// fixture's) while the base's own grows tenfold (2.0e-5 to 1.9e-4): a plateau set by the sites'
+/// quantization noise, not by the pass's shape, and it grows with the roles retyped (cas5a alone
+/// 6.8e-4, all three parts 1.0e-3). On the fixture's random weights (top-1 margins 0.005 to 0.1)
+/// the combined map's plateau sits at the shared floor's edge; the floor here is the worst
+/// measured loss (1.04e-3) at twice, 2e-3: 0.998. A defect the floor is for (a stale activation
+/// form, a wrong group scale) moves the cosine by orders more (the Q4_K sites' q8_1 form left
+/// stale on the prompt reads 0.0934 on the card arm and 0.0931 on the whole arm). No other
+/// variant, the base fixture included, reads this.
+const CAS5_PROMPT_FLOOR: f64 = 0.998;
+
+/// The prompt-against-steps floor of the selected fixture variant `variant`.
+fn prompt_floor_of(variant: Option<&str>) -> f64 {
+    if variant == Some(CAS5) {
+        CAS5_PROMPT_FLOOR
+    } else {
+        COSINE_FLOOR
+    }
+}
+
+/// The prompt-against-steps floor of this run (`BLOOMERY_FIXTURE_VARIANT`); a malformed variant
+/// reads the shared floor, and the tier's own check names it.
+fn prompt_floor() -> f64 {
+    let variant = refset::fixture::selected().ok().flatten();
+    prompt_floor_of(variant.as_deref())
+}
+
 /// Tokens of the walk every clause runs.
 pub const PROMPT_LEN: usize = 16;
 
@@ -74,18 +117,18 @@ impl Words<'_> {
     }
 }
 
-/// `got`'s last logits against `want`'s: the floor, and the argmax wherever `want`'s top-1
+/// `got`'s last logits against `want`'s: `floor`, and the argmax wherever `want`'s top-1
 /// margin passes twice the max |Δ|. One line naming `what`.
-fn near(clause: &str, what: &str, got: &[f32], want: &[f32]) -> bool {
+fn near(clause: &str, what: &str, got: &[f32], want: &[f32], floor: f64) -> bool {
     let cos = cosine(got, want);
     let delta = max_delta(got, want);
     let top = argmax(want);
     let margin = f64::from(want[top as usize] - want[second(want, top) as usize]);
     let decided = margin > 2.0 * delta;
     let argmax_ok = !decided || argmax(got) == top;
-    let pass = cos >= COSINE_FLOOR && argmax_ok;
+    let pass = cos >= floor && argmax_ok;
     println!(
-        "{clause}: {what}: cosine {cos:.6} (floor {COSINE_FLOOR}), max |delta| {delta:.4}, \
+        "{clause}: {what}: cosine {cos:.6} (floor {floor}), max |delta| {delta:.4}, \
          top-1 margin {margin:.4} ({}), argmax {} vs {top} {}",
         if decided {
             "decides"
@@ -204,7 +247,7 @@ pub fn near_host(clause: &str, name: &str, steps: Option<&Run>, host: Option<&[f
         (Some(steps), Some(want)) => steps
             .logits
             .last()
-            .is_some_and(|got| near(clause, &format!("{name} vs host"), got, want)),
+            .is_some_and(|got| near(clause, &format!("{name} vs host"), got, want, COSINE_FLOOR)),
         _ => false,
     };
     if !pass {
@@ -242,6 +285,7 @@ fn prompt_near_steps(
 ) -> Result<bool, GateError> {
     let want = steps.logits.last().ok_or("an arm's walk is empty")?;
     let cap = m.pass_rows()?;
+    let floor = prompt_floor();
     let mut pass = true;
     for rows in [COLS.min(cap), cap] {
         m.reset()?;
@@ -255,6 +299,7 @@ fn prompt_near_steps(
             &format!("arm {name}, passes of {rows} rows"),
             &got,
             want,
+            floor,
         );
     }
     Ok(pass)

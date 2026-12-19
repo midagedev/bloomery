@@ -1192,6 +1192,8 @@ pub(crate) mod synthetic {
         Bf16,
         /// Blocks of 32 values in 34 bytes; the first dim a multiple of 32.
         Q8_0,
+        /// Blocks of 32 values in 22 bytes; the first dim a multiple of 32.
+        Q5_0,
         /// Blocks of 256 values in 210 bytes; any first dim (a partial final
         /// block is a header-only fixture's).
         Q6K,
@@ -1224,6 +1226,10 @@ pub(crate) mod synthetic {
                 Ty::Q8_0 => {
                     assert!(n.is_multiple_of(32), "{n} values are not whole Q8_0 blocks");
                     (8, n / 32 * 34)
+                }
+                Ty::Q5_0 => {
+                    assert!(n.is_multiple_of(32), "{n} values are not whole Q5_0 blocks");
+                    (6, n / 32 * 22)
                 }
                 Ty::Q6K => (14, n.div_ceil(256) * 210),
                 Ty::Q5K => (13, n.div_ceil(256) * 176),

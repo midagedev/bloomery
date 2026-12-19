@@ -1,0 +1,37 @@
+# bloomery-serve on the plain llama-quantize Q4_K_M of Nemotron-Labs-Cascade-3-30B-A3B (Q5_0 and Q4_K dense
+# sites, a Q5_0 embedding table) beside
+# llama.cpp e922afc on the same file, RTX 5090. Derived (decode step, batch 1): the plain file reads 2.506 GB
+# a token against dense8's 3.063 GB; bloomery's
+# dense8 step is 2.98 ms [cascade3-ab, measured] = 1.71 ms of bytes at 1,792 GB/s + 1.27 ms that is not bytes.
+# The plain file's byte term is
+# 1.398 ms (llama.cpp's marginal rate on the 0.557 GB dense8 adds, 1.56 TB/s, gives 0.357 ms less than
+# dense8's: 2.62 ms) and the 1.27 ms is held, but a Q5_0
+# or Q4_K site is two launches (quantize the input, then the gemv) where a Q8_0 site is one: 103 more launches
+# a step (23 ssm_in + 23 ssm_out + 16 attention q/k/v
+# + 6 attention out + 23 shared up + 12 shared down), at the step's own mean of 1.8 us a launch (1.27 ms over
+# ~700) ~0.2 ms. 2.62 + 0.2 = 2.82 ms = 355 tok/s.
+# The lead's band (375..395, 1.27 ms held, no extra launch) is the top of this one. The term the derivation
+# cannot fix: the Q5_0 gemv's own rate.
+kind: baseline
+question: how fast does bloomery-serve decode the plain Q4_K_M of Cascade-3-30B-A3B at depth 128 and 4,096,
+  against llama.cpp on the same file?
+term: tok/s @ n = 256 generated (the servers' own predicted_per_second), depth 128 prompt ids, plain Q4_K_M,
+  bloomery-serve at its serving defaults, RTX 5090
+unit: tok/s
+predict: 340..375
+condition: one lease (tools/ref/lease-hold.sh --card docs/cards/c3q5.card), the 5090 pinned by TIMING_GPU;
+  arms B bloomery-serve and P llama-server (e922afc, -ngl 99 -c 262144 -np 1) on the same plain file, the same
+  id arrays, greedy, ignore_eos, cache_prompt off, a discarded warm-up request on each fresh server, 3 rounds
+  with the arm order rotated; rows tg@128 (n=256) and tg@4096 (n=256); the card's compute apps, io and cpu
+  pressure, clock-event counters and the lease file are printed at start and end of the window and between
+  requests, and a foreign compute process on the card tags the row [other-busy]
+reason: the plain file's decode row for the docs and the support table: bloomery's first on a file
+  llama-quantize writes with no further step; why now: the Q5_0 and Q4_K dense sites landed in the round c3q5
+  and the cascade3-ab sitting measured only dense8 on our side
+decide-in: the 103 extra quantize launches are the gap to the lead's band: record the row, and name the
+  cheaper flow next (one quantize shared by a layer's q, k, v; the norm fused into the Q8Blocks32 quantize as
+  mamba_in fuses it for Q8x128) as a follow-up A/B, not in this round
+decide-below: the Q5_0 or Q4_K gemv is the term, not the launches: an nsys of one step names the kernels'
+  achieved TB/s before any other change; fix that kernel first
+decide-above: within noise of or past llama.cpp's 379.7: publish the row with its conditions and stop decode
+  work on this file; the 1.27 ms non-byte step stays the shared next lever

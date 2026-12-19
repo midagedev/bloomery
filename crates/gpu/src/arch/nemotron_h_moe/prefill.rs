@@ -8,7 +8,9 @@
 //!   does not take, the `_sel` gemv on its q8 blocks of 32), each weight read
 //!   once a run; past [`COLS`] rows a Q8_0 site is one 32-value GEMM over the
 //!   pass and an NVFP4 site the same GEMM over its resident NVFP4 planes
-//!   ([`site::gemm`]);
+//!   ([`site::gemm`]); a Q5_0 or Q4_K site is that GEMM at any row count (the 32-value
+//!   one over its packed rows, the grouped K-quant one over its blocks), whose
+//!   multi-column gemv is row-major and has no token-major twin here;
 //! - a Mamba-2 layer is one pass over its tokens
 //!   ([`Mamba2Kernels::enqueue_pass`] with the chunked SSD scan,
 //!   [`PassScan::Ssd`]: within its derived f16 bound of the exact scan, not
@@ -82,7 +84,7 @@ use crate::model::GpuModel;
 use crate::model::fit::{FIT_RESERVE, largest_fit};
 use crate::pass_call::Passes;
 use crate::q5::Q8Blocks32;
-use crate::q38::{EmbedArgs, EmbedRows};
+use crate::q38::EmbedIo;
 use crate::quant_sel::QuantSelKernels;
 use crate::site::{self, Form, SiteTy};
 use crate::site::{KGemvKernels, SiteWeight, WideActs, WideForms, WideKernels};
@@ -113,6 +115,7 @@ const _: () = assert!(crate::flash_gqa::SEGMENTS == place::FLASH_SEGMENTS);
 const _: () = assert!(crate::model::MAX_PASS_ROWS == place::MAX_PASS_ROWS);
 const _: () = assert!(crate::gemm::GEMM_BN == place::GEMM_BN);
 const _: () = assert!(crate::gemm::GEMM32_STEP == place::GEMM32_STEP);
+const _: () = assert!(crate::tensor::Q8ACT_SB == place::Q8_128_UNIT);
 const _: () = {
     let mut widest = 0;
     let mut i = 0;
@@ -164,8 +167,10 @@ pub(super) struct PassSizes {
     /// The NVFP4 gemv run forms' widths where it does not: [`COLS`] columns
     /// of q8 blocks of 32 for the `_sel` gemv ([`site::reads_at`]).
     run32_k: Vec<usize>,
-    /// The q8 blocks of 32 the wide GEMMs read, one a site width.
-    wide_k: Vec<usize>,
+    /// The forms the wide GEMMs read, one a site width: the union of the forms its sites'
+    /// types read ([`WideActs::wants`]), q8 blocks of 32 for a Q8_0, Q5_0 or NVFP4 site and
+    /// q8_1 blocks of 128 for a K-quant one.
+    wide: Vec<(usize, WideForms)>,
     /// Whether the pass runs on a placed load: its rows' places and the
     /// host's sums are buffers of the pass.
     placed: bool,
@@ -250,7 +255,7 @@ impl PassSizes {
         }
         let mut run_k: Vec<usize> = Vec::new();
         let mut run32_k: Vec<usize> = Vec::new();
-        let mut wide_k: Vec<usize> = Vec::new();
+        let mut wide: Vec<(usize, WideForms)> = Vec::new();
         for s in layers.iter().flat_map(Layer::sites) {
             if s.ty == SiteTy::Nvfp4 {
                 // The q8_1 run form where the site reads it, the 32-value one
@@ -264,8 +269,12 @@ impl PassSizes {
                     runs.push(s.k);
                 }
             }
-            if matches!(s.ty, SiteTy::Q8_0 | SiteTy::Nvfp4) && !wide_k.contains(&s.k) {
-                wide_k.push(s.k);
+            // The unit holds the forms its sites read at the width, the native FP4 columns
+            // and the f32 rows apart ([`place::pass_bytes`] counts neither).
+            let forms = WideActs::wants(s.ty).without_f32().without_native();
+            match wide.iter_mut().find(|(k, _)| *k == s.k) {
+                Some((_, held)) => *held = held.union(forms),
+                None => wide.push((s.k, forms)),
             }
         }
         PassSizes {
@@ -281,9 +290,18 @@ impl PassSizes {
             routed_fp4,
             run_k,
             run32_k,
-            wide_k,
+            wide,
             placed,
         }
+    }
+
+    /// The site widths whose wide forms hold the form `has` picks.
+    fn wide_widths(&self, has: impl Fn(&WideForms) -> bool) -> Vec<usize> {
+        self.wide
+            .iter()
+            .filter(|(_, f)| has(f))
+            .map(|(k, _)| *k)
+            .collect()
     }
 
     /// The width of a row of the host's sums: the latent on a placed load,
@@ -316,7 +334,8 @@ impl PassSizes {
             native32_acts: self.native32_acts(),
             run_k: self.run_k.clone(),
             run32_k: self.run32_k.clone(),
-            wide_k: self.wide_k.clone(),
+            wide_k: self.wide_widths(|f| f.q32),
+            wide128_k: self.wide_widths(|f| f.q128),
             placed: self.placed,
         }
     }
@@ -502,7 +521,7 @@ struct Arms {
     /// The q8 blocks of 32 of one run of [`COLS`] columns the NVFP4 `_sel`
     /// gemv reads at a width the q8_1 form does not take, one a width.
     runs32: Vec<Q8Blocks32>,
-    /// The q8 blocks of 32 a Q8_0 GEMM reads, the pass's rows, one a width.
+    /// The forms a site's wide GEMM reads, the pass's rows, one a width.
     wide: Vec<(usize, WideActs)>,
     /// The pass's one-expert table: slot `s` reads column `s`, filled once a
     /// pass.
@@ -567,11 +586,8 @@ impl Prompt {
             runs32.push(Q8Blocks32::new(stream, k, COLS)?);
         }
         let mut wide: Vec<(usize, WideActs)> = Vec::new();
-        for &k in &sizes.wide_k {
-            wide.push((
-                k,
-                WideActs::new(stream, WideForms::q8(false, true), cut, k)?,
-            ));
+        for &(k, forms) in &sizes.wide {
+            wide.push((k, WideActs::new(stream, forms, cut, k)?));
         }
         let n_words = P_ROWS + sh.n_kv + rows;
         let prompt = Prompt {
@@ -705,8 +721,10 @@ struct Cx<'a> {
 /// sums; an NVFP4 site at a width the q8_1 form does not take, the `_sel` gemv
 /// over the run's q8 blocks of 32, [`site::nvfp4_sel32_gemv`]); a Q8_0 or
 /// NVFP4 site past [`COLS`] rows is one 32-value GEMM over the pass's table
-/// ([`site::gemm`]), on the rows' q8 blocks of 32. A type the pass does not
-/// run is refused by name.
+/// ([`site::gemm`]), on the rows' q8 blocks of 32. A Q5_0 site is that GEMM at
+/// any row count, over its packed rows, and a Q4_K site the grouped K-quant GEMM on the
+/// rows' q8_1 blocks of 128: their multi-column gemvs write row-major, which the
+/// pass's token-major rows do not take. A type the pass does not run is refused by name.
 fn project_rows(
     cx: &Cx<'_>,
     arms: &mut Arms,
@@ -717,20 +735,20 @@ fn project_rows(
 ) -> Result<(), GpuError> {
     let (gpu, f) = (cx.gpu, size_of::<f32>());
     let key = (s.ty, cx.w, s.name.as_str());
-    if matches!(s.ty, SiteTy::Q8_0 | SiteTy::Nvfp4) && cx.m > COLS {
-        let a =
-            arms.wide.iter_mut().find(|a| a.0 == s.k).ok_or_else(|| {
-                GpuError::shape(WHAT, format!("no q8 blocks of 32 of width {}", s.k))
-            })?;
-        // Both GEMMs read the q8 blocks of 32, quantized as a Q8_0 site's are.
-        a.1.quantize(
-            gpu,
-            &cx.wk,
-            gpu.layer_sink(layer)?,
-            x,
-            cx.m,
-            &[SiteTy::Q8_0],
-        )?;
+    let gemm_arm = match s.ty {
+        SiteTy::Q8_0 | SiteTy::Nvfp4 => cx.m > COLS,
+        SiteTy::Q5_0 | SiteTy::Q4K => true,
+        _ => false,
+    };
+    if gemm_arm {
+        let a = arms
+            .wide
+            .iter_mut()
+            .find(|a| a.0 == s.k)
+            .ok_or_else(|| GpuError::shape(WHAT, format!("no wide forms of width {}", s.k)))?;
+        // The GEMM reads the forms of the site's type: the q8 blocks of 32 (an NVFP4 site's
+        // quantized as a Q8_0 site's are) or the K-quant's q8_1 blocks of 128.
+        a.1.quantize(gpu, &cx.wk, gpu.layer_sink(layer)?, x, cx.m, &[s.ty])?;
         return site::gemm(
             gpu,
             &cx.wk,
@@ -782,7 +800,10 @@ fn project_rows(
             other => {
                 return Err(GpuError::shape(
                     WHAT,
-                    format!("{} is {other}: the pass runs Q8_0 and NVFP4 sites", s.name),
+                    format!(
+                        "{} is {other}: the pass runs Q8_0, Q5_0, Q4_K and NVFP4 sites",
+                        s.name
+                    ),
                 ));
             }
         }
@@ -1682,23 +1703,23 @@ impl Body {
         let at = Prompt::ids_at(n_kv);
         b.host_words[at..at + m].copy_from_slice(ids);
         b.words.copy_from_host(stream, &b.host_words)?;
-        if m > COLS {
-            self.k
-                .gemm
-                .enqueue_route_dense(stream, m, &mut b.arms.route, gpu.unlabelled_sink())?;
-        }
+        // The one-expert table the sites' GEMMs run on: past the gemv arm's rows a Q8_0 or NVFP4
+        // site's, at any row count a Q5_0 or K-quant site's.
+        self.k
+            .gemm
+            .enqueue_route_dense(stream, m, &mut b.arms.route, gpu.unlabelled_sink())?;
         {
-            let (qs, d) = w.q8_planes(WHAT, &self.embed)?;
             let ids_w = Window::<u32>::of(&b.words, at * size_of::<u32>(), m)?;
             let pos0 = Window::<u32>::of(&b.words, P_POS * size_of::<u32>(), 1)?;
-            self.q38.enqueue_embed_rows(
-                stream,
-                EmbedArgs {
-                    table: EmbedRows::Q8_0 { qs, d },
+            self.q38.enqueue_embed_lookup(
+                gpu,
+                WHAT,
+                (w, &self.embed),
+                EmbedIo {
                     ids: &ids_w,
                     pos0: &pos0,
                     first: 0,
-                    fault: gpu.unlabelled_sink(),
+                    width: sh.hidden,
                     y: &mut x[0],
                     pos: &mut b.buf.pos,
                     n_keys: &mut b.buf.n_keys,

@@ -472,6 +472,134 @@ mod tests {
         );
     }
 
+    /// `tensors` with every tensor whose stem is a key of `map` retyped: a layer tensor by the
+    /// stem after `blk.{l}.`, a model-level one by its whole name.
+    fn retyped(mut tensors: Tensors, map: &[(String, Ty)]) -> Tensors {
+        for (name, _, ty) in &mut tensors {
+            let stem = name
+                .strip_prefix("blk.")
+                .and_then(|rest| rest.split_once('.'))
+                .map_or(name.as_str(), |(_, stem)| stem);
+            if let Some((_, to)) = map.iter().find(|(k, _)| k == stem) {
+                *ty = *to;
+            }
+        }
+        tensors
+    }
+
+    /// The type map of a plain `llama-quantize` Q4_K_M of the no-latent family
+    /// (Nemotron-Labs-Cascade-3-30B-A3B's header): the token embedding, the Mamba-2 input, the
+    /// attention input and the shared expert Q5_0, the Mamba-2 output and the attention output
+    /// Q4_K, the routed up Q5_0 over a Q8_0 down.
+    fn plain_q4_k_m() -> Vec<(String, Ty)> {
+        vec![
+            (names::token_embd(), Ty::Q5_0),
+            (names::SSM_IN.into(), Ty::Q5_0),
+            (names::SSM_OUT.into(), Ty::Q4K),
+            (names::ATTN_Q.into(), Ty::Q5_0),
+            (names::ATTN_K.into(), Ty::Q5_0),
+            (names::ATTN_V.into(), Ty::Q5_0),
+            (names::ATTN_OUTPUT.into(), Ty::Q4K),
+            (names::FFN_UP_SHEXP.into(), Ty::Q5_0),
+            (names::FFN_DOWN_SHEXP.into(), Ty::Q5_0),
+            (names::FFN_UP_EXPS.into(), Ty::Q5_0),
+            (names::FFN_DOWN_EXPS.into(), Ty::Q8_0),
+        ]
+    }
+
+    /// The no-latent layout at the fixture's widths, as `map` types it: its read, and the
+    /// coverage items of what it reads.
+    fn read_retyped(tag: &str, map: &[(String, Ty)]) -> (crate::arch::Read, Vec<String>) {
+        let geo = Geo {
+            latent: None,
+            ..FIXTURE
+        };
+        let read = load(tag, geo.keys(), &retyped(geo.tensors(), map)).expect("the header reads");
+        let items = coverage::check(&read.spec, &read.tensors)
+            .iter()
+            .map(|u| u.feature.clone())
+            .collect();
+        (read, items)
+    }
+
+    /// A plain `llama-quantize` Q4_K_M of the no-latent family has a reading on every site: its
+    /// Q5_0 token embedding, Q5_0 and Q4_K Mamba-2 and attention projections and Q5_0 shared
+    /// expert are no coverage item, while a type the body does not read on a projection (Q6_K)
+    /// stays refused by name, with the body's types. FAIL-first: before the pins took Q5_0 and
+    /// Q4_K the file's embedding, projections and shared expert were each an item.
+    #[test]
+    fn a_plain_q4_k_m_type_mix_is_read_on_every_site() {
+        let (_, items) = read_retyped("nhm-plain", &plain_q4_k_m());
+        assert!(items.is_empty(), "{items:#?}");
+        let mut q6 = plain_q4_k_m();
+        q6[1].1 = Ty::Q6K;
+        let (_, items) = read_retyped("nhm-plain-q6", &q6);
+        assert!(
+            items
+                .iter()
+                .any(|f| f.starts_with("q6_K Mamba-2 and attention projections")
+                    && f.contains("the body reads nvfp4, q8_0, q5_0 and q4_K")),
+            "{items:#?}"
+        );
+    }
+
+    /// The token embedding is read in the three forms the common embedding owner runs: Q8_0 planes,
+    /// Q5_0 packed rows (a plain Q4_K_M at a width that is not whole super-blocks, where
+    /// llama-quantize's Q4_K falls back to Q5_0) and Q4_K words (a 256-multiple width), and any other
+    /// type is refused by name with those three. FAIL-first: before the owner served Q4_K here the
+    /// Q4_K table was a coverage item, and Q6_K stays one.
+    #[test]
+    fn the_token_embedding_is_read_in_the_owners_three_forms() {
+        for (tag, ty) in [
+            ("nhm-embd-q8", Ty::Q8_0),
+            ("nhm-embd-q5", Ty::Q5_0),
+            ("nhm-embd-q4k", Ty::Q4K),
+        ] {
+            let (_, items) = read_retyped(tag, &[(names::token_embd(), ty)]);
+            assert!(items.is_empty(), "{tag}: {items:#?}");
+        }
+        let (_, items) = read_retyped("nhm-embd-q6k", &[(names::token_embd(), Ty::Q6K)]);
+        assert!(
+            items.iter().any(|f| f.starts_with("q6_K token embedding")
+                && f.contains("the card reads q8_0 planes, q5_0 rows and q4_K words")),
+            "{items:#?}"
+        );
+    }
+
+    /// The prompt pass's reserve counts the q8_1 blocks of 128 only for a file with a K-quant
+    /// site: [`Forms::kquant`] is set by the plain mix's Q4_K projections and by no Bolt type
+    /// map, and `pass_dims` then holds them at the site widths a K-quant takes (256 and 4,096
+    /// here, the inner width and the attention's value width).
+    #[test]
+    fn a_k_quant_site_adds_the_q8_1_wide_forms_to_the_reserve() {
+        use super::super::place::{forms_of, pass_dims};
+        let tag = "nhm-kq-forms";
+        let geo = Geo {
+            latent: None,
+            ..FIXTURE
+        };
+        let forms = |map: &[(String, Ty)]| {
+            let path = header_typed(
+                tag,
+                "nemotron_h_moe",
+                &geo.keys(),
+                &[("tokenizer.ggml.pre", V::Str("pixtral"))],
+                &retyped(geo.tensors(), map),
+            );
+            let split = gguf::Split::open(&path).expect("the synthetic header opens");
+            let _ = std::fs::remove_file(&path);
+            let hp = Hparams::read(&split).expect("the hyperparameters");
+            let f = forms_of(&split, &hp);
+            (f, pass_dims(&hp, f))
+        };
+        let (bolt, bolt_dims) = forms(&[]);
+        assert!(!bolt.kquant && bolt_dims.wide128_k.is_empty());
+        let (plain, plain_dims) = forms(&plain_q4_k_m());
+        assert!(plain.kquant && plain.sel32 && !plain.iq2);
+        assert_eq!(plain_dims.wide128_k, vec![256, 4096]);
+        assert_eq!(plain_dims.wide_k, bolt_dims.wide_k);
+    }
+
     /// The latent MoE body runs a MoE layer at the shapes it is built for:
     /// on the small header the coverage check names each part at a shape it
     /// is not — the routers at 4 and 6 experts, top 2, a 16-value latent, a

@@ -36,7 +36,7 @@ table without reading a model.
 | Solar-Open2-250B (`--model solar2`) | yes | yes | yes | no [2] | yes | no [6] | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`) | yes | yes | yes | yes | yes | yes | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | Nemotron 3 Nano 4B (`--model nemotron`) | n/a [12] | n/a [12] | n/a [12] | n/a [12] | n/a [12] | n/a [12] | yes | n/a [12] | n/a [1] | no [7] | no [8] | n/a [11] |
-| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B (`--model nemotron`) | yes | yes | no [13] | no [2] | no [14] | no [6] | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
+| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`) | yes | yes | no [13] | no [2] | no [14] | no [6] | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | EmbeddingGemma 2, EmbeddingGemma v1 (`--embd-model`) | n/a [15] | n/a [12] | n/a [12] | n/a [12] | n/a [12] | n/a [12] | n/a [16] | n/a [17] | n/a [17] | n/a [17] | n/a [17] | n/a [17] |
 | Nemotron 3.5 Decision 8B (`--model decide`) | n/a [12] | n/a [12] | n/a [12] | n/a [12] | n/a [12] | n/a [12] | yes | n/a [17] | n/a [17] | n/a [17] | n/a [17] | n/a [17] |
 | Raon-1-mini-preview (`--model raon1`) | n/a [18] | n/a [18] | n/a [18] | n/a [18] | n/a [18] | n/a [18] | yes | n/a [18] | n/a [1] | yes | no [8] | yes |
@@ -67,7 +67,7 @@ table without reading a model.
 | Solar-Open2-250B (`--model solar2`) | no [41] | yes | no [37] | no [38] | yes | n/a [39] |
 | MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`) | yes | n/a [42] | no [37] | no [38] | yes | n/a [39] |
 | Nemotron 3 Nano 4B (`--model nemotron`) | no [35] | no [43] | no [37] | no [38] | no [44] | n/a [39] |
-| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B (`--model nemotron`) | no [35] | no [43] | no [37] | no [38] | no [44] | n/a [39] |
+| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`) | no [35] | no [43] | no [37] | no [38] | no [44] | n/a [39] |
 | EmbeddingGemma 2, EmbeddingGemma v1 (`--embd-model`) | n/a [17] | n/a [17] | n/a [17] | n/a [17] | n/a [17] | n/a [17] |
 | Nemotron 3.5 Decision 8B (`--model decide`) | n/a [17] | n/a [17] | n/a [17] | n/a [17] | n/a [17] | n/a [17] |
 | Raon-1-mini-preview (`--model raon1`) | no [35] | yes | no [37] | no [38] | yes | n/a [39] |
@@ -98,7 +98,7 @@ table without reading a model.
 | Solar-Open2-250B (`--model solar2`) | yes | n/a [55] |
 | MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`) | yes | n/a [55] |
 | Nemotron 3 Nano 4B (`--model nemotron`) | yes | n/a [55] |
-| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B (`--model nemotron`) | yes | no [56] |
+| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`) | yes | no [56] |
 | EmbeddingGemma 2, EmbeddingGemma v1 (`--embd-model`) | n/a [17] | yes |
 | Nemotron 3.5 Decision 8B (`--model decide`) | n/a [17] | n/a [57] |
 | Raon-1-mini-preview (`--model raon1`) | yes | n/a [55] |
@@ -129,7 +129,7 @@ table without reading a model.
 | Solar-Open2-250B (`--model solar2`) | no [60] | n/a [61] |
 | MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`) | yes | no [59] |
 | Nemotron 3 Nano 4B (`--model nemotron`) | no [62] | n/a [61] |
-| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B (`--model nemotron`) | no [62] | n/a [61] |
+| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`) | no [62] | n/a [61] |
 | EmbeddingGemma 2, EmbeddingGemma v1 (`--embd-model`) | n/a [17] | n/a [17] |
 | Nemotron 3.5 Decision 8B (`--model decide`) | n/a [17] | n/a [17] |
 | Raon-1-mini-preview (`--model raon1`) | no [63] | n/a [61] |
@@ -151,7 +151,7 @@ Why a model holds one slot, as its own refusal says it:
 
 - **Solar-Open2-250B (`--model solar2`)**: the body holds one sequence: gpu-solar2's open_placed_slots refuses slots above 1 (the program has no slots to add), and --parallel above 1 is refused by name
 - **Nemotron 3 Nano 4B (`--model nemotron`)**: the body holds one sequence: its attention K/V planes of one context and its Mamba-2 scan state and conv ring have no slot rows, and --parallel above 1 is refused by name
-- **Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B (`--model nemotron`)**: the body holds one sequence: its attention K/V planes of one context and its Mamba-2 scan state and conv ring have no slot rows, and --parallel above 1 is refused by name
+- **Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`)**: the body holds one sequence: its attention K/V planes of one context and its Mamba-2 scan state and conv ring have no slot rows, and --parallel above 1 is refused by name
 - **Raon-1-mini-preview (`--model raon1`)**: the body holds one sequence: its latent layers' caches of one context and its RDA states and conv rings have no slot rows, and --parallel above 1 is refused by name
 - **Kimi K3.1 Pro, Kimi K3 (`--model kimik3`)**: the body has no Slots impl (app::arch::kimi_k3 Sequences = SingleSequence), so the one-chain seat (hybrid.rs RESIDENT follows the body) refuses --parallel above 1 by name; the flint and hy4 bodies implement Slots and serve it
 - **Muse Spark Open 816B-A42B (`--model musespark`)**: the body holds one sequence and the plan counts one slot's stores (a plane of positions a layer); --parallel above 1 is refused by name before any plan
@@ -210,7 +210,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Solar-Open2-250B (`--model solar2`)**, 9 missing: Expert stream [2], Prompt stream [6], Block draft [7], Lookup draft [8], Parallel slots [60], K/V floor [4], Prompt cache [41], Slot files [37], Cache files [38]
 - **MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`)**, 6 missing: Block draft [7], Lookup draft [8], K/V floor [4], Slot files [37], Cache files [38], K/V share between slots [59]
 - **Nemotron 3 Nano 4B (`--model nemotron`)**, 8 missing: Checkpoints [43], Block draft [7], Lookup draft [8], Parallel slots [62], Prompt cache [35], Slot files [37], Cache files [38], Prefix cut [44]
-- **Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B (`--model nemotron`)**, 14 missing: Spark node [13], Expert stream [2], Residency [14], Prompt stream [6], Checkpoints [43], Block draft [7], Lookup draft [8], Parallel slots [62], K/V floor [4], Images [56], Prompt cache [35], Slot files [37], Cache files [38], Prefix cut [44]
+- **Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`)**, 14 missing: Spark node [13], Expert stream [2], Residency [14], Prompt stream [6], Checkpoints [43], Block draft [7], Lookup draft [8], Parallel slots [62], K/V floor [4], Images [56], Prompt cache [35], Slot files [37], Cache files [38], Prefix cut [44]
 - **EmbeddingGemma 2, EmbeddingGemma v1 (`--embd-model`)**: nothing missing.
 - **Nemotron 3.5 Decision 8B (`--model decide`)**: nothing missing.
 - **Raon-1-mini-preview (`--model raon1`)**, 5 missing: Lookup draft [8], Parallel slots [63], Prompt cache [35], Slot files [37], Cache files [38]

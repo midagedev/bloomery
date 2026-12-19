@@ -34,6 +34,10 @@ pub const FFN_UP_SHEXP: &str = "ffn_up_shexp.weight";
 /// The shared expert's down projection.
 pub const FFN_DOWN_SHEXP: &str = "ffn_down_shexp.weight";
 
+/// The Mamba-2 and attention projections' stems: the trunk's dense sites, whose file types
+/// the body's launches read (`coverage`'s pin and the pass's reserve share this list).
+pub const TRUNK_SITES: [&str; 6] = [SSM_IN, SSM_OUT, ATTN_Q, ATTN_K, ATTN_V, ATTN_OUTPUT];
+
 /// The next-token block's own stems: the input join and its two norms, the
 /// head's norm and the block's pre-FFN norm. The block is carried, never
 /// loaded.

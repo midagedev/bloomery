@@ -11,11 +11,12 @@
 //! - Mamba-2 and attention: the hybrid trunk's layers
 //!   ([`crate::arch::hybrid`]), the attention at the group-16 pass
 //!   ([`crate::flash_gqa::GROUP_16`]); the projections here are NVFP4 (with
-//!   the tensor's scale) or Q8_0;
+//!   the tensor's scale), Q8_0, Q5_0 or Q4_K;
 //! - latent MoE: the router, the latent pair around the kept experts and the
 //!   shared expert ([`moe`]'s module doc has the order).
 //!
-//! The token embedding is a Q8_0 table (`q38`'s `embed_rows_q8_0`) and the
+//! The token embedding is a Q8_0, Q5_0 or Q4_K table, read by the common owner
+//! ([`crate::q38::Q38Kernels::enqueue_embed_lookup`]) on the step and the prompt, and the
 //! output head a Q8_0 one ([`crate::head::Head`]). Every per-step value lives
 //! in device words refreshed before the enqueue or replay, so one captured
 //! graph serves every position. The body holds one sequence in one slot; a

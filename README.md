@@ -221,7 +221,7 @@ Every flag has a sensible default — leave `--place` and `BLOOMERY_*` unset at 
 | **MiMo-V2.6-Flash** | GGUF | `bloomery-serve --hf ggml-org/MiMo-V2.6-Flash-MOPD-GGUF:MXFP4` | Multi-slot CUDA serving |
 | **Inkling 2 Mini** / **Inkling 2 Small** | GGUF, checkpoint folder, MLX *(Mac)* | `bloomery-serve --model inkling-2-mini` | Prompt stream, K/V floor, recall/DSpark draft, vision on Mini (CUDA, and Metal on the Mac) |
 | **MiniMax-M3.1-Flash** | NVFP4 safetensors folder | `bloomery-serve -m /models/MiniMax-M3.1-Flash-NVFP4` | Direct vendor NVFP4 load, adaptive residency, NVMe paging |
-| **Nemotron 3 Nano 4B** / **Nemotron-3.5-Lightning 30B-A3B** / **Nemotron 3.5 Bolt 74B-A9B** | GGUF | `bloomery-serve -m <nemotron.gguf>` | Whole-card or hybrid card+CPU |
+| **Nemotron 3 Nano 4B** / **Nemotron-3.5-Lightning 30B-A3B** / **Nemotron 3.5 Bolt 74B-A9B** / **Nemotron-Labs-Cascade-3-30B-A3B** | GGUF | `bloomery-serve -m <nemotron.gguf>` | Whole-card or hybrid card+CPU |
 | **Muse Spark Open 816B-A42B** / **Mistral Large 4** / **Solar-Open2-250B** / **Amazon Ergo** | GGUF | `bloomery-serve -m <first-shard.gguf>` | Workstation-scale GPU + RAM + NVMe paging ([`docs/models.md`](docs/models.md)) |
 | **Clef-Flash** / **lev** *(decision models)* | GGUF | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` | Structured decision endpoint |
 | **Nemotron 3.5 Decision 8B** *(decision model)* | NVFP4 safetensors folder, GGUF | `bloomery-serve -m /models/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` | Direct vendor NVFP4 load, text of up to 131,072 tokens |

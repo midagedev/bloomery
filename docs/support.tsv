@@ -244,7 +244,7 @@ cell	nemotron_h	cuda	draft_sampled	na	no draft is attached (the three draft cell
 cell	nemotron_h	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	nemotron_h	cuda	cut	missing	Mamba-2 state cannot step back: the seat keeps a prefix only where the sequence stands (NO_STEP_BACK), so a request that diverges earlier resets	
 row	nemotron_h_moe	cuda	crates/gpu/src/arch/nemotron_h_moe/ crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs crates/model/src/arch/nemotron_h_moe/
-name	nemotron_h_moe	cuda	--model nemotron	Nemotron-3.5-Lightning 30B-A3B	Nemotron 3.5 Bolt 74B-A9B
+name	nemotron_h_moe	cuda	--model nemotron	Nemotron-3.5-Lightning 30B-A3B	Nemotron 3.5 Bolt 74B-A9B	Nemotron-Labs-Cascade-3-30B-A3B
 cell	nemotron_h_moe	cuda	host	attached	crates/gpu/src/arch/nemotron_h_moe/placed.rs	Hybrid<HostRun>
 cell	nemotron_h_moe	cuda	nvme	attached	crates/gpu/src/arch/nemotron_h_moe/placed.rs	model::host_run(
 cell	nemotron_h_moe	cuda	node	missing	no LegFamily: the tier card and the Spark node do not serve its experts	

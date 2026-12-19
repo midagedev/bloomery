@@ -1160,6 +1160,22 @@ const NEMOTRON_SITES: &[GgmlType] = &[
     GgmlType::Q6_K,
 ];
 
+/// The types a nemotron_h_moe body site reads (`gpu/src/arch/nemotron_h_moe/body.rs`
+/// `SITE_TYPES`, each a launch of `gpu/src/site.rs`): the Bolt and Lightning NVFP4 and Q8_0 sites,
+/// and the Q5_0 and Q4_K sites of a plain `llama-quantize` Q4_K_M file.
+// PIN(2026-12-19): widened from `[NVFP4, Q8_0]` with the Q5_0 and Q4_K sites of
+// Nemotron-Labs-Cascade-3-30B-A3B's plain Q4_K_M; derivation: the file's 82 refused items are its
+// q5_0 token embedding, q5_0 `ssm_in`, q4_K `ssm_out`, q5_0 and q8_0 attention inputs, q4_K
+// `attn_output` and q5_0 shared expert; each is a launch `site::Site::project` makes (Q5_0
+// `blocks32_gemv`, Q4_K `kgemv`) on the step and a GEMM of `site::gemm` on the prompt, as the
+// nemotron_h body's `NEMOTRON_SITES` are.
+const NEMOTRON_MOE_SITES: &[GgmlType] = &[
+    GgmlType::NVFP4,
+    GgmlType::Q8_0,
+    GgmlType::Q5_0,
+    GgmlType::Q4_K,
+];
+
 /// The per-tensor type pins of the programs, as lists (the qwen3moe body's
 /// dense FFN; `Body35`'s
 /// site types, its `PROJ` and `DENSE_FFN` in
@@ -1490,13 +1506,18 @@ const TYPE_PINS: &[TypePin] = &[
         what: "output normalization gain (the head reads f32 and bf16)",
         reads: &[GgmlType::F32, GgmlType::BF16],
     },
+    // PIN(2026-12-19): widened from `[Q8_0]` with Q5_0 and Q4_K; derivation: the body's table is
+    // read by `Q38Kernels::enqueue_embed_lookup`, which runs Q8_0 planes, Q5_0 packed rows
+    // (`embed_rows_q5_0`) and Q4_K words (`embed_rows_q4k`); Cascade-3's plain Q4_K_M holds a Q5_0
+    // table at its width of 2,688 (llama-quantize's fallback of Q4_K where a row is not whole
+    // super-blocks), a file of a 256-multiple width a Q4_K one.
     TypePin {
         programs: &[Program::NemotronHMoeBody],
         role: Role::TokenEmbedding,
         matrices: false,
         names: None,
-        what: "token embedding (the card reads q8_0 rows)",
-        reads: &[GgmlType::Q8_0],
+        what: "token embedding (the card reads q8_0 planes, q5_0 rows and q4_K words)",
+        reads: &[GgmlType::Q8_0, GgmlType::Q5_0, GgmlType::Q4_K],
     },
     TypePin {
         programs: &[Program::NemotronHMoeBody],
@@ -1504,19 +1525,10 @@ const TYPE_PINS: &[TypePin] = &[
         matrices: false,
         names: Some(|n| {
             use super::nemotron_h_moe::names as nm;
-            [
-                nm::SSM_IN,
-                nm::SSM_OUT,
-                nm::ATTN_Q,
-                nm::ATTN_K,
-                nm::ATTN_V,
-                nm::ATTN_OUTPUT,
-            ]
-            .into_iter()
-            .any(|stem| n.ends_with(stem))
+            nm::TRUNK_SITES.into_iter().any(|stem| n.ends_with(stem))
         }),
-        what: "Mamba-2 and attention projections (the body reads nvfp4 and q8_0)",
-        reads: &[GgmlType::NVFP4, GgmlType::Q8_0],
+        what: "Mamba-2 and attention projections (the body reads nvfp4, q8_0, q5_0 and q4_K)",
+        reads: NEMOTRON_MOE_SITES,
     },
     TypePin {
         programs: &[Program::NemotronHMoeBody],
@@ -2018,9 +2030,9 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::SharedExpert,
         matrices: false,
         names: None,
-        what: "shared expert (the card's iq2_xxs_gemv_sel reads iq2_xxs, its sites read q8_0 \
-               and nvfp4)",
-        row: |ty| ty == BOLT_LEG || ty == GgmlType::Q8_0 || ty == GgmlType::NVFP4,
+        what: "shared expert (the card's iq2_xxs_gemv_sel reads iq2_xxs, its sites read q8_0, \
+               nvfp4 and q5_0)",
+        row: |ty| ty == BOLT_LEG || matches!(ty, GgmlType::Q8_0 | GgmlType::NVFP4 | GgmlType::Q5_0),
     },
     RowPin {
         programs: &[Program::MuseSparkBody],

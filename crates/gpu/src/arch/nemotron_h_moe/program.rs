@@ -8,7 +8,7 @@ use super::body::Layer;
 use super::moe::{MoeKernels, MoeLayer, MoeScratch, MoeShape, moe_core, moe_in, moe_out};
 use crate::arch::hybrid::{GqaLayer, MambaLayer, Trunk, WORD_POS, WORD_TOKEN, mismatch, rails};
 use crate::flash_gqa::GROUP_16;
-use crate::q38::{EmbedArgs, EmbedRows, Q38Kernels};
+use crate::q38::{EmbedIo, Q38Kernels};
 use crate::{Branch, GpuError, Window};
 use chain::arch::nemotron_h_moe::plan::MoePlan;
 use chain::hybrid::ops::{HybridOps, Step};
@@ -20,7 +20,7 @@ const WHAT: &str = "nemotron_h_moe::Program";
 /// residual stream.
 pub(super) struct Program<'a> {
     pub(super) t: Trunk<'a>,
-    /// The Q8_0 token table's name.
+    /// The token table's name (Q8_0 planes, Q5_0 packed rows or Q4_K words).
     pub(super) embed: &'a str,
     pub(super) q38: &'a Q38Kernels,
     pub(super) mk: &'a MoeKernels,
@@ -58,8 +58,7 @@ impl HybridOps for Program<'_> {
 
     fn embed(&mut self, _: usize) -> Result<(), GpuError> {
         let t = &mut self.t;
-        let (gpu, w) = (t.cx.gpu, t.cx.w);
-        let (qs, d) = w.q8_planes(t.cx.what, self.embed)?;
+        let (gpu, w, hidden) = (t.cx.gpu, t.cx.w, t.cx.sh.hidden);
         let s = &mut *t.s;
         let ids = Window::<u32>::of(&s.words, WORD_TOKEN * size_of::<u32>(), 1)?;
         let pos0 = Window::<u32>::of(&s.words, WORD_POS * size_of::<u32>(), 1)?;
@@ -68,14 +67,15 @@ impl HybridOps for Program<'_> {
         } else {
             &mut *t.r
         };
-        self.q38.enqueue_embed_rows(
-            gpu.stream(),
-            EmbedArgs {
-                table: EmbedRows::Q8_0 { qs, d },
+        self.q38.enqueue_embed_lookup(
+            gpu,
+            WHAT,
+            (w, self.embed),
+            EmbedIo {
                 ids: &ids,
                 pos0: &pos0,
                 first: 0,
-                fault: gpu.unlabelled_sink(),
+                width: hidden,
                 y: first,
                 pos: &mut s.buf.pos,
                 n_keys: &mut s.buf.n_keys,
