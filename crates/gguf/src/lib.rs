@@ -775,9 +775,19 @@ impl Place {
                                 scales_at.len()
                             ));
                         }
-                        // A type that reads no tensor scale holds none: its results are never multiplied.
-                        if scales.len() as u64 != n && !(scales.is_empty() && !ty.reads_scale()) {
-                            return Err(format!("{name}: {n} matrices, {} scales", scales.len()));
+                        // A type that reads no tensor scale holds none: its results are never multiplied, so a
+                        // scale given to it would be dropped unread.
+                        let want = if ty.reads_scale() { n } else { 0 };
+                        if scales.len() as u64 != want {
+                            return Err(format!(
+                                "{name}: {n} matrices, {} scales{}",
+                                scales.len(),
+                                if want == 0 {
+                                    format!(", but {ty} reads no tensor scale (it holds none)")
+                                } else {
+                                    String::new()
+                                }
+                            ));
                         }
                     }
                 }
@@ -3118,6 +3128,22 @@ mod located_tests {
         }
     }
 
+    /// A tensor of a type that reads a tensor scale ([`GgmlType::reads_scale`]): the stacks below hold one tensor scale a
+    /// matrix, which only such a type may.
+    /// PIN(2026-12-18): `F8E4M3_ROWS` (one byte a value) in place of the F32 stand-in, the same bytes in `dims` of four times
+    /// the values (`s.weight` `[4, 3]` of F32 is `[16, 3]` of F8, 48 bytes; `t.weight` `[6]` is `[24]`, 24); `Place::check`
+    /// refuses a scale given to a type that reads none, which the F32 stacks were given. FAIL-first: with `f32s` back for
+    /// the two stacks `Split::located` is refused (`s.weight: 3 matrices, 3 scales, but f32 reads no tensor scale (it holds
+    /// none)`) and the located tests are red.
+    fn scaled(name: &str, dims: &[u64]) -> write::TensorDecl {
+        write::TensorDecl {
+            name: name.to_string(),
+            dims: dims.to_vec(),
+            type_id: GgmlType::F8E4M3_ROWS.as_u32(),
+            nbytes: dims.iter().product::<u64>(),
+        }
+    }
+
     /// The header of the five tensors the places below keep: `f.weight` and `g.weight` in a file
     /// each, the stacks `s.weight` (three matrices of 12 + 4 bytes) and `t.weight` (two of
     /// 8 + 4), and `m.weight`, which no file holds.
@@ -3131,8 +3157,8 @@ mod located_tests {
             vec![
                 f32s("f.weight", &[4]),
                 f32s("g.weight", &[2]),
-                f32s("s.weight", &[4, 3]),
-                f32s("t.weight", &[6]),
+                scaled("s.weight", &[16, 3]),
+                scaled("t.weight", &[24]),
                 f32s("m.weight", &[2]),
             ],
         )
@@ -3487,12 +3513,14 @@ mod located_tests {
     }
 
     /// A stack of planes holds one tensor scale a matrix when its type reads one
-    /// ([`GgmlType::reads_scale`]: NVFP4_ROWS) and may hold none when it does not (MXFP4_ROWS,
-    /// whose E8M0 scales are all the format has): a scale-less stack of MXFP4_ROWS locates and its
-    /// runs read back, a wrong count of scales is refused by name, and the same shape declared
-    /// NVFP4_ROWS without its scales is refused. FAIL-first: a check that wants `n` scales of every
-    /// type refuses the MXFP4_ROWS stack; one that takes an empty `scales` of any type locates the
-    /// NVFP4_ROWS one.
+    /// ([`GgmlType::reads_scale`]: NVFP4_ROWS) and none when it does not (MXFP4_ROWS, whose E8M0
+    /// scales are all the format has): a scale-less stack of MXFP4_ROWS locates and its runs read
+    /// back, a scale given to it (one, or one a matrix) is refused by name, a wrong count of
+    /// scales for NVFP4_ROWS is refused, and the same shape declared NVFP4_ROWS without its scales
+    /// is refused. FAIL-first: a check that wants `n` scales of every type refuses the MXFP4_ROWS
+    /// stack; one that takes an empty `scales` of any type locates the NVFP4_ROWS one; one that
+    /// takes `n` scales or none from a type that reads none locates the MXFP4_ROWS stack given
+    /// `n` scales.
     #[test]
     fn a_planes_stack_of_a_type_that_reads_no_scale_holds_none() {
         let d = dir("scaleless");
@@ -3535,6 +3563,13 @@ mod located_tests {
         named(
             go(GgmlType::MXFP4_ROWS, (64, 4), vec![1.0]).map(drop),
             &["e.weight: 2 matrices, 1 scales"],
+        );
+        named(
+            go(GgmlType::MXFP4_ROWS, (64, 4), vec![1.0, 1.0]).map(drop),
+            &[
+                "e.weight: 2 matrices, 2 scales",
+                "mxfp4_rows reads no tensor scale",
+            ],
         );
         named(
             go(GgmlType::NVFP4_ROWS, (64, 8), vec![]).map(drop),

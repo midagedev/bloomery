@@ -6369,10 +6369,16 @@ pub(super) mod tests {
             GENERAL_ARCHITECTURE.to_string(),
             Value::String("test".into()),
         )];
+        // PIN(2026-12-18): `F8E4M3_ROWS` (a type that reads a tensor scale, one byte a value) in place of the F32 stand-in: the
+        // stack holds one tensor scale a matrix, and `gguf::Place::check` refuses a scale given to a type that reads none.
+        // The same bytes: `dims` of four times the values (`[LOCATED_PER / 4, 3]` of F32 is `[LOCATED_PER, 3]` of F8, 3 x
+        // `LOCATED_PER` bytes either way). FAIL-first: with the F32 stand-in back `Split::located` is refused
+        // (`s.weight: 3 matrices, 3 scales, but f32 reads no tensor scale (it holds none)`) and the tests that build this
+        // stack are red.
         let decl = TensorDecl {
             name: "s.weight".into(),
-            dims: vec![LOCATED_PER as u64 / 4, 3],
-            type_id: 0,
+            dims: vec![LOCATED_PER as u64, 3],
+            type_id: gguf::GgmlType::F8E4M3_ROWS.as_u32(),
             nbytes: 3 * LOCATED_PER as u64,
         };
         let layout = Layout::new(&kvs, vec![decl]).unwrap();
