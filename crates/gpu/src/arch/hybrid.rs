@@ -25,6 +25,7 @@
 //! projection (`project_wide`) are the pieces the Nemotron-H prompt passes
 //! share with it.
 
+use crate::checkpoint::Checkpoints;
 use crate::fault::FaultSink;
 use crate::flash::PlaneAppend;
 use crate::flash_gqa::{FlashGqaKernels, GROUP, GqaArgs, HEAD, partials_ms_len, partials_v_len};
@@ -34,6 +35,7 @@ use crate::graph::Branch;
 use crate::head::Head;
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
 use crate::mamba2::{Mamba2Kernels, Mamba2Scratch, StepArgs};
+use crate::model::ChainBody;
 use crate::q5::Q8Blocks32;
 use crate::recur::RecStore;
 use crate::site::{self, Form, KGemvKernels, SiteTy, SiteWeight, WideActs, WideKernels};
@@ -43,10 +45,11 @@ use crate::{DeviceTensor, Gpu, GpuError, Q8Act, Window};
 use chain::hybrid::plan::{MambaPlan, NopeGqaPlan};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
-use model::arch::hybrid::{SSM_CONV_BIAS, Ssm};
+use model::arch::hybrid::{CHECKPOINT_EVERY, SSM_CONV_BIAS, Ssm};
 use model::arch::models::OutGate;
 use model::arch::names::blk as layer_name;
 use model::mamba2::{Checked, Geom};
+use runtime::seqstate::Take;
 use runtime::stores;
 
 use crate::linear::CONV_TAPS;
@@ -1524,4 +1527,56 @@ pub(crate) fn append_plane(
         |h| Window::<f32>::of(scratch, off + h * m * HEAD * f, m * HEAD),
         plane,
     )
+}
+
+/// A hybrid body whose checkpoints copy its Mamba-2 layers' stores: the body's own
+/// [`Checkpoints`] and, beside them, every layer's scan state then its conv ring in layer order,
+/// so a slot holds each store at its index. The attention layers' K/V rows are by position and
+/// are not copied: a restore to a position leaves the rows below it as they are, and the next
+/// pass writes every row from there before any read.
+pub trait Scans: ChainBody {
+    /// The checkpoints and the stores they copy.
+    fn scans(&mut self) -> (&mut Checkpoints, Vec<&mut DeviceBuffer<f32>>);
+
+    /// The checkpoints.
+    fn checkpoints_of(&self) -> &Checkpoints;
+}
+
+/// The stores a checkpoint copies: each Mamba-2 layer's scan state, then its conv ring.
+pub(crate) fn scan_stores<'a>(
+    mambas: impl Iterator<Item = &'a mut MambaLayer>,
+) -> Vec<&'a mut DeviceBuffer<f32>> {
+    mambas
+        .flat_map(|m| {
+            let RecStore { state, ring, .. } = &mut m.store;
+            [state, ring]
+        })
+        .collect()
+}
+
+/// A sequence's checkpoints over stores of `lens` f32s in a load of `ctx` positions, spaced
+/// [`CHECKPOINT_EVERY`] and held to the budget of the plan's price
+/// (`PlanInputs::checkpoint_price`, [`Checkpoints::sequence`]).
+pub(crate) fn sequence(gpu: &Gpu, lens: Vec<usize>, ctx: usize) -> Result<Checkpoints, GpuError> {
+    Checkpoints::sequence(gpu.context(), lens, ctx, CHECKPOINT_EVERY)
+}
+
+/// A checkpoint of `body`'s stores at `pos`, the position it stands at: a copy into a free, new
+/// or evicted slot, or nothing where one stands ([`Checkpoints::take`]). The copies finish
+/// behind the engine stream's work so far, and the next read waits for them.
+pub(crate) fn checkpoint<B: Scans>(body: &mut B, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
+    let (ckpt, mut stores) = body.scans();
+    ckpt.take(gpu.stream(), pos, &mut stores)
+}
+
+/// `body`'s stores put back to the checkpoint at `pos` (the empty model at 0), now: the copies
+/// are enqueued on the engine stream and waited for ([`Checkpoints::apply`]), so the next step or
+/// pass reads them. The body does not know the position it stands at (the model does, and
+/// refuses a position past it before this runs), so the cut is planned against no held limit:
+/// a position that holds no checkpoint is refused by name, and every point past `pos` is
+/// dropped as another branch's.
+pub(crate) fn restore<B: Scans>(body: &mut B, gpu: &Gpu, pos: u32) -> Result<(), GpuError> {
+    let (ckpt, mut stores) = body.scans();
+    ckpt.cut(pos, u32::MAX)?;
+    ckpt.apply(gpu.stream(), &mut stores)
 }

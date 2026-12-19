@@ -5807,9 +5807,9 @@ mod tests {
                 "--kv-floor: the nemotron seat runs no ctx_floor (docs/support.tsv: ctx_floor na)",
             ),
             (
-                nemotron,
+                mimo2,
                 &["--checkpoint-budget", "1G"][..],
-                "--checkpoint-budget: the nemotron seat runs no checkpoint (docs/support.tsv: checkpoint missing)",
+                "--checkpoint-budget: the mimo2 seat runs no checkpoint (docs/support.tsv: checkpoint missing)",
             ),
             (
                 mimo2,

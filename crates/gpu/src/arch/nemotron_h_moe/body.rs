@@ -9,9 +9,10 @@ use super::program::Program;
 use crate::DeviceBufferRaw;
 use crate::arch::hybrid::{
     self, Acts, Cx, DecodeInput, GqaLayer, Kernels, MambaLayer, Names, Site, Trunk, Words,
-    attention_heads, derive_zero_conv_bias, mamba_shape,
+    attention_heads, derive_zero_conv_bias, mamba_shape, scan_stores,
 };
 use crate::card_leg::Relu2Leg;
+use crate::checkpoint::Checkpoints;
 use crate::flash_gqa::GROUP_16;
 use crate::flash_gqa_prefill::FlashGqaPrefill;
 use crate::folder::Model;
@@ -109,6 +110,8 @@ pub struct Body {
     pub(super) prompt: Prompt,
     /// The host tier and the card's side of it; `None` on a whole-card load.
     pub(super) placed: Option<Placed>,
+    /// The sequence's checkpoints of the scan stores ([`super::seat`]).
+    pub(super) ckpt: Checkpoints,
 }
 
 /// How a load holds the routed experts.
@@ -401,6 +404,11 @@ impl Body {
             }
         };
         let ctx_ = gpu.context();
+        let lens: Vec<usize> = scan_stores(super::seat::mambas(&mut layers))
+            .iter()
+            .map(|store| store.len())
+            .collect();
+        let ckpt = hybrid::sequence(gpu, lens, ctx)?;
         // The relu² form's buffers, one an expert width of the layers whose
         // card experts are 32-value stacks, and its modules where there is one.
         let mut relu2: Vec<usize> = Vec::new();
@@ -415,6 +423,7 @@ impl Body {
         Ok(Body {
             prompt,
             placed,
+            ckpt,
             plans,
             k: Kernels::load(gpu)?,
             mk: MoeKernels {
@@ -568,7 +577,7 @@ impl ChainBody for Body {
         self.enqueue(gpu, w, head)
     }
 
-    /// Every scan state and conv ring back to zero. The K/V planes need
+    /// Every scan state and conv ring back to zero, and no checkpoint held. The K/V planes need
     /// nothing: the flash never reads a row at or past the live count, and
     /// every row below it is written by its own step first. The router's
     /// results are written whole by every step before any read. A placed
@@ -582,6 +591,7 @@ impl ChainBody for Body {
                 m.store.clear(gpu.stream())?;
             }
         }
+        self.ckpt.clear();
         if let Some(p) = self.placed.as_mut() {
             self.ms.up.zero_raw(gpu.stream())?;
             self.prompt.clear_expert_up(gpu.stream())?;

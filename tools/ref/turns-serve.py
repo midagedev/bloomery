@@ -4,11 +4,17 @@ then the same requests with it off (`cache_prompt` false). One line a request an
 timings (prompt_n, cache_n, prompt_ms): a reading, never a sitting number.
 
     python3 tools/ref/turns-serve.py OUT.json [TURNS]      # the server's address in BLOOMERY_URL
+
+A tongs-shaped session (a long system prompt and tool list, ~2.5k tokens of tool output a turn) is
+TURNS_SYSTEM_LINES=500 TURNS_BLOCK_LINES=180. The cache-off arm is the prompt a seat with no checkpoint
+feeds (a request that shares less than the whole held sequence resets); `host_ms` is a request's wall less the server's
+prompt_ms and predicted_ms (the host's render, tokenize and framing).
 """
 
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -16,6 +22,11 @@ URL = os.environ["BLOOMERY_URL"]
 OUT = sys.argv[1]
 TURNS = int(sys.argv[2]) if len(sys.argv) > 2 else 10
 REPLY = 160
+BLOCK_LINES = int(os.environ.get("TURNS_BLOCK_LINES", "36"))
+SYSTEM_LINES = int(os.environ.get("TURNS_SYSTEM_LINES", "0"))
+# TURNS_THINKING=off asks for no thinking (reasoning_effort "none"): the generation prompt then carries the template's own
+# no-thinking form, so the history re-render and the held sequence part at a different place than in the thinking mode.
+THINKING_OFF = os.environ.get("TURNS_THINKING", "on") == "off"
 
 TOOLS = [
     {
@@ -41,6 +52,12 @@ SYSTEM = (
     "You are a careful coding agent working in a small Python project. Read the tool output you "
     "are given, say in two or three sentences what it shows and what you would do next."
 )
+if SYSTEM_LINES:
+    SYSTEM += "\n" + "\n".join(
+        f"Rule {i}: keep module {i % 17} under {100 + i % 40} lines, name tests test_{i % 29}_case, and "
+        f"run `make check-{i % 13}` before a change to package {i % 11} is reported."
+        for i in range(SYSTEM_LINES)
+    )
 
 
 def post(body):
@@ -59,23 +76,28 @@ def post(body):
 def block(k):
     """~500 tokens of test-runner output, different every turn."""
     lines = [f"$ pytest -q tests/test_step_{k}.py"]
-    for i in range(36):
+    for i in range(BLOCK_LINES):
         state = "PASSED" if (i * 7 + k) % 5 else "FAILED"
-        lines.append(f"tests/test_step_{k}.py::test_case_{i:02d} {state} [{(i + 1) * 100 // 36:3d}%] "
+        lines.append(f"tests/test_step_{k}.py::test_case_{i:02d} {state} [{(i + 1) * 100 // BLOCK_LINES:3d}%] "
                      f"value={(i * 37 + k * 11) % 997}")
-    lines.append(f"==== {36 - 36 // 5} passed, {36 // 5} failed in {k + 1}.{k * 3 % 10}s ====")
+    lines.append(f"==== {BLOCK_LINES - BLOCK_LINES // 5} passed, {BLOCK_LINES // 5} failed in {k + 1}.{k * 3 % 10}s ====")
     return "\n".join(lines)
 
 
 def ask(messages, cache):
-    r = post({"messages": messages, "tools": TOOLS, "temperature": 0, "max_tokens": REPLY,
-              "cache_prompt": cache})
+    began = time.monotonic()
+    body = {"messages": messages, "tools": TOOLS, "temperature": 0, "max_tokens": REPLY, "cache_prompt": cache}
+    if THINKING_OFF:
+        body["reasoning_effort"] = "none"
+    r = post(body)
+    wall = (time.monotonic() - began) * 1000
     t = r.get("timings", {})
     return r, {
         "prompt_tokens": r.get("usage", {}).get("prompt_tokens"),
         "prompt_n": t.get("prompt_n"),
         "cache_n": t.get("cache_n"),
         "prompt_ms": t.get("prompt_ms"),
+        "host_ms": wall - (t.get("prompt_ms") or 0) - (t.get("predicted_ms") or 0),
         "finish": r["choices"][0].get("finish_reason"),
     }
 
@@ -106,11 +128,13 @@ def main():
         print(json.dumps({"arm": "cold", "turn": k + 1, **row}), flush=True)
     with open(OUT, "w") as f:
         json.dump(rows, f, indent=1)
-    print("turn prompt_tokens | reuse: prompt_n cache_n prompt_ms | cold: prompt_n cache_n prompt_ms")
+    print("turn prompt_tokens | reuse: prompt_n cache_n prompt_ms host_ms | cold: prompt_n cache_n prompt_ms host_ms")
     for k in range(TURNS):
         a, b = rows["reuse"][k], rows["cold"][k]
+        total = (a["prompt_n"] or 0) + (a["cache_n"] or 0)
         print(f"{k + 1:4d} {a['prompt_tokens']!s:>13} | {a['prompt_n']!s:>14} {a['cache_n']!s:>7} "
-              f"{a['prompt_ms'] or 0:9.1f} | {b['prompt_n']!s:>13} {b['cache_n']!s:>7} {b['prompt_ms'] or 0:9.1f}")
+              f"{a['prompt_ms'] or 0:9.1f} {a['host_ms']:8.1f} ({100 * (a['cache_n'] or 0) / max(total, 1):4.1f} % reused) | "
+              f"{b['prompt_n']!s:>13} {b['cache_n']!s:>7} {b['prompt_ms'] or 0:9.1f} {b['host_ms']:8.1f}")
 
 
 main()

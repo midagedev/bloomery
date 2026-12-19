@@ -7,7 +7,9 @@ use super::prefill::{PASS_ROWS, Prompt};
 use super::step::{Layer, MlpLayer, SITE_TYPES};
 use crate::arch::hybrid::{
     self, Acts, DecodeInput, Kernels, Names, Scratch, Words, attention_heads, mamba_shape,
+    scan_stores,
 };
+use crate::checkpoint::Checkpoints;
 use crate::flash_gqa::GROUP_5;
 use crate::head::Head;
 use crate::model::{ChainBody, GpuModel, NoHost, block_count};
@@ -43,6 +45,8 @@ pub struct Body {
     pub(super) prompt: Prompt,
     /// The step record's host words, rewritten by every refresh.
     words: Words,
+    /// The sequence's checkpoints of the scan stores ([`super::seat`]).
+    pub(super) ckpt: Checkpoints,
 }
 
 impl GpuModel<Body> {
@@ -96,7 +100,7 @@ impl Body {
         let plans = layer_plans(file, WHAT, &read.spec.layers, hidden, SITE_TYPES)?;
         let embed = names::token_embd();
         names.site(&embed, (hp.n_vocab, hidden), &[SiteTy::Q5_0])?;
-        let layers = plans
+        let mut layers = plans
             .iter()
             .map(|p| layer(&names, p, hidden, ctx, stream))
             .collect::<Result<Vec<_>, _>>()?;
@@ -124,8 +128,14 @@ impl Body {
                 ),
             ));
         }
+        let lens: Vec<usize> = scan_stores(super::seat::mambas(&mut layers))
+            .iter()
+            .map(|store| store.len())
+            .collect();
+        let ckpt = hybrid::sequence(gpu, lens, ctx)?;
         Ok(Body {
             k: Kernels::load(gpu)?,
+            ckpt,
             prompt,
             acts: Acts::new(stream, layers.iter().flat_map(Layer::sites))?,
             s: Scratch::new(stream, &sh, hp.n_head, ff)?,
@@ -200,7 +210,7 @@ impl ChainBody for Body {
         self.enqueue(gpu, w, head)
     }
 
-    /// Every scan state and conv ring back to zero. The K/V planes need
+    /// Every scan state and conv ring back to zero, and no checkpoint held. The K/V planes need
     /// nothing: the flash never reads a row at or past the live count, and
     /// every row below it is written by its own step first.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
@@ -209,6 +219,7 @@ impl ChainBody for Body {
                 m.store.clear(gpu.stream())?;
             }
         }
+        self.ckpt.clear();
         Ok(())
     }
 

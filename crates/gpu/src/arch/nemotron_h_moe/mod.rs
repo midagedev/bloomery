@@ -34,6 +34,7 @@ mod placed;
 mod prefill;
 mod program;
 pub mod router;
+mod seat;
 
 pub use crate::arch::hybrid::DecodeInput;
 pub use body::Body;
