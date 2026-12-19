@@ -166,10 +166,12 @@ struct Piece {
     start: usize,
     /// A tag: `{%-`/`{{-` trims all whitespace before it.
     trim_left: bool,
-    /// A block tag under `lstrip_blocks`: spaces and tabs back to the line start go.
+    /// A block tag under `lstrip_blocks`: the whitespace back to the line start goes.
     lstrip: bool,
     /// `-%}`/`-}}` trims all whitespace after it.
     trim_right: bool,
+    /// `+%}`/`+#}`: `trim_blocks` leaves the newline after it.
+    keep_right: bool,
     /// `{% %}` or `{# #}` (`trim_blocks` applies).
     block: bool,
     is_tag: bool,
@@ -185,6 +187,7 @@ fn segment(src: &str) -> Result<(Vec<Seg>, Vec<usize>), TemplateError> {
         trim_left: false,
         lstrip: false,
         trim_right: false,
+        keep_right: false,
         block: false,
         is_tag: false,
     };
@@ -210,12 +213,15 @@ fn segment(src: &str) -> Result<(Vec<Seg>, Vec<usize>), TemplateError> {
         }
         let close = find_close(src, j, c)
             .ok_or_else(|| TemplateError(format!("unclosed {o} at byte {at}")))?;
-        let marked = close > j && matches!(b[close - 1], b'-' | b'+');
-        let trim_right = marked && b[close - 1] == b'-';
-        let inner = src[j..if marked { close - 1 } else { close }]
-            .trim_matches(py_space)
-            .to_owned();
         let block = o != "{{";
+        let trim_right = close > j && b[close - 1] == b'-';
+        let keep_right = block && close > j && b[close - 1] == b'+';
+        let end = if trim_right || keep_right {
+            close - 1
+        } else {
+            close
+        };
+        let inner = src[j..end].trim_matches(py_space).to_owned();
         let seg = match o {
             "{{" => Seg::Out(inner),
             "{%" => Seg::Stmt(inner),
@@ -227,19 +233,24 @@ fn segment(src: &str) -> Result<(Vec<Seg>, Vec<usize>), TemplateError> {
             trim_left,
             lstrip: block && !keep_left,
             trim_right,
+            keep_right,
             block,
             is_tag: true,
         });
         i = close + 2;
     }
+    // The lexer is at a line start where the source begins and after a `{% %}` or `{# #}` whose
+    // newline `trim_blocks` took; `lstrip_blocks` strips a text's last line there as after a `\n`.
+    let mut line_start = true;
     for k in 0..raw.len() {
         if !raw[k].is_tag {
             continue;
         }
-        let (tl, ls, tr, block) = (
+        let (tl, ls, tr, kr, block) = (
             raw[k].trim_left,
             raw[k].lstrip,
             raw[k].trim_right,
+            raw[k].keep_right,
             raw[k].block,
         );
         if k > 0
@@ -249,12 +260,13 @@ fn segment(src: &str) -> Result<(Vec<Seg>, Vec<usize>), TemplateError> {
             if tl {
                 t.truncate(t.trim_end_matches(py_space).len());
             } else if ls {
-                let kept = t.trim_end_matches([' ', '\t']).len();
-                if (kept == 0 && k == 1) || t[..kept].ends_with('\n') {
-                    t.truncate(kept);
+                let line = t.rfind('\n').map_or(0, |at| at + 1);
+                if (line > 0 || line_start) && t[line..].chars().all(py_space) {
+                    t.truncate(line);
                 }
             }
         }
+        line_start = false;
         if k + 1 < raw.len()
             && !raw[k + 1].is_tag
             && let Seg::Text(t) = &mut raw[k + 1].seg
@@ -262,9 +274,11 @@ fn segment(src: &str) -> Result<(Vec<Seg>, Vec<usize>), TemplateError> {
             if tr {
                 *t = t.trim_start_matches(py_space).to_owned();
             } else if block
-                && let Some(rest) = t.strip_prefix("\r\n").or_else(|| t.strip_prefix('\n'))
+                && !kr
+                && let Some(rest) = t.strip_prefix('\n')
             {
                 *t = rest.to_owned();
+                line_start = true;
             }
         }
     }
@@ -3971,6 +3985,86 @@ mod tests {
         );
         assert_eq!(render("  {% if true %}x{% endif %}", json!({})), "x");
         assert_eq!(render("{{ 'a' }} {{ 'b' }}", json!({})), "a b");
+    }
+
+    /// `lstrip_blocks` after `trim_blocks`: the lexer is at a line start after a `{% %}` or `{# #}`
+    /// that took its newline, so the indent before the next block tag or comment goes (any
+    /// `str.isspace` character, not only space and tab); `+%}`/`+#}` keep that newline, a `+}}` is
+    /// no closer, and a variable tag never strips.
+    /// Each `Ok` is jinja2 3.1.6's render (Python 3.14) in the HF environment.
+    #[test]
+    fn lstrip_blocks_strips_the_indent_after_a_trimmed_newline() {
+        let bad = mismatches(&[
+            (
+                "{% set z = 1 %}\n        {% set a = 1 %}x",
+                v(r#"{}"#),
+                Ok("x"),
+            ),
+            (
+                "<p>{%- if true %}\n</p>{%- endif %}\n        {% set h = 'k' %}\n<q>{{ h }}</q>",
+                v(r#"{}"#),
+                Ok("<p></p><q>k</q>"),
+            ),
+            ("{# c #}\n  {% set a = 1 %}x", v(r#"{}"#), Ok("x")),
+            ("{% set z = 1 %}\n  {# c #}x", v(r#"{}"#), Ok("x")),
+            (
+                "{% set z = 1 %}\n  {% set y = 1 %}\n  {% set a = 1 %}x",
+                v(r#"{}"#),
+                Ok("x"),
+            ),
+            (
+                "{% set z = 1 %}\n{% set y = 1 %}  {% set a = 1 %}x",
+                v(r#"{}"#),
+                Ok("  x"),
+            ),
+            ("{% set z = 1 %}\n  {{ 'v' }}", v(r#"{}"#), Ok("  v")),
+            (
+                "{% set z = 1 %}\n  {%+ set a = 1 %}x",
+                v(r#"{}"#),
+                Ok("  x"),
+            ),
+            ("{% set z = 1 %}\n  {%- set a = 1 %}x", v(r#"{}"#), Ok("x")),
+            ("{% set z = 1 -%}\n  {% set a = 1 %}x", v(r#"{}"#), Ok("x")),
+            (
+                "{% set z = 1 %}\n\n  {% set a = 1 %}x",
+                v(r#"{}"#),
+                Ok("\nx"),
+            ),
+            (
+                "{% set z = 1 %}\nq  {% set a = 1 %}x",
+                v(r#"{}"#),
+                Ok("q  x"),
+            ),
+            ("  {% set a = 1 %}x", v(r#"{}"#), Ok("x")),
+            ("  {# c #}x", v(r#"{}"#), Ok("x")),
+            ("{% set z = 1 +%}\ny", v(r#"{}"#), Ok("\ny")),
+            (
+                "{% set z = 1 +%}\n  {% set a = 1 %}x",
+                v(r#"{}"#),
+                Ok("\nx"),
+            ),
+            ("{# c +#}\ny", v(r#"{}"#), Ok("\ny")),
+            ("{# c +#}\n  {% set a = 1 %}x", v(r#"{}"#), Ok("\nx")),
+            (
+                "{% set z = 1 %}\n\u{a0}\u{a0}{% set a = 1 %}x",
+                v(r#"{}"#),
+                Ok("x"),
+            ),
+            (
+                "{% set z = 1 %}\nq\u{a0}{% set a = 1 %}x",
+                v(r#"{}"#),
+                Ok("q\u{a0}x"),
+            ),
+            ("a\n\u{c} {% set a = 1 %}x", v(r#"{}"#), Ok("a\nx")),
+            ("a\n\u{3000}{# c #}x", v(r#"{}"#), Ok("a\nx")),
+            ("{{ 1 +}}x", v(r#"{}"#), Err("expression ends early")),
+        ]);
+        assert!(
+            bad.is_empty(),
+            "{} of the cases:\n{}",
+            bad.len(),
+            bad.join("\n")
+        );
     }
 
     #[test]
