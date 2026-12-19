@@ -4,9 +4,11 @@
 //! card. The Kimi K3 pp gate's method on this body's own pass.
 //!
 //! What the bits hold. A pass of at most `GATED_FROM − 1` rows (8) runs the step's own launches
-//! per row everywhere but the dense lead block. The attention's projections are the linear
-//! owner's m-column launches, whose per-cell order the 32-value GEMM's numeric contract pins as
-//! a function of K alone, never of the grid, a slot's tile or the slot count
+//! per row everywhere but the dense lead block. The attention's projections are the head-128
+//! binding's sites (`attention_h128::Binding`): the file's trunk is Q8_0, which has no one-row gemv
+//! (`Scratch::set_narrow` switches the K-quant, IQ4_XS and NVFP4 sites only), so a step and a pass
+//! run the same m-column launches, whose per-cell order the 32-value GEMM's numeric contract pins
+//! as a function of K alone, never of the grid, a slot's tile or the slot count
 //! (`gemm/gemm32.rs`); its core attends each row over its own keys; the router's batch entries
 //! are bit for bit what the one-token launch writes (the router instance's own doc); the shared
 //! expert below `GATED_FROM` runs the step's per-column gemvs and the card experts' slots are

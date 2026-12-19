@@ -13,7 +13,8 @@ pub mod prefill;
 mod step;
 
 pub use body::{
-    GlimmerBody, GlimmerModel, StepInput, Tap, TapKind, set_attention_narrow, set_taps, take_taps,
+    GlimmerBody, GlimmerModel, StepInput, Tap, TapKind, attention_narrow_held,
+    attention_take_arm_sites, set_attention_narrow, set_taps, take_taps,
 };
 pub use pass::{PASS_ROWS, attach as attach_pass, pass_bytes, unit_rows};
 pub use prefill::{PrefillMode, prefill_inputs, prefill_mode, prompt, prompt_steps};

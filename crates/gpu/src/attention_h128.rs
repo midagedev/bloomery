@@ -43,7 +43,7 @@ use crate::rope_table::RopeRows;
 use crate::site::{
     self, KGemvKernels, SiteTy, SiteWeight, WideActs, WideForms, WideKernels, kgemv_order,
 };
-use crate::tensor::Q8Act;
+use crate::tensor::{Q8ACT_SB, Q8Act};
 use crate::weights::Weights;
 use crate::{FaultSink, Gpu, GpuError};
 use cuda_core::DeviceBuffer;
@@ -654,7 +654,8 @@ impl Binding {
         };
         let narrow = s.narrow_active();
         let gemv = |p: &Projection| narrow && p.has_gemv();
-        // The dense route is the wide arm's; a layer whose every projection runs the gemv needs none.
+        // The dense route is the wide arm's; a layer whose every projection runs the gemv needs none, and leaves `routed`
+        // where it was (the O projection's wide arm refuses a route that was not written for its rows).
         if !(gemv(&self.q)
             && gemv(&self.k)
             && gemv(&self.v)
@@ -663,8 +664,8 @@ impl Binding {
         {
             k.gemm
                 .enqueue_route_dense(gpu.stream(), m, &mut s.route, fault)?;
+            s.routed = m;
         }
-        s.routed = m;
         let projections = [
             Some(&self.q),
             Some(&self.k),
@@ -672,13 +673,13 @@ impl Binding {
             self.gate.as_ref(),
         ];
         // The wide forms of the projections that run the wide arm, the q8_1 column of those that run the gemv.
-        let wide_tys: Vec<SiteTy> = projections
-            .into_iter()
-            .flatten()
-            .filter(|p| !gemv(p))
-            .map(|p| p.ty)
-            .collect();
-        s.input.quantize(gpu, &wide, fault, &s.xn, m, &wide_tys)?;
+        let (mut wide_tys, mut n_wide) = ([self.q.ty; 4], 0);
+        for p in projections.into_iter().flatten().filter(|p| !gemv(p)) {
+            wide_tys[n_wide] = p.ty;
+            n_wide += 1;
+        }
+        s.input
+            .quantize(gpu, &wide, fault, &s.xn, m, &wide_tys[..n_wide])?;
         if let Some(n) = s.narrow.as_mut()
             && projections.into_iter().flatten().any(gemv)
         {
@@ -693,6 +694,7 @@ impl Binding {
             v,
             gate: sg,
             narrow: n,
+            arms,
             ..
         } = s;
         for (p, y) in [
@@ -707,8 +709,12 @@ impl Binding {
             match n.as_ref() {
                 Some(n) if gemv(p) => {
                     p.enqueue_gemv(gpu, w, &k.kgemv, &n.input, xn, fault, y)?;
+                    arms.gemv += 1;
                 }
-                _ => p.enqueue(gpu, w, &wide, input, xn, route, m, y)?,
+                _ => {
+                    p.enqueue(gpu, w, &wide, input, xn, route, m, y)?;
+                    arms.wide += 1;
+                }
             }
         }
         Ok(())
@@ -809,7 +815,9 @@ impl Binding {
         m: usize,
     ) -> Result<(), GpuError> {
         self.fits(s, m)?;
-        if s.routed != m {
+        // The O projection's gemv reads no route; its wide arm reads the one `enqueue_qkv` wrote for these rows.
+        let o_gemv = s.narrow_active() && self.o.has_gemv();
+        if !o_gemv && s.routed != m {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
@@ -846,17 +854,16 @@ impl Binding {
         } else {
             &s.attended
         };
-        if s.narrow_active()
-            && self.o.has_gemv()
-            && let Some(n) = s.narrow.as_mut()
-        {
+        if o_gemv && let Some(n) = s.narrow.as_mut() {
             gpu.enqueue_quantize_q8_1_on(gpu.stream(), into_o, &mut n.output, fault)?;
+            s.arms.gemv += 1;
             return self
                 .o
                 .enqueue_gemv(gpu, w, &k.kgemv, &n.output, into_o, fault, &mut s.delta);
         }
         s.output
             .quantize(gpu, &wide, fault, into_o, m, &[self.o.ty])?;
+        s.arms.wide += 1;
         self.o
             .enqueue(gpu, w, &wide, &s.output, into_o, &s.route, m, &mut s.delta)
     }
@@ -1084,6 +1091,18 @@ pub struct Scratch {
     narrow: Option<Narrow>,
     /// [`Scratch::set_narrow`]'s switch.
     narrow_off: bool,
+    /// The projection launches enqueued since [`Scratch::take_arm_sites`], by arm.
+    arms: ArmSites,
+}
+
+/// The projection launches a scratch enqueued, by arm: counted when enqueued, so the launches of an eager walk (a captured
+/// graph replays them without enqueueing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArmSites {
+    /// Projections that ran the one-column gemv.
+    pub gemv: u64,
+    /// Projections that ran the wide arm.
+    pub wide: u64,
 }
 
 /// The q8_1 columns of a one-row scratch: the normed rows (`hidden` values) every q, k, v and gate gemv reads, and the
@@ -1103,6 +1122,9 @@ struct Layout {
     input: WideForms,
     output: WideForms,
     gate: bool,
+    /// Whether the scratch holds the gemv arm's two q8_1 columns ([`Scratch::set_narrow`]): the one place the arm's
+    /// precondition is decided, for the allocation and for the plan's count.
+    narrow: bool,
 }
 
 fn layout(bindings: &[Binding], rows: usize) -> Result<Layout, GpuError> {
@@ -1134,6 +1156,13 @@ fn layout(bindings: &[Binding], rows: usize) -> Result<Layout, GpuError> {
     let (input, output) = (input.without_f32(), output.without_f32());
     // `Head128Scratch`, the plan's count, has no native FP4 columns.
     let (input, output) = (input.without_native(), output.without_native());
+    // The gemv arm's precondition: a scratch of one row, a layer with a projection that has a gemv, and widths of whole q8_1
+    // super-blocks (a `Q8Act` column takes no other). A scratch that fails one runs the wide arm at every projection, whatever
+    // `set_narrow` says, and `Scratch::narrow_held` reads which.
+    let narrow = rows == 1
+        && first.hidden.is_multiple_of(Q8ACT_SB)
+        && (first.heads * HEAD).is_multiple_of(Q8ACT_SB)
+        && bindings.iter().any(Binding::has_gemv);
     Ok(Layout {
         hidden: first.hidden,
         heads: first.heads,
@@ -1142,6 +1171,7 @@ fn layout(bindings: &[Binding], rows: usize) -> Result<Layout, GpuError> {
         input,
         output,
         gate: bindings.iter().any(Binding::has_gate),
+        narrow,
     })
 }
 
@@ -1155,6 +1185,7 @@ impl Scratch {
             input,
             output,
             gate,
+            narrow,
         } = layout(bindings, rows)?;
         let _ = Self::planned_bytes(bindings, rows)?;
         let stream = gpu.stream();
@@ -1184,11 +1215,7 @@ impl Scratch {
             output: WideActs::new(stream, output, rows, heads * HEAD)?,
             route: GemmRoute::new(stream, rows, 1)?,
             routed: 0,
-            narrow: if rows == 1
-                && hidden % 256 == 0
-                && (heads * HEAD) % 256 == 0
-                && bindings.iter().any(Binding::has_gemv)
-            {
+            narrow: if narrow {
                 Some(Narrow {
                     input: Q8Act::with_k(stream, 1, hidden)?,
                     output: Q8Act::with_k(stream, 1, heads * HEAD)?,
@@ -1197,6 +1224,7 @@ impl Scratch {
                 None
             },
             narrow_off: false,
+            arms: ArmSites::default(),
         })
     }
 
@@ -1208,8 +1236,22 @@ impl Scratch {
         self.narrow_off = !on;
     }
 
+    /// Whether the scratch holds the gemv arm at all ([`layout`]'s precondition): `false` for a scratch of more than one row,
+    /// of layers with no projection that has a gemv, or of a width that is no whole number of q8_1 super-blocks, which runs
+    /// the wide arm at every projection whatever [`Scratch::set_narrow`] says.
+    #[must_use]
+    pub fn narrow_held(&self) -> bool {
+        self.narrow.is_some()
+    }
+
+    /// The projection launches enqueued since the last call, by arm, and zero them: a walk that is all gemv holds `wide == 0`,
+    /// one that is all wide `gemv == 0`; either arm's missing site shows as a count the other arm holds.
+    pub fn take_arm_sites(&mut self) -> ArmSites {
+        std::mem::take(&mut self.arms)
+    }
+
     fn narrow_active(&self) -> bool {
-        self.narrow.is_some() && !self.narrow_off
+        self.narrow_held() && !self.narrow_off
     }
 
     /// The normed input rows, `rows` of `hidden` f32, row-major: [`Binding::enqueue_norm`]
@@ -1268,6 +1310,7 @@ impl Scratch {
             input,
             output,
             gate,
+            narrow,
         } = layout(bindings, rows)?;
         let shape = Head128Scratch {
             hidden: hidden as u64,
@@ -1287,6 +1330,7 @@ impl Scratch {
         };
         shape
             .bytes(rows as u64)
+            .and_then(|n| n.checked_add(if narrow { shape.narrow_bytes()? } else { 0 }))
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| GpuError::shape(WHAT, "scratch allocation overflow"))
     }
@@ -1654,6 +1698,18 @@ mod tests {
         };
         for m in [1usize, 3] {
             let mut s = Scratch::new(&gpu, std::slice::from_ref(&binding), m).expect("a scratch");
+            // The plan counts every byte the scratch holds, the gemv arm's two q8_1 columns of a one-row scratch among
+            // them (34,448 bytes at Glimmer's widths: `Head128Scratch::narrow_bytes`).
+            assert_eq!(
+                Scratch::planned_bytes(std::slice::from_ref(&binding), m).expect("the plan"),
+                s.bytes(),
+                "m {m}: the plan's bytes against the scratch's"
+            );
+            assert_eq!(
+                s.narrow_held(),
+                m == 1,
+                "m {m}: the gemv arm is a one-row scratch's"
+            );
             let x: Vec<f32> = (0..m * HIDDEN).map(|_| rng.uni(-2.0, 2.0)).collect();
             s.normed_mut()
                 .copy_from_host(stream, &x)
@@ -1711,6 +1767,16 @@ mod tests {
             binding
                 .enqueue_out(&gpu, &w, &kernels, &mut s, m)
                 .expect("stage 4");
+            // The five sites (q, k, v, gate, output) took one arm each: the gemv's at one row, the wide arm's above.
+            assert_eq!(
+                s.take_arm_sites(),
+                if m == 1 {
+                    ArmSites { gemv: 5, wide: 0 }
+                } else {
+                    ArmSites { gemv: 0, wide: 5 }
+                },
+                "m {m}: the arm each of the five sites took"
+            );
             let gated = s
                 .gated()
                 .expect("gated rows")
@@ -1746,6 +1812,73 @@ mod tests {
                 }
             }
             eprintln!("m {m} output: worst error over its band {worst:.3}");
+
+            if m == 1 {
+                // Each of the five sites took the gemv: the same rows through the wide arm read other activation bits (q8
+                // blocks of 32 where the gemv reads q8_1 blocks of 128), so a site left on the wide arm shows identical
+                // values and a site on the gemv does not.
+                let gate_narrow = s
+                    .gate
+                    .as_ref()
+                    .expect("a gate")
+                    .to_host_vec(stream)
+                    .expect("gate");
+                s.set_narrow(false);
+                // A wide output projection reads the route a wide `enqueue_qkv` wrote: after the gemv-only one it has none
+                // and is refused by name, before any launch.
+                let refused = binding
+                    .enqueue_out(&gpu, &w, &kernels, &mut s, m)
+                    .expect_err("a wide output over no route");
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("reads the route enqueue_qkv wrote"),
+                    "{refused}"
+                );
+                binding
+                    .enqueue_qkv(&gpu, &w, &kernels, &mut s, m)
+                    .expect("stage 2, wide");
+                for ((name, narrow, _), wide) in outs.iter().zip([
+                    s.q().to_host_vec(stream).expect("q"),
+                    s.k().to_host_vec(stream).expect("k"),
+                    s.v().to_host_vec(stream).expect("v"),
+                    s.gate().expect("a gate").to_host_vec(stream).expect("gate"),
+                ]) {
+                    let moved = narrow
+                        .iter()
+                        .zip(&wide)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    eprintln!(
+                        "m 1 {name}: {moved} of {} values differ between the arms",
+                        wide.len()
+                    );
+                    assert!(moved > 0, "{name}: the wide arm's rows are the gemv's");
+                }
+                // The output projection over the same gated rows (the gemv arm's gate rows put back): the wide arm's delta
+                // differs from the gemv's.
+                s.gate
+                    .as_mut()
+                    .expect("a gate")
+                    .copy_from_host(stream, &gate_narrow)
+                    .expect("the gemv arm's gate rows");
+                binding
+                    .enqueue_out(&gpu, &w, &kernels, &mut s, m)
+                    .expect("stage 4, wide");
+                let wide_delta = s.delta().to_host_vec(stream).expect("delta");
+                let moved = delta
+                    .iter()
+                    .zip(&wide_delta)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                eprintln!("m 1 output: {moved} of {HIDDEN} values differ between the arms");
+                assert!(moved > 0, "the output projection's wide arm is the gemv's");
+                assert_eq!(
+                    s.take_arm_sites(),
+                    ArmSites { gemv: 0, wide: 5 },
+                    "the wide twin ran every site on the wide arm"
+                );
+            }
         }
     }
 
