@@ -479,7 +479,7 @@ mod tests {
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_installed_picks_steer_the_launch() {
         let gpu = Gpu::new().expect("a Gpu on device 0");
-        let q8 = Q8F32Kernels::load(gpu.context()).expect("the q8f32 kernels");
+        let q8 = Q8F32Kernels::load(gpu.context(), gpu.fault_word()).expect("the q8f32 kernels");
         let (rows, k) = (64, 2 * STAGED_K);
         let stream = gpu.stream();
         let qs = DeviceTensor::<u32>::zeroed(stream, rows, k / 4).expect("the codes");

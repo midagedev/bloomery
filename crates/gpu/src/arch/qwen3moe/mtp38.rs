@@ -30,7 +30,8 @@
 //! its hidden the draft's own streams). Every launch is an entry the
 //! target's chain has, but two of its own (`crate::mtp`), the routed
 //! experts' expert-select gemv and a listed head's `q8_0_gemv_ids` (one
-//! row) or `q8_0_gemv_ids_mcol`, over a BF16 `output` `bf16_gemv_ids`, and
+//! row) or `q8_0_gemv_ids_mcol`, over a BF16 `output` `bf16_gemv_ids` (`bf16_gemv_ids_vec` at a
+//! hidden width a multiple of 256, the walk the full head takes), and
 //! over a Q6_K `output` its quantize and `q6k_gemv_ids` pair
 //! (`crate::q6k_ids`):
 //! - the target's embedding rows (`embed_rows_q8_0` or `embed_rows_bf16`,

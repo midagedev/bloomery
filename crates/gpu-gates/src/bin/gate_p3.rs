@@ -36,7 +36,7 @@ fn run() -> Result<(), GateError> {
 
     let gguf = bloomery_gpu_gates::open_model()?;
     let gpu = Gpu::new()?;
-    let kernels = Q8F32Kernels::load(gpu.context())?;
+    let kernels = Q8F32Kernels::load(gpu.context(), gpu.fault_word())?;
     let stream = gpu.stream();
     let mut all_ok = true;
 

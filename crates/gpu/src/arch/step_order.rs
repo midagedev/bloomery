@@ -6,13 +6,14 @@
 //! it is first met, and the sites an architecture never raises follow the
 //! ones it does, so no bit of a mask goes unprinted. The embedding's
 //! [`FaultSite::TokenId`] comes first: it is raised before any layer (as an
-//! unlabelled launch).
+//! unlabelled launch). [`FaultSite::VectorView`] stands last in every table: only a
+//! launch that bypassed its launcher's alignment check raises it, so no step meets it.
 
 use bloomery_device::fault::FaultSite;
 use bloomery_device::fault::FaultSite::{
     AttnCount, AttnSel, CachePos, CacheValue, CandMask, DeltaLane, DeltaStamp, ExpertId,
     F32Product, HcMix, HcQuant, KeyCount, KvQuant, LinearConv, LinearDelta, LinearGate, Logit,
-    Mamba2Scan, NormQuant, Ple, PoolSelect, Q5Quant, QuantColumn, Router, TokenId,
+    Mamba2Scan, NormQuant, Ple, PoolSelect, Q5Quant, QuantColumn, Router, TokenId, VectorView,
 };
 use bloomery_device::fault::StepOrder;
 
@@ -47,6 +48,7 @@ pub const DEEPSEEK2: &[FaultSite] = &[
     Logit,
     CandMask,
     Mamba2Scan,
+    VectorView,
 ];
 /// DeepSeek-V4.1 (`gpu-deepseek41`): HC_PRE's in-register quantizer, the
 /// attention norm, the projections' quantizer, the attention's visible
@@ -78,6 +80,7 @@ pub const DEEPSEEK41: &[FaultSite] = &[
     DeltaStamp,
     Logit,
     Mamba2Scan,
+    VectorView,
 ];
 /// Qwen3-MoE (`arch::qwen3moe`): the fused norm and quantizer at the
 /// layer's entry, the cache append's position, the flash's key count,
@@ -110,6 +113,7 @@ pub const QWEN3MOE: &[FaultSite] = &[
     Logit,
     CandMask,
     Mamba2Scan,
+    VectorView,
 ];
 
 /// Qwen3.6-35B-A3B and Qwen3.8-Flash-Next (`arch::qwen3moe`'s `Body35`
@@ -155,6 +159,7 @@ pub const QWEN35MOE: &[FaultSite] = &[
     CacheValue,
     CandMask,
     Mamba2Scan,
+    VectorView,
 ];
 
 /// GLM-5.3-Flash (`gpu-glm5next`): a KDA layer's conv, delta step (its
@@ -190,6 +195,7 @@ pub const GLM5NEXT: &[FaultSite] = &[
     DeltaStamp,
     CandMask,
     Mamba2Scan,
+    VectorView,
 ];
 
 /// [`MIMO2`]'s list, under a name no architecture owns, so a family with no
@@ -248,6 +254,7 @@ pub const MIMO2: &[FaultSite] = &[
     CandMask,
     KvQuant,
     Mamba2Scan,
+    VectorView,
 ];
 
 /// MiniMax-M3 (`gpu-minimaxm3`): the token id checked on the host before the step; a layer's cache append
@@ -280,6 +287,7 @@ pub const MINIMAXM3: &[FaultSite] = &[
     CandMask,
     KvQuant,
     Mamba2Scan,
+    VectorView,
 ];
 
 /// Solar-Open2 (`gpu-solar2`): the token id checked on the host before
@@ -322,6 +330,7 @@ pub const SOLAR2: &[FaultSite] = &[
     HcMix,
     CandMask,
     Mamba2Scan,
+    VectorView,
 ];
 
 /// The order of `arch`'s step, named as the architecture's `Debug` form.
