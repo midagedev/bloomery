@@ -117,6 +117,10 @@ pub struct PlanLevers {
     /// expert spread across each card's eligible routed layers; `None` gives
     /// every eligible layer the same weight (legacy uniform spread).
     pub nl_weights: Option<(f64, f64)>,
+    /// A weight a layer of the model for the expert spread, where the architecture knows its
+    /// layers are not used alike (a looped trunk runs its core more than once a token); a layer
+    /// of weight 0 keeps its experts off the cards, and every other layer at least one. [`PlanLevers::nl_weights`] goes before it.
+    pub layer_weights: Option<Arc<[f64]>>,
 }
 
 impl PlanLevers {
@@ -134,6 +138,7 @@ impl PlanLevers {
             kv_host: levers.kv_host(),
             card_experts_cap: levers.card_experts_cap(),
             nl_weights: levers.nl_weights(),
+            layer_weights: None,
         })
     }
 
@@ -501,6 +506,7 @@ fn plan_rule<'a>(
             reserve,
             most: levers.card_experts_cap.unwrap_or(u64::MAX),
             nl_weights,
+            layer_weights: levers.layer_weights.as_deref(),
         };
         fill.run(&mut n_l, &none_held)?;
         kv_bytes.push((kv_card, shadow, stage_rows));
@@ -536,6 +542,7 @@ fn plan_rule<'a>(
             reserve,
             most: levers.card_experts_cap.unwrap_or(u64::MAX),
             nl_weights,
+            layer_weights: levers.layer_weights.as_deref(),
         };
         let mut own = vec![0u64; model.layers];
         fill.run(&mut own, &held)?;
@@ -949,6 +956,8 @@ struct Fill<'m, 'r> {
     most: u64,
     /// Linear per-layer weights `(lo, hi)` ([`PlanLevers::nl_weights`]); `None` uniform.
     nl_weights: Option<(f64, f64)>,
+    /// [`PlanLevers::layer_weights`].
+    layer_weights: Option<&'r [f64]>,
 }
 
 impl Fill<'_, '_> {
@@ -1028,7 +1037,7 @@ impl Fill<'_, '_> {
             self.eligible,
             &caps,
             (budget, self.most),
-            self.nl_weights,
+            (self.nl_weights, self.layer_weights),
             |n| {
                 footprint
                     .at(n)?

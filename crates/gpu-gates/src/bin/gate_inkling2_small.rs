@@ -87,7 +87,7 @@
 //!   it before any load ([`default_word`]). The `residency lever` record prints as the seat prints
 //!   it and is read back through its kind: the clause holds when it reads `mid-p0-s1` and `place`,
 //!   the serving word the plan keeps. The seat's holds on this plan and on the same plan carrying
-//!   each fact: none here; the file's loop set to two passes gives `looped_trunk`, a host set not
+//!   each fact: none here; the file's loop set to two passes gives none either, a host set not
 //!   read in gives `host_unpopulated`, and a plan with no headroom gives `no_pass_buffers`
 //!   ([`holds`]). A red one ends the gate before the load.
 //!
@@ -1537,7 +1537,7 @@ mod gate {
     /// Clause `small_residency_holds`: [`GpuModel::<Body>::residency_hold`] over this gate's plan
     /// answers no hold (so the default word is the pair rule's), and over the same plan carrying
     /// each fact answers that fact's: `inputs` with a loop of two passes over the file's layers
-    /// (`looped_trunk`), a host tier that does not read its set in (`host_unpopulated`), and a
+    /// (none: the tally counts each visit), a host tier that does not read its set in (`host_unpopulated`), and a
     /// plan whose stage card has no headroom (`no_pass_buffers`).
     fn holds((inputs, plan): (&Inputs, &Plan<'_>), host: &HostCfg) -> Result<bool, GateError> {
         let hp = &inputs.hp;
@@ -1562,7 +1562,7 @@ mod gate {
         let unpopulated = GpuModel::<Body>::residency_hold(inputs, plan, &unpopulated)?;
         let tight = GpuModel::<Body>::residency_hold(inputs, &tight, host)?;
         let pass = here.is_none()
-            && looped == Some(ResidencyHold::Looped { passes: 2 })
+            && looped.is_none()
             && unpopulated == Some(ResidencyHold::HostUnpopulated)
             && tight == Some(ResidencyHold::NoPassBuffers);
         println!(

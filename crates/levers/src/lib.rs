@@ -2344,10 +2344,9 @@ pub enum ResidencyWhy {
     RouteTrace,
     /// Unset beside the step feed.
     PrefillSteps,
-    /// Unset on a looped trunk ([`ResidencyHold::Looped`]): a stored layer of the
-    /// core is visited once a pass, and the rule's tally notes a slot of a row
-    /// at a layer once a pass.
-    Looped { passes: usize },
+    /// Unset where the card holds a routed stack the machine cannot move
+    /// ([`ResidencyHold::FixedStacks`]).
+    FixedStacks,
     /// Unset where the load's host set is not read in
     /// ([`ResidencyHold::HostUnpopulated`]): no expert would be host-resident.
     HostUnpopulated,
@@ -2394,7 +2393,7 @@ impl ResidencyWhy {
             ResidencyWhy::CheckFinite => "check_finite",
             ResidencyWhy::RouteTrace => "route_trace",
             ResidencyWhy::PrefillSteps => "prefill_steps",
-            ResidencyWhy::Looped { .. } => "looped_trunk",
+            ResidencyWhy::FixedStacks => "fixed_stacks",
             ResidencyWhy::HostUnpopulated => "host_unpopulated",
             ResidencyWhy::NoPassBuffers => "no_pass_buffers",
             ResidencyWhy::Shrunk { .. } => "shrunk",
@@ -2431,7 +2430,7 @@ impl ResidencyWhy {
                 "unset: p{from}→p{to} (host: the churn pool did not fit, raised)"
             )),
             ResidencyWhy::PoolUnhostable(pool) => Some(pool.to_string()),
-            ResidencyWhy::Looped { passes } => Some(held_detail(ResidencyHold::Looped { passes })),
+            ResidencyWhy::FixedStacks => Some(held_detail(ResidencyHold::FixedStacks)),
             ResidencyWhy::HostUnpopulated => Some(held_detail(ResidencyHold::HostUnpopulated)),
             ResidencyWhy::NoPassBuffers => Some(held_detail(ResidencyHold::NoPassBuffers)),
             ResidencyWhy::Set
@@ -2511,10 +2510,9 @@ pub fn residency_unset(at: ResidencyAt) -> ResidencyPick {
 /// planned, or the machine would have no host-resident expert to serve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidencyHold {
-    /// The trunk is looped: a stored layer of the core is visited `passes`
-    /// times a forward, its host service once a visit, and the rule's tally
-    /// notes a slot of a row at a layer once a pass.
-    Looped { passes: usize },
+    /// The card holds a routed stack the machine's source stages no expert
+    /// of: MXFP8 planes, or blocks a `.scale` beside them folds into.
+    FixedStacks,
     /// The load's host set is not read in ([`HOST_POPULATE`] at 0): no expert
     /// would be host-resident.
     HostUnpopulated,
@@ -2525,22 +2523,11 @@ pub enum ResidencyHold {
 }
 
 impl ResidencyHold {
-    /// The hold of a trunk whose loop walks its core `passes` times:
-    /// [`ResidencyHold::Looped`] where it is more than one; `None` without a
-    /// loop and at one pass, where each stored layer is visited once a
-    /// forward.
-    #[must_use]
-    pub fn of_loop(passes: Option<usize>) -> Option<ResidencyHold> {
-        passes
-            .filter(|&passes| passes > 1)
-            .map(|passes| ResidencyHold::Looped { passes })
-    }
-
     /// The `residency lever` record's why of an unset word under this hold.
     #[must_use]
     pub fn why(self) -> ResidencyWhy {
         match self {
-            ResidencyHold::Looped { passes } => ResidencyWhy::Looped { passes },
+            ResidencyHold::FixedStacks => ResidencyWhy::FixedStacks,
             ResidencyHold::HostUnpopulated => ResidencyWhy::HostUnpopulated,
             ResidencyHold::NoPassBuffers => ResidencyWhy::NoPassBuffers,
         }
@@ -2550,10 +2537,11 @@ impl ResidencyHold {
     /// refusal name it.
     fn fact(self) -> String {
         match self {
-            ResidencyHold::Looped { passes } => format!(
-                "a looped trunk at {passes} passes: a stored layer of the core is visited once a \
-                 pass, and the rule's tally notes a slot of a row at a layer once a pass"
-            ),
+            ResidencyHold::FixedStacks => {
+                ("the card holds routed experts the machine cannot move: MXFP8 planes, or blocks a \
+                 `.scale` beside them folds into")
+                    .to_owned()
+            }
             ResidencyHold::HostUnpopulated => format!(
                 "the load's host set is not read in ({HOST_POPULATE}=0): no expert would be \
                  host-resident"
@@ -2570,7 +2558,7 @@ impl ResidencyHold {
     /// What ends this hold for the load, as a set word's refusal names it.
     fn release(self) -> &'static str {
         match self {
-            ResidencyHold::Looped { .. } => "set BLOOMERY_RESIDENCY=off",
+            ResidencyHold::FixedStacks => "set BLOOMERY_RESIDENCY=off",
             ResidencyHold::HostUnpopulated => {
                 "set BLOOMERY_HOST_POPULATE=1, or set BLOOMERY_RESIDENCY=off"
             }

@@ -546,6 +546,18 @@ enum Plane {
     /// Half `0` (gate) or `1` (up) of a fused gate·up stack's expert run: each expert's rows
     /// above the half's, the card holding the halves as two stacks.
     Half(usize),
+    /// A plane (`Codes`, `BlockScales` or `Scale`) of half `0` (gate) or `1` (up) of a fused
+    /// gate·up stack of GGUF's NVFP4 blocks: each half's planes are a stack of the card's, the
+    /// expert's tensor scale both halves'.
+    HalfOf(usize, HalfPlane),
+    Codes,
+    BlockScales,
+    Scale,
+}
+
+/// A plane of one half of a fused NVFP4 stack ([`Plane::HalfOf`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HalfPlane {
     Codes,
     BlockScales,
     Scale,
@@ -568,9 +580,9 @@ struct FoundStack {
     rows: usize,
     ptr: sys::CUdeviceptr,
     nvfp4: Option<[(usize, sys::CUdeviceptr); 2]>,
-    /// A fused gate·up stack the card holds split ([`FileStacks::fused_halves`]): the up half's
-    /// words and address, the gate half's being `words` and `ptr` above.
-    up: Option<(usize, sys::CUdeviceptr)>,
+    /// A fused gate·up stack the card holds split ([`FileStacks::fused_halves`]): the up half,
+    /// the gate half's fields being the ones above.
+    up: Option<Box<FoundStack>>,
 }
 
 impl FoundStack {
@@ -608,14 +620,16 @@ impl FoundStack {
     }
 
     /// A fused gate·up stack the card holds split, as one stack of two parts: the weight of the
-    /// gate half and of the up half. A pair that is not two stacks of one file-block type and
-    /// one row count has no type, so the check that lists the type refuses it.
+    /// gate half and of the up half. A pair that is not two stacks of one file-block type, or two of
+    /// NVFP4 planes, and one row count has no type and no planes, so the check that lists the
+    /// type refuses it.
     fn halves(gate: &DevWeight, up: &DevWeight) -> FoundStack {
         let (g, u) = (FoundStack::of(gate), FoundStack::of(up));
-        let alike = g.nvfp4.is_none() && u.nvfp4.is_none() && g.ty == u.ty && g.rows == u.rows;
+        let alike = g.nvfp4.is_some() == u.nvfp4.is_some() && g.ty == u.ty && g.rows == u.rows;
         FoundStack {
             ty: g.ty.filter(|_| alike),
-            up: Some((u.words, u.ptr)),
+            nvfp4: g.nvfp4.filter(|_| alike),
+            up: Some(Box::new(u)),
             ..g
         }
     }
@@ -626,6 +640,8 @@ impl FoundStack {
     /// source stages them, [`Transform::Mxfp4Blocks`]).
     fn holds(&self, want: GgmlType) -> bool {
         match self.nvfp4 {
+            // A folder's rows hold a fused stack's codes and scales apart: no half is read there.
+            Some(_) if self.up.is_some() => want == GgmlType::NVFP4,
             Some(_) => matches!(want, GgmlType::NVFP4 | GgmlType::NVFP4_ROWS),
             None if want == GgmlType::MXFP4_ROWS => self.ty == Some(GgmlType::MXFP4),
             None => self.ty == Some(want),
@@ -635,8 +651,19 @@ impl FoundStack {
     /// The stack's parts in stage order, each its base address and what of
     /// the stack it is: the stack whole, or its three planes.
     fn parts(&self) -> Vec<(sys::CUdeviceptr, Plane)> {
-        if let Some((_, up)) = self.up {
-            return vec![(self.ptr, Plane::Half(0)), (up, Plane::Half(1))];
+        if let Some(up) = &self.up {
+            let halves = [(0, self), (1, &**up)];
+            return halves
+                .into_iter()
+                .flat_map(|(h, st)| match st.nvfp4 {
+                    None => vec![(st.ptr, Plane::Half(h))],
+                    Some([(_, e), (_, s)]) => vec![
+                        (st.ptr, Plane::HalfOf(h, HalfPlane::Codes)),
+                        (e, Plane::HalfOf(h, HalfPlane::BlockScales)),
+                        (s, Plane::HalfOf(h, HalfPlane::Scale)),
+                    ],
+                })
+                .collect();
         }
         match self.nvfp4 {
             None => vec![(self.ptr, Plane::Whole)],
@@ -720,7 +747,7 @@ fn layer_parts(
         let Some(planes) = st.nvfp4 else {
             // A fused gate·up stack the card holds split: two parts, each half an expert's run,
             // the gate half then the up half, each in its own card stack.
-            if let Some((up_words, _)) = st.up {
+            if let Some(up_words) = st.up.as_ref().map(|up| up.words) {
                 let half = per[i] / 2;
                 if per[i] == 0
                     || !per[i].is_multiple_of(2)
@@ -757,13 +784,22 @@ fn layer_parts(
         let (k, rows) = (dim(0), dim(1));
         // Bytes an expert in each plane, and the words (f32s for the scales)
         // each plane holds.
-        let bytes = [rows * (k / 2), rows * (k / 16), 4];
-        let words = [st.words, planes[0].0, planes[1].0];
+        // A fused stack's halves hold half its rows each, in planes of their own.
+        let halves = 1 + usize::from(st.up.is_some());
+        let bytes = [rows / halves * (k / 2), rows / halves * (k / 16), 4];
+        let short = |st: &FoundStack| {
+            st.nvfp4.is_none_or(|p| {
+                let words = [st.words, p[0].0, p[1].0];
+                words.iter().zip(&bytes).any(|(&w, &b)| w * 4 < slots * b)
+            })
+        };
         if k == 0
             || !k.is_multiple_of(64)
             || rows == 0
-            || bytes[0] + bytes[1] != per[i]
-            || words.iter().zip(&bytes).any(|(&w, &b)| w * 4 < slots * b)
+            || !rows.is_multiple_of(halves)
+            || (bytes[0] + bytes[1]) * halves != per[i]
+            || short(st)
+            || st.up.as_deref().is_some_and(short)
         {
             return Err(GpuError::shape(
                 WHAT,
@@ -774,7 +810,9 @@ fn layer_parts(
                 ),
             ));
         }
-        parts.extend(bytes);
+        for _ in 0..halves {
+            parts.extend(bytes);
+        }
     }
     Ok(Some((parts, slots)))
 }
@@ -1041,9 +1079,13 @@ impl FileSwap {
             let scales = tensors
                 .iter()
                 .enumerate()
-                .map(|(i, t)| match of.contains(&(i, Plane::Scale)) {
-                    true => tensor_scales(pair.source().split(), t, experts),
-                    false => Ok(Vec::new()),
+                .map(|(i, t)| {
+                    match of.iter().any(|&(j, plane)| {
+                        j == i && matches!(plane, Plane::Scale | Plane::HalfOf(_, HalfPlane::Scale))
+                    }) {
+                        true => tensor_scales(pair.source().split(), t, experts),
+                        false => Ok(Vec::new()),
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let rooms = of
@@ -1181,12 +1223,26 @@ impl FileSwap {
                 let run = self.file_run(WHAT, layer, id, t, file_part(t, self.experts))?;
                 half_of(WHAT, (layer, id), run, (h, *per)).map(Cow::Borrowed)
             }
-            Plane::Scale => p.scales[stack]
+            Plane::Scale | Plane::HalfOf(_, HalfPlane::Scale) => p.scales[stack]
                 .get(4 * id as usize..4 * id as usize + 4)
                 .map(Cow::Borrowed)
                 .ok_or_else(|| {
                     GpuError::shape(WHAT, format!("layer {layer} expert {id}: its scale"))
                 }),
+            Plane::HalfOf(h, plane) => {
+                use crate::planes::{Format, Side, split_plane};
+                let run = self.file_run(WHAT, layer, id, t, file_part(t, self.experts))?;
+                let half = half_of(WHAT, (layer, id), run, (h, run.len() / 2))?;
+                let side = match plane {
+                    HalfPlane::Codes => Side::Codes,
+                    _ => Side::Scales,
+                };
+                let mut out = vec![0u8; *per];
+                split_plane(Format::Nvfp4, side, half, &mut out).map_err(|e| {
+                    GpuError::shape(WHAT, format!("layer {layer} expert {id}: {e}"))
+                })?;
+                Ok(Cow::Owned(out))
+            }
             Plane::Codes | Plane::BlockScales if t.ty == GgmlType::NVFP4 => {
                 use crate::planes::{Format, split_rows};
                 let run = self.file_run(WHAT, layer, id, t, file_part(t, self.experts))?;
@@ -1493,7 +1549,16 @@ impl FileSwap {
                     Transform::Identity,
                 )
             }
-            Plane::Scale => (
+            Plane::HalfOf(h, plane @ (HalfPlane::Codes | HalfPlane::BlockScales)) => {
+                let run = self.run(layer, id, t, file_part(t, self.experts), mode)?;
+                let half = half_of(WHAT, (layer, id), run, (h, run.len() / 2))?;
+                let from = Nvfp4From::Blocks;
+                match plane {
+                    HalfPlane::Codes => (Some(half), Transform::Nvfp4Codes(from)),
+                    _ => (Some(half), Transform::Ue4m3Scales(from)),
+                }
+            }
+            Plane::Scale | Plane::HalfOf(_, HalfPlane::Scale) => (
                 p.scales[stack].get(4 * id as usize..4 * id as usize + 4),
                 Transform::Identity,
             ),
@@ -1550,7 +1615,8 @@ impl FileSwap {
         let per = *per;
         let t = &p.tensors[stack];
         let direct = match plane {
-            Plane::Scale => None,
+            // A fused NVFP4 stack's half is a slice and a transform at once: the mapping's path.
+            Plane::Scale | Plane::HalfOf(..) => None,
             _ if self.sidecar_of(t).is_some() => None,
             // A folder's MXFP4 rows stage from both planes at once: the mapping's path.
             Plane::Whole if t.ty == GgmlType::MXFP4_ROWS => None,
@@ -1720,7 +1786,7 @@ impl SwapSource for FileSwap {
             let t = &p.tensors[stack];
             let run = match plane {
                 Plane::Whole => per,
-                Plane::Half(_) => file_part(t, self.experts),
+                Plane::Half(_) | Plane::HalfOf(_, HalfPlane::Codes) => file_part(t, self.experts),
                 Plane::Codes if t.ty == GgmlType::NVFP4 => file_part(t, self.experts),
                 _ => continue,
             };
@@ -1731,6 +1797,7 @@ impl SwapSource for FileSwap {
             let bytes = self.mapped_run(layer, id, t, run, side)?;
             let bytes = match plane {
                 Plane::Half(h) => half_of(WHAT, (layer, id), bytes, (h, per))?,
+                Plane::HalfOf(h, _) => half_of(WHAT, (layer, id), bytes, (h, bytes.len() / 2))?,
                 _ => bytes,
             };
             hinted += os::advise_willneed(bytes).map_err(|e| GpuError::plan(WHAT, e))?;
@@ -2405,7 +2472,8 @@ mod tests {
                 rows: 4 * 16,
                 ptr: 0x100,
                 nvfp4: None,
-                up: Some((up_words, 0x200)),
+                up: resident(GgmlType::IQ2_XS, up_words, 4 * 16)
+                    .map(|up| Box::new(FoundStack { ptr: 0x200, ..up })),
             })
         };
         let down = resident(GgmlType::IQ3_XXS, 4 * 4096 / 4, 4 * 16);
@@ -2448,6 +2516,55 @@ mod tests {
         let mut unlike = fused(4096, 4096).expect("a fused stack");
         unlike.ty = None;
         assert!(layer_parts(1, &names, &types, &[Some(unlike), down()], &tensors, 8).is_err());
+    }
+
+    /// A fused NVFP4 stack held as halves is six parts, each half's codes, block scales and
+    /// tensor scale at its own planes' addresses, and an up half short of the slots is refused.
+    /// A folder's rows are no fused stack the source reads.
+    #[test]
+    fn a_fused_nvfp4_stack_held_as_halves_is_six_parts() {
+        // Eight experts of 32 fused rows of 128 values, a down of 16 rows of 64; four slots.
+        let names = names(&["blk.1.gate_up", "blk.1.down"]);
+        let types = [GgmlType::NVFP4, GgmlType::NVFP4];
+        let t = [
+            stack(1, "blk.1.gate_up", GgmlType::NVFP4, &[128, 32, 8], 32 * 72),
+            stack(1, "blk.1.down", GgmlType::NVFP4, &[64, 16, 8], 16 * 36),
+        ];
+        let tensors: Vec<Option<&ModelTensor>> = t.iter().map(Some).collect();
+        let fused = |up_slots: usize| {
+            let up = planes(up_slots, 16, 128).expect("an up half");
+            let up = FoundStack {
+                ptr: 0x4000,
+                nvfp4: up.nvfp4.map(|[(e, _), (s, _)]| [(e, 0x5000), (s, 0x6000)]),
+                ..up
+            };
+            planes(4, 16, 128).map(|gate| FoundStack {
+                up: Some(Box::new(up)),
+                ..gate
+            })
+        };
+        let found = [fused(4), planes(4, 16, 64)];
+        let (parts, slots) = layer_parts(1, &names, &types, &found, &tensors, 8)
+            .expect("a layer of planes")
+            .expect("held");
+        assert_eq!(slots, 4);
+        assert_eq!(parts, [1024, 128, 4, 1024, 128, 4, 512, 64, 4]);
+        use super::HalfPlane::{BlockScales, Codes, Scale};
+        assert_eq!(
+            found[0].as_ref().expect("a fused stack").parts(),
+            [
+                (0x1000, Plane::HalfOf(0, Codes)),
+                (0x2000, Plane::HalfOf(0, BlockScales)),
+                (0x3000, Plane::HalfOf(0, Scale)),
+                (0x4000, Plane::HalfOf(1, Codes)),
+                (0x5000, Plane::HalfOf(1, BlockScales)),
+                (0x6000, Plane::HalfOf(1, Scale)),
+            ]
+        );
+        let short = [fused(3), planes(4, 16, 64)];
+        assert!(layer_parts(1, &names, &types, &short, &tensors, 8).is_err());
+        let rows = [GgmlType::NVFP4_ROWS, GgmlType::NVFP4];
+        assert!(layer_parts(1, &names, &rows, &found, &tensors, 8).is_err());
     }
 
     /// The machine stages a fused gate·up expert's two halves from the two halves of its run in

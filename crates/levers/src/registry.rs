@@ -1298,14 +1298,16 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               take it); a prompt call is one pass that keeps no row, so only decode steps train \
               the rule. Unset is the same pair rule where the load can run the machine, and \
               `off` before any load where it cannot, the `residency lever` record's why naming \
-              what holds the machine off (`bloomery_levers::ResidencyHold`): `looped_trunk`, a \
-              trunk whose stored core layer is visited once a pass while the rule's tally notes \
-              a slot of a row at a layer once a pass; `host_unpopulated`, beside \
-              `BLOOMERY_HOST_POPULATE=0` (no expert would be host-resident); `no_pass_buffers`, \
+              what holds the machine off (`bloomery_levers::ResidencyHold`): `fixed_stacks`, where the card \
+              holds experts the machine cannot move (MXFP8 planes, or blocks a `.scale` beside \
+              them folds into); `host_unpopulated`, beside `BLOOMERY_HOST_POPULATE=0` (no expert would be host-resident); `no_pass_buffers`, \
               where the plan's card holds no room for the prompt pass's buffers beside the load \
               (its prompt steps one id at a time, each id a pass the rule counts). A set `mid-…` \
               word is refused by name on each of the three before anything loads, and on the \
-              whole-card load and on one that holds no routed expert on the card. \
+              whole-card load and on one that holds no routed expert on the card. On a looped trunk \
+              the mixed plan gives a layer card slots by its visits a token and holds the K/V of the \
+              whole context (`BLOOMERY_KV_FLOOR` is refused there); `off` spreads the slots \
+              evenly over the layers, the placement of a load without the machine. \
               Mistral 5 (`Body::open_placed_with`, `generate_mistral5 --placed` and the Mistral 5 \
               seat of `bloomery-serve`): set, the word runs the machine over the stage card's \
               routed stacks, a host expert staged into the card's MXFP4 blocks (a checkpoint \

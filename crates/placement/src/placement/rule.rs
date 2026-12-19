@@ -792,7 +792,7 @@ pub(super) fn spread(
     eligible: &[usize],
     caps: &[u64],
     (budget, most): (i128, u64),
-    nl_weights: Option<(f64, f64)>,
+    (nl_weights, layer_weights): (Option<(f64, f64)>, Option<&[f64]>),
     footprint: impl Fn(&[u64]) -> Result<u64, PlacementError>,
 ) -> Result<(), PlacementError> {
     if eligible.is_empty() || i128::from(footprint(n_l)?) > budget {
@@ -811,13 +811,16 @@ pub(super) fn spread(
         }
         w
     });
+    // A spread by layer weights is a mixed load's: a layer it fills keeps an expert off the cards.
+    let spare = u64::from(weights.is_none() && layer_weights.is_some());
+    let weights = weights.as_deref().or(layer_weights);
     let total = |n_l: &[u64], l: usize| held[l] + n_l[l];
     let mut placed: u64 = held.iter().chain(n_l.iter()).sum();
     while placed < most {
-        let next = match weights.as_deref() {
+        let next = match weights {
             Some(w) => eligible
                 .iter()
-                .filter(|&&l| total(n_l, l) < caps[l])
+                .filter(|&&l| total(n_l, l) + spare < caps[l] && w[l] > 0.0)
                 .min_by(|&&a, &&b| {
                     let ka = (total(n_l, a) as f64) / w[a];
                     let kb = (total(n_l, b) as f64) / w[b];
@@ -1071,7 +1074,7 @@ mod spread_tests {
             &eligible,
             &caps,
             (40, u64::MAX),
-            None,
+            (None, None),
             |n| Ok(n.iter().sum()),
         )
         .unwrap();
@@ -1084,7 +1087,7 @@ mod spread_tests {
             &eligible,
             &caps,
             (40, u64::MAX),
-            Some((0.4, 1.6)),
+            (Some((0.4, 1.6)), None),
             |n| Ok(n.iter().sum()),
         )
         .unwrap();
@@ -1094,5 +1097,27 @@ mod spread_tests {
             weighted[0] < weighted[1] && weighted[1] < weighted[2] && weighted[2] < weighted[3]
         );
         assert_eq!(weighted, [4, 8, 12, 16]);
+    }
+
+    /// Layer weights share the budget in their proportion, a layer of weight 0 takes nothing, and
+    /// no layer is filled whole.
+    #[test]
+    fn layer_weights_leave_a_layer_of_no_weight_out() {
+        let plan = |budget: i128| {
+            let mut n = [0u64; 4];
+            spread(
+                &mut n,
+                &[0; 4],
+                &[0, 1, 2, 3],
+                &[10; 4],
+                (budget, u64::MAX),
+                (None, Some(&[1.0, 3.0, 3.0, 0.0])),
+                |n| Ok(n.iter().sum()),
+            )
+            .unwrap();
+            n
+        };
+        assert_eq!(plan(14), [2, 6, 6, 0]);
+        assert_eq!(plan(40), [9, 9, 9, 0]);
     }
 }

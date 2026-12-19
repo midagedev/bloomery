@@ -60,17 +60,19 @@
 //!   it holds none.
 //! - The unset `--ctx` is the largest context the plan holds, up to the file's trained context,
 //!   and for a mixed load the largest that leaves the card leg its share: at least, in every
-//!   layer, the experts the plan holds at the floor context divided by [`MIXED_KEEP`] (a plan
+//!   layer the plan gives card slots, the experts the plan holds at the floor context divided by [`MIXED_KEEP`] (a plan
 //!   under it is short on the card, [`card_experts_floor`]), so the card's room is not all spent
 //!   on the context. A set `--ctx` is the user's: the experts it leaves room for are the plan's.
 //! - `BLOOMERY_RESIDENCY` acts on the mixed load only ([`placed_residency`]): unset, the common
 //!   machine's serving word `mid-p0-s1` runs over the card's routed stacks
 //!   (`GpuModel::open_placed_with`; the churn pool hosted beside the plan's host set, its
 //!   `residency lever` record ahead of the plan and its `residency host` record after it), and
-//!   `off` where the load cannot run it, the record's why naming what holds it off: a looped
-//!   trunk, a host set not read in (`BLOOMERY_HOST_POPULATE=0`), no room for the prompt pass's
+//!   `off` where the load cannot run it, the record's why naming what holds it off: a card
+//!   share the machine cannot move, a host set not read in (`BLOOMERY_HOST_POPULATE=0`), no room for the prompt pass's
 //!   buffers. A set `mid` word on the whole-card or host-only load, or on a held one, is refused
-//!   by name; `BLOOMERY_RESIDENCY=off` keeps every expert where the plan placed it.
+//!   by name; `BLOOMERY_RESIDENCY=off` keeps every expert where the plan placed it,
+//!   the card's share spread evenly over the layers; otherwise a looped trunk's mixed plan gives a
+//!   layer card slots by its visits a token ([`PlanLevers::layer_weights`]).
 //! - `BLOOMERY_XSTREAM` by the common rule's set path ([`xstream_word`]): unset, `admit` on a
 //!   mixed load that walks its prompt as the pass under a residency machine (each pass's pick moves
 //!   the machine's pool toward the pass's hottest host experts before the card route), `off`
@@ -429,16 +431,19 @@ fn hosted_plan<'a>(
 /// experts for its planes' pages (`Body::fit`, the machine's give-back): dense attention gives up
 /// experts first. The context was chosen on the plans at the context, so at the cap the
 /// machine's pool is the plan's at the context. `None`, the plan at the context, for every other
-/// load: a whole-card or host-only load, or a mixed one with the machine `off`, has no card expert
-/// to give back, and a floor set there is refused by name.
+/// load: a whole-card or host-only load, a mixed one with the machine `off`, or one whose card
+/// counts `n_l` give no page back as a session grows ([`Inputs::gives_back`]: NVFP4 stacks, or a
+/// looped trunk's spread), has no card expert to give, and a floor set there is refused by name.
 fn ctx_floor(
     levers: &Levers,
     base: &PlanLevers,
     inputs: &Inputs,
     shape: Shape,
-    pick: Option<ResidencyPick>,
+    (pick, n_l): (Option<ResidencyPick>, &[u64]),
 ) -> Result<Option<PlanLevers>, GateError> {
-    let runs = shape == Shape::Mixed && pick.is_some_and(|p| p.word != "off");
+    let runs = shape == Shape::Mixed
+        && pick.is_some_and(|p| p.word != "off")
+        && inputs.gives_back(n_l, base);
     let set = levers.kv_floor_set();
     let default = KvDefault::of(&inputs.kv).filter(|_| runs);
     match (default, set) {
@@ -452,10 +457,11 @@ fn ctx_floor(
             match (shape, pick) {
                 (Shape::Whole, _) => "whole on the card".to_owned(),
                 (Shape::Hosted, _) => "host-only".to_owned(),
-                (Shape::Mixed, p) => format!(
-                    "mixed with BLOOMERY_RESIDENCY={}",
-                    p.map_or("off", |p| p.word)
-                ),
+                (Shape::Mixed, Some(p)) if p.word != "off" =>
+                    "mixed with card experts that give no page back (NVFP4 stacks, or a looped \
+                     trunk's spread)"
+                        .to_owned(),
+                (Shape::Mixed, _) => "mixed with BLOOMERY_RESIDENCY=off".to_owned(),
             }
         )
         .into()),
@@ -480,7 +486,7 @@ impl Shape {
     /// The shape of `inputs`' file on `machine`: [`Shape::Hosted`] for a file the card leg does
     /// not run; for one it runs, [`Shape::Whole`] when the whole-card plan holds at the seat's
     /// floor context ([`SEAT_STEPS`]), else [`Shape::Mixed`] when `mixed` allows it (a GGUF file:
-    /// a checkpoint folder's stacks have no host kernel, so its short card stays a refusal).
+    /// a checkpoint folder is served whole on the card only, so its short card stays a refusal).
     fn of(inputs: &Inputs, machine: &Machine, levers: &PlanLevers, mixed: bool) -> Shape {
         if !card_runs_the_experts(inputs) {
             Shape::Hosted
@@ -568,7 +574,7 @@ fn xstream_word(set: Option<&'static str>, residency: Residency, pass: bool) -> 
 /// the Small, D=512, ctx 32768, RTX 5090, 2026-12-06, a host running at half its earlier rate that
 /// day for an unknown cause; the card's own derivation at the earlier 21.03 tok/s base is +23.7 %
 /// [derived]). A mixed load the machine cannot run over is `off` before any load, its first such
-/// fact named ([`GpuModel::<Body>::residency_hold`]: a looped trunk, a host set not read in, no
+/// fact named ([`GpuModel::<Body>::residency_hold`]: a card share the machine cannot move, a host set not read in, no
 /// room for the prompt pass's buffers), and a set word other than `off` there, as on a load with
 /// no expert to move, is refused by name. `mid`'s bits differ from `off`'s: the load's spare slots
 /// a layer begin without an expert, and the host and the card sum one expert in different orders;
@@ -1937,7 +1943,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let hp = Hparams::read(split).map_err(|e| format!("{}: {e}", path.display()))?;
     // The shape and the context are read off plans at the context; a mixed load under the
     // residency machine plans its experts at the K/V floor once both are chosen ([`ctx_floor`]).
-    let plan_levers = PlanLevers {
+    let mut plan_levers = PlanLevers {
         kv_floor: None,
         ..PlanLevers::from_levers(&levers)?
     };
@@ -1969,6 +1975,11 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         &plan_levers,
         matches!(weights, Weights::File(..)),
     );
+    // Only a mixed load spreads a looped trunk's experts by their visits, and not with the machine
+    // set off: the whole-card and the host-only plans are made without a weight.
+    if shape == Shape::Mixed && levers.residency() != Some("off") {
+        plan_levers.layer_weights = inputs.loop_weights();
+    }
     // The draft before the plan: its word decides the load the plan must hold (a draft asks for
     // the whole-card one), and a DSpark draft's bytes are set aside on the card at every context
     // the choice probes.
@@ -2003,7 +2014,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         // A mixed load's default context leaves the card leg its share ([`mixed_least`]): under
         // it the plan is short on the card, and the default searches below.
         if let Some(least) = least {
-            card_experts_floor(&plan, 0, least).map_err(PlaceError::Placement)?;
+            // A layer the plan keeps off the card by its weight (a looped trunk's MXFP8 layers)
+            // has no share to hold.
+            let short = plan.n_l.iter().any(|&n| n > 0 && n < least);
+            if short || plan.n_l.iter().all(|&n| n == 0) {
+                card_experts_floor(&plan, 0, least).map_err(PlaceError::Placement)?;
+            }
         }
         Ok(())
     };
@@ -2025,12 +2041,19 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             (shape, draft.is_some()),
             SEAT_STEPS.floor,
         )?;
-        let fewest = plan.n_l.iter().copied().min().unwrap_or(0);
+        let fewest = plan
+            .n_l
+            .iter()
+            .copied()
+            .filter(|&n| n > 0)
+            .min()
+            .unwrap_or(0);
         Ok(Some(fewest / MIXED_KEEP))
     };
-    // The context the slots serve under `draft`. A folder's MXFP8 stacks have no host kernel, so
-    // a context the card cannot hold whole is the plan's refusal, not a short card: with no
-    // context asked, the seat takes the largest it holds.
+    // The context the slots serve under `draft`. A folder is served whole on the card only, so with
+    // no context asked the seat takes the largest the card holds it at: a context that leaves an
+    // expert off the card is a short card ([`whole_card_plan`]), or the plan's refusal where the
+    // expert's type has no host kernel.
     let folder_ask = |at: &Inputs, draft: Option<&OpenDraft>, least: Option<u64>| {
         folder_fit(|c| match plan_at(at, draft, (c, least)) {
             Ok(_) => Ok(true),
@@ -2142,13 +2165,27 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             eprintln!("{detail}");
         }
     }
+    // A machine the load cannot run leaves the spread by visits no use: the experts stay where the
+    // plan puts them, so the layers share the card evenly, as under a set `off`.
+    let mut spread = plan_levers.clone();
+    let off = pick.is_none_or(|p| p.word == "off");
+    let plan = if off && spread.layer_weights.take().is_some() {
+        plan_on(
+            &machine,
+            (&inputs, &spread),
+            (shape, drafted),
+            asked.slot_ctx,
+        )?
+    } else {
+        plan
+    };
     // A draft asks for the whole-card load ([`plan_on`]), which gives no expert back.
     let floored = ctx_floor(
         &levers,
-        &plan_levers,
+        &spread,
         &inputs,
         shape,
-        pick.filter(|_| !drafted),
+        (pick.filter(|_| !drafted), &plan.n_l),
     )?;
     // `--kv-giveback reset` restores the experts a K/V floor's fits demoted: a load that plans none
     // at a floor demotes none, so the flag is refused by name before anything loads.
@@ -2237,7 +2274,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         placed: host_experts.then(|| PlacedOpen {
             inputs,
             machine: machine.clone(),
-            levers: floored.unwrap_or(plan_levers),
+            levers: floored.unwrap_or(spread),
             host: levers.host(),
             residency,
         }),

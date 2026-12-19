@@ -99,8 +99,9 @@ pub struct PromptStream {
     /// The layer of the last unit whose host service ran and whose return
     /// the walk asks for at the next layer's shadow.
     owed: Option<usize>,
-    /// The call's return runs whole at its end instead of in the walk: the
-    /// twin a gate holds the walk's return to
+    /// The call's return runs whole at its end instead of in the walk: a
+    /// looped trunk's, whose last walk picks a core layer again, and the twin
+    /// a gate holds the walk's return to
     /// ([`PromptStream::set_return_at_end`]).
     return_at_end: bool,
     counts: Vec<u32>,

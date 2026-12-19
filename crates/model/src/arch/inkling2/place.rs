@@ -10,6 +10,9 @@
 //! beside them on the card, the prompt pass's buffers ([`pass_bytes`] of [`pass_shape`] at
 //! [`pass_rows`]), the one formula the load holds the pass it makes to.
 
+use std::sync::Arc;
+
+use gguf::card::CardFormat;
 use gguf::{GgmlType, Split};
 use models::{LoopSpec, ModelSpec, visits};
 
@@ -18,10 +21,11 @@ use super::names::{self, Inp};
 use super::spec;
 use crate::arch::coverage;
 use crate::arch::place_hybrid::{self, RingForms};
-use crate::placement::accepts::{Program, routed_rule};
+use crate::placement::accepts::{Program, leg_card_format, routed_rule};
 use crate::placement::kernels::{native_fp4_col_bytes, wide_act_bytes};
 use crate::placement::{
-    Machine, ModelTensors, PlacementError, Plan, PlanLevers, Unimplemented, plan_routed_reserving,
+    Machine, ModelTensor, ModelTensors, PlacementError, Plan, PlanLevers, Role, Unimplemented,
+    plan_routed_reserving,
 };
 
 pub use crate::arch::place_hybrid::KvLayout;
@@ -44,6 +48,9 @@ pub struct Inputs {
     /// The wide verify window the stores are counted for and a body opened from these inputs
     /// builds its conv rings for ([`Inputs::with_verify_window`]); `None` the captured verify's.
     pub verify_window: Option<WideVerify>,
+    /// The tensors whose blocks the `.scale` beside them folds into
+    /// ([`gguf::folded_scale_weight`]), which `model` does not list apart.
+    folded: Vec<String>,
 }
 
 impl Inputs {
@@ -59,6 +66,10 @@ impl Inputs {
             spec: read.spec,
             kv,
             verify_window: None,
+            folded: split
+                .iter_tensors()
+                .filter_map(|(_, t)| gguf::folded_scale_weight(split, &t.name))
+                .collect(),
         })
     }
 
@@ -148,6 +159,57 @@ impl Inputs {
             stage.grow_prompt(reserve);
         }
         Ok(plan)
+    }
+
+    /// The expert spread's weights for a mixed load of a looped trunk
+    /// ([`PlanLevers::layer_weights`], which the caller that knows its load is mixed sets), `None`
+    /// without a loop: a layer's visits a token, since a card slot of a core layer serves that
+    /// many more picks than one outside it. A layer with an MXFP8 stack weighs nothing: its
+    /// experts are the largest, lie past the core, and no residency machine moves their planes.
+    #[must_use]
+    pub fn loop_weights(&self) -> Option<Arc<[f64]>> {
+        self.spec.loop_.filter(|lp| lp.passes > 1)?;
+        let mut w = vec![0.0f64; self.spec.layers.len()];
+        for v in self.spec.visits() {
+            w[v.layer as usize] += 1.0;
+        }
+        for t in &self.model.tensors {
+            if let (Role::RoutedExperts, GgmlType::MXFP8, Some(l)) = (t.role, t.ty, t.layer) {
+                w[l] = 0.0;
+            }
+        }
+        Some(w.into())
+    }
+
+    /// The routed stacks of a plan of the card counts `n_l` the card holds a share of.
+    fn card_stacks<'a>(&'a self, n_l: &'a [u64]) -> impl Iterator<Item = &'a ModelTensor> {
+        self.model.tensors.iter().filter(|t| {
+            t.role == Role::RoutedExperts
+                && t.layer.and_then(|l| n_l.get(l)).is_some_and(|&n| n > 0)
+        })
+    }
+
+    /// The first routed stack the card holds a share of, under the card counts `n_l`, that the
+    /// residency machine's source stages no expert of: MXFP8 planes, or blocks the `.scale` beside
+    /// them folds into, which would land unscaled. `None` where the machine moves every one.
+    #[must_use]
+    pub fn fixed_stack<'a>(&'a self, n_l: &'a [u64]) -> Option<&'a ModelTensor> {
+        self.card_stacks(n_l)
+            .find(|t| t.ty == GgmlType::MXFP8 || self.folded.contains(&t.name))
+    }
+
+    /// Whether the card gives experts back for the cache's pages as a session grows past a K/V
+    /// floor, under the card counts `n_l`: every stack it holds a share of is a room of file
+    /// blocks (a stack in planes is plain buffers, with no page to give), and the layers share the
+    /// card evenly (the machine takes the same count of slots off each, so a spread by
+    /// [`Inputs::loop_weights`] gives back only what its smallest layer holds). Under any other
+    /// plan the cache of the whole context is the plan's.
+    #[must_use]
+    pub fn gives_back(&self, n_l: &[u64], levers: &PlanLevers) -> bool {
+        levers.layer_weights.is_none()
+            && self
+                .card_stacks(n_l)
+                .all(|t| t.ty != GgmlType::MXFP8 && leg_card_format(t.ty) == CardFormat::KQuant)
     }
 
     /// The card bytes of the prompt pass a load at `ctx_max` positions makes on a build that
@@ -462,7 +524,7 @@ mod tests {
     };
     use crate::arch::place_hybrid::RingForms;
     use crate::arch::synthetic::{V, header_shaped};
-    use crate::placement::{KvBytes, PlacementError, PlanLevers, workstation};
+    use crate::placement::{KvBytes, ModelTensor, PlacementError, PlanLevers, Role, workstation};
     use gguf::GgmlType;
 
     /// The small header's file, opened; each test names its own file (the tests run in threads of
@@ -475,6 +537,11 @@ mod tests {
 
     /// [`opened`] with the routed stacks in Q8_0.
     fn opened_typed(name: &str, typed: bool) -> gguf::Split {
+        opened_beside(name, typed, None)
+    }
+
+    /// [`opened_typed`]'s file with an F32 tensor more, by its name and dims.
+    fn opened_beside(name: &str, typed: bool, more: Option<(String, Vec<u64>)>) -> gguf::Split {
         let global = [
             ("tokenizer.ggml.pre", V::Str("inkling2")),
             ("tokenizer.chat_template", V::Str("{{ messages }}")),
@@ -493,6 +560,7 @@ mod tests {
                     };
                     (n, d, ty)
                 })
+                .chain(more.map(|(n, d)| (n, d, Ty::F32)))
                 .collect();
             crate::arch::synthetic::header_typed(name, "inkling2", &keys(true), &global, &tensors)
         } else {
@@ -584,6 +652,57 @@ mod tests {
             Err(PlacementError::Unimplemented(items)) => assert!(!items.is_empty()),
             other => panic!("{other:?}, not the coverage refusal"),
         }
+    }
+
+    /// A looped trunk's spread weighs a layer by its visits and an MXFP8 layer by nothing, and one
+    /// pass over the core is no loop. The machine moves no MXFP8 stack and none whose blocks a
+    /// `.scale` beside them folds into, where the card holds a share of it. A plan gives experts
+    /// back only under the even spread of file blocks: NVFP4 planes hold no room. Mutants: read a
+    /// stack the card holds nothing of, or give back under the weights.
+    #[test]
+    fn a_mixed_loop_weighs_its_visits_and_names_what_cannot_move() {
+        let mut inputs = typed_inputs("inkling2-place-mixed");
+        let routed = |i: &Inputs, l: usize| {
+            let at = |t: &ModelTensor| t.role == Role::RoutedExperts && t.layer == Some(l);
+            i.model.tensors.iter().position(at).expect("a routed stack")
+        };
+        let mut visits = vec![0.0; inputs.model.layers];
+        for v in inputs.spec.visits() {
+            visits[v.layer as usize] += 1.0;
+        }
+        assert!(visits.contains(&1.0) && visits.contains(&3.0));
+        assert_eq!(inputs.loop_weights().as_deref(), Some(&visits[..]));
+
+        let mut held = vec![1; inputs.model.layers];
+        let (even, weighed) = (
+            PlanLevers::default(),
+            PlanLevers {
+                layer_weights: inputs.loop_weights(),
+                ..PlanLevers::default()
+            },
+        );
+        assert!(inputs.fixed_stack(&held).is_none() && inputs.gives_back(&held, &even));
+        assert!(!inputs.gives_back(&held, &weighed));
+
+        let last = held.len() - 1;
+        let at = routed(&inputs, last);
+        let (stack, experts) = (inputs.model.tensors[at].name.clone(), inputs.model.experts);
+        let scale = (stack.replace(".weight", ".scale"), vec![experts]);
+        let scaled = opened_beside("inkling2-place-scaled", true, Some(scale));
+        let scaled = Inputs::describe(&scaled).expect("a scale beside a stack describes");
+        assert_eq!(scaled.fixed_stack(&held).map(|t| &t.name), Some(&stack));
+
+        inputs.model.tensors[at].ty = GgmlType::NVFP4;
+        assert!(inputs.fixed_stack(&held).is_none() && !inputs.gives_back(&held, &even));
+        inputs.model.tensors[at].ty = GgmlType::MXFP8;
+        assert!(inputs.fixed_stack(&held).is_some());
+        visits[last] = 0.0;
+        assert_eq!(inputs.loop_weights().as_deref(), Some(&visits[..]));
+        held[last] = 0;
+        assert!(inputs.fixed_stack(&held).is_none() && inputs.gives_back(&held, &even));
+
+        inputs.spec.loop_.as_mut().expect("a loop").passes = 1;
+        assert!(inputs.loop_weights().is_none());
     }
 
     /// A wide verify window is more rows than the captured verify's 8 and at most
