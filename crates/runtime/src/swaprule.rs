@@ -594,6 +594,9 @@ pub struct SwapRule {
     /// weighs; the rest were cut and are no heat.
     weighed: Vec<usize>,
     seen: Vec<bool>,
+    /// `(row * layers + layer, id)`: the ids the later visits of a looped
+    /// layer routed in this pass ([`SwapRule::observe_again`]).
+    again: Vec<(usize, u32)>,
     /// One past the last row observed in this pass.
     pass_rows: usize,
     /// Passes ended since the seed.
@@ -866,6 +869,7 @@ impl SwapRule {
             rows: vec![0; shape.max_rows * layers * shape.top_k],
             weighed: vec![0; shape.max_rows * layers],
             seen: vec![false; shape.max_rows * layers],
+            again: Vec::new(),
             pass_rows: 0,
             passes: 0,
             since: 0,
@@ -1321,6 +1325,34 @@ impl SwapRule {
         Ok(())
     }
 
+    /// Row `row` routed expert `id` at a further visit of layer `layer` in
+    /// this pass, after [`SwapRule::observe_weighed`] took the layer's first:
+    /// a looped trunk runs a stored layer once a loop, and each run that
+    /// routes an expert is a use of it. Counted with the row at the end of the
+    /// pass. Refused by name: a layer or an id outside the rule and a layer
+    /// the row has not been observed at.
+    pub fn observe_again(
+        &mut self,
+        layer: usize,
+        row: usize,
+        id: u32,
+    ) -> Result<(), SwapRuleError> {
+        self.check_layer(layer)?;
+        if row >= self.shape.max_rows {
+            return Err(SwapRuleError::RowOutOfRange {
+                row,
+                max_rows: self.shape.max_rows,
+            });
+        }
+        Self::index_of(layer, id, self.shape.experts)?;
+        let cell = row * self.layers + layer;
+        if !self.seen[cell] {
+            return Err(SwapRuleError::RowMissing { layer, row });
+        }
+        self.again.push((cell, id));
+        Ok(())
+    }
+
     /// End the pass: fold `kept`'s rows into stream 0's heat and drop the
     /// rest, so a rejected row leaves no trace. Every layer but the ones no
     /// pass routes must have observed every kept row. Refused by name while
@@ -1409,6 +1441,14 @@ impl SwapRule {
                 }
             }
         }
+        for &(cell, id) in &self.again {
+            let (row, layer) = (cell / l_n, cell % l_n);
+            if kept.keeps(row) {
+                self.heat[stream_of(row) * cells + layer * e + id as usize] += 1.0;
+                self.usage[layer * e + id as usize] += 1;
+            }
+        }
+        self.again.clear();
         self.seen[..self.pass_rows * l_n].fill(false);
         self.pass_rows = 0;
         self.passes += 1;
@@ -1914,6 +1954,7 @@ impl SwapRule {
         self.in_flight.fill(0);
         self.pending.clear();
         self.seen.fill(false);
+        self.again.clear();
         self.pass_rows = 0;
         self.passes = 0;
         self.since = 0;
@@ -2034,6 +2075,35 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A looped layer's later visits are heat as its first is, dropped with
+    /// their row, and refused by name before the row's first.
+    #[test]
+    fn a_later_visit_counts_with_its_row() {
+        let mut r = rule(params(9, 96, 1.5, 2.0, 1.0), 4, 2, &[&[0], &[0]]);
+        assert!(matches!(
+            r.observe_again(1, 0, 2),
+            Err(SwapRuleError::RowMissing { layer: 1, row: 0 })
+        ));
+        for row in 0..2 {
+            r.observe(0, row, &[0, 1]).unwrap();
+            r.observe(1, row, &[2, 3]).unwrap();
+            r.observe_again(1, row, 2).unwrap();
+            r.observe_again(1, row, 1).unwrap();
+        }
+        assert!(r.observe_again(1, 0, 4).is_err() && r.observe_again(2, 0, 0).is_err());
+        r.end_pass(KeptRows::prefix(1)).unwrap();
+        assert_eq!(r.usage(), [1, 1, 0, 0, 0, 1, 2, 1]);
+        r.plan(1).unwrap();
+        r.observe(0, 0, &[0, 1]).unwrap();
+        r.observe(1, 0, &[2, 3]).unwrap();
+        r.end_pass(KeptRows::prefix(1)).unwrap();
+        assert_eq!(
+            r.usage(),
+            [2, 2, 0, 0, 0, 1, 3, 2],
+            "a visit outlived its pass"
+        );
     }
 
     /// Case 1: expert 2 used every step clears min count 2 and margin 1.5 over the

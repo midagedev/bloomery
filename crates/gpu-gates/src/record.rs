@@ -1578,7 +1578,7 @@ pub static RESIDENCY_LEVER: Kind = Kind {
     doc: "What BLOOMERY_RESIDENCY resolved to before the load: the word the load runs by, and why: \
           set, or unset and what picked it (place: the serving placement's default; off under \
           fixed_place, check_finite, route_trace or prefill_steps, where the machine does not run; \
-          off under looped_trunk, host_unpopulated or no_pass_buffers, facts of the load that \
+          off under fixed_stacks, host_unpopulated or no_pass_buffers, facts of the load that \
           keep the machine off it, each with its line beside the record; \
           on the plan, shrunk where its card slots moved P, off under no_card_experts or no_room, \
           pool_shrunk where the churn pool at P fits neither the plan's host headroom nor what \

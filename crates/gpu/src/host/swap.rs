@@ -743,6 +743,21 @@ pub struct Tally {
     /// Per layer: no pass routes it, so no note of it is taken
     /// ([`MachineCfg::unrouted`]).
     unrouted: Vec<bool>,
+    /// Per layer, the times a pass visits it ([`Tally::set_visits`]).
+    visits: Vec<u32>,
+    /// Per (row, layer), the visits before the one `filled` and `cut` hold.
+    done: Vec<u32>,
+    /// The weighed ids of the visits `done` counts.
+    again: Vec<Again>,
+}
+
+/// An id a layer's visit before the last routed a row.
+#[derive(Clone, Copy, Debug)]
+struct Again {
+    /// `row * layers + layer`.
+    cell: usize,
+    visit: u32,
+    id: u32,
 }
 
 impl Tally {
@@ -762,8 +777,56 @@ impl Tally {
             ids: vec![0; cells * top_k],
             filled: vec![0; cells],
             cut: vec![0; cells],
+            visits: vec![1; unrouted.len()],
+            done: vec![0; cells],
+            again: Vec::new(),
             unrouted,
         }
+    }
+
+    /// A pass visits layer `l` of the tally `visits[l]` times: a looped
+    /// trunk runs each stored layer of its core once a loop, its routing noted
+    /// at every one. The notes past a layer's last visit are still refused as
+    /// noted twice. Refused by name: a count for other than every layer, a
+    /// layer of no visit, and a tally with a pass noted in it.
+    pub fn set_visits(&mut self, visits: &[u32]) -> Result<(), GpuError> {
+        const WHAT: &str = "Tally::set_visits";
+        if !self.on || visits.len() != self.layers.len() || visits.contains(&0) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "visits {visits:?} for a tally (on {}) of layers {:?}",
+                    self.on, self.layers
+                ),
+            ));
+        }
+        if (0..self.filled.len()).any(|cell| self.accounted(cell) != 0) {
+            return Err(GpuError::state(WHAT, "a tally with no pass noted"));
+        }
+        self.visits = visits.to_vec();
+        // Every note a pass can keep, so a steady step allocates nothing.
+        let more: usize = visits.iter().map(|&v| v as usize - 1).sum();
+        self.again = Vec::with_capacity(more * self.max_rows * self.top_k);
+        Ok(())
+    }
+
+    /// A note at a cell whose visit is whole opens the layer's next visit, if
+    /// the pass makes one.
+    fn next_visit(&mut self, cell: usize) {
+        let more = self.done[cell] + 1 < self.visits[cell % self.layers.len()];
+        if !more || self.accounted(cell) != self.full() {
+            return;
+        }
+        let (visit, at) = (self.done[cell], cell * self.top_k);
+        for k in 0..self.top_k {
+            if self.filled[cell] & (1 << k) != 0 {
+                let id = self.ids[at + k];
+                self.again.push(Again { cell, visit, id });
+            }
+        }
+        self.filled[cell] = 0;
+        self.cut[cell] = 0;
+        self.done[cell] += 1;
     }
 
     /// Whether layer `layer` is one this tally counts: a caller that routes
@@ -803,6 +866,7 @@ impl Tally {
             ));
         }
         let cell = row * self.layers.len() + (layer - self.layers.start);
+        self.next_visit(cell);
         let bit = 1u64 << k;
         if self.filled[cell] & bit != 0 {
             return Err(GpuError::shape(
@@ -847,6 +911,7 @@ impl Tally {
             ));
         }
         let cell = row * self.layers.len() + (layer - self.layers.start);
+        self.next_visit(cell);
         let bit = 1u64 << k;
         if self.filled[cell] & bit != 0 || self.cut[cell] & bit != 0 {
             return Err(GpuError::shape(
@@ -862,6 +927,8 @@ impl Tally {
     pub fn clear(&mut self) {
         self.filled.fill(0);
         self.cut.fill(0);
+        self.done.fill(0);
+        self.again.clear();
     }
 
     /// The slots of a cell accounted for: noted or cut.
@@ -3015,6 +3082,16 @@ impl SwapMachine {
                         ),
                     ));
                 }
+                if kept.keeps(row) && t.done[cell] + 1 != t.visits[l] {
+                    return Err(GpuError::shape(
+                        what,
+                        format!(
+                            "row {row} at layer {layer}: {} visits noted of the pass's {}",
+                            t.done[cell] + 1,
+                            t.visits[l]
+                        ),
+                    ));
+                }
                 let Some(w) = t.weighed(cell) else {
                     return Err(GpuError::shape(
                         what,
@@ -3040,6 +3117,26 @@ impl SwapMachine {
                 }
             }
         }
+        for (i, a) in t.again.iter().enumerate() {
+            let twice = t.again[..i]
+                .iter()
+                .rev()
+                .take_while(|b| (b.cell, b.visit) == (a.cell, a.visit))
+                .any(|b| b.id == a.id);
+            if a.id as usize >= self.n_expert || twice {
+                return Err(GpuError::shape(
+                    what,
+                    format!(
+                        "row {} at layer {}, visit {}: id {}, past the {} experts or twice",
+                        a.cell / n,
+                        self.layers.start + a.cell % n,
+                        a.visit,
+                        a.id,
+                        self.n_expert
+                    ),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -3061,6 +3158,11 @@ impl SwapMachine {
                     .observe_weighed(l, row, ids)
                     .map_err(|e| rule_err(what, e))?;
             }
+        }
+        for a in &t.again {
+            self.rule
+                .observe_again(a.cell % n, a.cell / n, a.id)
+                .map_err(|e| rule_err(what, e))?;
         }
         self.rule.end_pass(kept).map_err(|e| rule_err(what, e))
     }
@@ -6131,6 +6233,36 @@ mod tests {
         t.clear();
         t.note(2, 0, 1, 8)
             .expect("a cleared tally takes the slot again");
+    }
+
+    /// A looped layer's slots are noted once a visit: a whole visit opens the
+    /// next, its ids kept for the rule, and a note past the last visit is
+    /// refused as noted twice. A layer of one visit keeps the old refusal, a
+    /// visit half noted does not open the next, and a clear starts over.
+    #[test]
+    fn a_tally_counts_a_looped_layers_visits() {
+        let mut t = Tally::new(2..4, 2, 1, vec![false, false]);
+        assert!(t.set_visits(&[1]).is_err() && t.set_visits(&[1, 0]).is_err());
+        t.set_visits(&[1, 3]).expect("layer 3 looped");
+        let room = t.again.capacity();
+        for pass in 0..2 {
+            for visit in 0..3u32 {
+                t.note(3, 0, 0, 10 + visit).expect("slot 0");
+                assert!(t.note(3, 0, 0, 9).is_err(), "half a visit, pass {pass}");
+                t.note(3, 0, 1, 20 + visit).expect("slot 1");
+            }
+            assert!(t.note(3, 0, 0, 1).is_err(), "a fourth visit");
+            t.note(2, 0, 0, 5).expect("slot 0");
+            t.note(2, 0, 1, 6).expect("slot 1");
+            assert!(t.note(2, 0, 0, 5).is_err(), "a second visit of layer 2");
+            let again: Vec<(usize, u32, u32)> =
+                t.again.iter().map(|a| (a.cell, a.visit, a.id)).collect();
+            assert_eq!(again, [(1, 0, 10), (1, 0, 20), (1, 1, 11), (1, 1, 21)]);
+            assert_eq!((t.done[1], &t.ids[2..4]), (2, &[12, 22][..]));
+            assert!(t.set_visits(&[1, 1]).is_err(), "a pass noted");
+            t.clear();
+        }
+        assert_eq!(t.again.capacity(), room, "a pass allocated");
     }
 
     /// A cut tail is accounted without being noted: the weighed prefix is what

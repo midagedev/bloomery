@@ -1617,9 +1617,8 @@ fn residency_unset_follows_the_placement() {
 /// A load a fact keeps the residency machine off never refuses the default: unset is `off` with
 /// the fact's own why and one detail line naming the fact, `off` as set stays the set word's, and
 /// a set `mid` word is refused by name — the lever, the word, the fact and the way out — before
-/// anything loads. The loop is a hold from its second pass only. Mutants: resolve a held load to
-/// the serving word or to no hold (a looped trunk's mixed load would die on its first decode
-/// step), pass a set `mid` word through, or give two facts one why word.
+/// anything loads. Mutants: resolve a held load to the serving word or to no hold, pass a set
+/// `mid` word through, or give two facts one why word.
 #[test]
 fn a_load_the_machine_cannot_run_over_is_off_before_the_load() {
     let read_word =
@@ -1632,10 +1631,10 @@ fn a_load_the_machine_cannot_run_over_is_off_before_the_load() {
     };
     for (hold, why, name, fact, way) in [
         (
-            ResidencyHold::Looped { passes: 2 },
-            ResidencyWhy::Looped { passes: 2 },
-            "looped_trunk",
-            "a looped trunk at 2 passes",
+            ResidencyHold::FixedStacks,
+            ResidencyWhy::FixedStacks,
+            "fixed_stacks",
+            "experts the machine cannot move",
             "; set BLOOMERY_RESIDENCY=off",
         ),
         (
@@ -1692,14 +1691,6 @@ fn a_load_the_machine_cannot_run_over_is_off_before_the_load() {
         // A new meaning gets a new word: not the step feed's, whose consequence it shares.
         assert_ne!(name, ResidencyWhy::PrefillSteps.name(), "{name}");
     }
-    // The loop holds from its second pass: one pass is a plain trunk.
-    assert_eq!(ResidencyHold::of_loop(None), None, "no loop");
-    assert_eq!(ResidencyHold::of_loop(Some(1)), None, "one pass");
-    assert_eq!(
-        ResidencyHold::of_loop(Some(3)),
-        Some(ResidencyHold::Looped { passes: 3 }),
-        "three passes"
-    );
 }
 
 /// `BLOOMERY_RESIDENCY` unset in `generate_qwen3moe`: `off` before the plan

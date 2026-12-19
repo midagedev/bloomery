@@ -875,9 +875,9 @@ impl GpuModel<Body> {
     }
 
     /// The first fact of the mixed load of `plan`, made from `inputs` for the stage card, that
-    /// keeps the residency machine off it; `None` on a load the machine runs over. A looped trunk
-    /// ([`ResidencyHold::Looped`]: a stored layer of the core is served once a pass, and the
-    /// rule's tally notes a slot of a row at a layer once a pass); a host tier that does not read
+    /// keeps the residency machine off it; `None` on a load the machine runs over, a looped trunk
+    /// among them ([`Placed::count_visits`]). A card share of a stack the machine moves no expert of
+    /// ([`Inputs::fixed_stack`], [`ResidencyHold::FixedStacks`]); a host tier that does not read
     /// its set in (`host`'s populate off, [`ResidencyHold::HostUnpopulated`]: the machine's source
     /// refuses a set that was not populated, at the load); a plan whose stage card, by the plan's
     /// own figures, holds no room for the prompt pass's buffers beside the load
@@ -894,11 +894,11 @@ impl GpuModel<Body> {
     ) -> Result<Option<ResidencyHold>, GpuError> {
         const WHAT: &str = "inkling2 GpuModel::residency_hold";
         let hp = &inputs.hp;
-        if let Some(hold) = ResidencyHold::of_loop(hp.loop_.map(|lp| lp.passes)) {
-            return Ok(Some(hold));
-        }
         if !host.populate {
             return Ok(Some(ResidencyHold::HostUnpopulated));
+        }
+        if inputs.fixed_stack(&plan.n_l).is_some() {
+            return Ok(Some(ResidencyHold::FixedStacks));
         }
         let (_, ctx) = stage_run(WHAT, plan, 0, hp.n_layer)?;
         let shape = place::pass_shape(hp, |name| {
@@ -1038,6 +1038,7 @@ impl GpuModel<Body> {
                     "a placed load without its placed side",
                 ))?;
                 p.start_residency(gpu)?;
+                p.count_visits(&inputs.spec)?;
                 Ok(body)
             },
         )

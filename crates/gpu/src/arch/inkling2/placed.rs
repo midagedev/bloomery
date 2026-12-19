@@ -55,7 +55,7 @@ use gguf::Split;
 use model::arch::inkling2::hparams::{Hparams, Loop};
 use model::arch::inkling2::place::{Inputs, PassShape};
 use model::arch::inkling2::{host, names};
-use model::arch::models::Visit;
+use model::arch::models::{ModelSpec, Visit};
 use model::embed::EmbedTable;
 use model::placement::Plan;
 use runtime::layer::hosted;
@@ -364,6 +364,36 @@ impl Placed {
                      runs no ring; admit moves the residency pool instead",
                 ))
             })
+    }
+
+    /// What a residency machine takes of a looped trunk (nothing on a load without a machine or a
+    /// loop): the step's tally counts each stored layer once a visit, and a prompt call that
+    /// returns to its start returns whole at its end ([`PromptStream::set_return_at_end`]), since
+    /// its last walk picks a core layer again after the visit a return would follow.
+    /// Load-time only, after the machine's start.
+    ///
+    /// [`PromptStream::set_return_at_end`]: crate::host::prompt_stream::PromptStream::set_return_at_end
+    pub(super) fn count_visits(&mut self, spec: &ModelSpec) -> Result<(), GpuError> {
+        const WHAT: &str = "inkling2::Placed::count_visits";
+        let run = hosted(&spec.layers)
+            .map_err(|e| GpuError::shape(WHAT, format!("the routed layers: {e}")))?;
+        let mut count = vec![0u32; run.len()];
+        for v in spec.visits() {
+            if let Some(n) = (v.layer as usize)
+                .checked_sub(run.start)
+                .and_then(|l| count.get_mut(l))
+            {
+                *n += 1;
+            }
+        }
+        if count.iter().all(|&n| n == 1) {
+            return Ok(());
+        }
+        let Some(tally) = self.host.shell.hybrid.swap_tally() else {
+            return Ok(());
+        };
+        tally.set_visits(&count)?;
+        self.xs.stream.set_return_at_end(true)
     }
 
     /// The load line's `xstream=` word (`PromptStream::word`).

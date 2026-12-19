@@ -1069,8 +1069,9 @@ impl<H> HostTier<H> {
     /// what a served pass's routed ids are noted into and the next
     /// [`HostTier::swap_boundary`] folds. A gate that drives a machine's
     /// passes without the handoff protocol notes into it through here;
-    /// `None` without a machine. No engine caller: the step port's services
-    /// note as they serve.
+    /// `None` without a machine. The step port's services note as they serve;
+    /// a looped trunk sets its layers' visits through here at the load
+    /// ([`swap::Tally::set_visits`]).
     #[doc(hidden)]
     #[must_use]
     pub fn swap_tally(&mut self) -> Option<&mut swap::Tally> {
