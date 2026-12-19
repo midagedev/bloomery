@@ -117,6 +117,13 @@ pub enum Program {
     /// leg's relu² form in MXFP4 ([`kernels::relu2_leg_runs`], the clamp the body's launch adds)
     /// and the rest on the host tier.
     Mistral5Body,
+    /// The Muse Glimmer body (`crates/gpu-glimmer`): a dense 30B on one card, whole (the head-128
+    /// attention over a 2,048-key window ring on three layers in four and every key, with no
+    /// position turn, on the fourth, 32 query heads over 2 key heads with a per-head q/k norm and a
+    /// projection-written output gate, the sandwich residual's boundaries, the dense SwiGLU block
+    /// by name, the softcapped head). It routes no expert: no card leg, every stack refused by
+    /// name.
+    GlimmerBody,
     /// The host engine (`crates/model`): no card, every layer, the head and the embedding on the
     /// host stage, the matmuls the fused `qdot` kernels run and the routed stacks resident on
     /// the host. No architecture picks it ([`program_of`]): a start with no card, or one that asks
@@ -147,9 +154,10 @@ pub fn program_of(arch: Arch) -> Option<Program> {
         Arch::Hy4 => Some(Program::Hy4Body),
         Arch::Ernie55 => Some(Program::Ernie55Body),
         Arch::Inkling2 => Some(Program::Inkling2Body),
-        // No program runs lfm3 or muse-glimmer yet: a start that opens one of their files is
-        // refused by the coverage check's one item, never sent down another family's path.
-        Arch::Lfm3 | Arch::MuseGlimmer => None,
+        Arch::MuseGlimmer => Some(Program::GlimmerBody),
+        // No program runs lfm3 yet: a start that opens its file is refused by the coverage
+        // check's one item, never sent down another family's path.
+        Arch::Lfm3 => None,
         Arch::NemotronDecision => Some(Program::NemotronDecisionBody),
         Arch::Ergo => Some(Program::ErgoBody),
         Arch::Mistral5 => Some(Program::Mistral5Body),
@@ -185,6 +193,7 @@ impl Program {
             Self::Inkling2Body => "inkling2",
             Self::ErgoBody => "ergo",
             Self::Mistral5Body => "mistral5",
+            Self::GlimmerBody => "glimmer",
             Self::Host => "host",
         }
     }
@@ -656,6 +665,7 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
         Program::NemotronHBody
         | Program::GemmaEmbedding2Body
         | Program::NemotronDecisionBody
+        | Program::GlimmerBody
         | Program::Host => None,
     }
 }
@@ -804,6 +814,7 @@ pub fn routed_rule(p: Program) -> RoutedRule {
         Program::NemotronHBody
         | Program::GemmaEmbedding2Body
         | Program::NemotronDecisionBody
+        | Program::GlimmerBody
         | Program::Host => RoutedRule::PerType(|_| None),
     }
 }

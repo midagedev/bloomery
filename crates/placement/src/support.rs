@@ -81,7 +81,8 @@ pub const fn backends(p: Program) -> &'static [Backend] {
         | Program::Hy4Body
         | Program::Ernie55Body
         | Program::ErgoBody
-        | Program::Mistral5Body => &[Backend::Cuda],
+        | Program::Mistral5Body
+        | Program::GlimmerBody => &[Backend::Cuda],
     }
 }
 
@@ -1213,6 +1214,39 @@ pub const ROWS: &[Row] = &[
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
         cut: at("crates/gpu-ergo/src/body.rs", "cut_keeps("),
+    }),
+    // Muse Glimmer 1.5: a dense trunk whole on one card, served by `--model glimmer` (a GGUF file or the NVFP4
+    // checkpoint folder), one sequence, the prompt the body's pass. Every cell a later round fills carries that
+    // round (docs/contrib/new-model.md); `tools/support.py check` holds a `--model` word to `serve_seats`.
+    row!(GlimmerBody, Cuda, "--model glimmer", ["Muse Glimmer 1.5 30B"], [
+        "crates/gpu-glimmer/",
+        "crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs",
+        "crates/model/src/arch/glimmer/",
+        "crates/model/src/arch/muse.rs",
+        "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
+    ], {
+        host: missing("not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card"),
+        nvme: missing("not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card"),
+        node: missing("not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card"),
+        xstream: missing("planned G8: dense layer streaming is for rooms under ~17 GB, which the Spark small-room picture decides"),
+        residency: na("a dense trunk: every layer is resident and there are no experts to swap"),
+        prompt_stream: na("a dense trunk: there are no host experts to move onto the card during a prompt call"),
+        checkpoint: missing("sliding-window layers: only the live sequence is cut back (cut_keeps), no checkpoint and no prompt cache"),
+        draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
+        draft_block: missing("planned G5: the DFlash2 block drafter attach"),
+        draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
+        parallel: missing("the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan"),
+        ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: missing("planned G7: the K/V planes grow past a floor (f16 or Q8_0 planes)"),
+        tools: at("crates/model/src/arch/glimmer/spec.rs", "ToolFormat::"),
+        images: missing("planned G9: the vision tower and projector (no encoder reads this checkpoint yet)"),
+        prompt_cache: missing(STUB_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/gpu-glimmer/src/body.rs", "cut_keeps("),
     }),
     row!(Host, Cpu, "--model host", ["DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone)"], [
         "crates/gpu-gates/src/bin/shared/serve_seats/host_seat.rs",

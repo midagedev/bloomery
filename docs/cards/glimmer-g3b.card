@@ -1,0 +1,26 @@
+# G3b's timed row (kind profile): Muse Glimmer 1.5 30B NVFP4 folder, plain greedy decode, the body's first number. The first
+# band was the attach plan's section 3.2 derivation [derived]: 14,913.9 MB a token at the 5090's 1,792 GB/s is 8.32 ms, a 120
+# tok/s roof; 0.80..0.90 of it on the gemvs and 12 small launches a layer of 2..3 us give 10.1..11.8 ms, 85..99 tok/s. Two
+# untimed readings of the finished seat (no lease, the server's own timings, 160..900 tokens, depth 161..5,053) refute that
+# efficiency: the NVFP4 folder decodes 31.5..31.9 tok/s (31.4 ms a token, 475 GB/s, 27 % of the roof) and Meta's Q4_K GGUF
+# 56.8..57.6 tok/s (17.4 ms, 900 GB/s, 50 %), so the term the derivation could not fix is the by-name gemv's rate on NVFP4
+# bytes. This card keeps the one open term, the lease's number for the NVFP4 folder, and its band is the reading's, widened
+# by the 5 % load-to-load scatter of a first sitting [derived]. K/V adds 0.004 ms at depth 128 and 0.076 ms at 4,096 [derived],
+# under 0.3 % of 31 ms.
+kind: profile
+question: what does the Glimmer body's plain decode of the NVFP4 folder read under the lease, n = 128 tokens, at depths 128 and 4,096?
+term: decode tok/s @ n = 128, depth 128 (and 4,096), RTX 5090, NVFP4 folder, greedy, no draft, graph steps, serving-default ctx
+unit: tok/s
+predict: 29.5..33.5
+condition: the lease held with the card, ComfyUI not running on the 5090 (nvidia-smi shows no other compute process before and
+  after), the witness block opens with the card name and power limit, the Xid count unchanged, /proc/pressure/io quiet at start
+  and end, the prompt ids the first D of two copies of the G2b sequence d (tools/ref/data/glimmer/d.full.ids; the model has no
+  prose corpus file), three rounds a depth, one fresh server a row
+decide-in: record the row in the support table's decode cell and the rig-log, and name the kernel whose bytes-per-second sits at
+  27 % of the roof with an nsys of the serve seat's graph replays (tools/ref/nsys-gpu.sh drives the generate_* binaries only, so
+  this profile needs a runner of its own; none exists yet); hand the NVFP4 route finding to the round that owns the dense NVFP4
+  gemv
+decide-below: check the witness block for another compute process, an Xid or a power-limit change, and the server log for a
+  graph-less (eager) step before any kernel is blamed; re-sit once
+decide-above: the readings carried a cold-start cost the lease's server does not; re-derive the efficiency from the leased
+  number and re-write the band before any kernel is blamed

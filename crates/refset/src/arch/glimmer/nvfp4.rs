@@ -163,7 +163,8 @@ fn cut() -> Result<String, RefError> {
     crate::fixture::first_shard(PROFILE)
 }
 
-/// The NVFP4 checkpoint's forward sets. No gate reads them yet: the consumers join when the body's gates exist.
+/// The NVFP4 checkpoint's forward sets. The body gate reads the cut's twin ([`FX`]) at the fixture tier; the real sets join its
+/// real tier, which has not run.
 pub static HF: Family = Family {
     name: "hf-glimmer-nvfp4",
     sets: SETS,
@@ -174,7 +175,7 @@ pub static HF: Family = Family {
     build: Some(Build::Is(HARNESS)),
     runs: Some(model),
     draft_runs: None,
-    consumers: &[],
+    consumers: &["gate-gpu-glimmer-body"],
 };
 
 /// [`HF`] on the profile's cut: the same writer, its `# model` the cut's first shard and its `# fixture` line the cut's.
@@ -188,7 +189,7 @@ pub static FX: Family = Family {
     build: Some(Build::Is(HARNESS)),
     runs: Some(cut),
     draft_runs: None,
-    consumers: &[],
+    consumers: &["gate-gpu-glimmer-body"],
 };
 
 /// A set name taken apart: whether it is the cut's, its sequence and its arm; `None` for a name of no set of the family.

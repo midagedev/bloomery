@@ -333,6 +333,13 @@ pub trait Tiered: Seat + Sized + 'static {
     /// unacted.
     const DRAFTS: bool = false;
 
+    /// Whether the seat's prompt pass is planned beside a checkpoint folder's part reads: its
+    /// machine then carries the same host reserve for them as the step's plan does. The default
+    /// refuses a pass beside them by name (a seat whose `pass_plan` falls back to steps on that
+    /// refusal keeps doing so); a body with no host tier, whose plan the reads change nothing of,
+    /// sets it.
+    const PASS_BESIDE_PART_READS: bool = false;
+
     /// Whether `arch` is a file this seat serves.
     fn accepts(arch: Arch) -> bool;
 
@@ -1035,14 +1042,18 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // card tensors any context holds), so the NVMe expert tier's split leaves them room and the
     // load holds the plan's need. A plan the floor cannot make is refused by the choice below.
     #[cfg(feature = "checkpoint")]
-    if let Some(source) = &source
-        && let Some(reads) = workstation::least_part_reads(|ctx| {
+    let part_reads = match &source {
+        Some(source) => workstation::least_part_reads(|ctx| {
             let probe = inputs
                 .plan_with_slots(&machine, ctx, &plan_levers, n)
                 .ok()?;
             Some(super::folder::least_reads(&split, source, &probe, 0))
-        })?
-    {
+        })?,
+        None => None,
+    };
+    #[cfg(not(feature = "checkpoint"))]
+    let part_reads: Option<u64> = None;
+    if let Some(reads) = part_reads {
         workstation::reserve_part_reads(&mut machine, reads);
     }
     // A load that streams pins the stream's lane staging for its life: its plan reserves it on
@@ -1137,13 +1148,14 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     S::check_ctx(&inputs, slot_ctx)?;
     // The prompt walk of a body that has a pass, at the context the step's plan chose: the run's
     // machine at the tier batch the seat names, its plan the run's at that context and slots. A
-    // folder's part reads are a reserve this machine does not carry, so a pass beside them is
+    // folder's part reads are a reserve this machine carries only for a seat that says its pass is
+    // planned beside them ([`Tiered::PASS_BESIDE_PART_READS`]); any other seat's pass beside them is
     // refused by name. The stream's lane staging stays on it where the step's plan holds it, and
     // the pass plans on the ring's inputs where the load keeps the ring (`ring`).
     let on_staging = workstation::stages_stream(asked.plan.machine);
     let image_reserve = image.as_ref().and_then(|o| o.seat.reserve);
     let build = |tier_batch: Option<TierBatchBytes>| -> Result<Machine, GateError> {
-        if source.is_some() {
+        if source.is_some() && !S::PASS_BESIDE_PART_READS {
             return Err(format!(
                 "the {} seat's prompt pass is planned on a machine with no folder part reads",
                 S::FAMILY
@@ -1163,6 +1175,9 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                 embedding,
             },
         );
+        if let Some(reads) = part_reads {
+            workstation::reserve_part_reads(&mut m, reads);
+        }
         if let Some(r) = ring_inputs.as_ref().filter(|_| on_staging) {
             workstation::reserve_stream_staging(&mut m, r.stream_slot);
         }

@@ -24,7 +24,8 @@
 //! the recipient protocol; [`nemotron`] the Nemotron 3 Nano seat, one
 //! sequence on one card, opened as `gate_nemotron_e2e` opens it; [`ergo`] the
 //! Amazon Ergo seat, one sequence on one card with the routed experts the card
-//! does not hold on the host tier, its prompt the body's batched pass.
+//! does not hold on the host tier, its prompt the body's batched pass; [`glimmer`] the Muse
+//! Glimmer 1.5 seat, one sequence on one card (a GGUF file or the NVFP4 checkpoint folder).
 //! [`hybrid`] holds the open, load record and calls of the one-chain seat
 //! ([`solar2`], [`flint`], [`kimi_k3`], [`hy4`], [`ernie55`]). [`host_seat`] is the host seat: the file's own host forward with
 //! no card (deepseek2 today), served through `serve::TargetEngine`.
@@ -175,6 +176,11 @@ pub mod raon1;
 // its body (crates/gpu-ergo): one sequence on one card, its prompt the body's batched pass.
 #[cfg(all(feature = "deepseek41", feature = "ergo"))]
 pub mod ergo;
+// The glimmer seat sits behind `deepseek41` for the same reason, and behind `glimmer` for its body
+// (crates/gpu-glimmer): one sequence on one card, a GGUF file or the NVFP4 checkpoint folder, its
+// prompt the body's batched pass.
+#[cfg(all(feature = "deepseek41", feature = "glimmer"))]
+pub mod glimmer;
 // The seat side of a plane state (`minimaxm3`, `musespark`): the prompt-cache methods of a seat whose
 // body keeps rows of positions alone.
 #[cfg(feature = "deepseek41")]
@@ -420,6 +426,14 @@ pub const SEATS: &[Seat] = &[
         "ergo",
         Serves::Arch(&[Arch::Ergo]),
         ["  ergo    Amazon Ergo                  -m <path>"]
+    ),
+    // The row with its module: a build without the `glimmer` feature serves no glimmer seat.
+    #[cfg(feature = "glimmer")]
+    seat!(
+        glimmer,
+        "glimmer",
+        Serves::Arch(&[Arch::MuseGlimmer]),
+        ["  glimmer Muse Glimmer 1.5             -m <path | folder>"]
     ),
     seat!(
         host_seat,
@@ -939,7 +953,7 @@ mod tests {
     /// starts with `--model W` is a seat of [`super::SEATS`], and every seat starts a row, so a page
     /// built from the table never sends a reader to a word the server does not take, and a seat
     /// never serves a model the table does not name. A build without the `ergo` feature has no ergo
-    /// seat, and the table's `--model ergo` row waits for it. `tools/support.py check` holds the same
+    /// seat, and the table's `--model ergo` row waits for it (the `glimmer` feature's the same). `tools/support.py check` holds the same
     /// two sets on the source text (`seat_reds`). Mutants: a row's start word changed, a seat's
     /// word changed.
     #[test]
@@ -947,11 +961,13 @@ mod tests {
         use model::placement::support::{Backend, ROWS};
         let words: Vec<&str> = super::SEATS.iter().map(|s| s.word).collect();
         let ergo_off = !cfg!(feature = "ergo");
+        let glimmer_off = !cfg!(feature = "glimmer");
         let mut bad: Vec<String> = Vec::new();
         for r in ROWS.iter().filter(|r| r.backend != Backend::Metal) {
             if let Some(word) = r.start.strip_prefix("--model ")
                 && !words.contains(&word)
                 && !(ergo_off && word == "ergo")
+                && !(glimmer_off && word == "glimmer")
             {
                 bad.push(format!(
                     "{} {}: `{}` starts a seat the server does not have ({words:?})",

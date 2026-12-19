@@ -375,7 +375,8 @@ pub fn of(arch: model::arch::Arch) -> StepOrder {
         // The mistral5 program (`crates/gpu-mistral5`) launches no ordered table of its own: the
         // listing is neutral, every site once, so a fault word still decodes.
         Arch::Mistral5 => ("Mistral5", FaultSite::ALL),
-        // Reader only: no program runs muse-glimmer yet, a neutral decoding order.
+        // The glimmer body (`crates/gpu-glimmer`) launches no ordered table of its own: the listing
+        // is neutral, every site once, so a fault word still decodes.
         Arch::MuseGlimmer => ("MuseGlimmer", FaultSite::ALL),
     };
     StepOrder { arch: name, sites }

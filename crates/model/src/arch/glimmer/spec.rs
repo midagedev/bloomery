@@ -589,14 +589,16 @@ mod tests {
         assert_eq!(Arch::from_name("muse-spark").unwrap(), Arch::MuseSpark);
     }
 
-    /// No program runs the description yet (`program_of` is `None`, as lfm3's), so the coverage
-    /// check lists the program itself and each part of it no other program's row covers, by name
-    /// and layer (the sliding layers' windowed GQA with its rope'd QK norm, the full layer's
-    /// plain GQA, the sandwich at its own epsilon); the file's pre-tokenizer is one the tokenizer
-    /// runs. The list is what G3 closes. A part a program silently ran as another would be
-    /// missing here; a pre-tokenizer alias removed from the tokenizer lists it.
+    /// The Glimmer body runs the description (`program_of` is `Program::GlimmerBody`), so the
+    /// coverage check lists only what its rows have no instance of: this small file's group of
+    /// two (four query heads over two key heads; the body's launches are the real file's
+    /// sixteen, `glimmer::coverage`), once a layer, and nothing else: the QK norm with its rope
+    /// or none, the output gate, the sandwich at its own epsilon, the dense block and the
+    /// softcapped head are each a row's. The file's pre-tokenizer is one the tokenizer runs. A
+    /// row removed from the body's table lists its part here; a pre-tokenizer alias removed from
+    /// the tokenizer lists it.
     #[test]
-    fn the_coverage_names_every_part_no_body_runs() {
+    fn the_coverage_lists_only_the_widths_the_body_has_no_instance_of() {
         for pre in ["gpt-4o", "inkling2"] {
             let global = [
                 ("tokenizer.ggml.pre", V::Str(pre)),
@@ -604,31 +606,25 @@ mod tests {
             ];
             let read = load("glimmer-cov", keys(), &global, &tensors()).expect("reads");
             let items = coverage::check(&read.spec, &read.tensors);
-            let has = |layer: Option<usize>, feature: &str| {
-                items
-                    .iter()
-                    .any(|u| u.layer == layer && u.feature == feature)
-            };
-            let sandwich = "sandwich norms: each sublayer's output weight-normed at 0.00000001, \
-                            then added scaled by [1.0, 1.0]";
-            for (l, &sliding) in SLIDING.iter().enumerate() {
-                let gqa = if sliding {
-                    "GQA flash, head 128, group 2, window 2048"
-                } else {
-                    "GQA flash, head 128, group 2"
-                };
-                assert!(has(Some(l), gqa), "{l}: {items:?}");
-                assert!(has(Some(l), sandwich), "{l}: {items:?}");
-                assert_eq!(
-                    has(
-                        Some(l),
-                        "per-head QK norm plus rope: head 128, NORM tail, 128 of 128 dims"
-                    ),
-                    sliding,
-                    "{l}: {items:?}"
-                );
-            }
-            assert!(has(None, "a layer program for muse-glimmer"), "{items:?}");
+            let mut want: Vec<(Option<usize>, &str)> = SLIDING
+                .iter()
+                .enumerate()
+                .map(|(l, &sliding)| {
+                    let gqa = if sliding {
+                        "GQA flash, head 128, group 2, window 2048"
+                    } else {
+                        "GQA flash, head 128, group 2"
+                    };
+                    (Some(l), gqa)
+                })
+                .collect();
+            let mut got: Vec<(Option<usize>, &str)> = items
+                .iter()
+                .map(|u| (u.layer, u.feature.as_str()))
+                .collect();
+            want.sort_unstable();
+            got.sort_unstable();
+            assert_eq!(got, want, "{pre}: {items:?}");
             assert!(
                 !items.iter().any(|u| u.feature.starts_with("pre-tokenizer")),
                 "{pre}: {items:?}"

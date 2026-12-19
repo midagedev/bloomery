@@ -2044,6 +2044,42 @@ const ROW_PINS: &[RowPin] = &[
         what: "token embedding (the card's rows: the types embed_of_rows_walk names)",
         row: |ty| embed_of_rows_walk(ty).is_some(),
     },
+    // The Muse Glimmer body's sites (`crates/gpu-glimmer`): the head128 binding's projections, the
+    // dense block by name (`site::ByName`, [`dense_projected`]'s types), the card's embedding
+    // lookup (`Q38Kernels::enqueue_embed_lookup`: the K-quant rows, Q8_0, NVFP4 planes with the
+    // tensor's scale) and the common output head ([`head_of_widened`]: NVFP4 among its rows).
+    RowPin {
+        programs: &[Program::GlimmerBody],
+        role: Role::Attention,
+        matrices: true,
+        names: None,
+        what: "head128 attention projections (common dense sites)",
+        row: h128_projection,
+    },
+    RowPin {
+        programs: &[Program::GlimmerBody],
+        role: Role::DenseFfn,
+        matrices: true,
+        names: None,
+        what: "dense SwiGLU block by name (the types dense_projected names)",
+        row: |ty| dense_projected(ty).is_some(),
+    },
+    RowPin {
+        programs: &[Program::GlimmerBody],
+        role: Role::TokenEmbedding,
+        matrices: true,
+        names: None,
+        what: "token embedding (the card's lookup: the types embed_of_widened names)",
+        row: |ty| embed_of_widened(ty).is_some(),
+    },
+    RowPin {
+        programs: &[Program::GlimmerBody],
+        role: Role::Head,
+        matrices: true,
+        names: None,
+        what: "common output head",
+        row: |ty| head_of_widened(ty).is_some(),
+    },
 ];
 
 /// The projection types the head-128 binding's site list reads (`attention_h128::SITES`).
@@ -2444,7 +2480,8 @@ fn check_for(
                 Some(
                     Program::NemotronHBody
                     | Program::GemmaEmbedding2Body
-                    | Program::NemotronDecisionBody,
+                    | Program::NemotronDecisionBody
+                    | Program::GlimmerBody,
                 ) => {
                     at(t.layer, Need::RoutedFormat(t.ty));
                 }

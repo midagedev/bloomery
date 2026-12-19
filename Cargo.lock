@@ -264,6 +264,7 @@ dependencies = [
  "bloomery-gpu-flint",
  "bloomery-gpu-gemma-embedding2",
  "bloomery-gpu-gemma4a",
+ "bloomery-gpu-glimmer",
  "bloomery-gpu-glm5next",
  "bloomery-gpu-hy4",
  "bloomery-gpu-mimo2",
@@ -323,6 +324,19 @@ dependencies = [
  "cuda-core",
  "cuda-device",
  "cuda-host",
+]
+
+[[package]]
+name = "bloomery-gpu-glimmer"
+version = "0.1.0"
+dependencies = [
+ "bloomery-gguf",
+ "bloomery-gpu",
+ "bloomery-levers",
+ "bloomery-model",
+ "bloomery-models",
+ "bloomery-runtime",
+ "cuda-core",
 ]
 
 [[package]]
