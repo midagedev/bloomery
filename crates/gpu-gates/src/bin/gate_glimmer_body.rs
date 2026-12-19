@@ -28,12 +28,16 @@
 //! - `rollback_reach`: a turn of [`WRAP_IDS`] ids, rolled back [`REACH`] positions (the ring's whole reach), continued by steps and
 //!   by a pass on ids other than the ones it wrote there, against a fresh run of the same ids within [`WALK_BAND`]; one position
 //!   deeper is refused by name, the body standing where it did.
+//! - `narrow_is_wide_<set>`: the steps walk (the attention projections of a one-row step on the gemv) against the steps walk with
+//!   the wide arm, within [`NARROW_BAND`] and not identical (identical rows mean the switch did nothing); `pass_is_steps_<set>` and
+//!   the wrap clause hold the pass to the wide-arm steps.
 //! - `graph_is_eager`: the captured step (the graph the seat and the timed row replay, taps off) from position 0 over set a's ids,
 //!   each position's logits row against the eager walk's within [`WALK_BAND`], the graph's node count printed.
 //! - `gguf_taps_<set>_<walk>`, `gguf_pass_is_steps_<set>`: the GGUF cut's taps of layers 0 to 3 (set a: the embedding norm and
 //!   every tap of the six the body keeps; sets b, c and d: each layer's output; d at its one step, position 2,199, past the
 //!   window's reach of the BOS) within [`GGUF_TAP_BAND`] of the node dumps' rows, and the pass against the steps. The cut's
-//!   `result_output` is the four-layer head's: no frozen set holds it.
+//!   `result_output` is the four-layer head's: no frozen set holds it. As on the folder, `gguf_pass_is_steps_<set>` holds the
+//!   pass to the wide-arm steps, and `gguf_narrow_is_wide_<set>` the seat's steps to them within [`NARROW_BAND`], not identical.
 //! - `refusals`: an id past the vocabulary refused by name before any unit or step, an empty prompt, and the model steps after them.
 //! - `finite_and_fault_clean`: every row read (taps and logits, both models) is finite and the fault words clean.
 //!
@@ -91,7 +95,7 @@ mod gate {
     use bloomery_gpu_gates::{GateError, RefManifest, data_dir, ref_tensor_logical_in, verdict};
     use bloomery_gpu_glimmer::{
         GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, Tap, TapKind, attach_pass,
-        prefill_inputs, prompt, prompt_steps, set_taps, take_taps,
+        prefill_inputs, prompt, prompt_steps, set_attention_narrow, set_taps, take_taps,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -122,6 +126,16 @@ mod gate {
     /// (set c, position 34, 1.17 times under the band; the head adds one more quantized site and a norm to the taps' noise);
     /// rope on the full layers moves `result_output` 2.96e-1 on set a, the window dropped 4.444e-2 on set d.
     const LOGITS_BAND: f64 = 3.0e-2;
+
+    /// The seat's step reads the q8_1 blocks of 128 at the attention projections (the wide arm, and the pass, read q8 blocks of 32
+    /// there), so the rows its walks keep are the oracle's by a wider band than [`TAP_BAND`] and [`LOGITS_BAND`], which the wide arm
+    /// still keeps (the window-dropped mutant's 5.20e-2 at l_out-1 is held outside them there, not here). PIN(2026-12-19): provisional, from the first
+    /// run's readings of the seat's walks on the cut, [measured]: 3.60e-2 worst tap (set a, ffn_norm-3) and 2.98e-2 worst logits row
+    /// (set b) against the wide arm's 2.80e-2 and 2.37e-2; the bands are 1.4 and 1.3 times those, and the activation's second
+    /// rounding is the whole difference, so a defect of the route (a stale or other site's column, an unscaled output) moves the rows
+    /// by order one (the mutants of [`NARROW_BAND`]: 3.1 to 31 at the taps, 0.66 to 1.57 at the logits rows).
+    const TAP_BAND_NARROW: f64 = 5.0e-2;
+    const LOGITS_BAND_NARROW: f64 = 4.0e-2;
 
     /// The distance of the host's recomputed join from the body's. PIN(2026-12-19): f32 arithmetic of a norm over 6,656 values and
     /// one add [derived: 1e-6 of a row]; [measured] worst 2.047e-7 (set d, layer 0 attention join, position 2,060), five times
@@ -154,6 +168,17 @@ mod gate {
     // of 25 (c), 0 of 9 (d), 0 of 1 (e): the rows under the margin are counted and not held, since the body's noise can order
     // two near-equal logits either way.
     const ARGMAX_MARGIN: f64 = 0.8;
+
+    /// The distance of the step's gemv arm from the wide arm's step: the attention projections of a one-row step read the q8_1
+    /// blocks of 128 (the gemv's) where the wide arm reads q8 blocks of 32, so the walks differ by the activation's 8-bit
+    /// rounding at five sites a layer, and by nothing else. PIN(2026-12-19): provisional [derived]: the two roundings are
+    /// independent noise on the same exact rows, so the walks' distance is at most the quadrature of their distances from the
+    /// oracle at the worst tap, sqrt(3.60e-2^2 + 2.80e-2^2) = 4.6e-2 [measured inputs, the first run's readings above], and less
+    /// where the other sites' rounding, which both walks share, is part of each distance: 3.11e-2 at worst on the cut's four
+    /// sets [measured, that run, 2.43e-2 to 3.11e-2]. The band is 5e-2, 1.6 times the worst reading and 90 times below the
+    /// distance of a route defect [measured, FAIL-first 2026-12-19: the O site's gemv reading the ungated rows 5.17 to 13.4, a
+    /// stale layer-0 column in every layer 4.49 to 21.5, the switch never turned on 0 (identical rows, refused)].
+    const NARROW_BAND: f64 = 5.0e-2;
 
     /// The ids of the wrap clause: set d's 2,208 repeated to this many, past a 2,048-key window ring's physical rows.
     const WRAP_IDS: usize = 3000;
@@ -719,9 +744,16 @@ mod gate {
                 layers.len()
             };
             let name = set.strip_prefix("ref_glimmer_").unwrap_or(set);
+            // Three walks: the seat's steps (the one-row attention projections on the gemv), the pass, and the steps with the
+            // wide arm. The first two are held to the oracle; the pass to the wide-arm steps bit for bit, as on the folder.
             let mut walks = Vec::new();
-            for walk in [Walk::Steps, Walk::Pass] {
+            for (walk, narrow) in [
+                (Walk::Steps, true),
+                (Walk::Pass, true),
+                (Walk::Steps, false),
+            ] {
                 g.set_mode(StepMode::Eager);
+                set_attention_narrow(g, narrow)?;
                 let fed = feed(
                     g,
                     health,
@@ -737,6 +769,10 @@ mod gate {
                     hidden,
                     false,
                 )?;
+                if !narrow {
+                    walks.push(fed);
+                    continue;
+                }
                 let (tap, (dist, pos)) = worst
                     .iter()
                     .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
@@ -759,14 +795,28 @@ mod gate {
                 );
                 walks.push(fed);
             }
-            let (worst, same, total) = walk_distance(&walks[0], &walks[1]);
+            set_attention_narrow(g, true)?;
+            let (steps, pass, wide) = (&walks[0], &walks[1], &walks[2]);
+            let (worst, same, total) = walk_distance(wide, pass);
             check(
                 ok,
                 &format!("gguf_pass_is_steps_{name}"),
                 &format!(
                     "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} (band {WALK_BAND:.0e})"
                 ),
-                total > 0 && walks[0].taps.len() == walks[1].taps.len() && worst < WALK_BAND,
+                total > 0 && wide.taps.len() == pass.taps.len() && worst < WALK_BAND,
+            );
+            let (worst, same, total) = walk_distance(steps, wide);
+            check(
+                ok,
+                &format!("gguf_narrow_is_wide_{name}"),
+                &format!(
+                    "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} (band {NARROW_BAND:.0e})"
+                ),
+                total > 0
+                    && steps.taps.len() == wide.taps.len()
+                    && worst > 0.0
+                    && worst < NARROW_BAND,
             );
         }
         Ok(())
@@ -806,9 +856,18 @@ mod gate {
                     format!("{set}: {} ids, the sequence has {}", ids.len(), seq.tokens).into(),
                 );
             }
+            // Four walks: the seat's (the step's attention projections on the gemv) and the wide-arm twin, each as steps and as
+            // the pass. The seat's are held to the oracle within the narrow bands, the twin's within the original ones, the pass
+            // to the twin's steps bit for bit, the seat's steps to the twin's within NARROW_BAND.
             let mut walks = Vec::new();
-            for walk in [Walk::Steps, Walk::Pass] {
+            for (walk, narrow) in [
+                (Walk::Steps, true),
+                (Walk::Pass, true),
+                (Walk::Steps, false),
+                (Walk::Pass, false),
+            ] {
                 m.set_mode(StepMode::Eager);
+                set_attention_narrow(&mut m, narrow)?;
                 let fed = feed(
                     &mut m,
                     &mut health,
@@ -817,34 +876,41 @@ mod gate {
                     walk,
                     (vocab, hidden),
                 )?;
+                let (tap_band, logits_band) = if narrow {
+                    (TAP_BAND_NARROW, LOGITS_BAND_NARROW)
+                } else {
+                    (TAP_BAND, LOGITS_BAND)
+                };
+                let word = format!("{}{}", walk.word(), if narrow { "" } else { "_wide" });
                 let worst = tap_distances(&fed.taps, &man, &|pos| seq.tap_row(pos), hidden, true)?;
                 let (name, (dist, pos)) = worst
                     .iter()
                     .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
                     .map(|(n, d)| (n.clone(), *d))
                     .ok_or("no tap kept")?;
-                for (n, (d, p)) in &worst {
-                    println!(
-                        "  {} {} {n}: worst row distance {d:.3e} at position {p}",
-                        seq.name,
-                        walk.word()
-                    );
+                if narrow {
+                    for (n, (d, p)) in &worst {
+                        println!(
+                            "  {} {word} {n}: worst row distance {d:.3e} at position {p}",
+                            seq.name
+                        );
+                    }
                 }
                 check(
                     &mut ok,
-                    &format!("taps_{}_{}", seq.name, walk.word()),
+                    &format!("taps_{}_{word}", seq.name),
                     &format!(
-                        "{} taps, worst {name} {dist:.3e} at position {pos} (band {TAP_BAND:.0e})",
+                        "{} taps, worst {name} {dist:.3e} at position {pos} (band {tap_band:.0e})",
                         worst.len()
                     ),
-                    dist < TAP_BAND,
+                    dist < tap_band,
                 );
                 let l = logits_distance(&fed, &man, seq, vocab)?;
                 check(
                     &mut ok,
-                    &format!("logits_{}_{}", seq.name, walk.word()),
+                    &format!("logits_{}_{word}", seq.name),
                     &format!(
-                        "{} rows, worst {:.3e} at position {} (band {LOGITS_BAND:.0e}), argmax agrees {}/{}, {} rows with an \
+                        "{} rows, worst {:.3e} at position {} (band {logits_band:.0e}), argmax agrees {}/{}, {} rows with an \
                          oracle margin past {ARGMAX_MARGIN}: argmax agrees {}, worst max-abs {:.3e}",
                         l.rows,
                         l.worst,
@@ -855,11 +921,11 @@ mod gate {
                         l.decided_agree,
                         l.decided_maxabs
                     ),
-                    l.worst < LOGITS_BAND
+                    l.worst < logits_band
                         && l.decided_agree == l.decided
                         && 2.0 * l.decided_maxabs < ARGMAX_MARGIN,
                 );
-                if walk == Walk::Steps {
+                if walk == Walk::Steps && narrow {
                     let (jd, at) = join_distance(&mut m, &inputs, &fed, &layers, hidden)?;
                     check(
                         &mut ok,
@@ -870,15 +936,25 @@ mod gate {
                 }
                 walks.push(fed);
             }
-            let (steps, pass) = (&walks[0], &walks[1]);
-            let (worst, same, total) = walk_distance(steps, pass);
+            set_attention_narrow(&mut m, true)?;
+            let (steps, exact_steps, exact_pass) = (&walks[0], &walks[2], &walks[3]);
+            let (worst, same, total) = walk_distance(exact_steps, exact_pass);
             check(
                 &mut ok,
                 &format!("pass_is_steps_{}", seq.name),
                 &format!(
                     "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} (band {WALK_BAND:.0e})"
                 ),
-                steps.taps.len() == pass.taps.len() && worst < WALK_BAND,
+                exact_steps.taps.len() == exact_pass.taps.len() && worst < WALK_BAND,
+            );
+            let (worst, same, total) = walk_distance(steps, exact_steps);
+            check(
+                &mut ok,
+                &format!("narrow_is_wide_{}", seq.name),
+                &format!(
+                    "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} (band {NARROW_BAND:.0e})"
+                ),
+                steps.taps.len() == exact_steps.taps.len() && worst > 0.0 && worst < NARROW_BAND,
             );
         }
         // The wrap clause: ids past the ring's physical rows, the pass against the steps at the last row. It compares the two
@@ -891,6 +967,7 @@ mod gate {
             let ids = &wrap_ids;
             let prompt_len = WRAP_IDS - 8;
             let from = (WRAP_IDS - 1) as u32;
+            set_attention_narrow(&mut m, false)?;
             let steps = feed(
                 &mut m,
                 &mut health,
@@ -907,6 +984,7 @@ mod gate {
                 Walk::Pass,
                 (vocab, hidden),
             )?;
+            set_attention_narrow(&mut m, true)?;
             let (worst, same, total) = walk_distance(&steps, &pass);
             check(
                 &mut ok,

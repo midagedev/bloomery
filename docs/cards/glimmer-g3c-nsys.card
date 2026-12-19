@@ -1,0 +1,46 @@
+# G3c: where the NVFP4 folder's 31.4 ms one-token step goes. Bytes a token 14,910.8 MB = 8.32 ms at 1,792 GB/s (the roof); G3b read
+# 31.4 ms untimed (475 GB/s, 27 %), the same body's prompt pass at 8 columns 17.3 ms for 8 tokens, Meta's Q4_K file 17.4 ms a token and
+# 14.2 ms for 8. Terms of the step from the code (crates/gpu-glimmer/src/step.rs, 23 graph nodes a layer: 1,204 = 52 x 23 + 8) and from
+# G4's isolated rates on this card (RTX 5090 600 W, lease, the dense Glimmer shapes cycled past the L2, m = 1, means) [derived sums]:
+#   MLP unit (quantize x3, gate, up, SwiGLU, down: `nvfp4_gemv` at 1.5..1.7 TB/s)      148.2 us a layer -> 7.71 ms
+#   attention projections (q, gate, k, v, o on the routed FP4 mma: 32, 32, 2, 2, 52 blocks; G4's m = 16 unit 98.0 us, m = 1 has the
+#     same blocks and fewer fragments, unmeasured)                                     98 us (90..105)  -> 5.10 ms
+#   glue (2 rms norms, route fill, append+turn, attention, out gate, 2 gated joins; 8 nodes at 2.5..4 us)  20..32 us -> 1.0..1.7 ms
+#   head (202,048 rows `nvfp4_gemv` 447.6 us, norm, scale, softcap, argmax) and the embedding row                      0.5 ms
+#   kernel sum 14.3..15.6 ms; node boundaries 1,204 x ~1 us = 1.2 ms; host turnaround a token (graph launch, the argmax's sync and
+#   readback, the sampler) 0.1..0.3 ms, bounded above by Q4_K's 17.4 - 14.2 = 3.2 ms for the same loop.
+# Wall = the card's one serial stream plus the host turnaround (the next token needs this one's argmax), not a max of resources: HBM
+# busy 8.3 ms of it at the roof, SMs inside HBM's shadow, PCIe ~10..30 us, host CPU <= 0.3 ms, DRAM and NVMe 0. Predicted step
+# 16..19 ms against the 31.4 read: 12..15 ms the derivation does not place. The prompt pass at 8 columns (17.3 ms) is placed by the
+# same terms (the by-name gemv at 8 columns ~200 us a layer, attention 98, glue 40: 17.6 ms), so the missing time is an m = 1 term of
+# the NVFP4 route or an idle the step has and the pass does not. One trace answers which: this card's term is the graph kernels'
+# sum a replay. In the same table: first-start to last-end of a replay (the in-chain gaps), the period (the host's turn) and the
+# runtime API rows.
+# AFTER THE RUN (2026-12-19, the card above is the prediction as written): the sum read 31,305 us (decide-above), kernels 31,306 us of
+# 31,526 us first-start to last-end. The attention row of the paper was wrong in kind: those five sites ran `gemm_nvfp4p` (the 32-value
+# dp4a GEMM), not the FP4 MMA, because the h128 scratch holds no native FP4 columns (attention_h128.rs `layout`: `without_native`), and one
+# launch of it takes 89 us at grid 32 and at grid 2 alike; 21,471 us of the step. The first-start-to-last-end read matches the kernel sum
+# (no host or graph idle), so the miss was in-kernel.
+
+kind: profile
+question: is the NVFP4 folder's decode replay (1,204 graph nodes) kernel-bound at G4's isolated rates, with the rest of the 31.4 ms
+  idle between nodes or between replays, or does one kernel of the step run slower inside the body than in G4's isolated arms?
+term: graph-kernel sum of one decode replay (ms, mean over the replays after the first three), nsys of bloomery-serve on
+  /models/Muse-Glimmer-1.5-30B-NVFP4, one /completion of 128 ids and 96 tokens (depth 128..224), temperature 0, RTX 5090 600 W
+unit: ms
+predict: 14.0..17.5
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no other compute process on the 5090 before the request
+  and after the trace (the runner's [apps-before] and [health] lines; ComfyUI not running); the build is sm_120a and the table
+  names `gemm_nvfp4_mma` (not `gemm_nvfp4p`) at grids 32, 32, 2, 2 and 52 and `nvfp4_gemv` at 2496, 832 and 25256, as the 98 us
+  and 148 us terms assume; the modal kernels a launch is the capture's 1,204 nodes less any non-kernel node and the call-time cut
+  of a replay agrees with the correlation cut; at least 80 whole replays after skipping three; the server answered http 200 with
+  predicted_n 96; the witness block opens with the card name and power limit and the Xid count is unchanged; /proc/pressure/io
+  quiet at start and end
+decide-in: 14.0..17.5: the kernels run at G4's isolated rates and the missing 12..15 ms is outside them; read the same table's
+  in-chain gaps, period and runtime-API rows and send the flow fix to whichever holds it (graph node latency or the host turn),
+  not to an NVFP4 kernel
+decide-below: below 14.0: the kernels are faster than G4's isolated arms (the cycled weight sets read cold, the body's warm); re-read
+  the top rows against G4's per-arm times and re-derive the terms before any kernel is touched
+decide-above: above 17.5: one kernel runs slower in the body than in its isolated arm; the table's top rows name it with its bytes
+  and GB/s, and the fix goes to that kernel's owner (a m = 1 route for the narrow NVFP4 sites, the by-name gemv's own rate), A/B
+  after its gate

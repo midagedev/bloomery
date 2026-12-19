@@ -1,0 +1,41 @@
+# G3c's A/B (kind ab): the Glimmer NVFP4 folder's one-token decode with the attention projections (q, k, v, the output gate and o) on the
+# NVFP4 gemv, against the same tree's binary before the change (g3b's body). The nsys of g3b's serve seat
+# (docs/cards/glimmer-g3c-nsys.card; 1204 kernel nodes, 91 replays, kernel sum 31,305 us of 31,526 us first-start to last-end, so no idle to
+# remove) put 21,471 us of the step (69 %) in one kernel, `gemm_nvfp4p`, the 32-value dp4a GEMM, which attention_h128.rs's dense walk
+# (`Binding::enqueue_qkv`, `enqueue_out`) runs for every projection whatever the column count: q and gate 89.3 us each at grid 32,
+# k and v 89.3 us each at grid 2, o 55.6 us at grid 52. A 128-row tile is a block, and a block walks K in steps of 0.86 us whatever the
+# grid, so the four 6,656-wide projections take as long as the slowest block (5 to 11 GB/s a block; q 172 GB/s, k 11 GB/s) while the
+# MLP's gemv, one warp a row over 2,496 blocks, reads 1,602 GB/s (46.7 us for 74.76 MB). [derived] The route: at one column, a layer whose
+# projections have a gemv (K-quants, IQ4_XS, NVFP4) quantizes the normed rows once to q8_1 and runs `site::kgemv_on` per projection,
+# the o projection after its own quantize, and skips the dense route table. G4 measured that unit, five sites and their quantizes, at m = 1
+# on this card: 47.8 us (docs/cards/glimmer-nvfp4-m16.card's bench, r-g4b table). [derived from that measurement] 52 layers x 47.8 us
+# = 2,486 us replaces 21,471 + 150 (gemm_route, 52 x 2.9) + 100 (quantize_gemm32, 104 x 0.97): the step is 31,306 - 21,721 + 2,486 =
+# 12,071 us, 12.1 ms (81 tok/s, 5.0 ms above the 8.32 ms byte floor), and 11.8..13.5 ms with the launch gaps and the weights not cycled past
+# the L2 in the bench: 74..85 tok/s against 31.6, +134..+168 %. The Q4_K GGUF takes the same route (its gemm_q4k projections: 7,610 us
+# of 17,261; the same arithmetic gives ~11.8 ms, 84 tok/s [derived], not timed here). The arms differ in the activation's rounding at
+# these sites (q8 blocks of 32 against q8_1 blocks of 128), so the tokens of the two arms may differ; the quality check is the body gate
+# (docs/cards: gate_glimmer_body's narrow_is_wide clause), not this card.
+# AFTER THE RUN (2026-12-19; the card below is the prediction as written): the sitting ran four rounds a depth (the runner's count, not three), the base
+# arm (bloomery-g3c-base, sha 6981a8b5e15d) 31.91 tok/s at depth 128 (sd 0.09 %) and 31.78 at depth 4096, the changed arm (sha b4c2d72d2704, graph_nodes
+# 1152 read in its load line) 82.23 (sd 0.07 %) and 81.28: +157.73 % +- 0.24 % at depth 128 and +155.73 % +- 0.20 % at depth 4096, inside 130..170 (decide-in);
+# prompt rate unchanged (+0.31 %, +0.37 %, inside the pass's own spread), no other-busy row, no cold row, the Xid count 0 at the start.
+kind: ab
+question: does running the one-column attention projections on the NVFP4 gemv (one warp a row, the MLP's kernel) instead of the 32-value
+  GEMM take the Glimmer NVFP4 folder's decode step from 31.4 ms to the ~12 ms the paper gives, serve seat, graph replay, depth 128?
+term: decode tok/s @ n=128 (timings.predicted_per_second), depth 128, RTX 5090, NVFP4 folder (/models/Muse-Glimmer-1.5-30B-NVFP4), greedy,
+  no draft, graph steps, serving-default ctx; changed arm = this tree's binary with the gemv route, base arm = the same tree's binary before it
+unit: %
+predict: 130..170
+rounds: 3
+condition: the lease held with this card and the 5090 empty before and after (the witness block's gpu-apps line records ComfyUI and any
+  other compute process; a row read as [other-busy] is not judged), the witness block opens with the card name and power limit and the Xid
+  count is unchanged, /proc/pressure/io quiet at start and end, both arms' servers print graph_nodes (base 1204; the changed arm's count
+  is 1204 less 52 gemm_route nodes less 104 quantize_gemm32 nodes plus 104 q8_1 quantize nodes: 1204 - 52 - 104 + 104 = 1152, printed and
+  read), every request answers http 200 with predicted_n 128 at temperature 0, the prompt ids the first 128 (and 4096) of two copies of
+  the G2b sequence d, and the base arm reads inside G3b's untimed band (29.5..33.5 tok/s), else the effect is read against that arm
+decide-in: 130 to 170 %: the route is the term; keep it and take the nsys of the changed binary (nsys-serve.sh) for the residue (kernel sum
+  against first-start to last-end, the 8.3 ms floor against the step), then decide the fork of k, v and the gate beside q (a branch each, bit
+  for bit, ~1 ms predicted at 32 + 32 + 2 + 2 blocks) only if the residue says so
+decide-below: under 130 %: some projection still runs the GEMM or the gemv slows at its narrow shapes (k and v are 256 rows = 32 blocks);
+  read the changed arm's nsys table for kernels and grids before any further change
+decide-above: over 170 %: the base arm read slow (check its band and the witness block) or glue moved; re-read before trusting the paper

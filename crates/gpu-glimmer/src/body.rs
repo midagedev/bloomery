@@ -645,6 +645,16 @@ fn held_after_rollback(held: u32, pos: u32) -> Result<u32, String> {
     Ok(pos)
 }
 
+/// Whether the step's attention projections run the gemv (the default) or the wide arm the pass runs
+/// ([`bloomery_gpu::attention_h128::Scratch::set_narrow`]): the exact twin a gate holds the pass's rows to bit for
+/// bit. Eager mode only: a graph captured under one setting keeps it.
+pub fn set_attention_narrow(m: &mut GlimmerModel, on: bool) -> Result<(), GpuError> {
+    m.set_mode(StepMode::Eager);
+    let (_, _, body) = m.body_parts(WHAT)?;
+    body.step.attention.set_narrow(on);
+    Ok(())
+}
+
 /// Arm or disarm the taps of a loaded body, under eager steps (a capture then carries them): the
 /// embedding norm's and each layer's output rows, and the attention's, the block's and the join's
 /// at the layers `optional` names, from position `from` on. Each tap waits for the stream, so
