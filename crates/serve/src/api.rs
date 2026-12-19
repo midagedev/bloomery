@@ -4956,6 +4956,11 @@ fn run_choices(
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
     drop(events);
+    let tags = subs
+        .iter()
+        .map(|sub| worker::req_tag(&sub.name))
+        .collect::<Vec<_>>()
+        .join(", ");
     {
         let mut board = relock(&state.shared.board);
         board.admits(subs.len()).map_err(|r| refused(state, r))?;
@@ -4982,13 +4987,21 @@ fn run_choices(
     let stream = ps.first().is_some_and(|p| p.stream);
     let mut slots: Vec<Option<usize>> = vec![None; ps.len()];
     let mut done: Vec<Option<Outcome>> = ps.iter().map(|_| None).collect();
+    // A client gone ends the request with one cancel line, whether the wait sees it first or a worker's pre-start
+    // check dropped the request's last submit (the channel then reads as an engine gone, which it is not).
+    let gone = |e: io::Error| {
+        leave();
+        state.shared.note(format!(
+            "bloomery-serve: request {tags}: {e}; the request is cancelled"
+        ));
+        Ok(Err(GenError::Client(e)))
+    };
     loop {
         let started = slots.iter().all(Option::is_some);
         if (!started || !stream)
             && let Err(e) = client.check()
         {
-            leave();
-            return Ok(Err(GenError::Client(e)));
+            return gone(e);
         }
         let received = if stream && started {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
@@ -4999,6 +5012,9 @@ fn run_choices(
             Ok(m) => m,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(e) = client.check() {
+                    return gone(e);
+                }
                 return Err(engine_gone(state, slots.iter().any(Option::is_some)));
             }
         };
@@ -5048,6 +5064,15 @@ fn run_choices(
 /// error, the one the engine thread's channel send fails with as well.
 pub(crate) fn client_gone() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "the client went away")
+}
+
+/// What a request fails with once its client closed its connection in order
+/// ([`probe_client`]).
+fn client_closed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "the client closed its connection",
+    )
 }
 
 /// The response side's failure shared by the HTTP and engine threads. A socket
@@ -5128,12 +5153,15 @@ impl Client {
     }
 }
 
-/// A transport error ends a request. Read EOF alone also describes a client
-/// that closed only its write side and is still waiting for the response.
+/// A transport error ends a request, and so does the client's orderly close:
+/// a client that quit or timed out closes in order, which a write-side shutdown
+/// by a client that still reads cannot be told from, and an answer nobody reads
+/// would hold the slot to the generation's end.
 fn probe_client(w: &TcpStream) -> io::Result<()> {
-    match os::connection_error(w)? {
-        None => Ok(()),
-        Some(e) => match e.kind() {
+    match os::peer(w)? {
+        os::Peer::Present => Ok(()),
+        os::Peer::Closed => Err(client_closed()),
+        os::Peer::Failed(e) => match e.kind() {
             io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::BrokenPipe
@@ -5170,8 +5198,9 @@ fn run_whole_asking(
 }
 
 /// [`run_choices`] for a request that answers once every generation is
-/// whole: it sends nothing while they run. The shared transport check ends a
-/// failed connection while preserving a client's write-side shutdown. The
+/// whole: it sends nothing while they run. The shared transport check
+/// ([`probe_client`]) ends a connection the client closed or that failed, within
+/// its 100 ms tick, and the running generation ends at its next event. The
 /// outer error is that client's, whose connection ends with no answer; the
 /// inner one is the request's answer, an engine error a 500.
 fn run_whole_choices(
@@ -10793,8 +10822,11 @@ mod tests {
             }
         }
 
+        /// A client that shut its write side mid-generation is a client that
+        /// closed ([`probe_client`]): the request ends at the engine's next
+        /// event, the connection ends with no answer, and the slot is free.
         #[test]
-        fn lifecycle_half_closed_request_receives_its_whole_answer() {
+        fn lifecycle_half_closed_request_is_cancelled_as_a_closed_one() {
             let calls = Arc::new(AtomicUsize::new(0));
             let (permit, permits) = mpsc::channel();
             let (addr, state, _ended) = testserve::spawn(
@@ -10806,15 +10838,34 @@ mod tests {
                 }),
                 testserve::mock_config(),
             );
-            let client = complete(addr, "abab", 1);
+            let mut client = complete(addr, "abab", 4);
             wait_for("the first step", || calls.load(Ordering::SeqCst) == 1);
             client
                 .shutdown(std::net::Shutdown::Write)
                 .expect("half close");
+            wait_for("the HTTP handler to observe the half close", || {
+                state.shared.answers.in_flight() == 0
+            });
             permit.send(()).expect("release");
-            let body = answer(client);
-            assert_eq!(body["content"], "a");
-            assert_eq!(body["tokens_predicted"], 1);
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            let mut raw = String::new();
+            client
+                .read_to_string(&mut raw)
+                .expect("the connection ends");
+            // PIN(2026-12-20): a half-closed request is cancelled and answers nothing (#1392); it reversed #742's 2026-10-23
+            // test that answered it, for the reason the probe test's 2026-12-20 pin gives. FAIL-first: with EOF a
+            // client again the handler never observes the half close and the wait above is the red line.
+            assert_eq!(raw, "", "the cancelled request answers nothing");
+            wait_for("the slot's release", || {
+                relock(&state.shared.board).slots()[0].state == Use::Free
+            });
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "the request took another engine step"
+            );
             assert_eq!(
                 relock(&state.shared.stats).n_cancelled_before_prompt_total,
                 0
@@ -11238,8 +11289,8 @@ mod tests {
 
         /// The probe over a real socket pair: a quiet peer and a peer with
         /// bytes pending are clients (the bytes are still there to read, the
-        /// next request's among them), read EOF permits an answer, and the
-        /// socket stays blocking after a probe that found a client — the
+        /// next request's among them), read EOF is a client that closed, and
+        /// the socket stays blocking after a probe that found a client — the
         /// connection's reader shares it.
         #[test]
         fn the_probe_tells_a_client_from_a_gone_one_and_leaves_the_socket_blocking() {
@@ -11264,49 +11315,88 @@ mod tests {
 
             drop(client);
             assert_eq!(server.read(&mut got).expect("the end of the stream"), 0);
-            // PIN(2026-10-23): EOF permits a response to a write-side shutdown; reset is checked separately.
-            probe_client(&server).expect("EOF alone does not close the response side");
+            // PIN(2026-12-20): EOF ends the request (#1392); it reversed #742's 2026-10-23 pin that let EOF permit a
+            // response to a write-side shutdown. A client that quit or timed out closes in order, as one that
+            // shut its write side does, and no socket call tells them apart; of the two an answer nobody reads
+            // is the costly one (a non-streamed generation ran on to its end, the next requests waiting behind
+            // it). FAIL-first: with EOF a client again, this expect_err is the red line.
+            let e = probe_client(&server).expect_err("EOF is a client that closed");
+            assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}");
         }
 
-        /// A whole-answer request whose client resets its socket after the
-        /// generation started ends at the next event and frees its slot. The
-        /// engine is held at a gate and given one step at a time: a
-        /// generation that is not cancelled takes every step the test gives,
-        /// to a context the mock never ends, and the slot is still running.
+        /// A whole-answer request whose client leaves after the generation
+        /// started, by a reset or by closing in order (a client that quit or
+        /// timed out), ends at the next event and frees its slot, and the next
+        /// request takes that slot at once. The engine is held at a gate and
+        /// given one step at a time: a generation that is not cancelled takes
+        /// every step the test gives, to a context the mock never ends, and
+        /// the slot is still running.
         #[test]
-        fn a_whole_answer_whose_client_closed_ends_at_the_next_event() {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let (permit, permits) = mpsc::channel();
-            let engine = Gated {
-                inner: MockEngine::new(1 << 16),
-                calls: Arc::clone(&calls),
-                permits,
-                prefilled: Arc::new(AtomicUsize::new(0)),
-            };
-            let (addr, state, _ended) =
-                testserve::spawn(Box::new(engine), testserve::mock_config());
-            let free = || relock(&state.shared.board).slots()[0].state == Use::Free;
-            let called = || calls.load(Ordering::SeqCst);
+        fn a_whole_answer_whose_client_left_ends_at_the_next_event() {
+            for in_order in [false, true] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let (permit, permits) = mpsc::channel();
+                let engine = Gated {
+                    inner: MockEngine::new(1 << 16),
+                    calls: Arc::clone(&calls),
+                    permits,
+                    prefilled: Arc::new(AtomicUsize::new(0)),
+                };
+                let (addr, state, _ended) =
+                    testserve::spawn(Box::new(engine), testserve::mock_config());
+                let free = || relock(&state.shared.board).slots()[0].state == Use::Free;
+                let called = || calls.load(Ordering::SeqCst);
 
-            // The mock continues "abab" as `a`, `b`, `a`, `b` and never ends.
-            let client = testserve::send_request(
-                addr,
-                "POST",
-                "/completion",
-                &[],
-                r#"{"prompt":"abab","temperature":0}"#,
-            );
-            wait_for("the generation's first step", || called() >= 1);
-            assert!(!free(), "the request holds the slot");
-            reset(client);
+                // The mock continues "abab" as `a`, `b`, `a`, `b` and never ends.
+                let client = testserve::send_request(
+                    addr,
+                    "POST",
+                    "/completion",
+                    &[],
+                    r#"{"prompt":"abab","temperature":0}"#,
+                );
+                wait_for("the generation's first step", || called() >= 1);
+                assert!(!free(), "the request holds the slot");
+                if in_order {
+                    drop(client);
+                } else {
+                    reset(client);
+                }
 
-            wait_for("the HTTP handler to observe the reset", || {
-                state.shared.answers.in_flight() == 0
-            });
-            permit.send(()).expect("the engine holds its gate");
-            wait_for("the slot's release at the next event", free);
-            // PIN(2026-10-24): reset detection precedes release, so only the already blocked engine call may run.
-            assert_eq!(called(), 1, "the request took another engine step");
+                wait_for("the HTTP handler to observe the departure", || {
+                    state.shared.answers.in_flight() == 0
+                });
+                permit.send(()).expect("the engine holds its gate");
+                wait_for("the slot's release at the next event", free);
+                // PIN(2026-10-24): reset detection precedes release, so only the already blocked engine call may run.
+                assert_eq!(called(), 1, "the request took another engine step");
+                let lines = state.shared.notes();
+                let why = if in_order {
+                    "the client closed its connection"
+                } else {
+                    "the client went away"
+                };
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.starts_with("bloomery-serve: request ")
+                            && l.contains(" /completion: ")
+                            && l.ends_with(&format!(": {why}; the request is cancelled"))),
+                    "the cancel is logged with its cause: {lines:?}"
+                );
+                assert!(
+                    lines.iter().any(|l| l.contains(" /completion: prompt ")
+                        && l.contains("; generated ")
+                        && l.contains("; stop cancel;")),
+                    "the finish line counts the ids generated: {lines:?}"
+                );
+
+                // The orphan is gone: the next request is the engine's, at its first step.
+                let next = complete(addr, "cdcd", 1);
+                wait_for("the next request's first step", || called() == 2);
+                permit.send(()).expect("release the next request");
+                assert_eq!(answer(next)["tokens_predicted"], 1);
+            }
         }
 
         /// A greedy answer on an engine that launches each answer's step

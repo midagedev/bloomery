@@ -122,7 +122,8 @@ mod tests {
             use std::sync::mpsc;
             use std::time::{Duration, Instant};
 
-            let name = format!("os-names-{}", std::process::id());
+            // The kernel keeps 15 bytes of a thread name; a 7-digit pid (pid_max 4194304) must still fit.
+            let name = format!("osn-{}", std::process::id());
             let (stop, stopped) = mpsc::channel::<()>();
             let (up, started) = mpsc::channel::<()>();
             let thread = std::thread::Builder::new()
