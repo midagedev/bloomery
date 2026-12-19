@@ -61,7 +61,7 @@
 //!    would make;
 //! 10. the head: the final RMS norm, the `output` projection of the file's
 //!     type, the tanh softcap of the file's bound and the argmax
-//!     (`Head::enqueue_with_epilogue`).
+//!     (`Head::enqueue_mapped`).
 //!
 //! Every count the chain reads — the position, the live rows, the list's
 //! width, the walk's visible pair, the rope row — lives in one of five small

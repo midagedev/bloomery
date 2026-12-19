@@ -1437,7 +1437,7 @@ impl GpuModel<super::Body> {
                 let window = rows_of(mixed, from * width, n * width)?;
                 for (r0, rn) in chunks(n, HOST_HEAD_ROWS) {
                     let part = rows_of(&window, r0 * width, rn * width)?;
-                    match head.host_logits_rows(gpu, &part, rn)? {
+                    match head.host_logits_rows(gpu, &part, rn, None)? {
                         Some(logits) => out.extend_from_slice(&logits),
                         None => {
                             for t in 0..rn {

@@ -4,7 +4,7 @@
 # Pinned from the scans on ptxas 13.3.73, sm_121, JIT on an NVIDIA GB10 (DGX Spark) with driver 595.84 (CUDA 13.3).
 # arch: sm_121
 # jit-cc: 12.1
-# Every entry has a row measured on cc 12.1; tools/check-ptx-names.py checks for stale and missing rows.
+# Every entry has a row measured on cc 12.1; tools/ptx-spill-check.sh fails on a stale or a missing row.
 #
 # binary          entry                              spill  jit_local
 # PIN(2026-11-23): the cuda-oxide pin moved to ab2b6738 (32-bit shared pointers, hoisted stack allocations, native f32 max/min). Each row that fell is re-pinned down to the gate-ptx-spill scan (ptxas 13.3.73, GB10 cc 12.1 JIT); a PIN line above a row names that row at its own date. Rows that rose are re-pinned at their own PIN(2026-11-23) lines below, each with its cause and, where the pinab round timed a model that runs the kernel, its prefill A/B on the 5090.

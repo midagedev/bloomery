@@ -50,7 +50,7 @@ use bloomery_gpu::DeviceBufferRaw;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use bloomery_gpu::head::Head;
+use bloomery_gpu::head::{Head, LogitMap};
 use bloomery_gpu::host::BatchLeg;
 use bloomery_gpu::host::costs::ExpertShape;
 use bloomery_gpu::host::prompt_stream::PromptStream;
@@ -886,11 +886,7 @@ impl<R: RouterEntry, A: BatchAttention> Walk<'_, R, A> {
         let Some(cap) = self.softcap else {
             return head.enqueue(gpu, self.w);
         };
-        let n = head.n_vocab() * head.m();
-        head.enqueue_with_epilogue(gpu, self.w, |logits| {
-            gpu.elem()
-                .enqueue_softcap_rows(gpu.stream(), logits, n, cap)
-        })
+        head.enqueue_mapped(gpu, self.w, LogitMap::softcap(cap)?)
     }
 
     /// The group's units' rows past the last layer, shown to the reader as the layer count's

@@ -4237,8 +4237,7 @@ ptx-scan BIN FEATURES='gpu' NOJIT='' *ARGS:
 # The second binary, gate_qwen3vl_tower (--features vision), is scanned for the `vis_` entries of the image tower crate only
 # (bloomery-gpu-vision, V4.1's six, the Qwen3-VL tower's five and the glm5v tower's three); the bloomery-gpu entries of the same bundle are pinned by
 # generate_ds41. One binary covers bloomery-gpu because gate_e2e, the other binary that links it, carries the same bundle: it links
-# no device crate generate_ds41 does not, with the same features on each, and declares no kernel of its own
-# (`tools/check-ptx-names.py` holds that, from the manifests).
+# no device crate generate_ds41 does not, with the same features on each, and declares no kernel of its own.
 # The third, generate_mistral5 (--features mistral5,hf), is scanned for bloomery-gpu-mistral5's own five entries (`gdp_conv_prep`,
 # `gdp_delta`, `latent_sum_norm`, `latent_sum_norm_hsum`, `wide_write_read`), one filter each name stem.
 # [group('canary')]: the removed tools/gate-batch.sh (eae0d60f2) ran the canary recipes first in their lanes and stopped the batch at the first red one;
