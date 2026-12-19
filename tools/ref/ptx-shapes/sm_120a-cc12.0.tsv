@@ -821,6 +821,8 @@ generate_ds41 best_part_1 0 0
 # PIN(2026-12-09): the 29 entries 942b71302 (v0.4.2, 2026-12-04: the Qwen4 CUDA port) added and no scan pinned (unpinned since before v0.4.5), each at 0/0 [measured: the gate-ptx-spill scan of this table's arch at 85d1a3c19 on an RTX 5090, ptxas 13.3.73, driver 615.71.09; jit_local provisional for driver 595.99.02].
 generate_ds41 bf16_gemv_1col_vec 0 0
 generate_ds41 bf16_gemv_mcol_vec 0 0
+# PIN(2026-12-19): bf16_gemv_ids_vec, the BF16 row list on the vector walk (crates/gpu/src/q8f32.rs), at 0/0 [measured: the gate-ptx-spill scan of this table's arch on an RTX 5090, ptxas 13.3.73, driver 615.71.09].
+generate_ds41 bf16_gemv_ids_vec 0 0
 generate_ds41 ds41_ffn_handoff_8_cols 0 0
 generate_ds41 ds41_ffn_handoff_8_cols_tier 0 0
 generate_ds41 embed_rows_iq4nl 0 0

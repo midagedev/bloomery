@@ -11,8 +11,8 @@
 //! 2. stages: on the inject site, every kernel's output is its card rule
 //!    (`runtime::hc_gated::card`) applied to the card's readback of its
 //!    inputs, bit for bit: `xn` the norm of the streams; the down partials
-//!    the q8f32 gemv (`q8_0_gemv_mcol`) of the `[rank·4 × 2560]` view, and
-//!    the rule; `lo` the silu of the partials in stream order; the inject
+//!    the rule, and the dense gemv (`q8_0_gemv_mcol`, `bf16_gemv`) of the
+//!    `[rank·4 × 2560]` view its own rule (`Site::gemv_dot`); `lo` the silu of the partials in stream order; the inject
 //!    partials; the weights; `mixed` the up rows' sigmoid gate and mean over
 //!    the card's `lo` and `xn`, and again with the up rows through
 //!    `q8_0_gemv_mcol`; then the head after the site: its `xn` and `mixed`
@@ -24,7 +24,7 @@
 //!    `fma(wgt, y, res)` over the previous site's weights, bit for bit;
 //!    `Before::Init` leaves every stream the embedding; the combine alone is
 //!    the same rule.
-//! 5. refuse: a shape no instance serves (3 streams; rank 256), a hidden
+//! 5. refuse: a shape no instance serves (3 streams; rank 192), a hidden
 //!    width off the 256 grid, 0 and 9 columns, the up's planes in the down's
 //!    place, an inject of the wrong width and a file type other than F32 /
 //!    Q8_0 or BF16, each refused by name.
@@ -74,7 +74,8 @@
 //! A BF16 site (down and up in their words, `HcMatrix::Bf16`, values on
 //! the Q8_0 site's ranges) runs clauses 1, 2, 3 and 8 again: its down and
 //! up rows dotted in `card::f32_dot`'s order over the widened values, the
-//! dense gemv beside them `bf16_gemv`, and its wide arm the BF16 prompt
+//! dense gemv beside them `bf16_gemv` (held to the rule of the walk it takes at its
+//! row width, `card::bf16_vec_dot` at 2,560 values), and its wide arm the BF16 prompt
 //! product with no quantizer, so a NaN raises the mix's site alone and a
 //! subnormal column leaves the other columns' bits unchanged. On a compute capability 12 device that
 //! product runs on BF16 tensor cores over `xn` kept as BF16 values: the
@@ -355,6 +356,17 @@ mod gate {
             }
         }
 
+        /// The host rule of [`Site::gemv`] over rows of `k` values: the Q8_0 lane order, or for
+        /// BF16 the walk `bf16_gemv` takes at that width, the vector walk where `k` is a
+        /// multiple of 256 (the placed words are 16-byte aligned) and the F32 walk where not.
+        fn gemv_dot(&self, k: usize) -> fn(&[f32], &[f32]) -> f32 {
+            match self.planes {
+                Planes::Q8_0 { .. } => card::q8_dot,
+                Planes::Bf16 { .. } if k.is_multiple_of(256) => card::bf16_vec_dot,
+                Planes::Bf16 { .. } => card::f32_dot,
+            }
+        }
+
         fn host(&self, inject: bool) -> MixWeights<'_> {
             MixWeights {
                 gamma: &self.gamma,
@@ -523,7 +535,7 @@ mod gate {
         println!(
             "PASSED: gate_hc_gated the mix within its bands of the f64 rule at 4x2560 rank 320 \
              (inject site and head); every stage its card rule bit for bit on the card's \
-             inputs, the down partials the q8f32 gemv of the view; eight columns each column's \
+             inputs, the dense gemv of the view its own rule's; eight columns each column's \
              one-column mix and a rerun bit for bit; combine and init as the rule; shapes, \
              columns, planes and types refused by name; a NaN stream raises the site and \
              leaves the other column clean; the wide arm's norm and combine the capped \
@@ -641,11 +653,17 @@ mod gate {
                 }
             }
         }
-        line(
-            &format!("down_parts_vs_{}", site.gemv_name()),
-            &o.dpart,
-            &gemv,
-        );
+        // PIN(2026-12-19): this clause held the fused down's partials (`down_parts`, the F32 lane
+        // order of `site.dot`) equal to the dense gemv's. A BF16 gemv over rows of `D` = 2,560
+        // values, a multiple of 256, walks the vector order, so the two are different sums of the
+        // same terms. Each launch is held to its own host rule instead: the fused down above, the
+        // dense gemv here (`Site::gemv_dot`), bit for bit. Q8_0's two rules are one order, so its
+        // clause holds what it held. FAIL-first: the tree before this change fails the old clause
+        // (`max_ulps=1024`), and a gemv rule in the wrong order fails this one.
+        let dp_gemv = per_col(&|k| {
+            card::down_parts_by(geo, site.gemv_dot(D), &site.down, col(&o.xn, WIDE, k))
+        });
+        line(&format!("{}_down_parts", site.gemv_name()), &gemv, &dp_gemv);
         // The up rows through the dense gemv on the card's `lo`, then the gate
         // and the mean on the host over the card's `xn`.
         let lo_d = DeviceBuffer::from_host(st, &o.lo)?;
@@ -861,9 +879,12 @@ mod gate {
                 verdict(pass)
             );
         };
+        // PIN(2026-12-19): the refused rank was 256, which `INSTANCES` serves (4x320 and 4x256), so
+        // the case read `error="none"`; the rank is one no instance serves. FAIL-first: the tree
+        // before this change fails the old case.
         for (case, s, r, d, needle) in [
             ("streams_3", 3u32, 320u32, 2560u32, "3 streams at rank 320"),
-            ("rank_256", 4, 256, 2560, "4 streams at rank 256"),
+            ("rank_192", 4, 192, 2560, "4 streams at rank 192"),
             ("hidden_2688", 4, 320, 2688, "hidden 2688"),
         ] {
             line(

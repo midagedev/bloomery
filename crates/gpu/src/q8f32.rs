@@ -36,12 +36,17 @@
 //! MXFP8 entries and the Q8_0 expert select under that decode.
 //!
 //! BF16 (`DevWeight::Bf16`) is the file's words, two values a word, value
-//! `2j` of a row in the low half of word `j`. `bf16_gemv` is `f32_gemv` with
-//! each value widened to f32 as it is read ([`Bf16Words`]; the sixteen bits
-//! become the f32's high half, exact), and `bf16_tile_gemm` is the F32 tile
-//! with each staged value widened the same way (`crate::gemm`'s `Bf16Rows`),
-//! so a BF16 weight's outputs are bit for bit the F32 entries' over its
-//! widened values.
+//! `2j` of a row in the low half of word `j`. `bf16_gemv` and `bf16_gemv_ids`
+//! are `f32_gemv` with each value widened to f32 as it is read
+//! ([`Bf16Words`]; the sixteen bits become the f32's high half, exact), and
+//! `bf16_tile_gemm` is the F32 tile with each staged value widened the same
+//! way (`crate::gemm`'s `Bf16Rows`): their outputs are bit for bit the F32
+//! entries' over the widened values. A row of `k` a multiple of 256 whose words
+//! and activation are 16-byte aligned is read on the vector walk instead
+//! (`bf16_gemv_1col_vec`, `bf16_gemv_mcol_vec`, `bf16_gemv_ids_vec`;
+//! `bf16_vec_ok` is the one owner of the choice): the
+//! same terms in another order, so those outputs are within rounding of the F32
+//! entries' and bit for bit each other's, and the tile stays on the F32 order.
 //!
 //! Numeric contract, every kernel here: one warp owns one output row, each lane
 //! accumulates its share of the row sequentially, one f32 multiply-add per
@@ -52,6 +57,9 @@
 //! - Q8_0 (`q8_0_gemv`, the single-column decode shape, and every column of
 //!   the m-column entries): whole code words — words `L, L + 32, L + 64, …` of the row in
 //!   increasing order, each word's four values in byte order.
+//! - BF16 vector walk (the `_vec` entries above): step `s` of the row's `k / 256` takes the
+//!   lane's eight consecutive values `256·s + 8·L + j`, `j` in increasing order, steps in
+//!   increasing `s`, columns in increasing order.
 //!
 //! The combination tree is a function of (k, m) only — never of the data,
 //! the row index, or the grid geometry. Output layout matches the K-quant
@@ -1592,6 +1600,14 @@ pub(crate) fn bf16_vec_ok(k: usize, w_addr: u64) -> bool {
     k.is_multiple_of(BF16_VEC_STEP) && w_addr.is_multiple_of(16)
 }
 
+/// Whether a launch over `w`'s rows of `k` values and the activation `x` reads them on the vector
+/// walk: [`bf16_vec_ok`] of the words and an activation base the 16-byte vector loads can use.
+/// The one place the host asks, so the gemv and its row list ([`Q8F32Kernels::enqueue_bf16_gemv`],
+/// [`Q8F32Kernels::enqueue_bf16_gemv_ids`]) walk a row in one order.
+fn bf16_vec_walk(k: usize, w: &DeviceTensor<u32>, x: &DeviceBuffer<f32>) -> bool {
+    bf16_vec_ok(k, w.buf().cu_deviceptr()) && x.cu_deviceptr().is_multiple_of(16)
+}
+
 #[inline(always)]
 fn bf16_lo(word: u32) -> f32 {
     f32::from_bits(word << 16)
@@ -2302,7 +2318,9 @@ mod q8f32_kernels {
     /// `i` dots the matrix's row `ids[i]` against `m_cols` f32 activation
     /// columns in [`f32_lane_partials`]' order over the widened values, and
     /// lane 0 stores column c at `y[i·m_cols + c]` — `bf16_gemv`'s output row
-    /// `ids[i]`, bit for bit. One warp a row, eight rows a 256-thread block.
+    /// `ids[i]`, bit for bit, where [`bf16_vec_ok`] does not hold (the vector
+    /// walk's list is `bf16_gemv_ids_vec`). One warp a row, eight rows a
+    /// 256-thread block.
     /// The id load and its refusal are warp-uniform: an id at or past
     /// `n_matrix` raises [`FaultSite::TokenId`], reads no weight word and
     /// stores NaN in the row's columns.
@@ -2359,6 +2377,72 @@ mod q8f32_kernels {
             // SAFETY: the slots row*m_cols + c, c < m_cols <= 8, lie inside
             // y by the launch contract; only lane 0 of the row's warp writes
             // them.
+            unsafe { store_sums(&mut y, row * m_cols as usize, 1, m_cols as usize, &sums) };
+        }
+    }
+
+    /// `bf16_gemv_ids` on the vector walk, for `k` a positive multiple of 256 and 16-byte
+    /// aligned words and activation ([`bf16_vec_ok`]): launch row `i` dots the matrix's row
+    /// `ids[i]` against `m_cols` activation columns in [`bf16_vec_lane_partials`]' order, and
+    /// lane 0 stores column c at `y[i·m_cols + c]` — `bf16_gemv_1col_vec`'s (one column) or
+    /// `bf16_gemv_mcol_vec`'s output row `ids[i]`, bit for bit. One warp a row, four rows a
+    /// 128-thread block. The id load and its refusal are warp-uniform: an id at or past
+    /// `n_matrix` raises [`FaultSite::TokenId`], reads no weight word and stores NaN in the
+    /// row's columns; an activation with no 16-byte vector view stores NaN in every row.
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            2 * w.len() >= n_matrix * k,
+            ids.len() >= n_rows,
+            m_cols >= 1,
+            m_cols <= 8,
+            x.len() >= m_cols * k,
+            y.len() >= n_rows * m_cols
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the flat arguments (rust-quality R8)"
+    )]
+    pub fn bf16_gemv_ids_vec(
+        w: &[u32],
+        x: &[f32],
+        ids: &[u32],
+        n_rows: u32,
+        n_matrix: u32,
+        k: u32,
+        m_cols: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let row = thread::blockIdx_x() as usize * 4 + (tid >> 5);
+        if row >= n_rows as usize {
+            return;
+        }
+        // SAFETY: row < n_rows <= ids.len() by the launch contract.
+        let id = unsafe { *ids.get_unchecked(row) };
+        let lane = warp::lane_id() as usize;
+        let sums = if id < n_matrix {
+            // SAFETY: id < n_matrix, so the words hold 2·w.len() >= n_matrix·k >= (id + 1)·k
+            // values, and x.len() >= m_cols·k, by the launch contract; the launcher passes k a
+            // positive multiple of 256 and the words 16-byte aligned (`bf16_vec_ok`), m_cols in
+            // 1..=8; lane < 32.
+            let partials = unsafe { bf16_vec_lane_partials(w, x, k, id as usize, m_cols, lane) }
+                .unwrap_or([f32::NAN; 8]);
+            gemv_lane_sums(partials, m_cols)
+        } else {
+            if lane == 0 {
+                fault.raise(FaultSite::TokenId);
+            }
+            [f32::NAN; 8]
+        };
+        if lane == 0 {
+            // SAFETY: the slots row*m_cols + c, c < m_cols <= 8, lie inside y by the launch
+            // contract; only lane 0 of the row's warp writes them.
             unsafe { store_sums(&mut y, row * m_cols as usize, 1, m_cols as usize, &sums) };
         }
     }
@@ -3722,7 +3806,8 @@ impl Q8F32Kernels {
     /// aligned) the vector walk adds a row's values in its own order
     /// ([`bf16_vec_lane_partials`]), within rounding of `f32_gemv`'s and
     /// the same bits as the fused entries that fold this gemv
-    /// (`norm_proj_bf16`). `k` a positive multiple of 32 and `m` in 1..=8;
+    /// (`norm_proj_bf16`) and as its row list ([`Self::enqueue_bf16_gemv_ids`]).
+    /// `k` a positive multiple of 32 and `m` in 1..=8;
     /// another is a named `Shape` error. Asynchronous, allocation-free,
     /// capturable.
     pub fn enqueue_bf16_gemv(
@@ -3766,7 +3851,7 @@ impl Q8F32Kernels {
             GemvOut::RowMajor => (m, 1),
             GemvOut::TokenMajor => (1, n_rows),
         };
-        let vec_ok = bf16_vec_ok(k, w.buf().cu_deviceptr()) && x.cu_deviceptr().is_multiple_of(16);
+        let vec_ok = bf16_vec_walk(k, w, x);
         if vec_ok && cols == 1 {
             let prep = self.module.prepare_bf16_gemv_1col_vec(cfg4)?;
             self.module
@@ -3796,9 +3881,10 @@ impl Q8F32Kernels {
     /// Enqueue `y = W[ids] · x` for a BF16 weight in its words: rows
     /// `ids[..rows]` of the matrix against `m` (1..=8) f32 activation
     /// columns, `y` row-major with m outputs per row, row `i` bit for bit
-    /// [`Self::enqueue_bf16_gemv`]'s output row `ids[i]`. An id at or past
-    /// the matrix's rows raises [`FaultSite::TokenId`] on the device and
-    /// writes its row NaN. Asynchronous, allocation-free, capturable.
+    /// [`Self::enqueue_bf16_gemv`]'s output row `ids[i]`: the row walk or, where
+    /// `bf16_vec_walk` holds, the vector walk, the same choice the gemv makes.
+    /// An id at or past the matrix's rows raises [`FaultSite::TokenId`] on the
+    /// device and writes its row NaN. Asynchronous, allocation-free, capturable.
     pub fn enqueue_bf16_gemv_ids(
         &self,
         stream: &CudaStream,
@@ -3825,26 +3911,50 @@ impl Q8F32Kernels {
             ));
         }
         check_gemv_geometry(what, rows, k, x.len(), m, y.len())?;
+        let vec_walk = bf16_vec_walk(k, w, x);
         let n_rows = launch_u32(what, "rows", rows)?;
         let n_matrix = launch_u32(what, "n_matrix", n_matrix)?;
         let k = launch_u32(what, "k", k)?;
         let m = launch_u32(what, "m", m)?;
-        let prep =
-            self.module
-                .prepare_bf16_gemv_ids(LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0))?;
-        self.module.bf16_gemv_ids(
-            stream,
-            &prep,
-            w.buf(),
-            x,
-            ids,
-            n_rows,
-            n_matrix,
-            k,
-            m,
-            fault,
-            y,
-        )?;
+        if vec_walk {
+            let prep = self.module.prepare_bf16_gemv_ids_vec(LaunchConfig1D::new(
+                n_rows.div_ceil(4),
+                128,
+                0,
+            ))?;
+            self.module.bf16_gemv_ids_vec(
+                stream,
+                &prep,
+                w.buf(),
+                x,
+                ids,
+                n_rows,
+                n_matrix,
+                k,
+                m,
+                fault,
+                y,
+            )?;
+        } else {
+            let prep = self.module.prepare_bf16_gemv_ids(LaunchConfig1D::new(
+                n_rows.div_ceil(8),
+                256,
+                0,
+            ))?;
+            self.module.bf16_gemv_ids(
+                stream,
+                &prep,
+                w.buf(),
+                x,
+                ids,
+                n_rows,
+                n_matrix,
+                k,
+                m,
+                fault,
+                y,
+            )?;
+        }
         Ok(())
     }
 
@@ -3852,7 +3962,9 @@ impl Q8F32Kernels {
     /// first `n` columns of `x`, `w` a BF16 weight of `rows × k` values in its
     /// words (`k = 2 · w.cols()`): the F32 tile (`Gemm32Kernels::enqueue_f32_tile`)
     /// with the values widened as they are staged, every output bit for bit
-    /// [`Self::enqueue_bf16_gemv`]'s for its row and column. `k` must be a
+    /// `f32_gemv`'s over the widened row (the F32 order), which is
+    /// [`Self::enqueue_bf16_gemv`]'s for its row and column where
+    /// `bf16_vec_walk` does not hold. `k` must be a
     /// positive multiple of the staged line (`crate::gemm::F32_TILE_LINE`)
     /// and `x` 16-byte aligned; another is a named `Shape` error. Asynchronous, allocation-free, capturable.
     pub fn enqueue_bf16_tile(

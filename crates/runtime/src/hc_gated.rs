@@ -428,6 +428,38 @@ pub mod card {
         butterfly(&lanes)
     }
 
+    /// A BF16 row's dot on the vector walk (`bf16_vec_lane_partial_1col`, and each column of
+    /// `bf16_vec_lane_partials` and of the `_vec` gemvs): step `s` of the row's `k / 256` gives
+    /// lane `L` its eight consecutive values `256·s + 8·L + j`, one fused multiply-add each in
+    /// increasing `j`, the steps in increasing `s`, then the butterfly. `w` is the row widened
+    /// (exact in f32); its length is a positive multiple of 256, which the walk needs.
+    ///
+    /// # Panics
+    ///
+    /// When `w.len()` is zero or not a multiple of 256, or `x` is shorter than `w`: the walk is
+    /// undefined there and its device twin is never launched on such a row.
+    #[must_use]
+    pub fn bf16_vec_dot(w: &[f32], x: &[f32]) -> f32 {
+        const STEP: usize = 256;
+        assert!(
+            !w.is_empty() && w.len().is_multiple_of(STEP) && x.len() >= w.len(),
+            "bf16_vec_dot: {} values against {} activations; the vector walk takes a positive \
+             multiple of {STEP}",
+            w.len(),
+            x.len()
+        );
+        let mut lanes = [0.0f32; 32];
+        for (l, acc) in lanes.iter_mut().enumerate() {
+            for step in 0..w.len() / STEP {
+                let at = step * STEP + 8 * l;
+                for j in 0..8 {
+                    *acc = w[at + j].mul_add(x[at + j], *acc);
+                }
+            }
+        }
+        butterfly(&lanes)
+    }
+
     /// `hc_gated_norm`: per stream, thread `t` of [`NORM_THREADS`] sums the
     /// squares of values `t, t + 256, …` by fused multiply-adds, each warp by
     /// the butterfly, the warps in order from warp 0; `r = 1 / √(sum / hidden
@@ -665,6 +697,27 @@ mod tests {
                 mixed: 8 * 2560,
             }
         );
+    }
+
+    /// A row of 1.0 then seven values of half an ulp of 1.0 (2^-24), against all-ones activations.
+    /// The vector walk puts the eight values in lane 0, each add a tie that rounds back to 1.0.
+    /// The F32 walk puts values 1..8 in lanes 1..8: the butterfly's first add into lane 0 is that
+    /// tie, the next two are exact (+2^-23, +2^-22), so it ends on 1 + 3·2^-23.
+    #[test]
+    fn the_vector_walk_gives_a_lane_eight_consecutive_values_and_the_f32_walk_does_not() {
+        let tiny = 2.0f32.powi(-24);
+        let mut w = vec![0.0f32; 256];
+        w[0] = 1.0;
+        w[1..8].fill(tiny);
+        let x = vec![1.0f32; 256];
+        assert_eq!(card::bf16_vec_dot(&w, &x), 1.0);
+        assert_eq!(card::f32_dot(&w, &x), 1.0 + 3.0 * 2.0f32.powi(-23));
+    }
+
+    #[test]
+    #[should_panic(expected = "bf16_vec_dot: 96 values")]
+    fn the_vector_walk_refuses_a_row_off_its_step_by_name() {
+        let _ = card::bf16_vec_dot(&[1.0; 96], &[1.0; 96]);
     }
 
     /// A fixed LCG in `[-1, 1)`, every 61st value ×8.
