@@ -1093,6 +1093,10 @@ pub(crate) const MMA_TILE_ROWS: usize = 16;
 /// lanes' partials of one value sit in 32 banks.
 pub(crate) const MMA_TILE_PITCH: usize = MMA_TILE_ROWS * 8 + 1;
 
+/// One lane's loads of an iteration of [`q4k_mma_tile`]: the header and the two sub-block pairs'
+/// qs words of rows `g` and `g + 8`.
+type Q4kMmaFrag = ([u32; 4], [u32; 4], [u32; 2], [u32; 2], [u32; 2], [u32; 2]);
+
 /// Rows `row0 .. row0 + 16` of a Q4_K tensor against the `m` (2..=8) q8_1 columns on the tensor
 /// cores, each value [`q4k_row_dot`]'s bit for bit, written row-major (`y[r · m + c]`).
 ///
@@ -1150,7 +1154,7 @@ pub(crate) unsafe fn q4k_mma_tile(
     // take this one's.
     let (ra_l, rb_l) = (if oka { ra } else { row0 }, if okb { rb } else { row0 });
     let qs_off = 4 + 4 * s_base + 2 * t;
-    let load = |it: usize| -> ([u32; 4], [u32; 4], [u32; 2], [u32; 2], [u32; 2], [u32; 2]) {
+    let load = |it: usize| -> Q4kMmaFrag {
         let sbp = 4 * it + grp;
         if it >= iters || sbp >= n_sb {
             return ([0; 4], [0; 4], [0; 2], [0; 2], [0; 2], [0; 2]);

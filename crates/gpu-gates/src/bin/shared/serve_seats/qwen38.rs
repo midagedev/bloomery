@@ -564,6 +564,10 @@ use super::drafted::{LOOKUP_ROWS, ParkedDraft, SlotDrafts};
 use super::served::ServedSpark;
 
 #[path = "../dflash2_open.rs"]
+#[allow(
+    dead_code,
+    reason = "the seat opens and reserves the draft; the host embedding decode is the glimmer gate's"
+)]
 mod dflash2_open;
 
 #[path = "../qwen38_place.rs"]

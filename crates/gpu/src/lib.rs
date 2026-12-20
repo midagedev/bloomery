@@ -836,6 +836,12 @@ mod chain_error_tests {
     }
 }
 
+/// The most rows a Q4_K weight has where its two to eight columns take the tensor-core entry
+/// (`q4k_gemv_mma`, 16 rows a block, every value the m-column entry's): [measured, RTX 5090, 8
+/// columns, Glimmer] k and v (256 rows) 7.5 us against the m-column entry's 15.7, q (4,096 rows)
+/// 21.1 against 20.0, the FFN's gate (19,968 rows) 75.7 against 67.7.
+pub const Q4K_MMA_MAX_ROWS: usize = 1024;
+
 /// One 128-value q8_1 block of column `col` of the activation plane based at
 /// `x0`, quantized and stored in the three gemv permutations plus the group
 /// sums and the block scale. The body of `kernels::q3k_quantize_q8_1` — the
@@ -843,12 +849,6 @@ mod chain_error_tests {
 /// kernel that writes q8_1 activations reaches it, so their bytes agree by
 /// construction rather than by inspection.
 ///
-/// The most rows a Q4_K weight has where its two to eight columns take the tensor-core entry
-/// (`q4k_gemv_mma`, 16 rows a block, every value the m-column entry's): [measured, RTX 5090, 8
-/// columns, Glimmer] k and v (256 rows) 7.5 us against the m-column entry's 15.7, q (4,096 rows)
-/// 21.1 against 20.0, the FFN's gate (19,968 rows) 75.7 against 67.7.
-pub const Q4K_MMA_MAX_ROWS: usize = 1024;
-
 /// Lives outside the `#[cuda_module]` for the reason `cores` does: a
 /// device-callable body. It is not in `cores` because its stores need the
 /// module's `DisjointSlice` outputs, which no core takes.

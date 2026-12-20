@@ -45,6 +45,34 @@ use crate::{Session, SessionError};
 
 const WHAT: &str = "dspark";
 
+/// Refused by name when a draft whose layers hold `block_rows` rows of a block and whose head reads `head_rows` of them
+/// cannot propose the widest proposal a target verifying `verify_rows` rows takes: the verify holds no proposal, the
+/// proposal's block is wider than the layers, or the head stops before the proposal's last id (the check
+/// `DsparkBody::propose_as` makes at each proposal).
+fn refuse_proposal(
+    shape: &DsparkShape,
+    verify_rows: usize,
+    block_rows: usize,
+    head_rows: usize,
+) -> Result<(), SessionError> {
+    let width = shape.width(verify_rows);
+    let rows = shape.rows(width);
+    if width == 0 || rows > block_rows {
+        return Err(SessionError::Refused(format!(
+            "{WHAT}: the target verifies {verify_rows} rows, a proposal of {width} ids; its \
+             block of {rows} rows needs 1..={block_rows} (the layers' rows)"
+        )));
+    }
+    let (first, read) = (shape.first_row(), rows.min(head_rows));
+    if first + width > read {
+        return Err(SessionError::Refused(format!(
+            "{WHAT}: the target verifies {verify_rows} rows, a proposal of {width} ids from block \
+             row {first}; the draft's head reads {read} rows"
+        )));
+    }
+    Ok(())
+}
+
 /// A DSpark draft body over `L` on its own card, and the target's context to
 /// hand back.
 pub struct CardDspark<L: DraftLayers> {
@@ -74,10 +102,10 @@ impl<L: DraftLayers> CardDspark<L> {
     /// [`Verify::MAX_ROWS`] rows. `held` is the buffers the load allocated,
     /// counted from the buffers themselves, and `taken` the card's free-bytes
     /// loss around the load. Refused by name when a proposal that fills that
-    /// verify is a
-    /// block wider than the layers hold, or the target's verify holds no
-    /// proposal. `body` is built from `shape`; the target's taps are set at
-    /// the first prompt call.
+    /// verify is a block wider than the layers hold, the target's verify holds
+    /// no proposal, or the body's head reads fewer rows of the block than the
+    /// proposal's last id sits at ([`DsparkBody::head_rows`]). `body` is built
+    /// from `shape`; the target's taps are set at the first prompt call.
     pub fn new<B>(
         body: DsparkBody<L>,
         gpu: Gpu,
@@ -91,16 +119,12 @@ impl<L: DraftLayers> CardDspark<L> {
         B: ChainBody,
         Session<B>: Verify,
     {
-        let verify_rows = <Session<B> as Verify>::MAX_ROWS;
-        let width = shape.width(verify_rows);
-        let rows = shape.rows(width);
-        let block_rows = body.layers().block_rows().min(L::MAX_ROWS);
-        if width == 0 || rows > block_rows {
-            return Err(SessionError::Refused(format!(
-                "{WHAT}: the target verifies {verify_rows} rows, a proposal of {width} ids; its \
-                 block of {rows} rows needs 1..={block_rows} (the layers' rows)"
-            )));
-        }
+        refuse_proposal(
+            &shape,
+            <Session<B> as Verify>::MAX_ROWS,
+            body.layers().block_rows().min(L::MAX_ROWS),
+            body.head_rows(),
+        )?;
         let resident = usize::try_from(held.resident(GRANULE)).map_err(|_| {
             SessionError::Refused(format!("{WHAT}: the draft's resident bytes pass usize"))
         })?;
@@ -434,5 +458,73 @@ impl<L: DraftLayers> CardDspark<L> {
             p.get_mut(..width).ok_or_else(|| room(p_len))?
         };
         Ok(self.on_card(|gpu, body| body.propose_as(gpu, pos, last, width, out, p))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use runtime::dspark::{Context, DraftVocab, DsparkShape, HeadKind};
+
+    use super::refuse_proposal;
+    use crate::SessionError;
+
+    /// A selector draft's geometry (DFlash-2's): `block` rows run whole, row 0 the anchor, the ids drafted from row 1.
+    fn selector(block: usize) -> DsparkShape {
+        DsparkShape {
+            block,
+            row0_drafts: false,
+            taps: vec![1, 2],
+            hidden: 64,
+            context: Context::Fc,
+            vocab: DraftVocab::Full { n: 64 },
+            mask_id: 0,
+            window: None,
+            head: HeadKind::Selector {
+                rank: 256,
+                top_k: 4,
+            },
+        }
+    }
+
+    /// The refusal's text, or `None` where the draft is accepted.
+    fn refused(shape: &DsparkShape, verify: usize, block: usize, head: usize) -> Option<String> {
+        match refuse_proposal(shape, verify, block, head) {
+            Ok(()) => None,
+            Err(SessionError::Refused(why)) => Some(why),
+            Err(other) => panic!("a refusal by name, got {other:?}"),
+        }
+    }
+
+    /// A target that verifies 8 rows takes a proposal of 7 ids from block row 1, so the head must read all 8 rows
+    /// of the block: a head built for fewer is refused at construction, naming the rows it reads, where the first
+    /// proposal used to be the one that refused.
+    #[test]
+    fn a_head_that_stops_before_the_proposals_last_id_is_refused_at_construction() {
+        let shape = selector(8);
+        assert_eq!(refused(&shape, 8, 8, 8), None);
+        assert_eq!(
+            refused(&shape, 8, 16, 16),
+            None,
+            "head rows past the block's"
+        );
+        for head in [7, 4, 1] {
+            let why = refused(&shape, 8, 8, head).unwrap_or_else(|| panic!("head rows {head}"));
+            assert!(
+                why.contains("a proposal of 7 ids from block row 1")
+                    && why.contains(&format!("the draft's head reads {head} rows")),
+                "head rows {head}: {why}"
+            );
+        }
+    }
+
+    /// The two checks `CardDspark::new` made before stay: a verify with no room for an id, and a block wider than the
+    /// layers hold, each refused by name.
+    #[test]
+    fn the_layers_rows_and_the_verifys_room_are_still_refused() {
+        let shape = selector(8);
+        let why = refused(&shape, 1, 8, 8).expect("a verify of one row holds no proposal");
+        assert!(why.contains("a proposal of 0 ids"), "{why}");
+        let why = refused(&shape, 8, 4, 4).expect("a block of 8 rows on layers of 4");
+        assert!(why.contains("needs 1..=4"), "{why}");
     }
 }

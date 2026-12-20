@@ -1472,9 +1472,9 @@ mod nvfp4_kernels {
         );
         let block = thread::blockIdx_x() as usize;
         let cols = (m as usize, n_sb as usize, iters as usize);
-        // The tensor this block runs and its first row: block-uniform. SAFETY (each arm): the launch
-        // contract is mma_tile's for the tensor the arm names; every thread of the block takes the
-        // same arm with the same row0.
+        // The tensor this block runs and its first row: block-uniform.
+        // SAFETY: the launch contract is mma_tile's for the tensor each arm names; every thread of
+        // the block takes the same arm with the same row0.
         unsafe {
             if block < b0 {
                 mma_tile(

@@ -2836,11 +2836,12 @@ gate-models:
     ./tools/box.sh 'bash tools/gate.sh -p bloomery-models --lib --test head_coverage -- --nocapture'
 
 # The session crate's host tests (crates/app, a device-linked crate, so cargo oxide test): a fault
-# read at a step, a group end or a call end is one SessionError::Fault. They open no card (host group).
+# read at a step, a group end or a call end is one SessionError::Fault; with the `dspark` feature, the draft's
+# construction refusals (`app::dspark`'s tests). They open no card (host group).
 [group('canary')]
 [group('host')]
 gate-app:
-    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-app --release --lib'
+    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-app --features dspark --release --lib'
 
 # The Qwen planner's host-only default-context refusal and fit contract. Opens no card.
 [group('host')]

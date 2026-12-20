@@ -1122,8 +1122,8 @@ pub struct Scratch {
     route: GemmRoute,
     /// The rows the dense route was last written for ([`Binding::enqueue_qkv`]); 0 before.
     routed: usize,
-    /// The narrow arm: the q8_1 columns the gemv reads at up to [`BY_NAME_COLS`] rows, held by a scratch whose
-    /// layers have a projection with a gemv ([`Scratch::set_narrow`]).
+    /// The narrow arm: the q8_1 columns the gemv reads, held by a scratch whose layers have a projection with a gemv, of
+    /// one column by [`Scratch::new`]'s and of up to [`BY_NAME_COLS`] by [`Scratch::new_columns`]'s ([`Scratch::set_narrow`]).
     narrow: Option<Narrow>,
     /// [`Scratch::set_narrow`]'s switch.
     narrow_off: bool,
@@ -1210,7 +1210,17 @@ struct Layout {
     narrow: usize,
 }
 
-fn layout(bindings: &[Binding], rows: usize) -> Result<Layout, GpuError> {
+/// How many rows of walk a scratch's gemv arm serves: what a scratch's caller asks for, and what its plan counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    /// The step's: a scratch of one row holds the arm for its one-row walk, a scratch of more rows none. The plans of the
+    /// families that build their scratches this way count no arm term of a scratch of more than one row.
+    Step,
+    /// Up to the scratch's rows or [`BY_NAME_COLS`], whichever is fewer ([`Scratch::new_columns`]).
+    Columns,
+}
+
+fn layout(bindings: &[Binding], rows: usize, arm: Arm) -> Result<Layout, GpuError> {
     let first = bindings
         .first()
         .ok_or_else(|| GpuError::shape(WHAT, "at least one binding required"))?;
@@ -1241,13 +1251,15 @@ fn layout(bindings: &[Binding], rows: usize) -> Result<Layout, GpuError> {
     let (input, output) = (input.without_native(), output.without_native());
     // The gemv arm's precondition: a layer with a projection that has a gemv, and widths of whole q8_1 super-blocks (a
     // `Q8Act` column takes no other). A scratch that fails one runs the wide arm at every projection, whatever `set_narrow`
-    // says, and `Scratch::narrow_held` reads which; one that meets it holds the columns of walks of up to its rows or
-    // `BY_NAME_COLS`, whichever is fewer.
+    // says, and `Scratch::narrow_held` reads which; one that meets it holds the columns `arm` names.
     let narrow = if first.hidden.is_multiple_of(Q8ACT_SB)
         && (first.heads * HEAD).is_multiple_of(Q8ACT_SB)
         && bindings.iter().any(Binding::has_gemv)
     {
-        rows.min(BY_NAME_COLS)
+        match arm {
+            Arm::Step => usize::from(rows == 1),
+            Arm::Columns => rows.min(BY_NAME_COLS),
+        }
     } else {
         0
     };
@@ -1264,7 +1276,21 @@ fn layout(bindings: &[Binding], rows: usize) -> Result<Layout, GpuError> {
 }
 
 impl Scratch {
+    /// A scratch of `rows` rows whose gemv arm serves the step's one-row walk: held by a scratch of one row, by none of more
+    /// ([`Scratch::narrow_held`]), whose walks all run the wide arm. A plan of such a scratch counts no arm term past one
+    /// row ([`Scratch::planned_bytes`]).
     pub fn new(gpu: &Gpu, bindings: &[Binding], rows: usize) -> Result<Self, GpuError> {
+        Self::build(gpu, bindings, rows, Arm::Step)
+    }
+
+    /// A scratch of `rows` rows whose gemv arm serves walks of up to `rows` or [`BY_NAME_COLS`] rows, whichever is fewer
+    /// ([`Scratch::narrow_cols`]): a verify pass's walk of two to eight rows reads each weight once on the gemv. The
+    /// arm's forms and staging are bytes a plan counts by [`Scratch::planned_bytes_columns`].
+    pub fn new_columns(gpu: &Gpu, bindings: &[Binding], rows: usize) -> Result<Self, GpuError> {
+        Self::build(gpu, bindings, rows, Arm::Columns)
+    }
+
+    fn build(gpu: &Gpu, bindings: &[Binding], rows: usize, arm: Arm) -> Result<Self, GpuError> {
         let Layout {
             hidden,
             heads,
@@ -1274,8 +1300,8 @@ impl Scratch {
             output,
             gate,
             narrow,
-        } = layout(bindings, rows)?;
-        let _ = Self::planned_bytes(bindings, rows)?;
+        } = layout(bindings, rows, arm)?;
+        let _ = Self::planned(bindings, rows, arm)?;
         let stream = gpu.stream();
         let wide = |n: bool| -> Result<Option<DeviceBuffer<f32>>, GpuError> {
             Ok(if n {
@@ -1314,9 +1340,9 @@ impl Scratch {
         })
     }
 
-    /// Whether the projections of a walk of up to [`BY_NAME_COLS`] rows run the gemv: on by default where a layer has
-    /// a projection with one ([`Projection::has_gemv`]), off after `set_narrow(false)`. A walk of more rows runs the wide
-    /// arm. Each gemv column is the one-row walk's launch on that row bit for bit, so a walk of up to eight rows is that
+    /// Whether the projections of a walk of up to [`Scratch::narrow_cols`] rows run the gemv: on by default where a layer
+    /// has a projection with one ([`Projection::has_gemv`]), off after `set_narrow(false)`. A walk of more rows runs the
+    /// wide arm. Each gemv column is the one-row walk's launch on that row bit for bit, so a walk of up to eight rows is that
     /// many one-row steps; the wide arm reads the q8 blocks of 32 an NVFP4 site's GEMM quantizes and the gemv the q8_1
     /// blocks of 128, so a walk of the other arm differs by the activation's rounding (a gate holds the two within a band,
     /// and the rows of a pass to the wide arm's steps bit for bit).
@@ -1327,14 +1353,15 @@ impl Scratch {
     /// Whether the scratch holds the gemv arm at all ([`layout`]'s precondition): `false` for a scratch of layers with
     /// no projection that has a gemv, or of a width that is no whole number of q8_1 super-blocks, which runs the wide arm
     /// at every projection whatever [`Scratch::set_narrow`] says. A scratch that holds it runs the gemv for walks of up
-    /// to its rows or [`BY_NAME_COLS`], whichever is fewer ([`Scratch::narrow_cols`]).
+    /// to [`Scratch::narrow_cols`] rows.
     #[must_use]
     pub fn narrow_held(&self) -> bool {
         self.narrow.is_some()
     }
 
-    /// The most rows a walk takes the gemv arm at: the scratch's rows or [`BY_NAME_COLS`], whichever is fewer; 0 where
-    /// the scratch holds no arm ([`Scratch::narrow_held`]).
+    /// The most rows a walk takes the gemv arm at: one for [`Scratch::new`]'s scratch of one row, the scratch's rows or
+    /// [`BY_NAME_COLS`], whichever is fewer, for [`Scratch::new_columns`]'s; 0 where the scratch holds no arm
+    /// ([`Scratch::narrow_held`]).
     #[must_use]
     pub fn narrow_cols(&self) -> usize {
         self.narrow.as_ref().map_or(0, Narrow::cols)
@@ -1397,8 +1424,18 @@ impl Scratch {
     pub fn delta(&self) -> &DeviceBuffer<f32> {
         &self.delta
     }
-    /// Exact device allocation, including typed activation forms and the dense route table.
+    /// Exact device allocation of [`Scratch::new`]'s scratch, including typed activation forms and the dense route table.
     pub fn planned_bytes(bindings: &[Binding], rows: usize) -> Result<usize, GpuError> {
+        Self::planned(bindings, rows, Arm::Step)
+    }
+
+    /// Exact device allocation of [`Scratch::new_columns`]'s scratch: [`Scratch::planned_bytes`] and the gemv arm's forms
+    /// and staging at `rows` or [`BY_NAME_COLS`] columns.
+    pub fn planned_bytes_columns(bindings: &[Binding], rows: usize) -> Result<usize, GpuError> {
+        Self::planned(bindings, rows, Arm::Columns)
+    }
+
+    fn planned(bindings: &[Binding], rows: usize, arm: Arm) -> Result<usize, GpuError> {
         let Layout {
             hidden,
             heads,
@@ -1408,7 +1445,7 @@ impl Scratch {
             output,
             gate,
             narrow,
-        } = layout(bindings, rows)?;
+        } = layout(bindings, rows, arm)?;
         let shape = Head128Scratch {
             hidden: hidden as u64,
             query: (heads * HEAD) as u64,
@@ -1793,11 +1830,27 @@ mod tests {
         // One row (the step), three (a verify's walk on the gemv) and nine (past the gemv's eight columns: the wide arm).
         for m in [1usize, 3, BY_NAME_COLS + 1] {
             let gemv = m <= BY_NAME_COLS;
-            let mut s = Scratch::new(&gpu, std::slice::from_ref(&binding), m).expect("a scratch");
+            let one = std::slice::from_ref(&binding);
+            // `Scratch::new` holds the arm for the one-row walk alone, and the plan counts no more: a scratch of more
+            // rows runs the wide arm at every walk, bytes and rounding as before the columns arm existed. Mutant:
+            // `Scratch::new` building the columns arm.
+            let step = Scratch::new(&gpu, one, m).expect("a step scratch");
+            assert_eq!(
+                (step.narrow_held(), step.narrow_cols()),
+                (m == 1, usize::from(m == 1)),
+                "m {m}: `Scratch::new`'s arm is the one-row walk's"
+            );
+            assert_eq!(
+                Scratch::planned_bytes(one, m).expect("the step plan"),
+                step.bytes(),
+                "m {m}: the step scratch's plan against its bytes"
+            );
+            drop(step);
+            let mut s = Scratch::new_columns(&gpu, one, m).expect("a scratch");
             // The plan counts every byte the scratch holds, the gemv arm's columns among them (the forms of 1 to
             // `min(m, 8)` columns and the staging: `Head128Scratch::narrow_bytes`).
             assert_eq!(
-                Scratch::planned_bytes(std::slice::from_ref(&binding), m).expect("the plan"),
+                Scratch::planned_bytes_columns(one, m).expect("the plan"),
                 s.bytes(),
                 "m {m}: the plan's bytes against the scratch's"
             );
