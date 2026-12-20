@@ -1,10 +1,44 @@
 # Numbers
 
-The README's [Status](../README.md#status-0410) shows the headline numbers across RTX 5090, DGX Spark, and Apple Silicon. This page holds every
+The README's [Status](../README.md#status-0411) shows the headline numbers across RTX 5090, DGX Spark, and Apple Silicon. This page holds every
 other record, detailed corpus breakdowns, and release-specific A/B sittings. Every number here is a release check or a sitting of the runners in `tools/ref/`, with its machine and conditions.
 The reference engines' rows are on
 [rig-log's bench page](https://github.com/midagedev/rig-log/blob/main/docs/bloomery-bench.md) with their flags,
 measured in the same sitting as ours (the Mac's in [its own log](https://github.com/midagedev/rig-log/blob/main/log/2026-10-25.md#mac-m4pro-xeng)). Conditions: [`performance.md`](performance.md#conditions-of-the-numbers).
+
+## 0.4.11 additions — RTX 5090 32 GB & DGX Spark GB10
+
+### Muse Glimmer 1.5 30B DFlash-2 same-lease A/B on one RTX 5090 32 GB (`docs/cards/glimmer-perf-5090.card`)
+
+Same workstation (`ws`, RTX 5090 32 GB 600 W, `sm_120a`, driver `615.71.09`, CUDA `13.3.73`), `n=512`, greedy, 2 runs/cell with alternating arm order (`NEW`/`BASE` vs `BASE`/`NEW`), `gpu-apps: []` pre & post, 0 PTX spills across all 11 new kernels (`tools/ref/ptx-shapes/sm_120a-cc12.0.tsv`). `muse-inference 0.1.0rc6` row is from the same workstation under the same conditions (`0.4.10` record). Served verify matches plain greedy with `served_near_twin` median cosine **0.999982–0.999990**, argmax **63–64/64** (`64/64` on every Q4_K prompt), and `dflash2_head` distance **1.46e-4–2.57e-4**.
+
+| Target + drafter | Engine | DFlash-2 mean (tok/s) | Prose | Code | Agentic | Code `T_round` (draft + verify) | vs 0.4.10 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `NVFP4` + `NVFP4` assistant | **bloomery 0.4.11** | **260.8** | 191.4 | **288.1** | **302.9** | **13.52 ms** *(2.13 + 11.36)* | **+7.8 %** *(+9.4 % vs `muse-inference`)* |
+| `NVFP4` + `NVFP4` assistant | bloomery 0.4.10 *(same lease)* | 242.0 | 173.4 | 274.7 | 277.9 | 14.62 ms *(2.81 + 11.78)* | — |
+| `NVFP4` + `NVFP4` assistant | `muse-inference 0.1.0rc6` | 238.5 | **191.6** | 279.8 | 244.0 | 14.49 ms | — |
+| `Q4_K` GGUF + `NVFP4` assistant | **bloomery 0.4.11** | **231.3** | **162.6** | **262.1** | **269.2** | **15.25 ms** *(2.14 + 13.07)* | **+42.7 %** |
+| `Q4_K` GGUF + `NVFP4` assistant | bloomery 0.4.10 *(same lease)* | 162.0 | 116.1 | 186.4 | 183.6 | 22.46 ms *(2.75 + 19.55)* | — |
+| `Q4_K` GGUF + `Q8_0` assistant | **bloomery 0.4.11** | **222.0** | **165.8** | **252.2** | **247.9** | **16.12 ms** *(3.08 + 13.06)* | **+53.0 %** |
+| `Q4_K` GGUF + `Q8_0` assistant | bloomery 0.4.10 *(same lease)* | 145.1 | 101.5 | 172.6 | 161.2 | 25.29 ms *(5.86 + 19.33)* | — |
+
+### Nemotron Cascade 3 30B-A3B same-lease A/B on one RTX 5090 32 GB (`docs/cards/cascade3-perf-5090.card`)
+
+Same workstation (`ws`, RTX 5090 32 GB 600 W, `sm_120a`, driver `615.71.09`), `n=256`, depth `128`, `ctx=4096`, greedy, `ignore_eos=true`, `cache_prompt=false`, 3 paired rotated rounds, 100 % bit-exact output parity (`1470/1470` plain, `1429/1429` dense8), 0 PTX spills across all 11 new kernels.
+
+| Quant | bloomery 0.4.11 (tok/s) | bloomery 0.4.10 (tok/s) | `llama.cpp` (tok/s) | vs 0.4.10 | vs `llama.cpp` |
+|---|---:|---:|---:|---:|---:|
+| **Plain `Q4_K_M`** | **431.12** | 376.00 | 378.34 | **+14.66 %** *(±1.27 %)* | **+13.95 %** *(±1.18 %)* |
+| **`Q4_K_M` dense8** | **387.75** | 343.56 | 335.02 | **+12.86 %** *(±1.94 %)* | **+15.74 %** *(±1.38 %)* |
+
+### DGX Spark (GB10 128 GB, `sm_121a`, driver `580.178.04`, lease)
+
+Separate machine (`spark`, 273 GB/s unified LPDDR5X, `oxart-pack` cubins with `ulea-scan suspects=0`, `gpu-apps: []` pre & post).
+
+- **Muse Glimmer 1.5 30B `NVFP4` + `NVFP4` assistant (`docs/cards/glimmer-perf-spark.card`, `n=256`, greedy, 2 runs/cell):**
+  - **Mean:** **43.6 tok/s** drafted vs **14.3 tok/s** plain (**3.06×**) — Prose **33.2** (`T_round 87.46 ms`), Code **53.8** (`T_round 87.74 ms`, `draft 12.97 + verify 74.84 ms`, **3.78×** plain), Agentic **43.9** (`T_round 89.30 ms`). `served_near_twin` cosine **0.999984–0.999990**, argmax **63–64/64**.
+- **Nemotron Cascade 3 30B-A3B `Q4_K_M` dense8 (`docs/cards/cascade3-perf-spark.card`, `n=256`, depth `128`, `ctx=4096`, 3 paired rounds):**
+  - **bloomery 0.4.11:** **64.10 tok/s** (**+2.40 %** ±2.51 % vs `0.4.10` `62.60`, vs `llama.cpp` `65.13`; `1429/1429` bit-exact; 100 % LPDDR5X bandwidth-bound at `196.3 GB/s`).
 
 ## 0.4.10 additions — RTX 5090 32 GB & DGX Spark GB10 (2bd7f31c96fb)
 

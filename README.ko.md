@@ -14,11 +14,11 @@
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
   <a href="#빠른-시작">빠른 시작</a> ·
-  <a href="#현황-및-벤치마크-0410">벤치마크</a> ·
+  <a href="#현황-및-벤치마크-0411">벤치마크</a> ·
   <a href="#지원-모델">지원 모델</a> ·
   <a href="#설치">설치</a> ·
   <a href="#문서">문서</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.10">v0.4.10</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.11">v0.4.11</a>
 </p>
 
 ---
@@ -65,34 +65,35 @@ bloomery-serve --recommend --json
 ## 왜 bloomery인가?
 
 - **VRAM과 RAM을 넘는 초대형 MoE도 한 대로.** MoE 전문가를 GPU·호스트 RAM·NVMe에 자동 배치하고, 실행 중 자주 호출되는 전문가를 실시간으로 GPU에 승격합니다(Adaptive Residency). RTX 5090 1장 + RAM에서 `DeepSeek-V4.1-Flash` **68.8 tok/s**, `Qwen3.8-Flash-Next` **118.8 tok/s**를 냅니다.
-- **단일 GPU 모델은 공식·기준 엔진보다 빠릅니다.** RTX 5090에서 **Muse Glimmer 1.5**는 DFlash-2 투기 디코딩 **242.3 tok/s**(일반 **95.6**)로 Meta의 `muse-inference`(**238.5** / **91.6**)를 앞서며, **Qwen4-35B-A3B**는 `llama.cpp` 대비 prefill **+40.9 %**·decode **+19.7 %**(드래프트 최대 **588 tok/s**), **Cascade-3**는 5090 **342.4 tok/s** 및 DGX Spark pp4k **4,456 tok/s**(`llama.cpp` 기본 대비 **1.96배**)를 기록합니다.
+- **단일 GPU 모델은 공식·기준 엔진보다 빠릅니다.** RTX 5090에서 **Muse Glimmer 1.5**는 DFlash-2 평균 **260.8 tok/s**(Agentic **302.9** / Code **288.1** / Prose **191.4**)로 Meta의 `muse-inference`(**238.5**)를 **+9.4 %** 앞서며 Q4_K GGUF도 **231.3 tok/s**(**+42.7 %**)까지 올라갔습니다. **Nemotron Cascade 3**는 일반 `Q4_K_M` **431.1 tok/s**(`llama.cpp` 378.3 대비 **+14.0 %**) · dense8 **387.8 tok/s**(`llama.cpp` 335.0 대비 **+15.7 %**), **Qwen4-35B-A3B**는 `llama.cpp` 대비 prefill **+40.9 %** · decode **+19.7 %**(드래프트 **588 tok/s**)를 기록합니다.
 - **변환 없이 받은 체크포인트 그대로 실행.** GGUF, NVIDIA NVFP4 / MXFP4 safetensors 폴더, Apple MLX 4-bit 폴더를 변환 없이 바로 엽니다. 비전 프로젝터(`mmproj`)와 투기 드래프트 파일도 자동 탐지합니다.
 - **코딩 에이전트와 깔끔한 한국어를 위한 설계.** OpenAI·Anthropic 드롭인 API, 요청이 바뀌어도 유지되는 RAM 프롬프트 캐시, 디코드 시점 한국어 스크립트 가드(`--output-lang ko`, `Qwen4-35B-A3B` 한자·가나 혼입 `7/10 → 0/10`), 그리고 Rust CUDA(`cuda-oxide`)·Metal 커널과 명시적 오류 보고로 조용한 출력 깨짐을 막습니다.
 
 ---
 
-## 현황 및 벤치마크 (0.4.10)
+## 현황 및 벤치마크 (0.4.11)
 
-**[v0.4.10](https://github.com/midagedev/bloomery/releases/tag/v0.4.10) 주요 변경:**
-- **Muse Glimmer 1.5 30B (`--model glimmer`):** NVFP4 폴더 및 Q4_K 첫날 지원 + DFlash-2(`BLOOMERY_DRAFT=dspark`)·lookup 투기 디코딩 연결 — RTX 5090 평균 **242.3 tok/s**(`muse-inference` 238.5 추월).
-- **Nemotron-Labs-Cascade-3-30B-A3B:** `Q4_K_M`/dense8 네이티브 서빙(RTX 5090 **342.4 tok/s**, DGX Spark **62.1 tok/s** · pp4k **4,456 tok/s**), Mamba-2 prefix 체크포인트, 도구 호출 강제 텍스트 prefix 수정(판정 **4 ms → 0.04 ms**, `#1400`).
-- **서버 안정성:** 비스트리밍 클라이언트 연결 종료 시 즉시 취소(`#1393`), 4차원 GGUF·MLX MXFP8 로더 수정, Jinja `lstrip_blocks` 지원.
+**[v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11) 주요 변경:**
+- **Muse Glimmer 1.5 30B DFlash-2 커널 융합 및 가속 (RTX 5090 & DGX Spark):** 벡터화 `gated_join_rms_bf16`, `attn_out_gate_sigmoid_bf16`, row-major `nvfp4_w4a16_rm` / `q4k_w4a16_rm`, 융합 `gate_up_act_bf16`, 그룹 분할 FP32 스케일 `q4k_w4a16`, 제로 `i2f` 코얼레스 `q8_0_w8a16` 커널(전원 PTX 스필 0)을 적용해 RTX 5090 NVFP4 평균 `242.0` → **260.8 tok/s**(**+7.8 %**, `muse-inference` 238.5 대비 **+9.4 %**, Agentic **302.9**), Q4_K + NVFP4 `162.0` → **231.3 tok/s**(**+42.7 %**), Q4_K + Q8_0 GGUF `145.1` → **222.0 tok/s**(**+53.0 %**), DGX Spark GB10 NVFP4 DFlash-2 평균 **43.6 tok/s**(Code **53.8**, 일반 대비 **3.06배**)를 달성했습니다.
+- **Nemotron Cascade 3 30B-A3B 디코드 가속 (비트 일치):** `mamba2_step` 상태 로드 호이스팅 및 단일 스레드 펜스·티켓, 2-warp `q5_0`/`q8_0` GEMV, QKV trio/pair 융합, 잔차 합·`relu_sqr`·`weighted_sum_add2` 융합, Prequant col-0 재사용, 라우터 선행 병렬 분기 적용 — RTX 5090 일반 `Q4_K_M` `376.0` → **431.1 tok/s**(`0.4.10` 대비 **+14.7 %**, `llama.cpp` 378.3 대비 **+14.0 %**), dense8 `343.6` → **387.8 tok/s**(`0.4.10` 대비 **+12.9 %**, `llama.cpp` 335.0 대비 **+15.7 %**), DGX Spark GB10 dense8 **64.1 tok/s**(**+2.4 %**, 100 % 비트 일치).
 
 ### 대표 벤치마크
 
-대표 머신 실측 처리량(**tok/s**, `tools/ref/` 리스 측정 및 기여자 검증 기록). 코퍼스별 전체 표와 상세 조건·A/B 검증은 [`docs/numbers.md`](docs/numbers.md)와 [`docs/performance.md`](docs/performance.md)에 있습니다.
+대표 머신 실측 처리량(**tok/s**, `tools/ref/` 리스 측정 및 기여자 검증 기록). 코퍼스별 전체 표와 예측 카드·동일 리스 A/B 검증은 [`docs/numbers.md`](docs/numbers.md)와 [`docs/performance.md`](docs/performance.md)에 있습니다.
 
 | 머신 | 모델 | 배치 | Prefill (4k) | Decode (tok/s) |
 |---|---|---|---:|---:|
-| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(0.4.10)* | 전체 GPU | 3,384 | **95.6** 일반 / **242.3** *(DFlash-2, `muse-inference` 238.5 대비 우위)* |
-| **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.10)* | 전체 GPU | **20,713** | **342.4** *(@ 512)* / **339.8** *(@ 4,096)* |
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | 전체 GPU | 3,384 | 95.6 일반 / **260.8** *(DFlash-2, `muse-inference` 238.5 대비 +9.4 %)* |
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `Q4_K` GGUF *(0.4.11)* | 전체 GPU | 2,769 | 89.1 일반 / **231.3** *(NVFP4 드래프트, +42.7 %)* / **222.0** *(Q8_0 드래프트, +53.0 %)* |
+| **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | 전체 GPU | **20,713** | **431.1** 일반 *(`llama.cpp` 대비 +14.0 %)* / **387.8** dense8 *(+15.7 %)* |
 | **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | 전체 GPU | **15,428–15,628** | 267 일반 / **588** *(DFlash-2, `llama.cpp` 대비 pp +40.9 %)* |
 | **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` 폴더 | GPU + CPU | 1,870 | **108.0** 일반 / **131.8** *(MTP CLI)* |
 | **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | GPU + CPU | 1,739 | **110.5** *(@ 512)* / **118.8** *(@ 4,096)* |
 | **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 | GPU + CPU | 494 | **68.8** *(@ 512)* / **51.1** *(@ 4,096)* |
-| **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.10)* | 전체 GPU | **4,456** | **62.1** *(@ 0)* / **61.4** *(@ 4k, `llama.cpp` 대비 pp 1.96배)* |
+| **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | 전체 GPU | **4,456** | **64.1** *(@ 128, `0.4.10` 대비 +2.4 %, `llama.cpp` 대비 pp 1.96배)* |
+| **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | 전체 GPU | 550 | 14.3 일반 / **43.6** *(DFlash-2 평균, Code **53.8**, 3.06배)* |
 | **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` 폴더 | 전체 GPU | 4,006 *(pp2k)* | 61.0 일반 / **153.9** *(DFlash-2)* |
-| **DGX Spark GB10** | **Mistral 5 Nano** / **Glimmer 1.5** *(0.4.10)* | 전체 GPU | 851 / 550 | **25.9** / **14.4** *(@ 0)* |
+| **DGX Spark GB10** | **Mistral 5 Nano** `MXFP4` 폴더 | 전체 GPU | 851 | **25.9** *(@ 0)* / **25.7** *(@ 4k)* |
 | **Apple Silicon** | **Qwen3.6-35B-A3B** *(Metal)* | 통합 메모리 | 1,077 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **101.2** *(M4 Pro MLX)* / **211–212** *(M5 Ultra)* |
 
 ---
@@ -128,7 +129,7 @@ bloomery-quantize --help   # docs/quantize.md 참고
 
 ## 설치
 
-미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.10](https://github.com/midagedev/bloomery/releases/tag/v0.4.10))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 | 가이드 |
 |---|---|---|---|
@@ -146,7 +147,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 권장)
-tar -xzf bloomery-0.4.10-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.10-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.11-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.11-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 

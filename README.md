@@ -14,11 +14,11 @@
   <b>English</b> · <a href="README.ko.md">한국어</a>
   &nbsp;|&nbsp;
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#status-0410">Benchmarks</a> ·
+  <a href="#status-0411">Benchmarks</a> ·
   <a href="#models">Models</a> ·
   <a href="#install">Install</a> ·
   <a href="#docs">Docs</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.10">v0.4.10</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.11">v0.4.11</a>
 </p>
 
 ---
@@ -65,34 +65,35 @@ bloomery-serve --recommend --json
 ## Why bloomery?
 
 - **Run models larger than your VRAM (and RAM).** Routed MoE experts automatically tier across GPU, host RAM, and NVMe — while live adaptive residency promotes hot experts onto your GPU on the fly (`DeepSeek-V4.1-Flash` **68.8 tok/s**, `Qwen3.8-Flash-Next` **118.8 tok/s** on 1× RTX 5090 + RAM).
-- **Beat reference engines on whole-card models.** On RTX 5090, **Muse Glimmer 1.5** hits **242.3 tok/s** with DFlash-2 (**95.6** plain), faster than Meta's `muse-inference` (**238.5** / **91.6**); **Qwen4-35B-A3B** reaches **588 tok/s** drafted (**+40.9 %** prefill / **+19.7 %** decode vs `llama.cpp`); **Cascade-3** runs **342.4 tok/s** on 5090 and **4,456 tok/s** pp4k on DGX Spark (**1.96×** vs `llama.cpp` default).
+- **Beat reference engines on whole-card models.** On RTX 5090, **Muse Glimmer 1.5** hits **260.8 tok/s** mean with DFlash-2 (**302.9** agentic / **288.1** code / **191.4** prose), **+9.4 %** faster than Meta's `muse-inference` (**238.5**), while Q4_K GGUF jumps to **231.3 tok/s** (**+42.7 %** vs 0.4.10); **Nemotron Cascade 3** hits **431.1 tok/s** plain (**+14.0 %** vs `llama.cpp` 378.3) and **387.8 tok/s** dense8 (**+15.7 %** vs `llama.cpp` 335.0); **Qwen4-35B-A3B** reaches **588 tok/s** drafted (**+40.9 %** prefill / **+19.7 %** decode vs `llama.cpp`).
 - **Load checkpoints as downloaded — zero conversion.** Open GGUF, NVIDIA NVFP4 / MXFP4 safetensors folders, and Apple MLX 4-bit folders directly in place. Vision projectors (`mmproj`) and speculative drafts are discovered automatically.
 - **Built for real coding agents & clean Korean.** Drop-in OpenAI/Anthropic HTTP APIs, persistent host-RAM prompt cache across turns, `--output-lang ko` decode-time script guard (`7/10 → 0/10` stray Hanja/kana leaks on `Qwen4-35B-A3B`), and pure-Rust CUDA (`cuda-oxide`) + Metal kernels with explicit trust tiers and zero silent corruption.
 
 ---
 
-## Status (0.4.10)
+## Status (0.4.11)
 
-**What's new in [v0.4.10](https://github.com/midagedev/bloomery/releases/tag/v0.4.10):**
-- **Muse Glimmer 1.5 30B (`--model glimmer`):** Day-one NVFP4 folder & Q4_K support with DFlash-2 (`BLOOMERY_DRAFT=dspark`) and lookup speculative decoding — **242.3 tok/s** mean on RTX 5090 (vs `muse-inference` 238.5).
-- **Nemotron-Labs-Cascade-3-30B-A3B:** Native `Q4_K_M` / dense8 serving (**342.4 tok/s** on 5090, **62.1 tok/s** & **4,456 tok/s** pp4k on DGX Spark), Mamba-2 prefix checkpoints, and constrained tool-prefix fix (**4 ms → 0.04 ms/decision**, `#1400`).
-- **Server reliability:** Immediate cancel on non-streamed client disconnect (`#1393`), 4-dim GGUF & MLX MXFP8 reader fixes, and Jinja `lstrip_blocks`.
+**What's new in [v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11):**
+- **Muse Glimmer 1.5 30B DFlash-2 kernel fusion (RTX 5090 & DGX Spark):** Fused `gated_join_rms_bf16` (vectorized `F32x4`), `attn_out_gate_sigmoid_bf16`, row-major `nvfp4_w4a16_rm` / `q4k_w4a16_rm`, fused `gate_up_act_bf16`, group-split FP32-scale `q4k_w4a16`, and zero-`i2f` coalesced `q8_0_w8a16` (all 0 PTX spills) — lifting RTX 5090 NVFP4 mean from `242.0` to **260.8 tok/s** (**+7.8 %**, **+9.4 %** over `muse-inference` 238.5; agentic **302.9**), Q4_K + NVFP4 from `162.0` to **231.3 tok/s** (**+42.7 %**), Q4_K + Q8_0 GGUF from `145.1` to **222.0 tok/s** (**+53.0 %**), and DGX Spark GB10 NVFP4 DFlash-2 to **43.6 tok/s** mean (**53.8** code, **3.06×** plain).
+- **Nemotron Cascade 3 30B-A3B decode acceleration (bit-exact):** `mamba2_step` hoisted state loads + single-thread fence/ticket, 2-warp `q5_0`/`q8_0` GEMV, fused QKV trio/pair, fused residual-add / `relu_sqr` / `weighted_sum_add2`, Prequant column-0 reuse, and router-first concurrent branch fork — lifting RTX 5090 plain `Q4_K_M` from `376.0` to **431.1 tok/s** (**+14.7 %** vs 0.4.10, **+14.0 %** vs `llama.cpp` 378.3) and dense8 from `343.6` to **387.8 tok/s** (**+12.9 %** vs 0.4.10, **+15.7 %** vs `llama.cpp` 335.0), and DGX Spark GB10 dense8 to **64.1 tok/s** (**+2.4 %**, 100 % bit-exact).
 
 ### Headline Benchmarks
 
-Measured throughput in **tok/s** across representative machines (lease-guarded `tools/ref/` runs or contributor evidence). Full tables, corpus splits, and A/B proofs live in [`docs/numbers.md`](docs/numbers.md) and [`docs/performance.md`](docs/performance.md).
+Measured throughput in **tok/s** across representative machines (lease-guarded `tools/ref/` runs or contributor evidence; RTX 5090, DGX Spark, and Apple Silicon measured independently). Full corpus splits, cards, and same-lease A/B proofs live in [`docs/numbers.md`](docs/numbers.md) and [`docs/performance.md`](docs/performance.md).
 
 | Machine | Model | Placement | Prefill (4k) | Decode (tok/s) |
 |---|---|---|---:|---:|
-| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(0.4.10)* | Whole card | 3,384 | **95.6** plain / **242.3** *(DFlash-2 vs `muse-inference` 238.5)* |
-| **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.10)* | Whole card | **20,713** | **342.4** *(@ 512)* / **339.8** *(@ 4,096)* |
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | Whole card | 3,384 | 95.6 plain / **260.8** *(DFlash-2; +9.4 % vs `muse-inference` 238.5)* |
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `Q4_K` GGUF *(0.4.11)* | Whole card | 2,769 | 89.1 plain / **231.3** *(NVFP4 draft, +42.7 %)* / **222.0** *(Q8_0 draft, +53.0 %)* |
+| **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | Whole card | **20,713** | **431.1** plain *(+14.0 % vs `llama.cpp`)* / **387.8** dense8 *(+15.7 %)* |
 | **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **15,428–15,628** | 267 plain / **588** *(DFlash-2; +40.9 % pp vs `llama.cpp`)* |
 | **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` folder | Card + CPU | 1,870 | **108.0** plain / **131.8** *(MTP CLI)* |
 | **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,739 | **110.5** *(@ 512)* / **118.8** *(@ 4,096)* |
 | **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 | Card + CPU | 494 | **68.8** *(@ 512)* / **51.1** *(@ 4,096)* |
-| **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.10)* | Whole card | **4,456** | **62.1** *(@ 0)* / **61.4** *(@ 4k; 1.96× pp vs `llama.cpp`)* |
+| **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | Whole card | **4,456** | **64.1** *(@ 128; +2.4 % vs 0.4.10, 1.96× pp vs `llama.cpp`)* |
+| **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | Whole card | 550 | 14.3 plain / **43.6** *(DFlash-2 mean; **53.8** code, 3.06×)* |
 | **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` folder | Whole card | 4,006 *(pp2k)* | 61.0 plain / **153.9** *(DFlash-2)* |
-| **DGX Spark GB10** | **Mistral 5 Nano** / **Glimmer 1.5** *(0.4.10)* | Whole card | 851 / 550 | **25.9** / **14.4** *(@ 0)* |
+| **DGX Spark GB10** | **Mistral 5 Nano** `MXFP4` folder | Whole card | 851 | **25.9** *(@ 0)* / **25.7** *(@ 4k)* |
 | **Apple Silicon** | **Qwen3.6-35B-A3B** *(Metal)* | Unified mem | 1,077 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **101.2** *(M4 Pro MLX)* / **211–212** *(M5 Ultra)* |
 
 ---
@@ -128,7 +129,7 @@ bloomery-quantize --help   # see docs/quantize.md
 
 ## Install
 
-Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.10](https://github.com/midagedev/bloomery/releases/tag/v0.4.10)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended | Guide |
 |---|---|---|---|
@@ -146,7 +147,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (RTX 50 / Blackwell users should pick the sm120a archive)
-tar -xzf bloomery-0.4.10-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.10-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.11-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.11-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
