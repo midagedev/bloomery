@@ -28,15 +28,18 @@ pub mod dense;
 pub mod fold;
 pub mod fuse;
 pub mod head;
+pub mod kv_planes;
 pub mod ring;
 pub mod rnn;
 pub mod selector;
 pub mod stage;
+pub mod w4a16;
 
 use fuse::{FuseArgs, FuseKernels};
 use head::{Head, HeadWeights};
 use ring::Positions;
 use stage::{Inbox, put_f32};
+use w4a16::{Cols, Nv4Rows, Out, W4a16};
 
 const WHAT: &str = "dspark";
 
@@ -60,6 +63,17 @@ pub struct FcWeights {
     pub eps: f32,
 }
 
+/// fc as an NVFP4 matrix ([`w4a16`]) and the hidden norm after it: an
+/// NVFP4 draft's [`FcWeights`].
+pub struct Fc4Weights {
+    /// fc's rows: `hidden` rows of `taps.len() * hidden` values.
+    pub fc: Nv4Rows,
+    /// The hidden norm's gain.
+    pub norm: DeviceTensor<f32>,
+    /// The hidden norm's epsilon.
+    pub eps: f32,
+}
+
 /// A draft's fused context ([`Context::Fuse`]): the mixes' weights over the
 /// taps (each a softmax of the file's row, [`fuse::mix_weights`]) and each
 /// mix's norm gain, the draft layers' in order and the head's last.
@@ -76,6 +90,9 @@ pub struct FuseWeights {
 enum ContextIn {
     /// fc and the hidden norm, a group of rows at a time.
     Fc(FcWeights),
+    /// The same of an NVFP4 fc: the group's rows as bf16 columns, the W4A16
+    /// product, the norm.
+    Fc4 { w: Fc4Weights, k: W4a16, cols: Cols },
     /// Every mix of every row in one launch ([`fuse`]).
     Fuse {
         w: FuseWeights,
@@ -491,6 +508,30 @@ impl<L: DraftLayers> DsparkBody<L> {
         Self::build(gpu, shape, layers, ContextIn::Fc(fc), head, embed, widest)
     }
 
+    /// [`DsparkBody::new_proposing`] for a draft whose fc is an NVFP4 matrix
+    /// ([`Fc4Weights`]). Load-time only.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "DsparkBody::new_proposing's arguments (rust-quality R8)"
+    )]
+    pub fn new_proposing_fc4(
+        gpu: &Gpu,
+        shape: &DsparkShape,
+        layers: L,
+        fc: Fc4Weights,
+        head: HeadWeights,
+        embed: EmbedSource,
+        widest: usize,
+    ) -> Result<DsparkBody<L>, GpuError> {
+        let s = gpu.stream();
+        let group = L::APPEND_GROUP.min(w4a16::COLS);
+        let (rows, k) = fc.fc.shape();
+        let cols = Cols::new(s, k)?;
+        let k = W4a16::load(gpu.context(), s, w4a16::part_len(rows, k, group))?;
+        let context = ContextIn::Fc4 { w: fc, k, cols };
+        Self::build(gpu, shape, layers, context, head, embed, widest)
+    }
+
     /// [`DsparkBody::new`] for a draft of a fused context ([`Context::Fuse`]):
     /// its mixes instead of fc. The head's last mix is its context row, so the
     /// head must take one. Load-time only.
@@ -530,7 +571,9 @@ impl<L: DraftLayers> DsparkBody<L> {
         let () = Self::COUNTS;
         let refuse = |detail: String| GpuError::shape(WHAT, detail);
         shape.check().map_err(|e| refuse(e.to_string()))?;
-        if let (Context::Fuse { mixes }, ContextIn::Fc(_)) = (&shape.context, &context) {
+        if let (Context::Fuse { mixes }, ContextIn::Fc(_) | ContextIn::Fc4 { .. }) =
+            (&shape.context, &context)
+        {
             return Err(refuse(format!(
                 "a context of {mixes} fused mixes of {} tapped rows loaded with fc",
                 shape.taps.len()
@@ -569,6 +612,24 @@ impl<L: DraftLayers> DsparkBody<L> {
                         fc.norm.buf().len(),
                         feat / 4,
                         feat / 32
+                    )));
+                }
+            }
+            ContextIn::Fc4 { w, .. } => {
+                let (rows, k) = w.fc.shape();
+                if (rows, k) != (hidden, feat)
+                    || !w.fc.single()
+                    || w.norm.buf().len() != hidden
+                    || L::APPEND_GROUP > w4a16::COLS
+                {
+                    return Err(refuse(format!(
+                        "an NVFP4 fc of {rows} rows of {k} (one matrix: {}), a norm of {} \
+                         values, appends of {} rows; one matrix of {hidden} rows over {feat} \
+                         tapped values, {hidden} gains, appends of at most {}",
+                        w.fc.single(),
+                        w.norm.buf().len(),
+                        L::APPEND_GROUP,
+                        w4a16::COLS
                     )));
                 }
             }
@@ -705,7 +766,7 @@ impl<L: DraftLayers> DsparkBody<L> {
     fn enqueue_append(&mut self, gpu: &Gpu, n: usize) -> Result<(), GpuError> {
         let s = gpu.stream();
         let (group, hidden) = (L::APPEND_GROUP, self.hidden);
-        match &self.context {
+        match &mut self.context {
             ContextIn::Fc(fc) => {
                 for r0 in (0..n).step_by(group) {
                     let rows = group.min(n - r0);
@@ -728,6 +789,25 @@ impl<L: DraftLayers> DsparkBody<L> {
                         &self.fc_out,
                         fc.norm.buf(),
                         fc.eps,
+                        hidden,
+                        rows,
+                        &mut normed,
+                    )?;
+                }
+            }
+            ContextIn::Fc4 { w, k, cols } => {
+                for r0 in (0..n).step_by(group) {
+                    let rows = group.min(n - r0);
+                    let feat = self.feats.f32s(r0 * self.feat, rows * self.feat)?;
+                    k.enqueue_cols(s, &feat, rows, cols)?;
+                    k.enqueue_product(s, &w.fc, cols, rows, Out::One(&mut self.fc_out))?;
+                    let mut normed =
+                        WindowMut::of_mut(&mut self.x, 4 * r0 * hidden, rows * hidden)?;
+                    gpu.elem().enqueue_rms_norm(
+                        s,
+                        &self.fc_out,
+                        w.norm.buf(),
+                        w.eps,
                         hidden,
                         rows,
                         &mut normed,
@@ -1052,16 +1132,25 @@ impl<L: DraftLayers> DsparkBody<L> {
                 fc.fc.d.buf().num_bytes() as u64,
                 fc.norm.buf().num_bytes() as u64,
             ],
+            ContextIn::Fc4 { w, .. } => {
+                let [codes, scales] = w.fc.buffers();
+                vec![codes, scales, w.norm.buf().num_bytes() as u64]
+            }
             ContextIn::Fuse { w, .. } => {
                 vec![w.mix.num_bytes() as u64, w.gains.num_bytes() as u64]
             }
         };
         weights.extend(self.head.weight_buffers());
+        let fc4 = match &self.context {
+            ContextIn::Fc4 { k, cols, .. } => k.bytes() + cols.buf.num_bytes() as u64,
+            _ => 0,
+        };
         let working = (self.x.num_bytes()
             + self.fc_out.num_bytes()
             + self.feats.device_bytes()
             + self.block_in.device_bytes()) as u64
-            + self.head.scratch_bytes();
+            + self.head.scratch_bytes()
+            + fc4;
         OwnHeld { weights, working }
     }
 
@@ -1132,8 +1221,13 @@ impl<L: DraftLayers> DsparkBody<L> {
     /// hidden norm for each group of rows, or the one fuse launch.
     #[must_use]
     pub fn fc_launches(&self, n: usize) -> usize {
-        match self.context {
+        match &self.context {
             ContextIn::Fc(_) => 2 * n.div_ceil(L::APPEND_GROUP),
+            ContextIn::Fc4 { w, .. } => {
+                let (rows, k) = w.fc.shape();
+                let sum = usize::from(w4a16::plan(rows, k).0 > 1);
+                (3 + sum) * n.div_ceil(L::APPEND_GROUP)
+            }
             ContextIn::Fuse { .. } => 1,
         }
     }

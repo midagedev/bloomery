@@ -1,19 +1,25 @@
 //! Common DFlash2 draft opener for any `ChainBody` target (`GpuModel<B>`).
 //!
-//! Reads a DFlash2 GGUF file (`model::arch::dflash2`), borrows the target model's resident
-//! output matrix in place (`Q6_K`, `Q8_0`, or `BF16`), and reads the target's embedding rows
-//! either directly from a GGUF `Split` (`EmbedSource::Target`) or from the target's resident
-//! BF16 `token_embd.weight` (`EmbedSource::OwnHost`, for checkpoint folders like `Folder38`).
+//! Reads a DFlash2 GGUF file (`model::arch::dflash2`) or an NVFP4 assistant folder (ModelOpt's
+//! W4A16_NVFP4: `config.json` and `model.safetensors`, [`FolderDraft`]), borrows the target
+//! model's resident output matrix in place (`Q6_K`, `Q8_0`, or `BF16`), and reads the target's
+//! embedding rows either directly from a GGUF `Split` (`EmbedSource::Target`) or from the
+//! target's resident BF16 `token_embd.weight` (`EmbedSource::OwnHost`, for checkpoint folders
+//! like `Folder38`). A folder's projections and fc run as W4A16 products
+//! (`bloomery_gpu::dspark::w4a16`); its selector tables are quantized to Q8_0 at load.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use app::dspark::CardDspark;
-use bloomery_gpu::dspark::dense::DenseLayers;
+use bloomery_gpu::dspark::dense::{Bf16Source, DenseLayers, Nv4Source};
 use bloomery_gpu::dspark::head::{Head, HeadTail, HeadWeights};
 use bloomery_gpu::dspark::selector::SelectorTail;
+use bloomery_gpu::dspark::w4a16::{self, Nv4Matrix, Nv4Rows};
 use bloomery_gpu::dspark::{
-    DsparkBody, EmbedSource, FcWeights, HeadSource, HostEmbed, InPlace, Q8Rows, TargetHead,
+    DsparkBody, EmbedSource, Fc4Weights, FcWeights, HeadSource, HostEmbed, InPlace, Q8Rows,
+    TargetHead,
 };
 use bloomery_gpu::model::{ChainBody, Rollback, Rows};
 use bloomery_gpu::mxfp4::{NV_BLOCK_VALUES, ue4m3_half};
@@ -26,9 +32,239 @@ use gguf::{GgmlType, Split};
 use model::arch::dflash2::{self, Hparams, names};
 use model::arch::names as arch_names;
 use model::embed::EmbedTable;
+use safetensors::{Dtype, Folder, Safetensors};
 
 pub type Layers = DenseLayers;
 pub type Dflash2Draft = CardDspark<Layers>;
+
+/// An NVFP4 assistant folder's tensors, read in place: `model.safetensors`, or the shards its
+/// index names.
+pub struct FolderDraft {
+    shards: Vec<Safetensors>,
+    by_name: BTreeMap<String, usize>,
+}
+
+impl FolderDraft {
+    /// The folder at `dir`: its index's shards, or its one `model.safetensors`.
+    pub fn open(dir: &Path) -> Result<FolderDraft, GateError> {
+        let index = dir.join(Folder::INDEX);
+        let map: BTreeMap<String, String> = if index.is_file() {
+            Folder::weight_map(&index).map_err(|e| format!("{}: {e}", index.display()))?
+        } else {
+            BTreeMap::new()
+        };
+        let mut files: Vec<String> = map.values().cloned().collect();
+        files.sort_unstable();
+        files.dedup();
+        if files.is_empty() {
+            files.push("model.safetensors".to_string());
+        }
+        let mut shards = Vec::with_capacity(files.len());
+        let mut by_name = BTreeMap::new();
+        for (i, f) in files.iter().enumerate() {
+            let path = dir.join(f);
+            let st = Safetensors::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            for n in st.names() {
+                by_name.insert(n.to_string(), i);
+            }
+            shards.push(st);
+        }
+        Ok(FolderDraft { shards, by_name })
+    }
+
+    /// The shard that holds `name`.
+    fn file(&self, name: &str) -> Result<&Safetensors, GpuError> {
+        self.by_name
+            .get(name)
+            .map(|&i| &self.shards[i])
+            .ok_or_else(|| GpuError::shape(WHAT, format!("the folder holds no tensor {name}")))
+    }
+
+    /// Tensor `name` as stored, refused by name unless it is `dtype` of `shape`.
+    fn bytes(&self, name: &str, dtype: Dtype, shape: &[usize]) -> Result<&[u8], GpuError> {
+        let raw = self
+            .file(name)?
+            .raw(name)
+            .map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
+        if raw.dtype != dtype || raw.shape != shape {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{name} is {} {:?}; the draft reads {} {shape:?}",
+                    raw.dtype.name(),
+                    raw.shape,
+                    dtype.name()
+                ),
+            ));
+        }
+        Ok(raw.bytes)
+    }
+}
+
+impl Bf16Source for FolderDraft {
+    fn bf16(&self, name: &str) -> Result<(&[u16], &[usize]), GpuError> {
+        self.file(name)?
+            .bf16(name)
+            .map_err(|e| GpuError::shape(WHAT, e.to_string()))
+    }
+}
+
+impl Nv4Source for FolderDraft {
+    fn nv4(&self, stem: &str, rows: usize, k: usize) -> Result<Nv4Matrix<'_>, GpuError> {
+        let codes = self.bytes(&format!("{stem}.weight"), Dtype::U8, &[rows, k / 2])?;
+        let scales = self.bytes(
+            &format!("{stem}.weight_scale"),
+            Dtype::F8E4M3,
+            &[rows, k / w4a16::BLOCK],
+        )?;
+        let name = format!("{stem}.weight_scale_2");
+        let raw = self
+            .file(&name)?
+            .raw(&name)
+            .map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
+        let scale = match (raw.dtype, raw.bytes) {
+            (Dtype::F32, &[a, b, c, d]) => f32::from_le_bytes([a, b, c, d]),
+            _ => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "{name} is {} {:?}; the draft reads one F32",
+                        raw.dtype.name(),
+                        raw.shape
+                    ),
+                ));
+            }
+        };
+        Nv4Matrix::new((codes, scales, scale), rows, k)
+    }
+}
+
+/// A DFlash2 draft as stored: Meta's GGUF file, or an NVFP4 assistant folder.
+enum DraftFile {
+    Gguf(Split),
+    Folder(FolderDraft),
+}
+
+impl DraftFile {
+    /// The draft at `path` (a folder when `path` is a directory) and its header.
+    fn open(path: &Path) -> Result<(DraftFile, Hparams), GateError> {
+        if path.is_dir() {
+            let hp = folder_hparams(path)?;
+            Ok((DraftFile::Folder(FolderDraft::open(path)?), hp))
+        } else {
+            let draft = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+            let hp = Hparams::read(&draft).map_err(|e| format!("{}: {e}", path.display()))?;
+            dflash2::check(&draft, &hp).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok((DraftFile::Gguf(draft), hp))
+        }
+    }
+}
+
+/// An NVFP4 assistant folder's header from its `config.json`: a `DFlash2DraftModel` with
+/// `dflash_config`, quantized `W4A16_NVFP4` in blocks of 16. Its `target_layer_ids` name the
+/// layers whose output the draft reads, so the taps are each id plus one (the GGUF header's
+/// layer inputs). A missing key, another architecture or quantization, and a model of
+/// different layer types are refused by name.
+fn folder_hparams(dir: &Path) -> Result<Hparams, GateError> {
+    let path = dir.join("config.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let c: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let at = |ptr: &str| {
+        c.pointer(ptr)
+            .ok_or_else(|| format!("{}: no {ptr}", path.display()))
+    };
+    let int = |ptr: &str| -> Result<usize, GateError> {
+        Ok(at(ptr)?
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| format!("{}: {ptr} is not a count", path.display()))?)
+    };
+    let float = |ptr: &str| -> Result<f32, GateError> {
+        Ok(at(ptr)?
+            .as_f64()
+            .ok_or_else(|| format!("{}: {ptr} is not a number", path.display()))? as f32)
+    };
+    let text_of = |ptr: &str| at(ptr).ok().and_then(|v| v.as_str().map(str::to_string));
+    let arch = c
+        .pointer("/architectures/0")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let quant = text_of("/quantization_config/quant_algo").unwrap_or_default();
+    let group = int("/quantization_config/group_size")?;
+    if arch != "DFlash2DraftModel" || quant != "W4A16_NVFP4" || group != w4a16::BLOCK {
+        return Err(format!(
+            "{}: a {arch:?} draft quantized {quant:?} in groups of {group}; the opener reads a \
+             DFlash2DraftModel quantized W4A16_NVFP4 in groups of {}",
+            path.display(),
+            w4a16::BLOCK
+        )
+        .into());
+    }
+    let n_layer = int("/num_hidden_layers")?;
+    let kinds = at("/layer_types")?
+        .as_array()
+        .ok_or_else(|| format!("{}: /layer_types is not a list", path.display()))?;
+    if kinds.len() != n_layer
+        || kinds
+            .iter()
+            .any(|k| k.as_str() != Some("sliding_attention"))
+    {
+        return Err(format!(
+            "{}: {} layer types for {n_layer} layers; the draft runs every layer under the \
+             sliding window",
+            path.display(),
+            kinds.len()
+        )
+        .into());
+    }
+    let ids = at("/dflash_config/target_layer_ids")?
+        .as_array()
+        .ok_or_else(|| format!("{}: target_layer_ids is not a list", path.display()))?;
+    let target_layers = ids
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .map(|v| v + 1)
+                .ok_or_else(|| format!("{}: a target layer id is not a count", path.display()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let n_embd = int("/hidden_size")?;
+    let rope_base = match c.pointer("/rope_parameters/rope_theta") {
+        Some(_) => float("/rope_parameters/rope_theta")?,
+        None => float("/rope_theta")?,
+    };
+    let causal = at("/is_causal")?
+        .as_bool()
+        .ok_or_else(|| format!("{}: /is_causal is not a flag", path.display()))?;
+    Ok(Hparams {
+        n_layer,
+        n_embd,
+        n_ff: int("/intermediate_size")?,
+        n_head: int("/num_attention_heads")?,
+        n_head_kv: int("/num_key_value_heads")?,
+        head_dim: int("/head_dim")?,
+        rope_base,
+        rms_eps: float("/rms_norm_eps")?,
+        causal,
+        window: int("/sliding_window")?,
+        n_ctx_train: int("/max_position_embeddings")?,
+        block_size: int("/dflash_config/block_size")?,
+        conv: dflash2::Conv {
+            kernel: int("/dflash_config/conv_kernel_size")?,
+            group: int("/dflash_config/conv_group_size")?,
+        },
+        selector: dflash2::Selector {
+            rank: int("/dflash_config/selector_rank")?,
+            top_k: int("/dflash_config/selector_top_k")?,
+        },
+        target_layers,
+        target_hidden: n_embd,
+        mask_token: u32::try_from(int("/dflash_config/mask_token_id")?)?,
+        n_vocab: int("/vocab_size")?,
+    })
+}
 
 const WHAT: &str = "dflash2";
 const HEAD_SCRATCH: u64 = 64 << 20;
@@ -73,10 +309,7 @@ where
     let target_ctx = Arc::clone(m.gpu().context());
     let loaded = (|| {
         let (free, _) = gpu.mem_info()?;
-        let draft =
-            Split::open(draft_path).map_err(|e| format!("open {}: {e}", draft_path.display()))?;
-        let hp = Hparams::read(&draft).map_err(|e| format!("{}: {e}", draft_path.display()))?;
-        dflash2::check(&draft, &hp).map_err(|e| format!("{}: {e}", draft_path.display()))?;
+        let (draft, hp) = DraftFile::open(draft_path)?;
         let shape = dflash2::shape(&hp);
 
         let target_file = if target_path.is_dir() {
@@ -86,19 +319,21 @@ where
                 format!("open {}: {e}", target_path.display())
             })?))
         };
-        let (layers, embed_src) = match &target_file {
-            None => {
-                let host_embed = host_embed_from_model(m, hp.n_embd, hp.n_vocab)?;
-                let layers = Layers::load_dflash2_host_embed(&gpu, &draft, &hp, ctx)?;
-                (layers, EmbedSource::OwnHost(host_embed))
-            }
-            Some(target) => {
-                let embed =
-                    EmbedTable::new(Arc::clone(target), &arch_names::token_embd(), hp.n_embd)
-                        .map_err(|e| format!("{WHAT}: the target's embedding: {e}"))?;
-                let layers = Layers::load_dflash2(&gpu, &draft, &hp, ctx, embed)?;
-                (layers, EmbedSource::Target)
-            }
+        let embed = match &target_file {
+            None => None,
+            Some(target) => Some(
+                EmbedTable::new(Arc::clone(target), &arch_names::token_embd(), hp.n_embd)
+                    .map_err(|e| format!("{WHAT}: the target's embedding: {e}"))?,
+            ),
+        };
+        let embed_src = match &embed {
+            None => EmbedSource::OwnHost(host_embed_from_model(m, hp.n_embd, hp.n_vocab)?),
+            Some(_) => EmbedSource::Target,
+        };
+        let layers = match (&draft, embed) {
+            (DraftFile::Gguf(d), None) => Layers::load_dflash2_host_embed(&gpu, d, &hp, ctx)?,
+            (DraftFile::Gguf(d), Some(e)) => Layers::load_dflash2(&gpu, d, &hp, ctx, e)?,
+            (DraftFile::Folder(f), e) => Layers::load_dflash2_nv4(&gpu, f, &hp, ctx, e)?,
         };
 
         // The target verifies its MAX_ROWS rows, so a proposal holds one id fewer: the head
@@ -106,7 +341,14 @@ where
         let widest = shape.width(<B as Rows>::MAX_ROWS);
         let head_rows = shape.first_row() + widest;
         let (fc, head) = owner_weights(&gpu, &draft, &hp, m, (target_file.as_deref(), head_rows))?;
-        let body = DsparkBody::new_proposing(&gpu, &shape, layers, fc, head, embed_src, widest)?;
+        let body = match fc {
+            Fc::Q8(fc) => {
+                DsparkBody::new_proposing(&gpu, &shape, layers, fc, head, embed_src, widest)?
+            }
+            Fc::Nv4(fc) => {
+                DsparkBody::new_proposing_fc4(&gpu, &shape, layers, fc, head, embed_src, widest)?
+            }
+        };
         let (left, _) = gpu.mem_info()?;
         Ok::<_, GateError>((hp, shape, body, free.saturating_sub(left)))
     })();
@@ -281,22 +523,83 @@ fn nvfp4_rows_bf16(q_words: &[u32], e_words: &[u32], k: usize, scale: f32) -> Ve
 /// head of up to [`Head::NARROW_ROWS`] rows `head_rows`: Muse Glimmer's 0.76 GB); a target file
 /// whose output is another type the GGUF reader decodes, or a Q4_K output under a wider head,
 /// gives the draft its own Q8_0 copy of that output, quantized at load (`Q8Rows::from_gguf`).
+/// The draft's fc: a GGUF file's as Q8_0 rows, a folder's NVFP4 as stored.
+enum Fc {
+    Q8(FcWeights),
+    Nv4(Fc4Weights),
+}
+
+/// The owner's own tensors of `draft` other than its head's projection: fc, the hidden norm and
+/// the output norm, and the selector's tables.
+struct Owned {
+    fc: Fc,
+    norm: bloomery_gpu::DeviceTensor<f32>,
+    selector: [Q8Rows; 3],
+}
+
+/// The owner's tensors of a GGUF draft (`Weights` for the gains, Q8_0 rows for the matrices) or of
+/// a folder (fc NVFP4, the gains widened from bf16, the selector's bf16 tables quantized to Q8_0).
+fn owned_weights(gpu: &Gpu, draft: &DraftFile, hp: &Hparams) -> Result<Owned, GateError> {
+    let (n_embd, vocab, rank) = (hp.n_embd, hp.n_vocab, hp.selector.rank);
+    match draft {
+        DraftFile::Gguf(draft) => {
+            let gains = [names::enc_output_norm(), names::output_norm()];
+            let mut w = Weights::load_where(gpu.stream(), draft, |n| gains.iter().any(|o| o == n))?;
+            Ok(Owned {
+                fc: Fc::Q8(FcWeights {
+                    fc: q8_rows(gpu, draft, &names::fc(), hp.fc_in(), n_embd)?,
+                    norm: take_f32(&mut w, &names::enc_output_norm(), n_embd)?,
+                    eps: hp.rms_eps,
+                }),
+                norm: take_f32(&mut w, &names::output_norm(), n_embd)?,
+                selector: [
+                    q8_rows(gpu, draft, &names::selector_hidden(), n_embd, rank)?,
+                    q8_rows(gpu, draft, &names::selector_predecessor(), rank, vocab)?,
+                    q8_rows(gpu, draft, &names::selector_successor(), rank, vocab)?,
+                ],
+            })
+        }
+        DraftFile::Folder(f) => {
+            let packed = Nv4Rows::pack(&f.nv4("fc", n_embd, hp.fc_in())?, &|r| r)?;
+            let gain = |name: &str| -> Result<bloomery_gpu::DeviceTensor<f32>, GateError> {
+                let v = f.f32s(name, &[n_embd])?;
+                Ok(bloomery_gpu::DeviceTensor::upload(
+                    gpu.stream(),
+                    &v,
+                    1,
+                    n_embd,
+                )?)
+            };
+            let table = |name: &str, rows: usize, k: usize| -> Result<Q8Rows, GateError> {
+                Ok(f.q8_rows(gpu, name, rows, k, &|r| r)
+                    .map_err(|e| format!("{WHAT}: {name}: {e}"))?)
+            };
+            Ok(Owned {
+                fc: Fc::Nv4(Fc4Weights {
+                    fc: Nv4Rows::upload(gpu.stream(), &packed)?,
+                    norm: gain("hidden_norm.weight")?,
+                    eps: hp.rms_eps,
+                }),
+                norm: gain("norm.weight")?,
+                selector: [
+                    table("candidate_selector.hidden_projection.weight", rank, n_embd)?,
+                    table("candidate_selector.predecessor_codebook", vocab, rank)?,
+                    table("candidate_selector.successor_codebook", vocab, rank)?,
+                ],
+            })
+        }
+    }
+}
+
 fn owner_weights<B: ChainBody>(
     gpu: &Gpu,
-    draft: &Split,
+    draft: &DraftFile,
     hp: &Hparams,
     m: &GpuModel<B>,
     (target_file, head_rows): (Option<&Split>, usize),
-) -> Result<(FcWeights, HeadWeights), GateError> {
-    let stream = gpu.stream();
-    let gains = [names::enc_output_norm(), names::output_norm()];
-    let mut w = Weights::load_where(stream, draft, |n| gains.iter().any(|o| o == n))?;
+) -> Result<(Fc, HeadWeights), GateError> {
     let (n_embd, vocab) = (hp.n_embd, hp.n_vocab);
-    let fc = FcWeights {
-        fc: q8_rows(gpu, draft, &names::fc(), hp.fc_in(), n_embd)?,
-        norm: take_f32(&mut w, &names::enc_output_norm(), n_embd)?,
-        eps: hp.rms_eps,
-    };
+    let Owned { fc, norm, selector } = owned_weights(gpu, draft, hp)?;
     if m.gpu().context().cu_ctx() != gpu.context().cu_ctx() {
         return Err(format!(
             "{WHAT}: the target's output head is read in place on the target's card context; \
@@ -330,10 +633,7 @@ fn owner_weights<B: ChainBody>(
             let file = target_file.ok_or_else(|| format!("{WHAT}: the target file"))?;
             let rows = Q8Rows::from_gguf(gpu, file, out, vocab, n_embd)
                 .map_err(|e| format!("{WHAT}: the target's {ty} {out} as the draft's Q8_0: {e}"))?;
-            return Ok((
-                fc,
-                head_weights(gpu, draft, hp, &mut w, HeadSource::Own(rows))?,
-            ));
+            return Ok((fc, head_weights(hp, norm, selector, HeadSource::Own(rows))));
         }
         Some(DevWeight::Nvfp4 {
             qs, e, k, scale, ..
@@ -371,30 +671,29 @@ fn owner_weights<B: ChainBody>(
             .into());
         }
     };
-    let head = head_weights(gpu, draft, hp, &mut w, HeadSource::Target(projection))?;
+    let head = head_weights(hp, norm, selector, HeadSource::Target(projection));
     Ok((fc, head))
 }
 
-/// The draft head over `source`: the draft's output norm and its selector tables.
+/// The draft head over `source`: the draft's output norm and its selector tables (hidden,
+/// predecessor, successor).
 fn head_weights(
-    gpu: &Gpu,
-    draft: &Split,
     hp: &Hparams,
-    w: &mut Weights,
+    norm: bloomery_gpu::DeviceTensor<f32>,
+    [hidden, pred, succ]: [Q8Rows; 3],
     source: HeadSource,
-) -> Result<HeadWeights, GateError> {
-    let (n_embd, rank, vocab) = (hp.n_embd, hp.selector.rank, hp.n_vocab);
-    Ok(HeadWeights {
-        norm: take_f32(w, &names::output_norm(), n_embd)?,
+) -> HeadWeights {
+    HeadWeights {
+        norm,
         eps: hp.rms_eps,
         source,
         tail: HeadTail::Selector(SelectorTail {
-            hidden: q8_rows(gpu, draft, &names::selector_hidden(), n_embd, rank)?,
-            pred: q8_rows(gpu, draft, &names::selector_predecessor(), rank, vocab)?,
-            succ: q8_rows(gpu, draft, &names::selector_successor(), rank, vocab)?,
+            hidden,
+            pred,
+            succ,
             top_k: hp.selector.top_k,
         }),
-    })
+    }
 }
 
 fn owned() -> [String; 6] {

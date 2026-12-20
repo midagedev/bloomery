@@ -1,7 +1,9 @@
 //! Muse Glimmer 1.5's drafted decode through the common drafted path: the body's verify of
 //! [`VERIFY_ROWS`] rows (`bloomery_gpu_glimmer::rows`) behind `Session<GlimmerBody>`, and Meta's
-//! DFlash2 draft (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, `app::dspark::CardDspark` over the
-//! common dense layers) beside a GGUF target on its card.
+//! DFlash2 draft (`app::dspark::CardDspark` over the common dense layers) beside the target on its
+//! card: the GGUF file (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, its matrices Q8_0 on the
+//! card) or the NVFP4 assistant folder (`Muse-Glimmer-1.5-30B-NVFP4-assistant`, its projections
+//! and fc W4A16 products, `bloomery_gpu::dspark::w4a16`).
 //!
 //! The verify runs the served arms (the wide ones at its rows, `bloomery_gpu_glimmer::set_rows_exact` off) unless a clause
 //! names the twin (`set_rows_exact` on: each verify row the step's row bit for bit), on which every `ids identical` clause
@@ -17,7 +19,8 @@
 //!    The drafted ids equal the plain ones: `replay: ids identical <n>`, or the first divergence.
 //!    Every pass but the corrupted ones keeps all its rows, so the line also counts the passes and
 //!    the ids they kept.
-//! 2. `dflash2` (`--draft`; a GGUF target or a checkpoint folder): Meta's draft proposes. On the twin the
+//! 2. `dflash2` (`--draft`, a GGUF file or an NVFP4 assistant folder; a GGUF target or a checkpoint
+//!    folder): Meta's draft proposes. On the twin the
 //!    drafted ids equal the plain run's (`dflash2: ids identical <n>`) and the passes keep at least
 //!    [`TAU_FLOOR`] ids each on average (`dflash2_tau`), and the last block's head scores its rows as
 //!    the host's twin of its projection does (`dflash2_head`, within [`HEAD_BAND`]: the head's normed
@@ -30,7 +33,7 @@
 //!    (verify 8 rows, keep 1, 16 times), and the same 8 rows as a prompt continuation (the pass with
 //!    a head of its last row); the accepted ids per pass; both runs' decode rates.
 //!
-//!     gate_glimmer_dflash [--target PATH] [--draft GGUF] [--prompt-ids FILE] [-n N] [--ctx C]
+//!     gate_glimmer_dflash [--target PATH] [--draft GGUF|FOLDER] [--prompt-ids FILE] [--tau-floor F] [-n N] [--ctx C]
 //!
 //! `--target` defaults to the NVFP4 fixture's cut folder (the body gate's), `--prompt-ids` to the
 //! fixture's sequence `a` prompt (its first 16 ids); a file holds whitespace-separated ids. Times
@@ -60,6 +63,17 @@
 //!   `hw_dflash2_layers_are_the_host_network` red alone.
 //! - the served verify's wide MLP with its gate and up sites swapped (`gpu-glimmer/src/wide.rs`):
 //!   the body gate's served clauses red (`gate_glimmer_body`).
+//! - the W4A16 products' code words packed with each byte's nibbles swapped (`dspark/w4a16.rs`,
+//!   `tiles`): the hw test `hw_w4a16_is_the_host_product` red (`64 x 64, m 1, col 0, row 0: card
+//!   16.436726 host -16.805149`).
+//! - the layers' K|V store with each K pair's two lanes swapped (`dspark/kv_planes.rs`): the hw test
+//!   `hw_dflash2_layers_are_the_host_network` red on the Q8_0 layers (`layer 0: the cached context row
+//!   0 after 5 rows`) and on the NVFP4 ones.
+//! - the NVFP4 assistant's gate and up products swapped at load (`dspark/dense.rs`, `assemble`):
+//!   the hw test `hw_dflash2_nv4_layers_are_the_host_network` red (`layer 1: the block's row 0 after
+//!   5 rows`); on the real folder with the per-prompt floor (`code` = 3.00) both `dflash2_tau`
+//!   (2.09 against 3.00) and `dflash2_tau_served` (2.19 against 3.00) are red (drafted 110.2 tok/s
+//!   against 237.1, exit 1).
 
 #[cfg(feature = "glimmer")]
 fn main() -> std::process::ExitCode {
@@ -119,10 +133,49 @@ mod gate {
 
     /// The verifies the split's verify-alone line times.
     const VERIFY_REPS: usize = 16;
-    /// The fewest ids a drafted pass keeps on average for `dflash2` to pass: a draft that works keeps 2.83 a pass on the
-    /// fixture's 16-id prompt and 3.85 on a raw code prompt (8 verify rows), Meta's own 2.79 to 4.09 on the served prompts at
-    /// 16 rows; a head or selector that scores the wrong rows keeps the bonus id alone, 1 a pass.
+    /// The fewest ids a drafted pass keeps on average for `dflash2` on an unknown prompt: a head or selector that
+    /// scores the wrong rows keeps the bonus id alone, 1 a pass. Known sitting prompts take their own tighter floor
+    /// ([`PROMPT_TAU_FLOORS`]) unless `--tau-floor` overrides it.
     const TAU_FLOOR: f64 = 1.5;
+
+    /// Per-prompt tau floors for the three museinf sitting prompts (prose, code, agentic), keyed by `(len, fnv64)` of
+    /// the tokenized prompt ids. PIN(2026-12-20): [measured] g5fdraft leased sitting (`docs/cards/g5fdraft-sitting.card`,
+    /// RTX 5090 sm_120a, n=512, both NVFP4 and Q4_K targets, both NVFP4 and Q8_0 drafters, twin and served — 8 cells a
+    /// prompt):
+    /// - prose (190 ids): 2.36..2.75 (min 2.36 NVFP4 twin Q8_0, NVFP4 drafter 2.52/2.57); floor 2.00 = 85 % of 2.36.
+    /// - code (215 ids): 3.72..4.36 at n=512 (5.00 twin / 4.73 served at n=256); floor 3.00 = 81 % of 3.72.
+    /// - agentic (786 ids): 3.62..4.22 (min 3.62 NVFP4 served Q8_0, NVFP4 drafter 4.22/3.87); floor 2.90 = 80 % of 3.62.
+    /// Derivation: ~15-20 % headroom below the lowest clean cell across targets/drafters (matching `gate_inkling2_draft`'s
+    /// 15 % band), while killing a half-broken drafter such as the NVFP4 gate/up load swap (code n=256: twin 2.09, served
+    /// 2.19 against 5.00/4.73 — both red under 3.00).
+    const PROMPT_TAU_FLOORS: &[(&str, usize, u64, f64)] = &[
+        ("prose", 190, 0x1586_f18f_26ac_722a, 2.0),
+        ("code", 215, 0x8533_4c31_4139_c088, 3.0),
+        ("agentic", 786, 0x1861_c817_ee13_de10, 2.9),
+    ];
+
+    fn prompt_fnv64(ids: &[u32]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &id in ids {
+            for b in id.to_le_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    fn tau_floor_for(prompt: &[u32], override_floor: Option<f64>) -> (f64, &'static str) {
+        if let Some(f) = override_floor {
+            return (f, "flag");
+        }
+        let h = prompt_fnv64(prompt);
+        for &(name, len, want, floor) in PROMPT_TAU_FLOORS {
+            if prompt.len() == len && h == want {
+                return (floor, name);
+            }
+        }
+        (TAU_FLOOR, "default")
+    }
 
     /// The draft head's logits against the host's product of its normed rows with the target's output rows (decoded on the
     /// host from the resident matrix), relative L2 over [`HEAD_IDS`] ids and the head's rows. PIN(2026-12-19): [derived] the
@@ -157,6 +210,7 @@ mod gate {
         target: PathBuf,
         draft: Option<PathBuf>,
         prompt: Vec<u32>,
+        tau_floor: Option<f64>,
         n: usize,
         ctx: usize,
     }
@@ -169,7 +223,8 @@ mod gate {
 
     fn args() -> Result<Args, GateError> {
         let mut it = std::env::args().skip(1);
-        let (mut target, mut draft, mut prompt, mut n, mut ctx) = (None, None, None, DECODE, CTX);
+        let (mut target, mut draft, mut prompt, mut tau_floor, mut n, mut ctx) =
+            (None, None, None, None, DECODE, CTX);
         while let Some(a) = it.next() {
             let mut val = || it.next().ok_or_else(|| format!("{a} takes a value"));
             match a.as_str() {
@@ -179,6 +234,16 @@ mod gate {
                     let p = val()?;
                     let text = std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
                     prompt = Some(ids_of(&text)?);
+                }
+                "--tau-floor" => {
+                    let v: f64 = val()?.parse().map_err(|e| format!("--tau-floor: {e}"))?;
+                    if !v.is_finite() || v < 1.0 {
+                        return Err(format!(
+                            "{NAME}: --tau-floor must be finite and >= 1.0, got {v}"
+                        )
+                        .into());
+                    }
+                    tau_floor = Some(v);
                 }
                 "-n" => n = val()?.parse().map_err(|e| format!("-n: {e}"))?,
                 "--ctx" => ctx = val()?.parse().map_err(|e| format!("--ctx: {e}"))?,
@@ -209,6 +274,7 @@ mod gate {
             target,
             draft,
             prompt,
+            tau_floor,
             n,
             ctx,
         })
@@ -627,7 +693,7 @@ mod gate {
         seat: &mut Seat,
         (target, draft): (&Path, &Path),
         (plain_ids, plain_wall): (&[u32], Duration),
-        (prompt, n, ctx): (&[u32], usize, usize),
+        (prompt, n, ctx, tau_floor): (&[u32], usize, usize, (f64, &'static str)),
     ) -> Result<bool, GateError> {
         let card = gate_card::init()?;
         let gpu = bloomery_gpu::Gpu::open_card(card.name, card.device)?;
@@ -657,10 +723,11 @@ mod gate {
         spec.draft_mut().d.check_fault()?;
         let mut ok = same("dflash2", plain_ids, &run.ids, n);
         ok &= head_twin(seat.model(), &mut spec.draft_mut().d)?;
+        let (floor, floor_src) = tau_floor;
         let tau = run.kept as f64 / run.passes.max(1) as f64;
-        let kept = tau >= TAU_FLOOR;
+        let kept = tau >= floor;
         println!(
-            "dflash2_tau: {tau:.2} ids a pass, the floor {TAU_FLOOR} {}",
+            "dflash2_tau: {tau:.2} ids a pass, the floor {floor:.2} ({floor_src}) {}",
             verdict(kept)
         );
         ok &= kept;
@@ -681,9 +748,9 @@ mod gate {
              wide arms' rows are not the step's bits)"
         );
         let tau = run.kept as f64 / run.passes.max(1) as f64;
-        let kept = tau >= TAU_FLOOR;
+        let kept = tau >= floor;
         println!(
-            "dflash2_tau_served: {tau:.2} ids a pass, the floor {TAU_FLOOR} {}",
+            "dflash2_tau_served: {tau:.2} ids a pass, the floor {floor:.2} ({floor_src}) {}",
             verdict(kept)
         );
         ok &= kept;
@@ -759,11 +826,12 @@ mod gate {
         let mut ok = served_near_twin(&mut seat, a.prompt.len(), &plain_ids)?;
         ok &= replay(&mut seat, &plain_ids, (&a.prompt, a.n, vocab))?;
         if let Some(draft) = &a.draft {
+            let floor = tau_floor_for(&a.prompt, a.tau_floor);
             ok &= dflash2(
                 &mut seat,
                 (&a.target, draft),
                 (&plain_ids, plain_wall),
-                (&a.prompt, a.n, a.ctx),
+                (&a.prompt, a.n, a.ctx, floor),
             )?;
         }
         if ok {

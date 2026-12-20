@@ -858,6 +858,12 @@ generate_ds41   sigmoid_384_8_router                     0           0
 generate_ds41   sigmoid_384_8_router_pick                0           0
 # PIN(2026-11-23): Inkling 2's official checkpoint kernels (norm_proj_bf16_*, mxfp8_*, gemm_mxfp8p), its draft (dspark_*) and the verify's q8_0_*_cols pair: spill measured on sm_86 (ptxas 13.3.73, the DGX Spark's gate-ptx-spill scan of ink2u1); JIT local at that scan's cc 12.1 value (driver 580.178.04), not measured on cc 8.6 until a scan on it runs.
 generate_ds41   dspark_fuse                              0           0
+# PIN(2026-12-20): the DFlash2 draft's NVFP4 assistant (crates/gpu/src/dspark/w4a16.rs) and one-launch K|V store (crates/gpu/src/dspark/kv_planes.rs) at the sm_120a scan's values (tools/ref/ptx-shapes/sm_120a-cc12.0.tsv: 0/0, w4a16_product 0/32) [derived from the sm_120a reading until a scan on this table's arch and capability].
+generate_ds41   dspark_kv_planes                         0           0
+generate_ds41   w4a16_cols                               0           0
+generate_ds41   w4a16_gate_up                            0           0
+generate_ds41   w4a16_product                            0          32
+generate_ds41   w4a16_sum                                0           0
 generate_ds41   dspark_g3_merge                          0           0
 generate_ds41   dspark_g3_seg                            0          24
 generate_ds41   dspark_kv_put                            0           0

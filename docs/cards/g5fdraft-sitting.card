@@ -1,0 +1,22 @@
+# Round g5fdraft's sitting: Muse Glimmer 1.5 drafted against plain, both targets, the three museinf prompts, n=512,
+# after the round's draft changes alone: the NVFP4 assistant drafter (W4A16 products over the folder's NVFP4
+# weights, its fc included) and one K|V store launch a layer for both drafters (the per-head copies and appends
+# gone). Development splits (gate_glimmer_dflash, code prompt, n=256, NVFP4 target): draft 6.57 -> 3.40 -> 2.77 ms,
+# T_round 23.82 -> 19.94. Paper [derived from those and the G5d sitting's verify at n=512, 17.13 ms]: the NVFP4
+# round at the code prompt is 17.1 + 2.8 + 0.1 = ~20.0 ms; the Q4_K round ~22.0; plain unchanged.
+kind: profile
+question: what drafted rate and round do the NVFP4 drafter and the one-launch K|V store give on both targets
+  against the plain step and against muse-inference's bar, and does the NVFP4 drafter's tau hold per prompt
+  beside the Q8_0 drafter's?
+term: NVFP4 served drafted round time at the code prompt (gate_glimmer_dflash --draft split T_round), NVFP4
+  assistant drafter, n=512, RTX 5090 sm_120a; every cell's tau, drafted and plain tok/s beside it
+unit: ms
+predict: 19.5..20.6
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no compute process on the card at
+  start and end (witness lines), the binary built before the lease, two runs a cell for the NVFP4 drafter and
+  one for the Q8_0 drafter
+decide-in: report the table against the bar; the conv projections' 8-column Q8_0 gemvs (0.53 ms a block,
+  nsys) and the verify are the next terms
+decide-below: under 19.5: the draft gained more than the split; read the split per prompt before naming the
+  next lever
+decide-above: over 20.6: the n=512 draft or verify differs from the n=256 split; read the per-cell split first
