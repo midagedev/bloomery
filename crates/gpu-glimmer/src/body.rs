@@ -136,7 +136,7 @@ impl Bufs {
         Ok(Self {
             s: Rows::new(gpu.stream(), rows, hidden)?,
             f: FfnRows::new(gpu.stream(), rows, (hidden, ff))?,
-            attention: AttnScratch::new(gpu, bindings, rows)?,
+            attention: AttnScratch::new_columns(gpu, bindings, rows)?,
         })
     }
 

@@ -67,8 +67,9 @@ impl Head128Scratch {
     /// token-major copy, the widest projection's rows (`hidden`, `query` or `key_value`) at `cols` columns, one value where
     /// `cols` is 1 (no copy runs). [`Head128Scratch::bytes`] counts none of it: only a scratch whose layers have a
     /// projection with a gemv, at widths of whole 256-value super-blocks, holds it, and the card kernel crate
-    /// (`attention_h128::Scratch::planned_bytes`) adds it where it does, at the scratch's rows or the gemv's eight
-    /// columns, whichever is fewer.
+    /// adds it where it does (`attention_h128::Scratch::planned_bytes`: one column of a one-row scratch;
+    /// `planned_bytes_columns`: the scratch's rows or the gemv's eight columns, whichever is fewer). A family whose plan
+    /// does not add it builds its scratches with `Scratch::new`, which holds no arm past one row.
     #[must_use]
     pub fn narrow_bytes(self, cols: u64) -> Option<u64> {
         if cols == 0 {
