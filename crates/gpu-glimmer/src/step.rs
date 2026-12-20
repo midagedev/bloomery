@@ -190,7 +190,7 @@ impl Fixed<'_> {
             wide.run(
                 gpu,
                 self.w,
-                self.g32,
+                (self.g32, self.by_k),
                 (l, &layer.sites),
                 (&s.xn, m),
                 (&mut f.g, &mut f.u),

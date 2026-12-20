@@ -1,0 +1,21 @@
+# Round g5fverify: the verify's dense block as W4A16. The served verify's MLP today is the W4A4 tile at 8 columns: two
+# FP4 quantizes (one block a column, 8 multiprocessors, 7.9 us each in the g5d nsys), gate and up (52.8 us each) and
+# the down split over K (53.2): mlp_fp4k_m8 178.0 us. The W4A16 tile (no spills at 80 registers) read the gate at
+# 46.0 us (1.63 TB/s, g5fverify-w4a16 rerun); the same tile over gate, up and down with two BF16 conversions and the
+# elementwise SwiGLU between [derived]: 46 + 46 + down 46..56 (k 19,968: 156 steps, 416 blocks on 510 slots) + three
+# small launches 3..5 = 141..153 us, -25..-37 us a layer, -1.3..-1.9 ms a verify.
+kind: profile
+question: does the W4A16 tile carry the verify's dense block faster than the W4A4 tile with its split down?
+term: per-launch device time of the Glimmer MLP unit at 8 columns through the W4A16 entries (BF16 pairs of the normed
+  rows, gate, up, the elementwise SwiGLU, BF16 pairs, down), gate_nvfp4 --bench-kernels arm nvfp4_glim_mlp_w4_m8,
+  RTX 5090 sm_120a; the W4A4 unit with its split (nvfp4_glim_mlp_fp4k_m8) and the down alone (nvfp4_glim_down_w4_m8)
+  in the same sitting
+unit: us
+predict: 141..153
+condition: the lease held with this card through tools/ref/time-gate.sh, no compute process on the card at start
+  and end (witness lines), the binary built before the lease, gate_nvfp4 --bench-check green on every arm
+decide-in: route the served verify's dense block through W4A16 (gpu-glimmer wide.rs), held by the body gate's served
+  clauses and the dflash served_near_twin on the real folder
+decide-below: under 141: as in
+decide-above: over 153: keep the W4A4 tile with its split for the dense block; a fused SwiGLU-to-BF16 launch and the
+  down's tile shape are the terms to read before another try

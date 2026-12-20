@@ -47,9 +47,13 @@
 //!   gate, k and v at one column, each counted in `gemv` too) are exact: `steps` holds one per layer whose four are NVFP4 (the
 //!   description's tensor types) at every position, `pass_seat` and `rows` one per such layer at every tail step, the
 //!   wide-arm walks none.
-//! - `rows_quad_<set>`: the quad launches of the `rows` and `rows_served` walks' prompt passes of [`VERIFY_ROWS`] rows (the
-//!   pass's own scratch, `pass_take_arm_sites`): one a unit and quad layer, none on the wide arm. The quad at a verify's
-//!   columns is the gemv's bit for bit, so a route that stops firing moves no distance and only this count sees it.
+//! - `rows_quad_<set>`: the attention launches of the `rows` and `rows_served` walks' prompt passes of [`VERIFY_ROWS`] rows
+//!   (the pass's own scratch, `pass_take_arm_sites`): `rows` one quad a unit and quad layer and none on the wide arm or the
+//!   W4A16 arm; `rows_served` the W4A16 arm's five projections a unit of two rows or more and layer whose five are NVFP4
+//!   (`Scratch::set_served`), the quad at a one-row unit, none on the wide arm; and the dense block's W4A16 arm
+//!   (`pass_take_ffn_w4a16`) a layer of every `rows_served` unit of two rows or more where every layer's three dense sites
+//!   are NVFP4 at whole 128-value widths, never in `rows`. The quad at a verify's columns is the gemv's bit for bit and
+//!   the W4A16 arms move the rows within the served bands, so a route that stops firing moves no clause but this count.
 //! - `rows_are_steps_<set>`: the prompt as passes of [`VERIFY_ROWS`] rows, a verify's width (each attention projection a
 //!   column of the gemv, as the step's), against the steps walk: every tap row bit for bit, the logits within [`WALK_BAND`].
 //!   Every walk clause runs on the twin (`set_rows_exact` on, the dense block's sites the step's gemv).
@@ -151,8 +155,9 @@ mod gate {
     use bloomery_gpu_gates::{GateError, RefManifest, data_dir, ref_tensor_logical_in, verdict};
     use bloomery_gpu_glimmer::{
         GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, Tap, TapKind, VERIFY_ROWS, attach_pass,
-        attention_narrow_held, attention_take_arm_sites, pass_take_arm_sites, prefill_inputs,
-        prompt, prompt_steps, rows_wide, set_attention_narrow, set_rows_exact, set_taps, take_taps,
+        attention_narrow_held, attention_take_arm_sites, pass_take_arm_sites, pass_take_ffn_w4a16,
+        prefill_inputs, prompt, prompt_steps, rows_wide, set_attention_narrow, set_rows_exact,
+        set_taps, take_taps,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -431,6 +436,19 @@ mod gate {
         (0..inputs.model.layers)
             .filter(|&l| stems.iter().all(|s| nvfp4_at(inputs, Some(l), s)))
             .count()
+    }
+
+    /// Whether every layer's gate, up and down are NVFP4 at input widths of whole 128-value steps: the dense block's W4A16
+    /// arm then holds its stage and a served unit of 2..=8 rows runs it at every layer.
+    fn ffn_w4a16(inputs: &PlanInputs) -> bool {
+        let stems = ["ffn_gate", "ffn_up", "ffn_down"];
+        nvfp4_layers(inputs, &stems) == inputs.model.layers
+            && inputs.model.tensors.iter().all(|t| {
+                !stems
+                    .iter()
+                    .any(|s| t.name.ends_with(&format!(".{s}.weight")))
+                    || t.dims.first().is_some_and(|k| k % 128 == 0)
+            })
     }
 
     /// The one-column launches a one-row step of the folder cut makes, derived from the description's tensor types: the
@@ -1200,6 +1218,10 @@ mod gate {
         let vocab = inputs.spec.vocab as usize;
         let layers: Vec<usize> = (0..4).collect();
         let quad_layers = nvfp4_layers(&inputs, &["attn_q", "attn_gate", "attn_k", "attn_v"]);
+        let w4a16_layers = nvfp4_layers(
+            &inputs,
+            &["attn_q", "attn_gate", "attn_k", "attn_v", "attn_output"],
+        );
         let mut ok = true;
         let mut health = Health::default();
         println!(
@@ -1237,6 +1259,7 @@ mod gate {
             let mut walks = Vec::new();
             let mut arms = Vec::new();
             let mut unit_arms = Vec::new();
+            let mut ffn_runs = Vec::new();
             let mut served_wide = false;
             for (walk, narrow, exact) in [
                 (Walk::Steps, true, true),
@@ -1251,6 +1274,7 @@ mod gate {
                 set_rows_exact(&mut m, exact)?;
                 attention_take_arm_sites(&mut m)?;
                 pass_take_arm_sites(&mut m)?;
+                pass_take_ffn_w4a16(&mut m)?;
                 let fed = feed(
                     &mut m,
                     &mut health,
@@ -1261,6 +1285,7 @@ mod gate {
                 )?;
                 arms.push(attention_take_arm_sites(&mut m)?);
                 unit_arms.push(pass_take_arm_sites(&mut m)?);
+                ffn_runs.push(pass_take_ffn_w4a16(&mut m)?);
                 let (tap_band, logits_band) = match (narrow, exact) {
                     (_, false) => (SERVED_TAP_BAND, SERVED_LOGITS_BAND),
                     (true, true) => (TAP_BAND_NARROW, LOGITS_BAND_NARROW),
@@ -1381,29 +1406,50 @@ mod gate {
                     && twin.quad == 0,
             );
             // The quad launch at a verify's columns is the gemv's bit for bit, so no distance sees it skipped: the `rows`
-            // and `rows_served` walks' prompt passes of a verify's rows (on the pass's scratch) are counted instead, one
-            // quad launch a unit and quad layer, none on the wide arm.
+            // walk's prompt passes of a verify's rows (on the pass's scratch) are counted instead, one quad launch a unit and
+            // quad layer, none on the wide arm. The `rows_served` walk's units of two rows or more take the served W4A16 arm
+            // at each layer whose five projections are NVFP4 (`Scratch::set_served`: five projections a layer, the quad
+            // none), a one-row unit the quad; the arm moves the rows within the served bands, so only this count sees it
+            // skipped. The same walk's units of two rows or more run the dense block's W4A16 arm at every layer where every
+            // layer's three dense sites are NVFP4 at whole 128-value widths (`pass_take_ffn_w4a16`), the `rows` walk never.
             let units = seq.prompt.div_ceil(VERIFY_ROWS);
             let units_quad = (units * quad_layers) as u64;
+            let one_row = usize::from(seq.prompt % VERIFY_ROWS == 1);
+            let served_quad = (one_row * quad_layers) as u64;
+            let served_w4a16 = (5 * (units - one_row) * w4a16_layers) as u64;
             let (rows_pass, served_pass) = (unit_arms[4], unit_arms[5]);
+            let served_ffn = if ffn_w4a16(&inputs) {
+                ((units - one_row) * inputs.model.layers) as u64
+            } else {
+                0
+            };
+            let (rows_ffn, served_ffn_runs) = (ffn_runs[4], ffn_runs[5]);
             check(
                 &mut ok,
                 &format!("rows_quad_{}", seq.name),
                 &format!(
-                    "rows {} gemv {} wide {}/{units_quad} quad, rows_served {} gemv {} wide {}/{units_quad} quad ({units} \
-                     prompt units of up to {VERIFY_ROWS} rows)",
+                    "rows {} gemv {} wide {}/{units_quad} quad {} w4a16, rows_served {} gemv {} wide {}/{served_quad} quad \
+                     {}/{served_w4a16} w4a16, dense W4A16 rows {rows_ffn} rows_served {served_ffn_runs}/{served_ffn} \
+                     ({units} prompt units of up to {VERIFY_ROWS} rows, {w4a16_layers} W4A16 attention layers)",
                     rows_pass.gemv,
                     rows_pass.wide,
                     rows_pass.quad,
+                    rows_pass.w4a16,
                     served_pass.gemv,
                     served_pass.wide,
                     served_pass.quad,
+                    served_pass.w4a16,
                 ),
                 units_quad > 0
+                    && w4a16_layers > 0
                     && rows_pass.wide == 0
                     && served_pass.wide == 0
                     && rows_pass.quad == units_quad
-                    && served_pass.quad == units_quad,
+                    && rows_pass.w4a16 == 0
+                    && served_pass.quad == served_quad
+                    && served_pass.w4a16 == served_w4a16
+                    && rows_ffn == 0
+                    && served_ffn_runs == served_ffn,
             );
             let (steps, wide, pass) = (&walks[0], &walks[1], &walks[3]);
             let (worst, same, total) = walk_distance(wide, pass);

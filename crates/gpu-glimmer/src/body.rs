@@ -722,6 +722,14 @@ pub fn pass_take_arm_sites(m: &mut GlimmerModel) -> Result<ArmSites, GpuError> {
         .map_or_else(ArmSites::default, |p| p.b.attention.take_arm_sites()))
 }
 
+/// The dense block's W4A16 layer runs ([`crate::wide`]: a served unit or verify of 2..=`BY_NAME_COLS` rows on a load
+/// whose dense sites are all NVFP4 at widths of whole 128-value steps) the load's prompt pass enqueued since the last
+/// call, and zero them: zero on a load without the pass.
+pub fn pass_take_ffn_w4a16(m: &mut GlimmerModel) -> Result<u64, GpuError> {
+    let (_, _, body) = m.body_parts(WHAT)?;
+    Ok(body.pass.as_mut().map_or(0, |p| p.wide.take_runs_w4a16()))
+}
+
 /// Arm or disarm the taps of a loaded body, under eager steps (a capture then carries them): the
 /// embedding norm's and each layer's output rows, and the attention's, the block's and the join's
 /// at the layers `optional` names, from position `from` on. Each tap waits for the stream, so

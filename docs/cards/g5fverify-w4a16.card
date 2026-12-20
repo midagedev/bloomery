@@ -1,0 +1,24 @@
+# Round g5fverify: the verify's attention projections as W4A16. Today a verify layer's q|gate|k|v is one int8 tensor-core
+# quad (63.5 us, 0.51 TB/s: two m16n8k32 products a 32-value unit to keep the gemv's bits) and o its mma gemv (28.1 us),
+# each behind a q8_1 quantize (1.3 us): 94.2 us of 47.9 MB. The W4A16 tile decodes each weight value exactly to BF16
+# (code and sub-block scale, ~25 ALU ops a 16x8x16 product, ~3.4 us of issue over the 226k products) and reads the
+# normed rows as BF16 pairs; 16 rows a block, eight warps over K, four blocks an SM (32 warps, ~32 KB of weight loads
+# in flight an SM against the ~16 KB 1.6 TB/s needs) [derived]: the bytes at 1.4..1.6 TB/s are 30..34 us, plus two
+# conversion launches ~1.5 us each: 33..45 us for the unit. The head (756 MB) at 1.55..1.7 TB/s: 445..490 us.
+kind: profile
+question: does the W4A16 tile read the attention projections and the head at the card's bandwidth at a verify's
+  eight columns, so the served verify's attention can take it?
+term: per-launch device time of the Glimmer attention unit at 8 columns through the W4A16 entries (BF16 pairs of the
+  normed rows, q|gate|k|v in one launch, BF16 pairs of o's input, o), gate_nvfp4 --bench-kernels arm
+  nvfp4_glim_attn_w4_m8, 16 eager launches after the warm-up, RTX 5090 sm_120a; the head, gate and down W4A16 arms and
+  the 16-column arms beside it
+unit: us
+predict: 33..45
+condition: the lease held with this card through tools/ref/time-gate.sh, no compute process on the card at start
+  and end (witness lines), the binary built before the lease, gate_nvfp4 --bench-check green on the W4A16 arms (f64
+  reference rel_rms <= 1e-4 at 2, 8, 13 and 16 columns) before the timed run
+decide-in: keep the served verify's attention on the W4A16 arm, run gate_glimmer_body and the dflash served_near_twin
+  on the real folder, then the sitting
+decide-below: under 33: as in, and price the head on the same tile next (a served head arm)
+decide-above: over 45: the tile is latency-bound; give a block 32 rows or two steps of loads ahead and bench again
+  before the gates

@@ -76,14 +76,19 @@
 
 use crate::cores::{MMA_TILE_PITCH, MMA_TILE_ROWS, mma_s8_16x8x32, table16, table16_word};
 use crate::elem::silu_mul;
+use crate::fault::{FaultSink, FaultSite};
 use crate::kquant::q8_0::q8_0_code;
 use crate::planes::{self, Format};
 use crate::tensor::Q8Act;
 use crate::{DeviceTensor, GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::bf16x2::fma_bf16x2;
+use cuda_device::convert::cvt_bf16x2_f32;
 use cuda_device::dotprod::dp4a_s32;
 use cuda_device::float::mul_rn_f32;
+use cuda_device::prmt::prmt;
 use cuda_device::vector::{U32x4, as_vectors};
+use cuda_device::wmma::mma_m16n8k16_f32_bf16;
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
@@ -752,6 +757,27 @@ const MMA_LANES: usize = 32 / MMA_WARPS;
 /// A lane's partials in [`mma_tile`]'s shared array (the shared tile's pitch).
 const MMA_PITCH: usize = MMA_TILE_PITCH;
 const _: () = assert!(MMA_WARPS * MMA_LANES == 32);
+
+/// Rows a block of the W4A16 entries computes: one m16n8k16 tile a warp, the block's eight warps over
+/// the K steps of its rows ([`w4a16_tile`]).
+const W4_ROWS: usize = 16;
+/// Values of K a warp of [`w4a16_tile`] takes a step: four 32-value units, one a lane of a quad.
+const W4_STEP: usize = 128;
+/// Columns a W4A16 launch takes: two n8 tiles.
+pub const W4A16_COLS: usize = 16;
+/// The W4A16 entries' partials in shared memory: eight warps, two n8 tiles, 32 lanes, four values.
+const W4_PART: usize = 8 * 2 * 32 * 4;
+/// What the W4A16 tile's weight values carry beyond their own: the code's BF16 form is its value times
+/// 2^-126 (its three magnitude bits placed under the BF16 exponent), the scale's its UE4M3 value times
+/// 2^118 (the most that keeps 448 inside BF16), so each product is the weight times 2^-8, which the
+/// epilogue's multiply by `scale · 2^8` returns. [`ue4m3_half`] is half the scale, so it is lifted by
+/// 2^119.
+const W4_SCALE_LIFT: f32 = f32::from_bits((127 + 119) << 23);
+/// The epilogue's lift: 2^8.
+const W4_OUT_LIFT: f32 = 256.0;
+/// A BF16 pair of negative zeros: a product plus it is the product, rounded once (`fma.rn.bf16x2` is
+/// the BF16 pair multiply of every card from sm_80; `mul.rn.bf16x2` asks sm_90).
+const W4_NEG_ZERO: u32 = 0x8000_8000;
 
 // The entry's launch attributes spell the block as a literal.
 const _: () = assert!(NV_BLOCK == 256);
@@ -1519,6 +1545,420 @@ mod nvfp4_kernels {
             }
         }
     }
+
+    /// The words of BF16 pairs [`bf16_pairs`] wrote into f32 storage.
+    #[inline(always)]
+    fn bf16_words(xb: &[f32]) -> &[u32] {
+        // SAFETY: u32 and f32 have one size and alignment, and every bit pattern is a u32.
+        unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) }
+    }
+
+    /// The two BF16 pairs of halfword `h` of code word `word`: its low byte holds values `b` and `b + 8`
+    /// of a sub-block (low nibble first), its high byte `b + 1` and `b + 9`, and the pairs are `(b, b +
+    /// 1)` and `(b + 8, b + 9)`, each value its E2M1 code times 2^-126 ([`W4_SCALE_LIFT`]): the sign
+    /// to bit 15 and the three magnitude bits under the exponent, which for the code 1 (0.5) is BF16's
+    /// smallest subnormal times 2^126 as well.
+    #[inline(always)]
+    fn w4_pairs(word: u32, h: u32) -> (u32, u32) {
+        // Byte 2h to byte 0, byte 2h + 1 to byte 2, zeros between (selector nibble 4 is `b`'s byte 0).
+        let v = prmt(word, 0, 0x4140 + 0x0202 * h);
+        (
+            ((v & 0x0007_0007) << 6) | ((v & 0x0008_0008) << 12),
+            ((v & 0x0070_0070) << 2) | ((v & 0x0080_0080) << 8),
+        )
+    }
+
+    /// The BF16 pair of a UE4M3 scale byte lifted by 2^118 ([`W4_SCALE_LIFT`]), exact.
+    #[inline(always)]
+    fn w4_scale(byte: u32) -> u32 {
+        let s = ue4m3_half(byte) * W4_SCALE_LIFT;
+        cvt_bf16x2_f32(s, s)
+    }
+
+    /// Rows `row0 .. row0 + 16` of one NVFP4 tensor against the `m` (1..=16) BF16 columns `xb`
+    /// (W4A16): each weight value decoded exactly to BF16 (its code and its sub-block's scale), the
+    /// products on the BF16 tensor cores into f32, `y[c · n_rows + r]` (token-major) the sum times
+    /// `scale`. Not the gemv's rule: a served arm, its rounding the columns' BF16 and the tensor
+    /// cores' order.
+    ///
+    /// Warp `w` takes K steps `w, w + 8, …` of [`W4_STEP`] values. Lane `(g, t)` of a step loads
+    /// unit `4s + t` (its four code words, 32 values) of rows `g` and `g + 8` and the same unit of
+    /// column `g` (and `g + 8`), and its eight m16n8k16 products each take one halfword of a code
+    /// word: the K slots `2t, 2t + 1, 2t + 8, 2t + 9` of a product are values `b, b + 1, b + 8, b +
+    /// 9` of one sub-block of the lane's own unit, for the weight's rows and the column's alike, so
+    /// every lane's slots meet the same K and each value of K is taken once. A product's weight
+    /// fragment is decoded once and serves both column tiles; the columns are read a sub-block (two
+    /// vectors) at a time. The warps' partials meet in shared memory and every thread sums one
+    /// value's eight in warp order.
+    ///
+    /// # Safety
+    ///
+    /// `part` is this block's shared array of [`W4_PART`] values and every thread of the block calls
+    /// this with the same `row0`; `qs` holds `n_rows · n_units` vectors (one 32-value unit each) and
+    /// `e` `n_rows · n_units / 2` words, `n_units` a multiple of 4; `xb` holds `m` columns of
+    /// `n_units · 4` vectors (eight BF16 values each); `y` holds `m · n_rows` values, of which this
+    /// block writes those of its rows; `1 <= m <= 16`.
+    #[inline(always)]
+    unsafe fn w4a16_tile(
+        (qs, e, n_rows, row0): (&[U32x4], &[u32], usize, usize),
+        xb: &[U32x4],
+        (m, n_units): (usize, usize),
+        scale: f32,
+        part: *mut f32,
+        y: &mut DisjointSlice<f32>,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let (w, lane) = (tid / 32, tid % 32);
+        let (g, t) = (lane >> 2, lane & 3);
+        let steps = n_units / 4;
+        let col_vecs = 4 * n_units;
+        let tiles = if m > 8 { 2 } else { 1 };
+        // Rows past n_rows read row0's words, columns past m column 0's (never written).
+        let (ra, rb) = (row0 + g, row0 + g + 8);
+        let ra = if ra < n_rows { ra } else { row0 };
+        let rb = if rb < n_rows { rb } else { row0 };
+        let (c0, c1) = (if g < m { g } else { 0 }, if g + 8 < m { g + 8 } else { 0 });
+        // The unit's scale bytes: 2 (u & 1) and 2 (u & 1) + 1 of its block's word, u & 1 = t & 1.
+        let sh = 16 * (t & 1) as u32;
+        let (mut acc0, mut acc1) = ([0.0f32; 4], [0.0f32; 4]);
+        // The walk over the warp's steps, `$two` whether the second column tile runs.
+        macro_rules! walk {
+            ($two:literal) => {{
+                let mut s = w;
+                while s < steps {
+                    let u = 4 * s + t;
+                    let (ia, ib) = (ra * n_units + u, rb * n_units + u);
+                    // SAFETY: ra, rb < n_rows and u < n_units, so ia, ib < qs.len() and ia >> 1,
+                    // ib >> 1 < e.len() (this fn's contract).
+                    let (wa, wb, ea, eb) = unsafe {
+                        (
+                            qs.get_unchecked(ia).0,
+                            qs.get_unchecked(ib).0,
+                            *e.get_unchecked(ia >> 1),
+                            *e.get_unchecked(ib >> 1),
+                        )
+                    };
+                    // Sub-block `$sub`'s four products: its scales, its two column vectors a tile.
+                    macro_rules! sub {
+                        ($sub:literal) => {{
+                            let sa = w4_scale((ea >> (sh + 8 * $sub)) & 0xff);
+                            let sb = w4_scale((eb >> (sh + 8 * $sub)) & 0xff);
+                            let column = |c: usize| {
+                                let at = c * col_vecs + 4 * u + 2 * $sub;
+                                // SAFETY: the column is below m, of col_vecs vectors, and 4u + 3 <
+                                // 4 n_units = col_vecs (this fn's contract).
+                                unsafe { [xb.get_unchecked(at).0, xb.get_unchecked(at + 1).0] }
+                            };
+                            let x0 = column(c0);
+                            let x1 = if $two { column(c1) } else { x0 };
+                            macro_rules! product {
+                                ($j:literal) => {{
+                                    // Code word 2 $sub + $j / 2, its halfword $j % 2: values b (= 4
+                                    // ($j / 2) + 2 h) and b + 1 of the sub-block, and b + 8, b + 9,
+                                    // whose column words are $j of the sub-block's two vectors.
+                                    const WORD: usize = 2 * $sub + $j / 2;
+                                    const H: u32 = $j % 2;
+                                    let (alo, ahi) = w4_pairs(wa[WORD], H);
+                                    let (blo, bhi) = w4_pairs(wb[WORD], H);
+                                    let a = [
+                                        fma_bf16x2(alo, sa, W4_NEG_ZERO),
+                                        fma_bf16x2(blo, sb, W4_NEG_ZERO),
+                                        fma_bf16x2(ahi, sa, W4_NEG_ZERO),
+                                        fma_bf16x2(bhi, sb, W4_NEG_ZERO),
+                                    ];
+                                    // SAFETY: every lane of the warp runs this product with its
+                                    // own fragments.
+                                    acc0 = unsafe {
+                                        mma_m16n8k16_f32_bf16(acc0, a, [x0[0][$j], x0[1][$j]])
+                                    };
+                                    if $two {
+                                        // SAFETY: as the first tile's.
+                                        acc1 = unsafe {
+                                            mma_m16n8k16_f32_bf16(acc1, a, [x1[0][$j], x1[1][$j]])
+                                        };
+                                    }
+                                }};
+                            }
+                            product!(0);
+                            product!(1);
+                            product!(2);
+                            product!(3);
+                        }};
+                    }
+                    sub!(0);
+                    sub!(1);
+                    s += 8;
+                }
+            }};
+        }
+        if tiles > 1 {
+            walk!(true);
+        } else {
+            walk!(false);
+        }
+        // SAFETY: part holds W4_PART values (this fn's contract); warp w, tile nt, lane and value i
+        // index a distinct slot, one writer each.
+        unsafe {
+            let at = part.add((w * 2 * 32 + lane) * 4);
+            *at = acc0[0];
+            *at.add(1) = acc0[1];
+            *at.add(2) = acc0[2];
+            *at.add(3) = acc0[3];
+            if tiles > 1 {
+                let at = part.add(((w * 2 + 1) * 32 + lane) * 4);
+                *at = acc1[0];
+                *at.add(1) = acc1[1];
+                *at.add(2) = acc1[2];
+                *at.add(3) = acc1[3];
+            }
+        }
+        thread::sync_threads();
+        // Thread (nt, lane, i) sums its value over the warps: row g + 8 (i >> 1), column 8 nt + 2 t
+        // + (i & 1) of the fragment lane names.
+        let (nt, i) = (tid >> 7, tid & 3);
+        let (fg, ft) = ((tid >> 4) & 7, (tid >> 2) & 3);
+        let (r, c) = (row0 + fg + 8 * (i >> 1), 8 * nt + 2 * ft + (i & 1));
+        if nt < tiles && c < m && r < n_rows {
+            let mut sum = 0.0f32;
+            let mut v = 0;
+            while v < 8 {
+                // SAFETY: (v · 2 + nt) · 128 + (tid & 127) < W4_PART, written before the barrier.
+                sum += unsafe { *part.add((v * 2 + nt) * 128 + (tid & 127)) };
+                v += 1;
+            }
+            // SAFETY: c < m and r < n_rows, so c · n_rows + r < m · n_rows <= y.len(); this thread
+            // is the value's only writer.
+            unsafe { *y.get_unchecked_mut(c * n_rows + r) = sum * scale };
+        }
+    }
+
+    /// `y = scale · W · x` over `m` (1..=16) BF16 columns `xb` on the BF16 tensor cores (W4A16,
+    /// [`w4a16_tile`]): 16 rows a block, token-major.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 3)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= n_rows * 8 * n_blk,
+            e.len() >= n_rows * n_blk,
+            xb.len() >= m * 32 * n_blk,
+            y.len() >= m * n_rows,
+            m >= 1,
+            m <= 16
+        )
+    )]
+    pub fn nvfp4_w4a16(
+        qs: &[u32],
+        e: &[u32],
+        xb: &[f32],
+        n_rows: u32,
+        m: u32,
+        n_blk: u32,
+        scale: f32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut PART: SharedArray<f32, W4_PART> = SharedArray::UNINIT;
+        // SAFETY: the block's own shared array, every thread's same pointer.
+        let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
+        // The launcher hands whole vectors (k a multiple of 128), so the views exist; the return is
+        // grid-uniform.
+        let (Some(qv), Some(xv)) = (as_vectors::<U32x4>(qs), as_vectors::<U32x4>(bf16_words(xb)))
+        else {
+            return;
+        };
+        let n_rows = n_rows as usize;
+        let row0 = thread::blockIdx_x() as usize * W4_ROWS;
+        // SAFETY: n_units = 2 n_blk, a multiple of 4 (k a multiple of 128); the launch contract
+        // bounds qs, e, xb and y as w4a16_tile's contract asks; every thread has the same row0.
+        unsafe {
+            w4a16_tile(
+                (qv, e, n_rows, row0),
+                xv,
+                (m as usize, 2 * n_blk as usize),
+                scale * W4_OUT_LIFT,
+                part,
+                &mut y,
+            );
+        }
+    }
+
+    /// [`nvfp4_w4a16`] over four tensors of one input in one launch (an attention layer's q,
+    /// output gate, k and v): the blocks `[0, ceil(n0/16))` run tensor 0's rows, the next
+    /// `ceil(n1/16)` tensor 1's, and so on.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 3)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs0.len() >= n0 * 8 * n_blk,
+            e0.len() >= n0 * n_blk,
+            y0.len() >= m * n0,
+            qs1.len() >= n1 * 8 * n_blk,
+            e1.len() >= n1 * n_blk,
+            y1.len() >= m * n1,
+            qs2.len() >= n2 * 8 * n_blk,
+            e2.len() >= n2 * n_blk,
+            y2.len() >= m * n2,
+            qs3.len() >= n3 * 8 * n_blk,
+            e3.len() >= n3 * n_blk,
+            y3.len() >= m * n3,
+            xb.len() >= m * 32 * n_blk,
+            m >= 1,
+            m <= 16
+        )
+    )]
+    pub fn nvfp4_w4a16_quad(
+        qs0: &[u32],
+        e0: &[u32],
+        qs1: &[u32],
+        e1: &[u32],
+        qs2: &[u32],
+        e2: &[u32],
+        qs3: &[u32],
+        e3: &[u32],
+        xb: &[f32],
+        n0: u32,
+        n1: u32,
+        n2: u32,
+        n3: u32,
+        m: u32,
+        n_blk: u32,
+        s0: f32,
+        s1: f32,
+        s2: f32,
+        s3: f32,
+        mut y0: DisjointSlice<f32>,
+        mut y1: DisjointSlice<f32>,
+        mut y2: DisjointSlice<f32>,
+        mut y3: DisjointSlice<f32>,
+    ) {
+        static mut PART: SharedArray<f32, W4_PART> = SharedArray::UNINIT;
+        // SAFETY: as nvfp4_w4a16's.
+        let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
+        let (n0, n1, n2, n3) = (n0 as usize, n1 as usize, n2 as usize, n3 as usize);
+        let (b0, b1, b2) = (
+            n0.div_ceil(W4_ROWS),
+            n1.div_ceil(W4_ROWS),
+            n2.div_ceil(W4_ROWS),
+        );
+        let block = thread::blockIdx_x() as usize;
+        let cols = (m as usize, 2 * n_blk as usize);
+        let Some(xv) = as_vectors::<U32x4>(bf16_words(xb)) else {
+            return;
+        };
+        // The tensor this block runs and its first row: block-uniform. A plane the launcher hands is
+        // whole vectors, so each view exists. SAFETY (each arm): the launch contract is
+        // w4a16_tile's for the tensor the arm names; every thread of the block takes the same arm
+        // with the same row0.
+        unsafe {
+            macro_rules! arm {
+                ($qs:ident, $e:ident, $n:ident, $row0:expr, $s:ident, $y:ident) => {{
+                    let Some(qv) = as_vectors::<U32x4>($qs) else {
+                        return;
+                    };
+                    w4a16_tile(
+                        (qv, $e, $n, $row0),
+                        xv,
+                        cols,
+                        $s * W4_OUT_LIFT,
+                        part,
+                        &mut $y,
+                    )
+                }};
+            }
+            if block < b0 {
+                arm!(qs0, e0, n0, block * W4_ROWS, s0, y0);
+            } else if block < b0 + b1 {
+                arm!(qs1, e1, n1, (block - b0) * W4_ROWS, s1, y1);
+            } else if block < b0 + b1 + b2 {
+                arm!(qs2, e2, n2, (block - b0 - b1) * W4_ROWS, s2, y2);
+            } else {
+                arm!(qs3, e3, n3, (block - b0 - b1 - b2) * W4_ROWS, s3, y3);
+            }
+        }
+    }
+
+    /// The BF16 columns the W4A16 entries read: word `i` of `out` holds values `2i` and `2i + 1` of
+    /// `x` (the first in the low half), each rounded to nearest even, for `i < n`; `out` is f32
+    /// storage that holds the pair's bits (a staging buffer the step already owns). A value that is
+    /// not finite raises [`FaultSite::F32Product`] (and converts as it is).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (x.len() >= 2 * n, out.len() >= n)
+    )]
+    pub fn bf16_pairs(x: &[f32], n: u32, fault: FaultSink, mut out: DisjointSlice<f32>) {
+        let i = thread::index_1d().get();
+        if i >= n as usize {
+            return;
+        }
+        // SAFETY: i < n, so 2i + 1 < 2n <= x.len() and i < out.len() (launch contract); one
+        // thread a word.
+        unsafe {
+            let (a, b) = (*x.get_unchecked(2 * i), *x.get_unchecked(2 * i + 1));
+            if !(a.is_finite() && b.is_finite()) {
+                fault.raise(FaultSite::F32Product);
+            }
+            *out.get_unchecked_mut(i) = f32::from_bits(cvt_bf16x2_f32(a, b));
+        }
+    }
+
+    /// The BF16 columns a W4A16 down reads of a gated block's gate and up rows: word `i` of
+    /// `out` holds rule `act` (`kquant::act::apply`, its `limit`) of gate and up values `2i` and
+    /// `2i + 1`, each rounded to nearest even, the first in the low half, for `i < n`. A gate or up
+    /// value that is not finite raises [`FaultSite::F32Product`] (and its value is NaN).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (g.len() >= 2 * n, u.len() >= 2 * n, out.len() >= n)
+    )]
+    pub fn act_bf16_pairs(
+        g: &[f32],
+        u: &[f32],
+        n: u32,
+        act: u32,
+        limit: f32,
+        fault: FaultSink,
+        mut out: DisjointSlice<f32>,
+    ) {
+        let i = thread::index_1d().get();
+        if i >= n as usize {
+            return;
+        }
+        // SAFETY: i < n, so 2i + 1 < 2n <= g.len(), u.len() and i < out.len() (launch
+        // contract); one thread a word.
+        unsafe {
+            let a = crate::kquant::act::apply_checked(
+                act,
+                limit,
+                *g.get_unchecked(2 * i),
+                *u.get_unchecked(2 * i),
+                fault,
+            );
+            let b = crate::kquant::act::apply_checked(
+                act,
+                limit,
+                *g.get_unchecked(2 * i + 1),
+                *u.get_unchecked(2 * i + 1),
+                fault,
+            );
+            *out.get_unchecked_mut(i) = f32::from_bits(cvt_bf16x2_f32(a, b));
+        }
+    }
 }
 
 /// An NVFP4 weight resident in the card layout: the two planes of
@@ -1753,6 +2193,211 @@ impl Nvfp4Kernels {
             y3,
         )?;
         Ok(())
+    }
+
+    /// Enqueue the BF16 columns the W4A16 entries read ([`Self::enqueue_w4a16`]): `out`'s first
+    /// `n / 2` words hold `x`'s first `n` values as BF16 pairs (the first of each in the low half),
+    /// in f32 storage. A value that is not finite raises [`FaultSite::F32Product`] into `fault`.
+    /// An odd `n` or a short buffer is a named error. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_bf16_pairs(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<f32>,
+        n: usize,
+        fault: FaultSink,
+        out: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_bf16_pairs";
+        if !n.is_multiple_of(2) || x.len() < n || out.len() < n / 2 {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "an even count of values within x and pairs within out; got {n} of {} and {} \
+                     words",
+                    x.len(),
+                    out.len()
+                ),
+            ));
+        }
+        let pairs = launch_u32(what, "pairs", n / 2)?;
+        let prep = self.module.prepare_bf16_pairs(LaunchConfig1D::new(
+            pairs.div_ceil(NV_BLOCK),
+            NV_BLOCK,
+            0,
+        ))?;
+        self.module
+            .bf16_pairs(stream, &prep, x, pairs, fault, out)?;
+        Ok(())
+    }
+
+    /// Enqueue the BF16 pairs of rule `act` over the first `n` gate and up values
+    /// (`act_bf16_pairs`): a gated block's rows as its W4A16 down reads them. An odd `n`, short
+    /// buffers or an activation with no device code is a named error.
+    pub fn enqueue_act_bf16_pairs(
+        &self,
+        stream: &CudaStream,
+        (g, u): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        n: usize,
+        act: crate::kquant::Act,
+        fault: FaultSink,
+        out: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_act_bf16_pairs";
+        if !n.is_multiple_of(2) || g.len() < n || u.len() < n || out.len() < n / 2 {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "an even count of values within gate and up and pairs within out; got {n} of \
+                     {}, {} and {} words",
+                    g.len(),
+                    u.len(),
+                    out.len()
+                ),
+            ));
+        }
+        let (code, limit) = act.code(what)?;
+        let pairs = launch_u32(what, "pairs", n / 2)?;
+        let prep = self.module.prepare_act_bf16_pairs(LaunchConfig1D::new(
+            pairs.div_ceil(NV_BLOCK),
+            NV_BLOCK,
+            0,
+        ))?;
+        self.module
+            .act_bf16_pairs(stream, &prep, g, u, pairs, code, limit, fault, out)?;
+        Ok(())
+    }
+
+    /// Enqueue `y = scale · W · x` over the `m` (1..=[`W4A16_COLS`]) BF16 columns `xb` of `k`
+    /// values each ([`Self::enqueue_bf16_pairs`]), token-major (`y[c · rows + r]`), on the BF16
+    /// tensor cores: each weight value decoded exactly to BF16, the products summed in f32 (W4A16,
+    /// the `nvfp4_w4a16` entry). Not [`Self::enqueue_gemv`]'s rule: a served arm, its values the
+    /// gemv's within the columns' BF16 rounding. `k` not a multiple of 128, planes of another
+    /// width, a column count outside 1..=16 or a short buffer is a named error. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_w4a16(
+        &self,
+        stream: &CudaStream,
+        w: Nvfp4Weight<'_>,
+        xb: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_w4a16";
+        let rows = Self::check_w4a16(what, w, xb, (m, k), y)?;
+        let grid = launch_u32(what, "grid", rows.div_ceil(W4_ROWS))?;
+        let prep = self
+            .module
+            .prepare_nvfp4_w4a16(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.nvfp4_w4a16(
+            stream,
+            &prep,
+            w.qs.buf(),
+            w.e.buf(),
+            xb,
+            launch_u32(what, "n_rows", rows)?,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_blk", k / NV_BLOCK_VALUES)?,
+            w.scale,
+            y,
+        )?;
+        Ok(())
+    }
+
+    /// [`Self::enqueue_w4a16`] over four tensors of one input in one launch (`nvfp4_w4a16_quad`):
+    /// an attention layer's q, output gate, k and v.
+    pub fn enqueue_w4a16_quad(
+        &self,
+        stream: &CudaStream,
+        parts: [Nvfp4Weight<'_>; 4],
+        xb: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        [y0, y1, y2, y3]: [&mut DeviceBuffer<f32>; 4],
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_w4a16_quad";
+        let rows = [
+            Self::check_w4a16(what, parts[0], xb, (m, k), y0)?,
+            Self::check_w4a16(what, parts[1], xb, (m, k), y1)?,
+            Self::check_w4a16(what, parts[2], xb, (m, k), y2)?,
+            Self::check_w4a16(what, parts[3], xb, (m, k), y3)?,
+        ];
+        let grid = launch_u32(what, "grid", rows.iter().map(|r| r.div_ceil(W4_ROWS)).sum())?;
+        let prep = self
+            .module
+            .prepare_nvfp4_w4a16_quad(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.nvfp4_w4a16_quad(
+            stream,
+            &prep,
+            parts[0].qs.buf(),
+            parts[0].e.buf(),
+            parts[1].qs.buf(),
+            parts[1].e.buf(),
+            parts[2].qs.buf(),
+            parts[2].e.buf(),
+            parts[3].qs.buf(),
+            parts[3].e.buf(),
+            xb,
+            launch_u32(what, "n_rows 0", rows[0])?,
+            launch_u32(what, "n_rows 1", rows[1])?,
+            launch_u32(what, "n_rows 2", rows[2])?,
+            launch_u32(what, "n_rows 3", rows[3])?,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_blk", k / NV_BLOCK_VALUES)?,
+            parts[0].scale,
+            parts[1].scale,
+            parts[2].scale,
+            parts[3].scale,
+            y0,
+            y1,
+            y2,
+            y3,
+        )?;
+        Ok(())
+    }
+
+    /// The W4A16 launch checks: the code plane's and the columns' 16-byte alignment, `k` a
+    /// multiple of [`W4_STEP`], the planes' widths at `k` over one row count, 1 to
+    /// [`W4A16_COLS`] columns of `k / 2` words and an output of `m · rows` values. The row count.
+    fn check_w4a16(
+        what: &'static str,
+        w: Nvfp4Weight<'_>,
+        xb: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        y: &DeviceBuffer<f32>,
+    ) -> Result<usize, GpuError> {
+        crate::tensor::check_alignment::<U32x4, _>(what, "qs", w.qs.buf())?;
+        crate::tensor::check_alignment::<U32x4, _>(what, "xb", xb)?;
+        let rows = w.qs.rows();
+        if !k.is_multiple_of(W4_STEP)
+            || w.qs.cols() != k / 8
+            || w.e.cols() != k / NV_BLOCK_VALUES
+            || w.e.rows() != rows
+        {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "NVFP4 planes at K={k} (a multiple of {W4_STEP}) are {} and {} words a row \
+                     over one row count; got {rows} x {} and {} x {}",
+                    k / 8,
+                    k / NV_BLOCK_VALUES,
+                    w.qs.cols(),
+                    w.e.rows(),
+                    w.e.cols()
+                ),
+            ));
+        }
+        if !(1..=W4A16_COLS).contains(&m) || xb.len() < m * k / 2 || y.len() < m * rows {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "1 <= m <= {W4A16_COLS} columns of {} words and m*rows outputs; got m = {m}, \
+                     {} words, {} outputs for {rows} rows",
+                    k / 2,
+                    xb.len(),
+                    y.len()
+                ),
+            ));
+        }
+        Ok(rows)
     }
 
     /// The launch checks every gemv entry shares: the code plane's 16-byte
@@ -2325,6 +2970,120 @@ mod tests {
                 );
             }
             eprintln!("quad {rows:?} x {k}: every row equal bit for bit");
+        }
+    }
+
+    /// The W4A16 entry (each weight value decoded exactly to BF16, the columns rounded to BF16,
+    /// the products on the tensor cores) is the f64 product of the rows as the file's rule
+    /// dequantizes them and the columns' BF16 values, times the tensor scale: 250, 37, 16 and 5
+    /// rows (tiles of 16 whole and not), widths of 52 and 3 steps of 128 values (a warp's last
+    /// step part way through the block's eight, and fewer steps than warps), one to sixteen
+    /// columns (inside the first n8 tile, at its end, inside the second and at its end), a
+    /// subnormal UE4M3 scale in every 61st block, every output written; within 1e-5 relative RMS
+    /// (f32 sums of up to 6,656 products: measured 1.8e-7). The quad entry over the four tensors
+    /// is each one's single entry bit for bit. Mutants: a code word's halfwords swapped in the
+    /// decode; the second sub-block read at the first's scale.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_w4a16_is_the_f64_product_of_the_bf16_columns() {
+        const SCALE: f32 = 0.375;
+        const ROWS: [usize; 4] = [250, 37, 16, 5];
+        let gpu = crate::Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let kernels = Nvfp4Kernels::load(gpu.context()).expect("NVFP4 kernels");
+        let mut rng = crate::test_gguf::Rng(0x0f4a_16b0);
+        let bf16 = |v: f32| {
+            let b = v.to_bits();
+            f32::from_bits(b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000)
+        };
+        for k in [6656, 384] {
+            let tensors: Vec<_> = ROWS
+                .iter()
+                .map(|&rows| {
+                    let mut bytes =
+                        crate::test_gguf::nvfp4_random_scales(rows, k, &mut rng, 0x30..0x48);
+                    for (b, block) in bytes.chunks_exact_mut(36).enumerate() {
+                        if b % 61 == 0 {
+                            block[0] = 1 + rng.below(7) as u8;
+                        }
+                    }
+                    let dec = crate::test_gguf::nvfp4_host_rows(&bytes, rows, k, 1.0);
+                    let planes = repack::<Nvfp4>(&bytes, rows, k).unwrap_or_else(|e| panic!("{e}"));
+                    let qs =
+                        DeviceTensor::upload(stream, &planes.qs, rows, k / 8).expect("code plane");
+                    let e =
+                        DeviceTensor::upload(stream, &planes.e, rows, k / 64).expect("scale plane");
+                    (dec, qs, e)
+                })
+                .collect();
+            let weight = |i: usize| Nvfp4Weight {
+                qs: &tensors[i].1,
+                e: &tensors[i].2,
+                scale: SCALE,
+            };
+            for m in [1, 2, 8, 9, 13, 16] {
+                let x: Vec<f32> = (0..m * k).map(|_| rng.uni(-3.0, 3.0)).collect();
+                let xd = DeviceBuffer::from_host(stream, &x).expect("columns");
+                let mut xb = DeviceBuffer::<f32>::zeroed(stream, m * k / 2).expect("BF16 pairs");
+                kernels
+                    .enqueue_bf16_pairs(stream, &xd, m * k, gpu.unlabelled_sink(), &mut xb)
+                    .expect("BF16 pairs launch");
+                let mut single = Vec::new();
+                for (i, (dec, ..)) in tensors.iter().enumerate() {
+                    let rows = ROWS[i];
+                    let mut y =
+                        DeviceBuffer::from_host(stream, &vec![f32::NAN; m * rows]).expect("output");
+                    kernels
+                        .enqueue_w4a16(stream, weight(i), &xb, (m, k), &mut y)
+                        .expect("W4A16 launch");
+                    let y = y.to_host_vec(stream).expect("output read");
+                    let (mut err, mut norm) = (0.0f64, 0.0f64);
+                    for (c, col) in x.chunks_exact(k).enumerate() {
+                        for (r, row) in dec.chunks_exact(k).enumerate() {
+                            let want = row
+                                .iter()
+                                .zip(col)
+                                .map(|(&a, &b)| f64::from(a) * f64::from(bf16(b)))
+                                .sum::<f64>()
+                                * f64::from(SCALE);
+                            err += (f64::from(y[c * rows + r]) - want).powi(2);
+                            norm += want * want;
+                        }
+                    }
+                    let rel = (err / norm).sqrt();
+                    println!("w4a16 k={k} m={m} rows={rows}: rel_rms {rel:.3e}");
+                    assert!(rel <= 1e-5, "k={k} m={m} rows={rows}: rel_rms {rel:.3e}");
+                    single.push(y);
+                }
+                let mut ys: Vec<DeviceBuffer<f32>> = ROWS
+                    .iter()
+                    .map(|&rows| {
+                        DeviceBuffer::from_host(stream, &vec![f32::NAN; m * rows])
+                            .expect("quad output")
+                    })
+                    .collect();
+                let [y0, y1, y2, y3] = ys.as_mut_slice() else {
+                    panic!("four quad outputs");
+                };
+                kernels
+                    .enqueue_w4a16_quad(
+                        stream,
+                        [weight(0), weight(1), weight(2), weight(3)],
+                        &xb,
+                        (m, k),
+                        [y0, y1, y2, y3],
+                    )
+                    .expect("quad launch");
+                for (i, y) in ys.iter().enumerate() {
+                    let got = y.to_host_vec(stream).expect("quad read");
+                    assert!(
+                        got.iter()
+                            .zip(&single[i])
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "quad tensor {i} k={k} m={m}: not the single entry's bits"
+                    );
+                }
+            }
         }
     }
 }

@@ -1,0 +1,18 @@
+# Combined g5fdraft + g5fverify sitting: Muse Glimmer 1.5 drafted against plain on the RTX 5090, both targets
+# (NVFP4 folder and Q4_K GGUF), NVFP4 assistant drafter (W4A16 + one-launch K/V store) and W4A16 BF16-MMA verify
+# (attention, head, and MLP), the three museinf prompts at n=512.
+# Paper [derived from g5fdraft draft 2.77..2.79 ms + g5fverify verify 11.68..11.77 ms + host 0.06..0.12 ms]:
+# NVFP4 target code-prompt T_round = 14.5..14.7 ms (muse-inference 14.49 ms; bar 238.5 tok/s NVFP4 / 247.6 INT4).
+kind: profile
+question: what drafted tok/s and round time do g5fdraft and g5fverify achieve together on both Glimmer 1.5 targets
+  across prose, code, and agentic prompts at n=512 against muse-inference's measured 5090 bar?
+term: NVFP4 served drafted round time at the code prompt (gate_glimmer_dflash --draft split T_round), NVFP4
+  assistant drafter + W4A16 verify, n=512, RTX 5090 sm_120a; every cell's tau, drafted and plain tok/s beside it
+unit: ms
+predict: 14.2..15.0
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no compute process on the card at start
+  and end (witness lines), the binary built before the lease, two runs a cell on NVFP4 and Q4_K with the NVFP4 drafter
+decide-in: report the combined table against muse-inference (238.5 NVFP4 / 247.6 INT4); if below 238.5, price the
+  draft head W4A16 (-0.24 ms) and draft conv fusion (-0.43 ms) levers next
+decide-below: under 14.2 ms: verify why combined beat the additive split and report the win against muse-inference
+decide-above: over 15.0 ms: inspect draft vs verify vs host split per prompt to find any regression from combining

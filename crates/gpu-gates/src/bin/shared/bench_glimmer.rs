@@ -13,7 +13,9 @@
 //! build (`NATIVE_FP4`) runs the block-scaled FP4 MMA) and `q8` (the same
 //! GEMM on a `GemmAct32::new` scratch: `gemm_nvfp4p`, dp4a over q8 blocks of
 //! 32). The `fp4` and `q8` arms run the one-expert table filled for their
-//! columns, as a dense site does.
+//! columns, as a dense site does. `w4` is the W4A16 entry (`Nvfp4Kernels::enqueue_w4a16`):
+//! the BF16 pairs of each input, then each product on the BF16 tensor cores
+//! (the attention's q, out-gate, k and v as one launch).
 //!
 //! The weights are random planes (codes uniform, block scales uniform over
 //! the e4m3 bytes 0x30..0x48, the tensor scale 0.01): no arm's time depends
@@ -32,11 +34,14 @@ use bloomery_gpu::gemm::{
     GateUp32Args, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
     GemmRoute,
 };
-use bloomery_gpu::mxfp4::{NV_BLOCK_BYTES, NV_BLOCK_VALUES, Nvfp4Kernels, Nvfp4Weight};
+use bloomery_gpu::mxfp4::{
+    NV_BLOCK_BYTES, NV_BLOCK_VALUES, Nvfp4, Nvfp4Kernels, Nvfp4Weight, repack,
+};
 use bloomery_gpu::mxfp4_sel::Nvfp4Stack;
 use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError, NATIVE_FP4, Q8Act};
 use bloomery_gpu_gates::GateError;
 use cuda_core::{CudaStream, DeviceBuffer};
+use gguf::quant::{GgmlType, dequant_row};
 
 const HID: usize = 6656;
 const FF: usize = 19968;
@@ -49,7 +54,7 @@ const ATTN_SETS: usize = 4;
 const TENSOR_SCALE: f32 = 0.01;
 
 /// Every arm's name: unit, path, columns.
-pub const ARMS: [&str; 34] = [
+pub const ARMS: [&str; 43] = [
     "nvfp4_glim_mlp_gemv_m1",
     "nvfp4_glim_mlp_gemvw_m1",
     "nvfp4_glim_mlpg_gemv_m1",
@@ -84,6 +89,15 @@ pub const ARMS: [&str; 34] = [
     "nvfp4_glim_head_q8_m16",
     "nvfp4_glim_mlpf_fp4_m16",
     "nvfp4_glim_attnf_fp4_m16",
+    "nvfp4_glim_down_fp4_m8",
+    "nvfp4_glim_gate_fp4_m8",
+    "nvfp4_glim_attn_w4_m8",
+    "nvfp4_glim_attn_w4_m16",
+    "nvfp4_glim_gate_w4_m8",
+    "nvfp4_glim_down_w4_m8",
+    "nvfp4_glim_head_w4_m8",
+    "nvfp4_glim_head_w4_m16",
+    "nvfp4_glim_mlp_w4_m8",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +125,8 @@ enum Path {
     GemvCols,
     Fp4,
     Q8,
+    /// The W4A16 entry over BF16 columns (`Nvfp4Kernels::enqueue_w4a16`).
+    W4,
 }
 
 /// One arm as its name spells it.
@@ -140,6 +156,7 @@ fn arms() -> Vec<Arm> {
                 Some("gemv") => Path::Gemv,
                 Some("gemvw") => Path::GemvCols,
                 Some("fp4") => Path::Fp4,
+                Some("w4") => Path::W4,
                 _ => Path::Q8,
             };
             let m = parts
@@ -346,6 +363,8 @@ struct Run<'a> {
     q8: Vec<Q8Act>,
     /// The `fp4` and `q8` paths' table and scratches.
     wide: Option<Wide>,
+    /// The `w4` path's BF16 pairs of each input width.
+    xb: Vec<DeviceBuffer<f32>>,
     /// The fused gate and up launch's slot list, which it leaves untouched.
     sel: DeviceBuffer<u32>,
     i: usize,
@@ -365,10 +384,14 @@ impl<'a> Run<'a> {
             Unit::Head => (&[HID], &[VOCAB]),
         };
         let x_width = if arm.unit == Unit::Down { FF } else { HID };
-        let (mut q8, mut wide) = (Vec::new(), None);
+        let (mut q8, mut wide, mut xb) = (Vec::new(), None, Vec::new());
         if matches!(arm.path, Path::Gemv | Path::GemvCols) {
             for &k in widths {
                 q8.push(Q8Act::with_k(stream, m, k)?);
+            }
+        } else if arm.path == Path::W4 {
+            for &k in widths {
+                xb.push(zeros(stream, m * k / 2)?);
             }
         } else {
             let mut route = GemmRoute::new(stream, m, 1)?;
@@ -399,6 +422,7 @@ impl<'a> Run<'a> {
                 .collect::<Result<_, _>>()?,
             q8,
             wide,
+            xb,
             sel: DeviceBuffer::zeroed(stream, m)?,
             i: 0,
         })
@@ -460,6 +484,22 @@ impl<'a> Run<'a> {
                     .enqueue_gate_up_silu(st, (s.gate.gemv(), s.up.gemv()), ax, h)?;
                 rig.gpu.enqueue_quantize_q8_1_on(st, h, ah, rig.sink)?;
                 rig.nv.enqueue_gemv(st, s.down.gemv(), ah, y)
+            }
+            (Unit::Mlp, Path::W4) => {
+                let s = &sets.mlp[set % sets.mlp.len()];
+                let [g, u, h, y] = self.out.as_mut_slice() else {
+                    unreachable!("the mlp unit has four outputs")
+                };
+                let [bx, bh] = self.xb.as_mut_slice() else {
+                    unreachable!("the mlp unit has two widths")
+                };
+                rig.nv
+                    .enqueue_bf16_pairs(st, &self.x, m * HID, rig.sink, bx)?;
+                rig.nv.enqueue_w4a16(st, s.gate.gemv(), bx, (m, HID), g)?;
+                rig.nv.enqueue_w4a16(st, s.up.gemv(), bx, (m, HID), u)?;
+                rig.gpu.elem().enqueue_swiglu(st, g, u, m * FF, h)?;
+                rig.nv.enqueue_bf16_pairs(st, h, m * FF, rig.sink, bh)?;
+                rig.nv.enqueue_w4a16(st, s.down.gemv(), bh, (m, FF), y)
             }
             (Unit::Mlp, _) => {
                 let s = &sets.mlp[set % sets.mlp.len()];
@@ -552,6 +592,27 @@ impl<'a> Run<'a> {
                     .enqueue_quantize_q8_1_on(st, &self.a, aa, rig.sink)?;
                 rig.gemv(st, path, s.o.gemv(), aa, y)
             }
+            (Unit::Attn, Path::W4) => {
+                let s = &sets.attn[set % sets.attn.len()];
+                let [q, g, k, v, y] = self.out.as_mut_slice() else {
+                    unreachable!("the attn unit has five outputs")
+                };
+                let [bx, ba] = self.xb.as_mut_slice() else {
+                    unreachable!("the attn unit has two widths")
+                };
+                rig.nv
+                    .enqueue_bf16_pairs(st, &self.x, m * HID, rig.sink, bx)?;
+                rig.nv.enqueue_w4a16_quad(
+                    st,
+                    [s.q.gemv(), s.g.gemv(), s.k.gemv(), s.v.gemv()],
+                    bx,
+                    (m, HID),
+                    [q, g, k, v],
+                )?;
+                rig.nv
+                    .enqueue_bf16_pairs(st, &self.a, m * ATTN, rig.sink, ba)?;
+                rig.nv.enqueue_w4a16(st, s.o.gemv(), ba, (m, ATTN), y)
+            }
             (Unit::Attn, _) => {
                 let s = &sets.attn[set % sets.attn.len()];
                 let [q, g, k, v, y] = self.out.as_mut_slice() else {
@@ -583,6 +644,8 @@ impl<'a> Run<'a> {
                 };
                 if matches!(path, Path::Gemv | Path::GemvCols) {
                     rig.gemv(st, path, w.gemv(), &self.q8[0], y)
+                } else if path == Path::W4 {
+                    rig.nv.enqueue_w4a16(st, w.gemv(), &self.xb[0], (m, w.k), y)
                 } else {
                     let Some(Wide { route, act }) = self.wide.as_mut() else {
                         unreachable!("a wide arm holds its table")
@@ -603,6 +666,10 @@ impl<'a> Run<'a> {
         if matches!(self.arm.path, Path::Gemv | Path::GemvCols) {
             rig.gpu
                 .enqueue_quantize_q8_1_on(st, &self.x, &mut self.q8[0], rig.sink)
+        } else if self.arm.path == Path::W4 {
+            let n = self.xb[0].len() * 2;
+            rig.nv
+                .enqueue_bf16_pairs(st, &self.x, n, rig.sink, &mut self.xb[0])
         } else if let Some(w) = self.wide.as_mut() {
             rig.g32
                 .enqueue_quantize_gemm32(st, &self.x, self.arm.m, &mut w.act[0], rig.sink)
@@ -644,6 +711,11 @@ fn kernel_of(arm: &Arm) -> &'static str {
         (Path::Fp4, true) => "gemm_nvfp4_mma",
         (Path::Fp4, false) => "gemm_nvfp4p(no native FP4 in this build)",
         (Path::Q8, _) => "gemm_nvfp4p",
+        (Path::W4, _) if arm.unit == Unit::Attn => "bf16_pairs+nvfp4_w4a16_quad+nvfp4_w4a16",
+        (Path::W4, _) if arm.unit == Unit::Mlp => {
+            "bf16_pairs+nvfp4_w4a16(gate,up)+swiglu+nvfp4_w4a16"
+        }
+        (Path::W4, _) => "nvfp4_w4a16",
     }
 }
 
@@ -762,9 +834,124 @@ pub fn check(gpu: &Gpu) -> Result<(), GateError> {
             if pass { "PASS" } else { "FAIL" }
         );
     }
+    ok &= w4a16_check(&rig, stream)?;
+    for (unit, name) in [(Unit::Gate, "gate"), (Unit::Attn, "attn")] {
+        let mut ys = Vec::new();
+        for path in [Path::Gemv, Path::W4] {
+            let arm = Arm {
+                name: "nvfp4_glim_w4",
+                unit,
+                path,
+                m: 8,
+            };
+            let mut run = Run::new(&rig, &sets, arm)?;
+            run.prepare(stream)?;
+            run.enq(stream)?;
+            stream.synchronize()?;
+            ys.push(
+                run.out
+                    .iter()
+                    .map(|o| o.to_host_vec(stream))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        // Every product of the unit: the gemv's q8_1 columns add about 0.004 (above), the BF16
+        // columns about 0.001 (2^-9 / sqrt 3), bound 0.02 as the q8 path's.
+        for (i, (w4, gemv)) in ys[1].iter().zip(&ys[0]).enumerate() {
+            let r = rel_rms(w4, gemv);
+            let pass = r.is_finite() && r <= 0.02;
+            ok &= pass;
+            println!(
+                "bench glim check {name}_m8 product {i} w4_vs_gemv rel_rms={r:.5} bound=0.02 {}",
+                if pass { "PASS" } else { "FAIL" }
+            );
+        }
+    }
     if ok {
         Ok(())
     } else {
         Err("bench glim check: an arm failed".into())
     }
+}
+
+/// `v` rounded to BF16, nearest even (finite `v`): the columns `Nvfp4Kernels::enqueue_bf16_pairs`
+/// writes.
+fn bf16_rne(v: f32) -> f32 {
+    let b = v.to_bits();
+    f32::from_bits(b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000)
+}
+
+/// The W4A16 entry against the f64 product of the rows as the file's rule dequantizes them
+/// (`gguf::quant::dequant_row`, the bytes `repack` lays into the planes) and the columns' BF16
+/// values, times the tensor scale: 250 rows (no whole number of 16-row tiles), both input widths,
+/// column counts inside the first n8 tile, at its end, inside the second and at its end, scale
+/// bytes over the e4m3 normals and a subnormal one in every 61st block. The entry's one rounding
+/// past the columns' BF16 is the tensor cores' F32 sums, a relative RMS of about 1e-6 on these
+/// sums; a code decoded wrong or a value met with another column's moves it by percents (the
+/// smallest code alone, 0.5, carries 0.4 % of a row's energy), so the bound is 1e-4.
+fn w4a16_check(rig: &Rig<'_>, stream: &CudaStream) -> Result<bool, GateError> {
+    const ROWS: usize = 250;
+    let mut ok = true;
+    for k in [HID, ATTN] {
+        let n_blk = k / NV_BLOCK_VALUES;
+        let mut words = Words(0x5a5a_0000 + k as u64);
+        let mut bytes = Vec::with_capacity(ROWS * n_blk * NV_BLOCK_BYTES);
+        for b in 0..ROWS * n_blk {
+            for (sub, x) in words.word().to_le_bytes().into_iter().enumerate() {
+                bytes.push(if b % 61 == 0 && sub == 0 {
+                    1 + x % 7
+                } else {
+                    0x30 + x % 0x18
+                });
+            }
+            for _ in 0..8 {
+                bytes.extend_from_slice(&words.word().to_le_bytes());
+            }
+        }
+        let mut dec = vec![0.0f32; ROWS * k];
+        for (row, out) in bytes
+            .chunks_exact(n_blk * NV_BLOCK_BYTES)
+            .zip(dec.chunks_exact_mut(k))
+        {
+            dequant_row(GgmlType::NVFP4, row, out)?;
+        }
+        let planes = repack::<Nvfp4>(&bytes, ROWS, k)?;
+        let qs = DeviceTensor::upload(stream, &planes.qs, ROWS, k / 8)?;
+        let e = DeviceTensor::upload(stream, &planes.e, ROWS, n_blk)?;
+        let w = Nvfp4Weight {
+            qs: &qs,
+            e: &e,
+            scale: TENSOR_SCALE,
+        };
+        for m in [2, 8, 13, 16] {
+            let x = fill_pattern_f32(m * k);
+            let xd = DeviceBuffer::from_host(stream, &x)?;
+            let mut xb = zeros(stream, m * k / 2)?;
+            let mut y = zeros(stream, m * ROWS)?;
+            rig.nv
+                .enqueue_bf16_pairs(stream, &xd, m * k, rig.sink, &mut xb)?;
+            rig.nv.enqueue_w4a16(stream, w, &xb, (m, k), &mut y)?;
+            stream.synchronize()?;
+            let y = y.to_host_vec(stream)?;
+            let mut want = vec![0.0f32; m * ROWS];
+            for (c, col) in x.chunks_exact(k).enumerate() {
+                for (r, row) in dec.chunks_exact(k).enumerate() {
+                    let s: f64 = row
+                        .iter()
+                        .zip(col)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(bf16_rne(b)))
+                        .sum();
+                    want[c * ROWS + r] = (s * f64::from(TENSOR_SCALE)) as f32;
+                }
+            }
+            let r = rel_rms(&y, &want);
+            let pass = r.is_finite() && r <= 1e-4;
+            ok &= pass;
+            println!(
+                "bench glim check w4a16 k={k} m={m} rows={ROWS} vs_f64 rel_rms={r:.3e} bound=1e-4 {}",
+                if pass { "PASS" } else { "FAIL" }
+            );
+        }
+    }
+    Ok(ok)
 }

@@ -116,9 +116,12 @@ impl Geometry {
         let cols: usize = (1..=BY_NAME_COLS).sum();
         let by = (cols * (h + f) + 2 * f.max(h) * BY_NAME_COLS) * size_of::<f32>();
         let r = rows as u64;
+        // The wide arm's W4A16 BF16 stage (`FfnWide::stage_words`).
+        let stage = FfnWide::stage_words(rows, (h, f)) * size_of::<f32>();
         let wide = dense_route_bytes(r)
             .and_then(|n| n.checked_add(every.bytes(r, h as u64)?))
             .and_then(|n| n.checked_add(every.bytes(r, f as u64)?))
+            .and_then(|n| n.checked_add(stage as u64))
             .ok_or_else(|| shape("the wide dense block's bytes overflow"))?;
         Ok(attention + wide + (words * size_of::<f32>() + by) as u64)
     }
@@ -373,9 +376,11 @@ pub(crate) fn walk_unit(
 ) -> Result<(), GpuError> {
     let h = body.hidden;
     let stream = gpu.stream();
-    // The attention projections keep their own switch: at a verify's rows the by-name gemv is their fastest arm.
+    // The attention projections keep their own switch; at a verify's rows the served walk takes their W4A16 arm, the
+    // twin the by-name gemv's columns.
     let wide = !body.rows_exact && p.wide.takes(m);
     p.b.attention.set_narrow(body.attn_narrow);
+    p.b.attention.set_served(!body.rows_exact);
     if wide {
         p.wide.fill(gpu, m)?;
     }
@@ -435,6 +440,7 @@ pub(crate) fn walk_unit(
         }
         let rows = Window::<f32>::of(&p.b.s.x, (m - hm) * h * size_of::<f32>(), hm * h)?;
         head.input_mut().copy_from_device_raw(&rows, stream)?;
+        head.set_served(!body.rows_exact);
         head.enqueue_softcapped(gpu, w, body.epilogue)?;
     }
     Ok(())
