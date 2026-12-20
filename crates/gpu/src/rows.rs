@@ -64,6 +64,9 @@ pub enum RowFormat {
     Iq4Nl,
     /// GGML's Q8_0 blocks ([`GgmlType::Q8_0`]): an f16 scale, then 32 i8 codes.
     Q8_0,
+    /// GGML's Q5_0 blocks ([`GgmlType::Q5_0`]): an f16 scale, the codes'
+    /// fifth bits as a u32, then 16 code bytes (Qwen4-35B-A3B's PLE table).
+    Q5_0,
     /// GGML's Q5_1 blocks ([`GgmlType::Q5_1`]): an f16 scale, an f16 offset,
     /// the codes' fifth bits as a u32, then 16 code bytes.
     Q5_1,
@@ -94,6 +97,7 @@ impl RowFormat {
         Ok(match ty {
             GgmlType::IQ4_NL => Some(RowFormat::Iq4Nl),
             GgmlType::Q8_0 => Some(RowFormat::Q8_0),
+            GgmlType::Q5_0 => Some(RowFormat::Q5_0),
             GgmlType::Q5_1 => Some(RowFormat::Q5_1),
             GgmlType::BF16 => Some(RowFormat::Bf16),
             GgmlType::F8E4M3_ROWS => Some(RowFormat::F8(Box::new(E4m3Rows::new(scale()?)))),
@@ -107,6 +111,7 @@ impl RowFormat {
         let row = match self {
             RowFormat::Iq4Nl => GgmlType::IQ4_NL,
             RowFormat::Q8_0 => GgmlType::Q8_0,
+            RowFormat::Q5_0 => GgmlType::Q5_0,
             RowFormat::Q5_1 => GgmlType::Q5_1,
             RowFormat::Bf16 => GgmlType::BF16,
             RowFormat::F8(_) => GgmlType::F8E4M3_ROWS,
@@ -153,6 +158,7 @@ impl RowFormat {
         match (self, laid) {
             (RowFormat::Iq4Nl, _) => dequant_row(GgmlType::IQ4_NL, raw, e),
             (RowFormat::Q8_0, _) => dequant_row(GgmlType::Q8_0, raw, e),
+            (RowFormat::Q5_0, _) => dequant_row(GgmlType::Q5_0, raw, e),
             (RowFormat::Q5_1, _) => dequant_row(GgmlType::Q5_1, raw, e),
             (RowFormat::Bf16, _) => dequant_row(GgmlType::BF16, raw, e),
             (RowFormat::F8(f8), _) => f8.decode(raw, e),
@@ -170,7 +176,10 @@ impl RowFormat {
         let values = self.values(laid, raw.len())?;
         let named = |err: QuantError| GpuError::shape(WHAT, err.to_string());
         match (self, laid) {
-            (RowFormat::Iq4Nl, _) | (RowFormat::Q8_0, _) | (RowFormat::Q5_1, _) => Ok(()),
+            (RowFormat::Iq4Nl, _)
+            | (RowFormat::Q8_0, _)
+            | (RowFormat::Q5_0, _)
+            | (RowFormat::Q5_1, _) => Ok(()),
             (RowFormat::Bf16, _) => check_bf16(raw),
             (RowFormat::F8(f8), _) => f8.check(raw).map_err(named),
             (RowFormat::Nvfp4(fp4), Laid::Rows) => fp4.check(raw, values).map_err(named),
@@ -365,6 +374,46 @@ mod row_kernels {
         }
     }
 
+    /// Block `b` of Q5_0 rows (22 bytes: the f16 scale `d`, the u32 `qh` of
+    /// the codes' fifth bits, then 16 code bytes) decoded into
+    /// `e[at + 32b ..]` as `gguf::quant::dequant_row` decodes it: value `j`
+    /// the low nibble of code byte `j` with bit `j` of `qh` as its fifth bit,
+    /// value `16 + j` the high nibble with bit `16 + j`, each `(code − 16)`
+    /// times `d`, one rounding.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (raw.len() >= 22 * blocks, e.len() >= at + 32 * blocks)
+    )]
+    pub fn rows_q5_0(raw: &[u8], blocks: u32, at: u32, mut e: DisjointSlice<f32>) {
+        let b = thread::index_1d().get();
+        if b >= blocks as usize {
+            return;
+        }
+        let (src, base) = (22 * b, at as usize + 32 * b);
+        // SAFETY: bytes 22b .. 22b + 6 lie in raw (22·blocks bytes) by the
+        // launch contract.
+        let byte = |i: usize| u32::from(unsafe { *raw.get_unchecked(src + i) });
+        let d = crate::cores::half_to_f32((byte(0) | (byte(1) << 8)) as u16);
+        let qh = byte(2) | (byte(3) << 8) | (byte(4) << 16) | (byte(5) << 24);
+        for j in 0..16 {
+            ::cuda_device::thread::__unroll_config::<0>();
+            // SAFETY: code byte 22b + 6 + j < 22·blocks lies in raw by the
+            // launch contract.
+            let q = unsafe { *raw.get_unchecked(src + 6 + j) };
+            let lo = (u32::from(q & 0x0f) | (((qh >> j) << 4) & 0x10)) as i32 - 16;
+            let hi = (u32::from(q >> 4) | ((qh >> (j + 12)) & 0x10)) as i32 - 16;
+            // SAFETY: value at + 32b + j lies below at + 32·blocks in e by
+            // the launch contract; thread b alone writes its block's 32
+            // values.
+            unsafe { *e.get_unchecked_mut(base + j) = mul_rn_f32(lo as f32, d) };
+            // SAFETY: value at + 32b + 16 + j, likewise.
+            unsafe { *e.get_unchecked_mut(base + 16 + j) = mul_rn_f32(hi as f32, d) };
+        }
+    }
+
     /// Block `b` of Q5_1 rows (24 bytes: the f16 scale `d`, the f16 offset
     /// `m`, the u32 `qh` of the codes' fifth bits, then 16 code bytes)
     /// decoded into `e[at + 32b ..]` as `gguf::quant::dequant_row` decodes
@@ -476,7 +525,7 @@ impl RowKernels {
     /// `raw`, a read's rows of `format` laid as `laid`, decoded into the
     /// values of `e` from value `at` on, through `staging`, which receives
     /// the bytes as read: one copy and one launch (a thread a unit: an
-    /// NVFP4 group, an IQ4_NL, Q8_0 or Q5_1 block, an F8 or BF16 value) for
+    /// NVFP4 group, an IQ4_NL, Q8_0, Q5_0 or Q5_1 block, an F8 or BF16 value) for
     /// the read, or, for rows past `staging`, one of each for every part of
     /// whole units it holds, in order on `stream`. Planes are one copy:
     /// planes past `staging` are refused. The rows' refusals
@@ -551,6 +600,10 @@ impl RowKernels {
                 (RowFormat::Q8_0, _) => {
                     let prep = self.module.prepare_rows_q8_0(cfg)?;
                     self.module.rows_q8_0(stream, &prep, staging, n, from, e)?;
+                }
+                (RowFormat::Q5_0, _) => {
+                    let prep = self.module.prepare_rows_q5_0(cfg)?;
+                    self.module.rows_q5_0(stream, &prep, staging, n, from, e)?;
                 }
                 (RowFormat::Q5_1, _) => {
                     let prep = self.module.prepare_rows_q5_1(cfg)?;

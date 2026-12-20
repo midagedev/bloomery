@@ -18,8 +18,8 @@
 //! any program's pin reads, is not an item; the program itself is one.
 
 use bloomery_placement::accepts::{
-    BOLT_LEG, MUSESPARK_LEG, dense_by_name, dense_projected, embed_of_rows_walk, embed_of_widened,
-    fused_w13_runs, head_of_widened, latent_leg_runs, leg_arms, qwen3moe_dense, resident_down_runs,
+    BOLT_LEG, MUSESPARK_LEG, dense_projected, embed_of_rows_walk, embed_of_widened, fused_w13_runs,
+    head_of_widened, latent_leg_runs, leg_arms, qwen3moe_dense, resident_down_runs,
 };
 pub use bloomery_placement::accepts::{Program, program_of, qwen35_down, qwen35_gate_up};
 use bloomery_placement::accepts::{prompt_leg_down, prompt_leg_gate_up};
@@ -1830,7 +1830,9 @@ const ROW_PINS: &[RowPin] = &[
     // expert's, the PLE site's) read the common dense entries by name (`site::ByName`) in every type but Q5_0, so the
     // K-quants and NVFP4 joined the f32-row types; each type is a launch of `site.rs`, which
     // `gate_qwen4exp_e2e` runs on the fixture variant `q38dense`. The shared expert's down has K = 640, not whole
-    // super-blocks of 256, so no q8_1 family reads it: its own pin keeps the f32-row types.
+    // super-blocks of 256, so no q8_1 family reads it: its own pin kept the f32-row types.
+    // PIN(2026-12-20): the shared down's own pin is gone. Its K is the file's (Qwen4-35B-A3B's is 512, whole
+    // super-blocks), so the load's shape check (`plan38::whole_q8_1_rows`) refuses a q8_1 type by the file's K.
     RowPin {
         programs: &[Program::Qwen38Body],
         role: Role::Attention,
@@ -1846,14 +1848,6 @@ const ROW_PINS: &[RowPin] = &[
         names: None,
         what: "shared expert (the types dense_projected names)",
         row: |ty| dense_projected(ty).is_some(),
-    },
-    RowPin {
-        programs: &[Program::Qwen38Body],
-        role: Role::SharedExpert,
-        matrices: true,
-        names: Some(|n| n.ends_with(".ffn_down_shexp.weight")),
-        what: "shared expert down (K = 640 is not whole q8_1 super-blocks: the types dense_by_name names)",
-        row: |ty| dense_by_name(ty).is_some(),
     },
     // PIN(2026-10-26): the latent body's mixer dense sites read the common dense
     // entries by name (`site::ByName`) in every type but Q5_0, where they read
@@ -4404,6 +4398,8 @@ mod tests {
     // down keeps the f32-row types: K = 640 is not whole super-blocks.
     // PIN(2026-10-27): IQ4_XS moved from refused to q8_1; it reads q8_1 through the selected one-expert dispatch,
     // and the shared down still refuses it because its K = 640 is not whole super-blocks.
+    // PIN(2026-12-20): the shared down reads the q8_1 types here too: whether its K is whole super-blocks is the
+    // load's shape check, which reads the file's K (Qwen3.8's 640 refuses them, Qwen4-35B-A3B's 512 takes them).
     #[test]
     fn the_qwen38_dense_pins_read_the_projected_sites() {
         let q8_1 = [
@@ -4444,21 +4440,16 @@ mod tests {
                 assert_eq!(got.len(), 1, "{name} {ty}: {got:?}");
             }
         }
-        // The shared expert's down is K = 640: the q8_1 types' rows are whole
-        // super-blocks of 256, so only the f32-row types read it, and a type
-        // no dense entry reads is refused by both pins.
+        // The shared expert's down reads the same types; a type no dense entry
+        // reads is refused by the one pin.
         let down = "ffn_down_shexp.weight";
-        for ty in f32_rows {
+        for ty in q8_1.into_iter().chain(f32_rows) {
             let got = items(Program::Qwen38Body, &matrix(down, Role::SharedExpert, ty));
             assert!(got.is_empty(), "{down} {ty}: {got:?}");
         }
-        for ty in q8_1 {
-            let got = items(Program::Qwen38Body, &matrix(down, Role::SharedExpert, ty));
-            assert_eq!(got.len(), 1, "{down} {ty}: {got:?}");
-        }
         for ty in refused {
             let got = items(Program::Qwen38Body, &matrix(down, Role::SharedExpert, ty));
-            assert_eq!(got.len(), 2, "{down} {ty}: {got:?}");
+            assert_eq!(got.len(), 1, "{down} {ty}: {got:?}");
         }
     }
 

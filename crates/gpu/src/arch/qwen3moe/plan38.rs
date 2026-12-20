@@ -779,6 +779,15 @@ const SUPER_BLOCK: usize = 256;
 /// type or shape is refused by name.
 fn projected_shape(w: &Weights, name: &str, rows: usize, k: usize) -> Result<(), GpuError> {
     let ty = dense::resident_site(w, WHAT, name, (rows, k), &dense::PROJECTED)?;
+    whole_q8_1_rows(name, ty, k)
+}
+
+/// A site of type `ty` over rows of `k` values that reads q8_1 rows (the
+/// K-quants, IQ4_XS, NVFP4) holds whole super-blocks of 256; another is
+/// refused by name. The rule reads the file's own `k`: Qwen3.8's shared
+/// expert down (K = 640) refuses these types, Qwen4-35B-A3B's (K = 512)
+/// takes them.
+fn whole_q8_1_rows(name: &str, ty: dense::SiteTy, k: usize) -> Result<(), GpuError> {
     if ty.reads() == dense::Form::Q8x128 && !k.is_multiple_of(SUPER_BLOCK) {
         return Err(GpuError::shape(
             WHAT,
@@ -830,5 +839,45 @@ fn f32_len(w: &Weights, name: &str, len: usize) -> Result<(), GpuError> {
         )),
         Some(_) => Err(GpuError::tensor(WHAT, name, "F32")),
         None => Err(GpuError::tensor(WHAT, name, "resident")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shared expert's down of a qwen4exp file: Qwen3.8's K = 640 is
+    /// refused in every type that reads q8_1 rows and taken in the f32-row
+    /// types; Qwen4-35B-A3B's K = 512 is taken in both.
+    #[test]
+    fn a_q8_1_site_is_whole_super_blocks_of_the_files_k() {
+        let name = "blk.0.ffn_down_shexp.weight";
+        let q8_1 = [
+            dense::SiteTy::Q3K,
+            dense::SiteTy::Q4K,
+            dense::SiteTy::Q5K,
+            dense::SiteTy::Q6K,
+            dense::SiteTy::Iq4Xs,
+            dense::SiteTy::Nvfp4,
+        ];
+        let f32_rows = [
+            dense::SiteTy::Q8_0,
+            dense::SiteTy::F32,
+            dense::SiteTy::Mxfp8,
+            dense::SiteTy::Fp8B128,
+            dense::SiteTy::Bf16,
+        ];
+        for ty in q8_1 {
+            assert_eq!(ty.reads(), dense::Form::Q8x128, "{ty}");
+            let e = whole_q8_1_rows(name, ty, 640)
+                .expect_err("K = 640")
+                .to_string();
+            assert!(e.contains("whole super-blocks of 256"), "{ty}: {e}");
+            assert!(whole_q8_1_rows(name, ty, 512).is_ok(), "{ty} at K = 512");
+        }
+        for ty in f32_rows.into_iter() {
+            assert!(whole_q8_1_rows(name, ty, 640).is_ok(), "{ty} at K = 640");
+            assert!(whole_q8_1_rows(name, ty, 512).is_ok(), "{ty} at K = 512");
+        }
     }
 }
