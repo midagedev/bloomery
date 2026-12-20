@@ -377,6 +377,7 @@ mod gate {
             "rows_nvfp4",
             "rows_iq4nl",
             "rows_q8_0",
+            "rows_q5_0",
             "rows_q5_1",
             "rows_f8",
             "rows_bf16",
@@ -1069,9 +1070,17 @@ mod gate {
                 out.push(decoded(what, &format, laid, raw, Some(scale))?);
             }
         }
+        // Q5_0 rows: the Q5_1 blocks without their offset (scale, fifth bits, codes), the same
+        // edge codes.
+        let q50: Vec<u8> = q5
+            .chunks(24)
+            .flat_map(|c| c[..2].iter().chain(&c[4..]))
+            .copied()
+            .collect();
         // The types with no tensor scale, once.
         for (what, format, raw) in [
             ("q8_0 rows", RowFormat::Q8_0, q8.as_slice()),
+            ("q5_0 rows", RowFormat::Q5_0, q50.as_slice()),
             ("q5_1 rows", RowFormat::Q5_1, q5.as_slice()),
             ("bf16 rows", RowFormat::Bf16, bf16.as_slice()),
         ] {

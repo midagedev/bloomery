@@ -938,7 +938,7 @@ impl PleHost {
         };
         let Some(format) = format else {
             return Err(match stored {
-                None => refuse("IQ4_NL, Q8_0, Q5_1, BF16, F8 or NVFP4 rows"),
+                None => refuse("IQ4_NL, Q8_0, Q5_0, Q5_1, BF16, F8 or NVFP4 rows"),
                 Some(_) => refuse("F8 or NVFP4 rows where a checkpoint folder stores them"),
             });
         };
@@ -8721,7 +8721,7 @@ mod tests {
             .expect("a Q4_0 table");
         assert!(
             e.to_string()
-                .contains("IQ4_NL, Q8_0, Q5_1, BF16, F8 or NVFP4 rows"),
+                .contains("IQ4_NL, Q8_0, Q5_0, Q5_1, BF16, F8 or NVFP4 rows"),
             "{e}"
         );
     }
