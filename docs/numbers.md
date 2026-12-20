@@ -1,10 +1,40 @@
 # Numbers
 
-The README's [Status](../README.md#status-046) shows the headline numbers across RTX 5090, DGX Spark, and Apple Silicon. This page holds every
+The README's [Status](../README.md#status-0410) shows the headline numbers across RTX 5090, DGX Spark, and Apple Silicon. This page holds every
 other record, detailed corpus breakdowns, and release-specific A/B sittings. Every number here is a release check or a sitting of the runners in `tools/ref/`, with its machine and conditions.
 The reference engines' rows are on
 [rig-log's bench page](https://github.com/midagedev/rig-log/blob/main/docs/bloomery-bench.md) with their flags,
 measured in the same sitting as ours (the Mac's in [its own log](https://github.com/midagedev/rig-log/blob/main/log/2026-10-25.md#mac-m4pro-xeng)). Conditions: [`performance.md`](performance.md#conditions-of-the-numbers).
+
+## 0.4.10 additions — RTX 5090 32 GB & DGX Spark GB10 (2bd7f31c96fb)
+
+### Muse Glimmer 1.5 30B vs `muse-inference` on one RTX 5090 32 GB (lease)
+
+Same workstation (`ws`, RTX 5090 32 GB 600 W, driver `615.71.09`), `n=512`, greedy, 2 runs/cell (`docs/cards/g5f-combined-sitting.card` for `bloomery 0.4.10`; `muse-inference 0.1.0rc6` xhigh greedy under the same lease conditions). Served W4A16/W4A4 NVFP4 verify matches plain greedy with median cosine **0.999988** (worst **0.999883**); Q4_K drafted is **1.000000** identical.
+
+| Engine / target | Plain decode (tok/s) | DFlash-2 mean (tok/s) | Prose | Code | Agentic |
+|---|---:|---:|---:|---:|---:|
+| **bloomery 0.4.10** `NVFP4` + `NVFP4` assistant | **95.6** | **242.3** | 173.6 | 274.9 | **278.3** |
+| **muse-inference 0.1.0rc6** `NVFP4` + `NVFP4` assistant | 91.6 | 238.5 | **191.6** | **279.8** | 244.0 |
+| **bloomery 0.4.10** `Q4_K` + `NVFP4` assistant | 89.1 *(portable sitting)* | **162.6** | 116.6 | 186.6 | 184.5 |
+
+### Portable 0.4.10 sitting on one RTX 5090 (`sm_120a`, `2bd7f31c96fb`, serving defaults `ctx=262144`, 2 warm rounds)
+
+| Model | Placement | Prefill 512 | Prefill 4,096 | Decode @ 512 | Decode @ 4,096 |
+|---|---|---:|---:|---:|---:|
+| **Muse Glimmer 1.5** `NVFP4` folder | Whole card | 4,531 | 3,384 | 95.33 | 94.19 |
+| **Muse Glimmer 1.5** `Q4_K` GGUF | Whole card | 3,582 | 2,769 | 89.11 | 87.26 |
+| **Nemotron-Labs-Cascade-3-30B-A3B** `Q4_K_M` dense8 | Whole card | 8,053 | **20,713** | **342.35** | **339.75** |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 817 | 1,703 | 112.98 | 118.76 |
+
+### DGX Spark (GB10 128 GB, `sm_121a`, driver `580.178.04`, serving defaults, 3 rounds, lease)
+
+| Model / engine | Prefill 4,096 | Decode @ 0 | Decode @ 4,096 |
+|---|---:|---:|---:|
+| **Nemotron-Labs-Cascade-3-30B-A3B** `Q4_K_M` dense8 (`bloomery 0.4.10`) | **4,456** | 62.1 | 61.4 |
+| **Nemotron-Labs-Cascade-3-30B-A3B** `Q4_K_M` dense8 (`llama.cpp e922afc`, same file & lease) | 2,281 *(default)* / 3,587 *(-b/-ub 4096)* | **66.5** | **64.9** |
+| **Mistral 5 Nano** `MXFP4` folder (`bloomery 0.4.10`) | 851 | 25.9 | 25.7 |
+| **Muse Glimmer 1.5 30B** `NVFP4` folder (`bloomery 0.4.10`) | 550 | 14.4 | 14.3 |
 
 ## One RTX 5090 32 GB at the serving defaults (0.4.6, 09501eccd)
 
