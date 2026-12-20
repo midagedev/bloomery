@@ -88,9 +88,10 @@ use model::embed::EmbedTable;
 use model::quant::quantize_q8_0;
 
 use super::conv::{ConvArgs, ConvKernels, Side};
+use super::kv_planes::{KvPlanes, PlaneRows};
 use super::stage::Inbox;
+use super::w4a16::{self, Cols, Nv4Matrix, Nv4Rows, Out, W4a16};
 use super::{DraftLayers, OwnHeld, Q8Rows};
-use crate::flash::PlaneAppend;
 use crate::flash_gqa::{
     FlashGqaKernels, GROUP, GqaArgs, GqaRingArgs, HEAD, HEAD_256, PACK_4, partials_ms_len,
     partials_v_len, partials_v_len_256,
@@ -103,7 +104,7 @@ use crate::graph::capturing;
 use crate::q8f32::{GemvOut, Q8_0GemvMcolArgs};
 use crate::rope_table::{RopeSpec, RopeTable};
 use crate::weights::q8_0_planes;
-use crate::{DeviceTensor, Gpu, GpuError, Pitched, Window, WindowMut, dtod_2d};
+use crate::{DeviceTensor, Gpu, GpuError, Window, WindowMut};
 
 const WHAT: &str = "dspark::dense";
 
@@ -167,6 +168,15 @@ fn bits_of<'a, S: Bf16Source + ?Sized>(
         )));
     }
     Ok(bits)
+}
+
+/// A draft whose layer matrices are ModelOpt NVFP4 (W4A16_NVFP4, [`w4a16`]) and whose other
+/// tensors are bf16 ([`Bf16Source`]): an NVFP4 assistant folder.
+pub trait Nv4Source: Bf16Source {
+    /// Matrix `stem` of `rows` rows of `k` values as stored: `stem.weight`'s codes,
+    /// `stem.weight_scale`'s E4M3 scales and `stem.weight_scale_2`, refused by name in another
+    /// shape or type.
+    fn nv4(&self, stem: &str, rows: usize, k: usize) -> Result<Nv4Matrix<'_>, GpuError>;
 }
 
 /// A draft's GGUF file read by the names of the draft's statement ([`Bf16Source`]): `names` maps a
@@ -455,14 +465,15 @@ impl DenseDims {
             inter,
         } = *self;
         let q8 = |rows: usize, k: usize| (rows * (k + k / 16)) as u64;
+        let mat = if f.nv4 { Nv4Rows::bytes_at } else { q8 };
         let conv_weights = f.conv.map_or(0, |c| {
             2 * q8(c.coeffs(h), h) + 2 * 4 * (2 * c.kernel * h) as u64
         });
-        let weights = q8(n_q * hd, h)
-            + 2 * q8(n_kv * hd, h)
-            + q8(h, n_q * hd)
-            + 2 * q8(inter, h)
-            + q8(h, inter)
+        let weights = mat(n_q * hd, h)
+            + mat(2 * n_kv * hd, h)
+            + mat(h, n_q * hd)
+            + mat(2 * inter, h)
+            + mat(h, inter)
             + 4 * (2 * h + 2 * hd) as u64
             + conv_weights;
         let planes = ring_planes(ring_cap(spec, f), f.block);
@@ -474,12 +485,14 @@ impl DenseDims {
         } else {
             0
         };
-        let gemm = if m > NARROW {
+        let gemm = if f.nv4 {
+            Nv4Pass::bytes_at(m, *self)
+        } else if m > NARROW {
             BlockGemm::bytes_at(m, (h, n_q * hd, inter))
         } else {
             0
         };
-        let scratch = 4 * (m * (5 * h + 3 * inter + 4 * n_q * hd + 4 * n_kv * hd)) as u64
+        let scratch = 4 * (m * (5 * h + 3 * inter + 4 * n_q * hd + 2 * n_kv * hd)) as u64
             + 4 * (partials_v(m, n_q, hd) + partials_ms_len(m, n_q)) as u64
             + 4 * (2 * m * hd + block_words(n_kv, f) + 2 * n_kv) as u64
             + conv_scratch
@@ -531,6 +544,8 @@ struct Features {
     /// Rows of the widest block pass, [`NARROW`] or a DFlash2 file's wider block; also the guard rows
     /// before the planes, the longest fixed-length append that may wrap.
     block: usize,
+    /// Whether the projections are NVFP4 ([`Mats::Nv4`]).
+    nv4: bool,
 }
 
 impl Features {
@@ -539,6 +554,7 @@ impl Features {
         conv: None,
         target_embed: false,
         block: NARROW,
+        nv4: false,
     };
 }
 
@@ -868,9 +884,9 @@ enum Role {
 }
 
 impl Role {
-    /// The name's tail in a safetensors draft (`layers.{l}.` before it); its layers have no convolution.
-    fn hf(self) -> Result<&'static str, GpuError> {
-        Ok(match self {
+    /// The name's tail in a safetensors draft (`layers.{l}.` before it).
+    fn hf(self) -> &'static str {
+        match self {
             Role::InNorm => "input_layernorm.weight",
             Role::PostNorm => "post_attention_layernorm.weight",
             Role::Q => "self_attn.q_proj.weight",
@@ -882,12 +898,17 @@ impl Role {
             Role::Gate => "mlp.gate_proj.weight",
             Role::Up => "mlp.up_proj.weight",
             Role::Down => "mlp.down_proj.weight",
-            Role::AttnConvProj | Role::AttnConvBase | Role::FfnConvProj | Role::FfnConvBase => {
-                return Err(shape_err(format!(
-                    "{self:?}: a safetensors draft's layer has no convolution"
-                )));
-            }
-        })
+            Role::AttnConvProj => "attention_conv.kernel_projection.weight",
+            Role::AttnConvBase => "attention_conv.base_kernel",
+            Role::FfnConvProj => "mlp_conv.kernel_projection.weight",
+            Role::FfnConvBase => "mlp_conv.base_kernel",
+        }
+    }
+
+    /// The stem of an NVFP4 matrix's tensors in a safetensors draft ([`Nv4Source::nv4`]).
+    fn stem(self) -> &'static str {
+        let name = self.hf();
+        name.strip_suffix(".weight").unwrap_or(name)
     }
 
     /// The name's tail in a DFlash2 GGUF draft (`dflash2::names::blk`).
@@ -919,6 +940,45 @@ trait LayerSource {
 
     /// Layer `l`'s `role` values of shape `dims` (ggml's `ne` order), widened to f32.
     fn values(&self, l: usize, role: Role, dims: &[usize]) -> Result<Vec<f32>, GpuError>;
+
+    /// Layer `l`'s `role` matrix of `rows` rows of `k` values as stored NVFP4, refused by name
+    /// where the source holds its matrices in another form.
+    fn nv4(&self, l: usize, role: Role, rows: usize, k: usize) -> Result<Nv4Matrix<'_>, GpuError> {
+        Err(shape_err(format!(
+            "layer {l}'s {role:?} ({rows} rows of {k}): this draft holds no NVFP4 matrix"
+        )))
+    }
+}
+
+/// An NVFP4 assistant folder's layers ([`Nv4Source`]): the projections NVFP4 as stored, the
+/// convolutions' coefficient projections quantized to Q8_0 on the host, the vectors and the
+/// convolutions' bases widened. A base of HF shape `[2, kernel, n]` holds ggml's `[n, kernel, 2]`
+/// in the same order.
+struct FolderDraft<'a>(&'a dyn Nv4Source);
+
+impl LayerSource for FolderDraft<'_> {
+    fn rows(&self, gpu: &Gpu, l: usize, role: Role, take: &Take<'_>) -> Result<Q8Rows, GpuError> {
+        HfDraft(self.0).rows(gpu, l, role, take)
+    }
+
+    fn values(&self, l: usize, role: Role, dims: &[usize]) -> Result<Vec<f32>, GpuError> {
+        match *dims {
+            [len] => Ok(widen(vector(self.0, l, role.hf(), len)?)),
+            [n, kernel, sides] => Ok(widen(bits_of(
+                self.0,
+                &name(l, role.hf()),
+                &[sides, kernel, n],
+            )?)),
+            _ => Err(shape_err(format!(
+                "{role:?} of shape {dims:?}: a folder draft's layer holds vectors and \
+                 convolution bases"
+            ))),
+        }
+    }
+
+    fn nv4(&self, l: usize, role: Role, rows: usize, k: usize) -> Result<Nv4Matrix<'_>, GpuError> {
+        self.0.nv4(&name(l, role.stem()), rows, k)
+    }
 }
 
 /// A safetensors draft's layers: every matrix quantized to Q8_0 on the host.
@@ -927,7 +987,7 @@ struct HfDraft<'a>(&'a dyn Bf16Source);
 impl LayerSource for HfDraft<'_> {
     fn rows(&self, gpu: &Gpu, l: usize, role: Role, take: &Take<'_>) -> Result<Q8Rows, GpuError> {
         let k = take.k;
-        let bits = matrix(self.0, l, role.hf()?, take.file_rows, k)?;
+        let bits = matrix(self.0, l, role.hf(), take.file_rows, k)?;
         let part = bits.get(..take.rows * k).ok_or_else(|| {
             shape_err(format!(
                 "{role:?}: rows 0..{} of {}",
@@ -939,7 +999,7 @@ impl LayerSource for HfDraft<'_> {
 
     fn values(&self, l: usize, role: Role, dims: &[usize]) -> Result<Vec<f32>, GpuError> {
         match *dims {
-            [len] => Ok(widen(vector(self.0, l, role.hf()?, len)?)),
+            [len] => Ok(widen(vector(self.0, l, role.hf(), len)?)),
             _ => Err(shape_err(format!(
                 "{role:?} of shape {dims:?}: a safetensors draft's layer holds vectors only"
             ))),
@@ -1065,21 +1125,97 @@ struct TargetEmbed {
 struct Layer {
     ln_in: DeviceBuffer<f32>,
     ln_post: DeviceBuffer<f32>,
-    q: Q8Rows,
-    /// K and V of every key head: `n_kv · head_dim` rows each, key head `h`'s from row `h · head_dim`.
-    k: Q8Rows,
-    v: Q8Rows,
+    mats: Mats,
     q_norm: DeviceBuffer<f32>,
     k_norm: DeviceBuffer<f32>,
-    o: Q8Rows,
-    gate: Q8Rows,
-    up: Q8Rows,
-    down: Q8Rows,
     /// The convolution's weights, when the layers carry it.
     conv: Option<ConvWeights>,
     /// `block + n_kv * planes` rows of `head_dim` f16 (the load's block rows of guard first).
     kc: DeviceTensor<u16>,
     vc: DeviceTensor<u16>,
+}
+
+/// A layer's projections. K and V hold every key head: `n_kv · head_dim` rows each, key head
+/// `h`'s from row `h · head_dim`.
+enum Mats {
+    /// Q8_0 rows, each projection its own.
+    Q8 {
+        q: Q8Rows,
+        k: Q8Rows,
+        v: Q8Rows,
+        o: Q8Rows,
+        gate: Q8Rows,
+        up: Q8Rows,
+        down: Q8Rows,
+    },
+    /// NVFP4 rows ([`w4a16`]): K over V in one walk, gate and up paired.
+    Nv4 {
+        q: Nv4Rows,
+        kv: Nv4Rows,
+        o: Nv4Rows,
+        gate_up: Nv4Rows,
+        down: Nv4Rows,
+    },
+}
+
+/// An NVFP4 layer's products ([`w4a16`]): the module and its spans' sums, and the columns each
+/// product reads.
+struct Nv4Pass {
+    k: W4a16,
+    /// The block's rows into q, K over V and gate with up (`hidden` values).
+    x: Cols,
+    /// The attention's rows into o.
+    attn: Cols,
+    /// The SwiGLU's rows into down, which the gate and up product writes.
+    act: Cols,
+    /// V's rows of the K over V product, token-major as [`Scratch::kv`].
+    v: DeviceBuffer<f32>,
+}
+
+impl Nv4Pass {
+    /// The partial sums the widest split product of `m` rows needs.
+    fn part(m: usize, dims: DenseDims) -> usize {
+        let DenseDims {
+            hidden: h,
+            n_q,
+            n_kv,
+            head_dim: hd,
+            inter,
+        } = dims;
+        [(n_q * hd, h), (2 * n_kv * hd, h), (h, n_q * hd), (h, inter)]
+            .into_iter()
+            .map(|(rows, k)| w4a16::part_len(rows, k, m))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn new(gpu: &Gpu, m: usize, dims: DenseDims) -> Result<Self, GpuError> {
+        let s = gpu.stream();
+        Ok(Nv4Pass {
+            k: W4a16::load(gpu.context(), s, Self::part(m, dims))?,
+            x: Cols::new(s, dims.hidden)?,
+            attn: Cols::new(s, dims.n_q * dims.head_dim)?,
+            act: Cols::new(s, dims.inter)?,
+            v: zeros_f32(gpu, m * dims.n_kv * dims.head_dim)?,
+        })
+    }
+
+    fn bytes(&self) -> u64 {
+        self.k.bytes()
+            + buffer_bytes(&self.x.buf)
+            + buffer_bytes(&self.attn.buf)
+            + buffer_bytes(&self.act.buf)
+            + buffer_bytes(&self.v)
+    }
+
+    /// The bytes [`Nv4Pass::new`] allocates, before it is made.
+    fn bytes_at(m: usize, dims: DenseDims) -> u64 {
+        W4a16::bytes_at(Self::part(m, dims))
+            + Cols::bytes_at(dims.hidden)
+            + Cols::bytes_at(dims.n_q * dims.head_dim)
+            + Cols::bytes_at(dims.inter)
+            + 4 * (m * dims.n_kv * dims.head_dim).max(1) as u64
+    }
 }
 
 /// The pass's activations and the staged images.
@@ -1097,13 +1233,11 @@ struct Scratch {
     act: DeviceBuffer<f32>,
     dn: DeviceBuffer<f32>,
     /// A projection's rows over every key head, token-major (`m` rows of `n_kv · head_dim`): K, then
-    /// its rotated rows, then V.
+    /// its rotated rows, the rows a store reads.
     kv: DeviceBuffer<f32>,
-    /// K's rows after the per-head norm, token-major as `kv`.
+    /// K's rows after the per-head norm, token-major as `kv`; then a Q8_0 layer's V, the rows a store
+    /// reads.
     kn: DeviceBuffer<f32>,
-    /// Per key head: its `m` rows of rotated K and of V, the rows an append reads.
-    kr: Vec<DeviceBuffer<f32>>,
-    vr: Vec<DeviceBuffer<f32>>,
     part_v: DeviceBuffer<f32>,
     part_ms: DeviceBuffer<f32>,
     /// The block's image: `n_kv` words (the cache row each key head's block append starts at), then
@@ -1117,8 +1251,10 @@ struct Scratch {
     ctx_words: Inbox<u32>,
     /// The appended rows' cos/sin.
     ctx_cs: Inbox<f32>,
-    /// The block's one-read products, on a load whose block is wider than [`NARROW`].
+    /// The block's one-read products, on a Q8_0 load whose block is wider than [`NARROW`].
     gemm: Option<BlockGemm>,
+    /// The products of an NVFP4 load, at every width.
+    nv4: Option<Nv4Pass>,
 }
 
 /// A block pass's query, output and MLP projections over all its rows at once: the Q8_0-plane GEMM
@@ -1198,6 +1334,8 @@ pub struct DenseLayers {
     spec: DenseSpec,
     layers: Vec<Layer>,
     flash: FlashGqaKernels,
+    /// The K and V stores into the caches.
+    stores: KvPlanes,
     rope: RopeTable,
     /// What the load set beyond the plain layer.
     features: Features,
@@ -1236,14 +1374,6 @@ fn up_f32(gpu: &Gpu, v: &[f32]) -> Result<DeviceBuffer<f32>, GpuError> {
 
 fn zeros_f32(gpu: &Gpu, n: usize) -> Result<DeviceBuffer<f32>, GpuError> {
     Ok(DeviceBuffer::zeroed(gpu.stream(), n.max(1))?)
-}
-
-/// Key head `head`'s whole buffer of `bufs` as the view an append reads.
-fn whole(bufs: &[DeviceBuffer<f32>], head: usize) -> Result<Window<'_, f32>, GpuError> {
-    let buf = bufs
-        .get(head)
-        .ok_or_else(|| shape_err(format!("key head {head} of {}", bufs.len())))?;
-    Window::of(buf, 0, buf.len())
 }
 
 impl DenseLayers {
@@ -1297,9 +1427,37 @@ impl DenseLayers {
         ctx: usize,
         embed: EmbedTable,
     ) -> Result<DenseLayers, GpuError> {
-        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, true)?;
+        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, true, false)?;
         let embed = Some((embed, hp.mask_token));
         Self::assemble(gpu, &spec, dims, features, &GgufDraft(draft), embed)
+    }
+
+    /// [`DenseLayers::load_dflash2`] of an NVFP4 assistant folder `src`, `hp` its config's: the
+    /// projections NVFP4 as stored, run as W4A16 products ([`w4a16`]), the convolutions'
+    /// coefficient projections quantized to Q8_0 on the host. With `embed` the layers embed the
+    /// block from the target's table; without, the owner embeds it from a host table
+    /// (`EmbedSource::OwnHost`). Refused by name as [`DenseLayers::load_dflash2`] refuses.
+    pub fn load_dflash2_nv4(
+        gpu: &Gpu,
+        src: &dyn Nv4Source,
+        hp: &Hparams,
+        ctx: usize,
+        embed: Option<EmbedTable>,
+    ) -> Result<DenseLayers, GpuError> {
+        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, embed.is_some(), true)?;
+        let embed = embed.map(|e| (e, hp.mask_token));
+        Self::assemble(gpu, &spec, dims, features, &FolderDraft(src), embed)
+    }
+
+    /// Card bytes of [`DenseLayers::load_dflash2_nv4`]'s layers at `ctx` positions, with or
+    /// without the target embedding's rows, refused as the load refuses `hp`.
+    pub fn dflash2_nv4_card_bytes(
+        hp: &Hparams,
+        ctx: usize,
+        target_embed: bool,
+    ) -> Result<u64, GpuError> {
+        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, target_embed, true)?;
+        Ok(dims.bytes(&spec, features))
     }
 
     /// [`DenseLayers::load_dflash2`] for a draft whose owner embeds the block from a host BF16 table
@@ -1310,7 +1468,7 @@ impl DenseLayers {
         hp: &Hparams,
         ctx: usize,
     ) -> Result<DenseLayers, GpuError> {
-        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, false)?;
+        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, false, false)?;
         Self::assemble(gpu, &spec, dims, features, &GgufDraft(draft), None)
     }
 
@@ -1327,15 +1485,17 @@ impl DenseLayers {
         ctx: usize,
         target_embed: bool,
     ) -> Result<u64, GpuError> {
-        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, target_embed)?;
+        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, target_embed, false)?;
         Ok(dims.bytes(&spec, features))
     }
 
-    /// A DFlash2 header's widths, spec and features, refused by name where the stack does not run it.
+    /// A DFlash2 header's widths, spec and features, refused by name where the stack does not run it
+    /// (and, for NVFP4 projections, where a width is off the W4A16 walk's multiples).
     fn dflash2_parts(
         hp: &Hparams,
         ctx: usize,
         target_embed: bool,
+        nv4: bool,
     ) -> Result<(DenseDims, DenseSpec, Features), GpuError> {
         let dims = DenseDims {
             hidden: hp.n_embd,
@@ -1391,11 +1551,33 @@ impl DenseLayers {
             block_causal: hp.causal,
             ctx,
         };
+        if nv4 {
+            let (h, q) = (dims.hidden, n_q * HEAD);
+            let walk = |rows: usize, k: usize| {
+                rows.is_multiple_of(w4a16::TILE) && k.is_multiple_of(w4a16::CHUNK)
+            };
+            if !walk(q, h)
+                || !walk(h, q)
+                || !walk(dims.inter, h)
+                || !walk(h, dims.inter)
+                || !walk(n_kv * HEAD, h)
+                || block > w4a16::COLS
+            {
+                return Err(shape_err(format!(
+                    "NVFP4 projections of hidden {h}, q width {q}, inter {} and blocks of \
+                     {block}: widths multiples of {}, blocks of at most {}",
+                    dims.inter,
+                    w4a16::CHUNK,
+                    w4a16::COLS
+                )));
+            }
+        }
         let features = Features {
             per_row: Some(hp.window),
             conv: Some(c),
             target_embed,
             block,
+            nv4,
         };
         Ok((dims, spec, features))
     }
@@ -1451,13 +1633,39 @@ impl DenseLayers {
             let all = |role: Role, rows: usize, k: usize| -> Result<Q8Rows, GpuError> {
                 src.rows(gpu, l, role, &Take::all(rows, k, &ident))
             };
-            let q = src.rows(gpu, l, Role::Q, &Take::all(n_q * hd, h, &perm_head))?;
-            let k = src.rows(gpu, l, Role::K, &Take::all(n_kv * hd, h, &perm_head))?;
-            let v = all(Role::V, n_kv * hd, h)?;
-            let o = all(Role::O, h, n_q * hd)?;
-            let gate = all(Role::Gate, inter, h)?;
-            let up = all(Role::Up, inter, h)?;
-            let down = all(Role::Down, h, inter)?;
+            let mats = if features.nv4 {
+                let stream = gpu.stream();
+                let one =
+                    |role: Role, rows: usize, k: usize, pick: &(dyn Fn(usize) -> usize + Sync)| {
+                        let packed = Nv4Rows::pack(&src.nv4(l, role, rows, k)?, pick)?;
+                        Nv4Rows::upload(stream, &packed)
+                    };
+                let kv = Nv4Rows::pack_stack(
+                    (&src.nv4(l, Role::K, n_kv * hd, h)?, &perm_head),
+                    &src.nv4(l, Role::V, n_kv * hd, h)?,
+                )?;
+                let gate_up = Nv4Rows::pack_pair(
+                    &src.nv4(l, Role::Gate, inter, h)?,
+                    &src.nv4(l, Role::Up, inter, h)?,
+                )?;
+                Mats::Nv4 {
+                    q: one(Role::Q, n_q * hd, h, &perm_head)?,
+                    kv: Nv4Rows::upload(stream, &kv)?,
+                    o: one(Role::O, h, n_q * hd, &ident)?,
+                    gate_up: Nv4Rows::upload(stream, &gate_up)?,
+                    down: one(Role::Down, h, inter, &ident)?,
+                }
+            } else {
+                Mats::Q8 {
+                    q: src.rows(gpu, l, Role::Q, &Take::all(n_q * hd, h, &perm_head))?,
+                    k: src.rows(gpu, l, Role::K, &Take::all(n_kv * hd, h, &perm_head))?,
+                    v: all(Role::V, n_kv * hd, h)?,
+                    o: all(Role::O, h, n_q * hd)?,
+                    gate: all(Role::Gate, inter, h)?,
+                    up: all(Role::Up, inter, h)?,
+                    down: all(Role::Down, h, inter)?,
+                }
+            };
             let ln_in = plain_gain(Role::InNorm, h)?;
             let ln_post = plain_gain(Role::PostNorm, h)?;
             let q_norm = permuted_gain(Role::QNorm)?;
@@ -1479,24 +1687,15 @@ impl DenseLayers {
             layers.push(Layer {
                 ln_in,
                 ln_post,
-                q,
-                k,
-                v,
+                mats,
                 q_norm,
                 k_norm,
-                o,
-                gate,
-                up,
-                down,
                 conv,
                 kc: DeviceTensor::zeroed(gpu.stream(), features.block + n_kv * planes, hd)?,
                 vc: DeviceTensor::zeroed(gpu.stream(), features.block + n_kv * planes, hd)?,
             });
         }
         let m = features.block;
-        let per_head = |gpu: &Gpu| -> Result<Vec<DeviceBuffer<f32>>, GpuError> {
-            (0..n_kv).map(|_| zeros_f32(gpu, m * hd)).collect()
-        };
         let s = Scratch {
             xn: zeros_f32(gpu, m * h)?,
             q: zeros_f32(gpu, m * n_q * hd)?,
@@ -1512,16 +1711,19 @@ impl DenseLayers {
             dn: zeros_f32(gpu, m * h)?,
             kv: zeros_f32(gpu, m * n_kv * hd)?,
             kn: zeros_f32(gpu, m * n_kv * hd)?,
-            kr: per_head(gpu)?,
-            vr: per_head(gpu)?,
             part_v: zeros_f32(gpu, partials_v(m, n_q, hd))?,
             part_ms: zeros_f32(gpu, partials_ms_len(m, n_q))?,
             blk_words: Inbox::from_host(gpu, &vec![1u32; block_words(n_kv, features)])?,
             blk_cs: Inbox::new(gpu, m * hd)?,
             ctx_words: Inbox::new(gpu, 2 * n_kv)?,
             ctx_cs: Inbox::new(gpu, m * hd)?,
-            gemm: if m > NARROW {
+            gemm: if !features.nv4 && m > NARROW {
                 Some(BlockGemm::new(gpu, m, (h, n_q * hd, inter))?)
+            } else {
+                None
+            },
+            nv4: if features.nv4 {
+                Some(Nv4Pass::new(gpu, m, dims)?)
             } else {
                 None
             },
@@ -1557,6 +1759,7 @@ impl DenseLayers {
             spec: spec.clone(),
             layers,
             flash: FlashGqaKernels::load(gpu.context())?,
+            stores: KvPlanes::load(gpu.context())?,
             rope,
             features,
             conv,
@@ -1647,13 +1850,34 @@ impl DenseLayers {
     fn weight_buffers(&self) -> Vec<u64> {
         let mut out = Vec::new();
         for layer in &self.layers {
-            push_q8(&mut out, &layer.q);
-            push_q8(&mut out, &layer.k);
-            push_q8(&mut out, &layer.v);
-            push_q8(&mut out, &layer.o);
-            push_q8(&mut out, &layer.gate);
-            push_q8(&mut out, &layer.up);
-            push_q8(&mut out, &layer.down);
+            match &layer.mats {
+                Mats::Q8 {
+                    q,
+                    k,
+                    v,
+                    o,
+                    gate,
+                    up,
+                    down,
+                } => {
+                    for m in [q, k, v, o, gate, up, down] {
+                        push_q8(&mut out, m);
+                    }
+                }
+                Mats::Nv4 {
+                    q,
+                    kv,
+                    o,
+                    gate_up,
+                    down,
+                } => {
+                    for m in [q, kv, o, gate_up, down] {
+                        for b in m.buffers() {
+                            push_live(&mut out, b);
+                        }
+                    }
+                }
+            }
             push_live(&mut out, buffer_bytes(&layer.ln_in));
             push_live(&mut out, buffer_bytes(&layer.ln_post));
             push_live(&mut out, buffer_bytes(&layer.q_norm));
@@ -1701,11 +1925,11 @@ impl DenseLayers {
             + s.ctx_cs.device_bytes() as u64
             + buffer_bytes(&s.kv)
             + buffer_bytes(&s.kn);
-        for b in s.kr.iter().chain(&s.vr) {
-            n += buffer_bytes(b);
-        }
         if let Some(g) = &s.gemm {
             n += g.bytes();
+        }
+        if let Some(p) = &s.nv4 {
+            n += p.bytes();
         }
         if let Some(c) = &self.conv {
             n += buffer_bytes(&c.coeff) + buffer_bytes(&c.xc) + buffer_bytes(&c.cv);
@@ -1854,29 +2078,45 @@ impl DraftLayers for DenseLayers {
             )));
         }
         let stream = gpu.stream();
-        let flash = gpu.flash();
         let fault = gpu.unlabelled_sink();
         let eps = self.spec.eps;
-        let Self { layers, s, .. } = self;
+        let Self {
+            layers, s, stores, ..
+        } = self;
+        // Every NVFP4 layer's K and V read the same columns of `x`.
+        let mut nv = s.nv4.as_mut();
+        if let Some(p) = nv.as_deref_mut() {
+            p.k.enqueue_cols(stream, x, n, &mut p.x)?;
+        }
+        // Each row lands in both of its ring's planes: the words' first and second rows.
+        let firsts = [0, n_kv];
         for layer in layers.iter_mut() {
             let rows = KvRows {
                 kv: &mut s.kv,
                 kn: &mut s.kn,
-                kr: &mut s.kr,
-                vr: &mut s.vr,
             };
-            project_kv(gpu, layer, rows, (x, n, s.ctx_cs.dev()), (n_kv, hd, eps))?;
-            for second in 0..2 {
-                let at = PlaneAppend {
+            let store = KvStore {
+                stores,
+                at: PlaneRows {
                     words: s.ctx_words.dev(),
-                    first_word: second * n_kv,
+                    firsts: &firsts,
                     heads: n_kv,
+                    head_dim: hd,
                     m: n,
                     fault,
-                };
-                flash.enqueue_kv_append_planes(stream, &at, |h| whole(&s.kr, h), &mut layer.kc)?;
-                flash.enqueue_kv_append_planes(stream, &at, |h| whole(&s.vr, h), &mut layer.vc)?;
-            }
+                },
+                kc: &mut layer.kc,
+                vc: &mut layer.vc,
+            };
+            let src = (x, nv.as_deref_mut(), n, s.ctx_cs.dev());
+            project_kv(
+                gpu,
+                (&layer.mats, &layer.k_norm),
+                rows,
+                src,
+                (n_kv, hd, eps),
+                store,
+            )?;
         }
         Ok(())
     }
@@ -1987,7 +2227,7 @@ impl DraftLayers for DenseLayers {
             )));
         }
         let stream = gpu.stream();
-        let (elem, flash) = (gpu.elem(), gpu.flash());
+        let elem = gpu.elem();
         let fault = gpu.unlabelled_sink();
         let eps = self.spec.eps;
         let (ring, planes) = (self.cap, self.planes);
@@ -1999,6 +2239,7 @@ impl DraftLayers for DenseLayers {
             layers,
             s,
             flash: gqa,
+            stores,
             conv,
             embed,
             ..
@@ -2030,6 +2271,7 @@ impl DraftLayers for DenseLayers {
         if let Some(g) = gemm.as_deref_mut() {
             g.gemm.enqueue_route_dense(stream, m, &mut g.route, fault)?;
         }
+        let mut nv = s.nv4.as_mut();
         for layer in layers.iter_mut() {
             elem.enqueue_rms_norm(stream, x, &layer.ln_in, eps, h, m, &mut s.xn)?;
             let input = match conv_of(conv, &layer.conv)? {
@@ -2039,13 +2281,18 @@ impl DraftLayers for DenseLayers {
                 }
                 None => &s.xn,
             };
-            match gemm.as_deref_mut() {
-                Some(g) => {
+            match (&layer.mats, gemm.as_deref_mut()) {
+                (Mats::Nv4 { q, .. }, _) => {
+                    let p = pass(&mut nv)?;
+                    p.k.enqueue_cols(stream, input, m, &mut p.x)?;
+                    p.k.enqueue_product(stream, q, &p.x, m, Out::One(&mut s.q))?;
+                }
+                (Mats::Q8 { q, .. }, Some(g)) => {
                     g.g32
                         .enqueue_quantize_gemm32(stream, input, m, &mut g.x, fault)?;
-                    BlockGemm::product(&g.g32, stream, (&layer.q, &g.route), &g.x, &mut s.q)?;
+                    BlockGemm::product(&g.g32, stream, (q, &g.route), &g.x, &mut s.q)?;
                 }
-                None => gemv(gpu, &layer.q, input, m, &mut s.q)?,
+                (Mats::Q8 { q, .. }, None) => gemv(gpu, q, input, m, &mut s.q)?,
             }
             elem.enqueue_rms_norm(stream, &s.q, &layer.q_norm, eps, hd, m * n_q, &mut s.qn)?;
             elem.enqueue_rope(
@@ -2060,27 +2307,29 @@ impl DraftLayers for DenseLayers {
             let rows = KvRows {
                 kv: &mut s.kv,
                 kn: &mut s.kn,
-                kr: &mut s.kr,
-                vr: &mut s.vr,
             };
-            project_kv(
-                gpu,
-                layer,
-                rows,
-                (input, m, s.blk_cs.dev()),
-                (n_kv, hd, eps),
-            )?;
-            for &first_word in appends {
-                let at = PlaneAppend {
+            let store = KvStore {
+                stores,
+                at: PlaneRows {
                     words: s.blk_words.dev(),
-                    first_word,
+                    firsts: appends,
                     heads: n_kv,
+                    head_dim: hd,
                     m,
                     fault,
-                };
-                flash.enqueue_kv_append_planes(stream, &at, |h| whole(&s.kr, h), &mut layer.kc)?;
-                flash.enqueue_kv_append_planes(stream, &at, |h| whole(&s.vr, h), &mut layer.vc)?;
-            }
+                },
+                kc: &mut layer.kc,
+                vc: &mut layer.vc,
+            };
+            // An NVFP4 layer's K and V read the columns the query's product read.
+            project_kv(
+                gpu,
+                (&layer.mats, &layer.k_norm),
+                rows,
+                (input, nv.as_deref_mut(), m, s.blk_cs.dev()),
+                (n_kv, hd, eps),
+                store,
+            )?;
             let plane_bytes = 2 * block * hd;
             let plane_len = n_kv * planes * hd;
             let kc = Window::<u16>::of(layer.kc.buf(), plane_bytes, plane_len)?;
@@ -2127,13 +2376,18 @@ impl DraftLayers for DenseLayers {
                     gqa.enqueue_pass_p4_ring(stream, args, n_q)?;
                 }
             }
-            match gemm.as_deref_mut() {
-                Some(g) => {
+            match (&layer.mats, gemm.as_deref_mut()) {
+                (Mats::Nv4 { o, .. }, _) => {
+                    let p = pass(&mut nv)?;
+                    p.k.enqueue_cols(stream, &s.attn, m, &mut p.attn)?;
+                    p.k.enqueue_product(stream, o, &p.attn, m, Out::One(&mut s.o))?;
+                }
+                (Mats::Q8 { o, .. }, Some(g)) => {
                     g.g32
                         .enqueue_quantize_gemm32(stream, &s.attn, m, &mut g.attn, fault)?;
-                    BlockGemm::product(&g.g32, stream, (&layer.o, &g.route), &g.attn, &mut s.o)?;
+                    BlockGemm::product(&g.g32, stream, (o, &g.route), &g.attn, &mut s.o)?;
                 }
-                None => gemv(gpu, &layer.o, &s.attn, m, &mut s.o)?,
+                (Mats::Q8 { o, .. }, None) => gemv(gpu, o, &s.attn, m, &mut s.o)?,
             }
             let attn_out = match conv_of(conv, &layer.conv)? {
                 Some((c, w)) => {
@@ -2151,12 +2405,18 @@ impl DraftLayers for DenseLayers {
                 }
                 None => &s.xn2,
             };
-            match gemm.as_deref_mut() {
-                Some(g) => {
+            match (&layer.mats, gemm.as_deref_mut()) {
+                (Mats::Nv4 { gate_up, down, .. }, _) => {
+                    let p = pass(&mut nv)?;
+                    p.k.enqueue_cols(stream, input, m, &mut p.x)?;
+                    p.k.enqueue_gate_up(stream, gate_up, &p.x, m, &mut p.act)?;
+                    p.k.enqueue_product(stream, down, &p.act, m, Out::One(&mut s.dn))?;
+                }
+                (Mats::Q8 { gate, up, down, .. }, Some(g)) => {
                     g.g32
                         .enqueue_quantize_gemm32(stream, input, m, &mut g.x, fault)?;
-                    BlockGemm::product(&g.g32, stream, (&layer.gate, &g.route), &g.x, &mut s.g)?;
-                    let up = BlockGemm::args(&layer.up, &g.route, &g.x, &mut s.u);
+                    BlockGemm::product(&g.g32, stream, (gate, &g.route), &g.x, &mut s.g)?;
+                    let up = BlockGemm::args(up, &g.route, &g.x, &mut s.u);
                     g.g32.enqueue_up_swiglu32(
                         stream,
                         up,
@@ -2165,13 +2425,13 @@ impl DraftLayers for DenseLayers {
                         &mut g.act,
                         fault,
                     )?;
-                    BlockGemm::product(&g.g32, stream, (&layer.down, &g.route), &g.act, &mut s.dn)?;
+                    BlockGemm::product(&g.g32, stream, (down, &g.route), &g.act, &mut s.dn)?;
                 }
-                None => {
-                    gemv(gpu, &layer.gate, input, m, &mut s.g)?;
-                    gemv(gpu, &layer.up, input, m, &mut s.u)?;
+                (Mats::Q8 { gate, up, down, .. }, None) => {
+                    gemv(gpu, gate, input, m, &mut s.g)?;
+                    gemv(gpu, up, input, m, &mut s.u)?;
                     elem.enqueue_swiglu(stream, &s.g, &s.u, m * inter, &mut s.act)?;
-                    gemv(gpu, &layer.down, &s.act, m, &mut s.dn)?;
+                    gemv(gpu, down, &s.act, m, &mut s.dn)?;
                 }
             }
             let mlp_out = match conv_of(conv, &layer.conv)? {
@@ -2203,57 +2463,79 @@ impl DraftLayers for DenseLayers {
     }
 }
 
-/// The buffers K and V of every key head pass through on their way to an append.
+/// The buffers K and V of every key head pass through on their way to the caches.
 struct KvRows<'a> {
     kv: &'a mut DeviceBuffer<f32>,
     kn: &'a mut DeviceBuffer<f32>,
-    kr: &'a mut [DeviceBuffer<f32>],
-    vr: &'a mut [DeviceBuffer<f32>],
 }
 
-/// `layer`'s K and V of the `m` rows of `x` into `rows.kr` and `rows.vr`, one buffer a key head: each
-/// projection one [`gemv`] over every head's rows, K's per-head norm and its rotation by the rows'
-/// cos/sin `cs` over every head at once, then each head's rows copied out of the joined rows. A row's
-/// values are the per-head launches' bit for bit: the gemv, the norm and the rotation compute each
-/// output row, vector and pair alone.
+/// Where a layer's K and V rows go: the store module, the planes' rows, the layer's caches.
+struct KvStore<'a> {
+    stores: &'a KvPlanes,
+    at: PlaneRows<'a>,
+    kc: &'a mut DeviceTensor<u16>,
+    vc: &'a mut DeviceTensor<u16>,
+}
+
+/// A layer's (`mats`, `k_norm`) K and V of the `m` rows of `x` into its caches: each projection one
+/// [`gemv`] over every head's rows (an NVFP4 layer's one W4A16 product of K over V from `nv`'s
+/// columns, which hold `x`'s rows), K's per-head norm and its rotation by the rows' cos/sin `cs` over
+/// every head at once, then one store of both into every plane `store` names ([`KvPlanes`]). A row's
+/// values are the per-head launches' bit for bit: the products, the norm and the rotation compute
+/// each output row, vector and pair alone, and the store rounds each value as the per-head append.
 fn project_kv(
     gpu: &Gpu,
-    layer: &Layer,
+    (mats, k_norm): (&Mats, &DeviceBuffer<f32>),
     rows: KvRows<'_>,
-    (x, m, cs): (&DeviceBuffer<f32>, usize, &DeviceBuffer<f32>),
+    (x, nv, m, cs): (
+        &DeviceBuffer<f32>,
+        Option<&mut Nv4Pass>,
+        usize,
+        &DeviceBuffer<f32>,
+    ),
     (n_kv, hd, eps): (usize, usize, f32),
+    store: KvStore<'_>,
 ) -> Result<(), GpuError> {
-    let KvRows { kv, kn, kr, vr } = rows;
+    let KvRows { kv, kn } = rows;
     let (stream, elem) = (gpu.stream(), gpu.elem());
     let heads = u32::try_from(n_kv).map_err(|_| shape_err(format!("{n_kv} key heads")))?;
-    gemv(gpu, &layer.k, x, m, kv)?;
-    elem.enqueue_rms_norm(stream, kv, &layer.k_norm, eps, hd, m * n_kv, kn)?;
-    elem.enqueue_rope(stream, kn, cs, hd, heads, m, kv)?;
-    split_heads(stream, kv, kr, (m, hd))?;
-    gemv(gpu, &layer.v, x, m, kv)?;
-    split_heads(stream, kv, vr, (m, hd))
+    let rotate = |kv: &mut DeviceBuffer<f32>, kn: &mut DeviceBuffer<f32>| -> Result<(), GpuError> {
+        elem.enqueue_rms_norm(stream, kv, k_norm, eps, hd, m * n_kv, kn)?;
+        elem.enqueue_rope(stream, kn, cs, hd, heads, m, kv)
+    };
+    let KvStore { stores, at, kc, vc } = store;
+    match mats {
+        Mats::Q8 { k, v, .. } => {
+            gemv(gpu, k, x, m, kv)?;
+            rotate(kv, kn)?;
+            gemv(gpu, v, x, m, kn)?;
+            stores.enqueue(stream, &at, (kv, kn), (kc, vc))
+        }
+        Mats::Nv4 { kv: w, .. } => {
+            let mut nv = nv;
+            let p = pass(&mut nv)?;
+            p.k.enqueue_product(
+                stream,
+                w,
+                &p.x,
+                m,
+                Out::Two {
+                    y0: kv,
+                    y1: &mut p.v,
+                },
+            )?;
+            rotate(kv, kn)?;
+            stores.enqueue(stream, &at, (kv, &p.v), (kc, vc))
+        }
+    }
 }
 
-/// Each key head's `m` rows of `hd` values out of the token-major `joined` (`m` rows of
-/// `heads.len() · hd`) into its own buffer: one strided copy a head.
-fn split_heads(
-    stream: &cuda_core::CudaStream,
-    joined: &DeviceBuffer<f32>,
-    heads: &mut [DeviceBuffer<f32>],
-    (m, hd): (usize, usize),
-) -> Result<(), GpuError> {
-    let f = std::mem::size_of::<f32>();
-    let width = heads.len() * hd * f;
-    for (h, dst) in heads.iter_mut().enumerate() {
-        let shape = Pitched {
-            width: hd * f,
-            rows: m,
-            dev_pitch: width,
-            host_pitch: hd * f,
-        };
-        dtod_2d(stream, (joined, h * hd * f), (dst, 0), shape)?;
-    }
-    Ok(())
+/// The NVFP4 products' scratch, refused by name on a load that holds none.
+fn pass<'a>(nv: &'a mut Option<&mut Nv4Pass>) -> Result<&'a mut Nv4Pass, GpuError> {
+    nv.as_deref_mut().ok_or(GpuError::State {
+        what: WHAT,
+        missing: "the NVFP4 products' scratch",
+    })
 }
 
 /// `y = w · x` over `m` columns, token-major: a block wider than eight rows as launches of eight.
@@ -2345,6 +2627,7 @@ mod tests {
             conv: None,
             target_embed: false,
             block: blk,
+            nv4: false,
         };
         let cap = ring_cap(&spec, f);
         assert_eq!(cap, window - 1 + blk);
@@ -2576,6 +2859,143 @@ mod tests {
         (layers, table)
     }
 
+    /// The test draft as an NVFP4 assistant folder holds it ([`Nv4Source`]): bf16 tensors and
+    /// NVFP4 matrices by name.
+    struct Nv4Mem {
+        bf16: std::collections::HashMap<String, (Vec<u16>, Vec<usize>)>,
+        nv4: std::collections::HashMap<String, (Vec<u8>, Vec<u8>, f32)>,
+    }
+
+    impl Bf16Source for Nv4Mem {
+        fn bf16(&self, name: &str) -> Result<(&[u16], &[usize]), GpuError> {
+            let (bits, shape) = self
+                .bf16
+                .get(name)
+                .ok_or_else(|| shape_err(format!("no bf16 tensor {name}")))?;
+            Ok((bits, shape))
+        }
+    }
+
+    impl Nv4Source for Nv4Mem {
+        fn nv4(&self, stem: &str, rows: usize, k: usize) -> Result<Nv4Matrix<'_>, GpuError> {
+            let (codes, scales, scale) = self
+                .nv4
+                .get(stem)
+                .ok_or_else(|| shape_err(format!("no NVFP4 matrix {stem}")))?;
+            Nv4Matrix::new((codes, scales, *scale), rows, k)
+        }
+    }
+
+    impl Nv4Mem {
+        /// `vals` as bf16 of HF shape `shape`, returning the values the bits stand for.
+        fn bf16_of(&mut self, name: String, vals: &[f64], shape: &[usize]) -> Vec<f64> {
+            let rounded: Vec<f32> = vals.iter().map(|&v| w4a16::bf16_round(v as f32)).collect();
+            let bits = rounded.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+            self.bf16.insert(name, (bits, shape.to_vec()));
+            rounded.iter().map(|&v| f64::from(v)).collect()
+        }
+
+        /// `vals` (`rows` rows of `k`) times `mult` as ModelOpt's NVFP4: the tensor scale
+        /// `amax / (6 · 448)`, each block's scale the UE4M3 nearest its max over six tensor scales,
+        /// each value the E2M1 nearest; returns the values the codes stand for.
+        fn nvfp4(&mut self, stem: String, vals: &[f64], k: usize, mult: f64) -> Vec<f64> {
+            let vals: Vec<f64> = vals.iter().map(|v| v * mult).collect();
+            let amax = vals.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let gs = (amax / (6.0 * 448.0)) as f32;
+            let nearest = |x: f64, n: u8, f: &dyn Fn(u8) -> f32| {
+                (0..n)
+                    .min_by(|&a, &b| {
+                        let (da, db) = ((f64::from(f(a)) - x).abs(), (f64::from(f(b)) - x).abs());
+                        da.total_cmp(&db)
+                    })
+                    .unwrap_or(0)
+            };
+            let (mut codes, mut scales, mut host) =
+                (vec![0u8; vals.len() / 2], Vec::new(), Vec::new());
+            for (bi, blk) in vals.chunks(BLOCK_16).enumerate() {
+                let bmax = blk.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                let e = nearest(bmax / (6.0 * f64::from(gs)), 0x7F, &w4a16::ue4m3_host);
+                scales.push(e);
+                let unit = f64::from(w4a16::ue4m3_host(e)) * f64::from(gs);
+                for (j, &v) in blk.iter().enumerate() {
+                    let mag = if unit > 0.0 {
+                        nearest(v.abs() / unit, 8, &w4a16::e2m1_host)
+                    } else {
+                        0
+                    };
+                    let code = mag | if v < 0.0 && mag > 0 { 8 } else { 0 };
+                    let i = bi * BLOCK_16 + j;
+                    codes[i / 2] |= code << (4 * (i % 2));
+                    host.push(f64::from(w4a16::e2m1_host(code)) * unit);
+                }
+            }
+            assert_eq!(vals.len() % k, 0, "{stem}: rows of {k}");
+            self.nv4.insert(stem, (codes, scales, gs));
+            host
+        }
+    }
+
+    /// Values of a 16-value NVFP4 block.
+    const BLOCK_16: usize = 16;
+
+    /// `rows` rows of `k` seeded multiples of `2^-13` whose every 32-value block holds 127 steps:
+    /// exact in bf16 and in the Q8_0 a folder's convolution projection is quantized to.
+    fn q8_exact(rows: usize, k: usize, seed: u32) -> Vec<f64> {
+        seeded(rows * k, seed)
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let q = if i % 32 == 0 {
+                    127.0
+                } else {
+                    (v * 127.0).round()
+                };
+                f64::from(q) / 8192.0
+            })
+            .collect()
+    }
+
+    /// The test draft `w` as an NVFP4 assistant folder: the projections NVFP4 (V and the gate at
+    /// three times their values, so each stack's and pair's two tensor scales differ), the gains
+    /// and bases bf16, the convolutions' projections [`q8_exact`]; and the layers the folder
+    /// holds, the host network's.
+    fn nv4_draft(w: &[HostLayer]) -> (Nv4Mem, Vec<HostLayer>) {
+        let mut m = Nv4Mem {
+            bf16: std::collections::HashMap::new(),
+            nv4: std::collections::HashMap::new(),
+        };
+        let coeffs = CONV.coeffs(H);
+        let base = [2, CONV.kernel, H];
+        let layers = w
+            .iter()
+            .enumerate()
+            .map(|(l, w)| {
+                let n = |role: Role| name(l, role.hf());
+                let st = |role: Role| name(l, role.stem());
+                let attn_proj = q8_exact(coeffs, H, 41 + 2 * l as u32);
+                let ffn_proj = q8_exact(coeffs, H, 42 + 2 * l as u32);
+                HostLayer {
+                    attn_norm: m.bf16_of(n(Role::InNorm), &w.attn_norm, &[H]),
+                    attn_proj: m.bf16_of(n(Role::AttnConvProj), &attn_proj, &[coeffs, H]),
+                    attn_base: m.bf16_of(n(Role::AttnConvBase), &w.attn_base, &base),
+                    q: m.nvfp4(st(Role::Q), &w.q, H, 1.0),
+                    k: m.nvfp4(st(Role::K), &w.k, H, 1.0),
+                    v: m.nvfp4(st(Role::V), &w.v, H, 3.0),
+                    q_norm: m.bf16_of(n(Role::QNorm), &w.q_norm, &[HEAD]),
+                    k_norm: m.bf16_of(n(Role::KNorm), &w.k_norm, &[HEAD]),
+                    o: m.nvfp4(st(Role::O), &w.o, N_Q * HEAD, 1.0),
+                    ffn_norm: m.bf16_of(n(Role::PostNorm), &w.ffn_norm, &[H]),
+                    ffn_proj: m.bf16_of(n(Role::FfnConvProj), &ffn_proj, &[coeffs, H]),
+                    ffn_base: m.bf16_of(n(Role::FfnConvBase), &w.ffn_base, &base),
+                    gate: m.nvfp4(st(Role::Gate), &w.gate, H, 3.0),
+                    up: m.nvfp4(st(Role::Up), &w.up, H, 1.0),
+                    down: m.nvfp4(st(Role::Down), &w.down, INTER, 1.0),
+                }
+            })
+            .collect();
+        (m, layers)
+    }
+
     fn dot(a: &[f64], b: &[f64]) -> f64 {
         a.iter().zip(b).map(|(x, y)| x * y).sum()
     }
@@ -2790,28 +3210,53 @@ mod tests {
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_dflash2_layers_are_the_host_network() {
         for blk in [NARROW, BLOCK_MAX] {
-            dflash2_layers_hold(blk);
+            dflash2_layers_hold(blk, false);
         }
     }
 
-    /// [`hw_dflash2_layers_are_the_host_network`] for a load of `blk`-row blocks.
-    fn dflash2_layers_hold(blk: usize) {
+    /// [`hw_dflash2_layers_are_the_host_network`] of the same draft as an NVFP4 assistant folder
+    /// ([`DenseLayers::load_dflash2_nv4`], [`nv4_draft`]): every projection a W4A16 product over
+    /// bf16 columns at every width. The host network runs over the folder's values; every block
+    /// output and block K and V row is held to the band of four bf16-rounded inputs a layer, and the
+    /// context's cached rows to one rounded input and the cache's f16 step.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_dflash2_nv4_layers_are_the_host_network() {
+        for blk in [NARROW, BLOCK_MAX] {
+            dflash2_layers_hold(blk, true);
+        }
+    }
+
+    /// [`hw_dflash2_layers_are_the_host_network`] for a load of `blk`-row blocks, of the GGUF file
+    /// or (`nv4`) of the NVFP4 folder.
+    fn dflash2_layers_hold(blk: usize, nv4: bool) {
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
         let s = gpu.stream();
-        let dir =
-            std::env::temp_dir().join(format!("bloomery-dflash2-{}-{blk}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "bloomery-dflash2-{}-{blk}-{nv4}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         let path = dir.join("draft.gguf");
         let (w, table) = write_draft(&path);
+        let (mem, w) = if nv4 {
+            let (mem, w) = nv4_draft(&w);
+            (Some(mem), w)
+        } else {
+            (None, w)
+        };
         let split = std::sync::Arc::new(Split::open(&path).unwrap_or_else(|e| panic!("{e}")));
         let hp = hparams(blk);
         let embed = || {
             EmbedTable::new(std::sync::Arc::clone(&split), "token_embd.weight", H)
                 .unwrap_or_else(|e| panic!("{e}"))
         };
+        let load = |ctx: usize| match &mem {
+            Some(mem) => DenseLayers::load_dflash2_nv4(&gpu, mem, &hp, ctx, Some(embed())),
+            None => DenseLayers::load_dflash2(&gpu, &split, &hp, ctx, embed()),
+        };
         let ctx = 4096;
-        let mut layers =
-            DenseLayers::load_dflash2(&gpu, &split, &hp, ctx, embed()).expect("the layers");
+        let mut layers = load(ctx).expect("the layers");
         let held = layers.held(&OwnHeld {
             weights: Vec::new(),
             working: 0,
@@ -2823,10 +3268,12 @@ mod tests {
             layers.card_bytes(ctx),
             "the buffers are the card bytes"
         );
-        assert_eq!(
-            total,
-            DenseLayers::dflash2_card_bytes(&hp, ctx).expect("the sizing")
-        );
+        let sized = if nv4 {
+            DenseLayers::dflash2_nv4_card_bytes(&hp, ctx, true)
+        } else {
+            DenseLayers::dflash2_card_bytes(&hp, ctx)
+        };
+        assert_eq!(total, sized.expect("the sizing"));
         assert_eq!(layers.ring_rows(), WINDOW - 1 + blk);
 
         let base = 100u32;
@@ -2846,6 +3293,19 @@ mod tests {
         // 16-row blocks, 4.7 times under it; the gate and up products swapped on the GEMM arm are red at the
         // first block's row 0 in layer 1, its cached rows past the band [measured, FAIL-first 2026-12-19].
         let band_gemm = 4.0 * LAYERS as f64 / 256.0;
+        // An NVFP4 load's products read bf16 columns at every width: the same four rounded inputs a
+        // layer as the GEMM arm's (a bf16 value is within 2^-8 of itself), so `band_gemm` holds its
+        // block outputs and its layers past 0's block rows. [derived] Its context and layer 0's block
+        // K and V read one rounded input, within 2^-8 of the row's max, then the cache's f16 step.
+        let band_kv = 1.0 / 256.0 + 1.0 / 1024.0;
+        // A cached row against the host's: within one f16 step, or on the NVFP4 arm within `band_kv`.
+        let cached_close = |card: &[f64], host: &[f64]| {
+            if nv4 {
+                rel_max(card, host) <= band_kv
+            } else {
+                close16(card, host)
+            }
+        };
         // One block of `m` rows after `count` context rows, its anchor `last`: the cache check, then
         // the output's distance from the host's, held to its arm's band.
         let block = |layers: &mut DenseLayers, count: usize, m: usize, last: u32| {
@@ -2894,8 +3354,8 @@ mod tests {
                     for kh in 0..N_KV {
                         let at = kh * HEAD..(kh + 1) * HEAD;
                         assert!(
-                            close16(&pass.cached(kc, kh, i, true), &k[at.clone()])
-                                && close16(&pass.cached(vc, kh, i, false), &v[at]),
+                            cached_close(&pass.cached(kc, kh, i, true), &k[at.clone()])
+                                && cached_close(&pass.cached(vc, kh, i, false), &v[at]),
                             "layer {l}: the cached context row {i} after {count} rows"
                         );
                     }
@@ -2903,10 +3363,10 @@ mod tests {
                 let (kb, vb) = &block_kv[l];
                 // Past layer 0 a block on the GEMM arm projects rows the earlier layers' q8 inputs moved.
                 let close = |card: &[f64], host: &[f64]| {
-                    if m > NARROW && l > 0 {
+                    if (nv4 || m > NARROW) && l > 0 {
                         rel_max(card, host) <= band_gemm
                     } else {
-                        close16(card, host)
+                        cached_close(card, host)
                     }
                 };
                 for t in 0..m {
@@ -2921,9 +3381,9 @@ mod tests {
                 }
             }
             let err = rel_max(&got, &want);
-            let b = if m > NARROW { band_gemm } else { band };
+            let b = if nv4 || m > NARROW { band_gemm } else { band };
             println!(
-                "dflash2 ({blk}-row load) block of {m} after {count} rows: rel_max {err:.3e}, band {b:.3e}"
+                "dflash2 ({blk}-row load, nv4 {nv4}) block of {m} after {count} rows: rel_max {err:.3e}, band {b:.3e}"
             );
             assert!(
                 err <= b,
@@ -2959,7 +3419,7 @@ mod tests {
             "a block over another count than the window's fill is refused"
         );
 
-        let mut short = DenseLayers::load_dflash2(&gpu, &split, &hp, 12, embed()).expect("short");
+        let mut short = load(12).expect("short");
         assert_eq!(short.ring_rows(), 12 + blk);
         append(&mut short, 0, 8);
         append(&mut short, 8, 4);

@@ -1,0 +1,21 @@
+# Round g5fdraft's probe: the NVFP4 assistant drafter (W4A16 products over the folder's NVFP4 weights) took the draft
+# from 6.57 to 3.40 ms a round (gate_glimmer_dflash split, NVFP4 folder target, code prompt, n=256, untimed card).
+# Paper [derived from r-g5e's nsys lines and the round's w4a16 rates]: W4A16 products 5 x 224 us = 1.12 ms, fc and the
+# context's k|v 0.16, the head 0.69 and the rest 0.63 (both unchanged): 2.60 ms of kernels, so ~0.8 ms of the 3.40 is
+# no kernel running. The bar is 2.7 ms; no single term on paper is worth 0.5 ms, so the per-kernel table decides.
+kind: profile
+question: where do the NVFP4 drafter's 3.40 ms a round go, by kernel class and by time with no kernel running?
+term: draft segment (the accept's append and the proposal) kernel sum a round, NVFP4 folder target with the NVFP4
+  assistant drafter, served verify, code prompt (215 ids), n=256, nsys --cuda-graph-trace=node of
+  gate_glimmer_dflash --draft, RTX 5090 sm_120a
+unit: us
+predict: 2300..2900
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no compute process on the card at
+  start and end (witness lines), the binary built before the lease; the trace holds at least 20 drafted rounds
+  and the analysis is the g5d round's nsys_rounds.py on the box's export
+decide-in: name the largest class against muse-inference's draft (2.37 ms of kernels); build a lever only where
+  its predicted saving passes 0.5 ms, else report the draft at 3.4 ms with the table
+decide-below: under 2.3: the draft is host- or launch-bound; count the proposal's launches, copies and syncs
+  before any kernel lever
+decide-above: over 2.9: the products run slower inside the graph than alone; read their per-launch times
+  against the isolated rates (q 15, kv 9.5, o 13.7, gate_up 128, down 58, fc 91 us) first
