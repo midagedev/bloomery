@@ -310,6 +310,13 @@ struct NvProjection {
     stage: DeviceBuffer<f32>,
 }
 
+/// A Q4_K matrix's W4A16 projection (`q4k_w4a16_rm`) for multi-row draft blocks:
+/// the loaded W4A16 module and its BF16 pair stage (`rows · hidden / 2` words).
+struct Q4kProjection {
+    gemv: Nvfp4Kernels,
+    xb: DeviceBuffer<f32>,
+}
+
 /// The recurrent loop's kernels and its buffers, a recurrent head's alone.
 struct Rnn {
     k: RnnKernels,
@@ -984,6 +991,8 @@ pub struct Head {
     /// An NVFP4 matrix's projection: its gemv, which writes token-major,
     /// and the copy of a block's columns into the logits' row-major layout.
     nv: Option<NvProjection>,
+    /// A Q4_K matrix's W4A16 projection kernels and BF16 staging buffer (`rows * hidden / 2` words).
+    q4k: Option<Q4kProjection>,
     /// The head's context row, `hidden` values: a recurrent head whose joint
     /// row reads one ([`RnnTail::ANCHOR`]). The owner's append writes it.
     ctx: Option<DeviceBuffer<f32>>,
@@ -1204,6 +1213,13 @@ impl Head {
             }),
             _ => None,
         };
+        let q4k = match &w.source {
+            HeadSource::Target(TargetHead::Q4KInPlace(_)) if rows > 1 => Some(Q4kProjection {
+                gemv: Nvfp4Kernels::load(gpu.context())?,
+                xb: DeviceBuffer::zeroed(s, rows * (hidden / 2))?,
+            }),
+            _ => None,
+        };
         Ok(Head {
             markov: MarkovKernels::load(gpu.context())?,
             mtp: MtpKernels::load(gpu.context())?,
@@ -1228,6 +1244,7 @@ impl Head {
             sel,
             rnn,
             nv,
+            q4k,
             ctx,
             w,
         })
@@ -1360,6 +1377,7 @@ impl Head {
             + self.no_map.num_bytes()) as u64
             + self.sel.as_ref().map_or(0, Selector::scratch_bytes)
             + self.rnn.as_ref().map_or(0, Rnn::bytes)
+            + self.q4k.as_ref().map_or(0, |q| q.xb.num_bytes() as u64)
             + self.ctx.as_ref().map_or(0, |c| c.num_bytes() as u64)
     }
 
@@ -1437,6 +1455,25 @@ impl Head {
                 )
             }
             HeadSource::Target(TargetHead::Q4KInPlace(p)) => {
+                if m >= 2
+                    && self.hidden.is_multiple_of(256)
+                    && let Some(q4) = self.q4k.as_mut()
+                {
+                    q4.gemv.enqueue_bf16_pairs(
+                        s,
+                        &self.normed,
+                        m * self.hidden,
+                        gpu.unlabelled_sink(),
+                        &mut q4.xb,
+                    )?;
+                    return q4.gemv.enqueue_q4k_w4a16_rm(
+                        s,
+                        &p.w,
+                        &q4.xb,
+                        (m, self.hidden),
+                        &mut self.logits,
+                    );
+                }
                 let act = &mut self.acts[m - 1];
                 gpu.enqueue_quantize_q8_1(&self.normed, act)?;
                 gpu.enqueue_gemv_q4k(&p.w, act, &mut self.logits)
@@ -1446,18 +1483,37 @@ impl Head {
                     what: WHAT,
                     missing: "the NVFP4 projection's kernels",
                 })?;
-                let act = &mut self.acts[m - 1];
-                gpu.enqueue_quantize_q8_1(&self.normed, act)?;
                 let w = Nvfp4Weight {
                     qs: &qs.w,
                     e: &e.w,
                     scale: *scale,
                 };
-                // One column is the same in both layouts; more are written
-                // token-major and copied to `logits[v · m + c]`.
+                // One column is the same in both layouts; for 2..=16 columns at
+                // 128-aligned hidden width use the row-major BF16 tensor-core
+                // W4A16 entry directly into `self.logits`, skipping `token_major`.
                 if m == 1 {
+                    let act = &mut self.acts[0];
+                    gpu.enqueue_quantize_q8_1(&self.normed, act)?;
                     return nv.gemv.enqueue_gemv(s, w, act, &mut self.logits);
                 }
+                if self.hidden.is_multiple_of(128) && nv.stage.len() >= m * self.hidden / 2 {
+                    nv.gemv.enqueue_bf16_pairs(
+                        s,
+                        &self.normed,
+                        m * self.hidden,
+                        gpu.unlabelled_sink(),
+                        &mut nv.stage,
+                    )?;
+                    return nv.gemv.enqueue_w4a16_rm(
+                        s,
+                        w,
+                        &nv.stage,
+                        (m, self.hidden),
+                        &mut self.logits,
+                    );
+                }
+                let act = &mut self.acts[m - 1];
+                gpu.enqueue_quantize_q8_1(&self.normed, act)?;
                 nv.gemv.enqueue_gemv(s, w, act, &mut nv.stage)?;
                 nv.tm
                     .enqueue(s, &nv.stage, m, self.n_head, &mut self.logits)

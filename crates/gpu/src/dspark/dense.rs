@@ -1043,9 +1043,19 @@ struct ConvPass {
     cv: DeviceBuffer<f32>,
 }
 
+/// How [`ConvPass::input`] projects `xn` into convolution coefficients.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConvMode {
+    /// Exact f32 Q8_0 gemv.
+    Gemv,
+    /// BF16 tensor-core `q8_0_w8a16`, staging BF16 pairs in `self.cv`.
+    W8a16,
+}
+
 impl ConvPass {
     /// Side 0 over `xn`, a sub-layer's `m` normed rows: their coefficients from `proj`, then the mix
-    /// into `xc`.
+    /// into `xc`. Under [`ConvMode::W8a16`] (at `2..=16` rows and 128-aligned width) packs BF16
+    /// pairs into `self.cv` (free until [`ConvPass::output`]) and runs `q8_0_w8a16`.
     fn input(
         &mut self,
         gpu: &Gpu,
@@ -1053,8 +1063,27 @@ impl ConvPass {
         base: &DeviceBuffer<f32>,
         xn: &DeviceBuffer<f32>,
         m: usize,
+        mode: ConvMode,
     ) -> Result<(), GpuError> {
-        gemv(gpu, proj, xn, m, &mut self.coeff)?;
+        if mode == ConvMode::W8a16 && (2..=16).contains(&m) && self.n.is_multiple_of(128) {
+            let stream = gpu.stream();
+            gpu.elem().enqueue_to_bf16_pairs(
+                stream,
+                xn,
+                m * self.n,
+                gpu.unlabelled_sink(),
+                &mut self.cv,
+            )?;
+            gpu.q8f32().enqueue_q8_0_w8a16(
+                stream,
+                (&proj.qs, &proj.d),
+                &self.cv,
+                m,
+                &mut self.coeff,
+            )?;
+        } else {
+            gemv(gpu, proj, xn, m, &mut self.coeff)?;
+        }
         self.mix(gpu, base, xn, m, Side::Input)
     }
 
@@ -2108,7 +2137,7 @@ impl DraftLayers for DenseLayers {
                 kc: &mut layer.kc,
                 vc: &mut layer.vc,
             };
-            let src = (x, nv.as_deref_mut(), n, s.ctx_cs.dev());
+            let src = (KvInput::F32(x), nv.as_deref_mut(), n, s.ctx_cs.dev());
             project_kv(
                 gpu,
                 (&layer.mats, &layer.k_norm),
@@ -2267,33 +2296,55 @@ impl DraftLayers for DenseLayers {
         } else {
             None
         };
-        let mut gemm = s.gemm.as_mut().filter(|_| m > NARROW);
+        let q8_w8 = m > NARROW
+            && m <= 16
+            && h.is_multiple_of(128)
+            && (n_q * hd).is_multiple_of(128)
+            && inter.is_multiple_of(128);
+        let mut gemm = s.gemm.as_mut().filter(|_| m > NARROW && !q8_w8);
         if let Some(g) = gemm.as_deref_mut() {
             g.gemm.enqueue_route_dense(stream, m, &mut g.route, fault)?;
         }
         let mut nv = s.nv4.as_mut();
+        let conv_mode = if nv.is_some() || q8_w8 {
+            ConvMode::W8a16
+        } else {
+            ConvMode::Gemv
+        };
         for layer in layers.iter_mut() {
             elem.enqueue_rms_norm(stream, x, &layer.ln_in, eps, h, m, &mut s.xn)?;
             let input = match conv_of(conv, &layer.conv)? {
                 Some((c, w)) => {
-                    c.input(gpu, &w.attn_proj, &w.attn_base, &s.xn, m)?;
+                    c.input(gpu, &w.attn_proj, &w.attn_base, &s.xn, m, conv_mode)?;
                     &c.xc
                 }
                 None => &s.xn,
             };
-            match (&layer.mats, gemm.as_deref_mut()) {
+            let kv_in = match (&layer.mats, gemm.as_deref_mut()) {
                 (Mats::Nv4 { q, .. }, _) => {
                     let p = pass(&mut nv)?;
                     p.k.enqueue_cols(stream, input, m, &mut p.x)?;
                     p.k.enqueue_product(stream, q, &p.x, m, Out::One(&mut s.q))?;
+                    KvInput::F32(input)
+                }
+                (Mats::Q8 { q, .. }, _) if q8_w8 => {
+                    // Stage BF16 pairs once into `s.o` (free until O projection) for Q, K, and V.
+                    elem.enqueue_to_bf16_pairs(stream, input, m * h, fault, &mut s.o)?;
+                    gpu.q8f32()
+                        .enqueue_q8_0_w8a16(stream, (&q.qs, &q.d), &s.o, m, &mut s.q)?;
+                    KvInput::Bf16(&s.o)
                 }
                 (Mats::Q8 { q, .. }, Some(g)) => {
                     g.g32
                         .enqueue_quantize_gemm32(stream, input, m, &mut g.x, fault)?;
                     BlockGemm::product(&g.g32, stream, (q, &g.route), &g.x, &mut s.q)?;
+                    KvInput::F32(input)
                 }
-                (Mats::Q8 { q, .. }, None) => gemv(gpu, q, input, m, &mut s.q)?,
-            }
+                (Mats::Q8 { q, .. }, None) => {
+                    gemv(gpu, q, input, m, &mut s.q)?;
+                    KvInput::F32(input)
+                }
+            };
             elem.enqueue_rms_norm(stream, &s.q, &layer.q_norm, eps, hd, m * n_q, &mut s.qn)?;
             elem.enqueue_rope(
                 stream,
@@ -2326,7 +2377,7 @@ impl DraftLayers for DenseLayers {
                 gpu,
                 (&layer.mats, &layer.k_norm),
                 rows,
-                (input, nv.as_deref_mut(), m, s.blk_cs.dev()),
+                (kv_in, nv.as_deref_mut(), m, s.blk_cs.dev()),
                 (n_kv, hd, eps),
                 store,
             )?;
@@ -2382,6 +2433,12 @@ impl DraftLayers for DenseLayers {
                     p.k.enqueue_cols(stream, &s.attn, m, &mut p.attn)?;
                     p.k.enqueue_product(stream, o, &p.attn, m, Out::One(&mut s.o))?;
                 }
+                (Mats::Q8 { o, .. }, _) if q8_w8 => {
+                    // Reuse `s.q` (consumed by q_norm -> s.qn -> s.qr -> gqa) for O's BF16 pairs.
+                    elem.enqueue_to_bf16_pairs(stream, &s.attn, m * n_q * hd, fault, &mut s.q)?;
+                    gpu.q8f32()
+                        .enqueue_q8_0_w8a16(stream, (&o.qs, &o.d), &s.q, m, &mut s.o)?;
+                }
                 (Mats::Q8 { o, .. }, Some(g)) => {
                     g.g32
                         .enqueue_quantize_gemm32(stream, &s.attn, m, &mut g.attn, fault)?;
@@ -2400,7 +2457,7 @@ impl DraftLayers for DenseLayers {
             elem.enqueue_rms_norm(stream, &s.x1, &layer.ln_post, eps, h, m, &mut s.xn2)?;
             let input = match conv_of(conv, &layer.conv)? {
                 Some((c, w)) => {
-                    c.input(gpu, &w.ffn_proj, &w.ffn_base, &s.xn2, m)?;
+                    c.input(gpu, &w.ffn_proj, &w.ffn_base, &s.xn2, m, conv_mode)?;
                     &c.xc
                 }
                 None => &s.xn2,
@@ -2411,6 +2468,34 @@ impl DraftLayers for DenseLayers {
                     p.k.enqueue_cols(stream, input, m, &mut p.x)?;
                     p.k.enqueue_gate_up(stream, gate_up, &p.x, m, &mut p.act)?;
                     p.k.enqueue_product(stream, down, &p.act, m, Out::One(&mut s.dn))?;
+                }
+                (Mats::Q8 { gate, up, down, .. }, _) if q8_w8 => {
+                    // Stage BF16 pairs once into `s.o` (free after attn residual add) for gate & up,
+                    // then fused swiglu+bf16 directly into `s.act` for down.
+                    elem.enqueue_to_bf16_pairs(stream, input, m * h, fault, &mut s.o)?;
+                    gpu.q8f32().enqueue_q8_0_w8a16(
+                        stream,
+                        (&gate.qs, &gate.d),
+                        &s.o,
+                        m,
+                        &mut s.g,
+                    )?;
+                    gpu.q8f32()
+                        .enqueue_q8_0_w8a16(stream, (&up.qs, &up.d), &s.o, m, &mut s.u)?;
+                    elem.enqueue_swiglu_bf16_pairs(
+                        stream,
+                        (&s.g, &s.u),
+                        m * inter,
+                        fault,
+                        &mut s.act,
+                    )?;
+                    gpu.q8f32().enqueue_q8_0_w8a16(
+                        stream,
+                        (&down.qs, &down.d),
+                        &s.act,
+                        m,
+                        &mut s.dn,
+                    )?;
                 }
                 (Mats::Q8 { gate, up, down, .. }, Some(g)) => {
                     g.g32
@@ -2477,22 +2562,23 @@ struct KvStore<'a> {
     vc: &'a mut DeviceTensor<u16>,
 }
 
+/// Input activation for [`project_kv`]: either raw f32 rows (exact `gemv` / NVFP4)
+/// or pre-packed BF16 pairs (`q8_0_w8a16`, shared with the Q projection).
+enum KvInput<'a> {
+    F32(&'a DeviceBuffer<f32>),
+    Bf16(&'a DeviceBuffer<f32>),
+}
+
 /// A layer's (`mats`, `k_norm`) K and V of the `m` rows of `x` into its caches: each projection one
-/// [`gemv`] over every head's rows (an NVFP4 layer's one W4A16 product of K over V from `nv`'s
-/// columns, which hold `x`'s rows), K's per-head norm and its rotation by the rows' cos/sin `cs` over
-/// every head at once, then one store of both into every plane `store` names ([`KvPlanes`]). A row's
-/// values are the per-head launches' bit for bit: the products, the norm and the rotation compute
-/// each output row, vector and pair alone, and the store rounds each value as the per-head append.
+/// [`gemv`] or `q8_0_w8a16` over every head's rows (an NVFP4 layer's one W4A16 product of K over V
+/// from `nv`'s columns, which hold `x`'s rows), K's per-head norm and its rotation by the rows'
+/// cos/sin `cs` over every head at once, then one store of both into every plane `store` names
+/// ([`KvPlanes`]).
 fn project_kv(
     gpu: &Gpu,
     (mats, k_norm): (&Mats, &DeviceBuffer<f32>),
     rows: KvRows<'_>,
-    (x, nv, m, cs): (
-        &DeviceBuffer<f32>,
-        Option<&mut Nv4Pass>,
-        usize,
-        &DeviceBuffer<f32>,
-    ),
+    (x, nv, m, cs): (KvInput<'_>, Option<&mut Nv4Pass>, usize, &DeviceBuffer<f32>),
     (n_kv, hd, eps): (usize, usize, f32),
     store: KvStore<'_>,
 ) -> Result<(), GpuError> {
@@ -2504,14 +2590,22 @@ fn project_kv(
         elem.enqueue_rope(stream, kn, cs, hd, heads, m, kv)
     };
     let KvStore { stores, at, kc, vc } = store;
-    match mats {
-        Mats::Q8 { k, v, .. } => {
-            gemv(gpu, k, x, m, kv)?;
+    match (mats, x) {
+        (Mats::Q8 { k, v, .. }, KvInput::Bf16(xb)) => {
+            gpu.q8f32()
+                .enqueue_q8_0_w8a16(stream, (&k.qs, &k.d), xb, m, kv)?;
             rotate(kv, kn)?;
-            gemv(gpu, v, x, m, kn)?;
+            gpu.q8f32()
+                .enqueue_q8_0_w8a16(stream, (&v.qs, &v.d), xb, m, kn)?;
             stores.enqueue(stream, &at, (kv, kn), (kc, vc))
         }
-        Mats::Nv4 { kv: w, .. } => {
+        (Mats::Q8 { k, v, .. }, KvInput::F32(xf)) => {
+            gemv(gpu, k, xf, m, kv)?;
+            rotate(kv, kn)?;
+            gemv(gpu, v, xf, m, kn)?;
+            stores.enqueue(stream, &at, (kv, kn), (kc, vc))
+        }
+        (Mats::Nv4 { kv: w, .. }, _) => {
             let mut nv = nv;
             let p = pass(&mut nv)?;
             p.k.enqueue_product(
@@ -3361,10 +3455,14 @@ mod tests {
                     }
                 }
                 let (kb, vb) = &block_kv[l];
-                // Past layer 0 a block on the GEMM arm projects rows the earlier layers' q8 inputs moved.
+                // Past layer 0 a block on the W8A16/NV4 arm projects rows the earlier layers'
+                // rounded inputs moved; at layer 0, `m > NARROW` also runs `q8_0_w8a16` (BF16
+                // activations, within `band_kv`, same derivation as `nv4`). PIN(2026-12-20).
                 let close = |card: &[f64], host: &[f64]| {
                     if (nv4 || m > NARROW) && l > 0 {
                         rel_max(card, host) <= band_gemm
+                    } else if m > NARROW {
+                        rel_max(card, host) <= band_kv
                     } else {
                         cached_close(card, host)
                     }

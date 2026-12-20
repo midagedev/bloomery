@@ -32,6 +32,7 @@ use crate::GpuError;
 use crate::fault::{FaultSink, FaultSite};
 use crate::launch_u32;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::convert::cvt_bf16x2_f32;
 use cuda_device::float::mul_rn_f32;
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
@@ -126,6 +127,60 @@ mod out_gate_kernels {
         // SAFETY: i < HEAD·n_head·m <= y.len() by the launch contract; one
         // thread per value.
         unsafe { *y.get_unchecked_mut(i) = if ok { out } else { f32::NAN } };
+    }
+
+    /// Fused `y_bf16[i] = bf16x2(attn[2i]·sigmoid(gate[2i]), attn[2i+1]·sigmoid(gate[2i+1]))`
+    /// under [`OutGate::Proj`] over `m` tokens of `n_head` heads of [`HEAD`] values,
+    /// stored as `64 * n_head * m` packed BF16-pair words in f32 storage `y`.
+    /// Any non-finite input or product raises [`FaultSite::F32Product`] and writes NaN
+    /// in that half before BF16 conversion.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            attn.len() >= 128 * n_head * m,
+            gate.len() >= 128 * n_head * m,
+            y.len() >= 64 * n_head * m
+        )
+    )]
+    pub fn attn_out_gate_sigmoid_bf16(
+        attn: &[f32],
+        gate: &[f32],
+        n_head: u32,
+        m: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let i = thread::index_1d().get();
+        let pairs = (HEAD / 2) * n_head as usize * m as usize;
+        if i >= pairs {
+            return;
+        }
+        let j = 2 * i;
+        // SAFETY: i < pairs => j + 1 < 128·n_head·m <= attn.len(), gate.len() by the
+        // launch contract.
+        let (a0, a1, g0, g1) = unsafe {
+            (
+                *attn.get_unchecked(j),
+                *attn.get_unchecked(j + 1),
+                *gate.get_unchecked(j),
+                *gate.get_unchecked(j + 1),
+            )
+        };
+        let out0 = mul_rn_f32(a0, sigmoid(g0));
+        let out1 = mul_rn_f32(a1, sigmoid(g1));
+        let ok0 = a0.is_finite() & g0.is_finite() & out0.is_finite();
+        let ok1 = a1.is_finite() & g1.is_finite() & out1.is_finite();
+        if !(ok0 & ok1) {
+            fault.raise(FaultSite::F32Product);
+        }
+        let v0 = if ok0 { out0 } else { f32::NAN };
+        let v1 = if ok1 { out1 } else { f32::NAN };
+        // SAFETY: i < pairs = 64·n_head·m <= y.len() by the launch contract; one
+        // thread per BF16 pair word.
+        unsafe { *y.get_unchecked_mut(i) = f32::from_bits(cvt_bf16x2_f32(v0, v1)) };
     }
 }
 
@@ -246,6 +301,60 @@ impl OutGateKernels {
             self.module
                 .attn_out_gate_sigmoid(stream, &prep, attn, gate, n_head, m, fault, y)?;
         }
+        Ok(())
+    }
+
+    /// Enqueue fused `y_bf16 = bf16x2(attn · sigmoid(gate))` under [`OutGate::Proj`]
+    /// into `args.y` (holding at least `m · n_head · HEAD / 2` BF16-pair words as
+    /// f32 storage), skipping the intermediate f32 `gated` buffer and `bf16_pairs`.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_out_gate_bf16(
+        &self,
+        stream: &CudaStream,
+        args: OutGateArgs<'_>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_out_gate_bf16";
+        let OutGateArgs {
+            kind,
+            attn,
+            gate,
+            n_head,
+            m,
+            fault,
+            y,
+        } = args;
+        if n_head == 0 || m == 0 {
+            return Err(GpuError::shape(
+                what,
+                format!("need n_head, m >= 1, got n_head={n_head} m={m}"),
+            ));
+        }
+        if kind != OutGate::Proj {
+            return Err(GpuError::shape(
+                what,
+                format!("{kind:?} is not supported by attn_out_gate_sigmoid_bf16 (takes Proj)"),
+            ));
+        }
+        let n = n_head * m * HEAD;
+        let pairs = n / 2;
+        if attn.len() < n || gate.len() < n || y.len() < pairs {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "attn.len() {} / gate.len() {} (need {n}), y.len() {} (need {pairs})",
+                    attn.len(),
+                    gate.len(),
+                    y.len()
+                ),
+            ));
+        }
+        let grid = launch_u32(what, "grid", pairs.div_ceil(OUT_GATE_THREADS as usize))?;
+        let n_head = launch_u32(what, "n_head", n_head)?;
+        let m = launch_u32(what, "m", m)?;
+        let cfg = LaunchConfig1D::new(grid, OUT_GATE_THREADS, 0);
+        let prep = self.module.prepare_attn_out_gate_sigmoid_bf16(cfg)?;
+        self.module
+            .attn_out_gate_sigmoid_bf16(stream, &prep, attn, gate, n_head, m, fault, y)?;
         Ok(())
     }
 }

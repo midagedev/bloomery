@@ -830,10 +830,11 @@ pub fn kgemv_quad_on(
 }
 
 /// Whether [`w4a16_on`] and [`w4a16_quad_on`] run sites of types `tys` over `k`-value columns:
-/// every one NVFP4 and `k` a whole number of the entry's 128-value steps.
+/// every one NVFP4 at a multiple of 128 values, or every one Q4_K at a multiple of 256 values.
 #[must_use]
 pub fn w4a16_fits(tys: &[SiteTy], k: usize) -> bool {
-    k.is_multiple_of(128) && tys.iter().all(|t| *t == SiteTy::Nvfp4)
+    (k.is_multiple_of(128) && tys.iter().all(|t| *t == SiteTy::Nvfp4))
+        || (k.is_multiple_of(256) && tys.iter().all(|t| *t == SiteTy::Q4K))
 }
 
 /// The BF16 columns [`w4a16_on`] and [`w4a16_quad_on`] read: `out` holds `x`'s first `n` values as
@@ -850,10 +851,9 @@ pub fn bf16_pairs_on(
     kk.nv.enqueue_bf16_pairs(stream, x, n, fault, out)
 }
 
-/// `y = W · x` for NVFP4 site `name` over the `m` BF16 columns of `k` values `xb`
-/// ([`bf16_pairs_on`]), token-major, on the BF16 tensor cores (W4A16,
-/// `Nvfp4Kernels::enqueue_w4a16`): a served arm, the gemv's values within the columns' BF16
-/// rounding. Another type is a named error.
+/// `y = W · x` for NVFP4 or Q4_K site `name` over the `m` BF16 columns of `k` values `xb`
+/// ([`bf16_pairs_on`]), token-major, on the BF16 tensor cores (W4A16): a served arm, the gemv's
+/// values within the columns' BF16 rounding. Another type is a named error.
 pub fn w4a16_on(
     stream: &cuda_core::CudaStream,
     kk: &KGemvKernels,
@@ -863,15 +863,139 @@ pub fn w4a16_on(
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
     const WHAT: &str = "site::w4a16";
-    kk.nv
-        .enqueue_w4a16(stream, w4a16_weight(WHAT, (ty, w, name))?, xb, (m, k), y)
+    match ty {
+        SiteTy::Nvfp4 => kk
+            .nv
+            .enqueue_w4a16(stream, w.nvfp4(WHAT, name)?, xb, (m, k), y),
+        SiteTy::Q4K => kk
+            .nv
+            .enqueue_q4k_w4a16(stream, kq(w, WHAT, name)?, xb, (m, k), y),
+        other => Err(GpuError::shape(
+            WHAT,
+            format!("{name} is {other}: the W4A16 entry runs NVFP4 or Q4_K sites"),
+        )),
+    }
+}
+
+/// [`w4a16_on`] writing row-major `y[r * m + c]` directly (for output heads without a transpose).
+pub fn w4a16_rm_on(
+    stream: &cuda_core::CudaStream,
+    kk: &KGemvKernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    xb: &DeviceBuffer<f32>,
+    (m, k): (usize, usize),
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::w4a16_rm";
+    match ty {
+        SiteTy::Nvfp4 => kk
+            .nv
+            .enqueue_w4a16_rm(stream, w.nvfp4(WHAT, name)?, xb, (m, k), y),
+        SiteTy::Q4K => kk
+            .nv
+            .enqueue_q4k_w4a16_rm(stream, kq(w, WHAT, name)?, xb, (m, k), y),
+        other => Err(GpuError::shape(
+            WHAT,
+            format!("{name} is {other}: the W4A16 entry runs NVFP4 or Q4_K sites"),
+        )),
+    }
+}
+
+/// Arguments for [`gated_w4a16_bf16`]: weights, `(gate, up, down)` sites, activation rule,
+/// pre-packed BF16 input columns `xb`, dimensions `(m, hidden, ff)`, scratch buffers `(g, u, y)`,
+/// and fault sink.
+pub struct GatedW4Bf16Args<'a> {
+    pub w: &'a Weights,
+    pub sites: [(SiteTy, &'a str); 3],
+    pub act: crate::kquant::Act,
+    pub xb: &'a DeviceBuffer<f32>,
+    pub m: usize,
+    pub hidden: usize,
+    pub ff: usize,
+    pub g: &'a mut DeviceBuffer<f32>,
+    pub u: &'a mut DeviceBuffer<f32>,
+    pub y: &'a mut DeviceBuffer<f32>,
+    pub fault: FaultSink,
+}
+
+/// A gated block `y = down · act(gate · x, up · x)` over pre-packed BF16 columns `args.xb`
+/// (2 launches when `gate` and `up` share NVFP4 or Q4_K and `ff` is even: fused
+/// `*_w4a16_gate_up_act_bf16` into `args.g`, then `w4a16_on` down into `args.y`).
+pub fn gated_w4a16_bf16(
+    stream: &cuda_core::CudaStream,
+    k: &ByNameKernels,
+    args: GatedW4Bf16Args<'_>,
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::gated_w4a16_bf16";
+    let GatedW4Bf16Args {
+        w,
+        sites: [gate, up, down],
+        act,
+        xb,
+        m,
+        hidden,
+        ff,
+        g,
+        u,
+        y,
+        fault,
+    } = args;
+    let kk = &k.kgemv;
+    if ff.is_multiple_of(2) && gate.0 == up.0 {
+        match gate.0 {
+            SiteTy::Nvfp4 => {
+                kk.nv.enqueue_w4a16_gate_up_act_bf16(
+                    stream,
+                    crate::mxfp4::W4a16GateUpArgs {
+                        gate: w.nvfp4(WHAT, gate.1)?,
+                        up: w.nvfp4(WHAT, up.1)?,
+                        xb,
+                        m,
+                        k: hidden,
+                        act,
+                        fault,
+                        out: g,
+                    },
+                )?;
+                return w4a16_on(stream, kk, (down.0, w, down.1), g, (m, ff), y);
+            }
+            SiteTy::Q4K => {
+                kk.nv.enqueue_q4k_w4a16_gate_up_act_bf16(
+                    stream,
+                    crate::mxfp4::W4a16GateUpArgs {
+                        gate: kq(w, WHAT, gate.1)?,
+                        up: kq(w, WHAT, up.1)?,
+                        xb,
+                        m,
+                        k: hidden,
+                        act,
+                        fault,
+                        out: g,
+                    },
+                )?;
+                return w4a16_on(stream, kk, (down.0, w, down.1), g, (m, ff), y);
+            }
+            _ => {}
+        }
+    }
+    w4a16_on(stream, kk, (gate.0, w, gate.1), xb, (m, hidden), g)?;
+    w4a16_on(stream, kk, (up.0, w, up.1), xb, (m, hidden), u)?;
+    // Unfused fallback: pack into `g`'s second half? No, `act_bf16_pairs` requires disjoint out;
+    // reuse `y`? Caller uses `gated_w4a16` with `stage` when `ff` is odd or types differ.
+    Err(GpuError::shape(
+        WHAT,
+        format!(
+            "gated_w4a16_bf16 requires even ff and matching NVFP4 or Q4_K gate/up; \
+             got ff={ff}, gate={}, up={}",
+            gate.0, up.0
+        ),
+    ))
 }
 
 /// A gated block `y = down · act(gate · x, up · x)` over the `m` (1..=[`W4A16_COLS`]) columns of
-/// `x` on the BF16 tensor cores (W4A16): the columns' BF16 pairs into `stage`, the gate and up
-/// products into `g` and `u`, the rule's BF16 pairs of them into `stage`, the down into `y`, each
-/// token-major. A served arm: each product the gemv's within its columns' BF16 rounding. A site
-/// that is not NVFP4, a width of no whole 128-value steps or a short buffer is a named error.
+/// `x` on the BF16 tensor cores (W4A16): the columns' BF16 pairs into `stage`, then fused
+/// gate+up+act+bf16 into `g` (when `ff` is even and gate/up share NVFP4 or Q4_K) and down into
+/// `y`, each token-major. A served arm: each product the gemv's within its columns' BF16 rounding.
 ///
 /// [`W4A16_COLS`]: crate::mxfp4::W4A16_COLS
 pub fn gated_w4a16(
@@ -885,6 +1009,25 @@ pub fn gated_w4a16(
 ) -> Result<(), GpuError> {
     let kk = &k.kgemv;
     bf16_pairs_on(stream, kk, x, m * hidden, fault, stage)?;
+    if ff.is_multiple_of(2) && gate.0 == up.0 && matches!(gate.0, SiteTy::Nvfp4 | SiteTy::Q4K) {
+        return gated_w4a16_bf16(
+            stream,
+            k,
+            GatedW4Bf16Args {
+                w,
+                sites: [gate, up, down],
+                act,
+                xb: stage,
+                m,
+                hidden,
+                ff,
+                g,
+                u,
+                y,
+                fault,
+            },
+        );
+    }
     w4a16_on(stream, kk, (gate.0, w, gate.1), stage, (m, hidden), g)?;
     w4a16_on(stream, kk, (up.0, w, up.1), stage, (m, hidden), u)?;
     kk.nv
@@ -901,7 +1044,7 @@ pub type GatedW4Io<'a> = (
     &'a mut DeviceBuffer<f32>,
 );
 
-/// [`w4a16_on`] over four sites of one input in one launch (`Nvfp4Kernels::enqueue_w4a16_quad`):
+/// [`w4a16_on`] over four NVFP4 or Q4_K sites of one input in one launch:
 /// an attention layer's q, output gate, k and v.
 pub fn w4a16_quad_on(
     stream: &cuda_core::CudaStream,
@@ -912,6 +1055,20 @@ pub fn w4a16_quad_on(
     ys: [&mut DeviceBuffer<f32>; 4],
 ) -> Result<(), GpuError> {
     const WHAT: &str = "site::w4a16_quad";
+    if parts.iter().all(|(ty, _, _)| *ty == SiteTy::Q4K) {
+        return kk.nv.enqueue_q4k_w4a16_quad(
+            stream,
+            [
+                kq(parts[0].1, WHAT, parts[0].2)?,
+                kq(parts[1].1, WHAT, parts[1].2)?,
+                kq(parts[2].1, WHAT, parts[2].2)?,
+                kq(parts[3].1, WHAT, parts[3].2)?,
+            ],
+            xb,
+            (m, k),
+            ys,
+        );
+    }
     kk.nv.enqueue_w4a16_quad(
         stream,
         [

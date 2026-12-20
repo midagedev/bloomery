@@ -535,6 +535,77 @@ impl Binding {
             .enqueue_gated_join(gpu.stream(), join, (&s.delta, x), m, x1)
     }
 
+    /// Whether a walk of `m` rows on `s` takes this binding's served W4A16
+    /// path (both QKV/gate and O fit W4A16 and no imatrix is collecting).
+    #[must_use]
+    pub fn w4a16_ready(&self, s: &Scratch, m: usize) -> bool {
+        s.w4a16_takes(self, m) && crate::imatrix::collector().is_none()
+    }
+
+    /// The input RMS norm weight name of this binding (`attn_norm`).
+    #[must_use]
+    pub fn norm_name(&self) -> &str {
+        &self.norm
+    }
+
+    /// Run stages 1–4 into `s.delta` (without the residual join), skipping
+    /// `enqueue_norm` and `bf16_pairs` when `args.input` is
+    /// [`AttnInput::Bf16Ready`] because the previous sub-layer's fused
+    /// `gated_join_rms_bf16` already populated `s.w4a16_stage_mut()`.
+    ///
+    /// # Safety
+    /// [`Binding::enqueue`]'s: positions and retained KV rows are valid and
+    /// distinct modulo the layer's ring capacity.
+    pub unsafe fn enqueue_branch_bf16(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        k: &Kernels,
+        args: BranchBf16Args<'_>,
+    ) -> Result<(), GpuError> {
+        let BranchBf16Args {
+            s,
+            cache,
+            x,
+            pos,
+            n_keys,
+            m,
+            rope,
+            input,
+        } = args;
+        self.fits(s, m)?;
+        self.attend_fits(cache, pos, n_keys, m, rope)?;
+        if x.len() < m * self.hidden {
+            return Err(self.misfit(m));
+        }
+        if matches!(input, AttnInput::Bf16Ready)
+            && s.w4a16_takes(self, m)
+            && let (Some(g), Some(sg), Some(n)) =
+                (self.gate.as_ref(), s.gate.as_mut(), s.narrow.as_ref())
+        {
+            s.arms.w4a16 += 4;
+            site::w4a16_quad_on(
+                gpu.stream(),
+                &k.by.kgemv,
+                [
+                    (self.q.ty, w, &self.q.name),
+                    (g.ty, w, &g.name),
+                    (self.k.ty, w, &self.k.name),
+                    (self.v.ty, w, &self.v.name),
+                ],
+                &n.stage,
+                (m, self.q.k),
+                [&mut s.q, sg, &mut s.k, &mut s.v],
+            )?;
+        } else {
+            self.enqueue_norm(gpu, w, s, x, m)?;
+            self.enqueue_qkv(gpu, w, k, s, m)?;
+        }
+        // SAFETY: caller guarantees valid positions and distinct physical ring rows.
+        unsafe { self.enqueue_attend(gpu, w, k, s, cache, pos, n_keys, m, rope)? };
+        self.enqueue_out(gpu, w, k, s, m)
+    }
+
     /// The four stages of the sub-layer into the scratch's `delta` ([`Scratch::delta`]), every
     /// shape refused before the first launch, not between stages: what [`Binding::enqueue`] and
     /// [`Binding::enqueue_gated`] join to the stream by their own rule.
@@ -899,6 +970,36 @@ impl Binding {
             gemm: &k.gemm,
             g32: Some(&k.g32),
         };
+        let w4a16 = s.w4a16_takes(self, m);
+        if w4a16
+            && self.gate.is_some()
+            && crate::imatrix::collector().is_none()
+            && let (Some(gate), Some(n)) = (s.gate.as_ref(), s.narrow.as_mut())
+        {
+            // Fused out-gate + BF16 pair packing straight into n.stage, skipping
+            // the f32 `gated` HBM round-trip and separate `bf16_pairs` launch.
+            k.out_gate.enqueue_out_gate_bf16(
+                gpu.stream(),
+                OutGateArgs {
+                    kind: OutGate::Proj,
+                    attn: &s.attended,
+                    gate,
+                    n_head: self.heads,
+                    m,
+                    fault,
+                    y: &mut n.stage,
+                },
+            )?;
+            s.arms.w4a16 += 1;
+            return site::w4a16_on(
+                gpu.stream(),
+                &k.by.kgemv,
+                (self.o.ty, w, &self.o.name),
+                &n.stage,
+                (m, self.o.k),
+                &mut s.delta,
+            );
+        }
         if self.gate.is_some() {
             let (Some(gate), Some(gated)) = (s.gate.as_ref(), s.gated.as_mut()) else {
                 return Err(self.misfit(m));
@@ -921,9 +1022,7 @@ impl Binding {
         } else {
             &s.attended
         };
-        if s.w4a16_takes(self, m)
-            && let Some(n) = s.narrow.as_mut()
-        {
+        if w4a16 && let Some(n) = s.narrow.as_mut() {
             if let Some(c) = crate::imatrix::collector() {
                 c.feed_dense(gpu, &self.o.name, into_o, (m, self.o.k))?;
             }
@@ -1006,6 +1105,28 @@ pub fn split_fused_qkv(
         names::attn_v(layer),
     )?;
     Ok(true)
+}
+
+/// Whether the attention layer's input BF16 pairs were already written into
+/// `Scratch::w4a16_stage_mut()` by the previous sub-layer's fused join+norm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttnInput {
+    /// Normalize `x` and pack BF16 pairs in this layer.
+    Raw,
+    /// `Scratch::w4a16_stage_mut()` already holds the normed BF16 pairs.
+    Bf16Ready,
+}
+
+/// Arguments for [`Binding::enqueue_branch_bf16`].
+pub struct BranchBf16Args<'a> {
+    pub s: &'a mut Scratch,
+    pub cache: &'a mut Cache,
+    pub x: &'a DeviceBuffer<f32>,
+    pub pos: &'a DeviceBuffer<u32>,
+    pub n_keys: &'a DeviceBuffer<u32>,
+    pub m: usize,
+    pub rope: &'a RopeRows,
+    pub input: AttnInput,
 }
 
 /// Only the physical cache travels with a slot. Logical retention stays in runtime::Store.
@@ -1510,6 +1631,11 @@ impl Scratch {
     #[must_use]
     pub fn delta(&self) -> &DeviceBuffer<f32> {
         &self.delta
+    }
+    /// Writable BF16 stage for fused `gated_join_rms_bf16` feeding the next
+    /// layer's W4A16 QKV quad launch (`None` when no narrow arm is held).
+    pub fn w4a16_stage_mut(&mut self) -> Option<&mut DeviceBuffer<f32>> {
+        self.narrow.as_mut().map(|n| &mut n.stage)
     }
     /// Exact device allocation of [`Scratch::new`]'s scratch, including typed activation forms and the dense route table.
     pub fn planned_bytes(bindings: &[Binding], rows: usize) -> Result<usize, GpuError> {

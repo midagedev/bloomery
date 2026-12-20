@@ -1,0 +1,19 @@
+# Glimmer 1.5 30B NVFP4 + NVFP4 assistant DFlash-2 throughput on DGX Spark GB10 (sm_121a).
+# Baseline 0.4.10 measured 14.4 tok/s plain decode (@ 0) and ~31.1 tok/s greedy code live smoke on GB10.
+# Derived on GB10 (273 GB/s unified memory): fused gated_join_rms_bf16, attn_out_gate_sigmoid_bf16,
+# nvfp4_w4a16_rm, nvfp4_w4a16_gate_up_act_bf16, and q8_0_w8a16 conv_proj reduce verify/draft HBM traffic
+# and launch overhead, predicting ~80..120 ms round time (~35..55 tok/s on code n=256).
+kind: profile
+question: what plain and DFlash-2 drafted tok/s does Glimmer 1.5 30B NVFP4 achieve on DGX Spark GB10
+  across prose, code, and agentic prompts (n=256) under the quiet-machine lease?
+term: NVFP4+NVFP4 served drafted round time at the code prompt (gate_glimmer_dflash T_round), n=256,
+  DGX Spark GB10 sm_121a (prose, code, agentic measured in the same lease)
+unit: ms
+predict: 75.0..135.0
+condition: machine-wide lease held via tools/ref/lease-hold.sh --card docs/cards/glimmer-perf-spark.card,
+  TIMING_GPU empty before and after (witness pre/post), oxart-packed sm_121a binary built before the lease,
+  2 runs per cell across /tmp/g5b-prompts/{prose,code,agentic}.ids at n=256 on /root/models/Muse-Glimmer-1.5-30B-NVFP4
+decide-in: accept and record the DGX Spark GB10 Glimmer 1.5 DFlash-2 table (separate table from RTX 5090
+  per CONTRIBUTING.md) for the 0.4.11 release docs
+decide-below: verify tau, argmax parity and served_near_twin cosine before recording the faster GB10 round time
+decide-above: inspect GB10 draft vs verify split to check whether W4A16 or draft conv_proj is launch- or BW-bound

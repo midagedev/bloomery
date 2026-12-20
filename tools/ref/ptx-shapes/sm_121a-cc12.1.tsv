@@ -908,3 +908,15 @@ generate_ds41 q8_0_gemv_relu_sqr 0 0
 generate_ds41 q8_0_gemv_trio 0 0
 generate_ds41 q8_0_gemv_w2 0 0
 generate_ds41 weighted_sum_add2 0 0
+# PIN(2026-12-20): Glimmer 1.5 verify/draft kernels (attn_out_gate_sigmoid_bf16, gated_join_rms_bf16, nvfp4_w4a16_{gate_up_act_bf16,rm}, q4k_w4a16{,_gate_up_act_bf16,_quad,_rm}, q8_0_w8a16, swiglu_bf16_pairs, to_bf16_pairs) at 0/0 [derived: no local array and launch_bounds(256, 2) holds <=128 regs; measured 0/0 on sm_120a, unmeasured on this arch until a scan runs].
+generate_ds41 attn_out_gate_sigmoid_bf16 0 0
+generate_ds41 gated_join_rms_bf16 0 0
+generate_ds41 nvfp4_w4a16_gate_up_act_bf16 0 0
+generate_ds41 nvfp4_w4a16_rm 0 0
+generate_ds41 q4k_w4a16 0 0
+generate_ds41 q4k_w4a16_gate_up_act_bf16 0 0
+generate_ds41 q4k_w4a16_quad 0 0
+generate_ds41 q4k_w4a16_rm 0 0
+generate_ds41 q8_0_w8a16 0 0
+generate_ds41 swiglu_bf16_pairs 0 0
+generate_ds41 to_bf16_pairs 0 0

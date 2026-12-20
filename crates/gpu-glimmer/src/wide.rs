@@ -91,11 +91,68 @@ impl FfnWide {
 
     /// Whether a unit of `m` rows takes this arm: past [`BY_NAME_COLS`] rows always (the gemv reads each weight once
     /// every [`BY_NAME_COLS`] columns), and at two to [`BY_NAME_COLS`] rows where every site's GEMM is the native FP4
-    /// product. There the GEMM is the faster ([measured] an NVFP4 block at 8 rows 190 us against the gemv's 304 on the
-    /// 5090, the verify 19.50 ms against 25.24); the K-quant GEMM is not (the Q4_K verify 20.52 ms against 19.95 on the
-    /// gemv: 11 us a layer slower).
+    /// product or the arm holds a W4A16 BF16 stage (NVFP4 or Q4_K).
     pub(crate) fn takes(&self, m: usize) -> bool {
-        m > BY_NAME_COLS || (m > 1 && self.native)
+        m > BY_NAME_COLS || (m > 1 && (self.native || self.w4a16.is_some()))
+    }
+
+    /// Whether a walk of `m` rows takes the W4A16 BF16 stage on this arm.
+    pub(crate) fn has_w4a16(&self, m: usize) -> bool {
+        self.w4a16.is_some() && (2..=BY_NAME_COLS).contains(&m)
+    }
+
+    /// Writable W4A16 BF16 stage buffer, when allocated, for a fused
+    /// `gated_join_rms_bf16` preceding this dense block.
+    pub(crate) fn w4a16_stage_mut(&mut self) -> Option<&mut DeviceBuffer<f32>> {
+        self.w4a16.as_mut()
+    }
+
+    /// Run layer `l`'s W4A16 dense block when `self.w4a16` already holds the `m`
+    /// normed rows as BF16 pairs (written by `gated_join_rms_bf16`): only 2
+    /// launches (`*_w4a16_gate_up_act_bf16` + `*_w4a16` down).
+    pub(crate) fn run_bf16_ready(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        by_k: &ByNameKernels,
+        (l, sites): (usize, &[String; 3]),
+        m: usize,
+        (g, u, y): (
+            &mut DeviceBuffer<f32>,
+            &mut DeviceBuffer<f32>,
+            &mut DeviceBuffer<f32>,
+        ),
+    ) -> Result<(), GpuError> {
+        let fault = gpu.layer_sink(l)?;
+        let [gate, up, down] = *self.tys.get(l).ok_or_else(|| {
+            GpuError::shape(
+                WHAT,
+                format!("layer {l} of a wide arm of {}", self.tys.len()),
+            )
+        })?;
+        let stage = self
+            .w4a16
+            .as_ref()
+            .ok_or_else(|| GpuError::shape(WHAT, "run_bf16_ready without W4A16 stage"))?;
+        site::gated_w4a16_bf16(
+            gpu.stream(),
+            by_k,
+            site::GatedW4Bf16Args {
+                w,
+                sites: [(gate, &sites[0]), (up, &sites[1]), (down, &sites[2])],
+                act: Act::SiluMul,
+                xb: stage,
+                m,
+                hidden: self.hidden,
+                ff: self.ff,
+                g,
+                u,
+                y,
+                fault,
+            },
+        )?;
+        self.runs_w4a16 += 1;
+        Ok(())
     }
 
     /// The W4A16 arm's layer runs enqueued since the last call, zeroed: a gate's proof the arm ran.

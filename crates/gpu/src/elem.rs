@@ -34,7 +34,9 @@ use crate::tensor::DeviceTensor;
 use crate::view::{Apply, Elem, Elem2, Elem3, RopePair};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
+use cuda_device::convert::cvt_bf16x2_f32;
 use cuda_device::float::{add_rn_f32, fma_rn_f32, mul_rn_f32};
+use cuda_device::vector::{F32x4, as_vectors};
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
@@ -2463,6 +2465,470 @@ mod elem_kernels {
         put!(27);
     }
 
+    /// Fused `gated_join` + next-layer `rms_norm` + BF16 pair packing for a row
+    /// that fits [`RMS_NARROW_K`] (even `k`): writes the joined residual `y`
+    /// (bit-exact `gated_join` / `gated_join_narrow`) AND normalizes `y` by
+    /// `next_gain`/`norm_eps` directly into packed BF16 pairs `xb` via warp
+    /// lane-1 shuffles, keeping the intermediate row in shared memory (zero
+    /// `xn` HBM round-trip, low register pressure, zero spills).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            branch.len() >= k * m,
+            gain.len() >= k,
+            stream.len() >= k * m,
+            scale.len() >= k,
+            next_gain.len() >= k,
+            y.len() >= k * m,
+            2 * xb.len() >= k * m,
+            k <= 7168
+        )
+    )]
+    pub fn gated_join_rms_bf16(
+        branch: &[f32],
+        gain: &[f32],
+        stream: &[f32],
+        scale: &[f32],
+        join_eps: f32,
+        next_gain: &[f32],
+        norm_eps: f32,
+        k: u32,
+        m: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+        mut xb: DisjointSlice<f32>,
+    ) {
+        static mut WSUM: SharedArray<f32, RMS_WARPS> = SharedArray::UNINIT;
+        static mut ROW: SharedArray<f32, RMS_NARROW_K> = SharedArray::UNINIT;
+
+        let t = thread::blockIdx_x() as usize;
+        if t >= m as usize {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let k = k as usize;
+        let base = t * k;
+        // SAFETY: ROW is this block's own shared allocation of RMS_NARROW_K floats;
+        // the raw form avoids creating a Rust reference to a `static mut`.
+        let row = unsafe { SharedArray::as_raw_mut_ptr(&raw mut ROW) };
+        // SAFETY: WSUM is this block's own shared allocation of RMS_WARPS floats;
+        // accesses are ordered by `sync_threads`.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+
+        // Fast vectorized path when `k` is a multiple of 4 and all inputs are
+        // 16-byte aligned: `nv <= 7 * 256` F32x4 vectors per row, hoisted in
+        // parallel batches (1-2 DRAM round-trips instead of 26 serial scalar
+        // loads) and stored conflict-free in `ROW[j * 1024 + c * 256 + tid]`,
+        // emitting 2 BF16 pair words directly per vector without warp shuffles.
+        if k.is_multiple_of(4)
+            && let (Some(bv), Some(gv), Some(sv), Some(scv), Some(ngv)) = (
+                as_vectors::<F32x4>(branch),
+                as_vectors::<F32x4>(gain),
+                as_vectors::<F32x4>(stream),
+                as_vectors::<F32x4>(scale),
+                as_vectors::<F32x4>(next_gain),
+            )
+        {
+            let nv = k >> 2;
+            let vbase = t * nv;
+            macro_rules! load_b {
+                ($j:literal) => {{
+                    let iv = tid + $j * RMS_THREADS;
+                    if iv < nv {
+                        // SAFETY: t < m and iv < nv = k/4 => vbase + iv < m*nv <= bv.len()
+                        // by the launch contract.
+                        unsafe { bv.get_unchecked(vbase + iv).0 }
+                    } else {
+                        [0.0f32; 4]
+                    }
+                }};
+            }
+            let (b0, b1, b2, b3, b4, b5, b6) = (
+                load_b!(0),
+                load_b!(1),
+                load_b!(2),
+                load_b!(3),
+                load_b!(4),
+                load_b!(5),
+                load_b!(6),
+            );
+            let mut acc1 = 0.0f32;
+            macro_rules! stash_sq1 {
+                ($j:literal, $v:ident) => {{
+                    let iv = tid + $j * RMS_THREADS;
+                    if iv < nv {
+                        acc1 = fma_rn_f32($v[0], $v[0], acc1);
+                        acc1 = fma_rn_f32($v[1], $v[1], acc1);
+                        acc1 = fma_rn_f32($v[2], $v[2], acc1);
+                        acc1 = fma_rn_f32($v[3], $v[3], acc1);
+                        // SAFETY: $j < 7 and tid < 256 => $j * 1024 + 3 * 256 + tid < 7168 =
+                        // RMS_NARROW_K (ROW length); each thread owns its conflict-free column.
+                        unsafe {
+                            let p = row.add($j * 1024 + tid);
+                            *p = $v[0];
+                            *p.add(256) = $v[1];
+                            *p.add(512) = $v[2];
+                            *p.add(768) = $v[3];
+                        }
+                    }
+                }};
+            }
+            stash_sq1!(0, b0);
+            stash_sq1!(1, b1);
+            stash_sq1!(2, b2);
+            stash_sq1!(3, b3);
+            stash_sq1!(4, b4);
+            stash_sq1!(5, b5);
+            stash_sq1!(6, b6);
+
+            let part1 = warp::reduce_sum_f32(acc1);
+            if warp::lane_id() == 0 {
+                // SAFETY: tid / 32 < RMS_WARPS; one lane per warp writes its slot.
+                unsafe { *ws.add(tid / 32) = part1 };
+            }
+            thread::sync_threads();
+            // SAFETY: every slot 0..RMS_WARPS of WSUM was written before the barrier.
+            let sums1 = unsafe {
+                [
+                    *ws.add(0),
+                    *ws.add(1),
+                    *ws.add(2),
+                    *ws.add(3),
+                    *ws.add(4),
+                    *ws.add(5),
+                    *ws.add(6),
+                    *ws.add(7),
+                ]
+            };
+            let root1 =
+                rms_scale_checked(rms_warp_tree(sums1), k as u32, join_eps, fault, tid == 0);
+
+            let mut acc2 = 0.0f32;
+            macro_rules! load_gss {
+                ($j:literal) => {{
+                    let iv = tid + $j * RMS_THREADS;
+                    if iv < nv {
+                        // SAFETY: iv < nv <= gv.len(), scv.len() and vbase + iv < m*nv <= sv.len()
+                        // by the launch contract.
+                        unsafe {
+                            (
+                                gv.get_unchecked(iv).0,
+                                sv.get_unchecked(vbase + iv).0,
+                                scv.get_unchecked(iv).0,
+                            )
+                        }
+                    } else {
+                        ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4])
+                    }
+                }};
+            }
+            macro_rules! join_store {
+                ($j:literal, $gss:ident) => {{
+                    let iv = tid + $j * RMS_THREADS;
+                    if iv < nv {
+                        // SAFETY: $j < 7 and tid < 256 bounds ROW; base + 4*iv + 3 < m*k <= y.len()
+                        // by the launch contract; thread `tid` owns slots 4*iv..4*iv+4.
+                        unsafe {
+                            let p = row.add($j * 1024 + tid);
+                            let v0 = gated_value(*p, root1, $gss.0[0], $gss.1[0], $gss.2[0]);
+                            let v1 =
+                                gated_value(*p.add(256), root1, $gss.0[1], $gss.1[1], $gss.2[1]);
+                            let v2 =
+                                gated_value(*p.add(512), root1, $gss.0[2], $gss.1[2], $gss.2[2]);
+                            let v3 =
+                                gated_value(*p.add(768), root1, $gss.0[3], $gss.1[3], $gss.2[3]);
+                            let y0 = base + (iv << 2);
+                            *y.get_unchecked_mut(y0) = v0;
+                            *y.get_unchecked_mut(y0 + 1) = v1;
+                            *y.get_unchecked_mut(y0 + 2) = v2;
+                            *y.get_unchecked_mut(y0 + 3) = v3;
+                            *p = v0;
+                            *p.add(256) = v1;
+                            *p.add(512) = v2;
+                            *p.add(768) = v3;
+                            acc2 = fma_rn_f32(v0, v0, acc2);
+                            acc2 = fma_rn_f32(v1, v1, acc2);
+                            acc2 = fma_rn_f32(v2, v2, acc2);
+                            acc2 = fma_rn_f32(v3, v3, acc2);
+                        }
+                    }
+                }};
+            }
+            // Two hoisted batches (j = 0..4 then j = 4..7) keep 12 LDG.E.128 in
+            // flight while capping register pressure well under 64 regs/thread.
+            let (g0, g1, g2, g3) = (load_gss!(0), load_gss!(1), load_gss!(2), load_gss!(3));
+            join_store!(0, g0);
+            join_store!(1, g1);
+            join_store!(2, g2);
+            join_store!(3, g3);
+            let (g4, g5, g6) = (load_gss!(4), load_gss!(5), load_gss!(6));
+            join_store!(4, g4);
+            join_store!(5, g5);
+            join_store!(6, g6);
+
+            let part2 = warp::reduce_sum_f32(acc2);
+            thread::sync_threads();
+            if warp::lane_id() == 0 {
+                // SAFETY: tid / 32 < RMS_WARPS; one lane per warp writes its slot.
+                unsafe { *ws.add(tid / 32) = part2 };
+            }
+            thread::sync_threads();
+            // SAFETY: every slot 0..RMS_WARPS of WSUM was written before the barrier.
+            let sums2 = unsafe {
+                [
+                    *ws.add(0),
+                    *ws.add(1),
+                    *ws.add(2),
+                    *ws.add(3),
+                    *ws.add(4),
+                    *ws.add(5),
+                    *ws.add(6),
+                    *ws.add(7),
+                ]
+            };
+            let root2 =
+                rms_scale_checked(rms_warp_tree(sums2), k as u32, norm_eps, fault, tid == 0);
+
+            macro_rules! load_ng {
+                ($j:literal) => {{
+                    let iv = tid + $j * RMS_THREADS;
+                    if iv < nv {
+                        // SAFETY: iv < nv <= ngv.len() by the launch contract.
+                        unsafe { ngv.get_unchecked(iv).0 }
+                    } else {
+                        [0.0f32; 4]
+                    }
+                }};
+            }
+            let (n0, n1, n2, n3, n4, n5, n6) = (
+                load_ng!(0),
+                load_ng!(1),
+                load_ng!(2),
+                load_ng!(3),
+                load_ng!(4),
+                load_ng!(5),
+                load_ng!(6),
+            );
+            let xb_base = t * (k >> 1);
+            macro_rules! emit_vec {
+                ($j:literal, $ng:ident) => {{
+                    let iv = tid + $j * RMS_THREADS;
+                    if iv < nv {
+                        // SAFETY: $j < 7 and tid < 256 bounds ROW; 2*iv + 1 < k/2 =>
+                        // xb_base + 2*iv + 1 < m*(k/2) <= xb.len() by the launch contract;
+                        // thread `tid` owns pair words 2*iv and 2*iv + 1.
+                        unsafe {
+                            let p = row.add($j * 1024 + tid);
+                            let o0 = mul_rn_f32(mul_rn_f32(root2, $ng[0]), *p);
+                            let o1 = mul_rn_f32(mul_rn_f32(root2, $ng[1]), *p.add(256));
+                            let o2 = mul_rn_f32(mul_rn_f32(root2, $ng[2]), *p.add(512));
+                            let o3 = mul_rn_f32(mul_rn_f32(root2, $ng[3]), *p.add(768));
+                            if !(o0.is_finite() & o1.is_finite() & o2.is_finite() & o3.is_finite())
+                            {
+                                fault.raise(FaultSite::F32Product);
+                            }
+                            let x0 = xb_base + (iv << 1);
+                            *xb.get_unchecked_mut(x0) = f32::from_bits(cvt_bf16x2_f32(o0, o1));
+                            *xb.get_unchecked_mut(x0 + 1) = f32::from_bits(cvt_bf16x2_f32(o2, o3));
+                        }
+                    }
+                }};
+            }
+            emit_vec!(0, n0);
+            emit_vec!(1, n1);
+            emit_vec!(2, n2);
+            emit_vec!(3, n3);
+            emit_vec!(4, n4);
+            emit_vec!(5, n5);
+            emit_vec!(6, n6);
+            return;
+        }
+
+        let mut acc1 = 0.0f32;
+        let mut it = tid;
+        while it < k {
+            // SAFETY: t < m and it < k <= RMS_NARROW_K (launch contract), so
+            // base + it < m·k <= branch.len() and it < RMS_NARROW_K lies inside
+            // ROW; thread `tid` is slot `it`'s sole writer.
+            let b = unsafe {
+                let b = *branch.get_unchecked(base + it);
+                *row.add(it) = b;
+                b
+            };
+            acc1 = fma_rn_f32(b, b, acc1);
+            it += RMS_THREADS;
+        }
+        let part1 = warp::reduce_sum_f32(acc1);
+        if warp::lane_id() == 0 {
+            // SAFETY: tid / 32 < RMS_WARPS; one lane per warp writes its slot.
+            unsafe { *ws.add(tid / 32) = part1 };
+        }
+        thread::sync_threads();
+        // SAFETY: every slot 0..RMS_WARPS of WSUM was written before the barrier.
+        let sums1 = unsafe {
+            [
+                *ws.add(0),
+                *ws.add(1),
+                *ws.add(2),
+                *ws.add(3),
+                *ws.add(4),
+                *ws.add(5),
+                *ws.add(6),
+                *ws.add(7),
+            ]
+        };
+        let root1 = rms_scale_checked(rms_warp_tree(sums1), k as u32, join_eps, fault, tid == 0);
+
+        let mut acc2 = 0.0f32;
+        let mut it = tid;
+        while it < k {
+            // SAFETY: t < m and it < k <= RMS_NARROW_K (launch contract), so
+            // it < gain.len(), scale.len(), RMS_NARROW_K and base + it < m·k <=
+            // stream.len(), y.len(); thread `tid` wrote ROW[it] above and is
+            // slot `it`'s sole reader and writer here.
+            let v = unsafe {
+                let b = *row.add(it);
+                let v = gated_value(
+                    b,
+                    root1,
+                    *gain.get_unchecked(it),
+                    *stream.get_unchecked(base + it),
+                    *scale.get_unchecked(it),
+                );
+                *y.get_unchecked_mut(base + it) = v;
+                *row.add(it) = v;
+                v
+            };
+            acc2 = fma_rn_f32(v, v, acc2);
+            it += RMS_THREADS;
+        }
+        let part2 = warp::reduce_sum_f32(acc2);
+        // Barrier before reusing WSUM so every warp has read sums1.
+        thread::sync_threads();
+        if warp::lane_id() == 0 {
+            // SAFETY: tid / 32 < RMS_WARPS; one lane per warp writes its slot.
+            unsafe { *ws.add(tid / 32) = part2 };
+        }
+        thread::sync_threads();
+        // SAFETY: every slot 0..RMS_WARPS of WSUM was written before the barrier.
+        let sums2 = unsafe {
+            [
+                *ws.add(0),
+                *ws.add(1),
+                *ws.add(2),
+                *ws.add(3),
+                *ws.add(4),
+                *ws.add(5),
+                *ws.add(6),
+                *ws.add(7),
+            ]
+        };
+        let root2 = rms_scale_checked(rms_warp_tree(sums2), k as u32, norm_eps, fault, tid == 0);
+
+        // Uniform stride loop so `shuffle_xor_f32` stays warp-converged on every trip.
+        let xb_base = t * (k >> 1);
+        let mut it_base = 0usize;
+        while it_base < k {
+            let it = it_base + tid;
+            let v = if it < k {
+                // SAFETY: it < k <= RMS_NARROW_K and next_gain.len() (launch contract);
+                // thread `tid` wrote ROW[it] in the join loop above.
+                let (yv, ng) = unsafe { (*row.add(it), *next_gain.get_unchecked(it)) };
+                let out = mul_rn_f32(mul_rn_f32(root2, ng), yv);
+                if !out.is_finite() {
+                    fault.raise(FaultSite::F32Product);
+                }
+                out
+            } else {
+                0.0f32
+            };
+            let odd = warp::shuffle_xor_f32(v, 1);
+            if (tid & 1) == 0 && it < k {
+                // SAFETY: k is even (enforced by the host launcher) and it is even < k,
+                // so (it >> 1) < k/2 and xb_base + (it >> 1) < m·(k/2) <= xb.len();
+                // even thread `tid` is its pair's sole writer.
+                unsafe {
+                    *xb.get_unchecked_mut(xb_base + (it >> 1)) =
+                        f32::from_bits(cvt_bf16x2_f32(v, odd));
+                }
+            }
+            it_base += RMS_THREADS;
+        }
+    }
+
+    /// Pack `2 * n` f32 values into `n` BF16 pairs (low half even, high half odd)
+    /// stored as f32 bits, raising [`FaultSite::F32Product`] on any non-finite input.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (x.len() >= 2 * n, out.len() >= n)
+    )]
+    pub fn to_bf16_pairs(x: &[f32], n: u32, fault: FaultSink, mut out: DisjointSlice<f32>) {
+        let i = thread::index_1d().get();
+        if i >= n as usize {
+            return;
+        }
+        // SAFETY: i < n => 2*i + 1 < 2*n <= x.len() and i < n <= out.len()
+        // by the launch contract; thread i is word i's sole writer.
+        unsafe {
+            let (a, b) = (*x.get_unchecked(2 * i), *x.get_unchecked(2 * i + 1));
+            if !(a.is_finite() & b.is_finite()) {
+                fault.raise(FaultSite::F32Product);
+            }
+            *out.get_unchecked_mut(i) = f32::from_bits(cvt_bf16x2_f32(a, b));
+        }
+    }
+
+    /// Fused `silu(g) * u` packed directly into `n` BF16 pairs in f32 storage
+    /// (for `2 * n` gate/up values), raising [`FaultSite::F32Product`] on any
+    /// non-finite input or product.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (g.len() >= 2 * n, u.len() >= 2 * n, out.len() >= n)
+    )]
+    pub fn swiglu_bf16_pairs(
+        g: &[f32],
+        u: &[f32],
+        n: u32,
+        fault: FaultSink,
+        mut out: DisjointSlice<f32>,
+    ) {
+        let i = thread::index_1d().get();
+        if i >= n as usize {
+            return;
+        }
+        // SAFETY: i < n => 2*i + 1 < 2*n <= g.len(), u.len() and i < n <= out.len()
+        // by the launch contract; thread i is word i's sole writer.
+        unsafe {
+            let (g0, u0) = (*g.get_unchecked(2 * i), *u.get_unchecked(2 * i));
+            let (g1, u1) = (*g.get_unchecked(2 * i + 1), *u.get_unchecked(2 * i + 1));
+            let a = silu_mul(g0, u0);
+            let b = silu_mul(g1, u1);
+            if !(g0.is_finite()
+                & u0.is_finite()
+                & a.is_finite()
+                & g1.is_finite()
+                & u1.is_finite()
+                & b.is_finite())
+            {
+                fault.raise(FaultSite::F32Product);
+            }
+            *out.get_unchecked_mut(i) = f32::from_bits(cvt_bf16x2_f32(a, b));
+        }
+    }
+
     /// [`gated_join`] of a feed-forward block's output: the branch is the row's routed sum plus its shared output,
     /// `ffn = (host + card) + shared` (`has_card` 0 leaves the card's term out, as `routed_shared_residual`'s
     /// does), each add rounded on its own ([`ffn_branch`]). The row `ffn` is written (mainline's `ffn_out`, the
@@ -3135,6 +3601,22 @@ pub struct GatedJoin {
     gain: DeviceBuffer<f32>,
     scale: DeviceBuffer<f32>,
     eps: f32,
+}
+
+/// [`ElemKernels::enqueue_gated_join_rms_bf16`]'s arguments: the gated join,
+/// the branch and residual rows, the next sub-layer's RMS norm gain and
+/// epsilon, the row count, the fault sink, the joined output `y` and the
+/// packed BF16-pair stage `xb`.
+pub struct GatedJoinRmsBf16Args<'a> {
+    pub join: &'a GatedJoin,
+    pub branch: &'a DeviceBuffer<f32>,
+    pub residual: &'a DeviceBuffer<f32>,
+    pub next_gain: &'a DeviceBuffer<f32>,
+    pub norm_eps: f32,
+    pub m: usize,
+    pub fault: FaultSink,
+    pub y: &'a mut DeviceBuffer<f32>,
+    pub xb: &'a mut DeviceBuffer<f32>,
 }
 
 impl GatedJoin {
@@ -4481,6 +4963,144 @@ impl ElemKernels {
             ffn,
             y,
         )?;
+        Ok(())
+    }
+
+    /// Enqueue the fused `gated_join_rms_bf16`: writes `args.y` (exact
+    /// `gated_join`) AND the next sub-layer's RMS-normed BF16 pairs into
+    /// `args.xb` in one launch (`k <= RMS_NARROW_K`, `k` even). Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_gated_join_rms_bf16(
+        &self,
+        stream: &CudaStream,
+        args: GatedJoinRmsBf16Args<'_>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_gated_join_rms_bf16";
+        let GatedJoinRmsBf16Args {
+            join,
+            branch,
+            residual,
+            next_gain,
+            norm_eps,
+            m,
+            fault,
+            y,
+            xb,
+        } = args;
+        let k = join.width();
+        let need = k * m;
+        let pairs = need / 2;
+        if m == 0 || k == 0 || !k.is_multiple_of(2) || k > RMS_NARROW_K {
+            return Err(GpuError::shape(
+                what,
+                format!("need m >= 1 and even 2 <= k <= {RMS_NARROW_K}, got m={m} k={k}"),
+            ));
+        }
+        if branch.len() < need
+            || residual.len() < need
+            || next_gain.len() < k
+            || y.len() < need
+            || xb.len() < pairs
+        {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "m={m}, k={k}: branch {}, residual {}, next_gain {}, y {}, xb {} \
+                     (need {need}, {k}, {pairs})",
+                    branch.len(),
+                    residual.len(),
+                    next_gain.len(),
+                    y.len(),
+                    xb.len()
+                ),
+            ));
+        }
+        let k = launch_u32(what, "k", k)?;
+        let m = launch_u32(what, "m", m)?;
+        let prep = self
+            .module
+            .prepare_gated_join_rms_bf16(LaunchConfig1D::new(m, RMS_THREADS_U32, 0))?;
+        self.module.gated_join_rms_bf16(
+            stream,
+            &prep,
+            branch,
+            &join.gain,
+            residual,
+            &join.scale,
+            join.eps,
+            next_gain,
+            norm_eps,
+            k,
+            m,
+            fault,
+            y,
+            xb,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue `to_bf16_pairs`: pack the first `n` (even) f32 values of `x`
+    /// into `n / 2` BF16 pairs stored as f32 bits in `out`. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_to_bf16_pairs(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<f32>,
+        n: usize,
+        fault: FaultSink,
+        out: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_to_bf16_pairs";
+        if n == 0 || !n.is_multiple_of(2) || x.len() < n || out.len() < n / 2 {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "need even n >= 2 within x ({}) and n/2 within out ({}), got n={n}",
+                    x.len(),
+                    out.len()
+                ),
+            ));
+        }
+        let pairs = launch_u32(what, "pairs", n / 2)?;
+        let prep =
+            self.module
+                .prepare_to_bf16_pairs(LaunchConfig1D::new(pairs.div_ceil(256), 256, 0))?;
+        self.module
+            .to_bf16_pairs(stream, &prep, x, pairs, fault, out)?;
+        Ok(())
+    }
+
+    /// Enqueue `swiglu_bf16_pairs`: fused `silu(g) * u` over `n` (even) values
+    /// packed directly into `n / 2` BF16 pairs in `out`. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_swiglu_bf16_pairs(
+        &self,
+        stream: &CudaStream,
+        (g, u): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        n: usize,
+        fault: FaultSink,
+        out: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_swiglu_bf16_pairs";
+        if n == 0 || !n.is_multiple_of(2) || g.len() < n || u.len() < n || out.len() < n / 2 {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "need even n >= 2 within g ({}), u ({}) and n/2 within out ({}), got n={n}",
+                    g.len(),
+                    u.len(),
+                    out.len()
+                ),
+            ));
+        }
+        let pairs = launch_u32(what, "pairs", n / 2)?;
+        let prep = self.module.prepare_swiglu_bf16_pairs(LaunchConfig1D::new(
+            pairs.div_ceil(256),
+            256,
+            0,
+        ))?;
+        self.module
+            .swiglu_bf16_pairs(stream, &prep, g, u, pairs, fault, out)?;
         Ok(())
     }
 

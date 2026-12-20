@@ -4,8 +4,9 @@
 //! name, [`BY_NAME_COLS`] columns a launch), or a pass's rows on the wide arm ([`crate::wide`]) where
 //! the walk carries it, and the step's head with the logit epilogue.
 
-use bloomery_gpu::attention_h128::{Binding, Cache, Kernels};
+use bloomery_gpu::attention_h128::{AttnInput, Binding, BranchBf16Args, Cache, Kernels};
 use bloomery_gpu::draft_taps::DraftTaps;
+use bloomery_gpu::elem::{GatedJoinRmsBf16Args, RMS_NARROW_K};
 use bloomery_gpu::gemm::Gemm32Kernels;
 use bloomery_gpu::head::Head;
 use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
@@ -50,6 +51,14 @@ pub(crate) struct Walk<'a> {
     pub wide: Option<&'a mut FfnWide>,
 }
 
+/// Whether layer `l`'s FFN residual join also normalizes and packs BF16 pairs
+/// into layer `l + 1`'s attention W4A16 stage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextJoin {
+    FuseNextAttn,
+    Plain,
+}
+
 impl Fixed<'_> {
     /// The embedding of `b.s.ids` (every id of the buffer; a unit short of the buffer's rows
     /// leaves the tail's rows unread) into `b.s.x1`, the positions and key counts the rows
@@ -92,17 +101,154 @@ impl Fixed<'_> {
         mut head_in: Option<&mut DeviceBuffer<f32>>,
     ) -> Result<(), GpuError> {
         let n = self.layers.len();
+        let can_fuse_join =
+            walk.taps.is_none() && self.hidden <= RMS_NARROW_K && self.hidden.is_multiple_of(2);
+        let mut attn_input = AttnInput::Raw;
         for l in 0..n {
             if let Some(d) = walk.draft.as_deref_mut()
                 && let Some(slot) = d.slot(l)
             {
                 d.enter(self.gpu.stream(), slot, &walk.b.s.x, walk.m)?;
             }
-            self.attention(walk, l)?;
-            let dest = if l + 1 == n { head_in.take() } else { None };
-            self.ffn(walk, l, dest)?;
+            let fuse_attn_ffn = can_fuse_join
+                && self.bindings[l].w4a16_ready(&walk.b.attention, walk.m)
+                && walk.wide.as_deref().is_some_and(|w| w.has_w4a16(walk.m));
+            if fuse_attn_ffn {
+                self.attention_fused_to_ffn(walk, l, attn_input)?;
+                let dest = if l + 1 == n { head_in.take() } else { None };
+                let next_join = if dest.is_none()
+                    && l + 1 < n
+                    && self.bindings[l + 1].w4a16_ready(&walk.b.attention, walk.m)
+                {
+                    NextJoin::FuseNextAttn
+                } else {
+                    NextJoin::Plain
+                };
+                self.ffn_fused_from_bf16(walk, l, dest, next_join)?;
+                attn_input = match next_join {
+                    NextJoin::FuseNextAttn => AttnInput::Bf16Ready,
+                    NextJoin::Plain => AttnInput::Raw,
+                };
+            } else {
+                self.attention(walk, l)?;
+                let dest = if l + 1 == n { head_in.take() } else { None };
+                self.ffn(walk, l, dest)?;
+                attn_input = AttnInput::Raw;
+            }
         }
         Ok(())
+    }
+
+    /// Served W4A16 attention for layer `l` fused directly into layer `l`'s
+    /// FFN W4A16 BF16 stage via `gated_join_rms_bf16` (writes `s.x1` and FFN's
+    /// W4A16 BF16 stage in one launch, deleting `rms_norm` + `bf16_pairs`).
+    fn attention_fused_to_ffn(
+        &self,
+        walk: &mut Walk<'_>,
+        l: usize,
+        input: AttnInput,
+    ) -> Result<(), GpuError> {
+        let (gpu, binding, layer) = (self.gpu, &self.bindings[l], &self.layers[l]);
+        let m = walk.m;
+        // SAFETY: `Fixed::embed` writes consecutive positions from `walk.at` and
+        // key counts `pos + 1`; `walk.m` fits one append-then-attend chunk of
+        // every layer's ring, and `walk.stores[l]` holds every retained position.
+        unsafe {
+            binding.enqueue_branch_bf16(
+                gpu,
+                self.w,
+                self.k,
+                BranchBf16Args {
+                    s: &mut walk.b.attention,
+                    cache: &mut walk.stores[l],
+                    x: &walk.b.s.x,
+                    pos: &walk.b.s.pos,
+                    n_keys: &walk.b.s.n_keys,
+                    m,
+                    rope: self.rope,
+                    input,
+                },
+            )?;
+        }
+        let ffn_gain = self.w.f32_buf(WHAT, &layer.ffn_norm)?;
+        let fault = gpu.layer_sink(l)?;
+        let ffn_stage = walk
+            .wide
+            .as_deref_mut()
+            .and_then(FfnWide::w4a16_stage_mut)
+            .ok_or_else(|| shape("attention_fused_to_ffn without FFN W4A16 stage"))?;
+        gpu.elem().enqueue_gated_join_rms_bf16(
+            gpu.stream(),
+            GatedJoinRmsBf16Args {
+                join: &layer.attn_join,
+                branch: walk.b.attention.delta(),
+                residual: &walk.b.s.x,
+                next_gain: ffn_gain,
+                norm_eps: self.eps,
+                m,
+                fault,
+                y: &mut walk.b.s.x1,
+                xb: ffn_stage,
+            },
+        )
+    }
+
+    /// Served W4A16 FFN for layer `l` reading its pre-filled BF16 stage (2
+    /// launches: fused gate+up+silu+bf16, then down), followed by either a
+    /// fused `gated_join_rms_bf16` feeding layer `l + 1`'s attention BF16 stage
+    /// or the plain `gated_join` into `dest` / `s.x`.
+    fn ffn_fused_from_bf16(
+        &self,
+        walk: &mut Walk<'_>,
+        l: usize,
+        dest: Option<&mut DeviceBuffer<f32>>,
+        next_join: NextJoin,
+    ) -> Result<(), GpuError> {
+        let (gpu, layer) = (self.gpu, &self.layers[l]);
+        let (stream, m) = (gpu.stream(), walk.m);
+        {
+            let wide = walk
+                .wide
+                .as_deref_mut()
+                .ok_or_else(|| shape("ffn_fused_from_bf16 without wide arm"))?;
+            let Bufs { f, .. } = &mut *walk.b;
+            wide.run_bf16_ready(
+                gpu,
+                self.w,
+                self.by_k,
+                (l, &layer.sites),
+                m,
+                (&mut f.g, &mut f.u, &mut f.d),
+            )?;
+        }
+        if next_join == NextJoin::FuseNextAttn {
+            let next_gain = self.w.f32_buf(WHAT, self.bindings[l + 1].norm_name())?;
+            let fault = gpu.layer_sink(l)?;
+            let Bufs {
+                s, f, attention, ..
+            } = &mut *walk.b;
+            let attn_stage = attention
+                .w4a16_stage_mut()
+                .ok_or_else(|| shape("ffn_fused_from_bf16 without attention W4A16 stage"))?;
+            return gpu.elem().enqueue_gated_join_rms_bf16(
+                stream,
+                GatedJoinRmsBf16Args {
+                    join: &layer.ffn_join,
+                    branch: &f.d,
+                    residual: &s.x1,
+                    next_gain,
+                    norm_eps: self.eps,
+                    m,
+                    fault,
+                    y: &mut s.x,
+                    xb: attn_stage,
+                },
+            );
+        }
+        let Bufs { s, f, .. } = &mut *walk.b;
+        let out = dest.unwrap_or(&mut s.x);
+        gpu.elem()
+            .enqueue_gated_join(stream, &layer.ffn_join, (&f.d, &s.x1), m, out)
     }
 
     /// Layer `l`'s attention over `b.s.x` into `b.s.x1` by its sandwich join; with the taps armed

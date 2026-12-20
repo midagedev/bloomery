@@ -51,7 +51,7 @@ use crate::Gpu;
 use crate::GpuError;
 use crate::fault::{Fault, FaultSink, LAYER_HEAD};
 use crate::kquant::SelDown;
-use crate::mxfp4::W4A16_COLS;
+use crate::mxfp4::{Nvfp4Kernels, W4A16_COLS};
 use crate::q5::Q8Blocks32;
 use crate::q8f32::{E4m3GemvArgs, E4m3Weight, GemvOut};
 use crate::quant_sel::QuantSelKernels;
@@ -679,6 +679,10 @@ pub struct Head {
     q5k: Option<Q5kHead>,
     /// An NVFP4 head's kernels and forms.
     nvfp4: Option<Nvfp4Head>,
+    /// Loaded W4A16 kernels for a served Q4_K multi-row head (zero device bytes).
+    q4k_w4: Option<Nvfp4Kernels>,
+    /// Whether `set_served(true)` is enabled for multi-row W4A16 heads.
+    served: bool,
     /// The head of a plan that reads it on the host ([`Head::host`]): the card holds the input
     /// row alone, and the normed rows, logits and readback words here stay as allocated.
     host: Option<HostHead>,
@@ -817,6 +821,10 @@ impl Head {
             }),
             _ => None,
         };
+        let q4k_w4 = match out_w {
+            OutW::Q4K(_) if m > 1 => Some(Nvfp4Kernels::load(gpu.context())?),
+            _ => None,
+        };
         let x = DeviceBuffer::zeroed(stream, m * hidden)?;
         let fin = match norm {
             HeadNorm::Rms => Final::Rms {
@@ -847,6 +855,8 @@ impl Head {
             rows_done,
             q5k,
             nvfp4,
+            q4k_w4,
+            served: false,
             host: None,
         })
     }
@@ -882,6 +892,8 @@ impl Head {
             rows_done: None,
             q5k: None,
             nvfp4: None,
+            q4k_w4: None,
+            served: false,
             host: Some(host),
         })
     }
@@ -940,11 +952,13 @@ impl Head {
             .map_err(|e| GpuError::shape(WHAT, e.to_string()))
     }
 
-    /// Whether an NVFP4 head of 2..=[`W4A16_COLS`] rows, at a width of whole 128-value steps,
-    /// reads its normed rows as BF16 on the tensor cores (W4A16, [`site::w4a16_on`]): a served
-    /// arm, its logits the gemv's within the rows' BF16 rounding and the tensor cores' order. Off
-    /// (as made) the head keeps the gemv's rule; other heads hold no such arm and ignore it.
+    /// Whether an NVFP4 or Q4_K head of 2..=[`W4A16_COLS`] rows reads its normed rows as BF16
+    /// on the tensor cores (W4A16, [`site::w4a16_rm_on`]): a served arm, its logits the gemv's
+    /// within the rows' BF16 rounding and the tensor cores' order. Off (as made) the head keeps
+    /// the gemv's rule; other heads hold no such arm and ignore it. For a served Q4_K head with
+    /// [`HeadNorm::Rms`], `self.x` is reused as the BF16 stage after `rms_norm` writes `normed`.
     pub fn set_served(&mut self, on: bool) {
+        self.served = on;
         if let Some(n) = self.nvfp4.as_mut() {
             n.served = on;
         }
@@ -1074,25 +1088,37 @@ impl Head {
             };
         }
         let stream = gpu.stream();
-        let shape = (self.eps, self.hidden, self.m);
-        let rows = norm_rows(
-            gpu,
-            (gain, self.gain.as_str()),
-            &mut self.fin,
-            shape,
-            &self.x,
-        )?;
+        if let Final::Rms { normed } = &mut self.fin {
+            let g = crate::model::f32_gain(gain, self.gain.as_str())?;
+            gpu.elem().enqueue_rms_norm(
+                stream,
+                &self.x,
+                g,
+                self.eps,
+                self.hidden,
+                self.m,
+                normed,
+            )?;
+        }
         let fault = gpu.fault_sink(LAYER_HEAD);
         // Whether the projection read f32 rows, whose argmax refuses a
         // non-finite logit.
         let finite_argmax = match head_out_w(out)?.0 {
             OutW::Q6K(out_w) => {
+                let rows = match &self.fin {
+                    Final::Rms { normed } => normed,
+                    Final::Mixed => &self.x,
+                };
                 let act = held(&mut self.act)?;
                 gpu.enqueue_quantize_q8_1_head(rows, act)?;
                 gpu.enqueue_gemv_q6k(out_w, &*act, &mut self.logits)?;
                 false
             }
             OutW::Q5K(out_w) => {
+                let rows = match &self.fin {
+                    Final::Rms { normed } => normed,
+                    Final::Mixed => &self.x,
+                };
                 let act = held(&mut self.act)?;
                 gpu.enqueue_quantize_q8_1_head(rows, act)?;
                 let q = self.q5k.as_mut().ok_or_else(|| {
@@ -1131,12 +1157,35 @@ impl Head {
                 false
             }
             OutW::Q4K(out_w) => {
-                let act = held(&mut self.act)?;
-                gpu.enqueue_quantize_q8_1_head(rows, act)?;
-                gpu.enqueue_gemv_q4k(out_w, &*act, &mut self.logits)?;
+                if self.served
+                    && (2..=W4A16_COLS).contains(&self.m)
+                    && self.hidden.is_multiple_of(256)
+                    && let (Some(k), Final::Rms { normed }) = (&self.q4k_w4, &self.fin)
+                {
+                    k.enqueue_bf16_pairs(stream, normed, self.m * self.hidden, fault, &mut self.x)?;
+                    k.enqueue_q4k_w4a16_rm(
+                        stream,
+                        out_w,
+                        &self.x,
+                        (self.m, self.hidden),
+                        &mut self.logits,
+                    )?;
+                } else {
+                    let rows = match &self.fin {
+                        Final::Rms { normed } => normed,
+                        Final::Mixed => &self.x,
+                    };
+                    let act = held(&mut self.act)?;
+                    gpu.enqueue_quantize_q8_1_head(rows, act)?;
+                    gpu.enqueue_gemv_q4k(out_w, &*act, &mut self.logits)?;
+                }
                 false
             }
             OutW::Nvfp4 { form, .. } => {
+                let rows = match &self.fin {
+                    Final::Rms { normed } => normed,
+                    Final::Mixed => &self.x,
+                };
                 let q = self.nvfp4.as_mut().ok_or_else(|| {
                     GpuError::state(
                         "Head::enqueue",
@@ -1147,25 +1196,27 @@ impl Head {
                 let w4a16 = q.served
                     && (2..=W4A16_COLS).contains(&self.m)
                     && site::w4a16_fits(&[SiteTy::Nvfp4], self.hidden);
-                // Past one row the projection's token-major columns land beside the logits and a
-                // copy interleaves them.
-                if w4a16 && let Some(r) = q.rows.as_mut() {
-                    // The served rows: the logits hold their BF16 pairs until the copy writes them.
+                // Served multi-row NVFP4 packs BF16 pairs into `r.cols` and writes row-major
+                // logits directly into `self.logits`, skipping the `token_major` transpose.
+                if w4a16
+                    && let Some(r) = q.rows.as_mut()
+                    && r.cols.len() >= self.m * self.hidden / 2
+                {
                     site::bf16_pairs_on(
                         stream,
                         &q.kernels,
                         rows,
                         self.m * self.hidden,
                         fault,
-                        &mut self.logits,
+                        &mut r.cols,
                     )?;
-                    site::w4a16_on(
+                    site::w4a16_rm_on(
                         stream,
                         &q.kernels,
                         key,
-                        &self.logits,
+                        &r.cols,
                         (self.m, self.hidden),
-                        &mut r.cols,
+                        &mut self.logits,
                     )?;
                 } else {
                     let y = match q.rows.as_mut() {
@@ -1186,24 +1237,32 @@ impl Head {
                         gpu.enqueue_quantize_q8_1_head(rows, act)?;
                         site::kgemv(gpu, &q.kernels, key, &*act, fault, y)?;
                     }
-                }
-                if let Some(r) = q.rows.as_mut() {
-                    r.token_major.enqueue(
-                        stream,
-                        &r.cols,
-                        self.m,
-                        self.n_vocab,
-                        &mut self.logits,
-                    )?;
+                    if let Some(r) = q.rows.as_mut() {
+                        r.token_major.enqueue(
+                            stream,
+                            &r.cols,
+                            self.m,
+                            self.n_vocab,
+                            &mut self.logits,
+                        )?;
+                    }
                 }
                 false
             }
             OutW::Q8_0 { qs, d } => {
+                let rows = match &self.fin {
+                    Final::Rms { normed } => normed,
+                    Final::Mixed => &self.x,
+                };
                 gpu.q8f32()
                     .enqueue_q8_0_gemv(stream, qs, d, rows, self.m, &mut self.logits)?;
                 true
             }
             OutW::E4m3(w) => {
+                let rows = match &self.fin {
+                    Final::Rms { normed } => normed,
+                    Final::Mixed => &self.x,
+                };
                 gpu.q8f32().enqueue_e4m3_gemv(
                     stream,
                     E4m3GemvArgs {
@@ -1217,6 +1276,10 @@ impl Head {
                 true
             }
             OutW::Bf16(out_w) => {
+                let rows = match &self.fin {
+                    Final::Rms { normed } => normed,
+                    Final::Mixed => &self.x,
+                };
                 gpu.q8f32()
                     .enqueue_bf16_gemv(stream, out_w, rows, self.m, &mut self.logits)?;
                 true

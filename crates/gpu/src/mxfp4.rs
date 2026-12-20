@@ -74,9 +74,12 @@
 //! column loop and fits five blocks an SM, and `nvfp4_gate_up_silu` is two such products of one input
 //! and the SwiGLU join in one launch. Each value is the column-loop entry's, bit for bit.
 
-use crate::cores::{MMA_TILE_PITCH, MMA_TILE_ROWS, mma_s8_16x8x32, table16, table16_word};
+use crate::cores::{
+    MMA_TILE_PITCH, MMA_TILE_ROWS, mma_s8_16x8x32, q4k_scale_min, table16, table16_word,
+};
 use crate::elem::silu_mul;
 use crate::fault::{FaultSink, FaultSite};
+use crate::flash::half_bits_to_f32;
 use crate::kquant::q8_0::q8_0_code;
 use crate::planes::{self, Format};
 use crate::tensor::Q8Act;
@@ -85,7 +88,7 @@ use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::bf16x2::fma_bf16x2;
 use cuda_device::convert::cvt_bf16x2_f32;
 use cuda_device::dotprod::dp4a_s32;
-use cuda_device::float::mul_rn_f32;
+use cuda_device::float::{add_rn_f32, fma_rn_f32, mul_rn_f32};
 use cuda_device::prmt::prmt;
 use cuda_device::vector::{U32x4, as_vectors};
 use cuda_device::wmma::mma_m16n8k16_f32_bf16;
@@ -1597,16 +1600,25 @@ mod nvfp4_kernels {
     /// this with the same `row0`; `qs` holds `n_rows · n_units` vectors (one 32-value unit each) and
     /// `e` `n_rows · n_units / 2` words, `n_units` a multiple of 4; `xb` holds `m` columns of
     /// `n_units · 4` vectors (eight BF16 values each); `y` holds `m · n_rows` values, of which this
-    /// block writes those of its rows; `1 <= m <= 16`.
+    /// Reduce the warp partials of `w4a16_accum` for one NVFP4 matrix in shared memory `part`,
+    /// returning thread `tid`'s scaled cell `(row0 + rl, c)` (0.0 for threads outside the active
+    /// tile). `sync_threads()` completes before reading `part`; the caller must synchronize again
+    /// before reusing `part`.
+    ///
+    /// # Safety
+    ///
+    /// `part` is this block's shared array of [`W4_PART`] floats and every thread of the block
+    /// calls this with the same `row0`; `qs` holds `n_rows · n_units` vectors and `e` holds
+    /// `n_rows · n_units / 2` words (`n_units` a multiple of 4); `xb` holds `m` (`1..=16`) columns
+    /// of `4 · n_units` vectors.
     #[inline(always)]
-    unsafe fn w4a16_tile(
+    unsafe fn w4a16_reduce(
         (qs, e, n_rows, row0): (&[U32x4], &[u32], usize, usize),
         xb: &[U32x4],
         (m, n_units): (usize, usize),
         scale: f32,
         part: *mut f32,
-        y: &mut DisjointSlice<f32>,
-    ) {
+    ) -> f32 {
         let tid = thread::threadIdx_x() as usize;
         let (w, lane) = (tid / 32, tid % 32);
         let (g, t) = (lane >> 2, lane & 3);
@@ -1672,7 +1684,8 @@ mod nvfp4_kernels {
                                         mma_m16n8k16_f32_bf16(acc0, a, [x0[0][$j], x0[1][$j]])
                                     };
                                     if $two {
-                                        // SAFETY: as the first tile's.
+                                        // SAFETY: every lane of the warp runs the second column
+                                        // tile's product with its own fragments.
                                         acc1 = unsafe {
                                             mma_m16n8k16_f32_bf16(acc1, a, [x1[0][$j], x1[1][$j]])
                                         };
@@ -1726,9 +1739,315 @@ mod nvfp4_kernels {
                 sum += unsafe { *part.add((v * 2 + nt) * 128 + (tid & 127)) };
                 v += 1;
             }
-            // SAFETY: c < m and r < n_rows, so c · n_rows + r < m · n_rows <= y.len(); this thread
-            // is the value's only writer.
-            unsafe { *y.get_unchecked_mut(c * n_rows + r) = sum * scale };
+            mul_rn_f32(sum, scale)
+        } else {
+            0.0f32
+        }
+    }
+
+    /// Store thread `tid`'s reduced value into `y` (`ROW_MAJOR` = `y[r * m + c]`, else token-major
+    /// `y[c * n_rows + r]`).
+    ///
+    /// # Safety
+    ///
+    /// `y.len() >= m * n_rows` and `1 <= m <= 16`.
+    #[inline(always)]
+    unsafe fn w4a16_store<const ROW_MAJOR: bool>(
+        val: f32,
+        (n_rows, row0, m): (usize, usize, usize),
+        y: &mut DisjointSlice<f32>,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let tiles = if m > 8 { 2 } else { 1 };
+        let (nt, i) = (tid >> 7, tid & 3);
+        let (fg, ft) = ((tid >> 4) & 7, (tid >> 2) & 3);
+        let (r, c) = (row0 + fg + 8 * (i >> 1), 8 * nt + 2 * ft + (i & 1));
+        if nt < tiles && c < m && r < n_rows {
+            let dst = if ROW_MAJOR { r * m + c } else { c * n_rows + r };
+            // SAFETY: c < m and r < n_rows, so dst < m · n_rows <= y.len() (this fn's contract);
+            // each active thread owns a distinct (r, c) cell.
+            unsafe { *y.get_unchecked_mut(dst) = val };
+        }
+    }
+
+    /// Apply gated activation `act` to each thread's `(g_val, u_val)` pair for rows `row0..row0+16`,
+    /// stage in shared `act_buf`, and pack adjacent even/odd rows into BF16 pairs in `out`
+    /// (`out[c * (n_rows / 2) + (row0 / 2 + pair)]`).
+    ///
+    /// # Safety
+    ///
+    /// `act_buf` is this block's shared array of `W4_ROWS * W4A16_COLS` floats; `n_rows` is even;
+    /// `row0` is a multiple of `W4_ROWS`; `1 <= m <= 16`; `out.len() >= m * (n_rows / 2)`.
+    #[inline(always)]
+    unsafe fn w4a16_gate_up_pack(
+        (g_val, u_val): (f32, f32),
+        (n_rows, row0, m): (usize, usize, usize),
+        (act, limit, fault): (u32, f32, FaultSink),
+        act_buf: *mut f32,
+        out: &mut DisjointSlice<f32>,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let tiles = if m > 8 { 2 } else { 1 };
+        let (nt, i) = (tid >> 7, tid & 3);
+        let (fg, ft) = ((tid >> 4) & 7, (tid >> 2) & 3);
+        let rl = fg + 8 * (i >> 1);
+        let c = 8 * nt + 2 * ft + (i & 1);
+        if nt < tiles && c < m && row0 + rl < n_rows {
+            let v = crate::kquant::act::apply_checked(act, limit, g_val, u_val, fault);
+            // SAFETY: c < 16 and rl < 16 => c * W4_ROWS + rl < 256 = act_buf len; each active
+            // thread owns a distinct (c, rl) slot.
+            unsafe { *act_buf.add(c * W4_ROWS + rl) = v };
+        }
+        thread::sync_threads();
+        if tid < (W4_ROWS * W4A16_COLS) / 2 {
+            let c = tid >> 3;
+            let pair = tid & 7;
+            if c < m && row0 + 2 * pair + 1 < n_rows {
+                // SAFETY: c < m <= 16 and 2*pair + 1 < W4_ROWS, so both act_buf reads are inside
+                // the 256-slot array and were written before the barrier; n_rows is even and
+                // row0 + 2*pair + 1 < n_rows => (row0 >> 1) + pair < n_rows / 2, so
+                // c * (n_rows >> 1) + (row0 >> 1) + pair < m * (n_rows / 2) <= out.len().
+                unsafe {
+                    let a = *act_buf.add(c * W4_ROWS + 2 * pair);
+                    let b = *act_buf.add(c * W4_ROWS + 2 * pair + 1);
+                    let dst = c * (n_rows >> 1) + (row0 >> 1) + pair;
+                    *out.get_unchecked_mut(dst) = f32::from_bits(cvt_bf16x2_f32(a, b));
+                }
+            }
+        }
+    }
+
+    /// block writes those of its rows; `1 <= m <= 16`.
+    #[inline(always)]
+    unsafe fn w4a16_tile<const ROW_MAJOR: bool>(
+        (qs, e, n_rows, row0): (&[U32x4], &[u32], usize, usize),
+        xb: &[U32x4],
+        (m, n_units): (usize, usize),
+        scale: f32,
+        part: *mut f32,
+        y: &mut DisjointSlice<f32>,
+    ) {
+        // SAFETY: this function's contract satisfies w4a16_reduce's and w4a16_store's.
+        unsafe {
+            let val = w4a16_reduce((qs, e, n_rows, row0), xb, (m, n_units), scale, part);
+            w4a16_store::<ROW_MAJOR>(val, (n_rows, row0, m), y);
+        }
+    }
+
+    /// Extract two low nibbles from a `prmt(word, 0, ...)` byte pair as exact `bf16(16 + q)`.
+    #[inline(always)]
+    fn q4k_lo_p16(v: u32) -> u32 {
+        ((v & 0x000f_000f) << 3) | 0x4180_4180
+    }
+
+    /// Extract two high nibbles from a `prmt(word, 0, ...)` byte pair as exact `bf16(16 + q)`.
+    #[inline(always)]
+    fn q4k_hi_p16(v: u32) -> u32 {
+        ((v & 0x00f0_00f0) >> 1) | 0x4180_4180
+    }
+
+    /// Sum eight packed BF16 values (`4` u32 BF16x2 words) in f32.
+    #[inline(always)]
+    fn bf16_vec_sum(x: [u32; 4]) -> f32 {
+        let pair = |w: u32| add_rn_f32(f32::from_bits(w << 16), f32::from_bits(w & 0xffff_0000));
+        add_rn_f32(
+            add_rn_f32(pair(x[0]), pair(x[1])),
+            add_rn_f32(pair(x[2]), pair(x[3])),
+        )
+    }
+
+    /// Reduce the warp partials for one Q4_K matrix (`36` u32 words = `9` `U32x4` vectors per
+    /// 256-value super-block) against `m` (`1..=16`) BF16 columns `xb` on the BF16 tensor cores.
+    ///
+    /// Splits work across the 8 warps at **64-value group granularity** (`4 * n_sb` groups: zero
+    /// warp imbalance for every even `n_sb` including `K = 4096, 6656, 19968`). Within each
+    /// 32-value sub-block, all four `t`-lanes share the same `(d * sc, dmin * mi)` scale pair,
+    /// feeding exact `bf16(16 + q)` directly into 2 `mma_m16n8k16_f32_bf16` ops (zero
+    /// `fma_bf16x2` / `cvt_bf16x2_f32` in the inner loop) and applying `d*sc` and
+    /// `-(16*d*sc + dmin*mi) * sum(x)` once in full FP32 after the 2 MMAs.
+    ///
+    /// # Safety
+    ///
+    /// `part` is this block's shared array of [`W4_PART`] floats and every thread calls this with
+    /// the same `row0`; `w_u32` holds `n_rows * 36 * n_sb` words (`wv` its `U32x4` view of
+    /// `n_rows * 9 * n_sb` vectors); `xb` holds `m` (`1..=16`) columns of `32 * n_sb` vectors.
+    #[inline(always)]
+    unsafe fn q4k_w4a16_reduce(
+        (w_u32, wv, n_rows, row0): (&[u32], &[U32x4], usize, usize),
+        xb: &[U32x4],
+        (m, n_sb): (usize, usize),
+        part: *mut f32,
+    ) -> f32 {
+        let tid = thread::threadIdx_x() as usize;
+        let (w, lane) = (tid / 32, tid % 32);
+        let (g, t) = (lane >> 2, lane & 3);
+        let n_grp = 4 * n_sb;
+        let col_vecs = 32 * n_sb;
+        let tiles = if m > 8 { 2 } else { 1 };
+        let (ra, rb) = (row0 + g, row0 + g + 8);
+        let ra = if ra < n_rows { ra } else { row0 };
+        let rb = if rb < n_rows { rb } else { row0 };
+        let (c0, c1) = (if g < m { g } else { 0 }, if g + 8 < m { g + 8 } else { 0 });
+        let (mut acc0, mut acc1) = ([0.0f32; 4], [0.0f32; 4]);
+        let lane_s0 = (8 * t) as u32;
+        let lane_s1 = (8 * t + 4) as u32;
+
+        macro_rules! walk {
+            ($two:literal) => {{
+                let mut grp = w;
+                while grp < n_grp {
+                    let sb = grp >> 2;
+                    let p = grp & 3;
+                    let sa_idx = ra * n_sb + sb;
+                    let sb_idx = rb * n_sb + sb;
+                    let qa_base = sa_idx * 36 + 4 + 8 * p + 2 * t;
+                    let qb_base = sb_idx * 36 + 4 + 8 * p + 2 * t;
+                    // SAFETY: ra, rb < n_rows and sb < n_sb, so sa_idx*9 < wv.len(),
+                    // p < 4 and t < 4 put qa_base + 1 <= sa_idx*36 + 35 < w_u32.len().
+                    let (ha, hb, wa0, wa1, wb0, wb1) = unsafe {
+                        (
+                            wv.get_unchecked(sa_idx * 9).0,
+                            wv.get_unchecked(sb_idx * 9).0,
+                            *w_u32.get_unchecked(qa_base),
+                            *w_u32.get_unchecked(qa_base + 1),
+                            *w_u32.get_unchecked(qb_base),
+                            *w_u32.get_unchecked(qb_base + 1),
+                        )
+                    };
+                    let (da, dma) = (
+                        half_bits_to_f32(ha[0] as u16),
+                        half_bits_to_f32((ha[0] >> 16) as u16),
+                    );
+                    let (db, dmb) = (
+                        half_bits_to_f32(hb[0] as u16),
+                        half_bits_to_f32((hb[0] >> 16) as u16),
+                    );
+                    // One `prmt` per halfword feeds both the low-nibble and high-nibble sub-blocks.
+                    let (va0_0, va0_1) = (prmt(wa0, 0, 0x4140), prmt(wa0, 0, 0x4342));
+                    let (va1_0, va1_1) = (prmt(wa1, 0, 0x4140), prmt(wa1, 0, 0x4342));
+                    let (vb0_0, vb0_1) = (prmt(wb0, 0, 0x4140), prmt(wb0, 0, 0x4342));
+                    let (vb1_0, vb1_1) = (prmt(wb1, 0, 0x4140), prmt(wb1, 0, 0x4342));
+
+                    macro_rules! subblock {
+                        ($sub_idx:expr, $x_off:literal, $nib:ident) => {{
+                            let x_at = 8 * grp + $x_off + t;
+                            // SAFETY: c0, c1 < m and 8*grp + x_off + t < 32*n_sb = col_vecs
+                            // (grp < 4*n_sb, x_off in {0, 4}, t < 4), inside xb by contract.
+                            let x0 = unsafe { xb.get_unchecked(c0 * col_vecs + x_at).0 };
+                            let x1 = if $two {
+                                // SAFETY: same bound as x0 for column c1 < m.
+                                unsafe { xb.get_unchecked(c1 * col_vecs + x_at).0 }
+                            } else {
+                                x0
+                            };
+                            let a0 = [$nib(va0_0), $nib(vb0_0), $nib(va1_0), $nib(vb1_0)];
+                            let a1 = [$nib(va0_1), $nib(vb0_1), $nib(va1_1), $nib(vb1_1)];
+                            // SAFETY: every lane of the warp executes these MMAs with matched
+                            // `(16 + q_k, bf16(x_k))` fragments over the 32-value sub-block.
+                            let tmp0 = unsafe {
+                                let t0 = mma_m16n8k16_f32_bf16([0.0; 4], a0, [x0[0], x0[2]]);
+                                mma_m16n8k16_f32_bf16(t0, a1, [x0[1], x0[3]])
+                            };
+                            let s0 = bf16_vec_sum(x0);
+                            let s0 = add_rn_f32(s0, warp::shuffle_xor_f32(s0, 1));
+                            let s0 = add_rn_f32(s0, warp::shuffle_xor_f32(s0, 2));
+                            let sx0 = warp::shuffle_f32(s0, lane_s0);
+                            let sx1 = warp::shuffle_f32(s0, lane_s1);
+
+                            let (sca, mia) = q4k_scale_min($sub_idx, ha[1], ha[2], ha[3]);
+                            let (scb, mib) = q4k_scale_min($sub_idx, hb[1], hb[2], hb[3]);
+                            let dsa = mul_rn_f32(da, sca as f32);
+                            let dsb = mul_rn_f32(db, scb as f32);
+                            let nb_a = -fma_rn_f32(16.0, dsa, mul_rn_f32(dma, mia as f32));
+                            let nb_b = -fma_rn_f32(16.0, dsb, mul_rn_f32(dmb, mib as f32));
+                            acc0[0] = fma_rn_f32(dsa, tmp0[0], fma_rn_f32(nb_a, sx0, acc0[0]));
+                            acc0[1] = fma_rn_f32(dsa, tmp0[1], fma_rn_f32(nb_a, sx1, acc0[1]));
+                            acc0[2] = fma_rn_f32(dsb, tmp0[2], fma_rn_f32(nb_b, sx0, acc0[2]));
+                            acc0[3] = fma_rn_f32(dsb, tmp0[3], fma_rn_f32(nb_b, sx1, acc0[3]));
+
+                            if $two {
+                                // SAFETY: every lane of the warp executes the second column tile's
+                                // MMAs with matched fragments.
+                                let tmp1 = unsafe {
+                                    let t1 = mma_m16n8k16_f32_bf16([0.0; 4], a0, [x1[0], x1[2]]);
+                                    mma_m16n8k16_f32_bf16(t1, a1, [x1[1], x1[3]])
+                                };
+                                let s1 = bf16_vec_sum(x1);
+                                let s1 = add_rn_f32(s1, warp::shuffle_xor_f32(s1, 1));
+                                let s1 = add_rn_f32(s1, warp::shuffle_xor_f32(s1, 2));
+                                let sx2 = warp::shuffle_f32(s1, lane_s0);
+                                let sx3 = warp::shuffle_f32(s1, lane_s1);
+                                acc1[0] = fma_rn_f32(dsa, tmp1[0], fma_rn_f32(nb_a, sx2, acc1[0]));
+                                acc1[1] = fma_rn_f32(dsa, tmp1[1], fma_rn_f32(nb_a, sx3, acc1[1]));
+                                acc1[2] = fma_rn_f32(dsb, tmp1[2], fma_rn_f32(nb_b, sx2, acc1[2]));
+                                acc1[3] = fma_rn_f32(dsb, tmp1[3], fma_rn_f32(nb_b, sx3, acc1[3]));
+                            }
+                        }};
+                    }
+
+                    subblock!(2 * p, 0, q4k_lo_p16);
+                    subblock!(2 * p + 1, 4, q4k_hi_p16);
+                    grp += 8;
+                }
+            }};
+        }
+        if tiles > 1 {
+            walk!(true);
+        } else {
+            walk!(false);
+        }
+        // SAFETY: part holds W4_PART floats (this fn's contract); warp w, tile nt, lane and
+        // value index a distinct slot, one writer each.
+        unsafe {
+            let at = part.add((w * 2 * 32 + lane) * 4);
+            *at = acc0[0];
+            *at.add(1) = acc0[1];
+            *at.add(2) = acc0[2];
+            *at.add(3) = acc0[3];
+            if tiles > 1 {
+                let at = part.add(((w * 2 + 1) * 32 + lane) * 4);
+                *at = acc1[0];
+                *at.add(1) = acc1[1];
+                *at.add(2) = acc1[2];
+                *at.add(3) = acc1[3];
+            }
+        }
+        thread::sync_threads();
+        let (nt, i) = (tid >> 7, tid & 3);
+        let (fg, ft) = ((tid >> 4) & 7, (tid >> 2) & 3);
+        let (r, c) = (row0 + fg + 8 * (i >> 1), 8 * nt + 2 * ft + (i & 1));
+        if nt < tiles && c < m && r < n_rows {
+            let mut sum = 0.0f32;
+            let mut v = 0;
+            while v < 8 {
+                // SAFETY: (v · 2 + nt) · 128 + (tid & 127) < W4_PART, written before the barrier.
+                sum += unsafe { *part.add((v * 2 + nt) * 128 + (tid & 127)) };
+                v += 1;
+            }
+            sum
+        } else {
+            0.0f32
+        }
+    }
+
+    /// Rows `row0 .. row0 + 16` of one Q4_K tensor against `m` (`1..=16`) BF16 columns `xb`
+    /// on the BF16 tensor cores, storing either row-major (`ROW_MAJOR = true`) or token-major.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`q4k_w4a16_reduce`] plus `y.len() >= m * n_rows`.
+    #[inline(always)]
+    unsafe fn q4k_w4a16_tile<const ROW_MAJOR: bool>(
+        (w_u32, wv, n_rows, row0): (&[u32], &[U32x4], usize, usize),
+        xb: &[U32x4],
+        (m, n_sb): (usize, usize),
+        part: *mut f32,
+        y: &mut DisjointSlice<f32>,
+    ) {
+        // SAFETY: this function's contract satisfies q4k_w4a16_reduce's and w4a16_store's.
+        unsafe {
+            let val = q4k_w4a16_reduce((w_u32, wv, n_rows, row0), xb, (m, n_sb), part);
+            w4a16_store::<ROW_MAJOR>(val, (n_rows, row0, m), y);
         }
     }
 
@@ -1776,13 +2095,398 @@ mod nvfp4_kernels {
         // SAFETY: n_units = 2 n_blk, a multiple of 4 (k a multiple of 128); the launch contract
         // bounds qs, e, xb and y as w4a16_tile's contract asks; every thread has the same row0.
         unsafe {
-            w4a16_tile(
+            w4a16_tile::<false>(
                 (qv, e, n_rows, row0),
                 xv,
                 (m as usize, 2 * n_blk as usize),
                 scale * W4_OUT_LIFT,
                 part,
                 &mut y,
+            );
+        }
+    }
+
+    /// [`nvfp4_w4a16`] storing row-major `y[r * m + c]` directly (for `Head` and `dspark::Head`
+    /// argmax/selector without a `token_major` transpose launch).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 3)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= n_rows * 8 * n_blk,
+            e.len() >= n_rows * n_blk,
+            xb.len() >= m * 32 * n_blk,
+            y.len() >= m * n_rows,
+            m >= 1,
+            m <= 16
+        )
+    )]
+    pub fn nvfp4_w4a16_rm(
+        qs: &[u32],
+        e: &[u32],
+        xb: &[f32],
+        n_rows: u32,
+        m: u32,
+        n_blk: u32,
+        scale: f32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut PART: SharedArray<f32, W4_PART> = SharedArray::UNINIT;
+        // SAFETY: PART is this block's own shared array of W4_PART floats.
+        let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
+        let (Some(qv), Some(xv)) = (as_vectors::<U32x4>(qs), as_vectors::<U32x4>(bf16_words(xb)))
+        else {
+            return;
+        };
+        let n_rows = n_rows as usize;
+        let row0 = thread::blockIdx_x() as usize * W4_ROWS;
+        // SAFETY: the launch contract bounds qs, e, xb and y for n_units = 2 * n_blk (a multiple
+        // of 4, k % 128 == 0 checked by host); every thread shares row0.
+        unsafe {
+            w4a16_tile::<true>(
+                (qv, e, n_rows, row0),
+                xv,
+                (m as usize, 2 * n_blk as usize),
+                scale * W4_OUT_LIFT,
+                part,
+                &mut y,
+            );
+        }
+    }
+
+    /// Fused NVFP4 W4A16 gate + up + gated activation + BF16 pair packing using two sequential
+    /// K-loops (gate then up, keeping activation `xb` L1/L2-hot without dual-matrix register
+    /// pressure or `lg_throttle`), writing `m * (n_rows / 2)` packed BF16 pairs directly into
+    /// `out` for the W4A16 down projection (`n_rows` even).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            gqs.len() >= n_rows * 8 * n_blk,
+            ge.len() >= n_rows * n_blk,
+            uqs.len() >= n_rows * 8 * n_blk,
+            ue.len() >= n_rows * n_blk,
+            xb.len() >= m * 32 * n_blk,
+            2 * out.len() >= m * n_rows,
+            m >= 1,
+            m <= 16
+        )
+    )]
+    pub fn nvfp4_w4a16_gate_up_act_bf16(
+        gqs: &[u32],
+        ge: &[u32],
+        uqs: &[u32],
+        ue: &[u32],
+        xb: &[f32],
+        n_rows: u32,
+        m: u32,
+        n_blk: u32,
+        gate_scale: f32,
+        up_scale: f32,
+        act: u32,
+        limit: f32,
+        fault: FaultSink,
+        mut out: DisjointSlice<f32>,
+    ) {
+        static mut PART: SharedArray<f32, W4_PART> = SharedArray::UNINIT;
+        static mut ACT: SharedArray<f32, { W4_ROWS * W4A16_COLS }> = SharedArray::UNINIT;
+        // SAFETY: PART and ACT are this block's own shared allocations.
+        let (part, act_buf) = unsafe {
+            (
+                SharedArray::as_raw_mut_ptr(&raw mut PART),
+                SharedArray::as_raw_mut_ptr(&raw mut ACT),
+            )
+        };
+        let (Some(gv), Some(uv), Some(xv)) = (
+            as_vectors::<U32x4>(gqs),
+            as_vectors::<U32x4>(uqs),
+            as_vectors::<U32x4>(bf16_words(xb)),
+        ) else {
+            return;
+        };
+        let (n_rows, m, n_units) = (n_rows as usize, m as usize, 2 * n_blk as usize);
+        let row0 = thread::blockIdx_x() as usize * W4_ROWS;
+        // SAFETY: the launch contract bounds gqs, ge, uqs, ue, xb and out; n_rows is even
+        // (host-checked); sync_threads orders reuse of PART between gate and up passes.
+        unsafe {
+            let g_val = w4a16_reduce(
+                (gv, ge, n_rows, row0),
+                xv,
+                (m, n_units),
+                gate_scale * W4_OUT_LIFT,
+                part,
+            );
+            thread::sync_threads();
+            let u_val = w4a16_reduce(
+                (uv, ue, n_rows, row0),
+                xv,
+                (m, n_units),
+                up_scale * W4_OUT_LIFT,
+                part,
+            );
+            w4a16_gate_up_pack(
+                (g_val, u_val),
+                (n_rows, row0, m),
+                (act, limit, fault),
+                act_buf,
+                &mut out,
+            );
+        }
+    }
+
+    /// `y = W · x` for a Q4_K weight over `m` (1..=16) BF16 columns `xb` on the BF16 tensor
+    /// cores (`q4k_w4a16_tile`): 16 rows a block, token-major.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w.len() >= n_rows * 36 * n_sb,
+            xb.len() >= m * 128 * n_sb,
+            y.len() >= m * n_rows,
+            m >= 1,
+            m <= 16
+        )
+    )]
+    pub fn q4k_w4a16(
+        w: &[u32],
+        xb: &[f32],
+        n_rows: u32,
+        m: u32,
+        n_sb: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut PART: SharedArray<f32, W4_PART> = SharedArray::UNINIT;
+        // SAFETY: PART is this block's own shared array of W4_PART floats.
+        let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
+        let (Some(wv), Some(xv)) = (as_vectors::<U32x4>(w), as_vectors::<U32x4>(bf16_words(xb)))
+        else {
+            return;
+        };
+        let row0 = thread::blockIdx_x() as usize * W4_ROWS;
+        // SAFETY: the launch contract bounds w (9 U32x4 per super-block), xb (32 U32x4 per
+        // super-block per column) and y; every thread shares row0.
+        unsafe {
+            q4k_w4a16_tile::<false>(
+                (w, wv, n_rows as usize, row0),
+                xv,
+                (m as usize, n_sb as usize),
+                part,
+                &mut y,
+            );
+        }
+    }
+
+    /// [`q4k_w4a16`] storing row-major `y[r * m + c]` directly (for `Head` and `dspark::Head`
+    /// without a `token_major` transpose launch).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w.len() >= n_rows * 36 * n_sb,
+            xb.len() >= m * 128 * n_sb,
+            y.len() >= m * n_rows,
+            m >= 1,
+            m <= 16
+        )
+    )]
+    pub fn q4k_w4a16_rm(
+        w: &[u32],
+        xb: &[f32],
+        n_rows: u32,
+        m: u32,
+        n_sb: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut PART: SharedArray<f32, W4_PART> = SharedArray::UNINIT;
+        // SAFETY: PART is this block's own shared array of W4_PART floats.
+        let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
+        let (Some(wv), Some(xv)) = (as_vectors::<U32x4>(w), as_vectors::<U32x4>(bf16_words(xb)))
+        else {
+            return;
+        };
+        let row0 = thread::blockIdx_x() as usize * W4_ROWS;
+        // SAFETY: the launch contract bounds w, xb and y for q4k_w4a16_tile; every thread shares row0.
+        unsafe {
+            q4k_w4a16_tile::<true>(
+                (w, wv, n_rows as usize, row0),
+                xv,
+                (m as usize, n_sb as usize),
+                part,
+                &mut y,
+            );
+        }
+    }
+
+    /// [`q4k_w4a16`] over four Q4_K tensors sharing one BF16 input `xb` in a single launch
+    /// (an attention layer's q, output gate, k and v).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w0.len() >= n0 * 36 * n_sb,
+            y0.len() >= m * n0,
+            w1.len() >= n1 * 36 * n_sb,
+            y1.len() >= m * n1,
+            w2.len() >= n2 * 36 * n_sb,
+            y2.len() >= m * n2,
+            w3.len() >= n3 * 36 * n_sb,
+            y3.len() >= m * n3,
+            xb.len() >= m * 128 * n_sb,
+            m >= 1,
+            m <= 16
+        )
+    )]
+    pub fn q4k_w4a16_quad(
+        w0: &[u32],
+        w1: &[u32],
+        w2: &[u32],
+        w3: &[u32],
+        xb: &[f32],
+        n0: u32,
+        n1: u32,
+        n2: u32,
+        n3: u32,
+        m: u32,
+        n_sb: u32,
+        mut y0: DisjointSlice<f32>,
+        mut y1: DisjointSlice<f32>,
+        mut y2: DisjointSlice<f32>,
+        mut y3: DisjointSlice<f32>,
+    ) {
+        static mut PART: SharedArray<f32, W4_PART> = SharedArray::UNINIT;
+        // SAFETY: PART is this block's own shared array of W4_PART floats.
+        let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
+        let (n0, n1, n2, n3) = (n0 as usize, n1 as usize, n2 as usize, n3 as usize);
+        let (b0, b1, b2) = (
+            n0.div_ceil(W4_ROWS),
+            n1.div_ceil(W4_ROWS),
+            n2.div_ceil(W4_ROWS),
+        );
+        let block = thread::blockIdx_x() as usize;
+        let (m, n_sb) = (m as usize, n_sb as usize);
+        let Some(xv) = as_vectors::<U32x4>(bf16_words(xb)) else {
+            return;
+        };
+        let (w, n, row0) = if block < b0 {
+            (w0, n0, block * W4_ROWS)
+        } else if block < b0 + b1 {
+            (w1, n1, (block - b0) * W4_ROWS)
+        } else if block < b0 + b1 + b2 {
+            (w2, n2, (block - b0 - b1) * W4_ROWS)
+        } else {
+            (w3, n3, (block - b0 - b1 - b2) * W4_ROWS)
+        };
+        let Some(wv) = as_vectors::<U32x4>(w) else {
+            return;
+        };
+        // SAFETY: the launch contract bounds each tensor's weight plane and output buffer;
+        // `block` is block-uniform so every thread selects the same arm and row0.
+        unsafe {
+            let val = q4k_w4a16_reduce((w, wv, n, row0), xv, (m, n_sb), part);
+            if block < b0 {
+                w4a16_store::<false>(val, (n, row0, m), &mut y0);
+            } else if block < b0 + b1 {
+                w4a16_store::<false>(val, (n, row0, m), &mut y1);
+            } else if block < b0 + b1 + b2 {
+                w4a16_store::<false>(val, (n, row0, m), &mut y2);
+            } else {
+                w4a16_store::<false>(val, (n, row0, m), &mut y3);
+            }
+        }
+    }
+
+    /// Fused Q4_K W4A16 gate + up + gated activation + BF16 pair packing using two sequential
+    /// K-loops (gate then up, keeping `xb` L1/L2-hot without dual-matrix register pressure),
+    /// writing `m * (n_rows / 2)` packed BF16 pairs into `out` (`n_rows` even).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            gw.len() >= n_rows * 36 * n_sb,
+            uw.len() >= n_rows * 36 * n_sb,
+            xb.len() >= m * 128 * n_sb,
+            2 * out.len() >= m * n_rows,
+            m >= 1,
+            m <= 16
+        )
+    )]
+    pub fn q4k_w4a16_gate_up_act_bf16(
+        gw: &[u32],
+        uw: &[u32],
+        xb: &[f32],
+        n_rows: u32,
+        m: u32,
+        n_sb: u32,
+        act: u32,
+        limit: f32,
+        fault: FaultSink,
+        mut out: DisjointSlice<f32>,
+    ) {
+        static mut PART: SharedArray<f32, W4_PART> = SharedArray::UNINIT;
+        static mut ACT: SharedArray<f32, { W4_ROWS * W4A16_COLS }> = SharedArray::UNINIT;
+        // SAFETY: PART and ACT are this block's own shared allocations.
+        let (part, act_buf) = unsafe {
+            (
+                SharedArray::as_raw_mut_ptr(&raw mut PART),
+                SharedArray::as_raw_mut_ptr(&raw mut ACT),
+            )
+        };
+        let (Some(gv), Some(uv), Some(xv)) = (
+            as_vectors::<U32x4>(gw),
+            as_vectors::<U32x4>(uw),
+            as_vectors::<U32x4>(bf16_words(xb)),
+        ) else {
+            return;
+        };
+        let (n_rows, m, n_sb) = (n_rows as usize, m as usize, n_sb as usize);
+        let row0 = thread::blockIdx_x() as usize * W4_ROWS;
+        // SAFETY: the launch contract bounds gw, uw, xb and out; n_rows is even (host-checked);
+        // sync_threads orders reuse of PART between gate and up passes.
+        unsafe {
+            let g_val = q4k_w4a16_reduce((gw, gv, n_rows, row0), xv, (m, n_sb), part);
+            thread::sync_threads();
+            let u_val = q4k_w4a16_reduce((uw, uv, n_rows, row0), xv, (m, n_sb), part);
+            w4a16_gate_up_pack(
+                (g_val, u_val),
+                (n_rows, row0, m),
+                (act, limit, fault),
+                act_buf,
+                &mut out,
             );
         }
     }
@@ -1866,7 +2570,7 @@ mod nvfp4_kernels {
                     let Some(qv) = as_vectors::<U32x4>($qs) else {
                         return;
                     };
-                    w4a16_tile(
+                    w4a16_tile::<false>(
                         (qv, $e, $n, $row0),
                         xv,
                         cols,
@@ -1969,6 +2673,21 @@ pub struct Nvfp4Weight<'a> {
     pub qs: &'a DeviceTensor<u32>,
     pub e: &'a DeviceTensor<u32>,
     pub scale: f32,
+}
+
+/// Arguments for [`Nvfp4Kernels::enqueue_w4a16_gate_up_act_bf16`] and
+/// [`Nvfp4Kernels::enqueue_q4k_w4a16_gate_up_act_bf16`]: the gate and up
+/// weights of one shape, packed BF16 input columns `xb`, `(m, k)`, activation
+/// rule, fault sink, and output BF16-pair buffer `out` (`m * rows / 2` words).
+pub struct W4a16GateUpArgs<'a, W> {
+    pub gate: W,
+    pub up: W,
+    pub xb: &'a DeviceBuffer<f32>,
+    pub m: usize,
+    pub k: usize,
+    pub act: crate::kquant::Act,
+    pub fault: FaultSink,
+    pub out: &'a mut DeviceBuffer<f32>,
 }
 
 /// The loaded NVFP4 dense gemv and its launcher. Owns no stream: every
@@ -2301,6 +3020,336 @@ impl Nvfp4Kernels {
             y,
         )?;
         Ok(())
+    }
+
+    /// [`Self::enqueue_w4a16`] writing row-major `y[r * m + c]` directly (`nvfp4_w4a16_rm`).
+    pub fn enqueue_w4a16_rm(
+        &self,
+        stream: &CudaStream,
+        w: Nvfp4Weight<'_>,
+        xb: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_w4a16_rm";
+        let rows = Self::check_w4a16(what, w, xb, (m, k), y)?;
+        let grid = launch_u32(what, "grid", rows.div_ceil(W4_ROWS))?;
+        let prep = self
+            .module
+            .prepare_nvfp4_w4a16_rm(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.nvfp4_w4a16_rm(
+            stream,
+            &prep,
+            w.qs.buf(),
+            w.e.buf(),
+            xb,
+            launch_u32(what, "n_rows", rows)?,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_blk", k / NV_BLOCK_VALUES)?,
+            w.scale,
+            y,
+        )?;
+        Ok(())
+    }
+
+    /// Fused NVFP4 W4A16 gate + up + activation + BF16 pair packing
+    /// (`nvfp4_w4a16_gate_up_act_bf16`): writes `m * (rows / 2)` packed BF16
+    /// pairs into `args.out` for the W4A16 down projection (`rows` even).
+    pub fn enqueue_w4a16_gate_up_act_bf16(
+        &self,
+        stream: &CudaStream,
+        args: W4a16GateUpArgs<'_, Nvfp4Weight<'_>>,
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_w4a16_gate_up_act_bf16";
+        let W4a16GateUpArgs {
+            gate,
+            up,
+            xb,
+            m,
+            k,
+            act,
+            fault,
+            out,
+        } = args;
+        crate::tensor::check_alignment::<U32x4, _>(what, "gate.qs", gate.qs.buf())?;
+        crate::tensor::check_alignment::<U32x4, _>(what, "up.qs", up.qs.buf())?;
+        crate::tensor::check_alignment::<U32x4, _>(what, "xb", xb)?;
+        let rows = gate.qs.rows();
+        if rows == 0
+            || !rows.is_multiple_of(2)
+            || !k.is_multiple_of(W4_STEP)
+            || gate.qs.cols() != k / 8
+            || gate.e.cols() != k / NV_BLOCK_VALUES
+            || gate.e.rows() != rows
+            || up.qs.rows() != rows
+            || up.qs.cols() != k / 8
+            || up.e.rows() != rows
+            || up.e.cols() != k / NV_BLOCK_VALUES
+        {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "even rows and matching NVFP4 planes at K={k} (a multiple of {W4_STEP}); \
+                     got gate {rows}x{}/{}x{} and up {}x{}/{}x{}",
+                    gate.qs.cols(),
+                    gate.e.rows(),
+                    gate.e.cols(),
+                    up.qs.rows(),
+                    up.qs.cols(),
+                    up.e.rows(),
+                    up.e.cols()
+                ),
+            ));
+        }
+        if !(1..=W4A16_COLS).contains(&m) || xb.len() < m * k / 2 || out.len() < m * (rows / 2) {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "1 <= m <= {W4A16_COLS}, xb >= {}, out >= {}; got m={m}, xb={}, out={}",
+                    m * k / 2,
+                    m * (rows / 2),
+                    xb.len(),
+                    out.len()
+                ),
+            ));
+        }
+        let (code, limit) = act.code(what)?;
+        let grid = launch_u32(what, "grid", rows.div_ceil(W4_ROWS))?;
+        let prep = self
+            .module
+            .prepare_nvfp4_w4a16_gate_up_act_bf16(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.nvfp4_w4a16_gate_up_act_bf16(
+            stream,
+            &prep,
+            gate.qs.buf(),
+            gate.e.buf(),
+            up.qs.buf(),
+            up.e.buf(),
+            xb,
+            launch_u32(what, "n_rows", rows)?,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_blk", k / NV_BLOCK_VALUES)?,
+            gate.scale,
+            up.scale,
+            code,
+            limit,
+            fault,
+            out,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue `y = W · x` for a Q4_K weight over `m` (1..=[`W4A16_COLS`]) BF16
+    /// columns `xb` (`k` a multiple of 256), token-major (`q4k_w4a16`).
+    pub fn enqueue_q4k_w4a16(
+        &self,
+        stream: &CudaStream,
+        w: &DeviceTensor<u32>,
+        xb: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_q4k_w4a16";
+        let rows = Self::check_q4k_w4a16(what, w, xb, (m, k), y)?;
+        let grid = launch_u32(what, "grid", rows.div_ceil(W4_ROWS))?;
+        let prep = self
+            .module
+            .prepare_q4k_w4a16(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.q4k_w4a16(
+            stream,
+            &prep,
+            w.buf(),
+            xb,
+            launch_u32(what, "n_rows", rows)?,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_sb", k / 256)?,
+            y,
+        )?;
+        Ok(())
+    }
+
+    /// [`Self::enqueue_q4k_w4a16`] writing row-major `y[r * m + c]` directly (`q4k_w4a16_rm`).
+    pub fn enqueue_q4k_w4a16_rm(
+        &self,
+        stream: &CudaStream,
+        w: &DeviceTensor<u32>,
+        xb: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_q4k_w4a16_rm";
+        let rows = Self::check_q4k_w4a16(what, w, xb, (m, k), y)?;
+        let grid = launch_u32(what, "grid", rows.div_ceil(W4_ROWS))?;
+        let prep = self
+            .module
+            .prepare_q4k_w4a16_rm(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.q4k_w4a16_rm(
+            stream,
+            &prep,
+            w.buf(),
+            xb,
+            launch_u32(what, "n_rows", rows)?,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_sb", k / 256)?,
+            y,
+        )?;
+        Ok(())
+    }
+
+    /// [`Self::enqueue_q4k_w4a16`] over four Q4_K tensors sharing one BF16 input
+    /// in one launch (`q4k_w4a16_quad`).
+    pub fn enqueue_q4k_w4a16_quad(
+        &self,
+        stream: &CudaStream,
+        parts: [&DeviceTensor<u32>; 4],
+        xb: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        [y0, y1, y2, y3]: [&mut DeviceBuffer<f32>; 4],
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_q4k_w4a16_quad";
+        let rows = [
+            Self::check_q4k_w4a16(what, parts[0], xb, (m, k), y0)?,
+            Self::check_q4k_w4a16(what, parts[1], xb, (m, k), y1)?,
+            Self::check_q4k_w4a16(what, parts[2], xb, (m, k), y2)?,
+            Self::check_q4k_w4a16(what, parts[3], xb, (m, k), y3)?,
+        ];
+        let grid = launch_u32(what, "grid", rows.iter().map(|r| r.div_ceil(W4_ROWS)).sum())?;
+        let prep = self
+            .module
+            .prepare_q4k_w4a16_quad(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.q4k_w4a16_quad(
+            stream,
+            &prep,
+            parts[0].buf(),
+            parts[1].buf(),
+            parts[2].buf(),
+            parts[3].buf(),
+            xb,
+            launch_u32(what, "n_rows 0", rows[0])?,
+            launch_u32(what, "n_rows 1", rows[1])?,
+            launch_u32(what, "n_rows 2", rows[2])?,
+            launch_u32(what, "n_rows 3", rows[3])?,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_sb", k / 256)?,
+            y0,
+            y1,
+            y2,
+            y3,
+        )?;
+        Ok(())
+    }
+
+    /// Fused Q4_K W4A16 gate + up + activation + BF16 pair packing
+    /// (`q4k_w4a16_gate_up_act_bf16`): writes `m * (rows / 2)` packed BF16 pairs
+    /// into `args.out` for the W4A16 down projection (`rows` even, `k` a multiple of 256).
+    pub fn enqueue_q4k_w4a16_gate_up_act_bf16(
+        &self,
+        stream: &CudaStream,
+        args: W4a16GateUpArgs<'_, &DeviceTensor<u32>>,
+    ) -> Result<(), GpuError> {
+        let what = "Nvfp4Kernels::enqueue_q4k_w4a16_gate_up_act_bf16";
+        let W4a16GateUpArgs {
+            gate,
+            up,
+            xb,
+            m,
+            k,
+            act,
+            fault,
+            out,
+        } = args;
+        crate::tensor::check_alignment::<U32x4, _>(what, "gate", gate.buf())?;
+        crate::tensor::check_alignment::<U32x4, _>(what, "up", up.buf())?;
+        crate::tensor::check_alignment::<U32x4, _>(what, "xb", xb)?;
+        let rows = gate.rows();
+        let sb_words = 36 * (k / 256);
+        if rows == 0
+            || !rows.is_multiple_of(2)
+            || k == 0
+            || !k.is_multiple_of(256)
+            || gate.cols() != sb_words
+            || up.rows() != rows
+            || up.cols() != sb_words
+        {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "even rows and matching Q4_K planes at K={k} (a multiple of 256, {sb_words} \
+                     words a row); got gate {rows}x{} and up {}x{}",
+                    gate.cols(),
+                    up.rows(),
+                    up.cols()
+                ),
+            ));
+        }
+        if !(1..=W4A16_COLS).contains(&m) || xb.len() < m * k / 2 || out.len() < m * (rows / 2) {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "1 <= m <= {W4A16_COLS}, xb >= {}, out >= {}; got m={m}, xb={}, out={}",
+                    m * k / 2,
+                    m * (rows / 2),
+                    xb.len(),
+                    out.len()
+                ),
+            ));
+        }
+        let (code, limit) = act.code(what)?;
+        let grid = launch_u32(what, "grid", rows.div_ceil(W4_ROWS))?;
+        let prep = self
+            .module
+            .prepare_q4k_w4a16_gate_up_act_bf16(LaunchConfig1D::new(grid, NV_BLOCK, 0))?;
+        self.module.q4k_w4a16_gate_up_act_bf16(
+            stream,
+            &prep,
+            gate.buf(),
+            up.buf(),
+            xb,
+            launch_u32(what, "n_rows", rows)?,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_sb", k / 256)?,
+            code,
+            limit,
+            fault,
+            out,
+        )?;
+        Ok(())
+    }
+
+    fn check_q4k_w4a16(
+        what: &'static str,
+        w: &DeviceTensor<u32>,
+        xb: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        y: &DeviceBuffer<f32>,
+    ) -> Result<usize, GpuError> {
+        crate::tensor::check_alignment::<U32x4, _>(what, "w", w.buf())?;
+        crate::tensor::check_alignment::<U32x4, _>(what, "xb", xb)?;
+        let rows = w.rows();
+        let sb_words = 36 * (k / 256);
+        if rows == 0 || k == 0 || !k.is_multiple_of(256) || w.cols() != sb_words {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "Q4_K plane at K={k} (a multiple of 256) needs {sb_words} words a row; \
+                     got {rows} x {}",
+                    w.cols()
+                ),
+            ));
+        }
+        if !(1..=W4A16_COLS).contains(&m) || xb.len() < m * k / 2 || y.len() < m * rows {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "1 <= m <= {W4A16_COLS} columns of {} words and m*rows outputs; got m = {m}, \
+                     {} words, {} outputs for {rows} rows",
+                    k / 2,
+                    xb.len(),
+                    y.len()
+                ),
+            ));
+        }
+        Ok(rows)
     }
 
     /// [`Self::enqueue_w4a16`] over four tensors of one input in one launch (`nvfp4_w4a16_quad`):
@@ -3083,6 +4132,193 @@ mod tests {
                         "quad tensor {i} k={k} m={m}: not the single entry's bits"
                     );
                 }
+            }
+        }
+    }
+
+    /// The Q4_K BF16 nibble trick `((q << 3) | 0x4180) - 16.0` produces exact
+    /// BF16(q) for every 4-bit code `q in 0..=15` with zero cancellation.
+    #[test]
+    fn q4k_bf16_nibble_trick_is_exact_for_all_16_codes() {
+        for q in 0u16..=15 {
+            let p16 = f32::from_bits(u32::from((q << 3) | 0x4180) << 16);
+            let got = p16 - 16.0;
+            let want = f32::from(q);
+            assert_eq!(got.to_bits(), want.to_bits(), "q={q}");
+            assert_eq!(got.to_bits() & 0xffff, 0, "q={q} exact in bf16");
+        }
+    }
+
+    /// `q4k_w4a16`, `q4k_w4a16_rm`, `q4k_w4a16_quad`, and `q4k_w4a16_gate_up_act_bf16`
+    /// agree with the f64 dequantized Q4_K reference over BF16 columns across multiple
+    /// row counts, widths and column counts (1..=16).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_q4k_w4a16_is_the_f64_product_of_the_bf16_columns() {
+        const ROWS: [usize; 4] = [250, 38, 16, 6];
+        let gpu = crate::Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let kernels = Nvfp4Kernels::load(gpu.context()).expect("NVFP4/Q4K W4A16 kernels");
+        let mut rng = crate::test_gguf::Rng(0x9416_b001);
+        let bf16 = |v: f32| {
+            let b = v.to_bits();
+            f32::from_bits(b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000)
+        };
+        let make_q4k = |rows: usize, k: usize, rng: &mut crate::test_gguf::Rng| {
+            let n_sb = k / 256;
+            let mut raw = vec![0u8; rows * n_sb * 144];
+            for sb in raw.as_chunks_mut::<144>().0 {
+                let d_bits = crate::flash::f32_to_f16_bits(rng.uni(0.01, 0.25));
+                let dm_bits = crate::flash::f32_to_f16_bits(rng.uni(0.01, 0.25));
+                sb[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                sb[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                for b in &mut sb[4..144] {
+                    *b = rng.below(256) as u8;
+                }
+            }
+            let mut dec = vec![0.0f32; rows * k];
+            for r in 0..rows {
+                gguf::quant::dequant_row(
+                    gguf::GgmlType::Q4_K,
+                    &raw[r * n_sb * 144..(r + 1) * n_sb * 144],
+                    &mut dec[r * k..(r + 1) * k],
+                )
+                .expect("dequant Q4_K row");
+            }
+            let words: Vec<u32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            let dev = DeviceTensor::upload(stream, &words, rows, 36 * n_sb).expect("Q4_K tensor");
+            (dec, dev)
+        };
+        for k in [6656, 512] {
+            let tensors: Vec<_> = ROWS
+                .iter()
+                .map(|&rows| make_q4k(rows, k, &mut rng))
+                .collect();
+            for m in [1, 2, 8, 9, 13, 16] {
+                let x: Vec<f32> = (0..m * k).map(|_| rng.uni(-3.0, 3.0)).collect();
+                let xd = DeviceBuffer::from_host(stream, &x).expect("columns");
+                let mut xb = DeviceBuffer::<f32>::zeroed(stream, m * k / 2).expect("BF16 pairs");
+                kernels
+                    .enqueue_bf16_pairs(stream, &xd, m * k, gpu.unlabelled_sink(), &mut xb)
+                    .expect("BF16 pairs");
+                let mut single = Vec::new();
+                for (i, (dec, dev)) in tensors.iter().enumerate() {
+                    let rows = ROWS[i];
+                    let mut y =
+                        DeviceBuffer::from_host(stream, &vec![f32::NAN; m * rows]).expect("y");
+                    kernels
+                        .enqueue_q4k_w4a16(stream, dev, &xb, (m, k), &mut y)
+                        .expect("q4k_w4a16");
+                    let y = y.to_host_vec(stream).expect("read y");
+                    let mut y_rm =
+                        DeviceBuffer::from_host(stream, &vec![f32::NAN; m * rows]).expect("y_rm");
+                    kernels
+                        .enqueue_q4k_w4a16_rm(stream, dev, &xb, (m, k), &mut y_rm)
+                        .expect("q4k_w4a16_rm");
+                    let y_rm = y_rm.to_host_vec(stream).expect("read y_rm");
+                    let (mut err, mut norm) = (0.0f64, 0.0f64);
+                    for (c, col) in x.chunks_exact(k).enumerate() {
+                        for (r, row) in dec.chunks_exact(k).enumerate() {
+                            assert_eq!(
+                                y_rm[r * m + c].to_bits(),
+                                y[c * rows + r].to_bits(),
+                                "rm mismatch k={k} m={m} r={r} c={c}"
+                            );
+                            let want = row
+                                .iter()
+                                .zip(col)
+                                .map(|(&a, &b)| f64::from(a) * f64::from(bf16(b)))
+                                .sum::<f64>();
+                            err += (f64::from(y[c * rows + r]) - want).powi(2);
+                            norm += want * want;
+                        }
+                    }
+                    let rel = (err / norm).sqrt();
+                    println!("q4k_w4a16 k={k} m={m} rows={rows}: rel_rms {rel:.3e}");
+                    // Exact FP32 scales & mins over BF16 columns: matches f64 reference within 1e-4!
+                    assert!(rel <= 1e-4, "k={k} m={m} rows={rows}: rel_rms {rel:.3e}");
+                    single.push(y);
+                }
+                let mut ys: Vec<DeviceBuffer<f32>> = ROWS
+                    .iter()
+                    .map(|&rows| {
+                        DeviceBuffer::from_host(stream, &vec![f32::NAN; m * rows]).expect("quad y")
+                    })
+                    .collect();
+                let [y0, y1, y2, y3] = ys.as_mut_slice() else {
+                    panic!("four quad outputs");
+                };
+                kernels
+                    .enqueue_q4k_w4a16_quad(
+                        stream,
+                        [&tensors[0].1, &tensors[1].1, &tensors[2].1, &tensors[3].1],
+                        &xb,
+                        (m, k),
+                        [y0, y1, y2, y3],
+                    )
+                    .expect("q4k quad");
+                for (i, y) in ys.iter().enumerate() {
+                    let got = y.to_host_vec(stream).expect("read quad");
+                    assert!(
+                        got.iter()
+                            .zip(&single[i])
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "q4k quad tensor {i} k={k} m={m} differs from single"
+                    );
+                }
+                // Fused gate+up+silu+bf16 must match separate gate + up + act_bf16_pairs bit for bit.
+                let (_, gdev) = make_q4k(ROWS[1], k, &mut rng);
+                let (_, udev) = make_q4k(ROWS[1], k, &mut rng);
+                let mut gbuf = DeviceBuffer::<f32>::zeroed(stream, m * ROWS[1]).expect("g");
+                let mut ubuf = DeviceBuffer::<f32>::zeroed(stream, m * ROWS[1]).expect("u");
+                let mut want =
+                    DeviceBuffer::<f32>::zeroed(stream, m * ROWS[1] / 2).expect("want act");
+                let mut got =
+                    DeviceBuffer::<f32>::zeroed(stream, m * ROWS[1] / 2).expect("got act");
+                kernels
+                    .enqueue_q4k_w4a16(stream, &gdev, &xb, (m, k), &mut gbuf)
+                    .expect("g");
+                kernels
+                    .enqueue_q4k_w4a16(stream, &udev, &xb, (m, k), &mut ubuf)
+                    .expect("u");
+                kernels
+                    .enqueue_act_bf16_pairs(
+                        stream,
+                        (&gbuf, &ubuf),
+                        m * ROWS[1],
+                        crate::kquant::Act::SiluMul,
+                        gpu.unlabelled_sink(),
+                        &mut want,
+                    )
+                    .expect("act_bf16_pairs");
+                kernels
+                    .enqueue_q4k_w4a16_gate_up_act_bf16(
+                        stream,
+                        super::W4a16GateUpArgs {
+                            gate: &gdev,
+                            up: &udev,
+                            xb: &xb,
+                            m,
+                            k,
+                            act: crate::kquant::Act::SiluMul,
+                            fault: gpu.unlabelled_sink(),
+                            out: &mut got,
+                        },
+                    )
+                    .expect("fused q4k gate_up");
+                let want = want.to_host_vec(stream).expect("read want");
+                let got = got.to_host_vec(stream).expect("read got");
+                assert!(
+                    got.iter()
+                        .zip(&want)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "fused q4k gate_up_act_bf16 k={k} m={m} differs from separate"
+                );
             }
         }
     }

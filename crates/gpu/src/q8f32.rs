@@ -109,8 +109,12 @@ use crate::planes::{self, Format};
 use crate::tensor::{DeviceTensor, Window, WindowMut};
 use crate::upload::pack_planes;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::bf16x2::fma_bf16x2;
+use cuda_device::convert::cvt_bf16x2_f32;
 use cuda_device::float::add_rn_f32;
+use cuda_device::prmt::prmt;
 use cuda_device::vector::{F32x4, U32x4, as_vectors};
+use cuda_device::wmma::mma_m16n8k16_f32_bf16;
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
@@ -2727,6 +2731,186 @@ mod q8f32_kernels {
         }
     }
 
+    /// Decode two signed `i8` bytes from halfword `h` (`0` = bytes 0..1, `1` = bytes 2..3)
+    /// of `word` directly to BF16x2 scaled by `scale_bf` with zero `i2f`/`cvt` ops:
+    /// `(128 + lo) + (-128 if >=0 else -256)` is bit-exact for all 256 `i8` values `-128..=127`.
+    #[inline(always)]
+    fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
+        let p = prmt(word, 0, 0x4140 + 0x0202 * h);
+        let v = fma_bf16x2(
+            (p & 0x007f_007f) | 0x4300_4300,
+            0x3f80_3f80,
+            (p & 0x0080_0080) | 0xc300_c300,
+        );
+        fma_bf16x2(v, scale_bf, 0x8000_8000)
+    }
+
+    /// Q8_0 weights against `m` (`1..=16`) pre-packed BF16 activation columns `xb`
+    /// (`k` a multiple of 128) on the BF16 tensor cores, token-major (`y[c * n_rows + r]`):
+    /// 16 rows per 256-thread block, 8 warps split along K, coalesced `U32x4` loads across
+    /// `t = 0..4` (128 contiguous bytes per row per half-block) and zero-`i2f` BF16 dequant.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= n_rows * 8 * n_blk,
+            d.len() >= n_rows * n_blk,
+            xb.len() >= m * 16 * n_blk,
+            y.len() >= m * n_rows,
+            m >= 1,
+            m <= 16
+        )
+    )]
+    pub fn q8_0_w8a16(
+        qs: &[u32],
+        d: &[u16],
+        xb: &[f32],
+        n_rows: u32,
+        m: u32,
+        n_blk: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        const W8_ROWS: usize = 16;
+        const W8_PART: usize = 8 * 2 * 32 * 4;
+        static mut PART: SharedArray<f32, W8_PART> = SharedArray::UNINIT;
+
+        // SAFETY: PART is this block's own shared array of W8_PART floats.
+        let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
+        // SAFETY: u32 and f32 have identical size and alignment and every bit pattern is a u32.
+        let xb_u32 = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
+        let (Some(qv), Some(xv)) = (as_vectors::<U32x4>(qs), as_vectors::<U32x4>(xb_u32)) else {
+            return;
+        };
+        let (n_rows, m, n_blk) = (n_rows as usize, m as usize, n_blk as usize);
+        let row0 = thread::blockIdx_x() as usize * W8_ROWS;
+        let tid = thread::threadIdx_x() as usize;
+        let (w, lane) = (tid / 32, tid % 32);
+        let (g, t) = (lane >> 2, lane & 3);
+        let steps = n_blk / 4;
+        let col_vecs = 4 * n_blk;
+        let tiles = if m > 8 { 2 } else { 1 };
+        let (ra, rb) = (row0 + g, row0 + g + 8);
+        let ra = if ra < n_rows { ra } else { row0 };
+        let rb = if rb < n_rows { rb } else { row0 };
+        let (c0, c1) = (if g < m { g } else { 0 }, if g + 8 < m { g + 8 } else { 0 });
+        let (mut acc0, mut acc1) = ([0.0f32; 4], [0.0f32; 4]);
+
+        macro_rules! walk {
+            ($two:literal) => {{
+                let mut s = w;
+                while s < steps {
+                    let b = 4 * s + t;
+                    let (ia, ib) = (ra * n_blk + b, rb * n_blk + b);
+                    // SAFETY: ra, rb < n_rows and b < n_blk (n_blk a multiple of 4 checked by
+                    // host), so ia, ib < n_rows * n_blk <= d.len() by the launch contract.
+                    let (da, db) = unsafe {
+                        (
+                            half_bits_to_f32(*d.get_unchecked(ia)),
+                            half_bits_to_f32(*d.get_unchecked(ib)),
+                        )
+                    };
+                    let sa = cvt_bf16x2_f32(da, da);
+                    let sb = cvt_bf16x2_f32(db, db);
+                    macro_rules! half {
+                        ($h:literal) => {{
+                            // SAFETY: 2*ia + h, 2*ib + h < 2 * n_rows * n_blk <= qv.len() by the
+                            // launch contract.
+                            let (va, vb) = unsafe {
+                                (
+                                    qv.get_unchecked(2 * ia + $h).0,
+                                    qv.get_unchecked(2 * ib + $h).0,
+                                )
+                            };
+                            let column = |c: usize| {
+                                let at = c * col_vecs + 4 * b + 2 * $h;
+                                // SAFETY: c < m and 4*b + 2*h + 1 < 4*n_blk = col_vecs <= xv.len()
+                                // by the launch contract.
+                                unsafe { [xv.get_unchecked(at).0, xv.get_unchecked(at + 1).0] }
+                            };
+                            let x0 = column(c0);
+                            let x1 = if $two { column(c1) } else { x0 };
+                            macro_rules! prod {
+                                ($j:literal) => {{
+                                    const LO_W: usize = $j / 2;
+                                    const HI_W: usize = 2 + $j / 2;
+                                    const H: u32 = $j % 2;
+                                    let a = [
+                                        q8_pair_bf16(va[LO_W], H, sa),
+                                        q8_pair_bf16(vb[LO_W], H, sb),
+                                        q8_pair_bf16(va[HI_W], H, sa),
+                                        q8_pair_bf16(vb[HI_W], H, sb),
+                                    ];
+                                    // SAFETY: every lane of the warp executes this MMA with its
+                                    // matched weight and activation fragments.
+                                    acc0 = unsafe {
+                                        mma_m16n8k16_f32_bf16(acc0, a, [x0[0][$j], x0[1][$j]])
+                                    };
+                                    if $two {
+                                        // SAFETY: every lane of the warp executes the second
+                                        // column tile's MMA with its matched fragments.
+                                        acc1 = unsafe {
+                                            mma_m16n8k16_f32_bf16(acc1, a, [x1[0][$j], x1[1][$j]])
+                                        };
+                                    }
+                                }};
+                            }
+                            prod!(0);
+                            prod!(1);
+                            prod!(2);
+                            prod!(3);
+                        }};
+                    }
+                    half!(0);
+                    half!(1);
+                    s += 8;
+                }
+            }};
+        }
+        if tiles > 1 {
+            walk!(true);
+        } else {
+            walk!(false);
+        }
+        // SAFETY: PART holds W8_PART = 2048 floats; warp w, tile nt, lane and value index a
+        // distinct slot, one writer each.
+        unsafe {
+            let at = part.add((w * 2 * 32 + lane) * 4);
+            *at = acc0[0];
+            *at.add(1) = acc0[1];
+            *at.add(2) = acc0[2];
+            *at.add(3) = acc0[3];
+            if tiles > 1 {
+                let at = part.add(((w * 2 + 1) * 32 + lane) * 4);
+                *at = acc1[0];
+                *at.add(1) = acc1[1];
+                *at.add(2) = acc1[2];
+                *at.add(3) = acc1[3];
+            }
+        }
+        thread::sync_threads();
+        let (nt, i) = (tid >> 7, tid & 3);
+        let (fg, ft) = ((tid >> 4) & 7, (tid >> 2) & 3);
+        let (r, c) = (row0 + fg + 8 * (i >> 1), 8 * nt + 2 * ft + (i & 1));
+        if nt < tiles && c < m && r < n_rows {
+            let mut sum = 0.0f32;
+            let mut v = 0;
+            while v < 8 {
+                // SAFETY: (v * 2 + nt) * 128 + (tid & 127) < W8_PART, written before the barrier.
+                sum += unsafe { *part.add((v * 2 + nt) * 128 + (tid & 127)) };
+                v += 1;
+            }
+            // SAFETY: c < m and r < n_rows => c * n_rows + r < m * n_rows <= y.len(); this
+            // thread is the sole writer for cell (r, c).
+            unsafe { *y.get_unchecked_mut(c * n_rows + r) = sum };
+        }
+    }
+
     /// `y[r] = relu((W · x)[r])²` for a Q8_0 weight at one column, eight rows
     /// per 256-thread block: bit for bit `q8_0_gemv` followed by `elem::relu_sqr`.
     #[kernel]
@@ -4407,6 +4591,70 @@ impl Q8F32Kernels {
         ))?;
         self.module
             .q8_0_gemv_relu_sqr(stream, &prep, qs.buf(), d.buf(), x, n_rows, k, y)?;
+        Ok(())
+    }
+
+    /// Enqueue `y = W · xb` for a Q8_0 weight over `m` (`1..=16`) pre-packed BF16
+    /// activation columns `xb` (`k` a multiple of 128), token-major (`q8_0_w8a16`).
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_q8_0_w8a16(
+        &self,
+        stream: &CudaStream,
+        (qs, d): (&DeviceTensor<u32>, &DeviceTensor<u16>),
+        xb: &DeviceBuffer<f32>,
+        m: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_q8_0_w8a16";
+        crate::tensor::check_alignment::<U32x4, _>(what, "qs", qs.buf())?;
+        crate::tensor::check_alignment::<U32x4, _>(what, "xb", xb)?;
+        let rows = d.rows();
+        let n_blk = d.cols();
+        let k = n_blk * 32;
+        if rows == 0
+            || n_blk == 0
+            || !k.is_multiple_of(128)
+            || qs.rows() != rows
+            || qs.cols() != 8 * n_blk
+        {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "Q8_0 planes at K={k} (a multiple of 128) need {rows}x{} codes and \
+                     {rows}x{n_blk} scales; got {}x{}",
+                    8 * n_blk,
+                    qs.rows(),
+                    qs.cols()
+                ),
+            ));
+        }
+        if !(1..=16).contains(&m) || xb.len() < m * (k / 2) || y.len() < m * rows {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "1 <= m <= 16, xb >= {}, y >= {}; got m={m}, xb={}, y={}",
+                    m * (k / 2),
+                    m * rows,
+                    xb.len(),
+                    y.len()
+                ),
+            ));
+        }
+        let grid = launch_u32(what, "grid", rows.div_ceil(16))?;
+        let prep = self
+            .module
+            .prepare_q8_0_w8a16(LaunchConfig1D::new(grid, 256, 0))?;
+        self.module.q8_0_w8a16(
+            stream,
+            &prep,
+            qs.buf(),
+            d.buf(),
+            xb,
+            launch_u32(what, "n_rows", rows)?,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_blk", n_blk)?,
+            y,
+        )?;
         Ok(())
     }
 
@@ -6280,5 +6528,84 @@ mod tests {
             failures.first()
         );
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    /// The zero-`i2f` BF16 bit-trick `((b & 0x7f) | 0x4300) + ((b & 0x80) | 0xc300)`
+    /// produces the exact BF16 representation of `b as i8 as f32` for all 256 byte values.
+    #[test]
+    fn q8_bf16_bit_trick_is_exact_for_all_256_i8_values() {
+        for b in 0u16..=255 {
+            let a = f32::from_bits(u32::from((b & 0x7f) | 0x4300) << 16);
+            let c = f32::from_bits(u32::from((b & 0x80) | 0xc300) << 16);
+            let got = a + c;
+            let want = f32::from(b as u8 as i8);
+            assert_eq!(got.to_bits(), want.to_bits(), "byte {b:#04x}");
+            assert_eq!(got.to_bits() & 0xffff, 0, "byte {b:#04x} exact in bf16");
+        }
+    }
+
+    /// `q8_0_w8a16` matches the f64 dequantized Q8_0 reference over BF16 columns
+    /// across multiple row counts, widths and column counts (`1..=16`).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_q8_0_w8a16_is_the_f64_product_of_the_bf16_columns() {
+        let gpu = crate::Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let mut rng = crate::test_gguf::Rng(0x8816_b001);
+        let bf16 = |v: f32| {
+            let b = v.to_bits();
+            f32::from_bits(b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000)
+        };
+        for (rows, k) in [(250, 6656), (37, 256), (16, 512)] {
+            let n_blk = k / 32;
+            let mut qs_h = vec![0u32; rows * 8 * n_blk];
+            let mut d_h = vec![0u16; rows * n_blk];
+            for w in &mut qs_h {
+                *w = (rng.below(256) as u32)
+                    | ((rng.below(256) as u32) << 8)
+                    | ((rng.below(256) as u32) << 16)
+                    | ((rng.below(256) as u32) << 24);
+            }
+            for s in &mut d_h {
+                *s = crate::flash::f32_to_f16_bits(rng.uni(0.01, 0.25));
+            }
+            let qs = crate::DeviceTensor::upload(stream, &qs_h, rows, 8 * n_blk).expect("qs");
+            let d = crate::DeviceTensor::upload(stream, &d_h, rows, n_blk).expect("d");
+            for m in [1, 2, 8, 9, 13, 16] {
+                let x: Vec<f32> = (0..m * k).map(|_| rng.uni(-3.0, 3.0)).collect();
+                let xd = DeviceBuffer::from_host(stream, &x).expect("x");
+                let mut xb = DeviceBuffer::<f32>::zeroed(stream, m * k / 2).expect("xb");
+                gpu.elem()
+                    .enqueue_to_bf16_pairs(stream, &xd, m * k, gpu.unlabelled_sink(), &mut xb)
+                    .expect("to_bf16_pairs");
+                let mut y = DeviceBuffer::from_host(stream, &vec![f32::NAN; m * rows]).expect("y");
+                gpu.q8f32()
+                    .enqueue_q8_0_w8a16(stream, (&qs, &d), &xb, m, &mut y)
+                    .expect("q8_0_w8a16");
+                let y = y.to_host_vec(stream).expect("read y");
+                let (mut err, mut norm) = (0.0f64, 0.0f64);
+                for (c, col) in x.chunks_exact(k).enumerate() {
+                    for r in 0..rows {
+                        let mut want = 0.0f64;
+                        for b in 0..n_blk {
+                            let sc = f64::from(gguf::quant::half_to_f32(d_h[r * n_blk + b]));
+                            for wi in 0..8 {
+                                let word = qs_h[(r * n_blk + b) * 8 + wi];
+                                for bi in 0..4 {
+                                    let q = ((word >> (8 * bi)) as u8 as i8) as f64;
+                                    let idx = b * 32 + wi * 4 + bi;
+                                    want += (q * sc) * f64::from(bf16(col[idx]));
+                                }
+                            }
+                        }
+                        err += (f64::from(y[c * rows + r]) - want).powi(2);
+                        norm += want * want;
+                    }
+                }
+                let rel = (err / norm).sqrt();
+                println!("q8_0_w8a16 {rows}x{k} m={m}: rel_rms {rel:.3e}");
+                assert!(rel <= 4e-3, "{rows}x{k} m={m}: rel_rms {rel:.3e}");
+            }
+        }
     }
 }

@@ -1,0 +1,23 @@
+# Glimmer 1.5 30B DFlash-2 verify + draft throughput A/B on RTX 5090 (sm_120a): NVFP4 and Q4_K targets.
+# Changes on this branch: fused gated_join_rms_bf16 (hoisted F32x4), fused attn_out_gate_sigmoid_bf16,
+# row-major nvfp4_w4a16_rm / q4k_w4a16_rm (deleting token_major), fused nvfp4_w4a16_gate_up_act_bf16 and
+# q4k_w4a16_gate_up_act_bf16, group-split FP32-scale q4k_w4a16/quad, and coalesced zero-i2f q8_0_w8a16
+# for Q8_0 draft projections & NVFP4 draft conv_proj.
+# Derived from pre-lease dev runs on RTX 5090 (code n=256): NVFP4+NVFP4 T_round 14.55 -> ~13.5 ms
+# (+7..8 % drafted tok/s vs 0.4.10's 242.3 and muse-inference's 238.5); Q4_K+NVFP4 ~162.6 -> ~250+ tok/s
+# (+50..65 %, exceeding muse-inference INT4 247.6); Q4_K+Q8_0 ~140 -> ~235+ tok/s (+65..75 %).
+kind: profile
+question: what drafted tok/s and round time do the fused Glimmer 1.5 verify and draft kernels achieve across
+  prose, code, and agentic prompts (n=512) on RTX 5090 against 0.4.10 and muse-inference?
+term: NVFP4+NVFP4 served drafted round time at the code prompt (gate_glimmer_dflash T_round), n=512,
+  RTX 5090 sm_120a (with NVFP4+NVFP4, Q4_K+NVFP4, and Q4_K+Q8_0 prose/code/agentic arms measured in the
+  same lease beside 0.4.10)
+unit: ms
+predict: 12.8..14.0
+condition: machine-wide lease held via tools/ref/lease-hold.sh --card docs/cards/glimmer-perf-5090.card,
+  TIMING_GPU empty before and after (witness pre/post), binaries built before the lease, 2 runs per cell
+  across /tmp/g5b-prompts/{prose,code,agentic}.ids at n=512 comparing new vs 0.4.10 gate_glimmer_dflash
+decide-in: accept the Glimmer 1.5 verify/draft speedup on RTX 5090, record the lease-verified 3-prompt
+  tables for NVFP4+NVFP4, Q4_K+NVFP4, and Q4_K+Q8_0 against 0.4.10 and muse-inference, and proceed to release
+decide-below: verify tau, argmax parity (64/64) and served_near_twin cosine before recording the faster round time
+decide-above: inspect nsys draft vs verify kernel split to identify which launch regressed past 14.0 ms
