@@ -812,7 +812,7 @@ impl Tiered for MistralLarge4 {
     /// The DSpark draft's card bytes beside the target `split` ([`spark_bytes`] over
     /// `$BLOOMERY_DSPARK_MODEL`'s header), which every plan of the run reserves on the draft's
     /// card.
-    fn dspark_bytes(split: &Split) -> Result<DraftCardBytes, GateError> {
+    fn dspark_bytes(_path: &Path, split: &Split) -> Result<DraftCardBytes, GateError> {
         spark_bytes(&SparkFile::read()?.split, split)
     }
 

@@ -268,6 +268,8 @@ fn folder_hparams(dir: &Path) -> Result<Hparams, GateError> {
 
 const WHAT: &str = "dflash2";
 const HEAD_SCRATCH: u64 = 64 << 20;
+// Generous slack for CUDA graph nodes & tap buffer (5 layers * 4096 * 2048 * 4 B ≈ 160 MiB).
+const TAP_SLACK: u64 = 256 << 20;
 
 /// Card bytes a plan should reserve for a DFlash2 draft beside a target model
 /// whose head is read in place.
@@ -287,9 +289,29 @@ pub fn reserve(draft: &Split, hp: &Hparams, target_is_dir: bool) -> Result<u64, 
     let layers = Layers::dflash2_card_bytes_for(hp, hp.window, !target_is_dir)?;
     let working =
         DsparkBody::<Layers>::working_bytes(&dflash2::shape(hp), hp.n_embd, target_is_dir);
-    // Include generous slack for CUDA graph nodes & tap buffer (5 layers * 4096 * 2048 * 4 B ≈ 160 MiB).
-    let tap_slack: u64 = 256 << 20;
-    Ok(layers + weights + working + HEAD_SCRATCH + tap_slack)
+    Ok(layers + weights + working + HEAD_SCRATCH + TAP_SLACK)
+}
+
+/// Card bytes a plan should reserve for a DFlash2 draft at `path` (either a GGUF file or an NVFP4
+/// assistant folder) beside a target model whose head is read in place, together with its header.
+pub fn reserve_path(path: &Path, target_is_dir: bool) -> Result<(Hparams, u64), GateError> {
+    let (draft, hp) = DraftFile::open(path)?;
+    let bytes = match &draft {
+        DraftFile::Gguf(split) => reserve(split, &hp, target_is_dir)?,
+        DraftFile::Folder(_) => {
+            let q8 = |rows: usize, k: usize| (rows * (k + k / 16)) as u64;
+            let (h, vocab, rank) = (hp.n_embd, hp.n_vocab, hp.selector.rank);
+            let weights = Nv4Rows::bytes_at(h, hp.fc_in())
+                + 2 * (h * 4) as u64
+                + q8(rank, h)
+                + 2 * q8(vocab, rank);
+            let layers = Layers::dflash2_nv4_card_bytes(&hp, hp.window, !target_is_dir)?;
+            let working =
+                DsparkBody::<Layers>::working_bytes(&dflash2::shape(&hp), hp.n_embd, target_is_dir);
+            layers + weights + working + HEAD_SCRATCH + TAP_SLACK
+        }
+    };
+    Ok((hp, bytes))
 }
 
 /// Open a DFlash2 draft on the same card as target `m` (`target_path` is either

@@ -12,7 +12,9 @@ use bloomery_gpu::folder::Model;
 use bloomery_gpu::gemm::Gemm32Kernels;
 use bloomery_gpu::head::Head;
 use bloomery_gpu::host::swap::Residency;
-use bloomery_gpu::model::{ChainBody, NoHost, Rollback, StepMode, refuse_scratch_past, stage_run};
+use bloomery_gpu::model::{
+    ChainBody, NoHost, Rollback, Slots, StepMode, refuse_scratch_past, stage_run,
+};
 use bloomery_gpu::pass_call::CallStores;
 use bloomery_gpu::q38::Q38Kernels;
 use bloomery_gpu::rope_table::{RopeRows, RopeSpec, RopeTable};
@@ -642,6 +644,34 @@ impl Rollback for GlimmerBody {
         }
         self.held = held;
         Ok(())
+    }
+}
+
+/// The body holds one sequence: its layers' planes and rings are one context's. The serve seats'
+/// draft owners ([`Slots`]) select and count slots of every body; here slot 0 is the only one, so
+/// a select of it is a no-op and a second resident sequence is refused by name.
+impl Slots for GlimmerBody {
+    type Seq = ();
+
+    /// Refused by name: a second resident sequence is never made. The seat refuses `--parallel`
+    /// above one before any plan.
+    fn new_seq(&mut self, _gpu: &Gpu) -> Result<(), GpuError> {
+        Err(shape(
+            "the glimmer body holds one sequence: no second resident sequence is made",
+        ))
+    }
+
+    /// Refused by name: no sequence is ever parked ([`Slots::new_seq`]), so there is nothing to
+    /// exchange.
+    fn swap_seq(&mut self, _gpu: &Gpu, _seq: &mut ()) -> Result<(), GpuError> {
+        Err(shape(
+            "the glimmer body holds one sequence: nothing to exchange",
+        ))
+    }
+
+    /// The one sequence's stores.
+    fn seq_bytes(&self) -> usize {
+        self.store_bytes()
     }
 }
 
