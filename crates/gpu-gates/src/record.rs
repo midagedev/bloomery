@@ -3808,7 +3808,12 @@ pub static BLOOMERY_SERVE_HYBRID: &[&Kind] = kinds![
     groups::fetch::FETCH,
     groups::fetch::SET,
     groups::hybrid::GROUP,
-    &[&LOAD_HYBRID, &LOAD_DRAFT_HYBRID, &LISTENING_HYBRID],
+    &[
+        &LOAD_HYBRID,
+        &LOAD_DRAFT_HYBRID,
+        &LOAD_DRAFT,
+        &LISTENING_HYBRID
+    ],
     groups::drafted::PROMPT,
     groups::drafted::WIDTH,
     groups::host_tier::ARENA,

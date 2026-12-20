@@ -413,13 +413,23 @@ pub trait Tiered: Seat + Sized + 'static {
         Ok(place.machine(draft, tier_batch)?(layers))
     }
 
-    /// The DSpark draft's card bytes beside the target `split`, from the two files' headers
+    /// The DSpark draft's card bytes beside the target `path`/`split`, from the two files' headers
     /// (`$BLOOMERY_DSPARK_MODEL` names the draft's): what the plan of every placement reserves on
     /// the draft's card before it fits the context, so the draft loads into room the plan left
     /// ([`Tiered::machine`]). A seat that serves the DSpark draft ([`Tiered::DRAFTS`]) overrides
     /// it; the default refuses by name.
-    fn dspark_bytes(_split: &Split) -> Result<DraftCardBytes, GateError> {
+    fn dspark_bytes(_path: &Path, _split: &Split) -> Result<DraftCardBytes, GateError> {
         Err(format!("the {} seat serves no DSpark draft", Self::FAMILY).into())
+    }
+
+    /// The seat of the DSpark draft of card bytes `spark` on `place`'s plan: by default on the
+    /// card the common placement rule names ([`draft_seat`]). A seat whose draft reads the
+    /// target's output head in place on the stage card overrides this to reserve on card 0.
+    fn draft_seat(
+        place: Place,
+        spark: Option<&DraftCardBytes>,
+    ) -> Result<Option<DraftSeat>, GateError> {
+        draft_seat(place, spark)
     }
 
     /// The family's input to the common unset rule ([`Place::choose`]): the tier cards its body
@@ -664,7 +674,7 @@ fn tier_experts<S: Tiered>(
     ctx: Option<usize>,
     spark: Option<&DraftCardBytes>,
 ) -> Result<u64, GateError> {
-    let draft = draft_seat(offer, spark)?;
+    let draft = S::draft_seat(offer, spark)?;
     let machine = S::machine(
         offer,
         S::tier_batch(offer, inputs)?,
@@ -918,7 +928,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         Some(Drafting {
             word: Draft::Dspark,
             ..
-        }) => Some(S::dspark_bytes(&split)?),
+        }) => Some(S::dspark_bytes(&path, &split)?),
         _ => None,
     };
     // The common unset rule, once, on one census reading.
@@ -963,7 +973,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     let mut machine = S::machine(
         place,
         tier_batch,
-        draft_seat(place, spark.as_ref())?,
+        S::draft_seat(place, spark.as_ref())?,
         inputs.model.layers,
     )?;
     beside::reserve_on(
@@ -1165,7 +1175,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         let mut m = S::machine(
             place,
             tier_batch,
-            draft_seat(place, spark.as_ref())?,
+            S::draft_seat(place, spark.as_ref())?,
             inputs.model.layers,
         )?;
         beside::reserve_on(

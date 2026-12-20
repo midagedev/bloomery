@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-27 rows, 594 cells: 257 yes, 166 n/a, 171 no.
+27 rows, 594 cells: 260 yes, 165 n/a, 169 no.
 
 ## How to read it
 
@@ -49,73 +49,73 @@ table without reading a model.
 | Mistral 5 Nano (`--model mistral5`) | yes | yes | no [19] | yes | yes | yes | yes | no [20] | yes | n/a [21] | no [22] | no [23] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
 | Amazon Ergo (`--model ergo`) | yes | yes | no [13] | no [2] | no [24] | no [6] | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
-| Muse Glimmer 1.5 30B (`--model glimmer`) | no [25] | no [25] | no [25] | no [26] | n/a [27] | n/a [28] | yes | no [29] | n/a [1] | no [30] | no [8] | n/a [11] |
-| DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | n/a [31] | n/a [31] | n/a [31] | n/a [31] | n/a [31] | n/a [31] | n/a [32] | n/a [31] | n/a [33] | no [7] | no [8] | n/a [11] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | n/a [34] | n/a [34] | n/a [34] | n/a [34] | n/a [34] | n/a [34] | no [35] | n/a [34] | yes | no [36] | yes [37] | no [38] |
-| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | n/a [34] | n/a [34] | n/a [34] | n/a [34] | n/a [34] | n/a [34] | no [35] | n/a [34] | yes | no [36] | yes | no [38] |
-| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | n/a [34] | n/a [34] | n/a [34] | n/a [34] | n/a [34] | n/a [34] | no [35] | n/a [34] | n/a [1] | no [36] | yes | no [38] |
+| Muse Glimmer 1.5 30B (`--model glimmer`) | no [25] | no [26] | no [27] | no [28] | n/a [29] | n/a [30] | yes | no [31] | n/a [1] | yes | yes | yes |
+| DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | n/a [32] | n/a [32] | n/a [32] | n/a [32] | n/a [32] | n/a [32] | n/a [33] | n/a [32] | n/a [34] | no [7] | no [8] | n/a [11] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | n/a [35] | n/a [35] | n/a [35] | n/a [35] | n/a [35] | n/a [35] | no [36] | n/a [35] | yes | no [37] | yes [38] | no [39] |
+| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | n/a [35] | n/a [35] | n/a [35] | n/a [35] | n/a [35] | n/a [35] | no [36] | n/a [35] | yes | no [37] | yes | no [39] |
+| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | n/a [35] | n/a [35] | n/a [35] | n/a [35] | n/a [35] | n/a [35] | no [36] | n/a [35] | n/a [1] | no [37] | yes | no [39] |
 
 ### Cache and state
 
 | Model | Prompt cache | Checkpoints | Slot files | Cache files | Prefix cut | K/V give-back |
 |---|---|---|---|---|---|---|
-| DeepSeek-V4.1-Flash (`--model ds41`) | yes | no [39] | yes | yes | yes | no [40] |
-| Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`) | no [41] | n/a [42] | no [43] | no [44] | yes | n/a [45] |
-| Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`) | no [41] | yes | no [43] | no [44] | yes | n/a [45] |
-| Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`) | yes | yes | yes | yes | yes | no [40] |
-| GLM-5.3-Flash (`--model glm`) | yes | yes | no [43] | no [44] | yes | n/a [45] |
-| MiMo-V2.6-Flash (`--model mimo2`) | yes | no [46] | no [43] | no [44] | yes | n/a [45] |
-| Solar-Open2-250B (`--model solar2`) | no [47] | yes | no [43] | no [44] | yes | n/a [45] |
-| MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`) | yes | n/a [48] | no [43] | no [44] | yes | n/a [45] |
-| Nemotron 3 Nano 4B (`--model nemotron`) | no [41] | yes | no [43] | no [44] | yes | n/a [45] |
-| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`) | no [41] | yes | no [43] | no [44] | yes | n/a [45] |
+| DeepSeek-V4.1-Flash (`--model ds41`) | yes | no [40] | yes | yes | yes | no [41] |
+| Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`) | no [42] | n/a [43] | no [44] | no [45] | yes | n/a [46] |
+| Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`) | no [42] | yes | no [44] | no [45] | yes | n/a [46] |
+| Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`) | yes | yes | yes | yes | yes | no [41] |
+| GLM-5.3-Flash (`--model glm`) | yes | yes | no [44] | no [45] | yes | n/a [46] |
+| MiMo-V2.6-Flash (`--model mimo2`) | yes | no [47] | no [44] | no [45] | yes | n/a [46] |
+| Solar-Open2-250B (`--model solar2`) | no [48] | yes | no [44] | no [45] | yes | n/a [46] |
+| MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`) | yes | n/a [49] | no [44] | no [45] | yes | n/a [46] |
+| Nemotron 3 Nano 4B (`--model nemotron`) | no [42] | yes | no [44] | no [45] | yes | n/a [46] |
+| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`) | no [42] | yes | no [44] | no [45] | yes | n/a [46] |
 | EmbeddingGemma 2, EmbeddingGemma v1 (`--embd-model`) | n/a [17] | n/a [17] | n/a [17] | n/a [17] | n/a [17] | n/a [17] |
 | Nemotron 3.5 Decision 8B (`--model decide`) | n/a [17] | n/a [17] | n/a [17] | n/a [17] | n/a [17] | n/a [17] |
-| Raon-1-mini-preview (`--model raon1`) | no [41] | yes | no [43] | no [44] | yes | n/a [45] |
-| Kimi K3.1 Pro, Kimi K3 (`--model kimik3`) | no [47] | yes | no [43] | no [44] | yes | no [40] |
-| Muse Spark Open 816B-A42B (`--model musespark`) | yes | n/a [49] | no [43] | no [44] | yes | n/a [45] |
-| K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | no [47] | no [50] | no [43] | no [44] | yes | n/a [45] |
-| Mistral Large 4 (`--model mistrallarge4`) | yes | n/a [51] | yes | yes | yes | n/a [45] |
-| Hy4-Flash (`--model hy4`) | no [47] | yes | no [43] | no [44] | yes | no [40] |
-| ERNIE 5.5 Flash Preview (`--model ernie55`) | no [47] | yes | no [43] | no [44] | yes | n/a [45] |
-| Mistral 5 Nano (`--model mistral5`) | yes | yes | yes | yes | yes | n/a [45] |
-| Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [41] | yes | no [43] | no [44] | yes | yes |
-| Amazon Ergo (`--model ergo`) | no [41] | no [52] | no [43] | no [44] | yes | n/a [45] |
-| Muse Glimmer 1.5 30B (`--model glimmer`) | no [41] | no [52] | no [43] | no [44] | yes | n/a [45] |
-| DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [53] | n/a [54] | no [55] | no [55] | yes | n/a [56] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [57] |
-| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [57] |
-| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [57] |
+| Raon-1-mini-preview (`--model raon1`) | no [42] | yes | no [44] | no [45] | yes | n/a [46] |
+| Kimi K3.1 Pro, Kimi K3 (`--model kimik3`) | no [48] | yes | no [44] | no [45] | yes | no [41] |
+| Muse Spark Open 816B-A42B (`--model musespark`) | yes | n/a [50] | no [44] | no [45] | yes | n/a [46] |
+| K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | no [48] | no [51] | no [44] | no [45] | yes | n/a [46] |
+| Mistral Large 4 (`--model mistrallarge4`) | yes | n/a [52] | yes | yes | yes | n/a [46] |
+| Hy4-Flash (`--model hy4`) | no [48] | yes | no [44] | no [45] | yes | no [41] |
+| ERNIE 5.5 Flash Preview (`--model ernie55`) | no [48] | yes | no [44] | no [45] | yes | n/a [46] |
+| Mistral 5 Nano (`--model mistral5`) | yes | yes | yes | yes | yes | n/a [46] |
+| Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [42] | yes | no [44] | no [45] | yes | yes |
+| Amazon Ergo (`--model ergo`) | no [42] | no [53] | no [44] | no [45] | yes | n/a [46] |
+| Muse Glimmer 1.5 30B (`--model glimmer`) | no [54] | no [55] | no [56] | no [57] | yes | n/a [46] |
+| DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [58] | n/a [59] | no [60] | no [60] | yes | n/a [61] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [62] |
+| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [62] |
+| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [62] |
 
 ### Requests
 
 | Model | Tool calls | Images |
 |---|---|---|
 | DeepSeek-V4.1-Flash (`--model ds41`) | yes | yes |
-| Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`) | yes | n/a [58] |
+| Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`) | yes | n/a [63] |
 | Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`) | yes | yes |
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`) | yes | yes |
 | GLM-5.3-Flash (`--model glm`) | yes | yes |
-| MiMo-V2.6-Flash (`--model mimo2`) | yes | n/a [59] |
-| Solar-Open2-250B (`--model solar2`) | yes | n/a [59] |
-| MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`) | yes | n/a [59] |
-| Nemotron 3 Nano 4B (`--model nemotron`) | yes | n/a [59] |
-| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`) | yes | no [60] |
+| MiMo-V2.6-Flash (`--model mimo2`) | yes | n/a [64] |
+| Solar-Open2-250B (`--model solar2`) | yes | n/a [64] |
+| MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`) | yes | n/a [64] |
+| Nemotron 3 Nano 4B (`--model nemotron`) | yes | n/a [64] |
+| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`) | yes | no [65] |
 | EmbeddingGemma 2, EmbeddingGemma v1 (`--embd-model`) | n/a [17] | yes |
-| Nemotron 3.5 Decision 8B (`--model decide`) | n/a [17] | n/a [61] |
-| Raon-1-mini-preview (`--model raon1`) | yes | n/a [59] |
-| Kimi K3.1 Pro, Kimi K3 (`--model kimik3`) | yes | n/a [59] |
-| Muse Spark Open 816B-A42B (`--model musespark`) | yes | n/a [59] |
-| K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | n/a [59] |
+| Nemotron 3.5 Decision 8B (`--model decide`) | n/a [17] | n/a [66] |
+| Raon-1-mini-preview (`--model raon1`) | yes | n/a [64] |
+| Kimi K3.1 Pro, Kimi K3 (`--model kimik3`) | yes | n/a [64] |
+| Muse Spark Open 816B-A42B (`--model musespark`) | yes | n/a [64] |
+| K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | n/a [64] |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | yes |
 | Hy4-Flash (`--model hy4`) | yes | yes |
-| ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | n/a [59] |
+| ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | n/a [64] |
 | Mistral 5 Nano (`--model mistral5`) | yes | yes |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes |
-| Amazon Ergo (`--model ergo`) | yes | n/a [59] |
-| Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [62] |
-| DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | yes | n/a [59] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | no [63] |
+| Amazon Ergo (`--model ergo`) | yes | n/a [64] |
+| Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [67] |
+| DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | yes | n/a [64] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | no [68] |
 | Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | yes |
 | Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | yes |
 
@@ -123,33 +123,33 @@ table without reading a model.
 
 | Model | Parallel slots | K/V share between slots |
 |---|---|---|
-| DeepSeek-V4.1-Flash (`--model ds41`) | yes | no [64] |
-| Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`) | yes | no [64] |
-| Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`) | yes | no [64] |
+| DeepSeek-V4.1-Flash (`--model ds41`) | yes | no [69] |
+| Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`) | yes | no [69] |
+| Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`) | yes | no [69] |
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`) | yes | yes |
-| GLM-5.3-Flash (`--model glm`) | yes | no [64] |
-| MiMo-V2.6-Flash (`--model mimo2`) | yes | no [64] |
-| Solar-Open2-250B (`--model solar2`) | no [65] | n/a [66] |
-| MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`) | yes | no [64] |
-| Nemotron 3 Nano 4B (`--model nemotron`) | no [67] | n/a [66] |
-| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`) | no [67] | n/a [66] |
+| GLM-5.3-Flash (`--model glm`) | yes | no [69] |
+| MiMo-V2.6-Flash (`--model mimo2`) | yes | no [69] |
+| Solar-Open2-250B (`--model solar2`) | no [70] | n/a [71] |
+| MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`) | yes | no [69] |
+| Nemotron 3 Nano 4B (`--model nemotron`) | no [72] | n/a [71] |
+| Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`) | no [72] | n/a [71] |
 | EmbeddingGemma 2, EmbeddingGemma v1 (`--embd-model`) | n/a [17] | n/a [17] |
 | Nemotron 3.5 Decision 8B (`--model decide`) | n/a [17] | n/a [17] |
-| Raon-1-mini-preview (`--model raon1`) | no [68] | n/a [66] |
-| Kimi K3.1 Pro, Kimi K3 (`--model kimik3`) | no [69] | n/a [66] |
-| Muse Spark Open 816B-A42B (`--model musespark`) | no [70] | n/a [66] |
-| K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | no [64] |
-| Mistral Large 4 (`--model mistrallarge4`) | yes | no [64] |
-| Hy4-Flash (`--model hy4`) | yes | no [64] |
-| ERNIE 5.5 Flash Preview (`--model ernie55`) | no [71] | n/a [66] |
-| Mistral 5 Nano (`--model mistral5`) | no [72] | n/a [66] |
-| Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [73] | n/a [66] |
-| Amazon Ergo (`--model ergo`) | no [74] | n/a [66] |
-| Muse Glimmer 1.5 30B (`--model glimmer`) | no [74] | n/a [66] |
-| DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [75] | n/a [66] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | no [76] |
-| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | no [76] |
-| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | no [76] |
+| Raon-1-mini-preview (`--model raon1`) | no [73] | n/a [71] |
+| Kimi K3.1 Pro, Kimi K3 (`--model kimik3`) | no [74] | n/a [71] |
+| Muse Spark Open 816B-A42B (`--model musespark`) | no [75] | n/a [71] |
+| K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | no [69] |
+| Mistral Large 4 (`--model mistrallarge4`) | yes | no [69] |
+| Hy4-Flash (`--model hy4`) | yes | no [69] |
+| ERNIE 5.5 Flash Preview (`--model ernie55`) | no [76] | n/a [71] |
+| Mistral 5 Nano (`--model mistral5`) | no [77] | n/a [71] |
+| Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [78] | n/a [71] |
+| Amazon Ergo (`--model ergo`) | no [79] | n/a [71] |
+| Muse Glimmer 1.5 30B (`--model glimmer`) | no [80] | n/a [71] |
+| DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [81] | n/a [71] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | no [82] |
+| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | no [82] |
+| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | no [82] |
 
 Why a model holds one slot, as its own refusal says it:
 
@@ -206,33 +206,33 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 
 ## What is missing, by model
 
-- **DeepSeek-V4.1-Flash (`--model ds41`)**, 3 missing: Checkpoints [39], K/V share between slots [64], K/V give-back [40]
-- **Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`)**, 8 missing: Expert stream [2], Residency [3], K/V floor [4], Prompt cache [41], Slot files [43], Cache files [44], K/V share between slots [64], Draft under sampling [5]
-- **Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`)**, 5 missing: K/V floor [4], Prompt cache [41], Slot files [43], Cache files [44], K/V share between slots [64]
-- **Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`)**, 1 missing: K/V give-back [40]
-- **GLM-5.3-Flash (`--model glm`)**, 8 missing: Expert stream [2], Prompt stream [6], Block draft [7], Lookup draft [8], K/V floor [4], Slot files [43], Cache files [44], K/V share between slots [64]
-- **MiMo-V2.6-Flash (`--model mimo2`)**, 11 missing: NVMe tier [9], Expert stream [2], Prompt stream [6], Checkpoints [46], MTP draft [10], Block draft [7], Lookup draft [8], K/V floor [4], Slot files [43], Cache files [44], K/V share between slots [64]
-- **Solar-Open2-250B (`--model solar2`)**, 9 missing: Expert stream [2], Prompt stream [6], Block draft [7], Lookup draft [8], Parallel slots [65], K/V floor [4], Prompt cache [47], Slot files [43], Cache files [44]
-- **MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`)**, 6 missing: Block draft [7], Lookup draft [8], K/V floor [4], Slot files [43], Cache files [44], K/V share between slots [64]
-- **Nemotron 3 Nano 4B (`--model nemotron`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [67], Prompt cache [41], Slot files [43], Cache files [44]
-- **Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`)**, 12 missing: Spark node [13], Expert stream [2], Residency [14], Prompt stream [6], Block draft [7], Lookup draft [8], Parallel slots [67], K/V floor [4], Images [60], Prompt cache [41], Slot files [43], Cache files [44]
+- **DeepSeek-V4.1-Flash (`--model ds41`)**, 3 missing: Checkpoints [40], K/V share between slots [69], K/V give-back [41]
+- **Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`)**, 8 missing: Expert stream [2], Residency [3], K/V floor [4], Prompt cache [42], Slot files [44], Cache files [45], K/V share between slots [69], Draft under sampling [5]
+- **Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`)**, 5 missing: K/V floor [4], Prompt cache [42], Slot files [44], Cache files [45], K/V share between slots [69]
+- **Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`)**, 1 missing: K/V give-back [41]
+- **GLM-5.3-Flash (`--model glm`)**, 8 missing: Expert stream [2], Prompt stream [6], Block draft [7], Lookup draft [8], K/V floor [4], Slot files [44], Cache files [45], K/V share between slots [69]
+- **MiMo-V2.6-Flash (`--model mimo2`)**, 11 missing: NVMe tier [9], Expert stream [2], Prompt stream [6], Checkpoints [47], MTP draft [10], Block draft [7], Lookup draft [8], K/V floor [4], Slot files [44], Cache files [45], K/V share between slots [69]
+- **Solar-Open2-250B (`--model solar2`)**, 9 missing: Expert stream [2], Prompt stream [6], Block draft [7], Lookup draft [8], Parallel slots [70], K/V floor [4], Prompt cache [48], Slot files [44], Cache files [45]
+- **MiniMax-M3.1-Flash, MiniMax-M3 (`--model minimaxm3`)**, 6 missing: Block draft [7], Lookup draft [8], K/V floor [4], Slot files [44], Cache files [45], K/V share between slots [69]
+- **Nemotron 3 Nano 4B (`--model nemotron`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [72], Prompt cache [42], Slot files [44], Cache files [45]
+- **Nemotron-3.5-Lightning 30B-A3B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-Labs-Cascade-3-30B-A3B (`--model nemotron`)**, 12 missing: Spark node [13], Expert stream [2], Residency [14], Prompt stream [6], Block draft [7], Lookup draft [8], Parallel slots [72], K/V floor [4], Images [65], Prompt cache [42], Slot files [44], Cache files [45]
 - **EmbeddingGemma 2, EmbeddingGemma v1 (`--embd-model`)**: nothing missing.
 - **Nemotron 3.5 Decision 8B (`--model decide`)**: nothing missing.
-- **Raon-1-mini-preview (`--model raon1`)**, 5 missing: Lookup draft [8], Parallel slots [68], Prompt cache [41], Slot files [43], Cache files [44]
-- **Kimi K3.1 Pro, Kimi K3 (`--model kimik3`)**, 9 missing: Expert stream [2], Prompt stream [6], Block draft [7], Lookup draft [8], Parallel slots [69], Prompt cache [47], Slot files [43], Cache files [44], K/V give-back [40]
-- **Muse Spark Open 816B-A42B (`--model musespark`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [70], K/V floor [4], Slot files [43], Cache files [44]
-- **K-EXAONE-2.0-750B-A37B, Flint (`--model flint`)**, 10 missing: Expert stream [2], Prompt stream [6], Checkpoints [50], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [47], Slot files [43], Cache files [44], K/V share between slots [64]
-- **Mistral Large 4 (`--model mistrallarge4`)**, 2 missing: K/V floor [4], K/V share between slots [64]
-- **Hy4-Flash (`--model hy4`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], Prompt cache [47], Slot files [43], Cache files [44], K/V share between slots [64], K/V give-back [40]
-- **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], Parallel slots [71], K/V floor [4], Prompt cache [47], Slot files [43], Cache files [44]
-- **Mistral 5 Nano (`--model mistral5`)**, 5 missing: Spark node [19], Lookup draft [22], Parallel slots [72], K/V floor [20], Draft under sampling [23]
-- **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Parallel slots [73], Prompt cache [41], Slot files [43], Cache files [44]
-- **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [2], Residency [24], Prompt stream [6], Checkpoints [52], Block draft [7], Lookup draft [8], Parallel slots [74], K/V floor [4], Prompt cache [41], Slot files [43], Cache files [44]
-- **Muse Glimmer 1.5 30B (`--model glimmer`)**, 13 missing: Host tier [25], NVMe tier [25], Spark node [25], Expert stream [26], Checkpoints [52], Block draft [30], Lookup draft [8], Parallel slots [74], K/V floor [29], Images [62], Prompt cache [41], Slot files [43], Cache files [44]
-- **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [75], Prompt cache [53], Slot files [55], Cache files [55]
-- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [36], Context fit [35], Images [63], K/V share between slots [76], Draft under sampling [38]
-- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 4 missing: Block draft [36], Context fit [35], K/V share between slots [76], Draft under sampling [38]
-- **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 4 missing: Block draft [36], Context fit [35], K/V share between slots [76], Draft under sampling [38]
+- **Raon-1-mini-preview (`--model raon1`)**, 5 missing: Lookup draft [8], Parallel slots [73], Prompt cache [42], Slot files [44], Cache files [45]
+- **Kimi K3.1 Pro, Kimi K3 (`--model kimik3`)**, 9 missing: Expert stream [2], Prompt stream [6], Block draft [7], Lookup draft [8], Parallel slots [74], Prompt cache [48], Slot files [44], Cache files [45], K/V give-back [41]
+- **Muse Spark Open 816B-A42B (`--model musespark`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [75], K/V floor [4], Slot files [44], Cache files [45]
+- **K-EXAONE-2.0-750B-A37B, Flint (`--model flint`)**, 10 missing: Expert stream [2], Prompt stream [6], Checkpoints [51], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [48], Slot files [44], Cache files [45], K/V share between slots [69]
+- **Mistral Large 4 (`--model mistrallarge4`)**, 2 missing: K/V floor [4], K/V share between slots [69]
+- **Hy4-Flash (`--model hy4`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], Prompt cache [48], Slot files [44], Cache files [45], K/V share between slots [69], K/V give-back [41]
+- **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], Parallel slots [76], K/V floor [4], Prompt cache [48], Slot files [44], Cache files [45]
+- **Mistral 5 Nano (`--model mistral5`)**, 5 missing: Spark node [19], Lookup draft [22], Parallel slots [77], K/V floor [20], Draft under sampling [23]
+- **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Parallel slots [78], Prompt cache [42], Slot files [44], Cache files [45]
+- **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [2], Residency [24], Prompt stream [6], Checkpoints [53], Block draft [7], Lookup draft [8], Parallel slots [79], K/V floor [4], Prompt cache [42], Slot files [44], Cache files [45]
+- **Muse Glimmer 1.5 30B (`--model glimmer`)**, 11 missing: Host tier [25], NVMe tier [26], Spark node [27], Expert stream [28], Checkpoints [55], Parallel slots [80], K/V floor [31], Images [67], Prompt cache [54], Slot files [56], Cache files [57]
+- **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [81], Prompt cache [58], Slot files [60], Cache files [60]
+- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [37], Context fit [36], Images [68], K/V share between slots [82], Draft under sampling [39]
+- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 4 missing: Block draft [37], Context fit [36], K/V share between slots [82], Draft under sampling [39]
+- **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 4 missing: Block draft [37], Context fit [36], K/V share between slots [82], Draft under sampling [39]
 
 ## Notes
 
@@ -260,55 +260,61 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 22. the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup) (waived by lead 2026-12-19: the MTP draft (2 drafts a window) is the family's draft in 0.4.9; lookup beside it is not built)
 23. the draft verifies greedy requests only: its drafts_sampled is false (serve_seats/mistral5.rs Drafts), so a request that samples takes the plain step (waived by lead 2026-12-19: 0.4.9 drafts greedy requests; a sampled verify (the rejection rule over the draft's probabilities) comes after)
 24. the seat picks no residency (ergo.rs residency returns None)
-25. not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card
-26. planned G8: dense layer streaming is for rooms under ~17 GB, which the Spark small-room picture decides
-27. a dense trunk: every layer is resident and there are no experts to swap
-28. a dense trunk: there are no host experts to move onto the card during a prompt call
-29. planned G7: the K/V planes grow past a floor (f16 or Q8_0 planes)
-30. planned G5: the DFlash2 block drafter attach
-31. no card: the host engine runs the whole model
-32. the host cache grows as positions are fed: no context is fitted, the trained context bounds it
-33. DeepSeek-V2 files carry no next-token layer
-34. one pool of unified memory: every weight is resident, there is no host tier
-35. unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes
-36. no block draft on Metal
-37. not for Qwen2.5-Coder-7B-Instruct, LFM3-1.7B: `--draft lookup` is refused at open by name: the verify pass does not serve the file (Session::verify_serves in bloomery_serve_metal.rs open_lookup; Qwen2.5-Coder's biased projections have no M-row mat-vec, LFM3's sandwich residual no M-row join)
-38. a request that samples reads the logits row, which leaves the draft off until the next reset (bloomery_serve_metal.rs)
-39. keeps a prefix by its own rule (body/seq.rs keep_why) over its windowed and compressed rows, not the common Checkpoints
-40. --kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it
-41. the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache
-42. attention only (every layer GQA over its own K/V, no window): a prefix is its K/V rows
-43. no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)
-44. no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)
-45. no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back
-46. sliding-window layers: a prefix is kept only through the live sequence (keep_query), no checkpoint
-47. the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache
-48. attention only (GQA, no window): a prefix is its K/V rows
-49. every layer's store is a plane of positions, the sliding layers too (the head-64 flash has no ring entry): a prefix is its K/V rows
-50. windowed layers: a prefix is kept only through the live sequence (keep_query), no checkpoint
-51. MLA with no window: a prefix is its K/V rows
-52. sliding-window layers: only the live sequence is cut back (cut_keeps), no checkpoint and no prompt cache
-53. the host seat runs no prompt cache: its snapshot is a refusal stub (NO_CACHE) and --cache-ram is refused by name
-54. MLA latent K/V only, no window or recurrent state: a prefix is its K/V rows
-55. the host seat takes no --slot-save-path: the start refuses it by name (it runs no prompt cache)
-56. no card: the host engine holds no K/V room to give back
-57. one pool of unified memory: no K/V room past a floor, so no room is given back
-58. Qwen3-30B-A3B has no image input: the qwen3 seat refuses --mmproj for its files by name
-59. no vision tower in crates/vision/src/arch reads this family's checkpoint
-60. crates/vision reads the RADIO tower (nemotron_omni projector); the nemotron seat takes no --mmproj
-61. the release reads text alone: its checkpoint holds no image encoder
-62. planned G9: the vision tower and projector (no encoder reads this checkpoint yet)
-63. --mmproj takes qwen4exp and inkling2 files only (metal/src/arch/mod.rs DEFAULT image: false)
-64. no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)
-65. the body holds one sequence: gpu-solar2's open_placed_slots refuses slots above 1 (the program has no slots to add), and --parallel above 1 is refused by name
-66. one sequence: there is no second slot to share with
-67. the body holds one sequence: its attention K/V planes of one context and its Mamba-2 scan state and conv ring have no slot rows, and --parallel above 1 is refused by name
-68. the body holds one sequence: its latent layers' caches of one context and its RDA states and conv rings have no slot rows, and --parallel above 1 is refused by name
-69. the body has no Slots impl (app::arch::kimi_k3 Sequences = SingleSequence), so the one-chain seat (hybrid.rs RESIDENT follows the body) refuses --parallel above 1 by name; the flint and hy4 bodies implement Slots and serve it
-70. the body holds one sequence and the plan counts one slot's stores (a plane of positions a layer); --parallel above 1 is refused by name before any plan
-71. the body has no Slots impl (app::arch::ernie55 Sequences = SingleSequence; its HCA and MLA state is one resident sequence's), so the one-chain seat (hybrid.rs RESIDENT follows the body) refuses --parallel above 1 by name; the flint and hy4 bodies implement Slots and serve it
-72. the body has no Slots impl (app::arch::mistral5 Sequences = SingleSequence; its GDP and DSA state is one resident sequence's), so the one-chain seat refuses --parallel above 1 by name (waived by lead 2026-12-19: one resident GDP + DSA sequence in 0.4.9; slots need a per-sequence store, after the release)
-73. the body holds one sequence (its visits' stores are one context's): Slots::new_seq refuses a second by name (gpu arch inkling2 seat.rs) and the seat refuses --parallel above 1 before any plan
-74. the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan
-75. the host target holds one sequence (host_seat.rs); --parallel above 1 is refused by name
-76. the Mac server's slots take one session in turns (serve::SwapEngine): only one slot's sequence is in the session at a time, so there are no two resident sequences to share K/V rows between
+25. not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card (waived by lead 2026-12-20: 0.4.10 ships the 30B dense trunk whole on one 32 GB+ card; CPU tiering for dense NVFP4 is not built)
+26. not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card (waived by lead 2026-12-20: 0.4.10 ships the 30B dense trunk whole on one 32 GB+ card; NVMe tiering for dense NVFP4 is not built)
+27. not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card (waived by lead 2026-12-20: 0.4.10 ships the 30B dense trunk whole on one 32 GB+ card; multi-node tiering is not built)
+28. planned G8: dense layer streaming is for rooms under ~17 GB, which the Spark small-room picture decides (waived by lead 2026-12-20: 0.4.10 serves Glimmer whole on one 32 GB+ card; dense layer streaming for smaller cards comes after 0.4.10)
+29. a dense trunk: every layer is resident and there are no experts to swap
+30. a dense trunk: there are no host experts to move onto the card during a prompt call
+31. planned G7: the K/V planes grow past a floor (f16 or Q8_0 planes) (waived by lead 2026-12-20: 0.4.10 sizes f16 K/V planes to the card budget up front; K/V floor and Q8_0 rooms come after)
+32. no card: the host engine runs the whole model
+33. the host cache grows as positions are fed: no context is fitted, the trained context bounds it
+34. DeepSeek-V2 files carry no next-token layer
+35. one pool of unified memory: every weight is resident, there is no host tier
+36. unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes
+37. no block draft on Metal
+38. not for Qwen2.5-Coder-7B-Instruct, LFM3-1.7B: `--draft lookup` is refused at open by name: the verify pass does not serve the file (Session::verify_serves in bloomery_serve_metal.rs open_lookup; Qwen2.5-Coder's biased projections have no M-row mat-vec, LFM3's sandwich residual no M-row join)
+39. a request that samples reads the logits row, which leaves the draft off until the next reset (bloomery_serve_metal.rs)
+40. keeps a prefix by its own rule (body/seq.rs keep_why) over its windowed and compressed rows, not the common Checkpoints
+41. --kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it
+42. the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache
+43. attention only (every layer GQA over its own K/V, no window): a prefix is its K/V rows
+44. no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)
+45. no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)
+46. no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back
+47. sliding-window layers: a prefix is kept only through the live sequence (keep_query), no checkpoint
+48. the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache
+49. attention only (GQA, no window): a prefix is its K/V rows
+50. every layer's store is a plane of positions, the sliding layers too (the head-64 flash has no ring entry): a prefix is its K/V rows
+51. windowed layers: a prefix is kept only through the live sequence (keep_query), no checkpoint
+52. MLA with no window: a prefix is its K/V rows
+53. sliding-window layers: only the live sequence is cut back (cut_keeps), no checkpoint and no prompt cache
+54. the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache (waived by lead 2026-12-20: 0.4.10 ships without prompt cache for Glimmer; snapshot/resume comes with checkpoints)
+55. sliding-window layers: only the live sequence is cut back (cut_keeps), no checkpoint and no prompt cache (waived by lead 2026-12-20: 0.4.10 cuts back within the sliding-window rings' reach; checkpoints come after the release)
+56. no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported) (waived by lead 2026-12-20: 0.4.10 ships without slot save/restore for Glimmer)
+57. no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity) (waived by lead 2026-12-20: 0.4.10 ships without cache file persistence for Glimmer)
+58. the host seat runs no prompt cache: its snapshot is a refusal stub (NO_CACHE) and --cache-ram is refused by name
+59. MLA latent K/V only, no window or recurrent state: a prefix is its K/V rows
+60. the host seat takes no --slot-save-path: the start refuses it by name (it runs no prompt cache)
+61. no card: the host engine holds no K/V room to give back
+62. one pool of unified memory: no K/V room past a floor, so no room is given back
+63. Qwen3-30B-A3B has no image input: the qwen3 seat refuses --mmproj for its files by name
+64. no vision tower in crates/vision/src/arch reads this family's checkpoint
+65. crates/vision reads the RADIO tower (nemotron_omni projector); the nemotron seat takes no --mmproj
+66. the release reads text alone: its checkpoint holds no image encoder
+67. planned G9: the vision tower and projector (no encoder reads this checkpoint yet) (waived by lead 2026-12-20: 0.4.10 ships the text trunk and DFlash2 drafter; the vision encoder comes after)
+68. --mmproj takes qwen4exp and inkling2 files only (metal/src/arch/mod.rs DEFAULT image: false)
+69. no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)
+70. the body holds one sequence: gpu-solar2's open_placed_slots refuses slots above 1 (the program has no slots to add), and --parallel above 1 is refused by name
+71. one sequence: there is no second slot to share with
+72. the body holds one sequence: its attention K/V planes of one context and its Mamba-2 scan state and conv ring have no slot rows, and --parallel above 1 is refused by name
+73. the body holds one sequence: its latent layers' caches of one context and its RDA states and conv rings have no slot rows, and --parallel above 1 is refused by name
+74. the body has no Slots impl (app::arch::kimi_k3 Sequences = SingleSequence), so the one-chain seat (hybrid.rs RESIDENT follows the body) refuses --parallel above 1 by name; the flint and hy4 bodies implement Slots and serve it
+75. the body holds one sequence and the plan counts one slot's stores (a plane of positions a layer); --parallel above 1 is refused by name before any plan
+76. the body has no Slots impl (app::arch::ernie55 Sequences = SingleSequence; its HCA and MLA state is one resident sequence's), so the one-chain seat (hybrid.rs RESIDENT follows the body) refuses --parallel above 1 by name; the flint and hy4 bodies implement Slots and serve it
+77. the body has no Slots impl (app::arch::mistral5 Sequences = SingleSequence; its GDP and DSA state is one resident sequence's), so the one-chain seat refuses --parallel above 1 by name (waived by lead 2026-12-19: one resident GDP + DSA sequence in 0.4.9; slots need a per-sequence store, after the release)
+78. the body holds one sequence (its visits' stores are one context's): Slots::new_seq refuses a second by name (gpu arch inkling2 seat.rs) and the seat refuses --parallel above 1 before any plan
+79. the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan
+80. the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan (waived by lead 2026-12-20: one resident sequence in 0.4.10; multi-slot stores come after the release)
+81. the host target holds one sequence (host_seat.rs); --parallel above 1 is refused by name
+82. the Mac server's slots take one session in turns (serve::SwapEngine): only one slot's sequence is in the session at a time, so there are no two resident sequences to share K/V rows between
