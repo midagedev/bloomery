@@ -3,12 +3,14 @@
 //! step's [`ByName`](bloomery_gpu::site::ByName) gemv, each column the step's one-column launch bit for bit) reads it once a
 //! [`BY_NAME_COLS`](bloomery_gpu::site::BY_NAME_COLS) columns and the column cost grows with the rows; the wide arm's rows
 //! are not the step's bit for bit (an NVFP4 site's GEMM reads its activation in the native FP4 form on a native build, a
-//! K-quant site's the q8_1 blocks of 128 through the grouped GEMM's own sum order).
+//! K-quant site's the q8_1 blocks of 128 through the grouped GEMM's own sum order). At a verify's 2..=`BY_NAME_COLS` rows
+//! on a load whose dense sites are all NVFP4 the three products read the rows as BF16 instead ([`site::gated_w4a16`]).
 
 use bloomery_gpu::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::site::{
-    self, BY_NAME_COLS, Gated, GatedIo, SiteTy, SiteWeight, WideActs, WideKernels, of_resident,
+    self, BY_NAME_COLS, ByNameKernels, Gated, GatedIo, SiteTy, SiteWeight, WideActs, WideKernels,
+    of_resident,
 };
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError};
@@ -31,6 +33,11 @@ pub(crate) struct FfnWide {
     ff: usize,
     /// Whether every site's GEMM is the native FP4 product ([`FfnWide::takes`]).
     native: bool,
+    /// The W4A16 arm's BF16 stage ([`FfnWide::stage_words`]), where every site is NVFP4 at widths
+    /// of whole 128-value steps: walks of 2..=[`BY_NAME_COLS`] rows take it.
+    w4a16: Option<DeviceBuffer<f32>>,
+    /// The W4A16 arm's layer runs since the last [`FfnWide::take_runs_w4a16`].
+    runs_w4a16: u64,
 }
 
 impl FfnWide {
@@ -57,6 +64,10 @@ impl FfnWide {
         let gate_up: Vec<SiteTy> = tys.iter().flat_map(|t| [t[0], t[1]]).collect();
         let down: Vec<SiteTy> = tys.iter().map(|t| t[2]).collect();
         let native = bloomery_gpu::NATIVE_FP4 && tys.iter().flatten().all(|&t| t == SiteTy::Nvfp4);
+        let all: Vec<SiteTy> = tys.iter().flatten().copied().collect();
+        let w4a16 = (site::w4a16_fits(&all, hidden) && site::w4a16_fits(&all, ff))
+            .then(|| DeviceBuffer::zeroed(stream, FfnWide::stage_words(rows, (hidden, ff))))
+            .transpose()?;
         Ok(FfnWide {
             gemm: GemmKernels::load(gpu.context())?,
             route: GemmRoute::new(stream, rows, 1)?,
@@ -67,7 +78,15 @@ impl FfnWide {
             hidden,
             ff,
             native,
+            w4a16,
+            runs_w4a16: 0,
         })
+    }
+
+    /// The words of the W4A16 arm's BF16 stage for walks of up to `rows` rows: the pairs of the
+    /// wider input at the arm's most rows.
+    pub(crate) fn stage_words(rows: usize, (hidden, ff): (usize, usize)) -> usize {
+        rows.min(BY_NAME_COLS) * hidden.max(ff) / 2
     }
 
     /// Whether a unit of `m` rows takes this arm: past [`BY_NAME_COLS`] rows always (the gemv reads each weight once
@@ -79,9 +98,17 @@ impl FfnWide {
         m > BY_NAME_COLS || (m > 1 && self.native)
     }
 
+    /// The W4A16 arm's layer runs enqueued since the last call, zeroed: a gate's proof the arm ran.
+    pub(crate) fn take_runs_w4a16(&mut self) -> u64 {
+        std::mem::take(&mut self.runs_w4a16)
+    }
+
     /// Device bytes of the table and the forms.
     pub(crate) fn bytes(&self) -> usize {
-        self.route.bytes() + self.x.bytes() + self.h.bytes()
+        self.route.bytes()
+            + self.x.bytes()
+            + self.h.bytes()
+            + self.w4a16.as_ref().map_or(0, DeviceBuffer::num_bytes)
     }
 
     /// The one-expert table for the next walk's `m` rows: one launch a walk, before its first layer, so a captured walk
@@ -102,7 +129,9 @@ impl FfnWide {
     }
 
     /// Layer `l`'s block over the `m` rows of `x`: the gate and up GEMMs into `g` and `u`, the SwiGLU into the down's
-    /// form, the down GEMM into `y`, token-major as the narrow arm writes them.
+    /// form, the down GEMM into `y`, token-major as the narrow arm writes them. At 2..=[`BY_NAME_COLS`] rows of an arm
+    /// with a BF16 stage the three products are W4A16 ([`site::gated_w4a16`]: [measured, RTX 5090, 8 rows] the block
+    /// 150.3 us against the W4A4 tile's 188.7, and 177.4 with its down split over K; `docs/cards/g5fverify-mlpw4.card`).
     #[allow(
         clippy::too_many_arguments,
         reason = "the card, the weights, the 32-value kernels, the layer, its sites, the rows and the outputs (rust-quality R8)"
@@ -111,7 +140,7 @@ impl FfnWide {
         &mut self,
         gpu: &Gpu,
         w: &Weights,
-        g32: &Gemm32Kernels,
+        (g32, by_k): (&Gemm32Kernels, &ByNameKernels),
         (l, sites): (usize, &[String; 3]),
         (x, m): (&DeviceBuffer<f32>, usize),
         (g, u): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
@@ -124,6 +153,25 @@ impl FfnWide {
                 format!("layer {l} of a wide arm of {}", self.tys.len()),
             )
         })?;
+        if let Some(stage) = self.w4a16.as_mut()
+            && (2..=BY_NAME_COLS).contains(&m)
+        {
+            site::gated_w4a16(
+                gpu.stream(),
+                by_k,
+                (
+                    w,
+                    [(gate, &sites[0]), (up, &sites[1]), (down, &sites[2])],
+                    Act::SiluMul,
+                ),
+                (x, m),
+                (self.hidden, self.ff),
+                (g, u, stage, y),
+                fault,
+            )?;
+            self.runs_w4a16 += 1;
+            return Ok(());
+        }
         let kernels = WideKernels {
             gemm: &self.gemm,
             g32: Some(g32),

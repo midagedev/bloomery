@@ -1,0 +1,23 @@
+# Round g5fverify's sitting: Muse Glimmer 1.5 drafted (Meta's DFlash2 draft) against plain, both targets, the three
+# museinf prompts, n=512, after the round's verify changes on NVFP4: the dense down product split over K (3 shares,
+# 53.2 us against 65.5 whole), the attention's q, output gate, k and v as one W4A16 launch and o as another (the unit
+# 42.1 us against the quad, o and two q8_1 quantizes' 94.2), and the head of the verify's rows as W4A16 (691..794 us
+# against the int8 gemv's 1362..1431). Paper [derived from the g5fverify-split and -w4a16 tables and the g5d sitting]:
+# the NVFP4 verify 17.11 ms less 0.64 (down), 2.70 (attention, 52 layers) and 0.6..0.7 (head) is 13.0..13.2, the
+# round 23.5..23.9 less 3.9..4.0 is 19.5..20.0 (code prompt), drafted 173.5 -> ~205..210 tok/s at the same ids a
+# pass; the Q4_K target takes none of the three (its sites are not NVFP4) and keeps 25.6..26.1 ms; plain unchanged.
+kind: profile
+question: what drafted rate and round does the round's verify give on both targets against the plain step and
+  against muse-inference's bar?
+term: NVFP4 served drafted round time at the code prompt (gate_glimmer_dflash --draft split T_round), n=512,
+  RTX 5090 sm_120a; every cell's drafted and plain tok/s and the verify alone beside it
+unit: ms
+predict: 19.0..20.5
+condition: the lease held with this card (tools/ref/lease-hold.sh --card), no compute process on the card at
+  start and end (witness lines), the binary built before the lease, two runs a cell
+decide-in: report the table against the bar; the draft (6.4 ms, round g5fdraft's) and the verify MLP's quantizers
+  (two launches a layer on 8 multiprocessors) are the next terms
+decide-below: under 19.0: the verify gained more than the paper; read the served verify's split before naming the
+  next lever
+decide-above: over 20.5: a lever did not reach the served round; read the verify alone against 13.0..13.2 first and
+  then one nsys of the verify

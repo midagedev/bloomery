@@ -51,6 +51,7 @@ use crate::Gpu;
 use crate::GpuError;
 use crate::fault::{Fault, FaultSink, LAYER_HEAD};
 use crate::kquant::SelDown;
+use crate::mxfp4::W4A16_COLS;
 use crate::q5::Q8Blocks32;
 use crate::q8f32::{E4m3GemvArgs, E4m3Weight, GemvOut};
 use crate::quant_sel::QuantSelKernels;
@@ -701,6 +702,9 @@ struct Nvfp4Head {
     kernels: KGemvKernels,
     act32: Option<Q8Blocks32>,
     rows: Option<TokenRows>,
+    /// [`Head::set_served`]: a head of 2..=[`W4A16_COLS`] rows reads them as BF16 on the tensor
+    /// cores.
+    served: bool,
 }
 
 /// A head of more than one row whose gemv writes token-major logits: the gemv's columns and the
@@ -809,6 +813,7 @@ impl Head {
                     .then(|| Q8Blocks32::new(stream, hidden, m))
                     .transpose()?,
                 rows: token_rows()?,
+                served: false,
             }),
             _ => None,
         };
@@ -933,6 +938,16 @@ impl Head {
         Parts::new(vec![part])
             .check(WHAT, &[(name, self.resident_bytes() as u64)])
             .map_err(|e| GpuError::shape(WHAT, e.to_string()))
+    }
+
+    /// Whether an NVFP4 head of 2..=[`W4A16_COLS`] rows, at a width of whole 128-value steps,
+    /// reads its normed rows as BF16 on the tensor cores (W4A16, [`site::w4a16_on`]): a served
+    /// arm, its logits the gemv's within the rows' BF16 rounding and the tensor cores' order. Off
+    /// (as made) the head keeps the gemv's rule; other heads hold no such arm and ignore it.
+    pub fn set_served(&mut self, on: bool) {
+        if let Some(n) = self.nvfp4.as_mut() {
+            n.served = on;
+        }
     }
 
     /// Device bytes of the scratch (the weights are counted by their owner).
@@ -1129,25 +1144,48 @@ impl Head {
                     )
                 })?;
                 let key = (SiteTy::Nvfp4, out, HEAD_TENSOR);
-                // Past one row the gemv's token-major columns land beside the logits and a copy
-                // interleaves them.
-                let y = match q.rows.as_mut() {
-                    Some(r) => &mut r.cols,
-                    None => &mut self.logits,
-                };
-                if form == Form::Q8Blocks32 {
-                    let act = q.act32.as_mut().ok_or_else(|| {
-                        GpuError::state(
-                            "Head::enqueue",
-                            "a Q8Blocks32 form (an NVFP4 head of a width past whole super-blocks)",
-                        )
-                    })?;
-                    gpu.q5().enqueue_quantize_q8(stream, rows, act, fault)?;
-                    site::nvfp4_sel32_gemv(gpu, &q.kernels, key, act, fault, y)?;
+                let w4a16 = q.served
+                    && (2..=W4A16_COLS).contains(&self.m)
+                    && site::w4a16_fits(&[SiteTy::Nvfp4], self.hidden);
+                // Past one row the projection's token-major columns land beside the logits and a
+                // copy interleaves them.
+                if w4a16 && let Some(r) = q.rows.as_mut() {
+                    // The served rows: the logits hold their BF16 pairs until the copy writes them.
+                    site::bf16_pairs_on(
+                        stream,
+                        &q.kernels,
+                        rows,
+                        self.m * self.hidden,
+                        fault,
+                        &mut self.logits,
+                    )?;
+                    site::w4a16_on(
+                        stream,
+                        &q.kernels,
+                        key,
+                        &self.logits,
+                        (self.m, self.hidden),
+                        &mut r.cols,
+                    )?;
                 } else {
-                    let act = held(&mut self.act)?;
-                    gpu.enqueue_quantize_q8_1_head(rows, act)?;
-                    site::kgemv(gpu, &q.kernels, key, &*act, fault, y)?;
+                    let y = match q.rows.as_mut() {
+                        Some(r) => &mut r.cols,
+                        None => &mut self.logits,
+                    };
+                    if form == Form::Q8Blocks32 {
+                        let act = q.act32.as_mut().ok_or_else(|| {
+                            GpuError::state(
+                                "Head::enqueue",
+                                "a Q8Blocks32 form (an NVFP4 head of a width past whole super-blocks)",
+                            )
+                        })?;
+                        gpu.q5().enqueue_quantize_q8(stream, rows, act, fault)?;
+                        site::nvfp4_sel32_gemv(gpu, &q.kernels, key, act, fault, y)?;
+                    } else {
+                        let act = held(&mut self.act)?;
+                        gpu.enqueue_quantize_q8_1_head(rows, act)?;
+                        site::kgemv(gpu, &q.kernels, key, &*act, fault, y)?;
+                    }
                 }
                 if let Some(r) = q.rows.as_mut() {
                     r.token_major.enqueue(

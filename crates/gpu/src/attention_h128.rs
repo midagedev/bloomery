@@ -653,6 +653,40 @@ impl Binding {
     ) -> Result<(), GpuError> {
         self.fits(s, m)?;
         let fault = gpu.layer_sink(self.layer)?;
+        if s.w4a16_takes(self, m)
+            && let (Some(g), Some(sg), Some(n)) =
+                (self.gate.as_ref(), s.gate.as_mut(), s.narrow.as_mut())
+        {
+            // The served arm: the normed rows' BF16 pairs in the gemv's staging, then q, out gate, k and v in one launch.
+            if let Some(c) = crate::imatrix::collector() {
+                for p in [&self.q, g, &self.k, &self.v] {
+                    c.feed_dense(gpu, &p.name, &s.xn, (m, p.k))?;
+                }
+            }
+            let hidden = self.q.k;
+            site::bf16_pairs_on(
+                gpu.stream(),
+                &k.by.kgemv,
+                &s.xn,
+                m * hidden,
+                fault,
+                &mut n.stage,
+            )?;
+            s.arms.w4a16 += 4;
+            return site::w4a16_quad_on(
+                gpu.stream(),
+                &k.by.kgemv,
+                [
+                    (self.q.ty, w, &self.q.name),
+                    (g.ty, w, &g.name),
+                    (self.k.ty, w, &self.k.name),
+                    (self.v.ty, w, &self.v.name),
+                ],
+                &n.stage,
+                (m, hidden),
+                [&mut s.q, sg, &mut s.k, &mut s.v],
+            );
+        }
         let wide = WideKernels {
             gemm: &k.gemm,
             g32: Some(&k.g32),
@@ -887,6 +921,31 @@ impl Binding {
         } else {
             &s.attended
         };
+        if s.w4a16_takes(self, m)
+            && let Some(n) = s.narrow.as_mut()
+        {
+            if let Some(c) = crate::imatrix::collector() {
+                c.feed_dense(gpu, &self.o.name, into_o, (m, self.o.k))?;
+            }
+            let query = self.o.k;
+            site::bf16_pairs_on(
+                gpu.stream(),
+                &k.by.kgemv,
+                into_o,
+                m * query,
+                fault,
+                &mut n.stage,
+            )?;
+            s.arms.w4a16 += 1;
+            return site::w4a16_on(
+                gpu.stream(),
+                &k.by.kgemv,
+                (self.o.ty, w, &self.o.name),
+                &n.stage,
+                (m, query),
+                &mut s.delta,
+            );
+        }
         if o_gemv && let Some(n) = s.narrow.as_mut() {
             let Narrow { output, stage, .. } = n;
             let act = &mut output[m - 1];
@@ -1127,6 +1186,8 @@ pub struct Scratch {
     narrow: Option<Narrow>,
     /// [`Scratch::set_narrow`]'s switch.
     narrow_off: bool,
+    /// [`Scratch::set_served`]'s switch.
+    served: bool,
     /// The projection launches enqueued since [`Scratch::take_arm_sites`], by arm.
     arms: ArmSites,
 }
@@ -1142,6 +1203,9 @@ pub struct ArmSites {
     /// Quad launches (`nvfp4_gemv1_quad` at one column, `nvfp4_gemv_mma_quad` at more): a layer's q, output gate, k
     /// and v read as one launch (each counted in `gemv` too).
     pub quad: u64,
+    /// Projections that ran the served W4A16 arm ([`Scratch::set_served`]): a layer's q, output gate, k and v as one
+    /// launch and its O projection as another.
+    pub w4a16: u64,
 }
 
 /// The q8_1 columns of the narrow arm, the form of `m` columns at index `m - 1` for `m` up to the scratch's rows and
@@ -1336,6 +1400,7 @@ impl Scratch {
                 None
             },
             narrow_off: false,
+            served: false,
             arms: ArmSites::default(),
         })
     }
@@ -1376,6 +1441,28 @@ impl Scratch {
     /// Whether a walk of `m` rows takes the narrow arm.
     fn narrow_takes(&self, m: usize) -> bool {
         !self.narrow_off && m <= self.narrow_cols()
+    }
+
+    /// Whether the projections of a walk of 2 to [`Scratch::narrow_cols`] rows, at a layer whose q, output gate, k, v
+    /// and O are NVFP4 (`site::w4a16_fits`), run the served W4A16 arm instead of the gemv: each weight value decoded
+    /// exactly to BF16 and met with the rows' BF16 values on the tensor cores, the q, gate, k and v in one launch.
+    /// Off by default: the gemv's columns are each the one-row walk's bit for bit, the twin a gate holds a verify's rows
+    /// to; on, a verify's rows are the gemv's within the BF16 rounding of the normed rows and of the O projection's
+    /// input. One-row walks and walks past the narrow arm's rows take their own arms either way.
+    pub fn set_served(&mut self, on: bool) {
+        self.served = on;
+    }
+
+    /// Whether a walk of `m` rows takes the served W4A16 arm at `b`'s projections ([`Scratch::set_served`]).
+    fn w4a16_takes(&self, b: &Binding, m: usize) -> bool {
+        let Some(g) = b.gate.as_ref() else {
+            return false;
+        };
+        self.served
+            && m >= 2
+            && self.narrow_takes(m)
+            && site::w4a16_fits(&[b.q.ty, g.ty, b.k.ty, b.v.ty], b.q.k)
+            && site::w4a16_fits(&[b.o.ty], b.o.k)
     }
 
     /// The normed input rows, `rows` of `hidden` f32, row-major: [`Binding::enqueue_norm`]
@@ -1925,12 +2012,14 @@ mod tests {
                         gemv: 5,
                         wide: 0,
                         quad: 1,
+                        w4a16: 0,
                     }
                 } else {
                     ArmSites {
                         gemv: 0,
                         wide: 5,
                         quad: 0,
+                        w4a16: 0,
                     }
                 },
                 "m {m}: the arm each of the five sites took"
@@ -2039,7 +2128,8 @@ mod tests {
                     ArmSites {
                         gemv: 0,
                         wide: 5,
-                        quad: 0
+                        quad: 0,
+                        w4a16: 0,
                     },
                     "the wide twin ran every site on the wide arm"
                 );

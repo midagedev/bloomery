@@ -792,6 +792,116 @@ pub fn kgemv_quad_on(
     )
 }
 
+/// Whether [`w4a16_on`] and [`w4a16_quad_on`] run sites of types `tys` over `k`-value columns:
+/// every one NVFP4 and `k` a whole number of the entry's 128-value steps.
+#[must_use]
+pub fn w4a16_fits(tys: &[SiteTy], k: usize) -> bool {
+    k.is_multiple_of(128) && tys.iter().all(|t| *t == SiteTy::Nvfp4)
+}
+
+/// The BF16 columns [`w4a16_on`] and [`w4a16_quad_on`] read: `out` holds `x`'s first `n` values as
+/// BF16 pairs in f32 storage (`Nvfp4Kernels::enqueue_bf16_pairs`); a value that is not finite
+/// raises the F32 product fault into `fault`.
+pub fn bf16_pairs_on(
+    stream: &cuda_core::CudaStream,
+    kk: &KGemvKernels,
+    x: &DeviceBuffer<f32>,
+    n: usize,
+    fault: FaultSink,
+    out: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    kk.nv.enqueue_bf16_pairs(stream, x, n, fault, out)
+}
+
+/// `y = W · x` for NVFP4 site `name` over the `m` BF16 columns of `k` values `xb`
+/// ([`bf16_pairs_on`]), token-major, on the BF16 tensor cores (W4A16,
+/// `Nvfp4Kernels::enqueue_w4a16`): a served arm, the gemv's values within the columns' BF16
+/// rounding. Another type is a named error.
+pub fn w4a16_on(
+    stream: &cuda_core::CudaStream,
+    kk: &KGemvKernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    xb: &DeviceBuffer<f32>,
+    (m, k): (usize, usize),
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::w4a16";
+    kk.nv
+        .enqueue_w4a16(stream, w4a16_weight(WHAT, (ty, w, name))?, xb, (m, k), y)
+}
+
+/// A gated block `y = down · act(gate · x, up · x)` over the `m` (1..=[`W4A16_COLS`]) columns of
+/// `x` on the BF16 tensor cores (W4A16): the columns' BF16 pairs into `stage`, the gate and up
+/// products into `g` and `u`, the rule's BF16 pairs of them into `stage`, the down into `y`, each
+/// token-major. A served arm: each product the gemv's within its columns' BF16 rounding. A site
+/// that is not NVFP4, a width of no whole 128-value steps or a short buffer is a named error.
+///
+/// [`W4A16_COLS`]: crate::mxfp4::W4A16_COLS
+pub fn gated_w4a16(
+    stream: &cuda_core::CudaStream,
+    k: &ByNameKernels,
+    (w, [gate, up, down], act): (&Weights, [(SiteTy, &str); 3], crate::kquant::Act),
+    (x, m): (&DeviceBuffer<f32>, usize),
+    (hidden, ff): (usize, usize),
+    (g, u, stage, y): GatedW4Io<'_>,
+    fault: FaultSink,
+) -> Result<(), GpuError> {
+    let kk = &k.kgemv;
+    bf16_pairs_on(stream, kk, x, m * hidden, fault, stage)?;
+    w4a16_on(stream, kk, (gate.0, w, gate.1), stage, (m, hidden), g)?;
+    w4a16_on(stream, kk, (up.0, w, up.1), stage, (m, hidden), u)?;
+    kk.nv
+        .enqueue_act_bf16_pairs(stream, (g, u), m * ff, act, fault, stage)?;
+    w4a16_on(stream, kk, (down.0, w, down.1), stage, (m, ff), y)
+}
+
+/// [`gated_w4a16`]'s buffers: the gate's and the up's rows, the BF16 stage (the wider input's
+/// pairs) and the output.
+pub type GatedW4Io<'a> = (
+    &'a mut DeviceBuffer<f32>,
+    &'a mut DeviceBuffer<f32>,
+    &'a mut DeviceBuffer<f32>,
+    &'a mut DeviceBuffer<f32>,
+);
+
+/// [`w4a16_on`] over four sites of one input in one launch (`Nvfp4Kernels::enqueue_w4a16_quad`):
+/// an attention layer's q, output gate, k and v.
+pub fn w4a16_quad_on(
+    stream: &cuda_core::CudaStream,
+    kk: &KGemvKernels,
+    parts: [(SiteTy, &Weights, &str); 4],
+    xb: &DeviceBuffer<f32>,
+    (m, k): (usize, usize),
+    ys: [&mut DeviceBuffer<f32>; 4],
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::w4a16_quad";
+    kk.nv.enqueue_w4a16_quad(
+        stream,
+        [
+            w4a16_weight(WHAT, parts[0])?,
+            w4a16_weight(WHAT, parts[1])?,
+            w4a16_weight(WHAT, parts[2])?,
+            w4a16_weight(WHAT, parts[3])?,
+        ],
+        xb,
+        (m, k),
+        ys,
+    )
+}
+
+fn w4a16_weight<'w>(
+    what: &'static str,
+    (ty, w, name): (SiteTy, &'w Weights, &str),
+) -> Result<crate::mxfp4::Nvfp4Weight<'w>, GpuError> {
+    match ty {
+        SiteTy::Nvfp4 => w.nvfp4(what, name),
+        other => Err(GpuError::shape(
+            what,
+            format!("{name} is {other}: the W4A16 entry runs NVFP4 sites"),
+        )),
+    }
+}
+
 /// `y = W · act` for Q5_0 site `name` over the `act.m()` columns of the
 /// `Q8Blocks32` rows `act`, row-major (`y[r · m + c]`). The weight is the
 /// packed plane [`Weights::load_where`] uploads (`pack_q5_0`, the one
@@ -1400,6 +1510,7 @@ impl WideForms {
 /// site (the scratch `q32`, which also holds the rows' MXFP8 form, with no q8
 /// blocks beside it when no site reads those), and the f32 rows of a unit whose
 /// rows a SwiGLU writes (a down that reads f32). An input's f32 rows are the caller's ([`WideActs::input`]).
+
 pub struct WideActs {
     pub q128: Option<GemmAct>,
     pub q32: Option<GemmAct32>,

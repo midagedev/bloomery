@@ -11,8 +11,8 @@
 //!
 //! 0. `served_near_twin` (any target): on the plain run's load, the plain run's own next [`VERIFY_ROWS`] ids verified at
 //!    [`NEAR_WALKS`] depths on the twin and on the served arms, each row's logits against the twin's by cosine: the
-//!    median row keeps [`NEAR_FLOOR`], every row [`NEAR_WORST`]. The served NVFP4 verify reads the dense block's activations
-//!    as FP4 codes (W4A4), and this is its quality clause.
+//!    median row keeps [`NEAR_FLOOR`], every row [`NEAR_WORST`]. The served NVFP4 verify reads its rows as BF16 on the
+//!    tensor cores at every NVFP4 projection and the head (W4A16), and this is its quality clause.
 //! 1. `replay` (any target, the fixture's cut included, on the twin): the verify keeps the plain run's ids.
 //!    A plain greedy run of `n` ids, then a drafted run whose draft proposes that run's own next
 //!    ids, one of them wrong every third pass (so rows past a rejection run and are taken back).
