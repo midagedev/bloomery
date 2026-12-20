@@ -13,8 +13,8 @@
 <p align="center">
   <b>English</b> · <a href="README.ko.md">한국어</a>
   &nbsp;|&nbsp;
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.9">v0.4.9 Release Notes</a> ·
-  <a href="#status-048">Benchmarks</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.10">v0.4.10 Release Notes</a> ·
+  <a href="#status-0410">Benchmarks</a> ·
   <a href="#install">Install</a> ·
   <a href="docs/models.md">Models</a> ·
   <a href="docs/serving.md">Serving</a> ·
@@ -100,9 +100,9 @@ flowchart LR
 
 ---
 
-## Status (0.4.9)
+## Status (0.4.10)
 
-0.4.9 adds Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`), served from the published folder with its MXFP4 experts read in place: on one RTX 5090 with host experts its prompt runs 1,736 / 1,870 / 2,006 tok/s at 1k / 4k / 16k ids with no flags (the residency machine and the prompt's expert admit on by default), `generate_mistral5` drafts with the model's own next-token block (131.8 tok/s at p32 against 108.0 plain), and `bloomery-serve` takes images (`--mmproj <folder>`), the prompt cache and slot and cache files. It fixes constrained JSON strings: since 0.3.5 a tool-call argument or a `response_format` string could not hold a quote, a backslash, a newline or `<`, so code written through a tool came out cut. It also adds a fragment memo to the tokenizer (a re-sent 203k-token chat's first token 96.5 -> 60.3 ms), Nemotron 3.5 Decision 8B, and one call frame for the prompt pass.
+0.4.10 adds **Muse Glimmer 1.5 30B** (served whole on one 32 GB+ card from Meta's published NVFP4 safetensors folder or Meta's Q4_K GGUF, with DFlash-2 and lookup speculative decoding in `bloomery-serve --model glimmer`) and **Nemotron-Labs-Cascade-3-30B-A3B** (Mamba-2 state checkpoints for multi-turn agent prefix reuse, non-256-multiple `Q4_K_M` widths, and forced-text tool-call prefix fix). On one RTX 5090 (32 GB), Glimmer 1.5 NVFP4 decodes at **95.6 tok/s** plain and **242.3 tok/s** mean with its NVFP4 assistant DFlash-2 drafter (prose 173.6 / code 274.9 / agentic 278.3 tok/s @ n=512, 2 runs/cell; Q4_K target + NVFP4 assistant **162.6 tok/s** mean), exceeding Meta's `muse-inference` baseline (91.6 plain / 238.5 drafted). On DGX Spark (GB10, serving defaults, 3 rounds), Cascade-3 dense8 runs **62.1 / 61.4 tok/s** decode (@ 0 / 4,096) and **4,456 tok/s** pp4k (1.96× vs `llama.cpp e922afc` default 2,281, 1.24× vs `-b/-ub 4096` 3,587), Mistral 5 Nano runs **25.9 / 25.7 tok/s** and **851 tok/s** pp4k, and Glimmer 1.5 NVFP4 runs **14.4 / 14.3 tok/s** plain and **550 tok/s** pp4k. Server reliability and speed fixes include cancelling non-streamed requests on client disconnect (#1393), a text index for constrained-decoding forced spans (4 ms → 0.04 ms/decision) and full tool-prefix spelling admission (#1400), GGUF 4-dim and MLX MXFP8 reader fixes (#1376, #1378), and Jinja `lstrip_blocks` (#1377).
 
 Headline throughput in **tok/s** across representative machines. Every number is measured by `tools/ref/` or a contributor with full evidence. For full corpus tables, small-RAM RTX 3060 runs, dual-NVMe mirror A/B, `--output-lang` sweeps, Inkling 2 Small A/B, Amazon Ergo, and older cards, see [`docs/numbers.md`](docs/numbers.md).
 
@@ -149,6 +149,9 @@ Every model wholly on the GB10 (`sm_121a`). `Qwen4-35B-A3B` on 0.4.2 (`ctx=32768
 | **Qwen3.8-Flash-Next** `NVFP4` folder *(MTP)* | 2,039 *(pp4096)* | **64.7** *(@ 512)* / 49.6 *(@ 4096)* |
 | **Qwen3.8-Flash-Next** `FP4-Local` folder *(MTP)* | 2,249 *(pp4096)* | 54.6 *(@ 512)* / **51.8** *(@ 4096)* |
 | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(plain / MTP)* | 1,775 / 1,721 *(pp4096)* | 29.3 plain / **54.8** *(@ 512)*, 45.3 *(@ 4096)* *(MTP)* |
+| **Nemotron-Labs-Cascade-3-30B-A3B** `Q4_K_M` dense8 *(0.4.10)* | **4,456** *(pp4096)* | **62.1** *(@ 0)* / **61.4** *(@ 4096)* |
+| **Mistral 5 Nano** `MXFP4` folder *(0.4.10)* | 851 *(pp4096)* | **25.9** *(@ 0)* / **25.7** *(@ 4096)* |
+| **Muse Glimmer 1.5 30B** `NVFP4` folder *(0.4.10)* | 550 *(pp4096)* | **14.4** *(@ 0)* / **14.3** *(@ 4096)* |
 
 ¹ At `main 735102192` serving defaults (`ctx=262144`, plain): `NVFP4` prefill 3,700 *(pp4096)* / decode 58.9 *(@ 512)*, 56.9 *(@ 4096)*; `UD-Q4_K_XL` prefill 3,257 *(pp4096)* / decode 59.5 *(@ 512)*, 57.6 *(@ 4096)*.
 
@@ -165,7 +168,7 @@ Every model wholly on the GB10 (`sm_121a`). `Qwen4-35B-A3B` on 0.4.2 (`ctx=32768
 
 ## Install
 
-Prebuilt releases need **no CUDA toolkit and no Rust toolchain**. Every archive is on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.9](https://github.com/midagedev/bloomery/releases/tag/v0.4.9)). To build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) or [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt releases need **no CUDA toolkit and no Rust toolchain**. Every archive is on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.10](https://github.com/midagedev/bloomery/releases/tag/v0.4.10)). To build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) or [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended install | Details |
 |---|---|---|---|
@@ -190,7 +193,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (Linux x86-64; RTX 50 / Blackwell users should take the sm120a archive)
-tar -xzf bloomery-0.4.9-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.9-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.10-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.10-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
@@ -222,6 +225,8 @@ Every flag has a sensible default — leave `--place` and `BLOOMERY_*` unset at 
 | **Inkling 2 Mini** / **Inkling 2 Small** | GGUF, checkpoint folder, MLX *(Mac)* | `bloomery-serve --model inkling-2-mini` | Prompt stream, K/V floor, recall/DSpark draft, vision on Mini (CUDA, and Metal on the Mac) |
 | **MiniMax-M3.1-Flash** | NVFP4 safetensors folder | `bloomery-serve -m /models/MiniMax-M3.1-Flash-NVFP4` | Direct vendor NVFP4 load, adaptive residency, NVMe paging |
 | **Nemotron 3 Nano 4B** / **Nemotron-3.5-Lightning 30B-A3B** / **Nemotron 3.5 Bolt 74B-A9B** / **Nemotron-Labs-Cascade-3-30B-A3B** | GGUF | `bloomery-serve -m <nemotron.gguf>` | Whole-card or hybrid card+CPU |
+| **Muse Glimmer 1.5 30B** | NVFP4 safetensors folder, GGUF | `bloomery-serve --model glimmer -m /models/Muse-Glimmer-1.5-30B-NVFP4` | Whole on one 32 GB+ card, DFlash-2 (`BLOOMERY_DRAFT=dspark`) & lookup drafts (242.3 tok/s mean on RTX 5090) |
+| **Mistral 5 Nano** | MXFP4 safetensors folder | `bloomery-serve -m /models/NemoChonk-Nano-95B-A7B-Preview` | MXFP4 experts in place, vision (`--mmproj`), prompt cache, MTP draft |
 | **Muse Spark Open 816B-A42B** / **Mistral Large 4** / **Solar-Open2-250B** / **Amazon Ergo** | GGUF | `bloomery-serve -m <first-shard.gguf>` | Workstation-scale GPU + RAM + NVMe paging ([`docs/models.md`](docs/models.md)) |
 | **Clef-Flash** / **lev** *(decision models)* | GGUF | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` | Structured decision endpoint |
 | **Nemotron 3.5 Decision 8B** *(decision model)* | NVFP4 safetensors folder, GGUF | `bloomery-serve -m /models/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` | Direct vendor NVFP4 load, text of up to 131,072 tokens |

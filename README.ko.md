@@ -13,8 +13,8 @@
 <p align="center">
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.9">v0.4.9 릴리즈 노트</a> ·
-  <a href="#현황-및-벤치마크-048">벤치마크</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.10">v0.4.10 릴리즈 노트</a> ·
+  <a href="#현황-및-벤치마크-0410">벤치마크</a> ·
   <a href="#설치">설치</a> ·
   <a href="docs/models.md">지원 모델</a> ·
   <a href="docs/serving.md">서빙 가이드</a> ·
@@ -100,9 +100,9 @@ flowchart LR
 
 ---
 
-## 현황 및 벤치마크 (0.4.9)
+## 현황 및 벤치마크 (0.4.10)
 
-0.4.9는 Mistral 5 Nano(`mistralai/NemoChonk-Nano-95B-A7B-Preview`)를 공개된 폴더 그대로, MXFP4 전문가를 변환 없이 읽어 서빙합니다. RTX 5090 한 장과 호스트 전문가로 플래그 없이 프롬프트를 1k / 4k / 16k 토큰에서 1,736 / 1,870 / 2,006 tok/s로 처리하고(상주 머신과 프롬프트 전문가 끌어오기가 기본으로 켜짐), `generate_mistral5`는 모델 자신의 다음 토큰 블록으로 추측합니다(p32에서 131.8 tok/s, 추측 없이 108.0). `bloomery-serve`는 이미지(`--mmproj <폴더>`), 프롬프트 캐시, 슬롯·캐시 파일을 받습니다. 제약 디코딩의 JSON 문자열 결함도 고쳤습니다. 0.3.5부터 도구 호출 인자와 `response_format` 문자열에 따옴표, 역슬래시, 줄바꿈, `<`를 쓸 수 없어 도구로 쓴 코드가 잘려 나왔습니다. 그 밖에 토크나이저 조각 메모(다시 보낸 203k 토큰 대화의 첫 토큰 96.5 -> 60.3 ms), Nemotron 3.5 Decision 8B, 프롬프트 패스의 공통 호출 틀이 들어갔습니다.
+0.4.10은 **Muse Glimmer 1.5 30B**(Meta 공개 NVFP4 safetensors 폴더 및 Q4_K GGUF를 32 GB+ 카드 한 장에서 변환 없이 서빙, `bloomery-serve --model glimmer`에서 DFlash-2·lookup 투기 디코딩 지원)와 **Nemotron-Labs-Cascade-3-30B-A3B**(멀티턴 에이전트 prefix 재사용을 위한 Mamba-2 상태 체크포인트, 256 비배수 `Q4_K_M` 지원, 도구 호출 강제 텍스트 prefix 수정)를 추가합니다. RTX 5090 1장(32 GB)에서 Glimmer 1.5 NVFP4는 일반 디코드 **95.6 tok/s**, NVFP4 assistant DFlash-2 드래프터 적용 시 평균 **242.3 tok/s**(산문 173.6 / 코드 274.9 / 에이전틱 278.3 tok/s, n=512, 셀당 2회; Q4_K 타깃 + NVFP4 assistant 평균 **162.6 tok/s**)로 Meta의 `muse-inference`(일반 91.6 / 드래프트 238.5)를 앞섭니다. DGX Spark(GB10, 서빙 기본값, 3라운드)에서는 Cascade-3 dense8이 디코드 **62.1 / 61.4 tok/s**(@ 0 / 4,096) 및 pp4k **4,456 tok/s**(`llama.cpp e922afc` 기본값 2,281 대비 1.96배, `-b/-ub 4096` 3,587 대비 1.24배), Mistral 5 Nano가 **25.9 / 25.7 tok/s** 및 pp4k **851 tok/s**, Glimmer 1.5 NVFP4가 일반 **14.4 / 14.3 tok/s** 및 pp4k **550 tok/s**를 기록했습니다. 그 외 비스트리밍 요청의 클라이언트 연결 종료 시 즉시 취소(#1393), 제약 디코딩 강제 텍스트 인덱스(판정당 4 ms → 0.04 ms) 및 도구 prefix 전체 표기 허용(#1400), GGUF 4차원·MLX MXFP8 로더 수정(#1376, #1378), Jinja `lstrip_blocks` 수정(#1377)이 포함되었습니다.
 
 대표 머신의 **tok/s** 실측 요약입니다. 모든 수치는 `tools/ref/` 러너 또는 기여자의 검증된 실행 기록에서 가져왔습니다. 코퍼스별 전체 표, RTX 3060 소형 RAM 실행, 듀얼 NVMe 미러링 A/B, `--output-lang` 측정, Inkling 2 Small A/B, Amazon Ergo 및 이전 카드 기록은 [`docs/numbers.md`](docs/numbers.md)에 있습니다.
 
@@ -149,6 +149,9 @@ flowchart LR
 | **Qwen3.8-Flash-Next** `NVFP4` 폴더 *(MTP)* | 2,039 *(pp4096)* | **64.7** *(@ 512)* / 49.6 *(@ 4096)* |
 | **Qwen3.8-Flash-Next** `FP4-Local` 폴더 *(MTP)* | 2,249 *(pp4096)* | 54.6 *(@ 512)* / **51.8** *(@ 4096)* |
 | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(일반 / MTP)* | 1,775 / 1,721 *(pp4096)* | 29.3 일반 / **54.8** *(@ 512)*, 45.3 *(@ 4096)* *(MTP)* |
+| **Nemotron-Labs-Cascade-3-30B-A3B** `Q4_K_M` dense8 *(0.4.10)* | **4,456** *(pp4096)* | **62.1** *(@ 0)* / **61.4** *(@ 4096)* |
+| **Mistral 5 Nano** `MXFP4` 폴더 *(0.4.10)* | 851 *(pp4096)* | **25.9** *(@ 0)* / **25.7** *(@ 4096)* |
+| **Muse Glimmer 1.5 30B** `NVFP4` 폴더 *(0.4.10)* | 550 *(pp4096)* | **14.4** *(@ 0)* / **14.3** *(@ 4096)* |
 
 ¹ `main 735102192` 서빙 기본값(`ctx=262144`, 일반) 기준: `NVFP4` prefill 3,700 *(pp4096)* / decode 58.9 *(@ 512)*, 56.9 *(@ 4096)*; `UD-Q4_K_XL` prefill 3,257 *(pp4096)* / decode 59.5 *(@ 512)*, 57.6 *(@ 4096)*.
 
@@ -165,7 +168,7 @@ flowchart LR
 
 ## 설치
 
-미리 빌드된 릴리즈를 사용하면 **CUDA 툴킷도, Rust 툴체인도 필요 없습니다.** 모든 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.9](https://github.com/midagedev/bloomery/releases/tag/v0.4.9))에 있습니다. 소스 빌드 방법: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows), [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 릴리즈를 사용하면 **CUDA 툴킷도, Rust 툴체인도 필요 없습니다.** 모든 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.10](https://github.com/midagedev/bloomery/releases/tag/v0.4.10))에 있습니다. 소스 빌드 방법: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows), [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 방법 | 상세 문서 |
 |---|---|---|---|
@@ -190,7 +193,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 사용 권장)
-tar -xzf bloomery-0.4.9-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.9-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.10-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.10-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
@@ -222,6 +225,8 @@ bin\bloomery-serve.exe --model inkling-2-mini --port 8080
 | **Inkling 2** *(Mini / Small)* | GGUF, 체크포인트 폴더, MLX *(Mac)* | `bloomery-serve --model inkling-2-mini` | Prompt stream, K/V floor, recall/DSpark 드래프트, CUDA Mini 비전 |
 | **MiniMax-M3.1-Flash** | NVFP4 safetensors 폴더 | `bloomery-serve -m /models/MiniMax-M3.1-Flash-NVFP4` | 공식 NVFP4 폴더 무변환 로드, Adaptive 상주, NVMe 페이징 |
 | **Nemotron 3 / 3.5** *(Nano 4B, Lightning 30B, Bolt 74B)* · **Nemotron-Labs-Cascade-3 30B-A3B** | GGUF | `bloomery-serve -m <nemotron.gguf>` | 전체 GPU 또는 GPU+CPU 하이브리드 |
+| **Muse Glimmer 1.5 30B** | NVFP4 safetensors 폴더, GGUF | `bloomery-serve --model glimmer -m /models/Muse-Glimmer-1.5-30B-NVFP4` | 32 GB+ 카드 단독 상주, DFlash-2(`BLOOMERY_DRAFT=dspark`)·lookup 드래프트 (RTX 5090 평균 242.3 tok/s) |
+| **Mistral 5 Nano** | MXFP4 safetensors 폴더 | `bloomery-serve -m /models/NemoChonk-Nano-95B-A7B-Preview` | MXFP4 전문가 무변환 로드, 비전(`--mmproj`), 프롬프트 캐시, MTP 드래프트 |
 | **Muse Spark Open 816B** / **Mistral Large 4 (1T)** / **Solar-Open2 250B** / **Amazon Ergo** | GGUF | `bloomery-serve -m <first-shard.gguf>` | 워크스테이션급 GPU + RAM + NVMe 페이징 ([`docs/models.md`](docs/models.md)) |
 | **Clef-Flash** / **lev** *(의사결정 모델)* | GGUF | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` | 구조화 의사결정 엔드포인트 |
 | **Nemotron 3.5 Decision 8B** *(의사결정 모델)* | NVFP4 safetensors 폴더, GGUF | `bloomery-serve -m /models/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` | NVIDIA의 NVFP4 파일을 변환 없이 바로 로드, 최대 131,072토큰의 텍스트 |
