@@ -1857,9 +1857,9 @@ mod nvfp4_kernels {
             return;
         };
         // The tensor this block runs and its first row: block-uniform. A plane the launcher hands is
-        // whole vectors, so each view exists. SAFETY (each arm): the launch contract is
-        // w4a16_tile's for the tensor the arm names; every thread of the block takes the same arm
-        // with the same row0.
+        // whole vectors, so each view exists.
+        // SAFETY: the launch contract is w4a16_tile's for the tensor each arm names; every thread
+        // of the block takes the same arm with the same row0.
         unsafe {
             macro_rules! arm {
                 ($qs:ident, $e:ident, $n:ident, $row0:expr, $s:ident, $y:ident) => {{
