@@ -117,6 +117,7 @@ use crate::{GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 use cuda_device::float::mul_rn_f32;
+use cuda_device::vector::{F32x4, as_vectors};
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, threadfence, warp,
 };
@@ -125,15 +126,25 @@ pub use model::mamba2::STATE;
 use model::mamba2::{Checked, Geom};
 use std::sync::Arc;
 
-/// Warps of a block.
+/// Warps of a pass block (`mamba2_steps`, `mamba2_conv_rows`, `mamba2_norm_rows`).
 const WARPS: usize = 4;
-/// Threads of a block.
+/// Threads of a pass block.
 const BLOCK: usize = WARPS * 32;
-/// Channels one warp walks.
+/// Warps of a decode step block (`mamba2_step`): 8 warps, 1 channel/warp =
+/// 8 channels/block, giving 512 blocks × 8 warps = 24 warps/SM on RTX 5090
+/// with 4 state floats/thread hoisted before the conv barrier.
+const STEP_WARPS: usize = 8;
+/// Threads of a decode step block.
+const STEP_BLOCK: usize = STEP_WARPS * 32;
+/// Channels one warp walks in the pass scan (`mamba2_steps`).
 const CH_PER_WARP: usize = 4;
-/// Channels of one head a block takes.
+/// Channels of one head a block takes in the pass scan (`mamba2_steps`).
 const CH_PER_BLOCK: usize = WARPS * CH_PER_WARP;
-/// Shared f32s a block stages: its group's `B` and `C`, then its `x`.
+/// Channels of one head a block takes in `mamba2_step` and `mamba2_norm_rows`.
+const STEP_CH_PER_BLOCK: usize = STEP_WARPS;
+/// Shared f32s a decode step block stages: its group's `B` and `C`, then its `x`.
+const STEP_STAGED: usize = 2 * STATE + STEP_CH_PER_BLOCK;
+/// Shared f32s a pass scan block stages: its group's `B` and `C`, then its `x`.
 const STAGED: usize = 2 * STATE + CH_PER_BLOCK;
 /// Tokens of one stage of the pass's scan ([`mamba2_steps`]): the stage holds
 /// each token's group `B` and `C`, its 16 `x` channels, its head's `σ` and
@@ -158,7 +169,9 @@ const STAGE_ROUNDS: usize = (STAGE_T * TOKEN_STAGED).div_ceil(BLOCK);
 // scan and the conv are written for these widths. Their `requires` take
 // integer literals, not constants, and spell `STATE`, `CONV_TAPS`,
 // `CH_PER_BLOCK` and `RING_ROWS` as 128, 4, 16 and 11.
-const _: () = assert!(BLOCK == 128 && STATE == 128 && CONV_TAPS == 4 && CH_PER_BLOCK == 16);
+const _: () = assert!(
+    BLOCK == 128 && STATE == 128 && CONV_TAPS == 4 && CH_PER_BLOCK == 16 && STEP_CH_PER_BLOCK == 8
+);
 const _: () = assert!(RING_ROWS == 11);
 
 /// Whether channel `k` of the chunk exists (`chunk·16 + k < head_dim`), the
@@ -178,24 +191,24 @@ mod mamba2_kernels {
 
     /// One Mamba-2 decode token (module doc): block `b` is group `b / (per ·
     /// chunks)`, head `b % (per · chunks) / chunks` of it, channels
-    /// `16 · (b % chunks) ..` of that head.
+    /// `8 · (b % chunks) ..` of that head.
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(128)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (128, 1, 1),
+        block = (256, 1, 1),
         requires = (
             per >= 1,
             n_group >= 1,
             head_dim >= 1,
             has_norm <= 1,
             n_head == per * n_group,
-            chunks * 16 >= head_dim,
-            chunks * 16 < head_dim + 16,
+            chunks * 8 >= head_dim,
+            chunks * 8 < head_dim + 8,
             xbc.len() >= n_head * head_dim + 2 * n_group * 128,
             dt.len() >= n_head,
             dt_bias.len() >= n_head,
@@ -239,8 +252,9 @@ mod mamba2_kernels {
         mut part: DisjointSlice<f64>,
         mut done: DisjointSlice<u32>,
     ) {
-        static mut STAGE: SharedArray<f32, STAGED> = SharedArray::UNINIT;
-        static mut YS: SharedArray<f32, CH_PER_BLOCK> = SharedArray::UNINIT;
+        static mut STAGE: SharedArray<f32, STEP_STAGED> = SharedArray::UNINIT;
+        static mut YS: SharedArray<f32, STEP_CH_PER_BLOCK> = SharedArray::UNINIT;
+        static mut PART_S: SharedArray<f64, STEP_BLOCK> = SharedArray::UNINIT;
         static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
         static mut SCALE: SharedArray<f32, 1> = SharedArray::UNINIT;
 
@@ -267,56 +281,74 @@ mod mamba2_kernels {
         let conv_dim = inner + 2 * n_group * STATE;
         // SAFETY: block-shared arrays of this block, reached without a
         // reference to a `static mut`; the barriers below order their users.
-        let (cs, ys, last, sc) = unsafe {
+        let (cs, ys, part_s, last, sc) = unsafe {
             (
                 SharedArray::as_raw_mut_ptr(&raw mut STAGE),
                 SharedArray::as_raw_mut_ptr(&raw mut YS),
+                SharedArray::as_raw_mut_ptr(&raw mut PART_S),
                 SharedArray::as_raw_mut_ptr(&raw mut LAST),
                 SharedArray::as_raw_mut_ptr(&raw mut SCALE),
             )
         };
         let (yp, ringp, statep) = (y.as_mut_ptr(), ring.as_mut_ptr(), state.as_mut_ptr());
+
+        // Hoist this warp's 4 state floats BEFORE the conv staging loop and
+        // barrier so DRAM state loads overlap conv + exp/ln_1p latency.
+        let ch = chunk * STEP_CH_PER_BLOCK + wid;
+        let ch_live = ch < hd;
+        let sbase = (h * hd + ch) * STATE + lane;
+        let (mut s0, mut s1, mut s2, mut s3) = if ch_live {
+            // SAFETY: ch < hd and lane < 32 put sbase + 96 < n_head·hd·STATE <=
+            // state.len() by the launch contract.
+            unsafe {
+                (
+                    *statep.add(sbase),
+                    *statep.add(sbase + 32),
+                    *statep.add(sbase + 64),
+                    *statep.add(sbase + 96),
+                )
+            }
+        } else {
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        };
+
         // SAFETY: pos_at < pos.len() by the contract.
         let p = unsafe { *pos.get_unchecked(pos_at as usize) } as usize;
 
-        // Stage the conv outputs: item i < 128 is `B` channel i of the
-        // group, 128 <= i < 256 its `C` channel i − 128, then the block's
-        // channels of `x`. The ring slot of `p` takes each channel's input
-        // once: from the block that owns it.
-        let c_x = h * hd + chunk * CH_PER_BLOCK;
-        #[unroll]
-        for round in 0usize..3 {
-            let item = tid + BLOCK * round;
-            if item < STAGED {
-                let (c, live, writes) = if item < STATE {
-                    (inner + g * STATE + item, true, r == 0)
-                } else if item < 2 * STATE {
-                    (
-                        inner + n_group * STATE + g * STATE + (item - STATE),
-                        true,
-                        r == 0,
-                    )
-                } else {
-                    let k = item - 2 * STATE;
-                    (c_x + k, chunk * CH_PER_BLOCK + k < hd, true)
-                };
-                if live {
-                    // SAFETY: c < conv_dim <= xbc.len(), conv_b.len() and
-                    // CONV_TAPS·c + 3 < conv_w.len() by the contract; the
-                    // ring holds RING_ROWS·conv_dim values; the slot of `p`
-                    // is none of the three the conv reads, and channel `c`'s
-                    // slot is written by this thread alone; item < STAGED.
-                    unsafe {
-                        let cur = *xbc.get_unchecked(c);
-                        let x0 = ring_input(ringp.cast_const(), RING_ROWS, p, 3, conv_dim, c);
-                        let x1 = ring_input(ringp.cast_const(), RING_ROWS, p, 2, conv_dim, c);
-                        let x2 = ring_input(ringp.cast_const(), RING_ROWS, p, 1, conv_dim, c);
-                        *cs.add(item) = conv_out(x0, x1, x2, cur, conv_w, conv_b, c);
-                        if writes {
-                            *ringp.add(p % RING_ROWS * conv_dim + c) = cur;
-                        }
-                    }
+        // Stage all 256 B and C conv outputs in one parallel round, then the
+        // block's 8 x channels.
+        let c_x = h * hd + chunk * STEP_CH_PER_BLOCK;
+        {
+            let c = if tid < STATE {
+                inner + g * STATE + tid
+            } else {
+                inner + n_group * STATE + g * STATE + (tid - STATE)
+            };
+            // SAFETY: c < conv_dim <= xbc.len(), conv_b.len() and CONV_TAPS·c + 3
+            // < conv_w.len(); tid < 2*STATE < STEP_STAGED; ring slot of p is disjoint
+            // from its 3 predecessor slots and written only by group block r == 0.
+            unsafe {
+                let cur = *xbc.get_unchecked(c);
+                let x0 = ring_input(ringp.cast_const(), RING_ROWS, p, 3, conv_dim, c);
+                let x1 = ring_input(ringp.cast_const(), RING_ROWS, p, 2, conv_dim, c);
+                let x2 = ring_input(ringp.cast_const(), RING_ROWS, p, 1, conv_dim, c);
+                *cs.add(tid) = conv_out(x0, x1, x2, cur, conv_w, conv_b, c);
+                if r == 0 {
+                    *ringp.add(p % RING_ROWS * conv_dim + c) = cur;
                 }
+            }
+        }
+        if tid < STEP_CH_PER_BLOCK && chunk * STEP_CH_PER_BLOCK + tid < hd {
+            let c = c_x + tid;
+            // SAFETY: c < inner < conv_dim; 2*STATE + tid < STEP_STAGED;
+            // ring slot of p for x channel c is owned by this block/thread alone.
+            unsafe {
+                let cur = *xbc.get_unchecked(c);
+                let x0 = ring_input(ringp.cast_const(), RING_ROWS, p, 3, conv_dim, c);
+                let x1 = ring_input(ringp.cast_const(), RING_ROWS, p, 2, conv_dim, c);
+                let x2 = ring_input(ringp.cast_const(), RING_ROWS, p, 1, conv_dim, c);
+                *cs.add(2 * STATE + tid) = conv_out(x0, x1, x2, cur, conv_w, conv_b, c);
+                *ringp.add(p % RING_ROWS * conv_dim + c) = cur;
             }
         }
         thread::sync_threads();
@@ -344,7 +376,7 @@ mod mamba2_kernels {
         };
         let decay = mul_rn_f32(sigma, a_h).exp();
 
-        // SAFETY: lane + 96 + 128 < STAGED; written before the barrier above.
+        // SAFETY: lane + 96 + 128 < STEP_STAGED; written before the barrier above.
         let (bq, cq) = unsafe {
             (
                 [
@@ -362,137 +394,144 @@ mod mamba2_kernels {
             )
         };
 
-        // The warp's four channels: their state first, all loads in flight.
-        let mut s = [0.0f32; CH_PER_WARP * 4];
-        #[unroll]
-        for i in 0usize..CH_PER_WARP {
-            let ch = chunk * CH_PER_BLOCK + wid * CH_PER_WARP + i;
-            if ch < hd {
-                let base = (h * hd + ch) * STATE + lane;
-                #[unroll]
-                for j in 0usize..4 {
-                    // SAFETY: (h·hd + ch)·128 + lane + 96 < n_head·hd·128 <=
-                    // state.len() by the contract.
-                    s[4 * i + j] = unsafe { *statep.add(base + 32 * j) };
+        if ch_live {
+            let at = h * hd + ch;
+            // SAFETY: 2·STATE + wid < STEP_STAGED, written before the barrier.
+            let x = unsafe { *cs.add(2 * STATE + wid) };
+            let x_dt = mul_rn_f32(x, sigma);
+            s0 = mul_rn_f32(s0, decay) + mul_rn_f32(bq[0], x_dt);
+            s1 = mul_rn_f32(s1, decay) + mul_rn_f32(bq[1], x_dt);
+            s2 = mul_rn_f32(s2, decay) + mul_rn_f32(bq[2], x_dt);
+            s3 = mul_rn_f32(s3, decay) + mul_rn_f32(bq[3], x_dt);
+            let mut acc = mul_rn_f32(s0, cq[0]);
+            acc += mul_rn_f32(s1, cq[1]);
+            acc += mul_rn_f32(s2, cq[2]);
+            acc += mul_rn_f32(s3, cq[3]);
+            acc += warp::shuffle_xor_f32(acc, 16);
+            acc += warp::shuffle_xor_f32(acc, 8);
+            acc += warp::shuffle_xor_f32(acc, 4);
+            acc += warp::shuffle_xor_f32(acc, 2);
+            acc += warp::shuffle_xor_f32(acc, 1);
+            // SAFETY: at < inner <= z.len().
+            let zv = unsafe { *z.get_unchecked(at) };
+            let v = mul_rn_f32(silu(zv), acc + mul_rn_f32(x, d_h));
+            if lane == 0 {
+                if !v.is_finite() {
+                    fault.raise(FaultSite::Mamba2Scan);
                 }
-            }
-        }
-        #[unroll]
-        for i in 0usize..CH_PER_WARP {
-            let k = wid * CH_PER_WARP + i;
-            let ch = chunk * CH_PER_BLOCK + k;
-            if ch < hd {
-                let at = h * hd + ch;
-                // SAFETY: 2·STATE + k < STAGED, written before the barrier.
-                let x = unsafe { *cs.add(2 * STATE + k) };
-                let x_dt = mul_rn_f32(x, sigma);
-                let mut acc = 0.0f32;
-                #[unroll]
-                for j in 0usize..4 {
-                    let u = mul_rn_f32(s[4 * i + j], decay) + mul_rn_f32(bq[j], x_dt);
-                    s[4 * i + j] = u;
-                    acc += mul_rn_f32(u, cq[j]);
-                }
-                acc += warp::shuffle_xor_f32(acc, 16);
-                acc += warp::shuffle_xor_f32(acc, 8);
-                acc += warp::shuffle_xor_f32(acc, 4);
-                acc += warp::shuffle_xor_f32(acc, 2);
-                acc += warp::shuffle_xor_f32(acc, 1);
-                // SAFETY: at < inner <= z.len().
-                let zv = unsafe { *z.get_unchecked(at) };
-                let v = mul_rn_f32(silu(zv), acc + mul_rn_f32(x, d_h));
-                let base = at * STATE + lane;
-                #[unroll]
-                for j in 0usize..4 {
-                    // SAFETY: as the loads above; each element is this
-                    // lane's own, read before this store.
-                    unsafe { *statep.add(base + 32 * j) = s[4 * i + j] };
-                }
-                if lane == 0 {
-                    if !v.is_finite() {
-                        fault.raise(FaultSite::Mamba2Scan);
-                    }
-                    // SAFETY: at < inner <= y.len(); k < CH_PER_BLOCK; lane 0
-                    // of this warp is the only writer of both.
-                    unsafe {
+                // SAFETY: wid < STEP_CH_PER_BLOCK; at < inner <= y.len();
+                // lane 0 of this warp is the only writer.
+                unsafe {
+                    if has_norm == 0 {
                         *yp.add(at) = v;
-                        *ys.add(k) = v;
+                    } else {
+                        *ys.add(wid) = v;
                     }
                 }
             }
         }
         if has_norm == 0 {
+            if ch_live {
+                // SAFETY: ch < hd and lane < 32 put sbase + 96 < n_head·hd·STATE <=
+                // state.len() by the launch contract; disjoint per (h, ch, lane).
+                unsafe {
+                    *statep.add(sbase) = s0;
+                    *statep.add(sbase + 32) = s1;
+                    *statep.add(sbase + 64) = s2;
+                    *statep.add(sbase + 96) = s3;
+                }
+            }
             return;
         }
 
-        // The group's norm. Each block's partial sum of squares, in channel
-        // order, then a fence, a barrier and one ticket per block.
+        // The group's norm: thread 0 alone writes this block's 8 contiguous
+        // `y` values and its `part[b]`, then issues a single threadfence() +
+        // atomic ticket before any block writes back `state`. That keeps all
+        // 255 other threads out of membar.gl and lets state writeback overlap
+        // the last block's norm.
         thread::sync_threads();
         let (width, pbase) = (per * hd, g * bpg);
         if tid == 0 {
             let mut sum = 0.0f64;
             let mut k = 0usize;
-            while k < CH_PER_BLOCK && chunk * CH_PER_BLOCK + k < hd {
-                // SAFETY: k < CH_PER_BLOCK; the lanes 0 wrote it before the
-                // barrier above.
+            while k < STEP_CH_PER_BLOCK && chunk * STEP_CH_PER_BLOCK + k < hd {
+                // SAFETY: k < STEP_CH_PER_BLOCK; lane 0 of warp k wrote ys[k]
+                // before the barrier.
                 let v = unsafe { *ys.add(k) };
+                // SAFETY: c_x + k < inner <= y.len() by the launch contract;
+                // block b's thread 0 is the only writer to this channel slice.
+                unsafe { *yp.add(c_x + k) = v };
                 sum += f64::from(mul_rn_f32(v, v));
                 k += 1;
             }
             // SAFETY: b < n_head·chunks <= part.len() by the contract; this
             // block's thread 0 is the only writer.
             unsafe { *part.as_mut_ptr().add(b) = sum };
-        }
-        threadfence();
-        thread::sync_threads();
-        if tid == 0 {
+            threadfence();
             // SAFETY: g < n_group <= done.len() (has_norm = 1); every access
             // to done[g] on the card is atomic.
             let count = unsafe { DeviceAtomicU32::from_ptr(done.as_mut_ptr().add(g)) };
-            // The ticket's release orders this block's writes before it; the
-            // last block's acquire sees every block's.
             let is_last = count.fetch_add(1, AtomicOrdering::AcqRel) + 1 == bpg as u32;
-            let mut scale = 0.0f32;
             if is_last {
-                // Every block of the group has drawn its ticket.
                 count.store(0, AtomicOrdering::Relaxed);
-                // Every partial and every `y` of the group is published
-                // (volatile loads: this block's L1 never held another
-                // block's values, and a volatile load does not ask it). The
-                // block's one sum of the partials in block order, and its
-                // scale, are thread 0's: the other threads read the scale
-                // below.
-                let pp = part.as_mut_ptr();
-                let mut total = 0.0f64;
-                let mut i = 0usize;
-                while i < bpg {
-                    // SAFETY: pbase + i < (g + 1)·bpg <= n_head·chunks <=
-                    // part.len().
-                    total += unsafe { core::ptr::read_volatile(pp.add(pbase + i)) };
-                    i += 1;
-                }
-                let mean = (total / width as f64) as f32;
-                // A non-finite mean gives a NaN scale: each `o` below is NaN
-                // and raises.
-                scale = if mean.is_finite() {
-                    1.0 / (mean + eps).sqrt()
-                } else {
-                    f32::NAN
-                };
             }
-            // SAFETY: block-shared, one element each, read after the barrier
-            // below.
-            unsafe {
-                *last = u32::from(is_last);
-                *sc = scale;
-            }
+            // SAFETY: block-shared, one element, read after the barrier below.
+            unsafe { *last = u32::from(is_last) };
         }
         thread::sync_threads();
         // SAFETY: written by thread 0 before the barrier above.
-        let (is_last, scale) = unsafe { (*last, *sc) };
+        let is_last = unsafe { *last };
         if is_last == 0 {
+            if ch_live {
+                // SAFETY: ch < hd and lane < 32 put sbase + 96 < n_head·hd·STATE <=
+                // state.len() by the launch contract; disjoint per (h, ch, lane).
+                unsafe {
+                    *statep.add(sbase) = s0;
+                    *statep.add(sbase + 32) = s1;
+                    *statep.add(sbase + 64) = s2;
+                    *statep.add(sbase + 96) = s3;
+                }
+            }
             return;
         }
+
+        // Last block: load every block's partial in parallel into shared memory,
+        // then thread 0 sums them in exact block order.
+        let pp = part.as_mut_ptr();
+        let mut total = 0.0f64;
+        let mut p0 = 0usize;
+        while p0 < bpg {
+            if p0 + tid < bpg {
+                // SAFETY: pbase + p0 + tid < (g + 1)·bpg <= part.len(); tid < STEP_BLOCK.
+                unsafe {
+                    *part_s.add(tid) = core::ptr::read_volatile(pp.add(pbase + p0 + tid));
+                }
+            }
+            thread::sync_threads();
+            if tid == 0 {
+                let mut i = 0usize;
+                while i < STEP_BLOCK && p0 + i < bpg {
+                    // SAFETY: i < STEP_BLOCK; written before the barrier above.
+                    total += unsafe { *part_s.add(i) };
+                    i += 1;
+                }
+            }
+            thread::sync_threads();
+            p0 += STEP_BLOCK;
+        }
+        if tid == 0 {
+            let mean = (total / width as f64) as f32;
+            let scale = if mean.is_finite() {
+                1.0 / (mean + eps).sqrt()
+            } else {
+                f32::NAN
+            };
+            // SAFETY: block-shared, one element, read after the barrier below.
+            unsafe { *sc = scale };
+        }
+        thread::sync_threads();
+        // SAFETY: written by thread 0 before the barrier above.
+        let scale = unsafe { *sc };
 
         let ybase = g * width;
         let mut i = tid;
@@ -508,9 +547,20 @@ mod mamba2_kernels {
             if !o.is_finite() {
                 fault.raise(FaultSite::Mamba2Scan);
             }
-            // SAFETY: as the load above.
+            // SAFETY: at < (g + 1)·per·hd <= inner <= y.len(); this thread is
+            // the only writer to `yp[at]` in this final-block pass.
             unsafe { *yp.add(at) = o };
-            i += BLOCK;
+            i += STEP_BLOCK;
+        }
+        if ch_live {
+            // SAFETY: ch < hd and lane < 32 put sbase + 96 < n_head·hd·STATE <=
+            // state.len() by the launch contract; disjoint per (h, ch, lane).
+            unsafe {
+                *statep.add(sbase) = s0;
+                *statep.add(sbase + 32) = s1;
+                *statep.add(sbase + 64) = s2;
+                *statep.add(sbase + 96) = s3;
+            }
         }
     }
 
@@ -962,8 +1012,8 @@ mod mamba2_kernels {
             head_dim >= 1,
             u >= 1,
             n_head == per * n_group,
-            chunks * 16 >= head_dim,
-            chunks * 16 < head_dim + 16,
+            chunks * 8 >= head_dim,
+            chunks * 8 < head_dim + 8,
             gain.len() >= n_head * head_dim,
             y.len() >= u * n_head * head_dim
         )
@@ -1010,18 +1060,18 @@ mod mamba2_kernels {
         let yp = y.as_mut_ptr();
 
         // The step's partials: chunk `ci` (head ci / chunks of the group, its
-        // 16 channels from 16·(ci mod chunks)) summed in channel order, then
-        // the chunks summed in order by thread 0, BLOCK chunks a round.
+        // 8 channels from 8·(ci mod chunks)) summed in channel order, then the
+        // chunks summed in order by thread 0, BLOCK chunks a round.
         let mut total = 0.0f64;
         let mut base = 0usize;
         while base < bpg {
             let ci = base + tid;
             if ci < bpg {
-                let c0 = ci % chunks * CH_PER_BLOCK;
+                let c0 = ci % chunks * STEP_CH_PER_BLOCK;
                 let first = ybase + ci / chunks * hd + c0;
                 let mut sum = 0.0f64;
                 let mut k = 0usize;
-                while k < CH_PER_BLOCK && c0 + k < hd {
+                while k < STEP_CH_PER_BLOCK && c0 + k < hd {
                     // SAFETY: first + k < ybase + width <= u·n_head·hd <=
                     // y.len() by the contract.
                     let v = unsafe { *yp.add(first + k) };
@@ -1133,12 +1183,22 @@ unsafe fn conv_out(
 ) -> f32 {
     // SAFETY: by the contract above.
     unsafe {
-        let w = 4 * c;
+        let [w0, w1, w2, w3] = if let Some(wv) = as_vectors::<F32x4>(conv_w) {
+            (*wv.get_unchecked(c)).to_array()
+        } else {
+            let w = 4 * c;
+            [
+                *conv_w.get_unchecked(w),
+                *conv_w.get_unchecked(w + 1),
+                *conv_w.get_unchecked(w + 2),
+                *conv_w.get_unchecked(w + 3),
+            ]
+        };
         let mut acc = 0.0f32;
-        acc += mul_rn_f32(x0, *conv_w.get_unchecked(w));
-        acc += mul_rn_f32(x1, *conv_w.get_unchecked(w + 1));
-        acc += mul_rn_f32(x2, *conv_w.get_unchecked(w + 2));
-        acc += mul_rn_f32(cur, *conv_w.get_unchecked(w + 3));
+        acc += mul_rn_f32(x0, w0);
+        acc += mul_rn_f32(x1, w1);
+        acc += mul_rn_f32(x2, w2);
+        acc += mul_rn_f32(cur, w3);
         silu(acc + *conv_b.get_unchecked(c))
     }
 }
@@ -1183,7 +1243,7 @@ impl Mamba2Scratch {
         Ok(Mamba2Scratch {
             part: DeviceBuffer::zeroed(
                 stream,
-                g.n_heads * shape.head_dim().div_ceil(CH_PER_BLOCK),
+                g.n_heads * shape.head_dim().div_ceil(STEP_CH_PER_BLOCK),
             )?,
             done: DeviceBuffer::zeroed(stream, g.n_groups)?,
         })
@@ -1364,7 +1424,7 @@ impl Mamba2Kernels {
         let head_dim = shape.head_dim();
         let state_len = inner * STATE;
         let ring_len = RING_ROWS * conv_dim;
-        let blocks = heads * head_dim.div_ceil(CH_PER_BLOCK);
+        let blocks = heads * head_dim.div_ceil(STEP_CH_PER_BLOCK);
         let lens = [
             ("xbc", xbc.len(), conv_dim),
             ("dt", dt.len(), heads),
@@ -1388,10 +1448,10 @@ impl Mamba2Kernels {
                 format!("{name}.len() {got} < {need}"),
             ));
         }
-        let chunks = head_dim.div_ceil(CH_PER_BLOCK);
+        let chunks = head_dim.div_ceil(STEP_CH_PER_BLOCK);
         let prep = self.module.prepare_mamba2_step(LaunchConfig1D::new(
             launch_u32(what, "blocks", blocks)?,
-            BLOCK as u32,
+            STEP_BLOCK as u32,
             0,
         ))?;
         self.module.mamba2_step(
@@ -1537,6 +1597,7 @@ impl Mamba2Kernels {
             crate::mamba2_ssd::refuse(what, shape, &scratch.conv, y, state)?;
         }
         let chunks = head_dim.div_ceil(CH_PER_BLOCK);
+        let norm_chunks = head_dim.div_ceil(STEP_CH_PER_BLOCK);
         let blocks = heads * chunks;
         let conv_items = u * conv_dim + u * heads;
         let conv_blocks = conv_items.div_ceil(BLOCK);
@@ -1546,12 +1607,13 @@ impl Mamba2Kernels {
             launch_u32(what, "ld", ld)?,
             launch_u32(what, "pos_at", pos_at)?,
         );
-        let (u32_heads, u32_per, u32_groups, u32_hd, u32_chunks) = (
+        let (u32_heads, u32_per, u32_groups, u32_hd, u32_chunks, u32_norm_chunks) = (
             launch_u32(what, "n_head", heads)?,
             launch_u32(what, "per", heads / groups)?,
             launch_u32(what, "n_group", groups)?,
             launch_u32(what, "head_dim", head_dim)?,
             launch_u32(what, "chunks", chunks)?,
+            launch_u32(what, "norm_chunks", norm_chunks)?,
         );
         let u32_x0 = launch_u32(what, "x0", x0)?;
         let conv_rows = self.module.prepare_mamba2_conv_rows(LaunchConfig1D::new(
@@ -1652,8 +1714,18 @@ impl Mamba2Kernels {
         )?;
         if let (Some(gain), Some(prep)) = (norm, normed) {
             self.module.mamba2_norm_rows(
-                stream, &prep, gain, eps, u32_u, u32_heads, u32_per, u32_groups, u32_hd,
-                u32_chunks, fault, y,
+                stream,
+                &prep,
+                gain,
+                eps,
+                u32_u,
+                u32_heads,
+                u32_per,
+                u32_groups,
+                u32_hd,
+                u32_norm_chunks,
+                fault,
+                y,
             )?;
         }
         Ok(())

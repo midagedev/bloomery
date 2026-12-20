@@ -137,6 +137,18 @@ pub(super) fn sel32_words(
     Ok(())
 }
 
+/// Whether `moe_in` pre-quantizes the normed hidden row into a 1-column
+/// `Q8Blocks32` alongside writing `t.buf.xn`, so `up_exps` (and a Q5_0 shared
+/// up) skip separate quantize launches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Prequant {
+    None,
+    /// Written into `acts.blocks32_at(hidden)` (shared by Q5_0 shared up and Q5_0 routed up).
+    Acts,
+    /// Written into column 0 of `ms.relu2[i].act_x` (Q8_0 shared up + Q5_0 routed up).
+    Buf,
+}
+
 /// One MoE layer's resident pieces.
 pub(super) struct MoeLayer {
     pub(super) norm: String,
@@ -168,9 +180,11 @@ pub(super) struct MoeLayer {
     fp4: bool,
     /// The shared expert's two projections.
     pub(super) shared: Shared,
+    /// Whether `moe_in` fuses `rms_norm` + 1-col `q5_quantize_q8`.
+    pub(super) prequant: Prequant,
     /// Whether the shared expert's chain may run on the branch stream beside the routed
-    /// chain ([`moe_core`]): an IQ2_XXS stack, whose q8_1 forms are apart from the routed
-    /// chain's ([`forks_apart`]).
+    /// chain ([`moe_core`]): an IQ2_XXS stack whose q8_1 forms are apart, or a dense Q8_0/Q5_0
+    /// site beside a latent-free `Sel32` routed leg whose scratch is disjoint.
     pub(super) fork: bool,
     pub(super) route: RouteOut,
 }
@@ -462,8 +476,35 @@ impl MoeLayer {
                 .file
                 .find(&p.up_exps)
                 .is_some_and(|(_, t)| kernels::card_planes_runs(t.ty));
-        let fork = matches!(shared, Shared::Sel { .. })
-            && forks_apart((width, ff, hidden, shf, hp.top_k_max()));
+        let up_is_q5_0 = form == Some(Form::Sel32)
+            && names
+                .file
+                .find(&p.up_exps)
+                .is_some_and(|(_, t)| t.ty == GgmlType::Q5_0);
+        let shared_up_q5_0 = matches!(&shared, Shared::Site { up, .. } if up.ty == SiteTy::Q5_0);
+        let prequant = if latent_down.is_none() && hidden <= crate::elem::RMS_NARROW_K {
+            if shared_up_q5_0 {
+                Prequant::Acts
+            } else if up_is_q5_0 {
+                Prequant::Buf
+            } else {
+                Prequant::None
+            }
+        } else {
+            Prequant::None
+        };
+        let site_fork = matches!(
+            &shared,
+            Shared::Site { up, down }
+                if matches!(up.ty, SiteTy::Q8_0 | SiteTy::Q5_0)
+                    && matches!(down.ty, SiteTy::Q8_0 | SiteTy::Q5_0)
+        ) && form == Some(Form::Sel32)
+            && latent_down.is_none()
+            && latent_up.is_none()
+            && shf != hidden;
+        let fork = (matches!(shared, Shared::Sel { .. })
+            && forks_apart((width, ff, hidden, shf, hp.top_k_max())))
+            || site_fork;
         let layer = MoeLayer {
             router,
             bias: names.planned_vector(&p.bias, n)?,
@@ -477,6 +518,7 @@ impl MoeLayer {
             form,
             fp4,
             shared,
+            prequant,
             fork,
             route,
             norm: names.planned_vector(&p.norm, hidden)?,
@@ -558,6 +600,17 @@ impl MoeLayer {
     }
 }
 
+/// Whether [`card_slots`] reads the column-0 pre-quantized activation that
+/// [`moe_in`] prepared or quantizes `input` itself (e.g. after a latent
+/// projection or on a placed shadow step).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CardInput {
+    /// Quantize `input` inside the routed leg.
+    Quantize,
+    /// Reuse the pre-quantized column 0 from `moe_in` when `m.prequant != Prequant::None`.
+    Prequant,
+}
+
 /// Layer `l`'s card slots over the one token's experts' input `input`
 /// (`width` values) at the places `sel` (an id below `m.n_card` a card
 /// expert; a [`HOST`](crate::hybrid::HOST) place is left alone): each slot's
@@ -571,6 +624,7 @@ pub(super) fn card_slots(
     (l, m): (usize, &MoeLayer),
     (input, sel): (&DeviceBuffer<f32>, &DeviceBuffer<u32>),
     (s, acts): (SlotBufs<'_>, &mut Acts),
+    card_in: CardInput,
 ) -> Result<(), GpuError> {
     let (gpu, what) = (cx.gpu, cx.what);
     match m.form()? {
@@ -613,7 +667,18 @@ pub(super) fn card_slots(
                 .iter_mut()
                 .find(|b| b.shape().ff == m.ff)
                 .ok_or_else(|| relu2_missing(m.ff))?;
-            k.relu2()?.enqueue(gpu, bufs, &run, None)
+            if card_in == CardInput::Prequant
+                && m.prequant != Prequant::None
+                && crate::imatrix::collector().is_none()
+            {
+                let ext = match m.prequant {
+                    Prequant::Acts => acts.blocks32_ref(cx.sh.hidden),
+                    Prequant::Buf | Prequant::None => None,
+                };
+                k.relu2()?.enqueue_prequant(gpu, bufs, &run, ext)
+            } else {
+                k.relu2()?.enqueue(gpu, bufs, &run, None)
+            }
         }
     }
 }
@@ -731,7 +796,7 @@ pub(super) fn one_expert(
 pub(super) fn moe_in(
     cx: &Cx<'_>,
     (l, m): (usize, &MoeLayer),
-    (t, acts): (&mut hybrid::Scratch, &mut Acts),
+    (t, ms, acts): (&mut hybrid::Scratch, &mut MoeScratch, &mut Acts),
     src: &DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
     let gpu = cx.gpu;
@@ -745,13 +810,44 @@ pub(super) fn moe_in(
             &mut t.buf.xn,
             gpu.layer_sink(l)?,
         ),
-        Shared::Site { .. } => hybrid::norm(cx, &m.norm, src, &mut t.buf.xn),
+        Shared::Site { .. } => {
+            hybrid::norm(cx, &m.norm, src, &mut t.buf.xn)?;
+            if crate::imatrix::collector().is_none() {
+                match m.prequant {
+                    Prequant::Acts => {
+                        let act = acts.blocks32_at(cx.what, cx.sh.hidden)?;
+                        return gpu.q5().enqueue_quantize_q8(
+                            gpu.stream(),
+                            &t.buf.xn,
+                            act,
+                            gpu.layer_sink(l)?,
+                        );
+                    }
+                    Prequant::Buf => {
+                        let bufs = ms
+                            .relu2
+                            .iter_mut()
+                            .find(|b| b.shape().ff == m.ff)
+                            .ok_or_else(|| relu2_missing(m.ff))?;
+                        return gpu.q5().enqueue_quantize_q8_cols(
+                            gpu.stream(),
+                            &t.buf.xn,
+                            bufs.act_x_mut(),
+                            1,
+                            gpu.layer_sink(l)?,
+                        );
+                    }
+                    Prequant::None => {}
+                }
+            }
+            Ok(())
+        }
     }
 }
 
 /// The shared expert's chain on the normed row, enqueued on `stream`: the up, the squared
-/// ReLU (inside the quantize for an IQ2_XXS stack) and the down, into `s.sh`. A dense site's
-/// projections take no stream and run on the main stream, so `stream` is the main stream there.
+/// ReLU (fused into the up gemv for Q8_0 or the down quantize for Q5_0 / IQ2_XXS) and the
+/// down, into `s.sh`.
 fn shared_chain(
     cx: &Cx<'_>,
     (k, sh): (&MoeKernels, MoeShape),
@@ -780,10 +876,48 @@ fn shared_chain(
             one_expert(cx, k, stream, l, down, hidden, act, &s.zero_id, &mut s.sh)
         }
         Shared::Site { up, down } => {
-            up.project(&cx.gqa(), acts, l, &t.buf.xn, &mut s.sh_up)?;
+            let no_imatrix = crate::imatrix::collector().is_none();
+            if no_imatrix && up.ty == SiteTy::Q8_0 {
+                let (qs, d) = crate::site::q8_0_planes(cx.w, what, up.name())?;
+                gpu.q8f32()
+                    .enqueue_q8_0_gemv_relu_sqr(stream, qs, d, &t.buf.xn, &mut s.sh_relu)?;
+                return down.project_on(stream, &cx.gqa(), acts, l, &s.sh_relu, &mut s.sh);
+            }
+            if no_imatrix && up.ty == SiteTy::Q5_0 && m.prequant == Prequant::Acts {
+                let act_in = acts.blocks32_ref(hidden).ok_or_else(|| {
+                    GpuError::state(what, "prequantized Q8Blocks32 for shared up")
+                })?;
+                crate::site::blocks32_gemv_on(
+                    gpu,
+                    stream,
+                    (up.ty, cx.w, up.name()),
+                    act_in,
+                    &mut s.sh_up,
+                )?;
+                if down.ty == SiteTy::Q5_0 {
+                    let act_dn = acts.blocks32_at(what, sh.shared_ff)?;
+                    gpu.q5().enqueue_quantize_q8_relu_sqr(
+                        stream,
+                        &s.sh_up,
+                        act_dn,
+                        gpu.layer_sink(l)?,
+                    )?;
+                    return crate::site::blocks32_gemv_on(
+                        gpu,
+                        stream,
+                        (down.ty, cx.w, down.name()),
+                        act_dn,
+                        &mut s.sh,
+                    );
+                }
+                gpu.elem()
+                    .enqueue_relu_sqr(stream, &s.sh_up, sh.shared_ff, &mut s.sh_relu)?;
+                return down.project_on(stream, &cx.gqa(), acts, l, &s.sh_relu, &mut s.sh);
+            }
+            up.project_on(stream, &cx.gqa(), acts, l, &t.buf.xn, &mut s.sh_up)?;
             gpu.elem()
                 .enqueue_relu_sqr(stream, &s.sh_up, sh.shared_ff, &mut s.sh_relu)?;
-            down.project(&cx.gqa(), acts, l, &s.sh_relu, &mut s.sh)
+            down.project_on(stream, &cx.gqa(), acts, l, &s.sh_relu, &mut s.sh)
         }
     }
 }
@@ -810,20 +944,43 @@ pub(super) fn moe_core(
     let stream = gpu.stream();
     let fork = if m.fork { Some(branch.fork()?) } else { None };
     let side = fork.as_ref().map_or(stream, Forked::stream);
-    shared_chain(cx, (k, sh), (l, &*m), (&*t, &mut *s, &mut *acts), side)?;
-    k.routers.enqueue(
-        stream,
-        cx.w.f32_tensor(what, &m.router)?,
-        &t.buf.xn,
-        cx.f32(&m.bias)?,
-        sh.scale,
-        &mut m.route,
-        gpu.layer_sink(l)?,
-    )?;
+    if fork.is_some() {
+        // Enqueue the small 32-block router on the main stream FIRST so it
+        // dispatches immediately alongside shared_chain on `side` instead of
+        // waiting behind shared_up's full-GPU grid.
+        k.routers.enqueue(
+            stream,
+            cx.w.f32_tensor(what, &m.router)?,
+            &t.buf.xn,
+            cx.f32(&m.bias)?,
+            sh.scale,
+            &mut m.route,
+            gpu.layer_sink(l)?,
+        )?;
+        shared_chain(cx, (k, sh), (l, &*m), (&*t, &mut *s, &mut *acts), side)?;
+    } else {
+        shared_chain(cx, (k, sh), (l, &*m), (&*t, &mut *s, &mut *acts), side)?;
+        k.routers.enqueue(
+            stream,
+            cx.w.f32_tensor(what, &m.router)?,
+            &t.buf.xn,
+            cx.f32(&m.bias)?,
+            sh.scale,
+            &mut m.route,
+            gpu.layer_sink(l)?,
+        )?;
+    }
     if let Some(site) = &m.latent_down {
         site.project(&cx.gqa(), acts, l, &t.buf.xn, &mut s.lat)?;
         let (lat, slots) = s.lat_and_slots();
-        card_slots(cx, (k, sh), (l, &*m), (lat, m.route.ids()), (slots, acts))?;
+        card_slots(
+            cx,
+            (k, sh),
+            (l, &*m),
+            (lat, m.route.ids()),
+            (slots, acts),
+            CardInput::Quantize,
+        )?;
     } else {
         card_slots(
             cx,
@@ -831,21 +988,22 @@ pub(super) fn moe_core(
             (l, &*m),
             (&t.buf.xn, m.route.ids()),
             (s.slots(), acts),
+            CardInput::Prequant,
         )?;
     }
-    let MoeScratch {
-        down, relu2, moe, ..
-    } = &mut *s;
-    gpu.elem().enqueue_weighted_sum(
-        stream,
-        down_of(m, down, relu2)?,
-        m.route.weights(),
-        sh.width,
-        sh.top_k as u32,
-        1,
-        moe,
-    )?;
     if let Some(site) = &m.latent_up {
+        let MoeScratch {
+            down, relu2, moe, ..
+        } = &mut *s;
+        gpu.elem().enqueue_weighted_sum(
+            stream,
+            down_of(m, down, relu2)?,
+            m.route.weights(),
+            sh.width,
+            sh.top_k as u32,
+            1,
+            moe,
+        )?;
         site.project(&cx.gqa(), acts, l, &s.moe, &mut t.buf.delta)?;
     }
     if let Some(fork) = fork {
@@ -854,20 +1012,28 @@ pub(super) fn moe_core(
     Ok(())
 }
 
-/// A MoE layer's output side: [`layer_out`] of the layer's delta (the latent up's output, or
-/// the experts' sum itself where the file has no latent) and the shared expert's down, with the
-/// residual `src`, into `dst`.
+/// A MoE layer's output side: [`layer_out`] of the latent up's delta and the shared expert's
+/// down with the residual `src`, or — where the file has no latent — `weighted_sum_add2`
+/// combining the routed down slots, the shared expert's down and the residual in one launch.
 pub(super) fn moe_out(
     cx: &Cx<'_>,
+    sh: MoeShape,
     m: &MoeLayer,
     (t, s): (&hybrid::Scratch, &MoeScratch),
     (src, dst): (&DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
 ) -> Result<(), GpuError> {
-    let delta: &DeviceBuffer<f32> = match &m.latent_up {
-        Some(_) => &t.buf.delta,
-        None => &s.moe,
-    };
-    layer_out(cx, (delta, &s.sh), src, dst)
+    if m.latent_up.is_some() {
+        layer_out(cx, (&t.buf.delta, &s.sh), src, dst)
+    } else {
+        cx.gpu.elem().enqueue_weighted_sum_add2(
+            cx.gpu.stream(),
+            card_down(m, s)?,
+            m.route.weights(),
+            (&s.sh, src),
+            (sh.width, sh.top_k as u32),
+            dst,
+        )
+    }
 }
 
 /// The layer's output row: `dst = (delta + sh) + src`, the routed delta plus the shared

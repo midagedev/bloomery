@@ -452,7 +452,14 @@ fn shadow(
     }
     if m.n_card > 0 {
         let input = leg.hybrid().boundary().normed();
-        card_slots(cx, (k, sh), (l, m), (input, &side.sel), (s.slots(), acts))?;
+        card_slots(
+            cx,
+            (k, sh),
+            (l, m),
+            (input, &side.sel),
+            (s.slots(), acts),
+            super::moe::CardInput::Quantize,
+        )?;
     }
     match &m.shared {
         Shared::Sel { down, .. } => {

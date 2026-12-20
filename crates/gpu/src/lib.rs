@@ -24,6 +24,7 @@
 )]
 
 use cuda_core::{CudaContext, CudaModule, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::float::add_rn_f32;
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, warp};
 use cuda_host::cuda_module;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1778,6 +1779,53 @@ mod kernels {
             // SAFETY: only lane 0 writes; warp `row` owns y[row].
             unsafe {
                 *y.get_unchecked_mut(row) = s0;
+            }
+        }
+    }
+
+    /// `y[r] = res[r] + (W · x)[r]` for a one-column Q4_K weight, two warps
+    /// per 64-thread block: bit for bit `q4k_gemv` followed by `elem::add`
+    /// with 4× grid spread on narrow hidden rows (e.g. 2688).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            w.len() >= n_rows * 36 * n_sb,
+            q.len() >= 256 * iters,
+            s8.len() >= 8 * n_sb,
+            d8.len() >= 2 * n_sb,
+            res.len() >= n_rows,
+            y.len() >= n_rows
+        )
+    )]
+    pub fn q4k_gemv_w2_add(
+        w: &[u32],
+        q: &[u32],
+        s8: &[i32],
+        d8: &[f32],
+        res: &[f32],
+        n_rows: u32,
+        n_sb: u32,
+        iters: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let row = thread::index_1d().get() / 32;
+        if row >= n_rows as usize {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        let f0 = q4k_row_dot_1col(w, q, s8, d8, n_sb as usize, iters, row, 0, lane);
+        let s0 = warp::reduce_sum_f32(f0);
+        if lane == 0 {
+            // SAFETY: row < n_rows <= res.len(), y.len() by the launch contract.
+            unsafe {
+                *y.get_unchecked_mut(row) = add_rn_f32(*res.get_unchecked(row), s0);
             }
         }
     }
@@ -3928,6 +3976,51 @@ impl Gpu {
                 y,
             )?;
         }
+        Ok(())
+    }
+
+    /// Enqueue `y = res + w · act` for a one-column Q4_K weight in one launch
+    /// (`q4k_gemv_w2_add`): bit for bit `enqueue_gemv_q4k` followed by
+    /// `elem::add`. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gemv_q4k_add(
+        &self,
+        w: &DeviceTensor<u32>,
+        act: &Q8Act,
+        res: &DeviceBuffer<f32>,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_gemv_q4k_add";
+        let (n_rows, m, n_sb) = (w.rows(), act.m(), act.n_sb());
+        if m != 1 || w.cols() != 36 * n_sb || res.len() < n_rows || y.len() < n_rows {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "m={m}, w {}x{} (want cols {}), res.len() {}, y.len() {}",
+                    n_rows,
+                    w.cols(),
+                    36 * n_sb,
+                    res.len(),
+                    y.len()
+                ),
+            ));
+        }
+        let n_rows = launch_u32(what, "n_rows", n_rows)?;
+        let n_sb = launch_u32(what, "n_sb", n_sb)?;
+        let cfg = LaunchConfig1D::new(n_rows.div_ceil(2), 64, 0);
+        let prep = self.module.prepare_q4k_gemv_w2_add(cfg)?;
+        self.module.q4k_gemv_w2_add(
+            &self.stream,
+            &prep,
+            w.buf(),
+            &act.q4,
+            &act.s8,
+            &act.d8,
+            res,
+            n_rows,
+            n_sb,
+            n_sb.div_ceil(4),
+            y,
+        )?;
         Ok(())
     }
 

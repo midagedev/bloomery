@@ -1,0 +1,27 @@
+# Cascade-3 30B-A3B Q4_K_M-dense8 decode throughput A/B on DGX Spark GB10 (sm_121a).
+# Baseline 0.4.10 measured 62.1 tok/s against llama.cpp 66.5 tok/s on dense8.
+# Changes on this branch (all bit-exact): mamba2_step STEP_BLOCK=256 + hoisted state loads + single-thread
+# fence/ticket; uniform q5_0_row_dot_1col + q5_0_gemv_w2 / q8_0_gemv_w2; fused QKV trio/pair, fused Q8_0/Q4_K
+# residual add (add_rn_f32), fused Q8_0/Q5_0 relu_sqr, weighted_sum_add2, Prequant column-0 reuse, router-first
+# concurrent branch fork, and router_body_1row.
+# Derived on GB10 (273 GB/s unified memory, 48 SMs): graph nodes cut 444 -> 357 (-87 launches) plus improved
+# Mamba-2 and Q5_0/Q8_0 occupancy predict +6..18 % over 0.4.10 (~66..73 tok/s).
+kind: ab
+question: how much faster does the aligned Cascade-3 decode branch run on DGX Spark GB10 (dense8)
+  against 0.4.10 and llama.cpp (66.5 tok/s) under the quiet-machine lease?
+term: decode tok/s @ n=256 generated (predicted_per_second), depth 128 prompt ids, Q4_K_M-dense8
+  (/root/models/Nemotron-Labs-Cascade-3-30B-A3B-GGUF/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-dense8.gguf),
+  greedy, ignore_eos, cache_prompt=false, bloomery-serve at serving defaults, DGX Spark GB10 sm_121a
+unit: %
+predict: 6.0..18.0
+rounds: 3
+sd: 0.6 % AGENTS.md default single-run scatter (not yet measured on GB10 for this branch)
+condition: machine-wide lease held via tools/ref/lease-hold.sh --card docs/cards/cascade3-perf-spark.card,
+  TIMING_GPU empty before and after (witness pre/post), fresh server per arm with one discarded warm-up
+  request, identical token id array, same ctx, cache_prompt=false, temperature=0, ignore_eos=true,
+  3 paired rounds with rotated arm order (new vs 0.4.10), greedy output parity verified bit-for-bit
+decide-in: accept the GB10 Cascade-3 gain, record the lease-measured dense8 row beside 0.4.10 and llama.cpp
+  (separate table from RTX 5090 per CONTRIBUTING.md)
+decide-below: profile GB10 with nsys to check whether small-grid w2 blocks or STEP_BLOCK=256 behave differently
+  on 48-SM GB10 than on 170-SM RTX 5090
+decide-above: verify greedy output parity and prompt token count, then record the higher GB10 gain

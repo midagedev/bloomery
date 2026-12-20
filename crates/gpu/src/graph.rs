@@ -1354,11 +1354,14 @@ pub struct KernelNode {
 
 /// The shape-chosen variants of one computation, each with the entry it equals bit for bit:
 /// `enqueue_rms_norm` takes `rms_norm_narrow` for a narrow row, `enqueue_gated_join`
-/// `gated_join_narrow`, `Nvfp4Kernels::enqueue_gemv` `nvfp4_gemv1` at one column.
-pub const KERNEL_VARIANTS: [(&str, &str); 3] = [
+/// `gated_join_narrow`, `Nvfp4Kernels::enqueue_gemv` `nvfp4_gemv1` at one column, and
+/// `enqueue_q8_0_gemv` / `enqueue_gemv_q5_0` their two-warp-per-block variants at mid-size rows.
+pub const KERNEL_VARIANTS: [(&str, &str); 5] = [
     ("rms_norm_narrow", "rms_norm"),
     ("gated_join_narrow", "gated_join"),
     ("nvfp4_gemv1", "nvfp4_gemv"),
+    ("q8_0_gemv_w2", "q8_0_gemv"),
+    ("q5_0_gemv_w2", "q5_0_gemv"),
 ];
 
 impl KernelNode {

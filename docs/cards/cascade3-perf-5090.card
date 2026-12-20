@@ -1,0 +1,26 @@
+# Cascade-3 30B-A3B decode throughput A/B on RTX 5090 (sm_120a): dense8 and plain Q4_K_M.
+# Changes on this branch (all bit-exact): mamba2_step STEP_BLOCK=256 + hoisted state loads + single-thread
+# fence/ticket; q5_0_row_dot_1col uniform loop + q5_0_gemv_w2 / q8_0_gemv_w2 (2 warps/block on mid-size rows);
+# fused QKV trio/pair, fused Q8_0/Q4_K residual add (add_rn_f32), fused Q8_0/Q5_0 relu_sqr, weighted_sum_add2,
+# Prequant column-0 reuse (q5_0_gemv_sel_shared), router-first concurrent branch fork, and router_body_1row.
+# Derived from untimed dev looks on RTX 5090: dense8 ~342 -> ~386 tok/s (+12.9 %), plain ~374 -> ~430 tok/s (+15.1 %).
+kind: ab
+question: how much faster does the aligned Cascade-3 decode branch run on RTX 5090 (dense8 and plain Q4_K_M)
+  against 0.4.10 and llama.cpp under the quiet-machine lease?
+term: decode tok/s @ n=256 generated (predicted_per_second), depth 128 prompt ids, plain Q4_K_M
+  (/models/Nemotron-Labs-Cascade-3-30B-A3B-GGUF/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf),
+  greedy, ignore_eos, cache_prompt=false, bloomery-serve at serving defaults, RTX 5090 sm_120a
+  (dense8 measured beside it in the same lease)
+unit: %
+predict: 10.0..18.0
+rounds: 3
+sd: 0.6 % AGENTS.md default single-run scatter (not yet measured on this branch)
+condition: machine-wide lease held via tools/ref/lease-hold.sh --card docs/cards/cascade3-perf-5090.card,
+  TIMING_GPU empty before and after (witness pre/post), fresh server per arm with one discarded warm-up
+  request, identical token id array, same ctx, cache_prompt=false, temperature=0, ignore_eos=true,
+  3 paired rounds with rotated arm order (new vs 0.4.10), greedy output parity verified bit-for-bit
+decide-in: accept the Cascade-3 decode speedup, record the lease-measured dense8 and plain rows against 0.4.10
+  and llama.cpp (334.5 dense8 / 379.7 plain), and proceed to Glimmer 1.5
+decide-below: inspect nsys step breakdown against the dev look to locate what regressed during R1/R29/fuse_add
+  alignment before committing
+decide-above: verify greedy output parity and prompt token count, then record the higher gain with its witness

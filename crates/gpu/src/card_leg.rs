@@ -1885,6 +1885,12 @@ impl Relu2Bufs {
         &self.act_x
     }
 
+    /// Mutable access to [`Relu2Bufs::act_x`], so a fused norm+quantize launch
+    /// can populate column 0 directly before [`Relu2Leg::enqueue_prequant`].
+    pub(crate) fn act_x_mut(&mut self) -> &mut Q8Blocks32 {
+        &mut self.act_x
+    }
+
     /// The card slots' 32-value q8_1 columns of `max(h, 0)²` the last run's
     /// down read: the squared ReLU of [`Relu2Bufs::up`], as quantized.
     #[must_use]
@@ -2017,6 +2023,76 @@ impl Relu2Leg {
         sum: Option<LegSum<'_>>,
     ) -> Result<(), GpuError> {
         self.enqueue_post(gpu, bufs, run, None, sum)
+    }
+
+    /// [`Relu2Leg::enqueue`] when the caller already quantized column 0 of the
+    /// one token's normed row into `prequant_x` (or into `bufs.act_x` when
+    /// `None`) via `enqueue_quantize_q8_cols`: skips `q5_quantize_q8_rep` and
+    /// runs `q5_0_gemv_sel_shared` when the up stack is Q5_0 at `m == 1`,
+    /// falling back to [`Relu2Leg::enqueue`] otherwise.
+    pub(crate) fn enqueue_prequant(
+        &self,
+        gpu: &Gpu,
+        bufs: &mut Relu2Bufs,
+        run: &Relu2Run<'_>,
+        prequant_x: Option<&Q8Blocks32>,
+    ) -> Result<(), GpuError> {
+        if run.m != 1 || run.stacks.up.ty != GgmlType::Q5_0 {
+            return self.enqueue(gpu, bufs, run, None);
+        }
+        let Relu2Bufs {
+            shape,
+            act_x,
+            h,
+            act_h,
+            down,
+            ..
+        } = bufs;
+        let LegShape {
+            cap,
+            slots_per_col,
+            n,
+            ff,
+        } = *shape;
+        if cap == 0 {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: "a run of 1 token in buffers of 0".to_owned(),
+            });
+        }
+        let st = run.stacks;
+        let down_entry = kernels::relu2_entry(st.down.ty).ok_or_else(|| st.down.unrun())?;
+        let stream = gpu.stream();
+        let fault = gpu.layer_sink(run.layer)?;
+        let slots = slots_per_col;
+        let sel32 = self.sel32(gpu);
+        let x_q8 = prequant_x.unwrap_or(&*act_x);
+        gpu.q5().enqueue_gemv_q5_0_sel_shared(
+            stream,
+            (st.up.q5_0()?, x_q8),
+            (run.sel, slots, slots_per_col),
+            ff,
+            fault,
+            h,
+        )?;
+        let q = QuantSel {
+            x: h,
+            cols: 0..slots,
+            sel: run.sel,
+            n_card: run.n_card,
+        };
+        gpu.q5()
+            .enqueue_quantize_q8_sel_relu_sqr(stream, &q, act_h, fault)?;
+        let dn = Sel32Run {
+            entry: down_entry,
+            stack: &st.down,
+            act: act_h,
+            sel: run.sel,
+            n_slots: slots,
+            rows_per_expert: n,
+            slots_per_col,
+        };
+        sel32.enqueue(stream, &dn, fault, down)
     }
 
     /// [`Relu2Leg::enqueue`] with, under `post`, the per-expert output norm

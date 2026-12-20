@@ -391,6 +391,48 @@ pub(crate) unsafe fn q5_row_dot(
     [f0, f1, f2, f3, f4, f5, f6, f7]
 }
 
+/// Specialized one-column Q5_0 row dot: bit for bit [`q5_row_dot`] with
+/// `m_cols = 1` and `q5_1 = false`, without the `m_cols > 1..7` branches or
+/// `s8` loads. Uses a single uniform `while b < k_blocks` loop so short rows
+/// (`k_blocks` 58..84) never diverge across lanes.
+///
+/// # Safety
+///
+/// [`q5_row_dot`]'s contract at `m_cols = 1`, `q5_1 = false`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
+)]
+#[inline(always)]
+pub(crate) unsafe fn q5_0_row_dot_1col(
+    w: &[u32],
+    q: &[u32],
+    d8: &[f32],
+    k_blocks: usize,
+    q_stride: usize,
+    row_words: usize,
+    row_abs: usize,
+    col: usize,
+    lane: usize,
+) -> f32 {
+    let wbase = row_abs * row_words;
+    let d8b0 = col * k_blocks;
+    let q0 = col * q_stride;
+    let mut f0 = 0.0f32;
+    let mut b = lane;
+    while b < k_blocks {
+        // SAFETY: b < k_blocks; within the row and activation bounds.
+        let (cw, d) = unsafe { q5_0_block(w, wbase, k_blocks, b) };
+        // SAFETY: d8b0 + b < (col + 1) * k_blocks <= d8.len().
+        let e0 = unsafe { *d8.get_unchecked(d8b0 + b) };
+        let qslot = 256 * (b >> 5) + (b & 31);
+        // SAFETY: q0 + qslot + 224 < (col + 1) * q_stride <= q.len().
+        f0 += unsafe { q5_block_col(&cw, q, q0 + qslot, d, 0.0, e0) };
+        b += 32;
+    }
+    f0
+}
+
 /// What a 32-value quantizer does to each f32 as it reads it, before the
 /// block's finiteness check, scale and codes. The quantizer is one body; the
 /// input it is handed is the rule's.
@@ -864,6 +906,51 @@ mod q5_kernels {
         }
     }
 
+    /// One-column (or `m_cols`) `q5_quantize_q8` over `max(v, 0)²` of each
+    /// value ([`ReluSqr`]): fuses `elem::relu_sqr` + `q5_quantize_q8` for a
+    /// dense Q5_0 shared expert down projection.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            x.len() >= m_cols * k_blocks * 32,
+            q.len() >= m_cols * q_stride,
+            s8.len() >= m_cols * k_blocks,
+            d8.len() >= m_cols * k_blocks
+        )
+    )]
+    pub fn q5_quantize_q8_relu_sqr(
+        x: &[f32],
+        m_cols: u32,
+        n_groups: u32,
+        k_blocks: u32,
+        q_stride: u32,
+        mut q: DisjointSlice<u32>,
+        mut s8: DisjointSlice<i32>,
+        mut d8: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        let grp = thread::index_1d().get() / 32;
+        if grp >= m_cols as usize * n_groups as usize {
+            return;
+        }
+        let col = grp / n_groups as usize;
+        let g = grp % n_groups as usize;
+        let lane = warp::lane_id() as usize;
+        // SAFETY: col < m_cols and g < n_groups; contract bounds x, q, s8, d8.
+        unsafe {
+            q5_quant_group::<ReluSqr>(
+                x, col, col, g, k_blocks, q_stride, lane, &mut q, &mut s8, &mut d8, fault,
+            )
+        }
+    }
+
     /// The two quantizations of the MoE half in one launch: blocks below
     /// `total_a` run [`q5_quant_group`] over `xa` (the routed experts'
     /// 32-value form), the rest [`q8_1_quant_block`] over `xb` (the shared
@@ -1008,6 +1095,29 @@ mod q5_kernels {
             return;
         }
         let lane = warp::lane_id() as usize;
+        if m_cols == 1 {
+            // SAFETY: row < n_rows and m_cols == 1, so `requires` bounds w at
+            // row0 + row and q, d8 at col0.
+            let f = unsafe {
+                q5_0_row_dot_1col(
+                    w,
+                    q,
+                    d8,
+                    k_blocks as usize,
+                    q_stride as usize,
+                    5 * k_blocks as usize + s_words as usize,
+                    row0 as usize + row,
+                    col0 as usize,
+                    lane,
+                )
+            };
+            let s = warp::reduce_sum_f32(f);
+            if lane == 0 {
+                // SAFETY: y0 + row < y0 + n_rows <= y.len() by the contract.
+                unsafe { *y.get_unchecked_mut(y0 as usize + row) = s };
+            }
+            return;
+        }
         // SAFETY: row < n_rows, so `requires` bounds w at row0 + row (rows of
         // 5*k_blocks + s_words >= q5_0_row_words(k_blocks) words, as 2*s_words
         // >= k_blocks) and q, d8, s8 at col0 + m_cols columns;
@@ -1058,6 +1168,255 @@ mod q5_kernels {
                 if m_cols > 7 {
                     *y.get_unchecked_mut(yb + 7) = s[7];
                 }
+            }
+        }
+    }
+
+    /// [`q5_0_gemv`] at one column and two warps (two rows) per 64-thread
+    /// block, using [`q5_0_row_dot_1col`]: bit for bit `q5_0_gemv(..., m_cols=1)`
+    /// with 4× grid spread and two-block weight load hoisting.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            2 * s_words >= k_blocks,
+            w.len() >= (row0 + n_rows) * (5 * k_blocks + s_words),
+            q.len() >= (col0 + 1) * q_stride,
+            d8.len() >= (col0 + 1) * k_blocks,
+            y.len() >= y0 + n_rows
+        )
+    )]
+    pub fn q5_0_gemv_w2(
+        w: &[u32],
+        q: &[u32],
+        d8: &[f32],
+        k_blocks: u32,
+        s_words: u32,
+        q_stride: u32,
+        row0: u32,
+        n_rows: u32,
+        col0: u32,
+        y0: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let row = thread::index_1d().get() / 32;
+        if row >= n_rows as usize {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        // SAFETY: row < n_rows; contract bounds w, q, d8 and y.
+        let f = unsafe {
+            q5_0_row_dot_1col(
+                w,
+                q,
+                d8,
+                k_blocks as usize,
+                q_stride as usize,
+                5 * k_blocks as usize + s_words as usize,
+                row0 as usize + row,
+                col0 as usize,
+                lane,
+            )
+        };
+        let s = warp::reduce_sum_f32(f);
+        if lane == 0 {
+            // SAFETY: y0 + row < y0 + n_rows <= y.len().
+            unsafe { *y.get_unchecked_mut(y0 as usize + row) = s };
+        }
+    }
+
+    /// Three Q5_0 one-column projections sharing one quantized column 0 in one
+    /// launch (2 rows/block): bit for bit three `q5_0_gemv` calls.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: three projections, shared activation and outputs (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            2 * s_words >= k_blocks,
+            w0.len() >= n0 * (5 * k_blocks + s_words),
+            w1.len() >= n1 * (5 * k_blocks + s_words),
+            w2.len() >= n2 * (5 * k_blocks + s_words),
+            q.len() >= q_stride,
+            d8.len() >= k_blocks,
+            y0.len() >= n0,
+            y1.len() >= n1,
+            y2.len() >= n2
+        )
+    )]
+    pub fn q5_0_gemv_trio(
+        w0: &[u32],
+        n0: u32,
+        w1: &[u32],
+        n1: u32,
+        w2: &[u32],
+        n2: u32,
+        q: &[u32],
+        d8: &[f32],
+        k_blocks: u32,
+        s_words: u32,
+        q_stride: u32,
+        mut y0: DisjointSlice<f32>,
+        mut y1: DisjointSlice<f32>,
+        mut y2: DisjointSlice<f32>,
+    ) {
+        let row = thread::index_1d().get() / 32;
+        let (n0, n1, n2) = (n0 as usize, n1 as usize, n2 as usize);
+        let rw = 5 * k_blocks as usize + s_words as usize;
+        let lane = warp::lane_id() as usize;
+        if row < n0 {
+            // SAFETY: row < n0 bounds w0 and y0 by the launch contract.
+            let f = unsafe {
+                q5_0_row_dot_1col(
+                    w0,
+                    q,
+                    d8,
+                    k_blocks as usize,
+                    q_stride as usize,
+                    rw,
+                    row,
+                    0,
+                    lane,
+                )
+            };
+            let s = warp::reduce_sum_f32(f);
+            if lane == 0 {
+                // SAFETY: row < n0 <= y0.len() by the launch contract; lane 0 is sole writer.
+                unsafe { *y0.get_unchecked_mut(row) = s };
+            }
+        } else if row < n0 + n1 {
+            let r = row - n0;
+            // SAFETY: r < n1 bounds w1 and y1 by the launch contract.
+            let f = unsafe {
+                q5_0_row_dot_1col(
+                    w1,
+                    q,
+                    d8,
+                    k_blocks as usize,
+                    q_stride as usize,
+                    rw,
+                    r,
+                    0,
+                    lane,
+                )
+            };
+            let s = warp::reduce_sum_f32(f);
+            if lane == 0 {
+                // SAFETY: r < n1 <= y1.len() by the launch contract; lane 0 is sole writer.
+                unsafe { *y1.get_unchecked_mut(r) = s };
+            }
+        } else if row < n0 + n1 + n2 {
+            let r = row - n0 - n1;
+            // SAFETY: r < n2 bounds w2 and y2 by the launch contract.
+            let f = unsafe {
+                q5_0_row_dot_1col(
+                    w2,
+                    q,
+                    d8,
+                    k_blocks as usize,
+                    q_stride as usize,
+                    rw,
+                    r,
+                    0,
+                    lane,
+                )
+            };
+            let s = warp::reduce_sum_f32(f);
+            if lane == 0 {
+                // SAFETY: r < n2 <= y2.len() by the launch contract; lane 0 is sole writer.
+                unsafe { *y2.get_unchecked_mut(r) = s };
+            }
+        }
+    }
+
+    /// Two Q5_0 one-column projections sharing one quantized column 0 in one
+    /// launch (2 rows/block): e.g. Q and K when V is Q8_0.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: two projections, shared activation and outputs (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            2 * s_words >= k_blocks,
+            w0.len() >= n0 * (5 * k_blocks + s_words),
+            w1.len() >= n1 * (5 * k_blocks + s_words),
+            q.len() >= q_stride,
+            d8.len() >= k_blocks,
+            y0.len() >= n0,
+            y1.len() >= n1
+        )
+    )]
+    pub fn q5_0_gemv_pair(
+        w0: &[u32],
+        n0: u32,
+        w1: &[u32],
+        n1: u32,
+        q: &[u32],
+        d8: &[f32],
+        k_blocks: u32,
+        s_words: u32,
+        q_stride: u32,
+        mut y0: DisjointSlice<f32>,
+        mut y1: DisjointSlice<f32>,
+    ) {
+        let row = thread::index_1d().get() / 32;
+        let (n0, n1) = (n0 as usize, n1 as usize);
+        let rw = 5 * k_blocks as usize + s_words as usize;
+        let lane = warp::lane_id() as usize;
+        if row < n0 {
+            // SAFETY: row < n0 bounds w0 and y0 by the launch contract.
+            let f = unsafe {
+                q5_0_row_dot_1col(
+                    w0,
+                    q,
+                    d8,
+                    k_blocks as usize,
+                    q_stride as usize,
+                    rw,
+                    row,
+                    0,
+                    lane,
+                )
+            };
+            let s = warp::reduce_sum_f32(f);
+            if lane == 0 {
+                // SAFETY: row < n0 <= y0.len() by the launch contract; lane 0 is sole writer.
+                unsafe { *y0.get_unchecked_mut(row) = s };
+            }
+        } else if row < n0 + n1 {
+            let r = row - n0;
+            // SAFETY: r < n1 bounds w1 and y1 by the launch contract.
+            let f = unsafe {
+                q5_0_row_dot_1col(
+                    w1,
+                    q,
+                    d8,
+                    k_blocks as usize,
+                    q_stride as usize,
+                    rw,
+                    r,
+                    0,
+                    lane,
+                )
+            };
+            let s = warp::reduce_sum_f32(f);
+            if lane == 0 {
+                // SAFETY: r < n1 <= y1.len() by the launch contract; lane 0 is sole writer.
+                unsafe { *y1.get_unchecked_mut(r) = s };
             }
         }
     }
@@ -1207,8 +1566,8 @@ mod q5_kernels {
         fault: FaultSink,
         mut y: DisjointSlice<f32>,
     ) {
-        let t = thread::index_1d().get() % 256;
-        let row = (thread::index_1d().get() / 256) * 8 + t / 32;
+        let _ = s8;
+        let row = thread::index_1d().get() / 32;
         if row >= n_slots as usize * rows_per_expert as usize {
             return;
         }
@@ -1226,31 +1585,106 @@ mod q5_kernels {
         }
         let id = id as usize;
         // SAFETY: id < n_experts and slot < n_slots, so `requires` bounds w at
-        // the row (rows of 5*k_blocks + s_words >= q5_0_row_words(k_blocks)
-        // words, as 2*s_words >= k_blocks) and q, d8, s8 at column slot; m_cols is 1; the
-        // launcher passes the activation's own q_stride.
+        // the row and q, d8 at column slot.
         let f = unsafe {
-            q5_row_dot(
+            q5_0_row_dot_1col(
                 w,
                 q,
                 d8,
-                s8,
                 k_blocks as usize,
                 q_stride as usize,
                 5 * k_blocks as usize + s_words as usize,
                 id * rows_per_expert as usize + row % rows_per_expert as usize,
-                slot, // col0: slot s reads activation column s
-                1,    // m_cols: one output per slot row
+                slot,
                 lane,
-                false,
             )
         };
-        let s = reduce_cols(f, 1);
+        let s = warp::reduce_sum_f32(f);
         if lane == 0 {
             // SAFETY: row < n_slots*rows_per_expert <= y.len() by the launch
             // contract; only lane 0 of the warp writes y[row].
             unsafe {
-                *y.get_unchecked_mut(row) = s[0];
+                *y.get_unchecked_mut(row) = s;
+            }
+        }
+    }
+
+    /// [`q5_0_gemv_sel`] where `slots_per_col` consecutive slots share one
+    /// activation column (`col = slot / slots_per_col`): for an ungated Q5_0
+    /// routed up projection, every slot of a token reads the single quantized
+    /// column without replicating it `slots_per_col` times.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            2 * s_words >= k_blocks,
+            slots_per_col >= 1,
+            n_slots <= m_cols * slots_per_col,
+            w.len() >= n_experts * rows_per_expert * (5 * k_blocks + s_words),
+            q.len() >= m_cols * q_stride,
+            d8.len() >= m_cols * k_blocks,
+            sel.len() >= n_slots,
+            y.len() >= n_slots * rows_per_expert
+        )
+    )]
+    pub fn q5_0_gemv_sel_shared(
+        w: &[u32],
+        q: &[u32],
+        d8: &[f32],
+        sel: &[u32],
+        k_blocks: u32,
+        s_words: u32,
+        q_stride: u32,
+        n_experts: u32,
+        rows_per_expert: u32,
+        n_slots: u32,
+        m_cols: u32,
+        slots_per_col: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let _ = m_cols;
+        let row = thread::index_1d().get() / 32;
+        if row >= n_slots as usize * rows_per_expert as usize {
+            return;
+        }
+        let slot = row / rows_per_expert as usize;
+        // SAFETY: slot < n_slots <= sel.len() by the launch contract; warp-uniform.
+        let id = unsafe { *sel.get_unchecked(slot) };
+        let lane = warp::lane_id() as usize;
+        if id >= n_experts {
+            if id != HOST && lane == 0 {
+                fault.raise(FaultSite::ExpertId);
+            }
+            return;
+        }
+        let col = slot / slots_per_col as usize;
+        // SAFETY: id < n_experts, slot < n_slots <= m_cols * slots_per_col so
+        // col < m_cols, bounding w, q and d8 by the launch contract.
+        let f = unsafe {
+            q5_0_row_dot_1col(
+                w,
+                q,
+                d8,
+                k_blocks as usize,
+                q_stride as usize,
+                5 * k_blocks as usize + s_words as usize,
+                id as usize * rows_per_expert as usize + row % rows_per_expert as usize,
+                col,
+                lane,
+            )
+        };
+        let s = warp::reduce_sum_f32(f);
+        if lane == 0 {
+            // SAFETY: row < n_slots * rows_per_expert <= y.len().
+            unsafe {
+                *y.get_unchecked_mut(row) = s;
             }
         }
     }
@@ -1628,6 +2062,89 @@ impl Q5Kernels {
         Ok(())
     }
 
+    /// Enqueue [`q5_kernels::q5_quantize_q8_relu_sqr`]: `max(x, 0)²` quantized
+    /// into `act`, bit for bit `elem::relu_sqr` followed by `enqueue_quantize_q8`.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_quantize_q8_relu_sqr(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<f32>,
+        act: &mut Q8Blocks32,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        let (m, k_blocks, q_stride) = (act.m(), act.k() / 32, act.q_stride());
+        if x.len() < m * k_blocks * 32 {
+            return Err(GpuError::shape(
+                "enqueue_quantize_q8_relu_sqr",
+                format!("x.len() {} < m*k = {}", x.len(), m * k_blocks * 32),
+            ));
+        }
+        let n_groups = k_blocks.div_ceil(4);
+        let what = "enqueue_quantize_q8_relu_sqr";
+        let grid = launch_u32(what, "grid", m * n_groups)?;
+        let prep = self
+            .module
+            .prepare_q5_quantize_q8_relu_sqr(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
+        self.module.q5_quantize_q8_relu_sqr(
+            stream,
+            &prep,
+            x,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_groups", n_groups)?,
+            launch_u32(what, "k_blocks", k_blocks)?,
+            launch_u32(what, "q_stride", q_stride)?,
+            &mut act.q,
+            &mut act.s8,
+            &mut act.d8,
+            fault,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue the q8 quantization of the first `m` (`1..=act.m()`) columns of
+    /// `x` into columns `0..m` of `act`. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_quantize_q8_cols(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<f32>,
+        act: &mut Q8Blocks32,
+        m: usize,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_quantize_q8_cols";
+        let (k_blocks, q_stride) = (act.k() / 32, act.q_stride());
+        if m == 0 || m > act.m() || x.len() < m * k_blocks * 32 {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "m={m} (act.m()={}), x.len() {} < {}",
+                    act.m(),
+                    x.len(),
+                    m * k_blocks * 32
+                ),
+            ));
+        }
+        let n_groups = k_blocks.div_ceil(4);
+        let grid = launch_u32(what, "grid", m * n_groups)?;
+        let prep =
+            self.module
+                .prepare_q5_quantize_q8(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
+        self.module.q5_quantize_q8(
+            stream,
+            &prep,
+            x,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n_groups", n_groups)?,
+            launch_u32(what, "k_blocks", k_blocks)?,
+            launch_u32(what, "q_stride", q_stride)?,
+            &mut act.q,
+            &mut act.s8,
+            &mut act.d8,
+            fault,
+        )?;
+        Ok(())
+    }
+
     /// Enqueue [`q5_kernels::q5_quantize_q8_sel`]: the 32-value q8_1 form of
     /// the columns `q.cols` of `q.x` whose slot's place is on the card
     /// ([`QuantSel`], the K-quant quantizer's selection), into the same
@@ -1912,27 +2429,149 @@ impl Q5Kernels {
         let row0 = launch_u32(what, "row0", row0)?;
         let n_rows = launch_u32(what, "n_rows", n_rows)?;
         let col0 = launch_u32(what, "col0", col0)?;
-        let m_cols = launch_u32(what, "m_cols", m_cols)?;
+        let m_cols_u = launch_u32(what, "m_cols", m_cols)?;
         let y0 = launch_u32(what, "y0", y0)?;
-        let prep =
-            self.module
-                .prepare_q5_0_gemv(LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0))?;
-        self.module.q5_0_gemv(
+        if m_cols == 1 && n_rows <= 2560 {
+            let prep =
+                self.module
+                    .prepare_q5_0_gemv_w2(LaunchConfig1D::new(n_rows.div_ceil(2), 64, 0))?;
+            self.module.q5_0_gemv_w2(
+                stream,
+                &prep,
+                w.buf(),
+                &act.q,
+                &act.d8,
+                k_blocks,
+                s_words,
+                q_stride,
+                row0,
+                n_rows,
+                col0,
+                y0,
+                y,
+            )?;
+        } else {
+            let prep =
+                self.module
+                    .prepare_q5_0_gemv(LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0))?;
+            self.module.q5_0_gemv(
+                stream,
+                &prep,
+                w.buf(),
+                &act.q,
+                &act.d8,
+                &act.s8,
+                k_blocks,
+                s_words,
+                q_stride,
+                row0,
+                n_rows,
+                col0,
+                m_cols_u,
+                y0,
+                y,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Enqueue three Q5_0 one-column gemvs sharing column 0 of `act` in one
+    /// launch (`q5_0_gemv_trio`). Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gemv_q5_0_trio(
+        &self,
+        stream: &CudaStream,
+        w: [&crate::DeviceTensor<u32>; 3],
+        act: &Q8Blocks32,
+        ys: [&mut DeviceBuffer<f32>; 3],
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_gemv_q5_0_trio";
+        let k_blocks = act.k() / 32;
+        let rw = q5_0_row_words(k_blocks);
+        for (i, (wt, y)) in w.iter().zip(ys.iter()).enumerate() {
+            if wt.cols() != rw || wt.rows() == 0 || y.len() < wt.rows() {
+                return Err(GpuError::shape(
+                    what,
+                    format!(
+                        "site {i}: {}x{}, want cols {rw}, y.len() {}",
+                        wt.rows(),
+                        wt.cols(),
+                        y.len()
+                    ),
+                ));
+            }
+        }
+        let total = w[0].rows() + w[1].rows() + w[2].rows();
+        let grid = launch_u32(what, "grid", total.div_ceil(2))?;
+        let prep = self
+            .module
+            .prepare_q5_0_gemv_trio(LaunchConfig1D::new(grid, 64, 0))?;
+        let [y0, y1, y2] = ys;
+        self.module.q5_0_gemv_trio(
             stream,
             &prep,
-            w.buf(),
+            w[0].buf(),
+            launch_u32(what, "n0", w[0].rows())?,
+            w[1].buf(),
+            launch_u32(what, "n1", w[1].rows())?,
+            w[2].buf(),
+            launch_u32(what, "n2", w[2].rows())?,
             &act.q,
             &act.d8,
-            &act.s8,
-            k_blocks,
-            s_words,
-            q_stride,
-            row0,
-            n_rows,
-            col0,
-            m_cols,
+            launch_u32(what, "k_blocks", k_blocks)?,
+            launch_u32(what, "s_words", k_blocks.div_ceil(2))?,
+            launch_u32(what, "q_stride", act.q_stride())?,
             y0,
-            y,
+            y1,
+            y2,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue two Q5_0 one-column gemvs sharing column 0 of `act` in one
+    /// launch (`q5_0_gemv_pair`). Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gemv_q5_0_pair(
+        &self,
+        stream: &CudaStream,
+        w: [&crate::DeviceTensor<u32>; 2],
+        act: &Q8Blocks32,
+        ys: [&mut DeviceBuffer<f32>; 2],
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_gemv_q5_0_pair";
+        let k_blocks = act.k() / 32;
+        let rw = q5_0_row_words(k_blocks);
+        for (i, (wt, y)) in w.iter().zip(ys.iter()).enumerate() {
+            if wt.cols() != rw || wt.rows() == 0 || y.len() < wt.rows() {
+                return Err(GpuError::shape(
+                    what,
+                    format!(
+                        "site {i}: {}x{}, want cols {rw}, y.len() {}",
+                        wt.rows(),
+                        wt.cols(),
+                        y.len()
+                    ),
+                ));
+            }
+        }
+        let total = w[0].rows() + w[1].rows();
+        let grid = launch_u32(what, "grid", total.div_ceil(2))?;
+        let prep = self
+            .module
+            .prepare_q5_0_gemv_pair(LaunchConfig1D::new(grid, 64, 0))?;
+        let [y0, y1] = ys;
+        self.module.q5_0_gemv_pair(
+            stream,
+            &prep,
+            w[0].buf(),
+            launch_u32(what, "n0", w[0].rows())?,
+            w[1].buf(),
+            launch_u32(what, "n1", w[1].rows())?,
+            &act.q,
+            &act.d8,
+            launch_u32(what, "k_blocks", k_blocks)?,
+            launch_u32(what, "s_words", k_blocks.div_ceil(2))?,
+            launch_u32(what, "q_stride", act.q_stride())?,
+            y0,
+            y1,
         )?;
         Ok(())
     }
@@ -2047,6 +2686,86 @@ impl Q5Kernels {
             n_experts,
             rows_per_expert,
             n_slots,
+            fault,
+            y,
+        )?;
+        Ok(())
+    }
+
+    /// [`Self::enqueue_gemv_q5_0_sel_at`] where `slots_per_col` consecutive
+    /// slots share one column of `act` (`col = slot / slots_per_col`), reading
+    /// `m_cols = ceil(n_slots / slots_per_col)` columns instead of `n_slots`.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gemv_q5_0_sel_shared(
+        &self,
+        stream: &CudaStream,
+        (w, act): (&crate::DeviceTensor<u32>, &Q8Blocks32),
+        (sel, n_slots, slots_per_col): (&DeviceBuffer<u32>, usize, usize),
+        rows_per_expert: usize,
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_gemv_q5_0_sel_shared";
+        let k_blocks = act.k() / 32;
+        if w.cols() != q5_0_row_words(k_blocks) {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "Q5_0 row is 5·k/32 + ⌈k/64⌉ = {} words, got cols {}",
+                    q5_0_row_words(k_blocks),
+                    w.cols()
+                ),
+            ));
+        }
+        if rows_per_expert == 0 || !w.rows().is_multiple_of(rows_per_expert) || slots_per_col == 0 {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "w.rows() {}, rows_per_expert {rows_per_expert}, slots_per_col {slots_per_col}",
+                    w.rows()
+                ),
+            ));
+        }
+        let m_cols = n_slots.div_ceil(slots_per_col);
+        if n_slots == 0 || m_cols > act.m() || sel.len() < n_slots {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "n_slots {n_slots}, m_cols {m_cols}, act.m() {}, sel.len() {}",
+                    act.m(),
+                    sel.len()
+                ),
+            ));
+        }
+        if y.len() < n_slots * rows_per_expert {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "y.len() {} < n_slots*rows_per_expert = {}",
+                    y.len(),
+                    n_slots * rows_per_expert
+                ),
+            ));
+        }
+        let grid = launch_u32(what, "grid", (n_slots * rows_per_expert).div_ceil(8))?;
+        let prep = self
+            .module
+            .prepare_q5_0_gemv_sel_shared(LaunchConfig1D::new(grid, 256, 0))?;
+        self.module.q5_0_gemv_sel_shared(
+            stream,
+            &prep,
+            w.buf(),
+            &act.q,
+            &act.d8,
+            sel,
+            launch_u32(what, "k_blocks", k_blocks)?,
+            launch_u32(what, "s_words", k_blocks.div_ceil(2))?,
+            launch_u32(what, "q_stride", act.q_stride())?,
+            launch_u32(what, "n_experts", w.rows() / rows_per_expert)?,
+            launch_u32(what, "rows_per_expert", rows_per_expert)?,
+            launch_u32(what, "n_slots", n_slots)?,
+            launch_u32(what, "m_cols", m_cols)?,
+            launch_u32(what, "slots_per_col", slots_per_col)?,
             fault,
             y,
         )?;

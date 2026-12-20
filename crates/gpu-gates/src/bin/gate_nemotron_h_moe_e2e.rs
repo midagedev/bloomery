@@ -414,9 +414,10 @@ mod gate {
             ("q3k_quantize_q8_1_relu_sqr".into(), 2 * moe),
             ("relu_sqr".into(), 0),
             ("weighted_sum".into(), moe),
-            // The residual add of a Mamba or attention layer is one `add`; a MoE layer's output
-            // (delta + shared expert's down, then the residual) is one `add3`.
-            ("add".into(), mamba + attn),
+            // PIN(2026-12-20): Q8_0 and Q4_K Mamba/attention output projections
+            // fuse their residual add into `q8_0_gemv_add` / `q4k_gemv_w2_add`,
+            // so total residual adds across Mamba + attention layers equal
+            // `add + q8_0_gemv_add + q4k_gemv_w2_add`.
             ("add3".into(), moe),
             ("embed_rows_q8_0".into(), 1),
         ];
@@ -428,6 +429,8 @@ mod gate {
             want.push((format!("nemotron_moe_router_{n}"), *count));
         }
         let mut pass = host == 0;
+        let residual_adds = got("add") + got("q8_0_gemv_add") + got("q4k_gemv_w2_add");
+        pass &= residual_adds == mamba + attn;
         // The step's norms read the hidden row or the latent row the routed experts act on, and every gemv
         // is one column: the narrow entries' bounds apply to both widths.
         pass &= narrow_clause(&census, hp.n_embd.max(hp.latent.unwrap_or(0)));

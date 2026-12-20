@@ -109,6 +109,7 @@ use crate::planes::{self, Format};
 use crate::tensor::{DeviceTensor, Window, WindowMut};
 use crate::upload::pack_planes;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::float::add_rn_f32;
 use cuda_device::vector::{F32x4, U32x4, as_vectors};
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
@@ -2576,6 +2577,198 @@ mod q8f32_kernels {
         }
     }
 
+    /// [`q8_0_gemv`] at two warps (two rows) per 64-thread block: bit for bit
+    /// `q8_0_gemv`, with 4× as many blocks so mid-size projections (256..16,384
+    /// rows) saturate wide GPUs without wave tails.
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            4 * qs.len() >= n_rows * k,
+            32 * d.len() >= n_rows * k,
+            x.len() >= k,
+            y.len() >= n_rows
+        )
+    )]
+    pub fn q8_0_gemv_w2(
+        qs: &[u32],
+        d: &[u16],
+        x: &[f32],
+        n_rows: u32,
+        k: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let g = thread::index_1d().get();
+        let row = g / 32;
+        if row >= n_rows as usize {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        // SAFETY: row < n_rows puts the row's words and scales inside qs and
+        // d (the contract's 4·qs.len() and 32·d.len() bounds), and x.len() >= k.
+        let f = unsafe { q8_0_lane_partial_1col(qs, d, x, k, row, 0, lane) };
+        let s = warp::reduce_sum_f32(f);
+        if lane == 0 {
+            // SAFETY: row < n_rows <= y.len() by the launch contract.
+            unsafe { *y.get_unchecked_mut(row) = s };
+        }
+    }
+
+    /// Three Q8_0 projections (e.g. Q, K, V) sharing one f32 activation vector
+    /// `x` in one launch, two rows per 64-thread block: bit for bit three
+    /// `q8_0_gemv` calls, eliminating tiny-grid K/V launches.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: three projections' planes, row counts and outputs (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            4 * qs0.len() >= n0 * k,
+            32 * d0.len() >= n0 * k,
+            4 * qs1.len() >= n1 * k,
+            32 * d1.len() >= n1 * k,
+            4 * qs2.len() >= n2 * k,
+            32 * d2.len() >= n2 * k,
+            x.len() >= k,
+            y0.len() >= n0,
+            y1.len() >= n1,
+            y2.len() >= n2
+        )
+    )]
+    pub fn q8_0_gemv_trio(
+        qs0: &[u32],
+        d0: &[u16],
+        n0: u32,
+        qs1: &[u32],
+        d1: &[u16],
+        n1: u32,
+        qs2: &[u32],
+        d2: &[u16],
+        n2: u32,
+        x: &[f32],
+        k: u32,
+        mut y0: DisjointSlice<f32>,
+        mut y1: DisjointSlice<f32>,
+        mut y2: DisjointSlice<f32>,
+    ) {
+        let row = thread::index_1d().get() / 32;
+        let (n0, n1, n2) = (n0 as usize, n1 as usize, n2 as usize);
+        let lane = warp::lane_id() as usize;
+        if row < n0 {
+            // SAFETY: row < n0 bounds qs0, d0 and y0 by the launch contract.
+            let f = unsafe { q8_0_lane_partial_1col(qs0, d0, x, k, row, 0, lane) };
+            let s = warp::reduce_sum_f32(f);
+            if lane == 0 {
+                // SAFETY: row < n0 <= y0.len() by the launch contract; lane 0 is sole writer.
+                unsafe { *y0.get_unchecked_mut(row) = s };
+            }
+        } else if row < n0 + n1 {
+            let r = row - n0;
+            // SAFETY: r < n1 bounds qs1, d1 and y1 by the launch contract.
+            let f = unsafe { q8_0_lane_partial_1col(qs1, d1, x, k, r, 0, lane) };
+            let s = warp::reduce_sum_f32(f);
+            if lane == 0 {
+                // SAFETY: r < n1 <= y1.len() by the launch contract; lane 0 is sole writer.
+                unsafe { *y1.get_unchecked_mut(r) = s };
+            }
+        } else if row < n0 + n1 + n2 {
+            let r = row - n0 - n1;
+            // SAFETY: r < n2 bounds qs2, d2 and y2 by the launch contract.
+            let f = unsafe { q8_0_lane_partial_1col(qs2, d2, x, k, r, 0, lane) };
+            let s = warp::reduce_sum_f32(f);
+            if lane == 0 {
+                // SAFETY: r < n2 <= y2.len() by the launch contract; lane 0 is sole writer.
+                unsafe { *y2.get_unchecked_mut(r) = s };
+            }
+        }
+    }
+
+    /// `y[r] = res[r] + (W · x)[r]` for a Q8_0 weight at one column, two rows
+    /// per 64-thread block: bit for bit `q8_0_gemv` followed by `elem::add`.
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            4 * qs.len() >= n_rows * k,
+            32 * d.len() >= n_rows * k,
+            x.len() >= k,
+            res.len() >= n_rows,
+            y.len() >= n_rows
+        )
+    )]
+    pub fn q8_0_gemv_add(
+        qs: &[u32],
+        d: &[u16],
+        x: &[f32],
+        res: &[f32],
+        n_rows: u32,
+        k: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let row = thread::index_1d().get() / 32;
+        if row >= n_rows as usize {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        // SAFETY: row < n_rows bounds qs, d, res and y by the launch contract.
+        let f = unsafe { q8_0_lane_partial_1col(qs, d, x, k, row, 0, lane) };
+        let s = warp::reduce_sum_f32(f);
+        if lane == 0 {
+            // SAFETY: row < n_rows <= res.len() and y.len() by the launch contract.
+            unsafe { *y.get_unchecked_mut(row) = add_rn_f32(*res.get_unchecked(row), s) };
+        }
+    }
+
+    /// `y[r] = relu((W · x)[r])²` for a Q8_0 weight at one column, eight rows
+    /// per 256-thread block: bit for bit `q8_0_gemv` followed by `elem::relu_sqr`.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * qs.len() >= n_rows * k,
+            32 * d.len() >= n_rows * k,
+            x.len() >= k,
+            y.len() >= n_rows
+        )
+    )]
+    pub fn q8_0_gemv_relu_sqr(
+        qs: &[u32],
+        d: &[u16],
+        x: &[f32],
+        n_rows: u32,
+        k: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let row = thread::index_1d().get() / 32;
+        if row >= n_rows as usize {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        // SAFETY: row < n_rows bounds qs, d and y by the launch contract.
+        let f = unsafe { q8_0_lane_partial_1col(qs, d, x, k, row, 0, lane) };
+        let s = warp::reduce_sum_f32(f);
+        if lane == 0 {
+            let out = if !s.is_finite() {
+                s
+            } else {
+                let r = if s > 0.0 { s } else { 0.0 };
+                r * r
+            };
+            // SAFETY: row < n_rows <= y.len().
+            unsafe { *y.get_unchecked_mut(row) = out };
+        }
+    }
+
     /// Q8_0 gemv against f32 activations, `m_cols` in 1..=8, in the
     /// single-column lane order ([`q8_0_lane_partials_mcol`]): column c of
     /// `y` is bit for bit `q8_0_gemv`'s `m = 1` output on column c, and each
@@ -4103,11 +4296,117 @@ impl Q8F32Kernels {
             );
         }
         let (n_rows, k) = q8_0_launch_dims("enqueue_q8_0_gemv", qs, d, x.len(), m, y.len())?;
+        if n_rows <= 3072 {
+            let prep =
+                self.module
+                    .prepare_q8_0_gemv_w2(LaunchConfig1D::new(n_rows.div_ceil(2), 64, 0))?;
+            self.module
+                .q8_0_gemv_w2(stream, &prep, qs.buf(), d.buf(), x, n_rows, k, y)?;
+        } else {
+            let prep =
+                self.module
+                    .prepare_q8_0_gemv(LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0))?;
+            self.module
+                .q8_0_gemv(stream, &prep, qs.buf(), d.buf(), x, n_rows, k, y)?;
+        }
+        Ok(())
+    }
+
+    /// Enqueue three Q8_0 one-column gemvs sharing `x` in one launch
+    /// (`q8_0_gemv_trio`): bit for bit three `enqueue_q8_0_gemv(..., 1, ...)`
+    /// calls. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_q8_0_gemv_trio(
+        &self,
+        stream: &CudaStream,
+        w: [(&DeviceTensor<u32>, &DeviceTensor<u16>); 3],
+        x: &DeviceBuffer<f32>,
+        ys: [&mut DeviceBuffer<f32>; 3],
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_q8_0_gemv_trio";
+        let (n0, k0) = q8_0_launch_dims(what, w[0].0, w[0].1, x.len(), 1, ys[0].len())?;
+        let (n1, k1) = q8_0_launch_dims(what, w[1].0, w[1].1, x.len(), 1, ys[1].len())?;
+        let (n2, k2) = q8_0_launch_dims(what, w[2].0, w[2].1, x.len(), 1, ys[2].len())?;
+        if k0 != k1 || k0 != k2 {
+            return Err(GpuError::shape(
+                what,
+                format!("trio widths differ: {k0}, {k1}, {k2}"),
+            ));
+        }
+        let total = (n0 as usize + n1 as usize + n2 as usize).div_ceil(2);
+        let grid = launch_u32(what, "grid", total)?;
+        let prep = self
+            .module
+            .prepare_q8_0_gemv_trio(LaunchConfig1D::new(grid, 64, 0))?;
+        let [y0, y1, y2] = ys;
+        self.module.q8_0_gemv_trio(
+            stream,
+            &prep,
+            w[0].0.buf(),
+            w[0].1.buf(),
+            n0,
+            w[1].0.buf(),
+            w[1].1.buf(),
+            n1,
+            w[2].0.buf(),
+            w[2].1.buf(),
+            n2,
+            x,
+            k0,
+            y0,
+            y1,
+            y2,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue `y = res + W · x` for a Q8_0 weight at one column
+    /// (`q8_0_gemv_add`): bit for bit `enqueue_q8_0_gemv` followed by
+    /// `elem::add`. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_q8_0_gemv_add(
+        &self,
+        stream: &CudaStream,
+        qs: &DeviceTensor<u32>,
+        d: &DeviceTensor<u16>,
+        x: &DeviceBuffer<f32>,
+        res: &DeviceBuffer<f32>,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_q8_0_gemv_add";
+        let (n_rows, k) = q8_0_launch_dims(what, qs, d, x.len(), 1, y.len())?;
+        if res.len() < n_rows as usize {
+            return Err(GpuError::shape(
+                what,
+                format!("res.len() {} < n_rows {n_rows}", res.len()),
+            ));
+        }
         let prep =
             self.module
-                .prepare_q8_0_gemv(LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0))?;
+                .prepare_q8_0_gemv_add(LaunchConfig1D::new(n_rows.div_ceil(2), 64, 0))?;
         self.module
-            .q8_0_gemv(stream, &prep, qs.buf(), d.buf(), x, n_rows, k, y)?;
+            .q8_0_gemv_add(stream, &prep, qs.buf(), d.buf(), x, res, n_rows, k, y)?;
+        Ok(())
+    }
+
+    /// Enqueue `y = relu(W · x)²` for a Q8_0 weight at one column
+    /// (`q8_0_gemv_relu_sqr`): bit for bit `enqueue_q8_0_gemv` followed by
+    /// `elem::relu_sqr`. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_q8_0_gemv_relu_sqr(
+        &self,
+        stream: &CudaStream,
+        qs: &DeviceTensor<u32>,
+        d: &DeviceTensor<u16>,
+        x: &DeviceBuffer<f32>,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_q8_0_gemv_relu_sqr";
+        let (n_rows, k) = q8_0_launch_dims(what, qs, d, x.len(), 1, y.len())?;
+        let prep = self.module.prepare_q8_0_gemv_relu_sqr(LaunchConfig1D::new(
+            n_rows.div_ceil(8),
+            256,
+            0,
+        ))?;
+        self.module
+            .q8_0_gemv_relu_sqr(stream, &prep, qs.buf(), d.buf(), x, n_rows, k, y)?;
         Ok(())
     }
 

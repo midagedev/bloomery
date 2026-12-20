@@ -2666,6 +2666,47 @@ mod elem_kernels {
         }
     }
 
+    /// `y[d] = (weighted_expert_sum(down, w, rows, n_exp, 0, d) + b[d]) + c[d]`
+    /// for one token: bit for bit `weighted_sum` followed by `add3` (`(moe +
+    /// shared) + residual`), skipping the intermediate `moe` round-trip.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: down slots, weights, two addends, dimensions and output"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            down.len() >= rows * n_exp,
+            w.len() >= n_exp,
+            b.len() >= rows,
+            c.len() >= rows,
+            y.len() >= rows
+        )
+    )]
+    pub fn weighted_sum_add2(
+        down: &[f32],
+        w: &[f32],
+        b: &[f32],
+        c: &[f32],
+        rows: u32,
+        n_exp: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let d = thread::index_1d().get();
+        if d >= rows as usize {
+            return;
+        }
+        // SAFETY: d < rows; contract bounds down, w, b, c and y.
+        let v = unsafe { weighted_expert_sum(down, w, rows, n_exp, 0, d) };
+        // SAFETY: d < rows <= b.len(), c.len(), y.len().
+        unsafe {
+            *y.get_unchecked_mut(d) = (v + *b.get_unchecked(d)) + *c.get_unchecked(d);
+        }
+    }
+
     /// Widen `n` f16 bit patterns (one per word of `bits`, the low 16 bits)
     /// to f32 through [`half_to_f32`], the decode every weight scale in this
     /// package goes through. It exists so the gate can hold that decode
@@ -4576,6 +4617,53 @@ impl ElemKernels {
             .prepare_weighted_sum(LaunchConfig1D::new(grid, 256, 0))?;
         self.module
             .weighted_sum(stream, &prep, down, w, rows, n_exp, m, y)?;
+        Ok(())
+    }
+
+    /// Enqueue `y = (weighted_sum(down, w) + b) + c` over `rows` values at one
+    /// token (`weighted_sum_add2`): bit for bit `enqueue_weighted_sum` followed
+    /// by `enqueue_add3`. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_weighted_sum_add2(
+        &self,
+        stream: &CudaStream,
+        down: &DeviceBuffer<f32>,
+        w: &DeviceBuffer<f32>,
+        (b, c): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        (rows, n_exp): (usize, u32),
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_weighted_sum_add2";
+        if rows == 0 || n_exp == 0 {
+            return Err(GpuError::shape(
+                what,
+                format!("need rows/n_exp >= 1, got {rows}/{n_exp}"),
+            ));
+        }
+        if down.len() < rows * n_exp as usize
+            || w.len() < n_exp as usize
+            || b.len() < rows
+            || c.len() < rows
+            || y.len() < rows
+        {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "down {}, w {}, b {}, c {}, y {} (rows {rows}, n_exp {n_exp})",
+                    down.len(),
+                    w.len(),
+                    b.len(),
+                    c.len(),
+                    y.len()
+                ),
+            ));
+        }
+        let grid = launch_u32(what, "grid", rows.div_ceil(256))?;
+        let rows = launch_u32(what, "rows", rows)?;
+        let prep = self
+            .module
+            .prepare_weighted_sum_add2(LaunchConfig1D::new(grid, 256, 0))?;
+        self.module
+            .weighted_sum_add2(stream, &prep, down, w, b, c, rows, n_exp, y)?;
         Ok(())
     }
 

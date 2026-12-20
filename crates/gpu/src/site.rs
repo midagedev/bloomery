@@ -292,7 +292,7 @@ pub(crate) const PROJECTED: [SiteTy; 11] = [
 ];
 
 /// The resident K-quant words of `name`, or a named refusal.
-fn kq<'w>(
+pub(crate) fn kq<'w>(
     w: &'w Weights,
     what: &'static str,
     name: &str,
@@ -320,6 +320,43 @@ pub fn gemv(
 ) -> Result<(), GpuError> {
     let src = (Some(ty), w, name);
     launch(gpu, gpu.stream(), Some(g32), src, x, m, y)
+}
+
+/// [`gemv`] on `stream`, ordered by the caller before its consumers.
+pub fn gemv_on(
+    gpu: &Gpu,
+    stream: &cuda_core::CudaStream,
+    g32: &Gemm32Kernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    x: &DeviceBuffer<f32>,
+    m: usize,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    launch(gpu, stream, Some(g32), (Some(ty), w, name), x, m, y)
+}
+
+/// The resident Q8_0 planes `(qs, d)` of `name`, or a named error.
+pub(crate) fn q8_0_planes<'w>(
+    w: &'w Weights,
+    what: &'static str,
+    name: &str,
+) -> Result<(&'w DeviceTensor<u32>, &'w DeviceTensor<u16>), GpuError> {
+    match w.resident(what, name)? {
+        DevWeight::Q8_0 { qs, d, .. } => Ok((qs, d)),
+        _ => Err(GpuError::tensor(what, name, "a Q8_0 weight")),
+    }
+}
+
+/// The resident packed Q5_0 weight of `name`, or a named error.
+pub(crate) fn q5_0_weight<'w>(
+    w: &'w Weights,
+    what: &'static str,
+    name: &str,
+) -> Result<&'w DeviceTensor<u32>, GpuError> {
+    match w.get(name) {
+        Some(DevWeight::Q5_0 { w: wt, .. }) => Ok(wt),
+        _ => Err(GpuError::tensor(what, name, "a packed Q5_0 weight")),
+    }
 }
 
 /// [`gemv`] for the resident weight `name` at the site type of its resident
@@ -914,6 +951,17 @@ pub fn blocks32_gemv(
     act: &Q8Blocks32,
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
+    blocks32_gemv_on(gpu, gpu.stream(), (ty, w, name), act, y)
+}
+
+/// [`blocks32_gemv`] on `stream`, ordered by the caller before its consumers.
+pub fn blocks32_gemv_on(
+    gpu: &Gpu,
+    stream: &cuda_core::CudaStream,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    act: &Q8Blocks32,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
     const WHAT: &str = "site::blocks32_gemv";
     let SiteTy::Q5_0 = ty else {
         return Err(GpuError::shape(
@@ -921,11 +969,9 @@ pub fn blocks32_gemv(
             format!("{name} is {ty}: `site::blocks32_gemv` runs a Q5_0 site"),
         ));
     };
-    let Some(DevWeight::Q5_0 { w: wt, .. }) = w.get(name) else {
-        return Err(GpuError::tensor(WHAT, name, "a packed Q5_0 weight"));
-    };
+    let wt = q5_0_weight(w, WHAT, name)?;
     gpu.q5()
-        .enqueue_gemv_q5_0(gpu.stream(), wt, act, 0, wt.rows(), 0, act.m(), y, 0)
+        .enqueue_gemv_q5_0(stream, wt, act, 0, wt.rows(), 0, act.m(), y, 0)
 }
 
 /// `y = W · act` for NVFP4 site `name` whose row width is no multiple of 256 ([`reads_at`]) over

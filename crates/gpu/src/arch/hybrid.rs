@@ -196,6 +196,23 @@ impl Acts {
             .ok_or_else(|| GpuError::state(what, "a q8_1 form at the launch's width and columns"))
     }
 
+    /// The `Q8Blocks32` form of `k` values, which the load made.
+    pub fn blocks32_at(
+        &mut self,
+        what: &'static str,
+        k: usize,
+    ) -> Result<&mut Q8Blocks32, GpuError> {
+        self.blocks32
+            .iter_mut()
+            .find(|a| a.k() == k)
+            .ok_or_else(|| GpuError::state(what, "a Q8Blocks32 form at the site's width"))
+    }
+
+    /// Immutable `Q8Blocks32` form of `k` values, when present.
+    pub fn blocks32_ref(&self, k: usize) -> Option<&Q8Blocks32> {
+        self.blocks32.iter().find(|a| a.k() == k)
+    }
+
     /// Device bytes of the forms.
     #[must_use]
     pub fn bytes(&self) -> usize {
@@ -511,6 +528,20 @@ impl Site {
         x: &DeviceBuffer<f32>,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
+        self.project_on(cx.gpu.stream(), cx, acts, layer, x, y)
+    }
+
+    /// [`Site::project`] on `stream`, ordered by the caller before its
+    /// consumers (for concurrent branch-stream projections).
+    pub fn project_on(
+        &self,
+        stream: &CudaStream,
+        cx: &GqaCx<'_>,
+        acts: &mut Acts,
+        layer: usize,
+        x: &DeviceBuffer<f32>,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
         let gpu = cx.gpu;
         let key = (self.ty, cx.w, self.name.as_str());
         if let Some(c) = crate::imatrix::collector() {
@@ -518,26 +549,20 @@ impl Site {
         }
         match self.reads() {
             // Q8_0's form: the f32 rows on this gemv arm.
-            Form::F32 | Form::Q8x32 => site::gemv(gpu, cx.g32, key, x, 1, y),
+            Form::F32 | Form::Q8x32 => site::gemv_on(gpu, stream, cx.g32, key, x, 1, y),
             Form::Q8Blocks32 => {
-                let act = acts
-                    .blocks32
-                    .iter_mut()
-                    .find(|a| a.k() == self.k)
-                    .ok_or_else(|| {
-                        GpuError::state(cx.what, "a Q8Blocks32 form at the site's width")
-                    })?;
+                let act = acts.blocks32_at(cx.what, self.k)?;
                 let fault = gpu.layer_sink(layer)?;
-                gpu.q5().enqueue_quantize_q8(gpu.stream(), x, act, fault)?;
+                gpu.q5().enqueue_quantize_q8(stream, x, act, fault)?;
                 match self.ty {
                     SiteTy::Nvfp4 => site::nvfp4_sel32_gemv(gpu, cx.kgemv, key, act, fault, y),
-                    _ => site::blocks32_gemv(gpu, key, act, y),
+                    _ => site::blocks32_gemv_on(gpu, stream, key, act, y),
                 }
             }
             Form::Q8x128 => {
                 let act = acts.q8_1_at(cx.what, self.k, 1)?;
-                gpu.enqueue_quantize_q8_1_layer(x, act, layer)?;
-                self.kgemv(cx, act, layer, y)
+                gpu.enqueue_quantize_q8_1_on(stream, x, act, gpu.layer_sink(layer)?)?;
+                site::kgemv_on(gpu, stream, cx.kgemv, key, act, gpu.layer_sink(layer)?, y)
             }
         }
     }
@@ -765,13 +790,32 @@ pub(crate) fn mamba_core(
 }
 
 /// A Mamba-2 layer's output side: the `ssm_out` projection of `y` and the residual add of `src`
-/// into `dst`.
+/// into `dst` (fused into `q8_0_gemv_add` / `q4k_gemv_w2_add` when Q8_0 or Q4_K).
 pub(crate) fn mamba_out(
     cx: &Cx<'_>,
     (l, m): (usize, &MambaLayer),
     (s, acts): (&mut Scratch, &mut Acts),
     (src, dst): (&DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
 ) -> Result<(), GpuError> {
+    if crate::imatrix::collector().is_none() {
+        if m.ssm_out.ty == SiteTy::Q8_0 {
+            let (qs, d) = site::q8_0_planes(cx.w, cx.what, m.ssm_out.name())?;
+            return cx.gpu.q8f32().enqueue_q8_0_gemv_add(
+                cx.gpu.stream(),
+                qs,
+                d,
+                &s.buf.y,
+                src,
+                dst,
+            );
+        }
+        if m.ssm_out.ty == SiteTy::Q4K {
+            let w = site::kq(cx.w, cx.what, m.ssm_out.name())?;
+            let act = acts.q8_1_at(cx.what, m.ssm_out.k, 1)?;
+            cx.gpu.enqueue_quantize_q8_1_layer(&s.buf.y, act, l)?;
+            return cx.gpu.enqueue_gemv_q4k_add(w, act, src, dst);
+        }
+    }
     m.ssm_out
         .project(&cx.gqa(), acts, l, &s.buf.y, &mut s.buf.delta)?;
     residual(cx, src, &s.buf.delta, dst)
@@ -1135,6 +1179,7 @@ pub fn gqa_in(
     src: &DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
     let mut gate = gate_rows(cx.what, &a.gate, b.g.as_deref_mut())?;
+    let no_imatrix = crate::imatrix::collector().is_none();
     norm_rows(
         (cx.gpu, cx.w),
         (cx.eps, cx.hidden, 1),
@@ -1142,9 +1187,50 @@ pub fn gqa_in(
         src,
         &mut *b.xn,
     )?;
-    a.q.project(cx, acts, l, &*b.xn, &mut *b.q)?;
-    a.k.project(cx, acts, l, &*b.xn, &mut *b.k)?;
-    a.v.project(cx, acts, l, &*b.xn, &mut *b.v)?;
+    if no_imatrix && a.q.ty == SiteTy::Q5_0 && a.k.ty == SiteTy::Q5_0 {
+        let act = acts.blocks32_at(cx.what, cx.hidden)?;
+        cx.gpu
+            .q5()
+            .enqueue_quantize_q8(cx.gpu.stream(), &*b.xn, act, cx.gpu.layer_sink(l)?)?;
+        let wq = site::q5_0_weight(cx.w, cx.what, a.q.name())?;
+        let wk = site::q5_0_weight(cx.w, cx.what, a.k.name())?;
+        if a.v.ty == SiteTy::Q5_0 {
+            let wv = site::q5_0_weight(cx.w, cx.what, a.v.name())?;
+            cx.gpu.q5().enqueue_gemv_q5_0_trio(
+                cx.gpu.stream(),
+                [wq, wk, wv],
+                act,
+                [&mut *b.q, &mut *b.k, &mut *b.v],
+            )?;
+        } else {
+            cx.gpu.q5().enqueue_gemv_q5_0_pair(
+                cx.gpu.stream(),
+                [wq, wk],
+                act,
+                [&mut *b.q, &mut *b.k],
+            )?;
+            a.v.project(cx, acts, l, &*b.xn, &mut *b.v)?;
+        }
+        if let Some((site, g)) = gate.as_mut() {
+            site.project(cx, acts, l, &*b.xn, g)?;
+        }
+        return Ok(());
+    }
+    if no_imatrix && a.q.ty == SiteTy::Q8_0 && a.k.ty == SiteTy::Q8_0 && a.v.ty == SiteTy::Q8_0 {
+        let pq = site::q8_0_planes(cx.w, cx.what, a.q.name())?;
+        let pk = site::q8_0_planes(cx.w, cx.what, a.k.name())?;
+        let pv = site::q8_0_planes(cx.w, cx.what, a.v.name())?;
+        cx.gpu.q8f32().enqueue_q8_0_gemv_trio(
+            cx.gpu.stream(),
+            [pq, pk, pv],
+            &*b.xn,
+            [&mut *b.q, &mut *b.k, &mut *b.v],
+        )?;
+    } else {
+        a.q.project(cx, acts, l, &*b.xn, &mut *b.q)?;
+        a.k.project(cx, acts, l, &*b.xn, &mut *b.k)?;
+        a.v.project(cx, acts, l, &*b.xn, &mut *b.v)?;
+    }
     if let Some((site, g)) = gate.as_mut() {
         site.project(cx, acts, l, &*b.xn, g)?;
     }
@@ -1207,6 +1293,21 @@ pub fn gqa_out(
         GqaGate::Proj(_) => &*b.q,
         GqaGate::None => &*b.attn,
     };
+    if crate::imatrix::collector().is_none() {
+        if a.o.ty == SiteTy::Q8_0 {
+            let (qs, d) = site::q8_0_planes(cx.w, cx.what, a.o.name())?;
+            return cx
+                .gpu
+                .q8f32()
+                .enqueue_q8_0_gemv_add(cx.gpu.stream(), qs, d, o_in, src, dst);
+        }
+        if a.o.ty == SiteTy::Q4K {
+            let w = site::kq(cx.w, cx.what, a.o.name())?;
+            let act = acts.q8_1_at(cx.what, a.o.k, 1)?;
+            cx.gpu.enqueue_quantize_q8_1_layer(o_in, act, l)?;
+            return cx.gpu.enqueue_gemv_q4k_add(w, act, src, dst);
+        }
+    }
     a.o.project(cx, acts, l, o_in, &mut *b.delta)?;
     residual_rows(cx.gpu, cx.hidden, src, &*b.delta, dst)
 }

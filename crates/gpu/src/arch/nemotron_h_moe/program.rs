@@ -117,7 +117,12 @@ impl HybridOps for Program<'_> {
         let m = moe_at(self.layers, s.layer)?;
         let t = &mut self.t;
         let (src, _) = rails(t.in_head, &mut *t.head, &mut *t.r);
-        moe_in(&t.cx, (s.layer, &*m), (&mut *t.s, &mut *t.acts), src)
+        moe_in(
+            &t.cx,
+            (s.layer, &*m),
+            (&mut *t.s, &mut *self.ms, &mut *t.acts),
+            src,
+        )
     }
 
     fn ffn_core(&mut self, s: Step, _: &MoePlan) -> Result<(), GpuError> {
@@ -136,7 +141,7 @@ impl HybridOps for Program<'_> {
         let m = moe_at(self.layers, s.layer)?;
         let t = &mut self.t;
         let (src, dst) = rails(t.in_head, &mut *t.head, &mut *t.r);
-        moe_out(&t.cx, &*m, (&*t.s, &*self.ms), (src, dst))?;
+        moe_out(&t.cx, self.moe, &*m, (&*t.s, &*self.ms), (src, dst))?;
         t.flip();
         Ok(())
     }
