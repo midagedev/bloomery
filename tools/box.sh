@@ -1541,9 +1541,13 @@ if [ "$READONLY" = 0 ] && { [[ $* == *BLOOMERY_ARCH* ]] || [ -n "$ARCH_LITS" ]; 
     ARCHR+="{ [ \"\$BLOOMERY_ARCH\" = $arch_lit ] || { echo \"box.sh: the command builds --arch $arch_lit, and the arch selected on this machine is \$BLOOMERY_ARCH (BLOOMERY_ARCH, the environment file's, else the capability of its cards): name BLOOMERY_ARCH=$arch_lit in the environment for a build for another arch, and write \\\$BLOOMERY_ARCH in the command\" >&2; exit 64; }; } && "
   done
 fi
+# The caller's command is one group, on lines of its own: a guard or a check that refuses skips all of it, also what stands behind a `;`,
+# a `||` or a `&` in it, and the refusal's exit code is the call's.
 REMOTE_CMD="source $ENVF && { $PICK
 __cardmode=\${BLOOMERY_BOX_CARD-}
-} && cd $DIR && $V41 && $TIERX$VARX$FWD$PROFILE && $DATA && export BLOOMERY_GIT_COMMIT=$COMMIT BLOOMERY_BOX_CARD=$BOXCARD && { [ \"\$__cardmode\" != local ] || export BLOOMERY_BOX_CARD=local; } && $GATEX$OXIDE$ARCHX$ENVS$ARCHR$PINCHK$OXCHECK$LOCALX$*"
+} && cd $DIR && $V41 && $TIERX$VARX$FWD$PROFILE && $DATA && export BLOOMERY_GIT_COMMIT=$COMMIT BLOOMERY_BOX_CARD=$BOXCARD && { [ \"\$__cardmode\" != local ] || export BLOOMERY_BOX_CARD=local; } && $GATEX$OXIDE$ARCHX$ENVS$ARCHR$PINCHK$OXCHECK$LOCALX{
+$*
+}"
 if [ "$LOCAL" = 1 ]; then
   # ssh carries no environment to the box: the command runs without what this side read, BLOOMERY_MODEL above all (the model
   # crate's tests read that name as a model path), without box.sh's own outputs, which only the profile sets, and without
