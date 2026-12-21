@@ -62,7 +62,7 @@ use crate::weights::{DevWeight, Weights};
 use crate::{
     Elastic, ElasticBody, ElasticStats, FilledBytes, FreedBytes, GiveBackState, GivePhases, Gpu,
     GpuError, HostGrowBook, HostGrowStats, HostYieldMove, HostYielder, KvBackings, KvGiveback,
-    KvRoomBody, LAYER_HEAD, RoomTensor, fit_rooms, give_back_at_reset,
+    KvRoomBody, LAYER_HEAD, RoomTensor, fit_rooms, free_for_card, give_back_at_reset,
 };
 use bloomery_levers::{ChurnHosting, HostCfg};
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -2195,7 +2195,7 @@ impl ChainBody for Body {
         Ok(())
     }
 
-    fn reset_tail(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+    fn reset_tail(&mut self, gpu: &Gpu, parked_keep: u64) -> Result<(), GpuError> {
         if self.giveback.mode() != KvGiveback::Reset {
             return Ok(());
         }
@@ -2203,7 +2203,9 @@ impl ChainBody for Body {
             return Ok(());
         };
         let t = Instant::now();
-        let keep = self.rooms_unbacked_within(floor);
+        let keep = self
+            .rooms_unbacked_within(floor)
+            .saturating_add(parked_keep);
         let done = give_back_at_reset(
             self,
             gpu,
@@ -2213,6 +2215,14 @@ impl ChainBody for Body {
         );
         self.giveback.phases.body += t.elapsed();
         done
+    }
+
+    fn free_card_room(&mut self, site: &'static str, want: u64) -> Result<bool, GpuError> {
+        free_for_card(self, site, want, |b, e| {
+            if b.giveback.mode() == KvGiveback::Reset {
+                b.giveback.push(e);
+            }
+        })
     }
 
     /// `attention.layer_norm_rms_epsilon`: every block norm's, the head's included.

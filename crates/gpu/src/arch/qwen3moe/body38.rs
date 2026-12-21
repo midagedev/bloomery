@@ -119,8 +119,8 @@ use super::image::{
     MediaCarrier, MediaRows, imrope_sections, media_call, section_order, window_spans,
 };
 use super::mtp38::{
-    CHAIN_PAIRS, DraftRows38, DraftSeq38, Mtp38, MtpCtx, MtpTaps, StoreBlock, Target38, TargetRows,
-    check_target_rows,
+    CHAIN_PAIRS, DraftRows38, DraftSeq38, Mtp38, MtpCtx, MtpKey, MtpTaps, StoreBlock, Target38,
+    TargetRows, check_target_rows,
 };
 use super::plan::beta_alpha;
 use super::plan38::{self, GDN, Geo38, Kind38, Layer38, Shape38, geo, router};
@@ -187,9 +187,9 @@ use crate::tensor::{WindowMut, to_host};
 use crate::weights::{Weights, tensor_scales};
 use crate::{Branch, DeviceTensor, Gpu, GpuError, SharedPages, StagedRows, launch_u32, ple, qsa};
 use crate::{
-    CardKeep, Elastic, ElasticBody, ElasticStats, FillHeld, FilledBytes, FreedBytes, GiveBackState,
-    GivePhases, HostGrowBook, HostGrowStats, HostYieldMove, HostYielder, KvGiveback, KvRoomBody,
-    fit_rooms, give_back_at_reset,
+    CARD_ROOM_ASK, CardKeep, Elastic, ElasticBody, ElasticStats, FillHeld, FilledBytes, FreedBytes,
+    GiveBackState, GivePhases, HostGrowBook, HostGrowStats, HostYieldMove, HostYielder, KvGiveback,
+    KvRoomBody, fit_rooms, free_for_card, give_back_at_reset,
 };
 use bloomery_levers::{ChurnHosting, HostCfg};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, sys};
@@ -2841,6 +2841,13 @@ impl Body38 {
         head: DraftHead,
         mode: WalkMode,
     ) -> Result<usize, GpuError> {
+        if mode == WalkMode::Graph && self.mtp.is_some() {
+            let (m, own) = match feed {
+                DraftFeed::Rows(f) => (f.tokens.len(), false),
+                DraftFeed::Own { .. } => (1, true),
+            };
+            self.ensure_mtp_key(gpu, w, MtpKey { m, own, head })?;
+        }
         let Body38 {
             mtp,
             k,
@@ -2866,6 +2873,43 @@ impl Body38 {
             head,
             mode,
         )
+    }
+
+    /// Capture `key` on the live sequence's MTP draft if not cached yet; on
+    /// CUDA driver OOM (graph instantiation under tight K/V VRAM), ask the
+    /// elastic residency machine for card room and retry. Never retries
+    /// `GpuError::NoRoom` (the draft store's intentional refusal).
+    fn ensure_mtp_key(&mut self, gpu: &Gpu, w: &Weights, key: MtpKey) -> Result<bool, GpuError> {
+        let mut err = match self.mtp_with(gpu, w, |d, c| d.capture_key(c, key)) {
+            Ok(v) => return Ok(v),
+            Err(e) if crate::room::elastic::is_driver_oom(&e) => e,
+            Err(e) => return Err(e),
+        };
+        for attempt in 0..2u32 {
+            let want = CARD_ROOM_ASK.saturating_mul(1u64 << attempt);
+            match self.free_card_room("mtp_capture", want) {
+                Ok(false) => return Err(err),
+                Ok(true) => {}
+                Err(e) => {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "mtp_capture: out of card memory ({err}) and elastic give-back of \
+                             {want} B failed: {e}"
+                        ),
+                    ));
+                }
+            }
+            match self.mtp_with(gpu, w, |d, c| d.capture_key(c, key)) {
+                Ok(v) => return Ok(v),
+                Err(e) if crate::room::elastic::is_driver_oom(&e) => err = e,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(GpuError::shape(
+            WHAT,
+            format!("mtp_capture: still out of card memory after elastic give-back: {err}"),
+        ))
     }
 
     /// The draft's program and its context over this body's own pieces, for
@@ -2906,6 +2950,30 @@ impl Body38 {
         head: DraftHead,
         mode: WalkMode,
     ) -> Result<Proposal, GpuError> {
+        if mode == WalkMode::Graph && self.mtp.is_some() {
+            if let DraftFeed::Rows(f) = refresh {
+                self.ensure_mtp_key(
+                    gpu,
+                    w,
+                    MtpKey {
+                        m: f.tokens.len(),
+                        own: false,
+                        head,
+                    },
+                )?;
+            }
+            if own > 0 {
+                self.ensure_mtp_key(
+                    gpu,
+                    w,
+                    MtpKey {
+                        m: 1,
+                        own: true,
+                        head,
+                    },
+                )?;
+            }
+        }
         let Body38 {
             mtp,
             k,
@@ -7042,10 +7110,17 @@ impl ChainBody for Body38 {
     /// The live sequence's draft walks ([`Mtp38::capture_walks`]); none on a
     /// load without the draft.
     fn capture_seq(&mut self, gpu: &Gpu, w: &Weights) -> Result<usize, GpuError> {
-        if self.mtp.is_none() {
+        let Some(d) = self.mtp.as_ref() else {
             return Ok(0);
+        };
+        let keys = d.walk_keys()?;
+        let mut captured = 0;
+        for key in keys {
+            if self.ensure_mtp_key(gpu, w, key)? {
+                captured += 1;
+            }
         }
-        self.mtp_with(gpu, w, Mtp38::capture_walks)
+        Ok(captured)
     }
 
     /// The step's walk ([`Step38`]). An eager walk serves its host legs as
@@ -7196,7 +7271,7 @@ impl ChainBody for Body38 {
         Ok(())
     }
 
-    fn reset_tail(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+    fn reset_tail(&mut self, gpu: &Gpu, parked_keep: u64) -> Result<(), GpuError> {
         if self.giveback.mode() != KvGiveback::Reset {
             return Ok(());
         }
@@ -7204,7 +7279,8 @@ impl ChainBody for Body38 {
             return Ok(());
         };
         let t = Instant::now();
-        let keep: u64 = self.stores.iter().map(|s| s.unbacked_within(floor)).sum();
+        let live_keep: u64 = self.stores.iter().map(|s| s.unbacked_within(floor)).sum();
+        let keep = live_keep.saturating_add(parked_keep);
         let done = give_back_at_reset(
             self,
             gpu,
@@ -7214,6 +7290,17 @@ impl ChainBody for Body38 {
         );
         self.giveback.phases.body += t.elapsed();
         done
+    }
+
+    fn free_card_room(&mut self, site: &'static str, want: u64) -> Result<bool, GpuError> {
+        free_for_card(self, site, want, |b, e| {
+            if let Some(moves) = b.elastic_moves.as_mut() {
+                moves.push(e.clone());
+            }
+            if b.giveback.mode() == KvGiveback::Reset {
+                b.giveback.push(e);
+            }
+        })
     }
 
     fn head_eps(&self) -> f32 {
@@ -7410,6 +7497,13 @@ impl Slots for Body38 {
             + final_streams(&self.plans, arenas, TargetRows::Step).num_bytes()
             + final_streams(&self.plans, arenas, TargetRows::Pass).num_bytes()
             + self.mtp.as_ref().map_or(0, Mtp38::seq_bytes)
+    }
+
+    fn parked_unbacked_floor(&self, seq: &Slot38) -> u64 {
+        let Some(floor) = self.kv_floor else {
+            return 0;
+        };
+        seq.stores.iter().map(|s| s.unbacked_within(floor)).sum()
     }
 }
 

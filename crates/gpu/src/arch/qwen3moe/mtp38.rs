@@ -1396,10 +1396,10 @@ struct Checked<'f, 't> {
 /// A captured walk's key: its rows, whether it reads its own last row, its
 /// head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MtpKey {
-    m: usize,
-    own: bool,
-    head: DraftHead,
+pub(super) struct MtpKey {
+    pub(super) m: usize,
+    pub(super) own: bool,
+    pub(super) head: DraftHead,
 }
 
 /// One sequence's rows of a walk ([`Mtp38::walk_in`]): arena rows `at .. at
@@ -2134,12 +2134,10 @@ impl Mtp38 {
             .ok_or(GpuError::state(WHAT, "the program's arena (Mtp38::arm)"))
     }
 
-    /// Capture every walk a window's chain replays on this sequence that is
-    /// not captured yet: a refresh of 1 to [`MTP_GRAPH_ROWS`] rows and the
-    /// own walk, into the opened head; how many it captured. Nothing is
-    /// launched. Load-time; refused by name with the taps armed, as a
-    /// captured walk is.
-    pub(super) fn capture_walks(&mut self, c: &MtpCtx<'_>) -> Result<usize, GpuError> {
+    /// The keys captured on this sequence for a window's chain: a refresh of
+    /// 1 to [`MTP_GRAPH_ROWS`] rows and the own walk, into the opened head.
+    /// Refused by name with the taps armed, as a captured walk is.
+    pub(super) fn walk_keys(&self) -> Result<Vec<MtpKey>, GpuError> {
         if self.arena_ref()?.taps.is_some() {
             return Err(GpuError::state(WHAT, "the taps off for a captured walk"));
         }
@@ -2148,26 +2146,42 @@ impl Mtp38 {
         } else {
             DraftHead::Full
         };
-        let refresh = (1..=MTP_GRAPH_ROWS).map(|m| MtpKey {
-            m,
-            own: false,
-            head,
-        });
-        let own = MtpKey {
+        let mut keys: Vec<MtpKey> = (1..=MTP_GRAPH_ROWS)
+            .map(|m| MtpKey {
+                m,
+                own: false,
+                head,
+            })
+            .collect();
+        keys.push(MtpKey {
             m: 1,
             own: true,
             head,
-        };
-        let mut captured = 0;
-        for key in refresh.chain([own]) {
-            if self.graphs.iter().any(|(k, _)| *k == key) {
-                continue;
-            }
-            let graph = Graph::capture(c.gpu.stream(), |_| self.walk(c, key))?;
-            self.graphs.push((key, graph));
-            captured += 1;
+        });
+        Ok(keys)
+    }
+
+    /// Capture `key` on this sequence if not already cached, returning
+    /// `Ok(true)` when newly captured. No-op (`Ok(false)`) when already cached
+    /// or when `key` would be refused by the walk's own checks (armed taps,
+    /// out-of-range rows, missing listed head) so the walk reports its own
+    /// named refusal.
+    pub(super) fn capture_key(&mut self, c: &MtpCtx<'_>, key: MtpKey) -> Result<bool, GpuError> {
+        if self.a.as_ref().is_none_or(|a| a.taps.is_some()) {
+            return Ok(false);
         }
-        Ok(captured)
+        if key.m == 0 || key.m > MTP_GRAPH_ROWS || (key.own && key.m != 1) {
+            return Ok(false);
+        }
+        if key.head == DraftHead::Rows && self.head.rows.is_none() {
+            return Ok(false);
+        }
+        if self.graphs.iter().any(|(k, _)| *k == key) {
+            return Ok(false);
+        }
+        let graph = Graph::capture(c.gpu.stream(), |_| self.walk(c, key))?;
+        self.graphs.push((key, graph));
+        Ok(true)
     }
 
     /// The captured walks' node counts, by rows, feed and head.

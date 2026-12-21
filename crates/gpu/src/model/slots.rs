@@ -28,7 +28,7 @@
 
 use super::{
     ChainBody, GpuModel, Graphs, MAX_PASS_ROWS, PassRead, RowHeads, StepMode, launch_served,
-    no_head, pass_slice,
+    no_head, pass_slice, with_card_room,
 };
 use crate::fault::Fault;
 use crate::head::Head;
@@ -69,6 +69,13 @@ pub trait Slots: ChainBody {
     /// Device bytes one sequence holds: what [`GpuModel::resident_bytes`]
     /// grows by per added slot.
     fn seq_bytes(&self) -> usize;
+
+    /// Card bytes inside parked sequence `seq` that the plan reserved for its
+    /// K/V floor and are not yet backed, so another slot's reset give-back
+    /// leaves them free for `seq`. 0 for a body with no K/V floor.
+    fn parked_unbacked_floor(&self, _seq: &Self::Seq) -> u64 {
+        0
+    }
 }
 
 /// A [`Slots`] body that runs several resident sequences' rows as one pass
@@ -472,6 +479,10 @@ pub(super) trait ParkedSeq<B: ChainBody>: Send {
     fn seq_ref(&self) -> &B::Seq
     where
         B: Slots;
+
+    /// Unbacked card bytes below `body`'s K/V floor inside this parked
+    /// sequence ([`Slots::parked_unbacked_floor`]).
+    fn unbacked_floor(&self, body: &B) -> u64;
 }
 
 impl<B: Slots> ParkedSeq<B> for B::Seq {
@@ -485,6 +496,10 @@ impl<B: Slots> ParkedSeq<B> for B::Seq {
 
     fn seq_ref(&self) -> &B::Seq {
         self
+    }
+
+    fn unbacked_floor(&self, body: &B) -> u64 {
+        body.parked_unbacked_floor(self)
     }
 }
 
@@ -1250,9 +1265,13 @@ where
             ..
         } = self;
         let heads = pass_slice(heads, pass_heads, rows_of(ranges), B::HEADS, what)?;
-        let graph = gpu.capture(|_| {
-            enqueue_ranges(gpu, weights, body.as_mut(), heads, parked, ranges, what)
-        })?;
+        let graph = with_card_room(
+            body.as_mut(),
+            what,
+            "capture",
+            crate::room::elastic::CARD_ROOM_ASK,
+            |body| gpu.capture(|_| enqueue_ranges(gpu, weights, body, heads, parked, ranges, what)),
+        )?;
         let nodes = graph.node_count();
         slot_graphs
             .0

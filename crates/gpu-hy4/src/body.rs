@@ -1404,11 +1404,15 @@ impl ChainBody for Body {
         Ok(())
     }
 
-    fn reset_tail(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+    fn reset_tail(&mut self, gpu: &Gpu, parked_keep: u64) -> Result<(), GpuError> {
         let t = Instant::now();
-        let done = self.give_back_at_reset(gpu);
+        let done = self.give_back_at_reset(gpu, parked_keep);
         self.giveback.phases.body += t.elapsed();
         done
+    }
+
+    fn free_card_room(&mut self, site: &'static str, want: u64) -> Result<bool, GpuError> {
+        self.free_card_room_elastic(site, want)
     }
 
     /// `attention.layer_norm_rms_epsilon`: every block norm's, the head's included.
@@ -1664,6 +1668,19 @@ impl Slots for Body {
 
     fn seq_bytes(&self) -> usize {
         self.store_bytes()
+    }
+
+    fn parked_unbacked_floor(&self, seq: &Seq) -> u64 {
+        let Some(floor) = self.kv_floor else {
+            return 0;
+        };
+        seq.stores
+            .iter()
+            .filter_map(|store| match store {
+                Store::Dsa(d) => Some(d.cache.unbacked_within(floor)),
+                Store::Swa { .. } => None,
+            })
+            .sum()
     }
 }
 

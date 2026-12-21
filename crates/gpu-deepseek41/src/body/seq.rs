@@ -405,6 +405,10 @@ impl Slots for Body {
     fn seq_bytes(&self) -> usize {
         self.seq.device_bytes()
     }
+
+    fn parked_unbacked_floor(&self, seq: &Seq) -> u64 {
+        self.kv_floor.map_or(0, |floor| seq.unbacked_within(floor))
+    }
 }
 
 impl Body {

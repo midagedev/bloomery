@@ -168,8 +168,8 @@ pub use graph::{
 pub use model::{GpuModel, Slots};
 pub use replay_scratch::{POISON, ReplayLeft, ReplayScratch, ReplaySpan, ReplayStep};
 pub use room::elastic::{
-    Elastic, ElasticBody, ElasticStats, FilledBytes, GiveBackState, GivePhases, HELD_NO_QUANTUM,
-    KvGiveback, give_back_at_reset, settle_to_margin, with_room,
+    CARD_ROOM_ASK, Elastic, ElasticBody, ElasticStats, FilledBytes, GiveBackState, GivePhases,
+    HELD_NO_QUANTUM, KvGiveback, free_for_card, give_back_at_reset, settle_to_margin, with_room,
 };
 pub use room::host::host_backed;
 pub use room::host_grow::{
