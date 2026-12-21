@@ -146,10 +146,13 @@ pub(super) unsafe fn dot_tile_avx2<const C: usize>(
             let bp = unsafe { wp.add((4 * g + k) * BLOCK) };
             // SAFETY: byte 0 of the block is its E8M0 scale.
             let dw = unit_scale(unsafe { *bp });
-            // SAFETY: bytes 1..33 of the block, eight at a time.
+            // SAFETY: bytes 1..9 of the block lie inside `wrow` per contract.
             let w0 = units_avx2!(unsafe { bp.add(1) });
+            // SAFETY: bytes 9..17 of the block lie inside `wrow` per contract.
             let w1 = units_avx2!(unsafe { bp.add(9) });
+            // SAFETY: bytes 17..25 of the block lie inside `wrow` per contract.
             let w2 = units_avx2!(unsafe { bp.add(17) });
+            // SAFETY: bytes 25..33 of the block lie inside `wrow` per contract.
             let w3 = units_avx2!(unsafe { bp.add(25) });
             let scale = g_off + 2 * k;
             let codes = g_off + 16 + 32 * k;
@@ -157,33 +160,20 @@ pub(super) unsafe fn dot_tile_avx2<const C: usize>(
                 // SAFETY: group `g`'s two scale bytes for block `k` lie inside `col` per contract.
                 let da = unsafe { [*col.add(scale), *col.add(scale + 1)] };
                 let d = dw * bf16_bits_to_f32(u16::from_le_bytes(da));
-                // SAFETY: group `g`'s 32 code bytes for block `k`, eight at a time, lie inside `col` per contract.
+                // SAFETY: group `g`'s 32 code bytes for block `k` lie inside `col` per contract.
                 let cptr = unsafe { col.add(codes) };
-                let mut sums = _mm256_mullo_epi32(
-                    w0,
-                    _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.cast()) }),
-                );
-                sums = _mm256_add_epi32(
-                    sums,
-                    _mm256_mullo_epi32(
-                        w1,
-                        _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(8).cast()) }),
-                    ),
-                );
-                sums = _mm256_add_epi32(
-                    sums,
-                    _mm256_mullo_epi32(
-                        w2,
-                        _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(16).cast()) }),
-                    ),
-                );
-                sums = _mm256_add_epi32(
-                    sums,
-                    _mm256_mullo_epi32(
-                        w3,
-                        _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(24).cast()) }),
-                    ),
-                );
+                // SAFETY: `cptr..cptr+8` holds 8 valid i8 activation codes.
+                let a0 = _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.cast()) });
+                // SAFETY: `cptr+8..cptr+16` holds 8 valid i8 activation codes.
+                let a1 = _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(8).cast()) });
+                // SAFETY: `cptr+16..cptr+24` holds 8 valid i8 activation codes.
+                let a2 = _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(16).cast()) });
+                // SAFETY: `cptr+24..cptr+32` holds 8 valid i8 activation codes.
+                let a3 = _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(24).cast()) });
+                let mut sums = _mm256_mullo_epi32(w0, a0);
+                sums = _mm256_add_epi32(sums, _mm256_mullo_epi32(w1, a1));
+                sums = _mm256_add_epi32(sums, _mm256_mullo_epi32(w2, a2));
+                sums = _mm256_add_epi32(sums, _mm256_mullo_epi32(w3, a3));
                 *acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sums), *acc);
             }
         }
@@ -195,43 +185,33 @@ pub(super) unsafe fn dot_tile_avx2<const C: usize>(
         let bp = unsafe { wp.add(i * BLOCK) };
         // SAFETY: byte 0 of the block is its E8M0 scale.
         let dw = unit_scale(unsafe { *bp });
-        // SAFETY: bytes 1..33 of the block, eight at a time.
+        // SAFETY: bytes 1..9 of the block lie inside `wrow` per contract.
         let w0 = units_avx2!(unsafe { bp.add(1) });
+        // SAFETY: bytes 9..17 of the block lie inside `wrow` per contract.
         let w1 = units_avx2!(unsafe { bp.add(9) });
+        // SAFETY: bytes 17..25 of the block lie inside `wrow` per contract.
         let w2 = units_avx2!(unsafe { bp.add(17) });
+        // SAFETY: bytes 25..33 of the block lie inside `wrow` per contract.
         let w3 = units_avx2!(unsafe { bp.add(25) });
         let t = tail_base + (i - nb4) * Q82_BLOCK;
         for (col, acc) in acols.iter().zip(&mut acc) {
             // SAFETY: tail block `i - nb4`'s two scale bytes lie inside `col` per contract.
             let da = unsafe { [*col.add(t), *col.add(t + 1)] };
             let d = dw * bf16_bits_to_f32(u16::from_le_bytes(da));
-            // SAFETY: tail block `i - nb4`'s 32 code bytes, eight at a time, lie inside `col` per contract.
+            // SAFETY: tail block `i - nb4`'s 32 code bytes lie inside `col` per contract.
             let cptr = unsafe { col.add(t + 4) };
-            let mut sums = _mm256_mullo_epi32(
-                w0,
-                _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.cast()) }),
-            );
-            sums = _mm256_add_epi32(
-                sums,
-                _mm256_mullo_epi32(
-                    w1,
-                    _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(8).cast()) }),
-                ),
-            );
-            sums = _mm256_add_epi32(
-                sums,
-                _mm256_mullo_epi32(
-                    w2,
-                    _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(16).cast()) }),
-                ),
-            );
-            sums = _mm256_add_epi32(
-                sums,
-                _mm256_mullo_epi32(
-                    w3,
-                    _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(24).cast()) }),
-                ),
-            );
+            // SAFETY: `cptr..cptr+8` holds 8 valid i8 activation codes.
+            let a0 = _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.cast()) });
+            // SAFETY: `cptr+8..cptr+16` holds 8 valid i8 activation codes.
+            let a1 = _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(8).cast()) });
+            // SAFETY: `cptr+16..cptr+24` holds 8 valid i8 activation codes.
+            let a2 = _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(16).cast()) });
+            // SAFETY: `cptr+24..cptr+32` holds 8 valid i8 activation codes.
+            let a3 = _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(24).cast()) });
+            let mut sums = _mm256_mullo_epi32(w0, a0);
+            sums = _mm256_add_epi32(sums, _mm256_mullo_epi32(w1, a1));
+            sums = _mm256_add_epi32(sums, _mm256_mullo_epi32(w2, a2));
+            sums = _mm256_add_epi32(sums, _mm256_mullo_epi32(w3, a3));
             *acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sums), *acc);
         }
     }

@@ -329,6 +329,23 @@ impl<T: DeviceCopy> RoomTensor<T> {
         self.room.settle()
     }
 
+    /// [`RoomTensor::settle`] for a dropped sequence: every page past the first `within`
+    /// positions given back whatever the sequence reached ([`Roomed::settle_within`]).
+    ///
+    /// # Errors
+    ///
+    /// The room's refusal.
+    pub fn settle_within(&mut self, within: usize) -> Result<(), GpuError> {
+        self.room.settle_within(within)
+    }
+
+    /// The device bytes of unbacked card pages within the first `positions` positions
+    /// ([`Roomed::unbacked_within`]); 0 for a host-backed room.
+    #[must_use]
+    pub fn unbacked_within(&self, positions: usize) -> u64 {
+        self.room.unbacked_within(positions)
+    }
+
     /// Bytes of the pages on the card and on the host the tensor's room backs with memory of
     /// its own.
     #[must_use]

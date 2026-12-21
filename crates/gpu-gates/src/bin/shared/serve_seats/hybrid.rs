@@ -31,7 +31,7 @@ use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::host::served::TierBody;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::{ChainBody, StepMode};
-use bloomery_gpu::{GpuError, GpuModel, HostYieldMove};
+use bloomery_gpu::{GpuError, GpuModel, HostYieldMove, KvGiveback};
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::bind::{Seat, note_line};
 use bloomery_gpu_gates::generate::{Lane, Place, TierRule};
@@ -271,6 +271,29 @@ pub trait Family: Sized + 'static {
     /// bound.
     fn listening() -> Record;
 
+    /// Enable `--kv-giveback reset` on the body before serving; default refuses by name.
+    fn set_kv_giveback(_m: &mut GpuModel<Self::Body>, mode: KvGiveback) -> Result<(), GateError> {
+        if mode == KvGiveback::Reset {
+            return Err(format!(
+                "--kv-giveback reset: the {} seat runs no giveback",
+                Self::FAMILY
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Cumulative bytes restored by `--kv-giveback reset` (`Seat::gave_back_bytes`); `None` for
+    /// families without give-back.
+    fn gave_back_bytes(_m: &GpuModel<Self::Body>) -> Option<u64> {
+        None
+    }
+
+    /// Log the reset's give-back moves and phase wall line; no-op for families without give-back.
+    fn note_giveback(_m: &mut GpuModel<Self::Body>, _wall: Duration) -> Result<(), GateError> {
+        Ok(())
+    }
+
     /// The seat's load record: the family names its kind, the common owner
     /// fills the fields every seat's load prints.
     fn load_record() -> Record;
@@ -486,6 +509,8 @@ pub struct Hybrid<F: Family> {
     /// The resident image encoder under `--mmproj`.
     #[cfg(feature = "vision")]
     vision: Option<vision_seat::Resident>,
+    /// `--kv-giveback` setting: with `Reset`, resets log give-back moves and wall phases.
+    giveback: KvGiveback,
 }
 
 /// The open's records: the plan's expert counts are kept until the step is
@@ -675,6 +700,9 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         }
     };
     let mut s = loaded.ready(&mut log)?;
+    if a.giveback == KvGiveback::Reset {
+        F::set_kv_giveback(s.model_mut(), KvGiveback::Reset)?;
+    }
     <F::Body as Batch>::Sequences::add(&mut s, a.slots)?;
     // The expert stream after every buffer the open makes: a started ring takes the card's free
     // bytes past its keep.
@@ -728,6 +756,7 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         stats,
         #[cfg(feature = "vision")]
         vision,
+        giveback: a.giveback,
     })
 }
 
@@ -983,12 +1012,21 @@ impl<F: Family> Seat for Hybrid<F> {
         }
     }
 
+    fn gave_back_bytes(&self) -> Option<u64> {
+        F::gave_back_bytes(self.s.model())
+    }
+
     /// The model's reset ([`GpuModel::reset`]), the draft started over with it under a draft.
     fn reset(&mut self) -> Result<(), GateError> {
+        let t = Instant::now();
         match self.drafted.as_mut() {
-            Some(d) => d.reset(&mut self.s),
-            None => Ok(self.s.model_mut().reset()?),
+            Some(d) => d.reset(&mut self.s)?,
+            None => self.s.model_mut().reset()?,
         }
+        if self.giveback == KvGiveback::Reset {
+            F::note_giveback(self.s.model_mut(), t.elapsed())?;
+        }
+        Ok(())
     }
 
     /// The session's cut (`app::Keep`), which takes only a position

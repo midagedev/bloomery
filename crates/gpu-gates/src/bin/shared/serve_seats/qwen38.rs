@@ -606,7 +606,7 @@ const USAGE: &str = "usage: bloomery-serve-qwen38 [--host H] [--port P] \
                      [--image-max-tokens N] [-ub N | --ubatch-size N] \
                      [--cache-type-k|-ctk FMT] [--cache-type-v|-ctv FMT] [--autotune on|off] [--plan] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset] [--checkpoint-budget SIZE]";
 
 /// The context a slot asks before the context is chosen (the placement's
 /// offer, the draft's window): the plan every Qwen3.8 measurement ran at, and
@@ -2729,6 +2729,21 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // The encoder's seat and the reserve it takes on the stage card, with the plan.
     vision_seat::print_seat(vision.as_ref());
     let (residency, pool) = residency38_at(&plan, (a.place, feed), set)?;
+    let giveback = match a.cache.giveback() {
+        serve::cachepolicy::Giveback::Off => bloomery_gpu::KvGiveback::Off,
+        serve::cachepolicy::Giveback::Reset => {
+            if plan.kv_floor.is_none() || residency == Residency::Off {
+                return Err(format!(
+                    "--kv-giveback reset: the qwen38 seat gives card experts back only on a \
+                     placed load whose residency machine runs and that plans its experts at a \
+                     K/V floor (kv_floor={:?}, residency={residency:?})",
+                    plan.kv_floor
+                )
+                .into());
+            }
+            bloomery_gpu::KvGiveback::Reset
+        }
+    };
     need::print(
         &plan,
         churn_bytes(&plan, CARD38, (residency, pool))?,
@@ -2817,6 +2832,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         elastic: levers.elastic(),
         draft_store_cap: levers.draft_store_cap(),
         kv_spill,
+        giveback,
     };
     let engine = SeatEngine::spawn(
         move || Q38::open(open),
@@ -3136,6 +3152,9 @@ struct SeatArgs {
     /// The plan's terms of the `kv spill` hint ([`PlanInputs::kv_spill_terms`]), `None` where it
     /// has none.
     kv_spill: Option<KvSpillTerms>,
+    /// `--kv-giveback`: [`bloomery_gpu::KvGiveback::Reset`] has a reset restore experts demoted
+    /// for K/V pages past the floor.
+    giveback: bloomery_gpu::KvGiveback,
 }
 
 /// The Qwen3.8 session on the engine thread: the session over the model,
@@ -3221,6 +3240,8 @@ struct Q38 {
     /// An elastic load's settle terms, set once the warm-up settled: the quiet boundary
     /// ([`Q38::quiet_boundary`]) fills again with them.
     elastic: Option<ElasticTerms>,
+    /// `--kv-giveback` setting: with `Reset`, resets log give-back moves and wall phases.
+    giveback: bloomery_gpu::KvGiveback,
 }
 
 impl Q38 {
@@ -3375,6 +3396,12 @@ impl Q38 {
         // capture; the plan counted them ([`Place38::machine`]).
         if media {
             m.enable_media()?;
+        }
+        if a.giveback == bloomery_gpu::KvGiveback::Reset {
+            m.body_parts(WHAT)?
+                .2
+                .set_kv_giveback(bloomery_gpu::KvGiveback::Reset)
+                .map_err(|e| format!("--kv-giveback reset: {e}"))?;
         }
         m.set_mode(StepMode::Graph);
         record::lane(a.lane.0, &a.lane.1).eprint();
@@ -3640,6 +3667,7 @@ impl Q38 {
             autotune,
             warming: false,
             elastic: None,
+            giveback: a.giveback,
         };
         // The warm-up and the settle after every card buffer the open makes, the ring
         // included, and after the worst-case pass the ring and the buffers serve: what the card
@@ -3770,6 +3798,22 @@ impl Q38 {
         }
         Seat::residency_reset(self)?;
         Ok(n)
+    }
+
+    /// What the reset's K/V give-back did, as `elastic` records and the `kv_giveback reset` line.
+    fn note_giveback(&mut self, wall: std::time::Duration) -> Result<(), GateError> {
+        if self.giveback != bloomery_gpu::KvGiveback::Reset {
+            return Ok(());
+        }
+        let (_, _, body) = self.s.model_mut().body_parts("bloomery-serve-qwen38")?;
+        let moves = body.take_giveback_moves();
+        super::elastic::note_giveback(
+            wall,
+            &moves,
+            &body.kv_giveback_stats(),
+            &body.kv_giveback_phases(),
+        );
+        Ok(())
     }
 
     /// A quiet boundary of an elastic load, a sequence's end (the session's reset, after the
@@ -4366,11 +4410,20 @@ impl Seat for Q38 {
         Ok(next)
     }
 
+    /// What the K/V give-back's resets have restored over the load's life.
+    fn gave_back_bytes(&self) -> Option<u64> {
+        let body = self.s.model().body("bloomery-serve-qwen38").ok()?;
+        Some(body.kv_giveback_stats().fill_bytes)
+    }
+
     /// The session's reset, the selected slot's draft on again: the
     /// residency stays where use has taken it (only [`Seat::residency_reset`]
-    /// moves it back), and the other slots' drafts stand as they are.
+    /// moves it back, or `--kv-giveback reset` restores demoted slots), and the
+    /// other slots' drafts stand as they are.
     fn reset(&mut self) -> Result<(), GateError> {
+        let t = Instant::now();
         self.reset_slot()?;
+        self.note_giveback(t.elapsed())?;
         self.quiet_boundary()
     }
 

@@ -856,10 +856,10 @@ impl Mtp38 {
         self.store_cap = Some(positions);
     }
 
-    /// A sequence's end: the memory of the store's pages past the rows its
-    /// walks reached given back (`Room::settle`).
-    pub(super) fn settle(&mut self) -> Result<(), GpuError> {
-        self.store.settle()
+    /// A sequence's end: the memory of the store's pages past the first
+    /// `within` positions (and past the rows its walks reached) given back.
+    pub(super) fn settle_within(&mut self, within: usize) -> Result<(), GpuError> {
+        self.store.settle_within(within)
     }
 
     /// Device bytes the live sequence's store holds: its mapped pages, and

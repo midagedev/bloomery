@@ -14,20 +14,17 @@
 //! rings. A load with no floor (the whole-card load, `BLOOMERY_KV_FLOOR=off`, residency off)
 //! holds its planes flat, zeroed at load, as before.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cuda_core::CudaStream;
 use model::arch::place_hybrid::REL_BIAS_ROOMS;
-use model::placement::elastic::GiveBackRule;
 
 use super::super::state::{StoreShape, VisitStore};
 use super::Body;
-use crate::host::swap::{FillPhases, ResetPhases};
-use crate::room::elastic::{
-    Elastic, ElasticBody, ElasticStats, FilledBytes, give_back, give_back_due,
-};
+pub(super) use crate::room::elastic::GiveBackState;
+use crate::room::elastic::{Elastic, ElasticBody, ElasticStats, FilledBytes, give_back_at_reset};
+pub use crate::room::elastic::{GivePhases, KvGiveback};
 use crate::room::kv::{FreedBytes, KvRoomBody, fit_rooms};
 use crate::room::{Backing, Roomed, Run};
 use crate::{Gpu, GpuError};
@@ -44,120 +41,6 @@ pub(in super::super) struct KvRooms {
     /// the pages of the first `floor` positions are the plan's, the ones past it the machine
     /// demoted experts for.
     pub(in super::super) floor: usize,
-}
-
-/// Whether a reset restores what the sequence it ends demoted for its K/V pages past the floor.
-/// The default is [`KvGiveback::Off`]: a demoted pool stays demoted until the load is dropped
-/// (the machine's own reset moves content to the seed and leaves the withdrawn slots withdrawn).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum KvGiveback {
-    /// A reset leaves the pool as the sequence left it (today's behaviour).
-    #[default]
-    Off,
-    /// A reset gives the rooms' pages past the floor back, then restores the withdrawn expert
-    /// slots to the plan the floor made and copies their experts in, as the seed holds them
-    /// ([`GiveBackRule::RESET`]).
-    Reset,
-}
-
-/// The give-back's state on a load: the setting, the counters ([`ElasticStats`]: give-backs, fills,
-/// bytes, the quiet-boundary clock the hold counts in, the boundaries a restore was held) and the
-/// last [`GIVE_BACK_RING`] moves, oldest first ([`ElasticBody::take_moves`]).
-#[derive(Debug, Default)]
-pub(super) struct GiveBackState {
-    mode: KvGiveback,
-    stats: ElasticStats,
-    moves: VecDeque<Elastic>,
-    /// Experts the restores' seeds copied onto the card, over the load's life.
-    seeded: u64,
-    /// Where the last reset's wall went ([`Body::kv_giveback_phases`]).
-    pub(super) phases: GivePhases,
-}
-
-/// Where one reset's wall went ([`Body::kv_giveback_phases`], read after the reset): each phase's
-/// host wall and what it handled. A measurement kept beside the reset, never an input to it, and
-/// reset to zero at the start of every reset: a phase the reset did not reach reads 0.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GivePhases {
-    /// The stores' rings cleared.
-    pub clear: Duration,
-    /// The K/V rooms' pages given back ([`Body::settle_rooms`]): the wall, with the context
-    /// synchronized first, and the device bytes unmapped.
-    pub unmap: Duration,
-    pub unmap_bytes: u64,
-    /// The host tier's settling check ([`crate::host::placed::PlacedHost::reset`]).
-    pub settle: Duration,
-    /// The card read the restore stands on: the engine stream drained and the free bytes read
-    /// (no settle of deferred frees since 2026-12-08, so this is one step shorter than before).
-    pub card_read: Duration,
-    /// The withdrawn slots' pages backed again ([`ElasticBody::fill_expert_bytes`]): the wall of
-    /// the call and the machine's own split of it.
-    pub fill: Duration,
-    pub fill_phases: FillPhases,
-    /// The restored slots' experts copied in ([`ElasticBody::seed_filled`]): the wall of the call
-    /// and the machine's reset split of it.
-    pub seed: Duration,
-    pub seed_phases: ResetPhases,
-    /// The body's whole reset: [`ChainBody::reset`](crate::model::ChainBody::reset)'s wall and
-    /// [`ChainBody::reset_tail`](crate::model::ChainBody::reset_tail)'s, the give-back's.
-    pub body: Duration,
-}
-
-impl GivePhases {
-    /// The phases as `key=value` words for the seat's `kv_giveback reset` line: milliseconds to a
-    /// tenth, counts and bytes whole. The `m_` words are the machine's reset (the seed copy), the
-    /// `f_` words its fill.
-    #[must_use]
-    pub fn words(&self) -> String {
-        let ms = |d: Duration| d.as_secs_f64() * 1e3;
-        let (f, m) = (&self.fill_phases, &self.seed_phases);
-        format!(
-            "body_ms={:.1} clear_ms={:.1} unmap_ms={:.1} unmap_bytes={} settle_ms={:.1} \
-             card_read_ms={:.1} fill_ms={:.1} f_plan_ms={:.1} f_check_ms={:.1} f_back_ms={:.1} \
-             f_back_calls={} f_back_bytes={} f_commit_ms={:.1} seed_ms={:.1} m_drain_in_ms={:.1} \
-             m_send_ms={:.1} m_sent={} m_copy_issue_ms={:.1} m_copy_drain_ms={:.1} m_drains={} \
-             m_copies={} m_copy_bytes={} m_lane_read_ms={:.1} m_commit_ms={:.1} m_released={} \
-             m_total_ms={:.1}",
-            ms(self.body),
-            ms(self.clear),
-            ms(self.unmap),
-            self.unmap_bytes,
-            ms(self.settle),
-            ms(self.card_read),
-            ms(self.fill),
-            ms(f.plan),
-            ms(f.check),
-            ms(f.back),
-            f.back_calls,
-            f.back_bytes,
-            ms(f.commit),
-            ms(self.seed),
-            ms(m.drain_in),
-            ms(m.send_back),
-            m.sent,
-            ms(m.copy_issue),
-            ms(m.copy_drain),
-            m.drains,
-            m.copies,
-            m.copy_bytes,
-            ms(m.lane_read),
-            ms(m.commit),
-            m.released,
-            ms(m.total),
-        )
-    }
-}
-
-/// The moves a load keeps for its debug ring: a server that never drains them holds this many.
-const GIVE_BACK_RING: usize = 32;
-
-impl GiveBackState {
-    fn push(&mut self, e: Elastic) {
-        if self.moves.len() == GIVE_BACK_RING {
-            self.moves.pop_front();
-        }
-        self.moves.push_back(e);
-    }
 }
 
 /// What the residency machine gave back for the rooms' growth over the load's life
@@ -290,7 +173,7 @@ impl Body {
     /// the sequence reached ([`Room::settle_within`]): the sequence is dropped, and the restore
     /// that follows needs those card bytes now, not at the next sequence's end.
     pub(super) fn settle_rooms(&mut self) -> Result<(), GpuError> {
-        let within = match self.giveback.mode {
+        let within = match self.giveback.mode() {
             KvGiveback::Off => usize::MAX,
             KvGiveback::Reset => self.kv_rooms.as_ref().map_or(usize::MAX, |r| r.floor),
         };
@@ -313,7 +196,7 @@ impl Body {
     /// a load starts with is [`KvGiveback::Off`].
     #[must_use]
     pub fn kv_giveback(&self) -> KvGiveback {
-        self.giveback.mode
+        self.giveback.mode()
     }
 
     /// Set the give-back. [`KvGiveback::Reset`] is refused by name on a load that holds no rooms
@@ -340,7 +223,7 @@ impl Body {
                 ));
             }
         }
-        self.giveback.mode = mode;
+        self.giveback.set_mode(mode);
         Ok(())
     }
 
@@ -349,7 +232,7 @@ impl Body {
     /// boundaries a restore was held ([`ElasticStats::held`]).
     #[must_use]
     pub fn kv_giveback_stats(&self) -> ElasticStats {
-        self.giveback.stats
+        self.giveback.stats()
     }
 
     /// Where the last reset's wall went ([`GivePhases`]); all zero before the first, and with the
@@ -362,7 +245,7 @@ impl Body {
     /// The experts the restores' seeds copied onto the card over the load's life.
     #[must_use]
     pub fn kv_seeded(&self) -> u64 {
-        self.giveback.seeded
+        self.giveback.seeded()
     }
 
     /// The machine's withdrawn slots on every layer, `None` on a load with no residency machine
@@ -395,11 +278,7 @@ impl Body {
     ///
     /// The card's free bytes unreadable, and the seed's failure after a restore.
     pub(super) fn give_back_at_reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
-        if self.giveback.mode != KvGiveback::Reset {
-            return Ok(());
-        }
-        self.giveback.stats.tick();
-        if !give_back_due(self, GiveBackRule::RESET) {
+        if self.giveback.mode() != KvGiveback::Reset {
             return Ok(());
         }
         let Some(r) = self.kv_rooms.as_ref() else {
@@ -410,24 +289,13 @@ impl Body {
             .iter()
             .map(|room| room.unbacked_within(r.floor))
             .sum();
-        let t = Instant::now();
-        gpu.stream().synchronize()?;
-        let (free, _) = gpu.mem_info()?;
-        self.giveback.phases.card_read = t.elapsed();
-        let mut moved = Vec::new();
-        let done = give_back(
+        give_back_at_reset(
             self,
-            "reset",
-            (free as u64, keep),
-            GiveBackRule::RESET,
-            |e| {
-                moved.push(e);
-            },
-        );
-        for e in moved {
-            self.giveback.push(e);
-        }
-        done
+            gpu,
+            keep,
+            |b, d| b.giveback.phases.card_read = d,
+            |b, moved| b.giveback.extend(moved),
+        )
     }
 }
 
@@ -467,7 +335,7 @@ impl ElasticBody for Body {
         if let Some((reset, _)) = self.placed.as_ref().and_then(|p| p.host.last_phases()) {
             self.giveback.phases.seed_phases = reset;
         }
-        self.giveback.seeded += report?.copies as u64;
+        self.giveback.add_seeded(report?.copies as u64);
         Ok(())
     }
 
@@ -499,11 +367,11 @@ impl ElasticBody for Body {
     }
 
     fn elastic_stats(&mut self) -> &mut ElasticStats {
-        &mut self.giveback.stats
+        self.giveback.stats_mut()
     }
 
     fn take_moves(&mut self) -> Vec<Elastic> {
-        std::mem::take(&mut self.giveback.moves).into()
+        self.giveback.take_moves()
     }
 }
 
@@ -530,8 +398,8 @@ impl KvRoomBody for Body {
     /// ([`crate::host::placed::PlacedHost::free_expert_bytes`]); a load with no placed host has
     /// none and is refused by name.
     fn gave_back(&mut self, asked: u64, freed: &FreedBytes) {
-        self.giveback.stats.gave_back(freed.bytes);
-        if self.giveback.mode == KvGiveback::Reset {
+        self.giveback.stats_mut().gave_back(freed.bytes);
+        if self.giveback.mode() == KvGiveback::Reset {
             self.giveback.push(Elastic::GiveBack {
                 site: "fit",
                 asked,

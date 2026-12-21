@@ -20,6 +20,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bloomery_gpu::arch::hybrid::{Acts, GqaCx, Site};
 use bloomery_gpu::card_leg::{CardLeg, LegBufs, LegShape, LegStacks};
@@ -49,7 +50,10 @@ use bloomery_gpu::route_body::sigmoid_512_16;
 use bloomery_gpu::routed_block::RouterEntry;
 use bloomery_gpu::site::{KGemvKernels, SiteTy};
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel, KvBackings, RoomTensor, WindowMut};
+use bloomery_gpu::{
+    DeviceTensor, GiveBackState, GivePhases, Gpu, GpuError, GpuModel, KvBackings, RoomTensor,
+    WindowMut,
+};
 use bloomery_levers::HostCfg;
 use cuda_core::{CudaStream, DeviceBuffer};
 use engram::hash::{Hash, History};
@@ -438,6 +442,10 @@ pub struct Body {
     /// The prompt calls' host streaming and its ring pass's buffers (`BLOOMERY_XSTREAM`), off until
     /// set ([`bloomery_gpu::host::xstream::XStreamBody`]).
     pub(crate) xs: StreamSide,
+    /// The K/V floor the plan spread experts at (`Plan::kv_floor`), in positions.
+    pub(crate) kv_floor: Option<usize>,
+    /// The reset K/V give-back's mode, counters, moves ring, and phase wall timings.
+    pub(crate) giveback: GiveBackState,
 }
 
 /// What one resident sequence owns ([`Slots`]): every layer's stores, the engram history, the
@@ -943,6 +951,7 @@ impl Body {
                 }
                 placed.start_residency(gpu)?;
                 body.placed = Some(placed);
+                body.kv_floor = plan.kv_floor.and_then(|f| usize::try_from(f).ok());
                 Ok(body)
             },
         )
@@ -1110,6 +1119,8 @@ impl Body {
             placed: None,
             pass: None,
             xs: StreamSide::default(),
+            kv_floor: None,
+            giveback: GiveBackState::default(),
         })
     }
 
@@ -1373,18 +1384,31 @@ impl ChainBody for Body {
     /// reads only the slots its position reaches, a sparse layer's selector only the pools and
     /// rows before its count, and each row below the count is written by its own step first.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        let t0 = Instant::now();
+        self.giveback.phases = GivePhases::default();
         if let Some((hash, hist)) = self.host.hash.as_mut() {
             *hist = hash
                 .new_mapped_history()
                 .map_err(|e| GpuError::plan(WHAT, e))?;
         }
+        self.giveback.phases.clear = t0.elapsed();
         self.settle_rooms()?;
         if let Some(p) = self.placed.as_mut() {
+            let t_settle = Instant::now();
             p.reset(gpu.stream())?;
+            self.giveback.phases.settle = t_settle.elapsed();
         }
         self.held = 0;
         self.ckpt.clear();
+        self.giveback.phases.body = t0.elapsed();
         Ok(())
+    }
+
+    fn reset_tail(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        let t = Instant::now();
+        let done = self.give_back_at_reset(gpu);
+        self.giveback.phases.body += t.elapsed();
+        done
     }
 
     /// `attention.layer_norm_rms_epsilon`: every block norm's, the head's included.

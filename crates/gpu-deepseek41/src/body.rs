@@ -77,6 +77,7 @@ use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bloomery_gpu::head::Head;
 use bloomery_gpu::host::node::{NodeFamily, NodeOpen};
@@ -95,9 +96,10 @@ use bloomery_gpu::model::{ChainBody, HostServed, Resident, Rollback, Rows};
 use bloomery_gpu::route_dial::{Beside, RouteDials, RouteSetup};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{
-    CardKeep, DeviceTensor, FreedBytes, Gpu, GpuError, GpuModel, HostGrowBook, HostGrowStats,
-    HostYieldMove, HostYielder, KvBacking, KvRoomBody, PartedBuffer, RoomTensor, capturing,
-    fit_rooms, kv_backing, window,
+    CardKeep, DeviceTensor, Elastic, ElasticBody, ElasticStats, FilledBytes, FreedBytes,
+    GiveBackState, GivePhases, Gpu, GpuError, GpuModel, HostGrowBook, HostGrowStats, HostYieldMove,
+    HostYielder, KvBacking, KvGiveback, KvRoomBody, PartedBuffer, RoomTensor, capturing, fit_rooms,
+    give_back_at_reset, kv_backing, window,
 };
 use bloomery_levers::{BonusDeclined, BonusPick, ChurnHosting, HostCfg, KvHost, ResidencyAt};
 use cuda_core::{CudaStream, DeviceBuffer, DeviceCopy, IntoResult, PinnedHostBuffer, sys};
@@ -821,12 +823,31 @@ impl LayerKv {
         self.rows.as_ref().map_or(0, |t| t.asks(positions))
     }
 
-    /// The end of a sequence: every page past the rows it reached given back.
-    fn settle(&mut self) -> Result<(), GpuError> {
+    /// The end of a sequence: every page past the first `within` positions (and past the rows
+    /// reached) given back.
+    fn settle_within(&mut self, within: usize) -> Result<(), GpuError> {
         for t in [&mut self.rows, &mut self.keys].into_iter().flatten() {
-            t.settle()?;
+            t.settle_within(within)?;
         }
         Ok(())
+    }
+
+    /// Card-backed bytes currently mapped by this layer's rooms.
+    fn card_mapped(&self) -> usize {
+        [&self.rows, &self.keys]
+            .into_iter()
+            .flatten()
+            .map(|t| t.mapped().0)
+            .sum()
+    }
+
+    /// Device bytes of unbacked card pages within the first `positions` positions.
+    fn unbacked_within(&self, positions: usize) -> u64 {
+        [&self.rows, &self.keys]
+            .into_iter()
+            .flatten()
+            .map(|t| t.unbacked_within(positions))
+            .sum()
     }
 }
 
@@ -1088,10 +1109,14 @@ impl Shadows {
         })
     }
 
-    /// The end of a sequence: every page past the rows reached given back.
-    fn settle(&mut self) -> Result<(), GpuError> {
+    /// The end of a sequence: every page past `within` positions (and past the rows reached)
+    /// given back.
+    fn settle_within(&mut self, within: usize) -> Result<(), GpuError> {
         match self {
-            Shadows::Room(r) => r.layers.iter_mut().try_for_each(RoomTensor::settle),
+            Shadows::Room(r) => r
+                .layers
+                .iter_mut()
+                .try_for_each(|t| t.settle_within(within)),
             Shadows::Pinned(_) => Ok(()),
         }
     }
@@ -1582,6 +1607,10 @@ pub struct Body {
     /// The books of the host K/V's growth ([`HostGrowBook`]), on a placed load whose plan
     /// keeps host experts to yield to it; the host tier's residency yields them.
     host_grow: Option<HostGrowBook>,
+    /// The K/V floor the plan spread experts at (`Plan::kv_floor`), in positions.
+    kv_floor: Option<usize>,
+    /// The reset K/V give-back's mode, counters, moves ring, and phase wall timings.
+    giveback: GiveBackState,
 }
 
 /// A tier card a placed load hangs under the host tier
@@ -2560,6 +2589,189 @@ impl KvRoomBody for FitOn<'_> {
         let residency = hybrid.residency_mut()?;
         Some((book, residency))
     }
+
+    fn gave_back(&mut self, asked: u64, freed: &FreedBytes) {
+        self.body.giveback.stats_mut().gave_back(freed.bytes);
+        if self.body.giveback.mode() == KvGiveback::Reset {
+            self.body.giveback.push(Elastic::GiveBack {
+                site: "fit",
+                asked,
+                freed: *freed,
+            });
+        }
+    }
+}
+
+impl KvRoomBody for Body {
+    const WHAT: &'static str = "deepseek41 Body";
+
+    fn fit_each(&mut self, pos: usize, through: usize) -> Result<(), GpuError> {
+        self.seq.fit(pos, through)
+    }
+
+    fn asks(&self, through: usize) -> usize {
+        self.seq.asks(through)
+    }
+
+    fn host_asks(&self, through: usize) -> u64 {
+        self.seq.host_asks(through) as u64
+    }
+
+    fn host_grow(&mut self) -> Option<(&mut HostGrowBook, &mut dyn HostYielder)> {
+        let Body {
+            host_grow, hybrid, ..
+        } = self;
+        let book = host_grow.as_mut()?;
+        let residency = hybrid.residency_mut()?;
+        Some((book, residency))
+    }
+
+    fn free_expert_bytes(&mut self, want: u64) -> Result<FreedBytes, GpuError> {
+        let engine = Arc::clone(&self.engine);
+        let Some(ResidencyParts { glue, hybrid, .. }) = self.residency_parts() else {
+            return Err(GpuError::State {
+                what: Self::WHAT,
+                missing: "a residency machine to free expert bytes for the stores",
+            });
+        };
+        let freed = glue.free_bytes(hybrid, &engine, want)?;
+        Ok(FreedBytes {
+            bytes: freed.bytes,
+            slots: freed.k,
+            layers: freed.layers.len(),
+        })
+    }
+
+    fn gave_back(&mut self, asked: u64, freed: &FreedBytes) {
+        self.giveback.stats_mut().gave_back(freed.bytes);
+        if self.giveback.mode() == KvGiveback::Reset {
+            self.giveback.push(Elastic::GiveBack {
+                site: "fit",
+                asked,
+                freed: *freed,
+            });
+        }
+    }
+}
+
+impl ElasticBody for Body {
+    fn fill_expert_bytes(&mut self, room: u64) -> Result<FilledBytes, GpuError> {
+        let t = Instant::now();
+        let Some(ResidencyParts { glue, hybrid, .. }) = self.residency_parts() else {
+            return Err(GpuError::State {
+                what: "deepseek41 Body",
+                missing: "a residency machine to fill expert slots from",
+            });
+        };
+        let filled = glue.fill_bytes(hybrid, room)?;
+        self.giveback.phases.fill = t.elapsed();
+        if let Some(m) = self.hybrid.swap() {
+            self.giveback.phases.fill_phases = m.last_fill_phases();
+        }
+        Ok(FilledBytes {
+            bytes: filled.bytes,
+            slots: filled.k,
+            layers: filled.layers.len(),
+        })
+    }
+
+    fn seed_filled(&mut self) -> Result<(), GpuError> {
+        let stream = Arc::clone(&self.engine);
+        let t = Instant::now();
+        let report = HostServed::residency_reset(self, &stream)?;
+        self.giveback.phases.seed = t.elapsed();
+        if let Some(m) = self.hybrid.swap() {
+            self.giveback.phases.seed_phases = m.last_reset_phases();
+        }
+        let Some(report) = report else {
+            return Err(GpuError::State {
+                what: "deepseek41 Body",
+                missing: "a residency machine to copy the restored slots' experts in",
+            });
+        };
+        self.giveback.add_seeded(report.copies as u64);
+        Ok(())
+    }
+
+    fn expert_quantum(&self) -> Option<(u64, u64)> {
+        self.residency_glue.quantum(&self.hybrid)
+    }
+
+    fn withdrawn_slots(&self) -> usize {
+        self.residency_glue.withdrawn_slots(&self.hybrid)
+    }
+
+    fn withdrawn_most(&self) -> usize {
+        self.residency_glue.withdrawn_most(&self.hybrid)
+    }
+
+    fn blocked(&self) -> Option<String> {
+        self.hybrid.is_poisoned().then(|| {
+            "the host tier is poisoned (its refusal lifts after this reset): the restore waits \
+             for the next one"
+                .to_owned()
+        })
+    }
+
+    fn elastic_stats(&mut self) -> &mut ElasticStats {
+        self.giveback.stats_mut()
+    }
+
+    fn take_moves(&mut self) -> Vec<Elastic> {
+        self.giveback.take_moves()
+    }
+}
+
+impl Body {
+    /// Whether a reset restores what the sequence it ends demoted ([`KvGiveback`]).
+    #[must_use]
+    pub fn kv_giveback(&self) -> KvGiveback {
+        self.giveback.mode()
+    }
+
+    /// Set the K/V give-back mode. [`KvGiveback::Reset`] is refused by name without a K/V floor
+    /// or without a residency machine.
+    ///
+    /// # Errors
+    ///
+    /// As above.
+    pub fn set_kv_giveback(&mut self, mode: KvGiveback) -> Result<(), GpuError> {
+        if mode == KvGiveback::Reset {
+            if self.kv_floor.is_none() {
+                return Err(GpuError::State {
+                    what: "deepseek41 Body",
+                    missing: "a load planned at a K/V floor for a give-back at a reset",
+                });
+            }
+            if self.expert_quantum().is_none() {
+                return Err(GpuError::State {
+                    what: "deepseek41 Body",
+                    missing: "a residency machine for a give-back at a reset (BLOOMERY_RESIDENCY \
+                              off holds none)",
+                });
+            }
+        }
+        self.giveback.set_mode(mode);
+        Ok(())
+    }
+
+    /// The give-back's counters over the load's life ([`ElasticStats`]).
+    #[must_use]
+    pub fn kv_giveback_stats(&self) -> ElasticStats {
+        self.giveback.stats()
+    }
+
+    /// Where the last reset's wall went ([`GivePhases`]).
+    #[must_use]
+    pub fn kv_giveback_phases(&self) -> GivePhases {
+        self.giveback.phases
+    }
+
+    /// The experts the restores' seeds copied onto the card over the load's life.
+    #[must_use]
+    pub fn kv_seeded(&self) -> u64 {
+        self.giveback.seeded()
+    }
 }
 
 /// Row `row`'s buffers as [`Body::row_buffers`] shows them.
@@ -3436,6 +3648,7 @@ impl Body {
             },
         )?;
         body.host_grow = host_grow;
+        body.kv_floor = plan.kv_floor.and_then(|f| usize::try_from(f).ok());
         Ok(body)
     }
 
@@ -3584,6 +3797,8 @@ impl Body {
             nvme_tier,
             join,
             host_grow: None,
+            kv_floor: None,
+            giveback: GiveBackState::default(),
         };
         // Last: the machine frees each layer's spare slots, and every piece
         // above sized itself from the load's map, capacity = live.
@@ -3755,12 +3970,23 @@ impl ChainBody for Body {
     /// left: the rows' refusal, the host tier's poison, and the pooled rows
     /// every later step would re-quantize.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        let t0 = Instant::now();
+        self.giveback.phases = GivePhases::default();
         self.arrive()?;
         self.rows.finish()?;
+        let t_settle = Instant::now();
         self.hybrid.settle(gpu.stream())?;
+        self.giveback.phases.settle = t_settle.elapsed();
         self.attn.reset(gpu.stream())?;
         let stream = gpu.stream();
-        self.seq.clear(stream)?;
+        let within = match self.giveback.mode() {
+            KvGiveback::Off => usize::MAX,
+            KvGiveback::Reset => self.kv_floor.unwrap_or(usize::MAX),
+        };
+        let (clear, unmap, unmap_bytes) = self.seq.clear_within(stream, within)?;
+        self.giveback.phases.clear = clear;
+        self.giveback.phases.unmap = unmap;
+        self.giveback.phases.unmap_bytes = unmap_bytes;
         for lane in &mut self.lanes {
             for t in &mut lane.hc {
                 t.buf_mut().zero_raw(stream)?;
@@ -3776,7 +4002,28 @@ impl ChainBody for Body {
             tap.pos = [None; PAIR_ROWS];
         }
         self.need = None;
+        self.giveback.phases.body = t0.elapsed();
         Ok(())
+    }
+
+    fn reset_tail(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        if self.giveback.mode() != KvGiveback::Reset {
+            return Ok(());
+        }
+        let Some(floor) = self.kv_floor else {
+            return Ok(());
+        };
+        let t = Instant::now();
+        let keep = self.seq.unbacked_within(floor);
+        let done = give_back_at_reset(
+            self,
+            gpu,
+            keep,
+            |b, d| b.giveback.phases.card_read = d,
+            |b, moved| b.giveback.extend(moved),
+        );
+        self.giveback.phases.body += t.elapsed();
+        done
     }
 
     /// `attention.layer_norm_rms_epsilon`: every RMS norm's, the head's

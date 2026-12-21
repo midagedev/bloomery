@@ -1109,6 +1109,16 @@ fn placed_call(
         .body(call)?
         .pass_rows()
         .ok_or_else(|| GpuError::shape(call, "a load made without the placed pass"))?;
+    // Back the cache rooms through the call's last position before `stream_begin` opens the
+    // prompt call on the residency machine, which refuses expert demotion while a call is open.
+    {
+        let start = model.pos();
+        let (gpu, _, body) = model.body_parts(call)?;
+        body.apply_cut(gpu.stream())?;
+        if start == body.held {
+            body.fit(start as usize, ids.len())?;
+        }
+    }
     pass.streamed(model, |model| {
         pass.held(model, rows, |gpu, w, body, head, u| {
             walk_pass(gpu, w, body, head, (u.ids, u.at), u.last, media)

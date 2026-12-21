@@ -24,7 +24,7 @@
 //! `reasoning_content` and serves the response section's text as `content`.
 
 use bloomery_gpu::arch::kimi_k3::Body;
-use bloomery_gpu::{GpuModel, HostYieldMove};
+use bloomery_gpu::{ElasticBody as _, GpuModel, HostYieldMove, KvGiveback};
 use bloomery_gpu_gates::generate::{Place, TierRule};
 use bloomery_gpu_gates::kimi_k3_pass::{self, Picked};
 use bloomery_gpu_gates::{GateError, record, side_seat};
@@ -45,7 +45,7 @@ const USAGE: &str = "usage: bloomery-serve --model kimik3 [-m PATH | --hf <repo>
                      [--host H] [--port P] [--ctx C] [--parallel N|auto] [--slot-ctx S] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--prefill pass|steps] \
                      [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE] [--api-key KEY] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset] [--checkpoint-budget SIZE] [--api-key KEY] \
                      [--api-key-file FNAME]";
 
 /// The placement, host load, residency, caller, expert tier node and K/V (floor, host backing)
@@ -176,6 +176,29 @@ impl Family for KimiK3 {
 
     fn load_record() -> record::Record {
         record::Record::new(&record::LOAD_HYBRID)
+    }
+
+    fn set_kv_giveback(m: &mut GpuModel<Body>, mode: KvGiveback) -> Result<(), GateError> {
+        m.body_parts(NAME)?
+            .2
+            .set_kv_giveback(mode)
+            .map_err(|e| format!("--kv-giveback reset: {e}").into())
+    }
+
+    fn gave_back_bytes(m: &GpuModel<Body>) -> Option<u64> {
+        Some(m.body(NAME).ok()?.kv_giveback_stats().fill_bytes)
+    }
+
+    fn note_giveback(m: &mut GpuModel<Body>, wall: std::time::Duration) -> Result<(), GateError> {
+        let (_, _, body) = m.body_parts(NAME)?;
+        let moves = body.take_moves();
+        super::elastic::note_giveback(
+            wall,
+            &moves,
+            &body.kv_giveback_stats(),
+            &body.kv_giveback_phases(),
+        );
+        Ok(())
     }
 
     fn tier_batch(place: Place, inputs: &PlanInputs) -> Result<Option<TierBatchBytes>, GateError> {

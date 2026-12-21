@@ -521,7 +521,6 @@ const GREEDY_DRAFT: &str = "the draft verifies greedy requests only: the seat ha
 const NO_DRAFT: &str =
     "no draft is attached (the three draft cells are off): nothing drafts a request that samples";
 const NO_ROOMS: &str = "no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back";
-const GIVEBACK_OFF: &str = "--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it";
 const ENCODER: &str = "an encoder: one pass a request, no token generated";
 const NO_SHARE_METAL: &str = "the Mac server's slots take one session in turns (serve::SwapEngine): only one slot's sequence is in the session at a time, so there are no two resident sequences to share K/V rows between";
 const NO_ROOMS_UNIFIED: &str =
@@ -556,7 +555,7 @@ pub const ROWS: &[Row] = &[
         cache_file: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "fn read_saved("),
         kv_share: missing(NO_SHARE),
         draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "fn drafts_sampled(&self) -> bool"),
-        giveback: missing(GIVEBACK_OFF),
+        giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "set_kv_giveback(bloomery_gpu::KvGiveback::Reset)"),
         cut: at("crates/app/src/arch/deepseek41/mod.rs", "keep_point("),
     }),
     row!(Qwen3moeBody, Cuda, "--model qwen3", ["Qwen3-30B-A3B-Instruct-2507"], [
@@ -669,7 +668,7 @@ pub const ROWS: &[Row] = &[
         cache_file: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "fn read_saved("),
         kv_share: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "fn share_prefix(&mut self, from: usize, n: usize)"),
         draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "fn drafts_sampled(&self) -> bool"),
-        giveback: missing(GIVEBACK_OFF),
+        giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "set_kv_giveback(bloomery_gpu::KvGiveback::Reset)"),
         cut: at("crates/app/src/arch/qwen3moe/mod.rs", "fn keepable("),
     }),
     row!(Glm5nextBody, Cuda, "--model glm", ["GLM-5.3-Flash"], [
@@ -967,7 +966,7 @@ pub const ROWS: &[Row] = &[
         cache_file: missing(NO_CACHE_FILE),
         kv_share: missing(NO_SHARE),
         draft_sampled: na(NO_DRAFT),
-        giveback: missing(GIVEBACK_OFF),
+        giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/kimi_k3.rs", "set_kv_giveback(mode)"),
         cut: at("crates/app/src/arch/kimi_k3/mod.rs", "cut_checkpointed("),
     }),
     row!(MuseSparkBody, Cuda, "--model musespark", ["Muse Spark Open 816B-A42B"], [
@@ -1092,7 +1091,7 @@ pub const ROWS: &[Row] = &[
         cache_file: missing(NO_CACHE_FILE),
         kv_share: missing(NO_SHARE),
         draft_sampled: na(NO_DRAFT),
-        giveback: missing(GIVEBACK_OFF),
+        giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "set_kv_giveback(mode)"),
         cut: at("crates/app/src/arch/hy4/mod.rs", "cut_checkpointed("),
     }),
     row!(Ernie55Body, Cuda, "--model ernie55", ["ERNIE 5.5 Flash Preview"], [

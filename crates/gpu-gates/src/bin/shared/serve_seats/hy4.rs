@@ -53,9 +53,9 @@
 //! The seat itself is the common owner's ([`super::hybrid`]); its records are the common hybrid
 //! seat's (`record::BLOOMERY_SERVE_HYBRID`).
 
-use bloomery_gpu::GpuModel;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::xstream::{XMode, XStreamBody};
+use bloomery_gpu::{ElasticBody as _, GpuModel, KvGiveback};
 use bloomery_gpu_gates::generate::Place;
 use bloomery_gpu_gates::hy4_pass::{self, Picked};
 use bloomery_gpu_gates::{GateError, record, side_seat};
@@ -77,7 +77,7 @@ const USAGE: &str = "usage: bloomery-serve --model hy4 [-m PATH | --hf <repo>[:<
                      [--host H] [--port P] [--ctx C] [--parallel N] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--prefill pass|steps] \
                      [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE] [--api-key KEY] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset] [--checkpoint-budget SIZE] [--api-key KEY] \
                      [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and margin, the residency machine's word,
@@ -236,6 +236,35 @@ impl Family for Hy4 {
 
     fn load_record() -> record::Record {
         record::Record::new(&record::LOAD_HYBRID)
+    }
+
+    fn set_kv_giveback(
+        m: &mut GpuModel<bloomery_gpu_hy4::Body>,
+        mode: KvGiveback,
+    ) -> Result<(), GateError> {
+        m.body_parts(NAME)?
+            .2
+            .set_kv_giveback(mode)
+            .map_err(|e| format!("--kv-giveback reset: {e}").into())
+    }
+
+    fn gave_back_bytes(m: &GpuModel<bloomery_gpu_hy4::Body>) -> Option<u64> {
+        Some(m.body(NAME).ok()?.kv_giveback_stats().fill_bytes)
+    }
+
+    fn note_giveback(
+        m: &mut GpuModel<bloomery_gpu_hy4::Body>,
+        wall: std::time::Duration,
+    ) -> Result<(), GateError> {
+        let (_, _, body) = m.body_parts(NAME)?;
+        let moves = body.take_moves();
+        super::elastic::note_giveback(
+            wall,
+            &moves,
+            &body.kv_giveback_stats(),
+            &body.kv_giveback_phases(),
+        );
+        Ok(())
     }
 
     #[cfg(feature = "vision")]

@@ -3,7 +3,9 @@
 //! (`bloomery_gpu::settle_to_margin`) as its record and the tenant's counters
 //! after it ([`record::groups::elastic::GROUP`]).
 
-use bloomery_gpu::{Elastic, ElasticStats};
+use std::time::Duration;
+
+use bloomery_gpu::{Elastic, ElasticStats, GivePhases};
 use bloomery_gpu_gates::record::{self, Record};
 
 /// One move of a settle as its record ([`record::ELASTIC_GIVE_BACK`],
@@ -65,4 +67,21 @@ pub fn stat(s: &ElasticStats) -> Record {
         .u("fills", s.fills)
         .u("fill_bytes", s.fill_bytes)
         .u("boundary", s.boundary)
+}
+
+/// What a reset's K/V give-back did, as `elastic` records and the `kv_giveback reset` wall line
+/// shared by every seat that attaches `--kv-giveback reset`.
+pub fn note_giveback(wall: Duration, moves: &[Elastic], stats: &ElasticStats, phases: &GivePhases) {
+    for e in moves {
+        settle(e).eprint();
+    }
+    if !moves.is_empty() {
+        stat(stats).eprint();
+    }
+    eprintln!(
+        "kv_giveback reset wall_ms={:.1} moves={} {}",
+        wall.as_secs_f64() * 1e3,
+        moves.len(),
+        phases.words()
+    );
 }

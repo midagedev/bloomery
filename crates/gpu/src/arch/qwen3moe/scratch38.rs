@@ -333,9 +333,20 @@ impl Store38 {
     }
 
     /// A sequence's end: the memory of a selecting store's pages past the
-    /// rows it reached given back ([`Room::settle`]).
-    pub(super) fn settle(&mut self) -> Result<(), GpuError> {
-        self.rooms().try_for_each(Room::settle)
+    /// first `within` positions (and past the rows it reached) given back.
+    pub(super) fn settle_within(&mut self, within: usize) -> Result<(), GpuError> {
+        self.rooms().try_for_each(|r| r.settle_within(within))
+    }
+
+    /// The device bytes of unbacked card pages within the first `positions`
+    /// positions of a selecting store; 0 for a delta store.
+    pub(super) fn unbacked_within(&self, positions: usize) -> u64 {
+        match self {
+            Store38::Rec(_) => 0,
+            Store38::Qsa { kv, pooled, .. } => {
+                kv.unbacked_within(positions) + pooled.unbacked_within(positions)
+            }
+        }
     }
 }
 

@@ -3655,6 +3655,7 @@ pub static BLOOMERY_SERVE_DS41: &[&Kind] = kinds![
     groups::vision_seat::RECORDS,
     &[&LISTENING],
     groups::bind::CACHE,
+    groups::elastic::GROUP,
     &[
         &CACHE_SAVE,
         &CACHE_LANDED,
@@ -3821,6 +3822,7 @@ pub static BLOOMERY_SERVE_HYBRID: &[&Kind] = kinds![
     groups::host_stats::STATS,
     groups::bind::CACHE,
     groups::bind::SLOTS,
+    groups::elastic::GROUP,
     groups::card_bytes::WATCH,
 ];
 

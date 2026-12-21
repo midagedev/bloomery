@@ -4454,6 +4454,7 @@ impl SwapMachine {
     ) -> Result<Freed, GpuError> {
         const WHAT: &str = "SwapMachine::free_bytes";
         self.refuse_if_broken(WHAT)?;
+        self.refuse_in_call(WHAT)?;
         if bytes == 0 {
             return Err(GpuError::shape(WHAT, "0 bytes: name the bytes to free"));
         }
@@ -4496,6 +4497,47 @@ impl SwapMachine {
                 ),
             ));
         };
+        if !self.rule.in_flight().is_empty() {
+            let filling: usize = self
+                .layers
+                .clone()
+                .map(|l| {
+                    self.ledger.row(l).map_or(0, |r| {
+                        r.iter()
+                            .filter(|s| matches!(s, SlotState::Filling { .. }))
+                            .count()
+                    })
+                })
+                .sum();
+            let pending = self.rule.in_flight().len();
+            if filling != pending {
+                return Err(GpuError::protocol(
+                    WHAT,
+                    format!(
+                        "the rule has {pending} flips in flight and the slot ledger {filling} \
+                         filling slots"
+                    ),
+                ));
+            }
+            self.drain_copies(WHAT)?;
+            self.refuse_staging_failure(WHAT, None)?;
+            let cancelled = self.rule.cancel_in_flight();
+            for l in self.layers.clone() {
+                for st in self.ledger.row_mut(l).iter_mut() {
+                    if let SlotState::Filling { event, .. } = *st {
+                        *st = SlotState::Spare;
+                        self.free.push(event);
+                    }
+                }
+            }
+            for f in &cancelled {
+                let l = f.layer_of(self.layers.start);
+                if matches!(slots.slot(l, f.evict), Some(Slot::Card(_))) {
+                    self.shared.source.release_host(l, f.evict)?;
+                }
+            }
+            self.mirror_landing();
+        }
         for &l in &held {
             self.tail_checked(l, k, WHAT)?;
         }

@@ -1903,6 +1903,20 @@ impl SwapRule {
         (0..self.live.len()).any(|stream| self.holds_rows(stream))
     }
 
+    /// Cancel every flip currently in flight: each admitting expert stays `Slot::Off` and each
+    /// victim stays `Slot::Live`, leaving heat, passes, and capacities untouched. Returns the
+    /// cancelled flips.
+    pub fn cancel_in_flight(&mut self) -> Vec<Flip> {
+        let e = self.shape.experts;
+        let cancelled = std::mem::take(&mut self.pending);
+        for f in &cancelled {
+            self.slot[f.layer * e + f.admit as usize] = Slot::Off;
+            self.slot[f.layer * e + f.evict as usize] = Slot::Live;
+            self.in_flight[f.layer] -= 1;
+        }
+        cancelled
+    }
+
     /// Zero every stream's heat and the blend, leaving the placement, the
     /// streams' liveness and expected tokens, and the flips in flight as
     /// they are: the decode routing of the sequence that ran before is
@@ -4241,5 +4255,30 @@ mod tests {
         let mut b = a.clone();
         b.counts[0] = 99.0;
         assert_eq!(a, b, "the blend is scratch");
+    }
+
+    /// Cancelling in-flight flips restores every admitting expert to `Slot::Off` and every
+    /// victim to `Slot::Live` without disturbing heat, passes, or capacities.
+    #[test]
+    fn cancel_in_flight_reverses_issue() {
+        let p = SwapParams {
+            delay: 2,
+            ..params(1, 2, 1.0, 1.0, 1.0)
+        };
+        let mut r = rule(p, 6, 2, &[&[0, 1, 2]]);
+        r.observe(0, 0, &[4, 5]).unwrap();
+        r.end_pass(KeptRows::prefix(1)).unwrap();
+        let made = r.plan(1).unwrap().to_vec();
+        assert!(!made.is_empty(), "boundary 1 issues at least one flip");
+        assert_eq!(r.in_flight().len(), made.len());
+        let cancelled = r.cancel_in_flight();
+        assert_eq!(cancelled, made);
+        assert!(r.in_flight().is_empty());
+        assert_eq!(r.in_flight[0], 0);
+        for f in &cancelled {
+            assert!(!r.is_live(0, f.admit).unwrap());
+            assert!(r.is_live(0, f.evict).unwrap());
+        }
+        assert!(r.take(0, &[cancelled[0].evict]).is_ok());
     }
 }

@@ -597,7 +597,11 @@ impl PlanInputs {
         let [card] = plan.machine.cards.as_slice() else {
             return Ok(None);
         };
-        if !plan.machine.tiers.is_empty() || plan.machine.unified().is_some() {
+        if !plan.machine.tiers.is_empty()
+            || plan.machine.unified().is_some()
+            || plan.kv_host != KvHost::Spill
+            || plan.kv_floor.is_none()
+        {
             return Ok(None);
         }
         let (as_f16, as_q8) = (self.kv.in_format(false), self.kv.in_format(true));
@@ -5292,14 +5296,13 @@ mod tests {
                 .plan_with(machine, (65_536, 8), &levers, super::Experts::Card)
                 .expect("the plan")
         }
-        let (inputs, machine) = kv_host_fixture("q4x-kvhint");
+        let (mut inputs, machine) = kv_host_fixture("q4x-kvhint");
         assert!(!inputs.kv.is_q8(), "the default cache is f16");
         let hint_of = |plan: &Plan<'_>, free: u64, set: bool, hold: bool| {
             inputs
                 .kv_spill_terms(plan, (65_536, 1), set)
                 .expect("the page was read")
-                .expect("one card with rooms")
-                .hint(free, hold)
+                .and_then(|t| t.hint(free, hold))
         };
         let hint = |plan: &Plan<'_>, free: u64, set: bool| hint_of(plan, free, set, false);
         let spill = plan(&inputs, &machine, KvHost::Spill, Some(4_096));
@@ -5332,6 +5335,16 @@ mod tests {
             let held = plan(&inputs, &machine, host, floor);
             assert_eq!(hint(&held, 0, false), None, "{why}");
         }
+        // `BLOOMERY_KV_HOST=off` leaves `kv_host_page` unread (`kv_default_at`): `kv_spill_terms`
+        // has no spill hint to produce and must not refuse on the unread host page.
+        inputs.kv_host_page = None;
+        let off_plan = plan(&inputs, &machine, KvHost::Off, Some(4_096));
+        assert!(
+            inputs
+                .kv_spill_terms(&off_plan, (65_536, 1), false)
+                .expect("off needs no host page")
+                .is_none()
+        );
     }
 
     /// A qwen4exp plan whose K/V pages under `spill` pass the host room reads as a short host, so

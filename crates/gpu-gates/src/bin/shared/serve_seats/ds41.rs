@@ -290,7 +290,7 @@ const USAGE: &str = "usage: bloomery-serve-ds41 [--host H] [--port P] \
                      [--slot-save-path DIR] [--no-keep-cache] [--chat-template-file PATH] \
                      [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset]";
 
 /// What the server says when it serves the chat template (the file's, or
 /// `--chat-template-file`'s) with its DSML tags respelled ([`respell`]).
@@ -906,6 +906,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         cache,
         residency,
         arena,
+        kv_floor,
     } = print_plan(
         &inputs,
         a.place,
@@ -925,6 +926,21 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .with_kv_host_page(kv_page)
         .with_host_reading(inputs.room.clone())
         .with_comp_kv(a.comp_kv);
+    let giveback = match a.cache.giveback() {
+        serve::cachepolicy::Giveback::Off => bloomery_gpu::KvGiveback::Off,
+        serve::cachepolicy::Giveback::Reset => {
+            if kv_floor.is_none() || cfg.body.residency == Residency::Off {
+                return Err(format!(
+                    "--kv-giveback reset: the ds41 seat gives card experts back only on a placed \
+                     load whose residency machine runs and that plans its experts at a K/V floor \
+                     (kv_floor={kv_floor:?}, residency={:?})",
+                    cfg.body.residency
+                )
+                .into());
+            }
+            bloomery_gpu::KvGiveback::Reset
+        }
+    };
     // A plan that pages routed experts through the NVMe tier's arena cannot read an r8 sidecar:
     // where `BLOOMERY_R8` is unset the host tier reads the source, by name (`ds41_r8`, the rule
     // `generate_ds41` takes too), and a set `on` is the load's refusal of that pair.
@@ -983,6 +999,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         #[cfg(feature = "vision")]
         vision,
         embedding,
+        giveback,
     };
     let engine = SeatEngine::spawn(move || V41::open(open), ctx, vocab, card, props, cache.ram)?;
     let side = side_seat::Side::start(side.zip(side_seat))?;
@@ -1188,6 +1205,7 @@ fn print_plan(
         cache,
         residency: pick,
         arena: plan.host.nvme_arena_bytes,
+        kv_floor: plan.kv_floor,
     })
 }
 
@@ -1203,6 +1221,8 @@ struct Printed {
     residency: ResidencyPick,
     /// The bytes of the NVMe expert tier's arena the plan reserves.
     arena: u64,
+    /// The plan's K/V floor in positions, if any.
+    kv_floor: Option<u64>,
 }
 
 const WHAT: &str = "bloomery-serve-ds41";
@@ -1247,6 +1267,9 @@ struct SeatArgs {
     vision: Option<Opened>,
     /// The side model's reserve on the stage card, which the plan counted.
     embedding: Option<u64>,
+    /// `--kv-giveback`: [`bloomery_gpu::KvGiveback::Reset`] has a reset restore experts demoted
+    /// for K/V pages past the floor.
+    giveback: bloomery_gpu::KvGiveback,
 }
 
 /// The selected slot's token history ([`Body::history`]), which the lookup
@@ -1278,6 +1301,8 @@ struct V41 {
     /// The resident image encoder and its splice halves (`--mmproj`).
     #[cfg(feature = "vision")]
     vision: Option<Vision>,
+    /// `--kv-giveback` setting: with `Reset`, resets log give-back moves and wall phases.
+    giveback: bloomery_gpu::KvGiveback,
 }
 
 /// The seat's resident image encoder ([`vision_seat::Resident`], which holds the
@@ -1421,6 +1446,12 @@ impl V41 {
         );
         let opened = t.elapsed();
         let mut m = body::open_slots(file, machine, a.ctx, &a.cfg, a.slots)?;
+        if a.giveback == bloomery_gpu::KvGiveback::Reset {
+            m.body_parts(WHAT)?
+                .2
+                .set_kv_giveback(bloomery_gpu::KvGiveback::Reset)
+                .map_err(|e| format!("--kv-giveback reset: {e}"))?;
+        }
         m.set_mode(StepMode::Graph);
         let mut log = Log {
             a: &a,
@@ -1497,7 +1528,24 @@ impl V41 {
             stats: a.stats,
             #[cfg(feature = "vision")]
             vision,
+            giveback: a.giveback,
         })
+    }
+
+    fn note_giveback(&mut self, wall: std::time::Duration) -> Result<(), GateError> {
+        if self.giveback != bloomery_gpu::KvGiveback::Reset {
+            return Ok(());
+        }
+        use bloomery_gpu::ElasticBody as _;
+        let (_, _, body) = self.s.model_mut().body_parts(WHAT)?;
+        let moves = body.take_moves();
+        super::elastic::note_giveback(
+            wall,
+            &moves,
+            &body.kv_giveback_stats(),
+            &body.kv_giveback_phases(),
+        );
+        Ok(())
     }
 
     fn model(&self) -> &Deepseek41Model {
@@ -1688,8 +1736,15 @@ impl Seat for V41 {
         )
     }
 
+    fn gave_back_bytes(&self) -> Option<u64> {
+        let body = self.s.model().body(WHAT).ok()?;
+        Some(body.kv_giveback_stats().fill_bytes)
+    }
+
     fn reset(&mut self) -> Result<(), GateError> {
+        let t = Instant::now();
         self.s.reset()?;
+        self.note_giveback(t.elapsed())?;
         self.draft.reset(self.s.selected())?;
         Ok(())
     }

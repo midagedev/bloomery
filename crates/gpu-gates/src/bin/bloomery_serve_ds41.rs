@@ -26,6 +26,14 @@ fn main() -> std::process::ExitCode {
 #[path = "shared/serve_seats/ds41.rs"]
 mod ds41;
 
+#[cfg(feature = "deepseek41")]
+#[path = "shared/elastic.rs"]
+#[allow(
+    dead_code,
+    reason = "the ds41 seat prints give-back moves via note_giveback; warm belongs to qwen38"
+)]
+mod elastic;
+
 // The seats' one owner of a round run as passes, the seat naming it beside
 // itself (`super::rounds`) as it does under `serve_seats` in the one-binary
 // server.

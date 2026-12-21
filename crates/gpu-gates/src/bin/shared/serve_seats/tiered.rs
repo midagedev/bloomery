@@ -153,6 +153,9 @@ pub struct Open<F> {
     pub draft: Option<Drafting>,
     /// The seat's flags beside the common ones ([`SeatFlags`]).
     pub flags: F,
+    /// `--kv-giveback`: [`bloomery_gpu::KvGiveback::Reset`] has a reset restore experts demoted
+    /// for K/V pages past the floor.
+    pub giveback: bloomery_gpu::KvGiveback,
 }
 
 /// What a checkpoint folder's load reads card tensors through (`model_hf::folder::Opened::source`).
@@ -1245,6 +1248,22 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         Some(pick) => S::settle(&plan, pick)?,
         None => (Residency::Off, 0),
     };
+    let giveback = match a.cache.giveback() {
+        serve::cachepolicy::Giveback::Off => bloomery_gpu::KvGiveback::Off,
+        serve::cachepolicy::Giveback::Reset => {
+            if plan.kv_floor.is_none() || residency == Residency::Off {
+                return Err(format!(
+                    "--kv-giveback reset: the {} seat gives card experts back only on a placed \
+                     load whose residency machine runs and that plans its experts at a K/V floor \
+                     (kv_floor={:?}, residency={residency:?})",
+                    S::FAMILY,
+                    plan.kv_floor
+                )
+                .into());
+            }
+            bloomery_gpu::KvGiveback::Reset
+        }
+    };
     let cache_ram = S::cache_budget(&flags, a.cache.ram, &plan, extra, slot_ctx, &inputs)?;
     need::print(&plan, extra, cache_ram, true)?;
     parallel_line(slots, slot_ctx, from, Pass::of(slots, S::ONE_PASS));
@@ -1320,6 +1339,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         vision: image,
         draft,
         flags,
+        giveback,
     };
     let engine = SeatEngine::spawn(
         move || S::open(open),

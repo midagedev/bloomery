@@ -187,8 +187,9 @@ use crate::tensor::{WindowMut, to_host};
 use crate::weights::{Weights, tensor_scales};
 use crate::{Branch, DeviceTensor, Gpu, GpuError, SharedPages, StagedRows, launch_u32, ple, qsa};
 use crate::{
-    CardKeep, Elastic, ElasticBody, ElasticStats, FillHeld, FilledBytes, FreedBytes, HostGrowBook,
-    HostGrowStats, HostYieldMove, HostYielder, KvRoomBody, fit_rooms, take_fill_first,
+    CardKeep, Elastic, ElasticBody, ElasticStats, FillHeld, FilledBytes, FreedBytes, GiveBackState,
+    GivePhases, HostGrowBook, HostGrowStats, HostYieldMove, HostYielder, KvGiveback, KvRoomBody,
+    fit_rooms, give_back_at_reset,
 };
 use bloomery_levers::{ChurnHosting, HostCfg};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, sys};
@@ -1579,6 +1580,10 @@ pub struct Body38 {
     /// had a record to print, until [`ElasticBody::take_moves`]; `None` on a
     /// load that is not elastic (nothing would empty it).
     elastic_moves: Option<Vec<Elastic>>,
+    /// The K/V floor the plan spread experts at (`Plan::kv_floor`), in positions.
+    kv_floor: Option<usize>,
+    /// The reset K/V give-back's mode, moves ring, seeded count, and phase wall timings.
+    giveback: GiveBackState,
     /// The recurrent stores on the host at chosen positions, and the PLE
     /// hash's history at each, ascending: the points a cut behind the fed
     /// positions restores. A prompt call takes them only while `marks` is on.
@@ -2566,6 +2571,8 @@ impl Body38 {
             nvme_tier,
             elastic: ElasticStats::default(),
             elastic_moves: None,
+            kv_floor: plan.kv_floor.and_then(|f| usize::try_from(f).ok()),
+            giveback: GiveBackState::default(),
             ckpt,
             ple_points: Vec::new(),
             point_rows: Vec::new(),
@@ -5428,15 +5435,17 @@ impl GpuModel<Body38> {
     /// is the ubatch walk's, the pick's no-probe floor ([`STREAM_FLOOR`]),
     /// the card's tail rate a card pick (the stream's priced card column) and
     /// the map's layers. A pass runs at most [`PASS_ROWS`] rows, under
-    /// the floor, so no pass-fed call opens one. The fill's take-back for
-    /// the stores through the call's end runs first ([`take_fill_first`]):
-    /// the machine refuses a give-back while the call is open.
+    /// the floor, so no pass-fed call opens one. The stores are backed
+    /// through the call's end first ([`Body38::fit_stores`], which runs
+    /// host-yield, elastic fill-first, and planned-expert demotion): the
+    /// machine refuses a give-back while the call is open.
     fn stream_begin(&mut self, path: Prompt38, n: usize, returns: bool) -> Result<(), GpuError> {
         const _: () = assert!(PASS_ROWS < STREAM_FLOOR as usize);
         const WHAT_B: &str = "qwen4exp prompt streaming";
-        let end = self.pos() as usize + n;
+        let start = self.pos() as usize;
+        let end = start + n;
         let (gpu, _, body) = self.body_parts(WHAT_B)?;
-        take_fill_first(body, end)?;
+        body.fit_stores(start, n)?;
         // The card route's tail past a layer's last copy a card pick: a card
         // column's cost as the stream prices it on this device, none before
         // the stream started (no walk balances then).
@@ -6743,11 +6752,18 @@ impl KvRoomBody for Body38 {
     }
 
     /// A K/V fit's give-back is counted on the tenant's clock like a settle's,
-    /// and kept for the seat's record when the load is elastic.
+    /// and kept for the seat's record when the load is elastic or has reset give-back on.
     fn gave_back(&mut self, asked: u64, freed: &FreedBytes) {
         self.elastic.gave_back(freed.bytes);
         if let Some(moves) = self.elastic_moves.as_mut() {
             moves.push(Elastic::GiveBack {
+                site: "fit",
+                asked,
+                freed: *freed,
+            });
+        }
+        if self.giveback.mode() == KvGiveback::Reset {
+            self.giveback.push(Elastic::GiveBack {
                 site: "fit",
                 asked,
                 freed: *freed,
@@ -6786,6 +6802,7 @@ impl KvRoomBody for Body38 {
 
 impl ElasticBody for Body38 {
     fn fill_expert_bytes(&mut self, room: u64) -> Result<FilledBytes, GpuError> {
+        let t = Instant::now();
         let Some(ResidencyParts { glue, hybrid, .. }) = self.residency_parts() else {
             return Err(GpuError::state(
                 WHAT,
@@ -6793,6 +6810,10 @@ impl ElasticBody for Body38 {
             ));
         };
         let filled = glue.fill_bytes(hybrid, room)?;
+        self.giveback.phases.fill = t.elapsed();
+        if let Some(m) = self.hybrid.swap() {
+            self.giveback.phases.fill_phases = m.last_fill_phases();
+        }
         self.follow_live()?;
         Ok(FilledBytes {
             bytes: filled.bytes,
@@ -6801,12 +6822,44 @@ impl ElasticBody for Body38 {
         })
     }
 
+    fn seed_filled(&mut self) -> Result<(), GpuError> {
+        let stream = Arc::clone(&self.engine);
+        let t = Instant::now();
+        let report = HostServed::residency_reset(self, &stream)?;
+        self.giveback.phases.seed = t.elapsed();
+        if let Some(m) = self.hybrid.swap() {
+            self.giveback.phases.seed_phases = m.last_reset_phases();
+        }
+        let Some(report) = report else {
+            return Err(GpuError::state(
+                WHAT,
+                "a residency machine to copy the restored slots' experts in",
+            ));
+        };
+        self.giveback.add_seeded(report.copies as u64);
+        self.card_leg = MapCheck::of(self.hybrid.slots(), self.tier.is_some())?;
+        self.follow_live()?;
+        Ok(())
+    }
+
     fn expert_quantum(&self) -> Option<(u64, u64)> {
         self.residency_glue.quantum(&self.hybrid)
     }
 
     fn withdrawn_slots(&self) -> usize {
         self.residency_glue.withdrawn_slots(&self.hybrid)
+    }
+
+    fn withdrawn_most(&self) -> usize {
+        self.residency_glue.withdrawn_most(&self.hybrid)
+    }
+
+    fn blocked(&self) -> Option<String> {
+        self.hybrid.is_poisoned().then(|| {
+            "the host tier is poisoned (its refusal lifts after this reset): the restore waits \
+             for the next one"
+                .to_owned()
+        })
     }
 
     fn elastic_stats(&mut self) -> &mut ElasticStats {
@@ -6822,6 +6875,62 @@ impl ElasticBody for Body38 {
 }
 
 impl Body38 {
+    /// Whether a reset restores what the sequence it ends demoted ([`KvGiveback`]); the setting
+    /// a load starts with is [`KvGiveback::Off`].
+    #[must_use]
+    pub fn kv_giveback(&self) -> KvGiveback {
+        self.giveback.mode()
+    }
+
+    /// Set the K/V give-back mode. [`KvGiveback::Reset`] is refused by name on a load without a
+    /// K/V floor or without a residency machine.
+    ///
+    /// # Errors
+    ///
+    /// As above.
+    pub fn set_kv_giveback(&mut self, mode: KvGiveback) -> Result<(), GpuError> {
+        if mode == KvGiveback::Reset {
+            if self.kv_floor.is_none() {
+                return Err(GpuError::state(
+                    WHAT,
+                    "a load planned at a K/V floor for a give-back at a reset",
+                ));
+            }
+            if self.residency_glue.quantum(&self.hybrid).is_none() {
+                return Err(GpuError::state(
+                    WHAT,
+                    "a residency machine for a give-back at a reset (BLOOMERY_RESIDENCY off holds \
+                     none)",
+                ));
+            }
+        }
+        self.giveback.set_mode(mode);
+        Ok(())
+    }
+
+    /// The give-back's counters over the load's life ([`ElasticStats`]).
+    #[must_use]
+    pub fn kv_giveback_stats(&self) -> ElasticStats {
+        self.elastic
+    }
+
+    /// Where the last reset's wall went ([`GivePhases`]).
+    #[must_use]
+    pub fn kv_giveback_phases(&self) -> GivePhases {
+        self.giveback.phases
+    }
+
+    /// The experts the restores' seeds copied onto the card over the load's life.
+    #[must_use]
+    pub fn kv_seeded(&self) -> u64 {
+        self.giveback.seeded()
+    }
+
+    /// The moves recorded for `--kv-giveback reset`, oldest first, emptied by the call.
+    pub fn take_giveback_moves(&mut self) -> Vec<Elastic> {
+        self.giveback.take_moves()
+    }
+
     /// The card leg's live counts read from the slot map again, after the
     /// residency machine moved slots (a give-back, a fill): the one place the
     /// count readers follow the machine ([`Card38::follow`]); the kernels'
@@ -7023,16 +7132,39 @@ impl ChainBody for Body38 {
     /// the end ([`crate::host::await_done`]).
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
         const WHAT: &str = "Body38::reset";
+        let t0 = Instant::now();
+        self.giveback.phases = GivePhases::default();
         let stream = gpu.stream();
+        let t_settle = Instant::now();
         self.hybrid.settle(stream)?;
+        self.giveback.phases.settle = t_settle.elapsed();
         crate::host::await_done(WHAT, || stream.query()).map_err(|e| self.hybrid.noted(e))?;
+        let within = match self.giveback.mode() {
+            KvGiveback::Off => usize::MAX,
+            KvGiveback::Reset => self.kv_floor.unwrap_or(usize::MAX),
+        };
+        let t_clear = Instant::now();
         for s in &mut self.stores {
             if let Store38::Rec(rec) = s {
                 rec.clear(stream)?;
             }
             s.restamp(stream)?;
-            s.settle()?;
         }
+        self.giveback.phases.clear = t_clear.elapsed();
+        let before: usize = self.stores.iter().map(Store38::mapped).sum::<usize>()
+            + self.mtp.as_ref().map_or(0, |d| d.store_room().0);
+        let t_unmap = Instant::now();
+        for s in &mut self.stores {
+            s.settle_within(within)?;
+        }
+        if let Some(d) = self.mtp.as_mut() {
+            d.forget();
+            d.settle_within(within)?;
+        }
+        let after: usize = self.stores.iter().map(Store38::mapped).sum::<usize>()
+            + self.mtp.as_ref().map_or(0, |d| d.store_room().0);
+        self.giveback.phases.unmap = t_unmap.elapsed();
+        self.giveback.phases.unmap_bytes = before.saturating_sub(after) as u64;
         self.lane.set(stream, 0)?;
         self.pending = None;
         self.k
@@ -7042,10 +7174,6 @@ impl ChainBody for Body38 {
         self.ckpt.clear();
         self.ple_points.clear();
         self.point_rows.clear();
-        if let Some(d) = self.mtp.as_mut() {
-            d.forget();
-            d.settle()?;
-        }
         if let Some(rope) = self.seq_rope.as_mut() {
             rope.restore(stream, MropeSeq::new())?;
         }
@@ -7063,7 +7191,29 @@ impl ChainBody for Body38 {
         }
         self.sp.write(stream, 0, 0)?;
         debug_assert_eq!(LANE, 0);
-        crate::host::await_done(WHAT, || stream.query()).map_err(|e| self.hybrid.noted(e))
+        crate::host::await_done(WHAT, || stream.query()).map_err(|e| self.hybrid.noted(e))?;
+        self.giveback.phases.body = t0.elapsed();
+        Ok(())
+    }
+
+    fn reset_tail(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        if self.giveback.mode() != KvGiveback::Reset {
+            return Ok(());
+        }
+        let Some(floor) = self.kv_floor else {
+            return Ok(());
+        };
+        let t = Instant::now();
+        let keep: u64 = self.stores.iter().map(|s| s.unbacked_within(floor)).sum();
+        let done = give_back_at_reset(
+            self,
+            gpu,
+            keep,
+            |b, d| b.giveback.phases.card_read = d,
+            |b, moved| b.giveback.extend(moved),
+        );
+        self.giveback.phases.body += t.elapsed();
+        done
     }
 
     fn head_eps(&self) -> f32 {
@@ -7452,7 +7602,7 @@ impl TierBody for Body38 {
     /// promotion into a withdrawn-then-filled slot and a reset both move the count a fill
     /// leaves alone); a load that is not elastic keeps the counts it loaded with.
     fn residency_moved(&self) -> Result<(), GpuError> {
-        if self.elastic_moves.is_some() {
+        if self.elastic_moves.is_some() || self.kv_floor.is_some() {
             self.follow_live()?;
         }
         Ok(())

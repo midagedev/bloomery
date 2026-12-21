@@ -267,24 +267,44 @@ impl Seq {
 
     /// Back to the state the load leaves, on `stream`: the fixed buffers (rings, compressor
     /// states) zeroed in place (a captured chain keeps their addresses), the rooms' pages
-    /// past the rows the sequence reached given back, the history emptied, the record of a
-    /// known empty state. The shadows' pages past the rows reached are given back like the
-    /// rooms': a cut reads only rows a step since wrote.
-    pub(super) fn clear(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+    /// past `within` positions (and past the rows reached) given back, the history emptied, the
+    /// record of a known empty state. Returns `(clear_dur, unmap_dur, unmap_bytes)`.
+    pub(super) fn clear_within(
+        &mut self,
+        stream: &CudaStream,
+        within: usize,
+    ) -> Result<(std::time::Duration, std::time::Duration, u64), GpuError> {
+        let t_clear = std::time::Instant::now();
         for layer in &mut self.kv {
             layer.zero(stream)?;
         }
+        let clear = t_clear.elapsed();
+        let before = self.card_mapped();
+        let t_unmap = std::time::Instant::now();
         for layer in &mut self.kv {
-            layer.settle()?;
+            layer.settle_within(within)?;
         }
-        self.shadows.settle()?;
+        self.shadows.settle_within(within)?;
+        let after = self.card_mapped();
+        let unmap = t_unmap.elapsed();
         self.history.clear();
         self.holds.known(0);
         self.shadow_from = 0;
         self.holes.clear();
         self.restore = false;
         self.rows_failed = false;
-        Ok(())
+        Ok((clear, unmap, before.saturating_sub(after) as u64))
+    }
+
+    /// Card-backed bytes currently mapped across the sequence's K/V rooms.
+    pub(super) fn card_mapped(&self) -> usize {
+        self.kv.iter().map(LayerKv::card_mapped).sum()
+    }
+
+    /// Device bytes of unbacked card pages within the first `positions` positions across the
+    /// sequence's K/V rooms (shadows are host-backed and count for 0).
+    pub(super) fn unbacked_within(&self, positions: usize) -> u64 {
+        self.kv.iter().map(|l| l.unbacked_within(positions)).sum()
     }
 
     /// Before the step or batch whose first position is `at`: the ring slots

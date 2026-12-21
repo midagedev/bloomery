@@ -864,6 +864,9 @@ impl Room {
     /// the card ([`Room::asks`] of a room that backed none). A host-backed page is not a
     /// card byte and counts for none.
     pub(crate) fn unbacked_within(&self, positions: usize) -> u64 {
+        if matches!(self.backing, Backing::Host) {
+            return 0;
+        }
         let want = self.wanted(positions);
         let pages = (0..want.len())
             .filter(|&i| want[i] && self.own(i).is_none())

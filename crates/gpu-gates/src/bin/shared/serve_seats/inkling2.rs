@@ -1059,17 +1059,11 @@ impl Inkling2 {
         }
         let (_, _, body) = self.s.model_mut().body_parts(NAME)?;
         let moves = body.take_moves();
-        for e in &moves {
-            elastic::settle(e).eprint();
-        }
-        if !moves.is_empty() {
-            elastic::stat(&body.kv_giveback_stats()).eprint();
-        }
-        eprintln!(
-            "kv_giveback reset wall_ms={:.1} moves={} {}",
-            wall.as_secs_f64() * 1e3,
-            moves.len(),
-            body.kv_giveback_phases().words()
+        elastic::note_giveback(
+            wall,
+            &moves,
+            &body.kv_giveback_stats(),
+            &body.kv_giveback_phases(),
         );
         Ok(())
     }

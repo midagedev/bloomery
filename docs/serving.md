@@ -1206,16 +1206,22 @@ request waits or a turn runs on an engine whose slots take turns, the slot stays
 the sequence before its prompt, and when that request leaves before it runs, the next one to take the slot drops it. `/metrics` counts both drops (`prompt_cache_expired_total`,
 `slot_sequences_expired_total`) and `cache_ttl_seconds` states the setting from the moment the server answers.
 
-**`--kv-giveback off|reset`** (Inkling 2 only; `off` by default). On a mixed load the plan spreads the routed experts at
-a K/V floor (`--kv-floor`, 8,192 positions at the serving defaults), and a sequence that grows past it takes card room
-from experts: the residency machine demotes card experts to the host for its K/V pages. With `off`, a reset leaves the
-pool as the sequence left it, so the next, shorter request runs with fewer experts on the card until the server stops.
-With `reset`, the reset that ends a sequence also gives the K/V pages past the floor back, backs the demoted experts'
-slots again and copies their experts in from the host, so the next sequence starts with the plan's pool. The rest of
-the seats refuse `reset` by name in the support table's words (`bloomery-serve --support`, `docs/support.md`, the K/V
-give-back column), and the Inkling 2 seat refuses it where the load has no K/V floor or no residency machine (a whole-card
-or host-only load). The seat prints one `kv_giveback reset wall_ms=` line a reset with the phases of its wall, and the
-reset's elastic records. **The default stays `off`.** Measured once on one RTX 5090 (600 W), Inkling-2-Small-UD-Q2_K_XL,
+**`--kv-giveback off|reset`** (every K/V-floored CUDA seat: `inkling2`, `qwen38`, `ds41`, `kimik3`, `hy4`; `off` by
+default). On a mixed load the plan spreads the routed experts at a K/V floor (`--kv-floor`, 8,192 positions at the
+serving defaults), and a sequence that grows past it takes card room from experts: the residency machine demotes card
+experts to the host for its K/V pages (on `qwen38` and `ds41`, where selected K/V planes default to
+`BLOOMERY_KV_HOST=spill`, K/V planes spill to host RAM past the card margin without demoting experts unless
+`BLOOMERY_KV_HOST=off` keeps them on the card or card-only rooms exhaust VRAM; `inkling2`, `hy4`, and `kimik3` back
+their K/V rooms on the card). With `off`, a reset leaves the pool as the sequence left it, so the next, shorter request
+runs with fewer experts on the card until the server stops. With `reset`, the reset that ends a sequence (including
+`POST /cache/release` on an idle slot) gives the K/V pages past the floor back, backs the demoted experts' slots again
+and copies their experts in from the host, so the next sequence starts with the plan's pool (`POST /cache/release`
+reports the restored bytes in `"gave_back"`). Seats without a K/V floor refuse `reset` by name in the support table's
+words (`bloomery-serve --support`, `docs/support.md`, the K/V give-back column), and the five K/V-floored seats refuse
+it where the load has no K/V floor or no residency machine (a whole-card or host-only load, e.g. `Qwen4-35B-A3B`
+`UD-Q4_K_XL` on an uncapped 32 GB card where all 10,240 experts fit on the card). The seat prints one
+`kv_giveback reset wall_ms=` line a reset with the phases of its wall, and the reset's elastic records. **The default
+stays `off`.** Measured once on one RTX 5090 (600 W), Inkling-2-Small-UD-Q2_K_XL,
 `--ctx-size 98304`, place `a`: after a 98,000-token request, the 512-token request ran at 38.534 tok/s with `reset` against
 38.540 tok/s on the same server's first request (-0.02 %), and a second 98,000-token request took 573.65 s with `reset`
 against 575.21 s with `off` (-0.27 %, inside the pair's 2.4 % noise); one pair, n = 1, `docs/cards/cache046-giveback-pair.card`.
@@ -1234,9 +1240,23 @@ run on the same card and file (one run, no lease; a 98,000-token request, then `
 layout, which sends 1,806 experts that the long request had swapped in back to the host and copies 1,998 seed experts
 (21.5 GB) to the card, and only 71.0 ms is the restored slots' own pages. So the cost scales with how far the request
 moved the pool from the plan, not with the bytes restored, and the return also drops what the request had learned of the
-routing. A second pair (two short requests before the long one and two after it, `tools/ref/giveback-pair-run.sh <arm>
---order SLSS`, predictions in `docs/cards/cache046-giveback-pair2.card`) separates that from a first-request bias; it has
-not been run.
+routing. A matching pair on `qwen38` (2026-12-21, RTX 5090 32607 MiB, driver `615.71.09`,
+`Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf`, `--model qwen38 --ctx-size 131072`, `BLOOMERY_KV_HOST=off`,
+`kv_floor=8192`, `card_experts=6021`, `host_experts=18555`, `draft=mtp`, `residency=mid-p0-s1`, one pair n = 1) shows
+the same mechanism: in `SLSS` order (`S0`/`S1`/`S2`/`S3` D=512 N=128, `L1` D=98,000 N=8), `L1` backed 2,650,800,128 B
+of card K/V and demoted 3 slots × 48 layers (144 experts, 362,807,296 B); `reset` unmapped 2,407,530,496 B in 113.9 ms,
+re-backed all 362,807,296 B in 21.5 ms, and re-seeded 4,774 experts (14.96 GB) in 945.7 ms (`wall_ms=1081.9 ms`),
+delivering `S3` = 99.898 tok/s against `off`'s 91.062 tok/s (+9.70 %) after `S2` paid the reset wall (94.557 tok/s,
+2,985 ms wall vs `off` 97.306 tok/s, 1,829 ms; warm `S1` was 140.071 vs 139.732 tok/s). In the agent shape (same card,
+driver and file; `cache_key` + `POST /cache/release` after each turn, D=640 short / D=98,000 long), releasing `long_L1`
+under `reset` returned `"gave_back": 362807296` in 1,068.8 ms (`unmap_ms=103.3`, `fill_ms=20.3`, `seed_ms=942.5`, 4,753
+seed copies) vs 2.7 ms (`"gave_back": 0`) under `off`, with `after_S2` at 113.201 tok/s and prefix-cached `after_S3`
+(`cache_n=639`) at 159.056 tok/s (vs `off` 172.850 / 174.153 tok/s), confirming that `off` remains the right default
+unless heavy expert demotion dominates subsequent traffic. Live smokes on `ds41`
+(`DeepSeek-V4.1-Flash-1214-Q3_K_M-engram-Q8_0`, `BLOOMERY_KV_HOST=off`, `--ctx 65536 --kv-giveback reset`, D=49,152 ->
+`POST /cache/release` unmapped 144,703,488 B in 95.1 ms -> S2=99.80 tok/s) and `hy4` (`Hy4-flash-Q4_K_M`, `--ctx 65536
+--kv-giveback reset`, D=49,152 -> unmapped 373,293,056 B in 20.7 ms -> S3=56.83 tok/s) verified the remaining seats
+live on the same RTX 5090.
 
 **Slot files.** `--slot-save-path DIR` lets llama-server's slot actions save a slot to a file and restore it. The
 qwen3 seat refuses it.
