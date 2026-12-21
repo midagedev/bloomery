@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use bloomery_gpu::{
     Elastic, ElasticBody, ElasticStats, FilledBytes, FreedBytes, GivePhases, Gpu, GpuError,
-    KvGiveback, KvRoomBody, RoomTensor, fit_rooms, give_back_at_reset,
+    KvGiveback, KvRoomBody, RoomTensor, fit_rooms, free_for_card, give_back_at_reset,
 };
 
 use crate::body::{Body, Store, WHAT};
@@ -126,14 +126,18 @@ impl Body {
         self.giveback.seeded()
     }
 
-    pub(crate) fn give_back_at_reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+    pub(crate) fn give_back_at_reset(
+        &mut self,
+        gpu: &Gpu,
+        parked_keep: u64,
+    ) -> Result<(), GpuError> {
         if self.giveback.mode() != KvGiveback::Reset {
             return Ok(());
         }
         let Some(floor) = self.kv_floor else {
             return Ok(());
         };
-        let keep: u64 = self
+        let live_keep: u64 = self
             .stores
             .iter()
             .filter_map(|store| match store {
@@ -141,6 +145,7 @@ impl Body {
                 Store::Swa { .. } => None,
             })
             .sum();
+        let keep = live_keep.saturating_add(parked_keep);
         give_back_at_reset(
             self,
             gpu,
@@ -148,6 +153,18 @@ impl Body {
             |b, d| b.giveback.phases.card_read = d,
             |b, moved| b.giveback.extend(moved),
         )
+    }
+
+    pub(crate) fn free_card_room_elastic(
+        &mut self,
+        site: &'static str,
+        want: u64,
+    ) -> Result<bool, GpuError> {
+        free_for_card(self, site, want, |b, e| {
+            if b.giveback.mode() == KvGiveback::Reset {
+                b.giveback.push(e);
+            }
+        })
     }
 }
 

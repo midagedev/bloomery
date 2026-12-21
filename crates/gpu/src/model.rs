@@ -172,13 +172,25 @@ pub trait ChainBody: Sized {
 
     /// What a reset does once [`ChainBody::reset`] has returned `Ok`: the caches are empty and
     /// the model stands at 0, and this work may still fail without making the reset a half one
-    /// (the inkling2 body's K/V give-back, which restores the experts the ended sequence
-    /// demoted). [`GpuModel::reset`] runs it before it lifts a refusal's poison, as the tier
-    /// that is poisoned holds the restore for the next reset, then completes the model's own
-    /// reset whatever this returned and returns its error last. `Ok` by default.
-    fn reset_tail(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
-        let _ = gpu;
+    /// (the K/V give-back, which restores the experts the ended sequence demoted).
+    /// `parked_keep` is the sum of plan-reserved unbacked K/V floor bytes across any parked
+    /// slots ([`Slots::parked_unbacked_floor`]) so restoring experts on this slot's reset never
+    /// spends another parked slot's unbacked floor room. [`GpuModel::reset`] runs it before it
+    /// lifts a refusal's poison, as the tier that is poisoned holds the restore for the next
+    /// reset, then completes the model's own reset whatever this returned and returns its error
+    /// last. `Ok` by default.
+    fn reset_tail(&mut self, gpu: &Gpu, parked_keep: u64) -> Result<(), GpuError> {
+        let _ = (gpu, parked_keep);
         Ok(())
+    }
+
+    /// Give back at least `want` device bytes of elastic expert stacks so a
+    /// non-K/V card allocation at `site` (a lazy CUDA graph instantiation, an
+    /// output head, or the best-logits readback buffer) can fit after K/V rooms
+    /// filled the card. Returns `Ok(false)` on a body with no elastic residency
+    /// machine; `Ok(true)` once expert bytes were freed and tallied.
+    fn free_card_room(&mut self, _site: &'static str, _want: u64) -> Result<bool, GpuError> {
+        Ok(false)
     }
 
     /// The rms epsilon the output head normalizes with, read from the file at
@@ -1338,7 +1350,12 @@ impl<B: ChainBody> GpuModel<B> {
         self.slots_waiting = None;
         self.stand_at(0);
         // Before the lift: a tier whose refusal poison is not lifted yet holds the restore.
-        let tail = self.body.reset_tail(&self.gpu);
+        let parked_keep: u64 = self
+            .parked
+            .iter()
+            .map(|p| p.seq.unbacked_floor(&self.body))
+            .sum();
+        let tail = self.body.reset_tail(&self.gpu, parked_keep);
         match (tail, self.lift_reset_poison()) {
             (Ok(()), lifted) => lifted,
             (Err(tail), Ok(())) => Err(tail),
@@ -1442,7 +1459,13 @@ impl<B: ChainBody> GpuModel<B> {
         } = self;
         let head = heads.first_mut().ok_or(no_head(WHAT))?;
         load_progress::step(Step::Graphs);
-        let graph = gpu.capture(|_| body.enqueue_chain(gpu, weights, head))?;
+        let graph = with_card_room(
+            body.as_mut(),
+            WHAT,
+            "capture",
+            crate::room::elastic::CARD_ROOM_ASK,
+            |body| gpu.capture(|_| body.enqueue_chain(gpu, weights, head)),
+        )?;
         let nodes = graph.node_count();
         *graphs.slot(1, WHAT)? = Some(graph);
         Ok(nodes)
@@ -1987,10 +2010,18 @@ impl<B: ChainBody> GpuModel<B> {
             return Ok(false);
         }
         let n_vocab = self.n_vocab()?;
-        let launches = match &mut self.best {
-            Some(launches) => launches,
-            none => none.insert(Best::new(&self.gpu, n_vocab)?),
-        };
+        if self.best.is_none() {
+            let GpuModel { body, gpu, .. } = self;
+            let made = with_card_room(
+                body.as_mut(),
+                what,
+                "best",
+                crate::room::elastic::CARD_ROOM_ASK,
+                |_| Best::new(gpu, n_vocab),
+            )?;
+            self.best = Some(made);
+        }
+        let launches = self.best.as_mut().expect("best initialized above");
         let at = match read.layout {
             RowHeads::PerRow => {
                 let head = self
@@ -2035,10 +2066,19 @@ impl<B: ChainBody> GpuModel<B> {
             return Ok(false);
         }
         let n_vocab = self.n_vocab()?;
-        let launches = match &mut self.best {
-            Some(launches) => launches,
-            none => none.insert(Best::new(&self.gpu, n_vocab)?),
-        };
+        if self.best.is_none() {
+            let GpuModel { body, gpu, .. } = self;
+            let made = with_card_room(
+                body.as_mut(),
+                WHAT,
+                "best",
+                crate::room::elastic::CARD_ROOM_ASK,
+                |_| Best::new(gpu, n_vocab),
+            )?;
+            self.best = Some(made);
+        }
+        let launches = self.best.as_mut().expect("best initialized above");
+        let head = self.heads.first().ok_or(no_head(WHAT))?;
         launches.enqueue(&self.gpu, head.logits(), 1)?;
         launches.read(&self.gpu, 1, row)?;
         Ok(true)
@@ -2057,38 +2097,46 @@ impl<B: ChainBody> GpuModel<B> {
         if self.heads.is_empty() {
             return Err(no_head(what));
         }
+        let GpuModel {
+            heads,
+            pass_heads,
+            body,
+            weights,
+            gpu,
+            ..
+        } = self;
         match layout {
             RowHeads::PerRow => {
-                while self.heads.len() < m {
-                    let head = Head::with_norm(
-                        &self.gpu,
-                        &self.weights,
-                        self.body.head_eps(),
-                        1,
-                        self.body.head_norm(),
+                while heads.len() < m {
+                    let head = with_card_room(
+                        body.as_mut(),
+                        what,
+                        "heads",
+                        crate::room::elastic::CARD_ROOM_ASK,
+                        |body| Head::with_norm(gpu, weights, body.head_eps(), 1, body.head_norm()),
                     )?;
                     head.check_planned(
-                        &self.weights,
-                        self.body.head_norm(),
+                        weights,
+                        body.head_norm(),
                         HeadLayout::PerRow,
-                        self.heads.len() + 1,
+                        heads.len() + 1,
                     )?;
-                    self.heads.push(head);
+                    heads.push(head);
                 }
             }
             RowHeads::One => {
-                let slot = self.pass_heads.get_mut(m.wrapping_sub(1)).ok_or_else(|| {
+                let slot = pass_heads.get_mut(m.wrapping_sub(1)).ok_or_else(|| {
                     GpuError::shape(what, format!("a head of {m} rows (1..={MAX_PASS_ROWS})"))
                 })?;
                 if slot.is_none() {
-                    let head = Head::with_norm(
-                        &self.gpu,
-                        &self.weights,
-                        self.body.head_eps(),
-                        m,
-                        self.body.head_norm(),
+                    let head = with_card_room(
+                        body.as_mut(),
+                        what,
+                        "heads",
+                        crate::room::elastic::CARD_ROOM_ASK,
+                        |body| Head::with_norm(gpu, weights, body.head_eps(), m, body.head_norm()),
                     )?;
-                    head.check_planned(&self.weights, self.body.head_norm(), HeadLayout::One, m)?;
+                    head.check_planned(weights, body.head_norm(), HeadLayout::One, m)?;
                     *slot = Some(head);
                 }
             }
@@ -3331,7 +3379,13 @@ impl<B: Rows> GpuModel<B> {
             ..
         } = self;
         let heads = pass_slice(heads, pass_heads, M, B::HEADS, WHAT)?;
-        let graph = gpu.capture(|_| body.enqueue_rows(gpu, weights, heads))?;
+        let graph = with_card_room(
+            body.as_mut(),
+            WHAT,
+            "capture",
+            crate::room::elastic::CARD_ROOM_ASK,
+            |body| gpu.capture(|_| body.enqueue_rows(gpu, weights, heads)),
+        )?;
         let nodes = graph.node_count();
         *graphs.slot(M, WHAT)? = Some(graph);
         Ok(nodes)
@@ -3534,6 +3588,59 @@ impl<B: WideRows> GpuModel<B> {
         self.slot_rows = None;
         self.stand_at(pos + rows_u32);
         Ok(ids)
+    }
+}
+
+/// At most this many elastic give-backs per lazy non-K/V card allocation
+/// (`ask`, then `ask * 2` if a large multi-slot graph or multi-row head needs
+/// more than one step).
+const CARD_ROOM_TRIES: u32 = 2;
+
+/// Run a non-K/V card allocation `op` (a lazy CUDA graph instantiation, an
+/// output head, or the best-logits buffer). On card OOM, ask the body's
+/// elastic residency machine for card room ([`ChainBody::free_card_room`]) and
+/// retry up to [`CARD_ROOM_TRIES`] times with doubling asks.
+pub(crate) fn with_card_room<B: ChainBody, T>(
+    body: &mut B,
+    what: &'static str,
+    site: &'static str,
+    ask: u64,
+    mut op: impl FnMut(&mut B) -> Result<T, GpuError>,
+) -> Result<T, GpuError> {
+    let mut err = match op(body) {
+        Ok(v) => return Ok(v),
+        Err(e) if crate::room::elastic::is_card_oom(&e) => e,
+        Err(e) => return Err(e),
+    };
+    let mut freed_any = false;
+    for attempt in 0..CARD_ROOM_TRIES {
+        let want = ask.saturating_mul(1u64 << attempt);
+        match body.free_card_room(site, want) {
+            Ok(false) => return Err(err),
+            Ok(true) => freed_any = true,
+            Err(e) => {
+                return Err(GpuError::shape(
+                    what,
+                    format!(
+                        "{site}: out of card memory ({err}) and elastic give-back of {want} B \
+                         failed: {e}"
+                    ),
+                ));
+            }
+        }
+        match op(body) {
+            Ok(v) => return Ok(v),
+            Err(e) if crate::room::elastic::is_card_oom(&e) => err = e,
+            Err(e) => return Err(e),
+        }
+    }
+    if freed_any {
+        Err(GpuError::shape(
+            what,
+            format!("{site}: still out of card memory after elastic give-back: {err}"),
+        ))
+    } else {
+        Err(err)
     }
 }
 
@@ -3763,7 +3870,7 @@ mod tests {
             Ok(())
         }
 
-        fn reset_tail(&mut self, _: &Gpu) -> Result<(), GpuError> {
+        fn reset_tail(&mut self, _: &Gpu, _: u64) -> Result<(), GpuError> {
             self.tails += 1;
             if self.fail_tail {
                 return Err(GpuError::shape(
@@ -3985,5 +4092,125 @@ mod tests {
         );
         assert_eq!(background.unwrap_or_else(|e| panic!("{e}")), 7);
         assert!(waited < Duration::from_secs(10), "{waited:?}");
+    }
+
+    /// `with_card_room` retries lazy non-K/V card allocations after asking the body's
+    /// elastic residency machine for card room (doubling on a second OOM), leaves
+    /// non-OOM errors untouched, and passes the original OOM through when the body
+    /// holds no elastic machine.
+    #[test]
+    fn with_card_room_retries_oom_doubles_and_preserves_other_errors() {
+        use super::with_card_room;
+        struct ElasticToy {
+            has_machine: bool,
+            fail_free: bool,
+            asks: Vec<(&'static str, u64)>,
+        }
+        impl ChainBody for ElasticToy {
+            type Input = ();
+            type Host = NoHost;
+            const UNHOSTED_POOL: bloomery_levers::UnhostedPool =
+                bloomery_levers::UnhostedPool::NotCarried;
+            fn arch() -> Arch {
+                Arch::NemotronH
+            }
+            fn decode_input(&mut self, _: u32, _: u32) -> Result<(), GpuError> {
+                Ok(())
+            }
+            fn refresh(&mut self, _: &CudaStream, _: &()) -> Result<(), GpuError> {
+                Ok(())
+            }
+            fn enqueue_chain(
+                &mut self,
+                _: &Gpu,
+                _: &Weights,
+                _: &mut Head,
+            ) -> Result<(), GpuError> {
+                Ok(())
+            }
+            fn reset(&mut self, _: &Gpu) -> Result<(), GpuError> {
+                Ok(())
+            }
+            fn head_eps(&self) -> f32 {
+                1e-6
+            }
+            fn resident_bytes(&self) -> usize {
+                0
+            }
+            fn layers(&self) -> Range<usize> {
+                0..0
+            }
+            fn host(&mut self) -> Option<&mut NoHost> {
+                None
+            }
+            fn free_card_room(&mut self, site: &'static str, want: u64) -> Result<bool, GpuError> {
+                self.asks.push((site, want));
+                if !self.has_machine {
+                    return Ok(false);
+                }
+                if self.fail_free {
+                    return Err(GpuError::shape("ElasticToy", "at floor"));
+                }
+                Ok(true)
+            }
+        }
+        let drv_oom = || GpuError::Driver {
+            op: Some("cuGraphInstantiateWithFlags"),
+            source: cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY),
+        };
+
+        // 1. Succeeds on 2nd retry after doubling ask (64 -> 128).
+        let mut t = ElasticToy {
+            has_machine: true,
+            fail_free: false,
+            asks: Vec::new(),
+        };
+        let mut calls = 0usize;
+        let got = with_card_room(&mut t, "test", "capture", 64, |_| {
+            calls += 1;
+            if calls < 3 { Err(drv_oom()) } else { Ok(42) }
+        })
+        .expect("succeeds after second elastic give-back");
+        assert_eq!(got, 42);
+        assert_eq!(t.asks, [("capture", 64), ("capture", 128)]);
+
+        // 2. Non-OOM error does not call free_card_room.
+        let mut t = ElasticToy {
+            has_machine: true,
+            fail_free: false,
+            asks: Vec::new(),
+        };
+        let e = with_card_room(&mut t, "test", "capture", 64, |_| -> Result<(), _> {
+            Err(GpuError::state("op", "other"))
+        })
+        .expect_err("non-OOM passes through");
+        assert!(e.to_string().contains("other"), "{e}");
+        assert!(t.asks.is_empty());
+
+        // 3. Body with no machine returns the original OOM untouched.
+        let mut t = ElasticToy {
+            has_machine: false,
+            fail_free: false,
+            asks: Vec::new(),
+        };
+        let e = with_card_room(&mut t, "test", "heads", 64, |_| -> Result<(), _> {
+            Err(drv_oom())
+        })
+        .expect_err("original OOM stands");
+        assert!(matches!(e, GpuError::Driver { .. }), "{e}");
+        assert_eq!(t.asks, [("heads", 64)]);
+
+        // 4. Machine refusal is named alongside the original OOM.
+        let mut t = ElasticToy {
+            has_machine: true,
+            fail_free: true,
+            asks: Vec::new(),
+        };
+        let e = with_card_room(&mut t, "test", "capture", 64, |_| -> Result<(), _> {
+            Err(drv_oom())
+        })
+        .expect_err("machine refusal named");
+        let msg = e.to_string();
+        assert!(msg.contains("at floor") && msg.contains("capture"), "{msg}");
     }
 }

@@ -277,18 +277,23 @@ impl Body {
     /// # Errors
     ///
     /// The card's free bytes unreadable, and the seed's failure after a restore.
-    pub(super) fn give_back_at_reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+    pub(super) fn give_back_at_reset(
+        &mut self,
+        gpu: &Gpu,
+        parked_keep: u64,
+    ) -> Result<(), GpuError> {
         if self.giveback.mode() != KvGiveback::Reset {
             return Ok(());
         }
         let Some(r) = self.kv_rooms.as_ref() else {
             return Ok(());
         };
-        let keep: u64 = r
+        let live_keep: u64 = r
             .rooms
             .iter()
             .map(|room| room.unbacked_within(r.floor))
             .sum();
+        let keep = live_keep.saturating_add(parked_keep);
         give_back_at_reset(
             self,
             gpu,
@@ -296,6 +301,18 @@ impl Body {
             |b, d| b.giveback.phases.card_read = d,
             |b, moved| b.giveback.extend(moved),
         )
+    }
+
+    pub(super) fn free_card_room_elastic(
+        &mut self,
+        site: &'static str,
+        want: u64,
+    ) -> Result<bool, GpuError> {
+        crate::free_for_card(self, site, want, |b, e| {
+            if b.giveback.mode() == KvGiveback::Reset {
+                b.giveback.push(e);
+            }
+        })
     }
 }
 

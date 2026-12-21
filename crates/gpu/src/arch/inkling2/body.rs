@@ -3243,11 +3243,15 @@ impl ChainBody for Body {
     /// empty and a model that stands at 0 when this runs ([`crate::GpuModel::reset`]): a failure
     /// here (the card's free bytes unreadable, the seed's failure after a restore, which breaks
     /// the residency machine) is the reset's error and leaves no half reset sequence behind.
-    fn reset_tail(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+    fn reset_tail(&mut self, gpu: &Gpu, parked_keep: u64) -> Result<(), GpuError> {
         let t = Instant::now();
-        let done = self.give_back_at_reset(gpu);
+        let done = self.give_back_at_reset(gpu, parked_keep);
         self.giveback.phases.body += t.elapsed();
         done
+    }
+
+    fn free_card_room(&mut self, site: &'static str, want: u64) -> Result<bool, GpuError> {
+        self.free_card_room_elastic(site, want)
     }
 
     /// `attention.layer_norm_rms_epsilon`: every norm's, the head's included.

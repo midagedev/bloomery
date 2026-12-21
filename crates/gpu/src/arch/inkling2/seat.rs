@@ -166,6 +166,16 @@ impl Slots for Body {
     fn seq_bytes(&self) -> usize {
         self.store_bytes()
     }
+
+    fn parked_unbacked_floor(&self, seq: &Seq) -> u64 {
+        let Some(r) = self.kv_rooms.as_ref() else {
+            return 0;
+        };
+        seq.rooms
+            .iter()
+            .map(|room| room.unbacked_within(r.floor))
+            .sum()
+    }
 }
 
 /// The media call's name in its refusals.

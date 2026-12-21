@@ -275,20 +275,64 @@ pub enum Elastic {
     Held { site: &'static str, why: String },
 }
 
+/// Default minimum bytes asked of an elastic residency machine when a lazy
+/// non-K/V card allocation (a CUDA graph instantiation, a pass head, or a
+/// best-logits buffer) runs out of card memory.
+pub const CARD_ROOM_ASK: u64 = 64 << 20;
+
+/// Whether `e` is the CUDA driver's out-of-memory error (for example from
+/// `cuGraphInstantiateWithFlags`, `cuGraphUpload`, or `cuMemAlloc`).
+#[must_use]
+pub(crate) fn is_driver_oom(e: &GpuError) -> bool {
+    matches!(
+        e,
+        GpuError::Driver { source, .. }
+            if source.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY
+    )
+}
+
 /// Whether `e` is the card's own memory running out: a room's named refusal
 /// on a card-class room, or the driver's out-of-memory on a plain allocation.
-fn out_of_card_memory(e: &GpuError) -> bool {
-    match e {
-        GpuError::NoRoom { spill, .. } => !*spill,
-        GpuError::Driver { source, .. } => {
-            source.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY
-        }
-        _ => false,
+#[must_use]
+pub(crate) fn is_card_oom(e: &GpuError) -> bool {
+    matches!(e, GpuError::NoRoom { spill: false, .. }) || is_driver_oom(e)
+}
+
+/// Free at least `want` device bytes of elastic expert stacks so a non-K/V
+/// card allocation at `site` (a lazy CUDA graph instantiation, an output head,
+/// or a best-logits buffer) can fit, tallying the give-back in `body`'s
+/// elastic counters and passing the [`Elastic::GiveBack`] record to `on_move`.
+/// Returns `Ok(false)` when `body` holds no residency machine
+/// (`expert_quantum().is_none()`), leaving the original allocation error to
+/// stand; `Ok(true)` once bytes were freed.
+///
+/// # Errors
+///
+/// The residency machine's refusal when freeing `want` bytes fails.
+pub fn free_for_card<B: ElasticBody>(
+    body: &mut B,
+    site: &'static str,
+    want: u64,
+    on_move: impl FnOnce(&mut B, Elastic),
+) -> Result<bool, GpuError> {
+    if body.expert_quantum().is_none() {
+        return Ok(false);
     }
+    let freed = body.free_expert_bytes(want)?;
+    body.elastic_stats().gave_back(freed.bytes);
+    on_move(
+        body,
+        Elastic::GiveBack {
+            site,
+            asked: want,
+            freed,
+        },
+    );
+    Ok(true)
 }
 
 /// `op` on `body`, once more after the machine gave `ask` bytes back when
-/// the first run ran out of card memory ([`out_of_card_memory`]); `site`
+/// the first run ran out of card memory ([`is_card_oom`]); `site`
 /// names the allocation for the record and the refusal. A second refusal, a
 /// refusing machine or none is the first refusal, noting what was freed.
 /// Never inside a capture or an open prompt call (the machine refuses the
@@ -308,7 +352,7 @@ pub fn with_room<B: ElasticBody, T>(
 ) -> Result<T, GpuError> {
     let first = match op(body) {
         Ok(t) => return Ok(t),
-        Err(e) if out_of_card_memory(&e) => e,
+        Err(e) if is_card_oom(&e) => e,
         Err(e) => return Err(e),
     };
     let freed = match body.free_expert_bytes(ask) {
@@ -1054,5 +1098,62 @@ mod tests {
             seen.as_slice(),
             [Elastic::Held { why, .. }] if why == "no residency machine"
         ));
+    }
+
+    /// `free_for_card` is a no-op (`Ok(false)`) when the body has no residency machine,
+    /// and otherwise frees expert bytes, tallies the give-back, and emits the record.
+    #[test]
+    fn free_for_card_skips_without_machine_and_records_with_one() {
+        let mut bare = body(0, false);
+        bare.quantum = None;
+        let mut seen = Vec::new();
+        let freed = free_for_card(&mut bare, "capture", 64, |_, e| seen.push(e))
+            .expect("no machine is Ok(false)");
+        assert!(!freed);
+        assert!(seen.is_empty());
+        assert!(bare.calls.is_empty());
+
+        let mut b = body(0, true);
+        let freed =
+            free_for_card(&mut b, "capture", 64, |_, e| seen.push(e)).expect("machine frees");
+        assert!(freed);
+        assert_eq!(b.calls, ["free 64"]);
+        assert_eq!((b.stats.give_backs, b.stats.give_back_bytes), (1, 64));
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::GiveBack {
+                site: "capture",
+                asked: 64,
+                freed: FreedBytes {
+                    bytes: 64,
+                    slots: 1,
+                    layers: 3
+                },
+            }]
+        ));
+    }
+
+    /// `is_card_oom` matches card `NoRoom` and driver OOM; `is_driver_oom` matches only driver OOM.
+    #[test]
+    fn oom_classifiers_separate_driver_card_and_host_spill() {
+        let drv = GpuError::Driver {
+            op: Some("cuGraphInstantiateWithFlags"),
+            source: cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY),
+        };
+        let card_nr = oom();
+        let spill_nr = GpuError::NoRoom {
+            what: "test",
+            detail: "host".to_owned(),
+            source: Box::new(GpuError::state("test", "host")),
+            asked: 10,
+            free: None,
+            page: 4,
+            spill: true,
+        };
+        let other = GpuError::state("test", "other");
+        assert!(is_card_oom(&drv) && is_driver_oom(&drv));
+        assert!(is_card_oom(&card_nr) && !is_driver_oom(&card_nr));
+        assert!(!is_card_oom(&spill_nr) && !is_driver_oom(&spill_nr));
+        assert!(!is_card_oom(&other) && !is_driver_oom(&other));
     }
 }
