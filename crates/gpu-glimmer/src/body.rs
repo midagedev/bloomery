@@ -22,7 +22,7 @@ use bloomery_gpu::q38::Q38Kernels;
 use bloomery_gpu::rope_table::{RopeRows, RopeSpec, RopeTable};
 use bloomery_gpu::site::{ByName, ByNameKernels};
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{DeviceBufferRaw, Gpu, GpuError, GpuModel};
+use bloomery_gpu::{Gpu, GpuError, GpuModel};
 
 use bloomery_levers::HostCfg;
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -30,6 +30,7 @@ use gguf::Split;
 use model::arch::Arch;
 use model::arch::glimmer::names;
 use model::arch::glimmer::place::PlanInputs;
+use model::arch::kv_quant::KvPair;
 use model::placement::Plan;
 use models::{Ffn, Mixer, ModelSpec, RopeMode};
 
@@ -281,6 +282,8 @@ pub struct GlimmerBody {
     slots_planned: usize,
     /// Resident sequences allocated so far (1 for the live sequence at load).
     slots_made: usize,
+    /// Full-attention KV cache format (`KvPair::F16` by default; sliding-window rings stay FP16).
+    full_kv: KvPair,
 }
 
 pub type GlimmerModel = GpuModel<GlimmerBody>;
@@ -390,9 +393,10 @@ impl GlimmerBody {
                 )));
             }
         }
+        let full_kv = inputs.kv.full_kv();
         let stores = bindings
             .iter()
-            .map(|b| Cache::new(gpu, b))
+            .map(|b| Cache::new_with(gpu, b, full_kv))
             .collect::<Result<Vec<_>, _>>()?;
         let held: usize = stores.iter().map(Cache::bytes).sum();
         let planned = inputs.kv.bytes(layers, plan.ctx_max);
@@ -495,6 +499,7 @@ impl GlimmerBody {
             rows_exact: false,
             slots_planned: slots.get(),
             slots_made: 1,
+            full_kv,
         };
         refuse_scratch_past(
             WHAT,
@@ -546,6 +551,11 @@ impl GlimmerBody {
     pub fn ctx(&self) -> usize {
         self.ctx
     }
+    /// Full-attention KV cache format held by this body's stores.
+    #[must_use]
+    pub fn full_kv(&self) -> KvPair {
+        self.full_kv
+    }
     pub fn store_bytes(&self) -> usize {
         self.stores.iter().map(Cache::bytes).sum()
     }
@@ -588,8 +598,7 @@ impl GlimmerBody {
     pub(crate) fn clear_stores(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
         let stream = gpu.stream();
         for s in &mut self.stores {
-            s.k.zero_raw(stream)?;
-            s.v.zero_raw(stream)?;
+            s.zero_raw(stream)?;
         }
         Ok(())
     }
@@ -725,7 +734,7 @@ impl Slots for GlimmerBody {
         let stores = self
             .bindings
             .iter()
-            .map(|b| Cache::new(gpu, b))
+            .map(|b| Cache::new_with(gpu, b, self.full_kv))
             .collect::<Result<Vec<_>, _>>()?;
         // Count only after allocation succeeds.
         self.slots_made += 1;

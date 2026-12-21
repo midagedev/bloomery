@@ -8,6 +8,7 @@
 //!     bloomery-serve --model glimmer [-m PATH | --hf <repo>[:<quant>]]
 //!                    [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH]
 //!                    [--place W] [--plan] [--parallel N|auto] [--slot-ctx S] [--cache-ram MIB]
+//!                    [--cache-type-k|-ctk FMT] [--cache-type-v|-ctv FMT]
 //!                    [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
 //!                    [--api-key KEY] [--api-key-file FNAME]
 //!
@@ -82,6 +83,7 @@ use model::arch::Arch;
 use model::arch::dspark::DraftCardBytes;
 use model::arch::glimmer::hparams::Hparams;
 use model::arch::glimmer::place;
+use model::arch::kv_quant::{KvPair, KvSideFmt};
 use model::arch::place_hybrid::PlanInputs;
 use model::placement::workstation::{self, TierBatchBytes};
 use model::placement::{Device, Machine, PlacementError, Plan};
@@ -119,6 +121,7 @@ const NAME: &str = "bloomery-serve-glimmer";
 const USAGE: &str = "usage: bloomery-serve --model glimmer [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--parallel N|auto] [--slot-ctx S] [--cache-ram MIB] \
+                     [--cache-type-k|-ctk f16|q8_0|hq4_1|hq4|hq3] [--cache-type-v|-ctv f16|q8_0|hq4_1|hq4|hq3] \
                      [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] \
                      [--api-key KEY] [--api-key-file FNAME]";
@@ -154,9 +157,21 @@ const NO_STEP_BACK: &str =
 /// Why the load steps its prompt: the lever's word.
 const STEPS_WHY: &str = "BLOOMERY_PREFILL=steps";
 
-/// The seat's flags beside the common ones ([`bloomery_gpu_gates::bind::SeatFlags`]): none.
+/// The seat's flags beside the common ones ([`bloomery_gpu_gates::bind::SeatFlags`]): optional
+/// full-attention K and V cache formats (`--cache-type-k` / `-ctk`, `--cache-type-v` / `-ctv`).
 #[derive(Default)]
-pub struct Flags;
+pub struct Flags {
+    pub cache_type_k: Option<String>,
+    pub cache_type_v: Option<String>,
+}
+
+impl Flags {
+    /// Resolved full-attention `(K, V)` cache format (`KvPair::F16` when unset).
+    fn kv_pair(&self) -> Result<KvPair, GateError> {
+        KvPair::from_flags(self.cache_type_k.as_deref(), self.cache_type_v.as_deref())
+            .map_err(GateError::from)
+    }
+}
 
 /// `BLOOMERY_PREFILL` as this seat reads it ([`prefill_mode`]): read again from the process's
 /// levers where a hook of [`Tiered`] is handed none, the words `batch` and `steps`.
@@ -231,7 +246,7 @@ impl Glimmer {
                 (inputs, split.into())
             }
         };
-        Glimmer::configure(&mut inputs, a.group)?;
+        Glimmer::configure_flags(&mut inputs, &a.flags, a.group)?;
         inputs.set_room_pages(a.room_pages);
         let ctx = u64::try_from(a.ctx)
             .map_err(|_| format!("a context of {} positions passes u64", a.ctx))?;
@@ -677,20 +692,65 @@ impl Tiered for Glimmer {
         Ok(())
     }
 
-    /// The seat takes `--cache-ram` beside the common flags.
-    fn flags(flag: &str, _value: &str, _out: &mut Flags) -> Result<bool, GateError> {
-        Ok(tiered::takes_cache_ram(flag))
+    fn configure_flags(
+        inputs: &mut PlanInputs<Self::H>,
+        flags: &Self::Flags,
+        group: usize,
+    ) -> Result<(), GateError> {
+        Self::configure(inputs, group)?;
+        let kv = flags.kv_pair()?;
+        if !kv.is_f16() {
+            inputs.kv = inputs
+                .kv
+                .clone()
+                .with_full_kv(kv)
+                .map_err(|e| GateError::from(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// The seat takes `--cache-ram`, `--cache-type-k`/`-ctk`, and `--cache-type-v`/`-ctv` beside
+    /// the common flags. Invalid format words are refused immediately before any model opens.
+    fn flags(flag: &str, value: &str, out: &mut Flags) -> Result<bool, GateError> {
+        match flag {
+            "--cache-type-k" | "-ctk" => {
+                if KvSideFmt::parse(value).is_none() {
+                    return Err(
+                        format!("{flag} takes {}, not {value:?}", KvSideFmt::VALID_WORDS).into(),
+                    );
+                }
+                out.cache_type_k = Some(value.to_owned());
+                Ok(true)
+            }
+            "--cache-type-v" | "-ctv" => {
+                if KvSideFmt::parse(value).is_none() {
+                    return Err(
+                        format!("{flag} takes {}, not {value:?}", KvSideFmt::VALID_WORDS).into(),
+                    );
+                }
+                out.cache_type_v = Some(value.to_owned());
+                Ok(true)
+            }
+            _ => Ok(tiered::takes_cache_ram(flag)),
+        }
     }
 
     /// Host-RAM prompt cache budget ([`tiered::cache_budget`] over [`seq_bytes`]).
     fn cache_budget(
-        _flags: &Self::Flags,
+        flags: &Self::Flags,
         ram: Option<u64>,
         plan: &Plan<'_>,
         pool: u64,
         slot_ctx: usize,
         inputs: &PlanInputs<Self::H>,
     ) -> Result<u64, GateError> {
+        let kv = flags.kv_pair()?;
+        if !kv.is_f16() {
+            eprintln!(
+                "kv cache: full_layers={kv} (k={} v={}), window_layers=f16",
+                kv.k, kv.v
+            );
+        }
         tiered::cache_budget(ram, plan, pool, slot_ctx, |n| {
             seq_bytes(inputs, slot_ctx, n)
         })

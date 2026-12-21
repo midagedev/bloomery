@@ -2898,15 +2898,11 @@ mod tests {
         assert!(off_flag.no_mmproj_offload());
         assert_eq!(off_flag.offload(), OffloadPolicy::Cpu);
         assert_eq!(
-            flags(&["--no-mmproj", "--no-mmproj-offload"])
-                .unwrap_err()
-                .to_string(),
+            flags(&["--no-mmproj", "--no-mmproj-offload"]).unwrap_err(),
             "--no-mmproj with --no-mmproj-offload: the two flags contradict; give one"
         );
         assert_eq!(
-            flags(&["--no-mmproj", "--mmproj-offload", "on-demand"])
-                .unwrap_err()
-                .to_string(),
+            flags(&["--no-mmproj", "--mmproj-offload", "on-demand"]).unwrap_err(),
             "--no-mmproj with --mmproj-offload: the two flags contradict; give one"
         );
         assert!(flags(&["--mmproj-offload", "gpu", "--no-mmproj-offload"]).is_err());

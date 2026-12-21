@@ -36,6 +36,7 @@ use crate::attention_h128_ring;
 use crate::flash_gqa::{HEAD, window_segments};
 use crate::flash_gqa_h128_swa::{H128SwaArgs, H128SwaKernels, group_sinks_refusal, served_group};
 use crate::gemm::{GEMM_MAX_SLOTS, Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
+use crate::kv_quant_h128::{KvQuantH128Kernels, QuantAppendArgs, QuantAttnArgs};
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
 use crate::qk_rms::{QkRmsArgs, QkRmsKernels};
 use crate::rope_neox::{NeoxArgs, RopeNeoxKernels};
@@ -46,9 +47,10 @@ use crate::site::{
 };
 use crate::tensor::{Q8ACT_SB, Q8Act};
 use crate::weights::Weights;
-use crate::{FaultSink, Gpu, GpuError};
+use crate::{DeviceBufferRaw, FaultSink, Gpu, GpuError};
 use cuda_core::DeviceBuffer;
 use gguf::Split;
+use model::arch::kv_quant::KvPair;
 use model::arch::models::{Gqa, LayerSpec, Mixer, OutGate, RopeMode};
 use model::arch::names;
 use model::placement::kernels::attention::{Forms, Head128Scratch};
@@ -895,53 +897,126 @@ impl Binding {
             .as_ref()
             .map(|name| w.f32_buf(WHAT, name))
             .transpose()?;
-        // SAFETY: positions and initialized retained rows are the caller's contract;
-        // chunk_rows prevents wrapped appends from destroying an earlier row's window.
-        unsafe {
-            k.enqueue_append_turn(
-                stream,
-                NeoxArgs {
-                    q: &mut s.q,
-                    k: &mut s.k,
-                    v: &s.v,
-                    gq,
-                    gk,
-                    table: &rope.table,
-                    pos,
-                    eps: self.eps,
-                    n_head: self.heads,
-                    n_kv: self.kv,
-                    ctx: self.ctx,
-                    m,
-                    fault,
-                    cache_k: &mut cache.k,
-                    cache_v: &mut cache.v,
-                },
-                self.capacity,
-                self.turn,
-            )?;
+        match &mut cache.storage {
+            CacheStorage::F16 {
+                k: cache_k,
+                v: cache_v,
+            } => {
+                // SAFETY: positions and initialized retained rows are the caller's contract;
+                // chunk_rows prevents wrapped appends from destroying an earlier row's window.
+                unsafe {
+                    k.enqueue_append_turn(
+                        stream,
+                        NeoxArgs {
+                            q: &mut s.q,
+                            k: &mut s.k,
+                            v: &s.v,
+                            gq,
+                            gk,
+                            table: &rope.table,
+                            pos,
+                            eps: self.eps,
+                            n_head: self.heads,
+                            n_kv: self.kv,
+                            ctx: self.ctx,
+                            m,
+                            fault,
+                            cache_k,
+                            cache_v,
+                        },
+                        self.capacity,
+                        self.turn,
+                    )?;
+                }
+                k.enqueue_attention(
+                    stream,
+                    H128SwaArgs {
+                        q: &s.q,
+                        kc: cache_k,
+                        vc: cache_v,
+                        n_keys,
+                        scale: 1.0 / (HEAD as f32).sqrt(),
+                        n_kv: self.kv,
+                        ctx: self.ctx,
+                        m,
+                        window: self.window,
+                        sinks,
+                        part_v: &mut s.part_v,
+                        part_ms: &mut s.part_ms,
+                        fault,
+                        y: &mut s.attended,
+                    },
+                    self.heads,
+                    self.capacity,
+                )
+            }
+            CacheStorage::Quant {
+                fmt,
+                k_codes,
+                v_codes,
+                scales,
+            } => {
+                if self.capacity != self.ctx || self.window != 0 {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "layer {}: quantized KV cache ({fmt}) is only supported on full-attention \
+                             planes (capacity={}, ctx={}, window={})",
+                            self.layer, self.capacity, self.ctx, self.window
+                        ),
+                    ));
+                }
+                let kv = *fmt;
+                // SAFETY: positions are distinct by caller contract; plane holds full `ctx`.
+                unsafe {
+                    k.quant.enqueue_append(
+                        stream,
+                        QuantAppendArgs {
+                            q: &mut s.q,
+                            k: &mut s.k,
+                            v: &s.v,
+                            gq,
+                            gk,
+                            table: &rope.table,
+                            pos,
+                            eps: self.eps,
+                            n_head: self.heads,
+                            n_kv: self.kv,
+                            ctx: self.ctx,
+                            m,
+                            turn: self.turn,
+                            kv,
+                            fault,
+                            k_codes,
+                            v_codes,
+                            scales,
+                        },
+                    )?;
+                }
+                k.quant.enqueue_attention(
+                    stream,
+                    QuantAttnArgs {
+                        q: &s.q,
+                        k_codes,
+                        v_codes,
+                        scales,
+                        n_keys,
+                        scale: 1.0 / (HEAD as f32).sqrt(),
+                        n_head: self.heads,
+                        n_kv: self.kv,
+                        ctx: self.ctx,
+                        m,
+                        window: self.window,
+                        kv,
+                        sinks,
+                        part_v: &mut s.part_v,
+                        part_ms: &mut s.part_ms,
+                        fault,
+                        y: &mut s.attended,
+                    },
+                )
+            }
         }
-        k.enqueue_attention(
-            stream,
-            H128SwaArgs {
-                q: &s.q,
-                kc: &cache.k,
-                vc: &cache.v,
-                n_keys,
-                scale: 1.0 / (HEAD as f32).sqrt(),
-                n_kv: self.kv,
-                ctx: self.ctx,
-                m,
-                window: self.window,
-                sinks,
-                part_v: &mut s.part_v,
-                part_ms: &mut s.part_ms,
-                fault,
-                y: &mut s.attended,
-            },
-            self.heads,
-            self.capacity,
-        )
     }
 
     /// Stage 4: the O projection of the scratch's attended rows (a gated layer's, gated first:
@@ -1133,31 +1208,169 @@ pub struct BranchBf16Args<'a> {
     pub input: AttnInput,
 }
 
+/// Device buffers backing one head-128 layer's physical K/V cache.
+pub enum CacheStorage {
+    /// Lossless FP16 K and V planes (`[n_kv][capacity][HEAD]` u16 each). Used for all
+    /// sliding-window rings and for full-attention layers when `KvPair::F16`.
+    F16 {
+        k: DeviceBuffer<u16>,
+        v: DeviceBuffer<u16>,
+    },
+    /// Quantized full-attention planes (`k_codes`, `v_codes`, and shared `scales` holding K scales
+    /// followed contiguously by V scales).
+    Quant {
+        fmt: KvPair,
+        k_codes: DeviceBuffer<u32>,
+        v_codes: DeviceBuffer<u32>,
+        scales: DeviceBuffer<u16>,
+    },
+}
+
 /// Only the physical cache travels with a slot. Logical retention stays in runtime::Store.
 pub struct Cache {
-    pub k: DeviceBuffer<u16>,
-    pub v: DeviceBuffer<u16>,
+    storage: CacheStorage,
     capacity: usize,
     kv: usize,
 }
 
 impl Cache {
+    /// Allocate an FP16 cache for `binding`.
     pub fn new(gpu: &Gpu, binding: &Binding) -> Result<Self, GpuError> {
-        let n = binding
-            .kv
-            .checked_mul(binding.capacity)
-            .and_then(|n| n.checked_mul(HEAD))
-            .ok_or_else(|| GpuError::shape(WHAT, "cache allocation overflow"))?;
+        Self::new_with(gpu, binding, KvPair::F16)
+    }
+
+    /// Allocate a cache for `binding`, applying `full_kv` on full-attention layers
+    /// (`binding.window() == 0`) while keeping sliding-window layers in lossless FP16.
+    pub fn new_with(gpu: &Gpu, binding: &Binding, full_kv: KvPair) -> Result<Self, GpuError> {
+        let storage = if binding.window == 0 && !full_kv.is_f16() {
+            let rows = binding
+                .kv
+                .checked_mul(binding.capacity)
+                .ok_or_else(|| GpuError::shape(WHAT, "quantized cache row count overflow"))?;
+            let k_cw = full_kv
+                .k
+                .row_code_words(HEAD)
+                .ok_or_else(|| GpuError::shape(WHAT, "invalid k_fmt for head 128"))?;
+            let v_cw = full_kv
+                .v
+                .row_code_words(HEAD)
+                .ok_or_else(|| GpuError::shape(WHAT, "invalid v_fmt for head 128"))?;
+            let k_su = full_kv
+                .k
+                .row_scale_u16s(HEAD)
+                .ok_or_else(|| GpuError::shape(WHAT, "invalid k_fmt scales for head 128"))?;
+            let v_su = full_kv
+                .v
+                .row_scale_u16s(HEAD)
+                .ok_or_else(|| GpuError::shape(WHAT, "invalid v_fmt scales for head 128"))?;
+            let k_len = rows
+                .checked_mul(k_cw)
+                .ok_or_else(|| GpuError::shape(WHAT, "k_codes allocation overflow"))?;
+            let v_len = rows
+                .checked_mul(v_cw)
+                .ok_or_else(|| GpuError::shape(WHAT, "v_codes allocation overflow"))?;
+            let s_len = rows
+                .checked_mul(k_su + v_su)
+                .ok_or_else(|| GpuError::shape(WHAT, "scales allocation overflow"))?;
+            CacheStorage::Quant {
+                fmt: full_kv,
+                k_codes: DeviceBuffer::zeroed(gpu.stream(), k_len)?,
+                v_codes: DeviceBuffer::zeroed(gpu.stream(), v_len)?,
+                scales: DeviceBuffer::zeroed(gpu.stream(), s_len)?,
+            }
+        } else {
+            let n = binding
+                .kv
+                .checked_mul(binding.capacity)
+                .and_then(|n| n.checked_mul(HEAD))
+                .ok_or_else(|| GpuError::shape(WHAT, "cache allocation overflow"))?;
+            CacheStorage::F16 {
+                k: DeviceBuffer::zeroed(gpu.stream(), n)?,
+                v: DeviceBuffer::zeroed(gpu.stream(), n)?,
+            }
+        };
         Ok(Self {
-            k: DeviceBuffer::zeroed(gpu.stream(), n)?,
-            v: DeviceBuffer::zeroed(gpu.stream(), n)?,
+            storage,
             capacity: binding.capacity,
             kv: binding.kv,
         })
     }
+
+    /// Underlying physical buffer storage.
+    #[must_use]
+    pub fn storage(&self) -> &CacheStorage {
+        &self.storage
+    }
+
+    /// Mutable reference to the underlying physical buffer storage.
+    #[must_use]
+    pub fn storage_mut(&mut self) -> &mut CacheStorage {
+        &mut self.storage
+    }
+
+    /// Effective `(K, V)` format held by this layer's cache.
+    #[must_use]
+    pub fn kv_format(&self) -> KvPair {
+        match &self.storage {
+            CacheStorage::F16 { .. } => KvPair::F16,
+            CacheStorage::Quant { fmt, .. } => *fmt,
+        }
+    }
+
+    /// Raw FP16 K plane (refused by name on a quantized cache).
+    pub fn k_f16(&self) -> Result<&DeviceBuffer<u16>, GpuError> {
+        match &self.storage {
+            CacheStorage::F16 { k, .. } => Ok(k),
+            CacheStorage::Quant { fmt, .. } => Err(GpuError::shape(
+                WHAT,
+                format!("requested f16 K plane on quantized cache ({fmt})"),
+            )),
+        }
+    }
+
+    /// Raw FP16 V plane (refused by name on a quantized cache).
+    pub fn v_f16(&self) -> Result<&DeviceBuffer<u16>, GpuError> {
+        match &self.storage {
+            CacheStorage::F16 { v, .. } => Ok(v),
+            CacheStorage::Quant { fmt, .. } => Err(GpuError::shape(
+                WHAT,
+                format!("requested f16 V plane on quantized cache ({fmt})"),
+            )),
+        }
+    }
+
+    /// Zero every device buffer owned by this cache on `stream`.
+    pub fn zero_raw(&mut self, stream: &cuda_core::CudaStream) -> Result<(), GpuError> {
+        match &mut self.storage {
+            CacheStorage::F16 { k, v } => {
+                k.zero_raw(stream)?;
+                v.zero_raw(stream)?;
+            }
+            CacheStorage::Quant {
+                k_codes,
+                v_codes,
+                scales,
+                ..
+            } => {
+                k_codes.zero_raw(stream)?;
+                v_codes.zero_raw(stream)?;
+                scales.zero_raw(stream)?;
+            }
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.k.num_bytes() + self.v.num_bytes()
+        match &self.storage {
+            CacheStorage::F16 { k, v } => k.num_bytes() + v.num_bytes(),
+            CacheStorage::Quant {
+                k_codes,
+                v_codes,
+                scales,
+                ..
+            } => k_codes.num_bytes() + v_codes.num_bytes() + scales.num_bytes(),
+        }
     }
     #[must_use]
     pub fn capacity(&self) -> usize {
@@ -1177,6 +1390,7 @@ pub struct Kernels {
     rope: RopeNeoxKernels,
     flash: H128SwaKernels,
     ring: attention_h128_ring::Kernels,
+    quant: KvQuantH128Kernels,
     out_gate: OutGateKernels,
     /// The gemv the projections of up to [`BY_NAME_COLS`] rows run on ([`Scratch`]'s narrow arm),
     /// with the token-major copy of a row-major type's columns.
@@ -1192,6 +1406,7 @@ impl Kernels {
             rope: RopeNeoxKernels::load(gpu.context())?,
             flash: H128SwaKernels::load(gpu.context())?,
             ring: attention_h128_ring::Kernels::load(gpu.context())?,
+            quant: KvQuantH128Kernels::load(gpu.context())?,
             out_gate: OutGateKernels::load(gpu.context())?,
             by: ByNameKernels::load(gpu)?,
         })

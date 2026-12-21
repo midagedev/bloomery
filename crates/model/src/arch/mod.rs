@@ -32,6 +32,7 @@ pub mod hybrid;
 pub mod inkling2;
 pub mod kda;
 pub mod kimi_k3;
+pub mod kv_quant;
 pub mod lfm3;
 pub mod llama;
 pub mod mimo2;

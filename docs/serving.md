@@ -1219,12 +1219,17 @@ not been run.
 qwen3 seat refuses it.
 
 **The KV cache format.** `--cache-type-k f16|q8_0` (the qwen3 and qwen38 seats; also the `BLOOMERY_QWEN3_KV` lever)
-sets the format of both planes; `--cache-type-v` does not exist. Unset is f16, for a GGUF file and a checkpoint folder
+sets the format of both planes; `--cache-type-v` does not exist on those two seats. Unset is f16, for a GGUF file and a checkpoint folder
 alike. q8_0 takes 17/16 bytes a value against f16's 2, which nearly doubles the default context on the same card for
 the qwen3 seat; on a GB10 (Qwen3.8) and an RTX 5090 (Qwen3.6) its prompt pass ran slower than f16's, with no faster
 decode step. `setup` and the qwen3 seat's `load` line print the format as `cache=` and what chose it as
 `cache_from=flag|lever|default`; the qwen38 seat's `kv spill` line says what the default costs on a card that cannot
 hold a slot's K/V whole (see the K/V of the context above).
+
+On the `glimmer` seat, `--cache-type-k` (`-ctk`) and `--cache-type-v` (`-ctv`) independently quantize the full-attention
+layers (`f16`, `q8_0`, `hq4_1`/`q4_1`, `hq4`/`q4_0`, `hq3`/`q3_0`) using a self-inverse randomized Walsh-Hadamard
+rotation (`R = D · H_128 · D`) for the 4-bit and 3-bit tiers while keeping the sliding-window rings in lossless `f16`.
+Passing only `--cache-type-k` sets both K and V; `--cache-ram` snapshots store the quantized planes directly.
 
 **The prompt batch size.** `-ub N` (`--ubatch-size`) is the most positions one prompt pass runs. On the qwen38 seat it
 takes 1 to 4096 (default 4096, also `BLOOMERY_QWEN3_UBATCH`). A smaller size frees card bytes for a context or slot
@@ -1481,6 +1486,7 @@ with the seat's usage, before `--hf` downloads anything.
 | `minimaxm3` | N or `auto` | no, slots step in turn | yes | no | no | |
 | `mistrallarge4` | N or `auto` | no, slots step in turn | yes | no | yes (Pixtral) | |
 | `flint` | N or `auto` | no, slots step in turn | no | no | no | |
+| `glimmer` | N or `auto` | no, slots step in turn | yes | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `hy4` | N or `auto` | no, slots step in turn | no | no | no | |
 | `musespark` | 1 | | yes | no | no | |
 | `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55`, `ergo` | 1 | | no | no | no | |

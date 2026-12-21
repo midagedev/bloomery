@@ -86,6 +86,7 @@ pub mod iq_sel;
 pub mod kpool;
 pub mod kquant;
 pub mod kv_format;
+pub mod kv_quant_h128;
 pub mod lane;
 pub mod latent;
 pub mod latent_gated;

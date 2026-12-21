@@ -335,8 +335,8 @@ mod gate {
             let got = host(self.gpu, self.s.attended(), n * heads * HEAD)?;
             let q = host(self.gpu, self.s.q(), n * heads * HEAD)?;
             let st = self.gpu.stream();
-            let kc = cache.k.to_host_vec(st)?;
-            let vc = cache.v.to_host_vec(st)?;
+            let kc = cache.k_f16()?.to_host_vec(st)?;
+            let vc = cache.v_f16()?.to_host_vec(st)?;
             let f64_rows = redot(&q, &kc, &vc, (p0, n), (heads, kv), b.capacity(), b.window());
             self.check(format!("redot {label}"), &got, &f64_rows, REDOT_BAND);
             self.check(format!("kqv {label} kqv_out"), &got, want, KQV_BAND);

@@ -1,19 +1,21 @@
 //! A Muse Glimmer sequence on the host ([`GlimmerSeq`]): every layer's K and V rows up to the
 //! saved position, and the written end a later cut measures from. A full-attention layer keeps
-//! `0..pos` rows; a sliding-window layer keeps its entire ring (`capacity` rows) because a cut's
-//! slack reaches past the attention window.
+//! `0..pos` rows in the body's KV format (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`); a sliding-window
+//! layer keeps its entire FP16 ring (`capacity` rows) because a cut's slack reaches past the
+//! attention window.
 //!
 //! A save copies on the model's stream and synchronizes once at the end. A resume is refused by
-//! name before any row is copied: a poisoned model; another file, card or context; another store
-//! shape; a prefix of 0 positions (reset instead); a prefix past the state; or a prefix whose
-//! depth a sliding-window ring no longer holds.
+//! name before any row is copied: a poisoned model; another file, card, context, or KV format;
+//! another store shape; a prefix of 0 positions (reset instead); a prefix past the state; or a
+//! prefix whose depth a sliding-window ring no longer holds.
 
-use bloomery_gpu::attention_h128::Cache;
+use bloomery_gpu::attention_h128::{Cache, CacheStorage};
 use bloomery_gpu::checkpoint::saved::{Identity, SeqView};
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
 use cuda_core::memory::{memcpy_dtoh_async, memcpy_htod_async};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::glimmer::place::PlanInputs;
+use model::arch::kv_quant::KvPair;
 use models::Mixer;
 
 use super::body::{GlimmerBody, HEAD};
@@ -28,6 +30,49 @@ fn shape(detail: impl Into<String>) -> GpuError {
     }
 }
 
+/// Host storage for one layer's saved K and V planes, matching [`CacheStorage`].
+enum SavedStorage {
+    F16 {
+        k: Vec<u16>,
+        v: Vec<u16>,
+    },
+    Quant {
+        fmt: KvPair,
+        k_codes: Vec<u32>,
+        v_codes: Vec<u32>,
+        /// K scales (`[kv_heads][take][k_su]`) followed contiguously by V scales
+        /// (`[kv_heads][take][v_su]`).
+        scales: Vec<u16>,
+    },
+}
+
+impl SavedStorage {
+    fn fmt(&self) -> KvPair {
+        match self {
+            SavedStorage::F16 { .. } => KvPair::F16,
+            SavedStorage::Quant { fmt, .. } => *fmt,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            SavedStorage::F16 { k, v } => {
+                (k.len().saturating_add(v.len())).saturating_mul(size_of::<u16>())
+            }
+            SavedStorage::Quant {
+                k_codes,
+                v_codes,
+                scales,
+                ..
+            } => k_codes
+                .len()
+                .saturating_add(v_codes.len())
+                .saturating_mul(size_of::<u32>())
+                .saturating_add(scales.len().saturating_mul(size_of::<u16>())),
+        }
+    }
+}
+
 /// One layer's K and V on the host, packed head-major at stride [`SavedLayer::take`].
 struct SavedLayer {
     kv_heads: usize,
@@ -37,22 +82,25 @@ struct SavedLayer {
     window: usize,
     /// Rows saved per head: `rows` on a window layer, `positions` on a full layer (`0` when empty).
     take: usize,
-    k: Vec<u16>,
-    v: Vec<u16>,
+    storage: SavedStorage,
 }
 
-/// Copy geometry for one layer's K or V buffer.
+/// Head-major strided copy geometry for one contiguous sub-plane of `row_elems` elements per row.
 #[derive(Clone, Copy)]
-struct Heads {
+struct StrideCopy {
     heads: usize,
     store_rows: usize,
     host_rows: usize,
     copy_rows: usize,
+    row_elems: usize,
+    dev_elem_off: usize,
+    host_elem_off: usize,
 }
 
 /// A Muse Glimmer sequence state on the host ([`seq_save`]).
 pub struct GlimmerSeq {
     who: Identity,
+    full_kv: KvPair,
     positions: u32,
     written_end: u32,
     layers: Vec<SavedLayer>,
@@ -70,11 +118,7 @@ impl GlimmerSeq {
     pub fn bytes(&self) -> usize {
         self.layers
             .iter()
-            .fold(0usize, |n, layer| {
-                n.saturating_add(layer.k.len())
-                    .saturating_add(layer.v.len())
-            })
-            .saturating_mul(size_of::<u16>())
+            .fold(0usize, |n, layer| n.saturating_add(layer.storage.bytes()))
     }
 
     /// Longest prefix of at most `n` positions a resume can stand at, or `0` if any sliding-window
@@ -170,13 +214,15 @@ pub fn seq_resume_prefix(
 }
 
 /// Host bytes one saved state of `positions` holds at `ctx` on `inputs`: full-attention layers
-/// count `positions` rows; sliding-window layers count their full ring.
+/// count `positions` rows in `inputs.kv.full_kv()`; sliding-window layers count their full FP16
+/// ring.
 #[must_use]
 pub fn seq_bytes(inputs: &PlanInputs, ctx: usize, positions: usize) -> u64 {
     if ctx == 0 || positions == 0 {
         return 0;
     }
     let ctx_u = ctx as u64;
+    let full_kv = inputs.kv.full_kv();
     let mut bytes = 0u64;
     for (layer, spec) in inputs.spec.layers.iter().enumerate() {
         let Mixer::Gqa(g) = &spec.mixer else {
@@ -184,13 +230,24 @@ pub fn seq_bytes(inputs: &PlanInputs, ctx: usize, positions: usize) -> u64 {
         };
         let device_rows = inputs.kv.rows_at(layer, ctx_u);
         let host_rows = saved_rows(device_rows, ctx_u, positions as u64);
-        let width = u64::from(g.head_dim).saturating_add(u64::from(g.value_dim));
-        bytes = bytes.saturating_add(
-            u64::from(g.kv_heads)
-                .saturating_mul(host_rows)
-                .saturating_mul(width)
-                .saturating_mul(size_of::<u16>() as u64),
-        );
+        let kv = if g.window.is_none() {
+            full_kv
+        } else {
+            KvPair::F16
+        };
+        let pos_bytes = kv
+            .position_bytes(
+                u64::from(g.kv_heads),
+                u64::from(g.head_dim),
+                u64::from(g.value_dim),
+            )
+            .unwrap_or_else(|| {
+                let width = u64::from(g.head_dim).saturating_add(u64::from(g.value_dim));
+                u64::from(g.kv_heads)
+                    .saturating_mul(width)
+                    .saturating_mul(size_of::<u16>() as u64)
+            });
+        bytes = bytes.saturating_add(host_rows.saturating_mul(pos_bytes));
     }
     bytes
 }
@@ -203,6 +260,26 @@ fn saved_rows(device_rows: u64, ctx: u64, positions: u64) -> u64 {
     } else {
         device_rows
     }
+}
+
+fn quant_strides(fmt: KvPair) -> Result<(usize, usize, usize, usize), GpuError> {
+    let k_cw = fmt
+        .k
+        .row_code_words(HEAD)
+        .ok_or_else(|| shape("invalid k_fmt for head 128"))?;
+    let v_cw = fmt
+        .v
+        .row_code_words(HEAD)
+        .ok_or_else(|| shape("invalid v_fmt for head 128"))?;
+    let k_su = fmt
+        .k
+        .row_scale_u16s(HEAD)
+        .ok_or_else(|| shape("invalid k_fmt scales for head 128"))?;
+    let v_su = fmt
+        .v
+        .row_scale_u16s(HEAD)
+        .ok_or_else(|| shape("invalid v_fmt scales for head 128"))?;
+    Ok((k_cw, v_cw, k_su, v_su))
 }
 
 impl GlimmerBody {
@@ -218,6 +295,13 @@ impl GlimmerBody {
             return Err(shape(format!(
                 "a state of {} positions put back on a body of {} positions",
                 s.who.ctx, self.ctx
+            )));
+        }
+        if s.full_kv != self.full_kv() {
+            return Err(shape(format!(
+                "a state in KV format {} put back on a body in {}",
+                s.full_kv,
+                self.full_kv()
             )));
         }
         let end = usize::try_from(s.written_end).unwrap_or(usize::MAX);
@@ -243,16 +327,19 @@ impl GlimmerBody {
             if layer.kv_heads != binding.kv_heads()
                 || layer.rows != store.capacity()
                 || layer.window != binding.window()
+                || layer.storage.fmt() != store.kv_format()
             {
                 return Err(shape(format!(
-                    "layer {i}: a state of {} heads, {} rows, window {} put back on {} heads, {} \
-                     rows, window {}",
+                    "layer {i}: a state of {} heads, {} rows, window {}, format {} put back on {} \
+                     heads, {} rows, window {}, format {}",
                     layer.kv_heads,
                     layer.rows,
                     layer.window,
+                    layer.storage.fmt(),
                     binding.kv_heads(),
                     store.capacity(),
-                    binding.window()
+                    binding.window(),
+                    store.kv_format()
                 )));
             }
             let ring = store.capacity() < self.ctx;
@@ -271,11 +358,35 @@ impl GlimmerBody {
                     s.positions
                 )));
             }
-            let expect_len = plane_len(layer.kv_heads, layer.take);
-            if expect_len != Some(layer.k.len()) || expect_len != Some(layer.v.len()) {
-                return Err(shape(format!(
-                    "layer {i}: the saved K and V rows are another shape"
-                )));
+            let rows_total = layer
+                .kv_heads
+                .checked_mul(layer.take)
+                .ok_or_else(|| shape(format!("layer {i}: saved row count overflow")))?;
+            match &layer.storage {
+                SavedStorage::F16 { k, v } => {
+                    let want = rows_total.checked_mul(HEAD);
+                    if want != Some(k.len()) || want != Some(v.len()) {
+                        return Err(shape(format!(
+                            "layer {i}: the saved f16 K and V rows are another shape"
+                        )));
+                    }
+                }
+                SavedStorage::Quant {
+                    fmt,
+                    k_codes,
+                    v_codes,
+                    scales,
+                } => {
+                    let (k_cw, v_cw, k_su, v_su) = quant_strides(*fmt)?;
+                    if rows_total.checked_mul(k_cw) != Some(k_codes.len())
+                        || rows_total.checked_mul(v_cw) != Some(v_codes.len())
+                        || rows_total.checked_mul(k_su + v_su) != Some(scales.len())
+                    {
+                        return Err(shape(format!(
+                            "layer {i}: the saved quantized K and V planes are another shape"
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -328,13 +439,13 @@ impl GlimmerBody {
             };
             let kv_heads = binding.kv_heads();
             held_store(i, store, kv_heads)?;
+            let storage = alloc_storage(store, kv_heads, take)?;
             layers.push(SavedLayer {
                 kv_heads,
                 rows,
                 window: binding.window(),
                 take,
-                k: alloc_plane(kv_heads, take)?,
-                v: alloc_plane(kv_heads, take)?,
+                storage,
             });
         }
         if pos > 0 {
@@ -345,6 +456,7 @@ impl GlimmerBody {
         }
         Ok(GlimmerSeq {
             who: self.who.clone(),
+            full_kv: self.full_kv(),
             positions: pos,
             written_end: end,
             layers,
@@ -363,25 +475,78 @@ impl GlimmerBody {
 }
 
 fn held_store(layer: usize, store: &Cache, kv_heads: usize) -> Result<(), GpuError> {
-    let want = plane_len(kv_heads, store.capacity());
-    if want.is_some_and(|n| store.k.len() >= n && store.v.len() >= n) {
-        return Ok(());
+    let rows = kv_heads
+        .checked_mul(store.capacity())
+        .ok_or_else(|| shape(format!("layer {layer}: store row count overflow")))?;
+    match store.storage() {
+        CacheStorage::F16 { k, v } => {
+            let want = rows.checked_mul(HEAD);
+            if want.is_some_and(|n| k.len() >= n && v.len() >= n) {
+                return Ok(());
+            }
+            Err(shape(format!(
+                "layer {layer}: an f16 store of {} and {} values, short of {kv_heads} heads of {} rows",
+                k.len(),
+                v.len(),
+                store.capacity()
+            )))
+        }
+        CacheStorage::Quant {
+            fmt,
+            k_codes,
+            v_codes,
+            scales,
+        } => {
+            let (k_cw, v_cw, k_su, v_su) = quant_strides(*fmt)?;
+            let ok = rows.checked_mul(k_cw).is_some_and(|n| k_codes.len() >= n)
+                && rows.checked_mul(v_cw).is_some_and(|n| v_codes.len() >= n)
+                && rows
+                    .checked_mul(k_su + v_su)
+                    .is_some_and(|n| scales.len() >= n);
+            if ok {
+                return Ok(());
+            }
+            Err(shape(format!(
+                "layer {layer}: quantized store ({fmt}) buffers shorter than {kv_heads} heads of {} rows",
+                store.capacity()
+            )))
+        }
     }
-    Err(shape(format!(
-        "layer {layer}: a store of {} and {} values, short of {kv_heads} heads of {} rows",
-        store.k.len(),
-        store.v.len(),
-        store.capacity()
-    )))
 }
 
-fn plane_len(heads: usize, rows: usize) -> Option<usize> {
-    heads.checked_mul(rows).and_then(|n| n.checked_mul(HEAD))
-}
-
-fn alloc_plane(heads: usize, rows: usize) -> Result<Vec<u16>, GpuError> {
-    let n = plane_len(heads, rows).ok_or_else(|| shape("a layer's K or V rows overflow usize"))?;
-    Ok(vec![0u16; n])
+fn alloc_storage(store: &Cache, kv_heads: usize, take: usize) -> Result<SavedStorage, GpuError> {
+    let rows = kv_heads
+        .checked_mul(take)
+        .ok_or_else(|| shape("a layer's saved rows overflow usize"))?;
+    match store.storage() {
+        CacheStorage::F16 { .. } => {
+            let n = rows
+                .checked_mul(HEAD)
+                .ok_or_else(|| shape("a layer's K or V rows overflow usize"))?;
+            Ok(SavedStorage::F16 {
+                k: vec![0u16; n],
+                v: vec![0u16; n],
+            })
+        }
+        CacheStorage::Quant { fmt, .. } => {
+            let (k_cw, v_cw, k_su, v_su) = quant_strides(*fmt)?;
+            let k_len = rows
+                .checked_mul(k_cw)
+                .ok_or_else(|| shape("quantized k_codes host alloc overflow"))?;
+            let v_len = rows
+                .checked_mul(v_cw)
+                .ok_or_else(|| shape("quantized v_codes host alloc overflow"))?;
+            let s_len = rows
+                .checked_mul(k_su + v_su)
+                .ok_or_else(|| shape("quantized scales host alloc overflow"))?;
+            Ok(SavedStorage::Quant {
+                fmt: *fmt,
+                k_codes: vec![0u32; k_len],
+                v_codes: vec![0u32; v_len],
+                scales: vec![0u16; s_len],
+            })
+        }
+    }
 }
 
 fn sync_stream(stream: &CudaStream) -> Result<(), GpuError> {
@@ -397,14 +562,108 @@ fn read_layers(
     layers: &mut [SavedLayer],
 ) -> Result<(), GpuError> {
     for (i, (store, layer)) in stores.iter().zip(layers.iter_mut()).enumerate() {
-        let heads = Heads {
-            heads: layer.kv_heads,
-            store_rows: store.capacity(),
-            host_rows: layer.take,
-            copy_rows: layer.take,
-        };
-        move_to_host(stream, &store.k, &mut layer.k, heads).map_err(|e| layer_err(i, e))?;
-        move_to_host(stream, &store.v, &mut layer.v, heads).map_err(|e| layer_err(i, e))?;
+        let store_rows = store.capacity();
+        let host_rows = layer.take;
+        let copy_rows = layer.take;
+        let heads = layer.kv_heads;
+        match (store.storage(), &mut layer.storage) {
+            (CacheStorage::F16 { k: dk, v: dv }, SavedStorage::F16 { k: hk, v: hv }) => {
+                let g = StrideCopy {
+                    heads,
+                    store_rows,
+                    host_rows,
+                    copy_rows,
+                    row_elems: HEAD,
+                    dev_elem_off: 0,
+                    host_elem_off: 0,
+                };
+                copy_to_host(stream, dk, hk, g).map_err(|e| layer_err(i, e))?;
+                copy_to_host(stream, dv, hv, g).map_err(|e| layer_err(i, e))?;
+            }
+            (
+                CacheStorage::Quant {
+                    fmt: dfmt,
+                    k_codes: dkc,
+                    v_codes: dvc,
+                    scales: ds,
+                },
+                SavedStorage::Quant {
+                    fmt: hfmt,
+                    k_codes: hkc,
+                    v_codes: hvc,
+                    scales: hs,
+                },
+            ) if dfmt == hfmt => {
+                let (k_cw, v_cw, k_su, v_su) = quant_strides(*dfmt)?;
+                copy_to_host(
+                    stream,
+                    dkc,
+                    hkc,
+                    StrideCopy {
+                        heads,
+                        store_rows,
+                        host_rows,
+                        copy_rows,
+                        row_elems: k_cw,
+                        dev_elem_off: 0,
+                        host_elem_off: 0,
+                    },
+                )
+                .map_err(|e| layer_err(i, e))?;
+                copy_to_host(
+                    stream,
+                    dvc,
+                    hvc,
+                    StrideCopy {
+                        heads,
+                        store_rows,
+                        host_rows,
+                        copy_rows,
+                        row_elems: v_cw,
+                        dev_elem_off: 0,
+                        host_elem_off: 0,
+                    },
+                )
+                .map_err(|e| layer_err(i, e))?;
+                if k_su > 0 {
+                    copy_to_host(
+                        stream,
+                        ds,
+                        hs,
+                        StrideCopy {
+                            heads,
+                            store_rows,
+                            host_rows,
+                            copy_rows,
+                            row_elems: k_su,
+                            dev_elem_off: 0,
+                            host_elem_off: 0,
+                        },
+                    )
+                    .map_err(|e| layer_err(i, e))?;
+                }
+                if v_su > 0 {
+                    copy_to_host(
+                        stream,
+                        ds,
+                        hs,
+                        StrideCopy {
+                            heads,
+                            store_rows,
+                            host_rows,
+                            copy_rows,
+                            row_elems: v_su,
+                            dev_elem_off: heads * store_rows * k_su,
+                            host_elem_off: heads * host_rows * k_su,
+                        },
+                    )
+                    .map_err(|e| layer_err(i, e))?;
+                }
+            }
+            _ => {
+                return Err(shape(format!("layer {i}: storage format mismatch on save")));
+            }
+        }
     }
     Ok(())
 }
@@ -418,19 +677,110 @@ fn write_layers(
 ) -> Result<(), GpuError> {
     let at = usize::try_from(at).unwrap_or(usize::MAX);
     for (i, (store, layer)) in stores.iter_mut().zip(layers.iter()).enumerate() {
-        let copy_rows = if store.capacity() < ctx {
-            layer.take
-        } else {
-            at
-        };
-        let heads = Heads {
-            heads: layer.kv_heads,
-            store_rows: store.capacity(),
-            host_rows: layer.take,
-            copy_rows,
-        };
-        move_to_device(stream, &store.k, &layer.k, heads).map_err(|e| layer_err(i, e))?;
-        move_to_device(stream, &store.v, &layer.v, heads).map_err(|e| layer_err(i, e))?;
+        let store_rows = store.capacity();
+        let host_rows = layer.take;
+        let copy_rows = if store_rows < ctx { layer.take } else { at };
+        let heads = layer.kv_heads;
+        match (store.storage(), &layer.storage) {
+            (CacheStorage::F16 { k: dk, v: dv }, SavedStorage::F16 { k: hk, v: hv }) => {
+                let g = StrideCopy {
+                    heads,
+                    store_rows,
+                    host_rows,
+                    copy_rows,
+                    row_elems: HEAD,
+                    dev_elem_off: 0,
+                    host_elem_off: 0,
+                };
+                copy_to_device(stream, dk, hk, g).map_err(|e| layer_err(i, e))?;
+                copy_to_device(stream, dv, hv, g).map_err(|e| layer_err(i, e))?;
+            }
+            (
+                CacheStorage::Quant {
+                    fmt: dfmt,
+                    k_codes: dkc,
+                    v_codes: dvc,
+                    scales: ds,
+                },
+                SavedStorage::Quant {
+                    fmt: hfmt,
+                    k_codes: hkc,
+                    v_codes: hvc,
+                    scales: hs,
+                },
+            ) if dfmt == hfmt => {
+                let (k_cw, v_cw, k_su, v_su) = quant_strides(*dfmt)?;
+                copy_to_device(
+                    stream,
+                    dkc,
+                    hkc,
+                    StrideCopy {
+                        heads,
+                        store_rows,
+                        host_rows,
+                        copy_rows,
+                        row_elems: k_cw,
+                        dev_elem_off: 0,
+                        host_elem_off: 0,
+                    },
+                )
+                .map_err(|e| layer_err(i, e))?;
+                copy_to_device(
+                    stream,
+                    dvc,
+                    hvc,
+                    StrideCopy {
+                        heads,
+                        store_rows,
+                        host_rows,
+                        copy_rows,
+                        row_elems: v_cw,
+                        dev_elem_off: 0,
+                        host_elem_off: 0,
+                    },
+                )
+                .map_err(|e| layer_err(i, e))?;
+                if k_su > 0 {
+                    copy_to_device(
+                        stream,
+                        ds,
+                        hs,
+                        StrideCopy {
+                            heads,
+                            store_rows,
+                            host_rows,
+                            copy_rows,
+                            row_elems: k_su,
+                            dev_elem_off: 0,
+                            host_elem_off: 0,
+                        },
+                    )
+                    .map_err(|e| layer_err(i, e))?;
+                }
+                if v_su > 0 {
+                    copy_to_device(
+                        stream,
+                        ds,
+                        hs,
+                        StrideCopy {
+                            heads,
+                            store_rows,
+                            host_rows,
+                            copy_rows,
+                            row_elems: v_su,
+                            dev_elem_off: heads * store_rows * k_su,
+                            host_elem_off: heads * host_rows * k_su,
+                        },
+                    )
+                    .map_err(|e| layer_err(i, e))?;
+                }
+            }
+            _ => {
+                return Err(shape(format!(
+                    "layer {i}: storage format mismatch on restore"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -445,68 +795,65 @@ fn layer_err(layer: usize, err: GpuError) -> GpuError {
     }
 }
 
-fn spans_fit(dev_len: usize, host_len: usize, g: Heads) -> Result<(), GpuError> {
-    if g.copy_rows == 0 {
+fn stride_spans_fit(dev_len: usize, host_len: usize, g: StrideCopy) -> Result<(), GpuError> {
+    if g.copy_rows == 0 || g.row_elems == 0 {
         return Ok(());
     }
-    let (Some(store), Some(host_n)) = (
-        plane_len(g.heads, g.store_rows),
-        plane_len(g.heads, g.host_rows),
-    ) else {
-        return Err(shape("a layer's K or V rows overflow usize"));
-    };
+    let store_span = g
+        .heads
+        .checked_mul(g.store_rows)
+        .and_then(|n| n.checked_mul(g.row_elems))
+        .and_then(|n| n.checked_add(g.dev_elem_off))
+        .ok_or_else(|| shape("device copy span overflows usize"))?;
+    let host_span = g
+        .heads
+        .checked_mul(g.host_rows)
+        .and_then(|n| n.checked_mul(g.row_elems))
+        .and_then(|n| n.checked_add(g.host_elem_off))
+        .ok_or_else(|| shape("host copy span overflows usize"))?;
     if g.copy_rows > g.store_rows
         || g.copy_rows > g.host_rows
-        || store > dev_len
-        || host_n > host_len
+        || store_span > dev_len
+        || host_span > host_len
     {
         return Err(shape(format!(
-            "a copy of {} heads, {} of {} store rows and {} host rows, into {dev_len} and \
-             {host_len} values",
-            g.heads, g.copy_rows, g.store_rows, g.host_rows
+            "a copy of {} heads, {} of {} store rows and {} host rows (row_elems={}), into \
+             {dev_len} and {host_len} values",
+            g.heads, g.copy_rows, g.store_rows, g.host_rows, g.row_elems
         )));
     }
     Ok(())
 }
 
-fn row_bytes(rows: usize) -> Result<usize, GpuError> {
-    rows.checked_mul(HEAD)
-        .and_then(|n| n.checked_mul(size_of::<u16>()))
-        .ok_or_else(|| shape("a layer's K or V rows overflow usize"))
-}
-
-fn byte_off(elems: usize) -> Result<u64, GpuError> {
-    u64::try_from(elems)
-        .ok()
-        .and_then(|n| n.checked_mul(size_of::<u16>() as u64))
-        .ok_or_else(|| shape("a layer's K or V rows overflow"))
-}
-
-fn head_at(h: usize, rows: usize) -> Result<(usize, u64), GpuError> {
-    let elems = plane_len(h, rows).ok_or_else(|| shape("a layer's K or V rows overflow usize"))?;
-    Ok((elems, byte_off(elems)?))
-}
-
-fn move_to_host(
+fn copy_to_host<T>(
     stream: &CudaStream,
-    dev: &DeviceBuffer<u16>,
-    host: &mut [u16],
-    g: Heads,
+    dev: &DeviceBuffer<T>,
+    host: &mut [T],
+    g: StrideCopy,
 ) -> Result<(), GpuError> {
-    spans_fit(dev.len(), host.len(), g)?;
-    let n_bytes = row_bytes(g.copy_rows)?;
-    if g.copy_rows == 0 || n_bytes == 0 {
+    stride_spans_fit(dev.len(), host.len(), g)?;
+    if g.copy_rows == 0 || g.row_elems == 0 {
         return Ok(());
     }
+    let elem_bytes = size_of::<T>();
+    let n_bytes = g
+        .copy_rows
+        .checked_mul(g.row_elems)
+        .and_then(|n| n.checked_mul(elem_bytes))
+        .ok_or_else(|| shape("copy byte count overflows usize"))?;
     for h in 0..g.heads {
-        let (_, dev_at) = head_at(h, g.store_rows)?;
-        let (host_at, _) = head_at(h, g.host_rows)?;
+        let dev_elems = g.dev_elem_off + h * g.store_rows * g.row_elems;
+        let dev_at = u64::try_from(dev_elems)
+            .ok()
+            .and_then(|n| n.checked_mul(elem_bytes as u64))
+            .ok_or_else(|| shape("device byte offset overflows u64"))?;
+        let host_at = g.host_elem_off + h * g.host_rows * g.row_elems;
         let dst = host
             .get_mut(host_at..)
             .ok_or_else(|| shape("a copy leaves the host rows"))?
             .as_mut_ptr();
-        // SAFETY: `spans_fit` bounds both spans inside their allocations; `host_at` is inside
-        // `host`, and the caller synchronizes `stream` before `host` is read or dropped.
+        // SAFETY: `stride_spans_fit` bounds both spans inside their allocations; the caller
+        // synchronizes `stream` before `host` is read or dropped.
         unsafe {
             memcpy_dtoh_async(
                 dst,
@@ -523,26 +870,35 @@ fn move_to_host(
     Ok(())
 }
 
-fn move_to_device(
+fn copy_to_device<T>(
     stream: &CudaStream,
-    dev: &DeviceBuffer<u16>,
-    host: &[u16],
-    g: Heads,
+    dev: &DeviceBuffer<T>,
+    host: &[T],
+    g: StrideCopy,
 ) -> Result<(), GpuError> {
-    spans_fit(dev.len(), host.len(), g)?;
-    let n_bytes = row_bytes(g.copy_rows)?;
-    if g.copy_rows == 0 || n_bytes == 0 {
+    stride_spans_fit(dev.len(), host.len(), g)?;
+    if g.copy_rows == 0 || g.row_elems == 0 {
         return Ok(());
     }
+    let elem_bytes = size_of::<T>();
+    let n_bytes = g
+        .copy_rows
+        .checked_mul(g.row_elems)
+        .and_then(|n| n.checked_mul(elem_bytes))
+        .ok_or_else(|| shape("copy byte count overflows usize"))?;
     for h in 0..g.heads {
-        let (_, dev_at) = head_at(h, g.store_rows)?;
-        let (host_at, _) = head_at(h, g.host_rows)?;
+        let dev_elems = g.dev_elem_off + h * g.store_rows * g.row_elems;
+        let dev_at = u64::try_from(dev_elems)
+            .ok()
+            .and_then(|n| n.checked_mul(elem_bytes as u64))
+            .ok_or_else(|| shape("device byte offset overflows u64"))?;
+        let host_at = g.host_elem_off + h * g.host_rows * g.row_elems;
         let src = host
             .get(host_at..)
             .ok_or_else(|| shape("a copy leaves the host rows"))?
             .as_ptr();
-        // SAFETY: `spans_fit` bounds both spans inside their allocations; `host_at` is inside
-        // `host`, and the caller synchronizes `stream` before `host` is dropped.
+        // SAFETY: `stride_spans_fit` bounds both spans inside their allocations; the caller
+        // synchronizes `stream` before `host` is dropped.
         unsafe {
             memcpy_htod_async(
                 dev.cu_deviceptr() + dev_at,
@@ -573,6 +929,7 @@ mod tests {
                 card: "test".to_owned(),
                 ctx: 8192,
             },
+            full_kv: KvPair::F16,
             positions: 3000,
             written_end: 3000,
             layers: vec![
@@ -581,16 +938,20 @@ mod tests {
                     rows: 8192,
                     window: 0,
                     take: 3000,
-                    k: Vec::new(),
-                    v: Vec::new(),
+                    storage: SavedStorage::F16 {
+                        k: Vec::new(),
+                        v: Vec::new(),
+                    },
                 },
                 SavedLayer {
                     kv_heads: 2,
                     rows: 2560,
                     window: 2048,
                     take: 2560,
-                    k: Vec::new(),
-                    v: Vec::new(),
+                    storage: SavedStorage::F16 {
+                        k: Vec::new(),
+                        v: Vec::new(),
+                    },
                 },
             ],
         };

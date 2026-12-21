@@ -2425,8 +2425,14 @@ models (the --model word is optional with a model file: the file's architecture 
             assert!(e.contains("each of the 4 slots serves 1 positions"), "{e}");
             // `--parallel auto` is every seat's that serves resident slots; a seat of one
             // sequence refuses it by name (below).
-            let seats =
-                [seat("mimo2"), seat("minimaxm3"), seat("flint")].map(|m| Some(Word::Seat(m)));
+            let seats = [
+                seat("mimo2"),
+                seat("minimaxm3"),
+                seat("flint"),
+                #[cfg(feature = "glimmer")]
+                seat("glimmer"),
+            ]
+            .map(|m| Some(Word::Seat(m)));
             for word in [qwen38, ds41, qwen3, glm].into_iter().chain(seats) {
                 for s in [
                     "--hf o/r --parallel auto",
@@ -2444,9 +2450,6 @@ models (the --model word is optional with a model file: the file's architecture 
                 // The ergo seat with its module: a build without the `ergo` feature has neither.
                 #[cfg(feature = "ergo")]
                 (seat("ergo"), "ergo"),
-                // The glimmer seat with its module: a build without the `glimmer` feature has neither.
-                #[cfg(feature = "glimmer")]
-                (seat("glimmer"), "glimmer"),
             ] {
                 for n in ["2", "auto"] {
                     let e = refusal(Some(Word::Seat(seat)), &format!("--hf o/r --parallel {n}"));
@@ -2479,6 +2482,16 @@ models (the --model word is optional with a model file: the file's architecture 
                 ),
                 (ds41, "--hf o/r --parallel 4 -c 8"),
                 (qwen3, "--hf o/r --cache-type-k q8_0"),
+                #[cfg(feature = "glimmer")]
+                (
+                    Some(Word::Seat(seat("glimmer"))),
+                    "--hf o/r --cache-type-k q8_0 --cache-type-v hq4",
+                ),
+                #[cfg(feature = "glimmer")]
+                (
+                    Some(Word::Seat(seat("glimmer"))),
+                    "--hf o/r -ctk hq4_1 -ctv hq3",
+                ),
             ] {
                 early(word, &line(s), []).expect(s);
             }

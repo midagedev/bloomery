@@ -387,6 +387,17 @@ pub trait Tiered: Seat + Sized + 'static {
         Ok(())
     }
 
+    /// Like [`Tiered::configure`], with access to the seat's parsed flags (for example,
+    /// `--cache-type-k` / `--cache-type-v` sizing full-attention KV stores before planning).
+    /// Defaults to forwarding to [`Tiered::configure`].
+    fn configure_flags(
+        inputs: &mut PlanInputs<Self::H>,
+        _flags: &Self::Flags,
+        group: usize,
+    ) -> Result<(), GateError> {
+        Self::configure(inputs, group)
+    }
+
     /// `ctx` positions refused by name when the body cannot serve that many, which the plan knows
     /// no family's bound of. [`run`] asks it of `--ctx` as given, before any plan, and of the
     /// context the plan chose, so an unset `--ctx` is held to the bound too. The default has none.
@@ -895,7 +906,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         S::ALIAS,
     )?;
     let mut inputs = S::read(&split)?;
-    S::configure(&mut inputs, levers.prefill_group())?;
+    S::configure_flags(&mut inputs, &flags, levers.prefill_group())?;
     if let Some(ctx) = a.ctx {
         S::check_ctx(&inputs, ctx)?;
     }
@@ -953,7 +964,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // stream's ring out of the expert budget. Whether the load keeps them is settled below.
     let ring_inputs = if S::ring(&levers, place) && !S::prefill_steps(&flags) {
         let mut read = S::read(&split)?;
-        S::configure(&mut read, levers.prefill_group())?;
+        S::configure_flags(&mut read, &flags, levers.prefill_group())?;
         let mut read = S::with_ring(read)?;
         room_pages(&mut read, &mut plan_levers.clone(), place, &levers)?;
         Some(read)

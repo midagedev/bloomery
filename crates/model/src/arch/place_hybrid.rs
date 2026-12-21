@@ -34,6 +34,7 @@ use models::{
 use runtime::stores::{self, PosLayout, Rows};
 
 use crate::arch::coverage;
+use crate::arch::kv_quant::KvPair;
 use crate::placement::accepts::{program_of, routed_rule};
 use crate::placement::ctx_ask::{PlanRefusal, Short, Side};
 use crate::placement::workstation::{self, HostNeed, HostRead};
@@ -650,6 +651,12 @@ impl<H> PlanInputs<H> {
         self.kv_host_page = self.kv_host_page.or(pages.kv_host);
     }
 
+    /// `self` with full-attention GQA layers priced for `kv` (sliding-window layers remain FP16).
+    pub fn with_full_kv(mut self, kv: KvPair) -> Result<PlanInputs<H>, PlacementError> {
+        self.kv = self.kv.with_full_kv(kv)?;
+        Ok(self)
+    }
+
     /// `self` with a load that makes `bytes` of card buffers beside the plan's terms
     /// ([`PlanInputs::prompt_reserve`]).
     #[must_use]
@@ -1148,6 +1155,10 @@ enum Hold {
     /// positions, over every position; or, selecting nothing, its rows over its `window`.
     Attention {
         row: u64,
+        /// `(kv_heads, head_dim, value_dim)` for a GQA layer (`None` for latent layers), allowing
+        /// [`KvLayout::with_full_kv`] to re-price full-attention GQA layers cleanly without
+        /// re-reading the model spec.
+        gqa: Option<(u64, u64, u64)>,
         index: u64,
         pooled: Pooled,
         window: Option<u64>,
@@ -1235,6 +1246,9 @@ pub struct KvLayout {
     /// Whether the family's body yields host experts to its host-backed rooms' growth
     /// ([`KvLayout::with_host_yields`]).
     host_yields: bool,
+    /// Storage format of full-attention GQA layers (`window == None`); sliding-window layers stay
+    /// in lossless FP16.
+    full_kv: KvPair,
 }
 
 impl KvLayout {
@@ -1336,6 +1350,44 @@ impl KvLayout {
         }
     }
 
+    /// The same layout with every full-attention GQA layer (`window.is_none()`) sized for `kv`;
+    /// sliding-window layers stay in lossless FP16 (their fixed rings are tiny relative to full
+    /// planes). Refused by name if a full GQA layer's head or value width is not a multiple of the
+    /// quantization block size (`32`).
+    pub fn with_full_kv(self, kv: KvPair) -> Result<KvLayout, PlacementError> {
+        let mut holds = self.holds;
+        for (layer, hold) in holds.iter_mut().enumerate() {
+            if let Hold::Attention {
+                row,
+                gqa: Some((kv_heads, head_dim, value_dim)),
+                window: None,
+                ..
+            } = hold
+            {
+                *row = kv
+                    .position_bytes(*kv_heads, *head_dim, *value_dim)
+                    .ok_or_else(|| PlacementError::Metadata {
+                        key: format!("layer {layer} kv format {kv}"),
+                        detail: format!(
+                            "head_dim={head_dim} / value_dim={value_dim} is not compatible with \
+                             block-32 quantized KV format {kv}"
+                        ),
+                    })?;
+            }
+        }
+        Ok(KvLayout {
+            holds,
+            full_kv: kv,
+            ..self
+        })
+    }
+
+    /// Storage format of full-attention GQA layers (`KvPair::F16` by default).
+    #[must_use]
+    pub const fn full_kv(&self) -> KvPair {
+        self.full_kv
+    }
+
     /// The same layout with every index key a position at f32 where the stores size it at f16: a
     /// body whose indexer keeps its keys at full width (the lightning indexer's scores read f32
     /// keys). Only the index bytes of the layers that own keys change, to twice, whether the layer
@@ -1349,11 +1401,13 @@ impl KvLayout {
             .map(|hold| match hold {
                 Hold::Attention {
                     row,
+                    gqa,
                     index,
                     pooled,
                     window,
                 } => Hold::Attention {
                     row,
+                    gqa,
                     index: wide(index),
                     pooled,
                     window,
@@ -1503,6 +1557,11 @@ fn hold_of(
                 row: u64::from(g.kv_heads)
                     * (u64::from(g.head_dim) + u64::from(g.value_dim))
                     * stores::F16_BYTES,
+                gqa: Some((
+                    u64::from(g.kv_heads),
+                    u64::from(g.head_dim),
+                    u64::from(g.value_dim),
+                )),
                 index,
                 pooled: NO_POOL,
                 window: g.window.map(u64::from),
@@ -1520,6 +1579,7 @@ fn hold_of(
             match (a.cache, pooled) {
                 (Source::Own(()), pooled) => Hold::Attention {
                     row: (u64::from(a.latent) + u64::from(a.pe)) * stores::F16_BYTES,
+                    gqa: None,
                     index,
                     pooled,
                     window: None,
@@ -1544,6 +1604,7 @@ fn hold_of(
         {
             Hold::Attention {
                 row: (u64::from(a.latent) + u64::from(a.pe)) * stores::F16_BYTES,
+                gqa: None,
                 index: 0,
                 pooled: NO_POOL,
                 window: a.window.map(u64::from),
@@ -1582,6 +1643,7 @@ fn built(holds: Vec<Hold>, ropes: Vec<(u32, u32)>, sink_row: u64) -> KvLayout {
         rooms: None,
         lanes: NonZeroUsize::MIN,
         host_yields: false,
+        full_kv: KvPair::F16,
     }
 }
 
