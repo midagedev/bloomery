@@ -9,7 +9,7 @@ The `just` recipes and `tools/box.sh` are the maintainers' tooling for one remot
 | Piece | Version | Where it is pinned |
 |---|---|---|
 | Rust | `1.99.1` (stable), with `rust-src`, `rustc-dev`, `rust-analyzer`, `llvm-tools`, `clippy`, `rustfmt`; `RUSTC_BOOTSTRAP=1` (set by `.cargo/config.toml`) for the feature gates of `cuda-device`, `cuda-host`, `cuda-macros` | `rust-toolchain.toml`, `.cargo/config.toml` |
-| cuda-oxide (`cuda-device`, `cuda-host`) | rev `9df9e7cef561e03a066230b3bb433b3d8285da81` of NVIDIA/cuda-rust, as published (no fork, no patch) | `[workspace.dependencies]` in `Cargo.toml`; `just deny` fails if it floats |
+| cuda-oxide (`cuda-device`, `cuda-host`) | rev `ab2b6738a729d97db1cde2efa569f8c4cc7f9256` of NVIDIA/cuda-rust, as published (no fork, no patch) | `[workspace.dependencies]` in `Cargo.toml`; `just deny` fails if it floats |
 | `cargo-oxide` | 0.2.1, from the same repository and rev | the install command below; `cargo oxide doctor` must pass |
 | LLVM | 21 (`llc` with the NVPTX target); the development machine uses 21.1.8 from the LLVM release tarball | name the `llc` with `CUDA_OXIDE_LLC`; `tools/oxide-host.sh` refuses any other major |
 | Clang | 21 with its resource headers (`clang-21` or `libclang-common-21-dev` on Ubuntu), for bindgen | on `PATH` |
