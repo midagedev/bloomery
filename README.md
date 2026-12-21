@@ -187,6 +187,10 @@ bin\bloomery-serve.exe --recommend --json
 
 ## Contributing & License
 
-Issues and PRs are welcome in English or Korean ([`CONTRIBUTING.md`](CONTRIBUTING.md) · [한국어](CONTRIBUTING.ko.md) · [`good first issue`](https://github.com/midagedev/bloomery/labels/good%20first%20issue) · [Discussions](https://github.com/midagedev/bloomery/discussions)). Thanks to [@juliankang4](https://github.com/juliankang4), [@Burntgogi](https://github.com/Burntgogi), [@avlp12](https://github.com/avlp12), [@arkady-emelyanov](https://github.com/arkady-emelyanov), and every contributor who filed benchmarks and bug reports.
+Issues and PRs are welcome in English or Korean ([`CONTRIBUTING.md`](CONTRIBUTING.md) · [한국어](CONTRIBUTING.ko.md) · [`good first issue`](https://github.com/midagedev/bloomery/labels/good%20first%20issue) · [Discussions](https://github.com/midagedev/bloomery/discussions)). Thanks to [all our contributors](https://github.com/midagedev/bloomery/graphs/contributors) and everyone who filed benchmarks and bug reports:
+
+<a href="https://github.com/midagedev/bloomery/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=midagedev/bloomery" alt="bloomery contributors" />
+</a>
 
 Numerically verified against [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) and ggml; CUDA kernels compile with [cuda-oxide](https://github.com/NVIDIA/cuda-rust) (Apache-2.0). Licensed under **MIT** ([`LICENSE`](LICENSE) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).

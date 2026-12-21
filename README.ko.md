@@ -187,6 +187,10 @@ bin\bloomery-serve.exe --recommend --json
 
 ## 기여 및 라이선스
 
-한국어·영어 모두 이슈와 PR을 환영합니다([`CONTRIBUTING.ko.md`](CONTRIBUTING.ko.md) · [English](CONTRIBUTING.md) · [`good first issue`](https://github.com/midagedev/bloomery/labels/good%20first%20issue) · [Discussions](https://github.com/midagedev/bloomery/discussions)). [@juliankang4](https://github.com/juliankang4), [@Burntgogi](https://github.com/Burntgogi), [@avlp12](https://github.com/avlp12), [@arkady-emelyanov](https://github.com/arkady-emelyanov)님을 비롯한 모든 기여자분들께 감사드립니다.
+한국어·영어 모두 이슈와 PR을 환영합니다([`CONTRIBUTING.ko.md`](CONTRIBUTING.ko.md) · [English](CONTRIBUTING.md) · [`good first issue`](https://github.com/midagedev/bloomery/labels/good%20first%20issue) · [Discussions](https://github.com/midagedev/bloomery/discussions)). 코드·벤치마크·버그 리포트로 함께해 주신 [모든 기여자분들](https://github.com/midagedev/bloomery/graphs/contributors)께 감사드립니다:
+
+<a href="https://github.com/midagedev/bloomery/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=midagedev/bloomery" alt="bloomery contributors" />
+</a>
 
 수치 정확도는 [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) 및 ggml 기준으로 검증하며, CUDA 커널은 [cuda-oxide](https://github.com/NVIDIA/cuda-rust)(Apache-2.0)로 컴파일합니다. 라이선스는 **MIT**([`LICENSE`](LICENSE) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md))입니다.
