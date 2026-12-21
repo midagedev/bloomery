@@ -44,6 +44,7 @@ fn params(n_predict: i64) -> GenParams {
         return_progress: false,
         include_usage: false,
         cache_prompt: true,
+        cache_key: None,
         reasoning_budget: None,
         reasoning_loop: false,
         think_entry: ThinkEntry::Closed,
@@ -386,16 +387,16 @@ fn an_action_between_the_deferral_and_the_request_keeps_what_it_left() {
         rig.pass(due, true);
         // An action runs on the slot and releases it.
         let (tx, rx) = mpsc::channel();
-        let action = Action {
-            run: Box::new(move |slot: &mut Slot| Acted {
+        let action = Action::new(
+            Box::new(move |slot: &mut Slot| Acted {
                 failure: if erases { slot.erase().err() } else { None },
                 reply: Box::new(move || {
                     let _ = tx.send(());
                 }),
                 more: None,
             }),
-            drops: erases,
-        };
+            erases,
+        );
         assert!(
             relock(&rig.w.sh.board)
                 .reserve(Reserve::One(0), action)

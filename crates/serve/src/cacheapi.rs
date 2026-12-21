@@ -39,7 +39,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ApiError, State, body, engine_error, invalid, not_found, on_engine, relock, send_error,
-    send_json,
+    send_json, validate_cache_key, wrong_type,
 };
 use crate::engine::EngineError;
 use crate::genloop::{Slot, ms_since};
@@ -393,6 +393,50 @@ fn ids_of(v: &Value, slots: usize) -> Result<(Vec<u64>, Vec<usize>), ApiError> {
         }
     }
     Ok((prompts, held))
+}
+
+/// `POST /cache/release`: drops prompt-cache states claimed only by
+/// `cache_key` (preserving one shared-prefix trunk when no other entry covers
+/// it) and erases idle slots whose last writer carried `cache_key` (taking the
+/// same reset path that `--kv-giveback reset` hooks). Busy slots owned by the
+/// key are marked for deferred release and counted in `pending`; the route
+/// never blocks on them and never returns 503 for them. Idempotent: an unknown
+/// or already-released key returns 200 with zeros.
+///
+/// Gates: `inference` scope when API keys are set; cross-origin refusal
+/// (`cross_origin_write`) when no API key is set; no loopback-only restriction.
+pub(super) fn release(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
+    let r = super::cross_origin_gate(!state.api_keys.is_empty(), req)
+        .and_then(|()| release_key_body(req))
+        .and_then(|key| super::release_on_engine(state, key));
+    match r {
+        Ok(v) => send_json(w, req, 200, &v),
+        Err(e) => send_error(w, req, &e),
+    }
+}
+
+/// Parses `{"cache_key": "<token>"}`, refusing unknown fields, missing/null
+/// `cache_key`, wrong types, or tokens outside 1..=128 bytes of
+/// `[A-Za-z0-9_-]` with a 400 naming the offending field.
+fn release_key_body(req: &Request) -> Result<String, ApiError> {
+    if req.body.iter().all(u8::is_ascii_whitespace) {
+        return Err(invalid("cache_key is required").at("cache_key"));
+    }
+    let b = body(req)?;
+    if let Some(k) = b.keys().find(|k| k.as_str() != "cache_key") {
+        return Err(invalid(format!(
+            "unknown field '{k}'; POST /cache/release takes only {{\"cache_key\":\"<token>\"}}"
+        ))
+        .at(k));
+    }
+    match b.get("cache_key") {
+        None | Some(Value::Null) => Err(invalid("cache_key is required").at("cache_key")),
+        Some(Value::String(s)) => {
+            validate_cache_key(s)?;
+            Ok(s.clone())
+        }
+        Some(other) => Err(wrong_type("cache_key", "a string", other)),
+    }
 }
 
 /// `POST /cache/clear`: drops what the body names and answers with what went
@@ -1464,3 +1508,8 @@ mod giveback_tests;
 #[cfg(test)]
 #[path = "cacheapi_memo_tests.rs"]
 mod memo_tests;
+
+/// Session cache release (`cache_key` and `POST /cache/release`).
+#[cfg(test)]
+#[path = "cacheapi_release_tests.rs"]
+mod release_tests;

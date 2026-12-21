@@ -286,6 +286,7 @@ fn params(constraint: Option<Constraint>, think: ThinkEntry) -> GenParams {
         return_progress: false,
         include_usage: false,
         cache_prompt: true,
+        cache_key: None,
         reasoning_budget: None,
         reasoning_loop: false,
         think_entry: think,

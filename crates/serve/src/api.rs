@@ -2014,6 +2014,7 @@ fn route(state: &Arc<State>, req: &Request, w: &mut TcpStream) -> io::Result<boo
             return slot_action(state, req, w, &p["/slots/".len()..]);
         }
         ("POST", "/cache/clear") => return cacheapi::clear(state, req, w),
+        ("POST", "/cache/release") => return cacheapi::release(state, req, w),
         ("POST", "/cache/save") => return cachestore::save(state, req, w),
         ("POST", "/cache/load") => return cachestore::load(state, req, w),
         ("POST", "/cache/files/delete") => return cachestore::delete(state, req, w),
@@ -2584,6 +2585,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
             .and_then(Value::as_bool)
             .unwrap_or(false),
         cache_prompt: get_b(o, "cache_prompt")?.unwrap_or(true),
+        cache_key: parse_cache_key(o.get("cache_key"))?,
         reasoning_budget,
         reasoning_loop: get_b(o, "reasoning_loop")?.unwrap_or(false),
         think_entry: ThinkEntry::Closed,
@@ -2595,6 +2597,35 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         script,
     };
     Ok(p)
+}
+
+/// Maximum length of a session `cache_key` in bytes.
+const CACHE_KEY_MAX: usize = 128;
+
+/// Validates an optional `cache_key` field: absent or `null` is `None`;
+/// otherwise a string of 1 to 128 ASCII bytes from `[A-Za-z0-9_-]`.
+fn parse_cache_key(v: Option<&Value>) -> Result<Option<String>, ApiError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => validate_cache_key(s).map(|()| Some(s.clone())),
+        Some(other) => Err(wrong_type("cache_key", "a string", other)),
+    }
+}
+
+/// Validates a required `cache_key` string: 1 to 128 ASCII bytes from
+/// `[A-Za-z0-9_-]`, else a 400 naming `cache_key`.
+fn validate_cache_key(s: &str) -> Result<(), ApiError> {
+    if (1..=CACHE_KEY_MAX).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "cache_key must be 1 to {CACHE_KEY_MAX} bytes of [A-Za-z0-9_-]"
+        ))
+        .at("cache_key"))
+    }
 }
 
 /// OpenAI's `logit_bias`: an object from token ids (decimal strings) to
@@ -2928,6 +2959,7 @@ fn default_params(state: &State) -> GenParams {
         return_progress: false,
         include_usage: false,
         cache_prompt: true,
+        cache_key: None,
         reasoning_budget: None,
         reasoning_loop: false,
         think_entry: ThinkEntry::Closed,
@@ -3040,6 +3072,7 @@ fn props(state: &State) -> Value {
             "video": state.takes_video(),
         },
         "n_ctx": state.info.ctx_max,
+        "cache_release": 1,
         "routes": systemone::ROUTES,
         "build_info": format!("bloomery-serve {VERSION}"),
         "engine": state.engine_props,
@@ -3289,7 +3322,7 @@ fn metrics(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> 
         } else {
             0.0
         };
-        let rows: [(&str, &str, &str, String); 28] = [
+        let rows: [(&str, &str, &str, String); 33] = [
             (
                 "counter",
                 "prompt_tokens_total",
@@ -3461,6 +3494,36 @@ fn metrics(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> 
                 "prompt_cache_limit_bytes",
                 "Host bytes the prompt cache may hold, --cache-ram (0: it is off); bloomery's own",
                 s.cache.limit_bytes.to_string(),
+            ),
+            (
+                "counter",
+                "cache_releases_total",
+                "POST /cache/release requests served; bloomery's own",
+                s.n_cache_releases_total.to_string(),
+            ),
+            (
+                "counter",
+                "prompt_cache_released_states_total",
+                "Prompt-cache states dropped by POST /cache/release; bloomery's own",
+                s.n_cache_released_states_total.to_string(),
+            ),
+            (
+                "counter",
+                "prompt_cache_released_bytes_total",
+                "Host bytes freed from the prompt cache by POST /cache/release; bloomery's own",
+                s.n_cache_released_bytes_total.to_string(),
+            ),
+            (
+                "counter",
+                "slot_sequences_released_total",
+                "Slot sequences erased by POST /cache/release (immediate and deferred); bloomery's own",
+                s.n_slot_released_total.to_string(),
+            ),
+            (
+                "counter",
+                "slot_positions_released_total",
+                "Slot positions erased by POST /cache/release (immediate and deferred); bloomery's own",
+                s.n_slot_positions_released_total.to_string(),
             ),
         ];
         let swap: [(&str, &str, &str, String); 7] = [
@@ -5402,10 +5465,10 @@ fn on_engine_steps<E: From<ApiError> + Send + 'static>(
         return Err(stopping_gate(&cause).into());
     }
     let (tx, rx) = mpsc::channel();
-    let action = Action {
-        run: Box::new(move |slot: &mut Slot| acted_of(run(slot), tx)),
+    let action = Action::new(
+        Box::new(move |slot: &mut Slot| acted_of(run(slot), tx)),
         drops,
-    };
+    );
     let reserved = {
         let mut b = relock(&state.shared.board);
         match b.reserve_or_wait(what, action) {
@@ -5446,6 +5509,30 @@ fn on_engine_steps<E: From<ApiError> + Send + 'static>(
             Err(e.into())
         }
     }
+}
+
+/// Runs a session cache release (`POST /cache/release`) on the engine thread
+/// via `Reserve::Cache`: never waits for busy slots and never returns 503 for
+/// a busy slot of this key.
+fn release_on_engine(state: &State, key: String) -> Result<Value, ApiError> {
+    if let Some(reason) = state.fatal() {
+        return Err(dead_engine(&reason));
+    }
+    if let Some(cause) = state.stopping() {
+        return Err(stopping_gate(&cause));
+    }
+    let (tx, rx) = mpsc::channel();
+    let action = Action::release(key, tx);
+    {
+        let mut b = relock(&state.shared.board);
+        b.reserve(Reserve::Cache, action)
+            .map_err(|r| refused(state, r))?;
+    }
+    state.shared.work.notify_one();
+    rx.recv().map_or_else(
+        |_| Err(engine_gone(state, true)),
+        |r| r.map_err(|e| engine_error(&e)),
+    )
 }
 
 /// The 503 of an action the board would not reserve `what` for, saying what
@@ -5636,12 +5723,13 @@ fn cache_write_gates(
 }
 
 /// Whether `path` is a route that changes what the server keeps: the cache's
-/// clear, fork, save, load and file delete ([`CACHE_WRITES`]), the slots' actions and
-/// the residency reset ([`cross_origin_gate`]). `POST /shutdown` is among them
-/// for the origin rule, and answers a loopback peer alone besides.
+/// clear, fork, save, load and file delete ([`CACHE_WRITES`]), session cache
+/// release (`/cache/release`), the slots' actions and the residency reset
+/// ([`cross_origin_gate`]). `POST /shutdown` is among them for the origin rule,
+/// and answers a loopback peer alone besides.
 fn writes_state(path: &str) -> bool {
     CACHE_WRITES.contains(&path)
-        || matches!(path, "/residency/reset" | "/shutdown")
+        || matches!(path, "/cache/release" | "/residency/reset" | "/shutdown")
         || path.starts_with("/slots/")
 }
 
@@ -11736,8 +11824,8 @@ mod tests {
                     sh.begin_stop(&Stop::Sigint);
                 } else {
                     let fails = end == "failure";
-                    let action = Action {
-                        run: Box::new(move |_: &mut Slot| {
+                    let action = Action::new(
+                        Box::new(move |_: &mut Slot| {
                             if !fails {
                                 panic!("the test's panic on the engine thread");
                             }
@@ -11747,8 +11835,8 @@ mod tests {
                                 more: None,
                             }
                         }),
-                        drops: false,
-                    };
+                        false,
+                    );
                     relock(&sh.board)
                         .reserve(Reserve::One(0), action)
                         .expect("the slot is free");
@@ -11792,8 +11880,8 @@ mod tests {
             let (locked, door) = mpsc::channel();
             let (seen, verdict) = mpsc::channel();
             let held = Arc::clone(&sh);
-            let action = Action {
-                run: Box::new(move |_: &mut Slot| {
+            let action = Action::new(
+                Box::new(move |_: &mut Slot| {
                     let board = relock(&held.board);
                     let _ = locked.send(());
                     std::thread::sleep(Duration::from_millis(100));
@@ -11805,8 +11893,8 @@ mod tests {
                         more: None,
                     }
                 }),
-                drops: false,
-            };
+                false,
+            );
             relock(&sh.board)
                 .reserve(Reserve::One(0), action)
                 .expect("the slot is free");
@@ -11842,8 +11930,8 @@ mod tests {
             let (entered, door) = mpsc::channel();
             let sh = started(Box::new(Blocked { go: gate }));
             // The action whose run makes the prompt call the stop arrives in.
-            let action = Action {
-                run: Box::new(move |slot: &mut Slot| {
+            let action = Action::new(
+                Box::new(move |slot: &mut Slot| {
                     let _ = entered.send(());
                     let called = slot.engine.prefill(&[1]);
                     Acted {
@@ -11852,8 +11940,8 @@ mod tests {
                         more: None,
                     }
                 }),
-                drops: false,
-            };
+                false,
+            );
             relock(&sh.board)
                 .reserve(Reserve::One(0), action)
                 .expect("the slot is free");
@@ -12832,13 +12920,15 @@ mod tests {
         /// names the failure.
         #[test]
         fn a_refusal_by_the_board_the_halt_killed_names_the_stop() {
-            let action = || Action {
-                run: Box::new(|_: &mut Slot| Acted {
-                    failure: None,
-                    reply: Box::new(|| ()),
-                    more: None,
-                }),
-                drops: false,
+            let action = || {
+                Action::new(
+                    Box::new(|_: &mut Slot| Acted {
+                        failure: None,
+                        reply: Box::new(|| ()),
+                        more: None,
+                    }),
+                    false,
+                )
             };
             let (_addr, state, _ended) =
                 testserve::spawn(Box::new(MockEngine::new(64)), testserve::mock_config());

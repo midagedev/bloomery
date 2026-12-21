@@ -232,11 +232,11 @@ struct Key {
 /// The routes a key reaches, a key file line's `scope=` with one or more of
 /// `inference`, `read` and `admin`, comma-separated: `inference` the model
 /// routes (generation, token counts, the tokenizer, embeddings, the stored
-/// responses, the decision routes) and the model list; `read` the status
-/// routes (`GET /props`, `/slots`, `/metrics`, `/cache`) and the model list;
-/// `admin` every route, as a key with no `scope=` reaches. The routes neither
-/// of the first two names (slot actions, the cache routes that write,
-/// `/residency/reset`, `/shutdown`) need `admin`.
+/// responses, the decision routes, `POST /cache/release`) and the model list;
+/// `read` the status routes (`GET /props`, `/slots`, `/metrics`, `/cache`) and
+/// the model list; `admin` every route, as a key with no `scope=` reaches. The
+/// routes neither of the first two names (slot actions, the admin cache routes
+/// that write, `/residency/reset`, `/shutdown`) need `admin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Scope(u8);
 
@@ -263,7 +263,7 @@ impl Scope {
     /// The scopes any one of which reaches `method` `path`.
     fn of(method: &str, path: &str) -> Scope {
         use crate::api::path;
-        const MODEL_ROUTES: [&str; 17] = [
+        const MODEL_ROUTES: [&str; 18] = [
             path::COMPLETION,
             "/completions",
             path::COMPLETIONS,
@@ -281,6 +281,7 @@ impl Scope {
             path::TOKENIZE,
             path::DETOKENIZE,
             "/apply-template",
+            "/cache/release",
         ];
         let stored = crate::http::below(path, "responses").is_some();
         let model_info = match method {
@@ -559,6 +560,7 @@ mod tests {
             ("POST", "/tokenize"),
             ("POST", "/detokenize"),
             ("POST", "/apply-template"),
+            ("POST", "/cache/release"),
             ("POST", "/v1/systemone"),
         ];
         let status = [

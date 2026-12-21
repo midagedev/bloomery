@@ -72,6 +72,12 @@ struct Entry {
     /// file's child names its parent by name and this digest, so a child
     /// loaded after its parent finds it ([`PromptCache::link_filed_parent`]).
     filed: Option<String>,
+    /// Session cache keys (`cache_key`) claiming this unpinned state: `None`
+    /// means unclaimed (a keyless request wrote or touched it, a named/pinned
+    /// cache, or a promoted shared-prefix trunk) and `POST /cache/release`
+    /// never drops it; `Some(set)` drops once the last claiming key releases
+    /// it unless promoted as the sole trunk for its prefix.
+    claims: Option<HashSet<String>>,
 }
 
 /// What the HTTP threads read of a named cache to start a request from it by
@@ -192,6 +198,23 @@ pub(crate) const EXPIRED: &str = "idle past the cache's time to live";
 /// still runs past its time to live: it cannot leave before its copy lands,
 /// and nothing wakes the engine thread when it does.
 const PENDING_RECHECK: Duration = Duration::from_secs(1);
+
+/// Minimum shared keepable prefix positions for another remaining cache entry
+/// to count as covering a session's shared prefix (for example a system prompt
+/// and tool definitions inside a long conversation). Shorter conversations also
+/// qualify past the scheduler's 10 % similarity floor (`kept * 10 > len`).
+const TRUNK_PREFIX_MIN: usize = 64;
+
+/// Whether `other` preserves enough of `target`'s prefix to serve as a shared
+/// trunk for later sessions starting with the same head.
+fn shares_trunk(other: &Entry, target: &Held) -> bool {
+    let Some(last) = target.ids.len().checked_sub(1) else {
+        return false;
+    };
+    let common = common_prefix(&other.held, target);
+    let kept = keep_whole_spans(target, common.min(last), |n| other.state.keepable(n));
+    kept >= TRUNK_PREFIX_MIN || (kept > 0 && kept * 10 > target.ids.len())
+}
 
 /// What [`PromptCache::take`] hands back: a state, the ids it holds, and its
 /// copy while it may still run — to wait for before the state is read.
@@ -456,6 +479,86 @@ impl PromptCache {
             .collect()
     }
 
+    /// The copies that may still run of unpinned entries whose claim set holds
+    /// `key`: what a caller lands before [`PromptCache::release_key`] runs.
+    pub(crate) fn in_flight_for_key(&self, key: &str) -> Vec<Pending> {
+        self.entries
+            .iter()
+            .filter(|e| !e.pinned && e.claims.as_ref().is_some_and(|c| c.contains(key)))
+            .filter_map(|e| e.pending.clone())
+            .collect()
+    }
+
+    /// Whether any entry currently in the cache shares at least the trunk
+    /// restore floor with `held` ([`shares_trunk`]).
+    pub(crate) fn has_trunk_for(&self, held: &Held) -> bool {
+        self.entries.iter().any(|e| shares_trunk(e, held))
+    }
+
+    /// Releases `key` from every unpinned state's claim set ("claims + one
+    /// trunk"). Any unpinned, landed state whose claim set becomes empty is
+    /// dropped, except the shortest such state when no remaining entry shares
+    /// at least the restore floor of prefix with it ([`shares_trunk`]), which is
+    /// promoted to an unclaimed trunk (`claims = None`) so the next session
+    /// with the same prefix still restores it. Pinned states and unclaimed
+    /// states are never touched.
+    pub(crate) fn release_key(&mut self, key: &str) -> Vec<Dropped> {
+        let mut candidates: Vec<usize> = Vec::new();
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            if e.pinned {
+                continue;
+            }
+            if let Some(claims) = &mut e.claims
+                && claims.remove(key)
+                && claims.is_empty()
+                && e.pending.is_none()
+            {
+                candidates.push(i);
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let drop_set: HashSet<usize> = candidates.iter().copied().collect();
+        let shortest = candidates
+            .iter()
+            .copied()
+            .min_by_key(|&i| (self.entries[i].held.ids.len(), self.entries[i].id))
+            .expect("candidates is non-empty");
+        let covered = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !drop_set.contains(i))
+            .any(|(_, other)| shares_trunk(other, &self.entries[shortest].held));
+        if !covered {
+            self.entries[shortest].claims = None;
+            candidates.retain(|&i| i != shortest);
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut dropped = Vec::with_capacity(candidates.len());
+        let drop_final: HashSet<usize> = candidates.into_iter().collect();
+        let mut idx = 0usize;
+        self.entries.retain(|e| {
+            let keep = !drop_final.contains(&idx);
+            idx += 1;
+            if !keep {
+                dropped.push(Dropped {
+                    id: e.id,
+                    tokens: e.held.ids.len(),
+                    bytes: e.state.n_bytes(),
+                    name: e.name.clone(),
+                    pinned: e.pinned,
+                });
+            }
+            keep
+        });
+        self.changes += u64::from(!dropped.is_empty());
+        dropped
+    }
+
     /// The states `which` selects leave, oldest first, and are returned with
     /// how many pinned states the selection spared and which states stay with
     /// their parent among the dropped. A state whose copy still runs stays, as
@@ -602,9 +705,27 @@ impl PromptCache {
 
     /// `pick`'s held sequence and state, the entry made the most recent and
     /// its idle time begun again.
+    #[cfg(test)]
     pub(crate) fn take(&mut self, pick: Pick) -> Taken {
+        self.take_for(pick, None)
+    }
+
+    /// [`PromptCache::take`] recording the restoring request's session key: an
+    /// unpinned entry claimed by keys adds `key` to its claim set, and a
+    /// keyless restore (`None`) marks it unclaimed for good.
+    pub(crate) fn take_for(&mut self, pick: Pick, key: Option<&str>) -> Taken {
         let mut e = self.entries.remove(pick.index);
         e.used = Instant::now();
+        if !e.pinned {
+            match key {
+                Some(k) => {
+                    if let Some(claims) = &mut e.claims {
+                        claims.insert(k.to_owned());
+                    }
+                }
+                None => e.claims = None,
+            }
+        }
         self.changes += 1;
         let got = Taken {
             held: e.held.clone(),
@@ -692,13 +813,28 @@ impl PromptCache {
     /// age, or leave the byte budget before, or expire under `--cache-ttl`
     /// while it is in use. A pinned state is left as it is: it never ages or
     /// leaves, and a listing shows it where it was.
+    #[cfg(test)]
     pub(crate) fn touch(&mut self, lost: &Lost, now: Instant) {
+        self.touch_for(lost, now, None);
+    }
+
+    /// [`PromptCache::touch`] recording the touching slot's session key, with
+    /// the same claim semantics as [`PromptCache::take_for`].
+    pub(crate) fn touch_for(&mut self, lost: &Lost, now: Instant, key: Option<&str>) {
         let Some((id, _)) = lost.cover else { return };
         let Some(i) = self.entries.iter().position(|e| e.id == id && !e.pinned) else {
             return;
         };
         let mut e = self.entries.remove(i);
         e.used = now;
+        match key {
+            Some(k) => {
+                if let Some(claims) = &mut e.claims {
+                    claims.insert(k.to_owned());
+                }
+            }
+            None => e.claims = None,
+        }
         self.changes += 1;
         self.entries.push(e);
     }
@@ -708,6 +844,7 @@ impl PromptCache {
     /// what happened, in order, the `Save` carrying `ms` and `copied`
     /// ([`CacheNote::Save`]); a state over the whole budget is refused (a
     /// `Skip`), and the cache is then as it was.
+    #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
         held: Held,
@@ -715,28 +852,41 @@ impl PromptCache {
         ms: f64,
         copied: bool,
     ) -> Vec<CacheNote> {
+        self.insert_keyed(held, state, ms, copied, None)
+    }
+
+    /// [`PromptCache::insert`] tagged with an optional session `key`.
+    pub(crate) fn insert_keyed(
+        &mut self,
+        held: Held,
+        state: Arc<dyn Saved>,
+        ms: f64,
+        copied: bool,
+        key: Option<&str>,
+    ) -> Vec<CacheNote> {
         let positions = held.ids.len();
         Self::kept(
             positions,
-            self.place(held, state, None, ms, copied, None, None),
+            self.place(held, state, None, ms, copied, None, None, key),
         )
     }
 
     /// Keeps `state` of `held` as [`PromptCache::insert`] does, a snapshot
     /// taken on the request path because the engine's staging pool had no
-    /// room for a copy off it: the `Save` names why (`fallback`,
-    /// [`CacheNote::Save`]).
-    pub(crate) fn insert_fallback(
+    /// room for a copy off it, tagged with an optional session `key`: the
+    /// `Save` names why (`fallback`, [`CacheNote::Save`]).
+    pub(crate) fn insert_fallback_keyed(
         &mut self,
         held: Held,
         state: Arc<dyn Saved>,
         ms: f64,
         fallback: &'static str,
+        key: Option<&str>,
     ) -> Vec<CacheNote> {
         let positions = held.ids.len();
         Self::kept(
             positions,
-            self.place(held, state, None, ms, true, Some(fallback), None),
+            self.place(held, state, None, ms, true, Some(fallback), None, key),
         )
     }
 
@@ -771,7 +921,7 @@ impl PromptCache {
         ms: f64,
         copied: bool,
     ) -> Result<Placed, Refused> {
-        self.place(held, state, None, ms, copied, None, Some(naming))
+        self.place(held, state, None, ms, copied, None, Some(naming), None)
     }
 
     /// [`PromptCache::insert_named`] of a state whose copy still runs.
@@ -783,7 +933,16 @@ impl PromptCache {
         ms: f64,
     ) -> Result<Placed, Refused> {
         let state = Arc::clone(pending.state());
-        self.place(held, state, Some(pending), ms, true, None, Some(naming))
+        self.place(
+            held,
+            state,
+            Some(pending),
+            ms,
+            true,
+            None,
+            Some(naming),
+            None,
+        )
     }
 
     /// Every state idle for the time to live by `now` leaves, one
@@ -869,17 +1028,29 @@ impl PromptCache {
     /// [settled](PromptCache::settle). A state that fits only by an entry
     /// whose copy still runs leaving is refused (a `Skip`), the cache as it
     /// was. `ms` is the call that began the copy.
+    #[cfg(test)]
     pub(crate) fn insert_pending(
         &mut self,
         held: Held,
         pending: Pending,
         ms: f64,
     ) -> Vec<CacheNote> {
+        self.insert_pending_keyed(held, pending, ms, None)
+    }
+
+    /// [`PromptCache::insert_pending`] tagged with an optional session `key`.
+    pub(crate) fn insert_pending_keyed(
+        &mut self,
+        held: Held,
+        pending: Pending,
+        ms: f64,
+        key: Option<&str>,
+    ) -> Vec<CacheNote> {
         let state = Arc::clone(pending.state());
         let positions = held.ids.len();
         Self::kept(
             positions,
-            self.place(held, state, Some(pending), ms, true, None, None),
+            self.place(held, state, Some(pending), ms, true, None, None, key),
         )
     }
 
@@ -893,6 +1064,7 @@ impl PromptCache {
         copied: bool,
         fallback: Option<&'static str>,
         naming: Option<Naming>,
+        session_key: Option<&str>,
     ) -> Result<Placed, Refused> {
         let bytes = state.n_bytes();
         let positions = held.ids.len();
@@ -951,8 +1123,20 @@ impl PromptCache {
             held_bytes -= self.entries[i].state.n_bytes();
         }
         for (i, e) in self.entries.iter().enumerate() {
+            // A keyed state subsumes only an older state owned exclusively by
+            // that same key, never an unclaimed trunk or another session's
+            // state, so releasing the key later drops its own growth without
+            // losing the shared trunk.
+            let same_owner = match session_key {
+                None => true,
+                Some(k) => e
+                    .claims
+                    .as_ref()
+                    .is_some_and(|c| c.len() == 1 && c.contains(k)),
+            };
             let covered = !e.pinned
                 && e.pending.is_none()
+                && same_owner
                 && held.starts_with(&e.held)
                 && keeps_prefixes(&*state, e.held.ids.len(), |n| e.state.keepable(n));
             if covered {
@@ -1007,6 +1191,11 @@ impl PromptCache {
             Some(n) => (Some(n.name), n.parent, true),
             None => (None, None, false),
         };
+        let claims = if pinned {
+            None
+        } else {
+            session_key.map(|k| HashSet::from([k.to_owned()]))
+        };
         self.entries.push(Entry {
             id,
             held,
@@ -1018,6 +1207,7 @@ impl PromptCache {
             pinned,
             meta: None,
             filed: None,
+            claims,
         });
         notes.push(CacheNote::Save {
             positions,
@@ -2496,6 +2686,130 @@ mod tests {
                 ("base", None)
             ]
         );
+    }
+
+    /// "Claims + one trunk": a lone session's shortest state becomes an
+    /// unclaimed trunk when no remaining state shares its prefix; a second
+    /// session sharing that prefix drops completely on release; parallel
+    /// sessions keep a shared state until the last claiming key releases; a
+    /// keyless touch/take marks a state unclaimed for good; pinned states are
+    /// never touched; and two distinct prefixes each keep one trunk.
+    #[test]
+    fn release_key_follows_claims_plus_one_trunk() {
+        let mut c = PromptCache::new(10_000);
+        // Shared prefix: 1..=10; session A turn 1 has 1..=10 + [101, 102].
+        let prefix: Vec<u32> = (1..=10).collect();
+        let make = |tail: &[u32]| {
+            let mut v = prefix.clone();
+            v.extend_from_slice(tail);
+            Held::from(v)
+        };
+        let a1 = make(&[101, 102]);
+        let a2 = make(&[101, 102, 103, 104]);
+        let b1 = make(&[201, 202, 203]);
+        let other_head = Held::from((500..512).collect::<Vec<u32>>());
+
+        // Pinned named state and keyless state must never be dropped.
+        c.insert_named(
+            Held::from((900..910).collect::<Vec<u32>>()),
+            state(10, 50, None),
+            named("pinned"),
+            0.0,
+            true,
+        )
+        .expect("fits");
+        c.insert_keyed(
+            Held::from((800..810).collect::<Vec<u32>>()),
+            state(10, 50, None),
+            0.0,
+            true,
+            None,
+        );
+
+        // Session A inserts a1; turn 2 (a2) extends a1 under the same sole key
+        // and subsumes a1 cleanly.
+        c.insert_keyed(a1.clone(), state(a1.len(), 100, None), 0.0, true, Some("A"));
+        c.insert_keyed(a2.clone(), state(a2.len(), 120, None), 0.0, true, Some("A"));
+        assert_eq!(c.len(), 3, "pinned + keyless + A's subsumed a2");
+
+        // Release A with no other state sharing prefix 1..=10: a2 is promoted
+        // to an unclaimed trunk, so 0 states drop.
+        assert!(c.release_key("A").is_empty());
+        assert_eq!(c.len(), 3, "a2 stayed as unclaimed trunk");
+        // Idempotent second release of A drops nothing.
+        assert!(c.release_key("A").is_empty());
+        assert_eq!(c.len(), 3);
+
+        // Session B inserts b1 (shares 1..=10 with the unclaimed trunk) AND
+        // extends a2 (does NOT subsume the unclaimed trunk!).
+        let b_ext = make(&[101, 102, 103, 104, 299]);
+        c.insert_keyed(
+            b_ext.clone(),
+            state(b_ext.len(), 140, None),
+            0.0,
+            true,
+            Some("B"),
+        );
+        c.insert_keyed(b1.clone(), state(b1.len(), 110, None), 0.0, true, Some("B"));
+        assert_eq!(
+            c.len(),
+            5,
+            "unclaimed trunk was not subsumed by keyed B, both B states present"
+        );
+        // Releasing B drops BOTH of B's states because the unclaimed trunk
+        // covers the shared prefix.
+        let dropped = c.release_key("B");
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        assert_eq!(dropped.iter().map(|d| d.bytes).sum::<u64>(), 250);
+        assert_eq!(c.len(), 3, "pinned + keyless + trunk remain");
+
+        // Distinct system+tools head (500..512) under parallel keys C and D:
+        // C writes it, D restores from it (both claim it), D also writes a
+        // longer state with the same head.
+        let d_long = Held::from((500..516).collect::<Vec<u32>>());
+        c.insert_keyed(
+            other_head.clone(),
+            state(other_head.len(), 80, None),
+            0.0,
+            true,
+            Some("C"),
+        );
+        let pick = c.best(&d_long, 0).expect("C's entry matches D");
+        let _ = c.take_for(pick, Some("D"));
+        c.insert_keyed(
+            d_long.clone(),
+            state(d_long.len(), 90, None),
+            0.0,
+            true,
+            Some("D"),
+        );
+        // C releases first: other_head is still claimed by D -> nothing drops.
+        assert!(c.release_key("C").is_empty());
+        // D releases next: both other_head (len 12) and d_long (len 16) lose
+        // their last claim. No remaining state shares 500..512, so shortest
+        // (other_head) becomes the 1 trunk for that head and d_long drops!
+        let dropped = c.release_key("D");
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(dropped[0].tokens, 16);
+        assert_eq!(dropped[0].bytes, 90);
+        assert_eq!(c.len(), 4, "pinned + keyless + trunk1 + trunk2");
+
+        // A keyless restore (`take_for(..., None)`) marks a keyed state
+        // unclaimed for good, so releasing its original key drops nothing.
+        let e1 = Held::from((600..612).collect::<Vec<u32>>());
+        let e2 = Held::from((600..615).collect::<Vec<u32>>());
+        c.insert_keyed(e1.clone(), state(e1.len(), 70, None), 0.0, true, Some("E"));
+        c.insert_keyed(e2.clone(), state(e2.len(), 75, None), 0.0, true, Some("E"));
+        // e2 subsumed e1 under E; now a keyless request takes e2.
+        let pick = c
+            .best(&Held::from((600..616).collect::<Vec<u32>>()), 0)
+            .unwrap();
+        let _ = c.take_for(pick, None);
+        assert!(
+            c.release_key("E").is_empty(),
+            "keyless take made E's state unclaimed for good"
+        );
+        assert_eq!(c.len(), 5);
     }
 }
 

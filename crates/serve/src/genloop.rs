@@ -127,8 +127,8 @@ use crate::engine::{
 };
 use crate::media::{Held, MediaFeed, MediaSpan, common_prefix, keep_whole_spans};
 use crate::promptcache::{
-    Drained, Filed, Incoming, Listed, Lost, NamedMeta, Naming, Parent, Placed, PromptCache,
-    Refused, Saveable, Taken, Which,
+    Drained, Dropped, Filed, Incoming, Listed, Lost, NamedMeta, Naming, Parent, Placed,
+    PromptCache, Refused, Saveable, Taken, Which,
 };
 use crate::reasoning::{ThinkEntry, ThinkSplit, ThinkTags};
 use crate::sampling;
@@ -161,6 +161,10 @@ pub(crate) struct GenParams {
     pub include_usage: bool,
     /// Keep the longest cached prefix of the prompt (llama-server's default `true`).
     pub cache_prompt: bool,
+    /// Optional session cache key (`cache_key`): tags prompt-cache states and
+    /// slot sequences this request leaves behind so `POST /cache/release` can
+    /// drop them when the session ends. Changes no prompt token or output.
+    pub cache_key: Option<String>,
     /// The think-span budget, in generated ids taken while the span is open:
     /// spending it force-feeds the span's close id, which the model's context
     /// then really carries (llama-server's `--reasoning-budget` per request).
@@ -924,6 +928,9 @@ fn plain_why(p: &GenParams, greedy: bool, pick: &Pick) -> &'static str {
 /// Why `POST /cache/clear` drops a state, as its [`CacheNote::Evict`] names it.
 const CLEARED: &str = "cleared by POST /cache/clear";
 
+/// Why `POST /cache/release` drops a state, as its [`CacheNote::Evict`] names it.
+const RELEASED: &str = "released by POST /cache/release";
+
 /// The engine and its slots: what each slot's cache holds — the ids, one per
 /// position, and the image spans among them ([`Held`]) — and the host prompt
 /// cache of states the slots held before ([`PromptCache`]), one for every
@@ -989,6 +996,13 @@ pub(crate) struct Slot {
     /// Each slot's last request started from a named cache and did not ask to
     /// keep its own end: its state is not copied ([`cachetail::skips`]).
     from_named: Vec<bool>,
+    /// Each slot's last writer session key (`cache_key`), `None` for a keyless
+    /// request, a file restore, a fork, or an empty slot.
+    slot_keys: Vec<Option<String>>,
+    /// Per slot: a `POST /cache/release` arrived while the slot was busy
+    /// running a request with this `cache_key`; erased automatically when that
+    /// request ends.
+    pending_release: Vec<Option<String>>,
     /// The time the selected calls of a prompt that fed an image spent in the
     /// engine since it was last taken ([`Slot::take_media_ms`]).
     media_ms: f64,
@@ -1100,6 +1114,8 @@ impl Slot {
             skipped: 0,
             told: vec![false; n],
             from_named: vec![false; n],
+            slot_keys: vec![None; n],
+            pending_release: vec![None; n],
             media_ms: 0.0,
             clock: Instant::now,
             pace: None,
@@ -1268,6 +1284,86 @@ impl Slot {
             });
         }
         Ok(gone)
+    }
+
+    /// Drops unpinned prompt-cache states claimed only by `key` ("claims + one
+    /// trunk"), landing any in-flight copy claimed by `key` first.
+    pub(crate) fn release_prompt_cache(&mut self, key: &str) -> Result<Vec<Dropped>, EngineError> {
+        for p in self.cache.in_flight_for_key(key) {
+            self.land(&p)?;
+        }
+        let dropped = self.cache.release_key(key);
+        for d in &dropped {
+            self.engine.note(&CacheNote::Evict {
+                positions: d.tokens,
+                bytes: d.bytes,
+                why: RELEASED,
+            });
+        }
+        Ok(dropped)
+    }
+
+    /// The session `cache_key` that last wrote `slot`, if any.
+    pub(crate) fn slot_key(&self, slot: usize) -> Option<&str> {
+        self.slot_keys[slot].as_deref()
+    }
+
+    /// Marks `slot` for deferred release when its in-flight request for `key`
+    /// ends.
+    pub(crate) fn set_pending_release(&mut self, slot: usize, key: String) {
+        self.pending_release[slot] = Some(key);
+    }
+
+    /// Takes any deferred release queued for `slot`.
+    pub(crate) fn take_pending_release(&mut self, slot: usize) -> Option<String> {
+        self.pending_release[slot].take()
+    }
+
+    /// Saves one unclaimed trunk snapshot of the selected `slot` when the
+    /// prompt cache is enabled and no existing entry already covers its prefix,
+    /// so releasing the first session on a non-async-snapshot engine still
+    /// leaves a shared trunk in host RAM before the slot is erased.
+    pub(crate) fn save_trunk_if_needed(&mut self, slot: usize) -> Result<(), EngineError> {
+        if !self.cache.enabled() || self.held.ids.len() < 2 || self.cache.has_trunk_for(&self.held)
+        {
+            return Ok(());
+        }
+        self.settle(slot)?;
+        if !self.snapshot_fits()? {
+            return Ok(());
+        }
+        let t = Instant::now();
+        match self.engine.snapshot() {
+            Ok(state) => {
+                self.rate.landed(state.n_bytes(), ms_since(t));
+                self.keep_with_key(slot, state, true, None, t, None);
+                Ok(())
+            }
+            Err(StateError::Engine(e)) => Err(e),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Keeps one unclaimed trunk from `slot`'s already-parked state when no
+    /// prompt-cache entry covers its prefix yet (turns mode).
+    pub(crate) fn save_parked_trunk_if_needed(&mut self, slot: usize, state: &Arc<dyn Saved>) {
+        let held = self.held_of(slot);
+        if !self.cache.enabled() || held.ids.len() < 2 || self.cache.has_trunk_for(held) {
+            return;
+        }
+        self.keep_with_key(slot, Arc::clone(state), false, None, Instant::now(), None);
+    }
+
+    /// Clears a parked slot's bookkeeping without touching the engine (used in
+    /// turns mode when releasing an idle slot that is not currently loaded on
+    /// the engine).
+    pub(crate) fn clear_parked(&mut self, slot: usize) -> usize {
+        let n = std::mem::take(self.held_mut(slot)).len();
+        self.prompts[slot] = 0;
+        self.slot_keys[slot] = None;
+        self.pending_release[slot] = None;
+        self.from_named[slot] = false;
+        n
     }
 
     /// Keeps `state` of `held` as the named, pinned cache `naming` says
@@ -1539,7 +1635,7 @@ impl Slot {
     /// it, and the engine takes it back only when the request keeps some of
     /// it. One the request keeps none of leaves the slot holding nothing, so
     /// no prefix it shared is noted.
-    fn reuse(&mut self, req: &Held, want: bool) -> Result<usize, EngineError> {
+    fn reuse(&mut self, req: &Held, want: bool, key: Option<&str>) -> Result<usize, EngineError> {
         self.refused = None;
         self.refused_why = None;
         self.gaps[self.cur].arrived((self.clock)());
@@ -1561,7 +1657,7 @@ impl Slot {
         let picked = if want && self.cache.enabled() {
             self.cache
                 .best(req, lent.map_or(k, |l| l.kept))
-                .map(|p| (p.kept, self.cache.take(p)))
+                .map(|p| (p.kept, self.cache.take_for(p, key)))
         } else {
             None
         };
@@ -1581,6 +1677,10 @@ impl Slot {
         {
             self.save_held(away.as_ref(), told)?;
         }
+        // Any prior state on this slot has now been saved under its old owner;
+        // from here the slot belongs to the incoming request.
+        self.slot_keys[self.cur] = key.map(str::to_owned);
+        self.pending_release[self.cur] = None;
         if let Some((want_kept, taken)) = picked {
             let slot_kept = k;
             if let Some(l) = self.load(taken, want_kept)? {
@@ -1920,7 +2020,8 @@ impl Slot {
     /// request and noted, as the trade's skip or as a named cache's
     /// (`ask.from_named`).
     fn tail_skipped(&mut self, slot: usize, at: &'static str, lost: &Lost, ask: &cachetail::Ask) {
-        self.cache.touch(lost, Instant::now());
+        let key = self.slot_keys[slot].as_deref();
+        self.cache.touch_for(lost, Instant::now(), key);
         self.skipped += 1;
         self.rate.skipped();
         self.told[slot] = true;
@@ -1946,6 +2047,19 @@ impl Slot {
         fallback: Option<&'static str>,
         t: Instant,
     ) {
+        let key = self.slot_keys[slot].clone();
+        self.keep_with_key(slot, state, copied, fallback, t, key.as_deref());
+    }
+
+    fn keep_with_key(
+        &mut self,
+        slot: usize,
+        state: Arc<dyn Saved>,
+        copied: bool,
+        fallback: Option<&'static str>,
+        t: Instant,
+        key: Option<&str>,
+    ) {
         let held = self.held_of(slot).clone();
         let positions = held.ids.len();
         if state.n_tokens() != positions {
@@ -1959,10 +2073,13 @@ impl Slot {
             return;
         }
         let notes = match fallback {
-            Some(fallback) => self
+            Some(fallback) => {
+                self.cache
+                    .insert_fallback_keyed(held, state, ms_since(t), fallback, key)
+            }
+            None => self
                 .cache
-                .insert_fallback(held, state, ms_since(t), fallback),
-            None => self.cache.insert(held, state, ms_since(t), copied),
+                .insert_keyed(held, state, ms_since(t), copied, key),
         };
         for note in notes {
             self.engine.note(&note);
@@ -2096,7 +2213,10 @@ impl Slot {
             });
             return self.discard(&pending);
         }
-        let notes = self.cache.insert_pending(held, pending.clone(), ms);
+        let key = self.slot_keys[slot].clone();
+        let notes = self
+            .cache
+            .insert_pending_keyed(held, pending.clone(), ms, key.as_deref());
         let kept = matches!(notes.last(), Some(CacheNote::Save { .. }));
         for note in notes {
             self.engine.note(&note);
@@ -2671,6 +2791,8 @@ impl Slot {
             Err(e @ StateError::Engine(_)) => return Err(e),
             Err(e) => {
                 self.prompts[self.cur] = 0;
+                self.slot_keys[self.cur] = None;
+                self.pending_release[self.cur] = None;
                 self.rows()?.reset()?;
                 return Err(e);
             }
@@ -2695,12 +2817,16 @@ impl Slot {
         };
         if let Some(m) = mismatch {
             self.prompts[self.cur] = 0;
+            self.slot_keys[self.cur] = None;
+            self.pending_release[self.cur] = None;
             self.rows()?.reset()?;
             return Err(StateError::Format(m));
         }
         let n = stored.len();
         self.held = stored;
         self.prompts[self.cur] = n;
+        self.slot_keys[self.cur] = None;
+        self.pending_release[self.cur] = None;
         Ok((n, r.bytes))
     }
 
@@ -2734,6 +2860,8 @@ impl Slot {
             Err(e @ StateError::Engine(_)) => return Err(e),
             Err(e) => {
                 self.prompts[self.cur] = 0;
+                self.slot_keys[self.cur] = None;
+                self.pending_release[self.cur] = None;
                 self.rows()?.reset()?;
                 return Err(e);
             }
@@ -2741,6 +2869,8 @@ impl Slot {
         let n = stored.len();
         self.held = stored;
         self.prompts[self.cur] = n;
+        self.slot_keys[self.cur] = None;
+        self.pending_release[self.cur] = None;
         Ok((n, r.bytes))
     }
 
@@ -2755,6 +2885,9 @@ impl Slot {
         }
         let held = std::mem::take(&mut self.held);
         self.prompts[self.cur] = 0;
+        self.slot_keys[self.cur] = None;
+        self.pending_release[self.cur] = None;
+        self.from_named[self.cur] = false;
         Ok(held.len())
     }
 
@@ -2765,6 +2898,9 @@ impl Slot {
         }
         let held = std::mem::take(&mut self.held);
         self.prompts[self.cur] = 0;
+        self.slot_keys[self.cur] = None;
+        self.pending_release[self.cur] = None;
+        self.from_named[self.cur] = false;
         if !self.off {
             self.rows()?.reset()?;
         }
@@ -4014,7 +4150,7 @@ impl Gen {
         });
         self.take_lead();
         let t = Instant::now();
-        let cache_n = slot.reuse(held, p.cache_prompt)?;
+        let cache_n = slot.reuse(held, p.cache_prompt, p.cache_key.as_deref())?;
         Ok(Kept {
             cache_n,
             cache_ms: ms_since(t),
@@ -5291,6 +5427,7 @@ mod cache_tests {
             return_progress: false,
             include_usage: false,
             cache_prompt: true,
+            cache_key: None,
             reasoning_budget: None,
             reasoning_loop: false,
             think_entry: ThinkEntry::Closed,
@@ -5507,6 +5644,7 @@ mod cache_tests {
             return_progress: false,
             include_usage: false,
             cache_prompt: true,
+            cache_key: None,
             reasoning_budget: None,
             reasoning_loop: false,
             think_entry: ThinkEntry::Closed,
@@ -5999,6 +6137,7 @@ mod cache_tests {
             return_progress: false,
             include_usage: false,
             cache_prompt: true,
+            cache_key: None,
             reasoning_budget: None,
             reasoning_loop: false,
             think_entry: ThinkEntry::Closed,
@@ -6043,6 +6182,7 @@ mod cache_tests {
             return_progress: false,
             include_usage: false,
             cache_prompt: true,
+            cache_key: None,
             reasoning_budget: None,
             reasoning_loop: false,
             think_entry: ThinkEntry::Closed,
@@ -6749,6 +6889,7 @@ mod media_tests {
             return_progress: false,
             include_usage: false,
             cache_prompt: true,
+            cache_key: None,
             reasoning_budget: None,
             reasoning_loop: false,
             think_entry: ThinkEntry::Closed,
@@ -7223,6 +7364,7 @@ mod think_tests {
             return_progress: false,
             include_usage: false,
             cache_prompt: true,
+            cache_key: None,
             reasoning_budget: None,
             reasoning_loop: false,
             think_entry: ThinkEntry::of_prompt(prompt),
@@ -7774,6 +7916,7 @@ mod sampled_tests {
                 return_progress: false,
                 include_usage: false,
                 cache_prompt: true,
+                cache_key: None,
                 reasoning_budget: None,
                 reasoning_loop: false,
                 think_entry: ThinkEntry::Closed,
@@ -7824,6 +7967,7 @@ mod sampled_tests {
                 return_progress: false,
                 include_usage: false,
                 cache_prompt: true,
+                cache_key: None,
                 reasoning_budget: None,
                 reasoning_loop: false,
                 think_entry: ThinkEntry::Closed,
@@ -7936,6 +8080,7 @@ mod sampled_tests {
             return_progress: false,
             include_usage: false,
             cache_prompt: true,
+            cache_key: None,
             reasoning_budget: None,
             reasoning_loop: false,
             think_entry: ThinkEntry::Closed,
@@ -8121,6 +8266,7 @@ mod sampled_tests {
             return_progress: false,
             include_usage: false,
             cache_prompt: false,
+            cache_key: None,
             reasoning_budget: None,
             reasoning_loop: false,
             think_entry: ThinkEntry::Closed,
@@ -8328,6 +8474,7 @@ mod sampled_tests {
             return_progress: false,
             include_usage: false,
             cache_prompt: false,
+            cache_key: None,
             reasoning_budget: None,
             reasoning_loop: false,
             think_entry: ThinkEntry::Closed,

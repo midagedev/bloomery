@@ -36,6 +36,7 @@ fn params() -> GenParams {
         return_progress: false,
         include_usage: false,
         cache_prompt: true,
+        cache_key: None,
         reasoning_budget: None,
         reasoning_loop: false,
         think_entry: ThinkEntry::Closed,

@@ -266,6 +266,12 @@ impl<R, A> Board<R, A> {
         self.waiting.len()
     }
 
+    /// Actions currently queued for the engine thread.
+    #[cfg(test)]
+    pub(crate) fn actions_len(&self) -> usize {
+        self.actions.len()
+    }
+
     /// The positions every slot's last or running request holds.
     pub(crate) fn n_past(&self) -> usize {
         self.slots.iter().map(|s| s.view.n_past).sum()

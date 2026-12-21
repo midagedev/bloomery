@@ -136,6 +136,16 @@ pub(crate) struct Stats {
     pub n_snapshots_skipped_total: u64,
     /// Slot sequences dropped for idling past it.
     pub n_seq_expired_total: u64,
+    /// `POST /cache/release` requests served.
+    pub n_cache_releases_total: u64,
+    /// Prompt-cache states dropped by `POST /cache/release`.
+    pub n_cache_released_states_total: u64,
+    /// Host bytes freed from the prompt cache by `POST /cache/release`.
+    pub n_cache_released_bytes_total: u64,
+    /// Slot sequences erased by `POST /cache/release` (immediate and deferred).
+    pub n_slot_released_total: u64,
+    /// Slot positions erased by `POST /cache/release` (immediate and deferred).
+    pub n_slot_positions_released_total: u64,
     /// What `GET /cache` shows and `/metrics`' cache gauges read, as the
     /// engine thread last published it ([`Worker::publish_cache`]).
     pub cache: CacheView,
@@ -287,15 +297,43 @@ pub(crate) enum Msg {
     Refused(String),
 }
 
-/// A slot action run on the engine thread: `run` on the reserved slot
+/// What an action asks the engine thread to run.
+pub(crate) enum ActionKind {
+    /// A reserved slot or cache action closure.
+    Run(Box<dyn FnOnce(&mut Slot) -> Acted + Send>),
+    /// `POST /cache/release`: drops prompt-cache states and idle slot sequences
+    /// owned by `key`, and marks any busy slot of `key` for deferred release.
+    Release {
+        key: String,
+        tx: mpsc::Sender<Result<Value, EngineError>>,
+    },
+}
+
+/// A slot action run on the engine thread: `kind` on the reserved slot
 /// (selected first for one slot), whose `reply` is sent once the slots are
 /// released, and the engine error it met, if any, which is fatal.
 pub(crate) struct Action {
-    pub run: Box<dyn FnOnce(&mut Slot) -> Acted + Send>,
+    pub kind: ActionKind,
     /// It drops its slot's state and reads none ([`Slot::erase`]): when the
     /// slots take turns and the engine holds another slot's state, it runs
     /// where its slot's state lies and the engine stays as it is.
     pub drops: bool,
+}
+
+impl Action {
+    pub(crate) fn new(run: Box<dyn FnOnce(&mut Slot) -> Acted + Send>, drops: bool) -> Action {
+        Action {
+            kind: ActionKind::Run(run),
+            drops,
+        }
+    }
+
+    pub(crate) fn release(key: String, tx: mpsc::Sender<Result<Value, EngineError>>) -> Action {
+        Action {
+            kind: ActionKind::Release { key, tx },
+            drops: false,
+        }
+    }
 }
 
 pub(crate) struct Acted {
@@ -848,8 +886,8 @@ fn note_seq_expired(sh: &Shared, slot: usize, n: usize, ttl: Duration) {
 /// `erase` slot action runs, once the board has reserved the slot.
 fn expire_action(sh: &Arc<Shared>, slot: usize, ttl: Duration) -> Action {
     let sh = Arc::clone(sh);
-    Action {
-        run: Box::new(move |s: &mut Slot| match s.erase() {
+    Action::new(
+        Box::new(move |s: &mut Slot| match s.erase() {
             Ok(n) => {
                 note_seq_expired(&sh, slot, n, ttl);
                 Acted {
@@ -864,8 +902,8 @@ fn expire_action(sh: &Arc<Shared>, slot: usize, ttl: Duration) -> Action {
                 more: None,
             },
         }),
-        drops: true,
-    }
+        true,
+    )
 }
 
 /// What the server states before its engine thread runs, so a read right
@@ -1521,6 +1559,10 @@ impl Worker {
     /// `off`: the action drops its slot's state while the engine holds
     /// another's ([`Action::drops`]); the slot is selected off the engine.
     fn act(&mut self, what: Reserve, a: Action, off: bool) -> Result<(), Dead> {
+        let run = match a.kind {
+            ActionKind::Run(run) => run,
+            ActionKind::Release { key, tx } => return self.release_action(key, tx),
+        };
         if let Reserve::One(i) = what
             && let Err(e) = if off {
                 self.slot.select_off(i)
@@ -1532,8 +1574,123 @@ impl Worker {
             return Err(self.end(f));
         }
         self.slot.pace = self.pace();
-        let acted = (a.run)(&mut self.slot);
+        let acted = run(&mut self.slot);
         self.settle(what, acted)
+    }
+
+    /// `POST /cache/release` on the engine thread (`Reserve::Cache`): drops
+    /// unpinned prompt-cache states claimed only by `key` ("claims + one
+    /// trunk"), erases idle slots whose last writer carries `key` (taking the
+    /// same `Slot::erase` reset path that `--kv-giveback reset` hooks), and
+    /// marks any busy slot owned by `key` for deferred release when it frees.
+    fn release_action(
+        &mut self,
+        key: String,
+        tx: mpsc::Sender<Result<Value, EngineError>>,
+    ) -> Result<(), Dead> {
+        let dropped = match self.slot.release_prompt_cache(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                let f = self.fail(&e);
+                let _ = tx.send(Err(e));
+                return Err(self.end(f));
+            }
+        };
+        let released_states = dropped.len();
+        let freed_host_bytes: u64 = dropped.iter().map(|d| d.bytes).sum();
+        let mut released_slots: usize = 0;
+        let mut freed_positions: usize = 0;
+        let mut pending: usize = 0;
+        let gave_before = self.slot.engine.gave_back_bytes();
+
+        let free: Vec<bool> = {
+            let b = relock(&self.sh.board);
+            b.slots().iter().map(|s| s.state == Use::Free).collect()
+        };
+        let mut erased_slots: Vec<usize> = Vec::new();
+        for (i, &is_free) in free.iter().enumerate() {
+            if self.slot.slot_key(i) != Some(key.as_str()) {
+                continue;
+            }
+            if !is_free {
+                self.slot.set_pending_release(i, key.clone());
+                pending += 1;
+                continue;
+            }
+            let erased = self.erase_released_slot(i);
+            match erased {
+                Ok(n) => {
+                    if let Some(idle) = &mut self.idle {
+                        idle.dropped(i);
+                    }
+                    erased_slots.push(i);
+                    if n > 0 {
+                        released_slots += 1;
+                        freed_positions += n;
+                    }
+                }
+                Err(e) => {
+                    let f = self.fail(&e);
+                    let _ = tx.send(Err(e));
+                    return Err(self.end(f));
+                }
+            }
+        }
+        let gave_back = self
+            .slot
+            .engine
+            .gave_back_bytes()
+            .map(|after| after.saturating_sub(gave_before.unwrap_or(0)));
+        {
+            let mut b = relock(&self.sh.board);
+            for i in erased_slots {
+                self.show_held(&mut b, i);
+            }
+            Worker::watch(&mut self.seen, |i| self.slot.held_of(i).len(), &b);
+        }
+        {
+            let mut s = relock(&self.sh.stats);
+            s.n_cache_releases_total += 1;
+            s.n_cache_released_states_total += released_states as u64;
+            s.n_cache_released_bytes_total += freed_host_bytes;
+            s.n_slot_released_total += released_slots as u64;
+            s.n_slot_positions_released_total += freed_positions as u64;
+        }
+        self.publish_waits();
+        let _ = tx.send(Ok(serde_json::json!({
+            "released": {
+                "states": released_states,
+                "slots": released_slots,
+            },
+            "freed": {
+                "host_bytes": freed_host_bytes,
+                "slot_positions": freed_positions,
+            },
+            "gave_back": gave_back,
+            "pending": pending,
+        })));
+        Ok(())
+    }
+
+    /// Erases slot `i` for a session cache release, preserving one unclaimed
+    /// trunk in the prompt cache first if none covers its prefix yet. Under
+    /// turns, a slot parked off the engine is cleared without calling
+    /// `select_slot` over a running turn.
+    fn erase_released_slot(&mut self, i: usize) -> Result<usize, EngineError> {
+        if let Some(turns) = &mut self.turns
+            && turns.on != i
+        {
+            if let Some(state) = turns.table.state_of(i) {
+                self.slot.save_parked_trunk_if_needed(i, state);
+            }
+            turns.table.take(i);
+            relock(&self.sh.stats).parked_bytes = turns.table.bytes();
+            return Ok(self.slot.clear_parked(i));
+        }
+        self.slot
+            .select(i)
+            .and_then(|()| self.slot.save_trunk_if_needed(i))
+            .and_then(|()| self.slot.erase())
     }
 
     /// What an action's run left: its engine failure (fatal, the answer sent first), its next piece
@@ -2107,17 +2264,64 @@ impl Worker {
         };
         let stop = r.as_ref().ok().map(|o| o.stop);
         self.book(&a, ending, stop);
-        // An engine failure leaves no state to save; any other end leaves the
-        // slot holding what it fed.
-        if self.turns.is_none() && !matches!(r, Err(GenError::Engine(_))) {
+        // If `POST /cache/release` marked this slot while it was busy running
+        // a request for the same key, erase it now before releasing the slot
+        // and sending the final event.
+        let mut deferred_erased = false;
+        let deferred_key = if !matches!(r, Err(GenError::Engine(_))) {
+            self.slot
+                .take_pending_release(a.slot)
+                .filter(|k| self.slot.slot_key(a.slot) == Some(k.as_str()))
+        } else {
+            None
+        };
+        if let Some(key) = deferred_key {
+            match self.erase_released_slot(a.slot) {
+                Ok(n) => {
+                    deferred_erased = true;
+                    if let Some(idle) = &mut self.idle {
+                        idle.dropped(a.slot);
+                    }
+                    if n > 0 {
+                        let mut s = relock(&self.sh.stats);
+                        s.n_slot_released_total += 1;
+                        s.n_slot_positions_released_total += n as u64;
+                    }
+                    match self.slot.release_prompt_cache(&key) {
+                        Ok(dropped) if !dropped.is_empty() => {
+                            let bytes: u64 = dropped.iter().map(|d| d.bytes).sum();
+                            let mut s = relock(&self.sh.stats);
+                            s.n_cache_released_states_total += dropped.len() as u64;
+                            s.n_cache_released_bytes_total += bytes;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let f = self.fail(&e);
+                            self.end(f);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let f = self.fail(&e);
+                    self.end(f);
+                }
+            }
+        }
+        // An engine failure leaves no state to save; a deferred release already
+        // erased the slot (preserving a trunk if none existed).
+        if !deferred_erased && self.turns.is_none() && !matches!(r, Err(GenError::Engine(_))) {
             self.ended.push(a.slot);
         }
         {
             let mut b = relock(&self.sh.board);
             let v = b.view_mut(a.slot);
-            v.n_past = t.n_past;
+            v.n_past = if deferred_erased { 0 } else { t.n_past };
             v.n_decoded = t.predicted_n;
-            v.draft_why = t.draft_state;
+            v.draft_why = if deferred_erased {
+                self.slot.draft_off_of(a.slot)
+            } else {
+                t.draft_state
+            };
             if let Ok(o) = &r {
                 v.stopped_eos = o.stop == StopKind::Eos;
                 v.stopped_word = o.stop == StopKind::Word;
@@ -2721,14 +2925,14 @@ mod tests {
         assert!(sh.record_fatal(failure("second")).is_none());
         sh.end_on(first);
         assert_eq!(relock(&sh.fatal).as_deref(), Some("first"));
-        let action = Action {
-            run: Box::new(|_: &mut Slot| Acted {
+        let action = Action::new(
+            Box::new(|_: &mut Slot| Acted {
                 failure: None,
                 reply: Box::new(|| {}),
                 more: None,
             }),
-            drops: false,
-        };
+            false,
+        );
         assert_eq!(
             relock(&sh.board).reserve(Reserve::All, action).err(),
             Some(Refusal::Dead("first".to_owned()))
@@ -3116,7 +3320,10 @@ mod tests {
         pass(&mut board, base + TTL + TTL);
         assert!(board.take_actions().is_empty(), "reserved once");
         assert_eq!(resets.load(Ordering::SeqCst), 0, "nothing ran yet");
-        let acted = (action.run)(&mut slot);
+        let acted = match action.kind {
+            super::ActionKind::Run(run) => run(&mut slot),
+            super::ActionKind::Release { .. } => panic!("expire action is Run"),
+        };
         assert!(acted.failure.is_none());
         assert_eq!(resets.load(Ordering::SeqCst), 1, "the reset ran once");
         assert_eq!(relock(&sh.stats).n_seq_expired_total, 1);
@@ -3422,16 +3629,16 @@ mod tests {
                 relock(&w.sh.board).view_mut(i).n_past = 4;
             }
             let (tx, rx) = mpsc::channel();
-            let action = Action {
-                run: Box::new(move |_: &mut Slot| Acted {
+            let action = Action::new(
+                Box::new(move |_: &mut Slot| Acted {
                     failure: None,
                     reply: Box::new(move || {
                         let _ = tx.send(());
                     }),
                     more: None,
                 }),
-                drops: true,
-            };
+                true,
+            );
             relock(&w.sh.board)
                 .reserve(Reserve::All, action)
                 .expect("free");
@@ -3537,6 +3744,7 @@ mod tests {
             return_progress: false,
             include_usage: false,
             cache_prompt: false,
+            cache_key: None,
             reasoning_budget: None,
             reasoning_loop: false,
             think_entry: ThinkEntry::Closed,
