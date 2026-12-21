@@ -733,6 +733,8 @@ dependencies = [
  "bloomery-os",
  "bloomery-refset",
  "bloomery-safetensors",
+ "bloomery-threads",
+ "matrixmultiply",
  "png",
  "serde_json",
  "sha2",

@@ -244,3 +244,131 @@ pub fn open(
         }),
     }
 }
+
+#[cfg(test)]
+mod cpu_parity_tests {
+    use super::*;
+    use std::time::Instant;
+    use vision::Rgb8;
+
+    fn synthetic_rgb(w: usize, h: usize) -> Rgb8 {
+        let mut data = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                data.push(((x * 255) / w.max(1)) as u8);
+                data.push(((y * 255) / h.max(1)) as u8);
+                data.push((((x + y) * 127) / (w + h).max(1)) as u8);
+            }
+        }
+        Rgb8 {
+            width: w,
+            height: h,
+            data,
+        }
+    }
+
+    fn cosine_and_max_diff(a: &[u16], b: &[u16]) -> (f64, f32) {
+        assert_eq!(a.len(), b.len(), "output lengths differ");
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        let mut max_diff = 0.0f32;
+        for (&x, &y) in a.iter().zip(b) {
+            let (fx, fy) = (bf16_f32(x), bf16_f32(y));
+            dot += f64::from(fx) * f64::from(fy);
+            na += f64::from(fx) * f64::from(fx);
+            nb += f64::from(fy) * f64::from(fy);
+            max_diff = max_diff.max((fx - fy).abs());
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        (cos, max_diff)
+    }
+
+    /// Compare GPU and pure-Rust CPU vision towers on any mmproj file given by `BLOOMERY_MMPROJ`.
+    #[test]
+    #[ignore = "needs CUDA card and BLOOMERY_MMPROJ path"]
+    fn hw_cpu_matches_gpu_mmproj() {
+        let path = std::env::var("BLOOMERY_MMPROJ").expect("set BLOOMERY_MMPROJ=/path/to/mmproj");
+        let file = Gguf::open(&path).expect("open mmproj");
+        let kind = vision::arch::projector_type(&file).expect("projector_type");
+        let limits = TokenLimits::new(8, 256).expect("limits");
+        let (_card, media) = vision::arch::open(&file, limits).expect("vision::arch::open");
+        let rgb = synthetic_rgb(224, 224);
+        let prep = media.prepare(&rgb).expect("prepare");
+        let patches = prep.input.grid().expect("single grid");
+
+        let (ctx, stream) = bloomery_gpu::capsync::fresh_stream(0).expect("gpu");
+        let mut gpu_tower = open(&ctx, &stream, &file, limits).expect("gpu tower load");
+        let t_gpu = Instant::now();
+        let gpu_out = {
+            let gpu_enc = gpu_tower.encode(patches).expect("gpu encode");
+            bloomery_gpu::to_host(&stream, gpu_enc.rows.buf()).expect("gpu readback")
+        };
+        let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
+
+        // 1-ULP BF16 sensitivity control: flip 1 LSB in 1 of every 16 input patch values and
+        // measure how much the GPU network itself moves across its 24–30 BF16 layers. Towers that
+        // restrict inputs to exact normalized RGB bytes (e.g. `gemma4v`) skip the synthetic flip.
+        let mut perturbed = patches.clone();
+        for (i, b) in perturbed.bf16.iter_mut().enumerate() {
+            if i % 16 == 0 {
+                *b ^= 1;
+            }
+        }
+        let sens = match gpu_tower.encode(&perturbed) {
+            Ok(pert_enc) => {
+                let pert_out = bloomery_gpu::to_host(&stream, pert_enc.rows.buf())
+                    .expect("gpu perturbed readback");
+                Some(cosine_and_max_diff(&gpu_out, &pert_out))
+            }
+            Err(_) => None,
+        };
+
+        let mut cpu_tower: Box<dyn vision::cpu::HostTower> = match kind {
+            qwen3vl_host::PROJECTOR_TYPE => {
+                Box::new(vision::cpu::qwen3vl::Encoder::load(&file, limits).expect("cpu qwen3vl"))
+            }
+            pixtral_host::PROJECTOR_TYPE => {
+                Box::new(vision::cpu::pixtral::Encoder::load(&file, limits).expect("cpu pixtral"))
+            }
+            glm5v_host::PROJECTOR_TYPE => {
+                Box::new(vision::cpu::glm5v::Encoder::load(&file, limits.max()).expect("cpu glm5v"))
+            }
+            deepseek41v::PROJECTOR_TYPE => {
+                Box::new(vision::cpu::deepseek41v::Encoder::load(&file).expect("cpu ds41v"))
+            }
+            hy4v_host::PROJECTOR_TYPE => {
+                Box::new(vision::cpu::hy4v::Encoder::load(&file, limits).expect("cpu hy4v"))
+            }
+            inkling2v_host::PROJECTOR_TYPE => Box::new(
+                vision::cpu::inkling2v::Encoder::load(&file, limits).expect("cpu inkling2v"),
+            ),
+            vision::arch::gemma4v::PROJECTOR_TYPE => {
+                Box::new(vision::cpu::gemma4v::Encoder::load(&file, limits).expect("cpu gemma4v"))
+            }
+            other => panic!("unsupported projector in parity test: {other}"),
+        };
+        let t_cpu = Instant::now();
+        let cpu_out = cpu_tower.encode(patches).expect("cpu encode");
+        let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1e3;
+
+        let (cos, max_diff) = cosine_and_max_diff(&gpu_out, &cpu_out);
+        let sens_note = match sens {
+            Some((sc, sm)) => format!(" (1-ULP GPU control: cos={sc:.6} max_diff={sm:.5})"),
+            None => String::new(),
+        };
+        eprintln!(
+            "CPU vs GPU parity [{kind}] ({}x{} patches, {} vals): cos={cos:.6} max_diff={max_diff:.5}\
+             {sens_note} gpu={gpu_ms:.1}ms cpu={cpu_ms:.1}ms",
+            patches.n_vit_h,
+            patches.n_vit_w,
+            cpu_out.len()
+        );
+        // Must beat 0.999 directly OR stay within 4x the network's own 1-ULP BF16 sensitivity
+        // (matching `gate_glm5v_tower` / `gate_mistral5_vision`'s sensitivity-scaled band).
+        let dist = 1.0 - cos;
+        let sens_ok = sens.is_some_and(|(sc, _)| dist <= 4.0 * (1.0 - sc).max(1e-6));
+        assert!(
+            cos > 0.999 || sens_ok,
+            "[{kind}] CPU vs GPU drift too large: cos={cos:.6}{sens_note}, max_diff={max_diff}"
+        );
+    }
+}

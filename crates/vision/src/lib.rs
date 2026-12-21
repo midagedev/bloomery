@@ -17,6 +17,9 @@
 //!   one prepare.
 //! * [`video`] — the one planner of a video clip: a model's [`video::VideoRule`] and sizer in, the
 //!   frames, groups, sizes and stamp times out.
+//! * [`cpu`] — pure-Rust host vision towers (`qwen3vl_merger`, `pixtral`, `glm5v`, `deepseek41v`)
+//!   that run image encoding on the CPU using zero GPU VRAM when `--no-mmproj-offload` is set or
+//!   when keeping the tower on the card would shrink `--ctx`, evict experts, or overflow VRAM.
 //! * [`arch`] — per projector type, the names and hyperparameters of the encoder file (the mmproj
 //!   GGUF), each read once and refused by name when this crate does not run it, and what the
 //!   projector's own image rule needs: V4.1's resize plan and span layout (`deepseek41v::grid`,
@@ -31,6 +34,7 @@
 //! The reference of `qwen3vl_merger` (Clef Flash) is llama.cpp's mtmd preprocessing.
 
 pub mod arch;
+pub mod cpu;
 pub mod image;
 pub mod media;
 pub mod mrope;
