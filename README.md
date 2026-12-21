@@ -14,11 +14,11 @@
   <b>English</b> · <a href="README.ko.md">한국어</a>
   &nbsp;|&nbsp;
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#status-0411">Benchmarks</a> ·
+  <a href="#status-0412">Benchmarks</a> ·
   <a href="#models">Models</a> ·
   <a href="#install">Install</a> ·
   <a href="#docs">Docs</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.11">v0.4.11</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.12">v0.4.12</a>
 </p>
 
 ---
@@ -71,12 +71,13 @@ bloomery-serve --recommend --json
 
 ---
 
-## Status (0.4.11)
+## Status (0.4.12)
 
-**What's new in [v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11) + `main`:**
-- **Engine-wide Hadamard-rotated KV cache quantization (`main`, RTX 5090):** Self-inverse randomized FWHT (`H_128`/`H_256`/`H_512`) + `--cache-type-k`/`-ctk` & `--cache-type-v`/`-ctv` (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`) across **Glimmer 1.5**, **Flint / K-EXAONE**, **Ergo**, **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash**, and **Qwen3 / 3.5 / 3.6 / 3.8 / Qwen4** (including QSA sparse + MTP38 + `--cache-ram`). On RTX 5090: `Qwen4-35B-A3B` 4×256K (1M) KV drops `20.80 → 8.05 GB` (`q8_0/hq4`, **374.6–397.6 tok/s**), `5.37 GB` (`hq4`, **−74.2 %**), `4.03 GB` (`hq3`, **−80.6 %**); `GLM-5.3-Flash` 128K gains **+71–78 GPU experts** (`25.6–26.5 → 26.6–28.2 tok/s` `hq4_1`/`hq3`); `DeepSeek-V4.1-Flash` holds **40.8 / 53.9 tok/s** (`hq4`) and **508.7 tok/s** prefill (`hq3`), all 4/4 exact recall ([details](docs/numbers.md#hadamard-rotated-kv-cache-quantization-rtx-5090-32-gb)).
-- **Muse Glimmer 1.5 30B DFlash-2 kernel fusion (RTX 5090 & DGX Spark):** Fused `gated_join_rms_bf16` (vectorized `F32x4`), `attn_out_gate_sigmoid_bf16`, row-major `nvfp4_w4a16_rm` / `q4k_w4a16_rm`, fused `gate_up_act_bf16`, group-split FP32-scale `q4k_w4a16`, and zero-`i2f` coalesced `q8_0_w8a16` (all 0 PTX spills) — lifting RTX 5090 NVFP4 mean from `242.0` to **260.8 tok/s** (**+7.8 %**, **+9.4 %** over `muse-inference` 238.5; agentic **302.9**), Q4_K + NVFP4 from `162.0` to **231.3 tok/s** (**+42.7 %**), Q4_K + Q8_0 GGUF from `145.1` to **222.0 tok/s** (**+53.0 %**), and DGX Spark GB10 NVFP4 DFlash-2 to **43.6 tok/s** mean (**53.8** code, **3.06×** plain).
-- **Nemotron Cascade 3 30B-A3B decode acceleration (bit-exact):** `mamba2_step` hoisted state loads + single-thread fence/ticket, 2-warp `q5_0`/`q8_0` GEMV, fused QKV trio/pair, fused residual-add / `relu_sqr` / `weighted_sum_add2`, Prequant column-0 reuse, and router-first concurrent branch fork — lifting RTX 5090 plain `Q4_K_M` from `376.0` to **431.1 tok/s** (**+14.7 %** vs 0.4.10, **+14.0 %** vs `llama.cpp` 378.3) and dense8 from `343.6` to **387.8 tok/s** (**+12.9 %** vs 0.4.10, **+15.7 %** vs `llama.cpp` 335.0), and DGX Spark GB10 dense8 to **64.1 tok/s** (**+2.4 %**, 100 % bit-exact).
+**What's new in [v0.4.12](https://github.com/midagedev/bloomery/releases/tag/v0.4.12):**
+- **Engine-wide Hadamard-rotated KV cache quantization (RTX 5090):** Self-inverse randomized FWHT (`H_128`/`H_256`/`H_512`) + `--cache-type-k`/`-ctk` & `--cache-type-v`/`-ctv` (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`) across **Glimmer 1.5**, **Flint / K-EXAONE**, **Ergo**, **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash**, and **Qwen3 / 3.5 / 3.6 / 3.8 / Qwen4** (including QSA sparse + MTP38 + `--cache-ram`). On RTX 5090: `Qwen4-35B-A3B` 4×256K (1M) KV drops `20.80 → 8.05 GB` (`q8_0/hq4`, **374.6–397.6 tok/s**), `5.37 GB` (`hq4`, **−74.2 %**), `4.03 GB` (`hq3`, **−80.6 %**); `GLM-5.3-Flash` 128K gains **+71–78 GPU experts** (`25.6–26.5 → 26.6–28.2 tok/s` `hq4_1`/`hq3`); `DeepSeek-V4.1-Flash` holds **40.8 / 53.9 tok/s** (`hq4`) and **508.7 tok/s** prefill (`hq3`), all 4/4 exact recall ([details](docs/numbers.md#hadamard-rotated-kv-cache-quantization-rtx-5090-32-gb)).
+- **Multi-slot concurrency across every CUDA seat & on-demand vision offloading:** Resident multi-slot serving (`--parallel N|auto`, `--slot-ctx S`) now spans all 19 CUDA seats — adding **Muse Glimmer 1.5**, **Nemotron / Cascade-3**, **Mistral 5**, **Inkling 2**, **Ergo**, **Solar-Open2**, **Muse Spark**, **Ernie 5.5**, **Kimi K3**, and **Raon 1** — alongside automatic on-demand vision-tower offloading (`--vision-offload auto|gpu|cpu`).
+- **Session cache release for coding agents (`cache_release: 1`, `POST /cache/release`):** Generation routes (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/completion`, `/v1/completions`) accept a per-session `"cache_key"` without altering prompt tokens or outputs; `POST /cache/release` drops that session's prompt-cache states (keeping one unclaimed shared-prefix trunk), erases its idle slots through `--kv-giveback reset`, defers busy slots without blocking, and exports Prometheus release counters on `/metrics` ([`docs/serving.md`](docs/serving.md#6-the-prompt-cache-and-named-caches)).
+- **Inkling 2 Mini split residency & MXFP8 host kernels + Qwen4-35B-A3B `Q5_0` PLE / K-quant shared down (PR #1407, PR #1409 by [@arkady-emelyanov](https://github.com/arkady-emelyanov)):** AVX2 `qdot::mxfp8` host kernels (measured `tile_units`), looped-trunk residency placement for Inkling 2 Mini, and `Q5_0` PLE / K-quant shared-down loading for `Qwen4-35B-A3B`.
 
 ### Headline Benchmarks
 
@@ -134,7 +135,7 @@ bloomery-quantize --help   # see docs/quantize.md
 
 ## Install
 
-Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.12](https://github.com/midagedev/bloomery/releases/tag/v0.4.12)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended | Guide |
 |---|---|---|---|
@@ -152,7 +153,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (RTX 50 / Blackwell users should pick the sm120a archive)
-tar -xzf bloomery-0.4.11-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.11-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.12-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.12-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
@@ -170,7 +171,7 @@ bin\bloomery-serve.exe --recommend --json
 ## Good to Know
 
 - **GPUs supported:** NVIDIA (`sm_86+`, driver R580+ / CUDA 13) and Apple Silicon Metal (macOS 26.2+). AMD GPUs are not supported yet.
-- **Multi-slot concurrency:** `qwen38`, `qwen3`, `glm`, `ds41`, and `mimo2` batch parallel slots; single-sequence families currently run `--parallel 1` (check `bloomery-serve --support` or [`docs/serving.md` §12](docs/serving.md#12-limits)).
+- **Multi-slot concurrency:** All 19 CUDA seats support resident multi-slot serving (`--parallel N|auto`, `--slot-ctx S`); see `bloomery-serve --support` or [`docs/serving.md` §12](docs/serving.md#12-limits) for per-seat batching and prompt-cache details.
 - **NVMe paging:** Models exceeding host RAM are bounded by NVMe read throughput; dual-NVMe mirrored shards recover +32–49 % decode ([`docs/numbers.md`](docs/numbers.md#dual-nvme-mirrored-shards-0313-rtx-a6000--rtx-3090)).
 
 ---
@@ -186,6 +187,6 @@ bin\bloomery-serve.exe --recommend --json
 
 ## Contributing & License
 
-Issues and PRs are welcome in English or Korean ([`CONTRIBUTING.md`](CONTRIBUTING.md) · [한국어](CONTRIBUTING.ko.md) · [`good first issue`](https://github.com/midagedev/bloomery/labels/good%20first%20issue) · [Discussions](https://github.com/midagedev/bloomery/discussions)). Thanks to [@juliankang4](https://github.com/juliankang4), [@Burntgogi](https://github.com/Burntgogi), [@avlp12](https://github.com/avlp12), and every contributor who filed benchmarks and bug reports.
+Issues and PRs are welcome in English or Korean ([`CONTRIBUTING.md`](CONTRIBUTING.md) · [한국어](CONTRIBUTING.ko.md) · [`good first issue`](https://github.com/midagedev/bloomery/labels/good%20first%20issue) · [Discussions](https://github.com/midagedev/bloomery/discussions)). Thanks to [@juliankang4](https://github.com/juliankang4), [@Burntgogi](https://github.com/Burntgogi), [@avlp12](https://github.com/avlp12), [@arkady-emelyanov](https://github.com/arkady-emelyanov), and every contributor who filed benchmarks and bug reports.
 
 Numerically verified against [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) and ggml; CUDA kernels compile with [cuda-oxide](https://github.com/NVIDIA/cuda-rust) (Apache-2.0). Licensed under **MIT** ([`LICENSE`](LICENSE) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).

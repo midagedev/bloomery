@@ -14,11 +14,11 @@
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
   <a href="#빠른-시작">빠른 시작</a> ·
-  <a href="#현황-및-벤치마크-0411">벤치마크</a> ·
+  <a href="#현황-및-벤치마크-0412">벤치마크</a> ·
   <a href="#지원-모델">지원 모델</a> ·
   <a href="#설치">설치</a> ·
   <a href="#문서">문서</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.11">v0.4.11</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.12">v0.4.12</a>
 </p>
 
 ---
@@ -71,12 +71,13 @@ bloomery-serve --recommend --json
 
 ---
 
-## 현황 및 벤치마크 (0.4.11)
+## 현황 및 벤치마크 (0.4.12)
 
-**[v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11) + `main` 주요 변경:**
-- **엔진 전반 Hadamard 회전 KV 캐시 양자화 (`main`, RTX 5090):** 자가역 랜덤 FWHT(`H_128`/`H_256`/`H_512`) 기반 `--cache-type-k`/`-ctk` · `--cache-type-v`/`-ctv` (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`)를 **Glimmer 1.5**, **Flint / K-EXAONE**, **Ergo**, **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash**, **Qwen3 / 3.5 / 3.6 / 3.8 / Qwen4**(QSA 희소 어텐션·MTP38·`--cache-ram` 포함)로 확장했습니다. RTX 5090 실측 기준 `Qwen4-35B-A3B` 4×256K(1M) KV가 `20.80 → 8.05 GB`(`q8_0/hq4`, **374.6–397.6 tok/s**), `5.37 GB`(`hq4`, **−74.2 %**), `4.03 GB`(`hq3`, **−80.6 %**)로 줄었고, `GLM-5.3-Flash` 128K는 **GPU 전문가 +71–78개 추가 상주**로 `f16`(25.6–26.5) 대비 **`hq4_1`/`hq3` 26.6–28.2 tok/s**, `DeepSeek-V4.1-Flash`는 `hq4` **40.8 / 53.9 tok/s** · `hq3` 프리필 **508.7 tok/s**(전 모델 4/4 정확 리콜, [상세 표](docs/numbers.md#hadamard-rotated-kv-cache-quantization-rtx-5090-32-gb))를 기록했습니다.
-- **Muse Glimmer 1.5 30B DFlash-2 커널 융합 및 가속 (RTX 5090 & DGX Spark):** 벡터화 `gated_join_rms_bf16`, `attn_out_gate_sigmoid_bf16`, row-major `nvfp4_w4a16_rm` / `q4k_w4a16_rm`, 융합 `gate_up_act_bf16`, 그룹 분할 FP32 스케일 `q4k_w4a16`, 제로 `i2f` 코얼레스 `q8_0_w8a16` 커널(전원 PTX 스필 0)을 적용해 RTX 5090 NVFP4 평균 `242.0` → **260.8 tok/s**(**+7.8 %**, `muse-inference` 238.5 대비 **+9.4 %**, Agentic **302.9**), Q4_K + NVFP4 `162.0` → **231.3 tok/s**(**+42.7 %**), Q4_K + Q8_0 GGUF `145.1` → **222.0 tok/s**(**+53.0 %**), DGX Spark GB10 NVFP4 DFlash-2 평균 **43.6 tok/s**(Code **53.8**, 일반 대비 **3.06배**)를 달성했습니다.
-- **Nemotron Cascade 3 30B-A3B 디코드 가속 (비트 일치):** `mamba2_step` 상태 로드 호이스팅 및 단일 스레드 펜스·티켓, 2-warp `q5_0`/`q8_0` GEMV, QKV trio/pair 융합, 잔차 합·`relu_sqr`·`weighted_sum_add2` 융합, Prequant col-0 재사용, 라우터 선행 병렬 분기 적용 — RTX 5090 일반 `Q4_K_M` `376.0` → **431.1 tok/s**(`0.4.10` 대비 **+14.7 %**, `llama.cpp` 378.3 대비 **+14.0 %**), dense8 `343.6` → **387.8 tok/s**(`0.4.10` 대비 **+12.9 %**, `llama.cpp` 335.0 대비 **+15.7 %**), DGX Spark GB10 dense8 **64.1 tok/s**(**+2.4 %**, 100 % 비트 일치).
+**[v0.4.12](https://github.com/midagedev/bloomery/releases/tag/v0.4.12) 주요 변경:**
+- **엔진 전반 Hadamard 회전 KV 캐시 양자화 (RTX 5090):** 자가역 랜덤 FWHT(`H_128`/`H_256`/`H_512`) 기반 `--cache-type-k`/`-ctk` · `--cache-type-v`/`-ctv` (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`)를 **Glimmer 1.5**, **Flint / K-EXAONE**, **Ergo**, **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash**, **Qwen3 / 3.5 / 3.6 / 3.8 / Qwen4**(QSA 희소 어텐션·MTP38·`--cache-ram` 포함)로 확장했습니다. RTX 5090 실측 기준 `Qwen4-35B-A3B` 4×256K(1M) KV가 `20.80 → 8.05 GB`(`q8_0/hq4`, **374.6–397.6 tok/s**), `5.37 GB`(`hq4`, **−74.2 %**), `4.03 GB`(`hq3`, **−80.6 %**)로 줄었고, `GLM-5.3-Flash` 128K는 **GPU 전문가 +71–78개 추가 상주**로 `f16`(25.6–26.5) 대비 **`hq4_1`/`hq3` 26.6–28.2 tok/s**, `DeepSeek-V4.1-Flash`는 `hq4` **40.8 / 53.9 tok/s** · `hq3` 프리필 **508.7 tok/s**(전 모델 4/4 정확 리콜, [상세 표](docs/numbers.md#hadamard-rotated-kv-cache-quantization-rtx-5090-32-gb))를 기록했습니다.
+- **전 CUDA 시트 멀티 슬롯 동시 서빙 & 온디맨드 비전 오프로딩:** 상주 멀티 슬롯(`--parallel N|auto`, `--slot-ctx S`)을 **Muse Glimmer 1.5**, **Nemotron / Cascade-3**, **Mistral 5**, **Inkling 2**, **Ergo**, **Solar-Open2**, **Muse Spark**, **Ernie 5.5**, **Kimi K3**, **Raon 1**까지 확장해 19개 전체 CUDA 시트에서 지원하며, 비전 타워 자동 온디맨드 오프로딩(`--vision-offload auto|gpu|cpu`)을 추가했습니다.
+- **코딩 에이전트용 세션 캐시 해제 (`cache_release: 1`, `POST /cache/release`):** 생성 경로(`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/completion`, `/v1/completions`)에서 출력·토큰에 영향을 주지 않는 세션별 `"cache_key"`를 받고, 세션 종료 시 `POST /cache/release`로 공유 프리픽스 트렁크 1개를 보존하면서 해당 세션 상태만 회수하고 유휴 슬롯을 `--kv-giveback reset` 경로로 초기화(바쁜 슬롯은 대기 없이 지연 해제)하며 `/metrics`에 해제 카운터를 기록합니다([`docs/serving.md`](docs/serving.md#6-the-prompt-cache-and-named-caches)).
+- **Inkling 2 Mini 분할 상주·MXFP8 호스트 커널 & Qwen4-35B-A3B `Q5_0` PLE / K-양자화 shared down ([@arkady-emelyanov](https://github.com/arkady-emelyanov) PR #1407, #1409):** AVX2 `qdot::mxfp8` 호스트 커널(실측 `tile_units` 반영), Inkling 2 Mini 루프 트렁크 상주 배치, `Qwen4-35B-A3B` `Q5_0` PLE 및 K-양자화 shared down 로드를 병합·보강했습니다.
 
 ### 대표 벤치마크
 
@@ -134,7 +135,7 @@ bloomery-quantize --help   # docs/quantize.md 참고
 
 ## 설치
 
-미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.12](https://github.com/midagedev/bloomery/releases/tag/v0.4.12))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 | 가이드 |
 |---|---|---|---|
@@ -152,7 +153,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 권장)
-tar -xzf bloomery-0.4.11-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.11-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.12-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.12-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
@@ -170,7 +171,7 @@ bin\bloomery-serve.exe --recommend --json
 ## 알아두면 좋은 제한사항
 
 - **지원 GPU:** NVIDIA(`sm_86+`, 드라이버 R580+ / CUDA 13)와 Apple Silicon Metal(macOS 26.2+)만 지원하며 AMD GPU는 미지원입니다.
-- **동시 슬롯:** `qwen38`, `qwen3`, `glm`, `ds41`, `mimo2`는 멀티 슬롯 배칭을 지원하고, 일부 단일 시퀀스 모델은 현재 `--parallel 1`로 동작합니다(`bloomery-serve --support` 또는 [`docs/serving.md` §12](docs/serving.md#12-limits) 참고).
+- **동시 슬롯:** 19개 전체 CUDA 시트에서 상주 멀티 슬롯(`--parallel N|auto`, `--slot-ctx S`)을 지원합니다(시트별 배칭·프롬프트 캐시 지원 여부는 `bloomery-serve --support` 또는 [`docs/serving.md` §12](docs/serving.md#12-limits) 참고).
 - **NVMe 페이징:** 호스트 RAM을 넘는 모델은 NVMe 읽기 속도가 병목이며, 듀얼 NVMe 미러링 시 decode +32–49 %를 회복합니다([`docs/numbers.md`](docs/numbers.md#dual-nvme-mirrored-shards-0313-rtx-a6000--rtx-3090)).
 
 ---
@@ -186,6 +187,6 @@ bin\bloomery-serve.exe --recommend --json
 
 ## 기여 및 라이선스
 
-한국어·영어 모두 이슈와 PR을 환영합니다([`CONTRIBUTING.ko.md`](CONTRIBUTING.ko.md) · [English](CONTRIBUTING.md) · [`good first issue`](https://github.com/midagedev/bloomery/labels/good%20first%20issue) · [Discussions](https://github.com/midagedev/bloomery/discussions)). [@juliankang4](https://github.com/juliankang4), [@Burntgogi](https://github.com/Burntgogi), [@avlp12](https://github.com/avlp12)님을 비롯한 모든 기여자분들께 감사드립니다.
+한국어·영어 모두 이슈와 PR을 환영합니다([`CONTRIBUTING.ko.md`](CONTRIBUTING.ko.md) · [English](CONTRIBUTING.md) · [`good first issue`](https://github.com/midagedev/bloomery/labels/good%20first%20issue) · [Discussions](https://github.com/midagedev/bloomery/discussions)). [@juliankang4](https://github.com/juliankang4), [@Burntgogi](https://github.com/Burntgogi), [@avlp12](https://github.com/avlp12), [@arkady-emelyanov](https://github.com/arkady-emelyanov)님을 비롯한 모든 기여자분들께 감사드립니다.
 
 수치 정확도는 [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) 및 ggml 기준으로 검증하며, CUDA 커널은 [cuda-oxide](https://github.com/NVIDIA/cuda-rust)(Apache-2.0)로 컴파일합니다. 라이선스는 **MIT**([`LICENSE`](LICENSE) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md))입니다.

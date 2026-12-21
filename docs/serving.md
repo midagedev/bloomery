@@ -717,6 +717,27 @@ so; with keys the key's scope is the gate and the peer does not matter. `GET /ca
 The loopback rule reads the TCP peer, nothing else: behind a reverse proxy on the same host every peer is loopback, so
 it lets through whatever the proxy forwards. Set a key there.
 
+**Session cache release (`cache_release: 1`, `cache_key`, `POST /cache/release`).** A client running bounded sessions
+(such as a coding agent's one-shot run or closed chat) can tag its requests with a random top-level `"cache_key"`
+(1–128 bytes of `[A-Za-z0-9_-]`) on `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/completion` or
+`/v1/completions` (invalid shapes answer 400 naming `"cache_key"`). `GET /props` advertises `"cache_release": 1`. The
+key alters no prompt token or output; it marks the prompt-cache states and slot sequences the request leaves behind.
+When the session ends, `POST /cache/release` with `{"cache_key": "<token>"}`:
+
+- Removes the key's claim from every unpinned prompt-cache state ("claims + one trunk"): states whose claim set becomes
+  empty drop, except the shortest candidate when no remaining entry covers its shared prefix, which stays as an
+  unclaimed trunk so subsequent sessions still restore the common system + tools head. Pinned/named states and unclaimed
+  states are never dropped.
+- Erases idle slots whose last writer carried the key through `Slot::erase` (taking `--kv-giveback reset` when
+  enabled), and marks any busy slot of that key for deferred release when it finishes — returning 200 immediately with
+  `"pending": K`, never waiting 30 s and never returning 503 for its own busy slot.
+- Is idempotent (an unknown or already-released key answers 200 with zeros):
+  `{"released": {"states": N, "slots": M}, "freed": {"host_bytes": B, "slot_positions": P}, "gave_back": G|null, "pending": K}`.
+- Requires `inference` scope when API keys are set, keeps `cross_origin_write` refusal for foreign `Origin` headers
+  when no key is set, and has no loopback-only restriction. `/metrics` counts releases and freed work via
+  `cache_releases_total`, `prompt_cache_released_states_total`, `prompt_cache_released_bytes_total`,
+  `slot_sequences_released_total`, and `slot_positions_released_total`.
+
 **Fork: a named cache made from a prompt.** A bulk job sends one long prefix (instructions, examples, even example
 images) and many short items after it. `POST /cache/fork` runs the prefix once and keeps its state as a named, pinned
 cache; each item then names it (the `cache` field, next) and pays for its own rows. `base`, then `base+examples` forked
@@ -1162,8 +1183,8 @@ seats yet, so an entry with images is refused by name), and startup and exit fla
 that run no prompt cache, which answer 501 (`docs/support.tsv`, column `cache_file`).
 
 **A browser page cannot change the cache or a slot.** With no API key, a request to a route that changes state
-(`POST /cache/clear`, `POST /cache/fork`, `POST /cache/save`, `POST /cache/load`, `POST /cache/files/delete`, the slot
-actions `POST /slots/N?action=…`, `POST /residency/reset`, `POST /shutdown`) that
+(`POST /cache/clear`, `POST /cache/release`, `POST /cache/fork`, `POST /cache/save`, `POST /cache/load`,
+`POST /cache/files/delete`, the slot actions `POST /slots/N?action=…`, `POST /residency/reset`, `POST /shutdown`) that
 carries an `Origin` header is refused with a 403 (`cross_origin_write`), unless the origin is local: its scheme is not `http` or `https`
 (an app's webview, `tauri://localhost`), its host is a loopback address or name (`127.0.0.0/8`, `::1`, `localhost`,
 `*.localhost`), or it equals the request's `Host`. A browser sets `Origin` from the page it runs, and a page cannot
@@ -1387,8 +1408,8 @@ denied request's connection closes without its body being read. A flag that name
 A key file line can narrow its key with fields after it, separated by whitespace
 (`sk-app scope=inference inflight=2 rate=30/m burst=5`). A key with none reaches every route unlimited.
 
-- `scope=` takes `inference` (generation, token counts, the tokenizer, embeddings, stored responses, `/v1/systemone`),
-  `read` (`GET /props`, `/slots`, `/metrics`, `/cache`) or `admin` (every route, the default), comma-separated.
+- `scope=` takes `inference` (generation, token counts, the tokenizer, embeddings, stored responses, `/v1/systemone`,
+  `POST /cache/release`), `read` (`GET /props`, `/slots`, `/metrics`, `/cache`) or `admin` (every route, the default), comma-separated.
   `inference` and `read` both reach the model list and lookups. A route outside the scope answers 403
   (`permission_error`) and closes the connection. Slot actions, `POST /cache/clear`, `POST /cache/fork`,
   `/residency/reset` and `/shutdown` need `admin`.
@@ -1800,8 +1821,9 @@ maximum absolute difference; the tool applies no acceptance band. The gates are 
 
 - **llama-server's routes**: `/completion`, `/apply-template`, `/tokenize`, `/detokenize`, `/slots`, `/metrics`,
   `/props`, `/health`, streaming, `cache_prompt`. OpenAI SDKs, curl and llama-server tutorials apply as they are.
-- **The cache**: `GET /cache`, `POST /cache/clear` and `POST /cache/fork`, bloomery's own (section 6): what the slots
-  and the prompt cache hold, the clear that names what it drops, and the fork that makes a named cache from a prompt.
+- **The cache**: `GET /cache`, `POST /cache/clear`, `POST /cache/release` and `POST /cache/fork`, bloomery's own
+  (section 6): what the slots and the prompt cache hold, the clear that names what it drops, per-session release by
+  `cache_key`, and the fork that makes a named cache from a prompt.
 - **OpenAI chat completions**: `/v1/chat/completions`, with tool calls and `reasoning_content` (section 11.3).
 - **OpenAI text completions**: `POST /v1/completions` runs `/completion` in OpenAI's shape (`object:
   "text_completion"`, `choices`, `usage`, a stream ending in `data: [DONE]`). One prompt a request: a `prompt` array
