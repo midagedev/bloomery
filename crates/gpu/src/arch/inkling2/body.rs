@@ -962,6 +962,18 @@ impl GpuModel<Body> {
         let hp = &inputs.hp;
         let (_, ctx) = stage_run(PLAN, plan, card, hp.n_layer)?;
         plan.head_site(card).map_err(|e| GpuError::plan(PLAN, e))?;
+        if matches!(residency, Residency::Mid { .. })
+            && let Some(t) = inputs.fixed_stack(&plan.n_l)
+        {
+            return Err(GpuError::shape(
+                PLAN,
+                format!(
+                    "a residency machine on a card holding {}: MXFP8 planes or blocks a `.scale` \
+                     beside them folds into cannot move (set BLOOMERY_RESIDENCY=off)",
+                    t.name
+                ),
+            ));
+        }
         let run = hosted(&inputs.spec.layers)
             .map_err(|e| GpuError::shape(PLAN, format!("the routed layers: {e}")))?;
         let spec = ResidencySpec {

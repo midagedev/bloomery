@@ -811,22 +811,38 @@ impl Tally {
     }
 
     /// A note at a cell whose visit is whole opens the layer's next visit, if
-    /// the pass makes one.
-    fn next_visit(&mut self, cell: usize) {
+    /// the pass makes one. Refused by name when the just-finished visit's cut
+    /// slots are not a tail with at least one weighed slot, so an earlier
+    /// visit cannot hide an invalid cut pattern before `check_tally`.
+    fn next_visit(&mut self, cell: usize, what: &'static str) -> Result<(), GpuError> {
         let more = self.done[cell] + 1 < self.visits[cell % self.layers.len()];
         if !more || self.accounted(cell) != self.full() {
-            return;
+            return Ok(());
         }
+        let Some(w) = self.weighed(cell) else {
+            let n = self.layers.len();
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "row {} at layer {}, visit {}: slots cut {:#b} of noted {:#b}; the cut slots \
+                     must be the tail and one slot must be weighed",
+                    cell / n,
+                    self.layers.start + cell % n,
+                    self.done[cell],
+                    self.cut[cell],
+                    self.filled[cell]
+                ),
+            ));
+        };
         let (visit, at) = (self.done[cell], cell * self.top_k);
-        for k in 0..self.top_k {
-            if self.filled[cell] & (1 << k) != 0 {
-                let id = self.ids[at + k];
-                self.again.push(Again { cell, visit, id });
-            }
+        for k in 0..w {
+            let id = self.ids[at + k];
+            self.again.push(Again { cell, visit, id });
         }
         self.filled[cell] = 0;
         self.cut[cell] = 0;
         self.done[cell] += 1;
+        Ok(())
     }
 
     /// Whether layer `layer` is one this tally counts: a caller that routes
@@ -866,7 +882,7 @@ impl Tally {
             ));
         }
         let cell = row * self.layers.len() + (layer - self.layers.start);
-        self.next_visit(cell);
+        self.next_visit(cell, WHAT)?;
         let bit = 1u64 << k;
         if self.filled[cell] & bit != 0 {
             return Err(GpuError::shape(
@@ -911,7 +927,7 @@ impl Tally {
             ));
         }
         let cell = row * self.layers.len() + (layer - self.layers.start);
-        self.next_visit(cell);
+        self.next_visit(cell, WHAT)?;
         let bit = 1u64 << k;
         if self.filled[cell] & bit != 0 || self.cut[cell] & bit != 0 {
             return Err(GpuError::shape(
@@ -6263,6 +6279,15 @@ mod tests {
             t.clear();
         }
         assert_eq!(t.again.capacity(), room, "a pass allocated");
+        // An earlier visit whose cut slot is not a tail (or that weighs no slot) is refused when
+        // the next visit opens, rather than silently cleared.
+        t.note_cut(3, 0, 0).expect("cut slot 0");
+        t.note(3, 0, 1, 7).expect("note slot 1");
+        assert!(
+            t.note(3, 0, 0, 8).is_err(),
+            "non-tail cut on earlier visit must be refused"
+        );
+        t.clear();
     }
 
     /// A cut tail is accounted without being noted: the weighed prefix is what

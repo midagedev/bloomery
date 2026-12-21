@@ -31,7 +31,7 @@ pub(super) const BLOCK: usize = 33;
 
 /// `2^(e − 127) · 2^-9`, the block scale times the integer values' unit: a power of two from
 /// 2^-136 (a subnormal f32) up, exact for every `e`.
-#[inline]
+#[inline(always)]
 fn unit_scale(e: u8) -> f32 {
     let e = u32::from(e);
     f32::from_bits(if e >= 10 {
@@ -88,25 +88,24 @@ pub(super) fn dot_scalar(wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
     (t[0] + t[2]) + (t[1] + t[3])
 }
 
-/// [`units`] of the eight bytes at `p`.
-///
-/// # Safety
-/// AVX2 must be available and `p` address eight readable bytes.
+/// [`units`] of the eight bytes at `p`, expanded directly inside a `#[target_feature(enable = "avx2")]`
+/// body so the kernel never splits into a helper call.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn units_avx2(p: *const u8) -> __m256i {
-    // SAFETY: eight readable bytes per contract.
-    let b = _mm256_cvtepu8_epi32(unsafe { _mm_loadl_epi64(p.cast()) });
-    let x = _mm256_and_si256(_mm256_srli_epi32::<3>(b), _mm256_set1_epi32(15));
-    let m = _mm256_and_si256(b, _mm256_set1_epi32(7));
-    // All ones where the value is normal: the implicit 8, and the −1 of the shift.
-    let normal = _mm256_cmpgt_epi32(x, _mm256_setzero_si256());
-    let mant = _mm256_or_si256(m, _mm256_and_si256(normal, _mm256_set1_epi32(8)));
-    let mag = _mm256_sllv_epi32(mant, _mm256_add_epi32(x, normal));
-    // The sign bit at bit 31 over a 1, so no lane is the zero `sign` would clear.
-    let sign = _mm256_or_si256(_mm256_slli_epi32::<24>(b), _mm256_set1_epi32(1));
-    _mm256_sign_epi32(mag, sign)
+macro_rules! units_avx2 {
+    ($p:expr) => {{
+        let p: *const u8 = $p;
+        // SAFETY: eight readable bytes at `p` per caller contract.
+        let b = _mm256_cvtepu8_epi32(unsafe { _mm_loadl_epi64(p.cast()) });
+        let x = _mm256_and_si256(_mm256_srli_epi32::<3>(b), _mm256_set1_epi32(15));
+        let m = _mm256_and_si256(b, _mm256_set1_epi32(7));
+        // All ones where the value is normal: the implicit 8, and the −1 of the shift.
+        let normal = _mm256_cmpgt_epi32(x, _mm256_setzero_si256());
+        let mant = _mm256_or_si256(m, _mm256_and_si256(normal, _mm256_set1_epi32(8)));
+        let mag = _mm256_sllv_epi32(mant, _mm256_add_epi32(x, normal));
+        // The sign bit at bit 31 over a 1, so no lane is the zero `sign` would clear.
+        let sign = _mm256_or_si256(_mm256_slli_epi32::<24>(b), _mm256_set1_epi32(1));
+        _mm256_sign_epi32(mag, sign)
+    }};
 }
 
 /// AVX2+FMA row dot: the one-column tile.
@@ -123,7 +122,8 @@ pub(super) unsafe fn dot_avx2(wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
 }
 
 /// One row's blocks against `C` columns: a block's values are decoded once, then each column takes
-/// its integer products and its one fma.
+/// its integer products and its one fma. Walks whole `Q8_2_X4` groups first and `q8_2` tail blocks
+/// after, so the hot loop carries no group/tail branch.
 ///
 /// # Safety
 /// AVX2 and FMA must be available; `wrow` must hold `nb` blocks and each of `acols` address the
@@ -137,27 +137,110 @@ pub(super) unsafe fn dot_tile_avx2<const C: usize>(
 ) -> [f32; C] {
     const { assert!(C != 0 && C <= TILE_COLS) };
     let mut acc = [_mm256_setzero_ps(); C];
-    for (i, blk) in wrow.as_chunks::<BLOCK>().0[..nb].iter().enumerate() {
-        let dw = unit_scale(blk[0]);
-        // SAFETY: bytes 1..33 of the block, eight at a time.
-        let w: [__m256i; 4] =
-            std::array::from_fn(|q| unsafe { units_avx2(blk.as_ptr().add(1 + 8 * q)) });
-        let (scale, codes) = column_at(i, nb);
-        for (col, acc) in acols.iter().zip(&mut acc) {
-            // SAFETY: the block's two scale bytes lie inside the column per contract.
-            let da = unsafe { [*col.add(scale), *col.add(scale + 1)] };
-            let d = dw * bf16_bits_to_f32(u16::from_le_bytes(da));
-            let mut sums = _mm256_setzero_si256();
-            for (q, &w) in w.iter().enumerate() {
-                // SAFETY: eight of the block's 32 code bytes, inside the column per contract.
-                let a = unsafe { _mm_loadl_epi64(col.add(codes + 8 * q).cast()) };
-                sums = _mm256_add_epi32(sums, _mm256_mullo_epi32(w, _mm256_cvtepi8_epi32(a)));
+    let nbg = nb / 4;
+    let wp = wrow.as_ptr();
+    for g in 0..nbg {
+        let g_off = g * Q82X4_STRIDE;
+        for k in 0..4usize {
+            // SAFETY: block `4 * g + k < nb` lies inside `wrow` per contract.
+            let bp = unsafe { wp.add((4 * g + k) * BLOCK) };
+            // SAFETY: byte 0 of the block is its E8M0 scale.
+            let dw = unit_scale(unsafe { *bp });
+            // SAFETY: bytes 1..33 of the block, eight at a time.
+            let w0 = units_avx2!(unsafe { bp.add(1) });
+            let w1 = units_avx2!(unsafe { bp.add(9) });
+            let w2 = units_avx2!(unsafe { bp.add(17) });
+            let w3 = units_avx2!(unsafe { bp.add(25) });
+            let scale = g_off + 2 * k;
+            let codes = g_off + 16 + 32 * k;
+            for (col, acc) in acols.iter().zip(&mut acc) {
+                // SAFETY: group `g`'s two scale bytes for block `k` lie inside `col` per contract.
+                let da = unsafe { [*col.add(scale), *col.add(scale + 1)] };
+                let d = dw * bf16_bits_to_f32(u16::from_le_bytes(da));
+                // SAFETY: group `g`'s 32 code bytes for block `k`, eight at a time, lie inside `col` per contract.
+                let cptr = unsafe { col.add(codes) };
+                let mut sums = _mm256_mullo_epi32(
+                    w0,
+                    _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.cast()) }),
+                );
+                sums = _mm256_add_epi32(
+                    sums,
+                    _mm256_mullo_epi32(
+                        w1,
+                        _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(8).cast()) }),
+                    ),
+                );
+                sums = _mm256_add_epi32(
+                    sums,
+                    _mm256_mullo_epi32(
+                        w2,
+                        _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(16).cast()) }),
+                    ),
+                );
+                sums = _mm256_add_epi32(
+                    sums,
+                    _mm256_mullo_epi32(
+                        w3,
+                        _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(24).cast()) }),
+                    ),
+                );
+                *acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sums), *acc);
             }
+        }
+    }
+    let nb4 = 4 * nbg;
+    let tail_base = nbg * Q82X4_STRIDE;
+    for i in nb4..nb {
+        // SAFETY: tail block `i < nb` lies inside `wrow` per contract.
+        let bp = unsafe { wp.add(i * BLOCK) };
+        // SAFETY: byte 0 of the block is its E8M0 scale.
+        let dw = unit_scale(unsafe { *bp });
+        // SAFETY: bytes 1..33 of the block, eight at a time.
+        let w0 = units_avx2!(unsafe { bp.add(1) });
+        let w1 = units_avx2!(unsafe { bp.add(9) });
+        let w2 = units_avx2!(unsafe { bp.add(17) });
+        let w3 = units_avx2!(unsafe { bp.add(25) });
+        let t = tail_base + (i - nb4) * Q82_BLOCK;
+        for (col, acc) in acols.iter().zip(&mut acc) {
+            // SAFETY: tail block `i - nb4`'s two scale bytes lie inside `col` per contract.
+            let da = unsafe { [*col.add(t), *col.add(t + 1)] };
+            let d = dw * bf16_bits_to_f32(u16::from_le_bytes(da));
+            // SAFETY: tail block `i - nb4`'s 32 code bytes, eight at a time, lie inside `col` per contract.
+            let cptr = unsafe { col.add(t + 4) };
+            let mut sums = _mm256_mullo_epi32(
+                w0,
+                _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.cast()) }),
+            );
+            sums = _mm256_add_epi32(
+                sums,
+                _mm256_mullo_epi32(
+                    w1,
+                    _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(8).cast()) }),
+                ),
+            );
+            sums = _mm256_add_epi32(
+                sums,
+                _mm256_mullo_epi32(
+                    w2,
+                    _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(16).cast()) }),
+                ),
+            );
+            sums = _mm256_add_epi32(
+                sums,
+                _mm256_mullo_epi32(
+                    w3,
+                    _mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(cptr.add(24).cast()) }),
+                ),
+            );
             *acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sums), *acc);
         }
     }
-    // SAFETY: AVX is on in this function.
-    acc.map(|a| unsafe { hsum_float_8(a) })
+    let mut out = [0.0f32; C];
+    for c in 0..C {
+        // SAFETY: AVX is on in this function.
+        out[c] = unsafe { hsum_float_8(acc[c]) };
+    }
+    out
 }
 
 #[cfg(test)]
@@ -232,14 +315,21 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_vector_units_are_the_scalar_ones() {
+        #[target_feature(enable = "avx2")]
+        unsafe fn decode8(chunk: &[u8; 8]) -> [i32; 8] {
+            let mut got = [0i32; 8];
+            let v = units_avx2!(chunk.as_ptr());
+            // SAFETY: 32 writable bytes in `got`.
+            unsafe { _mm256_storeu_si256(got.as_mut_ptr().cast(), v) };
+            got
+        }
         if !crate::supports(TY) {
             return;
         }
         let bytes: Vec<u8> = (0..=u8::MAX).collect();
         for chunk in bytes.as_chunks::<8>().0 {
-            let mut got = [0i32; 8];
-            // SAFETY: `supports` saw AVX2; eight readable bytes, 32 writable ones.
-            unsafe { _mm256_storeu_si256(got.as_mut_ptr().cast(), units_avx2(chunk.as_ptr())) };
+            // SAFETY: `supports(MXFP8)` verified AVX2.
+            let got = unsafe { decode8(chunk) };
             assert_eq!(got, chunk.map(units));
         }
     }

@@ -883,7 +883,7 @@ impl PleRows {
 }
 
 impl PleHost {
-    /// The table `per_layer_token_embd` of `file`: IQ4_NL, Q8_0, Q5_1 or
+    /// The table `per_layer_token_embd` of `file`: IQ4_NL, Q8_0, Q5_0, Q5_1 or
     /// BF16 rows, or bloomery's F8 or NVFP4 rows with the table's scale
     /// (`per_layer_token_embd.scale`, read by [`tensor_scales`]), of the
     /// hash's width, and the hash from the first shard's keys, for calls of
@@ -8664,6 +8664,11 @@ mod tests {
                     .chain(qs)
             })
             .collect();
+        let q50: Vec<u8> = q5
+            .chunks_exact(24)
+            .flat_map(|c| c[..2].iter().chain(&c[4..]))
+            .copied()
+            .collect();
         // BF16 values below 0x7f80, every fifth one negative: finite, with
         // subnormals and a negative zero among them.
         let bf16: Vec<u8> = (0..80 * 160u32)
@@ -8678,6 +8683,7 @@ mod tests {
             (GgmlType::NVFP4_ROWS.as_u32(), &fp4, 90),
             (GgmlType::IQ4_NL.as_u32(), &iq4, 90),
             (GgmlType::Q8_0.as_u32(), &q8, 170),
+            (GgmlType::Q5_0.as_u32(), &q50, 110),
             (GgmlType::Q5_1.as_u32(), &q5, 120),
             (GgmlType::BF16.as_u32(), &bf16, 320),
         ] {

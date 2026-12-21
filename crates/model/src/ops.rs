@@ -4323,6 +4323,9 @@ fn tile_units(ty: GgmlType) -> Option<(u64, u64)> {
         GgmlType::Q8_0 => Some((14, 16)),
         GgmlType::IQ4_NL => Some((22, 16)),
         GgmlType::MXFP4 => Some((16, 16)),
+        // Derived from `qdot::mxfp8::dot_tile_avx2::<C>` disassembly at C = 2 (406 insns / 4 blks)
+        // and C = 4 (578 insns / 4 blks), in half-instruction units per 32-value block.
+        GgmlType::MXFP8 => Some((117, 43)),
         _ => None,
     }
 }
@@ -8404,7 +8407,7 @@ mod tests {
     #[test]
     fn tile_units_has_a_row_for_exactly_the_types_qdot_tiles() {
         // The types of `qdot::tile_kind`.
-        const TILED: [GgmlType; 17] = [
+        const TILED: [GgmlType; 18] = [
             GgmlType::Q2_K,
             GgmlType::Q3_K,
             GgmlType::Q4_K,
@@ -8422,8 +8425,9 @@ mod tests {
             GgmlType::IQ4_XS,
             GgmlType::IQ4_NL,
             GgmlType::MXFP4,
+            GgmlType::MXFP8,
         ];
-        for raw in 0..64 {
+        for raw in (0..64).chain(2000..2016) {
             let ty = GgmlType::from_u32(raw);
             if matches!(ty, GgmlType::Unknown(_)) {
                 continue;

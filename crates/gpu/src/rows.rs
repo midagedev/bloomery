@@ -6,7 +6,8 @@
 //!
 //! [`RowFormat`] names a row's encoding: IQ4_NL blocks (an f16 scale and 16
 //! code bytes a 32 values, `kvalues_iq4nl`), Q8_0 blocks (an f16 scale and
-//! 32 i8 codes), Q5_1 blocks (an f16 scale, an f16 offset, a u32 of fifth
+//! 32 i8 codes), Q5_0 blocks (an f16 scale, a u32 of fifth bits and 16 code
+//! bytes a 32 values), Q5_1 blocks (an f16 scale, an f16 offset, a u32 of fifth
 //! bits and 16 code bytes a 32 values), BF16 values (a u16 a value),
 //! bloomery's F8 rows (one E4M3 byte a value at the tensor's scale) or its
 //! NVFP4 rows (a UE4M3 scale byte and 8 code bytes a 16 values at the
@@ -19,14 +20,15 @@
 //! UE4M3 half and the sign; NVFP4: the UE4M3 half and the doubled E2M1 code)
 //! times the tensor scale where there is one, rounded once; a Q8_0 value is
 //! its i8 code as f32 times the block's f16 scale widened to f32, one
-//! product rounded once; a Q5_1 value is the 5-bit code times the block's
+//! product rounded once; a Q5_0 value is `(code - 16)` times the block's f16
+//! scale, one product rounded once; a Q5_1 value is the 5-bit code times the block's
 //! f16 scale plus the block's f16 offset, one rounding (`fma`, the host's
 //! `mul_add`: a 5-bit code by an f16 is exact in f32, so the sum alone
 //! rounds); a BF16 value is its 16 bits as the high half of an f32, exact.
 //! A span the format leaves undefined (an E4M3 NaN, a UE4M3 byte that is no
 //! scale, a scaled value outside f32's range, a BF16 NaN or infinity) is
-//! refused by name on the host before anything is enqueued; IQ4_NL, Q8_0 and
-//! Q5_1 define every block.
+//! refused by name on the host before anything is enqueued; IQ4_NL, Q8_0,
+//! Q5_0 and Q5_1 define every block.
 //!
 //! [`RowRead`] is the NVMe tier's reader: engram's prefetcher over the table,
 //! whose helper advises and copies a call's rows off the calling thread, in

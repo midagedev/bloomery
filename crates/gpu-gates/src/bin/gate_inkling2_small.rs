@@ -1552,6 +1552,15 @@ mod gate {
             populate: false,
             ..*host
         };
+        let mut fixed = inputs.clone();
+        if let Some(t) = fixed.model.tensors.iter_mut().find(|t| {
+            t.role == model::placement::Role::RoutedExperts
+                && t.layer
+                    .and_then(|l| plan.n_l.get(l))
+                    .is_some_and(|&n| n > 0)
+        }) {
+            t.ty = gguf::GgmlType::MXFP8;
+        }
         // No room for the pass: the headroom gone and the prompt term the plan counts the pass's
         // own buffers in ([`Inputs::plan`]) given back to it, so what is left is none.
         let mut tight = plan.clone();
@@ -1559,15 +1568,17 @@ mod gate {
         stage.headroom_bytes = -i128::from(stage.prompt_bytes);
         let here = GpuModel::<Body>::residency_hold(inputs, plan, host)?;
         let looped = GpuModel::<Body>::residency_hold(&looped, plan, host)?;
+        let fixed = GpuModel::<Body>::residency_hold(&fixed, plan, host)?;
         let unpopulated = GpuModel::<Body>::residency_hold(inputs, plan, &unpopulated)?;
         let tight = GpuModel::<Body>::residency_hold(inputs, &tight, host)?;
         let pass = here.is_none()
             && looped.is_none()
+            && fixed == Some(ResidencyHold::FixedStacks)
             && unpopulated == Some(ResidencyHold::HostUnpopulated)
             && tight == Some(ResidencyHold::NoPassBuffers);
         println!(
             "small_residency_holds this_plan={here:?} two_passes={looped:?} \
-             host_not_read_in={unpopulated:?} no_headroom={tight:?} {}",
+             fixed_stacks={fixed:?} host_not_read_in={unpopulated:?} no_headroom={tight:?} {}",
             verdict(pass)
         );
         Ok(pass)
