@@ -6357,7 +6357,7 @@ fn tool_scan(state: &State, b: &Map<String, Value>) -> Result<Option<Tools>, Api
         // Muse Spark's reasoning is a message to `self`, which only its recipient scan splits out
         // (the template names no think tag), so a turn with no tools is scanned too.
         return Ok(match state.tool_format {
-            ToolFormat::MuseSpark => Some(Tools::MuseSpark),
+            ToolFormat::MuseSpark => Some(Tools::MuseSpark(crate::museatem::ToolNames::default())),
             // Inkling 2's thinking is a block of its own, which only its scan splits out; a
             // request that asks for no call gets the scan that reads none.
             ToolFormat::Inkling => Some(Tools::InklingText),
@@ -6373,7 +6373,9 @@ fn tool_scan(state: &State, b: &Map<String, Value>) -> Result<Option<Tools>, Api
         ToolFormat::QwenXml(framing) => {
             Tools::QwenXml(framing, ParamKinds::of_tools(b.get("tools")))
         }
-        ToolFormat::MuseSpark => Tools::MuseSpark,
+        ToolFormat::MuseSpark => {
+            Tools::MuseSpark(crate::museatem::ToolNames::of_tools(b.get("tools")))
+        }
         ToolFormat::Mistral => Tools::Mistral,
         ToolFormat::Inkling => Tools::Inkling,
         ToolFormat::ErnieXml => Tools::ErnieXml(ArgTypes::of_tools(b.get("tools"))),

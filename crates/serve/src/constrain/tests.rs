@@ -2217,7 +2217,9 @@ fn parser(format: ToolFormat, tools: &Value) -> ChatParser {
             Tools::KvMarkup(spelling, ArgTypes::of_tools(Some(tools)))
         }
         ToolFormat::Dsml(spelling) => Tools::Dsml(spelling),
-        ToolFormat::MuseSpark => Tools::MuseSpark,
+        ToolFormat::MuseSpark => {
+            Tools::MuseSpark(crate::museatem::ToolNames::of_tools(Some(tools)))
+        }
         ToolFormat::Mistral => Tools::Mistral,
         ToolFormat::Inkling => Tools::Inkling,
         ToolFormat::ErnieXml => Tools::ErnieXml(ArgTypes::of_tools(Some(tools))),

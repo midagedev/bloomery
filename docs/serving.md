@@ -734,9 +734,10 @@ When the session ends, `POST /cache/release` with `{"cache_key": "<token>"}`:
 - Is idempotent (an unknown or already-released key answers 200 with zeros):
   `{"released": {"states": N, "slots": M}, "freed": {"host_bytes": B, "slot_positions": P}, "gave_back": G|null, "pending": K}`.
 - Requires `inference` scope when API keys are set, keeps `cross_origin_write` refusal for foreign `Origin` headers
-  when no key is set, and has no loopback-only restriction. `/metrics` counts releases and freed work via
-  `cache_releases_total`, `prompt_cache_released_states_total`, `prompt_cache_released_bytes_total`,
-  `slot_sequences_released_total`, and `slot_positions_released_total`.
+  when no key is set, and has no loopback-only restriction. `/metrics` counts releases and freed work under the
+  `llamacpp:` prefix (`llamacpp:cache_releases_total`, `llamacpp:prompt_cache_released_states_total`,
+  `llamacpp:prompt_cache_released_bytes_total`, `llamacpp:slot_sequences_released_total`, and
+  `llamacpp:slot_positions_released_total`).
 
 **Fork: a named cache made from a prompt.** A bulk job sends one long prefix (instructions, examples, even example
 images) and many short items after it. `POST /cache/fork` runs the prefix once and keeps its state as a named, pinned

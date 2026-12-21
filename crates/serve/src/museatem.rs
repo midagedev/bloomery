@@ -38,9 +38,16 @@
 //! closes — and a message the stream ends inside releases what it has to its
 //! own channel. Markup that does not parse, and text that is no message
 //! open, go to `content` as the raw text. The call a scan has opened and not
-//! closed is reported as it is read ([`Scanned::open`]): its name is the
-//! recipient (the template writes the function's name there), its arguments
-//! the complete parameters read so far.
+//! closed is reported as it is read ([`Scanned::open`]), once
+//! `<atem:function_calls>` and `<atem:invoke name="…">` are whole: its name is
+//! the invoke's (resolved against the request's declared tools so Muse
+//! Glimmer's doubled `NAME.NAME` collapses to `NAME` when only `NAME` is
+//! declared, never the `to=` recipient before the invoke opens), and its
+//! arguments the complete parameters read so far.
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
 
 use crate::callstream::Args;
 use crate::constrain::{
@@ -68,6 +75,61 @@ const INVOKE_CLOSE: &str = "</atem:invoke>";
 const PARAM_OPEN: &str = "<atem:parameter name=\"";
 const PARAM_CLOSE: &str = "</atem:parameter>";
 
+/// The tool names a request declared: flat function names (`"read"`) and
+/// namespace-qualified member names (`"ns.fn"`), as Muse's chat template
+/// renders them. Empty when the request carries no tools.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolNames(BTreeSet<String>);
+
+impl ToolNames {
+    /// Collects the function names a request's `tools` array declares.
+    #[must_use]
+    pub fn of_tools(tools: Option<&Value>) -> Self {
+        let mut names = BTreeSet::new();
+        for tool in tools.and_then(Value::as_array).into_iter().flatten() {
+            if tool.get("type").and_then(Value::as_str) == Some("namespace") {
+                let Some(ns) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                for m in tool
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let f = m.get("function").unwrap_or(m);
+                    if let Some(name) = f.get("name").and_then(Value::as_str) {
+                        names.insert(format!("{ns}.{name}"));
+                    }
+                }
+            } else {
+                let f = tool.get("function").unwrap_or(tool);
+                if let Some(name) = f.get("name").and_then(Value::as_str) {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        Self(names)
+    }
+
+    /// Resolves an ATEM `<atem:invoke name="…">` name against the request's
+    /// declared tools: collapses the doubled `NAME.NAME` spelling Muse Glimmer
+    /// emits for an un-namespaced function when `NAME` is declared and
+    /// `NAME.NAME` is not; leaves declared names and any other spelling as
+    /// written.
+    fn resolve(&self, invoke: &str) -> String {
+        if !self.0.is_empty()
+            && !self.0.contains(invoke)
+            && let Some((ns, func)) = invoke.split_once('.')
+            && ns == func
+            && self.0.contains(func)
+        {
+            return func.to_owned();
+        }
+        invoke.to_owned()
+    }
+}
+
 /// The streaming scan over one generation. The reasoning split is this
 /// scan's own: the `to=self` span, no think tag.
 #[derive(Clone, Debug, Default)]
@@ -79,9 +141,20 @@ pub struct MuseScan {
     /// Text not yet decided.
     buf: String,
     calls: usize,
+    /// Declared tool names from the request, when any.
+    names: ToolNames,
 }
 
 impl MuseScan {
+    /// A scan aware of the request's declared tool names ([`ToolNames`]).
+    #[must_use]
+    pub fn new(names: ToolNames) -> Self {
+        Self {
+            names,
+            ..Self::default()
+        }
+    }
+
     /// Feeds text.
     pub fn push(&mut self, piece: &str) -> Scanned {
         self.buf.push_str(piece);
@@ -213,7 +286,7 @@ impl MuseScan {
                     out.calls.extend(calls.map(|(name, arguments)| {
                         let call = ToolCall {
                             index: self.calls,
-                            name,
+                            name: self.names.resolve(&name),
                             arguments,
                         };
                         self.calls += 1;
@@ -229,13 +302,20 @@ impl MuseScan {
         }
     }
 
-    /// The call a tool message has opened, as far as its body reads it.
+    /// The call a tool message has opened, once `<atem:function_calls>` and
+    /// `<atem:invoke name="…">` are whole: the invoke's name (resolved by the
+    /// same rule [`Self::close`] runs, never the `to=` recipient before the
+    /// invoke opens) and the complete parameters so far.
     fn open_call(&self) -> Option<crate::callstream::Progress> {
         let (recipient, held) = self.open.as_ref()?;
-        recipient_is_tool(recipient).then(|| crate::callstream::Progress {
+        if !recipient_is_tool(recipient) {
+            return None;
+        }
+        let (name, args) = partial_call(held)?;
+        Some(crate::callstream::Progress {
             index: self.calls,
-            name: recipient.clone(),
-            args: partial_args(held),
+            name: self.names.resolve(&name),
+            args,
         })
     }
 }
@@ -252,23 +332,22 @@ fn recipient_is_tool(recipient: &str) -> bool {
     !matches!(recipient, "self" | "commentary" | "user")
 }
 
-/// The complete `<atem:parameter name="KEY">VALUE</atem:parameter>` blocks
-/// of a tool message's body so far, as the arguments JSON the message closes
-/// with — a prefix of it.
-fn partial_args(body: &str) -> String {
+/// The first `<atem:invoke name="NAME">` of a tool message's body once
+/// `<atem:function_calls>` and its invoke header are whole, with the complete
+/// `<atem:parameter name="KEY">VALUE</atem:parameter>` blocks so far as an
+/// open JSON object (a prefix of the arguments [`parse_atem`] closes with).
+fn partial_call(body: &str) -> Option<(String, String)> {
+    let rest = body.trim_start().strip_prefix(CALLS_OPEN)?;
+    let rest = rest.trim_start().strip_prefix(INVOKE_OPEN)?;
+    let (name, tail) = plain_name(rest).ok()?;
+    let after = tail.strip_prefix("\">")?;
+    let param_slice = after.find(INVOKE_CLOSE).map_or(after, |end| &after[..end]);
     let mut args = Args::new();
-    let Some(at) = body.find(INVOKE_OPEN) else {
-        return args.so_far();
-    };
-    if let Ok((_, tail)) = plain_name(&body[at + INVOKE_OPEN.len()..])
-        && let Some(after) = tail.strip_prefix("\">")
-    {
-        let (parameters, _) = parameters(after);
-        for (key, value) in parameters {
-            args.field(&key, &json_value(&value));
-        }
+    let (parameters, _) = parameters(param_slice);
+    for (key, value) in parameters {
+        args.field(&key, &json_value(&value));
     }
-    args.so_far()
+    Some((name, args.so_far()))
 }
 
 /// One ATEM calls block: every invoke in it, each its name and its arguments
@@ -586,22 +665,24 @@ mod tests {
         }
     }
 
-    /// The call a tool message has opened is reported as it is read: its
-    /// name is the recipient and its arguments the complete parameters so
-    /// far, a prefix of the arguments the message closes with. The call
-    /// itself is emitted when the message ends.
+    /// The call a tool message has opened is reported once
+    /// `<atem:function_calls>` and `<atem:invoke name="…">` are whole: its
+    /// name is the invoke's (not the `to=` recipient before the invoke opens)
+    /// and its arguments the complete parameters so far, a prefix of the
+    /// arguments the message closes with. The call itself is emitted when the
+    /// message ends.
     #[test]
     fn an_open_tool_message_reports_its_progress() {
         let mut s = MuseScan::default();
         let out = s.push(" to=special_function<|message|><atem:function_calls>");
+        assert!(out.open.is_none());
+        let out = s.push("\n<atem:invoke name=\"special_function\">\n");
         assert_eq!(
             out.open
                 .as_ref()
                 .map(|p| (p.index, p.name.as_str(), p.args.as_str())),
             Some((0, "special_function", "{"))
         );
-        let out = s.push("\n<atem:invoke name=\"special_function\">\n");
-        assert_eq!(out.open.as_ref().map(|p| p.args.as_str()), Some("{"));
         let out = s.push("<atem:parameter name=\"arg1\">");
         assert_eq!(out.open.as_ref().map(|p| p.args.as_str()), Some("{"));
         let out = s.push("1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
@@ -624,6 +705,157 @@ mod tests {
         );
     }
 
+    /// Streaming never diverges when `to=` differs from `<atem:invoke name="…">`
+    /// (`to=read` + `name="read.read"`, `to=tool` + `name="read"`, `to=ns` +
+    /// `name="ns.fn"`), and doubled `NAME.NAME` collapses to `NAME` only when
+    /// `NAME` is declared and `NAME.NAME` is not.
+    #[test]
+    fn streaming_handles_recipient_invoke_mismatch_and_doubled_glimmer_names() {
+        use crate::callstream::CallPiece;
+        use crate::dsml::{ChatParser, Tools};
+        use serde_json::json;
+
+        let bare_tools = super::ToolNames::of_tools(Some(&json!([
+            {"type": "function", "function": {"name": "read"}},
+            {"type": "function", "function": {"name": "list"}}
+        ])));
+        let cases = [
+            (
+                "glimmer doubled bare tool",
+                bare_tools.clone(),
+                " to=self<|message|>Plan.<|eom|><|start|>assistant to=read<|message|>\
+                 <atem:function_calls>\n<atem:invoke name=\"read.read\">\n\
+                 <atem:parameter name=\"path\">calc.py</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eom|>",
+                "read",
+                "{\"path\":\"calc.py\"}",
+            ),
+            (
+                "generic tool recipient",
+                bare_tools.clone(),
+                " to=tool<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n\
+                 <atem:parameter name=\"path\">calc.py</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eom|>",
+                "read",
+                "{\"path\":\"calc.py\"}",
+            ),
+            (
+                "undeclared scan keeps invoke verbatim without diverging",
+                super::ToolNames::default(),
+                " to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read.read\">\n\
+                 <atem:parameter name=\"path\">calc.py</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eom|>",
+                "read.read",
+                "{\"path\":\"calc.py\"}",
+            ),
+            (
+                "explicitly declared doubled name is preserved",
+                super::ToolNames::of_tools(Some(&json!([
+                    {"type": "function", "function": {"name": "read"}},
+                    {"type": "function", "function": {"name": "read.read"}}
+                ]))),
+                " to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read.read\">\n\
+                 <atem:parameter name=\"path\">calc.py</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eom|>",
+                "read.read",
+                "{\"path\":\"calc.py\"}",
+            ),
+            (
+                "namespace tool with distinct parts stays qualified",
+                super::ToolNames::of_tools(Some(&json!([
+                    {"type": "namespace", "name": "fs", "tools": [{"type": "function", "function": {"name": "read"}}]}
+                ]))),
+                " to=fs<|message|><atem:function_calls>\n<atem:invoke name=\"fs.read\">\n\
+                 <atem:parameter name=\"path\">calc.py</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eom|>",
+                "fs.read",
+                "{\"path\":\"calc.py\"}",
+            ),
+            (
+                "distinct undeclared namespace is not silently stripped",
+                bare_tools,
+                " to=fs<|message|><atem:function_calls>\n<atem:invoke name=\"fs.read\">\n\
+                 <atem:parameter name=\"path\">calc.py</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eom|>",
+                "fs.read",
+                "{\"path\":\"calc.py\"}",
+            ),
+        ];
+
+        for (label, names, text, want_name, want_args) in cases {
+            let mut p = ChatParser::with_tools(
+                "<|start|>assistant",
+                ReasoningFormat::Deepseek,
+                Some(Tools::MuseSpark(names)),
+            )
+            .streaming_calls();
+            let mut opened = Vec::new();
+            let mut streamed_args = String::new();
+            for ch in text.chars() {
+                p.try_push(&ch.to_string(), &[])
+                    .unwrap_or_else(|e| panic!("{label}: push failed: {e}"));
+                for piece in p.take_pieces() {
+                    match piece {
+                        CallPiece::Open { name, .. } => opened.push(name),
+                        CallPiece::Args { text, .. } => streamed_args.push_str(&text),
+                    }
+                }
+            }
+            p.try_finish()
+                .unwrap_or_else(|e| panic!("{label}: finish failed: {e}"));
+            for piece in p.take_pieces() {
+                match piece {
+                    CallPiece::Open { name, .. } => opened.push(name),
+                    CallPiece::Args { text, .. } => streamed_args.push_str(&text),
+                }
+            }
+            assert_eq!(opened, vec![want_name], "{label}");
+            assert_eq!(streamed_args, want_args, "{label}");
+            assert_eq!(p.message().calls.len(), 1, "{label}");
+            assert_eq!(p.message().calls[0].name, want_name, "{label}");
+            assert_eq!(p.message().calls[0].arguments, want_args, "{label}");
+        }
+    }
+
+    /// Non-ATEM text sent to a non-channel recipient falls back to content
+    /// without diverging on a streaming parser, and a token-limit cut inside
+    /// an open invoke keeps the partial call instead of diverging.
+    #[test]
+    fn streaming_non_atem_recipient_and_cut_invoke_do_not_diverge() {
+        use crate::dsml::{ChatParser, Tools};
+
+        let mut p = ChatParser::with_tools(
+            "<|start|>assistant",
+            ReasoningFormat::Deepseek,
+            Some(Tools::MuseSpark(super::ToolNames::default())),
+        )
+        .streaming_calls();
+        for ch in " to=assistant<|message|>Plain fallback text.<|eot|>".chars() {
+            p.try_push(&ch.to_string(), &[]).expect("no diverge");
+        }
+        p.try_finish().expect("clean finish");
+        assert!(p.message().calls.is_empty());
+        assert_eq!(p.message().content, "Plain fallback text.");
+
+        let mut cut = ChatParser::with_tools(
+            "<|start|>assistant",
+            ReasoningFormat::Deepseek,
+            Some(Tools::MuseSpark(super::ToolNames::default())),
+        )
+        .streaming_calls();
+        for ch in " to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n\
+                   <atem:parameter name=\"path\">calc.py</atem:parameter>\n\
+                   <atem:parameter name=\"tail\">cut"
+            .chars()
+        {
+            cut.try_push(&ch.to_string(), &[]).expect("no diverge");
+        }
+        cut.try_finish_at(true).expect("cut keeps partial call");
+        assert_eq!(cut.message().calls.len(), 1);
+        assert_eq!(cut.message().calls[0].name, "read");
+        assert_eq!(cut.message().calls[0].arguments, "{\"path\":\"calc.py\"");
+    }
+
     /// The parser the chat route runs: the recipient protocol's reasoning
     /// reaches `reasoning_content` under [`ReasoningFormat::Deepseek`] and
     /// stays in `content` under [`ReasoningFormat::None`].
@@ -641,8 +873,11 @@ to=user<|message|>Hello!<|eot|>";
             ),
             (ReasoningFormat::None, "", "Thinking.Working on it.Hello!"),
         ] {
-            let mut p =
-                ChatParser::with_tools("<|start|>assistant", format, Some(Tools::MuseSpark));
+            let mut p = ChatParser::with_tools(
+                "<|start|>assistant",
+                format,
+                Some(Tools::MuseSpark(super::ToolNames::default())),
+            );
             let _ = p.push(text);
             let _ = p.finish();
             let m = p.message().clone();

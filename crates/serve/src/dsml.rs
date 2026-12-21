@@ -768,8 +768,10 @@ pub enum Tools {
     /// typing each parameter by the request's tool schemas.
     QwenXml(Framing, ParamKinds),
     /// Muse Spark's recipient protocol ([`crate::museatem`]): its values
-    /// carry no schema (JSON when a value parses, else the raw text).
-    MuseSpark,
+    /// carry no schema (JSON when a value parses, else the raw text), and it
+    /// keeps the request's declared tool names to collapse doubled `NAME.NAME`
+    /// invokes for un-namespaced functions.
+    MuseSpark(crate::museatem::ToolNames),
     /// Mistral's markup: the model writes the arguments as JSON itself.
     Mistral,
     /// Inkling 2's blocks ([`crate::inkling`]): the scan splits the thinking blocks out itself.
@@ -895,7 +897,7 @@ impl ChatParser {
         let split = (extract || tools.is_some())
             && !matches!(
                 tools,
-                Some(Tools::MuseSpark | Tools::Inkling | Tools::InklingText)
+                Some(Tools::MuseSpark(_) | Tools::Inkling | Tools::InklingText)
             );
         // Qwen3-Coder's call ends an open span without `</think>`, as
         // llama.cpp's parser for the markup reads it.
@@ -922,7 +924,7 @@ impl ChatParser {
                 Tools::KvMarkup(spelling, types) => Scan::Kv(KvScan::new(spelling, types)),
                 Tools::Hermes => Scan::Hermes(HermesScan::default()),
                 Tools::QwenXml(framing, kinds) => Scan::Qwen(QwenScan::new(kinds, framing)),
-                Tools::MuseSpark => Scan::Recipient(crate::museatem::MuseScan::default()),
+                Tools::MuseSpark(names) => Scan::Recipient(crate::museatem::MuseScan::new(names)),
                 Tools::Mistral => Scan::Mistral(MistralScan::default()),
                 Tools::Inkling => Scan::Inkling(inkling(InklingScan::new(extract))),
                 Tools::InklingText => {
@@ -1133,8 +1135,17 @@ impl ChatParser {
             Some(Scan::Qwen(q)) => Some(ended(q.finish(), QwenXmlError::unclosed, cut, sent)?),
             Some(Scan::Ernie(e)) => Some(ended(e.finish(), ErnieXmlError::unclosed, cut, sent)?),
             Some(Scan::Ergo(e)) => Some(ended(e.finish(), ErgoCallError::unclosed, cut, whole)?),
-            // The scan closes a message the stream ends inside as its call on its own.
-            Some(Scan::Recipient(m)) => Some(m.finish()),
+            // The scan closes a message the stream ends inside as its call on its own; when the
+            // token limit cut inside an open invoke whose ATEM block cannot close, keep the open
+            // call instead of diverging, as the other scans do.
+            Some(Scan::Recipient(m)) => {
+                let released = m.finish();
+                Some(if released.calls.is_empty() {
+                    whole.unwrap_or(released)
+                } else {
+                    released
+                })
+            }
         };
         self.stream(scanned.as_ref())?;
         Ok(self.emit(split, scanned))
