@@ -1,12 +1,14 @@
 //! `bloomery-serve --model glimmer` — the llama-server-compatible HTTP API on Muse Glimmer 1.5's
 //! body (`crates/gpu-glimmer`): a `muse-glimmer` GGUF file (Meta's Q4_K) or the NVFP4 checkpoint
-//! folder, its whole trunk on one card, serving one sequence. The load is `GlimmerBody::open_placed`;
-//! the prompt is the body's pass (units of up to [`PASS_ROWS`] rows over the by-name gemvs) and the
-//! decode the captured step.
+//! folder, its whole trunk on one card, serving one or more resident sequences (`--parallel N|auto`)
+//! with optional host-RAM prompt caching (`--cache-ram`). The load is
+//! `GlimmerBody::open_placed_slots`; the prompt is the body's pass (units of up to [`PASS_ROWS`]
+//! rows over the by-name gemvs) and the decode the captured step.
 //!
 //!     bloomery-serve --model glimmer [-m PATH | --hf <repo>[:<quant>]]
 //!                    [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH]
-//!                    [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
+//!                    [--place W] [--plan] [--parallel N|auto] [--slot-ctx S] [--cache-ram MIB]
+//!                    [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
 //!                    [--api-key KEY] [--api-key-file FNAME]
 //!
 //! The server takes `-m`/`--hf` out before this seat parses (the one-binary server's module doc);
@@ -20,7 +22,9 @@
 //!
 //! Four facts of the body set this seat's shape, and nothing else does:
 //!
-//! - The body holds one sequence: `--parallel` above 1 is refused by name before any plan.
+//! - The body holds `N` resident sequences (`--parallel N|auto`, switched by pointer swap in
+//!   [`GlimmerBody`]'s `Slots` impl; `BLOOMERY_DRAFT=dspark` serves one slot as its window is one
+//!   sequence's, while plain and `BLOOMERY_DRAFT=lookup` serve every resident slot).
 //! - The prompt is the body's pass ([`bloomery_gpu_glimmer::pass`]), under `BLOOMERY_PREFILL` as
 //!   `generate` reads it: unset or `batch`, the pass's bytes of [`PASS_ROWS`] rows are the plan's
 //!   prompt reserve ([`bloomery_gpu_glimmer::prefill_inputs`]), so the context is chosen on a plan
@@ -34,7 +38,8 @@
 //!   `runtime::stores::cut_depth_keeps`). A request keeps the prefix it shares with the slot down to
 //!   that reach below the greatest written end; a deeper one keeps nothing, the slot is reset and
 //!   the prompt fed again ([`NO_STEP_BACK`]), and a rollback the rings cannot serve is refused by
-//!   name. The seat runs no prompt cache: a snapshot and a resume are refused by name.
+//!   name. `--cache-ram` snapshots and restores sequences in host RAM ([`seq_save`], [`seq_resume`],
+//!   [`seq_resume_prefix`]).
 //!
 //! `--place W` is the shared placement word (`generate::Place`); unset, the common rule every
 //! serving seat takes decides (`Place::choose_untiered`: the body serves no tier card). `--ctx` is
@@ -60,15 +65,16 @@ use app::Session;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::model::{ChainBody, StepMode};
 use bloomery_gpu::{Gpu, GpuError};
-use bloomery_gpu_gates::bind::{Seat, note_line, prefill_closing};
+use bloomery_gpu_gates::bind::{Cached, PutBack, Seat, note_line, prefill_closing, put_back};
 use bloomery_gpu_gates::generate::{DraftSeat, Place, TierRule};
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::{GateError, llama_launch};
 use bloomery_gpu_glimmer::pass::Pass;
 use bloomery_gpu_glimmer::{
-    GlimmerBody, PASS_ROWS, PrefillMode, VERIFY_ROWS, attach_pass, prefill_inputs, prefill_mode,
-    prompt, set_draft_taps, unit_rows,
+    GlimmerBody, GlimmerSeq, PASS_ROWS, PrefillMode, VERIFY_ROWS, attach_pass, prefill_inputs,
+    prefill_mode, prompt, seq_bytes, seq_resume, seq_resume_prefix, seq_save, set_draft_taps,
+    unit_rows,
 };
 use bloomery_levers::{Levers, ResidencyPick};
 use gguf::Split;
@@ -112,7 +118,8 @@ const NAME: &str = "bloomery-serve-glimmer";
 
 const USAGE: &str = "usage: bloomery-serve --model glimmer [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
-                     [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
+                     [--place W] [--plan] [--parallel N|auto] [--slot-ctx S] [--cache-ram MIB] \
+                     [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
@@ -137,8 +144,8 @@ pub const ACTS_ON: &[&str] = &[
 /// card, so an unset `--place` runs `a` and a placement that names one is refused by name.
 pub const TIER_RULE: TierRule = TierRule::UNTIERED;
 
-/// Why the seat takes no sequence state: it runs no prompt cache.
-const NO_CACHE: &str = "the glimmer seat runs no prompt cache";
+/// The seat's name in prompt-cache type-mismatch refusals.
+const WHOSE: &str = "glimmer";
 
 /// Why a prefix deeper than the window rings' reach is not kept.
 const NO_STEP_BACK: &str =
@@ -239,7 +246,7 @@ impl Glimmer {
             .into());
         }
         let opened = t.elapsed();
-        let mut m = GlimmerBody::open_placed(file, &plan, &inputs, 0, a.host)?;
+        let mut m = GlimmerBody::open_placed_slots(file, &plan, &inputs, 0, a.host, a.slots)?;
         // The pass before the capture: its buffers are the body's, and a capture records the body
         // as it then stands.
         let passed = feed_of()? == PrefillMode::Batch;
@@ -278,28 +285,6 @@ impl Glimmer {
         } else {
             None
         };
-        if let Some((card, rate)) = &a.lane {
-            record::lane(card, rate).eprint();
-        }
-        let total = t.elapsed();
-        let r = Record::new(&record::LOAD_HYBRID)
-            .w("arch", <GlimmerBody as ChainBody>::arch().name())
-            .u("resident_bytes", m.resident_bytes())
-            .u("ctx", a.ctx)
-            .u("slots", a.slots.get())
-            .u("layers", m.layers().len())
-            .u("host_experts", 0)
-            .u("card_experts", 0)
-            .u("graph_nodes", nodes)
-            .u("group", a.group)
-            .w("pin_main", if a.pin_main { "on" } else { "off" })
-            .w("pinned", pinned);
-        let r = match pass_rows {
-            Some(rows) => r.u("pass_rows", rows),
-            None => r,
-        };
-        r.f("load_s", total.as_secs_f64()).eprint();
-        record::eprint_load_phases(&m, total, opened);
         let ctx_u32 = u32::try_from(plan.ctx_max)
             .map_err(|_| format!("the plan's ctx_max {} passes u32", plan.ctx_max))?;
         let mut s = Session::from_model(m, ctx_u32);
@@ -311,7 +296,7 @@ impl Glimmer {
                     width,
                 }),
                 _,
-            ) => ServedDraft::lookup(&mut s, 1, width, &mut Quiet, None)?,
+            ) => ServedDraft::lookup(&mut s, a.slots.get(), width, &mut Quiet, None)?,
             (
                 Some(Drafting {
                     word: Draft::Dspark,
@@ -360,6 +345,31 @@ impl Glimmer {
                 return Err("the draft the run parsed has no file to open".into());
             }
         };
+        if a.slots.get() > 1 {
+            s.add_slots(a.slots.get())?;
+        }
+        if let Some((card, rate)) = &a.lane {
+            record::lane(card, rate).eprint();
+        }
+        let total = t.elapsed();
+        let r = Record::new(&record::LOAD_HYBRID)
+            .w("arch", <GlimmerBody as ChainBody>::arch().name())
+            .u("resident_bytes", s.model().resident_bytes())
+            .u("ctx", a.ctx)
+            .u("slots", a.slots.get())
+            .u("layers", s.model().layers().len())
+            .u("host_experts", 0)
+            .u("card_experts", 0)
+            .u("graph_nodes", nodes)
+            .u("group", a.group)
+            .w("pin_main", if a.pin_main { "on" } else { "off" })
+            .w("pinned", pinned);
+        let r = match pass_rows {
+            Some(rows) => r.u("pass_rows", rows),
+            None => r,
+        };
+        r.f("load_s", total.as_secs_f64()).eprint();
+        record::eprint_load_phases(s.model(), total, opened);
         Ok(Glimmer {
             s,
             ctx: a.ctx,
@@ -375,6 +385,22 @@ impl Seat for Glimmer {
 
     fn ctx_max(&self) -> usize {
         self.ctx
+    }
+
+    /// The resident sequences the seat made at its open (`app::Session::slots`).
+    fn slots(&self) -> usize {
+        self.s.slots()
+    }
+
+    /// Switch the live sequence to `slot` (`app::Session::select_slot`): pointer swap, no device
+    /// work. Notifies any attached draft that the target moved (`ServedDraft::moved`).
+    fn select(&mut self, slot: usize) -> Result<(), GateError> {
+        if slot == self.s.selected() {
+            return Ok(());
+        }
+        self.s.select_slot(slot)?;
+        self.draft.moved();
+        Ok(())
     }
 
     /// The body's prompt ([`bloomery_gpu_glimmer::prompt`]: the pass on a load that made one, one
@@ -482,13 +508,27 @@ impl Seat for Glimmer {
         Vec::new()
     }
 
-    /// Never asked: the seat's prompt cache budget is 0.
+    /// The sequence state ([`seq_save`]), as the host-RAM prompt cache holds it.
     fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
-        Err(format!("a snapshot: {NO_CACHE}").into())
+        let state = seq_save(self.s.model_mut())?;
+        Ok(Arc::new(Cached::<GlimmerSeq, ()>::landed(state, ())))
     }
 
-    fn resume(&mut self, _state: &dyn Saved) -> Result<(), GateError> {
-        Err(format!("a resume: {NO_CACHE}").into())
+    /// Put `state` back ([`seq_resume`]) after resetting the live sequence.
+    fn resume(&mut self, state: &dyn Saved) -> Result<(), GateError> {
+        put_back(self, state, WHOSE, |g, body| {
+            seq_resume(g.s.model_mut(), body).map(|()| body.positions())
+        })
+        .map(drop)
+    }
+
+    /// Put back the first `n` positions of `state` ([`seq_resume_prefix`]) within the sliding-window
+    /// rings' reach; returns the position the model stands at after restoration.
+    fn resume_prefix(&mut self, state: &dyn Saved, n: usize) -> Result<usize, GateError> {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        put_back(self, state, WHOSE, |g, body| {
+            seq_resume_prefix(g.s.model_mut(), body, n)
+        })
     }
 
     fn props(&self, p: EngineProps) -> EngineProps {
@@ -505,6 +545,25 @@ impl Seat for Glimmer {
     }
 }
 
+impl PutBack for Glimmer {
+    type Body = GlimmerSeq;
+    type Side = ();
+
+    fn takes(&self, _side: &()) -> Result<(), GateError> {
+        Ok(())
+    }
+
+    fn reset_selected(&mut self) -> Result<(), GateError> {
+        Ok(self.s.model_mut().reset()?)
+    }
+
+    fn unpark(&mut self, _side: &()) -> Result<(), GateError> {
+        // The target now stands at the restored prefix; any attached draft forgets its prior
+        // state on the selected slot so the next prompt call resumes cleanly.
+        self.draft.replaced(self.s.selected())
+    }
+}
+
 impl Tiered for Glimmer {
     type H = Hparams;
     type Flags = Flags;
@@ -516,9 +575,10 @@ impl Tiered for Glimmer {
     const FAMILY: &'static str = "glimmer";
     const SERVES: &'static str = "muse-glimmer";
 
-    /// The body holds one sequence and no resident slots: `--parallel` above 1 is refused by name
-    /// before any plan.
-    const RESIDENT: bool = false;
+    /// The body holds `N` resident sequences (`--parallel N|auto`), stepped one slot at a time
+    /// (`ONE_PASS = false`, `pass=turns` above 1).
+    const RESIDENT: bool = true;
+    const ONE_PASS: bool = false;
 
     /// The seat serves the lookup and DFlash2 drafts ([`ServedDraft`]).
     const DRAFTS: bool = true;
@@ -617,9 +677,23 @@ impl Tiered for Glimmer {
         Ok(())
     }
 
-    /// The seat takes no flag beside the common ones.
-    fn flags(_flag: &str, _value: &str, _out: &mut Flags) -> Result<bool, GateError> {
-        Ok(false)
+    /// The seat takes `--cache-ram` beside the common flags.
+    fn flags(flag: &str, _value: &str, _out: &mut Flags) -> Result<bool, GateError> {
+        Ok(tiered::takes_cache_ram(flag))
+    }
+
+    /// Host-RAM prompt cache budget ([`tiered::cache_budget`] over [`seq_bytes`]).
+    fn cache_budget(
+        _flags: &Self::Flags,
+        ram: Option<u64>,
+        plan: &Plan<'_>,
+        pool: u64,
+        slot_ctx: usize,
+        inputs: &PlanInputs<Self::H>,
+    ) -> Result<u64, GateError> {
+        tiered::cache_budget(ram, plan, pool, slot_ctx, |n| {
+            seq_bytes(inputs, slot_ctx, n)
+        })
     }
 
     /// How the load runs a prompt ([`feed_of`]): under `batch` the run's own plan, whose inputs

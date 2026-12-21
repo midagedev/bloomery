@@ -1234,15 +1234,15 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: at("crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs", "Draft::Dspark"),
         draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs", "const DRAFTS: bool = true;"),
-        parallel: waived("the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan", "lead", "2026-12-20", "one resident sequence in 0.4.10; multi-slot stores come after the release"),
+        parallel: at("crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs", "const RESIDENT: bool = true;"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
         ctx_floor: waived("planned G7: the K/V planes grow past a floor (f16 or Q8_0 planes)", "lead", "2026-12-20", "0.4.10 sizes f16 K/V planes to the card budget up front; K/V floor and Q8_0 rooms come after"),
         tools: at("crates/model/src/arch/glimmer/spec.rs", "ToolFormat::"),
         images: waived("planned G9: the vision tower and projector (no encoder reads this checkpoint yet)", "lead", "2026-12-20", "0.4.10 ships the text trunk and DFlash2 drafter; the vision encoder comes after"),
-        prompt_cache: waived(STUB_NO_CACHE, "lead", "2026-12-20", "0.4.10 ships without prompt cache for Glimmer; snapshot/resume comes with checkpoints"),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs", "takes_cache_ram("),
         slot_file: waived(NO_SLOT_FILE, "lead", "2026-12-20", "0.4.10 ships without slot save/restore for Glimmer"),
         cache_file: waived(NO_CACHE_FILE, "lead", "2026-12-20", "0.4.10 ships without cache file persistence for Glimmer"),
-        kv_share: na(ONE_SLOT_NO_SHARE),
+        kv_share: missing(NO_SHARE),
         draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs", "fn drafts_sampled(&self) -> bool"),
         giveback: na(NO_ROOMS),
         cut: at("crates/gpu-glimmer/src/body.rs", "cut_keeps("),
@@ -2037,22 +2037,28 @@ mod tests {
             .collect()
     }
 
-    /// The README's supported-models table (`| Model family |`): each model name listed in its
-    /// first column (bold markers and parenthetical notes stripped, split on `/`).
+    /// The README's supported-models table (`| Category | Model families |`): each bold model name
+    /// listed in its second column (split on `/`).
     fn readme_models() -> Vec<String> {
         let (mut out, mut inside) = (Vec::new(), false);
         for line in repo_file("README.md").lines() {
-            if line.starts_with("| Model family |") {
+            if line.starts_with("| Category | Model families |") {
                 inside = true;
             } else if !line.starts_with('|') {
                 inside = false;
             } else if inside && !line.starts_with("|---") {
-                let cell = line.split('|').nth(1).unwrap_or_default();
-                let cleaned = plain(cell).replace("**", "").replace('*', "");
-                for model in cleaned.split('/').map(str::trim) {
-                    if !model.is_empty() {
-                        out.push(model.to_owned());
+                let cell = plain(line.split('|').nth(2).unwrap_or_default());
+                let mut rest = cell.as_str();
+                while let Some((_, after_open)) = rest.split_once("**") {
+                    let Some((bold, tail)) = after_open.split_once("**") else {
+                        break;
+                    };
+                    for model in bold.split('/').map(str::trim) {
+                        if !model.is_empty() {
+                            out.push(model.to_owned());
+                        }
                     }
+                    rest = tail;
                 }
             }
         }

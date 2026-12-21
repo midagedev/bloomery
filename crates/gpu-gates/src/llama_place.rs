@@ -984,6 +984,7 @@ pub(crate) const SEAT_FAMILIES: &[(&str, &[&str])] = &[
     ("mistrallarge4", &["mistrallarge4"]),
     ("mistral5", &["mistral5"]),
     ("ergo", &["ergo"]),
+    ("glimmer", &["glimmer"]),
     (HOST_SEAT, &["host"]),
 ];
 

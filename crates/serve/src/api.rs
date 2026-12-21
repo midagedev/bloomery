@@ -451,6 +451,7 @@ impl Server {
     ) -> Result<Self, ServeError> {
         let template = ChatTemplate::parse(&config.chat_template)?;
         let thinking_off = probe_thinking_off(&template)?;
+        let effort_aliases = probe_effort_aliases(&template);
         let tool_format = ToolFormat::of_chat_template(&template);
         let answer_open = probe_answer_open(&template, tool_format);
         let object_arguments = needs_object_arguments(&template);
@@ -491,6 +492,9 @@ impl Server {
             config.sampler.unwrap_or_else(sampling::reference_factory),
         );
         if let Some(note) = thinking_off.note() {
+            eprintln!("bloomery-serve: {note}");
+        }
+        if let Some(note) = effort_aliases.note() {
             eprintln!("bloomery-serve: {note}");
         }
         if let Some(open) = answer_open {
@@ -534,6 +538,7 @@ impl Server {
             object_arguments,
             typed_content: keeps_typed_content(template.source()),
             thinking_off,
+            effort_aliases,
             answer_open,
             preparation: config
                 .chat_preparation
@@ -927,6 +932,9 @@ struct State {
     /// How the template answers `reasoning_effort: "none"`
     /// ([`probe_thinking_off`]), decided once.
     thinking_off: ThinkingOff,
+    /// OpenAI effort words rejected by this template mapped to its nearest supported word
+    /// ([`probe_effort_aliases`]), e.g. `"max" -> "xhigh"` and `"minimal" -> "low"` on Glimmer.
+    effort_aliases: EffortAliases,
     /// What a request for no thinking appends to the prompt on a template that writes no
     /// generation prompt and leaves the model to open its own block ([`probe_answer_open`]),
     /// decided once; `None` on every other template.
@@ -3886,7 +3894,7 @@ fn render_chat(state: &State, b: &Map<String, Value>) -> Result<Rendered, ApiErr
             "add_generation_prompt".into(),
             Value::Bool(generation_prompt),
         );
-        let mut off = thinking_vars(body, &mut vars, state.thinking_off)?;
+        let mut off = thinking_vars(body, &mut vars, state.thinking_off, state.effort_aliases)?;
         if state.tool_format == ToolFormat::Inkling && reasoning_budget(body)? == Some(0) {
             // A budget of 0 is the request for no thinking: the effort the client did not name is
             // the template's word for it, so the prompt is the one `"none"` makes.
@@ -4284,6 +4292,72 @@ fn probe_thinking_off(t: &ChatTemplate) -> Result<ThinkingOff, TemplateError> {
     })
 }
 
+/// Template-specific effort aliases discovered once at bind ([`probe_effort_aliases`]): when a
+/// template explicitly rejects `"max"` or `"minimal"` (via `raise_exception`, e.g. Muse Glimmer's
+/// `low/medium/high/xhigh` table) and accepts the nearest supported word (`"xhigh"` / `"low"`),
+/// requests using those OpenAI words are translated cleanly instead of failing with 400.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct EffortAliases {
+    max_as: Option<&'static str>,
+    minimal_as: Option<&'static str>,
+}
+
+impl EffortAliases {
+    fn resolve(self, effort: &str) -> &str {
+        match effort {
+            "max" => self.max_as.unwrap_or("max"),
+            "minimal" => self.minimal_as.unwrap_or("minimal"),
+            other => other,
+        }
+    }
+
+    fn note(self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(to) = self.max_as {
+            parts.push(format!("reasoning_effort \"max\" is sent as \"{to}\""));
+        }
+        if let Some(to) = self.minimal_as {
+            parts.push(format!("reasoning_effort \"minimal\" is sent as \"{to}\""));
+        }
+        (!parts.is_empty()).then(|| format!("chat template: {}", parts.join("; ")))
+    }
+}
+
+fn probe_effort_aliases(t: &ChatTemplate) -> EffortAliases {
+    let render = |effort: Option<&str>| {
+        let mut vars = Map::new();
+        vars.insert(
+            "messages".into(),
+            json!([{"role": "user", "content": "hi"}]),
+        );
+        vars.insert("add_generation_prompt".into(), json!(true));
+        vars.insert("bos_token".into(), json!(""));
+        vars.insert("eos_token".into(), json!(""));
+        if let Some(e) = effort {
+            vars.insert("reasoning_effort".into(), json!(e));
+        }
+        t.render(&vars)
+    };
+    let Ok(unset) = render(None) else {
+        return EffortAliases::default();
+    };
+    let max_as = if render(Some("max")).is_err() {
+        ["xhigh", "high"]
+            .into_iter()
+            .find(|&cand| render(Some(cand)).is_ok())
+    } else {
+        None
+    };
+    let minimal_as = if render(Some("minimal")).is_err() {
+        ["low"]
+            .into_iter()
+            .find(|&cand| render(Some(cand)).is_ok_and(|r| r != unset))
+    } else {
+        None
+    };
+    EffortAliases { max_as, minimal_as }
+}
+
 /// An assistant turn's text no template writes: [`probe_answer_open`] finds where the turn's
 /// text starts by it.
 const PROBE_ANSWER: &str = "bloomery-probe-answer";
@@ -4580,6 +4654,7 @@ fn thinking_vars(
     b: &Map<String, Value>,
     vars: &mut Map<String, Value>,
     how: ThinkingOff,
+    aliases: EffortAliases,
 ) -> Result<bool, ApiError> {
     let kwargs = match b.get("chat_template_kwargs") {
         None | Some(Value::Null) => None,
@@ -4677,7 +4752,11 @@ fn thinking_vars(
         }
         (false, how) => {
             if let Some(v) = effort {
-                vars.insert("reasoning_effort".into(), v.clone());
+                let mapped = match v.as_str() {
+                    Some(s) => Value::String(aliases.resolve(s).to_owned()),
+                    None => v.clone(),
+                };
+                vars.insert("reasoning_effort".into(), mapped);
                 if thinking.is_none() && matches!(how, ThinkingOff::Switch { opt_in: true, .. }) {
                     thinking = Some(true);
                 }
@@ -15188,7 +15267,9 @@ mod tests {
                 json!([{"role": "user", "content": "hi"}]),
             );
             vars.insert("add_generation_prompt".into(), json!(true));
-            let off = super::thinking_vars(b, &mut vars, how).map_err(|e| (e.code, e.message))?;
+            let aliases = super::probe_effort_aliases(&tmpl);
+            let off = super::thinking_vars(b, &mut vars, how, aliases)
+                .map_err(|e| (e.code, e.message))?;
             let prompt = tmpl.render(&vars).expect("renders");
             Ok((prompt, off))
         };
@@ -15259,5 +15340,45 @@ mod tests {
         let msg_off = parser_off.message();
         assert_eq!(msg_off.reasoning, "");
         assert_eq!(msg_off.content, "Hello, world!");
+    }
+
+    #[test]
+    fn effort_aliases_maps_max_and_minimal_on_glimmer_template() {
+        let src = concat!(
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}",
+            "{%- set map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}",
+            "{%- if not (reasoning_effort is string and reasoning_effort in map) -%}",
+            "{{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort) -}}",
+            "{%- endif -%}",
+            "Reasoning strength: {{ map[reasoning_effort] }}.",
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+        );
+        let tmpl = ChatTemplate::parse(src).expect("glimmer template parses");
+        let how = super::probe_thinking_off(&tmpl).expect("thinking probe");
+        assert_eq!(how, ThinkingOff::LowEffort);
+        let aliases = super::probe_effort_aliases(&tmpl);
+        assert_eq!(aliases.max_as, Some("xhigh"));
+        assert_eq!(aliases.minimal_as, Some("low"));
+        for (req, want) in [
+            ("none", "Reasoning strength: 8."),
+            ("minimal", "Reasoning strength: 8."),
+            ("low", "Reasoning strength: 8."),
+            ("medium", "Reasoning strength: 32."),
+            ("high", "Reasoning strength: 256."),
+            ("xhigh", "Reasoning strength: 512."),
+            ("max", "Reasoning strength: 512."),
+        ] {
+            let body = json!({"reasoning_effort": req});
+            let mut vars = serde_json::Map::new();
+            vars.insert(
+                "messages".into(),
+                json!([{"role": "user", "content": "hi"}]),
+            );
+            vars.insert("add_generation_prompt".into(), json!(true));
+            super::thinking_vars(body.as_object().unwrap(), &mut vars, how, aliases)
+                .unwrap_or_else(|e| panic!("{req}: {}", e.message));
+            let rendered = tmpl.render(&vars).expect(req);
+            assert!(rendered.starts_with(want), "{req}: got {rendered}");
+        }
     }
 }

@@ -3,9 +3,11 @@
 //! name and the card's embedding lookup. Weights, kernels and scratch belong to the load; the
 //! stores and their high-water mark to the sequence.
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
 use bloomery_gpu::attention_h128::{ArmSites, Binding, Cache, Kernels, Scratch as AttnScratch};
+use bloomery_gpu::checkpoint::saved::Identity;
 use bloomery_gpu::draft_taps::DraftTaps;
 use bloomery_gpu::elem::GatedJoin;
 use bloomery_gpu::folder::Model;
@@ -20,7 +22,7 @@ use bloomery_gpu::q38::Q38Kernels;
 use bloomery_gpu::rope_table::{RopeRows, RopeSpec, RopeTable};
 use bloomery_gpu::site::{ByName, ByNameKernels};
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{Gpu, GpuError, GpuModel};
+use bloomery_gpu::{DeviceBufferRaw, Gpu, GpuError, GpuModel};
 
 use bloomery_levers::HostCfg;
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -237,6 +239,7 @@ impl Taps {
 /// The Glimmer body. Weights, kernels and scratch belong to the load; the stores and their
 /// high-water mark to the one resident sequence.
 pub struct GlimmerBody {
+    pub(crate) who: Identity,
     pub(crate) bindings: Vec<Binding>,
     pub(crate) stores: Vec<Cache>,
     pub(crate) k: Kernels,
@@ -274,6 +277,10 @@ pub struct GlimmerBody {
     pub(crate) attn_narrow: bool,
     /// Whether a walk of more than one row runs the step's arms ([`set_rows_exact`]).
     pub(crate) rows_exact: bool,
+    /// Resident sequences the load's plan counts ([`open_placed_slots`]).
+    slots_planned: usize,
+    /// Resident sequences allocated so far (1 for the live sequence at load).
+    slots_made: usize,
 }
 
 pub type GlimmerModel = GpuModel<GlimmerBody>;
@@ -357,7 +364,7 @@ impl GlimmerBody {
         gpu: &Gpu,
         file: &Split,
         w: &Weights,
-        (plan, inputs, card): (&Plan<'_>, &PlanInputs, usize),
+        (plan, inputs, card, slots): (&Plan<'_>, &PlanInputs, usize, NonZeroUsize),
     ) -> Result<Self, GpuError> {
         gpu.context().bind_to_thread()?;
         let spec = &inputs.spec;
@@ -368,6 +375,7 @@ impl GlimmerBody {
                 spec.layers.len()
             )));
         }
+        let who = Identity::of_load(Arch::MuseGlimmer.name(), file, gpu, ctx)?;
         let hidden = spec.hidden as usize;
         let bindings = spec
             .layers
@@ -459,6 +467,7 @@ impl GlimmerBody {
             .map(|e| (e.scale, e.softcap))
             .ok_or_else(|| shape("a head with no logit epilogue"))?;
         let body = Self {
+            who,
             k: Kernels::load(gpu)?,
             step: Bufs::new(gpu, &bindings, STEP_ROWS, (hidden, ff))?,
             by,
@@ -484,6 +493,8 @@ impl GlimmerBody {
             pass: None,
             attn_narrow: true,
             rows_exact: false,
+            slots_planned: slots.get(),
+            slots_made: 1,
         };
         refuse_scratch_past(
             WHAT,
@@ -506,6 +517,20 @@ impl GlimmerBody {
         card: usize,
         host: HostCfg,
     ) -> Result<GlimmerModel, GpuError> {
+        Self::open_placed_slots(file, plan, inputs, card, host, NonZeroUsize::MIN)
+    }
+
+    /// A placed load planned for `slots` resident sequences ([`Slots`],
+    /// `PlanInputs::plan_with_slots`): sequence 0 is allocated at load, and the caller adds up to
+    /// `slots - 1` parked sequences via [`GpuModel::add_slots`].
+    pub fn open_placed_slots(
+        file: impl Into<Model>,
+        plan: &Plan<'_>,
+        inputs: &PlanInputs,
+        card: usize,
+        host: HostCfg,
+        slots: NonZeroUsize,
+    ) -> Result<GlimmerModel, GpuError> {
         let (file, origin) = file.into().into_origin(Residency::Off, plan)?;
         GpuModel::load_placed_bytes(
             file,
@@ -514,7 +539,7 @@ impl GlimmerBody {
             card,
             host,
             |_, _, _, _| Ok(()),
-            |gpu, file, w, _set| Self::load(gpu, &file, w, (plan, inputs, card)),
+            |gpu, file, w, _set| Self::load(gpu, &file, w, (plan, inputs, card, slots)),
         )
     }
 
@@ -557,6 +582,23 @@ impl GlimmerBody {
                     b.window() as u64,
                 )
             })
+    }
+
+    /// Zero every layer's K and V stores on `gpu`'s stream before restoring a saved sequence.
+    pub(crate) fn clear_stores(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        let stream = gpu.stream();
+        for s in &mut self.stores {
+            s.k.zero_raw(stream)?;
+            s.v.zero_raw(stream)?;
+        }
+        Ok(())
+    }
+
+    /// Record the live position `pos` and greatest written end `written_end` after a saved
+    /// sequence prefix has been restored onto `self`.
+    pub(crate) fn stand_at(&mut self, pos: u32, written_end: u32) {
+        self.held = pos;
+        self.at = written_end;
     }
 }
 
@@ -647,29 +689,62 @@ impl Rollback for GlimmerBody {
     }
 }
 
-/// The body holds one sequence: its layers' planes and rings are one context's. The serve seats'
-/// draft owners ([`Slots`]) select and count slots of every body; here slot 0 is the only one, so
-/// a select of it is a no-op and a second resident sequence is refused by name.
+/// One resident sequence of the load ([`Slots`], what a select exchanges): its layers' attention
+/// stores, the position those stores stand at, and the greatest written end those stores hold.
+/// Switching slots exchanges buffer handles and counters without device work; each slot's captured
+/// step graphs travel beside it inside [`GpuModel`].
+pub struct Seq {
+    stores: Vec<Cache>,
+    held: u32,
+    at: u32,
+}
+
 impl Slots for GlimmerBody {
-    type Seq = ();
+    type Seq = Seq;
 
-    /// Refused by name: a second resident sequence is never made. The seat refuses `--parallel`
-    /// above one before any plan.
-    fn new_seq(&mut self, _gpu: &Gpu) -> Result<(), GpuError> {
-        Err(shape(
-            "the glimmer body holds one sequence: no second resident sequence is made",
-        ))
+    /// A sequence of the load's shape in the state the load leaves ([`ChainBody::reset`]'s
+    /// contract): zeroed K/V caches for every layer. Refused by name past the sequences the load's
+    /// plan counts ([`GlimmerBody::open_placed_slots`]) or when the card has fewer free bytes than
+    /// the stores take. Load-time allocation.
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Seq, GpuError> {
+        if self.slots_made >= self.slots_planned {
+            return Err(shape(format!(
+                "sequence {} of a plan that counts {} resident sequences; plan the load for as \
+                 many as it serves (PlanInputs::plan_with_slots, GlimmerBody::open_placed_slots)",
+                self.slots_made + 1,
+                self.slots_planned
+            )));
+        }
+        let need = self.store_bytes();
+        let free = gpu.alloc_room()?;
+        if need > free {
+            return Err(shape(format!(
+                "a sequence of {need} B of stores, and the card has {free} B free"
+            )));
+        }
+        let stores = self
+            .bindings
+            .iter()
+            .map(|b| Cache::new(gpu, b))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Count only after allocation succeeds.
+        self.slots_made += 1;
+        Ok(Seq {
+            stores,
+            held: 0,
+            at: 0,
+        })
     }
 
-    /// Refused by name: no sequence is ever parked ([`Slots::new_seq`]), so there is nothing to
-    /// exchange.
-    fn swap_seq(&mut self, _gpu: &Gpu, _seq: &mut ()) -> Result<(), GpuError> {
-        Err(shape(
-            "the glimmer body holds one sequence: nothing to exchange",
-        ))
+    /// Exchange the live sequence's stores and counters with `seq`'s: pointer moves, no device work.
+    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+        std::mem::swap(&mut self.stores, &mut seq.stores);
+        std::mem::swap(&mut self.held, &mut seq.held);
+        std::mem::swap(&mut self.at, &mut seq.at);
+        Ok(())
     }
 
-    /// The one sequence's stores.
+    /// Device bytes one sequence holds: its stores.
     fn seq_bytes(&self) -> usize {
         self.store_bytes()
     }

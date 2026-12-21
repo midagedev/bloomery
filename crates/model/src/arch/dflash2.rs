@@ -332,8 +332,9 @@ pub enum Ty {
     Q8_0,
 }
 
-/// The file types a matrix is read from, as [`Ty::Q8_0`] takes them.
-pub const MATRIX_TYPES: &str = "Q8_0, or Q4_K or BF16 quantized to Q8_0 at load";
+/// The file types a matrix is read from, as [`Ty::Q8_0`] takes them (every matrix quant type
+/// `gguf::quant::dequant_row` decodes cleanly, quantized to Q8_0 at load).
+pub const MATRIX_TYPES: &str = "Q8_0, or any GGUF matrix quant supported by gguf::quant::dequant_row quantized to Q8_0 at load";
 
 impl Ty {
     /// Whether a tensor of the file's type `ty` is read as this type.
@@ -341,7 +342,32 @@ impl Ty {
     pub fn takes(self, ty: GgmlType) -> bool {
         match self {
             Ty::F32 => ty == GgmlType::F32,
-            Ty::Q8_0 => matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::BF16),
+            Ty::Q8_0 => matches!(
+                ty,
+                GgmlType::Q8_0
+                    | GgmlType::Q4_K
+                    | GgmlType::Q5_K
+                    | GgmlType::Q6_K
+                    | GgmlType::Q3_K
+                    | GgmlType::Q2_K
+                    | GgmlType::Q5_0
+                    | GgmlType::Q5_1
+                    | GgmlType::Q2_0
+                    | GgmlType::IQ4_NL
+                    | GgmlType::IQ4_XS
+                    | GgmlType::IQ3_S
+                    | GgmlType::IQ3_XXS
+                    | GgmlType::IQ2_S
+                    | GgmlType::IQ2_XS
+                    | GgmlType::IQ2_XXS
+                    | GgmlType::IQ1_S
+                    | GgmlType::IQ1_M
+                    | GgmlType::MXFP4
+                    | GgmlType::NVFP4
+                    | GgmlType::BF16
+                    | GgmlType::F16
+                    | GgmlType::F32
+            ),
         }
     }
 }
@@ -435,17 +461,28 @@ mod tests {
     use super::{Conv, Hparams, Selector, Ty, tensors};
     use gguf::GgmlType;
 
-    /// A matrix is read from Q8_0 as stored and from Meta's Q4_K and BF16 (quantized at load); any
-    /// other type, and a matrix type for a gain, is refused.
+    /// A matrix is read from Q8_0 as stored or from any dequantizable GGUF matrix type
+    /// (including Meta's Q4_K/BF16 and Unsloth's mixed Q4_K/Q5_K/Q6_K/IQ4 drafts); unsupported
+    /// types such as Q4_0, and matrix types for F32 gains, are refused.
     #[test]
     fn matrices_take_meta_s_types() {
-        for ty in [GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::BF16] {
+        for ty in [
+            GgmlType::Q8_0,
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ4_NL,
+            GgmlType::IQ4_XS,
+            GgmlType::BF16,
+            GgmlType::F16,
+        ] {
             assert!(Ty::Q8_0.takes(ty), "{ty:?}");
             assert!(!Ty::F32.takes(ty), "a gain of {ty:?}");
         }
-        for ty in [GgmlType::F16, GgmlType::Q6_K, GgmlType::F32, GgmlType::Q4_0] {
+        for ty in [GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q8_K] {
             assert!(!Ty::Q8_0.takes(ty), "{ty:?}");
         }
+        assert!(Ty::Q8_0.takes(GgmlType::F32));
         assert!(Ty::F32.takes(GgmlType::F32));
     }
 

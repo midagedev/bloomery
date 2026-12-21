@@ -429,6 +429,10 @@ impl Binding {
         self.capacity
     }
     #[must_use]
+    pub fn kv_heads(&self) -> usize {
+        self.kv
+    }
+    #[must_use]
     pub fn window(&self) -> usize {
         self.window
     }
@@ -1154,6 +1158,14 @@ impl Cache {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.k.num_bytes() + self.v.num_bytes()
+    }
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    #[must_use]
+    pub fn kv_heads(&self) -> usize {
+        self.kv
     }
 }
 

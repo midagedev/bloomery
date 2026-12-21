@@ -567,15 +567,15 @@ cell	glimmer	cuda	checkpoint	waived	sliding-window layers: only the live sequenc
 cell	glimmer	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	glimmer	cuda	draft_block	attached	crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs	Draft::Dspark
 cell	glimmer	cuda	draft_lookup	attached	crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs	const DRAFTS: bool = true;
-cell	glimmer	cuda	parallel	waived	the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan	lead|2026-12-20|one resident sequence in 0.4.10; multi-slot stores come after the release
+cell	glimmer	cuda	parallel	attached	crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs	const RESIDENT: bool = true;
 cell	glimmer	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	choose_ctx(
 cell	glimmer	cuda	ctx_floor	waived	planned G7: the K/V planes grow past a floor (f16 or Q8_0 planes)	lead|2026-12-20|0.4.10 sizes f16 K/V planes to the card budget up front; K/V floor and Q8_0 rooms come after
 cell	glimmer	cuda	tools	attached	crates/model/src/arch/glimmer/spec.rs	ToolFormat::
 cell	glimmer	cuda	images	waived	planned G9: the vision tower and projector (no encoder reads this checkpoint yet)	lead|2026-12-20|0.4.10 ships the text trunk and DFlash2 drafter; the vision encoder comes after
-cell	glimmer	cuda	prompt_cache	waived	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	lead|2026-12-20|0.4.10 ships without prompt cache for Glimmer; snapshot/resume comes with checkpoints
+cell	glimmer	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs	takes_cache_ram(
 cell	glimmer	cuda	slot_file	waived	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	lead|2026-12-20|0.4.10 ships without slot save/restore for Glimmer
 cell	glimmer	cuda	cache_file	waived	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	lead|2026-12-20|0.4.10 ships without cache file persistence for Glimmer
-cell	glimmer	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	glimmer	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	glimmer	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs	fn drafts_sampled(&self) -> bool
 cell	glimmer	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	glimmer	cuda	cut	attached	crates/gpu-glimmer/src/body.rs	cut_keeps(
