@@ -735,6 +735,13 @@ impl SeatFlags {
             if a.cache.take_keep(flag) {
                 continue;
             }
+            // `--no-mmproj-offload` has no value; offer it to seats with vision flags.
+            if flag == "--no-mmproj-offload" {
+                if !own(flag, "")? {
+                    return Err(format!("unknown argument {flag}: {usage}").into());
+                }
+                continue;
+            }
             let v = it
                 .next()
                 .ok_or_else(|| format!("{flag} needs a value, or is unknown: {usage}"))?;

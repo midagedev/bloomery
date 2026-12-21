@@ -1947,16 +1947,45 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     chosen.record().eprint();
     let place = chosen.place;
     // The image encoder before the plan: its bytes are a reserve of the stage card unless it sits
-    // on a card the placement leaves off the plan.
+    // on a card the placement leaves off the plan or offloads to host CPU (`vision_seat::kept`).
     let vision = vision_of(&vision_flags, place, hp.n_embd, &weights)?;
     // The side model's seat before the plan, which holds its bytes when it sits on the stage card.
     let side = side.read()?;
     let side_seat = side.as_ref().map(|s| s.seat(place)).transpose()?;
+    let makers = (place.machine_untiered()?, place.machine_whole()?);
+    let vision = vision_seat::kept(vision, &vision_flags, |v| {
+        let probe_held = Beside {
+            image: v.and_then(|o| o.seat.reserve),
+            embedding: side_seat.as_ref().and_then(|s| s.reserve),
+        };
+        let mut m = (makers.1)(inputs.model.layers);
+        beside::reserve_on(&mut m, probe_held);
+        let s = Shape::of(
+            &inputs,
+            &m,
+            &plan_levers,
+            matches!(weights, Weights::File(..)),
+        );
+        let c = a.ctx.map_or(SEAT_STEPS.floor, |n| n as u64);
+        let at_m = machine_at(
+            makers,
+            (inputs.model.layers, probe_held),
+            (s, None),
+            (&inputs, c),
+        )
+        .map_err(|e| s.refusal(probe_held, place, e))?;
+        let plan = plan_on(&at_m, (&inputs, &plan_levers), (s, false), c)
+            .map_err(|e| s.refusal(probe_held, place, e))?;
+        if s == Shape::Whole {
+            Ok(vision_seat::Cost::whole(c))
+        } else {
+            Ok(vision_seat::Cost::of(&plan, c))
+        }
+    })?;
     let held = Beside {
         image: vision.as_ref().and_then(|v| v.seat.reserve),
         embedding: side_seat.as_ref().and_then(|s| s.reserve),
     };
-    let makers = (place.machine_untiered()?, place.machine_whole()?);
     // The whole-card machine: the shape is read by whether the whole-card plan holds, and the
     // card's names do not depend on where the table sits.
     let mut machine = (makers.1)(inputs.model.layers);

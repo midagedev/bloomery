@@ -53,6 +53,8 @@ pub(super) fn open(side: &Side, seat: &EncoderSeat) -> Result<Box<dyn Embed>, St
             .map(|p| {
                 let at = Opened {
                     path: p.path.clone(),
+                    projector: p.rule.projector,
+                    out_dim: p.out_dim,
                     seat: seat.clone(),
                     media: p.media.clone(),
                     cap: p.cap,

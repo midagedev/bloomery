@@ -3058,7 +3058,7 @@ pub static SLOT_CALL: Kind = Kind {
 pub static VISION: Kind = Kind {
     name: "vision",
     head: "vision",
-    doc: "The resident image encoder after its load: the card it sits on and whether that card is off the plan or the stage card's reserve, its weight and activation bytes, where the activations live (its own buffers or the prompt's arena), the most image tokens one image takes, and the load's seconds.",
+    doc: "The resident image encoder after its load: the card it sits on (or host for CPU offload) and whether that seat is off-plan, stage-reserve, on-demand, or host-offload, its resident weight and activation bytes (0 for on-demand), where the activations live (own, arena, on-demand, or host), the most image tokens one image takes, and the load's seconds.",
     parts: &[
         key("card", Word, ""),
         key("seat", Word, ""),
@@ -3089,7 +3089,7 @@ pub static EMBEDDING_SEAT: Kind = Kind {
 pub static VISION_SEAT: Kind = Kind {
     name: "vision_seat",
     head: "vision_seat",
-    doc: "The image encoder as the plan seats it, printed with the plan under --mmproj: the card it sits on and whether that card is off the plan (reserve 0) or the stage card's reserve in bytes, the tower's weight and activation bytes the seat was sized from, and the most image tokens one image takes. seat=not-loaded is a projector the --hf repo picked that the plan drops because its reserve costs the text model: reserve is what it would have taken, cost_experts and cost_ctx what it would have cost (0 when loaded), why the kind of cost (plan-cost: card experts and context positions; whole-load: the load that fits whole on one card would be placed; plan-refused: the plan refuses the reserve, refusal its reason).",
+    doc: "The image encoder as the plan seats it, printed with the plan under --mmproj: the card it sits on (or host for CPU offload) and whether that seat is off-plan (reserve 0), stage-reserve (reserve in bytes), on-demand (reserve 0, transient GPU when live VRAM allows else host CPU), or host-offload (reserve 0, CPU tower), the tower's weight and activation bytes the seat was sized from, and the most image tokens one image takes. seat=not-loaded is an auto-discovered projector that the plan drops because its reserve costs the text model and no CPU fallback tower makes the plan free: reserve is what it would have taken, cost_experts and cost_ctx what it would have cost (0 when loaded), why the kind of cost (plan-cost: card experts and context positions; whole-load: the load that fits whole on one card would be placed; plan-refused: the plan refuses the reserve, refusal its reason).",
     parts: &[
         key("card", Word, ""),
         key("seat", Word, ""),

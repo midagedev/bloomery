@@ -1884,8 +1884,7 @@ fn vision_of(
 /// after the rule asked the offer's plan, so the file is opened and held against the text model
 /// first, on the flag's own placement, and seated here.
 fn reseated(at: vision_seat::Opened, place: Place) -> Result<vision_seat::Opened, GateError> {
-    let seat = vision_seat::encoder_seat(place, at.card.total())?;
-    Ok(vision_seat::Opened { seat, ..at })
+    at.reseat(place)
 }
 
 /// The elastic settle's terms, read off the plan at the open: the card's margin, and its

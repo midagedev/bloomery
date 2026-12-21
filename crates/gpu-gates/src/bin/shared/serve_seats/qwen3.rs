@@ -2391,9 +2391,16 @@ fn open_minicpm(
         limits,
     };
     projector.check_text(text, token)?;
-    let seat = vision_seat::encoder_seat(place, projector.card.total())?;
+    let seat = vision_seat::seat_for_flags(
+        flags,
+        minicpmv::PROJECTOR_TYPE,
+        place,
+        projector.card.total(),
+    )?;
     Ok(vision_seat::Opened {
         path: projector.path,
+        projector: minicpmv::PROJECTOR_TYPE,
+        out_dim: projector.out_dim,
         seat,
         media: projector.media,
         cap: projector.cap,

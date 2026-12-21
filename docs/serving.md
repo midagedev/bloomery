@@ -1655,15 +1655,26 @@ The V4.1, Qwen3.8, Qwen3.6, MiniCPM-V 4.7, Sage-A1.5, GLM-5.3 and Clef seats rea
 encoder: `--mmproj <file>` names the model's encoder GGUF (on V4.1, `mmproj-DeepSeek-V4.1-Flash-BF16.gguf`, or the file llama.cpp mainline's `convert_hf_to_gguf.py --mmproj` writes: it leaves out `clip.vision.image_max_tokens` and `clip.vision.image_max_wh_ratio`, which the load takes from mtmd's values and names on stderr, and holds the patch embedding as f32, which the upload narrows to bf16 when every value is exact). Under
 `--hf` with no `--mmproj`, every image seat takes the repo's own projector, unless `--no-mmproj` says none. Qwen3.8
 skips that projector when its MTP draft is on or its prompt is fed a step an id, so it needs `--mmproj <file>` for
-images with MTP. The V4.1,
-qwen38, qwen3 and GLM-5.3 seats keep that projector only when the text model keeps the same card experts and context
-with it; otherwise one `vision` line gives its bytes and cost, and the seat serves text. A file you name with
-`--mmproj` is never dropped. Qwen3-30B-A3B has no encoder and refuses `--mmproj`. A file of another encoder is refused.
+images with MTP. The V4.1, qwen38, qwen3 and GLM-5.3 seats (and every tiered/hybrid vision seat) keep an auto-discovered projector resident on GPU
+when the text model keeps the same card experts and context with it; when a GPU stage reserve would shrink `--ctx`,
+evict card experts, break whole-card fit, or fail OOM, every registered vision projector (`qwen3vl_merger`, `pixtral`,
+`glm5v`, `deepseek41v`, `hy_v4_flash`, `inkling2v`, `minicpmv4_7`, `gemma4v`) automatically switches to adaptive
+on-demand offload (`seat=on-demand`, 0 B static VRAM reserve: probes live free GPU VRAM on each image request, loads
+the GPU tower transiently and frees it right after encoding when headroom allows, or falls back seamlessly to the
+pure-Rust host CPU tower when VRAM is tight). Use `--mmproj-offload auto|on-demand|gpu|cpu` to control this explicitly:
+`auto` (default), `on-demand` (always 0 B static VRAM reserve with transient GPU + CPU fallback), `gpu` (keep resident
+on GPU), or `cpu` / `--no-mmproj-offload` (always host CPU, `seat=host-offload`, 0 B GPU VRAM). Pass `--no-mmproj` to
+disable image input. An explicit `--mmproj <file>` under `auto` stays resident on GPU whenever it fits, and
+automatically switches to `seat=on-demand` if the GPU reserve would cause the requested plan (e.g. a large `--ctx`) to
+fail OOM. Qwen3-30B-A3B has no encoder and refuses `--mmproj`. A file of another encoder is refused.
 
 - **Sending an image.** PNG or JPEG bytes inside the request: an OpenAI `image_url` part holding a `data:` URL, or an
   Anthropic `image` block with a base64 source. Any other URL is refused, not fetched.
-- **Where the encoder sits.** It loads once at start and stays resident, on a card the plan leaves off, or as a named
-  reserve the plan counts on the stage card. The `vision` line names the card and the bytes (V4.1's is 1.31 GB).
+- **Where the encoder sits.** It sits on a card the plan leaves off (`seat=off-plan`), as a named reserve the plan
+  counts on the stage card (`seat=stage-reserve`), on-demand with 0 B static VRAM reserve (`seat=on-demand`, loading
+  onto GPU transiently per image when live VRAM permits else falling back to host CPU), or permanently on host CPU
+  (`seat=host-offload`, 0 B GPU VRAM, via `--no-mmproj-offload` / `--mmproj-offload cpu`). The `vision` line names the
+  seat and its resident bytes (V4.1's is 1.31 GB; GLM-5.3's is 3.14 GB; `on-demand` reports 0 B resident).
 - **Caching.** On V4.1 an image span rides the prompt cache like its ids. The prepared-image cache keeps at most 512
   MiB per server, least recently used first out (a 1280×720 screenshot prepares to about 5.6 MB on V4.1 and about 11.3
   MB on the Qwen3-VL and GLM encoders [derived]). A cached image skips decoding but is still hashed.

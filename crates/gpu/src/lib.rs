@@ -4720,6 +4720,11 @@ pub(crate) fn current_mem_info() -> Result<(usize, usize), GpuError> {
     Ok((free, total))
 }
 
+/// `(free, total)` device bytes of the CUDA context currently bound to the calling thread.
+pub fn current_card_mem_info() -> Result<(usize, usize), GpuError> {
+    current_mem_info()
+}
+
 #[cfg(test)]
 mod q4k_mma_tests {
     use super::{Gpu, cores};

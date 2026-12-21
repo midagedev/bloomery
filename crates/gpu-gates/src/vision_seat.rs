@@ -85,22 +85,57 @@ pub const MINICPM_PATCHES_PER_TOKEN: usize = 16;
 pub const NO_TOWER: &str =
     "--mmproj: this build takes no images (built without the vision feature)";
 
+/// Policy governing where the image encoder runs (`--mmproj-offload` / `--no-mmproj-offload`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OffloadPolicy {
+    /// Adaptive default: use an off-plan GPU or free stage-reserve GPU when it costs nothing;
+    /// otherwise use `on-demand` (0 B static VRAM reserve, transient GPU encode when live VRAM
+    /// permits, automatic host CPU fallback when live VRAM is tight).
+    #[default]
+    Auto,
+    /// Always use 0 B static GPU VRAM reserve: load the GPU tower transiently per image request
+    /// when live free VRAM has headroom, and fall back to host CPU otherwise.
+    OnDemand,
+    /// Force resident GPU placement (`off-plan` or `stage-reserve`); never downgrade to on-demand
+    /// or CPU.
+    Gpu,
+    /// Force host CPU execution (`seat=host-offload`, 0 B GPU VRAM); also selected by
+    /// `--no-mmproj-offload`.
+    Cpu,
+}
+
+impl OffloadPolicy {
+    fn parse(flag: &str, v: &str) -> Result<OffloadPolicy, GateError> {
+        match v {
+            "auto" => Ok(OffloadPolicy::Auto),
+            "on-demand" => Ok(OffloadPolicy::OnDemand),
+            "gpu" => Ok(OffloadPolicy::Gpu),
+            "cpu" => Ok(OffloadPolicy::Cpu),
+            _ => Err(format!("{flag} {v:?}: expected one of auto, on-demand, gpu, cpu").into()),
+        }
+    }
+}
+
 /// The image-input flags of a serve seat, llama-server's spelling.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Flags {
     mmproj: Option<PathBuf>,
     no_mmproj: bool,
+    offload: Option<OffloadPolicy>,
+    /// True when `--no-mmproj-offload` was passed (kept for crisp contradiction errors).
+    no_mmproj_offload_flag: bool,
     min_tokens: Option<usize>,
     max_tokens: Option<usize>,
 }
 
 /// The flags [`Flags::take`] reads, for a seat's usage line.
-pub const USAGE: &str = "[--mmproj FILE | --no-mmproj] [--image-min-tokens N] \
-                         [--image-max-tokens N]";
+pub const USAGE: &str = "[--mmproj FILE | --no-mmproj] [--mmproj-offload auto|on-demand|gpu|cpu] \
+                         [--no-mmproj-offload] [--image-min-tokens N] [--image-max-tokens N]";
 
 impl Flags {
-    /// Reads `flag` — and its value from `rest`, which `--no-mmproj` has none of — when it is one
-    /// of the four; `false` when it is another flag, which the caller reads.
+    /// Reads `flag` — and its value from `rest`, which `--no-mmproj` and `--no-mmproj-offload`
+    /// have none of — when it is one of the six; `false` when it is another flag, which the
+    /// caller reads.
     pub fn take<'a>(
         &mut self,
         flag: &str,
@@ -113,6 +148,30 @@ impl Flags {
         match flag {
             "--mmproj" => self.mmproj = Some(PathBuf::from(value()?)),
             "--no-mmproj" => self.no_mmproj = true,
+            "--no-mmproj-offload" => {
+                if let Some(prev) = self.offload
+                    && prev != OffloadPolicy::Cpu
+                {
+                    return Err(
+                        "--no-mmproj-offload with --mmproj-offload: the two flags contradict; \
+                         give one"
+                            .into(),
+                    );
+                }
+                self.offload = Some(OffloadPolicy::Cpu);
+                self.no_mmproj_offload_flag = true;
+            }
+            "--mmproj-offload" => {
+                let policy = OffloadPolicy::parse(flag, value()?)?;
+                if self.no_mmproj_offload_flag && policy != OffloadPolicy::Cpu {
+                    return Err(
+                        "--no-mmproj-offload with --mmproj-offload: the two flags contradict; \
+                         give one"
+                            .into(),
+                    );
+                }
+                self.offload = Some(policy);
+            }
             "--image-min-tokens" => self.min_tokens = Some(count(flag, value()?)?),
             "--image-max-tokens" => self.max_tokens = Some(count(flag, value()?)?),
             _ => return Ok(false),
@@ -122,8 +181,20 @@ impl Flags {
     }
 
     /// The encoder file `--mmproj` names; `None` serves no image. `--mmproj` and `--no-mmproj`
-    /// together are refused by name.
+    /// together, or `--no-mmproj` beside `--no-mmproj-offload`/`--mmproj-offload`, are refused by
+    /// name.
     pub fn mmproj(&self) -> Result<Option<&Path>, GateError> {
+        if self.no_mmproj && self.offload.is_some() {
+            if self.no_mmproj_offload_flag {
+                return Err(
+                    "--no-mmproj with --no-mmproj-offload: the two flags contradict; give one"
+                        .into(),
+                );
+            }
+            return Err(
+                "--no-mmproj with --mmproj-offload: the two flags contradict; give one".into(),
+            );
+        }
         match (&self.mmproj, self.no_mmproj) {
             (Some(p), true) => Err(format!(
                 "--mmproj {} with --no-mmproj: the two flags contradict; give one",
@@ -139,7 +210,9 @@ impl Flags {
     /// images. Unset bounds wait for the projector's defaults.
     pub fn check_before_model(&self, from_repo: bool) -> Result<(), GateError> {
         self.limits_over(TokenLimits::new(1, usize::MAX)?)?;
-        if !cfg!(feature = "vision") && (self.mmproj()?.is_some() || self.sets_limits()) {
+        if !cfg!(feature = "vision")
+            && (self.mmproj()?.is_some() || self.sets_limits() || self.offload.is_some())
+        {
             return Err(NO_TOWER.into());
         }
         self.check_source(from_repo)?;
@@ -253,6 +326,19 @@ impl Flags {
     #[must_use]
     pub fn disabled(&self) -> bool {
         self.no_mmproj
+    }
+
+    /// The configured vision offload policy (defaults to [`OffloadPolicy::Auto`]).
+    #[must_use]
+    pub fn offload(&self) -> OffloadPolicy {
+        self.offload.unwrap_or(OffloadPolicy::Auto)
+    }
+
+    /// Whether the caller explicitly forces host CPU execution (`--no-mmproj-offload` or
+    /// `--mmproj-offload cpu`).
+    #[must_use]
+    pub fn no_mmproj_offload(&self) -> bool {
+        self.offload == Some(OffloadPolicy::Cpu)
     }
 
     /// The image-token limits: the flags' values over `default`, the limits the projector starts
@@ -611,6 +697,8 @@ impl Projector {
     fn seated(self, seat: EncoderSeat) -> Opened {
         Opened {
             path: self.path,
+            projector: self.rule.projector,
+            out_dim: self.out_dim,
             seat,
             media: self.media,
             cap: self.cap,
@@ -687,6 +775,10 @@ impl Projector {
 #[derive(Clone)]
 pub struct Opened {
     pub path: PathBuf,
+    /// `clip.projector_type` of the opened projector (used by host-offload checks and loader).
+    pub projector: &'static str,
+    /// Width of one encoded image embedding row (the text model's `embedding_length`).
+    pub out_dim: usize,
     pub seat: EncoderSeat,
     /// The model's image input, which the server renders and expands image parts by.
     pub media: SharedMedia,
@@ -699,13 +791,86 @@ pub struct Opened {
     pub limits: TokenLimits,
 }
 
+impl Opened {
+    /// Clone this opened projector seated on host CPU (`seat=host-offload`, 0 B VRAM reserve).
+    #[must_use]
+    pub fn to_host(&self) -> Opened {
+        Opened {
+            seat: EncoderSeat::host(),
+            ..self.clone()
+        }
+    }
+
+    /// Clone this opened projector as adaptive on-demand (`seat=on-demand`, 0 B static VRAM
+    /// reserve; targets the same GPU card transiently when live VRAM allows, else host CPU).
+    #[must_use]
+    pub fn to_on_demand(&self) -> Opened {
+        Opened {
+            seat: EncoderSeat::on_demand(self.seat.name.clone(), self.seat.ordinal),
+            ..self.clone()
+        }
+    }
+
+    /// Re-seat on `place`, preserving host-offload or on-demand policies.
+    pub fn reseat(self, place: Place) -> Result<Opened, GateError> {
+        match self.seat.mode {
+            SeatMode::Host => Ok(self),
+            SeatMode::OnDemand => {
+                let target = encoder_seat(place, self.card.total())?;
+                Ok(Opened {
+                    seat: EncoderSeat::on_demand(target.name, target.ordinal),
+                    ..self
+                })
+            }
+            SeatMode::Gpu => {
+                let seat = encoder_seat(place, self.card.total())?;
+                Ok(Opened { seat, ..self })
+            }
+        }
+    }
+}
+
+/// Resolve the initial [`EncoderSeat`] for a checked `projector` according to `flags` and `place`.
+pub fn seat_for_flags(
+    flags: &Flags,
+    projector: &'static str,
+    place: Place,
+    bytes: u64,
+) -> Result<EncoderSeat, GateError> {
+    match flags.offload() {
+        OffloadPolicy::Cpu => {
+            if !vision::cpu::supports(projector) {
+                return Err(format!(
+                    "--no-mmproj-offload / --mmproj-offload cpu: projector type {projector:?} has \
+                     no CPU host tower"
+                )
+                .into());
+            }
+            Ok(EncoderSeat::host())
+        }
+        OffloadPolicy::OnDemand => {
+            if !vision::cpu::supports(projector) {
+                return Err(format!(
+                    "--mmproj-offload on-demand: projector type {projector:?} has no CPU fallback \
+                     tower"
+                )
+                .into());
+            }
+            let target = encoder_seat(place, bytes)?;
+            Ok(EncoderSeat::on_demand(target.name, target.ordinal))
+        }
+        OffloadPolicy::Auto | OffloadPolicy::Gpu => encoder_seat(place, bytes),
+    }
+}
+
 /// The seat's encoder: `file`, the encoder file the seat resolved ([`Flags::encoder`]: `--mmproj`'s,
 /// or the `--hf` repo's projector). `None`
 /// serves no image, and a limit given then is refused by name (no image input to bound); else the
 /// file opened ([`Projector::open`], its type one of `takes`, the limits from `flags`), held
 /// against the text model (`text`, `token` — [`Projector::check_text`]) and seated for a plan on
-/// `place` ([`encoder_seat`]). Every check runs before a card is touched; whether a file the
-/// `--hf` repo picked stays is the plan's question ([`kept`]).
+/// `place` ([`seat_for_flags`]). Every check runs before a card is touched; whether a file stays
+/// resident on GPU, uses on-demand GPU+CPU offload, or is dropped is the plan's question
+/// ([`kept`]).
 pub fn open_seat(
     flags: &Flags,
     file: Option<&Path>,
@@ -729,7 +894,12 @@ pub fn open_seat(
     };
     let projector = Projector::open(path, flags, takes)?;
     projector.check_text(text, token)?;
-    let seat = encoder_seat(place, projector.card.total())?;
+    let seat = seat_for_flags(
+        flags,
+        projector.rule.projector,
+        place,
+        projector.card.total(),
+    )?;
     Ok(Some(projector.seated(seat)))
 }
 
@@ -766,14 +936,39 @@ impl Cost {
     }
 }
 
-/// `vision` as the seat's plan keeps it. An auto-discovered projector (from `--hf` or beside a
-/// local `-m PATH` via [`Flags::encoder_for`]) stays only when it is free: `cost`, the seat's plan
-/// with that encoder and without one, gives the text model the same experts and context. That holds
-/// for a tower off the plan too, whose media load can still take stage-card bytes (a Qwen3 seat's
-/// rotation tables). Otherwise it is dropped by a `vision_seat` record (`seat=not-loaded`) giving
-/// its bytes and what it would cost, and the seat serves text.
-/// An `--mmproj` file and a limit given (both ask for images) stay as they are. A plan that
-/// refuses the encoder is a cost; one that refuses without it is the seat's own refusal.
+/// Emit one deduplicated note when context-aware vision placement switches a tower to on-demand
+/// GPU+CPU offload (0 B static VRAM reserve).
+fn announce_auto_offload(v: &Opened, why: &str) {
+    let msg = format!(
+        "vision: auto-selected on-demand GPU+CPU offload for {} tower (saved {} MiB static VRAM; \
+         GPU stage-reserve caused {why}; --mmproj-offload gpu|cpu or --no-mmproj to override)",
+        v.projector,
+        v.card.total() / (1024 * 1024)
+    );
+    static SAID_ON_DEMAND: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    if let Ok(mut said) = SAID_ON_DEMAND.lock()
+        && !said.contains(&msg)
+    {
+        eprintln!("{msg}");
+        said.push(msg);
+    }
+}
+
+/// `vision` as the seat's plan keeps it.
+///
+/// * Explicit `--mmproj-offload cpu` / `--no-mmproj-offload` (`seat=host-offload`) or
+///   `--mmproj-offload on-demand` (`seat=on-demand`) hold 0 B static VRAM reserve and stay as-is.
+/// * Explicit `--mmproj-offload gpu` keeps the projector resident on GPU as-is.
+/// * Under default `--mmproj-offload auto`:
+///   - An auto-discovered projector (from `--hf` or beside `-m PATH`) stays resident on GPU when
+///     free; if a GPU `stage-reserve` would cost context, card experts, whole-card fit, or fail
+///     OOM and a CPU fallback tower exists (`vision::cpu::supports`), it automatically switches to
+///     `seat=on-demand` (0 B static reserve: transient GPU when live VRAM permits, CPU fallback
+///     when tight) if that makes the text plan free; otherwise it falls back to `seat=not-loaded`.
+///   - An explicit `--mmproj` or token limit stays resident on GPU whenever the plan accepts it;
+///     if the GPU `stage-reserve` causes the plan to refuse (e.g. large `--ctx` OOM) and
+///     `seat=on-demand` lets the plan succeed, it automatically switches to `seat=on-demand`
+///     instead of failing.
 pub fn kept(
     vision: Option<Opened>,
     flags: &Flags,
@@ -782,13 +977,36 @@ pub fn kept(
     let Some(v) = vision else {
         return Ok(None);
     };
+    if v.seat.is_zero_reserve() || flags.offload() == OffloadPolicy::Gpu {
+        return Ok(Some(v));
+    }
     if flags.mmproj()?.is_some() || flags.sets_limits() {
+        if v.seat.reserve.is_some() && vision::cpu::supports(v.projector) && cost(Some(&v)).is_err()
+        {
+            let on_demand = v.to_on_demand();
+            if cost(Some(&on_demand)).is_ok() {
+                announce_auto_offload(&v, "plan-refused");
+                return Ok(Some(on_demand));
+            }
+        }
         return Ok(Some(v));
     }
     let without = cost(None)?;
     let Some(costs) = cost_of(without, cost(Some(&v)).map_err(|e| e.to_string())) else {
         return Ok(Some(v));
     };
+    if v.seat.reserve.is_some() && vision::cpu::supports(v.projector) {
+        let on_demand = v.to_on_demand();
+        if cost_of(without, cost(Some(&on_demand)).map_err(|e| e.to_string())).is_none() {
+            let why = match &costs {
+                Costs::Plan { .. } => "plan-cost",
+                Costs::Whole => "whole-load",
+                Costs::Refused(_) => "plan-refused",
+            };
+            announce_auto_offload(&v, why);
+            return Ok(Some(on_demand));
+        }
+    }
     let line = not_loaded(&v, &costs).line();
     // A seat plans a placement more than once (its offer, then the load): one record per verdict.
     static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -832,29 +1050,87 @@ fn cost_of(without: Cost, with: Result<Cost, String>) -> Option<Costs> {
     }
 }
 
+/// Execution mode for a seated vision tower.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SeatMode {
+    /// Resident on GPU (`off-plan` when `reserve.is_none()`, `stage-reserve` when `reserve.is_some()`).
+    #[default]
+    Gpu,
+    /// Zero static GPU reserve: probes live free VRAM on `ordinal` per image request, loads the
+    /// GPU tower transiently and frees it right after encoding when headroom allows, or falls back
+    /// seamlessly to the pure-Rust CPU tower when VRAM is tight.
+    OnDemand,
+    /// Always runs on host CPU (`seat=host-offload`, 0 B GPU VRAM).
+    Host,
+}
+
 /// Where the image encoder sits under `--mmproj`: on a card this process holds that the
-/// placement's plan leaves off it (the 3090 under `--place a` on this workstation, at no cost to
-/// the plan) or, when every held card is on the plan, on the stage card as a named reserve the
-/// plan's fit counts ([`model::placement::Card::reserves`]).
+/// placement's plan leaves off it (at no cost to the plan), on the stage card as a named reserve
+/// the plan's fit counts ([`model::placement::Card::reserves`]), on-demand with 0 B static reserve
+/// (`SeatMode::OnDemand`), or always on the host CPU (`SeatMode::Host`, 0 B VRAM).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncoderSeat {
-    /// The card's name as the placement's plan gives it.
+    /// The target GPU card's name as the placement's plan gives it, or `"host"` for CPU offload.
     pub name: String,
-    /// The card's CUDA ordinal in this process.
+    /// The target GPU card's CUDA ordinal in this process (unused when `mode == SeatMode::Host`).
     pub ordinal: u32,
     /// The bytes the plan reserves on the stage card — the tower's card figure
-    /// ([`CardBytes::total`]), the one its load holds itself to; `None` off the plan.
+    /// ([`CardBytes::total`]), the one its load holds itself to; `None` off-plan, on-demand, or on
+    /// host CPU.
     pub reserve: Option<u64>,
+    /// Resident GPU, adaptive on-demand GPU+CPU, or host CPU offload.
+    pub mode: SeatMode,
 }
 
 impl EncoderSeat {
-    /// The `seat` word of the `vision` record.
+    /// A seat on host CPU using zero GPU VRAM.
+    #[must_use]
+    pub fn host() -> EncoderSeat {
+        EncoderSeat {
+            name: "host".to_owned(),
+            ordinal: 0,
+            reserve: None,
+            mode: SeatMode::Host,
+        }
+    }
+
+    /// An adaptive on-demand seat targeting `(name, ordinal)` with 0 B static VRAM reserve.
+    #[must_use]
+    pub fn on_demand(name: impl Into<String>, ordinal: u32) -> EncoderSeat {
+        EncoderSeat {
+            name: name.into(),
+            ordinal,
+            reserve: None,
+            mode: SeatMode::OnDemand,
+        }
+    }
+
+    /// Whether the tower always runs on host CPU (`seat=host-offload`).
+    #[must_use]
+    pub fn is_host(&self) -> bool {
+        self.mode == SeatMode::Host
+    }
+
+    /// Whether the tower runs on-demand (`seat=on-demand`).
+    #[must_use]
+    pub fn is_on_demand(&self) -> bool {
+        self.mode == SeatMode::OnDemand
+    }
+
+    /// Whether the tower takes zero static VRAM reserve (`OnDemand` or `Host`).
+    #[must_use]
+    pub fn is_zero_reserve(&self) -> bool {
+        self.mode != SeatMode::Gpu
+    }
+
+    /// The `seat` word of the `vision` / `vision_seat` record.
     #[must_use]
     pub fn word(&self) -> &'static str {
-        if self.reserve.is_some() {
-            "stage-reserve"
-        } else {
-            "off-plan"
+        match self.mode {
+            SeatMode::Host => "host-offload",
+            SeatMode::OnDemand => "on-demand",
+            SeatMode::Gpu if self.reserve.is_some() => "stage-reserve",
+            SeatMode::Gpu => "off-plan",
         }
     }
 }
@@ -892,6 +1168,7 @@ pub fn seat_of(
             name: d.name.clone(),
             ordinal: d.ordinal,
             reserve: None,
+            mode: SeatMode::Gpu,
         });
     }
     let spec = plan.first().ok_or("--place names no stage card")?;
@@ -902,6 +1179,7 @@ pub fn seat_of(
         name: spec.name.to_string(),
         ordinal: device.ordinal,
         reserve: Some(bytes),
+        mode: SeatMode::Gpu,
     })
 }
 
@@ -1105,14 +1383,185 @@ fn span_rows<'a, T: bloomery_gpu_vision::Tower + ?Sized, K>(
     )
 }
 
-/// A serve seat's resident image encoder under `--mmproj`: the tower on the card the plan seated
-/// it ([`Resident::open`]), the stream its readbacks run on, the width of a row (the text model's
-/// embedding, which the tower writes) and the model's image input the server renders and expands
-/// image parts by. What a seat adds is its model's splice of one image's rows.
+/// Load a CPU host vision tower in host RAM (0 B GPU VRAM).
+#[cfg(feature = "vision")]
+#[allow(
+    clippy::type_complexity,
+    reason = "host tower plus optional closing embedding row for folder checkpoints"
+)]
+fn open_host_tower(
+    at: &Opened,
+) -> Result<(Box<dyn vision::cpu::HostTower>, Option<Arc<[u16]>>), GateError> {
+    let on = |e: &dyn Display| format!("--mmproj {}: {e}", at.path.display());
+    if at.path.is_dir() {
+        let hp = pixtral::consolidated::hparams_of(&at.path).map_err(|e| on(&e))?;
+        let src = pixtral::consolidated::Consolidated::open(&at.path, &hp).map_err(|e| on(&e))?;
+        let close: Arc<[u16]> = src.img_end().map_err(|e| on(&e))?.into();
+        let tower: Box<dyn vision::cpu::HostTower> = Box::new(
+            vision::cpu::pixtral::Encoder::load_from(hp, &src, at.limits).map_err(|e| on(&e))?,
+        );
+        return Ok((tower, Some(close)));
+    }
+    let file = Gguf::open(&at.path).map_err(|e| on(&e))?;
+    let tower: Box<dyn vision::cpu::HostTower> = match at.projector {
+        qwen3vl::PROJECTOR_TYPE => {
+            Box::new(vision::cpu::qwen3vl::Encoder::load(&file, at.limits).map_err(|e| on(&e))?)
+        }
+        pixtral::PROJECTOR_TYPE => {
+            Box::new(vision::cpu::pixtral::Encoder::load(&file, at.limits).map_err(|e| on(&e))?)
+        }
+        glm5v::PROJECTOR_TYPE => {
+            Box::new(vision::cpu::glm5v::Encoder::load(&file, at.limits.max()).map_err(|e| on(&e))?)
+        }
+        deepseek41v::PROJECTOR_TYPE => {
+            Box::new(vision::cpu::deepseek41v::Encoder::load(&file).map_err(|e| on(&e))?)
+        }
+        hy4v::PROJECTOR_TYPE => {
+            Box::new(vision::cpu::hy4v::Encoder::load(&file, at.limits).map_err(|e| on(&e))?)
+        }
+        inkling2v::PROJECTOR_TYPE => {
+            Box::new(vision::cpu::inkling2v::Encoder::load(&file, at.limits).map_err(|e| on(&e))?)
+        }
+        minicpmv::PROJECTOR_TYPE => Box::new(
+            vision::cpu::minicpmv::Encoder::load(
+                &file,
+                at.limits.max() * MINICPM_PATCHES_PER_TOKEN,
+            )
+            .map_err(|e| on(&e))?,
+        ),
+        gemma4v::PROJECTOR_TYPE => {
+            Box::new(vision::cpu::gemma4v::Encoder::load(&file, at.limits).map_err(|e| on(&e))?)
+        }
+        other => {
+            return Err(on(&format!("projector type {other:?} has no CPU host tower")).into());
+        }
+    };
+    Ok((tower, None))
+}
+
+/// Safety margin kept free on the GPU when deciding whether an on-demand tower can load
+/// transiently onto the card without risking OOM (512 MiB).
+#[cfg(feature = "vision")]
+const ON_DEMAND_MARGIN: u64 = 512 * 1024 * 1024;
+
+/// Query live free VRAM on CUDA `ordinal`, honoring `BLOOMERY_CARD_BUDGET` when set, and rebind
+/// `model` before returning.
+#[cfg(feature = "vision")]
+fn live_free_vram(model: &CudaContext, ordinal: usize) -> Result<u64, GateError> {
+    on_encoder_card(model, || {
+        let (_ctx, _stream) = bloomery_gpu::capsync::fresh_stream(ordinal)
+            .map_err(|e| format!("probing free VRAM on card {ordinal}: {e}"))?;
+        let (free, total) = bloomery_gpu::current_card_mem_info()
+            .map_err(|e| format!("cuMemGetInfo on card {ordinal}: {e}"))?;
+        let used = (total as u64).saturating_sub(free as u64);
+        let mut avail = free as u64;
+        if let Ok(levers) = bloomery_levers::Levers::from_env() {
+            let budget = match levers.card_budget() {
+                bloomery_levers::CardBudget::Every(b) => Some(b),
+                bloomery_levers::CardBudget::Per(per) => u32::try_from(ordinal)
+                    .ok()
+                    .and_then(|o| per.iter().find(|&&(ord, _)| ord == o).map(|&(_, b)| b)),
+                bloomery_levers::CardBudget::Unset | bloomery_levers::CardBudget::Shares(_) => None,
+            };
+            if let Some(budget) = budget {
+                avail = avail.min(budget.saturating_sub(used));
+            }
+        }
+        Ok(avail)
+    })
+}
+
+/// Encode every patch grid in `patches` on a transient GPU tower loaded onto `at.seat.ordinal`,
+/// dropping the GPU tower and stream immediately before returning so 100% of VRAM is freed.
+#[cfg(feature = "vision")]
+fn encode_patches_transient_gpu(
+    model: &CudaContext,
+    at: &Opened,
+    patches: &[&Patches],
+) -> Result<Vec<Vec<u16>>, GateError> {
+    let (stream, mut tower) = if at.path.is_dir() {
+        let (stream, tower, _close) = open_folder_tower(model, at)?;
+        (stream, tower)
+    } else {
+        open_tower(model, at)?
+    };
+    let out = on_encoder_card(model, || {
+        let mut results = Vec::with_capacity(patches.len());
+        for p in patches {
+            let encoded = tower.encode(p).map_err(|e| e.to_string())?;
+            let host =
+                bloomery_gpu::to_host(&stream, encoded.rows.buf()).map_err(|e| e.to_string())?;
+            results.push(host);
+        }
+        Ok(results)
+    });
+    drop(tower);
+    drop(stream);
+    out
+}
+
+/// Encode a MiniCPM-V tile `group` on a transient GPU tower loaded onto `at.seat.ordinal`,
+/// dropping the GPU tower and stream immediately before returning so 100% of VRAM is freed.
+#[cfg(feature = "vision")]
+fn encode_group_transient_gpu(
+    model: &CudaContext,
+    at: &Opened,
+    group: &Group,
+) -> Result<(Vec<u16>, Canvas), GateError> {
+    let (stream, mut tower) = open_tower(model, at)?;
+    let out = on_encoder_card(model, || group_rows(&mut *tower, &stream, group));
+    drop(tower);
+    drop(stream);
+    out
+}
+
+#[cfg(feature = "vision")]
+enum TowerBackend {
+    Gpu {
+        tower: Box<dyn bloomery_gpu_vision::Tower>,
+        stream: Arc<cuda_core::CudaStream>,
+    },
+    OnDemand {
+        at: Opened,
+        host: Option<Box<dyn vision::cpu::HostTower>>,
+    },
+    Host {
+        tower: Box<dyn vision::cpu::HostTower>,
+    },
+}
+
+#[cfg(feature = "vision")]
+impl TowerBackend {
+    fn out_dim(&self) -> usize {
+        match self {
+            Self::Gpu { tower, .. } => tower.out_dim(),
+            Self::OnDemand { at, .. } => at.out_dim,
+            Self::Host { tower } => tower.out_dim(),
+        }
+    }
+    fn weight_bytes(&self) -> u64 {
+        match self {
+            Self::Gpu { tower, .. } => tower.weight_bytes(),
+            Self::OnDemand { .. } => 0,
+            Self::Host { tower } => tower.weight_bytes(),
+        }
+    }
+    fn scratch_bytes(&self) -> u64 {
+        match self {
+            Self::Gpu { tower, .. } => tower.scratch_bytes(),
+            Self::OnDemand { .. } => 0,
+            Self::Host { tower } => tower.scratch_bytes(),
+        }
+    }
+}
+
+/// A serve seat's resident image encoder under `--mmproj`: the tower on the card, on-demand
+/// GPU+CPU, or host CPU as the plan seated it ([`Resident::open`]), the width of a row (the text
+/// model's embedding, which the tower writes) and the model's image input the server renders and
+/// expands image parts by. What a seat adds is its model's splice of one image's rows.
 #[cfg(feature = "vision")]
 pub struct Resident {
-    tower: Box<dyn bloomery_gpu_vision::Tower>,
-    stream: Arc<cuda_core::CudaStream>,
+    backend: TowerBackend,
     n_embd: usize,
     media: SharedMedia,
     /// The row an image's span closes on, for a tower of a checkpoint folder
@@ -1122,32 +1571,63 @@ pub struct Resident {
 
 #[cfg(feature = "vision")]
 impl Resident {
-    /// The tower of `at`'s file loaded on its seat's card with the model's context (`model`) bound
-    /// back, refused by name when the load's bytes are not the card figure the plan reserved; the
-    /// row width is the tower's.
+    /// The tower of `at`'s file opened on its seat (`Gpu`, `OnDemand`, or `Host`); when loaded
+    /// resident on GPU, the model's context (`model`) is bound back and the load's bytes are held
+    /// to the plan's card figure. `SeatMode::OnDemand` holds 0 B on GPU and loads lazily only when
+    /// an image request arrives.
     pub fn open(model: &CudaContext, at: &Opened) -> Result<Resident, GateError> {
-        let (stream, tower, close) = if at.path.is_dir() {
-            let (stream, tower, close) = open_folder_tower(model, at)?;
-            (stream, tower, Some(close))
-        } else {
-            let (stream, tower) = open_tower(model, at)?;
-            (stream, tower, None)
+        let (backend, close) = match at.seat.mode {
+            SeatMode::Host => {
+                let (tower, close) = open_host_tower(at)?;
+                (TowerBackend::Host { tower }, close)
+            }
+            SeatMode::OnDemand => {
+                let close = if at.path.is_dir() {
+                    let on = |e: &dyn Display| format!("--mmproj {}: {e}", at.path.display());
+                    let hp = pixtral::consolidated::hparams_of(&at.path).map_err(|e| on(&e))?;
+                    let src = pixtral::consolidated::Consolidated::open(&at.path, &hp)
+                        .map_err(|e| on(&e))?;
+                    Some(src.img_end().map_err(|e| on(&e))?.into())
+                } else {
+                    None
+                };
+                (
+                    TowerBackend::OnDemand {
+                        at: at.clone(),
+                        host: None,
+                    },
+                    close,
+                )
+            }
+            SeatMode::Gpu if at.path.is_dir() => {
+                let (stream, tower, close) = open_folder_tower(model, at)?;
+                (TowerBackend::Gpu { tower, stream }, Some(close))
+            }
+            SeatMode::Gpu => {
+                let (stream, tower) = open_tower(model, at)?;
+                (TowerBackend::Gpu { tower, stream }, None)
+            }
         };
         Ok(Resident {
-            n_embd: tower.out_dim(),
-            tower,
-            stream,
+            n_embd: backend.out_dim(),
+            backend,
             media: at.media.clone(),
             close,
         })
     }
 
-    /// The `vision` record of the load that began at `started`: the card, which seat it is, the
-    /// tower's bytes, where its activations live and the most image tokens one image takes.
+    /// The `vision` record of the load that began at `started`: the card (or `host`), which seat
+    /// it is, the tower's resident bytes, where its activations live and the most image tokens one
+    /// image takes.
     pub fn announce(&self, at: &Opened, home: ScratchHome, started: std::time::Instant) {
+        let home = match at.seat.mode {
+            SeatMode::Host => ScratchHome::Host,
+            SeatMode::OnDemand => ScratchHome::OnDemand,
+            SeatMode::Gpu => home,
+        };
         record(
             &at.seat,
-            (self.tower.weight_bytes(), self.tower.scratch_bytes()),
+            (self.backend.weight_bytes(), self.backend.scratch_bytes()),
             home,
             at.cap,
             started.elapsed().as_secs_f64(),
@@ -1173,34 +1653,111 @@ impl Resident {
         self.n_embd
     }
 
-    /// [`span_rows`] of `images` on this tower and stream, at the row width.
-    fn span_rows<'a, K>(
+    /// Run `images` through the active backend (resident GPU, adaptive on-demand GPU+CPU, or host
+    /// CPU directly).
+    fn run_span_rows<'a, K>(
         &mut self,
+        model: &CudaContext,
         images: impl IntoIterator<Item = Image<'a>>,
         kept: Kept,
         splice: impl FnMut(&[u16], &Patches) -> Result<(Vec<u16>, Vec<K>), GateError>,
     ) -> Result<SpanRows<K>, GateError> {
-        span_rows(
-            &mut *self.tower,
-            &self.stream,
-            images,
-            (self.n_embd, kept),
-            splice,
-        )
+        let width = self.n_embd;
+        match &mut self.backend {
+            TowerBackend::Gpu { tower, stream } => on_encoder_card(model, || {
+                span_rows(&mut **tower, stream, images, (width, kept), splice)
+            }),
+            TowerBackend::Host { tower } => span_rows_by(
+                images,
+                width,
+                kept,
+                |patches| tower.encode(patches).map_err(|e| e.to_string()),
+                splice,
+            ),
+            TowerBackend::OnDemand { at, host } => {
+                let images_vec: Vec<Image<'a>> = images.into_iter().collect();
+                let grids: Vec<&Patches> = images_vec
+                    .iter()
+                    .map(|img| {
+                        img.input
+                            .grid()
+                            .map_err(|e| GateError::from(format!("the image at {}: {e}", img.at)))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let need = at.card.total().saturating_add(ON_DEMAND_MARGIN);
+                let ordinal = usize::try_from(at.seat.ordinal).unwrap_or(0);
+                let avail = live_free_vram(model, ordinal).unwrap_or(0);
+                if avail >= need {
+                    let t0 = std::time::Instant::now();
+                    match encode_patches_transient_gpu(model, at, &grids) {
+                        Ok(rows_list) => {
+                            eprintln!(
+                                "vision: on-demand GPU encode on {} ({:.0} ms, {} MiB freed; \
+                                 free was {} MiB)",
+                                at.seat.name,
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                at.card.total() / (1024 * 1024),
+                                avail / (1024 * 1024)
+                            );
+                            let mut iter = rows_list.into_iter();
+                            return span_rows_by(
+                                images_vec,
+                                width,
+                                kept,
+                                |_| {
+                                    iter.next().ok_or_else(|| {
+                                        "internal: missing transient GPU image result".to_owned()
+                                    })
+                                },
+                                splice,
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "vision: on-demand GPU encode failed ({err}); falling back to \
+                                 host CPU"
+                            );
+                        }
+                    }
+                }
+                let t0 = std::time::Instant::now();
+                let tower = match host.as_mut() {
+                    Some(t) => t,
+                    None => {
+                        let (t, _) = open_host_tower(at)?;
+                        host.insert(t)
+                    }
+                };
+                let out = span_rows_by(
+                    images_vec,
+                    width,
+                    kept,
+                    |patches| tower.encode(patches).map_err(|e| e.to_string()),
+                    splice,
+                )?;
+                eprintln!(
+                    "vision: on-demand CPU fallback ({:.0} ms; GPU free {} MiB < need {} MiB)",
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    avail / (1024 * 1024),
+                    need / (1024 * 1024)
+                );
+                Ok(out)
+            }
+        }
     }
 
     /// Step (e) of a seat's media call: `images` encoded and read back as the rows the prompt call
-    /// splices — [`Resident::span_rows`] with the seat's own `splice` (what its spans add around
-    /// the cells' rows, and the kind of each position), the tower's card bound for the calls and
-    /// `model`, the context the seat's body runs on, bound back after them
-    /// ([`on_encoder_card`]). The prompt call over them is [`Encoded::prompt`].
+    /// splices — with the seat's own `splice` (what its spans add around the cells' rows, and the
+    /// kind of each position). For GPU towers, the tower's card is bound for the calls and `model`
+    /// is bound back after them ([`on_encoder_card`]). The prompt call over them is
+    /// [`Encoded::prompt`].
     pub fn encode_with<'a, K>(
         &mut self,
         model: &CudaContext,
         images: impl IntoIterator<Item = Image<'a>>,
         splice: impl FnMut(&[u16], &Patches) -> Result<(Vec<u16>, Vec<K>), GateError>,
     ) -> Result<Encoded<K>, GateError> {
-        let rows = on_encoder_card(model, || self.span_rows(images, Kept::Cells, splice))?;
+        let rows = self.run_span_rows(model, images, Kept::Cells, splice)?;
         Ok(Encoded { rows })
     }
 
@@ -1212,10 +1769,8 @@ impl Resident {
         images: impl IntoIterator<Item = Image<'a>>,
     ) -> Result<Encoded, GateError> {
         let width = self.n_embd;
-        let rows = on_encoder_card(model, || {
-            self.span_rows(images, Kept::Span, |rows, _| {
-                Ok((rows.to_vec(), vec![(); rows.len() / width]))
-            })
+        let rows = self.run_span_rows(model, images, Kept::Span, |rows, _| {
+            Ok((rows.to_vec(), vec![(); rows.len() / width]))
         })?;
         Ok(Encoded { rows })
     }
@@ -1235,14 +1790,12 @@ impl Resident {
              on the text model's own row",
         )?;
         let width = self.n_embd;
-        let rows = on_encoder_card(model, || {
-            self.span_rows(images, Kept::Closed, |rows, _| {
-                let mut all = Vec::with_capacity(rows.len() + close.len());
-                all.extend_from_slice(rows);
-                all.extend_from_slice(&close);
-                let positions = all.len() / width;
-                Ok((all, vec![(); positions]))
-            })
+        let rows = self.run_span_rows(model, images, Kept::Closed, |rows, _| {
+            let mut all = Vec::with_capacity(rows.len() + close.len());
+            all.extend_from_slice(rows);
+            all.extend_from_slice(&close);
+            let positions = all.len() / width;
+            Ok((all, vec![(); positions]))
         })?;
         Ok(Encoded { rows })
     }
@@ -1266,7 +1819,66 @@ impl Resident {
         model: &CudaContext,
         group: &Group,
     ) -> Result<(Vec<u16>, Canvas), GateError> {
-        on_encoder_card(model, || group_rows(&mut *self.tower, &self.stream, group))
+        match &mut self.backend {
+            TowerBackend::Gpu { tower, stream } => {
+                on_encoder_card(model, || group_rows(&mut **tower, stream, group))
+            }
+            TowerBackend::Host { tower } => {
+                let (width, separators) =
+                    (tower.out_dim(), tower.separators().map(<[f32]>::to_vec));
+                group_rows_of(group, width, separators.as_deref(), |patches| {
+                    tower.encode(patches).map_err(|e| e.to_string())
+                })
+            }
+            TowerBackend::OnDemand { at, host } => {
+                let need = at.card.total().saturating_add(ON_DEMAND_MARGIN);
+                let ordinal = usize::try_from(at.seat.ordinal).unwrap_or(0);
+                let avail = live_free_vram(model, ordinal).unwrap_or(0);
+                if avail >= need {
+                    let t0 = std::time::Instant::now();
+                    match encode_group_transient_gpu(model, at, group) {
+                        Ok(out) => {
+                            eprintln!(
+                                "vision: on-demand GPU group encode on {} ({:.0} ms, {} MiB \
+                                 freed; free was {} MiB)",
+                                at.seat.name,
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                at.card.total() / (1024 * 1024),
+                                avail / (1024 * 1024)
+                            );
+                            return Ok(out);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "vision: on-demand GPU group encode failed ({err}); falling back \
+                                 to host CPU"
+                            );
+                        }
+                    }
+                }
+                let t0 = std::time::Instant::now();
+                let tower = match host.as_mut() {
+                    Some(t) => t,
+                    None => {
+                        let (t, _) = open_host_tower(at)?;
+                        host.insert(t)
+                    }
+                };
+                let (width, separators) =
+                    (tower.out_dim(), tower.separators().map(<[f32]>::to_vec));
+                let out = group_rows_of(group, width, separators.as_deref(), |patches| {
+                    tower.encode(patches).map_err(|e| e.to_string())
+                })?;
+                eprintln!(
+                    "vision: on-demand CPU group fallback ({:.0} ms; GPU free {} MiB < need {} \
+                     MiB)",
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    avail / (1024 * 1024),
+                    need / (1024 * 1024)
+                );
+                Ok(out)
+            }
+        }
     }
 }
 
@@ -1566,10 +2178,14 @@ pub fn group_rows<T: bloomery_gpu_vision::Tower + ?Sized>(
 /// Where a tower's activations live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScratchHome {
-    /// The tower's own buffers.
+    /// The tower's own buffers on GPU.
     Own,
     /// The prompt's arena, lent while no prompt call runs.
     Arena,
+    /// Loaded transiently on GPU when live VRAM allows, else host CPU (`seat=on-demand`).
+    OnDemand,
+    /// Host RAM (CPU vision offload, 0 B GPU VRAM).
+    Host,
 }
 
 impl ScratchHome {
@@ -1577,6 +2193,8 @@ impl ScratchHome {
         match self {
             ScratchHome::Own => "own",
             ScratchHome::Arena => "arena",
+            ScratchHome::OnDemand => "on-demand",
+            ScratchHome::Host => "host",
         }
     }
 }
@@ -1827,7 +2445,8 @@ mod tests {
             EncoderSeat {
                 name: "NVIDIA GeForce RTX 3090".to_owned(),
                 ordinal: 1,
-                reserve: None
+                reserve: None,
+                mode: SeatMode::Gpu,
             }
         );
         assert_eq!(seat.word(), "off-plan");
@@ -1852,7 +2471,8 @@ mod tests {
             EncoderSeat {
                 name: A6000.name.to_owned(),
                 ordinal: 0,
-                reserve: Some(BYTES)
+                reserve: Some(BYTES),
+                mode: SeatMode::Gpu,
             }
         );
         assert_eq!(seat.word(), "stage-reserve");
@@ -1879,6 +2499,8 @@ mod tests {
     fn opened(seat: EncoderSeat) -> Opened {
         Opened {
             path: PathBuf::from("/m/mmproj.gguf"),
+            projector: qwen3vl::PROJECTOR_TYPE,
+            out_dim: 2560,
             seat,
             media: Arc::new(Stub(1)),
             cap: 4096,
@@ -2169,6 +2791,126 @@ mod tests {
         assert!(kept(off(), &mmproj, tables).unwrap().is_some());
         let limit = flags(&["--image-max-tokens", "1024"]).unwrap();
         assert!(kept(off(), &limit, tables).unwrap().is_some());
+    }
+
+    /// Context-aware adaptive vision offloading: when a stage-reserve GPU tower shrinks `ctx`,
+    /// evicts experts, loses whole-card fit, or causes plan refusal (OOM), `kept` automatically
+    /// switches supported projectors to `seat=on-demand` (0 B static VRAM reserve, transient GPU
+    /// when live VRAM allows else host CPU fallback), while respecting explicit
+    /// `--mmproj-offload auto|on-demand|gpu|cpu` and `--no-mmproj-offload`.
+    #[test]
+    fn context_aware_kept_offloads_stage_reserve_to_on_demand() {
+        let one = [device(0, "NVIDIA GeForce RTX 3090", 24, 1)];
+        let stage = || {
+            Some(opened(
+                seat_of(&one, &[on(RTX_3090, 0, 1)], "a", BYTES).unwrap(),
+            ))
+        };
+        let by_reserve = |v: Option<&Opened>| -> Result<Cost, GateError> {
+            let reserve = v.and_then(|o| o.seat.reserve).unwrap_or(0);
+            if reserve > 0 {
+                Ok(Cost::whole(65_536))
+            } else {
+                Ok(Cost::whole(131_072))
+            }
+        };
+        // Auto-discovered projector: GPU reserve cuts ctx in half -> auto-selected `seat=on-demand`
+        // (0 B static reserve, preserving GPU card name & ordinal for transient GPU probing!).
+        let auto = kept(stage(), &flags(&[]).unwrap(), by_reserve)
+            .unwrap()
+            .expect("auto-selected on-demand instead of not-loaded");
+        assert!(auto.seat.is_on_demand());
+        assert!(auto.seat.is_zero_reserve());
+        assert_eq!(auto.seat.word(), "on-demand");
+        assert_eq!(auto.seat.reserve, None);
+        assert_eq!(auto.seat.ordinal, 0);
+        assert_eq!(
+            seat_record(&auto).line(),
+            "vision_seat card=3090 seat=on-demand reserve=0 weights=1000000000 \
+             scratch=476000000 cap=4096 cost_experts=0 cost_ctx=0"
+        );
+
+        // Explicit `--mmproj`: when GPU reserve fits, stays resident on GPU; when GPU reserve
+        // OOMs, automatically switches to `seat=on-demand` instead of failing.
+        let mmproj = flags(&["--mmproj", "/m/mmproj.gguf"]).unwrap();
+        let fits_gpu = kept(stage(), &mmproj, by_reserve).unwrap().unwrap();
+        assert!(!fits_gpu.seat.is_zero_reserve());
+        assert_eq!(fits_gpu.seat.word(), "stage-reserve");
+
+        let oom_on_gpu = |v: Option<&Opened>| -> Result<Cost, GateError> {
+            if v.and_then(|o| o.seat.reserve).is_some() {
+                Err("not enough card memory for requested --ctx".into())
+            } else {
+                Ok(Cost::whole(262_144))
+            }
+        };
+        let saved = kept(stage(), &mmproj, oom_on_gpu).unwrap().unwrap();
+        assert!(saved.seat.is_on_demand());
+        assert_eq!(saved.seat.word(), "on-demand");
+
+        // Explicit `--mmproj-offload gpu`: never downgrades even when GPU costs ctx or OOMs.
+        let gpu_only = flags(&["--mmproj-offload", "gpu"]).unwrap();
+        let forced_gpu = kept(stage(), &gpu_only, by_reserve).unwrap().unwrap();
+        assert_eq!(forced_gpu.seat.word(), "stage-reserve");
+
+        // Explicit `--mmproj-offload cpu` / `--no-mmproj-offload` -> `seat=host-offload`.
+        let host = stage().unwrap().to_host();
+        assert!(host.seat.is_host());
+        assert_eq!(host.seat.word(), "host-offload");
+        assert_eq!(
+            seat_record(&host).line(),
+            "vision_seat card=host seat=host-offload reserve=0 weights=1000000000 \
+             scratch=476000000 cap=4096 cost_experts=0 cost_ctx=0"
+        );
+
+        // Every registered projector type in `vision_seat::rules()` has a CPU fallback tower; an
+        // unknown/unregistered projector string still falls back to `not-loaded` when GPU costs ctx.
+        for r in rules() {
+            assert!(
+                vision::cpu::supports(r.projector),
+                "{} must have a CPU host tower",
+                r.projector
+            );
+        }
+        let mut unsupported = stage().unwrap();
+        unsupported.projector = "unimplemented_projector";
+        assert!(
+            kept(Some(unsupported), &flags(&[]).unwrap(), by_reserve)
+                .unwrap()
+                .is_none()
+        );
+
+        // Flag parsing and contradiction checks for `--mmproj-offload` & `--no-mmproj-offload`.
+        assert_eq!(flags(&[]).unwrap().offload(), OffloadPolicy::Auto);
+        assert_eq!(
+            flags(&["--mmproj-offload", "on-demand"]).unwrap().offload(),
+            OffloadPolicy::OnDemand
+        );
+        assert_eq!(
+            flags(&["--mmproj-offload", "gpu"]).unwrap().offload(),
+            OffloadPolicy::Gpu
+        );
+        assert_eq!(
+            flags(&["--mmproj-offload", "cpu"]).unwrap().offload(),
+            OffloadPolicy::Cpu
+        );
+        let off_flag = flags(&["--no-mmproj-offload"]).unwrap();
+        assert!(off_flag.no_mmproj_offload());
+        assert_eq!(off_flag.offload(), OffloadPolicy::Cpu);
+        assert_eq!(
+            flags(&["--no-mmproj", "--no-mmproj-offload"])
+                .unwrap_err()
+                .to_string(),
+            "--no-mmproj with --no-mmproj-offload: the two flags contradict; give one"
+        );
+        assert_eq!(
+            flags(&["--no-mmproj", "--mmproj-offload", "on-demand"])
+                .unwrap_err()
+                .to_string(),
+            "--no-mmproj with --mmproj-offload: the two flags contradict; give one"
+        );
+        assert!(flags(&["--mmproj-offload", "gpu", "--no-mmproj-offload"]).is_err());
+        assert!(flags(&["--mmproj-offload", "bogus"]).is_err());
     }
 
     /// The projector-to-text checks of the qwen3vl type, each refused by name; the Qwen3.8 text
@@ -2583,6 +3325,7 @@ mod tests {
             name: "NVIDIA RTX A6000".to_owned(),
             ordinal: 0,
             reserve: Some(3),
+            mode: SeatMode::Gpu,
         };
         let at = p.seated(seat.clone());
         assert_eq!((at.limits.min(), at.limits.max(), at.cap), (16, 1024, 1024));
@@ -2608,6 +3351,7 @@ mod tests {
             name: "NVIDIA GeForce RTX 3090".to_owned(),
             ordinal: 1,
             reserve: None,
+            mode: SeatMode::Gpu,
         };
         let line = record(
             &seat,

@@ -54,6 +54,7 @@ pub(crate) fn serve_takes_value(flag: &str) -> bool {
     }
     !SERVE_ACTIONS.contains(&flag)
         && flag != "--embd-no-mmproj"
+        && flag != "--no-mmproj-offload"
         && !llama_place::CPU_MOE.contains(&llama_place::spelled(flag).as_str())
 }
 

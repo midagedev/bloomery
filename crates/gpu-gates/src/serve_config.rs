@@ -177,9 +177,11 @@ fn entry(key: &str, flag: &str, value: &Value) -> Result<Vec<String>, String> {
 /// Whether a line may print `flag`'s value: a flag the seat table reads that holds no key. Any other
 /// key, a misspelled `api_key` among them, prints only its flag.
 fn shows_value(flag: &str) -> bool {
-    SEAT_FLAGS
-        .iter()
-        .any(|read| read.meet != Meet::AddSecret && read.spelled.contains(&flag))
+    flag == "--no-mmproj-offload"
+        || flag == "--mmproj-offload"
+        || SEAT_FLAGS
+            .iter()
+            .any(|read| read.meet != Meet::AddSecret && read.spelled.contains(&flag))
 }
 
 /// `value`'s type as a refusal names it.
