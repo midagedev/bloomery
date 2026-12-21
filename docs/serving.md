@@ -1398,7 +1398,7 @@ of [`crates/levers/src/registry.rs`](../crates/levers/src/registry.rs) ([`BUILD.
 read from the source without loading a model: the host, NVMe and node tiers, the expert stream, residency, the prompt
 stream, checkpoints, the three drafts, parallel slots, the context fit, tool calls and images, each `yes`, `-` (does not
 apply) or `MISSING` with its note. `--support --json` gives every cell's call site, fact or note. The table is
-[`docs/support.tsv`](support.tsv), and a release lists its missing cells under "Off in this release".
+[`docs/support.tsv`](support.tsv) (rendered to [`docs/support.md`](support.md)), which each release links in its notes.
 
 One CUDA driver variable is set for you: unset, `CUDA_SCALE_LAUNCH_QUEUES` becomes `2x` (a deeper launch queue per
 stream, so a prompt batch's host thread does not wait on it); NVIDIA's other values (`0.25x`, `0.5x`, `4x`) are kept,

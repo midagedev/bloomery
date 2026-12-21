@@ -28,9 +28,10 @@ vX.Y.Z tag below V on any branch, or --last) against this tree's:
       does not, is red (a regression);
   (b) a missing cell with no waiver in a row the last tag did not have is red (a family's first
       release on a backend ships a gap only with a waiver: who, date, reason);
-  (c) every missing cell, waived or not, goes into the notes' "Off in this release" section
-      (--notes FILE, else stdout), written whatever the verdict: a section FILE already holds is
-      replaced, the rest of FILE kept.
+  (c) a short `## Support matrix` pointer to `docs/support.md` (and `bloomery-serve --support`)
+      goes into the notes (--notes FILE, else stdout), written whatever the verdict: a section
+      FILE already holds (`## Support matrix` or legacy `## Off in this release`) is replaced,
+      the rest of FILE kept.
 A last tag that carries no docs/support.tsv (the table starts after it) leaves (a) and (b) to the
 next tag and says so on one line; (c) is written. Exit 1 on a red, 2 on a table that does not parse.
 """
@@ -260,40 +261,30 @@ def check(root, real=False):
     return 1 if reds else 0
 
 
-def notes_section(table):
-    """The release notes' section of every missing cell, a line a row."""
-    out = [
-        "## Off in this release",
-        "",
-        "What each family does not attach yet, per backend (`bloomery-serve --support` prints the "
-        "whole table):",
-        "",
-    ]
-    by_row = {}
-    for (fam, be, o), (state, a, b) in table.missing():
-        text = f"{o} ({a})"
-        if state == "waived":
-            who, date, reason = (b.split("|") + ["", "", ""])[:3]
-            text += f" [waived by {who} {date}: {reason}]"
-        by_row.setdefault((fam, be), []).append(text)
-    for fam, be, o, fact, models in table.excepts:
-        by_row.setdefault((fam, be), []).append(f"{o} (not for {', '.join(models)}: {fact})")
-    if not by_row:
-        out.append("- nothing: every family attaches every owner that applies to it.")
-    for (fam, be), items in by_row.items():
-        out.append(f"- **{fam}** ({be}): " + "; ".join(items))
-    return "\n".join(out) + "\n"
+def notes_section(table, version=None):
+    """The release notes' one-line support-matrix pointer (the full per-family table lives in
+    `docs/support.md` and `bloomery-serve --support`)."""
+    ref = f"v{version.lstrip('v')}" if version else "main"
+    url = f"https://github.com/midagedev/bloomery/blob/{ref}/{PAGE}"
+    _ = table
+    return (
+        "## Support matrix\n"
+        "\n"
+        f"Full per-family feature support matrix: [`{PAGE}`]({url}) "
+        "(or run `bloomery-serve --support`).\n"
+    )
 
 
 def write_notes(path, section):
-    """`section` into the notes file at `path`: in place of the "Off in this release" section it
-    holds (up to the next `## ` heading), else after its text."""
+    """`section` into the notes file at `path`: in place of the `## Support matrix` (or legacy
+    `## Off in this release`) section it holds (up to the next `## ` heading), else after its
+    text."""
     try:
         with open(path, encoding="utf-8") as fh:
             old = fh.read()
     except FileNotFoundError:
         old = ""
-    m = re.search(r"^## Off in this release\n.*?(?=^## |\Z)", old, re.S | re.M)
+    m = re.search(r"^## (?:Support matrix|Off in this release)\n.*?(?=^## |\Z)", old, re.S | re.M)
     if m:
         rest = old[m.end():]
         new = old[: m.start()] + section + ("\n" + rest if rest else "")
@@ -595,7 +586,7 @@ def release(root, version, last, last_table, notes):
                     f"first release: {fam} {be} {o} is missing with no waiver ({a}): write "
                     f"waived(note, who, date, reason) or attach it"
                 )
-    text = notes_section(now)
+    text = notes_section(now, version)
     if notes:
         write_notes(notes, text)
         print(f"support: the notes' section is in {notes}")
@@ -805,7 +796,7 @@ def self_test():
 
     old_only_a = HEAD + "\n".join(l for l in table.split("\n") if l.startswith(("row\ta", "cell\ta"))) + "\n"
     run_release("release: the same table is green", table, table, 0, ["green"],
-                "- **b** (cuda): prompt_stream (b2 in flight)")
+                "blob/v9.9.9/docs/support.md")
     regressed = table.replace("cell\ta\tcuda\tprompt_stream\tattached\tcrates/a/src/walk.rs\tPromptStream::start_split(",
                               "cell\ta\tcuda\tprompt_stream\tmissing\tbroken by a refactor\t")
     run_release("release: an attach lost since the last tag is red", table, regressed, 1,
@@ -814,25 +805,26 @@ def self_test():
                 ["first release: b cuda prompt_stream is missing with no waiver (b2 in flight)"])
     waived = table.replace("cell\tb\tcuda\tprompt_stream\tmissing\tb2 in flight\t",
                            "cell\tb\tcuda\tprompt_stream\twaived\tb2 in flight\tlead|2026-12-07|stream lands next")
-    run_release("release: a waiver lets a new family's gap ship, written in the notes", old_only_a, waived, 0,
-                ["green"], "prompt_stream (b2 in flight) [waived by lead 2026-12-07: stream lands next]")
+    run_release("release: a waiver lets a new family's gap ship", old_only_a, waived, 0,
+                ["green"], "bloomery-serve --support")
     dropped = HEAD + "\n".join(l for l in table.split("\n") if l.startswith(("row\tb", "cell\tb"))) + "\n"
     run_release("release: a row the last tag had and this tree lacks is red", table, dropped, 1,
                 ["regression: a cuda was a row at"])
     run_release("release: no table at the last tag leaves (a) and (b) to the next tag", None, table, 0,
                 ["carries no docs/support.tsv: the regression and first-release rules start at the next tag"],
-                "## Off in this release")
+                "## Support matrix")
 
     with tempfile.TemporaryDirectory() as d:
         n = os.path.join(d, "notes.md")
         with open(n, "w") as fh:
             fh.write("# v9\n\nintro\n\n## Off in this release\n\n- stale line\n\n## Thanks\n\nx\n")
-        write_notes(n, notes_section(Table(table, "t")))
-        write_notes(n, notes_section(Table(table, "t")))
+        write_notes(n, notes_section(Table(table, "t"), "9.9.9"))
+        write_notes(n, notes_section(Table(table, "t"), "9.9.9"))
         with open(n) as fh:
             got = fh.read()
-        ok = (got.count("## Off in this release") == 1 and "stale line" not in got and got.startswith("# v9\n\nintro\n")
-              and got.endswith("\n## Thanks\n\nx\n") and "- **b** (cuda): prompt_stream (b2 in flight)" in got)
+        ok = (got.count("## Support matrix") == 1 and "Off in this release" not in got
+              and "stale line" not in got and got.startswith("# v9\n\nintro\n")
+              and got.endswith("\n## Thanks\n\nx\n") and "blob/v9.9.9/docs/support.md" in got)
         cases.append(("release: the notes' section replaces the one the file holds, the rest kept", ok, 0, got))
 
     bad = [c for c in cases if not c[1]]

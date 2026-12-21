@@ -914,10 +914,10 @@ PY
         printf '# v0.0.3\n\nintro\n\n## Off in this release\n\n- a stale line\n' > "$sc/notes.md"
         sc_want "support: a waiver lets a new family's gap ship" 0 "support: release v0.0.3 against v0.0.2: green" "RED" --support-check 0.0.3 "$sc/notes.md"
         out=$(cat "$sc/notes.md" 2>&1 || true) rc=0
-        sc_judge "support: the notes file gets the section in place of the one it held" 0 "- **b** (cuda): prompt_stream (b2 in flight) [waived by lead 2026-12-07: the stream lands next]" "a stale line"
+        sc_judge "support: the notes file gets the section in place of the one it held" 0 "blob/v0.0.3/docs/support.md" "a stale line"
         sc_want "support: the default notes file" 0 "the notes' section is in $sc/target/release-notes/v0.0.3.md" "" --support-check 0.0.3
         out=$(cat "$sc/target/release-notes/v0.0.3.md" 2>&1 || true) rc=0
-        sc_judge "support: the default notes file holds the section" 0 "## Off in this release" ""
+        sc_judge "support: the default notes file holds the section" 0 "## Support matrix" ""
         sc_table attached lie
         sc_want "support: a table the code does not back is refused" 1 "RED b cuda prompt_stream: no code line of crates/b/src/b.rs holds 'PromptStream::start_split('" "" --support-check 0.0.3
         sc_want "support: a fourth word is refused" 64 "usage: tools/release/publish.sh --support-check <version> [<notes file>]" "" --support-check 0.0.3 a b
@@ -1185,6 +1185,6 @@ echo "publish.sh: left to the lead:"
 [ -n "$BW_SHA" ] || echo "  - no sm_120a archive in this release (--no-sm120a): the installer takes the sm_86 archive on an RTX 50 series card"
 [ -z "$BW_SHA" ] || echo "  - the sm_120a archive is install.sh's pick on a machine whose every GPU is compute capability 12.0 (sha256 $BW_SHA); Homebrew and the ghcr image stay on the sm_86 archive"
 echo "  - the next version on main (the tarballs built there before the next ask are that release's): tools/release/publish.sh --bump-next $VERSION, then the commit it prints"
-echo "  - release notes: gh release edit $TAG --repo $REPO --notes-file $NOTES (step 2c wrote its \"Off in this release\" section; add the rest)"
+echo "  - release notes: gh release edit $TAG --repo $REPO --notes-file $NOTES (step 2c wrote its \"Support matrix\" link; add the rest)"
 echo "  - the ghcr image builds itself from the tag push (.github/workflows/container.yml); watch:"
 echo "      gh run watch \$(gh run list --repo $REPO --workflow 'Docker image' --limit 1 --json databaseId -q '.[0].databaseId')"
