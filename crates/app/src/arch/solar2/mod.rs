@@ -33,7 +33,7 @@ use model::arch::solar2::place::PlanInputs;
 use model::placement::Plan;
 use runtime::seqstate::Kept;
 
-use super::{Batch, cut_checkpointed};
+use super::{Batch, ResidentSequences, cut_checkpointed};
 use crate::Keep;
 
 /// The session's name in its refusals.
@@ -41,7 +41,7 @@ const WHAT: &str = "solar2 session";
 
 impl Batch for Body {
     type Inputs = PlanInputs;
-    type Sequences = super::SingleSequence;
+    type Sequences = ResidentSequences;
 
     const WHAT: &'static str = self::WHAT;
 

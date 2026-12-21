@@ -7,6 +7,9 @@
 //! the latent MoE) stays in the family. The dialect's authority is
 //! llama.cpp's `src/models/nemotron-h.cpp`, which loads both.
 
+use std::num::NonZeroUsize;
+
+use bloomery_placement::slots::{SeqTerms, Stores};
 use gguf::Split;
 use models::{Act, Ffn, Gqa, Mamba2, ModelSpec, OutGate, Rope, RopeMode, ToolFormat};
 use runtime::seqstate::Price;
@@ -614,6 +617,19 @@ impl PlanInputs {
         levers: &PlanLevers,
         experts: Experts,
     ) -> Result<Plan<'a>, PlaceError> {
+        self.plan_with_slots(machine, ctx_max, levers, experts, NonZeroUsize::MIN)
+    }
+
+    /// [`PlanInputs::plan_with`] for `slots` resident sequences of `ctx_max` positions each:
+    /// every layer's stores counted `slots` times on the card ([`SeqTerms::slots_of`]).
+    pub fn plan_with_slots<'a>(
+        &'a self,
+        machine: &'a Machine,
+        ctx_max: u64,
+        levers: &PlanLevers,
+        experts: Experts,
+        slots: NonZeroUsize,
+    ) -> Result<Plan<'a>, PlaceError> {
         let arch = self.spec.arch.name();
         if ctx_max == 0 {
             return Err(PlaceError::CtxZero);
@@ -630,12 +646,21 @@ impl PlanInputs {
         }
         let program = program_of(self.spec.arch)
             .ok_or_else(|| PlacementError::Unimplemented(self.unimplemented()))?;
+        let kv = SeqTerms {
+            layers: Stores {
+                kv: &self.kv,
+                count: self.model.layers,
+            },
+            draft: None,
+            beside: 0,
+        }
+        .slots_of(slots.get() as u64);
         let mut plan = match experts {
             Experts::Card | Experts::Placed => placement::plan_routed_reserving(
                 &self.model,
                 machine,
                 ctx_max,
-                &self.kv,
+                &kv,
                 levers,
                 routed_rule(program),
                 self.prompt_reserve,
@@ -644,7 +669,7 @@ impl PlanInputs {
                 &self.model,
                 machine,
                 ctx_max,
-                &self.kv,
+                &kv,
                 levers,
                 self.prompt_reserve,
             )?,

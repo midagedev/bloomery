@@ -260,6 +260,7 @@ pub struct ErgoBody {
     pub(crate) embed: EmbedTable,
     row: bloomery_gpu::PinnedStage<f32>,
     pub(crate) slots: Arc<DeviceTensor<u32>>,
+    pub(crate) full_kv: model::arch::kv_quant::KvPair,
     pub(crate) at: u32,
     pub(crate) ctx: usize,
     pub(crate) hidden: usize,
@@ -569,6 +570,7 @@ impl ErgoBody {
             embed,
             row: bloomery_gpu::PinnedStage::new(gpu.context(), hidden)?,
             slots,
+            full_kv,
             at: 0,
             ctx,
             hidden,
@@ -844,6 +846,51 @@ impl Rollback for ErgoBody {
             )));
         }
         Ok(())
+    }
+}
+
+/// One resident sequence's device stores and greatest written end.
+pub struct Seq {
+    stores: Vec<Cache>,
+    at: u32,
+}
+
+impl bloomery_gpu::model::Slots for ErgoBody {
+    type Seq = Seq;
+
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Seq, GpuError> {
+        let need = self.store_bytes();
+        let free = gpu.alloc_room()?;
+        if need > free {
+            return Err(shape(format!(
+                "sequence needs {need} store bytes, card has {free}"
+            )));
+        }
+        let stores = self
+            .bindings
+            .iter()
+            .map(|b| Cache::new_with(gpu, b, self.full_kv))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Seq { stores, at: 0 })
+    }
+
+    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+        if self.stores.len() != seq.stores.len()
+            || self
+                .stores
+                .iter()
+                .zip(&seq.stores)
+                .any(|(a, b)| a.bytes() != b.bytes())
+        {
+            return Err(shape("parked sequence has another store layout"));
+        }
+        std::mem::swap(&mut self.stores, &mut seq.stores);
+        std::mem::swap(&mut self.at, &mut seq.at);
+        Ok(())
+    }
+
+    fn seq_bytes(&self) -> usize {
+        self.store_bytes()
     }
 }
 

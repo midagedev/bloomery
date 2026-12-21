@@ -28,14 +28,14 @@ use model::arch::kimi_k3::place::PlanInputs;
 use model::placement::Plan;
 use runtime::seqstate::Kept;
 
-use super::{Batch, SingleSequence, cut_checkpointed};
+use super::{Batch, ResidentSequences, cut_checkpointed};
 use crate::Keep;
 
 const WHAT: &str = "kimi_k3 session";
 
 impl Batch for Body {
     type Inputs = PlanInputs;
-    type Sequences = SingleSequence;
+    type Sequences = ResidentSequences;
 
     const WHAT: &'static str = self::WHAT;
 

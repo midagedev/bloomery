@@ -305,6 +305,17 @@ impl Mixer for HcaMixer {
     fn cache_bytes(&self) -> u64 {
         (self.st.dims().cache_bytes() * self.layers.iter().flatten().count()) as u64
     }
+
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Box<dyn std::any::Any + Send>, GpuError> {
+        Ok(Box::new(self.st.new_seq(gpu.stream())?))
+    }
+
+    fn swap_seq(&mut self, seq: &mut Box<dyn std::any::Any + Send>) -> Result<(), GpuError> {
+        let seq = seq
+            .downcast_mut::<crate::attn_hca::HcaSeq>()
+            .ok_or_else(|| GpuError::shape(HCA, "parked HCA sequence type mismatch"))?;
+        self.st.swap_seq(seq)
+    }
 }
 
 // ---------------------------------------------------------------------------- the latent layers
@@ -547,6 +558,37 @@ impl Mixer for LatentMixer {
                 .flatten()
                 .map(DeviceBuffer::num_bytes)
                 .sum::<usize>()
+    }
+
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Box<dyn std::any::Any + Send>, GpuError> {
+        let stream = gpu.stream();
+        let states = self
+            .states
+            .iter()
+            .map(|s| s.as_ref().map(|st| st.new_like(stream)).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Box::new(states))
+    }
+
+    fn swap_seq(&mut self, seq: &mut Box<dyn std::any::Any + Send>) -> Result<(), GpuError> {
+        let states = seq
+            .downcast_mut::<Vec<Option<MlaState>>>()
+            .ok_or_else(|| GpuError::shape(MLA, "parked MLA sequence type mismatch"))?;
+        if self.states.len() != states.len()
+            || self
+                .states
+                .iter()
+                .zip(states.iter())
+                .any(|(a, b)| a.is_some() != b.is_some())
+        {
+            return Err(GpuError::shape(
+                MLA,
+                "parked MLA sequence has another layer layout",
+            ));
+        }
+        std::mem::swap(&mut self.states, states);
+        self.last = None;
+        Ok(())
     }
 
     fn cache_bytes(&self) -> u64 {

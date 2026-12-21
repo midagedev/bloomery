@@ -42,7 +42,7 @@ use super::tiered::{BuildMachine, PassAttempt, PassPlan, think_tags_of};
 
 const NAME: &str = "bloomery-serve-kimik3";
 const USAGE: &str = "usage: bloomery-serve --model kimik3 [-m PATH | --hf <repo>[:<quant>]] \
-                     [--host H] [--port P] [--ctx C] [--parallel 1] [--slot-ctx S] [--alias NAME] \
+                     [--host H] [--port P] [--ctx C] [--parallel N|auto] [--slot-ctx S] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--prefill pass|steps] \
                      [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] \
                      [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE] [--api-key KEY] \

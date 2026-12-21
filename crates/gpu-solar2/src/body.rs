@@ -381,6 +381,9 @@ pub struct Body {
     pub(crate) embd: HostIn,
     /// The KDA layers' stores on the host at chosen positions.
     ckpt: Checkpoints,
+    ckpt_lens: Vec<usize>,
+    slots_planned: usize,
+    slots_made: usize,
     residency: Residency,
 }
 
@@ -647,12 +650,6 @@ impl Body {
         residency: Residency,
         slots: NonZeroUsize,
     ) -> Result<Solar2Model, GpuError> {
-        if slots.get() > 1 {
-            return Err(shape(format!(
-                "{slots} resident sequences: the program holds one sequence's stores and has no \
-                 slots to add"
-            )));
-        }
         let tiers = TierOpen::one_of(plan.machine, WHAT)?;
         let kinds: Vec<Layer> = inputs.spec.layers.iter().map(Layer::of).collect();
         let spec = ResidencySpec::hosted(
@@ -675,7 +672,7 @@ impl Body {
                     w,
                     (plan, inputs, card, &tiers),
                     host,
-                    (set, glue, residency),
+                    (set, glue, residency, slots),
                 )
             },
         )
@@ -694,7 +691,7 @@ impl Body {
         w: &Weights,
         (plan, inputs, card, tiers): (&Plan<'_>, &PlanInputs, usize, &[TierOpen]),
         host: HostCfg,
-        (set, glue, residency): (HostResidency, ResidencyGlue, Residency),
+        (set, glue, residency, slots_req): (HostResidency, ResidencyGlue, Residency, NonZeroUsize),
     ) -> Result<Body, GpuError> {
         let (hp, spec) = (&inputs.hp, &inputs.spec);
         gpu.context().bind_to_thread()?;
@@ -723,9 +720,12 @@ impl Body {
             .get(card)
             .map(|t| t.kv_bytes)
             .ok_or_else(|| shape(format!("the plan has no card {card}")))?;
-        if counted != planned {
+        let planned_total = planned
+            .checked_mul(slots_req.get() as u64)
+            .ok_or_else(|| shape("store bytes overflow u64"))?;
+        if counted != planned_total {
             return Err(shape(format!(
-                "the plan counts {counted} store bytes on card {card}; the load holds {planned}"
+                "the plan counts {counted} store bytes on card {card}; {slots_req} slots hold {planned_total}"
             )));
         }
         let stream = gpu.stream();
@@ -789,12 +789,8 @@ impl Body {
         let batch = new_batch(gpu, &dims, &stores)?;
         let extra = Extra::new(gpu, &dims, &stores, 1)?;
         let units = BatchBufs::new(gpu, dims.embd, T_MAX, 1)?;
-        let ckpt = Checkpoints::sequence(
-            gpu.context(),
-            checkpoint_lens(spec, &dims),
-            ctx,
-            CHECKPOINT_EVERY,
-        )?;
+        let ckpt_lens = checkpoint_lens(spec, &dims);
+        let ckpt = Checkpoints::sequence(gpu.context(), ckpt_lens.clone(), ctx, CHECKPOINT_EVERY)?;
         let mut body = Body {
             shell: TierShell {
                 hybrid,
@@ -820,6 +816,9 @@ impl Body {
             },
             cur: StepInput { token: 0, pos: 0 },
             ckpt,
+            ckpt_lens,
+            slots_planned: slots_req.get(),
+            slots_made: 1,
             residency,
             dims,
         };
@@ -1373,5 +1372,111 @@ impl Rollback for Body {
     /// device call.
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
         self.cut(pos)
+    }
+}
+
+enum SeqStore {
+    Kda {
+        state: DeviceBuffer<f32>,
+        stamp: DeviceBuffer<u32>,
+        ring: DeviceBuffer<f32>,
+    },
+    Gqa {
+        kc: DeviceTensor<u16>,
+        vc: DeviceTensor<u16>,
+    },
+}
+
+/// One resident sequence's per-layer stores, position, and host checkpoints.
+pub struct Seq {
+    stores: Vec<SeqStore>,
+    at: u32,
+    ckpt: Checkpoints,
+}
+
+impl bloomery_gpu::model::Slots for Body {
+    type Seq = Seq;
+
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Seq, GpuError> {
+        if self.slots_made >= self.slots_planned {
+            return Err(shape(format!(
+                "sequence {} exceeds {} planned resident sequences",
+                self.slots_made + 1,
+                self.slots_planned
+            )));
+        }
+        let need = self.store_bytes();
+        let free = gpu.alloc_room()?;
+        if need > free {
+            return Err(shape(format!(
+                "sequence needs {need} store bytes, card has {free}"
+            )));
+        }
+        let stream = gpu.stream();
+        let stores = self
+            .stores
+            .iter()
+            .map(|s| match s {
+                Store::Kda {
+                    state, stamp, ring, ..
+                } => Ok(SeqStore::Kda {
+                    state: DeviceBuffer::zeroed(stream, state.len())?,
+                    stamp: DeviceBuffer::zeroed(stream, stamp.len())?,
+                    ring: DeviceBuffer::zeroed(stream, ring.len())?,
+                }),
+                Store::Gqa(g) => Ok(SeqStore::Gqa {
+                    kc: DeviceTensor::zeroed(stream, g.kc.rows(), g.kc.cols())?,
+                    vc: DeviceTensor::zeroed(stream, g.vc.rows(), g.vc.cols())?,
+                }),
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let ckpt = Checkpoints::sequence(
+            gpu.context(),
+            self.ckpt_lens.clone(),
+            self.dims.ctx,
+            CHECKPOINT_EVERY,
+        )?;
+        self.slots_made += 1;
+        Ok(Seq {
+            stores,
+            at: 0,
+            ckpt,
+        })
+    }
+
+    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+        if self.stores.len() != seq.stores.len() {
+            return Err(shape("parked sequence has another store layout"));
+        }
+        for (live, parked) in self.stores.iter_mut().zip(&mut seq.stores) {
+            match (live, parked) {
+                (
+                    Store::Kda {
+                        state, stamp, ring, ..
+                    },
+                    SeqStore::Kda {
+                        state: ps,
+                        stamp: pst,
+                        ring: pr,
+                    },
+                ) => {
+                    std::mem::swap(state, ps);
+                    std::mem::swap(stamp, pst);
+                    std::mem::swap(ring, pr);
+                }
+                (Store::Gqa(g), SeqStore::Gqa { kc, vc }) => {
+                    std::mem::swap(&mut g.kc, kc);
+                    std::mem::swap(&mut g.vc, vc);
+                }
+                _ => return Err(shape("parked sequence layer kind mismatch")),
+            }
+        }
+        std::mem::swap(&mut self.at, &mut seq.at);
+        std::mem::swap(&mut self.ckpt, &mut seq.ckpt);
+        Ok(())
+    }
+
+    fn seq_bytes(&self) -> usize {
+        self.store_bytes()
     }
 }

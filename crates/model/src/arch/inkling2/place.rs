@@ -10,8 +10,10 @@
 //! beside them on the card, the prompt pass's buffers ([`pass_bytes`] of [`pass_shape`] at
 //! [`pass_rows`]), the one formula the load holds the pass it makes to.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use bloomery_placement::slots::{SeqTerms, Stores};
 use gguf::card::CardFormat;
 use gguf::{GgmlType, Split};
 use models::{LoopSpec, ModelSpec, visits};
@@ -135,17 +137,32 @@ impl Inputs {
         levers: &PlanLevers,
         native_fp4: bool,
     ) -> Result<Plan<'a>, PlacementError> {
+        self.plan_with_slots(machine, ctx_max, levers, native_fp4, NonZeroUsize::MIN)
+    }
+
+    /// [`Inputs::plan`] for `slots` resident sequences of `ctx_max` positions each: every visit's
+    /// stores counted `slots` times on the card ([`SeqTerms::slots_of`]).
+    pub fn plan_with_slots<'a>(
+        &'a self,
+        machine: &'a Machine,
+        ctx_max: u64,
+        levers: &PlanLevers,
+        native_fp4: bool,
+        slots: NonZeroUsize,
+    ) -> Result<Plan<'a>, PlacementError> {
         let rule = routed_rule(Program::Inkling2Body);
         let reserve = self.pass_reserve(ctx_max, native_fp4)?;
-        let mut plan = plan_routed_reserving(
-            &self.model,
-            machine,
-            ctx_max,
-            &self.kv,
-            levers,
-            rule,
-            reserve,
-        )?;
+        let kv = SeqTerms {
+            layers: Stores {
+                kv: &self.kv,
+                count: self.model.layers,
+            },
+            draft: None,
+            beside: 0,
+        }
+        .slots_of(slots.get() as u64);
+        let mut plan =
+            plan_routed_reserving(&self.model, machine, ctx_max, &kv, levers, rule, reserve)?;
         // The pass is reserved out of the expert budget above and is a term of the stage card's
         // count ([`CardTotals::grow_prompt`](crate::placement::CardTotals::grow_prompt)), as every
         // hybrid seat's is ([`crate::arch::hybrid`]): the card-byte invariant's count holds the

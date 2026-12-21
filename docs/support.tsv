@@ -183,7 +183,7 @@ cell	solar2	cuda	checkpoint	attached	crates/gpu-solar2/src/body.rs	Checkpoints
 cell	solar2	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	solar2	cuda	draft_block	missing	no DSpark/DFlash draft is served for this family	
 cell	solar2	cuda	draft_lookup	missing	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	
-cell	solar2	cuda	parallel	missing	the body holds one sequence: gpu-solar2's open_placed_slots refuses slots above 1 (the program has no slots to add), and --parallel above 1 is refused by name	
+cell	solar2	cuda	parallel	attached	crates/app/src/arch/solar2/mod.rs	type Sequences = ResidentSequences
 cell	solar2	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	choose_ctx(
 cell	solar2	cuda	ctx_floor	missing	no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)	
 cell	solar2	cuda	tools	attached	crates/model/src/arch/solar2/place.rs	chat_of(
@@ -191,7 +191,7 @@ cell	solar2	cuda	images	na	no vision tower in crates/vision/src/arch reads this 
 cell	solar2	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	
 cell	solar2	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	solar2	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
-cell	solar2	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	solar2	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	solar2	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	solar2	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	solar2	cuda	cut	attached	crates/app/src/arch/solar2/mod.rs	cut_checkpointed(
@@ -231,7 +231,7 @@ cell	nemotron_h	cuda	checkpoint	attached	crates/gpu/src/arch/nemotron_h/body.rs	
 cell	nemotron_h	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	nemotron_h	cuda	draft_block	missing	no DSpark/DFlash draft is served for this family	
 cell	nemotron_h	cuda	draft_lookup	missing	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	
-cell	nemotron_h	cuda	parallel	missing	the body holds one sequence: its attention K/V planes of one context and its Mamba-2 scan state and conv ring have no slot rows, and --parallel above 1 is refused by name	
+cell	nemotron_h	cuda	parallel	attached	crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs	AutoSlots
 cell	nemotron_h	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs	choose_ctx(
 cell	nemotron_h	cuda	ctx_floor	na	a dense trunk: no routed experts, so no expert leaves the card	
 cell	nemotron_h	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs	ChatSurface::read(
@@ -239,7 +239,7 @@ cell	nemotron_h	cuda	images	na	no vision tower in crates/vision/src/arch reads t
 cell	nemotron_h	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	nemotron_h	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	nemotron_h	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
-cell	nemotron_h	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	nemotron_h	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	nemotron_h	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	nemotron_h	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	nemotron_h	cuda	cut	attached	crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs	cut_checkpointed(
@@ -255,7 +255,7 @@ cell	nemotron_h_moe	cuda	checkpoint	attached	crates/gpu/src/arch/nemotron_h_moe/
 cell	nemotron_h_moe	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	nemotron_h_moe	cuda	draft_block	missing	no DSpark/DFlash draft is served for this family	
 cell	nemotron_h_moe	cuda	draft_lookup	missing	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	
-cell	nemotron_h_moe	cuda	parallel	missing	the body holds one sequence: its attention K/V planes of one context and its Mamba-2 scan state and conv ring have no slot rows, and --parallel above 1 is refused by name	
+cell	nemotron_h_moe	cuda	parallel	attached	crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs	AutoSlots
 cell	nemotron_h_moe	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs	choose_ctx(
 cell	nemotron_h_moe	cuda	ctx_floor	missing	no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)	
 cell	nemotron_h_moe	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs	ChatSurface::read(
@@ -263,7 +263,7 @@ cell	nemotron_h_moe	cuda	images	missing	crates/vision reads the RADIO tower (nem
 cell	nemotron_h_moe	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	nemotron_h_moe	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	nemotron_h_moe	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
-cell	nemotron_h_moe	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	nemotron_h_moe	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	nemotron_h_moe	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	nemotron_h_moe	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	nemotron_h_moe	cuda	cut	attached	crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs	cut_checkpointed(
@@ -327,7 +327,7 @@ cell	raon1	cuda	checkpoint	attached	crates/gpu/src/arch/raon1/body.rs	Checkpoint
 cell	raon1	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	raon1	cuda	draft_block	attached	crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs	DraftWord::Dspark
 cell	raon1	cuda	draft_lookup	missing	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	
-cell	raon1	cuda	parallel	missing	the body holds one sequence: its latent layers' caches of one context and its RDA states and conv rings have no slot rows, and --parallel above 1 is refused by name	
+cell	raon1	cuda	parallel	attached	crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs	AutoSlots
 cell	raon1	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs	choose_ctx(
 cell	raon1	cuda	ctx_floor	na	whole on the card: its plan keeps nothing on the host tier	
 cell	raon1	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs	ChatSurface::read(
@@ -335,7 +335,7 @@ cell	raon1	cuda	images	na	no vision tower in crates/vision/src/arch reads this f
 cell	raon1	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	raon1	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	raon1	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
-cell	raon1	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	raon1	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	raon1	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs	fn drafts_sampled(&self) -> bool
 cell	raon1	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	raon1	cuda	cut	attached	crates/app/src/arch/raon1/mod.rs	cut_checkpointed(
@@ -351,7 +351,7 @@ cell	kimi-k3	cuda	checkpoint	attached	crates/gpu/src/arch/kimi_k3/body.rs	Checkp
 cell	kimi-k3	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	kimi-k3	cuda	draft_block	missing	no DSpark/DFlash draft is served for this family	
 cell	kimi-k3	cuda	draft_lookup	missing	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	
-cell	kimi-k3	cuda	parallel	missing	the body has no Slots impl (app::arch::kimi_k3 Sequences = SingleSequence), so the one-chain seat (hybrid.rs RESIDENT follows the body) refuses --parallel above 1 by name; the flint and hy4 bodies implement Slots and serve it	
+cell	kimi-k3	cuda	parallel	attached	crates/app/src/arch/kimi_k3/mod.rs	type Sequences = ResidentSequences
 cell	kimi-k3	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	choose_ctx(
 cell	kimi-k3	cuda	ctx_floor	attached	crates/gpu/src/arch/kimi_k3/body.rs	fit_rooms(
 cell	kimi-k3	cuda	tools	attached	crates/model/src/arch/kimi_k3/spec.rs	chat_of(
@@ -359,7 +359,7 @@ cell	kimi-k3	cuda	images	na	no vision tower in crates/vision/src/arch reads this
 cell	kimi-k3	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	
 cell	kimi-k3	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	kimi-k3	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
-cell	kimi-k3	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	kimi-k3	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	kimi-k3	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	kimi-k3	cuda	giveback	missing	--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it	
 cell	kimi-k3	cuda	cut	attached	crates/app/src/arch/kimi_k3/mod.rs	cut_checkpointed(
@@ -375,7 +375,7 @@ cell	musespark	cuda	checkpoint	na	every layer's store is a plane of positions, t
 cell	musespark	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	musespark	cuda	draft_block	missing	no DSpark/DFlash draft is served for this family	
 cell	musespark	cuda	draft_lookup	missing	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	
-cell	musespark	cuda	parallel	missing	the body holds one sequence and the plan counts one slot's stores (a plane of positions a layer); --parallel above 1 is refused by name before any plan	
+cell	musespark	cuda	parallel	attached	crates/gpu-gates/src/bin/shared/serve_seats/musespark.rs	const RESIDENT: bool = true
 cell	musespark	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	choose_ctx(
 cell	musespark	cuda	ctx_floor	missing	no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)	
 cell	musespark	cuda	tools	attached	crates/model/src/arch/musespark/spec.rs	ToolFormat::
@@ -383,7 +383,7 @@ cell	musespark	cuda	images	na	no vision tower in crates/vision/src/arch reads th
 cell	musespark	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/musespark.rs	takes_cache_ram(
 cell	musespark	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	musespark	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
-cell	musespark	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	musespark	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	musespark	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	musespark	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	musespark	cuda	cut	attached	crates/app/src/arch/musespark/mod.rs	keep_positions(
@@ -471,7 +471,7 @@ cell	ernie55	cuda	checkpoint	attached	crates/gpu-ernie55/src/body.rs	Checkpoints
 cell	ernie55	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	ernie55	cuda	draft_block	missing	no DSpark/DFlash draft is served for this family	
 cell	ernie55	cuda	draft_lookup	missing	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	
-cell	ernie55	cuda	parallel	missing	the body has no Slots impl (app::arch::ernie55 Sequences = SingleSequence; its HCA and MLA state is one resident sequence's), so the one-chain seat (hybrid.rs RESIDENT follows the body) refuses --parallel above 1 by name; the flint and hy4 bodies implement Slots and serve it	
+cell	ernie55	cuda	parallel	attached	crates/app/src/arch/ernie55/mod.rs	type Sequences = ResidentSequences
 cell	ernie55	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	choose_ctx(
 cell	ernie55	cuda	ctx_floor	missing	no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)	
 cell	ernie55	cuda	tools	attached	crates/model/src/arch/ernie55/spec.rs	chat_of(
@@ -479,7 +479,7 @@ cell	ernie55	cuda	images	na	no vision tower in crates/vision/src/arch reads this
 cell	ernie55	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	
 cell	ernie55	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	ernie55	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
-cell	ernie55	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	ernie55	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	ernie55	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	ernie55	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	ernie55	cuda	cut	attached	crates/app/src/arch/ernie55/mod.rs	cut_checkpointed(
@@ -495,7 +495,7 @@ cell	mistral5	cuda	checkpoint	attached	crates/gpu-mistral5/src/body.rs	Checkpoin
 cell	mistral5	cuda	draft_mtp	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs	const MTP: bool = true
 cell	mistral5	cuda	draft_block	na	no DSpark/DFlash draft model is published for this family	
 cell	mistral5	cuda	draft_lookup	waived	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	lead|2026-12-19|the MTP draft (2 drafts a window) is the family's draft in 0.4.9; lookup beside it is not built
-cell	mistral5	cuda	parallel	waived	the body has no Slots impl (app::arch::mistral5 Sequences = SingleSequence; its GDP and DSA state is one resident sequence's), so the one-chain seat refuses --parallel above 1 by name	lead|2026-12-19|one resident GDP + DSA sequence in 0.4.9; slots need a per-sequence store, after the release
+cell	mistral5	cuda	parallel	attached	crates/app/src/arch/mistral5.rs	type Sequences = ResidentSequences
 cell	mistral5	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	choose_ctx(
 cell	mistral5	cuda	ctx_floor	waived	no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)	lead|2026-12-19|the DSA stores take every K/V byte at the context's cap (676 B a position a block, small beside the experts); rooms are not built
 cell	mistral5	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	ChatSurface::read(
@@ -503,7 +503,7 @@ cell	mistral5	cuda	images	attached	crates/gpu-gates/src/bin/shared/serve_seats/m
 cell	mistral5	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	takes_cache_ram(
 cell	mistral5	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	fn save_state(&mut self, out: &mut dyn Write)
 cell	mistral5	cuda	cache_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	fn read_saved(
-cell	mistral5	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	mistral5	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	mistral5	cuda	draft_sampled	waived	the draft verifies greedy requests only: its drafts_sampled is false (serve_seats/mistral5.rs Drafts), so a request that samples takes the plain step	lead|2026-12-19|0.4.9 drafts greedy requests; a sampled verify (the rejection rule over the draft's probabilities) comes after
 cell	mistral5	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	mistral5	cuda	cut	attached	crates/app/src/arch/mistral5.rs	cut_checkpointed(
@@ -519,7 +519,7 @@ cell	inkling2	cuda	checkpoint	attached	crates/gpu/src/arch/inkling2/body.rs	Chec
 cell	inkling2	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	inkling2	cuda	draft_block	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	DraftWord::Dspark
 cell	inkling2	cuda	draft_lookup	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	DraftWord::Lookup
-cell	inkling2	cuda	parallel	missing	the body holds one sequence (its visits' stores are one context's): Slots::new_seq refuses a second by name (gpu arch inkling2 seat.rs) and the seat refuses --parallel above 1 before any plan	
+cell	inkling2	cuda	parallel	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	AutoSlots
 cell	inkling2	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	choose_ctx(
 cell	inkling2	cuda	ctx_floor	attached	crates/gpu/src/arch/inkling2/rooms.rs	fit_rooms(
 cell	inkling2	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	ChatSurface::read(
@@ -527,7 +527,7 @@ cell	inkling2	cuda	images	attached	crates/gpu-gates/src/bin/shared/serve_seats/i
 cell	inkling2	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	inkling2	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	inkling2	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
-cell	inkling2	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	inkling2	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	inkling2	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	fn drafts_sampled(&self) -> bool
 cell	inkling2	cuda	giveback	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	set_kv_giveback(KvGiveback::Reset)
 cell	inkling2	cuda	cut	attached	crates/app/src/arch/inkling2.rs	cut_checkpointed(
@@ -543,7 +543,7 @@ cell	ergo	cuda	checkpoint	missing	sliding-window layers: only the live sequence 
 cell	ergo	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	ergo	cuda	draft_block	missing	no DSpark/DFlash draft is served for this family	
 cell	ergo	cuda	draft_lookup	missing	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	
-cell	ergo	cuda	parallel	missing	the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan	
+cell	ergo	cuda	parallel	attached	crates/gpu-gates/src/bin/shared/serve_seats/ergo.rs	const RESIDENT: bool = true
 cell	ergo	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	choose_ctx(
 cell	ergo	cuda	ctx_floor	missing	no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)	
 cell	ergo	cuda	tools	attached	crates/model/src/arch/ergo/spec.rs	chat_of(
@@ -551,7 +551,7 @@ cell	ergo	cuda	images	na	no vision tower in crates/vision/src/arch reads this fa
 cell	ergo	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	ergo	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	ergo	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
-cell	ergo	cuda	kv_share	na	one sequence: there is no second slot to share with	
+cell	ergo	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	ergo	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	ergo	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	ergo	cuda	cut	attached	crates/gpu-ergo/src/body.rs	cut_keeps(

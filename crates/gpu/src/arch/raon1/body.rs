@@ -39,7 +39,7 @@ use crate::kquant::Act;
 use crate::latent_gated::{self, MlaDims, MlaKernels};
 use crate::linear::mixer_kda::{KdaBufs, KdaDims};
 use crate::linear::{HEAD, LinearKernels};
-use crate::model::{ChainBody, GpuModel, NoHost, block_count};
+use crate::model::{ChainBody, GpuModel, NoHost, Slots, block_count};
 use crate::recur::RecStore;
 use crate::site::{self, KGemvKernels, SiteTy};
 use crate::tensor::{Window, WindowMut};
@@ -492,6 +492,7 @@ pub struct Body {
     /// ([`copied`]): what a cut goes back to. The latent layers' caches are rows by position and
     /// are no store of a checkpoint.
     ckpt: Checkpoints,
+    ckpt_lens: Vec<usize>,
 }
 
 impl GpuModel<Body> {
@@ -745,7 +746,7 @@ impl Body {
             .max(gated_mla::stage_len(&mla))
             .max(ffn::stage_len(ff.0.max(ff.1)));
         let lens: Vec<usize> = copied(&mut layers, 0)?.iter().map(|w| w.len()).collect();
-        let ckpt = Checkpoints::sequence(gpu.context(), lens, ctx, CHECKPOINT_EVERY)?;
+        let ckpt = Checkpoints::sequence(gpu.context(), lens.clone(), ctx, CHECKPOINT_EVERY)?;
         Ok(Body {
             k: Kernels::load(gpu, &mla)?,
             s: Scratch::new(stream, &hp, (&kda, &mla), ctx, 1)?,
@@ -769,6 +770,7 @@ impl Body {
             ids: [0; STREAMS],
             ctx,
             ckpt,
+            ckpt_lens: lens,
             hp,
         })
     }
@@ -1307,6 +1309,99 @@ impl Marked for Body {
 
     fn checkpoint(&mut self, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
         Body::checkpoint(self, gpu, pos)
+    }
+}
+
+enum MixerSeq {
+    Rda(Box<RecStore>),
+    Mla(DeviceTensor<u16>),
+}
+
+/// One resident sequence's RDA stores, latent caches, position, lane and host checkpoints.
+pub struct Seq {
+    layers: Vec<MixerSeq>,
+    held: u32,
+    committed_lane: u32,
+    ckpt: Checkpoints,
+}
+
+impl Slots for Body {
+    type Seq = Seq;
+
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Seq, GpuError> {
+        let need = self.store_bytes();
+        let free = gpu.alloc_room()?;
+        if need > free {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("sequence needs {need} store bytes, card has {free}"),
+            ));
+        }
+        let stream = gpu.stream();
+        let lanes = self.rows.lanes.count();
+        let layers = self
+            .layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                Mixer::Rda { .. } => Ok(MixerSeq::Rda(Box::new(state::rda_store(
+                    stream,
+                    self.kda.shape,
+                    lanes,
+                )?))),
+                Mixer::Mla { .. } => Ok(MixerSeq::Mla(DeviceTensor::zeroed(
+                    stream,
+                    self.ctx,
+                    self.mla.row(),
+                )?)),
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let ckpt = Checkpoints::sequence(
+            gpu.context(),
+            self.ckpt_lens.clone(),
+            self.ctx,
+            CHECKPOINT_EVERY,
+        )?;
+        Ok(Seq {
+            layers,
+            held: 0,
+            committed_lane: 0,
+            ckpt,
+        })
+    }
+
+    fn swap_seq(&mut self, gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+        if self.layers.len() != seq.layers.len() {
+            return Err(GpuError::shape(
+                WHAT,
+                "parked raon1 sequence has another layer count",
+            ));
+        }
+        self.rows
+            .lanes
+            .swap_committed(gpu.stream(), &mut seq.committed_lane)?;
+        for (layer, parked) in self.layers.iter_mut().zip(&mut seq.layers) {
+            match (&mut layer.mixer, parked) {
+                (Mixer::Rda { store, .. }, MixerSeq::Rda(pstore)) => {
+                    std::mem::swap(store, pstore);
+                }
+                (Mixer::Mla { cache, .. }, MixerSeq::Mla(pcache)) => {
+                    std::mem::swap(cache, pcache);
+                }
+                _ => {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        "parked raon1 sequence mixer kind mismatch",
+                    ));
+                }
+            }
+        }
+        std::mem::swap(&mut self.rows.held, &mut seq.held);
+        std::mem::swap(&mut self.ckpt, &mut seq.ckpt);
+        Ok(())
+    }
+
+    fn seq_bytes(&self) -> usize {
+        self.store_bytes()
     }
 }
 

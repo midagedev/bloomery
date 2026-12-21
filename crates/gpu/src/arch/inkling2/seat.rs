@@ -20,10 +20,12 @@
 //! name: a draft's taps are refused on a media load and the seat refuses the draft words beside
 //! an encoder.
 
-use super::body::Body;
-use crate::checkpoint::{Marked, prompt_marked};
+use super::body::{Body, CHECKPOINT_EVERY, rooms};
+use super::state::{self, VisitStore};
+use crate::checkpoint::{Checkpoints, Marked, prompt_marked};
 use crate::media::{MediaBody, MediaSpan, check_spans};
 use crate::model::{Rollback, Slots};
+use crate::room::Roomed;
 use crate::tensor::{Window, WindowMut};
 use crate::{Gpu, GpuError, GpuModel, capturing};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
@@ -61,31 +63,106 @@ impl Marked for Body {
     }
 }
 
-/// The body holds one sequence: its visits' stores are one context's. The serve seats' draft
-/// owners ([`Slots`]) select and count slots of every body; here slot 0 is the only one, so a
-/// select of it is a no-op and a second resident sequence is refused by name.
+/// One resident Inkling 2 sequence's per-visit K/V planes and conv rings, any K/V floor rooms
+/// backing its windowless planes, position counters, host checkpoints and media image spans.
+pub struct Seq {
+    /// Declared before `rooms` so view handles drop before the backing rooms unmap.
+    stores: Vec<VisitStore>,
+    rooms: Vec<Roomed<()>>,
+    held: u32,
+    end: u32,
+    conv_end: u32,
+    ckpt: Checkpoints,
+    images: Images,
+}
+
+/// Resident sequences of Inkling 2: each sequence holds its own per-visit K/V planes (or demand-
+/// paged rooms under a K/V floor), conv rings, position counters, checkpoints and image record.
 impl Slots for Body {
-    type Seq = ();
+    type Seq = Seq;
 
-    /// Refused by name: a second resident sequence is never made. The seat refuses `--parallel`
-    /// above one before any plan.
-    fn new_seq(&mut self, _gpu: &Gpu) -> Result<(), GpuError> {
-        Err(GpuError::shape(
-            SLOTS,
-            "the inkling2 body holds one sequence: no second resident sequence is made",
-        ))
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Seq, GpuError> {
+        let floor = self.kv_rooms.as_ref().map(|r| r.floor);
+        let need: usize = if floor.is_some() {
+            self.stores
+                .iter()
+                .zip(self.visits.iter())
+                .map(|(s, v)| {
+                    if self.hp.windowed[v.layer as usize] {
+                        s.bytes()
+                    } else {
+                        s.conv.num_bytes()
+                    }
+                })
+                .sum()
+        } else {
+            self.store_bytes()
+        };
+        let free = gpu.alloc_room()?;
+        if need > free {
+            return Err(GpuError::shape(
+                SLOTS,
+                format!("sequence needs {need} store bytes, card has {free}"),
+            ));
+        }
+        let (stores, kv_rooms) = rooms::KvRooms::stores(
+            &gpu.stream_handle(),
+            &self.shapes,
+            self.visits
+                .iter()
+                .map(|v| self.hp.windowed[v.layer as usize]),
+            floor,
+        )?;
+        let lens = self.shapes.iter().map(|s| s.conv).collect();
+        let ckpt = match state::ring_window(&self.shapes, self.hp.swa) {
+            Some(win) => Checkpoints::sequence_windowed(
+                gpu.context(),
+                lens,
+                win,
+                self.ctx,
+                CHECKPOINT_EVERY,
+            )?,
+            None => Checkpoints::sequence(gpu.context(), lens, self.ctx, CHECKPOINT_EVERY)?,
+        };
+        Ok(Seq {
+            stores,
+            rooms: kv_rooms.map_or_else(Vec::new, |r| r.rooms),
+            held: 0,
+            end: 0,
+            conv_end: 0,
+            ckpt,
+            images: Images::default(),
+        })
     }
 
-    /// Refused by name: no sequence is ever parked ([`Slots::new_seq`]), so there is nothing to
-    /// exchange.
-    fn swap_seq(&mut self, _gpu: &Gpu, _seq: &mut ()) -> Result<(), GpuError> {
-        Err(GpuError::shape(
-            SLOTS,
-            "the inkling2 body holds one sequence: nothing to exchange",
-        ))
+    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+        if self.stores.len() != seq.stores.len() {
+            return Err(GpuError::shape(
+                SLOTS,
+                "parked inkling2 sequence has another visit count",
+            ));
+        }
+        if let Some(kr) = self.kv_rooms.as_mut() {
+            if kr.rooms.len() != seq.rooms.len() {
+                return Err(GpuError::shape(
+                    SLOTS,
+                    "parked inkling2 sequence has another room count",
+                ));
+            }
+            std::mem::swap(&mut kr.rooms, &mut seq.rooms);
+        }
+        std::mem::swap(&mut self.stores, &mut seq.stores);
+        std::mem::swap(&mut self.held, &mut seq.held);
+        std::mem::swap(&mut self.end, &mut seq.end);
+        std::mem::swap(&mut self.conv_end, &mut seq.conv_end);
+        std::mem::swap(&mut self.ckpt, &mut seq.ckpt);
+        if let Some(media) = self.media.as_mut() {
+            std::mem::swap(&mut media.images, &mut seq.images);
+        }
+        Ok(())
     }
 
-    /// The one sequence's stores.
+    /// One sequence's stores.
     fn seq_bytes(&self) -> usize {
         self.store_bytes()
     }

@@ -119,10 +119,11 @@ mod pin;
 const NAME: &str = "bloomery-serve-ergo";
 
 const USAGE: &str = "usage: bloomery-serve --model ergo [-m PATH | --hf <repo>[:<quant>]] \
-                     [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
-                     [--cache-type-k|-ctk f16|q8_0|hq4_1|hq4|hq3] [--cache-type-v|-ctv f16|q8_0|hq4_1|hq4|hq3] \
-                     [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
-                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] \
+                     [--host H] [--port P] [--ctx C] [--parallel N|auto] [--slot-ctx S] [--alias NAME] \
+                     [--chat-template-file PATH] [--cache-type-k|-ctk f16|q8_0|hq4_1|hq4|hq3] \
+                     [--cache-type-v|-ctv f16|q8_0|hq4_1|hq4|hq3] [--place W] [--plan] [--queue-depth Q] \
+                     [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] [--output-lang-bias BIAS] \
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget; how a prompt is fed (`BLOOMERY_PREFILL`,
@@ -239,6 +240,9 @@ impl Ergo {
         }
         m.set_mode(StepMode::Graph);
         let nodes = m.capture_step()?;
+        if a.slots.get() > 1 {
+            m.add_slots(a.slots.get())?;
+        }
         let pass_rows = if passed {
             m.body(NAME)?.pass().map(Pass::rows)
         } else {
@@ -285,6 +289,14 @@ impl Seat for Ergo {
 
     fn ctx_max(&self) -> usize {
         self.ctx
+    }
+
+    fn slots(&self) -> usize {
+        self.m.slots()
+    }
+
+    fn select(&mut self, slot: usize) -> Result<(), GateError> {
+        Ok(self.m.select_slot(slot)?)
     }
 
     /// The body's prompt ([`bloomery_gpu_ergo::prompt`]: the pass on a load that made one, one
@@ -371,9 +383,9 @@ impl Tiered for Ergo {
     const FAMILY: &'static str = "ergo";
     const SERVES: &'static str = "ergo";
 
-    /// The body holds one sequence and no resident slots: `--parallel` above 1 is refused by name
-    /// before any plan.
-    const RESIDENT: bool = false;
+    /// The body holds `N` resident sequences (`--parallel N|auto`), stepped in turns.
+    const RESIDENT: bool = true;
+    const ONE_PASS: bool = false;
 
     const TIER_RULE: TierRule = TIER_RULE;
 

@@ -1613,6 +1613,60 @@ impl Rollback for Body {
     }
 }
 
+/// One resident sequence's per-layer K/V planes.
+pub struct Seq {
+    kv: Vec<(DeviceTensor<u16>, DeviceTensor<u16>)>,
+}
+
+impl crate::model::Slots for Body {
+    type Seq = Seq;
+
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Seq, GpuError> {
+        let need = self.seq_bytes();
+        let free = gpu.alloc_room()?;
+        if need > free {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("sequence needs {need} store bytes, card has {free}"),
+            ));
+        }
+        let stream = gpu.stream();
+        let kv = self
+            .layers
+            .iter()
+            .map(|l| {
+                let kc = DeviceTensor::zeroed(stream, l.kc.rows(), l.kc.cols())?;
+                let vc = DeviceTensor::zeroed(stream, l.vc.rows(), l.vc.cols())?;
+                Ok((kc, vc))
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        Ok(Seq { kv })
+    }
+
+    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+        if self.layers.len() != seq.kv.len()
+            || self.layers.iter().zip(&seq.kv).any(|(l, (k, v))| {
+                l.kc.buf().num_bytes() != k.buf().num_bytes()
+                    || l.vc.buf().num_bytes() != v.buf().num_bytes()
+            })
+        {
+            return Err(GpuError::shape(
+                WHAT,
+                "parked sequence has another store layout",
+            ));
+        }
+        for (l, (k, v)) in self.layers.iter_mut().zip(&mut seq.kv) {
+            std::mem::swap(&mut l.kc, k);
+            std::mem::swap(&mut l.vc, v);
+        }
+        Ok(())
+    }
+
+    fn seq_bytes(&self) -> usize {
+        self.layers.iter().map(Layer::bytes).sum()
+    }
+}
+
 /// One layer's compared values, read back after a step (a gate's
 /// instrument; the oracle's own `cb()` names).
 pub struct LayerNodes {

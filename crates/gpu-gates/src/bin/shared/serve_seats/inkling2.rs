@@ -143,6 +143,7 @@
 //! record (`record::BLOOMERY_SERVE_INKLING2`). `--plan` ends the process after the `parallel`
 //! line, nothing loaded.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -150,7 +151,7 @@ use std::time::Instant;
 use super::elastic;
 use super::folder;
 use super::recalled::{RECALL_ROWS, RECALL_WIDTH};
-use super::served::ServedDraft;
+use super::served::{self, ServedDraft};
 use super::tiered;
 use super::xstream_rule::{Stage, xstream_rule};
 use app::{Prompt, Session};
@@ -161,9 +162,9 @@ use bloomery_gpu::model::{ChainBody, Rows, StepMode};
 use bloomery_gpu::{ElasticBody, Gpu, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
-    CardNames, ChatSurface, Helper, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen,
-    model_props, note_line, parallel_line, placement_and_tiers, prefill_closing,
-    refuse_plain_width, slots_of,
+    AutoSlots, CardNames, ChatSurface, Helper, Pass, Seat, SeatEngine, SeatFlags, Vocab,
+    arm_screen, model_props, note_line, parallel_line, placement_and_tiers, prefill_closing,
+    refuse_plain_width, slots_given,
 };
 use bloomery_gpu_gates::generate::{self, Place, SEAT_STEPS, choose_ctx};
 use bloomery_gpu_gates::need;
@@ -229,7 +230,7 @@ use refset::arch::draft::DsparkForm;
 const NAME: &str = "bloomery-serve-inkling2";
 
 const USAGE: &str = "usage: bloomery-serve --model inkling2 [-m PATH | --hf <repo>[:<quant>]] \
-                     [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
+                     [--host H] [--port P] [--ctx C] [--parallel N|auto] [--slot-ctx S] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--mmproj FILE] [--image-min-tokens N] [--image-max-tokens N] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset] [--checkpoint-budget SIZE] \
@@ -385,8 +386,9 @@ fn whole_card_plan<'a>(
     machine: &'a Machine,
     ctx: u64,
     levers: &PlanLevers,
+    slots: NonZeroUsize,
 ) -> Result<Plan<'a>, PlaceError> {
-    let plan = inputs.plan(machine, ctx, levers, bloomery_gpu::NATIVE_FP4)?;
+    let plan = inputs.plan_with_slots(machine, ctx, levers, bloomery_gpu::NATIVE_FP4, slots)?;
     let broken = plan.violations();
     if !broken.is_empty() {
         return Err(PlaceError::Broken(broken));
@@ -415,8 +417,9 @@ fn hosted_plan<'a>(
     machine: &'a Machine,
     ctx: u64,
     levers: &PlanLevers,
+    slots: NonZeroUsize,
 ) -> Result<Plan<'a>, PlaceError> {
-    let plan = inputs.plan(machine, ctx, levers, bloomery_gpu::NATIVE_FP4)?;
+    let plan = inputs.plan_with_slots(machine, ctx, levers, bloomery_gpu::NATIVE_FP4, slots)?;
     let broken = plan.violations();
     if !broken.is_empty() {
         return Err(PlaceError::Broken(broken));
@@ -490,7 +493,9 @@ impl Shape {
     fn of(inputs: &Inputs, machine: &Machine, levers: &PlanLevers, mixed: bool) -> Shape {
         if !card_runs_the_experts(inputs) {
             Shape::Hosted
-        } else if !mixed || whole_card_plan(inputs, machine, SEAT_STEPS.floor, levers).is_ok() {
+        } else if !mixed
+            || whole_card_plan(inputs, machine, SEAT_STEPS.floor, levers, NonZeroUsize::MIN).is_ok()
+        {
             Shape::Whole
         } else {
             Shape::Mixed
@@ -534,10 +539,11 @@ fn seat_plan<'a>(
     ctx: u64,
     levers: &PlanLevers,
     shape: Shape,
+    slots: NonZeroUsize,
 ) -> Result<Plan<'a>, PlaceError> {
     match shape {
-        Shape::Whole => whole_card_plan(inputs, machine, ctx, levers),
-        Shape::Mixed | Shape::Hosted => hosted_plan(inputs, machine, ctx, levers),
+        Shape::Whole => whole_card_plan(inputs, machine, ctx, levers, slots),
+        Shape::Mixed | Shape::Hosted => hosted_plan(inputs, machine, ctx, levers, slots),
     }
 }
 
@@ -548,6 +554,7 @@ struct PlacedOpen {
     machine: Machine,
     levers: PlanLevers,
     host: HostCfg,
+    slots: NonZeroUsize,
     /// The residency machine's word the load runs ([`placed_residency`], settled over the plan).
     residency: Residency,
 }
@@ -840,6 +847,8 @@ struct OpenSeat {
     model: OpenModel,
     /// The slot's positions the visits' stores are sized for.
     ctx: usize,
+    /// Resident sequences planned and allocated on the card.
+    slots: NonZeroUsize,
     /// The draft the load serves, `None` for the plain path.
     draft: Option<OpenDraft>,
     /// LoopCD-Hidden's strength and reference pass, where the strength is set and not 0
@@ -867,6 +876,17 @@ struct OpenSeat {
     vision: Option<vision_seat::Opened>,
 }
 
+/// Per-slot decode/media tracking on [`Inkling2`].
+#[derive(Clone, Copy, Default)]
+struct SlotFlags {
+    /// The request being served carries an image in its prompt: its steps are plain
+    /// ([`Inkling2::pass`]) while the draft is told of each.
+    plain: bool,
+    /// Whether a step or a pass ran since the last prompt call: the next prompt call opens a
+    /// request.
+    decoded: bool,
+}
+
 /// The model's session, in graph mode with its step captured, and the draft beside it.
 struct Inkling2 {
     /// Declared first: the DSpark draft reads the target's output matrix in place, so it is
@@ -876,18 +896,8 @@ struct Inkling2 {
     ctx: usize,
     /// The buffer the head's padded logits row is read into.
     row: std::cell::RefCell<Vec<f32>>,
-    /// The request being served carries an image in its prompt: its steps are plain
-    /// ([`Inkling2::pass`]) while the draft is told of each. Set by a prompt call that feeds an
-    /// image, and by a call that finds one in the sequence it extends (a request whose image sits
-    /// in the prefix the cache kept feeds none, its call is text; the body's record of the images
-    /// the sequence holds says it carries one, [`Inkling2::prefill`]). A request's prompt is
-    /// several calls (the server cuts it at its marks, so the text after an image is a text
-    /// call), so it is cleared by a text call that follows a decode ([`Inkling2::decoded`]): the
-    /// next request's.
-    plain: bool,
-    /// Whether a step or a pass ran since the last prompt call: the next prompt call opens a
-    /// request.
-    decoded: bool,
+    /// Per-slot media/decode flags, indexed by `self.s.selected()`.
+    slot_flags: Vec<SlotFlags>,
     /// `--kv-giveback`: with [`KvGiveback::Reset`] a reset prints its own wall
     /// ([`Inkling2::note_giveback`]).
     giveback: KvGiveback,
@@ -919,11 +929,12 @@ impl Inkling2 {
             }
             Some(p) => {
                 let (split, _) = file.into_whole();
-                let plan = p.inputs.plan(
+                let plan = p.inputs.plan_with_slots(
                     &p.machine,
                     a.ctx as u64,
                     &p.levers,
                     bloomery_gpu::NATIVE_FP4,
+                    p.slots,
                 )?;
                 GpuModel::<Body>::open_placed_with(split, &plan, &p.inputs, 0, p.host, p.residency)?
             }
@@ -974,37 +985,48 @@ impl Inkling2 {
         }
         m.set_mode(StepMode::Graph);
         let nodes = m.capture_step()?;
-        let total = t.elapsed();
-        Record::new(&record::LOAD_INKLING2)
-            .w("arch", Body::arch().name())
-            .u("resident_bytes", m.resident_bytes())
-            .u("ctx", m.ctx_max())
-            .u("slots", 1)
-            .u("layers", m.layers().len())
-            .u("passes", m.body(NAME)?.passes())
-            .u("visits", m.body(NAME)?.visit_table().len())
-            .u("graph_nodes", nodes)
-            .w("pin_main", if a.pin_main { "on" } else { "off" })
-            .w("pinned", pinned)
-            .f("load_s", total.as_secs_f64())
-            .eprint();
-        record::eprint_load_phases(&m, total, opened);
         let padded = m.n_vocab()?;
+        let mut s = Session::from_model(m, u32::try_from(a.ctx)?);
+        if a.slots.get() > 1 {
+            s.add_slots(a.slots.get())?;
+        }
+        let total = t.elapsed();
+        {
+            let m = s.model();
+            Record::new(&record::LOAD_INKLING2)
+                .w("arch", Body::arch().name())
+                .u("resident_bytes", m.resident_bytes())
+                .u("ctx", m.ctx_max())
+                .u("slots", s.slots())
+                .u("layers", m.layers().len())
+                .u("passes", m.body(NAME)?.passes())
+                .u("visits", m.body(NAME)?.visit_table().len())
+                .u("graph_nodes", nodes)
+                .w("pin_main", if a.pin_main { "on" } else { "off" })
+                .w("pinned", pinned)
+                .f("load_s", total.as_secs_f64())
+                .eprint();
+            record::eprint_load_phases(m, total, opened);
+        }
         // The encoder after the model's captures: its tower loads on the card the plan seated.
         #[cfg(feature = "vision")]
-        let vision = vision_seat::open_resident(m.gpu().context(), a.vision)?;
-        let mut s = Session::from_model(m, u32::try_from(a.ctx)?);
+        let vision = vision_seat::open_resident(s.model().gpu().context(), a.vision)?;
+        let n_slots = s.slots();
         let draft = match a.draft.as_ref() {
             None => ServedDraft::off(),
             Some(d) if d.word == DraftWord::Lookup => {
-                ServedDraft::lookup(&mut s, 1, d.width, &mut Quiet, None)?
+                ServedDraft::lookup(&mut s, n_slots, d.width, &mut Quiet, None)?
             }
             Some(d) if d.word == DraftWord::Recall => match a.window.map(place::WideVerify::rows) {
                 None => ServedDraft::recall::<RECALL_WIDTH, RECALL_ROWS>(
-                    &mut s, 1, d.width, &mut Quiet, None,
+                    &mut s, n_slots, d.width, &mut Quiet, None,
                 )?,
-                Some(24) => ServedDraft::recall::<23, 24>(&mut s, 1, d.width, &mut Quiet, None)?,
-                Some(32) => ServedDraft::recall::<31, 32>(&mut s, 1, d.width, &mut Quiet, None)?,
+                Some(24) => {
+                    ServedDraft::recall::<23, 24>(&mut s, n_slots, d.width, &mut Quiet, None)?
+                }
+                Some(32) => {
+                    ServedDraft::recall::<31, 32>(&mut s, n_slots, d.width, &mut Quiet, None)?
+                }
                 Some(rows) => {
                     return Err(format!(
                         "BLOOMERY_RECALL_WIDE={rows}: the recall draft's wide window is 24 or 32 rows"
@@ -1019,8 +1041,7 @@ impl Inkling2 {
             s,
             ctx: a.ctx,
             row: std::cell::RefCell::new(vec![0.0; padded]),
-            plain: false,
-            decoded: false,
+            slot_flags: vec![SlotFlags::default(); n_slots],
             giveback: a.giveback,
             #[cfg(feature = "vision")]
             vision,
@@ -1181,18 +1202,32 @@ impl Seat for Inkling2 {
         self.ctx
     }
 
+    fn slots(&self) -> usize {
+        self.s.slots()
+    }
+
+    fn select(&mut self, slot: usize) -> Result<(), GateError> {
+        if slot == self.s.selected() {
+            return Ok(());
+        }
+        self.s.select_slot(slot)?;
+        self.draft.moved();
+        Ok(())
+    }
+
     /// The body's prompt rule ([`Prompt::prompt`]) over `ids`, through the draft
     /// ([`ServedDraft::prefill`]: the DSpark draft's own call takes the call's tapped rows, the
     /// lookup the call's ids).
     fn prefill(&mut self, ids: &[u32]) -> Result<u32, GateError> {
-        if self.decoded {
-            self.plain = false;
-            self.decoded = false;
+        let slot = self.s.selected();
+        if self.slot_flags[slot].decoded {
+            self.slot_flags[slot].plain = false;
+            self.slot_flags[slot].decoded = false;
         }
         // The sequence this call extends holds an image: the request carries it, though its own
         // call feeds none (the cache kept the image's rows with the prefix).
         if !self.s.model().image_rows()?.is_empty() {
-            self.plain = true;
+            self.slot_flags[slot].plain = true;
         }
         self.draft.prefill(&mut self.s, ids, |s| {
             Ok(<Body as Prompt>::prompt(s.model_mut(), ids)?)
@@ -1223,8 +1258,9 @@ impl Seat for Inkling2 {
     /// ([`ServedDraft::prefill_media`]).
     #[cfg(feature = "vision")]
     fn prefill_media(&mut self, ids: &[u32], feeds: &[MediaFeed]) -> Result<u32, GateError> {
-        self.plain = !feeds.is_empty();
-        self.decoded = false;
+        let slot = self.s.selected();
+        self.slot_flags[slot].plain = !feeds.is_empty();
+        self.slot_flags[slot].decoded = false;
         let Inkling2 {
             s, vision, draft, ..
         } = self;
@@ -1245,7 +1281,8 @@ impl Seat for Inkling2 {
     /// One plain step, which the draft takes in ([`ServedDraft::stepped`]: the lookup's context
     /// gains the position, the DSpark draft the step's tapped row).
     fn step(&mut self, last: u32) -> Result<u32, GateError> {
-        self.decoded = true;
+        let slot = self.s.selected();
+        self.slot_flags[slot].decoded = true;
         let next = self.s.model_mut().step(&[last])?;
         self.draft.stepped(&mut self.s, last, next)?;
         Ok(next)
@@ -1256,8 +1293,9 @@ impl Seat for Inkling2 {
     /// step without one, and the plain step for a request that carries an image, whose positions
     /// a draft is never given.
     fn pass(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, GateError> {
-        self.decoded = true;
-        if self.plain {
+        let slot = self.s.selected();
+        self.slot_flags[slot].decoded = true;
+        if self.slot_flags[slot].plain {
             out.push(self.step(last)?);
             return Ok(Drafted::default());
         }
@@ -1283,8 +1321,9 @@ impl Seat for Inkling2 {
         best: Option<usize>,
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
-        self.decoded = true;
-        if self.plain {
+        let slot = self.s.selected();
+        self.slot_flags[slot].decoded = true;
+        if self.slot_flags[slot].plain {
             let argmax = self.step(last)?;
             return super::served::sample_after_step(
                 &mut self.s,
@@ -1346,7 +1385,9 @@ impl Seat for Inkling2 {
         let t = Instant::now();
         self.s.reset()?;
         self.note_giveback(t.elapsed())?;
-        self.draft.reset(self.s.selected())
+        let slot = self.s.selected();
+        self.slot_flags[slot] = SlotFlags::default();
+        self.draft.reset(slot)
     }
 
     /// Asked only for a position [`Seat::keep`] granted: the draft no longer follows the
@@ -1514,6 +1555,7 @@ fn draft_of(
     (path, hp): (&Path, &Hparams),
     (shape, dense): (Shape, (bool, Option<usize>)),
     images: bool,
+    multi_slot: bool,
 ) -> Result<DraftRule, GateError> {
     let (word, width) = draft_asked(levers)?;
     images_refuse_draft(word, images)?;
@@ -1582,6 +1624,15 @@ fn draft_of(
             width,
             dense,
             UNSET_UNDER_MMPROJ.to_owned(),
+        ));
+    }
+    if unset && multi_slot {
+        return Ok(DraftRule::unset_recall(
+            width,
+            dense,
+            "unset: --parallel serves multiple slots (DSpark drafts one slot; recall drafts every \
+             slot)"
+                .to_owned(),
         ));
     }
     #[cfg(feature = "dspark-hf")]
@@ -1739,7 +1790,7 @@ fn machine_at(
     (make_host_table, make_whole): (impl Fn(usize) -> Machine, impl Fn(usize) -> Machine),
     (layers, held): (usize, Beside),
     (shape, draft): (Shape, Option<&OpenDraft>),
-    (inputs, ctx): (&Inputs, u64),
+    (inputs, ctx, slots): (&Inputs, u64, usize),
 ) -> Result<Machine, PlaceError> {
     let mut machine = if shape == Shape::Whole || draft.is_some() {
         make_whole(layers)
@@ -1747,7 +1798,7 @@ fn machine_at(
         make_host_table(layers)
     };
     beside::reserve_on(&mut machine, held);
-    reserve_checkpoints_of(&mut machine, (&inputs.hp, inputs.verify_window), ctx)?;
+    reserve_checkpoints_of(&mut machine, (&inputs.hp, inputs.verify_window), ctx, slots)?;
     if let Some(bytes) = draft.map(|d| d.reserve_at(ctx)) {
         machine.reserve(draft_reserve(Device::Card(0), bytes))?;
     }
@@ -1764,8 +1815,8 @@ fn checkpoint_budget(
     Ok(bloomery_gpu::checkpoint::budget(price, ctx)?)
 }
 
-/// `machine`'s host with the seat's sequence's checkpoints reserved
-/// ([`reserve_checkpoints`]) for a load of `ctx` positions: one sequence of the body's price
+/// `machine`'s host with `slots` sequences' checkpoints reserved
+/// ([`reserve_checkpoints`]) for a load of `ctx` positions: `slots` sequences of the body's price
 /// ([`checkpoint_price`]: the conv rings and the windowed visits' window rows of a point, two
 /// points a sequence), the figure the body's `Checkpoints` is made with, so the plan's host need
 /// holds the host slots the load pins. A price or reserve the rule refuses is refused by name.
@@ -1773,6 +1824,7 @@ fn reserve_checkpoints_of(
     machine: &mut Machine,
     (hp, window): (&Hparams, Option<place::WideVerify>),
     ctx: u64,
+    slots: usize,
 ) -> Result<(), PlaceError> {
     let refused = |what: &str, e: &dyn std::fmt::Display| PlacementError::Metadata {
         key: "attention.sliding_window".to_owned(),
@@ -1780,7 +1832,7 @@ fn reserve_checkpoints_of(
     };
     let at = usize::try_from(ctx).unwrap_or(usize::MAX);
     let price = checkpoint_price(hp, at, window).map_err(|e| refused("price", &e))?;
-    reserve_checkpoints(machine, Seqs::priced(1, price), ctx)
+    reserve_checkpoints(machine, Seqs::priced(slots, price), ctx)
         .map_err(|e| refused("reserve", &e))?;
     Ok(())
 }
@@ -1792,11 +1844,12 @@ fn plan_on<'a>(
     (inputs, plan_levers): (&'a Inputs, &'a PlanLevers),
     (shape, drafted): (Shape, bool),
     ctx: u64,
+    slots: NonZeroUsize,
 ) -> Result<Plan<'a>, PlaceError> {
     if drafted {
-        whole_card_plan(inputs, machine, ctx, plan_levers)
+        whole_card_plan(inputs, machine, ctx, plan_levers, slots)
     } else {
-        seat_plan(inputs, machine, ctx, plan_levers, shape)
+        seat_plan(inputs, machine, ctx, plan_levers, shape, slots)
     }
 }
 
@@ -1836,7 +1889,6 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         }
         vision.take(flag, &mut std::iter::once(value))
     })?;
-    seat.one_sequence("inkling2")?;
     if let Some(place) = seat.place {
         place.serves("inkling2", 0)?;
     }
@@ -1856,6 +1908,7 @@ pub fn check(
         if let Some(levers) = levers {
             let (word, _) = draft_asked(levers)?;
             images_refuse_draft(word, a.vision.mmproj()?.is_some())?;
+            served::draft_slots(a.seat.parallel, word == Some(DraftWord::Dspark), true)?;
         }
         Ok(a)
     })
@@ -1947,7 +2000,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         kv_floor: None,
         ..PlanLevers::from_levers(&levers)?
     };
-    let (slots, from) = slots_of(a.parallel, a.ctx.is_some(), DEFAULT_SLOTS)?;
+    let (slots, from) = slots_given(a.parallel, a.ctx, a.auto.is_some(), DEFAULT_SLOTS)?;
     let census = gpu_census::census()?;
     let chosen = Place::choose_untiered(a.place, &census, "inkling2")?;
     chosen.record().eprint();
@@ -1977,11 +2030,17 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             makers,
             (inputs.model.layers, probe_held),
             (s, None),
-            (&inputs, c),
+            (&inputs, c, 1),
         )
         .map_err(|e| s.refusal(probe_held, place, e))?;
-        let plan = plan_on(&at_m, (&inputs, &plan_levers), (s, false), c)
-            .map_err(|e| s.refusal(probe_held, place, e))?;
+        let plan = plan_on(
+            &at_m,
+            (&inputs, &plan_levers),
+            (s, false),
+            c,
+            NonZeroUsize::MIN,
+        )
+        .map_err(|e| s.refusal(probe_held, place, e))?;
         if s == Shape::Whole {
             Ok(vision_seat::Cost::whole(c))
         } else {
@@ -2012,12 +2071,22 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // The draft before the plan: its word decides the load the plan must hold (a draft asks for
     // the whole-card one), and a DSpark draft's bytes are set aside on the card at every context
     // the choice probes.
+    let multi_slot = a.parallel.is_some_and(|n| n > 1) || a.auto.is_some();
     let mut rule = draft_of(
         &levers,
         (&path, &hp),
         (shape, (levers.ink2_dense_q8(), levers.ink2_passes())),
         vision.is_some(),
+        multi_slot,
     )?;
+    let dspark_active = rule
+        .draft
+        .as_ref()
+        .is_some_and(|d| d.word == DraftWord::Dspark);
+    let (slots, from) = match served::draft_slots(a.parallel, dspark_active, true)? {
+        Some(decided) => decided,
+        None => (slots, from),
+    };
     let why_base = rule.why.len();
     let (mut window, mut inputs) = recall_window(
         levers.recall_wide(),
@@ -2036,10 +2105,22 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // is made once more at the chosen context, on the machine the seat keeps.
     let plan_at = |at: &Inputs,
                    draft: Option<&OpenDraft>,
-                   (c, least): (u64, Option<u64>)|
+                   (c, least): (u64, Option<u64>),
+                   n_slots: NonZeroUsize|
      -> Result<(), PlaceError> {
-        let machine = machine_at(makers, (layers, held), (shape, draft), (at, c))?;
-        let plan = plan_on(&machine, (at, &plan_levers), (shape, draft.is_some()), c)?;
+        let machine = machine_at(
+            makers,
+            (layers, held),
+            (shape, draft),
+            (at, c, n_slots.get()),
+        )?;
+        let plan = plan_on(
+            &machine,
+            (at, &plan_levers),
+            (shape, draft.is_some()),
+            c,
+            n_slots,
+        )?;
         // A mixed load's default context leaves the card leg its share ([`mixed_least`]): under
         // it the plan is short on the card, and the default searches below.
         if let Some(least) = least {
@@ -2054,21 +2135,26 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     };
     // The least card experts a layer the unset context of a mixed load leaves ([`MIXED_KEEP`]):
     // `None` for a set `--ctx` and for the other shapes, whose plans are not read that way.
-    let mixed_least = |at: &Inputs, draft: Option<&OpenDraft>| -> Result<Option<u64>, PlaceError> {
-        if a.ctx.is_some() || shape != Shape::Mixed {
+    let mixed_least = |at: &Inputs,
+                       draft: Option<&OpenDraft>,
+                       ctx_set: bool,
+                       n_slots: NonZeroUsize|
+     -> Result<Option<u64>, PlaceError> {
+        if ctx_set || shape != Shape::Mixed {
             return Ok(None);
         }
         let machine = machine_at(
             makers,
             (layers, held),
             (shape, draft),
-            (at, SEAT_STEPS.floor),
+            (at, SEAT_STEPS.floor, n_slots.get()),
         )?;
         let plan = plan_on(
             &machine,
             (at, &plan_levers),
             (shape, draft.is_some()),
             SEAT_STEPS.floor,
+            n_slots,
         )?;
         let fewest = plan
             .n_l
@@ -2083,33 +2169,62 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // no context asked the seat takes the largest the card holds it at: a context that leaves an
     // expert off the card is a short card ([`whole_card_plan`]), or the plan's refusal where the
     // expert's type has no host kernel.
-    let folder_ask = |at: &Inputs, draft: Option<&OpenDraft>, least: Option<u64>| {
-        folder_fit(|c| match plan_at(at, draft, (c, least)) {
-            Ok(_) => Ok(true),
-            Err(PlaceError::Placement(PlacementError::NoHostKernel { .. })) => Ok(false),
-            Err(e) => probe_of(Err::<(), _>(e)).map(|_| false),
-        })
-        .map_err(|e| {
-            format!(
-                "--place {}: the inkling2 seat holds the whole model on the card (there is no \
+    let folder_ask =
+        |at: &Inputs, draft: Option<&OpenDraft>, least: Option<u64>, n_slots: NonZeroUsize| {
+            folder_fit(|c| match plan_at(at, draft, (c, least), n_slots) {
+                Ok(_) => Ok(true),
+                Err(PlaceError::Placement(PlacementError::NoHostKernel { .. })) => Ok(false),
+                Err(e) => probe_of(Err::<(), _>(e)).map(|_| false),
+            })
+            .map_err(|e| {
+                format!(
+                    "--place {}: the inkling2 seat holds the whole model on the card (there is no \
                  placed load): {e}",
-                place.name()
-            )
-        })
-    };
-    let choose = |at: &Inputs, draft: Option<&OpenDraft>| -> Result<Chosen<()>, GateError> {
-        let least = mixed_least(at, draft)?;
-        let ctx_ask = match (a.ctx, matches!(weights, Weights::Folder(_))) {
-            (None, true) => Some(folder_ask(at, draft, least)?),
+                    place.name()
+                )
+            })
+        };
+    let choose = |at: &Inputs,
+                  draft: Option<&OpenDraft>,
+                  ctx_given: Option<usize>,
+                  n_slots: NonZeroUsize|
+     -> Result<Chosen<()>, GateError> {
+        let least = mixed_least(at, draft, ctx_given.is_some(), n_slots)?;
+        let ctx_ask = match (ctx_given, matches!(weights, Weights::Folder(_))) {
+            (None, true) => Some(folder_ask(at, draft, least, n_slots)?),
             (c, _) => c,
         };
-        choose_ctx(split, (ctx_ask, slots), (None, None), |c| {
-            probe_of(plan_at(at, draft, (c, least)))
+        choose_ctx(split, (ctx_ask, n_slots.get()), (None, None), |c| {
+            probe_of(plan_at(at, draft, (c, least), n_slots))
                 .map(unit)
                 .map_err(|e| shape.refusal(held, place, e))
         })
     };
-    let mut tried = choose(&inputs, rule.draft.as_ref());
+    let (slots, ctx_ask) = match a.auto {
+        None => (slots, a.ctx),
+        Some(auto) if dspark_active => auto.one("BLOOMERY_DRAFT=dspark serves one sequence"),
+        Some(auto) => {
+            let auto: AutoSlots = auto;
+            auto.count::<PlaceError, _>(
+                rule.draft.is_some(),
+                |set| {
+                    let chosen = choose(&inputs, rule.draft.as_ref(), set, NonZeroUsize::MIN)?;
+                    Ok((usize::try_from(chosen.slot_ctx)?, chosen.rule, ()))
+                },
+                |(), n, ctx| {
+                    let n_slots =
+                        NonZeroUsize::new(n).ok_or("--parallel 0: the server serves no slot")?;
+                    let c = u64::try_from(ctx)?;
+                    let least = mixed_least(&inputs, rule.draft.as_ref(), true, n_slots)?;
+                    plan_at(&inputs, rule.draft.as_ref(), (c, least), n_slots)
+                        .map(|()| true)
+                        .map_err(Into::into)
+                },
+            )?
+        }
+    };
+    let n_slots = NonZeroUsize::new(slots).ok_or("--parallel 0: the server serves no slot")?;
+    let mut tried = choose(&inputs, rule.draft.as_ref(), ctx_ask, n_slots);
     // A window the seat took by default is not a reason to refuse: where the plan at the context
     // asked does not hold its conv rings, the recall draft is planned again on the captured
     // verify's rows, with inputs that count no window, before anything yields. A set window keeps
@@ -2122,7 +2237,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             "; verify window {VERIFY_ROWS} rows (the plan at this context does not hold the \
              window's rings)"
         ));
-        tried = choose(&inputs, rule.draft.as_ref());
+        tried = choose(&inputs, rule.draft.as_ref(), ctx_ask, n_slots);
     }
     // The unset word's draft yields where its reserve leaves the card short: the DSpark draft to
     // the recall draft, which sets nothing aside, and either to the plain path.
@@ -2137,7 +2252,11 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
                 .as_ref()
                 .filter(|d| d.word == DraftWord::Dspark)
                 .map(|d| DraftRule::unset_recall(d.width, d.dense, why.clone()));
-            match recall.and_then(|r| choose(&inputs, r.draft.as_ref()).ok().map(|a| (a, r))) {
+            match recall.and_then(|r| {
+                choose(&inputs, r.draft.as_ref(), ctx_ask, n_slots)
+                    .ok()
+                    .map(|a| (a, r))
+            }) {
                 Some((asked, recalled)) => {
                     rule = recalled;
                     rule.why.push_str(&format!(
@@ -2147,7 +2266,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
                     asked
                 }
                 None => {
-                    let plain = choose(&inputs, None)?;
+                    let plain = choose(&inputs, None, ctx_ask, n_slots)?;
                     rule = DraftRule::plain(&levers, why)?;
                     plain
                 }
@@ -2168,13 +2287,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         makers,
         (layers, held),
         (shape, draft.as_ref()),
-        (&inputs, asked.slot_ctx),
+        (&inputs, asked.slot_ctx, slots),
     )?;
-    // The load's one sequence pins what the plan's machine reserved for its checkpoints
+    // The load's sequences pin what the plan's machine reserved for their checkpoints
     // ([`machine_at`]): the body's budget at the context it is opened with.
     check_reserve(
         &machine,
-        1,
+        slots,
         checkpoint_budget((&inputs.hp, inputs.verify_window), asked.slot_ctx)?,
     )?;
     let plan = plan_on(
@@ -2182,6 +2301,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         (&inputs, &plan_levers),
         (shape, drafted),
         asked.slot_ctx,
+        n_slots,
     )?;
     // The residency word of a placed load, before the plan's record as the other seats print it:
     // the word and why, the plan-side detail when the plan moved or refused it, and under `mid`
@@ -2204,6 +2324,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             (&inputs, &spread),
             (shape, drafted),
             asked.slot_ctx,
+            n_slots,
         )?
     } else {
         plan
@@ -2237,13 +2358,19 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .into());
     }
     let plan = match &floored {
-        Some(at) => plan_on(&machine, (&inputs, at), (shape, drafted), asked.slot_ctx)?,
+        Some(at) => plan_on(
+            &machine,
+            (&inputs, at),
+            (shape, drafted),
+            asked.slot_ctx,
+            n_slots,
+        )?,
         None => plan,
     };
     record::plan(place.name(), &machine, &plan).eprint();
     vision_seat::print_seat(vision.as_ref());
     if shape == Shape::Mixed {
-        let least = mixed_least(&inputs, draft.as_ref())?;
+        let least = mixed_least(&inputs, draft.as_ref(), ctx_ask.is_some(), n_slots)?;
         eprintln!(
             "mixed n_l={:?} of {} experts a layer, host_expert_bytes={}, kv_floor={}{}",
             plan.n_l,
@@ -2273,7 +2400,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         None => (Residency::Off, 0),
     };
     need::print(&plan, pool, 0, true)?;
-    parallel_line(slots, slot_ctx, from, Pass::One);
+    parallel_line(slots, slot_ctx, from, Pass::of(slots, false));
     if a.plan_only {
         start::plan_exit();
     }
@@ -2294,6 +2421,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         path: path.clone(),
         model,
         ctx: slot_ctx,
+        slots: n_slots,
         draft,
         loopcd: levers
             .ink2_loopcd()
@@ -2305,6 +2433,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             machine: machine.clone(),
             levers: floored.unwrap_or(spread),
             host: levers.host(),
+            slots: n_slots,
             residency,
         }),
         xstream: levers.xstream(),
@@ -2424,7 +2553,7 @@ mod tests {
         let window = 3 * 2 * 2 * 1023 * 128 * 2;
         let point = 5 * conv_per_visit + window;
         let mut machine = bare();
-        reserve_checkpoints_of(&mut machine, (&hp, None), 4096).expect("a reserve");
+        reserve_checkpoints_of(&mut machine, (&hp, None), 4096, 1).expect("a reserve");
         assert_eq!(checkpoints_reserved(&machine), 2 * point);
         assert_eq!(
             checkpoint_budget((&hp, None), 4096).expect("a budget"),
@@ -2433,7 +2562,7 @@ mod tests {
         check_reserve(&machine, 1, 2 * point).expect("the load pins what the plan counted");
         // At 1,536 positions no visit rings: a point is the conv rings alone.
         let mut short = bare();
-        reserve_checkpoints_of(&mut short, (&hp, None), 1536).expect("a reserve");
+        reserve_checkpoints_of(&mut short, (&hp, None), 1536, 1).expect("a reserve");
         assert_eq!(checkpoints_reserved(&short), 2 * 5 * conv_per_visit);
         let e = check_reserve(&short, 1, 2 * point).expect_err("a plan made for a smaller context");
         assert!(e.to_string().contains("the plan's machine reserves"), "{e}");

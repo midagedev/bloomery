@@ -46,7 +46,7 @@ use super::xstream_rule::{Stage, xstream_rule};
 
 const NAME: &str = "bloomery-serve-ernie55";
 const USAGE: &str = "usage: bloomery-serve --model ernie55 [-m PATH | --hf <repo>] [--host H] \
-                     [--port P] [--ctx C] [--parallel 1] [--slot-ctx S] [--alias NAME] \
+                     [--port P] [--ctx C] [--parallel N|auto] [--slot-ctx S] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--queue-depth Q] \
                      [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] [--output-lang-bias BIAS] \
                      [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]";

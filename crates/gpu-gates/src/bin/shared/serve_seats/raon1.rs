@@ -61,6 +61,7 @@
 //! `mtp width` record at each drafted request's end. `--plan` ends the process
 //! after the `parallel` line, nothing loaded.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -71,8 +72,8 @@ use bloomery_gpu::model::{ChainBody, StepMode};
 use bloomery_gpu::{Gpu, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
-    ChatSurface, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen, model_props, note_line,
-    parallel_line, placement_of, slots_of,
+    AutoSlots, ChatSurface, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen, model_props,
+    note_line, parallel_line, placement_of, slots_given,
 };
 use bloomery_gpu_gates::generate::{Place, choose_ctx};
 use bloomery_gpu_gates::need;
@@ -84,7 +85,7 @@ use gguf::Split;
 use model::arch::Arch;
 use model::arch::dflash2::Hparams as DraftHparams;
 use model::arch::models::ReasoningFormat;
-use model::arch::raon1::place::{PlanInputs, VERIFY_LANES};
+use model::arch::raon1::place::{PlaceError, PlanInputs, VERIFY_LANES};
 use model::placement::ctx_ask::{DEFAULT_SLOTS, probe_of};
 use model::placement::workstation::{DeviceId, draft_reserve};
 use model::placement::{Device, PlanLevers};
@@ -92,7 +93,7 @@ use runtime::width::Mode as WidthMode;
 use serve::{CacheNote, Drafted, EngineProps, Saved, ServeError};
 use tokenizer::Tokenizer;
 
-use super::served::ServedSpark;
+use super::served::{self, ServedSpark};
 
 #[path = "../quiet.rs"]
 mod quiet;
@@ -110,7 +111,7 @@ use raon1_dflash::{Pick, RaonDraft};
 const NAME: &str = "bloomery-serve-raon1";
 
 const USAGE: &str = "usage: bloomery-serve --model raon1 [-m PATH | --hf <repo>[:<quant>]] \
-                     [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
+                     [--host H] [--port P] [--ctx C] [--parallel N|auto] [--slot-ctx S] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] \
                      [--api-key KEY] [--api-key-file FNAME]";
@@ -275,11 +276,17 @@ fn draft_of(
     levers: &Levers,
     (target, split): (&std::path::Path, &Split),
     think: Result<Think, String>,
+    multi_slot: bool,
 ) -> Result<(Option<OpenDraft>, String), GateError> {
     let set = refset::arch::draft::dspark_lever().map(PathBuf::from);
     let (word, width) = draft_asked(levers)?;
     if word == Some(DraftWord::Off) {
         return Ok((None, "BLOOMERY_DRAFT=off".to_owned()));
+    }
+    if word.is_none() && multi_slot {
+        let why = "unset: --parallel serves multiple slots (DFlash2 drafts one slot)".to_owned();
+        bloomery_gpu_gates::bind::refuse_plain_width(levers, Some(&why))?;
+        return Ok((None, why));
     }
     let every = word == Some(DraftWord::Dspark);
     let (path, from) = match raon1_dflash::pick(set.as_deref(), target)? {
@@ -340,6 +347,7 @@ struct OpenSeat {
     path: PathBuf,
     /// The slot's positions the latent caches are sized for.
     ctx: usize,
+    slots: NonZeroUsize,
     draft: Option<OpenDraft>,
 }
 
@@ -370,18 +378,22 @@ impl Raon1 {
         };
         m.set_mode(StepMode::Graph);
         let nodes = m.capture_step()?;
+        let mut s = Session::from_model(m, u32::try_from(a.ctx)?);
+        if a.slots.get() > 1 {
+            s.add_slots(a.slots.get())?;
+        }
         let total = t.elapsed();
+        let m = s.model();
         Record::new(&record::LOAD_RAON1)
             .w("arch", Body::arch().name())
             .u("resident_bytes", m.resident_bytes())
             .u("ctx", m.ctx_max())
-            .u("slots", 1)
+            .u("slots", s.slots())
             .u("layers", m.layers().len())
             .u("graph_nodes", nodes)
             .f("load_s", total.as_secs_f64())
             .eprint();
-        record::eprint_load_phases(&m, total, opened);
-        let mut s = Session::from_model(m, u32::try_from(a.ctx)?);
+        record::eprint_load_phases(m, total, opened);
         let Some(d) = a.draft else {
             return Ok(Raon1 {
                 s,
@@ -453,6 +465,19 @@ impl Seat for Raon1 {
 
     fn ctx_max(&self) -> usize {
         self.ctx
+    }
+
+    fn slots(&self) -> usize {
+        self.s.slots()
+    }
+
+    fn select(&mut self, slot: usize) -> Result<(), GateError> {
+        if slot == self.s.selected() {
+            return Ok(());
+        }
+        self.s.select_slot(slot)?;
+        self.left_behind();
+        Ok(())
     }
 
     /// The prompt call: through the draft when the request drafts ([`Drafts`];
@@ -613,9 +638,13 @@ pub fn check(
     read_levers: bool,
 ) -> Result<bloomery_gpu_gates::bind::CheckedSeat<SeatFlags>, GateError> {
     bloomery_gpu_gates::bind::check_seat(read_levers.then_some(ACTS_ON), args, |args, levers| {
-        let a = SeatFlags::parse_one_sequence(args, USAGE, "raon1")?;
+        let a = SeatFlags::parse(args, USAGE, |_, _| Ok(false))?;
+        if let Some(place) = a.place {
+            place.serves("raon1", 0)?;
+        }
         if let Some(levers) = levers {
-            draft_asked(levers)?;
+            let (word, _) = draft_asked(levers)?;
+            served::draft_slots(a.parallel, word == Some(DraftWord::Dspark), false)?;
         }
         Ok(a)
     })
@@ -660,7 +689,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let inputs = inputs.with_prompt_reserve(pass);
     let tok = Tokenizer::from_gguf(&path)?;
     let think = Think::of(&tok, inputs.spec.chat.reasoning);
-    let (draft, why) = draft_of(&levers, (&path, &split), think)?;
+    let multi_slot = a.parallel.is_some_and(|n| n > 1) || a.auto.is_some();
+    let (draft, why) = draft_of(&levers, (&path, &split), think, multi_slot)?;
     Record::new(&record::DRAFT_RULE_RAON1)
         .w(
             "drafts",
@@ -669,7 +699,10 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .w("why", &why)
         .eprint();
     let plan_levers = PlanLevers::from_levers(&levers)?;
-    let (slots, from) = slots_of(a.parallel, a.ctx.is_some(), DEFAULT_SLOTS)?;
+    let (slots, from) = match served::draft_slots(a.parallel, draft.is_some(), false)? {
+        Some(decided) => decided,
+        None => slots_given(a.parallel, a.ctx, a.auto.is_some(), DEFAULT_SLOTS)?,
+    };
     let census = gpu_census::census()?;
     let chosen = Place::choose_untiered(a.place, &census, "raon1")?;
     chosen.record().eprint();
@@ -694,8 +727,42 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         machine.reserve(draft_reserve(Device::Card(0), d.reserve))?;
     }
     beside::reserve_on(&mut machine, held);
-    let asked = choose_ctx(&split, (a.ctx, slots), (None, None), |c| {
-        probe_of(inputs.plan(&machine, c, &plan_levers))
+    let (slots, ctx_ask) = match a.auto {
+        None => (slots, a.ctx),
+        Some(auto) if draft.is_some() => auto.one("BLOOMERY_DRAFT=dspark serves one sequence"),
+        Some(auto) => {
+            let auto: AutoSlots = auto;
+            auto.count::<PlaceError, _>(
+                false,
+                |set| {
+                    let chosen = choose_ctx(&split, (set, 1), (None, None), |c| {
+                        probe_of(inputs.plan_with_slots(
+                            &machine,
+                            c,
+                            &plan_levers,
+                            NonZeroUsize::MIN,
+                        ))
+                        .map_err(|e| {
+                            beside::refusal(held, format!("--place {}: {e}", place.name()))
+                        })
+                    })?;
+                    Ok((usize::try_from(chosen.slot_ctx)?, chosen.rule, ()))
+                },
+                |(), n, ctx| {
+                    let n_slots =
+                        NonZeroUsize::new(n).ok_or("--parallel 0: the server serves no slot")?;
+                    let c = u64::try_from(ctx)?;
+                    inputs
+                        .plan_with_slots(&machine, c, &plan_levers, n_slots)
+                        .map(|_| true)
+                        .map_err(Into::into)
+                },
+            )?
+        }
+    };
+    let n_slots = NonZeroUsize::new(slots).ok_or("--parallel 0: the server serves no slot")?;
+    let asked = choose_ctx(&split, (ctx_ask, slots), (None, None), |c| {
+        probe_of(inputs.plan_with_slots(&machine, c, &plan_levers, n_slots))
             .map_err(|e| beside::refusal(held, format!("--place {}: {e}", place.name())))
     })?;
     eprintln!("{}{}", asked.line(), beside::note(&machine.cards[0]));
@@ -703,7 +770,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let plan = asked.plan;
     record::plan(place.name(), &machine, &plan).eprint();
     need::print(&plan, 0, 0, true)?;
-    parallel_line(slots, slot_ctx, from, Pass::One);
+    parallel_line(slots, slot_ctx, from, Pass::of(slots, false));
     if a.plan_only {
         bloomery_gpu_gates::start::plan_exit();
     }
@@ -719,6 +786,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         device: card.device,
         path: path.clone(),
         ctx: slot_ctx,
+        slots: n_slots,
         draft,
     };
     let device = card.name.clone();

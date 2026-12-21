@@ -1028,7 +1028,17 @@ impl<H> PlanInputs<H> {
     /// such stage card.
     #[must_use]
     pub fn stores_counted(&self, plan: &Plan<'_>, card: usize) -> Option<u64> {
-        let kv = self.seq_terms().slots_of(1);
+        self.stores_counted_slots(plan, card, NonZeroUsize::MIN)
+    }
+
+    /// [`PlanInputs::stores_counted`] for `slots` resident sequences.
+    pub fn stores_counted_slots(
+        &self,
+        plan: &Plan<'_>,
+        card: usize,
+        slots: NonZeroUsize,
+    ) -> Option<u64> {
+        let kv = self.seq_terms().slots_of(slots.get() as u64);
         let kv = RoomPadded::new(&kv, plan.machine, self.padded_pages(), plan.kv_host);
         plan.stores_counted(card, &kv)
     }

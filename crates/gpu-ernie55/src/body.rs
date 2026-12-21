@@ -156,6 +156,22 @@ pub trait Mixer {
     /// at the load ([`crate::rooms::check`]).
     fn cache_bytes(&self) -> u64;
 
+    /// Allocate a parked sequence's caches matching the live sequence.
+    fn new_seq(&mut self, _gpu: &Gpu) -> Result<Box<dyn std::any::Any + Send>, GpuError> {
+        Err(GpuError::shape(
+            "ernie55::Mixer::new_seq",
+            format!("{} mixer does not support parked sequences", self.kind()),
+        ))
+    }
+
+    /// Exchange the live sequence's caches with a parked sequence's.
+    fn swap_seq(&mut self, _seq: &mut Box<dyn std::any::Any + Send>) -> Result<(), GpuError> {
+        Err(GpuError::shape(
+            "ernie55::Mixer::swap_seq",
+            format!("{} mixer does not support parked sequences", self.kind()),
+        ))
+    }
+
     /// The positions layer `l`'s last step or prompt row attended by selection (the indexer's
     /// top-k, ascending), read back for a gate; `None` for a kind that selects nothing or a row
     /// under the selection threshold. Synchronizes the stream.
@@ -564,6 +580,7 @@ pub struct Body {
     /// The HCA layers' window rings and compressor rings on the host at chosen positions
     /// ([`Mixer::copied`]): what a cut goes back to.
     pub(crate) ckpt: Checkpoints,
+    pub(crate) ckpt_lens: Vec<usize>,
     /// The prompt calls' host streaming ([`crate::stream`]): the `BLOOMERY_XSTREAM` lever's side.
     pub(crate) xs: StreamSide,
 }
@@ -583,7 +600,7 @@ impl Body {
         let ckpt = if lens.is_empty() {
             Checkpoints::stateless(gpu.context(), CHECKPOINT_EVERY)
         } else {
-            Checkpoints::sequence(gpu.context(), lens, ctx, CHECKPOINT_EVERY)?
+            Checkpoints::sequence(gpu.context(), lens.clone(), ctx, CHECKPOINT_EVERY)?
         };
         Ok(Body {
             sh,
@@ -595,6 +612,7 @@ impl Body {
             pass: None,
             hosted: None,
             ckpt,
+            ckpt_lens: lens,
             xs: StreamSide::default(),
         })
     }
@@ -895,6 +913,59 @@ impl TierBody for Body {
             Some(placed) => placed.serve_chain(chain),
             None => Err(GpuError::shape(WHAT, NO_TIER)),
         }
+    }
+}
+
+/// One resident sequence's HCA/MLA caches, position, and checkpoints.
+pub struct Seq {
+    hca: Box<dyn std::any::Any + Send>,
+    mla: Box<dyn std::any::Any + Send>,
+    held: u32,
+    ckpt: Checkpoints,
+}
+
+impl bloomery_gpu::model::Slots for Body {
+    type Seq = Seq;
+
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Seq, GpuError> {
+        let need = self.seq_bytes();
+        let free = gpu.alloc_room()?;
+        if need > free {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("sequence needs {need} store bytes, card has {free}"),
+            ));
+        }
+        let hca = self.parts.hca.new_seq(gpu)?;
+        let mla = self.parts.mla.new_seq(gpu)?;
+        let ckpt = if self.ckpt_lens.is_empty() {
+            Checkpoints::stateless(gpu.context(), CHECKPOINT_EVERY)
+        } else {
+            Checkpoints::sequence(
+                gpu.context(),
+                self.ckpt_lens.clone(),
+                self.sh.ctx,
+                CHECKPOINT_EVERY,
+            )?
+        };
+        Ok(Seq {
+            hca,
+            mla,
+            held: 0,
+            ckpt,
+        })
+    }
+
+    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+        self.parts.hca.swap_seq(&mut seq.hca)?;
+        self.parts.mla.swap_seq(&mut seq.mla)?;
+        std::mem::swap(&mut self.held, &mut seq.held);
+        std::mem::swap(&mut self.ckpt, &mut seq.ckpt);
+        Ok(())
+    }
+
+    fn seq_bytes(&self) -> usize {
+        (self.parts.hca.cache_bytes() + self.parts.mla.cache_bytes()) as usize
     }
 }
 

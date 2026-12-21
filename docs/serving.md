@@ -180,10 +180,11 @@ round advances every busy slot by one token or one drafted pass. A seat runs a r
   eight rows on the qwen38 and qwen3 seats (a plain step is one row, a drafted window several) and two slots on the
   glm, ds41 and mimo2 seats. With three busy slots or more, the glm, ds41 and mimo2 seats run a round as several
   passes, and each pass reads the weights.
-- **Turns.** The minimaxm3, mistrallarge4, hy4 and flint seats step their slots in turn, and so do the other seats in
-  the cases section 9.1 names (the qwen38 seat under `--place bp`, for one): a round is one select and one step for
-  each busy slot. The slots' combined rate is about one slot's. A second slot there lets a second request start
-  without waiting for the first to end; it does not make the tokens come faster.
+- **Turns.** All other generative CUDA seats (`minimaxm3`, `mistrallarge4`, `hy4`, `flint`, `glimmer`, `musespark`,
+  `ergo`, `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55`, `mistral5`, `inkling2`) step their slots in turn, and so
+  do the other seats in the cases section 9.1 names (the qwen38 seat under `--place bp`, for one): a round is one
+  select and one step for each busy slot. The slots' combined rate is about one slot's. A second slot there lets a
+  second request start without waiting for the first to end; it does not make the tokens come faster.
 
 A placed load's plan counts every slot, so `--parallel 2` puts fewer experts on the card than `--parallel 1` (section 12
 has one plan's counts). A load that holds every expert on the card plans the same experts at any slot count, and a slot
@@ -194,11 +195,11 @@ unless `--mmproj` loads an image encoder, a prompt with more than 4,096 ids past
 calls that end at multiples of 4,096 positions, one a round between the other streams' rounds. The cut calls give the
 same bits and the same cached prefixes as the one call.
 
-**Seats with one slot.** The nemotron, raon1, solar2, musespark, ergo, ernie55, kimik3 and inkling2 seats and the host
-seat (`--model host`, the CPU engine with no card) hold one sequence and no resident slots. `--parallel` above 1 or
-`auto` is refused by name before any plan, in these words (the seat's name where `ergo` stands):
+**Seats with one slot.** Every generative CUDA seat supports `--parallel N` and `--parallel auto`. Only the CPU host
+seat (`--model host`, the CPU engine with no card) holds one sequence and no resident slots; `--parallel` above 1 or
+`auto` is refused there by name before any plan:
 
-    --parallel 2: the ergo body holds one sequence and no resident slots; the seat serves --parallel 1
+    --parallel 2: the host body holds one sequence and no resident slots; the seat serves --parallel 1
 
 `bloomery-serve-metal` is not one of them: it takes `--parallel N` as N slots that take its one session in turns, the other
 slots' states parked on the host (concurrency, not more tokens a second; [mac.md](mac.md)). The decide seat answers one request at a time and takes no `--parallel`. The mimo2 seat serves
@@ -1498,10 +1499,11 @@ with the seat's usage, before `--hf` downloads anything.
 | `flint` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `glimmer` | N or `auto` | no, slots step in turn | yes | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `hy4` | N or `auto` | no, slots step in turn | no | no | no | |
-| `musespark` | 1 | | yes | no | no | |
-| `ergo` | 1 | | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
-| `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55` | 1 | | no | no | no | |
-| `inkling2` | 1 | | no | no | yes | |
+| `musespark` | N or `auto` | no, slots step in turn | yes | no | no | |
+| `ergo` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
+| `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55` | N or `auto` | no, slots step in turn | no | no | no | |
+| `mistral5` | N or `auto` | no, slots step in turn | yes | no | yes | |
+| `inkling2` | N or `auto` | no, slots step in turn | no | no | yes | |
 | `host` | 1 | | no | no | no | |
 | `decide` | one request at a time | | no | yes | Clef only | `--head`, `--head-config` |
 
@@ -1565,7 +1567,7 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
 - **The mistral5 seat (Mistral 5 Nano).** `BLOOMERY_DRAFT=mtp` drafts the model's own next-token block,
   two ids a window, on one slot; unset, the seat serves the plain path (0.4.9: a drafting seat refuses the prompt cache,
   slot and cache files and image prompts by name, since its saved state does not carry the draft's store). `--parallel`
-  above 1 is refused. The
+  above 1 beside `BLOOMERY_DRAFT=mtp` is refused (plain multi-slot runs with `BLOOMERY_DRAFT=off` or unset). The
   plan reserves the block's card bytes before the context and the experts are fitted, so a drafted load holds fewer
   card experts than a plain one. Greedy ids are the plain path's on the same plan. A request that reads its rows
   (sampling, `logprobs`, `logit_bias`, `ignore_eos`) or follows a constraint runs plain steps (`engine.draft.sampled`
@@ -1574,9 +1576,9 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
 
 ### 9.4 Nemotron
 
-The nemotron seat serves Nemotron 3 Nano 4B (`--model nemotron -m PATH`), Nemotron 3.5 Bolt 74B-A9B and
-Nemotron-3.5-Lightning 30B-A3B, one sequence: `--parallel` above 1, a placement of more than one card or with a tier
-card, and a draft lever are refused. A Mamba-2 state cannot step back, so the seat keeps it at checkpoints: host
+The nemotron seat serves Nemotron 3 Nano 4B (`--model nemotron -m PATH`), Nemotron 3.5 Bolt 74B-A9B,
+Nemotron-3.5-Lightning 30B-A3B and Nemotron-Labs-Cascade-3-30B-A3B with resident multi-slot (`--parallel N|auto`): a
+placement of more than one card or with a tier card, and a draft lever are refused. A Mamba-2 state cannot step back, so the seat keeps it at checkpoints: host
 copies of every Mamba-2 layer's scan state and conv ring (`--checkpoint-budget` sets the bytes), taken at the end of
 each prompt call, every 16,384 positions inside it, and at the message starts a prompt call is cut at (its first
 message start and its last three, a cut only where both runs keep at least 9 ids). A request keeps the prefix it

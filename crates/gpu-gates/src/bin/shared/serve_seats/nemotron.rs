@@ -113,6 +113,7 @@
 //! the `deepseek41` feature: the server surface it binds through (`bind`, the
 //! `serve` and `sampler` crates) is scoped to it; it runs no V4.1 code.
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -122,12 +123,12 @@ use bloomery_gpu::arch::hybrid::Scans;
 use bloomery_gpu::checkpoint::{self, Marked, prompt_marked};
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::host::served::{TierBody, prompt_pass};
-use bloomery_gpu::model::{ChainBody, Rollback, StepMode};
+use bloomery_gpu::model::{ChainBody, Rollback, Slots, StepMode};
 use bloomery_gpu::{Gpu, GpuError, GpuModel, NemotronHModel, NemotronHMoeModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
-    ChatSurface, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen, model_props, note_line,
-    parallel_line, placement_of, slots_of,
+    AutoSlots, ChatSurface, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen, model_props,
+    note_line, parallel_line, placement_of, slots_given,
 };
 use bloomery_gpu_gates::generate::{Place, SEAT_STEPS, choose_ctx};
 use bloomery_gpu_gates::need;
@@ -139,7 +140,7 @@ use bloomery_levers::HostCfg;
 use gguf::Split;
 use model::arch::Arch;
 use model::arch::nemotron_h::place as nemotron_place;
-use model::arch::nemotron_h_moe::place::{self as moe_place, Experts, PlanInputs};
+use model::arch::nemotron_h_moe::place::{self as moe_place, Experts, PlaceError, PlanInputs};
 use model::placement::ctx_ask::{DEFAULT_SLOTS, probe_of};
 use model::placement::workstation::{self, DeviceId};
 use model::placement::{Machine, PlanLevers};
@@ -162,7 +163,7 @@ use super::folder;
 const NAME: &str = "bloomery-serve-nemotron";
 
 const USAGE: &str = "usage: bloomery-serve --model nemotron [-m PATH | --hf <repo>[:<quant>]] \
-                     [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
+                     [--host H] [--port P] [--ctx C] [--parallel N|auto] [--slot-ctx S] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] \
                      [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]";
@@ -263,6 +264,8 @@ struct OpenSeat {
     model: OpenModel,
     /// The slot's positions the K/V planes are sized for.
     ctx: usize,
+    /// Resident sequences planned and allocated on the card.
+    slots: NonZeroUsize,
     /// `BLOOMERY_PIN_MAIN`'s ask: the engine thread this open runs on is
     /// pinned to the pool's dispatcher slot under it ([`pin::engine`]).
     pin_main: bool,
@@ -280,6 +283,7 @@ struct PlacedSeat {
     machine: Machine,
     levers: PlanLevers,
     host: HostCfg,
+    slots: NonZeroUsize,
 }
 
 impl PlacedSeat {
@@ -288,11 +292,12 @@ impl PlacedSeat {
     fn open(self, file: Model, ctx: usize) -> Result<NemotronHMoeModel, GpuError> {
         let plan = self
             .inputs
-            .plan_with(
+            .plan_with_slots(
                 &self.machine,
                 u64::try_from(ctx).unwrap_or(u64::MAX),
                 &self.levers,
                 Experts::Placed,
+                self.slots,
             )
             .map_err(|e| GpuError::plan("the nemotron seat's placed load", e))?;
         NemotronHMoeModel::open_placed(file, &plan, 0, self.host)
@@ -355,7 +360,7 @@ fn whole_card_file(model: Model) -> Result<Split, GpuError> {
     }
 }
 
-impl<B: ChainBody + Scans> Nemotron<B> {
+impl<B: ChainBody + Scans + Slots<Seq: 'static> + 'static> Nemotron<B> {
     /// The model `a.model` opens (the file, or the folder the seat opened), built by
     /// `open` (the family's `GpuModel::open` on the planned card, or a placed load, which opens
     /// the card its plan names) and carrying its prompt path `prefill`,
@@ -384,13 +389,16 @@ impl<B: ChainBody + Scans> Nemotron<B> {
         }
         m.set_mode(StepMode::Graph);
         let nodes = m.capture_step()?;
+        if a.slots.get() > 1 {
+            m.add_slots(a.slots.get())?;
+        }
         let ctx = m.ctx_max();
         let total = t.elapsed();
         Record::new(&record::LOAD_NEMOTRON)
             .w("arch", B::arch().name())
             .u("resident_bytes", m.resident_bytes())
             .u("ctx", ctx)
-            .u("slots", 1)
+            .u("slots", m.slots())
             .u("layers", m.layers().len())
             .u("graph_nodes", nodes)
             .w("pin_main", if a.pin_main { "on" } else { "off" })
@@ -402,13 +410,21 @@ impl<B: ChainBody + Scans> Nemotron<B> {
     }
 }
 
-impl<B: Marked + Rollback + Scans + 'static> Seat for Nemotron<B> {
+impl<B: Marked + Rollback + Scans + Slots<Seq: 'static> + 'static> Seat for Nemotron<B> {
     fn pos(&self) -> usize {
         self.m.pos() as usize
     }
 
     fn ctx_max(&self) -> usize {
         self.m.ctx_max()
+    }
+
+    fn slots(&self) -> usize {
+        self.m.slots()
+    }
+
+    fn select(&mut self, slot: usize) -> Result<(), GateError> {
+        Ok(self.m.select_slot(slot)?)
     }
 
     /// The body's prompt path, the `prefill` its `open` chose: the call's checkpoints taken at
@@ -496,7 +512,11 @@ pub fn check(
     read_levers: bool,
 ) -> Result<bloomery_gpu_gates::bind::CheckedSeat<SeatFlags>, GateError> {
     bloomery_gpu_gates::bind::check_seat(read_levers.then_some(ACTS_ON), args, |args, _| {
-        SeatFlags::parse_one_sequence(args, USAGE, "nemotron")
+        let a = SeatFlags::parse(args, USAGE, |_, _| Ok(false))?;
+        if let Some(place) = a.place {
+            place.serves("nemotron", 0)?;
+        }
+        Ok(a)
     })
 }
 
@@ -541,10 +561,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         _ => unreachable!("the arch check above refused every other architecture"),
     };
     let plan_levers = PlanLevers::from_levers(&levers)?;
-    // The one slot, and what named it (`from` on the `parallel` line); the
-    // start's note that `--ctx` is one request's context is left out, since
-    // `--parallel` has no larger count to offer.
-    let (slots, from) = slots_of(a.parallel, a.ctx.is_some(), DEFAULT_SLOTS)?;
+    let (slots, from) = slots_given(a.parallel, a.ctx, a.auto.is_some(), DEFAULT_SLOTS)?;
     // The common unset rule, once, on one census reading.
     let census = gpu_census::census()?;
     let chosen = Place::choose_untiered(a.place, &census, "nemotron")?;
@@ -562,7 +579,6 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // context), which every machine reserves at the context it is laid for: each probe of the
     // context choice at its own, the load's at the context it is granted.
     let price = inputs.checkpoint_price();
-    let seqs = Seqs::priced(slots, price);
     // A Bolt file the card cannot hold whole at the least context a seat asks
     // loads placed: the plan keeps the experts the card's room holds and the
     // host tier serves the rest. A checkpoint folder always loads placed (it has no
@@ -571,16 +587,20 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // the token table with every other tensor, so its plan counts it on the card
     // ([`Place::machine_whole`]); the placed machine counts it there too.
     let whole_of = place.machine_whole()?;
-    let whole_at = |ctx: u64| -> Result<Machine, GateError> {
+    let whole_at = |ctx: u64, n_slots: usize| -> Result<Machine, GateError> {
         let mut machine = whole_of(layers);
         beside::reserve_on(&mut machine, held);
-        reserve_checkpoints(&mut machine, seqs, ctx)?;
+        reserve_checkpoints(&mut machine, Seqs::priced(n_slots, price), ctx)?;
         Ok(machine)
     };
     let placed = weights.is_folder()
         || (arch == Arch::NemotronHMoe
             && inputs
-                .plan(&whole_at(SEAT_STEPS.floor)?, SEAT_STEPS.floor, &plan_levers)
+                .plan(
+                    &whole_at(SEAT_STEPS.floor, 1)?,
+                    SEAT_STEPS.floor,
+                    &plan_levers,
+                )
                 .is_err());
     let placed_of = placed.then(|| place.machine_placed()).transpose()?;
     let experts = if placed {
@@ -588,55 +608,94 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     } else {
         Experts::Card
     };
-    let machine_with = |ctx: u64, reads: Option<u64>| -> Result<Machine, GateError> {
-        let Some(placed_of) = &placed_of else {
-            return whole_at(ctx);
+    let machine_with =
+        |ctx: u64, n_slots: usize, reads: Option<u64>| -> Result<Machine, GateError> {
+            let Some(placed_of) = &placed_of else {
+                return whole_at(ctx, n_slots);
+            };
+            let mut machine = placed_of(layers);
+            beside::reserve_on(&mut machine, held);
+            reserve_checkpoints(&mut machine, Seqs::priced(n_slots, price), ctx)?;
+            if let Some(reads) = reads {
+                workstation::reserve_part_reads(&mut machine, reads);
+            }
+            Ok(machine)
         };
-        let mut machine = placed_of(layers);
-        beside::reserve_on(&mut machine, held);
-        reserve_checkpoints(&mut machine, seqs, ctx)?;
-        if let Some(reads) = reads {
-            workstation::reserve_part_reads(&mut machine, reads);
+    let reads_for = |n_slots: NonZeroUsize| -> Result<Option<u64>, GateError> {
+        match &weights {
+            Weights::Folder(f) => workstation::least_part_reads(|ctx| {
+                let machine = machine_with(ctx, n_slots.get(), None).ok()?;
+                let probe = inputs
+                    .plan_with_slots(&machine, ctx, &plan_levers, experts, n_slots)
+                    .ok()?;
+                Some(folder::least_reads(&f.header, &f.source, &probe, 0))
+            })
+            .map_err(Into::into),
+            Weights::File(_) => Ok(None),
         }
-        Ok(machine)
     };
+    let (slots, ctx_ask) = match a.auto {
+        None => (slots, a.ctx),
+        Some(auto) => {
+            let reads_one = reads_for(NonZeroUsize::MIN)?;
+            let auto: AutoSlots = auto;
+            auto.count::<PlaceError, _>(
+                false,
+                |set| {
+                    let chosen = choose_ctx(split, (set, 1), (None, None), |c| {
+                        let machine = machine_with(c, 1, reads_one)?;
+                        let planned = inputs
+                            .plan_with_slots(&machine, c, &plan_levers, experts, NonZeroUsize::MIN)
+                            .map(|_| ());
+                        probe_of(planned).map_err(|e| {
+                            beside::refusal(held, format!("--place {}: {e}", place.name()))
+                        })
+                    })?;
+                    Ok((usize::try_from(chosen.slot_ctx)?, chosen.rule, ()))
+                },
+                |(), n, ctx| {
+                    let n_slots =
+                        NonZeroUsize::new(n).ok_or("--parallel 0: the server serves no slot")?;
+                    let c = u64::try_from(ctx)?;
+                    let reads = reads_for(n_slots)?;
+                    let machine = machine_with(c, n, reads)?;
+                    inputs
+                        .plan_with_slots(&machine, c, &plan_levers, experts, n_slots)
+                        .map(|_| true)
+                        .map_err(Into::into)
+                },
+            )?
+        }
+    };
+    let n_slots = NonZeroUsize::new(slots).ok_or("--parallel 0: the server serves no slot")?;
     // A folder's load reads its card's parts before its host set: the plan reserves the least of
     // those reads on the host, read from the plan at the least context a seat asks (the most
     // card tensors any context holds), so the NVMe expert tier's split leaves them room and the
     // load holds the plan's need. A plan the floor cannot make is refused by the choice below.
-    let reads = match &weights {
-        Weights::Folder(f) => workstation::least_part_reads(|ctx| {
-            let machine = machine_with(ctx, None).ok()?;
-            let probe = inputs
-                .plan_with(&machine, ctx, &plan_levers, experts)
-                .ok()?;
-            Some(folder::least_reads(&f.header, &f.source, &probe, 0))
-        })?,
-        Weights::File(_) => None,
-    };
+    let reads = reads_for(n_slots)?;
     // The context, then the plan around it (`choose_ctx`, every seat's): a
     // tier card, a second card, a context the card cannot hold and a budget
     // that binds are refused here by name, before any load.
-    let asked = choose_ctx(split, (a.ctx, slots), (None, None), |c| {
-        let machine = machine_with(c, reads)?;
+    let asked = choose_ctx(split, (ctx_ask, slots), (None, None), |c| {
+        let machine = machine_with(c, slots, reads)?;
         let planned = inputs
-            .plan_with(&machine, c, &plan_levers, experts)
+            .plan_with_slots(&machine, c, &plan_levers, experts, n_slots)
             .map(|_| ());
         probe_of(planned)
             .map_err(|e| beside::refusal(held, format!("--place {}: {e}", place.name())))
     })?;
-    let machine = machine_with(asked.slot_ctx, reads)?;
+    let machine = machine_with(asked.slot_ctx, slots, reads)?;
     // The sequence the load makes pins the body's budget at this context; the plan's machine must
     // reserve at least that.
     check_reserve(&machine, slots, checkpoint::budget(price, asked.slot_ctx)?)?;
     eprintln!("{}{}", asked.line(), beside::note(&machine.cards[0]));
     let slot_ctx = usize::try_from(asked.slot_ctx)?;
     let plan = inputs
-        .plan_with(&machine, asked.slot_ctx, &plan_levers, experts)
+        .plan_with_slots(&machine, asked.slot_ctx, &plan_levers, experts, n_slots)
         .map_err(|e| beside::refusal(held, format!("--place {}: {e}", place.name())))?;
     record::plan(place.name(), &machine, &plan).eprint();
     need::print(&plan, 0, 0, true)?;
-    parallel_line(slots, slot_ctx, from, Pass::One);
+    parallel_line(slots, slot_ctx, from, Pass::of(slots, false));
     if a.plan_only {
         // The records before the load are out; nothing was opened on a card.
         bloomery_gpu_gates::start::plan_exit();
@@ -659,6 +718,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         device: card_device,
         model,
         ctx: slot_ctx,
+        slots: n_slots,
         pin_main: levers.pin_main(),
         price,
     };
@@ -694,6 +754,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
                 machine,
                 levers: plan_levers,
                 host,
+                slots: n_slots,
             };
             SeatEngine::spawn(
                 move || {

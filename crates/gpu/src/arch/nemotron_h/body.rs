@@ -12,10 +12,11 @@ use crate::arch::hybrid::{
 use crate::checkpoint::Checkpoints;
 use crate::flash_gqa::GROUP_5;
 use crate::head::Head;
-use crate::model::{ChainBody, GpuModel, NoHost, block_count};
+use crate::model::{ChainBody, GpuModel, NoHost, Slots, block_count};
+use crate::recur::RecStore;
 use crate::site::SiteTy;
 use crate::weights::Weights;
-use crate::{Gpu, GpuError};
+use crate::{DeviceTensor, Gpu, GpuError};
 use chain::arch::nemotron_h::plan::Plan;
 use chain::arch::nemotron_h::read::layer_plans;
 use chain::hybrid::plan::LayerPlan;
@@ -47,6 +48,7 @@ pub struct Body {
     words: Words,
     /// The sequence's checkpoints of the scan stores ([`super::seat`]).
     pub(super) ckpt: Checkpoints,
+    ckpt_lens: Vec<usize>,
 }
 
 impl GpuModel<Body> {
@@ -132,10 +134,11 @@ impl Body {
             .iter()
             .map(|store| store.len())
             .collect();
-        let ckpt = hybrid::sequence(gpu, lens, ctx)?;
+        let ckpt = hybrid::sequence(gpu, lens.clone(), ctx)?;
         Ok(Body {
             k: Kernels::load(gpu)?,
             ckpt,
+            ckpt_lens: lens,
             prompt,
             acts: Acts::new(stream, layers.iter().flat_map(Layer::sites))?,
             s: Scratch::new(stream, &sh, hp.n_head, ff)?,
@@ -251,5 +254,100 @@ impl ChainBody for Body {
 
     fn host(&mut self) -> Option<&mut NoHost> {
         None
+    }
+}
+
+enum LayerSeq {
+    Mamba(RecStore),
+    Attn {
+        kc: DeviceTensor<u16>,
+        vc: DeviceTensor<u16>,
+    },
+    Mlp,
+}
+
+/// One resident sequence's Mamba-2 stores, attention K/V planes and host checkpoints.
+pub struct Seq {
+    layers: Vec<LayerSeq>,
+    ckpt: Checkpoints,
+}
+
+impl Body {
+    fn store_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| match l {
+                Layer::Mamba(m) => m.store.bytes(),
+                Layer::Attn(a) => a.bytes(),
+                Layer::Mlp(_) => 0,
+            })
+            .sum()
+    }
+}
+
+impl Slots for Body {
+    type Seq = Seq;
+
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Seq, GpuError> {
+        let need = self.store_bytes();
+        let free = gpu.alloc_room()?;
+        if need > free {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("sequence needs {need} store bytes, card has {free}"),
+            ));
+        }
+        let stream = gpu.stream();
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| match l {
+                Layer::Mamba(m) => Ok(LayerSeq::Mamba(RecStore::new(
+                    stream,
+                    [m.store.state.len(), m.store.ring.len()],
+                    m.store.lanes,
+                )?)),
+                Layer::Attn(a) => Ok(LayerSeq::Attn {
+                    kc: DeviceTensor::zeroed(stream, a.kc.rows(), a.kc.cols())?,
+                    vc: DeviceTensor::zeroed(stream, a.vc.rows(), a.vc.cols())?,
+                }),
+                Layer::Mlp(_) => Ok(LayerSeq::Mlp),
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let ckpt = hybrid::sequence(gpu, self.ckpt_lens.clone(), self.sh.ctx)?;
+        Ok(Seq { layers, ckpt })
+    }
+
+    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+        if self.layers.len() != seq.layers.len() {
+            return Err(GpuError::shape(
+                WHAT,
+                "parked nemotron_h sequence has another layer count",
+            ));
+        }
+        for (layer, parked) in self.layers.iter_mut().zip(&mut seq.layers) {
+            match (layer, parked) {
+                (Layer::Mamba(m), LayerSeq::Mamba(pstore)) => {
+                    std::mem::swap(&mut m.store, pstore);
+                }
+                (Layer::Attn(a), LayerSeq::Attn { kc, vc }) => {
+                    std::mem::swap(&mut a.kc, kc);
+                    std::mem::swap(&mut a.vc, vc);
+                }
+                (Layer::Mlp(_), LayerSeq::Mlp) => {}
+                _ => {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        "parked nemotron_h sequence layer kind mismatch",
+                    ));
+                }
+            }
+        }
+        std::mem::swap(&mut self.ckpt, &mut seq.ckpt);
+        Ok(())
+    }
+
+    fn seq_bytes(&self) -> usize {
+        self.store_bytes()
     }
 }

@@ -1229,6 +1229,11 @@ impl MlaState {
         })
     }
 
+    /// Allocate a fresh zeroed state with the same layer geometry and context.
+    pub fn new_like(&self, stream: &CudaStream) -> Result<MlaState, GpuError> {
+        MlaState::new(self.sh, stream, self.at, self.layer, self.ctx)
+    }
+
     /// The cache's rows: the most positions a sequence holds.
     #[must_use]
     pub fn rows(&self) -> usize {

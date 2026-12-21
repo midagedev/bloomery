@@ -177,8 +177,8 @@ mod pin;
 const NAME: &str = "bloomery-serve-musespark";
 
 const USAGE: &str = "usage: bloomery-serve --model musespark [-m PATH | --hf <repo>[:<quant>]] \
-                     [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
-                     [--place W] [--plan] [--cache-ram MIB] [--queue-depth Q] \
+                     [--host H] [--port P] [--ctx C] [--parallel N|auto] [--slot-ctx S] [--alias NAME] \
+                     [--chat-template-file PATH] [--place W] [--plan] [--cache-ram MIB] [--queue-depth Q] \
                      [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] [--output-lang-bias BIAS] \
                      [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--api-key KEY] [--api-key-file FNAME]";
 
@@ -284,6 +284,9 @@ impl Muse {
         // Held to its plan's card bytes from here (`card_bytes::watch`).
         let mut s =
             Session::from_model(model, ctx_u32).watched(bloomery_gpu_gates::card_bytes::watch()?)?;
+        if a.slots.get() > 1 {
+            s.add_slots(a.slots.get())?;
+        }
         // The lane before the expert stream: a started ring takes the card's free bytes past its
         // keep, so every buffer the open makes comes first.
         let lane = match a.cache_ram {
@@ -301,7 +304,7 @@ impl Muse {
             .w("arch", <Body as ChainBody>::arch().name())
             .u("resident_bytes", s.model().resident_bytes())
             .u("ctx", a.ctx)
-            .u("slots", 1)
+            .u("slots", a.slots.get())
             .u("layers", s.model().layers().len())
             .u("host_experts", host_experts)
             .u("card_experts", card_experts)
@@ -332,6 +335,14 @@ impl Seat for Muse {
 
     fn ctx_max(&self) -> usize {
         self.ctx
+    }
+
+    fn slots(&self) -> usize {
+        self.s.slots()
+    }
+
+    fn select(&mut self, slot: usize) -> Result<(), GateError> {
+        Ok(self.s.select_slot(slot)?)
     }
 
     /// The prompt as passes (`app::Prompt for Body`), the argmax after the last;
@@ -435,9 +446,9 @@ impl Tiered for Muse {
     const ALIAS: &'static str = "muse-spark";
     const FAMILY: &'static str = "musespark";
     const SERVES: &'static str = "muse-spark";
-    /// The body holds one sequence and no resident slots: `--parallel` above 1
-    /// is refused by name before any plan.
-    const RESIDENT: bool = false;
+    /// The body holds `N` resident sequences (`--parallel N|auto`), stepped in turns.
+    const RESIDENT: bool = true;
+    const ONE_PASS: bool = false;
 
     fn accepts(arch: Arch) -> bool {
         matches!(arch, Arch::MuseSpark)

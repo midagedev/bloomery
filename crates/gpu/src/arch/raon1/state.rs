@@ -276,6 +276,37 @@ impl Lanes {
         self.book.waiting = None;
         Ok(())
     }
+
+    /// Exchange the committed lane index with a parked resident sequence,
+    /// updating the device lane word when the lane moves. Refused while a
+    /// verify waits for its commit.
+    pub(crate) fn swap_committed(
+        &mut self,
+        stream: &CudaStream,
+        other: &mut u32,
+    ) -> Result<(), GpuError> {
+        if self.book.waiting.is_some() {
+            return Err(GpuError::shape(
+                WHAT,
+                "selecting another slot while a verify waits for its commit",
+            ));
+        }
+        if *other >= self.book.count {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "parked lane {} out of range for {} lanes",
+                    *other, self.book.count
+                ),
+            ));
+        }
+        let prev = self.book.committed;
+        std::mem::swap(&mut self.book.committed, other);
+        if self.book.committed != prev {
+            crate::tensor::write_u32_async(stream, &mut self.word, self.book.committed)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

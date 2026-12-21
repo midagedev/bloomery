@@ -1930,9 +1930,9 @@ models (the --model word is optional with a model file: the file's architecture 
             for (arch, s, why) in [
                 ("qwen4exp", "--hf o/r --prefill steps", "--model qwen38: "),
                 (
-                    "nemotron_h",
+                    "deepseek2",
                     "--hf o/r --parallel 2",
-                    "--model nemotron: --parallel 2: the nemotron body holds one sequence",
+                    "--model host: --parallel 2: the host body holds one sequence",
                 ),
             ] {
                 let e = start(arch, None, s).expect_err(s).to_string();
@@ -1945,7 +1945,8 @@ models (the --model word is optional with a model file: the file's architecture 
                 early(None, &line(s), []).expect("an unread model leaves the fetch to go on");
             }
             start("glm5next", None, "--hf o/r --prefill steps").expect("the glm seat takes it");
-            start("nemotron_h", None, "--hf o/r --parallel 1").expect("one sequence");
+            start("nemotron_h", None, "--hf o/r --parallel 2").expect("resident slots");
+            start("deepseek2", None, "--hf o/r --parallel 1").expect("one sequence");
             let backbone = start("qwen35", None, "--hf o/r --prefill steps")
                 .expect_err("both the generative and card-selected decision seats refuse steps")
                 .to_string();
@@ -2429,12 +2430,26 @@ models (the --model word is optional with a model file: the file's architecture 
             // check names, where the same number read as the total would leave each none.
             let e = refusal(ds41, "--hf o/r --parallel 4 --slot-ctx 1");
             assert!(e.contains("each of the 4 slots serves 1 positions"), "{e}");
-            // `--parallel auto` is every seat's that serves resident slots; a seat of one
-            // sequence refuses it by name (below).
+            // `--parallel auto` is every generative CUDA seat's; the CPU `host` seat holds one
+            // sequence and refuses it by name (below).
             let seats = [
                 seat("mimo2"),
                 seat("minimaxm3"),
                 seat("flint"),
+                seat("nemotron"),
+                seat("raon1"),
+                seat("musespark"),
+                seat("inkling2"),
+                #[cfg(feature = "solar2")]
+                seat("solar2"),
+                #[cfg(feature = "ernie55")]
+                seat("ernie55"),
+                #[cfg(feature = "kimik3")]
+                seat("kimik3"),
+                #[cfg(feature = "mistral5-chat")]
+                seat("mistral5"),
+                #[cfg(feature = "ergo")]
+                seat("ergo"),
                 #[cfg(feature = "glimmer")]
                 seat("glimmer"),
             ]
@@ -2448,27 +2463,18 @@ models (the --model word is optional with a model file: the file's architecture 
                     early(word, &line(s), []).unwrap_or_else(|e| panic!("{word:?} {s}: {e}"));
                 }
             }
-            let nemotron = Some(Word::Seat(seat("nemotron")));
-            for (seat, body) in [
-                (seat("nemotron"), "nemotron"),
-                (seat("raon1"), "raon1"),
-                (seat("musespark"), "musespark"),
-                // The ergo seat with its module: a build without the `ergo` feature has neither.
-                #[cfg(feature = "ergo")]
-                (seat("ergo"), "ergo"),
-            ] {
-                for n in ["2", "auto"] {
-                    let e = refusal(Some(Word::Seat(seat)), &format!("--hf o/r --parallel {n}"));
-                    assert!(
-                        e.contains(&format!(
-                            "--parallel {n}: the {body} body holds one sequence"
-                        )),
-                        "{e}"
-                    );
-                }
+            let host = Some(Word::Seat(seat("host")));
+            for n in ["2", "auto"] {
+                let e = refusal(host, &format!("--hf o/r --parallel {n}"));
+                assert!(
+                    e.contains(&format!("--parallel {n}: the host body holds one sequence")),
+                    "{e}"
+                );
             }
+            let nemotron = Some(Word::Seat(seat("nemotron")));
             for s in [
                 "--hf o/r --parallel 1",
+                "--hf o/r --parallel 2",
                 "--hf o/r --alias --levers --parallel 1",
             ] {
                 early(nemotron, &line(s), []).expect(s);

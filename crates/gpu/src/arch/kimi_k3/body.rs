@@ -693,6 +693,8 @@ pub struct Body {
     /// a cut goes back to. The latent layers' caches are rows by position and are no store of a
     /// checkpoint.
     ckpt: Checkpoints,
+    ckpt_lens: Vec<usize>,
+    kv: KvBackings,
     /// The books of the host K/V's growth ([`HostGrowBook`]), on a placed load whose plan keeps
     /// host experts to yield to it; the host tier's residency yields them.
     host_grow: Option<HostGrowBook>,
@@ -997,7 +999,13 @@ fn refuse_stores(layers: &[Layer], open: &Open<'_>, card: usize) -> Result<(), G
         .inputs
         .stores_counted(open.plan, card)
         .ok_or_else(|| GpuError::shape(WHAT, format!("the plan has no stage card {card}")))?;
-    if held != planned || counted != rule {
+    let matches_slots = counted == rule
+        || (2..=64).any(|s| {
+            std::num::NonZeroUsize::new(s)
+                .and_then(|n| open.inputs.stores_counted_slots(open.plan, card, n))
+                == Some(counted)
+        });
+    if held != planned || !matches_slots {
         return Err(GpuError::shape(
             WHAT,
             format!(
@@ -1134,7 +1142,7 @@ impl Body {
             .then(|| index::Sel::new(stream, &hp, md.row(), ctx))
             .transpose()?;
         let lens: Vec<usize> = copied(&mut layers).iter().map(|b| b.len()).collect();
-        let ckpt = Checkpoints::sequence(gpu.context(), lens, ctx, CHECKPOINT_EVERY)?;
+        let ckpt = Checkpoints::sequence(gpu.context(), lens.clone(), ctx, CHECKPOINT_EVERY)?;
         Ok(Body {
             placed,
             host_head: None,
@@ -1154,6 +1162,8 @@ impl Body {
             acts,
             ctx,
             ckpt,
+            ckpt_lens: lens,
+            kv,
             hp,
             host_grow: None,
         })
@@ -2024,5 +2034,110 @@ impl ChainBody for Body {
 
     fn take_host_head(&mut self) -> Option<HostHead> {
         self.host_head.take()
+    }
+}
+
+enum MixerSeq {
+    Kda(Box<RecStore>),
+    Mla {
+        cache: RoomTensor<u16>,
+        index_keys: Option<RoomTensor<u16>>,
+    },
+}
+
+/// One resident sequence's per-layer delta stores, latent/indexer rooms, position, and checkpoints.
+pub struct Seq {
+    layers: Vec<MixerSeq>,
+    held: u32,
+    ckpt: Checkpoints,
+}
+
+impl crate::model::Slots for Body {
+    type Seq = Seq;
+
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Seq, GpuError> {
+        let stream = gpu.stream();
+        let handle = gpu.stream_handle();
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for (l, layer) in self.layers.iter().enumerate() {
+            layers.push(match &layer.mixer {
+                Mixer::Kda { .. } => {
+                    MixerSeq::Kda(Box::new(state::kda_store(stream, self.kda.shape)?))
+                }
+                Mixer::Mla { index, .. } => {
+                    let bufs = self.hp.pos_bufs(l);
+                    let cache = self.kv.room(&handle, &bufs, CACHE_ROWS, self.ctx)?;
+                    let index_keys = match index {
+                        Some(_) => Some(self.kv.room(
+                            &handle,
+                            &bufs,
+                            model::arch::kimi_k3::hparams::INDEX_KEY_ROWS,
+                            self.ctx,
+                        )?),
+                        None => None,
+                    };
+                    MixerSeq::Mla { cache, index_keys }
+                }
+            });
+        }
+        let ckpt = Checkpoints::sequence(
+            gpu.context(),
+            self.ckpt_lens.clone(),
+            self.ctx,
+            CHECKPOINT_EVERY,
+        )?;
+        Ok(Seq {
+            layers,
+            held: 0,
+            ckpt,
+        })
+    }
+
+    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+        if self.layers.len() != seq.layers.len() {
+            return Err(GpuError::shape(
+                WHAT,
+                "parked Kimi K3 sequence has another layer count",
+            ));
+        }
+        for (layer, parked) in self.layers.iter_mut().zip(&mut seq.layers) {
+            match (&mut layer.mixer, parked) {
+                (Mixer::Kda { store, .. }, MixerSeq::Kda(pstore)) => {
+                    std::mem::swap(store, pstore);
+                }
+                (
+                    Mixer::Mla { cache, index, .. },
+                    MixerSeq::Mla {
+                        cache: pcache,
+                        index_keys,
+                    },
+                ) => {
+                    std::mem::swap(cache, pcache);
+                    match (index, index_keys) {
+                        (Some(ix), Some(pk)) => std::mem::swap(ix.room_mut(), pk),
+                        (None, None) => {}
+                        _ => {
+                            return Err(GpuError::shape(
+                                WHAT,
+                                "parked Kimi K3 sequence indexer mismatch",
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        "parked Kimi K3 sequence mixer kind mismatch",
+                    ));
+                }
+            }
+        }
+        std::mem::swap(&mut self.held, &mut seq.held);
+        std::mem::swap(&mut self.ckpt, &mut seq.ckpt);
+        Ok(())
+    }
+
+    fn seq_bytes(&self) -> usize {
+        self.store_bytes()
     }
 }

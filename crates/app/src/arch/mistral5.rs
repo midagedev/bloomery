@@ -31,14 +31,14 @@ use model::arch::mistral5::place::{DEFAULT_DRAFT_DEPTH, PlanInputs, add_draft, p
 use model::placement::Plan;
 use runtime::seqstate::Kept;
 
-use super::{Batch, SingleSequence, cut_checkpointed};
+use super::{Batch, ResidentSequences, cut_checkpointed};
 use crate::Keep;
 
 const WHAT: &str = "mistral5 session";
 
 impl Batch for Body {
     type Inputs = PlanInputs;
-    type Sequences = SingleSequence;
+    type Sequences = ResidentSequences;
 
     const WHAT: &'static str = self::WHAT;
 

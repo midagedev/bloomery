@@ -183,6 +183,130 @@ struct Kernels {
     fl: FlashGqaKernels,
 }
 
+/// One sequence's parked mixer stores (GDP ring/state/lane/rows and DSA keys/Q8 KV planes).
+pub struct MixersSeq {
+    layers: Vec<Option<LayerSeq>>,
+}
+
+enum LayerSeq {
+    Gdp {
+        ring: DeviceBuffer<f32>,
+        state: DeviceBuffer<f32>,
+        lane: DeviceBuffer<u32>,
+        rows: DeviceBuffer<f32>,
+    },
+    Attn {
+        keys: DeviceBuffer<u32>,
+        kq: DeviceBuffer<u32>,
+        kd: DeviceBuffer<u16>,
+        vq: DeviceBuffer<u32>,
+        vd: DeviceBuffer<u16>,
+    },
+}
+
+impl Mixers {
+    /// Device bytes held by one sequence's per-layer mixer stores.
+    #[must_use]
+    pub fn store_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .flatten()
+            .map(|l| match l {
+                Layer::Gdp(g) => {
+                    g.ring.num_bytes()
+                        + g.state.num_bytes()
+                        + g.lane.num_bytes()
+                        + g.rows.num_bytes()
+                }
+                Layer::Attn(a) => {
+                    a.keys.num_bytes()
+                        + a.kq.num_bytes()
+                        + a.kd.num_bytes()
+                        + a.vq.num_bytes()
+                        + a.vd.num_bytes()
+                }
+            })
+            .sum()
+    }
+
+    /// Allocate a fresh zeroed sequence's mixer stores matching the live layout.
+    pub fn new_seq(&self, gpu: &Gpu) -> Result<MixersSeq, GpuError> {
+        let stream = gpu.stream();
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            layers.push(match l {
+                None => None,
+                Some(Layer::Gdp(g)) => Some(LayerSeq::Gdp {
+                    ring: DeviceBuffer::zeroed(stream, g.ring.len())?,
+                    state: DeviceBuffer::zeroed(stream, g.state.len())?,
+                    lane: DeviceBuffer::zeroed(stream, g.lane.len())?,
+                    rows: DeviceBuffer::zeroed(stream, g.rows.len())?,
+                }),
+                Some(Layer::Attn(a)) => Some(LayerSeq::Attn {
+                    keys: DeviceBuffer::zeroed(stream, a.keys.len())?,
+                    kq: DeviceBuffer::zeroed(stream, a.kq.len())?,
+                    kd: DeviceBuffer::zeroed(stream, a.kd.len())?,
+                    vq: DeviceBuffer::zeroed(stream, a.vq.len())?,
+                    vd: DeviceBuffer::zeroed(stream, a.vd.len())?,
+                }),
+            });
+        }
+        Ok(MixersSeq { layers })
+    }
+
+    /// Exchange the live sequence's mixer stores with a parked sequence's.
+    pub fn swap_seq(&mut self, seq: &mut MixersSeq) -> Result<(), GpuError> {
+        if self.layers.len() != seq.layers.len() {
+            return Err(GpuError::shape(
+                WHAT,
+                "parked Mistral 5 sequence has another layer count",
+            ));
+        }
+        for (live, parked) in self.layers.iter_mut().zip(&mut seq.layers) {
+            match (live, parked) {
+                (None, None) => {}
+                (
+                    Some(Layer::Gdp(g)),
+                    Some(LayerSeq::Gdp {
+                        ring,
+                        state,
+                        lane,
+                        rows,
+                    }),
+                ) => {
+                    std::mem::swap(&mut g.ring, ring);
+                    std::mem::swap(&mut g.state, state);
+                    std::mem::swap(&mut g.lane, lane);
+                    std::mem::swap(&mut g.rows, rows);
+                }
+                (
+                    Some(Layer::Attn(a)),
+                    Some(LayerSeq::Attn {
+                        keys,
+                        kq,
+                        kd,
+                        vq,
+                        vd,
+                    }),
+                ) => {
+                    std::mem::swap(&mut a.keys, keys);
+                    std::mem::swap(&mut a.kq, kq);
+                    std::mem::swap(&mut a.kd, kd);
+                    std::mem::swap(&mut a.vq, vq);
+                    std::mem::swap(&mut a.vd, vd);
+                }
+                _ => {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        "parked Mistral 5 sequence layer kind mismatch",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Every mixer block's state, the pass's scratch and its position words.
 pub struct Mixers {
     dims: Dims,

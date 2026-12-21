@@ -185,6 +185,8 @@ pub struct Body {
     /// Each GDP block's conv ring and recurrent state on the host at chosen positions
     /// ([`Mixers::copied`]): what a cut goes back to ([`seat`]).
     ckpt: Checkpoints,
+    ckpt_lens: Vec<usize>,
+    ctx: usize,
     /// A cut restores the position only, the stores left where they stand: a gate's FAIL-first
     /// ([`Body::skip_restore`]).
     skip_restore: bool,
@@ -566,8 +568,8 @@ impl Body {
             top_k: hp.attn.indexer.top_k,
         };
         let mut mixers = Mixers::new(gpu, dims, layers, (cap, ctx))?;
-        let lens = mixers.copied().iter().map(|b| b.len()).collect();
-        let ckpt = Checkpoints::sequence(gpu.context(), lens, ctx, seat::CHECKPOINT_EVERY)?;
+        let lens: Vec<usize> = mixers.copied().iter().map(|b| b.len()).collect();
+        let ckpt = Checkpoints::sequence(gpu.context(), lens.clone(), ctx, seat::CHECKPOINT_EVERY)?;
         let at = WordsAt { cap };
         Ok(Body {
             prog,
@@ -594,6 +596,8 @@ impl Body {
             draft: None,
             last_pass: (0, 0),
             ckpt,
+            ckpt_lens: lens,
+            ctx,
             skip_restore: false,
             who: None,
             skip_gdp: false,
@@ -1146,6 +1150,57 @@ impl ChainBody for Body {
 
     fn host(&mut self) -> Option<&mut PlacedHost> {
         self.placed.as_mut()
+    }
+}
+
+/// One resident sequence's mixer stores, position, checkpoints, and verify state.
+pub struct Seq {
+    mixers: crate::mixer::MixersSeq,
+    held: u32,
+    ckpt: Checkpoints,
+    verified: Option<Verified>,
+    last_pass: (u32, usize),
+}
+
+impl bloomery_gpu::model::Slots for Body {
+    type Seq = Seq;
+
+    fn new_seq(&mut self, gpu: &Gpu) -> Result<Seq, GpuError> {
+        let need = self.mixers.store_bytes();
+        let free = gpu.alloc_room()?;
+        if need > free {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("sequence needs {need} store bytes, card has {free}"),
+            ));
+        }
+        let mixers = self.mixers.new_seq(gpu)?;
+        let ckpt = Checkpoints::sequence(
+            gpu.context(),
+            self.ckpt_lens.clone(),
+            self.ctx,
+            seat::CHECKPOINT_EVERY,
+        )?;
+        Ok(Seq {
+            mixers,
+            held: 0,
+            ckpt,
+            verified: None,
+            last_pass: (0, 0),
+        })
+    }
+
+    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+        self.mixers.swap_seq(&mut seq.mixers)?;
+        std::mem::swap(&mut self.held, &mut seq.held);
+        std::mem::swap(&mut self.ckpt, &mut seq.ckpt);
+        std::mem::swap(&mut self.verified, &mut seq.verified);
+        std::mem::swap(&mut self.last_pass, &mut seq.last_pass);
+        Ok(())
+    }
+
+    fn seq_bytes(&self) -> usize {
+        self.mixers.store_bytes()
     }
 }
 

@@ -37,13 +37,13 @@ const WHAT: &str = "inkling2 K/V rooms";
 
 /// The windowless visits' K and V rooms of a floored load, one a visit, in run order, and what
 /// the residency machine gave back for them.
-pub(super) struct KvRooms {
-    rooms: Vec<Roomed<()>>,
+pub(in super::super) struct KvRooms {
+    pub(in super::super) rooms: Vec<Roomed<()>>,
     gave: KvGave,
     /// The positions the plan reserved the rooms' pages for ([`model::placement::Plan::kv_floor`]):
     /// the pages of the first `floor` positions are the plan's, the ones past it the machine
     /// demoted experts for.
-    floor: usize,
+    pub(in super::super) floor: usize,
 }
 
 /// Whether a reset restores what the sequence it ends demoted for its K/V pages past the floor.
@@ -180,7 +180,7 @@ impl KvRooms {
     /// ([`roomed_store`]), every other visit's planes flat and zeroed ([`VisitStore::new`]);
     /// without, every visit's flat. The rooms come back beside the stores, `None` when no
     /// visit holds one. Load-time only.
-    pub(super) fn stores(
+    pub(in super::super) fn stores(
         stream: &Arc<CudaStream>,
         shapes: &[StoreShape],
         windowed: impl Iterator<Item = bool>,

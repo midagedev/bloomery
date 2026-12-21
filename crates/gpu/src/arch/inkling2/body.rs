@@ -605,13 +605,14 @@ pub struct LoopCd {
     pub reference: u32,
 }
 
-/// The Inkling 2 chain over one sequence on one card.
+/// The Inkling 2 chain over one or more resident sequences on one card.
 pub struct Body {
-    hp: Hparams,
+    pub(super) hp: Hparams,
     d: Dims,
-    visits: Vec<Visit>,
+    pub(super) visits: Vec<Visit>,
     layers: Vec<Layer>,
-    stores: Vec<VisitStore>,
+    pub(super) stores: Vec<VisitStore>,
+    pub(super) shapes: Vec<state::StoreShape>,
     k: Kernels,
     acts: Acts,
     s: Scratch,
@@ -647,7 +648,7 @@ pub struct Body {
     /// copied to the host at a prompt call's start and end ([`Checkpoints`]). A windowless
     /// visit's K/V planes hold every position, so a point needs none of them.
     pub(super) ckpt: Checkpoints,
-    ctx: usize,
+    pub(super) ctx: usize,
     /// The prompt pass's buffers and kernels ([`pass`]).
     pass: Option<pass::Pass>,
     /// A verify's own buffers beside the pass's ([`pass::rows`]).
@@ -657,7 +658,7 @@ pub struct Body {
     placed: Option<Placed>,
     /// The windowless visits' K/V rooms of a load whose plan spreads its experts at a floor
     /// ([`rooms`]); `None` where the planes are flat.
-    kv_rooms: Option<rooms::KvRooms>,
+    pub(super) kv_rooms: Option<rooms::KvRooms>,
     /// What a reset restores of the experts a sequence past the floor demoted, and its counters
     /// ([`rooms::KvGiveback`]); off at the load.
     giveback: rooms::GiveBackState,
@@ -1570,6 +1571,7 @@ impl Body {
             visits,
             layers,
             stores,
+            shapes,
             kv_rooms,
             giveback: rooms::GiveBackState::default(),
             acts,

@@ -732,6 +732,11 @@ struct Scratch {
     pre: DeviceBuffer<f32>,
 }
 
+/// One sequence's parked HCA layer caches.
+pub struct HcaSeq {
+    caches: Vec<Option<HcaCache>>,
+}
+
 /// One sequence's HCA state: a cache per HCA layer, the words of the run the
 /// host set, the staging of a prompt piece, the scratch, and every position's
 /// rope rows on the host.
@@ -839,6 +844,39 @@ impl HcaState {
     #[must_use]
     pub fn run(&self) -> Option<(u32, usize)> {
         self.run
+    }
+
+    /// Allocate a parked sequence's HCA caches matching the live layout.
+    pub fn new_seq(&self, stream: &CudaStream) -> Result<HcaSeq, GpuError> {
+        let caches = self
+            .caches
+            .iter()
+            .map(|c| {
+                c.as_ref()
+                    .map(|_| HcaCache::new(stream, &self.d))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(HcaSeq { caches })
+    }
+
+    /// Exchange the live sequence's HCA caches with a parked sequence's.
+    pub fn swap_seq(&mut self, seq: &mut HcaSeq) -> Result<(), GpuError> {
+        if self.caches.len() != seq.caches.len()
+            || self
+                .caches
+                .iter()
+                .zip(&seq.caches)
+                .any(|(a, b)| a.is_some() != b.is_some())
+        {
+            return Err(GpuError::shape(
+                WHAT,
+                "parked HCA sequence has another layer layout",
+            ));
+        }
+        std::mem::swap(&mut self.caches, &mut seq.caches);
+        self.run = None;
+        Ok(())
     }
 
     /// Every cache back to the load's zeros and no run's words held: the
