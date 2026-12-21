@@ -114,6 +114,7 @@ use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
 use cuda_host::cuda_module;
+use model::arch::kv_quant::KvPair;
 use std::sync::Arc;
 
 /// Values per head, and twice the block width: thread `t` owns a head's
@@ -798,6 +799,71 @@ impl KvSink for Q8Sink<'_> {
                 lane,
                 &mut self.vq,
                 &mut self.vd,
+                fault,
+            );
+        }
+    }
+}
+
+/// General multi-tier quantized sink supporting all 25 `(k_fmt, v_fmt)` combinations
+/// (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`) with optional randomized FWHT-128 / FWHT-256 per side.
+pub(crate) struct QuantSink<'a> {
+    pub(crate) kq: DisjointSlice<'a, u32>,
+    pub(crate) kd: DisjointSlice<'a, u16>,
+    pub(crate) vq: DisjointSlice<'a, u32>,
+    pub(crate) vd: DisjointSlice<'a, u16>,
+    pub(crate) k_fmt: u32,
+    pub(crate) v_fmt: u32,
+    pub(crate) smem: *mut f32,
+}
+
+impl KvSink for QuantSink<'_> {
+    #[inline(always)]
+    unsafe fn append<const HEAD: usize>(
+        &mut self,
+        row: usize,
+        (i0, i1): (usize, usize),
+        (y0, y1): (f32, f32),
+        v: &[f32],
+        (x0, x1): (usize, usize),
+        fault: FaultSink,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        // SAFETY: i0, i1 < HEAD and smem holds HEAD f32 owned by this block; every thread writes
+        // its two distinct indices before the barrier.
+        unsafe {
+            *self.smem.add(i0) = y0;
+            *self.smem.add(i1) = y1;
+        }
+        thread::sync_threads();
+        // SAFETY: all HEAD/2 threads populated smem[0..HEAD] above and planes fit `(row, k_fmt)`.
+        unsafe {
+            crate::kv_quant_gqa::write_gqa_row_from_smem::<HEAD>(
+                self.k_fmt,
+                tid,
+                row,
+                &mut self.kq,
+                &mut self.kd,
+                self.smem,
+                fault,
+            );
+        }
+        // SAFETY: x0, x1 < v.len() and smem is ready for reuse after write_gqa_row_from_smem's barrier.
+        unsafe {
+            let (w0, w1) = (*v.get_unchecked(x0), *v.get_unchecked(x1));
+            *self.smem.add(i0) = w0;
+            *self.smem.add(i1) = w1;
+        }
+        thread::sync_threads();
+        // SAFETY: all HEAD/2 threads populated smem[0..HEAD] above and planes fit `(row, v_fmt)`.
+        unsafe {
+            crate::kv_quant_gqa::write_gqa_row_from_smem::<HEAD>(
+                self.v_fmt,
+                tid,
+                row,
+                &mut self.vq,
+                &mut self.vd,
+                self.smem,
                 fault,
             );
         }
@@ -1774,6 +1840,179 @@ mod rope_neox_kernels {
                 k,
                 Q8Sink { kq, kd, vq, vd },
                 SharedArray::as_raw_mut_ptr(&raw mut WSUM4),
+            )
+        };
+    }
+
+    /// Quantized twin of `head_norm_neox_append_q8` (`HEAD = 128`) supporting all 25
+    /// `(k_fmt, v_fmt)` combinations with optional FWHT-128 per side.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the flat arguments (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            q.len() >= m * n_head * 128,
+            k.len() >= m * n_kv * 128,
+            v.len() >= m * n_kv * 128,
+            gq.len() >= 128,
+            gk.len() >= 128,
+            table.len() >= ctx * 128,
+            pos.len() >= m,
+            kq.len() >= n_kv * ctx * k_words,
+            kd.len() >= n_kv * ctx * k_scales,
+            vq.len() >= n_kv * ctx * v_words,
+            vd.len() >= n_kv * ctx * v_scales
+        )
+    )]
+    pub fn head_norm_neox_append_quant(
+        gq: &[f32],
+        gk: &[f32],
+        table: &[f32],
+        pos: &[u32],
+        v: &[f32],
+        eps: f32,
+        n_head: u32,
+        n_kv: u32,
+        ctx: u32,
+        m: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_words: u32,
+        k_scales: u32,
+        v_words: u32,
+        v_scales: u32,
+        fault: FaultSink,
+        q: DisjointSlice<f32>,
+        k: DisjointSlice<f32>,
+        kq: DisjointSlice<u32>,
+        kd: DisjointSlice<u16>,
+        vq: DisjointSlice<u32>,
+        vd: DisjointSlice<u16>,
+    ) {
+        static mut WSUMQ: SharedArray<f64, 2> = SharedArray::UNINIT;
+        static mut ROWQ: SharedArray<f32, 128> = SharedArray::UNINIT;
+        let _ = (k_words, k_scales, v_words, v_scales);
+
+        // SAFETY: WSUMQ and ROWQ are this block's own shared allocations; launch contract bounds
+        // every plane for `(k_fmt, v_fmt)`.
+        unsafe {
+            norm_neox_append(
+                gq,
+                gk,
+                table,
+                pos,
+                v,
+                eps,
+                n_head,
+                n_kv,
+                ctx,
+                m,
+                fault,
+                q,
+                k,
+                QuantSink {
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    k_fmt,
+                    v_fmt,
+                    smem: SharedArray::as_raw_mut_ptr(&raw mut ROWQ),
+                },
+                SharedArray::as_raw_mut_ptr(&raw mut WSUMQ),
+            )
+        };
+    }
+
+    /// Quantized twin of `head_norm_neox_append_256_q8` (`HEAD = 256, ROT = 64`) supporting all 25
+    /// `(k_fmt, v_fmt)` combinations with optional FWHT-256 per side.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the flat arguments (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            qg.len() >= m * n_head * 512,
+            q.len() >= m * n_head * 256,
+            k.len() >= m * n_kv * 256,
+            v.len() >= m * n_kv * 256,
+            gq.len() >= 256,
+            gk.len() >= 256,
+            table.len() >= ctx * 64,
+            pos.len() >= m,
+            kq.len() >= n_kv * ctx * k_words,
+            kd.len() >= n_kv * ctx * k_scales,
+            vq.len() >= n_kv * ctx * v_words,
+            vd.len() >= n_kv * ctx * v_scales
+        )
+    )]
+    pub fn head_norm_neox_append_256_quant(
+        gq: &[f32],
+        gk: &[f32],
+        table: &[f32],
+        pos: &[u32],
+        qg: &[f32],
+        v: &[f32],
+        eps: f32,
+        n_head: u32,
+        n_kv: u32,
+        ctx: u32,
+        m: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_words: u32,
+        k_scales: u32,
+        v_words: u32,
+        v_scales: u32,
+        fault: FaultSink,
+        q: DisjointSlice<f32>,
+        k: DisjointSlice<f32>,
+        kq: DisjointSlice<u32>,
+        kd: DisjointSlice<u16>,
+        vq: DisjointSlice<u32>,
+        vd: DisjointSlice<u16>,
+    ) {
+        static mut WSUM4Q: SharedArray<f64, WARPS_256> = SharedArray::UNINIT;
+        static mut ROW256Q: SharedArray<f32, 256> = SharedArray::UNINIT;
+        let _ = (k_words, k_scales, v_words, v_scales);
+
+        // SAFETY: WSUM4Q and ROW256Q are this block's own shared allocations; launch contract
+        // bounds every plane for `(k_fmt, v_fmt)`.
+        unsafe {
+            norm_partial_append::<HEAD_256, ROT_256, WARPS_256, { 2 * HEAD_256 }, _>(
+                gq,
+                gk,
+                table,
+                pos,
+                qg,
+                v,
+                eps,
+                n_head,
+                n_kv,
+                ctx,
+                m,
+                fault,
+                q,
+                k,
+                QuantSink {
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    k_fmt,
+                    v_fmt,
+                    smem: SharedArray::as_raw_mut_ptr(&raw mut ROW256Q),
+                },
+                SharedArray::as_raw_mut_ptr(&raw mut WSUM4Q),
             )
         };
     }
@@ -2781,6 +3020,206 @@ impl RopeNeoxKernels {
         self.module.head_norm_neox_append_q8(
             stream, &prep, gq, gk, table, pos, v, eps, n_head, n_kv, ctx, m, fault, q, k, kq, kd,
             vq, vd,
+        )?;
+        Ok(())
+    }
+
+    /// [`RopeNeoxKernels::enqueue_head_norm_neox_append_q8`] generalized to arbitrary
+    /// `(k_fmt, v_fmt)` `KvPair`.
+    ///
+    /// # Safety
+    /// Among the first `args.m` positions in `args.pos`, cache-valid values (`pos < args.ctx`)
+    /// are pairwise distinct.
+    pub unsafe fn enqueue_head_norm_neox_append_quant(
+        &self,
+        stream: &CudaStream,
+        args: NeoxQ8Args<'_>,
+        fmt: KvPair,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_head_norm_neox_append_quant";
+        let NeoxQ8Args {
+            q,
+            k,
+            v,
+            gq,
+            gk,
+            table,
+            pos,
+            eps,
+            n_head,
+            n_kv,
+            ctx,
+            m,
+            fault,
+            kq,
+            kd,
+            vq,
+            vd,
+        } = args;
+        if n_head == 0 || n_kv == 0 || m == 0 || ctx == 0 || m > ctx {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "need n_head, n_kv, ctx >= 1 and 1 <= m <= ctx, got n_head={n_head} \
+                     n_kv={n_kv} ctx={ctx} m={m}"
+                ),
+            ));
+        }
+        let k_w = fmt.k.row_code_words(HEAD).unwrap();
+        let k_s = fmt.k.row_scale_u16s(HEAD).unwrap();
+        let v_w = fmt.v.row_code_words(HEAD).unwrap();
+        let v_s = fmt.v.row_scale_u16s(HEAD).unwrap();
+        let rows = n_kv * ctx;
+        let lens = [
+            ("q", q.len(), m * n_head * HEAD),
+            ("k", k.len(), m * n_kv * HEAD),
+            ("v", v.len(), m * n_kv * HEAD),
+            ("gq", gq.len(), HEAD),
+            ("gk", gk.len(), HEAD),
+            ("table", table.len(), ctx * HEAD),
+            ("pos", pos.len(), m),
+            ("kq", kq.len(), rows * k_w),
+            ("kd", kd.len(), rows * k_s),
+            ("vq", vq.len(), rows * v_w),
+            ("vd", vd.len(), rows * v_s),
+        ];
+        if let Some((name, got, need)) = lens.iter().find(|(_, got, need)| got < need) {
+            return Err(GpuError::shape(
+                what,
+                format!("{name}.len() {got} < {need}"),
+            ));
+        }
+        let grid = launch_u32(what, "grid", m * (n_head + n_kv))?;
+        let n_head = launch_u32(what, "n_head", n_head)?;
+        let n_kv = launch_u32(what, "n_kv", n_kv)?;
+        let ctx = launch_u32(what, "ctx", ctx)?;
+        let m = launch_u32(what, "m", m)?;
+        let prep = self
+            .module
+            .prepare_head_norm_neox_append_quant(LaunchConfig1D::new(grid, THREADS_U32, 0))?;
+        self.module.head_norm_neox_append_quant(
+            stream,
+            &prep,
+            gq,
+            gk,
+            table,
+            pos,
+            v,
+            eps,
+            n_head,
+            n_kv,
+            ctx,
+            m,
+            fmt.k.tag(),
+            fmt.v.tag(),
+            k_w as u32,
+            k_s as u32,
+            v_w as u32,
+            v_s as u32,
+            fault,
+            q,
+            k,
+            kq,
+            kd,
+            vq,
+            vd,
+        )?;
+        Ok(())
+    }
+
+    /// [`RopeNeoxKernels::enqueue_head_norm_neox_append_256_q8`] generalized to arbitrary
+    /// `(k_fmt, v_fmt)` `KvPair`.
+    ///
+    /// # Safety
+    /// Among the first `args.m` positions in `args.pos`, cache-valid values (`pos < args.ctx`)
+    /// are pairwise distinct.
+    pub unsafe fn enqueue_head_norm_neox_append_256_quant(
+        &self,
+        stream: &CudaStream,
+        args: PartialNeoxQ8Args<'_>,
+        fmt: KvPair,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_head_norm_neox_append_256_quant";
+        let PartialNeoxQ8Args {
+            qg,
+            q,
+            k,
+            v,
+            gq,
+            gk,
+            table,
+            pos,
+            eps,
+            n_head,
+            n_kv,
+            ctx,
+            m,
+            fault,
+            kq,
+            kd,
+            vq,
+            vd,
+        } = args;
+        let k_w = fmt.k.row_code_words(HEAD_256).unwrap();
+        let k_s = fmt.k.row_scale_u16s(HEAD_256).unwrap();
+        let v_w = fmt.v.row_code_words(HEAD_256).unwrap();
+        let v_s = fmt.v.row_scale_u16s(HEAD_256).unwrap();
+        let rows = n_kv * ctx;
+        let [grid, n_head, n_kv, ctx, m] = partial_launch(
+            what,
+            (HEAD_256, 2 * HEAD_256, ROT_256),
+            [n_head, n_kv, ctx, m],
+            [
+                qg.len(),
+                q.len(),
+                k.len(),
+                v.len(),
+                gq.len(),
+                gk.len(),
+                table.len(),
+                pos.len(),
+            ],
+            &[
+                ("kq", kq.len(), rows * k_w),
+                ("kd", kd.len(), rows * k_s),
+                ("vq", vq.len(), rows * v_w),
+                ("vd", vd.len(), rows * v_s),
+            ],
+        )?;
+        let prep = self
+            .module
+            .prepare_head_norm_neox_append_256_quant(LaunchConfig1D::new(
+                grid,
+                THREADS_256_U32,
+                0,
+            ))?;
+        self.module.head_norm_neox_append_256_quant(
+            stream,
+            &prep,
+            gq,
+            gk,
+            table,
+            pos,
+            qg,
+            v,
+            eps,
+            n_head,
+            n_kv,
+            ctx,
+            m,
+            fmt.k.tag(),
+            fmt.v.tag(),
+            k_w as u32,
+            k_s as u32,
+            v_w as u32,
+            v_s as u32,
+            fault,
+            q,
+            k,
+            kq,
+            kd,
+            vq,
+            vd,
         )?;
         Ok(())
     }

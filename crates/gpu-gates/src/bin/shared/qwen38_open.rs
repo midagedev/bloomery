@@ -127,7 +127,7 @@ impl<'a> Open38<'a> {
         if let Some(r) = self.room {
             inputs.room = (r, HostRead::Given);
         }
-        inputs.kv = inputs.kv.in_q8_if(self.kv == KvQ8::Q8);
+        inputs.kv = inputs.kv.with_kv(self.kv.pair());
         if self.kv_host != KvHost::Off {
             inputs.kv_host_page = Some(stage_host_page(self.card)?);
         }

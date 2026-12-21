@@ -1415,7 +1415,7 @@ mod cli {
     fn inputs38(file: &Split, levers: &Levers) -> Result<PlanInputs, GateError> {
         let mut inputs = PlanInputs::describe(file)?;
         let kv = KvChoice::choose(None, levers.qwen3_kv_set())?.kv;
-        inputs.kv = inputs.kv.in_q8_if(kv == KvQ8::Q8);
+        inputs.kv = inputs.kv.with_kv(kv.pair());
         Ok(inputs)
     }
 

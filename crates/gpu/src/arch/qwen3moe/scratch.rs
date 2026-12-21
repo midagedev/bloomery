@@ -44,6 +44,7 @@ use crate::tensor::{Q8Act, WindowMut};
 use crate::weights::q8_0_planes;
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::quant::f32_to_f16_bits;
+use model::arch::kv_quant::KvPair;
 use model::quant::quantize_q8_0;
 use std::ops::Range;
 use std::sync::Arc;
@@ -213,6 +214,13 @@ pub(super) enum KvPlanes {
         vq: DeviceBuffer<u32>,
         vd: DeviceBuffer<u16>,
     },
+    Quant {
+        fmt: KvPair,
+        kq: DeviceBuffer<u32>,
+        kd: DeviceBuffer<u16>,
+        vq: DeviceBuffer<u32>,
+        vd: DeviceBuffer<u16>,
+    },
 }
 
 /// The fields [`NeoxArgs`](crate::rope_neox::NeoxArgs) and
@@ -333,7 +341,9 @@ impl KvPlanes {
                 "the scalar pass at the group-of-seven layout: it has a tensor-core pass only",
             )),
             (KvPlanes::F16 { .. }, _) => Ok(()),
-            (KvPlanes::Q8 { .. }, _) => Err(q8_unserved(what, flash, "scalar")),
+            (KvPlanes::Q8 { .. } | KvPlanes::Quant { .. }, _) => {
+                Err(q8_unserved(what, flash, "scalar"))
+            }
         }
     }
 
@@ -376,17 +386,61 @@ impl KvPlanes {
                 |b| b,
             )
         }
-        Ok(match kv {
-            KvQ8::F16 => planes::<u16, 2>(stream, (n_kv, ctx), head, what, backing)?
-                .map(|[k, v]| KvPlanes::F16 { k, v }),
-            KvQ8::Q8 => {
-                let (codes, scales) = q8_plane_lens(head, 1, 1);
-                Roomed::join(
-                    planes::<u32, 2>(stream, (n_kv, ctx), codes, what, backing)?,
-                    planes::<u16, 2>(stream, (n_kv, ctx), scales, what, backing)?,
-                    |[kq, vq], [kd, vd]| KvPlanes::Q8 { kq, kd, vq, vd },
-                )
+        fn one_plane<T>(
+            stream: &Arc<CudaStream>,
+            (n_kv, ctx): (usize, usize),
+            row: usize,
+            what: &'static str,
+            backing: Backing,
+        ) -> Result<Roomed<DeviceBuffer<T>>, GpuError> {
+            if row == 0 {
+                // SAFETY: zero-length borrowed empty view for an F16 side (0 scales).
+                let empty = unsafe { crate::tensor::borrowed::<T>(0, 0, stream.context()) };
+                return Ok(Roomed::unroomed(empty));
             }
+            Ok(planes::<T, 1>(stream, (n_kv, ctx), row, what, backing)?.map(|[b]| b))
+        }
+        Ok(if kv.is_f16() {
+            planes::<u16, 2>(stream, (n_kv, ctx), head, what, backing)?
+                .map(|[k, v]| KvPlanes::F16 { k, v })
+        } else if kv.is_q8() {
+            let (codes, scales) = q8_plane_lens(head, 1, 1);
+            Roomed::join(
+                planes::<u32, 2>(stream, (n_kv, ctx), codes, what, backing)?,
+                planes::<u16, 2>(stream, (n_kv, ctx), scales, what, backing)?,
+                |[kq, vq], [kd, vd]| KvPlanes::Q8 { kq, kd, vq, vd },
+            )
+        } else {
+            let fmt = kv.pair();
+            let k_w = fmt.k.row_code_words(head).ok_or_else(|| {
+                GpuError::shape(what, format!("head {head} invalid for K format {}", fmt.k))
+            })?;
+            let k_s = fmt.k.row_scale_u16s(head).ok_or_else(|| {
+                GpuError::shape(what, format!("head {head} invalid for K format {}", fmt.k))
+            })?;
+            let v_w = fmt.v.row_code_words(head).ok_or_else(|| {
+                GpuError::shape(what, format!("head {head} invalid for V format {}", fmt.v))
+            })?;
+            let v_s = fmt.v.row_scale_u16s(head).ok_or_else(|| {
+                GpuError::shape(what, format!("head {head} invalid for V format {}", fmt.v))
+            })?;
+            let k_side = Roomed::join(
+                one_plane::<u32>(stream, (n_kv, ctx), k_w, what, backing)?,
+                one_plane::<u16>(stream, (n_kv, ctx), k_s, what, backing)?,
+                |kq, kd| (kq, kd),
+            );
+            let v_side = Roomed::join(
+                one_plane::<u32>(stream, (n_kv, ctx), v_w, what, backing)?,
+                one_plane::<u16>(stream, (n_kv, ctx), v_s, what, backing)?,
+                |vq, vd| (vq, vd),
+            );
+            Roomed::join(k_side, v_side, |(kq, kd), (vq, vd)| KvPlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            })
         })
     }
 
@@ -413,22 +467,41 @@ impl KvPlanes {
         (n_kv, ctx, head): (usize, usize, usize),
         kv: KvQ8,
     ) -> Result<KvPlanes, GpuError> {
-        Ok(match kv {
-            KvQ8::F16 => {
-                let n = n_kv * ctx * head;
-                KvPlanes::F16 {
-                    k: DeviceBuffer::zeroed(stream, n)?,
-                    v: DeviceBuffer::zeroed(stream, n)?,
-                }
+        Ok(if kv.is_f16() {
+            let n = n_kv * ctx * head;
+            KvPlanes::F16 {
+                k: DeviceBuffer::zeroed(stream, n)?,
+                v: DeviceBuffer::zeroed(stream, n)?,
             }
-            KvQ8::Q8 => {
-                let (words, scales) = q8_plane_lens(head, n_kv, ctx);
-                KvPlanes::Q8 {
-                    kq: DeviceBuffer::zeroed(stream, words)?,
-                    kd: DeviceBuffer::zeroed(stream, scales)?,
-                    vq: DeviceBuffer::zeroed(stream, words)?,
-                    vd: DeviceBuffer::zeroed(stream, scales)?,
+        } else if kv.is_q8() {
+            let (words, scales) = q8_plane_lens(head, n_kv, ctx);
+            KvPlanes::Q8 {
+                kq: DeviceBuffer::zeroed(stream, words)?,
+                kd: DeviceBuffer::zeroed(stream, scales)?,
+                vq: DeviceBuffer::zeroed(stream, words)?,
+                vd: DeviceBuffer::zeroed(stream, scales)?,
+            }
+        } else {
+            let fmt = kv.pair();
+            let rows = n_kv * ctx;
+            let k_w = fmt.k.row_code_words(head).unwrap();
+            let k_s = fmt.k.row_scale_u16s(head).unwrap();
+            let v_w = fmt.v.row_code_words(head).unwrap();
+            let v_s = fmt.v.row_scale_u16s(head).unwrap();
+            let alloc_u16 = |n: usize| -> Result<DeviceBuffer<u16>, GpuError> {
+                if n == 0 {
+                    // SAFETY: zero-length borrowed empty view for an F16 side (0 scales).
+                    Ok(unsafe { crate::tensor::borrowed::<u16>(0, 0, stream.context()) })
+                } else {
+                    Ok(DeviceBuffer::zeroed(stream, n)?)
                 }
+            };
+            KvPlanes::Quant {
+                fmt,
+                kq: DeviceBuffer::zeroed(stream, rows * k_w)?,
+                kd: alloc_u16(rows * k_s)?,
+                vq: DeviceBuffer::zeroed(stream, rows * v_w)?,
+                vd: alloc_u16(rows * v_s)?,
             }
         })
     }
@@ -472,6 +545,12 @@ impl KvPlanes {
                 vq.copy_from_host(stream, &codes)?;
                 vd.copy_from_host(stream, &scales)?;
             }
+            KvPlanes::Quant { fmt, .. } => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("host fill is for f16/q8_0 gates only, not {fmt}"),
+                ));
+            }
         }
         Ok(())
     }
@@ -481,6 +560,7 @@ impl KvPlanes {
         match self {
             KvPlanes::F16 { .. } => KvQ8::F16,
             KvPlanes::Q8 { .. } => KvQ8::Q8,
+            KvPlanes::Quant { fmt, .. } => KvQ8::from_pair(*fmt),
         }
     }
 
@@ -489,10 +569,23 @@ impl KvPlanes {
         match self {
             KvPlanes::F16 { k, v } => CachePlanes::F16 { kc: k, vc: v },
             KvPlanes::Q8 { kq, kd, vq, vd } => CachePlanes::Q8 { kq, kd, vq, vd },
+            KvPlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            } => CachePlanes::Quant {
+                fmt: *fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            },
         }
     }
 
-    /// The f16 planes, or a named refusal on a q8_0 cache: the paths that
+    /// The f16 planes, or a named refusal on a q8_0/quantized cache: the paths that
     /// read K/V rows as f16 bits (the qwen3.5 family's host taps) load in f16
     /// only.
     pub(super) fn f16(
@@ -501,9 +594,9 @@ impl KvPlanes {
     ) -> Result<(&DeviceBuffer<u16>, &DeviceBuffer<u16>), GpuError> {
         match self {
             KvPlanes::F16 { k, v } => Ok((k, v)),
-            KvPlanes::Q8 { .. } => Err(GpuError::state(
+            KvPlanes::Q8 { .. } | KvPlanes::Quant { .. } => Err(GpuError::state(
                 what,
-                "the f16 K/V planes (this cache runs q8_0)",
+                "the f16 K/V planes (this cache runs a quantized format)",
             )),
         }
     }
@@ -515,9 +608,9 @@ impl KvPlanes {
     ) -> Result<(&mut DeviceBuffer<u16>, &mut DeviceBuffer<u16>), GpuError> {
         match self {
             KvPlanes::F16 { k, v } => Ok((k, v)),
-            KvPlanes::Q8 { .. } => Err(GpuError::state(
+            KvPlanes::Q8 { .. } | KvPlanes::Quant { .. } => Err(GpuError::state(
                 what,
-                "the f16 K/V planes (this cache runs q8_0)",
+                "the f16 K/V planes (this cache runs a quantized format)",
             )),
         }
     }
@@ -597,6 +690,39 @@ impl KvPlanes {
                         vq,
                         vd,
                     },
+                )
+            },
+            KvPlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            } =>
+            // SAFETY: the enclosing helper requires distinct cache-valid positions per sequence.
+            unsafe {
+                neox.enqueue_head_norm_neox_append_quant(
+                    stream,
+                    NeoxQ8Args {
+                        q,
+                        k,
+                        v,
+                        gq,
+                        gk,
+                        table,
+                        pos,
+                        eps,
+                        n_head,
+                        n_kv,
+                        ctx,
+                        m,
+                        fault,
+                        kq,
+                        kd,
+                        vq,
+                        vd,
+                    },
+                    *fmt,
                 )
             },
         }
@@ -684,6 +810,40 @@ impl KvPlanes {
                     },
                 )
             },
+            KvPlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            } =>
+            // SAFETY: append_256 requires distinct cache-valid positions.
+            unsafe {
+                neox.enqueue_head_norm_neox_append_256_quant(
+                    stream,
+                    PartialNeoxQ8Args {
+                        qg,
+                        q,
+                        k,
+                        v,
+                        gq,
+                        gk,
+                        table,
+                        pos,
+                        eps,
+                        n_head,
+                        n_kv,
+                        ctx,
+                        m,
+                        fault,
+                        kq,
+                        kd,
+                        vq,
+                        vd,
+                    },
+                    *fmt,
+                )
+            },
         }
     }
 
@@ -745,6 +905,32 @@ impl KvPlanes {
                     vq,
                     vd,
                 },
+            ),
+            KvPlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            } => norm.enqueue_rope_norm_append_quant(
+                stream,
+                NormQ8Args {
+                    q,
+                    k,
+                    v,
+                    table,
+                    pos,
+                    n_head,
+                    n_kv,
+                    ctx,
+                    m,
+                    fault,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                },
+                *fmt,
             ),
         }
     }
@@ -816,7 +1002,35 @@ impl KvPlanes {
                             y,
                         },
                     ),
-                    KvPlanes::Q8 { .. } => Err(q8_unserved(WHAT, flash, "scalar")),
+                    KvPlanes::Quant {
+                        fmt,
+                        kq,
+                        kd,
+                        vq,
+                        vd,
+                    } if mma => k.enqueue_pass_g7_quant(
+                        stream,
+                        GqaQ8Args {
+                            q,
+                            kq,
+                            kd,
+                            vq,
+                            vd,
+                            n_keys,
+                            scale,
+                            n_kv,
+                            ctx,
+                            m,
+                            part_v,
+                            part_ms,
+                            fault,
+                            y,
+                        },
+                        *fmt,
+                    ),
+                    KvPlanes::Q8 { .. } | KvPlanes::Quant { .. } => {
+                        Err(q8_unserved(WHAT, flash, "scalar"))
+                    }
                 }
             }
             Flash::Quads | Flash::Pairs => Err(GpuError::shape(
@@ -885,6 +1099,31 @@ impl KvPlanes {
                             fault,
                             y,
                         },
+                    ),
+                    KvPlanes::Quant {
+                        fmt,
+                        kq,
+                        kd,
+                        vq,
+                        vd,
+                    } => prefill.enqueue_g7_quant(
+                        stream,
+                        GqaPrefillQ8Args {
+                            q,
+                            kq,
+                            kd,
+                            vq,
+                            vd,
+                            n_keys,
+                            scale,
+                            n_head,
+                            n_kv,
+                            ctx,
+                            t,
+                            fault,
+                            y,
+                        },
+                        *fmt,
                     ),
                 }
             }
@@ -956,7 +1195,33 @@ impl KvPlanes {
                     y,
                 },
             ),
-            KvPlanes::Q8 { .. } => Err(q8_unserved(
+            KvPlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            } if mma => flash.enqueue_pass_quant(
+                stream,
+                GqaQ8Args {
+                    q,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    n_keys,
+                    scale,
+                    n_kv,
+                    ctx,
+                    m,
+                    part_v,
+                    part_ms,
+                    fault,
+                    y,
+                },
+                *fmt,
+            ),
+            KvPlanes::Q8 { .. } | KvPlanes::Quant { .. } => Err(q8_unserved(
                 "qwen3moe::KvPlanes::flash_128",
                 Flash::Group,
                 "scalar",
@@ -1085,7 +1350,66 @@ impl KvPlanes {
                 },
                 n_head,
             ),
-            (KvPlanes::Q8 { .. }, flash) => Err(q8_unserved(
+            (
+                KvPlanes::Quant {
+                    fmt,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                },
+                Flash::Group,
+            ) if mma => k.enqueue_pass_256_quant(
+                stream,
+                GqaQ8Args {
+                    q,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    n_keys,
+                    scale,
+                    n_kv,
+                    ctx,
+                    m,
+                    part_v,
+                    part_ms,
+                    fault,
+                    y,
+                },
+                *fmt,
+            ),
+            (
+                KvPlanes::Quant {
+                    fmt,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                },
+                Flash::Quads,
+            ) if mma => k.enqueue_pass_256_p4_quant(
+                stream,
+                GqaQ8Args {
+                    q,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    n_keys,
+                    scale,
+                    n_kv,
+                    ctx,
+                    m,
+                    part_v,
+                    part_ms,
+                    fault,
+                    y,
+                },
+                n_head,
+                *fmt,
+            ),
+            (KvPlanes::Q8 { .. } | KvPlanes::Quant { .. }, flash) => Err(q8_unserved(
                 "qwen3moe::KvPlanes::flash_256",
                 flash,
                 if mma { "tensor-core" } else { "scalar" },
@@ -1150,6 +1474,31 @@ impl KvPlanes {
                     fault,
                     y,
                 },
+            ),
+            KvPlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            } => prefill.enqueue_quant(
+                stream,
+                GqaPrefillQ8Args {
+                    q,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    n_keys,
+                    scale,
+                    n_head,
+                    n_kv,
+                    ctx,
+                    t,
+                    fault,
+                    y,
+                },
+                *fmt,
             ),
         }
     }
@@ -1242,9 +1591,42 @@ impl KvPlanes {
                     y,
                 },
             ),
-            (KvPlanes::Q8 { .. }, flash @ (Flash::Quads | Flash::Pairs | Flash::Seven)) => Err(
-                q8_unserved("qwen3moe::KvPlanes::prefill_256", flash, "prefill"),
+            (
+                KvPlanes::Quant {
+                    fmt,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                },
+                Flash::Group,
+            ) => k.enqueue_256_quant(
+                stream,
+                GqaPrefillQ8Args {
+                    q,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    n_keys,
+                    scale,
+                    n_head,
+                    n_kv,
+                    ctx,
+                    t,
+                    fault,
+                    y,
+                },
+                *fmt,
             ),
+            (
+                KvPlanes::Q8 { .. } | KvPlanes::Quant { .. },
+                flash @ (Flash::Quads | Flash::Pairs | Flash::Seven),
+            ) => Err(q8_unserved(
+                "qwen3moe::KvPlanes::prefill_256",
+                flash,
+                "prefill",
+            )),
             (KvPlanes::F16 { .. }, Flash::Seven) => Err(GpuError::shape(
                 "qwen3moe::KvPlanes::prefill_256",
                 "the group-of-seven layout, which only the head-128 flash entries have",
@@ -1310,6 +1692,32 @@ impl KvPlanes {
                 },
                 query,
             ),
+            KvPlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            } => k.enqueue_256_p4_gated_quant(
+                stream,
+                GqaPrefillQ8Args {
+                    q,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    n_keys,
+                    scale,
+                    n_head,
+                    n_kv,
+                    ctx,
+                    t,
+                    fault,
+                    y,
+                },
+                query,
+                *fmt,
+            ),
         }
     }
 
@@ -1350,9 +1758,9 @@ impl KvPlanes {
     ) -> Result<(), GpuError> {
         match self {
             KvPlanes::F16 { k, v } => table.put_f16(rows, k, v),
-            KvPlanes::Q8 { .. } => Err(GpuError::shape(
+            KvPlanes::Q8 { .. } | KvPlanes::Quant { .. } => Err(GpuError::shape(
                 "qwen3moe::KvPlanes::put_rows",
-                "a q8_0 cache's planes in a per-row table: no per-row entry reads them \
+                "a quantized cache's planes in a per-row table: no per-row entry reads them \
                  (KvPlanes::rows_serve)",
             )),
         }
@@ -1479,6 +1887,28 @@ impl KvPlanes {
                 (vq.into(), head / 4),
                 (vd.into(), head / 32),
             ],
+            KvPlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            } => {
+                let k_w = fmt.k.row_code_words(head).unwrap();
+                let k_s = fmt.k.row_scale_u16s(head).unwrap();
+                let v_w = fmt.v.row_code_words(head).unwrap();
+                let v_s = fmt.v.row_scale_u16s(head).unwrap();
+                let mut v = Vec::with_capacity(4);
+                v.push((kq.into(), k_w));
+                if k_s > 0 {
+                    v.push((kd.into(), k_s));
+                }
+                v.push((vq.into(), v_w));
+                if v_s > 0 {
+                    v.push((vd.into(), v_s));
+                }
+                v
+            }
         };
         planes
             .into_iter()
@@ -1492,7 +1922,9 @@ impl KvPlanes {
         }
         match self {
             KvPlanes::F16 { k, v } => bytes(k) + bytes(v),
-            KvPlanes::Q8 { kq, kd, vq, vd } => bytes(kq) + bytes(kd) + bytes(vq) + bytes(vd),
+            KvPlanes::Q8 { kq, kd, vq, vd } | KvPlanes::Quant { kq, kd, vq, vd, .. } => {
+                bytes(kq) + bytes(kd) + bytes(vq) + bytes(vd)
+            }
         }
     }
 }
@@ -1504,7 +1936,7 @@ impl Views for KvPlanes {
                 k.dissolve();
                 v.dissolve();
             }
-            KvPlanes::Q8 { kq, kd, vq, vd } => {
+            KvPlanes::Q8 { kq, kd, vq, vd } | KvPlanes::Quant { kq, kd, vq, vd, .. } => {
                 kq.dissolve();
                 kd.dissolve();
                 vq.dissolve();

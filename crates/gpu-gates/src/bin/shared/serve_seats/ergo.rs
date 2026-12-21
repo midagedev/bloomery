@@ -98,6 +98,7 @@ use gguf::Split;
 use model::arch::Arch;
 use model::arch::ergo::place;
 use model::arch::flint::place::MoeWidths;
+use model::arch::kv_quant::{KvPair, KvSideFmt};
 use model::arch::place_hybrid::PlanInputs;
 use model::placement::{PlacementError, Plan};
 use serve::reasoning::ThinkTags;
@@ -119,6 +120,7 @@ const NAME: &str = "bloomery-serve-ergo";
 
 const USAGE: &str = "usage: bloomery-serve --model ergo [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
+                     [--cache-type-k|-ctk f16|q8_0|hq4_1|hq4|hq3] [--cache-type-v|-ctv f16|q8_0|hq4_1|hq4|hq3] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] \
                      [--api-key KEY] [--api-key-file FNAME]";
@@ -157,9 +159,20 @@ const NO_STEP_BACK: &str =
 /// Why the load steps its prompt: the lever's word.
 const STEPS_WHY: &str = "BLOOMERY_PREFILL=steps";
 
-/// The seat's flags beside the common ones ([`bloomery_gpu_gates::bind::SeatFlags`]): none.
+/// The seat's flags beside the common ones ([`bloomery_gpu_gates::bind::SeatFlags`]): optional
+/// full-attention K and V cache formats (`--cache-type-k` / `-ctk`, `--cache-type-v` / `-ctv`).
 #[derive(Default)]
-pub struct Flags;
+pub struct Flags {
+    pub cache_type_k: Option<String>,
+    pub cache_type_v: Option<String>,
+}
+
+impl Flags {
+    fn kv_pair(&self) -> Result<KvPair, GateError> {
+        KvPair::from_flags(self.cache_type_k.as_deref(), self.cache_type_v.as_deref())
+            .map_err(GateError::from)
+    }
+}
 
 /// `BLOOMERY_PREFILL` as this seat reads it ([`prefill_mode`]): read again from the process's
 /// levers where a hook of [`Tiered`] is handed none (as the hybrid seats read the draft word), the
@@ -192,8 +205,12 @@ impl Ergo {
         let t = Instant::now();
         let file = Split::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
         let mut inputs = Ergo::read(&file).map_err(|e| format!("{}: {e}", a.path.display()))?;
-        Ergo::configure(&mut inputs, a.group)?;
+        Ergo::configure_flags(&mut inputs, &a.flags, a.group)?;
         inputs.set_room_pages(a.room_pages);
+        let full_kv = inputs.kv.full_kv();
+        if !full_kv.is_f16() {
+            eprintln!("kv cache: full_layers={full_kv}");
+        }
         let ctx = u64::try_from(a.ctx)
             .map_err(|_| format!("a context of {} positions passes u64", a.ctx))?;
         let plan = inputs
@@ -396,9 +413,43 @@ impl Tiered for Ergo {
         Ok(())
     }
 
-    /// The seat takes no flag beside the common ones.
-    fn flags(_flag: &str, _value: &str, _out: &mut Flags) -> Result<bool, GateError> {
-        Ok(false)
+    fn configure_flags(
+        inputs: &mut PlanInputs<Self::H>,
+        flags: &Flags,
+        group: usize,
+    ) -> Result<(), GateError> {
+        let kv = flags.kv_pair()?;
+        if !kv.is_f16() {
+            inputs.kv = inputs.kv.clone().with_full_kv(kv)?;
+        }
+        Self::configure(inputs, group)
+    }
+
+    /// Optional full-attention KV cache format flags (`--cache-type-k`/`-ctk`, `--cache-type-v`/`-ctv`).
+    fn flags(flag: &str, value: &str, out: &mut Flags) -> Result<bool, GateError> {
+        match flag {
+            "--cache-type-k" | "-ctk" => {
+                KvSideFmt::parse(value).ok_or_else(|| {
+                    format!(
+                        "--cache-type-k takes {}, not {value:?}",
+                        KvSideFmt::VALID_WORDS
+                    )
+                })?;
+                out.cache_type_k = Some(value.to_owned());
+                Ok(true)
+            }
+            "--cache-type-v" | "-ctv" => {
+                KvSideFmt::parse(value).ok_or_else(|| {
+                    format!(
+                        "--cache-type-v takes {}, not {value:?}",
+                        KvSideFmt::VALID_WORDS
+                    )
+                })?;
+                out.cache_type_v = Some(value.to_owned());
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// How the load runs a prompt ([`feed_of`]): under `batch` the run's own plan, whose inputs

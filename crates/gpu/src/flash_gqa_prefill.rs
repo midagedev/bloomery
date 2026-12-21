@@ -173,7 +173,7 @@ use crate::fault::{FaultSink, FaultSite};
 use crate::flash::{f32x2_to_f16x2_bits, half_bits_to_f32};
 use crate::flash_gqa::{
     CachePlanes, F16Kv, GROUP, GROUP_7, GqaListArgs, HEAD, KvSrc, PACK_2, PACK_4, PACK_8, PACK_12,
-    Q8Kv, SEL_NAN4, check_listed_256, q8_word_values, real_head,
+    Q8Kv, QuantKv, SEL_NAN4, check_listed_256, q8_word_values, real_head,
 };
 use crate::flash_gqa_h128_swa::GROUP_4;
 use crate::rope_neox::{ROT_256 as ROPE_256, q8_plane_lens, query_scale_256, query_value_256};
@@ -192,6 +192,7 @@ use cuda_device::{
     thread, warp, wmma,
 };
 use cuda_host::cuda_module;
+use model::arch::kv_quant::KvPair;
 use std::sync::Arc;
 
 /// Keys one tile stages. Tile `i` holds keys `[64·i, 64·i + 64)`.
@@ -801,6 +802,161 @@ macro_rules! widen_256 {
             } else {
                 // SAFETY: the row is this warp's alone in the tile.
                 zero_row!(2, $tile, base, row & 7, $lane);
+            }
+        }
+        thread::sync_threads();
+    }};
+}
+
+/// Fill one staged row with f16 NaNs (a listed row past `ctx`).
+macro_rules! nan_row {
+    ($nw:literal, $tile:expr, $base:expr, $xor:expr, $lane:expr) => {{
+        let fill = SEL_NAN4 as u32;
+        for j in 0..2 * $nw {
+            cuda_device::thread::__unroll_config::<0>();
+            // SAFETY: lane + 32·j < 64·NW: inside the row's span, this warp's own row.
+            unsafe { *$tile.add($base + staged_off($xor, $lane + 32 * j)) = fill };
+        }
+    }};
+}
+
+/// Dequantize (and inverse-FWHT in registers when rotated) one 128-dim row into its permuted
+/// shared-memory tile slot across all 32 lanes of a warp.
+macro_rules! stage_quant_row_128 {
+    ($tile:expr, $base:expr, $xor:expr, $lane:expr, $src:expr, $is_v:literal, $kh:expr, $ctx:expr, $row:expr) => {{
+        // SAFETY: all 32 lanes of the warp call together on the same live `(kh, row)`.
+        let v = unsafe { KvSrc::dequant_side_128($src, $is_v, $kh, $ctx, $row, $lane) };
+        let c = $lane;
+        // SAFETY: staged words 2*c and 2*c + 1 lie inside this warp's row span of `$tile`.
+        unsafe {
+            *$tile.add($base + staged_off($xor, 2 * c)) = f32x2_to_f16x2_bits(v[0], v[1]);
+            *$tile.add($base + staged_off($xor, 2 * c + 1)) = f32x2_to_f16x2_bits(v[2], v[3]);
+        }
+    }};
+}
+
+/// Dequantize (and inverse-FWHT in registers when rotated) one 256-dim row into its permuted
+/// shared-memory tile slot across all 32 lanes of a warp.
+macro_rules! stage_quant_row_256 {
+    ($tile:expr, $base:expr, $xor:expr, $lane:expr, $src:expr, $is_v:literal, $kh:expr, $ctx:expr, $row:expr) => {{
+        // SAFETY: all 32 lanes of the warp call together on the same live `(kh, row)`.
+        let v = unsafe { KvSrc::dequant_side_256($src, $is_v, $kh, $ctx, $row, $lane) };
+        let c0 = $lane;
+        let c1 = $lane + 32;
+        // SAFETY: staged words 2*c and 2*c + 1 lie inside this warp's row span of `$tile`.
+        unsafe {
+            *$tile.add($base + staged_off($xor, 2 * c0)) = f32x2_to_f16x2_bits(v[0], v[1]);
+            *$tile.add($base + staged_off($xor, 2 * c0 + 1)) = f32x2_to_f16x2_bits(v[2], v[3]);
+            *$tile.add($base + staged_off($xor, 2 * c1)) = f32x2_to_f16x2_bits(v[4], v[5]);
+            *$tile.add($base + staged_off($xor, 2 * c1 + 1)) = f32x2_to_f16x2_bits(v[6], v[7]);
+        }
+    }};
+}
+
+/// Stage a whole 256-dim quantized dense tile across the block's 8 warps and publish with a
+/// block barrier.
+macro_rules! stage_quant_256 {
+    (
+        ($tile:expr, $src:expr, $is_v:literal, $kh:expr, $ctx:expr),
+        ($wid:expr, $lane:expr),
+        $kb:expr,
+        $key:ident => $live:expr
+    ) => {{
+        for r in 0..Q8_WID_ROWS_256 {
+            let row = $wid * Q8_WID_ROWS_256 + r;
+            let base = row * ROW_WORDS_256;
+            let $key = $kb * KEY_TILE_U32 + (row as u32);
+            if $live {
+                stage_quant_row_256!(
+                    $tile,
+                    base,
+                    row & 7,
+                    $lane,
+                    $src,
+                    $is_v,
+                    $kh,
+                    $ctx,
+                    $key as usize
+                );
+            } else {
+                // SAFETY: the row is this warp's alone in the tile.
+                zero_row!(2, $tile, base, row & 7, $lane);
+            }
+        }
+        thread::sync_threads();
+    }};
+}
+
+/// Stage a whole 256-dim quantized listed tile across the block's 8 warps and publish with a
+/// block barrier.
+macro_rules! stage_quant_256_sel {
+    (
+        ($tile:expr, $src:expr, $is_v:literal, $kh:expr, $ctx:expr, $list_row:expr, $c:expr, $fault:expr, $raise:literal),
+        ($wid:expr, $lane:expr),
+        $kb:expr
+    ) => {{
+        for r in 0..Q8_WID_ROWS_256 {
+            let row = $wid * Q8_WID_ROWS_256 + r;
+            let base = row * ROW_WORDS_256;
+            let j = $kb * KEY_TILE_U32 + (row as u32);
+            if j < $c {
+                // SAFETY: j < c <= width and t < m (launch contract).
+                let at = unsafe { *$list_row.add(j as usize) };
+                if at < $ctx {
+                    stage_quant_row_256!(
+                        $tile,
+                        base,
+                        row & 7,
+                        $lane,
+                        $src,
+                        $is_v,
+                        $kh,
+                        $ctx as usize,
+                        at as usize
+                    );
+                } else {
+                    if $raise && $lane == 0 {
+                        $fault.raise(FaultSite::PoolSelect);
+                    }
+                    nan_row!(2, $tile, base, row & 7, $lane);
+                }
+            } else {
+                // SAFETY: the row is this warp's alone in the tile.
+                zero_row!(2, $tile, base, row & 7, $lane);
+            }
+        }
+        thread::sync_threads();
+    }};
+}
+
+/// Stage a whole 128-dim quantized dense tile across the block's 4 warps and publish with a
+/// block barrier.
+macro_rules! stage_quant_128 {
+    (
+        ($tile:expr, $src:expr, $is_v:literal, $kh:expr, $ctx:expr),
+        ($wid:expr, $lane:expr, $hi:expr),
+        $kb:expr
+    ) => {{
+        let rows0 = $wid * Q8_WID_ROWS;
+        for r in 0..Q8_WID_ROWS {
+            let row = rows0 + r;
+            let base = row * ROW_WORDS;
+            let key = $kb * KEY_TILE_U32 + (row as u32);
+            if key < $hi {
+                stage_quant_row_128!(
+                    $tile,
+                    base,
+                    row & 7,
+                    $lane,
+                    $src,
+                    $is_v,
+                    $kh,
+                    $ctx,
+                    key as usize
+                );
+            } else {
+                // SAFETY: the row is this warp's alone in the tile.
+                zero_row!(1, $tile, base, row & 7, $lane);
             }
         }
         thread::sync_threads();
@@ -1498,7 +1654,7 @@ unsafe fn prefill_256_p<
             }
         };
     }
-    if kb_first < tiles {
+    if !S::QUANT && kb_first < tiles {
         if KEY_TILE_U32 * (kb_first + 1) <= hi && (!LOWER || KEY_TILE_U32 * kb_first >= lo) {
             stage_side!(K, kb_first, true);
         } else {
@@ -1544,21 +1700,30 @@ unsafe fn prefill_256_p<
     let mut kb = kb_first;
     while kb < tiles {
         let end = KEY_TILE_U32 * (kb + 1);
-        // Key tile kb has landed, and every warp is done reading the
-        // value tile of kb − 1 and the exchange of kb − 1.
-        // SAFETY: waits for this thread's outstanding groups; the barrier
-        // then publishes every thread's copies.
-        unsafe { cp_async_wait_group(0) };
-        thread::sync_threads();
-        // A q8 key tile landed as raw codes and scales: widened in place
-        // before the scores read it.
-        if S::Q8 {
-            widen_256!((kt, sk), (wid, lane), kb, key => key < hi && (!LOWER || key >= lo));
-        }
-        if end <= hi && (!LOWER || KEY_TILE_U32 * kb >= lo) {
-            stage_side!(V, kb, true);
+        if S::QUANT {
+            stage_quant_256!(
+                (kt, src, false, kh, ctx as usize),
+                (wid, lane),
+                kb,
+                key => key < hi && (!LOWER || key >= lo)
+            );
         } else {
-            stage_side!(V, kb, false);
+            // Key tile kb has landed, and every warp is done reading the
+            // value tile of kb − 1 and the exchange of kb − 1.
+            // SAFETY: waits for this thread's outstanding groups; the barrier
+            // then publishes every thread's copies.
+            unsafe { cp_async_wait_group(0) };
+            thread::sync_threads();
+            // A q8 key tile landed as raw codes and scales: widened in place
+            // before the scores read it.
+            if S::Q8 {
+                widen_256!((kt, sk), (wid, lane), kb, key => key < hi && (!LOWER || key >= lo));
+            }
+            if end <= hi && (!LOWER || KEY_TILE_U32 * kb >= lo) {
+                stage_side!(V, kb, true);
+            } else {
+                stage_side!(V, kb, false);
+            }
         }
         // Both warps of a pair hold the same rows, so the same `live`.
         let live = KEY_TILE_U32 * kb < warp_hi && (!LOWER || end > warp_first_lo);
@@ -1639,22 +1804,31 @@ unsafe fn prefill_256_p<
             }
         }
 
-        // The value tile has landed, and every warp is done reading the
-        // key tile.
-        // SAFETY: waits until none of this thread's groups is pending —
-        // its copies of value tile kb; the barrier then publishes every
-        // thread's copies before the value product reads VT.
-        unsafe { cp_async_wait_group(0) };
-        thread::sync_threads();
-        // A q8 value tile likewise, before the value product reads it.
-        if S::Q8 {
-            widen_256!((vt, sv), (wid, lane), kb, key => key < hi && (!LOWER || key >= lo));
-        }
-        if kb + 1 < tiles {
-            if end + KEY_TILE_U32 <= hi {
-                stage_side!(K, kb + 1, true);
-            } else {
-                stage_side!(K, kb + 1, false);
+        if S::QUANT {
+            stage_quant_256!(
+                (vt, src, true, kh, ctx as usize),
+                (wid, lane),
+                kb,
+                key => key < hi && (!LOWER || key >= lo)
+            );
+        } else {
+            // The value tile has landed, and every warp is done reading the
+            // key tile.
+            // SAFETY: waits until none of this thread's groups is pending —
+            // its copies of value tile kb; the barrier then publishes every
+            // thread's copies before the value product reads VT.
+            unsafe { cp_async_wait_group(0) };
+            thread::sync_threads();
+            // A q8 value tile likewise, before the value product reads it.
+            if S::Q8 {
+                widen_256!((vt, sv), (wid, lane), kb, key => key < hi && (!LOWER || key >= lo));
+            }
+            if kb + 1 < tiles {
+                if end + KEY_TILE_U32 <= hi {
+                    stage_side!(K, kb + 1, true);
+                } else {
+                    stage_side!(K, kb + 1, false);
+                }
             }
         }
 
@@ -2093,7 +2267,7 @@ unsafe fn prefill_256_sel<S: KvSrc, G: OutGate, Q: QueryRows, const PACK: usize>
         };
     }
     let mut rows_cur = [0u32; CHUNKS_256];
-    if tiles > 0 {
+    if !S::QUANT && tiles > 0 {
         rows_cur = listed_rows!(0);
         stage_side!(K, 0, rows_cur);
     }
@@ -2150,22 +2324,31 @@ unsafe fn prefill_256_sel<S: KvSrc, G: OutGate, Q: QueryRows, const PACK: usize>
     let mut kb = 0u32;
     while kb < tiles {
         let end = KEY_TILE_U32 * (kb + 1);
-        // Key tile kb has landed, and every warp is done reading the value
-        // tile and the scores of kb − 1.
-        // SAFETY: waits for this thread's outstanding groups; the barrier
-        // then publishes every thread's copies.
-        unsafe { cp_async_wait_group(0) };
-        thread::sync_threads();
-        // A q8 key tile landed as raw codes and scales: widened in place
-        // before the scores read it.
-        if S::Q8 {
-            widen_256!((kt, sk), (wid, lane), kb, key => key < c);
-        }
-        stage_side!(V, kb, rows_cur);
-        let rows_next = if kb + 1 < tiles {
-            listed_rows!(kb + 1)
-        } else {
+        let rows_next = if S::QUANT {
+            stage_quant_256_sel!(
+                (kt, src, false, kh, ctx, list_row, c, fault, true),
+                (wid, lane),
+                kb
+            );
             [0u32; CHUNKS_256]
+        } else {
+            // Key tile kb has landed, and every warp is done reading the value
+            // tile and the scores of kb − 1.
+            // SAFETY: waits for this thread's outstanding groups; the barrier
+            // then publishes every thread's copies.
+            unsafe { cp_async_wait_group(0) };
+            thread::sync_threads();
+            // A q8 key tile landed as raw codes and scales: widened in place
+            // before the scores read it.
+            if S::Q8 {
+                widen_256!((kt, sk), (wid, lane), kb, key => key < c);
+            }
+            stage_side!(V, kb, rows_cur);
+            if kb + 1 < tiles {
+                listed_rows!(kb + 1)
+            } else {
+                [0u32; CHUNKS_256]
+            }
         };
 
         // ---- the scores of the warp's key quarter over its half, published.
@@ -2195,7 +2378,7 @@ unsafe fn prefill_256_sel<S: KvSrc, G: OutGate, Q: QueryRows, const PACK: usize>
         thread::sync_threads();
         // Every warp is done reading the key tile: the next one lands under
         // the softmax and the value product.
-        if kb + 1 < tiles {
+        if !S::QUANT && kb + 1 < tiles {
             stage_side!(K, kb + 1, rows_next);
         }
 
@@ -2236,19 +2419,27 @@ unsafe fn prefill_256_sel<S: KvSrc, G: OutGate, Q: QueryRows, const PACK: usize>
             }
         }
 
-        // The value tile has landed.
-        if kb + 1 < tiles {
-            // SAFETY: leaves pending only the next key tile's group, the
-            // last committed; the barrier then publishes the value tile.
-            unsafe { cp_async_wait_group(1) };
+        if S::QUANT {
+            stage_quant_256_sel!(
+                (vt, src, true, kh, ctx, list_row, c, fault, false),
+                (wid, lane),
+                kb
+            );
         } else {
-            // SAFETY: waits until none of this thread's groups is pending.
-            unsafe { cp_async_wait_group(0) };
-        }
-        thread::sync_threads();
-        // A q8 value tile likewise, before the value product reads it.
-        if S::Q8 {
-            widen_256!((vt, sv), (wid, lane), kb, key => key < c);
+            // The value tile has landed.
+            if kb + 1 < tiles {
+                // SAFETY: leaves pending only the next key tile's group, the
+                // last committed; the barrier then publishes the value tile.
+                unsafe { cp_async_wait_group(1) };
+            } else {
+                // SAFETY: waits until none of this thread's groups is pending.
+                unsafe { cp_async_wait_group(0) };
+            }
+            thread::sync_threads();
+            // A q8 value tile likewise, before the value product reads it.
+            if S::Q8 {
+                widen_256!((vt, sv), (wid, lane), kb, key => key < c);
+            }
         }
 
         // ---- O += P̂·V over the warp's dims.
@@ -2527,11 +2718,12 @@ macro_rules! prefill_128_widen {
     }};
 }
 
-/// The body of [`prefill_128`]: `$q8` (a literal) the cache's format, `$src` its
+/// The body of [`prefill_128`]: `$q8` and `$quant` (literals) the cache's format, `$src` its
 /// planes, then the entry's parameters, `$real` and the tiles.
 macro_rules! prefill_128_walk {
     (
         $q8:literal,
+        $quant:literal,
         $src:expr,
         (
             $q:ident, $n_keys_buf:ident, $scale:ident, $n_kv:ident, $ctx:ident, $t_rows:ident,
@@ -2695,7 +2887,7 @@ macro_rules! prefill_128_walk {
         let vq_src = v_rows.wrapping_add(rowq * (HEAD / 4));
         let vd_src = v_scales.wrapping_add(rowq * (HEAD / 32) / 2);
         let tiles = hi.div_ceil(KEY_TILE_U32);
-        if tiles > 0 {
+        if !$quant && tiles > 0 {
             prefill_128_side!(
                 (
                     $q8,
@@ -2754,39 +2946,43 @@ macro_rules! prefill_128_walk {
         while kb < tiles {
             // One past the tile's last key.
             let end = KEY_TILE_U32 * (kb + 1);
-            // Key tile kb has landed, and every warp is done reading the value
-            // tile of kb − 1.
-            // SAFETY: waits for this thread's outstanding groups; the barrier then
-            // publishes every thread's copies.
-            unsafe { cp_async_wait_group(0) };
-            thread::sync_threads();
-            // A q8 key tile landed as raw codes and scales: widened in place
-            // before the scores read it.
-            if $q8 {
-                prefill_128_widen!((wid, lane, hi), kt, sk, kb);
+            if $quant {
+                stage_quant_128!((kt, src, false, kh, ctx as usize), (wid, lane, hi), kb);
+            } else {
+                // Key tile kb has landed, and every warp is done reading the value
+                // tile of kb − 1.
+                // SAFETY: waits for this thread's outstanding groups; the barrier then
+                // publishes every thread's copies.
+                unsafe { cp_async_wait_group(0) };
+                thread::sync_threads();
+                // A q8 key tile landed as raw codes and scales: widened in place
+                // before the scores read it.
+                if $q8 {
+                    prefill_128_widen!((wid, lane, hi), kt, sk, kb);
+                }
+                prefill_128_side!(
+                    (
+                        $q8,
+                        tid,
+                        hi,
+                        dst_col,
+                        key_of_pass0,
+                        kt,
+                        vt,
+                        sk,
+                        sv,
+                        k_src,
+                        v_src,
+                        kq_src,
+                        kd_src,
+                        vq_src,
+                        vd_src
+                    ),
+                    V,
+                    kb,
+                    end <= hi
+                );
             }
-            prefill_128_side!(
-                (
-                    $q8,
-                    tid,
-                    hi,
-                    dst_col,
-                    key_of_pass0,
-                    kt,
-                    vt,
-                    sk,
-                    sv,
-                    k_src,
-                    v_src,
-                    kq_src,
-                    kd_src,
-                    vq_src,
-                    vd_src
-                ),
-                V,
-                kb,
-                end <= hi
-            );
             let live = KEY_TILE_U32 * kb < warp_hi;
 
             // ---- S = Q·Kᵀ, then the online softmax into f16 weights.
@@ -2839,41 +3035,45 @@ macro_rules! prefill_128_walk {
                 }
             }
 
-            // The value tile has landed, and every warp is done reading the key
-            // tile.
-            // SAFETY: waits until none of this thread's groups is pending — its
-            // copies of value tile kb, the one group issued since the wait above;
-            // the barrier then publishes every thread's copies before the value
-            // product reads VT.
-            unsafe { cp_async_wait_group(0) };
-            thread::sync_threads();
-            // A q8 value tile likewise, before the value product reads it.
-            if $q8 {
-                prefill_128_widen!((wid, lane, hi), vt, sv, kb);
-            }
-            if kb + 1 < tiles {
-                prefill_128_side!(
-                    (
-                        $q8,
-                        tid,
-                        hi,
-                        dst_col,
-                        key_of_pass0,
-                        kt,
-                        vt,
-                        sk,
-                        sv,
-                        k_src,
-                        v_src,
-                        kq_src,
-                        kd_src,
-                        vq_src,
-                        vd_src
-                    ),
-                    K,
-                    kb + 1,
-                    end + KEY_TILE_U32 <= hi
-                );
+            if $quant {
+                stage_quant_128!((vt, src, true, kh, ctx as usize), (wid, lane, hi), kb);
+            } else {
+                // The value tile has landed, and every warp is done reading the key
+                // tile.
+                // SAFETY: waits until none of this thread's groups is pending — its
+                // copies of value tile kb, the one group issued since the wait above;
+                // the barrier then publishes every thread's copies before the value
+                // product reads VT.
+                unsafe { cp_async_wait_group(0) };
+                thread::sync_threads();
+                // A q8 value tile likewise, before the value product reads it.
+                if $q8 {
+                    prefill_128_widen!((wid, lane, hi), vt, sv, kb);
+                }
+                if kb + 1 < tiles {
+                    prefill_128_side!(
+                        (
+                            $q8,
+                            tid,
+                            hi,
+                            dst_col,
+                            key_of_pass0,
+                            kt,
+                            vt,
+                            sk,
+                            sv,
+                            k_src,
+                            v_src,
+                            kq_src,
+                            kd_src,
+                            vq_src,
+                            vd_src
+                        ),
+                        K,
+                        kb + 1,
+                        end + KEY_TILE_U32 <= hi
+                    );
+                }
             }
 
             // ---- O += P̂·V.
@@ -2979,6 +3179,7 @@ macro_rules! prefill_128 {
     ) => {
         prefill_128_walk!(
             false,
+            false,
             F16Kv { k: $kc, v: $vc },
             $args,
             $real,
@@ -2993,6 +3194,7 @@ macro_rules! prefill_128 {
     ) => {
         prefill_128_walk!(
             true,
+            false,
             Q8Kv {
                 kq: $kq,
                 kd: $kd,
@@ -3002,6 +3204,28 @@ macro_rules! prefill_128 {
             $args,
             $real,
             ($kt, $vt, $sk, $sv)
+        )
+    };
+    (
+        quant: ($kq:ident, $kd:ident, $vq:ident, $vd:ident, $k_fmt:ident, $v_fmt:ident),
+        args: $args:tt,
+        real: $real:expr,
+        tiles: ($kt:expr, $vt:expr) $(,)?
+    ) => {
+        prefill_128_walk!(
+            false,
+            true,
+            QuantKv {
+                kq: $kq,
+                kd: $kd,
+                vq: $vq,
+                vd: $vd,
+                k_fmt: $k_fmt,
+                v_fmt: $v_fmt,
+            },
+            $args,
+            $real,
+            ($kt, $vt, std::ptr::null_mut(), std::ptr::null_mut())
         )
     };
 }
@@ -4746,6 +4970,604 @@ mod flash_gqa_prefill_kernels {
             tiles: (kt, vt, sk, sv),
         }
     }
+
+    /// [`gqa_prefill_flash`] over an arbitrary quantized `(k_fmt, v_fmt)` cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[allow(
+        clippy::needless_range_loop,
+        reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+    )]
+    #[kernel]
+    #[launch_bounds(128, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            n_keys_buf.len() >= t_rows,
+            q.len() >= t_rows * n_kv * 8 * 128,
+            kq.len() >= n_kv * ctx * k_w,
+            kd.len() >= n_kv * ctx * k_s,
+            vq.len() >= n_kv * ctx * v_w,
+            vd.len() >= n_kv * ctx * v_s,
+            y.len() >= t_rows * n_kv * 8 * 128
+        )
+    )]
+    pub fn gqa_prefill_flash_quant(
+        q: &[f32],
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        n_keys_buf: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        t_rows: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_w: u32,
+        k_s: u32,
+        v_w: u32,
+        v_s: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let _ = (k_w, k_s, v_w, v_s);
+        static mut KT: SharedArray<u32, TILE_WORDS, 128> = SharedArray::UNINIT;
+        static mut VT: SharedArray<u32, TILE_WORDS, 128> = SharedArray::UNINIT;
+
+        // SAFETY: each `static mut` above is this block's own shared allocation.
+        let (kt, vt) = unsafe {
+            (
+                SharedArray::as_raw_mut_ptr(&raw mut KT),
+                SharedArray::as_raw_mut_ptr(&raw mut VT),
+            )
+        };
+
+        prefill_128! {
+            quant: (kq, kd, vq, vd, k_fmt, v_fmt),
+            args: (q, n_keys_buf, scale, n_kv, ctx, t_rows, fault, y),
+            real: GROUP,
+            tiles: (kt, vt),
+        }
+    }
+
+    /// [`gqa_prefill_flash_g7`] over an arbitrary quantized `(k_fmt, v_fmt)` cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[allow(
+        clippy::needless_range_loop,
+        reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+    )]
+    #[kernel]
+    #[launch_bounds(128, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        dynamic_shared = 32768,
+        requires = (
+            n_keys_buf.len() >= t_rows,
+            q.len() >= t_rows * n_kv * 7 * 128,
+            kq.len() >= n_kv * ctx * k_w,
+            kd.len() >= n_kv * ctx * k_s,
+            vq.len() >= n_kv * ctx * v_w,
+            vd.len() >= n_kv * ctx * v_s,
+            y.len() >= t_rows * n_kv * 7 * 128
+        )
+    )]
+    pub fn gqa_prefill_flash_g7_quant(
+        q: &[f32],
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        n_keys_buf: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        t_rows: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_w: u32,
+        k_s: u32,
+        v_w: u32,
+        v_s: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let _ = (k_w, k_s, v_w, v_s);
+        let (kt, vt) = (
+            DynamicSharedArray::<u32, 16>::get(),
+            DynamicSharedArray::<u32, 16>::offset(TILE_WORDS * 4),
+        );
+
+        prefill_128! {
+            quant: (kq, kd, vq, vd, k_fmt, v_fmt),
+            args: (q, n_keys_buf, scale, n_kv, ctx, t_rows, fault, y),
+            real: GROUP_7,
+            tiles: (kt, vt),
+        }
+    }
+
+    /// [`gqa_prefill_flash_256`] over an arbitrary quantized `(k_fmt, v_fmt)` cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 98304,
+        requires = (
+            n_keys_buf.len() >= t_rows,
+            q.len() >= t_rows * n_kv * 8 * 256,
+            kq.len() >= n_kv * ctx * k_w,
+            kd.len() >= n_kv * ctx * k_s,
+            vq.len() >= n_kv * ctx * v_w,
+            vd.len() >= n_kv * ctx * v_s,
+            y.len() >= t_rows * n_kv * 8 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_quant(
+        q: &[f32],
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        n_keys_buf: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        t_rows: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_w: u32,
+        k_s: u32,
+        v_w: u32,
+        v_s: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let _ = (k_w, k_s, v_w, v_s);
+        // SAFETY: launch contract matches `prefill_256_p` at GROUP over QuantKv.
+        unsafe {
+            prefill_256_p::<GROUP, { SLICE_ROWS / GROUP }, false, _, _, _>(
+                q,
+                Stored,
+                QuantKv {
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    k_fmt,
+                    v_fmt,
+                },
+                n_keys_buf,
+                n_keys_buf,
+                scale,
+                n_kv,
+                ctx,
+                t_rows,
+                1,
+                fault,
+                Ungated,
+                y,
+            )
+        };
+    }
+
+    /// [`gqa_prefill_flash_256_p4_gated`] over an arbitrary quantized `(k_fmt, v_fmt)` cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 98304,
+        requires = (
+            n_keys_buf.len() >= t_rows,
+            pos.len() >= t_rows,
+            qg.len() >= t_rows * n_kv * packs * 4 * 512,
+            gain.len() >= 256,
+            table.len() >= ctx * 64,
+            kq.len() >= n_kv * ctx * k_w,
+            kd.len() >= n_kv * ctx * k_s,
+            vq.len() >= n_kv * ctx * v_w,
+            vd.len() >= n_kv * ctx * v_s,
+            y.len() >= t_rows * n_kv * packs * 4 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_p4_gated_quant(
+        qg: &[f32],
+        gain: &[f32],
+        table: &[f32],
+        pos: &[u32],
+        eps: f32,
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        n_keys_buf: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        t_rows: u32,
+        packs: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_w: u32,
+        k_s: u32,
+        v_w: u32,
+        v_s: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let _ = (k_w, k_s, v_w, v_s);
+        let rows = NormedRows {
+            qg,
+            gain,
+            table,
+            pos,
+            eps,
+            ctx,
+            fault,
+        };
+        // SAFETY: launch contract matches `prefill_256_p` at PACK_4 with NormedRows + SigmoidGate.
+        unsafe {
+            prefill_256_p::<PACK_4, { SLICE_ROWS / PACK_4 }, false, _, _, _>(
+                qg,
+                rows,
+                QuantKv {
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    k_fmt,
+                    v_fmt,
+                },
+                n_keys_buf,
+                n_keys_buf,
+                scale,
+                n_kv,
+                ctx,
+                t_rows,
+                packs as usize,
+                fault,
+                SigmoidGate { qg, fault },
+                y,
+            )
+        };
+    }
+
+    /// [`gqa_prefill_flash_256_p8_sel`] over an arbitrary quantized `(k_fmt, v_fmt)` cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 73728,
+        requires = (
+            n_sel.len() >= m,
+            list.len() >= m * width,
+            q.len() >= m * n_kv * 8 * 256,
+            kq.len() >= n_kv * ctx * k_w,
+            kd.len() >= n_kv * ctx * k_s,
+            vq.len() >= n_kv * ctx * v_w,
+            vd.len() >= n_kv * ctx * v_s,
+            y.len() >= m * n_kv * 8 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_p8_sel_quant(
+        q: &[f32],
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        m: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_w: u32,
+        k_s: u32,
+        v_w: u32,
+        v_s: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let _ = (k_w, k_s, v_w, v_s);
+        // SAFETY: launch contract matches `prefill_256_sel` at PACK_8 over QuantKv.
+        unsafe {
+            prefill_256_sel::<_, _, _, PACK_8>(
+                q,
+                Stored,
+                QuantKv {
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    k_fmt,
+                    v_fmt,
+                },
+                list,
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                width,
+                m,
+                fault,
+                Ungated,
+                y,
+            )
+        };
+    }
+
+    /// [`gqa_prefill_flash_256_p8_sel_gated`] over an arbitrary quantized `(k_fmt, v_fmt)` cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 73728,
+        requires = (
+            n_sel.len() >= m,
+            pos.len() >= m,
+            list.len() >= m * width,
+            qg.len() >= m * n_kv * 8 * 512,
+            gain.len() >= 256,
+            table.len() >= ctx * 64,
+            kq.len() >= n_kv * ctx * k_w,
+            kd.len() >= n_kv * ctx * k_s,
+            vq.len() >= n_kv * ctx * v_w,
+            vd.len() >= n_kv * ctx * v_s,
+            y.len() >= m * n_kv * 8 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_p8_sel_gated_quant(
+        qg: &[f32],
+        gain: &[f32],
+        table: &[f32],
+        pos: &[u32],
+        eps: f32,
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        m: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_w: u32,
+        k_s: u32,
+        v_w: u32,
+        v_s: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let _ = (k_w, k_s, v_w, v_s);
+        let rows = NormedRows {
+            qg,
+            gain,
+            table,
+            pos,
+            eps,
+            ctx,
+            fault,
+        };
+        // SAFETY: launch contract matches `prefill_256_sel` at PACK_8 with NormedRows + SigmoidGate.
+        unsafe {
+            prefill_256_sel::<_, _, _, PACK_8>(
+                qg,
+                rows,
+                QuantKv {
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    k_fmt,
+                    v_fmt,
+                },
+                list,
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                width,
+                m,
+                fault,
+                SigmoidGate { qg, fault },
+                y,
+            )
+        };
+    }
+
+    /// [`gqa_prefill_flash_256_p12_sel`] over an arbitrary quantized `(k_fmt, v_fmt)` cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 73728,
+        requires = (
+            n_sel.len() >= m,
+            list.len() >= m * width,
+            q.len() >= m * n_kv * 12 * 256,
+            kq.len() >= n_kv * ctx * k_w,
+            kd.len() >= n_kv * ctx * k_s,
+            vq.len() >= n_kv * ctx * v_w,
+            vd.len() >= n_kv * ctx * v_s,
+            y.len() >= m * n_kv * 12 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_p12_sel_quant(
+        q: &[f32],
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        m: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_w: u32,
+        k_s: u32,
+        v_w: u32,
+        v_s: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let _ = (k_w, k_s, v_w, v_s);
+        // SAFETY: launch contract matches `prefill_256_sel` at PACK_12 over QuantKv.
+        unsafe {
+            prefill_256_sel::<_, _, _, PACK_12>(
+                q,
+                Stored,
+                QuantKv {
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    k_fmt,
+                    v_fmt,
+                },
+                list,
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                width,
+                m,
+                fault,
+                Ungated,
+                y,
+            )
+        };
+    }
+
+    /// [`gqa_prefill_flash_256_p12_sel_gated`] over an arbitrary quantized `(k_fmt, v_fmt)` cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 73728,
+        requires = (
+            n_sel.len() >= m,
+            pos.len() >= m,
+            list.len() >= m * width,
+            qg.len() >= m * n_kv * 12 * 512,
+            gain.len() >= 256,
+            table.len() >= ctx * 64,
+            kq.len() >= n_kv * ctx * k_w,
+            kd.len() >= n_kv * ctx * k_s,
+            vq.len() >= n_kv * ctx * v_w,
+            vd.len() >= n_kv * ctx * v_s,
+            y.len() >= m * n_kv * 12 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_p12_sel_gated_quant(
+        qg: &[f32],
+        gain: &[f32],
+        table: &[f32],
+        pos: &[u32],
+        eps: f32,
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        m: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_w: u32,
+        k_s: u32,
+        v_w: u32,
+        v_s: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let _ = (k_w, k_s, v_w, v_s);
+        let rows = NormedRows {
+            qg,
+            gain,
+            table,
+            pos,
+            eps,
+            ctx,
+            fault,
+        };
+        // SAFETY: launch contract matches `prefill_256_sel` at PACK_12 with NormedRows + SigmoidGate.
+        unsafe {
+            prefill_256_sel::<_, _, _, PACK_12>(
+                qg,
+                rows,
+                QuantKv {
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    k_fmt,
+                    v_fmt,
+                },
+                list,
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                width,
+                m,
+                fault,
+                SigmoidGate { qg, fault },
+                y,
+            )
+        };
+    }
 }
 
 /// The query norm a gated entry runs in its staging (`NormedRows`): the
@@ -5326,6 +6148,96 @@ impl FlashGqaPrefill {
         Ok(())
     }
 
+    /// [`FlashGqaPrefill::enqueue_256_p4_gated_q8`] generalized to arbitrary `(k_fmt, v_fmt)`
+    /// `KvPair`.
+    pub(crate) fn enqueue_256_p4_gated_quant(
+        &self,
+        stream: &CudaStream,
+        args: GqaPrefillQ8Args<'_>,
+        query: QueryNorm<'_>,
+        fmt: KvPair,
+    ) -> Result<(), GpuError> {
+        let what = "flash_gqa_prefill::enqueue_256_p4_gated_quant";
+        let GqaPrefillQ8Args {
+            q,
+            kq,
+            kd,
+            vq,
+            vd,
+            n_keys,
+            scale,
+            n_head,
+            n_kv,
+            ctx,
+            t,
+            fault,
+            y,
+        } = args;
+        query.holds(what, q, (t, n_head, ctx))?;
+        let packs = checked_packed(
+            what,
+            q,
+            CachePlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            },
+            n_keys,
+            &*y,
+            (n_head, n_kv, ctx, t),
+            (HEAD_256, KEY_TILE, PACK_4),
+        )?;
+        let QueryNorm {
+            gain,
+            table,
+            pos,
+            eps,
+        } = query;
+        let k_w = fmt.k.row_code_words(HEAD_256).unwrap() as u32;
+        let k_s = fmt.k.row_scale_u16s(HEAD_256).unwrap() as u32;
+        let v_w = fmt.v.row_code_words(HEAD_256).unwrap() as u32;
+        let v_s = fmt.v.row_scale_u16s(HEAD_256).unwrap() as u32;
+        let grid = launch_u32(what, "grid", t.div_ceil(Q_ROWS_256 / PACK_4) * n_kv * packs)?;
+        let packs = launch_u32(what, "packs", packs)?;
+        let n_kv = launch_u32(what, "n_kv", n_kv)?;
+        let ctx = launch_u32(what, "ctx", ctx)?;
+        let t = launch_u32(what, "t", t)?;
+        let cfg = LaunchConfig1D::new(grid, THREADS_256_U32, DYN_BYTES_256_U32);
+        let prep = self
+            .module
+            .prepare_gqa_prefill_flash_256_p4_gated_quant(cfg)?;
+        self.module.gqa_prefill_flash_256_p4_gated_quant(
+            stream,
+            &prep,
+            q,
+            gain,
+            table,
+            pos,
+            eps,
+            kq,
+            kd,
+            vq,
+            vd,
+            n_keys,
+            scale,
+            n_kv,
+            ctx,
+            t,
+            packs,
+            fmt.k.tag(),
+            fmt.v.tag(),
+            k_w,
+            k_s,
+            v_w,
+            v_s,
+            fault,
+            y,
+        )?;
+        Ok(())
+    }
+
     /// [`FlashGqaPrefill::enqueue_256_p4`]'s attention for `m` rows over the
     /// keys their lists name (`gqa_prefill_flash_256_p12_sel`, the listed
     /// section): key `j` of row `t` is cache row `list[t·width + j]` for `j <
@@ -5510,6 +6422,196 @@ impl FlashGqaPrefill {
                 self.module.gqa_prefill_flash_256_p8_sel_gated_q8(
                     stream, &prep, q, gain, table, pos, eps, kq, kd, vq, vd, list, n_sel, scale,
                     n_kv, ctx, width, m, fault, y,
+                )?;
+            }
+            (
+                PACK_12,
+                None,
+                CachePlanes::Quant {
+                    fmt,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                },
+            ) => {
+                let k_w = fmt.k.row_code_words(HEAD_256).unwrap() as u32;
+                let k_s = fmt.k.row_scale_u16s(HEAD_256).unwrap() as u32;
+                let v_w = fmt.v.row_code_words(HEAD_256).unwrap() as u32;
+                let v_s = fmt.v.row_scale_u16s(HEAD_256).unwrap() as u32;
+                let prep = self
+                    .module
+                    .prepare_gqa_prefill_flash_256_p12_sel_quant(f16)?;
+                self.module.gqa_prefill_flash_256_p12_sel_quant(
+                    stream,
+                    &prep,
+                    q,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    list,
+                    n_sel,
+                    scale,
+                    n_kv,
+                    ctx,
+                    width,
+                    m,
+                    fmt.k.tag(),
+                    fmt.v.tag(),
+                    k_w,
+                    k_s,
+                    v_w,
+                    v_s,
+                    fault,
+                    y,
+                )?;
+            }
+            (
+                PACK_12,
+                Some(QueryNorm {
+                    gain,
+                    table,
+                    pos,
+                    eps,
+                }),
+                CachePlanes::Quant {
+                    fmt,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                },
+            ) => {
+                let k_w = fmt.k.row_code_words(HEAD_256).unwrap() as u32;
+                let k_s = fmt.k.row_scale_u16s(HEAD_256).unwrap() as u32;
+                let v_w = fmt.v.row_code_words(HEAD_256).unwrap() as u32;
+                let v_s = fmt.v.row_scale_u16s(HEAD_256).unwrap() as u32;
+                let prep = self
+                    .module
+                    .prepare_gqa_prefill_flash_256_p12_sel_gated_quant(f16)?;
+                self.module.gqa_prefill_flash_256_p12_sel_gated_quant(
+                    stream,
+                    &prep,
+                    q,
+                    gain,
+                    table,
+                    pos,
+                    eps,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    list,
+                    n_sel,
+                    scale,
+                    n_kv,
+                    ctx,
+                    width,
+                    m,
+                    fmt.k.tag(),
+                    fmt.v.tag(),
+                    k_w,
+                    k_s,
+                    v_w,
+                    v_s,
+                    fault,
+                    y,
+                )?;
+            }
+            (
+                PACK_8,
+                None,
+                CachePlanes::Quant {
+                    fmt,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                },
+            ) => {
+                let k_w = fmt.k.row_code_words(HEAD_256).unwrap() as u32;
+                let k_s = fmt.k.row_scale_u16s(HEAD_256).unwrap() as u32;
+                let v_w = fmt.v.row_code_words(HEAD_256).unwrap() as u32;
+                let v_s = fmt.v.row_scale_u16s(HEAD_256).unwrap() as u32;
+                let prep = self
+                    .module
+                    .prepare_gqa_prefill_flash_256_p8_sel_quant(f16)?;
+                self.module.gqa_prefill_flash_256_p8_sel_quant(
+                    stream,
+                    &prep,
+                    q,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    list,
+                    n_sel,
+                    scale,
+                    n_kv,
+                    ctx,
+                    width,
+                    m,
+                    fmt.k.tag(),
+                    fmt.v.tag(),
+                    k_w,
+                    k_s,
+                    v_w,
+                    v_s,
+                    fault,
+                    y,
+                )?;
+            }
+            (
+                PACK_8,
+                Some(QueryNorm {
+                    gain,
+                    table,
+                    pos,
+                    eps,
+                }),
+                CachePlanes::Quant {
+                    fmt,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                },
+            ) => {
+                let k_w = fmt.k.row_code_words(HEAD_256).unwrap() as u32;
+                let k_s = fmt.k.row_scale_u16s(HEAD_256).unwrap() as u32;
+                let v_w = fmt.v.row_code_words(HEAD_256).unwrap() as u32;
+                let v_s = fmt.v.row_scale_u16s(HEAD_256).unwrap() as u32;
+                let prep = self
+                    .module
+                    .prepare_gqa_prefill_flash_256_p8_sel_gated_quant(f16)?;
+                self.module.gqa_prefill_flash_256_p8_sel_gated_quant(
+                    stream,
+                    &prep,
+                    q,
+                    gain,
+                    table,
+                    pos,
+                    eps,
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    list,
+                    n_sel,
+                    scale,
+                    n_kv,
+                    ctx,
+                    width,
+                    m,
+                    fmt.k.tag(),
+                    fmt.v.tag(),
+                    k_w,
+                    k_s,
+                    v_w,
+                    v_s,
+                    fault,
+                    y,
                 )?;
             }
             _ => unreachable!("check_listed_256 admitted only PACK_8 and PACK_12"),
@@ -6171,6 +7273,260 @@ impl FlashGqaPrefill {
         )?;
         Ok(())
     }
+
+    /// [`FlashGqaPrefill::enqueue_q8`] generalized to arbitrary `(k_fmt, v_fmt)` `KvPair`.
+    pub fn enqueue_quant(
+        &self,
+        stream: &CudaStream,
+        args: GqaPrefillQ8Args<'_>,
+        fmt: KvPair,
+    ) -> Result<(), GpuError> {
+        let what = "flash_gqa_prefill::enqueue_quant";
+        let GqaPrefillQ8Args {
+            q,
+            kq,
+            kd,
+            vq,
+            vd,
+            n_keys,
+            scale,
+            n_head,
+            n_kv,
+            ctx,
+            t,
+            fault,
+            y,
+        } = args;
+        let _ = checked_packed(
+            what,
+            q,
+            CachePlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            },
+            n_keys,
+            &*y,
+            (n_head, n_kv, ctx, t),
+            (HEAD, KEY_TILE, GROUP),
+        )?;
+        if n_head != n_kv * GROUP {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "the kernel groups {GROUP} query heads per key head; got {n_head} over {n_kv}"
+                ),
+            ));
+        }
+        let k_w = fmt.k.row_code_words(HEAD).unwrap() as u32;
+        let k_s = fmt.k.row_scale_u16s(HEAD).unwrap() as u32;
+        let v_w = fmt.v.row_code_words(HEAD).unwrap() as u32;
+        let v_s = fmt.v.row_scale_u16s(HEAD).unwrap() as u32;
+        let grid = launch_u32(what, "grid", blocks_for(t, n_kv))?;
+        let n_kv = launch_u32(what, "n_kv", n_kv)?;
+        let ctx = launch_u32(what, "ctx", ctx)?;
+        let t = launch_u32(what, "t", t)?;
+        let prep = self
+            .module
+            .prepare_gqa_prefill_flash_quant(LaunchConfig1D::new(grid, THREADS_U32, 0))?;
+        self.module.gqa_prefill_flash_quant(
+            stream,
+            &prep,
+            q,
+            kq,
+            kd,
+            vq,
+            vd,
+            n_keys,
+            scale,
+            n_kv,
+            ctx,
+            t,
+            fmt.k.tag(),
+            fmt.v.tag(),
+            k_w,
+            k_s,
+            v_w,
+            v_s,
+            fault,
+            y,
+        )?;
+        Ok(())
+    }
+
+    /// [`FlashGqaPrefill::enqueue_g7_q8`] generalized to arbitrary `(k_fmt, v_fmt)` `KvPair`.
+    pub fn enqueue_g7_quant(
+        &self,
+        stream: &CudaStream,
+        args: GqaPrefillQ8Args<'_>,
+        fmt: KvPair,
+    ) -> Result<(), GpuError> {
+        let what = "flash_gqa_prefill::enqueue_g7_quant";
+        let GqaPrefillQ8Args {
+            q,
+            kq,
+            kd,
+            vq,
+            vd,
+            n_keys,
+            scale,
+            n_head,
+            n_kv,
+            ctx,
+            t,
+            fault,
+            y,
+        } = args;
+        let _ = checked_packed(
+            what,
+            q,
+            CachePlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            },
+            n_keys,
+            &*y,
+            (n_head, n_kv, ctx, t),
+            (HEAD, KEY_TILE, GROUP_7),
+        )?;
+        if n_head != n_kv * GROUP_7 {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "the kernel groups {GROUP_7} query heads per key head; got {n_head} over {n_kv}"
+                ),
+            ));
+        }
+        let k_w = fmt.k.row_code_words(HEAD).unwrap() as u32;
+        let k_s = fmt.k.row_scale_u16s(HEAD).unwrap() as u32;
+        let v_w = fmt.v.row_code_words(HEAD).unwrap() as u32;
+        let v_s = fmt.v.row_scale_u16s(HEAD).unwrap() as u32;
+        let grid = launch_u32(what, "grid", blocks_for(t, n_kv))?;
+        let n_kv = launch_u32(what, "n_kv", n_kv)?;
+        let ctx = launch_u32(what, "ctx", ctx)?;
+        let t = launch_u32(what, "t", t)?;
+        let prep = self
+            .module
+            .prepare_gqa_prefill_flash_g7_quant(LaunchConfig1D::new(
+                grid,
+                THREADS_U32,
+                DYN_BYTES_G7_U32,
+            ))?;
+        self.module.gqa_prefill_flash_g7_quant(
+            stream,
+            &prep,
+            q,
+            kq,
+            kd,
+            vq,
+            vd,
+            n_keys,
+            scale,
+            n_kv,
+            ctx,
+            t,
+            fmt.k.tag(),
+            fmt.v.tag(),
+            k_w,
+            k_s,
+            v_w,
+            v_s,
+            fault,
+            y,
+        )?;
+        Ok(())
+    }
+
+    /// [`FlashGqaPrefill::enqueue_256_q8`] generalized to arbitrary `(k_fmt, v_fmt)` `KvPair`.
+    pub fn enqueue_256_quant(
+        &self,
+        stream: &CudaStream,
+        args: GqaPrefillQ8Args<'_>,
+        fmt: KvPair,
+    ) -> Result<(), GpuError> {
+        let what = "flash_gqa_prefill::enqueue_256_quant";
+        let GqaPrefillQ8Args {
+            q,
+            kq,
+            kd,
+            vq,
+            vd,
+            n_keys,
+            scale,
+            n_head,
+            n_kv,
+            ctx,
+            t,
+            fault,
+            y,
+        } = args;
+        let _ = checked_packed(
+            what,
+            q,
+            CachePlanes::Quant {
+                fmt,
+                kq,
+                kd,
+                vq,
+                vd,
+            },
+            n_keys,
+            &*y,
+            (n_head, n_kv, ctx, t),
+            (HEAD_256, KEY_TILE, GROUP),
+        )?;
+        if n_head != n_kv * GROUP {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "the kernel groups {GROUP} query heads per key head; got {n_head} over {n_kv}"
+                ),
+            ));
+        }
+        let k_w = fmt.k.row_code_words(HEAD_256).unwrap() as u32;
+        let k_s = fmt.k.row_scale_u16s(HEAD_256).unwrap() as u32;
+        let v_w = fmt.v.row_code_words(HEAD_256).unwrap() as u32;
+        let v_s = fmt.v.row_scale_u16s(HEAD_256).unwrap() as u32;
+        let grid = launch_u32(what, "grid", blocks_for(t, n_kv))?;
+        let n_kv = launch_u32(what, "n_kv", n_kv)?;
+        let ctx = launch_u32(what, "ctx", ctx)?;
+        let t = launch_u32(what, "t", t)?;
+        let prep = self
+            .module
+            .prepare_gqa_prefill_flash_256_quant(LaunchConfig1D::new(
+                grid,
+                THREADS_256_U32,
+                DYN_BYTES_256_U32,
+            ))?;
+        self.module.gqa_prefill_flash_256_quant(
+            stream,
+            &prep,
+            q,
+            kq,
+            kd,
+            vq,
+            vd,
+            n_keys,
+            scale,
+            n_kv,
+            ctx,
+            t,
+            fmt.k.tag(),
+            fmt.v.tag(),
+            k_w,
+            k_s,
+            v_w,
+            v_s,
+            fault,
+            y,
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -6683,6 +8039,38 @@ mod tests {
                     qr,
                 ),
                 (CachePlanes::Q8 { .. }, None) => panic!("no ungated pack-of-four q8 entry"),
+                (
+                    CachePlanes::Quant {
+                        fmt,
+                        kq,
+                        kd,
+                        vq,
+                        vd,
+                    },
+                    Some(qr),
+                ) => k.enqueue_256_p4_gated_quant(
+                    s,
+                    GqaPrefillQ8Args {
+                        q,
+                        kq,
+                        kd,
+                        vq,
+                        vd,
+                        n_keys: c.n_keys,
+                        scale: 0.0625,
+                        n_head: G_HEAD,
+                        n_kv: G_KV,
+                        ctx: c.ctx,
+                        t: m,
+                        fault,
+                        y,
+                    },
+                    qr,
+                    fmt,
+                ),
+                (CachePlanes::Quant { .. }, None) => {
+                    panic!("no ungated pack-of-four quant entry")
+                }
             }
         }
     }

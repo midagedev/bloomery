@@ -67,13 +67,14 @@ bloomery-serve --recommend --json
 - **Run models larger than your VRAM (and RAM).** Routed MoE experts automatically tier across GPU, host RAM, and NVMe — while live adaptive residency promotes hot experts onto your GPU on the fly (`DeepSeek-V4.1-Flash` **68.8 tok/s**, `Qwen3.8-Flash-Next` **118.8 tok/s** on 1× RTX 5090 + RAM).
 - **Beat reference engines on whole-card models.** On RTX 5090, **Muse Glimmer 1.5** hits **260.8 tok/s** mean with DFlash-2 (**302.9** agentic / **288.1** code / **191.4** prose), **+9.4 %** faster than Meta's `muse-inference` (**238.5**), while Q4_K GGUF jumps to **231.3 tok/s** (**+42.7 %** vs 0.4.10); **Nemotron Cascade 3** hits **431.1 tok/s** plain (**+14.0 %** vs `llama.cpp` 378.3) and **387.8 tok/s** dense8 (**+15.7 %** vs `llama.cpp` 335.0); **Qwen4-35B-A3B** reaches **588 tok/s** drafted (**+40.9 %** prefill / **+19.7 %** decode vs `llama.cpp`).
 - **Load checkpoints as downloaded — zero conversion.** Open GGUF, NVIDIA NVFP4 / MXFP4 safetensors folders, and Apple MLX 4-bit folders directly in place. Vision projectors (`mmproj`) and speculative drafts are discovered automatically.
-- **Built for real coding agents & clean Korean.** Drop-in OpenAI/Anthropic HTTP APIs, persistent host-RAM prompt cache across turns, `--output-lang ko` decode-time script guard (`7/10 → 0/10` stray Hanja/kana leaks on `Qwen4-35B-A3B`), and pure-Rust CUDA (`cuda-oxide`) + Metal kernels with explicit trust tiers and zero silent corruption.
+- **Built for real coding agents & clean Korean.** Drop-in OpenAI/Anthropic HTTP APIs, persistent host-RAM prompt cache across turns, engine-wide Hadamard-rotated KV quantization (`-ctk`/`-ctv` `f16|q8_0|hq4_1|hq4|hq3`, shrinking 1M-token `Qwen4-35B-A3B` KV from **20.80 → 4.03 GB** `-80.6 %` and lifting `GLM-5.3-Flash` GPU experts by **+71–78**), `--output-lang ko` decode-time script guard (`7/10 → 0/10` stray Hanja/kana leaks on `Qwen4-35B-A3B`), and pure-Rust CUDA (`cuda-oxide`) + Metal kernels with explicit trust tiers and zero silent corruption.
 
 ---
 
 ## Status (0.4.11)
 
-**What's new in [v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11):**
+**What's new in [v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11) + `main`:**
+- **Engine-wide Hadamard-rotated KV cache quantization (`main`, RTX 5090):** Self-inverse randomized FWHT (`H_128`/`H_256`/`H_512`) + `--cache-type-k`/`-ctk` & `--cache-type-v`/`-ctv` (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`) across **Glimmer 1.5**, **Flint / K-EXAONE**, **Ergo**, **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash**, and **Qwen3 / 3.5 / 3.6 / 3.8 / Qwen4** (including QSA sparse + MTP38 + `--cache-ram`). On RTX 5090: `Qwen4-35B-A3B` 4×256K (1M) KV drops `20.80 → 8.05 GB` (`q8_0/hq4`, **374.6–397.6 tok/s**), `5.37 GB` (`hq4`, **−74.2 %**), `4.03 GB` (`hq3`, **−80.6 %**); `GLM-5.3-Flash` 128K gains **+71–78 GPU experts** (`25.6–26.5 → 26.6–28.2 tok/s` `hq4_1`/`hq3`); `DeepSeek-V4.1-Flash` holds **40.8 / 53.9 tok/s** (`hq4`) and **508.7 tok/s** prefill (`hq3`), all 4/4 exact recall ([details](docs/numbers.md#hadamard-rotated-kv-cache-quantization-rtx-5090-32-gb)).
 - **Muse Glimmer 1.5 30B DFlash-2 kernel fusion (RTX 5090 & DGX Spark):** Fused `gated_join_rms_bf16` (vectorized `F32x4`), `attn_out_gate_sigmoid_bf16`, row-major `nvfp4_w4a16_rm` / `q4k_w4a16_rm`, fused `gate_up_act_bf16`, group-split FP32-scale `q4k_w4a16`, and zero-`i2f` coalesced `q8_0_w8a16` (all 0 PTX spills) — lifting RTX 5090 NVFP4 mean from `242.0` to **260.8 tok/s** (**+7.8 %**, **+9.4 %** over `muse-inference` 238.5; agentic **302.9**), Q4_K + NVFP4 from `162.0` to **231.3 tok/s** (**+42.7 %**), Q4_K + Q8_0 GGUF from `145.1` to **222.0 tok/s** (**+53.0 %**), and DGX Spark GB10 NVFP4 DFlash-2 to **43.6 tok/s** mean (**53.8** code, **3.06×** plain).
 - **Nemotron Cascade 3 30B-A3B decode acceleration (bit-exact):** `mamba2_step` hoisted state loads + single-thread fence/ticket, 2-warp `q5_0`/`q8_0` GEMV, fused QKV trio/pair, fused residual-add / `relu_sqr` / `weighted_sum_add2`, Prequant column-0 reuse, and router-first concurrent branch fork — lifting RTX 5090 plain `Q4_K_M` from `376.0` to **431.1 tok/s** (**+14.7 %** vs 0.4.10, **+14.0 %** vs `llama.cpp` 378.3) and dense8 from `343.6` to **387.8 tok/s** (**+12.9 %** vs 0.4.10, **+15.7 %** vs `llama.cpp` 335.0), and DGX Spark GB10 dense8 to **64.1 tok/s** (**+2.4 %**, 100 % bit-exact).
 
@@ -114,6 +115,10 @@ Run `bloomery-serve --support` (or `bloomery-serve-metal --support`) to see ever
 ```sh
 # Concurrent multi-slot serving (auto-sizes up to 8 slots from free memory)
 bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL --parallel auto
+
+# Long-context / multi-slot Hadamard KV quantization (-ctk/-ctv: f16, q8_0, hq4_1, hq4, hq3)
+bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL --parallel 4 --slot-ctx 262144 -ctk q8_0 -ctv hq4
+bloomery-serve --hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL --ctx 131072 -ctk hq4
 
 # Decode-time Korean script guard (blocks stray Hanja/kana/Cyrillic; overridable per request)
 bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL --output-lang ko

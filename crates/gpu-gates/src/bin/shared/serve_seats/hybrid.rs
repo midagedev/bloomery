@@ -42,6 +42,7 @@ use bloomery_gpu_gates::vision_seat::{self, PleImage, TextFacts};
 use bloomery_levers::{DraftWord, HostCfg, Levers, ResidencyPick};
 use gguf::Split;
 use model::arch::Arch;
+use model::arch::kv_quant::{KvPair, KvSideFmt};
 use model::arch::place_hybrid::PlanInputs;
 use model::placement::ctx_ask::DEFAULT_SLOTS;
 use model::placement::workstation::TierBatchBytes;
@@ -117,6 +118,10 @@ pub trait Family: Sized + 'static {
     /// Whether the body has a prompt pass ([`Family::pass`]): the seat then takes
     /// `--prefill pass|steps`, which a family with none refuses by name.
     const PASS: bool = false;
+
+    /// Whether the body's full-attention layers support multi-tier quantized KV caches
+    /// (`--cache-type-k`/`-ctk`, `--cache-type-v`/`-ctv` over `attention_h128::Cache::new_with`).
+    const KV_QUANT: bool = false;
 
     /// The pass the plan at `ctx` holds on `place` and its open ([`Tiered::pass_plan`]'s
     /// `build` and `attempt`), or why it holds none; asked only of a family with
@@ -437,6 +442,18 @@ pub struct Flags<F: Family> {
     prefill: Option<Prefill>,
     pass: Option<(PlanInputs<F::H>, PassOpen<F>)>,
     vision: vision_seat::Flags,
+    cache_type_k: Option<String>,
+    cache_type_v: Option<String>,
+}
+
+impl<F: Family> Flags<F> {
+    fn kv_pair(&self) -> Result<KvPair, GateError> {
+        if !F::KV_QUANT {
+            return Ok(KvPair::F16);
+        }
+        KvPair::from_flags(self.cache_type_k.as_deref(), self.cache_type_v.as_deref())
+            .map_err(GateError::from)
+    }
 }
 
 impl<F: Family> Default for Flags<F> {
@@ -445,6 +462,8 @@ impl<F: Family> Default for Flags<F> {
             prefill: None,
             pass: None,
             vision: vision_seat::Flags::default(),
+            cache_type_k: None,
+            cache_type_v: None,
         }
     }
 }
@@ -627,6 +646,7 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         )
         .into());
     }
+    let full_kv = a.flags.kv_pair()?;
     let cfg = HybridCfg {
         place: a.plan,
         host: a.host,
@@ -635,7 +655,11 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         slots: a.slots,
         pages: a.room_pages,
         draft: mtp.is_some(),
+        full_kv,
     };
+    if !full_kv.is_f16() {
+        eprintln!("kv cache: full_layers={full_kv}");
+    }
     let loaded = match a.flags.pass.take() {
         Some((inputs, open)) => open_pass(file, (&inputs, open), &machine, (a.ctx, cfg), &mut log)?,
         None if a.ring => open_stepped_ring(file, &machine, (a.ctx, cfg), &mut log)?,
@@ -1146,6 +1170,18 @@ impl<F: Family> Tiered for Hybrid<F> {
         Ok(())
     }
 
+    fn configure_flags(
+        inputs: &mut PlanInputs<Self::H>,
+        flags: &Flags<F>,
+        group: usize,
+    ) -> Result<(), GateError> {
+        let kv = flags.kv_pair()?;
+        if !kv.is_f16() {
+            inputs.kv = inputs.kv.clone().with_full_kv(kv)?;
+        }
+        Self::configure(inputs, group)
+    }
+
     fn check_ctx(inputs: &PlanInputs<Self::H>, ctx: usize) -> Result<(), GateError> {
         F::check_ctx(inputs, ctx)
     }
@@ -1184,6 +1220,31 @@ impl<F: Family> Tiered for Hybrid<F> {
         // A family that keeps a prompt cache takes `--cache-ram`, the common parser's to hold.
         if F::CACHE_FORMAT.is_some() && tiered::takes_cache_ram(flag) {
             return Ok(true);
+        }
+        if F::KV_QUANT {
+            match flag {
+                "--cache-type-k" | "-ctk" => {
+                    KvSideFmt::parse(value).ok_or_else(|| {
+                        format!(
+                            "--cache-type-k takes {}, not {value:?}",
+                            KvSideFmt::VALID_WORDS
+                        )
+                    })?;
+                    out.cache_type_k = Some(value.to_owned());
+                    return Ok(true);
+                }
+                "--cache-type-v" | "-ctv" => {
+                    KvSideFmt::parse(value).ok_or_else(|| {
+                        format!(
+                            "--cache-type-v takes {}, not {value:?}",
+                            KvSideFmt::VALID_WORDS
+                        )
+                    })?;
+                    out.cache_type_v = Some(value.to_owned());
+                    return Ok(true);
+                }
+                _ => {}
+            }
         }
         if flag != "--prefill" {
             // The image flags are llama-server's, each with a value: the shared parser hands a

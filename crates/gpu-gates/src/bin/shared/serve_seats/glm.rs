@@ -251,7 +251,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use app::arch::glm5next::{GlmCfg, open_nextn_slots, open_resident_slots};
+use app::arch::glm5next::{GlmCfg, open_nextn_slots_kv, open_resident_slots_kv};
 use app::mtp::{MtpBody, open_draft};
 use app::{OpenLog, RowsLog, Session, SessionError};
 use bloomery_gpu::checkpoint::saved::SaveLane;
@@ -289,6 +289,7 @@ use bloomery_levers::{
 };
 use gguf::Split;
 use model::arch::glm5next::place::{KdaLanes, NextnInputs, PROMPT_GROUP, PlaceError, PlanInputs};
+use model::arch::kv_quant::KvSideFmt;
 use model::placement::churn::ChurnPool;
 use model::placement::ctx_ask::{DEFAULT_SLOTS, Probe, Rule};
 use model::placement::slots::{SplitError, split_ctx};
@@ -325,6 +326,7 @@ const WHAT: &str = "bloomery-serve-glm";
 const USAGE: &str = "usage: bloomery-serve [--model glm] [--host H] [--port P] \
                      [--place a|gate|bp|<stage>[+<tier>…]] \
                      [--ctx C] [--alias NAME] [--cache-ram MIB] [--slot-save-path DIR] [--no-keep-cache] \
+                     [--cache-type-k|-ctk f16|q8_0|hq4_1|hq4|hq3] [--cache-type-v|-ctv f16|q8_0|hq4_1|hq4|hq3] \
                      [--chat-template-file PATH] [--prefill batch|steps] [--parallel N|auto] \
                      [--slot-ctx S] [--queue-depth Q] [--plan] [--mmproj FILE | --no-mmproj] \
                      [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
@@ -758,6 +760,8 @@ pub(crate) struct Args {
     /// The cache flags ([`serve::cachepolicy::CachePolicy`]): `--cache-ram` is the prompt cache's
     /// budget (`Args::cache_ram`), `--cache-ttl` the slots' expiry (`bind::HoldsCache::cache_ttl`).
     cache: serve::cachepolicy::CachePolicy,
+    /// Trunk MLA latent cache format (`--cache-type-k`/`-ctk`, `--cache-type-v`/`-ctv`).
+    latent_kv: KvSideFmt,
 }
 
 impl HoldsCache for Args {
@@ -785,7 +789,10 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         vision: vision_seat::Flags::default(),
         api_keys: serve::flag::ApiKeys::default(),
         script_filter: None,
+        latent_kv: KvSideFmt::F16,
     };
+    let mut cache_type_k: Option<String> = None;
+    let mut cache_type_v: Option<String> = None;
     let mut slots = SlotFlags::default();
     let mut script = serve::flag::ScriptFlags::default();
     let mut it = args.iter().map(|s| s.as_str());
@@ -831,11 +838,14 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
                 a.prefill = PrefillMode::from_name(v)
                     .ok_or_else(|| format!("--prefill is batch or steps, not {v}"))?;
             }
+            "--cache-type-k" | "-ctk" => cache_type_k = Some(v.to_owned()),
+            "--cache-type-v" | "-ctv" => cache_type_v = Some(v.to_owned()),
             f if slots.take(f, v)? => {}
             other => return Err(format!("unknown argument {other:?}: {USAGE}").into()),
         }
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
+    a.latent_kv = KvSideFmt::from_mla_flags(cache_type_k.as_deref(), cache_type_v.as_deref())?;
     a.script_filter = script.finish()?;
     a.cache.hold_keep(a.slot_save_path.is_some())?;
     // The seat keeps a prompt cache: `--cache-ram` is its budget; the other cache flags are held
@@ -964,7 +974,11 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // and arena are the card's `draft` class and whose host experts the
     // load's host set holds beside the plan's.
     let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let inputs = PlanInputs::read(&split)?;
+    let mut inputs = PlanInputs::read(&split)?;
+    if a.latent_kv != KvSideFmt::F16 {
+        inputs.kv = inputs.kv.with_latent_kv(a.latent_kv);
+        eprintln!("kv cache: latent_layers={}", a.latent_kv);
+    }
     // `--mmproj`'s encoder file, held against the text model's embedding width and vocabulary
     // before anything is planned; each placement the plans below ask about seats its own tower.
     // A refusal of the file is read here, by name: inside the offer's plan it would read as the
@@ -1192,6 +1206,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         width,
         embedding: side_seat.as_ref().and_then(|s| s.reserve),
         vision,
+        latent_kv: a.latent_kv,
     };
     let engine = SeatEngine::spawn(
         move || Glm::open(open),
@@ -1279,6 +1294,8 @@ struct SeatArgs {
     vision: Option<Opened>,
     /// The side model's reserve on the stage card, which the plan counted.
     embedding: Option<u64>,
+    /// Trunk MLA latent cache format (`--cache-type-k` / `-ctk`).
+    latent_kv: KvSideFmt,
 }
 
 /// The GLM session on the engine thread: the session over the model, the
@@ -1368,8 +1385,10 @@ impl Glm {
         let planned = || format!("{WHAT}: the open planned nothing");
         // Every load serves the seat's slots, the plan counting each.
         let mut s = match &a.draft_off {
-            None => open_nextn_slots(file, args, a.residency, a.slots, &mut log)?,
-            Some(_) => open_resident_slots(file, args, a.residency, a.slots, &mut log)?,
+            None => open_nextn_slots_kv(file, args, a.residency, a.slots, a.latent_kv, &mut log)?,
+            Some(_) => {
+                open_resident_slots_kv(file, args, a.residency, a.slots, a.latent_kv, &mut log)?
+            }
         }
         .ok_or_else(planned)?;
         let residency = a.residency != Residency::Off;

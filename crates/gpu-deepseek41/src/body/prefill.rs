@@ -1851,13 +1851,14 @@ impl Body {
         let dims = ImageDims::of(hp, &self.planner, CHUNK, row_bytes);
         let (window, yarn) = rope_specs(hp)?;
         let image = StepImage::new(ImageLayout::new(dims)?, &window, &yarn)?;
-        let mut attn = AttnChain::with_rows(
+        let mut attn = AttnChain::with_rows_kv(
             gpu,
             hp,
             self.layers.clone(),
             image.layout(),
             &self.planner,
             CHUNKS_MAX * sets,
+            self.levers.comp_kv,
         )?;
         if attn.top_k() != self.attn.top_k() {
             attn.set_top_k(gpu, self.attn.top_k())?;
@@ -3455,6 +3456,7 @@ mod tests {
             residency: Residency::Off,
             hoststream: false,
             route: bloomery_gpu::route_dial::RouteDials::OFF,
+            comp_kv: model::arch::kv_quant::KvSideFmt::F16,
         }
     }
 

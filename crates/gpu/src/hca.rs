@@ -63,6 +63,7 @@ use cuda_device::{
     DisjointSlice, DynamicSharedArray, SharedArray, kernel, launch_bounds, launch_contract, thread,
 };
 use cuda_host::cuda_module;
+use model::arch::kv_quant::KvSideFmt;
 use std::sync::Arc;
 
 /// A latent row's width: the query head, and a key's K and V at once. The
@@ -161,7 +162,8 @@ macro_rules! segment_pass {
         fault: $fault:ident,
         source: |$window:ident, $src:ident| $kvw:expr,
         key_rows: |$t:ident, $key:ident| window: $win_row:expr, comp: $comp_row:expr,
-        check: |$ckey:ident| $check:block $(,)?
+        check: |$ckey:ident| $check:block $(,
+        comp_fmt: $comp_fmt:ident)? $(,)?
     ) => {{
         // Per head, the tile's scaled logits and then its weights.
         static mut KLOG: SharedArray<f32, MMA_TILE> = SharedArray::UNINIT;
@@ -274,6 +276,7 @@ macro_rules! segment_pass {
             tid: tid,
             part_v: $part_v,
             part_ms: $part_ms,
+            $(comp_quant: ($window, $comp, $comp_fmt),)?
         }
     }};
 }
@@ -662,6 +665,306 @@ mod attn_kernels {
         }
     }
 
+    /// Quantized twin of `ds41_attn_seg`: window segments stay FP16 while compressed segments
+    /// (`!window`) dequantize packed `[codes | scales]` rows of width `comp_cols` u16 in format
+    /// `comp_fmt` (with in-register warp FWHT-512 when rotated) straight into the MMA key tile.
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        dynamic_shared = 49920,
+        requires = (
+            vis.len() >= 2 * tokens,
+            q.len() >= tokens * n_heads * 512,
+            win.len() >= win_rows * 512,
+            comp.len() >= comp_rows * comp_cols,
+            part_v.len() >= tokens * n_heads * segs * 512,
+            part_ms.len() >= tokens * n_heads * segs * 2
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a kernel entry takes its launch arguments as the device ABI does"
+    )]
+    pub fn ds41_attn_seg_quant(
+        q: &[f32],
+        win: &[u16],
+        comp: &[u16],
+        vis: &[u32],
+        scale: f32,
+        tokens: u32,
+        n_heads: u32,
+        win_rows: u32,
+        comp_rows: u32,
+        comp_cols: u32,
+        comp_fmt: u32,
+        segs_w: u32,
+        segs: u32,
+        mut part_v: DisjointSlice<f32>,
+        mut part_ms: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        let _ = comp_cols;
+        segment_pass! {
+            q: q,
+            win: win,
+            comp: comp,
+            vis: vis,
+            scale: scale,
+            tokens: tokens,
+            n_heads: n_heads,
+            win_rows: win_rows,
+            comp_rows: comp_rows,
+            comp_keys: comp_rows as usize,
+            segs_w: segs_w,
+            segs: segs,
+            part_v: part_v,
+            part_ms: part_ms,
+            fault: fault,
+            source: |window, src| src.as_ptr().cast::<u32>(),
+            key_rows: |t, key| window: key, comp: key,
+            check: |_key| {},
+            comp_fmt: comp_fmt,
+        }
+    }
+
+    /// Quantized twin of `ds41_attn_seg_sel`.
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        dynamic_shared = 49920,
+        requires = (
+            vis.len() >= 2 * tokens,
+            q.len() >= tokens * n_heads * 512,
+            win.len() >= win_rows * 512,
+            comp.len() >= comp_rows * comp_cols,
+            comp_rows >= 1,
+            sel.len() >= tokens * sel_stride,
+            part_v.len() >= tokens * n_heads * segs * 512,
+            part_ms.len() >= tokens * n_heads * segs * 2
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a kernel entry takes its launch arguments as the device ABI does"
+    )]
+    pub fn ds41_attn_seg_sel_quant(
+        q: &[f32],
+        win: &[u16],
+        comp: &[u16],
+        sel: &[u32],
+        vis: &[u32],
+        scale: f32,
+        tokens: u32,
+        n_heads: u32,
+        win_rows: u32,
+        comp_rows: u32,
+        comp_cols: u32,
+        comp_fmt: u32,
+        sel_stride: u32,
+        segs_w: u32,
+        segs: u32,
+        mut part_v: DisjointSlice<f32>,
+        mut part_ms: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        let _ = comp_cols;
+        segment_pass! {
+            q: q,
+            win: win,
+            comp: comp,
+            vis: vis,
+            scale: scale,
+            tokens: tokens,
+            n_heads: n_heads,
+            win_rows: win_rows,
+            comp_rows: comp_rows,
+            comp_keys: sel_stride as usize,
+            segs_w: segs_w,
+            segs: segs,
+            part_v: part_v,
+            part_ms: part_ms,
+            fault: fault,
+            source: |window, src| src.as_ptr().cast::<u32>(),
+            key_rows: |t, key| window: key, comp: {
+                // SAFETY: t < tokens and key < min(count, sel_stride) put the load inside sel.
+                let r = unsafe { *sel.get_unchecked(t * sel_stride as usize + key) } as usize;
+                if r < comp_rows as usize { r } else { 0 }
+            },
+            check: |key| {
+                // SAFETY: as `comp`'s load, for the same (t, key).
+                let r = unsafe { *sel.get_unchecked(t * sel_stride as usize + key) };
+                if r >= comp_rows {
+                    fault.raise(FaultSite::AttnSel);
+                }
+            },
+            comp_fmt: comp_fmt,
+        }
+    }
+
+    /// Quantized twin of `ds41_attn_seg_stage`.
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        dynamic_shared = 49920,
+        requires = (
+            vis.len() >= 2 * tokens,
+            q.len() >= tokens * n_heads * 512,
+            win.len() >= win_rows * 512,
+            win_rows >= 1,
+            stage.len() >= tokens * 512,
+            base.len() >= 1,
+            comp.len() >= comp_rows * comp_cols,
+            part_v.len() >= tokens * n_heads * segs * 512,
+            part_ms.len() >= tokens * n_heads * segs * 2
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a kernel entry takes its launch arguments as the device ABI does"
+    )]
+    pub fn ds41_attn_seg_stage_quant(
+        q: &[f32],
+        win: &[u16],
+        stage: &[u16],
+        base: &[u32],
+        comp: &[u16],
+        vis: &[u32],
+        scale: f32,
+        tokens: u32,
+        n_heads: u32,
+        win_rows: u32,
+        comp_rows: u32,
+        comp_cols: u32,
+        comp_fmt: u32,
+        segs_w: u32,
+        segs: u32,
+        mut part_v: DisjointSlice<f32>,
+        mut part_ms: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        let _ = comp_cols;
+        // SAFETY: base.len() >= 1 (launch contract).
+        let b = unsafe { *base.get_unchecked(0) };
+        segment_pass! {
+            q: q,
+            win: win,
+            comp: comp,
+            vis: vis,
+            scale: scale,
+            tokens: tokens,
+            n_heads: n_heads,
+            win_rows: win_rows,
+            comp_rows: comp_rows,
+            comp_keys: comp_rows as usize,
+            segs_w: segs_w,
+            segs: segs,
+            part_v: part_v,
+            part_ms: part_ms,
+            fault: fault,
+            source: |window, src| if window {
+                RingStage::split(src, stage, win_rows)
+            } else {
+                RingStage::whole(src)
+            },
+            key_rows: |t, key| window: window_row(b, t, key, win_rows), comp: key,
+            check: |_key| {},
+            comp_fmt: comp_fmt,
+        }
+    }
+
+    /// Quantized twin of `ds41_attn_seg_sel_stage`.
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        dynamic_shared = 49920,
+        requires = (
+            vis.len() >= 2 * tokens,
+            q.len() >= tokens * n_heads * 512,
+            win.len() >= win_rows * 512,
+            win_rows >= 1,
+            stage.len() >= tokens * 512,
+            base.len() >= 1,
+            comp.len() >= comp_rows * comp_cols,
+            comp_rows >= 1,
+            sel.len() >= tokens * sel_stride,
+            part_v.len() >= tokens * n_heads * segs * 512,
+            part_ms.len() >= tokens * n_heads * segs * 2
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a kernel entry takes its launch arguments as the device ABI does"
+    )]
+    pub fn ds41_attn_seg_sel_stage_quant(
+        q: &[f32],
+        win: &[u16],
+        stage: &[u16],
+        base: &[u32],
+        comp: &[u16],
+        sel: &[u32],
+        vis: &[u32],
+        scale: f32,
+        tokens: u32,
+        n_heads: u32,
+        win_rows: u32,
+        comp_rows: u32,
+        comp_cols: u32,
+        comp_fmt: u32,
+        sel_stride: u32,
+        segs_w: u32,
+        segs: u32,
+        mut part_v: DisjointSlice<f32>,
+        mut part_ms: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        let _ = comp_cols;
+        // SAFETY: base.len() >= 1 (launch contract).
+        let b = unsafe { *base.get_unchecked(0) };
+        segment_pass! {
+            q: q,
+            win: win,
+            comp: comp,
+            vis: vis,
+            scale: scale,
+            tokens: tokens,
+            n_heads: n_heads,
+            win_rows: win_rows,
+            comp_rows: comp_rows,
+            comp_keys: sel_stride as usize,
+            segs_w: segs_w,
+            segs: segs,
+            part_v: part_v,
+            part_ms: part_ms,
+            fault: fault,
+            source: |window, src| if window {
+                RingStage::split(src, stage, win_rows)
+            } else {
+                RingStage::whole(src)
+            },
+            key_rows: |t, key| window: window_row(b, t, key, win_rows), comp: {
+                // SAFETY: t < tokens and key < min(count, sel_stride) put the load inside sel.
+                let r = unsafe { *sel.get_unchecked(t * sel_stride as usize + key) } as usize;
+                if r < comp_rows as usize { r } else { 0 }
+            },
+            check: |key| {
+                // SAFETY: as `comp`'s load, for the same (t, key).
+                let r = unsafe { *sel.get_unchecked(t * sel_stride as usize + key) };
+                if r >= comp_rows {
+                    fault.raise(FaultSite::AttnSel);
+                }
+            },
+            comp_fmt: comp_fmt,
+        }
+    }
+
     /// The merge: one block per query row, one thread per latent dim,
     /// folding the row's segments by [`online_fold`] in ascending order —
     /// the window's, then the compressed rows' — and then the head's sink
@@ -879,6 +1182,8 @@ struct Segments<'a> {
     heads: u32,
     win_rows: u32,
     comp_rows: u32,
+    comp_cols: u32,
+    comp_fmt: KvSideFmt,
     segs_w: u32,
     segs: u32,
     fault: FaultSink,
@@ -902,7 +1207,18 @@ impl AttnKernels {
     /// visible count and any selection. Asynchronous, allocation-free,
     /// capturable.
     pub fn enqueue(&self, stream: &CudaStream, a: AttnArgs<'_>) -> Result<(), GpuError> {
-        self.enqueue_with(stream, a, None)
+        self.enqueue_with(stream, a, None, KvSideFmt::F16)
+    }
+
+    /// [`AttnKernels::enqueue`] with compressed/latent rows stored in `comp_fmt` (`f16`, `q8_0`,
+    /// `hq4_1`, `hq4`, or `hq3`); window rows stay lossless FP16.
+    pub fn enqueue_fmt(
+        &self,
+        stream: &CudaStream,
+        a: AttnArgs<'_>,
+        comp_fmt: KvSideFmt,
+    ) -> Result<(), GpuError> {
+        self.enqueue_with(stream, a, None, comp_fmt)
     }
 
     /// Enqueue the attention of a batch whose own rows are `staged` and not
@@ -921,7 +1237,18 @@ impl AttnKernels {
         a: AttnArgs<'_>,
         staged: Staged<'_>,
     ) -> Result<(), GpuError> {
-        self.enqueue_with(stream, a, Some(staged))
+        self.enqueue_with(stream, a, Some(staged), KvSideFmt::F16)
+    }
+
+    /// [`AttnKernels::enqueue_staged`] with compressed/latent rows stored in `comp_fmt`.
+    pub fn enqueue_staged_fmt(
+        &self,
+        stream: &CudaStream,
+        a: AttnArgs<'_>,
+        staged: Staged<'_>,
+        comp_fmt: KvSideFmt,
+    ) -> Result<(), GpuError> {
+        self.enqueue_with(stream, a, Some(staged), comp_fmt)
     }
 
     /// Commit a staged batch of `tokens` rows to its ring: the last `min(tokens,
@@ -989,6 +1316,7 @@ impl AttnKernels {
         stream: &CudaStream,
         a: AttnArgs<'_>,
         staged: Option<Staged<'_>>,
+        comp_fmt: KvSideFmt,
     ) -> Result<(), GpuError> {
         let what = if staged.is_some() {
             "ds41 AttnKernels::enqueue_staged"
@@ -1018,15 +1346,22 @@ impl AttnKernels {
             )));
         }
         let comp_rows = compressed.map_or(0, DeviceTensor::rows);
-        for (name, cols) in [
-            ("window", Some(window.cols())),
-            ("compressed", compressed.map(DeviceTensor::cols)),
-            ("staging", staged.map(|s| s.rows.cols())),
+        let want_comp_cols = comp_fmt
+            .packed_row_u16s(LATENT)
+            .ok_or_else(|| shape(format!("unsupported latent format {comp_fmt}")))?;
+        for (name, cols, want) in [
+            ("window", Some(window.cols()), LATENT),
+            (
+                "compressed",
+                compressed.map(DeviceTensor::cols),
+                want_comp_cols,
+            ),
+            ("staging", staged.map(|s| s.rows.cols()), LATENT),
         ] {
             if let Some(c) = cols
-                && c != LATENT
+                && c != want
             {
-                return Err(shape(format!("{name} rows are {c} wide, want {LATENT}")));
+                return Err(shape(format!("{name} rows are {c} wide, want {want}")));
             }
         }
         if let Some(s) = staged {
@@ -1086,6 +1421,11 @@ impl AttnKernels {
         // A layer without a stream has no compressed segments: the kernel
         // never reads that source, so the window stands in for its buffer.
         let comp = compressed.unwrap_or(window);
+        let eff_fmt = if compressed.is_some() {
+            comp_fmt
+        } else {
+            KvSideFmt::F16
+        };
         let seg_grid = launch_u32(what, "segment grid", q_rows / MMA_ROWS * segs)?;
         let merge_grid = launch_u32(what, "merge grid", q_rows)?;
         let selected = match selected {
@@ -1103,6 +1443,8 @@ impl AttnKernels {
             heads: launch_u32(what, "heads", heads)?,
             win_rows: launch_u32(what, "window rows", window.rows())?,
             comp_rows: launch_u32(what, "compressed rows", comp_rows)?,
+            comp_cols: launch_u32(what, "compressed cols", want_comp_cols)?,
+            comp_fmt: eff_fmt,
             segs_w: launch_u32(what, "window segments", segs_w)?,
             segs: launch_u32(what, "segments", segs)?,
             fault,
@@ -1131,6 +1473,112 @@ impl AttnKernels {
         staged: Option<Staged<'_>>,
     ) -> Result<(), GpuError> {
         let m = &self.module;
+        if g.comp_fmt != KvSideFmt::F16 {
+            let tag = g.comp_fmt.tag();
+            match (selected, staged) {
+                (None, None) => {
+                    let prep = m.prepare_ds41_attn_seg_quant(g.config)?;
+                    m.ds41_attn_seg_quant(
+                        stream,
+                        &prep,
+                        g.q,
+                        g.win,
+                        g.comp,
+                        g.vis,
+                        g.scale,
+                        g.tokens,
+                        g.heads,
+                        g.win_rows,
+                        g.comp_rows,
+                        g.comp_cols,
+                        tag,
+                        g.segs_w,
+                        g.segs,
+                        part_v,
+                        part_ms,
+                        g.fault,
+                    )?;
+                }
+                (Some((stride, s)), None) => {
+                    let prep = m.prepare_ds41_attn_seg_sel_quant(g.config)?;
+                    m.ds41_attn_seg_sel_quant(
+                        stream,
+                        &prep,
+                        g.q,
+                        g.win,
+                        g.comp,
+                        s.rows,
+                        g.vis,
+                        g.scale,
+                        g.tokens,
+                        g.heads,
+                        g.win_rows,
+                        g.comp_rows,
+                        g.comp_cols,
+                        tag,
+                        stride,
+                        g.segs_w,
+                        g.segs,
+                        part_v,
+                        part_ms,
+                        g.fault,
+                    )?;
+                }
+                (None, Some(st)) => {
+                    let prep = m.prepare_ds41_attn_seg_stage_quant(g.config)?;
+                    m.ds41_attn_seg_stage_quant(
+                        stream,
+                        &prep,
+                        g.q,
+                        g.win,
+                        st.rows.buf(),
+                        st.base,
+                        g.comp,
+                        g.vis,
+                        g.scale,
+                        g.tokens,
+                        g.heads,
+                        g.win_rows,
+                        g.comp_rows,
+                        g.comp_cols,
+                        tag,
+                        g.segs_w,
+                        g.segs,
+                        part_v,
+                        part_ms,
+                        g.fault,
+                    )?;
+                }
+                (Some((stride, s)), Some(st)) => {
+                    let prep = m.prepare_ds41_attn_seg_sel_stage_quant(g.config)?;
+                    m.ds41_attn_seg_sel_stage_quant(
+                        stream,
+                        &prep,
+                        g.q,
+                        g.win,
+                        st.rows.buf(),
+                        st.base,
+                        g.comp,
+                        s.rows,
+                        g.vis,
+                        g.scale,
+                        g.tokens,
+                        g.heads,
+                        g.win_rows,
+                        g.comp_rows,
+                        g.comp_cols,
+                        tag,
+                        stride,
+                        g.segs_w,
+                        g.segs,
+                        part_v,
+                        part_ms,
+                        g.fault,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         match (selected, staged) {
             (None, None) => {
                 let prep = m.prepare_ds41_attn_seg(g.config)?;

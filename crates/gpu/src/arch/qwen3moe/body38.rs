@@ -708,11 +708,14 @@ pub fn checkpoint_budget38(gdn: usize, qsa: usize, ctx: u64) -> Result<u64, GpuE
 /// key ring is a checkpoint store, [`checkpoint_bytes`]).
 #[must_use]
 pub const fn seq_positional_bytes(qsa: usize, positions: usize, kv: KvQ8) -> u64 {
+    let pair = kv.pair();
+    let kb = pair.k.row_bytes(geo::HEAD as u64).unwrap();
+    let vb = pair.v.row_bytes(geo::HEAD as u64).unwrap();
     qsa as u64
-        * runtime::stores::selecting_rows_bytes(
+        * runtime::stores::selecting_rows_bytes_pair(
             geo::N_KV,
-            geo::HEAD,
-            matches!(kv, KvQ8::Q8),
+            kb,
+            vb,
             geo::IDX_DIM,
             geo::POOL,
             positions,
@@ -720,10 +723,12 @@ pub const fn seq_positional_bytes(qsa: usize, positions: usize, kv: KvQ8) -> u64
 }
 
 /// One attention store's K and V rows of `positions` positions in the cache
-/// format `kv` (`runtime::stores::kv_plane_bytes`).
+/// format `kv` (`runtime::stores::kv_plane_bytes_pair`).
 const fn kv_rows_bytes(positions: usize, kv: KvQ8) -> u64 {
-    let q8 = matches!(kv, KvQ8::Q8);
-    runtime::stores::kv_plane_bytes(geo::N_KV, geo::HEAD, q8, positions as u64)
+    let pair = kv.pair();
+    let kb = pair.k.row_bytes(geo::HEAD as u64).unwrap();
+    let vb = pair.v.row_bytes(geo::HEAD as u64).unwrap();
+    runtime::stores::kv_plane_bytes_pair(geo::N_KV, kb, vb, positions as u64)
 }
 
 /// How a prompt runs: captured steps, one a position — the decode step's
@@ -2227,7 +2232,7 @@ impl Body38 {
         // keys may still back (the draft's stores give way to them). With
         // the planes on the card alone (`off`) the plan counts their whole
         // context, and holding for it would leave the draft no page.
-        let kv = KvQ8::of(inputs.kv.is_q8());
+        let kv = KvQ8::from_pair(inputs.kv.kv_pair());
         let stage = plan.machine.cards.first();
         let kv_levers = KvLevers {
             word: plan.kv_host,
@@ -3306,14 +3311,17 @@ impl Body38 {
                                 .into_iter()
                                 .flat_map(|w| [w as u16, (w >> 16) as u16])
                                 .collect();
-                            halves.extend(scales.to_host_vec(stream)?);
+                            if !scales.is_empty() {
+                                halves.extend(scales.to_host_vec(stream)?);
+                            }
                             Ok::<_, GpuError>(halves)
                         };
                         let (k, v) = match &**kv {
                             KvPlanes::F16 { k, v } => {
                                 (k.to_host_vec(stream)?, v.to_host_vec(stream)?)
                             }
-                            KvPlanes::Q8 { kq, kd, vq, vd } => (q8(kq, kd)?, q8(vq, vd)?),
+                            KvPlanes::Q8 { kq, kd, vq, vd }
+                            | KvPlanes::Quant { kq, kd, vq, vd, .. } => (q8(kq, kd)?, q8(vq, vd)?),
                         };
                         Store38Host::Qsa {
                             k,
@@ -3346,12 +3354,16 @@ impl Body38 {
                         fill(k)?;
                         fill(v)?;
                     }
-                    KvPlanes::Q8 { kq, kd, vq, vd } => {
+                    KvPlanes::Q8 { kq, kd, vq, vd } | KvPlanes::Quant { kq, kd, vq, vd, .. } => {
                         for codes in [kq, vq] {
                             codes.copy_from_host(stream, &vec![word; codes.len()])?;
                         }
-                        fill(kd)?;
-                        fill(vd)?;
+                        if !kd.is_empty() {
+                            fill(kd)?;
+                        }
+                        if !vd.is_empty() {
+                            fill(vd)?;
+                        }
                     }
                 }
                 fill(ring)?;

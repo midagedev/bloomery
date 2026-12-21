@@ -47,6 +47,7 @@ use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
 use cuda_host::cuda_module;
+use model::arch::kv_quant::KvSideFmt;
 use std::sync::Arc;
 
 use crate::rope_table::rope_pair_rn;
@@ -425,6 +426,66 @@ unsafe fn finish_row(
     }
 }
 
+/// Quantized twin of [`finish_row`]: computes the exact same normalized pre-rope row and
+/// tail-roped row `n`, then stages `n` into `smem[0..512]` and invokes
+/// [`crate::kv_quant_mla512::write_latent_row_128t_from_smem`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
+)]
+#[inline(always)]
+unsafe fn finish_row_quant(
+    y: [f32; PER_THREAD],
+    ws: *mut f32,
+    smem: *mut f32,
+    gain: &[f32],
+    cs: &[f32],
+    eps: f32,
+    n_dims: usize,
+    fmt: u32,
+    g: usize,
+    t: usize,
+    row: usize,
+    out: RowOut<'_, '_, '_>,
+    fault: FaultSink,
+) {
+    // SAFETY: forwarded from this fn's contract.
+    let scale = unsafe { norm_scale(y, ws, t, eps, fault) };
+    let v = PER_THREAD * t;
+    // SAFETY: v + 4 <= WIDTH <= gain.len().
+    let gw = unsafe { load4(gain, v) };
+    let mut n = [
+        mul_rn_f32(mul_rn_f32(scale, gw[0]), y[0]),
+        mul_rn_f32(mul_rn_f32(scale, gw[1]), y[1]),
+        mul_rn_f32(mul_rn_f32(scale, gw[2]), y[2]),
+        mul_rn_f32(mul_rn_f32(scale, gw[3]), y[3]),
+    ];
+    // SAFETY: g*WIDTH + v + 4 <= (g + 1)*WIDTH <= pre.len().
+    unsafe { store4(out.pre, g * WIDTH + v, n) };
+    let tail0 = WIDTH - n_dims;
+    if v >= tail0 {
+        // SAFETY: v - tail0 + 4 <= n_dims <= cs.len() - g*n_dims.
+        let c = unsafe { load4(cs, g * n_dims + v - tail0) };
+        let (a0, a1) = rope_pair_rn(n[0], n[1], c[0], c[1]);
+        let (a2, a3) = rope_pair_rn(n[2], n[3], c[2], c[3]);
+        n = [a0, a1, a2, a3];
+    }
+    // SAFETY: v + 4 <= 512, smem holds 512 f32 for this block.
+    unsafe {
+        *smem.add(v) = n[0];
+        *smem.add(v + 1) = n[1];
+        *smem.add(v + 2) = n[2];
+        *smem.add(v + 3) = n[3];
+    }
+    thread::sync_threads();
+    // SAFETY: all 128 threads published smem[0..512] above; row < rows and cache holds packed rows.
+    unsafe {
+        crate::kv_quant_mla512::write_latent_row_128t_from_smem(
+            fmt, t, row, out.cache, smem, fault,
+        );
+    }
+}
+
 // ---------------------------------------------------------------- kernels
 
 #[cuda_module]
@@ -687,6 +748,267 @@ mod comp_kernels {
             finish_row(y, ws, gain, cs, eps, n_dims as usize, g, t, row, out, fault);
         }
     }
+
+    /// Quantized twin of `ds41_comp_pool`: writes packed `[codes | scales]` rows of `row_u16s`
+    /// elements in format `fmt`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            step.len() >= 2 + max_groups + max_groups * ratio + 2 * ratio,
+            kv.len() >= m * 512,
+            score.len() >= m * 512,
+            gain.len() >= 512,
+            cs.len() >= max_groups * n_dims,
+            ring_kv.len() >= ratio * 512,
+            ring_score.len() >= ratio * 512,
+            pre.len() >= max_groups * 512,
+            cache.len() >= rows * row_u16s
+        )
+    )]
+    pub fn ds41_comp_pool_quant(
+        step: &[u32],
+        kv: &[f32],
+        score: &[f32],
+        gain: &[f32],
+        cs: &[f32],
+        eps: f32,
+        ratio: u32,
+        max_groups: u32,
+        m: u32,
+        n_dims: u32,
+        rows: u32,
+        row_u16s: u32,
+        fmt: u32,
+        fault: FaultSink,
+        mut ring_kv: DisjointSlice<f32>,
+        mut ring_score: DisjointSlice<f32>,
+        mut pre: DisjointSlice<f32>,
+        mut cache: DisjointSlice<u16>,
+    ) {
+        static mut WSUM: SharedArray<f32, WARPS> = SharedArray::UNINIT;
+        static mut ROW: SharedArray<f32, WIDTH> = SharedArray::UNINIT;
+        let _ = row_u16s;
+
+        let g = thread::blockIdx_x() as usize;
+        let t = thread::threadIdx_x() as usize;
+        let (r, gm, m) = (ratio as usize, max_groups as usize, m as usize);
+        let v = PER_THREAD * t;
+        // SAFETY: WSUM is this block's own shared allocation.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+        // SAFETY: ROW is this block's own shared allocation.
+        let smem = unsafe { SharedArray::as_raw_mut_ptr(&raw mut ROW) };
+        // SAFETY: words 0 and 1 exist by the launch contract.
+        let (groups, kept) = unsafe {
+            (
+                *step.get_unchecked(W_GROUPS) as usize,
+                *step.get_unchecked(W_PERSISTS) as usize,
+            )
+        };
+
+        if g < groups && g < gm {
+            // SAFETY: w_row(g) < step.len().
+            let row = unsafe { *step.get_unchecked(w_row(g)) } as usize;
+            let mut ok = row < rows as usize;
+            let mut k = 0;
+            while k < r {
+                // SAFETY: w_read(gm, r, g, k) < step.len().
+                let s = unsafe { *step.get_unchecked(w_read(gm, r, g, k)) } as usize;
+                ok &= s < r + m && (s >= r || g == 0);
+                k += 1;
+            }
+            if ok {
+                let mut mx = [f32::NEG_INFINITY; PER_THREAD];
+                let mut k = 0;
+                while k < r {
+                    // SAFETY: w_read(gm, r, g, k) < step.len().
+                    let s = unsafe { *step.get_unchecked(w_read(gm, r, g, k)) } as usize;
+                    let sc = if s < r {
+                        // SAFETY: s < ratio.
+                        unsafe { load4_mut(&mut ring_score, s * WIDTH + v) }
+                    } else {
+                        // SAFETY: s - r < m.
+                        unsafe { load4(score, (s - r) * WIDTH + v) }
+                    };
+                    mx = c_max4(mx, sc);
+                    k += 1;
+                }
+                let mut acc = ([0.0f32; PER_THREAD], [0.0f32; PER_THREAD]);
+                let mut k = 0;
+                while k < r {
+                    // SAFETY: w_read(gm, r, g, k) < step.len().
+                    let s = unsafe { *step.get_unchecked(w_read(gm, r, g, k)) } as usize;
+                    let (sc, x) = if s < r {
+                        // SAFETY: s < ratio.
+                        unsafe {
+                            (
+                                load4_mut(&mut ring_score, s * WIDTH + v),
+                                load4_mut(&mut ring_kv, s * WIDTH + v),
+                            )
+                        }
+                    } else {
+                        // SAFETY: s - r < m.
+                        unsafe {
+                            (
+                                load4(score, (s - r) * WIDTH + v),
+                                load4(kv, (s - r) * WIDTH + v),
+                            )
+                        }
+                    };
+                    acc = pool_term(acc, sc, mx, x);
+                    k += 1;
+                }
+                let (sum, res) = acc;
+                let y = [
+                    res[0] / sum[0],
+                    res[1] / sum[1],
+                    res[2] / sum[2],
+                    res[3] / sum[3],
+                ];
+                let out = RowOut {
+                    pre: &mut pre,
+                    cache: &mut cache,
+                };
+                // SAFETY: guards are block-uniform; extents follow the launch contract.
+                unsafe {
+                    finish_row_quant(
+                        y,
+                        ws,
+                        smem,
+                        gain,
+                        cs,
+                        eps,
+                        n_dims as usize,
+                        fmt,
+                        g,
+                        t,
+                        row,
+                        out,
+                        fault,
+                    );
+                }
+            }
+        }
+
+        if g == 0 {
+            let mut j = 0;
+            while j < kept && j < r {
+                // SAFETY: w_persist(gm, r, j) + r < step.len().
+                let (src, dst) = unsafe {
+                    (
+                        *step.get_unchecked(w_persist(gm, r, j)) as usize,
+                        *step.get_unchecked(w_persist(gm, r, j) + r) as usize,
+                    )
+                };
+                if src < m && dst < r {
+                    // SAFETY: src < m and dst < r; thread t of block 0 owns these 4 columns.
+                    unsafe {
+                        store4(&mut ring_kv, dst * WIDTH + v, load4(kv, src * WIDTH + v));
+                        store4(
+                            &mut ring_score,
+                            dst * WIDTH + v,
+                            load4(score, src * WIDTH + v),
+                        );
+                    }
+                }
+                j += 1;
+            }
+        }
+    }
+
+    /// Quantized twin of `ds41_comp_rows`: writes packed `[codes | scales]` rows of `row_u16s`
+    /// elements in format `fmt`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            step.len() >= 4 + 2 * max_groups,
+            kv.len() >= m * 512,
+            gain.len() >= 512,
+            cs.len() >= max_groups * n_dims,
+            pre.len() >= max_groups * 512,
+            cache.len() >= rows * row_u16s
+        )
+    )]
+    pub fn ds41_comp_rows_quant(
+        step: &[u32],
+        kv: &[f32],
+        gain: &[f32],
+        cs: &[f32],
+        eps: f32,
+        max_groups: u32,
+        m: u32,
+        n_dims: u32,
+        rows: u32,
+        row_u16s: u32,
+        fmt: u32,
+        fault: FaultSink,
+        mut pre: DisjointSlice<f32>,
+        mut cache: DisjointSlice<u16>,
+    ) {
+        static mut WSUM: SharedArray<f32, WARPS> = SharedArray::UNINIT;
+        static mut ROW: SharedArray<f32, WIDTH> = SharedArray::UNINIT;
+        let _ = row_u16s;
+
+        let g = thread::blockIdx_x() as usize;
+        let t = thread::threadIdx_x() as usize;
+        let gm = max_groups as usize;
+        // SAFETY: WSUM is this block's own shared allocation.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+        // SAFETY: ROW is this block's own shared allocation.
+        let smem = unsafe { SharedArray::as_raw_mut_ptr(&raw mut ROW) };
+        // SAFETY: word 0 exists by the launch contract.
+        let groups = unsafe { *step.get_unchecked(W_GROUPS) } as usize;
+        if g >= groups || g >= gm {
+            return;
+        }
+        // SAFETY: w_row(g) and w_read(gm, 1, g, 0) < step.len().
+        let (row, s) = unsafe {
+            (
+                *step.get_unchecked(w_row(g)) as usize,
+                *step.get_unchecked(w_read(gm, 1, g, 0)) as usize,
+            )
+        };
+        if row >= rows as usize || s == 0 || s > m as usize {
+            return;
+        }
+        // SAFETY: s - 1 < m.
+        let y = unsafe { load4(kv, (s - 1) * WIDTH + PER_THREAD * t) };
+        let out = RowOut {
+            pre: &mut pre,
+            cache: &mut cache,
+        };
+        // SAFETY: guards are block-uniform; extents follow the launch contract.
+        unsafe {
+            finish_row_quant(
+                y,
+                ws,
+                smem,
+                gain,
+                cs,
+                eps,
+                n_dims as usize,
+                fmt,
+                g,
+                t,
+                row,
+                out,
+                fault,
+            );
+        }
+    }
 }
 
 // -------------------------------------------------------------- launchers
@@ -734,12 +1056,13 @@ pub struct RowsArgs<'a> {
 }
 
 /// The tail and the buffers every compressor launch shares, checked.
-fn check_common(
+fn check_common_cols(
     what: &'static str,
     geom: &CompGeom,
     n_dims: usize,
     lens: [(&'static str, usize, usize); 5],
     cache: &DeviceTensor<u16>,
+    want_cols: usize,
 ) -> Result<(), GpuError> {
     geom.check(what)?;
     if n_dims == 0 || !n_dims.is_multiple_of(PER_THREAD) || n_dims > WIDTH {
@@ -751,11 +1074,11 @@ fn check_common(
             ),
         });
     }
-    if cache.cols() != WIDTH || cache.rows() != geom.rows {
+    if cache.cols() != want_cols || cache.rows() != geom.rows {
         return Err(GpuError::Shape {
             what,
             detail: format!(
-                "the cache is {}x{}, want {} rows of {WIDTH}",
+                "the cache is {}x{}, want {} rows of {want_cols}",
                 cache.rows(),
                 cache.cols(),
                 geom.rows
@@ -771,6 +1094,16 @@ fn check_common(
         }
     }
     Ok(())
+}
+
+fn check_common(
+    what: &'static str,
+    geom: &CompGeom,
+    n_dims: usize,
+    lens: [(&'static str, usize, usize); 5],
+    cache: &DeviceTensor<u16>,
+) -> Result<(), GpuError> {
+    check_common_cols(what, geom, n_dims, lens, cache, WIDTH)
 }
 
 /// The loaded compressor module. Owns no stream: each enqueue takes the
@@ -923,6 +1256,175 @@ impl CompressKernels {
             launch_u32(what, "tokens", m)?,
             launch_u32(what, "n_dims", n_dims)?,
             launch_u32(what, "rows", geom.rows)?,
+            fault,
+            pre,
+            cache.buf_mut(),
+        )?;
+        Ok(())
+    }
+
+    /// [`CompressKernels::enqueue_pool`] storing compressed rows in `fmt` (`f16`, `q8_0`, `hq4_1`,
+    /// `hq4`, or `hq3`).
+    pub fn enqueue_pool_fmt(
+        &self,
+        stream: &CudaStream,
+        args: PoolArgs<'_>,
+        fmt: KvSideFmt,
+    ) -> Result<(), GpuError> {
+        if fmt == KvSideFmt::F16 {
+            return self.enqueue_pool(stream, args);
+        }
+        let what = "enqueue_pool_fmt";
+        let PoolArgs {
+            geom,
+            step,
+            kv,
+            score,
+            gain,
+            cs,
+            eps,
+            n_dims,
+            ring_kv,
+            ring_score,
+            pre,
+            cache,
+            fault,
+        } = args;
+        if geom.ratio < 2 {
+            return Err(GpuError::Shape {
+                what,
+                detail: format!(
+                    "a ratio-{} stream has no ring: enqueue_rows_fmt",
+                    geom.ratio
+                ),
+            });
+        }
+        let row_u16s = fmt.packed_row_u16s(WIDTH).ok_or_else(|| GpuError::Shape {
+            what,
+            detail: format!("unsupported compressed row format {fmt}"),
+        })?;
+        let (m, gm, r) = (geom.tokens, geom.max_groups, geom.ratio);
+        check_common_cols(
+            what,
+            &geom,
+            n_dims,
+            [
+                ("step", step.len(), geom.words()),
+                ("kv", kv.len().min(score.len()), m * WIDTH),
+                ("gain", gain.len(), WIDTH),
+                ("cs", cs.len(), gm * n_dims),
+                ("pre", pre.len(), gm * WIDTH),
+            ],
+            cache,
+            row_u16s,
+        )?;
+        if ring_kv.len().min(ring_score.len()) < r * WIDTH {
+            return Err(GpuError::Shape {
+                what,
+                detail: format!(
+                    "rings of {} and {} values, need {} (ratio {r} of {WIDTH})",
+                    ring_kv.len(),
+                    ring_score.len(),
+                    r * WIDTH
+                ),
+            });
+        }
+        let grid = launch_u32(what, "max_groups", gm)?;
+        let prep = self
+            .module
+            .prepare_ds41_comp_pool_quant(LaunchConfig1D::new(grid, BLOCK, 0))?;
+        self.module.ds41_comp_pool_quant(
+            stream,
+            &prep,
+            step,
+            kv,
+            score,
+            gain,
+            cs,
+            eps,
+            launch_u32(what, "ratio", r)?,
+            grid,
+            launch_u32(what, "tokens", m)?,
+            launch_u32(what, "n_dims", n_dims)?,
+            launch_u32(what, "rows", geom.rows)?,
+            launch_u32(what, "row_u16s", row_u16s)?,
+            fmt.tag(),
+            fault,
+            ring_kv,
+            ring_score,
+            pre,
+            cache.buf_mut(),
+        )?;
+        Ok(())
+    }
+
+    /// [`CompressKernels::enqueue_rows`] storing compressed rows in `fmt` (`f16`, `q8_0`, `hq4_1`,
+    /// `hq4`, or `hq3`).
+    pub fn enqueue_rows_fmt(
+        &self,
+        stream: &CudaStream,
+        args: RowsArgs<'_>,
+        fmt: KvSideFmt,
+    ) -> Result<(), GpuError> {
+        if fmt == KvSideFmt::F16 {
+            return self.enqueue_rows(stream, args);
+        }
+        let what = "enqueue_rows_fmt";
+        let RowsArgs {
+            geom,
+            step,
+            kv,
+            gain,
+            cs,
+            eps,
+            n_dims,
+            pre,
+            cache,
+            fault,
+        } = args;
+        if geom.ratio != 1 {
+            return Err(GpuError::Shape {
+                what,
+                detail: format!("a ratio-{} stream pools: enqueue_pool_fmt", geom.ratio),
+            });
+        }
+        let row_u16s = fmt.packed_row_u16s(WIDTH).ok_or_else(|| GpuError::Shape {
+            what,
+            detail: format!("unsupported compressed row format {fmt}"),
+        })?;
+        let (m, gm) = (geom.tokens, geom.max_groups);
+        check_common_cols(
+            what,
+            &geom,
+            n_dims,
+            [
+                ("step", step.len(), geom.words()),
+                ("kv", kv.len(), m * WIDTH),
+                ("gain", gain.len(), WIDTH),
+                ("cs", cs.len(), gm * n_dims),
+                ("pre", pre.len(), gm * WIDTH),
+            ],
+            cache,
+            row_u16s,
+        )?;
+        let grid = launch_u32(what, "max_groups", gm)?;
+        let prep = self
+            .module
+            .prepare_ds41_comp_rows_quant(LaunchConfig1D::new(grid, BLOCK, 0))?;
+        self.module.ds41_comp_rows_quant(
+            stream,
+            &prep,
+            step,
+            kv,
+            gain,
+            cs,
+            eps,
+            grid,
+            launch_u32(what, "tokens", m)?,
+            launch_u32(what, "n_dims", n_dims)?,
+            launch_u32(what, "rows", geom.rows)?,
+            launch_u32(what, "row_u16s", row_u16s)?,
+            fmt.tag(),
             fault,
             pre,
             cache.buf_mut(),

@@ -30,6 +30,7 @@ use bloomery_gpu_glm5next::{Body, PrefillMode};
 use bloomery_levers::HostCfg;
 use gguf::Split;
 use model::arch::glm5next::place::{KdaLanes, NextnInputs, PlanInputs};
+use model::arch::kv_quant::KvSideFmt;
 use model::placement::{Machine, Plan, PlanLevers};
 use runtime::prompt::CallEnd;
 use runtime::seqstate::Kept;
@@ -148,7 +149,22 @@ pub fn open_nextn_slots<M: Fn(usize) -> Machine>(
     slots: usize,
     log: &mut impl OpenLog<Body>,
 ) -> Result<Option<Session<Body>>, SessionError> {
-    let inputs = <Body as Open>::inputs(&file)?;
+    open_nextn_slots_kv(file, args, residency, slots, KvSideFmt::F16, log)
+}
+
+/// [`open_nextn_slots`] with trunk latent cache rows quantized to `latent_kv`.
+pub fn open_nextn_slots_kv<M: Fn(usize) -> Machine>(
+    file: Split,
+    args: OpenArgs<GlmCfg, M>,
+    residency: Residency,
+    slots: usize,
+    latent_kv: KvSideFmt,
+    log: &mut impl OpenLog<Body>,
+) -> Result<Option<Session<Body>>, SessionError> {
+    let mut inputs = <Body as Open>::inputs(&file)?;
+    if latent_kv != KvSideFmt::F16 {
+        inputs.kv = inputs.kv.with_latent_kv(latent_kv);
+    }
     let nextn = NextnInputs::read(&inputs).map_err(|e| GpuError::plan(WHAT, e))?;
     let (machine, ctx) = one_card(&args, &inputs)?;
     let plan = inputs
@@ -284,7 +300,22 @@ pub fn open_resident_slots<M: Fn(usize) -> Machine>(
     slots: usize,
     log: &mut impl OpenLog<Body>,
 ) -> Result<Option<Session<Body>>, SessionError> {
-    let inputs = <Body as Open>::inputs(&file)?;
+    open_resident_slots_kv(file, args, residency, slots, KvSideFmt::F16, log)
+}
+
+/// [`open_resident_slots`] with trunk latent cache rows quantized to `latent_kv`.
+pub fn open_resident_slots_kv<M: Fn(usize) -> Machine>(
+    file: Split,
+    args: OpenArgs<GlmCfg, M>,
+    residency: Residency,
+    slots: usize,
+    latent_kv: KvSideFmt,
+    log: &mut impl OpenLog<Body>,
+) -> Result<Option<Session<Body>>, SessionError> {
+    let mut inputs = <Body as Open>::inputs(&file)?;
+    if latent_kv != KvSideFmt::F16 {
+        inputs.kv = inputs.kv.with_latent_kv(latent_kv);
+    }
     let (machine, ctx) = one_card(&args, &inputs)?;
     let plan = inputs
         .plan_slots(&machine, ctx, &args.cfg.place, KdaLanes::One, slots)

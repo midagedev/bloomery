@@ -37,6 +37,7 @@ use gguf::Split;
 use model::arch::Arch;
 use model::arch::flint::host;
 use model::arch::flint::place::{self, MoeWidths, PlanInputs};
+use model::arch::kv_quant::KvPair;
 use model::arch::names;
 use model::embed::EmbedTable;
 use model::placement::Plan;
@@ -89,6 +90,7 @@ pub struct FlintBody<R: RouterEntry = FlintRouter> {
     slots_planned: usize,
     slots_made: usize,
     prompt_reserve: u64,
+    full_kv: KvPair,
 }
 
 /// Flint's file's body: the floor-normalized top-six router.
@@ -180,9 +182,10 @@ impl<R: RouterEntry> FlintBody<R> {
             .enumerate()
             .map(|(l, s)| Binding::load(file, w, l, s, hidden, spec.rms_eps, ctx))
             .collect::<Result<Vec<_>, _>>()?;
+        let full_kv = inputs.kv.full_kv();
         let stores = bindings
             .iter()
-            .map(|b| Cache::new(gpu, b))
+            .map(|b| Cache::new_with(gpu, b, full_kv))
             .collect::<Result<Vec<_>, _>>()?;
         let held: usize = stores.iter().map(Cache::bytes).sum();
         let planned = inputs.kv.bytes(layers, plan.ctx_max);
@@ -324,6 +327,7 @@ impl<R: RouterEntry> FlintBody<R> {
             slots_planned: seqs.get(),
             slots_made: 1,
             prompt_reserve,
+            full_kv,
         };
         refuse_scratch_past(
             WHAT,
@@ -688,7 +692,7 @@ macro_rules! chain_body {
                 let stores = self
                     .bindings
                     .iter()
-                    .map(|b| Cache::new(gpu, b))
+                    .map(|b| Cache::new_with(gpu, b, self.full_kv))
                     .collect::<Result<Vec<_>, _>>()?;
                 self.slots_made += 1;
                 Ok(Seq { stores, at: 0 })

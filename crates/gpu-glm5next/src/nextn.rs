@@ -1347,6 +1347,7 @@ impl Body {
             },
             row,
             fault,
+            model::arch::kv_quant::KvSideFmt::F16,
         )?;
         gpu.elem()
             .enqueue_add(stream, &row.out, &row.x, n, &mut a.res)?;

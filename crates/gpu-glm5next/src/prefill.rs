@@ -2713,7 +2713,7 @@ impl PromptProgram<'_> {
             &mut b.qr,
         )?;
         let lat = &self.p.k.latent;
-        lat.enqueue_latent_append(
+        lat.enqueue_latent_append_fmt(
             stream,
             LatentAppendArgs {
                 rows: Rows {
@@ -2728,6 +2728,7 @@ impl PromptProgram<'_> {
                 fault,
                 cache: latent,
             },
+            d.latent_kv,
         )?;
         lat.enqueue_index_key_append(
             stream,
@@ -2766,8 +2767,12 @@ impl PromptProgram<'_> {
         // A chunk within the dense positions attends the store's first rows
         // only, so its launch's segments are those of the dense positions, not
         // of the whole store ([`AttnLens`]).
-        let dense_rows =
-            DeviceTensor::<u16>::window_of(latent.buf(), 0, self.dense.min(latent.rows()), LATENT)?;
+        let dense_rows = DeviceTensor::<u16>::window_of(
+            latent.buf(),
+            0,
+            self.dense.min(latent.rows()),
+            latent.cols(),
+        )?;
         // SAFETY: a view of no rows at the address of the layer's own latent
         // cache, a live allocation aligned for u16 that outlives the view; the
         // attention reads no window row through it, and the view is released
@@ -2835,7 +2840,7 @@ impl PromptProgram<'_> {
                     )?;
                 }
                 let vis = span(W, &ub.vis, 2 * c0, 2 * c)?;
-                self.p.k.attn.enqueue(
+                self.p.k.attn.enqueue_fmt(
                     stream,
                     AttnArgs {
                         q: &b.qabs,
@@ -2859,6 +2864,7 @@ impl PromptProgram<'_> {
                         y: &mut b.att,
                         fault,
                     },
+                    d.latent_kv,
                 )?;
                 gpu.q8f32().enqueue_q8_0_gemv_heads_mcol(
                     stream,
@@ -3392,6 +3398,7 @@ mod tests {
             hc_iters: 20,
             lb: 0.0,
             scale: 1.0,
+            latent_kv: model::arch::kv_quant::KvSideFmt::F16,
         }
     }
 

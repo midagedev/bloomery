@@ -128,6 +128,7 @@ use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
 use cuda_host::cuda_module;
+use model::arch::kv_quant::KvSideFmt;
 use std::sync::Arc;
 
 /// Values of a latent row: the attention's key and value width.
@@ -278,6 +279,105 @@ mod latent_kernels {
         }
         if !ok {
             fault.raise(FaultSite::CacheValue);
+        }
+    }
+
+    /// Quantized twin of `latent_rms_append`: same RMS norm and gain scaling, then optional
+    /// randomized FWHT-512 + block-32 quantization into packed row width `row_u16s` of `cache`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            x.len() >= m * stride,
+            gain.len() >= 512,
+            pos.len() >= m,
+            cache.len() >= rows * row_u16s
+        )
+    )]
+    pub fn latent_rms_append_quant(
+        x: &[f32],
+        gain: &[f32],
+        pos: &[u32],
+        eps: f32,
+        stride: u32,
+        off: u32,
+        rows: u32,
+        row_u16s: u32,
+        fmt: u32,
+        m: u32,
+        fault: FaultSink,
+        mut cache: DisjointSlice<u16>,
+    ) {
+        static mut WSUM: SharedArray<f64, 4> = SharedArray::UNINIT;
+        static mut ROW: SharedArray<f32, 512> = SharedArray::UNINIT;
+        let _ = row_u16s;
+
+        let t = thread::blockIdx_x() as usize;
+        if t >= m as usize {
+            return; // block-uniform
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let base = t * stride as usize + off as usize;
+        // SAFETY: t < m <= pos.len() by the launch contract.
+        let p = unsafe { *pos.get_unchecked(t) } as usize;
+        let mut v = [0.0f32; PER_THREAD];
+        let mut acc = 0.0f64;
+        let mut i = 0usize;
+        #[unroll]
+        while i < PER_THREAD {
+            // SAFETY: tid + 128*i < LATENT and off + LATENT <= stride (host-checked).
+            v[i] = unsafe { *x.get_unchecked(base + tid + 128 * i) };
+            acc += f64::from(mul_rn_f32(v[i], v[i]));
+            i += 1;
+        }
+        let acc = warp_sum_f64(acc);
+        // SAFETY: WSUM is this block's own shared allocation.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+        // SAFETY: ROW is this block's own shared allocation.
+        let smem = unsafe { SharedArray::as_raw_mut_ptr(&raw mut ROW) };
+        if warp::lane_id() == 0 {
+            // SAFETY: tid / 32 < 4.
+            unsafe { *ws.add(tid / 32) = acc };
+        }
+        thread::sync_threads();
+        // SAFETY: all four warp sums were published above.
+        let sum = unsafe { ((*ws.add(0) + *ws.add(1)) + *ws.add(2)) + *ws.add(3) };
+        let mean = (sum / LATENT as f64) as f32;
+        let scale = if mean.is_finite() {
+            1.0 / (mean + eps).sqrt()
+        } else {
+            f32::NAN
+        };
+
+        if p >= rows as usize {
+            if tid == 0 {
+                fault.raise(FaultSite::CachePos);
+            }
+            return; // block-uniform: p is the token's
+        }
+        let mut i = 0usize;
+        #[unroll]
+        while i < PER_THREAD {
+            let at = tid + 128 * i;
+            // SAFETY: at < LATENT <= gain.len().
+            let g = unsafe { *gain.get_unchecked(at) };
+            // SAFETY: at < LATENT, inside smem[0..512], owned by this thread alone.
+            unsafe { *smem.add(at) = mul_rn_f32(mul_rn_f32(scale, g), v[i]) };
+            i += 1;
+        }
+        thread::sync_threads();
+        // SAFETY: all 128 threads populated smem[0..512] above, p < rows, and cache holds
+        // rows * packed_row_u16s(512) u16s.
+        unsafe {
+            crate::kv_quant_mla512::write_latent_row_128t_from_smem(
+                fmt, tid, p, &mut cache, smem, fault,
+            );
         }
     }
 
@@ -1232,6 +1332,64 @@ impl LatentKernels {
             stride,
             off,
             n_rows,
+            m,
+            fault,
+            cache.buf_mut(),
+        )?;
+        Ok(())
+    }
+
+    /// [`LatentKernels::enqueue_latent_append`] storing rows in `fmt` (`f16`, `q8_0`, `hq4_1`,
+    /// `hq4`, or `hq3`).
+    pub fn enqueue_latent_append_fmt(
+        &self,
+        stream: &CudaStream,
+        a: LatentAppendArgs<'_>,
+        fmt: KvSideFmt,
+    ) -> Result<(), GpuError> {
+        if fmt == KvSideFmt::F16 {
+            return self.enqueue_latent_append(stream, a);
+        }
+        let what = "enqueue_latent_append_fmt";
+        let LatentAppendArgs {
+            rows,
+            off,
+            gain,
+            pos,
+            eps,
+            fault,
+            cache,
+        } = a;
+        let row_u16s = fmt
+            .packed_row_u16s(LATENT)
+            .ok_or_else(|| GpuError::shape(what, format!("unsupported latent format {fmt}")))?;
+        check_shape(what, rows, &[("latent", off, LATENT)], pos, cache, row_u16s)?;
+        if gain.len() < LATENT {
+            return Err(GpuError::shape(
+                what,
+                format!("gain.len() {} < {LATENT}", gain.len()),
+            ));
+        }
+        let m = launch_u32(what, "m", rows.m)?;
+        let stride = launch_u32(what, "stride", rows.stride)?;
+        let off = launch_u32(what, "off", off)?;
+        let n_rows = launch_u32(what, "rows", cache.rows())?;
+        let row_u16s_u32 = launch_u32(what, "row_u16s", row_u16s)?;
+        let prep = self
+            .module
+            .prepare_latent_rms_append_quant(LaunchConfig1D::new(m, BLOCK, 0))?;
+        self.module.latent_rms_append_quant(
+            stream,
+            &prep,
+            rows.x,
+            gain,
+            pos,
+            eps,
+            stride,
+            off,
+            n_rows,
+            row_u16s_u32,
+            fmt.tag(),
             m,
             fault,
             cache.buf_mut(),

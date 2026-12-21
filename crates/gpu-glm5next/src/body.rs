@@ -115,6 +115,7 @@ use model::arch::glm5next::names;
 use model::arch::glm5next::place::{
     self, KdaLanes, MixerForms, NextnInputs, NextnPlan, PlanInputs,
 };
+use model::arch::kv_quant::KvSideFmt;
 use model::embed::EmbedTable;
 use model::placement::Plan;
 use model::placement::parts::Parts as PlannedParts;
@@ -280,6 +281,8 @@ pub(crate) struct Dims {
     pub lb: f32,
     /// `expert_weights_scale`.
     pub scale: f32,
+    /// Trunk latent cache storage format (`F16`, `Q8_0`, `Hq4_1`, `Hq4`, or `Hq3`).
+    pub latent_kv: KvSideFmt,
 }
 
 impl Dims {
@@ -2403,6 +2406,7 @@ pub(crate) fn dims_of(inputs: &PlanInputs) -> Result<Dims, GpuError> {
             .map_err(|_| shape(format!("sinkhorn_iterations {}", hp.hc.sinkhorn)))?,
         lb: hp.gate_lower_bound,
         scale: hp.weights_scale,
+        latent_kv: inputs.kv.latent_kv(),
     })
 }
 
@@ -2480,11 +2484,17 @@ pub(crate) fn store(
             stamp: DeviceBuffer::from_host(stream, &stamps(0, 0, lanes)?[..lanes.count()])?,
             ring: DeviceBuffer::zeroed(stream, d.kda.ring_len())?,
         },
-        MixerKind::Latent => Store::Latent {
-            latent: DeviceTensor::zeroed(stream, ctx, LATENT)?,
-            index: DeviceTensor::zeroed(stream, ctx, INDEX_ROW)?,
-            pooled: DeviceTensor::zeroed(stream, pools_for(ctx), INDEX_HEAD)?,
-        },
+        MixerKind::Latent => {
+            let latent_cols = d
+                .latent_kv
+                .packed_row_u16s(LATENT)
+                .ok_or_else(|| shape(format!("unsupported latent kv format {}", d.latent_kv)))?;
+            Store::Latent {
+                latent: DeviceTensor::zeroed(stream, ctx, latent_cols)?,
+                index: DeviceTensor::zeroed(stream, ctx, INDEX_ROW)?,
+                pooled: DeviceTensor::zeroed(stream, pools_for(ctx), INDEX_HEAD)?,
+            }
+        }
         MixerKind::Gqa => return Err(shape("a GQA store, which glm5next has none of".into())),
         MixerKind::Mamba2 => {
             return Err(shape("a Mamba-2 store, which glm5next has none of".into()));

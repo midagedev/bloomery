@@ -446,6 +446,48 @@ pub const fn kv_plane_bytes(kv_heads: usize, head_dim: usize, q8: bool, ctx: u64
     }
 }
 
+/// A GQA layer's K and V over `ctx` positions for arbitrary per-head K and V row byte widths
+/// (`k_row_bytes`, `v_row_bytes` — e.g. from `model::arch::kv_quant::KvSideFmt::row_bytes`).
+#[must_use]
+pub const fn kv_plane_bytes_pair(
+    kv_heads: usize,
+    k_row_bytes: u64,
+    v_row_bytes: u64,
+    ctx: u64,
+) -> u64 {
+    ctx * (kv_heads as u64) * (k_row_bytes + v_row_bytes)
+}
+
+/// A selecting attention layer's positional bytes at `ctx` positions for arbitrary per-head K and
+/// V row byte widths (index/pooled keys stay FP16).
+#[must_use]
+pub const fn selecting_rows_bytes_pair(
+    kv_heads: usize,
+    k_row_bytes: u64,
+    v_row_bytes: u64,
+    idx_dim: usize,
+    pool: usize,
+    ctx: usize,
+) -> u64 {
+    kv_plane_bytes_pair(kv_heads, k_row_bytes, v_row_bytes, ctx as u64)
+        + pooled_rows(ctx, pool) as u64 * idx_dim as u64 * F16_BYTES
+}
+
+/// A selecting attention layer's total bytes at `ctx` positions for arbitrary per-head K and V row
+/// byte widths: [`selecting_rows_bytes_pair`] plus its FP16 raw index key ring.
+#[must_use]
+pub const fn selecting_bytes_pair(
+    kv_heads: usize,
+    k_row_bytes: u64,
+    v_row_bytes: u64,
+    idx_dim: usize,
+    pool: usize,
+    ctx: usize,
+) -> u64 {
+    selecting_rows_bytes_pair(kv_heads, k_row_bytes, v_row_bytes, idx_dim, pool, ctx)
+        + index_ring_bytes(idx_dim, pool)
+}
+
 /// A dense attention layer's bytes at `ctx` positions: each position's K and
 /// V ([`kv_row_bytes`]) and nothing else — the MTP draft layer's store, which
 /// attends to every position it holds.

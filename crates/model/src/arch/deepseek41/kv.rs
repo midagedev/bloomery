@@ -32,6 +32,7 @@ use gguf::Split;
 
 use super::hparams::{Compressor, Hparams};
 use super::names;
+use crate::arch::kv_quant::KvSideFmt;
 use crate::placement::{KvBytes, PlacementError};
 use runtime::stores::{Access, PosBuf, PosLayout};
 
@@ -67,6 +68,10 @@ fn state_bytes(c: Compressor, ratio: u64, row: u64) -> u64 {
 pub struct KvLayout {
     window: u64,
     latent: u64,
+    top_k: u64,
+    /// Storage format of compressed stream rows (`F16` by default; window ring, index keys, and
+    /// host shadow remain lossless FP16).
+    comp_kv: KvSideFmt,
     /// Per layer: the stream it sources, if any.
     sources: Vec<Option<Source>>,
     /// The by-position buffers a body holds in rooms ([`KvBytes::rooms`]).
@@ -124,13 +129,24 @@ impl KvLayout {
     /// (`Select`: a step reads at most `top_k` of them) and, when it owns index keys, those
     /// (`Scan`: the indexer scores every row), one row every `ratio` positions.
     fn assemble(window: u64, latent: u64, top_k: u64, sources: Vec<Option<Source>>) -> KvLayout {
+        KvLayout::assemble_with(window, latent, top_k, sources, KvSideFmt::F16)
+    }
+
+    fn assemble_with(
+        window: u64,
+        latent: u64,
+        top_k: u64,
+        sources: Vec<Option<Source>>,
+        comp_kv: KvSideFmt,
+    ) -> KvLayout {
+        let comp_row_bytes = comp_kv.row_bytes(latent).unwrap_or(latent * F16_BYTES);
         let layers = sources
             .iter()
             .map(|s| {
                 let Some(s) = s else { return Vec::new() };
                 let mut bufs = vec![PosBuf {
                     what: ROWS,
-                    row: latent * F16_BYTES,
+                    row: comp_row_bytes,
                     per: s.ratio,
                     runs: 1,
                     access: Access::Select { rows: top_k },
@@ -150,9 +166,30 @@ impl KvLayout {
         KvLayout {
             window,
             latent,
+            top_k,
+            comp_kv,
             sources,
             rooms: PosLayout::new(layers),
         }
+    }
+
+    /// Return a copy of this layout whose compressed stream rows are stored in `fmt` (window ring,
+    /// index keys, and host shadow stay lossless FP16).
+    #[must_use]
+    pub fn with_comp_kv(&self, fmt: KvSideFmt) -> KvLayout {
+        KvLayout::assemble_with(
+            self.window,
+            self.latent,
+            self.top_k,
+            self.sources.clone(),
+            fmt,
+        )
+    }
+
+    /// Storage format of compressed stream rows.
+    #[must_use]
+    pub fn comp_kv(&self) -> KvSideFmt {
+        self.comp_kv
     }
 
     /// The layers that source a compressed stream, with their ratios.
@@ -167,11 +204,13 @@ impl KvLayout {
 impl KvBytes for KvLayout {
     fn layer_bytes(&self, layer: usize, ctx_max: u64) -> u64 {
         let window = ctx_max.min(self.window) * self.latent * F16_BYTES;
+        let comp_row = self
+            .comp_kv
+            .row_bytes(self.latent)
+            .unwrap_or(self.latent * F16_BYTES);
         match self.sources.get(layer).copied().flatten() {
             Some(s) => {
-                window
-                    + ctx_max.div_ceil(s.ratio) * (self.latent + s.index_key) * F16_BYTES
-                    + s.state
+                window + ctx_max.div_ceil(s.ratio) * (comp_row + s.index_key * F16_BYTES) + s.state
             }
             None => window,
         }

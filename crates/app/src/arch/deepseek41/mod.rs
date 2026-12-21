@@ -53,6 +53,9 @@ impl Open for Body {
     /// ([`OpenCfg::state_room`]).
     fn configure_inputs(inputs: &mut PlanInputs, cfg: &Ds41Cfg) -> Result<(), GpuError> {
         inputs.kv_host_page = inputs.kv_host_page.or(cfg.open.kv_host_page);
+        if cfg.open.body.comp_kv != model::arch::kv_quant::KvSideFmt::F16 {
+            inputs.kv = inputs.kv.with_comp_kv(cfg.open.body.comp_kv);
+        }
         cfg.open.state_room(inputs);
         Ok(())
     }

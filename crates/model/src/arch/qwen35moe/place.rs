@@ -73,10 +73,11 @@ use crate::placement::{
 };
 use gguf::digest::hex;
 
+use crate::arch::kv_quant::{KvPair, KvSideFmt};
 use runtime::stores::{
     Access, DELTA_VERIFY_ROWS, F16_BYTES, F32_BYTES, PosBuf, PosLayout, delta_carry_bytes,
-    delta_lane_bytes, delta_record_bytes, index_ring_bytes, kv_plane_bytes, ple_ring_bytes,
-    recurrent_bytes, selecting_rows_bytes,
+    delta_lane_bytes, delta_record_bytes, index_ring_bytes, kv_plane_bytes_pair, ple_ring_bytes,
+    recurrent_bytes, selecting_rows_bytes_pair,
 };
 pub use runtime::stores::{PASS_ROWS, conv_ring_rows, ple_ring_rows};
 
@@ -491,7 +492,7 @@ impl PlanInputs {
             let g = self.spec.gqa().ok_or_else(past)?;
             let draft = PosLayout::new(vec![plane_bufs(
                 (g.kv_heads as usize, g.head_dim as usize),
-                self.kv.is_q8(),
+                self.kv.kv_pair(),
                 Access::Scan,
             )]);
             Some(draft.padding(0, ctx, |_| Some(page)).ok_or_else(past)?)
@@ -745,9 +746,9 @@ impl PlanInputs {
     ///
     /// The layout's refusal of the description ([`KvLayout::of_spec_verifying`]).
     pub fn verifying(mut self, verifies: bool) -> Result<PlanInputs, PlacementError> {
-        let q8 = self.kv.q8;
+        let kv = self.kv.kv;
         self.kv = KvLayout::of_spec_verifying(&self.spec, verifies)?;
-        self.kv.q8 = q8;
+        self.kv.kv = kv;
         Ok(self)
     }
 
@@ -2828,8 +2829,8 @@ pub struct KvLayout {
     select: Option<(usize, Vec<usize>)>,
     /// The selector's rows kept per query (`top_k`); 0 without the selector.
     top_k: u64,
-    /// An attention layer's K/V planes in q8_0's layout.
-    q8: bool,
+    /// Storage format of an attention layer's K and V planes (`F16` by default).
+    kv: KvPair,
     /// The by-position buffers a load of this layout holds in rooms: the selecting layers'
     /// K/V planes and pooled keys ([`KvLayout::rooms_of`]); `None` on a layout whose stores are
     /// plain buffers (a file without the selector).
@@ -2941,7 +2942,7 @@ impl KvLayout {
             head_dim: head_dim as usize,
             select: idx_dim.map(|d| (d as usize, pools)),
             top_k,
-            q8: false,
+            kv: KvPair::F16,
             rooms: None,
             rope_row: spec.gqa().map_or(0, |g| u64::from(g.rope.dims)) * F32_BYTES,
         };
@@ -2957,7 +2958,7 @@ impl KvLayout {
         let (idx_dim, pools) = self.select.as_ref()?;
         let planes = plane_bufs(
             (self.kv_heads, self.head_dim),
-            self.q8,
+            self.kv,
             Access::Select { rows: self.top_k },
         );
         let layers = self
@@ -2982,13 +2983,34 @@ impl KvLayout {
         Some(PosLayout::new(layers))
     }
 
+    /// The same layout with an attention layer's K/V planes in `kv`.
+    #[must_use]
+    pub fn with_kv(mut self, kv: KvPair) -> KvLayout {
+        self.kv = kv;
+        self.rooms = self.rooms_of();
+        self
+    }
+
+    /// Borrowed variant of [`KvLayout::with_kv`].
+    #[must_use]
+    pub fn in_kv(&self, kv: KvPair) -> KvLayout {
+        self.clone().with_kv(kv)
+    }
+
+    /// Storage format of an attention layer's K and V planes.
+    #[must_use]
+    pub const fn kv_pair(&self) -> KvPair {
+        self.kv
+    }
+
     /// The same layout with an attention layer's K/V planes in q8_0's
     /// two-plane layout.
     #[must_use]
-    pub fn in_q8(mut self) -> KvLayout {
-        self.q8 = true;
-        self.rooms = self.rooms_of();
-        self
+    pub fn in_q8(self) -> KvLayout {
+        self.with_kv(KvPair {
+            k: KvSideFmt::Q8_0,
+            v: KvSideFmt::Q8_0,
+        })
     }
 
     /// [`KvLayout::in_q8`] when `q8`, else the same layout: the one place a
@@ -3002,17 +3024,39 @@ impl KvLayout {
     /// otherwise, whichever the layout is in now: the two formats' rooms side by side.
     #[must_use]
     pub fn in_format(&self, q8: bool) -> KvLayout {
-        let mut layout = self.clone();
-        layout.q8 = q8;
-        layout.rooms = layout.rooms_of();
-        layout
+        self.in_kv(if q8 {
+            KvPair {
+                k: KvSideFmt::Q8_0,
+                v: KvSideFmt::Q8_0,
+            }
+        } else {
+            KvPair::F16
+        })
     }
 
     /// Whether an attention layer's K/V planes are in q8_0's layout
-    /// ([`KvLayout::in_q8`]): the format the load's stores allocate.
+    /// ([`KvLayout::in_q8`]).
     #[must_use]
     pub const fn is_q8(&self) -> bool {
-        self.q8
+        matches!(
+            self.kv,
+            KvPair {
+                k: KvSideFmt::Q8_0,
+                v: KvSideFmt::Q8_0,
+            }
+        )
+    }
+
+    /// The bytes the whole trunk `spec` describes holds at `ctx_max` positions in `kv`.
+    pub fn trunk_bytes_kv(
+        spec: &ModelSpec,
+        ctx_max: u64,
+        kv: KvPair,
+    ) -> Result<u64, PlacementError> {
+        let layout = KvLayout::of_spec(spec)?.with_kv(kv);
+        Ok((0..spec.layers.len())
+            .map(|layer| layout.layer_bytes(layer, ctx_max))
+            .sum())
     }
 
     /// The bytes the whole trunk `spec` describes holds at `ctx_max` positions: every layer's
@@ -3024,10 +3068,15 @@ impl KvLayout {
     ///
     /// The layout's refusal of the description ([`KvLayout::of_spec_verifying`]).
     pub fn trunk_bytes(spec: &ModelSpec, ctx_max: u64, q8: bool) -> Result<u64, PlacementError> {
-        let layout = KvLayout::of_spec(spec)?.in_q8_if(q8);
-        Ok((0..spec.layers.len())
-            .map(|layer| layout.layer_bytes(layer, ctx_max))
-            .sum())
+        let kv = if q8 {
+            KvPair {
+                k: KvSideFmt::Q8_0,
+                v: KvSideFmt::Q8_0,
+            }
+        } else {
+            KvPair::F16
+        };
+        Self::trunk_bytes_kv(spec, ctx_max, kv)
     }
 }
 
@@ -3129,6 +3178,9 @@ impl KvLayout {
     /// positional rows, and a selecting layer's raw key ring, which a
     /// checkpoint copies.
     fn attention_bytes(&self, layer: usize, ctx_max: u64) -> (u64, u64) {
+        let head = self.head_dim as u64;
+        let kb = self.kv.k.row_bytes(head).unwrap_or(head * F16_BYTES);
+        let vb = self.kv.v.row_bytes(head).unwrap_or(head * F16_BYTES);
         match &self.select {
             Some((idx_dim, pools)) => {
                 let pool = pools.get(layer).copied().filter(|&p| p > 0).expect(
@@ -3136,21 +3188,11 @@ impl KvLayout {
                 );
                 let ctx = usize::try_from(ctx_max).expect("KvLayout: a context of usize");
                 (
-                    selecting_rows_bytes(
-                        self.kv_heads,
-                        self.head_dim,
-                        self.q8,
-                        *idx_dim,
-                        pool,
-                        ctx,
-                    ),
+                    selecting_rows_bytes_pair(self.kv_heads, kb, vb, *idx_dim, pool, ctx),
                     index_ring_bytes(*idx_dim, pool),
                 )
             }
-            None => (
-                kv_plane_bytes(self.kv_heads, self.head_dim, self.q8, ctx_max),
-                0,
-            ),
+            None => (kv_plane_bytes_pair(self.kv_heads, kb, vb, ctx_max), 0),
         }
     }
 
@@ -3188,9 +3230,9 @@ impl KvLayout {
 }
 
 /// A GQA layer's K and V planes as by-position buffers: `kv_heads` runs of `[ctx][head]` each,
-/// f16, or q8_0's data and scales ([`kv_plane_bytes`]'s layouts).
-fn plane_bufs((kv_heads, head_dim): (usize, usize), q8: bool, access: Access) -> Vec<PosBuf> {
-    let (runs, head) = (kv_heads as u64, head_dim as u64);
+/// f16, or quantized data and scales per side (`KvPair`).
+fn plane_bufs((kv_heads, head_dim): (usize, usize), kv: KvPair, access: Access) -> Vec<PosBuf> {
+    let runs = kv_heads as u64;
     let plane = |what, row| PosBuf {
         what,
         row,
@@ -3198,18 +3240,24 @@ fn plane_bufs((kv_heads, head_dim): (usize, usize), q8: bool, access: Access) ->
         runs,
         access,
     };
-    if q8 {
-        vec![
-            plane("K data", head),
-            plane("K scales", head / 16),
-            plane("V data", head),
-            plane("V scales", head / 16),
-        ]
+    if kv.is_f16() {
+        let row = head_dim as u64 * F16_BYTES;
+        vec![plane("K plane", row), plane("V plane", row)]
     } else {
-        vec![
-            plane("K plane", head * F16_BYTES),
-            plane("V plane", head * F16_BYTES),
-        ]
+        let k_code = kv.k.row_code_words(head_dim).unwrap_or(head_dim / 2) as u64 * 4;
+        let k_scale = kv.k.row_scale_u16s(head_dim).unwrap_or(0) as u64 * 2;
+        let v_code = kv.v.row_code_words(head_dim).unwrap_or(head_dim / 2) as u64 * 4;
+        let v_scale = kv.v.row_scale_u16s(head_dim).unwrap_or(0) as u64 * 2;
+        let mut out = Vec::with_capacity(4);
+        out.push(plane("K data", k_code));
+        if k_scale > 0 {
+            out.push(plane("K scales", k_scale));
+        }
+        out.push(plane("V data", v_code));
+        if v_scale > 0 {
+            out.push(plane("V scales", v_scale));
+        }
+        out
     }
 }
 
@@ -3673,7 +3721,7 @@ impl MtpInputs {
             inputs.spec.hidden,
             inputs.spec.vocab,
         )?)
-        .with_kv_q8(inputs.kv.is_q8()))
+        .with_kv_pair(inputs.kv.kv_pair()))
     }
 
     /// The inputs of `draft` over `file`, the draft file's tensors in its
@@ -3907,7 +3955,7 @@ impl MtpInputs {
         let kv = MtpKv {
             kv_heads: g.kv_heads as usize,
             head_dim: g.head_dim as usize,
-            q8: false,
+            kv: KvPair::F16,
         };
         Ok(MtpInputs {
             draft,
@@ -3946,18 +3994,28 @@ impl MtpInputs {
         self
     }
 
-    /// The same inputs with the draft's store in q8_0's two-plane layout
-    /// when `q8` (the target's cache layout, [`KvLayout::is_q8`]).
-    fn with_kv_q8(mut self, q8: bool) -> MtpInputs {
-        self.kv.q8 = q8;
+    /// The same inputs with the draft's store in `kv` (the target's cache layout).
+    fn with_kv_pair(mut self, kv: KvPair) -> MtpInputs {
+        self.kv.kv = kv;
         self
     }
 
-    /// Whether the draft's store is in q8_0's layout, the target's cache
-    /// layout ([`KvLayout::is_q8`]).
+    /// Storage format of the draft's store (`KvPair`, matching the target).
     #[must_use]
-    pub fn kv_q8(&self) -> bool {
-        self.kv.q8
+    pub const fn kv_pair(&self) -> KvPair {
+        self.kv.kv
+    }
+
+    /// Whether the draft's store is in q8_0's layout.
+    #[must_use]
+    pub const fn kv_q8(&self) -> bool {
+        matches!(
+            self.kv.kv,
+            KvPair {
+                k: KvSideFmt::Q8_0,
+                v: KvSideFmt::Q8_0,
+            }
+        )
     }
 }
 
@@ -4002,7 +4060,7 @@ fn draft_machine() -> Machine {
 struct MtpKv {
     kv_heads: usize,
     head_dim: usize,
-    q8: bool,
+    kv: KvPair,
 }
 
 impl KvBytes for MtpKv {
@@ -4010,7 +4068,10 @@ impl KvBytes for MtpKv {
         if layer != 0 {
             return 0;
         }
-        kv_plane_bytes(self.kv_heads, self.head_dim, self.q8, ctx_max)
+        let head = self.head_dim as u64;
+        let kb = self.kv.k.row_bytes(head).unwrap_or(head * F16_BYTES);
+        let vb = self.kv.v.row_bytes(head).unwrap_or(head * F16_BYTES);
+        kv_plane_bytes_pair(self.kv_heads, kb, vb, ctx_max)
     }
 }
 
@@ -4022,9 +4083,9 @@ mod tests {
     };
 
     use super::{
-        DELTA_VERIFY_ROWS, Ffn, Kind, KvBytes, KvLayout, Mixer, ModelSpec, OutGate, PASS_ROWS,
-        PlaceError, PlacementError, delta_carry_bytes, delta_lane_bytes, delta_record_bytes,
-        gdn_bytes, ple_ring_bytes, recurrent_bytes, refuse_other_program,
+        DELTA_VERIFY_ROWS, Ffn, Kind, KvBytes, KvLayout, KvPair, Mixer, ModelSpec, OutGate,
+        PASS_ROWS, PlaceError, PlacementError, delta_carry_bytes, delta_lane_bytes,
+        delta_record_bytes, gdn_bytes, ple_ring_bytes, recurrent_bytes, refuse_other_program,
     };
 
     /// A GQA mixer of `kv_heads` key heads of 256 values, rotating `rope_dims` values of
@@ -4123,7 +4184,7 @@ mod tests {
             head_dim: 256,
             select: Some((128, vec![0, 0, 4])),
             top_k: 2048,
-            q8: false,
+            kv: KvPair::F16,
             rooms: None,
             rope_row: 64 * 4,
         };
@@ -5502,7 +5563,7 @@ mod tests {
                 (0..48).map(|l| if l % 4 == 3 { 4 } else { 0 }).collect(),
             )),
             top_k: 0,
-            q8: false,
+            kv: KvPair::F16,
             rooms: None,
             rope_row: 64 * 4,
         };
@@ -5554,7 +5615,7 @@ mod tests {
             head_dim: 256,
             select: None,
             top_k: 0,
-            q8: false,
+            kv: KvPair::F16,
             rooms: None,
             rope_row: 64 * 4,
         };
@@ -5581,7 +5642,7 @@ mod tests {
             head_dim: 128,
             select: None,
             top_k: 0,
-            q8: false,
+            kv: KvPair::F16,
             rooms: None,
             rope_row: 128 * 4,
         };
@@ -5600,7 +5661,7 @@ mod tests {
             head_dim: 256,
             select: Some((128, vec![4])),
             top_k: 0,
-            q8: false,
+            kv: KvPair::F16,
             rooms: None,
             rope_row: 64 * 4,
         };

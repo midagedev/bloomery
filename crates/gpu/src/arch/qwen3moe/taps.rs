@@ -231,7 +231,7 @@ impl GpuModel<Body> {
             let KvPlanes::Q8 { kq, kd, vq, vd } = p else {
                 return Err(GpuError::state(
                     what,
-                    "the q8_0 planes (this cache runs f16)",
+                    "the q8_0 planes (this cache does not run q8_0)",
                 ));
             };
             let per_head = |codes: &DeviceBuffer<u32>, scl: &DeviceBuffer<u16>| {

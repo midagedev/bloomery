@@ -1166,6 +1166,13 @@ impl Views for () {
     fn dissolve(self) {}
 }
 
+impl<A: Views, B: Views> Views for (A, B) {
+    fn dissolve(self) {
+        self.0.dissolve();
+        self.1.dissolve();
+    }
+}
+
 /// Buffers over one or more [`Room`]s and the rooms: the buffers read and
 /// write as any other (`Deref`), the rooms back their pages
 /// ([`Roomed::fit`]).
@@ -1271,6 +1278,15 @@ impl<V: Views> Roomed<V> {
         build: impl FnOnce([DeviceBuffer<T>; N]) -> V,
     ) -> Result<Roomed<V>, GpuError> {
         Roomed::with_backing(stream, len, runs, what, Backing::Card, build)
+    }
+
+    /// Wrap non-roomed views (e.g. a 0-length borrowed buffer for an unscaled FP16 side in a mixed
+    /// quantized KV pair) with zero rooms so they compose through [`Roomed::join`].
+    pub(crate) fn unroomed(views: V) -> Roomed<V> {
+        Roomed {
+            views: ManuallyDrop::new(views),
+            rooms: Vec::new(),
+        }
     }
 
     /// The same buffers and rooms held as `W`, built by `build`.
@@ -2015,14 +2031,6 @@ mod tests {
             !matches!(e, GpuError::NoRoom { .. }),
             "the failure stays what it is: {e}"
         );
-    }
-
-    /// Two holders as one, as the squeeze tests join two rooms.
-    impl<A: Views, B: Views> Views for (A, B) {
-        fn dissolve(self) {
-            self.0.dissolve();
-            self.1.dissolve();
-        }
     }
 
     /// A room of `rows` pages, a position a page, over one buffer of u16: what the squeeze tests

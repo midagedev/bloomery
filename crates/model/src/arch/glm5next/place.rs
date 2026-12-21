@@ -19,6 +19,7 @@ use super::hparams::{Hparams, Kind};
 use super::{names, roles, spec};
 use crate::arch::chat_of;
 use crate::arch::coverage;
+use crate::arch::kv_quant::KvSideFmt;
 use crate::arch::names::routed_stacks;
 use crate::arch::place_hybrid;
 use crate::placement::accepts::{Program, leg_runs, routed_rule};
@@ -1081,7 +1082,7 @@ impl NextnInputs {
             },
             machine: nextn_machine(),
             kv: NextnKv {
-                row: row_bytes(hp.kv_lora, hp.indexer.head_dim),
+                row: row_bytes(hp.kv_lora, hp.indexer.head_dim, KvSideFmt::F16),
                 pool_row: hp.indexer.head_dim as u64 * F16_BYTES,
                 kpool: hp.indexer.kpool as u64,
             },
@@ -1409,6 +1410,12 @@ pub struct KvLayout {
     kda: (usize, usize, usize),
     /// The lanes of a KDA layer's state.
     lanes: KdaLanes,
+    /// Storage format of trunk latent cache rows (`F16` by default; index & pool stay FP16).
+    latent_kv: KvSideFmt,
+    /// Trunk latent width (512) and indexer key width (128), kept so [`with_latent_kv`] recomputes
+    /// `row` cleanly.
+    latent_dim: usize,
+    index_d: usize,
     /// A latent layer's cache bytes a position.
     row: u64,
     /// A latent layer's pool key bytes, and the positions a pool holds.
@@ -1424,7 +1431,10 @@ impl KvLayout {
             kinds: hp.kinds[..hp.n_trunk].to_vec(),
             kda: (hp.n_head, hp.kda_head_dim, hp.conv),
             lanes: KdaLanes::One,
-            row: row_bytes(hp.kv_lora, hp.indexer.head_dim),
+            latent_kv: KvSideFmt::F16,
+            latent_dim: hp.kv_lora,
+            index_d: hp.indexer.head_dim,
+            row: row_bytes(hp.kv_lora, hp.indexer.head_dim, KvSideFmt::F16),
             pool_row: hp.indexer.head_dim as u64 * F16_BYTES,
             kpool: hp.indexer.kpool as u64,
         }
@@ -1437,6 +1447,23 @@ impl KvLayout {
             lanes,
             ..self.clone()
         }
+    }
+
+    /// The same layout with trunk latent cache rows quantized to `fmt` (index and pool keys remain
+    /// lossless FP16 so k-pool selection recall is untouched).
+    #[must_use]
+    pub fn with_latent_kv(&self, fmt: KvSideFmt) -> KvLayout {
+        KvLayout {
+            latent_kv: fmt,
+            row: row_bytes(self.latent_dim, self.index_d, fmt),
+            ..self.clone()
+        }
+    }
+
+    /// Storage format of trunk latent cache rows.
+    #[must_use]
+    pub fn latent_kv(&self) -> KvSideFmt {
+        self.latent_kv
     }
 
     /// The lanes of a KDA layer's state.
@@ -1464,10 +1491,13 @@ fn recurrent_bytes(heads: usize, d: usize, conv: usize, lanes: KdaLanes) -> u64 
     heads * d * d * F32_BYTES + more + ring_rows * 3 * heads * d * F32_BYTES
 }
 
-/// A latent layer's cache bytes a position: the `latent`-wide row and the
-/// index row of an `index_d`-wide key and its gate.
-fn row_bytes(latent: usize, index_d: usize) -> u64 {
-    (latent as u64 + 2 * index_d as u64) * F16_BYTES
+/// A latent layer's cache bytes a position: the `latent`-wide row in `fmt` and the
+/// index row of an `index_d`-wide key and its gate in FP16.
+fn row_bytes(latent: usize, index_d: usize, fmt: KvSideFmt) -> u64 {
+    let lat_bytes = fmt
+        .row_bytes(latent as u64)
+        .unwrap_or(latent as u64 * F16_BYTES);
+    lat_bytes + 2 * index_d as u64 * F16_BYTES
 }
 
 impl KvBytes for KvLayout {
@@ -1608,8 +1638,9 @@ fn beside_bytes(streams: usize, n_embd: usize, lanes: KdaLanes, nextn: bool) -> 
 mod tests {
     use super::{
         AttnShape, DenseForms, FRONT_STEP, FrontWidths, KdaLanes, Kind, KvBytes, KvLayout,
-        MixerForms, NextnKv, PROMPT_ATTN, PROMPT_GROUP, card_tile_bytes, front_bytes, group_sets,
-        prompt_attn_bytes, recurrent_bytes, row_bytes, seq_terms, stage_term, unit_bytes,
+        KvSideFmt, MixerForms, NextnKv, PROMPT_ATTN, PROMPT_GROUP, card_tile_bytes, front_bytes,
+        group_sets, prompt_attn_bytes, recurrent_bytes, row_bytes, seq_terms, stage_term,
+        unit_bytes,
     };
     use crate::placement::parts::{Part, Parts};
 
@@ -1782,12 +1813,15 @@ mod tests {
             recurrent_bytes(64, 128, 4, KdaLanes::Two),
             2 * 4_194_304 + 2 * 4 + 11 * 24_576 * 4
         );
-        assert_eq!(row_bytes(512, 128), 1536);
+        assert_eq!(row_bytes(512, 128, KvSideFmt::F16), 1536);
         let kv = KvLayout {
             kinds: vec![Kind::Kda, Kind::Kda, Kind::Kda, Kind::Latent],
             kda: (64, 128, 4),
             lanes: KdaLanes::One,
-            row: row_bytes(512, 128),
+            latent_dim: 512,
+            index_d: 128,
+            latent_kv: KvSideFmt::F16,
+            row: row_bytes(512, 128, KvSideFmt::F16),
             pool_row: 256,
             kpool: 4,
         };
@@ -1821,12 +1855,15 @@ mod tests {
             kinds,
             kda: (64, 128, 4),
             lanes: KdaLanes::One,
-            row: row_bytes(512, 128),
+            latent_dim: 512,
+            index_d: 128,
+            latent_kv: KvSideFmt::F16,
+            row: row_bytes(512, 128, KvSideFmt::F16),
             pool_row: 256,
             kpool: 4,
         };
         let draft = NextnKv {
-            row: row_bytes(512, 128),
+            row: row_bytes(512, 128, KvSideFmt::F16),
             pool_row: 256,
             kpool: 4,
         };
@@ -1865,8 +1902,8 @@ mod tests {
 
         use super::super::super::hparams::{Hc, Hparams, Indexer};
         use super::super::{
-            DenseForms, KdaLanes, Kind, KvLayout, LOAD_ROWS, MixerForms, NextnInputs, NextnKv,
-            PROMPT_ATTN, PROMPT_GROUP, PROMPT_REST, PROMPT_UNITS, PlaceError, PlanInputs,
+            DenseForms, KdaLanes, Kind, KvLayout, KvSideFmt, LOAD_ROWS, MixerForms, NextnInputs,
+            NextnKv, PROMPT_ATTN, PROMPT_GROUP, PROMPT_REST, PROMPT_UNITS, PlaceError, PlanInputs,
             card_leg_bytes, card_leg_forms, card_tile_bytes, group_sets, pass_heads_bytes,
             prompt_attn_bytes, prompt_cols, prompt_front_bytes, prompt_leg_forms, prompt_parts,
             prompt_reserve_bytes, prompt_shared_bytes, prompt_units, row_bytes, unit_bytes,
@@ -2018,7 +2055,7 @@ mod tests {
                 model,
                 machine: machine(1),
                 kv: NextnKv {
-                    row: row_bytes(512, 128),
+                    row: row_bytes(512, 128, KvSideFmt::F16),
                     pool_row: 256,
                     kpool: 4,
                 },

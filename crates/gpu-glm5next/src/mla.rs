@@ -51,6 +51,7 @@ use bloomery_gpu::weights::{DevWeight, Weights};
 use bloomery_gpu::{Branch, DeviceTensor, FaultSink, Gpu, GpuError};
 use bloomery_gpu_deepseek41::attn::{AttnArgs, SelectedRows};
 use cuda_core::{CudaStream, DeviceBuffer};
+use model::arch::kv_quant::KvSideFmt;
 
 use crate::body::{Dims, Kernels, Parts, RowScratch, Store, f32v, project, project_joined, q8};
 use crate::tensors::{LatentNames, MixerNames, SelNames, other_kind};
@@ -214,7 +215,18 @@ pub(crate) fn mla(gpu: &Gpu, w: &Weights, p: &mut Parts<'_>, l: usize) -> Result
         index,
         pooled,
     };
-    latent_row(gpu, w, p.k, p.branch, p.d, (l, n), store, p.s, fault)
+    latent_row(
+        gpu,
+        w,
+        p.k,
+        p.branch,
+        p.d,
+        (l, n),
+        store,
+        p.s,
+        fault,
+        p.d.latent_kv,
+    )
 }
 
 /// A latent layer's store, lent apart from its layer's slot.
@@ -241,6 +253,7 @@ pub(crate) fn latent_row(
     st: LatentStore<'_>,
     s: &mut RowScratch,
     fault: FaultSink,
+    latent_kv: KvSideFmt,
 ) -> Result<(), GpuError> {
     let stream = gpu.stream();
     let d = *d;
@@ -278,7 +291,7 @@ pub(crate) fn latent_row(
         &mut s.qr,
     )?;
     let lat = &k.latent;
-    lat.enqueue_latent_append(
+    lat.enqueue_latent_append_fmt(
         stream,
         LatentAppendArgs {
             rows: Rows {
@@ -293,6 +306,7 @@ pub(crate) fn latent_row(
             fault,
             cache: latent,
         },
+        latent_kv,
     )?;
     lat.enqueue_index_key_append(
         stream,
@@ -367,7 +381,7 @@ pub(crate) fn latent_row(
     let window = unsafe {
         DeviceTensor::<u16>::window(latent.buf().cu_deviceptr(), 0, LATENT, gpu.context())
     };
-    let r = k.attn.enqueue(
+    let r = k.attn.enqueue_fmt(
         stream,
         AttnArgs {
             q: &s.qabs,
@@ -387,6 +401,7 @@ pub(crate) fn latent_row(
             y: &mut s.att,
             fault,
         },
+        latent_kv,
     );
     DeviceTensor::release(window);
     r?;

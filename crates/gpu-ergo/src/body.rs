@@ -358,9 +358,10 @@ impl ErgoBody {
             .enumerate()
             .map(|(l, s)| Binding::load(file, w, l, s, hidden, spec.rms_eps, ctx))
             .collect::<Result<Vec<_>, _>>()?;
+        let full_kv = inputs.kv.full_kv();
         let stores = bindings
             .iter()
-            .map(|b| Cache::new(gpu, b))
+            .map(|b| Cache::new_with(gpu, b, full_kv))
             .collect::<Result<Vec<_>, _>>()?;
         let held: usize = stores.iter().map(Cache::bytes).sum();
         let planned = inputs.kv.bytes(layers, plan.ctx_max);

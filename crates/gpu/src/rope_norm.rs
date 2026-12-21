@@ -34,11 +34,14 @@
 use crate::GpuError;
 use crate::fault::{FaultSink, FaultSite};
 use crate::launch_u32;
-use crate::rope_neox::{F16Sink, HEAD, KvSink, Q8Sink, q8_plane_lens};
+use crate::rope_neox::{F16Sink, HEAD, KvSink, Q8Sink, QuantSink, q8_plane_lens};
 use crate::rope_table::rope_pair_rn;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
-use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, warp};
+use cuda_device::{
+    DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
+};
 use cuda_host::cuda_module;
+use model::arch::kv_quant::KvPair;
 use std::sync::Arc;
 
 /// Threads per block: one per two values of a head.
@@ -311,6 +314,80 @@ mod rope_norm_kernels {
             )
         };
     }
+
+    /// Quantized twin of `rope_norm_append_q8` supporting all 25 `(k_fmt, v_fmt)` combinations
+    /// (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`) with optional FWHT-128 per side.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            q.len() >= m * n_head * 128,
+            k.len() >= m * n_kv * 128,
+            v.len() >= m * n_kv * 128,
+            table.len() >= ctx * 128,
+            pos.len() >= m,
+            kq.len() >= n_kv * ctx * k_words,
+            kd.len() >= n_kv * ctx * k_scales,
+            vq.len() >= n_kv * ctx * v_words,
+            vd.len() >= n_kv * ctx * v_scales
+        )
+    )]
+    pub fn rope_norm_append_quant(
+        table: &[f32],
+        pos: &[u32],
+        v: &[f32],
+        n_head: u32,
+        n_kv: u32,
+        ctx: u32,
+        m: u32,
+        k_fmt: u32,
+        v_fmt: u32,
+        k_words: u32,
+        k_scales: u32,
+        v_words: u32,
+        v_scales: u32,
+        fault: FaultSink,
+        q: DisjointSlice<f32>,
+        k: DisjointSlice<f32>,
+        kq: DisjointSlice<u32>,
+        kd: DisjointSlice<u16>,
+        vq: DisjointSlice<u32>,
+        vd: DisjointSlice<u16>,
+    ) {
+        static mut ROW: SharedArray<f32, 128> = SharedArray::UNINIT;
+        let _ = (k_words, k_scales, v_words, v_scales);
+        // SAFETY: ROW is this block's own 128-f32 shared buffer; the launch contract bounds every
+        // plane for `(k_fmt, v_fmt)`.
+        unsafe {
+            norm_append(
+                table,
+                pos,
+                v,
+                n_head,
+                n_kv,
+                ctx,
+                m,
+                fault,
+                q,
+                k,
+                QuantSink {
+                    kq,
+                    kd,
+                    vq,
+                    vd,
+                    k_fmt,
+                    v_fmt,
+                    smem: SharedArray::as_raw_mut_ptr(&raw mut ROW),
+                },
+            )
+        };
+    }
 }
 
 /// [`RopeNormKernels::enqueue_rope_norm_append`]'s arguments: `m` tokens of
@@ -501,6 +578,97 @@ impl RopeNormKernels {
             .prepare_rope_norm_append_q8(LaunchConfig1D::new(grid, THREADS_U32, 0))?;
         self.module.rope_norm_append_q8(
             stream, &prep, table, pos, v, n_head, n_kv, ctx, m, fault, q, k, kq, kd, vq, vd,
+        )?;
+        Ok(())
+    }
+
+    /// [`RopeNormKernels::enqueue_rope_norm_append_q8`] generalized to arbitrary `(k_fmt, v_fmt)`
+    /// `KvPair`.
+    pub fn enqueue_rope_norm_append_quant(
+        &self,
+        stream: &CudaStream,
+        args: NormQ8Args<'_>,
+        fmt: KvPair,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_rope_norm_append_quant";
+        let NormQ8Args {
+            q,
+            k,
+            v,
+            table,
+            pos,
+            n_head,
+            n_kv,
+            ctx,
+            m,
+            fault,
+            kq,
+            kd,
+            vq,
+            vd,
+        } = args;
+        if n_head == 0 || n_kv == 0 || m == 0 || ctx == 0 || m > ctx {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "need n_head, n_kv, ctx >= 1 and 1 <= m <= ctx, got n_head={n_head} \
+                     n_kv={n_kv} ctx={ctx} m={m}"
+                ),
+            ));
+        }
+        let k_w = fmt.k.row_code_words(HEAD).unwrap();
+        let k_s = fmt.k.row_scale_u16s(HEAD).unwrap();
+        let v_w = fmt.v.row_code_words(HEAD).unwrap();
+        let v_s = fmt.v.row_scale_u16s(HEAD).unwrap();
+        let rows = n_kv * ctx;
+        let lens = [
+            ("q", q.len(), m * n_head * HEAD),
+            ("k", k.len(), m * n_kv * HEAD),
+            ("v", v.len(), m * n_kv * HEAD),
+            ("table", table.len(), ctx * HEAD),
+            ("pos", pos.len(), m),
+            ("kq", kq.len(), rows * k_w),
+            ("kd", kd.len(), rows * k_s),
+            ("vq", vq.len(), rows * v_w),
+            ("vd", vd.len(), rows * v_s),
+        ];
+        if let Some((name, got, need)) = lens.iter().find(|(_, got, need)| got < need) {
+            return Err(GpuError::shape(
+                what,
+                format!("{name}.len() {got} < {need}"),
+            ));
+        }
+        let grid = launch_u32(what, "grid", m * (n_head + n_kv))?;
+        let n_head = launch_u32(what, "n_head", n_head)?;
+        let n_kv = launch_u32(what, "n_kv", n_kv)?;
+        let ctx = launch_u32(what, "ctx", ctx)?;
+        let m = launch_u32(what, "m", m)?;
+        let prep = self
+            .module
+            .prepare_rope_norm_append_quant(LaunchConfig1D::new(grid, THREADS_U32, 0))?;
+        self.module.rope_norm_append_quant(
+            stream,
+            &prep,
+            table,
+            pos,
+            v,
+            n_head,
+            n_kv,
+            ctx,
+            m,
+            fmt.k.tag(),
+            fmt.v.tag(),
+            k_w as u32,
+            k_s as u32,
+            v_w as u32,
+            v_s as u32,
+            fault,
+            q,
+            k,
+            kq,
+            kd,
+            vq,
+            vd,
         )?;
         Ok(())
     }

@@ -99,8 +99,9 @@ fn latent_spans<'a>(
     [latent, index, pooled]: [&'a mut DeviceTensor<u16>; 3],
     n: usize,
 ) -> Result<[Spans<'a>; 3], GpuError> {
+    let lat_cols = latent.cols();
     Ok([
-        Spans::by_position(latent.buf_mut(), 1, 0, n, LATENT)?,
+        Spans::by_position(latent.buf_mut(), 1, 0, n, lat_cols)?,
         Spans::by_position(index.buf_mut(), 1, 0, n, INDEX_ROW)?,
         Spans::by_pool(pooled.buf_mut(), 1, 0, n, (POOL, INDEX_HEAD))?,
     ])
@@ -412,7 +413,14 @@ pub fn seq_bytes(inputs: &PlanInputs, ctx: usize, drafts: bool) -> u64 {
             Mixer::Latent(_) => (kda, latent + 1),
             _ => (kda, latent),
         });
-    let positional = |n: usize| (n * (LATENT + INDEX_ROW) + pools_for(n) * INDEX_HEAD) as u64 * f16;
+    let trunk_lat = inputs
+        .kv
+        .latent_kv()
+        .packed_row_u16s(LATENT)
+        .unwrap_or(LATENT);
+    let trunk_pos =
+        |n: usize| (n * (trunk_lat + INDEX_ROW) + pools_for(n) * INDEX_HEAD) as u64 * f16;
+    let draft_pos = |n: usize| (n * (LATENT + INDEX_ROW) + pools_for(n) * INDEX_HEAD) as u64 * f16;
     // The load's every KDA layer one shape (`body::dims_of`): heads of the
     // head count each, the head dim the kernels'.
     let shape = LinearShape {
@@ -421,6 +429,6 @@ pub fn seq_bytes(inputs: &PlanInputs, ctx: usize, drafts: bool) -> u64 {
         map: KHeadMap::Tiled,
     };
     let recurrent = 2 * kda * (shape.state_len() + shape.ring_len()) as u64 * f32;
-    let draft = |n: usize| positional(n) + 3 * (HC_STREAMS * hp.n_embd) as u64 * f32;
-    latent * positional(ctx) + recurrent + u64::from(drafts) * draft(ctx)
+    let draft = |n: usize| draft_pos(n) + 3 * (HC_STREAMS * hp.n_embd) as u64 * f32;
+    latent * trunk_pos(ctx) + recurrent + u64::from(drafts) * draft(ctx)
 }

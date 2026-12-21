@@ -1589,13 +1589,14 @@ fn chunk_rows(
     // The staged attention's segment pass and merge, then the commit.
     let attended = ent.of(
         2,
-        cx.k.attn.enqueue_staged(
+        cx.k.attn.enqueue_staged_fmt(
             stream,
             args,
             Staged {
                 rows: &staged,
                 base: &base,
             },
+            d.comp_kv,
         ),
     );
     let committed = attended.and_then(|()| {

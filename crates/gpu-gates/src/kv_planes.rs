@@ -3,6 +3,27 @@
 //! bytes are their sum, which the description's layout counts (`KvLayout::layer_bytes`).
 
 use bloomery_gpu::rope_neox::q8_plane_lens;
+use model::arch::kv_quant::KvPair;
+
+/// One GQA layer's cache planes' bytes at `rows` positions onto `planes`, in the order the body
+/// allocates them (`KvPlanes::zeroed` / `KvPlanes::roomed_backed`), for an arbitrary [`KvPair`].
+pub fn layer_planes_pair(planes: &mut Vec<u64>, n_kv: usize, head: usize, kv: KvPair, rows: u64) {
+    if kv.is_f16() {
+        let bytes = n_kv as u64 * rows * head as u64 * 2;
+        planes.push(bytes);
+        planes.push(bytes);
+        return;
+    }
+    let rows = usize::try_from(rows).expect("a cache of usize rows");
+    for side in [kv.k, kv.v] {
+        let words = n_kv * rows * side.row_code_words(head).expect("valid head dim for KV");
+        let scales = n_kv * rows * side.row_scale_u16s(head).expect("valid head dim for KV");
+        planes.push(4 * words as u64);
+        if scales > 0 {
+            planes.push(2 * scales as u64);
+        }
+    }
+}
 
 /// One GQA layer's cache planes' bytes at `rows` positions onto `planes`, in the order the body
 /// allocates them: f16's `k` and `v`, or with `q8` (the cache in q8_0's two-plane layout) `kq,kd,vq,vd` —
@@ -17,15 +38,14 @@ pub fn layer_planes(planes: &mut Vec<u64>, n_kv: usize, head: usize, q8: bool, r
         planes.push(4 * words as u64);
         planes.push(2 * scales as u64);
     } else {
-        let bytes = n_kv as u64 * rows * head as u64 * 2;
-        planes.push(bytes);
-        planes.push(bytes);
+        layer_planes_pair(planes, n_kv, head, KvPair::F16, rows);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use model::arch::kv_quant::KvSideFmt;
     use runtime::stores::kv_plane_bytes;
 
     const KV_HEADS: usize = 8;
@@ -45,6 +65,32 @@ mod tests {
                     planes.iter().sum::<u64>(),
                     kv_plane_bytes(KV_HEADS, HEAD, q8, rows),
                     "q8 {q8} at {rows} rows"
+                );
+            }
+            for (pair, count) in [
+                (
+                    KvPair {
+                        k: KvSideFmt::F16,
+                        v: KvSideFmt::Hq4,
+                    },
+                    3,
+                ),
+                (
+                    KvPair {
+                        k: KvSideFmt::Hq4,
+                        v: KvSideFmt::Hq3,
+                    },
+                    4,
+                ),
+            ] {
+                let mut planes = Vec::new();
+                layer_planes_pair(&mut planes, KV_HEADS, HEAD, pair, rows);
+                assert_eq!(planes.len(), count);
+                let kb = pair.k.row_bytes(HEAD as u64).unwrap();
+                let vb = pair.v.row_bytes(HEAD as u64).unwrap();
+                assert_eq!(
+                    planes.iter().sum::<u64>(),
+                    runtime::stores::kv_plane_bytes_pair(KV_HEADS, kb, vb, rows),
                 );
             }
         }

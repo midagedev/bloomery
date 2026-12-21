@@ -561,7 +561,8 @@ macro_rules! mma_segment_walk {
         scale: $scale:ident,
         tid: $tid:ident,
         part_v: $part_v:ident,
-        part_ms: $part_ms:ident $(,)?
+        part_ms: $part_ms:ident $(,
+        comp_quant: ($q_is_win:expr, $q_comp:ident, $q_fmt:ident))? $(,)?
     ) => {{
         // The group's query rows, f32 pairs rounded to one f16 pair each:
         // warp `wid` stages row `wid`, its lanes walking the row's words. The
@@ -630,23 +631,15 @@ macro_rules! mma_segment_walk {
                 let row = wid * $crate::flash::MMA_KROWS_PER_WARP + rr;
                 let $key = blk + row;
                 let live = $key < $hi_max;
-                let mut raw = [0u32; $width / 64];
-                for i in 0..const { $width / 64 } {
-                    ::cuda_device::thread::__unroll_config::<{ 0 }>();
-                    let ww = lane + i * 32;
-                    if live {
-                        // The caller's row expression stays outside the
-                        // unsafe block: a gathering source's index load is
-                        // its own unsafe operation, with its own SAFETY.
-                        let src_row: usize = $row;
-                        // SAFETY: key < hi, so `src_row` names a row of the
-                        // source, and 2 * ww < width puts the load inside
-                        // it (the caller's contract).
-                        unsafe {
-                            raw[i] = *$kvw.add(src_row * ($width_rt / 2) + ww);
-                        }
-                    }
-                }
+                let raw = $crate::mma_segment_walk!(@stage_row
+                    width: $width,
+                    width_rt: $width_rt,
+                    kvw: $kvw,
+                    key: $key => $row,
+                    live: live,
+                    lane: lane,
+                    $(comp_quant: ($q_is_win, $q_comp, $q_fmt))?
+                );
                 for i in 0..const { $width / 64 } {
                     ::cuda_device::thread::__unroll_config::<{ 0 }>();
                     let ww = lane + i * 32;
@@ -872,6 +865,67 @@ macro_rules! mma_segment_walk {
                     *$part_ms.get_unchecked_mut(2 * idx) = mx;
                     *$part_ms.get_unchecked_mut(2 * idx + 1) = ss;
                 }
+            }
+        }
+    }};
+    (
+        @stage_row
+        width: $width:expr,
+        width_rt: $width_rt:ident,
+        kvw: $kvw:ident,
+        key: $key:ident => $row:expr,
+        live: $live:ident,
+        lane: $lane:ident,
+    ) => {{
+        let mut raw = [0u32; $width / 64];
+        for i in 0..const { $width / 64 } {
+            ::cuda_device::thread::__unroll_config::<{ 0 }>();
+            let ww = $lane + i * 32;
+            if $live {
+                // The caller's row expression stays outside the unsafe block:
+                // a gathering source's index load is its own unsafe operation.
+                let src_row: usize = $row;
+                // SAFETY: key < hi, so `src_row` names a row of the source,
+                // and 2 * ww < width puts the load inside it.
+                unsafe {
+                    raw[i] = *$kvw.add(src_row * ($width_rt / 2) + ww);
+                }
+            }
+        }
+        raw
+    }};
+    (
+        @stage_row
+        width: $width:expr,
+        width_rt: $width_rt:ident,
+        kvw: $kvw:ident,
+        key: $key:ident => $row:expr,
+        live: $live:ident,
+        lane: $lane:ident,
+        comp_quant: ($q_is_win:expr, $q_comp:ident, $q_fmt:ident)
+    ) => {{
+        if $q_is_win {
+            let mut raw = [0u32; $width / 64];
+            for i in 0..const { $width / 64 } {
+                ::cuda_device::thread::__unroll_config::<{ 0 }>();
+                let ww = $lane + i * 32;
+                if $live {
+                    let src_row: usize = $row;
+                    // SAFETY: window segment is lossless FP16, row inside source.
+                    unsafe {
+                        raw[i] = *$kvw.add(src_row * ($width_rt / 2) + ww);
+                    }
+                }
+            }
+            raw
+        } else {
+            let src_row: usize = if $live { $row } else { 0 };
+            // SAFETY: `!window` segment reads packed quantized rows of `$q_comp`; all 32 lanes
+            // call together with warp-uniform `$live`.
+            unsafe {
+                $crate::kv_quant_mla512::stage_quant_row_warp(
+                    $q_fmt, $q_comp, src_row, $live, $lane,
+                )
             }
         }
     }};

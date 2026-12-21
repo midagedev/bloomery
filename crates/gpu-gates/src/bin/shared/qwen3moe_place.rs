@@ -44,7 +44,7 @@ use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::generate::{Place, PlaceWhy, SEAT_STEPS, TierRule, choose_ctx, short_in};
 use bloomery_gpu_gates::image_plan;
-use bloomery_gpu_gates::kv_planes::layer_planes;
+use bloomery_gpu_gates::kv_planes::layer_planes_pair;
 use bloomery_gpu_gates::qwen_seat::{Family, decode_mma};
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::residency38::{checkpoints_pinned, reserve_checkpoints};
@@ -419,7 +419,7 @@ fn mtp_cost_of(inputs: &Inputs, file: &Split) -> Result<MtpCost, GateError> {
 )]
 pub fn mtp_card_bytes(file: &Split, kv: KvQ8, positions: u64) -> Result<u64, GateError> {
     let mut inputs = q35::PlanInputs::describe(file)?;
-    inputs.kv = inputs.kv.in_q8_if(kv == KvQ8::Q8);
+    inputs.kv = inputs.kv.with_kv(kv.pair());
     Ok(mtp_cost_of(&Inputs::Qwen35(Box::new(inputs)), file)?.at(positions))
 }
 
@@ -454,9 +454,7 @@ impl PlaceQ3 {
     ) -> Result<PlaceQ3, GateError> {
         let place = PlaceQ3::resolve(place, census, "qwen3moe")?;
         let mut inputs = q3::PlanInputs::read(file)?;
-        if kv == KvQ8::Q8 {
-            inputs.kv = inputs.kv.in_q8();
-        }
+        inputs.kv = inputs.kv.with_kv(kv.pair());
         let inputs = Inputs::Qwen3(inputs);
         let arena = Qwen3moeModel::placed_arena_bytes(file, ctx)?;
         let media = Media {
@@ -527,7 +525,7 @@ impl PlaceQ3 {
         let mut inputs = q35::PlanInputs::describe(file)?;
         let arch = Family::of_spec(&inputs.spec).map_or(Program::Qwen35Body.name(), Family::name);
         let place = PlaceQ3::resolve(place, census, arch)?;
-        inputs.kv = inputs.kv.in_q8_if(o.kv == KvQ8::Q8);
+        inputs.kv = inputs.kv.with_kv(o.kv.pair());
         let tables = if o.media {
             let head = inputs.spec.gqa().ok_or(
                 "the description holds no attention layer to rotate an image's positions by",
@@ -860,21 +858,15 @@ fn kv_bytes(
         for l in layers.clone() {
             match inputs {
                 Inputs::Qwen3(i) => {
-                    layer_planes(
-                        &mut planes,
-                        i.hp.n_head_kv,
-                        i.hp.head_dim,
-                        kv == KvQ8::Q8,
-                        rows,
-                    );
+                    layer_planes_pair(&mut planes, i.hp.n_head_kv, i.hp.head_dim, kv.pair(), rows);
                 }
                 Inputs::Qwen35(i) => match i.spec.layers.get(l).map(|layer| &layer.mixer) {
                     Some(Mixer::Gqa(g)) => {
-                        layer_planes(
+                        layer_planes_pair(
                             &mut planes,
                             g.kv_heads as usize,
                             g.head_dim as usize,
-                            kv == KvQ8::Q8,
+                            kv.pair(),
                             rows,
                         );
                     }

@@ -44,6 +44,60 @@ const _: () = assert!(
         == 64
 );
 
+/// Fixed balanced 256-bit Rademacher sign mask (`128` ones, `128` zeros) for head-256 FWHT
+/// (`R_256 = D · H_256 · D`, used by Qwen3.5 / Qwen3.6 / Qwen3.8 / Qwen4).
+pub const RADEMACHER_SIGN_BITS_256: [u32; 8] = [
+    0x96A5_3C69,
+    0x5A36_C9A5,
+    0xC369_A55A,
+    0x39C6_6A93,
+    0xA593_6C3A,
+    0x6C5A_93C6,
+    0x936C_5A96,
+    0x59A6_C365,
+];
+
+const _: () = {
+    let mut ones = 0u32;
+    let mut i = 0usize;
+    while i < 8 {
+        ones += RADEMACHER_SIGN_BITS_256[i].count_ones();
+        i += 1;
+    }
+    assert!(ones == 128);
+};
+
+/// Fixed balanced 512-bit Rademacher sign mask (`256` ones, `256` zeros) for 512-dim MLA latent
+/// FWHT (`R_512 = D · H_512 · D`, shared by DeepSeek V4.1 and GLM-5.3-Flash).
+pub const RADEMACHER_SIGN_BITS_512: [u32; 16] = [
+    0x96A5_3C69,
+    0x5A36_C9A5,
+    0xC369_A55A,
+    0x39C6_6A93,
+    0xA593_6C3A,
+    0x6C5A_93C6,
+    0x936C_5A96,
+    0x59A6_C365,
+    0xC639_5A6C,
+    0x3A65_96A3,
+    0x65C9_3A59,
+    0x9A53_C636,
+    0x53CA_695C,
+    0xAC35_95A6,
+    0x369C_A653,
+    0xC963_59CA,
+];
+
+const _: () = {
+    let mut ones = 0u32;
+    let mut i = 0usize;
+    while i < 16 {
+        ones += RADEMACHER_SIGN_BITS_512[i].count_ones();
+        i += 1;
+    }
+    assert!(ones == 256);
+};
+
 /// Storage format of one side (K or V) of a full-attention KV cache layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum KvSideFmt {
@@ -155,6 +209,50 @@ impl KvSideFmt {
         blocks.checked_mul(per_block)
     }
 
+    /// Packed contiguous row width in `u16` elements (`[codes | scales]`) for MLA latent caches
+    /// (`width = 512`: `512` for `f16`, `272` for `q8_0`, `160` for `hq4_1`, `144` for `hq4`,
+    /// `112` for `hq3`).
+    #[must_use]
+    pub const fn packed_row_u16s(self, width: usize) -> Option<usize> {
+        let Some(bytes) = self.row_bytes(width as u64) else {
+            return None;
+        };
+        if !bytes.is_multiple_of(2) {
+            return None;
+        }
+        Some((bytes / 2) as usize)
+    }
+
+    /// Resolve `--cache-type-k` (`k`) and `--cache-type-v` (`v`) for an MLA architecture where K
+    /// and V share a single latent row (`K == V`):
+    /// - Neither set => `f16`.
+    /// - One set => that format.
+    /// - Both set and equal => that format.
+    /// - Both set and different => named refusal explaining MLA shares one K=V latent plane.
+    pub fn from_mla_flags(k: Option<&str>, v: Option<&str>) -> Result<KvSideFmt, String> {
+        let parse_one = |flag: &str, word: &str| -> Result<KvSideFmt, String> {
+            KvSideFmt::parse(word)
+                .ok_or_else(|| format!("{flag} takes {}, not {word:?}", KvSideFmt::VALID_WORDS))
+        };
+        match (k, v) {
+            (None, None) => Ok(KvSideFmt::F16),
+            (Some(kw), None) => parse_one("--cache-type-k", kw),
+            (None, Some(vw)) => parse_one("--cache-type-v", vw),
+            (Some(kw), Some(vw)) => {
+                let kf = parse_one("--cache-type-k", kw)?;
+                let vf = parse_one("--cache-type-v", vw)?;
+                if kf == vf {
+                    Ok(kf)
+                } else {
+                    Err(format!(
+                        "MLA shares one K=V latent cache: --cache-type-k {kf} and --cache-type-v \
+                         {vf} must match (pass only --cache-type-k, or the same format for both)"
+                    ))
+                }
+            }
+        }
+    }
+
     /// Effective bits per stored scalar value.
     #[must_use]
     pub const fn bits_per_value(self) -> f32 {
@@ -262,16 +360,38 @@ impl fmt::Display for KvPair {
 #[must_use]
 pub fn fwht_128_host(x: &[f32; 128]) -> [f32; 128] {
     const INV_SQRT_128: f32 = 0.088_388_35;
+    fwht_host_impl::<128, 4>(x, &RADEMACHER_SIGN_BITS, INV_SQRT_128)
+}
+
+/// Host reference of the self-inverse randomized Walsh-Hadamard transform `R_256(x) = D · H_256 · D · x`.
+#[must_use]
+pub fn fwht_256_host(x: &[f32; 256]) -> [f32; 256] {
+    const INV_SQRT_256: f32 = 0.062_5;
+    fwht_host_impl::<256, 8>(x, &RADEMACHER_SIGN_BITS_256, INV_SQRT_256)
+}
+
+/// Host reference of the self-inverse randomized Walsh-Hadamard transform `R_512(x) = D · H_512 · D · x`.
+#[must_use]
+pub fn fwht_512_host(x: &[f32; 512]) -> [f32; 512] {
+    const INV_SQRT_512: f32 = 0.044_194_174;
+    fwht_host_impl::<512, 16>(x, &RADEMACHER_SIGN_BITS_512, INV_SQRT_512)
+}
+
+fn fwht_host_impl<const N: usize, const W: usize>(
+    x: &[f32; N],
+    bits: &[u32; W],
+    inv_sqrt: f32,
+) -> [f32; N] {
     let mut a = *x;
     for (i, v) in a.iter_mut().enumerate() {
-        let bit = (RADEMACHER_SIGN_BITS[i >> 5] >> (i & 31)) & 1;
+        let bit = (bits[i >> 5] >> (i & 31)) & 1;
         *v = f32::from_bits(v.to_bits() ^ (bit << 31));
     }
     let mut len = 1usize;
-    while len < 128 {
+    while len < N {
         let step = len * 2;
         let mut base = 0usize;
-        while base < 128 {
+        while base < N {
             for j in 0..len {
                 let u = a[base + j];
                 let v = a[base + j + len];
@@ -283,8 +403,8 @@ pub fn fwht_128_host(x: &[f32; 128]) -> [f32; 128] {
         len = step;
     }
     for (i, v) in a.iter_mut().enumerate() {
-        *v *= INV_SQRT_128;
-        let bit = (RADEMACHER_SIGN_BITS[i >> 5] >> (i & 31)) & 1;
+        *v *= inv_sqrt;
+        let bit = (bits[i >> 5] >> (i & 31)) & 1;
         *v = f32::from_bits(v.to_bits() ^ (bit << 31));
     }
     a
@@ -384,6 +504,73 @@ mod tests {
         let max_k = k.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
         let max_rk = rk.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
         assert!(max_rk < max_k * 0.25, "max_k={max_k} max_rk={max_rk}");
+    }
+
+    #[test]
+    fn fwht_256_and_512_are_orthogonal_self_inverse_and_pack_sizes_agree() {
+        let mut x256 = [0.0f32; 256];
+        let mut y256 = [0.0f32; 256];
+        for i in 0..256 {
+            x256[i] = (i as f32 * 0.29).sin() * if i == 41 { 18.0 } else { 1.0 };
+            y256[i] = (i as f32 * 0.61).cos() * if i == 199 { 14.0 } else { 1.0 };
+        }
+        let rx256 = fwht_256_host(&x256);
+        let ry256 = fwht_256_host(&y256);
+        let rrx256 = fwht_256_host(&rx256);
+        let inv256 = x256
+            .iter()
+            .zip(&rrx256)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(inv256 < 1e-5, "fwht_256 involution error {inv256}");
+        let dot256: f32 = x256.iter().zip(&y256).map(|(a, b)| a * b).sum();
+        let rdot256: f32 = rx256.iter().zip(&ry256).map(|(a, b)| a * b).sum();
+        assert!((dot256 - rdot256).abs() < 1e-4, "{dot256} vs {rdot256}");
+
+        let mut x512 = [0.0f32; 512];
+        let mut y512 = [0.0f32; 512];
+        for i in 0..512 {
+            x512[i] = (i as f32 * 0.17).sin() * if i == 113 { 25.0 } else { 1.0 };
+            y512[i] = (i as f32 * 0.43).cos() * if i == 407 { 22.0 } else { 1.0 };
+        }
+        let rx512 = fwht_512_host(&x512);
+        let ry512 = fwht_512_host(&y512);
+        let rrx512 = fwht_512_host(&rx512);
+        let inv512 = x512
+            .iter()
+            .zip(&rrx512)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(inv512 < 1e-5, "fwht_512 involution error {inv512}");
+        let dot512: f32 = x512.iter().zip(&y512).map(|(a, b)| a * b).sum();
+        let rdot512: f32 = rx512.iter().zip(&ry512).map(|(a, b)| a * b).sum();
+        assert!((dot512 - rdot512).abs() < 1e-3, "{dot512} vs {rdot512}");
+
+        // Packed row u16 widths for MLA LATENT = 512.
+        for (fmt, u16s) in [
+            (KvSideFmt::F16, 512),
+            (KvSideFmt::Q8_0, 272),
+            (KvSideFmt::Hq4_1, 160),
+            (KvSideFmt::Hq4, 144),
+            (KvSideFmt::Hq3, 112),
+        ] {
+            assert_eq!(fmt.packed_row_u16s(512), Some(u16s), "{fmt}");
+            assert_eq!(fmt.row_bytes(512), Some((u16s * 2) as u64), "{fmt}");
+        }
+        assert_eq!(
+            KvSideFmt::from_mla_flags(None, None).unwrap(),
+            KvSideFmt::F16
+        );
+        assert_eq!(
+            KvSideFmt::from_mla_flags(Some("hq4"), None).unwrap(),
+            KvSideFmt::Hq4
+        );
+        assert_eq!(
+            KvSideFmt::from_mla_flags(Some("q4_0"), Some("hq4")).unwrap(),
+            KvSideFmt::Hq4
+        );
+        let err = KvSideFmt::from_mla_flags(Some("q8_0"), Some("hq4")).unwrap_err();
+        assert!(err.contains("MLA shares one K=V latent cache"), "{err}");
     }
 
     #[test]

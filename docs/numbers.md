@@ -6,6 +6,61 @@ The reference engines' rows are on
 [rig-log's bench page](https://github.com/midagedev/rig-log/blob/main/docs/bloomery-bench.md) with their flags,
 measured in the same sitting as ours (the Mac's in [its own log](https://github.com/midagedev/rig-log/blob/main/log/2026-10-25.md#mac-m4pro-xeng)). Conditions: [`performance.md`](performance.md#conditions-of-the-numbers).
 
+## Hadamard-rotated KV cache quantization (RTX 5090 32 GB)
+
+Measured on workstation `ws` (NVIDIA GeForce RTX 5090 32 GB, `sm_120`, `ptxas 13.3.73`, 256 GiB host RAM), release
+`bloomery-serve` binary with `--cache-type-k` (`-ctk`) and `--cache-type-v` (`-ctv`). All 26 hot prefill/decode/append
+kernels across H128, MLA-512, and GQA-256 compile with **0 bytes PTX spill** on `sm_120` (all 3 GPU parity test suites
+`hw_kv_quant_{h128,mla512,gqa}_matches_f16_reference` pass with 0 faults).
+
+### GPU kernel cosine similarity vs `f16` reference (`bloomery-gpu --lib hw_kv_quant_`)
+
+| Kernel family | Seats | `q8_0` | `k=q8_0 / v=hq4` | `hq4_1` | `hq4` | `hq3` |
+|---|---|---:|---:|---:|---:|---:|
+| **H128** (`no-turn` / `Neox`) | `glimmer`, `flint`, `ergo` | 0.999994 / 0.999981 | 0.999586 / 0.998535 | 0.999697 / 0.998900 | 0.999523 / 0.998430 | 0.997892 / 0.992822 |
+| **MLA-512** (`dense` & `sparse`) | `ds41`, `glm` | 0.999984 | — *(single latent)* | 0.998914 | 0.998500 | 0.993230 |
+| **GQA HEAD=128** (`dec` / `pre`) | `qwen3` | 0.999999 | 0.999018 | 0.999333 | 0.998906 | 0.994958 |
+| **GQA HEAD=256** (`p4` / `QSA sel`, gated) | `qwen38`, `qwen3` | 0.999999 | 0.999669 / 0.999664 | 0.999746 / 0.999742 | 0.999608 / 0.999602 | 0.998133 / 0.998106 |
+
+### Real-model KV footprint & live serving (RTX 5090 32 GB, `--cache-ram 4096`, greedy)
+
+Each live run served a 2-turn long-document 4-fact recall test (`ORION-7492-DELTA`, `8831-KESTREL`, `BOREALIS-914`,
+`14.2 ms`; Turn 2 reuses the cached prefix). Every row below achieved **4/4 exact recall** with 0 faults.
+
+**Qwen4-35B-A3B `UD-Q4_K_XL` (34 GB, whole card + MTP38 draft):** live at `--ctx 32768`, Turn 1 = 6,182 prompt tokens,
+Turn 2 = 4,096 cached + 2,084 prompt tokens; `1M` KV column from `--plan --parallel 4 --slot-ctx 262144` (`host_kv_grow`).
+
+| KV format | 4×256K (1M) KV bytes | Savings *(derived)* | Turn 1 prefill (tok/s) | Turn 1 / Turn 2 decode (tok/s) | Recall |
+|---|---:|---:|---:|---:|---|
+| `f16` | 20.80 GB | — | 12,715.2 | 373.9 / 427.4 | 4/4 |
+| `q8_0` | 10.74 GB | −48.4 % (1.94×) | 12,203.6 | 357.8 / 428.6 | 4/4 |
+| `k=q8_0 / v=hq4` | 8.05 GB | −61.3 % (2.58×) | 7,095.8 | **374.6** / 397.6 | 4/4 |
+| `hq4_1` | 6.04 GB | −71.0 % (3.44×) | 5,469.3 | 303.9 / 399.0 | 4/4 |
+| `hq4` | 5.37 GB | −74.2 % (3.88×) | 5,463.1 | 326.3 / 379.6 | 4/4 |
+| `hq3` | **4.03 GB** | **−80.6 % (5.17×)** | 5,502.3 | 314.4 / 374.9 | 4/4 |
+
+**GLM-5.3-Flash `UD-Q4_K_XL` (186 GB, RTX 5090 + host MoE):** live at `--ctx 32768`, Turn 1 = 3,408 prompt tokens,
+Turn 2 = 3,072 cached + 328 prompt tokens; `card_experts` column from `--plan --ctx 131072`.
+
+| KV format | GPU experts @ 128K (`--plan`) | Freed VRAM for experts | Turn 1 prefill (tok/s) | Turn 1 / Turn 2 decode (tok/s) | Recall |
+|---|---:|---:|---:|---:|---|
+| `f16` | 1,224 (18.77 GB) | — | 213.9 | 25.6 / 26.5 | 4/4 |
+| `q8_0` | 1,270 (19.48 GB) | +0.71 GB (+46 exp) | 209.8 | 25.1 / 27.1 | 4/4 |
+| `hq4_1` | 1,292 (19.81 GB) | +1.04 GB (+68 exp) | **218.9** | **26.6** / 28.0 | 4/4 |
+| `hq4` | 1,295 (19.86 GB) | +1.09 GB (+71 exp) | 209.7 | 25.9 / 26.8 | 4/4 |
+| `hq3` | **1,302** (19.96 GB) | **+1.20 GB (+78 exp)** | 215.6 | 25.5 / **28.2** | 4/4 |
+
+**DeepSeek-V4.1-Flash `Q3_K_M` + Engram `Q8_0` (440 GB, RTX 5090 + host MoE):** live at `--ctx 32768`, Turn 1 = 3,545
+prompt tokens, Turn 2 = 3,536 prompt tokens (`--plan --ctx 131072` shrinks `host_kv_grow` from `5.35 GB` to `5.10 GB`
+including unquantized RoPE/index planes).
+
+| KV format | Turn 1 prefill (tok/s) | Turn 1 / Turn 2 decode (tok/s) | Recall |
+|---|---:|---:|---|
+| `f16` | 454.6 | 38.6 / 55.9 | 4/4 |
+| `q8_0` | 482.5 | 37.6 / 53.5 | 4/4 |
+| `hq4` | 450.3 | **40.8** / 53.9 | 4/4 |
+| `hq3` | **508.7** | 40.1 / 48.6 | 4/4 |
+
 ## 0.4.11 additions — RTX 5090 32 GB & DGX Spark GB10
 
 ### Muse Glimmer 1.5 30B DFlash-2 same-lease A/B on one RTX 5090 32 GB (`docs/cards/glimmer-perf-5090.card`)

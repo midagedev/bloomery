@@ -233,7 +233,7 @@ fn trunk_terms(
     format: KvQ8,
 ) -> Result<(ModelTensors, usize, u64), GateError> {
     let read = model::arch::spec(split).map_err(|e| format!("the header: {e}"))?;
-    let kv = q35::KvLayout::trunk_bytes(&read.spec, ctx, format == KvQ8::Q8)?;
+    let kv = q35::KvLayout::trunk_bytes_kv(&read.spec, ctx, format.pair())?;
     Ok((read.tensors, read.spec.layers.len(), kv))
 }
 

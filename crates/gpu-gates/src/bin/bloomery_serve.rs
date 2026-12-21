@@ -2388,10 +2388,16 @@ models (the --model word is optional with a model file: the file's architecture 
                     "--hf o/r --parallel 4 -c 7",
                     "each of the 4 slots serves 1 positions",
                 ),
+                (qwen3, "--hf o/r --cache-type-k fp8", "--cache-type-k takes"),
                 (
-                    qwen3,
-                    "--hf o/r --cache-type-k q4_0",
-                    "--cache-type-k takes f16 or q8_0",
+                    ds41,
+                    "--hf o/r -ctk q8_0 -ctv hq4",
+                    "MLA shares one K=V latent cache",
+                ),
+                (
+                    glm,
+                    "--hf o/r -ctk q8_0 -ctv hq4",
+                    "MLA shares one K=V latent cache",
                 ),
             ] {
                 let e = refusal(word, s);
@@ -2481,7 +2487,20 @@ models (the --model word is optional with a model file: the file's architecture 
                     "--hf nvidia/Qwen3.8-Flash-Next-FP4-Local --alias --cache-ram -ngl all",
                 ),
                 (ds41, "--hf o/r --parallel 4 -c 8"),
+                (ds41, "--hf o/r -ctk hq4"),
+                (ds41, "--hf o/r --cache-type-k hq4_1 --cache-type-v hq4_1"),
+                (glm, "--hf o/r -ctk hq4"),
+                (glm, "--hf o/r --cache-type-k q8_0 --cache-type-v q8_0"),
                 (qwen3, "--hf o/r --cache-type-k q8_0"),
+                (qwen3, "--hf o/r -ctk q8_0 -ctv hq4"),
+                (qwen38, "--hf o/r -ctk q8_0 -ctv hq4"),
+                (qwen38, "--hf o/r --cache-type-k hq4_1 --cache-type-v hq3"),
+                (
+                    Some(Word::Seat(seat("flint"))),
+                    "--hf o/r -ctk q8_0 -ctv hq4",
+                ),
+                #[cfg(feature = "ergo")]
+                (Some(Word::Seat(seat("ergo"))), "--hf o/r -ctk hq4 -ctv hq3"),
                 #[cfg(feature = "glimmer")]
                 (
                     Some(Word::Seat(seat("glimmer"))),

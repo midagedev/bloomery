@@ -540,7 +540,7 @@ impl Mtp38 {
         };
         // The draft's store in the target's cache format (the plan's), its
         // rows backed as the walks reach them ([`Mtp38::run_walk`]).
-        let kv = KvQ8::of(mtp.kv_q8());
+        let kv = KvQ8::from_pair(mtp.kv_pair());
         let store = KvPlanes::roomed(
             &gpu.stream_handle(),
             (geo::N_KV, ctx, geo::HEAD),

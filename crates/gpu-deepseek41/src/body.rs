@@ -110,6 +110,7 @@ use model::arch::deepseek41::place::PlanInputs;
 use model::arch::deepseek41::plan::{Planner, StepPlan};
 use model::arch::deepseek41::roles;
 use model::arch::deepseek41::tp::{self, TpUnits};
+use model::arch::kv_quant::KvSideFmt;
 use model::moe::UNION_MAX_COLS;
 use model::part::{Source, StoredRows, Take};
 use model::placement::accepts::{self, Program};
@@ -214,6 +215,9 @@ pub struct BodyLevers {
     /// `BLOOMERY_ROUTE_TOPK`): off is the model's own routing, bit for bit; an unset bonus is
     /// resolved where the load knows its slot map ([`FfnPiece::set_route_dials`]).
     pub route: RouteDials,
+    /// Storage format of compressed stream rows (`F16` by default; window ring, index keys, and
+    /// host shadow stay FP16).
+    pub comp_kv: KvSideFmt,
 }
 
 impl BodyLevers {
@@ -329,6 +333,7 @@ impl OpenCfg {
             residency,
             hoststream,
             route,
+            comp_kv: KvSideFmt::F16,
         };
         let route_files = levers.route_mask().is_some() || levers.route_census().is_some();
         if (body.route.any() || route_files) && draft {
@@ -420,6 +425,13 @@ impl OpenCfg {
         };
         inputs.kv_host_page = Some(page);
         Ok(())
+    }
+
+    /// Store compressed stream rows in `comp_kv` (`f16`, `q8_0`, `hq4_1`, `hq4`, or `hq3`).
+    #[must_use]
+    pub fn with_comp_kv(mut self, comp_kv: KvSideFmt) -> Self {
+        self.body.comp_kv = comp_kv;
+        self
     }
 }
 
@@ -645,7 +657,8 @@ pub fn open_rank<S: Source + Sync>(
     let host = crate::chain::ffn::host_run(Arc::clone(&file), &hp, layers.end..layers.end, false)?;
     let map = SlotMap::prefix(layers.clone(), hp.experts.n_expert, hp.experts.n_expert)?;
     let kv = KvLayout::from_file(&file, &hp)
-        .map_err(|e| GpuError::plan("deepseek41 Body::load_rank", e))?;
+        .map_err(|e| GpuError::plan("deepseek41 Body::load_rank", e))?
+        .with_comp_kv(levers.comp_kv);
     let meta = BodyMeta { hp, levers };
     let at = Assembly {
         layers,
@@ -825,6 +838,7 @@ pub(super) struct KvRooms {
     layout: PosLayout,
     word: KvHost,
     keep: CardKeep,
+    comp_kv: KvSideFmt,
 }
 
 impl KvRooms {
@@ -834,7 +848,12 @@ impl KvRooms {
             what: "deepseek41 Body::load_placed",
             missing: "the layout's rooms",
         })?;
-        Ok(KvRooms { layout, word, keep })
+        Ok(KvRooms {
+            layout,
+            word,
+            keep,
+            comp_kv: kv.comp_kv(),
+        })
     }
 
     /// Layer `l`'s buffer `what` (the layout's name for it) as a room-backed tensor of `ctx`
@@ -3377,7 +3396,9 @@ impl Body {
             join: None,
             stored: None,
             kv: (
-                KvLayout::from_file(file, hp).map_err(|e| GpuError::plan(WHAT, e))?,
+                KvLayout::from_file(file, hp)
+                    .map_err(|e| GpuError::plan(WHAT, e))?
+                    .with_comp_kv(cfg.comp_kv),
                 plan.kv_host,
                 CardKeep::of(plan, &plan.machine.cards[card], gpu.opened_free()),
             ),
@@ -3481,8 +3502,15 @@ impl Body {
             hp.experts.n_expert,
         )?);
 
-        let attn =
-            AttnChain::with_rows(gpu, hp, layers.clone(), image.layout(), &planner, PAIR_ROWS)?;
+        let attn = AttnChain::with_rows_kv(
+            gpu,
+            hp,
+            layers.clone(),
+            image.layout(),
+            &planner,
+            PAIR_ROWS,
+            cfg.comp_kv,
+        )?;
         let mut ffn = FfnPiece::with_rows(gpu, hp, &map, PAIR_ROWS)?;
         let card_leg = hp.on_leg();
         if card_leg {
@@ -4039,13 +4067,21 @@ fn layer_kv(
     let (rows, values, scores) = match kind.compressor {
         Some(_) => {
             let r = ratio()?;
+            let comp_u16s =
+                rooms
+                    .comp_kv
+                    .packed_row_u16s(latent)
+                    .ok_or_else(|| GpuError::Shape {
+                        what: "deepseek41 Body::load_placed",
+                        detail: format!("unsupported compressed row format {}", rooms.comp_kv),
+                    })?;
             let state = || {
                 (r > 1)
                     .then(|| DeviceTensor::zeroed(stream, r, latent))
                     .transpose()
             };
             (
-                Some(room(ROWS, "a V4.1 layer's compressed rows", latent)?),
+                Some(room(ROWS, "a V4.1 layer's compressed rows", comp_u16s)?),
                 state()?,
                 state()?,
             )
@@ -4136,6 +4172,7 @@ mod tests {
             residency: Residency::Off,
             hoststream: false,
             route: RouteDials::OFF,
+            comp_kv: KvSideFmt::F16,
         };
         assert_eq!(
             rank_levers(off).expect("no residency").prefill,

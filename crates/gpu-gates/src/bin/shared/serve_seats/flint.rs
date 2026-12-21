@@ -26,6 +26,7 @@ use super::hybrid_draft::SeatDraft;
 const NAME: &str = "bloomery-serve-flint";
 const USAGE: &str = "usage: bloomery-serve --model flint [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--parallel N|auto] [--slot-ctx S] [--alias NAME] \
+                     [--cache-type-k|-ctk f16|q8_0|hq4_1|hq4|hq3] [--cache-type-v|-ctv f16|q8_0|hq4_1|hq4|hq3] \
                      [--chat-template-file PATH] [--place W] [--plan] [--queue-depth Q] \
                      [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] [--output-lang-bias BIAS] \
                      [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--api-key KEY] [--api-key-file FNAME]";
@@ -79,6 +80,7 @@ macro_rules! flint_family {
             const FAMILY: &'static str = $family;
             const SERVES: &'static str = $serves;
             const TIER_RULE: TierRule = TIER_RULE;
+            const KV_QUANT: bool = true;
             const MTP: bool = true;
 
             /// The file's MTP layer ([`bloomery_gpu_flint::draft`]) as a window of two rows over

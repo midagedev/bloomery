@@ -294,7 +294,8 @@ mod pin;
 const NAME: &str = "bloomery-serve-qwen3";
 
 const USAGE: &str = "usage: bloomery-serve --model qwen3 [-m PATH | --hf <repo>[:<quant>]] \
-                     [--host H] [--port P] [--ctx C] [--place W] [--cache-type-k f16|q8_0] \
+                     [--host H] [--port P] [--ctx C] [--place W] \
+                     [--cache-type-k|-ctk FMT] [--cache-type-v|-ctv FMT] \
                      [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--plan] \
                      [-ub N | --ubatch-size N] [--chat-template-file PATH] \
                      [--mmproj FILE | --no-mmproj] \
@@ -357,10 +358,10 @@ pub(crate) struct Args {
     port: u16,
     ctx: Option<usize>,
     place: Option<Place>,
-    /// `--cache-type-k`: the K/V planes' format (llama-server's spelling),
-    /// over the `BLOOMERY_QWEN3_KV` lever's word when given; neither set, f16
-    /// ([`KvChoice::choose`]).
+    /// `--cache-type-k` / `-ctk` and `--cache-type-v` / `-ctv`: independent K/V cache formats
+    /// (`f16`, `q8_0`, `hq4_1`/`q4_1`, `hq4`/`q4_0`, `hq3`/`q3_0`), overriding `BLOOMERY_QWEN3_KV`.
     cache_type_k: Option<String>,
+    cache_type_v: Option<String>,
     /// `--parallel`: the slots the server serves, resident sequences on
     /// either file's load; `None` takes one slot beside a set `--ctx`, else
     /// `ctx_ask::DEFAULT_SLOTS` (one).
@@ -403,6 +404,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         ctx: None,
         place: None,
         cache_type_k: None,
+        cache_type_v: None,
         // `None` resolves through `slots_given`: one slot beside a set
         // `--ctx` (the flag is one request's context), else
         // `ctx_ask::DEFAULT_SLOTS` (one). A count the flags set is never
@@ -448,15 +450,9 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
                 }
             },
             "--place" => a.place = Some(bind::place_word(v, None)?),
-            "--cache-type-k" => a.cache_type_k = Some(v.to_owned()),
+            "--cache-type-k" | "-ctk" => a.cache_type_k = Some(v.to_owned()),
+            "--cache-type-v" | "-ctv" => a.cache_type_v = Some(v.to_owned()),
             TemplateFile::FLAG => a.template_file.set(v),
-            "--cache-type-v" => {
-                return Err(
-                    "--cache-type-v does not exist: the qwen3 cache quantizes its K and V \
-                     planes together, so --cache-type-k names the one format both take"
-                        .into(),
-                );
-            }
             "--queue-depth" => match v.parse::<usize>() {
                 Ok(q) => a.queue_depth = Some(q),
                 _ => return Err(format!("{flag} takes a whole number, not {v:?}").into()),
@@ -1340,7 +1336,7 @@ impl<B: Body3> Q3<B> {
         Record::new(&record::LOAD_QWEN3)
             .w("arch", arch)
             .u("resident_bytes", s.model().resident_bytes())
-            .w("cache", cache.kv.name())
+            .w("cache", cache.kv.label())
             .w("cache_from", cache.from.word())
             .u("ctx", ctx)
             .u("slots", slots)
@@ -1774,7 +1770,7 @@ impl Q35Mtp {
         Record::new(&record::LOAD_QWEN3)
             .w("arch", arch)
             .u("resident_bytes", s.model().resident_bytes())
-            .w("cache", cache.kv.name())
+            .w("cache", cache.kv.label())
             .w("cache_from", cache.from.word())
             .u("ctx", ctx)
             .u("slots", slots)
@@ -2853,8 +2849,9 @@ pub(crate) fn check(
             let a = parse_args(args)?;
             a.template_file.check()?;
             a.vision.check_before_model(from_repo)?;
-            KvChoice::asked(
+            KvChoice::asked_pair(
                 a.cache_type_k.as_deref(),
+                a.cache_type_v.as_deref(),
                 levers.and_then(Levers::qwen3_kv_set),
             )?;
             if let Some(levers) = levers {
@@ -2890,7 +2887,11 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     .run();
 
     arm_screen(levers.screen());
-    let cache = KvChoice::choose(a.cache_type_k.as_deref(), levers.qwen3_kv_set())?;
+    let cache = KvChoice::choose_pair(
+        a.cache_type_k.as_deref(),
+        a.cache_type_v.as_deref(),
+        levers.qwen3_kv_set(),
+    )?;
     let kv = cache.kv;
     let path = ref_model_path()?;
     // A directory is a checkpoint folder, opened once here: its located header plans as a

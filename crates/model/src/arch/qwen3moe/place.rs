@@ -19,6 +19,7 @@ use gguf::Split;
 
 use super::hparams::Hparams;
 use super::roles;
+use crate::arch::kv_quant::{KvPair, KvSideFmt};
 use crate::placement::accepts::{Program, leg_down_forms, routed_rule};
 use crate::placement::ctx_ask::PlanRefusal;
 use crate::placement::workstation::{self, TierBatchBytes};
@@ -26,7 +27,7 @@ use crate::placement::{
     self, KvBytes, Machine, ModelTensors, PlacementError, Plan, PlanLevers, Violation, checked,
     joined,
 };
-use runtime::stores::{F32_BYTES, kv_plane_bytes};
+use runtime::stores::{F32_BYTES, kv_plane_bytes_pair};
 
 /// The qwen3moe program, whose card experts read the routed stacks
 /// ([`routed_rule`] of it): by part, a gate and an up of one type the placed
@@ -72,15 +73,14 @@ pub fn stage_placed(machine: &mut Machine, arena: u64) {
 }
 
 /// A qwen3moe file's per-layer cache: every layer's K and V planes, a
-/// position's `2 · kv_heads · head_dim` values — f16, or q8_0's two-plane
-/// layout when the load runs its cache in it ([`KvLayout::in_q8`], the
-/// cache lever's `q8_0`).
+/// position's `2 · kv_heads · head_dim` values — f16, q8_0, or Hadamard-rotated
+/// quantized formats (`hq4_1`, `hq4`, `hq3`, independent K/V via [`KvLayout::with_kv`]).
 #[derive(Clone, Copy, Debug)]
 pub struct KvLayout {
     layers: usize,
     kv_heads: usize,
     head_dim: usize,
-    q8: bool,
+    kv: KvPair,
 }
 
 impl KvLayout {
@@ -91,22 +91,41 @@ impl KvLayout {
             layers: hp.n_layer,
             kv_heads: hp.n_head_kv,
             head_dim: hp.head_dim,
-            q8: false,
+            kv: KvPair::F16,
         }
     }
 
     /// The same layout in q8_0's two-plane planes.
     #[must_use]
     pub const fn in_q8(mut self) -> KvLayout {
-        self.q8 = true;
+        self.kv = KvPair {
+            k: KvSideFmt::Q8_0,
+            v: KvSideFmt::Q8_0,
+        };
         self
+    }
+
+    /// The same layout with K and V stored in `kv`.
+    #[must_use]
+    pub const fn with_kv(mut self, kv: KvPair) -> KvLayout {
+        self.kv = kv;
+        self
+    }
+
+    /// The K/V cache format of this layout.
+    #[must_use]
+    pub const fn kv_pair(self) -> KvPair {
+        self.kv
     }
 }
 
 impl KvBytes for KvLayout {
     fn layer_bytes(&self, layer: usize, ctx_max: u64) -> u64 {
         if layer < self.layers {
-            kv_plane_bytes(self.kv_heads, self.head_dim, self.q8, ctx_max)
+            let head = self.head_dim as u64;
+            let kb = self.kv.k.row_bytes(head).unwrap_or(head * 2);
+            let vb = self.kv.v.row_bytes(head).unwrap_or(head * 2);
+            kv_plane_bytes_pair(self.kv_heads, kb, vb, ctx_max)
         } else {
             0
         }

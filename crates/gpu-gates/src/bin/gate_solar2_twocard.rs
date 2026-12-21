@@ -318,6 +318,7 @@ mod gate {
             slots: std::num::NonZeroUsize::MIN,
             pages: inputs.room_pages(),
             draft: false,
+            full_kv: model::arch::kv_quant::KvPair::F16,
         };
         let pass = bits(&file, &cfg, &inputs)?;
         println!("{NAME}: {}", tier::tally_line());

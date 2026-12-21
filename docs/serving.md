@@ -1218,18 +1218,28 @@ not been run.
 **Slot files.** `--slot-save-path DIR` lets llama-server's slot actions save a slot to a file and restore it. The
 qwen3 seat refuses it.
 
-**The KV cache format.** `--cache-type-k f16|q8_0` (the qwen3 and qwen38 seats; also the `BLOOMERY_QWEN3_KV` lever)
-sets the format of both planes; `--cache-type-v` does not exist on those two seats. Unset is f16, for a GGUF file and a checkpoint folder
-alike. q8_0 takes 17/16 bytes a value against f16's 2, which nearly doubles the default context on the same card for
-the qwen3 seat; on a GB10 (Qwen3.8) and an RTX 5090 (Qwen3.6) its prompt pass ran slower than f16's, with no faster
-decode step. `setup` and the qwen3 seat's `load` line print the format as `cache=` and what chose it as
-`cache_from=flag|lever|default`; the qwen38 seat's `kv spill` line says what the default costs on a card that cannot
-hold a slot's K/V whole (see the K/V of the context above).
+**The KV cache format.** `--cache-type-k` (`-ctk`) and `--cache-type-v` (`-ctv`) select the KV cache quantization tier
+(`f16`, `q8_0`, `hq4_1`/`q4_1`, `hq4`/`q4_0`, `hq3`/`q3_0`; default `f16`). For the 4-bit and 3-bit tiers, bloomery
+applies a self-inverse randomized Walsh-Hadamard rotation (`R = D · H_d · D`, matching the head/latent dimension: `H_128`,
+`H_256`, or `H_512`) in registers before per-block quantization so outlier channels spread uniformly with zero extra
+kernel launches or dynamic shared memory.
 
-On the `glimmer` seat, `--cache-type-k` (`-ctk`) and `--cache-type-v` (`-ctv`) independently quantize the full-attention
-layers (`f16`, `q8_0`, `hq4_1`/`q4_1`, `hq4`/`q4_0`, `hq3`/`q3_0`) using a self-inverse randomized Walsh-Hadamard
-rotation (`R = D · H_128 · D`) for the 4-bit and 3-bit tiers while keeping the sliding-window rings in lossless `f16`.
-Passing only `--cache-type-k` sets both K and V; `--cache-ram` snapshots store the quantized planes directly.
+- **Independent K / V seats (`glimmer`, `flint`, `ergo`, `qwen38`, `qwen3`):** Pass `-ctk` alone to set both planes, or
+  `-ctk <fmt> -ctv <fmt>` to keep keys higher precision than values (e.g. `-ctk q8_0 -ctv hq4`). On hybrid architectures
+  (`glimmer`, `flint`, `ergo`, `qwen38`, `qwen3`), sliding-window and recurrent state rings stay in lossless `f16`; only
+  the full/selecting attention KV planes quantize (including Qwen3.8's QSA sparse attention and in-file MTP38 draft).
+  On `qwen38` and `qwen3`, the `BLOOMERY_QWEN3_KV` lever accepts the same single-side or `k/v` pair syntax, and `setup` /
+  `load` print `cache=` and `cache_from=flag|lever|default`.
+- **Single-latent MLA-512 seats (`ds41`, `glm`):** Both DeepSeek V4.1 and GLM-5.3-Flash store one shared compressed
+  512-dim KV latent per token (RoPE keys stay unquantized `f16`), so `--cache-type-k` (`-ctk`) quantizes the latent via
+  in-register FWHT-512 (and `--cache-type-v`, if passed, must match `--cache-type-k`).
+- **Prefix cache (`--cache-ram`):** Snapshots save and restore the quantized planes directly without re-quantizing.
+
+Measured on one RTX 5090 32 GB (see [`numbers.md`](numbers.md#hadamard-rotated-kv-cache-quantization-rtx-5090-32-gb)):
+on `Qwen4-35B-A3B` (`--parallel 4 --slot-ctx 262144`, 1M total tokens), KV cache shrinks from `20.80 GB` (`f16`) to
+`10.74 GB` (`q8_0`), `8.05 GB` (`q8_0/hq4`, −61.3 %), `5.37 GB` (`hq4`, −74.2 %), and `4.03 GB` (`hq3`, −80.6 %);
+on `GLM-5.3-Flash` at `--ctx 131072`, `-ctk hq4` / `hq3` free `1.09–1.20 GB` of VRAM for **+71–78 more GPU-resident MoE
+experts** (`1,224 → 1,295–1,302`), lifting decode above `f16` (`25.6–26.5 → 26.6–28.2 tok/s`).
 
 **The prompt batch size.** `-ub N` (`--ubatch-size`) is the most positions one prompt pass runs. On the qwen38 seat it
 takes 1 to 4096 (default 4096, also `BLOOMERY_QWEN3_UBATCH`). A smaller size frees card bytes for a context or slot
@@ -1478,18 +1488,19 @@ with the seat's usage, before `--hf` downloads anything.
 
 | Seat | `--parallel` | Several slots in one pass | `--cache-ram` | `-ub` | `--mmproj` ¹ | Its own flags |
 |---|---|---|---|---|---|---|
-| `ds41` | N or `auto` | yes, two slots a pass; the lookup draft's windows step in turn | yes | no | yes | |
-| `glm` | N or `auto` | yes, two slots a pass, drafted windows too | yes | no | yes | `--prefill batch\|steps` |
-| `qwen38` | N or `auto` | yes, eight rows a pass, drafted and lookup windows too, except under `--place bp` | yes | 1 to 4096 | yes | `--cache-type-k f16\|q8_0`, `--autotune on\|off` |
-| `qwen3` | N or `auto` | on a whole-card load, eight rows a pass (the recall draft's windows step in turn); a placed load steps in turn | no | a file with no routed expert | yes | `--cache-type-k f16\|q8_0` |
+| `ds41` | N or `auto` | yes, two slots a pass; the lookup draft's windows step in turn | yes | no | yes | `--cache-type-k\|-ctk` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
+| `glm` | N or `auto` | yes, two slots a pass, drafted windows too | yes | no | yes | `--prefill batch\|steps`, `--cache-type-k\|-ctk` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
+| `qwen38` | N or `auto` | yes, eight rows a pass, drafted and lookup windows too, except under `--place bp` | yes | 1 to 4096 | yes | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`), `--autotune on\|off` |
+| `qwen3` | N or `auto` | on a whole-card load, eight rows a pass (the recall draft's windows step in turn); a placed load steps in turn | no | a file with no routed expert | yes | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `mimo2` | N or `auto` | yes, two slots a pass | yes | no | no | `--prefill batch\|steps` |
 | `minimaxm3` | N or `auto` | no, slots step in turn | yes | no | no | |
 | `mistrallarge4` | N or `auto` | no, slots step in turn | yes | no | yes (Pixtral) | |
-| `flint` | N or `auto` | no, slots step in turn | no | no | no | |
+| `flint` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `glimmer` | N or `auto` | no, slots step in turn | yes | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `hy4` | N or `auto` | no, slots step in turn | no | no | no | |
 | `musespark` | 1 | | yes | no | no | |
-| `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55`, `ergo` | 1 | | no | no | no | |
+| `ergo` | 1 | | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
+| `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55` | 1 | | no | no | no | |
 | `inkling2` | 1 | | no | no | yes | |
 | `host` | 1 | | no | no | no | |
 | `decide` | one request at a time | | no | yes | Clef only | `--head`, `--head-config` |

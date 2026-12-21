@@ -284,7 +284,9 @@ mod pin;
 
 const USAGE: &str = "usage: bloomery-serve-ds41 [--host H] [--port P] \
                      [--place a|gate|bp|<stage>[+<tier>…]] [--ctx C] [--alias NAME] \
-                     [--cache-ram MIB] [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--plan] \
+                     [--cache-ram MIB] [--cache-type-k|-ctk f16|q8_0|hq4_1|hq4|hq3] \
+                     [--cache-type-v|-ctv f16|q8_0|hq4_1|hq4|hq3] \
+                     [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--plan] \
                      [--slot-save-path DIR] [--no-keep-cache] [--chat-template-file PATH] \
                      [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
@@ -349,6 +351,8 @@ pub(crate) struct Args {
     /// The cache flags ([`serve::cachepolicy::CachePolicy`]): `--cache-ram` is the prompt cache's
     /// budget (`Args::cache_ram`), `--cache-ttl` the slots' expiry (`bind::HoldsCache::cache_ttl`).
     cache: serve::cachepolicy::CachePolicy,
+    /// Storage format of compressed stream rows (`--cache-type-k`/`-ctk`, `--cache-type-v`/`-ctv`).
+    comp_kv: model::arch::kv_quant::KvSideFmt,
 }
 
 impl HoldsCache for Args {
@@ -378,7 +382,10 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
         api_keys: serve::flag::ApiKeys::default(),
         plan_only: false,
         script_filter: None,
+        comp_kv: model::arch::kv_quant::KvSideFmt::F16,
     };
+    let mut cache_type_k: Option<String> = None;
+    let mut cache_type_v: Option<String> = None;
     let mut park_ram = false;
     let mut place_flag = None;
     let mut slots = SlotFlags::default();
@@ -418,11 +425,17 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
                 mib_bytes(flag, v)?;
                 park_ram = true;
             }
+            "--cache-type-k" | "-ctk" => cache_type_k = Some(v.to_owned()),
+            "--cache-type-v" | "-ctv" => cache_type_v = Some(v.to_owned()),
             f if slots.take(f, v)? => {}
             other => return Err(format!("unknown argument {other:?}: {USAGE}").into()),
         }
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
+    a.comp_kv = model::arch::kv_quant::KvSideFmt::from_mla_flags(
+        cache_type_k.as_deref(),
+        cache_type_v.as_deref(),
+    )?;
     a.script_filter = script.finish()?;
     a.cache.hold_keep(a.slot_save_path.is_some())?;
     // The seat keeps a prompt cache: `--cache-ram` is its budget; the other cache flags are held
@@ -679,6 +692,10 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
 
     let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut inputs = PlanInputs::read(&split)?;
+    if a.comp_kv != model::arch::kv_quant::KvSideFmt::F16 {
+        inputs.kv = inputs.kv.with_comp_kv(a.comp_kv);
+        eprintln!("kv cache: compressed_rows={}", a.comp_kv);
+    }
     // The page a host-capable room takes on the stage card, read once under
     // `BLOOMERY_KV_HOST`: every plan counts the selected rows' host bytes at it. Unset, the
     // backing is the server's default (`serve_levers::KV_DEFAULT`); where the device cannot
@@ -705,7 +722,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     }
     let cfg = cfg
         .with_kv_default(&levers, kv_default)
-        .with_kv_host_page(kv_page);
+        .with_kv_host_page(kv_page)
+        .with_comp_kv(a.comp_kv);
     // A V4.1 model file is served with DeepSeek's official V4.1 prompt
     // encoding, which spells V4.1's tags, unless the client gave a template
     // of its own. A V4 file, and any file with a client template, keeps the
@@ -905,7 +923,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let mut cfg = body::OpenCfg::from_levers_with(&levers, Residency::parse(residency.word)?)?
         .with_kv_default(&levers, kv_default)
         .with_kv_host_page(kv_page)
-        .with_host_reading(inputs.room.clone());
+        .with_host_reading(inputs.room.clone())
+        .with_comp_kv(a.comp_kv);
     // A plan that pages routed experts through the NVMe tier's arena cannot read an r8 sidecar:
     // where `BLOOMERY_R8` is unset the host tier reads the source, by name (`ds41_r8`, the rule
     // `generate_ds41` takes too), and a set `on` is the load's refusal of that pair.

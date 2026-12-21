@@ -356,19 +356,15 @@ pub(super) fn store_rule_bytes_rows(
     gdn: LinearShape,
     verify_rows: usize,
 ) -> (u64, u64) {
+    let pair = kv.pair();
+    let kb = pair.k.row_bytes(geo::HEAD as u64).unwrap();
+    let vb = pair.v.row_bytes(geo::HEAD as u64).unwrap();
     (
         stores::recurrent_bytes(gdn.n_v, gdn.n_k, linear::HEAD, linear::CONV_TAPS)
             + stores::delta_lane_bytes(gdn.n_v, linear::HEAD, LANES)
             + stores::delta_record_bytes(gdn.n_v, linear::HEAD, verify_rows)
             + stores::delta_carry_bytes(gdn.n_v, gdn.n_k, linear::HEAD),
-        stores::selecting_bytes(
-            geo::N_KV,
-            geo::HEAD,
-            kv == KvQ8::Q8,
-            geo::IDX_DIM,
-            geo::POOL,
-            ctx,
-        ),
+        stores::selecting_bytes_pair(geo::N_KV, kb, vb, geo::IDX_DIM, geo::POOL, ctx),
     )
 }
 

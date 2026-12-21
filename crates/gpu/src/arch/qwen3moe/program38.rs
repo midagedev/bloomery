@@ -458,7 +458,7 @@ pub(super) fn seq_launches(plans: &[Layer38], kv: KvQ8) -> usize {
         .iter()
         .map(|p| {
             let per_seq = match (&p.mixer, kv) {
-                (Mixer38::Qsa(_), KvQ8::Q8) => QSA_Q8_SEQ_LAUNCHES,
+                (Mixer38::Qsa(_), kv) if !kv.is_f16() => QSA_Q8_SEQ_LAUNCHES,
                 _ => 0,
             };
             per_seq + usize::from(p.ple.is_some())

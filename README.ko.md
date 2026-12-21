@@ -67,13 +67,14 @@ bloomery-serve --recommend --json
 - **VRAM과 RAM을 넘는 초대형 MoE도 한 대로.** MoE 전문가를 GPU·호스트 RAM·NVMe에 자동 배치하고, 실행 중 자주 호출되는 전문가를 실시간으로 GPU에 승격합니다(Adaptive Residency). RTX 5090 1장 + RAM에서 `DeepSeek-V4.1-Flash` **68.8 tok/s**, `Qwen3.8-Flash-Next` **118.8 tok/s**를 냅니다.
 - **단일 GPU 모델은 공식·기준 엔진보다 빠릅니다.** RTX 5090에서 **Muse Glimmer 1.5**는 DFlash-2 평균 **260.8 tok/s**(Agentic **302.9** / Code **288.1** / Prose **191.4**)로 Meta의 `muse-inference`(**238.5**)를 **+9.4 %** 앞서며 Q4_K GGUF도 **231.3 tok/s**(**+42.7 %**)까지 올라갔습니다. **Nemotron Cascade 3**는 일반 `Q4_K_M` **431.1 tok/s**(`llama.cpp` 378.3 대비 **+14.0 %**) · dense8 **387.8 tok/s**(`llama.cpp` 335.0 대비 **+15.7 %**), **Qwen4-35B-A3B**는 `llama.cpp` 대비 prefill **+40.9 %** · decode **+19.7 %**(드래프트 **588 tok/s**)를 기록합니다.
 - **변환 없이 받은 체크포인트 그대로 실행.** GGUF, NVIDIA NVFP4 / MXFP4 safetensors 폴더, Apple MLX 4-bit 폴더를 변환 없이 바로 엽니다. 비전 프로젝터(`mmproj`)와 투기 드래프트 파일도 자동 탐지합니다.
-- **코딩 에이전트와 깔끔한 한국어를 위한 설계.** OpenAI·Anthropic 드롭인 API, 요청이 바뀌어도 유지되는 RAM 프롬프트 캐시, 디코드 시점 한국어 스크립트 가드(`--output-lang ko`, `Qwen4-35B-A3B` 한자·가나 혼입 `7/10 → 0/10`), 그리고 Rust CUDA(`cuda-oxide`)·Metal 커널과 명시적 오류 보고로 조용한 출력 깨짐을 막습니다.
+- **코딩 에이전트와 깔끔한 한국어를 위한 설계.** OpenAI·Anthropic 드롭인 API, 요청이 바뀌어도 유지되는 RAM 프롬프트 캐시, 엔진 전반의 Hadamard 회전 KV 양자화(`-ctk`/`-ctv` `f16|q8_0|hq4_1|hq4|hq3`, `Qwen4-35B-A3B` 1M 컨텍스트 KV **20.80 → 4.03 GB** `-80.6 %`, `GLM-5.3-Flash` GPU 전문가 **+71–78개** 추가 상주), 디코드 시점 한국어 스크립트 가드(`--output-lang ko`, `Qwen4-35B-A3B` 한자·가나 혼입 `7/10 → 0/10`), 그리고 Rust CUDA(`cuda-oxide`)·Metal 커널과 명시적 오류 보고로 조용한 출력 깨짐을 막습니다.
 
 ---
 
 ## 현황 및 벤치마크 (0.4.11)
 
-**[v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11) 주요 변경:**
+**[v0.4.11](https://github.com/midagedev/bloomery/releases/tag/v0.4.11) + `main` 주요 변경:**
+- **엔진 전반 Hadamard 회전 KV 캐시 양자화 (`main`, RTX 5090):** 자가역 랜덤 FWHT(`H_128`/`H_256`/`H_512`) 기반 `--cache-type-k`/`-ctk` · `--cache-type-v`/`-ctv` (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`)를 **Glimmer 1.5**, **Flint / K-EXAONE**, **Ergo**, **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash**, **Qwen3 / 3.5 / 3.6 / 3.8 / Qwen4**(QSA 희소 어텐션·MTP38·`--cache-ram` 포함)로 확장했습니다. RTX 5090 실측 기준 `Qwen4-35B-A3B` 4×256K(1M) KV가 `20.80 → 8.05 GB`(`q8_0/hq4`, **374.6–397.6 tok/s**), `5.37 GB`(`hq4`, **−74.2 %**), `4.03 GB`(`hq3`, **−80.6 %**)로 줄었고, `GLM-5.3-Flash` 128K는 **GPU 전문가 +71–78개 추가 상주**로 `f16`(25.6–26.5) 대비 **`hq4_1`/`hq3` 26.6–28.2 tok/s**, `DeepSeek-V4.1-Flash`는 `hq4` **40.8 / 53.9 tok/s** · `hq3` 프리필 **508.7 tok/s**(전 모델 4/4 정확 리콜, [상세 표](docs/numbers.md#hadamard-rotated-kv-cache-quantization-rtx-5090-32-gb))를 기록했습니다.
 - **Muse Glimmer 1.5 30B DFlash-2 커널 융합 및 가속 (RTX 5090 & DGX Spark):** 벡터화 `gated_join_rms_bf16`, `attn_out_gate_sigmoid_bf16`, row-major `nvfp4_w4a16_rm` / `q4k_w4a16_rm`, 융합 `gate_up_act_bf16`, 그룹 분할 FP32 스케일 `q4k_w4a16`, 제로 `i2f` 코얼레스 `q8_0_w8a16` 커널(전원 PTX 스필 0)을 적용해 RTX 5090 NVFP4 평균 `242.0` → **260.8 tok/s**(**+7.8 %**, `muse-inference` 238.5 대비 **+9.4 %**, Agentic **302.9**), Q4_K + NVFP4 `162.0` → **231.3 tok/s**(**+42.7 %**), Q4_K + Q8_0 GGUF `145.1` → **222.0 tok/s**(**+53.0 %**), DGX Spark GB10 NVFP4 DFlash-2 평균 **43.6 tok/s**(Code **53.8**, 일반 대비 **3.06배**)를 달성했습니다.
 - **Nemotron Cascade 3 30B-A3B 디코드 가속 (비트 일치):** `mamba2_step` 상태 로드 호이스팅 및 단일 스레드 펜스·티켓, 2-warp `q5_0`/`q8_0` GEMV, QKV trio/pair 융합, 잔차 합·`relu_sqr`·`weighted_sum_add2` 융합, Prequant col-0 재사용, 라우터 선행 병렬 분기 적용 — RTX 5090 일반 `Q4_K_M` `376.0` → **431.1 tok/s**(`0.4.10` 대비 **+14.7 %**, `llama.cpp` 378.3 대비 **+14.0 %**), dense8 `343.6` → **387.8 tok/s**(`0.4.10` 대비 **+12.9 %**, `llama.cpp` 335.0 대비 **+15.7 %**), DGX Spark GB10 dense8 **64.1 tok/s**(**+2.4 %**, 100 % 비트 일치).
 
@@ -114,6 +115,10 @@ bloomery-serve --recommend --json
 ```sh
 # 동시 요청 멀티 슬롯 서빙 (여유 메모리에 맞춰 최대 8슬롯 자동 설정)
 bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL --parallel auto
+
+# 초장문·멀티 슬롯용 Hadamard KV 양자화 (-ctk/-ctv: f16, q8_0, hq4_1, hq4, hq3)
+bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL --parallel 4 --slot-ctx 262144 -ctk q8_0 -ctv hq4
+bloomery-serve --hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL --ctx 131072 -ctk hq4
 
 # 한국어 답변 외래 문자(한자·가나·키릴) 혼입 차단 (요청별 output_lang 덮어쓰기 가능)
 bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL --output-lang ko

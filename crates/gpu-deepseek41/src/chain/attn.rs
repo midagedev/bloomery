@@ -92,6 +92,7 @@ use gguf::quant::GgmlType;
 use model::arch::deepseek41::hparams::{CandidateRole, Hparams, LayerKind};
 use model::arch::deepseek41::names;
 use model::arch::deepseek41::plan::Planner;
+use model::arch::kv_quant::KvSideFmt;
 
 use crate::attn::{self as attn_op, AttnArgs, AttnKernels, CommitArgs, SelectedRows, Staged};
 use crate::chain::join::TRUNK;
@@ -517,6 +518,8 @@ struct Dims {
     hc_iters: u32,
     /// The softmax scale, `1 / sqrt(head_dim)`.
     scale: f32,
+    /// Storage format of compressed stream rows (`F16`, `Q8_0`, `Hq4_1`, `Hq4`, or `Hq3`).
+    pub(super) comp_kv: KvSideFmt,
 }
 
 /// The weight names of one layer's attention, built at load.
@@ -806,6 +809,19 @@ impl AttnChain {
         planner: &Planner,
         rows: usize,
     ) -> Result<AttnChain, GpuError> {
+        AttnChain::with_rows_kv(gpu, hp, layers, layout, planner, rows, KvSideFmt::F16)
+    }
+
+    /// [`AttnChain::with_rows`] storing compressed stream rows in `comp_kv`.
+    pub fn with_rows_kv(
+        gpu: &Gpu,
+        hp: &Hparams,
+        layers: Range<usize>,
+        layout: &ImageLayout,
+        planner: &Planner,
+        rows: usize,
+        comp_kv: KvSideFmt,
+    ) -> Result<AttnChain, GpuError> {
         let refuse = |detail: String| GpuError::Shape { what: WHAT, detail };
         if rows == 0 {
             return Err(refuse("a piece of no rows".to_string()));
@@ -1034,6 +1050,7 @@ impl AttnChain {
             hc_iters: u32::try_from(hp.hc.sinkhorn_iters)
                 .map_err(|_| refuse(format!("{} Sinkhorn iterations", hp.hc.sinkhorn_iters)))?,
             scale: 1.0 / (hp.head_dim as f32).sqrt(),
+            comp_kv,
         };
         Ok(AttnChain {
             layers,
@@ -1541,7 +1558,7 @@ impl AttnChain {
             y: &mut s.y,
             fault: cx.fault,
         };
-        k.attn.enqueue(stream, args)?;
+        k.attn.enqueue_fmt(stream, args, d.comp_kv)?;
         enqueue_output(&cx, lp, s)?;
         fork.join()?;
         if let Some(join) = join {
@@ -2295,7 +2312,7 @@ fn source_rows(
     } = r;
     match (st.proj, io.ring.as_mut()) {
         (SourceProj::Kv(_), None) => {
-            cx.k.comp.enqueue_rows(
+            cx.k.comp.enqueue_rows_fmt(
                 stream,
                 RowsArgs {
                     geom: sw.geom,
@@ -2309,10 +2326,11 @@ fn source_rows(
                     cache: &mut *io.rows,
                     fault: cx.fault,
                 },
+                d.comp_kv,
             )?;
         }
         (SourceProj::Joint(_) | SourceProj::Split { .. }, Some((values, scores))) => {
-            cx.k.comp.enqueue_pool(
+            cx.k.comp.enqueue_pool_fmt(
                 stream,
                 PoolArgs {
                     geom: sw.geom,
@@ -2329,6 +2347,7 @@ fn source_rows(
                     cache: &mut *io.rows,
                     fault: cx.fault,
                 },
+                d.comp_kv,
             )?;
         }
         (_, ring) => {

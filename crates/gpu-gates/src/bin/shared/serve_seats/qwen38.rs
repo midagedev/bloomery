@@ -604,7 +604,7 @@ const USAGE: &str = "usage: bloomery-serve-qwen38 [--host H] [--port P] \
                      [--slot-ctx S] [--queue-depth Q] [--park-ram MIB] [--slot-save-path DIR] [--no-keep-cache] \
                      [--mmproj FILE | --no-mmproj] [--image-min-tokens N] \
                      [--image-max-tokens N] [-ub N | --ubatch-size N] \
-                     [--cache-type-k f16|q8_0] [--autotune on|off] [--plan] [--api-key KEY] \
+                     [--cache-type-k|-ctk FMT] [--cache-type-v|-ctv FMT] [--autotune on|off] [--plan] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
                      [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE]";
 
@@ -1433,7 +1433,13 @@ impl Plans<'_> {
 /// position the least one saved state of the prompt cache holds.
 fn seq38_state(inputs: &PlanInputs, positions: usize, drafts: bool) -> u64 {
     let (gdn, qsa) = layer_counts(inputs);
-    seq38_bytes(gdn, qsa, positions, drafts, KvQ8::of(inputs.kv.is_q8()))
+    seq38_bytes(
+        gdn,
+        qsa,
+        positions,
+        drafts,
+        KvQ8::from_pair(inputs.kv.kv_pair()),
+    )
 }
 
 /// The context the seat loads ([`ctx38`]): a slot's own, the stores' rows
@@ -1604,8 +1610,10 @@ pub(crate) struct Args {
     /// `-ub` / `--ubatch-size`: the most positions a ubatch walk runs, over
     /// `BLOOMERY_QWEN3_UBATCH` ([`ubatch_rule`]).
     ubatch: Option<usize>,
-    /// `--cache-type-k`: the KV cache's format ([`KvChoice::choose`]).
+    /// `--cache-type-k` / `-ctk` and `--cache-type-v` / `-ctv`: independent K/V cache formats
+    /// (`f16`, `q8_0`, `hq4_1`/`q4_1`, `hq4`/`q4_0`, `hq3`/`q3_0`), overriding `BLOOMERY_QWEN3_KV`.
     cache_type_k: Option<String>,
+    cache_type_v: Option<String>,
     /// `--autotune`: the load-time kernel picks, over `BLOOMERY_AUTOTUNE` ([`autotune_picks`]).
     autotune: Option<bool>,
     /// `--plan`: the records before the load, then exit.
@@ -1643,6 +1651,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         api_keys: serve::flag::ApiKeys::default(),
         ubatch: None,
         cache_type_k: None,
+        cache_type_v: None,
         autotune: None,
         plan_only: false,
         script_filter: None,
@@ -1683,15 +1692,9 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
             f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, v)?,
             f if serve::flag::SCRIPT.contains(&f) => script.add(f, v)?,
             f if serve::flag::UBATCH.contains(&f) => a.ubatch = Some(serve::flag::number(flag, v)?),
-            "--cache-type-k" => a.cache_type_k = Some(v.to_owned()),
+            "--cache-type-k" | "-ctk" => a.cache_type_k = Some(v.to_owned()),
+            "--cache-type-v" | "-ctv" => a.cache_type_v = Some(v.to_owned()),
             "--autotune" => a.autotune = Some(autotune_word(v)?),
-            "--cache-type-v" => {
-                return Err(
-                    "--cache-type-v does not exist: the qwen4exp cache quantizes its K and V \
-                     planes together, so --cache-type-k names the one format both take"
-                        .into(),
-                );
-            }
             f if slots.take(f, v)? => {}
             other => return Err(format!("unknown argument {other:?}: {USAGE}").into()),
         }
@@ -1798,7 +1801,7 @@ pub(crate) fn check(
         } else {
             None
         };
-        KvChoice::asked(a.cache_type_k.as_deref(), kv_set)?;
+        KvChoice::asked_pair(a.cache_type_k.as_deref(), a.cache_type_v.as_deref(), kv_set)?;
         if let Some(levers) = levers {
             let draft = draft_asked(levers)?;
             let feed = Feed38::of(levers)?;
@@ -2068,9 +2071,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     };
     let mut inputs = PlanInputs::describe(&split)?;
     // The cache format, before any plan: every plan the seat asks counts its bytes.
-    let kv_cache = KvChoice::choose(a.cache_type_k.as_deref(), levers.qwen3_kv_set())?;
+    let kv_cache = KvChoice::choose_pair(
+        a.cache_type_k.as_deref(),
+        a.cache_type_v.as_deref(),
+        levers.qwen3_kv_set(),
+    )?;
     let kv = kv_cache.kv;
-    inputs.kv = inputs.kv.in_q8_if(kv == KvQ8::Q8);
+    inputs.kv = inputs.kv.with_kv(kv.pair());
     // The page a host-capable room takes on the stage card, read once under
     // `BLOOMERY_KV_HOST` ([`qwen38_levers::kv_default_at`]): every plan and
     // reserve below rounds the planes at it.
@@ -2911,13 +2918,13 @@ pub fn setup38(
     r.u("slots", slots)
         .u("ctx", ctx)
         .w("ctx_rule", rule.word())
-        .w("cache", cache.kv.name())
+        .w("cache", cache.kv.label())
         .w("cache_from", cache.from.word())
         .w(
             "change",
             format!(
                 "{draft}; --parallel N sets the slots, --ctx-size N their context and \
-                 --cache-type-k f16|q8_0 the KV cache"
+                 --cache-type-k/-ctk and --cache-type-v/-ctv the KV cache"
             ),
         )
 }
@@ -3266,7 +3273,7 @@ impl Q38 {
         // difference.
         let mut inputs = PlanInputs::describe(model.header())?;
         inputs.room = a.room.clone();
-        inputs.kv = inputs.kv.in_q8_if(a.kv == KvQ8::Q8);
+        inputs.kv = inputs.kv.with_kv(a.kv.pair());
         inputs.kv_host_page = a.kv_host_page;
         inputs.captures = a.captures;
         let cap = serve_ctx(u64::try_from(a.ctx)?, &inputs.spec)?;
@@ -5054,15 +5061,25 @@ mod tests {
     fn check_refuses_a_cache_word_before_the_model() {
         let check =
             |w: &str| super::check(&["--cache-type-k".to_owned(), w.to_owned()], false, true);
-        for w in ["f16", "q8_0"] {
+        for w in ["f16", "q8_0", "hq4_1", "q4_1", "hq4", "q4_0", "hq3", "q3_0"] {
             check(w).unwrap_or_else(|e| panic!("{w}: {e}"));
         }
+        super::check(
+            &[
+                "-ctk".to_owned(),
+                "q8_0".to_owned(),
+                "-ctv".to_owned(),
+                "hq4".to_owned(),
+            ],
+            false,
+            true,
+        )
+        .expect("mixed -ctk/-ctv");
         let Err(e) = check("q4") else {
             panic!("q4 is no cache word");
         };
         assert!(
-            e.to_string()
-                .contains("--cache-type-k takes f16 or q8_0, not \"q4\""),
+            e.to_string().contains("--cache-type-k takes") && e.to_string().contains("\"q4\""),
             "{e}"
         );
     }

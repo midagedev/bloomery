@@ -19,6 +19,7 @@ use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
 use bloomery_levers::HostCfg;
 use gguf::Split;
+use model::arch::kv_quant::KvPair;
 use model::arch::place_hybrid::{PlanInputs, RoomPages};
 use model::placement::{Machine, Plan, PlanLevers};
 use runtime::seqstate::Kept;
@@ -86,6 +87,8 @@ pub struct HybridCfg {
     /// the plan's reserve ([`Batch::configure_draft`]) and the body opens by
     /// [`Batch::open_placed_drafted`]. A family with no such layer refuses it by name.
     pub draft: bool,
+    /// Full-attention `(K, V)` cache storage format (`KvPair::F16` by default).
+    pub full_kv: KvPair,
 }
 
 /// The plan inputs of a hybrid body: the family's own hyperparameters under
@@ -96,6 +99,9 @@ pub trait HybridInputs {
 
     /// Take the pages the run read for the K/V levers ([`PlanInputs::set_room_pages`]).
     fn set_room_pages(&mut self, pages: RoomPages);
+
+    /// Apply the full-attention KV cache format (`KvPair::F16` is a no-op).
+    fn set_full_kv(&mut self, kv: KvPair, what: &'static str) -> Result<(), GpuError>;
 
     /// The plan of the file on `machine` at `ctx` positions under `levers`,
     /// refused by name (`what` the session) when the placement does not hold.
@@ -116,6 +122,17 @@ impl<H> HybridInputs for PlanInputs<H> {
 
     fn set_room_pages(&mut self, pages: RoomPages) {
         PlanInputs::set_room_pages(self, pages);
+    }
+
+    fn set_full_kv(&mut self, kv: KvPair, what: &'static str) -> Result<(), GpuError> {
+        if !kv.is_f16() {
+            self.kv = self
+                .kv
+                .clone()
+                .with_full_kv(kv)
+                .map_err(|e| GpuError::plan(what, e))?;
+        }
+        Ok(())
     }
 
     fn plan_at<'a>(
@@ -249,6 +266,7 @@ impl<B: Batch> Open for B {
 
     fn configure_inputs(inputs: &mut B::Inputs, cfg: &HybridCfg) -> Result<(), GpuError> {
         inputs.set_room_pages(cfg.pages);
+        inputs.set_full_kv(cfg.full_kv, B::WHAT)?;
         B::configure(inputs, cfg)?;
         if cfg.draft {
             B::configure_draft(inputs)?;
