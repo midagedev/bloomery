@@ -1480,7 +1480,7 @@ EOF
       # The runner's name is built, not written: a scan that follows a script a file names (the walk of
       # the removed tools/gate-batch.sh (commit eae0d60f2) did) must not read this self-test as a taker.
       hold=lease-hold
-      OUT=$("${wenv[@]}" BLOOMERY_LEASE_LOCK="$t/hlock" BLOOMERY_LEASE_TRACE="$t/htrace.log" "$LEASE_TREE/tools/ref/$hold.sh" --card docs/cards/selftest-lease-hold.card -- true 2>&1)
+      OUT=$("${wenv[@]}" BLOOMERY_LEASE_LOCK="$t/hlock" BLOOMERY_LEASE_TRACE="$t/htrace.log" "$LEASE_TREE/tools/ref/$hold.sh" --card docs/cards/selftest-lease-hold.card --no-card -- true 2>&1)
       id=$(grep -v '^#' "$t/htrace.log" | grep ' take id=' | sed 's/.* take id=\([^ ]*\) .*/\1/')
       trace_free_wait "$t/htrace.log" "$id" > /dev/null
       # let_go and the waiter's free race by a few ms: the set of kinds, not their order.

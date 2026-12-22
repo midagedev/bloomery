@@ -4,7 +4,11 @@
 # on the lease file is not a lease — it carries no card and no witness, so its log cannot say what
 # the run was for or what it predicted.
 #
-#   tools/ref/lease-hold.sh --card docs/cards/<slug>.card -- <command…>
+#   tools/ref/lease-hold.sh --card docs/cards/<slug>.card [--no-card] -- <command…>
+#
+# The run names the card it times in TIMING_GPU (the take then waits until that card is empty), or says
+# --no-card: a run on the host alone, or one whose rates nobody reads. With neither it is refused (64),
+# since it would run beside a gate on the card and its log would not say so.
 #
 # The card goes through lease_take (tools/ref/lease.sh), the same check every runner gets: its path,
 # sha256 and body go into the log as [lease] lines, and a missing or refused card exits with
@@ -21,14 +25,19 @@
 set -euo pipefail
 # shellcheck source=tools/ref/lease.sh
 source "${BASH_SOURCE[0]%/*}/lease.sh"
-USAGE='usage: tools/ref/lease-hold.sh --card docs/cards/<slug>.card -- <command…>'
+USAGE='usage: tools/ref/lease-hold.sh --card docs/cards/<slug>.card [--no-card] -- <command…>'
 card=
+no_card=0
 while [ $# -gt 0 ]; do
   case $1 in
     --card)
       [ $# -ge 2 ] || { echo "lease-hold: --card needs a path; $USAGE" >&2; exit 64; }
       card=$2
       shift 2
+      ;;
+    --no-card)
+      no_card=1
+      shift
       ;;
     --)
       shift
@@ -42,6 +51,14 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$card" ] || { echo "lease-hold: no --card; $USAGE" >&2; exit 64; }
 [ $# -gt 0 ] || { echo "lease-hold: no command after --; $USAGE" >&2; exit 64; }
+if [ -z "${TIMING_GPU:-}" ] && [ "$no_card" = 0 ]; then
+  echo "lease-hold: TIMING_GPU names no card, so the take would not wait for an empty one: export TIMING_GPU, or pass --no-card for a run that times no card" >&2
+  exit 64
+fi
+if [ -n "${TIMING_GPU:-}" ] && [ "$no_card" = 1 ]; then
+  echo "lease-hold: --no-card, and TIMING_GPU names $TIMING_GPU" >&2
+  exit 64
+fi
 if [ -n "${BLOOMERY_LEASE_CARD:-}" ] && [ "$BLOOMERY_LEASE_CARD" != "$card" ]; then
   echo "lease-hold: --card $card and BLOOMERY_LEASE_CARD=$BLOOMERY_LEASE_CARD name two cards" >&2
   exit 64
