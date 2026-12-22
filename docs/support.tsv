@@ -6,7 +6,7 @@
 # cell<TAB>family<TAB>backend<TAB>owner<TAB>state<TAB>a<TAB>b: attached a=file b=needle; na a=fact; missing a=note; waived a=note b=who|date|reason
 # except<TAB>family<TAB>backend<TAB>owner<TAB>fact<TAB>model<TAB>model...: models of an attached cell's row it does not hold for
 owner	host	1	\bHostResidency\b|\bHybrid<HostRun>	routed experts on the host tier (crates/gpu/src/hybrid.rs, host/residency.rs)
-owner	nvme	1	\bNvTier\b|\bmodel::host_run\(|\bhosted_hybrid_at\(|\bhosted_hybrid_tiered\(	the NVMe tier: experts the plan pages are read from the drive into an arena (host/nvtier.rs, attached by model::host_run)
+owner	nvme	1	\bNvTier\b|\bmodel::host_run\(|\bhosted_hybrid_(at|cols|tiered)\(	the NVMe tier: experts the plan pages are read from the drive into an arena (host/nvtier.rs, attached by model::host_run)
 owner	node	1	\bLegFamily\b|\bNodeFamily\b	the tier card and the Spark node leg (host/leg_tier.rs LegFamily, host/node.rs)
 owner	xstream	1	\bXStreamBody\b|\bXMode\b|\bSplitFacts\b	the expert stream ring of a prompt call (host/xstream.rs, BLOOMERY_XSTREAM)
 owner	residency	1	residency: Residency\b|Residency::Mid\b|Residency::parse\w*|residency_pick\(	adaptive expert residency (host/swap.rs, BLOOMERY_RESIDENCY)
@@ -486,7 +486,7 @@ cell	ernie55	cuda	cut	attached	crates/app/src/arch/ernie55/mod.rs	cut_checkpoint
 row	mistral5	cuda	crates/gpu-mistral5/ crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs crates/model/src/arch/mistral5/ crates/app/src/arch/mistral5.rs crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs
 name	mistral5	cuda	--model mistral5	Mistral 5 Nano
 cell	mistral5	cuda	host	attached	crates/gpu-mistral5/src/seat.rs	Hybrid<HostRun>
-cell	mistral5	cuda	nvme	attached	crates/gpu-mistral5/src/placed.rs	hosted_hybrid_at(
+cell	mistral5	cuda	nvme	attached	crates/gpu-mistral5/src/placed.rs	hosted_hybrid_cols(
 cell	mistral5	cuda	node	waived	no LegFamily: the tier card and the Spark node do not serve its experts	lead|2026-12-19|0.4.9 ships the family on one card with host experts; the Spark leg (a LegFamily for the MXFP4 experts) is its next step
 cell	mistral5	cuda	xstream	attached	crates/gpu-mistral5/src/stream.rs	XMode
 cell	mistral5	cuda	residency	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs	residency: Residency

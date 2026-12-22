@@ -1570,8 +1570,9 @@ impl<B: ChainBody> GpuModel<B> {
     /// position's refresh and chain, its kept row and then the next pass's
     /// residency boundary made ahead ([`HostServed::at_boundary`] at
     /// [`BoundaryAt::Ahead`]: its host time runs under the rest of the
-    /// step, the head's read included), then the head's readback. This and
-    /// a pass of several slots ([`GpuModel::step_slots`]) are where a
+    /// step, the head's read included), then the head's readback. This, a
+    /// pass of several slots ([`GpuModel::step_slots`]) and a body whose
+    /// draft runs before its verify (Mistral 5's `Body::draft`) are where a
     /// boundary runs ahead of its pass. An error here can
     /// follow launches, so the caller passes it through
     /// [`GpuModel::note_fault`]; a boundary that fails leaves the model at
@@ -2853,8 +2854,8 @@ where
 /// [`hosted_hybrid_tiered`] over the layers of `hosted` — the model layers that carry a host share, strictly ascending,
 /// not necessarily contiguous (a layer whose experts the card holds whole is none) — of a chain of `chain` layers: the
 /// host run's views are `layers`' one per hosted layer in order, and the [`Hybrid`] counts the whole chain. A body whose
-/// every layer is hosted names `0..chain`, which is [`hosted_hybrid_tiered`]. The one owner of a body's hybrid
-/// assembly after its stores and card experts.
+/// every layer is hosted names `0..chain`, which is [`hosted_hybrid_tiered`]. A row of the boundary holds one column
+/// ([`hosted_hybrid_cols`]).
 #[allow(
     clippy::too_many_arguments,
     reason = "the card, file, plan, hosted layers, chain and map, the host levers and set, the glue, widths and rows, the tier hang and the layers' builder, each named"
@@ -2870,7 +2871,38 @@ pub fn hosted_hybrid_at<E>(
 where
     E: std::error::Error + Send + Sync + 'static,
 {
-    let boundary = Boundary::with_rows(
+    hosted_hybrid_cols(
+        (gpu, file, plan),
+        (hosted, chain, map),
+        (host, set, glue),
+        (widths, rows, 1),
+        hang,
+        layers,
+    )
+}
+
+/// [`hosted_hybrid_at`] whose boundary holds `cols` columns a row (`Boundary::with_cols`): a body that captures passes of
+/// up to `cols` consecutive positions, a draft's verify, as one go a layer (`Chain::Cols`). A body that asks for one keeps a
+/// page of one, and a wider chain on it is refused by name where it opens. Two parts of the assembly serve one column
+/// alone: expert tier cards, refused here by name past it, and the arena leg, which a wider page keeps off (its record says
+/// so). The one owner of a body's hybrid assembly after its stores and card experts.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card, file, plan, hosted layers, chain and map, the host levers and set, the glue, widths, rows and columns, the tier hang and the layers' builder, each named"
+)]
+pub fn hosted_hybrid_cols<E>(
+    (gpu, file, plan): (&Gpu, &Arc<Split>, &Plan<'_>),
+    (hosted, chain, map): (&[usize], usize, SlotMap),
+    (host, set, glue): (HostCfg, HostResidency, &ResidencyGlue),
+    (widths, rows, cols): (HostWidths, usize, usize),
+    hang: Option<&leg_tier::Hang<'_>>,
+    layers: impl FnOnce(R8Source<'_>) -> Result<Vec<HostLayer>, E>,
+) -> Result<Hybrid<HostRun>, GpuError>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    refuse_tier_cols(hang.is_some(), cols)?;
+    let boundary = Boundary::with_cols(
         gpu.context(),
         gpu.stream(),
         BoundaryShape {
@@ -2878,6 +2910,7 @@ where
             n_used: widths.n_used,
         },
         rows,
+        cols,
     )?;
     let experts = host_run(
         gpu.context(),
@@ -2900,6 +2933,19 @@ where
     // the host leg.
     hybrid.attach_arena_leg(gpu, glue.source().is_some())?;
     Ok(hybrid)
+}
+
+/// A host tier of `cols` columns a row that hangs expert tier cards (`tiered`): their step leg carries one column.
+fn refuse_tier_cols(tiered: bool, cols: usize) -> Result<(), GpuError> {
+    if tiered && cols != 1 {
+        return Err(GpuError::shape(
+            "hosted_hybrid_cols",
+            format!(
+                "expert tier cards under a page of {cols} columns a row: their step leg carries one"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Where a placed load's card tensors come from ([`GpuModel::load_placed_from`]).
@@ -3819,7 +3865,7 @@ impl<B: Instrumented> Engine for GpuModel<B> {
 mod tests {
     use super::{
         ChainBody, GpuModel, NoHost, PoisonWhy, Resident, SlotFault, SlotSet, beside,
-        refuse_partial_folder, refuse_reserve_past, sidecar_unread_note,
+        refuse_partial_folder, refuse_reserve_past, refuse_tier_cols, sidecar_unread_note,
     };
     use crate::head::Head;
     use crate::weights::Weights;
@@ -3829,6 +3875,15 @@ mod tests {
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+
+    /// Expert tier cards carry one column a row: a wider page is refused by the count, and one with no tier card is not.
+    #[test]
+    fn a_page_of_several_columns_hangs_no_tier_card() {
+        assert!(refuse_tier_cols(true, 1).is_ok());
+        assert!(refuse_tier_cols(false, 8).is_ok());
+        let e = refuse_tier_cols(true, 8).expect_err("a tier card under eight columns");
+        assert!(e.to_string().contains("8 columns"), "{e}");
+    }
 
     /// A body of no layer whose reset and reset tail each fail on request: what
     /// [`GpuModel::reset`] does around them is the thing under test.

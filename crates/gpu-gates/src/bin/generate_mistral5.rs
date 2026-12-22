@@ -535,6 +535,11 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     if stats {
         probes.push(probe(&m, None)?);
     }
+    let host_at = |m: &bloomery_gpu::GpuModel<Body>| -> Result<_, bloomery_gpu_gates::GateError> {
+        Ok(m.body(WHAT)?.host_tier().map(|tier| tier.stats()))
+    };
+    let host0 = host_at(&m)?;
+    m.body_parts(WHAT)?.2.log_residency(n + 1);
     let t = Instant::now();
     let mut walk = draft_mtp.map(|k| mistral5_mtp::MtpWalk::after_prompt(&m, ids[0], k));
     while let (Some(w), Some(k)) = (walk.as_mut(), draft_mtp)
@@ -560,6 +565,10 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     if stats {
         print_stats(&probes, 4);
     }
+    let passes = m.body_parts(WHAT)?.2.take_residency_passes();
+    if !passes.is_empty() {
+        println!("{}", residency_line(&passes));
+    }
     if let Some(w) = &walk {
         println!(
             "mtp k={} windows={} kept={:?} tokens_per_window={:.3} accept {} (proposed {:?} kept {:?})",
@@ -571,6 +580,20 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             w.acc.proposed,
             w.acc.kept
         );
+        if let (Some(a), Some(b)) = (host0, host_at(&m)?) {
+            let per = |n: u64| n as f64 / w.windows.max(1) as f64;
+            println!(
+                "mtp host a window: leg {:.3} ms over {:.1} services, {:.1} slots, stragglers {:.3} ms (worst {:.3}), \
+                 parks {:.1}, go early {:.1}",
+                per(b.leg_ns - a.leg_ns) / 1e6,
+                per(b.served - a.served),
+                per(b.host_slots - a.host_slots),
+                per(b.straggle_ns - a.straggle_ns) / 1e6,
+                b.straggle_max_ns as f64 / 1e6,
+                per(b.parks_in_service - a.parks_in_service),
+                per(b.go_early - a.go_early),
+            );
+        }
     }
     println!(
         "look: prompt of {} ids in {:.1} ms ({:.0} tok/s), {} steps in {:.1} ms ({:.1} tok/s, host \
@@ -611,6 +634,43 @@ fn rss_kib() -> (u64, u64) {
     (field("VmRSS:"), field("VmHWM:"))
 }
 
+/// The residency boundaries of a decode in one line: the flips made a boundary, those that landed and those whose copy was late,
+/// and the host's wait for a landing job's staging.
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn residency_line(
+    passes: &[(
+        bloomery_gpu::host::PassKind,
+        bloomery_gpu::host::swap::PassReport,
+    )],
+) -> String {
+    let at = |v: &mut Vec<u64>, q: usize| {
+        v.sort_unstable();
+        v[(v.len() - 1) * q / 100]
+    };
+    let mut made: Vec<u64> = passes.iter().map(|(_, r)| r.made as u64).collect();
+    let mut wait: Vec<u64> = passes.iter().map(|(_, r)| r.wait_us).collect();
+    let mut call: Vec<u64> = passes.iter().map(|(_, r)| r.boundary_us).collect();
+    let sum = |f: fn(&bloomery_gpu::host::swap::PassReport) -> u64| -> u64 {
+        passes.iter().map(|(_, r)| f(r)).sum()
+    };
+    format!(
+        "residency: {} boundaries, flips made {} (p50 {} p95 {} max {}), landed {} late {}, wait_us sum {} p95 {} max {}, \
+         boundary_us p50 {} p95 {}, bytes {}",
+        passes.len(),
+        sum(|r| r.made as u64),
+        at(&mut made, 50),
+        at(&mut made, 95),
+        at(&mut made, 100),
+        sum(|r| r.landed as u64),
+        sum(|r| r.late as u64),
+        sum(|r| r.wait_us),
+        at(&mut wait, 95),
+        at(&mut wait, 100),
+        at(&mut call, 50),
+        at(&mut call, 95),
+        sum(|r| r.bytes),
+    )
+}
 /// `--mtp-check` (module doc): from `prompt` as the load's pass, the greedy walk of `n` ids as
 /// steps and as the next-token draft's windows of `k` drafts, the drafted one judged against the
 /// plain one.

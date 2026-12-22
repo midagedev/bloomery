@@ -915,3 +915,6 @@ generate_mistral5 wide_write_read 0 0
 # ptxas 13.3.73, sm_120a, JIT on the RTX 5090, each unpinned (FAIL) first, then pinned at its 0/0.
 generate_mistral5 latent_sum_norm_hsum_768 0 0
 generate_mistral5 wide_write_read_3x3072 0 0
+# The router of a step and of a verify of up to four rows. Measured 2026-12-22 on ptxas 13.3.73, sm_120a, JIT on the RTX 5090,
+# unpinned (FAIL) first, then pinned at its 0/0.
+generate_mistral5 route_rows_512_10 0 0

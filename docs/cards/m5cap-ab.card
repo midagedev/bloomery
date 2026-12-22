@@ -1,0 +1,16 @@
+# m5decode (2026-12-22): the draft's verify as a captured pass of its rows whose kept rows the residency rule counts, on the MXFP8 projections,
+# against the eager walk inside the prompt's pass, which counts none. The landing's number: two rounds on BF16 projections, the same day, had
+# left struct undecided (+27.0 % +- 41.3; conv +14.0 +- 9.2, prose +24.1 +- 6.0).
+# [derived] MXFP8 takes ~1.35 ms from both arms' passes, so the difference in ms stands on a shorter window: a little more in percent.
+# The plain arm runs the same binary with drafts off: the ratio of MTP to plain is read in this lease, text by text.
+kind: ab
+question: does the captured verify shorten the drafted decode of the structured text, by how much?
+term: decode tok/s of the struct text @ n=256, generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=mtp at its default depth, RTX 5090;
+  arm cap = the captured verify, arm eager = the tree before it; (cap - eager) / eager paired by round; conv and prose are recorded beside it
+unit: %
+predict: +15..+40
+rounds: 4
+condition: the arms alternate inside one lease text by text, the first arm rotates by round, TIMING_GPU set so the take waits for an empty card
+decide-in: the set lands with this line; MTP stays the default only on texts where it beats plain in this lease
+decide-below: read the mtp host line: host slots a window equal in both arms means the rule did not learn
+decide-above: compare tokens a window: another id stream that drafts better is not the pass's gain
