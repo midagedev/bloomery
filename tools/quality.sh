@@ -5,9 +5,10 @@
 #   tools/quality.sh --out DIR --docs FILE --arm "NAME[:K=V ... --flag ...]" --arm ... [--path decode|prompt|both|warm] [--skip 32]
 #       [--boot 2000] [--placement-differs] [--identical-ok] -- BIN ARGS...
 #
-# Every arm runs with BLOOMERY_RESIDENCY, BLOOMERY_XSTREAM and BLOOMERY_DRAFT off (an arm's own `K=V` overrides), so
-# the placement holds for the whole run; the V4.1 binaries (a name with ds41) refuse BLOOMERY_DRAFT=off, so theirs is
-# unset, which drafts nothing. An arm whose logs' card_experts records differ from the reference's is
+# A generate_* arm runs with BLOOMERY_RESIDENCY, BLOOMERY_XSTREAM and BLOOMERY_DRAFT off (an arm's own `K=V`
+# overrides), so the placement holds for the whole run; the V4.1 binaries (a name with ds41) refuse BLOOMERY_DRAFT=off,
+# so theirs is unset, which drafts nothing. Another binary (a score_* bin) gets none of the three: it refuses a lever it
+# does not act on. An arm whose logs' card_experts records differ from the reference's is
 # refused (rc 65) unless --placement-differs is given: the placement moves the numbers by itself (card against host
 # kernels), so it is compared on its own (an A/A with two placements) before it is mixed with another change. A pair
 # with no record in either log is scored and its lines say placement=unchecked.
@@ -68,6 +69,7 @@ stop = int(os.environ.get("FAKE_STOP", "0"))  # die after this many documents (a
 noise = random.Random(2)
 docs = [l.rstrip("\n").split("\t") for l in open(a["--score-docs"], encoding="utf-8")]
 print(f"draft={os.environ.get('BLOOMERY_DRAFT', 'unset')}")
+print(f"residency={os.environ.get('BLOOMERY_RESIDENCY', 'unset')}")
 if os.environ.get("FAKE_CARDS") != "-":
     print(f"plan card_experts={os.environ.get('FAKE_CARDS', '[4, 4]')}")
 with open(a["--score-out"], "w", encoding="utf-8") as f, open(a["--score-out"] + ".labels", "w") as lab:
@@ -113,12 +115,15 @@ PY
     { cat "$d/norec.log"; rc=1; }
   grep -q '^quality .*variant=.*noisy.decode.dump .*placement=unchecked' "$d/norec/score.decode.txt" ||
     { echo "quality: self-test: an unrecorded placement's line does not say placement=unchecked" >&2; rc=1; }
-  # Plain steps: the word off, and no word for the V4.1 binaries, whatever the caller exported.
-  cp "$d/fake.py" "$d/fake_ds41.py"
-  BLOOMERY_DRAFT=mtp run_in draftword --identical-ok --arm ref --arm "v41:bin=$d/fake_ds41.py" >"$d/draft.log" 2>&1 ||
-    { cat "$d/draft.log"; rc=1; }
-  grep -qx 'draft=off' "$d/draftword/ref.decode.log" && grep -qx 'draft=unset' "$d/draftword/v41.decode.log" ||
-    { echo "quality: self-test: an arm's BLOOMERY_DRAFT is not off, or a V4.1 binary's not unset" >&2; rc=1; }
+  # The pins go by the binary's name: all three for a generate_* bin, no draft word for a V4.1 one, none for another.
+  cp "$d/fake.py" "$d/generate_fake.py" && cp "$d/fake.py" "$d/generate_ds41.py"
+  env -u BLOOMERY_RESIDENCY BLOOMERY_DRAFT=mtp QUALITY_RUN=python3 bash "$me" --out "$d/draftword" --docs "$d/docs.tsv" \
+    --skip 0 --boot 20 --identical-ok --arm "ref:bin=$d/generate_fake.py" --arm "v41:bin=$d/generate_ds41.py" \
+    --arm other -- "$d/fake.py" >"$d/draft.log" 2>&1 || { cat "$d/draft.log"; rc=1; }
+  grep -qx 'draft=off' "$d/draftword/ref.decode.log" && grep -qx 'residency=off' "$d/draftword/ref.decode.log" &&
+    grep -qx 'draft=unset' "$d/draftword/v41.decode.log" && grep -qx 'residency=off' "$d/draftword/v41.decode.log" &&
+    grep -qx 'draft=unset' "$d/draftword/other.decode.log" && grep -qx 'residency=unset' "$d/draftword/other.decode.log" ||
+    { echo "quality: self-test: a binary's lever pins are not those of its name" >&2; rc=1; }
   # A dead switch: other words, the same dump.
   got=0
   run_in dead --arm ref --arm "dead:FAKE_UNREAD=1" >"$d/dead.log" 2>&1 || got=$?
@@ -229,8 +234,13 @@ for p in "${paths[@]}"; do
     echo "quality: arm $name ($p): ${words:-<no words>}, $arm_bin sha256 ${sum:0:12} -> $out/$name.$p.log"
     start=$(date +%s)
     rc=0
-    case ${arm_bin##*/} in *ds41*) draft=() ;; *) draft=(BLOOMERY_DRAFT=off) ;; esac
-    env -u BLOOMERY_DRAFT BLOOMERY_RESIDENCY=off BLOOMERY_XSTREAM=off ${draft[@]+"${draft[@]}"} ${envs[@]+"${envs[@]}"} \
+    # Only the generate_* bins register these levers; another binary refuses a lever it does not act on.
+    case ${arm_bin##*/} in
+      *ds41*) pins=(BLOOMERY_RESIDENCY=off BLOOMERY_XSTREAM=off) ;;
+      generate_*) pins=(BLOOMERY_DRAFT=off BLOOMERY_RESIDENCY=off BLOOMERY_XSTREAM=off) ;;
+      *) pins=() ;;
+    esac
+    env -u BLOOMERY_DRAFT ${pins[@]+"${pins[@]}"} ${envs[@]+"${envs[@]}"} \
       ${QUALITY_RUN:-bash tools/gpu-gate.sh} "$arm_bin" "$@" ${extra[@]+"${extra[@]}"} --score-docs "$docs" \
       --score-out "$out/$name.$p.dump" --score-path "$p" >"$out/$name.$p.log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
