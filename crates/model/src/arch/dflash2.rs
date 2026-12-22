@@ -78,6 +78,36 @@ pub struct Selector {
     pub top_k: usize,
 }
 
+/// Where in a hyper-connection target's layer a draft's context row is
+/// taken. A target without streams has one residual row a layer, and both
+/// name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureTap {
+    /// The mean of the streams entering the tapped layer.
+    LayerInput,
+    /// The row the tapped layer's attention reads: the streams mixed by the
+    /// layer's first hyper-connection, before the mixer.
+    AttnInput,
+}
+
+impl FeatureTap {
+    /// The tap of a draft whose file names none, for a qwen4exp target of
+    /// `n_layer` layers of `hidden` values; `None` for a target whose drafts'
+    /// tap is not recorded here, which the draft's file must name. The
+    /// drafts of Qwen4-35B-A3B (40 layers of 2,048) were trained on the
+    /// attention input, those of Qwen3.8-Flash-Next (48 of 2,560) on the
+    /// stream mean, and no checkpoint says so (llama.cpp's converter keeps
+    /// the same table by target).
+    #[must_use]
+    pub fn of_qwen4exp(n_layer: usize, hidden: usize) -> Option<FeatureTap> {
+        match (n_layer, hidden) {
+            (40, 2048) => Some(FeatureTap::AttnInput),
+            (48, 2560) => Some(FeatureTap::LayerInput),
+            _ => None,
+        }
+    }
+}
+
 /// The hyperparameters of a DFlash2 draft file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hparams {
@@ -119,6 +149,10 @@ pub struct Hparams {
     /// when the file has no such key (Meta's Muse Glimmer draft, as
     /// llama.cpp reads it: `target_layers × n_embd` features into `fc`).
     pub target_hidden: usize,
+    /// `target_feature_tap` — `layer_input` or `attn_input`; `None` for a
+    /// file without the key, whose tap the target decides
+    /// ([`FeatureTap::of_qwen4exp`]).
+    pub feature_tap: Option<FeatureTap>,
     /// `tokenizer.ggml.mask_token_id`.
     pub mask_token: u32,
     /// The target's vocabulary, which the selector's tables cover.
@@ -194,6 +228,7 @@ impl Hparams {
                 Some(w) => w,
                 None => n_embd,
             },
+            feature_tap: feature_tap(split)?,
             mask_token: super::dspark::mask_token(split)?,
             n_vocab: n_vocab(split)?,
         })
@@ -250,6 +285,22 @@ fn windowed(split: &Split, n_layer: usize) -> Result<(), PlacementError> {
         return Err(metadata(split, key, detail));
     }
     Ok(())
+}
+
+/// `target_feature_tap`: absent, `layer_input` or `attn_input`; any other
+/// value is refused by name.
+fn feature_tap(split: &Split) -> Result<Option<FeatureTap>, PlacementError> {
+    let key = "target_feature_tap";
+    match split.value(&split.arch_key(key)) {
+        None => Ok(None),
+        Some(Value::String(s)) if s == "layer_input" => Ok(Some(FeatureTap::LayerInput)),
+        Some(Value::String(s)) if s == "attn_input" => Ok(Some(FeatureTap::AttnInput)),
+        Some(v) => Err(metadata(
+            split,
+            key,
+            format!("is {v:?}, neither layer_input nor attn_input"),
+        )),
+    }
 }
 
 /// `hidden_activation`: absent or `silu` (the reference's default); any
@@ -458,7 +509,7 @@ pub fn check(split: &Split, hp: &Hparams) -> Result<(), PlacementError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Conv, Hparams, Selector, Ty, tensors};
+    use super::{Conv, FeatureTap, Hparams, Selector, Ty, tensors};
     use gguf::GgmlType;
 
     /// A matrix is read from Q8_0 as stored or from any dequantizable GGUF matrix type
@@ -511,6 +562,7 @@ mod tests {
             },
             target_layers: vec![2, 7, 12, 17, 22],
             target_hidden: 10_240,
+            feature_tap: None,
             mask_token: 0,
             n_vocab: 259_840,
         }
@@ -538,6 +590,23 @@ mod tests {
         assert_eq!(dims("selector_hidden.weight"), vec![2560, 256]);
         let f32s = t.iter().filter(|x| x.ty == Ty::F32).count();
         assert_eq!(f32s, 5 * 6 + 2);
+    }
+
+    /// Each qwen4exp family's drafts read their own rows, and a target of any
+    /// other shape has none to guess.
+    #[test]
+    fn a_qwen4exp_target_names_its_drafts_tap() {
+        assert_eq!(
+            FeatureTap::of_qwen4exp(40, 2048),
+            Some(FeatureTap::AttnInput)
+        );
+        assert_eq!(
+            FeatureTap::of_qwen4exp(48, 2560),
+            Some(FeatureTap::LayerInput)
+        );
+        for other in [(48, 2048), (40, 2560), (4, 2560)] {
+            assert_eq!(FeatureTap::of_qwen4exp(other.0, other.1), None, "{other:?}");
+        }
     }
 
     /// Meta's Muse Glimmer 1.5 draft (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`): a block of 16,

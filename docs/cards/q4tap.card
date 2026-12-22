@@ -1,0 +1,15 @@
+# q4tap: the DFlash 2 draft of Qwen4-35B-A3B fed the rows it was trained on (each tapped layer's mixed attention input) in place of the mean
+# of the four streams entering the layer. Before, on the same ids, warm: 298 / 238 / 254 tok/s (conv / struct / prose, UD-Q4_K_XL), 2.10 /
+# 1.29 / 1.69 ids and 7.05 / 5.44 / 6.64 ms a round. Another engine on this draft keeps 2.69 / 7.42 / 1.93 ids a round on these texts. The draft
+# is the same file, so struct goes to 6.4-7.5 ids a round; a round of 8 rows costs 8-10 ms (a 4-row MTP round is 6.67 ms, and each wide row
+# adds 0.4-0.9 ms) [derived], so struct is 6.4 / 10 .. 7.5 / 8 = 640..940 tok/s.
+kind: baseline
+question: does the attention input tap give the draft its published accepted length on this target?
+term: tok/s @ struct.ids, temperature 0, BLOOMERY_DRAFT=dspark, UD-Q4_K_XL, mean of repetitions 2 to 4, RTX 5090 600 W
+unit: tok/s
+predict: 640..940
+condition: one lease with the plain step, the in-file MTP and the base commit's server on the same draft (arm dflash2old) as arms on the same three texts, no other compute process on the card (TIMING_GPU names it); the load prints tap=AttnInput; the first repetition of a server is cold and left out
+reason: one-line cause of the 32 % acceptance; every later draft lever is priced on the accepted length this gives
+decide-in: keep the tap, write its gate, and take the 8-row round apart by nsys
+decide-below: compare the tapped rows and the draft's logits with the reference before any speed work
+decide-above: keep the tap, and re-derive the verify's cost per row before ranking the levers

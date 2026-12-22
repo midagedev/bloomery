@@ -104,6 +104,7 @@ use crate::tensor::{DeviceTensor, Window, WindowMut};
 use crate::weights::Weights;
 use crate::{Branch, Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
+use model::arch::dflash2::FeatureTap;
 use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 use std::ops::Range;
 
@@ -586,11 +587,10 @@ impl Parts38<'_> {
         let s = &mut *self.s;
         if l == 0 {
             embed(c, &self.seqs, s)?;
-            if let Some((dt, slot)) = self
-                .draft_taps
-                .as_deref_mut()
-                .and_then(|dt| dt.slot(0).map(|slot| (dt, slot)))
-            {
+            if let Some((dt, slot)) = self.draft_taps.as_deref_mut().and_then(|dt| {
+                let slot = dt.slot_at(0, FeatureTap::LayerInput)?;
+                Some((dt, slot))
+            }) {
                 dt.enter(stream, slot, &s.emb, m)?;
             }
             c.mix(
@@ -607,11 +607,10 @@ impl Parts38<'_> {
             c.k.hc
                 .enqueue_combine(stream, &mut s.res[self.cur], &s.y, m, prev, &s.hc)?;
             tap(&mut self.taps, &s.res[self.cur], l - 1, gpu)?;
-            if let Some((dt, slot)) = self
-                .draft_taps
-                .as_deref_mut()
-                .and_then(|dt| dt.slot(l).map(|slot| (dt, slot)))
-            {
+            if let Some((dt, slot)) = self.draft_taps.as_deref_mut().and_then(|dt| {
+                let slot = dt.slot_at(l, FeatureTap::LayerInput)?;
+                Some((dt, slot))
+            }) {
                 let mut out = dt.slot_window_mut(slot, 0, m)?;
                 c.k.q38.enqueue_hc_stream_mean_f32(
                     stream,
@@ -673,11 +672,10 @@ impl Parts38<'_> {
                 &mut s.mixed,
             )?;
             tap(&mut self.taps, &s.res[self.cur], l - 1, gpu)?;
-            if let Some((dt, slot)) = self
-                .draft_taps
-                .as_deref_mut()
-                .and_then(|dt| dt.slot(l).map(|slot| (dt, slot)))
-            {
+            if let Some((dt, slot)) = self.draft_taps.as_deref_mut().and_then(|dt| {
+                let slot = dt.slot_at(l, FeatureTap::LayerInput)?;
+                Some((dt, slot))
+            }) {
                 let mut out = dt.slot_window_mut(slot, 0, m)?;
                 c.k.q38.enqueue_hc_stream_mean_f32(
                     stream,
@@ -686,6 +684,12 @@ impl Parts38<'_> {
                     &mut out,
                 )?;
             }
+        }
+        if let Some((dt, slot)) = self.draft_taps.as_deref_mut().and_then(|dt| {
+            let slot = dt.slot_at(l, FeatureTap::AttnInput)?;
+            Some((dt, slot))
+        }) {
+            dt.enter(stream, slot, &s.mixed, m)?;
         }
         match &p.mixer {
             Mixer38::Gdn(g) => gdn(c, g, branch, &mut self.seqs, s, (l, m, self.each), sink),

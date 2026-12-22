@@ -2826,6 +2826,7 @@ mod tests {
             selector: dflash2::Selector { rank: 32, top_k: 4 },
             target_layers: vec![1],
             target_hidden: H,
+            feature_tap: None,
             mask_token: MASK,
             n_vocab: VOCAB,
         }

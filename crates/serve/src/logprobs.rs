@@ -33,10 +33,13 @@
 //! keeps, row by row, the target's argmax ([`Engine::advance`]), the argmax
 //! an asking pass takes from the same verified rows; a sampled pass draws
 //! exactly one id a kept row from the sampler a plain run draws from, so a
-//! drafted and a plain run of one seed take the same ids
-//! ([`Engine::advance_sampled`]), beside another busy slot's pass too
-//! ([`Engine::advance_slots`]). The probabilities read the row and change
-//! nothing in it. The tests pin all the paths on the mocks, and that an
+//! drafted and a plain run of one seed take the same ids where their rows are
+//! the same bits ([`Engine::advance_sampled`]), beside another busy slot's
+//! pass too ([`Engine::advance_slots`]). A verified row is; the prompt's last
+//! row is not on a seat whose drafted load runs that id as a step of its own
+//! and whose plain load reads it with the rest of the prompt (the DFlash 2
+//! draft of the Qwen3.8 seat), so those two loads can part, greedy ones too.
+//! The probabilities read the row and change nothing in it. The tests pin all the paths on the mocks, and that an
 //! asking run on the drafting mock passes as its quiet twin does.
 //!
 //! # What it costs

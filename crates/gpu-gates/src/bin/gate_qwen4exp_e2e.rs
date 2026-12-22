@@ -254,6 +254,11 @@
 //!   for bit — a token's bits depend neither on the ubatch it lands in nor
 //!   on the route's run (D3K's 3,001 tokens run two at the load's ubatch
 //!   of 4,096).
+//! - (dt) the block draft's taps (`set_draft_taps`): at a layer's attention input they are ik's
+//!   `hc_mixed` rows, by the captured step and by the ubatch walk, and the stream mean, the other
+//!   point (`set_draft_tap_point`), is not: that one is bit for bit the mean of the streams the
+//!   layer below left. A ubatch cut into two units leaves every tapped row of one unit's walk bit
+//!   for bit. The captured step holds the nodes and the copies the program counts at either point.
 //! - (kv) the q8_0 cache (`BLOOMERY_QWEN3_KV=q8_0`, the seat's `--cache-type-k q8_0`): the
 //!   model loaded again with its K/V planes and the MTP-less load's every selecting store in
 //!   q8_0's two-plane layout. Its store bytes equal their derivation (each selecting layer's
@@ -373,7 +378,7 @@ mod gate {
 
     use crate::e2e::{
         argmax, first_flip_layers, flips_report, ik_last, layer_rels, layer_table, on_path,
-        print_layers, rel, same_bits, second, set_open, tap, tie_numbers, worst_off_path,
+        print_layers, rel, same_bits, second, set_open, tap, tap_at, tie_numbers, worst_off_path,
     };
     use crate::q38_oracle::{FLIP_ERR_CAP, FREE_BAND, IkRoute, route_flips};
     use crate::qwen38_open::{Open38, Opened38, PlanFacts};
@@ -407,6 +412,7 @@ mod gate {
     use cuda_core::{DeviceBuffer, sys};
     use gguf::Split;
     use gguf::quant::{GgmlType, half_to_f32};
+    use model::arch::dflash2::FeatureTap;
     use model::arch::qwen35moe::names;
     use model::arch::qwen35moe::place::{Experts, PlanInputs, machine_for_experts};
     use model::placement::{Device, PlanLevers};
@@ -5391,13 +5397,15 @@ mod gate {
     /// ((g)'s free arm, (g)'s forced arm and (k)(iii)), (cfx) and (crx) on the batch set, and one
     /// (tfx) per (step set, feed) the run takes ([`FX_STEP_SETS`]: the two 4-token sets fed by
     /// steps, D1K and D3K fed by ubatches with ik's prefill routes planted, D3K fed by steps):
-    /// 10 = 3 + (cfx) + (crx) + 5. The real tier decides the same ten and leaves them to the
-    /// fixture tier, so its count is 10 too; D3K fed by steps is fixture-only by construction (the
+    /// 11 = 3 + (cfx) + (crx) + 5 + (dt). The real tier decides the same eleven and leaves them to the
+    /// fixture tier, so its count is 11 too; D3K fed by steps is fixture-only by construction (the
     /// real tier's D3K is ubatch-fed, [`MOVED_D3K`]) and is decided all the same.
     const FX_ARGMAX: usize = 3;
     const FX_FREE: usize = 2;
     const FX_STEP_SETS: usize = 5;
-    const FX_ORACLE: usize = FX_ARGMAX + FX_FREE + FX_STEP_SETS;
+    /// (dt), the draft taps' rows.
+    const FX_TAPS: usize = 1;
+    const FX_ORACLE: usize = FX_ARGMAX + FX_FREE + FX_STEP_SETS + FX_TAPS;
 
     /// A site that reaches the stream through a sigmoid: its slope is at most ¼, squared.
     const MULT_SIGMOID: f64 = 1.0 / 16.0;
@@ -6096,6 +6104,186 @@ mod gate {
         }
     }
 
+    /// (dt): the block draft's taps at a layer's attention input ([`FeatureTap::AttnInput`]) are
+    /// ik's `hc_mixed` rows, the streams mixed by each layer's first hyper-connection, at the
+    /// last position of the 4-token node-by-node set: tapped by the captured step after the
+    /// prefill by steps, and by the ubatch walk over the whole prompt. Held within
+    /// [`IkBands::stream`] of the layer (the mix's own sites are in it) up to the first layer a
+    /// flip of the batch set lies on the path of, `first`: a layer's mix reads the layers below
+    /// it alone. The stream mean, the other point, must lie past that band at every held layer
+    /// but the first, whose four streams are the one embedding: a tap that ignored its point
+    /// would pass nothing else here.
+    fn draft_taps(m: &mut Qwen38Model, toks: &[u32], first: usize) -> Result<bool, GateError> {
+        let set = fixture::STEP4_EVERY_NODE;
+        let clause = "(dt) the draft taps: each layer's attention input against ik's hc_mixed";
+        if !tier::run_clause(clause, Tag::FixtureOracle)? {
+            return Ok(true);
+        }
+        tier::fixture_set(clause, &fixture::IK, set)?;
+        let (man, _, tok, prefill, _) = set_open((set, &fixture::IK), Some((toks, first)))?;
+        let want = (0..n_layer())
+            .map(|l| tap_at(&man, &format!("hc_mixed-{l}"), 0))
+            .collect::<Result<Vec<_>, _>>()?;
+        let layers: Vec<usize> = (0..n_layer()).collect();
+        let held = (first + 1).min(n_layer());
+        let mut ok = true;
+        for point in [FeatureTap::AttnInput, FeatureTap::LayerInput] {
+            m.set_draft_tap_point(Some(point))?;
+            m.set_draft_taps(&layers)?;
+            ok &= tapped_structure(m, point)?;
+            for feed in [FxFeed::Steps, FxFeed::PlantedUbatches] {
+                fresh(m)?;
+                let got = match feed {
+                    FxFeed::Steps => {
+                        m.prompt38(&prefill, Prompt38::Step)?;
+                        m.step(&[tok])?;
+                        m.draft_taps(1)?.to_vec()
+                    }
+                    FxFeed::PlantedUbatches => {
+                        let mut row = Vec::new();
+                        m.prefill_tapped(toks, Prompt38::Gemm, 1, &mut |_, rows| {
+                            row = rows.to_vec();
+                            Ok(())
+                        })?;
+                        row
+                    }
+                };
+                if got.len() != n_layer() * HIDDEN {
+                    return Err(
+                        format!("(dt): {} tapped values, not a row a layer", got.len()).into(),
+                    );
+                }
+                let bands = fx_bands(feed.arm())?;
+                let rels: Vec<f64> = (0..n_layer())
+                    .map(|l| rel(&got[l * HIDDEN..(l + 1) * HIDDEN], &want[l]))
+                    .collect();
+                let good = (0..held).all(|l| match point {
+                    FeatureTap::AttnInput => within(rels[l], bands.stream[l]),
+                    FeatureTap::LayerInput => l == 0 || !within(rels[l], bands.stream[l]),
+                });
+                let cells: Vec<String> = rels
+                    .iter()
+                    .zip(&bands.stream)
+                    .map(|(r, b)| format!("{r:.3e}/{b:.3e}"))
+                    .collect();
+                println!(
+                    "(dt) {point:?} fed by {}: rel to hc_mixed / band by layer {}; layers 0..{held} \
+                     {} {}",
+                    match feed {
+                        FxFeed::Steps => "steps",
+                        FxFeed::PlantedUbatches => "one ubatch",
+                    },
+                    cells.join(" "),
+                    match point {
+                        FeatureTap::AttnInput => "within",
+                        FeatureTap::LayerInput => "past it from layer 1",
+                    },
+                    verdict(good)
+                );
+                ok &= good;
+            }
+            ok &= tapped_units(m, toks, point)?;
+        }
+        // The stream mean (the load's own point) against the streams themselves.
+        set_taps(m, true)?;
+        fresh(m)?;
+        m.prompt38(&prefill, Prompt38::Step)?;
+        m.set_mode(StepMode::Eager);
+        m.step(&[tok])?;
+        let mean = m.draft_taps(1)?.to_vec();
+        let (gpu, _, body) = m.body_parts("draft_taps")?;
+        let streams = body.taps(gpu)?;
+        set_taps(m, false)?;
+        m.set_mode(StepMode::Graph);
+        let wrong: Vec<usize> = (1..n_layer())
+            .filter(|l| {
+                let below = &streams[(l - 1) * STREAMS * HIDDEN..l * STREAMS * HIDDEN];
+                let s = |i: usize, c: usize| below[i * HIDDEN + c];
+                let want: Vec<f32> = (0..HIDDEN)
+                    .map(|c| (((s(0, c) + s(1, c)) + s(2, c)) + s(3, c)) * 0.25)
+                    .collect();
+                !same_bits(&mean[l * HIDDEN..(l + 1) * HIDDEN], &want)
+            })
+            .collect();
+        println!(
+            "(dt) LayerInput fed by an eager step: the mean of the streams the layer below left, \
+             bit for bit, at layers 1..{}; differing at {wrong:?} {}",
+            n_layer(),
+            verdict(wrong.is_empty())
+        );
+        ok &= wrong.is_empty();
+        m.set_draft_taps(&[])?;
+        m.set_draft_tap_point(Some(FeatureTap::LayerInput))?;
+        fresh(m)?;
+        m.capture_step()?;
+        Ok(ok)
+    }
+
+    /// Every tapped row of the prompt's ubatch at `point`, the walk cut into two units
+    /// ([`SplitWalk::Every`]) against one: bit for bit. Every row, since a second unit that wrote
+    /// its rows from the walk's first row leaves the last one as the walk before left it. Leaves
+    /// the split walk off.
+    fn tapped_units(
+        m: &mut Qwen38Model,
+        toks: &[u32],
+        point: FeatureTap,
+    ) -> Result<bool, GateError> {
+        let mut run = |w: SplitWalk| -> Result<(Vec<f32>, usize), GateError> {
+            m.body_parts("tapped_units")?.2.set_split_walk(w)?;
+            fresh(m)?;
+            let mut all = Vec::new();
+            m.prefill_tapped(toks, Prompt38::Gemm, toks.len(), &mut |_, rows| {
+                all.extend_from_slice(rows);
+                Ok(())
+            })?;
+            Ok((all, m.body("tapped_units")?.ubatch_units()))
+        };
+        let one = run(SplitWalk::Off)?;
+        let two = run(SplitWalk::Every);
+        m.body_parts("tapped_units")?
+            .2
+            .set_split_walk(SplitWalk::Off)?;
+        let two = two?;
+        let want = toks.len() * n_layer() * HIDDEN;
+        let ok = (one.1, two.1) == (1, 2)
+            && one.0.len() == want
+            && two.0.len() == want
+            && same_bits(&two.0, &one.0);
+        println!(
+            "(dt) {point:?} of {} rows by {} units and by {} (want 2 and 1), {} and {} values \
+             (want {want}), bit for bit {}",
+            toks.len(),
+            two.1,
+            one.1,
+            two.0.len(),
+            one.0.len(),
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
+    /// The captured step with every layer tapped at `point`: the nodes and the copies the program
+    /// counts, an attention input's tap one copy a layer, the stream mean's one launch a layer
+    /// past the first and the embedding's copy.
+    fn tapped_structure(m: &mut Qwen38Model, point: FeatureTap) -> Result<bool, GateError> {
+        let nodes = m.capture_step()?;
+        let (counted, _, copies) = m.body("tapped_structure")?.step_launches();
+        let memcpy = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_MEMCPY;
+        let ([c], _) = count_kinds(&m.step_graph_nodes()?, [memcpy]);
+        let taps = match point {
+            FeatureTap::AttnInput => n_layer(),
+            FeatureTap::LayerInput => 1,
+        };
+        let want = shape().arrivals() + taps;
+        let ok = nodes == counted && c == want && copies == want;
+        println!(
+            "(dt) {point:?}: the captured step holds {nodes} nodes (the program counts {counted}), \
+             {c} copies (want {want}; the program counts {copies}) {}",
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
     /// (tfx): step set `set` of the fixture, its prefill fed by `feed` from a reset, then the
     /// step eagerly with the taps armed, against ik's set dumped on the fixture. Held:
     /// - each layer's output below the first layer a flip lies on the path of
@@ -6293,6 +6481,7 @@ mod gate {
         for set in [fixture::STEP4, fixture::STEP4_EVERY_NODE] {
             ok &= step_fx(&mut m, set, FxFeed::Steps, Some((&toks[..], fx_last)))?;
         }
+        ok &= draft_taps(&mut m, &toks, fx_last)?;
         ok &= step_fx(&mut m, fixture::D1K, FxFeed::PlantedUbatches, None)?;
         ok &= step_fx(&mut m, fixture::D3K, FxFeed::Steps, None)?;
         ok &= step_fx(&mut m, fixture::D3K, FxFeed::PlantedUbatches, None)?;

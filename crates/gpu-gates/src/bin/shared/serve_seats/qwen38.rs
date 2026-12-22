@@ -3574,7 +3574,9 @@ impl Q38 {
                 );
                 s.model().gpu().context().bind_to_thread()?;
                 // Arm taps before capturing step & verify graphs so every graph records the 5 tap launches.
+                let tap = s.model_mut().set_draft_tap_point(dhp.feature_tap)?;
                 s.model_mut().set_draft_taps(&dhp.target_layers)?;
+                eprintln!("load draft tap={tap:?}");
                 let step_nodes = s.model_mut().capture_step()?;
                 eprintln!("capture step (with dflash2 taps) nodes={step_nodes}");
                 let served = ServedSpark::open::<dflash2_open::Dflash2Draft, 8>(

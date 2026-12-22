@@ -223,6 +223,7 @@ use crate::site::{self, DenseActs, Gated, GatedIo, SiteWeight, SwigluRows, WideK
 use crate::tensor::{DeviceTensor, Window, WindowMut};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer};
 use gguf::quant::GgmlType;
+use model::arch::dflash2::FeatureTap;
 use runtime::hc_gated::Geometry;
 use runtime::sched::{self, At, BatchOrder, LayerProgram, Overlap, PortKind};
 use runtime::splitwalk::{self, LoadKind, SplitCosts};
@@ -2052,11 +2053,10 @@ impl WideParts<'_> {
                 media.plan(u.pos0..u.pos0 + u.m);
                 media.write(stream, &mut u.emb)?;
             }
-            if let Some((dt, slot)) = self
-                .draft_taps
-                .as_deref_mut()
-                .and_then(|dt| dt.slot(0).map(|slot| (dt, slot)))
-            {
+            if let Some((dt, slot)) = self.draft_taps.as_deref_mut().and_then(|dt| {
+                let slot = dt.slot_at(0, FeatureTap::LayerInput)?;
+                Some((dt, slot))
+            }) {
                 dt.enter_at(stream, slot, &u.emb, (u.r0, m))?;
             }
             mix(
@@ -2074,11 +2074,10 @@ impl WideParts<'_> {
                 rows_in(&mut s.ple)?;
             }
             combine(c, u, &mut x.hc, gpu.layer_sink(l - 1)?)?;
-            if let Some((dt, slot)) = self
-                .draft_taps
-                .as_deref_mut()
-                .and_then(|dt| dt.slot(l).map(|slot| (dt, slot)))
-            {
+            if let Some((dt, slot)) = self.draft_taps.as_deref_mut().and_then(|dt| {
+                let slot = dt.slot_at(l, FeatureTap::LayerInput)?;
+                Some((dt, slot))
+            }) {
                 let mut out = dt.slot_window_mut(slot, u.r0, m)?;
                 c.k.q38
                     .enqueue_hc_stream_mean_f32(stream, &u.fin, (c.geo.hidden, m), &mut out)?;
@@ -2152,11 +2151,10 @@ impl WideParts<'_> {
                 (&mut x.hc, u.wgt, &x.dense[u.route]),
                 (&mut s.mixed, readers, &mut x.act_hid.q32),
             )?;
-            if let Some((dt, slot)) = self
-                .draft_taps
-                .as_deref_mut()
-                .and_then(|dt| dt.slot(l).map(|slot| (dt, slot)))
-            {
+            if let Some((dt, slot)) = self.draft_taps.as_deref_mut().and_then(|dt| {
+                let slot = dt.slot_at(l, FeatureTap::LayerInput)?;
+                Some((dt, slot))
+            }) {
                 let mut out = dt.slot_window_mut(slot, u.r0, m)?;
                 c.k.q38.enqueue_hc_stream_mean_bf16(
                     stream,
@@ -2165,6 +2163,12 @@ impl WideParts<'_> {
                     &mut out,
                 )?;
             }
+        }
+        if let Some((dt, slot)) = self.draft_taps.as_deref_mut().and_then(|dt| {
+            let slot = dt.slot_at(l, FeatureTap::AttnInput)?;
+            Some((dt, slot))
+        }) {
+            dt.enter_at(stream, slot, &s.mixed, (u.r0, m))?;
         }
         let store = self
             .stores

@@ -197,6 +197,7 @@ use engram::Hash;
 use engram::hash::{History, Window};
 use gguf::{GgmlType, Split, TensorInfo};
 use model::arch::Arch;
+use model::arch::dflash2::FeatureTap;
 use model::part::StoredRows;
 use model::placement::{Device, Plan};
 use runtime::mtp::Backed;
@@ -1503,9 +1504,12 @@ pub struct Body38 {
     ple_due: Option<(u32, usize)>,
     /// Each layer's streams after it and its route, when a gate armed them.
     taps: Option<Taps38>,
-    /// Production mean-stream taps for block drafts (e.g. DFlash2), allocated
-    /// by `GpuModel::<Body38>::set_draft_taps`.
+    /// Production taps for block drafts (e.g. DFlash2), allocated by
+    /// `GpuModel::<Body38>::set_draft_taps`.
     draft_taps: Option<DraftTaps>,
+    /// Where the taps take a layer's row
+    /// (`GpuModel::<Body38>::set_draft_tap_point`).
+    tap_point: FeatureTap,
     /// Maximum verify rows the load's delta records and step port hold (4 by
     /// default / MTP; `PASS_ROWS` = 8 for DFlash2).
     verify_rows: usize,
@@ -2541,6 +2545,7 @@ impl Body38 {
             )?,
             taps: None,
             draft_taps: None,
+            tap_point: FeatureTap::LayerInput,
             verify_rows,
             eps: spec.rms_eps,
             vocab: spec.vocab as usize,
@@ -2622,20 +2627,24 @@ impl Body38 {
     /// rows' arrival at each PLE site, [`StagedRows`]), how many of them are
     /// stream memory-operation batches (the go and the wait of each layer
     /// with a host leg, [`Card38::hostless`], and each arrival's wait), and
-    /// how many are copies (each arrival's row).
+    /// how many are copies (each arrival's row, and a draft tap's that copies:
+    /// [`DraftTaps::copies`]).
     #[must_use]
     pub fn step_launches(&self) -> (usize, usize, usize) {
         let served = (0..self.plans.len())
             .filter(|&l| !self.card.hostless(l))
             .count();
         let sites = self.plans.iter().filter(|p| p.ple.is_some()).count();
-        let dt = self.draft_taps.as_ref().map_or(0, |d| d.layers().len());
+        let (dt, dt_copies) = self
+            .draft_taps
+            .as_ref()
+            .map_or((0, 0), |d| (d.layers().len(), d.copies()));
         (
             step_launches(&self.plans, &self.card, self.tier.as_ref(), self.head)
                 + sites * PLE_ARRIVAL_NODES
                 + dt,
             STEP_MEMOPS * served + sites,
-            sites,
+            sites + dt_copies,
         )
     }
 
@@ -6045,11 +6054,42 @@ pub type Prompt38Sink<'a> =
     dyn FnMut(&mut GpuModel<Body38>, TargetRows, u32, usize) -> Result<(), GpuError> + 'a;
 
 impl GpuModel<Body38> {
-    /// Tap the mean-stream residual rows (`0.25 * (s0 + s1 + s2 + s3)`)
-    /// entering `layers` (strictly rising, each below the layer count; empty
-    /// stops tapping) from the next walk on: every walk — a step, a verify,
-    /// an eager pass, each prompt ubatch — lays them into one device buffer.
-    /// Captured graphs are dropped first and recaptured with the tap launches.
+    /// Where the taps [`GpuModel::set_draft_taps`] arms from here on take a
+    /// tapped layer's row: `named`, the point the draft's file names, else
+    /// this trunk's ([`FeatureTap::of_qwen4exp`]); a trunk with neither is
+    /// refused by name. A load starts at the mean of the streams entering the
+    /// layer. Taps armed at another point are disarmed. Returns the point.
+    pub fn set_draft_tap_point(
+        &mut self,
+        named: Option<FeatureTap>,
+    ) -> Result<FeatureTap, GpuError> {
+        const WHAT_P: &str = "qwen4exp::set_draft_tap_point";
+        let body = self.body(WHAT_P)?;
+        let (n_layer, hidden) = (body.plans.len(), body.geo.hidden);
+        let known = || FeatureTap::of_qwen4exp(n_layer, hidden);
+        let point = named.or_else(known).ok_or_else(|| {
+            GpuError::shape(
+                WHAT_P,
+                format!(
+                    "the draft names no feature tap (target_feature_tap), and the tap of drafts \
+                     for a trunk of {n_layer} layers of {hidden} values is not known"
+                ),
+            )
+        })?;
+        if body.tap_point != point {
+            self.set_draft_taps(&[])?;
+            let (_, _, body) = self.body_parts(WHAT_P)?;
+            body.tap_point = point;
+        }
+        Ok(point)
+    }
+
+    /// Tap a row a position at `layers` (strictly rising, each below the
+    /// layer count; empty stops tapping), each where
+    /// [`GpuModel::set_draft_tap_point`] says, from the next walk on: every
+    /// walk — a step, a verify, an eager pass, each prompt ubatch — lays them
+    /// into one device buffer. Captured graphs are dropped first and
+    /// recaptured with the tap launches.
     pub fn set_draft_taps(&mut self, layers: &[usize]) -> Result<(), GpuError> {
         const WHAT_S: &str = "qwen4exp::set_draft_taps";
         if let Ok(body) = self.body(WHAT_S) {
@@ -6076,7 +6116,8 @@ impl GpuModel<Body38> {
             body.plans.len(),
             (hidden, rows_cap),
             free,
-        )?;
+        )?
+        .at(body.tap_point);
         taps.warm_host(rows_cap)?;
         body.draft_taps = Some(taps);
         Ok(())
