@@ -437,6 +437,9 @@ pool back where it found it at its end, so a long prompt does not reset the plac
 Residency makes tokens depend on history: section 12 says how, and `BLOOMERY_RESIDENCY=off` gives repeatable tokens at
 its cost in speed. `POST /residency/reset` returns to the load's placement.
 
+The swaps need a pool of host RAM, 1.6 GB for V4.1. Where RAM holds every expert and not the pool beside them, the V4.1 plan leaves the
+coldest experts to the disk and keeps the swaps (the load prints `host room ... -> ...`): faster than every expert in RAM with the residency off.
+
 **A long prompt in one pass** (V4.1, off by default). `BLOOMERY_PREFILL_BULK=16384` with `BLOOMERY_KV_FLOOR=off` and a `--ctx-size` you need reads a text prompt of 2,048 ids or more layer by
 layer over up to 16,384 rows at once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. The
 card room is lent by the experts' slots for the call. A 16K prompt read at 2,277 tok/s against 630 on one RTX 5090 with every expert in RAM, and

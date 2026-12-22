@@ -1,0 +1,13 @@
+# V4.1 Flash (bq3km + r8) served at its defaults on a host room of 238.7 GB, which holds every routed expert and is short of the residency's churn pool: main (0e386c97d's parent build), whose
+# unset residency turns off there, against the plan that leaves 12.6 GB of the coldest experts to the disk and keeps the machine (levers::room_for_pool). ds41bulk-serve's first sitting read the two
+# states one round each: 363 pp / 30.5 tg after 16,384 ids with the residency off, 468 / 35.8 on, there with 16.7 GB on the disk.
+kind: ab
+question: is the plan that keeps the residency faster than the one that keeps every expert in RAM, at the same room?
+term: pp tok/s of the changed server over main's @ n=64, depth 16384, V4.1 bq3km + r8, RTX 5090, BLOOMERY_HOST_ROOM=238715871232
+unit: %
+predict: +15..+45
+rounds: 2
+condition: one lease, a fresh server an arm a round, the arms' order turned in round 2, /proc/pressure beside each row
+decide-in: the change lands
+decide-below: the disk's experts cost more than the residency gains: leave the plan as it was
+decide-above: the residency-off arm lost to something else; read its log

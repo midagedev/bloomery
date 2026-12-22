@@ -61,6 +61,18 @@ including unquantized RoPE/index planes).
 | `hq4` | 450.3 | **40.8** / 53.9 | 4/4 |
 | `hq3` | **508.7** | 40.1 / 48.6 | 4/4 |
 
+## DeepSeek V4.1 Flash on a host whose RAM just holds it (main after 0.4.13)
+
+`bq3km` + r8 at the serving defaults, `BLOOMERY_HOST_ROOM=238715871232`, one lease on the RTX 5090, 2026-12-23, two rounds, tok/s ([`poolroom`](cards/poolroom.card)). Before, every expert fitted
+in RAM and the residency's 1.6 GB pool did not, so the residency turned off; now 12.6 GB of the coldest experts stay on the disk and it runs.
+
+| | before | after |
+|---|---:|---:|
+| 16,384-id prompt | 365.2 / 361.9 | **465.2 / 482.0** |
+| 4,096-id prompt | 306.1 / 294.6 | 323.4 / 316.5 |
+| 2,100-id prompt | 247.1 / 208.0 | 251.5 / 201.1 |
+| decode, mean of the 64 ids after each of the three | 31.4 / 31.0 | 33.8 / 31.8 |
+
 ## DeepSeek V4.1 Flash: a long prompt in one bulk pass (main after 0.4.13, off by default)
 
 One lease on the RTX 5090 (600 W), driver `615.71.09`, 2026-12-22, V4.1-Flash-1214 `Q3_K_M` + r8 + engram `Q8_0`, `generate_ds41`, ctx 32768, `BLOOMERY_RESIDENCY=mid-p27-s1`

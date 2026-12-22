@@ -884,6 +884,14 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         (ctx, slots),
         &cfg.place,
     );
+    let read = inputs.room.0;
+    if let Some(room) = room_for_pool(&mut inputs, a.place, plan_args, residency) {
+        eprintln!(
+            "host room {read} -> {room} B: the residency's churn pool does not fit beside every \
+             routed expert, so the plan leaves the coldest to the disk"
+        );
+        inputs.room.0 = room;
+    }
     if a.plan_only {
         // The plan's records and its need are out, as the load would print
         // them; nothing was opened on a card.
@@ -1225,6 +1233,48 @@ fn print_plan(
         kv_floor: plan.kv_floor,
     })
 }
+
+/// The lower host room the plan is made at so that an unset residency word keeps its machine
+/// ([`bloomery_levers::room_for_pool`]), from the plans [`print_plan`] would make. `inputs` keeps the
+/// room it came with.
+fn room_for_pool(
+    inputs: &mut PlanInputs,
+    place: Place,
+    ((reserve, tier_batch, vision, embedding), (ctx, slots), levers): PlanArgs<'_>,
+    pick: ResidencyPick,
+) -> Option<u64> {
+    let read = inputs.room.0;
+    let kept = bloomery_levers::room_for_pool(read, |room| -> Result<ResidencyWhy, GateError> {
+        inputs.room.0 = room;
+        let mut machine = place.machine(reserve, tier_batch)?(inputs.model.layers);
+        let held = Beside {
+            image: vision.and_then(|v| v.seat.reserve),
+            embedding,
+        };
+        beside::reserve_on(&mut machine, held);
+        reserve_checkpoints(&mut machine, Seqs::none(slots.get()), u64::try_from(ctx)?)?;
+        let plan = inputs
+            .plan_with_slots(&machine, u64::try_from(ctx)?, levers, slots)
+            .map_err(|e| beside::refusal(held, e))?;
+        let carry = <Body as bloomery_gpu::model::ChainBody>::UNHOSTED_POOL;
+        Ok(residency::at_plan(carry, &plan, 0, pick)?.why)
+    });
+    inputs.room.0 = read;
+    kept
+}
+
+/// The seats beside the plan, its context and slots, and the placement's levers, as [`print_plan`]
+/// takes them.
+type PlanArgs<'a> = (
+    (
+        Option<DraftSeat>,
+        Option<TierBatchBytes>,
+        Option<&'a vision_seat::Opened>,
+        Option<u64>,
+    ),
+    (usize, NonZeroUsize),
+    &'a PlanLevers,
+);
 
 /// What the load takes from [`print_plan`]'s plan.
 struct Printed {

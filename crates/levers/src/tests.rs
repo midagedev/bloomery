@@ -4399,3 +4399,46 @@ fn a_bulk_pass_beside_a_step_feed_is_refused() {
     }
     assert_eq!(bulk_beside_steps(16_384, None), Ok(()));
 }
+
+/// [`room_for_pool`] over a toy plan: 200 GB of experts, a pool of 2 GB that a plan with experts on the
+/// disk does not need. A room that holds both, or not even the experts, stands; one between them is
+/// lowered by what the plan leaves and the slack, to where the experts no longer fit. A word off for another reason,
+/// a plan refused at the lower room and one whose pool never fits leave the first plan.
+#[test]
+fn a_room_short_of_the_pool_alone_leaves_experts_to_the_disk() {
+    const GB: u64 = 1_000_000_000;
+    let lacking = |left: u64, needs| {
+        let left = i128::from(left);
+        ResidencyWhy::PoolUnhostable(PoolUnhostable {
+            needs,
+            headroom: left,
+            mem_left: left + 1,
+        })
+    };
+    let why = |room: u64| -> Result<ResidencyWhy, ()> {
+        Ok(match room.checked_sub(200 * GB) {
+            Some(left) if left < 2 * GB => lacking(left, 2 * GB),
+            _ => ResidencyWhy::Place,
+        })
+    };
+    for stands in [150 * GB, 199 * GB, 202 * GB, 250 * GB] {
+        assert_eq!(room_for_pool(stands, why), None);
+    }
+    let slack = 16 << 20;
+    assert_eq!(room_for_pool(201 * GB, why), Some(200 * GB - slack - 1));
+    for short in [200 * GB, 201 * GB, 202 * GB - 1] {
+        let room = room_for_pool(short, why).expect("a lower room runs the machine");
+        assert!(
+            room < 200 * GB && why(room) == Ok(ResidencyWhy::Place),
+            "{room}"
+        );
+    }
+    let off = |_| Ok::<_, ()>(ResidencyWhy::NoHostExperts);
+    assert_eq!(room_for_pool(201 * GB, off), None);
+    let refused = |room| if room < 201 * GB { Err(()) } else { why(room) };
+    assert_eq!(room_for_pool(201 * GB, refused), None);
+    assert_eq!(
+        room_for_pool(201 * GB, |_| Ok::<_, ()>(lacking(0, GB))),
+        None
+    );
+}
