@@ -9,6 +9,7 @@
 //!         [--probe-host-off | --probe-host-cut K]
 //!     generate_mistral5 -m <folder> --write-split <out.gguf>
 //!     generate_mistral5 -m <folder> --write-draft <out.gguf>
+//!     generate_mistral5 -m <folder> --stored-words ...
 //!     generate_mistral5 ... --draft-check K
 //!     generate_mistral5 ... --placed --draft-mtp K [--draft-file <draft.gguf>] [--mtp-check]
 //!
@@ -23,6 +24,10 @@
 //! embedding on the host; its prompt runs as passes of up to R rows through the host tier's batch
 //! port (R 1 walks it as steps), and the plan reserves the pass's rows. `--room read` plans by the
 //! host's available bytes as read now (the default), `given` by the planner's fixed room.
+//!
+//! `--stored-words` reads the folder with every BF16 matrix in its own words
+//! (`model_hf::arch::mistral5::Stored`), where a load rounds the delta-product matrices to MXFP8: the
+//! reference arm a rounding is priced against.
 //!
 //! `--tokens-file F` reads the prompt's ids from F, decimal numbers apart by anything else.
 //! `--prompt-stats` times a placed load's prompt pass (`Body::set_prompt_stats`: each hosted
@@ -153,7 +158,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
     use bloomery_levers::DraftWord;
     use model::arch::mistral5::place::draft_depth;
-    use model_hf::arch::mistral5::Checkpoint;
+    use model_hf::arch::mistral5::{Checkpoint, Stored};
     use model_hf::folder::{self, Ask};
     use std::path::Path;
     use std::time::Instant;
@@ -183,6 +188,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         "--prompt-stats",
         "--id-order",
         "--mtp-check",
+        "--stored-words",
     ];
     let mut words = args.iter();
     while let Some(w) = words.next() {
@@ -292,11 +298,21 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     let t = Instant::now();
     // A `.gguf` path is a split of the family's header names (no tool writes one of a folder yet:
     // `prepare` has no tekken reader); anything else a checkpoint folder.
+    let stored_words = args.iter().any(|a| a == "--stored-words");
     let (header, source): (gguf::Split, Option<_>) = if path.ends_with(".gguf") {
+        if stored_words {
+            return Err(format!("--stored-words reads a folder's words; {path} is a file").into());
+        }
         let split = gguf::Split::open(&path).map_err(|e| format!("open {path}: {e}"))?;
         (split, None)
     } else {
-        let opened = folder::open_untokenized::<Checkpoint>(Path::new(&path), Ask::default())?;
+        let dir = Path::new(&path);
+        let opened = if stored_words {
+            println!("weights: the folder's own BF16 words (--stored-words)");
+            folder::open_untokenized::<Stored>(dir, Ask::default())?
+        } else {
+            folder::open_untokenized::<Checkpoint>(dir, Ask::default())?
+        };
         (opened.header, Some(opened.source))
     };
     let hp = model::arch::mistral5::hparams::Hparams::read(&header)

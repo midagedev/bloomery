@@ -4,11 +4,10 @@
 
 use std::time::Instant;
 
+use super::mistral5_drafts::{greedy_drafted, greedy_steps};
 use bloomery_gpu::GpuModel;
 use bloomery_gpu_gates::{GateError, verdict};
 use bloomery_gpu_mistral5::body::Body;
-
-use super::mistral5_drafts::{greedy_drafted, greedy_steps};
 
 /// `max |a - b| / max |b|` and `|a - b|_2 / |b|_2`; rows of two lengths are infinitely apart.
 pub fn rel(a: &[f32], b: &[f32]) -> (f64, f64) {
@@ -69,6 +68,8 @@ pub fn max_abs(a: &[f32], b: &[f32]) -> f64 {
 /// The clause ledger.
 #[derive(Default)]
 pub struct Checks {
+    /// Before every clause's name: the arm the clauses belong to, empty on a gate's one arm.
+    pub arm: &'static str,
     pub failed: usize,
     pub clauses: usize,
     pub maxima: std::collections::BTreeMap<String, f64>,
@@ -80,7 +81,7 @@ impl Checks {
         if !pass {
             self.failed += 1;
         }
-        println!("{name}: {detail} {}", verdict(pass));
+        println!("{}{name}: {detail} {}", self.arm, verdict(pass));
     }
 
     pub fn max(&mut self, class: &str, v: f64) {

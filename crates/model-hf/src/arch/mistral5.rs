@@ -28,6 +28,12 @@
 //!   FP8: measured on the released folder, 94.1 % of `weight / scale` lie off the E4M3 grid. The
 //!   reference loader rounds them to E4M3 under the power-of-two scale at load
 //!   (`quantize_weight_to_mxfp8`), and so does [`Use::Mxfp8Scaled`], written as MXFP8.
+//! - **The delta-product mixers' matrices** are BF16 and no scale sits beside them. A step reads
+//!   all of them, so the map fits them to MXFP8 ([`Plain::Mxfp8`]: a power-of-two scale a 32
+//!   values), 33 bytes a 32 weights for 64. The fit rounds: decoding
+//!   8,740 text positions on the card, a KL divergence of 0.0029 +- 0.0003 from the stored words,
+//!   the same first token at 98.2 % and a perplexity ratio of 0.9995 (2026-12-22). [`Stored`] is
+//!   the map without it.
 //! - The vision tower and the patch merger and adapter are skipped with the reason (the image
 //!   path is its own round); the next-token block is carried as `blk.{trunk}` with the `nextn.*`
 //!   stems; `tekken.json` has no reader yet (the tokenizer's round).
@@ -235,8 +241,11 @@ const CONVERTED: &Fields = &[("PackMxfp4RoutedExperts", Need("[true]"))];
 enum How {
     /// A big matrix: Q8_0 where the rewrite is asked, else its stored BF16.
     Matrix,
-    /// A matrix kept BF16 whatever the rewrite: a router, a decay or beta projection, an
-    /// indexer's key or weights projection, which the rewrite's rounding would move.
+    /// A BF16 matrix every token reads, written as MXFP8 ([`Plain::Mxfp8`]): 33 bytes a 32 weights
+    /// for 64. [`Stored`] keeps its words.
+    Fit,
+    /// A matrix kept BF16 whatever the rewrite: a router, an indexer's key or weights projection,
+    /// which the rewrite's rounding would move.
     Bf16,
     /// A vector, a norm, a convolution or a logit: F32.
     F32,
@@ -245,9 +254,12 @@ enum How {
 }
 
 impl How {
-    fn role(self) -> Use {
+    /// The role, a fitted matrix's words kept under `stored`.
+    fn role(self, stored: bool) -> Use {
         match self {
             How::Matrix => Use::Matrix(Plain::Q8_0),
+            How::Fit if stored => Use::Matrix(Plain::Bf16),
+            How::Fit => Use::Matrix(Plain::Mxfp8),
             How::Bf16 => Use::Matrix(Plain::Bf16),
             How::F32 => Use::Matrix(Plain::F32),
             How::Scaled => Use::Mxfp8Scaled,
@@ -280,13 +292,13 @@ const MIXER_CONN: &[Row] = &[
     ),
 ];
 const GDP_ROWS: &[Row] = &[
-    ("attention.wq.weight", names::GDP_Q, How::Matrix),
-    ("attention.wk.weight", names::GDP_K, How::Matrix),
-    ("attention.wv.weight", names::GDP_V, How::Matrix),
-    ("attention.wo_gate.weight", names::GDP_Z, How::Matrix),
-    ("attention.wo.weight", names::GDP_OUT, How::Matrix),
-    ("attention.w_decay.weight", names::GDP_DECAY, How::Bf16),
-    ("attention.w_beta.weight", names::GDP_BETA, How::Bf16),
+    ("attention.wq.weight", names::GDP_Q, How::Fit),
+    ("attention.wk.weight", names::GDP_K, How::Fit),
+    ("attention.wv.weight", names::GDP_V, How::Fit),
+    ("attention.wo_gate.weight", names::GDP_Z, How::Fit),
+    ("attention.wo.weight", names::GDP_OUT, How::Fit),
+    ("attention.w_decay.weight", names::GDP_DECAY, How::Fit),
+    ("attention.w_beta.weight", names::GDP_BETA, How::Fit),
     ("attention.q_conv1d.weight", names::GDP_Q_CONV, How::F32),
     ("attention.k_conv1d.weight", names::GDP_K_CONV, How::F32),
     ("attention.v_conv1d.weight", names::GDP_V_CONV, How::F32),
@@ -439,6 +451,8 @@ pub struct Checkpoint {
     vocab: VocabSpec,
     /// The header's model keys by suffix, under the architecture's name.
     keys: Vec<(String, Value)>,
+    /// Every BF16 matrix keeps its stored words ([`Stored`]).
+    stored: bool,
 }
 
 fn flag(s: &Section<'_, Error>, key: &str) -> Result<bool, Error> {
@@ -663,7 +677,12 @@ impl FolderMap for Checkpoint {
             "model_type": MODEL_TYPE,
             "vocab_size": hp.n_vocab,
         }))?;
-        Ok(Self { hp, vocab, keys })
+        Ok(Self {
+            hp,
+            vocab,
+            keys,
+            stored: false,
+        })
     }
 
     fn architecture(&self) -> &'static str {
@@ -711,7 +730,7 @@ impl FolderMap for Checkpoint {
                     }
                     let mapped = Mapped {
                         sources: vec![name.to_string()],
-                        role: how.role(),
+                        role: how.role(self.stored),
                         steps: vec![],
                         dims,
                         origin,
@@ -795,12 +814,63 @@ impl FolderMap for Checkpoint {
     }
 
     /// The consolidated folder carries no quantization config of its own: its routed experts are
-    /// the one MXFP4 module class, and every BF16 tensor is read as stored.
+    /// the one MXFP4 module class.
     fn quant_config(&self, _dir: &Path) -> Result<Config, Error> {
         Ok(Config::parse(
             &json!({ "quantization_config": { "quant_method": "mxfp4" } }),
             None,
         )?)
+    }
+}
+
+/// [`Checkpoint`] with every BF16 matrix in the folder's own words, none fitted to MXFP8: what the
+/// taps dumped over the stored weights are compared with (`gate_mistral5_body`'s stored arm). No
+/// load of a model opens it.
+#[derive(Debug)]
+pub struct Stored(Checkpoint);
+
+impl FolderMap for Stored {
+    type Step = <Checkpoint as FolderMap>::Step;
+
+    const MODEL_TYPES: &'static [&'static str] = Checkpoint::MODEL_TYPES;
+
+    fn parse(config: &Json) -> Result<Self, Error> {
+        Ok(Stored(Checkpoint {
+            stored: true,
+            ..Checkpoint::parse(config)?
+        }))
+    }
+
+    fn architecture(&self) -> &'static str {
+        self.0.architecture()
+    }
+
+    fn module_class(&self, module: &str) -> Option<ModuleClass> {
+        self.0.module_class(module)
+    }
+
+    fn map<'a>(&self, tensors: &[(&'a str, &'a [usize])]) -> Result<Mapping<Self::Step>, Error> {
+        self.0.map(tensors)
+    }
+
+    fn mover(&self, name: &str, steps: &[Self::Step]) -> Option<part::Step> {
+        self.0.mover(name, steps)
+    }
+
+    fn header(
+        &self,
+        planned: &[(&str, &[u64])],
+        folder: &Folder,
+    ) -> Result<Vec<(String, Value)>, Error> {
+        self.0.header(planned, folder)
+    }
+
+    fn vocab(&self) -> &VocabSpec {
+        self.0.vocab()
+    }
+
+    fn quant_config(&self, dir: &Path) -> Result<Config, Error> {
+        self.0.quant_config(dir)
     }
 }
 

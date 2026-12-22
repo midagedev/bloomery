@@ -1,6 +1,8 @@
 //! GPU gate for the whole Mistral 5 Nano placed on one card and the host (`crates/gpu-mistral5`, [`Body::open_placed`])
 //! against the reference's served-path taps of the real model (`/models/NemoChonk-Nano-95B-A7B-Preview`, bf16 streams, MXFP8
-//! activations), frozen as the refset set `ref_mistral5_real` of the family `taps-mistral5-real`. No live tree is read. The
+//! activations), frozen as the refset set `ref_mistral5_fit_real` of the family `taps-mistral5-real`: a load holds the
+//! delta-product matrices as MXFP8, and the reference multiplies by the values it rounded so itself. No live tree
+//! is read. The
 //! real tier only: the recipe passes the folder, which opens through the front door as `generate_mistral5 --placed` opens
 //! it: its header holds each routed stack in place as the folder stores it (MXFP4_ROWS planes, split between the card and
 //! the host without a copy of the folder) and its part source makes the card's bytes. A `.gguf` path (a folder written as
@@ -48,7 +50,7 @@
 //! The next-token draft (`Body::arm_draft`, `Body::draft`, the file's `blk.40`): a load of its own whose plan reserves the
 //! block (`model::arch::mistral5::place::plan_inputs_drafted`), the block read in place from the folder's own files
 //! (`draft::draft_source`). Each prompt as the load's pass, then the draft's depths 1..=3 off its last row and the
-//! trunk's first id against the reference's (`ref_mistral5_mtp`, `tools/ref/mistral5/dump_mtp.py`): the output row's cosine,
+//! trunk's first id against the reference's (`ref_mistral5_fit_mtp`, `tools/ref/mistral5/dump_mtp.py`): the output row's cosine,
 //! the logits' max |delta|, the drafted id where the reference's gap allows. p300's greedy walk of [`MTP_WALK`] ids as the
 //! draft's windows of k = 1, 2, 3 drafts against the walk as steps: the ids equal, the step after them bit for bit, and the k = 3
 //! walk's drafts kept at depths 1 and 2 above floors. Its FAIL-first (`draft::Mutant`): each draft row reading the readout row
@@ -60,7 +62,11 @@
 //! draft output rows and logits at depths 1..=3 and the k = 2 window walk's ids, windows kept, acceptance and next step, each
 //! bit for bit equal. Its FAIL-first: the twin with the input pack's norms dropped must read unequal.
 //!
-//! FAIL-first: the reference with one defect each (`ref_mistral5_mut_*`: the MXFP4 nibbles swapped, the shortcut read after
+//! The stored arm: a load of the folder with every BF16 matrix in its own words (`model_hf::arch::mistral5::Stored`) against
+//! the taps over them (`ref_mistral5_real`): p8's prompt and steps, free and forced, in the bands above, its clauses named
+//! `stored_…`. What no fit touches is held there to the checkpoint itself.
+//!
+//! FAIL-first: the reference with one defect each (`ref_mistral5_fit_mut_*`: the MXFP4 nibbles swapped, the shortcut read after
 //! the mixer, one Householder step, no retention) must turn a clause red, and so must a host tier that returns zeros (the
 //! host's slots unrun, [`Body::cut_host_slots`]). A route sent to the wrong tier (the join reading the card's row for the
 //! first host expert, `n_card` taken inclusive in `latent_sum_norm_hsum`) turns the boundary split clauses red; it was run
@@ -109,7 +115,7 @@ mod gate {
     use model::arch::mistral5::hparams::Hparams;
     use model::arch::mistral5::spec::Ffn;
     use model::placement::{PlanLevers, workstation};
-    use model_hf::arch::mistral5::Checkpoint;
+    use model_hf::arch::mistral5::{Checkpoint, Stored};
     use model_hf::folder::{self, Ask};
     use refset::arch::mistral5::{self as taps, Prompt, TapSet};
     use std::path::Path;
@@ -201,8 +207,12 @@ mod gate {
     /// The logits of a smaller card share against the plan's with the same routes forced (p8's, each `E` block's last card
     /// expert and first host expert in its first two slots): the two tiers' arithmetic alone, and the clause that turns red
     /// when a route reaches the wrong tier.
-    /// PIN(2026-12-18): 1.5 times the measured 1.665e-1 (RTX 5090, card shares 25 % and 0 % against the plan's).
-    const SPLIT_BOUNDARY_LOGIT_MAX_ABS: f64 = 0.25;
+    /// PIN(2026-12-22): 1.5 times the measured 2.707e-1 (RTX 5090, card share 0 %, p8's pass 3). MXFP8 words do not widen it:
+    /// both arms hold the same words, and BF16 words over the new reference's routes read up to 3.118e-1 (the 0.25 of
+    /// 2026-12-18 was 1.5 times 1.665e-1). It is the far tail of 262,144 logits, 5 to 8 times their spread: 40 readings over
+    /// both words and both route sets end at 3.690e-1. A route one expert off reads 2.665 at the nearest
+    /// (`failfirst_split*_boundary_one_off`).
+    const SPLIT_BOUNDARY_LOGIT_MAX_ABS: f64 = 0.41;
 
     /// The logits of the prompt as the load's pass (units of [`PASS_ROWS`] through the host tier's batch port) and four steps
     /// after it, against the prompt as steps, max |delta|: the card's GEMM against its gemv past eight rows and the host's
@@ -577,11 +587,12 @@ mod gate {
         Ok(())
     }
 
+    /// A header and, for a checkpoint folder, its part source.
+    type Header = (gguf::Split, Option<model_hf::part::Checkpoint>);
+
     /// The header at `path` and, for a checkpoint folder, its part source: a `.gguf` is a split of the family's header names,
     /// anything else the folder, opened through the front door.
-    fn header_at(
-        path: &str,
-    ) -> Result<(gguf::Split, Option<model_hf::part::Checkpoint>), GateError> {
+    fn header_at(path: &str) -> Result<Header, GateError> {
         if path.ends_with(".gguf") {
             let split = gguf::Split::open(path).map_err(|e| format!("open {path}: {e}"))?;
             return Ok((split, None));
@@ -597,7 +608,14 @@ mod gate {
         file: &str,
         (cap, ranked): (Option<u64>, bool),
     ) -> Result<(GpuModel<Body>, Vec<u64>), GateError> {
-        let (header, source) = header_at(file)?;
+        open_header(header_at(file)?, (cap, ranked))
+    }
+
+    /// [`open`] of a header already read.
+    fn open_header(
+        (header, source): Header,
+        (cap, ranked): (Option<u64>, bool),
+    ) -> Result<(GpuModel<Body>, Vec<u64>), GateError> {
         let mut inputs = model::arch::mistral5::place::plan_inputs(&header, PASS_ROWS)?;
         inputs.room = workstation::host_available_read()?;
         let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
@@ -1123,6 +1141,32 @@ mod gate {
         twin_arm(ck, (file, draft), &reads, &ids)
     }
 
+    /// The stored arm (module doc): p8 over the folder's own BF16 words, free and forced; how many clauses failed.
+    fn stored_arm(lay: &Layout) -> Result<usize, GateError> {
+        let t0 = Instant::now();
+        let p8 = TapSet::named(&taps::STORED_REAL, taps::STORED_REAL_SERVED)?
+            .prompt(taps::PROMPTS[0])?;
+        let opened =
+            folder::open_untokenized::<Stored>(Path::new(taps::REAL_MODEL), Ask::default())?;
+        let (mut model, _) = open_header((opened.header, Some(opened.source)), (None, false))?;
+        let mut ck = Checks {
+            arm: "stored_",
+            ..Checks::default()
+        };
+        let (ids, fed) = (p8.ids("prompt_ids")?, p8.ids("gen_ids")?);
+        for forced in [false, true] {
+            arm(&mut model, lay, forced)?;
+            let routes = forced.then_some(Forced {
+                p: &p8,
+                boundary: None,
+            });
+            let seen = walk(&mut model, lay, (&ids, &fed), routes, true)?;
+            judge(&mut ck, lay, (taps::PROMPTS[0], forced), &p8, &seen)?;
+        }
+        ck.summary(t0.elapsed().as_secs_f64());
+        Ok(ck.failed)
+    }
+
     pub fn run() -> Result<(), GateError> {
         let t0 = Instant::now();
         let file = std::env::args()
@@ -1352,6 +1396,20 @@ mod gate {
                     .map(|s| (s.logits.clone(), s.argmax))
                     .collect();
                 pairs.push((format!("{tag}_p8_boundary"), got, want));
+                // FAIL-first: the two slots one expert past the boundary, what a share reads that maps a route to its
+                // neighbour's slot.
+                let past: Vec<u64> = n_l.iter().map(|&n| n + u64::from(n > 0)).collect();
+                let off = walk(&mut m, &lay, (&ids8, &fed8), at_boundary(p8, &past), false)?;
+                let near = off
+                    .iter()
+                    .zip(&at_plan)
+                    .map(|(g, w)| max_abs(&g.logits, &w.logits))
+                    .fold(f64::INFINITY, f64::min);
+                ck.line(
+                    &format!("failfirst_{tag}_boundary_one_off"),
+                    near > SPLIT_BOUNDARY_LOGIT_MAX_ABS,
+                    &format!("each forced slot one expert off: every pass's logits red, the nearest {near:.3e}"),
+                );
             }
             for (at, got, want) in pairs {
                 let (class, band) = if at.ends_with("_boundary") {
@@ -1388,7 +1446,7 @@ mod gate {
         let mtp_set = TapSet::named(&taps::MTP, taps::MTP_SERVED)?;
         mtp_arm(&mut ck, (&file, &draft_file), &mtp_set)?;
         ck.summary(t0.elapsed().as_secs_f64());
-        if ck.failed > 0 {
+        if ck.failed + stored_arm(&lay)? > 0 {
             return Err(checks_failed());
         }
         println!("{NAME}: PASS");

@@ -31,8 +31,16 @@ card next to it. The vLLM fork itself was not run (no sm_120 build of its custom
 | DSA indexer (`*`, past 2048 positions) | `LayerNorm(3072, eps 1e-6)` of the bf16 mixer input -> MXFP8 `wq_b` -> 4 heads x 128; `wk` and `weights_proj` (one bf16 linear on the mixer input) -> key 128 + 4 head weights; the fork's fused kernels quantize the query (ue8m0 per head, head weights scaled by `128^-0.5 * 4^-0.5`) and write the layer-normed, e4m3 keys with pow2 scales; scores `sum_h w_h relu(q_h . k_j) kscale_j`; the fork's top-k kernel takes 2048 of them; attention reads only the listed rows. Both amax floors are 0 and the eps is `dsa.norm_eps` (the config adapter, `transformers_utils/configs/mistral.py:604-615`); the `1e-10` defaults in `indexer.py:55-56` do not apply |
 
 Variants (sensitivity, not oracles): `--streams fp32` (fp32 residual streams, what Flash-size configs use), `--acts off` (no activation quantization, the Triton fallback's behaviour), `--mid bf16`
-(the torch fallback's rounding point in the experts, no MXFP8 inside them). Mutations (`--mutate nibble|shortcut_post|gdp_steps1|no_retention`)
+(the torch fallback's rounding point in the experts, no MXFP8 inside them). Mutations (`--mutate nibble|shortcut_post|gdp_steps1|no_retention|fit_scale`)
 exist only for FAIL-first checks.
+
+`--weights mxfp8` rounds the matrices a bloomery load holds as MXFP8 (the seven dense ones of every `M` mixer)
+before the products read them: each 32 values of a row under the smallest power of two that keeps the largest at or below 448, the
+payload E4M3 with ties to even, the rule the activations take (`mx8_quant`), written here from the format and not from bloomery's
+packer. The result is exact in bf16, so every product stays the one above. `path.weights` in the manifest names it, and the taps hold
+`fit.sha256.<tensor>`: the sha256 of each rounded matrix's bf16 words (row-major, little-endian) as eight i32. `fit_scale` puts one
+block of `layers.0.attention.wq.weight` under a scale one power too high. The default, `stored`, multiplies by the checkpoint's words.
+The frozen sets over `mxfp8` are `ref_mistral5_fit_*`; those over `stored` keep their names (`ref_mistral5_cut`, `_real`, ...).
 
 ## Tap layout (`<dump>/<prompt>.safetensors`, manifest `<prompt>.json`)
 

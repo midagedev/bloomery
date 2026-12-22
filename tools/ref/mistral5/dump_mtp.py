@@ -131,7 +131,7 @@ def trunk_rows(o, ids):
 
 def manifest(o, extra):
     return dict(
-        path=dict(streams=str(o.sdt).split(".")[1], acts=Opts.acts, mid=Opts.mid, mutate=None, kv_cache="the draft's own: bf16 rows",
+        path=dict(streams=str(o.sdt).split(".")[1], acts=Opts.acts, mid=Opts.mid, weights=Opts.weights, mutate=None, kv_cache="the draft's own: bf16 rows",
                   draft="dump_mtp.py: the next-token block over the trunk's readout rows", matmul="fp32 accumulate, TF32 off"),
         torch=torch.__version__, device=torch.cuda.get_device_name(0),
         source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -144,6 +144,7 @@ def cmd_dump(a):
     from safetensors.torch import save_file
 
     prompts = json.loads(Path(a.prompts).read_text())
+    Opts.weights = a.weights
     o = Oracle(a.model)
     out_dir = Path(a.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -195,6 +196,7 @@ def main():
     d.add_argument("--out", required=True)
     d.add_argument("--which", default="p8,p64,p300")
     d.add_argument("--depth", type=int, default=3)
+    d.add_argument("--weights", choices=["stored", "mxfp8"], default="stored", help="the trunk's GDP matrices (dump_taps.py's)")
     c = sub.add_parser("accept")
     c.add_argument("--model", required=True)
     c.add_argument("--ids", required=True)

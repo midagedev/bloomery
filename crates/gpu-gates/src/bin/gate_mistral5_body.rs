@@ -1,6 +1,6 @@
 //! GPU gate for the whole Mistral 5 model on one card (`crates/gpu-mistral5`, [`Body`]) against the reference's taps of the cut
 //! fixture (`/models/fixtures/mistral5-cut`, `M-M-M*E`: three GDP mixers, two dense blocks, one DSA attention mixer, one latent
-//! MoE block with all 512 experts), frozen as the refset family `taps-mistral5` (set `ref_mistral5_cut`). No live tree is read.
+//! MoE block with all 512 experts), frozen as the refset family `taps-mistral5` (set `ref_mistral5_fit_cut`). No live tree is read.
 //!
 //! The folder opens through the front door (`model_hf::folder::open_untokenized`) and loads whole on the card ([`Body::open`]):
 //! the card's activation path is f32 (no MXFP8 activation rounding, the faster one), the residual streams bf16 as the reference's.
@@ -18,8 +18,8 @@
 //!
 //! Then `step_is_pass`: a prompt of at most [`GEMV_COLS`] ids as one pass and as single steps, bit for bit (the same kernels at
 //! every row count up to eight); past eight the dense sites run the wide GEMM, whose sums round apart from the gemv's, bounded by
-//! the logit band. The whole model's taps with activation quantization off (`ref_mistral5_acts_off`, sublayers 0..6, which the cut
-//! reproduces bit for bit) measure how much of the distance is the activation path.
+//! the logit band. The whole model's taps with activation quantization off (`ref_mistral5_fit_acts_off`, sublayers 0..6, which
+//! the cut reproduces bit for bit) measure how much of the distance is the activation path.
 //!
 //! Drafts: p64's greedy walk of 32 ids as verifies of 2, 4 and 8 rows ([`Body::verify`], the whole-card pass), each taken back
 //! to the rows it earned, against the walk as steps: the ids equal and the step after them bit for bit
@@ -29,14 +29,25 @@
 //! model then stands where it did (`refusal_clauses`): the position unmoved and the next step bit for bit the step of a run that
 //! never saw the refusal (`Body::poison_if_staged`; a refusal used to poison the position and end every later call until a reset).
 //!
-//! FAIL-first: the reference with one defect each (`ref_mistral5_mut_*`: one Householder step, the MXFP4 nibbles swapped, no
-//! retention, the shortcut read after the mixer) must turn a clause red, and so must a dropped state carry between calls (the GDP
-//! state zeroed between the prompt pass and the first step) and a draft's take-back that leaves the GDP state where the verify
-//! left it.
+//! Two arms, each a load of its own with every clause above in the same bands. The first is the load a user gets: the
+//! delta-product matrices fitted to MXFP8 (`model_hf::arch::mistral5`), against taps whose reference multiplies by
+//! the values it rounded itself (`ref_mistral5_fit_*`). `fit_values` holds the two roundings together bit for bit: the digest of
+//! every fitted matrix's values, 21 of them. The second, its clauses named `stored_…`, keeps the folder's BF16 words
+//! (`model_hf::arch::mistral5::Stored`) against the taps over them (`ref_mistral5_cut` and its variants).
+//!
+//! FAIL-first: the reference with one defect each (`ref_mistral5_fit_mut_*`, `ref_mistral5_mut_*`: one Householder step, the
+//! MXFP4 nibbles swapped, no retention, the shortcut read after the mixer) must turn a clause red, and so must a dropped state
+//! carry between calls (the GDP state zeroed between the prompt pass and the first step) and a draft's take-back that leaves the
+//! GDP state where the verify left it. One MXFP8 block under a scale one power too high in the reference (`ref_mistral5_fit_mut_scale`) must turn
+//! `fit_values` red for that matrix alone.
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_taps.rs"]
 mod mistral5_taps;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_fit.rs"]
+mod mistral5_fit;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_drafts.rs"]
@@ -63,12 +74,14 @@ mod gate {
     use bloomery_gpu_mistral5::lin::GEMV_COLS;
     use bloomery_gpu_mistral5::moe::{N_EXPERT, N_USED};
     use model::arch::mistral5::hparams::Hparams;
-    use model_hf::arch::mistral5::Checkpoint;
-    use model_hf::folder::{self, Ask};
+    use model_hf::arch::mistral5::{Checkpoint, Stored};
+    use model_hf::folder::{self, Ask, OpenedHeader};
     use refset::arch::mistral5::{self as taps, Prompt, TapSet};
+    use refset::family::Family;
     use std::path::Path;
     use std::time::Instant;
 
+    use super::mistral5_fit::unlike_fits;
     use super::mistral5_taps::{Checks, bits, cosine, drafted_clauses, max_abs, rel, top20};
 
     pub const NAME: &str = "gate_mistral5_body";
@@ -525,11 +538,96 @@ mod gate {
         Ok(())
     }
 
+    /// An arm of the gate: how the cut's folder is opened, and the sets dumped over the same dense words.
+    struct Words {
+        /// Before every clause's name.
+        arm: &'static str,
+        open: fn(&Path, Ask) -> Result<OpenedHeader, folder::Error>,
+        /// The cut's taps.
+        cut: (&'static Family, &'static str),
+        /// The whole model's variants and mutants.
+        real: &'static Family,
+        acts_off: &'static str,
+        /// Each mutant set with the measure it must turn red.
+        mutants: [(&'static str, &'static str); 4],
+        /// The map fits its dense matrices, and the cut's set holds their digests.
+        fitted: bool,
+    }
+
+    const FITTED: Words = Words {
+        arm: "",
+        open: folder::open_untokenized::<Checkpoint>,
+        cut: (&taps::TAPS, taps::CUT),
+        real: &taps::REAL,
+        acts_off: taps::ACTS_OFF,
+        mutants: [
+            (taps::MUT_GDP_STEPS1, "resid_l2"),
+            (taps::MUT_NIBBLE, "update_moe_l2"),
+            (taps::MUT_NO_RETENTION, "resid_l2"),
+            (taps::MUT_SHORTCUT_POST, "update_moe_l2"),
+        ],
+        fitted: true,
+    };
+
+    const STORED: Words = Words {
+        arm: "stored_",
+        open: folder::open_untokenized::<Stored>,
+        cut: (&taps::STORED_TAPS, taps::STORED_CUT),
+        real: &taps::STORED_REAL,
+        acts_off: taps::STORED_ACTS_OFF,
+        mutants: [
+            (taps::STORED_MUT_GDP_STEPS1, "resid_l2"),
+            (taps::STORED_MUT_NIBBLE, "update_moe_l2"),
+            (taps::STORED_MUT_NO_RETENTION, "resid_l2"),
+            (taps::STORED_MUT_SHORTCUT_POST, "update_moe_l2"),
+        ],
+        fitted: false,
+    };
+
+    /// The fitted matrices' values against the reference's digests, and against the mutant's: one block of block 0's query
+    /// matrix under a wrong scale is that matrix's digest and no other's.
+    fn fit_clauses(ck: &mut Checks, opened: &OpenedHeader, set: &TapSet) -> Result<(), GateError> {
+        const MUTATED: &str = "layers.0.attention.wq.weight";
+        let (unlike, of) = unlike_fits(&opened.header, &opened.source, &set.prompt("p8")?)?;
+        ck.line(
+            "fit_values",
+            unlike.is_empty(),
+            &format!("{} of {of} fitted matrices hold the reference's own MXFP8 values, the others {unlike:?}", of - unlike.len()),
+        );
+        let mutant = TapSet::named(&taps::TAPS, taps::MUT_FIT_SCALE)?.prompt("p8")?;
+        let (unlike, _) = unlike_fits(&opened.header, &opened.source, &mutant)?;
+        ck.line(
+            "failfirst_fit_scale",
+            unlike == [MUTATED],
+            &format!("one block of {MUTATED} under a scale one power too high in the reference: red for {unlike:?}"),
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
+        let mut failed = 0;
+        for words in [&FITTED, &STORED] {
+            failed += run_words(words)?;
+        }
+        if failed > 0 {
+            return Err(checks_failed());
+        }
+        println!("{NAME}: PASS");
+        Ok(())
+    }
+
+    /// Every clause of the arm `words`; how many failed.
+    fn run_words(words: &Words) -> Result<usize, GateError> {
         let t0 = Instant::now();
-        let set = TapSet::named(&taps::TAPS, taps::CUT)?;
-        let opened =
-            folder::open_untokenized::<Checkpoint>(Path::new(taps::MODEL), Ask::default())?;
+        let set = TapSet::named(words.cut.0, words.cut.1)?;
+        let opened = (words.open)(Path::new(taps::MODEL), Ask::default())?;
+        let mut ck = Checks {
+            arm: words.arm,
+            ..Checks::default()
+        };
+        if words.fitted {
+            fit_clauses(&mut ck, &opened, &set)?;
+        }
         let hp = Hparams::read(&opened.header).map_err(|e| format!("{NAME}: header: {e}"))?;
         let tag = hp
             .layout
@@ -553,13 +651,13 @@ mod gate {
             body.arm_verify(gpu, DRAFT_KS[DRAFT_KS.len() - 1] + 1)?;
         }
         println!(
-            "{NAME}: {} loaded in {:.1} s: {} sublayers, resident {} bytes, ctx {CTX}, passes of {CAP} rows",
+            "{NAME}: {}{} loaded in {:.1} s: {} sublayers, resident {} bytes, ctx {CTX}, passes of {CAP} rows",
+            words.arm,
             taps::MODEL,
             t0.elapsed().as_secs_f64(),
             hp.layout.sublayers(),
             model.resident_bytes()
         );
-        let mut ck = Checks::default();
         let mut p8_free: Option<Vec<Seen>> = None;
         for &prompt in taps::PROMPTS {
             let p = set.prompt(prompt)?;
@@ -638,7 +736,7 @@ mod gate {
             refusal_clauses(&mut ck, &mut model, (&ids, fed[0]))?;
         }
         // The activation path: the card against the whole model's taps with activation quantization off, sublayers 0..6.
-        let off = TapSet::named(&taps::REAL, taps::ACTS_OFF)?;
+        let off = TapSet::named(words.real, words.acts_off)?;
         let cut = set.prompt("p8")?;
         let (ids, fed) = (cut.ids("prompt_ids")?, cut.ids("gen_ids")?);
         let off_p8 = off.prompt("p8")?;
@@ -665,13 +763,8 @@ mod gate {
             ACTS_OFF_RESID,
         );
         // FAIL-first: each defect turns a clause red.
-        for (set_name, clause) in [
-            (taps::MUT_GDP_STEPS1, "resid_l2"),
-            (taps::MUT_NIBBLE, "update_moe_l2"),
-            (taps::MUT_NO_RETENTION, "resid_l2"),
-            (taps::MUT_SHORTCUT_POST, "update_moe_l2"),
-        ] {
-            let mutant = TapSet::named(&taps::REAL, set_name)?.prompt("p8")?;
+        for (set_name, clause) in words.mutants {
+            let mutant = TapSet::named(words.real, set_name)?.prompt("p8")?;
             let routes_m = vec![routes_of(&mutant, 0, tag)?];
             let seen = walk(&mut model, (&ids, &fed[..0]), Arm::Forced, &routes_m)?;
             let (resid, sub, moe, _) = layer_dist(&seen[0], &mutant, 0, SUBLAYERS, tag)?;
@@ -713,10 +806,6 @@ mod gate {
             &format!("the GDP state zeroed before step 1: resid_l2 {resid:.3e}@{sub} red"),
         );
         ck.summary(t0.elapsed().as_secs_f64());
-        if ck.failed > 0 {
-            return Err(checks_failed());
-        }
-        println!("{NAME}: PASS");
-        Ok(())
+        Ok(ck.failed)
     }
 }
