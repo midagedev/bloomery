@@ -5,6 +5,7 @@
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bloomery_gpu::attention_h128::{ArmSites, Binding, Cache, Kernels, Scratch as AttnScratch};
 use bloomery_gpu::checkpoint::saved::Identity;
@@ -32,7 +33,11 @@ use model::arch::glimmer::names;
 use model::arch::glimmer::place::PlanInputs;
 use model::arch::kv_quant::KvPair;
 use model::placement::Plan;
-use models::{Ffn, Mixer, ModelSpec, RopeMode};
+use models::{Ffn, LayerSpec, Mixer, ModelSpec, RopeMode};
+
+use crate::host::HostRows;
+use crate::seq::RingMark;
+use bloomery_gpu::dspark::ring::CUT_REACH;
 
 pub(crate) const WHAT: &str = "glimmer Body";
 
@@ -160,6 +165,50 @@ pub(crate) struct Layer {
     pub sites: [String; 3],
 }
 
+impl Layer {
+    /// Layer `l`'s own parts of description `s` from the resident weights `w`, and its dense block's
+    /// width. Refused by name: a block that is not the plain SwiGLU, a norm of another width or with
+    /// a value that is not finite.
+    pub(crate) fn load(
+        gpu: &Gpu,
+        w: &Weights,
+        (l, s): (usize, &LayerSpec),
+        hidden: usize,
+    ) -> Result<(Layer, usize), GpuError> {
+        let Ffn::Dense { ff, act } = &s.ffn else {
+            return Err(shape(format!("layer {l}: {:?}, not a dense block", s.ffn)));
+        };
+        if !matches!(act, models::Act::SwiGlu { limit: None }) {
+            return Err(shape(format!(
+                "layer {l}: a dense {act:?} block; the body runs the plain SwiGLU"
+            )));
+        }
+        let join = |sublayer: usize, stem: &str| -> Result<GatedJoin, GpuError> {
+            GatedJoin::of_sandwich(
+                gpu.stream(),
+                &s.residual,
+                sublayer,
+                &checked_row(gpu, w, &names::blk(l, stem), hidden)?,
+            )
+        };
+        for (stem, n) in [
+            (names::ATTN_NORM, hidden),
+            (names::ATTN_Q_NORM, HEAD),
+            (names::ATTN_K_NORM, HEAD),
+            (names::FFN_NORM, hidden),
+        ] {
+            checked_row(gpu, w, &names::blk(l, stem), n)?;
+        }
+        let layer = Layer {
+            attn_join: join(0, names::POST_ATTN_NORM)?,
+            ffn_join: join(1, names::POST_FFW_NORM)?,
+            ffn_norm: names::blk(l, names::FFN_NORM),
+            sites: [names::FFN_GATE, names::FFN_UP, names::FFN_DOWN].map(|n| names::blk(l, n)),
+        };
+        Ok((layer, *ff as usize))
+    }
+}
+
 /// What a tap reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TapKind {
@@ -261,6 +310,11 @@ pub struct GlimmerBody {
     /// The greatest written end: every position below it was written, whatever a rollback took
     /// back.
     pub(crate) at: u32,
+    /// The window layers' rings where the last prompt ended ([`crate::seq::seq_mark`]), which a cut too
+    /// deep for the rings themselves goes back to.
+    pub(crate) mark: Option<Arc<RingMark>>,
+    /// Where the last prompt ended, until its mark is taken ([`crate::seq::seq_mark`]).
+    pub(crate) due: Option<u32>,
     pub(crate) ctx: usize,
     pub(crate) vocab: usize,
     pub(crate) hidden: usize,
@@ -274,6 +328,9 @@ pub struct GlimmerBody {
     pub(crate) draft: Option<DraftTaps>,
     /// The prompt pass's buffers once made ([`crate::pass::attach`]); `None` steps a prompt.
     pub(crate) pass: Option<crate::pass::Pass>,
+    /// The trunk's layers before the body's, on the host ([`crate::host::attach`]); `None` where
+    /// the body is the whole trunk.
+    pub(crate) host: Option<crate::host::HostPart>,
     /// Whether the attention projections of a walk of up to the gemv arm's rows take it ([`set_attention_narrow`]).
     pub(crate) attn_narrow: bool,
     /// Whether a walk of more than one row runs the step's arms ([`set_rows_exact`]).
@@ -424,48 +481,14 @@ impl GlimmerBody {
         let mut sites = Vec::new();
         let mut ff_width = None;
         for (l, s) in spec.layers.iter().enumerate() {
-            let Ffn::Dense { ff, act } = &s.ffn else {
-                return Err(shape(format!("layer {l}: {:?}, not a dense block", s.ffn)));
-            };
-            if !matches!(act, models::Act::SwiGlu { limit: None }) {
-                return Err(shape(format!(
-                    "layer {l}: a dense {act:?} block; the body runs the plain SwiGLU"
-                )));
-            }
-            if *ff_width.get_or_insert(*ff as usize) != *ff as usize {
+            let (layer, ff) = Layer::load(gpu, w, (l, s), hidden)?;
+            if *ff_width.get_or_insert(ff) != ff {
                 return Err(shape(format!(
                     "layer {l}: a block of {ff} values beside {ff_width:?}; the rows hold one width"
                 )));
             }
-            let join = |sublayer: usize, name: String| -> Result<GatedJoin, GpuError> {
-                GatedJoin::of_sandwich(
-                    gpu.stream(),
-                    &s.residual,
-                    sublayer,
-                    &checked_row(gpu, w, &name, hidden)?,
-                )
-            };
-            let ffn_norm = names::blk(l, names::FFN_NORM);
-            for (stem, n) in [
-                (names::ATTN_NORM, hidden),
-                (names::ATTN_Q_NORM, HEAD),
-                (names::ATTN_K_NORM, HEAD),
-                (names::FFN_NORM, hidden),
-            ] {
-                checked_row(gpu, w, &names::blk(l, stem), n)?;
-            }
-            let dense = [
-                names::blk(l, names::FFN_GATE),
-                names::blk(l, names::FFN_UP),
-                names::blk(l, names::FFN_DOWN),
-            ];
-            sites.extend(dense.iter().cloned());
-            glimmer_layers.push(Layer {
-                attn_join: join(0, names::blk(l, names::POST_ATTN_NORM))?,
-                ffn_join: join(1, names::blk(l, names::POST_FFW_NORM))?,
-                ffn_norm,
-                sites: dense,
-            });
+            sites.extend(layer.sites.iter().cloned());
+            glimmer_layers.push(layer);
         }
         checked_row(gpu, w, &names::output_norm(), hidden)?;
         let ff = ff_width.ok_or_else(|| shape("a description of no layer"))?;
@@ -490,6 +513,8 @@ impl GlimmerBody {
             rope,
             held: 0,
             at: 0,
+            mark: None,
+            due: None,
             ctx,
             vocab: spec.vocab as usize,
             hidden,
@@ -499,6 +524,7 @@ impl GlimmerBody {
             taps: None,
             draft: None,
             pass: None,
+            host: None,
             attn_narrow: true,
             rows_exact: false,
             attn_fp4: false,
@@ -557,6 +583,11 @@ impl GlimmerBody {
     pub fn ctx(&self) -> usize {
         self.ctx
     }
+    /// The width of a trunk row.
+    #[must_use]
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
     /// Full-attention KV cache format held by this body's stores.
     #[must_use]
     pub fn full_kv(&self) -> KvPair {
@@ -586,8 +617,28 @@ impl GlimmerBody {
     /// at `n` reads down to `n - window + 1` ([`runtime::stores::cut_depth_keeps`]). The depth is
     /// measured from the greatest written end (`at`), not the position the model stands at: a
     /// rollback never restores a ring, and rows written past a cut stay there until written over.
-    /// Every layer must keep its keys; a layer that does not refuses the cut for the body.
+    /// Every layer must keep its keys; a layer that does not refuses the cut for the body, unless the
+    /// last prompt's mark ([`crate::seq::seq_mark`]) still has them.
     pub fn cut_keeps(&self, pos: u32, n: u32) -> bool {
+        self.rings_keep(pos, n) || self.mark.as_ref().is_some_and(|m| m.keeps(n, self.ctx))
+    }
+
+    /// The position of the mark a deep cut goes back to, where there is one.
+    #[must_use]
+    pub fn mark_at(&self) -> Option<u32> {
+        self.mark.as_ref().map(|m| m.at())
+    }
+
+    /// Whether a walk of `rows` more rows from `pos` leaves the rings, or a draft beside them
+    /// ([`CUT_REACH`]), short of a cut back to where the last prompt ended, whose mark is not taken.
+    #[must_use]
+    pub fn mark_due(&self, pos: u32, rows: usize) -> bool {
+        self.due
+            .is_some_and(|due| (self.at.max(pos) - due) as usize + rows > CUT_REACH)
+    }
+
+    /// [`GlimmerBody::cut_keeps`] by the rings as they stand.
+    fn rings_keep(&self, pos: u32, n: u32) -> bool {
         let end = self.at.max(pos);
         n <= end
             && self.bindings.iter().all(|b| {
@@ -641,6 +692,7 @@ impl ChainBody for GlimmerBody {
                 input.pos, self.held
             )));
         }
+        self.run_host(stream, &[input.token], input.pos, HostRows::Step)?;
         bloomery_gpu::write_u32_async(stream, &mut self.step.s.ids, input.token)?;
         bloomery_gpu::write_u32_async(stream, &mut self.step.s.pos0, input.pos)?;
         if let Some(d) = self.draft.as_mut() {
@@ -656,6 +708,8 @@ impl ChainBody for GlimmerBody {
     fn reset(&mut self, _gpu: &Gpu) -> Result<(), GpuError> {
         self.held = 0;
         self.at = 0;
+        self.mark = None;
+        self.due = None;
         Ok(())
     }
     fn head_eps(&self) -> f32 {
@@ -693,14 +747,29 @@ impl CallStores for GlimmerBody {
 impl Rollback for GlimmerBody {
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
         let held = held_after_rollback(self.held, pos).map_err(shape)?;
-        if !self.cut_keeps(pos, pos) {
+        if !self.rings_keep(pos, pos) {
             return Err(shape(format!(
                 "rollback to {pos} from the written end {} loses ring keys; reset and refeed",
                 self.at
             )));
         }
         self.held = held;
+        // Rows from here on are another sequence's: the mark's past them are no more.
+        self.mark.take_if(|m| pos < m.at());
+        self.due.take_if(|at| pos < *at);
         Ok(())
+    }
+
+    /// [`Rollback::rollback`], the rings put back from the mark first where the cut is too deep for
+    /// them.
+    fn rollback_on(&mut self, gpu: &Gpu, pos: u32) -> Result<(), GpuError> {
+        if self.held != u32::MAX
+            && !self.rings_keep(pos, pos)
+            && let Some(mark) = self.mark.clone().filter(|m| m.keeps(pos, self.ctx))
+        {
+            self.put_rings(gpu, &mark)?;
+        }
+        self.rollback(pos)
     }
 }
 
@@ -712,6 +781,9 @@ pub struct Seq {
     stores: Vec<Cache>,
     held: u32,
     at: u32,
+    mark: Option<Arc<RingMark>>,
+    due: Option<u32>,
+    host: Option<crate::host::HostSeq>,
 }
 
 impl Slots for GlimmerBody {
@@ -748,6 +820,9 @@ impl Slots for GlimmerBody {
             stores,
             held: 0,
             at: 0,
+            mark: None,
+            due: None,
+            host: self.host.as_ref().map(|h| h.head().empty_seq()),
         })
     }
 
@@ -756,6 +831,11 @@ impl Slots for GlimmerBody {
         std::mem::swap(&mut self.stores, &mut seq.stores);
         std::mem::swap(&mut self.held, &mut seq.held);
         std::mem::swap(&mut self.at, &mut seq.at);
+        std::mem::swap(&mut self.mark, &mut seq.mark);
+        std::mem::swap(&mut self.due, &mut seq.due);
+        if let (Some(host), Some(seq)) = (self.host.as_mut(), seq.host.as_mut()) {
+            host.head_mut().swap(seq);
+        }
         Ok(())
     }
 

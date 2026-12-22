@@ -10,11 +10,14 @@
 //! consumers build this crate with `cargo oxide`.
 
 pub mod body;
+mod half;
+pub mod host;
 pub mod pass;
 pub mod prefill;
 pub mod rows;
 pub mod seq;
 mod step;
+pub mod stream;
 mod wide;
 
 pub use body::{
@@ -23,7 +26,11 @@ pub use body::{
     set_attention_fp4, set_attention_narrow, set_attention_tiles, set_prompt_arms, set_rows_exact,
     set_taps, take_taps,
 };
+pub use host::{HostHead, HostSeq, HostShape, attach as attach_host};
 pub use pass::{PASS_ROWS, attach as attach_pass, pass_bytes, prompt_tapped, unit_rows};
 pub use prefill::{PrefillMode, prefill_inputs, prefill_mode, prompt, prompt_steps};
 pub use rows::{VERIFY_ROWS, draft_tap_width, draft_taps, set_draft_taps};
-pub use seq::{GlimmerSeq, seq_bytes, seq_resume, seq_resume_prefix, seq_save};
+pub use seq::{
+    GlimmerSeq, seq_bytes, seq_mark, seq_prompt_end, seq_resume, seq_resume_prefix, seq_save,
+};
+pub use stream::{STREAM_ROWS, attach as attach_stream, stream_bytes};

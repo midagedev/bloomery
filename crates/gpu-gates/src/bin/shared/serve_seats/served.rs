@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use app::dspark::CardDspark;
 use app::{Keep, Prompt, RowsLog, Session, SessionError};
 use bloomery_gpu::GpuError;
-use bloomery_gpu::dspark::DraftLayers;
+use bloomery_gpu::dspark::{DraftLayers, DraftMark};
 use bloomery_gpu::model::{ChainBody, Rollback, Rows, Slots};
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::bind::{SlotsFrom, nvidia_smi_index};
@@ -74,6 +74,16 @@ where
     /// Start the draft over at position 0, for a target that was reset.
     fn restart(&mut self) -> Result<(), GpuError>;
 
+    /// The draft's context on the host, to go back to; `None` where it keeps none.
+    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError>;
+
+    /// Whether the draft can go back to `to` from where it stands.
+    fn takes_back(&self, to: u32) -> bool;
+
+    /// The target went back to `to`: the draft with it, by its own rows or `mark`'s, else it starts
+    /// over at its next call.
+    fn go_back(&mut self, mark: Option<&DraftMark>, to: u32) -> Result<bool, GpuError>;
+
     /// The trailing positions of a prompt whose features the draft keeps.
     fn window(&self) -> usize;
 
@@ -115,6 +125,18 @@ where
 
     fn restart(&mut self) -> Result<(), GpuError> {
         CardDspark::<L>::restart(self)
+    }
+
+    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
+        CardDspark::<L>::mark(self, last)
+    }
+
+    fn takes_back(&self, to: u32) -> bool {
+        CardDspark::<L>::takes_back(self, to)
+    }
+
+    fn go_back(&mut self, mark: Option<&DraftMark>, to: u32) -> Result<bool, GpuError> {
+        CardDspark::<L>::go_back(self, mark, to)
     }
 
     fn window(&self) -> usize {
@@ -163,6 +185,9 @@ trait Driven<B: ChainBody + 'static> {
     fn close(&mut self);
     fn forget(&mut self);
     fn restart(&mut self) -> Result<(), GpuError>;
+    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError>;
+    fn takes_back(&self, to: u32) -> bool;
+    fn go_back(&mut self, mark: Option<&DraftMark>, to: u32) -> Result<bool, GpuError>;
     fn window(&self) -> usize;
     fn follows(&self, pos: u32) -> bool;
     fn resident_bytes(&self) -> usize;
@@ -224,6 +249,18 @@ where
 
     fn restart(&mut self) -> Result<(), GpuError> {
         self.draft_mut().draft_mut().restart()
+    }
+
+    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
+        self.draft_mut().draft_mut().mark(last)
+    }
+
+    fn takes_back(&self, to: u32) -> bool {
+        self.draft().draft().takes_back(to)
+    }
+
+    fn go_back(&mut self, mark: Option<&DraftMark>, to: u32) -> Result<bool, GpuError> {
+        self.draft_mut().draft_mut().go_back(mark, to)
     }
 
     fn window(&self) -> usize {
@@ -679,6 +716,32 @@ where
         if let Some(d) = &mut self.dspark {
             d.moved();
         }
+    }
+
+    /// The DSpark draft's context on the host ([`Spark::mark`]), in the pages of `last` where one is
+    /// given; `None` without that draft.
+    pub fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GateError> {
+        match &mut self.dspark {
+            Some(d) => Ok(d.window.mark(last)?),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether the draft goes on from `to` after a cut there, by its own rows or `mark`'s
+    /// ([`ServedDraft::go_back`]); any draft but DSpark does.
+    pub fn returns(&self, mark: Option<&DraftMark>, to: u32) -> bool {
+        self.dspark
+            .as_ref()
+            .is_none_or(|d| d.window.takes_back(to) || mark.is_some_and(|m| m.returns(to)))
+    }
+
+    /// The target went back to `to`: the DSpark draft with it where [`ServedDraft::returns`] says
+    /// so, else it starts over at its next call ([`ServedDraft::moved`]).
+    pub fn go_back(&mut self, mark: Option<&DraftMark>, to: u32) -> Result<(), GateError> {
+        if let Some(d) = &mut self.dspark {
+            d.window.go_back(mark, to)?;
+        }
+        Ok(())
     }
 
     /// `slot`'s sequence was put back from a saved state: the DSpark draft

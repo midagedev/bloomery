@@ -22,6 +22,7 @@ use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::CudaStream;
 
 use crate::body::{GlimmerBody, GlimmerModel, shape};
+use crate::host::HostRows;
 
 const WHAT: &str = "glimmer::rows";
 
@@ -63,6 +64,7 @@ impl Rows for GlimmerBody {
                 self.vocab
             )));
         }
+        self.run_host(stream, tokens, pos, HostRows::Step)?;
         let pass = self.pass.as_mut().ok_or(GpuError::State {
             what: WHAT,
             missing: "the load's prompt pass (pass::attach), whose buffers a verify walks",
@@ -106,10 +108,24 @@ impl Rows for GlimmerBody {
 /// on: the step, a verify, each prompt unit. A capture made without the taps is dropped (the mode
 /// is kept), so the next graph step or pass records the copies. Taps already at `layers` stay as
 /// they are; empty `layers` turns them off. A refused call leaves taps off. Load-time allocation:
-/// the buffer holds the widest walk, the prompt pass's unit.
+/// the buffer holds the widest walk, the prompt pass's unit. `layers` count from the trunk's first,
+/// host layers included; a draft that names no card layer is refused by name.
 pub fn set_draft_taps(m: &mut GlimmerModel, layers: &[usize]) -> Result<(), GpuError> {
     let (_, _, body) = m.body_parts(WHAT)?;
-    if body.draft.as_ref().is_some_and(|t| t.layers() == layers) {
+    let first = body.host_layers();
+    let split = layers.partition_point(|&l| l < first);
+    let (on_host, on_card) = layers.split_at(split);
+    let on_card: Vec<usize> = on_card.iter().map(|&l| l.saturating_sub(first)).collect();
+    if on_card.is_empty() && !on_host.is_empty() {
+        return Err(shape(format!(
+            "taps at {layers:?} beside {first} host layers: none enters a layer of the card"
+        )));
+    }
+    let host_same = body
+        .host
+        .as_ref()
+        .is_none_or(|h| h.taps().eq(on_host.iter().copied()));
+    if host_same && body.draft.as_ref().is_some_and(|t| t.layers() == on_card) {
         return Ok(());
     }
     // Drop every capture: a graph recorded without the taps' copies would replay without them.
@@ -121,6 +137,9 @@ pub fn set_draft_taps(m: &mut GlimmerModel, layers: &[usize]) -> Result<(), GpuE
     m.set_mode(mode);
     let (gpu, _, body) = m.body_parts(WHAT)?;
     body.draft = None;
+    if let Some(host) = body.host.as_mut() {
+        host.set_taps(on_host);
+    }
     if layers.is_empty() {
         return Ok(());
     }
@@ -131,7 +150,7 @@ pub fn set_draft_taps(m: &mut GlimmerModel, layers: &[usize]) -> Result<(), GpuE
         .max(VERIFY_ROWS);
     let n_layer = body.bindings.len();
     let free = gpu.alloc_room()?;
-    let mut taps = DraftTaps::new(gpu.stream(), layers, n_layer, (body.hidden, rows), free)?;
+    let mut taps = DraftTaps::new(gpu.stream(), &on_card, n_layer, (body.hidden, rows), free)?;
     taps.warm_host(VERIFY_ROWS)?;
     body.draft = Some(taps);
     Ok(())
@@ -141,8 +160,10 @@ pub fn set_draft_taps(m: &mut GlimmerModel, layers: &[usize]) -> Result<(), GpuE
 /// taps set.
 #[must_use]
 pub fn draft_tap_width(m: &GlimmerModel) -> usize {
-    m.body(WHAT)
-        .map_or(0, |b| b.draft.as_ref().map_or(0, DraftTaps::width))
+    m.body(WHAT).map_or(0, |b| {
+        let card = b.draft.as_ref().map_or(0, DraftTaps::width);
+        card + b.host.as_ref().map_or(0, |h| h.taps().count() * b.hidden)
+    })
 }
 
 /// The first `rows` rows of the last walk — a step's one, a verify's `m` — one
@@ -151,11 +172,5 @@ pub fn draft_tap_width(m: &GlimmerModel) -> usize {
 /// rows than the last walk laid in.
 pub fn draft_taps(m: &mut GlimmerModel, rows: usize) -> Result<&[f32], GpuError> {
     let (gpu, _, body) = m.body_parts(WHAT)?;
-    body.draft
-        .as_mut()
-        .ok_or(GpuError::State {
-            what: WHAT,
-            missing: "taps set (set_draft_taps)",
-        })?
-        .read_into(gpu.stream(), 0, rows)
+    body.read_taps(gpu, 0, rows)
 }

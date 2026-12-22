@@ -30,6 +30,7 @@ use model::placement::kernels::ffn::dense_route_bytes;
 use models::{Ffn, Mixer};
 
 use crate::body::{Bufs, GlimmerBody, GlimmerModel, HEAD, shape};
+use crate::host::HostRows;
 use crate::prefill::refuse_past_vocab;
 use crate::step::{Fixed, Walk};
 use crate::wide::FfnWide;
@@ -305,6 +306,8 @@ fn prompt_with(
     let call = PassCall::new(CALL, ids)?;
     let token = call.held(m, rows, |gpu, w, body, head, unit| {
         let Unit { ids, at, last } = unit;
+        // Before the pass is taken out of the body: a refusal here leaves it there.
+        body.run_host(gpu.stream(), ids, at, HostRows::Unit)?;
         let mut pass = body.pass.take().ok_or(GpuError::State {
             what: CALL,
             missing: "the load's prompt pass (pass::attach)",
@@ -320,6 +323,7 @@ fn prompt_with(
         );
         body.pass = Some(pass);
         r?;
+        body.land_host(gpu.stream(), ids.len())?;
         let m = u32::try_from(ids.len()).map_err(|_| shape("a unit past u32"))?;
         body.at = body.at.max(at + m);
         if let Some((window, sink)) = tapped.as_mut() {
@@ -328,11 +332,7 @@ fn prompt_with(
             let from = (start + n).saturating_sub(u32::try_from(*window).unwrap_or(u32::MAX));
             let skip = from.saturating_sub(at).min(m);
             if skip < m {
-                let d = body.draft.as_mut().ok_or(GpuError::State {
-                    what: CALL,
-                    missing: "the draft taps (rows::set_draft_taps)",
-                })?;
-                let rows = d.read_into(gpu.stream(), skip as usize, (m - skip) as usize)?;
+                let rows = body.read_taps(gpu, skip as usize, (m - skip) as usize)?;
                 (**sink)(at + skip, rows)?;
             }
         }
@@ -404,6 +404,7 @@ pub(crate) fn walk_unit(
         eps,
         taps,
         draft,
+        host,
         ..
     } = body;
     if let Some(d) = draft.as_mut() {
@@ -421,6 +422,7 @@ pub(crate) fn walk_unit(
         q38,
         ones,
         embed,
+        host: host.as_ref().map(crate::host::HostPart::page),
         eps: *eps,
         hidden: *hidden,
         ff: *ff,
@@ -436,6 +438,9 @@ pub(crate) fn walk_unit(
         wide: wide.then_some(&mut p.wide),
     };
     fx.embed(&mut walk)?;
+    if let Some(host) = host.as_mut() {
+        host.walk(&fx, &mut walk)?;
+    }
     fx.layers(&mut walk, None)?;
     if let Some(head) = head {
         let hm = head.m();

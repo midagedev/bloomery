@@ -172,6 +172,9 @@ pub enum LoadError {
         second: String,
         second_range: Range<u64>,
     },
+    /// [`Split::tail`] past the layers the file has, or of a split whose tensors are not all its files'.
+    #[error("no layers past the first {first} of {layers} to read from the model's own files")]
+    NoTail { first: u64, layers: u64 },
     /// An array whose element tag is 9: ggml reads arrays of scalars and of
     /// strings only, and aborts on an array of arrays.
     #[error("metadata {key:?} is an array of arrays; GGUF arrays hold scalars or strings")]
@@ -1096,6 +1099,56 @@ impl Split {
         self.overlay.retain(|(k, _)| k != key);
         self.overlay.push((key.to_string(), value));
         self
+    }
+
+    /// The split of the trunk's layers from `first` on, renumbered from 0: tensors `blk.{l}.*` of
+    /// the layers below `first` are left out, those from it on are named `blk.{l - first}.*`, the
+    /// architecture's `block_count` is the layers left, and every array of the architecture's keys
+    /// that holds one element a layer keeps the layers' own. No byte moves: each tensor's bytes
+    /// are the file's, and tensors of no layer stay as they are. A model whose first layers another
+    /// device runs plans and loads the rest by it. Refused by name: a split not read from its files only, or
+    /// one that states no more than `first` layers.
+    pub fn tail(mut self, first: u64) -> Result<Split, LoadError> {
+        let layers = self.arch_get_u64("block_count").unwrap_or(0);
+        let files = |p: &Place| matches!(p, Place::File { .. });
+        let (Ok(left), Ok(skip)) = (
+            u32::try_from(layers.saturating_sub(first)),
+            usize::try_from(first),
+        ) else {
+            return Err(LoadError::NoTail { first, layers });
+        };
+        if left == 0 || self.is_header_only() || !self.places.values().all(files) {
+            return Err(LoadError::NoTail { first, layers });
+        }
+        let count_key = self.arch_key("block_count");
+        let prefix = self.arch_key("");
+        for g in &mut self.shards {
+            g.tensors.retain_mut(|t| {
+                let Some((l, rest)) = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.'))
+                else {
+                    return true;
+                };
+                let Ok(l) = l.parse::<u64>() else {
+                    return true;
+                };
+                if l < first {
+                    return false;
+                }
+                t.name = format!("blk.{}.{rest}", l - first);
+                true
+            });
+            for (key, value) in &mut g.meta {
+                if *key == count_key {
+                    *value = Value::U32(left);
+                } else if key.starts_with(&prefix)
+                    && let Value::Array(items) = value
+                    && items.len() as u64 == layers
+                {
+                    items.drain(..skip);
+                }
+            }
+        }
+        Split::assemble(self.shards, self.paths, None)
     }
 
     /// Add `shard`, the file at `path`, after the shards the split has: its tensors are the
@@ -3647,6 +3700,58 @@ mod overlay_tests {
             ]
         );
         assert_eq!(base.tensor_count(), 3);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The tail's layers answer by their new numbers with their own bytes, the per-layer arrays and
+    /// the layer count are the tail's, tensors and arrays of no layer stay, and a tail of no layer
+    /// is refused. Mutants: the array cut dropped (layer 0 reads layer 1's flag); the rename dropped.
+    #[test]
+    fn a_tail_is_the_later_layers_from_zero() {
+        let d = dir("tail");
+        let a = d.join("a.gguf");
+        let t: Vec<(TensorDecl, Vec<u8>)> = ["token_embd", "blk.0.w", "blk.1.w", "blk.2.w"]
+            .iter()
+            .zip(1u8..)
+            .map(|(name, fill)| {
+                let decl = TensorDecl {
+                    name: name.to_string(),
+                    dims: vec![4],
+                    type_id: 0,
+                    nbytes: 16,
+                };
+                (decl, vec![fill; 16])
+            })
+            .collect();
+        let bools =
+            |v: &[bool]| crate::Value::Array(v.iter().map(|&b| crate::Value::Bool(b)).collect());
+        let kvs = [
+            ("general.architecture", crate::Value::String("a".into())),
+            ("a.block_count", crate::Value::U32(3)),
+            ("a.pattern", bools(&[true, false, true])),
+            ("a.pair", bools(&[true, true])),
+        ]
+        .map(|(k, v)| (k.to_string(), v));
+        write_file(&a, &kvs, &t);
+        let open = || Split::open(&a).unwrap();
+        let tail = open().tail(1).unwrap();
+        assert_eq!(tail.arch_get_u64("block_count"), Some(2));
+        assert_eq!(tail.value("a.pattern"), Some(&bools(&[false, true])));
+        assert_eq!(tail.value("a.pair"), Some(&bools(&[true, true])));
+        assert_eq!(tail.data("blk.0.w").unwrap(), [3u8; 16]);
+        assert_eq!(tail.data("blk.1.w").unwrap(), [4u8; 16]);
+        assert_eq!(tail.data("token_embd").unwrap(), [1u8; 16]);
+        assert_eq!(tail.tensor_count(), 3);
+        assert!(
+            matches!(
+                open().tail(3),
+                Err(LoadError::NoTail {
+                    first: 3,
+                    layers: 3
+                })
+            ),
+            "a tail of no layer"
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -83,6 +83,12 @@ impl FfnWide {
         })
     }
 
+    /// Exchange the first layer's site types: the walk of one layer that is not the arm's own
+    /// ([`crate::stream`]) runs as its layer 0.
+    pub(crate) fn set_first(&mut self, tys: [SiteTy; 3]) -> [SiteTy; 3] {
+        std::mem::replace(&mut self.tys[0], tys)
+    }
+
     /// The words of the W4A16 arm's BF16 stage for walks of up to `rows` rows: the pairs of the
     /// wider input at the arm's most rows.
     pub(crate) fn stage_words(rows: usize, (hidden, ff): (usize, usize)) -> usize {

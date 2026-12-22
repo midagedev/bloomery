@@ -249,10 +249,10 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 22. the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup) (waived by lead 2026-12-19: the MTP draft (2 drafts a window) is the family's draft in 0.4.9; lookup beside it is not built)
 23. the draft verifies greedy requests only: its drafts_sampled is false (serve_seats/mistral5.rs Drafts), so a request that samples takes the plain step (waived by lead 2026-12-19: 0.4.9 drafts greedy requests; a sampled verify (the rejection rule over the draft's probabilities) comes after)
 24. the seat picks no residency (ergo.rs residency returns None)
-25. not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card (waived by lead 2026-12-20: 0.4.10 ships the 30B dense trunk whole on one 32 GB+ card; CPU tiering for dense NVFP4 is not built)
+25. a GGUF file too large for the card runs its first layers on the host (--host-layers), by this family's own walk and not the expert host tier; the NVFP4 checkpoint folder needs a dense AVX2 NVFP4 walk (waived by lead 2026-12-20: CPU tiering for dense NVFP4 is not built)
 26. not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card (waived by lead 2026-12-20: 0.4.10 ships the 30B dense trunk whole on one 32 GB+ card; NVMe tiering for dense NVFP4 is not built)
 27. not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card (waived by lead 2026-12-20: 0.4.10 ships the 30B dense trunk whole on one 32 GB+ card; multi-node tiering is not built)
-28. planned G8: dense layer streaming is for rooms under ~17 GB, which the Spark small-room picture decides (waived by lead 2026-12-20: 0.4.10 serves Glimmer whole on one 32 GB+ card; dense layer streaming for smaller cards comes after 0.4.10)
+28. a prompt's units run a GGUF file's host layers on the card through one layer's room, by this family's own walk and not the expert stream; a decode step streams no layer (waived by lead 2026-12-20: dense layer streaming for smaller cards comes after 0.4.10)
 29. a dense trunk: every layer is resident and there are no experts to swap
 30. a dense trunk: there are no host experts to move onto the card during a prompt call
 31. planned G7: the K/V planes grow past a floor (f16 or Q8_0 planes) (waived by lead 2026-12-20: 0.4.10 sizes f16 K/V planes to the card budget up front; K/V floor and Q8_0 rooms come after)
