@@ -390,6 +390,16 @@ pub trait Tiered: Seat + Sized + 'static {
         Ok(())
     }
 
+    /// The `--parallel` count and whether `--parallel auto` was asked, before [`Tiered::configure_flags`]: a seat whose unset
+    /// draft serves one slot turns it off here. The default does nothing.
+    fn unset_draft_slots(_parallel: Option<usize>, _auto: bool) {}
+
+    /// Whether the plan's refusal `why` met a draft the unset word turned on: the seat turns it off, and the caller reads and
+    /// configures the inputs again and plans once more. The default is false: every refusal stands.
+    fn drop_unset_draft(_why: &dyn std::fmt::Display) -> bool {
+        false
+    }
+
     /// Like [`Tiered::configure`], with access to the seat's parsed flags (for example,
     /// `--cache-type-k` / `--cache-type-v` sizing full-attention KV stores before planning).
     /// Defaults to forwarding to [`Tiered::configure`].
@@ -909,6 +919,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         S::ALIAS,
     )?;
     let mut inputs = S::read(&split)?;
+    S::unset_draft_slots(a.parallel, a.auto.is_some());
     S::configure_flags(&mut inputs, &flags, levers.prefill_group())?;
     if let Some(ctx) = a.ctx {
         S::check_ctx(&inputs, ctx)?;
@@ -1133,7 +1144,19 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // experts and a budget that binds are refused here by name, before any load; the load plans
     // the same.
     let asking = (ctx, slots);
-    let plain = plan_at(&split, asking, &inputs, (&machine, &plan_levers, n, place))?;
+    // A draft the unset word turned on yields to the load: its reserve goes and the plan is made again, once. No seat with a
+    // stream ring takes a draft by default, so `ring_inputs` carries no reserve of it.
+    let plain = match plan_at(&split, asking, &inputs, (&machine, &plan_levers, n, place)) {
+        Err(e) if S::drop_unset_draft(&e) => {
+            // The pages `room_pages` found stand: the placement and the levers are the first plan's.
+            let (room_page, host_page) = (inputs.room_page, inputs.kv_host_page);
+            inputs = S::read(&split)?;
+            S::configure_flags(&mut inputs, &flags, levers.prefill_group())?;
+            (inputs.room_page, inputs.kv_host_page) = (room_page, host_page);
+            plan_at(&split, asking, &inputs, (&machine, &plan_levers, n, place))?
+        }
+        r => r?,
+    };
     // Where the seat streams, the ring's plan on the staged machine beside it, and the pick is
     // fitted to the plan the load runs. An unset `BLOOMERY_XSTREAM` keeps no ring where the plan
     // without it holds every expert on the card (the rule then ends at `off`: nothing to stream).

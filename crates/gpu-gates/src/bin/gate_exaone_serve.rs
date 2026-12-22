@@ -128,7 +128,12 @@
 //!   cut file); `BLOOMERY_DRAFT=mtp --parallel 2` is refused by name before the load. FAIL-first:
 //!   a seat that drafts through a draft that moves the target (a token differs), one that never
 //!   opens the draft (no record, no counts), and one that serves two slots under the draft
-//!   (listens) are red.
+//!   (listens) are red. The same function holds `mtp_unset_drafts_by_default` (the server with
+//!   `BLOOMERY_DRAFT` out of its environment drafts and answers the plain ids) and
+//!   `mtp_unset_two_slots_runs_plain` (`--parallel 2` with the lever unset listens, prints `draft unset
+//!   draft=off` naming the count and loads no draft), and `mtp_unset_yields_to_the_reserve` (at a card budget that
+//!   holds the plain plan and not the draft's reserve, the unset plan is plain and says why; `mtp` is refused).
+//!   Every other server of this gate says `off`.
 //! - `mtp_survives_a_cut_on_the_host_tier`, `mtp_survives_a_cut_with_residency` and
 //!   `mtp_survives_a_cut_at_the_default_width`: the draft beside a prefix cut, on the host tier. A plain server and one under `BLOOMERY_DRAFT=mtp
 //!   BLOOMERY_MTP_WIDTH=fixed` (every pass verifies a whole proposal, so the draft counts do not
@@ -278,7 +283,8 @@ mod gate {
     const MTP_N: usize = 24;
 
     /// A server of the seat on the profile's file in `<dir>/<name>/` at [`CTX`], `BLOOMERY_DRAFT`
-    /// set to `draft` when given, `--parallel parallel`, `--place` `place` when given, each of
+    /// set to `draft`, `off` when `None` (the seat drafts unset on the exaone-moe file, so a plain
+    /// server says so), `--parallel parallel`, `--place` `place` when given, each of
     /// `levers` set beside them: it and its stderr's log, or the error of a server that exited
     /// before it listened (its log in the text).
     fn mtp_server(
@@ -310,9 +316,7 @@ mod gate {
             kinds: record::BLOOMERY_SERVE_HYBRID,
         }
         .command(&file)?;
-        if let Some(word) = draft {
-            cmd.env("BLOOMERY_DRAFT", word);
-        }
+        cmd.env(bloomery_levers::DRAFT, draft.unwrap_or("off"));
         for lever in unset {
             cmd.env_remove(lever);
         }
@@ -347,8 +351,14 @@ mod gate {
         let mut ok = true;
         let ids: Vec<u32> = (1..=MTP_IDS).collect();
         let mut answers = Vec::new();
-        for (name, draft) in [("mtp-off", None), ("mtp-on", Some("mtp"))] {
-            let (mut s, addr, err_log) = match mtp_server(dir, name, draft, 1, &[], None) {
+        // `mtp-unset` takes the lever out of the server's environment: the seat's own default.
+        for (name, draft, unset) in [
+            ("mtp-off", Some("off"), &[][..]),
+            ("mtp-on", Some("mtp"), &[][..]),
+            ("mtp-unset", None, &[bloomery_levers::DRAFT][..]),
+        ] {
+            let served = mtp_server_without(dir, name, (draft, 1, None), &[], unset);
+            let (mut s, addr, err_log) = match served {
                 Ok(served) => served,
                 Err(e) => {
                     println!("{CLAUSE}: the {name} server never listened: {e}");
@@ -381,6 +391,39 @@ mod gate {
              the record and the counts are the drafted server's alone {drafted}"
         );
         check(&mut ok, CLAUSE, same && drafted);
+        let unset = &answers[2];
+        let by_default = unset.3
+            && unset.2.0 > 0
+            && unset.0 == off.0
+            && unset.1 == off.1
+            && unset.0.len() == MTP_N;
+        println!("{CLAUSE}: BLOOMERY_DRAFT unset drafts and answers the plain ids {by_default}");
+        check(&mut ok, "mtp_unset_drafts_by_default", by_default);
+        // Two slots with the lever unset: the draft serves one, so the seat serves them plain and says why.
+        let two = mtp_server_without(
+            dir,
+            "mtp-unset-two",
+            (None, 2, None),
+            &[],
+            &[bloomery_levers::DRAFT],
+        );
+        let plain_two = match two {
+            Ok((mut s, _, err_log)) => {
+                let log = std::fs::read_to_string(&err_log)?;
+                let why = log.lines().find(|l| l.starts_with("draft unset"));
+                let loaded = log.lines().any(|l| l.starts_with("load draft=mtp"));
+                println!(
+                    "{CLAUSE}: --parallel 2 unset listens, {why:?}, load draft=mtp {loaded}; {}",
+                    s.stop()?
+                );
+                !loaded && why.is_some_and(|l| l.contains("--parallel 2"))
+            }
+            Err(e) => {
+                println!("{CLAUSE}: --parallel 2 with BLOOMERY_DRAFT unset never listened: {e}");
+                false
+            }
+        };
+        check(&mut ok, "mtp_unset_two_slots_runs_plain", plain_two);
         // Two slots beside the draft: refused by name before the load, so it never listens.
         let refused = match mtp_server(dir, "mtp-two", Some("mtp"), 2, &[], None) {
             Ok((mut s, ..)) => {
@@ -396,6 +439,51 @@ mod gate {
         };
         check(&mut ok, "mtp_refuses_two_slots", refused);
         Ok(ok)
+    }
+
+    /// `mtp_unset_yields_to_the_reserve`: at a card budget that holds the plain plan and not the draft's reserve, the lever
+    /// unset plans plain and says why (`draft unset`), where `BLOOMERY_DRAFT=mtp` at the same budget is refused. The budget
+    /// is halfway between the two floors the refusals name, so neither arm can pass on a budget that holds both.
+    fn mtp_unset_yields_to_the_reserve(dir: &Path) -> Result<bool, GateError> {
+        const CLAUSE: &str = "mtp_unset_yields_to_the_reserve";
+        let seat = SeatGate {
+            model: "flint",
+            kinds: record::BLOOMERY_SERVE_HYBRID,
+        };
+        let file = ref_model_path()?;
+        let ctx = CTX.to_string();
+        let args = ["--port", "0", "--ctx", ctx.as_str(), "--parallel", "1"];
+        let plan = |name: &str, draft: Option<&str>, budget: &str| {
+            let levers = [
+                (bloomery_levers::DRAFT, draft),
+                (bloomery_levers::CARD_BUDGET, Some(budget)),
+            ];
+            seat.plan_under((dir, name), &file, &args, &levers)
+        };
+        let floor = |name: &str, draft: &str| -> Result<u64, GateError> {
+            let (status, _, text) = plan(name, Some(draft), "1M")?;
+            if status.success() {
+                return Err("a card budget of 1 MiB planned a load: the floor is not read".into());
+            }
+            floor_of(&text)
+        };
+        let plain = floor("yield-floor-plain", "off")?;
+        let drafted = floor("yield-floor-mtp", "mtp")?;
+        let budget = (plain + drafted.saturating_sub(plain) / 2).to_string();
+        let (status, _, unset) = plan("yield-unset", None, &budget)?;
+        let why = unset.lines().find(|l| l.starts_with("draft unset"));
+        let yielded = status.success() && why.is_some_and(|l| l.contains("reserve"));
+        let (refused, _, _) = plan("yield-mtp", Some("mtp"), &budget)?;
+        println!(
+            "{CLAUSE}: floors {plain} B plain and {drafted} B drafted, budget {budget} B: unset {why:?} and planned {}, \
+             mtp planned {}",
+            status.success(),
+            refused.success()
+        );
+        let ok = drafted > plain && yielded && !refused.success();
+        let mut all = true;
+        check(&mut all, CLAUSE, ok);
+        Ok(all)
     }
 
     /// The card budget a host-tier load takes past its own floor, in bytes: about a quarter of the
@@ -478,7 +566,7 @@ mod gate {
         if let Some(word) = place {
             args.extend(["--place", word]);
         }
-        let draft = draft.then_some("mtp");
+        let draft = Some(if draft { "mtp" } else { "off" });
         let floor_levers = [
             (bloomery_levers::DRAFT, draft),
             (bloomery_levers::CARD_BUDGET, Some("1M")),
@@ -1497,10 +1585,13 @@ mod gate {
         let mut ok = serve_gate::plan_names_the_slots(&c, &dir, Pass::Turns)?;
         ok &= serve_gate::slots_together_as_alone(&serve_gate::Slots::of(&c, Pass::Turns), &dir)?;
         ok &= place_bp_follows_the_cards(&dir, two)?;
-        ok &= serve_gate::served_with(&c, &dir, ASK)?;
+        // The shared clauses hold the plain path's prefix rule; the draft clauses below hold the draft's.
+        let plain = [(bloomery_levers::DRAFT, Some("off"))];
+        ok &= serve_gate::served_with_more(&c, &dir, ASK, (true, &plain), &mut |_, _| Ok(true))?;
         ok &= tools_request_is_served(&dir)?;
         if has_mtp {
             ok &= mtp_serves_the_plain_ids(&dir)?;
+            ok &= mtp_unset_yields_to_the_reserve(&dir)?;
             let name = "mtp_survives_a_cut_on_the_host_tier";
             ok &= mtp_survives_a_cut_on_the_host_tier(&dir, name, Some("off"), true)?;
             let name = "mtp_survives_a_cut_with_residency";
@@ -1513,6 +1604,7 @@ mod gate {
             // exaone-moe file's own run holds them; none of them is relaxed.
             println!(
                 "deferred(no MTP layer) mtp_serves_the_plain_ids, mtp_refuses_two_slots, \
+                 mtp_unset_drafts_by_default, mtp_unset_two_slots_runs_plain, mtp_unset_yields_to_the_reserve, \
                  mtp_survives_a_cut_on_the_host_tier, mtp_survives_a_cut_with_residency, \
                  mtp_survives_a_cut_at_the_default_width: the file ({}) holds no MTP layer \
                  (nextn_predict_layers is 0), where the seat refuses BLOOMERY_DRAFT=mtp by name; \

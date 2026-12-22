@@ -5333,7 +5333,8 @@ time-gpu-exaone-verify:
 # turn ending at <|endofturn|>; a request that carries tools is answered with a completion (the template's tool-declare section),
 # and one tool call round-trips through the file's own template over a scripted engine; a server under BLOOMERY_DRAFT=mtp on one
 # slot answers the same greedy completion as the plain one with the same ids and draft counts of its own, and two slots beside it
-# are refused by name; with about a quarter of the routed experts on the card and the rest on the host, two chats that share a
+# are refused by name; the lever unset drafts too, and with `--parallel 2` serves plain saying why (every other server says off);
+# with about a quarter of the routed experts on the card and the rest on the host, two chats that share a
 # prefix keep it and the draft joins the second one cut (one id fewer kept than the plain server keeps) and proposes in both,
 # under residency off with the plain server's ids bit for bit, under the plan's own residency (the swap machine and its tally
 # beside the verify pass) within a near tie, and at the default width chooser; and the seat acts on BLOOMERY_STEP_STATS=1
