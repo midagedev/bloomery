@@ -12,8 +12,12 @@
 //! place (`sel[slot] < n_card`: the card's), so the placement round's host tier lands its rows in a
 //! buffer of its own and this launch joins both, in slot order, with no copy; an all-card program
 //! passes the card's rows for both and `n_card` the router's expert count.
+//!
+//! A placed step's join at Nano's latent width runs `latent_sum_norm_hsum_768`: a value a lane, every
+//! read issued at once, the sum of squares in pairs of f32 ([`crate::dsum`]).
 
-use crate::wide::norm_scale;
+use crate::dsum::Pair;
+use crate::wide::{LANE_ROWS, norm_scale};
 use bloomery_gpu::relu2_clamp::CLAMP_SCALE;
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::{self, BiasSpace};
 use bloomery_gpu::{FaultSink, FaultSite, GpuError, launch_u32};
@@ -30,6 +34,11 @@ pub const N_USED: usize = sigmoid_keyed_512_10::N_USED;
 
 /// Threads of a join block: one block a token.
 const JOIN_THREADS: u32 = 256;
+
+/// The one latent width `latent_sum_norm_hsum_768` runs, a lane a value.
+const LANE_LATENT: usize = 768;
+// The entry's `launch_bounds`, contract block, slot loads and shared arrays are literals.
+const _: () = assert!(LANE_LATENT == 768 && N_USED == 10);
 
 /// The shapes and scalars of an `E` block (`params.json` `moe`, `norm_eps`,
 /// `squared_relu_tanh_clamp_scale`). The expert and pick counts are the router instance's
@@ -309,6 +318,134 @@ mod moe_kernels {
             i += JOIN_THREADS as usize;
         }
     }
+
+    /// [`latent_sum_norm_hsum`] at 768 latent values and ten slots, lane `i` the value `i`: the same
+    /// sum in the same slot order. Every slot's card row is read whatever its place (a host slot's
+    /// row holds an earlier step's values, inside `card` by the contract) and taken only below
+    /// `n_card`, so no read waits on another. The sum of squares is a [`Pair`], joined in f64 by
+    /// one lane.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(768)]
+    #[launch_contract(
+        domain = 1,
+        block = (768, 1, 1),
+        requires = (
+            card.len() >= m * 7680,
+            hsum.len() >= m * 768,
+            sel.len() >= m * 10,
+            w.len() >= m * 10,
+            gain.len() >= 768,
+            sum.len() >= m * 768,
+            out.len() >= m * 768
+        )
+    )]
+    pub fn latent_sum_norm_hsum_768(
+        card: &[f32],
+        hsum: &[f32],
+        sel: &[u32],
+        w: &[f32],
+        gain: &[f32],
+        n_card: u32,
+        m: u32,
+        eps: f32,
+        mut sum: DisjointSlice<f32>,
+        mut out: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        static mut SS: SharedArray<f32, 64> = SharedArray::UNINIT;
+        static mut SCALE: SharedArray<f32, 1> = SharedArray::UNINIT;
+        let t = thread::blockIdx_x() as usize;
+        // Block-uniform: no barrier below is skipped by part of a block.
+        if t >= m as usize {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        // SAFETY: t < m and tid < 768, so the token's row of `hsum`, its ten slots' rows of `card`,
+        // its ten places and weights, and the gain's value lie in their buffers by the launch
+        // contract.
+        let (h, g, cp, sp, wp) = unsafe {
+            (
+                *hsum.as_ptr().add(t * 768 + tid),
+                *gain.as_ptr().add(tid),
+                card.as_ptr().add(t * 7680 + tid),
+                sel.as_ptr().add(t * 10),
+                w.as_ptr().add(t * 10),
+            )
+        };
+        macro_rules! slot {
+            ($s:literal) => {
+                // SAFETY: the slot is below 10, inside the rows above.
+                unsafe { (*cp.add($s * 768), *sp.add($s), *wp.add($s)) }
+            };
+        }
+        let (s0, s1, s2, s3, s4) = (slot!(0), slot!(1), slot!(2), slot!(3), slot!(4));
+        let (s5, s6, s7, s8, s9) = (slot!(5), slot!(6), slot!(7), slot!(8), slot!(9));
+        let take = |acc: f32, (c, at, w): (f32, u32, f32)| {
+            if at < n_card {
+                add_rn_f32(acc, mul_rn_f32(w, c))
+            } else {
+                acc
+            }
+        };
+        let acc = take(take(take(take(take(h, s0), s1), s2), s3), s4);
+        let acc = take(take(take(take(take(acc, s5), s6), s7), s8), s9);
+        // SAFETY: inside sum's m·768 by the launch contract; lane `tid` alone writes the value.
+        unsafe { *sum.get_unchecked_mut(t * 768 + tid) = acc };
+        let ss = Pair {
+            hi: mul_rn_f32(acc, acc),
+            lo: 0.0,
+        }
+        .warp_sum();
+        // SAFETY: SS and SCALE are this block's own shared arrays; the raw form reaches each
+        // `static mut` without a reference.
+        let (ps, pk) = unsafe {
+            (
+                SharedArray::as_raw_mut_ptr(&raw mut SS),
+                SharedArray::as_raw_mut_ptr(&raw mut SCALE),
+            )
+        };
+        let (warp, lane) = (tid / 32, tid % 32);
+        if lane == 0 {
+            // SAFETY: warp < 24, two values a warp in 64 slots; its lane 0 alone writes them before
+            // the barrier that publishes them.
+            unsafe {
+                *ps.add(2 * warp) = ss.hi;
+                *ps.add(2 * warp + 1) = ss.lo;
+            }
+        }
+        thread::sync_threads();
+        if warp == 0 {
+            let part = if lane < 24 {
+                // SAFETY: lane < 24; every warp's pair was written before the barrier above.
+                unsafe {
+                    Pair {
+                        hi: *ps.add(2 * lane),
+                        lo: *ps.add(2 * lane + 1),
+                    }
+                }
+            } else {
+                Pair { hi: 0.0, lo: 0.0 }
+            };
+            let total = part.warp_sum();
+            if lane == 0 {
+                let total = total.wide();
+                if !total.is_finite() {
+                    fault.raise(FaultSite::F32Product);
+                }
+                // SAFETY: one slot, thread 0 alone writes it before the barrier below.
+                unsafe { *pk = norm_scale(total, 768, eps) };
+            }
+        }
+        thread::sync_threads();
+        // SAFETY: thread 0 wrote the slot before the barrier above.
+        let k = unsafe { *pk };
+        // SAFETY: inside out's m·768 by the launch contract; lane `tid` alone writes the value.
+        unsafe { *out.get_unchecked_mut(t * 768 + tid) = mul_rn_f32(mul_rn_f32(acc, k), g) };
+    }
 }
 
 /// What a placed load's join reads ([`JoinKernels::enqueue_hosted`]): the card slots' rows, the
@@ -456,6 +593,27 @@ impl JoinKernels {
             ));
         }
         let grid = launch_u32(WHAT, "m", m)?;
+        if l == LANE_LATENT && m <= LANE_ROWS {
+            let prep = self
+                .module
+                .prepare_latent_sum_norm_hsum_768(LaunchConfig1D::new(grid, 768, 0))?;
+            self.module.latent_sum_norm_hsum_768(
+                stream,
+                &prep,
+                j.card,
+                j.hsum,
+                j.sel,
+                j.weights,
+                j.gain,
+                launch_u32(WHAT, "n_card", j.n_card)?,
+                grid,
+                j.eps,
+                sum,
+                out,
+                fault,
+            )?;
+            return Ok(());
+        }
         let prep = self
             .module
             .prepare_latent_sum_norm_hsum(LaunchConfig1D::new(grid, JOIN_THREADS, 0))?;

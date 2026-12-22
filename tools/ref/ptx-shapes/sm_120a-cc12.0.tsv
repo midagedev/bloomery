@@ -903,7 +903,7 @@ generate_ds41 q4k_w4a16_rm 0 0
 generate_ds41 q8_0_w8a16 0 0
 generate_ds41 swiglu_bf16_pairs 0 0
 generate_ds41 to_bf16_pairs 0 0
-# generate_mistral5 (--features mistral5,hf): bloomery-gpu-mistral5's own five entries, scanned one filter each stem (the
+# generate_mistral5 (--features mistral5,hf): bloomery-gpu-mistral5's own entries, scanned one filter each stem (the
 # bloomery-gpu entries it links are generate_ds41's rows). Measured 2026-12-18 on ptxas 13.3.73, sm_120a, JIT on the RTX 5090
 # with driver 615.71.09, each unpinned (FAIL) first, then pinned at its 0/0.
 generate_mistral5 gdp_conv_prep 0 0
@@ -911,3 +911,7 @@ generate_mistral5 gdp_delta 0 0
 generate_mistral5 latent_sum_norm 0 0
 generate_mistral5 latent_sum_norm_hsum 0 0
 generate_mistral5 wide_write_read 0 0
+# The step's lane forms of the last two stems (`wide_write_read_3x3072`, `latent_sum_norm_hsum_768`). Measured 2026-12-22 on
+# ptxas 13.3.73, sm_120a, JIT on the RTX 5090, each unpinned (FAIL) first, then pinned at its 0/0.
+generate_mistral5 latent_sum_norm_hsum_768 0 0
+generate_mistral5 wide_write_read_3x3072 0 0
