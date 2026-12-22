@@ -18,7 +18,7 @@
   <a href="#지원-모델">지원 모델</a> ·
   <a href="#설치">설치</a> ·
   <a href="#문서">문서</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.12">v0.4.12</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.13">v0.4.13</a>
 </p>
 
 ---
@@ -71,13 +71,14 @@ bloomery-serve --recommend --json
 
 ---
 
-## 현황 및 벤치마크 (0.4.12)
+## 현황 및 벤치마크 (0.4.13)
 
-**[v0.4.12](https://github.com/midagedev/bloomery/releases/tag/v0.4.12) 주요 변경:**
-- **엔진 전반 Hadamard 회전 KV 캐시 양자화 (RTX 5090):** 자가역 랜덤 FWHT(`H_128`/`H_256`/`H_512`) 기반 `--cache-type-k`/`-ctk` · `--cache-type-v`/`-ctv` (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`)를 **Glimmer 1.5**, **Flint / K-EXAONE**, **Ergo**, **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash**, **Qwen3 / 3.5 / 3.6 / 3.8 / Qwen4**(QSA 희소 어텐션·MTP38·`--cache-ram` 포함)로 확장했습니다. RTX 5090 실측 기준 `Qwen4-35B-A3B` 4×256K(1M) KV가 `20.80 → 8.05 GB`(`q8_0/hq4`, **374.6–397.6 tok/s**), `5.37 GB`(`hq4`, **−74.2 %**), `4.03 GB`(`hq3`, **−80.6 %**)로 줄었고, `GLM-5.3-Flash` 128K는 **GPU 전문가 +71–78개 추가 상주**로 `f16`(25.6–26.5) 대비 **`hq4_1`/`hq3` 26.6–28.2 tok/s**, `DeepSeek-V4.1-Flash`는 `hq4` **40.8 / 53.9 tok/s** · `hq3` 프리필 **508.7 tok/s**(전 모델 4/4 정확 리콜, [상세 표](docs/numbers.md#hadamard-rotated-kv-cache-quantization-rtx-5090-32-gb))를 기록했습니다.
-- **전 CUDA 시트 멀티 슬롯 동시 서빙 & 온디맨드 비전 오프로딩:** 상주 멀티 슬롯(`--parallel N|auto`, `--slot-ctx S`)을 **Muse Glimmer 1.5**, **Nemotron / Cascade-3**, **Mistral 5**, **Inkling 2**, **Ergo**, **Solar-Open2**, **Muse Spark**, **Ernie 5.5**, **Kimi K3**, **Raon 1**까지 확장해 19개 전체 CUDA 시트에서 지원하며, 비전 타워 자동 온디맨드 오프로딩(`--vision-offload auto|gpu|cpu`)을 추가했습니다.
-- **코딩 에이전트용 세션 캐시 해제 & 전 K/V 플로어 시트 K/V 반환 (`cache_release: 1`, `POST /cache/release`, `--kv-giveback reset`):** 생성 경로(`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/completion`, `/v1/completions`)에서 출력·토큰에 영향을 주지 않는 세션별 `"cache_key"`를 받고, 세션 종료 시 `POST /cache/release`로 공유 프리픽스 트렁크 1개를 보존하면서 해당 세션 상태만 회수하고 유휴 슬롯을 `--kv-giveback reset` 경로로 초기화(바쁜 슬롯은 대기 없이 지연 해제)하며 `/metrics`에 해제 카운터를 기록합니다. `--kv-giveback reset`(기본값 `off`)을 5개 전체 K/V 플로어 CUDA 시트(`inkling2`, `qwen38`, `ds41`, `kimik3`, `hy4`)로 확장해 리셋 시 `--kv-floor` 초과 K/V 페이지를 해제하고 CPU로 강등됐던 GPU 전문가를 다시 적재합니다([`docs/serving.md`](docs/serving.md#6-the-prompt-cache-and-named-caches)). 또한 Muse Glimmer / Muse Spark 스트리밍 툴콜 파서(`MuseScan`)의 HTTP 500 파싱 오류를 수정했습니다.
-- **Inkling 2 Mini 분할 상주·MXFP8 호스트 커널 & Qwen4-35B-A3B `Q5_0` PLE / K-양자화 shared down ([@arkady-emelyanov](https://github.com/arkady-emelyanov) PR #1407, #1409):** AVX2 `qdot::mxfp8` 호스트 커널(실측 `tile_units` 반영), Inkling 2 Mini 루프 트렁크 상주 배치, `Qwen4-35B-A3B` `Q5_0` PLE 및 K-양자화 shared down 로드를 병합·보강했습니다.
+**[v0.4.13](https://github.com/midagedev/bloomery/releases/tag/v0.4.13) 주요 변경** (RTX 5090, 600 W. 따로 적지 않은 전후 비교는 같은 조건에서 연달아 잰 값입니다):
+- **Qwen4-35B-A3B: DFlash 2 드래프트가 학습 때와 같은 입력을 읽습니다.** 지금까지는 다른 값을 받고 있었습니다. 구조화된 텍스트가 **237.7 → 687.7 tok/s**, 대화가 292.4 → 366.7, 산문이 250.5 → 314.5로 빨라졌습니다. DFlash 2는 별도 파일을 `BLOOMERY_DRAFT`로 지정해야 하며, 기본 드래프트는 그대로 파일에 든 MTP입니다. NVFP4 폴더의 새 4K 프롬프트는 테이블을 여러 CPU로 나눠 읽어 **366 → 256 ms**로 줄었습니다.
+- **Mistral 5 Nano의 생성이 빨라졌습니다.** 스텝에서 가장 비싼 커널 두 개를 다시 썼고(126.8 → 164.4 tok/s), GDP 행렬을 MXFP8로 읽습니다(커널을 다시 쓰기 전에 잰 값으로 108.6 → 127.3 tok/s, 평균 KLD 0.003). 드래프트 검증도 미리 짜 둔 GPU 그래프로 돌려, `BLOOMERY_DRAFT=mtp`에서 구조화된 텍스트가 180.6 → **223.4 tok/s**가 됐습니다.
+- **Muse Glimmer 1.5 `NVFP4`: `BLOOMERY_PROJ_ACT=fp4`로 긴 프롬프트가 20–37 % 빨라집니다**(4,096토큰: 3,388 → **4,401 tok/s**). 프롬프트 계산을 더 거칠게 반올림하므로 기본값은 꺼짐입니다([`docs/serving.md`](docs/serving.md)).
+- **DeepSeek-V4.1-Flash의 16K 프롬프트가 5.8 % 빨라졌습니다**(482.7 → 510.6 tok/s).
+- **K-EXAONE이 파일에 든 MTP 층으로 기본 드래프트합니다**(`BLOOMERY_DRAFT=off`로 끔). Docker 이미지는 RTX 50 카드에서 RTX 50용 빌드를 고릅니다.
 
 ### 대표 벤치마크
 
@@ -135,7 +136,7 @@ bloomery-quantize --help   # docs/quantize.md 참고
 
 ## 설치
 
-미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.12](https://github.com/midagedev/bloomery/releases/tag/v0.4.12))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.13](https://github.com/midagedev/bloomery/releases/tag/v0.4.13))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 | 가이드 |
 |---|---|---|---|
@@ -148,12 +149,12 @@ bloomery-quantize --help   # docs/quantize.md 참고
 <summary><b>Docker, 타르볼, Homebrew, Windows PowerShell 설치 명령어</b></summary>
 
 ```sh
-# Docker (Linux x86-64: v0.4.12 다음 이미지부터 시작할 때 RTX 50은 sm_120a, 그 밖은 sm_86을 고름. DGX Spark arm64. NVIDIA Container Toolkit 필요)
+# Docker (Linux x86-64: v0.4.13 이미지부터 시작할 때 RTX 50은 sm_120a, 그 밖은 sm_86을 고름. DGX Spark arm64. NVIDIA Container Toolkit 필요)
 docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 권장)
-tar -xzf bloomery-0.4.12-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.12-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.13-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.13-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 

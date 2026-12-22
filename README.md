@@ -18,7 +18,7 @@
   <a href="#models">Models</a> ·
   <a href="#install">Install</a> ·
   <a href="#docs">Docs</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.12">v0.4.12</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.13">v0.4.13</a>
 </p>
 
 ---
@@ -71,13 +71,14 @@ bloomery-serve --recommend --json
 
 ---
 
-## Status (0.4.12)
+## Status (0.4.13)
 
-**What's new in [v0.4.12](https://github.com/midagedev/bloomery/releases/tag/v0.4.12):**
-- **Engine-wide Hadamard-rotated KV cache quantization (RTX 5090):** Self-inverse randomized FWHT (`H_128`/`H_256`/`H_512`) + `--cache-type-k`/`-ctk` & `--cache-type-v`/`-ctv` (`f16`, `q8_0`, `hq4_1`, `hq4`, `hq3`) across **Glimmer 1.5**, **Flint / K-EXAONE**, **Ergo**, **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash**, and **Qwen3 / 3.5 / 3.6 / 3.8 / Qwen4** (including QSA sparse + MTP38 + `--cache-ram`). On RTX 5090: `Qwen4-35B-A3B` 4×256K (1M) KV drops `20.80 → 8.05 GB` (`q8_0/hq4`, **374.6–397.6 tok/s**), `5.37 GB` (`hq4`, **−74.2 %**), `4.03 GB` (`hq3`, **−80.6 %**); `GLM-5.3-Flash` 128K gains **+71–78 GPU experts** (`25.6–26.5 → 26.6–28.2 tok/s` `hq4_1`/`hq3`); `DeepSeek-V4.1-Flash` holds **40.8 / 53.9 tok/s** (`hq4`) and **508.7 tok/s** prefill (`hq3`), all 4/4 exact recall ([details](docs/numbers.md#hadamard-rotated-kv-cache-quantization-rtx-5090-32-gb)).
-- **Multi-slot concurrency across every CUDA seat & on-demand vision offloading:** Resident multi-slot serving (`--parallel N|auto`, `--slot-ctx S`) now spans all 19 CUDA seats — adding **Muse Glimmer 1.5**, **Nemotron / Cascade-3**, **Mistral 5**, **Inkling 2**, **Ergo**, **Solar-Open2**, **Muse Spark**, **Ernie 5.5**, **Kimi K3**, and **Raon 1** — alongside automatic on-demand vision-tower offloading (`--vision-offload auto|gpu|cpu`).
-- **Session cache release & K/V give-back across every K/V-floored seat (`cache_release: 1`, `POST /cache/release`, `--kv-giveback reset`):** Generation routes (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/completion`, `/v1/completions`) accept a per-session `"cache_key"` without altering prompt tokens or outputs; `POST /cache/release` drops that session's prompt-cache states (keeping one unclaimed shared-prefix trunk), erases its idle slots through `--kv-giveback reset`, defers busy slots without blocking, and exports Prometheus release counters on `/metrics`. (`--kv-giveback reset`, `off` by default) is now attached to all five K/V-floored CUDA seats (`inkling2`, `qwen38`, `ds41`, `kimik3`, `hy4`), unmapping K/V pages past `--kv-floor` and restoring demoted GPU experts on reset ([`docs/serving.md`](docs/serving.md#6-the-prompt-cache-and-named-caches)). Also fixes Muse Glimmer / Muse Spark streaming tool-call parsing (`MuseScan` waits for `<atem:invoke name="…">` and normalizes doubled `NAME.NAME` invokes).
-- **Inkling 2 Mini split residency & MXFP8 host kernels + Qwen4-35B-A3B `Q5_0` PLE / K-quant shared down (PR #1407, PR #1409 by [@arkady-emelyanov](https://github.com/arkady-emelyanov)):** AVX2 `qdot::mxfp8` host kernels (measured `tile_units`), looped-trunk residency placement for Inkling 2 Mini, and `Q5_0` PLE / K-quant shared-down loading for `Qwen4-35B-A3B`.
+**What's new in [v0.4.13](https://github.com/midagedev/bloomery/releases/tag/v0.4.13)** (RTX 5090, 600 W; every pair from one lease unless it says otherwise):
+- **Qwen4-35B-A3B: the DFlash 2 draft reads the rows it was trained on.** It was fed the wrong ones. Structured text goes from **237.7 to 687.7 tok/s**, conversation from 292.4 to 366.7, prose from 250.5 to 314.5. The in-file MTP draft stays the default: DFlash 2 needs its own file (`BLOOMERY_DRAFT`). A new 4K prompt on the NVFP4 folder takes **256 ms instead of 366 ms**, because its table rows are now read over more than one CPU.
+- **Mistral 5 Nano decodes faster.** The step's two most expensive kernels were rewritten (126.8 → 164.4 tok/s), and the GDP projections are read as MXFP8 (108.6 → 127.3 tok/s, measured before that rewrite; mean KLD 0.003). A draft's verify is now a captured graph: with `BLOOMERY_DRAFT=mtp`, structured text goes from 180.6 to **223.4 tok/s**.
+- **Muse Glimmer 1.5 `NVFP4`: `BLOOMERY_PROJ_ACT=fp4` makes long prompts 20–37 % faster** (4,096 ids: 3,388 → **4,401 tok/s**). It rounds the prompt's rows more coarsely, so it is off by default ([`docs/serving.md`](docs/serving.md)).
+- **DeepSeek-V4.1-Flash reads a 16K prompt 5.8 % faster** (482.7 → 510.6 tok/s).
+- **K-EXAONE drafts with its MTP layer by default** (`BLOOMERY_DRAFT=off` turns it off), and the Docker image picks the RTX 50 build on RTX 50 cards.
 
 ### Headline Benchmarks
 
@@ -135,7 +136,7 @@ bloomery-quantize --help   # see docs/quantize.md
 
 ## Install
 
-Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.12](https://github.com/midagedev/bloomery/releases/tag/v0.4.12)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.13](https://github.com/midagedev/bloomery/releases/tag/v0.4.13)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended | Guide |
 |---|---|---|---|
@@ -148,12 +149,12 @@ Prebuilt archives are on the [releases page](https://github.com/midagedev/bloome
 <summary><b>Docker, tarball, Homebrew, and Windows PowerShell commands</b></summary>
 
 ```sh
-# Docker (Linux x86-64: images after v0.4.12 pick sm_120a on RTX 50 and sm_86 elsewhere at start; DGX Spark arm64; requires NVIDIA Container Toolkit)
+# Docker (Linux x86-64: images from v0.4.13 pick sm_120a on RTX 50 and sm_86 elsewhere at start; DGX Spark arm64; requires NVIDIA Container Toolkit)
 docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (RTX 50 / Blackwell users should pick the sm120a archive)
-tar -xzf bloomery-0.4.12-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.12-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.13-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.13-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
