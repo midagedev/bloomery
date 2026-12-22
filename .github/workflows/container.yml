@@ -1,8 +1,9 @@
 # Images the release: on a v* tag push (or a manual run naming one), waits for and downloads that
 # release's own tarball and .sha256 and builds tools/release/Dockerfile around them,
 # so the image's bytes are the release's bytes, checked: linux/amd64 from the x86-64
-# archive, and linux/arm64 from the GB10 archive when the release carries one. The first
-# publish creates the package private; make it public once in its package settings.
+# sm_86 archive and, when the release carries one, the sm_120a archive, and linux/arm64 from
+# the GB10 archive when the release carries one. The first publish creates the package
+# private; make it public once in its package settings.
 name: Docker image
 
 on:
@@ -82,8 +83,28 @@ jobs:
               exit 1
               ;;
           esac
+          # The sm_120a archive is uploaded before the x86-64 .sha256 too (publish.sh); a release without it
+          # (--no-sm120a) images the sm_86 archive alone, and only a 404 means so.
+          sha_sm120a=
+          code=$(curl -sSL -o rel-sm120a.sha256 -w '%{http_code}' \
+            "$base/bloomery-${v}-linux-x86_64-cuda-sm120a.tar.gz.sha256") \
+            || { echo "cannot fetch the sm_120a archive's .sha256" >&2; exit 1; }
+          case "$code" in
+            200)
+              sha_sm120a=$(awk '{print $1}' rel-sm120a.sha256)
+              [ "${#sha_sm120a}" = 64 ] || { echo "no digest in the sm_120a archive's .sha256" >&2; exit 1; }
+              ;;
+            404)
+              echo "::notice::release ${tag} carries no sm_120a archive; the linux/amd64 image runs sm_86 on every card"
+              ;;
+            *)
+              echo "the sm_120a archive's .sha256 returned HTTP $code" >&2
+              exit 1
+              ;;
+          esac
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "sha256_sm120a=$sha_sm120a" >> "$GITHUB_OUTPUT"
           echo "sha256_arm64=$sha_arm64" >> "$GITHUB_OUTPUT"
           echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
           echo "tags=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${v},${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest" >> "$GITHUB_OUTPUT"
@@ -98,6 +119,7 @@ jobs:
           build-args: |
             VERSION=${{ steps.rel.outputs.version }}
             SHA256=${{ steps.rel.outputs.sha256 }}
+            SHA256_SM120A=${{ steps.rel.outputs.sha256_sm120a }}
             SHA256_ARM64=${{ steps.rel.outputs.sha256_arm64 }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

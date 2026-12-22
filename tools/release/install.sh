@@ -13,18 +13,22 @@
 # Mac. Everything the download needs is checked against the release's own
 # sha256 before anything is extracted over. --self-test checks the archive
 # choice on stub uname and nvidia-smi output (tools/check-recipes.sh runs it).
+# --platform prints the archive this machine takes and installs nothing: the
+# server image's start asks it which of its two builds to run.
 set -eu
 
 REPO=midagedev/bloomery
 VERSION=${VERSION:-}
 PREFIX=${PREFIX:-"$HOME/.local"}
 SELF_TEST=
+PLATFORM_ONLY=
 while [ $# -gt 0 ]; do
     case "$1" in
         --version) VERSION=$2; shift 2 ;;
         --prefix) PREFIX=$2; shift 2 ;;
         --self-test) SELF_TEST=1; shift ;;
-        *) echo "install.sh: unknown argument $1 (takes --version V, --prefix DIR)" >&2; exit 64 ;;
+        --platform) PLATFORM_ONLY=1; shift ;;
+        *) echo "install.sh: unknown argument $1 (takes --version V, --prefix DIR, --platform)" >&2; exit 64 ;;
     esac
 done
 
@@ -110,6 +114,13 @@ self_test() {
             "0:0:$4"|"1:1:$4"*) ;;
             *) echo "install.sh self-test: $1-$2 ($3): rc $rc '$got', want rc $want_rc '$4'" >&2; fails=$((fails + 1)) ;;
         esac
+        # --platform is that answer and nothing else: the server image's start reads it.
+        flag_rc=0
+        flag=$(PATH="$d/bin" /bin/sh "$0" --platform 2>&1) || flag_rc=$?
+        if [ "$flag_rc:$flag" != "$rc:$got" ]; then
+            echo "install.sh self-test: $1-$2 ($3): --platform rc $flag_rc '$flag', platform rc $rc '$got'" >&2
+            fails=$((fails + 1))
+        fi
     }
     expect Linux x86_64 8.6 linux-x86_64-cuda-sm86
     expect Linux x86_64 none linux-x86_64-cuda-sm86
@@ -159,6 +170,11 @@ self_test() {
 }
 if [ -n "$SELF_TEST" ]; then
     self_test
+    exit $?
+fi
+
+if [ -n "$PLATFORM_ONLY" ]; then
+    platform
     exit $?
 fi
 

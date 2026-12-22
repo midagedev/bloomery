@@ -1182,8 +1182,8 @@ tap_bump
 # 6. the lead's remainder
 echo "publish.sh: left to the lead:"
 [ -n "$GB10_SHA" ] || echo "  - no GB10 archive in this release: BLOOMERY_GB10_BOX names the GB10 that built it and BLOOMERY_GB10_REMOTE its directory"
-[ -n "$BW_SHA" ] || echo "  - no sm_120a archive in this release (--no-sm120a): the installer takes the sm_86 archive on an RTX 50 series card"
-[ -z "$BW_SHA" ] || echo "  - the sm_120a archive is install.sh's pick on a machine whose every GPU is compute capability 12.0 (sha256 $BW_SHA); Homebrew and the ghcr image stay on the sm_86 archive"
+[ -n "$BW_SHA" ] || echo "  - no sm_120a archive in this release (--no-sm120a): the installer takes the sm_86 archive on an RTX 50 series card, and the ghcr image carries sm_86 alone"
+[ -z "$BW_SHA" ] || echo "  - the sm_120a archive is install.sh's pick on a machine whose every GPU is compute capability 12.0 (sha256 $BW_SHA); the ghcr image carries it beside sm_86 and picks by the same rule; Homebrew stays on the sm_86 archive"
 echo "  - the next version on main (the tarballs built there before the next ask are that release's): tools/release/publish.sh --bump-next $VERSION, then the commit it prints"
 echo "  - release notes: gh release edit $TAG --repo $REPO --notes-file $NOTES (step 2c wrote its \"Support matrix\" link; add the rest)"
 echo "  - the ghcr image builds itself from the tag push (.github/workflows/container.yml); watch:"

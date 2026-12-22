@@ -148,7 +148,7 @@ Prebuilt archives are on the [releases page](https://github.com/midagedev/bloome
 <summary><b>Docker, tarball, Homebrew, and Windows PowerShell commands</b></summary>
 
 ```sh
-# Docker (Linux x86-64 sm_86 & DGX Spark arm64; requires NVIDIA Container Toolkit)
+# Docker (Linux x86-64: images after v0.4.12 pick sm_120a on RTX 50 and sm_86 elsewhere at start; DGX Spark arm64; requires NVIDIA Container Toolkit)
 docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 

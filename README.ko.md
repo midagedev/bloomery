@@ -148,7 +148,7 @@ bloomery-quantize --help   # docs/quantize.md 참고
 <summary><b>Docker, 타르볼, Homebrew, Windows PowerShell 설치 명령어</b></summary>
 
 ```sh
-# Docker (Linux x86-64 sm_86 및 DGX Spark arm64; NVIDIA Container Toolkit 필요)
+# Docker (Linux x86-64: v0.4.12 다음 이미지부터 시작할 때 RTX 50은 sm_120a, 그 밖은 sm_86을 고름. DGX Spark arm64. NVIDIA Container Toolkit 필요)
 docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
