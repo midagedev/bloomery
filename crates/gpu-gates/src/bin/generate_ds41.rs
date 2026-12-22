@@ -364,6 +364,10 @@ mod gen_slots;
 #[path = "shared/state_back.rs"]
 mod state_back;
 
+#[cfg(feature = "deepseek41")]
+#[path = "shared/score_walk.rs"]
+mod score_walk;
+
 #[cfg(all(feature = "deepseek41", feature = "checkpoint"))]
 #[path = "shared/ds41_rank.rs"]
 mod ds41_rank;
@@ -425,7 +429,7 @@ mod drive {
 
     use crate::draft::{Draft, open_dspark};
     use crate::state_back::StateBack;
-    use crate::{dspark, finite, gen_slots, place, split};
+    use crate::{dspark, finite, gen_slots, place, score_walk, split};
 
     /// The usage line: the prompt flags with the shared diagnosis flags
     /// (`Diag::USAGE`), or an `--arm` list.
@@ -534,6 +538,13 @@ mod drive {
         diag: Diag,
         /// Whether this run is the one `--dump-table` reads.
         dump_now: bool,
+        /// `--score-docs`, `--score-out`, `--score-path` and `--score-top`: the quality tool's token set, walked
+        /// after the load in place of the arms (`score_walk`): one plain step a token, or the prompt by the prompt
+        /// pass and then steps (`warm`).
+        score_docs: Option<std::path::PathBuf>,
+        score_out: Option<std::path::PathBuf>,
+        score_warm: bool,
+        score_top: usize,
     }
 
     fn parse_args(levers: &Levers) -> Result<(Args, PlaceWhy), GateError> {
@@ -555,6 +566,10 @@ mod drive {
             seat_dspark: false,
             diag: Diag::default(),
             dump_now: false,
+            score_docs: None,
+            score_out: None,
+            score_warm: false,
+            score_top: 1024,
         };
         let (mut row, mut ids) = (None, None);
         let mut place_flag = None;
@@ -600,6 +615,20 @@ mod drive {
                     );
                 }
                 "--depth" => a.depth = Some(v.parse()?),
+                "--score-docs" => a.score_docs = Some(v.into()),
+                "--score-out" => a.score_out = Some(v.into()),
+                "--score-path" => {
+                    a.score_warm = match v.as_str() {
+                        "decode" => false,
+                        "warm" => true,
+                        other => {
+                            return Err(
+                                format!("--score-path is decode or warm, got {other:?}").into()
+                            );
+                        }
+                    }
+                }
+                "--score-top" => a.score_top = v.parse()?,
                 "--arm" => a.arms.push(ArmSpec::parse(&v)?),
                 "-n" => a.n_gen = v.parse()?,
                 "--ctx" => a.ctx = v.parse()?,
@@ -647,6 +676,18 @@ mod drive {
         }
         a.diag.finish(a.n_gen, &ref_model_path()?)?;
         check_counts(&a)?;
+        if a.score_docs.is_some() {
+            if a.score_out.is_none() {
+                return Err("--score-docs needs --score-out".into());
+            }
+            if a.timed || a.plan || a.logits || !a.arms.is_empty() || levers.gen_slots() > 1 {
+                return Err(
+                    "--score-docs walks plain steps of one sequence: no --time, --plan, --logits, \
+                     --arm or BLOOMERY_GEN_SLOTS"
+                        .into(),
+                );
+            }
+        }
         for arm in &a.arms {
             check_counts(&a.for_arm(arm))?;
         }
@@ -855,6 +896,9 @@ mod drive {
         let (a, placed) = parse_args(&levers)?;
         placed.record().print();
         let draft = Draft::from_levers(&levers)?;
+        if a.score_docs.is_some() && draft != Draft::Off {
+            return Err("--score-docs walks the plain step: BLOOMERY_DRAFT=off".into());
+        }
         let width = WidthMode::of(levers.mtp_width())?;
         if draft == Draft::Off && levers.mtp_width().is_some() {
             return Err(
@@ -1086,6 +1130,9 @@ mod drive {
         // the batch's buffers made before it, so the timed feed allocates
         // nothing.
         let mut s = loaded.ready(&mut log)?;
+        if let (Some(docs), Some(out)) = (&a.score_docs, &a.score_out) {
+            return score_model(s.model_mut(), docs, out, a.score_top, &path, a.score_warm);
+        }
         if let (Some(t), Some(p)) = (&table, &a.diag.card_table) {
             card_table(&residence(&s)?.table()?, t, p)?.print();
         }
@@ -1265,6 +1312,42 @@ mod drive {
         }
         print_nvtier(&s)?;
         done
+    }
+
+    /// The quality tool's walk over the loaded model, in place of the arms.
+    fn score_model(
+        m: &mut Deepseek41Model,
+        docs: &Path,
+        out: &Path,
+        top: usize,
+        model: &Path,
+        warm: bool,
+    ) -> Result<(), GateError> {
+        let docs = score_walk::read_docs(docs)?;
+        let vocab = m.n_vocab()?;
+        if let Some(bad) = docs
+            .iter()
+            .flat_map(|d| &d.ids)
+            .find(|&&id| id as usize >= vocab)
+        {
+            return Err(format!("--score-docs: id {bad} is past the vocabulary of {vocab}").into());
+        }
+        let walk = if warm { "warm" } else { "decode" };
+        let head = format!(
+            "arch=deepseek41 model={} vocab={vocab} path={walk}",
+            model.display()
+        );
+        println!("score: {head}");
+        let mut dump = score_walk::Dump::open(out, &head, top, &docs)?;
+        if warm {
+            score_walk::walk_warm(m, &docs, &mut dump, |m, ids| {
+                Ok(app::Prompt::prompt(m, ids)?)
+            })?;
+        } else {
+            score_walk::walk_decode(m, &docs, &mut dump)?;
+        }
+        println!("score: {} documents in {}", docs.len(), out.display());
+        Ok(())
     }
 
     /// `BLOOMERY_WARM_PROFILE` read at the load's end, before the first

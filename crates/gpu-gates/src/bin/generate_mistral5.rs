@@ -122,6 +122,10 @@ mod mistral5_mtp;
 mod mistral5_levers;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/score_walk.rs"]
+mod score_walk;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
     bloomery_gpu_gates::exit_with("generate_mistral5", run())
 }
@@ -180,6 +184,10 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         "--write-draft",
         "--draft-mtp",
         "--draft-file",
+        "--score-docs",
+        "--score-out",
+        "--score-path",
+        "--score-top",
     ];
     let bare = [
         "--plan",
@@ -246,7 +254,14 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     }
     let named_file = flag_value(&args, "--draft-file")?;
     // Unset `BLOOMERY_DRAFT` drafts where the model holds a next-token block, and yields to what reads plain steps.
+    let score_docs = flag_value(&args, "--score-docs")?
+        .map(|f| score_walk::read_docs(Path::new(&f)))
+        .transpose()?;
+    if score_docs.is_some() && asks {
+        return Err("--score-docs walks plain steps: no --draft-mtp or BLOOMERY_DRAFT=mtp".into());
+    }
     let probing = host_cut.is_some()
+        || score_docs.is_some()
         || draft_check.is_some()
         || plan_only
         || !placed
@@ -386,6 +401,13 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         flag_value(&args, "--tokens-file")?,
         flag_value(&args, "--synthetic")?,
     ) {
+        // A score run's prompt is its longest document: the context's size, run nowhere.
+        (None, None, None) if score_docs.is_some() => score_docs
+            .iter()
+            .flatten()
+            .map(|d| d.ids.clone())
+            .max_by_key(Vec::len)
+            .unwrap_or_default(),
         (Some(ids), None, None) => ids.split(',').map(str::parse).collect::<Result<_, _>>()?,
         (None, Some(f), None) => std::fs::read_to_string(&f)
             .map_err(|e| format!("--tokens-file {f}: {e}"))?
@@ -414,6 +436,27 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         )
         .into());
     }
+    if let Some(bad) = score_docs
+        .iter()
+        .flatten()
+        .flat_map(|d| &d.ids)
+        .find(|&&id| u64::from(id) >= vocab)
+    {
+        return Err(format!("--score-docs: id {bad} is past the vocabulary of {vocab}").into());
+    }
+    // The head's and the first GDP block's stored types, the words a score run's header carries.
+    let first = |found: &dyn Fn(&str) -> bool| {
+        header
+            .iter_tensors()
+            .map(|(_, t)| t)
+            .find(|t| found(&t.name))
+            .map_or_else(|| "none".to_owned(), |t| format!("{}:{:?}", t.name, t.ty))
+    };
+    let weight_words = format!(
+        "{},{}",
+        first(&|n| n == model::arch::mistral5::names::output()),
+        first(&|n| n.ends_with(model::arch::mistral5::names::GDP_Q))
+    );
     let folder: bloomery_gpu::folder::Model = match source {
         Some(source) => Folder::new(header, source).into(),
         None => header.into(),
@@ -500,6 +543,42 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     }
     let nodes = m.capture_step()?;
     println!("step graph: {nodes} nodes (every launch and copy of one decode token)");
+    if let Some(docs) = &score_docs {
+        let out = flag_value(&args, "--score-out")?.ok_or("--score-docs needs --score-out")?;
+        let top = flag_value(&args, "--score-top")?.map_or(Ok(1024), |s| s.parse::<usize>())?;
+        let walk = flag_value(&args, "--score-path")?.unwrap_or_else(|| "decode".into());
+        let cards = format!("{:?}", m.body(WHAT)?.card_experts()).replace(' ', "");
+        let head = format!(
+            "arch=mistral5 model={path} vocab={vocab} path={walk} weights={weight_words} \
+             card_experts={cards}"
+        );
+        println!("score: {head}");
+        let mut dump = score_walk::Dump::open(Path::new(&out), &head, top, docs)?;
+        match walk.as_str() {
+            "decode" => score_walk::walk_decode(&mut m, docs, &mut dump)?,
+            "prompt" => score_prompt(&mut m, hp.rms_eps, docs, &mut dump)?,
+            "warm" => {
+                score_walk::walk_warm(&mut m, docs, &mut dump, |m, ids| Ok(Body::prompt(m, ids)?))?
+            }
+            other => {
+                return Err(
+                    format!("--score-path is decode, prompt or warm, got {other:?}").into(),
+                );
+            }
+        }
+        let end = format!("{:?}", m.body(WHAT)?.card_experts()).replace(' ', "");
+        if end != cards {
+            return Err(format!(
+                "--score-docs: the card experts changed during the run, {cards} at the start and {end} at the end"
+            )
+            .into());
+        }
+        println!(
+            "score: {} documents in {out}, card_experts={end} at both ends",
+            docs.len()
+        );
+        return Ok(());
+    }
     println!("prompt {} ids", prompt.len());
     let t = Instant::now();
     let mut ids = vec![Body::prompt(&mut m, &prompt)?];
@@ -610,6 +689,93 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     }
     if let (Some(k), true) = (draft_mtp, mtp_check) {
         mtp_check_run(&mut m, &prompt, ids.len(), k)?;
+    }
+    Ok(())
+}
+
+/// The prompt walk of a score run: each document as prompt passes from a reset (more than eight rows, so the wide
+/// products; one pass for a document within the pass's rows), each pass's readout rows through a head of eight rows at a
+/// time, the last window overlapping so that each position is written once.
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn score_prompt(
+    m: &mut bloomery_gpu::GpuModel<bloomery_gpu_mistral5::body::Body>,
+    eps: f32,
+    docs: &[score_walk::Doc],
+    dump: &mut score_walk::Dump,
+) -> Result<(), bloomery_gpu_gates::GateError> {
+    use bloomery_gpu::head::{Head, HeadNorm};
+    use bloomery_gpu::{Pitched, dtod_2d};
+    use bloomery_gpu_mistral5::body::Body;
+    const WHAT: &str = "generate_mistral5 --score-path prompt";
+    const M: usize = 8;
+    let n_vocab = m.n_vocab()?;
+    let mut row = vec![0f32; n_vocab];
+    let mut head: Option<Head> = None;
+    let mut progress = score_walk::Progress::new(docs, dump.done);
+    for (k, d) in docs.iter().enumerate().skip(dump.done) {
+        let n = d.ids.len();
+        let cap = m.body(WHAT)?.cap();
+        // A pass shortened by one readout of M rows still holds one: `take - M` below.
+        if cap <= 2 * M {
+            return Err(format!(
+                "{WHAT}: passes of {cap} rows: a pass holds at least {} (two readouts of {M})",
+                2 * M + 1
+            )
+            .into());
+        }
+        if n <= M {
+            return Err(format!(
+                "{WHAT}: a document of {n} ids: a document holds at least {}",
+                M + 1
+            )
+            .into());
+        }
+        m.reset()?;
+        dump.seq(k, &d.ids)?;
+        // A document past the pass's rows goes in as passes over the held state, none under M + 1 ids.
+        let mut base = 0;
+        while base < n {
+            let mut take = (n - base).min(cap);
+            if (1..=M).contains(&(n - base - take)) {
+                take -= M;
+            }
+            Body::prompt(m, &d.ids[base..base + take])?;
+            let (gpu, w, body) = m.body_parts(WHAT)?;
+            let head = match &mut head {
+                Some(h) => h,
+                slot => slot.insert(Head::with_norm(gpu, w, eps, M, HeadNorm::Mixed)?),
+            };
+            let dim = body.n_embd();
+            let mut written = 0;
+            while written < take {
+                let at = written.min(take - M);
+                dtod_2d(
+                    gpu.stream(),
+                    (body.program().taps().readout, at * dim * 4),
+                    (head.input_mut(), 0),
+                    Pitched {
+                        width: dim * 4,
+                        rows: M,
+                        dev_pitch: dim * 4,
+                        host_pitch: dim * 4,
+                    },
+                )?;
+                head.enqueue(gpu, w)?;
+                head.tokens(gpu)?;
+                let logits = head.logits_to_host(gpu)?;
+                for r in written - at..M {
+                    for (v, out) in row.iter_mut().enumerate() {
+                        *out = logits[v * M + r];
+                    }
+                    let pos = base + at + r;
+                    dump.row(k, pos, &row, d.ids.get(pos + 1).copied())?;
+                }
+                written = at + M;
+            }
+            base += take;
+        }
+        dump.close_seq()?;
+        progress.doc("prompt", k, docs);
     }
     Ok(())
 }

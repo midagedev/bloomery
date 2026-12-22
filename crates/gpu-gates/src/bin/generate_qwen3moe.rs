@@ -459,11 +459,16 @@ mod xstream_rule;
 mod route_trace38;
 
 #[cfg(feature = "gpu")]
+#[path = "shared/score_walk.rs"]
+mod score_walk;
+
+#[cfg(feature = "gpu")]
 mod cli {
     use super::gen_slots;
     use super::q3place::{self, PlaceQ3};
     use super::q38place;
     use super::route_trace38::{self, TraceRun, experts_name};
+    use super::score_walk;
     use super::taps;
     use super::xstream_rule::{Stage, plans_ring, xstream_rule};
     use app::arch::qwen3moe::Q38Cfg;
@@ -559,12 +564,16 @@ mod cli {
             "--prompt-len",
             "--pass-rows",
             "--dump-taps",
+            "--score-docs",
+            "--score-out",
+            "--score-path",
+            "--score-top",
         ],
         diag: false,
     };
 
     /// The flags whose next argument is data, even when it names a flag.
-    const VALUE_FLAGS: [&str; 16] = [
+    const VALUE_FLAGS: [&str; 20] = [
         "--prompt",
         "--tokens",
         "--seed-depth",
@@ -581,6 +590,10 @@ mod cli {
         "--tokens-file",
         "--seqs",
         "--prompt-len",
+        "--score-docs",
+        "--score-out",
+        "--score-path",
+        "--score-top",
     ];
 
     /// The option words in order, with each value consumed exactly once.
@@ -624,6 +637,17 @@ mod cli {
                 .into_iter()
                 .filter(|name| self.has(name))
                 .count();
+            // `--score-docs` walks the documents of its file; no other source names them.
+            if self.has("--score-docs") {
+                if sources != 0 {
+                    return Err(
+                        "--score-docs walks its own documents: give none of --prompt, \
+                         --tokens, --seed-depth, --arm"
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
             if sources != 1 {
                 return Err("give exactly one of --prompt, --tokens, --seed-depth, --arm".into());
             }
@@ -1726,8 +1750,19 @@ mod cli {
         }
     }
 
+    /// `--score-docs`: the quality tool's token set, walked in place of the arms (`score_walk`).
+    struct Score {
+        docs: PathBuf,
+        out: PathBuf,
+        top: usize,
+        model: String,
+        /// `--score-path warm`: each document's prompt by the prompt pass, then steps.
+        warm: bool,
+    }
+
     /// What every arm of the run shares.
     struct Run {
+        score: Option<Score>,
         timed: bool,
         warm: usize,
         mode: StepMode,
@@ -1978,6 +2013,8 @@ mod cli {
                 (Some(t), _, _) => tok.as_ref().ok_or("no tokenizer")?.encode(t, true, false),
                 (_, Some(s), _) => ids_of(s)?,
                 (_, _, Some(_)) => vec![0],
+                // A placeholder: `score_model` returns before any arm is run.
+                _ if options.has("--score-docs") => vec![0],
                 _ => unreachable!("one source by the check above"),
             };
             vec![Arm { ids, n_gen }]
@@ -2298,7 +2335,36 @@ mod cli {
         if !listed {
             println!("prompt_ids {:?}", arms[0].ids);
         }
+        let score = match options.flag("--score-docs") {
+            Some(docs) => {
+                if draft != Draft38::Off || slots > 1 || timed {
+                    return Err(
+                        "--score-docs walks plain steps of one slot: BLOOMERY_DRAFT=off, no --time \
+                         and no BLOOMERY_GEN_SLOTS"
+                            .into(),
+                    );
+                }
+                Some(Score {
+                    docs: PathBuf::from(docs),
+                    out: options
+                        .flag("--score-out")
+                        .ok_or("--score-docs needs --score-out")?
+                        .into(),
+                    top: options.flag("--score-top").map_or(Ok(1024), str::parse)?,
+                    model: ref_model_path()?.display().to_string(),
+                    warm: match options.flag("--score-path") {
+                        None | Some("decode") => false,
+                        Some("warm") => true,
+                        Some(o) => {
+                            return Err(format!("--score-path is decode or warm, got {o:?}").into());
+                        }
+                    },
+                })
+            }
+            None => None,
+        };
         let run = Run {
+            score,
             timed,
             warm,
             mode,
@@ -3471,6 +3537,9 @@ mod cli {
         listed: bool,
         sync: bool,
     ) -> Result<(), GateError> {
+        if let Some(score) = &run.score {
+            return score_model(m, score, path);
+        }
         let mut s = Session::from_model(m, u32::try_from(run.ctx)?);
         let count = arms.len();
         let ran = s.arms(arms, |s, i, arm| {
@@ -3487,6 +3556,38 @@ mod cli {
         if let Some((dir, rows)) = B::finish_trace(s.model_mut())? {
             println!("route trace {} positions={rows} complete", dir.display());
         }
+        Ok(())
+    }
+
+    /// The quality tool's walk over the loaded model, in place of the arms.
+    fn score_model<B: Prompted>(
+        mut m: GpuModel<B>,
+        score: &Score,
+        path: B::Path,
+    ) -> Result<(), GateError> {
+        let docs = score_walk::read_docs(&score.docs)?;
+        let vocab = m.n_vocab()?;
+        if let Some(bad) = docs
+            .iter()
+            .flat_map(|d| &d.ids)
+            .find(|&&id| id as usize >= vocab)
+        {
+            return Err(format!("--score-docs: id {bad} is past the vocabulary of {vocab}").into());
+        }
+        let walk = if score.warm { "warm" } else { "decode" };
+        let head = format!(
+            "arch={} model={} vocab={vocab} path={walk}",
+            B::arch().name(),
+            score.model
+        );
+        println!("score: {head}");
+        let mut dump = score_walk::Dump::open(&score.out, &head, score.top, &docs)?;
+        if score.warm {
+            score_walk::walk_warm(&mut m, &docs, &mut dump, |m, ids| B::prefill(m, ids, path))?;
+        } else {
+            score_walk::walk_decode(&mut m, &docs, &mut dump)?;
+        }
+        println!("score: {} documents in {}", docs.len(), score.out.display());
         Ok(())
     }
 
@@ -4513,6 +4614,10 @@ mod cli {
             assert_eq!(conflict.flag("--prompt"), Some("--tokens"));
             assert_eq!(conflict.flag("--tokens"), Some("1,2"));
             assert!(conflict.check_prompt_source().is_err());
+            let score = options(&["--score-docs", "d.tsv"]);
+            score.check_prompt_source().unwrap();
+            let beside = options(&["--score-docs", "d.tsv", "--tokens", "1"]);
+            assert!(beside.check_prompt_source().is_err());
         }
 
         #[test]
