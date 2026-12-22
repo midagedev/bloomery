@@ -15,7 +15,7 @@
 # from anywhere else, and no example), and take a lock file of their own there (BLOOMERY_LEASE_LOCK).
 # Where /root/bloomery-cpu.lock exists (the box) lease_take refuses that override, so there the lock
 # tests become the check of that refusal; the real lease is the box self-test's:
-#   tools/ref/lease-hold.sh --card docs/cards/selftest-lease-hold.card -- true
+#   tools/ref/lease-hold.sh --card docs/cards/selftest-lease-hold.card --no-card -- true
 # One line per test, `ok <name>` or `FAIL <name>: <why>` followed by the output; exit 0 iff none failed.
 set -uo pipefail
 # The tests read no caller state. tools/box.sh exports the card, model, tier and arch of its call (BLOOMERY_BOX_CARD, BLOOMERY_REF_MODEL*,
@@ -473,8 +473,11 @@ gpuab 'gpu-ab refuses rounds that disagree' 2 'has BLOOMERY_AB_ROUNDS=4 and --ro
 # lease-hold.sh's own refusals, before any lease.
 hold "$T" 'lease-hold without --card' 64 'no --card' "$tmp/h2.lock" -- true
 hold "$T" 'lease-hold without a command' 64 'no command after --' "$tmp/h2.lock" --card docs/cards/exclusive.card --
+hold "$T" 'lease-hold with neither a card nor --no-card' 64 'TIMING_GPU names no card' "$tmp/h2.lock" --card docs/cards/exclusive.card -- true
+run 'lease-hold with a card and --no-card' 64 'no-card, and TIMING_GPU names' env -u BLOOMERY_LEASE_CARD TIMING_GPU=GPU-stub BLOOMERY_LEASE_LOCK="$tmp/h2.lock" \
+  "$T/tools/ref/lease-hold.sh" --card docs/cards/exclusive.card --no-card -- true
 run 'lease-hold with two cards' 64 'name two cards' env BLOOMERY_LEASE_CARD=docs/cards/hcpre-ab.card BLOOMERY_LEASE_LOCK="$tmp/h2.lock" \
-  "$T/tools/ref/lease-hold.sh" --card docs/cards/exclusive.card -- true
+  "$T/tools/ref/lease-hold.sh" --card docs/cards/exclusive.card --no-card -- true
 
 # A GPU timing runner (timing-card.sh sourced: witness_card defined) with TIMING_GPU empty is refused
 # before the card or the lease file: its record would say `none`, and tools/gpu-gate.sh would let a
@@ -491,7 +494,7 @@ if [ -e /root/bloomery-cpu.lock ]; then
     BLOOMERY_LEASE_CARD=docs/cards/selftest-lease-hold.card
   absent 'the refused override opens no lock file' "$tmp/b.lock"
   hold "$ROOT" 'lease-hold refuses BLOOMERY_LEASE_LOCK on the box' 64 'refused: BLOOMERY_LEASE_LOCK=' "$tmp/b.lock" \
-    --card docs/cards/selftest-lease-hold.card -- true
+    --card docs/cards/selftest-lease-hold.card --no-card -- true
   absent 'lease-hold refused: no lock file opened' "$tmp/b.lock"
 else
   # lease_take: a refused card exits with its code before the lease file is opened.
@@ -557,15 +560,15 @@ else
   # lease-hold.sh: the card, the lease for the command's life, both witnesses, the command's rc, and a
   # lease that ends with this process whatever the command did.
   L=$tmp/h.lock
-  hold "$T" 'lease-hold returns the failing command rc' 1 '^\[lease-hold\] rc=1 held=' "$L" --card docs/cards/exclusive.card -- false
+  hold "$T" 'lease-hold returns the failing command rc' 1 '^\[lease-hold\] rc=1 held=' "$L" --card docs/cards/exclusive.card --no-card -- false
   for pat in '^\[lease\] card \| kind: exclusive$' '^\[lease\] card: ok kind=exclusive minutes=5\.\.15' '^--- witness pre .* epoch [0-9]+ ---$' \
     '^--- witness post .* epoch [0-9]+ ---$' '^\[lease-hold\] command: false$' '^\[lease\] released at '; do
     has "lease-hold prints /$pat/" "$pat"
   done
   free 'lease-hold released the lease after the command failed' "$L"
-  hold "$T" 'lease-hold holds the lease while the command runs' 0 '^\[lease-hold\] rc=0 ' "$L" --card docs/cards/exclusive.card -- \
+  hold "$T" 'lease-hold holds the lease while the command runs' 0 '^\[lease-hold\] rc=0 ' "$L" --card docs/cards/exclusive.card --no-card -- \
     bash -c 'source "$2" && if lease_free "$1"; then exit 3; fi' _ "$L" "$T/tools/ref/lease.sh"
-  hold "$T" 'lease-hold marks its command' 0 '^held-by=[0-9]+$' "$L" --card docs/cards/exclusive.card -- \
+  hold "$T" 'lease-hold marks its command' 0 '^held-by=[0-9]+$' "$L" --card docs/cards/exclusive.card --no-card -- \
     bash -c 'echo "held-by=$BLOOMERY_LEASE_HELD"'
   # A process the command leaves running inherits descriptor 9 and keeps the lease until it exits
   # (heavy work beside the next sitting would contaminate it); the next waiter names it, then takes
@@ -577,7 +580,7 @@ else
   rm -f "$tmp/rel"
   mkfifo "$tmp/rel"
   exec 8<> "$tmp/rel"
-  hold "$T" 'lease-hold command leaves a process behind' 0 '^\[lease-hold\] rc=0 ' "$L" --card docs/cards/exclusive.card -- \
+  hold "$T" 'lease-hold command leaves a process behind' 0 '^\[lease-hold\] rc=0 ' "$L" --card docs/cards/exclusive.card --no-card -- \
     bash -c '(read -r _ < "$1") > /dev/null 2>&1 & exit 0' _ "$tmp/rel"
   has 'lease-hold says the lease outlives it' '^\[lease\] this process let go at .*, but the lease is still held'
   held 'the process left behind keeps the lease' "$L"
@@ -723,10 +726,10 @@ else
   else
     fail 'lease-hold: the card-empty line is in the pre block only, once' 'it is missing, repeated or in the post block' "$tmp/out"
   fi
-  hold "$T" 'lease-hold refuses a card outside docs/cards' 66 'refused CARD_ABSENT' "$tmp/h2.lock" --card tools/ref/card-tests/valid-ab.card -- true
+  hold "$T" 'lease-hold refuses a card outside docs/cards' 66 'refused CARD_ABSENT' "$tmp/h2.lock" --card tools/ref/card-tests/valid-ab.card --no-card -- true
   absent 'lease-hold refused: no lease file opened' "$tmp/h2.lock"
   hold "$ROOT" 'this tree: lease-hold with the self-test card' 0 '^\[lease\] card: ok kind=exclusive minutes=1 ' "$tmp/h3.lock" \
-    --card docs/cards/selftest-lease-hold.card -- true
+    --card docs/cards/selftest-lease-hold.card --no-card -- true
   free 'this tree: the self-test lease is released' "$tmp/h3.lock"
 fi
 
@@ -921,12 +924,23 @@ box() {
 }
 # MUX: the five -o pairs of box.sh's connection sharing, which come before the host in every ssh line (PIN(2026-10-28): the lines began `stub`).
 MUX='(-o [^ ]+ ){5}'
+# box.sh sends the caller's command as a group on lines of its own (`{`, the command, `}`); joined <file> prints it on the line
+# that leads to it, so a pattern reads one line. The group itself is checked by running it, below.
+joined() { perl -0pe "s/\\{\\n([^\\n]*)\\n\\}('?)\$/\$1\$2/mg" "$1"; }
 sshlog() {
-  if grep -Eq -- "$2" "$tmp/ssh.log"; then pass "$1"; else fail "$1" "no ssh line matches /$2/" "$tmp/ssh.log"; fi
+  if joined "$tmp/ssh.log" | grep -E -- "$2" > /dev/null; then pass "$1"; else fail "$1" "no ssh line matches /$2/" "$tmp/ssh.log"; fi
 }
 rc_is 'box.sh: a command reaches the stub ssh' 0 box "$B/tools/box.sh" 'cargo check'
 sshlog 'box.sh: the guard comes first, before the environment' "^${MUX}stub "'\( cd ~/repo/x && \. tools/ref/lease-probe\.sh && lease_guard 1800  \) && source ~/bloomery-env\.sh && \{ :$'
 sshlog 'box.sh: the command comes last' '^\} && cd ~/repo/x && .*cargo check$'
+# The sent command run in a home without the tree: the guard refuses, and no part of the command runs.
+rc_is 'box.sh: a command of three parts reaches the stub ssh' 0 box "$B/tools/box.sh" 'echo ran-1; echo ran-2 || echo ran-3'
+mkdir -p "$tmp/nohome"
+sed -n '/stub ( cd /,$p' "$tmp/ssh.log" | sed '1s/^.*stub ( cd /( cd /' > "$tmp/sent.sh"
+if ! grep -q '^( cd ' "$tmp/sent.sh" || ! grep -q 'ran-2' "$tmp/sent.sh"; then fail 'box.sh: the sent command is read from the ssh log' 'its shape changed' "$tmp/ssh.log"
+elif HOME="$tmp/nohome" bash "$tmp/sent.sh" > "$tmp/out" 2>&1; then fail 'box.sh: a refused command ends in the refusal code' 'rc 0' "$tmp/out"
+elif grep -q '^ran-' "$tmp/out"; then fail 'box.sh: a refused command runs none of its parts' 'a part ran' "$tmp/out"
+else pass 'box.sh: a refused command runs none of its parts'; fi
 # A cargo oxide command checks Cargo's selected executable against the pin; any other command does not.
 # The root-aware cargo install stub distinguishes the executable's metadata from other installs.
 PIN=$(sed -n 's/^cuda-device = .*rev = "\([0-9a-f]*\)".*/\1/p' "$B/Cargo.toml" | head -1)
@@ -1100,7 +1114,7 @@ rm -f "$B/tools/arch.sh"
 Q=$tmp/queue
 mkdir -p "$Q"
 inlog() {
-  if grep -Eq -- "$3" "$2"; then pass "$1"; else fail "$1" "no line of ${2##*/} matches /$3/" "$2"; fi
+  if joined "$2" | grep -E -- "$3" > /dev/null; then pass "$1"; else fail "$1" "no line of ${2##*/} matches /$3/" "$2"; fi
 }
 notinlog() {
   if grep -Eq -- "$3" "$2"; then fail "$1" "a line of ${2##*/} matches /$3/" "$2"; else pass "$1"; fi
