@@ -12,7 +12,8 @@
 # IDS (a file of ids, one a line; default tools/ref/data/glimmer/d.full.ids for muse-glimmer, else
 # $BLOOMERY_DATA/$MODEL_NAME/corpus-prose.ids; two copies of it when D is longer than the file), SERVE_ARGS (more seat words,
 # `--model glimmer` for a file the server cannot name by its header), SKIP (replays left out at the head, 3: the capture's and
-# the warm-up's), NSYS (the profiler, the toolkit's default), REPORT_WAIT (180: the seconds the runner waits for the report after the stop).
+# the warm-up's), REQUESTS (1: how many of the one /completion are sent in turn, each with its [timings] line; the last is the
+# warm one the census reads), NSYS (the profiler, the toolkit's default), REPORT_WAIT (180: the seconds the runner waits for the report after the stop).
 # The server runs at the serving defaults (-m <file> --host 127.0.0.1 --port P) under
 # `nsys profile -t cuda --cuda-graph-trace=node`; one /completion, temperature 0, ignore_eos, cache_prompt off; then SIGINT to
 # the captured nsys pid, which ends the trace.
@@ -159,7 +160,7 @@ source "$HERE/ref-paths.sh"
 # The server and the request are bounded children of the owner in tools/gate-bound.sh (bounded_bg, bounded).
 # shellcheck source=tools/gate-bound.sh
 source "$HERE/../gate-bound.sh" || exit 70
-D=${D:-128} N=${N:-96} PORT=${PORT:-18192} BOUND=${BOUND:-900} SKIP=${SKIP:-3}
+D=${D:-128} N=${N:-96} PORT=${PORT:-18192} BOUND=${BOUND:-900} SKIP=${SKIP:-3} REQUESTS=${REQUESTS:-1}
 OUT=${OUT:-$BLOOMERY_DATA/nsys}
 NSYS=${NSYS:-${CUDA_TOOLKIT_PATH:-/usr/local/cuda}/bin/nsys}
 [ -x "$NSYS" ] || { echo "nsys-serve.sh: no nsys at $NSYS" >&2; exit 2; }
@@ -173,13 +174,15 @@ rep="$OUT/nsys-serve-${MODEL_NAME:-model}-d$D-n$N-$stamp"
 log="$rep.server.log"
 body=$(mktemp "${TMPDIR:-/tmp}/nsys-serve-body.XXXXXX")
 resp=$(mktemp "${TMPDIR:-/tmp}/nsys-serve-resp.XXXXXX")
-cat "$IDS" "$IDS" | head -n "$D" | python3 -I -c '
+# head reads a process substitution: a cat that head cuts off (an ids file past the pipe buffer) is no pipeline failure.
+head -n "$D" <(cat "$IDS" "$IDS") | python3 -I -c '
 import json, sys
 ids = [int(t) for t in sys.stdin.read().split() if t.strip()]
 if len(ids) != int(sys.argv[1]):
     sys.exit(f"nsys-serve.sh: {len(ids)} ids for a prompt of {sys.argv[1]}")
 print(json.dumps({"prompt": ids, "n_predict": int(sys.argv[2]), "temperature": 0, "top_k": 1, "ignore_eos": True,
-                  "cache_prompt": False, "return_tokens": False, "stream": False}))' "$D" "$N" > "$body" || exit 2
+                  "cache_prompt": False, "return_tokens": False, "stream": False}))' "$D" "$N" > "$body" \
+  || { echo "nsys-serve.sh: no request body of $D ids from $IDS" >&2; exit 2; }
 echo "[config] bin=$BIN model=$MODEL D=$D N=$N port=$PORT nsys=$($NSYS --version) out=$rep"
 echo "[card] $(nvidia-smi --query-gpu=name,power.limit,clocks.sm,memory.used --format=csv,noheader)"
 echo "[apps-before] $(nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv,noheader | tr '\n' ';')"
@@ -210,14 +213,16 @@ if [ -z "$up" ]; then
 fi
 echo "[health] up; apps: $(nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv,noheader | tr '\n' ';')"
 status=$(mktemp "${TMPDIR:-/tmp}/nsys-serve-status.XXXXXX")
-LEASE_BOUNDED_OUT=$status bounded 300 curl -sS -o "$resp" -w '%{http_code}' -H 'Content-Type: application/json' \
-  --data-binary @"$body" "http://127.0.0.1:$PORT/completion"
-code=$(< "$status")
-echo "[request] http $code"
-python3 -I -c '
+for _ in $(seq 1 "$REQUESTS"); do
+  LEASE_BOUNDED_OUT=$status bounded 300 curl -sS -o "$resp" -w '%{http_code}' -H 'Content-Type: application/json' \
+    --data-binary @"$body" "http://127.0.0.1:$PORT/completion"
+  code=$(< "$status")
+  echo "[request] http $code"
+  python3 -I -c '
 import json, sys
 t = json.load(open(sys.argv[1]))["timings"]
 print("[timings]", {k: t[k] for k in ("prompt_n", "prompt_ms", "prompt_per_second", "predicted_n", "predicted_ms", "predicted_per_second", "cache_n") if k in t})' "$resp"
+done
 server_end
 echo "[rc] nsys $BG_RC"
 # nsys writes its report after the SIGINT, in a process of its own that outlives the 9 s the lease allows `timeout` before its KILL
