@@ -110,6 +110,49 @@ pub fn seam_verdict(per_token: &[f64], sum: f64, step: f64) -> SeamVerdict {
     }
 }
 
+/// How far `got` lies from `want`, two paths' rows of `width` values a token, as a share of
+/// `want`'s own size: `‖got − want‖ / ‖want‖` a token. A NaN, or a row of `want` that is all
+/// zeros, is infinite. The two are one length, or it panics: a zip would drop the rest.
+pub fn row_distances(got: &[f32], want: &[f32], width: usize) -> Vec<f64> {
+    assert_eq!(got.len(), want.len(), "row_distances: two paths' rows");
+    let rows = got.chunks_exact(width).zip(want.chunks_exact(width));
+    rows.map(|(g, w)| {
+        let (mut d2, mut w2) = (0.0f64, 0.0f64);
+        for (&a, &b) in g.iter().zip(w) {
+            d2 += (f64::from(a) - f64::from(b)).powi(2);
+            w2 += f64::from(b).powi(2);
+        }
+        let d = (d2 / w2).sqrt();
+        if d.is_nan() { f64::INFINITY } else { d }
+    })
+    .collect()
+}
+
+/// A batch's rows against a bound, [`rows_within`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowsVerdict {
+    /// Tokens over the bound.
+    pub over: usize,
+    /// Units of tokens with every one over it.
+    pub whole: usize,
+    pub ok: bool,
+}
+
+/// `per_token` against `bound`: at most `allowed` of the tokens over it, and no `unit` of them,
+/// counted from the first, with every one over. The second is for a path that loses one launch's
+/// tokens, too few for an `allowed` of an eighth ([`seam_step_tokens`]): tokens over the bound one
+/// by one, even an eighth of them, fill a unit of 8 once in 8^8. A batch with no token is red.
+pub fn rows_within(per_token: &[f64], bound: f64, allowed: usize, unit: usize) -> RowsVerdict {
+    let over = |of: &[f64]| of.iter().filter(|&&d| d > bound).count();
+    let whole = per_token.chunks(unit).filter(|of| over(of) == of.len());
+    let (over, whole) = (over(per_token), whole.count());
+    RowsVerdict {
+        over,
+        whole,
+        ok: !per_token.is_empty() && over <= allowed && whole == 0,
+    }
+}
+
 /// Whether a row whose top-1 leads its top-2 by `gap` is clear at the margin `floor`: the one
 /// clarity rule of the band's positions ([`LogitsBand::add_at`]) and of [`parted`]'s.
 pub fn gap_is_clear(gap: f32, floor: f32) -> bool {
@@ -546,6 +589,56 @@ fn bits(row: &[f32]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows a rounding apart are held and rows another token wrote are not: 16 rows a thousandth
+    /// off pass a bound of 0.05; the same rows two places on are √2 of a row away, near enough,
+    /// each of them, and red by the count; two of 16 such rows are held and three red, and one is
+    /// where none is allowed; a NaN and a row that does not move are infinite; no row is red.
+    #[test]
+    fn a_row_a_rounding_away_is_held_and_another_tokens_is_not() {
+        const W: usize = 512;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        let want: Vec<f32> = (0..16 * W).map(|_| draw()).collect();
+        let near: Vec<f32> = want.iter().map(|v| v * 1.001).collect();
+        let d = row_distances(&near, &want, W);
+        assert!(
+            d.len() == 16 && d.iter().all(|&d| (d - 1e-3).abs() < 1e-5),
+            "{d:?}"
+        );
+        let judged = |d: &[f64]| {
+            let v = rows_within(d, 0.05, seam_step_tokens(d.len()), 8);
+            (v.over, v.whole, v.ok)
+        };
+        // Where none is allowed, one is red.
+        let one = [&[1.0][..], &d[1..]].concat();
+        assert!(rows_within(&d, 0.05, 0, 8).ok && judged(&one).2);
+        assert!(!rows_within(&one, 0.05, 0, 8).ok);
+        assert_eq!(judged(&d), (0, 0, true));
+        let mut other = want.clone();
+        other.rotate_left(2 * W);
+        let apart = row_distances(&other, &want, W);
+        assert!(apart.iter().all(|&d| (1.2..1.6).contains(&d)), "{apart:?}");
+        assert_eq!(judged(&apart), (16, 2, false));
+        let some = |n: usize| [&apart[..n], &d[n..]].concat();
+        assert_eq!(judged(&some(2)), (2, 0, true));
+        assert_eq!(judged(&some(3)), (3, 0, false));
+        // Eight of 128, where 16 pass: one unit's, or across two.
+        let run = |at: usize| -> Vec<f64> {
+            let of = |i| if (at..at + 8).contains(&i) { 1.0 } else { 0.0 };
+            (0..128).map(of).collect()
+        };
+        assert_eq!(judged(&run(40)), (8, 1, false));
+        assert_eq!(judged(&run(44)), (8, 0, true));
+        assert_eq!(row_distances(&[f32::NAN], &[1.0], 1), [f64::INFINITY]);
+        assert_eq!(row_distances(&[0.0], &[0.0], 1), [f64::INFINITY]);
+        assert_eq!(judged(&[]), (0, 0, false));
+    }
 
     /// The seam verdict admits a requantized code in a few tokens and nothing systematic: one
     /// token over the sum-order band within the step (the RTX 5090's istaglue reading, 1.135 of

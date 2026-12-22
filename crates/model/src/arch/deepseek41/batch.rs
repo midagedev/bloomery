@@ -22,7 +22,7 @@
 //! | [`FFN_LEG`] | the common card leg's run of [`LEG_PIECE`] tokens |
 //! | [`FFN_PLACES`] | the tier's and the host stream's places |
 //! | [`SETS`] | per batch of a group its streams, folds, lists and feature rows |
-//! | [`STAGING`] | a chunk's latent rows before their commit |
+//! | [`STAGING`] | a sub-block's latent rows before their commit |
 //! | [`ATTN_BATCH`] | the batch-wide attention projections ([`AttnBatchLens`]) |
 
 use std::ops::Range;
@@ -30,14 +30,14 @@ use std::ops::Range;
 use gguf::GgmlType;
 use runtime::prompt::group_sets;
 
-use super::hparams::{CandidateRole, Hparams, LayerKind};
+use super::hparams::{CandidateRole, Engram, Hparams, LayerKind};
 use super::plan::Planner;
 use crate::placement::PlacementError;
 use crate::placement::accepts::leg_runs;
 use crate::placement::accepts::{self, Program};
 use crate::placement::kernels::{self, DownForms, q8_act_bytes};
 use crate::placement::parts::{Part, Parts};
-use crate::placement::workstation::tier_block_scratch_bytes;
+use crate::placement::workstation::{tier_block_scratch_bytes, tier_route_bound_bytes};
 
 /// Positions one batch runs at most: the host union's columns.
 pub const T_MAX: usize = crate::moe::UNION_MAX_COLS;
@@ -83,6 +83,20 @@ pub const FFN_PLACES: &str = "ffn places";
 pub const SETS: &str = "batch sets";
 pub const STAGING: &str = "staging";
 pub const ATTN_BATCH: &str = "attn batch";
+/// The bulk pass's buffers ([`bulk_part`]), a part of its own beside the
+/// batch's.
+pub const BULK: &str = "bulk pass";
+
+/// Experts a segment of the bulk pass's ring holds, and the ring's segments:
+/// V4.1's 16.85 MB experts make a segment 270 MB, 9.7 ms of the link, so one
+/// is read on the card while the next two arrive.
+pub const BULK_SEGMENT_EXPERTS: usize = 16;
+pub const BULK_SEGMENTS: usize = 4;
+/// Tokens one run of the bulk pass's grouped GEMM takes.
+pub const BULK_WIDE: usize = 4096;
+/// The alignment of a stack inside a segment and of a buffer in the pass's
+/// span.
+const BULK_ALIGN: usize = 256;
 
 /// The activation forms of `h` a card's MoE layers read beside the f32 rows,
 /// from their types: the rows and the batch hold these and no other.
@@ -151,6 +165,11 @@ pub struct BatchLevers {
     pub hoststream: bool,
     /// The feature tap's values a row; 0 without a tap.
     pub tap_width: usize,
+    /// A bulk pass runs over the buffers (`BLOOMERY_PREFILL_BULK`): the sets
+    /// share the buffers a sub-layer writes ([`set_spares`]), and a
+    /// sub-block's attention is one launch where its layer allows it
+    /// ([`WideLens`]).
+    pub bulk: bool,
 }
 
 impl BatchLevers {
@@ -165,6 +184,7 @@ impl BatchLevers {
             tiered,
             hoststream: true,
             tap_width: 0,
+            bulk: false,
         }
     }
 }
@@ -192,12 +212,311 @@ impl<'a> BatchShape<'a> {
             levers: BatchLevers::planned(tiered),
         }
     }
+
+    /// The shape at a bulk pass of `rows` positions
+    /// (`BLOOMERY_PREFILL_BULK`, 0 without one), whose batches are one group.
+    #[must_use]
+    pub fn with_bulk(mut self, rows: usize) -> Self {
+        if rows > 0 {
+            self.levers.group = rows.div_ceil(T_MAX);
+            self.levers.bulk = true;
+        }
+        self
+    }
+}
+
+/// Pairs of a streams and a folds buffer beside the `sets` batch sets' own,
+/// which a sub-layer writes and then trades for the set's: a set's each, or in
+/// a `bulk` load one for all, whose launches run in one stream's order.
+#[must_use]
+pub const fn set_spares(sets: usize, bulk: bool) -> usize {
+    if bulk { 1 } else { sets }
+}
+
+/// Rows of [`STAGING`]: a chunk's, or in a `bulk` load a sub-block's.
+#[must_use]
+pub const fn staging_rows(bulk: bool) -> usize {
+    if bulk { SUB_TOKENS } else { CHUNK }
+}
+
+/// A batch's chunks (`cuts`) `k .. end` as the sub-blocks its projections run
+/// over, in order: a chunk shorter than [`CHUNK`] alone (only a batch's first
+/// and last chunk can be), and each run of whole chunks as runs of
+/// [`SUB_CHUNKS`], then of 8, 4, 2 and 1 — so a sub-block's token count is one
+/// of [`SUB_COUNTS`].
+///
+/// Where a sub-block's attention is one launch ([`LayerKind::one_launch`] in a
+/// bulk load: `one_launch`), its latent rows stage at once, at their positions
+/// modulo [`staging_rows`]: there no run passes a multiple of [`SUB_TOKENS`],
+/// and each run up to one is cut as above. A chunk's own attention stages its
+/// rows alone, which never pass a multiple of [`CHUNK`], and knows no such
+/// edge.
+#[derive(Clone, Debug)]
+pub struct SubBlocks<'a> {
+    cuts: &'a [Range<usize>],
+    k: usize,
+    end: usize,
+    one_launch: bool,
+}
+
+impl<'a> SubBlocks<'a> {
+    #[must_use]
+    pub fn new(cuts: &'a [Range<usize>], k: usize, end: usize, one_launch: bool) -> Self {
+        SubBlocks {
+            cuts,
+            k,
+            end,
+            one_launch,
+        }
+    }
+
+    /// The most sub-blocks `chunks` chunks are cut into: a short chunk at
+    /// either end, the runs of [`SUB_CHUNKS`], and one run of each smaller
+    /// power of two after the last — with `one_launch` also before the first
+    /// multiple of [`SUB_TOKENS`].
+    #[must_use]
+    pub const fn bound(chunks: usize, one_launch: bool) -> usize {
+        let ends = if one_launch { 2 } else { 1 };
+        2 + chunks / SUB_CHUNKS + ends * SUB_CHUNKS.trailing_zeros() as usize
+    }
+}
+
+impl Iterator for SubBlocks<'_> {
+    type Item = Range<usize>;
+
+    fn next(&mut self) -> Option<Range<usize>> {
+        let k = self.k;
+        if k >= self.end {
+            return None;
+        }
+        let whole = |j: usize| self.cuts[j].len() == CHUNK;
+        let n = if whole(k) {
+            // Whole chunks start at multiples of [`CHUNK`].
+            let most = if self.one_launch {
+                SUB_CHUNKS - self.cuts[k].start % SUB_TOKENS / CHUNK
+            } else {
+                SUB_CHUNKS
+            };
+            let run = (k..self.end).take(most).take_while(|&j| whole(j)).count();
+            1 << (usize::BITS - 1 - run.leading_zeros())
+        } else {
+            1
+        };
+        self.k = k + n;
+        Some(k..k + n)
+    }
+}
+
+/// The room a load with a bulk pass takes for its prompts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkRoom {
+    /// The prompt batch's parts: a default group's sets and images, every
+    /// buffer its batches share as wide as the pass's group reads it.
+    pub batch: Parts,
+    /// What the pass keeps beside them ([`bulk_part`]).
+    pub kept: Part,
+    /// Bytes one span holds for a prompt call: the ring, the pass's rows and
+    /// its GEMM runs' scratch, and its own images and batch sets, each at
+    /// [`BULK_ALIGN`]. A load that lends its experts' slots borrows them; one
+    /// that does not keeps them.
+    pub span: u64,
+}
+
+/// The room of a load of `shape`, a default load's, beside a bulk pass of
+/// `rows` positions whose widest routed expert takes `expert_bytes`.
+pub fn bulk_room(
+    shape: &BatchShape<'_>,
+    expert_bytes: u64,
+    rows: usize,
+) -> Result<BulkRoom, PlacementError> {
+    let own = prompt_parts(shape)?;
+    let wide = prompt_parts(&shape.clone().with_bulk(rows))?;
+    let cut = |p: &Part| {
+        p.buffers()
+            .iter()
+            .map(|b| b.bytes().next_multiple_of(BULK_ALIGN as u64))
+            .sum::<u64>()
+    };
+    let mut span = cut(&bulk_rows(shape.hp, shape.layers.len(), expert_bytes, rows));
+    let mut batch = Vec::with_capacity(wide.parts().len());
+    for p in wide.parts() {
+        match own.part(p.name()) {
+            Some(o) if [PARAMS, SETS].contains(&p.name()) => {
+                span += cut(p);
+                batch.push(o.clone());
+            }
+            _ => batch.push(p.clone()),
+        }
+    }
+    Ok(BulkRoom {
+        batch: Parts::new(batch),
+        kept: bulk_part(shape.hp, shape.layers.len(), rows),
+        span,
+    })
+}
+
+/// Tokens a bulk pass of `rows` positions holds, and slots of one of its GEMM
+/// runs.
+fn bulk_slots(hp: &Hparams, rows: usize) -> (usize, usize) {
+    let rows = group_sets(rows.div_ceil(T_MAX)) * T_MAX;
+    (rows, BULK_WIDE.min(rows) * hp.experts.n_used)
+}
+
+/// The buffers a bulk pass of `rows` positions cuts from its span for a call,
+/// over `layers` card layers of `hp` whose widest routed expert takes
+/// `expert_bytes`: the ring's segments, the pass's rows, the scratch of its
+/// GEMM runs over [`BULK_WIDE`] tokens with the downs by slot, which hold the
+/// host's sums too, and a layer's maps while its slots are lent: the experts
+/// it keeps, and a segment's of the ones it lends.
+fn bulk_rows(hp: &Hparams, layers: usize, expert_bytes: u64, rows: usize) -> Part {
+    let (n, ff, used) = (hp.n_embd, hp.experts.ff, hp.experts.n_used);
+    let (rows, slots) = bulk_slots(hp, rows);
+    let segment = expert_bytes * BULK_SEGMENT_EXPERTS as u64 + 3 * BULK_ALIGN as u64;
+    let mut p = Part::new(BULK);
+    for _ in 0..BULK_SEGMENTS {
+        p = p.bytes_buffer(segment);
+    }
+    let p = p
+        .word(rows * n)
+        .word(rows * used)
+        .word(rows * used)
+        .word(rows * n)
+        .word(slots);
+    let p = q8act(p, slots / used, n).word(slots * ff).word(slots * ff);
+    let mut p = q8act(p, slots, ff).word(slots * n);
+    let experts = hp.experts.n_expert;
+    for _ in 0..layers * (1 + experts.div_ceil(BULK_SEGMENT_EXPERTS)) {
+        p = p.word(experts);
+    }
+    p
+}
+
+/// The buffers a bulk pass of `rows` positions keeps over `layers` card
+/// layers of `hp`: its GEMM runs' route tables, the two shares' maps, and the
+/// front's: HC_PRE's grouped scratch, the shared expert's table and the
+/// attention projections' ([`BulkFront`]). A bound the made bytes stay under:
+/// the route tables are counted at one a card layer and one a segment size,
+/// each at its largest.
+#[must_use]
+pub fn bulk_part(hp: &Hparams, layers: usize, rows: usize) -> Part {
+    let experts = hp.experts.n_expert;
+    let (_, slots) = bulk_slots(hp, rows);
+    let maps = 1 + 2 * experts.div_ceil(BULK_SEGMENT_EXPERTS);
+    let p = Part::new(BULK)
+        .bytes_buffer(tier_route_bound_bytes(
+            slots as u64,
+            ((layers + BULK_SEGMENT_EXPERTS) as u64, experts as u64),
+        ))
+        .word(maps * experts)
+        .word(maps * experts)
+        .bytes_buffer(route_bytes(T_MAX, 1));
+    let p = hc_pre(p, hp.hc.streams * hp.n_embd, CHUNKS_MAX, hc_mix(hp)).word(hc_mix(hp) * T_MAX);
+    BulkFront::of(hp).add(p)
+}
+
+/// The device bytes of a GEMM route table of `slots` slots over `experts`
+/// experts (`GemmRoute::bytes_at`).
+fn route_bytes(slots: usize, experts: usize) -> u64 {
+    let tiles = slots / 64 + experts.min(slots);
+    let zeros = if experts == 1 { slots } else { 0 };
+    4 * (slots + 2 * tiles + 2 + zeros) as u64
+}
+
+/// The widths a bulk pass's attention projections run at over a whole batch
+/// ([`T_MAX`] tokens), from which the card body allocates their buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BulkFront {
+    pub tokens: usize,
+    pub n_embd: usize,
+    pub q_lora: usize,
+    /// Values of a token's latent row, and of its query heads.
+    pub latent: usize,
+    pub heads: usize,
+    /// Output groups of a token, and wo_a's rows a group.
+    pub groups: usize,
+    pub o_lora: usize,
+    /// Residual streams of a token, and the values of an engram site's
+    /// gathered rows, 0 for a model with no site.
+    pub streams: usize,
+    pub engram: usize,
+}
+
+impl BulkFront {
+    #[must_use]
+    pub fn of(hp: &Hparams) -> BulkFront {
+        BulkFront {
+            tokens: T_MAX,
+            n_embd: hp.n_embd,
+            q_lora: hp.q_lora_rank,
+            latent: hp.head_dim,
+            heads: hp.n_head * hp.head_dim,
+            groups: hp.o_groups.max(1),
+            o_lora: hp.o_lora_rank,
+            streams: hp.hc.streams,
+            engram: hp.engram.as_ref().map_or(0, Engram::embedding_width),
+        }
+    }
+
+    /// Values a token of the query heads' buffer, which holds an engram
+    /// step's projection too: a value row and a key row a stream.
+    #[must_use]
+    pub fn q_values(&self) -> usize {
+        self.heads.max(self.site((self.streams + 1) * self.n_embd))
+    }
+
+    /// Of the attention output's, an engram step's normalized keys too.
+    #[must_use]
+    pub fn y_values(&self) -> usize {
+        self.heads.max(self.site(self.streams * self.n_embd))
+    }
+
+    /// Of wo_a's, an engram step's gathered rows too.
+    #[must_use]
+    pub fn wo_a_values(&self) -> usize {
+        (self.groups * self.o_lora).max(self.engram)
+    }
+
+    /// `values` where the model has an engram site, else 0.
+    fn site(&self, values: usize) -> usize {
+        if self.engram > 0 { values } else { 0 }
+    }
+
+    /// `p` with the buffers: the normed input, q_a, its norm, the latent rows,
+    /// the query heads, the attention output and wo_a in f32; the q8_1 forms
+    /// of the four inputs; the two route tables and the grouped one's ids; and
+    /// with an engram site the q8 form of its rows and the gates.
+    fn add(&self, p: Part) -> Part {
+        let (t, g) = (self.tokens, self.groups);
+        let wo_a = g * self.o_lora;
+        let p = p
+            .word(t * self.n_embd)
+            .word(t * self.q_lora)
+            .word(t * self.q_lora)
+            .word(t * self.latent)
+            .word(t * self.q_values())
+            .word(t * self.y_values())
+            .word(t * self.wo_a_values())
+            .word(t * g)
+            .bytes_buffer(route_bytes(t, 1))
+            .bytes_buffer(route_bytes(t * g, g));
+        let p = q8act(q8act(p, t, self.n_embd), t, self.q_lora);
+        let p = q8act(q8act(p, t * g, self.heads / g), t, wo_a);
+        if self.engram == 0 {
+            return p;
+        }
+        // The rows' q8 form is 80 bytes per 64 values (`GemmAct32::bytes_at`).
+        p.bytes_buffer((t * self.engram.div_ceil(64) * 80) as u64)
+            .word(t * self.streams)
+    }
 }
 
 /// The lengths of the batch-wide attention projections' buffers
 /// ([`ATTN_BATCH`]), from which the card body allocates them: the f32
 /// buffers in its field order, the q8_1 forms (columns, values a column),
 /// and HC_PRE's grouped scratch.
+///
+/// Beside them, in a bulk load, the buffers of a sub-block's one attention
+/// launch ([`WideLens`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttnBatchLens {
     /// Tokens of a sub-block.
@@ -208,20 +527,58 @@ pub struct AttnBatchLens {
     pub hc_k: usize,
     /// Values of a token's hyper-connection mix.
     pub hc_mix: usize,
+    pub wide: Option<WideLens>,
+}
+
+/// What a card's layers add to [`AttnBatchLens::of`]'s shape.
+#[derive(Clone, Copy, Debug)]
+pub struct AttnBatchCard {
+    /// A layer owns a compressor; a layer runs the indexer.
+    pub any_source: bool,
+    pub any_indexer: bool,
+    /// The buffers of a sub-block's one attention launch are made
+    /// ([`WideLens`]).
+    pub whole: bool,
+    /// Segments of a query row's attention: the window's and the list's
+    /// ([`attn_segments`]).
+    pub segs: usize,
+    /// The plan's compressed streams.
+    pub streams: usize,
+}
+
+/// Segments of [`SEG_KEYS`] keys a query row's attention runs over: a window
+/// of `window` rows and lists of `list` entries.
+#[must_use]
+pub const fn attn_segments(window: usize, list: usize) -> usize {
+    window.div_ceil(SEG_KEYS) + list.div_ceil(SEG_KEYS)
+}
+
+/// The words of the buffers a sub-block's attention runs in when it is one
+/// launch (a layer that owns no compressor and runs no indexer): per token of
+/// a sub-block the latent row in f32 and the partials of its heads; per token
+/// of every batch of a group its position, and its visible counts per class of
+/// layer (the window's alone, then one a stream).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WideLens {
+    pub kv_row: usize,
+    pub part_v: usize,
+    pub part_ms: usize,
+    pub pos: usize,
+    pub vis: usize,
 }
 
 impl AttnBatchLens {
     /// The lengths for groups of `sets` batches of up to `tokens` positions
-    /// over the card's layers of `hp`, `any_source` and `any_indexer` whether
-    /// a card layer owns a compressor or runs the indexer.
+    /// over the card's layers of `hp`, `card` what those layers run.
     #[must_use]
-    pub fn of(
-        hp: &Hparams,
-        tokens: usize,
-        sets: usize,
-        any_source: bool,
-        any_indexer: bool,
-    ) -> Self {
+    pub fn of(hp: &Hparams, tokens: usize, sets: usize, card: AttnBatchCard) -> Self {
+        let AttnBatchCard {
+            any_source,
+            any_indexer,
+            whole,
+            segs,
+            streams,
+        } = card;
         let s = SUB_TOKENS.min(tokens.next_multiple_of(CHUNK));
         let index_w = if any_indexer { INDEX_HEADS } else { 0 };
         let index_q = if any_indexer {
@@ -274,6 +631,13 @@ impl AttnBatchLens {
             hc_groups: tokens.div_ceil(CHUNK) + 1,
             hc_k: hp.hc.streams * hp.n_embd,
             hc_mix: mix,
+            wide: whole.then(|| WideLens {
+                kv_row: s * hp.head_dim,
+                part_v: s * hp.n_head * segs * hp.head_dim,
+                part_ms: s * hp.n_head * segs * 2,
+                pos: sets * tokens,
+                vis: sets * (1 + streams) * 2 * tokens,
+            }),
         }
     }
 
@@ -316,7 +680,15 @@ impl AttnBatchLens {
         for &(c, k) in &tail[2..] {
             p = q8act(p, c, k);
         }
-        p.word(f[13]).word(f[14]).word(f[15])
+        let p = p.word(f[13]).word(f[14]).word(f[15]);
+        let Some(w) = &self.wide else {
+            return p;
+        };
+        p.word(w.kv_row)
+            .word(w.part_v)
+            .word(w.part_ms)
+            .word(w.pos)
+            .word(w.vis)
     }
 
     /// The buffers' bytes.
@@ -558,7 +930,7 @@ pub fn prompt_parts(shape: &BatchShape<'_>) -> Result<Parts, PlacementError> {
     let group_k = hp.n_head * hp.head_dim / hp.o_groups.max(1);
     let window_rows = ctx.min(hp.window);
     let comp_keys = if any_stream { list_len } else { 0 };
-    let segs = window_rows.div_ceil(SEG_KEYS) + comp_keys.div_ceil(SEG_KEYS);
+    let segs = attn_segments(window_rows, comp_keys);
     let index_rows = if any_indexer { m } else { 0 };
     let mut scratch = q8act(Part::new(ATTN_SCRATCH), 1, n);
     scratch = q8act(scratch, 1, hp.q_lora_rank);
@@ -668,23 +1040,30 @@ pub fn prompt_parts(shape: &BatchShape<'_>) -> Result<Parts, PlacementError> {
         places = places.word(cap * used);
     }
 
+    // The spare pairs, then each set.
     let mut set_part = Part::new(SETS);
+    let pair = |p: Part| p.word(T_MAX * hp.hc.streams * n).word(T_MAX * n);
+    for _ in 0..set_spares(sets, lv.bulk) {
+        set_part = pair(set_part);
+    }
     for _ in 0..sets {
-        let s = hp.hc.streams;
-        set_part = set_part
-            .word(T_MAX * s * n)
-            .word(T_MAX * s * n)
-            .word(T_MAX * n)
-            .word(T_MAX * n);
-        for _ in 0..CHUNKS_MAX * writers {
-            set_part = set_part.word(CHUNK * list_len);
+        set_part = pair(set_part);
+        for _ in 0..writers {
+            set_part = set_part.word(T_MAX * list_len);
         }
         if lv.tap_width > 0 {
             set_part = set_part.word(T_MAX * lv.tap_width);
         }
     }
-    let staging = Part::new(STAGING).with(CHUNK * hp.head_dim, 2);
-    let attn_batch = AttnBatchLens::of(hp, T_MAX, sets, any_source, any_indexer).part();
+    let staging = Part::new(STAGING).with(staging_rows(lv.bulk) * hp.head_dim, 2);
+    let wide = AttnBatchCard {
+        any_source,
+        any_indexer,
+        whole: lv.bulk,
+        segs,
+        streams: ratios.len(),
+    };
+    let attn_batch = AttnBatchLens::of(hp, T_MAX, sets, wide).part();
     Ok(Parts::new(vec![
         attn_words_part,
         select,
@@ -735,13 +1114,19 @@ mod tests {
     /// - ffn places: the host stream's 512·2 words: 4,096.
     /// - batch sets: three of 2·512·4·256 + 2·512·256 words, no writer:
     ///   15,728,640.
-    /// - staging: 8·256 halves: 4,096.
+    /// - staging: a chunk's 8·256 halves: 4,096.
     /// - attn batch: sub-blocks of 128; 909,312 f32 words (512·24 twice,
     ///   nine of 128·256, 128·512, 512·256, 3·4·512·64), the q8_1 forms at
     ///   the twelve counts (276 columns, twice) and two of 128 columns
     ///   (2,088·(552 + 256)), wo_a's at the eight chunk counts (2,088·36),
     ///   HC_PRE over 65 groups (26,065 words):
     ///   3,637,248 + 1,687,104 + 75,168 + 104,260 = 5,503,780.
+    ///
+    /// A bulk load of the same group: one spare for the three sets, 4 pairs of
+    /// 2,621,440; a sub-block's staging, 128·256 halves; and the sub-block's
+    /// attention: 128 latent rows (32,768 words), one head's partials over the
+    /// window's 2 segments (128·2·256 and 128·2·2), and three batches'
+    /// positions (3·512) and window counts (3·2·512), 413,696 more.
     #[test]
     fn each_part_is_its_hand_derived_bytes() {
         let hp = Hparams::tiny(4);
@@ -764,6 +1149,13 @@ mod tests {
             ]
         );
         assert_eq!(parts.bytes(), 30_001_528);
+        let bulk = prompt_parts(&BatchShape::planned(&hp, 0..4, 1024, false).with_bulk(1024))
+            .expect("parts");
+        let of = |name| bulk.part(name).map(Part::bytes);
+        assert_eq!(
+            [SETS, STAGING, ATTN_BATCH].map(of),
+            [Some(10_485_760), Some(65_536), Some(5_917_476)]
+        );
     }
 
     /// The fixture's prompt term, the plan's `prompt=` on a card of 2 MiB
@@ -785,8 +1177,194 @@ mod tests {
         };
         assert_eq!(
             [at(32_768), at(4096)],
-            [(662_146_880, 675_282_944), (655_953_728, 668_991_488)]
+            [(661_950_272, 675_282_944), (655_757_120, 668_991_488)]
         );
+    }
+
+    /// The bulk pass over the tiny file, by hand from the code: 1,024
+    /// positions are a group of 2 and three sets, 1,536 rows of width 256 at
+    /// 2 experts a token, one run of them (3,072 slots).
+    ///
+    /// - Kept: route tables of 3,072 slots, one a layer of four and one a
+    ///   segment size of sixteen; 64 experts are eight segments a layer, two
+    ///   shares of 9 maps of 64 words; the front.
+    /// - The span: four segments of sixteen 1,000-byte experts with three
+    ///   alignments, the rows, the GEMM's two forms of 256 values (808 bytes
+    ///   a column), its gates and ups, the downs, every length a multiple of
+    ///   256 bytes but the segments' and the images'; five maps of 64 words
+    ///   for each of four layers; the images' three sets and the sets of a
+    ///   wide group (three and one spare), where the batch keeps the
+    ///   default's.
+    #[test]
+    fn the_bulk_room_is_its_hand_derived_bytes() {
+        let hp = Hparams::tiny(4);
+        let shape = BatchShape::planned(&hp, 0..4, 1024, false);
+        let room = bulk_room(&shape, 1000, 1024).expect("room");
+        // The front over a batch's 512 tokens, every width 256 and one output
+        // group: seven f32 rows (917,504 words) and the group ids (512); four
+        // q8_1 forms of 512 columns of one super-block (2,088 B each); with
+        // the shared expert's, three one-expert tables (512 slots, 9 tiles of
+        // two words, two counts, 512 zeros: 4,176 B); HC_PRE over 65 groups
+        // of 8 tokens in two pieces (24,960 + 1,040 + 65 words) and its mixes
+        // (24·512).
+        let front = 4 * (917_504 + 512 + 26_065 + 12_288) + 4 * 512 * 2_088 + 3 * 4_176;
+        assert_eq!(front, 8_114_228);
+        let routes = 20 * (8 * 3072 + 8 * (48 + 64) + 8);
+        assert_eq!(room.kept.bytes(), routes + 4 * 2 * 9 * 64 + front);
+
+        let ring = 4 * (16_000u64 + 768).next_multiple_of(256);
+        let form = 2_088;
+        let rows = 4 * (2 * 1536 * 256 + 2 * 1536 * 2 + 3072);
+        let gemm = 1536 * form + 2 * 4 * 3072 * 256 + 3072 * form + 4 * 3072 * 256;
+        // Three sets of a default group's images end half an alignment short.
+        let images = 3_219_840 + 128;
+        let sets = 4 * 2_621_440;
+        let maps = 4 * 5 * 4 * 64;
+        assert_eq!(room.span, ring + rows + gemm + maps + images + sets);
+
+        let own = prompt_parts(&shape).expect("parts");
+        let wide = prompt_parts(&shape.clone().with_bulk(1024)).expect("parts");
+        for (p, w) in room.batch.parts().iter().zip(wide.parts()) {
+            let of = if [PARAMS, SETS].contains(&p.name()) {
+                own.part(p.name()).expect("a part of both")
+            } else {
+                w
+            };
+            assert_eq!(p, of);
+        }
+    }
+
+    /// The rule a load without a bulk pass cuts by, stated apart from
+    /// [`SubBlocks`]: the largest power of two of whole chunks, 16 at most,
+    /// wherever the run starts.
+    fn default_rule(cuts: &[Range<usize>], from: usize, end: usize) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        let mut k = from;
+        while k < end {
+            let run = cuts[k..end].iter().take_while(|c| c.len() == CHUNK).count();
+            let n = [16, 8, 4, 2, 1].into_iter().find(|&n| n <= run);
+            out.push(k..k + n.unwrap_or(1));
+            k += n.unwrap_or(1);
+        }
+        out
+    }
+
+    /// A batch's chunks as a prompt call cuts them: at multiples of [`CHUNK`].
+    fn cuts_of(batch: &Range<usize>) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        let mut at = batch.start;
+        while at < batch.end {
+            let next = ((at / CHUNK + 1) * CHUNK).min(batch.end);
+            out.push(at..next);
+            at = next;
+        }
+        out
+    }
+
+    /// Batches of 20,000 calls: a first position below 65,536, 1 to 4,096
+    /// ids, a batch cut of 64 to [`T_MAX`], and two starts in each batch's
+    /// chunks. `check` gets a batch's chunks and the starts.
+    fn random_calls(mut check: impl FnMut(&[Range<usize>], usize, usize)) {
+        // splitmix64.
+        let mut state = 0x6473_3431_7375_6273_u64;
+        let mut draw = |below: usize| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            usize::try_from((z ^ (z >> 31)) % below as u64).expect("below a usize")
+        };
+        for _ in 0..20_000 {
+            let (first, n) = (draw(65_536), 1 + draw(4_096));
+            let cut = 64 << draw(4);
+            for batch in runtime::prompt::batches(first, n, cut) {
+                let cuts = cuts_of(&batch);
+                let (a, b) = (draw(cuts.len() + 1), draw(cuts.len() + 1));
+                check(&cuts, a.min(b), a.max(b));
+            }
+        }
+    }
+
+    /// Without the one launch — every layer of a load without a bulk pass, and
+    /// the latent parts of one with it — a batch is cut by the default rule
+    /// wherever it starts, and into no more sub-blocks than that rule's bound
+    /// (the timing events are counted by it).
+    #[test]
+    fn the_default_sub_blocks_know_no_staging_edge() {
+        let mut crossed = 0;
+        random_calls(|cuts, run, full| {
+            for (k, end) in [(run, full), (full, cuts.len()), (0, cuts.len())] {
+                let got: Vec<_> = SubBlocks::new(cuts, k, end, false).collect();
+                assert_eq!(
+                    got,
+                    default_rule(cuts, k, end),
+                    "{cuts:?} from {k} to {end}"
+                );
+                assert!(got.len() <= 2 + (end - k) / 16 + 4);
+                assert!(got.len() <= SubBlocks::bound(end - k, false));
+                crossed += got
+                    .iter()
+                    .filter(|sb| {
+                        cuts[sb.start].start / SUB_TOKENS != (cuts[sb.end - 1].end - 1) / SUB_TOKENS
+                    })
+                    .count();
+            }
+        });
+        // The calls reach what tells the two rules apart.
+        assert!(
+            crossed > 10_000,
+            "{crossed} sub-blocks cross a multiple of 128"
+        );
+        assert_eq!(SubBlocks::bound(CHUNKS_MAX + 1, false), 2 + 66 / 16 + 4);
+        // By hand: 512 positions from 8 are 64 whole chunks.
+        let cuts = cuts_of(&(8..520));
+        let sizes = |one_launch| -> Vec<usize> {
+            SubBlocks::new(&cuts, 0, cuts.len(), one_launch)
+                .map(|sb| sb.len())
+                .collect()
+        };
+        assert_eq!(sizes(false), [16, 16, 16, 16]);
+        assert_eq!(sizes(true), [8, 4, 2, 1, 16, 16, 16, 1]);
+    }
+
+    /// With the one launch, a sub-block's rows stay inside the staging: its
+    /// positions modulo [`staging_rows`] rise by one from its first to its
+    /// last. The sub-blocks cover the chunks in order, at a count of
+    /// [`SUB_COUNTS`], within the bound.
+    #[test]
+    fn a_one_launch_sub_block_never_passes_the_staging() {
+        let rows = staging_rows(true);
+        random_calls(|cuts, run, full| {
+            for (k, end) in [(run, full), (full, cuts.len()), (0, cuts.len())] {
+                let subs: Vec<_> = SubBlocks::new(cuts, k, end, true).collect();
+                let mut at = k;
+                for sb in &subs {
+                    assert_eq!(sb.start, at, "{cuts:?}: {subs:?}");
+                    at = sb.end;
+                    let (first, last) = (cuts[sb.start].start, cuts[sb.end - 1].end);
+                    assert!(
+                        first % rows + (last - first) <= rows,
+                        "positions {first}..{last} pass the staging's last row"
+                    );
+                    assert!(SUB_COUNTS.contains(&(last - first)));
+                }
+                assert_eq!(at, end.max(k));
+                assert!(subs.len() <= SubBlocks::bound(end - k, true));
+            }
+        });
+    }
+
+    /// An engram site adds its rows' q8 form and its gates to the front:
+    /// V4.1's rows, 6,144 values, and its projection, 25,600, fit the
+    /// attention's buffers.
+    #[test]
+    fn an_engram_site_adds_its_rows_q8_form_and_gates() {
+        let with = Hparams::v41_fixture_model();
+        let mut without = with.clone();
+        without.engram = None;
+        let front = |hp: &Hparams| BulkFront::of(hp).add(Part::new(BULK)).bytes();
+        // 512 tokens of 96 steps of 80 bytes, and of four f32 gates.
+        assert_eq!(front(&with) - front(&without), 3_932_160 + 8_192);
     }
 
     /// The made figures of a body that allocated a part short are refused,

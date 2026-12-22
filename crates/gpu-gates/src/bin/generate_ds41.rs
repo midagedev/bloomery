@@ -282,6 +282,13 @@
 //! under `cost` with its state at the run's end. The rows and lines are the
 //! lookup's; a `load draft=dspark` line follows the `load` line.
 //!
+//! `BLOOMERY_FORCE_IDS=<path>:<offset>` takes every generated id, token 0's
+//! included, from a file of ids (one a line, the first `offset` lines
+//! skipped) whatever the row's argmax, so two arms decode one text and differ
+//! in what the prompt call left behind. Every arm starts at the file's
+//! `offset`. Refused by name beside a draft, the finite probe, several slots
+//! and `--ignore-eos`.
+//!
 //! `BLOOMERY_GEN_SLOTS=N` (unset or 1 is the one-sequence run above, line
 //! for line) decodes N streams in one pass (`GpuModel::step_slots`, the
 //! body's `SlotRows` pass of a row a slot; N past its `MAX_ROWS` is refused
@@ -413,9 +420,10 @@ mod drive {
     use bloomery_gpu_gates::{Fnv1a64, GateError, data_dir, ref_model_path, residency};
     use bloomery_levers::{
         CARD_BUDGET, CARD_DONTNEED, CED, CHECK_FINITE, DRAFT, ENGRAM_HELPER, EXPERT_RANK,
-        GEN_SLOTS, HOST_LANES, HOST_LOCK, HOST_POPULATE, HOSTSTREAM, Levers, MTP_WIDTH, NL_WEIGHTS,
-        PIN_MAIN, PREFILL, PREFILL_CUT, PREFILL_GROUP, R8, RESIDENCY, ROUTE_CENSUS, ROUTE_MASK,
-        ROUTE_RESIDENT_BONUS, ROUTE_TOPK, ResidencyAt, ResidencyPick, STEP_STATS, WARM_PROFILE,
+        FORCE_IDS, GEN_SLOTS, HOST_LANES, HOST_LOCK, HOST_POPULATE, HOSTSTREAM, Levers, MTP_WIDTH,
+        NL_WEIGHTS, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_CUT, PREFILL_GROUP, R8, RESIDENCY,
+        ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_TOPK, ResidencyAt, ResidencyPick,
+        STEP_STATS, WARM_PROFILE,
     };
     use gguf::Split;
     use model::arch::deepseek41::hparams::Hparams;
@@ -423,8 +431,8 @@ mod drive {
     use model::placement::{Machine, Plan, workstation};
     use runtime::width::{Choosing, Chosen, Mode as WidthMode, Rule, Wall};
     use runtime::{
-        Advance, Committed, GenOutcome, Lookup, PassSink, Pick, Picked, RowLogits, Speculative,
-        Stop, StopReason, Target, Want,
+        Advance, Committed, Exhausted, Forced, GenOutcome, Lookup, PassSink, Pick, Picked, Plain,
+        RowLogits, Speculative, Stop, StopReason, Target, Want,
     };
 
     use crate::draft::{Draft, open_dspark};
@@ -823,6 +831,7 @@ mod drive {
         CED,
         PREFILL,
         PREFILL_GROUP,
+        PREFILL_BULK,
         PREFILL_CUT,
         ENGRAM_HELPER,
         STEP_STATS,
@@ -834,6 +843,7 @@ mod drive {
         DRAFT,
         MTP_WIDTH,
         CHECK_FINITE,
+        FORCE_IDS,
         HOST_POPULATE,
         HOST_LOCK,
         CARD_DONTNEED,
@@ -964,6 +974,24 @@ mod drive {
                 }
             )
             .into());
+        }
+        let given = given_ids(&levers, &runs)?;
+        if given.is_some() {
+            let beside = [
+                ("BLOOMERY_DRAFT", draft != Draft::Off),
+                ("BLOOMERY_CHECK_FINITE=1", check_finite),
+                ("BLOOMERY_GEN_SLOTS", slots > 1),
+                (
+                    "--ignore-eos",
+                    runs.iter().any(|r| !r.a.diag.ignore_eos.is_empty()),
+                ),
+            ];
+            if let Some((what, _)) = beside.iter().find(|(_, set)| *set) {
+                return Err(format!(
+                    "{FORCE_IDS} gives one stream's ids to plain steps; {what} is refused with it"
+                )
+                .into());
+            }
         }
         if draft != Draft::Off && runs.iter().any(|r| r.a.n_gen < 2) {
             return Err(format!(
@@ -1206,8 +1234,17 @@ mod drive {
                 }
                 let view = pre.arm(i, r)?;
                 let fed = r.fed(feed_mode, view.as_ref().or(call.as_ref()), s)?;
-                let ran = if r.a.diag.ignore_eos.is_empty() {
-                    decode(s, &r.a, &fed, &mut runtime::Plain, "steps", |_| {})
+                let ran = if let Some(ids) = &given {
+                    decode(
+                        s,
+                        &r.a,
+                        &fed,
+                        &mut GivenText::new(&mut Plain, ids),
+                        "steps",
+                        |_| {},
+                    )
+                } else if r.a.diag.ignore_eos.is_empty() {
+                    decode(s, &r.a, &fed, &mut Plain, "steps", |_| {})
                 } else {
                     let mut adv = NoEog::new(r.a.diag.ignore_eos.clone());
                     decode(s, &r.a, &fed, &mut adv, "steps", |_| {})
@@ -1832,11 +1869,12 @@ mod drive {
                     (0..p.need.layers.len())
                         .map(|i| {
                             let (run, full) = p.starts(b, i);
+                            let (part, block) = p.sub_blocks(b, i);
                             LbView {
                                 run,
                                 full,
-                                part: p.sub_blocks(b, run, full),
-                                block: p.sub_blocks(b, full, usize::MAX),
+                                part,
+                                block,
                             }
                         })
                         .collect()
@@ -1949,9 +1987,14 @@ mod drive {
     }
 
     /// `BLOOMERY_CHECK_FINITE` as the levers hold it, refused beside `--time`,
-    /// the draft and the step stats.
+    /// the draft, the step stats and a bulk prompt pass, which its feed of
+    /// steps would never run.
     fn finite_lever(a: &Args, draft: Draft, levers: &Levers) -> Result<bool, GateError> {
         let on = levers.check_finite();
+        bloomery_levers::bulk_beside_steps(
+            levers.prefill_bulk().unwrap_or(0),
+            on.then_some("BLOOMERY_CHECK_FINITE=1"),
+        )?;
         let beside = [
             (
                 a.timed,
@@ -2023,6 +2066,65 @@ mod drive {
             stepped,
         });
         Ok(stepped)
+    }
+
+    /// `BLOOMERY_FORCE_IDS`'s ids: the file's lines from the offset on, one
+    /// id each. Refused by name: a line that is no id, and a file with fewer
+    /// ids from the offset than the longest arm's `-n`.
+    fn given_ids(levers: &Levers, runs: &[ArmRun]) -> Result<Option<Vec<u32>>, GateError> {
+        let Some((path, offset)) = levers.force_ids() else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("{FORCE_IDS}: {} was not read: {e}", path.display()))?;
+        let ids = runtime::ids_from(&text, usize::try_from(offset)?)
+            .map_err(|e| format!("{FORCE_IDS}: {} {e}", path.display()))?;
+        let need = runs.iter().map(|r| r.a.n_gen).max().unwrap_or(0);
+        if ids.len() < need {
+            return Err(format!(
+                "{FORCE_IDS}: {} holds {} ids from line {offset}; this run takes {need}",
+                path.display(),
+                ids.len()
+            )
+            .into());
+        }
+        Ok(Some(ids))
+    }
+
+    /// One step a pass over a given text: every generated id, token 0's
+    /// included, is the text's next, whatever the row's argmax.
+    struct GivenText<'a>(Picked<'a, Plain, Given<'a>>);
+
+    /// The text's ids, the end of them an error.
+    type Given<'a> = Forced<'a, fn(Exhausted) -> SessionError>;
+
+    impl<'a> GivenText<'a> {
+        fn new(plain: &'a mut Plain, ids: &'a [u32]) -> GivenText<'a> {
+            GivenText(Picked::new(
+                plain,
+                Forced::new(ids, |e| SessionError::Caller(Box::new(e))),
+            ))
+        }
+    }
+
+    impl Advance<Session<Body>> for GivenText<'_> {
+        fn prompt(&mut self, t: &mut Session<Body>, ids: &[u32]) -> Result<u32, SessionError> {
+            let argmax = self.0.prompt(t, ids)?;
+            self.0.first(t, argmax)
+        }
+
+        fn begin(&mut self, t: &Session<Body>, p: &[u32], f: u32) -> Result<(), SessionError> {
+            self.0.begin(t, p, f)
+        }
+
+        fn pass(
+            &mut self,
+            t: &mut Session<Body>,
+            last: u32,
+            out: &mut Vec<u32>,
+        ) -> Result<Committed, SessionError> {
+            self.0.pass(t, last, out)
+        }
     }
 
     /// The plain advance under the finite probe: every fed id and every
@@ -2372,6 +2474,31 @@ mod drive {
     /// and end when it streamed.
     fn print_union(m: &mut Deepseek41Model, base: &HybridStats) -> Result<(), GateError> {
         let stats = m.body_parts("generate_ds41")?.2.take_prefill_stats();
+        if let Some(st) = m.body_parts("generate_ds41")?.2.take_bulk_stats() {
+            let (lane, share) = (st.lane, st.share);
+            println!(
+                "bulk pass: {} layers, {} experts copied ({:.2} GB, {:.1} ms of fill summed over the \
+                 lane's threads), {} on the host ({} slots), {} idle; the pass's thread waited \
+                 {:.1} ms for routes and split {:.1} ms, the unions' ran {:.1} ms; device buffers {:.2} GB",
+                st.layers,
+                lane.experts,
+                lane.bytes as f64 / 1e9,
+                lane.fill_us as f64 / 1e3,
+                share.hosted,
+                share.host_slots,
+                share.idle,
+                share.wait_us as f64 / 1e3,
+                share.split_us as f64 / 1e3,
+                share.serve_us as f64 / 1e3,
+                st.device_bytes as f64 / 1e9
+            );
+            let loans = st.loans;
+            println!(
+                "bulk loans: {loans}; filled again in {:.1} ms, picked in {:.1} ms",
+                loans.fill_us as f64 / 1e3,
+                loans.pick_us as f64 / 1e3
+            );
+        }
         let b = m.body("generate_ds41")?;
         let s = b.hybrid().stats();
         Record::new(&record::STAT_PREFILL)

@@ -18,10 +18,14 @@
 //!    step's own m-column launcher a chunk ([`DenseKernels::enqueue_m`],
 //!    reading the f32 form of the normed rows), each copy token-major one
 //!    launch;
-//! 3. per chunk, in position order — the stages that carry state from a
-//!    position to the next: the compressor's pooled row and index key, the
-//!    latent row into the staging (before the block, into the ring), the
-//!    indexer, the staged attention and its commit;
+//! 3. in position order, the stages that carry state from a position to the
+//!    next. A layer that owns no compressor and runs no indexer runs them in
+//!    the block once a sub-block ([`block_rows`]): the latent rows into the
+//!    staging, the staged attention over the lists the layer's stream kept
+//!    for the batch, and the commit. Elsewhere they run a chunk at a time
+//!    ([`chunk_rows`]): the compressor's pooled row and index key, the latent
+//!    row into the staging (before the block, into the ring), the indexer,
+//!    the staged attention and its commit;
 //! 4. per sub-block of the block, after its chunks: the inverse rope, the
 //!    heads' q8_1 form, wo_a's block diagonal, wo_a's q8_1 form, wo_b and
 //!    its copy token-major into the layer's output;
@@ -39,9 +43,11 @@
 //! ([`LayerTensors`]).
 //!
 //! A sub-block is a chunk shorter than [`HC_MAX_TOKENS`] alone, or a run of
-//! 1, 2, 4, 8 or 16 whole chunks ([`SubBlocks`]): the fused norm writes the
-//! q8_1 form of exactly its tokens, so the batch keeps one per token count a
-//! sub-block can have ([`SUB_COUNTS`]).
+//! 1, 2, 4, 8 or 16 whole chunks ([`SubBlocks`], the prompt batch's sizing's):
+//! the fused norm writes the q8_1 form of exactly its tokens, so the batch
+//! keeps one per token count a sub-block can have ([`SUB_COUNTS`]). Where a
+//! bulk load attends a sub-block in one launch ([`block_rows`]), its rows stage
+//! at once, and the cut keeps them inside the staging.
 
 use std::ops::Range;
 
@@ -55,14 +61,21 @@ use crate::params::ImageLayout;
 use crate::span::{span, span_mut};
 use bloomery_gpu::hc::{HcFn, HcFnArgs};
 
+mod wide;
+
+pub use wide::WideProj;
+use wide::WideWeights;
+
 const WHAT_BATCH: &str = "deepseek41 AttnBatch";
 
 pub use model::arch::deepseek41::batch::SUB_TOKENS;
-/// Whole chunks a sub-block holds at most; the tokens it holds at most; its
-/// token counts, ascending: a short chunk's, a whole chunk's, and runs of 2,
-/// 4, 8 and 16 whole chunks. The prompt batch's sizing owns them
-/// ([`batch41`]), which sizes the buffers by them.
-use model::arch::deepseek41::batch::{self as batch41, AttnBatchLens, SUB_CHUNKS, SUB_COUNTS};
+/// The tokens a sub-block holds at most; its token counts, ascending: a short
+/// chunk's, a whole chunk's, and runs of 2, 4, 8 and 16 whole chunks; and the
+/// cut itself. The prompt batch's sizing owns them ([`batch41`]), which sizes
+/// the buffers by them.
+use model::arch::deepseek41::batch::{
+    self as batch41, AttnBatchCard, AttnBatchLens, SUB_COUNTS, SubBlocks, WideLens,
+};
 // The sizing's chunk and HC_PRE piece are the kernels'.
 const _: () = assert!(batch41::CHUNK == HC_MAX_TOKENS && batch41::HC_PIECE == HC_PIECE);
 const _: () = assert!(batch41::INDEX_HEADS == indexer::HEADS);
@@ -70,55 +83,9 @@ const _: () = assert!(batch41::INDEX_HEADS == indexer::HEADS);
 /// Events [`AttnBatch`] records around a layer's projection phases at most
 /// when timed: a start and an end for each sub-block's phase before its
 /// chunks and after them, over a latent part and a block of at most
-/// [`sub_block_bound`] sub-blocks each.
-fn phase_events(chunks: usize) -> usize {
-    2 * 3 * sub_block_bound(chunks)
-}
-
-/// The most sub-blocks [`SubBlocks`] cuts `chunks` chunks into: a short
-/// chunk at either end, the runs of [`SUB_CHUNKS`], and one run of each
-/// smaller power of two.
-fn sub_block_bound(chunks: usize) -> usize {
-    2 + chunks / SUB_CHUNKS + SUB_CHUNKS.trailing_zeros() as usize
-}
-
-/// The chunks `k .. end` of `cuts` as sub-blocks, in order: a chunk shorter
-/// than [`HC_MAX_TOKENS`] alone (only a batch's first and last chunk can
-/// be), and each run of whole chunks as runs of [`SUB_CHUNKS`], then of 8,
-/// 4, 2 and 1 — so a sub-block's token count is one of [`SUB_COUNTS`].
-struct SubBlocks<'a> {
-    cuts: &'a [Range<usize>],
-    k: usize,
-    end: usize,
-}
-
-impl<'a> SubBlocks<'a> {
-    fn new(cuts: &'a [Range<usize>], k: usize, end: usize) -> SubBlocks<'a> {
-        SubBlocks { cuts, k, end }
-    }
-}
-
-impl Iterator for SubBlocks<'_> {
-    type Item = Range<usize>;
-
-    fn next(&mut self) -> Option<Range<usize>> {
-        let k = self.k;
-        if k >= self.end {
-            return None;
-        }
-        let whole = |j: usize| self.cuts[j].len() == HC_MAX_TOKENS;
-        let n = if whole(k) {
-            let run = (k..self.end)
-                .take_while(|&j| whole(j))
-                .count()
-                .min(SUB_CHUNKS);
-            1 << (usize::BITS - 1 - run.leading_zeros())
-        } else {
-            1
-        };
-        self.k = k + n;
-        Some(k..k + n)
-    }
+/// [`SubBlocks::bound`] sub-blocks each (`one_launch`: a bulk load's).
+fn phase_events(chunks: usize, one_launch: bool) -> usize {
+    2 * 3 * SubBlocks::bound(chunks, one_launch)
 }
 
 /// `n`'s place in [`SUB_COUNTS`], refused for a count no sub-block has or
@@ -137,8 +104,9 @@ fn count_at(n: usize, held: usize) -> Result<usize, GpuError> {
         })
 }
 
-/// A layer's caches as one chunk of a prompt batch reads and writes them:
-/// its window ring and shadow, its compressed rows, and the chunk's list.
+/// A layer's caches as a prompt batch reads and writes them: its window ring
+/// and shadow, its compressed rows, and the batch's list, an entry run a token
+/// of the batch.
 pub struct ChunkCaches<'a> {
     pub ring: &'a mut DeviceTensor<u16>,
     pub shadow: &'a mut DeviceTensor<u16>,
@@ -146,10 +114,10 @@ pub struct ChunkCaches<'a> {
     pub selection: Selection<'a>,
 }
 
-/// Where [`AttnChain::enqueue_batch_layer`] finds chunk `k`'s caches: the
-/// layer's, with the chunk's list.
+/// Where [`AttnChain::enqueue_batch_layer`] finds the layer's caches, borrowed
+/// anew for each run of tokens it enqueues.
 pub trait ChunkSource {
-    fn chunk(&mut self, k: usize) -> Result<ChunkCaches<'_>, GpuError>;
+    fn caches(&mut self) -> Result<ChunkCaches<'_>, GpuError>;
 }
 
 /// What a layer of a prompt batch reads and writes besides its caches.
@@ -176,6 +144,9 @@ pub struct BatchIo<'a> {
     /// The layer-batch's queue entries: the sub-layer adds each entry it
     /// enqueues, where it enqueues it.
     pub entries: &'a mut u64,
+    /// In a bulk pass, the buffers a block's projections run batch-wide in,
+    /// on the layers that take them ([`WideProj`]).
+    pub wide: Option<&'a mut WideProj>,
 }
 
 /// The queue entries a layer-batch's sites enqueue — launches, copies, event
@@ -354,11 +325,99 @@ pub struct AttnBatch {
     /// it is uploaded from.
     tables: DeviceBuffer<f32>,
     tables_host: Vec<f32>,
+    /// The buffers of a sub-block's one attention launch, in a bulk load.
+    whole: Option<WholeRows>,
     /// With card timing on: an event pair around each projection phase, the
     /// pairs recorded since the last [`AttnBatch::take_card_ms`].
     marks: Vec<CudaEvent>,
     marked: usize,
     timed: bool,
+}
+
+/// What a sub-block's attention runs in as one launch ([`block_rows`]).
+struct WholeRows {
+    /// Per token of a sub-block: the latent row in f32 and its heads'
+    /// partials.
+    kv_row: DeviceBuffer<f32>,
+    part_v: DeviceBuffer<f32>,
+    part_ms: DeviceBuffer<f32>,
+    /// Per batch of the group, per token: its position; and per class of
+    /// layer — the window's alone, then each stream's — its window keys and
+    /// compressed rows ([`AttnArgs::vis`]). Staged and uploaded with the
+    /// tables.
+    pos: DeviceBuffer<u32>,
+    pos_host: Vec<u32>,
+    vis: DeviceBuffer<u32>,
+    vis_host: Vec<u32>,
+    /// Tokens of a batch, and classes of [`WholeRows::vis`].
+    tokens: usize,
+    classes: usize,
+}
+
+impl WholeRows {
+    fn new(
+        stream: &CudaStream,
+        lens: &WideLens,
+        tokens: usize,
+        classes: usize,
+    ) -> Result<WholeRows, GpuError> {
+        Ok(WholeRows {
+            kv_row: DeviceBuffer::zeroed(stream, lens.kv_row)?,
+            part_v: DeviceBuffer::zeroed(stream, lens.part_v)?,
+            part_ms: DeviceBuffer::zeroed(stream, lens.part_ms)?,
+            pos: DeviceBuffer::zeroed(stream, lens.pos)?,
+            pos_host: vec![0; lens.pos],
+            vis: DeviceBuffer::zeroed(stream, lens.vis)?,
+            vis_host: vec![0; lens.vis],
+            tokens,
+            classes,
+        })
+    }
+
+    fn device_bytes(&self) -> usize {
+        self.kv_row.num_bytes()
+            + self.part_v.num_bytes()
+            + self.part_ms.num_bytes()
+            + self.counts_bytes()
+    }
+
+    /// The positions' and counts' bytes, which are laid out a batch at a time.
+    fn counts_bytes(&self) -> usize {
+        self.pos.num_bytes() + self.vis.num_bytes()
+    }
+
+    /// Where class `class`'s counts of the group's batch `set` start in
+    /// [`WholeRows::vis`].
+    fn vis_at(&self, set: usize, class: usize) -> usize {
+        (set * self.classes + class) * 2 * self.tokens
+    }
+
+    /// The positions and counts of the group's batch `set` from its token `at`
+    /// on, `img`'s `m` tokens', into the host copy.
+    fn stage(&mut self, img: &crate::params::ImageView<'_>, set: usize, at: usize, m: usize) {
+        for t in 0..m {
+            let tok = img.token(t);
+            self.pos_host[set * self.tokens + at + t] = tok.pos;
+            for class in 0..self.classes {
+                let rows = match class {
+                    0 => 0,
+                    s => img.stream(s - 1).n_visible[t],
+                };
+                let dst = self.vis_at(set, class) + 2 * (at + t);
+                self.vis_host[dst..dst + 2].copy_from_slice(&[tok.len, rows]);
+            }
+        }
+    }
+
+    /// The first `sets` batches' host copies to the card, a transfer each.
+    fn upload(&mut self, stream: &CudaStream, sets: usize) -> Result<(), GpuError> {
+        let (len, vis) = (sets * self.tokens, self.vis_at(sets, 0));
+        let mut dst = span_mut(WHAT_BATCH, &mut self.pos, 0, len)?;
+        dst.copy_from_host(stream, &self.pos_host[..len])?;
+        let mut dst = span_mut(WHAT_BATCH, &mut self.vis, 0, vis)?;
+        dst.copy_from_host(stream, &self.vis_host[..vis])?;
+        Ok(())
+    }
 }
 
 /// A q8_1 form of `m` columns of `k` values: past eight columns only the
@@ -394,6 +453,7 @@ impl AttnBatch {
         .iter()
         .map(|b| b.num_bytes())
         .sum::<usize>()
+            + self.whole.as_ref().map_or(0, WholeRows::device_bytes)
             + self.comp_raw.as_ref().map_or(0, DeviceBuffer::num_bytes)
             + self.comp.as_ref().map_or(0, |c| c.whole().num_bytes());
         let acts = self
@@ -407,11 +467,11 @@ impl AttnBatch {
         f32s + acts + self.hc_pre.device_bytes()
     }
 
-    /// Of [`AttnBatch::device_bytes`], the rope tables of every batch of a
-    /// group.
+    /// Of [`AttnBatch::device_bytes`], the rope tables, positions and visible
+    /// counts of every batch of a group.
     #[must_use]
     pub fn tables_bytes(&self) -> usize {
-        self.tables.num_bytes()
+        self.tables.num_bytes() + self.whole.as_ref().map_or(0, WholeRows::counts_bytes)
     }
 
     /// How the tables are laid out ([`batch_table`]).
@@ -422,10 +482,10 @@ impl AttnBatch {
         }
     }
 
-    /// A chunk's rope tables into the host copy of the group's batch `set`
-    /// at its batch tokens `tokens`: the chunk's token `t`'s tables of the
-    /// chunk image `words` (of `layout`) as
-    /// [`ImageView::table`](crate::params::ImageView::table) reads them.
+    /// A chunk's rope tables, positions and visible counts into the host copy
+    /// of the group's batch `set` at its batch tokens `tokens`: the chunk's
+    /// token `t`'s of the chunk image `words` (of `layout`) as
+    /// [`ImageView`](crate::params::ImageView) reads them.
     /// Refused past the group's batches, the batch's tokens or the image's.
     pub fn stage_tables(
         &mut self,
@@ -441,6 +501,10 @@ impl AttnBatch {
             || at + m > self.tokens
             || m > layout.dims().tokens
             || layout.dims().rope_dims != nd
+            || self
+                .whole
+                .as_ref()
+                .is_some_and(|w| layout.streams().len() + 1 != w.classes)
         {
             return Err(GpuError::Shape {
                 what: WHAT_BATCH,
@@ -466,11 +530,14 @@ impl AttnBatch {
                 }
             }
         }
+        if let Some(whole) = &mut self.whole {
+            whole.stage(&img, set, at, m);
+        }
         Ok(())
     }
 
-    /// The host copy of the first `sets` batches' tables to the card, one
-    /// transfer; it waits for the stream.
+    /// The host copy of the first `sets` batches' tables, positions and
+    /// counts to the card, a transfer each; it waits for the stream.
     pub fn upload_tables(&mut self, stream: &CudaStream, sets: usize) -> Result<(), GpuError> {
         let len = sets * Table::ALL.len() * self.tokens * self.rope_dims;
         if sets == 0 || sets > self.sets {
@@ -481,15 +548,10 @@ impl AttnBatch {
         }
         let mut dst = span_mut(WHAT_BATCH, &mut self.tables, 0, len)?;
         dst.copy_from_host(stream, &self.tables_host[..len])?;
-        Ok(())
-    }
-
-    /// Batch chunks `k .. end` of `cuts` as the sub-blocks the projections
-    /// run over ([`AttnChain::enqueue_batch_layer`]), in order: a prompt
-    /// call's plan prints them.
-    #[must_use]
-    pub fn sub_blocks(cuts: &[Range<usize>], k: usize, end: usize) -> Vec<Range<usize>> {
-        SubBlocks::new(cuts, k, end.min(cuts.len())).collect()
+        match &mut self.whole {
+            Some(whole) => whole.upload(stream, sets),
+            None => Ok(()),
+        }
     }
 
     /// Time each layer's projection phases with events from the next layer
@@ -503,7 +565,8 @@ impl AttnBatch {
         on: bool,
         layer_batches: usize,
     ) -> Result<(), GpuError> {
-        let want = layer_batches * phase_events(self.tokens.div_ceil(HC_MAX_TOKENS) + 1);
+        let chunks = self.tokens.div_ceil(HC_MAX_TOKENS) + 1;
+        let want = layer_batches * phase_events(chunks, self.whole.is_some());
         while on && self.marks.len() < want {
             self.marks.push(
                 gpu.context()
@@ -626,13 +689,19 @@ impl AttnChain {
         gpu: &Gpu,
         hp: &Hparams,
         tokens: usize,
-        sets: usize,
+        (sets, whole): (usize, bool),
     ) -> Result<AttnBatch, GpuError> {
         let d = &self.dims;
         let stream = gpu.stream();
         let any_source = self.plans.iter().any(|p| p.source.is_some());
-        let any_indexer = self.plans.iter().any(|p| p.indexer.is_some());
-        let lens = AttnBatchLens::of(hp, tokens, sets, any_source, any_indexer);
+        let card = AttnBatchCard {
+            any_source,
+            any_indexer: self.plans.iter().any(|p| p.indexer.is_some()),
+            whole,
+            segs: self.segs,
+            streams: self.words.layout.streams.len(),
+        };
+        let lens = AttnBatchLens::of(hp, tokens, sets, card);
         let (s, nd) = (lens.sub, d.rope_dims);
         let groups = d.n_head * d.head_dim / d.group_k;
         let counts: Vec<usize> = SUB_COUNTS.iter().copied().filter(|&c| c <= s).collect();
@@ -689,6 +758,11 @@ impl AttnChain {
             out: zeroed(14)?,
             tables: zeroed(15)?,
             tables_host: vec![0.0; lens.f32s[15]],
+            whole: lens
+                .wide
+                .as_ref()
+                .map(|w| WholeRows::new(stream, w, tokens, 1 + card.streams))
+                .transpose()?,
             marks: Vec::new(),
             marked: 0,
             timed: false,
@@ -764,6 +838,7 @@ impl AttnChain {
             fold_out,
             staging,
             entries,
+            wide,
         } = io;
         let n = cuts.len();
         let base = cuts.first().map_or(0, |r| r.start);
@@ -839,24 +914,73 @@ impl AttnChain {
         } else {
             None
         };
-        for sb in SubBlocks::new(cuts, run, full) {
+        for sb in SubBlocks::new(cuts, run, full, false) {
             b.mark(stream, &mut ent)?;
             sub_pre(&cx, b, &sb, fold_in, false, &mut ent)?;
             b.mark(stream, &mut ent)?;
             for k in sb.clone() {
                 let o = cx.token(k) - cx.token(sb.start);
-                let c = caches.chunk(k)?;
-                chunk_rows(&cx, scratch, b, k, o, c, None, &mut ent)?;
+                let c = caches.caches()?;
+                chunk_rows(&cx, scratch, b, None, k, o, c, None, &mut ent)?;
             }
         }
-        for sb in SubBlocks::new(cuts, full, n) {
+        // A sub-block's attention is one launch where nothing in it reads
+        // what a chunk before it wrote.
+        let whole = b.whole.is_some() && lp.one_launch;
+        // The importance collector reads the sub-block launches' inputs.
+        let wide = wide
+            .filter(|_| full < n && bloomery_gpu::imatrix::collector().is_none())
+            .zip(WideWeights::of(&t, d));
+        // The chunks the sub-block launches below still have to run.
+        let rest = if let Some((p, ww)) = wide {
+            b.mark(stream, &mut ent)?;
+            wide::pre(&cx, b, p, &ww, fold_in, (t_full, tokens), &mut ent)?;
+            b.mark(stream, &mut ent)?;
+            for sb in SubBlocks::new(cuts, full, n, whole) {
+                if whole {
+                    let io = Some((&mut *p, t_full));
+                    block_rows(&cx, b, io, &sb, caches.caches()?, staging, &mut ent)?;
+                    continue;
+                }
+                b.mark(stream, &mut ent)?;
+                wide::side(&cx, b, p, &ww, &sb, t_full, &mut ent)?;
+                b.mark(stream, &mut ent)?;
+                for k in sb.clone() {
+                    let o = cx.token(k) - cx.token(sb.start);
+                    let io = Some((&mut *p, cx.token(k) - t_full));
+                    let c = caches.caches()?;
+                    chunk_rows(&cx, scratch, b, io, k, o, c, Some(&mut *staging), &mut ent)?;
+                }
+            }
+            b.mark(stream, &mut ent)?;
+            wide::post(&cx, b, p, &ww, (t_full, tokens), &mut ent)?;
+            b.mark(stream, &mut ent)?;
+            n
+        } else {
+            full
+        };
+        for sb in SubBlocks::new(cuts, rest, n, whole) {
             b.mark(stream, &mut ent)?;
             sub_pre(&cx, b, &sb, fold_in, true, &mut ent)?;
             b.mark(stream, &mut ent)?;
-            for k in sb.clone() {
-                let o = cx.token(k) - cx.token(sb.start);
-                let c = caches.chunk(k)?;
-                chunk_rows(&cx, scratch, b, k, o, c, Some(&mut *staging), &mut ent)?;
+            if whole {
+                block_rows(&cx, b, None, &sb, caches.caches()?, staging, &mut ent)?;
+            } else {
+                for k in sb.clone() {
+                    let o = cx.token(k) - cx.token(sb.start);
+                    let c = caches.caches()?;
+                    chunk_rows(
+                        &cx,
+                        scratch,
+                        b,
+                        None,
+                        k,
+                        o,
+                        c,
+                        Some(&mut *staging),
+                        &mut ent,
+                    )?;
+                }
             }
             b.mark(stream, &mut ent)?;
             sub_post(&cx, b, &sb, &mut ent)?;
@@ -1056,98 +1180,13 @@ fn sub_pre(
     }
     collect_normed(cx, &b.normed, n)?;
     if let Some(st) = &t.source {
-        let missing = GpuError::State {
-            what: WHAT_BATCH,
-            missing: "the compressor's batch buffers",
+        let bufs = CompBufs {
+            raw: &mut b.comp_raw,
+            comp: &mut b.comp,
+            acts: &mut b.normed_acts,
+            sub: b.sub,
         };
-        let (Some(raw), Some(comp)) = (b.comp_raw.as_mut(), b.comp.as_mut()) else {
-            return Err(missing);
-        };
-        let width = compress::WIDTH;
-        // The gate's rows of a split pair go after a sub-block's kv rows.
-        let gate_at = b.sub * width;
-        let split_parts = &[(COMP_KV, 0, width, 0), (COMP_SCORE, gate_at, width, 0)];
-        let parts: &[(usize, usize, usize, usize)] = match &st.proj {
-            SourceProj::Joint(j) => {
-                ent.one(gpu.enqueue_gemv_q3k_groups(j, &b.normed_acts[at], groups, raw))?;
-                &[
-                    (COMP_KV, 0, 2 * width, 0),
-                    (COMP_SCORE, 0, 2 * width, width),
-                ]
-            }
-            SourceProj::Split { kv, gate } => {
-                project_chunked(
-                    cx,
-                    *kv,
-                    d.n_embd,
-                    &b.normed,
-                    &mut b.normed_acts,
-                    sb,
-                    RowsPart {
-                        total_rows: width,
-                        r0: 0,
-                        rows: width,
-                    },
-                    raw,
-                    ent,
-                )?;
-                let mut gate_rows = span_mut(WHAT_BATCH, raw, gate_at, b.sub * width)?;
-                project_chunked(
-                    cx,
-                    *gate,
-                    d.n_embd,
-                    &b.normed,
-                    &mut b.normed_acts,
-                    sb,
-                    RowsPart {
-                        total_rows: width,
-                        r0: 0,
-                        rows: width,
-                    },
-                    &mut gate_rows,
-                    ent,
-                )?;
-                split_parts
-            }
-            // A Q3_K kv is the joined path's one column-group launch over the
-            // sub-block's q8_1 form, not a launch a chunk.
-            SourceProj::Kv(Dense::Q3K(kv)) => {
-                ent.one(gpu.enqueue_gemv_q3k_groups(kv, &b.normed_acts[at], groups, raw))?;
-                &[(COMP_KV, 0, width, 0)]
-            }
-            SourceProj::Kv(kv) => {
-                project_chunked(
-                    cx,
-                    *kv,
-                    d.n_embd,
-                    &b.normed,
-                    &mut b.normed_acts,
-                    sb,
-                    RowsPart {
-                        total_rows: width,
-                        r0: 0,
-                        rows: width,
-                    },
-                    raw,
-                    ent,
-                )?;
-                &[(COMP_KV, 0, width, 0)]
-            }
-        };
-        for &(part, off, total_rows, r0) in parts {
-            let src = span(WHAT_BATCH, raw, off, total_rows * n)?;
-            ent.one(cx.k.dense.enqueue_groups_to_tokens(
-                stream,
-                &src,
-                RowsPart {
-                    total_rows,
-                    r0,
-                    rows: width,
-                },
-                groups,
-                comp.part_mut(part),
-            ))?;
-        }
+        comp_rows(cx, st, &b.normed, bufs, sb, (groups, at), ent)?;
     }
     match &t.qkv {
         Qkv::Joint(w) => {
@@ -1320,6 +1359,124 @@ fn sub_pre(
     Ok(())
 }
 
+/// Where a compressor's projections of a sub-block go ([`AttnBatch`]'s fields
+/// of the names), with the q8_1 forms of the normed input per count and the
+/// tokens a sub-block's buffers hold.
+struct CompBufs<'a> {
+    raw: &'a mut Option<DeviceBuffer<f32>>,
+    comp: &'a mut Option<PartedBuffer<f32, 2>>,
+    acts: &'a mut [Q8Act],
+    sub: usize,
+}
+
+/// The projections of `st`'s compressor over sub-block `sb`'s normed rows
+/// `normed`, whose q8_1 form `b.acts[at]` holds, token-major into `b.comp`.
+fn comp_rows(
+    cx: &BatchCx<'_>,
+    st: &SourceTensors<'_>,
+    normed: &DeviceBuffer<f32>,
+    b: CompBufs<'_>,
+    sb: &Range<usize>,
+    (groups, at): (ColGroups, usize),
+    ent: &mut Entries<'_>,
+) -> Result<(), GpuError> {
+    let (d, gpu) = (cx.d, cx.gpu);
+    let n = cx.token(sb.end) - cx.token(sb.start);
+    let missing = GpuError::State {
+        what: WHAT_BATCH,
+        missing: "the compressor's batch buffers",
+    };
+    let (Some(raw), Some(comp)) = (b.raw.as_mut(), b.comp.as_mut()) else {
+        return Err(missing);
+    };
+    let width = compress::WIDTH;
+    // The gate's rows of a split pair go after a sub-block's kv rows.
+    let gate_at = b.sub * width;
+    let split_parts = &[(COMP_KV, 0, width, 0), (COMP_SCORE, gate_at, width, 0)];
+    let parts: &[(usize, usize, usize, usize)] = match &st.proj {
+        SourceProj::Joint(j) => {
+            ent.one(gpu.enqueue_gemv_q3k_groups(j, &b.acts[at], groups, raw))?;
+            &[
+                (COMP_KV, 0, 2 * width, 0),
+                (COMP_SCORE, 0, 2 * width, width),
+            ]
+        }
+        SourceProj::Split { kv, gate } => {
+            project_chunked(
+                cx,
+                *kv,
+                d.n_embd,
+                normed,
+                b.acts,
+                sb,
+                RowsPart {
+                    total_rows: width,
+                    r0: 0,
+                    rows: width,
+                },
+                raw,
+                ent,
+            )?;
+            let mut gate_rows = span_mut(WHAT_BATCH, raw, gate_at, b.sub * width)?;
+            project_chunked(
+                cx,
+                *gate,
+                d.n_embd,
+                normed,
+                b.acts,
+                sb,
+                RowsPart {
+                    total_rows: width,
+                    r0: 0,
+                    rows: width,
+                },
+                &mut gate_rows,
+                ent,
+            )?;
+            split_parts
+        }
+        // A Q3_K kv is the joined path's one column-group launch over the
+        // sub-block's q8_1 form, not a launch a chunk.
+        SourceProj::Kv(Dense::Q3K(kv)) => {
+            ent.one(gpu.enqueue_gemv_q3k_groups(kv, &b.acts[at], groups, raw))?;
+            &[(COMP_KV, 0, width, 0)]
+        }
+        SourceProj::Kv(kv) => {
+            project_chunked(
+                cx,
+                *kv,
+                d.n_embd,
+                normed,
+                b.acts,
+                sb,
+                RowsPart {
+                    total_rows: width,
+                    r0: 0,
+                    rows: width,
+                },
+                raw,
+                ent,
+            )?;
+            &[(COMP_KV, 0, width, 0)]
+        }
+    };
+    for &(part, off, total_rows, r0) in parts {
+        let src = span(WHAT_BATCH, raw, off, total_rows * n)?;
+        ent.one(cx.k.dense.enqueue_groups_to_tokens(
+            gpu.stream(),
+            &src,
+            RowsPart {
+                total_rows,
+                r0,
+                rows: width,
+            },
+            groups,
+            comp.part_mut(part),
+        ))?;
+    }
+    Ok(())
+}
+
 /// How [`AttnBatch::tables`] is laid out: per batch of a group, per table,
 /// `tokens` positions of `nd` values each.
 #[derive(Clone, Copy)]
@@ -1346,12 +1503,160 @@ fn batch_table(
     )
 }
 
+/// Sub-block `sb`'s stages in position order (module doc, step 3) on a layer
+/// that owns no compressor and runs no indexer, its tokens at once: the latent
+/// rows into the staging, the staged attention of every query into the
+/// sub-block's output and the commit to the ring. A token's row of each launch
+/// is its own chunk's bit for bit: the append is token-local, and the staged
+/// attention's and the commit's contracts hold at any batch length
+/// ([`crate::attn`]). The latent rows, the queries and the output are the
+/// sub-block's own buffers of `b`, or with `wide` the batch-wide ones, whose
+/// first token is the batch's token beside it.
+fn block_rows(
+    cx: &BatchCx<'_>,
+    b: &mut AttnBatch,
+    wide: Option<(&mut WideProj, usize)>,
+    sb: &Range<usize>,
+    caches: ChunkCaches<'_>,
+    staging: &mut DeviceTensor<u16>,
+    ent: &mut Entries<'_>,
+) -> Result<(), GpuError> {
+    let (d, t, lp, stream) = (cx.d, cx.t, cx.lp, cx.gpu.stream());
+    let (ts, te) = (cx.token(sb.start), cx.token(sb.end));
+    let n = te - ts;
+    let ChunkCaches {
+        ring,
+        shadow,
+        compressed,
+        selection,
+    } = caches;
+    let (rows, class) = match (&compressed, lp.stream) {
+        (Compressed::Read(rows), Some(st)) => (Some(*rows), 1 + st),
+        (Compressed::None, None) => (None, 0),
+        _ => {
+            return Err(GpuError::Shape {
+                what: WHAT_BATCH,
+                detail: format!(
+                    "layer {} attends stream {:?} and owns no compressor; the caller passed \
+                     other rows",
+                    cx.layer, lp.stream
+                ),
+            });
+        }
+    };
+    let list = match (selection, lp.stream) {
+        (Selection::Read(list), Some(_)) => {
+            Some(span(WHAT_BATCH, list, ts * cx.top_k, n * cx.top_k)?)
+        }
+        (Selection::None, None) => None,
+        _ => {
+            return Err(GpuError::Shape {
+                what: WHAT_BATCH,
+                detail: format!(
+                    "layer {} attends stream {:?} and runs no indexer; the caller passed another \
+                     selection",
+                    cx.layer, lp.stream
+                ),
+            });
+        }
+    };
+    let word = size_of::<u32>();
+    let table = batch_table(&b.tables, b.table_dims(), cx.set, lp.tables.0, ts..te)?;
+    let whole = b.whole.as_mut().ok_or(GpuError::State {
+        what: WHAT_BATCH,
+        missing: "the buffers of a sub-block's one attention launch (a bulk load's)",
+    })?;
+    let vis_at = whole.vis_at(cx.set, class) + 2 * ts;
+    let pos = Window::<u32>::of(&whole.pos, (cx.set * whole.tokens + ts) * word, n)?;
+    let vis = Window::<u32>::of(&whole.vis, vis_at * word, 2 * n)?;
+    let (kv, q, y, o) = match wide {
+        None => (&b.kv, &b.q, &mut b.y, 0),
+        Some((p, t0)) => (&p.kv, &p.q, &mut p.y, ts - t0),
+    };
+    let (latent, q_w) = (d.head_dim, d.n_head * d.head_dim);
+    let kv = span(WHAT_BATCH, kv, o * latent, n * latent)?;
+    let q = span(WHAT_BATCH, q, o * q_w, n * q_w)?;
+    let mut y = span_mut(WHAT_BATCH, y, o * q_w, n * q_w)?;
+    ent.one(cx.k.rope.enqueue_kv_norm_rope_append(
+        stream,
+        KvAppendArgs {
+            kv: &kv,
+            gain: t.kv_norm,
+            cs: &table,
+            pos: &pos,
+            eps: d.eps,
+            n_dims: d.rope_dims,
+            m: n,
+            out: &mut whole.kv_row,
+            cache: &mut *staging,
+            shadow,
+            fault: cx.fault,
+        },
+    ))?;
+    let stage = StageIo {
+        rows: staging,
+        first: cx.cuts[sb.start].start,
+    };
+    let staged = staging_view(&stage, n)?;
+    let args = AttnArgs {
+        q: &q,
+        window: ring,
+        compressed: rows,
+        selected: list.as_deref().map(|rows| SelectedRows {
+            rows,
+            stride: cx.top_k,
+        }),
+        vis: &vis,
+        sinks: t.sinks,
+        scale: d.scale,
+        tokens: n,
+        heads: d.n_head,
+        part_v: &mut whole.part_v,
+        part_ms: &mut whole.part_ms,
+        y: &mut y,
+        fault: cx.fault,
+    };
+    // The staged attention's segment pass and merge, then the commit.
+    let attended = ent.of(
+        2,
+        cx.k.attn.enqueue_staged_fmt(
+            stream,
+            args,
+            Staged {
+                rows: &staged,
+                base: &pos,
+            },
+            d.comp_kv,
+        ),
+    );
+    let committed = attended.and_then(|()| {
+        ent.one(cx.k.attn.enqueue_commit(
+            stream,
+            CommitArgs {
+                staged: Staged {
+                    rows: &staged,
+                    base: &pos,
+                },
+                tokens: n,
+                ring: &mut *ring,
+            },
+        ))
+    });
+    DeviceTensor::release(staged);
+    committed
+}
+
 /// Chunk `k`'s launches in position order (module doc, step 3), its tokens
 /// from token `o` of its sub-block's buffers: the compressor's rows and key
 /// from its projections, the latent row — into `staging` in the block, into
 /// the ring before it — and, in the block, the indexer, the staged
 /// attention of the chunk's queries into the sub-block's output, and its
 /// commit to the ring.
+///
+/// With `wide`, a bulk pass's projections and the chunk's first token in them,
+/// the latent rows and the queries are read there and the output goes there,
+/// and the indexer's rows are the ones [`wide::side`] left alone in the
+/// grouped layout.
 #[allow(
     clippy::too_many_arguments,
     reason = "the chunk's context, buffers, place, caches and staging (rust-quality R8)"
@@ -1360,6 +1665,7 @@ fn chunk_rows(
     cx: &BatchCx<'_>,
     s: &mut Scratch,
     b: &mut AttnBatch,
+    wide: Option<(&mut WideProj, usize)>,
     k: usize,
     o: usize,
     caches: ChunkCaches<'_>,
@@ -1439,7 +1745,20 @@ fn chunk_rows(
             });
         }
     }
-    let kv = Window::<f32>::of(&b.kv, o * d.head_dim * size_of::<f32>(), m * d.head_dim)?;
+    // The indexer's rows in the grouped layout: the rows a token has there and
+    // the first of them that is the indexer's.
+    let (index_w_at, index_q_at) = match &wide {
+        None => (
+            (cx.qkv_rows(), d.q_lora_rank + d.head_dim),
+            (cx.q_rows(), d.n_head * d.head_dim),
+        ),
+        Some(_) => ((indexer::HEADS, 0), (indexer::HEADS * indexer::HEAD_DIM, 0)),
+    };
+    let (kv, q_all, y_all, at) = match wide {
+        None => (&b.kv, &b.q, &mut b.y, o),
+        Some((p, at)) => (&p.kv, &p.q, &mut p.y, at),
+    };
+    let kv = Window::<f32>::of(kv, at * d.head_dim * size_of::<f32>(), m * d.head_dim)?;
     let pos = ccx.words.view::<u32>(ccx.words.layout.pos, m)?;
     let table = ccx.words.view::<f32>(lp.forward, m * d.rope_dims)?;
     let Some(staging) = staging else {
@@ -1482,9 +1801,11 @@ fn chunk_rows(
         (Compressed::Source(io), Some(st)) => (Some(&*io.rows), ccx.words.layout.streams[st].vis),
         _ => (None, ccx.words.layout.window_vis),
     };
-    let list: Option<&DeviceBuffer<u32>> = match (&lp.indexer, selection, lp.stream) {
+    // The chunk's entries of the batch's list.
+    let (list_at, list_len) = (cx.token(k) * cx.top_k, m * cx.top_k);
+    let list = match (&lp.indexer, selection, lp.stream) {
         (None, Selection::None, None) => None,
-        (None, Selection::Read(list), Some(_)) => Some(list),
+        (None, Selection::Read(list), Some(_)) => Some(span(WHAT_BATCH, list, list_at, list_len)?),
         (Some(ip), Selection::Run { keys, list }, Some(st)) => {
             let keys = match (ip.owns_keys, keys, &compressed) {
                 (true, None, Compressed::Source(io)) => io.keys.as_deref(),
@@ -1509,18 +1830,18 @@ fn chunk_rows(
             })?;
             // The chunk is a column group of the sub-block's projections:
             // its block sits at `rows · o`, row-major over its m tokens.
-            let (w_at, w_rows) = (d.q_lora_rank + d.head_dim, indexer::HEADS);
-            let (q_at, q_len) = (d.n_head * d.head_dim, indexer::HEADS * indexer::HEAD_DIM);
+            let ((w_total, w_at), (q_total, q_at)) = (index_w_at, index_q_at);
             let q_in = Window::<f32>::of(
                 &b.raw_q,
-                (cx.q_rows() * o + q_at * m) * size_of::<f32>(),
-                q_len * m,
+                (q_total * o + q_at * m) * size_of::<f32>(),
+                indexer::HEADS * indexer::HEAD_DIM * m,
             )?;
             let w_in = Window::<f32>::of(
                 &b.raw_qkv,
-                (cx.qkv_rows() * o + w_at * m) * size_of::<f32>(),
-                w_rows * m,
+                (w_total * o + w_at * m) * size_of::<f32>(),
+                indexer::HEADS * m,
             )?;
+            let mut own = span_mut(WHAT_BATCH, list, list_at, list_len)?;
             // The indexer's score and top-k passes, with the candidate
             // mask's two launches around them on a layer that carries a role.
             ent.of(
@@ -1535,12 +1856,13 @@ fn chunk_rows(
                     IndexerIo {
                         stream: st,
                         keys,
-                        list: &mut *list,
+                        list: &mut own,
                         top_k: cx.top_k,
                     },
                 ),
             )?;
-            Some(&*list)
+            drop(own);
+            Some(span(WHAT_BATCH, list, list_at, list_len)?)
         }
         (ip, sel, st) => {
             return Err(GpuError::Shape {
@@ -1559,14 +1881,14 @@ fn chunk_rows(
         }
     };
     let q_w = d.n_head * d.head_dim;
-    let q = Window::<f32>::of(&b.q, o * q_w * size_of::<f32>(), m * q_w)?;
-    let mut y = span_mut(WHAT_BATCH, &mut b.y, o * q_w, m * q_w)?;
+    let q = Window::<f32>::of(q_all, at * q_w * size_of::<f32>(), m * q_w)?;
+    let mut y = span_mut(WHAT_BATCH, y_all, at * q_w, m * q_w)?;
     let vis = ccx.words.view::<u32>(vis_at, 2 * m)?;
     let args = AttnArgs {
         q: &q,
         window: ring,
         compressed: rows,
-        selected: list.map(|rows| SelectedRows {
+        selected: list.as_deref().map(|rows| SelectedRows {
             rows,
             stride: cx.top_k,
         }),

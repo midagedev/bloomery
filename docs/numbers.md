@@ -61,6 +61,23 @@ including unquantized RoPE/index planes).
 | `hq4` | 450.3 | **40.8** / 53.9 | 4/4 |
 | `hq3` | **508.7** | 40.1 / 48.6 | 4/4 |
 
+## DeepSeek V4.1 Flash: a long prompt in one bulk pass (main after 0.4.13, off by default)
+
+One lease on the RTX 5090 (600 W), driver `615.71.09`, 2026-12-22, V4.1-Flash-1214 `Q3_K_M` + r8 + engram `Q8_0`, `generate_ds41`, ctx 32768, `BLOOMERY_RESIDENCY=mid-p27-s1`
+in both arms, 16,384 prose ids and then the same 256 given ids ([`ds41pp-loan`](cards/ds41pp-loan.card)). Two clean rounds of three: the first ran beside compilers from cold pages.
+
+| | main | `BLOOMERY_PREFILL_BULK=16384` | |
+|---|---:|---:|---:|
+| prompt, tok/s | 630.5 / 629.2 | **2,277.0 / 2,274.1** | x3.61 |
+| mean step after it, ms | 18.18 / 17.98 | 18.36 / 18.41 | +1.7 % |
+| prompt + 256 ids, s | 30.64 / 30.64 | **11.90 / 11.92** | x2.57 |
+
+- **Quality** on the real file, six documents of 16,384 ids, 1,536 positions: the pass against the default path at the same residency word reads mean KLD 0.0100 ± 0.0018, PPL ratio
+  0.9935 ± 0.0069. The default path against itself with 1,356 experts on the card in place of 1,578 reads 0.0092.
+- **On a server, with a file the RAM does not hold** (`bq3km` + r8, `BLOOMERY_KV_FLOOR=off --ctx-size 32768`, 18 GB of experts on the disk, two rounds,
+  [`ds41bulk-serve`](cards/ds41bulk-serve.card)), prompt tok/s with the lever off, then on: 504 / 481 -> 868 / 1,330 at 16,384 ids, 320 / 329 -> 363 / 581 at 4,096, 262 / 260 -> 336 / 243 at
+  2,100. The pass reads the disk's experts in every call, so its rate moves with the page cache; at 2,100 ids it is no clear gain.
+
 ## Qwen4-35B-A3B with DFlash 2: a verify on the BF16 tensor cores (main after 0.4.13)
 
 One lease on the RTX 5090 (600 W), driver `615.71.09`, 2026-12-23, `UD-Q4_K_XL`, `bloomery-serve`: the 0.4.13 archive against this change's build, one server an arm, mean of

@@ -11,6 +11,9 @@
 
 use super::*;
 use crate::span::{span, span_mut};
+use bloomery_gpu::gemm::{
+    Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmRoute,
+};
 use bloomery_gpu::hc::HC_MAX_TOKENS;
 use bloomery_gpu::token_major::TokenMajor;
 
@@ -275,6 +278,180 @@ impl Glue {
         )?;
         self.hc
             .enqueue_fold(stream, a.out, a.pre, self.n_embd, m, a.input)
+    }
+}
+
+/// A whole batch's engram scratch, which a bulk pass lends the step
+/// ([`Glue::enqueue_wide_engram`]): room for the step's tokens in each, `x`
+/// the gathered rows, `act` their q8 form, `route` the one-expert table filled
+/// for the step's tokens, `kv` and `kn` the projection and the normalized
+/// keys, `gate` a gate a stream.
+pub struct WideEngram<'a> {
+    pub g32: &'a Gemm32Kernels,
+    pub route: &'a GemmRoute,
+    pub x: &'a mut DeviceBuffer<f32>,
+    pub act: &'a mut GemmAct32,
+    pub kv: &'a mut DeviceBuffer<f32>,
+    pub kn: &'a mut DeviceBuffer<f32>,
+    pub gate: &'a mut DeviceBuffer<f32>,
+}
+
+impl Glue {
+    /// Whether [`Glue::enqueue_wide_engram`] runs the site at `layer`: a
+    /// Q8_0 `engram_wkv`, and no importance collector reading the chunks'
+    /// launches.
+    pub fn wide_engram(&self, w: &Weights, layer: usize) -> Result<bool, GpuError> {
+        let Some(site) = self.sites.iter().find(|s| s.layer == layer) else {
+            return Ok(false);
+        };
+        let values = (self.shape.rows * self.shape.key_len) as usize;
+        let wkv = Dense::of(w, &site.wkv, values, (HC_STREAMS + 1) * ROW)?;
+        Ok(matches!(wkv, Dense::Q8_0 { .. }) && bloomery_gpu::imatrix::collector().is_none())
+    }
+
+    /// Enqueue the engram step at `layer` for a batch's consecutive tokens
+    /// whose rows the chunk images `chunks` of `images` carry, each its first
+    /// word and its tokens: [`Glue::enqueue_batch_engram`]'s launches over all
+    /// of them at once, but the rows', a launch a chunk where the table is
+    /// Q8_0 and a token elsewhere, and `engram_wkv`'s, the grouped GEMM over
+    /// the rows' q8 form. Every buffer of `a` is the tokens', token-major. The
+    /// launches enqueued. Asynchronous, allocation-free.
+    ///
+    /// **Bits.** `engram_wkv` alone: a Q8_0 gemv there reads the rows in f32,
+    /// the GEMM their q8 form, 32 values a scale. Of a Q8_0 table, whose
+    /// blocks each hold a code of ±127, that form is the table's own codes and
+    /// scales, so only the order and rounding of the sums differ. A column
+    /// reads its token's rows alone, whatever call or batch the token came in.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the engram step's arguments, the pass's scratch and the chunks (rust-quality R8)"
+    )]
+    pub fn enqueue_wide_engram(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        b: &GlueBatch,
+        k: WideEngram<'_>,
+        layer: usize,
+        images: &DeviceBuffer<u32>,
+        chunks: &[(usize, usize)],
+        a: EngramStep<'_>,
+    ) -> Result<u64, GpuError> {
+        const WHAT: &str = "Glue::enqueue_wide_engram";
+        let stream = gpu.stream();
+        let TableShape {
+            rows,
+            key_len,
+            row_bytes,
+        } = self.shape;
+        let values = (rows * key_len) as usize;
+        let site_bytes = (rows * row_bytes) as usize;
+        let (s, site) = self
+            .sites
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.layer == layer)
+            .ok_or_else(|| GpuError::Shape {
+                what: WHAT,
+                detail: format!("layer {layer} carries no engram site"),
+            })?;
+        let wide = (HC_STREAMS + 1) * ROW;
+        let Dense::Q8_0 { qs, d } = Dense::of(w, &site.wkv, values, wide)? else {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!("{} is no Q8_0 tensor", site.wkv),
+            });
+        };
+        let fault = gpu.layer_sink(layer)?;
+        let mut entries = 0;
+        let mut n = 0;
+        for &(at, m) in chunks {
+            check_tokens(WHAT, b, m)?;
+            if self.table == TableRows::Q8_0 {
+                // The image's tokens stand a stride apart (`ImageLayout::engram_at`).
+                let stride = b.engram_byte.get(1).map_or(0, |e| e - b.engram_byte[0]);
+                let first = at + (b.engram_byte[0] + s * site_bytes) / 4;
+                let mut x = span_mut(WHAT, k.x, n * values, m * values)?;
+                let grid = launch_u32(WHAT, "grid", (m * values).div_ceil(THREADS as usize))?;
+                let prep = self
+                    .module
+                    .prepare_ds41_glue_engram_rows_tokens(LaunchConfig1D::new(grid, THREADS, 0))?;
+                self.module.ds41_glue_engram_rows_tokens(
+                    stream,
+                    &prep,
+                    images,
+                    launch_u32(WHAT, "site rows", first)?,
+                    launch_u32(WHAT, "token words", stride / 4)?,
+                    rows,
+                    row_bytes / 4,
+                    key_len,
+                    launch_u32(WHAT, "m", m)?,
+                    &mut x,
+                )?;
+                entries += 1;
+            } else {
+                for (t, &byte) in b.engram_byte.iter().take(m).enumerate() {
+                    let first = 4 * at + byte + s * site_bytes;
+                    need(WHAT, "images", 4 * images.len(), first + site_bytes)?;
+                    let first = launch_u32(WHAT, "site rows", first)?;
+                    let mut x = span_mut(WHAT, k.x, (n + t) * values, values)?;
+                    self.table.enqueue(
+                        &self.module,
+                        stream,
+                        self.shape,
+                        (images, first),
+                        fault,
+                        &mut x,
+                    )?;
+                }
+                entries += m as u64;
+            }
+            n += m;
+        }
+        k.g32
+            .enqueue_quantize_gemm32(stream, k.x, n, k.act, fault)?;
+        k.g32.enqueue_gemm32(
+            stream,
+            Gemm32Args {
+                w: Gemm32Weight::Q8_0Plane { qs, d },
+                rows_per_expert: wide,
+                act: k.act,
+                route: k.route,
+                input: GemmInput::Shared { top_k: 1 },
+                y: k.kv,
+            },
+        )?;
+        self.engram.enqueue_key_norm(
+            stream,
+            KeyNormArgs {
+                kv: k.kv,
+                gain: gain(w, &site.gain_k, self.ones.as_ref())?,
+                eps: self.eps,
+                hc: HC_STREAMS,
+                m: n,
+                kn: k.kn,
+                fault,
+            },
+        )?;
+        self.engram.enqueue_gate(
+            stream,
+            GateArgs {
+                x: a.streams,
+                kn: k.kn,
+                kv: k.kv,
+                gain: gain(w, &site.gain_q, self.ones.as_ref())?,
+                eps: self.eps,
+                hc: HC_STREAMS,
+                m: n,
+                out: &mut *a.out,
+                gate: k.gate,
+                fault,
+            },
+        )?;
+        self.hc
+            .enqueue_fold(stream, a.out, a.pre, self.n_embd, n, a.input)?;
+        // The q8 form, the projection, the key norm, the gate and the fold.
+        Ok(entries + 5)
     }
 }
 

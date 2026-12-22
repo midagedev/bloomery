@@ -523,6 +523,31 @@ impl R8Kernels {
         words: usize,
         nb: usize,
     ) -> Result<(), GpuError> {
+        self.enqueue_groups(stream, at, words, nb, GROUP_BLOCKS)
+    }
+
+    /// [`R8Kernels::enqueue_in_place`] on every SM the card has: a bulk
+    /// prompt pass's segments, which the engine stream itself unpacks and
+    /// waits for.
+    pub fn enqueue_whole(
+        &self,
+        stream: &CudaStream,
+        at: sys::CUdeviceptr,
+        words: usize,
+        nb: usize,
+    ) -> Result<(), GpuError> {
+        self.enqueue_groups(stream, at, words, nb, usize::MAX)
+    }
+
+    /// The unpack over at most `blocks` blocks.
+    fn enqueue_groups(
+        &self,
+        stream: &CudaStream,
+        at: sys::CUdeviceptr,
+        words: usize,
+        nb: usize,
+        blocks: usize,
+    ) -> Result<(), GpuError> {
         const WHAT: &str = "R8Kernels::enqueue_in_place";
         let group_words = R8_BLOCK_WORDS * nb;
         if nb == 0
@@ -546,7 +571,7 @@ impl R8Kernels {
         // drained, of this context; only this stream touches it while the
         // unpack runs.
         let mut part = unsafe { WindowMut::<u32>::from_raw(at, words, &self.ctx) };
-        let grid = launch_u32(WHAT, "grid", groups.min(GROUP_BLOCKS))?;
+        let grid = launch_u32(WHAT, "grid", groups.min(blocks))?;
         let (groups32, nb32) = (
             launch_u32(WHAT, "groups", groups)?,
             launch_u32(WHAT, "nb", nb)?,

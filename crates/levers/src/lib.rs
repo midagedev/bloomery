@@ -46,10 +46,10 @@ pub use registry::{
     HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR, KV_HOST,
     LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
     MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
-    PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP,
-    PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, QWEN3_KV, QWEN38_EXPERTS, QWEN38_NARROW, R8,
-    RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES,
-    WARM_PROFILE, WORD_OPS,
+    PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_MAX, PREFILL_CUT,
+    PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, QWEN3_KV,
+    QWEN38_EXPERTS, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS,
+    TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
 };
 
 /// The trunk (layers, hidden width) whose DFlash 2 loads take the BF16 arm with
@@ -1656,6 +1656,14 @@ impl Levers {
         Levers::usize_of(PREFILL_GROUP, n)
     }
 
+    /// `BLOOMERY_PREFILL_BULK`: the positions a V4.1 bulk prompt pass holds, up to
+    /// [`PREFILL_BULK_MAX`]; `None` runs no bulk pass.
+    #[must_use]
+    pub fn prefill_bulk(&self) -> Option<usize> {
+        self.count(PREFILL_BULK)
+            .map(|n| Levers::usize_of(PREFILL_BULK, n))
+    }
+
     /// `BLOOMERY_PREFILL_CUT`: the positions a V4.1 prompt pass carries at
     /// most, 1 to [`PREFILL_CUT_MAX`].
     #[must_use]
@@ -2653,6 +2661,41 @@ pub fn residency_held(
             why: ResidencyWhy::Set,
         }),
         Some(word) => Err(ResidencyRefused { word, hold }),
+    }
+}
+
+/// [`PREFILL_BULK`] on a run that feeds its prompt one decode step an id:
+/// refused by name before anything loads. No prompt call runs there, so no bulk
+/// pass would, and the plan would still take the pass's room from the card's
+/// experts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BulkRefused {
+    /// The positions a pass holds, as set.
+    pub rows: usize,
+    /// The setting that feeds the steps.
+    pub steps: &'static str,
+}
+
+impl fmt::Display for BulkRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{PREFILL_BULK}={}: {} feeds a prompt one decode step an id, so no bulk pass would run \
+             while the plan takes its room from the card's experts; unset one of the two",
+            self.rows, self.steps
+        )
+    }
+}
+
+impl std::error::Error for BulkRefused {}
+
+/// [`PREFILL_BULK`] of `rows` (0 unset) on a run whose prompt is fed one decode
+/// step an id by the setting `steps`, `None` where prompt calls run:
+/// [`BulkRefused`] where both hold.
+pub fn bulk_beside_steps(rows: usize, steps: Option<&'static str>) -> Result<(), BulkRefused> {
+    match steps {
+        Some(steps) if rows > 0 => Err(BulkRefused { rows, steps }),
+        _ => Ok(()),
     }
 }
 

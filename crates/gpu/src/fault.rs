@@ -25,7 +25,9 @@
 //! several tokens is several bodies before one readback, and a fault in the
 //! first must still be there at the last. The host clears them
 //! ([`crate::Gpu::clear_fault`]) when the state they condemned is gone: a
-//! model's `reset`, or a gate that has asserted them.
+//! model's `reset`, a prompt call taken back whole whose failed copy raised
+//! them ([`crate::host::bulk::BulkLane::end_pass`]), or a gate that has
+//! asserted them.
 //!
 //! The layout, the site codes, the decoding and the host model of a raise
 //! have one owner for every backend, `bloomery_device::fault`, which this

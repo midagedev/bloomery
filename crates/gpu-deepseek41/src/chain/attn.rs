@@ -112,7 +112,7 @@ use bloomery_gpu::token_major::TokenMajor;
 
 mod batch;
 
-pub use batch::{AttnBatch, BatchIo, ChunkCaches, ChunkSource, SUB_TOKENS};
+pub use batch::{AttnBatch, BatchIo, ChunkCaches, ChunkSource, SUB_TOKENS, WideProj};
 
 const WHAT: &str = "deepseek41 AttnChain";
 
@@ -574,6 +574,9 @@ struct LayerPlan {
     stream: Option<usize>,
     source: Option<SourcePlan>,
     indexer: Option<IndexerPlan>,
+    /// A bulk load attends its sub-blocks in one launch each
+    /// ([`LayerKind::one_launch`]).
+    one_launch: bool,
     /// The layer's part in the candidate mask, `None` where the load carries
     /// none or the layer reads no kept list.
     cand: Option<CandidateRole>,
@@ -752,6 +755,8 @@ pub struct AttnChain {
     list_len: usize,
     /// Tokens of the image the piece reads: the most a pass runs.
     tokens: usize,
+    /// Segments of a query row's attention.
+    segs: usize,
 }
 
 /// Device bytes of a [`Q8Act`] of `m` columns of `k`: its allocation's
@@ -1063,6 +1068,7 @@ impl AttnChain {
             top_k: list_len,
             list_len,
             tokens: m,
+            segs,
         })
     }
 
@@ -2544,6 +2550,7 @@ fn layer_plan(
         stream,
         source,
         indexer,
+        one_launch: kind.one_launch(),
         cand,
         forward,
         back,

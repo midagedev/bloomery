@@ -309,6 +309,8 @@ mod tests {
             room: (pool, HostRead::Given),
             arena: None,
             kv_host_page: None,
+            prompt_bulk: 0,
+            prompt_bulk_lent: false,
         }
     }
 

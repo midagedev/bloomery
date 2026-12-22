@@ -28,7 +28,8 @@
 #            comes out of the last of them and the N - 1 steps after it are timed. The context is the
 #            binary's default, the serving
 #            ctx_max the plan (a) is made for, at every depth: the plan's card expert prefix depends
-#            on ctx_max, so a per-depth ctx would move experts between the card and the host.
+#            on ctx_max, so a per-depth ctx would move experts between the card and the host. An arm past
+#            the default needs BLOOMERY_GEN_CTX, which every arm of the run then loads at.
 #            The row also carries `pp_tok/s <v> (n=D, passes=K)` from the binary's `time prompt`
 #            row, the wall of those D fed steps (Prefill below): one arm reports both the prefill
 #            of D ids and the decode at depth D.
@@ -359,7 +360,8 @@
 # record and the timed passes' fields), and the run ends with each label's per-pass means.
 #
 # Environment: BLOOMERY_DECODE_N (N, default 96), BLOOMERY_AB_ROUNDS (rounds, default 3),
-# BLOOMERY_GEN_WARM, BLOOMERY_GEN_BIN (default target/release/generate_ds41), BLOOMERY_GEN_PLACE and
+# BLOOMERY_GEN_WARM, BLOOMERY_GEN_CTX (every generate_ds41 arm's --ctx, the context its plan is made for; unset: the
+# binary's default, 32,768, which refuses a deeper arm), BLOOMERY_GEN_BIN (default target/release/generate_ds41), BLOOMERY_GEN_PLACE and
 # BLOOMERY_PREHEAT (above), BLOOMERY_ARM_BOUND (seconds one arm, or one preheat, may run, default
 # 900: a hung arm ends at rc 124/137 as a FAIL row instead of holding the lease; a shared load's
 # process has that bound per arm and one more for its load, and one that prints nothing for that long
@@ -991,6 +993,13 @@ source "${BASH_SOURCE[0]%/*}/lcpp-warm.sh" || exit 2
 }
 N=${BLOOMERY_DECODE_N:-96}
 WARM=${BLOOMERY_GEN_WARM:-}
+CTX=${BLOOMERY_GEN_CTX:-}
+case $CTX in
+  '') ;;
+  0* | *[!0-9]*) echo "depth-ds41.sh: BLOOMERY_GEN_CTX is a positive integer (generate_ds41 --ctx; unset: the binary's default), got '$CTX'" >&2; exit 64 ;;
+esac
+CTX_WORD=${CTX:+ctx $CTX}
+CTX_WORD=${CTX_WORD:-default ctx}
 ROUNDS=${BLOOMERY_AB_ROUNDS:-3}
 BIN=${BLOOMERY_GEN_BIN:-target/release/generate_ds41}
 BOUND=${BLOOMERY_ARM_BOUND:-900}
@@ -1267,7 +1276,7 @@ lg_cmd() {
     LG_CMD+=(--arm "${c:+$c:}$(arm_ids "$i")")
   done
   # shellcheck disable=SC2206 # an empty WARM adds nothing
-  LG_CMD+=(-n "$N" --place "${A_PLACE[$1]}" --time ${WARM:+--warm "$WARM"} --arm-sync)
+  LG_CMD+=(-n "$N" ${CTX:+--ctx "$CTX"} --place "${A_PLACE[$1]}" --time ${WARM:+--warm "$WARM"} --arm-sync)
 }
 # The arms that may run the residency machine (the header's Residency): every generate_ds41 arm, since the
 # binary resolves an unset lever by its placement and prints what it resolved; the ones that set it, and the
@@ -1393,7 +1402,7 @@ if [ "$srv" = 1 ]; then
     srv_ctx_first='' srv_ctx_place=''
     for p in $SRV_PLACES; do
       rc=0
-      lease_capture 300 "$BIN" --plan --depth 512 --place "$p" || rc=$?
+      lease_capture 300 "$BIN" --plan --depth 512 ${CTX:+--ctx "$CTX"} --place "$p" || rc=$?
       plan_out=$LEASE_OUT
       [ "$rc" = 0 ] || {
         echo "depth-ds41.sh: the server arms' -c is the plan's ctx_max, and $BIN --plan --depth 512 --place $p exited $rc: ${plan_out##*$'\n'}" >&2
@@ -1768,7 +1777,7 @@ ours_arm() {
   lease_out_init || exit 70
   rc=0
   lease_filter "$BOUND" stdout "$LEASE_OUT_FILE" majflt_mark "$fedf" '^fed ' -- \
-    env ${envs[@]+"${envs[@]}"} "$bin" "${feed[@]}" -n "$N" --place "${A_PLACE[$i]}" --time ${WARM:+--warm "$WARM"} || rc=$?
+    env ${envs[@]+"${envs[@]}"} "$bin" "${feed[@]}" -n "$N" ${CTX:+--ctx "$CTX"} --place "${A_PLACE[$i]}" --time ${WARM:+--warm "$WARM"} || rc=$?
   out=$(< "$LEASE_OUT_FILE")
   f1=$(majflt_now)
   t1=$(date +%s)
@@ -2007,7 +2016,7 @@ dry_cmd() {
     note="$note, $(arm_ids "$i") of the file's ${!var} ids, first ${A_TOK[$i]%%,*}, last ${A_TOK[$i]##*,}"
   fi
   arm_envs "$i"
-  echo "timeout --kill-after=10 $BOUND ${ARM_ENVS[*]:+env ${ARM_ENVS[*]} }${A_BIN[$i]} $feedline -n $N --place ${A_PLACE[$i]} --time${WARM:+ --warm $WARM}$note"
+  echo "timeout --kill-after=10 $BOUND ${ARM_ENVS[*]:+env ${ARM_ENVS[*]} }${A_BIN[$i]} $feedline -n $N${CTX:+ --ctx $CTX} --place ${A_PLACE[$i]} --time${WARM:+ --warm $WARM}$note"
 }
 # run_unit <round> <index...>: one unit of a round (tools/ref/load-groups.sh): the arms of one load key
 # in one process through the driver, or one reference or bin: arm after the contention guards; into
@@ -2164,9 +2173,9 @@ timing_cards_start
 [ -z "$TIMING_CARDS" ] || echo "[config] two cards: $TIMING_CARDS_NAME, the profile's two-card line: $TWO_CARD_PLACEMENT"
 echo "[config] model=$MODEL n=$N rounds=$ROUNDS warm=${WARM:-0} card=$CARD_NAME arm_bound=${BOUND}s warmup=$AB_WARMUP"
 if [ -n "$PLACES_SET" ]; then
-  echo "[config] ours: $BIN (--place $PLACE unless an arm's place= names another, default ctx)"
+  echo "[config] ours: $BIN (--place $PLACE unless an arm's place= names another, $CTX_WORD)"
 else
-  echo "[config] ours: $BIN (--place $PLACE, default ctx)"
+  echo "[config] ours: $BIN (--place $PLACE, $CTX_WORD)"
 fi
 [ -z "$PLACES_SET" ] || echo "[config] placements: $(place_line "${PLACE_ARMS[@]}")"
 for c in $CORPORA; do
@@ -2180,9 +2189,10 @@ else
 fi
 blocks_config
 echo "[config] cold tag: majflt in the row's measured window (ours: from its fed line; lcpp: from its --progress line; ik: the whole process) × ${COLD_US} µs ≥ ${COLD_PCT} % of that window"
-echo "[config] ik: $IKBIN flags=$IK_GPU_FLAGS env=$IK_GPU_ENV"
-echo "[config] lcpp: $LCPPBIN flags=$LCPP_GPU_FLAGS (lcpp<K>: --n-cpu-moe K)"
-[ -z "$TIMING_LOCAL" ] || echo "[config] local: the references' --n-cpu-moe above is the profile's, sized for the A6000 and the 3090 by their memory, not for the card in view; IK_NCMOE and LCPP_NCMOE name another, lcpp<K> an arm's own"
+# Only the engines the arms name: a one-card box's profile sets no reference flags.
+[ "$ik" = 0 ] || echo "[config] ik: $IKBIN flags=$IK_GPU_FLAGS env=$IK_GPU_ENV"
+[ "$lcpp" = 0 ] || echo "[config] lcpp: $LCPPBIN flags=$LCPP_GPU_FLAGS (lcpp<K>: --n-cpu-moe K)"
+[ -z "$TIMING_LOCAL" ] || [ "$ik$lcpp" = 00 ] || echo "[config] local: the references' --n-cpu-moe above is the profile's, sized for the A6000 and the 3090 by their memory, not for the card in view; IK_NCMOE and LCPP_NCMOE name another, lcpp<K> an arm's own"
 if [ "$lcppfit" = 1 ]; then
   lcpp_fit_flags "$LCPP_GPU_FLAGS"
   echo "[config] lcppfit: $LCPPBIN flags=$FIT_FLAGS (llama-bench's fit places the model; dropped: $FIT_DROPPED; lcppfit and lcppppfit get --progress as lcpp and lcpppp do)"

@@ -12,12 +12,13 @@
 //! only describes a file (its inventory gate).
 
 use std::num::NonZeroUsize;
+use std::ops::Range;
 
 use bloomery_placement::slots::{SeqTerms, Stores};
 use gguf::Split;
 use models::ModelSpec;
 
-use super::batch::{BatchShape, prompt_parts};
+use super::batch::{BatchShape, bulk_room, prompt_parts};
 use super::hparams::Hparams;
 use super::kv::KvLayout;
 use super::{roles, spec};
@@ -31,8 +32,8 @@ use bloomery_levers::KvHost;
 use runtime::stores::Class;
 
 use crate::placement::{
-    self, Card, KvBytes, Machine, ModelTensors, PlacementError, Plan, PlanLevers, Unimplemented,
-    Violation, checked_beside, joined,
+    self, Card, KvBytes, Machine, ModelTensors, PlacementError, Plan, PlanLevers, Role,
+    Unimplemented, Violation, checked_beside, joined,
 };
 
 /// The rows of the body's widest pass: the pair pass, a row a slot of two slots (the card
@@ -86,6 +87,14 @@ pub struct PlanInputs {
     /// a plan under `BLOOMERY_KV_HOST` `spill` or `all` counts the selected rows' host bytes
     /// at; `None` where no binary read it, a plan under either word refused by name.
     pub kv_host_page: Option<u64>,
+    /// Positions a bulk prompt pass holds (`BLOOMERY_PREFILL_BULK`), whose
+    /// group and buffers the prompt term counts; 0 without one, as read. A
+    /// binary that loads with the lever states it before it plans.
+    pub prompt_bulk: usize,
+    /// The bulk pass's span ([`super::batch::BulkRoom::span`]) is lent by the
+    /// card's experts for the length of a call, and the plan counts none of
+    /// it: a load whose residency machine holds the experts' slots.
+    pub prompt_bulk_lent: bool,
 }
 
 /// The expert tier's prompt-batch bytes plan (b′) reserves for a file of
@@ -201,6 +210,8 @@ impl PlanInputs {
             room,
             arena,
             kv_host_page: None,
+            prompt_bulk: 0,
+            prompt_bulk_lent: false,
         })
     }
 
@@ -349,7 +360,31 @@ impl PlanInputs {
             detail: format!("{ctx_max} positions pass usize"),
         })?;
         let shape = BatchShape::planned(&self.hp, card.layers.clone(), ctx, tiered);
-        Ok(prompt_parts(&shape)?.card_bytes(card.granule_bytes))
+        if self.prompt_bulk == 0 {
+            return Ok(prompt_parts(&shape)?.card_bytes(card.granule_bytes));
+        }
+        let widest = self.widest_expert_bytes(&card.layers);
+        let room = bulk_room(&shape, widest, self.prompt_bulk)?;
+        let kept = match self.prompt_bulk_lent {
+            true => room.kept,
+            false => room.kept.bytes_buffer(room.span),
+        };
+        Ok(room.batch.with_part(kept).card_bytes(card.granule_bytes))
+    }
+
+    /// The bytes of one routed expert in the widest of `layers`: its share of
+    /// the layer's routed stacks.
+    fn widest_expert_bytes(&self, layers: &Range<usize>) -> u64 {
+        let stacks = |l: usize| -> u64 {
+            self.model
+                .tensors
+                .iter()
+                .filter(|t| t.layer == Some(l) && t.role == Role::RoutedExperts)
+                .map(|t| t.file_bytes)
+                .sum()
+        };
+        let most = layers.clone().map(stacks).max().unwrap_or(0);
+        most.div_ceil(self.model.experts.max(1))
     }
 
     /// The host bytes the selected rows ([`Class::Host`] buffers of the layout's rooms) take
