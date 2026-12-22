@@ -1,0 +1,11 @@
+# 0.4.13, Mistral 5 Nano on the shipped sm_120a archive's bloomery-serve at the serving defaults, as a user starts it (the model has no depth-serve profile, so it is not a sitting cell).
+kind: baseline
+question: what decode rate does Mistral 5 Nano's MXFP4 folder serve at the defaults on the 0.4.13 binary?
+term: tg tok/s (timings.predicted_per_second) @ n=256, a short prompt, bloomery-serve at the serving defaults, RTX 5090 32 GB, warm reps 2 and 3
+unit: tok/s
+predict: 135..175
+condition: one lease, the 5090 alone, one server, three short requests, then two of one prompt of about 4,000 ids and a third with new text
+reason: generate_mistral5 read 158 to 169 plain on the same launches the same day (m5cap-ab); the README's 108.0 is before them
+decide-in: the README's row takes the warm mean and names the text
+decide-below: under 135: read the plan line (card experts) and the ctx the server picked before the tag
+decide-above: over 175: read the draft line first

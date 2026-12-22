@@ -61,6 +61,27 @@ including unquantized RoPE/index planes).
 | `hq4` | 450.3 | **40.8** / 53.9 | 4/4 |
 | `hq3` | **508.7** | 40.1 / 48.6 | 4/4 |
 
+## 0.4.13 release sitting — RTX 5090 32 GB (0ed62e78fc9c)
+
+The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds, tok/s. RTX 5090 (600 W), driver
+`615.71.09`, 2026-12-22. Downloads and a RAID write ran on the host the whole time.
+
+| Model | Prompt 512 | Prompt 4,096 | Decode @ 512 | Decode @ 4,096 |
+|---|---:|---:|---:|---:|
+| **Muse Glimmer 1.5** `NVFP4` *(plain)* | 4,530 | 3,387 | 95.4 | 94.2 |
+| **Nemotron Cascade 3** `Q4_K_M` dense8 *(plain)* | 8,082 | 20,692 | 386.6 | 384.3 |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | 899 | 1,755 | 112.0 | 120.4 |
+| **Qwen4-35B-A3B** `NVFP4` folder *(plain)* | 7,945 | 13,971 | 245.1 | 238.2 |
+| **Qwen4-35B-A3B** `UD-Q4_K_XL` *(MTP)* | 7,818 | 14,129 | 297.4 | 323.1 |
+| **DeepSeek-V4.1-Flash** `bq3km` + r8 | 295 | 416 | 69.3 | 51.1 |
+
+- **DeepSeek-V4.1-Flash's prompt rate is the loaded host's, not the version's.** The 0.4.6 sitting read 494 at 4,096. Under the same load on the same evening, the 0.4.6 archive read 289
+  and 407, and 0.4.13 read 268 and 343 beside it. Against the 0.4.12 archive, three pairs: 426 / 417 / 424 on 0.4.13, 323 / 406 / 393 on 0.4.12. The README keeps the 0.4.6 row.
+- **Mistral 5 Nano** (`MXFP4` folder, 262,144 context, 6,876 experts on the card), one server: decode 158 on the first request, then 177 to 182 over 256 or 64 tokens; new prompts of
+  3,023 ids at 2,487 and 2,921.
+- The first-request checks passed on every cell. The `UD-Q4_K_XL` cell ran in a second sitting: the first one named a file whose second shard was a dead link.
+- **Prediction cards**: `docs/cards/rel0413-sitting.card` (measured 3,387, inside 3,280..3,490) and `docs/cards/rel0413-q4ud.card` (measured 14,129, inside 13,500..17,000).
+
 ## 0.4.11 additions — RTX 5090 32 GB & DGX Spark GB10
 
 ### Muse Glimmer 1.5 30B DFlash-2 same-lease A/B on one RTX 5090 32 GB (`docs/cards/glimmer-perf-5090.card`)

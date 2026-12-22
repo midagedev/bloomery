@@ -1,0 +1,11 @@
+# 0.4.13, the Qwen4-35B-A3B UD-Q4_K_XL cell alone: the first sitting named a file whose second shard was a dead link. Same archive, same defaults.
+kind: baseline
+question: what does Qwen4-35B-A3B UD-Q4_K_XL read and decode at the serving defaults on the 0.4.13 binary?
+term: pp tok/s @ n=128, depth 4096, bloomery-serve at the serving defaults, RTX 5090 32 GB
+unit: tok/s
+predict: 13500..17000
+condition: one lease, the 5090 alone, tools/release/sitting.sh --binary portable on the 0.4.13 sm_120a archive, two rounds
+reason: the README states 15,428 to 15,628 for this model on this card
+decide-in: the README's rows for these cells take the means
+decide-below: under 13,500: compare with the 0.4.10 archive in one lease before the tag
+decide-above: over 17,000: read the witness blocks

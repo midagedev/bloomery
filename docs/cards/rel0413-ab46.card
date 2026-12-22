@@ -1,0 +1,13 @@
+# 0.4.13 against 0.4.6, the two shipped archives, V4.1 (bq3km + r8) and Qwen4-35B-A3B NVFP4 at the serving defaults, one 4,096-id prompt a fresh server. The sitting read V4.1 at 416 tok/s where the
+# README (0.4.6) says 494; the host runs downloads and a RAID write today, which the README's sitting did not. If the machine is the cause both archives read low together.
+kind: noninf
+question: is V4.1's 4,096-id prompt slower on 0.4.13 than on 0.4.6 on the machine as it is now?
+term: pp tok/s @ n=64, depth 4096, V4.1, RTX 5090; arm = 0.4.13, base = 0.4.6, paired by round
+unit: %
+margin: 5 the question is a 16 % drop, and the host is loaded by other jobs, so a smaller loss is outside this look
+predict: 0..6
+rounds: 3
+condition: one lease, a fresh server a row, the arms' order rotates by round
+decide-in: 0.4.13 did not make it slower; the README row keeps its own sitting and states its date
+decide-below: a regression: bisect the V4.1 commits since 0.4.6 before the tag
+decide-above: the prologue's gain reaches 4K; record it

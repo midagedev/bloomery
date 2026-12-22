@@ -1,0 +1,7 @@
+file/profile	place	cards	ctx	D	checks	load_s	pp	tg
+muse-glimmer=/models/Muse-Glimmer-1.5-30B-NVFP4	-	5090		512,4096	--client toktape --tag glimmer-nvfp4-5090	5	3384	95
+nemotron_h_moe=/models/Nemotron-Labs-Cascade-3-30B-A3B-GGUF/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-dense8.gguf	-	5090		512,4096	--client toktape --tag cascade3-5090	11	15000	380
+qwen4exp	-	5090		512,4096	--client toktape --tag qwen38-5090	35	1739	118
+qwen4exp=/models/Qwen4-35B-A3B-GGUF-1207/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf	-	5090		512,4096	--client toktape --tag qwen4-ud-5090	20	11440	260
+qwen4exp=/models/Qwen4-35B-A3B-NVFP4	-	5090		512,4096	--client toktape --tag qwen4-nvfp4-5090	20	15000	260
+deepseek41	-	5090		512,4096	--client toktape --tag ds41-5090	102	494	60

@@ -1,0 +1,2 @@
+file/profile	place	cards	ctx	D	checks	load_s	pp	tg
+qwen4exp=/data/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf	-	5090		512,4096	--client toktape --tag qwen4-ud-5090	90	15400	260

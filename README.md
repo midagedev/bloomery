@@ -64,7 +64,7 @@ bloomery-serve --recommend --json
 
 ## Why bloomery?
 
-- **Run models larger than your VRAM (and RAM).** Routed MoE experts automatically tier across GPU, host RAM, and NVMe — while live adaptive residency promotes hot experts onto your GPU on the fly (`DeepSeek-V4.1-Flash` **68.8 tok/s**, `Qwen3.8-Flash-Next` **118.8 tok/s** on 1× RTX 5090 + RAM).
+- **Run models larger than your VRAM (and RAM).** Routed MoE experts automatically tier across GPU, host RAM, and NVMe — while live adaptive residency promotes hot experts onto your GPU on the fly (`DeepSeek-V4.1-Flash` **68.8 tok/s**, `Qwen3.8-Flash-Next` **120.4 tok/s**, `Mistral 5 Nano` **177–182 tok/s** on 1× RTX 5090 + RAM).
 - **Beat reference engines on whole-card models.** On RTX 5090, **Muse Glimmer 1.5** hits **260.8 tok/s** mean with DFlash-2 (**302.9** agentic / **288.1** code / **191.4** prose), **+9.4 %** faster than Meta's `muse-inference` (**238.5**), while Q4_K GGUF jumps to **231.3 tok/s** (**+42.7 %** vs 0.4.10); **Nemotron Cascade 3** hits **431.1 tok/s** plain (**+14.0 %** vs `llama.cpp` 378.3) and **387.8 tok/s** dense8 (**+15.7 %** vs `llama.cpp` 335.0); **Qwen4-35B-A3B** reaches **588 tok/s** drafted (**+40.9 %** prefill / **+19.7 %** decode vs `llama.cpp`).
 - **Load checkpoints as downloaded — zero conversion.** Open GGUF, NVIDIA NVFP4 / MXFP4 safetensors folders, and Apple MLX 4-bit folders directly in place. Vision projectors (`mmproj`) and speculative drafts are discovered automatically.
 - **Built for real coding agents & clean Korean.** Drop-in OpenAI/Anthropic HTTP APIs, persistent host-RAM prompt cache across turns, engine-wide Hadamard-rotated KV quantization (`-ctk`/`-ctv` `f16|q8_0|hq4_1|hq4|hq3`, shrinking 1M-token `Qwen4-35B-A3B` KV from **20.80 → 4.03 GB** `-80.6 %` and lifting `GLM-5.3-Flash` GPU experts by **+71–78**), `--output-lang ko` decode-time script guard (`7/10 → 0/10` stray Hanja/kana leaks on `Qwen4-35B-A3B`), and pure-Rust CUDA (`cuda-oxide`) + Metal kernels with explicit trust tiers and zero silent corruption.
@@ -86,13 +86,13 @@ Measured throughput in **tok/s** across representative machines (lease-guarded `
 
 | Machine | Model | Placement | Prefill (4k) | Decode (tok/s) |
 |---|---|---|---:|---:|
-| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | Whole card | 3,384 | 95.6 plain / **260.8** *(DFlash-2; +9.4 % vs `muse-inference` 238.5)* |
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(draft 0.4.11)* | Whole card | 3,387 / **4,401** *(`BLOOMERY_PROJ_ACT=fp4`)* | 95.6 plain / **260.8** *(DFlash-2; +9.4 % vs `muse-inference` 238.5)* |
 | **RTX 5090 32 GB** | **Muse Glimmer 1.5** `Q4_K` GGUF *(0.4.11)* | Whole card | 2,769 | 89.1 plain / **231.3** *(NVFP4 draft, +42.7 %)* / **222.0** *(Q8_0 draft, +53.0 %)* |
 | **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | Whole card | **20,713** | **431.1** plain *(+14.0 % vs `llama.cpp`)* / **387.8** dense8 *(+15.7 %)* |
-| **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **15,428–15,628** | 267 plain / **588** *(DFlash-2; +40.9 % pp vs `llama.cpp`)* |
-| **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` folder | Card + CPU | 1,870 | **108.0** plain / **131.8** *(MTP CLI)* |
-| **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,739 | **110.5** *(@ 512)* / **118.8** *(@ 4,096)* |
-| **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 | Card + CPU | 494 | **68.8** *(@ 512)* / **51.1** *(@ 4,096)* |
+| **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **15,428–15,628** | 267 plain / **688** *(DFlash-2, structured text; +40.9 % pp vs `llama.cpp`)* |
+| **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` folder | Card + CPU | 2,487–2,921 *(3k)* | **177–182** plain / **223.4** *(MTP, structured text)* |
+| **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,755 | **112.0** *(@ 512)* / **120.4** *(@ 4,096)* |
+| **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 *(0.4.6)* | Card + CPU | 494 | **68.8** *(@ 512)* / **51.1** *(@ 4,096)* |
 | **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | Whole card | **4,456** | **64.1** *(@ 128; +2.4 % vs 0.4.10, 1.96× pp vs `llama.cpp`)* |
 | **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | Whole card | 550 | 14.3 plain / **43.6** *(DFlash-2 mean; **53.8** code, 3.06×)* |
 | **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` folder | Whole card | 4,006 *(pp2k)* | 61.0 plain / **153.9** *(DFlash-2)* |
