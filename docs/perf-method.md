@@ -170,7 +170,15 @@ Make one only when step 3 shows that no published file does the job.
 - The card is shared: timed runs are short, take the lease and carry a card. Reading, derivation and building fill the time between.
 - Waiters that poll one lock are a lottery. With more than two tracks on a card, run them through one ordered queue, landing
   evidence first, one waiter a track.
-- The lead re-reads the diff and re-runs the affected gates before anything lands.
+- **Verify once, on the merged tree.** A track hands in a patch on main, the clauses that own it and its broken builds as patches. One
+  person merges the patches, builds once with every feature on, and runs each owning gate and each broken build once. Evidence from a
+  track's own tree has to be repeated after the merge. On 2026-12-22 nine tracks verified on their own: 97 timing leases held one
+  RTX 5090 for 4.4 of about 11 hours, and a finished set waited 47 minutes for the card.
+- A track keeps one kind of card run: a probe that decides a direction, one binary and one lever, at most three minutes.
+- Send work to the machine it needs. Token equality, KLD, broken builds, fixture gates and the before/after ratio of a kernel in one
+  binary run on any card that takes the same kernel. A card/host split and a published rate need the machine they are about.
+- The lead re-reads the diff before anything lands. A default that the report does not name is a stop: one patch for one model also
+  turned another model's draft off.
 
 ## A track's report
 Verdict; before and after with conditions; the ceiling and how far we are now; prior art; what changed in the bits and its quality row; the gates
