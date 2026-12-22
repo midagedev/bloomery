@@ -49,6 +49,9 @@
 //! - `hosted_join_m<rows>`: the placed join at Nano's latent width (768) over a mix of card and host
 //!   slots, the sum and the normed row bit for bit, in its lane form (four rows) and its 256-thread
 //!   form (twelve);
+//! - `step_router_<space>_<draw>`: the step's router (`route::RouteKernels`) against the common entry's
+//!   one-token launch, logits, scores, ids and weights bit for bit, on routers with equal rows (the
+//!   tie rule decides ids at the tenth place), and its refusal of a key that is not finite;
 //! - `clamp_rows_flush`: the clamped square's rows entry stores no subnormal (a square below
 //!   `2^-126` is 0, the prompt GEMM replays a column holding one on its exact owner) and every
 //!   other value the engine's rule, bit for bit.
@@ -62,9 +65,9 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(feature = "mistral5")]
 mod gate {
-    use bloomery_gpu::Gpu;
     use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace as CardSpace;
     use bloomery_gpu::weights::Weights;
+    use bloomery_gpu::{DeviceTensor, Gpu};
     use bloomery_gpu_gates::{GateError, GateRng, checks_failed, verdict};
     use bloomery_gpu_mistral5::block::{
         BlockIn, FfnIn, FfnSites, MixCx, Mixer, MoeSites, Program, ReaderIn, WriterIn,
@@ -1327,6 +1330,182 @@ mod gate {
         Ok(())
     }
 
+    /// One launch of a router on the host, a row a token.
+    #[derive(Default)]
+    struct Routed {
+        logits: Vec<f32>,
+        probs: Vec<f32>,
+        ids: Vec<u32>,
+        weights: Vec<f32>,
+    }
+
+    /// The step's router ([`bloomery_gpu_mistral5::route`]) against the common entry it stands in for
+    /// (`sigmoid_keyed_512_10`'s one-token launch) on the same rows, bit for bit: logits, scores, ids and
+    /// weights, in both key spaces. The rows of the router come in groups of equal ones, so equal
+    /// keys cross the tenth place and the tie rule decides ids; every group holds rows of several lanes
+    /// and of one lane. Two launches of one module run back to back, so a ticket count left standing
+    /// shows. A verify's widths go through one launch and must give each row the one-token launch's
+    /// bits. A bias that is not finite must raise the router's fault and leave NaN weights.
+    fn step_router(gpu: &Gpu, ck: &mut Checks) -> Result<(), GateError> {
+        use bloomery_gpu::route_body::sigmoid_keyed_512_10::{RouterKernels, RouterOut};
+        use bloomery_gpu_mistral5::route::{ROUTE_ROWS, RouteKernels, RouteOut};
+        let st = gpu.stream();
+        let common = RouterKernels::load(gpu.context())?;
+        let mut step = RouteKernels::load(gpu.context(), st)?;
+        let mut rng = GateRng(0x726f_7574);
+        let mut w = uni(&mut rng, N_EXPERT * D, -0.1, 0.1);
+        for e in 0..N_EXPERT {
+            // Rows e and e + 1 (two lanes), and e and e + 256 (one lane), of every fourth group.
+            let of = match e % 256 {
+                r if r % 4 == 1 => r - 1,
+                r if r % 4 == 0 => r,
+                _ => e,
+            };
+            if of != e {
+                w.copy_within(of * D..(of + 1) * D, e * D);
+            }
+        }
+        let gate = DeviceTensor::upload(st, &w, N_EXPERT, D)?;
+        let scale = 3.16f32;
+        // The step's launch over `m` rows into fresh buffers.
+        let route = |step: &mut RouteKernels,
+                     (x, m): (&DeviceBuffer<f32>, usize),
+                     bias: (&DeviceBuffer<f32>, CardSpace)|
+         -> Result<Routed, GateError> {
+            let mut logits = DeviceBuffer::<f32>::zeroed(st, m * N_EXPERT)?;
+            let mut ids = DeviceBuffer::<u32>::zeroed(st, m * N_USED)?;
+            let mut weights = DeviceBuffer::<f32>::zeroed(st, m * N_USED)?;
+            let out = RouteOut {
+                logits: &mut logits,
+                ids: &mut ids,
+                weights: &mut weights,
+            };
+            step.enqueue(st, &gate, (x, m), bias, scale, out, gpu.layer_sink(0)?)?;
+            Ok(Routed {
+                logits: logits.to_host_vec(st)?,
+                probs: step.probs().to_host_vec(st)?[..m * N_EXPERT].to_vec(),
+                ids: ids.to_host_vec(st)?,
+                weights: weights.to_host_vec(st)?,
+            })
+        };
+        for (tag, space) in [("score", CardSpace::Score), ("logit", CardSpace::Logit)] {
+            let mut ties = 0usize;
+            for draw in 0..8 {
+                let x = uni(&mut rng, D, -2.0, 2.0);
+                let mut bias = uni(&mut rng, N_EXPERT, -0.05, 0.05);
+                for e in 0..N_EXPERT {
+                    let r = e % 256;
+                    if r % 4 < 2 {
+                        bias[e] = bias[r - r % 4];
+                    }
+                }
+                let (dx, db) = (
+                    DeviceBuffer::from_host(st, &x)?,
+                    DeviceBuffer::from_host(st, &bias)?,
+                );
+                let mut a = RouterOut::new(st)?;
+                let sink = gpu.layer_sink(0)?;
+                common.enqueue_router(st, &gate, &dx, (&db, space), scale, &mut a, sink)?;
+                let b = route(&mut step, (&dx, 1), (&db, space))?;
+                let t = format!("step_router_{tag}_{draw}");
+                let ids = a.ids.to_host_vec(st)?;
+                ck.exact(
+                    &format!("{t}_logits"),
+                    &b.logits,
+                    &a.logits.to_host_vec(st)?,
+                );
+                ck.exact(&format!("{t}_scores"), &b.probs, &a.probs.to_host_vec(st)?);
+                ck.exact(
+                    &format!("{t}_weights"),
+                    &b.weights,
+                    &a.weights.to_host_vec(st)?,
+                );
+                ck.line(
+                    &format!("{t}_ids"),
+                    b.ids == ids,
+                    &format!("{:?}, the common entry's {ids:?}", b.ids),
+                );
+                // The tenth pick's equals: a draw counts when one of them was left out.
+                let last = ids[N_USED - 1] as usize % 256;
+                let of = last - last % 4;
+                let equals = [of, of + 1, of + 256, of + 257].map(|e| e as u32);
+                ties += usize::from(last % 4 < 2 && equals.iter().any(|e| !ids.contains(e)));
+            }
+            ck.line(
+                &format!("step_router_{tag}_ties"),
+                ties > 0,
+                &format!("{ties} of 8 draws leave out an equal of their tenth pick"),
+            );
+            // A verify's rows in one launch: each the common entry's launch of that row by itself.
+            for m in [2, 3, ROUTE_ROWS] {
+                let x = uni(&mut rng, m * D, -2.0, 2.0);
+                let bias = uni(&mut rng, N_EXPERT, -0.05, 0.05);
+                let db = DeviceBuffer::from_host(st, &bias)?;
+                let mut want = Routed::default();
+                for row in x.chunks(D) {
+                    let mut a = RouterOut::new(st)?;
+                    common.enqueue_router(
+                        st,
+                        &gate,
+                        &DeviceBuffer::from_host(st, row)?,
+                        (&db, space),
+                        scale,
+                        &mut a,
+                        gpu.layer_sink(0)?,
+                    )?;
+                    want.logits.extend(a.logits.to_host_vec(st)?);
+                    want.probs.extend(a.probs.to_host_vec(st)?);
+                    want.ids.extend(a.ids.to_host_vec(st)?);
+                    want.weights.extend(a.weights.to_host_vec(st)?);
+                }
+                let got = route(
+                    &mut step,
+                    (&DeviceBuffer::from_host(st, &x)?, m),
+                    (&db, space),
+                )?;
+                let t = format!("verify_router_{tag}_m{m}");
+                ck.exact(&format!("{t}_logits"), &got.logits, &want.logits);
+                ck.exact(&format!("{t}_scores"), &got.probs, &want.probs);
+                ck.exact(&format!("{t}_weights"), &got.weights, &want.weights);
+                let first = &want.ids[..N_USED];
+                ck.line(
+                    &format!("{t}_ids"),
+                    got.ids == want.ids && want.ids.chunks(N_USED).any(|r| r != first),
+                    &format!("{:?}, row by row {:?}", got.ids, want.ids),
+                );
+            }
+        }
+        let tickets = step.tickets(st)?;
+        ck.line(
+            "step_router_tickets",
+            tickets.iter().all(|&t| t == 0),
+            &format!("{tickets:?} after the launches, all zero"),
+        );
+        if let Some(f) = gpu.take_fault()? {
+            ck.line(
+                "step_router_fault",
+                false,
+                &format!("the step router clauses raised {f:?}"),
+            );
+        }
+        for (tag, bad) in [("nan", f32::NAN), ("inf", f32::INFINITY)] {
+            let mut bias = vec![0.0f32; N_EXPERT];
+            bias[300] = bad;
+            let (dx, db) = (
+                DeviceBuffer::from_host(st, &uni(&mut rng, D, -2.0, 2.0))?,
+                DeviceBuffer::from_host(st, &bias)?,
+            );
+            let wt = route(&mut step, (&dx, 1), (&db, CardSpace::Score))?.weights;
+            let raised = gpu.take_fault()?;
+            ck.line(
+                &format!("step_router_refuses_{tag}"),
+                raised.is_some() && wt.iter().all(|v| v.is_nan()),
+                &format!("fault {raised:?}, weights {wt:?}"),
+            );
+        }
+        Ok(())
+    }
+
     /// The clamped square's rows entry stores no subnormal: a square below `2^-126` is 0, every
     /// other value the engine's rule (`relu2_clamp::clamped_relu2`) bit for bit. The prompt
     /// GEMM that reads these rows replays every column holding a subnormal on its exact owner
@@ -1380,6 +1559,7 @@ mod gate {
         let mut ck = Checks::default();
         wide_dims(&gpu, &WideKernels::load(gpu.context())?, &mut ck)?;
         hosted_join(&gpu, &mut ck)?;
+        step_router(&gpu, &mut ck)?;
         clamp_flush(&gpu, &mut ck)?;
         for c in CONFIGS {
             let card_wide = CardWide {

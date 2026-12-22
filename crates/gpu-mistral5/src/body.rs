@@ -23,17 +23,21 @@
 //! A draft's verify ([`Body::verify`], armed by [`Body::arm_verify`]) is a pass of the `m` rows
 //! `[last, draft…]` with the head on every row and each GDP block keeping its row states; the
 //! take-back to the rows the draft earned ([`Rollback`]) copies one row state into each GDP
-//! block's lane and moves the position. A later pass or step ends the take-back's window.
+//! block's lane and moves the position. A later pass or step ends the take-back's window. A verify
+//! is a captured pass of its rows ([`Rows`]): on a placed load each hosted block's rows are one go,
+//! one union call and one wait of the host tier's step port, and the rows the take-back keeps count
+//! for the residency rule.
 
 use bloomery_gpu::checkpoint::Checkpoints;
 use bloomery_gpu::checkpoint::saved::Identity;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::{Head, HeadNorm};
+use bloomery_gpu::host::PassKind;
 use bloomery_gpu::host::placed::PlacedHost;
 use bloomery_gpu::host::served::prompt_pass;
+use bloomery_gpu::host::step::Chain;
 use bloomery_gpu::host::stream_side::StreamSide;
-use bloomery_gpu::model::Rollback;
-use bloomery_gpu::model::{CardBytes, ChainBody, Resident};
+use bloomery_gpu::model::{CardBytes, ChainBody, HostServed, Resident, Rollback, RowHeads, Rows};
 use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace;
 use bloomery_gpu::weights::Weights;
@@ -45,6 +49,7 @@ use model::arch::mistral5::hparams::Hparams;
 use model::arch::mistral5::names;
 use model::arch::mistral5::spec::{Ffn, Mixer as MixerKind};
 use model::placement::{CardFormat, accepts};
+use runtime::swaprule::KeptRows;
 use std::ops::Range;
 
 use crate::block::{BlockIn, FfnIn, FfnSites, MoeSites, Program, ReaderIn, WriterIn};
@@ -171,6 +176,14 @@ pub struct Body {
     vheads: Vec<Option<Head>>,
     /// The last verify, while its take-back may still run ([`Rollback`]).
     verified: Option<Verified>,
+    /// The last captured verify on a placed load, until its take-back says which rows it keeps: the
+    /// residency pass it opened counts those.
+    unkept: Option<Verified>,
+    /// The last captured verify's kept rows are said and no boundary was made since: the next drafts
+    /// make the residency boundary of the pass after them ([`Body::draft`]).
+    boundary_due: bool,
+    /// The card bytes the captured verifies made on the model ([`Body::capture_verifies`]).
+    captured_heads: usize,
     /// A take-back moves the position only, the row state not copied back: a gate's FAIL-first
     /// ([`Body::skip_take_back`]).
     skip_take_back: bool,
@@ -590,6 +603,9 @@ impl Body {
             timing: None,
             vheads: Vec::new(),
             verified: None,
+            unkept: None,
+            boundary_due: false,
+            captured_heads: 0,
             skip_take_back: false,
             media: None,
             xs: StreamSide::default(),
@@ -680,6 +696,7 @@ impl Body {
             }
         }
         self.verified = None;
+        self.boundary_due = false;
         let len = WordsAt { cap: self.cap() }.total();
         let host = self.stage.host_mut()?;
         self.mixers.fill_words(ids, pos, &mut host[..len])?;
@@ -902,8 +919,19 @@ impl Body {
     }
 
     /// Arm verifies of up to `rows` rows (2 ..= [`VERIFY_ROWS`], at most the passes' rows): each
-    /// GDP block's room for `rows - 1` row states (`Mixers::arm_rows`). Load-time only.
+    /// GDP block's room for `rows - 1` row states (`Mixers::arm_rows`). Load-time only, once and before the step's
+    /// capture: a second call is refused by name, since the captured passes name the row states the first one made.
     pub fn arm_verify(&mut self, gpu: &Gpu, rows: usize) -> Result<(), GpuError> {
+        if !self.vheads.is_empty() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "verifies of {rows} rows armed on a load already armed for {}: the captured \
+                     passes name the first arming's row states",
+                    self.vheads.len() - 1
+                ),
+            ));
+        }
         if !(2..=VERIFY_ROWS).contains(&rows) || rows > self.cap() {
             return Err(GpuError::shape(
                 WHAT,
@@ -921,13 +949,17 @@ impl Body {
 
     /// Make the heads of verifies of 2 ..= `rows` rows over `w`'s head now, not at their first
     /// verify (a drafted decode's load: the step makes nothing). After [`Body::arm_verify`] of
-    /// `rows` rows or more. Load-time only.
+    /// `rows` rows or more. Nothing where a verify is a captured pass, whose heads its capture
+    /// makes ([`Body::capture_verifies`]). Load-time only.
     pub fn arm_verify_heads(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
         rows: usize,
     ) -> Result<(), GpuError> {
+        if self.captures_verify() {
+            return Ok(());
+        }
         if rows < 2 || rows >= self.vheads.len() {
             return Err(GpuError::shape(
                 WHAT,
@@ -945,10 +977,12 @@ impl Body {
         Ok(())
     }
 
-    /// The card bytes of the verify heads ([`Body::arm_verify`]).
+    /// The card bytes of the verify heads ([`Body::arm_verify`]): the body's own, and what the
+    /// captured verifies made on the model ([`Body::capture_verifies`]).
     #[must_use]
     pub fn verify_head_bytes(&self) -> usize {
-        self.vheads.iter().flatten().map(Head::resident_bytes).sum()
+        let own: usize = self.vheads.iter().flatten().map(Head::resident_bytes).sum();
+        own + self.captured_heads
     }
 
     /// Whether a take-back to `pos` reads the last verify's row states: past its first row and
@@ -961,11 +995,50 @@ impl Body {
         })
     }
 
+    /// Whether a verify runs as a captured pass ([`Rows`]): where the pass's launches name no
+    /// position (a card embedding's image rows are laid at one) and, on a placed load, the host
+    /// boundary holds a verify's rows and no taps are armed (they hold one row).
+    fn captures_verify(&self) -> bool {
+        match self.placed.as_ref() {
+            Some(p) => p.hybrid().boundary().layout().cols() > 1 && self.taps.is_none(),
+            None => self.embed.is_some() || self.media.is_none(),
+        }
+    }
+
+    /// Capture the verifies of 2 ..= the armed rows and make their heads now, not at their first
+    /// verify. Nothing where a verify is no captured pass. After [`Body::arm_verify`]; load-time
+    /// only.
+    pub fn capture_verifies(model: &mut GpuModel<Body>) -> Result<(), GpuError> {
+        const CALL: &str = "mistral5::Body::capture_verifies";
+        let body = model.body_parts(CALL)?.2;
+        if !body.captures_verify() {
+            return Ok(());
+        }
+        let rows = body.vheads.len();
+        let before = model.resident_bytes();
+        for m in 2..rows {
+            match m {
+                2 => model.capture_rows::<2>(),
+                3 => model.capture_rows::<3>(),
+                4 => model.capture_rows::<4>(),
+                5 => model.capture_rows::<5>(),
+                6 => model.capture_rows::<6>(),
+                7 => model.capture_rows::<7>(),
+                8 => model.capture_rows::<8>(),
+                _ => return Err(past_rows(CALL, m)),
+            }?;
+        }
+        let made = model.resident_bytes().saturating_sub(before);
+        model.body_parts(CALL)?.2.captured_heads += made;
+        Ok(())
+    }
+
     /// The draft's verify (module doc): the rows `ids` (`[last, draft…]`, 2 ..= the armed rows)
     /// from the model's position as one pass, the head on every row; row `r`'s argmax is the
     /// model's next id after `ids[..=r]`. The model then stands past every row; the caller takes
-    /// it back to the rows the draft earned (`GpuModel::rollback`). A placed load walks the pass
-    /// around the host tier's batch port inside one residency pass, as a prompt's. A call refused
+    /// it back to the rows the draft earned (`GpuModel::rollback`). On a placed load the verify is one
+    /// captured pass and its take-back tells the residency rule the rows it kept; only a load with
+    /// taps armed walks it around the host tier's batch port, as a prompt's pass. A call refused
     /// before its pass (a verify past the context) leaves the state where it was; one that fails
     /// part-way leaves it where no step continues from: the next call resets.
     pub fn verify(model: &mut GpuModel<Body>, ids: &[u32]) -> Result<Vec<u32>, GpuError> {
@@ -982,6 +1055,23 @@ impl Body {
             ));
         }
         let (placed, held0) = (body.placed.is_some(), body.held);
+        if body.captures_verify() {
+            let out = with_rows(model, ids, CALL);
+            if out.is_err() {
+                let (_, _, body) = model.body_parts(CALL)?;
+                body.poison_if_staged(held0);
+            }
+            return out;
+        }
+        // One verify serves a placed load, the captured one: its kept rows reach the residency rule
+        // (`rollback_on`), and a second arm that counted none would move other experts, so other ids.
+        // Taps are a gate's, and their verify keeps no row.
+        if placed && body.taps.is_none() {
+            return Err(GpuError::State {
+                what: CALL,
+                missing: "a host boundary of the verify's rows (a placed load opened for drafts)",
+            });
+        }
         let mut out = Vec::new();
         let mut run = |model: &mut GpuModel<Body>| {
             model.run_rows(m, CALL, |gpu, w, body, _head, pos| {
@@ -1041,6 +1131,98 @@ impl Body {
     }
 }
 
+/// A verify of `m` rows past the captured widths.
+fn past_rows(call: &'static str, m: usize) -> GpuError {
+    GpuError::shape(call, format!("a verify of {m} rows: 2 ..= {VERIFY_ROWS}"))
+}
+
+/// The captured verify of `ids` ([`GpuModel::step_rows`] at their count).
+fn with_rows(
+    model: &mut GpuModel<Body>,
+    ids: &[u32],
+    call: &'static str,
+) -> Result<Vec<u32>, GpuError> {
+    fn run<const M: usize>(
+        model: &mut GpuModel<Body>,
+        ids: &[u32],
+        call: &'static str,
+    ) -> Result<Vec<u32>, GpuError> {
+        let rows = <[u32; M]>::try_from(ids).map_err(|_| past_rows(call, ids.len()))?;
+        Ok(model.step_rows::<M>(rows)?.to_vec())
+    }
+    match ids.len() {
+        2 => run::<2>(model, ids, call),
+        3 => run::<3>(model, ids, call),
+        4 => run::<4>(model, ids, call),
+        5 => run::<5>(model, ids, call),
+        6 => run::<6>(model, ids, call),
+        7 => run::<7>(model, ids, call),
+        8 => run::<8>(model, ids, call),
+        m => Err(past_rows(call, m)),
+    }
+}
+
+impl Rows for Body {
+    const MAX_ROWS: usize = VERIFY_ROWS;
+    /// Unread: the pass's chain is its rows' ([`Rows::chain_of`]).
+    const CHAIN: Chain = Chain::Step;
+    const HEADS: RowHeads = RowHeads::One;
+
+    /// One go a hosted block, its image the pass's rows as columns.
+    fn chain_of(m: usize) -> Chain {
+        Chain::Cols(m)
+    }
+
+    /// The pass's words, one upload; refused by name off the position the state stands at.
+    fn plan_rows(&mut self, stream: &CudaStream, tokens: &[u32], pos: u32) -> Result<(), GpuError> {
+        self.stage_pass(stream, tokens, pos)?;
+        let verified = Verified {
+            pos0: pos,
+            m: tokens.len(),
+        };
+        self.verified = Some(verified);
+        self.unkept = self.placed.is_some().then_some(verified);
+        Ok(())
+    }
+
+    /// The pass into the one head of its rows, each GDP block keeping the state of every row but
+    /// the last ([`Rollback`]).
+    fn enqueue_rows(&mut self, gpu: &Gpu, w: &Weights, heads: &mut [Head]) -> Result<(), GpuError> {
+        let [head] = heads else {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("a verify into {} heads: one of its rows", heads.len()),
+            ));
+        };
+        let m = head.m();
+        self.mixers.set_keep(m - 1)?;
+        let walked = match self.placed.take() {
+            Some(mut p) => {
+                let walked = placed::step(gpu, w, self, &mut p, (head, m));
+                self.placed = Some(p);
+                walked
+            }
+            None => self.enqueue_pass(gpu, w, (None, m), None).and_then(|()| {
+                let row = self.dim * 4;
+                dtod_2d(
+                    gpu.stream(),
+                    (self.prog.taps().readout, 0),
+                    (head.input_mut(), 0),
+                    Pitched {
+                        width: row,
+                        rows: m,
+                        dev_pitch: row,
+                        host_pitch: row,
+                    },
+                )?;
+                head.enqueue(gpu, w)
+            }),
+        };
+        self.mixers.set_keep(0)?;
+        walked
+    }
+}
+
 impl Rollback for Body {
     /// Refused by name: a take-back copies row states on the card ([`Rollback::rollback_on`]).
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
@@ -1055,9 +1237,16 @@ impl Rollback for Body {
     /// take-back inside it leaves its row states, so a later one may take back further), each GDP
     /// block's state becomes its row state of row `pos - pos0 - 1` and the position `pos`
     /// ([`Body::verify_keeps`]); anywhere else, the cut to a checkpoint or the empty model
-    /// ([`seat`], copied back here). Any other position is refused by name (the recurrent state
+    /// ([`seat`], copied back here). The rows a captured verify keeps on a placed load are said here
+    /// (its residency pass counts them), so every verify is followed by its take-back, also one that
+    /// keeps every row. Any other position is refused by name (the recurrent state
     /// holds no other).
     fn rollback_on(&mut self, gpu: &Gpu, pos: u32) -> Result<(), GpuError> {
+        if let (Some(v), Some(p)) = (self.unkept.take(), self.placed.as_mut()) {
+            let kept = (pos.saturating_sub(v.pos0) as usize).min(v.m);
+            p.keep_rows(KeptRows::prefix(kept), PassKind::Pair)?;
+            self.boundary_due = true;
+        }
         if pos == self.held {
             return Ok(());
         }
@@ -1103,7 +1292,7 @@ impl ChainBody for Body {
     fn enqueue_chain(&mut self, gpu: &Gpu, w: &Weights, head: &mut Head) -> Result<(), GpuError> {
         match self.placed.take() {
             Some(mut p) => {
-                let walked = placed::step(gpu, w, self, &mut p, head);
+                let walked = placed::step(gpu, w, self, &mut p, (head, 1));
                 self.placed = Some(p);
                 walked
             }
@@ -1117,6 +1306,8 @@ impl ChainBody for Body {
         self.mixers.reset(gpu)?;
         self.ckpt.clear();
         self.verified = None;
+        self.unkept = None;
+        self.boundary_due = false;
         if let Some(p) = self.placed.as_mut() {
             p.reset(gpu.stream())?;
         }

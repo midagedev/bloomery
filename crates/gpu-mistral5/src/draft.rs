@@ -30,6 +30,8 @@
 //! `$BLOOMERY_DATA/derived`). Both give the card the same bytes.
 
 use bloomery_gpu::head::{Head, HeadNorm};
+use bloomery_gpu::host::swap::BoundaryAt;
+use bloomery_gpu::model::HostServed;
 use bloomery_gpu::mtp::{MtpInputArgs, MtpKernels};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel, PinnedStage, Pitched, dtod_2d, to_host};
@@ -375,7 +377,8 @@ impl Draft {
     /// The draft over `tokens.len()` rows from position `pos`: row `i` reads `tokens[i]` and the
     /// hidden row `hidden.1 + i` of `hidden.0` (the hidden row of a step past the first is the
     /// draft's own output, copied to row 0 of its rows first). With `head`, the shared head over
-    /// the last row: its argmax. The embedding rows come from the host's table (`embed`).
+    /// the last row, whose argmax [`Draft::token`] reads. The embedding rows come from the host's
+    /// table (`embed`). Nothing here waits for the card.
     fn rows(
         &mut self,
         (gpu, w_head): (&Gpu, &Weights),
@@ -383,7 +386,7 @@ impl Draft {
         hidden: (Option<&DeviceBuffer<f32>>, usize),
         pos: u32,
         (tokens, head): (&[u32], bool),
-    ) -> Result<Option<u32>, GpuError> {
+    ) -> Result<(), GpuError> {
         let m = tokens.len();
         let d = self.dim;
         let stream = gpu.stream();
@@ -457,7 +460,7 @@ impl Draft {
         )?;
         self.prog.enqueue_readout(gpu)?;
         if !head {
-            return Ok(None);
+            return Ok(());
         }
         dtod_2d(
             stream,
@@ -470,11 +473,14 @@ impl Draft {
                 host_pitch: d * 4,
             },
         )?;
-        self.head.enqueue(gpu, w_head)?;
+        self.head.enqueue(gpu, w_head)
+    }
+
+    /// The argmax of the head the last [`Draft::rows`] enqueued: waits for the card.
+    fn token(&mut self, gpu: &Gpu) -> Result<u32, GpuError> {
         let ids = self.head.tokens(gpu)?;
         ids.first()
             .copied()
-            .map(Some)
             .ok_or_else(|| GpuError::shape(WHAT, "the draft head read no id"))
     }
 
@@ -692,7 +698,11 @@ impl Body {
         // The plan's terms for what is made here: its reserve and its position scratch at `ctx`
         // (the trunk's score rows at its pass rows and the draft's cache, score and key rows).
         let per_pos = PASS_SCORE_ROW * body.cap() as u64 + DRAFT_POS_BYTES;
-        let made = body.beside_bytes() + (draft.bytes() + body.verify_head_bytes()) as u64;
+        let made = body.beside_bytes() + draft.bytes() as u64;
+        body.draft = Some(draft);
+        // Before the check: a captured verify's heads are the model's, and count against the plan too.
+        Body::capture_verifies(model)?;
+        let made = made + model.body(WHAT)?.verify_head_bytes() as u64;
         bloomery_gpu::model::refuse_reserve_past(
             WHAT,
             "the draft's buffers",
@@ -701,9 +711,7 @@ impl Body {
             "the trunk's step and pass buffers, the draft's weights, rows, cache and head, and the \
              verify heads, against the plan's reserve and position scratch \
              (model::arch::mistral5::place::plan_inputs_drafted)",
-        )?;
-        body.draft = Some(draft);
-        Ok(())
+        )
     }
 
     /// The armed draft (a gate's reads and mutants).
@@ -751,12 +759,18 @@ impl Body {
     /// token; then `k - 1` steps, each reading the token the step before drafted and that step's
     /// own output. Refused by name: no draft armed, rows outside the last trunk pass, a draft
     /// past the context.
+    ///
+    /// On a placed load the residency boundary of the pass after the drafts is made here, once the
+    /// first draft is on the card's queue: its host time (the rule, the copies' calls) runs under
+    /// that draft instead of before the verify's launch, which takes it
+    /// (`Body::boundary_due`).
     pub fn draft(
         model: &mut GpuModel<Body>,
         pos: u32,
         next: &[u32],
         k: usize,
     ) -> Result<Vec<u32>, GpuError> {
+        let reads = model.reads();
         let (gpu, w, body) = model.body_parts(WHAT)?;
         let (p0, m) = body.last_pass;
         let r = next.len();
@@ -782,12 +796,11 @@ impl Body {
         })?;
         let at = (pos - p0) as usize;
         let mut out = Vec::with_capacity(k);
-        let mut last = None;
         let rows = DRAFT_ROWS.min(body.mixers.cap());
         for (c, chunk) in next.chunks(rows).enumerate() {
             let head = (c + 1) * rows >= r;
             let p = pos + (c * rows) as u32;
-            last = draft.rows(
+            draft.rows(
                 (gpu, w),
                 embed,
                 (Some(readout), at + c * rows),
@@ -795,7 +808,11 @@ impl Body {
                 (chunk, head),
             )?;
         }
-        let mut tok = last.ok_or_else(|| GpuError::shape(WHAT, "the refresh read no draft"))?;
+        if let Some(p) = body.placed.as_mut().filter(|_| body.boundary_due) {
+            body.boundary_due = false;
+            p.at_boundary(gpu.stream(), BoundaryAt::Ahead { reads })?;
+        }
+        let mut tok = draft.token(gpu)?;
         out.push(tok);
         for j in 1..k {
             let p = pos + (r - 1 + j) as u32;
@@ -806,9 +823,8 @@ impl Body {
                 draft.keep_output(gpu)?;
                 (None, 0)
             };
-            tok = draft
-                .rows((gpu, w), embed, hidden, p, (&[tok], true))?
-                .ok_or_else(|| GpuError::shape(WHAT, "a draft step read no id"))?;
+            draft.rows((gpu, w), embed, hidden, p, (&[tok], true))?;
+            tok = draft.token(gpu)?;
             out.push(tok);
         }
         Ok(out)

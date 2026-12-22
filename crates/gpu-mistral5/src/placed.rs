@@ -33,17 +33,19 @@ use std::sync::Arc;
 use bloomery_gpu::checkpoint::saved::Identity;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::Head;
+use bloomery_gpu::host::page::HandoffLayout;
 use bloomery_gpu::host::placed::{PlacedHost, PlacedSide, SideShape};
 use bloomery_gpu::host::run::{HostRun, HostWidths};
 use bloomery_gpu::host::shell::TierShell;
-use bloomery_gpu::host::swap::Residency;
+use bloomery_gpu::host::step::HandoffTarget;
+use bloomery_gpu::host::swap::{PassReport, Residency};
 use bloomery_gpu::host::swap_source::{Convert, FileStacks, PlanStacks, ResidencySpec, StackFacts};
-use bloomery_gpu::host::{BatchLeg, StepLeg};
+use bloomery_gpu::host::{BatchLeg, PassKind, StepLeg};
 use bloomery_gpu::hybrid::{Hybrid, SlotMap};
-use bloomery_gpu::model::{HostServed, hosted_hybrid_at, refuse_reserve_past, stage_run};
+use bloomery_gpu::model::{HostServed, hosted_hybrid_cols, refuse_reserve_past, stage_run};
 use bloomery_gpu::prompt_timing::{Mark, PromptStats, PromptTiming};
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{Gpu, GpuError, GpuModel, PinnedStage, Pitched, dtod_2d};
+use bloomery_gpu::{Gpu, GpuError, GpuModel, PinnedStage, Pitched, Window, WindowMut, dtod_2d};
 use bloomery_levers::HostCfg;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
 use gguf::GgmlType;
@@ -63,18 +65,27 @@ use crate::moe::{N_EXPERT, N_USED};
 /// What the placed load's refusals name.
 const PLACED: &str = "mistral5 placed load";
 
-/// The step's walk: one row through the host tier's step port.
-const STEP_WALK: Overlap = Overlap {
-    units: 1,
-    cols: 1,
-    port: PortKind::Step,
-};
+/// The walk of a captured pass of `m` consecutive positions through the host tier's step port, one
+/// go a hosted block: the step at one, a draft's verify past it.
+const fn step_walk(m: usize) -> Overlap {
+    Overlap {
+        units: 1,
+        cols: m,
+        port: PortKind::Step,
+    }
+}
 
 /// What the pass's walk's refusals name.
 const PASS: &str = "mistral5 placed pass";
 
 /// The rows in flight the host boundary holds: the step's one.
 const LOAD_ROWS: usize = 1;
+
+/// The columns the host boundary's row holds on a load with passes of `rows` rows: the most rows a
+/// draft's verify takes ([`super::VERIFY_ROWS`]), one where the load walks no pass.
+const fn page_cols(rows: usize) -> usize {
+    if rows > 1 { super::VERIFY_ROWS } else { 1 }
+}
 
 /// The card bytes a placed load makes beside the plan's terms: the block program's and the mixers'
 /// rows at the load's pass rows, the embedding rows, the placed side and the boundary, and the
@@ -136,7 +147,7 @@ impl HostEmbed {
 /// (`model::arch::mistral5::place::placed_reserve`).
 pub(crate) struct HostedPass {
     hsum: DeviceBuffer<f32>,
-    sel: DeviceBuffer<u32>,
+    pub(super) sel: DeviceBuffer<u32>,
 }
 
 impl HostedPass {
@@ -269,10 +280,11 @@ impl Body {
             return Err(GpuError::shape(PLACED, "a trunk with no E block"));
         };
         let run = first..last + 1;
+        let cols = page_cols(rows);
         let spec = ResidencySpec::hosted(
             residency,
             N_USED,
-            LOAD_ROWS,
+            cols,
             Arc::new(RoutedPair(PlanStacks::of(
                 &inputs.model,
                 StackFacts {
@@ -351,7 +363,7 @@ impl Body {
                 )?;
                 let hosted_set = side.hosted_set();
                 if !hosted_set.is_empty() {
-                    let hybrid = hosted_hybrid_at(
+                    let hybrid = hosted_hybrid_cols(
                         (gpu, file, plan),
                         (&hosted_set, n, map),
                         (host, set, &glue),
@@ -362,6 +374,7 @@ impl Body {
                                 n_used: N_USED,
                             },
                             LOAD_ROWS,
+                            cols,
                         ),
                         None,
                         |src| {
@@ -436,6 +449,23 @@ impl Body {
     #[must_use]
     pub fn host_tier(&self) -> Option<&Hybrid<HostRun>> {
         self.placed.as_ref().map(PlacedHost::hybrid)
+    }
+
+    /// Keep every residency boundary's report from now on, at most `passes` between two takes
+    /// ([`Body::take_residency_passes`]); nothing on a whole-card load.
+    pub fn log_residency(&mut self, passes: usize) {
+        if let Some(p) = self.placed.as_mut() {
+            p.shell.log_residency(passes);
+        }
+    }
+
+    /// The residency boundaries' reports since the last take, in order; empty on a load without a
+    /// machine.
+    pub fn take_residency_passes(&mut self) -> Vec<(PassKind, PassReport)> {
+        self.placed
+            .as_mut()
+            .map(|p| p.shell.take_residency_passes())
+            .unwrap_or_default()
     }
 
     /// A timing probe's cut of the host tier's routed slots (`Hybrid::set_route_cut`): `Some(0)`
@@ -678,22 +708,55 @@ impl Body {
     }
 }
 
-/// The captured decode step of a placed load: the walk `(1, 1, Step)` through the host tier's
-/// step port, then the readout and the head.
+/// The captured pass of `m` consecutive positions of a placed load, the decode step at one and a
+/// draft's verify past it: the walk [`step_walk`] through the host tier's step port, then the
+/// readout and the head over every row. Refused by name past one row: armed taps (they hold one
+/// row), a load opened with no pass (its boundary and places hold one).
 pub(super) fn step(
     gpu: &Gpu,
     w: &Weights,
     body: &mut Body,
     placed: &mut PlacedHost,
-    head: &mut Head,
+    (head, m): (&mut Head, usize),
 ) -> Result<(), GpuError> {
+    if m > 1 && body.taps.is_some() {
+        return Err(GpuError::shape(
+            PLACED,
+            format!("a step of {m} rows with taps armed: they hold one row"),
+        ));
+    }
+    let mut hosted = body.hosted.take();
+    let walked = step_with(gpu, w, body, placed, (head, m), hosted.as_mut());
+    body.hosted = hosted;
+    walked
+}
+
+/// [`step`] with the hosted pass's buffers out of `body`: past one row the slots' places go there.
+fn step_with(
+    gpu: &Gpu,
+    w: &Weights,
+    body: &mut Body,
+    placed: &mut PlacedHost,
+    (head, m): (&mut Head, usize),
+    hosted: Option<&mut HostedPass>,
+) -> Result<(), GpuError> {
+    let rows_sel = match (m, hosted) {
+        (1, _) => None,
+        (_, Some(h)) => Some(&mut h.sel),
+        (_, None) => {
+            return Err(GpuError::State {
+                what: PLACED,
+                missing: "the pass's places (a load opened with passes of more than one row)",
+            });
+        }
+    };
     if body.embed.is_none() {
         return Err(GpuError::shape(
             PLACED,
             "a placed step whose embedding is on the card: the plan keeps it on the host",
         ));
     }
-    body.prog.begin(gpu, 1)?;
+    body.prog.begin(gpu, m)?;
     {
         let PlacedHost { shell, side, .. } = placed;
         let mut leg = StepLeg::new(gpu.stream(), &mut shell.hybrid);
@@ -703,9 +766,11 @@ pub(super) fn step(
             w,
             body: &mut *body,
             side,
+            rows_sel,
+            m,
             pending: None,
         };
-        sched::walk(STEP_WALK, n, &mut leg, &mut walk)?;
+        sched::walk(step_walk(m), n, &mut leg, &mut walk)?;
         if let Some((sub, upd)) = walk.pending.take() {
             walk.body.prog.enqueue_readout(gpu)?;
             walk.tap_written(sub, upd)?;
@@ -726,7 +791,7 @@ pub(super) fn step(
         (head.input_mut(), 0),
         Pitched {
             width: d * 4,
-            rows: 1,
+            rows: m,
             dev_pitch: d * 4,
             host_pitch: d * 4,
         },
@@ -734,15 +799,102 @@ pub(super) fn step(
     head.enqueue(gpu, w)
 }
 
-/// The step's walk over the blocks.
+/// The walk of a captured pass over the blocks.
 struct StepWalk<'a> {
     gpu: &'a Gpu,
     w: &'a Weights,
     body: &'a mut Body,
     side: &'a mut PlacedSide,
+    /// The places of the pass's slots past one row (the side's own hold one row).
+    rows_sel: Option<&'a mut DeviceBuffer<u32>>,
+    m: usize,
     /// The sublayer whose write the next boundary carries, and where its update stands (the
     /// taps' order, as `Body::enqueue_pass` probes).
     pending: Option<(usize, Update)>,
+}
+
+/// Block `b`'s routed inputs of the pass's `m` rows to the host tier: the latent rows into the
+/// boundary, a handoff a row into that row's column of the image, then one go. Past one row the
+/// slots' places go to `sel`, `[m][N_USED]`; the one row's go to the side's own.
+fn hand_off(
+    gpu: &Gpu,
+    prog: &Program,
+    side: &mut PlacedSide,
+    hy: &mut Hybrid<HostRun>,
+    (b, m, sel): (usize, usize, Option<&mut DeviceBuffer<u32>>),
+) -> Result<(), GpuError> {
+    let latent = prog.latent();
+    dtod_2d(
+        gpu.stream(),
+        (prog.latent_rows(), 0),
+        (hy.boundary_mut().normed_mut(), 0),
+        Pitched {
+            width: latent * 4,
+            rows: m,
+            dev_pitch: latent * 4,
+            host_pitch: latent * 4,
+        },
+    )?;
+    let sel = match sel {
+        None if m == 1 => return side.go(gpu, prog.route(), hy, b),
+        Some(sel) if sel.len() >= m * N_USED => sel,
+        _ => {
+            return Err(GpuError::shape(
+                PLACED,
+                format!("block {b}: a hand-off of {m} rows without their places"),
+            ));
+        }
+    };
+    let page = hy.boundary().layout();
+    let (base, cols) = (page.handoff(), page.cols());
+    if m > cols || base.n_used != N_USED || base.hidden != latent {
+        return Err(GpuError::shape(
+            PLACED,
+            format!(
+                "block {b}: a hand-off of {m} rows of {N_USED} slots and {latent} values on a page \
+                 of {cols} columns of {} and {}",
+                base.n_used, base.hidden
+            ),
+        ));
+    }
+    let fault = gpu.layer_sink(b)?;
+    let word = size_of::<u32>();
+    let (ids, weights) = prog.route();
+    let HandoffTarget { x, seq, image, .. } = hy.boundary_mut().handoff_target_of(0)?;
+    for r in 0..m {
+        let ids_r = Window::<u32>::of(ids, r * N_USED * word, N_USED)?;
+        let weights_r = Window::<f32>::of(weights, r * N_USED * word, N_USED)?;
+        let x_r = Window::<f32>::of(x, r * latent * word, latent)?;
+        let mut sel_r = WindowMut::<u32>::of_mut(sel, r * N_USED * word, N_USED)?;
+        let target = HandoffTarget {
+            x: &x_r,
+            seq,
+            image: &mut *image,
+            layout: HandoffLayout {
+                seq: base.seq,
+                ids: base.ids + r * N_USED,
+                weights: base.weights + r * N_USED,
+                x: base.x + r * latent,
+                n_used: base.n_used,
+                hidden: base.hidden,
+            },
+        };
+        side.with_handoff(b, (&ids_r, &weights_r), |k, h, _| {
+            k.enqueue_handoff(gpu.stream(), h, target, fault, &mut sel_r)
+        })?;
+    }
+    hy.boundary().enqueue_go_of(gpu.stream(), b, 0)
+}
+
+/// The places of a pass's slots in the card's stacks: the rows' own past one row, the side's.
+fn places<'s>(
+    side: &'s PlacedSide,
+    rows: &'s Option<&mut DeviceBuffer<u32>>,
+) -> &'s DeviceBuffer<u32> {
+    match rows {
+        Some(sel) => sel,
+        None => side.sel(),
+    }
 }
 
 impl StepWalk<'_> {
@@ -834,20 +986,14 @@ impl<'a> LayerProgram for StepWalk<'a> {
         if !self.side.hosted(b) {
             return self.whole(b);
         }
-        let hy: &mut Hybrid<HostRun> = leg.hybrid();
-        let latent = self.body.prog.latent();
-        dtod_2d(
-            gpu.stream(),
-            (self.body.prog.latent_rows(), 0),
-            (hy.boundary_mut().normed_mut(), 0),
-            Pitched {
-                width: latent * 4,
-                rows: 1,
-                dev_pitch: latent * 4,
-                host_pitch: latent * 4,
-            },
-        )?;
-        self.side.go(gpu, self.body.prog.route_one(), hy, b)
+        let sel = self.rows_sel.as_deref_mut();
+        hand_off(
+            gpu,
+            &self.body.prog,
+            self.side,
+            leg.hybrid(),
+            (b, self.m, sel),
+        )
     }
 
     /// The card's slots at their places, then the mixer, under the host's work.
@@ -856,9 +1002,12 @@ impl<'a> LayerProgram for StepWalk<'a> {
         if !self.side.hosted(b) {
             return Ok(());
         }
-        self.body
-            .prog
-            .enqueue_card_experts_at(self.gpu, self.w, b, self.side.sel())?;
+        self.body.prog.enqueue_card_experts_at(
+            self.gpu,
+            self.w,
+            b,
+            places(self.side, &self.rows_sel),
+        )?;
         self.mixer(b)
     }
 
@@ -877,7 +1026,7 @@ impl<'a> LayerProgram for StepWalk<'a> {
         let hsum = hy.boundary().hsum_of(0)?;
         self.body
             .prog
-            .enqueue_join_hosted(gpu, w, b, (self.side.sel(), hsum))?;
+            .enqueue_join_hosted(gpu, w, b, (places(self.side, &self.rows_sel), hsum))?;
         hy.row_enqueued(b, 0)
     }
 }

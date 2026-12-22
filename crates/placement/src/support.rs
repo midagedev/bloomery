@@ -242,9 +242,7 @@ impl Owner {
     pub const fn witness(self) -> &'static str {
         match self {
             Owner::Host => r"\bHostResidency\b|\bHybrid<HostRun>",
-            Owner::Nvme => {
-                r"\bNvTier\b|\bmodel::host_run\(|\bhosted_hybrid_at\(|\bhosted_hybrid_tiered\("
-            }
+            Owner::Nvme => r"\bNvTier\b|\bmodel::host_run\(|\bhosted_hybrid_(at|cols|tiered)\(",
             Owner::Node => r"\bLegFamily\b|\bNodeFamily\b",
             Owner::Xstream => r"\bXStreamBody\b|\bXMode\b|\bSplitFacts\b",
             Owner::Residency => {
@@ -1134,7 +1132,7 @@ pub const ROWS: &[Row] = &[
         "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
     ], {
         host: at("crates/gpu-mistral5/src/seat.rs", "Hybrid<HostRun>"),
-        nvme: at("crates/gpu-mistral5/src/placed.rs", "hosted_hybrid_at("),
+        nvme: at("crates/gpu-mistral5/src/placed.rs", "hosted_hybrid_cols("),
         node: waived("no LegFamily: the tier card and the Spark node do not serve its experts", "lead", "2026-12-19", "0.4.9 ships the family on one card with host experts; the Spark leg (a LegFamily for the MXFP4 experts) is its next step"),
         xstream: at("crates/gpu-mistral5/src/stream.rs", "XMode"),
         residency: at("crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs", "residency: Residency"),

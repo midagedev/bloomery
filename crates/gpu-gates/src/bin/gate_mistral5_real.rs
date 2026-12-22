@@ -45,7 +45,9 @@
 //! walk's own next ids with some made wrong on a fixed pattern), each taken back to the rows it earned
 //! ([`GpuModel::rollback`]), against the walk as steps: the ids equal and the step after them bit for bit (a verify of at
 //! most eight rows is the steps' arithmetic, as p8's pass) (`mistral5_taps::drafted_clauses`). Its FAIL-first: the
-//! take-back's row-state copy skipped turns that step red.
+//! take-back's row-state copy skipped turns that step red. Those run on a load with taps armed, which walks a verify
+//! eagerly; the same clauses run first on the load before its taps (`draft_captured_p64_…`), as the captured verifies of 2
+//! and 4 to 8 rows that serving runs. A second arming of the verifies is refused by name.
 //!
 //! The next-token draft (`Body::arm_draft`, `Body::draft`, the file's `blk.40`): a load of its own whose plan reserves the
 //! block (`model::arch::mistral5::place::plan_inputs_drafted`), the block read in place from the folder's own files
@@ -57,7 +59,11 @@
 //! of the position before, the input pack's norms dropped (depth 1 red), a step past the first reading the trunk's row again
 //! (depth 2 red).
 //!
-//! The twin: a second drafted load whose block is read from the draft file the recipe's `tools/ref/mistral5/draft-file.sh`
+//! The draft where experts move (`resident_windows`): a drafted load with the levers unset walks the same ids as the draft's
+//! windows. Each verify ends as one residency boundary of exactly the rows its take-back kept, made ahead under the next
+//! window's first draft; experts moved over the walk; the step after it is the unmoved load's within the split band.
+//!
+//! The twin: a further drafted load whose block is read from the draft file the recipe's `tools/ref/mistral5/draft-file.sh`
 //! gives (`generate_mistral5 --write-draft`, the same tensors made once and written), against the folder's in place: p300's
 //! draft output rows and logits at depths 1..=3 and the k = 2 window walk's ids, windows kept, acceptance and next step, each
 //! bit for bit equal. Its FAIL-first: the twin with the input pack's norms dropped must read unequal.
@@ -380,6 +386,9 @@ mod gate {
     const DRAFT_IDS: usize = 32;
     /// The drafts a window carries in the drafted walks: verifies of 2, 4 and 8 rows (the most [`Body::verify`] takes).
     const DRAFT_KS: [usize; 3] = [1, 3, 7];
+    /// The drafts a window of the captured walks: with the block gate's verifies of 2, 3 and 4 rows, every row count
+    /// [`Body::verify`] takes runs as the captured pass.
+    const CAPTURED_KS: [usize; 6] = [1, 3, 4, 5, 6, 7];
 
     /// The pass arm's clauses: `got` (the prompt as the pass and its steps) against `want` (the prompt as steps), each
     /// pass's logits within [`PASS_LOGIT_MAX_ABS`] and its greedy id equal; at p8 (one unit inside the gemv's eight
@@ -742,6 +751,11 @@ mod gate {
             None => header.into(),
         };
         let mut m = mistral5_levers::open(load, (&plan, &inputs), host, (CTX, PASS_ROWS), &picked)?;
+        // The rows of [`verify_rows_count`]'s verify, before the first capture.
+        {
+            let (gpu, _, body) = m.body_parts(NAME)?;
+            body.arm_verify(gpu, COUNTED.0)?;
+        }
         println!(
             "admit: {} (opened in {:.1} s)",
             picked.line(),
@@ -767,8 +781,46 @@ mod gate {
             admitted > 0,
             &format!("{admitted} experts admitted over the prompts' calls"),
         );
+        verify_rows_count(ck, &mut m)
+    }
+
+    /// Rows of the verify of [`verify_rows_count`], and those its rollback keeps.
+    const COUNTED: (usize, u32) = (3, 2);
+
+    /// A drafted window's rows reach the residency rule: after a step, a verify of [`COUNTED`]`.0` rows taken back to
+    /// `.1` of them ends as one pass of the pair kind with exactly those rows kept, so a drafted walk's picks move the
+    /// card's set as steps' do. (A verify that ran inside the prompt's pass kept 0 rows, and the set never learned.) The
+    /// load is armed for verifies of [`COUNTED`]`.0` rows.
+    fn verify_rows_count(ck: &mut Checks, m: &mut GpuModel<Body>) -> Result<(), GateError> {
+        use bloomery_gpu::host::PassKind;
+        let (rows, kept) = COUNTED;
+        Body::capture_verifies(m)?;
+        let mut ids = vec![m.step(&[COUNT_FROM])?];
+        ids.resize(rows, COUNT_FROM);
+        m.body_parts(NAME)?.2.log_residency(8);
+        let at = m.pos();
+        Body::verify(m, &ids)?;
+        m.rollback(at + kept)?;
+        m.step(&ids[..1])?;
+        let passes = m.body_parts(NAME)?.2.take_residency_passes();
+        let pairs: Vec<(usize, u64)> = passes
+            .iter()
+            .filter(|(kind, _)| *kind == PassKind::Pair)
+            .map(|(_, r)| (r.kept, r.rows))
+            .collect();
+        ck.line(
+            "verify_kept_rows_reach_the_residency_rule",
+            pairs == [(kept as usize, (1 << kept) - 1)],
+            &format!(
+                "(kept, rows) of the pair passes {pairs:?} among {} boundaries",
+                passes.len()
+            ),
+        );
         Ok(())
     }
+
+    /// The id [`verify_rows_count`] steps and drafts by: any id of the vocabulary, its verify's answers unread.
+    const COUNT_FROM: u32 = 1000;
 
     /// Drafts a window of the next-token draft's arm, at most (its verifies of `MTP_K + 1` rows).
     const MTP_K: usize = 3;
@@ -832,8 +884,13 @@ mod gate {
     }
 
     /// The placed load of `file` whose plan reserves the next-token draft (verifies of up to [`MTP_K`] + 1 rows), the draft
-    /// read from `draft` and armed.
-    fn open_drafted(file: &str, draft: &DraftSource) -> Result<GpuModel<Body>, GateError> {
+    /// read from `draft` and armed; `resident` opens it with the levers unset (the residency machine at the serving word),
+    /// else the experts stay where the plan puts them.
+    fn open_drafted(
+        file: &str,
+        draft: &DraftSource,
+        resident: bool,
+    ) -> Result<GpuModel<Body>, GateError> {
         let (header, source) = header_at(file)?;
         let hp = Hparams::read(&header).map_err(|e| format!("{NAME}: header: {e}"))?;
         let mut inputs =
@@ -846,7 +903,13 @@ mod gate {
             Some(source) => Folder::new(header, source).into(),
             None => header.into(),
         };
-        let mut model = Body::open_placed(load, (&plan, &inputs), 0, host, (CTX, PASS_ROWS))?;
+        let mut model = if resident {
+            let picked = mistral5_levers::pick((None, None), &plan, PASS_ROWS, false)?;
+            println!("drafted, resident: {}", picked.line());
+            mistral5_levers::open(load, (&plan, &inputs), host, (CTX, PASS_ROWS), &picked)?
+        } else {
+            Body::open_placed(load, (&plan, &inputs), 0, host, (CTX, PASS_ROWS))?
+        };
         {
             let (gpu, w, body) = model.body_parts(NAME)?;
             body.arm_verify(gpu, MTP_K + 1)?;
@@ -854,6 +917,90 @@ mod gate {
         }
         Body::arm_draft(&mut model, (&hp, draft), (CTX, inputs.prompt_reserve))?;
         Ok(model)
+    }
+
+    /// Drafts a window of [`resident_windows`].
+    const RESIDENT_K: usize = 2;
+
+    /// The draft's windows on a load whose experts move: `plain`'s ids walked as windows of [`RESIDENT_K`] drafts of the
+    /// next-token block (each verify taken back to the drafts that are `plain`'s next ids, so the text is `plain`'s
+    /// whatever tier an expert ran on). Every verify ends as one boundary of the pair kind with exactly the rows its
+    /// take-back kept; the boundary after a take-back is made ahead, under the next window's first draft
+    /// (`Body::draft`), and the last one at the step after the walk. The premise: the boundaries moved experts. The step
+    /// after the walk is `plain`'s within the split band (the same routes free, other experts on the card).
+    fn resident_windows(
+        ck: &mut Checks,
+        model: &mut GpuModel<Body>,
+        ids: &[u32],
+        plain: &Greedy,
+    ) -> Result<(), GateError> {
+        use bloomery_gpu::host::PassKind;
+        model.reset()?;
+        Body::prompt(model, ids)?;
+        let text = &plain.ids;
+        let mut refresh = (model.pos() - 1, vec![text[0]]);
+        model.body_parts(NAME)?.2.log_residency(4 * MTP_WALK);
+        let (mut at, mut takes) = (0, Vec::new());
+        while at + 1 < text.len() {
+            let room = text.len() - 1 - at;
+            let mut rows = vec![text[at]];
+            rows.extend(Body::draft(
+                model,
+                refresh.0,
+                &refresh.1,
+                RESIDENT_K.min(room),
+            )?);
+            let p0 = model.pos();
+            Body::verify(model, &rows)?;
+            let right = rows[1..]
+                .iter()
+                .zip(&text[at + 1..])
+                .take_while(|(a, b)| a == b)
+                .count();
+            let take = (1 + right).min(room);
+            model.rollback(p0 + u32::try_from(take)?)?;
+            refresh = (p0, text[at + 1..=at + take].to_vec());
+            at += take;
+            takes.push(take);
+        }
+        model.step(&text[at..=at])?;
+        let logits = model.logits()?;
+        let passes = model.body_parts(NAME)?.2.take_residency_passes();
+        let pairs: Vec<(usize, u64, bool)> = passes
+            .iter()
+            .filter(|(kind, _)| *kind == PassKind::Pair)
+            .map(|(_, r)| (r.kept, r.rows, r.ahead))
+            .collect();
+        let want: Vec<(usize, u64, bool)> = takes
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| (t, (1 << t) - 1, i + 1 < takes.len()))
+            .collect();
+        ck.line(
+            "mtp_resident_boundaries",
+            takes.len() >= 2 && pairs == want,
+            &format!(
+                "{} windows; first (kept, rows, ahead) off at {:?}; {} pair boundaries, {} of them ahead",
+                takes.len(),
+                pairs.iter().zip(&want).position(|(a, b)| a != b),
+                pairs.len(),
+                pairs.iter().filter(|p| p.2).count()
+            ),
+        );
+        let made: usize = passes.iter().map(|(_, r)| r.made).sum();
+        let landed: usize = passes.iter().map(|(_, r)| r.landed).sum();
+        ck.line(
+            "mtp_resident_premise_experts_moved",
+            landed > 0,
+            &format!("{made} flips made and {landed} landed over the walk's boundaries"),
+        );
+        ck.band(
+            "mtp_resident_next_step_logit_max_abs",
+            "split_logit_max_abs",
+            max_abs(&logits, &plain.logits),
+            SPLIT_LOGIT_MAX_ABS,
+        );
+        Ok(())
     }
 
     /// What the twin compares: p300's draft output rows and logits at depths 1..=[`MTP_K`] (with the ids), and the k = 2
@@ -929,7 +1076,7 @@ mod gate {
     ) -> Result<(), GateError> {
         let t = Instant::now();
         let source = draft_source_file(Path::new(draft))?;
-        let mut model = open_drafted(file, &source)?;
+        let mut model = open_drafted(file, &source, false)?;
         println!(
             "{NAME}: twin load of {file} with {draft} in {:.1} s, resident {} bytes",
             t.elapsed().as_secs_f64(),
@@ -977,7 +1124,7 @@ mod gate {
             source.in_place() == !file.ends_with(".gguf"),
             &source.describe(),
         );
-        let mut model = open_drafted(file, &source)?;
+        let mut model = open_drafted(file, &source, false)?;
         println!(
             "{NAME}: drafted load of {file} with {} in {:.1} s, resident {} bytes",
             source.describe(),
@@ -1138,6 +1285,9 @@ mod gate {
         }
         let reads = draft_reads(&mut model, &ids)?;
         drop(model);
+        let mut moving = open_drafted(file, &source, true)?;
+        resident_windows(ck, &mut moving, &ids, &plain)?;
+        drop(moving);
         twin_arm(ck, (file, draft), &reads, &ids)
     }
 
@@ -1209,6 +1359,24 @@ mod gate {
             .iter()
             .map(|&n| Ok((n, set.prompt(n)?)))
             .collect::<Result<_, GateError>>()?;
+        {
+            let (gpu, _, body) = model.body_parts(NAME)?;
+            let again = body.arm_verify(gpu, 2);
+            ck.line(
+                "verify_armed_twice_is_refused",
+                again.is_err(),
+                &format!("{:?}", again.err().map(|e| e.to_string())),
+            );
+        }
+        // Drafts as the captured verifies serving runs, before the taps are armed (a tapped load walks a verify eagerly).
+        Body::capture_verifies(&mut model)?;
+        drafted_clauses(
+            &mut ck,
+            &mut model,
+            ("captured_p64", &prompts[1].1.ids("prompt_ids")?),
+            (DRAFT_IDS, &CAPTURED_KS),
+            NAME,
+        )?;
         let mut plan_logits = Vec::new();
         arm(&mut model, &lay, false)?;
         for (name, p) in &prompts {

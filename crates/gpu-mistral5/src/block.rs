@@ -8,8 +8,8 @@
 //! 1. front ([`Program::enqueue_front`]): the boundary — the previous block's pending write
 //!    (its FFN output, or a no-FFN block's mixer output; the embedding rows before block 0) fused
 //!    with this block's mixer read and, for an `E` block, its shortcut read of the same block-start
-//!    streams; then for an `E` block the router on the shortcut row (one launch at `m` = 1, two
-//!    past it) and the latent down-projection. After the front the routed branch's inputs — the
+//!    streams; then for an `E` block the router on the shortcut row (one launch up to [`ROUTE_ROWS`]
+//!    rows, two past them) and the latent down-projection. After the front the routed branch's inputs — the
 //!    latent rows, the expert ids and the weights — are complete ([`Program::routed_inputs`]):
 //!    the routed branch reads nothing the mixer writes;
 //! 2. card experts ([`Program::enqueue_card_experts`]): the common relu² card leg with the
@@ -30,10 +30,11 @@
 
 use crate::lin::Lin;
 use crate::moe::{Join, JoinHosted, JoinKernels, MoeSpec, N_EXPERT, N_USED};
+use crate::route::{ROUTE_ROWS, RouteKernels, RouteOut};
 use crate::wide::{Coef, Read, WideKernels, WideSpec, Write};
 use bloomery_gpu::card_leg::{LegShape, Relu2Bufs, Relu2Gemm, Relu2Leg, Relu2Run, Relu2Stacks};
 use bloomery_gpu::relu2_clamp::Relu2ClampKernels;
-use bloomery_gpu::route_body::sigmoid_keyed_512_10::{RouterKernels, RouterOut};
+use bloomery_gpu::route_body::sigmoid_keyed_512_10::RouterKernels;
 use bloomery_gpu::weights::{DevWeight, Weights};
 use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::DeviceBuffer;
@@ -220,7 +221,6 @@ struct Bufs {
     logits: DeviceBuffer<f32>,
     ids: DeviceBuffer<u32>,
     weights: DeviceBuffer<f32>,
-    one: RouterOut,
     leg: Relu2Bufs,
     /// The card leg's route-GEMM form, for runs of [`Relu2Leg::GEMM_ROWS`] tokens or more: on a
     /// program of that many rows whose card stacks all have one.
@@ -257,7 +257,10 @@ pub struct Taps<'a> {
 struct Kernels {
     wide: WideKernels,
     join: JoinKernels,
+    /// The router of a pass of more than [`ROUTE_ROWS`] rows.
     router: RouterKernels,
+    /// The router of a step and of a verify.
+    route: RouteKernels,
     leg: Relu2Leg,
     clamp: Relu2ClampKernels,
 }
@@ -454,7 +457,6 @@ impl Program {
             logits: rows(N_EXPERT)?,
             ids: DeviceBuffer::zeroed(stream, cap * N_USED)?,
             weights: rows(N_USED)?,
-            one: RouterOut::new(stream)?,
             leg: Relu2Bufs::new(stream, shape)?,
             gemm: if cap >= Relu2Leg::GEMM_ROWS && gemm_forms && !card_counts.is_empty() {
                 Some(Relu2Gemm::new(stream, shape, card_counts)?)
@@ -473,6 +475,7 @@ impl Program {
                 wide: WideKernels::load(ctx)?,
                 join: JoinKernels::load(ctx)?,
                 router: RouterKernels::load(ctx)?,
+                route: RouteKernels::load(ctx, stream)?,
                 leg: Relu2Leg::load(gpu)?,
                 clamp: Relu2ClampKernels::load(ctx)?,
             },
@@ -523,7 +526,7 @@ impl Program {
         ];
         rows.iter().map(|r| r.num_bytes()).sum::<usize>()
             + b.ids.num_bytes()
-            + b.one.bytes()
+            + self.k.route.bytes()
             + b.leg.bytes()
             + b.gemm.as_ref().map_or(0, Relu2Gemm::bytes)
             + self.coef.num_bytes()
@@ -539,20 +542,15 @@ impl Program {
     #[must_use]
     pub fn taps(&self) -> Taps<'_> {
         let b = &self.bufs;
-        let (logits, ids, weights) = if self.m == 1 {
-            (&b.one.logits, &b.one.ids, &b.one.weights)
-        } else {
-            (&b.logits, &b.ids, &b.weights)
-        };
         Taps {
             streams: &b.streams,
             mixer_in: &b.mixer_in,
             shortcut: &b.shortcut,
             mixer_out: &b.mixer_out,
             ffn_in: &b.ffn_in,
-            logits,
-            ids,
-            weights,
+            logits: &b.logits,
+            ids: &b.ids,
+            weights: &b.weights,
             latent: &b.latent,
             slots: b.leg.down(),
             latent_sum: &b.latent_sum,
@@ -595,12 +593,7 @@ impl Program {
                 "the routes after an E block's front, before its experts",
             ));
         }
-        let bufs = &mut self.bufs;
-        Ok(if self.m == 1 {
-            (&mut bufs.one.ids, &mut bufs.one.weights)
-        } else {
-            (&mut bufs.ids, &mut bufs.weights)
-        })
+        Ok((&mut self.bufs.ids, &mut self.bufs.weights))
     }
 
     /// Rows the current pass runs.
@@ -699,18 +692,21 @@ impl Program {
                 logits,
                 ids,
                 weights,
-                one,
                 latent,
                 ..
             } = &mut self.bufs;
-            if m == 1 {
-                self.k.router.enqueue_router(
+            if m <= ROUTE_ROWS {
+                self.k.route.enqueue(
                     gpu.stream(),
                     gate,
-                    shortcut,
+                    (shortcut, m),
                     bias,
                     self.moe.routed_scale,
-                    one,
+                    RouteOut {
+                        logits,
+                        ids,
+                        weights,
+                    },
                     fault,
                 )?;
             } else {
@@ -805,11 +801,7 @@ impl Program {
             ));
         }
         let stacks = Relu2Stacks::of(w, [&p.experts[0], &p.experts[1]])?;
-        let ids = sel.unwrap_or(if self.m == 1 {
-            &self.bufs.one.ids
-        } else {
-            &self.bufs.ids
-        });
+        let ids = sel.unwrap_or(&self.bufs.ids);
         let run = Relu2Run {
             layer: b,
             stacks: &stacks,
@@ -964,11 +956,7 @@ impl Program {
             .as_ref()
             .map(|f| f.write)
             .ok_or_else(|| order(b, "a join of an E block"))?;
-        let (sel, weights) = if m == 1 {
-            (&self.bufs.one.ids, &self.bufs.one.weights)
-        } else {
-            (&self.bufs.ids, &self.bufs.weights)
-        };
+        let (sel, weights) = (&self.bufs.ids, &self.bufs.weights);
         let card = self.bufs.leg.down();
         let j = Join {
             card,
@@ -1025,11 +1013,7 @@ impl Program {
             .as_ref()
             .map(|f| f.write)
             .ok_or_else(|| order(b, "a join of an E block"))?;
-        let weights = if m == 1 {
-            &self.bufs.one.weights
-        } else {
-            &self.bufs.weights
-        };
+        let weights = &self.bufs.weights;
         let j = JoinHosted {
             card: self.bufs.leg.down(),
             hsum,
@@ -1057,23 +1041,11 @@ impl Program {
         Ok(())
     }
 
-    /// The step's routing of the block whose front ran last (`m` = 1): the ids and the weights
-    /// the host handoff reads.
-    #[must_use]
-    pub fn route_one(&self) -> (&DeviceBuffer<u32>, &DeviceBuffer<f32>) {
-        (&self.bufs.one.ids, &self.bufs.one.weights)
-    }
-
     /// The routing of the block whose front ran last over the pass's `m` rows, `[m][N_USED]` ids
-    /// and weights: the step's ([`Program::route_one`]) at one row, the pass's rows past it (where
-    /// the card leg and the join read them).
+    /// and weights: what the card leg, the join and the host handoff read.
     #[must_use]
     pub fn route(&self) -> (&DeviceBuffer<u32>, &DeviceBuffer<f32>) {
-        if self.m == 1 {
-            self.route_one()
-        } else {
-            (&self.bufs.ids, &self.bufs.weights)
-        }
+        (&self.bufs.ids, &self.bufs.weights)
     }
 
     /// The latent rows the front's down-projection wrote, `[m][latent]`: the host tier's input.
