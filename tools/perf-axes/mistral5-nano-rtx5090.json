@@ -1,0 +1,45 @@
+{
+  "model": "Mistral 5 Nano MXFP4 experts, GDP MXFP8",
+  "machine": "RTX 5090 600 W, DDR4 8 channels, PCIe Gen4 x16",
+  "conditions": "decode @ n=256 after 32 ids, no drafter",
+  "measured_tok_s": 127.3,
+  "now": {
+    "card_gb": 5.45,
+    "card_peak_gbs": 1790,
+    "card_extra_ms": 4.81,
+    "host_ms": 2.7,
+    "overlap": 1.0,
+    "spec": 1.0
+  },
+  "sources": {
+    "card_gb": "derived: per-tensor sum of the MXFP8 plan, all ten picks a block counted on the card (an upper bound)",
+    "card_peak_gbs": "the card's nominal rate, not a plain read measured on it",
+    "card_extra_ms": "fitted: the measured step (7.86 ms, docs/cards/m5dense-ab.card) less bytes / peak",
+    "host_ms": "derived: ~0.75 of the picks on the card, 3.34 MB an expert, 88 GB/s",
+    "overlap": "assumed 1: the step is card-bound at this host leg",
+    "spec": "no drafter"
+  },
+  "axes": {
+    "7+9 kernels, launches": {
+      "set": {
+        "card_extra_ms": 0.76
+      },
+      "basis": "bytes at 80 % of the plain-read rate, no launch latency on top"
+    },
+    "6 placement": {
+      "set": {
+        "host_ms": 0.0
+      },
+      "basis": "every routed expert on the card"
+    },
+    "2 drafts": {
+      "unknown": "tokens kept and pass cost by window width on fixed texts"
+    },
+    "4 routing": {
+      "unknown": "KLD against a bonus for resident experts"
+    },
+    "5 quantization mix": {
+      "unknown": "KLD against bits for the GDP, the MLPs and the experts"
+    }
+  }
+}

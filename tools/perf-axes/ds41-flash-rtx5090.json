@@ -1,0 +1,47 @@
+{
+  "model": "DeepSeek V4.1 Flash 1214 Q3_K_M + r8",
+  "machine": "RTX 5090 600 W, DDR4 8 channels, PCIe Gen4 x16",
+  "conditions": "decode at depth 16,384, resident bonus 0.1, no drafter",
+  "measured_tok_s": 49.8,
+  "now": {
+    "card_gb": 0.001,
+    "card_peak_gbs": 1790,
+    "card_extra_ms": 6.4,
+    "host_ms": 13.8,
+    "overlap": 0.0,
+    "spec": 1.0
+  },
+  "sources": {
+    "card_gb": "not counted yet: the whole 6.4 ms sits in card_extra_ms",
+    "card_extra_ms": "measured: step less host leg, 6.3-6.5 ms at depths 512 and 16,384",
+    "host_ms": "95.1 host slots measured, 145 us a slot",
+    "overlap": "measured 0",
+    "spec": "no drafter"
+  },
+  "axes": {
+    "8 overlap": {
+      "set": {
+        "overlap": 1.0
+      },
+      "basis": "the shorter leg wholly hidden; today none of it is"
+    },
+    "4 routing": {
+      "set": {
+        "host_ms": 5.5
+      },
+      "basis": "resident bonus 0.5: 38.1 host slots at 145 us, KL 0.060 on the 1017 file"
+    },
+    "7+9 kernels, launches": {
+      "unknown": "the card's bytes a step, to split 6.4 ms into bytes and the rest"
+    },
+    "2 drafts": {
+      "unknown": "tokens kept and pass cost by window width on fixed texts"
+    },
+    "5 quantization mix": {
+      "unknown": "KLD against bits by layer, from the original weights"
+    },
+    "6 placement": {
+      "unknown": "hit rate of the hindsight-best set at this room"
+    }
+  }
+}
