@@ -3,9 +3,14 @@
 //! instance once, at `run`. Chat, tools, reasoning and end-of-generation tokens use the
 //! canonical model contract.
 //!
+//! K-EXAONE's file drafts with its MTP layer when `BLOOMERY_DRAFT` is unset ([`Family::unset_draft`]),
+//! one slot; Flint's files stay on the plain path, no rate of theirs having been measured.
+//!
 //! The body hangs one expert tier card ([`TIER_RULE`]): `--place bp` puts the next-largest card
 //! of this process beside the stage, and `BLOOMERY_TIER_NODES` puts that tier on a node, where a
 //! `tier_server` built with the `flint` feature serves it ([`bloomery_gpu_flint::tier`]).
+
+use std::sync::OnceLock;
 
 use app::mtp::open_draft;
 use bloomery_gpu::model::StepMode;
@@ -20,7 +25,7 @@ use model::placement::workstation::TierBatchBytes;
 use serve::ServeError;
 
 use super::drafted::SlotDrafts;
-use super::hybrid::Family;
+use super::hybrid::{Family, UnsetDraft};
 use super::hybrid_draft::SeatDraft;
 
 const NAME: &str = "bloomery-serve-flint";
@@ -67,8 +72,11 @@ pub struct Flint;
 /// the exaone-moe description selects.
 pub struct Exaone;
 
+/// Whether the file the seat read carries an MTP layer ([`Family::read`]); one seat reads one file.
+static FILE_MTP: OnceLock<bool> = OnceLock::new();
+
 macro_rules! flint_family {
-    ($ty:ident, $body:ty, $accepts:expr, $family:expr, $serves:expr) => {
+    ($ty:ident, $body:ty, $accepts:expr, $family:expr, $serves:expr, $drafts_unset:literal) => {
         impl Family for $ty {
             type Body = $body;
             type H = place::MoeWidths;
@@ -82,6 +90,13 @@ macro_rules! flint_family {
             const TIER_RULE: TierRule = TIER_RULE;
             const KV_QUANT: bool = true;
             const MTP: bool = true;
+            fn unset_draft() -> UnsetDraft {
+                match ($drafts_unset, FILE_MTP.get()) {
+                    (false, _) => UnsetDraft::Plain,
+                    (true, Some(true)) => UnsetDraft::Layer,
+                    (true, _) => UnsetDraft::NoLayer,
+                }
+            }
 
             /// The file's MTP layer ([`bloomery_gpu_flint::draft`]) as a window of two rows over
             /// the seat's one sequence, its walks eager.
@@ -119,7 +134,9 @@ macro_rules! flint_family {
             }
 
             fn read(split: &Split) -> Result<PlanInputs, PlacementError> {
-                place::PlanInputs::read(split)
+                let inputs = place::PlanInputs::read(split)?;
+                let _ = FILE_MTP.set(!inputs.spec.mtp.is_empty());
+                Ok(inputs)
             }
 
             fn configure(inputs: &mut PlanInputs, group: usize) -> Result<(), GateError> {
@@ -171,14 +188,16 @@ flint_family!(
     bloomery_gpu_flint::Body,
     serves_flint,
     "flint",
-    "flint"
+    "flint",
+    false
 );
 flint_family!(
     Exaone,
     bloomery_gpu_flint::ExaoneBody,
     serves_exaone,
     "exaone-moe",
-    "exaone-moe"
+    "exaone-moe",
+    true
 );
 
 /// Whether the model file the seat opens (`ref_model_path`, the path `-m` set at the start) is one

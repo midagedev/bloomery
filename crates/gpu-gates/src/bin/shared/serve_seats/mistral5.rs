@@ -38,8 +38,8 @@
 //! tower's rows and the `[IMG_END]` whose row the text embedding gives
 //! (`vision_seat::Resident::encode_closed`).
 //!
-//! The file's next-token block drafts the greedy requests where it is found with the model and
-//! `BLOOMERY_DRAFT` is not `off` ([`Family::mtp_default`]): windows of
+//! The file's next-token block drafts the greedy requests where `BLOOMERY_DRAFT=mtp` asks and the
+//! block is found with the model (unset is `off`): windows of
 //! `model::arch::mistral5::place::DEFAULT_DRAFT_DEPTH` drafts verified by the trunk and taken back
 //! to the rows they earned ([`Drafts`], `bloomery_gpu_mistral5::body::walk::MtpWalk`), so a
 //! greedy answer is the plain one id for id. A window keeps no row past an end id, a bounded
@@ -216,11 +216,6 @@ impl Family for Mistral5 {
             let _ = FOUND.set(found);
         }
         Ok(read)
-    }
-
-    /// Drafts where the model read carries its next-token block ([`FOUND`]).
-    fn mtp_default() -> bool {
-        FOUND.get().is_some_and(Option::is_some)
     }
 
     /// The next-token block armed from its source on the loaded model (the open armed the

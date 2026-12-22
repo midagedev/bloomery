@@ -2528,6 +2528,16 @@ pub static LOAD_HYBRID: Kind = Kind {
     ],
 };
 
+/// What `BLOOMERY_DRAFT` unset resolved to on a hybrid seat that drafts by default and runs plain.
+pub static DRAFT_UNSET_HYBRID: Kind = Kind {
+    name: "draft_unset_hybrid",
+    head: "draft unset",
+    doc: "A hybrid seat that drafts with its file's MTP layer by default and runs plain instead, \
+          before the plan or after its refusal: the word off and why (the file carries no MTP layer, \
+          --parallel above 1 or auto, the draft's reserve refused).",
+    parts: &[key("draft", Word, ""), key("why", Text, "")],
+};
+
 /// A common hybrid seat's in-file MTP draft, loaded beside the target.
 pub static LOAD_DRAFT_HYBRID: Kind = Kind {
     name: "load_draft_hybrid",
@@ -3811,6 +3821,7 @@ pub static BLOOMERY_SERVE_HYBRID: &[&Kind] = kinds![
     groups::hybrid::GROUP,
     &[
         &LOAD_HYBRID,
+        &DRAFT_UNSET_HYBRID,
         &LOAD_DRAFT_HYBRID,
         &LOAD_DRAFT,
         &LISTENING_HYBRID

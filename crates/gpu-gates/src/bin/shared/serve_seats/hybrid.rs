@@ -21,7 +21,7 @@
 use std::io::{Read, Write};
 use std::marker::PhantomData;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use app::arch::{Batch, HybridCfg, SequenceSlots};
@@ -86,6 +86,18 @@ pub type PassOpen<F> = Box<
 
 /// The pass a family's plan holds and its open, or why the plan holds none.
 pub type Passed<F> = Result<(PassPlan<<F as Family>::H>, PassOpen<F>), String>;
+
+/// What an unset `BLOOMERY_DRAFT` does on a seat ([`Family::unset_draft`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsetDraft {
+    /// Unset runs the plain path.
+    Plain,
+    /// Unset drafts with the file's MTP layer on one slot; a `--parallel` above 1, `auto` or a refused reserve runs plain,
+    /// with a `draft unset` record naming why ([`Hybrid::unset_draft_slots`]).
+    Layer,
+    /// The family drafts unset and this file carries no MTP layer: the plain path, with that record.
+    NoLayer,
+}
 
 /// What a hybrid seat's family gives the common owner: its body, its plan
 /// inputs, and the words its refusals and its records name.
@@ -191,11 +203,10 @@ pub trait Family: Sized + 'static {
     /// `BLOOMERY_DRAFT=mtp` ([`Family::mtp`]); the lever is refused by name where this is false.
     const MTP: bool = false;
 
-    /// Whether the seat drafts with its MTP layer when `BLOOMERY_DRAFT` is unset: the model
-    /// [`Family::read_model`] read carries a layer the family drafts with by default. Asked only
-    /// after the read. The default is false: unset runs the plain path.
-    fn mtp_default() -> bool {
-        false
+    /// What an unset `BLOOMERY_DRAFT` does on the seat. Asked only after [`Family::read_model`]. The default is the plain
+    /// path.
+    fn unset_draft() -> UnsetDraft {
+        UnsetDraft::Plain
     }
 
     /// The `load draft=mtp` record of the loaded model `m`, `took` the draft window's open. Asked
@@ -606,9 +617,37 @@ impl<F: Family> Log<F> {
     }
 }
 
+/// Set where this run's unset draft, taken by the family's default, is off: before a plan that would reserve for it is made
+/// ([`Tiered::unset_draft_slots`]) or after that plan was refused ([`Tiered::drop_unset_draft`]). One seat runs in a process.
+static UNSET_DRAFT_OFF: OnceLock<()> = OnceLock::new();
+
+/// Turns the unset draft off and prints why, once.
+fn unset_draft_off(why: &str) {
+    if UNSET_DRAFT_OFF.set(()).is_ok() {
+        Record::new(&record::DRAFT_UNSET_HYBRID)
+            .w("draft", "off")
+            .w("why", why)
+            .eprint();
+    }
+}
+
+/// Whether `BLOOMERY_DRAFT` is unset (a word it refuses is [`mtp_asked`]'s).
+fn draft_unset() -> bool {
+    Levers::from_env()
+        .is_ok_and(|l| matches!(l.draft_word(&[DraftWord::Mtp, DraftWord::Off]), Ok(None)))
+}
+
+/// Whether this run drafts because the family does so unset.
+fn unset_draft_on<F: Family>() -> bool {
+    draft_unset()
+        && F::MTP
+        && F::unset_draft() == UnsetDraft::Layer
+        && UNSET_DRAFT_OFF.get().is_none()
+}
+
 /// `BLOOMERY_DRAFT` as a hybrid seat reads it: `mtp` (with the width mode `BLOOMERY_MTP_WIDTH`
 /// names) drafts with the file's MTP layer, `off` runs the plain path, and unset drafts where the
-/// family drafts by default ([`Family::mtp_default`]), else runs the plain path; any other word,
+/// family drafts by default ([`Family::unset_draft`]), else runs the plain path; any other word,
 /// and `mtp` on a family with no MTP layer, are refused by name.
 fn mtp_asked<F: Family>() -> Result<Option<WidthMode>, GateError> {
     let levers = Levers::from_env().map_err(|e| e.to_string())?;
@@ -616,9 +655,15 @@ fn mtp_asked<F: Family>() -> Result<Option<WidthMode>, GateError> {
         Ok(Some(DraftWord::Mtp)) if F::MTP => Ok(Some(
             WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
         )),
-        Ok(None) if F::MTP && F::mtp_default() => Ok(Some(
-            WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
-        )),
+        Ok(None)
+            if F::MTP
+                && F::unset_draft() == UnsetDraft::Layer
+                && UNSET_DRAFT_OFF.get().is_none() =>
+        {
+            Ok(Some(
+                WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
+            ))
+        }
         Ok(Some(DraftWord::Mtp)) => Err(format!(
             "BLOOMERY_DRAFT=mtp: the {} seat has no in-file MTP layer to draft with",
             F::FAMILY
@@ -1203,7 +1248,12 @@ impl<F: Family> Tiered for Hybrid<F> {
     fn configure(inputs: &mut PlanInputs<Self::H>, group: usize) -> Result<(), GateError> {
         F::configure(inputs, group)?;
         if mtp_asked::<F>()?.is_some() {
-            <F::Body as Batch>::configure_draft(inputs)?;
+            match <F::Body as Batch>::configure_draft(inputs) {
+                Err(e) if unset_draft_on::<F>() => {
+                    unset_draft_off(&format!("the draft's reserve is refused: {e}"));
+                }
+                r => r?,
+            }
         }
         Ok(())
     }
@@ -1222,6 +1272,34 @@ impl<F: Family> Tiered for Hybrid<F> {
 
     fn check_ctx(inputs: &PlanInputs<Self::H>, ctx: usize) -> Result<(), GateError> {
         F::check_ctx(inputs, ctx)
+    }
+
+    fn unset_draft_slots(parallel: Option<usize>, auto: bool) {
+        if !draft_unset() {
+            return;
+        }
+        match F::unset_draft() {
+            UnsetDraft::Plain => {}
+            UnsetDraft::NoLayer => unset_draft_off("the file carries no MTP layer"),
+            UnsetDraft::Layer if auto => {
+                unset_draft_off("--parallel auto: the draft serves one slot");
+            }
+            UnsetDraft::Layer => {
+                if let Some(n) = parallel.filter(|&n| n > 1) {
+                    unset_draft_off(&format!("--parallel {n}: the draft serves one slot"));
+                }
+            }
+        }
+    }
+
+    fn drop_unset_draft(why: &dyn std::fmt::Display) -> bool {
+        let on = unset_draft_on::<F>();
+        if on {
+            unset_draft_off(&format!(
+                "the plan with the draft's reserve is refused: {why}"
+            ));
+        }
+        on
     }
 
     /// One slot under `BLOOMERY_DRAFT=mtp`: the draft holds one sequence's store.

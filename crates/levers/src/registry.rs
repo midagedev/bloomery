@@ -786,7 +786,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              `generate_mistral5` on a `--placed` Mistral 5 Nano folder: `mtp` at \
              `DEFAULT_DRAFT_DEPTH` drafts a window where the folder's draft file is found \
              (`$BLOOMERY_DATA/derived/<folder name>.draft.gguf`, `--write-draft`), else the \
-             plain path, a `draft:` line naming why; the Mistral 5 seat of `bloomery-serve`: \
+             plain path, a `draft:` line naming why; the Flint seat of `bloomery-serve` on an exaone-moe file: `mtp` on one slot where \
+             the file has the MTP layer, else the plain path, a `draft unset` record naming why \
+             (the plain path on a `flint` file); the Mistral 5 seat of `bloomery-serve`: \
              the plain path (the seat drafts only under `mtp`: its saved state does not carry \
              the draft's store); `mtp` at `DEFAULT_DRAFT_DEPTH` drafts a window on one slot where the model's \
              next-token block is found (`bloomery_gpu_mistral5::body::walk::draft_source`), with \
@@ -884,8 +886,11 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               other tier's kernel and joins in the other order, and a drafted run's ids part \
               from the plain run's at a near tie; the \
               plain run planned on the budget less the draft's bytes (`BLOOMERY_CARD_BUDGET`) \
-              holds the same experts and its ids are the drafted run's. `off` and unset are \
-              the plain path. `recall` serves the recall draft behind the same width chooser: the \
+              holds the same experts and its ids are the drafted run's. Unset on an exaone-moe \
+              file is `mtp` on one slot where the file has the layer; a file without one, \
+              `--parallel` above 1 or `auto`, or a plan the draft's reserve leaves short runs \
+              the plain path, a `draft unset` record naming why; unset on a `flint` file, and \
+              `off`, are the plain path. `recall` serves the recall draft behind the same width chooser: the \
               ids that followed the longest earlier match of the context's tail, as many as the \
               body's verify takes rows less one (7 on an 8-row body), one context a slot, a \
               round of several slots running one slot's pass at a time; the qwen3 seat of \
