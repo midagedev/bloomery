@@ -91,7 +91,7 @@ use super::conv::{ConvArgs, ConvKernels, Side};
 use super::kv_planes::{KvPlanes, PlaneRows};
 use super::stage::Inbox;
 use super::w4a16::{self, Cols, Nv4Matrix, Nv4Rows, Out, W4a16};
-use super::{DraftLayers, OwnHeld, Q8Rows};
+use super::{DraftLayers, LayersMark, OwnHeld, Q8Rows};
 use crate::flash_gqa::{
     FlashGqaKernels, GROUP, GqaArgs, GqaRingArgs, HEAD, HEAD_256, PACK_4, partials_ms_len,
     partials_v_len, partials_v_len_256,
@@ -2528,6 +2528,88 @@ impl DraftLayers for DenseLayers {
             };
             elem.enqueue_add(stream, &s.x1, mlp_out, m * h, x)?;
         }
+        Ok(())
+    }
+
+    fn cuts(&self) -> bool {
+        true
+    }
+
+    fn mark(&self, gpu: &Gpu, last: Option<LayersMark>) -> Result<Option<LayersMark>, GpuError> {
+        let stream = gpu.stream();
+        let held: Vec<_> = self.layers.iter().flat_map(|l| [&l.kc, &l.vc]).collect();
+        let mut planes = last.map_or_else(Vec::new, |m| m.planes);
+        planes.resize_with(held.len(), Vec::new);
+        for (p, m) in held.iter().zip(&mut planes) {
+            m.resize(p.buf().len(), 0);
+        }
+        let copied = held.iter().zip(&mut planes).try_for_each(|(p, m)| {
+            // SAFETY: `m` holds the plane's values, sized above, and outlives the wait below, which a copy
+            // that was refused reaches too.
+            unsafe {
+                cuda_core::memory::memcpy_dtoh_async(
+                    m.as_mut_ptr(),
+                    p.buf().cu_deviceptr(),
+                    size_of_val(&m[..]),
+                    stream.cu_stream(),
+                )
+            }
+            .map_err(|source| GpuError::Driver {
+                op: Some("cuMemcpyDtoHAsync_v2"),
+                source,
+            })
+        });
+        let waited = stream.synchronize();
+        copied?;
+        waited?;
+        Ok(Some(LayersMark {
+            base: self.base,
+            count: self.count,
+            planes,
+        }))
+    }
+
+    fn put(&mut self, gpu: &Gpu, mark: &LayersMark) -> Result<(), GpuError> {
+        let held: Vec<_> = self.layers.iter().flat_map(|l| [&l.kc, &l.vc]).collect();
+        if held.len() != mark.planes.len()
+            || held
+                .iter()
+                .zip(&mark.planes)
+                .any(|(p, m)| p.buf().len() != m.len())
+        {
+            return Err(shape_err("a context of another draft put back".to_owned()));
+        }
+        let stream = gpu.stream();
+        let copied = held.iter().zip(&mark.planes).try_for_each(|(p, m)| {
+            // SAFETY: the plane holds `m`'s values, checked above, and `m` outlives the wait below, which
+            // a copy that was refused reaches too.
+            unsafe {
+                cuda_core::memory::memcpy_htod_async(
+                    p.buf().cu_deviceptr(),
+                    m.as_ptr(),
+                    size_of_val(&m[..]),
+                    stream.cu_stream(),
+                )
+            }
+            .map_err(|source| GpuError::Driver {
+                op: Some("cuMemcpyHtoDAsync_v2"),
+                source,
+            })
+        });
+        let waited = stream.synchronize();
+        copied?;
+        waited?;
+        (self.base, self.count) = (mark.base, mark.count);
+        (self.staged_block, self.staged_rows) = (None, None);
+        Ok(())
+    }
+
+    fn cut(&mut self, n: usize) -> Result<(), GpuError> {
+        self.count = self
+            .count
+            .checked_sub(n)
+            .ok_or_else(|| shape_err(format!("a cut of {n} of {} context rows", self.count)))?;
+        (self.staged_block, self.staged_rows) = (None, None);
         Ok(())
     }
 
