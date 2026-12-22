@@ -22,11 +22,16 @@ const VISION_TENSORS: usize = 276;
 const VISION_BYTES: u64 = 3_339_231_232;
 /// The header's bytes by type with no Q8_0 rewrite, derived from the table by
 /// `mistral5-header-bytes.py` (the script holds the rules, no map code): 58 expert stacks at
-/// 17 bytes a 32 values, 1,305,477,120 scaled values at 33 bytes a 32, the BF16 tensors the map
-/// keeps as stored, and the F32 vectors. [derived]
+/// 17 bytes a 32 values, 1,305,477,120 scaled and 1,972,371,456 fitted values at 33 bytes a 32,
+/// the BF16 tensors the map keeps as stored, and the F32 vectors. [derived]
 const MXFP4_BYTES: u64 = 49_627_004_928;
-const MXFP8_BYTES: u64 = 1_346_273_280;
-const BF16_BYTES: u64 = 7_538_171_904;
+// PIN(2026-12-22): the delta-product mixers' seven matrices (1,972,371,456 values) are fitted to
+// MXFP8, 33 bytes a 32 values for 64: MXFP8 was 1,346,273,280 and BF16 7,538,171,904 with their
+// words stored, which `STORED_*` hold for the map that keeps them.
+const MXFP8_BYTES: u64 = 3_380_281_344;
+const BF16_BYTES: u64 = 3_593_428_992;
+const STORED_MXFP8_BYTES: u64 = 1_346_273_280;
+const STORED_BF16_BYTES: u64 = 7_538_171_904;
 const F32_BYTES: u64 = 10_550_140;
 
 type Entries = Vec<(String, Dtype, Vec<usize>)>;
@@ -206,7 +211,33 @@ fn the_header_declares_the_params_tensors_in_their_types() {
     assert_eq!(p.planned.len(), 1_139);
     // 28 MoE blocks and the draft's: a w1 and a w2 stack each; 112 FP8-trained weights.
     assert_eq!(by_type[&GgmlType::MXFP4_ROWS].0, 58);
-    assert_eq!(by_type[&GgmlType::MXFP8].0, 112);
+    // The 112 scaled weights, and what the map fits: seven matrices of 32 mixers.
+    assert_eq!(by_type[&GgmlType::MXFP8].0, 112 + 7 * 32);
+}
+
+/// [`Stored`] keeps the fitted matrices' own words, and changes no other tensor of the header.
+#[test]
+fn the_stored_map_differs_in_the_fitted_matrices_alone() {
+    let entries = released();
+    let fitted = plan(&entries).unwrap();
+    let ck = Stored::parse(&params()).unwrap();
+    let config = ck.quant_config(Path::new("")).unwrap();
+    let stored = folder::plan_tensors(&ck, &config, &entries, false, Keep::InPlace).unwrap();
+    assert_eq!(stored.planned.len(), fitted.planned.len());
+    let (mut bytes, mut moved) = (BTreeMap::<GgmlType, u64>::new(), 0);
+    for (s, f) in stored.planned.iter().zip(&fitted.planned) {
+        let ty = GgmlType::from_u32(s.decl.type_id);
+        *bytes.entry(ty).or_default() += s.decl.nbytes;
+        assert_eq!((&s.decl.name, &s.decl.dims), (&f.decl.name, &f.decl.dims));
+        if s.decl.type_id != f.decl.type_id {
+            assert_eq!(ty, GgmlType::BF16, "{}", s.decl.name);
+            assert_eq!(f.decl.type_id, GgmlType::MXFP8.as_u32(), "{}", f.decl.name);
+            moved += 1;
+        }
+    }
+    assert_eq!(moved, 7 * 32);
+    assert_eq!(bytes[&GgmlType::MXFP8], STORED_MXFP8_BYTES);
+    assert_eq!(bytes[&GgmlType::BF16], STORED_BF16_BYTES);
 }
 
 /// The split a `prepare` writes makes the expert stacks MXFP4's blocks, the bytes the card reads;

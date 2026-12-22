@@ -228,6 +228,7 @@ def main():
     d.add_argument("--tekken", default=TEKKEN)
     d.add_argument("--no-lm", action="store_true", help="the tower's taps only (no text model pass)")
     d.add_argument("--acts", choices=["on", "off"], default="on", help="the text model's MXFP8 activation quantization (dump_taps.py's)")
+    d.add_argument("--weights", choices=["stored", "mxfp8"], default="stored", help="the text model's dense weights (dump_taps.py's)")
     d.add_argument("--mutate", choices=["patch_order", "rope_swap", "merge_order", "no_pre_norm", "norm_eps", "norm_eps_big"], default=None)
     a = ap.parse_args()
 
@@ -298,7 +299,7 @@ def main():
     dt.Oracle = Vision
     ns = argparse.Namespace(
         model=a.model, prompts=str(prompts_file), out=str(out_dir), which=",".join(made), steps=a.steps, streams="auto", acts=a.acts,
-        mid="fp32", mutate=None, indexer="auto", no_big=True, idx_ref=dt.Opts.idx_ref, idx_work=dt.Opts.idx_work, idx_deepgemm=dt.Opts.idx_deepgemm,
+        mid="fp32", weights=a.weights, mutate=None, indexer="auto", no_big=True, idx_ref=dt.Opts.idx_ref, idx_work=dt.Opts.idx_work, idx_deepgemm=dt.Opts.idx_deepgemm,
         idx_scorer="auto", all_pos_p8=False, timing=False, feed_from=None)
     dt.cmd_dump(ns)
     src = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()

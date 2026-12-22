@@ -1311,7 +1311,7 @@ required-features = ["mistral5", "hf"]
 name = "generate_mistral5"
 required-features = ["mistral5", "hf"]
 # gate_mistral5_real: the whole Mistral 5 Nano placed on one card and the host against the reference's served-path taps
-# (refset taps-mistral5-real, set ref_mistral5_real): free and teacher-forced routes over all 72 sublayers, the reference's
+# (refset taps-mistral5-real, set ref_mistral5_fit_real): free and teacher-forced routes over all 72 sublayers, the reference's
 # greedy ids, the graph against the eager step, split invariance over three card shares, FAIL-first on the reference's
 # mutants and a host tier returning zeros. Real tier only.
 [[bin]]

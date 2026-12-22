@@ -1,5 +1,5 @@
 //! The `mistral5` host forward (`model::arch::mistral5::forward`) against the oracle's taps: the checkpoint folder opened through the
-//! front door (`folder::open_untokenized`), every dense tensor widened to f32 and the MXFP4 expert stacks kept as stored, then the
+//! front door (`folder::open_untokenized`) in its own words (`Stored`, what the taps multiply by), every dense tensor widened to f32 and the MXFP4 expert stacks kept as stored, then the
 //! prompt pass and four decode steps of each oracle prompt, compared with `tools/ref/mistral5/dump_taps.py`'s taps.
 //!
 //! Every test here is `#[ignore]`d: it needs a folder and a tap set by path, which the tree never carries.
@@ -25,7 +25,7 @@ use model::arch::mistral5::names;
 use model::arch::mistral5::spec::Mixer;
 use model::arch::mistral5::wide::Precision;
 use model::part::Part;
-use model_hf::arch::mistral5::Checkpoint;
+use model_hf::arch::mistral5::Stored;
 use model_hf::folder::{self, Ask};
 use safetensors::{Dtype, Safetensors};
 
@@ -500,7 +500,7 @@ fn print_stats(prompt: &str, pass: usize, s: &PassStats, wall: f64, n: usize) {
 fn run_gate() -> Vec<String> {
     let (folder_dir, taps_dir, prompts) = paths();
     let t0 = Instant::now();
-    let opened = folder::open_untokenized::<Checkpoint>(&folder_dir, Ask::default())
+    let opened = folder::open_untokenized::<Stored>(&folder_dir, Ask::default())
         .unwrap_or_else(|e| panic!("open {}: {e}", folder_dir.display()));
     let hp = Hparams::read(&opened.header).unwrap_or_else(|e| panic!("header: {e}"));
     let sublayers = hp.layout.sublayers();
@@ -1232,7 +1232,7 @@ fn host_indexer_against_the_taps() {
     });
 
     let t0 = Instant::now();
-    let opened = folder::open_untokenized::<Checkpoint>(&folder_dir, Ask::default())
+    let opened = folder::open_untokenized::<Stored>(&folder_dir, Ask::default())
         .unwrap_or_else(|e| panic!("open {}: {e}", folder_dir.display()));
     let hp = Hparams::read(&opened.header).unwrap_or_else(|e| panic!("header: {e}"));
     let tensors = SourceTensors::new(&opened.source).expect("plan");

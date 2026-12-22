@@ -81,6 +81,9 @@ pub enum Plain {
     F32,
     /// BF16 as stored; an F32 tensor is refused.
     Bf16,
+    /// [`GgmlType::MXFP8`] under the smallest power-of-two scale a block of 32 values fits E4M3
+    /// at ([`mxfp8_fit`]).
+    Mxfp8,
 }
 
 /// How a role reads its tensor, which with the tensor's format picks its GGUF type.
@@ -191,6 +194,7 @@ pub fn type_of(format: Format, role: Use) -> Option<u32> {
         {
             Some(GgmlType::Q8_0.as_u32())
         }
+        (Format::Bf16 | Format::F32, Use::Matrix(Plain::Mxfp8)) => Some(GgmlType::MXFP8.as_u32()),
         (Format::Bf16 | Format::F32 | Format::F16, Use::Matrix(Plain::F32)) => {
             Some(GgmlType::F32.as_u32())
         }
@@ -1987,6 +1991,27 @@ fn e4m3_rne(x: f32) -> u8 {
     sign | (rounded - (120 << 3)) as u8
 }
 
+/// The MXFP8 block of 32 finite values: the E8M0 byte of the smallest power of two that keeps
+/// every quotient at or below 448, E4M3's largest value, then the quotients rounded to E4M3,
+/// ties to even. A block of zeros, or one whose scale would pass below f32's normals, takes the
+/// smallest normal scale.
+fn mxfp8_fit(values: &[f32; 32]) -> [u8; 33] {
+    let max = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    // 448 = 1.75 * 2^8: the quotient by 2^(e - 8) is the value's mantissa times 2^8, so a
+    // mantissa above 1.75 takes the next power.
+    let bits = max.to_bits();
+    let above = u32::from(bits & 0x7f_ffff > 0x60_0000);
+    let exp = ((bits >> 23) + above).saturating_sub(8).max(1);
+    // Exact: the quotient by a power of two, held by f64 whatever the scale.
+    let scale = f64::from(f32::from_bits(exp << 23));
+    let mut out = [0u8; 33];
+    out[0] = exp as u8;
+    for (o, v) in out[1..].iter_mut().zip(values) {
+        *o = e4m3_rne((f64::from(*v) / scale) as f32);
+    }
+    out
+}
+
 /// A pow2-scaled matrix as its place reads it: the BF16 weight `[rows, k]` and its F32
 /// `qscale_weight` `[rows, k/32]`.
 struct Scaled<'a> {
@@ -2549,6 +2574,20 @@ fn plain<'a>(
         Use::Matrix(plain @ (Plain::Bf16 | Plain::F32)) => {
             let mut bytes = Vec::new();
             plain_values(name, &raw, plain, &mut bytes, 1)?;
+            bytes
+        }
+        Use::Matrix(Plain::Mxfp8) => {
+            if !raw.shape.last().is_some_and(|k| k.is_multiple_of(32)) {
+                return Err(refuse(format!(
+                    "shape {:?}: a row is not whole 32-value MXFP8 blocks",
+                    raw.shape
+                )));
+            }
+            let values = safetensors::f32_values(name, &raw)?;
+            let mut bytes = Vec::with_capacity(values.len() / 32 * 33);
+            for b in values.as_chunks::<32>().0 {
+                bytes.extend(mxfp8_fit(b));
+            }
             bytes
         }
         _ => {
@@ -3381,6 +3420,12 @@ mod tests {
             m,
             "a row is not whole 32-value Q8_0 blocks",
         );
+        refused(
+            &["odd.weight"],
+            placed(Format::Bf16, &[]),
+            Use::Matrix(Plain::Mxfp8),
+            "a row is not whole 32-value MXFP8 blocks",
+        );
         refused(&["nan.weight"], placed(Format::Bf16, &[]), m, "nan.weight");
         let mut missed = vec![];
         for (dtype, format) in [(Dtype::F32, Format::F32), (Dtype::Bf16, Format::Bf16)] {
@@ -3395,7 +3440,7 @@ mod tests {
                 let st =
                     Safetensors::parse(write(&[("bad.weight", dtype.name(), &[1, 32], &bytes)]))
                         .unwrap();
-                for plain in [Plain::F32, Plain::Bf16, Plain::Q8_0] {
+                for plain in [Plain::F32, Plain::Bf16, Plain::Q8_0, Plain::Mxfp8] {
                     if type_of(format, Use::Matrix(plain)).is_none() {
                         continue;
                     }
@@ -6335,6 +6380,52 @@ mod mxfp8_scaled_tests {
             }
         }
         out
+    }
+
+    /// `mxfp8_fit` is OCP MXFP8 by the definition: the scale is the smallest power of two under
+    /// which the block's largest magnitude stays within E4M3's 448, found here by trying every E8M0
+    /// exponent from the least, and each value the nearest E4M3 value of its quotient. The blocks:
+    /// pseudo-random ones over twenty binades, a largest value at 448 of a scale exactly (the scale
+    /// stays) and one ulp of BF16 above it (the next power), zeros, and values so small that the
+    /// smallest normal scale is the floor. Mutant: `above` read as 0 (a largest value above 1.75 of
+    /// its binade then passes 448).
+    #[test]
+    fn a_fitted_block_takes_the_least_scale_that_holds_it() {
+        let want = |v: &[f32; 32]| {
+            let max = v.iter().fold(0f64, |m, x| m.max(f64::from(x.abs())));
+            let exp = (1..=254u8)
+                .find(|&e| max / 2f64.powi(i32::from(e) - 127) <= 448.0)
+                .unwrap();
+            let scale = 2f64.powi(i32::from(exp) - 127);
+            let mut out = vec![exp];
+            out.extend(v.iter().map(|&x| nearest(f64::from(x) / scale)));
+            out
+        };
+        let mut blocks: Vec<[f32; 32]> = vec![[0.0; 32]];
+        let mut seed = 0x9e37_79b9_u32;
+        for i in 0..400 {
+            let binade = 2f32.powi(i % 20 - 14);
+            blocks.push(std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+                let x = (seed >> 8) as f32 / 8_388_608.0 - 1.0;
+                f32::from_bits((x * binade).to_bits() & 0xffff_0000)
+            }));
+        }
+        for (max, exp) in [
+            (1.75f32, 127 - 8),
+            (f32::from_bits(1.75f32.to_bits() + 0x1_0000), 128 - 8),
+            (1.0, 127 - 8),
+            (2f32.powi(-126), 1),
+            (f32::from_bits(0x7f7f_0000), 254 - 7),
+        ] {
+            let mut b = [max / 3.0; 32];
+            b[17] = -max;
+            assert_eq!(mxfp8_fit(&b)[0], exp, "{max:e}");
+            blocks.push(b);
+        }
+        for b in &blocks {
+            assert_eq!(mxfp8_fit(b).to_vec(), want(b), "{b:?}");
+        }
     }
 
     #[test]

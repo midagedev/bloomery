@@ -34,37 +34,65 @@ pub const MODEL: &str = "/models/fixtures/mistral5-cut";
 /// The checkpoint every [`REAL`] set is dumped from.
 pub const REAL_MODEL: &str = "/models/NemoChonk-Nano-95B-A7B-Preview";
 
-/// The dumper every set names: `dump_taps-` and the first 12 hex digits of the sha256 of `tools/ref/mistral5/dump_taps.py`, which
-/// each prompt's JSON records whole (`source_sha256`).
+/// The dumper the [`TAPS`] and [`REAL`] sets name: `dump_taps-` and the first 12 hex digits of the sha256 of
+/// `tools/ref/mistral5/dump_taps.py`, which each prompt's JSON records whole (`source_sha256`).
+// PIN(2026-12-22): 8237b11c04d465f223c2c1649dc777ca8b8cc0040d5bb870c34465e6eadbe2bf, the first dumper with `--weights mxfp8`: the
+// loads hold the delta-product matrices as MXFP8, so their reference multiplies by the same rounded values, which
+// the dumper rounds by the format's rule on its own (`fit.sha256.*` are their digests). A changed dumper writes new sets.
+pub const DUMPER: &str = "dump_taps-8237b11c04d4";
+
+/// The dumper of the [`STORED_TAPS`] and [`STORED_REAL`] sets, over the checkpoint's own BF16 words.
 // PIN(2026-12-18): the dumper the chonk oracle round ran (477ab1d2388258d34f42eb3696ab03e0594c33c69762afbe9b17fc7b094b5544). A
 // changed dumper writes new sets.
-pub const DUMPER: &str = "dump_taps-477ab1d23882";
+pub const STORED_DUMPER: &str = "dump_taps-477ab1d23882";
+
+/// The tap a fitted set holds a matrix's digest under, before the checkpoint's name of it: the sha256 of the rounded matrix's
+/// BF16 words, row-major and little-endian, as eight i32 of its 32 bytes in order.
+pub const FIT_SHA256: &str = "fit.sha256.";
 
 /// The cut's taps on the served path: bf16 streams, MXFP8 activation quantization on (p8, p64, p300).
-pub const CUT: &str = "ref_mistral5_cut";
+pub const CUT: &str = "ref_mistral5_fit_cut";
 /// The whole model on the served path: bf16 streams, MXFP8 activation quantization on (p8, p64, p300, all 72 sublayers and four
 /// teacher-forced steps), which the real-tier gate compares a placed load with.
-pub const REAL_SERVED: &str = "ref_mistral5_real";
+pub const REAL_SERVED: &str = "ref_mistral5_fit_real";
 /// The whole model with activation quantization off (p8, p64, p300).
-pub const ACTS_OFF: &str = "ref_mistral5_acts_off";
+pub const ACTS_OFF: &str = "ref_mistral5_fit_acts_off";
 /// The whole model with one Householder step a token in place of three (p8, the prompt pass).
-pub const MUT_GDP_STEPS1: &str = "ref_mistral5_mut_gdp_steps1";
+pub const MUT_GDP_STEPS1: &str = "ref_mistral5_fit_mut_gdp_steps1";
 /// The whole model with the MXFP4 experts' nibbles swapped (p8, the prompt pass).
-pub const MUT_NIBBLE: &str = "ref_mistral5_mut_nibble";
+pub const MUT_NIBBLE: &str = "ref_mistral5_fit_mut_nibble";
 /// The whole model with the wide residual's retention at 1 (p8, the prompt pass).
-pub const MUT_NO_RETENTION: &str = "ref_mistral5_mut_no_retention";
+pub const MUT_NO_RETENTION: &str = "ref_mistral5_fit_mut_no_retention";
 /// The whole model with the `E` block's shortcut row read after the mixer instead of before it (p8, the prompt pass).
-pub const MUT_SHORTCUT_POST: &str = "ref_mistral5_mut_shortcut_post";
+pub const MUT_SHORTCUT_POST: &str = "ref_mistral5_fit_mut_shortcut_post";
+/// The cut with one MXFP8 block of block 0's query matrix under a scale one power too high (p8, the prompt pass).
+pub const MUT_FIT_SCALE: &str = "ref_mistral5_fit_mut_scale";
+
+/// [`CUT`] over the stored BF16 words.
+pub const STORED_CUT: &str = "ref_mistral5_cut";
+/// [`REAL_SERVED`] over the stored words.
+pub const STORED_REAL_SERVED: &str = "ref_mistral5_real";
+/// [`ACTS_OFF`] over the stored words.
+pub const STORED_ACTS_OFF: &str = "ref_mistral5_acts_off";
+/// [`MUT_GDP_STEPS1`] over the stored words.
+pub const STORED_MUT_GDP_STEPS1: &str = "ref_mistral5_mut_gdp_steps1";
+/// [`MUT_NIBBLE`] over the stored words.
+pub const STORED_MUT_NIBBLE: &str = "ref_mistral5_mut_nibble";
+/// [`MUT_NO_RETENTION`] over the stored words.
+pub const STORED_MUT_NO_RETENTION: &str = "ref_mistral5_mut_no_retention";
+/// [`MUT_SHORTCUT_POST`] over the stored words.
+pub const STORED_MUT_SHORTCUT_POST: &str = "ref_mistral5_mut_shortcut_post";
 
 /// The dumper of the [`MTP`] sets: `dump_taps-` (the prefix `freeze-taps.sh` writes) and the first 12 hex digits of the sha256 of
 /// `tools/ref/mistral5/dump_mtp.py`, which imports `dump_taps.py`'s trunk unchanged.
-// PIN(2026-12-18): the dumper chonk-mtp2 ran (f8f919836ba03c60194cd7d9bcd905d303c73e029102ea7fa6f35daca8cb4828). A changed dumper writes new sets.
-pub const MTP_DUMPER: &str = "dump_taps-f8f919836ba0";
+// PIN(2026-12-22): e527ff7436a719602646e0b12d722505e0a6724f4a97e426049f23f1e2d91765, the first with `--weights mxfp8` (the
+// trunk's fitted matrices, as [`DUMPER`]). A changed dumper writes new sets.
+pub const MTP_DUMPER: &str = "dump_taps-e527ff7436a7";
 
 /// The next-token block's taps over the whole model's trunk on the served path (p8, p64, p300): its output rows and logits at
 /// depths 1..=3 off the prompt's last row and the trunk's first id (`mtp.out.d<j>`, `mtp.logits.d<j>`, `mtp.draft_ids`), its
 /// prompt pass's output rows (`mtp.out_all`) and the trunk's first id (`trunk.first`).
-pub const MTP_SERVED: &str = "ref_mistral5_mtp";
+pub const MTP_SERVED: &str = "ref_mistral5_fit_mtp";
 
 /// The cut's prompts, in the order the dump writes them.
 pub const PROMPTS: &[&str] = &["p8", "p64", "p300"];
@@ -82,7 +110,7 @@ fn real() -> Result<String, RefError> {
 /// The cut fixture's taps, which the body gate compares whole.
 pub static TAPS: Family = Family {
     name: "taps-mistral5",
-    sets: &[CUT],
+    sets: &[CUT, MUT_FIT_SCALE],
     resolve: None,
     recipe: "bash tools/ref/mistral5/freeze-taps.sh",
     identity: Identity::Taps,
@@ -91,6 +119,15 @@ pub static TAPS: Family = Family {
     runs: Some(cut),
     draft_runs: None,
     consumers: &["gate-gpu-mistral5-body"],
+};
+
+/// The cut's taps over the stored words, which the body gate's stored arm compares whole.
+pub static STORED_TAPS: Family = Family {
+    name: "taps-mistral5-stored",
+    sets: &[STORED_CUT],
+    build: Some(Build::Is(STORED_DUMPER)),
+    consumers: &["gate-gpu-mistral5-body"],
+    ..TAPS
 };
 
 /// The whole model's served, variant and mutant taps: the real-tier gate reads them whole, the body gate sublayers 0..6 of the
@@ -113,6 +150,21 @@ pub static REAL: Family = Family {
     runs: Some(real),
     draft_runs: None,
     consumers: &["gate-gpu-mistral5-body", "gate-gpu-mistral5-real"],
+};
+
+/// [`REAL`] over the stored words: the two gates' stored arms.
+pub static STORED_REAL: Family = Family {
+    name: "taps-mistral5-real-stored",
+    sets: &[
+        STORED_REAL_SERVED,
+        STORED_ACTS_OFF,
+        STORED_MUT_GDP_STEPS1,
+        STORED_MUT_NIBBLE,
+        STORED_MUT_NO_RETENTION,
+        STORED_MUT_SHORTCUT_POST,
+    ],
+    build: Some(Build::Is(STORED_DUMPER)),
+    ..REAL
 };
 
 // --- mistral5-vision (round chonk-vision) ---
@@ -189,7 +241,7 @@ pub static MTP: Family = Family {
 };
 
 /// The architecture's families, in the order `refset-check` lists them.
-pub static FAMILIES: &[&Family] = &[&TAPS, &REAL, &VISION_TAPS, &MTP];
+pub static FAMILIES: &[&Family] = &[&TAPS, &REAL, &STORED_TAPS, &STORED_REAL, &VISION_TAPS, &MTP];
 
 /// A tap set's `MANIFEST.tsv`, checked against its family.
 #[derive(Debug, Clone, PartialEq, Eq)]

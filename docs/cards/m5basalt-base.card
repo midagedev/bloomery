@@ -1,0 +1,16 @@
+# m5fast (2026-12-22): Basalt v0.10.0 (a4cfc94f) on this box, its published Mistral 5 Nano MXFP4 pack, beside our own rows on the
+# same card. Published on an RTX 5090 at 400 W: decode 203-204 tok/s with no drafter, 268-447 with MTP; prompt 11,620 tok/s
+# at 16K ids. This box differs in the host link (PCIe Gen4 x16, ~26 GB/s) and the host DRAM (DDR4), and runs the card at
+# 600 W. [derived] the off-card experts of a pass (~242 of 512 x 28 x 3.34 MB = 22.6 GB) take 0.87 s on Gen4, so a 16K read
+# is at most ~18,800 tok/s by the link and 7,000..11,600 with the published compute time beside it.
+kind: baseline
+reason: splits the published gap into this machine's share and the engine's before any kernel work on Mistral 5
+question: what do Basalt's decode and prompt read on this box, drafter off and on?
+term: basalt-bench's own decode tok/s (conv, struct, prose) at --spec 0 and --spec 4, and its prompt tok/s at 4096 and 16384
+  ids, --kv int8, --seed 1, -r 2, RTX 5090
+unit: tok/s
+predict: 150..215
+condition: --spec 0 conv decode is the row the band covers; inside one lease, no other compute process on the card
+decide-in: the decode gap is the engine's: MXFP8 projections, then the launch count, on our card front
+decide-below: read the host leg first: the published decode leans on a faster host than this one
+decide-above: check the pack's card experts and the power limit in the log before crediting it

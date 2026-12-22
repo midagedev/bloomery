@@ -237,7 +237,8 @@ pub enum Keep {
     /// draft, whose tensors join the part source.
     Made,
     /// Nowhere, as [`Keep::Made`], for a split the quantizer reads ([`Options::source`]): a matrix
-    /// stored F32 stays F32 where the split `prepare` writes refuses it without the Q8_0 rewrite.
+    /// stored F32 stays F32 where the split `prepare` writes refuses it without the Q8_0 rewrite,
+    /// and one a load rounds to MXFP8 keeps its stored words.
     Source,
 }
 
@@ -1497,6 +1498,15 @@ pub fn planned_tensors<S>(
             ));
         }
         m.role = m.role.of(format);
+        // The quantizer rounds the folder's own values: a matrix rounded here for a load
+        // ([`Plain::Mxfp8`]) would reach it rounded once already.
+        if keep == Keep::Source && m.role == Use::Matrix(Plain::Mxfp8) {
+            match format {
+                Format::Bf16 => m.role = Use::Matrix(Plain::Bf16),
+                Format::F32 => m.role = Use::Matrix(Plain::F32),
+                _ => {}
+            }
+        }
         m.origin = match (keep, m.origin) {
             (Keep::Made | Keep::Source, _) => Origin::Made,
             (Keep::InPlace, Origin::Stack { ty, layout }) => {
@@ -3402,5 +3412,56 @@ mod tests {
             Keep::Made,
         )
         .expect("a BF16 weight with no companion is read as BF16");
+    }
+
+    /// A matrix a map rounds to MXFP8 for its loads is that in a load and in a split a card reads, and its stored words,
+    /// BF16 or F32, in the split the quantizer reads: rounded there, the quantizer would round it a second time and
+    /// nothing would say so.
+    #[test]
+    fn a_matrix_a_load_rounds_reaches_the_quantizer_as_stored() {
+        for (format, words) in [(Format::Bf16, Plain::Bf16), (Format::F32, Plain::F32)] {
+            let mut plan = Plan::default();
+            plan.placed.insert(
+                "m.weight".to_string(),
+                Placed {
+                    format,
+                    companions: vec![],
+                },
+            );
+            let read = |keep: Keep| {
+                let mapped = BTreeMap::from([(
+                    "blk.0.gdp_q.weight".to_string(),
+                    Mapped::<()> {
+                        sources: vec!["m.weight".to_string()],
+                        role: Use::Matrix(Plain::Mxfp8),
+                        steps: vec![],
+                        dims: vec![64, 4],
+                        origin: Origin::Made,
+                    },
+                )]);
+                let planned = planned_tensors(&plan, mapped, false, &HashMap::new(), keep)
+                    .unwrap_or_else(|e| panic!("{format} under {keep:?}: {e}"));
+                let [p] = &planned[..] else {
+                    panic!("{format} under {keep:?}: {} tensors", planned.len());
+                };
+                let Make::Tensor(m) = &p.make else {
+                    panic!("{format} under {keep:?}: not a tensor of the folder");
+                };
+                (p.decl.type_id, m.role)
+            };
+            for keep in [Keep::InPlace, Keep::Made] {
+                assert_eq!(
+                    read(keep),
+                    (GgmlType::MXFP8.as_u32(), Use::Matrix(Plain::Mxfp8)),
+                    "{format} under {keep:?}"
+                );
+            }
+            let stored = modelopt::type_of(format, Use::Matrix(words)).expect("a plain type");
+            assert_eq!(
+                read(Keep::Source),
+                (stored, Use::Matrix(words)),
+                "{format}: the quantizer reads the folder's words"
+            );
+        }
     }
 }

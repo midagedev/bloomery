@@ -1,0 +1,16 @@
+# m5fast (2026-12-22): Mistral 5 Nano's GDP projections on the card as MXFP8 (the smallest power-of-two scale a 32 values, one
+# rounding from BF16) against their stored BF16 words. The output head is MXFP8 in both arms: the planner requantizes it.
+# [derived] bytes a token: GDP in 3.64 GB and out 0.30 at BF16; MXFP8 reads 33 bytes for 64, 1.91 GB less, 1.34 ms at
+# 1.43 TB/s; the same 1.91 GB of card memory holds ~20 more experts a routed block. The step was 9.07-9.26 ms (m5mtp-rank,
+# m5mtp2-off) over a card floor of 8.56, so the bytes alone are +17 %.
+kind: ab
+question: does MXFP8 for the GDP projections shorten the placed Nano's plain decode step?
+term: decode tok/s @ n=256 after the bench text's first 32 ids, generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=off,
+  RTX 5090; arm mx8 = no lever, arm base = M5_DENSE=bf16; (mx8 - base) / base paired by round
+unit: %
+predict: +12..+22
+rounds: 4
+condition: one binary, arms alternate inside one lease, no other compute process on the card
+decide-in: measure quality (KLD and top-1 against the stored BF16 words) before it becomes the default
+decide-below: read the host-off floor of both arms: a floor that did not fall 1.1 ms means the MXFP8 gemv misses its bytes
+decide-above: check the plan line's card experts of both arms before crediting the kernels
