@@ -99,6 +99,9 @@ draw is the plain one; the `samplers` echoed in `generation_settings` then lacks
 with `adaptive_p` is a 400 (the sampler is not implemented). Mirostat replaces the chain and ignores the others, as in
 llama.cpp. A request that sets none of these draws the ids it drew before they existed; with one on, the draw reads the
 whole logits row (one row copy per token). A drafted request draws the same ids as an undrafted one of the same seed.
+One draft differs: DFlash 2 on Qwen3.8 and Qwen4-35B-A3B runs the prompt's last id as a step of its own, where the plain and the
+MTP loads read it with the rest of the prompt. That row is rounded another way, so a text can part from the undrafted one, greedy ones too;
+the rows a draft's verify reads are the plain step's bit for bit.
 `infill` in `samplers`, and `tfs_z` below 1 (llama.cpp removed tail-free sampling), are a 400.
 DRY's `dry_sequence_breakers` are resolved against the vocabulary once per distinct list (the default list once per
 server, the last four others kept), at most 131 072 (head, tail) pairs and 8 tails to one head; a list past either is

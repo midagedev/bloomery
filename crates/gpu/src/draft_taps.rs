@@ -17,6 +17,7 @@ use crate::GpuError;
 use crate::model::fit::FIT_RESERVE;
 use crate::tensor::{Pitched, Window, WindowMut, dtoh_2d, host_filled};
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
+use model::arch::dflash2::FeatureTap;
 use std::sync::Arc;
 
 const WHAT: &str = "draft_taps";
@@ -69,6 +70,8 @@ fn buffer_len(
 pub struct DraftTaps {
     ctx: Arc<CudaContext>,
     layers: Vec<usize>,
+    /// Where a hyper-connection body takes a tapped layer's row.
+    point: FeatureTap,
     hidden: usize,
     rows_cap: usize,
     buf: DeviceBuffer<f32>,
@@ -111,6 +114,7 @@ impl DraftTaps {
         Ok(DraftTaps {
             ctx,
             layers: layers.to_vec(),
+            point: FeatureTap::LayerInput,
             hidden,
             rows_cap,
             buf: DeviceBuffer::<f32>::zeroed(stream, len)?,
@@ -166,6 +170,30 @@ impl DraftTaps {
     #[must_use]
     pub fn slot(&self, layer: usize) -> Option<usize> {
         self.layers.iter().position(|&l| l == layer)
+    }
+
+    /// The taps with each tapped layer's row taken at `point`.
+    #[must_use]
+    pub fn at(mut self, point: FeatureTap) -> DraftTaps {
+        self.point = point;
+        self
+    }
+
+    /// How many of a hyper-connection walk's tap nodes are copies of rows the
+    /// walk already holds (every attention input, and the embedding entering
+    /// layer 0); the others are stream-mean launches.
+    #[must_use]
+    pub fn copies(&self) -> usize {
+        match self.point {
+            FeatureTap::AttnInput => self.layers.len(),
+            FeatureTap::LayerInput => usize::from(self.slot(0).is_some()),
+        }
+    }
+
+    /// The tap slot of `layer` when it is tapped at `point`.
+    #[must_use]
+    pub fn slot_at(&self, layer: usize, point: FeatureTap) -> Option<usize> {
+        self.slot(layer).filter(|_| self.point == point)
     }
 
     /// The walk about to run lays in `rows` rows: what [`DraftTaps::read_into`]

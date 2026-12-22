@@ -1,0 +1,17 @@
+# q4ids: does a draft change the output of Qwen4-35B-A3B? The common driver draws one number a kept row from the request's seed on the target's
+# own rows, for the MTP and the DFlash 2 draft alike, so ids equal the plain step's wherever the rows' bits do. A DFlash 2 seat steps the
+# prompt's last id alone where the plain and the MTP seats read it in the last ubatch, so a sampled text parts at its first ids today, before
+# any verify ran. So every prompt id is
+# made a step in both arms: BLOOMERY_PREFILL=steps in the plain arm (the plain seat reads a one-id call as a one-row ubatch walk), and
+# `fixture-serve.py --by-steps` in both (the prompt grows by one id a request over the kept prefix). Runs of 2026-12-22 whose prefixes were
+# read again whole (the runner did not ask for the kept prefix) parted in 4 of 4 texts; they compared a walk with steps, not a verify.
+kind: baseline
+question: are the rows of a verify of up to 8 rows the plain step's, bit for bit, on the real file?
+term: texts whose ids differ between the plain step and DFlash 2 with every prompt id a step in both: conv and prose at temperature 0 and at 0.6, up to 1,200 ids each, UD-Q4_K_XL, RTX 5090 600 W
+unit: texts
+predict: 0..0
+condition: one lease; the runner's exit code is 2 and names the position when two arms that owe each other their ids part
+reason: the gate holds verify rows of 2 to 4 to the step's bits on a cut fixture; 8 rows on the real file has no witness
+decide-in: the drafts change no output; say so in the seat's docs
+decide-below: impossible (a count)
+decide-above: find the first position, then the first layer whose row differs between one row and eight

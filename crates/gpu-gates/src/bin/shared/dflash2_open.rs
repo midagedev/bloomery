@@ -230,6 +230,19 @@ fn folder_hparams(dir: &Path) -> Result<Hparams, GateError> {
                 .ok_or_else(|| format!("{}: a target layer id is not a count", path.display()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // The config's own words for the tap (llama.cpp's converter reads the same two).
+    let feature_tap = match text_of("/dflash_config/feature_tap_mode").as_deref() {
+        None => None,
+        Some("hc_mean") => Some(dflash2::FeatureTap::LayerInput),
+        Some("attn_mix") => Some(dflash2::FeatureTap::AttnInput),
+        Some(other) => {
+            return Err(format!(
+                "{}: feature_tap_mode {other:?} is neither hc_mean nor attn_mix",
+                path.display()
+            )
+            .into());
+        }
+    };
     let n_embd = int("/hidden_size")?;
     let rope_base = match c.pointer("/rope_parameters/rope_theta") {
         Some(_) => float("/rope_parameters/rope_theta")?,
@@ -261,6 +274,7 @@ fn folder_hparams(dir: &Path) -> Result<Hparams, GateError> {
         },
         target_layers,
         target_hidden: n_embd,
+        feature_tap,
         mask_token: u32::try_from(int("/dflash_config/mask_token_id")?)?,
         n_vocab: int("/vocab_size")?,
     })
