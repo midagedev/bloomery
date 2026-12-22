@@ -71,6 +71,15 @@
 //! 10. hidden: at hidden 4352, past one norm chunk a thread (4096 values),
 //!     a Q8_0 site's `xn` the rule's bits in the capped arm, plain and after
 //!     a combine (the streams the rule's too), and in the wide arm.
+//! 11. narrow: the BF16 tensor-core arm (`hc_narrow`) on a Q8_0 site of 4
+//!     streams of 2048 and rank 256: over eight columns after a combine and
+//!     after an init, from the f32 arm's weights, the residual the f32 arm's
+//!     bits; the combine weights within `LO_BAND` and `mixed` within the band
+//!     derived for BF16 operands (`narrow_g_rel`) of `mix_ref`, its pairs
+//!     `mixed` rounded to nearest even; each column its one-column mix and a rerun bit for bit; the
+//!     head's mix the same band; a NaN in one column raises the site, leaves
+//!     that column's `mixed` all NaN and the others' bits; a site of rank 320
+//!     refused by name before any launch.
 //!
 //! A BF16 site (down and up in their words, `HcMatrix::Bf16`, values on
 //! the Q8_0 site's ranges) runs clauses 1, 2, 3 and 8 again: its down and
@@ -104,6 +113,7 @@ mod gate {
         Before, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels, HcWideScratch, MixArgs, SITE,
         SiteWeights, Streams, WideMixArgs, check_types,
     };
+    use bloomery_gpu::hc_narrow::{HcNarrowKernels, HcPairs};
     use bloomery_gpu::linear::{sigmoid, silu};
     use bloomery_gpu::q8f32::{GemvOut, Q8_0GemvMcolArgs, Q8F32Kernels};
     use bloomery_gpu::weights::q8_0_planes;
@@ -251,19 +261,24 @@ mod gate {
 
         /// The Q8_0 site for streams of `d` values.
         fn new(gpu: &Gpu, seed: u64, d: usize) -> Result<Site, GateError> {
+            Site::ranked(gpu, seed, (R, d))
+        }
+
+        /// [`Site::new`] at rank `r`.
+        fn ranked(gpu: &Gpu, seed: u64, (r, d): (usize, usize)) -> Result<Site, GateError> {
             let st = gpu.stream();
             let wide = S * d;
             // Down scales in [2^-12, 2^-11), up scales in [2^-8, 2^-7): the
             // bottleneck and the gate both move off their flat ends.
-            let (dq, dd, down) = q8_rows(R, wide, 3, seed ^ 0xd0d0);
-            let (uq, ud, up) = q8_rows(wide, R, 7, seed ^ 0x0909);
+            let (dq, dd, down) = q8_rows(r, wide, 3, seed ^ 0xd0d0);
+            let (uq, ud, up) = q8_rows(wide, r, 7, seed ^ 0x0909);
             let planes = Planes::Q8_0 {
-                down_qs: DeviceTensor::upload(st, &dq, R, wide / 4)?,
-                down_d: DeviceTensor::upload(st, &dd, R, wide / 32)?,
-                up_qs: DeviceTensor::upload(st, &uq, wide, R / 4)?,
-                up_d: DeviceTensor::upload(st, &ud, wide, R / 32)?,
-                view_qs: DeviceTensor::upload(st, &dq, R * S, d / 4)?,
-                view_d: Box::new(DeviceTensor::upload(st, &dd, R * S, d / 32)?),
+                down_qs: DeviceTensor::upload(st, &dq, r, wide / 4)?,
+                down_d: DeviceTensor::upload(st, &dd, r, wide / 32)?,
+                up_qs: DeviceTensor::upload(st, &uq, wide, r / 4)?,
+                up_d: DeviceTensor::upload(st, &ud, wide, r / 32)?,
+                view_qs: DeviceTensor::upload(st, &dq, r * S, d / 4)?,
+                view_d: Box::new(DeviceTensor::upload(st, &dd, r * S, d / 32)?),
             };
             Site::with(gpu, (seed, d), card::q8_dot, planes, (down, up))
         }
@@ -500,6 +515,7 @@ mod gate {
         ok &= check_fault(&mut c, &site)?;
         ok &= check_wide(&mut c, &site)?;
         ok &= check_hidden(&mut c)?;
+        ok &= check_narrow(&mut c, &site)?;
         let bf16 = Site::new_bf16(&c.gpu, 0x38c0_0002)?;
         println!("site=bf16");
         ok &= check_band(&mut c, &bf16)?;
@@ -526,6 +542,8 @@ mod gate {
             "hc_gated_up_mma_mix_4",
             "hc_gated_up_mma_mix_4_bf16",
             "hc_gated_down_mma_4",
+            "hc_narrow_down_4",
+            "hc_narrow_up_mix_4",
             // PIN(2026-10-23): bf16_mma_gemm_columns is gone: bf16_mma_gemm keeps every
             // cell to its own row and column, so the HC prompt products run it.
             "bf16_mma_gemm",
@@ -542,7 +560,9 @@ mod gate {
              leaves the other column clean; the wide arm's norm and combine the capped \
              entries' bits, its glue the card rule, its mix within the error model's bands, \
              each column its own, a NaN raised; the norm at hidden 4352 the rule's bits in \
-             both arms; a BF16 site the same over its widened values; no local depot"
+             both arms; the narrow tensor-core arm's streams and weights the f32 arm's bits, its \
+             mix within the BF16 operands' band, each column its own; a BF16 site the same over \
+             its widened values; no local depot"
         );
         Ok(())
     }
@@ -1078,6 +1098,248 @@ mod gate {
             norm_ok &= pass;
         }
         Ok(p1 && p2 && norm_ok)
+    }
+
+    // ---------------------------------------------------- 11. the narrow arm
+
+    /// The narrow arm's hidden width and rank: the shape it serves.
+    const NARROW_D: usize = 2048;
+    const NARROW_R: usize = 256;
+
+    /// [derived] The narrow mix's distance from the f64 rule. Every operand
+    /// of a tensor-core product is rounded to BF16, within [`U_BF16`] of
+    /// itself and independently a value, so a sum of products sits within
+    /// `√2 · U` of its rule in RMS relative. The bottleneck passes the down's
+    /// with a slope of at most 1.1 and is rounded once more, the up's rows
+    /// too: `g` sits within `√((1.1·√2·U)² + 2·U²)`. `mixed`'s relative error
+    /// is at most `g`'s absolute one ([`wide_lo_band`]).
+    fn narrow_g_rel() -> f64 {
+        let lo = 1.1 * std::f64::consts::SQRT_2 * U_BF16;
+        (lo * lo + 2.0 * U_BF16 * U_BF16).sqrt()
+    }
+
+    /// What one narrow mix leaves, read back, for its `m` columns.
+    struct NarrowOut {
+        res: Vec<f32>,
+        wgt: Vec<f32>,
+        mixed: Vec<f32>,
+        pairs: Vec<u32>,
+        fault: Option<Fault>,
+    }
+
+    /// One mix by the narrow arm, or by the f32 arm over the same scratch
+    /// (`narrow` false: its `pairs` are empty).
+    fn narrow_mix(
+        c: &mut Ctx,
+        (k, p, narrow): (&HcNarrowKernels, &mut HcPairs, bool),
+        (site, inject): (&Site, bool),
+        res: &[f32],
+        pre: Pre<'_>,
+        m: usize,
+    ) -> Result<NarrowOut, GateError> {
+        let st = c.gpu.stream();
+        let z = c.geo.sizes(m);
+        let mut res_d = DeviceBuffer::from_host(st, res)?;
+        let mut mixed_d = DeviceBuffer::from_host(st, &vec![f32::NAN; z.mixed])?;
+        let mut pairs = DeviceBuffer::from_host(st, &vec![f32::NAN; z.mixed / 2])?;
+        let y_d = pre.y_on(st)?;
+        let args = MixArgs {
+            res: &mut res_d,
+            before: pre.before(y_d.as_ref()),
+            w: site.weights(inject),
+            eps: EPS,
+            m,
+            fault: c.gpu.unlabelled_sink(),
+            scratch: &mut c.scratch,
+            mixed: &mut mixed_d,
+        };
+        if narrow {
+            k.enqueue_mix(st, args, p, &mut pairs)?;
+        } else {
+            c.hc.enqueue_mix(st, args)?;
+        }
+        let s = &c.scratch;
+        Ok(NarrowOut {
+            res: res_d.to_host_vec(st)?,
+            wgt: s.wgt.to_host_vec(st)?[..z.wgt].to_vec(),
+            mixed: mixed_d.to_host_vec(st)?,
+            pairs: if narrow {
+                pairs.to_host_vec(st)?.iter().map(|v| v.to_bits()).collect()
+            } else {
+                Vec::new()
+            },
+            fault: c.gpu.take_fault()?,
+        })
+    }
+
+    /// Clause 11 (module doc). `wide_site` is a site of another rank, which
+    /// the arm refuses. The context's geometry and scratch are swapped in for
+    /// it and restored.
+    fn check_narrow(c: &mut Ctx, wide_site: &Site) -> Result<bool, GateError> {
+        let k = HcNarrowKernels::load(c.gpu.context())?;
+        let mut ok = true;
+        {
+            let st = c.gpu.stream();
+            let mut p = HcPairs::new(st, c.geo, 1)?;
+            let mut res = DeviceBuffer::from_host(st, &activations(WIDE, 1, 0x0a11))?;
+            let mut mixed = DeviceBuffer::<f32>::zeroed(st, D)?;
+            let mut pairs = DeviceBuffer::<f32>::zeroed(st, D / 2)?;
+            let named = k
+                .enqueue_mix(
+                    st,
+                    MixArgs {
+                        res: &mut res,
+                        before: Before::Plain,
+                        w: wide_site.weights(true),
+                        eps: EPS,
+                        m: 1,
+                        fault: c.gpu.unlabelled_sink(),
+                        scratch: &mut c.scratch,
+                        mixed: &mut mixed,
+                    },
+                    &mut p,
+                    &mut pairs,
+                )
+                .is_err_and(|e| e.to_string().contains("of rank 320"));
+            ok &= named;
+            println!("narrow[refuse:rank320] by name {}", verdict(named));
+        }
+        let geo = Geometry::new(S as u32, NARROW_R as u32, NARROW_D as u32)?;
+        let scratch = HcScratch::new(c.gpu.stream(), geo)?;
+        let geo0 = std::mem::replace(&mut c.geo, geo);
+        let scratch0 = std::mem::replace(&mut c.scratch, scratch);
+        let lines = narrow_lines(c, &k);
+        c.geo = geo0;
+        c.scratch = scratch0;
+        Ok(ok & lines?)
+    }
+
+    /// [`check_narrow`]'s lines on the context's geometry.
+    fn narrow_lines(c: &mut Ctx, k: &HcNarrowKernels) -> Result<bool, GateError> {
+        let (m, wide) = (MAX_COLS, S * NARROW_D);
+        let site = Site::ranked(&c.gpu, 0x38c0_0005, (NARROW_R, NARROW_D))?;
+        let mut p = HcPairs::new(c.gpu.stream(), c.geo, m)?;
+        let res = activations(wide, m, 0x0b11);
+        let y = activations(NARROW_D, m, 0x0b12);
+        let at = (&site, true);
+        // The residual is the f32 arm's bits where both combine the weights the
+        // f32 arm's plain mix left, and where both take `y` as the residual.
+        let mut ok = true;
+        for (name, pre) in [("combine", Pre::Combine(&y)), ("init", Pre::Init(&y))] {
+            let mut left = Vec::new();
+            for narrow in [false, true] {
+                let _ = narrow_mix(c, (k, &mut p, false), at, &res, Pre::Plain, m)?;
+                left.push(narrow_mix(c, (k, &mut p, narrow), at, &res, pre, m)?);
+            }
+            let same = bits_equal(&left[1].res, &left[0].res)
+                && !bits_equal(&left[1].res, &res)
+                && left.iter().all(|o| o.fault.is_none());
+            ok &= same;
+            println!(
+                "narrow[res:{name}] the f32 arm's bit_equal={same} {}",
+                verdict(same)
+            );
+        }
+        // A plain mix first: its weights are what the combine reads.
+        let first = narrow_mix(c, (k, &mut p, true), at, &res, Pre::Plain, m)?;
+        let all = narrow_mix(c, (k, &mut p, true), at, &res, Pre::Combine(&y), m)?;
+        let rounded: Vec<u32> = all
+            .mixed
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[a, b]| u32::from(fp32_to_bf16_bits(a)) | u32::from(fp32_to_bf16_bits(b)) << 16)
+            .collect();
+        let same = all.pairs == rounded;
+        ok &= same;
+        println!(
+            "narrow[pairs] mixed rounded to nearest even={same} {}",
+            verdict(same)
+        );
+        // Each column over the streams the combine left, and the head's mix
+        // over its own, against the f64 rule.
+        let head = narrow_mix(c, (k, &mut p, true), (&site, false), &res, Pre::Plain, 1)?;
+        // A column's name, its streams, its mix and, at an inject site, its weights.
+        type Cell<'a> = (String, &'a [f32], &'a [f32], Option<&'a [f32]>);
+        let mut cells: Vec<Cell<'_>> = (0..m)
+            .map(|i| {
+                (
+                    format!("col{i}"),
+                    col(&all.res, wide, i),
+                    col(&all.mixed, NARROW_D, i),
+                    Some(col(&all.wgt, S, i)),
+                )
+            })
+            .collect();
+        cells.push(("head".to_owned(), col(&res, wide, 0), &head.mixed, None));
+        for (tag, streams, got, wgt) in cells {
+            let r = mix_ref(c.geo, site.host(wgt.is_some()), streams, EPS);
+            if let Some(got) = wgt {
+                let want = r.wgt.as_deref().ok_or("an inject site's weights")?;
+                let want: Vec<f32> = want.iter().map(|&v| v as f32).collect();
+                let err = max_rel_err(got, &want)?;
+                ok &= err <= LO_BAND;
+                println!(
+                    "narrow[wgt:{tag}] max_rel={err:.3e} band={LO_BAND:.3e} {}",
+                    verdict(err <= LO_BAND)
+                );
+            }
+            let want: Vec<f32> = r.mixed.iter().map(|&v| v as f32).collect();
+            let g = (r.g.iter().map(|v| v * v).sum::<f64>() / r.g.len() as f64).sqrt();
+            let (err, band) = (rms_rel(got, &want), narrow_g_rel() * g.max(1.0));
+            let pass = err <= band;
+            ok &= pass;
+            println!(
+                "narrow[band:{tag}] mixed rms_rel={err:.3e} band={band:.3e} (rms g {g:.3}) {}",
+                verdict(pass)
+            );
+        }
+        let mut own = true;
+        for i in 0..m {
+            let one = col(&res, wide, i);
+            let _ = narrow_mix(c, (k, &mut p, true), at, one, Pre::Plain, 1)?;
+            let y1 = Pre::Combine(col(&y, NARROW_D, i));
+            let one = narrow_mix(c, (k, &mut p, true), at, one, y1, 1)?;
+            own &= bits_equal(&one.mixed, col(&all.mixed, NARROW_D, i))
+                && one.pairs == all.pairs[i * NARROW_D / 2..(i + 1) * NARROW_D / 2]
+                && bits_equal(&one.wgt, col(&all.wgt, S, i))
+                && bits_equal(&one.res, col(&all.res, wide, i))
+                && one.fault.is_none();
+        }
+        ok &= own;
+        println!(
+            "narrow[cols] m{m}_vs_m1 every output bit_equal={own} {}",
+            verdict(own)
+        );
+        let again = narrow_mix(c, (k, &mut p, true), at, &res, Pre::Plain, m)?;
+        let clean = [&first, &all, &head, &again]
+            .iter()
+            .all(|o| o.fault.is_none());
+        let rerun = bits_equal(&again.mixed, &first.mixed) && again.pairs == first.pairs;
+        ok &= rerun && clean;
+        println!(
+            "narrow[rerun] bit_equal={rerun} no fault raised={clean} {}",
+            verdict(rerun && clean)
+        );
+        let mut bad = res.clone();
+        bad[5 * wide + 2 * NARROW_D + 77] = f32::NAN;
+        let o = narrow_mix(c, (k, &mut p, true), at, &bad, Pre::Plain, m)?;
+        let want = Some(Fault::at(LAYER_NONE, SITE));
+        let nan = col(&o.mixed, NARROW_D, 5).iter().all(|v| v.is_nan());
+        let others = (0..m).filter(|&i| i != 5).all(|i| {
+            bits_equal(col(&o.mixed, NARROW_D, i), col(&first.mixed, NARROW_D, i))
+                && bits_equal(col(&o.wgt, S, i), col(&first.wgt, S, i))
+        });
+        let pass = o.fault == want && nan && others;
+        ok &= pass;
+        println!(
+            "narrow[nan_stream] fault=\"{}\" want=\"{}\" column5_mixed_all_nan={nan} \
+             others_clean={others} {}",
+            shown(o.fault),
+            shown(want),
+            verdict(pass)
+        );
+        Ok(ok)
     }
 
     // ------------------------------------------------------ 8. the wide arm

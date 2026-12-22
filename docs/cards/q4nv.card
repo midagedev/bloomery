@@ -1,0 +1,14 @@
+# q4nv: the vendor's NVFP4 folder (NVFP4 routed experts, Q8_0 dense made at the load) on the l9 build, the file nearest to Basalt's own. Of a UD
+# verify of eight rows before the few-row work the routed experts were 2,785 us (Q4_K / Q5_K gate and up 1,440, Q6_K / Q5_K down 1,345) and no
+# lever of this track touched them: 2.1 MB a visit x 64 visits x 40 layers. NVFP4 holds 1.77 MB a visit (-15 %) and its down rows run on
+# tensor cores, sixteen a warp: -300..-900 us of UD's 8,080 us round at struct [derived], the rest of the round the same kernels.
+kind: baseline
+question: how much of the drafted round do NVFP4 experts take away, on the weights Basalt serves?
+term: tok/s @ struct.ids, temperature 0, DFlash 2, NVFP4 folder, build l9, mean of repetitions 2 and 3, RTX 5090 600 W
+unit: tok/s
+predict: 900..1050
+condition: one lease, plain and DFlash 2 as arms of one run, conv, struct and prose, every row free of another compute process; the first repetition of a server is cold and left out
+reason: the routed experts are the verify's largest term that is still as the base has it
+decide-in: the drafts' next lever is the K-quant down products' form, and the NVFP4 folder is the row to hold against Basalt's
+decide-below: NVFP4 visits cost what the K-quants' do; trace the two verifies side by side before a kernel is written
+decide-above: serve this folder as the track's headline file and take its verify apart next

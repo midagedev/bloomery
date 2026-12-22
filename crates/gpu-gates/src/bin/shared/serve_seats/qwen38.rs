@@ -2557,6 +2557,23 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         }
     };
     refuse_mtp_levers(&levers, &draft_off)?;
+    // The dense arm of the short walks, by the draft the load ends with, said here so `--plan`
+    // says it too. A folder's dense sites are made Q8_0 at the load, which the arm was not
+    // measured on.
+    let trunk = (inputs.spec.layers.len(), inputs.spec.hidden as usize);
+    let dense_bf16 = levers.qwen38_narrow_bf16(trunk, folder.is_none() && dspark_path.is_some());
+    eprintln!(
+        "dense arm={} draft={} trunk={}x{}",
+        if dense_bf16 { "bf16" } else { "f32" },
+        match (mtp, dspark_path.is_some(), lookup) {
+            (true, _, _) => "mtp",
+            (_, true, _) => "dflash2",
+            (_, _, true) => "lookup",
+            _ => "off",
+        },
+        trunk.0,
+        trunk.1,
+    );
     let residency_word = set.filter(|&(r, _)| r != Residency::Off).map(|(_, w)| w);
     if lookup {
         refuse_lookup_feed(feed)?;
@@ -2831,6 +2848,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         autotune: a.autotune.unwrap_or(levers.autotune()),
         elastic: levers.elastic(),
         draft_store_cap: levers.draft_store_cap(),
+        dense_bf16,
         kv_spill,
         giveback,
     };
@@ -3149,6 +3167,10 @@ struct SeatArgs {
     /// `BLOOMERY_DRAFT_STORE_CAP`: the positions a slot's draft store may back
     /// at most, a test seam ([`Body38::cap_draft_store`]).
     draft_store_cap: Option<usize>,
+    /// `BLOOMERY_QWEN38_NARROW`: whether the short walks' Q8_0 products run on the BF16 tensor
+    /// cores: the dense sites, and the mix and the router of a file whose mix is of rank 256
+    /// (`GpuModel::<Body38>::set_narrow`).
+    dense_bf16: bool,
     /// The plan's terms of the `kv spill` hint ([`PlanInputs::kv_spill_terms`]), `None` where it
     /// has none.
     kv_spill: Option<KvSpillTerms>,
@@ -3489,6 +3511,12 @@ impl Q38 {
             }
         }
         let autotune = autotune_picks(&m, a.autotune)?;
+        m.set_narrow(a.dense_bf16)?;
+        eprintln!(
+            "load dense={} prompt_tiles={}",
+            if a.dense_bf16 { "bf16" } else { "f32" },
+            m.body(WHAT)?.prompt_tiles()
+        );
         let counts = m.body(WHAT)?.step_launches();
         let nodes = m.capture_step()?;
         eprintln!("{}", step_census(nodes, counts, &m.step_graph_nodes()?)?);

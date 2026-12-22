@@ -1669,6 +1669,31 @@ impl WideForms {
             hc_bf16,
         })
     }
+
+    /// The dense sites of `plans` by weight type and tile ([`site::tile_name`]), counted:
+    /// `mxfp8:w8a8=190,q8_0:own=1`. A load prints it, so a slower tile is never taken unsaid.
+    pub(super) fn tiles(
+        &self,
+        gpu: &crate::Gpu,
+        w: &crate::weights::Weights,
+        plans: &[Layer38],
+    ) -> String {
+        let mut count = std::collections::BTreeMap::<String, usize>::new();
+        let mut add = |name: &str, held: &[MmaForm]| {
+            let Some(weight) = w.get(name) else { return };
+            let ty = site::of_resident(weight)
+                .map_or("other".to_string(), |t| format!("{t:?}").to_lowercase());
+            let tile = site::tile_name(gpu, weight, held);
+            *count.entry(format!("{ty}:{tile}")).or_default() += 1;
+        };
+        for p in plans {
+            p.hidden_sites().iter().for_each(|s| add(s, &self.hid));
+            add(p.attn_site(), &self.attn);
+            add(&p.ffn.down_sh, &self.ff);
+        }
+        let cells: Vec<String> = count.iter().map(|(k, n)| format!("{k}={n}")).collect();
+        cells.join(",")
+    }
 }
 
 impl Wide38 {

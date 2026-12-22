@@ -1895,6 +1895,7 @@ impl Names {
                     |t| t.held(index),
                 )
             }),
+            narrow: false,
         };
         Names {
             attn_site: site("attn"),
@@ -1904,6 +1905,7 @@ impl Names {
                 down: held("nextn.hc_head_down.weight"),
                 up: held("nextn.hc_head_up.weight"),
                 inject: None,
+                narrow: false,
             },
             enorm: held("nextn.enorm.weight"),
             hnorm: held("nextn.hnorm.weight"),
@@ -2976,6 +2978,7 @@ impl Mtp38 {
             m,
             sink,
             &mut a.hc,
+            None,
             &mut a.mixed,
         )?;
         if let (Some(t), false) = (a.taps.as_mut(), capturing) {
@@ -3120,6 +3123,7 @@ impl Mtp38 {
             m,
             sink,
             &mut a.hc,
+            None,
             &mut a.ffn_x,
         )?;
         if let (Some(t), false) = (a.taps.as_mut(), capturing) {
@@ -3233,6 +3237,7 @@ impl Mtp38 {
             m,
             sink,
             &mut a.hc,
+            None,
             &mut a.head_x,
         )?;
         if let (Some(t), false) = (a.taps.as_mut(), capturing) {

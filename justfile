@@ -2302,6 +2302,17 @@ clef-hidden *ARGS:
 gate-gpu-qwen4exp-e2e:
     BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_e2e'
 
+# The Qwen4 family's BF16 arm (BLOOMERY_QWEN38_NARROW=bf16) on the shape it is the default for, hidden 2,048 and mixes of
+# rank 256: the tensor-core mix, its pairs held for the block's sites and the router over them, which the e2e gate's
+# Qwen3.8 shape (rank 320) never runs. The captured step's and verifies' launches counted by kernel, every dense launch
+# the f64 product of its own BF16 operands, a verify of 2, 4 and 8 rows and a pass of two slots' four rows bit for bit the
+# steps', and off again the f32 arm's bits. The file is tools/ref/synth-qwen4.py's four layers (2.9 GB of noise its
+# script pins by SHA-256, made under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4 when absent); it needs no reference, holds
+# every expert on the card, and carries no fixture key, so the recipe names it under the real tier.
+[group('solo-real')]
+gate-gpu-qwen4exp-narrow:
+    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow'
+
 # Qwen3.8 UD-Q3_K_XL's i-quant routed experts (IQ3_XXS and IQ4_XS gate/up, IQ4_NL down) through the threaded host leg
 # on the 3090's plan (either card, shared/gate_card.rs): the leg's per-expert gate, up, combine and down and its union
 # call's tile equal an independent recompute from the file's rows by qdot's dot bit for bit on a sampled set of layers
@@ -3969,10 +3980,11 @@ gate-gpu-qwen38-nodes-remote:
 # that feature today — `just affected` and the recipes.py pins scope it so.
 # Stays solo, reason: the host set loads under the big-load lock, and the seat's unset residency pick reads MemAvailable against the churn pool, so a neighbour's load moves it.
 # Never solo-real: the generate call and the two main servers pass `--place gate` (the 3090's bytes on the smallest card with the room for them: the 3090 on the box), the unset-place servers plan on the one card in view, and the gate plans on the card each server resolves (no shared/gate_card.rs); its gpu-gate.sh calls name no card (the 3090's lock on the box), and solo-real balances on `any`.
+# The three arms leave BLOOMERY_QWEN38_NARROW unset, so every load takes the arm its users get: f32 on this file. The fourth run, `drafted-bf16`, is the drafted arm with the lever on `bf16` against a generate_qwen3moe log of the same arm (a load on each arm rounds otherwise). The plain arm's `dense_rule` clause reads the rule itself from the servers, on this file and on the headers of the trunk it answers bf16 for.
 [group('solo')]
 [group('v41-load')]
 gate-gpu-qwen38-serve:
-    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && . tools/ref/ref-paths.sh && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 --bin gate_qwen38_serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin generate_qwen3moe && D=target/q38-serve-gate && rm -rf $D && mkdir -p $D && T="The capital of France is" && I=$REF_TOKENS && echo "prompt: $T" && echo "ids: $I" && bash tools/gpu-gate.sh generate_qwen3moe --place gate --tokens "$I" -n 16 > $D/gen.log && { bash tools/gpu-gate.sh gate_qwen38_serve --arm plain --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/plain; p=$?; bash tools/gpu-gate.sh gate_qwen38_serve --arm drafted --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/drafted; d=$?; bash tools/gpu-gate.sh gate_qwen38_serve --arm lookup --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/lookup; l=$?; echo "gate_qwen38_serve arms: plain rc=$p drafted rc=$d lookup rc=$l"; (exit $p) && (exit $d) && (exit $l); }'
+    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && unset BLOOMERY_QWEN38_NARROW && . tools/ref/ref-paths.sh && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 --bin gate_qwen38_serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin generate_qwen3moe && D=target/q38-serve-gate && rm -rf $D && mkdir -p $D && T="The capital of France is" && I=$REF_TOKENS && echo "prompt: $T" && echo "ids: $I" && bash tools/gpu-gate.sh generate_qwen3moe --place gate --tokens "$I" -n 16 > $D/gen.log && BLOOMERY_QWEN38_NARROW=bf16 bash tools/gpu-gate.sh generate_qwen3moe --place gate --tokens "$I" -n 16 > $D/gen-bf16.log && { bash tools/gpu-gate.sh gate_qwen38_serve --arm plain --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/plain; p=$?; bash tools/gpu-gate.sh gate_qwen38_serve --arm drafted --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/drafted; d=$?; bash tools/gpu-gate.sh gate_qwen38_serve --arm lookup --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/lookup; l=$?; BLOOMERY_QWEN38_NARROW=bf16 bash tools/gpu-gate.sh gate_qwen38_serve --arm drafted --gen $D/gen-bf16.log --prompt "$T" --ids "$I" --dir $D/drafted-bf16; b=$?; echo "gate_qwen38_serve arms: plain rc=$p drafted rc=$d lookup rc=$l drafted-bf16 rc=$b"; (exit $p) && (exit $d) && (exit $l) && (exit $b); }'
 
 # The qwen3 seat of bloomery-serve (--model qwen3 -m <file>) against generate_qwen3moe, on one file a
 # family: the qwen3moe profile's own (the MODEL box.sh exports under BLOOMERY_MODEL=qwen3moe), the

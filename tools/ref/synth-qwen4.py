@@ -4,6 +4,7 @@
     python3 tools/ref/synth-qwen4.py [OUT_DIR]        # OUT_DIR default: $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4
     python3 tools/ref/synth-qwen4.py --self-test      # the table, the header and one tensor of each type against their pins (<1 s)
     python3 tools/ref/synth-qwen4.py --print-sha      # build under a temporary name, print the SHA-256, keep nothing (to re-pin)
+    python3 tools/ref/synth-qwen4.py --shapes OUT_DIR # two headers over holes, for a server's `--plan` (see `shapes`)
 
 Writes OUT_DIR/qwen4exp-synth4.gguf (about 2.9 GB) from nothing: the Qwen4-35B-A3B hyperparameters at four layers
 (three gated-delta layers and the one selecting-attention layer, the PLE site on layer 1, the PLE table cut to
@@ -292,9 +293,9 @@ def tokenizer_kv():
     ]
 
 
-def tensor_table():
+def tensor_table(tensors=None):
     rows, off = [], 0
-    for line in TENSORS:
+    for line in tensors or TENSORS:
         name, dims, ty = line.split()
         dims = [int(d) for d in dims.split("x")]
         el, by = BLOCK[int(ty)]
@@ -308,8 +309,8 @@ def tensor_table():
     return rows, off
 
 
-def header(rows):
-    kvs = KV + tokenizer_kv()
+def header(rows, kvs=None):
+    kvs = kvs or KV + tokenizer_kv()
     out = [b"GGUF", struct.pack("<IQQ", 3, len(rows), len(kvs))]
     out += [pkv(e) for e in kvs]
     for name, dims, ty, off, _ in rows:
@@ -491,11 +492,87 @@ def self_test(print_only):
     return 0
 
 
+def trunk_shape():
+    """The key-values and tensors of a 40-layer Qwen4-35B-A3B file with its own MTP layer (`blk.40`): the four layers'
+    pattern ten times (the PLE site on layer 1 alone)."""
+    trunk, mtp = 40, 40
+    per_layer = {
+        "qwen4exp.block_count": trunk + 1,
+        "qwen4exp.nextn_predict_layers": 1,
+        "qwen4exp.attention.recurrent_layers": (BOOL, [i % 4 != 3 for i in range(trunk)] + [False]),
+        "qwen4exp.attention.compress_ratios": (I32, [4 * (i % 4 == 3) for i in range(trunk)] + [4]),
+    }
+    kv = [(e[0], e[1], per_layer[e[0]]) if len(e) == 3 and e[0] in per_layer else
+          (e[0], per_layer.get(e[0], e[1])) if len(e) == 2 else e for e in KV]
+    names = [t.strip() for t in TENSORS]
+    layers = {i: [t.split(".", 2)[2] for t in names if t.startswith(f"blk.{i}.")] for i in range(4)}
+    tensors = [t for t in names if not t.startswith("blk.")]
+    for i in range(trunk):
+        src = i if i < 4 else (0 if i % 4 == 1 else i % 4)
+        tensors += [f"blk.{i}.{t}" for t in layers[src]]
+    tensors += [f"blk.{mtp}.{t}" for t in layers[3] if not t.startswith("indexer.")]
+    tensors += [f"blk.{mtp}.nextn.{t}" for t in (
+        "eh_proj.weight 4096x2048 8", "enorm.weight 2048 0", "hnorm.weight 8192 0", "hc_head_norm.weight 8192 0",
+        "hc_head_down.weight 8192x256 8", "hc_head_up.weight 256x8192 8")]
+    return kv + tokenizer_kv(), tensors
+
+
+def draft_shape():
+    """The key-values and tensors of a two-layer DFlash 2 draft for that trunk."""
+    n, embd, ff, heads, kv_heads, dim, kernel, group, rank, taps = 2, 2048, 6144, 16, 4, 128, 2, 16, 256, [8, 20, 32]
+    a = "dflash."
+    kv = [
+        ("general.architecture", STR, "dflash"), ("general.name", STR, "dflash2-shape"),
+        (a + "block_count", U32, n), (a + "embedding_length", U32, embd), (a + "feed_forward_length", U32, ff),
+        (a + "attention.head_count", U32, heads), (a + "attention.head_count_kv", U32, kv_heads),
+        (a + "attention.key_length", U32, dim), (a + "attention.value_length", U32, dim),
+        (a + "rope.freq_base", F32V, 1e7), (a + "attention.layer_norm_rms_epsilon", F32V, 1e-6),
+        (a + "attention.causal", BOOL, True), (a + "attention.sliding_window", U32, 2048),
+        (a + "attention.sliding_window_pattern", (BOOL, [True] * n)), (a + "context_length", U32, 262144),
+        (a + "block_size", U32, 8), (a + "conv_kernel_size", U32, kernel), (a + "conv_group_size", U32, group),
+        (a + "selector_rank", U32, rank), (a + "selector_top_k", U32, 32), (a + "target_layers", (U32, taps)),
+        (a + "target_feature_tap", STR, "attn_input"), (a + "vocab_size", U32, N_VOCAB),
+        ("tokenizer.ggml.mask_token_id", U32, 248043),
+    ]
+    coeffs = embd // group * kernel * 2
+    tensors = []
+    for i in range(n):
+        tensors += [f"blk.{i}.{t}" for t in (
+            f"attn_norm.weight {embd} 0", f"attn_conv_proj.weight {embd}x{coeffs} 8", f"attn_conv_base {embd}x{kernel}x2 0",
+            f"attn_q.weight {embd}x{heads * dim} 8", f"attn_k.weight {embd}x{kv_heads * dim} 8",
+            f"attn_v.weight {embd}x{kv_heads * dim} 8", f"attn_q_norm.weight {dim} 0", f"attn_k_norm.weight {dim} 0",
+            f"attn_output.weight {heads * dim}x{embd} 8", f"ffn_norm.weight {embd} 0",
+            f"ffn_conv_proj.weight {embd}x{coeffs} 8", f"ffn_conv_base {embd}x{kernel}x2 0", f"ffn_gate.weight {embd}x{ff} 8",
+            f"ffn_up.weight {embd}x{ff} 8", f"ffn_down.weight {ff}x{embd} 8")]
+    tensors += [f"fc.weight {len(taps) * embd}x{embd} 8", f"enc.output_norm.weight {embd} 0", f"output_norm.weight {embd} 0",
+                f"selector_hidden.weight {embd}x{rank} 8", f"selector_predecessor.weight {rank}x{N_VOCAB} 8",
+                f"selector_successor.weight {rank}x{N_VOCAB} 8"]
+    return kv, tensors
+
+
+def shapes(root):
+    """OUT_DIR/qwen4-35b-shape.gguf and OUT_DIR/dflash2-shape.gguf: the measured trunk's header with an MTP layer in it, and
+    a DFlash 2 draft's, each over a hole of the tensors' size (no weights, and next to no disk). What a server decides from
+    a header (`--plan`) is read from them; nothing loads them. The gate's `dense_rule` clause makes and removes them."""
+    os.makedirs(root, exist_ok=True)
+    for name, (kv, tensors) in (("qwen4-35b-shape.gguf", trunk_shape()), ("dflash2-shape.gguf", draft_shape())):
+        rows, end = tensor_table(tensors)
+        head = header(rows, kv)
+        path = os.path.join(root, name)
+        with open(path, "wb") as f:
+            f.write(head)
+            f.truncate(len(head) + end)
+        print(f"synth-qwen4: {path}: {len(rows)} tensors, a header of {len(head)} bytes over {end} bytes of hole")
+    return 0
+
+
 def main(argv):
     args = [a for a in argv if not a.startswith("--")]
     flags = [a for a in argv if a.startswith("--")]
+    if flags == ["--shapes"] and len(args) == 1:
+        return shapes(args[0])
     if any(f not in ("--print-sha", "--self-test", "--print-probe") for f in flags) or len(args) > 1:
-        die(64, "usage: synth-qwen4.py [--self-test | --print-sha | --print-probe] [OUT_DIR]")
+        die(64, "usage: synth-qwen4.py [--self-test | --print-sha | --print-probe | --shapes] [OUT_DIR]")
     if "--self-test" in flags:
         return self_test(False)
     if "--print-probe" in flags:

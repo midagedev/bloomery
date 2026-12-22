@@ -134,15 +134,15 @@ const _: () = assert!(DOWN_WARPS == 8);
 pub const SITE: FaultSite = FaultSite::HcMix;
 
 /// `1/streams`: the scale inside the silu and the sigmoid, and the mean's.
-const INV: f32 = 1.0 / STREAMS as f32;
+pub(crate) const INV: f32 = 1.0 / STREAMS as f32;
 
 #[inline(always)]
-fn gate_value(g: f32) -> f32 {
+pub(crate) fn gate_value(g: f32) -> f32 {
     if g.is_finite() { sigmoid(g) } else { f32::NAN }
 }
 
 #[inline(always)]
-fn mix_step(acc: f32, x: f32, gate: f32, stream: usize) -> f32 {
+pub(crate) fn mix_step(acc: f32, x: f32, gate: f32, stream: usize) -> f32 {
     if stream == 0 {
         x * gate
     } else {
@@ -153,7 +153,12 @@ fn mix_step(acc: f32, x: f32, gate: f32, stream: usize) -> f32 {
 /// # Safety
 /// i is this thread's unique live output index inside mixed.
 #[inline(always)]
-unsafe fn store_mix(acc: f32, i: usize, fault: FaultSink, mixed: &mut DisjointSlice<f32>) {
+pub(crate) unsafe fn store_mix(
+    acc: f32,
+    i: usize,
+    fault: FaultSink,
+    mixed: &mut DisjointSlice<f32>,
+) {
     let out = acc * INV;
     if !out.is_finite() {
         fault.raise(SITE);
@@ -170,7 +175,7 @@ const fn down_q8_blocks(rank: usize) -> usize {
 const DOWN_Q8_BLOCKS: usize = down_q8_blocks(RANK);
 const DOWN_Q8_BLOCKS_256: usize = down_q8_blocks(RANK_256);
 /// Down blocks of F32 inject rows: a (row, stream) each.
-const DOWN_INJ_BLOCKS: usize = STREAMS * STREAMS;
+pub(crate) const DOWN_INJ_BLOCKS: usize = STREAMS * STREAMS;
 const _: () = assert!(
     RANK.is_multiple_of(DOWN_WARPS)
         && RANK_256.is_multiple_of(DOWN_WARPS)
@@ -454,7 +459,7 @@ unsafe fn mix_col(
 /// block calls it, and `ip` is [`DOWN_WARPS`]` · `[`MAX_COLS`] f32 of the
 /// block's shared memory nothing else uses.
 #[inline(always)]
-unsafe fn down_inject(
+pub(crate) unsafe fn down_inject(
     inj: &[f32],
     xn: &[f32],
     (hid, m, ib): (usize, u32, usize),
@@ -505,6 +510,41 @@ unsafe fn down_inject(
     }
 }
 
+/// The combine's weight of thread `tid`'s (column, inject row), when it has
+/// one: the row's four stream partials in stream order, `2·σ(·/4)`, into
+/// `wgt[tid]`.
+///
+/// # Safety
+/// `ipart` holds `m·16` partials and `wgt` `m·4` slots, and the calling
+/// thread alone writes slot `tid`.
+#[inline(always)]
+pub(crate) unsafe fn inject_weights(
+    ipart: &[f32],
+    m: u32,
+    tid: usize,
+    fault: FaultSink,
+    wgt: &mut DisjointSlice<f32>,
+) {
+    if tid >= m as usize * STREAMS {
+        return;
+    }
+    // SAFETY: tid·4 + 3 < m·16 <= ipart.len().
+    let v = unsafe {
+        let p = ipart.as_ptr().add(tid * STREAMS);
+        ((*p + *p.add(1)) + *p.add(2)) + *p.add(3)
+    };
+    let w = if v.is_finite() {
+        2.0 * sigmoid(v * INV)
+    } else {
+        f32::NAN
+    };
+    if !w.is_finite() {
+        fault.raise(SITE);
+    }
+    // SAFETY: tid < m·4 <= wgt.len(), this thread's slot (# Safety).
+    unsafe { *wgt.get_unchecked_mut(tid) = w };
+}
+
 /// The up kernels' first stage: every block adds each down row's four
 /// partials in stream order into `silu(·/4)` in shared memory `lo_s` (block 0
 /// also into `lo`, and with `inject` 1 the weights `2·σ(·/4)` of the inject
@@ -550,22 +590,10 @@ unsafe fn up_stage<const R: usize>(
         }
         e += UP_THREADS as usize;
     }
-    if b == 0 && inject == 1 && tid < cols * STREAMS {
-        // SAFETY: tid·4 + 3 < m·16 <= ipart.len().
-        let v = unsafe {
-            let p = ipart.as_ptr().add(tid * STREAMS);
-            ((*p + *p.add(1)) + *p.add(2)) + *p.add(3)
-        };
-        let w = if v.is_finite() {
-            2.0 * sigmoid(v * INV)
-        } else {
-            f32::NAN
-        };
-        if !w.is_finite() {
-            fault.raise(SITE);
-        }
-        // SAFETY: tid < m·4 <= wgt.len(); block 0 alone writes wgt.
-        unsafe { *wgt.get_unchecked_mut(tid) = w };
+    if b == 0 && inject == 1 {
+        // SAFETY: the launch contract holds with inject 1; block 0 alone
+        // writes wgt, each thread its own slot.
+        unsafe { inject_weights(ipart, m, tid, fault, wgt) };
     }
     thread::sync_threads();
 }
@@ -779,7 +807,7 @@ impl Slots for DisjointSlice<'_, u16> {
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn norm_stream<R: Slots, X: Slots>(
+pub(crate) unsafe fn norm_stream<R: Slots, X: Slots>(
     y: &[f32],
     wgt: &[f32],
     gamma: &[f32],
@@ -1890,7 +1918,7 @@ pub fn check_types(
 }
 
 /// A host rule's refusal as the launcher's error.
-fn refused(what: &'static str, e: HcRefused) -> GpuError {
+pub(crate) fn refused(what: &'static str, e: HcRefused) -> GpuError {
     GpuError::shape(what, e.to_string())
 }
 
@@ -1900,7 +1928,7 @@ fn refused(what: &'static str, e: HcRefused) -> GpuError {
 /// `geo`'s — `γ` its `streams·hidden` values, the down `RANK` rows and the
 /// up `streams·hidden` rows, each at the other's width, the inject
 /// (when there is one) `streams` rows of `streams·hidden`.
-fn check_mix(
+pub(crate) fn check_mix(
     what: &'static str,
     (geo, z): (Geometry, Sizes),
     (res, y, mixed): (usize, Option<&DeviceBuffer<f32>>, &DeviceBuffer<f32>),

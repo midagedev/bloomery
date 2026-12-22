@@ -1832,6 +1832,7 @@ mod cli {
         let mut acts_on = vec![
             bloomery_levers::STEP_STATS,
             bloomery_levers::QWEN38_EXPERTS,
+            bloomery_levers::QWEN38_NARROW,
             bloomery_levers::QWEN3_KV,
             bloomery_levers::KV_FLOOR,
             bloomery_levers::KV_HOST,
@@ -1883,6 +1884,13 @@ mod cli {
                      --dump-taps runs a qwen3moe file"
                         .into(),
                 );
+            }
+            if let Some(word) = levers.qwen38_narrow_set() {
+                return Err(format!(
+                    "BLOOMERY_QWEN38_NARROW={word} picks the arm of a qwen4exp file's Q8_0 \
+                     products; --dump-taps runs a qwen3moe file"
+                )
+                .into());
             }
             if levers.kv_floor_set() != bloomery_levers::KvFloor::Unset {
                 return Err(
@@ -2199,6 +2207,17 @@ mod cli {
             )
             .into());
         }
+        if let Some(word) = levers
+            .qwen38_narrow_set()
+            .filter(|_| family != Family::Qwen38)
+        {
+            return Err(format!(
+                "BLOOMERY_QWEN38_NARROW={word} picks the arm of a qwen4exp file's Q8_0 products; \
+                 a {} file's have one",
+                family.name()
+            )
+            .into());
+        }
         if family != Family::Qwen38 && levers.kv_floor_set() != bloomery_levers::KvFloor::Unset {
             return Err(format!(
                 "BLOOMERY_KV_FLOOR spreads a qwen4exp plan's experts at a KV floor; a {} file's \
@@ -2444,7 +2463,7 @@ mod cli {
                         t,
                     )?;
                     log38(&mut m, residency, &arms, run.slots)?;
-                    stream38(&mut m, &levers, place, residency)?;
+                    stream38(&mut m, &levers, (place, residency))?;
                     if let Some(t) = trace {
                         m.body_parts("generate_qwen3moe")?
                             .2
@@ -2472,7 +2491,7 @@ mod cli {
                         t,
                     )?;
                     log38(&mut m, residency, &arms, run.slots)?;
-                    stream38(&mut m, &levers, place, residency)?;
+                    stream38(&mut m, &levers, (place, residency))?;
                     m.set_prompt38_stats(run.stats)?;
                     drive38_mtp(m, cfg, &run, &arms, listed, sync)
                 }
@@ -2497,7 +2516,7 @@ mod cli {
                         t,
                     )?;
                     log38(&mut m, residency, &arms, run.slots)?;
-                    stream38(&mut m, &levers, place, residency)?;
+                    stream38(&mut m, &levers, (place, residency))?;
                     m.set_prompt38_stats(run.stats)?;
                     drive38_lookup(m, &run, &arms, listed, sync)
                 }
@@ -3474,12 +3493,13 @@ mod cli {
     /// the Qwen3.8 serve seat shares ([`xstream_rule`]); `BLOOMERY_SPLIT_WALK`
     /// set, the walks' cut (`on` the width rule's, refused by name on a load
     /// the rule does not price; unset, the load's own); `BLOOMERY_HOSTSTREAM`
-    /// set here is refused by name.
+    /// set here is refused by name. The short walks' dense arm is
+    /// `BLOOMERY_QWEN38_NARROW`'s, unset the one of a load no DFlash 2 file
+    /// drafts, which this binary never opens.
     fn stream38(
         m: &mut Qwen38Model,
         levers: &Levers,
-        place: Place,
-        residency: Residency,
+        (place, residency): (Place, Residency),
     ) -> Result<(), GateError> {
         if levers.hoststream().is_some() {
             return Err(
@@ -3494,6 +3514,14 @@ mod cli {
         if let Some(on) = levers.split_walk() {
             body.set_split_walk(if on { SplitWalk::Rule } else { SplitWalk::Off })?;
         }
+        let trunk = (m.layers().len(), m.body("generate_qwen3moe")?.embed_width());
+        let narrow = levers.qwen38_narrow_bf16(trunk, false);
+        m.set_narrow(narrow)?;
+        println!(
+            "load dense={} prompt_tiles={}",
+            if narrow { "bf16" } else { "f32" },
+            m.body("generate_qwen3moe")?.prompt_tiles()
+        );
         Ok(())
     }
 

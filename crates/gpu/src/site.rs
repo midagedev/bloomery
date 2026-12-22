@@ -837,6 +837,32 @@ pub fn w4a16_fits(tys: &[SiteTy], k: usize) -> bool {
         || (k.is_multiple_of(256) && tys.iter().all(|t| *t == SiteTy::Q4K))
 }
 
+/// Whether [`narrow_on`] runs the resident weight `name`: a Q8_0 site over rows of a multiple
+/// of 128 values. A name `w` does not hold is a named error.
+pub fn narrow_fits(w: &Weights, name: &str) -> Result<bool, GpuError> {
+    let weight = w.resident("site::narrow_fits", name)?;
+    Ok(matches!(weight, DevWeight::Q8_0 { .. }) && weight.k().is_multiple_of(128))
+}
+
+/// `y = W · x` for the resident weight `name` over the `m` (1..=16) BF16 columns `xb` (`x`'s
+/// values packed two a word, `Elem::enqueue_to_bf16_pairs`), token-major, on the BF16 tensor
+/// cores with a row's values split over eight warps: Q8_0 `q8_0_w8a16`. A served arm of the f32
+/// gemv: its products are rounded to BF16, and a column's bits are the same at every `m`, so a
+/// step and a verify that both run it agree bit for bit. A site [`narrow_fits`] does not hold is
+/// refused by name.
+pub fn narrow_on(
+    gpu: &Gpu,
+    stream: &cuda_core::CudaStream,
+    (w, name): (&Weights, &str),
+    xb: &DeviceBuffer<f32>,
+    m: usize,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::narrow";
+    gpu.q8f32()
+        .enqueue_q8_0_w8a16(stream, q8_0_planes(w, WHAT, name)?, xb, m, y)
+}
+
 /// The BF16 columns [`w4a16_on`] and [`w4a16_quad_on`] read: `out` holds `x`'s first `n` values as
 /// BF16 pairs in f32 storage (`Nvfp4Kernels::enqueue_bf16_pairs`); a value that is not finite
 /// raises the F32 product fault into `fault`.
@@ -2443,6 +2469,19 @@ fn copies_form(gpu: &Gpu, w: &DevWeight, form: MmaForm) -> bool {
         _ => false,
     };
     gpu.q8f32().dense_mma && reads
+}
+
+/// The tile a ubatch's site of the resident weight `w` runs on, as the load's
+/// line names it: an FP8 weight's `w8a8` where its input holds the MXFP8 form
+/// (`held`, [`copies_form`]) and `bf16` where the tile converts the f32 rows, at
+/// half that rate; another type has one tile.
+pub(crate) fn tile_name(gpu: &Gpu, w: &DevWeight, held: &[MmaForm]) -> &'static str {
+    let fp8 = matches!(w, DevWeight::Mxfp8 { .. } | DevWeight::Fp8B128 { .. });
+    match fp8 {
+        true if held.contains(&MmaForm::Mxfp8) && copies_form(gpu, w, MmaForm::Mxfp8) => "w8a8",
+        true if gpu.q8f32().dense_mma => "bf16",
+        _ => "own",
+    }
 }
 
 /// Whether a site of one of the resident weights `names` copies `form`

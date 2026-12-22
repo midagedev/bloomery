@@ -62,12 +62,13 @@
 
 use super::body::ATTN_SCALE_256;
 use super::card38::{CARD_LAUNCHES, Card38, TIER_CARD_LAUNCHES};
+use super::narrow_tap::NarrowTaps38;
 use super::plan38::{
     GDN_GATE, GdnPlan, Geo38, HcSite, Layer38, Mixer38, PlePlan, QsaPlan, geo, head_site,
 };
 use super::router::gated;
 use super::scratch::{Append256, Io, cells_view};
-use super::scratch38::{Arena38, Store38, Taps38};
+use super::scratch38::{Arena38, Packed38, Store38, Taps38};
 use super::tier38::{STAGE_TIER, TierSide38};
 use crate::DeviceBufferRaw;
 use crate::card_slots::CardSlotKernels;
@@ -80,6 +81,7 @@ use crate::graph::{Forked, StagedRows};
 use crate::hc_gated::{
     Before, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels, MixArgs, SiteWeights, Streams,
 };
+use crate::hc_narrow::HcNarrowKernels;
 use crate::head::{Head, HeadLaunches};
 use crate::host::handoff::{Handoff, HandoffKernels, Places};
 use crate::host::run::HostRun;
@@ -106,6 +108,7 @@ use crate::{Branch, Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::dflash2::FeatureTap;
 use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
+use std::cell::RefCell;
 use std::ops::Range;
 
 /// What the walks' errors name.
@@ -142,7 +145,9 @@ pub(super) const HEAD_MIX_LAUNCHES: usize = 3;
 // A layer's launches past those the constants count are its by-name
 // projections' ([`Layer38::by_extra`]): the quantization of each K-quant
 // site's input rows, and past one row the token-major copy of a row-major
-// type's result ([`site::by_name_extra`], from the resident types).
+// type's result ([`site::by_name_extra`], from the resident types); and on
+// the narrow arm the packing of the rows its sites read
+// ([`Layer38::narrow_packs`]); a mix is as many launches on either.
 
 /// The captured decode step's launches for `plans` with `card`'s card
 /// experts and `tier`'s tier layers (module doc).
@@ -151,8 +156,9 @@ pub(super) fn step_launches(
     card: &Card38,
     tier: Option<&TierSide38>,
     head: HeadLaunches,
+    narrow: bool,
 ) -> usize {
-    walk_launches(plans, card, tier, 1, head)
+    walk_launches(plans, card, tier, 1, head, narrow)
 }
 
 /// The captured verify's launches for `plans` with `card`'s card experts and
@@ -166,8 +172,9 @@ pub(super) fn verify_launches(
     tier: Option<&TierSide38>,
     m: usize,
     head: HeadLaunches,
+    narrow: bool,
 ) -> usize {
-    walk_launches(plans, card, tier, m, head)
+    walk_launches(plans, card, tier, m, head, narrow)
 }
 
 /// Layer `l`'s card leg retains its down rows for the join instead of
@@ -183,6 +190,7 @@ fn walk_launches(
     tier: Option<&TierSide38>,
     m: usize,
     head: HeadLaunches,
+    narrow: bool,
 ) -> usize {
     1 + plans
         .iter()
@@ -200,6 +208,7 @@ fn walk_launches(
             MIX_LAUNCHES
                 + mixer
                 + p.by_extra(m)
+                + if narrow { p.narrow_packs() } else { 0 }
                 + ffn
                 + p.ple.as_ref().map_or(0, |_| PLE_LAUNCHES)
                 + match (card.has(l), joins_rows(card, tier, l)) {
@@ -219,6 +228,8 @@ pub(super) struct Kernels38 {
     /// The card slots' places and sum.
     pub(super) slots: CardSlotKernels,
     pub(super) hc: HcGatedKernels,
+    /// The mix's narrow arm ([`crate::hc_narrow`]).
+    pub(super) hcn: HcNarrowKernels,
     pub(super) ple: PleKernels,
     /// The PLE table's row decode.
     pub(super) rows: RowKernels,
@@ -251,6 +262,7 @@ impl Kernels38 {
             q38: Q38Kernels::load(ctx)?,
             slots: CardSlotKernels::load(ctx)?,
             hc: HcGatedKernels::load(ctx)?,
+            hcn: HcNarrowKernels::load(ctx)?,
             ple: PleKernels::load(ctx)?,
             rows: RowKernels::load(ctx)?,
             qsa: QsaKernels::load(ctx)?,
@@ -266,6 +278,37 @@ impl Kernels38 {
             mtp: MtpKernels::load(ctx)?,
             by: by_name.then(|| ByNameKernels::load(gpu)).transpose()?,
         })
+    }
+}
+
+/// The rows a dense site reads: the f32 ones, and their BF16 pairs where the
+/// walk packed them ([`Ctx38::pack`]).
+#[derive(Clone, Copy)]
+pub(super) struct Rows38<'r> {
+    x: &'r DeviceBuffer<f32>,
+    xb: Option<&'r DeviceBuffer<f32>>,
+    tap: Option<&'r RefCell<NarrowTaps38>>,
+}
+
+impl<'r> From<&'r DeviceBuffer<f32>> for Rows38<'r> {
+    fn from(x: &'r DeviceBuffer<f32>) -> Rows38<'r> {
+        Rows38 {
+            x,
+            xb: None,
+            tap: None,
+        }
+    }
+}
+
+impl Packed38 {
+    /// `x` with the pairs [`Ctx38::mixed_rows`] left for the block's sites,
+    /// under the same `want`.
+    fn of<'r>(&'r self, x: &'r DeviceBuffer<f32>, want: bool) -> Rows38<'r> {
+        Rows38 {
+            x,
+            xb: (self.on && want).then_some(&self.xb),
+            tap: self.tap.as_ref(),
+        }
     }
 }
 
@@ -308,7 +351,9 @@ impl Ctx38<'_> {
 
     /// `out = W · x` for the dense weight `name` over `m` columns, token-major:
     /// the common dense site at the type of its resident form, by name
-    /// ([`ByName::gemv_on`]; `plan38::plans` checks it is one). `bn` holds the
+    /// ([`ByName::gemv_on`]; `plan38::plans` checks it is one), or on the
+    /// tensor cores over the rows' BF16 pairs where `x` has them and the site
+    /// runs there ([`site::narrow_on`]). `bn` holds the
     /// forms of the stream the projection runs on, `sink` the layer's.
     #[allow(
         clippy::too_many_arguments,
@@ -318,12 +363,49 @@ impl Ctx38<'_> {
         &self,
         bn: &mut ByName,
         name: &str,
-        x: &DeviceBuffer<f32>,
+        x: Rows38<'_>,
         m: usize,
         sink: FaultSink,
         out: Out<'_>,
     ) -> Result<(), GpuError> {
         self.project_on(self.gpu.stream(), bn, name, x, m, sink, out)
+    }
+
+    /// The last mix's rows `x` for the sites that read them: with their pairs
+    /// where the mix wrote them ([`Packed38::held`]), else [`Ctx38::pack`]ed.
+    fn mixed_rows<'r>(
+        &self,
+        stream: &CudaStream,
+        (p, want): (&'r mut Packed38, bool),
+        x: &'r DeviceBuffer<f32>,
+        m: usize,
+        sink: FaultSink,
+    ) -> Result<Rows38<'r>, GpuError> {
+        if p.on && want && p.held {
+            return Ok(p.of(x, want));
+        }
+        self.pack(stream, (p, want), x, (m, self.geo.hidden), sink)
+    }
+
+    /// `x`'s first `m` rows of `n` values as BF16 pairs into `p`, on `stream`,
+    /// when the arena runs the narrow arm and `want` says a site reads them:
+    /// the rows with their pairs, else the f32 rows alone.
+    fn pack<'r>(
+        &self,
+        stream: &CudaStream,
+        (p, want): (&'r mut Packed38, bool),
+        x: &'r DeviceBuffer<f32>,
+        (m, n): (usize, usize),
+        sink: FaultSink,
+    ) -> Result<Rows38<'r>, GpuError> {
+        if !(p.on && want) {
+            return Ok(Rows38::from(x));
+        }
+        p.held = false;
+        self.gpu
+            .elem()
+            .enqueue_to_bf16_pairs(stream, x, m * n, sink, &mut p.xb)?;
+        Ok(p.of(x, want))
     }
 
     /// [`Ctx38::project`] on `stream`, which the caller orders before the
@@ -337,11 +419,27 @@ impl Ctx38<'_> {
         stream: &CudaStream,
         bn: &mut ByName,
         name: &str,
-        x: &DeviceBuffer<f32>,
+        Rows38 { x, xb, tap }: Rows38<'_>,
         m: usize,
         sink: FaultSink,
         out: Out<'_>,
     ) -> Result<(), GpuError> {
+        if let Some(xb) = xb
+            && site::narrow_fits(self.w, name)?
+        {
+            let Out { y, at, stride } = out;
+            if (at, stride) != (0, 0) {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("{name}: the narrow arm writes whole rows, not a part at {at}"),
+                ));
+            }
+            site::narrow_on(self.gpu, stream, (self.w, name), xb, m, y)?;
+            return match tap {
+                Some(t) => t.borrow_mut().record(stream, name, (x, xb), m, y),
+                None => Ok(()),
+            };
+        }
         bn.gemv_on(
             self.gpu,
             stream,
@@ -355,7 +453,8 @@ impl Ctx38<'_> {
     }
 
     /// The mix of `site` over `m` columns of `res`, after `before`, into
-    /// `mixed`.
+    /// `mixed`; on `packed`'s narrow arm, at a site it runs, on the tensor
+    /// cores ([`crate::hc_narrow`]), the mixed rows' pairs left in `packed`.
     #[allow(
         clippy::too_many_arguments,
         reason = "one site's streams, rule, width, sink and two outputs (rust-quality R8)"
@@ -368,6 +467,7 @@ impl Ctx38<'_> {
         m: usize,
         fault: FaultSink,
         scratch: &mut HcScratch,
+        packed: Option<&mut Packed38>,
         mixed: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let w = self.w;
@@ -375,24 +475,34 @@ impl Ctx38<'_> {
             Some(n) => Some(f32_tensor(w, n)?),
             None => None,
         };
-        self.k.hc.enqueue_mix(
-            self.gpu.stream(),
-            MixArgs {
-                res,
-                before,
-                w: SiteWeights {
-                    gamma: f32_gain(w, &site.norm)?,
-                    down: HcMatrix::of(w, WHAT, &site.down)?,
-                    up: HcMatrix::of(w, WHAT, &site.up)?,
-                    inject,
-                },
-                eps: self.eps,
-                m,
-                fault,
-                scratch,
-                mixed,
+        let (down, up) = (
+            HcMatrix::of(w, WHAT, &site.down)?,
+            HcMatrix::of(w, WHAT, &site.up)?,
+        );
+        let narrow = HcNarrowKernels::serves(scratch.geometry(), down, up);
+        let args = MixArgs {
+            res,
+            before,
+            w: SiteWeights {
+                gamma: f32_gain(w, &site.norm)?,
+                down,
+                up,
+                inject,
             },
-        )
+            eps: self.eps,
+            m,
+            fault,
+            scratch,
+            mixed,
+        };
+        let stream = self.gpu.stream();
+        if let Some(p) = packed {
+            p.held = p.on && narrow;
+            if p.held {
+                return self.k.hcn.enqueue_mix(stream, args, &mut p.hc, &mut p.xb);
+            }
+        }
+        self.k.hc.enqueue_mix(stream, args)
     }
 }
 
@@ -600,6 +710,7 @@ impl Parts38<'_> {
                 m,
                 sink,
                 &mut s.hc,
+                Some(&mut s.packed),
                 &mut s.mixed,
             )?;
         } else if let Some(pp) = &p.ple {
@@ -621,11 +732,18 @@ impl Parts38<'_> {
             }
             let w = c.w;
             let pl = &mut s.ple;
-            c.project(&mut s.by, &pp.key, &pl.e, m, sink, Out::whole(&mut pl.key))?;
+            c.project(
+                &mut s.by,
+                &pp.key,
+                (&pl.e).into(),
+                m,
+                sink,
+                Out::whole(&mut pl.key),
+            )?;
             c.project(
                 &mut s.by,
                 &pp.value,
-                &pl.e,
+                (&pl.e).into(),
                 m,
                 sink,
                 Out::whole(&mut pl.value),
@@ -659,6 +777,7 @@ impl Parts38<'_> {
                 m,
                 sink,
                 &mut s.hc,
+                Some(&mut s.packed),
                 &mut s.mixed,
             )?;
         } else {
@@ -669,6 +788,7 @@ impl Parts38<'_> {
                 m,
                 sink,
                 &mut s.hc,
+                Some(&mut s.packed),
                 &mut s.mixed,
             )?;
             tap(&mut self.taps, &s.res[self.cur], l - 1, gpu)?;
@@ -714,6 +834,7 @@ impl Parts38<'_> {
             self.m,
             sink,
             &mut s.hc,
+            Some(&mut s.packed),
             x,
         )
     }
@@ -727,14 +848,15 @@ impl Parts38<'_> {
         let stream = self.c.gpu.stream();
         let s = &mut *self.s;
         let x = x.unwrap_or(&s.ffn_x);
-        self.c.k.router.enqueue_fused(
-            stream,
-            gated::RouterWeight::of(self.c.w, WHAT, &p.ffn.router)?,
-            x,
-            self.m,
-            sink,
-            &mut s.route,
-        )?;
+        let w = gated::RouterWeight::of(self.c.w, WHAT, &p.ffn.router)?;
+        // The pairs of the block's own mix, whose rows `x` are.
+        if s.packed.held {
+            let (xb, k) = (&s.packed.xb, &self.c.k.router);
+            k.enqueue_pairs(stream, w, xb, self.m, sink, &mut s.route)?;
+        } else {
+            let k = &self.c.k.router;
+            k.enqueue_fused(stream, w, x, self.m, sink, &mut s.route)?;
+        }
         if let Some(t) = self.taps.as_deref_mut() {
             let missing = || GpuError::state(WHAT, "a route tap for every layer");
             t.logits
@@ -764,20 +886,23 @@ impl Parts38<'_> {
         let x = x.unwrap_or(&s.ffn_x);
         let bn = if forked { &mut s.by_fork } else { &mut s.by };
         let f = &p.ffn;
+        let pairs = s.packed.on && f.narrow.out;
+        let x = c.mixed_rows(stream, (&mut s.packed, f.narrow.input), x, m, sink)?;
         c.project_on(stream, bn, &f.gate_sh, x, m, sink, Out::whole(&mut s.sh_g))?;
         c.project_on(stream, bn, &f.up_sh, x, m, sink, Out::whole(&mut s.sh_u))?;
-        c.gpu
-            .elem()
-            .enqueue_swiglu(stream, &s.sh_g, &s.sh_u, c.geo.ff * m, &mut s.sh_h)?;
-        c.project_on(
-            stream,
-            bn,
-            &f.down_sh,
-            &s.sh_h,
-            m,
-            sink,
-            Out::whole(&mut s.sh_y),
-        )
+        let (gu, n, elem) = ((&s.sh_g, &s.sh_u), c.geo.ff * m, c.gpu.elem());
+        let h = if pairs {
+            elem.enqueue_swiglu_bf16_pairs(stream, gu, n, sink, &mut s.sh_h)?;
+            Rows38 {
+                x: &s.sh_h,
+                xb: Some(&s.sh_h),
+                tap: s.packed.tap.as_ref(),
+            }
+        } else {
+            elem.enqueue_swiglu(stream, gu.0, gu.1, n, &mut s.sh_h)?;
+            Rows38::from(&s.sh_h)
+        };
+        c.project_on(stream, bn, &f.down_sh, h, m, sink, Out::whole(&mut s.sh_y))
     }
 
     /// Layer `l`'s shadow over `x` (`None`: the arena's `ffn_x`): the shared
@@ -984,6 +1109,7 @@ impl Parts38<'_> {
             self.m,
             fault,
             &mut s.hc,
+            Some(&mut s.packed),
             out,
         )?;
         let last = self.plans.len().saturating_sub(1);
@@ -1213,15 +1339,17 @@ fn gdn_in<'b>(
         gdn: g,
         by,
         by_fork,
+        packed,
         ..
     } = s;
+    let mixed = c.mixed_rows(c.gpu.stream(), (packed, gp.narrow.input), mixed, m, sink)?;
     c.project(by, &gp.qkv, mixed, m, sink, Out::whole(&mut g.x))?;
     let fork = branch.fork()?;
-    if m == 1 {
-        c.project(by, &gp.beta_alpha, mixed, 1, sink, Out::whole(&mut g.ba))?;
+    if m == 1 || mixed.xb.is_some() {
+        c.project(by, &gp.beta_alpha, mixed, m, sink, Out::whole(&mut g.ba))?;
     } else {
         let g32 = Some(&c.k.g32);
-        site::resident_gemv_cols(c.gpu, g32, (c.w, &gp.beta_alpha), mixed, m, &mut g.ba)?;
+        site::resident_gemv_cols(c.gpu, g32, (c.w, &gp.beta_alpha), mixed.x, m, &mut g.ba)?;
     }
     c.project_on(
         fork.stream(),
@@ -1329,6 +1457,7 @@ fn gdn_out(
         attn,
         y,
         by,
+        packed,
         ..
     } = s;
     c.k.linear.norm_gate.enqueue_norm_gate(
@@ -1346,14 +1475,16 @@ fn gdn_out(
         },
     )?;
     debug_assert_eq!(nv * linear::HEAD, c.geo.attn());
-    c.project(by, &gp.ssm_out, &*attn, m, sink, Out::whole(y))
+    let dims = (m, c.geo.attn());
+    let attn = c.pack(stream, (packed, gp.narrow.out), attn, dims, sink)?;
+    c.project(by, &gp.ssm_out, attn, m, sink, Out::whole(y))
 }
 
 /// The rows a selecting layer's indexer keys of one sequence read and
 /// write: the mix, the raw keys' projection, each row's position and live
 /// key count.
 struct KeysIo<'b> {
-    x: &'b DeviceBuffer<f32>,
+    x: Rows38<'b>,
     kr: &'b mut DeviceBuffer<f32>,
     pos: &'b DeviceBuffer<u32>,
     n_keys: &'b DeviceBuffer<u32>,
@@ -1406,10 +1537,11 @@ fn qsa(
                     pos,
                     n_keys,
                     by,
+                    packed,
                     ..
                 } = &mut *s;
                 let keys = KeysIo {
-                    x: mixed,
+                    x: packed.of(mixed, qp.narrow.input),
                     kr: &mut qa.kr,
                     pos,
                     n_keys,
@@ -1458,8 +1590,16 @@ fn qsa(
         }
         Seqs38::Slots(seqs) => qsa_slots(c, qp, fork, seqs, s, (l, m), sink)?,
     }
-    let Arena38 { attn, y, by, .. } = s;
-    c.project(by, &qp.out, &*attn, m, sink, Out::whole(y))
+    let Arena38 {
+        attn,
+        y,
+        by,
+        packed,
+        ..
+    } = s;
+    let dims = (m, c.geo.attn());
+    let attn = c.pack(c.gpu.stream(), (packed, qp.narrow.out), attn, dims, sink)?;
+    c.project(by, &qp.out, attn, m, sink, Out::whole(y))
 }
 
 /// [`qsa`]'s launches bound to the sequences of a pass of several, `fork`
@@ -1499,8 +1639,10 @@ fn qsa_slots(
             pos,
             n_keys,
             by,
+            packed,
             ..
         } = &mut *s;
+        let mixed = packed.of(mixed, qp.narrow.input);
         c.project(by, &qp.idx_k, mixed, m, sink, Out::whole(&mut qa.kr))?;
         let k = &c.k.qsa;
         k.enqueue_pool_seqs(
@@ -1630,8 +1772,10 @@ fn qsa_qkv<'b>(
         qsa: qa,
         by,
         by_fork,
+        packed,
         ..
     } = s;
+    let mixed = c.mixed_rows(c.gpu.stream(), (packed, qp.narrow.input), mixed, m, sink)?;
     let fork = branch.fork()?;
     c.project(by, &qp.k, mixed, m, sink, Out::whole(&mut qa.k))?;
     c.project(by, &qp.v, mixed, m, sink, Out::whole(&mut qa.v))?;
@@ -1698,8 +1842,13 @@ fn qsa_query(
     (m, sink): (usize, FaultSink),
 ) -> Result<(), GpuError> {
     let Arena38 {
-        mixed, qsa: qa, by, ..
+        mixed,
+        qsa: qa,
+        by,
+        packed,
+        ..
     } = s;
+    let mixed = packed.of(mixed, qp.narrow.input);
     c.project(by, &qp.idx_q, mixed, m, sink, Out::whole(&mut qa.qi))
 }
 

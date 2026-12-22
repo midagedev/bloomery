@@ -15,6 +15,9 @@ use crate::route_core::{sigmoid, take};
 use crate::route_softmax::{FUSED_WARPS, MAX_TOKENS};
 use crate::store_cols;
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
+use cuda_device::convert::cvt_bf16x2_f32;
+use cuda_device::vector::{F32x4, U32x4};
+use cuda_device::wmma::mma_m16n8k16_f32_bf16;
 use cuda_device::{DisjointSlice, thread, threadfence, warp};
 
 /// `(v, i)` becomes the running best `(bv, bi)` when it beats it under
@@ -530,6 +533,187 @@ unsafe fn gated_mma_fused_body<const PER_LANE: usize>(
     }
 }
 
+/// The rows of a joined router weight as the tensor cores read them: eight
+/// words of BF16 pairs, sixteen values in order.
+trait PairRows: Copy {
+    /// Values `at .. at + 16`.
+    ///
+    /// # Safety
+    /// They are the weight's, and `at` a multiple of 16.
+    unsafe fn sixteen(self, at: usize) -> [[u32; 4]; 2];
+}
+
+/// An F32 weight's vectors, each value rounded to BF16 as it is read.
+#[derive(Clone, Copy)]
+struct F32Vecs<'a>(&'a [F32x4]);
+
+impl PairRows for F32Vecs<'_> {
+    #[inline(always)]
+    unsafe fn sixteen(self, at: usize) -> [[u32; 4]; 2] {
+        // SAFETY: vectors at/4 .. at/4 + 4 hold values at .. at + 16, the
+        // weight's (this fn's contract).
+        let [a, b, c, d] = unsafe {
+            [
+                self.0.get_unchecked(at / 4).0,
+                self.0.get_unchecked(at / 4 + 1).0,
+                self.0.get_unchecked(at / 4 + 2).0,
+                self.0.get_unchecked(at / 4 + 3).0,
+            ]
+        };
+        let pair = cvt_bf16x2_f32;
+        [
+            [
+                pair(a[0], a[1]),
+                pair(a[2], a[3]),
+                pair(b[0], b[1]),
+                pair(b[2], b[3]),
+            ],
+            [
+                pair(c[0], c[1]),
+                pair(c[2], c[3]),
+                pair(d[0], d[1]),
+                pair(d[2], d[3]),
+            ],
+        ]
+    }
+}
+
+/// A BF16 weight's words, two values each, as vectors.
+#[derive(Clone, Copy)]
+struct Bf16Vecs<'a>(&'a [U32x4]);
+
+impl PairRows for Bf16Vecs<'_> {
+    #[inline(always)]
+    unsafe fn sixteen(self, at: usize) -> [[u32; 4]; 2] {
+        // SAFETY: vectors at/8, at/8 + 1 hold values at .. at + 16, the
+        // weight's (this fn's contract).
+        unsafe {
+            [
+                self.0.get_unchecked(at / 8).0,
+                self.0.get_unchecked(at / 8 + 1).0,
+            ]
+        }
+    }
+}
+
+/// The gated router over pre-packed BF16 activation pairs on the tensor
+/// cores: block `b` computes rows `16·b ..` of `n + 1 = 32 · PER_LANE + 1`,
+/// its eight warps each an eighth of the `k` values, their partial sums added
+/// in warp order into `logits[c·(n + 1) + r]`, then [`publish_route_gated`].
+/// A logit is the tensor core's sum of products rounded to BF16, so a token's
+/// are the same bits at every token count.
+///
+/// # Safety
+///
+/// Every thread of the block calls it, converged; the grid is `⌈(n + 1) /
+/// 16⌉` blocks of [`FUSED_THREADS`](crate::route_softmax::FUSED_THREADS);
+/// `last` and `p` are 1 and `MAX_TOKENS · n` entries of the block's shared
+/// memory that nothing else touches; `1 <= m <= MAX_TOKENS`, `1 <= used <=
+/// 32`, `k` a positive multiple of 512; `w` holds `(n + 1)·k` values and `xv`
+/// `m·k / 8` vectors of pairs; the outputs sized as [`publish_route_gated`]
+/// takes them for `m` tokens, and `done[0]` zero before the launch.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
+)]
+#[inline(always)]
+unsafe fn gated_pairs_body<const PER_LANE: usize, const LOOK: usize, W: PairRows>(
+    w: W,
+    xv: &[U32x4],
+    (k, m, used): (usize, usize, usize),
+    last: *mut u32,
+    p: *mut f32,
+    logits: &mut DisjointSlice<f32>,
+    probs: &mut DisjointSlice<f32>,
+    ids: &mut DisjointSlice<u32>,
+    weights: &mut DisjointSlice<f32>,
+    done: &mut DisjointSlice<u32>,
+    fault: FaultSink,
+) {
+    const { assert!(MAX_TOKENS == 8 && FUSED_WARPS == 8 && NARROW_ROWS == 16) };
+    const { assert!(FUSED_WARPS * 128 <= MAX_TOKENS * 32 * PER_LANE) };
+    let rows = 32 * PER_LANE + 1;
+    let row0 = thread::blockIdx_x() as usize * NARROW_ROWS;
+    let tid = thread::threadIdx_x() as usize;
+    let (wi, lane) = (tid / 32, tid % 32);
+    let (g, t) = (lane >> 2, lane & 3);
+    // The last block's rows past the weight's re-read its last row.
+    let (ra, rb) = ((row0 + g).min(rows - 1), (row0 + g + 8).min(rows - 1));
+    let col = if g < m { g } else { 0 };
+    let mut acc = [0.0f32; 4];
+    let span = k / FUSED_WARPS;
+    let mut at = wi * span + 16 * t;
+    let end = (wi + 1) * span;
+    while at < end {
+        // LOOK steps' loads before the first of their products, so the warp
+        // waits for memory once; a step past the warp's last re-reads the
+        // first and multiplies nothing.
+        let (mut a, mut b) = ([[[0u32; 4]; 2]; LOOK], [[[0u32; 4]; 2]; LOOK]);
+        let mut x = [[[0u32; 4]; 2]; LOOK];
+        for l in 0..LOOK {
+            thread::__unroll_config::<0>();
+            let al = if at + 64 * l < end { at + 64 * l } else { at };
+            // SAFETY: al + 16 <= k: ra, rb rows of w and col a column of xv, at
+            // a multiple of 16.
+            unsafe {
+                a[l] = w.sixteen(ra * k + al);
+                b[l] = w.sixteen(rb * k + al);
+                x[l] = [
+                    xv.get_unchecked((col * k + al) / 8).0,
+                    xv.get_unchecked((col * k + al) / 8 + 1).0,
+                ];
+            }
+        }
+        for l in 0..LOOK {
+            thread::__unroll_config::<0>();
+            if l == 0 || at + 64 * l < end {
+                macro_rules! prod {
+                    ($j:literal) => {{
+                        let wl = [a[l][0][$j], b[l][0][$j], a[l][1][$j], b[l][1][$j]];
+                        // SAFETY: every lane of the warp executes this MMA with
+                        // its matched weight and activation fragments.
+                        acc = unsafe { mma_m16n8k16_f32_bf16(acc, wl, [x[l][0][$j], x[l][1][$j]]) };
+                    }};
+                }
+                prod!(0);
+                prod!(1);
+                prod!(2);
+                prod!(3);
+            }
+        }
+        at += 64 * LOOK;
+    }
+    // SAFETY: warp wi's lane owns four of its own 128 slots, below MAX_TOKENS
+    // · n (the const assert).
+    unsafe {
+        let s = p.add(wi * 128 + lane * 4);
+        *s = acc[0];
+        *s.add(1) = acc[1];
+        *s.add(2) = acc[2];
+        *s.add(3) = acc[3];
+    }
+    thread::sync_threads();
+    if tid < 128 {
+        let (fg, ft, i) = ((tid >> 4) & 7, (tid >> 2) & 3, tid & 3);
+        let (r, c) = (row0 + fg + 8 * (i >> 1), 2 * ft + (i & 1));
+        if r < rows && c < m {
+            let mut v = 0.0f32;
+            for q in 0..FUSED_WARPS {
+                thread::__unroll_config::<0>();
+                // SAFETY: slot tid of warp q, written before the barrier.
+                v += unsafe { *p.add(q * 128 + tid) };
+            }
+            // SAFETY: c < m and r < rows: inside logits, this thread's alone.
+            unsafe { *logits.get_unchecked_mut(c * rows + r) = v };
+        }
+    }
+    // SAFETY: publish_route_gated's first barrier follows every read of `p`
+    // above; the rest is this fn's contract for m tokens.
+    unsafe {
+        publish_route_gated::<PER_LANE>(m, used, last, p, logits, probs, ids, weights, done, fault);
+    }
+}
+
 /// The routing of `n_tok` tokens from their logits (`n_tok · (n + 1)`, as
 /// [`f32_tile_body`](crate::gemm::f32_tile_body) writes them at `n + 1`
 /// rows): warp `w` of block `b` routes token `FUSED_WARPS·b + w` with
@@ -621,9 +805,12 @@ unsafe fn gated_route_body<const PER_LANE: usize>(
 /// logits raises [`FaultSite::Router`], gets NaN probabilities and NaN
 /// weights in all `k + 1` slots, and keeps its ids.
 pub mod gated {
-    use super::{gated_fused_body, gated_mma_fused_body, gated_route_body, publish_route_gated};
+    use super::{
+        Bf16Vecs, F32Vecs, gated_fused_body, gated_mma_fused_body, gated_pairs_body,
+        gated_route_body, publish_route_gated,
+    };
     use crate::elem::RMS_WARPS;
-    use crate::fault::FaultSink;
+    use crate::fault::{FaultSink, FaultSite};
     use crate::gemm::{
         Bf16Rows, F32_TILE_LINE, F32Cols, F32Rows, F32T_THREADS_U32, MMA_THREADS, NARROW_ROWS,
         NARROW_WORDS, STAGE_FLOATS, STAGES, bf16_mma_body, f32_tile_body, mma_launch, tile_launch,
@@ -636,7 +823,7 @@ pub mod gated {
     use crate::weights::{DevWeight, Weights};
     use crate::{GpuError, launch_u32};
     use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
-    use cuda_device::vector::U32x4;
+    use cuda_device::vector::{F32x4, U32x4, as_vectors};
     use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract};
     use cuda_host::cuda_module;
     use model::arch::models::shape::{self, RouterBody, RouterInst, rules};
@@ -1333,6 +1520,272 @@ pub mod gated {
                     &mut probs,
                     &mut ids,
                     &mut weights,
+                    fault,
+                );
+            }
+        }
+
+        /// The narrow instance over pre-packed activation pairs `xb`
+        /// ([`gated_pairs_body`]), an F32 joined weight rounded as it is read.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+        )]
+        #[kernel]
+        #[launch_bounds(256)]
+        #[launch_contract(
+            domain = 1,
+            block = (256, 1, 1),
+            requires = (
+                m_cols >= 1,
+                m_cols <= 8,
+                used >= 1,
+                used <= 32,
+                w.len() >= 257 * k,
+                2 * xb.len() >= m_cols * k,
+                logits.len() >= 257 * m_cols,
+                probs.len() >= 256 * m_cols,
+                ids.len() >= (used + 1) * m_cols,
+                weights.len() >= (used + 1) * m_cols,
+                done.len() >= 1
+            )
+        )]
+        pub fn qwen35moe_router_pairs(
+            w: &[f32],
+            xb: &[f32],
+            k: u32,
+            m_cols: u32,
+            used: u32,
+            mut logits: DisjointSlice<f32>,
+            mut probs: DisjointSlice<f32>,
+            mut ids: DisjointSlice<u32>,
+            mut weights: DisjointSlice<f32>,
+            mut done: DisjointSlice<u32>,
+            fault: FaultSink,
+        ) {
+            static mut P: SharedArray<f32, { MAX_TOKENS * EXPERTS }> = SharedArray::UNINIT;
+            static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+            // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
+            let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
+            let (Some(wv), Some(xv)) = (as_vectors::<F32x4>(w), as_vectors::<U32x4>(xw)) else {
+                fault.raise(FaultSite::Router);
+                return;
+            };
+            // SAFETY: P and LAST are this block's own shared allocations,
+            // touched by nothing else; every thread arrives converged on
+            // ⌈ROWS / 16⌉ blocks of 256; the launch contract and the
+            // launcher's checks are the body's.
+            unsafe {
+                gated_pairs_body::<PER_LANE, 4, _>(
+                    F32Vecs(wv),
+                    xv,
+                    (k as usize, m_cols as usize, used as usize),
+                    SharedArray::as_raw_mut_ptr(&raw mut LAST),
+                    SharedArray::as_raw_mut_ptr(&raw mut P),
+                    &mut logits,
+                    &mut probs,
+                    &mut ids,
+                    &mut weights,
+                    &mut done,
+                    fault,
+                );
+            }
+        }
+
+        /// `qwen35moe_router_pairs` over a BF16 joined weight's words.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+        )]
+        #[kernel]
+        #[launch_bounds(256)]
+        #[launch_contract(
+            domain = 1,
+            block = (256, 1, 1),
+            requires = (
+                m_cols >= 1,
+                m_cols <= 8,
+                used >= 1,
+                used <= 32,
+                2 * w.len() >= 257 * k,
+                2 * xb.len() >= m_cols * k,
+                logits.len() >= 257 * m_cols,
+                probs.len() >= 256 * m_cols,
+                ids.len() >= (used + 1) * m_cols,
+                weights.len() >= (used + 1) * m_cols,
+                done.len() >= 1
+            )
+        )]
+        pub fn qwen35moe_router_pairs_bf16(
+            w: &[u32],
+            xb: &[f32],
+            k: u32,
+            m_cols: u32,
+            used: u32,
+            mut logits: DisjointSlice<f32>,
+            mut probs: DisjointSlice<f32>,
+            mut ids: DisjointSlice<u32>,
+            mut weights: DisjointSlice<f32>,
+            mut done: DisjointSlice<u32>,
+            fault: FaultSink,
+        ) {
+            static mut P: SharedArray<f32, { MAX_TOKENS * EXPERTS }> = SharedArray::UNINIT;
+            static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+            // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
+            let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
+            let (Some(wv), Some(xv)) = (as_vectors::<U32x4>(w), as_vectors::<U32x4>(xw)) else {
+                fault.raise(FaultSite::Router);
+                return;
+            };
+            // SAFETY: P and LAST are this block's own shared allocations,
+            // touched by nothing else; every thread arrives converged on
+            // ⌈ROWS / 16⌉ blocks of 256; the launch contract and the
+            // launcher's checks are the body's.
+            unsafe {
+                gated_pairs_body::<PER_LANE, 4, _>(
+                    Bf16Vecs(wv),
+                    xv,
+                    (k as usize, m_cols as usize, used as usize),
+                    SharedArray::as_raw_mut_ptr(&raw mut LAST),
+                    SharedArray::as_raw_mut_ptr(&raw mut P),
+                    &mut logits,
+                    &mut probs,
+                    &mut ids,
+                    &mut weights,
+                    &mut done,
+                    fault,
+                );
+            }
+        }
+
+        /// The wide instance over pre-packed activation pairs `xb`
+        /// ([`gated_pairs_body`]), an F32 joined weight rounded as it is read.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+        )]
+        #[kernel]
+        #[launch_bounds(256)]
+        #[launch_contract(
+            domain = 1,
+            block = (256, 1, 1),
+            requires = (
+                m_cols >= 1,
+                m_cols <= 8,
+                used >= 1,
+                used <= 32,
+                w.len() >= 513 * k,
+                2 * xb.len() >= m_cols * k,
+                logits.len() >= 513 * m_cols,
+                probs.len() >= 512 * m_cols,
+                ids.len() >= (used + 1) * m_cols,
+                weights.len() >= (used + 1) * m_cols,
+                done.len() >= 1
+            )
+        )]
+        pub fn qwen35moe_router_pairs_512(
+            w: &[f32],
+            xb: &[f32],
+            k: u32,
+            m_cols: u32,
+            used: u32,
+            mut logits: DisjointSlice<f32>,
+            mut probs: DisjointSlice<f32>,
+            mut ids: DisjointSlice<u32>,
+            mut weights: DisjointSlice<f32>,
+            mut done: DisjointSlice<u32>,
+            fault: FaultSink,
+        ) {
+            static mut P: SharedArray<f32, { MAX_TOKENS * EXPERTS_WIDE }> = SharedArray::UNINIT;
+            static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+            // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
+            let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
+            let (Some(wv), Some(xv)) = (as_vectors::<F32x4>(w), as_vectors::<U32x4>(xw)) else {
+                fault.raise(FaultSite::Router);
+                return;
+            };
+            // SAFETY: P and LAST are this block's own shared allocations,
+            // touched by nothing else; every thread arrives converged on
+            // ⌈ROWS_WIDE / 16⌉ blocks of 256; the launch contract and the
+            // launcher's checks are the body's.
+            unsafe {
+                gated_pairs_body::<PER_LANE_WIDE, 4, _>(
+                    F32Vecs(wv),
+                    xv,
+                    (k as usize, m_cols as usize, used as usize),
+                    SharedArray::as_raw_mut_ptr(&raw mut LAST),
+                    SharedArray::as_raw_mut_ptr(&raw mut P),
+                    &mut logits,
+                    &mut probs,
+                    &mut ids,
+                    &mut weights,
+                    &mut done,
+                    fault,
+                );
+            }
+        }
+
+        /// `qwen35moe_router_pairs_512` over a BF16 joined weight's words.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+        )]
+        #[kernel]
+        #[launch_bounds(256)]
+        #[launch_contract(
+            domain = 1,
+            block = (256, 1, 1),
+            requires = (
+                m_cols >= 1,
+                m_cols <= 8,
+                used >= 1,
+                used <= 32,
+                2 * w.len() >= 513 * k,
+                2 * xb.len() >= m_cols * k,
+                logits.len() >= 513 * m_cols,
+                probs.len() >= 512 * m_cols,
+                ids.len() >= (used + 1) * m_cols,
+                weights.len() >= (used + 1) * m_cols,
+                done.len() >= 1
+            )
+        )]
+        pub fn qwen35moe_router_pairs_512_bf16(
+            w: &[u32],
+            xb: &[f32],
+            k: u32,
+            m_cols: u32,
+            used: u32,
+            mut logits: DisjointSlice<f32>,
+            mut probs: DisjointSlice<f32>,
+            mut ids: DisjointSlice<u32>,
+            mut weights: DisjointSlice<f32>,
+            mut done: DisjointSlice<u32>,
+            fault: FaultSink,
+        ) {
+            static mut P: SharedArray<f32, { MAX_TOKENS * EXPERTS_WIDE }> = SharedArray::UNINIT;
+            static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+            // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
+            let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
+            let (Some(wv), Some(xv)) = (as_vectors::<U32x4>(w), as_vectors::<U32x4>(xw)) else {
+                fault.raise(FaultSite::Router);
+                return;
+            };
+            // SAFETY: P and LAST are this block's own shared allocations,
+            // touched by nothing else; every thread arrives converged on
+            // ⌈ROWS_WIDE / 16⌉ blocks of 256; the launch contract and the
+            // launcher's checks are the body's.
+            unsafe {
+                gated_pairs_body::<PER_LANE_WIDE, 4, _>(
+                    Bf16Vecs(wv),
+                    xv,
+                    (k as usize, m_cols as usize, used as usize),
+                    SharedArray::as_raw_mut_ptr(&raw mut LAST),
+                    SharedArray::as_raw_mut_ptr(&raw mut P),
+                    &mut logits,
+                    &mut probs,
+                    &mut ids,
+                    &mut weights,
+                    &mut done,
                     fault,
                 );
             }
@@ -2119,6 +2572,119 @@ pub mod gated {
                 row_prefetch: crate::row_prefetch(ctx)?,
                 mma: crate::dense_mma(ctx)?,
             })
+        }
+
+        /// [`RouterKernels::enqueue_fused`] over the tokens' activations as
+        /// BF16 pairs `xb`, on the tensor cores: the logits within rounding of
+        /// its, one token's bits the same at every `m`.
+        pub fn enqueue_pairs<'w>(
+            &self,
+            stream: &CudaStream,
+            w: impl Into<RouterWeight<'w>>,
+            xb: &DeviceBuffer<f32>,
+            m: usize,
+            fault: FaultSink,
+            out: &mut RouterOut,
+        ) -> Result<(), GpuError> {
+            let what = "qwen3moe::router::gated::enqueue_pairs";
+            let (width, used) = width(what, out)?;
+            let w = w.into();
+            let rows = out.dims().logits();
+            let k = router_width(what, w.shape(), rows, 512, usize::MAX)?;
+            if !(1..=MAX_TOKENS.min(out.tokens())).contains(&m) || 2 * xb.len() < m * k {
+                return Err(GpuError::shape(
+                    what,
+                    format!(
+                        "{m} tokens: one launch routes 1..={MAX_TOKENS}, into buffers for {}; {} \
+                         words of pairs for {m} x {k}",
+                        out.tokens(),
+                        xb.len()
+                    ),
+                ));
+            }
+            check_alignment::<U32x4, _>(what, "xb", xb)?;
+            let grid = launch_u32(what, "grid", rows.div_ceil(NARROW_ROWS))?;
+            let (k, m) = (launch_u32(what, "k", k)?, launch_u32(what, "m", m)?);
+            let cfg = LaunchConfig1D::new(grid, FUSED_THREADS_U32, 0);
+            match (width, w) {
+                (Width::Narrow, RouterWeight::F32(w)) => {
+                    check_alignment::<F32x4, _>(what, "router weight", w.buf())?;
+                    let prep = self.module.prepare_qwen35moe_router_pairs(cfg)?;
+                    self.module.qwen35moe_router_pairs(
+                        stream,
+                        &prep,
+                        w.buf(),
+                        xb,
+                        k,
+                        m,
+                        used,
+                        &mut out.logits,
+                        &mut out.probs,
+                        &mut out.ids,
+                        &mut out.weights,
+                        &mut out.done,
+                        fault,
+                    )?;
+                }
+                (Width::Narrow, RouterWeight::Bf16 { w }) => {
+                    check_alignment::<U32x4, _>(what, "router weight", w.buf())?;
+                    let prep = self.module.prepare_qwen35moe_router_pairs_bf16(cfg)?;
+                    self.module.qwen35moe_router_pairs_bf16(
+                        stream,
+                        &prep,
+                        w.buf(),
+                        xb,
+                        k,
+                        m,
+                        used,
+                        &mut out.logits,
+                        &mut out.probs,
+                        &mut out.ids,
+                        &mut out.weights,
+                        &mut out.done,
+                        fault,
+                    )?;
+                }
+                (Width::Wide, RouterWeight::F32(w)) => {
+                    check_alignment::<F32x4, _>(what, "router weight", w.buf())?;
+                    let prep = self.module.prepare_qwen35moe_router_pairs_512(cfg)?;
+                    self.module.qwen35moe_router_pairs_512(
+                        stream,
+                        &prep,
+                        w.buf(),
+                        xb,
+                        k,
+                        m,
+                        used,
+                        &mut out.logits,
+                        &mut out.probs,
+                        &mut out.ids,
+                        &mut out.weights,
+                        &mut out.done,
+                        fault,
+                    )?;
+                }
+                (Width::Wide, RouterWeight::Bf16 { w }) => {
+                    check_alignment::<U32x4, _>(what, "router weight", w.buf())?;
+                    let prep = self.module.prepare_qwen35moe_router_pairs_512_bf16(cfg)?;
+                    self.module.qwen35moe_router_pairs_512_bf16(
+                        stream,
+                        &prep,
+                        w.buf(),
+                        xb,
+                        k,
+                        m,
+                        used,
+                        &mut out.logits,
+                        &mut out.probs,
+                        &mut out.ids,
+                        &mut out.weights,
+                        &mut out.done,
+                        fault,
+                    )?;
+                }
+            }
+            Ok(())
         }
 
         /// Enqueue the router of `m` tokens, 1..=`MAX_TOKENS` and at most

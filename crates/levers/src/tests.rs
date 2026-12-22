@@ -603,6 +603,11 @@ fn accessors_read_their_rows() {
     assert!(!unset.mtp_windows());
     assert_eq!(unset.qwen38_experts(), "card");
     assert_eq!(unset.qwen38_experts_set(), None);
+    assert_eq!(unset.qwen38_narrow_set(), None);
+    // The BF16 arm unset: the measured trunk with a DFlash 2 draft, and no other load.
+    let bf16 = |trunk, draft| unset.qwen38_narrow_bf16(trunk, draft);
+    assert!(bf16(QWEN38_NARROW_MEASURED, true) && !bf16(QWEN38_NARROW_MEASURED, false));
+    assert!(!bf16((48, 2048), true) && !bf16((40, 4096), true));
     assert_eq!(unset.residency(), None);
     assert_eq!(unset.hoststream(), None);
     assert_eq!(unset.lane_prefetch(), LANE_PREFETCH_DEFAULT);
@@ -659,6 +664,7 @@ fn accessors_read_their_rows() {
             (R8, "off"),
             (RESIDENCY, "mid-p40-s1"),
             (QWEN38_EXPERTS, "card"),
+            (QWEN38_NARROW, "f32"),
             (HOSTSTREAM, "on"),
             (XSTREAM, "split"),
             (SPLIT_WALK, "off"),
@@ -734,6 +740,8 @@ fn accessors_read_their_rows() {
     }
     assert_eq!(set.gen_slots(), 2);
     assert!(set.prepare_q8());
+    assert_eq!(set.qwen38_narrow_set(), Some("f32"));
+    assert!(!set.qwen38_narrow_bf16(QWEN38_NARROW_MEASURED, true));
     assert!(!set.autotune());
     assert!(set.replay_poison());
     assert_eq!(set.ink2_loopcd().map(f32::to_bits), Some(0.2f32.to_bits()));
@@ -796,6 +804,7 @@ fn accessors_read_their_rows() {
             RESIDENCY,
             NODE_LEND,
             QWEN38_EXPERTS,
+            QWEN38_NARROW,
             HOSTSTREAM,
             XSTREAM,
             ELASTIC,

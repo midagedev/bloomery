@@ -35,10 +35,13 @@
 //! exactly one id a kept row from the sampler a plain run draws from, so a
 //! drafted and a plain run of one seed take the same ids where their rows are
 //! the same bits ([`Engine::advance_sampled`]), beside another busy slot's
-//! pass too ([`Engine::advance_slots`]). A verified row is; the prompt's last
-//! row is not on a seat whose drafted load runs that id as a step of its own
-//! and whose plain load reads it with the rest of the prompt (the DFlash 2
-//! draft of the Qwen3.8 seat), so those two loads can part, greedy ones too.
+//! pass too ([`Engine::advance_slots`]). A verified row is the same load's
+//! step's; between a drafting load and a plain one rows can differ, so the
+//! two can part, greedy ones too. Two cases, both on the Qwen3.8 seat: its
+//! DFlash 2 load runs the prompt's last id as a step of its own, where the
+//! plain load reads it with the rest of the prompt; and that
+//! load may run its short passes over BF16 rows where a plain one runs them
+//! over f32 rows (`BLOOMERY_QWEN38_NARROW`).
 //! The probabilities read the row and change nothing in it. The tests pin all the paths on the mocks, and that an
 //! asking run on the drafting mock passes as its quiet twin does.
 //!

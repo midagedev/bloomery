@@ -1,0 +1,13 @@
+# q4trace3: the drafted struct round and the plain step taken apart again, on build l9 and on both files (UD-Q4_K_XL, the NVFP4 folder), the card
+# free of another process (q4trace2's plan had 21 GB of another track beside it and put experts on the host). Before the few-row work a UD
+# verify of eight rows was 10,553 us of kernels: Q8_0 products 4,091, routed experts 2,785, the mix 1,488, router 573. The first, third and
+# fourth are now on tensor cores, the experts as they were.
+kind: profile
+question: which term of the eight-row verify is the largest now, and does it differ by file?
+term: the routed experts' share of one eight-row verify's kernel time, UD-Q4_K_XL, build l9, struct.ids, RTX 5090 600 W
+unit: %
+predict: 36..46
+condition: nsys with node-level graph tracing, one server and one request a run; the wide gaps are the tracer's; the card has no other compute process when the lease begins
+decide-in: the K-quant down products take sixteen rows a warp on the tensor cores next (UD), or their NVFP4 siblings if that file's share is as large
+decide-below: the round's rest is spread: go to the draft's own 1.1 ms (its Q8_0 products and its head) next
+decide-above: as inside, and read the experts' bytes against 1.70 TB/s with the union of the eight rows' picks before a kernel is written

@@ -1,0 +1,15 @@
+# q4narrow: the Q8_0 dense sites of Qwen4-35B-A3B's short walks (step, verify) on the BF16 tensor cores (`site::narrow_on`, one packed row set
+# a block) against the f32 gemvs. In the traced 8-row verify (8,855 us) the Q8_0 products hold 3,254 us of the critical path: 40 x 24 us for
+# q.k.v (17.8 MB, 11 us at 1.6 TB/s), 100 x 14.4 us for 512-row products of 1.1 MB, 80 x 11.6 us for 2,048 rows: one warp walks a whole row,
+# so the small ones wait on latency and not on bytes. Eight warps a row leave 2 steps each: 12 / 4..6 / 6..7 us, less 160 us of packing,
+# -1.5..-2.1 ms of a 10.44 ms round [derived], so struct 691 -> 805..870. The one-row step has the same shape: 100 x 5.1 + 80 x 4.2 + 60 x 6.3 us.
+kind: baseline
+question: how much of a verify and of a step do the small Q8_0 products' latencies cost?
+term: tok/s @ struct.ids, temperature 0, BLOOMERY_DRAFT=dspark, UD-Q4_K_XL, BLOOMERY_QWEN38_NARROW=bf16 (this build named it _DENSE), second of two repetitions, RTX 5090 600 W
+unit: tok/s
+predict: 780..890
+condition: one lease, both arms on one binary, no other compute process on the card; the first repetition of a server is cold and left out
+reason: a third of the verify is products of 1 MB whose time is one warp's walk
+decide-in: keep the arm as the default, then take the hyper-connection read and the router the same way
+decide-below: trace the verify again and read which product did not fall
+decide-above: keep the arm, and price the K-quant experts' products the same way

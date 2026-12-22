@@ -166,6 +166,13 @@
 //!   pooled keys)
 //!   and [`KP_STEPS`] steps' ids and logits are bit for bit the same, and
 //!   the unbroken run's.
+//! - (nw) the narrow arm (`GpuModel::set_narrow`): its node counts from the
+//!   header ([`Narrow`]); each of its launches the f64 product of the BF16 operands it read,
+//!   within its F32 sums ([`narrow38::launches_hold`]), which tells a defect from rounding; its
+//!   graph steps, eager steps, passes and verifies one program's bits; its steps within
+//!   [`narrow_band`] of the f32 arm's and not its bits; turned off, the f32 arm's bits again.
+//! - (nwk) the narrow arm on the card plan, after (k): a verify of eight rows and one pass
+//!   of two slots' four rows each, bit for bit the steps' ([`narrow_card`]).
 //! - (o) one owner of the position: after the prefix, a graph step, an eager
 //!   pass of three rows and a graph verify of two rows (kept whole), each
 //!   with a failure planted before its launch (`Body38::plant_before_launch`)
@@ -360,6 +367,10 @@ mod e2e;
 mod gate_card;
 
 #[cfg(feature = "gpu")]
+#[path = "shared/narrow38.rs"]
+mod narrow38;
+
+#[cfg(feature = "gpu")]
 #[path = "shared/q38_arch.rs"]
 mod q38_arch;
 
@@ -380,8 +391,9 @@ mod gate {
         argmax, first_flip_layers, flips_report, ik_last, layer_rels, layer_table, on_path,
         print_layers, rel, same_bits, second, set_open, tap, tap_at, tie_numbers, worst_off_path,
     };
+    use crate::narrow38::{self, Narrow};
     use crate::q38_oracle::{FLIP_ERR_CAP, FREE_BAND, IkRoute, route_flips};
-    use crate::qwen38_open::{Open38, Opened38, PlanFacts};
+    use crate::qwen38_open::{Open38, Opened38, PlanFacts, Planned38};
 
     use bloomery_gpu::arch::qwen3moe::{
         Body38, LayerKind38, Prompt38, Qwen38Model, RouteTap, Seq38, SplitWalk, Store38Host,
@@ -402,7 +414,7 @@ mod gate {
     use bloomery_gpu_gates::flip::{self, Flip};
     use bloomery_gpu_gates::nodes::count_kinds;
     use bloomery_gpu_gates::q38_fixture::{Shape, key_ring_live};
-    use bloomery_gpu_gates::rounding::q8_32_rel;
+    use bloomery_gpu_gates::rounding::{U_BF16, q8_32_rel};
     use bloomery_gpu_gates::slots_gate::{self, Derived, Launches, PassAdapter, SlotsAdapter};
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{
@@ -580,6 +592,7 @@ mod gate {
         host: HostCfg,
         plan_levers: PlanLevers,
         shape: Shape,
+        narrow: Narrow,
         n_expert: usize,
     }
 
@@ -655,6 +668,7 @@ mod gate {
         let file = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let inputs = PlanInputs::describe(&file)?;
         let shape = crate::q38_arch::shape_of(&inputs.spec, &file)?;
+        let narrow = Narrow::of(&shape, &file);
         // The load reserves its stores' page rounding out of the card budget
         // (`Open38::plan`); the header's budget was planned without it.
         let page = bloomery_gpu_gates::generate::stage_page(card()?)?;
@@ -667,6 +681,7 @@ mod gate {
             host: levers.host(),
             plan_levers,
             shape,
+            narrow,
             n_expert,
         };
         if CFG.set(cfg).is_err() {
@@ -865,10 +880,19 @@ mod gate {
         kv: (KvQ8, KvHost),
     ) -> Result<Opened38, GateError> {
         let (kv, kv_host) = kv;
-        open_ctx(experts, slots, CTX, ub, room, (kv, kv_host))
+        open_ctx(
+            experts,
+            slots,
+            CTX,
+            ub,
+            room,
+            (kv, kv_host),
+            Planned38::open,
+        )
     }
 
-    /// [`open_at`] at a slot context of `ctx` rows.
+    /// [`open_at`] at a slot context of `ctx` rows, loaded by `load`: [`Planned38::open`], or
+    /// [`Planned38::open_dflash2`] for a verify of a DFlash 2 window's rows.
     fn open_ctx(
         experts: Experts,
         slots: usize,
@@ -876,6 +900,7 @@ mod gate {
         ub: usize,
         room: Option<u64>,
         kv: (KvQ8, KvHost),
+        load: fn(Planned38<'static>) -> Result<Opened38, GateError>,
     ) -> Result<Opened38, GateError> {
         let (kv, kv_host) = kv;
         let file = open_split()?;
@@ -912,7 +937,7 @@ mod gate {
             p.row_reserve_bytes,
             cfg().plan_levers.card_budget_bytes
         );
-        let mut o = planned.open()?;
+        let mut o = load(planned)?;
         // Every clause walks its ubatches as one unit, the split walk's own
         // clauses ([`gemm_split`]) aside, which set it and set it back.
         o.model
@@ -941,7 +966,7 @@ mod gate {
 
     // ------------------------------------------------------ (s) structure
 
-    fn structure(m: &mut Qwen38Model) -> Result<bool, GateError> {
+    fn structure(m: &mut Qwen38Model, want_nodes: usize) -> Result<bool, GateError> {
         let nodes = m.capture_step()?;
         let body = m.body("structure")?;
         let kinds = body.kinds();
@@ -962,7 +987,7 @@ mod gate {
         let memcpy = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_MEMCPY;
         let ([k, b, c], other) = count_kinds(&m.step_graph_nodes()?, [kernel, memop, memcpy]);
         let arrivals = shape().arrivals();
-        let (want_nodes, want_memops) = (nodes_decode(), memops() + arrivals);
+        let want_memops = memops() + arrivals;
         let pass = nodes == want_nodes
             && counted == want_nodes
             && memops_counted == want_memops
@@ -2250,6 +2275,216 @@ mod gate {
         ok &= verify_deep(m)?;
         ok &= verify_refusals(m, toks, rows)?;
         Ok(ok)
+    }
+
+    // ------------------------------------------------ (nw) the narrow arm
+
+    /// [derived] Layer `l`'s band between the narrow arm and the f32 arm of a
+    /// file whose mixes stay on f32 rows. `u` = [`U_BF16`]`/√7` is the RMS of
+    /// a BF16 rounding over an octave, relative to the value.
+    ///
+    /// - A tensor-core product rounds its activation and its weight, `2u²` an
+    ///   output (relative variance), one value's roundings independent of the
+    ///   next's. A mixer's output takes five of them: v, q, k, the gate
+    ///   (through the SiLU, slope [`SILU_WHITE`] at most) and the output
+    ///   projection's own.
+    /// - It rounds each block's scale as well. That is one draw a block, and
+    ///   a tensor of one scale takes it as a gain of up to [`U_BF16`] on every
+    ///   output, which no sum averages out: a block's gains add linearly. The
+    ///   mixer's are v's (the RMS norm behind it takes it out but for its
+    ///   epsilon, and position 0's rows are near that), the gate's (slope
+    ///   [`SILU_GAIN`] at most) and the output's; the shared expert's are its
+    ///   gate's, up's and down's; the next mix's norm takes them out of what
+    ///   its block reads.
+    /// - The routed experts read their rows as q8 of 32 values on either arm.
+    ///   A distance `e` moves a code across its boundary with probability
+    ///   `|Δ|/step`, by a whole step: variance `E|Δ|·step`, far above `e²`
+    ///   for a small `e` ([`requant`]). They read the feed-forward row, then
+    ///   the SwiGLU's, whose gate and up each pass the row's distance on:
+    ///   `180u²`. The shared expert, narrow over the pairs of the same row,
+    ///   comes to `27u²`, so the routed sum's is the block's bound at any
+    ///   share of it.
+    ///
+    /// Layers add independently, `√(l + 1)`, as [`gemm_band`]'s and
+    /// [`card_band`]'s do: 2.34e-2 at layer 0. The band holds the walk's sum;
+    /// what one launch may owe is [`narrow38::launches_hold`]'s.
+    fn narrow_band(l: usize) -> f64 {
+        let u2 = U_BF16 * U_BF16 / 7.0;
+        let white = SILU_WHITE * SILU_WHITE;
+        let row = 2.0 * u2 * (3.0 + white + 1.0);
+        let h = (white + 1.0) * (row + requant(row));
+        let gains = (1.0 + SILU_GAIN + 1.0) * U_BF16;
+        ((l + 1) as f64 * (h + requant(h) + gains * gains)).sqrt()
+    }
+
+    /// The largest factor by which a SiLU passes on a relative error of a
+    /// gaussian input, over the input's scale: errors independent from value
+    /// to value (`σ√E[silu'²]/√E[silu²]`), and one gain on every value
+    /// (`√E[(x·silu')²]/√E[silu²]`). [derived: the two integrals, their
+    /// maxima at a scale of 1.5 and 1]
+    const SILU_WHITE: f64 = 1.033;
+    const SILU_GAIN: f64 = 1.206;
+
+    /// The variance a q8 activation of 32 values adds where its input moved by
+    /// the relative variance `e2`: `E|Δ|·step` over gaussian rows, `E|Δ|` =
+    /// √(2/π)·√e2 and the step the block's largest magnitude over 127, 2.347
+    /// of its RMS in the mean of 32 values.
+    fn requant(e2: f64) -> f64 {
+        (2.0 / std::f64::consts::PI * e2).sqrt() * 2.347 / 127.0
+    }
+
+    /// (nw): with the narrow arm on, the step's and the verifies' node counts
+    /// are the header's with the arm's packings, and the step's narrow launches
+    /// the header's; every narrow launch of the batch set's steps is the f64
+    /// product of its own BF16 operands ([`narrow38::launches_hold`]); eager
+    /// steps are the graph steps' and a pass's bits, and a verify of 2, 3 and 4
+    /// rows the steps'; the steps lie within [`narrow_band`] of the f32 arm's
+    /// and are not its bits (the arm ran); off again, the steps are the f32
+    /// arm's bits.
+    fn narrow_arm(m: &mut Qwen38Model, toks: &[u32], wide: &Run) -> Result<bool, GateError> {
+        m.set_narrow(true)?;
+        let n = cfg().narrow;
+        println!("narrow arm: {} packings (from the header)", n.packs);
+        if n.mixes > 0 {
+            return Err(format!(
+                "the file holds {} narrow mixes, whose roundings narrow_band does not count \
+                 (gate_qwen4exp_narrow runs such a file)",
+                n.mixes
+            )
+            .into());
+        }
+        let mut ok = structure(m, n.nodes(nodes_decode()))?;
+        ok &= n.ran("step", &m.step_graph_nodes()?);
+        ok &= narrow_launches(m, toks)?;
+        let verify = (n.nodes(nodes_verify()), memops());
+        ok &= verify_structure::<2>(m, verify)?;
+        ok &= verify_structure::<3>(m, verify)?;
+        ok &= verify_structure::<4>(m, verify)?;
+        let (one, eager) = paths(m, toks)?;
+        ok &= one;
+        let (rows, next) = verify_rows(toks)?;
+        let refs = (1..=ROWS)
+            .map(|k| ref_run(m, Prefix::Steps(&toks[..PREFIX]), &[&rows[..k]], next))
+            .collect::<Result<Vec<_>, _>>()?;
+        ok &= verify_case::<2>(m, toks, rows, next, 2, &refs, n_layer())?;
+        ok &= verify_case::<3>(m, toks, rows, next, 3, &refs, n_layer())?;
+        ok &= verify_case::<4>(m, toks, rows, next, 2, &refs, n_layer())?;
+        ok &= verify_case::<4>(m, toks, rows, next, 4, &refs, n_layer())?;
+        ok &= runs_within((&eager, wide), ("narrow arm", "f32 arm"), narrow_band);
+        let ran = !same_bits(
+            eager.logits.last().ok_or("no logits")?,
+            wide.logits.last().ok_or("no logits")?,
+        );
+        m.set_narrow(false)?;
+        let back = run_steps(m, toks, StepMode::Eager, true)?;
+        let off = same_run("the f32 arm again", &back, wide, false);
+        println!(
+            "narrow arm: its last logits differ from the f32 arm's={ran}, off again the f32 arm's \
+             bits={off} {}",
+            verdict(ran && off)
+        );
+        Ok(ok && ran && off)
+    }
+
+    /// The narrow launches of each of `toks`' steps from [`fresh`], position 0
+    /// first: it has no history, so what is off there is off in the walk
+    /// itself. Position 0's are printed one by one.
+    fn narrow_launches(m: &mut Qwen38Model, toks: &[u32]) -> Result<bool, GateError> {
+        let file = open_split()?;
+        fresh(m)?;
+        m.set_mode(StepMode::Eager);
+        m.set_narrow_taps(true)?;
+        let mut ok = true;
+        for (t, &tok) in toks.iter().enumerate() {
+            m.step(&[tok])?;
+            let (gpu, _, b) = m.body_parts("narrow_launches")?;
+            let sites = b.narrow_taps(gpu)?;
+            let label = format!("position {t}");
+            ok &= narrow38::launches_hold(&file, (&label, &sites), t == 0)?;
+        }
+        m.set_narrow_taps(false)?;
+        m.set_mode(StepMode::Graph);
+        Ok(ok)
+    }
+
+    /// (nwk): the narrow arm on the card plan, where a drafting server runs it,
+    /// on a DFlash 2 server's load of two slots (its records hold a window's
+    /// rows, [`Planned38::open_dflash2`]). A verify of [`PASS_ROWS`] rows, a DFlash 2
+    /// window's, kept whole leaves every row's token and logits, every store
+    /// and the step after it bit for bit the steps' of those rows on the same
+    /// arm; one pass of the two slots' verify rows, half as many each after
+    /// different prefixes, each row's token and logits and each slot's next
+    /// step bit for bit the slot's own steps'. The steps are not the f32
+    /// arm's bits: the arm ran.
+    fn narrow_card(toks: &[u32]) -> Result<bool, GateError> {
+        const HALF: usize = PASS_ROWS / 2;
+        const WHAT: &str = "narrow_card";
+        let t = |i: usize| toks[i % toks.len()];
+        let ub = bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for(CTX)?;
+        let kv = (KvQ8::F16, KvHost::Off);
+        let load = Planned38::open_dflash2;
+        let mut m = open_ctx(Experts::Card, 2, CTX, ub, None, kv, load)?.model;
+        m.add_slots(2)?;
+        m.set_narrow(true)?;
+        m.select_slot(0)?;
+        let rows: [u32; PASS_ROWS] = std::array::from_fn(|i| t(PREFIX + i));
+        let next = t(PREFIX + PASS_ROWS);
+        let prefix = Prefix::Steps(&toks[..PREFIX]);
+        let want = ref_run(&mut m, prefix, &[&rows], next)?;
+        prefix.feed(&mut m)?;
+        let lane = m.body(WHAT)?.lane();
+        m.capture_rows::<PASS_ROWS>()?;
+        let (got, _) = verify::<PASS_ROWS>(&mut m, rows, PASS_ROWS, StepMode::Graph, Some(next))?;
+        let label = format!("narrow card T={PASS_ROWS}");
+        let mut ok = same_vrun(&label, &got, &want, PREFIX + PASS_ROWS, lane);
+
+        // The two slots: slot 1 stands one id further, on other rows.
+        let feeds = [&toks[..PREFIX], &toks[..=PREFIX]];
+        let of = |s: usize| -> [u32; HALF] { std::array::from_fn(|i| t(PREFIX + s + i)) };
+        let mut solo = Vec::new();
+        for (s, feed) in feeds.iter().enumerate() {
+            m.select_slot(s)?;
+            solo.push(ref_run(&mut m, Prefix::Steps(feed), &[&of(s)], next)?);
+        }
+        for (s, feed) in feeds.iter().enumerate() {
+            m.select_slot(s)?;
+            Prefix::Steps(feed).feed(&mut m)?;
+        }
+        let (a, b) = (of(0), of(1));
+        let out = m.verify_slots(&[(0, &a), (1, &b)])?;
+        let logits = m.slots_logits()?;
+        m.commit_slots(&[HALF, HALF])?;
+        for (s, want) in solo.iter().enumerate() {
+            let at = s * HALF..(s + 1) * HALF;
+            let ids = out.ids.get(at.clone()) == Some(&want.tokens[..]);
+            let bits = logits.get(at).is_some_and(|r| {
+                r.len() == HALF && r.iter().zip(&want.logits).all(|(x, y)| same_bits(x, y))
+            });
+            m.select_slot(s)?;
+            let after = match (next_step(&mut m, next), &want.next) {
+                (Ok((x, l)), Ok((y, k))) => x == *y && same_bits(&l, k),
+                _ => false,
+            };
+            println!(
+                "narrow card, one pass of two slots' {HALF} rows, slot {s}: ids={ids} \
+                 logits={bits} next step={after}, bit for bit its own steps' {}",
+                verdict(ids && bits && after)
+            );
+            ok &= ids && bits && after;
+        }
+
+        m.set_narrow(false)?;
+        m.select_slot(0)?;
+        let wide = ref_run(&mut m, prefix, &[&rows], next)?;
+        let ran = !same_bits(
+            want.logits.last().ok_or("no logits")?,
+            wide.logits.last().ok_or("no logits")?,
+        );
+        println!(
+            "narrow card: its last logits differ from the f32 arm's={ran} {}",
+            verdict(ran)
+        );
+        Ok(ok && ran)
     }
 
     /// The deep verify: D3K's first [`DEEP`] prefill ids by one ubatch, then a
@@ -3994,6 +4229,92 @@ mod gate {
         Ok(ok)
     }
 
+    /// Two runs of the same ids whose arms round otherwise, `got` and `want`,
+    /// named `who` and `than`: each flip of a layer's picks excused by the pair
+    /// rule under `band` ([`judge_flips`]); each layer output off every flip's
+    /// path within `band(l)`; each position's argmax the same or a named tie,
+    /// and its logits within the last layer's band.
+    fn runs_within(
+        (got, want): (&Run, &Run),
+        (who, than): (&str, &str),
+        band: fn(usize) -> f64,
+    ) -> bool {
+        let tally = judge_flips(who, &got.routes, &want.routes, None, band);
+        let mut ok = tally.ok() && got.routes.len() == want.routes.len();
+        println!(
+            "{who} vs {than}: {} flip(s) of the first's routing against the second's, {} \
+             allowed by the pair rule; {} first on their path, {} of them at a wide margin {}",
+            tally.flips.len(),
+            tally.flips.len() - tally.refused,
+            tally.first,
+            tally.wide,
+            verdict(tally.ok())
+        );
+        let row = STREAMS * HIDDEN;
+        let path = |l: usize, t: usize| {
+            tally
+                .flips
+                .iter()
+                .any(|(f, _, _)| f.layer <= l && f.token <= t)
+        };
+        let (mut held, mut past, mut worst) = (0usize, Vec::new(), 0.0f64);
+        for (t, (a, b)) in got.taps.iter().zip(&want.taps).enumerate() {
+            for l in 0..n_layer() {
+                let e = match (a.get(l * row..(l + 1) * row), b.get(l * row..(l + 1) * row)) {
+                    (Some(x), Some(y)) => rel(x, y),
+                    _ => f64::INFINITY,
+                };
+                if path(l, t) {
+                    continue;
+                }
+                held += 1;
+                worst = worst.max(e / band(l));
+                if e > band(l) {
+                    past.push((l, t, e));
+                }
+            }
+        }
+        let layers_ok = past.is_empty() && got.taps.len() == want.taps.len();
+        ok &= layers_ok;
+        println!(
+            "{who} vs {than}: {held} layer outputs off every flip's path, their worst distance \
+             {worst:.3} of the band (band(l)); past it {:?} {}",
+            &past[..past.len().min(8)],
+            verdict(layers_ok)
+        );
+        let last = band(n_layer() - 1);
+        let mut ties = 0usize;
+        for (t, (a, b)) in got.logits.iter().zip(&want.logits).enumerate() {
+            let (top, wants) = (argmax(a), argmax(b));
+            let runner = second(b, wants);
+            let margin = f64::from(b[wants as usize]) - f64::from(b[runner as usize]);
+            let dist = [wants, runner]
+                .iter()
+                .map(|&i| (f64::from(a[i as usize]) - f64::from(b[i as usize])).abs())
+                .fold(0.0, f64::max);
+            let tie = top != wants && top == runner && margin <= 2.0 * dist;
+            let d = rel(a, b);
+            let on = tally.on_path(t);
+            ties += usize::from(tie && !on);
+            let pos_ok = on || ((top == wants || tie) && d <= last);
+            ok &= pos_ok;
+            println!(
+                "{who} vs {than} position {t}: argmax {top}, want {wants} (its \
+                 runner-up {runner}, margin {margin:.4}, the runs' distance at the two \
+                 {dist:.4}{}), logits_rel {d:.3e} (band {last:.3e}){} {}",
+                if tie { ", a named tie" } else { "" },
+                if on {
+                    " on a flip's path (printed)"
+                } else {
+                    ""
+                },
+                verdict(pos_ok)
+            );
+        }
+        println!("{who} vs {than}: {ties} named tie(s)");
+        ok && got.logits.len() == want.logits.len()
+    }
+
     /// (k) (i): the batch set's tokens as eager steps under the card plan
     /// against the host plan's (`host`, the eager run of (p)): layer 0's
     /// routes bit for bit the host run's (its router reads what the same
@@ -4021,81 +4342,9 @@ mod gate {
              {first_same} {}",
             verdict(first_same)
         );
-        let tally = judge_flips("card", &card.routes, &host.routes, None, card_band);
-        let mut ok = first_same && tally.ok() && card.routes.len() == host.routes.len();
-        println!(
-            "card leg vs host: {} flip(s) of the card plan's routing against the host plan's, {} \
-             allowed by the pair rule; {} first on their path, {} of them at a wide margin {}",
-            tally.flips.len(),
-            tally.flips.len() - tally.refused,
-            tally.first,
-            tally.wide,
-            verdict(tally.ok())
-        );
-        let row = STREAMS * HIDDEN;
-        let path = |l: usize, t: usize| {
-            tally
-                .flips
-                .iter()
-                .any(|(f, _, _)| f.layer <= l && f.token <= t)
-        };
-        let (mut held, mut past, mut worst) = (0usize, Vec::new(), 0.0f64);
-        for (t, (a, b)) in card.taps.iter().zip(&host.taps).enumerate() {
-            for l in 0..n_layer() {
-                let e = match (a.get(l * row..(l + 1) * row), b.get(l * row..(l + 1) * row)) {
-                    (Some(x), Some(y)) => rel(x, y),
-                    _ => f64::INFINITY,
-                };
-                if path(l, t) {
-                    continue;
-                }
-                held += 1;
-                worst = worst.max(e / card_band(l));
-                if e > card_band(l) {
-                    past.push((l, t, e));
-                }
-            }
-        }
-        let layers_ok = past.is_empty() && card.taps.len() == host.taps.len();
-        ok &= layers_ok;
-        println!(
-            "card leg vs host: {held} layer outputs off every flip's path, their worst distance \
-             {worst:.3} of the band (card_band(l)); past it {:?} {}",
-            &past[..past.len().min(8)],
-            verdict(layers_ok)
-        );
-        let band = card_band(n_layer() - 1);
-        let mut ties = 0usize;
-        for (t, (a, b)) in card.logits.iter().zip(&host.logits).enumerate() {
-            let (top, want) = (argmax(a), argmax(b));
-            let runner = second(b, want);
-            let margin = f64::from(b[want as usize]) - f64::from(b[runner as usize]);
-            let dist = [want, runner]
-                .iter()
-                .map(|&i| (f64::from(a[i as usize]) - f64::from(b[i as usize])).abs())
-                .fold(0.0, f64::max);
-            let tie = top != want && top == runner && margin <= 2.0 * dist;
-            let d = rel(a, b);
-            let on = tally.on_path(t);
-            ties += usize::from(tie && !on);
-            let pos_ok = on || ((top == want || tie) && d <= band);
-            ok &= pos_ok;
-            println!(
-                "card leg vs host position {t}: argmax card={top} host={want} (the host's \
-                 runner-up {runner}, margin {margin:.4}, the runs' distance at the two \
-                 {dist:.4}{}), logits_rel {d:.3e} (band {band:.3e}){} {}",
-                if tie { ", a named tie" } else { "" },
-                if on {
-                    " on a flip's path (printed)"
-                } else {
-                    ""
-                },
-                verdict(pos_ok)
-            );
-        }
-        println!("card leg vs host: {ties} named tie(s)");
-        ok &= card.logits.len() == host.logits.len() && card.logits.len() == toks.len();
-        Ok(ok)
+        let ok = first_same && card.routes.len() == host.routes.len();
+        let within = runs_within((&card, host), ("card leg", "host"), card_band);
+        Ok(ok && within && card.logits.len() == toks.len())
     }
 
     /// (k) (ii): under the card plan the eager steps are the graph steps'
@@ -5161,7 +5410,8 @@ mod gate {
         let other: Vec<u32> = ids[n + 1..].to_vec();
         let last = ids[n];
         let ub = bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for(SHARE_CTX)?;
-        let mut m = open_ctx(experts, 3, SHARE_CTX, ub, None, (KvQ8::F16, KvHost::Off))?.model;
+        let kv = (KvQ8::F16, KvHost::Off);
+        let mut m = open_ctx(experts, 3, SHARE_CTX, ub, None, kv, Planned38::open)?.model;
         let (at, ask) = (u32::try_from(SHARE_AT)?, u32::try_from(SHARE_AT + 3)?);
         let cut = u32::try_from(SHARE_CUT)?;
         m.body_parts("(y) share")?.2.set_checkpoints(true);
@@ -6437,7 +6687,7 @@ mod gate {
         let mut ok = init()?;
         let mut m = open(Experts::Host)?;
         tier::sc("(s) structure: the header's layer kinds, store bytes and node counts")?;
-        ok &= structure(&mut m)?;
+        ok &= structure(&mut m, nodes_decode())?;
         let (man, _) = input_manifest(BATCH)?;
         let (_, toks, _) = man.step()?;
         let toks = toks.to_vec();
@@ -6487,6 +6737,8 @@ mod gate {
         ok &= step_fx(&mut m, fixture::D3K, FxFeed::PlantedUbatches, None)?;
         tier::sc("(v) the verify: rows = steps, commits, structure, refusals")?;
         ok &= verify_clause(&mut m, &toks)?;
+        tier::sc("(nw) the narrow arm: structure, rows = steps, its band of the f32 arm")?;
+        ok &= narrow_arm(&mut m, &toks, &eager)?;
         tier::sc("(o) one owner of the position")?;
         ok &= position_owner(&mut m, &toks)?;
         tier::sc("(kp) prefix restore = whole resume then rollback, a state from a save lane too")?;
@@ -6507,6 +6759,10 @@ mod gate {
         tier::sc("(k) the card leg: structure, places rule, vs the host plan, rows, ubatch walk")?;
         ok &= card_leg(&toks, &eager, &man)?;
         ok &= card_whole(&toks)?;
+        tier::sc(
+            "(nwk) the narrow arm on the card plan: a verify of eight rows, a pass of two slots",
+        )?;
+        ok &= narrow_card(&toks)?;
         println!("{}", tier::tally_line());
         tier::expect_fixture_oracle("gate_qwen4exp_e2e", FX_ORACLE)?;
         if ok { Ok(()) } else { Err(checks_failed()) }

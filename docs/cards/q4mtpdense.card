@@ -1,0 +1,12 @@
+# q4mtpdense: the four-row case of q4dense, and the served default between the two drafts. The f32 gemv reads the weights once a row, the BF16
+# arm once a walk: at four rows q4look's kernels put the dense sites' f32 cost at 1.9-2.2 times the BF16 one, 0.3-0.7 ms of a 6 ms round [derived].
+kind: ab
+question: does the MTP draft's round of up to four rows pay for the BF16 arm?
+term: tok/s @ conv.ids at temperature 0.6, seed 1, 1,200 ids, BLOOMERY_DRAFT=mtp, BLOOMERY_QWEN38_NARROW=bf16 (this build named it _DENSE) against f32, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+predict: 4..12
+rounds: 3
+condition: one server binary, one lease, three paired rounds of mtp f32, mtp bf16 and dflash2 bf16 on conv, struct (2,000 ids) and prose; the card is empty at the start; the first request of a server is cold and left out
+decide-in: bf16 for every load with a draft; the default between the drafts is read off this lease's conv and prose rows
+decide-below: f32 for an MTP load, bf16 for DSpark and DFlash 2 alone
+decide-above: as decide-in

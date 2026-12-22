@@ -7,6 +7,7 @@
 /// The levers the Qwen3.8 server acts on.
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::QWEN38_EXPERTS,
+    bloomery_levers::QWEN38_NARROW,
     bloomery_levers::QWEN3_KV,
     bloomery_levers::KV_FLOOR,
     bloomery_levers::KV_HOST,

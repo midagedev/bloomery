@@ -14,6 +14,7 @@
 //! ([`store_rule_bytes`]).
 
 use super::body38::WHAT_SHARE;
+use super::narrow_tap::NarrowTaps38;
 use super::plan38::{Geo38, Layer38, geo};
 use super::scratch::{
     Dims, IN_IDS, IN_POS0, Inbox, Io, KvPlanes, LANE, RecStore, param_view, put_input,
@@ -21,6 +22,7 @@ use super::scratch::{
 use crate::GpuError;
 use crate::flash_gqa::{listed_partials_ms_len, listed_partials_v_len_256};
 use crate::hc_gated::HcScratch;
+use crate::hc_narrow::HcPairs;
 use crate::kv_format::KvQ8;
 use crate::linear::{self, LinearShape};
 use crate::ple;
@@ -34,6 +36,7 @@ use cuda_core::{CudaStream, DeviceBuffer};
 use runtime::hc_gated::Geometry;
 use runtime::stores;
 use runtime::stores::Access;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// The most tokens an eager pass walks: the m-column kernels' width.
@@ -488,6 +491,34 @@ pub(super) struct Arena38 {
     /// ([`Branch`](crate::Branch)) and so share none of its.
     pub(super) by: ByName,
     pub(super) by_fork: ByName,
+    pub(super) packed: Packed38,
+}
+
+/// The narrow arm's rows: a block's input as BF16 pairs
+/// (`Elem::enqueue_to_bf16_pairs`), which its dense sites read on the tensor
+/// cores ([`crate::site::narrow_on`]) in place of the f32 rows. One buffer
+/// serves a layer's three inputs in turn: the mixer's, its output
+/// projection's after the mixer's forks joined, and the shared expert's.
+pub(super) struct Packed38 {
+    /// Whether the arena's walks pack at all; off, every site reads f32 rows.
+    pub(super) on: bool,
+    /// Whether `xb` holds the pairs of the last mix's rows, which its launch
+    /// wrote ([`crate::hc_narrow`]) and no later packing has replaced.
+    pub(super) held: bool,
+    pub(super) xb: DeviceBuffer<f32>,
+    /// The narrow mix's scratch.
+    pub(super) hc: HcPairs,
+    /// A gate's record of the narrow launches, when it armed one
+    /// (`GpuModel::<Body38>::set_narrow_taps`). In a cell because the sites
+    /// record while they share the arena's pairs.
+    pub(super) tap: Option<RefCell<NarrowTaps38>>,
+}
+
+impl Packed38 {
+    /// Device bytes.
+    pub(super) fn bytes(&self) -> usize {
+        self.xb.num_bytes() + self.hc.bytes()
+    }
 }
 
 /// The buffer of [`Arena38::res`] that holds a walk's last streams under
@@ -635,13 +666,21 @@ impl Arena38 {
             sh_y: f(h)?,
             by,
             by_fork,
+            packed: Packed38 {
+                on: false,
+                held: false,
+                xb: DeviceBuffer::zeroed(stream, parts * h.max(g.attn()) / 2)?,
+                hc: HcPairs::new(stream, geometry, parts)?,
+                tap: None,
+            },
         })
     }
 
-    /// Device bytes of the by-name projections' forms and staging, which the
-    /// plan's arena counts leave out ([`Arena38::bytes`]).
+    /// Device bytes of the by-name projections' forms and staging and of the
+    /// narrow arm's pairs, which the plan's arena counts leave out
+    /// ([`Arena38::bytes`]).
     pub(super) fn by_bytes(&self) -> usize {
-        self.by.bytes() + self.by_fork.bytes()
+        self.by.bytes() + self.by_fork.bytes() + self.packed.bytes()
     }
 
     /// Device bytes.
