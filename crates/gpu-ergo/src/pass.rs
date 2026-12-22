@@ -165,6 +165,7 @@ impl Geometry {
         let every = Forms {
             q128: true,
             q32: true,
+            fp4: false,
         };
         let attention = Head128Scratch {
             hidden: self.hidden as u64,

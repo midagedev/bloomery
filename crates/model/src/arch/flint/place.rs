@@ -582,14 +582,16 @@ mod planning_tests {
             mixed.input,
             Forms {
                 q128: true,
-                q32: true
+                q32: true,
+                fp4: false
             }
         );
         assert_eq!(
             mixed.output,
             Forms {
                 q128: true,
-                q32: false
+                q32: false,
+                fp4: false
             }
         );
         let rows = PROMPT_ROWS as u64;

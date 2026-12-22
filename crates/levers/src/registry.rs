@@ -76,6 +76,7 @@ pub const AUTOTUNE: &str = "BLOOMERY_AUTOTUNE";
 pub const INK2_DENSE: &str = "BLOOMERY_INK2_DENSE";
 pub const INK2_PASSES: &str = "BLOOMERY_INK2_PASSES";
 pub const INK2_PASS_ACT: &str = "BLOOMERY_INK2_PASS_ACT";
+pub const PROJ_ACT: &str = "BLOOMERY_PROJ_ACT";
 pub const REPLAY_POISON: &str = "BLOOMERY_REPLAY_POISON";
 pub const ROUTE_RESIDENT_BONUS: &str = "BLOOMERY_ROUTE_RESIDENT_BONUS";
 pub const ROUTE_TOPK: &str = "BLOOMERY_ROUTE_TOPK";
@@ -1931,6 +1932,34 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
                 setter: Setter {
                     file: "crates/gpu/src/arch/inkling2/body.rs",
                     item: "set_pass_act",
+                },
+            },
+        },
+    },
+    LeverSpec {
+        name: PROJ_ACT,
+        class: Class::A,
+        kind: Kind::Words(&["q8", "fp4"]),
+        default: Unset::Is("q8"),
+        doc: "The rows a prompt pass hands its NVFP4 attention projections (q, k, v, output gate and \
+              O of the 128-wide heads; the Glimmer seat reads it), on a build with the native FP4 \
+              product. `q8` (the default) keeps the rows in 8 bits on the integer product, W4A8; \
+              `fp4` quantizes them to FP4 (E2M1 codes, one UE4M3 scale a 16 values, taken from the \
+              rows themselves) for the card's FP4 tensor cores, W4A4, the form the dense block's \
+              GEMMs of the same pass already read. An accuracy lever: `fp4` is the faster path and \
+              rounds the rows more coarsely, so a prompt's first token and the K/V it leaves differ \
+              slightly from `q8`'s. Only units past the gemv's 8 rows read it; a decode step and a \
+              verify's rows run the same under both words. `fp4` stops the load by name where nothing \
+              could read it: projections that are not NVFP4 (a GGUF file), a build without the FP4 \
+              product, or `BLOOMERY_PREFILL=steps`. \
+              Changeable between calls of one loaded model through \
+              `bloomery_gpu_glimmer::set_attention_fp4`, the environment value the initial one.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Runtime {
+                setter: Setter {
+                    file: "crates/gpu-glimmer/src/body.rs",
+                    item: "set_attention_fp4",
                 },
             },
         },

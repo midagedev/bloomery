@@ -1415,6 +1415,15 @@ keeps the rows of the down GEMM in 8 bits and gives back part of the speed; `exa
 rows, the pass as it ran before FP4 rows. Only the prompt pass reads it: decode steps, a draft's verify rows and layers
 whose experts are not NVFP4 run the same under all three words. A word that is not one of them stops the start by name.
 
+**NVFP4 attention projections in the prompt pass: `BLOOMERY_PROJ_ACT`.** On Muse Glimmer 1.5's NVFP4 folder and a build
+for a card with FP4 tensor cores, `fp4` quantizes the rows that enter the query, key, value, output-gate and output
+projections of a prompt unit to FP4 and runs those products on the card's FP4 cores, as the dense block's products of the
+same unit already run. `q8` (the default) keeps those rows in 8 bits on the integer product. `fp4` is faster on a long
+prompt and rounds the rows more coarsely, so a prompt's first token and the cache it leaves differ slightly. Only prompt
+units of more than 8 rows read it: decode steps and a draft's verify rows run the same under both words. `fp4` stops the
+start by name where nothing could read it: a file whose attention projections are not NVFP4 (a GGUF), a build for a card
+without FP4 tensor cores, or `BLOOMERY_PREFILL=steps`. A word that is neither stops the start too.
+
 ## 8. Running it as a service
 
 ### 8.1 API keys and binding

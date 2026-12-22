@@ -196,6 +196,7 @@ pub fn attention_bytes(
     let v_act = Forms {
         q128: true,
         q32: false,
+        fp4: false,
     }
     .bytes(q_rows, latent);
     row_values

@@ -816,6 +816,7 @@ fn accessors_read_their_rows() {
             INK2_PASSES,
             METAL_MX8,
             INK2_PASS_ACT,
+            PROJ_ACT,
             INK2_LOOPCD,
             INK2_LOOPCD_REF,
             RECALL_WIDE,
@@ -868,6 +869,26 @@ fn ink2_pass_act_takes_its_three_words_and_refuses_the_rest() {
         let text = e.to_string();
         assert!(
             text.contains(INK2_PASS_ACT) && text.contains("one of full, gate-up, exact"),
+            "{text}"
+        );
+    }
+}
+
+/// `BLOOMERY_PROJ_ACT` is `q8` unset, takes `fp4`, and refuses any other word by name with the
+/// words the row takes.
+#[test]
+fn proj_act_takes_its_two_words_and_refuses_the_rest() {
+    let fp4 = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.proj_act_fp4());
+    assert!(!fp4(&[]).unwrap());
+    assert!(!fp4(&[(PROJ_ACT, "q8")]).unwrap());
+    assert!(fp4(&[(PROJ_ACT, "fp4")]).unwrap());
+    for bad in ["FP4", "a4", "full", "1", ""] {
+        let Err(e) = fp4(&[(PROJ_ACT, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(PROJ_ACT) && text.contains("one of q8, fp4"),
             "{text}"
         );
     }

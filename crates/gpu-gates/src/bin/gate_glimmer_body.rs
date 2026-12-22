@@ -62,6 +62,14 @@
 //!   folder's NVFP4 sites on a native FP4 build): held to the oracle within [`SERVED_TAP_BAND`] and [`SERVED_LOGITS_BAND`],
 //!   and to the steps within [`SERVED_BAND`] with every row of the last layer's output moved; where the arm is not taken
 //!   (the GGUF cut's Q4_K at a verify's width), to the steps bit for bit. The argmax agreement with the steps is printed.
+//! - `taps_<set>_pass_served`, `logits_<set>_pass_served`, `served_pass_is_steps_<set>`: the prompt as the seat serves it, whole
+//!   units with `set_rows_exact` off and the attention projections on FP4 rows (`BLOOMERY_PROJ_ACT=fp4`), then the tail by
+//!   steps: a unit past a verify's rows runs every site on the native FP4 product; held to the oracle and to the steps in the
+//!   served rows' bands. `pass_served_arms_<set>` counts the projections' product at enqueue.
+//! - `taps_<set>_pass_served_q8`, `logits_<set>_pass_served_q8`, `served_pass_q8_is_steps_<set>`, `pass_served_q8_arms_<set>`: the
+//!   same walk as a load serves it with the lever unset: the attention projections on 8-bit rows, none on the FP4 product, the
+//!   dense block on its wide arm; the same bands.
+//! - `gguf_fp4_refused`: `set_attention_fp4(true)` on the GGUF cut, whose Q4_K projections have no FP4 rows, is refused by name.
 //! - `graph_is_eager`: the captured step (the graph the seat and the timed row replay, taps off) from position 0 over set a's ids,
 //!   each position's logits row against the eager walk's within [`WALK_BAND`], the graph's node count printed.
 //! - `graph_census`: that graph's launches counted by entry against what the description's tensor types give a one-row step:
@@ -156,8 +164,8 @@ mod gate {
     use bloomery_gpu_glimmer::{
         GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, Tap, TapKind, VERIFY_ROWS, attach_pass,
         attention_narrow_held, attention_take_arm_sites, pass_take_arm_sites, pass_take_ffn_w4a16,
-        prefill_inputs, prompt, prompt_steps, rows_wide, set_attention_narrow, set_rows_exact,
-        set_taps, take_taps,
+        prefill_inputs, prompt, prompt_steps, rows_wide, set_attention_fp4, set_attention_narrow,
+        set_rows_exact, set_taps, take_taps,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -276,6 +284,10 @@ mod gate {
     /// clause red with the twin's green; the arm never taken leaves the rows the steps' bit for bit, which the clause
     /// refuses. A load whose sites' GEMM is not the native FP4 product (the GGUF cut's Q4_K) takes the gemv at a
     /// verify's rows, and its served rows are held to the steps bit for bit.
+    ///
+    /// The whole-unit passes share the bands of the served rows. [measured 2026-12-22, `pass_served_q8`'s walk] against the
+    /// steps 8.423e-2 (a), 8.348e-2 (b), 9.462e-2 (c), 1.270e-1 (d), 2.472e-2 (e); against the oracle at most 1.250e-1 at a tap
+    /// (d) and 6.004e-2 at the logits (c).
     const SERVED_BAND: f64 = 1.8e-1;
 
     /// The served rows' tap distance from the oracle (folder). PIN(2026-12-19): [measured] worst 8.216e-2 (a), 8.881e-2 (b),
@@ -997,6 +1009,16 @@ mod gate {
             )
             .into());
         }
+        // A request for FP4 rows no projection of the file has: refused by name, never the q8 walk under fp4's word.
+        let refused = set_attention_fp4(g, true).err().map(|e| e.to_string());
+        check(
+            ok,
+            "gguf_fp4_refused",
+            refused.as_deref().unwrap_or("fp4 was taken"),
+            refused
+                .as_ref()
+                .is_some_and(|e| e.contains("BLOOMERY_PROJ_ACT=fp4")),
+        );
         for set in lcpp_sets::SETS {
             let dir = data_dir().join(set);
             LCPP.check_set(&dir)?;
@@ -1255,23 +1277,30 @@ mod gate {
             // derivation covers), the two wide-arm walks within the original ones, `pass_wide` to `steps_wide` bit for bit,
             // `steps` to `steps_wide` within NARROW_BAND, `rows` to `steps` bit for bit.
             // A sixth, `rows_served`: `rows` as served (`set_rows_exact` off), held to the oracle by its own bands and to the
-            // steps ([`served_clause`]).
+            // steps ([`served_clause`]). A seventh, `pass_served`: `pass_seat` as served, the prompt a user's request runs: its
+            // units past a verify's rows take the native FP4 products at every site (`BLOOMERY_PROJ_ACT=fp4`). An eighth,
+            // `pass_served_q8`: the same with the lever unset, the projections on the integer product, what a load runs by default.
             let mut walks = Vec::new();
             let mut arms = Vec::new();
             let mut unit_arms = Vec::new();
             let mut ffn_runs = Vec::new();
             let mut served_wide = false;
-            for (walk, narrow, exact) in [
-                (Walk::Steps, true, true),
-                (Walk::Steps, false, true),
-                (Walk::Pass, true, true),
-                (Walk::Pass, false, true),
-                (Walk::Rows, true, true),
-                (Walk::Rows, true, false),
+            for (walk, narrow, exact, fp4) in [
+                (Walk::Steps, true, true, false),
+                (Walk::Steps, false, true, false),
+                (Walk::Pass, true, true, false),
+                (Walk::Pass, false, true, false),
+                (Walk::Rows, true, true, false),
+                (Walk::Rows, true, false, false),
+                (Walk::Pass, true, false, true),
+                (Walk::Pass, true, false, false),
             ] {
                 m.set_mode(StepMode::Eager);
                 set_attention_narrow(&mut m, narrow)?;
                 set_rows_exact(&mut m, exact)?;
+                // A build without the product holds no FP4 rows and refuses them: the walk is then the q8 one, and the arms
+                // clause below asks for no FP4 launch there and for every one elsewhere.
+                set_attention_fp4(&mut m, fp4 && bloomery_gpu::NATIVE_FP4)?;
                 attention_take_arm_sites(&mut m)?;
                 pass_take_arm_sites(&mut m)?;
                 pass_take_ffn_w4a16(&mut m)?;
@@ -1296,6 +1325,8 @@ mod gate {
                 }
                 let word = match (walk, narrow, exact) {
                     (Walk::Rows, _, false) => "rows_served",
+                    (Walk::Pass, _, false) if fp4 => "pass_served",
+                    (Walk::Pass, _, false) => "pass_served_q8",
                     (Walk::Steps, true, _) => "steps",
                     (Walk::Steps, false, _) => "steps_wide",
                     (Walk::Pass, true, _) => "pass_seat",
@@ -1357,6 +1388,7 @@ mod gate {
             }
             set_attention_narrow(&mut m, true)?;
             set_rows_exact(&mut m, true)?;
+            set_attention_fp4(&mut m, false)?;
             let (on, off, seat, twin, verify) = (arms[0], arms[1], arms[2], arms[3], arms[4]);
             let tail = ids.len() - seq.prompt;
             // The quad launch reads q, the output gate, k and v of a layer whose four are NVFP4 in one launch a one-row
@@ -1504,6 +1536,38 @@ mod gate {
                 (steps, &walks[5]),
                 served_wide,
             );
+            served_clause(
+                &mut ok,
+                &format!("served_pass_is_steps_{}", seq.name),
+                (steps, &walks[6]),
+                served_wide,
+            );
+            served_clause(
+                &mut ok,
+                &format!("served_pass_q8_is_steps_{}", seq.name),
+                (steps, &walks[7]),
+                served_wide,
+            );
+            // The served passes' arm, counted at enqueue: no distance tells the FP4 product from the integer one. A unit past a
+            // verify's rows runs five wide projections a layer: under `fp4` every one on the FP4 product where the build has it,
+            // under `q8` none.
+            let layers = inputs.model.layers;
+            let past = seq.prompt > VERIFY_ROWS;
+            for (word, pass, fp4) in [
+                ("pass_served", unit_arms[6], bloomery_gpu::NATIVE_FP4),
+                ("pass_served_q8", unit_arms[7], false),
+            ] {
+                check(
+                    &mut ok,
+                    &format!("{word}_arms_{}", seq.name),
+                    &format!(
+                        "{} prompt rows: {} wide projections, {} on the FP4 product over {layers} layers",
+                        seq.prompt, pass.wide, pass.fp4
+                    ),
+                    (pass.wide >= (5 * layers) as u64) == past
+                        && pass.fp4 == if fp4 { pass.wide } else { 0 },
+                );
+            }
         }
         // The wrap clause: ids past the ring's physical rows, the pass against the steps at the last row. It compares the two
         // walks: the oracle's rows end at position 2,207, inside the ring's 2,560.

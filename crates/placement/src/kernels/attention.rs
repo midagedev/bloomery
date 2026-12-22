@@ -7,6 +7,9 @@ use super::{SiteAct, try_q8_act_bytes};
 pub struct Forms {
     pub q128: bool,
     pub q32: bool,
+    /// The native FP4 columns beside the q8 blocks of 32, which an NVFP4 projection's product reads
+    /// on the tensor cores: held by a scratch that asks for them on a build that has the product.
+    pub fp4: bool,
 }
 
 impl Forms {
@@ -16,6 +19,7 @@ impl Forms {
         Self {
             q128: self.q128 || matches!(form, SiteAct::Q8x128),
             q32: self.q32 || matches!(form, SiteAct::Q8x32 | SiteAct::Q8Blocks32),
+            fp4: self.fp4,
         }
     }
 
@@ -32,7 +36,12 @@ impl Forms {
         } else {
             0
         };
-        q128.checked_add(q32)
+        let fp4 = if self.fp4 {
+            rows.checked_mul(super::native_fp4_col_bytes(width))?
+        } else {
+            0
+        };
+        q128.checked_add(q32)?.checked_add(fp4)
     }
 }
 
@@ -133,10 +142,12 @@ mod tests {
             input: Forms {
                 q128: false,
                 q32: true,
+                fp4: false,
             },
             output: Forms {
                 q128: false,
                 q32: true,
+                fp4: false,
             },
             gate: true,
         };

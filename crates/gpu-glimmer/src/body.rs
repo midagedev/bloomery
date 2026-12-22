@@ -278,6 +278,8 @@ pub struct GlimmerBody {
     pub(crate) attn_narrow: bool,
     /// Whether a walk of more than one row runs the step's arms ([`set_rows_exact`]).
     pub(crate) rows_exact: bool,
+    /// Whether a pass unit's NVFP4 attention projections read FP4 rows ([`set_attention_fp4`]).
+    pub(crate) attn_fp4: bool,
     /// Resident sequences the load's plan counts ([`open_placed_slots`]).
     slots_planned: usize,
     /// Resident sequences allocated so far (1 for the live sequence at load).
@@ -497,6 +499,7 @@ impl GlimmerBody {
             pass: None,
             attn_narrow: true,
             rows_exact: false,
+            attn_fp4: false,
             slots_planned: slots.get(),
             slots_made: 1,
             full_kv,
@@ -802,6 +805,49 @@ pub fn set_rows_exact(m: &mut GlimmerModel, exact: bool) -> Result<(), GpuError>
     });
     m.set_mode(mode);
     Ok(())
+}
+
+/// Whether the NVFP4 attention projections of a pass unit past the gemv's rows read their rows as FP4 on the card's FP4
+/// tensor cores (W4A4, `true`) or as 8-bit blocks on the integer product (W4A8, `false`, how a load starts):
+/// `BLOOMERY_PROJ_ACT`'s two words. Never while [`set_rows_exact`] holds the rows to the step's. `true` is refused by name on
+/// a load that cannot run it ([`attention_fp4_held`]), the setting as it was. Changeable between calls: the captures are
+/// dropped and the mode kept, so the next graph walk records the setting.
+pub fn set_attention_fp4(m: &mut GlimmerModel, on: bool) -> Result<(), GpuError> {
+    let held = attention_fp4_held(m)?;
+    let (_, _, body) = m.body_parts(WHAT)?;
+    if on && !held {
+        let why = if body.pass.is_none() {
+            "no prompt pass is attached (a prompt fed by steps runs the step's projections)"
+        } else if !bloomery_gpu::NATIVE_FP4 {
+            "this build has no native FP4 product"
+        } else {
+            "the pass holds no FP4 columns (no layer's attention projections are NVFP4)"
+        };
+        return Err(shape(format!(
+            "FP4 rows for the prompt pass's attention projections (BLOOMERY_PROJ_ACT=fp4): {why}; q8 runs here"
+        )));
+    }
+    if body.attn_fp4 == on {
+        return Ok(());
+    }
+    body.attn_fp4 = on;
+    let mode = m.mode();
+    m.set_mode(match mode {
+        StepMode::Graph => StepMode::Eager,
+        StepMode::Eager => StepMode::Graph,
+    });
+    m.set_mode(mode);
+    Ok(())
+}
+
+/// Whether the load can run [`set_attention_fp4`]'s FP4 rows: a prompt pass is attached and its scratch holds the native
+/// FP4 columns ([`bloomery_gpu::attention_h128::Scratch::holds_wide_fp4`]: NVFP4 projections, a build with the product).
+pub fn attention_fp4_held(m: &GlimmerModel) -> Result<bool, GpuError> {
+    let body = m.body(WHAT)?;
+    Ok(body
+        .pass
+        .as_ref()
+        .is_some_and(|p| p.b.attention.holds_wide_fp4()))
 }
 
 /// Whether a pass unit or a verify of `rows` rows takes the dense block's wide arm ([`crate::wide`]): never while
