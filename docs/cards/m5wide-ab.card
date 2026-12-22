@@ -1,0 +1,16 @@
+# m5decode (2026-12-22): Mistral 5 Nano's residual boundary and hosted join in their lane forms (one block of 1024 or 768 lanes,
+# every load issued at once, the sum of squares in pairs of f32) against the 256-thread forms that sum in f64.
+# [measured, m5step-nsys] a step runs wide_write_read 73 times at 26.5 us (1.93 ms) and latent_sum_norm_hsum 28 times at 13.7 us
+# (0.38 ms). [derived] at ~2 us a launch the 45 boundaries outside the host leg's shadow and the 28 joins save 1.41 ms; the 28
+# boundaries inside it save 0 to 0.68 ms. 7.86 ms goes to 5.8..6.4 ms.
+kind: ab
+question: do the lane forms of the residual boundary and the hosted join shorten the placed Nano's plain decode step?
+term: decode tok/s @ n=256 after the bench text's first 32 ids, generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=off,
+  RTX 5090; arm wide = the lane forms, arm base = the build before them; (wide - base) / base paired by round
+unit: %
+predict: +20..+38
+rounds: 4
+condition: two binaries alternate inside one lease, the first arm rotates by round, no other compute process on the card
+decide-in: keep the lane forms and put the mixer on a second stream next
+decide-below: read the host leg's wait in the step stats: the card's saving moved into the wait, so the host leg comes next
+decide-above: check that both arms print the same ids before crediting the kernels

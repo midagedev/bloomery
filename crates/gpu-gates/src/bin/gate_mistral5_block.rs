@@ -41,8 +41,14 @@
 //!   and the weights read right after it equal what the join reads, and a second m = 4 pass whose
 //!   `E` block runs another mixer leaves them and the routed output bit for bit unchanged while
 //!   its shared expert's output moves;
-//! - `wide_<dim>_<precision>`: the boundary at Nano's and Flash's widths (3072, 5632) with three
-//!   streams, a write with the extra update and two reads, bit for bit;
+//! - `wide_<dim>_m<rows>_<precision>`: the boundary at Nano's and Flash's widths (3072, 5632) with
+//!   three streams, a write with the extra update and two reads, bit for bit; at 3072 four rows run
+//!   the lane form (`wide::LANE_ROWS`) and twelve the 256-thread form. `_noextra` writes the one
+//!   update, `_noreadb` takes the one read and must leave the second's rows as they were, `_neither`
+//!   both: the blocks above are 512 wide, so these are the lane form's clauses;
+//! - `hosted_join_m<rows>`: the placed join at Nano's latent width (768) over a mix of card and host
+//!   slots, the sum and the normed row bit for bit, in its lane form (four rows) and its 256-thread
+//!   form (twelve);
 //! - `clamp_rows_flush`: the clamped square's rows entry stores no subnormal (a square below
 //!   `2^-126` is 0, the prompt GEMM replays a column holding one on its exact owner) and every
 //!   other value the engine's rule, bit for bit.
@@ -1124,13 +1130,24 @@ mod gate {
         Ok(())
     }
 
-    /// The wide boundary at a real width: a write with the extra update and two reads over four
-    /// tokens of random streams, against the host's write and reads, bit for bit.
+    /// The wide boundary at a real width: a write with and without the extra update, with one read
+    /// and with two, over random streams, against the host's write and reads, bit for bit.
     fn wide_dims(gpu: &Gpu, k: &WideKernels, ck: &mut Checks) -> Result<(), GateError> {
+        /// What the second read's rows hold before a boundary that takes one read.
+        const LEFT: f32 = -7.25;
+        /// The boundary's second update and second read, and the clause's suffix.
+        const FORMS: [(bool, bool, &str); 4] = [
+            (true, true, ""),
+            (false, true, "_noextra"),
+            (true, false, "_noreadb"),
+            (false, false, "_neither"),
+        ];
         let mut rng = GateRng(0x7769_6465);
-        for dim in [3072usize, 5632] {
-            for bf in [true, false] {
-                let m = 4;
+        for (dim, m) in [(3072usize, 4usize), (3072, 12), (5632, 4)] {
+            for (bf, (two, both, form)) in [true, false]
+                .into_iter()
+                .flat_map(|bf| FORMS.map(|f| (bf, f)))
+            {
                 let c = CardWide {
                     dim,
                     streams: S,
@@ -1176,14 +1193,14 @@ mod gate {
                     (up(&coef)?, up(&upd)?, up(&extra)?, up(&na)?, up(&nb)?);
                 let mut d_streams = up(&streams)?;
                 let mut out_a = DeviceBuffer::<f32>::zeroed(st, m * dim)?;
-                let mut out_b = DeviceBuffer::<f32>::zeroed(st, m * dim)?;
+                let mut out_b = up(&vec![LEFT; m * dim])?;
                 k.enqueue(
                     st,
                     &c,
                     (m, &d_coef),
                     Write::Update {
                         upd: &d_upd,
-                        extra: Some(&d_extra),
+                        extra: two.then_some(&d_extra),
                         at: 0,
                     },
                     &mut d_streams,
@@ -1195,7 +1212,7 @@ mod gate {
                         &mut out_a,
                     ),
                     (
-                        Some(Read {
+                        both.then_some(Read {
                             at: b_at,
                             norm: &d_nb,
                         }),
@@ -1210,15 +1227,19 @@ mod gate {
                     .zip(upd.chunks_exact(dim))
                     .zip(extra.chunks_exact(dim))
                 {
-                    hw.write(x, writer(&wl, &rl), u, Some(e))?;
+                    hw.write(x, writer(&wl, &rl), u, two.then_some(e))?;
                 }
                 let mut ha = Vec::new();
                 let mut hb = Vec::new();
                 for x in hs.chunks_exact(row) {
                     ha.extend(hw.read_normed(x, Reader { read_logit: &ra }, &na)?);
-                    hb.extend(hw.read_normed(x, Reader { read_logit: &rb }, &nb)?);
+                    if both {
+                        hb.extend(hw.read_normed(x, Reader { read_logit: &rb }, &nb)?);
+                    } else {
+                        hb.extend(std::iter::repeat_n(LEFT, dim));
+                    }
                 }
-                let tag = format!("wide_{dim}_{}", if bf { "bf16" } else { "f32" });
+                let tag = format!("wide_{dim}_m{m}_{}{form}", if bf { "bf16" } else { "f32" });
                 ck.exact(&format!("{tag}_streams"), &d_streams.to_host_vec(st)?, &hs);
                 ck.exact(&format!("{tag}_read_a"), &out_a.to_host_vec(st)?, &ha);
                 ck.exact(&format!("{tag}_read_b"), &out_b.to_host_vec(st)?, &hb);
@@ -1229,6 +1250,78 @@ mod gate {
                 "wide_fault",
                 false,
                 &format!("the wide clauses raised {f:?}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// The placed join at Nano's latent width: random card rows, host sums, weights and places on both
+    /// sides of the card count (its last card place and its first host place among them), against the
+    /// host's sum in slot order and its norm, bit for bit.
+    fn hosted_join(gpu: &Gpu, ck: &mut Checks) -> Result<(), GateError> {
+        use bloomery_gpu_mistral5::moe::{JoinHosted, JoinKernels};
+        const LAT: usize = 768;
+        const N_CARD: u32 = 283;
+        let k = JoinKernels::load(gpu.context())?;
+        let st = gpu.stream();
+        let mut rng = GateRng(0x6a6f_696e);
+        for m in [4usize, 12] {
+            let card = uni(&mut rng, m * N_USED * LAT, -2.0, 2.0);
+            let hsum = uni(&mut rng, m * LAT, -2.0, 2.0);
+            let w = uni(&mut rng, m * N_USED, 0.0, 1.0);
+            let gain = uni(&mut rng, LAT, 0.5, 1.5);
+            let sel: Vec<u32> = (0..m * N_USED)
+                .map(|i| match i % 5 {
+                    0 => 0,
+                    1 => N_CARD - 1,
+                    2 => N_CARD,
+                    3 => u32::MAX,
+                    _ => 17,
+                })
+                .collect();
+            let (d_card, d_hsum, d_w, d_gain, d_sel) = (
+                DeviceBuffer::from_host(st, &card)?,
+                DeviceBuffer::from_host(st, &hsum)?,
+                DeviceBuffer::from_host(st, &w)?,
+                DeviceBuffer::from_host(st, &gain)?,
+                DeviceBuffer::from_host(st, &sel)?,
+            );
+            let mut d_sum = DeviceBuffer::<f32>::zeroed(st, m * LAT)?;
+            let mut d_out = DeviceBuffer::<f32>::zeroed(st, m * LAT)?;
+            let j = JoinHosted {
+                card: &d_card,
+                hsum: &d_hsum,
+                sel: &d_sel,
+                weights: &d_w,
+                gain: &d_gain,
+                n_card: N_CARD as usize,
+                latent: LAT,
+                m,
+                eps: EPS,
+            };
+            k.enqueue_hosted(st, &j, &mut d_sum, &mut d_out, gpu.layer_sink(0)?)?;
+            let mut want = hsum.clone();
+            for (t, row) in want.chunks_exact_mut(LAT).enumerate() {
+                for s in (0..N_USED).filter(|s| sel[t * N_USED + s] < N_CARD) {
+                    let at = t * N_USED + s;
+                    for (a, c) in row.iter_mut().zip(&card[at * LAT..(at + 1) * LAT]) {
+                        *a += w[at] * c;
+                    }
+                }
+            }
+            let normed: Vec<f32> = want
+                .chunks_exact(LAT)
+                .flat_map(|r| rms_norm(r, &gain))
+                .collect();
+            let tag = format!("hosted_join_m{m}");
+            ck.exact(&format!("{tag}_sum"), &d_sum.to_host_vec(st)?, &want);
+            ck.exact(&format!("{tag}_normed"), &d_out.to_host_vec(st)?, &normed);
+        }
+        if let Some(f) = gpu.take_fault()? {
+            ck.line(
+                "hosted_join_fault",
+                false,
+                &format!("the hosted join clauses raised {f:?}"),
             );
         }
         Ok(())
@@ -1286,6 +1379,7 @@ mod gate {
         drop(file);
         let mut ck = Checks::default();
         wide_dims(&gpu, &WideKernels::load(gpu.context())?, &mut ck)?;
+        hosted_join(&gpu, &mut ck)?;
         clamp_flush(&gpu, &mut ck)?;
         for c in CONFIGS {
             let card_wide = CardWide {

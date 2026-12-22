@@ -5,6 +5,7 @@
 //! - [`wide`]: the 3-stream wide residual's boundary — a sublayer's write fused with the next
 //!   reads (reader, writer and retention factors resolved at load, the norm in the same launch) —
 //!   and the readout;
+//! - [`dsum`]: a block's sum of squares in pairs of `f32`, off the card's FP64 units;
 //! - [`moe`]: the latent MoE's shapes and the join of the routed slots (the weighted slot sum and
 //!   the routed norm in one launch, over the card's rows and a host tier's);
 //! - [`lin`]: a dense projection by the name of its resident weight (the common sites);
@@ -22,6 +23,7 @@
 
 pub mod block;
 pub mod body;
+pub mod dsum;
 pub mod gdp;
 pub mod lin;
 pub mod media;
