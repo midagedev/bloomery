@@ -21,10 +21,11 @@ use crate::arch::{Read, spec_u32, template_of};
 use crate::placement::PlacementError;
 
 /// `tokenizer.ggml.pre`'s values this family reads: a checkpoint folder's vocabulary
-/// (`gpt-4o`) and Meta's GGUF (`inkling2`). The two split text alike on the id corpus the
+/// (`gpt-4o`), Meta's GGUF (`inkling2`), and `llama4`, which llama.cpp and the tokenizer here read
+/// as `gpt-4o`. The first two split text alike on the id corpus the
 /// tokenizer's `glimmer` pins hold; they differ on the rendering of the always-rendered
 /// markers with `parse_special` off.
-const PRES: [&str; 2] = ["gpt-4o", "inkling2"];
+const PRES: [&str; 3] = ["gpt-4o", "inkling2", "llama4"];
 
 /// `split`'s description and roles.
 pub fn read(split: &Split) -> Result<Read, PlacementError> {
