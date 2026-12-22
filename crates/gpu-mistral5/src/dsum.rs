@@ -42,6 +42,7 @@ impl Pair {
     /// The sum of two pairs. Symmetric in its arguments bit for bit, so both ends of a butterfly's
     /// exchange hold one value.
     #[inline(always)]
+    #[must_use]
     pub fn plus(self, o: Pair) -> Pair {
         let (s, e) = two_sum(self.hi, o.hi);
         let lo = add_rn_f32(add_rn_f32(self.lo, o.lo), e);
@@ -55,6 +56,7 @@ impl Pair {
     /// The warp's 32 pairs summed into every lane (the xor butterfly). Every lane of the warp
     /// calls it.
     #[inline(always)]
+    #[must_use]
     pub fn warp_sum(self) -> Pair {
         let step = |p: Pair, lane: u32| {
             p.plus(Pair {
