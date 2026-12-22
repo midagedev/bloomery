@@ -447,13 +447,19 @@ required-features = ["deepseek41", "kimik3"]
 name = "gate_hy4_serve"
 required-features = ["deepseek41", "hy4"]
 
-# ernie55-serve: the ERNIE 5.5 Flash seat of bloomery-serve over the fixture cut (a checkpoint folder): a second slot refused, the load at
+# ernie55-serve: the ERNIE 5.5 Flash seat of bloomery-serve over the fixture cut (a checkpoint folder): two slots held to each alone, the load at
 # the context asked, one chat turn answered, the cut that keeps the position or nothing.
 [[bin]]
 name = "gate_ernie55_serve"
 required-features = ["deepseek41", "ernie55"]
 
-# inkling2-serve: the Inkling 2 seat of bloomery-serve over the fixture file: the default context planned and named, a second slot refused,
+# slots-serve: the shared slot clauses over the seats of bloomery-serve with no serve gate of their own (raon1, glimmer, flint): two
+# slots planned and loaded, two requests in flight answering the ids each answers alone.
+[[bin]]
+name = "gate_slots_serve"
+required-features = ["deepseek41"]
+
+# inkling2-serve: the Inkling 2 seat of bloomery-serve over the fixture file: the default context planned and named, two slots held to each alone,
 # the load at that context, the oracle prompts tokenized to the references ids, the chat templates render, a forced call parsed into
 # `tool_calls` and none read at `tool_choice: none`, the body's own ids served, a prefix kept only where the sequence stands, and a
 # rollback and the draft that would ask for one refused by name.
@@ -1277,7 +1283,7 @@ required-features = ["ergo"]
 
 # --- ergoserve (round ergoserve, appended; the lead merges in order) ---
 # gate_ergo_serve: the ergo seat of bloomery-serve over the fixture's GGUF twin (gate_ergo_serve's doc): the default context planned
-# and its pass priced, a second slot refused by name, the load pinned at that context, the file's tokenizer and chat template served,
+# and its pass priced, two slots held to each alone, the load pinned at that context, the file's tokenizer and chat template served,
 # generate_ergo's ids on the same prompts, a prefix kept within the window rings' reach and kept none below it, a rollback past it
 # refused by name. Fixture tier only.
 [[bin]]

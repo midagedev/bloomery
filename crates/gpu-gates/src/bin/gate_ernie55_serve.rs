@@ -6,12 +6,12 @@
 //!
 //!     gate_ernie55_serve --dir <dir>
 //!
-//! The seat serves one sequence on one card (`--parallel` above 1 is refused by name). Every
+//! The seat serves its resident sequences in turns on one card (`--parallel N`). Every
 //! server is `bloomery-serve --model ernie55 -m <folder> …` beside this binary,
 //! `BLOOMERY_REF_MODEL` removed from its environment. Logs per server in `<dir>/<name>/`
 //! (`server.err`, the answer).
 //!
-//! The clauses are the shared ones (`shared/serve_gate.rs`): the seat refuses a second slot, loads
+//! The clauses are the shared ones (`shared/serve_gate.rs`): the seat serves two slots, loads
 //! the folder at the context it was asked for (the `load` record names arch `ernie5_5`, one slot,
 //! the folder's layers and that context), answers a chat turn, and runs the prefix clause
 //! `live_slot_keeps_the_prefix` at its own cut's fact: the body takes a checkpoint of the
@@ -23,12 +23,15 @@
 //! write; they are the real folder's (`Tag::FileBound`), with the think span and the turn end as
 //! the model's vocabulary spells them.
 //!
-//! - `parallel_above_one_is_refused`, `load_and_listen`, `chat_answers_a_turn`,
+//! - `plan_names_the_slots`, `slots_together_as_alone`, `two_slots_load`: the shared slot clauses
+//!   (`serve_gate::second_slot_is_served`): a switch carries the window rings and the compressor
+//!   state with the latent caches. FAIL-first: a swap that leaves the window layers' caches where
+//!   they stand is red.
+//! - `load_and_listen`, `chat_answers_a_turn`,
 //!   `chat_splits_the_reasoning_at_the_models_tags`, `chat_ends_at_the_turn_end`,
 //!   `live_slot_keeps_the_prefix`: the shared clauses, see `shared/serve_gate.rs`. FAIL-first: a
 //!   seat that opens the folder as another family's (`.mutants/e55seat-wrong-family.patch`) is
-//!   refused before its load and `load_and_listen` is red; a seat that takes a second slot prints
-//!   its plan and `parallel_above_one_is_refused` is red.
+//!   refused before its load and `load_and_listen` is red.
 
 #[cfg(all(feature = "deepseek41", feature = "ernie55"))]
 fn main() -> std::process::ExitCode {
@@ -45,6 +48,7 @@ mod serve_gate;
 
 #[cfg(all(feature = "deepseek41", feature = "ernie55"))]
 mod gate {
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::{GateError, model_file, record, ref_model_path};
     use model::arch::ernie55::place::PlanInputs;
 
@@ -79,7 +83,10 @@ mod gate {
         };
         let dir = serve_gate::dir_of(&c)?;
         std::fs::create_dir_all(&dir)?;
-        let mut ok = serve_gate::parallel_above_one_is_refused(&c, &dir)?;
+        let mut ok = serve_gate::second_slot_is_served(
+            &serve_gate::SecondSlot::of(&c, &file, Pass::Turns),
+            &dir,
+        )?;
         ok &= serve_gate::served_with(&c, &dir, serve_gate::Ask::THINK_SPAN)?;
         serve_gate::finish(&c, ok)
     }

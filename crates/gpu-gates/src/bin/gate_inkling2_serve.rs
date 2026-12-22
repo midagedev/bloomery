@@ -1,6 +1,6 @@
 //! `gate_inkling2_serve` — the Inkling 2 seat of `bloomery-serve` against the model it serves, on
 //! the inkling2 file of the profile (`BLOOMERY_REF_MODEL`; the fixture under the fixture tier):
-//! the family's serve gate. The seat holds the whole model on one card and one sequence, feeds a
+//! the family's serve gate. The seat holds the whole model on one card, one sequence a slot, feeds a
 //! prompt by the body's prompt rule (`app::Prompt`), keeps a prefix a request shares with the
 //! slot down to the body's floor (the end it has written to less the conv ring's reach, every
 //! store being positional) or at the checkpoint of a user message's opening (the conv rings'
@@ -26,8 +26,10 @@
 //!   that are one is a named FAIL: the yield would not be exercised), and the step above the
 //!   8-row largest is refused, its text naming the context and that largest. The two largest
 //!   contexts are the plans' own (`window_maxima`; the PIN of 2026-12-06).
-//! - `parallel_above_one_is_refused`: `--parallel 2 --plan` exits non-zero, its stderr names the
-//!   body's one sequence and no `plan` record is printed (the refusal comes before any plan).
+//! - `plan_names_the_slots`, `slots_together_as_alone`, `two_slots_load`: the shared slot clauses
+//!   (`shared/serve_gate.rs`'s `second_slot_is_served`; the last two load the file at two slots of
+//!   4,096 positions): two sequences switched in turns answer as each does alone. FAIL-first: a swap that
+//!   leaves the visits' stores where they stand is red.
 //! - `kv_giveback_reset_is_refused_off_a_floor`: `--kv-giveback reset --plan` on the fixture (whole on
 //!   the card, no K/V floor, so nothing to give back) exits non-zero, its stderr names the flag and the
 //!   load's shape, and no `plan` record is printed (the seat's early refusal, before the plan). A seat
@@ -243,6 +245,14 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(feature = "deepseek41")]
+#[allow(
+    dead_code,
+    reason = "the shared clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/serve_gate.rs"]
+mod serve_gate;
+
+#[cfg(feature = "deepseek41")]
 mod gate {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -251,6 +261,7 @@ mod gate {
     use bloomery_gpu::arch::inkling2::Body;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu::{Gpu, GpuModel};
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::ctx_ladder::{
         STEP, ctx_line, default_line_held, field, holds_most, largest_ask, largest_of, step_above,
     };
@@ -269,6 +280,8 @@ mod gate {
     use model::placement::{CardTotals, PlanLevers};
     use runtime::stores::PASS_ROWS;
     use serde_json::{Value, json};
+
+    use crate::serve_gate;
 
     const USAGE: &str = "usage: gate_inkling2_serve --dir <dir>";
 
@@ -292,8 +305,8 @@ mod gate {
     /// The default is one slot.
     const DEFAULT_SLOTS: u64 = 1;
 
-    /// The words of the refusal of a second slot.
-    const ONE_SEQUENCE: &str = "holds one sequence";
+    /// The context of one slot in the shared slot clauses: past every prompt and answer they send.
+    const SLOT_CTX: u64 = 4096;
 
     /// The lever naming the DSpark draft's folder.
     const DSPARK_MODEL: &str = "BLOOMERY_DSPARK_MODEL";
@@ -665,26 +678,22 @@ mod gate {
         Ok((some, yielded, refused))
     }
 
-    /// `parallel_above_one_is_refused` (the module header).
-    fn parallel_above_one_is_refused(dir: &Path, file: &Path) -> Result<bool, GateError> {
-        let mut ok = true;
-        let (status, log, text) = SEAT.plan(dir, "refuse-parallel", file, &["--parallel", "2"])?;
-        let named = text.contains(ONE_SEQUENCE);
-        let no_plan = log.first(&record::PLAN)?.is_none();
-        println!(
-            "refuse-parallel: exit non-zero {}; names {ONE_SEQUENCE:?} {named}; no plan record \
-             {no_plan}",
-            !status.success()
-        );
-        if !named {
-            println!("refuse-parallel stderr:\n{text}");
-        }
-        check(
-            &mut ok,
-            "parallel_above_one_is_refused",
-            !status.success() && named && no_plan,
-        );
-        Ok(ok)
+    /// The shared slot clauses (`shared/serve_gate.rs`, the module header) at [`SLOT_CTX`]
+    /// positions a slot: a switch carries each visit's K/V planes and conv ring.
+    fn second_slot_is_served(dir: &Path, file: &Path) -> Result<bool, GateError> {
+        serve_gate::second_slot_is_served(
+            &serve_gate::SecondSlot {
+                gate: "gate_inkling2_serve",
+                model: SEAT.model,
+                kinds: SEAT.kinds,
+                load: &record::LOAD_INKLING2,
+                listening: &record::LISTENING_INKLING2,
+                file,
+                ctx: SLOT_CTX,
+                pass: Pass::Turns,
+            },
+            dir,
+        )
     }
 
     /// `kv_giveback_reset_is_refused_off_a_floor` (the module header).
@@ -2289,7 +2298,7 @@ mod gate {
         let maxima = window_maxima(&dir, &file, limit)?;
         let (default_ctx, pass) = plan_only_names_its_default(&dir, &file, limit, maxima)?;
         ok &= pass;
-        ok &= parallel_above_one_is_refused(&dir, &file)?;
+        ok &= second_slot_is_served(&dir, &file)?;
         ok &= kv_giveback_reset_is_refused_off_a_floor(&dir, &file)?;
         ok &= recall_window_yields_to_the_context(&dir, &file, maxima)?;
         let (answers, pass) = served(&dir, &file, default_ctx)?;
@@ -2312,17 +2321,17 @@ mod gate {
             return Err(checks_failed());
         }
         println!(
-            "PASSED: gate_inkling2_serve the seat plans its default and says so, refuses a second \
-             slot, loads at the context it named, tokenizes the oracle prompts to the reference's \
-             ids, renders the chat template, parses a forced call and reads none at none, answers \
-             the body's ids, keeps a prefix down to the body's floor, restarts a shared conversation at \
-             its user message's mark and names a mark the window rings cannot serve, takes a \
-             rollback within the conv ring's reach and refuses a deeper one by name, pins its engine \
-             thread under the pin lever's default and leaves it floating under 0, answers the plain \
-             run's ids under \
-             the lookup, the recall and the DSpark drafts, names what the draft word resolved to, and \
-             leaves a sampled request to plain steps on the wide window and to the draft's passes on \
-             the captured one"
+            "PASSED: gate_inkling2_serve the seat plans its default and says so, serves two slots \
+             that answer as each does alone, loads at the context it named, tokenizes the oracle \
+             prompts to the reference's ids, renders the chat template, parses a forced call and \
+             reads none at none, answers the body's ids, keeps a prefix down to the body's floor, \
+             restarts a shared conversation at its user message's mark and names a mark the \
+             window rings cannot serve, takes a rollback within the conv ring's reach and refuses \
+             a deeper one by name, pins its engine thread under the pin lever's default and \
+             leaves it floating under 0, answers the plain run's ids under the lookup, the recall \
+             and the DSpark drafts, names what the draft word resolved to, and leaves a sampled \
+             request to plain steps on the wide window and to the draft's passes on the captured \
+             one"
         );
         Ok(())
     }

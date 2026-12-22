@@ -4,7 +4,7 @@
 //!
 //!     gate_ergo_serve --gguf PATH --dir <dir>
 //!
-//! The seat serves one sequence on one card (`--parallel` above 1 is refused by name), feeds a
+//! The seat serves its resident sequences in turns on one card (`--parallel N`), feeds a
 //! prompt through the body's batched pass under `BLOOMERY_PREFILL` as `generate_ergo` reads it, and
 //! keeps a prefix a request shares with the slot down to the window rings' reach below the greatest
 //! written end. Every server is `bloomery-serve --model ergo -m <file> …` beside this binary. Logs
@@ -28,8 +28,10 @@
 //!   steps: BLOOMERY_PREFILL=steps` after the plan, no `prompt_pass` record, and a `ctx_max` at
 //!   least the pass's (no reserve to hold). The lever left out of the seat's `ACTS_ON` changes
 //!   nothing here (the seat reads the word itself; that mutant ran green, 2026-12-06).
-//! - `parallel_above_one_is_refused`: `--parallel 2 --plan` exits non-zero, its stderr names the
-//!   body's one sequence, and no `plan` record is printed.
+//! - `plan_names_the_slots`, `slots_together_as_alone`, `two_slots_load`: the shared slot clauses
+//!   (`shared/serve_gate.rs`'s `second_slot_is_served`; the last two load the file at two slots of
+//!   4,096 positions): two sequences switched in turns answer as each does alone. FAIL-first: a swap that
+//!   leaves the K/V stores where they stand is red.
 //!
 //! One server as a user starts it, `--port 0` and no other flag:
 //!
@@ -131,6 +133,14 @@ fn main() {
 }
 
 #[cfg(feature = "ergo")]
+#[allow(
+    dead_code,
+    reason = "the shared clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/serve_gate.rs"]
+mod serve_gate;
+
+#[cfg(feature = "ergo")]
 mod gate {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -158,6 +168,8 @@ mod gate {
     use runtime::stores;
     use serde_json::{Value, json};
     use tokenizer::Tokenizer;
+
+    use crate::serve_gate;
 
     const USAGE: &str = "usage: gate_ergo_serve --gguf PATH --dir <dir>";
 
@@ -191,8 +203,8 @@ mod gate {
     /// A Korean sentence the tokenizer clause runs.
     const KOREAN: &str = "오늘 서울의 날씨는 맑고 선선합니다. 한강을 따라 걷기 좋은 날입니다.";
 
-    /// The words of the refusal of a second slot.
-    const ONE_SEQUENCE: &str = "holds one sequence";
+    /// The context of one slot in the shared slot clauses: past every prompt and answer they send.
+    const SLOT_CTX: u64 = 4096;
 
     /// The line the run prints under `BLOOMERY_PREFILL=steps`.
     const STEPS_LINE: &str = "prompt steps: BLOOMERY_PREFILL=steps";
@@ -506,26 +518,22 @@ mod gate {
         Ok(ok)
     }
 
-    /// `parallel_above_one_is_refused` (the module header).
-    fn parallel_above_one_is_refused(dir: &Path, file: &Path) -> Result<bool, GateError> {
-        let mut ok = true;
-        let (status, log, text) = SEAT.plan(dir, "refuse-parallel", file, &["--parallel", "2"])?;
-        let named = text.contains(ONE_SEQUENCE);
-        let no_plan = log.first(&record::PLAN)?.is_none();
-        println!(
-            "refuse-parallel: exit non-zero {}; names {ONE_SEQUENCE:?} {named}; no plan record \
-             {no_plan}",
-            !status.success()
-        );
-        if !named {
-            println!("refuse-parallel stderr:\n{text}");
-        }
-        check(
-            &mut ok,
-            "parallel_above_one_is_refused",
-            !status.success() && named && no_plan,
-        );
-        Ok(ok)
+    /// The shared slot clauses (`shared/serve_gate.rs`, the module header) at [`SLOT_CTX`]
+    /// positions a slot: a switch carries the K/V stores and their written end.
+    fn second_slot_is_served(dir: &Path, file: &Path) -> Result<bool, GateError> {
+        serve_gate::second_slot_is_served(
+            &serve_gate::SecondSlot {
+                gate: "gate_ergo_serve",
+                model: SEAT.model,
+                kinds: SEAT.kinds,
+                load: &record::LOAD_HYBRID,
+                listening: &record::LISTENING_HYBRID,
+                file,
+                ctx: SLOT_CTX,
+                pass: bloomery_gpu_gates::bind::Pass::Turns,
+            },
+            dir,
+        )
     }
 
     // ------------------------------------------------------------ one server
@@ -1537,7 +1545,7 @@ mod gate {
         let (default_ctx, plan_rows, pass) = plan_only_names_its_default(&dir, &file, &facts)?;
         ok &= pass;
         ok &= steps_feed_plans_no_pass(&dir, &file, default_ctx)?;
-        ok &= parallel_above_one_is_refused(&dir, &file)?;
+        ok &= second_slot_is_served(&dir, &file)?;
         let (answers, pass) = serve(&dir, &file, default_ctx, plan_rows, &facts)?;
         ok &= pass;
         runs(
@@ -1565,10 +1573,10 @@ mod gate {
             return Err(checks_failed());
         }
         println!(
-            "PASSED: gate_ergo_serve the seat plans its default and prices its pass, refuses a \
-             second slot, loads pinned at the context it named, tokenizes and chats through the \
-             file's template, answers generate_ergo's ids, keeps a prefix only within the window \
-             rings' reach and refuses a rollback past it"
+            "PASSED: gate_ergo_serve the seat plans its default and prices its pass, serves two \
+             slots that answer as each does alone, loads pinned at the context it named, \
+             tokenizes and chats through the file's template, answers generate_ergo's ids, keeps \
+             a prefix only within the window rings' reach and refuses a rollback past it"
         );
         Ok(())
     }

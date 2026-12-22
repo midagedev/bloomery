@@ -5,13 +5,13 @@
 //!
 //!     gate_kimi_k3_serve --dir <dir>
 //!
-//! The seat serves one sequence on one card (`--parallel` above 1 is refused by name), its prompt
+//! The seat serves its resident sequences in turns on one card (`--parallel N`), its prompt
 //! run as placed passes of the widest shape its plan holds, or stepped one id at a time under
 //! `--prefill steps`. Every server is `bloomery-serve --model kimik3 -m <file> …` beside
 //! this binary, `BLOOMERY_REF_MODEL` removed from its environment. Logs per server in
 //! `<dir>/<name>/` (`server.err`, the answer).
 //!
-//! The clauses are the shared ones (`shared/serve_gate.rs`): the seat refuses a second slot, loads
+//! The clauses are the shared ones (`shared/serve_gate.rs`): the seat serves two slots, loads
 //! the file at the context it was asked for, answers a chat turn and ends its turn at the model's
 //! own end token, and runs the prefix clause `live_slot_keeps_the_prefix` at its own cut's fact:
 //! the body takes a checkpoint of the delta layers' state and conv rings at each prompt call's
@@ -25,7 +25,9 @@
 //! in it (`Clauses::think` those two, `Ask::reasons` true). The model's facts are this file's: the turn end is written here as the model's
 //! vocabulary spells it.
 //!
-//! - `parallel_above_one_is_refused`: the shared clause.
+//! - `plan_names_the_slots`, `slots_together_as_alone`, `two_slots_load`: the shared slot clauses
+//!   (`serve_gate::second_slot_is_served`): a switch carries the delta layers' state and conv ring
+//!   with the latent caches. FAIL-first: a swap that leaves the delta stores where they stand is red.
 //! - `residency_resolves_by_the_plan`: `--plan` at [`CTX`] with `BLOOMERY_RESIDENCY` removed
 //!   from the environment prints the `residency lever` record the common unset rule resolves over
 //!   the plan (`serve_client::residency_lever_resolved`: the serving word where the plan has room,
@@ -78,6 +80,7 @@ mod gate {
     use std::process::ExitStatus;
     use std::time::Duration;
 
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
         SeatGate, Served, check, completion_raw, curl, ids_of, json_of, no_residency_host,
@@ -411,7 +414,10 @@ mod gate {
         };
         let dir = serve_gate::dir_of(&c)?;
         std::fs::create_dir_all(&dir)?;
-        let mut ok = serve_gate::parallel_above_one_is_refused(&c, &dir)?;
+        let mut ok = serve_gate::second_slot_is_served(
+            &serve_gate::SecondSlot::of(&c, &file, Pass::Turns),
+            &dir,
+        )?;
         ok &= residency_resolves_by_the_plan(&c, &dir)?;
         ok &= prompt_runs_as_passes(&c, &dir)?;
         ok &= serve_gate::served_with(&c, &dir, ASK)?;

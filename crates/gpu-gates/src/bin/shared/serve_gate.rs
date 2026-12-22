@@ -1,6 +1,5 @@
-//! The serve gate's clauses: the one owner of what a seat of a body that runs
-//! one sequence on one card is held to — it refuses a second slot
-//! ([`parallel_above_one_is_refused`]) or plans the two a body with resident
+//! The serve gate's clauses: the one owner of what a seat of a body on one card
+//! is held to — it plans the two slots a body with resident
 //! sequences serves ([`plan_names_the_slots`]), it loads
 //! the file at the context it was asked for, it answers a chat turn with its
 //! reasoning split at the model's own tags and its turn ending at the model's
@@ -26,7 +25,8 @@
 //!
 //! A seat that serves a second slot is held to what its slots do together
 //! ([`slots_together_as_alone`]): two requests in flight at once answer the ids each answers
-//! alone, and the ids one slot answers in turn.
+//! alone, and the ids one slot answers in turn. [`second_slot_is_served`] is the three slot
+//! clauses in one call ([`SecondSlot`]).
 
 use std::path::Path;
 use std::process::Command;
@@ -148,9 +148,6 @@ const LISTEN_POLLS: usize = 1000;
 /// The chat turn the file answers.
 const TURN: &str = "Name three primary colours.";
 
-/// The words of the refusal of a second slot.
-const ONE_SEQUENCE: &str = "holds one sequence";
-
 /// The saved-state clause's prompts: the texts the two conversations repeat to their lengths in
 /// ids (the first, the one that is saved and returns; the second, the one that takes the slot
 /// between), what A's second return appends, and the tokens each request makes.
@@ -203,18 +200,6 @@ fn seat(c: &Clauses) -> SeatGate {
     }
 }
 
-/// The clauses of the seat `c` names, on the file of the profile
-/// (`BLOOMERY_REF_MODEL`; the fixture under the fixture tier): the seat
-/// starts, loads the file and answers one chat request whose reasoning is
-/// split at the model's own tags.
-pub fn run(c: &Clauses) -> Result<(), GateError> {
-    let dir = dir_of(c)?;
-    std::fs::create_dir_all(&dir)?;
-    let mut ok = parallel_above_one_is_refused(c, &dir)?;
-    ok &= served(c, &dir)?;
-    finish(c, ok)
-}
-
 /// The gate's own directory, the `--dir` flag every serve gate takes.
 pub fn dir_of(c: &Clauses) -> Result<std::path::PathBuf, GateError> {
     seat(c).dir(&format!("usage: {} --dir <dir>", c.gate))
@@ -226,37 +211,13 @@ pub fn finish(c: &Clauses, ok: bool) -> Result<(), GateError> {
         return Err(checks_failed());
     }
     println!(
-        "PASSED: {} the seat refuses a second slot, loads at the context it was asked for, \
-         answers a chat turn with its reasoning split at the model's tags, and keeps the prefix \
-         a request shares with the slot by its cut's rule (live_slot_keeps_the_prefix)",
+        "PASSED: {} the seat serves two slots that answer as each does alone, loads at the \
+         context it was asked for, answers a chat turn with its reasoning split at the model's \
+         tags, and keeps the prefix a request shares with the slot by its cut's rule \
+         (live_slot_keeps_the_prefix)",
         c.gate
     );
     Ok(())
-}
-
-/// `parallel_above_one_is_refused`: `--parallel 2 --plan` exits non-zero, its
-/// stderr names the body's one sequence, and no `plan` record is printed (the
-/// refusal comes before any plan). FAIL-first: a seat that takes a second slot
-/// prints its plan and the clause is red.
-pub fn parallel_above_one_is_refused(c: &Clauses, dir: &Path) -> Result<bool, GateError> {
-    let mut ok = true;
-    let file = ref_model_path()?;
-    let (status, log, text) = seat(c).plan(dir, "refuse-parallel", &file, &["--parallel", "2"])?;
-    let named = text.contains(ONE_SEQUENCE);
-    let no_plan = log.first(&record::PLAN)?.is_none();
-    println!(
-        "refuse-parallel: exit non-zero {}; names {ONE_SEQUENCE:?} {named}; no plan record {no_plan}",
-        !status.success()
-    );
-    if !named {
-        println!("refuse-parallel stderr:\n{text}");
-    }
-    check(
-        &mut ok,
-        "parallel_above_one_is_refused",
-        !status.success() && named && no_plan,
-    );
-    Ok(ok)
 }
 
 /// The `pass=` word of a `parallel` line, `None` for a line that is none.
@@ -271,16 +232,21 @@ fn pass_word_of(line: &str) -> Option<&str> {
 /// the word `pass` the seat's body declares (`turns`: a round of several is a select and a step
 /// each; `one`: the busy rows are one pass of the body), and `--ctx` [`Clauses::ctx`] `--plan`
 /// carries the one slot's (`pass=one`: a load of one slot runs no round of several,
-/// [`Pass::of`]). The one owner of what every seat that serves a second slot is held to; a seat
-/// that holds one sequence is held to [`parallel_above_one_is_refused`] instead. The plan line
+/// [`Pass::of`]). The one owner of what every seat that serves a second slot is held to; the seat
+/// that holds one sequence (`--model host`) refuses `--parallel 2` in its own gate. The plan line
 /// prints the word and no width: how many slots one pass takes is the body's own (`SlotRows`) and
 /// is held by [`slots_together_as_alone`]'s round counts. FAIL-first: a seat that serves several
 /// slots in one pass while its gate declares `turns` (or the reverse) prints another word and the
 /// clause is red naming both words; one that divides the context between its slots prints another
 /// `slot_ctx` and the clause is red.
 pub fn plan_names_the_slots(c: &Clauses, dir: &Path, pass: Pass) -> Result<bool, GateError> {
+    plans_two_slots(&SecondSlot::of(c, &ref_model_path()?, pass), dir)
+}
+
+/// [`plan_names_the_slots`] of the seat `c` names.
+fn plans_two_slots(c: &SecondSlot, dir: &Path) -> Result<bool, GateError> {
     let mut ok = true;
-    let file = ref_model_path()?;
+    let (file, pass) = (c.file, c.pass);
     let seat = SeatGate {
         model: c.model,
         kinds: c.kinds,
@@ -289,7 +255,7 @@ pub fn plan_names_the_slots(c: &Clauses, dir: &Path, pass: Pass) -> Result<bool,
     let (status, _, text_two) = seat.plan(
         dir,
         "plan-two-slots",
-        &file,
+        file,
         &["--ctx", &total, "--parallel", "2"],
     )?;
     let two_prefix = format!(
@@ -299,7 +265,7 @@ pub fn plan_names_the_slots(c: &Clauses, dir: &Path, pass: Pass) -> Result<bool,
     let two_line = text_two.lines().find(|l| l.starts_with(&two_prefix));
     let two = status.success() && two_line.and_then(pass_word_of) == Some(pass.word());
     let ctx = c.ctx.to_string();
-    let (status, _, text_one) = seat.plan(dir, "plan-one-slot", &file, &["--ctx", &ctx])?;
+    let (status, _, text_one) = seat.plan(dir, "plan-one-slot", file, &["--ctx", &ctx])?;
     let one_prefix = format!(
         "parallel rule=slots slots=1 slot_ctx={} total={} ",
         c.ctx, c.ctx
@@ -354,19 +320,107 @@ pub fn slot_of(v: &serde_json::Value) -> Result<u64, GateError> {
 /// `two_slots_load`: the `load` and `listening` records of the server [`two_slot_server`]
 /// started (its stderr log `err_log`) name two slots and a slot's [`Clauses::ctx`].
 pub fn two_slots_load(c: &Clauses, err_log: &Path) -> Result<bool, GateError> {
+    loads_two_slots((c.kinds, c.load, c.listening), c.ctx, err_log)
+}
+
+/// [`two_slots_load`] of a seat whose server prints `kinds`, its load record `load` and its
+/// listening record `listening`, at a slot's context `ctx`.
+fn loads_two_slots(
+    (kinds, load, listening): (
+        &'static [&'static record::Kind],
+        &record::Kind,
+        &record::Kind,
+    ),
+    ctx: u64,
+    err_log: &Path,
+) -> Result<bool, GateError> {
     let mut ok = true;
-    let log = server_log(err_log, c.kinds)?;
-    let (load, listen) = (log.one(c.load)?, log.one(c.listening)?);
+    let log = server_log(err_log, kinds)?;
+    let (load, listen) = (log.one(load)?, log.one(listening)?);
     let held = load.u64("slots")? == 2
-        && load.u64("ctx")? == c.ctx
+        && load.u64("ctx")? == ctx
         && listen.u64("slots")? == 2
-        && listen.u64("ctx")? == c.ctx;
+        && listen.u64("ctx")? == ctx;
     println!(
         "two slots: load {:?}; listening {:?} {held}",
         load.line(),
         listen.line()
     );
     check(&mut ok, "two_slots_load", held);
+    Ok(ok)
+}
+
+/// What a seat gives [`second_slot_is_served`]: the facts of it the three slot clauses read, for
+/// a gate with no [`Clauses`] of its own.
+pub struct SecondSlot<'a> {
+    /// The gate's own name, as the lines name it.
+    pub gate: &'static str,
+    /// The seat's model word (`--model`).
+    pub model: &'static str,
+    /// The records the seat's server prints.
+    pub kinds: &'static [&'static record::Kind],
+    /// The load record of the seat.
+    pub load: &'static record::Kind,
+    /// The listening record of the seat.
+    pub listening: &'static record::Kind,
+    /// The file the seat serves.
+    pub file: &'a Path,
+    /// The context of one slot.
+    pub ctx: u64,
+    /// What the seat's body declares ([`Slots::pass`]).
+    pub pass: Pass,
+}
+
+impl<'a> SecondSlot<'a> {
+    /// The seat of `c` on `file`, whose body declares `pass`.
+    #[must_use]
+    pub fn of(c: &Clauses, file: &'a Path, pass: Pass) -> SecondSlot<'a> {
+        SecondSlot {
+            gate: c.gate,
+            model: c.model,
+            kinds: c.kinds,
+            load: c.load,
+            listening: c.listening,
+            file,
+            ctx: c.ctx,
+            pass,
+        }
+    }
+}
+
+/// The slot clauses of a seat whose body holds resident sequences: [`plan_names_the_slots`],
+/// [`slots_together_as_alone`], and [`two_slots_load`] read from the log of that clause's
+/// two-slot server, so the file is loaded no extra time. FAIL-first (round slotgate, 2026-12-22):
+/// a `swap_seq` that leaves the recurrent state (or, for a body with none, the K/V planes) where
+/// it stands parts the ids of `slots_together_as_alone`.
+pub fn second_slot_is_served(c: &SecondSlot, dir: &Path) -> Result<bool, GateError> {
+    let mut ok = plans_two_slots(c, dir)?;
+    let slots = Slots {
+        gate: c.gate,
+        command: Box::new(|| {
+            SeatGate {
+                model: c.model,
+                kinds: c.kinds,
+            }
+            .command(c.file)
+        }),
+        slot_ctx: c.ctx,
+        erase: true,
+        pass: c.pass,
+        twist: Twist::default(),
+    };
+    ok &= slots_together_as_alone(&slots, dir)?;
+    let err_log = dir.join("slots-together").join("two").join("server.err");
+    match loads_two_slots((c.kinds, c.load, c.listening), c.ctx, &err_log) {
+        Ok(held) => ok &= held,
+        Err(e) => {
+            println!(
+                "two slots: the two-slot server's log {}: {e}",
+                err_log.display()
+            );
+            check(&mut ok, "two_slots_load", false);
+        }
+    }
     Ok(ok)
 }
 
