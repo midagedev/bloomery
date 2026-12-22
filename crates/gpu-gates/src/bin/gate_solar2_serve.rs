@@ -5,11 +5,11 @@
 //!
 //!     gate_solar2_serve --dir <dir>
 //!
-//! The seat serves one sequence on one card (`--parallel` above 1 is refused by name). Every
+//! The seat serves its resident sequences in turns on one card (`--parallel N`). Every
 //! server is `bloomery-serve --model solar2 -m <file> …` beside this binary, `BLOOMERY_REF_MODEL`
 //! removed from its environment. Logs per server in `<dir>/<name>/` (`server.err`, the answer).
 //!
-//! The clauses are the shared ones (`shared/serve_gate.rs`): the seat refuses a second slot,
+//! The clauses are the shared ones (`shared/serve_gate.rs`): the seat serves two slots,
 //! loads the file at the context it was asked for, answers a chat turn with its reasoning split
 //! at the model's tags and ends its turn at the model's own end token, and runs the prefix
 //! clause `live_slot_keeps_the_prefix` at its own cut's fact: the body's `app::Keep` keeps a
@@ -21,16 +21,15 @@
 //! model's vocabulary spells them; the seat reads the tags from the model's description
 //! (`models::ReasoningFormat::ThinkSpan`).
 //!
-//! - `parallel_above_one_is_refused`: `--parallel 2 --plan` exits non-zero, its stderr names the
-//!   body's one sequence, and no `plan` record is printed (the refusal comes before any plan).
-//!   FAIL-first: a seat that takes a second slot prints its plan and the clause is red.
+//! - `plan_names_the_slots`, `slots_together_as_alone`, `two_slots_load`: the shared slot clauses
+//!   (`serve_gate::second_slot_is_served`): a switch carries the KDA layers' state, stamp and conv
+//!   ring with the K/V planes. FAIL-first: a swap that leaves the KDA stores where they stand is red.
 //! - `residency_default_is_the_machine`: `--plan` at [`CTX`] with `BLOOMERY_RESIDENCY` removed
 //!   from the environment prints the `residency lever` record at the serving word
 //!   (`bloomery_levers::RESIDENCY_SERVING`) with why `place`, ahead of the plan, and the
 //!   `residency host` record of the churn pool after the plan. `--place gate` prints `off` with
 //!   why `fixed_place` and no pool. `BLOOMERY_RESIDENCY=off` prints `off` with why `set` and no
-//!   pool. The body refuses `--parallel` above 1 before any plan, so the clause reads
-//!   `--place gate` for a placement the machine does not serve. The clause is a `--plan`
+//!   pool. The clause reads `--place gate` for a placement the machine does not serve. It is a `--plan`
 //!   reading, so the fixture tier runs it on the fixture file.
 //!   FAIL-first: a seat whose residency returns no pick prints no lever and the clause is red; a
 //!   seat that treats `gate` as a serving placement prints the serving word and the gate half is
@@ -80,6 +79,7 @@ mod gate {
     use std::path::Path;
     use std::process::ExitStatus;
 
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
         SeatGate, check, no_residency_host, residency_lever_is,
@@ -214,7 +214,10 @@ mod gate {
         };
         let dir = serve_gate::dir_of(&c)?;
         std::fs::create_dir_all(&dir)?;
-        let mut ok = serve_gate::parallel_above_one_is_refused(&c, &dir)?;
+        let mut ok = serve_gate::second_slot_is_served(
+            &serve_gate::SecondSlot::of(&c, &file, Pass::Turns),
+            &dir,
+        )?;
         ok &= residency_default_is_the_machine(&c, &dir)?;
         ok &= serve_gate::served(&c, &dir)?;
         serve_gate::finish(&c, ok)

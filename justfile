@@ -664,7 +664,7 @@ gate-gpu-musespark-node:
 gate-gpu-musespark-load:
     BLOOMERY_MODEL=muse-spark ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_musespark_load && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_musespark_load'
 
-# The Muse Spark seat of bloomery-serve (gate_musespark_serve's doc): the seat plans one slot, refuses a second slot and a tier card, runs the common
+# The Muse Spark seat of bloomery-serve (gate_musespark_serve's doc): the seat plans one slot, serves two that answer as each does alone, refuses a tier card, runs the common
 # residency machine and plans the expert stream's ring by the common rule, loads the file at the context it was asked for and answers one chat turn
 # with its reasoning split out of the recipient protocol and its turn ending at the model's own end token (the last two chat clauses are the real
 # tier's, Tag::FileBound). Loads the whole model once, under the big-load
@@ -733,8 +733,8 @@ gate-gpu-solar2-serve:
     BLOOMERY_MODEL=solar-open2 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_solar2_serve && D=target/solar2-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_solar2_serve --dir $D'
 
 # The nemotron seat of bloomery-serve on Nemotron 3 Nano 4B Q4_K_M (gate_nemotron_serve's doc): `--plan` with no flag names its
-# default context (the ladder's rung, held by the ctx line and the rung above refused) and exits before any load, `--parallel 2` is
-# refused by name (the body holds one sequence); one server with no flag listens at the context its ctx line named, answers
+# default context (the ladder's rung, held by the ctx line and the rung above refused) and exits before any load; two
+# slots answer as each does alone (the shared slot clauses, two more loads); one server with no flag listens at the context its ctx line named, answers
 # /completion at temperature 0 with the ids NemotronHModel gives stepped directly on the same ids (prose, and the chat turn the
 # server's template renders), serves that turn on /v1/chat/completions (usage counts its ids), resends an edited prompt as a
 # fresh run that keeps nothing and an extended one that keeps the held positions, and, for each of five pairs of prompts (one
@@ -3308,9 +3308,9 @@ gate-ernie55-trunk:
 
 # --- ernie55serve ---
 
-# The ERNIE 5.5 Flash seat of bloomery-serve on the fixture cut (gate_ernie55_serve's doc): the hybrid owner's seat over the placed body, one
-# sequence, the checkpoint folder opened once on the main thread and loaded from its header and part source. `--parallel 2` is refused by name
-# before any plan; one server at ctx 4096 loads (arch ernie5_5, one slot, the cut's layers), listens, answers a chat turn and keeps the
+# The ERNIE 5.5 Flash seat of bloomery-serve on the fixture cut (gate_ernie55_serve's doc): the hybrid owner's seat over the placed body, the
+# checkpoint folder opened once on the main thread and loaded from its header and part source. Two slots answer as each does alone (the shared
+# slot clauses, two more loads); one server at ctx 4096 loads (arch ernie5_5, one slot, the cut's layers), listens, answers a chat turn and keeps the
 # prefix a request shares with the slot up to the last prompt call's end (a checkpoint of the HCA window and compressor rings; the first
 # reply wraps both rings, and the extended request's ids equal the same request's on an empty slot). The reasoning-split and turn-end clauses read the model's text and are the real folder's (Tag::FileBound). Fixture-only
 # (tools/ref/fixture-only.sh): the real folder's serve is the milestone's hand check. One card (any idle one). Predicted wall [derived: two
@@ -5037,9 +5037,9 @@ gate-gpu-glimmer-dflash:
 # --- end glimmer-dflash ---
 
 # --- ergo-serve (round ergoserve) ---
-# The ergo seat of bloomery-serve on the fixture's GGUF twin (gate_ergo_serve's doc): the seat serves one sequence on one card and
+# The ergo seat of bloomery-serve on the fixture's GGUF twin (gate_ergo_serve's doc): the seat serves its sequences in turns on one card and
 # feeds its prompt through the body's batched pass. `--plan` names the default context and prices the pass (`prompt_pass`), and
-# under BLOOMERY_PREFILL=steps plans no pass; `--parallel 2` is refused by name. One server as a user starts it loads pinned at the
+# under BLOOMERY_PREFILL=steps plans no pass; two slots answer as each does alone (the shared slot clauses). One server as a user starts it loads pinned at the
 # context its line named (`pin_main` on, `pinned`), tokenizes an English and a Korean sentence as the file's own vocabulary does,
 # renders the file's chat template (one turn, a system turn, a history), answers a chat on /v1/chat/completions and /v1/messages with
 # the reasoning split off, keeps a resent answer's held sequence, keeps a prefix cut within the window rings' reach and none below it
@@ -5054,6 +5054,18 @@ gate-gpu-glimmer-dflash:
 gate-gpu-ergo-serve:
     BLOOMERY_TIER=fixture BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-serve && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,ergo --release --bin bloomery-serve --bin gate_ergo_serve --bin generate_ergo && D=target/ergo-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_serve --gguf "$__g" --dir $D'
 # --- end ergo-serve ---
+
+# --- slots-serve (round slotgate) ---
+# The slot clauses of the bloomery-serve seats with no serve gate of their own (gate_slots_serve's doc): `--parallel 2` is planned
+# and loaded, and two requests in flight at once answer the ids each answers alone and one slot answers in turn, so a slot switch
+# carries every store a step reads. Fixture-only (tools/ref/fixture-only.sh). One card (any idle one). Predicted wall [derived: two
+# plan-only starts and two fixture loads, and a first start of the new binary's GPU code ~25 s]: under 3 min after a warm build.
+gate-gpu-raon1-slots:
+    BLOOMERY_TIER=fixture BLOOMERY_MODEL=raon1 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-raon1-slots && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_slots_serve && D=target/raon1-slots-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_slots_serve --model raon1 --dir $D'
+
+gate-gpu-glimmer-slots:
+    BLOOMERY_TIER=fixture BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-slots && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glimmer --release --bin bloomery-serve --bin gate_slots_serve && D=target/glimmer-slots-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_slots_serve --model glimmer --dir $D'
+# --- end slots-serve ---
 
 # --- inkling2-model ---
 # inkling2 (the Mini and the Small, one program) header gate: the reader's refusals on synthetic headers (a loop that is not
@@ -5515,8 +5527,8 @@ gate-gpu-kimik3-place:
 # --- end kimik3place ---
 # --- kimik3serve ---
 
-# The Kimi K3 seat of bloomery-serve on the K3 fixture (gate_kimi_k3_serve's doc): the hybrid owner's seat over the placed body, one sequence, the
-# prompt stepped one id at a time. `--parallel 2` is refused by name before any plan; the residency lever is `off` unset (why `prefill_steps`) and
+# The Kimi K3 seat of bloomery-serve on the K3 fixture (gate_kimi_k3_serve's doc): the hybrid owner's seat over the placed body, the
+# prompt stepped one id at a time. Two slots answer as each does alone (the shared slot clauses, two more loads); the residency lever is `off` unset (why `prefill_steps`) and
 # `off` set, and `mid-p0-s1` is refused by name; one server at ctx 4096 loads (arch kimi-k3, one slot, the file's layers), listens and answers
 # a chat turn, keeps the prefix a request shares with the slot up to the last prompt call's end (a checkpoint of the delta layers' state and conv
 # rings; the first reply wraps the conv ring, and the extended request's ids equal the same request's on an empty slot, cache-off arm where the
@@ -5674,8 +5686,9 @@ gate-inkling2-media:
 # --- end inkling2-media ---
 # --- inkling2serve ---
 
-# The Inkling 2 seat of bloomery-serve on the Inkling 2 fixture (gate_inkling2_serve's doc): the whole model on one card, one sequence, the
-# prompt fed by the body's prompt rule. `--plan` names the default context and `--parallel 2` is refused by name; one server loads (arch
+# The Inkling 2 seat of bloomery-serve on the Inkling 2 fixture (gate_inkling2_serve's doc): the whole model on one card, the
+# prompt fed by the body's prompt rule. `--plan` names the default context; two slots answer as each does alone (the shared slot clauses, two
+# more loads); one server loads (arch
 # inkling2, one slot, a captured step graph) at the context its line named; the five oracle prompts tokenize to the reference's ids; the chat
 # template renders a user turn byte for byte; a chat turn counts the template's ids; a forced call parses into `tool_calls` and none is
 # read at `tool_choice: none`; the server's greedy ids equal the body's own for the oracle prompts (the 1,038-id one past the window) and

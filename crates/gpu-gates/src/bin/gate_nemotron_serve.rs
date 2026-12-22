@@ -7,7 +7,7 @@
 //!
 //!     gate_nemotron_serve --dir <dir>
 //!
-//! The seat serves one sequence on one card (`--parallel` above 1 is refused by name), feeds a
+//! The seat serves its resident sequences in turns on one card (`--parallel N`), feeds a
 //! prompt through the body's batched prompt call, and keeps a prefix a request shares with the
 //! slot where it is the whole held sequence or a checkpoint of the Mamba-2 state stands at or
 //! below it (the state cannot step back; a prompt call takes a checkpoint at its end, at its
@@ -32,8 +32,10 @@
 //!   its plan's largest nor that largest's cell, is red; a seat whose refusal names no largest,
 //!   whose largest does not plan, or whose plan stands above the largest its refusal names, is
 //!   red on that ask.
-//! - `parallel_above_one_is_refused`: `--parallel 2 --plan` exits non-zero, its stderr names the
-//!   body's one sequence, and no `plan` record is printed (the refusal comes before any plan).
+//! - `plan_names_the_slots`, `slots_together_as_alone`, `two_slots_load`: the shared slot clauses
+//!   (`shared/serve_gate.rs`'s `second_slot_is_served`; the last two load the file at two slots of
+//!   4,096 positions): two sequences switched in turns answer as each does alone. FAIL-first: a swap that
+//!   leaves the Mamba-2 stores where they stand is red.
 //!
 //! One server as a user starts it, `--port 0` and no other flag:
 //!
@@ -224,6 +226,14 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(feature = "deepseek41")]
+#[allow(
+    dead_code,
+    reason = "the shared clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/serve_gate.rs"]
+mod serve_gate;
+
+#[cfg(feature = "deepseek41")]
 mod gate {
     use std::path::Path;
     use std::time::Duration;
@@ -232,6 +242,7 @@ mod gate {
     use bloomery_gpu::checkpoint::{Marked, prompt_marked};
     use bloomery_gpu::model::{ChainBody, Rollback};
     use bloomery_gpu::{Gpu, GpuError, GpuModel, NemotronHModel, NemotronHMoeModel};
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::ctx_ladder::{
         Asked, above_default, ctx_line, default_line_held, field,
     };
@@ -251,6 +262,8 @@ mod gate {
     use model::arch::nemotron_h_moe::place::{self as moe_place, Experts, PassDims};
     use model::placement::{CardTotals, PlanLevers};
     use serde_json::json;
+
+    use crate::serve_gate;
 
     const USAGE: &str = "usage: gate_nemotron_serve --dir <dir>";
 
@@ -315,8 +328,8 @@ mod gate {
     /// its last three to the cut rule: all four here.
     const MARKED_RUNS: [usize; 5] = [14, 13, 13, 13, 5];
 
-    /// The words of the refusal of a second slot.
-    const ONE_SEQUENCE: &str = "holds one sequence";
+    /// The context of one slot in the shared slot clauses: past every prompt and answer they send.
+    const SLOT_CTX: u64 = 4096;
 
     /// This gate's seat: the one server's model word and the kinds it prints.
     const SEAT: SeatGate = SeatGate {
@@ -430,26 +443,22 @@ mod gate {
         Ok((ctx_line(&text).and_then(|l| field(l, "ctx")), ok))
     }
 
-    /// `parallel_above_one_is_refused` (the module header).
-    fn parallel_above_one_is_refused(dir: &Path, file: &Path) -> Result<bool, GateError> {
-        let mut ok = true;
-        let (status, log, text) = SEAT.plan(dir, "refuse-parallel", file, &["--parallel", "2"])?;
-        let named = text.contains(ONE_SEQUENCE);
-        let no_plan = log.first(&record::PLAN)?.is_none();
-        println!(
-            "refuse-parallel: exit non-zero {}; names {ONE_SEQUENCE:?} {named}; no plan record \
-             {no_plan}",
-            !status.success()
-        );
-        if !named {
-            println!("refuse-parallel stderr:\n{text}");
-        }
-        check(
-            &mut ok,
-            "parallel_above_one_is_refused",
-            !status.success() && named && no_plan,
-        );
-        Ok(ok)
+    /// The shared slot clauses (`shared/serve_gate.rs`, the module header) at [`SLOT_CTX`]
+    /// positions a slot: a switch carries the Mamba-2 stores with the K/V planes.
+    fn second_slot_is_served(dir: &Path, file: &Path) -> Result<bool, GateError> {
+        serve_gate::second_slot_is_served(
+            &serve_gate::SecondSlot {
+                gate: "gate_nemotron_serve",
+                model: SEAT.model,
+                kinds: SEAT.kinds,
+                load: &record::LOAD_NEMOTRON,
+                listening: &record::LISTENING_NEMOTRON,
+                file,
+                ctx: SLOT_CTX,
+                pass: Pass::Turns,
+            },
+            dir,
+        )
     }
 
     /// `n` greedy ids from where `m` stands after `first`, each answer fed back.
@@ -1466,7 +1475,7 @@ mod gate {
         let mut ok = true;
         let (default_ctx, pass) = plan_only_names_its_default(&dir, &file)?;
         ok &= pass;
-        ok &= parallel_above_one_is_refused(&dir, &file)?;
+        ok &= second_slot_is_served(&dir, &file)?;
         let (answers, pass) = served(&dir, &file, default_ctx, body, layers)?;
         ok &= pass;
         if let Some(a) = answers {
@@ -1476,9 +1485,10 @@ mod gate {
             return Err(checks_failed());
         }
         println!(
-            "PASSED: gate_nemotron_serve the seat plans its default and says so, refuses a second \
-             slot, loads at the context it named, answers the session's ids, serves the chat turn, \
-             and keeps a prefix where the sequence stands or a checkpoint of it"
+            "PASSED: gate_nemotron_serve the seat plans its default and says so, serves two slots \
+             that answer as each does alone, loads at the context it named, answers the session's \
+             ids, serves the chat turn, and keeps a prefix where the sequence stands or a \
+             checkpoint of it"
         );
         Ok(())
     }

@@ -4,7 +4,7 @@
 //!     gate_mistral5_serve --dir <dir>
 //!
 //! On the folder `BLOOMERY_REF_MODEL` names (the Nano's). Real tier only (no fixture cut of the
-//! family serves a chat turn). The seat serves one sequence on one card. Every server is
+//! family serves a chat turn). The seat serves its sequences in turns on one card. Every server is
 //! `bloomery-serve --model mistral5 -m <folder> …` beside this binary, `BLOOMERY_REF_MODEL`
 //! removed from its environment. Logs per server in `<dir>/<name>/` (`server.err`, the answers).
 //! The recipe sets `BLOOMERY_CARD_EXPERTS_CAP` below what either plan's card holds, so the body
@@ -46,7 +46,12 @@
 //!   round's mutant: that flag forced on in `Body::load`, every clause that puts a state back red.
 //!
 //! The server:
-//! - `parallel_above_one_is_refused`, `load_and_listen`, `chat_answers_a_turn`,
+//! - `plan_names_the_slots`, `slots_together_as_alone`, `two_slots_load`: the shared slot clauses
+//!   (`serve_gate::second_slot_is_served`): two sequences switched in turns answer as each does
+//!   alone, so a switch carries each GDP block's conv ring and recurrent state with the K/V planes
+//!   and the indexer's keys (`Mixers::swap_seq`). FAIL-first: a swap that leaves the GDP state
+//!   where it stands is red.
+//! - `load_and_listen`, `chat_answers_a_turn`,
 //!   `chat_splits_the_reasoning_at_the_models_tags`, `chat_ends_at_the_turn_end`,
 //!   `live_slot_keeps_the_prefix`: the shared clauses (`shared/serve_gate.rs`), the prefix clause
 //!   at the checkpoint cut's fact with the pass's band ([`serve_gate::Cut::CheckpointBand`]):
@@ -133,9 +138,11 @@
 //! stage-card reserve the plan counts):
 //! - `tower_reserve_is_planned`: `--plan` with `--mmproj <folder>` exits 0 and plans fewer card experts
 //!   than `--plan` without it (the card holds the tower's weights and activations,
-//!   `card::of` bytes), and `--plan` on the folder alone drops the tower by name
-//!   (`vision_seat ... seat=not-loaded`, `vision::kept`: an auto-discovered tower that costs the
-//!   plan experts stays off); both under no expert cap.
+//!   `card::of` bytes: `vision_seat ... seat=stage-reserve`), and `--plan` on the folder alone
+//!   seats its own tower on demand (`seat=on-demand reserve=0`, `vision_seat::kept`: an
+//!   auto-discovered tower whose reserve would cost the plan experts is loaded for an image and
+//!   freed after it) at the experts of `--plan --no-mmproj`; all under no expert cap. FAIL-first by
+//!   reading: a tower kept resident on the folder alone plans fewer experts than `--no-mmproj`.
 //! - `image_chat_answers_as_the_cli`: one chat with `tools/ref/vision/scenes/photo-toaster.png`
 //!   (an OpenAI `image_url` part) answers, greedy, the ids `generate_mistral5_image`'s path answers in
 //!   this process on the same plan: the tower (`Encoder::load_from` over the folder's consolidated
@@ -226,6 +233,7 @@ mod gate {
 
     use bloomery_gpu::checkpoint::bytes::{Put, Take};
     use bloomery_gpu::folder::Folder;
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::generate::Place;
     use bloomery_gpu_gates::record::Log;
     use bloomery_gpu_gates::serve_client::{
@@ -352,7 +360,10 @@ mod gate {
         std::fs::create_dir_all(&dir)?;
         let mut ok = true;
         let (prompt, body_ids, shape) = body_clauses(&folder, &mut ok)?;
-        ok &= serve_gate::parallel_above_one_is_refused(&c, &dir)?;
+        ok &= serve_gate::second_slot_is_served(
+            &serve_gate::SecondSlot::of(&c, &folder, Pass::Turns),
+            &dir,
+        )?;
         // The off arm: the shared clauses' exact holds and the body's ids need the experts where the
         // plan put them, which the seat's unset machine does not keep.
         ok &= serve_gate::served_with_more(
@@ -1727,33 +1738,51 @@ mod gate {
                 (bloomery_levers::CARD_EXPERTS_CAP, None),
                 (bloomery_levers::RESIDENCY, Some(OFF)),
             ];
-            let experts = |name: &str, args: &[&str]| -> Result<(bool, u64, String), GateError> {
-                let (status, log, text) = seat.plan_under((dir, name), folder, args, &uncapped)?;
+            // A run's exit, its card experts and its tower's seat word and reserve.
+            type Planned = (bool, u64, Option<(String, u64)>);
+            let experts = |name: &str, args: &[&str]| -> Result<Planned, GateError> {
+                let mut all = vec!["--ctx", ctx.as_str()];
+                all.extend(args);
+                let (status, log, _) = seat.plan_under((dir, name), folder, &all, &uncapped)?;
                 let held = match log.first(&record::PLAN)? {
                     Some(r) => r.u64("card_experts")?,
                     None => 0,
                 };
-                Ok((status.success(), held, text))
+                let tower = match log.first(&record::VISION_SEAT)? {
+                    Some(r) => Some((r.word("seat")?.to_owned(), r.u64("reserve")?)),
+                    None => None,
+                };
+                Ok((status.success(), held, tower))
             };
-            let (plain_ok, plain, dropped) =
-                experts("image-plan-folder", &["--ctx", ctx.as_str()])?;
-            let (with_ok, with, _) = experts(
-                "image-plan-mmproj",
-                &["--ctx", ctx.as_str(), "--mmproj", mmproj],
-            )?;
+            let (none_ok, none, no_tower) = experts("image-plan-no-mmproj", &["--no-mmproj"])?;
+            let (plain_ok, plain, own) = experts("image-plan-folder", &[])?;
+            let (with_ok, with, asked) = experts("image-plan-mmproj", &["--mmproj", mmproj])?;
             println!(
-                "image plan at ctx {CTX}: the folder alone plans {plain} card experts (exit ok \
-                 {plain_ok}); with --mmproj {with} (exit ok {with_ok}), the tower costs {} experts",
-                plain.saturating_sub(with)
+                "image plan at ctx {CTX}: --no-mmproj plans {none} card experts (exit ok \
+                 {none_ok}, tower {no_tower:?}); the folder alone {plain} (exit ok {plain_ok}, \
+                 tower {own:?}); with --mmproj {with} (exit ok {with_ok}, tower {asked:?}), the \
+                 tower costs {} experts",
+                none.saturating_sub(with)
             );
-            let named = dropped.contains("seat=not-loaded");
+            let on_demand = own == Some(("on-demand".to_owned(), 0)) && plain == none;
+            let reserved = asked
+                .as_ref()
+                .is_some_and(|(seat, reserve)| seat == "stage-reserve" && *reserve > 0);
             println!(
-                "image plan: the folder's own tower dropped by name on the plan alone: {named}"
+                "image plan: the folder's own tower is on demand and costs no expert {on_demand}; \
+                 --mmproj keeps it on the card {reserved}"
             );
             check(
                 &mut ok,
                 "tower_reserve_is_planned",
-                plain_ok && with_ok && with > 0 && with < plain && named,
+                none_ok
+                    && plain_ok
+                    && with_ok
+                    && no_tower.is_none()
+                    && on_demand
+                    && reserved
+                    && with > 0
+                    && with < plain,
             );
             Ok(ok)
         }

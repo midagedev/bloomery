@@ -72,13 +72,13 @@ fn a_command_line_lever_alias_with_placement_is_a_value() {
 }
 
 #[test]
-fn nemotron_refuses_multiple_sequences_before_the_fetch() {
+fn the_host_seat_refuses_multiple_sequences_before_the_fetch() {
     refused(
-        "nemotron-parallel",
-        "nemotron",
+        "host-parallel",
+        "host",
         &["--parallel", "2"],
         None,
-        "--parallel 2: the nemotron body holds one sequence",
+        "--parallel 2: the host body holds one sequence",
     );
 }
 

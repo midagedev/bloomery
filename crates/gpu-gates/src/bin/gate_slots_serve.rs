@@ -1,0 +1,114 @@
+//! `gate_slots_serve` — the slot clauses of the `bloomery-serve` seats that have no serve gate of
+//! their own, on the file of the profile (`BLOOMERY_REF_MODEL`; the fixture under the fixture
+//! tier).
+//!
+//!     gate_slots_serve --model <raon1|glimmer|flint> --dir <dir>
+//!
+//! The shared clauses (`shared/serve_gate.rs`'s `second_slot_is_served`) at two slots of [`CTX`]
+//! positions: `plan_names_the_slots`, `slots_together_as_alone`, `two_slots_load`. Two sequences
+//! switched in turns answer as each does alone, so a switch carries every store a step reads:
+//! Raon 1's delta stores, latent caches and lane word (`raon1::body`'s `swap_seq`), Glimmer's and
+//! Flint's K/V. FAIL-first: a `swap_seq` that leaves the recurrent stores (or the K/V planes) where
+//! they stand is red.
+//!
+//! A seat that gets a serve gate of its own runs the clauses there and leaves this table.
+
+#[cfg(feature = "deepseek41")]
+fn main() -> std::process::ExitCode {
+    bloomery_gpu_gates::exit_with("gate_slots_serve", gate::run())
+}
+
+#[cfg(feature = "deepseek41")]
+#[allow(
+    dead_code,
+    reason = "the shared clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/serve_gate.rs"]
+mod serve_gate;
+
+#[cfg(feature = "deepseek41")]
+mod gate {
+    use std::path::PathBuf;
+
+    use bloomery_gpu_gates::bind::Pass;
+    use bloomery_gpu_gates::record::{self, Kind};
+    use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path};
+
+    use crate::serve_gate;
+
+    const USAGE: &str = "usage: gate_slots_serve --model <raon1|glimmer|flint> --dir <dir>";
+
+    /// The context of one slot: past every prompt and answer the clauses send.
+    const CTX: u64 = 4096;
+
+    /// A seat's server records: every kind it prints, its load and its listening record.
+    type Records = (&'static [&'static Kind], &'static Kind, &'static Kind);
+
+    /// The seats of the table, each with its server's records.
+    fn records(model: &str) -> Option<(&'static str, Records)> {
+        let hybrid: Records = (
+            record::BLOOMERY_SERVE_HYBRID,
+            &record::LOAD_HYBRID,
+            &record::LISTENING_HYBRID,
+        );
+        match model {
+            "raon1" => Some((
+                "raon1",
+                (
+                    record::BLOOMERY_SERVE_RAON1,
+                    &record::LOAD_RAON1,
+                    &record::LISTENING_RAON1,
+                ),
+            )),
+            "glimmer" => Some(("glimmer", hybrid)),
+            "flint" => Some(("flint", hybrid)),
+            _ => None,
+        }
+    }
+
+    /// The `--model W --dir D` of the run.
+    fn args() -> Result<(String, PathBuf), GateError> {
+        let (mut model, mut dir) = (None, None);
+        let mut it = std::env::args().skip(1);
+        while let Some(flag) = it.next() {
+            let v = it
+                .next()
+                .ok_or_else(|| format!("{flag} needs a value: {USAGE}"))?;
+            match flag.as_str() {
+                "--model" => model = Some(v),
+                "--dir" => dir = Some(PathBuf::from(v)),
+                other => return Err(format!("unknown argument {other:?}: {USAGE}").into()),
+            }
+        }
+        Ok((model.ok_or(USAGE)?, dir.ok_or(USAGE)?))
+    }
+
+    pub fn run() -> Result<(), GateError> {
+        let (word, dir) = args()?;
+        let (model, (kinds, load, listening)) =
+            records(&word).ok_or_else(|| format!("--model {word:?}: {USAGE}"))?;
+        std::fs::create_dir_all(&dir)?;
+        let file = ref_model_path()?;
+        let ok = serve_gate::second_slot_is_served(
+            &serve_gate::SecondSlot {
+                gate: "gate_slots_serve",
+                model,
+                kinds,
+                load,
+                listening,
+                file: &file,
+                ctx: CTX,
+                pass: Pass::Turns,
+            },
+            &dir,
+        )?;
+        if !ok {
+            return Err(checks_failed());
+        }
+        println!(
+            "PASSED: gate_slots_serve the {model} seat plans and loads two slots, and two requests \
+             in flight at once answer the ids each answers alone and one slot answers in turn"
+        );
+        Ok(())
+    }
+}

@@ -6,7 +6,7 @@
 //!
 //!     gate_musespark_serve --dir <dir>
 //!
-//! The seat serves one sequence (`--parallel` above 1 is refused by name) on one card, or on plan
+//! The seat serves its resident sequences in turns (`--parallel N`) on one card, or on plan
 //! (b′) where the census holds two (the A6000 the stage, the 3090 an expert tier), runs the
 //! common residency machine over the routed experts its plan placed, streams the host experts
 //! of a prompt call by the common rule (`BLOOMERY_XSTREAM`) and serves no draft: the file holds
@@ -76,9 +76,10 @@
 //!   a seat that resolves no word prints no line and the clause is red; a seat whose residency
 //!   machine runs over the all-card plan resolves `mid-p0-s1` and the clause is red on the
 //!   lever and on the line.
-//! - `parallel_above_one_is_refused` (shared): `--parallel 2 --plan` exits non-zero, its stderr
-//!   names the body's one sequence, and no `plan` record is printed. FAIL-first: a seat that takes
-//!   a second slot (`Tiered::RESIDENT`) prints its plan and the clause is red.
+//! - `plan_names_the_slots`, `slots_together_as_alone`, `two_slots_load` (shared,
+//!   `serve_gate::second_slot_is_served`; the last two load the file): two sequences switched in
+//!   turns answer as each does alone. FAIL-first: a swap that leaves the K/V planes where they stand
+//!   is red.
 //!
 //! One server as a user starts it, `--port 0` and `--ctx` [`CTX`] (shared):
 //!
@@ -144,6 +145,7 @@ mod gate {
     use std::path::Path;
     use std::process::ExitStatus;
 
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
         SeatGate, check, no_residency_host, residency_lever_is, residency_lever_resolved,
@@ -498,12 +500,12 @@ mod gate {
             return Err(checks_failed());
         }
         println!(
-            "PASSED: gate_musespark_serve the seat plans one slot, plans the expert tier card where \
-             two cards are in view and refuses it where one is, refuses a second slot, runs the \
-             residency machine and plans the stream's ring by the common rule, loads at the \
-             context it was asked for, answers a \
-             chat turn with its reasoning split out of the recipient protocol and its turn ended \
-             at the model's own end token, and keeps the prefix a request shares with the slot \
+            "PASSED: gate_musespark_serve the seat plans one slot, plans the expert tier card \
+             where two cards are in view and refuses it where one is, serves two slots that \
+             answer as each does alone, runs the residency machine and plans the stream's ring by \
+             the common rule, loads at the context it was asked for, answers a chat turn with its \
+             reasoning split out of the recipient protocol and its turn ended at the model's own \
+             end token, and keeps the prefix a request shares with the slot \
              (live_slot_keeps_the_prefix)"
         );
         Ok(())
@@ -518,7 +520,10 @@ mod gate {
         ok &= place_bp_follows_the_cards(&c, &dir, two)?;
         ok &= residency_default_is_the_machine(&c, &dir)?;
         ok &= stream_ring_is_planned(&c, &dir)?;
-        ok &= serve_gate::parallel_above_one_is_refused(&c, &dir)?;
+        ok &= serve_gate::second_slot_is_served(
+            &serve_gate::SecondSlot::of(&c, &ref_model_path()?, Pass::Turns),
+            &dir,
+        )?;
         ok &= serve_gate::served_with(&c, &dir, ASK)?;
         ok &= xstream_line_follows_the_rule(&c, &dir)?;
         finish(ok)
