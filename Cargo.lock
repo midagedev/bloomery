@@ -204,6 +204,7 @@ dependencies = [
  "bloomery-models",
  "bloomery-os",
  "bloomery-runtime",
+ "bloomery-threads",
  "cuda-core",
  "cuda-device",
  "cuda-host",

@@ -290,8 +290,9 @@ fn check_tokens(what: &'static str, b: &GlueBatch, m: usize) -> Result<(), GpuEr
 }
 
 /// The rows a prompt batch's images carry, read for the whole batch at once:
-/// every token's embedding row, then every site's rows of every token hashed
-/// first, the reads of all of them started together (one `WILLNEED` a row,
+/// every token's embedding row, then every site's rows of every token: those
+/// the page cache holds by a read of the file ([`engram::Site::read_cached`]),
+/// the others' reads started together (one `WILLNEED` a row,
 /// [`engram::Site::prefetch`]) and only then copied, so a cold row's read is
 /// in flight beside every other's rather than behind the one before it. The
 /// bytes are the table's, as [`StepRows`] reads them for a step.
@@ -307,14 +308,21 @@ pub struct PromptRows {
     ctx: Vec<u64>,
     /// One token's ids of every column of every site.
     all: Vec<u32>,
-    /// `[token][site][n_cols]` for the batch's tokens, and per site the same
-    /// ids in token order, the site's one prefetch.
+    /// `[token][site][n_cols]` for the batch's tokens.
     ids: Vec<u32>,
-    site_ids: Vec<Vec<u32>>,
+    /// Per site, the tokens the page cache did not hold every row of.
+    cold: Vec<ColdRows>,
     embd_rows: Vec<u8>,
     engram_rows: Vec<u8>,
     /// Tokens the last fill read.
     tokens: usize,
+}
+
+/// Tokens whose rows of one site a fill reads from the device, and the rows'
+/// ids in token order: the site's one prefetch.
+struct ColdRows {
+    tokens: Vec<usize>,
+    ids: Vec<u32>,
 }
 
 impl StepRows {
@@ -334,8 +342,11 @@ impl StepRows {
             ctx: vec![0; self.ctx.len()],
             all: vec![0; self.all.len()],
             ids: vec![0; cap * sites * self.n_cols],
-            site_ids: (0..sites)
-                .map(|_| Vec::with_capacity(cap * self.n_cols))
+            cold: (0..sites)
+                .map(|_| ColdRows {
+                    tokens: Vec::with_capacity(cap),
+                    ids: Vec::with_capacity(cap * self.n_cols),
+                })
                 .collect(),
             embd_rows: vec![0; cap * self.embd_bytes],
             engram_rows: vec![0; cap * sites * self.n_cols * self.row_bytes],
@@ -412,29 +423,40 @@ impl PromptRows {
             }
             t += m;
         }
-        for (s, list) in self.site_ids.iter_mut().enumerate() {
-            list.clear();
-            for k in (0..total).filter(|&k| !is_media(k)) {
-                list.extend_from_slice(&self.ids[(k * sites + s) * self.n_cols..][..self.n_cols]);
-            }
-        }
-        for (site, list) in self.engram.sites().zip(&self.site_ids) {
-            site.prefetch(list).map_err(|e| GpuError::plan(WHAT, e))?;
-        }
+        // A token's rows of a site, all of them in the page cache, are read
+        // there at once; the others' device reads start together and only then
+        // are waited for.
         let site_bytes = self.n_cols * self.row_bytes;
-        for k in 0..total {
-            let out = &mut self.engram_rows[k * sites * site_bytes..][..sites * site_bytes];
-            if is_media(k) {
-                out.fill(0);
-                continue;
+        for (s, (site, cold)) in self.engram.sites().zip(&mut self.cold).enumerate() {
+            let of_site =
+                |k: usize| (k * sites + s) * self.n_cols..(k * sites + s + 1) * self.n_cols;
+            let bytes = |k: usize| (k * sites + s) * site_bytes..(k * sites + s + 1) * site_bytes;
+            cold.tokens.clear();
+            cold.ids.clear();
+            for k in 0..total {
+                let out = &mut self.engram_rows[bytes(k)];
+                if is_media(k) {
+                    out.fill(0);
+                    continue;
+                }
+                let ids = &self.ids[of_site(k)];
+                let held = site
+                    .read_cached(ids, out)
+                    .map_err(|e| GpuError::plan(WHAT, e))?;
+                if !held {
+                    cold.tokens.push(k);
+                    cold.ids.extend_from_slice(ids);
+                }
             }
-            for ((site, ids), dst) in self
-                .engram
-                .sites()
-                .zip(self.ids[k * token_ids..][..token_ids].chunks_exact(self.n_cols))
-                .zip(out.chunks_exact_mut(site_bytes))
-            {
-                site.copy_rows(ids, dst)
+            if !cold.ids.is_empty() {
+                site.prefetch(&cold.ids)
+                    .map_err(|e| GpuError::plan(WHAT, e))?;
+            }
+        }
+        for (s, (site, cold)) in self.engram.sites().zip(&self.cold).enumerate() {
+            for (&k, ids) in cold.tokens.iter().zip(cold.ids.chunks_exact(self.n_cols)) {
+                let out = &mut self.engram_rows[(k * sites + s) * site_bytes..][..site_bytes];
+                site.copy_rows(ids, out)
                     .map_err(|e| GpuError::plan(WHAT, e))?;
             }
         }

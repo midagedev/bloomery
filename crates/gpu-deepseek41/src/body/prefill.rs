@@ -114,6 +114,7 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use cuda_core::{CudaEvent, sys};
@@ -1013,11 +1014,11 @@ impl BatchSet {
 pub(super) struct Batch {
     /// `BLOOMERY_PREFILL_GROUP` as the buffers were made for it.
     group: usize,
-    /// The chunk images' host builder, the chunks' plans, every batch's
-    /// chunk images laid end to end on the host — [`CHUNKS_MAX`] a batch —
-    /// and their card copy.
-    image: StepImage,
-    plans: Vec<StepPlan>,
+    /// Where a chunk image's fields lie, a seat a pool worker to build images
+    /// in, every batch's chunk images laid end to end on the host —
+    /// [`CHUNKS_MAX`] a batch — and their card copy.
+    layout: ImageLayout,
+    seats: Vec<Mutex<PlanSeat>>,
     images: Vec<u32>,
     params: DeviceBuffer<u32>,
     /// The attention piece over images of [`CHUNK`] tokens, a row of words
@@ -1026,7 +1027,6 @@ pub(super) struct Batch {
     proj: AttnBatch,
     glue: GlueBatch,
     ffn: FfnBatch,
-    rows: PromptRows,
     /// Per batch of a group, its own buffers.
     sets: Vec<BatchSet>,
     /// A chunk's latent rows before its commit, row `p % CHUNK` for position
@@ -1057,6 +1057,63 @@ pub(super) struct Batch {
     /// allocation granule they are rounded at ([`Batch::device_bytes`]).
     parts: Parts,
     granule: std::num::NonZeroU64,
+}
+
+/// Chunks a [`PlanSeat`] reads the rows of at a time: 64 tokens' reads in
+/// flight a worker.
+const SEAT_CHUNKS: usize = 8;
+
+/// What one pool worker builds chunk images with: the image's builder, the
+/// chunks' plans and their rows read from the file.
+struct PlanSeat {
+    image: StepImage,
+    plans: Vec<StepPlan>,
+    rows: PromptRows,
+}
+
+/// A chunk of a group as [`Body::plan_group`] builds its image: its positions,
+/// and per token of it whether it is a media position (empty on a text call).
+struct PlanChunk<'a> {
+    at: Range<usize>,
+    media: &'a [bool],
+}
+
+impl PlanSeat {
+    /// The images of `chunks`, consecutive positions of a call, into `out`,
+    /// an image a chunk: each planned after the tokens before it (`history`,
+    /// which holds the chunks' own) with the positions `dead` dead, the rows
+    /// of [`SEAT_CHUNKS`] chunks read together.
+    fn build(
+        &mut self,
+        file: &Split,
+        planner: &Planner,
+        history: (&[u32], &[Range<u32>]),
+        chunks: &[PlanChunk<'_>],
+        out: &mut [&mut [u32]],
+    ) -> Result<(), GpuError> {
+        let (ids, dead) = history;
+        for (cs, outs) in chunks.chunks(SEAT_CHUNKS).zip(out.chunks_mut(SEAT_CHUNKS)) {
+            let mut media: Vec<bool> = Vec::new();
+            for (plan, c) in self.plans.iter_mut().zip(cs) {
+                let (before, from) = ids.split_at(c.at.start);
+                planner
+                    .plan_dead_into(&from[..c.at.len()], c.at.start as u32, before, dead, plan)
+                    .map_err(|e| GpuError::plan(WHAT, e))?;
+                media.extend_from_slice(c.media);
+            }
+            self.rows
+                .fill_media(file, &self.plans[..cs.len()], &media)?;
+            let mut t = 0;
+            for ((plan, c), out) in self.plans.iter().zip(cs).zip(outs) {
+                let at = t..t + c.at.len();
+                t = at.end;
+                self.image
+                    .build(plan, self.rows.embd(at.clone())?, self.rows.engram(at)?)?;
+                out.copy_from_slice(self.image.words());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The prompt batch's media half, made once by [`prepare_media`]: per batch
@@ -1953,14 +2010,23 @@ impl Body {
                 }
             })?;
         let words = image.layout().words();
+        let seats = (0..threads::pool().threads())
+            .map(|_| {
+                Ok(Mutex::new(PlanSeat {
+                    image: StepImage::new(image.layout().clone(), &window, &yarn)?,
+                    plans: vec![StepPlan::default(); SEAT_CHUNKS],
+                    rows: self.rows.prompt_rows(SEAT_CHUNKS * CHUNK),
+                }))
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
         let batch = Batch {
             group,
-            plans: vec![StepPlan::default(); CHUNKS_MAX],
+            layout: image.layout().clone(),
+            seats,
             images: vec![0; sets * CHUNKS_MAX * words],
             params,
             glue,
             ffn,
-            rows: self.rows.prompt_rows(T_MAX),
             sets: sets_made,
             staging,
             taps_host: bloomery_gpu::host_filled(T_MAX * tap_width),
@@ -1971,7 +2037,6 @@ impl Body {
             counts: PromptCounts::default(),
             stream: StreamCall::default(),
             media: None,
-            image,
             attn,
             proj,
             parts,
@@ -2494,35 +2559,67 @@ impl Body {
             missing: "the batch's buffers",
         })?;
         let first = members.first().map_or(0, |m| m.b);
-        let words = batch.image.layout().words();
-        let mut used = 0;
+        let words = batch.layout.words();
+        history.extend(ids);
+        let mut chunks = Vec::with_capacity(members.len() * CHUNKS_MAX);
+        let mut rows = Vec::with_capacity(chunks.capacity());
         for m in members {
-            let n = m.cuts.len();
-            for (plan, r) in batch.plans.iter_mut().zip(&m.cuts) {
-                let toks = &ids[r.start - first..r.end - first];
-                planner
-                    .plan_dead_into(toks, r.start as u32, history.ids(), history.media(), plan)
-                    .map_err(|e| GpuError::plan(WHAT, e))?;
-                history.extend(toks);
-            }
-            batch.rows.fill_media(file, &batch.plans[..n], &m.media)?;
             if let Some(call) = media {
                 stage_media(stream, batch.media.as_mut(), m, call)?;
             }
             for (k, r) in m.cuts.iter().enumerate() {
-                let at = r.start - m.b..r.end - m.b;
-                batch.image.build(
-                    &batch.plans[k],
-                    batch.rows.embd(at.clone())?,
-                    batch.rows.engram(at.clone())?,
-                )?;
-                let row = m.set * CHUNKS_MAX + k;
-                batch.images[row * words..(row + 1) * words].copy_from_slice(batch.image.words());
-                batch
-                    .proj
-                    .stage_tables(batch.image.layout(), batch.image.words(), m.set, at)?;
+                rows.push(m.set * CHUNKS_MAX + k);
+                chunks.push(PlanChunk {
+                    at: r.clone(),
+                    media: match m.media.is_empty() {
+                        true => &[],
+                        false => &m.media[r.start - m.b..r.end - m.b],
+                    },
+                });
             }
-            used = m.set * CHUNKS_MAX + n;
+        }
+        let used = rows.last().map_or(0, |r| r + 1);
+        // The images' places, one a chunk, dealt to the pool's workers in
+        // runs of consecutive chunks.
+        let mut places = batch.images[..used * words].chunks_exact_mut(words);
+        let mut next = 0;
+        let mut outs = Vec::with_capacity(chunks.len());
+        for &row in &rows {
+            outs.extend(places.nth(row - next));
+            next = row + 1;
+        }
+        let each = chunks.len().div_ceil(batch.seats.len()).max(1);
+        let jobs: Vec<_> = chunks
+            .chunks(each)
+            .zip(outs.chunks_mut(each).map(Mutex::new))
+            .zip(&batch.seats)
+            .collect();
+        let failed = Mutex::new(None);
+        let (seq_ids, dead) = (history.ids(), history.media());
+        threads::pool().for_each_chunk(jobs.len(), |r| {
+            for ((cs, out), seat) in &jobs[r] {
+                let mut seat = seat.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Err(e) = seat.build(file, planner, (seq_ids, dead), cs, &mut out) {
+                    let mut first = failed.lock().unwrap_or_else(PoisonError::into_inner);
+                    first.get_or_insert(e);
+                }
+            }
+        });
+        if let Some(e) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            return Err(e);
+        }
+        drop(jobs);
+        for m in members {
+            for (k, r) in m.cuts.iter().enumerate() {
+                let row = m.set * CHUNKS_MAX + k;
+                batch.proj.stage_tables(
+                    &batch.layout,
+                    &batch.images[row * words..][..words],
+                    m.set,
+                    r.start - m.b..r.end - m.b,
+                )?;
+            }
         }
         if let Some(need) = need.as_ref()
             && need.first == first
@@ -2741,7 +2838,7 @@ impl<'a> GroupCx<'a> {
     fn front(&mut self, m: &mut Member, observe: &mut BatchObserver<'_>) -> Result<(), GpuError> {
         let (gpu, n) = (self.gpu, self.n);
         let batch = &mut *self.batch;
-        let words = batch.image.layout().words();
+        let words = batch.layout.words();
         let s4 = HC_STREAMS * n;
         let row0 = m.set * CHUNKS_MAX;
         for k in 0..m.cuts.len() {
@@ -3006,7 +3103,7 @@ impl<'a> GroupCx<'a> {
         let (gpu, w, n) = (self.gpu, self.w, self.n);
         let l = self.layers.start + i;
         let batch = &mut *self.batch;
-        let words = batch.image.layout().words();
+        let words = batch.layout.words();
         let s4 = HC_STREAMS * n;
         let row0 = m.set * CHUNKS_MAX;
         let (u, b) = (m.u, m.b);

@@ -914,6 +914,46 @@ pub fn fadvise_dontneed(_file: &File, _at: u64, _len: u64) -> Result<(), OsError
     })
 }
 
+/// Read the bytes of `file` at `offset` into `buf` if the page cache holds all
+/// of them; whether it did. `false` leaves `buf` in part written, and no read
+/// of the device was started.
+///
+/// Linux: `preadv2(RWF_NOWAIT)`; a kernel or a file system without it answers
+/// `false`.
+#[cfg(target_os = "linux")]
+pub fn read_cached_at(file: &File, buf: &mut [u8], offset: u64) -> Result<bool, OsError> {
+    use std::os::fd::AsRawFd;
+    let (fd, at) = (file.as_raw_fd(), off(offset)?);
+    let iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    loop {
+        // SAFETY: the one iovec is `buf`, which this call borrows mutably, and
+        // the call writes at most its length into it.
+        let n = unsafe { libc::preadv2(fd, &raw const iov, 1, at, libc::RWF_NOWAIT) };
+        if let Ok(n) = usize::try_from(n) {
+            return Ok(n == buf.len());
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EAGAIN | libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(false),
+            _ => return Err(OsError::Io(e)),
+        }
+    }
+}
+
+/// Read the bytes of `file` at `offset` into `buf` if the page cache holds all
+/// of them; whether it did. `false` leaves `buf` in part written, and no read
+/// of the device was started.
+///
+/// macOS and Windows: the platform has no such read, so it answers `false`.
+#[cfg(any(target_os = "macos", windows))]
+pub fn read_cached_at(_file: &File, _buf: &mut [u8], _offset: u64) -> Result<bool, OsError> {
+    Ok(false)
+}
+
 /// Write the bytes of `file` over `at .. at + len` out to the drive.
 ///
 /// Linux: `sync_file_range` over the range. macOS: the platform has no
@@ -4542,6 +4582,60 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    /// A cached read answers from the page cache or not at all: the bytes where the cache holds
+    /// them, `false` where it holds none (and still `false` on a second call, so the first started
+    /// no read of the device), past the file's end, and on a file that has no such read (procfs).
+    /// The scratch file lies beside the test's binary: a build tree is on a disk file system, which
+    /// drops its pages, and a temporary directory may be memory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cached_read_answers_from_the_page_cache_alone() {
+        let exe = std::env::current_exe().expect("this binary");
+        let p = exe.with_file_name(format!("cached-read-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..3 * 65536u32).map(|i| (i * 31 % 251) as u8).collect();
+        std::fs::write(&p, &bytes).expect("the file is written");
+        let file = std::fs::File::open(&p).expect("the file opens");
+        let _ = std::fs::remove_file(&p);
+        let mut buf = vec![0u8; 5000];
+        let mut read = |file: &std::fs::File, at: u64| {
+            buf.fill(0);
+            super::read_cached_at(file, &mut buf, at).map(|held| (held, buf.clone()))
+        };
+        let (held, got) = read(&file, 65_537).expect("the pages were just written");
+        assert!(held, "the page cache holds what was just written");
+        assert_eq!(got, bytes[65_537..65_537 + 5000]);
+        let (held, _) = read(&file, bytes.len() as u64 - 4999).expect("the tail reads");
+        assert!(!held, "one byte past the end is not held");
+
+        file.sync_all().expect("the pages are written out");
+        super::fadvise_dontneed(&file, 0, 0).expect("the pages drop");
+        for call in 0..2 {
+            let (held, _) = read(&file, 65_537).expect("an absent page is no error");
+            assert!(!held, "call {call}: the dropped pages are absent");
+        }
+
+        let proc = std::fs::File::open("/proc/self/status").expect("procfs");
+        let (held, _) = read(&proc, 0).expect("a refused flag is no error");
+        assert!(!held, "procfs has no read of the cache alone");
+        let e = read(&file, u64::MAX).expect_err("the offset is too big");
+        assert!(
+            matches!(&e, OsError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput),
+            "{e}"
+        );
+    }
+
+    /// The platform without such a read answers `false`, whatever the cache holds.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_cached_read_is_never_held_here() {
+        let p = scratch("cached");
+        std::fs::write(&p, b"bloomery").expect("the file is written");
+        let file = std::fs::File::open(&p).expect("the file opens");
+        let held = super::read_cached_at(&file, &mut [0u8; 8], 0);
+        let _ = std::fs::remove_file(&p);
+        assert!(!held.expect("no error"));
     }
 
     /// A file's bytes are written out.
