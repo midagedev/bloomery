@@ -1,0 +1,18 @@
+# V4.1 Flash's prompt prologue (the chunk images: hashing, engram and embedding rows, plans) on the worker pool, its engram
+# rows read from the page cache by preadv2(RWF_NOWAIT), against the same commit's one-thread prologue through the mapping.
+# Measured before: 120 us a token at 16,384 ids (`stat prefill` prologue 1.97 s of a 33.9 s prompt); on the pool through the
+# mapping 37 us (609 ms), the rest page faults and madvise under the one mapping lock [derived]. Predicted now: ~10 us, 0.16 s.
+# The prologue is in series with the card and the host, so the wall loses its whole saving: 1.8 s of 33.9 = +5.6 %; at the
+# 37 us of the mapping it is +4.2 %.
+kind: ab
+question: does the pooled prologue save its whole term at 16,384 ids?
+term: pp tok/s of the pooled-prologue binary over the base binary @ prose:16384, ctx 32768, RTX 5090, DeepSeek-V4.1-Flash-1214 Q3_K_M + r8, residency off
+unit: %
+predict: +4.0..+6.5
+rounds: 3
+condition: one lease, three rounds, a warm-up arm first; both arms' plan lines say paged=0 and the same card expert count;
+  majflt of the timed arms near 0
+decide-in: hand the diff over as a landing of its own
+decide-below: read stat prefill's prologue in both arms: a saved prologue without a shorter wall means the wall holds another
+  term the prologue ran beside; name it before landing
+decide-above: the base's prologue is dearer than its own counter says (the page faults of its mapping); land it and re-price 64K

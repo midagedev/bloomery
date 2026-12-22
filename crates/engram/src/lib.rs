@@ -487,6 +487,36 @@ impl Site {
         self.view().copy_rows(ids, out)
     }
 
+    /// [`Site::copy_rows`] by reads of the file where the page cache holds
+    /// every row; whether it did. `false` leaves `out` in part written, and no
+    /// device read was started: [`Site::prefetch`] and [`Site::copy_rows`]
+    /// then read the rows.
+    ///
+    /// A row read this way costs one call and maps nothing. A touch of the
+    /// mapping maps a page, or the cached ones around it, under the process's
+    /// one lock over its mappings, which many threads gathering rows wait for.
+    pub fn read_cached(&self, ids: &[u32], out: &mut [u8]) -> Result<bool, EngramError> {
+        self.view().check_out(ids, out)?;
+        for (&id, slot) in ids
+            .iter()
+            .zip(out.chunks_exact_mut(self.row_bytes as usize))
+        {
+            if u64::from(id) >= self.rows {
+                return Err(EngramError::RowOutOfRange {
+                    name: self.name.clone(),
+                    id,
+                    rows: self.rows,
+                });
+            }
+            let held = os::read_cached_at(&self.file, slot, self.file_offset(id))
+                .map_err(|e| self.view().io("preadv2(RWF_NOWAIT)", e.into()))?;
+            if !held {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The table's rows in the mapping, as the row reads see them.
     fn view(&self) -> TableBytes<'_> {
         let at = self.base as usize;
@@ -817,18 +847,24 @@ impl TableBytes<'_> {
         Ok(vec)
     }
 
+    /// Refuse an `out` that is not exactly `ids.len()` rows.
+    fn check_out(&self, ids: &[u32], out: &[u8]) -> Result<(), EngramError> {
+        let want = ids.len() * self.row_bytes;
+        if out.len() == want {
+            return Ok(());
+        }
+        Err(EngramError::OutBufferSize {
+            name: self.name.to_owned(),
+            rows: ids.len(),
+            want,
+            got: out.len(),
+        })
+    }
+
     /// [`Site::copy_rows`]' copy: every row of `ids`, in order, into `out`
     /// of exactly `ids.len()` rows.
     fn copy_rows(&self, ids: &[u32], out: &mut [u8]) -> Result<(), EngramError> {
-        let want = ids.len() * self.row_bytes;
-        if out.len() != want {
-            return Err(EngramError::OutBufferSize {
-                name: self.name.to_owned(),
-                rows: ids.len(),
-                want,
-                got: out.len(),
-            });
-        }
+        self.check_out(ids, out)?;
         for (&id, slot) in ids.iter().zip(out.chunks_exact_mut(self.row_bytes)) {
             slot.copy_from_slice(self.row(id)?);
         }
@@ -859,6 +895,12 @@ pub trait RowTable: Send + Sync {
     fn resident_rows(&self, ids: &[u32]) -> Result<u64, EngramError>;
     /// `ids`' rows copied into `out` ([`Site::copy_rows`]).
     fn copy_rows(&self, ids: &[u32], out: &mut [u8]) -> Result<(), EngramError>;
+    /// `ids`' rows read into `out` where the page cache holds them all, and
+    /// whether it did ([`Site::read_cached`]). A table with no such read
+    /// answers `false`.
+    fn read_cached(&self, _ids: &[u32], _out: &mut [u8]) -> Result<bool, EngramError> {
+        Ok(false)
+    }
 }
 
 impl RowTable for Site {
@@ -880,6 +922,10 @@ impl RowTable for Site {
 
     fn copy_rows(&self, ids: &[u32], out: &mut [u8]) -> Result<(), EngramError> {
         self.view().copy_rows(ids, out)
+    }
+
+    fn read_cached(&self, ids: &[u32], out: &mut [u8]) -> Result<bool, EngramError> {
+        Site::read_cached(self, ids, out)
     }
 }
 
@@ -1063,6 +1109,61 @@ mod tests {
             MADVISE_CALLS.with_borrow_mut(|calls| calls.push((addr as usize, len, advice)));
         }
         rc
+    }
+
+    /// Rows read past the mapping are the mapping's own bytes, repeats and
+    /// disorder included; the size and range refusals are [`Site::copy_rows`]'.
+    #[test]
+    fn a_cached_read_is_the_mapped_rows() {
+        let (row, rows, base) = (24usize, 700usize, 5usize);
+        // Beside the test's binary: a build tree's file system drops a file's pages, a temporary
+        // directory may be memory.
+        let exe = std::env::current_exe().unwrap();
+        let path = exe.with_file_name(format!("engram-cached-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..base + row * rows)
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let file = std::fs::File::open(&path).unwrap();
+            file.sync_all().unwrap();
+            os::fadvise_dontneed(&file, 0, 0).unwrap();
+        }
+        let tensor = RawTensorInfo {
+            name: "blk.1.engram_embd.weight".to_string(),
+            dims: vec![(row / 4) as u64, rows as u64],
+            type_id: 0,
+            offset: 0,
+            nbytes: Some((row * rows) as u64),
+        };
+        let at = (base as u64, bytes.len() as u64);
+        let site = Site::open(&path, at, &tensor, (0, rows as u64)).unwrap();
+        let ids = [699, 0, 170, 171, 0];
+        let (mut read, mut copied) = (vec![0u8; ids.len() * row], vec![0u8; ids.len() * row]);
+        assert!(
+            !site.read_cached(&ids, &mut read).unwrap(),
+            "no page of the rows is in the cache"
+        );
+        site.copy_rows(&ids, &mut copied).unwrap();
+        for (&id, row) in ids.iter().zip(copied.chunks_exact(row)) {
+            let at = base + id as usize * row.len();
+            assert_eq!(row, &bytes[at..at + row.len()], "row {id}");
+        }
+        let held = site.read_cached(&ids, &mut read).unwrap();
+        assert_eq!(held, cfg!(target_os = "linux"), "the copy read the pages");
+        if held {
+            assert_eq!(read, copied);
+        }
+        assert!(matches!(
+            site.read_cached(&[700], &mut read[..row]),
+            Err(super::EngramError::RowOutOfRange { id: 700, .. })
+        ));
+        assert!(matches!(
+            site.read_cached(&ids, &mut read[1..]),
+            Err(super::EngramError::OutBufferSize { .. })
+        ));
+        std::fs::remove_file(&path).unwrap();
     }
 
     // PIN(2026-10-23): this syscall test subsumes page_runs_advise_each_requested_page_once.
