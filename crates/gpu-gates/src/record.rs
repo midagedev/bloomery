@@ -6222,9 +6222,19 @@ mod tests {
             ),
         ];
         for (bin, kinds, file) in files {
+            let want = schema(bin, kinds);
+            let line = want
+                .lines()
+                .zip(file.lines())
+                .position(|(w, f)| w != f)
+                .unwrap_or(want.lines().count().min(file.lines().count()));
             assert!(
-                schema(bin, kinds) == file,
-                "tools/bloomery/schema/{bin}.jsonl is not {bin}'s schema: run just records-refresh"
+                want == file,
+                "tools/bloomery/schema/{bin}.jsonl is not {bin}'s schema: run just records-refresh \
+                 (line {}: the binary has {:?}, the file {:?})",
+                line + 1,
+                want.lines().nth(line),
+                file.lines().nth(line)
             );
         }
     }
