@@ -2544,9 +2544,42 @@ const fn dense_mma_on((major, _): (i32, i32)) -> bool {
     major == 12
 }
 
+/// The architecture whose build holds the native FP4 and FP8 products a card of compute capability `(major, minor)`
+/// runs and this build does not (`native` false, [`NATIVE_FP4`]); `None` where this build is the card's best.
+const fn faster_arch((major, minor): (i32, i32), native: bool) -> Option<&'static str> {
+    match (major, minor, native) {
+        (12, 0, false) => Some("sm_120a"),
+        (12, 1, false) => Some("sm_121a"),
+        _ => None,
+    }
+}
+
+/// Say, once a process, that the card `ctx` opened can run more than this build holds ([`faster_arch`]). A machine
+/// whose cards differ builds `sm_86` for all of them (`tools/arch.sh`), so it says so at the card that could run more.
+fn say_faster_build(ctx: &CudaContext) -> Result<(), GpuError> {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let cc = ctx.compute_capability()?;
+    if let Some(arch) = faster_arch(cc, NATIVE_FP4) {
+        let name = ctx.device_name()?;
+        SAID.call_once(|| {
+            eprintln!(
+                "{name}: compute capability {}.{}, and this build ({}) has no native FP4 or FP8 products: a {arch} build \
+                 (the {} release archive) is faster on this card",
+                cc.0,
+                cc.1,
+                BUILD_TARGET.unwrap_or("no target"),
+                arch.replace('_', ""),
+            );
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod census_tests {
-    use super::{BUILD_TARGET, Gpu, NATIVE_FP4, census, compute_capability_of, jit_defect_of};
+    use super::{
+        BUILD_TARGET, Gpu, NATIVE_FP4, census, compute_capability_of, faster_arch, jit_defect_of,
+    };
     use ::model::placement::devices::spec_of_device;
     use ::model::placement::workstation::{A6000, RTX_3090};
 
@@ -2617,6 +2650,16 @@ mod census_tests {
 
     /// A build for a native-FP4 target says so: the FP4 products follow a
     /// target of compute capability 12.
+    #[test]
+    fn a_card_is_named_faster_only_under_a_build_without_its_native_products() {
+        assert_eq!(faster_arch((12, 0), false), Some("sm_120a"));
+        assert_eq!(faster_arch((12, 1), false), Some("sm_121a"));
+        assert_eq!(faster_arch((8, 6), false), None);
+        assert_eq!(faster_arch((12, 0), true), None);
+        assert_eq!(faster_arch((12, 1), true), None);
+        assert_eq!(faster_arch((13, 0), false), None);
+    }
+
     #[test]
     fn native_fp4_follows_a_capability_12_target() {
         assert!(
@@ -3236,6 +3279,7 @@ impl Gpu {
     /// Load-time only.
     pub(crate) fn with_device(device: usize) -> Result<Gpu, GpuError> {
         let (ctx, stream) = capsync::fresh_handle(device, StreamRole::Engine)?;
+        say_faster_build(&ctx)?;
         // Before the first allocation: the made bytes are counted from here.
         let opened_free = if raw_device_integrated(ctx.cu_device())? {
             None

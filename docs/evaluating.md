@@ -7,8 +7,8 @@ A checklist for a person or a coding agent (Claude Code, Codex) who wants to run
    host RAM, the file size.
 2. **Use a release binary** ([Install](../README.md#install)). Building from source needs a pinned toolchain and a pinned
    cuda-oxide rev ([`BUILD.md`](BUILD.md)); a release binary is the same code. An RTX 5090 takes the
-   `linux-x86_64-cuda-sm120a` archive (the installer picks it). The Docker image and Homebrew carry the sm_86 archive,
-   which a 5090 runs as an Ampere card.
+   `linux-x86_64-cuda-sm120a` archive (the installer picks it; Docker images after v0.4.12 pick it at start). Homebrew
+   and the older images carry the sm_86 archive, which a 5090 runs as an Ampere card.
 3. **Start it with `--hf`**, for example
    `bloomery-serve --hf unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL --port 8080`. The first start downloads the files
    (and the MTP draft where the repo has one). The first start also compiles the kernels for the card once (the GB10 archive carries them compiled). The plan
