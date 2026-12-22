@@ -46,7 +46,7 @@ use cuda_device::float::{fma_rn_f32, mul_rn_f32};
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
 use engram::RowTables;
-use engram::prefetch::{FillMode, HelperOptions, Prefetcher, caller_sibling};
+use engram::prefetch::{FillMode, HelperOptions, Prefetcher};
 use engram::rows::{PageAdvice, RunTable, SplitTable};
 use gguf::quant::{E4m3Rows, Nvfp4Rows, QuantError, dequant_row};
 use gguf::{GgmlType, Split};
@@ -661,10 +661,10 @@ impl RowRead {
     /// The reader of `file`'s table `name` (`rows` rows), or of its rows
     /// where `stored` holds them (a checkpoint folder's value plane and
     /// optional block-scale plane, [`RunTable`]), for reads of up to
-    /// `max_rows` rows, `step_rows` a one-position read; its helper on the
-    /// SMT sibling of the loading thread's core when that thread is pinned,
-    /// else floating. The calling thread's waits for rows go to
-    /// [`crate::waits::ple`].
+    /// `max_rows` rows, `step_rows` a one-position read; its helper floats,
+    /// so a prompt's large read spreads over the pool's cpus (a new row costs
+    /// its thread a page fault; on one pinned cpu 65,536 of them took 200 ms).
+    /// The calling thread's waits for rows go to [`crate::waits::ple`].
     pub(crate) fn open(
         file: &Arc<Split>,
         stored: Option<&StoredRows>,
@@ -705,7 +705,7 @@ impl RowRead {
         let reader = Prefetcher::over(
             table,
             &[max_rows; 2][..planes],
-            HelperOptions::spread(FillMode::Touch, caller_sibling(), false),
+            HelperOptions::spread(FillMode::Touch, None, false),
         )
         .map_err(|e| GpuError::plan(WHAT, e))?;
         Ok(RowRead {
