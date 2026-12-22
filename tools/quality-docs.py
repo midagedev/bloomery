@@ -157,7 +157,8 @@ class Hf:
             return self.text("\n".join(self.lines(messages, tools)[0]))
         msgs = [self.plain(m) for m in messages]
         out = self.tok.apply_chat_template(msgs, tools=tools, tokenize=True, add_generation_prompt=False)
-        return list(out["input_ids"] if isinstance(out, dict) else out)
+        # A BatchEncoding is a mapping but no dict: `list` of one is its keys, a chat of two "ids".
+        return list(out["input_ids"] if hasattr(out, "keys") else out)
 
 
 def fn(name, desc, **props):
