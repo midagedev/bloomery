@@ -3080,6 +3080,42 @@ pub fn residency_at_plan<E>(
     )
 }
 
+/// The bytes [`room_for_pool`] lowers a room by past what the plan left of it.
+const POOL_ROOM_SLACK: u64 = 16 << 20;
+
+/// The most plans [`room_for_pool`] makes under the first.
+const POOL_ROOM_TRIES: usize = 4;
+
+/// A lower host room at which the residency machine an unset word asked for keeps its churn pool, or
+/// `None` where the plan at `room` is to stand. `why_at` plans at a room and says how the word resolved.
+///
+/// A plan that holds every routed expert in RAM may leave less than the pool, and the word turns `off`
+/// ([`ResidencyWhy::PoolUnhostable`]); a plan with a little less room leaves its coldest experts to the
+/// disk and keeps the machine, which is the faster of the two. DeepSeek-V4.1-Flash `bq3km` on an RTX
+/// 5090 at a room of 238.7 GB, 16,384 ids: 365 and 362 tok/s with the machine off, 465 and 482 with
+/// 12.6 GB left to the disk (`docs/cards/poolroom.card`, 2026-12-23). So the room is lowered by
+/// what the plan leaves of it, to where the experts no longer all fit. Where no lower room turns the machine on, or a plan is refused there, the first
+/// plan stands.
+pub fn room_for_pool<E>(
+    room: u64,
+    mut why_at: impl FnMut(u64) -> Result<ResidencyWhy, E>,
+) -> Option<u64> {
+    let mut at = room;
+    for tried in 0..=POOL_ROOM_TRIES {
+        match why_at(at).ok()? {
+            ResidencyWhy::PoolUnhostable(pool) => {
+                let left = pool.headroom.max(pool.mem_left).max(0);
+                at = at.checked_sub(u64::try_from(left).ok()?.checked_add(POOL_ROOM_SLACK)?)?;
+            }
+            ResidencyWhy::Place | ResidencyWhy::Shrunk { .. } | ResidencyWhy::PoolShrunk { .. } => {
+                return (tried > 0).then_some(at);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// The slots a layer the Qwen3.8 unset word frees for flips in flight.
 pub const RESIDENCY38_SPARES: usize = 1;
 
