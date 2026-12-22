@@ -96,6 +96,7 @@ impl Geometry {
         let every = Forms {
             q128: true,
             q32: true,
+            fp4: bloomery_gpu::NATIVE_FP4,
         };
         let head128 = Head128Scratch {
             hidden: self.hidden as u64,
@@ -381,6 +382,8 @@ pub(crate) fn walk_unit(
     let wide = !body.rows_exact && p.wide.takes(m);
     p.b.attention.set_narrow(body.attn_narrow);
     p.b.attention.set_served(!body.rows_exact);
+    p.b.attention
+        .set_wide_fp4(body.attn_fp4 && !body.rows_exact);
     if wide {
         p.wide.fill(gpu, m)?;
     }

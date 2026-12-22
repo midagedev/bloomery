@@ -35,9 +35,10 @@ use registry::REGISTRY;
 pub use registry::{
     AUTOTUNE, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
     INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, NL_WEIGHTS,
-    NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PREPARE_Q8, RECALL_WIDE, RECALL_WIDE_MAX,
-    REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX,
-    ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SPLIT_WALK, XSTREAM,
+    NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PREPARE_Q8, PROJ_ACT, RECALL_WIDE,
+    RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS,
+    ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP,
+    SPLIT_WALK, XSTREAM,
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
@@ -2073,6 +2074,13 @@ impl Levers {
     #[must_use]
     pub fn ink2_pass_act(&self) -> Ink2PassAct {
         Ink2PassAct::of(Levers::defaulted(INK2_PASS_ACT, self.word(INK2_PASS_ACT)))
+    }
+
+    /// `BLOOMERY_PROJ_ACT`: whether a prompt pass's NVFP4 attention projections read FP4 rows
+    /// (`fp4`); `false` for `q8`, the 8-bit rows and the value unset.
+    #[must_use]
+    pub fn proj_act_fp4(&self) -> bool {
+        Levers::defaulted(PROJ_ACT, self.word(PROJ_ACT)) == "fp4"
     }
 
     /// `BLOOMERY_INK2_LOOPCD`: LoopCD-Hidden's strength for Inkling 2, ω, the row's value in

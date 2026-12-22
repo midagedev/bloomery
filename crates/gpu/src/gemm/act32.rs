@@ -392,6 +392,17 @@ impl GemmAct32 {
         false
     }
 
+    /// Whether the scratch was made with the native FP4 form, on or off now ([`GemmAct32::set_native`]).
+    #[must_use]
+    pub(crate) fn holds_native(&self) -> bool {
+        #[cfg(bloomery_nvfp4_mma)]
+        {
+            self.native.is_some() || self.parked.is_some()
+        }
+        #[cfg(not(bloomery_nvfp4_mma))]
+        false
+    }
+
     /// Columns this scratch holds.
     #[must_use]
     pub fn cols(&self) -> usize {

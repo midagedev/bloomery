@@ -35,7 +35,7 @@
 use crate::attention_h128_ring;
 use crate::flash_gqa::{HEAD, window_segments};
 use crate::flash_gqa_h128_swa::{H128SwaArgs, H128SwaKernels, group_sinks_refusal, served_group};
-use crate::gemm::{GEMM_MAX_SLOTS, Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
+use crate::gemm::{GEMM_MAX_SLOTS, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute};
 use crate::kv_quant_h128::{KvQuantH128Kernels, QuantAppendArgs, QuantAttnArgs};
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
 use crate::qk_rms::{QkRmsArgs, QkRmsKernels};
@@ -141,6 +141,11 @@ impl Projection {
             rows,
             k: cols,
         })
+    }
+
+    /// Whether the wide arm over `acts` runs this projection's native FP4 product.
+    fn reads_fp4(&self, acts: &WideActs) -> bool {
+        self.ty == SiteTy::Nvfp4 && acts.q32.as_ref().is_some_and(GemmAct32::has_native_form)
     }
 
     /// Whether the projection has a gemv of `m` columns ([`site::kgemv_on`]): the K-quants, IQ4_XS
@@ -858,6 +863,7 @@ impl Binding {
                 _ => {
                     p.enqueue(gpu, w, &wide, input, xn, route, m, y)?;
                     arms.wide += 1;
+                    arms.fp4 += u64::from(p.reads_fp4(input));
                 }
             }
         }
@@ -1136,6 +1142,7 @@ impl Binding {
         s.output
             .quantize(gpu, &wide, fault, into_o, m, &[self.o.ty])?;
         s.arms.wide += 1;
+        s.arms.fp4 += u64::from(self.o.reads_fp4(&s.output));
         self.o
             .enqueue(gpu, w, &wide, &s.output, into_o, &s.route, m, &mut s.delta)
     }
@@ -1554,6 +1561,8 @@ pub struct ArmSites {
     /// Projections that ran the served W4A16 arm ([`Scratch::set_served`]): a layer's q, output gate, k and v as one
     /// launch and its O projection as another.
     pub w4a16: u64,
+    /// Projections of `wide` that ran the native FP4 product ([`Scratch::set_wide_fp4`]).
+    pub fp4: u64,
 }
 
 /// The q8_1 columns of the narrow arm, the form of `m` columns at index `m - 1` for `m` up to the scratch's rows and
@@ -1659,8 +1668,14 @@ fn layout(bindings: &[Binding], rows: usize, arm: Arm) -> Result<Layout, GpuErro
     }
     // The f32 source buffers are already owned above; no duplicate form is needed.
     let (input, output) = (input.without_f32(), output.without_f32());
-    // `Head128Scratch`, the plan's count, has no native FP4 columns.
-    let (input, output) = (input.without_native(), output.without_native());
+    // The native FP4 columns an NVFP4 projection's product reads on the tensor cores ([`Scratch::set_wide_fp4`]): held
+    // beside the q8 blocks of 32 by a prompt pass's scratch ([`Scratch::new_columns`]) whose layers have such a projection,
+    // on a build with the product. A scratch of [`Scratch::new`] holds none, as its families' plans count none.
+    let native = |f: WideForms| WideForms {
+        fp4: f.fp4 && f.q32 && arm == Arm::Columns && crate::NATIVE_FP4,
+        ..f.without_native()
+    };
+    let (input, output) = (native(input), native(output));
     // The gemv arm's precondition: a layer with a projection that has a gemv, and widths of whole q8_1 super-blocks (a
     // `Q8Act` column takes no other). A scratch that fails one runs the wide arm at every projection, whatever `set_narrow`
     // says, and `Scratch::narrow_held` reads which; one that meets it holds the columns `arm` names.
@@ -1697,7 +1712,9 @@ impl Scratch {
 
     /// A scratch of `rows` rows whose gemv arm serves walks of up to `rows` or [`BY_NAME_COLS`] rows, whichever is fewer
     /// ([`Scratch::narrow_cols`]): a verify pass's walk of two to eight rows reads each weight once on the gemv. The
-    /// arm's forms and staging are bytes a plan counts by [`Scratch::planned_bytes_columns`].
+    /// arm's forms and staging are bytes a plan counts by [`Scratch::planned_bytes_columns`]. It is a prompt pass's: on a
+    /// build with the native FP4 product it holds the FP4 columns beside the q8 blocks of 32, so its NVFP4 projections of
+    /// longer walks can run on the tensor cores (W4A4, as the dense block's wide arm; [`Scratch::set_wide_fp4`]).
     pub fn new_columns(gpu: &Gpu, bindings: &[Binding], rows: usize) -> Result<Self, GpuError> {
         Self::build(gpu, bindings, rows, Arm::Columns)
     }
@@ -1722,7 +1739,7 @@ impl Scratch {
                 None
             })
         };
-        Ok(Self {
+        let mut scratch = Self {
             rows,
             hidden,
             heads,
@@ -1750,7 +1767,9 @@ impl Scratch {
             narrow_off: false,
             served: false,
             arms: ArmSites::default(),
-        })
+        };
+        scratch.set_wide_fp4(false);
+        Ok(scratch)
     }
 
     /// Whether the projections of a walk of up to [`Scratch::narrow_cols`] rows run the gemv: on by default where a layer
@@ -1799,6 +1818,28 @@ impl Scratch {
     /// input. One-row walks and walks past the narrow arm's rows take their own arms either way.
     pub fn set_served(&mut self, on: bool) {
         self.served = on;
+    }
+
+    /// Whether the NVFP4 projections of the wide arm read their rows as native FP4 columns, on the block-scaled tensor
+    /// cores (W4A4: E2M1 codes, one UE4M3 scale a 16 values, the dense block's wide product), instead of the q8 blocks of 32
+    /// on the integer product (W4A8). Off by default: the integer product's row is the one-row wide walk's bit for bit, the
+    /// twin a gate holds a pass to. A scratch that holds no FP4 columns ([`Scratch::holds_wide_fp4`]) runs the same either
+    /// way: a caller asked for them by name refuses there.
+    pub fn set_wide_fp4(&mut self, on: bool) {
+        for acts in [&mut self.input, &mut self.output] {
+            if let Some(q) = acts.q32.as_mut() {
+                q.set_native(on);
+            }
+        }
+    }
+
+    /// Whether the scratch holds the native FP4 columns [`Scratch::set_wide_fp4`] turns on, on or off now: a
+    /// [`Scratch::new_columns`] over a layer with an NVFP4 projection, on a build with the native FP4 product.
+    #[must_use]
+    pub fn holds_wide_fp4(&self) -> bool {
+        [&self.input, &self.output]
+            .into_iter()
+            .any(|acts| acts.q32.as_ref().is_some_and(|q| q.holds_native()))
     }
 
     /// Whether a walk of `m` rows takes the served W4A16 arm at `b`'s projections ([`Scratch::set_served`]).
@@ -1895,10 +1936,12 @@ impl Scratch {
             input: Forms {
                 q128: input.q128,
                 q32: input.q32,
+                fp4: input.fp4,
             },
             output: Forms {
                 q128: output.q128,
                 q32: output.q32,
+                fp4: output.fp4,
             },
             gate,
         };
@@ -2214,8 +2257,9 @@ mod tests {
     /// stage 4 gates the attended rows by `sigmoid(gate)` (`Scratch::gated`, each value within the
     /// product's rounding of the host's) and projects the gated rows through the output. At the
     /// band's size a skipped gate (the output over `attended` alone) or a gate not through the
-    /// sigmoid reads far outside it. Mutant: `enqueue_out` projecting the attended rows, not the
-    /// gated ones.
+    /// sigmoid reads far outside it. The nine-row walk takes the wide arm, whose activations are the
+    /// native FP4 columns on a build with that product, and is held to their rounding. Mutant:
+    /// `enqueue_out` projecting the attended rows, not the gated ones.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_glimmer_layer_projects_gates_and_outputs_in_nvfp4() {
@@ -2261,15 +2305,43 @@ mod tests {
             let abs: f64 = w.iter().zip(x).map(|(&a, &b)| f64::from(a * b).abs()).sum();
             6.0 * var.sqrt() + 6e-4 * abs
         };
+        // The band of the same dot over the native FP4 columns, which a walk past the gemv's eight columns reads with
+        // `set_wide_fp4` on a build with the FP4 product [derived]: a value of a 16-value sub-block of scale `s` (its largest value over 6, up to a
+        // sixteenth more by the scale's own rounding) lies on the E2M1 levels, `s/2` apart below `2s`, `s` below `4s`, `2s`
+        // above, and errs by a uniform rounding over its spacing: six sigma of `sum (spacing^2 / 12) w^2`, over `band`'s
+        // terms for the q8 codes the FP4 ones are cut from.
+        let band_fp4 = |w: &[f32], x: &[f32]| -> f64 {
+            let mut var = 0.0f64;
+            for (wb, xb) in w.chunks(16).zip(x.chunks(16)) {
+                let top = xb.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+                let s = f64::from(top) / 6.0 * 1.0625;
+                for (&w, &x) in wb.iter().zip(xb) {
+                    let at = f64::from(x.abs()) / s;
+                    let step = if at < 2.0 {
+                        0.5 * s
+                    } else if at < 4.0 {
+                        s
+                    } else {
+                        2.0 * s
+                    };
+                    var += step * step / 12.0 * f64::from(w) * f64::from(w);
+                }
+            }
+            6.0 * var.sqrt() + band(w, x)
+        };
         let dot = |w: &[f32], x: &[f32]| -> f64 {
             w.iter()
                 .zip(x)
                 .map(|(&a, &b)| f64::from(a) * f64::from(b))
                 .sum()
         };
-        // One row (the step), three (a verify's walk on the gemv) and nine (past the gemv's eight columns: the wide arm).
-        for m in [1usize, 3, BY_NAME_COLS + 1] {
+        // One row (the step), three (a verify's walk on the gemv) and nine (past the gemv's eight columns: the wide arm), and
+        // the nine again over the FP4 columns.
+        let past = BY_NAME_COLS + 1;
+        for (m, fp4_on) in [(1usize, false), (3, false), (past, false), (past, true)] {
             let gemv = m <= BY_NAME_COLS;
+            let fp4 = fp4_on && crate::NATIVE_FP4;
+            let held = |w: &[f32], x: &[f32]| if fp4 { band_fp4(w, x) } else { band(w, x) };
             let one = std::slice::from_ref(&binding);
             // `Scratch::new` holds the arm for the one-row walk alone, and the plan counts no more: a scratch of more
             // rows runs the wide arm at every walk, bytes and rounding as before the columns arm existed. Mutant:
@@ -2299,6 +2371,7 @@ mod tests {
                 (true, m.min(BY_NAME_COLS)),
                 "m {m}: the gemv arm's columns"
             );
+            s.set_wide_fp4(fp4_on);
             let x: Vec<f32> = (0..m * HIDDEN).map(|_| rng.uni(-2.0, 2.0)).collect();
             s.normed_mut()
                 .copy_from_host(stream, &x)
@@ -2327,14 +2400,15 @@ mod tests {
             let mut gate_rows = Vec::new();
             for (name, got, rows) in &outs {
                 let wm = &host[name];
-                let mut worst = 0.0f64;
+                let (mut worst, mut over_q8) = (0.0f64, 0.0f64);
                 for t in 0..m {
                     let xt = &x[t * HIDDEN..(t + 1) * HIDDEN];
                     for r in 0..*rows {
                         let wr = &wm[r * HIDDEN..(r + 1) * HIDDEN];
-                        let (want, b) = (dot(wr, xt), band(wr, xt));
+                        let (want, b) = (dot(wr, xt), held(wr, xt));
                         let err = (f64::from(got[t * rows + r]) - want).abs();
                         worst = worst.max(err / b);
+                        over_q8 = over_q8.max(err / band(wr, xt));
                         assert!(
                             err <= b,
                             "m {m} {name} row {t}/{r}: {} vs {want}, band {b}",
@@ -2342,7 +2416,15 @@ mod tests {
                         );
                     }
                 }
-                eprintln!("m {m} {name}: worst error over its band {worst:.3}");
+                eprintln!(
+                    "m {m} fp4 {fp4} {name}: worst error over its band {worst:.3}, over the q8 one {over_q8:.3}"
+                );
+                // The FP4 columns' rounding shows past the q8 band: a wide walk left on the integer product stays in
+                // it. Mutant: `layout` holding no FP4 columns for `Arm::Columns`.
+                assert!(
+                    !fp4 || over_q8 > 1.0,
+                    "m {m} {name}: the wide arm's rows are within the q8 rounding: not the native FP4 product"
+                );
                 if *name == names::attn_gate(0) {
                     gate_rows = got.clone();
                 }
@@ -2363,16 +2445,14 @@ mod tests {
                 if gemv {
                     ArmSites {
                         gemv: 5,
-                        wide: 0,
                         quad: 1,
-                        w4a16: 0,
+                        ..ArmSites::default()
                     }
                 } else {
                     ArmSites {
-                        gemv: 0,
                         wide: 5,
-                        quad: 0,
-                        w4a16: 0,
+                        fp4: if fp4 { 5 } else { 0 },
+                        ..ArmSites::default()
                     }
                 },
                 "m {m}: the arm each of the five sites took"
@@ -2401,7 +2481,7 @@ mod tests {
                 let xt = &want_gated[t * QW..(t + 1) * QW];
                 for r in 0..HIDDEN {
                     let wr = &wo[r * QW..(r + 1) * QW];
-                    let (want, b) = (dot(wr, xt), band(wr, xt));
+                    let (want, b) = (dot(wr, xt), held(wr, xt));
                     let err = (f64::from(delta[t * HIDDEN + r]) - want).abs();
                     worst = worst.max(err / b);
                     assert!(
@@ -2411,7 +2491,7 @@ mod tests {
                     );
                 }
             }
-            eprintln!("m {m} output: worst error over its band {worst:.3}");
+            eprintln!("m {m} fp4 {fp4} output: worst error over its band {worst:.3}");
 
             if gemv {
                 // Each of the five sites took the gemv: the same rows through the wide arm read other activation bits (q8
@@ -2479,10 +2559,8 @@ mod tests {
                 assert_eq!(
                     s.take_arm_sites(),
                     ArmSites {
-                        gemv: 0,
                         wide: 5,
-                        quad: 0,
-                        w4a16: 0,
+                        ..ArmSites::default()
                     },
                     "the wide twin ran every site on the wide arm"
                 );

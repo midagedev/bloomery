@@ -1,0 +1,28 @@
+# Set A of the Glimmer prompt pass: the attention projections (q, k, v, output gate, O) of a unit of 512 rows on the native FP4 product (W4A4, the
+# dense block's path) against the integer product (W4A8, gemm_nvfp4p), one binary, two words of one lever (BLOOMERY_PROJ_ACT).
+# Decomposition [derived], 4,096 ids, 8 units of 512 rows, 52 layers, 1,210 ms today (3,384 tok/s @ n=4096, the lead's row):
+#   GEMM 206 TFLOP: the MLP's 170 already run on the FP4 tensor cores; the projections' 36 run on integer dot products.
+#   projections today  330..500 ms (36 TFLOP at the integer kernel's 70..110 TFLOP/s); after, 40..50 ms (at the MLP's rate, with q/gate/k/v
+#                      underfilled at 512 rows: 256, 256, 16, 16 blocks of 340)
+#   the rest           710..880 ms, unchanged: the row-at-a-time attention walk, the MLP, norms and joins
+#   wall after         760..930 ms -> +30..+59 % tok/s at 4K. The saving is per row and flat in depth; the attention walk's share grows with depth (13 full
+#   layers), so 16K gains a smaller fraction and 2K about 4K's.
+# One serial stream, no host or PCIe work inside the pass: the wall is the sum of the launches, no term sits under another's shadow.
+# A third arm rides the same lease, read beside the pair and not part of the card's effect: set B's tree (the attention walk on the tensor cores,
+#   gqa_prefill_flash_h128, over fp4 projections) against the fp4 arm. [derived] the row-at-a-time walk costs 250..450 ms of the 4K prompt and the tensor-core
+#   one 20..60, so +30..+70 % on the fp4 arm at 4K and more at 16K, where the 13 full layers' keys grow; under +15 % the walk was not the term.
+kind: ab
+question: how much of Glimmer's prompt wall do the attention projections' integer products cost: does the FP4 product cut the 4K prompt by the 280..450 ms the
+  paper gives?
+term: prompt tok/s @ n=2048, 4096 and 16384 (timings.prompt_per_second), RTX 5090, the NVFP4 folder, greedy, no draft, serving-default ctx; changed arm =
+  BLOOMERY_PROJ_ACT=fp4, base arm = the lever unset (q8), one binary
+unit: %
+predict: 15..60
+rounds: 3
+sd: 0.6 % AGENTS.md's ruler, the default; the base arm's scatter is read off the rows
+condition: the lease held with this card, TIMING_GPU=0 exported and the 5090 empty before (the lease line names it), the binary started once before the lease so no
+  kernel compile falls in a row, every request answers with prompt_n = D and cache_n 0, both arms print the same plan and context, the rounds' order rotates and
+  one server a round answers the three depths (DEPTH_SERVE_FOLD=depths, its audit read)
+decide-in: 15 to 60 %: set A is handed over with this table; the KLD of the two words decides which one is the default; next lever is set B, the attention walk
+decide-below: under 15 %: the projections were not the term; hand set A over with the lever off and take the 5-minute kernel trace before set B is written
+decide-above: over 60 %: the integer product was slower than priced; hand over, and re-price the other families that still run gemm_nvfp4p on wide rows

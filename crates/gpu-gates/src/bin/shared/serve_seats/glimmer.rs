@@ -74,8 +74,8 @@ use bloomery_gpu_gates::{GateError, llama_launch};
 use bloomery_gpu_glimmer::pass::Pass;
 use bloomery_gpu_glimmer::{
     GlimmerBody, GlimmerSeq, PASS_ROWS, PrefillMode, VERIFY_ROWS, attach_pass, prefill_inputs,
-    prefill_mode, prompt, seq_bytes, seq_resume, seq_resume_prefix, seq_save, set_draft_taps,
-    unit_rows,
+    prefill_mode, prompt, seq_bytes, seq_resume, seq_resume_prefix, seq_save, set_attention_fp4,
+    set_draft_taps, unit_rows,
 };
 use bloomery_levers::{Levers, ResidencyPick};
 use gguf::Split;
@@ -127,7 +127,8 @@ const USAGE: &str = "usage: bloomery-serve --model glimmer [-m PATH | --hf <repo
                      [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the draft (`BLOOMERY_DRAFT`, `BLOOMERY_MTP_WIDTH`), the plan's
-/// card budget; how a prompt is fed (`BLOOMERY_PREFILL`); the placed load's page-cache drops
+/// card budget; how a prompt is fed (`BLOOMERY_PREFILL`) and the rows its attention
+/// projections read (`BLOOMERY_PROJ_ACT`); the placed load's page-cache drops
 /// (`BLOOMERY_CARD_DONTNEED`); the engine thread's pin ([`pin::engine`]); the host legs' lane
 /// rule, which the common run sets; the start screen and the schema jump. The host set's load
 /// (populate, lock, `BLOOMERY_R8`) is not among them: the model has no host expert set.
@@ -136,6 +137,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::MTP_WIDTH,
     bloomery_levers::CARD_BUDGET,
     bloomery_levers::PREFILL,
+    bloomery_levers::PROJ_ACT,
     bloomery_levers::CARD_DONTNEED,
     bloomery_levers::PIN_MAIN,
     bloomery_levers::HOST_LANES,
@@ -180,10 +182,27 @@ fn feed_of() -> Result<PrefillMode, GateError> {
     Ok(prefill_mode(&levers)?)
 }
 
-/// Refuse `BLOOMERY_PREFILL=steps` beside a draft: the verify pass walks the prompt pass's buffers.
-fn refuse_draft_steps() -> Result<(), GateError> {
+/// `BLOOMERY_PROJ_ACT` as this seat reads it: whether the pass's NVFP4 attention projections read FP4 rows.
+fn proj_fp4() -> Result<bool, GateError> {
     let levers = Levers::from_env().map_err(|e| e.to_string())?;
-    if prefill_mode(&levers)? == PrefillMode::Steps && Draft::check_levers(&levers)? != Draft::Off {
+    Ok(levers.proj_act_fp4())
+}
+
+/// Refuse `BLOOMERY_PREFILL=steps` beside a lever that needs the prompt pass: a draft, whose verify pass walks the pass's
+/// buffers, and `BLOOMERY_PROJ_ACT=fp4`, which only a pass's units read.
+fn refuse_beside_steps() -> Result<(), GateError> {
+    let levers = Levers::from_env().map_err(|e| e.to_string())?;
+    if prefill_mode(&levers)? != PrefillMode::Steps {
+        return Ok(());
+    }
+    if levers.proj_act_fp4() {
+        return Err(
+            "BLOOMERY_PREFILL=steps with BLOOMERY_PROJ_ACT=fp4: only the prompt pass's units read FP4 \
+             rows; serve BLOOMERY_PREFILL=batch (default) or unset BLOOMERY_PROJ_ACT"
+                .into(),
+        );
+    }
+    if Draft::check_levers(&levers)? != Draft::Off {
         return Err(
             "BLOOMERY_PREFILL=steps with BLOOMERY_DRAFT: the verify pass walks the prompt pass's \
              buffers; serve BLOOMERY_PREFILL=batch (default) or unset BLOOMERY_DRAFT"
@@ -274,6 +293,8 @@ impl Glimmer {
                     .into(),
             );
         }
+        // Refused by name on a load that has nothing to read FP4 rows.
+        set_attention_fp4(&mut m, proj_fp4()?)?;
         // Open the DFlash2 draft and arm the target's feature taps BEFORE capturing the step graph
         // so the captured step and verify graphs record the tap copies.
         let dspark = match a.draft {
@@ -685,7 +706,7 @@ impl Tiered for Glimmer {
     /// makes holds them; under `steps` none (refused beside a draft). The prompt group is not this
     /// body's: its pass is one walk of a unit.
     fn configure(inputs: &mut PlanInputs<Self::H>, _group: usize) -> Result<(), GateError> {
-        refuse_draft_steps()?;
+        refuse_beside_steps()?;
         if feed_of()? == PrefillMode::Batch {
             *inputs = prefill_inputs(inputs.clone(), PrefillMode::Batch, PASS_ROWS)?;
         }
