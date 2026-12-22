@@ -705,6 +705,43 @@ generate_ds41 touch 0 0
 generate_ds41 weighted_sum 0 0
 # PIN(2026-11-05): word_add at 0/0 [derived: the sm_86 scan's 0/0, one thread of reductions, no local array], until a scan on this table's arch and capability.
 generate_ds41 word_add 0 0
+# PIN(2026-12-22): the rotated K/V quantization's entries (d5a8fee9f and the commits before it) and rows_q5_0 entered main without a row. The first gate-ptx-spill
+# scan of them (ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09): unpinned (FAIL) first, then pinned as measured.
+generate_ds41 ds41_attn_seg_quant 0 0
+generate_ds41 ds41_attn_seg_sel_quant 0 0
+generate_ds41 ds41_attn_seg_sel_stage_quant 0 0
+generate_ds41 ds41_attn_seg_stage_quant 0 0
+generate_ds41 ds41_comp_rows_quant 0 0
+generate_ds41 gqa_flash_merge_h128_rot 0 0
+generate_ds41 gqa_flash_merge_h128_rot_nosink 0 0
+generate_ds41 gqa_flash_seg_h128_quant 0 0
+generate_ds41 gqa_flash_seg_h128_quant_g4 0 0
+generate_ds41 gqa_flash_seg_h128_quant_p2 0 0
+generate_ds41 gqa_flash_seg_mma_256_p12_sel_quant 0 0
+generate_ds41 gqa_flash_seg_mma_256_p16_sel_quant 0 0
+generate_ds41 gqa_flash_seg_mma_256_p4_quant 0 0
+generate_ds41 gqa_flash_seg_mma_256_p8_sel_quant 0 0
+generate_ds41 gqa_flash_seg_mma_256_quant 0 0
+generate_ds41 gqa_kv_append_256_quant 0 0
+generate_ds41 gqa_prefill_flash_256_p12_sel_gated_quant 0 0
+generate_ds41 gqa_prefill_flash_256_p12_sel_quant 0 0
+generate_ds41 gqa_prefill_flash_256_p4_gated_quant 0 0
+generate_ds41 gqa_prefill_flash_256_p8_sel_gated_quant 0 0
+generate_ds41 gqa_prefill_flash_256_p8_sel_quant 0 0
+generate_ds41 gqa_prefill_flash_256_quant 0 0
+generate_ds41 gqa_prefill_flash_g7_quant 0 0
+generate_ds41 gqa_prefill_flash_quant 0 0
+generate_ds41 head_norm_neox_append_256_quant 0 0
+generate_ds41 head_norm_neox_append_quant 0 0
+generate_ds41 latent_rms_append_quant 0 0
+generate_ds41 qk_append_quant_h128 0 0
+generate_ds41 rope_norm_append_quant 0 0
+generate_ds41 rows_q5_0 0 0
+# PIN(2026-12-22): three entries of the same scan spill. They run only under a quantized K/V cache (--cache-type-k/-v); the cause is not
+# traced. The rows hold them where they are: a rise is red.
+generate_ds41 ds41_comp_pool_quant 8 8
+generate_ds41 gqa_flash_seg_mma_g7_quant 40 24
+generate_ds41 gqa_flash_seg_mma_quant 40 24
 gate_qwen3vl_tower vis_add_f32 0 0
 gate_qwen3vl_tower vis_attn 0 0
 gate_qwen3vl_tower vis_attn_group 0 0
