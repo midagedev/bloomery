@@ -80,6 +80,7 @@ run_step() {
 run_step fmt "cargo fmt --all -- --check"
 run_step check-recipes "bash tools/check-recipes.sh"
 run_step support "python3 tools/support.py check && python3 tools/support.py --self-test > /dev/null"
+run_step quality "bash tools/quality.sh --self-test > /dev/null"
 
 if [ -n "$BASE" ]; then
   CRATES=$(python3 tools/verify.py changed "$BASE" --pure)

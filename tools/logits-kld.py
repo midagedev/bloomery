@@ -8,6 +8,17 @@ variant's run takes the ids the base's run wrote with `--ids-out`); a sequence w
     generate_metal -m OTHER.gguf --ids seqs.txt --logits-dump other.dump
     python3 tools/logits-kld.py base.dump other.dump [--labels LABELS]
 
+A dump of the CUDA walk (`tools/quality.sh`, `generate_mistral5 --score-docs`) is the same text with a larger top-k and
+`nx=<logit of the next id>` before `top=`.
+
+    logits-kld.py --boot N [--skip S] [--labels LABELS] BASE.dump VARIANT.dump [VARIANT.dump ...]
+
+scores against a reference instead: KL(base ‖ variant), the direction llama.cpp's perplexity tool and Basalt's suite
+report, over positions S.. of each sequence, one `quality` line per variant and label: mean KLD, top-1 agreement with
+the base, PPL of both on the given next ids and the ratio, each with a bootstrap over sequences (N resamples, a fixed
+seed) as its standard error, and the base's probability mass on ids its variant's top-k missed (`mass_outside`, where the
+KLD reads low).
+
 Per position a dump holds the argmax, the row's log-sum-exp and the top-k (id, logit). One `kld` line prints over every
 position (`bucket=all`), once a position bucket (0-128, 128-512, 512+), and the two again for each label of `--labels`:
 
@@ -22,12 +33,16 @@ base's top-k does not hold takes the base's k-th logit, an upper bound of its ow
 most `variant_mass_outside_base_top`, the variant's mean probability on such ids, times the log of that bound over
 the id's own probability (`positions_outside` counts the positions with any such id). `*_top_mass` is the mean
 probability a side keeps on its top-k, how much of the distribution the estimate sees. `kld_over_1` counts the positions
-above one nat. LABELS is a line `<sequence index><TAB><label>` a sequence (`#` lines skipped).
+above one nat. LABELS is a line `<sequence index><TAB><label>` a sequence (`#` lines skipped); under `--boot` a third
+column `from-to,from-to` scores only those positions of the sequence.
+
+`--self-test` scores crafted dumps and holds the `quality` lines to sums computed here from the rows themselves.
 
 exit: 0 printed; 64 a usage error; 65 a malformed line, two dumps whose sequences or ids differ, a missing label, a file
 that cannot be read.
 """
 import math
+import random
 import sys
 from collections import defaultdict
 
@@ -59,19 +74,20 @@ def read_dump(path):
                     raise Refused(f"{path} line {n}: {len(ids)} ids, the line says n={fields[2][2:]}")
                 seqs[k] = (ids, [])
             elif line.startswith("pos "):
+                at = 6 if len(fields) > 5 and fields[5].startswith("nx=") else 5
                 if (
                     k is None
-                    or len(fields) < 6
+                    or len(fields) <= at
                     or not fields[3].startswith("id=")
                     or not fields[4].startswith("lse=")
-                    or not fields[5].startswith("top=")
+                    or not fields[at].startswith("top=")
                 ):
                     raise Refused(
-                        f"{path} line {n}: not `pos <seq> <position> id=<argmax> lse=<v> top=<id>:<logit> <id>:<logit> ...`"
+                        f"{path} line {n}: not `pos <seq> <position> id=<argmax> lse=<v> [nx=<v>] top=<id>:<logit> ...`"
                         " after its seq line"
                     )
                 pairs = []
-                for word in [fields[5][4:], *fields[6:]]:
+                for word in [fields[at][4:], *fields[at + 1 :]]:
                     i, sep, l = word.partition(":")
                     if not sep:
                         raise Refused(f"{path} line {n}: {word!r} is not <id>:<logit>")
@@ -80,7 +96,8 @@ def read_dump(path):
                     except ValueError as e:
                         raise Refused(f"{path} line {n}: {word!r} is not <id>:<logit> ({e})") from None
                 try:
-                    seqs[k][1].append((int(fields[2]), int(fields[3][3:]), float(fields[4][4:]), pairs))
+                    nx = float(fields[5][3:]) if at == 6 else None
+                    seqs[k][1].append((int(fields[2]), int(fields[3][3:]), float(fields[4][4:]), pairs, nx))
                 except ValueError as e:
                     raise Refused(f"{path} line {n}: {e}") from None
             elif fields:
@@ -88,7 +105,9 @@ def read_dump(path):
     if top is None or not seqs:
         raise Refused(f"{path}: no logits-dump header, or no sequence")
     for k, (ids, positions) in seqs.items():
-        if [p for p, _, _, _ in positions] != list(range(len(ids))):
+        # A warm walk's sequence starts at its prompt's last row; every other starts at 0.
+        first = positions[0][0] if positions else 0
+        if not positions or [row[0] for row in positions] != list(range(first, len(ids))):
             raise Refused(f"{path} sequence {k}: {len(positions)} positions for {len(ids)} ids")
     return top, seqs
 
@@ -96,8 +115,8 @@ def read_dump(path):
 def kl_variant_base(variant, base, top):
     """KL(variant ‖ base) at one position, the variant's probability on the ids of its top-k outside the base's, and
     the two top-k masses."""
-    _, _, lse_v, tv = variant
-    _, _, lse_b, tb = base
+    _, _, lse_v, tv = variant[:4]
+    _, _, lse_b, tb = base[:4]
     if len(tv) != top or len(tb) != top:
         raise Refused(f"a position with {len(tv)} and {len(tb)} top ids, a header says {top}")
     q_at = dict(tb)
@@ -148,29 +167,248 @@ def summarize(base, variant, rows, bucket, label=None):
 
 def read_labels(path):
     """`{sequence index: label}` of a labels file."""
-    label_of = {}
+    return read_label_file(path)[0]
+
+
+def read_label_file(path):
+    """`({sequence index: label}, {sequence index: [(from, to)]})` of a labels file. The third column, when a line
+    has one, lists the half-open position ranges `--boot` scores of that sequence."""
+    label_of, ranges_of = {}, {}
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             if line.strip() and not line.startswith("#"):
                 k, sep, label = line.rstrip("\n").partition("\t")
+                label, _, ranges = label.partition("\t")
                 if not sep or not label or not k.isdigit():
-                    raise Refused(f"{path} line {n}: not `<sequence index><TAB><label>`")
+                    raise Refused(f"{path} line {n}: not `<sequence index><TAB><label>[<TAB><ranges>]`")
                 label_of[int(k)] = label
-    return label_of
+                if ranges:
+                    try:
+                        ranges_of[int(k)] = [tuple(map(int, r.split("-", 1))) for r in ranges.split(",")]
+                    except ValueError:
+                        raise Refused(f"{path} line {n}: ranges are `from-to,from-to`, not {ranges!r}")
+    return label_of, ranges_of
+
+
+def check_pair(base, b, variant, v, label_of, label_path):
+    """The two dumps hold one set of sequences and ids, and every sequence has a label where a file names them."""
+    if sorted(b) != sorted(v):
+        raise Refused(
+            f"{variant} holds sequences {sorted(v)[:8]}, {base} {sorted(b)[:8]}: "
+            "run the variant on the ids the base's run wrote with --ids-out"
+        )
+    for k in b:
+        if label_of is not None and k not in label_of:
+            raise Refused(f"{label_path}: no label for sequence {k}")
+        if b[k][0] != v[k][0]:
+            raise Refused(f"sequence {k}: {len(b[k][0])} ids in {base}, {len(v[k][0])} in {variant}")
+
+
+def doc_sums(base, variant, b, v, top, skip, ranges_of):
+    """Per sequence: the position rows' KLDs, the top-1 agreements, the two negative log-likelihoods of the given next
+    ids, and the base's mass outside the variant's top-k."""
+    out = {}
+    for k in sorted(b):
+        kls, same, nll_b, nll_v, outside = [], 0, [], [], 0.0
+        ranges = ranges_of.get(k)
+        if [row[0] for row in b[k][1]] != [row[0] for row in v[k][1]]:
+            raise Refused(f"sequence {k}: {base} and {variant} hold different positions")
+        for pb, pv in zip(b[k][1], v[k][1]):
+            if pb[0] < skip or (ranges is not None and not any(a <= pb[0] < z for a, z in ranges)):
+                continue
+            if pb[0] != pv[0]:
+                raise Refused(f"sequence {k}: position {pb[0]} in {base} against {pv[0]} in {variant}")
+            value, p_outside, _, _ = kl_variant_base(pb, pv, top)
+            kls.append(value)
+            outside += p_outside
+            same += pb[1] == pv[1]
+            if (pb[4] is None) != (pv[4] is None):
+                raise Refused(f"sequence {k} position {pb[0]}: a next id's logit in one dump and not the other")
+            if pb[4] is not None:
+                nll_b.append(pb[2] - pb[4])
+                nll_v.append(pv[2] - pv[4])
+        if not kls:
+            raise Refused(f"sequence {k}: no position past --skip {skip}")
+        out[k] = (kls, same, nll_b, nll_v, outside)
+    return out
+
+
+def pooled(docs):
+    """(mean KLD, top-1, PPL base, PPL variant, their ratio) over the sequences `docs` (a sequence may repeat)."""
+    n = sum(len(d[0]) for d in docs)
+    m = sum(len(d[2]) for d in docs)
+    kld = sum(sum(d[0]) for d in docs) / n
+    top1 = sum(d[1] for d in docs) / n
+    nll_b = sum(sum(d[2]) for d in docs) / m if m else float("nan")
+    nll_v = sum(sum(d[3]) for d in docs) / m if m else float("nan")
+    return kld, top1, math.exp(nll_b), math.exp(nll_v), math.exp(nll_v - nll_b)
+
+
+def bootstrap(docs, resamples, rng):
+    """The standard error of (mean KLD, top-1, PPL ratio) over `resamples` draws of the sequences with replacement."""
+    reps = [pooled([docs[rng.randrange(len(docs))] for _ in docs]) for _ in range(resamples)]
+
+    def std(i):
+        mean = sum(r[i] for r in reps) / len(reps)
+        return math.sqrt(sum((r[i] - mean) ** 2 for r in reps) / max(1, len(reps) - 1))
+
+    return std(0), std(1), std(4)
+
+
+def report(base, variant, sums, label_of, resamples):
+    labels = ["all"] + (sorted({label_of[k] for k in sums}) if label_of is not None else [])
+    # The long sets' labels are `<domain>-p<prompt length>`: a line per prompt length over the domains too.
+    lengths = {label.rsplit("-", 1)[1] for label in labels if "-p" in label}
+    for label in labels + sorted(lengths, key=lambda v: int(v[1:])):
+        docs = [sums[k] for k in sorted(sums) if label == "all" or label_of[k] == label or label_of[k].endswith("-" + label)]
+        kld, top1, ppl_b, ppl_v, ratio = pooled(docs)
+        e_kld, e_top1, e_ratio = bootstrap(docs, resamples, random.Random(12345))
+        kls = sorted(x for d in docs for x in d[0])
+        print(
+            f"quality base={base} variant={variant} label={label} docs={len(docs)} positions={len(kls)} "
+            f"mean_kld={kld:.6f} kld_err={e_kld:.6f} median_kld={quantile(kls, 0.5):.6f} "
+            f"p99_kld={quantile(kls, 0.99):.6f} max_kld={kls[-1]:.6f} top1={top1:.6f} top1_err={e_top1:.6f} "
+            f"ppl_base={ppl_b:.4f} ppl_variant={ppl_v:.4f} ppl_ratio={ratio:.6f} ppl_ratio_err={e_ratio:.6f} "
+            f"mass_outside={sum(d[4] for d in docs) / len(kls):.2e}"
+        )
+
+
+def score(base, variants, label_path, resamples, skip):
+    top_b, b = read_dump(base)
+    label_of, ranges_of = read_label_file(label_path) if label_path is not None else (None, {})
+    for variant in variants:
+        top_v, v = read_dump(variant)
+        if top_b != top_v:
+            raise Refused(f"{base} holds top={top_b}, {variant} top={top_v}")
+        check_pair(base, b, variant, v, label_of, label_path)
+        report(base, variant, doc_sums(base, variant, b, v, top_b, skip, ranges_of), label_of, resamples)
+
+
+def self_test():
+    """`--boot`'s mean KLD, top-1 agreement, PPL ratio and position count on random dumps (top-k the whole
+    vocabulary, so nothing falls outside it), with and without scored ranges, against sums over the rows; and a
+    dump against itself."""
+    import contextlib
+    import io
+    import os
+    import tempfile
+
+    rng = random.Random(1)
+    vocab, n_seq, length, skip = 50, 6, 12, 2
+
+    def lse(r):
+        m = max(r)
+        return m + math.log(sum(math.exp(x - m) for x in r))
+
+    ids = [[rng.randrange(vocab) for _ in range(length)] for _ in range(n_seq)]
+    base = [[[rng.gauss(0, 3) for _ in range(vocab)] for _ in s] for s in ids]
+    var = [[[x + rng.gauss(0, 0.2) for x in r] for r in s] for s in base]
+    ranges = {0: [(3, 7), (9, 11)], 1: [(3, 7), (9, 11)]}
+
+    def write(path, rows, first=0):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"# logits-dump 1 x top={vocab} sequences={n_seq}\n")
+            for k, seq in enumerate(ids):
+                f.write(f"seq {k} n={len(seq)} given={len(seq)} ids={','.join(map(str, seq))}\n")
+                for p, r in enumerate(rows[k]):
+                    if p < first:
+                        continue
+                    order = sorted(range(vocab), key=lambda i: (-r[i], i))
+                    nx = f" nx={r[seq[p + 1]]}" if p + 1 < len(seq) else ""
+                    top = " ".join(f"{i}:{r[i]}" for i in order)
+                    f.write(f"pos {k} {p} id={order[0]} lse={lse(r)}{nx} top={top}\n")
+
+    def expected(rows, scored, first=0):
+        kl, same, nb, nv = [], [], [], []
+        for k, seq in enumerate(ids):
+            for p in range(max(skip, first), len(seq)):
+                if k in scored and not any(a <= p < z for a, z in scored[k]):
+                    continue
+                b, v = base[k][p], rows[k][p]
+                lb, lv = lse(b), lse(v)
+                kl.append(sum(math.exp(b[i] - lb) * ((b[i] - lb) - (v[i] - lv)) for i in range(vocab)))
+                same.append(max(range(vocab), key=b.__getitem__) == max(range(vocab), key=v.__getitem__))
+                if p + 1 < len(seq):
+                    nb.append(lb - b[seq[p + 1]])
+                    nv.append(lv - v[seq[p + 1]])
+        return (sum(kl) / len(kl), sum(same) / len(same), math.exp(sum(nv) / len(nv) - sum(nb) / len(nb)), len(kl))
+
+    def line_of(dump_base, dump_var, labels):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            score(dump_base, [dump_var], labels, 50, skip)
+        return dict(w.split("=", 1) for w in out.getvalue().splitlines()[0].split()[1:])
+
+    failed = []
+    with tempfile.TemporaryDirectory() as d:
+        b_path, v_path = os.path.join(d, "base.dump"), os.path.join(d, "var.dump")
+        write(b_path, base)
+        write(v_path, var)
+        for name, scored in (("plain", {}), ("ranged", ranges)):
+            labels = os.path.join(d, f"labels-{name}")
+            with open(labels, "w", encoding="utf-8") as f:
+                for k in range(n_seq):
+                    cell = ",".join(f"{a}-{z}" for a, z in scored.get(k, []))
+                    f.write(f"{k}\t{'a' if k < 3 else 'b'}" + (f"\t{cell}" if cell else "") + "\n")
+            for variant, path, rows in (("var", v_path, var), ("self", b_path, base)):
+                got = line_of(b_path, path, labels)
+                kld, top1, ratio, n = expected(rows, scored)
+                for key, want in (("mean_kld", f"{kld:.6f}"), ("top1", f"{top1:.6f}"), ("ppl_ratio", f"{ratio:.6f}")):
+                    if abs(float(got[key]) - float(want)) > 2e-6:
+                        failed.append(f"{name}/{variant}: {key}={got[key]}, expected {want}")
+                if int(got["positions"]) != n:
+                    failed.append(f"{name}/{variant}: positions={got['positions']}, expected {n}")
+        # A warm walk's dumps start past 0 (position 4 here, past --skip).
+        b_warm, v_warm = os.path.join(d, "base-warm.dump"), os.path.join(d, "var-warm.dump")
+        write(b_warm, base, 4)
+        write(v_warm, var, 4)
+        got = line_of(b_warm, v_warm, os.path.join(d, "labels-plain"))
+        kld, top1, ratio, n = expected(var, {}, 4)
+        if abs(float(got["mean_kld"]) - kld) > 2e-6 or int(got["positions"]) != n:
+            failed.append(f"warm: mean_kld={got['mean_kld']} positions={got['positions']}, expected {kld:.6f} {n}")
+    if failed:
+        print("logits-kld: self-test failed: " + "; ".join(failed), file=sys.stderr)
+        return 1
+    print("logits-kld: self-test ok")
+    return 0
 
 
 def main(argv):
     args = list(argv[1:])
+    if args == ["--self-test"]:
+        return self_test()
     label_path = None
+    resamples, skip = None, 0
+    for flag in ("--boot", "--skip"):
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 >= len(args) or not args[i + 1].isdigit():
+                print(f"logits-kld: {flag} takes a whole number", file=sys.stderr)
+                return 64
+            value = int(args[i + 1])
+            resamples, skip = (value, skip) if flag == "--boot" else (resamples, value)
+            del args[i : i + 2]
     if "--labels" in args:
         i = args.index("--labels")
         label_path = args[i + 1]
         del args[i : i + 2]
-    if len(args) != 2 or any(a.startswith("-") for a in args) or (label_path is not None and label_path.startswith("-")):
-        print("usage: logits-kld.py BASE.dump VARIANT.dump [--labels LABELS]", file=sys.stderr)
+    if (
+        len(args) < 2
+        or (resamples is None and (len(args) != 2 or skip))
+        or any(a.startswith("-") for a in args)
+        or (label_path is not None and label_path.startswith("-"))
+    ):
+        print(
+            "usage: logits-kld.py BASE.dump VARIANT.dump [--labels LABELS]\n"
+            "       logits-kld.py --boot N [--skip S] [--labels LABELS] BASE.dump VARIANT.dump...",
+            file=sys.stderr,
+        )
         return 64
-    base, variant = args
+    base, variant = args[0], args[1]
     try:
+        if resamples is not None:
+            score(base, args[1:], label_path, resamples, skip)
+            return 0
         top_b, b = read_dump(base)
         top_v, v = read_dump(variant)
         if top_b != top_v:
