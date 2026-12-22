@@ -1573,6 +1573,23 @@ impl Weights {
         self.rooms.get(name)
     }
 
+    /// Where the stack `name` starts on the card and its bytes, for a stack held as the file's
+    /// block rows; another layout is refused by name.
+    pub(crate) fn stack_words(
+        &self,
+        what: &'static str,
+        name: &str,
+    ) -> Result<(cuda_core::sys::CUdeviceptr, usize), GpuError> {
+        match self.resident(what, name)? {
+            DevWeight::KQuant { w, .. } => Ok((w.buf().cu_deviceptr(), w.buf().num_bytes())),
+            _ => Err(GpuError::tensor(
+                what,
+                name,
+                "a stack of the file's block rows",
+            )),
+        }
+    }
+
     /// Refused by name when one of `names` is a stack held as a room: the
     /// callers below free the buffers of what they move out of the map.
     fn refuse_roomed(&self, what: &'static str, names: &[&str]) -> Result<(), GpuError> {

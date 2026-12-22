@@ -52,6 +52,7 @@
 //! m columns the next projection quantizes.
 
 use bloomery_gpu::cores::{q3k_row_dot, q3k_row_dot_cols};
+use bloomery_gpu::gemm::GemmWeight;
 use bloomery_gpu::q8f32::{E4m3GemvArgs, E4m3Weight, GemvOut};
 use bloomery_gpu::site::{self, SiteTy};
 use bloomery_gpu::weights::{DevWeight, Weights};
@@ -830,6 +831,19 @@ impl<'w> Dense<'w> {
                 name,
                 "in the planes of its site type",
             )),
+        }
+    }
+
+    /// The projection as the grouped GEMM decodes it: a K-quant row stream
+    /// and its type; `None` for the formats that are none.
+    #[must_use]
+    pub fn grouped(&self) -> Option<(GemmWeight, &'w DeviceTensor<u32>)> {
+        match *self {
+            Dense::Q3K(w) => Some((GemmWeight::Q3K, w)),
+            Dense::Q4K(w) => Some((GemmWeight::Q4K, w)),
+            Dense::Q5K(w) => Some((GemmWeight::Q5K, w)),
+            Dense::Q6K(w) => Some((GemmWeight::Q6K, w)),
+            Dense::Q8_0 { .. } | Dense::Bf16(_) | Dense::Mxfp8(_) => None,
         }
     }
 

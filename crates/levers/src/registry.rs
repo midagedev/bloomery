@@ -20,6 +20,7 @@ pub const PICK_JOBS_MAX: u64 = 64;
 pub const CED: &str = "BLOOMERY_CED";
 pub const PREFILL: &str = "BLOOMERY_PREFILL";
 pub const PREFILL_GROUP: &str = "BLOOMERY_PREFILL_GROUP";
+pub const PREFILL_BULK: &str = "BLOOMERY_PREFILL_BULK";
 pub const PREFILL_CUT: &str = "BLOOMERY_PREFILL_CUT";
 pub const ENGRAM_HELPER: &str = "BLOOMERY_ENGRAM_HELPER";
 pub const STEP_STATS: &str = "BLOOMERY_STEP_STATS";
@@ -124,6 +125,10 @@ pub const PREFILL_GROUP_MAX: u64 = 8;
 /// `BLOOMERY_PREFILL_GROUP` unset: the row's default, the group GLM-5.3's
 /// plan reserves a prompt batch's units for and MiMo-V2.6-Flash's load runs.
 pub const PREFILL_GROUP_DEFAULT: u64 = 2;
+
+/// The most positions `BLOOMERY_PREFILL_BULK` takes: a pass's rows, whose streams and folds the
+/// card holds for the pass.
+pub const PREFILL_BULK_MAX: u64 = 65_536;
 
 /// The largest `BLOOMERY_PREFILL_CUT`, and its default when unset: the
 /// positions a V4.1 prompt pass carries at most, which is the host union's
@@ -307,6 +312,39 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               reserve is refused by name. GLM-5.3, MiMo-V2.6-Flash, MiniMax-M3 and Mistral \
               Large 4 change it between calls through `set_prefill_group`; V4.1 fixes it at \
               load, so the row's phase is `load` until every family carries a setter.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: PREFILL_BULK,
+        class: Class::A,
+        kind: Kind::Count {
+            min: 1024,
+            max: PREFILL_BULK_MAX,
+            trim: false,
+        },
+        default: Unset::Means("no bulk pass: every host expert of a prompt is the CPU union's"),
+        doc: "V4.1: the positions a bulk prompt pass holds, a multiple of 512. A prompt call of \
+              2048 ids or more (or of the lever's positions, where they are fewer) runs layer by \
+              layer over all a pass's batches: a layer's resident experts where they are, and its \
+              host experts split by the rows that routed them, the hot ones copied over the link \
+              into card segments and read there by the grouped GEMM over the pass's rows, the \
+              cold ones summed by the CPU union meanwhile. A shorter call, and one with media, \
+              runs in groups, its experts taken as without the lever; the attention of every call \
+              of the load runs a sub-block in one launch on the layers with no compressor and no \
+              indexer. The pass's room is the card experts' own slots, lent for the call and \
+              filled again at its end (`BLOOMERY_RESIDENCY` on: the machine then picks by the \
+              call's last rows), or with the residency off a buffer of its own that the plan \
+              takes from the card's experts. Refused by name at load: a value that is no multiple \
+              of 512, a pass past the card's room, one that borrows more than half of the \
+              experts' slots, lent slots beside a K/V floor (the server's default: set \
+              `BLOOMERY_KV_FLOOR=off`), and a feed of one step an id (`BLOOMERY_PREFILL=steps`, \
+              `BLOOMERY_CHECK_FINITE=1`), which runs no pass. A copy that fails inside a pass \
+              fails that call alone; a give-back that fails refuses every later step and call \
+              until the model is loaded again. The logits are the default path's up to the order \
+              of the experts' sums and the card's dot products.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -1757,8 +1795,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               routing). The file holds at least `-n` ids from `offset`, and with a draft the \
               window's rows less one more, or the run is refused by name before the load. Refused \
               by name beside `BLOOMERY_GEN_SLOTS` past 1 (the slots pass takes each slot's \
-              argmax) and `--dump-taps`; this CLI has no sampler to refuse. The ids are not the \
-              model's: an accuracy or text reading of a forced run is void.",
+              argmax) and `--dump-taps`; this CLI has no sampler to refuse. `generate_ds41` takes it \
+              on its plain steps, each arm from the line `offset` on, and refuses it by name \
+              beside a draft, the finite probe, several slots and `--ignore-eos`. The ids are \
+              not the model's: an accuracy or text reading of a forced run is void.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

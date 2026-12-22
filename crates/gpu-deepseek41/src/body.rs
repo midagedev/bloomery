@@ -197,6 +197,9 @@ pub struct BodyLevers {
     /// Batches a prompt group holds, 1 to `bloomery_levers::PREFILL_GROUP_MAX`
     /// (`BLOOMERY_PREFILL_GROUP`); the load refuses any other.
     pub group: usize,
+    /// Positions a bulk prompt pass holds (`BLOOMERY_PREFILL_BULK`), whose
+    /// batches `group` then counts; 0 runs none ([`prefill`]).
+    pub bulk: usize,
     /// Positions a prompt batch holds at most, 1 to [`T_MAX`]
     /// (`BLOOMERY_PREFILL_CUT`); the load refuses any other.
     pub cut: usize,
@@ -224,16 +227,32 @@ pub struct BodyLevers {
 
 impl BodyLevers {
     /// The levers a load takes together, else refused by name: a feed of one
-    /// decode step per prompt id under the residency machine. Each such step
-    /// ends as a decode pass that keeps its row (`GpuModel::step`), so the
-    /// rule would count the prompt's positions as decode rows, where the
-    /// prompt call keeps 0.
+    /// decode step per prompt id under the residency machine, or beside a bulk
+    /// pass. Each such step ends as a decode pass that keeps its row
+    /// (`GpuModel::step`), so the rule would count the prompt's positions as
+    /// decode rows, where the prompt call keeps 0; and no call runs a bulk pass,
+    /// whose room the plan would still take from the card's experts.
     pub fn check(&self) -> Result<(), GpuError> {
-        refuse_steps_under_residency(self.prefill, self.residency)
+        self.check_feed(self.prefill)
+    }
+
+    /// [`BodyLevers::check`] of a load that feeds its prompts by `prefill`.
+    fn check_feed(&self, prefill: PrefillMode) -> Result<(), GpuError> {
+        refuse_steps_under_residency(prefill, self.residency)?;
+        refuse_steps_under_bulk(prefill, self.bulk)
     }
 }
 
-/// [`BodyLevers::check`]'s rule over the two levers it reads.
+/// [`BodyLevers::check`]'s rule over the feed and the bulk pass's rows.
+fn refuse_steps_under_bulk(prefill: PrefillMode, bulk: usize) -> Result<(), GpuError> {
+    let steps = (prefill == PrefillMode::Steps).then_some("BLOOMERY_PREFILL=steps");
+    bloomery_levers::bulk_beside_steps(bulk, steps).map_err(|e| GpuError::Shape {
+        what: "BLOOMERY_PREFILL",
+        detail: e.to_string(),
+    })
+}
+
+/// [`BodyLevers::check`]'s rule over the feed and the residency.
 fn refuse_steps_under_residency(
     prefill: PrefillMode,
     residency: Residency,
@@ -317,6 +336,10 @@ impl OpenCfg {
             what: "BLOOMERY_PREFILL",
             missing: "batch or steps",
         })?;
+        let bulk = levers.prefill_bulk().unwrap_or(0);
+        if bulk > 0 {
+            prefill::check_bulk(bulk)?;
+        }
         let hoststream = hoststream_under(levers.hoststream(), residency)?;
         let draft = levers.draft().is_some_and(|w| w != "off");
         let mut route = RouteDials::from_levers(levers);
@@ -329,6 +352,7 @@ impl OpenCfg {
             ced: levers.ced(),
             prefill,
             group: levers.prefill_group(),
+            bulk,
             cut: levers.prefill_cut(),
             rows: RowsLevers::from_levers(levers),
             host: levers.host(),
@@ -398,15 +422,19 @@ impl OpenCfg {
     }
 
     /// Give `inputs` the host room the cfg states ([`OpenCfg::host_room`]) in place of the one
-    /// they read from this machine; with none stated `inputs` is left as it is. The one place a
-    /// stated room enters a plan's inputs.
+    /// they read from this machine; with none stated the room is left as it is. The one place a
+    /// stated room enters a plan's inputs, and with it the positions of a bulk prompt pass
+    /// ([`BodyLevers::bulk`]), whose group and buffers the plan's prompt term counts: every plan
+    /// of a load is made from inputs that went through here, so they place the same experts.
     pub fn state_room(&self, inputs: &mut PlanInputs) {
         inputs.room = load_plan_room(self.host_room.as_ref(), inputs.room.clone());
+        inputs.prompt_bulk = self.body.bulk;
+        inputs.prompt_bulk_lent = self.body.residency != Residency::Off;
     }
 
     /// Give `inputs` the page a plan under `spill` or `all` rounds the host-able rows at: the
     /// one the binary read, else the stage card's (`machine`'s first card) host page. Under
-    /// `off` the plan reads none and `inputs` is left as it is.
+    /// `off` the plan reads none.
     pub fn page_inputs(&self, inputs: &mut PlanInputs, machine: &Machine) -> Result<(), GpuError> {
         if self.place.kv_host == KvHost::Off || inputs.kv_host_page.is_some() {
             return Ok(());
@@ -1579,6 +1607,9 @@ pub struct Body {
     /// The prompt batch's buffers ([`prefill`]), made at load by
     /// [`prefill::prepare_prefill`].
     batch: Option<Box<prefill::Batch>>,
+    /// The bulk prompt pass's lane, ring and rows ([`prefill`]), made with
+    /// the batch's buffers under `BLOOMERY_PREFILL_BULK`.
+    bulk: Option<Box<prefill::Bulk>>,
     /// Why the load fed prompts as steps although the batch feed was asked
     /// for: the refusal of the first layer whose tensors the batch's launches
     /// do not read ([`prefill::prepare_prefill`]).
@@ -2479,8 +2510,12 @@ impl Body {
     /// and every page a write from `pos` on reaches its own: a fit that runs out of card bytes
     /// asks the residency machine for the shortfall and fits once more
     /// ([`fit_rooms`]). Before the step or the call stages its rows, outside any capture and
-    /// any open prompt call.
+    /// any open prompt call. Refused on a card whose lent slots hold no expert
+    /// ([`prefill::Bulk::experts_held`]).
     fn fit_on(&mut self, seq: Option<&mut Seq>, pos: usize, rows: usize) -> Result<(), GpuError> {
+        if let Some(b) = self.bulk.as_deref() {
+            b.experts_held()?;
+        }
         let through = (pos + rows).min(self.positions());
         fit_rooms(&mut FitOn { body: self, seq }, pos, through - pos)
     }
@@ -3560,6 +3595,9 @@ impl Body {
             slots: planned,
         } = on;
         prefill::check_group(cfg.group)?;
+        if cfg.bulk > 0 {
+            prefill::check_bulk(cfg.bulk)?;
+        }
         prefill::check_cut(cfg.cut)?;
         let spec = plan
             .machine
@@ -3789,6 +3827,7 @@ impl Body {
             hp: hp.clone(),
             levers: cfg,
             batch: None,
+            bulk: None,
             batch_refusal: None,
             card_leg,
             picked: 0,
@@ -4104,8 +4143,10 @@ impl Drop for Body {
     /// The residency machine stops before any field frees card or pinned
     /// memory ([`Hybrid::stop_swap`]): `shadows` synchronizes the context,
     /// and a copy the machine left queued behind a staging word would hold
-    /// that wait until the machine's own drop, which comes later.
+    /// that wait until the machine's own drop, which comes later. The bulk
+    /// pass goes first: its lane's copies end before the slots they fill.
     fn drop(&mut self) {
+        self.bulk = None;
         self.hybrid.stop_swap();
     }
 }
@@ -4412,6 +4453,7 @@ mod tests {
             ced: false,
             prefill: PrefillMode::Batch,
             group: 1,
+            bulk: 0,
             cut: T_MAX,
             rows: RowsLevers {
                 helper: true,
@@ -4509,6 +4551,28 @@ mod tests {
         ] {
             refuse_steps_under_residency(prefill, residency)
                 .unwrap_or_else(|e| panic!("{prefill:?} under {residency:?}: {e}"));
+        }
+    }
+
+    /// A feed of steps beside a bulk pass is refused with both levers named, a
+    /// file's fall back to the steps too ([`BodyLevers::check_feed`]); the batch
+    /// feed takes the pass, and the steps feed runs without one.
+    #[test]
+    fn a_step_feed_beside_a_bulk_pass_is_refused() {
+        let refused = refuse_steps_under_bulk(PrefillMode::Steps, 16_384)
+            .expect_err("a bulk pass no call would run");
+        let text = refused.to_string();
+        assert!(
+            text.contains("BLOOMERY_PREFILL_BULK=16384") && text.contains("BLOOMERY_PREFILL=steps"),
+            "the refusal names both levers: {text}"
+        );
+        for (prefill, bulk) in [
+            (PrefillMode::Batch, 16_384),
+            (PrefillMode::Steps, 0),
+            (PrefillMode::Batch, 0),
+        ] {
+            refuse_steps_under_bulk(prefill, bulk)
+                .unwrap_or_else(|e| panic!("{prefill:?} beside {bulk} rows: {e}"));
         }
     }
 

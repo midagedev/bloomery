@@ -705,6 +705,9 @@ generate_ds41 touch 0 0
 generate_ds41 weighted_sum 0 0
 # PIN(2026-11-05): word_add at 0/0 [derived: the sm_86 scan's 0/0, one thread of reductions, no local array], until a scan on this table's arch and capability.
 generate_ds41 word_add 0 0
+# PIN(2026-12-22): the bulk prompt pass's two entries, unpinned (FAIL) in the first gate-ptx-spill scan (ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09), pinned as measured.
+generate_ds41 ds41_ffn_card_acc_add 0 0
+generate_ds41 ds41_glue_engram_rows_tokens 0 0
 # PIN(2026-12-22): the rotated K/V quantization's entries (d5a8fee9f and the commits before it) and rows_q5_0 entered main without a row. The first gate-ptx-spill
 # scan of them (ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09): unpinned (FAIL) first, then pinned as measured.
 generate_ds41 ds41_attn_seg_quant 0 0

@@ -642,6 +642,7 @@ fn accessors_read_their_rows() {
             (CED, "off"),
             (PREFILL, "steps"),
             (PREFILL_GROUP, "1"),
+            (PREFILL_BULK, "16384"),
             (PREFILL_CUT, "256"),
             (ENGRAM_HELPER, "0"),
             (STEP_STATS, "1"),
@@ -769,6 +770,7 @@ fn accessors_read_their_rows() {
             CED,
             PREFILL,
             PREFILL_GROUP,
+            PREFILL_BULK,
             PREFILL_CUT,
             ENGRAM_HELPER,
             STEP_STATS,
@@ -4380,4 +4382,20 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
     ]
     .map(BonusWhy::name);
     assert_eq!(names, ["set", "off", "default", "draft", "no_hot_subset"]);
+}
+
+/// A bulk pass's rows beside a feed of one step an id are refused by name, both
+/// settings in the text; either alone passes.
+#[test]
+fn a_bulk_pass_beside_a_step_feed_is_refused() {
+    for steps in ["BLOOMERY_PREFILL=steps", "BLOOMERY_CHECK_FINITE=1"] {
+        let refused = bulk_beside_steps(16_384, Some(steps)).expect_err("no pass would run");
+        let text = refused.to_string();
+        assert!(
+            text.contains("BLOOMERY_PREFILL_BULK=16384") && text.contains(steps),
+            "{text}"
+        );
+        assert_eq!(bulk_beside_steps(0, Some(steps)), Ok(()));
+    }
+    assert_eq!(bulk_beside_steps(16_384, None), Ok(()));
 }

@@ -83,7 +83,7 @@ use crate::span::{SpanMut, span_mut};
 use bloomery_gpu::hc::{HC_MIX, HC_STREAMS, HcKernels};
 
 mod batch;
-pub use batch::{GlueBatch, PromptRows};
+pub use batch::{GlueBatch, PromptRows, WideEngram};
 
 const WHAT: &str = "deepseek41 Glue";
 
@@ -540,6 +540,68 @@ pub(crate) mod glue_kernels {
         };
         let q = (cw >> (8 * (code % 4))) as u8 as i8;
         // SAFETY: i < rows·key_len <= y.len() by the launch contract; one
+        // thread per value.
+        unsafe {
+            *y.get_unchecked_mut(i) = d * f32::from(q);
+        }
+    }
+
+    /// One site's gathered rows of `m` consecutive tokens of an image,
+    /// dequantized: thread `i` is value `i % (rows · key_len)` of token `t =
+    /// i / (rows · key_len)`, whose rows start at word `at + t · stride`, as
+    /// [`ds41_glue_engram_rows`] reads one token's. The same values, token
+    /// after token.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m >= 1,
+            params.len() + stride >= at + m * stride + rows * row_words,
+            y.len() >= m * rows * key_len
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn ds41_glue_engram_rows_tokens(
+        params: &[u32],
+        at: u32,
+        stride: u32,
+        rows: u32,
+        row_words: u32,
+        key_len: u32,
+        m: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let i = thread::index_1d().get();
+        let (key_len, wide) = (key_len as usize, rows as usize * key_len as usize);
+        if i >= m as usize * wide {
+            return;
+        }
+        let (t, at_token) = (i / wide, i % wide);
+        let (r, v) = (at_token / key_len, at_token % key_len);
+        let base = at as usize + t * stride as usize + r * row_words as usize;
+        let block = Q8_0_BYTES * (v / Q8_0_BLOCK);
+        let code = block + 2 + v % Q8_0_BLOCK;
+        // SAFETY: as `ds41_glue_engram_rows`, whose bound at token `t` is `at
+        // + t·stride + rows·row_words`, at most the contract's at `t = m − 1`.
+        let (dw, cw) = unsafe {
+            (
+                *params.get_unchecked(base + block / 4),
+                *params.get_unchecked(base + code / 4),
+            )
+        };
+        // A block starts on an even byte: its scale is one half of a word.
+        let d = if block.is_multiple_of(4) {
+            cvt_f32_f16x2_lo(dw)
+        } else {
+            cvt_f32_f16x2_hi(dw)
+        };
+        let q = (cw >> (8 * (code % 4))) as u8 as i8;
+        // SAFETY: i < m·rows·key_len <= y.len() by the launch contract; one
         // thread per value.
         unsafe {
             *y.get_unchecked_mut(i) = d * f32::from(q);

@@ -3789,6 +3789,21 @@ gate-gpu-ds41-engram-layout:
 gate-gpu-ds41-prefill *ARGS='':
     BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin gate_deepseek41_prefill && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_deepseek41_prefill {{ARGS}}'
 
+# V4.1's bulk prompt pass (`BLOOMERY_PREFILL_BULK`, the routed experts the card does not hold streamed over the link, every expert on the
+# card) against the decode steps: calls of 2700 and 4096 ids and the split 700+2900, the last logits within the prefill gate's band, the
+# taps and the cuts exact; before them one call by how a sub-layer moves every position's streams, the first routed experts against plain
+# calls of its ids and, the residency off, the first attention of each kind, its projections batch-wide against by chunk, and
+# the lent slots read back before a step; the lane's own count of the layers and experts it ran, a fault inside a pass, and a call that fails in a pass with no fault (an observer's error, a copy the lane cannot stage, a layer's copies whose failure is recorded behind the last of them) and then
+# runs again with no reset. Four arms: the residency off, the pass's room its own, at 4,096 rows, which a call fills to the last, and at
+# 8,192, whose first call joins a layer in two chunks (a chunk is 4,096); `mid-p0-s1`, the room lent by the card's experts, their pick after the call and a give-back that fails; and the
+# same at 2,048 rows, so each call runs two passes, the late layers without a row in the first. Fixture tier: the arm's third word caps the
+# card's experts, so some stay on the host for the lane to copy. A lent room takes whole 2 MiB pages of the upper halves of the stacks: 981
+# at 4,096 rows, 636 at 2,048. 1,152 experts, 128 a layer, hold at least 1,017 (400 hold 363); the least cap that always does is 1,098. The
+# arm without a machine keeps 400: its own room, 3.6 GB at 8,192 rows [derived], comes out of the same card budget. Any card, gate lock.
+[group('v41-load')]
+gate-gpu-ds41-bulk:
+    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin gate_deepseek41_prefill && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && for a in off:4096:400 off:8192:400 mid-p0-s1:4096:1152 mid-p0-s1:2048:1152; do IFS=: read -r res rows n <<< "$a"; cap=$([ "$BLOOMERY_TIER" = fixture ] && echo BLOOMERY_CARD_EXPERTS_CAP=$n || echo BLOOMERY_R8=${BLOOMERY_R8:-off}); BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} env "$cap" BLOOMERY_RESIDENCY=$res BLOOMERY_PREFILL_BULK=$rows bash tools/gpu-gate.sh gate_deepseek41_prefill --bulk || exit $?; done'
+
 # V4.1 텍스트 쪽 이미지 주입(`body::prefill_media`, `Session::prompt_media`)을 게이트 배치에서: 공식 비전 오라클 세트
 # (deepseek41v, `grad-448`)의 aligner 행과 mmproj 구분자 행으로 스팬을 만들어 세 배치(프롬프트 한가운데, T_MAX 경계를
 # 걸침, 프롬프트를 닫음)에 먹이고 조항 (i)–(vi)을 본다: 미디어 자리 임베딩=행 넓힌 값·텍스트 자리=스팬 없는 호출(비트),

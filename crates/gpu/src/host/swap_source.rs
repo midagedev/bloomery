@@ -2059,6 +2059,13 @@ impl ResidencyGlue {
         self.source.as_deref()
     }
 
+    /// The machine's source, shared with another lane that stages experts from it
+    /// ([`crate::host::bulk::BulkLane`]).
+    #[must_use]
+    pub fn source_shared(&self) -> Option<Arc<FileSwap>> {
+        self.source.clone()
+    }
+
     /// Give the machine's source the NVMe expert tier's arena, when the
     /// load runs a machine and built a tier ([`FileSwap::attach_tier`]);
     /// nothing otherwise. Load-time only, before [`ResidencyGlue::start`].

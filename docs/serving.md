@@ -437,6 +437,15 @@ pool back where it found it at its end, so a long prompt does not reset the plac
 Residency makes tokens depend on history: section 12 says how, and `BLOOMERY_RESIDENCY=off` gives repeatable tokens at
 its cost in speed. `POST /residency/reset` returns to the load's placement.
 
+**A long prompt in one pass** (V4.1, off by default). `BLOOMERY_PREFILL_BULK=16384` with `BLOOMERY_KV_FLOOR=off` and a `--ctx-size` you need reads a text prompt of 2,048 ids or more layer by
+layer over up to 16,384 rows at once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. The
+card room is lent by the experts' slots for the call. A 16K prompt read at 2,277 tok/s against 630 on one RTX 5090 with every expert in RAM, and
+868 to 1,330 against 490 with 18 GB of them on the disk ([numbers](numbers.md)).
+A shorter call and one with media run as before. The rows are a multiple of 512, up to 65,536; more rows take more of the lent slots.
+The load's report prints the pass's room, and each prompt call prints how it ran.
+Without `BLOOMERY_KV_FLOOR=off` the load is refused by name: a K/V that grows takes pages of the slots the pass borrows. So is a load whose
+unset residency resolves to `off`; set `BLOOMERY_RESIDENCY` there.
+
 **Why a Qwen layer stays on the host.** Under the card expert rule, each printed plan is followed by `host only
 layer=… tensor=… why=…` records for routed tensors whose kernel contract keeps their layer off the card (the tensor's
 gate, up or down role, and matching gate and up types). A byte limit alone, a dense model and an explicit all-host

@@ -1,0 +1,21 @@
+# V4.1 Flash's bulk prompt pass with its room lent by the experts' slots, against main at c9d5cec86, the residency
+# machine as served in every arm and every arm decoding one text after the prompt (the corpus's own next 256 ids,
+# BLOOMERY_FORCE_IDS): what differs is what the prompt call left on the card. 16,384 ids in one pass of the lever's rows.
+# Measured (2026-12-22 13:25, 16,384 ids, a compiler running, cold pages, each arm its own greedy text): main 508 and
+# [derived from its counters] 529 tok/s, the bulk pass 1,431 and 1,557 = 10,525 ms: the chain 7,679, the prologue 1,254,
+# filling and picking 417, 1,175 not timed; decode mean 17.6 ms against 20.5.
+# Decomposition [derived]: the same pass over warm pages and a free host: the prologue back to 160 ms, the chain as it
+# was: 9.4 s, 1,740 tok/s against 520. The pick by the last 2,048 rows puts 5 points more of the next steps' slots on the
+# card than the pick by all of them: ~12 of 240 host slots a step.
+kind: ab
+question: what do 16,384 prompt ids and 256 given ids after them cost with the lent room, against main?
+term: pp tok/s of bin:land@BLOOMERY_PREFILL_BULK=16384 over main c9d5cec86 @ prose:16384, ctx 32768, RTX 5090, DeepSeek-V4.1-Flash-1214 Q3_K_M + r8, residency as served, n=256 given ids
+unit: %
+predict: +180..+270
+rounds: 3
+condition: MemAvailable at least 233,000,000 kB (the plan's 232.5 GB of host experts, 3.5 GB of the process, the churn
+  pool) read before the lease, refused below it; one lease, three rounds, a warm-up arm first; every plan line says
+  paged=0; no build of this round's running; the witness line's cpu read beside every row
+decide-in: the lever lands off with prompt + 256 as one wall and the decode's mean on one text beside it
+decide-below: read the pass's counters: the unions' time against the layer's, the fill, the phases outside the chain
+decide-above: main lost to its own picks; read its residency passes before the ratio is quoted

@@ -63,6 +63,7 @@ use cuda_core::{CudaStream, DeviceBuffer, DriverError};
 use crate::GpuError;
 use crate::tensor::DeviceTensor;
 
+pub(crate) mod alias;
 pub(crate) mod elastic;
 pub(crate) mod host;
 pub(crate) mod host_grow;
@@ -1681,6 +1682,26 @@ impl StackRoom {
     /// [`StackRoom::release_from`]`(from)` gave back.
     pub fn restore_from(&self, from: usize, stream: &CudaStream) -> Result<u64, GpuError> {
         self.restore(from, usize::MAX, stream)
+    }
+
+    /// The card memory of every page wholly at or past byte `byte`, for a second mapping of it
+    /// ([`alias::Alias`]). Refused by name when one of them holds none of its own: a tail given
+    /// back or never backed.
+    pub(crate) fn tail_memory(
+        &self,
+        byte: usize,
+    ) -> Result<Vec<Arc<PhysicalAllocation>>, GpuError> {
+        self.with(|r| {
+            (byte.div_ceil(r.page)..r.pages.len())
+                .map(|i| match r.own(i) {
+                    Some(Owned::Card(p)) => Ok(Arc::clone(p)),
+                    _ => Err(GpuError::shape(
+                        WHAT,
+                        format!("page {i} of a stack holds no card memory of its own"),
+                    )),
+                })
+                .collect()
+        })
     }
 
     /// Device bytes of the pages given back or never backed and not backed

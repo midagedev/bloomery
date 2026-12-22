@@ -123,8 +123,9 @@ use bloomery_gpu::token_major::TokenMajor;
 mod batch;
 mod tier;
 pub use batch::{
-    BatchLayer, BlockIo, CardAccTier, CardGather, ChunkIo, FfnBatch, FfnBatchKernels, JoinIo,
-    LEG_PIECE, LegBlock, TiledGateUp, enqueue_leg_block,
+    BatchLayer, BlockIo, BulkStack, CardAccTier, CardGather, ChunkIo, FfnBatch, FfnBatchKernels,
+    FfnBulk, HOST_SUMS, HostChunk, JoinIo, LEG_PIECE, LegBlock, RouteNorm, TiledGateUp,
+    enqueue_leg_block,
 };
 // The card half of the combine, and the places and sum launches the common
 // card slots own (`bloomery_gpu::card_slots`).

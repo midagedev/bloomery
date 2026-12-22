@@ -1,0 +1,15 @@
+# V4.1 Flash served at its defaults (bq3km + r8, residency unset) at a given host room, ctx 32768 with BLOOMERY_KV_FLOOR=off (the lever refuses a K/V that grows), BLOOMERY_PREFILL_BULK unset against 16384, one binary. A first
+# sitting (2026-12-23 08:09, one round, ctx unset) read the plan with 16.7 GB on the disk and the residency on at 468 pp / 35.8 tg after 16,384 ids, and the plan that holds every expert and
+# turns the residency off, its pool 20 MB short, at 363 / 30.5. The bench's A/B at 16,384 ids read 630 -> 2,277 tok/s with 27 pins;
+# this asks what a server sees over prompt lengths, which decides the lever's default. A warm-up prompt, then 2,100, 4,096 and 16,384 ids from separate parts of the corpus, 64 ids after each.
+# Decomposition [derived]: a pass costs its copies and its unions once however many rows it holds, so the gain grows with the length; at 2,100 rows the pass reads few rows an expert and may tie.
+kind: ab
+question: at which prompt lengths does the bulk pass win on a server at its defaults, and what does the decode after it cost?
+term: pp tok/s of bin:serve@BLOOMERY_PREFILL_BULK=16384 over the same binary with the lever unset @ n=64, depth 16384, V4.1 bq3km + r8, RTX 5090
+unit: %
+predict: +150..+280
+rounds: 2
+condition: one lease, a fresh server an arm a round, the arms' order swapped by round, /proc/pressure beside each row
+decide-in: default on for the lengths where it wins by more than the spread; the floor of 2,048 ids moves if 2,100 loses
+decide-below: read the server's plan line: how many experts leave the card for the pass's room at ctx 262144
+decide-above: the unset arm lost to the host's load; read the pressure columns before the ratio is quoted

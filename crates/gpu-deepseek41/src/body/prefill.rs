@@ -110,7 +110,9 @@
 //! until a reset. The fault word is read at a group's end and when a group
 //! fails, before anything else can fail, so a fault ends the call there,
 //! named by the lowest (layer, site) any of the group's batches raised,
-//! whatever error the group met after it.
+//! whatever error the group met after it. A bulk pass's copy that failed comes
+//! before a fault its bytes raised ([`bulk`]): it is the call's error, and the
+//! call is taken back.
 
 use std::fmt;
 use std::ops::Range;
@@ -119,7 +121,10 @@ use std::time::Instant;
 
 use cuda_core::{CudaEvent, sys};
 use gguf::quant::GgmlType;
-use model::arch::deepseek41::batch::{self as batch41, BatchLevers, BatchShape, prompt_parts};
+use model::arch::deepseek41::batch::{
+    self as batch41, BatchLevers, BatchShape, SubBlocks, prompt_parts,
+};
+use model::arch::deepseek41::hparams::LayerKind;
 use model::arch::deepseek41::names;
 use model::moe::UNION_MAX_COLS;
 use model::placement::parts::Parts;
@@ -132,8 +137,8 @@ use bloomery_gpu::weights::DevWeight;
 
 use super::ced::{Ced, Mode};
 use super::*;
-use crate::chain::attn::{AttnBatch, BatchIo, ChunkCaches, ChunkSource};
-use crate::chain::ffn::{BatchLayer, BlockIo, FfnBatch, JoinIo, LEG_PIECE, STAGE_TIER};
+use crate::chain::attn::{AttnBatch, BatchIo, ChunkCaches, ChunkSource, WideProj};
+use crate::chain::ffn::{BatchLayer, BlockIo, FfnBatch, JoinIo, LEG_PIECE, RouteNorm, STAGE_TIER};
 use crate::chain::glue::{GlueBatch, PromptRows};
 use crate::chain::nanos;
 use crate::router::N_EXPERT;
@@ -293,7 +298,7 @@ impl CallMedia<'_> {
 pub fn prepare_prefill(m: &mut Deepseek41Model) -> Result<(), GpuError> {
     let (gpu, w, body) = m.body_parts(WHAT)?;
     match body.attn.batch_formats(w) {
-        Ok(()) => body.make_batch_once(gpu),
+        Ok(()) => body.make_batch_once(gpu, w),
         Err(why) => body.feed_steps_for(&why),
     }
 }
@@ -303,8 +308,8 @@ pub fn prepare_prefill(m: &mut Deepseek41Model) -> Result<(), GpuError> {
 /// ([`prefill_media`]) on a body without it is refused by name. Text loads
 /// never call it, so their buffers and bytes are the text load's own.
 pub fn prepare_media(m: &mut Deepseek41Model) -> Result<(), GpuError> {
-    let (gpu, _, body) = m.body_parts(WHAT)?;
-    body.make_media_once(gpu)
+    let (gpu, w, body) = m.body_parts(WHAT)?;
+    body.make_media_once(gpu, w)
 }
 
 /// Feed `ids` from the model's position on as [`batches`] and return the
@@ -375,7 +380,7 @@ impl BodyLevers {
 /// the chunks each cuts into ([`chunks`]), the triangle's needs
 /// ([`super::ced`]), and through its methods the groups under a group lever
 /// ([`groups`]), the chunks each layer-batch starts at ([`lb_starts`]) and the
-/// sub-blocks the batch-wide projections run over ([`AttnBatch::sub_blocks`])
+/// sub-blocks the batch-wide projections run over ([`CallPlan::sub_blocks`])
 /// — the functions a call's enqueue runs by, so a printed plan is the call's.
 /// The plain call's: a call that hands its features over widens the tapped
 /// layers' blocks ([`FeatureRows`]).
@@ -392,10 +397,19 @@ pub struct CallPlan {
     /// Per batch, its chunks.
     pub cuts: Vec<Vec<Range<usize>>>,
     pub need: Need,
+    /// Per layer index, whether a sub-block of its block attends in one launch
+    /// ([`LayerKind::one_launch`] in a bulk load).
+    one_launch: Vec<bool>,
 }
 
 impl CallPlan {
-    fn new(ced: &Ced, ring: usize, levers: &BodyLevers, first: usize, n: usize) -> CallPlan {
+    fn new(
+        ced: &Ced,
+        ring: usize,
+        levers: &BodyLevers,
+        layers: &[LayerKind],
+        (first, n): (usize, usize),
+    ) -> CallPlan {
         let batches = levers.batches(first, n);
         let starts: Vec<usize> = batches.iter().map(|r| r.start).collect();
         let need = ced.need(first, first + n, &starts, None);
@@ -408,6 +422,10 @@ impl CallPlan {
             batches,
             cuts,
             need,
+            one_launch: layers
+                .iter()
+                .map(|k| levers.bulk > 0 && k.one_launch())
+                .collect(),
         }
     }
 
@@ -431,11 +449,16 @@ impl CallPlan {
         lb_starts(&self.need, i, &self.cuts[b])
     }
 
-    /// Batch `b`'s chunks `k .. end` as the projections' sub-blocks. Panics
-    /// past the call's batches.
+    /// The sub-blocks the projections of layer index `i` run over in batch
+    /// `b`: its latent part's and its block's. Panics past the call's batches
+    /// or layers.
     #[must_use]
-    pub fn sub_blocks(&self, b: usize, k: usize, end: usize) -> Vec<Range<usize>> {
-        AttnBatch::sub_blocks(&self.cuts[b], k, end)
+    pub fn sub_blocks(&self, b: usize, i: usize) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        let (cuts, (run, full)) = (&self.cuts[b], self.starts(b, i));
+        (
+            SubBlocks::new(cuts, run, full, false).collect(),
+            SubBlocks::new(cuts, full, cuts.len(), self.one_launch[i]).collect(),
+        )
     }
 }
 
@@ -448,7 +471,7 @@ impl BodyLevers {
     pub fn call_plan(&self, hp: &Hparams, ctx_max: usize, first: usize, n: usize) -> CallPlan {
         let ring = ctx_max.min(hp.window);
         let ced = Ced::new(&super::ced::CedLayer::table(hp), ring, self.ced);
-        CallPlan::new(&ced, ring, self, first, n)
+        CallPlan::new(&ced, ring, self, &hp.layers, (first, n))
     }
 }
 
@@ -814,10 +837,12 @@ fn feed(
         None => (None, None),
     };
     let group = {
-        let (gpu, _, body) = m.body_parts(WHAT)?;
-        let group = body.batch_mut()?.group;
+        let (gpu, w, body) = m.body_parts(WHAT)?;
         body.begin_call(first, end, &starts, window)?;
-        body.stream_begin(gpu, ids.len())?;
+        if !body.bulk_open(gpu, w, ids.len(), media.is_some())? {
+            body.stream_begin(gpu, ids.len())?;
+        }
+        let group = body.batch_mut()?.group;
         // The call's spans join the history before its positions do, so
         // every chunk plans them dead; a call taken back drops them with its
         // positions (`History::truncate`).
@@ -875,9 +900,7 @@ fn feed(
         }),
         (_, token) => Ok(token),
     };
-    let ended = m
-        .body_parts(WHAT)
-        .and_then(|(gpu, _, body)| body.stream_end(gpu, done.is_ok()));
+    let ended = call_ended(m, done.is_ok());
     match (done, ended) {
         (Ok(t), Ok(())) => Ok(t),
         (Ok(_), Err(e)) => Err(take_back(m, first, e)),
@@ -885,21 +908,26 @@ fn feed(
     }
 }
 
-/// A call that failed with `e` under host streaming: the machine's call
-/// ended, each layer back at the set the call started with. A failure to end
-/// it is named beside `e`; a fault stays `e`.
+/// The call's way of taking experts ended, its placement `kept` for the
+/// decode after it: the bulk pass's room given back ([`Body::bulk_close`]),
+/// or the host streaming ([`Body::stream_end`]).
+fn call_ended(m: &mut Deepseek41Model, kept: bool) -> Result<(), GpuError> {
+    let (gpu, w, body) = m.body_parts(WHAT)?;
+    body.bulk_close(gpu, w, kept)?;
+    body.stream_end(gpu, kept)
+}
+
+/// A call that failed with `e`: its room given back, and under host streaming
+/// the machine's call ended, each layer back at the set the call started
+/// with. A failure to end it is named beside `e`; a fault stays `e`.
 fn stream_failed(m: &mut Deepseek41Model, e: GpuError) -> GpuError {
-    let ended = m
-        .body_parts(WHAT)
-        .and_then(|(gpu, _, body)| body.stream_end(gpu, false));
+    let ended = call_ended(m, false);
     match ended {
         Ok(()) => e,
         Err(_) if matches!(e, GpuError::Fault { .. }) => e,
         Err(s) => GpuError::Shape {
             what: WHAT,
-            detail: format!(
-                "a prompt call failed ({e}), and ending its host streaming failed too ({s})"
-            ),
+            detail: format!("a prompt call failed ({e}), and ending it failed too ({s})"),
         },
     }
 }
@@ -954,6 +982,10 @@ pub(super) fn check_group(group: usize) -> Result<(), GpuError> {
 const GROUP_MAX: usize = bloomery_levers::PREFILL_GROUP_MAX as usize;
 const _: () = assert!(GROUP_MAX as u64 == bloomery_levers::PREFILL_GROUP_MAX);
 
+mod bulk;
+pub(super) use bulk::{Bulk, check_bulk};
+use model::arch::deepseek41::batch::bulk_room;
+
 /// `cut`, `BLOOMERY_PREFILL_CUT` — the positions a batch holds at most —
 /// refused by name, with its value, unless it is from 1 to [`T_MAX`], the
 /// rows the batch's buffers have.
@@ -971,14 +1003,36 @@ pub(super) fn check_cut(cut: usize) -> Result<(), GpuError> {
 /// The lever whose value [`check_cut`] refuses.
 const CUT_LEVER: &str = "BLOOMERY_PREFILL_CUT";
 
-/// A batch's own buffers in its group: per token its streams and folds,
-/// ping and pong; per chunk, per indexer layer, its list of [`CHUNK`]
-/// tokens; with a feature tap, per token its row.
+/// A batch's own buffers in its group: per token its streams and folds, as
+/// its last sub-layer left them; per indexer layer its list, [`T_MAX`] tokens' entries; with
+/// a feature tap, per token its row.
 struct BatchSet {
-    hc: [DeviceBuffer<f32>; 2],
-    folds: [DeviceBuffer<f32>; 2],
-    lists: Vec<Vec<DeviceBuffer<u32>>>,
+    hc: DeviceBuffer<f32>,
+    folds: DeviceBuffer<f32>,
+    lists: Vec<DeviceBuffer<u32>>,
     taps: Option<DeviceBuffer<f32>>,
+}
+
+/// The streams and folds a sub-layer of a batch writes, then trades for the
+/// set's own ([`Batch::spares`]).
+struct Spare {
+    hc: DeviceBuffer<f32>,
+    folds: DeviceBuffer<f32>,
+}
+
+impl Spare {
+    /// The buffers a sub-layer of `own` wrote for the ones it read: the
+    /// streams, and with `folds` the folds.
+    fn trade(&mut self, own: &mut BatchSet, folds: bool) {
+        std::mem::swap(&mut self.hc, &mut own.hc);
+        if folds {
+            std::mem::swap(&mut self.folds, &mut own.folds);
+        }
+    }
+
+    fn device_bytes(&self) -> usize {
+        self.hc.num_bytes() + self.folds.num_bytes()
+    }
 }
 
 impl BatchSet {
@@ -993,16 +1047,11 @@ impl BatchSet {
     }
 
     fn device_bytes(&self) -> usize {
-        self.hc.iter().map(DeviceBuffer::num_bytes).sum::<usize>()
-            + self
-                .folds
-                .iter()
-                .map(DeviceBuffer::num_bytes)
-                .sum::<usize>()
+        self.hc.num_bytes()
+            + self.folds.num_bytes()
             + self
                 .lists
                 .iter()
-                .flatten()
                 .map(DeviceBuffer::num_bytes)
                 .sum::<usize>()
             + self.taps.as_ref().map_or(0, DeviceBuffer::num_bytes)
@@ -1029,8 +1078,14 @@ pub(super) struct Batch {
     ffn: FfnBatch,
     /// Per batch of a group, its own buffers.
     sets: Vec<BatchSet>,
-    /// A chunk's latent rows before its commit, row `p % CHUNK` for position
-    /// `p`.
+    /// What the sets' sub-layers write: a set's own, or in a bulk load one for
+    /// all ([`batch41::set_spares`]). A sub-layer reads its set's buffers,
+    /// writes the spare's in the body stream's order and trades them; a
+    /// branch's reads of a set's buffers are waited for by the launch before
+    /// the trade.
+    spares: Vec<Spare>,
+    /// A chunk's latent rows, or a sub-block's, before their commit, row `p %
+    /// rows` for position `p` ([`batch41::staging_rows`]).
     staging: DeviceTensor<u16>,
     /// A batch's feature rows on the host.
     taps_host: Vec<f32>,
@@ -1302,7 +1357,7 @@ impl Batch {
             (batch41::FFN_PLACES, places),
             (
                 batch41::SETS,
-                self.sets.iter().map(BatchSet::device_bytes).sum::<usize>(),
+                self.sets.iter().map(BatchSet::device_bytes).sum::<usize>() + self.spare_bytes(),
             ),
             (batch41::STAGING, self.staging.buf().num_bytes()),
             (batch41::ATTN_BATCH, self.proj.device_bytes()),
@@ -1312,9 +1367,13 @@ impl Batch {
         .collect()
     }
 
+    fn spare_bytes(&self) -> usize {
+        self.spares.iter().map(Spare::device_bytes).sum()
+    }
+
     /// Of [`Batch::device_bytes`], what each batch past a group's first holds
-    /// for itself: its [`BatchSet`], and its share of the buffers laid out a
-    /// batch at a time — the images' card copy, the attention's rows of
+    /// for itself: its [`BatchSet`], and its share of the spares and of the
+    /// buffers laid out a batch at a time — the images' card copy, the attention's rows of
     /// words and its kept candidate lists, the rope tables and the HC_PRE
     /// results.
     fn group_bytes(&self) -> usize {
@@ -1323,7 +1382,8 @@ impl Batch {
             + self.attn.words_bytes()
             + self.attn.kept_bytes()
             + self.proj.tables_bytes()
-            + self.ffn.hc_bytes();
+            + self.ffn.hc_bytes()
+            + self.spare_bytes();
         let own = self.sets.first().map_or(0, BatchSet::device_bytes);
         (sets - 1) * (own + shared / sets)
     }
@@ -1341,16 +1401,14 @@ struct GroupRun<'a> {
 }
 
 /// A batch of a group as its layers run: its index in the call, its set of
-/// buffers, its chunks, its first position and tokens, which half of its
-/// ping-pong pairs its next sub-layer reads, and on a media call per token
-/// whether it is a media position (empty on a text call).
+/// buffers, its chunks, its first position and tokens, and on a media call
+/// per token whether it is a media position (empty on a text call).
 struct Member {
     batch: usize,
     set: usize,
     cuts: Vec<Range<usize>>,
     b: usize,
     u: usize,
-    cur: Cursor,
     media: Vec<bool>,
 }
 
@@ -1386,23 +1444,19 @@ struct Routed<'w> {
 struct LayerCaches<'a> {
     kv: &'a mut [LayerKv],
     shadows: &'a mut Shadows,
-    lists: &'a mut [Vec<DeviceBuffer<u32>>],
+    lists: &'a mut [DeviceBuffer<u32>],
     i: usize,
     step: LayerStep,
 }
 
 impl ChunkSource for LayerCaches<'_> {
-    fn chunk(&mut self, k: usize) -> Result<ChunkCaches<'_>, GpuError> {
-        let lists = self.lists.get_mut(k).ok_or(GpuError::State {
-            what: WHAT,
-            missing: "the chunk's lists",
-        })?;
+    fn caches(&mut self) -> Result<ChunkCaches<'_>, GpuError> {
         let LayerIo {
             ring,
             shadow,
             compressed,
             selection,
-        } = layer_io(self.kv, self.shadows, lists, self.i, &self.step)?;
+        } = layer_io(self.kv, self.shadows, self.lists, self.i, &self.step)?;
         Ok(ChunkCaches {
             ring,
             shadow,
@@ -1534,6 +1588,24 @@ fn shadow_entries(
     planes: bool,
     tiered: bool,
 ) -> u64 {
+    let tokens = chunks.iter().map(|r| r.len()).sum::<usize>();
+    let block = match card {
+        None => 0,
+        Some(true) => 6,
+        Some(false) => 4 * tokens.div_ceil(LEG_PIECE) as u64,
+    };
+    shadow_chunk_entries(w, l, chunks, card, planes) + block + if tiered { 3 } else { 1 }
+}
+
+/// Of [`shadow_entries`], the chunks' own: what
+/// `FfnPiece::enqueue_batch_shadow_chunks` enqueues.
+fn shadow_chunk_entries(
+    w: &Weights,
+    l: usize,
+    chunks: &[Range<usize>],
+    card: Option<bool>,
+    planes: bool,
+) -> u64 {
     let q3k = |name: &str| {
         matches!(
             w.get(name),
@@ -1547,7 +1619,7 @@ fn shadow_entries(
     let gate_up_q3k = q3k(&names::ffn_gate_shexp(l)) && q3k(&names::ffn_up_shexp(l));
     let gate_up_q8_0 = q8_0(&names::ffn_gate_shexp(l)) && q8_0(&names::ffn_up_shexp(l));
     let down_q8 = reads_q8(w, &names::ffn_down_shexp(l));
-    let per_chunk: u64 = chunks
+    chunks
         .iter()
         .map(|r| {
             let m = r.len() as u64;
@@ -1561,14 +1633,7 @@ fn shadow_entries(
             };
             2 + routed + gate_up + u64::from(down_q8) + 1 + u64::from(m > 1)
         })
-        .sum();
-    let tokens = chunks.iter().map(|r| r.len()).sum::<usize>();
-    let block = match card {
-        None => 0,
-        Some(true) => 6,
-        Some(false) => 4 * tokens.div_ceil(LEG_PIECE) as u64,
-    };
-    per_chunk + block + if tiered { 3 } else { 1 }
+        .sum()
 }
 
 /// The positions `b .. b + u` cut into chunks: at every multiple of
@@ -1600,12 +1665,12 @@ impl Body {
     /// file's tensors, `why` the refusal; refused by name, with the reason,
     /// where the levers do not take the steps feed.
     fn feed_steps_for(&mut self, why: &GpuError) -> Result<(), GpuError> {
-        super::refuse_steps_under_residency(PrefillMode::Steps, self.levers.residency).map_err(
-            |e| GpuError::Shape {
+        self.levers
+            .check_feed(PrefillMode::Steps)
+            .map_err(|e| GpuError::Shape {
                 what: "BLOOMERY_PREFILL",
                 detail: format!("the prompt batch cannot run this file ({why}); {e}"),
-            },
-        )?;
+            })?;
         self.levers.prefill = PrefillMode::Steps;
         self.batch_refusal = Some(why.to_string());
         Ok(())
@@ -1619,13 +1684,14 @@ impl Body {
     /// union's scratch. Held buffers made before the feature tap get its
     /// rows ([`Body::complete_batch_taps`]). Load-time only
     /// ([`prepare_prefill`]).
-    fn make_batch_once(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+    fn make_batch_once(&mut self, gpu: &Gpu, w: &Weights) -> Result<(), GpuError> {
         if self.batch.is_none() {
             let b = self.make_batch(gpu)?;
             self.hybrid.prepare_batch(gpu.context(), b.ffn.cap())?;
             self.hybrid.host_mut().prepare_union(UNION_MAX_COLS)?;
             self.batch = Some(Box::new(b));
         }
+        self.make_bulk_once(gpu, w)?;
         self.complete_batch_taps(gpu)
     }
 
@@ -1634,9 +1700,9 @@ impl Body {
     /// media words, and every layer's `exp_probs_b_vl` read by name from the
     /// file, refused by name when it is missing or not f32 of the expert
     /// count. Load-time only.
-    fn make_media_once(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+    fn make_media_once(&mut self, gpu: &Gpu, w: &Weights) -> Result<(), GpuError> {
         const MAKE: &str = "deepseek41 prepare_media";
-        self.make_batch_once(gpu)?;
+        self.make_batch_once(gpu, w)?;
         let sets = match self.batch.as_deref() {
             Some(b) if b.media.is_some() => return Ok(()),
             Some(b) => b.sets.len(),
@@ -1868,7 +1934,23 @@ impl Body {
     /// context and levers): what the plan counts at the plan's levers
     /// ([`BatchLevers::planned`]), and what the buffers are made to.
     fn batch_parts(&self, group: usize, tap_width: usize) -> Result<Parts, GpuError> {
-        let shape = BatchShape {
+        let shape = self.batch_shape(group, tap_width);
+        if self.levers.bulk > 0 {
+            // The widest expert sizes the span alone, no part of the batch.
+            return bulk_room(&shape, 0, self.levers.bulk)
+                .map(|r| r.batch)
+                .map_err(|e| GpuError::plan(WHAT, e));
+        }
+        prompt_parts(&shape).map_err(|e| GpuError::plan(WHAT, e))
+    }
+
+    /// The feature tap's values a row; 0 without a tap.
+    fn tap_width(&self) -> usize {
+        self.tap.as_ref().map_or(0, FeatureTap::width)
+    }
+
+    fn batch_shape(&self, group: usize, tap_width: usize) -> BatchShape<'_> {
+        BatchShape {
             hp: &self.hp,
             layers: self.layers.clone(),
             ctx_max: self.planner.ctx_max() as usize,
@@ -1877,9 +1959,9 @@ impl Body {
                 tiered: self.tier.is_some(),
                 hoststream: self.levers.hoststream,
                 tap_width,
+                bulk: false,
             },
-        };
-        prompt_parts(&shape).map_err(|e| GpuError::plan(WHAT, e))
+        }
     }
 
     /// The batch's buffers, each part made from its lengths where they are
@@ -1891,7 +1973,10 @@ impl Body {
         let stream = gpu.stream();
         let group = self.levers.group;
         let sets = group_sets(group);
-        let tap_width = self.tap.as_ref().map_or(0, FeatureTap::width);
+        // What the sets share is as wide as the widest group's, a bulk pass's.
+        let bulk = self.levers.bulk > 0;
+        let widest = sets.max(group_sets(self.levers.bulk.div_ceil(T_MAX)));
+        let tap_width = self.tap_width();
         let parts = self.batch_parts(group, tap_width)?;
         let part = |name: &'static str| {
             parts.part(name).ok_or_else(|| GpuError::Shape {
@@ -1914,7 +1999,7 @@ impl Body {
             self.layers.clone(),
             image.layout(),
             &self.planner,
-            CHUNKS_MAX * sets,
+            CHUNKS_MAX * widest,
             self.levers.comp_kv,
         )?;
         if attn.top_k() != self.attn.top_k() {
@@ -1927,7 +2012,7 @@ impl Body {
             gpu,
             n,
             hp.experts.ff,
-            [T_MAX, sets],
+            [T_MAX, widest],
             self.tier.is_some(),
             self.ffn.reads(),
         )?;
@@ -1937,14 +2022,17 @@ impl Body {
         if self.card_leg {
             ffn.prepare_leg(gpu)?;
         }
-        // A set's buffers in the sizing's order: two stream rows, two folds,
-        // a list per chunk and writer of the card's, the feature rows.
+        // The sizing's order: each spare's streams and folds, then a set's
+        // buffers: its streams, its folds, a list per writer of the card's,
+        // the feature rows.
         let set_part = part(batch41::SETS)?;
-        let per_set = set_part.buffers().len() / sets;
+        let n_spares = batch41::set_spares(sets, false);
+        let set0 = 2 * n_spares;
+        let per_set = set_part.buffers().len().saturating_sub(set0) / sets;
         let writers = self.lists.first().map_or(0, Vec::len);
-        let list_len = CHUNK * attn.list_len();
-        if per_set != 4 + CHUNKS_MAX * writers + usize::from(tap_width > 0)
-            || (writers > 0 && len(batch41::SETS, 4)? != list_len)
+        let list_len = T_MAX * attn.list_len();
+        if per_set != 2 + writers + usize::from(tap_width > 0)
+            || (writers > 0 && len(batch41::SETS, set0 + 2)? != list_len)
         {
             return Err(GpuError::Shape {
                 what: WHAT,
@@ -1952,48 +2040,51 @@ impl Body {
                     "the batch's sizing lays out {per_set} buffers a batch set; the card's \
                      {writers} list writers and a tap of {tap_width} take {} buffers, its lists \
                      {list_len} entries",
-                    4 + CHUNKS_MAX * writers + usize::from(tap_width > 0)
+                    2 + writers + usize::from(tap_width > 0)
                 ),
             });
         }
+        let z = |i: usize| -> Result<DeviceBuffer<f32>, GpuError> {
+            Ok(DeviceBuffer::<f32>::zeroed(stream, len(batch41::SETS, i)?)?)
+        };
+        let unfit = |what: String, e: GpuError| GpuError::Shape {
+            what: WHAT,
+            detail: format!(
+                "the buffers of {what} of a group of {sets} (BLOOMERY_PREFILL_GROUP={group}) do \
+                 not fit on the card: {e}"
+            ),
+        };
         let set = |k: usize| -> Result<BatchSet, GpuError> {
-            let at = k * per_set;
-            let z = |i: usize| -> Result<DeviceBuffer<f32>, GpuError> {
-                Ok(DeviceBuffer::<f32>::zeroed(
-                    stream,
-                    len(batch41::SETS, at + i)?,
-                )?)
-            };
+            let at = set0 + k * per_set;
             let made = || -> Result<BatchSet, GpuError> {
                 Ok(BatchSet {
-                    hc: [z(0)?, z(1)?],
-                    folds: [z(2)?, z(3)?],
-                    lists: (0..CHUNKS_MAX)
-                        .map(|c| {
-                            (0..writers)
-                                .map(|w| -> Result<DeviceBuffer<u32>, GpuError> {
-                                    let i = at + 4 + c * writers + w;
-                                    Ok(DeviceBuffer::zeroed(stream, len(batch41::SETS, i)?)?)
-                                })
-                                .collect::<Result<Vec<_>, _>>()
+                    hc: z(at)?,
+                    folds: z(at + 1)?,
+                    lists: (0..writers)
+                        .map(|w| -> Result<DeviceBuffer<u32>, GpuError> {
+                            let n = len(batch41::SETS, at + 2 + w)?;
+                            Ok(DeviceBuffer::zeroed(stream, n)?)
                         })
                         .collect::<Result<Vec<_>, _>>()?,
-                    taps: (tap_width > 0)
-                        .then(|| z(4 + CHUNKS_MAX * writers))
-                        .transpose()?,
+                    taps: (tap_width > 0).then(|| z(at + 2 + writers)).transpose()?,
                 })
             };
-            made().map_err(|e| GpuError::Shape {
-                what: WHAT,
-                detail: format!(
-                    "the buffers of batch {k} of a group of {sets} (BLOOMERY_PREFILL_GROUP={group}) \
-                     do not fit on the card: {e}"
-                ),
-            })
+            made().map_err(|e| unfit(format!("batch {k}"), e))
         };
+        let spare = |k: usize| -> Result<Spare, GpuError> {
+            let made = || -> Result<Spare, GpuError> {
+                Ok(Spare {
+                    hc: z(2 * k)?,
+                    folds: z(2 * k + 1)?,
+                })
+            };
+            made().map_err(|e| unfit(format!("spare {k}"), e))
+        };
+        let spares = (0..n_spares).map(spare).collect::<Result<Vec<_>, _>>()?;
         let sets_made = (0..sets).map(set).collect::<Result<Vec<_>, _>>()?;
-        let staging = DeviceTensor::zeroed(stream, CHUNK, len(batch41::STAGING, 0)? / CHUNK)?;
-        let card_marks = (0..CARD_MARKS * self.layers.len() * sets)
+        let rows = batch41::staging_rows(bulk);
+        let staging = DeviceTensor::zeroed(stream, rows, len(batch41::STAGING, 0)? / rows)?;
+        let card_marks = (0..CARD_MARKS * self.layers.len() * widest)
             .map(|_| {
                 gpu.context()
                     .new_event_with_flags(Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT))
@@ -2001,7 +2092,7 @@ impl Body {
             .collect::<Result<Vec<_>, _>>()?;
         // Last: its refusal names the card's free bytes with every other
         // buffer of the batch already taken.
-        let proj = attn.batch(gpu, hp, T_MAX, sets)?;
+        let proj = attn.batch(gpu, hp, T_MAX, (widest, bulk))?;
         let granule =
             std::num::NonZeroU64::new(gpu.allocation_granularity()? as u64).ok_or_else(|| {
                 GpuError::Shape {
@@ -2028,12 +2119,13 @@ impl Body {
             glue,
             ffn,
             sets: sets_made,
+            spares,
             staging,
             taps_host: bloomery_gpu::host_filled(T_MAX * tap_width),
             stats: PrefillStats::default(),
             card_timing: false,
             card_marks,
-            card_served: vec![false; self.layers.len() * sets],
+            card_served: vec![false; self.layers.len() * widest],
             counts: PromptCounts::default(),
             stream: StreamCall::default(),
             media: None,
@@ -2090,10 +2182,9 @@ impl Body {
     /// ([`PrefillStats`]); off, no event is recorded. Refused before the
     /// batch's buffers are made ([`prepare_prefill`]).
     pub fn set_prefill_card_timing(&mut self, gpu: &Gpu, on: bool) -> Result<(), GpuError> {
-        let layers = self.layers.len();
         let batch = self.batch_mut()?;
         batch.card_timing = on;
-        let layer_batches = layers * batch.sets.len();
+        let layer_batches = batch.card_served.len();
         batch.proj.set_card_timing(gpu, on, layer_batches)
     }
 
@@ -2415,7 +2506,6 @@ impl Body {
                 cuts: chunks(r.start, r.len()),
                 b: r.start,
                 u: r.len(),
-                cur: Cursor::default(),
                 media: media.map_or_else(Vec::new, |call| {
                     (r.start..r.end)
                         .map(|p| u32::try_from(p).is_ok_and(|p| call.is_media(p)))
@@ -2442,17 +2532,19 @@ impl Body {
             Err(e @ GpuError::Unsettled { .. }) => return Err(e),
             Err(e) => {
                 let tier = self.hybrid.tier_fault();
-                return Err(fault_or(gpu, tier, b, e));
+                return self.bulk_ran(gpu, Err(fault_or(gpu, tier, b, e)));
             }
         };
         // Before anything else can fail: a fault the group raised on either
         // card is the call's error, never the next call's; the first layer
-        // wins.
+        // wins. Then the copies of a bulk pass, all landed behind the read.
         let card = gpu.fault()?;
         let tier = self.hybrid.tier_fault()?;
-        if let Some(fault) = read_cards(&[card, tier]) {
-            return Err(GpuError::fault(WHAT, fault));
-        }
+        let ran = match read_cards(&[card, tier]) {
+            Some(fault) => Err(GpuError::fault(WHAT, fault)),
+            None => Ok(()),
+        };
+        self.bulk_ran(gpu, ran)?;
         sums.chain_ns = chain;
         sums.excluded_slots = self
             .hybrid
@@ -2666,6 +2758,7 @@ impl Body {
             need,
             tier,
             picked,
+            bulk,
             ..
         } = self;
         let batch = batch.as_deref_mut().ok_or(GpuError::State {
@@ -2693,7 +2786,7 @@ impl Body {
             shadows,
             steps: &steps[..],
             slots,
-            hybrid,
+            hybrid: Some(hybrid),
             ffn,
             glue: &mut *glue,
             tap: tap.as_ref(),
@@ -2703,6 +2796,7 @@ impl Body {
             on_tier,
             n: hp.n_embd,
             pick_scale,
+            bulk: false,
             sums: PrefillStats::default(),
             tally: Tally::new(first, members.len(), layers.clone()),
         };
@@ -2710,7 +2804,13 @@ impl Body {
             cx.front(m, observe)?;
         }
         let g = members.len();
-        let items: Vec<(usize, usize)> = (0..layers.len())
+        // The layers the group runs in bulk come first; the rest are this
+        // walk's.
+        let bulked = match bulk.as_deref_mut().filter(|k| k.is_open()) {
+            Some(k) => cx.run_bulk(k, members, observe)?,
+            None => 0,
+        };
+        let items: Vec<(usize, usize)> = (bulked..layers.len())
             .flat_map(|i| (0..g).map(move |j| (i, j)))
             .collect();
         // The route runs ahead of the host's serve only where the next
@@ -2722,7 +2822,7 @@ impl Body {
         // body's load-sized bitset, zeroed for this group.
         *picked = 0;
         let mut next = match items.first() {
-            Some(&(i, j)) => Some(cx.route(&mut members[j], i, observe)?),
+            Some(&(i, j)) => Some(cx.route(&mut members[j], i, None, observe)?),
             None => None,
         };
         for (x, &(i, j)) in items.iter().enumerate() {
@@ -2744,15 +2844,15 @@ impl Body {
             // it follows this layer-batch's last reader of them, the card
             // sum (or the held routing's copy).
             if ahead && let Some(&(i2, j2)) = items.get(x + 1) {
-                next = Some(cx.route(&mut members[j2], i2, observe)?);
+                next = Some(cx.route(&mut members[j2], i2, None, observe)?);
             }
             if card && j + 1 == g {
-                cx.hybrid.call_reader(l, gpu.stream())?;
+                held(&mut cx.hybrid)?.call_reader(l, gpu.stream())?;
             }
             cx.serve(&members[j], i, &now)?;
             cx.post(&mut members[j], i, &now, observe)?;
             if !ahead && let Some(&(i2, j2)) = items.get(x + 1) {
-                next = Some(cx.route(&mut members[j2], i2, observe)?);
+                next = Some(cx.route(&mut members[j2], i2, None, observe)?);
             }
         }
         let GroupCx { sums, tally, .. } = cx;
@@ -2766,7 +2866,7 @@ impl Body {
                 what: WHAT,
                 missing: "the last batch's buffers",
             })?;
-            let s = span(WHAT, &own.hc[m.cur.s], t * s4, s4)?;
+            let s = span(WHAT, &own.hc, t * s4, s4)?;
             let pre = span(WHAT, batch.ffn.hc(m.set)?, t * HC_MIX, HC_MIX)?;
             glue.enqueue_head(gpu, w, &s, &pre, head)?;
         }
@@ -2787,7 +2887,8 @@ struct GroupCx<'a> {
     shadows: &'a mut Shadows,
     steps: &'a [LayerStep],
     slots: &'a DeviceTensor<u32>,
-    hybrid: &'a mut Hybrid<HostRun>,
+    /// The host tier; none while a bulk pass's host side holds it ([`bulk`]).
+    hybrid: Option<&'a mut Hybrid<HostRun>>,
     ffn: &'a mut FfnPiece,
     glue: &'a mut Glue,
     tap: Option<&'a FeatureTap>,
@@ -2800,8 +2901,21 @@ struct GroupCx<'a> {
     n: usize,
     /// The count scale of the group's picks ([`stream_price`]).
     pick_scale: u32,
+    /// Whether the layer being enqueued runs in bulk ([`bulk`]): its routes
+    /// send the host nothing and its joins take no host sum.
+    bulk: bool,
     sums: PrefillStats,
     tally: Tally,
+}
+
+/// The host tier a group's layer-batch reaches; refused by name while it is lent.
+fn held<'h>(
+    hybrid: &'h mut Option<&mut Hybrid<HostRun>>,
+) -> Result<&'h mut Hybrid<HostRun>, GpuError> {
+    hybrid.as_deref_mut().ok_or(GpuError::State {
+        what: WHAT,
+        missing: "the host tier: the bulk pass's host side holds it",
+    })
 }
 
 impl<'a> GroupCx<'a> {
@@ -2867,10 +2981,8 @@ impl<'a> GroupCx<'a> {
         for (k, r) in m.cuts.iter().enumerate() {
             let (at, len) = (r.start - m.b, r.len());
             let p = span(WHAT, &batch.params, (row0 + k) * words, words)?;
-            let [h0, _] = &mut own.hc;
-            let [f0, _] = &mut own.folds;
-            let mut s = span_mut(WHAT, h0, at * s4, len * s4)?;
-            let mut f = span_mut(WHAT, f0, at * n, len * n)?;
+            let mut s = span_mut(WHAT, &mut own.hc, at * s4, len * s4)?;
+            let mut f = span_mut(WHAT, &mut own.folds, at * n, len * n)?;
             let chunk = rows
                 .map(|(rows, half)| span(WHAT, rows, at * half, len * half))
                 .transpose()?;
@@ -2880,7 +2992,6 @@ impl<'a> GroupCx<'a> {
             // The embedding broadcast: a launch a token.
             self.tally.front(m.set, len as u64)?;
         }
-        m.cur = Cursor::default();
         if !m.media.is_empty() {
             observe(
                 gpu,
@@ -2890,8 +3001,8 @@ impl<'a> GroupCx<'a> {
                     first: m.b as u32,
                     at: 0,
                     tokens: m.u,
-                    streams: &own.hc[0],
-                    fold: Some(&own.folds[0]),
+                    streams: &own.hc,
+                    fold: Some(&own.folds),
                     attn: None,
                     route: None,
                 },
@@ -2910,6 +3021,7 @@ impl<'a> GroupCx<'a> {
         &mut self,
         m: &mut Member,
         i: usize,
+        wide: Option<&mut WideProj>,
         observe: &mut BatchObserver<'_>,
     ) -> Result<Routed<'a>, GpuError> {
         let (gpu, w) = (self.gpu, self.w);
@@ -2926,17 +3038,19 @@ impl<'a> GroupCx<'a> {
         // The layer runs a suffix of the chunks: its latent part from
         // `run`, its block from `full`.
         let (run, full) = lb_starts(self.need, i, &m.cuts);
+        let mut wide = wide;
         if step.engram {
-            self.engram(m, i, run, observe)?;
+            self.engram(m, i, run, wide.as_deref_mut(), observe)?;
         }
         let batch = &mut *self.batch;
         let row0 = m.set * CHUNKS_MAX;
         let (u, b) = (m.u, m.b);
         let own = set_of(&mut batch.sets, m.set)?;
+        let spare = spare_of(&mut batch.spares, m.set)?;
         {
             let count = self.tally.lb(i, m.set)?;
-            let (sin, sout) = ping(&mut own.hc, m.cur.s);
-            let (fin, fout) = ping(&mut own.folds, m.cur.f);
+            let (sin, sout) = (&own.hc, &mut spare.hc);
+            let (fin, fout) = (&own.folds, &mut spare.folds);
             let mut caches = LayerCaches {
                 kv: &mut self.kv[..],
                 shadows: &mut *self.shadows,
@@ -2961,12 +3075,12 @@ impl<'a> GroupCx<'a> {
                     fold_out: fout,
                     staging: &mut batch.staging,
                     entries: &mut count.route,
+                    wide,
                 },
                 &mut caches,
             )?;
         }
-        m.cur.s ^= 1;
-        m.cur.f ^= 1;
+        spare.trade(own, true);
         let at = m.token(full);
         observe(
             gpu,
@@ -2976,8 +3090,8 @@ impl<'a> GroupCx<'a> {
                 first: (b + at) as u32,
                 at,
                 tokens: u - at,
-                streams: &own.hc[m.cur.s],
-                fold: Some(&own.folds[m.cur.f]),
+                streams: &own.hc,
+                fold: Some(&own.folds),
                 attn: Some(batch.attn.batch_taps(&batch.proj)),
                 route: None,
             },
@@ -3001,13 +3115,19 @@ impl<'a> GroupCx<'a> {
         }
         // A tiered layer whose block a tier on a node runs sends it the
         // block's q8_1 planes.
-        let planes = tiered && self.hybrid.batch_planes(l)?;
+        let norm = if self.bulk {
+            RouteNorm::Block
+        } else if tiered && held(&mut self.hybrid)?.batch_planes(l)? {
+            RouteNorm::Planes
+        } else {
+            RouteNorm::Chunks
+        };
         let block = BlockIo {
             set: m.set,
             chunks: &m.cuts[full..],
             base: b,
-            streams: &own.hc[m.cur.s],
-            fold_in: &own.folds[m.cur.f],
+            streams: &own.hc,
+            fold_in: &own.folds,
         };
         let bl = self.ffn.resolve_batch(w, l)?;
         // Scoped so the bias window into the batch's media half ends with
@@ -3031,20 +3151,22 @@ impl<'a> GroupCx<'a> {
                 &bl,
                 &mut batch.ffn,
                 &block,
-                (self.slots, planes),
+                (self.slots, norm),
                 vl.as_ref().map(|(bias, media)| (&**bias, *media)),
             )?
         };
         // Each chunk's norm — and its two plane copies when a tier on a node
-        // is sent the planes — the router's score launch over the block and
+        // is sent the planes — or the block's one, the router's score launch over the block and
         // its picks — one, or on a media call one a run of one kind — the
         // places, and on a layer with card experts the map row's copy.
-        let per_chunk = 1 + 2 * u64::from(planes);
-        self.tally.route(
-            i,
-            m.set,
-            (m.cuts.len() - full) as u64 * per_chunk + 2 + picks as u64,
-        )?;
+        let chunks = (m.cuts.len() - full) as u64;
+        let norms = match norm {
+            RouteNorm::Block => 1,
+            RouteNorm::Chunks => chunks,
+            RouteNorm::Planes => 3 * chunks,
+        };
+        let planes = norm == RouteNorm::Planes;
+        self.tally.route(i, m.set, norms + 2 + picks as u64)?;
         if tiered {
             let map = self.tier.map(TierPiece::places).ok_or(GpuError::State {
                 what: WHAT,
@@ -3065,21 +3187,26 @@ impl<'a> GroupCx<'a> {
                     first: (b + at) as u32,
                     at,
                     tokens: u - at,
-                    streams: &own.hc[m.cur.s],
-                    fold: Some(&own.folds[m.cur.f]),
+                    streams: &own.hc,
+                    fold: Some(&own.folds),
                     attn: None,
                     route: Some(RouteTap { probs, ids }),
                 },
             )?;
         }
-        batch
-            .ffn
-            .enqueue_download(gpu, self.hybrid, m.key(l, at), (tiered, planes))?;
-        // The three copies to the host — four on a tiered layer, its tier
-        // places, and six with the planes a tier on a node is sent — and the
-        // event the host waits on.
-        self.tally
-            .route(i, m.set, 4 + u64::from(tiered) + 2 * u64::from(planes))?;
+        if !self.bulk {
+            batch.ffn.enqueue_download(
+                gpu,
+                held(&mut self.hybrid)?,
+                m.key(l, at),
+                (tiered, planes),
+            )?;
+            // The three copies to the host — four on a tiered layer, its tier
+            // places, and six with the planes a tier on a node is sent — and
+            // the event the host waits on.
+            self.tally
+                .route(i, m.set, 4 + u64::from(tiered) + 2 * u64::from(planes))?;
+        }
         if timed {
             self.mark(m.set, i, 1)?;
             self.tally.route(i, m.set, 1)?;
@@ -3092,12 +3219,15 @@ impl<'a> GroupCx<'a> {
     }
 
     /// Layer index `i`'s engram step over the batch `m`'s chunks from chunk
-    /// `run` on, chunk by chunk. Shows `observe` its seam.
+    /// `run` on, chunk by chunk, or with `wide`, a bulk pass's buffers, over
+    /// all of them at once where the site's formats allow it. Shows `observe`
+    /// its seam.
     fn engram(
         &mut self,
         m: &mut Member,
         i: usize,
         run: usize,
+        wide: Option<&mut WideProj>,
         observe: &mut BatchObserver<'_>,
     ) -> Result<(), GpuError> {
         let (gpu, w, n) = (self.gpu, self.w, self.n);
@@ -3108,19 +3238,58 @@ impl<'a> GroupCx<'a> {
         let row0 = m.set * CHUNKS_MAX;
         let (u, b) = (m.u, m.b);
         let own = set_of(&mut batch.sets, m.set)?;
+        let spare = spare_of(&mut batch.spares, m.set)?;
         let wkv = self.glue.wkv(l).ok_or_else(|| GpuError::Shape {
             what: WHAT,
             detail: format!("layer {l} carries no engram site"),
         })?;
         let wkv_q8 = reads_q8(w, wkv);
-        for (k, r) in m.cuts.iter().enumerate().skip(run) {
+        let wide = match wide {
+            Some(k) if self.glue.wide_engram(w, l)? => Some(k),
+            _ => None,
+        };
+        let chunked = if wide.is_some() { m.cuts.len() } else { run };
+        if let Some(k) = wide {
+            let at = m.token(run);
+            let t = u - at;
+            let images: Vec<(usize, usize)> = m
+                .cuts
+                .iter()
+                .enumerate()
+                .skip(run)
+                .map(|(c, r)| ((row0 + c) * words, r.len()))
+                .collect();
+            let (scratch, filled) = k.engram(gpu.stream(), t, gpu.layer_sink(l)?)?;
+            let (hin, hout) = (&own.hc, &mut spare.hc);
+            let streams = span(WHAT, hin, at * s4, t * s4)?;
+            let mut out = span_mut(WHAT, hout, at * s4, t * s4)?;
+            let pre = span(WHAT, batch.ffn.hc(m.set)?, at * HC_MIX, t * HC_MIX)?;
+            let mut input = span_mut(WHAT, &mut own.folds, at * n, t * n)?;
+            let entries = self.glue.enqueue_wide_engram(
+                gpu,
+                w,
+                &batch.glue,
+                scratch,
+                l,
+                &batch.params,
+                &images,
+                EngramStep {
+                    streams: &streams,
+                    pre: &pre,
+                    out: &mut out,
+                    input: &mut input,
+                },
+            )?;
+            self.tally.route(i, m.set, filled + entries)?;
+        }
+        for (k, r) in m.cuts.iter().enumerate().skip(chunked) {
             let (at, len) = (r.start - b, r.len());
             let p = span(WHAT, &batch.params, (row0 + k) * words, words)?;
-            let (hin, hout) = ping(&mut own.hc, m.cur.s);
+            let (hin, hout) = (&own.hc, &mut spare.hc);
             let streams = span(WHAT, hin, at * s4, len * s4)?;
             let mut out = span_mut(WHAT, hout, at * s4, len * s4)?;
             let pre = span(WHAT, batch.ffn.hc(m.set)?, at * HC_MIX, len * HC_MIX)?;
-            let mut input = span_mut(WHAT, &mut own.folds[m.cur.f], at * n, len * n)?;
+            let mut input = span_mut(WHAT, &mut own.folds, at * n, len * n)?;
             self.glue.enqueue_batch_engram(
                 gpu,
                 w,
@@ -3144,7 +3313,7 @@ impl<'a> GroupCx<'a> {
                 len as u64 + u64::from(wkv_q8) + 1 + u64::from(len > 1) + 3,
             )?;
         }
-        m.cur.s ^= 1;
+        spare.trade(own, false);
         let at = m.token(run);
         observe(
             gpu,
@@ -3154,8 +3323,8 @@ impl<'a> GroupCx<'a> {
                 first: (b + at) as u32,
                 at,
                 tokens: u - at,
-                streams: &own.hc[m.cur.s],
-                fold: Some(&own.folds[m.cur.f]),
+                streams: &own.hc,
+                fold: Some(&own.folds),
                 attn: None,
                 route: None,
             },
@@ -3191,8 +3360,8 @@ impl<'a> GroupCx<'a> {
             set: m.set,
             chunks: &m.cuts[r.full..],
             base: m.b,
-            streams: &own.hc[m.cur.s],
-            fold_in: &own.folds[m.cur.f],
+            streams: &own.hc,
+            fold_in: &own.folds,
         };
         self.ffn
             .enqueue_batch_shadow(gpu, bl, card, &mut batch.ffn, &block, tiered)?;
@@ -3228,12 +3397,12 @@ impl<'a> GroupCx<'a> {
             set: m.set,
             chunks: &m.cuts[r.full..],
             base: m.b,
-            streams: &own.hc[m.cur.s],
-            fold_in: &own.folds[m.cur.f],
+            streams: &own.hc,
+            fold_in: &own.folds,
         };
         self.ffn
             .enqueue_batch_shadow_chunks(gpu, bl, card, &mut batch.ffn, &block)?;
-        let pick = self.hybrid.call_pick_routed_scaled(
+        let pick = held(&mut self.hybrid)?.call_pick_routed_scaled(
             gpu.stream(),
             m.key(l, r.at),
             &mut batch.stream.counts,
@@ -3272,10 +3441,12 @@ impl<'a> GroupCx<'a> {
         let (gpu, w) = (self.gpu, self.w);
         let l = self.layers.start + i;
         let tiered = self.tiered(i)?;
-        let landed = self.hybrid.call_landed(l)?.ok_or(GpuError::State {
-            what: WHAT,
-            missing: "a residency machine's call for the streamed pass",
-        })?;
+        let landed = held(&mut self.hybrid)?
+            .call_landed(l)?
+            .ok_or(GpuError::State {
+                what: WHAT,
+                missing: "a residency machine's call for the streamed pass",
+            })?;
         gpu.stream().wait(landed)?;
         let batch = &mut *self.batch;
         let own = set_of(&mut batch.sets, m.set)?;
@@ -3284,8 +3455,8 @@ impl<'a> GroupCx<'a> {
             set: m.set,
             chunks: &m.cuts[r.full..],
             base: m.b,
-            streams: &own.hc[m.cur.s],
-            fold_in: &own.folds[m.cur.f],
+            streams: &own.hc,
+            fold_in: &own.folds,
         };
         self.ffn
             .enqueue_batch_stream(gpu, bl, card, &mut batch.ffn, &block, self.slots, tiered)?;
@@ -3308,9 +3479,10 @@ impl<'a> GroupCx<'a> {
             return Ok(());
         }
         let l = self.layers.start + i;
-        let union0 = self.hybrid.stats().batch_ns;
-        let times = self.batch.ffn.serve(&mut *self.hybrid, m.key(l, r.at))?;
-        let union = self.hybrid.stats().batch_ns.saturating_sub(union0);
+        let hybrid = held(&mut self.hybrid)?;
+        let union0 = hybrid.stats().batch_ns;
+        let times = self.batch.ffn.serve(hybrid, m.key(l, r.at))?;
+        let union = hybrid.stats().batch_ns.saturating_sub(union0);
         let lb = self.tally.lb(i, m.set)?;
         lb.union_ns = union;
         lb.wait_ns = times.wait_ns;
@@ -3342,10 +3514,11 @@ impl<'a> GroupCx<'a> {
         let batch = &mut *self.batch;
         let sets = batch.sets.len();
         let own = set_of(&mut batch.sets, m.set)?;
+        let spare = spare_of(&mut batch.spares, m.set)?;
         if r.block.is_some() {
             let key = m.key(l, r.at);
             if tiered {
-                let rows = self.hybrid.tier_rows_of(key, STAGE_TIER)?;
+                let rows = held(&mut self.hybrid)?.tier_rows_of(key, STAGE_TIER)?;
                 self.ffn.enqueue_batch_acc_tier(
                     gpu,
                     &mut batch.ffn,
@@ -3356,11 +3529,15 @@ impl<'a> GroupCx<'a> {
                 // The card sum over both cards' slots, one launch.
                 self.tally.route(i, m.set, 1)?;
             }
-            batch.ffn.enqueue_upload(gpu, self.hybrid, key)?;
-            // The host sums' copy to the card.
-            self.tally.route(i, m.set, 1)?;
-            let (sin, sout) = ping(&mut own.hc, m.cur.s);
-            let (_, fout) = ping(&mut own.folds, m.cur.f);
+            if !self.bulk {
+                batch
+                    .ffn
+                    .enqueue_upload(gpu, held(&mut self.hybrid)?, key)?;
+                // The host sums' copy to the card.
+                self.tally.route(i, m.set, 1)?;
+            }
+            let (sin, sout) = (&own.hc, &mut spare.hc);
+            let (_, fout) = (&own.folds, &mut spare.folds);
             self.ffn.enqueue_batch_join(
                 gpu,
                 &batch.ffn,
@@ -3377,10 +3554,7 @@ impl<'a> GroupCx<'a> {
             // The join, one launch.
             self.tally.route(i, m.set, 1)?;
         }
-        m.cur.s ^= 1;
-        if step.folds {
-            m.cur.f ^= 1;
-        }
+        spare.trade(own, step.folds);
         observe(
             gpu,
             BatchSeam {
@@ -3389,8 +3563,8 @@ impl<'a> GroupCx<'a> {
                 first: (m.b + r.at) as u32,
                 at: r.at,
                 tokens: m.u - r.at,
-                streams: &own.hc[m.cur.s],
-                fold: step.folds.then_some(&own.folds[m.cur.f]),
+                streams: &own.hc,
+                fold: step.folds.then_some(&own.folds),
                 attn: None,
                 route: None,
             },
@@ -3407,7 +3581,7 @@ impl<'a> GroupCx<'a> {
                 .as_mut()
                 .ok_or_else(|| no_tap_rows(m.set, sets, width, self.tier.is_some()))?;
             let k = m.u - kept;
-            let s = span(WHAT, &own.hc[m.cur.s], kept * s4, k * s4)?;
+            let s = span(WHAT, &own.hc, kept * s4, k * s4)?;
             let mut rows = span_mut(WHAT, dev, kept * width, k * width)?;
             batch
                 .ffn
@@ -3518,6 +3692,15 @@ fn no_tap_rows(set: usize, sets: usize, width: usize, tiered: bool) -> GpuError 
 }
 
 /// The group's batch `set`'s own buffers, refused past the group.
+/// The spare a sub-layer of batch `set` writes ([`Batch::spares`]).
+fn spare_of(spares: &mut [Spare], set: usize) -> Result<&mut Spare, GpuError> {
+    let n = spares.len().max(1);
+    spares.get_mut(set % n).ok_or(GpuError::State {
+        what: WHAT,
+        missing: "a spare pair of streams and folds",
+    })
+}
+
 fn set_of(sets: &mut [BatchSet], set: usize) -> Result<&mut BatchSet, GpuError> {
     let n = sets.len();
     sets.get_mut(set).ok_or_else(|| GpuError::Shape {
@@ -3538,6 +3721,7 @@ mod tests {
             ced: true,
             prefill: PrefillMode::Batch,
             group: 2,
+            bulk: 0,
             cut,
             rows: RowsLevers {
                 helper: true,
@@ -3611,8 +3795,9 @@ mod tests {
     #[test]
     fn a_call_plan_is_cut_where_the_lever_cuts() {
         let ced = Ced::new(&v41(), 128, true);
-        let plan =
-            |c: usize, first: usize, n: usize| CallPlan::new(&ced, 128, &levers(c), first, n);
+        let plan = |c: usize, first: usize, n: usize| {
+            CallPlan::new(&ced, 128, &levers(c), &[], (first, n))
+        };
         let p = plan(256, 0, 512);
         assert_eq!((p.cut, p.group), (256, 2));
         assert_eq!(p.batches, vec![0..256, 256..512]);

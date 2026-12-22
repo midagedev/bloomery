@@ -4,6 +4,7 @@
 use super::{GEMM_MAX_SLOTS, GemmKernels};
 use crate::cores::{q3_slot, q4_slot, q6_slot};
 use crate::fault::FaultSink;
+use crate::host::bulk::Rooms;
 use crate::tensor::{Q8ACT_MAX_K, Q8Act};
 use crate::{Gpu, GpuError, launch_u32};
 use cuda_core::{CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -42,6 +43,36 @@ impl GemmAct {
     /// Scratch for `cols` (1..=[`GEMM_MAX_SLOTS`]) columns of `k` values, `k`
     /// a multiple of 256 up to the quantizer's cap. Load-time only.
     pub fn new(stream: &CudaStream, cols: usize, k: usize) -> Result<GemmAct, GpuError> {
+        let [q3, q4, q6, s8, d8] = Self::lens(cols, k)?;
+        Ok(GemmAct {
+            q3: DeviceBuffer::zeroed(stream, q3)?,
+            q4: DeviceBuffer::zeroed(stream, q4)?,
+            q6: DeviceBuffer::zeroed(stream, q6)?,
+            s8: DeviceBuffer::zeroed(stream, s8)?,
+            d8: DeviceBuffer::zeroed(stream, d8)?,
+            cols,
+            k,
+        })
+    }
+
+    /// [`GemmAct::new`]'s scratch as views of `room`, whose bytes the
+    /// quantizer writes before a product reads them. Refused by name past the
+    /// room's end.
+    pub fn cut(room: &mut Rooms, cols: usize, k: usize) -> Result<GemmAct, GpuError> {
+        let [q3, q4, q6, s8, d8] = Self::lens(cols, k)?;
+        Ok(GemmAct {
+            q3: room.take(q3)?,
+            q4: room.take(q4)?,
+            q6: room.take(q6)?,
+            s8: room.take(s8)?,
+            d8: room.take(d8)?,
+            cols,
+            k,
+        })
+    }
+
+    /// The planes' lengths at `cols` columns of `k` values.
+    fn lens(cols: usize, k: usize) -> Result<[usize; 5], GpuError> {
         let what = "GemmAct::new";
         if !(1..=GEMM_MAX_SLOTS).contains(&cols) {
             return Err(GpuError::shape(
@@ -56,15 +87,13 @@ impl GemmAct {
             ));
         }
         let n_sb = k / 256;
-        Ok(GemmAct {
-            q3: DeviceBuffer::zeroed(stream, cols * 64 * n_sb.div_ceil(2))?,
-            q4: DeviceBuffer::zeroed(stream, cols * 256 * n_sb.div_ceil(4))?,
-            q6: DeviceBuffer::zeroed(stream, cols * 128 * n_sb.div_ceil(2))?,
-            s8: DeviceBuffer::zeroed(stream, cols * 8 * n_sb)?,
-            d8: DeviceBuffer::zeroed(stream, cols * 2 * n_sb)?,
-            cols,
-            k,
-        })
+        Ok([
+            cols * 64 * n_sb.div_ceil(2),
+            cols * 256 * n_sb.div_ceil(4),
+            cols * 128 * n_sb.div_ceil(2),
+            cols * 8 * n_sb,
+            cols * 2 * n_sb,
+        ])
     }
 
     /// Columns this scratch holds.

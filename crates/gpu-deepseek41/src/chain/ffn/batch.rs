@@ -70,17 +70,35 @@ use bloomery_gpu::cores::q3k_row_dot;
 use bloomery_gpu::gemm::{
     DownW, GateUp, Gemm32Kernels, GemmAct, GemmKernels, GemmWeight, enqueue_gemm_batch,
 };
+use bloomery_gpu::host::bulk::Rooms;
 use bloomery_gpu::hybrid::{BatchKey, BlockPlanes, ServeTimes};
 use bloomery_gpu::kquant::TileScratch;
 use bloomery_gpu::kquant::tiles::{GatherPlanes, KquantTileKernels, gather, gather_plane};
 use bloomery_gpu::q4k_sel::{TileBlock, TileWork, tile_block, tile_cap};
-use bloomery_gpu::{FaultSink, FaultSite, col_sums, store_cols};
+use bloomery_gpu::{FaultSink, FaultSite, Window, col_sums, store_cols};
 use cuda_core::{CudaContext, IntoResult, sys};
 
 use super::*;
 use crate::span::{span, span_mut};
 use bloomery_gpu::hc::hc_mean_elem;
 use bloomery_gpu::kquant::act::{self, ACT_SWIGLU_CLAMP};
+
+mod bulk;
+pub use bulk::{BulkStack, FfnBulk, HOST_SUMS, HostChunk};
+
+/// How a route writes the block's normed rows
+/// ([`FfnPiece::enqueue_batch_route`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteNorm {
+    /// A chunk a launch, each with its q8_1 form.
+    Chunks,
+    /// As [`RouteNorm::Chunks`], each chunk's q8_1 codes and scales copied
+    /// into the block's planes for a tier on a node.
+    Planes,
+    /// One launch over the block, its f32 rows alone: the same f32 bits. A
+    /// bulk pass's, whose experts quantize the pass's rows themselves.
+    Block,
+}
 
 const WHAT: &str = "FfnBatch";
 
@@ -1817,6 +1835,20 @@ impl GemmScratch {
         })
     }
 
+    /// [`GemmScratch::new`]'s scratch as views of `room`.
+    pub(super) fn cut(
+        room: &mut Rooms,
+        (cap, n_embd, ff): (usize, usize, usize),
+    ) -> Result<GemmScratch, GpuError> {
+        let slots = cap * N_USED;
+        Ok(GemmScratch {
+            act_x: GemmAct::cut(room, cap, n_embd)?,
+            g: room.take(slots * ff)?,
+            u: room.take(slots * ff)?,
+            act_down: GemmAct::cut(room, slots, ff)?,
+        })
+    }
+
     /// Device bytes of the scratch.
     pub(super) fn bytes(&self) -> usize {
         self.act_x.bytes() + self.g.num_bytes() + self.u.num_bytes() + self.act_down.bytes()
@@ -2426,9 +2458,9 @@ impl FfnPiece {
     /// batch whether it is a media position — the block's media tokens pick
     /// with that bias: the router's scores once over the block, then a pick
     /// launch per run of tokens of one kind
-    /// ([`RouterKernels::enqueue_router_rows_runs`]). With `planes`, each
-    /// chunk's q8_1 codes and scales are copied into the block's planes, two
-    /// copies a chunk, which the download sends a tier on a node
+    /// ([`RouterKernels::enqueue_router_rows_runs`]). `norm` is how the normed
+    /// rows are written ([`RouteNorm`]): under `Planes`, two copies a chunk
+    /// besides, which the download sends a tier on a node
     /// ([`FfnBatch::enqueue_download`]). Returns the router's pick launches
     /// and, on a layer with card experts, the map row's copy. Asynchronous,
     /// allocation-free without `vl`.
@@ -2438,7 +2470,7 @@ impl FfnPiece {
         bl: &BatchLayer<'_>,
         b: &mut FfnBatch,
         io: &BlockIo<'_>,
-        (slots, planes): (&DeviceTensor<u32>, bool),
+        (slots, norm): (&DeviceTensor<u32>, RouteNorm),
         vl: Option<(&DeviceBuffer<f32>, &[bool])>,
     ) -> Result<usize, GpuError> {
         let (layer, lw) = (bl.layer, &bl.lw);
@@ -2446,7 +2478,19 @@ impl FfnPiece {
         let (stream, n) = (gpu.stream(), self.n_embd);
         let c = &self.cfg[i];
         let fault = gpu.layer_sink(layer)?;
-        for r in io.chunks {
+        let chunks = match norm {
+            RouteNorm::Block => {
+                let (from, t) = (at * n, u - at);
+                let fold_in = span(WHAT, io.fold_in, from, t * n)?;
+                let mut x = span_mut(WHAT, &mut b.x, from, t * n)?;
+                let (gain, eps) = (lw.gain, self.rms_eps);
+                gpu.elem()
+                    .enqueue_rms_norm(stream, &fold_in, gain, eps, n, t, &mut x)?;
+                &[]
+            }
+            RouteNorm::Chunks | RouteNorm::Planes => io.chunks,
+        };
+        for r in chunks {
             let (at, m) = (r.start - io.base, r.len());
             let streams = span(WHAT, io.streams, at * HC_STREAMS * n, m * HC_STREAMS * n)?;
             let fold_in = span(WHAT, io.fold_in, at * n, m * n)?;
@@ -2468,7 +2512,7 @@ impl FfnPiece {
                 &mut x,
                 fault,
             )?;
-            if planes {
+            if norm == RouteNorm::Planes {
                 let (m, at) = (chunk.m, chunk.at);
                 let act_x = &b.act_x[m - 1];
                 let (q, d) = (act_x.q3().len() / m, act_x.d8().len() / m);

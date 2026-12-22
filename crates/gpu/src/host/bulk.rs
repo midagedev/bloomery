@@ -1,0 +1,1358 @@
+//! The bulk prompt call's copy lane and card room, common to every family whose experts do not
+//! fit the card: whole layers' off-card experts copied one layer ahead of the card into segments
+//! of borrowed room, for a body that runs a prompt as large chunks, layer by layer.
+//!
+//! **Why whole layers.** With a chunk of thousands of tokens nearly every expert of a layer is
+//! routed, so the copies need no routes: the lane starts a layer's copies before the card
+//! reaches it, and the card's work on one layer hides the next one's copies. The prompt's wall is
+//! then the larger of the lane's bytes and the card's work, not their sum.
+//!
+//! **The lane.** An expert's bytes go from its source ([`SwapSource::stage_expert`]) into pinned
+//! staging on [`BulkCfg::fill_threads`] threads and to the card on the lane's own copy stream.
+//! The staging is a ring of [`BulkCfg::groups`] groups of [`BulkCfg::group`] experts; a group is
+//! one 2-D copy a part, behind the group's *staged* word, and writes its *drained* word after
+//! itself, which the threads that refill the group wait for. The calling thread only enqueues, so
+//! it never waits for a copy.
+//!
+//! **A segment** ([`Segment`]) holds one layer's experts as a stack a part, expert `i` of the
+//! copy's id list at place `i`. Two events order it on the streams: the copy stream records
+//! *landed* after a layer's last copy, which the reading stream waits for ([`BulkLane::wait`]),
+//! and the reading stream records *read* after its last launch over the segment
+//! ([`BulkLane::release`]), which the next copy into it waits for.
+//!
+//! **No wait without a bound, no cycle.** The copy stream waits for a staged word, which a fill
+//! thread writes whatever its staging came to (a failure is recorded first and returned by
+//! [`BulkLane::check`]); a fill thread waits for a drained word of an earlier group, within
+//! [`BulkCfg::deadline`]; the copy stream waits for a *read* event only of a call already
+//! enqueued. A drop joins the threads, lets every waiting copy through and drains the stream.
+//!
+//! **A copy that fails** lands all the same, as whatever bytes its staging held, and the card runs
+//! the layer on them: the calling thread is ahead of both, so [`BulkLane::copy`]'s own check knows
+//! only of failures recorded by then, never of its layer's last. What has landed has its failure
+//! recorded, so the caller asks again where it has waited for the reading stream anyway: before it
+//! reads what a layer's launches wrote ([`BulkLane::behind`]; the split of a layer's experts does),
+//! and at a pass's end, before the pass's result or a fault it raised counts
+//! ([`BulkLane::end_pass`]). Neither waits for anything more unless a copy failed.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, sys};
+
+use super::nvtier::DirectScratch;
+use super::swap::{SwapMachine, SwapSource};
+use crate::graph::{MappedHost, cu, mem_batch, op_wait_geq, op_write};
+use crate::weights::Weights;
+use crate::{Gpu, GpuError};
+
+/// Bytes between two words of the lane's word page: a cache line each.
+const WORD_STRIDE: usize = 64;
+
+/// Alignment of a stack inside a segment and of a view of the room: past every kernel's operand
+/// alignment, and a cache line pair.
+const ALIGN: usize = 256;
+
+/// The lane's sizes.
+#[derive(Clone, Copy, Debug)]
+pub struct BulkCfg {
+    /// Experts a staging group holds: one copy a part moves them.
+    pub group: usize,
+    /// Groups the staging holds at once.
+    pub groups: usize,
+    /// Threads that fill the staging.
+    pub fill_threads: usize,
+    /// How long any host wait of the lane may take before it is a named error.
+    pub deadline: Duration,
+}
+
+impl Default for BulkCfg {
+    /// Groups of 16 experts, six of them (321 MB at Mistral 5's 3.34 MB an expert), six threads:
+    /// a copy of ~2 ms a group keeps the stream's queue short, and the threads' copies together
+    /// pass the link's rate [derived: ~10 GB/s a thread against 27.9].
+    fn default() -> BulkCfg {
+        BulkCfg {
+            group: 16,
+            groups: 6,
+            fill_threads: 6,
+            deadline: Duration::from_secs(30),
+        }
+    }
+}
+
+/// A group's use of one staging slot: the last of its experts staged publishes the word.
+struct Group {
+    slot: usize,
+    ticket: u32,
+    left: AtomicUsize,
+}
+
+impl Group {
+    /// One expert of the group is staged, or has `failed`: the failure is recorded, then the last
+    /// expert's thread publishes the group's word (`publish`). In that order, so whoever has seen
+    /// the word, or a copy behind it, finds the failure.
+    fn done(&self, failures: &Failures, failed: Option<(usize, String)>, publish: impl FnOnce()) {
+        if let Some((layer, why)) = failed {
+            failures.record(layer, why);
+        }
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            publish();
+        }
+    }
+}
+
+/// The staging failures no [`BulkLane::take_failure`] or [`BulkLane::end_pass`] has taken: what the
+/// first said, and the lowest layer of a copy that failed.
+#[derive(Default)]
+struct Failures(Mutex<Option<(usize, String)>>);
+
+impl Failures {
+    fn lock(&self) -> MutexGuard<'_, Option<(usize, String)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn record(&self, layer: usize, why: String) {
+        let mut f = self.lock();
+        match f.as_mut() {
+            Some((lowest, _)) => *lowest = layer.min(*lowest),
+            None => *f = Some((layer, why)),
+        }
+    }
+
+    fn check(&self) -> Result<(), GpuError> {
+        match self.lock().as_ref() {
+            Some((_, why)) => Err(GpuError::protocol("BulkLane", why.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn take(&self) -> Option<GpuError> {
+        let (_, why) = self.lock().take()?;
+        Some(GpuError::protocol("BulkLane", why))
+    }
+
+    /// `wait`, then the failure among the copies it waited behind.
+    fn behind(&self, wait: impl FnOnce() -> Result<(), GpuError>) -> Result<(), GpuError> {
+        wait()?;
+        self.check()
+    }
+
+    /// Whether a failure is the error of a pass that came to `e`: one is recorded, and `e` is no
+    /// fault of a layer below every copy that failed, which no such copy's bytes raised.
+    fn outrank(&self, e: Option<&GpuError>) -> bool {
+        let Some((lowest, _)) = *self.lock() else {
+            return false;
+        };
+        !matches!(e, Some(GpuError::Fault { fault, .. }) if (fault.layer as usize) < lowest)
+    }
+
+    /// Take the failure as the error of a pass that came to `e`, which it names behind its own words.
+    fn take_over(&self, e: Option<&GpuError>) -> Option<GpuError> {
+        let (_, mut why) = self.lock().take()?;
+        let others = e.map_or_else(Vec::new, |e| others(&why, e));
+        if !others.is_empty() {
+            why = format!("{why}; behind it the pass came to: {}", others.join("; "));
+        }
+        Some(GpuError::protocol("BulkLane", why))
+    }
+}
+
+/// What `e` says beside the failure `why`: a fault in its own words, then any error that is not
+/// that failure again.
+fn others(why: &str, e: &GpuError) -> Vec<String> {
+    match e {
+        GpuError::Fault {
+            what,
+            fault,
+            behind,
+        } => {
+            let mut said = vec![GpuError::fault(what, *fault).to_string()];
+            said.extend(behind.iter().flat_map(|e| others(why, e)));
+            said
+        }
+        e => {
+            let said = e.to_string();
+            if said.contains(why) {
+                Vec::new()
+            } else {
+                vec![said]
+            }
+        }
+    }
+}
+
+/// The copies of one layer, all failing when a gate says so ([`BulkLane::hold_failures`]): each
+/// staging waits for [`HeldFailure::release`], so the failure is recorded after every copy queued
+/// before it, and what lands is no number.
+pub struct HeldFailure {
+    /// The first layer whose copies it takes.
+    from: usize,
+    /// The layer it took; `usize::MAX` before.
+    layer: AtomicUsize,
+    released: AtomicBool,
+}
+
+impl HeldFailure {
+    fn new(from: usize) -> HeldFailure {
+        HeldFailure {
+            from,
+            layer: AtomicUsize::new(usize::MAX),
+            released: AtomicBool::new(false),
+        }
+    }
+
+    /// The layer whose copies fail, once the first of them is queued.
+    #[must_use]
+    pub fn layer(&self) -> Option<usize> {
+        Some(self.layer.load(Ordering::Acquire)).filter(|&l| l != usize::MAX)
+    }
+
+    /// Let the held copies fail; no later copy is held.
+    pub fn release(&self) {
+        self.released.store(true, Ordering::Release);
+    }
+
+    /// Whether a copy of `layer`, queued now, is one of them.
+    fn takes(&self, layer: usize) -> bool {
+        if self.released.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.layer().is_none() && layer >= self.from {
+            self.layer.store(layer, Ordering::Release);
+        }
+        self.layer() == Some(layer)
+    }
+
+    /// Wait for the release: `Ok(false)` when `stop` comes first, a named error `within` that long.
+    fn wait(&self, stop: &AtomicBool, within: Duration) -> Result<bool, GpuError> {
+        let t0 = Instant::now();
+        while !self.released.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            if t0.elapsed() > within {
+                return Err(GpuError::protocol(
+                    "BulkLane",
+                    format!("a gate's held failure: not released in {within:?}"),
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
+        Ok(true)
+    }
+}
+
+/// One expert to stage.
+struct Job {
+    layer: usize,
+    id: u32,
+    /// Its place in the group.
+    at: usize,
+    group: Arc<Group>,
+    /// It fails, once released.
+    held: Option<Arc<HeldFailure>>,
+}
+
+struct Shared {
+    source: Arc<dyn SwapSource>,
+    staging: MappedHost,
+    /// Bytes an expert takes in the staging: the widest layer's parts.
+    expert_bytes: usize,
+    cfg: BulkCfg,
+    /// Per staging slot the staged ticket at `2k` and the drained one at `2k + 1`.
+    words: MappedHost,
+    stop: AtomicBool,
+    failures: Failures,
+    /// The next expert staged counts as failed ([`BulkLane::fail_next_copy`]).
+    plant: AtomicBool,
+    /// Microseconds the threads spent staging, and the experts they staged.
+    fill_us: AtomicU64,
+    filled: AtomicU64,
+}
+
+impl Shared {
+    fn word(&self, i: usize) -> &AtomicU32 {
+        self.words
+            .atomic_u32(i * WORD_STRIDE)
+            .expect("the lane's words hold two a staging slot")
+    }
+
+    fn staged(&self, slot: usize) -> &AtomicU32 {
+        self.word(2 * slot)
+    }
+
+    fn drained(&self, slot: usize) -> &AtomicU32 {
+        self.word(2 * slot + 1)
+    }
+
+    /// Wait for the slot's last copy to have drained: `Ok(false)` when the lane stops first.
+    fn wait_drained(&self, slot: usize, ticket: u32) -> Result<bool, GpuError> {
+        let t0 = Instant::now();
+        let mut spins = 0u32;
+        while self.drained(slot).load(Ordering::Acquire) < ticket {
+            if self.stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            if t0.elapsed() > self.cfg.deadline {
+                return Err(GpuError::protocol(
+                    "BulkLane",
+                    format!(
+                        "a staging group's last copy: not drained in {:?}",
+                        self.cfg.deadline
+                    ),
+                ));
+            }
+            if spins < 256 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::sleep(Duration::from_micros(20));
+            }
+        }
+        Ok(true)
+    }
+
+    fn serve(&self, job: &Job, scratch: &mut DirectScratch) -> Result<bool, GpuError> {
+        if !self.wait_drained(job.group.slot, job.group.ticket - 1)? {
+            return Ok(false);
+        }
+        if self.plant.swap(false, Ordering::AcqRel) {
+            return Err(GpuError::state(
+                "BulkLane",
+                "the expert's bytes (a gate's planted failure)",
+            ));
+        }
+        let t0 = Instant::now();
+        let total: usize = self.source.part_bytes(job.layer).iter().sum();
+        if total > self.expert_bytes || job.at >= self.cfg.group {
+            return Err(GpuError::shape(
+                "BulkLane",
+                format!(
+                    "layer {} expert {} at place {}: {total} bytes in groups of {} experts of {}",
+                    job.layer, job.id, job.at, self.cfg.group, self.expert_bytes
+                ),
+            ));
+        }
+        let at = (job.group.slot * self.cfg.group + job.at) * self.expert_bytes;
+        // SAFETY: the span lies inside the staging page (checked above, the slot below the ring's
+        // groups); no copy reads it until the group's staged word, which waits for this job, and
+        // no other job holds this place of this ticket.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.staging.host_at(at), total) };
+        if let Some(held) = &job.held {
+            if !held.wait(&self.stop, self.cfg.deadline)? {
+                return Ok(false);
+            }
+            // Of what a read that broke off can leave, the bytes no kernel takes for an expert.
+            dst.fill(0xff);
+            return Err(GpuError::state(
+                "BulkLane",
+                "the expert's bytes (a gate's planted failure, held)",
+            ));
+        }
+        self.source.stage_expert(job.layer, job.id, dst, scratch)?;
+        self.fill_us.fetch_add(
+            u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.filled.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    fn run(&self, jobs: &Mutex<mpsc::Receiver<Job>>) {
+        let mut scratch = DirectScratch::default();
+        loop {
+            let Ok(job) = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv() else {
+                return;
+            };
+            let why = match catch_unwind(AssertUnwindSafe(|| self.serve(&job, &mut scratch))) {
+                Ok(Ok(true)) => None,
+                Ok(Ok(false)) => return,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("the fill thread panicked".to_string()),
+            };
+            let failed = why.map(|why| {
+                let why = format!("staging layer {} expert {}: {why}", job.layer, job.id);
+                (job.layer, why)
+            });
+            job.group.done(&self.failures, failed, || {
+                self.staged(job.group.slot)
+                    .fetch_max(job.group.ticket, Ordering::AcqRel);
+            });
+        }
+    }
+}
+
+/// One layer's experts at a time in borrowed card room (module doc).
+pub struct Segment {
+    /// The segment's bytes as words: the caller's room, a view that frees nothing.
+    room: DeviceBuffer<u32>,
+    landed: CudaEvent,
+    read: CudaEvent,
+    /// Whether a reader's event is recorded: the next copy waits for it.
+    read_set: bool,
+    /// The copy the segment holds: its layer, its experts and each part's first byte.
+    holds: Option<(usize, usize, Vec<usize>)>,
+}
+
+impl Segment {
+    /// A segment over `room`. Load-time only.
+    pub fn new(ctx: &Arc<CudaContext>, room: DeviceBuffer<u32>) -> Result<Segment, GpuError> {
+        Ok(Segment {
+            room,
+            landed: ctx.new_event_with_flags(None)?,
+            read: ctx.new_event_with_flags(None)?,
+            read_set: false,
+            holds: None,
+        })
+    }
+
+    /// Bytes a stack a part of `n` experts of `parts` takes.
+    #[must_use]
+    pub fn bytes_of(parts: &[usize], n: usize) -> usize {
+        parts.iter().map(|b| (b * n).next_multiple_of(ALIGN)).sum()
+    }
+
+    /// The first word and the words of part `part`'s stack of the copy the segment holds of
+    /// `layer`; refused by name when it holds another layer's or none.
+    pub fn stack(&self, layer: usize, part: usize) -> Result<StackView<'_>, GpuError> {
+        const WHAT: &str = "Segment::stack";
+        let (l, n, at) = self
+            .holds
+            .as_ref()
+            .ok_or_else(|| GpuError::state(WHAT, "a copy into the segment (BulkLane::copy)"))?;
+        if *l != layer || part + 1 >= at.len() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "part {part} of layer {layer}: the segment holds {n} experts of layer {l} in \
+                     {} parts",
+                    at.len() - 1
+                ),
+            ));
+        }
+        let words = (at[part + 1] - at[part]) / 4;
+        crate::tensor::Window::<u32>::of(&self.room, at[part], words)
+    }
+}
+
+/// Segments taken in turn: copies go in and are read in one order, so the copies run ahead of the
+/// readers by as many segments as the ring holds.
+pub struct Ring {
+    segs: Vec<Segment>,
+    put: usize,
+    took: usize,
+}
+
+impl Ring {
+    /// A ring of `segs`, whose first copies follow `stream`'s work so far, which may still use
+    /// their memory.
+    pub fn new(
+        lane: &BulkLane,
+        stream: &CudaStream,
+        mut segs: Vec<Segment>,
+    ) -> Result<Ring, GpuError> {
+        for s in &mut segs {
+            lane.release(s, stream)?;
+        }
+        Ok(Ring {
+            segs,
+            put: 0,
+            took: 0,
+        })
+    }
+
+    /// Whether a segment is free for the next copy.
+    #[must_use]
+    pub fn free(&self) -> bool {
+        self.put - self.took < self.segs.len()
+    }
+
+    /// Queue the copies of `layer`'s experts `ids` into the next segment ([`BulkLane::copy`]).
+    /// Refused by name with no segment free ([`Ring::free`]).
+    pub fn push(&mut self, lane: &mut BulkLane, layer: usize, ids: &[u32]) -> Result<(), GpuError> {
+        if !self.free() {
+            return Err(GpuError::state(
+                "Ring::push",
+                "a segment its readers are done with",
+            ));
+        }
+        let at = self.put % self.segs.len();
+        lane.copy(&mut self.segs[at], layer, ids)?;
+        self.put += 1;
+        Ok(())
+    }
+
+    /// The oldest copy no [`Ring::pop`] has ended. Refused by name when there is none.
+    pub fn front(&self) -> Result<&Segment, GpuError> {
+        if self.put == self.took {
+            return Err(GpuError::state(
+                "Ring::front",
+                "a copy into the ring (Ring::push)",
+            ));
+        }
+        Ok(&self.segs[self.took % self.segs.len()])
+    }
+
+    /// Every launch on `stream` that reads [`Ring::front`] is enqueued: its segment takes the next
+    /// copy behind them.
+    pub fn pop(&mut self, lane: &BulkLane, stream: &CudaStream) -> Result<(), GpuError> {
+        self.front()?;
+        let at = self.took % self.segs.len();
+        lane.release(&mut self.segs[at], stream)?;
+        self.took += 1;
+        Ok(())
+    }
+}
+
+/// A part's stack in a segment.
+pub type StackView<'a> = crate::tensor::Window<'a, u32>;
+
+/// What the lane did since its last reading ([`BulkLane::take_stats`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BulkStats {
+    /// Experts and bytes copied.
+    pub experts: u64,
+    pub bytes: u64,
+    /// The fill threads' time inside the sources, summed over the threads.
+    pub fill_us: u64,
+}
+
+/// The lane (module doc).
+pub struct BulkLane {
+    shared: Arc<Shared>,
+    tx: Option<mpsc::Sender<Job>>,
+    threads: Vec<JoinHandle<()>>,
+    copy: Arc<CudaStream>,
+    /// Groups issued since the load.
+    issued: u64,
+    stats: BulkStats,
+    /// The copies a gate has failing ([`BulkLane::hold_failures`]).
+    held: Option<Arc<HeldFailure>>,
+}
+
+impl BulkLane {
+    /// The lane over `source`, whose map has `layers` layers: the staging, the threads and the
+    /// copy stream. Load-time only. Refused by name: sizes of zero, a source with no layer to
+    /// stream.
+    pub fn new(
+        ctx: &Arc<CudaContext>,
+        source: Arc<dyn SwapSource>,
+        layers: usize,
+        cfg: BulkCfg,
+    ) -> Result<BulkLane, GpuError> {
+        const WHAT: &str = "BulkLane::new";
+        let expert_bytes = (0..layers)
+            .map(|l| source.part_bytes(l).iter().sum::<usize>())
+            .max()
+            .unwrap_or(0);
+        if cfg.group == 0 || cfg.groups < 2 || cfg.fill_threads == 0 || expert_bytes == 0 {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{} experts a group, {} groups, {} fill threads, {expert_bytes} bytes an \
+                     expert: a group and a thread or more, two groups, a layer with experts",
+                    cfg.group, cfg.groups, cfg.fill_threads
+                ),
+            ));
+        }
+        let shared = Arc::new(Shared {
+            source,
+            staging: MappedHost::new(
+                ctx,
+                cfg.groups * cfg.group * expert_bytes,
+                "cuMemHostAlloc (bulk staging)",
+            )?,
+            expert_bytes,
+            cfg,
+            words: MappedHost::new(
+                ctx,
+                2 * cfg.groups * WORD_STRIDE,
+                "cuMemHostAlloc (bulk words)",
+            )?,
+            stop: AtomicBool::new(false),
+            failures: Failures::default(),
+            plant: AtomicBool::new(false),
+            fill_us: AtomicU64::new(0),
+            filled: AtomicU64::new(0),
+        });
+        let (tx, rx) = mpsc::channel::<Job>();
+        let rx = Arc::new(Mutex::new(rx));
+        let copy = crate::role_stream(ctx, crate::StreamRole::Background)?;
+        let mut lane = BulkLane {
+            shared,
+            tx: Some(tx),
+            threads: Vec::with_capacity(cfg.fill_threads),
+            copy,
+            issued: 0,
+            stats: BulkStats::default(),
+            held: None,
+        };
+        for t in 0..cfg.fill_threads {
+            let place = match threads::built().and_then(|p| p.worker_cpu(t)) {
+                Some(c) => threads::helper::Placement::Sibling(c),
+                None => threads::helper::Placement::Float,
+            };
+            let (shared, jobs) = (Arc::clone(&lane.shared), Arc::clone(&rx));
+            let (h, _) =
+                threads::helper::spawn_helper("bulk-fill", place, move || shared.run(&jobs))
+                    .map_err(|e| GpuError::plan("BulkLane::new: a fill thread", e))?;
+            lane.threads.push(h);
+        }
+        Ok(lane)
+    }
+
+    /// The bytes one expert of `layer` takes in each part.
+    #[must_use]
+    pub fn part_bytes(&self, layer: usize) -> &[usize] {
+        self.shared.source.part_bytes(layer)
+    }
+
+    /// Whether every expert of `ids` in `layer` can be streamed: none is paged on the drive, whose
+    /// reads the lane's rate does not hold.
+    #[must_use]
+    pub fn streams(&self, layer: usize, ids: &[u32]) -> bool {
+        !ids.iter().any(|&id| self.shared.source.paged(layer, id))
+    }
+
+    /// The device bytes the lane holds beside the caller's room: none. Its host bytes are the
+    /// staging's.
+    #[must_use]
+    pub fn staging_bytes(&self) -> usize {
+        self.shared.staging.bytes()
+    }
+
+    /// Queue the copies of `layer`'s experts `ids` into `seg`, behind the segment's last reader:
+    /// expert `ids[i]` at place `i` of each part's stack. Nothing for an empty list. Refused by
+    /// name: more experts than the segment holds. Asynchronous: the calling thread waits for
+    /// nothing.
+    pub fn copy(&mut self, seg: &mut Segment, layer: usize, ids: &[u32]) -> Result<(), GpuError> {
+        const WHAT: &str = "BulkLane::copy";
+        self.check()?;
+        let parts = self.shared.source.part_bytes(layer).to_vec();
+        let need = Segment::bytes_of(&parts, ids.len());
+        if parts.is_empty() || need > seg.room.num_bytes() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{} experts of layer {layer} in {} parts take {need} bytes; the segment holds \
+                     {}",
+                    ids.len(),
+                    parts.len(),
+                    seg.room.num_bytes()
+                ),
+            ));
+        }
+        let mut at = vec![0usize];
+        for b in &parts {
+            at.push(at[at.len() - 1] + (b * ids.len()).next_multiple_of(ALIGN));
+        }
+        if std::mem::take(&mut seg.read_set) {
+            self.copy.wait(&seg.read)?;
+        }
+        let base = seg.room.cu_deviceptr();
+        let to: Vec<sys::CUdeviceptr> =
+            at[..parts.len()].iter().map(|&o| base + o as u64).collect();
+        // SAFETY: part `p`'s rows lie in its stack inside the segment (checked above), which no
+        // reader holds past the event waited for above.
+        unsafe { self.groups(layer, ids, &parts, &to)? };
+        seg.landed.record(&self.copy)?;
+        seg.holds = Some((layer, ids.len(), at));
+        Ok(())
+    }
+
+    /// Queue `layer`'s experts `ids`, expert `ids[i]`'s part `p` to `to[p] + i · parts[p]`, a
+    /// staging group at a time.
+    ///
+    /// # Safety
+    /// Every destination row is card memory that no work outside the copy stream's order uses until
+    /// the copies have landed.
+    unsafe fn groups(
+        &mut self,
+        layer: usize,
+        ids: &[u32],
+        parts: &[usize],
+        to: &[sys::CUdeviceptr],
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "BulkLane::copy";
+        let cfg = self.shared.cfg;
+        let held = self.held.clone().filter(|h| h.takes(layer));
+        for (g, chunk) in ids.chunks(cfg.group).enumerate() {
+            let slot = (self.issued % cfg.groups as u64) as usize;
+            let ticket = u32::try_from(self.issued / cfg.groups as u64 + 1)
+                .map_err(|_| GpuError::protocol(WHAT, "the staging tickets passed u32"))?;
+            let group = Arc::new(Group {
+                slot,
+                ticket,
+                left: AtomicUsize::new(chunk.len()),
+            });
+            let tx = self
+                .tx
+                .as_ref()
+                .ok_or_else(|| GpuError::protocol(WHAT, "the lane has stopped"))?;
+            for (i, &id) in chunk.iter().enumerate() {
+                tx.send(Job {
+                    layer,
+                    id,
+                    at: i,
+                    group: Arc::clone(&group),
+                    held: held.clone(),
+                })
+                .map_err(|_| GpuError::protocol(WHAT, "the fill threads have stopped"))?;
+            }
+            // Past this point the drop's release covers the group.
+            self.issued += 1;
+            let staged = self.shared.words.dev_at(2 * slot * WORD_STRIDE);
+            // SAFETY: the slot's words lie in the word page, which stays allocated until the copy
+            // stream has drained (the drop drains it, or leaks the page).
+            unsafe {
+                mem_batch(
+                    &self.copy,
+                    &mut [op_wait_geq(staged, ticket)],
+                    "bulk lane: wait for a staged group",
+                )?;
+            }
+            let mut from = slot * cfg.group * self.shared.expert_bytes;
+            for (&bytes, &dst) in parts.iter().zip(to) {
+                let copy = sys::CUDA_MEMCPY2D {
+                    srcXInBytes: 0,
+                    srcY: 0,
+                    srcMemoryType: sys::CUmemorytype_enum_CU_MEMORYTYPE_HOST,
+                    srcHost: self.shared.staging.host_at(from).cast_const().cast(),
+                    srcDevice: 0,
+                    srcArray: std::ptr::null_mut(),
+                    srcPitch: self.shared.expert_bytes,
+                    dstXInBytes: 0,
+                    dstY: 0,
+                    dstMemoryType: sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE,
+                    dstHost: std::ptr::null_mut(),
+                    dstDevice: dst + (g * cfg.group * bytes) as u64,
+                    dstArray: std::ptr::null_mut(),
+                    dstPitch: bytes,
+                    WidthInBytes: bytes,
+                    Height: chunk.len(),
+                };
+                // SAFETY: the source rows lie in the slot's staging, which no thread writes again
+                // before the drained word below; the destination is the caller's contract; the
+                // descriptor is read at the call.
+                let rc = unsafe { sys::cuMemcpy2DAsync_v2(&raw const copy, self.copy.cu_stream()) };
+                cu(rc, "cuMemcpy2DAsync_v2 (a bulk group's part)")?;
+                from += bytes;
+            }
+            let drained = self.shared.words.dev_at((2 * slot + 1) * WORD_STRIDE);
+            // SAFETY: as the staged word's.
+            unsafe {
+                mem_batch(
+                    &self.copy,
+                    &mut [op_write(drained, ticket)],
+                    "bulk lane: a group drained",
+                )?;
+            }
+            self.stats.experts += chunk.len() as u64;
+            self.stats.bytes += (chunk.len() * parts.iter().sum::<usize>()) as u64;
+        }
+        Ok(())
+    }
+
+    /// `stream` waits for the segment's last copies to have landed.
+    pub fn wait(&self, seg: &Segment, stream: &CudaStream) -> Result<(), GpuError> {
+        Ok(stream.wait(&seg.landed)?)
+    }
+
+    /// Every launch on `stream` that reads the segment is enqueued: the next copy into it may
+    /// follow them.
+    pub fn release(&self, seg: &mut Segment, stream: &CudaStream) -> Result<(), GpuError> {
+        seg.read.record(stream)?;
+        seg.read_set = true;
+        Ok(())
+    }
+
+    /// The first staging failure recorded and not taken, by name. Of the copies still on their way
+    /// it says nothing ([`BulkLane::behind`]).
+    pub fn check(&self) -> Result<(), GpuError> {
+        self.shared.failures.check()
+    }
+
+    /// `wait`, which returns once launches that read some copies are done, then the failure among
+    /// those copies, by name: they have landed, so it is recorded. For a caller about to read what
+    /// the launches wrote; past its own wait it costs a lock no thread holds.
+    pub fn behind(&self, wait: impl FnOnce() -> Result<(), GpuError>) -> Result<(), GpuError> {
+        self.shared.failures.behind(wait)
+    }
+
+    /// What a pass that came to `ran` ends in, once the caller has waited for the reading stream and
+    /// read the fault word of `gpu`: every copy a launch read has landed, so its failure is recorded.
+    /// `ran` as it is, with no further wait, where none is.
+    ///
+    /// A copy that failed is the pass's error, whatever the pass came to on its bytes, which the
+    /// error names behind it: the copies still on their way are waited for, the failure is taken, and
+    /// a fault is cleared. The caller takes the whole call back, so nothing the bytes reached is read
+    /// again. A fault of a layer below every copy that failed is not theirs: it stays the error, and
+    /// raised.
+    pub fn end_pass<T>(&self, gpu: &Gpu, ran: Result<T, GpuError>) -> Result<T, GpuError> {
+        let failures = &self.shared.failures;
+        if !failures.outrank(ran.as_ref().err()) {
+            return ran;
+        }
+        super::drain_within(&self.copy, self.shared.cfg.deadline, "BulkLane::end_pass")?;
+        if matches!(ran, Err(GpuError::Fault { .. })) {
+            gpu.clear_fault()?;
+        }
+        match failures.take_over(ran.as_ref().err()) {
+            Some(e) => Err(e),
+            None => ran,
+        }
+    }
+
+    /// Wait until every copy issued has landed, then report a staging failure among them, here and
+    /// on every later call until [`BulkLane::take_failure`].
+    pub fn finish(&self) -> Result<(), GpuError> {
+        super::drain_within(&self.copy, self.shared.cfg.deadline, "BulkLane::finish")?;
+        self.check()
+    }
+
+    /// Wait until every copy issued has landed and take the staging failure among them, so that the
+    /// copies issued next answer for themselves. For a caller that names the failure as its call's
+    /// and reads none of those copies again. Refused by name when the copies do not land within the
+    /// deadline, the failure left as it stands.
+    pub fn take_failure(&self) -> Result<Option<GpuError>, GpuError> {
+        super::drain_within(
+            &self.copy,
+            self.shared.cfg.deadline,
+            "BulkLane::take_failure",
+        )?;
+        Ok(self.shared.failures.take())
+    }
+
+    /// The next expert staged counts as failed, as a source that cannot read it: for a gate.
+    pub fn fail_next_copy(&self) {
+        self.shared.plant.store(true, Ordering::Release);
+    }
+
+    /// Every copy of the first layer from `from` on that has one fails, when the gate that holds the
+    /// answer releases them: for the order in which a failure is recorded after its layer's last
+    /// copy is queued. Unreleased, they fail by another name after [`BulkCfg::deadline`].
+    pub fn hold_failures(&mut self, from: usize) -> Arc<HeldFailure> {
+        let held = Arc::new(HeldFailure::new(from));
+        self.held = Some(Arc::clone(&held));
+        held
+    }
+
+    /// What the lane copied since the last reading.
+    pub fn take_stats(&mut self) -> BulkStats {
+        let mut s = std::mem::take(&mut self.stats);
+        s.fill_us = self.shared.fill_us.swap(0, Ordering::Relaxed);
+        s
+    }
+}
+
+impl Drop for BulkLane {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.tx = None;
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        // A copy whose staging a stopped thread never published goes through: nothing reads the
+        // segment any more.
+        let groups = self.shared.cfg.groups as u64;
+        for n in self.issued.saturating_sub(groups)..self.issued {
+            if let Ok(ticket) = u32::try_from(n / groups + 1) {
+                self.shared
+                    .staged((n % groups) as usize)
+                    .fetch_max(ticket, Ordering::AcqRel);
+            }
+        }
+        if let Err(e) = super::drain_within(&self.copy, self.shared.cfg.deadline, "BulkLane::drop")
+        {
+            eprintln!("BulkLane drop: {e}; the staging is leaked");
+            std::mem::forget(Arc::clone(&self.shared));
+        }
+    }
+}
+
+/// A routed layer whose stage card stacks a loan may borrow from: its index in the slot map and
+/// the names of its stacks, one a part of the source's experts, in part order.
+pub struct LoanLayer {
+    pub layer: usize,
+    pub stacks: Vec<String>,
+}
+
+/// One lender's stacks: where slot 0 of each part starts and a slot's bytes in it.
+struct Lender {
+    layer: usize,
+    parts: Vec<(sys::CUdeviceptr, usize)>,
+    /// The first slot the open call borrows; the layer's slot count between calls.
+    first: u32,
+    slots: u32,
+}
+
+/// Lower the first lent slot of every lender `pages` name (a lender and a slot a page) and take
+/// what `lend(layer, first)` says the lent slots of each hold: all of the lenders, or on an error
+/// none of them, whose slots nothing has written yet.
+fn borrow_tails(
+    lenders: &mut [Lender],
+    lent: &mut [Vec<(u32, u32)>],
+    pages: &[(usize, u32)],
+    mut lend: impl FnMut(usize, u32) -> Result<Vec<(u32, u32)>, GpuError>,
+) -> Result<(), GpuError> {
+    let mut firsts: Vec<u32> = lenders.iter().map(|l| l.first).collect();
+    for &(i, first) in pages {
+        firsts[i] = firsts[i].min(first);
+    }
+    let held = lenders
+        .iter()
+        .zip(&firsts)
+        .map(|(l, &first)| lend(l.layer, first))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (((l, to), first), held) in lenders.iter_mut().zip(lent).zip(firsts).zip(held) {
+        l.first = first;
+        *to = held;
+    }
+    Ok(())
+}
+
+/// The stage card's tail expert slots, lent to a prompt call as one span of memory.
+///
+/// A card filled with experts has no room for thousands of rows of scratch, and an expert that
+/// leaves the card for the length of one call costs two copies. The span maps the memory of the
+/// last slots of every layer's stacks a second time ([`crate::room`]'s alias), the topmost slots
+/// of all layers first, so a call that asks for less borrows fewer slots a layer. A call opens the
+/// loan ([`Loan::open`]), streams the lent slots' experts as it streams every other the card does
+/// not hold, and gives the slots back ([`BulkHost::give_back`]): the same experts copied into the
+/// same slots, so the slot map and the residency machine never see the loan.
+pub struct Loan {
+    /// The span, dropped before the alias it lies in.
+    span: DeviceBuffer<u32>,
+    _alias: crate::room::alias::Alias,
+    /// Per page of the span: the lender and the first slot with a byte on the page.
+    pages: Vec<(usize, u32)>,
+    page: usize,
+    lenders: Vec<Lender>,
+    /// Per lender the open call's lent slots that hold an expert.
+    lent: Vec<Vec<(u32, u32)>>,
+}
+
+impl Loan {
+    /// A loan of up to `bytes` (rounded up to whole pages) of the stacks of `layers`, whose slots
+    /// take `part_bytes(layer)`. `None` where the lenders hold less past their lower halves: a
+    /// call never borrows more than half a layer's slots. Load-time only: a page is one mapping
+    /// call. Refused by name: a stack that is no room of the residency machine's, one part of
+    /// another size.
+    pub fn new<'a>(
+        stream: &CudaStream,
+        w: &Weights,
+        layers: &[LoanLayer],
+        part_bytes: impl Fn(usize) -> &'a [usize],
+        bytes: usize,
+    ) -> Result<Option<Loan>, GpuError> {
+        const WHAT: &str = "Loan::new";
+        let page = crate::allocation_granularity(stream.context().ordinal())?;
+        let mut lenders = Vec::with_capacity(layers.len());
+        // (slots from the top to the page's first, lender, first slot, the page's memory)
+        let mut pages = Vec::new();
+        for (i, l) in layers.iter().enumerate() {
+            let per = part_bytes(l.layer);
+            if per.len() != l.stacks.len() || per.contains(&0) {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "layer {}: {} stacks for {} parts of the source",
+                        l.layer,
+                        l.stacks.len(),
+                        per.len()
+                    ),
+                ));
+            }
+            let mut parts = Vec::with_capacity(per.len());
+            let mut slots = u32::MAX;
+            for (name, &b) in l.stacks.iter().zip(per) {
+                let (base, len) = w.stack_words(WHAT, name)?;
+                let n = len / b;
+                let room = w.stack_room(name).ok_or_else(|| {
+                    GpuError::shape(
+                        WHAT,
+                        format!("{name} is no stack of the residency machine's"),
+                    )
+                })?;
+                let from = (n / 2 * b).next_multiple_of(page);
+                for (j, p) in room.tail_memory(from)?.into_iter().enumerate() {
+                    let first = (from + j * page) / b;
+                    pages.push((n - first, i, first as u32, p));
+                }
+                parts.push((base, b));
+                slots = slots.min(n as u32);
+            }
+            lenders.push(Lender {
+                layer: l.layer,
+                parts,
+                first: slots,
+                slots,
+            });
+        }
+        let want = bytes.div_ceil(page);
+        if want == 0 || pages.len() < want {
+            return Ok(None);
+        }
+        pages.sort_by_key(|&(depth, i, first, _)| (depth, i, first));
+        pages.truncate(want);
+        let of = pages.iter().map(|&(_, i, first, _)| (i, first)).collect();
+        let alias =
+            crate::room::alias::Alias::new(stream, pages.into_iter().map(|p| p.3).collect())?;
+        // SAFETY: the span is dropped before the alias (field order), and it is the whole range.
+        let span = unsafe { alias.view::<u32>(0, alias.bytes() / 4)? };
+        let lent = lenders.iter().map(|_| Vec::new()).collect();
+        Ok(Some(Loan {
+            span,
+            _alias: alias,
+            pages: of,
+            page,
+            lenders,
+            lent,
+        }))
+    }
+
+    /// Bytes the span holds.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.span.num_bytes()
+    }
+
+    /// Whether a call that borrows leaves slot `slot` of `layer` alone.
+    #[must_use]
+    pub fn keeps(&self, layer: usize, slot: u32) -> bool {
+        self.lenders
+            .iter()
+            .find(|l| l.layer == layer)
+            .is_none_or(|l| slot < l.first)
+    }
+
+    /// The slots the open call borrows, over every layer; 0 between calls.
+    #[must_use]
+    pub fn lent(&self) -> usize {
+        self.lenders
+            .iter()
+            .map(|l| (l.slots - l.first) as usize)
+            .sum()
+    }
+
+    /// What [`BulkHost::give_back`] copies back into the open call's slots, by layer, slots
+    /// ascending: the experts live in them and the ones a residency flip is still landing, which
+    /// the slot map gives to the host until then. The copies are the bytes the source stages, so a
+    /// source that stages another layout than the card's converts these slots, all of them. Empty
+    /// between calls.
+    pub fn held(&self) -> impl Iterator<Item = (usize, &[(u32, u32)])> {
+        self.lenders
+            .iter()
+            .zip(&self.lent)
+            .map(|(l, held)| (l.layer, held.as_slice()))
+    }
+}
+
+/// A placed load's bulk prompt on the host side: the copy lane, and the loan it fills again.
+pub struct BulkHost {
+    /// Dropped first: its copies fill the loan's lenders.
+    pub lane: BulkLane,
+    pub loan: Loan,
+    /// Recorded on the engine stream after a call's last use of the span.
+    read: CudaEvent,
+    /// Copies into lent slots that no wait has covered yet.
+    filling: bool,
+}
+
+impl BulkHost {
+    /// The lane and the loan as one. Load-time only.
+    pub fn new(ctx: &Arc<CudaContext>, lane: BulkLane, loan: Loan) -> Result<BulkHost, GpuError> {
+        Ok(BulkHost {
+            lane,
+            loan,
+            read: ctx.new_event_with_flags(None)?,
+            filling: false,
+        })
+    }
+
+    /// Borrow the first `bytes` of the span for a call on the engine stream `stream`: the slots
+    /// under them stop counting as resident ([`Loan::keeps`]) until [`BulkHost::give_back`], and
+    /// the stream waits for a residency flip still landing in one. The views of the returned room
+    /// are the call's alone. Refused by name: more than the span holds, a loan open already, a
+    /// layer whose slots the machine does not lend now; an error lends no slot.
+    pub fn open(
+        &mut self,
+        machine: &SwapMachine,
+        stream: &CudaStream,
+        bytes: usize,
+    ) -> Result<Rooms, GpuError> {
+        const WHAT: &str = "BulkHost::open";
+        self.settle()?;
+        if self.loan.lent() != 0 || bytes > self.loan.bytes() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{bytes} bytes of a span of {} with {} slots lent",
+                    self.loan.bytes(),
+                    self.loan.lent()
+                ),
+            ));
+        }
+        let Loan {
+            pages,
+            page,
+            lenders,
+            lent,
+            ..
+        } = &mut self.loan;
+        let pages = &pages[..bytes.div_ceil(*page)];
+        borrow_tails(lenders, lent, pages, |layer, first| {
+            machine.lend_tail(stream, layer, first)
+        })?;
+        // SAFETY: the caller drops the views before it gives the loan back, and nothing but the
+        // call uses the lent slots meanwhile (the machine makes no boundary inside a pass).
+        Ok(unsafe { Rooms::over(&self.loan.span, stream.context()) })
+    }
+
+    /// Every launch that uses the span is enqueued on `stream`: copy the lent slots' experts back
+    /// behind them. Asynchronous; [`BulkHost::settle`] waits for the copies. The caller has dropped
+    /// the room's views.
+    pub fn give_back(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        self.read.record(stream)?;
+        self.lane.copy.wait(&self.read)?;
+        self.filling = true;
+        for (l, held) in self.loan.lenders.iter_mut().zip(&mut self.loan.lent) {
+            l.first = l.slots;
+            let bytes: Vec<usize> = l.parts.iter().map(|p| p.1).collect();
+            // A run of neighbouring slots is one destination.
+            for run in held.chunk_by(|a, b| a.0 + 1 == b.0) {
+                let to: Vec<sys::CUdeviceptr> = l
+                    .parts
+                    .iter()
+                    .map(|&(base, b)| base + u64::from(run[0].0) * b as u64)
+                    .collect();
+                let ids: Vec<u32> = run.iter().map(|&(_, e)| e).collect();
+                // SAFETY: the rows are the lent slots' own bytes; the span's users precede them
+                // through the event above, and every later reader follows [`BulkHost::settle`].
+                unsafe { self.lane.groups(l.layer, &ids, &bytes, &to)? };
+            }
+            held.clear();
+        }
+        Ok(())
+    }
+
+    /// Wait until the lent slots hold their experts again; nothing when none is owed. A copy that
+    /// failed is returned by name, on this call and every later one: some lent slot holds other
+    /// bytes than its expert's, and nothing copies them again. The lane does not tell a copy of
+    /// the pass before from one of the way back; a caller that does takes the pass's failure
+    /// before [`BulkHost::give_back`] ([`BulkLane::take_failure`]).
+    pub fn settle(&mut self) -> Result<(), GpuError> {
+        if self.filling {
+            self.lane.finish()?;
+            self.filling = false;
+        }
+        Ok(())
+    }
+}
+
+/// A span of card memory cut into views, first to last: a prompt call's room.
+///
+/// The views free nothing; the owner of the span drops them first.
+pub struct Rooms {
+    base: sys::CUdeviceptr,
+    bytes: usize,
+    at: usize,
+    ctx: Arc<CudaContext>,
+}
+
+impl Rooms {
+    /// Views of `span`.
+    ///
+    /// # Safety
+    /// `span` outlives every view cut here, and nothing else uses it while one is in use.
+    pub unsafe fn over(span: &DeviceBuffer<u32>, ctx: &Arc<CudaContext>) -> Rooms {
+        Rooms {
+            base: span.cu_deviceptr(),
+            bytes: span.num_bytes(),
+            at: 0,
+            ctx: Arc::clone(ctx),
+        }
+    }
+
+    /// The next `len` elements, at the room's alignment; refused by name past the span.
+    pub fn take<T>(&mut self, len: usize) -> Result<DeviceBuffer<T>, GpuError> {
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| GpuError::shape("Rooms::take", format!("{len} elements pass usize")))?;
+        if len == 0 || bytes > self.bytes - self.at {
+            return Err(GpuError::shape(
+                "Rooms::take",
+                format!(
+                    "{len} elements of {} bytes: {} of the room's {} bytes are left",
+                    size_of::<T>(),
+                    self.bytes - self.at,
+                    self.bytes
+                ),
+            ));
+        }
+        let at = self.base + self.at as u64;
+        self.at = (self.at + bytes.next_multiple_of(ALIGN)).min(self.bytes);
+        // SAFETY: inside the span, which outlives the view ([`Rooms::over`]'s contract).
+        Ok(unsafe { crate::tensor::borrowed(at, len, &self.ctx) })
+    }
+
+    /// Bytes left.
+    #[must_use]
+    pub fn left(&self) -> usize {
+        self.bytes - self.at
+    }
+
+    /// Where the next view starts, to cut the same bytes again ([`Rooms::back_to`]).
+    #[must_use]
+    pub fn mark(&self) -> usize {
+        self.at
+    }
+
+    /// Cut again from `mark`: the views taken since and the ones taken next share bytes, and the
+    /// caller never uses both in work that overlaps.
+    pub fn back_to(&mut self, mark: usize) {
+        self.at = mark.min(self.bytes);
+    }
+
+    /// Move on to byte `mark` at least.
+    pub fn past(&mut self, mark: usize) {
+        self.at = self.at.max(mark.min(self.bytes));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fault::{Fault, FaultSite};
+
+    /// The order the card cannot be asked for: the last copy of a layer is queued with no failure
+    /// recorded, then its staging fails while the caller waits for what the layer wrote. The wait's
+    /// end finds the failure, by name; the word a copy waits for is published with the failure
+    /// already there, by the last expert of the group alone.
+    #[test]
+    fn a_failure_after_the_layers_last_copy_is_found_behind_the_wait() {
+        let (failures, held) = (Failures::default(), HeldFailure::new(2));
+        let (stop, landed) = (AtomicBool::new(false), AtomicBool::new(false));
+        assert!(!held.takes(1), "a layer before the first it takes");
+        assert!(held.takes(3) && held.takes(3) && !held.takes(4));
+        assert_eq!(held.layer(), Some(3));
+        let group = Group {
+            slot: 0,
+            ticket: 1,
+            left: AtomicUsize::new(2),
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                group.done(&failures, None, || panic!("an expert is still to stage"));
+                let released = held.wait(&stop, Duration::from_secs(30));
+                assert!(released.expect("released in time"));
+                let failed = Some((3, "expert 7".to_string()));
+                group.done(&failures, failed, || {
+                    assert!(failures.check().is_err(), "published before it is recorded");
+                    landed.store(true, Ordering::Release);
+                });
+            });
+            failures.check().expect("nothing failed at the last copy");
+            let found = failures.behind(|| {
+                held.release();
+                while !landed.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                Ok(())
+            });
+            assert!(
+                matches!(&found, Err(GpuError::Protocol { what: "BulkLane", detail }) if detail == "expert 7"),
+                "{found:?}"
+            );
+        });
+        assert!(!held.takes(3), "released, it takes no later copy");
+    }
+
+    /// A pass's end over a failed copy of layers 5 and 3, 5's recorded first: the failure is the
+    /// error over a clean pass, over an error of the pass and over a fault from layer 3 on, each
+    /// named behind it once; a fault of layer 2 stays the error. Taken once.
+    #[test]
+    fn a_failed_copy_ends_the_pass_over_what_its_bytes_did() {
+        let failures = Failures::default();
+        let fault = |layer| GpuError::fault("pass", Fault::at(layer, FaultSite::ExpertId));
+        assert!(!failures.outrank(None) && !failures.outrank(Some(&fault(3))));
+        let fail = || {
+            failures.record(5, "expert 7".to_string());
+            failures.record(3, "expert 9".to_string());
+        };
+        fail();
+        assert!(
+            !failures.outrank(Some(&fault(2))),
+            "a fault below the copies"
+        );
+        let own = GpuError::protocol("BulkLane", "expert 7");
+        let split = GpuError::shape("split", "a pick of expert 11298");
+        let over = |behind: GpuError| GpuError::Fault {
+            what: "pass",
+            fault: Fault::at(3, FaultSite::ExpertId),
+            behind: Some(Box::new(behind)),
+        };
+        let cause = FaultSite::ExpertId.cause();
+        for (e, said) in [
+            (None, [0, 0]),
+            (Some(fault(3)), [1, 0]),
+            (Some(over(own)), [1, 0]),
+            (Some(over(split)), [1, 1]),
+        ] {
+            fail();
+            assert!(failures.outrank(e.as_ref()));
+            let Some(GpuError::Protocol { what, detail }) = failures.take_over(e.as_ref()) else {
+                panic!("no failure over {e:?}");
+            };
+            assert_eq!(what, "BulkLane");
+            let count = |of: &str| detail.matches(of).count();
+            assert_eq!(count("expert 7"), 1, "{detail}");
+            assert_eq!([count(cause), count("a pick")], said, "{detail}");
+            assert!(failures.take().is_none(), "taken once");
+        }
+    }
+
+    fn lender(layer: usize, slots: u32) -> Lender {
+        Lender {
+            layer,
+            parts: Vec::new(),
+            first: slots,
+            slots,
+        }
+    }
+
+    /// A borrow whose second lender is refused leaves every lender's first
+    /// lent slot and its held list as they were, so the next one is not
+    /// refused as a loan open already; the same borrow with every lender
+    /// granted lowers the first slots to their lowest page's and keeps what
+    /// each lender said its slots hold.
+    #[test]
+    fn a_borrow_that_fails_lends_no_slot() {
+        let mut lenders = [lender(3, 24), lender(4, 24), lender(5, 16)];
+        let mut lent = vec![Vec::new(); 3];
+        let pages = [(0, 22), (1, 21), (0, 20), (1, 23)];
+        let firsts = |lenders: &[Lender]| lenders.iter().map(|l| l.first).collect::<Vec<_>>();
+        let mut asked = Vec::new();
+        let refused = borrow_tails(&mut lenders, &mut lent, &pages, |layer, first| {
+            asked.push((layer, first));
+            if layer == 4 {
+                return Err(GpuError::state("lend", "a boundary before the loan"));
+            }
+            Ok(vec![(first, 7)])
+        });
+        assert!(matches!(refused, Err(GpuError::State { what: "lend", .. })));
+        assert_eq!(asked, [(3, 20), (4, 21)]);
+        assert_eq!(firsts(&lenders), [24, 24, 16]);
+        assert!(lent.iter().all(Vec::is_empty), "{lent:?}");
+
+        borrow_tails(&mut lenders, &mut lent, &pages, |_, first| {
+            Ok(vec![(first, 7)])
+        })
+        .expect("every lender lends");
+        assert_eq!(firsts(&lenders), [20, 21, 16]);
+        assert_eq!(lent, [vec![(20, 7)], vec![(21, 7)], vec![(16, 7)]]);
+    }
+}

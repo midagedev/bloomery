@@ -814,6 +814,14 @@ impl LayerKind {
     pub fn compressed(&self) -> bool {
         self.stream.is_some() || self.dense.is_some()
     }
+
+    /// Nothing a sub-block of a prompt batch reads here was written by a chunk
+    /// before it in the sub-block — no compressor, no indexer — so a bulk load
+    /// attends the sub-block in one launch.
+    #[must_use]
+    pub fn one_launch(&self) -> bool {
+        self.compressor.is_none() && !self.indexer
+    }
 }
 
 impl Hparams {

@@ -4830,6 +4830,51 @@ impl SwapMachine {
         Ok(backed)
     }
 
+    /// What layer `layer`'s slots from `first` on hold, for a prompt call that borrows their
+    /// memory inside the open pass and copies the same experts back after it
+    /// ([`crate::host::bulk::Loan`]): each slot with an expert live in it or on its way into it,
+    /// slots ascending. `stream`, the engine stream, waits for the copies on their way, so the
+    /// borrower's first write follows them. The machine keeps its books: the slots hold these
+    /// experts again before its next boundary, call or reset. Refused by name: no pass open, a
+    /// prompt call or a reset that still moves slots of the layer, a layer outside the map.
+    pub fn lend_tail(
+        &self,
+        stream: &CudaStream,
+        layer: usize,
+        first: u32,
+    ) -> Result<Vec<(u32, u32)>, GpuError> {
+        const WHAT: &str = "SwapMachine::lend_tail";
+        self.refuse_if_broken(WHAT)?;
+        self.refuse_in_call(WHAT)?;
+        self.refuse_if_ahead(WHAT)?;
+        self.rule_layer(layer, WHAT)?;
+        if !self.pass_open() {
+            return Err(GpuError::state(WHAT, "a boundary before the loan"));
+        }
+        let row = self
+            .ledger
+            .row(layer)
+            .ok_or_else(|| GpuError::state(WHAT, "the layer's slots in the ledger"))?;
+        let mut out = Vec::new();
+        for (s, state) in (0u32..).zip(row).skip(first as usize) {
+            match *state {
+                SlotState::Live(e) => out.push((s, e)),
+                SlotState::Filling { e, event, .. } => {
+                    stream.wait(&self.events[event])?;
+                    out.push((s, e));
+                }
+                SlotState::Spare | SlotState::Withdrawn => {}
+                SlotState::Reserved(_) | SlotState::Landing { .. } => {
+                    return Err(GpuError::protocol(
+                        WHAT,
+                        format!("layer {layer} slot {s} is {state:?} with no call open"),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Open a prompt call on the engine stream `stream`, inside the pass the
     /// last boundary opened: the rule makes no plan and every boundary, end
     /// of pass and reset is refused until [`SwapMachine::end_call`]; the

@@ -724,6 +724,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .with_kv_default(&levers, kv_default)
         .with_kv_host_page(kv_page)
         .with_comp_kv(a.comp_kv);
+    cfg.state_room(&mut inputs);
     // A V4.1 model file is served with DeepSeek's official V4.1 prompt
     // encoding, which spells V4.1's tags, unless the client gave a template
     // of its own. A V4 file, and any file with a client template, keeps the
@@ -926,6 +927,22 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .with_kv_host_page(kv_page)
         .with_host_reading(inputs.room.clone())
         .with_comp_kv(a.comp_kv);
+    // The plans above count a bulk pass's room by the residency word before it was resolved
+    // against them; the load plans by the resolved one.
+    let lent = cfg.body.residency != Residency::Off;
+    if cfg.body.bulk > 0 && lent != inputs.prompt_bulk_lent {
+        return Err(format!(
+            "BLOOMERY_PREFILL_BULK: the plan printed counts the pass's room as {}, and the load's \
+             residency is {:?}: set BLOOMERY_RESIDENCY to the word meant",
+            if inputs.prompt_bulk_lent {
+                "lent by the experts' slots"
+            } else {
+                "its own"
+            },
+            cfg.body.residency
+        )
+        .into());
+    }
     let giveback = match a.cache.giveback() {
         serve::cachepolicy::Giveback::Off => bloomery_gpu::KvGiveback::Off,
         serve::cachepolicy::Giveback::Reset => {
@@ -1520,6 +1537,9 @@ impl V41 {
             b.seq_shadow_bytes(),
             s.model().resident_bytes()
         );
+        if let Some(line) = b.bulk_line() {
+            eprintln!("{line}");
+        }
         Ok(V41 {
             s,
             ctx: a.ctx,
@@ -1556,6 +1576,15 @@ impl V41 {
     /// the draft over feeds it before its first proposal.
     fn window(&self) -> usize {
         self.draft.window()
+    }
+
+    /// How the prompt call since the last one ran under `BLOOMERY_PREFILL_BULK`, on stderr:
+    /// in bulk, or in the default groups and why. Nothing without the lever.
+    fn print_bulk(&mut self) -> Result<(), GateError> {
+        if let Some(st) = self.s.model_mut().body_parts(WHAT)?.2.take_bulk_stats() {
+            eprintln!("bulk prompt pass: {}", st.loans);
+        }
+        Ok(())
     }
 
     /// The `residency pass` records of the boundaries the last call made and the `host yield`
@@ -1600,6 +1629,7 @@ impl Seat for V41 {
         let next = self.draft.prefill(&mut self.s, ids, |s| {
             call_token(end, s.prompt_call(ids, end)?)
         })?;
+        self.print_bulk()?;
         self.print_passes()?;
         Ok(next)
     }
@@ -1634,6 +1664,7 @@ impl Seat for V41 {
             // Each span borrows its own ranges of the call's one pair of buffers.
             encoded.prompt(s, ids, ds41_media::spans)
         })?;
+        self.print_bulk()?;
         self.print_passes()?;
         Ok(next)
     }
