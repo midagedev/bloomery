@@ -47,9 +47,28 @@ pub use registry::{
     LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
     MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
     PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP,
-    PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, QWEN3_KV, QWEN38_EXPERTS, R8, RESIDENCY, ROUTE_TRACE,
-    SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
+    PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, QWEN3_KV, QWEN38_EXPERTS, QWEN38_NARROW, R8,
+    RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES,
+    WARM_PROFILE, WORD_OPS,
 };
+
+/// The trunk (layers, hidden width) whose DFlash 2 loads take the BF16 arm with
+/// `BLOOMERY_QWEN38_NARROW` unset: Qwen4-35B-A3B's. No other load of it does.
+pub const QWEN38_NARROW_MEASURED: (usize, usize) = (40, 2048);
+
+/// Whether a qwen4exp load runs `BLOOMERY_QWEN38_NARROW`'s BF16 arm with the
+/// lever unset: where a GGUF of `trunk` (layers, hidden width)
+/// [`QWEN38_NARROW_MEASURED`] drafts by a DFlash 2 file (`dflash2`). A verify
+/// reads each weight once for all its rows there, where the gemvs read it once
+/// a row, so the gain grows with the rows: +24 % on DFlash 2's windows of
+/// eight, +7 % on the MTP layer's of four (RTX 5090, 7,230 greedy ids). The arm
+/// rounds its operands to BF16, a cost the smaller gain does not carry: an MTP
+/// load stays on the gemvs. So does a plain load, whose one-row step is the
+/// shorter there, and one whose lookup steps wherever it finds no window.
+#[must_use]
+pub fn qwen38_narrow_unset(trunk: (usize, usize), dflash2: bool) -> bool {
+    dflash2 && trunk == QWEN38_NARROW_MEASURED
+}
 
 #[cfg(test)]
 mod tests;
@@ -1814,6 +1833,23 @@ impl Levers {
     #[must_use]
     pub fn qwen38_experts_set(&self) -> Option<&'static str> {
         self.word(QWEN38_EXPERTS)
+    }
+
+    /// `BLOOMERY_QWEN38_NARROW` as set; `None` unset, which another family's
+    /// file reads as nothing to refuse.
+    #[must_use]
+    pub fn qwen38_narrow_set(&self) -> Option<&'static str> {
+        self.word(QWEN38_NARROW)
+    }
+
+    /// `BLOOMERY_QWEN38_NARROW`: whether a qwen4exp load's short walks run
+    /// their Q8_0 products (the dense sites, a rank-256 mix and the router
+    /// behind it) over BF16 rows on the tensor cores (`bf16`) or as f32 gemvs
+    /// (`f32`); unset, [`qwen38_narrow_unset`]'s answer.
+    #[must_use]
+    pub fn qwen38_narrow_bf16(&self, trunk: (usize, usize), dflash2: bool) -> bool {
+        self.word(QWEN38_NARROW)
+            .map_or_else(|| qwen38_narrow_unset(trunk, dflash2), |w| w == "bf16")
     }
 
     /// `BLOOMERY_QWEN3_KV` as set: the K/V planes' format, `f16` or `q8_0`;

@@ -1,0 +1,15 @@
+# q4land2: the few-row forms of this branch (the mix, the dense sites and the router of a verify on BF16 tensor cores, the draft's own dense rows
+# there too, the load rule that keeps a load without a draft on the f32 gemvs) against main after the tap change (ef66b8870), default levers in both.
+# From the paired rounds of 2026-12-22 on an earlier build of the branch (struct cut at 2,000 ids, card seen empty at the ends only): DFlash 2
+# 428.5/958.3/337.6 conv/struct/prose, MTP 440.2/623.8/354.7. The base build read 366.7/687.7/314.5 and 401.8/568.4/346.0 on a checked card, struct
+# at 7,230 ids as here. A verify of eight rows was 10.5 ms of kernels, 6.15 of them in the Q8_0 products, the mix and the router these forms move.
+kind: ab
+question: what do the few-row forms give a drafting load under default levers, on a card checked for the whole lease?
+term: DFlash 2 tok/s at struct.ids (98 ids of prompt, 7,230 generated, temperature 0), branch over base, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 3
+predict: 28..42
+condition: one lease; arms base and branch of DFlash 2 and of MTP, and the branch's plain load, each its own server; TIMING_GPU names the card; the first repetition of a server is cold and left out
+decide-in: hand landing 2 over with this table, and name the draft default by it
+decide-below: the earlier rounds were flattered by an unchecked card or by the shorter text: trace a verify at depth 7,000 before the hand-over
+decide-above: hand it over the same way, and say in the report which term the derivation left out

@@ -72,6 +72,7 @@ pub mod hc_f32;
 pub mod hc_f32_pieces;
 pub mod hc_gated;
 pub mod hc_ident;
+pub mod hc_narrow;
 pub mod hca;
 pub mod head;
 pub mod host;

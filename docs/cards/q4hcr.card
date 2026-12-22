@@ -1,0 +1,15 @@
+# q4hcr: the rest of Qwen4-35B-A3B's short-walk products on the BF16 tensor cores: the hyper-connection mix (`hc_narrow`), the gated router
+# over the mix's own pairs (`qwen35moe_router_pairs`), and the DFlash-2 draft's 8-row block, context rows and fc (`q8_0_w8a16` from two rows).
+# After q4narrow a struct round is 9.25 ms. The mixes are 80 x 18.5 us in the traced verify, ~8 us after (-0.84 ms); the router 40 x 14.4,
+# ~6 after (-0.33); the draft's Q8_0 products 667 + 178 us, ~350 after (-0.45); 80 packing launches go (-0.08). All of it [derived]:
+# 9.25 -> 7.55 ms, 954 tok/s at 7.2 ids a round. q4narrow's products gave 65 % of their derived time, so the band reaches down to that.
+kind: baseline
+question: how much of a verify are the mixes', the router's and the draft's one-warp row walks?
+term: tok/s @ struct.ids, temperature 0, BLOOMERY_DRAFT=dspark, UD-Q4_K_XL, second of two repetitions, RTX 5090 600 W
+unit: tok/s
+predict: 870..980
+condition: one lease, one binary, no other compute process on the card; the first repetition of a server is cold and left out
+reason: each mix and router walks a row on one warp, so an 8-row launch waits on latency, not bytes
+decide-in: keep all three, run the family's gates, then the prompt's recurrence
+decide-below: trace the verify and the draft graph and read which launch did not fall
+decide-above: keep all three and re-derive the round's floor from the new trace

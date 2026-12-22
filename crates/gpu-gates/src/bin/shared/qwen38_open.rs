@@ -208,9 +208,26 @@ impl Planned38<'_> {
     /// The load: the same plan made again over the same inputs and machine (deterministic), the
     /// body opened by it and its steps captured as graphs.
     pub fn open(self) -> Result<Opened38, GateError> {
+        self.load(false)
+    }
+
+    /// [`Planned38::open`] as a server that drafts by a DFlash 2 file opens it: the records and
+    /// the step port hold a window of eight rows (`Body38::open_placed_dspark`), where
+    /// [`Planned38::open`]'s hold a verify of four.
+    pub fn open_dflash2(self) -> Result<Opened38, GateError> {
+        self.load(true)
+    }
+
+    fn load(self, dflash2: bool) -> Result<Opened38, GateError> {
         let a = self.args;
         let plan = a.plan_of(&self.inputs, &self.machine)?;
-        let mut model = Body38::open_placed_residency(
+        let hosted = bloomery_levers::ChurnHosting::Hosted;
+        let open = if dflash2 {
+            Body38::open_placed_dspark
+        } else {
+            Body38::open_placed_elastic
+        };
+        let mut model = open(
             self.file,
             &plan,
             &self.inputs,
@@ -218,8 +235,9 @@ impl Planned38<'_> {
             a.host,
             a.ub,
             a.residency,
-            bloomery_levers::ChurnHosting::Hosted,
+            hosted,
             a.slots,
+            false,
         )?;
         model.set_mode(StepMode::Graph);
         Ok(Opened38 {

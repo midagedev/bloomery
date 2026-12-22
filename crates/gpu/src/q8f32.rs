@@ -952,7 +952,7 @@ const _: () = assert!(Q8_STEP_UNROLL == 4);
 /// ([`Q8_0Bytes`]) and MXFP8 ([`Mxfp8Bytes`]).
 pub(crate) trait ByteBlocks {
     /// One element of the scale plane.
-    type Scale: Copy;
+    type Scale: Copy + Default;
 
     /// The value of the byte in the low eight bits of `q`, exact in f32.
     fn value(q: u32) -> f32;
@@ -2158,6 +2158,128 @@ unsafe fn blocks_gemv_sel_body<F: ByteBlocks>(
 
 // -------------------------------------------------------------- kernels
 
+/// Decode two signed `i8` bytes from halfword `h` (`0` = bytes 0..1, `1` = bytes 2..3)
+/// of `word` directly to BF16x2 scaled by `scale_bf` with zero `i2f`/`cvt` ops:
+/// `(128 + lo) + (-128 if >=0 else -256)` is bit-exact for all 256 `i8` values `-128..=127`.
+#[inline(always)]
+fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
+    let p = prmt(word, 0, 0x4140 + 0x0202 * h);
+    let v = fma_bf16x2(
+        (p & 0x007f_007f) | 0x4300_4300,
+        0x3f80_3f80,
+        (p & 0x0080_0080) | 0xc300_c300,
+    );
+    fma_bf16x2(v, scale_bf, 0x8000_8000)
+}
+
+/// One warp's walk of a Q8_0 by BF16 product on the tensor cores: sixteen rows, the lane's two
+/// `ra` (of its row group `lane >> 2`) and `rb` (eight rows on), against the lane's activation
+/// column `c0` and, with `TWO`, `c1`, over the 128-value steps `s0, s0 + ds, ..` below `end` of
+/// the row's `n_blk / 4`. In a step the lane reads 16 of a row's code bytes at once (`t = lane & 3` its
+/// quarter of a 64-byte half) and the 16 activations over them, so the walk's sums are the
+/// tensor core's: `[ra·c(2t), ra·c(2t + 1), rb·c(2t), rb·c(2t + 1)]` of its columns' eight.
+/// `LOOK` steps' loads are issued before the first of their products, so the warp waits for
+/// memory once `LOOK` steps; the products' order, and so the sums' bits, do not depend on it.
+///
+/// # Safety
+/// Every lane of the warp calls it with its own `(ra, rb)`, `(c0, c1)` and `t`: `ra`, `rb` rows
+/// of the planes of `n_blk` (a multiple of 4) blocks a row, `c0`, `c1` columns of `xv`'s
+/// `4 * n_blk` vectors each, `t < 4`, `end <= n_blk / 4`, `ds > 0`.
+#[inline(always)]
+// PIN(2026-10-27): retain indexed ranges because CUDA unrolling needs range loops.
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
+pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
+    (qv, d, xv): (&[U32x4], &[u16], &[U32x4]),
+    (ra, rb): (usize, usize),
+    (c0, c1): (usize, usize),
+    (n_blk, t): (usize, usize),
+    (s0, end, ds): (usize, usize, usize),
+) -> ([f32; 4], [f32; 4]) {
+    let col_vecs = 4 * n_blk;
+    let (mut acc0, mut acc1) = ([0.0f32; 4], [0.0f32; 4]);
+    let mut s = s0;
+    while s < end {
+        // The held steps' scales, code vectors and activation vectors, a step's two halves
+        // each; a step past the row's last re-reads the first and multiplies nothing.
+        let (mut da, mut db) = ([0u16; LOOK], [0u16; LOOK]);
+        let (mut va, mut vb) = ([[[0u32; 4]; 2]; LOOK], [[[0u32; 4]; 2]; LOOK]);
+        let (mut x0, mut x1) = ([[[0u32; 4]; 4]; LOOK], [[[0u32; 4]; 4]; LOOK]);
+        for j in 0..LOOK {
+            thread::__unroll_config::<0>();
+            let sj = s + j * ds;
+            let b = 4 * (if sj < end { sj } else { s }) + t;
+            let (ia, ib) = (ra * n_blk + b, rb * n_blk + b);
+            // SAFETY: ra, rb are rows of the planes and b < n_blk (this fn's contract).
+            unsafe {
+                da[j] = *d.get_unchecked(ia);
+                db[j] = *d.get_unchecked(ib);
+            }
+            for h in 0..2 {
+                thread::__unroll_config::<0>();
+                // SAFETY: 2*ia + h, 2*ib + h < 2 * rows * n_blk vectors of codes.
+                unsafe {
+                    va[j][h] = qv.get_unchecked(2 * ia + h).0;
+                    vb[j][h] = qv.get_unchecked(2 * ib + h).0;
+                }
+            }
+            for h in 0..4 {
+                thread::__unroll_config::<0>();
+                // SAFETY: c0, c1 are columns of xv and 4*b + h < 4*n_blk = col_vecs.
+                unsafe {
+                    x0[j][h] = xv.get_unchecked(c0 * col_vecs + 4 * b + h).0;
+                    if TWO {
+                        x1[j][h] = xv.get_unchecked(c1 * col_vecs + 4 * b + h).0;
+                    }
+                }
+            }
+        }
+        for j in 0..LOOK {
+            thread::__unroll_config::<0>();
+            if j == 0 || s + j * ds < end {
+                let (da, db) = (half_bits_to_f32(da[j]), half_bits_to_f32(db[j]));
+                let sa = cvt_bf16x2_f32(da, da);
+                let sb = cvt_bf16x2_f32(db, db);
+                macro_rules! prod {
+                    ($h:literal, $j:literal) => {{
+                        const LO_W: usize = $j / 2;
+                        const HI_W: usize = 2 + $j / 2;
+                        const H: u32 = $j % 2;
+                        let a = [
+                            q8_pair_bf16(va[j][$h][LO_W], H, sa),
+                            q8_pair_bf16(vb[j][$h][LO_W], H, sb),
+                            q8_pair_bf16(va[j][$h][HI_W], H, sa),
+                            q8_pair_bf16(vb[j][$h][HI_W], H, sb),
+                        ];
+                        let x = [x0[j][2 * $h][$j], x0[j][2 * $h + 1][$j]];
+                        // SAFETY: every lane of the warp executes this MMA with its matched
+                        // weight and activation fragments.
+                        acc0 = unsafe { mma_m16n8k16_f32_bf16(acc0, a, x) };
+                        if TWO {
+                            let x = [x1[j][2 * $h][$j], x1[j][2 * $h + 1][$j]];
+                            // SAFETY: every lane of the warp executes the second column
+                            // tile's MMA with its matched fragments.
+                            acc1 = unsafe { mma_m16n8k16_f32_bf16(acc1, a, x) };
+                        }
+                    }};
+                }
+                prod!(0, 0);
+                prod!(0, 1);
+                prod!(0, 2);
+                prod!(0, 3);
+                prod!(1, 0);
+                prod!(1, 1);
+                prod!(1, 2);
+                prod!(1, 3);
+            }
+        }
+        s += LOOK * ds;
+    }
+    (acc0, acc1)
+}
+
 #[cuda_module]
 mod q8f32_kernels {
     use super::*;
@@ -2731,20 +2853,6 @@ mod q8f32_kernels {
         }
     }
 
-    /// Decode two signed `i8` bytes from halfword `h` (`0` = bytes 0..1, `1` = bytes 2..3)
-    /// of `word` directly to BF16x2 scaled by `scale_bf` with zero `i2f`/`cvt` ops:
-    /// `(128 + lo) + (-128 if >=0 else -256)` is bit-exact for all 256 `i8` values `-128..=127`.
-    #[inline(always)]
-    fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
-        let p = prmt(word, 0, 0x4140 + 0x0202 * h);
-        let v = fma_bf16x2(
-            (p & 0x007f_007f) | 0x4300_4300,
-            0x3f80_3f80,
-            (p & 0x0080_0080) | 0xc300_c300,
-        );
-        fma_bf16x2(v, scale_bf, 0x8000_8000)
-    }
-
     /// Q8_0 weights against `m` (`1..=16`) pre-packed BF16 activation columns `xb`
     /// (`k` a multiple of 128) on the BF16 tensor cores, token-major (`y[c * n_rows + r]`):
     /// 16 rows per 256-thread block, 8 warps split along K, coalesced `U32x4` loads across
@@ -2792,91 +2900,22 @@ mod q8f32_kernels {
         let tid = thread::threadIdx_x() as usize;
         let (w, lane) = (tid / 32, tid % 32);
         let (g, t) = (lane >> 2, lane & 3);
-        let steps = n_blk / 4;
-        let col_vecs = 4 * n_blk;
         let tiles = if m > 8 { 2 } else { 1 };
         let (ra, rb) = (row0 + g, row0 + g + 8);
         let ra = if ra < n_rows { ra } else { row0 };
         let rb = if rb < n_rows { rb } else { row0 };
         let (c0, c1) = (if g < m { g } else { 0 }, if g + 8 < m { g + 8 } else { 0 });
-        let (mut acc0, mut acc1) = ([0.0f32; 4], [0.0f32; 4]);
 
-        macro_rules! walk {
-            ($two:literal) => {{
-                let mut s = w;
-                while s < steps {
-                    let b = 4 * s + t;
-                    let (ia, ib) = (ra * n_blk + b, rb * n_blk + b);
-                    // SAFETY: ra, rb < n_rows and b < n_blk (n_blk a multiple of 4 checked by
-                    // host), so ia, ib < n_rows * n_blk <= d.len() by the launch contract.
-                    let (da, db) = unsafe {
-                        (
-                            half_bits_to_f32(*d.get_unchecked(ia)),
-                            half_bits_to_f32(*d.get_unchecked(ib)),
-                        )
-                    };
-                    let sa = cvt_bf16x2_f32(da, da);
-                    let sb = cvt_bf16x2_f32(db, db);
-                    macro_rules! half {
-                        ($h:literal) => {{
-                            // SAFETY: 2*ia + h, 2*ib + h < 2 * n_rows * n_blk <= qv.len() by the
-                            // launch contract.
-                            let (va, vb) = unsafe {
-                                (
-                                    qv.get_unchecked(2 * ia + $h).0,
-                                    qv.get_unchecked(2 * ib + $h).0,
-                                )
-                            };
-                            let column = |c: usize| {
-                                let at = c * col_vecs + 4 * b + 2 * $h;
-                                // SAFETY: c < m and 4*b + 2*h + 1 < 4*n_blk = col_vecs <= xv.len()
-                                // by the launch contract.
-                                unsafe { [xv.get_unchecked(at).0, xv.get_unchecked(at + 1).0] }
-                            };
-                            let x0 = column(c0);
-                            let x1 = if $two { column(c1) } else { x0 };
-                            macro_rules! prod {
-                                ($j:literal) => {{
-                                    const LO_W: usize = $j / 2;
-                                    const HI_W: usize = 2 + $j / 2;
-                                    const H: u32 = $j % 2;
-                                    let a = [
-                                        q8_pair_bf16(va[LO_W], H, sa),
-                                        q8_pair_bf16(vb[LO_W], H, sb),
-                                        q8_pair_bf16(va[HI_W], H, sa),
-                                        q8_pair_bf16(vb[HI_W], H, sb),
-                                    ];
-                                    // SAFETY: every lane of the warp executes this MMA with its
-                                    // matched weight and activation fragments.
-                                    acc0 = unsafe {
-                                        mma_m16n8k16_f32_bf16(acc0, a, [x0[0][$j], x0[1][$j]])
-                                    };
-                                    if $two {
-                                        // SAFETY: every lane of the warp executes the second
-                                        // column tile's MMA with its matched fragments.
-                                        acc1 = unsafe {
-                                            mma_m16n8k16_f32_bf16(acc1, a, [x1[0][$j], x1[1][$j]])
-                                        };
-                                    }
-                                }};
-                            }
-                            prod!(0);
-                            prod!(1);
-                            prod!(2);
-                            prod!(3);
-                        }};
-                    }
-                    half!(0);
-                    half!(1);
-                    s += 8;
-                }
-            }};
-        }
-        if tiles > 1 {
-            walk!(true);
-        } else {
-            walk!(false);
-        }
+        // SAFETY: ra, rb < n_rows, c0, c1 < m and the launch contract's lengths are the walk's;
+        // every lane of the warp calls it.
+        let (acc0, acc1) = unsafe {
+            let (planes, at) = ((qv, d, xv), (n_blk, t));
+            if tiles > 1 {
+                w8a16_walk::<true, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+            } else {
+                w8a16_walk::<false, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+            }
+        };
         // SAFETY: PART holds W8_PART = 2048 floats; warp w, tile nt, lane and value index a
         // distinct slot, one writer each.
         unsafe {

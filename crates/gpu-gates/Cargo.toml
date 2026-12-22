@@ -852,6 +852,10 @@ name = "gate_qwen4exp_iqleg"
 required-features = ["gpu"]
 
 [[bin]]
+name = "gate_qwen4exp_narrow"
+required-features = ["gpu"]
+
+[[bin]]
 name = "gate_qwen4exp_nvfp4"
 required-features = ["gpu"]
 

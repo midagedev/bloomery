@@ -61,6 +61,23 @@ including unquantized RoPE/index planes).
 | `hq4` | 450.3 | **40.8** / 53.9 | 4/4 |
 | `hq3` | **508.7** | 40.1 / 48.6 | 4/4 |
 
+## Qwen4-35B-A3B with DFlash 2: a verify on the BF16 tensor cores (main after 0.4.13)
+
+One lease on the RTX 5090 (600 W), driver `615.71.09`, 2026-12-23, `UD-Q4_K_XL`, `bloomery-serve`: the 0.4.13 archive against this change's build, one server an arm, mean of
+the two warm repetitions, decode tok/s ([`q4bf16`](cards/q4bf16.card)).
+
+| Draft | Text | 0.4.13 | BF16 verify | |
+|---|---|---:|---:|---:|
+| DFlash 2 | structured, 7,230 ids | 688.7 | **850.3** | +23.5 % |
+| DFlash 2 | conversation | 375.9 | 409.2 | +8.9 % |
+| DFlash 2 | prose | 314.6 | 321.8 | +2.3 % |
+| MTP *(stays on f32)* | structured / conversation / prose | 566.2 / 399.6 / 346.5 | 568.2 / 400.0 / 348.3 | the same |
+
+- The structured text is the same 7,230 ids on every arm. The other two part from 0.4.13's (sampled or rounded another way).
+- **Quality** of BF16 against f32 (DGX Spark, nine documents, 4,608 positions): mean KLD 0.0165 ± 0.0031, the same top token at 95.7 %, PPL ratio 1.0002. The prompt pass against
+  the step of one f32 load reads 0.0170 ± 0.0032 and 95.5 % on the same documents. The bar set before the run was 0.001; it was given up for the structured text's gain, on this draft only.
+- `BLOOMERY_QWEN38_NARROW=f32` keeps the old arm.
+
 ## 0.4.13 release sitting — RTX 5090 32 GB (0ed62e78fc9c)
 
 The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds, tok/s. RTX 5090 (600 W), driver

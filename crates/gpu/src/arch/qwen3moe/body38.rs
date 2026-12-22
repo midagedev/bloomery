@@ -122,6 +122,7 @@ use super::mtp38::{
     CHAIN_PAIRS, DraftRows38, DraftSeq38, Mtp38, MtpCtx, MtpKey, MtpTaps, StoreBlock, Target38,
     TargetRows, check_target_rows,
 };
+use super::narrow_tap::{NarrowSite, NarrowTaps38};
 use super::plan::beta_alpha;
 use super::plan38::{self, GDN, Geo38, Kind38, Layer38, Shape38, geo, router};
 use super::program38::{
@@ -204,6 +205,7 @@ use runtime::mtp::Backed;
 use runtime::prompt::{CallEnd, call_units, chunks, fold_units, heat_call};
 use runtime::seqstate::{Kept, Price, Take};
 use runtime::swaprule::KeptRows;
+use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1480,6 +1482,8 @@ pub struct Body38 {
     wr: WideRecord,
     wide_hsum: DeviceBuffer<f32>,
     wide: Wide38,
+    /// The ubatch walk's dense sites by weight type and tile ([`WideForms::tiles`]).
+    prompt_tiles: String,
     /// The ubatch walk's timing, when a caller armed it
     /// ([`GpuModel::set_prompt38_stats`]); unarmed, the walk records and
     /// waits for nothing.
@@ -2366,6 +2370,7 @@ impl Body38 {
         })?;
         let wide_forms = WideForms::of(gpu, w, &plans, forms > 0)?;
         let mut wide = Wide38::new(stream, g, ub, route_run, &card, tier.is_some(), &wide_forms)?;
+        let prompt_tiles = wide_forms.tiles(gpu, w, &plans);
         let wide_bytes = (wa.bytes() + wr.bytes() + wide_hsum.num_bytes() + wide.bytes()) as u64;
         let counted = counted + forms;
         if wide_bytes > counted {
@@ -2501,8 +2506,7 @@ impl Body38 {
             })
             .transpose()?;
         // The head's launches in a captured walk, from the head's own rule
-        // for the `output` it reads; a type no head entry reads is refused by
-        // name.
+        // for the `output` it reads.
         let head = HeadLaunches::of(w)?;
         let recovery = recovery_table(stream, g, &stores, verify_rows)?;
         let mut body = Body38 {
@@ -2532,6 +2536,7 @@ impl Body38 {
             wr,
             wide_hsum,
             wide,
+            prompt_tiles,
             wide_timing: None,
             stream: PromptStream::default(),
             card_leg,
@@ -2599,6 +2604,12 @@ impl Body38 {
         Ok(body)
     }
 
+    /// The prompt's dense sites by weight type and tile, counted, for the load's line.
+    #[must_use]
+    pub fn prompt_tiles(&self) -> &str {
+        &self.prompt_tiles
+    }
+
     /// Every layer's mixer, in order.
     #[must_use]
     pub fn kinds(&self) -> Vec<LayerKind38> {
@@ -2640,8 +2651,13 @@ impl Body38 {
             .as_ref()
             .map_or((0, 0), |d| (d.layers().len(), d.copies()));
         (
-            step_launches(&self.plans, &self.card, self.tier.as_ref(), self.head)
-                + sites * PLE_ARRIVAL_NODES
+            step_launches(
+                &self.plans,
+                &self.card,
+                self.tier.as_ref(),
+                self.head,
+                self.s.packed.on,
+            ) + sites * PLE_ARRIVAL_NODES
                 + dt,
             STEP_MEMOPS * served + sites,
             sites + dt_copies,
@@ -3334,6 +3350,15 @@ impl Body38 {
         Ok(out)
     }
 
+    /// The narrow launches of the last step. Blocking; refused when the taps
+    /// are not armed, or when a site has not run since.
+    pub fn narrow_taps(&self, gpu: &Gpu) -> Result<Vec<NarrowSite>, GpuError> {
+        let taps = self.s.packed.tap.as_ref();
+        taps.ok_or(GpuError::state(WHAT, "armed narrow taps (set_narrow_taps)"))?
+            .borrow()
+            .read(gpu)
+    }
+
     /// Every layer's router after the last step: its routed experts'
     /// logits and its routed ids, in slot order. Blocking;
     /// refused when the taps are not armed.
@@ -3489,8 +3514,14 @@ impl Body38 {
     pub fn verify_launches(&self, m: usize) -> usize {
         let sites = self.plans.iter().filter(|p| p.ple.is_some()).count();
         let dt = self.draft_taps.as_ref().map_or(0, |d| d.layers().len());
-        verify_launches(&self.plans, &self.card, self.tier.as_ref(), m, self.head)
-            + sites * PLE_ARRIVAL_NODES
+        verify_launches(
+            &self.plans,
+            &self.card,
+            self.tier.as_ref(),
+            m,
+            self.head,
+            self.a.packed.on,
+        ) + sites * PLE_ARRIVAL_NODES
             + dt
     }
 
@@ -4744,6 +4775,12 @@ impl Body38 {
             return Err(GpuError::shape(
                 WHAT,
                 format!("{n} positions from {pos}, in stores of {}", self.ctx),
+            ));
+        }
+        if n > 1 && self.s.packed.tap.is_some() {
+            return Err(GpuError::state(
+                WHAT,
+                "narrow taps off (they hold a step's one row)",
             ));
         }
         Ok(())
@@ -6082,6 +6119,51 @@ impl GpuModel<Body38> {
             body.tap_point = point;
         }
         Ok(point)
+    }
+
+    /// Whether the walks of one to [`PASS_ROWS`] rows — the step, the verify,
+    /// the eager pass — run their Q8_0 products on the BF16 tensor cores over
+    /// packed rows in place of the f32 gemvs, from the next walk on: the dense
+    /// sites (`site::narrow_on`) on any file, and where the hyper-connection
+    /// matrices are Q8_0 of rank 256 the mix too (`hc_narrow`), whose pairs
+    /// its block's sites and the router (`router::enqueue_pairs`) then read
+    /// without a packing. Every walk takes the same arm, so a verify's rows
+    /// stay bit for bit the steps'. Captured graphs are dropped first and
+    /// recaptured. The prompt's ubatches are not these walks.
+    pub fn set_narrow(&mut self, on: bool) -> Result<(), GpuError> {
+        const WHAT_N: &str = "qwen4exp::set_narrow";
+        if self.body(WHAT_N)?.a.packed.on == on {
+            return Ok(());
+        }
+        self.drop_captures();
+        let (_, _, body) = self.body_parts(WHAT_N)?;
+        (body.s.packed.on, body.a.packed.on) = (on, on);
+        if !on {
+            body.s.packed.tap = None;
+        }
+        Ok(())
+    }
+
+    /// Arm (or disarm) the record of the narrow arm's launches: each step
+    /// copies what every narrow dense site read and wrote into it, which
+    /// [`Body38::narrow_taps`] reads back.
+    /// Refused with the arm off. While armed, a walk of more than one row is
+    /// refused by name. Captured graphs are dropped first, as
+    /// [`GpuModel::set_layer_taps`]. Load-time allocation.
+    pub fn set_narrow_taps(&mut self, on: bool) -> Result<(), GpuError> {
+        const WHAT_N: &str = "qwen4exp::set_narrow_taps";
+        if on && !self.body(WHAT_N)?.s.packed.on {
+            return Err(GpuError::state(WHAT_N, "the narrow arm on (set_narrow)"));
+        }
+        self.drop_captures();
+        let (gpu, w, body) = self.body_parts(WHAT_N)?;
+        body.s.packed.tap = if on {
+            let taps = NarrowTaps38::new(gpu.stream(), w, &body.plans)?;
+            Some(RefCell::new(taps))
+        } else {
+            None
+        };
+        Ok(())
     }
 
     /// Tap a row a position at `layers` (strictly rising, each below the
@@ -8496,8 +8578,14 @@ impl Body38 {
     pub fn slots_launches(&self, key: &[(usize, usize)]) -> usize {
         let rows = key.iter().map(|&(_, m)| m).sum();
         let stand_in = key.first().is_some_and(|&(slot, _)| stands_in(slot));
-        verify_launches(&self.plans, &self.card, self.tier.as_ref(), rows, self.head)
-            + key.len().saturating_sub(1) * seq_launches(&self.plans, self.kv_format())
+        verify_launches(
+            &self.plans,
+            &self.card,
+            self.tier.as_ref(),
+            rows,
+            self.head,
+            self.a.packed.on,
+        ) + key.len().saturating_sub(1) * seq_launches(&self.plans, self.kv_format())
             + key.iter().filter(|&&(slot, _)| slot != 0).count()
             - usize::from(stand_in)
     }

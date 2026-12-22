@@ -5783,6 +5783,135 @@ mod gate {
         Ok(ok)
     }
 
+    /// The dense arm's load rule (`bloomery_levers::qwen38_narrow_unset`) on servers with
+    /// `BLOOMERY_QWEN38_NARROW` unset, whatever the recipe exports. On the profile's file: one
+    /// that drafts nothing loads `f32` (`dense_unset_plain_is_f32`), one that drafts by MTP too
+    /// (`dense_unset_drafted_follows_the_rule`), and a third, the lever `bf16` and no draft,
+    /// `bf16` (`dense_lever_is_the_arm`), so the word is read from the load and not a constant;
+    /// each names the arm it loads in its plan (`dense arm=`). The rule answers `bf16` for a
+    /// DFlash 2 load of the measured trunk alone, which is [`dense_rule_at_the_trunk`]'s.
+    fn dense_rule(dir: &Path, levers: &bloomery_levers::Levers) -> Result<bool, GateError> {
+        let own = dir.join("dense-rule");
+        std::fs::create_dir_all(&own)?;
+        let err_log = own.join("server.err");
+        let arms = [
+            ("dense_unset_plain_is_f32", "off", None, "f32"),
+            ("dense_unset_drafted_follows_the_rule", "mtp", None, "f32"),
+            ("dense_lever_is_the_arm", "off", Some("bf16"), "bf16"),
+        ];
+        let mut ok = true;
+        for (name, draft, lever, want) in arms {
+            let mut cmd = Command::new(Served38::exe()?);
+            cmd.env(bloomery_levers::RESIDENCY, "off")
+                .env(bloomery_levers::DRAFT, draft)
+                .env_remove(bloomery_levers::MTP_WIDTH)
+                .env_remove(bloomery_levers::QWEN38_NARROW);
+            if let Some(w) = lever {
+                cmd.env(bloomery_levers::QWEN38_NARROW, w);
+            }
+            if draft == "mtp" {
+                drafted_card_budget(&mut cmd, levers, 1)?;
+            }
+            let mut served = Served38::spawn_with(&SERVER_ARGS, &own, &mut cmd)?;
+            let mut loaded = None;
+            for _ in 0..POLLS {
+                loaded = word_after(&err_log, "load dense=")?;
+                if loaded.is_some() || served.child.try_wait()?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let planned = word_after(&err_log, "dense arm=")?;
+            println!("dense-rule: {name}: load {loaded:?} plan {planned:?} (want {want:?})");
+            if served.child.try_wait()?.is_none() {
+                println!("dense-rule: the server stopped: {}", served.stop()?);
+            }
+            check(
+                &mut ok,
+                name,
+                loaded.as_deref() == Some(want) && planned == loaded,
+            );
+        }
+        ok &= dense_rule_at_the_trunk(&own)?;
+        Ok(ok)
+    }
+
+    /// The rule where it answers `bf16`: two servers stopped at `--plan` on the headers of
+    /// `tools/ref/synth-qwen4.py --shapes` (the measured trunk of 40 layers of 2,048 values with
+    /// an MTP layer in its file, and a DFlash 2 draft; no weights), the lever unset. The DFlash 2
+    /// one plans the BF16 arm (`dense_unset_dflash2_at_the_trunk_is_bf16`: red where the seat
+    /// leaves it off), the MTP one the f32 arm (`dense_unset_mtp_at_the_trunk_is_f32`: red where
+    /// the seat turns it on). Each line names the draft and the trunk, so a server that drafted
+    /// otherwise or opened another file is red too.
+    fn dense_rule_at_the_trunk(own: &Path) -> Result<bool, GateError> {
+        let shapes = own.join("shapes");
+        let made = Command::new("python3")
+            .args(["tools/ref/synth-qwen4.py", "--shapes"])
+            .arg(&shapes)
+            .status()
+            .map_err(|e| format!("spawn python3 tools/ref/synth-qwen4.py: {e}"))?;
+        if !made.success() {
+            return Err(format!("tools/ref/synth-qwen4.py --shapes: {made}").into());
+        }
+        let args: Vec<&str> = SERVER_ARGS.iter().copied().chain(["--plan"]).collect();
+        let mut ok = true;
+        for (name, word, draft, want) in [
+            (
+                "dense_unset_dflash2_at_the_trunk_is_bf16",
+                "dspark",
+                "dflash2",
+                "bf16",
+            ),
+            ("dense_unset_mtp_at_the_trunk_is_f32", "mtp", "mtp", "f32"),
+        ] {
+            let mut cmd = Command::new(Served38::exe()?);
+            // The headers are no fixture (they carry no fixture key), and no load follows.
+            cmd.env(tier::ENV, "real")
+                .env("BLOOMERY_REF_MODEL", shapes.join("qwen4-35b-shape.gguf"))
+                .env(bloomery_levers::RESIDENCY, "off")
+                .env(bloomery_levers::DRAFT, word)
+                .env_remove(bloomery_levers::CARD_BUDGET)
+                .env_remove(bloomery_levers::MTP_DRAFT)
+                .env_remove(bloomery_levers::MTP_HEAD_ROWS)
+                .env_remove(bloomery_levers::MTP_WIDTH)
+                .env_remove(bloomery_levers::QWEN38_NARROW);
+            if word == "dspark" {
+                cmd.env(
+                    refset::arch::draft::DSPARK_LEVER,
+                    shapes.join("dflash2-shape.gguf"),
+                );
+            }
+            let mut served = Served38::spawn_with(&args, own, &mut cmd)?;
+            let status = served.wait_exit()?;
+            if status.is_none() {
+                println!("dense-rule: the plan stopped: {}", served.stop()?);
+            }
+            let err_log = own.join("server.err");
+            let text = std::fs::read_to_string(&err_log)?;
+            let line = text.lines().find(|l| l.starts_with("dense arm="));
+            let want = format!("dense arm={want} draft={draft} trunk=40x2048");
+            println!("dense-rule: {name}: {status:?} {line:?} (want {want:?})");
+            if line.is_none() {
+                println!("dense-rule: the server said: {text}");
+            }
+            check(
+                &mut ok,
+                name,
+                status.is_some_and(|s| s.success()) && line == Some(want.as_str()),
+            );
+        }
+        std::fs::remove_dir_all(&shapes)?;
+        Ok(ok)
+    }
+
+    /// The word after `prefix` on the first line of `log` that starts with it.
+    fn word_after(log: &Path, prefix: &str) -> Result<Option<String>, GateError> {
+        Ok(std::fs::read_to_string(log)?
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .and_then(|l| l.split_whitespace().next().map(str::to_owned)))
+    }
+
     /// The NVMe tier's paged rule (the seat's module doc,
     /// `bloomery_levers::paged_columns`) on the gate plan at two rooms
     /// (`BLOOMERY_HOST_ROOM`, the split dial's default arena), each its bytes
@@ -6862,6 +6991,7 @@ mod gate {
         ok &= ctx(dir, levers)?;
         ok &= paged(dir, levers, prompt)?;
         ok &= draft_slot_share(dir)?;
+        ok &= dense_rule(dir, levers)?;
         ok &= residency_loads_the_word(dir)?;
         // The resident slots together (the module header): its own servers,
         // the first with the draft on, the second the seat's own defaults but

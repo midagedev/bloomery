@@ -1,0 +1,16 @@
+# q4dense: which loads of Qwen4-35B-A3B take the BF16 tensor-core arm for their short walks. On struct, one lease (q4norm, 2026-12-22): the plain
+# step 3.837 ms on the f32 gemvs and 3.908 ms on the BF16 arm (+71 us); DFlash 2 902 tok/s on the BF16 arm where the f32 gemvs gave 779 in an
+# earlier lease (q4look). One column costs the f32 gemv one weight read and no rounding of rows; eight columns cost it eight reads. So the arm
+# follows the rows a load's walks have, not the file: f32 for a load with no draft, BF16 for one whose draft verifies up to eight rows, and the
+# four-row MTP round is the case only a run decides.
+# DFlash 2 [derived]: 9.36 -> 8.08 ms a struct round = +16 %; conv and prose verify fewer rows a round (window policy), so +8..+16 %.
+kind: ab
+question: does the BF16 arm pay for DFlash 2 on sampled text as it does on struct, with the plain step on the f32 arm in the same lease?
+term: tok/s @ conv.ids at temperature 0.6, seed 1, 1,200 ids, BLOOMERY_DRAFT=dspark, BLOOMERY_QWEN38_NARROW=bf16 (this build named it _DENSE) against f32, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+predict: 8..16
+rounds: 3
+condition: one server binary, one lease, three paired rounds of plain f32, plain bf16, dflash2 f32 and dflash2 bf16 on conv, struct (2,000 ids) and prose; the card is empty at the start; the first request of a server is cold and left out
+decide-in: a load follows its draft: bf16 for DSpark and DFlash 2, f32 for the plain step; the lever stays the override
+decide-below: compare ms a round, not tok/s (the two arms' sampled texts may differ); keep bf16 for struct-like text only if the round is still shorter
+decide-above: as decide-in

@@ -15,6 +15,7 @@
 use super::plan::beta_alpha;
 use crate::card_slots::CardSlots;
 use crate::hc_gated::HcMatrix;
+use crate::hc_narrow::HcNarrowKernels;
 use crate::linear::{self, KHeadMap, LinearShape};
 use crate::route_softmax::RouterDims;
 use crate::site::{self as dense, SiteTy};
@@ -147,6 +148,9 @@ pub(super) struct HcSite {
     pub(super) down: String,
     pub(super) up: String,
     pub(super) inject: Option<String>,
+    /// Whether the narrow mix runs the site ([`HcNarrowKernels::serves`]): on
+    /// an arena's narrow arm its launch writes the mixed rows' BF16 pairs too.
+    pub(super) narrow: bool,
 }
 
 /// A delta layer's weights: the q·k·v and `z` projections (Q8_0), β and α
@@ -161,6 +165,7 @@ pub(super) struct GdnPlan {
     pub(super) ssm_a: String,
     pub(super) ssm_norm: String,
     pub(super) ssm_out: String,
+    pub(super) narrow: NarrowIo,
 }
 
 /// A selecting attention layer's weights: q (with the gates), k, v and the
@@ -177,6 +182,7 @@ pub(super) struct QsaPlan {
     pub(super) idx_q: String,
     pub(super) idx_k_norm: String,
     pub(super) idx_q_norm: String,
+    pub(super) narrow: NarrowIo,
 }
 
 /// What a layer mixes its tokens with.
@@ -193,6 +199,31 @@ pub(super) struct FfnPlan {
     pub(super) gate_sh: String,
     pub(super) up_sh: String,
     pub(super) down_sh: String,
+    pub(super) narrow: NarrowIo,
+}
+
+/// Which of a block's dense sites the BF16 tensor cores can run
+/// ([`dense::narrow_fits`]): any that reads the block's input rows, and the
+/// output projection. An arena on the narrow arm (`scratch38::Packed38`)
+/// packs a block's input rows, and its output projection's, only where a site
+/// reads the pairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct NarrowIo {
+    pub(super) input: bool,
+    pub(super) out: bool,
+}
+
+impl NarrowIo {
+    fn of(w: &Weights, input: &[&str], out: &str) -> Result<NarrowIo, GpuError> {
+        let mut any = false;
+        for name in input {
+            any |= dense::narrow_fits(w, name)?;
+        }
+        Ok(NarrowIo {
+            input: any,
+            out: dense::narrow_fits(w, out)?,
+        })
+    }
 }
 
 /// The PLE site's weights: the key and value projections (Q8_0), the three
@@ -295,6 +326,20 @@ impl Layer38 {
     pub(super) fn by_extra(&self, m: usize) -> usize {
         if m > 1 { self.by.rows } else { self.by.one }
     }
+
+    /// The launches the narrow arm adds to a walk of the layer: the mixer's
+    /// input rows and the shared expert's packed as BF16 pairs where their mix
+    /// did not write the pairs itself ([`HcSite::narrow`]), and the output
+    /// projection's rows. The SwiGLU writes the shared down's pairs itself.
+    pub(super) fn narrow_packs(&self) -> usize {
+        let mixer = match &self.mixer {
+            Mixer38::Gdn(p) => p.narrow,
+            Mixer38::Qsa(p) => p.narrow,
+        };
+        usize::from(mixer.input && !self.attn_hc.narrow)
+            + usize::from(mixer.out)
+            + usize::from(self.ffn.narrow.input && !self.ffn_hc.narrow)
+    }
 }
 
 /// The joined name of layer `l`'s router with the shared gate.
@@ -309,6 +354,7 @@ pub(super) fn head_site() -> HcSite {
         down: model::arch::qwen35moe::names::output_hc_down(),
         up: model::arch::qwen35moe::names::output_hc_up(),
         inject: None,
+        narrow: false,
     }
 }
 
@@ -318,6 +364,7 @@ fn site(l: usize, sub: model::arch::qwen35moe::names::Sub) -> HcSite {
         down: model::arch::qwen35moe::names::hc_down(l, sub),
         up: model::arch::qwen35moe::names::hc_up(l, sub),
         inject: Some(model::arch::qwen35moe::names::hc_inject(l, sub)),
+        narrow: false,
     }
 }
 
@@ -636,7 +683,7 @@ pub(super) fn plans(
         .map(|(l, kind)| {
             let mixer = match kind {
                 Kind38::Gdn => {
-                    let p = GdnPlan {
+                    let mut p = GdnPlan {
                         qkv: model::arch::qwen35moe::names::attn_qkv(l),
                         z: model::arch::qwen35moe::names::attn_gate(l),
                         beta_alpha: beta_alpha(l),
@@ -645,6 +692,7 @@ pub(super) fn plans(
                         ssm_a: model::arch::qwen35moe::names::ssm_a(l),
                         ssm_norm: model::arch::qwen35moe::names::ssm_norm(l),
                         ssm_out: model::arch::qwen35moe::names::ssm_out(l),
+                        narrow: NarrowIo::default(),
                     };
                     let (c, nv) = (gdn.channels(), gdn.n_v);
                     projected_shape(w, &p.qkv, c, hidden)?;
@@ -655,10 +703,11 @@ pub(super) fn plans(
                     f32_len(w, &p.ssm_a, nv)?;
                     f32_len(w, &p.ssm_norm, linear::HEAD)?;
                     projected_shape(w, &p.ssm_out, hidden, nv * linear::HEAD)?;
+                    p.narrow = NarrowIo::of(w, &p.input_sites(), &p.ssm_out)?;
                     Mixer38::Gdn(p)
                 }
                 Kind38::Qsa => {
-                    let p = QsaPlan {
+                    let mut p = QsaPlan {
                         q: model::arch::qwen35moe::names::attn_q(l),
                         k: model::arch::qwen35moe::names::attn_k(l),
                         v: model::arch::qwen35moe::names::attn_v(l),
@@ -669,6 +718,7 @@ pub(super) fn plans(
                         idx_q: model::arch::qwen35moe::names::indexer_q_proj(l),
                         idx_k_norm: model::arch::qwen35moe::names::indexer_k_norm(l),
                         idx_q_norm: model::arch::qwen35moe::names::indexer_q_norm(l),
+                        narrow: NarrowIo::default(),
                     };
                     projected_shape(w, &p.q, q_rows, hidden)?;
                     projected_shape(w, &p.k, KV, hidden)?;
@@ -680,14 +730,16 @@ pub(super) fn plans(
                     projected_shape(w, &p.idx_q, IDX_HEADS * IDX_DIM, hidden)?;
                     f32_len(w, &p.idx_k_norm, IDX_DIM)?;
                     f32_len(w, &p.idx_q_norm, IDX_DIM)?;
+                    p.narrow = NarrowIo::of(w, &p.input_sites(), &p.out)?;
                     Mixer38::Qsa(p)
                 }
             };
-            let ffn = FfnPlan {
+            let mut ffn = FfnPlan {
                 router: router(l),
                 gate_sh: model::arch::qwen35moe::names::ffn_gate_shexp(l),
                 up_sh: model::arch::qwen35moe::names::ffn_up_shexp(l),
                 down_sh: model::arch::qwen35moe::names::ffn_down_shexp(l),
+                narrow: NarrowIo::default(),
             };
             dense::resident_site(
                 w,
@@ -699,6 +751,7 @@ pub(super) fn plans(
             projected_shape(w, &ffn.gate_sh, ff, hidden)?;
             projected_shape(w, &ffn.up_sh, ff, hidden)?;
             projected_shape(w, &ffn.down_sh, hidden, ff)?;
+            ffn.narrow = NarrowIo::of(w, &ffn.shared_inputs(), &ffn.down_sh)?;
             let ple = if l == ple {
                 let p = PlePlan {
                     key: model::arch::qwen35moe::names::ple_key(l),
@@ -718,12 +771,18 @@ pub(super) fn plans(
             } else {
                 None
             };
-            let (attn_hc, ffn_hc) = (
+            let (mut attn_hc, mut ffn_hc) = (
                 site(l, model::arch::qwen35moe::names::Sub::Attn),
                 site(l, model::arch::qwen35moe::names::Sub::Ffn),
             );
-            check_site(&attn_hc)?;
-            check_site(&ffn_hc)?;
+            for s in [&mut attn_hc, &mut ffn_hc] {
+                check_site(s)?;
+                s.narrow = HcNarrowKernels::serves(
+                    g.hc_geometry(),
+                    HcMatrix::of(w, WHAT, &s.down)?,
+                    HcMatrix::of(w, WHAT, &s.up)?,
+                );
+            }
             let mut layer = Layer38 {
                 attn_hc,
                 mixer,

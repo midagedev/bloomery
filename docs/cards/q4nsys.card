@@ -1,0 +1,12 @@
+# q4nsys: where a Qwen4-35B-A3B step, a drafted round and a 16K prompt spend the card. Known: the plain step is 3.80 ms and reads ~2.95 GB
+# (2.41 trunk, 0.54 head), 1.85-2.0 ms at 1.5-1.6 TB/s [derived], over ~940 launches; a 16K prompt is 1,184 ms at 13.8K tok/s, 72 us a token
+# for ~5.3 GFLOP of products a token (74 TFLOP/s) [derived].
+kind: profile
+question: which kernels hold the time the bytes and the products do not explain, in the step, the 8-row round and the prompt?
+term: kernel sum of one plain step's graph @ 16K depth, UD-Q4_K_XL (then the MXFP8-dense folder as a second row), RTX 5090 600 W
+unit: us
+predict: 3000..3700
+condition: nsys with node-level graph tracing on one server a run; one request a server; the wide gaps are the tracer's
+decide-in: rank every kernel's excess over its bytes or products and take the largest set first
+decide-below: the step's loss is in the gaps: count launches and fuse before touching any kernel
+decide-above: the trace inflates kernels: read the ratios inside the table only and time with the untraced runner

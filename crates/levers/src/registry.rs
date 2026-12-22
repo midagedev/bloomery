@@ -51,6 +51,7 @@ pub const SPLIT_WALK: &str = "BLOOMERY_SPLIT_WALK";
 pub const ROUTE_TRACE: &str = "BLOOMERY_ROUTE_TRACE";
 pub const WARM_PROFILE: &str = "BLOOMERY_WARM_PROFILE";
 pub const QWEN38_EXPERTS: &str = "BLOOMERY_QWEN38_EXPERTS";
+pub const QWEN38_NARROW: &str = "BLOOMERY_QWEN38_NARROW";
 pub const QWEN3_KV: &str = "BLOOMERY_QWEN3_KV";
 pub const KV_FLOOR: &str = "BLOOMERY_KV_FLOOR";
 pub const KV_HOST: &str = "BLOOMERY_KV_HOST";
@@ -1372,6 +1373,29 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               host tier, the same-binary arm. Unset is `card` on a qwen4exp file; set to \
               `card`, a qwen3moe or qwen35moe file refuses it by name. The `plan` line prints \
               `experts=`.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: QWEN38_NARROW,
+        class: Class::A,
+        kind: Kind::Words(&["bf16", "f32"]),
+        default: Unset::Means(
+            "`bf16` on a Qwen4-35B-A3B GGUF that drafts by DFlash 2, `f32` on every other load",
+        ),
+        doc: "A qwen4exp file's Q8_0 products over BF16 rows in the step, the verify and the eager \
+              pass of up to eight rows: `bf16` runs the dense sites (the mixers' projections, \
+              the shared expert's) on the BF16 tensor cores (`site::narrow_on`, a row's values \
+              split over eight warps), and where a file's hyper-connection matrices are Q8_0 of \
+              rank 256 also the mix (`hc_narrow`), whose BF16 rows the sites and the router \
+              then read; each operand is rounded to BF16. `f32` runs the f32 gemvs, the exact \
+              arm. A verify's rows are bit for bit the steps' of the same load on either; a load \
+              on `bf16` and one on `f32` round otherwise, so their texts can part, greedy ones \
+              too, unless the lever names one arm for both. The prompt's ubatches run their own GEMMs either \
+              way, and a site of another type keeps its launch. `generate_qwen3moe` refuses it \
+              set on another family's file by name.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

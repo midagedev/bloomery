@@ -1,0 +1,14 @@
+# q4like-ours: this tree's bloomery-serve on Basalt's Qwen4-35B-A3B ids (conv, struct, prose and the 16K and 32K prompts), one server
+# an arm: no draft, the in-file MTP layer (the serving default), DFlash 2. Known rows are on other texts: 262.65 / 255.17 plain, about
+# 350 MTP on prose, 408-588 DFlash 2. The seat verifies a DFlash 2 block of 8 rows; a struct round that accepts 6-7 at about 10 ms a
+# round gives 600-700 [derived: a wide row costs 0.9 ms over a 3.75 ms step, the draft 1.5].
+kind: baseline
+question: what does bloomery decode and read on Basalt's ids, by draft?
+term: tok/s @ struct.ids, temperature 0, BLOOMERY_DRAFT=dspark, UD-Q4_K_XL, second of two repetitions, RTX 5090 600 W
+unit: tok/s
+predict: 500..800
+condition: one lease, no other compute process on the card; the first repetition of a server is cold and left out
+reason: the before row of the push's Qwen4-35B track, on the ids the Basalt row uses
+decide-in: take the round's cost apart by nsys (draft, verify by width, glue)
+decide-below: read the acceptance first: a low ids a round is the draft or the window policy, not the kernels
+decide-above: re-derive the cost of a wide row before ranking the levers

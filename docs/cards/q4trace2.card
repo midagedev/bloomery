@@ -1,0 +1,13 @@
+# q4trace2: q4nsys again on the build of q4look (l5: the narrow dense sites, mix and router, loads issued ahead). In q4look's lease the plain
+# step went 260.2 tok/s (l1, narrow dense sites alone) -> 225.9 (l3, the mix and router too) -> 245.9 (l5, look-ahead): 3.843 / 4.427 / 4.067 ms.
+# The f32 mix's down and up and the router took 230 + 293 + 235 = 758 us of the first trace's step. l5 is 224 us over l1; it saves 80 packing
+# launches (~96 us) and the look-ahead saves 100..300 on the dense sites, so the three kernels hold 1,150..1,400 us now [derived].
+kind: profile
+question: which of the narrow mix's down, its up and the router holds the one-row step's loss?
+term: sum of hc_narrow_down, hc_narrow_up_mix and the pairs router in one plain step after a 16K prompt, UD-Q4_K_XL, RTX 5090 600 W
+unit: us
+predict: 1150..1400
+condition: nsys with node-level graph tracing on one server a run; one request a server; the wide gaps are the tracer's
+decide-in: the kernel with the largest excess over 1.15 us + bytes / 1.70 TB/s gets a one-row block count of its own, same sums
+decide-below: the loss is in launches these three do not hold: compare every kernel with the first trace
+decide-above: the look-ahead did not reach the mix: read its PTX for the order of loads and products

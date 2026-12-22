@@ -1,0 +1,17 @@
+# q4look: the tensor-core walks of Qwen4-35B-A3B's Q8_0 products issue their loads ahead of their products (`w8a16_walk`'s LOOK: 4 steps for
+# the mix's down, 2 for the dense sites and the mix's up; the router's 4), same sums in the same order, so the same bits.
+# The base moved: the q4hcr sitting read the plain step at 226.1 tok/s with the narrow mix and router in, against 260.1 without them in an
+# earlier lease; another track's process was on the card when it began, so both builds run again here. The mechanism holds without it: at
+# one row the mix's down walks 8 steps a warp on 32 blocks, a memory latency each (0.68 us, a sibling probe's cold less warm launch), ~6 us
+# where the f32 kernel took 2.9. With LOOK 4 it waits twice: 80 mixes x 6 waits, -290..-330 us; 250 dense launches lose one or two waits
+# each at 0.6-1.2 of 0.68, -150..-300; the router three, -70 [derived]. 4.42 ms -> 3.76..3.91, and its error on both sides.
+kind: baseline
+question: does issuing a walk's loads ahead give the one-row step back what the narrow mix took?
+term: tok/s @ struct.ids, temperature 0, BLOOMERY_DRAFT=off, UD-Q4_K_XL, look-ahead build, second of two repetitions, RTX 5090 600 W
+unit: tok/s
+predict: 252..280
+condition: one lease, the builds l1, l3 and l5 as arms of one run, every row free of another compute process; the first repetition of a server is cold and left out
+reason: a serial walk pays the memory latency once a 128-value step, whatever its bytes
+decide-in: keep the look-ahead, then trace it and fuse the step's short launches
+decide-below: the walk's shape is wrong at one row: give the down more blocks (fewer rows and more warps a row) at every width
+decide-above: keep it and raise LOOK where registers allow

@@ -1,0 +1,13 @@
+# q4idle: the card's idle share of a Qwen4-35B-A3B prompt, cold and warm. slowpath's census read a cold 4,096-id prompt of the NVFP4 folder (the
+# first request after the load): 395 ms wall, 237 ms busy, 2,383 launches. This track's earlier 16,384-id trace (MXFP8 dense folder) had 1,060 ms of
+# kernels in 1,131 ms untraced, so at most 6 % idle. Four causes would separate by request: a first request's lazy work (goes away warm), a fixed cost a request (the same ms at 4K and at 16K),
+# a cost a chunk (four times at 16K), and the tracer's own cost on each eager launch (~60 launches a layer a chunk, the same in every chunk).
+kind: profile
+question: does the card idle in a warm 16K prompt, and in which spans of the walk?
+term: idle share of the second 16,384-id prompt, NVFP4 folder, build l10, draft off, nsys with node-level graph tracing, RTX 5090 600 W
+unit: %
+predict: 4..18
+condition: one traced server a folder, four prompts a server (4,096 twice, then 16,384 twice), one id answered each, a new nonce before each body; the card has no other compute process when the server starts; the shares are the tracer's, the untraced wall stands beside them
+decide-in: a chunk boundary or a request's fixed cost holds the idle time: name it, price it at 4K, where users' prompts are, before another kernel
+decide-below: the warm walk is card-bound; the cold share is the first request's own work, and belongs to the load's warm-up
+decide-above: the walk waits on the host inside a chunk: the launches a layer are the term, take the walk's host side apart next

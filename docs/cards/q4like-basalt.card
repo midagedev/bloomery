@@ -1,0 +1,13 @@
+# q4like-basalt: Basalt 0.10.0 on its published Qwen4-35B-A3B NVFP4 pack, the like-for-like row for our own Qwen4-35B rates. Its page
+# claims, at 400 W with the n-gram table in RAM: 313 tok/s with no draft, 445 / 1,080 / 369 with DFlash 2, 32,715 prompt tok/s at 16K;
+# a later changelog line says 577 on conv. Here the card is at its 600 W and the table is read from RAM too.
+kind: baseline
+question: what does Basalt 0.10.0 read and decode on this box with its own ids, with and without its DFlash 2 drafter?
+term: tok/s @ struct.ids, temperature 0, DFlash 2 at --spec 8, --kv int8 --ple-io ram, second of two repetitions, RTX 5090 600 W
+unit: tok/s
+predict: 1050..1300
+condition: one lease, no other compute process on the card; the first repetition is cold and left out
+reason: the push's target is 1.2 times this row on the same token ids; no row of Basalt on this box exists for this model
+decide-in: set the targets at 1.2 times each cell
+decide-below: read the engine log for spilled experts or a table read from the drive, then set the targets from the vendor's cell
+decide-above: set the targets at 1.2 times each cell and note the power limit beside the vendor's

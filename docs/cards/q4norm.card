@@ -1,0 +1,15 @@
+# q4norm: the narrow mix without its norm launch. A down block makes its stream's activations itself (combine, times gamma, BF16) while its code
+# words load, and leaves the norm's scale; the up scales the sums and is the one that stores the residual. In q4seg's lease the one-row step was
+# 260.4 / 256.4 tok/s at l1 / l7. A step had 81 norm launches of ~2.2 us (180 us, q4trace2) whose residual and gamma reads the down now does
+# inside its code wait: -57..-145 us of 3,900 [derived; the low end is 81 launch gaps of 0.7 us, the high end the kernel's whole time less the
+# down's added combine], 260..266 tok/s. A verify of eight rows saves the same 81 launches: a round of 8.08 ms loses 0.1..0.2.
+kind: baseline
+question: does a mix of two launches bring the one-row step back over the f32 arm's?
+term: tok/s @ struct.ids, temperature 0, BLOOMERY_DRAFT=off, UD-Q4_K_XL, build l8, mean of repetitions 2 and 3, RTX 5090 600 W
+unit: tok/s
+predict: 259..268
+condition: one lease, plain at l1, l7 and l8 and DFlash 2 at l7 and l8 as arms of one run, every row free of another compute process; the first repetition of a server is cold and left out
+reason: the norm's launch did 16 KB of reads and writes a row for one scale the products can take after the sum
+decide-in: the arm carries plain and drafts: conv and prose in three paired rounds, then the few-row products are the second landing
+decide-below: the combine in the shared staging costs what the launch did; trace l8's down against l7's norm and down before anything else
+decide-above: the launch gaps are worth more than their kernels' time: fold the shared expert's and the delta step's packing launches next

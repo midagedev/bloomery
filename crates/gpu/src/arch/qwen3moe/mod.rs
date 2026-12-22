@@ -34,6 +34,7 @@ mod hostleg;
 mod image;
 mod mtp35;
 mod mtp38;
+mod narrow_tap;
 mod placed;
 mod plan;
 mod plan38;
@@ -75,6 +76,7 @@ pub use mtp38::{
     BorrowedPlanes, DraftRows38, MTP_GRAPH_ROWS, MTP_ROWS, MTP_STORE_ROWS_LEAST,
     MTP_STORE_ROWS_MOST, Mtp38, MtpNode, MtpTaps, TargetRows, walk_launches,
 };
+pub use narrow_tap::NarrowSite;
 pub use placed::{Placed, WideRoute, WideRouteLayer};
 pub use taps35::{Delta35Run, Ffn35Run, Gqa35Run, Layer35Run, Mixer35Run, StoreHost};
 pub use tier38::NODE_FAMILY;

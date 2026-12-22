@@ -1,0 +1,14 @@
+# q4bf16: landing2b.patch on main bd8c5cce6 (a verify's mix, dense sites and router on BF16 tensor cores; the draft's own rows stay f32) against main
+# after the tap change (ef66b8870), default levers in both. The table of 16:31 (q4land2: DFlash 2 +15.4/+31.2/+10.5 %, MTP +6.0/+6.9/+2.0 %, conv/struct/prose)
+# held the draft's few-row arm, since removed. Quality, Spark, 4,608 positions: KLD 0.0165 +- 0.0031 against f32, PPL ratio 1.0002; f32's own prompt path
+# against its decode path is 0.0170 +- 0.0032. The bar set before that run was 1e-3. The maintainer, 2026-12-22: consider it if the speed gain is large.
+kind: ab
+question: what does the BF16 verify give each draft under default levers, now that the draft's own rows run f32?
+term: DFlash 2 tok/s at struct.ids (98 ids of prompt, 7,230 generated, temperature 0), branch over base, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 3
+predict: 18..30
+condition: one lease; arms base and branch of DFlash 2 and of in-file MTP, each its own server; TIMING_GPU names the card; the first repetition of a server is cold and left out
+decide-in: BF16 is the unset default of a draft whose struct gain is at least 15 % and whose conv and prose are not slower; a draft below that stays on f32
+decide-below: the same rule; a gain under 15 % on both drafts leaves f32 everywhere and the lever for opt-in
+decide-above: the same rule, and say which term the derivation left out
