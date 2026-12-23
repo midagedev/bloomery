@@ -2525,7 +2525,7 @@ fn held_form<'a>(
 /// [`mma_launch`] for an E4M3 weight's planes as stored. The tile copies
 /// the value plane in 16-byte pieces; scales it does not take or another
 /// alignment are a named `Shape` error.
-fn mxfp8_mma_launch<T>(
+pub(super) fn mxfp8_mma_launch<T>(
     what: &'static str,
     w: E4m3Weight<'_>,
     x: &DeviceBuffer<f32>,

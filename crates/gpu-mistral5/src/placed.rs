@@ -120,8 +120,32 @@ impl HostEmbed {
         ids: &[u32],
         emb: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let width = self.width;
-        let host = self.rows.host_mut()?;
+        // The lookup borrows the table beside the pinned rows it fills.
+        let HostEmbed { table, rows, width } = self;
+        Self::look_up(table, *width, stream, rows, ids, emb)
+    }
+
+    /// [`HostEmbed::upload`] through the caller's own pinned `rows` (the bulk prompt's chunks,
+    /// whose lookups go on while the card reads the chunk before).
+    pub(super) fn upload_from(
+        &self,
+        stream: &CudaStream,
+        rows: &mut PinnedStage<f32>,
+        ids: &[u32],
+        emb: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        Self::look_up(&self.table, self.width, stream, rows, ids, emb)
+    }
+
+    fn look_up(
+        table: &EmbedTable,
+        width: usize,
+        stream: &CudaStream,
+        rows: &mut PinnedStage<f32>,
+        ids: &[u32],
+        emb: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let host = rows.host_mut()?;
         if ids.len() * width > host.len() {
             return Err(GpuError::shape(
                 PLACED,
@@ -132,12 +156,10 @@ impl HostEmbed {
                 ),
             ));
         }
-        for (&token, row) in ids.iter().zip(host.chunks_exact_mut(width)) {
-            self.table
-                .row_into(token, row)
-                .map_err(|e| GpuError::shape(PLACED, format!("token {token}'s row: {e}")))?;
-        }
-        self.rows.upload_into(stream, emb, ids.len() * width)
+        table
+            .rows_into(ids, &mut host[..ids.len() * width])
+            .map_err(|e| GpuError::shape(PLACED, format!("{} embedding rows: {e}", ids.len())))?;
+        rows.upload_into(stream, emb, ids.len() * width)
     }
 }
 
@@ -198,6 +220,10 @@ impl FileStacks for RoutedPair {
 
     fn unrouted(&self) -> Vec<usize> {
         self.0.unrouted()
+    }
+
+    fn part_rooms(&self) -> bool {
+        true
     }
 
     fn open(

@@ -168,6 +168,32 @@ impl GemmRoute {
         self.n_experts
     }
 
+    /// The table routed over a stack of `n_experts` experts from here on, at most as many as its
+    /// tiles were made for ([`GemmRoute::new`]) and more than one (a one-expert table holds the
+    /// dense ids); refused by name otherwise. Its last fill is forgotten: a GEMM needs a new one.
+    /// For a walk whose stacks change size from layer to layer.
+    pub fn over_experts(&mut self, n_experts: usize) -> Result<(), GpuError> {
+        let room = self.tiles.len() / 2;
+        if n_experts < 2
+            || self.zeros.is_some()
+            || n_experts > GEMM_MAX_EXPERTS
+            || gemm_max_tiles(self.max_slots, n_experts) > room
+        {
+            return Err(GpuError::shape(
+                "GemmRoute::over_experts",
+                format!(
+                    "{n_experts} experts on a table of {} slots and {room} tiles over {}",
+                    self.max_slots, self.n_experts
+                ),
+            ));
+        }
+        if n_experts != self.n_experts {
+            self.n_experts = n_experts;
+            self.filled = None;
+        }
+        Ok(())
+    }
+
     /// The unique active-slot list and counters for per-slot expert operations.
     pub(crate) fn expert_slots(&self) -> (&DeviceBuffer<u32>, &DeviceBuffer<u32>) {
         (&self.cols, &self.n_tiles)

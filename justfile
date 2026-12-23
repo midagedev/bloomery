@@ -405,6 +405,12 @@ gate-gpu-nvfp4:
 gate-gpu-mxfp8:
     ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features gpu --bin gate_mxfp8 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_mxfp8 && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mxfp8'
 
+# The bulk prompt's products (bloomery_gpu::gemm::bulk): a chunk's MXFP8 rows, the dense W8A8 product and the grouped expert
+# products over them on synthetic planes — the form against the host quantizer, exact and random products against the host's sums,
+# partial tiles, BF16 cells, non-finite rows, refusals by name. `gate_bulk --bench-kernels` prices the dense launches under the lease.
+gate-gpu-bulk:
+    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_bulk && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_bulk'
+
 # BF16 weights in their words (bloomery_gpu::q8f32's bf16 gemv, row list and tile, the head, q38's embedding lookup) on
 # synthetic tensors loaded through the placed path: every output written, within the derived band, bit for bit the F32
 # rule over the widened values and the F32 site's outputs; the Q8_0 head and embedding bit for bit their rules.

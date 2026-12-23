@@ -966,3 +966,14 @@ generate_mistral5 wide_write_read_3x3072 0 0
 # The router of a step and of a verify of up to four rows. Measured 2026-12-22 on ptxas 13.3.73, sm_120a, JIT on the RTX 5090,
 # unpinned (FAIL) first, then pinned at its 0/0.
 generate_mistral5 route_rows_512_10 0 0
+# PIN(2026-12-23): Mistral 5 Nano's bulk prompt: the grouped W8A8 GEMMs over streamed experts and the chunk's activation form, unpinned (FAIL)
+# in the first gate-ptx-spill scan (ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09), pinned as measured.
+generate_ds41 bulk_expert_down 0 0
+generate_ds41 bulk_expert_up 0 0
+generate_ds41 bulk_form 0 0
+# The bulk prompt's GDP pair. Measured 2026-12-23 on ptxas 13.3.73, sm_120a, JIT on the RTX 5090 with driver 615.71.09, each unpinned (FAIL)
+# first, then pinned as measured.
+generate_mistral5 gdp_norm_bulk 0 0
+# PIN(2026-12-23): gdp_delta_bulk holds 128 registers and saves 28 bytes more: stored before the loop over batches of eight tokens, read
+# back once a batch and once at the end, none in the loop over the tokens (read in the SASS). A rise is red.
+generate_mistral5 gdp_delta_bulk 56 32

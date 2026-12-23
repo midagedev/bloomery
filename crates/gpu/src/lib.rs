@@ -170,7 +170,8 @@ pub use model::{GpuModel, Slots};
 pub use replay_scratch::{POISON, ReplayLeft, ReplayScratch, ReplaySpan, ReplayStep};
 pub use room::elastic::{
     CARD_ROOM_ASK, Elastic, ElasticBody, ElasticStats, FilledBytes, GiveBackState, GivePhases,
-    HELD_NO_QUANTUM, KvGiveback, free_for_card, give_back_at_reset, settle_to_margin, with_room,
+    HELD_NO_QUANTUM, KvGiveback, free_for_card, give_back_at_reset, is_card_oom, settle_to_margin,
+    with_room,
 };
 pub use room::host::host_backed;
 pub use room::host_grow::{
@@ -3368,6 +3369,35 @@ impl Gpu {
     pub fn fault(&self) -> Result<Option<Fault>, GpuError> {
         host::await_done("Gpu::fault", || self.stream.query())?;
         self.fault_settled()
+    }
+
+    /// `e`, the error of `what` after launches that may have raised the
+    /// fault word, named by the word: the engine stream waited for, then the
+    /// word read. A raised word is the error whatever `e` was, with `e`
+    /// behind it, so the fault never outlives the call that raised it — the
+    /// next call's readback would name it. A clean word leaves `e`. A failed
+    /// wait or read names `e` beside its own error. An error that is a fault
+    /// already, and one whose stream is stalled or its release unsettled,
+    /// stays as it is: the read would wait that stream out again.
+    pub fn fault_behind(&self, what: &'static str, e: GpuError) -> GpuError {
+        if let GpuError::Fault { .. } | GpuError::Stalled { .. } | GpuError::Unsettled { .. } = &e {
+            return e;
+        }
+        match self.fault() {
+            Ok(Some(fault)) => GpuError::Fault {
+                what,
+                fault,
+                behind: Some(Box::new(e)),
+            },
+            Ok(None) => e,
+            Err(s) => GpuError::shape(
+                what,
+                format!(
+                    "the call failed ({e}), and waiting for its launches or reading the fault \
+                     word failed too ({s})"
+                ),
+            ),
+        }
     }
 
     /// Read the fault word directly after the caller has already waited for

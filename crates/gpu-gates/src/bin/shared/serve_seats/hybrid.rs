@@ -1363,8 +1363,7 @@ impl<F: Family> Tiered for Hybrid<F> {
             }
         }
         if flag != "--prefill" {
-            // The image flags are llama-server's, each with a value: the shared parser hands a
-            // flag its next argument, so `--no-mmproj` (valueless) is an unknown argument here.
+            // The image flags are llama-server's; a family with no projector takes none of them.
             if F::PROJECTORS.is_empty() {
                 return Ok(false);
             }

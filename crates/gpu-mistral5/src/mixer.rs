@@ -28,6 +28,9 @@
 //! rows leaves the slots a kept position reads untouched), and the attention caches are read only
 //! below the live count, which the next pass's words set.
 
+#[path = "bulk_mixer.rs"]
+pub(crate) mod bulk;
+
 use crate::gdp::{GDP_V, GdpConvArgs, GdpDeltaArgs, GdpKernels, GdpShape};
 use bloomery_gpu::checkpoint::saved::Spans;
 use bloomery_gpu::flash_gqa::{
@@ -40,7 +43,7 @@ use bloomery_gpu::indexer_fp8::{
 };
 use bloomery_gpu::rope_neox::q8_plane_lens;
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{Gpu, GpuError, Pitched, Window, WindowMut, dtod_2d, fill_u32_async};
+use bloomery_gpu::{Gpu, GpuError, Pitched, Window, WindowMut, dtod_2d, fill_u32_async, to_host};
 use cuda_core::DeviceBuffer;
 
 use crate::block::{MixCx, Mixer};
@@ -252,6 +255,28 @@ impl Mixers {
             });
         }
         Ok(MixersSeq { layers })
+    }
+
+    /// The value rows `0 .. n` of block `b`'s cache on the host (a gate's read), `[n][256]` as the attention reads them.
+    /// Refused by name: a block with no cache, more rows than it holds.
+    pub(crate) fn value_rows(&self, gpu: &Gpu, b: usize, n: usize) -> Result<Vec<f32>, GpuError> {
+        let Some(Some(Layer::Attn(a))) = self.layers.get(b) else {
+            return Err(GpuError::shape(WHAT, format!("block {b} has no cache")));
+        };
+        let codes = to_host(gpu.stream(), &a.vq)?;
+        let scales = to_host(gpu.stream(), &a.vd)?;
+        if n * HEAD_256 > scales.len() * 32 {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{n} rows of a cache of {}", scales.len() * 32 / HEAD_256),
+            ));
+        }
+        let codes = codes.iter().flat_map(|w| w.to_le_bytes());
+        Ok(codes
+            .take(n * HEAD_256)
+            .enumerate()
+            .map(|(i, c)| f32::from(c.cast_signed()) * gguf::quant::half_to_f32(scales[i / 32]))
+            .collect())
     }
 
     /// Exchange the live sequence's mixer stores with a parked sequence's.
@@ -604,17 +629,27 @@ impl Mixers {
     /// Fill `out` ([`WordsAt::total`] words) with the words of a pass of `ids` from position
     /// `pos` ([`WordsAt`]); refused by name past the rows or the positions.
     pub fn fill_words(&self, ids: &[u32], pos: u32, out: &mut [u32]) -> Result<(), GpuError> {
+        self.fill_words_at(WordsAt { cap: self.cap }, ids, pos, out)
+    }
+
+    /// [`Mixers::fill_words`] at another buffer's layout (the bulk prompt's, [`bulk`]).
+    pub(crate) fn fill_words_at(
+        &self,
+        at: WordsAt,
+        ids: &[u32],
+        pos: u32,
+        out: &mut [u32],
+    ) -> Result<(), GpuError> {
         let m = ids.len();
-        let at = WordsAt { cap: self.cap };
         let end = (pos as usize).checked_add(m);
-        if m == 0 || m > self.cap || end.is_none_or(|e| e > self.ctx) || out.len() != at.total() {
+        if m == 0 || m > at.cap || end.is_none_or(|e| e > self.ctx) || out.len() != at.total() {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
                     "a pass of {m} rows from position {pos} into {} words: rows 1..={}, positions \
                      below {}, {} words",
                     out.len(),
-                    self.cap,
+                    at.cap,
                     self.ctx,
                     at.total()
                 ),

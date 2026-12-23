@@ -30,6 +30,11 @@
 //! reference arm a rounding is priced against.
 //!
 //! `--tokens-file F` reads the prompt's ids from F, decimal numbers apart by anything else.
+//! `--again` resets the sequence after the steps and runs the prompt and as many plain steps once more, its line under `again:`:
+//! the prompt of a load that has served one, beside the first.
+//! `--logits-at <n,n,...> --logits-out <file>` runs the prompt's first `n` ids for each `n`, ascending, and writes the last row's
+//! logits of each (f32, little-endian, row after row) instead of generating; with `--logits-steps` the ids go through the decode
+//! step one by one, a walk that has no pass at all.
 //! `--prompt-stats` times a placed load's prompt pass (`Body::set_prompt_stats`: each hosted
 //! block's card parts by events, the host's serve times) and prints the `stat prompt lb` rows and
 //! the `stat prompt split` summary after the prompt; the events add to its wall.
@@ -60,7 +65,11 @@
 //! walks bit for bit). The load line says which and why (`xstream=… residency=… (why)`). The
 //! machine runs on the folder in place (its MXFP4 rows staged as the card's blocks) and on a
 //! `.gguf` written by `--write-split`. A streaming prompt prints its `stream:` line (picks,
-//! admitted experts, their bytes and the host's pick time) after `step 0`.
+//! admitted experts, their bytes and the host's pick time) after `step 0`. Where the
+//! load can, a prompt of 768 ids or more runs as bulk passes instead (`gpu_mistral5::body::bulk`),
+//! its `bulk:` line the copy lane's counts and the host share's; `BLOOMERY_BULK_PROMPT=off` keeps
+//! the units, as `--score-path prompt` does unless the lever is set, since a bulk pass keeps its
+//! last row's readout alone. The `bulk_prompt=` load line says which and why.
 //!
 //! `--write-split` writes the folder as one GGUF file of the header's tensors and keys (the
 //! `split.*` keys left out): each tensor a folder file holds whole copied as stored, each other
@@ -188,6 +197,8 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         "--score-out",
         "--score-path",
         "--score-top",
+        "--logits-at",
+        "--logits-out",
     ];
     let bare = [
         "--plan",
@@ -196,6 +207,8 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         "--prompt-stats",
         "--id-order",
         "--mtp-check",
+        "--again",
+        "--logits-steps",
         "--stored-words",
     ];
     let mut words = args.iter();
@@ -229,6 +242,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         bloomery_levers::STEP_STATS,
         bloomery_levers::RESIDENCY,
         bloomery_levers::XSTREAM,
+        bloomery_levers::BULK_PROMPT,
     ])?;
     let placed = args.iter().any(|a| a == "--placed");
     let id_order = args.iter().any(|a| a == "--id-order");
@@ -472,8 +486,11 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             let fixed = draft_check.is_some() || mtp_check;
             let picked =
                 mistral5_levers::pick((levers.residency(), levers.xstream()), &plan, rows, fixed)?;
+            // The score of a prompt's rows reads every one, a bulk pass keeps its last.
+            let every_row = flag_value(&args, "--score-path")?.as_deref() == Some("prompt");
+            let bulk = levers.bulk_prompt().or(every_row.then_some(false));
             let mut m =
-                mistral5_levers::open(folder, (&plan, &inputs), host, (ctx, rows), &picked)?;
+                mistral5_levers::open(folder, (&plan, &inputs), host, (ctx, rows), &picked, bulk)?;
             println!(
                 "{} body_xstream={}",
                 picked.line(),
@@ -579,11 +596,21 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         );
         return Ok(());
     }
+    if let Some(at) = flag_value(&args, "--logits-at")? {
+        let out = flag_value(&args, "--logits-out")?
+            .ok_or("--logits-at writes to --logits-out <file>")?;
+        let at: Vec<usize> = at.split(',').map(str::parse).collect::<Result<_, _>>()?;
+        let steps = args.iter().any(|a| a == "--logits-steps");
+        return logits_at(&mut m, &prompt, &at, steps, &out);
+    }
     println!("prompt {} ids", prompt.len());
     let t = Instant::now();
     let mut ids = vec![Body::prompt(&mut m, &prompt)?];
     let first = t.elapsed();
     println!("step 0 {}", ids[0]);
+    if let Some((lane, share)) = m.body_parts(WHAT)?.2.take_bulk_stats() {
+        println!("bulk: {lane:?} {share:?}");
+    }
     if let (_, Some(r)) = m.body_parts(WHAT)?.2.take_stream_records() {
         println!(
             "stream: picks={} admitted={} bytes={} pick_us={} backlog_us={} kept={} restored={} \
@@ -630,6 +657,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             ids.push(id);
         }
     }
+    let mut through = None;
     while ids.len() < n {
         let at = Instant::now();
         let next = m.step(&ids[ids.len() - 1..])?;
@@ -637,6 +665,8 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             let p = probe(&m, probes.last())?.timed(at.elapsed());
             probes.push(p);
         }
+        // The first step waits for whatever the prompt left behind: what a user waits for the second id.
+        through.get_or_insert_with(|| first + t.elapsed());
         println!("step {} {next}", ids.len());
         ids.push(next);
     }
@@ -684,6 +714,42 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         steps.as_secs_f64() * 1e3,
         (ids.len() - 1) as f64 / steps.as_secs_f64()
     );
+    if let Some(t) = through {
+        println!(
+            "through: prompt and first step {:.1} ms",
+            t.as_secs_f64() * 1e3
+        );
+    }
+    if args.iter().any(|a| a == "--again") {
+        m.reset()?;
+        let t = Instant::now();
+        let mut last = Body::prompt(&mut m, &prompt)?;
+        let first = t.elapsed();
+        let mut at = vec![last];
+        let t = Instant::now();
+        let mut step = None;
+        while at.len() < n {
+            last = m.step(&[last])?;
+            step.get_or_insert_with(|| t.elapsed());
+            at.push(last);
+        }
+        let steps = t.elapsed();
+        if let Some((lane, share)) = m.body_parts(WHAT)?.2.take_bulk_stats() {
+            println!("again bulk: {lane:?} {share:?}");
+        }
+        println!(
+            "again: prompt of {} ids in {:.1} ms ({:.0} tok/s), {} steps in {:.1} ms ({:.1} tok/s; same ids: {}), through the first \
+             step {:.1} ms, host wall, not a measurement",
+            prompt.len(),
+            first.as_secs_f64() * 1e3,
+            prompt.len() as f64 / first.as_secs_f64(),
+            at.len() - 1,
+            steps.as_secs_f64() * 1e3,
+            (at.len() - 1) as f64 / steps.as_secs_f64(),
+            at == ids,
+            (first + step.unwrap_or_default()).as_secs_f64() * 1e3
+        );
+    }
     if let Some(k) = draft_check {
         draft_check_run(&mut m, &prompt, ids.len(), k)?;
     }
@@ -708,6 +774,12 @@ fn score_prompt(
     use bloomery_gpu_mistral5::body::Body;
     const WHAT: &str = "generate_mistral5 --score-path prompt";
     const M: usize = 8;
+    if m.body(WHAT)?.bulk_bytes() != (0, 0) {
+        return Err(format!(
+            "{WHAT}: the bulk prompt is armed (BLOOMERY_BULK_PROMPT), and a bulk pass keeps its last readout row alone"
+        )
+        .into());
+    }
     let n_vocab = m.n_vocab()?;
     let mut row = vec![0f32; n_vocab];
     let mut head: Option<Head> = None;
@@ -778,6 +850,50 @@ fn score_prompt(
         progress.doc("prompt", k, docs);
     }
     Ok(())
+}
+
+/// `--logits-at` ([the module's usage](self)).
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn logits_at(
+    m: &mut bloomery_gpu::GpuModel<bloomery_gpu_mistral5::body::Body>,
+    prompt: &[u32],
+    at: &[usize],
+    steps: bool,
+    out: &str,
+) -> Result<(), bloomery_gpu_gates::GateError> {
+    use bloomery_gpu_mistral5::body::Body;
+    use std::io::Write as _;
+    if at.is_empty()
+        || !at.is_sorted_by(|a, b| a < b)
+        || at[0] == 0
+        || at[at.len() - 1] > prompt.len()
+    {
+        return Err(format!(
+            "--logits-at {at:?}: ascending lengths of a prompt of {} ids",
+            prompt.len()
+        )
+        .into());
+    }
+    let mut file = std::io::BufWriter::new(std::fs::File::create(out)?);
+    let mut fed = 0;
+    for &n in at {
+        let id = if steps {
+            let mut id = 0;
+            for t in &prompt[fed..n] {
+                id = m.step(&[*t])?;
+            }
+            fed = n;
+            id
+        } else {
+            m.reset()?;
+            Body::prompt(m, &prompt[..n])?
+        };
+        for v in m.logits()? {
+            file.write_all(&v.to_le_bytes())?;
+        }
+        println!("logits at {n}: next {id}");
+    }
+    Ok(file.flush()?)
 }
 
 /// The process's resident set and its peak, in KiB, from `/proc/self/status` (`VmRSS`, `VmHWM`): the host cost of a load step.

@@ -28,6 +28,9 @@
 //! an event after the front, hands the routed inputs to the host, and makes the stream wait on the
 //! host's rows before the join; nothing else in the block waits on it.
 
+#[path = "bulk_block.rs"]
+pub(crate) mod bulk;
+
 use crate::lin::Lin;
 use crate::moe::{Join, JoinHosted, JoinKernels, MoeSpec, N_EXPERT, N_USED};
 use crate::route::{ROUTE_ROWS, RouteKernels, RouteOut};

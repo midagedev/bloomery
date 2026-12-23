@@ -33,7 +33,7 @@ use std::sync::OnceLock;
 mod registry;
 use registry::REGISTRY;
 pub use registry::{
-    AUTOTUNE, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
+    AUTOTUNE, BULK_PROMPT, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
     INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, NL_WEIGHTS,
     NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PREPARE_Q8, PROJ_ACT, RECALL_WIDE,
     RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS,
@@ -1988,6 +1988,17 @@ impl Levers {
             None => None,
             Some(Value::Flag(b)) => Some(b),
             ref v => panic!("{SPLIT_WALK} holds {v:?}, not a flag"),
+        }
+    }
+
+    /// `BLOOMERY_BULK_PROMPT`: a long prompt runs as bulk passes with streamed experts; `None`
+    /// when unset, which is on where the load can.
+    #[must_use]
+    pub fn bulk_prompt(&self) -> Option<bool> {
+        match self.entry(BULK_PROMPT).value {
+            None => None,
+            Some(Value::Flag(b)) => Some(b),
+            ref v => panic!("{BULK_PROMPT} holds {v:?}, not a flag"),
         }
     }
 

@@ -90,6 +90,38 @@ MLX is under the MIT licence, Copyright (c) 2023 Apple Inc.:
 > COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 > OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+## Basalt
+
+`crates/gpu/src/gemm/bulk_experts.rs` adapts the expert tile of [Basalt](https://github.com/jesdga95/basalt)
+(`src/prefill/moe_mxfp8.cu`, read at commit 65d4735031df982ef7f6528e328395ae94562a74): how it reads the 17-byte MXFP4
+blocks on the block-scaled tensor cores, and the block layout of the up product's epilogue.
+
+The flow of the bulk prompt (`crates/gpu/src/host/bulk.rs`, `crates/gpu-mistral5/src/bulk.rs`) follows the design of its
+`src/models/mistral5/prompt.cpp`: chunks of thousands of rows walk the layers together, a layer's off-card experts are
+copied one layer ahead, and the resident experts lend the room for the call. None of that file's code is here.
+
+MIT License
+
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## cuda-oxide
 
 `crates/oxide-ice-unroll` (a compiler-bug reproducer, excluded from the workspace) carries NVIDIA's

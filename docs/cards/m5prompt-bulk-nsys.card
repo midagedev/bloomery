@@ -1,0 +1,12 @@
+# m5prompt (2026-12-22): where a bulk prompt's wall goes, 14,856 ids in one pass of four chunks. [derived] us a row: dense products 25 if
+# the bulk tile reaches 350 TFLOPS and 44 at 200, experts 18, the staged GDP recurrence 12, attention 10, the rest 6-25, so 71-109 us a
+# row; the card idles where a block waits for its copies or the host's sums, ~0.2 s.
+kind: profile
+question: which term is the longest over its derived share: a kernel group, or the card's idle time?
+term: kernel busy time of the prompt's window, us a row, 14,856 ids, generate_mistral5 --placed --ctx 16896 under nsys, RTX 5090
+unit: us/row
+predict: 70..110
+condition: the timing lease, no other compute process on the card, one prompt after the load
+decide-in: the group furthest over its derived share is the next build
+decide-below: the wall is waits; the copies ahead of the routing are the next build
+decide-above: split the largest group by launch and compare it with its bench arm

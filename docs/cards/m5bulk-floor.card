@@ -1,0 +1,18 @@
+# m5bulk-floor (2026-12-23): the shortest prompts that run in bulk (768 ids on), beside the 384-row passes, before the lever's unset is
+# on. [derived] from two looks of 2026-12-22 on the same flow: 1,024 ids 311 ms in bulk and 465 in passes, 4,096 ids 569 in bulk, so
+# 84 us a row over a fixed 225 ms: 800 ids 292 ms; three passes of 800 ids 363 ms by the passes' rate at 1,024. The loan of 800 rows
+# is three segments of 64 experts and 121 MB of rows, ~760 MB, whose way back falls into the first step: 8 -> ~35 ms.
+# Resources, ms of the 292 [derived]: the lane ~120, the host's sums ~100 beside it, the card ~70; the wall is the lane's and the host's
+# larger one a layer, so rows are almost free here and the copies set the floor.
+kind: ab
+question: is a prompt just past the floor faster in bulk, the first step's wait counted?
+term: a load's first prompt, tok/s @ 800 ids of the bench text, generate_mistral5 --placed --ctx 16896, BLOOMERY_DRAFT=off, RTX 5090;
+  arm on = the lever unset, arm off = BLOOMERY_BULK_PROMPT=off, one binary; (on - off) / off paired by round. The same sitting reads
+  the time through the first step and the second prompt of a load
+unit: %
+predict: +10..+35
+rounds: 3
+condition: one binary, the arms alternate inside one lease, no other compute process on the card
+decide-in: the floor stays at 768 with the lever's unset on
+decide-below: raise the floor to the length where the time through the first step meets the passes'
+decide-above: read 600 ids before lowering the floor

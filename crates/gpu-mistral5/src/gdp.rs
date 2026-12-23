@@ -88,6 +88,7 @@
 //! non-finite input reaches it, and so does a state that stops being finite: `Sᵢ·qᵢ`), and the norm
 //! [`FaultSite::LinearGate`] for a non-finite `z`, gain or mean, its head written non-finite.
 
+use crate::gdp_bulk;
 use bloomery_gpu::GpuError;
 use bloomery_gpu::check_alignment;
 use bloomery_gpu::cores::global_addr;
@@ -141,16 +142,16 @@ const _: () = assert!(
 /// Where the inputs of token `t` lie in the in-projection row and in the conv's output, from the
 /// launch's widths.
 #[derive(Clone, Copy)]
-struct Row {
-    heads: usize,
+pub(crate) struct Row {
+    pub(crate) heads: usize,
     steps: usize,
     /// Conv channels `C`.
-    ch: usize,
+    pub(crate) ch: usize,
 }
 
 impl Row {
     #[inline(always)]
-    fn new(heads: u32, steps: u32) -> Row {
+    pub(crate) fn new(heads: u32, steps: u32) -> Row {
         let (heads, steps) = (heads as usize, steps as usize);
         Row {
             heads,
@@ -161,13 +162,13 @@ impl Row {
 
     /// The first key channel of head `h`, step `j`.
     #[inline(always)]
-    fn key(self, h: usize, j: usize) -> usize {
+    pub(crate) fn key(self, h: usize, j: usize) -> usize {
         (self.heads + h * self.steps + j) * HEAD
     }
 
     /// The first value channel of head `h`, step `j`.
     #[inline(always)]
-    fn value(self, h: usize, j: usize) -> usize {
+    pub(crate) fn value(self, h: usize, j: usize) -> usize {
         self.heads * HEAD * (1 + self.steps) + (h * self.steps + j) * GDP_V
     }
 
@@ -769,6 +770,8 @@ pub struct GdpDeltaArgs<'a> {
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
 pub struct GdpKernels {
     module: gdp_kernels::LoadedModule,
+    /// A long call's recurrence ([`crate::gdp_bulk`]).
+    bulk: gdp_bulk::kernels::LoadedModule,
 }
 
 /// Refuse by name a buffer shorter than the call reads or writes.
@@ -806,7 +809,10 @@ impl GdpKernels {
         // SAFETY: this package owns the embedded device bundle produced for the module above;
         // the launcher checks its launch contract.
         let module = unsafe { bloomery_gpu::shared_module!(gdp_kernels, ctx)? };
-        Ok(GdpKernels { module })
+        use gdp_bulk::kernels as bulk_kernels;
+        // SAFETY: as above, for `gdp_bulk`'s module.
+        let bulk = unsafe { bloomery_gpu::shared_module!(bulk_kernels, ctx)? };
+        Ok(GdpKernels { module, bulk })
     }
 
     /// Enqueue the conv and prep of `args.m` tokens: `⌈units(m)·C/128 / 4⌉` blocks of 128
@@ -886,7 +892,8 @@ impl GdpKernels {
 
     /// Enqueue the delta rule and gated norm of `args.m` tokens: `heads` blocks of
     /// [`DELTA_THREADS`] threads, the state read and written in place, the first `keep` tokens'
-    /// states stored into `rows`. Refuses `lanes` other than 1 and `keep >= m` (but `keep` 0) by
+    /// states stored into `rows`; a call of [`gdp_bulk::MIN_TOKENS`] tokens or more that keeps none
+    /// runs [`gdp_bulk`]'s two launches, to the same bits. Refuses `lanes` other than 1 and `keep >= m` (but `keep` 0) by
     /// name. Asynchronous, allocation-free, capturable.
     pub fn enqueue_delta(
         &self,
@@ -957,6 +964,48 @@ impl GdpKernels {
         )?;
         check_alignment::<U32x4, _>(WHAT, "qkv", qkv)?;
         check_alignment::<U32x4, _>(WHAT, "state", state)?;
+        if m >= gdp_bulk::MIN_TOKENS
+            && keep == 0
+            && shape.steps == gdp_bulk::STEPS
+            && pitch.is_multiple_of(4)
+        {
+            check_alignment::<U32x4, _>(WHAT, "x", x)?;
+            check_alignment::<U32x4, _>(WHAT, "y", y)?;
+            let (heads, m) = (
+                launch_u32(WHAT, "heads", shape.heads)?,
+                launch_u32(WHAT, "m", m)?,
+            );
+            let cfg = LaunchConfig1D::new(2 * heads, gdp_bulk::THREADS, 0);
+            let prep = self.bulk.prepare_gdp_delta_bulk(cfg)?;
+            self.bulk.gdp_delta_bulk(
+                stream,
+                &prep,
+                qkv,
+                beta,
+                decay,
+                x,
+                lane,
+                launch_u32(WHAT, "lane_at", lane_at)?,
+                launch_u32(WHAT, "lanes", lanes)?,
+                launch_u32(WHAT, "pitch", pitch)?,
+                heads,
+                m,
+                fault,
+                o,
+                y,
+                state,
+            )?;
+            let pairs = m as usize * shape.heads;
+            let cfg = LaunchConfig1D::new(
+                launch_u32(WHAT, "norm grid", pairs.div_ceil(gdp_bulk::NORM_PAIRS))?,
+                gdp_bulk::THREADS,
+                0,
+            );
+            let prep = self.bulk.prepare_gdp_norm_bulk(cfg)?;
+            self.bulk
+                .gdp_norm_bulk(stream, &prep, gain, eps, heads, m, fault, y)?;
+            return Ok(());
+        }
         let cfg = LaunchConfig1D::new(launch_u32(WHAT, "heads", shape.heads)?, DELTA_THREADS, 0);
         let prep = self.module.prepare_gdp_delta(cfg)?;
         self.module.gdp_delta(

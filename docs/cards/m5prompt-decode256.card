@@ -1,0 +1,18 @@
+# m5prompt (2026-12-22): the 256 steps after a long prompt, the prompt in bulk (on) against the 384-row passes (off). The A/B of 11:10
+# read +5 % over 32 steps in one of four cells (3,737 ids cold, 0.37 ms a step) and nothing in the others. Read from the source: a
+# small-pass call that begins at position 0 keeps the experts it admitted for the decode after it (SwapMachine::end_call, kept), and
+# the bulk call gives its lent slots the same experts back, so the bulk arm starts from the seed set and has to move it by flips.
+# [derived] the difference is largest at the first steps and falls as flips land (at most 96 a planning boundary), so over 256 steps it
+# is smaller than over 32: +1.5..+4 % of a step at 3,737. The first step's give-back wait is outside the term (the
+# first 32 steps are reported beside it).
+kind: ab
+question: does the decode after a bulk prompt stay as fast as after the small passes?
+term: ms a step over the 256 steps after a load's first prompt of 3,737 ids, generate_mistral5 --placed --ctx 16896, BLOOMERY_DRAFT=off,
+  RTX 5090; (on - off) / off paired by round, one binary, the first step left out of both
+unit: %
+predict: +1.5..+4
+rounds: 3
+condition: one binary, the arms alternate inside one lease, equal ids in both arms, no other compute process on the card
+decide-in: the default flips as it is; the pick for the lent slots stays a lever with its price (a reset copies the seed back)
+decide-below: nothing to do for decode; note that the off arm's kept pick is worth nothing on this text
+decide-above: give the lent slots the prompt's hottest experts before the default flips, and price the reset that follows

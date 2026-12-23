@@ -144,6 +144,12 @@ pub trait FileStacks: Send + Sync {
         }
     }
 
+    /// Whether a load whose card bytes come from a part source holds these stacks as rooms too:
+    /// a family whose bulk prompt borrows their tail slots ([`crate::host::bulk::Loan`]).
+    fn part_rooms(&self) -> bool {
+        false
+    }
+
     /// The load's convert step over the stacks the load found: `dims` the
     /// first card layer's first stack's dims, `parts` that layer's parts,
     /// each part's bytes an expert, `sidecar` whether the host reads the r8
@@ -968,6 +974,13 @@ unsafe impl Send for FileSwap {}
 unsafe impl Sync for FileSwap {}
 
 impl FileSwap {
+    /// Whether the card rewrites a staged part before it is an expert's ([`Convert`]): a bulk prompt
+    /// that copies the staged bytes as they are ([`crate::host::bulk`]) does not run on such a load.
+    #[must_use]
+    pub fn converts(&self) -> bool {
+        self.convert.is_some()
+    }
+
     /// The source of `plan`'s layers `layers`, whose routed stacks the load
     /// holds in `w`: the split `file` and the host reading `r8` the load took
     /// (the same sidecar open as the host set's), `set`, the host set the

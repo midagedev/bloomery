@@ -315,6 +315,29 @@ impl PlacedSide {
         )
     }
 
+    /// [`PlacedSide::places_rows`] over one layer's own row of `n_expert` places.
+    pub fn places_in_row(
+        &self,
+        gpu: &Gpu,
+        l: usize,
+        row: &DeviceBuffer<u32>,
+        (ids, m): (&DeviceBuffer<u32>, usize),
+        sel: &mut DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        self.handoff.places().enqueue_places(
+            gpu.stream(),
+            &Places {
+                ids,
+                n: m * self.shape.n_used,
+                map: row,
+                row_off: 0,
+                n_expert: self.shape.n_expert,
+            },
+            gpu.layer_sink(l)?,
+            sel,
+        )
+    }
+
     /// Layer `l`'s row of the slot map's card copy into `map`, in stream order: each expert's
     /// place in the card's stacks, or `HOST` for one the card does not hold, the map a route table
     /// over the layer's ids is built through (`Gemm32Kernels::enqueue_route_remap`: the host's
@@ -412,10 +435,15 @@ pub struct PlacedHost {
     pub side: PlacedSide,
     /// The engine stream, which the machine's give-backs run on.
     stream: Arc<CudaStream>,
+    /// The bulk prompt's copy lane and its loan of the stage card's tail slots, when made
+    /// ([`super::bulk`]).
+    pub bulk: Option<super::bulk::BulkHost>,
 }
 
 impl Drop for PlacedHost {
     fn drop(&mut self) {
+        // The bulk lane's copies end before the slots they fill are freed.
+        self.bulk = None;
         self.shell.hybrid.stop_swap();
     }
 }
@@ -444,6 +472,7 @@ impl PlacedHost {
             shell,
             side,
             stream: gpu.stream_handle(),
+            bulk: None,
         })
     }
 
@@ -606,6 +635,13 @@ impl TierBody for PlacedHost {
 
     fn residency_parts(&mut self) -> Option<ResidencyParts<'_, HostRun>> {
         self.shell.residency_parts(&self.side.slots)
+    }
+
+    fn residency_ready(&mut self) -> Result<(), GpuError> {
+        match self.bulk.as_mut() {
+            Some(b) => b.settle(),
+            None => Ok(()),
+        }
     }
 
     fn serve_chain(&mut self, chain: Chain) -> Result<(), GpuError> {

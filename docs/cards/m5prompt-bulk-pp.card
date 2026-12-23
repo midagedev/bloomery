@@ -1,0 +1,18 @@
+# m5prompt (2026-12-22): the placed Nano's prompt as chunks of up to 4,096 rows walked layer by layer, each block's host experts split
+# between the copy lane and the host's union by the pass's own routing (BLOOMERY_BULK_PROMPT=on), beside the
+# 384-row passes with the prompt stream's admit (off). Both arms read the GDP projections as MXFP8 (track m5decode's load). [derived]
+# from this pair measured at 11:10 on the same flow with a dense tile of its own: 14,856 ids 1,366 ms against 6,271 (+360 %), 3,737
+# ids 529 against 1,581 (+199 %). This source drops that tile for the W8A8 tile over the same form, 0..+20 ms at 14,856 ids by the two
+# tiles' rates alone. The refill of the lent slots falls into the first step after the prompt (8 -> 125 ms and 8 -> 75 ms).
+kind: ab
+question: how much faster is a placed prompt in large chunks with streamed experts, the give-back counted?
+term: a load's first prompt, tok/s @ 14,856 ids of the bench text, generate_mistral5 --placed --ctx 16896, BLOOMERY_DRAFT=off, RTX 5090;
+  arm on = BLOOMERY_BULK_PROMPT=on, arm off = BLOOMERY_BULK_PROMPT=off, one binary; (on - off) / off paired by round. The same sitting
+  reads 3,737 ids, the second prompt of a load (warm, reported apart), the 32 steps after each prompt and the time through the first
+unit: %
+predict: +320..+385
+rounds: 3
+condition: one binary, the arms alternate inside one lease, no other compute process on the card
+decide-in: run the gates on this source and hand it over to land
+decide-below: compare the arms' lane and host counters with the look's before anything lands; the split or the loan moved
+decide-above: check the arms' ids and the off arm's own rate against 2,466 tok/s before crediting the flow

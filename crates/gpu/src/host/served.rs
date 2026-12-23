@@ -45,6 +45,13 @@ pub trait TierBody {
     /// The body's host tier, mutable.
     fn hybrid_mut(&mut self) -> &mut Hybrid<Self::Experts>;
 
+    /// Called before the residency machine moves slots and before the pass that reads them (a
+    /// boundary, a reset): a body that lent slots to a prompt call has them filled again here
+    /// ([`crate::host::bulk::BulkHost::settle`]). The default lent none.
+    fn residency_ready(&mut self) -> Result<(), GpuError> {
+        Ok(())
+    }
+
     /// Called after the residency machine moved slots (a boundary's flips, a reset, a reseed):
     /// a body whose readers keep a copy of the slot map's live counts reads them again. The
     /// default keeps none.
@@ -114,6 +121,7 @@ impl<B: TierBody> HostServed for B {
     /// The machine's boundary at `at` ([`ResidencyGlue::at_boundary`]), its
     /// report logged when a binary asked.
     fn at_boundary(&mut self, stream: &CudaStream, at: BoundaryAt) -> Result<(), GpuError> {
+        self.residency_ready()?;
         match self.residency_parts() {
             Some(ResidencyParts { glue, hybrid, .. }) => glue.at_boundary(hybrid, stream, at),
             None => Ok(()),
@@ -132,6 +140,7 @@ impl<B: TierBody> HostServed for B {
 
     /// The machine reset to its seed ([`ResidencyGlue::reset`]).
     fn residency_reset(&mut self, stream: &CudaStream) -> Result<Option<ResetReport>, GpuError> {
+        self.residency_ready()?;
         let moved = match self.residency_parts() {
             Some(ResidencyParts { glue, hybrid, .. }) => glue.reset(hybrid, stream),
             None => Ok(None),
@@ -146,6 +155,7 @@ impl<B: TierBody> HostServed for B {
         stream: &CudaStream,
         order: &[&[u32]],
     ) -> Result<Option<ResetReport>, GpuError> {
+        self.residency_ready()?;
         let moved = match self.residency_parts() {
             Some(ResidencyParts { glue, hybrid, .. }) => glue.reseed(hybrid, stream, order),
             None => Ok(None),

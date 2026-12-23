@@ -294,7 +294,7 @@ pub(crate) fn is_driver_oom(e: &GpuError) -> bool {
 /// Whether `e` is the card's own memory running out: a room's named refusal
 /// on a card-class room, or the driver's out-of-memory on a plain allocation.
 #[must_use]
-pub(crate) fn is_card_oom(e: &GpuError) -> bool {
+pub fn is_card_oom(e: &GpuError) -> bool {
     matches!(e, GpuError::NoRoom { spill: false, .. }) || is_driver_oom(e)
 }
 

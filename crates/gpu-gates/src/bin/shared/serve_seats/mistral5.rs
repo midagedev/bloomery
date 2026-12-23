@@ -103,7 +103,7 @@ const USAGE: &str = "usage: bloomery-serve --model mistral5 [-m PATH | --hf <rep
 
 /// The placement, host load, residency, caller and start settings the seat acts on, and `BLOOMERY_DRAFT`
 /// (`mtp`, `off`; unset drafts where the block is found). There is no prompt group (a prompt runs
-/// as the pass's units) and no K/V lever (the stores declare no rooms); the expert stream is acted
+/// as the pass's units, a long one as bulk passes) and no K/V lever (the stores declare no rooms); the expert stream is acted
 /// on as `off` and `admit`; no draft width (the depth is `DEFAULT_DRAFT_DEPTH`).
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::DRAFT,
@@ -113,6 +113,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::EXPERT_RANK,
     bloomery_levers::RESIDENCY,
     bloomery_levers::XSTREAM,
+    bloomery_levers::BULK_PROMPT,
     bloomery_levers::HOST_POPULATE,
     bloomery_levers::HOST_LOCK,
     bloomery_levers::CARD_DONTNEED,
@@ -285,14 +286,11 @@ impl Family for Mistral5 {
         place: Place,
         residency: Residency,
     ) -> Result<Option<String>, GateError> {
-        let (gpu, _, body) = m.body_parts(NAME)?;
-        Ok(Some(xstream_rule(
-            gpu,
-            body,
-            set,
-            Stage::of(place),
-            residency,
-        )?))
+        let (gpu, w, body) = m.body_parts(NAME)?;
+        let line = xstream_rule(gpu, body, set, Stage::of(place), residency)?;
+        let levers = bloomery_levers::Levers::from_env().map_err(|e| e.to_string())?;
+        let bulk = body.arm_bulk(gpu, w, levers.bulk_prompt())?;
+        Ok(Some(format!("{line} {bulk}")))
     }
 
     /// The rows of the prompt pass the load holds (`Body::cap`); `None` for a load that steps.

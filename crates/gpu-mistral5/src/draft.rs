@@ -47,12 +47,16 @@ use model_hf::part::Checkpoint;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
+use super::placed::HostEmbed;
 use super::{Body, card_of};
 use crate::block::{BlockIn, FfnIn, FfnSites, MoeSites, Program, ReaderIn, WriterIn};
 use crate::mixer::{Dims, LayerIn, MixerCall, Mixers, WordsAt, attn_qkv, gdp_shape, indexer_kw};
 use crate::moe::{MoeSpec, N_EXPERT};
 use crate::wide::WideSpec;
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace;
+
+#[path = "bulk_draft.rs"]
+mod bulk;
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Draft";
@@ -382,7 +386,7 @@ impl Draft {
     fn rows(
         &mut self,
         (gpu, w_head): (&Gpu, &Weights),
-        embed: &mut super::placed::HostEmbed,
+        embed: &mut HostEmbed,
         hidden: (Option<&DeviceBuffer<f32>>, usize),
         pos: u32,
         (tokens, head): (&[u32], bool),
@@ -832,6 +836,12 @@ impl Body {
 }
 
 impl Draft {
+    /// The draft cache's value rows of positions `0 .. n` on the host, `[n][256]` (a gate's read): each is a projection of
+    /// the trunk's readout row at its position and the id after it, so a row of another pair is another row.
+    pub fn value_rows(&self, gpu: &Gpu, n: usize) -> Result<Vec<f32>, GpuError> {
+        self.mixers.value_rows(gpu, 0, n)
+    }
+
     /// Set or clear a gate's FAIL-first defect ([`Mutant`]).
     pub fn set_mutant(&mut self, mutant: Option<Mutant>) {
         self.mutant = mutant;
