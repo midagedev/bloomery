@@ -124,10 +124,10 @@ pub enum Program {
     /// by name, the softcapped head). It routes no expert: no card leg, every stack refused by
     /// name.
     GlimmerBody,
-    /// The GLM-5.4 body: described, with no program behind it yet. Its routed experts are the
-    /// Flint body's shape on the common pair, so a plan reads them by the same leg as the other
-    /// bodies that run one; the coverage table names no row for it, so every need of its
-    /// description is one no program runs.
+    /// The GLM-5.4 body (`crates/gpu-glmloop`): one stage card running every layer, a region of them
+    /// twice (the latent attention over the lightning indexer's lists, the second walk's joined with a
+    /// window of its own), the routed experts the plan puts on the card (the common pair, the Flint
+    /// body's shape) and the rest on the host tier, beside a shared expert.
     GlmLoopBody,
     /// The host engine (`crates/model`): no card, every layer, the head and the embedding on the
     /// host stage, the matmuls the fused `qdot` kernels run and the routed stacks resident on

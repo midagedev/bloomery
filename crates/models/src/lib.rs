@@ -292,7 +292,8 @@ pub enum Arch {
     /// GLM-5.4: latent attention with a query latent and a lightning indexer over a trunk whose
     /// middle layers run twice, the second pass attending the first's rows beside a window of its
     /// own ([`LoopSpec::later_window`]) and each pass damped by a scalar gate ([`LoopSpec::damp`]);
-    /// a dense lead, then sigmoid-routed experts beside a shared one. No program runs it yet.
+    /// a dense lead, then sigmoid-routed experts beside a shared one. Its program is
+    /// `crates/gpu-glmloop`.
     GlmLoop,
 }
 

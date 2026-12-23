@@ -194,7 +194,7 @@ kimik3 = ["gpu"]
 gemma-embedding2 = ["gpu", "gemma4a", "dep:bloomery-gpu-vision", "dep:bloomery-gpu-gemma-embedding2", "dep:bloomery-serve"]
 gemma4a = ["gpu", "dep:bloomery-gpu-gemma4a", "dep:bloomery-vision"]
 mistrallarge4 = ["gpu", "dep:bloomery-gpu-deepseek41", "dep:bloomery-gpu-mistrallarge4", "bloomery-app/mistrallarge4"]
-glmloop = ["gpu", "dep:bloomery-gpu-glmloop", "dep:bloomery-app", "dep:bloomery-models", "bloomery-app/glmloop"]
+glmloop = ["gpu", "dep:bloomery-gpu-glmloop", "dep:bloomery-app", "dep:bloomery-jinja", "dep:bloomery-models", "bloomery-app/glmloop"]
 # The Mistral 5 card blocks (crates/gpu-mistral5), their gates and its session (serve_seats/mistral5.rs).
 mistral5 = ["gpu", "dep:bloomery-gpu-mistral5", "bloomery-app/mistral5"]
 # --- mistral5-vision (round chonk-vision) ---
@@ -628,6 +628,18 @@ required-features = ["gpu"]
 
 [[bin]]
 name = "gate_glmloop_e2e"
+required-features = ["glmloop"]
+
+# generate_glmloop: GLM-5.4's greedy CLI through the file's chat template, its plan print, and the collector of its
+# importance matrix over the engine's own steps.
+[[bin]]
+name = "generate_glmloop"
+required-features = ["glmloop"]
+
+# ppl_glmloop: GLM-5.4's loss tool — the engine's run of a GGUF over a fixed id file, written as ik's KL-divergence base
+# file, which kld_diff reads.
+[[bin]]
+name = "ppl_glmloop"
 required-features = ["glmloop"]
 
 [[bin]]

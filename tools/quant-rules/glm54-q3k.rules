@@ -1,2 +1,1 @@
-attn_[kv]_b\.weight$=q8_0
 ffn_(down|gate|up)_exps\.weight$=q3_k

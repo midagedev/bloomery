@@ -14,11 +14,16 @@
 #           file of them plans no expert on the card); every other matrix is Q8_0. Written from the cut, RULES the two lines
 #           `ffn_(gate|up)_exps\.weight$=q5_k` and `ffn_down_exps\.weight$=q6_k`:
 #             bloomery-quantize --hf <the cut> <this file> Q8_0 --tensor-type-file RULES --cpu
+#           GGUF_FIXTURE_MIX is the same cut in the released file's mix (Q3_K experts over the Q4_K_M trunk), which the gate's
+#           recipe hands the gate beside it:
+#             bloomery-quantize --hf <the cut> <this file> Q4_K_M --tensor-type-file tools/quant-rules/glm54-q3k.rules --cpu
+#   IK      empty: ik has no `glm_loop`, so no reference of the family is ik's.
 #
 # SC2034: every name here is read by the file that sources this one.
 # shellcheck disable=SC2034
 MODEL_NAME=glm_loop
-: "${IK:=/home/user/ik-idxkey}"
+: "${IK:=}"
 MODEL=${BLOOMERY_REF_MODEL:-}
 GGUF_MODEL=${BLOOMERY_REF_GGUF_MODEL:-}
 GGUF_FIXTURE=glm54-gguf/glm54-cut.q5k.gguf
+GGUF_FIXTURE_MIX=glm54-gguf/glm54-cut.q3k.gguf

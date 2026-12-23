@@ -278,6 +278,19 @@ pub fn list_visits(spec: &ModelSpec) -> Vec<usize> {
         .collect()
 }
 
+/// For each visit of `spec` in run order, whether a list is joined with the later walk's window ahead of
+/// its attention: a visit of a walk past the first whose list ([`list_visits`]) is not the one joined
+/// last. The visits after it that read the same list share the joined one.
+#[must_use]
+pub fn list_joins(spec: &ModelSpec) -> Vec<bool> {
+    let mut joined = None;
+    spec.visits()
+        .iter()
+        .zip(list_visits(spec))
+        .map(|(v, list)| v.pass > 0 && joined.replace(list) != Some(list))
+        .collect()
+}
+
 /// The most positions a load of the file `spec` describes serves: its `ctx_train`. The indexer picks
 /// `top_k` positions of any depth, so the trained context is the only bound; a context past it is
 /// refused by name, never cut.
@@ -392,6 +405,34 @@ mod tests {
         assert!((26..82).all(|slot| (26..54).contains(&lists[slot])));
         let own = (0..106).filter(|&slot| lists[slot] == slot).count();
         assert_eq!(own, 21, "the full layers, each once");
+    }
+
+    /// The second walk joins a list with its window once for each full layer of the loop, at that
+    /// layer's own visit: seven times on the released file (layers 26, 30, .. 50, slots 54, 58, .. 78),
+    /// once on the cut, whose loop keeps one full layer. No visit of a first walk joins. Mutant (red on
+    /// the released file, green on the cut): a walk that joins at its first visit alone.
+    #[test]
+    fn the_second_walk_joins_a_list_for_each_full_layer() {
+        let cut = cut_of(&header::released()).expect("cuts");
+        let cut = read(&header::file("joins-cut", &cut))
+            .expect("describes")
+            .spec;
+        for (tag, spec, want) in [
+            (
+                "released",
+                released(),
+                (54..82).step_by(4).collect::<Vec<_>>(),
+            ),
+            ("cut", cut, vec![4]),
+        ] {
+            let (joins, lists) = (list_joins(&spec), list_visits(&spec));
+            let at: Vec<usize> = (0..joins.len()).filter(|&k| joins[k]).collect();
+            assert_eq!(at, want, "{tag}");
+            let visits = spec.visits();
+            for k in at {
+                assert_eq!(visits[lists[k]].layer, visits[k].layer, "{tag} slot {k}");
+            }
+        }
     }
 
     /// Each layer as the checkpoint runs it: the latent block's widths, the roped tail, the indexer

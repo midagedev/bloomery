@@ -15,7 +15,7 @@
 //! as a string), the conditional expression, `and`/`or`/`not`/`in`,
 //! comparisons (a tuple literal only as the right side of `in`/`not in`
 //! and as the value of a `separators=` argument, where it reads as a list), `+`/`-`/`*`/`/`/`//`/`%`/`~` (Python's rounding of `//` and
-//! `%`), subscripts (a string's by character) and slices `[start:stop:step]`
+//! `%`), subscripts (a string's by character; `x.0` is `x[0]`) and slices `[start:stop:step]`
 //! (Python's rules), string literals with Python's escapes,
 //! `.items()`/`.keys()`/`.values()`/`.get()`/`.strip()`/`.lstrip()`/
 //! `.rstrip()`/`.split()`/`.startswith()`/`.endswith()`/`.format()` with Python's
@@ -818,7 +818,10 @@ impl Lexer {
                 while i < cs.len() && (cs[i].is_ascii_digit() || cs[i] == '_') {
                     i += 1;
                 }
-                let float = i + 1 < cs.len() && cs[i] == '.' && cs[i + 1].is_ascii_digit();
+                // Right after a dot the digits are a subscript, never a float: `x.0.1` is `x[0][1]`.
+                let subscript = start > 0 && cs[start - 1] == '.';
+                let float =
+                    !subscript && i + 1 < cs.len() && cs[i] == '.' && cs[i + 1].is_ascii_digit();
                 if float {
                     i += 1;
                     while i < cs.len() && cs[i].is_ascii_digit() {
@@ -1108,7 +1111,13 @@ impl Lexer {
         let mut e = self.primary()?;
         loop {
             if self.eat_op(".") {
-                e = Expr::Attr(Box::new(e), self.name()?);
+                e = match self.peek() {
+                    Some(&Tok::Int(n)) => {
+                        self.at += 1;
+                        Expr::Index(Box::new(e), Box::new(Expr::Lit(Value::from(n))))
+                    }
+                    _ => Expr::Attr(Box::new(e), self.name()?),
+                };
             } else if self.eat_op("[") {
                 let lo = self.slice_part()?;
                 if self.eat_op(":") {
@@ -5919,6 +5928,47 @@ mod tests {
     #[test]
     fn glimmer_template_renders_as_jinja2() {
         renders_as_jinja2(GLIMMER, GLIMMER_RENDERS, 16);
+    }
+
+    const GLM54: &str = include_str!("../tests/fixtures/glm54-chat-template.jinja");
+    const GLM54_RENDERS: &str = include_str!("../tests/fixtures/glm54-renders.json");
+
+    /// GLM-5.4's chat template renders as Python's jinja2 renders it in the Hugging Face
+    /// environment, on every case of `glm54-renders.json`: the effort line, the thinking spans of
+    /// earlier turns kept and cleared, the content parts, the tool schemas with a deferred tool left
+    /// out, tool answers put back in their calls' order by id, the same answers left as they are
+    /// where an id repeats, a list of outputs in one tool turn, and a deferred tool's schema given
+    /// by reference (`m.content.0.type`, a subscript written after a dot).
+    #[test]
+    fn glm54_template_renders_as_jinja2() {
+        renders_as_jinja2(GLM54, GLM54_RENDERS, 17);
+    }
+
+    /// An integer after a dot is a subscript, as jinja2's parser reads it: of a list and of a
+    /// string, one after another with no float between them, undefined past the end; a float
+    /// elsewhere is a float, and any other token after a dot is refused.
+    #[test]
+    fn an_integer_after_a_dot_is_a_subscript() {
+        let Value::Object(vars) = serde_json::json!({
+            "x": [["a", "b"], {"k": ["c"]}], "s": "de", "y": [1.5]
+        }) else {
+            unreachable!()
+        };
+        for (src, want) in [
+            ("{{ x.0.1 }}", "b"),
+            ("{{ x.1.k.0 }}", "c"),
+            ("{{ s.1 }}", "e"),
+            ("{{ x.7 is defined }}", "False"),
+            ("{{ x.0.7 is defined }}", "False"),
+            ("{{ y.0 + 0.5 }}", "2.0"),
+        ] {
+            let t = ChatTemplate::parse(src).expect(src);
+            assert_eq!(t.render(&vars).expect(src), want, "{src}");
+        }
+        for src in ["{{ x.'k' }}", "{{ x. }}", "{{ x.[0] }}"] {
+            let e = ChatTemplate::parse(src).err().expect(src);
+            assert!(e.0.contains("expected a name"), "{src}: {e:?}");
+        }
     }
 
     /// `unique(case_sensitive=False, attribute=None)` as jinja2's `do_unique`: strings compare in

@@ -5,7 +5,8 @@
 //! The trunk is walked by visit ([`models::ModelSpec::visits`]): a stored layer the loop runs twice
 //! has two visits over the same weights and one cache tensor, the first walk's rows by position and
 //! the second's behind them in a ring ([`Ring`]). Which list a visit reads is
-//! [`model::arch::glm_loop::spec::list_visits`]' answer.
+//! [`model::arch::glm_loop::spec::list_visits`]' answer, and which visits join a list with the
+//! window is [`model::arch::glm_loop::spec::list_joins`]'.
 //!
 //! Nothing the step reads depends on the position but the few words and the embedding row the
 //! refresh writes, so one captured chain serves every position.
@@ -117,9 +118,11 @@ struct Stages {
 /// The body ([module doc](self)).
 pub struct Body {
     pub(crate) sh: Shape,
-    /// The walk, and for each visit the stored layer whose list it reads.
+    /// The walk, and for each visit the stored layer whose list it reads and whether that list is
+    /// joined with the later walk's window ahead of it.
     pub(crate) visits: Vec<Visit>,
     pub(crate) listers: Vec<usize>,
+    pub(crate) joins: Vec<bool>,
     /// Per stored layer: its kind, its attention and its stores.
     pub(crate) kinds: Vec<LayerKind>,
     pub(crate) layers: Vec<Layer>,
@@ -368,6 +371,7 @@ impl Body {
         let body = Body {
             visits,
             listers,
+            joins: spec::list_joins(described),
             kinds: described.layers.iter().map(LayerKind::of).collect(),
             k: Kernels::load(gpu, &sh)?,
             acts: Acts::new(stream, layers.iter().flat_map(Layer::sites))?,

@@ -658,21 +658,6 @@ impl<H> PlanInputs<H> {
         Ok(self)
     }
 
-    /// `self` with every latent layer's rows priced for `fmt` ([`KvLayout::with_latent_kv`]).
-    pub fn with_latent_kv(mut self, fmt: KvSideFmt) -> Result<PlanInputs<H>, PlacementError> {
-        self.kv = self.kv.with_latent_kv(fmt)?;
-        Ok(self)
-    }
-
-    /// `self` for a body whose widest launch appends `batch` rows ([`KvLayout::with_pass_rows`]).
-    #[must_use]
-    pub fn with_pass_rows(self, batch: NonZeroU64) -> PlanInputs<H> {
-        PlanInputs {
-            kv: self.kv.with_pass_rows(batch),
-            ..self
-        }
-    }
-
     /// `self` with a load that makes `bytes` of card buffers beside the plan's terms
     /// ([`PlanInputs::prompt_reserve`]).
     #[must_use]

@@ -8,6 +8,7 @@
 
 mod attn;
 pub mod body;
+pub mod collect;
 mod ffn;
 mod step;
 mod taps;

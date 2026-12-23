@@ -253,8 +253,8 @@ pub(crate) mod header {
             names::FFN_GATE_EXPS | names::FFN_UP_EXPS => mix.gate_up,
             names::FFN_DOWN_EXPS => mix.down,
             names::FFN_GATE_INP => Ty::F32,
-            // Rows of the unrotated key values, 192 in the released model: no whole block of 256.
-            names::ATTN_K_B => Ty::Q8_0,
+            // The per-head matrices, in the one form the body reads them in.
+            names::ATTN_K_B | names::ATTN_V_B => Ty::Q8_0,
             _ if dims.len() == 1 => Ty::F32,
             _ => mix.trunk,
         };

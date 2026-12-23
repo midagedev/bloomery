@@ -263,12 +263,12 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
 
 /// A glm_loop set: the latent attention's and the indexer's projections take the file type, the
 /// routers, the correction bias, the index key's norm and the one-row damp gates keep theirs, and
-/// `attn_k_b`, 192 columns, takes Q8_0 under every file type, where a rule that types it in
-/// super-blocks is refused by name and another architecture's is refused as ever. The all-Q3_K
-/// file is the Q4_K_M trunk under one rule. Mutant (red at every file type): the row of
-/// `ARCH_NARROW` out.
+/// the per-head latent matrices take Q8_0 under every file type, the one form the body reads them in.
+/// A rule that types `attn_k_b`, 192 columns, in super-blocks is refused by name and another
+/// architecture's is refused as ever. The all-Q3_K file is the Q4_K_M trunk under one rule. Mutants
+/// (red at every file type): either row of `ARCH_TYPED` out.
 #[test]
-fn a_glm_loop_set_types_its_narrow_key_projection_q8_0() {
+fn a_glm_loop_set_types_its_per_head_latent_matrices_q8_0() {
     use GgmlType::*;
     let m = Model {
         arch: "glm_loop",
@@ -297,7 +297,7 @@ fn a_glm_loop_set_types_its_narrow_key_projection_q8_0() {
     assert_eq!(
         got,
         [
-            Q3_K, Q6_K, F32, Q3_K, Q3_K, Q8_0, Q3_K, Q4_K, Q3_K, F32, F32, F32, Q3_K, Q4_K, Q3_K
+            Q3_K, Q6_K, F32, Q3_K, Q3_K, Q8_0, Q8_0, Q4_K, Q3_K, F32, F32, F32, Q3_K, Q4_K, Q3_K
         ]
     );
     let rule = r"ffn_(down|gate|up)_exps\.weight$=q3_k";
@@ -305,7 +305,7 @@ fn a_glm_loop_set_types_its_narrow_key_projection_q8_0() {
     assert_eq!(
         got,
         [
-            Q4_K, Q6_K, F32, Q4_K, Q4_K, Q8_0, Q4_K, Q4_K, Q4_K, F32, F32, F32, Q3_K, Q3_K, Q4_K
+            Q4_K, Q6_K, F32, Q4_K, Q4_K, Q8_0, Q8_0, Q4_K, Q4_K, F32, F32, F32, Q3_K, Q3_K, Q4_K
         ]
     );
     let narrow = |arch: &'static str, rule: &str| {

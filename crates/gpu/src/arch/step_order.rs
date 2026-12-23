@@ -378,7 +378,8 @@ pub fn of(arch: model::arch::Arch) -> StepOrder {
         // The glimmer body (`crates/gpu-glimmer`) launches no ordered table of its own: the listing
         // is neutral, every site once, so a fault word still decodes.
         Arch::MuseGlimmer => ("MuseGlimmer", FaultSite::ALL),
-        // Reader only: a neutral decoding order, not a runnable step.
+        // The glm_loop body (`crates/gpu-glmloop`) launches no ordered table of its own: the listing
+        // is neutral, every site once, so a fault word still decodes.
         Arch::GlmLoop => ("GlmLoop", FaultSite::ALL),
     };
     StepOrder { arch: name, sites }

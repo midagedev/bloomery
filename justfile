@@ -3226,11 +3226,13 @@ gate-gpu-ernie55-e2e:
 
 # The glm_loop one-token body (crates/gpu-glmloop) end to end on the cut's GGUF, against the four reference sets of the Hugging
 # Face forward (`fx-tf-glm54`; tools/ref/glm54-dump.sh): every visit's row, both walks' damp values and committed rows, each full
-# layer's list, the routed picks, the last logits and the 16 greedy ids, over three loads (the whole plan on the card, half of the routed
-# experts on the host, a selection of 64 rows); then the captured chain against the eager one, and a cut inside the second walk's ring.
+# layer's list, the routed picks, the last logits and the 16 greedy ids, over the experts on the card, on the host, half on each, and a
+# selection of 64 rows; the cut in the released file's mix (GGUF_FIXTURE_MIX) with them on the host and half of each layer paged through
+# the NVMe tier; one prompt's logits between the loads; the captured chain against the eager one, a cut inside the second walk's ring, and
+# the importance collector's counts over a looped layer's two visits. Its two files are read from the page cache: 36 s on one RTX 5090.
 # Fixture-only (tools/ref/fixture-only.sh): the sets are the cut's.
 gate-gpu-glmloop-e2e:
-    BLOOMERY_MODEL=glm_loop ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glmloop-e2e && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glmloop --release --bin gate_glmloop_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glmloop_e2e "$__g"'
+    BLOOMERY_MODEL=glm_loop ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glmloop-e2e && __g=$(. tools/ref/ref-paths.sh && gguf_model) && __m=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_MIX") && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glmloop --release --bin gate_glmloop_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glmloop_e2e "$__g" "$__m"'
 
 # bloomery-quantize on ERNIE 5.5 Flash Preview (crates/model-hf/tests/ernie55_quantize.rs; docs/quantize.md's ERNIE rows), host only
 # (--cpu, no card): a toy folder of the three layer kinds in every stored format through the plan (the FP8 128-block projections Q8_0 by

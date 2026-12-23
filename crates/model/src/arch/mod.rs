@@ -306,8 +306,8 @@ pub enum Arch {
     Mistral5,
     /// GLM-5.4 (`glm_loop`): latent attention under a lightning indexer whose lists shared layers
     /// reuse, sigmoid-routed experts beside a shared one, and a run of layers walked twice, the
-    /// second walk attending the first's rows beside a window of its own. No executable program is
-    /// registered.
+    /// second walk attending the first's rows beside a window of its own. Its card program is
+    /// `crates/gpu-glmloop`.
     GlmLoop,
 }
 

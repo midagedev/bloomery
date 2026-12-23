@@ -3,7 +3,7 @@
 //! ([`KvLayout::of_visits`]): a latent row a position on every layer, an index key a position on
 //! each layer that runs an indexer, and on a layer the loop walks twice a short ring of rows behind
 //! the first walk's, in the same tensor. The latent rows are f16 unless a load asks for another
-//! format ([`PlanInputs::with_latent_kv`]).
+//! format ([`KvLayout::with_latent_kv`]).
 //!
 //! The card experts' formats are the common leg's (`Program::GlmLoopBody`'s rule): a layer whose
 //! gate and up are of one type the leg runs and whose down it reads over its 128-value form is a
@@ -47,9 +47,9 @@ pub const ATTN_ROWS: usize = 8;
 pub const IDX_CHUNK: usize = 16;
 
 /// The selected latent flash's segments past one segment's keys, and a segment's keys: the flash
-/// kernels' own (`flash::SEGMENTS`, `seg_keys`).
-const FLASH_SEGMENTS: u64 = 80;
-const SEG_KEYS: u64 = 64;
+/// kernels' own, which the body holds these to.
+pub const FLASH_SEGMENTS: u64 = 80;
+pub const SEG_KEYS: u64 = 64;
 
 /// The bytes of indexer scores a position of the context takes on the card: one f32 a row an indexer
 /// launch scores, on one scratch every full layer uses in turn.
@@ -177,12 +177,10 @@ impl PlanInputs {
     pub fn describe(split: &Split) -> Result<PlanInputs, PlacementError> {
         let hp = Hparams::read(split)?;
         let read = spec::read(split)?;
-        let tier = place_hybrid::tier_places_bytes(PROMPT_ROWS, hp.n_used);
         let reserve = prompt_reserve_bytes(&hp, &read.spec, &read.tensors, PROMPT_ROWS as u64)?;
         Ok(PlanInputs::new(ENGINE, hp, read.tensors, read.spec)?
             .with_position_scratch(index_scores_row_bytes())
             .with_prompt_reserve(reserve)
-            .with_tier_reserve(tier)
             .with_nvme_tier())
     }
 }
@@ -243,11 +241,11 @@ mod tests {
         let inputs = PlanInputs::describe(&file("stores", &released())).expect("describes");
         let one = |fmt| {
             inputs
+                .kv
                 .clone()
                 .with_latent_kv(fmt)
                 .expect("512 values are whole blocks")
                 .with_pass_rows(NonZeroU64::MIN)
-                .kv
         };
         let ring_rows = 28 * 128;
         for (fmt, row, position) in [
@@ -332,7 +330,8 @@ mod tests {
                 (262_144, KvSideFmt::Hq4),
             ] {
                 let at = format!("{gate_up:?}/{down:?} ctx={ctx} kv={}", fmt.name());
-                let inputs = base.clone().with_latent_kv(fmt).expect("whole blocks");
+                let mut inputs = base.clone();
+                inputs.kv = inputs.kv.with_latent_kv(fmt).expect("whole blocks");
                 let plan = inputs
                     .plan(&machine, ctx, &PlanLevers::default())
                     .unwrap_or_else(|e| panic!("{at}: {e}"));

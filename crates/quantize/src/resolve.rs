@@ -80,15 +80,22 @@ pub const ARCHS: &[(&str, &str)] = &[
          norm rule, `ffn_gate_inp.weight` the gate rule and the damp gates are one row, which it \
          never quantizes; the latent attention's projections, the indexer's and \
          `nextn.eh_proj` are OTHER, the file type's type, and the rest takes the standard logic. \
-         `attn_k_b`, whose rows hold no whole super-block, has a row of [`ARCH_NARROW`]",
+         `attn_k_b`, whose rows hold no whole super-block, and `attn_v_b` have rows of \
+         [`ARCH_TYPED`]",
     ),
 ];
 
-/// The tensors of one architecture whose rows hold no whole 256-value super-block, by their name's
-/// ending, and the type they take where neither a rule nor a flag types them. llama-quantize
-/// falls back there to a type of 32-value blocks this port does not write (Q4_0, Q5_0);
-/// Q8_0 is the one such type it does. Every other such tensor is refused by name.
-const ARCH_NARROW: &[(&str, &str, GgmlType)] = &[("glm_loop", ".attn_k_b.weight", GgmlType::Q8_0)];
+/// The tensors of one architecture that do not follow the file type, by their name's ending, and the
+/// type they take where neither a rule nor a flag types them.
+///
+/// `attn_k_b`'s rows hold no whole 256-value super-block: llama-quantize falls back there to a type of
+/// 32-value blocks this port does not write (Q4_0, Q5_0), and Q8_0 is the one such type it does. Every
+/// other such tensor is refused by name. `attn_v_b`'s rows hold two, but the body reads the two
+/// per-head latent matrices as Q8_0 planes alone, so a set of another type would load on nothing.
+const ARCH_TYPED: &[(&str, &str, GgmlType)] = &[
+    ("glm_loop", ".attn_k_b.weight", GgmlType::Q8_0),
+    ("glm_loop", ".attn_v_b.weight", GgmlType::Q8_0),
+];
 
 /// What a set of one architecture keeps as converted: `tensor_allows_quantization`'s rows keyed to an architecture,
 /// each a fragment a tensor's name holds or a tensor's whole name. A set of an architecture no row names takes the
@@ -602,10 +609,10 @@ pub fn resolve(
             None => false,
         };
         if !manual {
-            let narrow = ARCH_NARROW
+            let typed = ARCH_TYPED
                 .iter()
                 .find(|&&(arch, end, _)| arch == m.arch && t.name.ends_with(end));
-            new_type = match narrow {
+            new_type = match typed {
                 Some(&(_, _, ty)) => ty,
                 None => type_impl(&mut st, m, o, t, new_type, cat)?,
             };

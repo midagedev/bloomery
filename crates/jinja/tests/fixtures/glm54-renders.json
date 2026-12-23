@@ -1,0 +1,887 @@
+{
+  "template": "glm54-chat-template.jinja",
+  "reference": "jinja2 3.1.2 (Python 3.12.3), the Hugging Face chat-template environment (ImmutableSandboxedEnvironment with trim_blocks, lstrip_blocks, the loopcontrols extension and the generation tag; tojson = json.dumps with ensure_ascii=False, indent=None, separators=None, sort_keys=False as defaults; the global raise_exception; no strftime_now); a case jinja2 refused carries its error in place of a prompt. Script: crates/jinja/tests/fixtures/render_glm54.py, run as `python3 render_glm54.py glm54-chat-template.jinja > glm54-renders.json`",
+  "cases": [
+    {
+      "name": "a user turn, the default effort",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hi<|assistant|><think>"
+    },
+    {
+      "name": "effort low",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "reasoning_effort": "low"
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Hi<|assistant|><think>"
+    },
+    {
+      "name": "effort high",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "reasoning_effort": "high"
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: High<|user|>Hi<|assistant|><think>"
+    },
+    {
+      "name": "an effort the template does not name is its default",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "reasoning_effort": "medium"
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hi<|assistant|><think>"
+    },
+    {
+      "name": "a system turn, Korean, no generation prompt",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "짧게 답하라."
+          },
+          {
+            "role": "user",
+            "content": "하늘은 왜 파란가? ☃ \"quoted\""
+          }
+        ],
+        "add_generation_prompt": false
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>짧게 답하라.<|user|>하늘은 왜 파란가? ☃ \"quoted\""
+    },
+    {
+      "name": "content parts",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Look: "
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "x"
+                }
+              },
+              {
+                "type": "video",
+                "video": "y"
+              },
+              {
+                "type": "input_audio",
+                "input_audio": {}
+              },
+              " and tell me."
+            ]
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Look: <|begin_of_image|><|image|><|end_of_image|><|begin_of_video|><|video|><|end_of_video|><|begin_of_audio|><|end_of_audio|> and tell me.<|assistant|><think>"
+    },
+    {
+      "name": "thinking of earlier turns kept",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "1+1?"
+          },
+          {
+            "role": "assistant",
+            "content": "2",
+            "reasoning_content": "Add."
+          },
+          {
+            "role": "user",
+            "content": "And 2+2?"
+          },
+          {
+            "role": "assistant",
+            "content": "<think>Add again.</think>\n4 "
+          },
+          {
+            "role": "user",
+            "content": "Thanks."
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>1+1?<|assistant|><think>Add.</think>2<|user|>And 2+2?<|assistant|><think>Add again.</think>4<|user|>Thanks.<|assistant|><think>"
+    },
+    {
+      "name": "thinking of earlier turns cleared",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "1+1?"
+          },
+          {
+            "role": "assistant",
+            "content": "2",
+            "reasoning_content": "Add."
+          },
+          {
+            "role": "user",
+            "content": "And 2+2?"
+          },
+          {
+            "role": "assistant",
+            "content": "<think>Add again.</think>\n4 "
+          },
+          {
+            "role": "user",
+            "content": "Thanks."
+          }
+        ],
+        "add_generation_prompt": true,
+        "clear_thinking": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>1+1?<|assistant|><think></think>2<|user|>And 2+2?<|assistant|><think></think>4<|user|>Thanks.<|assistant|><think>"
+    },
+    {
+      "name": "two tools, one deferred",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              },
+              "strict": true
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "The time now.",
+              "parameters": {
+                "type": "object",
+                "properties": {}
+              },
+              "defer_loading": true
+            }
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Hi<|assistant|><think>"
+    },
+    {
+      "name": "answers put in their calls' order",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3,
+                    "detail": {
+                      "hourly": true,
+                      "n": [
+                        1,
+                        2.5,
+                        null
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "Busan 9"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "Seoul 3"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              },
+              "strict": true
+            }
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Seoul and Busan?<|assistant|><think>Two cities.</think>Checking.<tool_call>get_weather<arg_key>location</arg_key><arg_value>서울</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>detail</arg_key><arg_value>{\"hourly\": true, \"n\": [1, 2.5, null]}</arg_value></tool_call><tool_call>get_weather<arg_key>location</arg_key><arg_value>Busan</arg_value></tool_call><|observation|><tool_response>Seoul 3</tool_response><tool_response>Busan 9</tool_response><|assistant|><think>"
+    },
+    {
+      "name": "an answer's id twice: the order they came in",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3,
+                    "detail": {
+                      "hourly": true,
+                      "n": [
+                        1,
+                        2.5,
+                        null
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "Busan 9"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "Busan 8"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              },
+              "strict": true
+            }
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Seoul and Busan?<|assistant|><think>Two cities.</think>Checking.<tool_call>get_weather<arg_key>location</arg_key><arg_value>서울</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>detail</arg_key><arg_value>{\"hourly\": true, \"n\": [1, 2.5, null]}</arg_value></tool_call><tool_call>get_weather<arg_key>location</arg_key><arg_value>Busan</arg_value></tool_call><|observation|><tool_response>Busan 9</tool_response><tool_response>Busan 8</tool_response><|assistant|><think>"
+    },
+    {
+      "name": "an answer whose id no call has",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3,
+                    "detail": {
+                      "hourly": true,
+                      "n": [
+                        1,
+                        2.5,
+                        null
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c9",
+            "content": "?"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "Seoul 3"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              },
+              "strict": true
+            }
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Seoul and Busan?<|assistant|><think>Two cities.</think>Checking.<tool_call>get_weather<arg_key>location</arg_key><arg_value>서울</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>detail</arg_key><arg_value>{\"hourly\": true, \"n\": [1, 2.5, null]}</arg_value></tool_call><tool_call>get_weather<arg_key>location</arg_key><arg_value>Busan</arg_value></tool_call><|observation|><tool_response>?</tool_response><tool_response>Seoul 3</tool_response><|assistant|><think>"
+    },
+    {
+      "name": "answers in one turn's list of outputs",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3,
+                    "detail": {
+                      "hourly": true,
+                      "n": [
+                        1,
+                        2.5,
+                        null
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "content": [
+              {
+                "tool_call_id": "c1",
+                "output": "Busan 9"
+              },
+              {
+                "tool_call_id": "c2",
+                "output": [
+                  {
+                    "type": "text",
+                    "text": "Seoul "
+                  },
+                  "3"
+                ]
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              },
+              "strict": true
+            }
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Seoul and Busan?<|assistant|><think>Two cities.</think>Checking.<tool_call>get_weather<arg_key>location</arg_key><arg_value>서울</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>detail</arg_key><arg_value>{\"hourly\": true, \"n\": [1, 2.5, null]}</arg_value></tool_call><tool_call>get_weather<arg_key>location</arg_key><arg_value>Busan</arg_value></tool_call><|observation|><tool_response>Seoul 3</tool_response><tool_response>Busan 9</tool_response><|assistant|><think>"
+    },
+    {
+      "name": "a deferred tool given by reference",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3,
+                    "detail": {
+                      "hourly": true,
+                      "n": [
+                        1,
+                        2.5,
+                        null
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": [
+              {
+                "type": "tool_reference",
+                "name": "get_time"
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "Seoul 3"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              },
+              "strict": true
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "The time now.",
+              "parameters": {
+                "type": "object",
+                "properties": {}
+              },
+              "defer_loading": true
+            }
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Seoul and Busan?<|assistant|><think>Two cities.</think>Checking.<tool_call>get_weather<arg_key>location</arg_key><arg_value>서울</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>detail</arg_key><arg_value>{\"hourly\": true, \"n\": [1, 2.5, null]}</arg_value></tool_call><tool_call>get_weather<arg_key>location</arg_key><arg_value>Busan</arg_value></tool_call><|observation|><tool_response>Seoul 3</tool_response><tool_response><tools>\n{\"name\": \"get_time\", \"description\": \"The time now.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n</tools></tool_response><|assistant|><think>"
+    },
+    {
+      "name": "a reference inside a list of outputs",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3,
+                    "detail": {
+                      "hourly": true,
+                      "n": [
+                        1,
+                        2.5,
+                        null
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "content": [
+              {
+                "tool_call_id": "c2",
+                "output": [
+                  {
+                    "type": "tool_reference",
+                    "name": "get_time"
+                  }
+                ]
+              },
+              {
+                "tool_call_id": "c1",
+                "output": "Busan 9"
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              },
+              "strict": true
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "The time now.",
+              "parameters": {
+                "type": "object",
+                "properties": {}
+              },
+              "defer_loading": true
+            }
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Seoul and Busan?<|assistant|><think>Two cities.</think>Checking.<tool_call>get_weather<arg_key>location</arg_key><arg_value>서울</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>detail</arg_key><arg_value>{\"hourly\": true, \"n\": [1, 2.5, null]}</arg_value></tool_call><tool_call>get_weather<arg_key>location</arg_key><arg_value>Busan</arg_value></tool_call><|observation|><tool_response><tools>\n{\"name\": \"get_time\", \"description\": \"The time now.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n</tools></tool_response><tool_response>Busan 9</tool_response><|assistant|><think>"
+    },
+    {
+      "name": "an answer in text parts, then the turn goes on",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3,
+                    "detail": {
+                      "hourly": true,
+                      "n": [
+                        1,
+                        2.5,
+                        null
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": [
+              {
+                "type": "text",
+                "text": "Seoul 3"
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": ""
+          },
+          {
+            "role": "assistant",
+            "content": "Seoul 3, Busan unknown."
+          },
+          {
+            "role": "user",
+            "content": "Thanks."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              },
+              "strict": true
+            }
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Seoul and Busan?<|assistant|><think>Two cities.</think>Checking.<tool_call>get_weather<arg_key>location</arg_key><arg_value>서울</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>detail</arg_key><arg_value>{\"hourly\": true, \"n\": [1, 2.5, null]}</arg_value></tool_call><tool_call>get_weather<arg_key>location</arg_key><arg_value>Busan</arg_value></tool_call><|observation|><tool_response>Seoul 3</tool_response><tool_response></tool_response><|assistant|><think></think>Seoul 3, Busan unknown.<|user|>Thanks.<|assistant|><think>"
+    },
+    {
+      "name": "an answer with no call before it",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Time?"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "t1",
+            "content": "12:00"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Time?<|observation|><tool_response>12:00</tool_response><|assistant|><think>"
+    }
+  ]
+}

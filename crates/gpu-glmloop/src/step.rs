@@ -23,6 +23,7 @@ use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 
 use crate::attn::{Cx, LayerStore, Scratch, Walk};
 use crate::body::{Body, LoopParts, Rows, STEP};
+use crate::collect;
 use crate::ffn::Routed;
 use crate::taps::Taps;
 use crate::tensors::Layer;
@@ -45,6 +46,7 @@ pub(crate) fn enqueue(
         },
         visits: &body.visits,
         listers: &body.listers,
+        joins: &body.joins,
         kinds: &body.kinds,
         layers: &body.layers,
         stores: &mut body.stores,
@@ -54,7 +56,6 @@ pub(crate) fn enqueue(
         rows: &mut body.rows,
         ffn: &mut body.ffn,
         taps: body.taps.as_mut(),
-        joined_from: None,
         head,
     };
     let steps = Overlap {
@@ -69,6 +70,7 @@ struct Step<'a> {
     cx: Cx<'a>,
     visits: &'a [Visit],
     listers: &'a [usize],
+    joins: &'a [bool],
     kinds: &'a [LayerKind],
     layers: &'a [Layer],
     stores: &'a mut [LayerStore],
@@ -78,8 +80,6 @@ struct Step<'a> {
     rows: &'a mut Rows,
     ffn: &'a mut Routed,
     taps: Option<&'a mut Taps>,
-    /// The stored layer whose list the joined one was made of, once one was.
-    joined_from: Option<usize>,
     head: &'a mut Head,
 }
 
@@ -149,11 +149,8 @@ impl Step<'_> {
         }
     }
 
-    /// The second walk's list of `lister`'s, joined with the ring's window unless it already is.
+    /// The second walk's list: `lister`'s, joined with the ring's window.
     fn join(&mut self, lister: usize) -> Result<(), GpuError> {
-        if self.joined_from == Some(lister) {
-            return Ok(());
-        }
         let (gpu, sh) = (self.cx.gpu, &self.cx.sh);
         let index = self.stores[lister]
             .index
@@ -176,16 +173,14 @@ impl Step<'_> {
                 out: &mut self.rows.joined,
                 live: &mut self.rows.live,
             },
-        )?;
-        self.joined_from = Some(lister);
-        Ok(())
+        )
     }
 
     /// Visit `k`'s attention and its residual add, into the block's input row.
     fn attend(&mut self, k: usize) -> Result<(), GpuError> {
         let (v, lister) = (self.visits[k], self.listers[k]);
         let l = v.layer as usize;
-        if v.pass > 0 {
+        if self.joins[k] {
             self.join(lister)?;
         }
         let Rows {
@@ -232,7 +227,9 @@ impl<'a> LayerProgram for Step<'a> {
         let (gpu, w) = (self.cx.gpu, self.cx.w);
         if self.kinds[l].host_leg() {
             let x1 = &self.rows.ffn_inp;
-            return shared_routed::front(gpu, w, self.ffn, x1, (port.hybrid(), l));
+            shared_routed::front(gpu, w, self.ffn, x1, (port.hybrid(), l))?;
+            let read = (port.hybrid().boundary().normed(), self.ffn.route_ids());
+            return collect::routed(gpu, l, read, self.cx.sh.hidden);
         }
         let Rows {
             x,
@@ -243,6 +240,7 @@ impl<'a> LayerProgram for Step<'a> {
         } = &mut *self.rows;
         let out = dest(x, self.head, (k, self.visits.len()));
         shared_routed::dense(gpu, w, self.ffn, l, (ffn_inp, xn, delta), out)?;
+        collect::dense(gpu, l, xn, self.cx.sh.hidden)?;
         self.leave(k)
     }
 

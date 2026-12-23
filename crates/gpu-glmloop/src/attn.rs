@@ -22,9 +22,14 @@ use bloomery_gpu::site::{Form, KGemvKernels};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
+use model::arch::glm_loop::place;
 
 use crate::body::{STEP, Shape};
 use crate::tensors::{Idx, Layer};
+
+// The flash widths the plan's prompt reserve repeats, held to the kernels' own.
+const _: () = assert!(place::FLASH_SEGMENTS as usize == bloomery_gpu::flash_gqa::SEGMENTS);
+const _: () = assert!(place::SEG_KEYS as usize == bloomery_gpu::flash::MMA_SEG_KEYS);
 
 /// The kernels an attention half launches beyond the `Gpu`'s own.
 pub(crate) struct Kernels {
@@ -276,6 +281,7 @@ impl<'a> Cx<'a> {
     ) -> Result<(), GpuError> {
         let cx = self.site_cx();
         if site.reads() == Form::Q8x128 {
+            crate::collect::site(self.gpu, site, x)?;
             let act = acts.q8_1_at(STEP, site.k(), 1)?;
             site.kgemv(&cx, act, l, y)
         } else {
