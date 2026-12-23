@@ -96,10 +96,8 @@ generate_ds41 add 0 0
 # PIN(2026-11-28): add3 (crates/gpu/src/elem.rs), the MoE layer's output add of the routed delta, the shared expert's down and the residual in one launch: 0 spill and 0 JIT local on sm_120a (ptxas 13.3.73, measured on the RTX 5090 at cc 12.0: `generate_ds41 add3 unpinned spill=0 jit_local=0` is gate-ptx-spill's only red); the other tables carry the same 0/0 [derived: three loads and one store a thread, no local array, far under every arch's 255-register cap], not measured there until a scan on them runs.
 generate_ds41 add3 0 0
 generate_ds41 argmax_fault 0 0
-generate_ds41 argmax_finite_fault 0 0
 generate_ds41 argmax_p_rows_fault 0 0
 generate_ds41 argmax_rows_fault 0 0
-generate_ds41 argmax_rows_finite_fault 0 0
 generate_ds41 attn_out_gate_sigmoid 0 0
 generate_ds41 attn_out_gate_sigmoid_head 0 0
 generate_ds41 best_merge 0 0
@@ -980,3 +978,15 @@ generate_mistral5 gdp_delta_bulk 56 32
 # gqa_prefill_flash_h128 (Glimmer's prompt attention: a window, a ring and packs of 8 heads): measured 0/0,
 # gate-ptx-spill of 2026-12-23, ptxas 13.3.73 sm_120a, RTX 5090, driver 615.71.09.
 generate_ds41 gqa_prefill_flash_h128 0 0
+# PIN(2026-12-23): the Qwen4 step's fused entries, new kernels. Their first gate-ptx-spill scan (ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver
+# 615.71.09): unpinned (FAIL) first, then pinned as measured. The tables of the other cards hold no row of them: no scan of theirs yet.
+generate_ds41 argmax_spread_fault 0 0
+generate_ds41 argmax_spread_finite_fault 0 0
+generate_ds41 dense_join_3_2 0 0
+generate_ds41 gate_up_routed_q4k 0 0
+generate_ds41 gate_up_routed_q5k 0 0
+generate_ds41 gated_router_logits 0 0
+generate_ds41 gdn_conv_delta 0 0
+generate_ds41 hc_gated_enter_4x256 0 0
+generate_ds41 q5k_down_join 0 0
+generate_ds41 q6k_down_join 0 0

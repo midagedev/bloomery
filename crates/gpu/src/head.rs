@@ -1,15 +1,15 @@
 //! The GPU output head: `result_norm → lm_head → argmax` as one capturable
 //! sequence over resident scratch (docs/gpu-design.md decisions 4 and 6). No
 //! kernels of its own: after `rms_norm`, a K-quant head uses the shared
-//! q8_1 quantizer and its format's gemv, then `argmax_fault`; an NVFP4 head
+//! q8_1 quantizer and its format's gemv, then the spread argmax
+//! ([`crate::argmax_spread`]); an NVFP4 head
 //! the site's launch for its width ([`site::reads_at`]: `site::kgemv` on the
 //! q8_1 rows, `site::nvfp4_sel32_gemv` on the 32-value rows), its token-major
-//! logits copied into the argmax's layout past one row, then `argmax_fault`.
-//! Q8_0, BF16 and E4M3 heads read f32 activations through the shared gemvs and
-//! use `argmax_finite_fault`. The quantized path refuses non-finite inputs;
-//! the f32-activation path refuses non-finite logits, using for `m > 1` rows
-//! `argmax_rows_finite_fault`, whose last block to finish copies the word, so
-//! the readback carries every row's raise.
+//! logits copied into the argmax's layout past one row, then the same argmax.
+//! Q8_0, BF16 and E4M3 heads read f32 activations through the shared gemvs.
+//! The quantized path refuses non-finite inputs; the f32-activation path
+//! refuses non-finite logits in the argmax, whose last block to finish copies
+//! the word, so the readback carries every row's raise.
 //!
 //! A head carries `m` rows (1..=8), fixed at construction: the decode step
 //! samples one position (`m = 1`), a k-token step every row. Each row's
@@ -49,6 +49,7 @@
 
 use crate::Gpu;
 use crate::GpuError;
+use crate::argmax_spread::ArgmaxSpread;
 use crate::fault::{Fault, FaultSink, LAYER_HEAD};
 use crate::kquant::SelDown;
 use crate::mxfp4::{Nvfp4Kernels, W4A16_COLS};
@@ -672,9 +673,8 @@ pub struct Head {
     /// Lazily-allocated pinned twin of `logits` for [`Head::logits_into_host`]
     /// and [`Head::logits_to_host`] (unallocated on greedy-only loads).
     copied_logits: Mutex<Option<PinnedLogits>>,
-    /// The ticket count of an f32-activation head of `m > 1` rows (its argmax's blocks
-    /// each draw one), zero between launches; `None` for every other head.
-    rows_done: Option<DeviceBuffer<u32>>,
+    /// The rows' argmax; `None` for a head on the host.
+    argmax: Option<ArgmaxSpread>,
     /// A Q5_K head's gemv: the `_sel` kernels and the one expert's id.
     q5k: Option<Q5kHead>,
     /// An NVFP4 head's kernels and forms.
@@ -788,11 +788,6 @@ impl Head {
         if n_vocab == 0 {
             return Err(GpuError::shape(WHAT, format!("{HEAD_TENSOR} has no rows")));
         }
-        let rows_done = if out_w.reads_f32() && m > 1 {
-            Some(DeviceBuffer::zeroed(stream, 1)?)
-        } else {
-            None
-        };
         let token_rows = || -> Result<Option<TokenRows>, GpuError> {
             if m == 1 {
                 return Ok(None);
@@ -852,7 +847,7 @@ impl Head {
                 at: stream.context().new_event_with_flags(None)?,
             }),
             copied_logits: Mutex::new(None),
-            rows_done,
+            argmax: Some(ArgmaxSpread::new(gpu.context(), stream, m)?),
             q5k,
             nvfp4,
             q4k_w4,
@@ -889,7 +884,7 @@ impl Head {
                 at: stream.context().new_event_with_flags(None)?,
             }),
             copied_logits: Mutex::new(None),
-            rows_done: None,
+            argmax: None,
             q5k: None,
             nvfp4: None,
             q4k_w4: None,
@@ -975,7 +970,7 @@ impl Head {
             + normed
             + self.logits.num_bytes()
             + self.token_out.num_bytes()
-            + self.rows_done.as_ref().map_or(0, DeviceBuffer::num_bytes)
+            + self.argmax.as_ref().map_or(0, ArgmaxSpread::bytes)
             + self.q5k.as_ref().map_or(0, |q| {
                 q.one.num_bytes() + q.rows.as_ref().map_or(0, |r| r.cols.num_bytes())
             })
@@ -1290,52 +1285,17 @@ impl Head {
             Epilogue::Map(map) => map.enqueue(gpu, &mut self.logits, self.n_vocab * self.m)?,
             Epilogue::Device(launches) => launches(&mut self.logits)?,
         }
-        if finite_argmax {
-            return self.argmax_finite(gpu, fault);
-        }
-        if self.m == 1 {
-            gpu.elem().enqueue_argmax_fault(
-                stream,
-                &self.logits,
-                self.n_vocab,
-                fault,
-                &mut self.token_out,
-            )?;
-        } else {
-            gpu.elem().enqueue_argmax_rows_fault(
-                stream,
-                &self.logits,
-                self.n_vocab,
-                self.m,
-                fault,
-                &mut self.token_out,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// The argmax after a gemv over f32 rows, which refuses
-    /// a non-finite logit: `argmax_finite_fault`, or `argmax_rows_finite_fault`
-    /// past one row, the fault word copied after the tokens.
-    fn argmax_finite(&mut self, gpu: &Gpu, fault: FaultSink) -> Result<(), GpuError> {
-        let stream = gpu.stream();
-        match &mut self.rows_done {
-            None => gpu.elem().enqueue_argmax_finite_fault(
-                stream,
-                &self.logits,
-                self.n_vocab,
-                fault,
-                &mut self.token_out,
-            ),
-            Some(done) => gpu.elem().enqueue_argmax_rows_finite_fault(
-                stream,
-                &self.logits,
-                (self.n_vocab, self.m),
-                fault,
-                &mut self.token_out,
-                done,
-            ),
-        }
+        let argmax = self.argmax.as_mut().ok_or(GpuError::state(
+            "Head::enqueue",
+            "a head whose logits are on the card",
+        ))?;
+        argmax.enqueue(
+            stream,
+            (&self.logits, self.n_vocab),
+            finite_argmax,
+            fault,
+            &mut self.token_out,
+        )
     }
 
     /// Enqueue the head with its projection and argmax handed to `tail`, for
@@ -2559,93 +2519,5 @@ mod tests {
         assert!(merge(&[]).is_err());
         assert!(merge(&[(1.0, 0), (f32::NAN, 1)]).is_err());
         assert!(merge(&[(f32::INFINITY, 0)]).is_err());
-    }
-
-    /// Single-pass fused `argmax_finite_fault` (`m = 1`) and
-    /// `argmax_rows_finite_fault` (`m = 3`) return exact argmax on finite
-    /// inputs and raise [`crate::FaultSite::Logit`] when a non-finite logit
-    /// sits in a late warp (`index >= 1024`).
-    #[test]
-    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_argmax_finite_fault_catches_late_warp_nan() {
-        let gpu = Gpu::with_device(0).expect("open CUDA device 0");
-        let n = 4096usize;
-        let stream = gpu.stream();
-
-        // m = 1: finite row picks exact argmax; late-warp NaN raises Logit.
-        let mut row = vec![-1.0f32; n];
-        row[2345] = 7.5;
-        let mut d_x = DeviceBuffer::from_host(stream, &row).expect("upload finite row");
-        let mut d_out = DeviceBuffer::<u32>::zeroed(stream, 3).expect("alloc out");
-        gpu.clear_fault().expect("clear fault");
-        gpu.elem()
-            .enqueue_argmax_finite_fault(stream, &d_x, n, gpu.fault_sink(0), &mut d_out)
-            .expect("enqueue argmax_finite_fault finite");
-        let got = super::read_tokens(&gpu, &d_out).expect("finite m=1 readback");
-        assert_eq!(got, vec![2345], "finite m=1 argmax");
-
-        row[3100] = f32::NAN;
-        d_x = DeviceBuffer::from_host(stream, &row).expect("upload nan row");
-        gpu.clear_fault().expect("clear fault");
-        gpu.elem()
-            .enqueue_argmax_finite_fault(stream, &d_x, n, gpu.fault_sink(0), &mut d_out)
-            .expect("enqueue argmax_finite_fault nan");
-        match super::read_tokens(&gpu, &d_out) {
-            Err(GpuError::Fault { fault, .. }) => {
-                assert_eq!(
-                    fault.site(),
-                    Some(crate::FaultSite::Logit),
-                    "m=1 late-warp NaN raises Logit"
-                );
-            }
-            other => panic!("expected Fault(Logit) for m=1 late-warp NaN, got {other:?}"),
-        }
-
-        // m = 3 interleaved rows: finite picks all three; late-warp NaN in row 2 raises Logit.
-        let m = 3usize;
-        let mut rows = vec![-2.0f32; n * m];
-        rows[111 * m] = 4.0;
-        rows[2222 * m + 1] = 5.0;
-        rows[3333 * m + 2] = 6.0;
-        let mut d_xm = DeviceBuffer::from_host(stream, &rows).expect("upload finite m=3");
-        let mut d_outm = DeviceBuffer::<u32>::zeroed(stream, m + 2).expect("alloc out m=3");
-        let mut d_done = DeviceBuffer::<u32>::zeroed(stream, 1).expect("alloc done");
-        gpu.clear_fault().expect("clear fault");
-        gpu.elem()
-            .enqueue_argmax_rows_finite_fault(
-                stream,
-                &d_xm,
-                (n, m),
-                gpu.fault_sink(0),
-                &mut d_outm,
-                &mut d_done,
-            )
-            .expect("enqueue argmax_rows_finite_fault finite");
-        let got = super::read_tokens(&gpu, &d_outm).expect("finite m=3 readback");
-        assert_eq!(got, vec![111, 2222, 3333], "finite m=3 argmax");
-
-        rows[3005 * m + 2] = f32::NAN;
-        d_xm = DeviceBuffer::from_host(stream, &rows).expect("upload nan m=3");
-        gpu.clear_fault().expect("clear fault");
-        gpu.elem()
-            .enqueue_argmax_rows_finite_fault(
-                stream,
-                &d_xm,
-                (n, m),
-                gpu.fault_sink(0),
-                &mut d_outm,
-                &mut d_done,
-            )
-            .expect("enqueue argmax_rows_finite_fault nan");
-        match super::read_tokens(&gpu, &d_outm) {
-            Err(GpuError::Fault { fault, .. }) => {
-                assert_eq!(
-                    fault.site(),
-                    Some(crate::FaultSite::Logit),
-                    "m=3 late-warp NaN raises Logit"
-                );
-            }
-            other => panic!("expected Fault(Logit) for m=3 late-warp NaN, got {other:?}"),
-        }
     }
 }

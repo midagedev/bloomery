@@ -48,7 +48,7 @@
 //! What is asserted:
 //! - (s) structure: the captured decode step holds the header's node count
 //!   (the embedding row, each layer's launches by its kind, the PLE site and the
-//!   head: 1,151 on the real file),
+//!   head, less what the file's one-launch forms save: 1,105 on the real file),
 //!   one pair of memory-operation batches a layer of them stream (each layer's go and
 //!   wait) and the rest kernels, and the program's own count
 //!   (`Body38::step_launches`) is the same; the selecting layers are every
@@ -495,11 +495,15 @@ mod gate {
     /// PIN(2026-11-01): the step's PLE rows arrive at its PLE site after its
     /// launch, as a verify's do: the wait on the host's flag and the rows'
     /// copy, two nodes more: 1139 + 2.
+    /// PIN(2026-12-23): a delta layer's conv and delta step are one launch in
+    /// the step (`linear::conv_step`), a verify's still two: 1141 − 36. The
+    /// file's 2,560-value streams and 640-value experts have none of the other
+    /// one-launch forms (`Shape::folds`).
     const REAL_N_LAYER: usize = 48;
     const REAL_PLE_LAYER: usize = 1;
     const REAL_N_QSA: usize = 12;
     const REAL_N_GDN: usize = 36;
-    const REAL_NODES_DECODE: usize = 1141;
+    const REAL_NODES_DECODE: usize = 1105;
 
     /// PIN(2026-09-27): each layer's go and wait.
     const REAL_MEMOPS: usize = 2 * REAL_N_LAYER;
@@ -524,6 +528,8 @@ mod gate {
     /// row count, so a delta layer adds none: 1139 + 2.
     /// PIN(2026-11-01): the step's [`REAL_NODES_DECODE`] carries the
     /// arrival: 1141.
+    /// PIN(2026-12-23): unmoved: the step's joined conv and delta step is its
+    /// own, a verify runs the two.
     const REAL_NODES_VERIFY: usize = 1141;
 
     /// PIN(2026-11-01): the nodes one more busy slot adds to a captured pass
@@ -564,7 +570,8 @@ mod gate {
     /// PIN(2026-10-30): the gated merge: 1139 + 5·48 and 1177 + 5·48.
     /// PIN(2026-10-31): the verify's [`REAL_NODES_VERIFY`]: 1141 + 5·48.
     /// PIN(2026-11-01): the step's [`REAL_NODES_DECODE`]: 1141 + 5·48.
-    const REAL_NODES_DECODE_CARD: usize = 1381;
+    /// PIN(2026-12-23): the step's [`REAL_NODES_DECODE`]: 1105 + 5·48.
+    const REAL_NODES_DECODE_CARD: usize = 1345;
     const REAL_NODES_VERIFY_CARD: usize = 1381;
 
     // PIN(2026-10-11): the split prompt walk moves none of the counts
@@ -631,11 +638,28 @@ mod gate {
     /// The layers `plan` puts every routed expert of on the card: the
     /// gate's load (no residency machine, no route trace) runs them without
     /// the host leg ([`Shape::memops_card`]).
-    fn hostless(plan: &PlanFacts) -> usize {
+    fn hostless_layers(plan: &PlanFacts) -> Vec<usize> {
+        let whole = |&(_, &n): &(usize, &u64)| n == cfg().n_expert as u64;
         plan.n_l
             .iter()
-            .filter(|&&n| n == cfg().n_expert as u64)
-            .count()
+            .enumerate()
+            .filter(whole)
+            .map(|(l, _)| l)
+            .collect()
+    }
+
+    /// How many ([`hostless_layers`]).
+    fn hostless(plan: &PlanFacts) -> usize {
+        hostless_layers(plan).len()
+    }
+
+    /// The launches the layers without the host leg go without: the card sum
+    /// (PIN(2026-10-29): it is the shared add's launch), and where the down's
+    /// format has the form the shared add as well (PIN(2026-12-23): the down
+    /// runs both, `kquant::down_join`).
+    fn hostless_saves(plan: &PlanFacts) -> usize {
+        let layers = hostless_layers(plan);
+        layers.len() + shape().folded_downs(&layers)
     }
 
     fn nodes_verify() -> usize {
@@ -2353,7 +2377,7 @@ mod gate {
             )
             .into());
         }
-        let mut ok = structure(m, n.nodes(nodes_decode()))?;
+        let mut ok = structure(m, n.nodes(shape().nodes_decode_narrow()))?;
         ok &= n.ran("step", &m.step_graph_nodes()?);
         ok &= narrow_launches(m, toks)?;
         let verify = (n.nodes(nodes_verify()), memops());
@@ -4059,7 +4083,7 @@ mod gate {
     /// (k) structure under the card plan, against the plan's own counts: the
     /// body runs the leg on exactly the layers the plan holds routed experts
     /// on, the captured step holds the header's node count plus the leg's
-    /// five launches on each of them, less the card sum, go and wait of each layer
+    /// five launches on each of them, less the go, the wait and [`hostless_saves`]' of the layers
     /// the load runs without the host leg ([`hostless`]), and the rest of the
     /// layers' goes and waits as batch mem ops, as the program counts. In the
     /// fixture tier the plan is also held to its contract: the header's
@@ -4079,10 +4103,10 @@ mod gate {
         let layer_memops = shape().memops_card(hostless(plan));
         let arrivals = shape().arrivals();
         let want_memops = layer_memops + arrivals;
-        // PIN(2026-10-29): each hostless layer folds its card sum into the shared add.
         let want_nodes = shape().nodes_decode_card(plan.card_layers)
             - (memops() - layer_memops)
-            - hostless(plan);
+            - hostless_saves(plan)
+            - shape().folded_routes(&hostless_layers(plan));
         let ok = layers == plan.card_layers
             && nodes == want_nodes
             && counted == want_nodes
@@ -4353,15 +4377,16 @@ mod gate {
     /// kept whole returns every row's token and logits bit for bit the
     /// steps' — the leg's kernels are independent per slot and column; each
     /// verify's graph holds the header's verify nodes plus the leg's five
-    /// launches on each of the plan's card layers, less the card sum, go and wait
-    /// of each layer it runs without the host leg ([`hostless`]), and its
+    /// launches on each of the plan's card layers, less the go, the wait and [`hostless_saves`]'
+    /// of the layers it runs without the host leg ([`hostless`]), and its
     /// replay serves each other layer on the host once.
     fn card_rows(m: &mut Qwen38Model, toks: &[u32], plan: &PlanFacts) -> Result<bool, GateError> {
         let (mut ok, _) = paths(m, toks)?;
         let want_memops = shape().memops_card(hostless(plan));
         let want = (
-            // PIN(2026-10-29): each hostless layer folds its card sum into the shared add.
-            shape().nodes_verify_card(plan.card_layers) - (memops() - want_memops) - hostless(plan),
+            shape().nodes_verify_card(plan.card_layers)
+                - (memops() - want_memops)
+                - hostless_saves(plan),
             want_memops,
         );
         ok &= verify_structure::<2>(m, want)?;

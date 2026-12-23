@@ -1896,6 +1896,7 @@ impl Names {
                 )
             }),
             narrow: false,
+            enters: false,
         };
         Names {
             attn_site: site("attn"),
@@ -1906,6 +1907,7 @@ impl Names {
                 up: held("nextn.hc_head_up.weight"),
                 inject: None,
                 narrow: false,
+                enters: false,
             },
             enorm: held("nextn.enorm.weight"),
             hnorm: held("nextn.hnorm.weight"),

@@ -82,6 +82,7 @@
 //! card stacks' forms, and every family's ring pass reads it through
 //! [`with_ring`] as the same block.
 
+use crate::arch::qwen3moe::routed::{RoutedGateUp, RoutedKernels, RoutedTy};
 use crate::card_slots::{CardAcc, CardSlotKernels, CardSlots, ExpertNorm, ExpertNormKernels};
 use crate::expert_input::{Protection, Slots};
 use crate::fault::FaultSink;
@@ -91,6 +92,7 @@ use crate::gemm::{
 };
 use crate::host::xstream::RingLayer;
 use crate::iq_sel::{IqDown, IqGateUp, Q20Down};
+use crate::kquant::down_join::{DownJoin, DownJoinKernels, DownJoinTy};
 use crate::kquant::{Act, GateUpAct, SelDown};
 use crate::mxfp4_sel::{Mxfp4SelKernels, Nvfp4Down, Nvfp4GateUp, Nvfp4SelKernels, Nvfp4Stack};
 use crate::mxfp8_sel::{Mxfp8Down, Mxfp8GateUp, Mxfp8SelKernels, Mxfp8Stack};
@@ -101,6 +103,7 @@ use crate::q6k_sel::Q6kSelKernels;
 use crate::q8_0_sel32::{Q80SelDown, Q80SelKernels};
 use crate::quant_sel::QuantSelKernels;
 use crate::relu2_clamp::{CLAMP_SCALE, Relu2ClampKernels};
+use crate::route_softmax::RouterOut;
 use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError, Q8Act};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
@@ -1061,6 +1064,30 @@ impl QuantRun<'_> {
     }
 }
 
+/// What [`CardLeg::enqueue_rows_held`] reads: [`LegRun`]'s but the normed
+/// rows, whose q8_1 columns [`CardLeg::enqueue_quantize`] left in the buffers.
+pub struct HeldRun<'a> {
+    pub layer: usize,
+    pub stacks: &'a LegStacks<'a>,
+    pub m: usize,
+    pub sel: &'a DeviceBuffer<u32>,
+    pub n_card: usize,
+    pub rule: Act,
+}
+
+impl HeldRun<'_> {
+    fn common(&self) -> Common<'_> {
+        Common {
+            layer: self.layer,
+            stacks: self.stacks,
+            m: self.m,
+            sel: self.sel,
+            n_card: self.n_card,
+            rule: self.rule,
+        }
+    }
+}
+
 /// A run's fields besides where its normed rows come from.
 struct Common<'a> {
     layer: usize,
@@ -1076,6 +1103,16 @@ struct Common<'a> {
 enum Source<'a> {
     Normed(&'a DeviceBuffer<f32>),
     Quantized(&'a Q8Act),
+    /// In the buffers' own columns ([`CardLeg::enqueue_quantize`]).
+    Held,
+}
+
+/// How far [`CardLeg::launch`] runs.
+enum Until<'a> {
+    /// The down's rows, into the buffer.
+    Down(&'a mut DeviceBuffer<f32>),
+    /// The q8_1 columns of the gate·up's rows.
+    Columns,
 }
 
 /// The card slots' sum a run ends with ([`CardLeg::enqueue`]): `w` the
@@ -1098,6 +1135,7 @@ pub struct CardLeg {
     mxfp8: Mxfp8SelKernels,
     q51: Q51SelKernels,
     q80: Q80SelKernels,
+    down_join: DownJoinKernels,
     slots: CardSlotKernels,
 }
 
@@ -1122,6 +1160,7 @@ impl CardLeg {
             mxfp8: Mxfp8SelKernels::load(ctx, word)?,
             q51: Q51SelKernels::load(ctx, word)?,
             q80: Q80SelKernels::load(ctx, word)?,
+            down_join: DownJoinKernels::load(ctx)?,
             slots: CardSlotKernels::load(ctx)?,
         })
     }
@@ -1175,7 +1214,7 @@ impl CardLeg {
             scratch,
             Source::Normed(run.normed),
             &run.common(),
-            down,
+            Until::Down(down),
         )?;
         let Some(sum) = sum else {
             return Ok(());
@@ -1222,7 +1261,7 @@ impl CardLeg {
             scratch,
             Source::Normed(run.normed),
             &run.common(),
-            down,
+            Until::Down(down),
         )
     }
 
@@ -1261,8 +1300,53 @@ impl CardLeg {
             scratch,
             Source::Quantized(run.act),
             &run.common(),
-            down,
+            Until::Down(down),
         )
+    }
+
+    /// The first launch of [`CardLeg::enqueue_rows`] alone, on `stream`: the
+    /// first `m` rows of `x` into `bufs`'s q8_1 columns. It reads no slot, so
+    /// a caller runs it beside the router and orders `stream` before
+    /// [`CardLeg::enqueue_rows_held`]. Asynchronous, allocation-free,
+    /// capturable.
+    pub fn enqueue_quantize(
+        &self,
+        gpu: &Gpu,
+        stream: &CudaStream,
+        bufs: &mut LegBufs,
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        layer: usize,
+    ) -> Result<(), GpuError> {
+        gpu.enqueue_quantize_q8_1_cols_on(stream, x, &mut bufs.act_x, m, layer)
+    }
+
+    /// [`CardLeg::enqueue_rows`] but its first launch, over the columns
+    /// [`CardLeg::enqueue_quantize`] left in `bufs`. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_rows_held(
+        &self,
+        gpu: &Gpu,
+        bufs: &mut LegBufs,
+        run: &HeldRun<'_>,
+        down: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let LegBufs {
+            shape,
+            act_x,
+            h,
+            act_h,
+            protection,
+            ..
+        } = bufs;
+        let scratch = Scratch {
+            shape: *shape,
+            act_x,
+            h,
+            act_h,
+            protection,
+        };
+        self.launch(gpu, scratch, Source::Held, &run.common(), Until::Down(down))
     }
 
     /// The card slots' sum ([`LegSum`]) of the down rows the runs over `bufs`
@@ -1298,6 +1382,133 @@ impl CardLeg {
         )
     }
 
+    /// The format of the joined down ([`CardLeg::enqueue_down_join`]) of a leg
+    /// over `bufs` and a down stack of `ty`, `None` where it has none: eight
+    /// slots a token, rows of 512 values, Q5_K or Q6_K, no loaded down-input
+    /// policy ([`LegBufs::set_expert_input`]).
+    #[must_use]
+    pub fn joined(bufs: &LegBufs, ty: GgmlType) -> Option<DownJoinTy> {
+        let s = bufs.shape;
+        if s.slots_per_col != 8
+            || s.ff != 512
+            || !s.n.is_multiple_of(4)
+            || bufs.protection.is_some()
+        {
+            return None;
+        }
+        match kernels::down(ty) {
+            Some((DownEntry::Q5k, DownAct::Q8Act)) => Some(DownJoinTy::Q5k),
+            Some((DownEntry::Q6k, DownAct::Q8Act)) => Some(DownJoinTy::Q6k),
+            _ => None,
+        }
+    }
+
+    /// [`CardLeg::enqueue_rows_held`] up to the q8_1 columns of its gate·up's
+    /// rows, for [`CardLeg::enqueue_down_join`]: one launch less. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_gate_up_held(
+        &self,
+        gpu: &Gpu,
+        bufs: &mut LegBufs,
+        run: &HeldRun<'_>,
+    ) -> Result<(), GpuError> {
+        let LegBufs {
+            shape,
+            act_x,
+            h,
+            act_h,
+            protection,
+            ..
+        } = bufs;
+        let scratch = Scratch {
+            shape: *shape,
+            act_x,
+            h,
+            act_h,
+            protection,
+        };
+        self.launch(gpu, scratch, Source::Held, &run.common(), Until::Columns)
+    }
+
+    /// The routed gate·up's format over gate and up stacks of `ty`, `None`
+    /// where it has no entry.
+    #[must_use]
+    pub fn routed(ty: GgmlType) -> Option<RoutedTy> {
+        match kernels::gate_up(ty) {
+            Some(GateUpEntry::Q4k) => Some(RoutedTy::Q4k),
+            Some(GateUpEntry::Q5k) => Some(RoutedTy::Q5k),
+            _ => None,
+        }
+    }
+
+    /// [`CardLeg::enqueue_gate_up_held`] of one row, to its q8_1 columns, whose
+    /// gate·up routes the logits in `route` itself and leaves the token's ids,
+    /// weights and probabilities there. The ids are the stacks' experts. Two
+    /// launches. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gate_up_routed(
+        &self,
+        gpu: &Gpu,
+        bufs: &mut LegBufs,
+        (stacks, layer, rule): (&LegStacks<'_>, usize, Act),
+        (kernels, route): (&RoutedKernels, &mut RouterOut),
+    ) -> Result<(), GpuError> {
+        let (gate, up) = (&stacks.gate, &stacks.up);
+        let Some(ty) = Self::routed(gate.ty) else {
+            return Err(gate.unrun());
+        };
+        let LegShape {
+            slots_per_col, ff, ..
+        } = bufs.shape;
+        let fault = gpu.layer_sink(layer)?;
+        let a = RoutedGateUp {
+            ty,
+            wg: gate.words()?,
+            wu: up.words()?,
+            act: &bufs.act_x,
+            logits: &route.logits,
+            rows_per_expert: ff,
+            rule,
+        };
+        let out = (&mut route.probs, &mut route.ids, &mut route.weights);
+        kernels.enqueue_gate_up(gpu.stream(), &a, fault, &mut bufs.h, out)?;
+        let q = QuantSel {
+            x: &bufs.h,
+            cols: 0..slots_per_col,
+            sel: &route.ids,
+            n_card: gate.words()?.rows() / ff,
+        };
+        match bufs.act_h.of(DownAct::Q8Act) {
+            Some(ActH::Q8Act(act)) => {
+                gpu.q4k_sel()
+                    .enqueue_quantize_sel(gpu.stream(), &q, fault, act)
+            }
+            _ => Err(stacks.down.unrun()),
+        }
+    }
+
+    /// The down of the run [`CardLeg::enqueue_gate_up_held`] left in `bufs`,
+    /// summed over a token's slots and joined with the shared expert's output,
+    /// into `y` ([`DownJoinKernels::enqueue`]). One launch.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_down_join(
+        &self,
+        gpu: &Gpu,
+        bufs: &mut LegBufs,
+        stacks: &LegStacks<'_>,
+        join: &DownJoin<'_>,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let st = &stacks.down;
+        let Some(ty) = Self::joined(bufs, st.ty) else {
+            return Err(st.unrun());
+        };
+        let Some(ActH::Q8Act(act)) = bufs.act_h.of(DownAct::Q8Act) else {
+            return Err(st.unrun());
+        };
+        self.down_join
+            .enqueue(gpu.stream(), (ty, st.words()?), act, join, y)
+    }
+
     /// The four launches of `run` into `scratch` and `down`, the first one
     /// but for a `src` already in q8_1.
     fn launch(
@@ -1306,7 +1517,7 @@ impl CardLeg {
         scratch: Scratch<'_>,
         src: Source<'_>,
         run: &Common<'_>,
-        down: &mut DeviceBuffer<f32>,
+        until: Until<'_>,
     ) -> Result<(), GpuError> {
         let Scratch {
             shape:
@@ -1347,6 +1558,7 @@ impl CardLeg {
                 act_x
             }
             Source::Quantized(act) => act,
+            Source::Held => act_x,
         };
         let words = || -> Result<GateUpAct<'_>, GpuError> {
             Ok(GateUpAct {
@@ -1432,6 +1644,16 @@ impl CardLeg {
             }
             _ => return Err(st.gate.unrun()),
         }
+        let down = match until {
+            Until::Down(down) => Some(down),
+            _ if protection.is_some() => {
+                return Err(GpuError::state(
+                    WHAT,
+                    "a joined down over an unprotected stack",
+                ));
+            }
+            Until::Columns => None,
+        };
         let selected = Slots {
             ids: run.sel,
             counts: run.sel,
@@ -1439,11 +1661,11 @@ impl CardLeg {
             n_card: run.n_card,
             len: slots,
         };
-        if let Some(p) = protection {
+        if let (Some(p), Some(down)) = (&mut *protection, &down) {
             p.kernels.normalize(
                 gpu,
                 // Gate/up already activated h; None leaves the second operand unread.
-                (h, &*down, &mut p.scales),
+                (h, &**down, &mut p.scales),
                 &selected,
                 ff,
                 None,
@@ -1460,6 +1682,9 @@ impl CardLeg {
             ActH::Q8Act(act) => gpu.q4k_sel().enqueue_quantize_sel(stream, &q, fault, act)?,
             ActH::Blocks32(act) => gpu.q5().enqueue_quantize_q8_sel(stream, &q, act, fault)?,
         }
+        let Some(down) = down else {
+            return Ok(());
+        };
         let (sel, rows_per_expert) = (run.sel, n);
         match (kernels::down(st.down.ty), &act_h) {
             (Some((DownEntry::Q4k, DownAct::Q8Act)), ActH::Q8Act(act)) => {
@@ -2793,6 +3018,162 @@ pub(crate) mod tests {
                 assert_hand_rows(&case, &got, &want);
             }
         }
+    }
+
+    /// The joined down is the `_sel` down and the card sum's join bit for bit,
+    /// for Q5_K and Q6_K stacks of 512-value rows, over places of the card and
+    /// of the host. A row with a value that is not finite faults and stores
+    /// NaN, as the launches it replaces, and a place past the experts that is
+    /// not the host's raises [`FaultSite::ExpertId`]. Refused by name: rows of
+    /// another width. A leg with a down-input policy has no joined form.
+    /// Mutants: the slots summed from the last to the first; the weight row of
+    /// the second pair read at `row_w + t`.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_joined_down_is_the_launches_it_replaces() {
+        use crate::card_slots::{CardJoin, DownRows, SharedJoin};
+        use crate::fault::FaultSite;
+        const K: usize = 512;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let join = DownJoinKernels::load(gpu.context()).expect("the joined down");
+        let slots_k = CardSlotKernels::load(gpu.context()).expect("the sums");
+        let kq = QuantSelKernels::load(gpu.context(), gpu.fault_word()).expect("the kquant module");
+        let q6 = Q6kSelKernels::load(gpu.context(), gpu.fault_word()).expect("the q6k module");
+        let sink = gpu.layer_sink(0).expect("a sink");
+        let shape = LegShape { ff: K, ..SHAPE };
+        let sel = DeviceBuffer::from_host(stream, &SEL).expect("the places");
+        let mut host: Vec<f32> = (0..CAP * SPC).flat_map(|s| row_of(s, K)).collect();
+        let pitch = SPC + 1;
+        let weights: Vec<f32> = (0..CAP * pitch).map(|i| 0.03 + 0.017 * i as f32).collect();
+        let weights = DeviceBuffer::from_host(stream, &weights).expect("the weights");
+        let sh: Vec<f32> = (0..CAP).flat_map(|t| row_of(t + 40, N)).collect();
+        let sh = DeviceBuffer::from_host(stream, &sh).expect("the shared rows");
+        for bad in [false, true] {
+            if bad {
+                // A value of token 0's first card slot.
+                let slot = SEL
+                    .iter()
+                    .position(|&p| (p as usize) < N_CARD)
+                    .expect("a card slot");
+                host[slot * K + 200] = f32::NAN;
+            }
+            let h = DeviceBuffer::from_host(stream, &host).expect("the slots' rows");
+            let mut act = Q8Act::with_slots(stream, CAP * SPC, K).expect("the activation");
+            let q = QuantSel {
+                x: &h,
+                cols: 0..CAP * SPC,
+                sel: &sel,
+                n_card: N_CARD,
+            };
+            gpu.q4k_sel()
+                .enqueue_quantize_sel(stream, &q, sink, &mut act)
+                .expect("the quantizer");
+            for (ty, as_join) in [
+                (GgmlType::Q5_K, DownJoinTy::Q5k),
+                (GgmlType::Q6_K, DownJoinTy::Q6k),
+            ] {
+                let w = weights_for(&gpu, shape, &[ty], |role, _| role == "down");
+                let stack = words(&w, &stack_name("down", ty));
+                for m in [CAP, 1] {
+                    let slots = m * SPC;
+                    let mut rows =
+                        DeviceBuffer::<f32>::zeroed(stream, CAP * SPC * N).expect("rows");
+                    let d = SelDown {
+                        w: stack,
+                        act: &act,
+                        sel: &sel,
+                        n_slots: slots,
+                        rows_per_expert: N,
+                    };
+                    match ty {
+                        GgmlType::Q5_K => kq.enqueue_gemv_q5k_sel(stream, &d, sink, &mut rows),
+                        _ => {
+                            q6.enqueue_gemv_q6k_sel(stream, stack, &act, &sel, slots, N, &mut rows)
+                        }
+                    }
+                    .expect("the sel down");
+                    let mut want =
+                        DeviceBuffer::from_host(stream, &vec![SENT; CAP * N]).expect("y");
+                    let a = CardJoin {
+                        down: DownRows::F32(&rows),
+                        w: &weights,
+                        sel: &sel,
+                        n: N,
+                        m,
+                        n_card: N_CARD,
+                        n_used: SPC,
+                        w_pitch: pitch,
+                        shared: SharedJoin {
+                            sh: &sh,
+                            gate: Some(SPC),
+                        },
+                        fault: sink,
+                    };
+                    slots_k
+                        .enqueue_card_join(stream, &a, &mut want)
+                        .expect("the sum's join");
+                    let want = want.to_host_vec(stream).expect("the sum");
+                    let fault = gpu.take_fault().expect("the fault word");
+                    assert_eq!(fault.is_some(), bad, "{ty}, {m} tokens: {fault:?}");
+                    let case = format!("{ty}, {m} tokens, bad {bad}");
+                    let mut got = DeviceBuffer::from_host(stream, &vec![SENT; CAP * N]).expect("y");
+                    let j = DownJoin {
+                        weights: &weights,
+                        sel: &sel,
+                        sh: &sh,
+                        n: N,
+                        m,
+                        n_card: N_CARD,
+                        w_pitch: pitch,
+                        gate: Some(SPC),
+                        fault: sink,
+                    };
+                    join.enqueue(stream, (as_join, stack), &act, &j, &mut got)
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let got = got.to_host_vec(stream).expect("the joined rows");
+                    let fault = gpu.take_fault().expect("the fault word");
+                    assert_eq!(fault.is_some(), bad, "{case}: {fault:?}");
+                    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                        assert!(
+                            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                            "{case}: value {} of token {}: {a} against {b}",
+                            i % N,
+                            i / N
+                        );
+                    }
+                    assert_eq!(got[..N].iter().any(|v| v.is_nan()), bad, "{case}: token 0");
+                    if bad {
+                        continue;
+                    }
+                    // One place past the experts, then rows of four super-blocks.
+                    let mut places = SEL.to_vec();
+                    places[SPC - 1] = u32::try_from(N_CARD).expect("a count");
+                    let past = DeviceBuffer::from_host(stream, &places).expect("the places");
+                    let mut y = DeviceBuffer::from_host(stream, &vec![SENT; CAP * N]).expect("y");
+                    let j = DownJoin { sel: &past, ..j };
+                    join.enqueue(stream, (as_join, stack), &act, &j, &mut y)
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let site = gpu.take_fault().expect("the fault word").map(|f| f.site());
+                    assert_eq!(
+                        site,
+                        Some(Some(FaultSite::ExpertId)),
+                        "{case}: a place past"
+                    );
+                    let wide = Q8Act::with_slots(stream, CAP * SPC, 2 * K).expect("an activation");
+                    let refused = join.enqueue(stream, (as_join, stack), &wide, &j, &mut y);
+                    assert!(refused.is_err(), "{case}: rows of {} values", 2 * K);
+                }
+            }
+        }
+        let mut bufs = LegBufs::new(stream, shape).expect("the buffers");
+        assert_eq!(
+            CardLeg::joined(&bufs, GgmlType::Q5_K),
+            Some(DownJoinTy::Q5k)
+        );
+        bufs.set_expert_input(&gpu, ExpertInput::AmaxF16)
+            .expect("the policy");
+        assert_eq!(CardLeg::joined(&bufs, GgmlType::Q5_K), None);
     }
 
     /// Prequantized inputs preserve the loaded protection policy and changed-input replay.

@@ -331,6 +331,10 @@ pub fn reserve_path(path: &Path, target_is_dir: bool) -> Result<(Hparams, u64), 
 /// Open a DFlash2 draft on the same card as target `m` (`target_path` is either
 /// a GGUF file or a checkpoint folder), borrowing `m`'s resident output matrix
 /// in place. Rebinds `m`'s CUDA context before returning.
+#[allow(
+    dead_code,
+    reason = "a shared module: a seat opens its draft by one of the two"
+)]
 pub fn open<B>(
     gpu: Gpu,
     draft_path: &Path,
@@ -338,6 +342,41 @@ pub fn open<B>(
     m: &GpuModel<B>,
     ctx: usize,
     card: &'static str,
+) -> Result<(Hparams, Dflash2Draft), GateError>
+where
+    B: ChainBody + app::Prompt + app::Keep + Rows + Rollback + 'static,
+{
+    open_reading(gpu, (draft_path, target_path), m, ctx, card, false)
+}
+
+/// [`open`] with a GGUF draft's Q8_0 layers and fc reading BF16 rows at every width
+/// (`DenseLayers::reading_bf16`): fewer card cycles a proposal, its scores a rounding away from the
+/// f32 rows'. A folder draft reads BF16 rows either way.
+#[allow(
+    dead_code,
+    reason = "a shared module: a seat opens its draft by one of the two"
+)]
+pub fn open_bf16<B>(
+    gpu: Gpu,
+    draft_path: &Path,
+    target_path: &Path,
+    m: &GpuModel<B>,
+    ctx: usize,
+    card: &'static str,
+) -> Result<(Hparams, Dflash2Draft), GateError>
+where
+    B: ChainBody + app::Prompt + app::Keep + Rows + Rollback + 'static,
+{
+    open_reading(gpu, (draft_path, target_path), m, ctx, card, true)
+}
+
+fn open_reading<B>(
+    gpu: Gpu,
+    (draft_path, target_path): (&Path, &Path),
+    m: &GpuModel<B>,
+    ctx: usize,
+    card: &'static str,
+    bf16: bool,
 ) -> Result<(Hparams, Dflash2Draft), GateError>
 where
     B: ChainBody + app::Prompt + app::Keep + Rows + Rollback + 'static,
@@ -370,6 +409,10 @@ where
             (DraftFile::Gguf(d), None) => Layers::load_dflash2_host_embed(&gpu, d, &hp, ctx)?,
             (DraftFile::Gguf(d), Some(e)) => Layers::load_dflash2(&gpu, d, &hp, ctx, e)?,
             (DraftFile::Folder(f), e) => Layers::load_dflash2_nv4(&gpu, f, &hp, ctx, e)?,
+        };
+        let layers = match &draft {
+            DraftFile::Gguf(_) if bf16 => layers.reading_bf16()?,
+            DraftFile::Gguf(_) | DraftFile::Folder(_) => layers,
         };
 
         // The target verifies its MAX_ROWS rows, so a proposal holds one id fewer: the head

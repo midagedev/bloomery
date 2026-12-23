@@ -167,7 +167,7 @@ pub const LANES_PER_COLUMN: usize = 8;
 pub const KEYS_PER_LANE: usize = HEAD / LANES_PER_COLUMN;
 
 /// Value columns per block: four warps of four columns.
-const COLUMNS_PER_BLOCK: usize = 16;
+pub(super) const COLUMNS_PER_BLOCK: usize = 16;
 
 const _: () =
     assert!(HEAD == 128 && KEYS_PER_LANE == 16 && BLOCK as usize == 32 * COLUMNS_PER_BLOCK / 4);
@@ -924,7 +924,7 @@ fn check_vector_bases(
 
 /// Refuse by name what `gdn_delta_lanes` and the prompt form cannot launch
 /// with `carry` ([`DeltaKernels::enqueue_delta_lanes`]'s list).
-fn check_gdn_lanes(
+pub(super) fn check_gdn_lanes(
     what: &'static str,
     args: &DeltaLanesArgs<'_>,
     carry: Option<&DeviceBuffer<f32>>,
@@ -2246,7 +2246,7 @@ mod delta_kernels {
 }
 
 /// The kernels' `grouped` argument for `map`: 1 for grouped value heads, 0 for tiled ones.
-fn grouped_arg(map: KHeadMap) -> u32 {
+pub(super) fn grouped_arg(map: KHeadMap) -> u32 {
     u32::from(map == KHeadMap::Grouped)
 }
 
@@ -2659,13 +2659,13 @@ pub const fn read_lane(c: u32, row: u32, lanes: u32) -> u32 {
 /// queries, its per-key decays (`DECAY_KEY`, else zeros), and the row's
 /// value, β and head decay (`DECAY_HEAD`, else zero).
 #[derive(Clone, Copy)]
-struct LaneRow {
-    k: [f32; KEYS_PER_LANE],
-    q: [f32; KEYS_PER_LANE],
-    dk: [f32; KEYS_PER_LANE],
-    vt: f32,
-    bt: f32,
-    dh: f32,
+pub(super) struct LaneRow {
+    pub(super) k: [f32; KEYS_PER_LANE],
+    pub(super) q: [f32; KEYS_PER_LANE],
+    pub(super) dk: [f32; KEYS_PER_LANE],
+    pub(super) vt: f32,
+    pub(super) bt: f32,
+    pub(super) dh: f32,
 }
 
 impl LaneRow {
@@ -2698,13 +2698,25 @@ struct LaneRows<'a> {
     j: usize,
 }
 
-impl LaneRows<'_> {
+/// Where a [`delta_lanes_body`] thread's rows come from.
+pub(super) trait RowSource: Copy {
+    /// Row 0 is plain loads, issued before the state's; else it holds a
+    /// barrier, and the state's loads go first.
+    const EARLY: bool;
+
     /// Row `t`'s [`LaneRow`] for `DECAY`.
     ///
     /// # Safety
     ///
-    /// `t < m` of a call whose slices hold [`delta_lanes_body`]'s lengths;
-    /// no launch writes them while this one runs.
+    /// `t < m` of a call whose inputs hold [`delta_lanes_body`]'s lengths; no
+    /// launch writes them while this one runs. Every thread of the block
+    /// calls it once a row.
+    unsafe fn row<const DECAY: u32>(self, t: usize) -> LaneRow;
+}
+
+impl RowSource for LaneRows<'_> {
+    const EARLY: bool = true;
+
     #[inline(always)]
     unsafe fn row<const DECAY: u32>(self, t: usize) -> LaneRow {
         let Self {
@@ -2807,6 +2819,81 @@ unsafe fn delta_lanes_body<const DECAY: u32, const RECOVERY: bool>(
     stamp: *mut u32,
     record: *mut f32,
 ) {
+    let (nk, nv) = (n_k as usize, n_v as usize);
+    let blocks_per_head = HEAD / COLUMNS_PER_BLOCK;
+    let tid = thread::threadIdx_x() as usize;
+    let (h, lane) = (b / blocks_per_head, tid % 32);
+    let col = (b % blocks_per_head) * COLUMNS_PER_BLOCK + (tid / 32) * 4 + lane / LANES_PER_COLUMN;
+    let kh = if grouped != 0 { h / (nv / nk) } else { h % nk };
+    let rows = LaneRows {
+        qkv,
+        beta,
+        decay,
+        ch: (2 * nk + nv) * HEAD,
+        k_at: (nk + kh) * HEAD,
+        q_at: kh * HEAD,
+        v_at: 2 * nk * HEAD + h * HEAD + col,
+        n_v: nv,
+        h,
+        j: lane % LANES_PER_COLUMN,
+    };
+    // SAFETY: this fn's contract, `rows` over the call's slices; a block past
+    // the heads reads none of them (the body returns first).
+    unsafe {
+        delta_lanes_over::<DECAY, RECOVERY, _>(
+            rows,
+            lane_word,
+            lane_at,
+            lanes,
+            n_k,
+            n_v,
+            grouped,
+            (m, each, row),
+            b,
+            pos,
+            (carry, carried),
+            fault,
+            o,
+            state,
+            stamp,
+            record,
+        );
+    }
+}
+
+/// [`delta_lanes_body`] over the rows `rows` gives.
+///
+/// # Safety
+///
+/// [`delta_lanes_body`]'s contract, `rows` in place of its `qkv`, `beta` and
+/// `decay`: a source of the call's `m` rows for this thread.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the kernel entry's arguments, forwarded flat"
+)]
+#[inline(always)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
+pub(super) unsafe fn delta_lanes_over<const DECAY: u32, const RECOVERY: bool, S: RowSource>(
+    rows: S,
+    lane_word: &[u32],
+    lane_at: u32,
+    lanes: u32,
+    n_k: u32,
+    n_v: u32,
+    grouped: u32,
+    (m, each, row): (u32, u32, u32),
+    b: usize,
+    pos: &[u32],
+    (carry, carried): (&[f32], u32),
+    fault: FaultSink,
+    o: *mut f32,
+    state: *mut f32,
+    stamp: *mut u32,
+    record: *mut f32,
+) {
     let tid = thread::threadIdx_x() as usize;
     let lane = tid % 32;
     let j = lane % LANES_PER_COLUMN;
@@ -2873,27 +2960,11 @@ unsafe fn delta_lanes_body<const DECAY: u32, const RECOVERY: bool>(
     } else {
         h % n_k
     };
-    let ch = (2 * n_k + n_v) * HEAD;
-    let q_at = kh * HEAD;
-    let k_at = (n_k + kh) * HEAD;
-    let v_at = 2 * n_k * HEAD + h * HEAD + col;
     let col_at = (b * COLUMNS_PER_BLOCK + tid / LANES_PER_COLUMN) * HEAD;
     let s_at = rin as usize * lane_len + col_at;
-    let rows = LaneRows {
-        qkv,
-        beta,
-        decay,
-        ch,
-        k_at,
-        q_at,
-        v_at,
-        n_v,
-        h,
-        j,
-    };
     // Row 0's loads depend on neither the lane word nor the carry's header,
     // so they issue before the state's load and the carry's loop.
-    let first = if RECOVERY && each == 0 {
+    let first = if !S::EARLY || (RECOVERY && each == 0) {
         LaneRow::ZERO
     } else {
         // SAFETY: m >= 1 (the launcher refuses m = 0), so row 0 is the call's.
@@ -2956,7 +3027,7 @@ unsafe fn delta_lanes_body<const DECAY: u32, const RECOVERY: bool>(
             vt,
             bt,
             dh,
-        } = if t == 0 {
+        } = if S::EARLY && t == 0 {
             first
         } else {
             // SAFETY: t < m, a row of the call.

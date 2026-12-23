@@ -13,7 +13,11 @@
 //!
 //! # Kernels
 //!
-//! No kernel of its own. The projections are the Q8_0 row kernel over f32 activations
+//! No kernel of its own. The projections of a load that reads BF16 ([`DenseLayers::reading_bf16`]) are
+//! `q8f32::enqueue_q8_0_w8a16` over its rows' BF16 pairs, a block of two to sixteen rows and an append's K and V at every
+//! width: a weight is read once for two rows, and a row's bits do not depend on the rows beside it. Any other Q8_0 load
+//! takes those pairs for a block of more than [`NARROW`] rows whose widths are multiples of 128, and else its projections
+//! are the Q8_0 row kernel over f32 activations
 //! (`q8f32::enqueue_q8_0_gemv_wide`, launches of at most [`NARROW`] columns; K and V one projection each over every key
 //! head's rows, each head's rows then copied out for its append); a block of more than [`NARROW`] rows takes the query,
 //! output and MLP projections to the Q8_0-plane GEMM over the rows' q8 blocks of 32 ([`BlockGemm`]: each weight read once
@@ -1372,6 +1376,9 @@ pub struct DenseLayers {
     rope: RopeTable,
     /// What the load set beyond the plain layer.
     features: Features,
+    /// Whether the Q8_0 products of a block of any width and of an append read BF16 pairs
+    /// ([`DenseLayers::reading_bf16`]).
+    pairs: bool,
     /// The convolution's module and scratch, when the layers carry it.
     conv: Option<ConvPass>,
     /// The target's embedding, when the layers embed the block.
@@ -1480,6 +1487,27 @@ impl DenseLayers {
         let (dims, spec, features) = Self::dflash2_parts(hp, ctx, embed.is_some(), true)?;
         let embed = embed.map(|e| (e, hp.mask_token));
         Self::assemble(gpu, &spec, dims, features, &FolderDraft(src), embed)
+    }
+
+    /// These layers with the Q8_0 products of a block of any width and of an append over BF16 pairs of
+    /// their rows, on the tensor cores: each input is rounded to its nearest BF16 value, so the outputs
+    /// differ from the f32 products'. Before the owner captures. Refused by name for an NVFP4 load, whose
+    /// products read BF16 already, and for a width that is no multiple of 128.
+    pub fn reading_bf16(mut self) -> Result<DenseLayers, GpuError> {
+        let DenseDims { hidden, inter, .. } = self.dims;
+        let q = self.dims.n_q * self.dims.head_dim;
+        if self.features.nv4 {
+            return Err(shape_err(
+                "an NVFP4 load reads BF16 rows already".to_string(),
+            ));
+        }
+        if [hidden, q, inter].iter().any(|v| !v.is_multiple_of(128)) {
+            return Err(shape_err(format!(
+                "BF16 rows of hidden {hidden}, q width {q}, inter {inter}: multiples of 128"
+            )));
+        }
+        self.pairs = true;
+        Ok(self)
     }
 
     /// Card bytes of [`DenseLayers::load_dflash2_nv4`]'s layers at `ctx` positions, with or
@@ -1795,6 +1823,7 @@ impl DenseLayers {
             stores: KvPlanes::load(gpu.context())?,
             rope,
             features,
+            pairs: false,
             conv,
             embed,
             cap,
@@ -2114,12 +2143,21 @@ impl DraftLayers for DenseLayers {
         let fault = gpu.unlabelled_sink();
         let eps = self.spec.eps;
         let Self {
-            layers, s, stores, ..
+            layers,
+            s,
+            stores,
+            pairs,
+            ..
         } = self;
-        // Every NVFP4 layer's K and V read the same columns of `x`.
+        // Every layer's K and V read the same columns of `x`: an NVFP4 load's own, or BF16 pairs in
+        // `s.o`, which only a block's pass reads.
         let mut nv = s.nv4.as_mut();
         if let Some(p) = nv.as_deref_mut() {
             p.k.enqueue_cols(stream, x, n, &mut p.x)?;
+        }
+        if *pairs {
+            gpu.elem()
+                .enqueue_to_bf16_pairs(stream, x, n * h, fault, &mut s.o)?;
         }
         // Each row lands in both of its ring's planes: the words' first and second rows.
         let firsts = [0, n_kv];
@@ -2141,7 +2179,12 @@ impl DraftLayers for DenseLayers {
                 kc: &mut layer.kc,
                 vc: &mut layer.vc,
             };
-            let src = (KvInput::F32(x), nv.as_deref_mut(), n, s.ctx_cs.dev());
+            let input = if *pairs {
+                KvInput::Bf16(&s.o)
+            } else {
+                KvInput::F32(x)
+            };
+            let src = (input, nv.as_deref_mut(), n, s.ctx_cs.dev());
             project_kv(
                 gpu,
                 (&layer.mats, &layer.k_norm),
@@ -2275,6 +2318,7 @@ impl DraftLayers for DenseLayers {
             stores,
             conv,
             embed,
+            pairs,
             ..
         } = self;
         if let Some(e) = embed.as_ref() {
@@ -2300,8 +2344,8 @@ impl DraftLayers for DenseLayers {
         } else {
             None
         };
-        let q8_w8 = m > NARROW
-            && m <= 16
+        let from = if *pairs { 2 } else { NARROW + 1 };
+        let q8_w8 = (from..=16).contains(&m)
             && h.is_multiple_of(128)
             && (n_q * hd).is_multiple_of(128)
             && inter.is_multiple_of(128);
@@ -2623,6 +2667,10 @@ impl DraftLayers for DenseLayers {
         self.staged_block = None;
         self.staged_rows = None;
         Ok(())
+    }
+
+    fn reads_bf16(&self) -> bool {
+        self.pairs
     }
 
     fn card_bytes(&self, ctx: usize) -> u64 {
@@ -3391,7 +3439,21 @@ mod tests {
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_dflash2_layers_are_the_host_network() {
         for blk in [NARROW, BLOCK_MAX] {
-            dflash2_layers_hold(blk, false);
+            dflash2_layers_hold(blk, Arm::Q8);
+        }
+    }
+
+    /// [`hw_dflash2_layers_are_the_host_network`] of the same GGUF file reading BF16 rows
+    /// ([`DenseLayers::reading_bf16`]), held to the NVFP4 arm's bands: the same four bf16-rounded inputs a
+    /// layer, and one for a context's cached row. The last layer's MLP products are held closer, each to
+    /// the host's product of the card's own rounded rows ([`mlp_is_the_host_product`]). An NVFP4 load
+    /// is refused by name. Mutants: the gate's product over the up's rows; K and V of an
+    /// append over the f32 rows' buffer; the rounding of the MLP's rows left out.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_dflash2_layers_reading_bf16_are_the_host_network() {
+        for blk in [NARROW, BLOCK_MAX] {
+            dflash2_layers_hold(blk, Arm::Q8Bf16);
         }
     }
 
@@ -3404,17 +3466,99 @@ mod tests {
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_dflash2_nv4_layers_are_the_host_network() {
         for blk in [NARROW, BLOCK_MAX] {
-            dflash2_layers_hold(blk, true);
+            dflash2_layers_hold(blk, Arm::Nv4);
         }
     }
 
-    /// [`hw_dflash2_layers_are_the_host_network`] for a load of `blk`-row blocks, of the GGUF file
-    /// or (`nv4`) of the NVFP4 folder.
-    fn dflash2_layers_hold(blk: usize, nv4: bool) {
+    /// The draft [`dflash2_layers_hold`] loads: the GGUF file, the same reading BF16 rows, or the NVFP4
+    /// folder.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Arm {
+        Q8,
+        Q8Bf16,
+        Nv4,
+    }
+
+    /// `rows` as the tensor cores read them: a block's scale rounded to BF16, then each scale times code
+    /// (`q8f32`'s `q8_pair_bf16`). Every value is within two BF16 roundings of the file's `file`.
+    fn bf16_weights(rows: &Q8Rows, s: &cuda_core::CudaStream, file: &[f64]) -> Vec<f64> {
+        let round = crate::dspark::w4a16::bf16_round;
+        let codes = rows.qs.buf().to_host_vec(s).expect("the codes");
+        let scales = rows.d.buf().to_host_vec(s).expect("the scales");
+        let got: Vec<f64> = codes
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .zip(scales.iter().flat_map(|&d| [d; 32]))
+            .map(|(q, d)| {
+                let d = round(crate::cores::half_to_f32(d));
+                f64::from(round(d * f32::from(q.cast_signed())))
+            })
+            .collect();
+        assert_eq!(got.len(), file.len(), "the weights of the rows");
+        for (i, (a, b)) in got.iter().zip(file).enumerate() {
+            assert!(
+                (a - b).abs() <= b.abs() / 128.0,
+                "weight {i}: {a} of the file's {b}"
+            );
+        }
+        got
+    }
+
+    /// The last layer's gate, up and down products as the pass left them, `m` rows, each the host's f64
+    /// product of the card's own operands (its BF16 pairs, its weights as [`bf16_weights`] rounds them)
+    /// within `8 · u · sqrt(k)` of the row's largest value, `k` the values a row sums.
+    fn mlp_is_the_host_product(
+        layers: &DenseLayers,
+        s: &cuda_core::CudaStream,
+        w: &HostLayer,
+        m: usize,
+    ) {
+        let pairs = |b: &DeviceBuffer<f32>, n: usize| -> Vec<f64> {
+            let words = b.to_host_vec(s).expect("the pairs");
+            words[..n / 2]
+                .iter()
+                .flat_map(|v| {
+                    let b = v.to_bits();
+                    [b << 16, b & 0xffff_0000].map(|b| f64::from(f32::from_bits(b)))
+                })
+                .collect()
+        };
+        let floats = |b: &DeviceBuffer<f32>, n: usize| -> Vec<f64> {
+            let v = b.to_host_vec(s).expect("the rows");
+            v[..n].iter().map(|&v| f64::from(v)).collect()
+        };
+        let x = pairs(&layers.s.o, m * H);
+        let act = pairs(&layers.s.act, m * INTER);
+        let last = &layers.layers.last().expect("a layer").mats;
+        let Mats::Q8 { gate, up, down, .. } = last else {
+            panic!("an NVFP4 load");
+        };
+        let products = [
+            ("gate", (gate, &w.gate), &x, H, &layers.s.g, INTER),
+            ("up", (up, &w.up), &x, H, &layers.s.u, INTER),
+            ("down", (down, &w.down), &act, INTER, &layers.s.dn, H),
+        ];
+        for (what, (planes, file), x, k, y, rows) in products {
+            let weights = bf16_weights(planes, s, file);
+            let want: Vec<f64> = x
+                .chunks_exact(k)
+                .flat_map(|r| matvec(&weights, rows, r))
+                .collect();
+            let err = rel_max(&floats(y, m * rows), &want);
+            let band = 8.0 / 16_777_216.0 * (k as f64).sqrt();
+            assert!(err <= band, "{what} of {m} rows: {err:e} past {band:e}");
+        }
+    }
+
+    /// [`hw_dflash2_layers_are_the_host_network`] for a load of `blk`-row blocks of `arm`'s draft.
+    fn dflash2_layers_hold(blk: usize, arm: Arm) {
+        let nv4 = arm == Arm::Nv4;
+        // Every product reads rows rounded to BF16, at every width.
+        let rounds = arm != Arm::Q8;
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
         let s = gpu.stream();
         let dir = std::env::temp_dir().join(format!(
-            "bloomery-dflash2-{}-{blk}-{nv4}",
+            "bloomery-dflash2-{}-{blk}-{arm:?}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
@@ -3435,6 +3579,10 @@ mod tests {
         let load = |ctx: usize| match &mem {
             Some(mem) => DenseLayers::load_dflash2_nv4(&gpu, mem, &hp, ctx, Some(embed())),
             None => DenseLayers::load_dflash2(&gpu, &split, &hp, ctx, embed()),
+        };
+        let load = |ctx: usize| match arm {
+            Arm::Q8Bf16 => load(ctx)?.reading_bf16(),
+            Arm::Q8 | Arm::Nv4 => load(ctx),
         };
         let ctx = 4096;
         let mut layers = load(ctx).expect("the layers");
@@ -3474,14 +3622,14 @@ mod tests {
         // 16-row blocks, 4.7 times under it; the gate and up products swapped on the GEMM arm are red at the
         // first block's row 0 in layer 1, its cached rows past the band [measured, FAIL-first 2026-12-19].
         let band_gemm = 4.0 * LAYERS as f64 / 256.0;
-        // An NVFP4 load's products read bf16 columns at every width: the same four rounded inputs a
+        // An NVFP4 load's products, and a Q8_0 one's reading BF16, read bf16 columns at every width: the same four rounded inputs a
         // layer as the GEMM arm's (a bf16 value is within 2^-8 of itself), so `band_gemm` holds its
         // block outputs and its layers past 0's block rows. [derived] Its context and layer 0's block
         // K and V read one rounded input, within 2^-8 of the row's max, then the cache's f16 step.
         let band_kv = 1.0 / 256.0 + 1.0 / 1024.0;
-        // A cached row against the host's: within one f16 step, or on the NVFP4 arm within `band_kv`.
+        // A cached row against the host's: within one f16 step, or of a rounded row within `band_kv`.
         let cached_close = |card: &[f64], host: &[f64]| {
-            if nv4 {
+            if rounds {
                 rel_max(card, host) <= band_kv
             } else {
                 close16(card, host)
@@ -3542,11 +3690,11 @@ mod tests {
                     }
                 }
                 let (kb, vb) = &block_kv[l];
-                // Past layer 0 a block on the W8A16/NV4 arm projects rows the earlier layers'
+                // Past layer 0 a block of rounded rows projects rows the earlier layers'
                 // rounded inputs moved; at layer 0, `m > NARROW` also runs `q8_0_w8a16` (BF16
                 // activations, within `band_kv`, same derivation as `nv4`). PIN(2026-12-20).
                 let close = |card: &[f64], host: &[f64]| {
-                    if (nv4 || m > NARROW) && l > 0 {
+                    if (rounds || m > NARROW) && l > 0 {
                         rel_max(card, host) <= band_gemm
                     } else if m > NARROW {
                         rel_max(card, host) <= band_kv
@@ -3566,14 +3714,21 @@ mod tests {
                 }
             }
             let err = rel_max(&got, &want);
-            let b = if nv4 || m > NARROW { band_gemm } else { band };
+            let b = if rounds || m > NARROW {
+                band_gemm
+            } else {
+                band
+            };
             println!(
-                "dflash2 ({blk}-row load, nv4 {nv4}) block of {m} after {count} rows: rel_max {err:.3e}, band {b:.3e}"
+                "dflash2 ({blk}-row load, {arm:?}) block of {m} after {count} rows: rel_max {err:.3e}, band {b:.3e}"
             );
             assert!(
                 err <= b,
                 "the card's block of {m} is the host network: {err:e} past {b:e}"
             );
+            if arm == Arm::Q8Bf16 {
+                mlp_is_the_host_product(layers, s, w.last().expect("a layer"), m);
+            }
         };
         let append = |layers: &mut DenseLayers, count: usize, n: usize| {
             let first = base + u32::try_from(count).expect("a position");
@@ -3604,6 +3759,11 @@ mod tests {
             "a block over another count than the window's fill is refused"
         );
 
+        if arm == Arm::Nv4 {
+            let e = load(12).expect("layers").reading_bf16().err();
+            let e = e.expect("an NVFP4 load's rows are BF16 already");
+            assert!(e.to_string().contains("NVFP4"), "{e}");
+        }
         let mut short = load(12).expect("short");
         assert_eq!(short.ring_rows(), 12 + blk);
         append(&mut short, 0, 8);

@@ -1,0 +1,14 @@
+# q4dec-final-mtp: the round's final set against main with the file's MTP layer as the draft (Qwen4-35B-A3B).
+# [derived] an MTP round is one step of the draft layer a drafted id and a verify of 2-4 rows, about 80 % of the round in the verify. The verify
+# keeps the forks, the held q8_1 columns, the joined down, the entries of the narrow arm where that arm is on, and the argmax (41 us at 4 rows); it
+# has none of the one-row forms. The DFlash 2 verify gained +6.3 % of its round without the draft's arm: MTP 5..9 %.
+kind: ab
+question: what does the final set give with the MTP draft, and does no text slow down?
+term: MTP tok/s @ conv.ids, Basalt's settings, serve-b8 over serve-base (main 4860a04f2), UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 3
+predict: 4..11
+condition: one lease for the three rounds; the greedy ids of the arms are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: report the three texts and hand the set over
+decide-below: print the arm of the target's dense sites from both load lines: MTP on the f32 arm takes none of the window forms but the joined down
+decide-above: check serve-base's row against q4land2's 425 / 608 / 354 first

@@ -142,7 +142,7 @@ pub(super) fn enqueue_chain(
 
 /// Enqueue the head: a head of one row under a Q6_K `output.weight` runs its
 /// norm and quantization, then the Q6_K projection with the argmax folded in
-/// (`head_argmax`) in place of the shared head's gemv and `argmax_fault` —
+/// (`head_argmax`) in place of the shared head's gemv and argmax —
 /// the same logits and the same (token, fault word) readback. Every other
 /// head — another weight type (the type the load read from the file), or
 /// more rows than one (the fused projection reads a single activation
@@ -150,7 +150,7 @@ pub(super) fn enqueue_chain(
 /// arm ([`Head::enqueue`]): a Q8_0 one-row head the norm, the q8f32 gemv and
 /// the argmax, three launches as the fused head's; a Q4_K one-row one the
 /// norm, the quantizer, the Q4_K gemv and the argmax; a head of `m` rows
-/// those launches over its rows, its argmax `argmax_rows_fault`.
+/// those launches over its rows.
 pub(super) fn enqueue_head(
     gpu: &Gpu,
     w: &Weights,

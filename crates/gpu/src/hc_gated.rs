@@ -110,6 +110,8 @@ use runtime::hc_gated::card::{DOWN_WARPS, NORM_THREADS, NORM_WARPS};
 use runtime::hc_gated::{Geometry, HcRefused, INSTANCES, MAX_COLS, Sizes};
 use std::sync::Arc;
 
+mod enter;
+
 /// Streams of the instances these kernels are built for.
 pub const STREAMS: usize = 4;
 /// The bottleneck's width of Qwen3.8's instance, and Qwen4's.
@@ -1988,6 +1990,7 @@ pub(crate) fn check_mix(
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.
 pub struct HcGatedKernels {
     module: hc_kernels::LoadedModule,
+    enter: enter::EnterKernels,
 }
 
 impl HcGatedKernels {
@@ -1996,7 +1999,8 @@ impl HcGatedKernels {
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; the launchers check its launch contracts.
         let module = unsafe { crate::shared_module!(hc_kernels, ctx)? };
-        Ok(HcGatedKernels { module })
+        let enter = enter::EnterKernels::load(ctx)?;
+        Ok(HcGatedKernels { module, enter })
     }
 
     /// Enqueue one site's mix over `m` columns: the norm (after `before`),
@@ -2121,6 +2125,17 @@ impl HcGatedKernels {
                 ));
             }
         }
+        self.enqueue_up(stream, a, inject)
+    }
+
+    /// The mix's last launch: the bottleneck's stage, the up rows and the
+    /// mixed value, over the scratch the launches before it wrote.
+    fn enqueue_up(&self, stream: &CudaStream, a: MixArgs<'_>, inject: u32) -> Result<(), GpuError> {
+        let what = "hc_gated::enqueue_mix";
+        let geo = a.scratch.geo;
+        let hidden = launch_u32(what, "hidden", geo.d())?;
+        let mu = launch_u32(what, "m", a.m)?;
+        let s = &mut *a.scratch;
         let cfg = LaunchConfig1D::new(
             launch_u32(what, "up grid", geo.d() / UP_WARPS)?,
             UP_THREADS,

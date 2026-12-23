@@ -126,8 +126,8 @@ use super::narrow_tap::{NarrowSite, NarrowTaps38};
 use super::plan::beta_alpha;
 use super::plan38::{self, GDN, Geo38, Kind38, Layer38, Shape38, geo, router};
 use super::program38::{
-    Ctx38, Kernels38, PLE_ARRIVAL_NODES, Parts38, Pass38, RowsCopy, STEP_MEMOPS, Seqs38, SlotSeq38,
-    Step38, Verify38, seq_launches, step_launches, verify_launches,
+    Ctx38, HeadSide, Kernels38, PLE_ARRIVAL_NODES, Parts38, Pass38, RowsCopy, STEP_MEMOPS, Seqs38,
+    SlotSeq38, Step38, Verify38, seq_launches, step_launches, verify_launches,
 };
 use super::scratch::{Io, KvPlanes, LANE, LaneWord, PassRecord, RecStore, RopeRows, StepParams};
 use super::scratch38::{
@@ -155,7 +155,7 @@ use crate::draft::{
 };
 use crate::draft_taps::{DraftTaps, TapRowsSink};
 use crate::folder::{Folder, Model};
-use crate::head::{Head, HeadLaunches, HeadNorm};
+use crate::head::{Head, HeadNorm};
 use crate::host::costs::ExpertShape;
 use crate::host::nvtier::NvTier;
 use crate::host::prompt_stream::PromptStream;
@@ -1519,7 +1519,7 @@ pub struct Body38 {
     verify_rows: usize,
     /// The launches the loaded `output`'s head records past its norm: the
     /// captured walks' launch count's head term ([`step_launches`]).
-    head: HeadLaunches,
+    head: HeadSide,
     eps: f32,
     vocab: usize,
     ctx: usize,
@@ -2507,7 +2507,7 @@ impl Body38 {
             .transpose()?;
         // The head's launches in a captured walk, from the head's own rule
         // for the `output` it reads.
-        let head = HeadLaunches::of(w)?;
+        let head = HeadSide::of(w, &plans)?;
         let recovery = recovery_table(stream, g, &stores, verify_rows)?;
         let mut body = Body38 {
             hybrid,
@@ -2656,7 +2656,7 @@ impl Body38 {
                 &self.card,
                 self.tier.as_ref(),
                 self.head,
-                self.s.packed.on,
+                (self.s.packed.on, self.taps.is_some()),
             ) + sites * PLE_ARRIVAL_NODES
                 + dt,
             STEP_MEMOPS * served + sites,
@@ -4854,7 +4854,7 @@ impl Body38 {
             ..
         } = self;
         let mut prog = Pass38 {
-            branch,
+            branch: branch.walk(),
             p: Parts38 {
                 c: Ctx38 {
                     gpu,
@@ -7280,7 +7280,7 @@ impl ChainBody for Body38 {
             ..
         } = self;
         let prog = Step38 {
-            branch,
+            branch: branch.walk(),
             p: Parts38 {
                 c: Ctx38 {
                     gpu,
@@ -7952,7 +7952,7 @@ impl Body38 {
             ..
         } = self;
         let prog = Verify38 {
-            branch,
+            branch: branch.walk(),
             p: Parts38 {
                 c: Ctx38 {
                     gpu,
@@ -8522,7 +8522,7 @@ impl Body38 {
             });
         }
         let prog = Verify38 {
-            branch,
+            branch: branch.walk(),
             p: Parts38 {
                 c: Ctx38 {
                     gpu,

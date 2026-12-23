@@ -1,0 +1,12 @@
+# q4dec-trace2: the ladder's top rung (flow 119) and flow 0 of the same binary, by node. The ladder read 267.0 -> 285.0 tok/s (-237 us of
+# 3,745), where the derivation said -600: the mix's and the router's earlier loads moved nothing (n0 267.2 against 267.0; derived -160), flow 3
+# gave -62 of -253, bit 32 gave -79 of -18. So the loads were not the mix's bound, or the launch did not shorten.
+kind: profile
+question: which launch of the plain step did not get shorter, and which now runs beside something it waits for?
+term: mean time of the one-row first mix of a delta layer at flow 0 of serve-b2, struct.ids, UD-Q4_K_XL, RTX 5090 600 W (8.6 us in the base trace)
+unit: us
+predict: 8.2..8.8
+condition: nsys with node-level graph tracing; one server and one request list a run; both runs under one lease; TIMING_GPU names the card, free of another compute process
+decide-in: the mix is not bound by its loads: put hc_gated.rs's reads back to main's and read the critical path of flow 119 for the next lever
+decide-below: the mix did shorten and the step did not: find what it waits for on the critical path before another lever
+decide-above: the new mix is slower: put it back to main's

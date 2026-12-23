@@ -14,7 +14,7 @@
 
 use super::plan::beta_alpha;
 use crate::card_slots::CardSlots;
-use crate::hc_gated::HcMatrix;
+use crate::hc_gated::{HcGatedKernels, HcMatrix};
 use crate::hc_narrow::HcNarrowKernels;
 use crate::linear::{self, KHeadMap, LinearShape};
 use crate::route_softmax::RouterDims;
@@ -151,6 +151,24 @@ pub(super) struct HcSite {
     /// Whether the narrow mix runs the site ([`HcNarrowKernels::serves`]): on
     /// an arena's narrow arm its launch writes the mixed rows' BF16 pairs too.
     pub(super) narrow: bool,
+    /// Whether the mix after a combine or an init is two launches at one row
+    /// on the f32 arm ([`HcGatedKernels::enters`]): each moves the streams to their other
+    /// buffer, so [`settle_entries`] has the last word.
+    pub(super) enters: bool,
+}
+
+impl HcSite {
+    /// The site with the forms its resident matrices take.
+    pub(super) fn formed(mut self, w: &Weights, g: Geo38) -> Result<HcSite, GpuError> {
+        let (geo, down, up) = (
+            g.hc_geometry(),
+            HcMatrix::of(w, WHAT, &self.down)?,
+            HcMatrix::of(w, WHAT, &self.up)?,
+        );
+        self.narrow = HcNarrowKernels::serves(geo, down, up);
+        self.enters = HcGatedKernels::enters(geo, down, up);
+        Ok(self)
+    }
 }
 
 /// A delta layer's weights: the q·k·v and `z` projections (Q8_0), β and α
@@ -183,6 +201,9 @@ pub(super) struct QsaPlan {
     pub(super) idx_k_norm: String,
     pub(super) idx_q_norm: String,
     pub(super) narrow: NarrowIo,
+    /// Whether one launch runs the five sites that read the mix's rows, at
+    /// one row on the f32 arm ([`dense::join_fits`]).
+    pub(super) joined: bool,
 }
 
 /// What a layer mixes its tokens with.
@@ -327,6 +348,21 @@ impl Layer38 {
         if m > 1 { self.by.rows } else { self.by.one }
     }
 
+    /// The layer's mixes that enter in one launch ([`HcSite::enters`]).
+    pub(super) fn entries(&self) -> usize {
+        usize::from(self.attn_hc.enters) + usize::from(self.ffn_hc.enters)
+    }
+
+    /// The launches a walk goes without at one row on the f32 arm beside its
+    /// mixes' ([`Layer38::entries`]): a selecting mixer's whose sites that read
+    /// the mix's rows are one ([`QsaPlan::joined`]).
+    pub(super) fn one_row_saves(&self) -> usize {
+        match &self.mixer {
+            Mixer38::Qsa(p) if p.joined => p.input_sites().len() - 1,
+            _ => 0,
+        }
+    }
+
     /// The launches the narrow arm adds to a walk of the layer: the mixer's
     /// input rows and the shared expert's packed as BF16 pairs where their mix
     /// did not write the pairs itself ([`HcSite::narrow`]), and the output
@@ -355,6 +391,7 @@ pub(super) fn head_site() -> HcSite {
         up: model::arch::qwen35moe::names::output_hc_up(),
         inject: None,
         narrow: false,
+        enters: false,
     }
 }
 
@@ -365,6 +402,7 @@ fn site(l: usize, sub: model::arch::qwen35moe::names::Sub) -> HcSite {
         up: model::arch::qwen35moe::names::hc_up(l, sub),
         inject: Some(model::arch::qwen35moe::names::hc_inject(l, sub)),
         narrow: false,
+        enters: false,
     }
 }
 
@@ -677,7 +715,7 @@ pub(super) fn plans(
         Ok(())
     };
     check_site(&head_site())?;
-    kinds
+    let mut plans = kinds
         .iter()
         .enumerate()
         .map(|(l, kind)| {
@@ -719,6 +757,7 @@ pub(super) fn plans(
                         idx_k_norm: model::arch::qwen35moe::names::indexer_k_norm(l),
                         idx_q_norm: model::arch::qwen35moe::names::indexer_q_norm(l),
                         narrow: NarrowIo::default(),
+                        joined: false,
                     };
                     projected_shape(w, &p.q, q_rows, hidden)?;
                     projected_shape(w, &p.k, KV, hidden)?;
@@ -731,6 +770,7 @@ pub(super) fn plans(
                     f32_len(w, &p.idx_k_norm, IDX_DIM)?;
                     f32_len(w, &p.idx_q_norm, IDX_DIM)?;
                     p.narrow = NarrowIo::of(w, &p.input_sites(), &p.out)?;
+                    p.joined = dense::join_fits(w, [&p.q, &p.k, &p.v], [&p.idx_k, &p.idx_q])?;
                     Mixer38::Qsa(p)
                 }
             };
@@ -771,18 +811,13 @@ pub(super) fn plans(
             } else {
                 None
             };
-            let (mut attn_hc, mut ffn_hc) = (
-                site(l, model::arch::qwen35moe::names::Sub::Attn),
-                site(l, model::arch::qwen35moe::names::Sub::Ffn),
-            );
-            for s in [&mut attn_hc, &mut ffn_hc] {
-                check_site(s)?;
-                s.narrow = HcNarrowKernels::serves(
-                    g.hc_geometry(),
-                    HcMatrix::of(w, WHAT, &s.down)?,
-                    HcMatrix::of(w, WHAT, &s.up)?,
-                );
-            }
+            let formed = |sub| {
+                let s = site(l, sub);
+                check_site(&s)?;
+                s.formed(w, g)
+            };
+            let attn_hc = formed(model::arch::qwen35moe::names::Sub::Attn)?;
+            let ffn_hc = formed(model::arch::qwen35moe::names::Sub::Ffn)?;
             let mut layer = Layer38 {
                 attn_hc,
                 mixer,
@@ -794,7 +829,44 @@ pub(super) fn plans(
             layer.by = by_launches(w, &layer)?;
             Ok(layer)
         })
-        .collect()
+        .collect::<Result<Vec<Layer38>, GpuError>>()?;
+    settle_entries(&mut plans, head_site().formed(w, g)?.enters);
+    Ok(plans)
+}
+
+/// The mixes of `plans` that enter in one launch ([`HcSite::enters`]).
+fn entries(plans: &[Layer38]) -> usize {
+    plans.iter().map(Layer38::entries).sum()
+}
+
+/// Whether the head's mix enters in one launch: where the layers' entries are
+/// odd. An entry moves the streams to their other buffer, and a walk leaves its
+/// last ones where one without entries does (`scratch38::final_res`), so a walk's
+/// entries are even.
+pub(super) fn head_enters(plans: &[Layer38]) -> bool {
+    !entries(plans).is_multiple_of(2)
+}
+
+/// Settle which mixes of `plans` enter in one launch: none that reads plain
+/// streams (a PLE site's past layer 0), and one less where the layers' would be
+/// odd and the head's mix has no entry (`head`) to make them even.
+fn settle_entries(plans: &mut [Layer38], head: bool) {
+    for p in plans.iter_mut().skip(1).filter(|p| p.ple.is_some()) {
+        p.attn_hc.enters = false;
+    }
+    let sites = plans
+        .iter_mut()
+        .flat_map(|p| [&mut p.attn_hc, &mut p.ffn_hc]);
+    even_entries(sites.map(|s| &mut s.enters), head);
+}
+
+/// Clear the first set of `enters` where the set ones are odd and `head` cannot
+/// add its own to them.
+fn even_entries<'a>(enters: impl Iterator<Item = &'a mut bool>, head: bool) {
+    let mut set: Vec<&mut bool> = enters.filter(|e| **e).collect();
+    if let (false, Some(first)) = (head || set.len().is_multiple_of(2), set.first_mut()) {
+        **first = false;
+    }
 }
 
 /// The dense sites of `plans` whose resident type reads q8_1 rows (the
@@ -904,6 +976,36 @@ fn f32_len(w: &Weights, name: &str, len: usize) -> Result<(), GpuError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A walk's entries are even, the head's among them where it has one: an odd
+    /// count stands with the head's and loses one without it, an even count and
+    /// none stand as they are.
+    #[test]
+    fn a_walks_entries_are_even() {
+        for (sites, head, want) in [
+            (
+                vec![true, false, true, true],
+                true,
+                vec![true, false, true, true],
+            ),
+            (
+                vec![false, true, true, true],
+                false,
+                vec![false, false, true, true],
+            ),
+            (vec![true, false, true], false, vec![true, false, true]),
+            (vec![true, false, true], true, vec![true, false, true]),
+            (vec![true], false, vec![false]),
+            (vec![false, false], false, vec![false, false]),
+            (vec![], false, vec![]),
+        ] {
+            let mut got = sites.clone();
+            even_entries(got.iter_mut(), head);
+            assert_eq!(got, want, "{sites:?}, head {head}");
+            let on = got.iter().filter(|e| **e).count();
+            assert!(head || on.is_multiple_of(2), "{sites:?}: {on} entries");
+        }
+    }
 
     /// The shared expert's down of a qwen4exp file: Qwen3.8's K = 640 is
     /// refused in every type that reads q8_1 rows and taken in the f32-row

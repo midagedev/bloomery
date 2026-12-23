@@ -2058,7 +2058,7 @@ mod tests {
         let token = |rec: &DeviceBuffer<f32>| {
             let mut out = DeviceBuffer::<u32>::zeroed(&stream, 3).expect("token and fault");
             gpu.elem()
-                .enqueue_argmax_finite_fault(
+                .enqueue_argmax_fault(
                     &stream,
                     rec,
                     rec.len(),

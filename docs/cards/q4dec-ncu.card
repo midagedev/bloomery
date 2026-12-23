@@ -1,0 +1,14 @@
+# q4dec-ncu: what bounds the launches of an 8-row verify, before any window form is proposed. One 8-row gate.up launch of the routed
+# experts (kq_gate_up_act_q4k, 64 row-expert slots of 1.18 MB) took 32.5 us in the node trace of 2026-12-23; the rows' picks are 44-71 % distinct
+# (newcore), so 33-54 MB, 1.0-1.65 TB/s of the card's 1.79. The 8,192-row dense launch (q8_0_w8a16, 17.8 MB) took 12.4 us against 11.6 by the
+# byte law, the 512-row ones 4.14 us against 2.3. A step's graph cannot be captured by ncu (60 s watchdog), so the launches run alone in a dev
+# lib test (hw_q4dec_counters), on random blocks of the file's shapes, 64 distinct experts a launch and 302 MB cycled past the 128 MB L2.
+kind: profile
+question: is an 8-row expert launch at the memory's rate, or do its warps wait on something else?
+term: DRAM read share of its peak in one 8-row kq_gate_up_act_q4k launch of 64 distinct experts (256 x 512 x 2048 Q4_K), RTX 5090, ncu base clock
+unit: %
+predict: 70..95
+condition: ncu serializes and clock-locks a launch, so shares, bytes, stall reasons and issue rates are read, never microseconds; every arm prints its name and no fault; TIMING_GPU names the card, free of another compute process
+decide-in: the launch is at its bytes: no walk form is proposed for windows; the levers left are fewer launches, a shared expert read once for its rows, and fewer rows
+decide-below: the warps wait on something other than bytes: the largest stall reason and the issue share name the form to try, one probe before a build
+decide-above: as decide-in

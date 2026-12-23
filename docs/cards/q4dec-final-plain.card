@@ -1,0 +1,14 @@
+# q4dec-final-plain: the round's final set against main, no draft (Qwen4-35B-A3B).
+# [derived] struct: the kept set read 308.3 and the routed gate.up +1.3 % on it (312.4) beside 267.0 for main's form in an earlier lease; the
+# one-row argmax gives 10 us of 3,200 (+0.3 %): 313.4 / 267.0 = +17.4 %. The levers are per layer and per step, not per token of a text, so conv
+# and prose, whose main step is 4.03 ms against struct's 3.75, gain the same ~560 us: +16 %. Between sittings the base moves by up to 1.5 %.
+kind: ab
+question: what does the final set give the plain step on the three texts?
+term: plain tok/s @ struct.ids, Basalt's settings, serve-b8 over serve-base (main 4860a04f2), UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 3
+predict: 15..20
+condition: one lease for the three rounds; the greedy ids of the arms are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: report the three texts and hand the set over
+decide-below: a lever measured alone does not add to the others: read the final step's node trace against section 7's before the hand-over
+decide-above: check serve-base's row against its earlier sittings first, a slow base reads as a gain

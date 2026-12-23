@@ -2622,10 +2622,10 @@ mod tests {
 
         /// The heads a load's passes make past the load's own are in the stage card's prompt
         /// term beside the prompt batch, at GLM's vocabulary (151,552 rows of 4,096 values in
-        /// Q8_0's blocks, a head a row under the RMS norm: 638,988 B a one-row head) on a 2 MiB
+        /// Q8_0's blocks, a head a row under the RMS norm: 639,004 B a one-row head) on a 2 MiB
         /// granule: none for one sequence of one lane; one shared granule for a verify's second
         /// row, for two slots' rows and for a NextN load's four rows of two slots (three heads,
-        /// 1,918,464 B with their small buffers' rounding), and no more past the body's
+        /// 1,920,000 B with their small buffers' rounding), and no more past the body's
         /// [`LOAD_ROWS`]. The prompt term is the batch's plus
         /// exactly that; one sequence of one lane adds nothing, so its front, and with it its
         /// experts and every term, is the plan's before the heads. FAIL-first: the plan counted
@@ -2660,10 +2660,11 @@ mod tests {
             );
             let one =
                 model_row_heads(&inputs.model, true, HeadLayout::PerRow, 1..=2).expect("a head");
-            assert_eq!(one.bytes(), 638_988);
+            // PIN(2026-12-23): 638,988 and the one-row argmax's key and ticket, 2·8 B.
+            assert_eq!(one.bytes(), 639_004);
             let three =
                 model_row_heads(&inputs.model, true, HeadLayout::PerRow, 1..=4).expect("a head");
-            assert_eq!(three.bytes(), 3 * 638_988);
+            assert_eq!(three.bytes(), 3 * 639_004);
             // Past the body's rows in flight the count stays at its three heads.
             let card = &machine.cards[0];
             let widest = pass_heads_bytes(&inputs, card, LOAD_ROWS).expect("the heads");

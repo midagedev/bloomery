@@ -1,0 +1,18 @@
+# q4dec-route: the router of a one-row step ranks inside the gate.up launch (Qwen4-35B-A3B on a hostless card). qwen35moe_router_fused
+# writes the logits and ends in a ticket, one warp ranking them while the card holds nothing else; here the logits go out alone and warp 0 of
+# every gate.up block ranks them itself, block 0 storing the ids and the weights, and the handoff launch goes. Bits equal: the same routing
+# warp over the same logits (hw_the_routed_gate_up_is_the_router_and_the_gate_up, rc 0).
+# [derived] from the node trace of flow 1399, a layer: router 5.40 us of the chain -> logits alone 2.9 (2.1 MB, the mix's down moves 2.2 MB in
+# 2.86); the ranking joins the gate.up, +0.9; its handoff is 1.35 less. 5.40 + 1.35 - 2.9 - 0.9 = 2.95 at most, 2.5 with the shared expert's
+# branch under it: -100 us of [derived] 3,223 = +3.2 %. The ladder took 0.4 of its derivation and the two joins 0.5 and 1.3, so the band
+# reaches from 1 to 4.5.
+kind: ab
+question: does ranking inside the gate.up launch pay in the plain step?
+term: plain tok/s @ struct.ids, temperature 0, 2,000 tokens, flow 2048 over flow 0 of serve-b5 (the kept levers are its one path), UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 5
+predict: 1..4.5
+condition: one lease for the five rounds, no draft in any arm, every arm prints its flow at load; the ids of every arm are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: keep the routed gate.up, make it the one path at one row, and take the kept set to conv, prose, DFlash 2 and MTP
+decide-below: read its launch times in a node trace: a gate.up more than 2 us longer means the ranking holds the block, and the form is dropped with its docs/perf-tried.md row
+decide-above: as decide-in, and read the same trace for where the rest came from

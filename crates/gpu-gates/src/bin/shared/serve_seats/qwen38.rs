@@ -3585,7 +3585,7 @@ impl Q38 {
                 let card: &'static str = spec.name;
                 let dgpu = Gpu::open_card(card, spec.device)?;
                 let (dhp, mut spark) =
-                    dflash2_open::open(dgpu, &dpath, &a.path, s.model(), a.ctx, card)?;
+                    dflash2_open::open_bf16(dgpu, &dpath, &a.path, s.model(), a.ctx, card)?;
                 let (free, total) = spark.mem_info()?;
                 eprintln!(
                     "load draft=dflash2 card={} width={} target_layers={:?} feature_width={} \

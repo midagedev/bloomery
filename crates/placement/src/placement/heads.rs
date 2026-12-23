@@ -25,8 +25,7 @@ pub const MAX_HEAD_ROWS: usize = 8;
 /// The form a head's projection reads, as its buffers depend on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadReads {
-    /// The normed f32 rows (Q8_0, BF16, E4M3 planes): no quantized form, and past one row a
-    /// ticket word the argmax's blocks draw.
+    /// The normed f32 rows (Q8_0, BF16, E4M3 planes): no quantized form.
     F32,
     /// The q8_1 rows of 128 values a K-quant gemv reads.
     Q8x128,
@@ -143,11 +142,12 @@ pub enum HeadLayout {
 }
 
 /// The buffers of one head of `m` rows (1 to [`MAX_HEAD_ROWS`]) of `form`, in the order the
-/// card's head allocates them, under `name`: past one row a ticket word (f32 rows); the
-/// one-expert ids and past one row the token-major logits (`_sel` Q5_K); the `_sel` family's ids,
-/// the 32-value rows of a width of no whole super-block and past one row the token-major logits
-/// (NVFP4); then the input rows, the normed rows under an RMS norm, the q8_1 rows of a form that
-/// reads them, the logits and the argmax's readback words (the `m` tokens and the fault pair).
+/// card's head allocates them, under `name`: the one-expert ids and past one row the token-major
+/// logits (`_sel` Q5_K); the `_sel` family's ids, the 32-value rows of a width of no whole
+/// super-block and past one row the token-major logits (NVFP4); then the input rows, the normed
+/// rows under an RMS norm, the q8_1 rows of a form that reads them, the logits, the argmax's
+/// readback words (the `m` tokens and the fault pair), and its keys (one a row and the ticket its
+/// blocks draw, eight bytes each).
 ///
 /// # Panics
 ///
@@ -165,11 +165,6 @@ pub fn head_part(name: &'static str, form: HeadForm, m: usize) -> Part {
     let logits = m * vocab;
     let mut p = Part::new(name);
     match form.reads {
-        HeadReads::F32 => {
-            if m > 1 {
-                p = p.word(1);
-            }
-        }
         HeadReads::Q5kSel => {
             p = p.word(m);
             if m > 1 {
@@ -194,7 +189,7 @@ pub fn head_part(name: &'static str, form: HeadForm, m: usize) -> Part {
                 p = p.word(logits);
             }
         }
-        HeadReads::Q8x128 => {}
+        HeadReads::F32 | HeadReads::Q8x128 => {}
     }
     p = p.word(m * k);
     if normed {
@@ -213,7 +208,7 @@ pub fn head_part(name: &'static str, form: HeadForm, m: usize) -> Part {
             .word(m * 8 * sb)
             .word(m * 2 * sb);
     }
-    p.word(logits).word(m + 2)
+    p.word(logits).word(m + 2).with(m + 1, 8)
 }
 
 /// The part of the head a pass of `m` rows makes under `layout` for its row `m`: under
@@ -288,22 +283,25 @@ mod tests {
     }
 
     /// Qwen3.8's heads of 1 to 8 rows, one head a pass: 36 rows of 10,240 B of input and
-    /// 993,280 B of logits, the readback 4·(m + 2) B a head and a ticket word past one row —
-    /// 36,126,956 B. On a 2 MiB granule the logits of 3 rows or more take 18 granules of their
+    /// 993,280 B of logits, the readback 4·(m + 2) B a head and the argmax's keys 8·(m + 1) B —
+    /// 36,127,280 B. On a 2 MiB granule the logits of 3 rows or more take 18 granules of their
     /// own and the rest packs into two shared ones: 40 MiB.
+    ///
+    /// PIN(2026-12-23): the keys for the ticket word a head of more than one f32 row held
+    /// (`argmax_spread`): 36,126,956 - 4·7 + 8·(2 + .. + 9).
     #[test]
     fn qwen38_pass_heads_pin() {
         let parts = row_heads(HeadLayout::One, q38(), 1..=8);
         let per_row = 10_240 + 993_280;
-        let words: u64 = (1..=8u64).map(|m| 4 * (m + 2)).sum::<u64>() + 4 * 7;
+        let words: u64 = (1..=8u64).map(|m| 4 * (m + 2) + 8 * (m + 1)).sum();
         assert_eq!(parts.bytes(), 36 * per_row + words);
-        assert_eq!(parts.bytes(), 36_126_956);
+        assert_eq!(parts.bytes(), 36_127_280);
         let g = NonZeroU64::new(2 * MIB).expect("not zero");
         assert_eq!(parts.card_bytes(g), 40 * MIB);
         assert_eq!(parts.parts().len(), 8);
         assert_eq!(
             parts.part("pass head of 3 rows").map(Part::bytes),
-            Some(3 * per_row + 4 + 4 * 5)
+            Some(3 * per_row + 4 * 5 + 8 * 4)
         );
     }
 
@@ -325,7 +323,8 @@ mod tests {
 
     /// Each form's buffers at a width of 4,096 values, 1,000 rows, two rows, normed: the q8_1
     /// planes 2·(512·8 + 1,024·4 + 1,024·4 + 128·4 + 32·4) = 25,856 B at 16 super-blocks; the
-    /// 32-value rows 2·4·(256·4 + 2·128) = 10,240 B; NVFP4's eight `_sel` ids 32 B.
+    /// 32-value rows 2·4·(256·4 + 2·128) = 10,240 B; NVFP4's eight `_sel` ids 32 B; the argmax's
+    /// three keys 24 B in each.
     #[test]
     fn each_form_counts_its_buffers() {
         let form = |reads| HeadForm {
@@ -334,10 +333,10 @@ mod tests {
             normed: true,
             reads,
         };
-        let rows = 2 * 2 * 4_096 * 4 + 2 * 1_000 * 4 + 4 * 4;
+        let rows = 2 * 2 * 4_096 * 4 + 2 * 1_000 * 4 + 4 * 4 + 3 * 8;
         let q8 = 25_856;
         let cases = [
-            (HeadReads::F32, rows + 4),
+            (HeadReads::F32, rows),
             (HeadReads::Q8x128, rows + q8),
             (HeadReads::Q5kSel, rows + q8 + 2 * 4 + 2 * 1_000 * 4),
             (HeadReads::Nvfp4Q8x128, rows + 32 + q8 + 2 * 1_000 * 4),

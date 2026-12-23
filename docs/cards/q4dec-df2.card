@@ -1,0 +1,16 @@
+# q4dec-df2: the kept order levers and the joined down on the verify windows of DFlash 2, then the draft's own products on BF16 pairs.
+# [derived] conv round 5.36 ms at about 4 rows: beta.alpha beside q.k.v, the first quantize and the shared expert beside the router -100 us (as
+# in the plain step, where they measured it); the joined down -250 for 40 downs (17.6 -> 11 us at 4 rows, 6 waves of warps less) and -150 for the
+# quantize and sum launches it takes in: -500 us = +10 %. The draft's products on BF16 pairs: -225 us more (half of the parked arm's reading).
+# KEPT = 1591: 1+2+4+16+32, the joined down over the quantizer launch's columns (512: +3.0 % of the plain step, card q4dec-join) and the mix's
+# norm and down as one launch (1024: +5.2 % there). In a window of two rows or more only 1, 2, 16 and 512 act.
+kind: ab
+question: what do the kept levers give a drafted reply, and does the draft's own arm add to it?
+term: DFlash 2 tok/s @ conv.ids, Basalt's settings, flow 1591 over flow 0 of serve-b3, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 3
+predict: 5..14
+condition: one lease for the three rounds; every arm prints its flow and its draft arm at load; the greedy ids of the arms are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: keep the set, then counters of one 8-row expert launch before any window form
+decide-below: trace one round of each arm by node: which launch of the window did not get shorter
+decide-above: as decide-in, and read what the derivation left out from the same trace

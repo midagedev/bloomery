@@ -60,6 +60,7 @@
 
 pub mod conv;
 pub mod conv_res;
+pub mod conv_step;
 pub mod conv_tail;
 pub mod delta;
 pub mod mixer_kda;
@@ -165,9 +166,10 @@ pub const GATE_SILU: u32 = 0;
 /// `gdn_norm_gate_sigmoid`).
 pub const GATE_SIGMOID: u32 = 1;
 
-/// The five modules, loaded once.
+/// The six modules, loaded once.
 pub struct LinearKernels {
     pub conv: conv::ConvKernels,
+    pub conv_step: conv_step::ConvStepKernels,
     pub delta: delta::DeltaKernels,
     pub norm_gate: norm_gate::NormGateKernels,
     pub out_gate: out_gate::OutGateKernels,
@@ -175,10 +177,11 @@ pub struct LinearKernels {
 }
 
 impl LinearKernels {
-    /// Load the five device bundles into `ctx`. Load-time only.
+    /// Load the six device bundles into `ctx`. Load-time only.
     pub fn load(ctx: &Arc<CudaContext>) -> Result<LinearKernels, GpuError> {
         Ok(LinearKernels {
             conv: conv::ConvKernels::load(ctx)?,
+            conv_step: conv_step::ConvStepKernels::load(ctx)?,
             delta: delta::DeltaKernels::load(ctx)?,
             norm_gate: norm_gate::NormGateKernels::load(ctx)?,
             out_gate: out_gate::OutGateKernels::load(ctx)?,

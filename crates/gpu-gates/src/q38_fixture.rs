@@ -27,6 +27,9 @@ const EMBED_LAUNCHES: usize = 1;
 /// delta step, the gated norm, the output projection) and the block's 9 (the router, the handoff,
 /// the go, the shared expert's four, the wait, the gated sum).
 const GDN_LAYER_LAUNCHES: usize = 6 + 7 + 9;
+/// Launches a captured step goes without on a delta layer: its conv and delta step are one.
+/// PIN(2026-12-23): `linear::conv_step`, the step's alone (a verify's rows run the two).
+const GDN_STEP_FOLD: usize = 1;
 /// Launches of a selecting layer: the same 6 and 9 around the mixer's 13.
 /// PIN(2026-10-30): the selected flash's merge applies the out gate, so the mixer runs 13 launches
 /// (14 before).
@@ -67,6 +70,26 @@ pub struct Shape {
     /// the header's values alone do not; zero on a file whose dense sites read the f32 rows or q8
     /// blocks of 32.
     pub by_name: ByName,
+    /// The launches a captured walk goes without where the file's types and widths have the form
+    /// that runs several as one. [`Shape::with_folds`] states them; none on a file without.
+    pub folds: Folds,
+}
+
+/// The launches a file's forms save ([`Shape::folds`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Folds {
+    /// The mixes whose norm and down are one launch, the head's among them: one less each in a
+    /// step on the f32 arm.
+    pub enters: usize,
+    /// A selecting layer's input sites past the first where the five are one launch: a step's on
+    /// the f32 arm.
+    pub joined: usize,
+    /// The layers whose routed down, slots' sum and shared add are one launch where the load runs
+    /// them without a host leg: one less there in a step and in a verify.
+    pub downs: Vec<usize>,
+    /// Of [`Folds::downs`], the ones whose gate·up routes the row itself: one less there in a
+    /// step on the f32 arm.
+    pub routes: Vec<usize>,
 }
 
 /// The extra launches of a file's by-name dense projections ([`Shape::by_name`]).
@@ -121,7 +144,14 @@ impl Shape {
             image_token,
             head: Head::default(),
             by_name: ByName::default(),
+            folds: Folds::default(),
         })
+    }
+
+    /// `self` for a file whose forms save `folds`.
+    #[must_use]
+    pub fn with_folds(self, folds: Folds) -> Shape {
+        Shape { folds, ..self }
     }
 
     /// `self` for a file whose dense sites add `by_name` launches.
@@ -148,10 +178,23 @@ impl Shape {
         self.n_layer - self.qsa.len()
     }
 
-    /// The captured decode step's nodes: the embedding row, each layer's launches, the PLE site's
-    /// and its rows' arrival, and the head's.
+    /// The captured decode step's nodes on the f32 arm: [`Shape::nodes_decode_narrow`] less what
+    /// its entering mixes ([`Folds::enters`]) and joined input sites ([`Folds::joined`]) save.
     #[must_use]
     pub fn nodes_decode(&self) -> usize {
+        self.nodes_decode_narrow() - self.folds.enters - self.folds.joined
+    }
+
+    /// The captured decode step's nodes on the narrow arm, its packings aside: a walk's launches
+    /// less each delta layer's conv, which the step's delta launch runs.
+    #[must_use]
+    pub fn nodes_decode_narrow(&self) -> usize {
+        self.nodes_walk() + self.by_name.one - self.n_gdn() * GDN_STEP_FOLD
+    }
+
+    /// The launches a step and a verify share: the embedding row, each layer's, the PLE site's
+    /// and its rows' arrival, and the head's.
+    fn nodes_walk(&self) -> usize {
         EMBED_LAUNCHES
             + self.n_gdn() * GDN_LAYER_LAUNCHES
             + self.n_qsa() * QSA_LAYER_LAUNCHES
@@ -159,7 +202,6 @@ impl Shape {
             + self.arrivals() * ARRIVAL_NODES
             + HEAD_LAUNCHES
             + usize::from(self.head.quantizes)
-            + self.by_name.one
     }
 
     /// The stream memory-operation batches of a captured step's layers: each layer's go and wait
@@ -183,14 +225,32 @@ impl Shape {
         2 * (self.n_layer - hostless)
     }
 
-    /// The captured verify's nodes at 2, 3 and 4 rows: a layer's launches and the PLE rows'
-    /// arrival are the step's (a delta layer's joined β·α projection is one launch at every row
-    /// count), past the by-name launches of more than one row and the head's row copy.
+    /// The captured verify's nodes at 2, 3 and 4 rows: a walk's launches (a delta layer's joined
+    /// β·α projection is one launch at every row count, its conv and its delta step one each), the
+    /// by-name launches of more than one row and the head's row copy.
     #[must_use]
     pub fn nodes_verify(&self) -> usize {
-        self.nodes_decode() - self.by_name.one
-            + self.by_name.rows
-            + usize::from(self.head.copies_rows)
+        self.nodes_walk() + self.by_name.rows + usize::from(self.head.copies_rows)
+    }
+
+    /// Of the layers `hostless` names, the ones whose down runs the join and the shared add
+    /// ([`Folds::downs`]): the launches a card plan's step and verify go without there.
+    #[must_use]
+    pub fn folded_downs(&self, hostless: &[usize]) -> usize {
+        hostless
+            .iter()
+            .filter(|l| self.folds.downs.contains(l))
+            .count()
+    }
+
+    /// Of the layers `hostless` names, the ones whose gate·up routes the row
+    /// ([`Folds::routes`]): the launches a card plan's step of the f32 arm goes without there.
+    #[must_use]
+    pub fn folded_routes(&self, hostless: &[usize]) -> usize {
+        hostless
+            .iter()
+            .filter(|l| self.folds.routes.contains(l))
+            .count()
     }
 
     /// The PLE rows' arrivals of a captured step or verify: one on a file with a PLE site. Each
@@ -237,28 +297,28 @@ mod tests {
         let every_fourth = (0..12).map(|i| 4 * i + 3).collect();
         let real = Shape::from_layers(48, every_fourth, Some(1), Some(248_056)).expect("real");
         assert_eq!((real.n_qsa(), real.n_gdn()), (12, 36));
-        assert_eq!(real.nodes_decode(), 1141);
+        assert_eq!(real.nodes_decode(), 1141 - 36);
         assert_eq!(real.memops(), 96);
         assert_eq!(real.nodes_verify(), 1141);
         assert_eq!(real.nodes_slot(), 3);
-        assert_eq!(real.nodes_decode_card(48), 1381);
+        assert_eq!(real.nodes_decode_card(48), 1381 - 36);
         assert_eq!(real.nodes_verify_card(48), 1381);
         assert_eq!((real.memops_card(0), real.memops_card(48)), (96, 0));
         let fix = Shape::from_layers(4, vec![1, 3], Some(2), Some(248_056)).expect("fixture");
         assert_eq!((fix.n_qsa(), fix.n_gdn()), (2, 2));
-        assert_eq!(fix.nodes_decode(), 1 + 2 * 22 + 2 * 28 + 5 + 2 + 5);
-        assert_eq!(fix.nodes_decode(), 113);
+        assert_eq!(fix.nodes_decode(), 1 + 2 * 21 + 2 * 28 + 5 + 2 + 5);
+        assert_eq!(fix.nodes_decode(), 111);
         assert_eq!(fix.nodes_verify(), 113);
         assert_eq!(fix.nodes_slot(), 3);
-        assert_eq!(fix.nodes_decode_card(4), 133);
+        assert_eq!(fix.nodes_decode_card(4), 131);
         assert_eq!(fix.nodes_verify_card(4), 133);
         let kq = fix.clone().with_head(Head {
             quantizes: true,
             copies_rows: false,
         });
-        assert_eq!(kq.nodes_decode(), 114);
+        assert_eq!(kq.nodes_decode(), 112);
         assert_eq!(kq.nodes_verify(), 114);
-        assert_eq!(kq.nodes_decode_card(4), 134);
+        assert_eq!(kq.nodes_decode_card(4), 132);
         assert_eq!(kq.nodes_slot(), fix.nodes_slot());
         // A Q5_K head also copies its token-major logits past one row: the decode step at one
         // row is the K-quant head's, the verify one launch more.
@@ -266,21 +326,37 @@ mod tests {
             quantizes: true,
             copies_rows: true,
         });
-        assert_eq!(q5.nodes_decode(), 114);
+        assert_eq!(q5.nodes_decode(), 112);
         assert_eq!(q5.nodes_verify(), 115);
         assert_eq!(q5.nodes_verify_card(4), 135);
         assert_eq!(q5.nodes_slot(), fix.nodes_slot());
         // Dense sites that read q8_1 rows: a delta layer's q·k·v, z and output and the shared
         // expert's gate and up (five sites) and a selecting layer's six and the same two (eight)
         // quantize once a launch; past one row Q4_K and Q6_K sites copy token-major too.
-        let by = fix.with_by_name(ByName {
+        let by = fix.clone().with_by_name(ByName {
             one: 2 * 5 + 2 * 8,
             rows: 2 * 5 + 2 * 8 + 3 + 4,
         });
-        assert_eq!(by.nodes_decode(), 113 + 26);
+        assert_eq!(by.nodes_decode(), 111 + 26);
         assert_eq!(by.nodes_verify(), 113 + 26 + 7);
         assert_eq!(by.nodes_slot(), 3);
-        assert_eq!(by.nodes_decode_card(4), 133 + 26);
+        assert_eq!(by.nodes_decode_card(4), 131 + 26);
+        // Mixes that enter in one launch (eight less the PLE site's layer's, and the head's) and
+        // the selecting layers' five sites in one save in the step alone; a joined down saves in
+        // both, on the layers without a host leg.
+        let folds = Folds {
+            enters: 8,
+            joined: 2 * 4,
+            downs: vec![0, 1, 3],
+            routes: vec![0, 3],
+        };
+        let folded = fix.with_folds(folds);
+        assert_eq!(folded.nodes_decode(), 111 - 16);
+        assert_eq!(folded.nodes_decode_narrow(), 111);
+        assert_eq!(folded.nodes_verify(), 113);
+        assert_eq!(folded.folded_routes(&[0, 1, 2]), 1);
+        assert_eq!(folded.folded_downs(&[1, 2, 3]), 2);
+        assert_eq!(folded.folded_downs(&[]), 0);
     }
 
     /// A description no gate can read a shape from is a named error, and a file with no PLE site
@@ -292,7 +368,7 @@ mod tests {
         assert!(Shape::from_layers(4, vec![3, 1], None, None).is_err());
         assert!(Shape::from_layers(4, vec![1, 3], Some(4), None).is_err());
         let bare = Shape::from_layers(4, vec![1, 3], None, None).expect("no site");
-        assert_eq!(bare.nodes_decode(), 106);
+        assert_eq!(bare.nodes_decode(), 104);
         assert_eq!(bare.nodes_slot(), 2);
         assert_eq!((bare.nodes_verify(), bare.arrivals()), (106, 0));
     }

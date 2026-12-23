@@ -193,6 +193,24 @@ the two warm repetitions, decode tok/s ([`q4bf16`](cards/q4bf16.card)).
   the step of one f32 load reads 0.0170 ± 0.0032 and 95.5 % on the same documents. The bar set before the run was 0.001; it was given up for the structured text's gain, on this draft only.
 - `BLOOMERY_QWEN38_NARROW=f32` keeps the old arm.
 
+## Qwen4-35B-A3B: the decode step in fewer launches (main after 0.4.13)
+
+RTX 5090 (600 W), driver `615.71.09`, 2026-12-23, `UD-Q4_K_XL`, `bloomery-serve`: main (the BF16 verify above in it) against this change's build before its review fixes. One lease a draft, three rounds
+of one fresh server an arm, mean of the six warm repetitions, decode tok/s ([`q4dec-final-plain`](cards/q4dec-final-plain.card), [`q4dec-final-mtp`](cards/q4dec-final-mtp.card),
+[`q4dec-final-df2`](cards/q4dec-final-df2.card)).
+
+| Draft | Text | main | This change | |
+|---|---|---:|---:|---:|
+| none | conversation | 245.0 | **283.8** | +15.8 % |
+| none | structured | 262.6 | **308.0** | +17.3 % |
+| none | prose | 246.5 | **285.9** | +16.0 % |
+| MTP *(the default)* | conversation | 398.9 | **425.8** | +6.7 % |
+| MTP | structured | 566.0 | **614.0** | +8.5 % |
+| MTP | prose | 344.8 | **365.7** | +6.1 % |
+| DFlash 2 | conversation | 406.5 | **461.9** | +13.6 % |
+| DFlash 2 | structured | 845.8 | **977.3** | +15.5 % |
+| DFlash 2 | prose | 321.4 | **367.8** | +14.4 % |
+
 ## 0.4.13 release sitting — RTX 5090 32 GB (0ed62e78fc9c)
 
 The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds, tok/s. RTX 5090 (600 W), driver

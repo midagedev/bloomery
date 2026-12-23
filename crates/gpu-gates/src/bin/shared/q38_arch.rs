@@ -3,10 +3,10 @@
 //! formulas and the tier helpers.
 
 use bloomery_gpu_gates::GateError;
-use bloomery_gpu_gates::q38_fixture::{ByName, Head, Shape};
+use bloomery_gpu_gates::q38_fixture::{ByName, Folds, Head, Shape};
 use gguf::{GgmlType, Split};
 use model::arch::models::{Extra, Mixer, ModelSpec, NgramRule};
-use model::placement::kernels::{self, HeadEntry, SiteAct};
+use model::placement::kernels::{self, DownAct, DownEntry, GateUpEntry, HeadEntry, SiteAct};
 
 /// The shape of a file's description: its layers, the attention layers among them, the PLE
 /// site's layer and the image id the site hashes.
@@ -37,7 +37,8 @@ fn layers_of(spec: &ModelSpec) -> Result<Shape, GateError> {
 /// by its tensor types, read from its header. A K-quant `output` plane the common head reads
 /// ([`kernels::head`]) quantizes its input rows to q8_1 first, and a Q5_K one, whose gemv writes
 /// token-major, copies its logits into the argmax's layout past one row; each dense site that
-/// reads q8_1 rows adds launches too ([`dense_launches`]).
+/// reads q8_1 rows adds launches too ([`dense_launches`]), and the forms that run several
+/// launches as one save some ([`folded_launches`]).
 ///
 /// # Errors
 /// A file with no layer or no attention layer, or a PLE site past the layers.
@@ -54,7 +55,75 @@ pub fn shape_of(spec: &ModelSpec, file: &Split) -> Result<Shape, GateError> {
     };
     let shape = layers_of(spec)?.with_head(head);
     let by_name = dense_launches(&shape, file);
-    Ok(shape.with_by_name(by_name))
+    let folds = folded_launches(&shape, file);
+    Ok(shape.with_by_name(by_name).with_folds(folds))
+}
+
+/// The launches the file's forms save, from its header's types and widths by the rules the
+/// engine's plan follows. A mix after a combine or an init (every one but the first of a PLE site's
+/// layer past layer 0, whose combine is the site's) enters in one launch where its down and up are
+/// Q8_0 over four streams of 2,048 values and a rank of 256; a walk's entries are even, so an odd
+/// count takes the head's mix in or, where that one has no entry, one out; a selecting layer's q, k
+/// and v (Q8_0) and its indexer's key and query (BF16) are one launch where all read rows of one
+/// width, a multiple of 256; the routed down of Q5_K or Q6_K rows of 512 values runs the slots'
+/// sum and the shared add, and the Q4_K or Q5_K gate·up before it an F32 router's selection.
+#[must_use]
+fn folded_launches(shape: &Shape, file: &Split) -> Folds {
+    use model::arch::qwen35moe::names as n;
+    let info = |name: &str| file.find(name).map(|(_, t)| t);
+    let width = |name: &str, ty: GgmlType| {
+        info(name)
+            .filter(|t| t.ty == ty)
+            .and_then(|t| t.dims.first().copied())
+    };
+    let enters = |down: &str, up: &str| {
+        width(down, GgmlType::Q8_0) == Some(4 * 2048) && width(up, GgmlType::Q8_0) == Some(256)
+    };
+    // A layer's down is a tensor of its own, or the first rows of the one it shares with the inject.
+    let down_of = |l: usize, sub: n::Sub| match info(&n::hc_down(l, sub)) {
+        Some(_) => n::hc_down(l, sub),
+        None => n::hc_down_inject(l, sub),
+    };
+    let mut folds = Folds::default();
+    for l in 0..shape.n_layer {
+        let mix = |sub: n::Sub| enters(&down_of(l, sub), &n::hc_up(l, sub));
+        let plain = l > 0 && shape.ple_layer == Some(l);
+        folds.enters += usize::from(!plain && mix(n::Sub::Attn));
+        folds.enters += usize::from(mix(n::Sub::Ffn));
+        if shape.qsa.contains(&l) {
+            let k = width(&n::attn_q(l), GgmlType::Q8_0);
+            let coded = [n::attn_k(l), n::attn_v(l)];
+            let wide = [n::indexer_k_proj(l), n::indexer_q_proj(l)];
+            let one = k.is_some_and(|k| k > 0 && k.is_multiple_of(256))
+                && coded.iter().all(|s| width(s, GgmlType::Q8_0) == k)
+                && wide.iter().all(|s| width(s, GgmlType::BF16) == k);
+            folds.joined += 4 * usize::from(one);
+        }
+        let joins = info(&n::ffn_down_exps(l)).is_some_and(|t| {
+            t.dims.first() == Some(&512)
+                && matches!(
+                    kernels::down(t.ty),
+                    Some((DownEntry::Q5k | DownEntry::Q6k, DownAct::Q8Act))
+                )
+        });
+        if joins {
+            folds.downs.push(l);
+            let gate_up = info(&n::ffn_up_exps(l)).and_then(|t| kernels::gate_up(t.ty));
+            if matches!(gate_up, Some(GateUpEntry::Q4k | GateUpEntry::Q5k))
+                && info(&n::ffn_gate_inp(l)).is_some_and(|t| t.ty == GgmlType::F32)
+            {
+                folds.routes.push(l);
+            }
+        }
+    }
+    if !folds.enters.is_multiple_of(2) {
+        if enters(&n::output_hc_down(), &n::output_hc_up()) {
+            folds.enters += 1;
+        } else {
+            folds.enters -= 1;
+        }
+    }
+    folds
 }
 
 /// The extra launches of the file's dense sites over what a site of f32 rows makes, from its
