@@ -565,7 +565,7 @@ pub static ROWS: &[ArchRow] = &[
         names: &[glm_loop::hparams::ARCH],
         read: Some(glm_loop::spec::read),
         draft: None,
-        coverage: None,
+        coverage: Some(glm_loop::spec::AVAILABLE),
         fixture: Some(Fixture::Cut(CutRow { family: "glm54" })),
     },
 ];

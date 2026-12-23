@@ -3790,7 +3790,7 @@ mod tests {
         assert_eq!(n.bytes, [&plain[..], &plain[..]].concat());
 
         // 2^-9 (E4M3's byte 1) times 2^(0 - 127) is 2^-136, under BF16's 2^-133.
-        let mut low = a.clone();
+        let mut low = a;
         low[k + 3] = 1;
         let mut scale = sa;
         scale[2] = 0;

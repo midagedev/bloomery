@@ -36,7 +36,7 @@ default:
 # 빠른 루프: 타입 검사만, 커널은 안 만든다. 의존을 고친 뒤 cargo가 박스 쪽 Cargo.lock을 고쳐 쓰면 lock-back.sh가
 # 그것을 이 트리로 가져온다 — box.sh는 한 방향으로만 싣는다.
 check:
-    BLOOMERY_BOX_GET=Cargo.lock ./tools/box.sh 'cargo check --workspace --all-targets --features gpu,bloomery-metal/pipeline-scan,bloomery-metal/encode-trace,bloomery-gpu-gates/deepseek41,bloomery-gpu-gates/vision,bloomery-gpu-gates/glm5next,bloomery-gpu-gates/mimo2,bloomery-gpu-gates/solar2,bloomery-gpu-gates/minimaxm3,bloomery-gpu-gates/flint,bloomery-gpu-gates/kimik3,bloomery-gpu-gates/gemma-embedding2,bloomery-gpu-gates/gemma4a,bloomery-gpu-gates/mistrallarge4,bloomery-gpu-gates/hy4,bloomery-gpu-gates/ernie55,bloomery-gpu-gates/clef,bloomery-gpu-gates/ergo,bloomery-gpu-gates/glimmer,bloomery-gpu-gates/mistral5-chat,bloomery-gpu-gates/hf,bloomery-gpu-gates/glm5next-hf,bloomery-gpu-glm5next/hf,bloomery-decision/safetensors'
+    BLOOMERY_BOX_GET=Cargo.lock ./tools/box.sh 'cargo check --workspace --all-targets --features gpu,bloomery-metal/pipeline-scan,bloomery-metal/encode-trace,bloomery-gpu-gates/deepseek41,bloomery-gpu-gates/vision,bloomery-gpu-gates/glm5next,bloomery-gpu-gates/mimo2,bloomery-gpu-gates/solar2,bloomery-gpu-gates/minimaxm3,bloomery-gpu-gates/flint,bloomery-gpu-gates/kimik3,bloomery-gpu-gates/gemma-embedding2,bloomery-gpu-gates/gemma4a,bloomery-gpu-gates/mistrallarge4,bloomery-gpu-gates/glmloop,bloomery-gpu-gates/hy4,bloomery-gpu-gates/ernie55,bloomery-gpu-gates/clef,bloomery-gpu-gates/ergo,bloomery-gpu-gates/glimmer,bloomery-gpu-gates/mistral5-chat,bloomery-gpu-gates/hf,bloomery-gpu-gates/glm5next-hf,bloomery-gpu-glm5next/hf,bloomery-decision/safetensors'
     BLOOMERY_BOX_GET=Cargo.lock ./tools/lock-back.sh
 
 # check와 같은 이유로 `--features gpu`. 이 피처를 켠 것이 기준 계기다(R26). V4.1 op 게이트의 피처
@@ -44,7 +44,7 @@ check:
 # V4.1 커널의 컴파일러 결함은 여기가 아니라 op 게이트 빌드에서 드러난다.
 # lint. 에러 0이 계약이고 경고 수는 RESULTS/AGENTS에 적힌 기준선과 비교한다.
 lint:
-    ./tools/box.sh 'cargo clippy --workspace --all-targets --features gpu,bloomery-metal/pipeline-scan,bloomery-metal/encode-trace,bloomery-gpu-gates/deepseek41,bloomery-gpu-gates/vision,bloomery-gpu-gates/glm5next,bloomery-gpu-gates/mimo2,bloomery-gpu-gates/solar2,bloomery-gpu-gates/minimaxm3,bloomery-gpu-gates/flint,bloomery-gpu-gates/kimik3,bloomery-gpu-gates/gemma-embedding2,bloomery-gpu-gates/gemma4a,bloomery-gpu-gates/mistrallarge4,bloomery-gpu-gates/hy4,bloomery-gpu-gates/ernie55,bloomery-gpu-gates/clef,bloomery-gpu-gates/ergo,bloomery-gpu-gates/glimmer,bloomery-gpu-gates/mistral5-chat,bloomery-gpu-gates/hf,bloomery-gpu-gates/glm5next-hf,bloomery-gpu-glm5next/hf,bloomery-decision/safetensors'
+    ./tools/box.sh 'cargo clippy --workspace --all-targets --features gpu,bloomery-metal/pipeline-scan,bloomery-metal/encode-trace,bloomery-gpu-gates/deepseek41,bloomery-gpu-gates/vision,bloomery-gpu-gates/glm5next,bloomery-gpu-gates/mimo2,bloomery-gpu-gates/solar2,bloomery-gpu-gates/minimaxm3,bloomery-gpu-gates/flint,bloomery-gpu-gates/kimik3,bloomery-gpu-gates/gemma-embedding2,bloomery-gpu-gates/gemma4a,bloomery-gpu-gates/mistrallarge4,bloomery-gpu-gates/glmloop,bloomery-gpu-gates/hy4,bloomery-gpu-gates/ernie55,bloomery-gpu-gates/clef,bloomery-gpu-gates/ergo,bloomery-gpu-gates/glimmer,bloomery-gpu-gates/mistral5-chat,bloomery-gpu-gates/hf,bloomery-gpu-gates/glm5next-hf,bloomery-gpu-glm5next/hf,bloomery-decision/safetensors'
 
 # The build without `vision` of the bins that refuse an image request by name — serve_seats/ds41.rs:444 and glm.rs:825 (--mmproj),
 # decide.rs:545 (the Qwen3.5 seat's encoder), gate_glm5next_e2e.rs:5146 (--only media-seat). One bin takes one feature set (tools/recipes.py's
@@ -3223,6 +3223,14 @@ gate-minimax31-folder:
 # runs of 192 steps and three clears, about 2 s at the arms' step rate]: under 4 min.
 gate-gpu-ernie55-e2e:
     BLOOMERY_MODEL=ernie5_5 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ernie55-e2e && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features ernie55,checkpoint --release --bin gate_ernie55_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ernie55_e2e --hosted-gguf "$__g"'
+
+# The glm_loop one-token body (crates/gpu-glmloop) end to end on the cut's GGUF, against the four reference sets of the Hugging
+# Face forward (`fx-tf-glm54`; tools/ref/glm54-dump.sh): every visit's row, both walks' damp values and committed rows, each full
+# layer's list, the routed picks, the last logits and the 16 greedy ids, over three loads (the whole plan on the card, half of the routed
+# experts on the host, a selection of 64 rows); then the captured chain against the eager one, and a cut inside the second walk's ring.
+# Fixture-only (tools/ref/fixture-only.sh): the sets are the cut's.
+gate-gpu-glmloop-e2e:
+    BLOOMERY_MODEL=glm_loop ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glmloop-e2e && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glmloop --release --bin gate_glmloop_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glmloop_e2e "$__g"'
 
 # bloomery-quantize on ERNIE 5.5 Flash Preview (crates/model-hf/tests/ernie55_quantize.rs; docs/quantize.md's ERNIE rows), host only
 # (--cpu, no card): a toy folder of the three layer kinds in every stored format through the plan (the FP8 128-block projections Q8_0 by

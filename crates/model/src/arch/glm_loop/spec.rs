@@ -15,20 +15,75 @@
 //! The next-token layer is [`ModelSpec::mtp`]: a full indexer layer that routes.
 
 use gguf::Split;
+use models::shape::rules;
 use models::{
     Act, Arch, ChatSpec, Ffn, IndexKeys, Latent, LatentOut, LatentUp, LayerSpec, LoopSpec, Mixer,
-    ModelSpec, Moe, OutGate, Residual, Rope, Router, Score, Selector, Shared, Source,
+    ModelSpec, Moe, Need, OutGate, Residual, Rope, Router, Score, Selector, Shared, Source,
 };
 
 use super::hparams::Hparams;
 use super::roles;
+use crate::arch::coverage::{self, Available};
 use crate::arch::rules::{ArchRules, ChatParsers};
 use crate::arch::{Read, chat_from_template, chat_of, rules_of, spec_u32};
 use crate::placement::PlacementError;
+use crate::placement::accepts::Program;
 use crate::placement::ctx::{CtxLimit, PastLimit, check_slot_ctx};
 
 /// `tokenizer.ggml.pre`'s value, the pre-tokenizer the vocabulary's ids are made by.
 const PRE: &str = "glm4";
+
+/// What the glm_loop body runs that the common table ([`coverage::AVAILABLE`]) does not list for it,
+/// a row a part, citing the owner of its shape: a width a kernel is built for is that width alone, a
+/// width it takes in blocks is held to the block, so the cut's narrower dense and shared blocks pass
+/// as the released file's do. The next-token layer is not the body's and no need names it.
+pub const AVAILABLE: &[Available] = &[
+    Available {
+        programs: &[Program::GlmLoopBody],
+        at: "gpu-glmloop/src/attn.rs over gpu/src/flash.rs (cached rows of 64 roped values and a \
+             latent of 512), attn_k_b and attn_v_b as Q8_0 planes of whole 32-value blocks",
+        runs: |n| match n {
+            Need::Latent {
+                latent: 512,
+                rope: 64,
+                up: LatentUp::Absorbed { qk, v },
+            } => *qk > 0 && qk.is_multiple_of(32) && *v > 0 && v.is_multiple_of(32),
+            Need::LatentPe { width } => *width == 64,
+            _ => false,
+        },
+    },
+    Available {
+        programs: &[Program::GlmLoopBody],
+        at: "gpu/src/indexer.rs HEADS x HEAD_DIM over gpu/src/index_key.rs's keys of the layer input",
+        runs: |n| {
+            matches!(
+                n,
+                Need::StreamIndex { heads: 32, d: 128 } | Need::IndexKeyFromInput
+            )
+        },
+    },
+    Available {
+        programs: &[Program::GlmLoopBody],
+        at: "gpu/src/route_body.rs sigmoid_256_8 and gpu-deepseek41/src/shared_routed.rs (the dense \
+             and the ungated shared SwiGLU blocks)",
+        runs: |n| match n {
+            Need::Router(s) => (s.experts, s.top_k) == (256, 8) && s.rule == rules::BIASED_SIGMOID,
+            Need::DenseFfn { .. } => true,
+            _ => coverage::ungated_shared(n),
+        },
+    },
+    Available {
+        programs: &[Program::GlmLoopBody],
+        at: "gpu-glmloop/src/step.rs (two walks, a gate each) over gpu/src/damp_gate.rs and \
+             gpu/src/ring_list.rs",
+        runs: |n| {
+            matches!(
+                n,
+                Need::Loop { passes: 2 } | Need::LoopDamp | Need::LoopBanks { .. }
+            )
+        },
+    },
+];
 
 /// `split`'s description and roles, and the facts the read took from elsewhere than a key.
 pub fn read(split: &Split) -> Result<Read, PlacementError> {
@@ -250,6 +305,26 @@ mod tests {
         read(&header::file("spec", &header::released()))
             .expect("describes")
             .spec
+    }
+
+    /// The body runs the released file and the cut whole: no need of either is without a row. A
+    /// third walk, an index head of another width and a router of another count are each listed.
+    /// Mutant: a row of [`AVAILABLE`] dropped.
+    #[test]
+    fn the_body_runs_every_part_of_the_file() {
+        let cut = cut_of(&header::released()).expect("cuts");
+        for (tag, hp) in [("runs", header::released()), ("runs-cut", cut)] {
+            let read = read(&header::file(tag, &hp)).expect("describes");
+            assert_eq!(coverage::check(&read.spec, &read.tensors), [], "{tag}");
+        }
+        let covered = |need: Need| AVAILABLE.iter().any(|row| (row.runs)(&need));
+        assert!(covered(Need::Loop { passes: 2 }));
+        assert!(!covered(Need::Loop { passes: 3 }), "a third walk");
+        assert!(
+            !covered(Need::StreamIndex { heads: 64, d: 128 }),
+            "64 heads"
+        );
+        assert!(!covered(Need::LatentPe { width: 128 }), "a wider rope row");
     }
 
     /// The released model is 78 stored layers and 106 visits, a cache slot each: layers 0..26 at

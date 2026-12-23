@@ -26,6 +26,7 @@ DEVICE_CRATES = {
     "bloomery-gpu",
     "bloomery-gpu-deepseek41",
     "bloomery-gpu-mistrallarge4",
+    "bloomery-gpu-glmloop",
     "bloomery-gpu-mistral5",
     "bloomery-gpu-hy4",
     "bloomery-gpu-ernie55",
