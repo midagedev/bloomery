@@ -211,6 +211,7 @@ mod tests {
                 shadow_bytes: 0,
                 kv_host_bytes: 0,
                 stage_kv_bytes: 0,
+                prompt_bytes: 0,
                 reserve_bytes: 0,
                 row_reserve_bytes: 0,
                 pool_card_bytes: 0,

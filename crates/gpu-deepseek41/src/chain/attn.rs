@@ -79,6 +79,7 @@ use std::ops::Range;
 
 use bloomery_gpu::cand::{CandKernels, CandScratch, CandShape, CompactArgs, RemapArgs, SelectArgs};
 use bloomery_gpu::fused::FusedKernels;
+use bloomery_gpu::host::bulk::Rooms;
 use bloomery_gpu::host::rank::Sums;
 use bloomery_gpu::index_key;
 use bloomery_gpu::indexer::{self, IndexerArgs, IndexerKernels, IndexerScratch};
@@ -757,6 +758,9 @@ pub struct AttnChain {
     tokens: usize,
     /// Segments of a query row's attention.
     segs: usize,
+    /// Rows of step words made at load, without a call's
+    /// ([`AttnChain::open_rows`]).
+    own_rows: usize,
 }
 
 /// Device bytes of a [`Q8Act`] of `m` columns of `k`: its allocation's
@@ -1069,6 +1073,7 @@ impl AttnChain {
             list_len,
             tokens: m,
             segs,
+            own_rows: rows,
         })
     }
 
@@ -1273,6 +1278,40 @@ impl AttnChain {
     #[must_use]
     pub fn words(&self) -> &DeviceBuffer<f32> {
         &self.words.bufs[0]
+    }
+
+    /// Rows for `rows` chunks in all, the ones past the piece's own cut from
+    /// `room` for a call ([`AttnChain::close_rows`] ends it): their step
+    /// words, the ones no gather writes copied from row 0 on `stream`, and
+    /// their kept candidate lists. On an error the caller closes them.
+    pub fn open_rows(
+        &mut self,
+        stream: &CudaStream,
+        room: &mut Rooms,
+        rows: usize,
+    ) -> Result<(), GpuError> {
+        let bufs = &mut self.words.bufs;
+        for _ in bufs.len()..rows {
+            let mut row = room.take::<f32>(bufs[0].len())?;
+            row.copy_from_device_raw(&bufs[0], stream)?;
+            bufs.push(row);
+        }
+        let cand = self.scratch.select.as_mut().and_then(|s| s.cand.as_mut());
+        if let Some(c) = cand {
+            for _ in c.kept.len()..rows {
+                c.kept.push(room.take(c.kept[0].len())?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Let go of the rows [`AttnChain::open_rows`] cut: the piece's own are
+    /// left. The room's next user follows every launch over them.
+    pub fn close_rows(&mut self) {
+        self.words.bufs.truncate(self.own_rows);
+        if let Some(c) = self.scratch.select.as_mut().and_then(|s| s.cand.as_mut()) {
+            c.kept.truncate(self.own_rows);
+        }
     }
 
     /// Rows of step words the piece holds.

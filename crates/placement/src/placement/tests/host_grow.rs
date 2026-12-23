@@ -216,6 +216,53 @@ fn a_plan_at_the_floor_charges_the_floor() {
     assert_eq!(static_plan.host.grow, HostGrow::default());
 }
 
+/// Host memory a prompt pass makes at its first call is growth from nothing: a plan at the
+/// floor keeps on the host the experts it displaces, as yields, and its need is the static
+/// plan's, which pages them at load. FAIL-first: the term charged at the floor
+/// (`add_pages(bytes, bytes)`) keeps no expert more; left out of the host need, the static plan
+/// pages none.
+#[test]
+fn a_prompt_pass_is_growth_from_nothing() {
+    const PROMPT: u64 = EXPERT;
+    let model = layered(4);
+    let tight = machine(tight_room(&model));
+    let at = |arm: bool, prompt: u64| {
+        let levers = PlanLevers {
+            kv_floor: Some(FLOOR),
+            kv_host: KvHost::Spill,
+            ..PlanLevers::default()
+        };
+        let mut plan = plan(&model, &tight, CAP, &Shadowed(&ROOMS), &levers).expect("a plan");
+        if !arm {
+            plan.host.grow = HostGrow::default();
+        }
+        plan.host.grow.pool_room = false;
+        plan.kv_host_planes(PAGES, 0).expect("the pages");
+        plan.host_prompt(prompt);
+        let room = plan.plan_at(&(tight.host().usable_bytes, workstation::HostRead::Given));
+        expert_nvme_tier(&mut plan, room, Some(0)).expect("the split");
+        assert!(plan.violations().is_empty(), "{:?}", plan.violations());
+        plan
+    };
+    let (without, with) = (at(true, 0), at(true, PROMPT));
+    let (bare, charged) = (at(false, 0), at(false, PROMPT));
+    assert_eq!(
+        charged.host.nvme_expert_bytes,
+        bare.host.nvme_expert_bytes + PROMPT,
+        "charged at load, the term pages its bytes of experts"
+    );
+    let (a, b) = (&without.host.grow, &with.host.grow);
+    assert_eq!(b.floor_bytes, a.floor_bytes);
+    assert_eq!(b.grow_bytes, a.grow_bytes + PROMPT);
+    assert_eq!(b.yield_bytes, a.yield_bytes + PROMPT);
+    assert_eq!(
+        with.host.nvme_expert_bytes, without.host.nvme_expert_bytes,
+        "at the floor, none before the pass is made"
+    );
+    let need = |p: &Plan<'_>| workstation::HostNeed::of(p, 0).bytes();
+    assert_eq!(need(&with), need(&charged));
+}
+
 /// The least room the static plan takes at the cap is the least the plan at the floor takes:
 /// a byte under it is refused by name in both, the floor's charge does not pass it, and at it
 /// both plan. FAIL-first: the host need taking the whole growth out of the K/V (`grow_bytes`
@@ -561,6 +608,65 @@ fn a_churn_pool_the_floors_free_room_holds_is_budgeted_before_the_growth() {
     assert!(plan.violations().is_empty(), "{:?}", plan.violations());
 }
 
+/// What a prompt pass makes beside a K/V inside its floor yields its own bytes and a page, not
+/// the window's with them; the K/V's fits up to the floor ask for nothing more, and its first
+/// page past it asks for the rest, ending where one step from the start does. Where the books
+/// hold more than the floor the pass takes that first.
+///
+/// FAIL-first: books that read the pass's bytes as the K/V's growth ask at the first step for
+/// all the last one ends at.
+#[test]
+fn a_pass_inside_the_floor_yields_its_own_bytes() {
+    let model = layered(WIDE);
+    let room = floor_need(&model, POOL_HELD) + 44 * EXPERT;
+    let tight = machine_of(WIDE, POOL_HELD, room);
+    let plan = pooled(&model, &tight, true).expect("the plan at the floor");
+    let g = &plan.host.grow;
+    assert!(g.yield_bytes > g.grow_bytes, "yields past the growth: {g}");
+    let start = YieldCursor::default();
+    let (floor, pass) = (g.floor_bytes, 2 * EXPERT);
+    let first = g
+        .due_beside((floor, pass), pass, start, 64)
+        .expect("room to yield")
+        .expect("a yield");
+    assert_eq!(
+        (first.from, first.to, first.bytes, first.shortfall),
+        (0, 3, 3 * EXPERT, pass)
+    );
+    let at = YieldCursor {
+        done: first.to,
+        bytes: first.bytes,
+    };
+    assert_eq!(
+        g.due_beside((floor - 64 + pass, 64), pass, at, 64),
+        Ok(None),
+        "the K/V up to its floor"
+    );
+    let past = |at: YieldCursor| {
+        g.due_beside((floor + pass, 64), pass, at, 64)
+            .expect("room to yield")
+            .expect("a yield")
+    };
+    let (rest, whole) = (past(at), past(start));
+    assert_eq!((rest.from, rest.to), (first.to, whole.to));
+    assert_eq!(first.bytes + rest.bytes, whole.bytes);
+    assert!(
+        whole.bytes >= window_of(&plan) + pass,
+        "the window's bytes go with the K/V's first page past the floor: {whole:?}"
+    );
+
+    let small = layered(4);
+    let tight = machine(tight_room(&small));
+    let plan = grown(&small, &tight, KvHost::Spill, true).expect("the plan at the floor");
+    let g = &plan.host.grow;
+    let spare = g.grow_bytes - g.yield_bytes;
+    assert!(spare > 0, "books past the floor: {g}");
+    assert_eq!(
+        g.due_beside((g.floor_bytes, spare), spare, start, 64),
+        Ok(None)
+    );
+}
+
 /// The books close in both states: the cap's (every yield done: the host experts left, the
 /// K/V at the cap, the window and the host's other terms, and the plan's headroom hold the
 /// room, so the churn pool fits the plan's own accounting) and the floor's (every host
@@ -592,7 +698,7 @@ fn the_books_close_at_the_floor_and_at_the_cap_with_the_pool_budgeted() {
 fn assert_books(plan: &Plan<'_>, room: u64) {
     let (h, g) = (&plan.host, &plan.host.grow);
     let need = workstation::HostNeed::of(plan, 0);
-    let kv = h.shadow_bytes + h.stage_kv_bytes + h.kv_host_bytes;
+    let kv = h.shadow_bytes + h.stage_kv_bytes + h.kv_host_bytes + h.prompt_bytes;
     assert!(
         g.yield_bytes > kv,
         "the yields pass the K/V's bytes, the case the sums below are about"
@@ -609,6 +715,7 @@ fn assert_books(plan: &Plan<'_>, room: u64) {
         h.shadow_bytes,
         h.stage_kv_bytes,
         h.kv_host_bytes,
+        h.prompt_bytes,
         h.reserve_bytes,
         h.pool_card_bytes,
     ]) - i128::from(g.yield_bytes)

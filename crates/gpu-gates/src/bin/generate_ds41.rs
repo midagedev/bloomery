@@ -1061,7 +1061,8 @@ mod drive {
             eprintln!("{d}");
         }
         let mut cfg = body::OpenCfg::from_levers_with(&levers, Residency::parse(residency.word)?)?
-            .with_host_reading(room);
+            .with_host_reading(room)
+            .with_bulk_of(&cfg);
         // A plan that pages routed experts through the NVMe tier's arena cannot read an r8
         // sidecar: where `BLOOMERY_R8` is unset the host tier reads the source, by name, as the
         // server does (`ds41_r8`), and a set `on` is the load's refusal of that pair.
@@ -1992,7 +1993,7 @@ mod drive {
     fn finite_lever(a: &Args, draft: Draft, levers: &Levers) -> Result<bool, GateError> {
         let on = levers.check_finite();
         bloomery_levers::bulk_beside_steps(
-            levers.prefill_bulk().unwrap_or(0),
+            levers.prefill_bulk(),
             on.then_some("BLOOMERY_CHECK_FINITE=1"),
         )?;
         let beside = [
@@ -2477,13 +2478,9 @@ mod drive {
         if let Some(st) = m.body_parts("generate_ds41")?.2.take_bulk_stats() {
             let (lane, share) = (st.lane, st.share);
             println!(
-                "bulk pass: {} layers, {} experts copied ({:.2} GB, {:.1} ms of fill summed over the \
-                 lane's threads), {} on the host ({} slots), {} idle; the pass's thread waited \
+                "bulk pass: {} layers, {lane}; {} experts on the host ({} slots), {} idle; the pass's thread waited \
                  {:.1} ms for routes and split {:.1} ms, the unions' ran {:.1} ms; device buffers {:.2} GB",
                 st.layers,
-                lane.experts,
-                lane.bytes as f64 / 1e9,
-                lane.fill_us as f64 / 1e3,
                 share.hosted,
                 share.host_slots,
                 share.idle,

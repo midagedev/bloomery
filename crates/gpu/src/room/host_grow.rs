@@ -9,7 +9,9 @@
 //! ([`HostGrowBook::take_moves`]). The arithmetic is `placement::host_grow`'s; nothing here
 //! names a model, and a body takes part with its rooms' host asks and the two handles
 //! ([`KvRoomBody::host_asks`], [`KvRoomBody::host_grow`]) beside a book made at load
-//! ([`HostGrowBook::at_load`]). Never inside a capture: it runs where [`super::kv::fit_rooms`]
+//! ([`HostGrowBook::at_load`]). Host memory a load makes later than its K/V and keeps, which the
+//! plan counts in the same growth (`HostTotals::prompt_bytes`), asks for its yields through
+//! [`make_beside`] and counts as held from then on. Never inside a capture: it runs where [`super::kv::fit_rooms`]
 //! runs.
 
 use ::model::placement::{HostGrow, Plan, Yield, YieldAsk, YieldCursor};
@@ -62,6 +64,8 @@ pub struct HostGrowStats {
 #[derive(Debug)]
 pub struct HostGrowBook {
     grow: HostGrow,
+    /// Host bytes made beside the K/V ([`make_beside`]).
+    beside: u64,
     at: YieldCursor,
     page: u64,
     stats: HostGrowStats,
@@ -75,6 +79,7 @@ impl HostGrowBook {
     pub fn of(grow: &HostGrow, page: u64) -> Option<HostGrowBook> {
         (!grow.yields.is_empty()).then(|| HostGrowBook {
             grow: grow.clone(),
+            beside: 0,
             at: YieldCursor::default(),
             page,
             stats: HostGrowStats {
@@ -116,6 +121,11 @@ impl HostGrowBook {
         std::mem::take(&mut self.moves)
     }
 
+    /// Nothing made beside the K/V is held any more ([`make_beside`]): its owner freed it.
+    pub fn beside_gone(&mut self) {
+        self.beside = 0;
+    }
+
     /// The bytes of host experts left to yield.
     #[must_use]
     pub fn left(&self) -> u64 {
@@ -123,7 +133,8 @@ impl HostGrowBook {
     }
 
     /// The yields a fit through `through` positions asks for, its `asks` bytes of new host
-    /// pages on top of the host K/V the process holds (`held`), made by `yielder`: none for a
+    /// pages on top of the host K/V the process holds (`held`) and what was made beside it
+    /// ([`make_beside`]), made by `yielder`: none for a
     /// fit that backs no new host page or within the plan's charge and the yields done; else
     /// the fewest next yields that reach the shortfall plus a page, or every one left
     /// ([`HostGrow::due`]), counted and kept as a move. A host that already holds past what the
@@ -139,7 +150,23 @@ impl HostGrowBook {
         through: usize,
         yielder: &mut dyn HostYielder,
     ) -> Result<(), GpuError> {
-        match self.grow.due((held, asks), self.at, self.page) {
+        self.take((held, asks), self.beside, through, yielder)
+    }
+
+    /// [`HostGrowBook::grow_to`] with `beside` the bytes of what is held and asked that are not
+    /// the K/V's: what was made beside it, and `asks` where they are more of that.
+    fn take(
+        &mut self,
+        (held, asks): (u64, u64),
+        beside: u64,
+        through: usize,
+        yielder: &mut dyn HostYielder,
+    ) -> Result<(), GpuError> {
+        let held = held.saturating_add(self.beside);
+        match self
+            .grow
+            .due_beside((held, asks), beside, self.at, self.page)
+        {
             Ok(None) => Ok(()),
             Ok(Some(ask)) => self.make(ask, yielder, through),
             Err(short) => Err(GpuError::NoRoom {
@@ -224,6 +251,34 @@ pub fn take_host_yield<B: KvRoomBody>(body: &mut B, through: usize) -> Result<()
     book.grow_to((super::host::host_backed(), asks), through, yielder)
 }
 
+/// Host memory of `bytes` made by `make` beside the K/V of `body` for a call through `through`
+/// positions, and kept: the yields it asks for first, on a body with books (its own bytes' alone
+/// while the K/V is inside its floor), then counted as held by every later fit. Nothing counted where `make` fails: what it made is gone with its error.
+///
+/// # Errors
+///
+/// As [`HostGrowBook::grow_to`], and `make`'s.
+pub fn make_beside<B: KvRoomBody, T>(
+    body: &mut B,
+    (bytes, through): (u64, usize),
+    make: impl FnOnce() -> Result<T, GpuError>,
+) -> Result<T, GpuError> {
+    if let Some((book, yielder)) = body.host_grow() {
+        let beside = book.beside.saturating_add(bytes);
+        book.take(
+            (super::host::host_backed(), bytes),
+            beside,
+            through,
+            yielder,
+        )?;
+    }
+    let made = make()?;
+    if let Some((book, _)) = body.host_grow() {
+        book.beside = book.beside.saturating_add(bytes);
+    }
+    Ok(made)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +309,41 @@ mod tests {
         grow.yield_bytes = 900;
         grow.hold = model::placement::GrowHold::Yields;
         HostGrowBook::of(&grow, 100).expect("a book with yields")
+    }
+
+    /// Memory made beside the K/V is held with it: 400 B of it under 700 B of K/V are the
+    /// charge's 1,100, and a page more yields as 1,100 B of K/V would; once its owner has freed
+    /// it the K/V alone is read. FAIL-first: a book that reads the K/V alone yields nothing.
+    #[test]
+    fn what_is_made_beside_the_kv_is_held_with_it() {
+        let mut b = book();
+        let mut m = Asked::default();
+        b.beside = 400;
+        b.grow_to((600, 100), 64, &mut m).expect("the charge");
+        assert!(m.0.is_empty());
+        b.grow_to((700, 100), 64, &mut m).expect("a yield");
+        assert_eq!(m.0, [(0, vec![9])]);
+        b.beside_gone();
+        b.grow_to((1_000, 400), 64, &mut m)
+            .expect("within the yield done");
+        assert_eq!(m.0.len(), 1);
+    }
+
+    /// A load whose yields pass its growth by 400 B, its K/V at the floor: 200 B made beside it
+    /// yield their own expert, and the K/V's first page past the floor the other two. FAIL-first:
+    /// books that read those 200 B as the K/V's yield all three at once.
+    #[test]
+    fn what_is_made_beside_a_kv_inside_its_floor_yields_its_own_bytes() {
+        let mut b = book();
+        b.grow.grow_bytes = 500;
+        let mut m = Asked::default();
+        b.take((1_000, 200), 200, 64, &mut m).expect("a yield");
+        assert_eq!(m.0, [(0, vec![9])]);
+        b.beside = 200;
+        b.grow_to((900, 100), 64, &mut m).expect("up to the floor");
+        assert_eq!(m.0.len(), 1);
+        b.grow_to((1_000, 100), 64, &mut m).expect("a yield");
+        assert_eq!(m.0[1..], [(1, vec![8, 7])]);
     }
 
     /// Within the charge (1,100 B) nothing yields; a fit past it yields the fewest next experts

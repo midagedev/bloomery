@@ -46,10 +46,10 @@ pub use registry::{
     HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR, KV_HOST,
     LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
     MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
-    PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_MAX, PREFILL_CUT,
-    PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, QWEN3_KV,
-    QWEN38_EXPERTS, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS,
-    TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
+    PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
+    PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT,
+    PREFILL_GROUP_MAX, QWEN3_KV, QWEN38_EXPERTS, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN,
+    SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
 };
 
 /// The trunk (layers, hidden width) whose DFlash 2 loads take the BF16 arm with
@@ -1656,12 +1656,17 @@ impl Levers {
         Levers::usize_of(PREFILL_GROUP, n)
     }
 
-    /// `BLOOMERY_PREFILL_BULK`: the positions a V4.1 bulk prompt pass holds, up to
-    /// [`PREFILL_BULK_MAX`]; `None` runs no bulk pass.
+    /// `BLOOMERY_PREFILL_BULK` as set: [`PrefillBulk::Rows`] its positions,
+    /// [`PrefillBulk::Off`] for `off` and 0, [`PrefillBulk::Unset`] unset and
+    /// in a reading that did not parse the lever.
     #[must_use]
-    pub fn prefill_bulk(&self) -> Option<usize> {
-        self.count(PREFILL_BULK)
-            .map(|n| Levers::usize_of(PREFILL_BULK, n))
+    pub fn prefill_bulk(&self) -> PrefillBulk {
+        match self.entry(PREFILL_BULK).value {
+            None => PrefillBulk::Unset,
+            Some(Value::Word(_) | Value::Count(0)) => PrefillBulk::Off,
+            Some(Value::Count(n)) => PrefillBulk::Rows(Levers::usize_of(PREFILL_BULK, n)),
+            ref v => panic!("{PREFILL_BULK} holds {v:?}, not a count or a word"),
+        }
     }
 
     /// `BLOOMERY_PREFILL_CUT`: the positions a V4.1 prompt pass carries at
@@ -2708,12 +2713,15 @@ impl fmt::Display for BulkRefused {
 
 impl std::error::Error for BulkRefused {}
 
-/// [`PREFILL_BULK`] of `rows` (0 unset) on a run whose prompt is fed one decode
-/// step an id by the setting `steps`, `None` where prompt calls run:
-/// [`BulkRefused`] where both hold.
-pub fn bulk_beside_steps(rows: usize, steps: Option<&'static str>) -> Result<(), BulkRefused> {
-    match steps {
-        Some(steps) if rows > 0 => Err(BulkRefused { rows, steps }),
+/// [`PREFILL_BULK`] as `bulk` on a run whose prompt is fed one decode step an
+/// id by the setting `steps`, `None` where prompt calls run: [`BulkRefused`]
+/// where the lever names a pass and no call would run one.
+pub fn bulk_beside_steps(
+    bulk: PrefillBulk,
+    steps: Option<&'static str>,
+) -> Result<(), BulkRefused> {
+    match (bulk, steps) {
+        (PrefillBulk::Rows(rows), Some(steps)) => Err(BulkRefused { rows, steps }),
         _ => Ok(()),
     }
 }
@@ -4015,6 +4023,41 @@ pub enum HostLanes {
     /// Each matrix's units laid over the pool's CCDs where the pool has a CCD
     /// map, flat where it has none.
     Ccd,
+}
+
+/// What [`PREFILL_BULK`] says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrefillBulk {
+    /// Not set: passes of up to [`PREFILL_BULK_DEFAULT`] positions where the
+    /// load can lend them room, none where it cannot.
+    #[default]
+    Unset,
+    /// `off`, or 0: no pass.
+    Off,
+    /// Passes of up to this many positions, or a load refused by name.
+    Rows(usize),
+}
+
+impl PrefillBulk {
+    /// The most positions a pass holds; 0 for no pass.
+    #[must_use]
+    pub fn rows(self) -> usize {
+        match self {
+            PrefillBulk::Unset => PREFILL_BULK_DEFAULT,
+            PrefillBulk::Off => 0,
+            PrefillBulk::Rows(n) => n,
+        }
+    }
+
+    /// The positions the lever names, which a load runs or refuses; 0 unset
+    /// and `off`.
+    #[must_use]
+    pub fn named(self) -> usize {
+        match self {
+            PrefillBulk::Unset | PrefillBulk::Off => 0,
+            PrefillBulk::Rows(n) => n,
+        }
+    }
 }
 
 /// What [`KV_FLOOR`] says.

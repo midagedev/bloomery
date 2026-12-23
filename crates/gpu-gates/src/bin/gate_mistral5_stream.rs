@@ -36,9 +36,9 @@
 //!   one after the other, each in its slot, then stepped in turns. Each prompt's last row is the one-slot walk's bit for bit (the
 //!   prompts count for no residency move); a step's row is within [`LOGITS_BAND`] of it, since the other slot's steps move
 //!   experts too. FAIL-first: a slot change that leaves the GDP state where it stands turns the first slot's steps red.
-//! - `bulk_loan_slots`, `bulk_copy_fails_late_first` and `_last`, `bulk_loan_open_fails`, `bulk_loan_way_back_fails`, last on that load
+//! - `bulk_loan_slots`, `bulk_loan_owed`, `bulk_copy_fails_late_first` and `_last`, `bulk_loan_open_fails`, `bulk_loan_way_back_fails`, last on that load
 //!   (`shared/mistral5_loan.rs`):
-//!   every slot the loans gave back, and a loan that stops part-way, at its first lender.
+//!   every slot the loans gave back, a way back a stack may not cut short, and a loan that stops part-way, at its first lender.
 //!
 //! FAIL-first (by hand, in the round's report): the shadow's places read before the pick (the card's places name the host
 //! for the experts the pick moved, which the host's moved map leaves out, so nobody serves those rows of the pick's unit)

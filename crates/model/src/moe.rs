@@ -1646,6 +1646,30 @@ impl UnionScratch {
         Ok(UnionScratch::with_caps(embd, ff, cols, slots, n_used))
     }
 
+    /// The slots of a tail's slabs ([`UnionScratch::new_tail`]) for calls of up to `cols`
+    /// columns that list `per_col` experts a column over the call: a batch's at the least.
+    #[must_use]
+    pub fn tail_slots(cols: usize, per_col: usize, n_used: usize) -> usize {
+        (cols.next_multiple_of(UNION_MAX_COLS) * per_col.min(n_used)).max(union_batch_slots(n_used))
+    }
+
+    /// The bytes of the slabs of `cols` columns and `slots` slots, all but the plan's indices.
+    #[must_use]
+    pub fn slab_bytes(embd: usize, ff: usize, cols: usize, slots: usize) -> usize {
+        2 * cols * ops::col_bytes_max(embd)
+            + slots * (ops::col_bytes_max(ff) + size_of::<f32>() * (2 * ff + embd))
+    }
+
+    /// The bytes this scratch's slabs hold ([`UnionScratch::slab_bytes`]).
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.xq.len()
+            + self.xq_up.len()
+            + self.qc.len()
+            + size_of_val(&self.gu[..])
+            + size_of_val(&self.store[..])
+    }
+
     /// `cols` columns a call of lists of at most `per_list` experts over
     /// `slots` slots.
     fn with_caps(

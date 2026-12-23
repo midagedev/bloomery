@@ -1189,8 +1189,9 @@ pub struct HostNeed {
     pub experts: u64,
     pub tables: u64,
     /// Pinned ring buffers, including the part loader's upload staging at load time, a host
-    /// stage's cache (`HostTotals::stage_kv_bytes`) and the K/V planes a host-backed store holds
-    /// (`HostTotals::kv_host_bytes`, `BLOOMERY_KV_HOST` `all` or `spill`), at the cap less the
+    /// stage's cache (`HostTotals::stage_kv_bytes`), the K/V planes a host-backed store holds
+    /// (`HostTotals::kv_host_bytes`, `BLOOMERY_KV_HOST` `all` or `spill`) and what a prompt pass
+    /// makes at its first call (`HostTotals::prompt_bytes`), at the cap less the
     /// host experts kept at load that yield to the K/V's growth (`HostTotals::grow`), which
     /// [`HostNeed::experts`] counts: the need is the static plan's at the cap.
     pub shadows: u64,
@@ -1246,7 +1247,8 @@ impl HostNeed {
         let kv = totals
             .shadow_bytes
             .saturating_add(totals.stage_kv_bytes)
-            .saturating_add(totals.kv_host_bytes);
+            .saturating_add(totals.kv_host_bytes)
+            .saturating_add(totals.prompt_bytes);
         let yielded = totals.grow.yield_bytes;
         // The reserves the host names (the part reads' own term aside) and the row cache are
         // held at load whatever a yield list frees: only the window beside them is idle.

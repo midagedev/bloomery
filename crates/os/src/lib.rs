@@ -1742,6 +1742,32 @@ pub fn advise_willneed(span: &[u8]) -> Result<u64, OsError> {
     Ok(len as u64)
 }
 
+/// The CPU time the calling thread has run for: the wall time a copy took past it, the thread slept,
+/// which for a copy out of a file's mapping is the wait for pages the page cache did not hold.
+/// `None` where the platform's clock is not read (Windows).
+#[cfg(unix)]
+#[must_use]
+pub fn thread_cpu() -> Option<std::time::Duration> {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the call writes the one timespec it is handed.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut t) };
+    let (s, ns) = (
+        u64::try_from(t.tv_sec).ok()?,
+        u32::try_from(t.tv_nsec).ok()?,
+    );
+    (rc == 0).then(|| std::time::Duration::new(s, ns))
+}
+
+/// See the Unix one: not read here.
+#[cfg(windows)]
+#[must_use]
+pub fn thread_cpu() -> Option<std::time::Duration> {
+    None
+}
+
 /// What [`advise_absent`] did over a span: the bytes of the whole pages it queued for reading, and
 /// those of the whole pages the page cache already held, which it left alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

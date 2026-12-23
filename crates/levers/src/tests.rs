@@ -4408,20 +4408,39 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
     assert_eq!(names, ["set", "off", "default", "draft", "no_hot_subset"]);
 }
 
+/// Unset runs passes of the default's positions and names none, `off` and 0 run
+/// none, and a count is both.
+#[test]
+fn a_bulk_pass_is_on_unless_it_is_turned_off() {
+    let of = |v: Option<&str>| {
+        let vars: Vec<(&str, &str)> = v.map(|v| (PREFILL_BULK, v)).into_iter().collect();
+        let l = read(&env(&vars), Scope::Every).expect("a value the lever takes");
+        let bulk = l.prefill_bulk();
+        (bulk, bulk.rows(), bulk.named())
+    };
+    assert_eq!(of(None), (PrefillBulk::Unset, PREFILL_BULK_DEFAULT, 0));
+    assert_eq!(of(Some("off")), (PrefillBulk::Off, 0, 0));
+    assert_eq!(of(Some("0")), (PrefillBulk::Off, 0, 0));
+    assert_eq!(of(Some("4096")), (PrefillBulk::Rows(4096), 4096, 4096));
+}
+
 /// A bulk pass's rows beside a feed of one step an id are refused by name, both
 /// settings in the text; either alone passes.
 #[test]
 fn a_bulk_pass_beside_a_step_feed_is_refused() {
     for steps in ["BLOOMERY_PREFILL=steps", "BLOOMERY_CHECK_FINITE=1"] {
-        let refused = bulk_beside_steps(16_384, Some(steps)).expect_err("no pass would run");
+        let rows = PrefillBulk::Rows(16_384);
+        let refused = bulk_beside_steps(rows, Some(steps)).expect_err("no pass would run");
         let text = refused.to_string();
         assert!(
             text.contains("BLOOMERY_PREFILL_BULK=16384") && text.contains(steps),
             "{text}"
         );
-        assert_eq!(bulk_beside_steps(0, Some(steps)), Ok(()));
+        for bulk in [PrefillBulk::Unset, PrefillBulk::Off] {
+            assert_eq!(bulk_beside_steps(bulk, Some(steps)), Ok(()));
+        }
     }
-    assert_eq!(bulk_beside_steps(16_384, None), Ok(()));
+    assert_eq!(bulk_beside_steps(PrefillBulk::Rows(16_384), None), Ok(()));
 }
 
 /// [`room_for_pool`] over a toy plan: 200 GB of experts, a pool of 2 GB that a plan with experts on the

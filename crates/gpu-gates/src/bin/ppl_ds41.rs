@@ -82,8 +82,8 @@ mod tool {
     use bloomery_levers::{
         CARD_BUDGET, CARD_DONTNEED, CED, ENGRAM_HELPER, EXPERT_RANK, HOST_LANES, HOST_LOCK,
         HOST_POPULATE, HOSTSTREAM, Levers, NL_WEIGHTS, PIN_MAIN, PREFILL, PREFILL_BULK,
-        PREFILL_CUT, PREFILL_GROUP, R8, RESIDENCY, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS,
-        ROUTE_TOPK, ResidencyAt, ResidencyPick,
+        PREFILL_CUT, PREFILL_GROUP, PrefillBulk, R8, RESIDENCY, ROUTE_CENSUS, ROUTE_MASK,
+        ROUTE_RESIDENT_BONUS, ROUTE_TOPK, ResidencyAt, ResidencyPick,
     };
     use gguf::Split;
     use model::arch::deepseek41::hparams::Hparams;
@@ -230,7 +230,19 @@ mod tool {
             prefill_steps: body::PrefillMode::from_name(levers.prefill())
                 == Some(body::PrefillMode::Steps),
         };
-        let cfg = body::OpenCfg::from_levers_at(levers, at)?;
+        let mut cfg = body::OpenCfg::from_levers_at(levers, at)?;
+        if how.collect {
+            // The pass's copies and unions feed no collector.
+            if cfg.body.bulk.named() > 0 {
+                return Err(format!(
+                    "ppl_ds41 --imatrix: {PREFILL_BULK}={} reads a prompt in passes the importance \
+                     collector sees no routed expert of; leave the lever out",
+                    cfg.body.bulk.named()
+                )
+                .into());
+            }
+            cfg.body.bulk = PrefillBulk::Off;
+        }
         if cfg.body.residency != Residency::Off && at_place == Place::Gate {
             return Err(format!(
                 "BLOOMERY_RESIDENCY={}: the residency machine runs under --place a and bp, not gate",
@@ -251,21 +263,20 @@ mod tool {
         // The room is read once: the pre-plan and the open plan from it, so the headroom the
         // unset word was resolved against is the one the open holds its churn pool to.
         let room = workstation::host_available_read()?;
-        let (plan_n_l, pick) = residency_at_plan(
-            &file,
-            machine,
-            plan_ctx,
-            &cfg.with_host_reading(room.clone()),
-            levers.residency_at(at),
-        )?;
+        let planned = cfg.with_host_reading(room.clone());
+        let (plan_n_l, pick) =
+            residency_at_plan(&file, machine, plan_ctx, &planned, levers.residency_at(at))?;
         record::residency_lever(pick).print();
         let word = Residency::parse(pick.word)?;
-        let mut cfg = body::OpenCfg::from_levers_with(levers, word)?.with_host_reading(room);
+        let mut cfg = body::OpenCfg::from_levers_with(levers, word)?
+            .with_host_reading(room)
+            .with_bulk_of(&planned);
         // The loss and the importance counts are the router's own unless a dial is set.
         cfg.body.route = RouteDials::of(cfg.body.route.bonus(), cfg.body.route.topk());
         if how.collect {
             // Every layer runs every position, so a weight's counts are the rows fed.
             cfg.body.ced = false;
+            cfg.body.bulk = planned.body.bulk;
         }
         let open = OpenArgs {
             place: at_place.name(),

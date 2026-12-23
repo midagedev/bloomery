@@ -26,6 +26,12 @@
 //! [`BulkCfg::deadline`]; the copy stream waits for a *read* event only of a call already
 //! enqueued. A drop joins the threads, lets every waiting copy through and drains the stream.
 //!
+//! **Pages the host does not hold.** A plan may leave experts to the file's mapping, where a fill
+//! thread that meets an absent page sleeps for a read of its own, a read-around at a time, and the
+//! link waits behind it. A caller that knows a layer is coming asks for its pages first
+//! ([`BulkLane::read_ahead`]): one thread queues what is absent, at the drive's own depth, while the
+//! layers before are copied. What the fills still waited is [`BulkStats::asleep_us`].
+//!
 //! **A copy that fails** lands all the same, as whatever bytes its staging held, and the card runs
 //! the layer on them: the calling thread is ahead of both, so [`BulkLane::copy`]'s own check knows
 //! only of failures recorded by then, never of its layer's last. What has landed has its failure
@@ -45,8 +51,11 @@ use std::time::{Duration, Instant};
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, sys};
 
 use super::nvtier::DirectScratch;
+use super::page_hint::{self, HintCounts, Hinter};
 use super::swap::{SlotState, SwapMachine, SwapSource};
 use crate::graph::{MappedHost, cu, mem_batch, op_wait_geq, op_write};
+use crate::room::StackRoom;
+use crate::room::alias::{Alias, Lease};
 use crate::weights::Weights;
 use crate::{Gpu, GpuError};
 
@@ -66,7 +75,8 @@ pub struct BulkCfg {
     pub groups: usize,
     /// Threads that fill the staging.
     pub fill_threads: usize,
-    /// How long any host wait of the lane may take before it is a named error.
+    /// How long any host wait of the lane may take before it is a named error. A wait for the
+    /// copies to land starts it again while the threads stage experts: a slow disk is slow.
     pub deadline: Duration,
 }
 
@@ -271,6 +281,7 @@ struct Shared {
     plant: AtomicBool,
     /// Microseconds the threads spent staging, and the experts they staged.
     fill_us: AtomicU64,
+    asleep_us: AtomicU64,
     filled: AtomicU64,
 }
 
@@ -353,11 +364,15 @@ impl Shared {
                 "the expert's bytes (a gate's planted failure, held)",
             ));
         }
+        let ran = os::thread_cpu();
         self.source.stage_expert(job.layer, job.id, dst, scratch)?;
-        self.fill_us.fetch_add(
-            u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        let wall = t0.elapsed();
+        let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        self.fill_us.fetch_add(us(wall), Ordering::Relaxed);
+        if let (Some(from), Some(to)) = (ran, os::thread_cpu()) {
+            let asleep = wall.saturating_sub(to.saturating_sub(from));
+            self.asleep_us.fetch_add(us(asleep), Ordering::Relaxed);
+        }
         self.filled.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
@@ -517,8 +532,45 @@ pub struct BulkStats {
     /// Experts and bytes copied.
     pub experts: u64,
     pub bytes: u64,
-    /// The fill threads' time inside the sources, summed over the threads.
+    /// The fill threads' time inside the sources, summed over the threads, and how much of it they
+    /// were off the CPU: the wait for pages the host did not hold (0 where the platform's thread
+    /// clock is not read).
     pub fill_us: u64,
+    pub asleep_us: u64,
+    /// What the read-ahead asked the drive for and what it found resident.
+    pub ahead: HintCounts,
+}
+
+impl std::fmt::Display for BulkStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let gb = |b: u64| b as f64 / 1e9;
+        write!(
+            f,
+            "{} experts copied ({:.2} GB; {:.1} ms of fill summed over the lane's threads, {:.1} ms \
+             of it asleep for the file's pages), {:.2} GB read ahead of {:.2} GB looked at",
+            self.experts,
+            gb(self.bytes),
+            self.fill_us as f64 / 1e3,
+            self.asleep_us as f64 / 1e3,
+            gb(self.ahead.queued),
+            gb(self.ahead.queued + self.ahead.resident),
+        )?;
+        for (n, what) in [
+            (self.ahead.dropped, "layers' passed over"),
+            (self.ahead.failed, "failed"),
+        ] {
+            if n > 0 {
+                write!(f, ", {n} {what}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The thread that reads ahead, and its counts at the last reading of the lane's.
+struct Ahead {
+    thread: Hinter,
+    seen: HintCounts,
 }
 
 /// The lane (module doc).
@@ -530,6 +582,9 @@ pub struct BulkLane {
     /// Groups issued since the load.
     issued: u64,
     stats: BulkStats,
+    /// The thread that reads ahead; `None` where the advice is not measured
+    /// ([`page_hint::STEP_HINT_DEFAULT`]).
+    ahead: Option<Box<Ahead>>,
     /// The copies a gate has failing ([`BulkLane::hold_failures`]).
     held: Option<Arc<HeldFailure>>,
 }
@@ -577,6 +632,7 @@ impl BulkLane {
             failures: Failures::default(),
             plant: AtomicBool::new(false),
             fill_us: AtomicU64::new(0),
+            asleep_us: AtomicU64::new(0),
             filled: AtomicU64::new(0),
         });
         let (tx, rx) = mpsc::channel::<Job>();
@@ -589,8 +645,15 @@ impl BulkLane {
             copy,
             issued: 0,
             stats: BulkStats::default(),
+            ahead: None,
             held: None,
         };
+        if page_hint::STEP_HINT_DEFAULT {
+            lane.ahead = Some(Box::new(Ahead {
+                thread: Hinter::start("bulk-ahead")?,
+                seen: HintCounts::default(),
+            }));
+        }
         for t in 0..cfg.fill_threads {
             let place = match threads::built().and_then(|p| p.worker_cpu(t)) {
                 Some(c) => threads::helper::Placement::Sibling(c),
@@ -757,6 +820,21 @@ impl BulkLane {
         Ok(())
     }
 
+    /// Queue for reading the absent pages of `experts`, a layer and its ids each, which the lane
+    /// will be asked to copy a layer's time or more from now (module doc). Never waits: asked again
+    /// before the thread took this up, it passes over these for the later ones.
+    pub fn read_ahead(&self, experts: Vec<(usize, Vec<u32>)>) {
+        let Some(ahead) = &self.ahead else {
+            return;
+        };
+        let source = Arc::clone(&self.shared.source);
+        ahead.thread.send(Box::new(move |tally| {
+            for (layer, ids) in &experts {
+                source.read_ahead(*layer, ids, tally);
+            }
+        }));
+    }
+
     /// `stream` waits for the segment's last copies to have landed.
     pub fn wait(&self, seg: &Segment, stream: &CudaStream) -> Result<(), GpuError> {
         Ok(stream.wait(&seg.landed)?)
@@ -797,7 +875,7 @@ impl BulkLane {
         if !failures.outrank(ran.as_ref().err()) {
             return ran;
         }
-        super::drain_within(&self.copy, self.shared.cfg.deadline, "BulkLane::end_pass")?;
+        self.drain("BulkLane::end_pass")?;
         if matches!(ran, Err(GpuError::Fault { .. })) {
             gpu.clear_fault()?;
         }
@@ -810,8 +888,19 @@ impl BulkLane {
     /// Wait until every copy issued has landed, then report a staging failure among them, here and
     /// on every later call until [`BulkLane::take_failure`].
     pub fn finish(&self) -> Result<(), GpuError> {
-        super::drain_within(&self.copy, self.shared.cfg.deadline, "BulkLane::finish")?;
+        self.drain("BulkLane::finish")?;
         self.check()
+    }
+
+    /// Wait until every copy issued has landed, as long as the threads go on staging experts
+    /// ([`BulkCfg::deadline`]).
+    fn drain(&self, what: &'static str) -> Result<(), GpuError> {
+        let deadline = self.shared.cfg.deadline;
+        super::drain_moving(
+            || super::poll_drained(&self.copy, deadline),
+            || self.shared.filled.load(Ordering::Relaxed),
+        )
+        .map_err(|e| e.named(deadline, what))
     }
 
     /// Wait until every copy issued has landed and take the staging failure among them, so that the
@@ -819,11 +908,7 @@ impl BulkLane {
     /// and reads none of those copies again. Refused by name when the copies do not land within the
     /// deadline, the failure left as it stands.
     pub fn take_failure(&self) -> Result<Option<GpuError>, GpuError> {
-        super::drain_within(
-            &self.copy,
-            self.shared.cfg.deadline,
-            "BulkLane::take_failure",
-        )?;
+        self.drain("BulkLane::take_failure")?;
         Ok(self.shared.failures.take())
     }
 
@@ -845,6 +930,11 @@ impl BulkLane {
     pub fn take_stats(&mut self) -> BulkStats {
         let mut s = std::mem::take(&mut self.stats);
         s.fill_us = self.shared.fill_us.swap(0, Ordering::Relaxed);
+        s.asleep_us = self.shared.asleep_us.swap(0, Ordering::Relaxed);
+        if let Some(ahead) = &mut self.ahead {
+            let now = ahead.thread.counts();
+            s.ahead = now.since(&std::mem::replace(&mut ahead.seen, now));
+        }
         s
     }
 }
@@ -866,8 +956,7 @@ impl Drop for BulkLane {
                     .fetch_max(ticket, Ordering::AcqRel);
             }
         }
-        if let Err(e) = super::drain_within(&self.copy, self.shared.cfg.deadline, "BulkLane::drop")
-        {
+        if let Err(e) = self.drain("BulkLane::drop") {
             eprintln!("BulkLane drop: {e}; the staging is leaked");
             std::mem::forget(Arc::clone(&self.shared));
         }
@@ -881,13 +970,28 @@ pub struct LoanLayer {
     pub stacks: Vec<String>,
 }
 
-/// One lender's stacks: where slot 0 of each part starts and a slot's bytes in it.
+/// One part of a lender's experts: where slot 0 starts, a slot's bytes, and the stack's room.
+struct LenderPart {
+    base: sys::CUdeviceptr,
+    bytes: usize,
+    room: Arc<StackRoom>,
+}
+
+/// One lender's stacks.
 struct Lender {
     layer: usize,
-    parts: Vec<(sys::CUdeviceptr, usize)>,
-    /// The first slot the open call borrows; the layer's slot count between calls.
+    parts: Vec<LenderPart>,
+    /// The first slot the open call borrows; [`Lender::slots`] between calls.
     first: u32,
+    /// The slots the layer held when the span was mapped.
     slots: u32,
+}
+
+/// The bytes of a part of `slots` slots of `per` bytes whose whole pages a call may borrow: from
+/// the first page past the lower half of the slots, rounded up, to the end of the last slot.
+fn tail_bytes(slots: u32, per: usize, page: usize) -> (usize, usize) {
+    let n = slots as usize;
+    ((n.div_ceil(2) * per).next_multiple_of(page), n * per)
 }
 
 /// Lower the first lent slot of every lender `pages` name (a lender and a slot a page) and take
@@ -921,27 +1025,38 @@ fn borrow_tails(
 /// leaves the card for the length of one call costs two copies. The span maps the memory of the
 /// last slots of every layer's stacks a second time ([`crate::room`]'s alias), the topmost slots
 /// of all layers first, so a call that asks for less borrows fewer slots a layer. A call opens the
-/// loan ([`Loan::open`]), streams the lent slots' experts as it streams every other the card does
-/// not hold, and gives the slots back ([`BulkHost::give_back`]): the same experts copied into the
-/// same slots, so the slot map and the residency machine never see the loan.
+/// loan ([`BulkHost::open`]), streams the lent slots' experts as it streams every other the card
+/// does not hold, and gives the slots back ([`BulkHost::give_back`]): the same experts copied into
+/// the same slots, so the slot map and the residency machine never see the loan.
+///
+/// **Slots that come and go.** A K/V that grows takes pages of the stacks, and a reset gives them
+/// back. A stack takes the span's mapping down before it frees a page
+/// ([`StackRoom::release_from`]), and the next call maps the tail of the slots the layers hold
+/// then ([`Loan::fit`]), after a give-back too. Nothing grows inside a call: a prompt call backs
+/// the K/V of all its positions before it borrows. From a call's open until its way back is settled
+/// ([`BulkHost::settle`], which a caller may leave to the next residency boundary) a stack's release
+/// is refused by name: the slots' experts are still on their way into the pages it would free.
 pub struct Loan {
-    /// The span, dropped before the alias it lies in.
-    span: DeviceBuffer<u32>,
-    _alias: crate::room::alias::Alias,
+    /// The span's mapping; `None` before the first [`Loan::fit`].
+    lease: Option<Arc<Lease>>,
     /// Per page of the span: the lender and the first slot with a byte on the page.
     pages: Vec<(usize, u32)>,
     page: usize,
+    /// The most a call borrows: the bytes the span maps where the slots hold them.
+    want: usize,
     lenders: Vec<Lender>,
     /// Per lender the open call's lent slots that hold an expert.
     lent: Vec<Vec<(u32, u32)>>,
+    /// Times the span was mapped, and how long they took.
+    maps: u64,
+    map_us: u64,
 }
 
 impl Loan {
-    /// A loan of up to `bytes` (rounded up to whole pages) of the stacks of `layers`, whose slots
-    /// take `part_bytes(layer)`. `None` where the lenders hold less past their lower halves: a
-    /// call never borrows more than half a layer's slots. Load-time only: a page is one mapping
-    /// call. Refused by name: a stack that is no room of the residency machine's, one part of
-    /// another size.
+    /// A loan of `bytes` (rounded up to whole pages) of the stacks of `layers`, whose slots
+    /// take `part_bytes(layer)`, every one of them backed, mapped now. `None` where the lenders
+    /// hold less past their lower halves. Load-time only: a page is one mapping call. Refused by
+    /// name as [`Loan::up_to`].
     pub fn new<'a>(
         stream: &CudaStream,
         w: &Weights,
@@ -949,12 +1064,26 @@ impl Loan {
         part_bytes: impl Fn(usize) -> &'a [usize],
         bytes: usize,
     ) -> Result<Option<Loan>, GpuError> {
-        const WHAT: &str = "Loan::new";
+        let mut loan = Loan::up_to(stream, w, layers, part_bytes, bytes)?;
+        let slots: Vec<u32> = loan.lenders.iter().map(|l| l.slots).collect();
+        let held = loan.map(stream, &slots)?;
+        Ok((bytes > 0 && held >= bytes).then_some(loan))
+    }
+
+    /// A loan of up to `bytes` of the stacks of `layers`, whose slots take `part_bytes(layer)`:
+    /// nothing is mapped before [`Loan::fit`], which says how much a call can borrow. Refused by
+    /// name: a stack that is no room of the residency machine's, one part of another size.
+    pub fn up_to<'a>(
+        stream: &CudaStream,
+        w: &Weights,
+        layers: &[LoanLayer],
+        part_bytes: impl Fn(usize) -> &'a [usize],
+        bytes: usize,
+    ) -> Result<Loan, GpuError> {
+        const WHAT: &str = "Loan::up_to";
         let page = crate::allocation_granularity(stream.context().ordinal())?;
         let mut lenders = Vec::with_capacity(layers.len());
-        // (slots from the top to the page's first, lender, first slot, the page's memory)
-        let mut pages = Vec::new();
-        for (i, l) in layers.iter().enumerate() {
+        for l in layers {
             let per = part_bytes(l.layer);
             if per.len() != l.stacks.len() || per.contains(&0) {
                 return Err(GpuError::shape(
@@ -969,22 +1098,20 @@ impl Loan {
             }
             let mut parts = Vec::with_capacity(per.len());
             let mut slots = u32::MAX;
-            for (name, &b) in l.stacks.iter().zip(per) {
+            for (name, &bytes) in l.stacks.iter().zip(per) {
                 let (base, len) = w.stack_words(WHAT, name)?;
-                let n = len / b;
                 let room = w.stack_room(name).ok_or_else(|| {
                     GpuError::shape(
                         WHAT,
                         format!("{name} is no stack of the residency machine's"),
                     )
                 })?;
-                let from = (n / 2 * b).next_multiple_of(page);
-                for (j, p) in room.tail_memory(from)?.into_iter().enumerate() {
-                    let first = (from + j * page) / b;
-                    pages.push((n - first, i, first as u32, p));
-                }
-                parts.push((base, b));
-                slots = slots.min(n as u32);
+                slots = slots.min((len / bytes) as u32);
+                parts.push(LenderPart {
+                    base,
+                    bytes,
+                    room: Arc::clone(room),
+                });
             }
             lenders.push(Lender {
                 layer: l.layer,
@@ -993,32 +1120,124 @@ impl Loan {
                 slots,
             });
         }
-        let want = bytes.div_ceil(page);
-        if want == 0 || pages.len() < want {
-            return Ok(None);
-        }
-        pages.sort_by_key(|&(depth, i, first, _)| (depth, i, first));
-        pages.truncate(want);
-        let of = pages.iter().map(|&(_, i, first, _)| (i, first)).collect();
-        let alias =
-            crate::room::alias::Alias::new(stream, pages.into_iter().map(|p| p.3).collect())?;
-        // SAFETY: the span is dropped before the alias (field order), and it is the whole range.
-        let span = unsafe { alias.view::<u32>(0, alias.bytes() / 4)? };
-        let lent = lenders.iter().map(|_| Vec::new()).collect();
-        Ok(Some(Loan {
-            span,
-            _alias: alias,
-            pages: of,
+        Ok(Loan {
+            lease: None,
+            pages: Vec::new(),
             page,
+            want: bytes,
+            lent: lenders.iter().map(|_| Vec::new()).collect(),
             lenders,
-            lent,
-        }))
+            maps: 0,
+            map_us: 0,
+        })
     }
 
-    /// Bytes the span holds.
+    /// Bytes [`Loan::fit`] would map with `slots(layer)` slots a layer, mapping none.
+    #[must_use]
+    pub fn holds(&self, slots: impl Fn(usize) -> usize) -> usize {
+        let pages: usize = self
+            .lenders
+            .iter()
+            .flat_map(|l| l.parts.iter().map(|p| (slots(l.layer) as u32, p.bytes)))
+            .map(|(n, per)| {
+                let (from, to) = tail_bytes(n, per, self.page);
+                to.div_ceil(self.page).saturating_sub(from / self.page)
+            })
+            .sum();
+        pages.min(self.want.div_ceil(self.page)) * self.page
+    }
+
+    /// Bytes a call can borrow now, `slots(layer)` the slots each layer's stacks hold: at most
+    /// what the loan was made for, less where their upper halves hold less, 0 where they hold no
+    /// page. The span is mapped again where a stack took it down or a layer holds another count
+    /// than it was mapped over; no mapping call otherwise. Refused by name while a call borrows.
+    pub fn fit(
+        &mut self,
+        stream: &CudaStream,
+        slots: impl Fn(usize) -> usize,
+    ) -> Result<usize, GpuError> {
+        if self.lent() != 0 {
+            return Err(GpuError::state("Loan::fit", "the open call's end"));
+        }
+        let now: Vec<u32> = self.lenders.iter().map(|l| slots(l.layer) as u32).collect();
+        let bytes = self.bytes();
+        if bytes > 0 && self.lenders.iter().map(|l| l.slots).eq(now.iter().copied()) {
+            return Ok(bytes);
+        }
+        self.map(stream, &now)
+    }
+
+    /// The span over the tail pages of `slots` slots a lender, and its bytes.
+    fn map(&mut self, stream: &CudaStream, slots: &[u32]) -> Result<usize, GpuError> {
+        let t0 = Instant::now();
+        // The span before goes first: its range and its hold on the pages. Refused, it stands.
+        if let Some(old) = &self.lease {
+            old.dissolve()?;
+        }
+        self.lease = None;
+        self.pages.clear();
+        for (l, &n) in self.lenders.iter_mut().zip(slots) {
+            (l.first, l.slots) = (n, n);
+        }
+        let mut pages = Vec::new();
+        for (i, l) in self.lenders.iter().enumerate() {
+            for p in &l.parts {
+                let (from, to) = tail_bytes(l.slots, p.bytes, self.page);
+                for (j, memory) in p.room.tail_memory(from, to)?.into_iter().enumerate() {
+                    let first = ((from + j * self.page) / p.bytes) as u32;
+                    // (slots from the top to the page's first, lender, first slot, the memory)
+                    pages.push((l.slots - first, i, first, memory));
+                }
+            }
+        }
+        pages.sort_by_key(|&(depth, i, first, _)| (depth, i, first));
+        pages.truncate(self.want.div_ceil(self.page));
+        if pages.is_empty() {
+            return Ok(0);
+        }
+        self.pages = pages.iter().map(|&(_, i, first, _)| (i, first)).collect();
+        let alias = Alias::new(stream, pages.into_iter().map(|p| p.3).collect())?;
+        let lease = Arc::new(Lease::new(alias));
+        for p in self.lenders.iter().flat_map(|l| &l.parts) {
+            p.room.lend(&lease);
+        }
+        self.lease = Some(lease);
+        self.maps += 1;
+        self.map_us += t0.elapsed().as_micros() as u64;
+        Ok(self.bytes())
+    }
+
+    /// Bytes the span holds: 0 where nothing is mapped, or a stack took the mapping down.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.span.num_bytes()
+        self.lease.as_ref().map_or(0, |l| l.bytes())
+    }
+
+    /// A gate's: the first lender's tail asked back from its stack as a growing K/V asks for it
+    /// ([`StackRoom::release_from`]), with no [`BulkHost::settle`] before it. Refused by name from
+    /// a call's open until its way back is settled; the pages of a release that runs held experts,
+    /// which nothing copies again.
+    pub fn release_unsettled(&self) -> Result<u64, GpuError> {
+        let first = self
+            .lenders
+            .first()
+            .and_then(|l| Some((l, l.parts.first()?)));
+        let Some((l, p)) = first else {
+            return Err(GpuError::state(
+                "Loan::release_unsettled",
+                "a stack that lends",
+            ));
+        };
+        p.room
+            .release_from(tail_bytes(l.slots, p.bytes, self.page).0)
+    }
+
+    /// Times the span was mapped since the last reading, and the microseconds they took.
+    pub fn take_maps(&mut self) -> (u64, u64) {
+        (
+            std::mem::take(&mut self.maps),
+            std::mem::take(&mut self.map_us),
+        )
     }
 
     /// Whether a call that borrows leaves slot `slot` of `layer` alone.
@@ -1097,6 +1316,14 @@ impl BulkHost {
         })
     }
 
+    /// Bytes a call can borrow now of the slots `machine` holds ([`Loan::fit`]): the span mapped
+    /// for the next [`BulkHost::open`], behind the way back of the call before
+    /// ([`BulkHost::settle`]).
+    pub fn fit(&mut self, machine: &SwapMachine, stream: &CudaStream) -> Result<usize, GpuError> {
+        self.settle()?;
+        self.loan.fit(stream, |l| machine.standing_slots(l))
+    }
+
     /// A gate's FAIL-first: the next `step` fails at the loan's lender `at` (0 the first), once.
     pub fn fail_next(&mut self, step: LoanStep, at: usize) {
         self.plant = Some((step, at));
@@ -1110,8 +1337,9 @@ impl BulkHost {
     /// Borrow the first `bytes` of the span for a call on the engine stream `stream`: the slots
     /// under them stop counting as resident ([`Loan::keeps`]) until [`BulkHost::give_back`], and
     /// the stream waits for a residency flip still landing in one. The views of the returned room
-    /// are the call's alone. Refused by name: more than the span holds, a loan open already, a
-    /// layer whose slots the machine does not lend now; an error lends no slot.
+    /// are the call's alone. Refused by name: more than the slots hold now ([`BulkHost::fit`]), a
+    /// loan open already, a layer whose slots the machine does not lend now; an error lends no
+    /// slot.
     pub fn open(
         &mut self,
         machine: &SwapMachine,
@@ -1119,39 +1347,48 @@ impl BulkHost {
         bytes: usize,
     ) -> Result<Rooms, GpuError> {
         const WHAT: &str = "BulkHost::open";
-        self.settle()?;
-        if self.loan.lent() != 0 || bytes > self.loan.bytes() {
+        let holds = self.fit(machine, stream)?;
+        if bytes > holds {
             return Err(GpuError::shape(
                 WHAT,
-                format!(
-                    "{bytes} bytes of a span of {} with {} slots lent",
-                    self.loan.bytes(),
-                    self.loan.lent()
-                ),
+                format!("{bytes} bytes of the {holds} the experts' slots lend now"),
             ));
         }
         let plant = self.planted(LoanStep::Open);
         let Loan {
+            lease: Some(lease),
             pages,
             page,
             lenders,
             lent,
             ..
-        } = &mut self.loan;
+        } = &mut self.loan
+        else {
+            return Err(GpuError::state(WHAT, "a span over the experts' slots"));
+        };
+        // SAFETY: the caller drops the views before it gives the loan back, and nothing but the
+        // call uses the lent slots meanwhile (the machine makes no boundary inside a pass).
+        let span = unsafe { lease.begin()? };
         let pages = &pages[..bytes.div_ceil(*page)];
         let mut asked = 0;
-        borrow_tails(lenders, lent, pages, |layer, first| {
+        let lending = borrow_tails(lenders, lent, pages, |layer, first| {
             let at = asked;
             asked += 1;
             if plant == Some(at) {
                 return Err(planted(WHAT, at));
             }
             machine.lend_tail(stream, layer, first)
-        })?;
+        });
+        if let Err(e) = lending {
+            lease.rest();
+            return Err(e);
+        }
         self.owed = Owed::GiveBack;
-        // SAFETY: the caller drops the views before it gives the loan back, and nothing but the
-        // call uses the lent slots meanwhile (the machine makes no boundary inside a pass).
-        Ok(unsafe { Rooms::over(&self.loan.span, stream.context()) })
+        // SAFETY: as `begin`'s.
+        let mut rooms = unsafe { Rooms::over(&span, stream.context()) };
+        // Past `bytes` the span is slots this call did not borrow.
+        rooms.bytes = bytes;
+        Ok(rooms)
     }
 
     /// Every launch that uses the span is enqueued on `stream`: copy the lent slots' experts back
@@ -1178,13 +1415,13 @@ impl BulkHost {
                 return Err(planted("BulkHost::give_back", i));
             }
             l.first = l.slots;
-            let bytes: Vec<usize> = l.parts.iter().map(|p| p.1).collect();
+            let bytes: Vec<usize> = l.parts.iter().map(|p| p.bytes).collect();
             // A run of neighbouring slots is one destination.
             for run in held.chunk_by(|a, b| a.0 + 1 == b.0) {
                 let to: Vec<sys::CUdeviceptr> = l
                     .parts
                     .iter()
-                    .map(|&(base, b)| base + u64::from(run[0].0) * b as u64)
+                    .map(|p| p.base + u64::from(run[0].0) * p.bytes as u64)
                     .collect();
                 let ids: Vec<u32> = run.iter().map(|&(_, e)| e).collect();
                 // SAFETY: the rows are the lent slots' own bytes; the span's users precede them
@@ -1226,7 +1463,7 @@ impl BulkHost {
                     }
                 };
                 let mut digest = 0u64;
-                for &(base, b) in &l.parts {
+                for (base, b) in l.parts.iter().map(|p| (p.base, p.bytes)) {
                     words.clear();
                     words.resize(b.div_ceil(8), 0);
                     // SAFETY: the source is slot `s`'s `b` bytes of a live stack, whose writers are done (the settle, the
@@ -1262,6 +1499,9 @@ impl BulkHost {
             Owed::Copies => {
                 self.lane.finish()?;
                 self.owed = Owed::Nothing;
+                if let Some(lease) = &self.loan.lease {
+                    lease.rest();
+                }
                 Ok(())
             }
             Owed::Lost(why) => Err(GpuError::protocol(

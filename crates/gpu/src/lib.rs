@@ -176,7 +176,7 @@ pub use room::elastic::{
 };
 pub use room::host::host_backed;
 pub use room::host_grow::{
-    HostGrowBook, HostGrowStats, HostYieldMove, HostYielder, take_host_yield,
+    HostGrowBook, HostGrowStats, HostYieldMove, HostYielder, make_beside, take_host_yield,
 };
 pub use room::kv::{
     CardKeep, FillHeld, FreedBytes, KvBacking, KvBackings, KvRoomBody, RoomTensor, fit_rooms,

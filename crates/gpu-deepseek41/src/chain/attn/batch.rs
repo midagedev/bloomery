@@ -68,6 +68,9 @@ use wide::WideWeights;
 
 const WHAT_BATCH: &str = "deepseek41 AttnBatch";
 
+/// The rope tables' place in [`AttnBatchLens::f32s`].
+const TABLES_AT: usize = 15;
+
 pub use model::arch::deepseek41::batch::SUB_TOKENS;
 /// The tokens a sub-block holds at most; its token counts, ascending: a short
 /// chunk's, a whole chunk's, and runs of 2, 4, 8 and 16 whole chunks; and the
@@ -325,8 +328,10 @@ pub struct AttnBatch {
     /// it is uploaded from.
     tables: DeviceBuffer<f32>,
     tables_host: Vec<f32>,
-    /// The buffers of a sub-block's one attention launch, in a bulk load.
+    /// The buffers of a sub-block's one attention launch, in a bulk pass's
+    /// call ([`AttnBatch::open_group`]), and what its tables stand in for.
     whole: Option<WholeRows>,
+    own: Option<OwnTables>,
     /// With card timing on: an event pair around each projection phase, the
     /// pairs recorded since the last [`AttnBatch::take_card_ms`].
     marks: Vec<CudaEvent>,
@@ -334,7 +339,15 @@ pub struct AttnBatch {
     timed: bool,
 }
 
-/// What a sub-block's attention runs in as one launch ([`block_rows`]).
+/// A default group's tables while a bulk pass's call runs its own.
+struct OwnTables {
+    tables: DeviceBuffer<f32>,
+    tables_host: Vec<f32>,
+    sets: usize,
+}
+
+/// What a sub-block's attention runs in as one launch ([`block_rows`]): views
+/// of a call's room.
 struct WholeRows {
     /// Per token of a sub-block: the latent row in f32 and its heads'
     /// partials.
@@ -355,35 +368,23 @@ struct WholeRows {
 }
 
 impl WholeRows {
-    fn new(
-        stream: &CudaStream,
+    fn cut(
+        room: &mut Rooms,
         lens: &WideLens,
         tokens: usize,
         classes: usize,
     ) -> Result<WholeRows, GpuError> {
         Ok(WholeRows {
-            kv_row: DeviceBuffer::zeroed(stream, lens.kv_row)?,
-            part_v: DeviceBuffer::zeroed(stream, lens.part_v)?,
-            part_ms: DeviceBuffer::zeroed(stream, lens.part_ms)?,
-            pos: DeviceBuffer::zeroed(stream, lens.pos)?,
+            kv_row: room.take(lens.kv_row)?,
+            part_v: room.take(lens.part_v)?,
+            part_ms: room.take(lens.part_ms)?,
+            pos: room.take(lens.pos)?,
             pos_host: vec![0; lens.pos],
-            vis: DeviceBuffer::zeroed(stream, lens.vis)?,
+            vis: room.take(lens.vis)?,
             vis_host: vec![0; lens.vis],
             tokens,
             classes,
         })
-    }
-
-    fn device_bytes(&self) -> usize {
-        self.kv_row.num_bytes()
-            + self.part_v.num_bytes()
-            + self.part_ms.num_bytes()
-            + self.counts_bytes()
-    }
-
-    /// The positions' and counts' bytes, which are laid out a batch at a time.
-    fn counts_bytes(&self) -> usize {
-        self.pos.num_bytes() + self.vis.num_bytes()
     }
 
     /// Where class `class`'s counts of the group's batch `set` start in
@@ -453,7 +454,6 @@ impl AttnBatch {
         .iter()
         .map(|b| b.num_bytes())
         .sum::<usize>()
-            + self.whole.as_ref().map_or(0, WholeRows::device_bytes)
             + self.comp_raw.as_ref().map_or(0, DeviceBuffer::num_bytes)
             + self.comp.as_ref().map_or(0, |c| c.whole().num_bytes());
         let acts = self
@@ -467,11 +467,51 @@ impl AttnBatch {
         f32s + acts + self.hc_pre.device_bytes()
     }
 
-    /// Of [`AttnBatch::device_bytes`], the rope tables, positions and visible
-    /// counts of every batch of a group.
+    /// Of [`AttnBatch::device_bytes`], the rope tables of every batch of a
+    /// group.
     #[must_use]
     pub fn tables_bytes(&self) -> usize {
-        self.tables.num_bytes() + self.whole.as_ref().map_or(0, WholeRows::counts_bytes)
+        self.tables.num_bytes()
+    }
+
+    /// Cut from `room` what a group of a bulk pass's `sets` batches takes past
+    /// the default's, the call's until [`AttnBatch::close_group`]: the tables
+    /// of every batch of it, and the buffers of a sub-block's one attention
+    /// launch, which the layers that take it run from then on. `lens` is the
+    /// sizing of that group ([`AttnChain::batch_lens`]). On an error the
+    /// default's stand.
+    pub fn open_group(
+        &mut self,
+        room: &mut Rooms,
+        (lens, streams): (&AttnBatchLens, usize),
+        sets: usize,
+    ) -> Result<(), GpuError> {
+        let (Some(wide), None) = (lens.wide.as_ref(), self.own.as_ref()) else {
+            return Err(GpuError::State {
+                what: WHAT_BATCH,
+                missing: "a bulk pass's sizing, and the end of the call before",
+            });
+        };
+        let tables = room.take(lens.f32s[TABLES_AT])?;
+        self.whole = Some(WholeRows::cut(room, wide, self.tokens, 1 + streams)?);
+        let host = vec![0.0; lens.f32s[TABLES_AT]];
+        self.own = Some(OwnTables {
+            tables: std::mem::replace(&mut self.tables, tables),
+            tables_host: std::mem::replace(&mut self.tables_host, host),
+            sets: std::mem::replace(&mut self.sets, sets),
+        });
+        Ok(())
+    }
+
+    /// The default group's tables back, the call's views gone. The room's next
+    /// user follows every launch over them. Nothing without an open group.
+    pub fn close_group(&mut self) {
+        self.whole = None;
+        if let Some(own) = self.own.take() {
+            self.tables = own.tables;
+            self.tables_host = own.tables_host;
+            self.sets = own.sets;
+        }
     }
 
     /// How the tables are laid out ([`batch_table`]).
@@ -566,7 +606,9 @@ impl AttnBatch {
         layer_batches: usize,
     ) -> Result<(), GpuError> {
         let chunks = self.tokens.div_ceil(HC_MAX_TOKENS) + 1;
-        let want = layer_batches * phase_events(chunks, self.whole.is_some());
+        // A bulk pass's call may follow, whose layers run in one launch.
+        let bound = phase_events(chunks, true).max(phase_events(chunks, false));
+        let want = layer_batches * bound;
         while on && self.marks.len() < want {
             self.marks.push(
                 gpu.context()
@@ -680,6 +722,32 @@ impl AttnChain {
             .try_for_each(|lp| LayerTensors::of(w, lp, &self.dims, &self.words.layout).map(drop))
     }
 
+    /// The lengths of the batch-wide buffers for groups of `sets` batches of
+    /// up to `tokens` positions; with `whole`, a bulk pass's group, the buffers
+    /// of a sub-block's one attention launch too ([`AttnBatch::open_group`]).
+    #[must_use]
+    pub fn batch_lens(
+        &self,
+        hp: &Hparams,
+        tokens: usize,
+        (sets, whole): (usize, bool),
+    ) -> AttnBatchLens {
+        let card = AttnBatchCard {
+            any_source: self.plans.iter().any(|p| p.source.is_some()),
+            any_indexer: self.plans.iter().any(|p| p.indexer.is_some()),
+            whole,
+            segs: self.segs,
+            streams: self.streams(),
+        };
+        AttnBatchLens::of(hp, tokens, sets, card)
+    }
+
+    /// The compressed streams of the step words.
+    #[must_use]
+    pub fn streams(&self) -> usize {
+        self.words.layout.streams.len()
+    }
+
     /// The buffers of [`AttnChain::enqueue_batch_layer`] for groups of up to
     /// `sets` batches of up to `tokens` positions, refused by name when they
     /// do not fit the card's free memory ([`Gpu::alloc_room`]). Load-time
@@ -689,19 +757,12 @@ impl AttnChain {
         gpu: &Gpu,
         hp: &Hparams,
         tokens: usize,
-        (sets, whole): (usize, bool),
+        sets: usize,
     ) -> Result<AttnBatch, GpuError> {
         let d = &self.dims;
         let stream = gpu.stream();
         let any_source = self.plans.iter().any(|p| p.source.is_some());
-        let card = AttnBatchCard {
-            any_source,
-            any_indexer: self.plans.iter().any(|p| p.indexer.is_some()),
-            whole,
-            segs: self.segs,
-            streams: self.words.layout.streams.len(),
-        };
-        let lens = AttnBatchLens::of(hp, tokens, sets, card);
+        let lens = self.batch_lens(hp, tokens, (sets, false));
         let (s, nd) = (lens.sub, d.rope_dims);
         let groups = d.n_head * d.head_dim / d.group_k;
         let counts: Vec<usize> = SUB_COUNTS.iter().copied().filter(|&c| c <= s).collect();
@@ -756,13 +817,10 @@ impl AttnChain {
                 .collect::<Result<_, _>>()?,
             raw_out: zeroed(13)?,
             out: zeroed(14)?,
-            tables: zeroed(15)?,
-            tables_host: vec![0.0; lens.f32s[15]],
-            whole: lens
-                .wide
-                .as_ref()
-                .map(|w| WholeRows::new(stream, w, tokens, 1 + card.streams))
-                .transpose()?,
+            tables: zeroed(TABLES_AT)?,
+            tables_host: vec![0.0; lens.f32s[TABLES_AT]],
+            whole: None,
+            own: None,
             marks: Vec::new(),
             marked: 0,
             timed: false,
@@ -1571,7 +1629,10 @@ fn block_rows(
     let vis = Window::<u32>::of(&whole.vis, vis_at * word, 2 * n)?;
     let (kv, q, y, o) = match wide {
         None => (&b.kv, &b.q, &mut b.y, 0),
-        Some((p, t0)) => (&p.kv, &p.q, &mut p.y, ts - t0),
+        Some((p, t0)) => {
+            let r = p.held()?;
+            (&r.kv, &r.q, &mut r.y, ts - t0)
+        }
     };
     let (latent, q_w) = (d.head_dim, d.n_head * d.head_dim);
     let kv = span(WHAT_BATCH, kv, o * latent, n * latent)?;
@@ -1756,7 +1817,10 @@ fn chunk_rows(
     };
     let (kv, q_all, y_all, at) = match wide {
         None => (&b.kv, &b.q, &mut b.y, o),
-        Some((p, at)) => (&p.kv, &p.q, &mut p.y, at),
+        Some((p, at)) => {
+            let r = p.held()?;
+            (&r.kv, &r.q, &mut r.y, at)
+        }
     };
     let kv = Window::<f32>::of(kv, at * d.head_dim * size_of::<f32>(), m * d.head_dim)?;
     let pos = ccx.words.view::<u32>(ccx.words.layout.pos, m)?;

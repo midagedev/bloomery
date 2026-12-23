@@ -24,20 +24,34 @@
 //! rows splits as one with thousands does, by its counts. A body with an
 //! expert tier, or with stacks the pass does not take, is refused at load.
 //!
-//! **Which calls.** A text call of [`LEAST`] ids or more, or of the lever's rows
-//! where they are fewer, a pass after a pass of the lever's rows; every other
-//! call runs the prompt batch's own groups, its buffers the default group's, and
-//! is counted ([`LoanStats`]). Its attention is the load's, in one launch a
-//! sub-block where the layer allows it ([`LayerKind::one_launch`]), as a pass's.
+//! **Which calls.** The call of a text prompt of [`least`] ids or more, or of the
+//! lever's rows where they are fewer ([`long`]), a pass after a pass of its size's rows ([`sizes`]);
+//! every other call runs the prompt batch's own groups, and is counted
+//! ([`LoanStats`]). A pass's attention runs in one launch a sub-block where the
+//! layer allows it ([`LayerKind::one_launch`]).
 //!
 //! **Room.** A call's own: the pass's streams, folds and params (traded for
-//! the prompt batch's), its rows, the GEMM scratch, the segments and the maps
-//! are cut from one span ([`Span`]) and dropped at the call's end. With the
-//! residency machine on, the span is the tail slots of the experts' stacks,
-//! lent for the call ([`Loan`]): their experts reach the pass as copies, a
-//! layer ahead ([`Bulk::ahead`]), and fill their slots again behind it, and
-//! then the machine picks by what the call's last rows routed. With the
-//! machine off, no owner can lend a slot and the load keeps a span.
+//! the prompt batch's), its rows, the attention piece's rows and tables for
+//! the pass's batches, the scratch of the projections, of HC_PRE and of the
+//! GEMMs, the segments and the maps are cut from one span ([`Span`]) and
+//! dropped at the call's end. With the residency machine on, the span is the
+//! tail slots of the experts' stacks, lent for the call ([`Loan`]): their
+//! experts reach the pass as copies, a layer ahead ([`Bulk::ahead`]), and fill
+//! their slots again behind it, and then the machine picks by what the call's
+//! last rows routed. With the machine off, no owner can lend a slot: a lever
+//! that names the pass has the load keep a span, and an unset one runs none.
+//!
+//! **A K/V that grows.** A call's positions take their pages before its room
+//! opens ([`Body::begin_call`]), from the tail of the same stacks, and a reset
+//! gives them back. So a call plans its room over the slots the experts hold
+//! then ([`Bulk::fit`]): the size its ids ask for, a smaller one where the slots
+//! lend less, and no pass, counted, where they lend none its room. Nothing
+//! grows while a room is open.
+//!
+//! **What a load pays.** The card keeps the pass's tables alone; the pinned
+//! host memory ([`Bulk::ready`]) is made at load under a lever that names the
+//! pass, else by the first call that runs one, and again by the first larger
+//! one.
 //!
 //! **A copy that fails.** Inside the pass it reaches the layer's sums as other
 //! bytes than its expert's. The next layer's split asks the lane behind its
@@ -59,7 +73,6 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use bloomery_gpu::WindowMut;
 use bloomery_gpu::host::bulk::{
     BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, Ring, Rooms, Segment,
 };
@@ -67,7 +80,11 @@ use bloomery_gpu::host::bulk_share::{BulkShare, ShareShape, ShareStats, copy_of}
 use bloomery_gpu::host::slots::{HOST, Slot};
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::swap::{CallCfg, Piece, SwapSource, Transform};
-use model::arch::deepseek41::batch::{BulkFront, bulk_room};
+use bloomery_gpu::{WindowMut, make_beside};
+use bloomery_levers::PrefillBulk;
+use model::arch::deepseek41::batch::{
+    AttnBatchLens, BulkFront, bulk_chunks, bulk_half, bulk_host_bytes, bulk_most, bulk_room,
+};
 use model::arch::names::routed_stacks;
 use model::r8file::R8Pair;
 use runtime::xsplit::Constants;
@@ -86,9 +103,8 @@ const SEGMENTS: usize = batch41::BULK_SEGMENTS;
 /// Rows of a chunk: one union call's, and one run's of the GEMMs.
 const CHUNK_ROWS: usize = batch41::BULK_WIDE;
 
-/// Slots a row the union's slabs have room for: a row routes to six experts
-/// and the host takes the coldest; a call of more runs cut.
-const SHARE_SLOTS: usize = 2;
+/// Slots a row the union's slabs have room for: the plan's.
+const SHARE_SLOTS: usize = batch41::BULK_SHARE_SLOTS;
 
 /// What the split prices a layer's experts at, whose bytes the lane gives.
 /// [derived] the lane's 27.9 GB/s; a host expert's listing at the 130 GB/s the
@@ -108,11 +124,12 @@ const PRICES: Constants = Constants {
     top_k: N_USED,
 };
 
-/// The bulk lever's value as a group of whole batches, refused by name when
-/// it is no multiple of [`T_MAX`].
-pub(in crate::body) fn check_bulk(rows: usize) -> Result<usize, GpuError> {
-    if rows >= 2 * T_MAX && rows.is_multiple_of(T_MAX) {
-        return Ok(rows / T_MAX);
+/// The bulk lever's positions as whole batches, two or more, refused by name
+/// else; nothing to hold where it names none.
+pub(in crate::body) fn check_bulk(bulk: PrefillBulk) -> Result<(), GpuError> {
+    let rows = bulk.named();
+    if rows == 0 || rows >= 2 * T_MAX && rows.is_multiple_of(T_MAX) {
+        return Ok(());
     }
     Err(GpuError::Shape {
         what: BULK,
@@ -310,10 +327,76 @@ fn takes(types: [GgmlType; 3]) -> bool {
     )
 }
 
-/// The fewest ids of a call that runs in bulk, or the lever's rows where they
-/// are fewer: a pass streams the same experts however few rows it holds, and a
-/// shorter call's groups end first.
-const LEAST: usize = 4 * T_MAX;
+/// The fewest ids of a prompt an unset lever runs in bulk, four times a named one's
+/// ([`least`]): a server read 8,192 ids at 835 and 943 ids/s against 472 and 507 in groups
+/// (`docs/cards/ds41bulk-8k.card`), and at 4,096 the prompt tied and the steps after it lost
+/// (`docs/cards/ds41bulk-1214.card`).
+pub const BULK_FROM: usize = 16 * T_MAX;
+
+/// The fewest ids of a prompt whose call runs in bulk (or the lever's rows, where they are
+/// fewer) and the fewest rows a longer call's passes are planned at: a pass streams the same
+/// experts however few rows it holds, and a shorter call's groups end first. `from` is an unset
+/// lever's ([`BodyLevers::bulk_from`]).
+fn least(lever: PrefillBulk, from: usize) -> usize {
+    match lever {
+        PrefillBulk::Unset => from,
+        PrefillBulk::Off | PrefillBulk::Rows(_) => 4 * T_MAX,
+    }
+}
+
+/// Whether a text call of `n` ids asks for a bulk pass.
+pub(super) fn asked(levers: &BodyLevers, n: usize) -> bool {
+    let rows = levers.bulk_rows();
+    rows > 0 && long(least(levers.bulk, levers.bulk_from), rows, n)
+}
+
+/// Whether a call of `n` ids is a prompt's of `least` ids or more ([`least`]), or of
+/// `rows`: a session steps the prompt's last id by itself, so the call carries
+/// one fewer than the prompt.
+fn long(least: usize, rows: usize, n: usize) -> bool {
+    n + 1 >= least.min(rows)
+}
+
+/// The positions a pass may hold where the lever's most is `rows`, ascending:
+/// those, and halves of them in whole batches down to `least`.
+fn sizes(rows: usize, least: usize) -> Vec<usize> {
+    let half = |r: &usize| Some(bulk_half(*r)).filter(|&h| h >= least);
+    let mut out: Vec<usize> = std::iter::successors(Some(rows), half).collect();
+    out.reverse();
+    out
+}
+
+/// The size a call of `n` ids runs passes of, among `sizes` of (positions,
+/// bytes of room), ascending, where `holds` bytes can be lent: the least that
+/// holds the call, or the most the bytes hold where they hold less, and
+/// whether they do. `None` where they hold no size.
+fn size_of_call(sizes: &[(usize, usize)], n: usize, holds: usize) -> Option<(usize, bool)> {
+    let want = sizes
+        .partition_point(|&(rows, _)| rows < n)
+        .min(sizes.len().checked_sub(1)?);
+    let fit = sizes.partition_point(|&(_, need)| need <= holds);
+    Some((want.min(fit.checked_sub(1)?), fit <= want))
+}
+
+/// The lane over `source`, whose map has `layers` layers.
+fn lane_over(gpu: &Gpu, source: &Arc<FileExperts>, layers: usize) -> Result<BulkLane, GpuError> {
+    BulkLane::new(
+        gpu.context(),
+        Arc::clone(source) as Arc<dyn SwapSource>,
+        layers,
+        BulkCfg {
+            group: batch41::BULK_STAGE_GROUP,
+            groups: batch41::BULK_STAGE_GROUPS,
+            fill_threads: 8,
+            deadline: Duration::from_secs(30),
+        },
+    )
+}
+
+const NO_MACHINE: GpuError = GpuError::State {
+    what: BULK,
+    missing: "the residency machine whose slots the pass borrows",
+};
 
 /// The lane, and the card bytes a call cuts its room from.
 enum Span {
@@ -356,10 +439,7 @@ impl Span {
             // and no call opens it while another's are in use.
             Span::Own { room, .. } => Ok(unsafe { Rooms::over(room, gpu.context()) }),
             Span::Lent(h) => {
-                let machine = hybrid.swap().ok_or(GpuError::State {
-                    what: BULK,
-                    missing: "the residency machine whose slots the pass borrows",
-                })?;
+                let machine = hybrid.swap().ok_or(NO_MACHINE)?;
                 h.open(machine, gpu.stream(), bytes)
             }
         }
@@ -491,26 +571,78 @@ struct Open {
     lent: Vec<LentLayer>,
 }
 
-/// The bulk pass's lane and what it keeps, made once at load.
+/// A size of a pass: its positions, its batches' own buffers, what a group of
+/// them takes of the attention piece, the bytes of the room they are cut
+/// from with the pass's rows, and those of its host half
+/// ([`bulk_host_bytes`]).
+struct Size {
+    rows: usize,
+    lens: SetLens,
+    attn: AttnBatchLens,
+    need: usize,
+    host: u64,
+}
+
+/// Where a call's room comes from ([`Bulk::ready`]).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one a body, moved once when the lane is made"
+)]
+enum Room {
+    /// The slots' loan until the first call makes the lane: under an unset
+    /// lever, whose load pins no memory for a pass no prompt may ask for.
+    Waiting(Loan),
+    Made(Span),
+    /// The making failed; the load drops the pass.
+    Gone,
+}
+
+impl Room {
+    fn span(&mut self) -> Result<&mut Span, GpuError> {
+        match self {
+            Room::Made(s) => Ok(s),
+            Room::Waiting(_) | Room::Gone => Err(GpuError::State {
+                what: BULK,
+                missing: "the pass's lane (Bulk::ready)",
+            }),
+        }
+    }
+
+    /// The slots' loan; `None` where the load keeps the span.
+    fn loan(&self) -> Option<&Loan> {
+        match self {
+            Room::Waiting(loan) => Some(loan),
+            Room::Made(Span::Lent(h)) => Some(&h.loan),
+            Room::Made(Span::Own { .. }) | Room::Gone => None,
+        }
+    }
+}
+
+/// The bulk pass and what it keeps, made once at load.
 pub(in crate::body) struct Bulk {
     /// The call's views, before the span they lie in.
     open: Option<Open>,
     source: Arc<FileExperts>,
-    /// The layers' split, taken in turn.
-    shares: [BulkShare; 2],
     unpack: Option<R8Kernels>,
     /// Before `rows`, whose down rows its windows are over.
     host: HostSide,
     rows: FfnBulk,
-    span: Span,
-    /// The span's bytes a call takes, and a ring segment's words.
-    need: usize,
-    segment: usize,
-    lens: SetLens,
-    /// The pass's images on the host, while no call is open.
-    images: Vec<u32>,
     /// The buffers a block's attention projections run batch-wide in.
     front: WideProj,
+    /// The layers' split, taken in turn, their pinned rows made for the largest
+    /// size a call has run ([`Bulk::ready`]).
+    shares: [BulkShare; 2],
+    /// Of the host half, the bytes made and counted in the host's books
+    /// ([`Body::bulk_host`]).
+    host_made: u64,
+    /// After the views of its span.
+    room: Room,
+    /// The sizes a call picks from, ascending; one or more.
+    sizes: Vec<Size>,
+    /// Words of a ring segment.
+    segment: usize,
+    /// The pass's images on the host, while no call is open.
+    images: Vec<u32>,
     /// The layers that run through `front` ([`Body::set_bulk_wide`]).
     wide: Range<usize>,
     first: usize,
@@ -534,13 +666,17 @@ pub(in crate::body) struct Bulk {
 }
 
 impl Bulk {
-    /// The lane over `body`'s file and the span of a pass of the lever's
-    /// positions: the experts' slots where the residency machine holds them
-    /// (`w`'s stacks), else bytes of its own.
+    /// The pass over `body`'s file at the sizes of the lever's positions, its
+    /// device tables made: the room of a call is lent by the experts' slots
+    /// where the residency machine holds them (`w`'s stacks), else, under a
+    /// lever that names the pass, bytes of the load's own. A named pass has its
+    /// room held to what can be lent now.
     fn new(gpu: &Gpu, w: &Weights, body: &Body) -> Result<Bulk, GpuError> {
         let hp = &body.hp;
         let (n, ff, n_expert) = (hp.n_embd, hp.experts.ff, hp.experts.n_expert);
         let layers = body.layers.clone();
+        let (most, named) = (body.levers.bulk.rows(), body.levers.bulk.named() > 0);
+        let lends = body.levers.residency != Residency::Off;
         let source = Arc::new(FileExperts::open(
             &body.file,
             body.levers.host.r8,
@@ -561,8 +697,14 @@ impl Bulk {
             }
         }
         let stream = gpu.stream();
-        let lens = SetLens::of(body, body.levers.bulk)?;
-        let sets = lens.sets;
+        let attn = &body
+            .batch
+            .as_deref()
+            .ok_or(GpuError::State {
+                what: BULK,
+                missing: "the prompt batch's buffers, which the pass's group takes the place of",
+            })?
+            .attn;
         let widest = layers
             .clone()
             .map(|l| Segment::bytes_of(source.part_bytes(l), SEGMENT_EXPERTS))
@@ -573,86 +715,79 @@ impl Bulk {
             .map(|l| source.part_bytes(l).iter().sum::<usize>())
             .max()
             .unwrap_or(0);
-        let planned = bulk_room(
-            &body.batch_shape(body.levers.group, body.tap_width()),
-            expert as u64,
-            body.levers.bulk,
-        )
-        .map_err(|e| GpuError::plan(BULK, e))?;
+        let shape = body.batch_shape(body.levers.group, body.tap_width());
+        let planned = |rows: usize| {
+            bulk_room(&shape, expert as u64, rows).map_err(|e| GpuError::plan(BULK, e))
+        };
+        let kept = planned(most)?.kept.bytes();
+        let sizes = sizes(most, least(body.levers.bulk, body.levers.bulk_from))
+            .into_iter()
+            .map(|rows| {
+                let lens = SetLens::of(body, rows)?;
+                Ok(Size {
+                    rows,
+                    attn: attn.batch_lens(hp, T_MAX, (lens.sets, true)),
+                    lens,
+                    need: usize::try_from(planned(rows)?.span).map_err(|_| {
+                        GpuError::plan(BULK, "a span past this machine's addresses")
+                    })?,
+                    host: bulk_host_bytes(hp, expert as u64, rows),
+                })
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let top = sizes.last().ok_or(GpuError::State {
+            what: BULK,
+            missing: "a size of a pass",
+        })?;
+        let (sets, need, params) = (top.lens.sets, top.need, top.lens.params);
         let mut counts: Vec<usize> = (1..=SEGMENT_EXPERTS).collect();
         for l in layers.clone() {
             counts.push(body.ffn.bulk_resident(l)?);
         }
-        let rows = FfnBulk::new(gpu, sets * T_MAX, [n, ff], counts)?;
-        let front = WideProj::new(gpu, &BulkFront::of(hp))?;
         let unpack = source
             .r8()
             .then(|| R8Kernels::load(gpu.context()))
             .transpose()?;
-        let lane = BulkLane::new(
-            gpu.context(),
-            Arc::clone(&source) as Arc<dyn SwapSource>,
-            layers.end,
-            BulkCfg {
-                group: 8,
-                groups: 6,
-                fill_threads: 8,
-                deadline: Duration::from_secs(30),
-            },
-        )?;
-        let need = usize::try_from(planned.span)
-            .map_err(|_| GpuError::plan(BULK, "a span past this machine's addresses"))?;
-        let span = match body.levers.residency {
-            Residency::Off => Span::Own {
-                lane,
-                room: DeviceBuffer::zeroed(stream, need.div_ceil(4))?,
-            },
-            Residency::Mid { .. } => {
-                let mut lenders = Vec::new();
-                for l in layers.clone() {
-                    if body.ffn.bulk_resident(l)? > 0 {
-                        lenders.push(LoanLayer {
-                            layer: l,
-                            stacks: source.layer(l)?.names.to_vec(),
-                        });
-                    }
+        let room = if lends {
+            let mut lenders = Vec::new();
+            for l in layers.clone() {
+                if body.ffn.bulk_resident(l)? > 0 {
+                    lenders.push(LoanLayer {
+                        layer: l,
+                        stacks: source.layer(l)?.names.to_vec(),
+                    });
                 }
-                let loan = Loan::new(stream, w, &lenders, |l| source.part_bytes(l), need)?;
-                let loan = loan.ok_or_else(|| GpuError::Shape {
-                    what: BULK,
-                    detail: format!(
-                        "a pass borrows {need} bytes of the card's experts, more than half of \
-                         their slots: a smaller pass"
-                    ),
-                })?;
-                Span::Lent(BulkHost::new(gpu.context(), lane, loan)?)
             }
+            Room::Waiting(Loan::up_to(
+                stream,
+                w,
+                &lenders,
+                |l| source.part_bytes(l),
+                need,
+            )?)
+        } else {
+            Room::Made(Span::Own {
+                lane: lane_over(gpu, &source, layers.end)?,
+                room: DeviceBuffer::zeroed(stream, need.div_ceil(4))?,
+            })
         };
         let shape = ShareShape {
             hidden: n,
             used: N_USED,
             experts: n_expert,
-            rows: CHUNK_ROWS.min(sets * T_MAX),
-            chunks: sets.div_ceil(CHUNK_ROWS / T_MAX) + 1,
             part: SEGMENT_EXPERTS,
         };
-        let shares = [
-            BulkShare::new(gpu, shape, PRICES)?,
-            BulkShare::new(gpu, shape, PRICES)?,
-        ];
         let bulk = Bulk {
             open: None,
-            source,
-            shares,
             unpack,
             host: HostSide::new(gpu)?,
-            rows,
-            span,
-            need,
+            rows: FfnBulk::new(gpu, sets * T_MAX, [n, ff], counts)?,
+            front: WideProj::new(gpu, &BulkFront::of(hp))?,
+            shares: BulkShare::pair(gpu, shape, PRICES)?,
+            host_made: 0,
+            room,
             segment: widest.next_multiple_of(256) / 4,
-            images: vec![0; lens.params],
-            lens,
-            front,
+            images: vec![0; params],
             wide: 0..usize::MAX,
             first: layers.start,
             n_embd: n,
@@ -663,18 +798,103 @@ impl Bulk {
             loans: LoanStats::default(),
             owed: false,
             fail_copies: false,
+            source,
+            sizes,
         };
-        let made = bulk.device_bytes() as u64;
-        if made > planned.kept.bytes() {
+        let (made, planned) = (bulk.device_bytes() as u64, kept);
+        if made > planned {
             return Err(GpuError::Shape {
                 what: BULK,
                 detail: format!(
-                    "the pass made {made} device bytes, past the {} its plan counts",
-                    planned.kept.bytes()
+                    "the pass made {made} device bytes, past the {planned} its plan counts"
+                ),
+            });
+        }
+        let holds = bulk.holds(&body.hybrid)?;
+        let asks = if named { most } else { bulk.sizes[0].rows };
+        let least = if named { need } else { bulk.sizes[0].need };
+        if holds < least {
+            return Err(GpuError::Shape {
+                what: BULK,
+                detail: format!(
+                    "a pass of {asks} positions borrows {least} bytes of the card's experts, more \
+                     than the {holds} that at most half of their slots hold: a smaller pass"
                 ),
             });
         }
         Ok(bulk)
+    }
+
+    /// Bytes a call could be lent now, nothing mapped for it; no bound where the
+    /// load keeps the span.
+    fn holds(&self, hybrid: &Hybrid<HostRun>) -> Result<usize, GpuError> {
+        let Some(loan) = self.room.loan() else {
+            return Ok(usize::MAX);
+        };
+        let machine = hybrid.swap().ok_or(NO_MACHINE)?;
+        Ok(loan.holds(|l| machine.standing_slots(l)))
+    }
+
+    /// The largest size whose room could be lent now.
+    fn now(&self, hybrid: &Hybrid<HostRun>) -> Result<Option<&Size>, GpuError> {
+        let holds = self.holds(hybrid)?;
+        Ok(self.sizes.iter().rev().find(|s| s.need <= holds))
+    }
+
+    /// The size a call of `n` ids runs passes of, its room mapped over the
+    /// slots the experts hold now, and whether they lend less than the call
+    /// asks for; `None`, and nothing mapped, where they lend no pass its room.
+    fn fit(
+        &mut self,
+        gpu: &Gpu,
+        hybrid: &Hybrid<HostRun>,
+        n: usize,
+    ) -> Result<Option<(usize, bool)>, GpuError> {
+        let sizes: Vec<_> = self.sizes.iter().map(|s| (s.rows, s.need)).collect();
+        let size = size_of_call(&sizes, n, self.holds(hybrid)?);
+        if size.is_none() {
+            return Ok(None);
+        }
+        let stream = gpu.stream();
+        match &mut self.room {
+            Room::Made(Span::Lent(h)) => {
+                h.fit(hybrid.swap().ok_or(NO_MACHINE)?, stream)?;
+            }
+            Room::Waiting(loan) => {
+                let machine = hybrid.swap().ok_or(NO_MACHINE)?;
+                loan.fit(stream, |l| machine.standing_slots(l))?;
+            }
+            Room::Made(Span::Own { .. }) | Room::Gone => {}
+        }
+        Ok(size)
+    }
+
+    /// The pinned part of the host's half of a pass of size `at`
+    /// ([`Body::bulk_host`]): the shares' rows, and the lane where no call made
+    /// it.
+    fn ready(&mut self, gpu: &Gpu, at: usize) -> Result<(), GpuError> {
+        let t0 = Instant::now();
+        let (rows, chunks) = bulk_chunks(self.sizes[at].rows);
+        BulkShare::fit(&mut self.shares, gpu, rows, chunks)?;
+        self.room = match std::mem::replace(&mut self.room, Room::Gone) {
+            Room::Waiting(loan) => {
+                let lane = lane_over(gpu, &self.source, self.first + self.tails.len())?;
+                Room::Made(Span::Lent(BulkHost::new(gpu.context(), lane, loan)?))
+            }
+            r => r,
+        };
+        self.loans.ready_us += micros(t0);
+        Ok(())
+    }
+
+    /// Pinned host bytes the pass holds.
+    fn pinned_bytes(&self) -> usize {
+        let lane = match &self.room {
+            Room::Made(Span::Lent(h)) => h.lane.staging_bytes(),
+            Room::Made(Span::Own { lane, .. }) => lane.staging_bytes(),
+            Room::Waiting(_) | Room::Gone => 0,
+        };
+        lane + BulkShare::host_bytes(&self.shares)
     }
 
     /// Device bytes the load keeps beside the span: the runs' tables, the wide
@@ -706,55 +926,67 @@ impl Bulk {
         self.open.is_some()
     }
 
-    /// Cut the pass's room for a call and trade its batch sets for `batch`'s.
-    /// An error leaves no room open.
+    /// Cut the room of a pass of size `at` for a call and trade its batch sets
+    /// for `batch`'s. An error leaves no room open.
     fn open(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
         hybrid: &Hybrid<HostRun>,
         batch: &mut Batch,
+        at: usize,
     ) -> Result<(), GpuError> {
-        let mut room = self.span.open(gpu, hybrid, self.need)?;
-        self.owed = matches!(self.span, Span::Lent(_));
+        let need = self.sizes[at].need;
+        let span = self.room.span()?;
+        let mut room = span.open(gpu, hybrid, need)?;
+        self.owed = matches!(span, Span::Lent(_));
+        let held = match span {
+            Span::Own { .. } => 0,
+            Span::Lent(h) => h.loan.held().map(|(_, s)| s.len() as u64).sum(),
+        };
         self.tails.iter_mut().for_each(Vec::clear);
         let slots: Vec<Vec<(u32, u32)>> = (self.first..self.first + self.tails.len())
             .map(|l| self.lent(hybrid, l))
             .collect();
         let named = slots.iter().map(|l| l.len() as u64).sum::<u64>();
-        let held = match &self.span {
-            Span::Own { .. } => 0,
-            Span::Lent(h) => h.loan.held().map(|(_, s)| s.len() as u64).sum(),
-        };
         self.loans.calls += 1;
+        self.loans.rows = self.sizes[at].rows as u64;
         self.loans.lent += held;
         self.loans.landing += held.saturating_sub(named);
-        match self.cut(gpu, hybrid, &mut room, &slots) {
+        match self.cut(gpu, hybrid, (&mut room, at), (&slots, batch)) {
             Ok(mut open) => {
                 open.own.images = std::mem::take(&mut self.images);
+                open.own.images.resize(self.sizes[at].lens.params, 0);
                 open.own.trade(batch);
                 self.open = Some(open);
                 Ok(())
             }
             Err(e) => {
-                self.rows.close();
-                self.host.parts.clear();
+                self.end_views(batch);
                 self.fill(gpu, w)?;
                 Err(e)
             }
         }
     }
 
-    /// The call's views of `room`, the layers having lent `slots`.
+    /// The call's views of `room` in a pass of size `at`, the layers having lent
+    /// `slots`: the group's of the attention piece in `batch` too.
     fn cut(
         &mut self,
         gpu: &Gpu,
         hybrid: &Hybrid<HostRun>,
-        room: &mut Rooms,
-        slots: &[Vec<(u32, u32)>],
+        (room, at): (&mut Rooms, usize),
+        (slots, batch): (&[Vec<(u32, u32)>], &mut Batch),
     ) -> Result<Open, GpuError> {
         let stream = gpu.stream();
-        self.rows.open(room)?;
+        let Size { lens, attn, .. } = &self.sizes[at];
+        let sets = lens.sets;
+        self.rows.open(stream, room, sets * T_MAX)?;
+        self.front.open(room)?;
+        batch.attn.open_rows(stream, room, CHUNKS_MAX * sets)?;
+        batch
+            .proj
+            .open_group(room, (attn, batch.attn.streams()), sets)?;
         // SAFETY: [`Bulk::close`] drops the windows before the rows;
         // `HostSide::serve` orders every upload behind `free` or its part's
         // `read`, and the pass's thread waits for `landed` before a chunk's
@@ -763,13 +995,31 @@ impl Bulk {
         let segments = (0..SEGMENTS)
             .map(|_| Segment::new(gpu.context(), room.take::<u32>(self.segment)?))
             .collect::<Result<Vec<_>, GpuError>>()?;
-        let ring = Ring::new(self.span.lane(), stream, segments)?;
-        let own = self.lens.cut(room)?;
+        let ring = Ring::new(self.room.span()?.lane(), stream, segments)?;
+        let own = self.sizes[at].lens.cut(room)?;
         let lent = (self.first..)
             .zip(slots)
             .map(|(l, s)| self.maps(stream, hybrid, (l, s), room))
             .collect::<Result<_, _>>()?;
         Ok(Open { ring, own, lent })
+    }
+
+    /// Every view of the call's room outside [`Open`] let go, `batch`'s own
+    /// attention rows and tables back.
+    fn end_views(&mut self, batch: &mut Batch) {
+        self.host.parts.clear();
+        self.rows.close();
+        self.front.close();
+        batch.attn.close_rows();
+        batch.proj.close_group();
+    }
+
+    /// Whether slot `s` of layer `l`'s stacks holds its expert in the open call.
+    fn keeps(&self, l: usize, s: u32) -> bool {
+        match &self.room {
+            Room::Made(span) => span.keeps(l, s),
+            Room::Waiting(_) | Room::Gone => true,
+        }
     }
 
     /// The slots layer `l` lent with the experts the map says they hold,
@@ -778,7 +1028,7 @@ impl Bulk {
     fn lent(&self, hybrid: &Hybrid<HostRun>, l: usize) -> Vec<(u32, u32)> {
         let mut slots: Vec<(u32, u32)> = (0..self.n_expert as u32)
             .filter_map(|id| match hybrid.slots().slot(l, id) {
-                Some(Slot::Card(s)) if !self.span.keeps(l, s) => Some((s, id)),
+                Some(Slot::Card(s)) if !self.keeps(l, s) => Some((s, id)),
                 _ => None,
             })
             .collect();
@@ -804,7 +1054,7 @@ impl Bulk {
         };
         let kept: Vec<u32> = (0..self.n_expert as u32)
             .map(|id| match hybrid.slots().slot(l, id) {
-                Some(Slot::Card(s)) if self.span.keeps(l, s) => s,
+                Some(Slot::Card(s)) if self.keeps(l, s) => s,
                 _ => HOST,
             })
             .collect();
@@ -821,20 +1071,43 @@ impl Bulk {
         Ok(LentLayer { kept, copies })
     }
 
+    /// Ask the drive for the pages the host does not hold of what the pass copies
+    /// two layers from here, `l` being the next it runs: the lane comes to them a
+    /// layer's time from now. In front of the first layer, of the first two.
+    fn read_ahead(&mut self, hybrid: &Hybrid<HostRun>, l: usize) -> Result<(), GpuError> {
+        let from = if l == self.first { l } else { l + 1 };
+        let to = (l + 2).min(self.first + self.tails.len());
+        let layers = (from..to)
+            .map(|l| {
+                let copied = |id: &u32| match hybrid.slots().slot(l, *id) {
+                    Some(Slot::Card(s)) => !self.keeps(l, s),
+                    _ => true,
+                };
+                (l, (0..self.n_expert as u32).filter(copied).collect())
+            })
+            .collect::<Vec<_>>();
+        if !layers.is_empty() {
+            self.room.span()?.lane().read_ahead(layers);
+        }
+        Ok(())
+    }
+
     /// Queue layer `l`'s lent experts, whom the pass needs whatever its rows
     /// route to, as far as the ring has segments: the lane carries them while
     /// the layer before still runs, a pass's first layer's while its routes
     /// do. Only for a layer the pass has rows for: no other takes them off the
     /// ring.
-    fn ahead(&mut self, l: usize) -> Result<(), GpuError> {
+    fn ahead(&mut self, hybrid: &Hybrid<HostRun>, l: usize) -> Result<(), GpuError> {
+        self.read_ahead(hybrid, l)?;
         let Some(open) = self.open.as_mut() else {
             return Ok(());
         };
         let Some(lent) = open.lent.get(l - self.first) else {
             return Ok(());
         };
+        let lane = self.room.span()?.lane();
         for (ids, _) in lent.copies.iter().take(SEGMENTS) {
-            open.ring.push(self.span.lane(), l, ids)?;
+            open.ring.push(lane, l, ids)?;
         }
         Ok(())
     }
@@ -852,8 +1125,7 @@ impl Bulk {
         };
         own.trade(batch);
         self.images = own.images;
-        self.host.parts.clear();
-        self.rows.close();
+        self.end_views(batch);
         drop((ring, own.params, own.sets, own.spares, lent));
         self.fill(gpu, w)
     }
@@ -868,7 +1140,7 @@ impl Bulk {
     /// what it leaves (module doc).
     fn fill(&mut self, gpu: &Gpu, w: &Weights) -> Result<(), GpuError> {
         let t0 = Instant::now();
-        let passed = match &mut self.span {
+        let passed = match self.room.span()? {
             Span::Own { lane, .. } => lane.take_failure()?,
             Span::Lent(_) => {
                 let passed = self.way_back(gpu, w).map_err(|e| GpuError::Shape {
@@ -892,7 +1164,7 @@ impl Bulk {
     /// error that leaves some slot without its expert.
     fn way_back(&mut self, gpu: &Gpu, w: &Weights) -> Result<Option<GpuError>, GpuError> {
         let stream = gpu.stream();
-        let Span::Lent(h) = &mut self.span else {
+        let Span::Lent(h) = self.room.span()? else {
             return Ok(None);
         };
         let passed = h.lane.take_failure()?;
@@ -905,6 +1177,10 @@ impl Bulk {
         if std::mem::take(&mut self.fail_copies) {
             h.lane.fail_next_copy();
         }
+        // The pass read these pages, as many experts ago as the call streamed.
+        let ids = |s: &[(u32, u32)]| s.iter().map(|&(_, id)| id).collect();
+        h.lane
+            .read_ahead(filled.iter().map(|(l, s)| (*l, ids(s))).collect());
         h.give_back(stream)?;
         h.settle()?;
         // The copies are the host's bytes: the gates and ups back into the
@@ -947,7 +1223,7 @@ impl Bulk {
         let Bulk {
             open,
             source,
-            span,
+            room,
             shares,
             unpack,
             rows: k,
@@ -956,6 +1232,7 @@ impl Bulk {
             tails,
             ..
         } = &mut *self;
+        let span = room.span()?;
         let Open { ring, lent, .. } = open.as_mut().ok_or(GpuError::State {
             what: BULK,
             missing: "the pass's room (Bulk::open)",
@@ -1006,7 +1283,7 @@ impl Bulk {
         })?;
         share.keep_last(PICK_ROWS, &mut tails[at]);
         if next {
-            self.ahead(l + 1)?;
+            self.ahead(hybrid, l + 1)?;
         }
         Ok(hosted)
     }
@@ -1204,72 +1481,193 @@ impl Aside {
 }
 
 impl Body {
-    /// Make the bulk pass's lane and span when the load's lever asks for them
-    /// and none are held. Refused by name where the card's free bytes, or the
-    /// experts' slots in `w`, do not hold them. Load-time only
-    /// ([`prepare_prefill`]).
+    /// Make the bulk pass when none is held. A lever that names it runs it or is
+    /// refused by name here; an unset one that cannot run it, on this load or
+    /// with the slots the card has, leaves the load without one, the reason in
+    /// its report ([`Body::bulk_line`]). Load-time only ([`prepare_prefill`]).
     pub(super) fn make_bulk_once(&mut self, gpu: &Gpu, w: &Weights) -> Result<(), GpuError> {
-        if self.levers.bulk == 0 || self.bulk.is_some() {
+        let lever = self.levers.bulk;
+        if lever.rows() == 0 || self.bulk.is_some() || self.bulk_off.is_some() {
             return Ok(());
         }
-        if let Some(floor) = self.kv_floor
-            && self.levers.residency != Residency::Off
-        {
-            return Err(GpuError::Shape {
-                what: BULK,
-                detail: format!(
-                    "a load whose experts are spread at a K/V floor of {floor} positions: a K/V \
-                     that grows past it takes pages of the experts' stacks, which the pass's \
-                     loan would keep (BLOOMERY_KV_FLOOR=off plans at the whole context)"
-                ),
-            });
+        if self.levers.bulk_rows() == 0 {
+            let why = "the residency is off, so no expert's slot can be lent for a call; set \
+                       BLOOMERY_RESIDENCY, or name the rows and the load keeps their room";
+            self.bulk_off = Some((why.to_string(), true));
+            return Ok(());
         }
-        let free = gpu.alloc_room()?;
-        let bulk = Bulk::new(gpu, w, self).map_err(|e| GpuError::Shape {
-            what: BULK,
-            detail: format!(
-                "the bulk pass's room beside {free} free bytes on the card (a smaller pass, or a \
-                 larger BLOOMERY_CARD_MARGIN): {e}"
-            ),
-        })?;
-        self.hybrid
-            .host_mut()
-            .widen_union(CHUNK_ROWS.min(bulk.lens.sets * T_MAX), SHARE_SLOTS)?;
-        self.bulk = Some(Box::new(bulk));
+        let (ctx, asks) = (
+            self.positions(),
+            least(lever, self.levers.bulk_from).min(lever.rows()),
+        );
+        if ctx < asks {
+            let why = format!("the load's {ctx} positions hold no prompt of {asks} ids");
+            self.bulk_off = Some((why, true));
+            return Ok(());
+        }
+        let made = Bulk::new(gpu, w, self).and_then(|mut b| {
+            let most = bulk_most(lever.rows(), ctx);
+            let at = b.sizes.partition_point(|s| s.rows < most);
+            self.bulk_counted(&b, at)?;
+            if lever.named() > 0 {
+                self.bulk_host(gpu, &mut b, (at, 0))?;
+            }
+            Ok(b)
+        });
+        match made {
+            Ok(b) => self.bulk = Some(Box::new(b)),
+            Err(e) if lever.named() > 0 => {
+                let free = gpu.alloc_room()?;
+                return Err(GpuError::Shape {
+                    what: BULK,
+                    detail: format!(
+                        "the bulk pass's room beside {free} free bytes on the card (a smaller \
+                         pass, or a larger BLOOMERY_CARD_MARGIN): {e}"
+                    ),
+                });
+            }
+            Err(e) => self.bulk_off = Some((e.to_string(), true)),
+        }
         Ok(())
     }
 
-    /// The pass's room cut for a call of `n` ids, and whether one is open:
-    /// none without the lever, for a call with `media`, for one its groups end
-    /// first ([`LEAST`]), or where a feature tap came after the pass's room was
-    /// sized; each such call is counted ([`LoanStats`]).
+    /// Whether the plan counts the host's half of `b`'s passes of size `at`;
+    /// every size on a load without a plan.
+    fn bulk_counted(&self, b: &Bulk, at: usize) -> Result<(), GpuError> {
+        let (host, rows) = (b.sizes[at].host, b.sizes[at].rows);
+        match self.plan_prompt {
+            Some(counted) if counted < host => Err(GpuError::Shape {
+                what: BULK,
+                detail: format!(
+                    "a pass of {rows} positions makes {host} bytes of host memory, and the plan \
+                     counts {counted}: the host's room holds no more"
+                ),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// The host's half of `b`'s passes of size `at` made for a call that ends at
+    /// position `through`, once the plan's host experts it displaces have
+    /// yielded: the pinned memory, and the union's scratch as wide as a chunk.
+    /// Nothing where a call of that size or a larger one ran before.
+    fn bulk_host(
+        &mut self,
+        gpu: &Gpu,
+        b: &mut Bulk,
+        (at, through): (usize, usize),
+    ) -> Result<(), GpuError> {
+        let counted = b.sizes[at].host;
+        let asks = counted.saturating_sub(b.host_made);
+        if asks == 0 {
+            return Ok(());
+        }
+        self.bulk_counted(b, at)?;
+        make_beside(self, (asks, through), || b.ready(gpu, at))?;
+        b.host_made = counted;
+        let cols = bulk_chunks(b.sizes[at].rows).0;
+        self.hybrid.host_mut().widen_union(cols, SHARE_SLOTS)?;
+        let made = b.pinned_bytes() + self.hybrid.host_mut().union_bytes();
+        if made as u64 > counted {
+            return Err(GpuError::Shape {
+                what: BULK,
+                detail: format!(
+                    "the pass made {made} bytes of host memory, past the {counted} its plan counts"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// The host bytes the bulk pass holds and those the plan counts for it;
+    /// `None` without the pass.
+    #[must_use]
+    pub fn bulk_host_bytes(&mut self) -> Option<(u64, Option<u64>)> {
+        let b = self.bulk.as_deref()?;
+        let made = match b.host_made {
+            0 => 0,
+            _ => (b.pinned_bytes() + self.hybrid.host_mut().union_bytes()) as u64,
+        };
+        Some((made, self.plan_prompt))
+    }
+
+    /// The next call makes the pass's host half as a load's first does, against a
+    /// plan that counts none of it: for a gate, which finds that call run in groups.
+    pub fn count_no_bulk_host(&mut self) {
+        self.plan_prompt = Some(0);
+        if let Some(b) = self.bulk.as_deref_mut() {
+            b.host_made = 0;
+        }
+    }
+
+    /// The pass's room cut for a call of `n` ids that ends at position
+    /// `through`, and whether one is open:
+    /// none without the pass, for a call with `media`, for one its groups end
+    /// first ([`least`]), where a feature tap came after the pass's room was
+    /// sized, or where the experts' slots a grown K/V left hold no pass; each
+    /// such call is counted ([`LoanStats`]). A call larger than every one before
+    /// makes the host memory it needs ([`Body::bulk_host`]); where that, or the
+    /// mapping of the room, fails, the load goes on without the pass ([`Body::take_bulk_refusal`]).
     pub(super) fn bulk_open(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
-        n: usize,
+        (n, through): (usize, usize),
         media: bool,
     ) -> Result<bool, GpuError> {
-        let (Some(k), Some(batch)) = (self.bulk.as_deref_mut(), self.batch.as_deref_mut()) else {
+        let width = self.tap_width();
+        let Some(mut k) = self.bulk.take() else {
             return Ok(false);
         };
-        let width = self.tap.as_ref().map_or(0, FeatureTap::width);
         let groups = &mut k.loans;
         let why = if media {
             Some(&mut groups.media)
-        } else if n < LEAST.min(self.levers.bulk) {
+        } else if !asked(&self.levers, n) {
             Some(&mut groups.short)
-        } else if k.lens.tap != width {
+        } else if k.sizes[0].lens.tap != width {
             Some(&mut groups.tapped)
         } else {
             None
         };
         if let Some(calls) = why {
             *calls += 1;
+            self.bulk = Some(k);
             return Ok(false);
         }
-        k.open(gpu, w, &self.hybrid, batch)?;
-        Ok(true)
+        let ready = k.fit(gpu, &self.hybrid, n).and_then(|size| {
+            if let Some((at, _)) = size {
+                self.bulk_host(gpu, &mut k, (at, through))?;
+            }
+            Ok(size)
+        });
+        let (at, less) = match ready {
+            Ok(Some(size)) => size,
+            Ok(None) => {
+                k.loans.crowded += 1;
+                self.bulk = Some(k);
+                return Ok(false);
+            }
+            // No slot is lent yet, so nothing is owed: the call runs in the
+            // default groups, as every later one.
+            Err(e) => {
+                self.bulk_off = Some((e.to_string(), false));
+                drop(k);
+                if let Some(book) = self.host_grow.as_mut() {
+                    book.beside_gone();
+                }
+                return Ok(false);
+            }
+        };
+        k.loans.narrow += u64::from(less);
+        let opened = match self.batch.as_deref_mut() {
+            Some(batch) => k.open(gpu, w, &self.hybrid, batch, at),
+            None => Err(GpuError::State {
+                what: BULK,
+                missing: "the prompt batch's buffers",
+            }),
+        };
+        self.bulk = Some(k);
+        opened.map(|()| true)
     }
 
     /// The end of a call in bulk: its room given back, then for a call `kept`
@@ -1293,7 +1691,7 @@ impl Body {
         if !(kept && self.levers.hoststream && self.hybrid.call_begin(stream, PICK)?) {
             return Ok(());
         }
-        let mut picked: Result<u64, GpuError> = Ok(0);
+        let mut picked: Result<[u64; 2], GpuError> = Ok([0; 2]);
         for (l, tail) in (k.first..).zip(&k.tails) {
             if self.ffn.bulk_resident(l)? == 0 || tail.is_empty() {
                 continue;
@@ -1302,14 +1700,16 @@ impl Body {
             for &id in tail {
                 counts[id as usize] += 1;
             }
-            picked = picked.and_then(|n| {
-                let pick = self.hybrid.call_pick(stream, l, &counts, usize::MAX)?;
+            picked = picked.and_then(|[n, unread]| {
+                let pick = self.hybrid.call_pick_after(stream, l, &counts)?;
                 self.hybrid.call_reader(l, stream)?;
-                Ok(n + pick.admitted as u64)
+                Ok([n + pick.admitted as u64, unread + pick.unread as u64])
             });
         }
         self.hybrid.call_end(stream, picked.is_ok())?;
-        k.loans.picked += picked?;
+        let [picked, unread] = picked?;
+        k.loans.picked += picked;
+        k.loans.unread += unread;
         k.loans.pick_us += micros(t0);
         Ok(())
     }
@@ -1323,7 +1723,7 @@ impl Body {
         ran: Result<T, GpuError>,
     ) -> Result<T, GpuError> {
         match self.bulk.as_deref_mut().filter(|k| k.is_open()) {
-            Some(k) => k.span.lane().end_pass(gpu, ran),
+            Some(k) => k.room.span()?.lane().end_pass(gpu, ran),
             None => ran,
         }
     }
@@ -1331,20 +1731,23 @@ impl Body {
     /// The bulk pass's copies of the first layer from `from` on that has some
     /// all fail, once the caller releases them: for a gate, which does behind
     /// the layer's last copy ([`BulkLane::hold_failures`]). `None` where the
-    /// load holds no pass.
+    /// load holds no pass, or none has run one under an unset lever.
     pub fn hold_bulk_failures(&mut self, from: usize) -> Option<Arc<HeldFailure>> {
-        let b = self.bulk.as_deref_mut()?;
-        Some(b.span.lane().hold_failures(from))
+        Some(self.bulk_lane()?.hold_failures(from))
+    }
+
+    fn bulk_lane(&mut self) -> Option<&mut BulkLane> {
+        Some(self.bulk.as_deref_mut()?.room.span().ok()?.lane())
     }
 
     /// The next expert the bulk pass's lane stages counts as failed, the next
     /// call's first copy: for a gate, which finds that call's error and the next
-    /// call whole. Whether the load holds a pass.
+    /// call whole. Whether the load holds a pass, one run under an unset lever.
     pub fn fail_next_bulk_copy(&mut self) -> bool {
-        let Some(b) = self.bulk.as_deref_mut() else {
+        let Some(lane) = self.bulk_lane() else {
             return false;
         };
-        b.span.lane().fail_next_copy();
+        lane.fail_next_copy();
         true
     }
 
@@ -1352,7 +1755,7 @@ impl Body {
     /// then finds every step refused. Whether a pass is there whose slots are
     /// lent.
     pub fn fail_next_give_back(&mut self) -> bool {
-        let lent = |b: &&mut Bulk| matches!(b.span, Span::Lent(_));
+        let lent = |b: &&mut Bulk| b.room.loan().is_some();
         let Some(b) = self.bulk.as_deref_mut().filter(lent) else {
             return false;
         };
@@ -1373,30 +1776,70 @@ impl Body {
         true
     }
 
-    /// The bulk pass this load holds, for its load report; `None` without the
-    /// lever.
-    #[must_use]
-    pub fn bulk_line(&self) -> Option<String> {
-        let b = self.bulk.as_deref()?;
-        let rows = self.levers.bulk;
-        let room = match b.span {
-            Span::Own { .. } => "kept by the load",
-            Span::Lent(_) => "lent by the experts' slots for a call",
+    /// The bulk pass this load holds or why it holds none, for its load report;
+    /// `None` before the prompt batch's buffers are made.
+    pub fn bulk_line(&self) -> Result<Option<String>, GpuError> {
+        const LINE: &str = "bulk prompt pass:";
+        let lever = match self.levers.bulk {
+            PrefillBulk::Unset => format!("{BULK} unset"),
+            PrefillBulk::Off => format!("{BULK}=off"),
+            PrefillBulk::Rows(n) => format!("{BULK}={n}"),
         };
-        Some(format!(
-            "bulk prompt pass: {rows} rows a pass for a text call of {} ids or more, {} B {room}",
-            LEAST.min(rows),
-            b.need
-        ))
+        if let Some((why, _)) = &self.bulk_off {
+            return Ok(Some(format!("{LINE} off ({lever}: {why})")));
+        }
+        let Some(b) = self.bulk.as_deref() else {
+            return Ok(self
+                .batch
+                .is_some()
+                .then(|| format!("{LINE} off ({lever})")));
+        };
+        let (top, host) = b.sizes.last().map_or((0, 0), |s| (s.rows, s.host));
+        let (rows, need) = b.now(&self.hybrid)?.map_or((0, 0), |s| (s.rows, s.need));
+        let room = match b.room.loan() {
+            None => "kept by the load".to_string(),
+            Some(_) => {
+                format!("lent by the experts' slots for a call, {rows} rows and {need} B of it now")
+            }
+        };
+        Ok(Some(format!(
+            "{LINE} up to {top} rows a pass for a text prompt of {} ids or more ({lever}), its room \
+             {room}; {host} B of host memory beside it at that size, {}",
+            least(self.levers.bulk, self.levers.bulk_from).min(top),
+            match b.host_made {
+                0 => "made at the first call that needs it",
+                _ => "made",
+            }
+        )))
+    }
+
+    /// The most positions a pass could hold now, by the slots the experts hold;
+    /// `None` where they lend no pass its room, or the load runs none.
+    pub fn bulk_rows_now(&self) -> Result<Option<usize>, GpuError> {
+        let Some(b) = self.bulk.as_deref() else {
+            return Ok(None);
+        };
+        Ok(b.now(&self.hybrid)?.map(|s| s.rows))
+    }
+
+    /// Why a load that had a bulk pass runs without one from its last call on,
+    /// once: its host half or its room could not be made. `None` else.
+    pub fn take_bulk_refusal(&mut self) -> Option<String> {
+        match &mut self.bulk_off {
+            Some((why, seen)) if !*seen => {
+                *seen = true;
+                Some(why.clone())
+            }
+            _ => None,
+        }
     }
 
     /// What the bulk passes since the last call copied and split; `None`
-    /// without the lever.
+    /// without the pass.
     pub fn take_bulk_stats(&mut self) -> Option<BulkReport> {
         self.bulk.as_deref_mut().map(|b| {
             let [even, odd] = b.shares.each_mut().map(BulkShare::take_stats);
-            BulkReport {
-                lane: b.span.lane().take_stats(),
+            let mut out = BulkReport {
                 loans: std::mem::take(&mut b.loans),
                 share: ShareStats {
                     layers: even.layers + odd.layers,
@@ -1412,7 +1855,18 @@ impl Body {
                 },
                 layers: b.layers,
                 device_bytes: b.device_bytes(),
+                ..BulkReport::default()
+            };
+            let maps = match &mut b.room {
+                Room::Waiting(loan) => loan.take_maps(),
+                Room::Made(Span::Lent(h)) => h.loan.take_maps(),
+                Room::Made(Span::Own { .. }) | Room::Gone => (0, 0),
+            };
+            (out.loans.maps, out.loans.map_us) = maps;
+            if let Room::Made(span) = &mut b.room {
+                out.lane = span.lane().take_stats();
             }
+            out
         })
     }
 }
@@ -1433,43 +1887,97 @@ pub struct BulkReport {
 /// What the calls' loans of the experts' slots did.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoanStats {
-    /// Calls in bulk, and the passes they ran.
+    /// Calls in bulk, the passes they ran, and the positions a pass of the last
+    /// held at most.
     pub calls: u64,
     pub passes: u64,
+    pub rows: u64,
+    /// Of the calls, those whose passes held fewer positions than the call and
+    /// the lever ask for: the slots left lent no more.
+    pub narrow: u64,
     /// Slots lent with an expert to bring back, over the calls, and those of
     /// them a residency flip was still landing in, which the slot map does not
     /// name.
     pub lent: u64,
     pub landing: u64,
-    /// Calls that ran in the default groups beside the set lever: too few ids
-    /// for a pass, media, a feature tap the room was not sized for.
+    /// Calls that ran in the default groups: too few ids for a pass, media, a
+    /// feature tap the room was not sized for, too few slots left to lend the
+    /// least pass its room.
     pub short: u64,
     pub media: u64,
     pub tapped: u64,
+    pub crowded: u64,
+    /// Times the slots were mapped for a call's room, and how long they took:
+    /// the first call's, and the first behind a K/V that took slots or gave them
+    /// back.
+    pub maps: u64,
+    pub map_us: u64,
+    /// The pinned memory's making: nearly nothing but for a load's own lever, or
+    /// the first call and the first of a larger size under an unset one.
+    pub ready_us: u64,
     /// Until every lent slot held its expert again.
     pub fill_us: u64,
-    /// Experts the picks after the calls admitted, and their time.
+    /// Experts the picks after the calls admitted, how many of those they
+    /// replaced the host set does not hold resident, and their time.
     pub picked: u64,
+    pub unread: u64,
     pub pick_us: u64,
 }
 
-/// The prompt calls and how each ran.
+/// Under this a call found its pinned memory made ([`LoanStats::ready_us`]).
+const READY_US: u64 = 1000;
+
+/// The prompt calls and how each ran: what did not happen is left out.
 impl std::fmt::Display for LoanStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} calls in bulk ({} passes, {} slots lent, a residency flip landing in {} of them, {} \
-             experts picked after); in the default groups {} under {LEAST} ids, {} with media, {} \
-             with a feature tap set after the load",
-            self.calls,
-            self.passes,
-            self.lent,
-            self.landing,
-            self.picked,
-            self.short,
-            self.media,
-            self.tapped
-        )
+        let mut parts = Vec::new();
+        if self.calls > 0 {
+            parts.push(format!(
+                "{} calls in bulk ({} passes of up to {} rows, {} slots lent, a residency flip \
+                 landing in {} of them, {} experts picked after, {} of those they replaced \
+                 read from the file if used)",
+                self.calls,
+                self.passes,
+                self.rows,
+                self.lent,
+                self.landing,
+                self.picked,
+                self.unread
+            ));
+        }
+        for (n, what) in [
+            (
+                self.narrow,
+                "of them in fewer rows than asked, the slots left hold no more",
+            ),
+            (self.short, "in the default groups, too few ids"),
+            (self.media, "in the default groups, with media"),
+            (
+                self.tapped,
+                "in the default groups, a feature tap set after the load",
+            ),
+            (
+                self.crowded,
+                "in the default groups, too few card experts left to lend a pass its room",
+            ),
+        ] {
+            if n > 0 {
+                parts.push(format!("{n} {what}"));
+            }
+        }
+        if self.maps > 0 {
+            parts.push(format!(
+                "room mapped {} times in {} us",
+                self.maps, self.map_us
+            ));
+        }
+        if self.ready_us > READY_US {
+            parts.push(format!("pinned host memory made in {} us", self.ready_us));
+        }
+        if parts.is_empty() {
+            return f.write_str("no prompt call");
+        }
+        f.write_str(&parts.join("; "))
     }
 }
 
@@ -1558,7 +2066,7 @@ impl<'a> GroupCx<'a> {
         };
         let mut now = plan(self, members, 0);
         if now.iter().any(|c| c.rows > 0) {
-            k.ahead(k.first)?;
+            k.ahead(held(&mut self.hybrid)?, k.first)?;
         }
         let mut routed = Vec::with_capacity(members.len());
         {
@@ -1868,7 +2376,57 @@ impl<'a> GroupCx<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Chunk, chunks};
+    use super::{BULK_FROM, Chunk, PrefillBulk, chunks, least, long, size_of_call, sizes};
+
+    /// A prompt of exactly the fewest ids runs in bulk though its call carries
+    /// one fewer, one id more does too, and one id less does not: unset, named,
+    /// and under rows below the fewest.
+    #[test]
+    fn the_floor_counts_the_id_a_prompts_call_leaves_to_the_step() {
+        let named = PrefillBulk::Rows(16_384);
+        for (lever, rows, prompt) in [
+            (PrefillBulk::Unset, 16_384, 8192),
+            (named, 16_384, 2048),
+            (PrefillBulk::Rows(1024), 1024, 1024),
+        ] {
+            for (ids, bulk) in [(prompt - 1, false), (prompt, true), (prompt + 1, true)] {
+                assert_eq!(
+                    long(least(lever, BULK_FROM), rows, ids - 1),
+                    bulk,
+                    "a prompt of {ids} ids"
+                );
+            }
+        }
+    }
+
+    /// A lever's sizes are whole batches, the lever's own whatever it is and
+    /// halves of it down to the least the lever's passes hold.
+    #[test]
+    fn a_levers_sizes_halve_down_to_the_least() {
+        let named = least(PrefillBulk::Rows(16_384), BULK_FROM);
+        assert_eq!(sizes(16_384, named), [2048, 4096, 8192, 16_384]);
+        assert_eq!(sizes(5120, named), [2560, 5120]);
+        assert_eq!(sizes(2048, named), [2048]);
+        assert_eq!(sizes(1024, named), [1024]);
+        let unset = least(PrefillBulk::Unset, BULK_FROM);
+        assert_eq!(sizes(16_384, unset), [8192, 16_384]);
+    }
+
+    /// A call takes the least size that holds it, the largest for more ids; with
+    /// less room the most it holds, said so; with none, no pass.
+    #[test]
+    fn a_calls_size_is_what_its_ids_ask_and_the_room_holds() {
+        let sizes = [(2048, 20), (4096, 30), (8192, 50)];
+        let of = |n, holds| size_of_call(&sizes, n, holds);
+        assert_eq!(of(2048, 90), Some((0, false)));
+        assert_eq!(of(2049, 90), Some((1, false)));
+        assert_eq!(of(40_000, 50), Some((2, false)));
+        assert_eq!(of(40_000, 49), Some((1, true)));
+        assert_eq!(of(2048, 20), Some((0, false)));
+        assert_eq!(of(8192, 20), Some((0, true)));
+        assert_eq!(of(8192, 19), None);
+        assert_eq!(size_of_call(&[], 8192, 90), None);
+    }
 
     /// A pass's chunks are whole batches in order, never over the cap: eight
     /// full batches a chunk, the CED triangle's partial first block and the

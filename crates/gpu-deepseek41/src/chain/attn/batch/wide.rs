@@ -33,6 +33,7 @@ use model::arch::deepseek41::batch::BulkFront;
 use super::*;
 use bloomery_gpu::TensorWindow;
 use bloomery_gpu::elem::{EmbedSb, Q3kRows};
+use bloomery_gpu::host::bulk::Rooms;
 
 /// One projection's rows in a K-quant row stream: the type, the stream, the
 /// byte its first row is at and the rows.
@@ -127,13 +128,14 @@ impl<'w> WideWeights<'w> {
     }
 }
 
-/// The buffers of the wide projections over up to a batch's tokens
-/// ([`BulkFront`]), made at load beside the prompt batch.
+/// The wide projections over up to a batch's tokens ([`BulkFront`]): what a load
+/// keeps beside the prompt batch, and in a call their rows
+/// ([`WideProj::open`]).
 pub struct WideProj {
+    front: BulkFront,
     gemm: GemmKernels,
-    tokens: usize,
-    /// Output groups of a token.
-    groups: usize,
+    /// The 32-value GEMM of the engram step, where the model has a site.
+    g32: Option<Gemm32Kernels>,
     /// The one-expert table, and wo_a's: slot `t·groups + g` on expert `g`.
     /// Beside each, the tokens it was last filled for.
     dense: GemmRoute,
@@ -141,6 +143,12 @@ pub struct WideProj {
     heads: GemmRoute,
     heads_n: usize,
     heads_ids: DeviceBuffer<u32>,
+    rows: Option<WideRows>,
+}
+
+/// A call's rows of the wide projections: views of its room, every one written
+/// before it is read.
+pub(super) struct WideRows {
     normed: DeviceBuffer<f32>,
     normed_act: GemmAct,
     q_a: DeviceBuffer<f32>,
@@ -152,79 +160,82 @@ pub struct WideProj {
     y_act: GemmAct,
     wo_a: DeviceBuffer<f32>,
     wo_a_act: GemmAct,
-    /// The engram step's, where the model has a site: the 32-value GEMM, the
-    /// gathered rows' q8 form and the gates. Its other buffers are the
-    /// projections', which no step holds across the engram's.
-    engram: Option<(Gemm32Kernels, GemmAct32, DeviceBuffer<f32>)>,
+    /// The engram step's, where the model has a site: the gathered rows' q8
+    /// form and the gates. Its other buffers are the projections', which no
+    /// step holds across the engram's.
+    engram: Option<(GemmAct32, DeviceBuffer<f32>)>,
 }
 
+const NO_ROWS: GpuError = GpuError::State {
+    what: WHAT_BATCH,
+    missing: "the wide projections' rows (WideProj::open)",
+};
+
 impl WideProj {
-    /// The buffers `front` sizes, on `gpu`. Load-time only.
+    /// The tables `front` sizes, on `gpu`. Load-time only.
     pub fn new(gpu: &Gpu, front: &BulkFront) -> Result<WideProj, GpuError> {
         let stream = gpu.stream();
         let (t, g) = (front.tokens, front.groups);
-        let zeroed = |k: usize| DeviceBuffer::<f32>::zeroed(stream, t * k);
         let ids: Vec<u32> = (0..t)
             .flat_map(|_| 0..u32::try_from(g).unwrap_or(u32::MAX))
             .collect();
         Ok(WideProj {
+            front: *front,
             gemm: GemmKernels::load(gpu.context())?,
-            tokens: t,
-            groups: g,
+            g32: (front.engram > 0)
+                .then(|| Gemm32Kernels::load(gpu.context()))
+                .transpose()?,
             dense: GemmRoute::new(stream, t, 1)?,
             dense_n: 0,
             heads: GemmRoute::new(stream, t * g, g)?,
             heads_n: 0,
             heads_ids: DeviceBuffer::from_host(stream, &ids)?,
-            normed: zeroed(front.n_embd)?,
-            normed_act: GemmAct::new(stream, t, front.n_embd)?,
-            q_a: zeroed(front.q_lora)?,
-            q_a_normed: zeroed(front.q_lora)?,
-            q_a_act: GemmAct::new(stream, t, front.q_lora)?,
-            kv: zeroed(front.latent)?,
-            q: zeroed(front.q_values())?,
-            y: zeroed(front.y_values())?,
-            y_act: GemmAct::new(stream, t * g, front.heads / g)?,
-            wo_a: zeroed(front.wo_a_values())?,
-            wo_a_act: GemmAct::new(stream, t, g * front.o_lora)?,
-            engram: (front.engram > 0)
-                .then(|| {
-                    Ok::<_, GpuError>((
-                        Gemm32Kernels::load(gpu.context())?,
-                        GemmAct32::new(stream, t, front.engram)?,
-                        zeroed(front.streams)?,
-                    ))
-                })
-                .transpose()?,
+            rows: None,
         })
     }
 
-    /// Device bytes of the buffers.
+    /// Cut a call's rows from `room`, the call's until [`WideProj::close`].
+    pub fn open(&mut self, room: &mut Rooms) -> Result<(), GpuError> {
+        let front = &self.front;
+        let (t, g) = (front.tokens, front.groups);
+        self.rows = Some(WideRows {
+            normed: room.take(t * front.n_embd)?,
+            q_a: room.take(t * front.q_lora)?,
+            q_a_normed: room.take(t * front.q_lora)?,
+            kv: room.take(t * front.latent)?,
+            q: room.take(t * front.q_values())?,
+            y: room.take(t * front.y_values())?,
+            wo_a: room.take(t * front.wo_a_values())?,
+            normed_act: GemmAct::cut(room, t, front.n_embd)?,
+            q_a_act: GemmAct::cut(room, t, front.q_lora)?,
+            y_act: GemmAct::cut(room, t * g, front.heads / g)?,
+            wo_a_act: GemmAct::cut(room, t, g * front.o_lora)?,
+            engram: (front.engram > 0)
+                .then(|| {
+                    Ok::<_, GpuError>((
+                        GemmAct32::cut(room, t, front.engram)?,
+                        room.take(t * front.streams)?,
+                    ))
+                })
+                .transpose()?,
+        });
+        Ok(())
+    }
+
+    /// Let go of the rows. The room's next user follows every launch over
+    /// them.
+    pub fn close(&mut self) {
+        self.rows = None;
+    }
+
+    pub(super) fn held(&mut self) -> Result<&mut WideRows, GpuError> {
+        self.rows.as_mut().ok_or(NO_ROWS)
+    }
+
+    /// Device bytes the load keeps.
     #[must_use]
     pub fn device_bytes(&self) -> usize {
-        [
-            &self.normed,
-            &self.q_a,
-            &self.q_a_normed,
-            &self.kv,
-            &self.q,
-            &self.y,
-            &self.wo_a,
-        ]
-        .iter()
-        .map(|b| b.num_bytes())
-        .sum::<usize>()
-            + [&self.normed_act, &self.q_a_act, &self.y_act, &self.wo_a_act]
-                .iter()
-                .map(|a| a.bytes())
-                .sum::<usize>()
-            + self.dense.bytes()
-            + self.heads.bytes()
-            + self.heads_ids.num_bytes()
-            + self
-                .engram
-                .as_ref()
-                .map_or(0, |(_, act, gate)| act.bytes() + gate.num_bytes())
+        self.dense.bytes() + self.heads.bytes() + self.heads_ids.num_bytes()
     }
 
     /// The scratch of an engram step over `n` tokens, its table filled for
@@ -237,18 +248,21 @@ impl WideProj {
         fault: FaultSink,
     ) -> Result<(WideEngram<'_>, u64), GpuError> {
         let filled = self.fill_dense(stream, n, fault)?;
-        let (g32, act, gate) = self.engram.as_mut().ok_or(GpuError::State {
-            what: WHAT_BATCH,
-            missing: "the engram step's buffers: the model names no site",
-        })?;
+        let r = self.rows.as_mut().ok_or(NO_ROWS)?;
+        let (Some(g32), Some((act, gate))) = (self.g32.as_ref(), r.engram.as_mut()) else {
+            return Err(GpuError::State {
+                what: WHAT_BATCH,
+                missing: "the engram step's buffers: the model names no site",
+            });
+        };
         Ok((
             WideEngram {
                 g32,
                 route: &self.dense,
-                x: &mut self.wo_a,
+                x: &mut r.wo_a,
                 act,
-                kv: &mut self.q,
-                kn: &mut self.y,
+                kv: &mut r.q,
+                kn: &mut r.y,
                 gate,
             },
             u64::from(filled),
@@ -281,7 +295,7 @@ impl WideProj {
             ent.one(self.gemm.enqueue_route(
                 stream,
                 &self.heads_ids,
-                n * self.groups,
+                n * self.front.groups,
                 &mut self.heads,
                 cx.fault,
             ))?;
@@ -333,38 +347,42 @@ pub(super) fn pre(
 ) -> Result<(), GpuError> {
     let (d, t, gpu, stream) = (cx.d, cx.t, cx.gpu, cx.gpu.stream());
     let n = te.saturating_sub(ts);
-    if n == 0 || n > p.tokens {
+    if n == 0 || n > p.front.tokens {
         return Err(GpuError::Shape {
             what: WHAT_BATCH,
-            detail: format!("a block of {n} tokens in buffers of {}", p.tokens),
+            detail: format!("a block of {n} tokens in buffers of {}", p.front.tokens),
         });
     }
     p.fill(cx, n, ent)?;
+    let WideProj {
+        gemm, dense, rows, ..
+    } = p;
+    let r = rows.as_mut().ok_or(NO_ROWS)?;
     let x = span(WHAT_BATCH, fold_in, ts * d.n_embd, n * d.n_embd)?;
     ent.one(
         gpu.elem()
-            .enqueue_rms_norm(stream, &x, t.norm, d.eps, d.n_embd, n, &mut p.normed),
+            .enqueue_rms_norm(stream, &x, t.norm, d.eps, d.n_embd, n, &mut r.normed),
     )?;
-    ent.one(gpu.enqueue_quantize_gemm(&p.normed, n, &mut p.normed_act, cx.fault))?;
-    let by_token = (&p.dense, TOKEN);
-    let k = (&p.gemm, stream);
-    project(k, w.q_a, &p.normed_act, by_token, &mut p.q_a, ent)?;
-    project(k, w.kv, &p.normed_act, by_token, &mut p.kv, ent)?;
+    ent.one(gpu.enqueue_quantize_gemm(&r.normed, n, &mut r.normed_act, cx.fault))?;
+    let by_token = (&*dense, TOKEN);
+    let k = (&*gemm, stream);
+    project(k, w.q_a, &r.normed_act, by_token, &mut r.q_a, ent)?;
+    project(k, w.kv, &r.normed_act, by_token, &mut r.kv, ent)?;
     ent.one(gpu.elem().enqueue_rms_norm(
         stream,
-        &p.q_a,
+        &r.q_a,
         t.q_a_norm,
         d.eps,
         d.q_lora_rank,
         n,
-        &mut p.q_a_normed,
+        &mut r.q_a_normed,
     ))?;
-    ent.one(gpu.enqueue_quantize_gemm(&p.q_a_normed, n, &mut p.q_a_act, cx.fault))?;
-    project(k, w.q_b, &p.q_a_act, by_token, &mut p.q, ent)?;
+    ent.one(gpu.enqueue_quantize_gemm(&r.q_a_normed, n, &mut r.q_a_act, cx.fault))?;
+    project(k, w.q_b, &r.q_a_act, by_token, &mut r.q, ent)?;
     let table = batch_table(&b.tables, b.table_dims(), cx.set, cx.lp.tables.0, ts..te)?;
     ent.one(
         cx.k.rope
-            .enqueue_rope_tail(stream, &mut p.q, &table, heads(d, n)),
+            .enqueue_rope_tail(stream, &mut r.q, &table, heads(d, n)),
     )
 }
 
@@ -382,6 +400,7 @@ pub(super) fn side(
     ent: &mut Entries<'_>,
 ) -> Result<(), GpuError> {
     let (d, t) = (cx.d, cx.t);
+    let p = p.rows.as_ref().ok_or(NO_ROWS)?;
     let (ts, te) = (cx.token(sb.start), cx.token(sb.end));
     let (o, n) = (ts - t0, te - ts);
     let groups = cx.groups(sb)?;
@@ -464,23 +483,32 @@ pub(super) fn post(
 ) -> Result<(), GpuError> {
     let (d, gpu, stream) = (cx.d, cx.gpu, cx.gpu.stream());
     let n = te - ts;
+    let WideProj {
+        front,
+        gemm,
+        dense,
+        heads: by_group,
+        rows,
+        ..
+    } = p;
+    let r = rows.as_mut().ok_or(NO_ROWS)?;
     let table = batch_table(&b.tables, b.table_dims(), cx.set, cx.lp.tables.1, ts..te)?;
     ent.one(
         cx.k.rope
-            .enqueue_rope_tail(stream, &mut p.y, &table, heads(d, n)),
+            .enqueue_rope_tail(stream, &mut r.y, &table, heads(d, n)),
     )?;
     drop(table);
-    ent.one(gpu.enqueue_quantize_gemm(&p.y, n * p.groups, &mut p.y_act, cx.fault))?;
-    let k = (&p.gemm, stream);
+    ent.one(gpu.enqueue_quantize_gemm(&r.y, n * front.groups, &mut r.y_act, cx.fault))?;
+    let k = (&*gemm, stream);
     project(
         k,
         w.out_a,
-        &p.y_act,
-        (&p.heads, GemmInput::PerSlot),
-        &mut p.wo_a,
+        &r.y_act,
+        (&*by_group, GemmInput::PerSlot),
+        &mut r.wo_a,
         ent,
     )?;
-    ent.one(gpu.enqueue_quantize_gemm(&p.wo_a, n, &mut p.wo_a_act, cx.fault))?;
+    ent.one(gpu.enqueue_quantize_gemm(&r.wo_a, n, &mut r.wo_a_act, cx.fault))?;
     let mut out = span_mut(WHAT_BATCH, &mut b.out, ts * d.n_embd, n * d.n_embd)?;
-    project(k, w.out_b, &p.wo_a_act, (&p.dense, TOKEN), &mut out, ent)
+    project(k, w.out_b, &r.wo_a_act, (&*dense, TOKEN), &mut out, ent)
 }

@@ -143,23 +143,23 @@ struct PassRows {
     /// chunk of up to [`WIDE`] tokens in each of its [`HOST_SUMS`] parts
     /// ([`FfnBulk::host_sums`]).
     down: DeviceBuffer<f32>,
+    /// A batch's HC_PRE as one grouped launch, and its scaled mixes.
+    hc: HcPreScratch,
+    mixes: DeviceBuffer<f32>,
 }
 
 /// A bulk pass's runs: what a load keeps for them, and in a prompt call the
 /// pass's rows ([`FfnBulk::open`]).
 pub struct FfnBulk {
     module: bulk_kernels::LoadedModule,
-    /// Tokens the pass's rows hold.
+    /// Tokens the open call's rows hold; 0 between calls.
     rows: usize,
     n_embd: usize,
     ff: usize,
     room: Option<PassRows>,
     routes: RouteSet,
-    /// A batch's HC_PRE as one grouped launch, its scaled mixes, and the
-    /// shared expert's one-expert table with the tokens it was last filled
-    /// for.
-    hc: HcPreScratch,
-    mixes: DeviceBuffer<f32>,
+    /// The shared expert's one-expert table with the tokens it was last
+    /// filled for.
     dense: GemmRoute,
     dense_n: usize,
 }
@@ -180,22 +180,25 @@ impl FfnBulk {
         let module = unsafe { bloomery_gpu::shared_module!(bulk_kernels, ctx)? };
         Ok(FfnBulk {
             module,
-            rows,
+            rows: 0,
             n_embd,
             ff,
             room: None,
             routes: RouteSet::new(stream, WIDE.min(rows) * N_USED, counts)?,
-            hc: HcPreScratch::with_groups(stream, HC_STREAMS * n_embd, CHUNKS_MAX)?,
-            mixes: DeviceBuffer::zeroed(stream, HC_MIX * T_MAX)?,
             dense: GemmRoute::new(stream, T_MAX, 1)?,
             dense_n: 0,
         })
     }
 
-    /// Cut the pass's rows and its runs' scratch from `room`, the call's
-    /// until [`FfnBulk::close`].
-    pub fn open(&mut self, room: &mut Rooms) -> Result<(), GpuError> {
-        let (rows, n) = (self.rows, self.n_embd);
+    /// Cut the rows of a pass of up to `rows` tokens, at most the load's, and
+    /// its runs' scratch from `room`, the call's until [`FfnBulk::close`].
+    pub fn open(
+        &mut self,
+        stream: &CudaStream,
+        room: &mut Rooms,
+        rows: usize,
+    ) -> Result<(), GpuError> {
+        let n = self.n_embd;
         let wide = WIDE.min(rows);
         let slots = wide * N_USED;
         self.room = Some(PassRows {
@@ -206,7 +209,10 @@ impl FfnBulk {
             sel: room.take(slots)?,
             gemm: GemmScratch::cut(room, (wide, n, self.ff))?,
             down: room.take(slots * n)?,
+            hc: HcPreScratch::cut(room, stream, HC_STREAMS * n, CHUNKS_MAX)?,
+            mixes: room.take(HC_MIX * T_MAX)?,
         });
+        self.rows = rows;
         Ok(())
     }
 
@@ -214,6 +220,7 @@ impl FfnBulk {
     /// them.
     pub fn close(&mut self) {
         self.room = None;
+        self.rows = 0;
     }
 
     fn held(&self) -> Result<&PassRows, GpuError> {
@@ -223,7 +230,7 @@ impl FfnBulk {
     /// Device bytes the load keeps for the runs.
     #[must_use]
     pub fn device_bytes(&self) -> usize {
-        self.routes.bytes() + self.hc.bytes() + self.mixes.num_bytes() + self.dense.bytes()
+        self.routes.bytes() + self.dense.bytes()
     }
 
     /// The normed rows, picks and weights of `n` tokens from token `at`.
@@ -465,12 +472,13 @@ impl FfnPiece {
             };
             let set = hc_set_mut(&mut b.hc, io.set)?;
             let mut hc = span_mut(WHAT, set, at * HC_MIX, t * HC_MIX)?;
+            let r = k.room.as_mut().ok_or(NO_ROOM)?;
             self.hc.enqueue_pre_fn_groups(
                 stream,
                 &pre,
                 io.chunks[0].len(),
-                &mut k.hc,
-                &mut k.mixes,
+                &mut r.hc,
+                &mut r.mixes,
                 &mut hc,
             )?;
             entries += 1;

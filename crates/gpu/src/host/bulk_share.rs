@@ -14,8 +14,15 @@
 //!
 //! The split is a function of the ids and the slot map alone, never of a clock: the same prompt on
 //! the same placement splits the same way.
+//!
+//! **Host rows.** Two shares take a pass's layers in turn ([`BulkShare::pair`]): the layer after
+//! comes down chunk by chunk while the host still sums this one. Their activations and sums, nearly
+//! all of what the host holds of a pass, are one set of buffers a chunk ([`Rows`]): the caller sends
+//! a layer's chunk down only once the host has summed the same chunk of the layer before, so a
+//! buffer has one layer's rows at a time. A chunk that comes down on one still in use is refused by
+//! name.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
@@ -37,9 +44,6 @@ pub struct ShareShape {
     pub used: usize,
     /// Experts a layer holds.
     pub experts: usize,
-    /// Rows a chunk holds at most, and chunks a pass.
-    pub rows: usize,
-    pub chunks: usize,
     /// Experts a copy holds at most.
     pub part: usize,
 }
@@ -67,6 +71,11 @@ pub struct ShareStats {
 pub struct BulkShare {
     shape: ShareShape,
     prices: Constants,
+    /// Which of its pair the share is, 0 alone: the owner it writes on the rows it takes.
+    half: usize,
+    /// The rows of the share, both shares' of a pair ([`BulkShare::fit`]).
+    rows: Arc<Rows>,
+    /// A chunk's picks each, and what tells when its rows are down.
     ports: Vec<Port>,
     /// Chunks of the open layer whose routing is on its way or down.
     open: usize,
@@ -86,42 +95,136 @@ pub struct BulkShare {
 }
 
 impl BulkShare {
-    /// The buffers of `shape`, split at `prices` (whose `expert_b` a layer's own bytes replace).
+    /// One share of `shape` that takes every layer of a pass, split at `prices` (whose `expert_b`
+    /// a layer's own bytes replace), with the host rows of `chunks` chunks of `rows` rows.
     /// Load-time only. Refused by name: a size of zero.
-    pub fn new(gpu: &Gpu, shape: ShareShape, prices: Constants) -> Result<BulkShare, GpuError> {
+    pub fn new(
+        gpu: &Gpu,
+        shape: ShareShape,
+        prices: Constants,
+        (rows, chunks): (usize, usize),
+    ) -> Result<BulkShare, GpuError> {
+        let [mut share] = BulkShare::over(gpu, shape, prices)?;
+        BulkShare::fit(std::slice::from_mut(&mut share), gpu, rows, chunks)?;
+        Ok(share)
+    }
+
+    /// The two shares of `shape`, split at `prices` (whose `expert_b` a layer's own bytes
+    /// replace), which take a pass's layers in turn: all they hold of the card, and no host rows
+    /// before [`BulkShare::fit`]. Load-time only. Refused by name: a size of zero.
+    pub fn pair(
+        gpu: &Gpu,
+        shape: ShareShape,
+        prices: Constants,
+    ) -> Result<[BulkShare; 2], GpuError> {
+        BulkShare::over(gpu, shape, prices)
+    }
+
+    /// `N` shares over one set of host rows, none made yet.
+    fn over<const N: usize>(
+        gpu: &Gpu,
+        shape: ShareShape,
+        prices: Constants,
+    ) -> Result<[BulkShare; N], GpuError> {
         let ShareShape {
             hidden,
             used,
             experts,
-            rows,
-            chunks,
             part,
         } = shape;
-        if [hidden, used, experts, rows, chunks, part].contains(&0) {
+        if [hidden, used, experts, part].contains(&0) {
             return Err(GpuError::shape(
-                "BulkShare::new",
+                "BulkShare",
                 format!("a share of no size: {shape:?}"),
             ));
         }
         let ctx = gpu.context();
-        let down = ctx.new_stream()?;
+        let rows = Arc::new(Rows {
+            down: ctx.new_stream()?,
+            rows: 0,
+            chunks: Vec::new(),
+        });
         let maps = (1 + 2 * experts.div_ceil(part)) * experts;
-        Ok(BulkShare {
-            shape,
-            prices,
-            ports: (0..chunks)
-                .map(|_| Port::new(gpu, &down, &shape))
-                .collect::<Result<_, _>>()?,
-            open: 0,
-            split: 0,
-            counts: vec![0; experts],
-            tail: Tail::default(),
-            sent: Vec::new(),
-            maps: DeviceBuffer::zeroed(gpu.stream(), maps)?,
-            sides_host: PinnedStage::new(ctx, experts)?,
-            maps_host: [PinnedStage::new(ctx, maps)?, PinnedStage::new(ctx, maps)?],
-            stats: ShareStats::default(),
-        })
+        let half = |half: usize| {
+            Ok::<_, GpuError>(BulkShare {
+                shape,
+                prices,
+                half,
+                rows: Arc::clone(&rows),
+                ports: Vec::new(),
+                open: 0,
+                split: 0,
+                counts: vec![0; experts],
+                tail: Tail::default(),
+                sent: Vec::new(),
+                maps: DeviceBuffer::zeroed(gpu.stream(), maps)?,
+                sides_host: PinnedStage::new(ctx, experts)?,
+                maps_host: [PinnedStage::new(ctx, maps)?, PinnedStage::new(ctx, maps)?],
+                stats: ShareStats::default(),
+            })
+        };
+        let shares = (0..N).map(half).collect::<Result<Vec<_>, _>>()?;
+        shares
+            .try_into()
+            .map_err(|_| GpuError::state("BulkShare", "a share for each half"))
+    }
+
+    /// The host rows of passes of up to `chunks` chunks of `rows` rows for `shares`, one alone or a
+    /// whole pair, pinned memory alone: nothing where they hold as many. The ones they held go
+    /// first, so it is between passes only, and an error leaves the shares without any. Refused by
+    /// name: a size of zero, no share.
+    pub fn fit(
+        shares: &mut [BulkShare],
+        gpu: &Gpu,
+        rows: usize,
+        chunks: usize,
+    ) -> Result<(), GpuError> {
+        if rows == 0 || chunks == 0 {
+            return Err(GpuError::shape(
+                "BulkShare::fit",
+                format!("{chunks} chunks of {rows} rows"),
+            ));
+        }
+        let first =
+            (shares.first()).ok_or_else(|| GpuError::state("BulkShare::fit", "a share to fit"))?;
+        let held = (first.rows.rows, first.rows.chunks.len());
+        if held.0 >= rows && held.1 >= chunks {
+            return Ok(());
+        }
+        let (rows, chunks) = (rows.max(held.0), chunks.max(held.1));
+        let shape = first.shape;
+        let down = Arc::clone(&first.rows.down);
+        let none = Arc::new(Rows {
+            down: Arc::clone(&down),
+            rows: 0,
+            chunks: Vec::new(),
+        });
+        for s in shares.iter_mut() {
+            (s.open, s.split) = (0, 0);
+            s.ports.clear();
+            s.rows = Arc::clone(&none);
+        }
+        let made = Arc::new(Rows::new(gpu, down, &shape, (rows, chunks))?);
+        for s in shares.iter_mut() {
+            s.ports = (0..chunks)
+                .map(|_| Port::new(gpu, &made.down, &shape, rows))
+                .collect::<Result<_, _>>()?;
+            s.rows = Arc::clone(&made);
+        }
+        Ok(())
+    }
+
+    /// Host bytes of a pair's rows for `chunks` chunks of `rows` rows of `shape`.
+    #[must_use]
+    pub fn host_bytes_of(shape: &ShareShape, rows: usize, chunks: usize) -> usize {
+        4 * chunks * rows * (2 * shape.hidden + 2 * 2 * shape.used)
+    }
+
+    /// Host bytes the pair's rows hold.
+    #[must_use]
+    pub fn host_bytes(pair: &[BulkShare; 2]) -> usize {
+        let rows = &pair[0].rows;
+        BulkShare::host_bytes_of(&pair[0].shape, rows.rows, rows.chunks.len())
     }
 
     /// Card bytes the share holds.
@@ -135,15 +238,18 @@ impl BulkShare {
         std::mem::take(&mut self.stats)
     }
 
-    /// Forget a layer a failed call left open.
+    /// Forget a layer a failed call left open. Its rows still on their way are written over behind
+    /// it, on the one stream both shares' rows come down on.
     pub fn abandon(&mut self) {
         self.open = 0;
+        self.rows.free(self.half);
     }
 
     /// Bring the next chunk's first `m` routed rows of the open layer down behind the work `stream`
     /// holds so far: the activations, the picks and their weights. Asynchronous; the caller leaves
     /// the three alone until [`BulkShare::serve`] has returned for the chunk. Refused by name: more
-    /// chunks than the share holds, no row or more than a chunk's.
+    /// chunks than the share holds, no row or more than a chunk's, a chunk whose rows of the other
+    /// share's layer the host has not summed.
     pub fn download(
         &mut self,
         stream: &CudaStream,
@@ -157,7 +263,15 @@ impl BulkShare {
                 format!("chunk {at} of a layer; the share holds {chunks}"),
             )
         })?;
-        port.download(stream, &self.shape, out, m)?;
+        let mut rows = self.rows.chunk(at, "BulkShare::download")?;
+        if let Some(half) = rows.owner {
+            return Err(GpuError::protocol(
+                "BulkShare::download",
+                format!("chunk {at}'s host rows are share {half}'s, which has not summed them"),
+            ));
+        }
+        rows.owner = Some(self.half);
+        port.download(stream, &self.shape, (&mut rows.x, self.rows.rows), out, m)?;
         self.open += 1;
         Ok(())
     }
@@ -258,6 +372,7 @@ impl BulkShare {
         self.stats.split_us += t1.elapsed().as_micros() as u64;
         if hosted == 0 {
             self.open = 0;
+            self.rows.free(self.half);
         }
         Ok(hosted > 0)
     }
@@ -303,7 +418,23 @@ impl BulkShare {
             ));
         }
         let t0 = Instant::now();
-        self.ports[c].serve(stream, &self.shape, (hy, layer), &self.sent, hsum)?;
+        let mut rows = self.rows.chunk(c, "BulkShare::serve")?;
+        if rows.owner != Some(self.half) {
+            return Err(GpuError::state(
+                "BulkShare::serve",
+                "the chunk's own rows on the host",
+            ));
+        }
+        self.ports[c].serve(
+            stream,
+            &self.shape,
+            (hy, layer),
+            &self.sent,
+            &mut rows,
+            hsum,
+        )?;
+        rows.owner = None;
+        drop(rows);
         self.stats.serve_us += t0.elapsed().as_micros() as u64;
         self.stats.later += u64::from(c > 0);
         if c + 1 == self.open {
@@ -368,36 +499,111 @@ pub fn copy_of(ids: &[u32]) -> Vec<u32> {
     }
 }
 
-/// One chunk's routed rows on the host: their activations, picks and weights as they came down, and
-/// the sums on their way up.
+/// The activations and sums of the chunks of one share, or of a pair, on the host (module doc).
+struct Rows {
+    /// The host copies' stream, every share's: a later chunk's copies follow an earlier one's.
+    down: Arc<CudaStream>,
+    /// Rows a chunk holds.
+    rows: usize,
+    chunks: Vec<Mutex<ChunkRows>>,
+}
+
+/// One chunk's activations as they came down, and its sums on their way up.
+struct ChunkRows {
+    x: PinnedHostBuffer<f32>,
+    sums: PinnedStage<f32>,
+    /// The share whose layer's rows these are, from their download until the host has summed them.
+    owner: Option<usize>,
+}
+
+impl Rows {
+    fn new(
+        gpu: &Gpu,
+        down: Arc<CudaStream>,
+        shape: &ShareShape,
+        (rows, chunks): (usize, usize),
+    ) -> Result<Rows, GpuError> {
+        let ctx = gpu.context();
+        let chunks = (0..chunks)
+            .map(|_| {
+                Ok(Mutex::new(ChunkRows {
+                    x: PinnedHostBuffer::zeroed(ctx, rows * shape.hidden)?,
+                    sums: PinnedStage::new(ctx, rows * shape.hidden)?,
+                    owner: None,
+                }))
+            })
+            .collect::<Result<_, GpuError>>()?;
+        Ok(Rows { down, rows, chunks })
+    }
+
+    /// Chunk `c`'s buffers, for `what`: refused by name past the ones made, or while the other
+    /// share's thread is at them.
+    fn chunk(&self, c: usize, what: &'static str) -> Result<MutexGuard<'_, ChunkRows>, GpuError> {
+        let held = self.chunks.len();
+        let chunk = self.chunks.get(c).ok_or_else(|| {
+            GpuError::shape(
+                what,
+                format!("chunk {c} of a layer; the shares hold {held}"),
+            )
+        })?;
+        match chunk.try_lock() {
+            Ok(g) => Ok(g),
+            Err(TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(GpuError::protocol(
+                what,
+                format!("chunk {c}'s host rows are being summed"),
+            )),
+        }
+    }
+
+    /// Share `half` lets go of every chunk's rows.
+    fn free(&self, half: usize) {
+        for c in &self.chunks {
+            let mut c = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if c.owner == Some(half) {
+                c.owner = None;
+            }
+        }
+    }
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        // The pinned buffers are the copies' until they have landed.
+        if let Err(e) = self.down.synchronize() {
+            eprintln!("BulkShare: the chunks' copies did not finish before the drop: {e}");
+        }
+    }
+}
+
+/// One chunk's picks and weights on the host as they came down, and its rows' arrival.
 struct Port {
     down: Arc<CudaStream>,
     /// Recorded on the engine stream after the launches that write the rows.
     ready: CudaEvent,
     /// Recorded on `down` after the last copy.
     landed: CudaEvent,
-    x: PinnedHostBuffer<f32>,
     weights: PinnedHostBuffer<f32>,
     ids: PinnedHostBuffer<u32>,
-    sums: PinnedStage<f32>,
     /// Rows of the last download.
     m: usize,
 }
 
 impl Port {
-    fn new(gpu: &Gpu, down: &Arc<CudaStream>, shape: &ShareShape) -> Result<Port, GpuError> {
-        let ShareShape {
-            hidden, used, rows, ..
-        } = *shape;
+    fn new(
+        gpu: &Gpu,
+        down: &Arc<CudaStream>,
+        shape: &ShareShape,
+        rows: usize,
+    ) -> Result<Port, GpuError> {
+        let used = shape.used;
         let ctx = gpu.context();
         Ok(Port {
             down: down.clone(),
             ready: ctx.new_event_with_flags(None)?,
             landed: ctx.new_event_with_flags(None)?,
-            x: PinnedHostBuffer::zeroed(ctx, rows * hidden)?,
             weights: PinnedHostBuffer::zeroed(ctx, rows * used)?,
             ids: PinnedHostBuffer::zeroed(ctx, rows * used)?,
-            sums: PinnedStage::new(ctx, rows * hidden)?,
             m: 0,
         })
     }
@@ -406,12 +612,11 @@ impl Port {
         &mut self,
         stream: &CudaStream,
         shape: &ShareShape,
+        (host, rows): (&mut PinnedHostBuffer<f32>, usize),
         (x, ids, weights): (&DeviceBuffer<f32>, &DeviceBuffer<u32>, &DeviceBuffer<f32>),
         m: usize,
     ) -> Result<(), GpuError> {
-        let ShareShape {
-            hidden, used, rows, ..
-        } = *shape;
+        let ShareShape { hidden, used, .. } = *shape;
         if m == 0 || m > rows {
             return Err(GpuError::shape(
                 "BulkShare::download",
@@ -421,12 +626,12 @@ impl Port {
         self.ready.record(stream)?;
         self.down.wait(&self.ready)?;
         // SAFETY: the host reads the three buffers after a wait for `landed` alone, which every
-        // earlier copy into them precedes on the one stream, and the drop drains the stream
-        // before they are freed.
+        // earlier copy into them precedes on the one stream (`host` is this share's until it has
+        // read it, `ChunkRows::owner`), and the drops drain the stream before they are freed.
         unsafe {
             dtoh(&self.down, &mut self.ids, ids, 0..m * used)?;
             dtoh(&self.down, &mut self.weights, weights, 0..m * used)?;
-            dtoh(&self.down, &mut self.x, x, 0..m * hidden)?;
+            dtoh(&self.down, host, x, 0..m * hidden)?;
         }
         self.landed.record(&self.down)?;
         self.m = m;
@@ -462,20 +667,21 @@ impl Port {
         shape: &ShareShape,
         (hy, layer): (&mut HostTier<H>, usize),
         exclude: &[u32],
+        rows: &mut ChunkRows,
         hsum: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let (m, hidden, used) = (self.m, shape.hidden, shape.used);
         super::await_done("BulkShare::serve", || self.landed.query())?;
-        let out = &mut self.sums.host_mut()?[..m * hidden];
+        let out = &mut rows.sums.host_mut()?[..m * hidden];
         hy.serve_batch(
             layer,
-            Tensor2View::new(&self.x.as_slice()[..m * hidden], hidden, m)?,
+            Tensor2View::new(&rows.x.as_slice()[..m * hidden], hidden, m)?,
             &self.ids.as_slice()[..m * used],
             &self.weights.as_slice()[..m * used],
             exclude,
             out,
         )?;
-        self.sums.upload_into(stream, hsum, m * hidden)
+        rows.sums.upload_into(stream, hsum, m * hidden)
     }
 }
 

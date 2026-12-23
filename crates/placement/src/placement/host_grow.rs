@@ -15,7 +15,8 @@
 //! reserves is idle until the first yield — is the churn pool's: the split budgets it
 //! ([`HostGrow::pool_bytes`]) before the growth takes the room, keeps every paged expert at
 //! load, and lists the pool's and the window's bytes as yields beside the growth's, given up
-//! with the first page past the floor. Nothing here touches a device or a mapping: the host
+//! with the first page past the floor. What a prompt pass makes beside a K/V still inside its
+//! floor asks for its own bytes alone. Nothing here touches a device or a mapping: the host
 //! residency machine (`bloomery_gpu::host::residency`) drops the pages a yield names, and the
 //! K/V rooms' fit (`bloomery_gpu::room::host_grow`) asks it to.
 //!
@@ -84,9 +85,10 @@ pub struct HostGrow {
     /// The host K/V bytes at the floor, every resident sequence's: the ring shadows' rows and
     /// a host-backed room's pages the floor reaches.
     pub floor_bytes: u64,
-    /// The host K/V bytes from the floor to the cap, every resident sequence's: inside
-    /// [`super::HostTotals::shadow_bytes`] and [`super::HostTotals::kv_host_bytes`], which
-    /// stay the cap's.
+    /// The host K/V bytes from the floor to the cap, every resident sequence's, and what a
+    /// prompt pass makes at its first call ([`super::HostTotals::prompt_bytes`]): inside
+    /// [`super::HostTotals::shadow_bytes`], [`super::HostTotals::kv_host_bytes`] and that
+    /// term, which stay the cap's.
     pub grow_bytes: u64,
     /// The experts the load keeps on the host that the static plan pages at the cap, the first
     /// to yield first; their bytes are in [`super::HostTotals::expert_bytes`].
@@ -215,14 +217,39 @@ impl HostGrow {
     /// as the static plan's would.
     pub fn due(
         &self,
+        backs: (u64, u64),
+        at: YieldCursor,
+        page: u64,
+    ) -> Result<Option<YieldAsk>, GrowShort> {
+        self.due_beside(backs, 0, at, page)
+    }
+
+    /// [`HostGrow::due`] where `beside` of the bytes held and asked are not the K/V's but what a
+    /// prompt pass makes ([`super::HostTotals::prompt_bytes`]).
+    ///
+    /// While the K/V is inside its floor the state the load made stands, and it fits the room:
+    /// the pass's bytes past the floor and the yields done are asked for, and no more. The K/V's
+    /// first page past the floor then asks for the rest, to the same sum.
+    ///
+    /// # Errors
+    ///
+    /// As [`HostGrow::due`].
+    pub fn due_beside(
+        &self,
         (held, asks): (u64, u64),
+        beside: u64,
         at: YieldCursor,
         page: u64,
     ) -> Result<Option<YieldAsk>, GrowShort> {
         let floor = i128::from(self.floor_bytes);
-        let allowed = floor + i128::from(self.grow_bytes) - i128::from(self.yield_bytes)
+        let books = floor + i128::from(self.grow_bytes) - i128::from(self.yield_bytes)
             + i128::from(at.bytes);
         let backed = i128::from(held) + i128::from(asks);
+        let allowed = if backed - i128::from(beside) <= floor {
+            books.max(floor + i128::from(at.bytes))
+        } else {
+            books
+        };
         if asks == 0 || backed <= allowed.max(floor) {
             return Ok(None);
         }

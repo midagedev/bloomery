@@ -1,0 +1,14 @@
+# V4.1-Flash-1214 Q3_K_M-engram-Q8_0 + r8, a server with nothing set, 4,096 ids and 128 steps, three arms: `off`, unset, and unset on the build before the books changed (docs/cards/ds41bulk-default.sh, prompts `1000:64 4096:128`, arms `off old unset`).
+# In ds41bulk-1214 the decode after 4,096 ids lost in both rounds (47.7 / 50.9 -> 37.9 / 25.0) and nothing in the log said where. `old` gives up 13.4 GB of host experts in that call, unset 0.84 GB.
+# Decomposition [derived]. The pick after the pass takes 634 experts into the card and sends 634 back to the host, 140 and 279 of them read from the disk (2.35, 4.69 GB). With `old` 12.5 GB of free pages take them.
+# Unset, they push other pages out, and a step that needs those reads them: the lost 0.70 and 2.60 s at 1 to 2 GB/s under faults [assumed, not measured] are 0.7 to 5 GB. If the steps of unset read under 0.2 GB, the books are not the cause.
+kind: ab
+question: does the host memory the books no longer give up make the steps after a 4,096-id pass read the disk?
+term: tg tok/s of 128 steps after 4,096 ids, bin:serve@BLOOMERY_PREFILL_BULK unset, the new books over the old @ n=128, depth 4096, V4.1-Flash-1214 Q3_K_M-engram-Q8_0 + r8, RTX 5090
+unit: %
+predict: -50..-15
+rounds: 2
+condition: one lease, a fresh server an arm a round, the arms' order swapped by round, `load host_tier r8=on` in every load, the server's major faults and disk bytes read before and after the steps
+decide-in: the pass's call gives up its picks' bytes too, or the books go back; the floor is asked again with those rows
+decide-below: the same, and the 16,384-id row is run again after it
+decide-above: the books stay; the loss is the picks' or the file's, and the unset floor goes to 8,192 until it is named

@@ -205,6 +205,7 @@ use super::lane::{
     self, Job, Lane, LaneStats, NO_FLIP_LANDING, WORD_STRIDE, dispatch, ring_ticket,
 };
 use super::nvtier::DirectScratch;
+use super::page_hint;
 use super::slots::{HOST, Slot, SlotMap};
 use super::xstream::{LandBatch, LandRows, land_batch_size};
 use super::{Drain, drain_within, poll_drained};
@@ -543,6 +544,24 @@ pub trait SwapSource: Send + Sync {
     fn advise(&self, layer: usize, id: u32) -> Result<u64, GpuError> {
         let _ = (layer, id);
         Ok(0)
+    }
+
+    /// Queue for reading what the page cache does not hold of the bytes
+    /// [`SwapSource::source`] lends for layer `layer`'s experts `ids`
+    /// ([`os::advise_absent`]), a hint like [`SwapSource::advise`] for a lane
+    /// that streams whole layers ([`super::bulk::BulkLane::read_ahead`]):
+    /// counted in `tally`, a failure too. An expert the NVMe tier's arena
+    /// serves is left to its direct reads.
+    fn read_ahead(&self, layer: usize, ids: &[u32], tally: &page_hint::Tally) {
+        const WHAT: &str = "SwapSource::read_ahead";
+        for &id in ids.iter().filter(|&&id| !self.paged(layer, id)) {
+            for part in 0..self.part_bytes(layer).len() {
+                match self.source(layer, id, part) {
+                    Ok(piece) => tally.note(WHAT, os::advise_absent(piece.bytes)),
+                    Err(e) => tally.fail(WHAT, &e),
+                }
+            }
+        }
     }
 
     /// The lane that opened layer `layer`'s expert `id`
@@ -2109,6 +2128,23 @@ pub struct CallCfg {
     pub floor: u32,
 }
 
+/// Which of a pick's victims the host must serve from resident pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Victims {
+    /// Every one, since the call's next rows may route to it: a pick with one
+    /// the host cannot serve is refused whole ([`GpuError::Unresident`]).
+    Resident,
+    /// The ones a counted row reached: a flip whose victim is not resident once
+    /// its pages are read in again is dropped, the victim kept on the card. One
+    /// no counted row reached goes as it is, its pages not read in
+    /// ([`CallPick::unread`]). For the pick behind a call's last row, whose
+    /// counts say that the text after it seldom routes there: the file is read
+    /// when it does. A plan that pages experts through the file's mapping alone
+    /// holds none of its card's experts on the host, so a pick that asks for
+    /// every victim admits nothing there.
+    Reached,
+}
+
 /// What one pick did ([`SwapMachine::call_pick`]), for the `call stream`
 /// record.
 #[derive(Clone, Debug, Default)]
@@ -2116,8 +2152,12 @@ pub struct CallPick {
     pub layer: usize,
     /// Experts admitted, each in place of a pool resident sent to the host.
     pub admitted: usize,
-    /// Pool residents the pick wanted and kept.
+    /// Pool residents the pick wanted and kept, and the victims it kept for
+    /// their pages ([`Victims::Reached`]).
     pub kept: usize,
+    /// Victims sent to the host whose pages the host set does not hold resident,
+    /// read from the file when a row routes to them ([`Victims::Reached`]).
+    pub unread: usize,
     /// Bytes the admitted experts' copies move.
     pub bytes: u64,
     /// The admitted experts' summed counts: the columns that leave the host
@@ -4575,6 +4615,13 @@ impl SwapMachine {
         (layers > 0).then(|| (layers as u64, self.shared.ring.slot_bytes() as u64))
     }
 
+    /// The slots of layer `layer`'s stacks the machine holds: its row less the tail a release took
+    /// ([`SwapMachine::free_bytes`]) and no fill gave back; 0 for a layer outside the ledger.
+    #[must_use]
+    pub fn standing_slots(&self, layer: usize) -> usize {
+        self.ledger.row(layer).map_or(0, <[SlotState]>::len) - self.ledger.withdrawn(layer)
+    }
+
     /// The withdrawn slots a fill could restore on every machine layer: the fewest
     /// over the layers that hold stage stacks, 0 when none does
     /// ([`SwapMachine::fill_bytes`] restores the same `k` on each).
@@ -4991,7 +5038,8 @@ impl SwapMachine {
 
     /// The open call's pick at layer `layer` from `counts`, the ids a batch
     /// of the call routes there (one count per expert of the layer), at most
-    /// `cap` experts wanted ([`SwapRule::call_pick`], the call's floor): on
+    /// `cap` experts wanted ([`SwapRule::call_pick`], the call's floor), with
+    /// `victims` the host must serve: on
     /// the engine stream `stream` and the host map `slots`, each admitted
     /// expert's job goes to the lane and its copy onto the copy
     /// stream behind the layer's reader event, the layer's landed event
@@ -5002,8 +5050,8 @@ impl SwapMachine {
     /// counts of another length, a layer whose last pick no reader has
     /// waited for ([`SwapMachine::call_reader`]), a layer the call returned
     /// ([`SwapMachine::return_layer`]: only the call's last unit returns,
-    /// after the layer's last pick), and a victim the host
-    /// cannot serve from resident pages once its pages are read in again —
+    /// after the layer's last pick), and under [`Victims::Resident`] a victim the
+    /// host cannot serve from resident pages once its pages are read in again —
     /// [`GpuError::Unresident`], counted in the call's report, which a
     /// caller can do without ([`crate::host::HostTier::call_pick`]: the pick
     /// admits nothing). Refused by name, the machine broken: a staging
@@ -5016,7 +5064,7 @@ impl SwapMachine {
         slots: &mut SlotMap,
         layer: usize,
         counts: &[u32],
-        cap: usize,
+        (cap, victims): (usize, Victims),
     ) -> Result<CallPick, GpuError> {
         const WHAT: &str = "SwapMachine::call_pick";
         let t0 = Instant::now();
@@ -5055,11 +5103,15 @@ impl SwapMachine {
             counts: counts_digest(counts),
             ..CallPick::default()
         };
-        let checked = self.check_victims(slots, layer, &picks, WHAT);
-        if let Err(e) = checked {
-            self.picks = picks;
-            return Err(e);
+        let wanted = picks.len();
+        match self.check_victims(slots, (layer, counts), &mut picks, victims, WHAT) {
+            Ok(unread) => report.unread = unread,
+            Err(e) => {
+                self.picks = picks;
+                return Err(e);
+            }
         }
+        report.kept += wanted - picks.len();
         let moved = self.move_pool(stream, slots, layer, &picks, &mut report);
         let moved = self.after_change(moved, || format!("the call's pick of layer {layer}"));
         report.admitted = picks.len();
@@ -5101,15 +5153,20 @@ impl SwapMachine {
     /// pick — else refused by name as `what`: a victim still not resident
     /// once read in again is counted and refused as
     /// [`GpuError::Unresident`], which a caller can do without (the pick
-    /// admits nothing).
+    /// admits nothing), or under [`Victims::Reached`] its flip dropped from
+    /// `picks`. The victims that go without their pages, which the layer's
+    /// `counts` do not reach.
     fn check_victims(
         &mut self,
         slots: &SlotMap,
-        layer: usize,
-        picks: &[Flip],
+        (layer, counts): (usize, &[u32]),
+        picks: &mut Vec<Flip>,
+        victims: Victims,
         what: &'static str,
-    ) -> Result<(), GpuError> {
-        for f in picks {
+    ) -> Result<usize, GpuError> {
+        let mut unread = 0;
+        let mut kept = Vec::new();
+        for f in picks.iter() {
             if !matches!(slots.slot(layer, f.evict), Some(Slot::Card(_))) {
                 return Err(GpuError::protocol(
                     what,
@@ -5126,8 +5183,15 @@ impl SwapMachine {
             if lent(slots, self.lend, layer, f.evict) {
                 continue;
             }
+            let source = &*self.shared.source;
+            if victims == Victims::Reached && counts.get(f.evict as usize) == Some(&0) {
+                let served =
+                    source.paged(layer, f.evict) || source.host_resident(layer, f.evict)?;
+                unread += usize::from(!served);
+                continue;
+            }
             let served = host_serves(
-                &*self.shared.source,
+                source,
                 &self.rereads,
                 &mut self.unresident,
                 layer,
@@ -5135,10 +5199,14 @@ impl SwapMachine {
                 HostSite::Pick { admit: f.admit },
             )?;
             if let Served::Unresident(refused) = served {
-                return Err(GpuError::Unresident { what, refused });
+                match victims {
+                    Victims::Resident => return Err(GpuError::Unresident { what, refused }),
+                    Victims::Reached => kept.push(f.evict),
+                }
             }
         }
-        Ok(())
+        picks.retain(|f| !kept.contains(&f.evict));
+        Ok(unread)
     }
 
     /// A pick's changes, the first on ([`SwapMachine::call_pick`]). The
@@ -5988,7 +6056,8 @@ fn host_serves(
 /// file's mapping, the same bytes a page fault at a time — followed in
 /// `faulted` (once: a second sending restarts its count) until a boundary
 /// finds it resident again or off the host ([`SwapMachine::recheck`]). The
-/// one site that refuses instead is a call's pick, before any move.
+/// one site that refuses instead is a call's pick, before any move
+/// ([`Victims`]).
 fn send_on(
     source: &dyn SwapSource,
     rereads: &Rereads,
@@ -6664,6 +6733,73 @@ mod tests {
             rereads.take().0,
             1,
             "non-paged pick prepare is counted as a reread"
+        );
+    }
+
+    /// A source's read-ahead looks at every part of the experts it is asked for:
+    /// pages already there are counted and not queued, an expert the arena
+    /// serves is passed over, and one with no bytes to lend is a counted
+    /// failure behind which the others are still looked at.
+    #[test]
+    fn a_read_ahead_looks_at_every_part_and_passes_over_the_arenas() {
+        use super::{Piece, SwapSource};
+        use crate::GpuError;
+        use crate::host::page_hint::{HintCounts, Tally};
+
+        const PART: usize = 1 << 20;
+        const PAGED: u32 = 1;
+        const TORN: u32 = 2;
+        struct Held(Vec<u8>);
+        impl SwapSource for Held {
+            fn part_bytes(&self, _: usize) -> &[usize] {
+                &[PART, PART]
+            }
+            fn union_tag(&self) -> Result<String, GpuError> {
+                Ok("held".to_string())
+            }
+            fn source(&self, _: usize, id: u32, part: usize) -> Result<Piece<'_>, GpuError> {
+                if id == TORN {
+                    return Err(GpuError::state("Held::source", "this expert"));
+                }
+                Ok(Piece {
+                    bytes: &self.0[part * PART..(part + 1) * PART],
+                    transform: Transform::Identity,
+                    with: &[],
+                })
+            }
+            fn dest(
+                &self,
+                _: usize,
+                _: usize,
+                _: u32,
+            ) -> Result<cuda_core::sys::CUdeviceptr, GpuError> {
+                Ok(0)
+            }
+            fn prepare_victim(&self, _: usize, _: u32) -> Result<(), GpuError> {
+                Ok(())
+            }
+            fn host_resident(&self, _: usize, _: u32) -> Result<bool, GpuError> {
+                Ok(true)
+            }
+            fn paged(&self, _: usize, id: u32) -> bool {
+                id == PAGED
+            }
+            fn release_host(&self, _: usize, _: u32) -> Result<u64, GpuError> {
+                Ok(0)
+            }
+        }
+
+        let source = Held(vec![1; 2 * PART]);
+        let tally = Tally::default();
+        source.read_ahead(0, &[PAGED], &tally);
+        assert_eq!(tally.read(), HintCounts::default(), "the arena's expert");
+        source.read_ahead(0, &[PAGED, TORN, 0], &tally);
+        let got = tally.read();
+        assert_eq!((got.queued, got.failed), (0, 2), "{got:?}");
+        let looked = got.resident as usize;
+        assert!(
+            (2 * PART..2 * PART + (4 << 16)).contains(&looked),
+            "{got:?}"
         );
     }
 }
