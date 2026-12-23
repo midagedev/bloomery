@@ -3385,6 +3385,13 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         "Mac side: `1` runs a read on the box beside a sitting, with no guard and no sync.",
     ),
     runner(
+        "BLOOMERY_BOX_VIA",
+        Some("box.sh"),
+        "Mac side: `pumasi` sends a box command, its working tree with it, through `pumasi run` \
+         instead of rsync and ssh; unset or `ssh` is the direct path. A read \
+         (`BLOOMERY_BOX_READONLY=1`) and a hold owner's call keep to ssh.",
+    ),
+    runner(
         "BLOOMERY_BOX_WAIT",
         Some("box.sh"),
         "Seconds the box guard waits for the timing lease and the holds before a command \

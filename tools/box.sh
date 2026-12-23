@@ -90,6 +90,17 @@
 #                             however it is spelled (the guard would make /root/bloomery-cpu.lock, the file that marks the
 #                             box), and where /root/bloomery-cpu.lock exists: on the box its locks under BLOOMERY_LOCK_DIR
 #                             would not keep it off the box's sittings and gates
+#   BLOOMERY_BOX_VIA=pumasi   how the command gets to the box: unset or `ssh` is rsync and ssh as above and below, byte for byte; with
+#                             `pumasi` the same command line, its guard included, runs through `pumasi run --host $BLOOMERY_BOX`
+#                             (https://github.com/midagedev/pumasi), which must be on PATH (else 69) with a host of that name joined.
+#                             It sends the working tree itself, uncommitted and untracked files with it (what .gitignore names
+#                             stays here), to a checkout it keeps on the box; BLOOMERY_REMOTE names no directory then and only keeps
+#                             its CARGO_BUILD_JOBS default. A later call of an unchanged tree finds what the one before it built,
+#                             and a command that names target/ and builds nothing is refused (75) in a checkout that holds
+#                             another tree's build. BLOOMERY_BOX_WAIT bounds the wait for a place (75) and then the guard's.
+#                             pumasi's own failure is 125 with a `pumasi:` line on stderr. A read (BLOOMERY_BOX_READONLY=1) and a call of
+#                             a hold's owner (BLOOMERY_HOLD_OWNER) take ssh as before, so the variable can stay exported. With
+#                             BLOOMERY_BOX_LOCAL=1 or BLOOMERY_BOX_QUEUE=1: 64.
 #
 # The hold on this side. A hold is also a file on this machine, ~/.cache/bloomery/box-hold/<owner>
 # (`just box-hold up <owner> [reason]` makes it and `down <owner>` removes it; its content is an optional
@@ -901,6 +912,46 @@ STUB
   : > "$d/release"
   wait "$bpid" 2> /dev/null || true
   [ ! -e "$pd/$bpid" ] || fail "a call ended by TERM left its pid file $pd/$bpid"
+  # BLOOMERY_BOX_VIA=pumasi: the call goes through a stub pumasi and never reaches ssh or rsync; a read and a hold owner's call keep to ssh.
+  call BLOOMERY_BOX_VIA=pumasi -- 'echo hi'
+  want 69 'no pumasi'; untouched 'no pumasi'; has 'no pumasi on PATH' 'no pumasi'
+  cat > "$d/stub/pumasi" << 'STUB'
+#!/bin/sh
+D=$(cd "$(dirname "$0")/.." && pwd)
+printf '%s\n' "$PWD" "$@" > "$D/pumasi.log"
+[ "${STUB_EXEC_REMOTE:-0}" = 1 ] || exit "${STUB_RC:-0}"
+for command do :; done
+cd "$D/tree" && exec bash -c "$command"
+STUB
+  chmod +x "$d/stub/pumasi"
+  call BLOOMERY_BOX_VIA=pumasi BLOOMERY_BOX_WAIT=7 STUB_RC=3 -- 'echo hi'
+  want 3 'via pumasi'; untouched 'via pumasi'
+  [ "$(head -n 1 "$d/pumasi.log")" = "$(cd "$(dirname "$box")/.." && pwd)" ] || fail "via pumasi: it ran in $(head -n 1 "$d/pumasi.log"), not at the top of the tree"
+  [ "$(sed -n '2,11p' "$d/pumasi.log" | tr '\n' ' ')" = 'run --host stub --wait 7s --as echo hi -- bash -c ' ] || fail "via pumasi: its words are $(sed -n '2,11p' "$d/pumasi.log" | tr '\n' ' ')"
+  { grep -q 'lease_guard 7 ' "$d/pumasi.log" && grep -q 'echo hi$' "$d/pumasi.log"; } || fail 'via pumasi: the command went without the guard'
+  ! grep -q '/repo/x' "$d/pumasi.log" || fail 'via pumasi: the command names the remote directory'
+  : > "$d/pumasi.log"
+  call BLOOMERY_BOX_VIA=pumasi BLOOMERY_BOX_READONLY=1 -- 'echo hi'
+  want 0 'a read via pumasi'; reached 'a read via pumasi'
+  call BLOOMERY_BOX_VIA=pumasi BLOOMERY_HOLD_OWNER=aa -- 'echo hi'
+  want 0 'an owner via pumasi'; reached 'an owner via pumasi'
+  call BLOOMERY_BOX_VIA=ssh -- 'echo hi'
+  want 0 'via ssh'; reached 'via ssh'
+  for t in 'BLOOMERY_BOX_VIA=rsh' 'BLOOMERY_BOX_VIA=pumasi BLOOMERY_BOX_QUEUE=1'; do
+    # shellcheck disable=SC2086 # the words are the variables
+    call $t -- 'echo hi'
+    want 64 "$t"; untouched "$t"
+  done
+  call -- --hold up aa
+  call BLOOMERY_BOX_VIA=pumasi -- 'echo hi'
+  want 75 'a hold, via pumasi'
+  call -- --hold down aa
+  [ ! -s "$d/pumasi.log" ] || fail "pumasi was reached by a call that must not: $(head -c 200 "$d/pumasi.log")"
+  # a command that runs a binary of target/ and builds none answers only for this tree's build
+  call BLOOMERY_BOX_VIA=pumasi -- 'target/release/x'
+  want 0 'a bare binary'; grep -q 'PUMASI_CHECKOUT-}" = tree' "$d/pumasi.log" || fail 'a bare binary: whose build it is goes unasked'
+  call BLOOMERY_BOX_VIA=pumasi -- 'cargo build && target/debug/x'
+  want 0 'a build and its binary'; ! grep -q PUMASI_CHECKOUT "$d/pumasi.log" || fail 'a build and its binary: asked whose build it is'
   # Execute the actual remote command under a fake environment: query failures must stop
   # both A6000 selections before the command's side effect, even when a Bloomery lock is held.
   mkdir -p "$d/tree/tools/ref/models"
@@ -1173,6 +1224,26 @@ case $LOCAL in
     ;;
   *) echo "box.sh: BLOOMERY_BOX_LOCAL is 1 (run here) or 0/unset (run on the box), got '$LOCAL'" >&2; exit 64 ;;
 esac
+# The way to the box (the header): a read and a hold owner's call keep to ssh.
+VIA=${BLOOMERY_BOX_VIA:-ssh}
+case $VIA in
+  ssh) ;;
+  pumasi)
+    if [ "$LOCAL" = 1 ] || [ "$QUEUE" = 1 ]; then
+      echo "box.sh: BLOOMERY_BOX_VIA=pumasi sends the command to the box itself: not with BLOOMERY_BOX_LOCAL=1 or BLOOMERY_BOX_QUEUE=1" >&2
+      exit 64
+    fi
+    if [ "${BLOOMERY_BOX_READONLY:-0}" != 0 ] || [ -n "$HOLD_OWNER" ]; then
+      VIA=ssh
+    elif ! command -v pumasi > /dev/null; then
+      echo "box.sh: BLOOMERY_BOX_VIA=pumasi, and there is no pumasi on PATH" >&2
+      exit 69
+    else
+      DIR=.
+    fi
+    ;;
+  *) echo "box.sh: BLOOMERY_BOX_VIA is ssh (or unset) or pumasi, got '$VIA'" >&2; exit 64 ;;
+esac
 READONLY=0
 case ${BLOOMERY_BOX_READONLY:-0} in
   0) GUARD="( cd $DIR && . tools/ref/lease-probe.sh && lease_guard $BOX_WAIT $HOLD_OWNER ) && " ;;
@@ -1245,8 +1316,8 @@ if [ "$READONLY" = 0 ]; then
   hold_check "$HOLD_OWNER" || hold_rc=$?
   [ "$hold_rc" = 0 ] || exit "$hold_rc"
 fi
-[ "$LOCAL" = 1 ] || ssh_share
-if [ "$LOCAL" = 1 ]; then
+[ "$LOCAL" = 1 ] || [ "$VIA" = pumasi ] || ssh_share
+if [ "$LOCAL" = 1 ] || [ "$VIA" = pumasi ]; then
   :
 elif [ "$READONLY" = 1 ]; then
   # A read runs in the remote directory as it is. -n: this lookup leaves stdin to the command's ssh.
@@ -1557,6 +1628,16 @@ if [ "$LOCAL" = 1 ]; then
     -u BLOOMERY_BOX_QUEUE -u BLOOMERY_Q_CLASS -u BLOOMERY_Q_CARD -u BLOOMERY_Q_PRED_S \
     -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL -u BLOOMERY_REF_MODEL_PROFILE -u BLOOMERY_LEASE_LOCK -u BLOOMERY_LEASE_HOLDS \
     bash -c "export BLOOMERY_LOCK_DIR=$(printf %q "$LOCK_DIR") && ${GUARD}$REMOTE_CMD"
+fi
+if [ "$VIA" = pumasi ]; then
+  # The command names one of our binaries and builds none: only what this very tree built may answer for it.
+  BUILT=
+  via_build='(^|[^A-Za-z0-9_])(cargo|just|make|cmake|ninja)([^A-Za-z0-9_]|$)'
+  if [[ $* == *target/* ]] && ! [[ $* =~ $via_build ]]; then
+    BUILT='{ [ "${PUMASI_CHECKOUT-}" = tree ] || { echo "box.sh: the command runs a binary of target/ and builds nothing, and this checkout holds the build of another tree (${PUMASI_CHECKOUT-}): run its build again first" >&2; exit 75; }; } && '
+  fi
+  [ -z "$BOX_PIDFILE" ] || rm -f "$BOX_PIDFILE" # exec leaves no trap to do it
+  cd "$HERE" && exec pumasi run --host "$HOST" --wait "${BOX_WAIT}s" --as "$*" -- bash -c "$BUILT$GUARD$REMOTE_CMD"
 fi
 if [ "$QUEUE" = 0 ]; then
   ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "$HOST" "${GUARD}$REMOTE_CMD"
