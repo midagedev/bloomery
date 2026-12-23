@@ -29,10 +29,15 @@ use cuda_core::CudaStream;
 
 use super::Body;
 
+/// The word an unset `BLOOMERY_RESIDENCY` runs on a load the machine serves: the common rule's quick
+/// set (`bloomery_gpu::host::swap::Residency::params`). A block routes ten of 512 experts a token and
+/// moves one in 3.3 MB, so the set that follows the text pays for its copies.
+pub const RESIDENCY_SERVING: &str = bloomery_levers::RESIDENCY_SERVING_QUICK;
+
 /// What decides `BLOOMERY_RESIDENCY` unset on a placed load with passes of `rows` rows
 /// ([`bloomery_levers::Levers::residency_at`], then the pair rule over the plan,
-/// `bloomery_levers::residency_at_plan`): the serving word `mid-p0-s1` (a placed load is the
-/// placement the machine runs over), `off` where the load feeds its prompt as steps (passes of one
+/// `bloomery_levers::residency_at_plan`): the serving word ([`RESIDENCY_SERVING`]; a placed load is
+/// the placement the machine runs over), `off` where the load feeds its prompt as steps (passes of one
 /// row: each id would end a pass the rule counts) and, `fixed`, beside a check that compares two
 /// walks bit for bit (`--draft-check`, `--mtp-check`), whose placement must not move between them.
 #[must_use]
@@ -174,9 +179,9 @@ mod tests {
     use bloomery_gpu::GpuError;
     use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::host::xstream::XSTREAM_FORM;
-    use bloomery_levers::{RESIDENCY_SERVING, ResidencyWhy, residency_unset};
+    use bloomery_levers::{ResidencyWhy, residency_unset};
 
-    use super::{residency_at, ring_refusal, xstream_word};
+    use super::{RESIDENCY_SERVING, residency_at, ring_refusal, xstream_word};
 
     /// Both levers unset, a placed load with passes runs the serving word and `admit`; a load that
     /// steps its prompt and a bit-for-bit check run `off`; a set word is the set word. Mutants:
@@ -184,9 +189,9 @@ mod tests {
     /// answering `off` unset (the stream never on by default) or `admit` at one row.
     #[test]
     fn unset_levers_run_the_machine_and_admit_on_a_load_with_passes() {
-        let on = residency_unset(residency_at(384, false));
+        let on = residency_unset(residency_at(384, false)).serving(RESIDENCY_SERVING);
         assert_eq!((on.word, on.why), (RESIDENCY_SERVING, ResidencyWhy::Place));
-        let steps = residency_unset(residency_at(1, false));
+        let steps = residency_unset(residency_at(1, false)).serving(RESIDENCY_SERVING);
         assert_eq!((steps.word, steps.why), ("off", ResidencyWhy::PrefillSteps));
         let fixed = residency_unset(residency_at(384, true));
         assert_eq!((fixed.word, fixed.why), ("off", ResidencyWhy::FixedPlace));

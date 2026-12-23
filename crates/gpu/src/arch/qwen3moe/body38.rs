@@ -9038,7 +9038,9 @@ mod tests {
             })
             .collect();
         let q50: Vec<u8> = q5
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .flat_map(|c| c[..2].iter().chain(&c[4..]))
             .copied()
             .collect();

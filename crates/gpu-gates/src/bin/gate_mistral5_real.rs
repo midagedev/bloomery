@@ -18,10 +18,15 @@
 //! - `forced`: the reference's picks and weights written over the router's at every row (teacher-forced routes), so each
 //!   `E` update is the two tiers' arithmetic alone.
 //!
+//! Taps put the step on one stream (their copies are ordered there), so the serving step is read first, with none armed:
+//! p64's walk on two streams against the tapped walk's logits, bit for bit, and its graph: the nodes beside the longest
+//! path are each `E` block's shorter side, and one node ends it (`split_graph`). Mutant: the branch forgotten in place of
+//! its join in the GDP blocks, whose shorter side it is, so that the span stands and the ends do not.
+//!
 //! Then the graph against the eager step (p8, bit for bit); p8's prompt against the acts-off taps (the arithmetic with the
 //! reference's activation rounding out); and split invariance: the same prompts at two smaller card shares
 //! (`card_experts_cap` 28 x 128, 25 %, and 0) and at the plan's share ordered by the family's shipped router rank
-//! (`model::arch::mistral5::place::shipped_rank`, the order generate_mistral5 takes by default) give the plan's greedy ids
+//! (`model::arch::mistral5::place::ship`, the order and the slots by block generate_mistral5 takes by default) give the plan's greedy ids
 //! and its logits within a band, free and (the two shares) with p8's routes forced so that each `E` block's first two slots
 //! name its last card expert and its first host expert. The ranked plan has no such boundary: its arm runs the forced arm
 //! against the reference's taps instead (the forced bands, whichever tier holds each expert). Its boundary arm, run once
@@ -33,7 +38,7 @@
 //! FAIL-first: the GDP state zeroed at p300's first unit boundary turns the pass's logits red.
 //!
 //! The shipped default (`admit`): a load of the plan as `generate_mistral5 --placed` opens it with its levers unset
-//! (`shared/mistral5_levers.rs`: the residency machine at the serving word, `mid-p0-s1`, and the prompt stream's `admit`,
+//! (`shared/mistral5_levers.rs`: the residency machine at the family's serving word, `quick-p0-s2`, and the prompt stream's `admit`,
 //! which moves the host experts a unit's rows route to at least 16 times into the card's stacks for the call). Each
 //! prompt as the load's pass and four steps after it, against the plan's steps (the pass arm's clauses) and against the
 //! reference's logits in the free arm's criteria (cosine, max |delta|, top-1, top 20, the greedy ids); the plain pass's
@@ -142,6 +147,7 @@ fn main() {
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 mod gate {
     use bloomery_gpu::GpuModel;
+    use bloomery_gpu::draft::DraftHead;
     use bloomery_gpu::flash_gqa::HEAD_256;
     use bloomery_gpu::folder::{Folder, Model};
     use bloomery_gpu::model::StepMode;
@@ -151,12 +157,13 @@ mod gate {
     use bloomery_gpu_mistral5::body::placed::TapRead;
     use bloomery_gpu_mistral5::moe::N_USED;
     use model::arch::mistral5::hparams::Hparams;
-    use model::arch::mistral5::spec::Ffn;
+    use model::arch::mistral5::spec::{Ffn, Mixer};
     use model::placement::{PlanLevers, workstation};
     use model_hf::arch::mistral5::{Checkpoint, Stored};
     use model_hf::folder::{self, Ask};
     use refset::arch::mistral5::{self as taps, Prompt, TapSet};
     use runtime::bulk::BulkLimits;
+    use std::collections::BTreeSet;
     use std::path::Path;
     use std::time::Instant;
 
@@ -171,6 +178,8 @@ mod gate {
     use bloomery_gpu_mistral5::body::draft::{
         DraftSource, Mutant, draft_source, draft_source_file,
     };
+    use bloomery_gpu_mistral5::body::seq::{clear_draft_last, seq_resume, seq_save, skip_draft};
+    use bloomery_gpu_mistral5::body::walk::{MtpWalk, SURE};
 
     pub const NAME: &str = "gate_mistral5_real";
 
@@ -622,6 +631,36 @@ mod gate {
         Ok(())
     }
 
+    /// The nodes of one hosted `E` block between its boundary and its join: on the card's stream the router, the latent
+    /// down-projection, the copy and the hand-off with its go, the experts' two quantizers and two gemvs, the host's wait; on the branch the
+    /// GDP mixer's four launches or the attention's eleven, then the boundary, the shared expert's two gemvs and its clamp.
+    const ROUTED_NODES: usize = 10;
+    const GDP_NODES: usize = 8;
+    const ATTENTION_NODES: usize = 15;
+
+    /// The serving step's graph: each `E` block's mixer runs beside its routed branch, so the longest path misses each block's
+    /// shorter side. That both are waited for is the driver's to hold: it refuses a capture whose branch nothing joins, or
+    /// one joined before its last launch, by name (904, both shown 2026-12-23).
+    fn split_graph(ck: &mut Checks, model: &GpuModel<Body>, hp: &Hparams) -> Result<(), GateError> {
+        let (nodes, span) = (model.step_graph_nodes()?.len(), model.step_graph_span()?);
+        let beside: usize = hp
+            .layout
+            .blocks()
+            .iter()
+            .filter(|b| b.ffn == Ffn::Moe)
+            .map(|b| match b.mixer {
+                Mixer::Gdp => GDP_NODES.min(ROUTED_NODES),
+                Mixer::Dsa => ATTENTION_NODES.min(ROUTED_NODES),
+            })
+            .sum();
+        ck.line(
+            "step_graph_runs_the_mixers_beside",
+            nodes - span == beside,
+            &format!("{nodes} nodes, {span} on the longest path: {beside} beside it"),
+        );
+        Ok(())
+    }
+
     /// Arm the taps (free or forced) and capture the step again over their buffers.
     fn arm(model: &mut GpuModel<Body>, lay: &Layout, forced: bool) -> Result<(), GateError> {
         let (gpu, _, body) = model.body_parts(NAME)?;
@@ -662,18 +701,18 @@ mod gate {
         let mut inputs = model::arch::mistral5::place::plan_inputs(&header, PASS_ROWS)?;
         inputs.room = workstation::host_available_read()?;
         let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
-        let expert_rank = if ranked {
-            let rank = model::arch::mistral5::place::shipped_rank(&inputs.model)?
-                .ok_or("the shipped router rank does not fit this file's routed blocks")?;
-            Some(std::sync::Arc::new(rank))
-        } else {
-            None
-        };
-        let place = PlanLevers {
+        let mut place = PlanLevers {
             card_experts_cap: cap,
-            expert_rank,
             ..PlanLevers::default()
         };
+        if ranked {
+            model::arch::mistral5::place::ship(&inputs.model, &mut place)?;
+            if place.expert_rank.is_none() {
+                return Err(
+                    "the shipped router rank does not fit this file's routed blocks".into(),
+                );
+            }
+        }
         let plan = inputs.plan(&machine, CTX as u64, &place)?;
         let n_l = plan.n_l.clone();
         let host = bloomery_levers::at_main(&[])?.host();
@@ -775,7 +814,7 @@ mod gate {
         let picked = mistral5_levers::pick((None, None), &plan, PASS_ROWS, false)?;
         ck.line(
             "admit_levers_unset_run_the_machine_and_admit",
-            picked.residency.word == bloomery_levers::RESIDENCY_SERVING
+            picked.residency.word == bloomery_gpu_mistral5::body::placed::RESIDENCY_SERVING
                 && picked.xstream == "admit",
             &picked.line(),
         );
@@ -924,17 +963,23 @@ mod gate {
     const MTP_K: usize = 3;
     /// Ids of the draft's greedy walks after p300.
     const MTP_WALK: usize = 48;
+    /// The ids of the drafted walk [`state_under_draft`] takes a state after, at least: half of [`MTP_WALK`].
+    const STATE_AT: usize = 24;
     /// A draft's output row against the reference's (depths 1..=3 off p8's, p64's and p300's last rows, each judged while
     /// the drafted ids before it are the reference's): cosine at least, 1 - 1.5 times the largest measured loss. The
     /// draft's inputs with one defect each read 0.647..0.853 (the arm's FAIL-first).
-    /// PIN(2026-12-18): measured on the RTX 5090, the drafted plan at ctx 512 (240-241 card experts a block), the block
-    /// from the folder's draft file (the twin arm reads the same bytes: its clauses): 1 - cosine 5.546e-3 (p64 d1; the six judged depths 2.1e-3..5.5e-3).
-    const MTP_OUT_COS: f64 = 0.99168;
+    /// PIN(2026-12-23): 1 - cosine 1.189e-2 is the largest of 147 judged depths, bulk and small passes over ten sets of
+    /// card experts (the seed's, then forty steps of spread ids between two): medians 2.5e-3 to 5.7e-3 at depths 1 and 2,
+    /// 8.6e-3 to 9.3e-3 at depth 3 off p64 and p300, and 15 of the 147 past the pin before it, which was one card set's
+    /// (2026-12-18: 5.546e-3, 0.99168). The seed's own set, where no expert has moved, reads 1.122e-2 (bulk, p64 d1), and
+    /// small passes 1.027e-2 (p300 d3): which tier an expert ran on moves the last bits of its sum, and three chained
+    /// drafts carry them.
+    const MTP_OUT_COS: f64 = 0.98216;
     /// A draft's logits against the reference's: max |delta| at most, 1.5 times the largest measured. The defects read
     /// 9.25..10.96.
     /// PIN(2026-12-18): measured as [`MTP_OUT_COS`]: 1.588 (p64 d1; the six judged depths 0.916..1.588), above the trunk's
     /// own 1.053 ([`FREE`]): the draft reads the trunk's hidden row and adds its own block (q8_0 K/V planes against the
-    /// reference's bf16 rows).
+    /// reference's bf16 rows). The ten card sets of [`MTP_OUT_COS`]'s pin read up to 2.332.
     const MTP_LOGIT_MAX_ABS: f64 = 2.38;
     /// The k = 3 walk's drafts kept at depth 1 and 2 (p300's walk of [`MTP_WALK`] ids), at least: a coarse guard against a
     /// draft that lost its inputs (the taps are the fine one), each the midpoint of the measured walk and the walk with the
@@ -944,6 +989,10 @@ mod gate {
     /// (both red on the taps).
     const MTP_ACCEPT: [f64; 2] = [0.30, 0.08];
 
+    /// The listed head's probability against the softmax of the whole head's logits over the same ids: both are sums of
+    /// 67,584 f32 terms at most 1, so 1e-3 is far above their rounding and far under a draft's stop at [`SURE`].
+    const LISTED_P: f64 = 1e-3;
+
     /// One depth of the draft off a prompt's last row against the reference's: the output row's cosine and the logits' max
     /// |delta|, the drafted id and the reference's, and the reference's top-1 gap.
     struct Depth {
@@ -952,6 +1001,29 @@ mod gate {
         id: u32,
         want: u32,
         gap: f64,
+        /// The listed head's answer to the same rows; `None` past a depth where its own id parted from the whole head's.
+        listed: Option<Listed>,
+    }
+
+    /// The listed head's id and its probability against the whole head's logits over the same ids.
+    struct Listed {
+        id: u32,
+        p: f32,
+        /// The argmax of the whole head's logits over the list, and its probability among them.
+        want: u32,
+        want_p: f64,
+    }
+
+    /// The whole head's logits `full` over the ids `list`: the argmax (the lowest id of a tie) and its softmax there.
+    fn over_list(full: &[f32], list: &[u32]) -> (u32, f64) {
+        let ids: BTreeSet<u32> = list.iter().copied().collect();
+        let at = |id: u32| f64::from(full[id as usize]);
+        let best = ids
+            .iter()
+            .copied()
+            .fold(0u32, |b, id| if at(id) > at(b) { id } else { b });
+        let mass: f64 = list.iter().map(|&id| (at(id) - at(best)).exp()).sum();
+        (best, 1.0 / mass)
     }
 
     /// The draft's depths 1 ..= [`MTP_K`] after `p`'s prompt ran as the load's pass and the trunk picked `first`, each
@@ -965,9 +1037,23 @@ mod gate {
         let want = p.ids("mtp.draft_ids")?;
         let mut out = Vec::with_capacity(MTP_K);
         for j in 1..=MTP_K {
+            draft_head(model, DraftHead::Rows)?;
+            let (own, sure) = Body::draft_while(model, (n - 1) as u32, &[first], j, |_| true)?;
+            draft_head(model, DraftHead::Full)?;
             let drafts = Body::draft(model, (n - 1) as u32, &[first], j)?;
             let (gpu, _, body) = model.body_parts(NAME)?;
             let (row, logits) = body.draft_mut()?.read_last(gpu)?;
+            let list = body.draft_mut()?.row_head().ok_or("no listed head")?.ids();
+            let listed = (own[..j - 1] == drafts[..j - 1]).then(|| {
+                let (want, want_p) = over_list(&logits, &list);
+                Listed {
+                    id: own[j - 1],
+                    p: sure[j - 1].unwrap_or(f32::NAN),
+                    want,
+                    want_p,
+                }
+            });
+            draft_head(model, DraftHead::Rows)?;
             let wl = p.f32s(&format!("mtp.logits.d{j}"))?;
             let top = top20(&wl);
             out.push(Depth {
@@ -976,9 +1062,15 @@ mod gate {
                 id: drafts[j - 1],
                 want: want[j - 1],
                 gap: f64::from(wl[top[0] as usize] - wl[top[1] as usize]),
+                listed,
             });
         }
         Ok(out)
+    }
+
+    /// The head the armed draft's ids come from (`Draft::set_head`).
+    fn draft_head(model: &mut GpuModel<Body>, head: DraftHead) -> Result<(), GateError> {
+        Ok(model.body_parts(NAME)?.2.draft_mut()?.set_head(head)?)
     }
 
     /// The clauses of a draft's `depths` against the reference's, each judged while the ids before it, the trunk's own
@@ -987,6 +1079,16 @@ mod gate {
         let mut same = first == want;
         for (i, d) in depths.iter().enumerate() {
             let at = format!("{tag}_d{}", i + 1);
+            if let Some(l) = &d.listed {
+                ck.line(
+                    &format!("{at}_listed_head"),
+                    l.id == l.want && (f64::from(l.p) - l.want_p).abs() <= LISTED_P,
+                    &format!(
+                        "own {} p {:.6}, the whole head's logits over the list {} p {:.6} (band {LISTED_P:e})",
+                        l.id, l.p, l.want, l.want_p
+                    ),
+                );
+            }
             if !same {
                 println!("{at}: not judged (an earlier id is not the reference's)");
                 continue;
@@ -1158,6 +1260,8 @@ mod gate {
             Body::prompt(m, ids)
         };
         let first = start(model)?;
+        // The whole head, whose logits the twin compares; the walk drafts by the listed one, as serving does.
+        draft_head(model, DraftHead::Full)?;
         let mut depths = Vec::with_capacity(MTP_K);
         for j in 1..=MTP_K {
             let drafts = Body::draft(model, (ids.len() - 1) as u32, &[first], j)?;
@@ -1165,8 +1269,89 @@ mod gate {
             let (row, logits) = body.draft_mut()?.read_last(gpu)?;
             depths.push((drafts[j - 1], row, logits));
         }
-        let walk = greedy_mtp(model, &mut start, MTP_WALK, 2)?;
+        draft_head(model, DraftHead::Rows)?;
+        let walk = greedy_mtp(model, &mut start, MTP_WALK, (2, None))?;
         Ok(DraftReads { depths, walk })
+    }
+
+    /// The drafting load's sequence state (`body::seq`), taken after [`STATE_AT`] ids of a drafted walk (it ends on a verify)
+    /// and put back on the reset model: the walk goes on from it with the ids and, bit for bit, the draft probabilities of
+    /// the walk that was never stopped. Both go on as a resume does, from a step with no row to refresh and the last
+    /// position's draft row zeroed. FAIL-first: the draft's rows left out of the put-back move the probabilities, and no id.
+    fn state_under_draft(
+        ck: &mut Checks,
+        model: &mut GpuModel<Body>,
+        start: &mut impl FnMut(&mut GpuModel<Body>) -> Result<u32, bloomery_gpu::GpuError>,
+        plain: &[u32],
+    ) -> Result<(), GateError> {
+        let first = start(model)?;
+        let mut walk = MtpWalk::after_prompt(model, first, MTP_K);
+        walk.sure = None;
+        let mut ids = vec![first];
+        while ids.len() < STATE_AT {
+            let got = walk.window(model, ids[ids.len() - 1], (MTP_K, usize::MAX))?;
+            ids.extend(got);
+        }
+        let (at, last) = (ids.len(), ids[ids.len() - 1]);
+        let state = seq_save(model)?;
+        let go_on = |model: &mut GpuModel<Body>| -> Result<(Vec<u32>, Vec<u32>), GateError> {
+            let mut walk = MtpWalk::new(MTP_K);
+            walk.sure = None;
+            walk.trace = Some(Vec::new());
+            let pos = model.pos();
+            let next = model.step(&[last])?;
+            walk.stepped(pos, next);
+            let mut out = vec![next];
+            while at + out.len() < plain.len() {
+                let owed = plain.len() - at - out.len();
+                out.extend(walk.window(model, out[out.len() - 1], (MTP_K, owed))?);
+            }
+            let p = walk.trace.iter().flatten().flat_map(|(p, _)| p);
+            Ok((out, p.map(|p| p.map_or(0, f32::to_bits)).collect()))
+        };
+        clear_draft_last(model)?;
+        let live = go_on(model)?;
+        model.reset()?;
+        seq_resume(model, &state)?;
+        let back = go_on(model)?;
+        model.reset()?;
+        skip_draft(model, true)?;
+        let put = seq_resume(model, &state);
+        skip_draft(model, false)?;
+        put?;
+        let cut = go_on(model)?;
+        let off = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+        ck.line(
+            "mtp_state_resume_ids",
+            back.0 == live.0 && live.0 == plain[at..],
+            &format!(
+                "{} ids after a state of {} positions, {} apart from the live walk's, {} from the steps'",
+                back.0.len(),
+                state.positions(),
+                off(&back.0, &live.0),
+                off(&live.0, &plain[at..])
+            ),
+        );
+        ck.line(
+            "mtp_state_resume_drafts",
+            !live.1.is_empty() && back.1 == live.1,
+            &format!(
+                "{} draft probabilities, {} apart in a bit",
+                live.1.len(),
+                off(&back.1, &live.1)
+            ),
+        );
+        ck.line(
+            "failfirst_mtp_state_rows_left_out",
+            cut.0 == live.0 && cut.1 != live.1,
+            &format!(
+                "{} of {} draft probabilities apart, {} ids",
+                off(&cut.1, &live.1),
+                live.1.len(),
+                off(&cut.0, &live.0)
+            ),
+        );
+        Ok(())
     }
 
     /// The twin's clauses: `a` and `b` equal, each depth's id, output row and logits and the walk's ids, next step and
@@ -1724,7 +1909,7 @@ mod gate {
         let plain = greedy_steps(&mut model, &mut start, MTP_WALK)?;
         for k in 1..=MTP_K {
             let t = Instant::now();
-            let (got, acc) = greedy_mtp(&mut model, &mut start, MTP_WALK, k)?;
+            let (got, acc) = greedy_mtp(&mut model, &mut start, MTP_WALK, (k, None))?;
             println!(
                 "p300: draft walk k={k} in {:.2} s: windows {} kept {:?} accept {}",
                 t.elapsed().as_secs_f64(),
@@ -1752,6 +1937,30 @@ mod gate {
                 }
             }
         }
+        // The serving walk: up to [`MTP_K`] drafts that stop on their probability, some windows none at all.
+        let (got, acc) = greedy_mtp(&mut model, &mut start, MTP_WALK, (MTP_K, Some(SURE)))?;
+        println!(
+            "p300: draft walk k<={MTP_K} at {SURE:?}: windows {} kept {:?} accept {}",
+            got.windows,
+            got.kept,
+            acc.line()
+        );
+        judge_drafted(
+            ck,
+            "mtp_walk_sure",
+            (&got.ids, &got.logits, &got.kept),
+            (&plain.ids, &plain.logits),
+        );
+        // The last window alone may be short of a second draft for want of ids owed.
+        ck.line(
+            "mtp_walk_sure_stops_windows",
+            acc.proposed[0] < got.windows || acc.proposed[1] + 1 < acc.proposed[0],
+            &format!(
+                "{:?} drafts verified by depth in {} windows",
+                acc.proposed, got.windows
+            ),
+        );
+        state_under_draft(ck, &mut model, &mut start, &plain.ids)?;
         // The defects' walks: the ids stay the steps' whatever the drafts (the verify keeps them).
         for (mutant, tag) in [
             (Mutant::HiddenRow, "hidden_row_before"),
@@ -1763,7 +1972,7 @@ mod gate {
                 .2
                 .draft_mut()?
                 .set_mutant(Some(mutant));
-            let got = greedy_mtp(&mut model, &mut start, MTP_WALK, MTP_K);
+            let got = greedy_mtp(&mut model, &mut start, MTP_WALK, (MTP_K, None));
             model.body_parts(NAME)?.2.draft_mut()?.set_mutant(None);
             let (got, acc) = got?;
             println!(
@@ -1919,6 +2128,13 @@ mod gate {
             NAME,
         )?;
         let mut plan_logits = Vec::new();
+        // The serving step, before the taps put it on one stream.
+        let split = {
+            let p = &prompts[1].1;
+            let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
+            walk(&mut model, &lay, (&ids, &fed), None, false)?
+        };
+        split_graph(&mut ck, &model, &hp)?;
         arm(&mut model, &lay, false)?;
         for (name, p) in &prompts {
             let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
@@ -1932,6 +2148,15 @@ mod gate {
                     .collect::<Vec<_>>(),
             );
         }
+        for (k, (s, (g, _))) in split.iter().zip(&plan_logits[1]).enumerate() {
+            let (same, d) = bits(&s.logits, g);
+            ck.line(
+                &format!("{}_two_streams_are_one_pass{k}", prompts[1].0),
+                same,
+                &format!("bit for bit (max |delta| {d:.2e})"),
+            );
+        }
+        drop(split);
         // The prompt as the load's pass against the prompt as steps (the free walks above).
         for ((name, p), want) in prompts.iter().zip(&plan_logits) {
             let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);

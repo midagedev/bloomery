@@ -56,7 +56,7 @@ use model::embed::EmbedTable;
 use model::placement::Plan;
 use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 
-pub use super::stream::{residency_at, xstream_word};
+pub use super::stream::{RESIDENCY_SERVING, residency_at, xstream_word};
 use super::{Body, Update, join_parts};
 use crate::block::Program;
 use crate::mixer::MixerCall;
@@ -964,6 +964,47 @@ impl StepWalk<'_> {
         prog.enqueue_mixer(self.gpu, b, &mut MixerCall { mixers, w: self.w })
     }
 
+    /// Whether block `b` runs its mixer beside its routed branch ([`StepWalk::split`]): an `E`
+    /// block of a step with no taps armed, whose copies are ordered on the card's stream alone.
+    fn splits(&self, b: usize) -> bool {
+        self.body.walk[b].moe && self.body.taps.is_none()
+    }
+
+    /// `E` block `b` up to its join, on two streams: after the boundary, the router, the latent
+    /// down-projection, the hand-off to the host tier, the card's experts and the wait for the
+    /// host's sum on the card's stream; the mixer, its boundary and the shared expert on the
+    /// branch, joined at the end. The two share no row ([`Program::enqueue_mixer_on`]). The wait
+    /// stands before the join because it takes a host word back over the link, 4 us of the step's
+    /// clock after the branch and none beside it.
+    fn split(&mut self, leg: &mut StepLeg<'_, HostRun>, b: usize) -> Result<(), GpuError> {
+        let (gpu, w, hosted) = (self.gpu, self.w, self.side.hosted(b));
+        let Body {
+            prog,
+            mixers,
+            emb,
+            branch,
+            ..
+        } = &mut *self.body;
+        prog.enqueue_boundary(gpu, b, (b == 0).then_some(&*emb))?;
+        let fork = branch.fork()?;
+        prog.enqueue_route(gpu, w, b)?;
+        if hosted {
+            let sel = self.rows_sel.as_deref_mut();
+            hand_off(gpu, prog, self.side, leg.hybrid(), (b, self.m, sel))?;
+            prog.enqueue_card_experts_at(gpu, w, b, places(self.side, &self.rows_sel))?;
+            leg.hybrid()
+                .boundary()
+                .enqueue_back_of(gpu.stream(), 0, b)?;
+        } else {
+            prog.enqueue_card_experts(gpu, w, b, N_EXPERT)?;
+        }
+        let side = (gpu, fork.stream());
+        prog.enqueue_mixer_on(side, b, &mut MixerCall { mixers, w })?;
+        prog.enqueue_back_on(side, w, b)?;
+        fork.join()?;
+        self.tap_block_end(b)
+    }
+
     /// Block `b` whole: every expert of an `E` block on the card.
     fn whole(&mut self, b: usize) -> Result<(), GpuError> {
         let wk = self.body.walk[b];
@@ -999,6 +1040,14 @@ impl<'a> LayerProgram for StepWalk<'a> {
     fn front(&mut self, leg: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
         let b = at.layer;
         let (gpu, w) = (self.gpu, self.w);
+        if self.splits(b) {
+            self.split(leg, b)?;
+            return if self.side.hosted(b) {
+                Ok(())
+            } else {
+                self.body.prog.enqueue_join(gpu, w, b, None, N_EXPERT)
+            };
+        }
         {
             let Body { prog, emb, .. } = &mut *self.body;
             prog.enqueue_front(gpu, w, b, (b == 0).then_some(&*emb))?;
@@ -1025,7 +1074,7 @@ impl<'a> LayerProgram for StepWalk<'a> {
     /// The card's slots at their places, then the mixer, under the host's work.
     fn shadow(&mut self, _leg: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
         let b = at.layer;
-        if !self.side.hosted(b) {
+        if !self.side.hosted(b) || self.splits(b) {
             return Ok(());
         }
         self.body.prog.enqueue_card_experts_at(
@@ -1045,10 +1094,12 @@ impl<'a> LayerProgram for StepWalk<'a> {
             return Ok(());
         }
         let (gpu, w) = (self.gpu, self.w);
-        self.body.prog.enqueue_back(gpu, w, b)?;
-        self.tap_block_end(b)?;
         let hy: &mut Hybrid<HostRun> = leg.hybrid();
-        hy.boundary().enqueue_back_of(gpu.stream(), 0, b)?;
+        if !self.splits(b) {
+            self.body.prog.enqueue_back(gpu, w, b)?;
+            self.tap_block_end(b)?;
+            hy.boundary().enqueue_back_of(gpu.stream(), 0, b)?;
+        }
         let hsum = hy.boundary().hsum_of(0)?;
         self.body
             .prog

@@ -1335,7 +1335,8 @@ fn host_indexer_against_the_taps() {
             );
             let next = std::sync::atomic::AtomicUsize::new(0);
             let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let done: Vec<Vec<(usize, RowStat, Option<Vec<f32>>)>> = std::thread::scope(|sc| {
+            type Scored = (usize, RowStat, Option<Vec<f32>>);
+            let done: Vec<Vec<Scored>> = std::thread::scope(|sc| {
                 let handles: Vec<_> = (0..workers)
                     .map(|_| {
                         sc.spawn(|| {

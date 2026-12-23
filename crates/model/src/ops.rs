@@ -2479,17 +2479,11 @@ fn situ_into(gate: &[f32], up: &[f32], beta: f32, linear_beta: f32, out: &mut [f
     }
 }
 
-/// `relu(scale·tanh(u/scale))²` of each `up` value into `out` (Mistral 5's `clamped_relu2`, the
-/// host reference's `model::arch::mistral5::moe::clamped_relu2` value for value); a non-finite
-/// input panics by name, as [`relu2_into`]'s does.
+/// `relu(scale·tanh(u/scale))²` of each `up` value into `out` ([`qdot::tanh::relu2_clamp`]): Mistral
+/// 5's `clamped_relu2` (`model::arch::mistral5::moe::clamped_relu2` is the reference's, with libm's
+/// `tanhf`). A non-finite input panics by name, as [`relu2_into`]'s does.
 fn relu2_clamp_into(up: &[f32], scale: f32, out: &mut [f32]) {
-    let mut invalid = false;
-    for (o, &u) in out.iter_mut().zip(up) {
-        invalid |= !u.is_finite();
-        let r = (scale * (u / scale).tanh()).max(0.0);
-        *o = r * r;
-    }
-    if invalid {
+    if !qdot::tanh::relu2_clamp(up, scale, out) {
         let bad = up.iter().find(|u| !u.is_finite());
         panic!("relu2_clamp: non-finite activation value {bad:?}");
     }
@@ -7752,8 +7746,11 @@ pub fn warm_share(
 #[cfg(test)]
 mod tests {
 
-    /// `relu2_clamp_into` is Mistral 5's `clamped_relu2` value for value (the host reference's), the
+    /// `relu2_clamp_into` is Mistral 5's `clamped_relu2` (the host reference's) within 1e-6 of the value, the
     /// clamp bites past the scale and a negative input is 0; a non-finite input panics by name.
+    /// PIN(2026-12-23): it was bit for bit while both called libm's `tanhf`. The combine runs
+    /// `qdot::tanh` now: 3 ulp of its own and libm's 2.5 at most, twice through the square, is 6.6e-7 [derived];
+    /// the reference's own test against its frozen values holds the same 1e-6.
     #[test]
     fn relu2_clamp_is_the_reference_clamp() {
         let up = [-40.0f32, -1.5, 0.0, 0.25, 3.0, 15.9, 16.0, 40.0, 1.0e4];
@@ -7761,7 +7758,7 @@ mod tests {
         super::relu2_clamp_into(&up, 16.0, &mut out);
         for (o, u) in out.iter().zip(up) {
             let want = crate::arch::mistral5::moe::clamped_relu2(u, 16.0);
-            assert_eq!(o.to_bits(), want.to_bits(), "{u}: {o} vs {want}");
+            assert!((o - want).abs() <= 1e-6 * want, "{u}: {o} vs {want}");
         }
         assert_eq!(out[0], 0.0);
         assert!(out[8] <= 256.0 && out[8] > 255.0, "{}", out[8]);

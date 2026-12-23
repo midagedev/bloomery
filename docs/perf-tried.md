@@ -54,6 +54,7 @@ When a round ends without merging its speed claim, add its row here in the same 
 | Idle workers prefetch the next weights into the bus gaps (`idle-prefetch` branch) | CPU decode | wo span −19 %, MoE down +29 %, −9.5 % in all (rig-log:cpu-dispatch-plan.md:63) | The gap is the main thread's critical path; filling the bus slows it | — |
 | Transparent huge pages for the weight arena | CPU decode | THP 7.9 GB confirmed, no difference (rig-log:cpu-dispatch-plan.md:63) | — | — |
 | `BLOOMERY_SPIN=0` at 32 threads (one per core) | CPU pool | A loss: 4.2503 → 3.7913 tok/s, spin on → off (rig-log:facts.md:57) | Spinning pays while threads ≤ cores | Oversubscribed pools only |
+| `BLOOMERY_SPIN=200000` (ten times the default spin before a worker parks) | Mistral 5 Nano, drafted and plain, 5090 + 32 cores | Conversation −0.4 / +5.6 / +11.1 / +5.8 % over four pairs, plain +12.8 / +1.2 %, prose −4.9 / +0.8 % ([`m5dec-spin`](cards/m5dec-spin.card)); undecided, the default stays | The gain is in the rounds where other work held 2 to 8 cores; a quiet round parks few workers inside a window and gains nothing | A host whose cores other work shares, or a model whose services lie more than 0.3 ms apart |
 | Split the fused CPU attention per row into latent halves (`BLOOMERY_ATTN_HALVES=2`) | CPU attention | depth 4096 9.87 → 10.50 ms a step, depth 1024 3.06 → 3.57 ([fa8f54bdf](https://github.com/midagedev/bloomery/commit/fa8f54bdf)) | Lever off | A key split (changes the float order) |
 | IQ1_S one-column host dot: stack loads instead of 32 `vpextrw` index extractions | Ergo 1.8 bpw host tier, znver3 | T = 32 −7 %, T = 1 −6 % ([`iqhost-ergo-kernels`](cards/iqhost-ergo-kernels.card)) | — | — |
 | Lane tail-block floor in the pool (k31lane2) | fixture ab-decode | −0.12 % ± 1.6, 6 rounds ([`k31lane-ab`](cards/k31lane-ab.card)) | Under the dispatch scatter | — |
@@ -89,6 +90,7 @@ When a round ends without merging its speed claim, add its row here in the same 
 
 | Idea | Where | Result | Why not | Revisit if |
 |---|---|---|---|---|
+| Two drafts in every window, without the stop on their probability | Mistral 5 Nano MTP, 5090 + host, greedy, 1,200 ids | 217.4 against 227.7 tok/s on conversation, 233.8 against 244.4 on prose, 3 rounds ([`m5dec-fork`](cards/m5dec-fork.card)) | A row the trunk refuses still costs its 0.8 ms, most of it host experts | A verify whose rows cost under 0.4 ms |
 | n-gram drafting on the prompt set | CPU decode | 1.19 accepted a step against a 1.39 break-even (rig-log:cpu-dispatch-plan.md:60) | — | — |
 | The Markov head alone as a draft | DSpark | acc/positions 0.059–0.077 on five corpora against 0.34–0.36 break-even (rig-log:research/markov-accept-e6-report.md:3) | — | — |
 | A margin guard that re-steps wide-verify rows | Inkling 2 recall draft | No help (widemargin, PR #1235) | — | — |
@@ -127,6 +129,7 @@ When a round ends without merging its speed claim, add its row here in the same 
 
 | Idea | Where | Derivation | Revisit if |
 |---|---|---|---|
+| Mistral 5 Nano's take-back run beside the next draft instead of before it | 5090 | The take-back reads 0.03 to 0.05 ms of a 7.5 ms window without a profiler ([`m5dec-tanh`](cards/m5dec-tanh.card)); the 0.3 ms an nsys trace shows there is the trace's: under 0.5 % | — |
 | L2 persistence window for hot tensors | GPU decode | No hot tensor fits the 6 MB L2 (rig-log:plan-ledger.md:1151) | **Open again on the 5090** (96 MB L2) |
 | FP8 KV cache, storage only | KV cache | sm_86 has no FP8 math, and e4m3 KV has the bytes of our q8_0 KV (rig-log:plan-triage.md:3574) | Only if FP8 attention math is wanted (sm_120) |
 | Q4_0 for decode speed | GPU decode | Not issue-bound (rig-log:plan-ledger.md:1151) | — |

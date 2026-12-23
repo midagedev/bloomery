@@ -936,6 +936,9 @@ mod gate {
         )
     }
 
+    /// A lookup's outputs on the host: the rows, the positions and the key count.
+    type Looked = (Vec<f32>, Vec<u32>, Vec<u32>);
+
     /// One `enqueue_embed_lookup` of `ids` from `w`'s token table over `width` values a row:
     /// the outputs read back, or the owner's refusal.
     fn lookup(
@@ -943,7 +946,7 @@ mod gate {
         q38: &Q38Kernels,
         w: &Weights,
         (ids, pos0, first, width): (&[u32], u32, usize, usize),
-    ) -> Result<(Vec<f32>, Vec<u32>, Vec<u32>), bloomery_gpu::GpuError> {
+    ) -> Result<Looked, bloomery_gpu::GpuError> {
         let stream = gpu.stream();
         let ids_dev = DeviceBuffer::from_host(stream, ids)?;
         let pos0_dev = DeviceBuffer::from_host(stream, &[pos0])?;

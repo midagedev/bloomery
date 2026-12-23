@@ -1166,6 +1166,10 @@ struct Layer {
 
 /// A layer's projections. K and V hold every key head: `n_kv · head_dim` rows each, key head
 /// `h`'s from row `h · head_dim`.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one a layer, made once at load and never moved after"
+)]
 enum Mats {
     /// Q8_0 rows, each projection its own.
     Q8 {

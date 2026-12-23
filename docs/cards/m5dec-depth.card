@@ -1,0 +1,18 @@
+# m5dec (2026-12-23): how many drafts a window takes: at most three at the stop 0.7 / 0.4 (another draft while the joint chance is 0.7, a draft
+# verified from 0.4) or four, against at most two at 0.5 / 0.5; the structured text over 7,000 ids, prose and conversation over 1,200.
+# [measured, m5dec-tanh] struct at 1,200 ids: 2.33 ids a window of 7.44 ms at two, 2.53 of 8.0 at three, +0.9 %; conv 1.81 and 1.90, -3.6, -2.5, +4.2 %.
+# [measured, the reference engine] its structured answer goes 386 tok/s at 1,200 ids -> 493 at 8,192: the text repeats its form, so the later drafts
+# are kept more often the longer it runs, and a third draft earns more there than at 1,200.
+# [derived] at a joint 0.8 for the third draft a window of 8.0 ms keeps ~3.1 against 2.6 of 7.4 at two: +4 to +12 %.
+kind: ab
+question: is a third draft worth its row on a long structured answer?
+term: decode tok/s after the structured text's prompt, n=7000, generate_mistral5 --placed --ctx 9216, BLOOMERY_DRAFT=mtp, greedy, RTX 5090,
+  (k3 - k2) / k2 paired by round; four drafts, prose and conversation are recorded beside it
+unit: %
+predict: +4..+12
+rounds: 2
+sd: 0.7 % assumed: two rounds of an arm parted by 0.4 % on this text in m5dec-tanh
+condition: one binary, the arms alternating inside one lease, no build of this track beside it
+decide-in: three drafts at 0.7 / 0.4 become the default if conv and prose do not lose by more than 1 %
+decide-below: two drafts stay, and the stop is priced again from this lease's kept counts
+decide-above: the same as in, and four drafts are read for the maximum

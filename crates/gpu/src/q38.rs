@@ -1418,6 +1418,10 @@ fn grid(what: &'static str, n: usize) -> Result<LaunchConfig1D, GpuError> {
 /// The checks and the launch geometry every embedding lookup shares: a table of `n_rows` rows
 /// of `width` values, the unit's ids, the position word and the three outputs sized to them.
 /// Returns the launch (one thread a value), `first` and `n_rows` as launch words.
+#[allow(
+    clippy::type_complexity,
+    reason = "the lookup's five buffers, named where they are read"
+)]
 fn embed_geometry(
     what: &'static str,
     (n_rows, width): (usize, usize),
@@ -2213,7 +2217,7 @@ mod tests {
     const ROWS: usize = 16;
     const K: usize = 4 * NV_BLOCK_VALUES;
     /// The tensor scale of Muse Glimmer's embedding.
-    const SCALE: f32 = 0.001_069_568_437_346_800_8;
+    const SCALE: f32 = 0.001_069_568_4;
 
     /// A table of `ROWS` NVFP4 rows whose bytes run every code byte (`0..=255`) and every defined
     /// scale byte (`0..=0x7E`): code byte `n` of the table is `167·n mod 256` (167 is odd, so each run

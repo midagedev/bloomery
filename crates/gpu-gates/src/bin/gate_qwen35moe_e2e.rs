@@ -4698,7 +4698,7 @@ mod gate {
         drop(off);
         let (mut on, mid) = e_open(host, true)?;
         let word = match mid {
-            Some(Residency::Mid { pinned, spares }) => format!("mid-p{pinned}-s{spares}"),
+            Some(r @ Residency::Mid { .. }) => r.word(),
             _ => return Err("no residency to run".into()),
         };
         println!("residency: {word} over the plan's card experts");

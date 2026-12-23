@@ -29,6 +29,8 @@
 //! `generate_mistral5 --write-draft` writes, which the lookup of a `.gguf` path finds under
 //! `$BLOOMERY_DATA/derived`). Both give the card the same bytes.
 
+use bloomery_gpu::checkpoint::saved::Spans;
+use bloomery_gpu::draft::DraftHead;
 use bloomery_gpu::head::{Head, HeadNorm};
 use bloomery_gpu::host::swap::BoundaryAt;
 use bloomery_gpu::model::HostServed;
@@ -50,6 +52,7 @@ use std::path::{Path, PathBuf};
 use super::placed::HostEmbed;
 use super::{Body, card_of};
 use crate::block::{BlockIn, FfnIn, FfnSites, MoeSites, Program, ReaderIn, WriterIn};
+use crate::draft_rows::RowHead;
 use crate::mixer::{Dims, LayerIn, MixerCall, Mixers, WordsAt, attn_qkv, gdp_shape, indexer_kw};
 use crate::moe::{MoeSpec, N_EXPERT};
 use crate::wide::WideSpec;
@@ -94,6 +97,10 @@ pub struct Draft {
     hnorm: DeviceBuffer<f32>,
     ones: DeviceBuffer<f32>,
     head: Head,
+    /// The head over the listed rows of the vocabulary; `None` for a vocabulary shorter than a list.
+    row_head: Option<RowHead>,
+    /// The head a draft's id comes from.
+    head_of: DraftHead,
     eh_proj: String,
     dim: usize,
     eps: f32,
@@ -376,6 +383,59 @@ impl Draft {
             .map(|b| b.num_bytes())
             .sum::<usize>()
             + self.head.resident_bytes()
+            + self.row_head.as_ref().map_or(0, RowHead::bytes)
+    }
+
+    /// The ids a trunk pass reads: those the listed head may propose from the next draft on.
+    pub(super) fn note(&mut self, ids: &[u32]) {
+        if let Some(h) = self.row_head.as_mut() {
+            h.note(ids);
+        }
+    }
+
+    /// The head the draft scores with ([`Draft::set_head`]).
+    #[must_use]
+    pub fn head(&self) -> DraftHead {
+        self.head_of
+    }
+
+    /// The head the next drafts' ids come from: the listed rows (the load's, where it opened a list)
+    /// or the whole vocabulary, whose logits [`Draft::read_last`] reads. Refused by name: the listed
+    /// rows on a draft that opened none.
+    pub fn set_head(&mut self, head: DraftHead) -> Result<(), GpuError> {
+        head.check_opened(WHAT, self.row_head.is_some())?;
+        self.head_of = head;
+        Ok(())
+    }
+
+    /// What a sequence state copies of the draft ([`crate::seq`]): its attention block's rows of the
+    /// positions below `n` ([`Mixers::lend`]). Refused by name if its block keeps a recurrent state,
+    /// which this form would leave out.
+    pub(crate) fn lend(&mut self, n: usize) -> Result<Vec<Spans<'_>>, GpuError> {
+        let (rows, recurrent) = self.mixers.lend(n)?;
+        if !recurrent.is_empty() {
+            return Err(GpuError::shape(
+                WHAT,
+                "a next-token block with a recurrent state: a sequence state carries its rows alone",
+            ));
+        }
+        Ok(rows)
+    }
+
+    /// The rows of the last `k` of `n` positions zeroed ([`Mixers::clear_rows`]): the last one waits
+    /// for the token after it, so a state put back holds whatever row stood there when it was taken.
+    pub(crate) fn clear_last(
+        &mut self,
+        stream: &CudaStream,
+        (n, k): (usize, usize),
+    ) -> Result<(), GpuError> {
+        self.mixers.clear_rows(stream, n.saturating_sub(k)..n)
+    }
+
+    /// The listed head: the ids it may propose, and its last id with that id's probability among
+    /// them (a gate's read). `None` on a draft that opened no list.
+    pub fn row_head(&self) -> Option<&RowHead> {
+        self.row_head.as_ref()
     }
 
     /// The draft over `tokens.len()` rows from position `pos`: row `i` reads `tokens[i]` and the
@@ -477,14 +537,24 @@ impl Draft {
                 host_pitch: d * 4,
             },
         )?;
-        self.head.enqueue(gpu, w_head)
+        match (self.head_of, self.row_head.as_mut()) {
+            (DraftHead::Rows, Some(rows)) => {
+                rows.enqueue(gpu, &self.k, (w_head, &names::output()), self.head.input())
+            }
+            _ => self.head.enqueue(gpu, w_head),
+        }
     }
 
-    /// The argmax of the head the last [`Draft::rows`] enqueued: waits for the card.
-    fn token(&mut self, gpu: &Gpu) -> Result<u32, GpuError> {
+    /// The argmax of the head the last [`Draft::rows`] enqueued and, off the listed head, its
+    /// probability: waits for the card.
+    fn token(&mut self, gpu: &Gpu) -> Result<(u32, Option<f32>), GpuError> {
+        if let (DraftHead::Rows, Some(rows)) = (self.head_of, self.row_head.as_ref()) {
+            let (id, p) = rows.token(gpu)?;
+            return Ok((id, Some(p)));
+        }
         let ids = self.head.tokens(gpu)?;
         ids.first()
-            .copied()
+            .map(|id| (*id, None))
             .ok_or_else(|| GpuError::shape(WHAT, "the draft head read no id"))
     }
 
@@ -679,6 +749,7 @@ impl Body {
         let mixers = Mixers::new(gpu, dims, vec![Some(layer)], (DRAFT_ROWS, ctx))?;
         let d = hp.n_embd;
         let rows = |n: usize| DeviceBuffer::<f32>::zeroed(stream, DRAFT_ROWS * n);
+        let row_head = RowHead::new(gpu, hp.n_vocab)?;
         let draft = Draft {
             prog,
             mixers,
@@ -692,6 +763,11 @@ impl Body {
             hnorm: DeviceBuffer::from_host(stream, &hnorm)?,
             ones: DeviceBuffer::from_host(stream, &vec![1.0f32; d])?,
             head: Head::with_norm(gpu, w_trunk, hp.rms_eps, 1, HeadNorm::Mixed)?,
+            head_of: match row_head {
+                Some(_) => DraftHead::Rows,
+                None => DraftHead::Full,
+            },
+            row_head,
             eh_proj: nb(b, names::NEXTN_EH_PROJ),
             dim: d,
             eps: hp.rms_eps,
@@ -699,10 +775,10 @@ impl Body {
             w,
         };
         stream.synchronize()?;
+        let made = body.beside_bytes() + draft.bytes() as u64;
         // The plan's terms for what is made here: its reserve and its position scratch at `ctx`
         // (the trunk's score rows at its pass rows and the draft's cache, score and key rows).
         let per_pos = PASS_SCORE_ROW * body.cap() as u64 + DRAFT_POS_BYTES;
-        let made = body.beside_bytes() + draft.bytes() as u64;
         body.draft = Some(draft);
         // Before the check: a captured verify's heads are the model's, and count against the plan too.
         Body::capture_verifies(model)?;
@@ -774,6 +850,23 @@ impl Body {
         next: &[u32],
         k: usize,
     ) -> Result<Vec<u32>, GpuError> {
+        Ok(Body::draft_while(model, pos, next, k, |_| true)?.0)
+    }
+
+    /// [`Body::draft`] that takes the next draft only while `more`, given the probability of each
+    /// draft so far (`None` off the whole head, which reads none), says so; the first draft is always
+    /// taken. The drafts and their probabilities.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the drafts beside their probabilities, one tuple"
+    )]
+    pub fn draft_while(
+        model: &mut GpuModel<Body>,
+        pos: u32,
+        next: &[u32],
+        k: usize,
+        more: impl Fn(&[Option<f32>]) -> bool,
+    ) -> Result<(Vec<u32>, Vec<Option<f32>>), GpuError> {
         let reads = model.reads();
         let (gpu, w, body) = model.body_parts(WHAT)?;
         let (p0, m) = body.last_pass;
@@ -800,6 +893,7 @@ impl Body {
         })?;
         let at = (pos - p0) as usize;
         let mut out = Vec::with_capacity(k);
+        let mut sure = Vec::with_capacity(k);
         let rows = DRAFT_ROWS.min(body.mixers.cap());
         for (c, chunk) in next.chunks(rows).enumerate() {
             let head = (c + 1) * rows >= r;
@@ -816,9 +910,13 @@ impl Body {
             body.boundary_due = false;
             p.at_boundary(gpu.stream(), BoundaryAt::Ahead { reads })?;
         }
-        let mut tok = draft.token(gpu)?;
+        let (mut tok, p) = draft.token(gpu)?;
         out.push(tok);
+        sure.push(p);
         for j in 1..k {
+            if !more(&sure) {
+                break;
+            }
             let p = pos + (r - 1 + j) as u32;
             let hidden = if draft.mutant == Some(Mutant::TrunkDepth) {
                 // The defect: the trunk's last kept row again, not the draft's own output.
@@ -828,10 +926,12 @@ impl Body {
                 (None, 0)
             };
             draft.rows((gpu, w), embed, hidden, p, (&[tok], true))?;
-            tok = draft.token(gpu)?;
+            let p;
+            (tok, p) = draft.token(gpu)?;
             out.push(tok);
+            sure.push(p);
         }
-        Ok(out)
+        Ok((out, sure))
     }
 }
 

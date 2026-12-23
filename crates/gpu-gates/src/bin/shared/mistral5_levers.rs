@@ -10,7 +10,7 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::xstream::{XMode, XStreamBody};
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_mistral5::body::Body;
-use bloomery_gpu_mistral5::body::placed::{residency_at, xstream_word};
+use bloomery_gpu_mistral5::body::placed::{RESIDENCY_SERVING, residency_at, xstream_word};
 use bloomery_levers::{HostCfg, ResidencyPick, ResidencyWhy, UnhostedPool};
 use model::arch::mistral5::place::PlanInputs;
 use model::placement::Plan;
@@ -48,7 +48,9 @@ pub fn pick(
             word,
             why: ResidencyWhy::Set,
         },
-        None => bloomery_levers::residency_unset(residency_at(rows, fixed)),
+        None => {
+            bloomery_levers::residency_unset(residency_at(rows, fixed)).serving(RESIDENCY_SERVING)
+        }
     };
     let residency =
         bloomery_gpu_gates::residency::at_plan(UnhostedPool::NotCarried, plan, 0, asked)?;

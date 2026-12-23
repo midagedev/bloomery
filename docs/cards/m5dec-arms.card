@@ -1,0 +1,24 @@
+# m5dec (2026-12-23): the residency machine and the draft's own levers apart, each its own arm, on the conversation text at the length the
+# other engine's bench runs. One binary (d2: the edited tree); the arm differs by flags and environment alone:
+#   base   mid-p0-s1, even slots, the whole head, two drafts always
+#   draft  the listed head (67,584 rows), a window stops under a joint chance of 0.7
+#   rule   quick-p0-s2 at every row, cap 24, lead 1, one miss, decay 0.98
+#   slots  the card slots by block fitted on 32 other texts
+#   both   rule and slots
+#   all    draft, rule and slots
+# [derived, replay of the engine's own routes, 1,200 ids, windows of 3 rows with 2 kept] host experts a window 96 base, 63 rule, 85 slots, 50 both;
+# the leg 3.54, 2.37, 3.21, 2.00 ms. [measured, m5dec-base] base is 10.45 ms a window at a leg of 4.66 ms over 114.8 experts, a fifth above the replay's.
+# The host computes beside the card's mixer and card experts, so only part of the leg is on the clock: between the texts and lengths measured a
+# shorter leg gave back 0.42 to 0.75 of itself. Both should cut 1.8 to 2.2 ms of leg, 0.8 to 1.7 ms of window.
+kind: ab
+question: how much of the drafted window do the residency rule and the slots by block save, and how much the draft's own levers?
+term: decode tok/s after the conversation text's 39 ids, n=1200, generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=mtp, k=2, greedy, RTX 5090;
+  (both - base) / base paired by round; the other arms are recorded beside it
+unit: %
+predict: +7..+18
+rounds: 3
+sd: 1.5 % assumed over 3 rounds: two loads of one arm at this length parted by 1 to 3 % in the m5cap leases of 2026-12-22
+condition: one binary, six arms alternate inside one lease, the first arm rotates by round, TIMING_GPU set so the take waits for an empty card
+decide-in: rule and slots go into the common owner with these constants, and prose and struct are timed at once
+decide-below: read late flips and wait on the residency line: copies that land late mean a lower cap or an earlier staging, not a better rule
+decide-above: read the ids of the arms: a text that ends in repetition routes to few experts and flatters the rule

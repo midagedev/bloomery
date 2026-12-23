@@ -485,7 +485,7 @@ mod gate {
         println!(
             "arm stream residency mid pinned={pinned} spares=1 over {slots} card experts (plan values)"
         );
-        Ok(Residency::Mid { pinned, spares: 1 })
+        Ok(Residency::mid(pinned, 1))
     }
 
     /// A card budget that keeps `share(e)` of the routed expert bytes on `machine`'s stage card, `e` the bytes it keeps

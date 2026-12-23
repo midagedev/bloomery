@@ -9,7 +9,7 @@ use bloomery_gpu::gemm::{Gemm32Kernels, GemmKernels, GemmRoute};
 use bloomery_gpu::site::{self, WideIn, WideKernels};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{FaultSink, Gpu, GpuError};
-use cuda_core::DeviceBuffer;
+use cuda_core::{CudaStream, DeviceBuffer};
 
 /// Tokens the gemv covers; past them the wide GEMM runs.
 pub const GEMV_COLS: usize = 8;
@@ -62,8 +62,27 @@ impl Lin {
         m: usize,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
+        self.enqueue_on((gpu, gpu.stream()), (w, name), x, m, y)
+    }
+
+    /// [`Lin::enqueue`] on `stream`, ordered by the caller before its readers. The wide GEMM runs
+    /// on the card's stream alone: a pass past [`GEMV_COLS`] on another is refused by name.
+    pub fn enqueue_on(
+        &self,
+        (gpu, stream): (&Gpu, &CudaStream),
+        (w, name): (&Weights, &str),
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
         if m <= GEMV_COLS {
-            return site::resident_gemv_cols(gpu, None, (w, name), x, m, y);
+            return site::resident_gemv_cols_on(gpu, stream, None, (w, name), x, m, y);
+        }
+        if stream.cu_stream() != gpu.stream().cu_stream() {
+            return Err(GpuError::shape(
+                "mistral5::Lin::enqueue_on",
+                format!("{m} rows on a second stream: at most {GEMV_COLS}"),
+            ));
         }
         if self.filled != Some(m) {
             return Err(GpuError::State {

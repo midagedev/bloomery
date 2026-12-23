@@ -615,7 +615,8 @@ fn placed_residency(
             .map(Some)
             .map_err(GateError::from);
     }
-    tiered::residency_pick(levers, place, plan, false, UnhostedPool::NotCarried).map(Some)
+    let feed = (false, bloomery_levers::RESIDENCY_SERVING);
+    tiered::residency_pick(levers, place, plan, feed, UnhostedPool::NotCarried).map(Some)
 }
 
 /// The weights a seat serves: the official checkpoint folder a directory is, or a GGUF file.

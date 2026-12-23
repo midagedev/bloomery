@@ -1,0 +1,15 @@
+# m5dec (2026-12-23): the same window after the vector combine and the fork (d6), at most three drafts, the stop 0.7 / 0.4, conversation and
+# structured text: which branch of a routed block ends last, and what is left between the passes.
+# [measured, m5dec-tanh] conv window 7.5 ms: drafts 0.95, verify 6.5, host leg 1.55 over 43 host experts (56 us a service); struct 8.0: 1.2, 6.74, 1.3.
+# [measured, m5dec-window-nsys] three rows, forked: kernels 5.92 ms, idle before the joins 1.62 median with 91 host experts.
+# [derived] a routed block's mixer and shared expert are ~97 us; router, hand-off, host and join ~95 to 100 at 56 us of host: the branches are level,
+# so the idle before the joins falls to 0.3 to 1.0 ms a window, and the rest of the verify is kernels.
+kind: profile
+question: is the card's own work the bound of the verify now, or still the host's experts?
+term: card idle before the 28 joins of a verify, mean a window, conversation text, 800 ids, ctx 4608, under nsys, RTX 5090
+unit: ms
+predict: 0.3..1.0
+condition: the timing lease, no other compute process on the card, windows after the first twenty
+decide-in: the next term is the card's: the row cost of a verify and the kernels by bytes; the host leg is left alone
+decide-below: the same, and the head and the drafts are priced first
+decide-above: the host is still the bound: read the main thread's profile of d6 for the next serial term of the leg

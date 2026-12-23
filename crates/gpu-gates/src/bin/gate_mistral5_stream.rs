@@ -114,10 +114,7 @@ mod gate {
     /// The cut block's experts on the card (of 512): the id prefix, the rest the host's.
     const CARD_EXPERTS: u64 = 256;
     /// The machine a server runs by default (as ERNIE 5.5's gate): no pinned expert, one spare slot a block.
-    const RESIDENT: Residency = Residency::Mid {
-        pinned: 0,
-        spares: 1,
-    };
+    const RESIDENT: Residency = Residency::mid(0, 1);
     /// The prompts, one id repeated (every row of a unit routes alike, so a unit's count of each of its experts is near
     /// its rows, past the family's admit floor, 16): `u1` one unit of [`PASS_ROWS`] rows, its last row in the unit whose
     /// pick moved the experts (the card's GEMM form); `u2` two units, the second's rows served by the experts the first

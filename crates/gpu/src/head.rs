@@ -1908,7 +1908,7 @@ mod tests {
         // normed value), so at 1.25 and the multiplier below the scaled logits have an rms near 12
         // against the cap's 20.
         const OUT_SCALE: f32 = 1.25;
-        const MULT: f32 = 0.196_116_135_138_184_04;
+        const MULT: f32 = 0.196_116_14;
         const CAP: f32 = 20.0;
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
         let mut tensors = nvfp4_tensors(

@@ -1,7 +1,11 @@
 //! `gate_mistral5_serve` — the Mistral 5 seat of `bloomery-serve` against the model it serves, on
 //! the Nano's checkpoint folder: the body's checkpoint restore, then the seat on the same folder.
 //!
-//!     gate_mistral5_serve --dir <dir>
+//!     gate_mistral5_serve --dir <dir> [--only <part>]
+//!
+//! `--only` runs the body's clauses and then one of [`PARTS`]: the whole gate loads the folder over
+//! twenty times, and a card that others share is held for one part at a time. A part's end says so
+//! and is not the gate's `PASSED` line; the four parts together are the gate's clauses.
 //!
 //! On the folder `BLOOMERY_REF_MODEL` names (the Nano's). Real tier only (no fixture cut of the
 //! family serves a chat turn). The seat serves its sequences in turns on one card. Every server is
@@ -12,7 +16,7 @@
 //! another's within `gate_mistral5_real`'s split band, not bit for bit).
 //!
 //! The body, in this process, planned as the seat plans an unset `--place` (`Place::A`'s machine,
-//! the levers' plan with the shipped rank, at [`CTX`]) and loaded as the seat loads it (passes of
+//! the levers' plan with the shipped rank and slots, at [`CTX`]) and loaded as the seat loads it (passes of
 //! `PASS_ROWS` rows), then dropped before any server starts:
 //! - `checkpoint_stands_at_the_call_end`: after the prompt call, a cut to its end keeps every
 //!   position of it (`Body::kept`): the call's end checkpoint stands.
@@ -98,14 +102,14 @@
 //!   (the same bytes through the same host kernels, so equal).
 //!
 //! Then the residency and expert-stream levers. The seat's unset is the CLI's (`generate_mistral5
-//! --placed`, `shared/mistral5_levers.rs`): the serving word `mid-p0-s1` by the common pair rule and
+//! --placed`, `shared/mistral5_levers.rs`): the serving word `quick-p0-s2` by the common pair rule and
 //! `admit` beside it (`xstream=admit`), `off` where the plan turns the word `off`. The servers above
 //! are the `off` arm (`BLOOMERY_RESIDENCY=off` set, whose exact-ids clauses a placement that moves
 //! with the prompts cannot hold); the clauses below run the unset seat:
 //! - `off_arm_runs_no_machine`: the off arm's server (the shared clauses') records the `residency
 //!   lever` at `off` with why `set`, and its stderr names `xstream=off` and its prompt `tier census`
 //!   records moved no expert (`streamed` and `promote_bytes` 0).
-//! - `residency_lever_is_honoured`: `--plan` under `BLOOMERY_RESIDENCY=mid-p0-s1` exits 0 and
+//! - `residency_lever_is_honoured`: `--plan` under `BLOOMERY_RESIDENCY=quick-p0-s2` exits 0 and
 //!   prints the `residency lever` record at that word with why `set`, then the `plan` record, then
 //!   the churn pool's `residency host` record; under `off` the record says `off` and no pool
 //!   (FAIL-first: the lever out of the seat's `ACTS_ON` refuses the word by name).
@@ -113,8 +117,9 @@
 //!   environment exits 0 and prints the same three records at the serving word with why `place`,
 //!   the lever before the plan and the pool after it (FAIL-first: `RESIDENCY_UNSET_RUNS` false on
 //!   the seat prints no lever record and no pool).
-//! - `default_runs_no_draft`: that default server loads no draft (no `load draft=mtp` record): the
-//!   seat drafts only under `BLOOMERY_DRAFT=mtp` (FAIL-first: the seat's unset drafting again).
+//! - `default_runs_the_draft`: that default server, with no `BLOOMERY_DRAFT`, prints the `load draft=mtp`
+//!   record and its long answer drafted (`draft_n` > 0) (FAIL-first: the seat's `unset_draft` left at
+//!   the trait's plain path).
 //! - `default_runs_the_bulk_prompt`: that default server, with no `BLOOMERY_BULK_PROMPT` either, loads
 //!   with `bulk_prompt=on (default)` in its load line, and a prompt of [`LONG_REPEATS`] times the body's
 //!   (past the bulk pass's least length) is answered twice, the second time from the checkpoint its
@@ -140,6 +145,7 @@
 //! - `xstream_split_is_refused_by_name`: `BLOOMERY_XSTREAM=split` under the residency word stops
 //!   the server before it listens with the form refusal, whose text says the ring pass has no
 //!   form for the family's experts (FAIL-first by reading: the text is the body's own).
+//!
 //! After the NVMe servers, the images (`--mmproj <folder>`: the folder's own Pixtral tower, seated as a
 //! stage-card reserve the plan counts):
 //! - `tower_reserve_is_planned`: `--plan` with `--mmproj <folder>` exits 0 and plans fewer card experts
@@ -160,6 +166,7 @@
 //!   prompt the same number of tokens as the reference's ids.
 //! - `image_rows_decide_the_answer`: FAIL-first by reading, in the same run: the reference's prompt ids
 //!   with no rows (the `[IMG]` ids as text) answer other ids than with the rows.
+//!
 //! The prompt cache and the files, on servers with the seat's cache on (`cache ram=` above 0, which
 //! turns the shared `saved_state_returns` on too) and a `--slot-save-path` folder:
 //! - `saved_state_returns` (shared): conversation A (1,024 ids), B that takes the slot, A returned
@@ -234,7 +241,6 @@ mod image_prompt;
 ))]
 mod gate {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::time::Duration;
 
     use bloomery_gpu::checkpoint::bytes::{Put, Take};
@@ -253,7 +259,7 @@ mod gate {
     };
     use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
     use model::arch::mistral5::hparams::Hparams;
-    use model::arch::mistral5::place::{plan_inputs, shipped_rank};
+    use model::arch::mistral5::place::{plan_inputs, ship};
     use serde_json::{Value, json};
 
     use crate::serve_gate;
@@ -293,9 +299,9 @@ mod gate {
     /// host set from the page cache.
     const LISTEN_POLLS: usize = 1000;
 
-    /// The residency word the lever clauses run: the common serving word (no seed expert pinned,
-    /// one slot a layer freed for flips), the one the seat resolves unset.
-    const MID: &str = "mid-p0-s1";
+    /// The residency word the lever clauses run: the family's serving word, the one the seat
+    /// resolves unset.
+    const SERVING: &str = "quick-p0-s2";
 
     /// The off arm's word: every server whose clause compares ids with the body's or with a truth
     /// run starts under it set, since the seat's unset is the machine and the placement of a
@@ -346,6 +352,32 @@ mod gate {
     /// The body clauses' prompt, the ids the body answered and its plan's shape.
     type Body3 = (Vec<u32>, Vec<u32>, Shape);
 
+    /// What `--only` names, in the order the whole gate runs them: the shared clauses and the body's
+    /// ids on a server; drafts against plain steps; the experts' machine, tiers and levers; images
+    /// and cache files.
+    const PARTS: [&str; 4] = ["seat", "drafts", "machine", "files"];
+
+    /// The gate's arguments: its folder of logs, and the part `--only` names.
+    fn args_of() -> Result<(PathBuf, Option<&'static str>), GateError> {
+        let usage = format!("usage: {WHAT} --dir <dir> [--only {}]", PARTS.join("|"));
+        let (mut dir, mut only) = (None, None);
+        let mut it = std::env::args().skip(1);
+        while let Some(flag) = it.next() {
+            let v = it
+                .next()
+                .ok_or_else(|| format!("{flag} needs a value: {usage}"))?;
+            match flag.as_str() {
+                "--dir" => dir = Some(PathBuf::from(v)),
+                "--only" => {
+                    let part = PARTS.into_iter().find(|p| *p == v);
+                    only = Some(part.ok_or_else(|| format!("no part {v:?}: {usage}"))?);
+                }
+                other => return Err(format!("unknown argument {other:?}: {usage}").into()),
+            }
+        }
+        Ok((dir.ok_or(usage)?, only))
+    }
+
     pub fn run() -> Result<(), GateError> {
         let folder = ref_model_path()?;
         let layers = model_file::with_header(&folder, |split| {
@@ -366,38 +398,52 @@ mod gate {
             // at each prompt call's start and end (`app::arch::mistral5`'s `Batch::cut`).
             cut: serve_gate::Cut::CheckpointBand,
         };
-        let dir = serve_gate::dir_of(&c)?;
+        let (dir, only) = args_of()?;
+        let runs = |part: &str| only.is_none_or(|o| o == part);
         std::fs::create_dir_all(&dir)?;
         let mut ok = true;
         let (prompt, body_ids, shape) = body_clauses(&folder, &mut ok)?;
-        ok &= serve_gate::second_slot_is_served(
-            &serve_gate::SecondSlot::of(&c, &folder, Pass::Turns),
-            &dir,
-        )?;
-        // The off arm: the shared clauses' exact holds and the body's ids need the experts where the
-        // plan put them, which the seat's unset machine does not keep.
-        ok &= serve_gate::served_with_more(
-            &c,
-            &dir,
-            serve_gate::Ask::THINK_SPAN,
-            (true, &[(bloomery_levers::RESIDENCY, Some(OFF))]),
-            &mut |url: &dyn Fn(&str) -> String, d: &Path| {
-                seat_clauses(url, d, (&prompt, &body_ids, &shape))
-            },
-        )?;
-        let seat = SeatGate {
-            model: c.model,
-            kinds: c.kinds,
-        };
-        ok &= crate::mistral5_serve_drafts::clauses(&seat, (&folder, CTX), &dir, &prompt)?;
-        ok &= nvme_tier_answers_as_the_body(&c, &dir, (&prompt, &body_ids, &shape))?;
-        ok &= off_arm_runs_no_machine(&c, &dir)?;
-        ok &= residency_lever_is_honoured(&c, &dir)?;
-        ok &= residency_unset_runs_the_serving_word(&c, &dir)?;
-        ok &= default_levers(&c, &dir, (&prompt, &body_ids, &shape))?;
-        ok &= xstream_refusals(&c, &dir)?;
-        ok &= image::clauses(&c, &dir, &folder)?;
-        ok &= file_clauses(&c, &dir)?;
+        if runs("seat") {
+            ok &= serve_gate::second_slot_is_served(
+                &serve_gate::SecondSlot::of(&c, &folder, Pass::Turns),
+                &dir,
+            )?;
+            // The off arm: the shared clauses' exact holds and the body's ids need the experts where
+            // the plan put them, which the seat's unset machine does not keep.
+            ok &= serve_gate::served_with_more(
+                &c,
+                &dir,
+                serve_gate::Ask::THINK_SPAN,
+                (true, &[(bloomery_levers::RESIDENCY, Some(OFF))]),
+                &mut |url: &dyn Fn(&str) -> String, d: &Path| {
+                    seat_clauses(url, d, (&prompt, &body_ids, &shape))
+                },
+            )?;
+            // Reads the log of the server just above.
+            ok &= off_arm_runs_no_machine(&c, &dir)?;
+        }
+        if runs("drafts") {
+            let seat = SeatGate {
+                model: c.model,
+                kinds: c.kinds,
+            };
+            ok &= crate::mistral5_serve_drafts::clauses(&seat, (&folder, CTX), &dir, &prompt)?;
+        }
+        if runs("machine") {
+            ok &= nvme_tier_answers_as_the_body(&c, &dir, (&prompt, &body_ids, &shape))?;
+            ok &= residency_lever_is_honoured(&c, &dir)?;
+            ok &= residency_unset_runs_the_serving_word(&c, &dir)?;
+            ok &= default_levers(&c, &dir, (&prompt, &body_ids, &shape))?;
+            ok &= xstream_refusals(&c, &dir)?;
+        }
+        if runs("files") {
+            ok &= image::clauses(&c, &dir, &folder)?;
+            ok &= file_clauses(&c, &dir)?;
+        }
+        if let (Some(part), true) = (only, ok) {
+            println!("{WHAT}: part {part} passes; the gate is all of {PARTS:?}");
+            return Ok(());
+        }
         serve_gate::finish(&c, ok)
     }
 
@@ -453,9 +499,7 @@ mod gate {
         let a = Place::A.on_host()?;
         let machine = a.machine(None, None)?(inputs.model.layers);
         let mut place = inputs.plan_levers(&levers)?;
-        if place.expert_rank.is_none() {
-            place.expert_rank = shipped_rank(&inputs.model)?.map(Arc::new);
-        }
+        ship(&inputs.model, &mut place)?;
         let plan = inputs.plan(&machine, CTX, &place)?;
         let shape = Shape::of_log(&record::plan(a.name(), &machine, &plan).emit(true))?
             .ok_or("the gate's own plan record reads back as no plan record")?;
@@ -582,7 +626,7 @@ mod gate {
         let last = ids[STEPS - 1];
         // The state at `pos` first, then the truth: STEPS more steps on the live model.
         let s = seq_save(m)?;
-        let derived = seq_bytes(hp, pos as usize, s.points().len())?;
+        let derived = seq_bytes(hp, pos as usize, (s.points().len(), false))?;
         let (truth, truth_rows) = steps_from(m, &[last], STEPS)?;
         println!(
             "state: saved {} positions with points {:?}, {} host bytes; the bytes derived from \
@@ -1194,15 +1238,16 @@ mod gate {
                 &[(bloomery_levers::RESIDENCY, word)],
             )
         };
-        let (mid_status, mid, _) = plan_under("plan-residency-mid", Some(MID))?;
+        let (mid_status, mid, _) = plan_under("plan-residency-mid", Some(SERVING))?;
         let (off_status, off, _) = plan_under("plan-residency-off", Some(OFF))?;
-        let mid_ok =
-            mid_status.success() && residency_lever_is(&mid, MID, "set")? && hosted_in_order(&mid)?;
+        let mid_ok = mid_status.success()
+            && residency_lever_is(&mid, SERVING, "set")?
+            && hosted_in_order(&mid)?;
         let off_ok = off_status.success()
             && residency_lever_is(&off, OFF, "set")?
             && no_residency_host(&off)?;
         println!(
-            "residency: {MID} set with the pool after the plan {mid_ok}; off set with no pool \
+            "residency: {SERVING} set with the pool after the plan {mid_ok}; off set with no pool \
              {off_ok}"
         );
         check(&mut ok, "residency_lever_is_honoured", mid_ok && off_ok);
@@ -1224,10 +1269,10 @@ mod gate {
             &[(bloomery_levers::RESIDENCY, None)],
         )?;
         let held = status.success()
-            && residency_lever_is(&unset, MID, "place")?
+            && residency_lever_is(&unset, SERVING, "place")?
             && hosted_in_order(&unset)?;
         println!(
-            "residency: unset prints the lever at {MID} with why place, then the plan, then the \
+            "residency: unset prints the lever at {SERVING} with why place, then the plan, then the \
              churn pool {held}"
         );
         check(&mut ok, "residency_unset_runs_the_serving_word", held);
@@ -1313,18 +1358,14 @@ mod gate {
         let (st, text) = asked?;
         std::fs::write(d.join("as_the_body.json"), &text)?;
         let served = ids_of(&json_of("/completion", st, &text)?["tokens"])?;
-        let lever = residency_lever_is(&log, MID, "place")?;
+        let lever = residency_lever_is(&log, SERVING, "place")?;
         let word = xstream_word(&log_text);
         let (n, streamed, promoted) = prompt_moves(&log)?;
         println!(
-            "default: residency lever {MID} place {lever}; the load's xstream word {word:?}; {n} \
+            "default: residency lever {SERVING} place {lever}; the load's xstream word {word:?}; {n} \
              prompt census records moved {streamed} host slots to the card and {promoted} B onto it"
         );
         let drafted = log.first(&record::LOAD_DRAFT_HYBRID)?.is_some();
-        println!(
-            "default: a draft loaded {drafted} (the seat drafts only under BLOOMERY_DRAFT=mtp)"
-        );
-        check(&mut ok, "default_runs_no_draft", !drafted);
         let bulk = log_text
             .split_once("bulk_prompt=")
             .and_then(|(_, rest)| rest.lines().next());
@@ -1335,6 +1376,13 @@ mod gate {
         let second = json_of("/completion", st, &text)?;
         let (one, two) = (ids_of(&first["tokens"])?, ids_of(&second["tokens"])?);
         let kept = second["timings"]["cache_n"].as_u64();
+        let draft_n = first["timings"]["draft_n"].as_u64();
+        println!("default: a draft loaded {drafted}; the long answer's draft_n {draft_n:?}");
+        check(
+            &mut ok,
+            "default_runs_the_draft",
+            drafted && draft_n.is_some_and(|n| n > 0),
+        );
         println!(
             "default: {} ids: {one:?}, prompt_n {}; again {two:?}, cache_n {kept:?}",
             long_ids.len(),
@@ -1423,7 +1471,7 @@ mod gate {
             c,
             (dir, "xstream-split"),
             &[
-                (bloomery_levers::RESIDENCY, Some(MID)),
+                (bloomery_levers::RESIDENCY, Some(SERVING)),
                 (bloomery_levers::XSTREAM, Some("split")),
             ],
             "the ring pass has no form for",
@@ -1500,7 +1548,7 @@ mod gate {
             choice["message"]["content"]
         );
         // The same turn streamed: the call's name and arguments in the deltas, then `[DONE]`.
-        let mut streamed_body = body.clone();
+        let mut streamed_body = body;
         streamed_body["stream"] = json!(true);
         let (st, text) = curl(&url("/v1/chat/completions"), Some(&streamed_body), true)?;
         std::fs::write(dir.join("tool_call_stream.txt"), &text)?;
@@ -1635,7 +1683,7 @@ mod gate {
     fn reuse_answers_as_cold(url: &dyn Fn(&str) -> String, dir: &Path) -> Result<bool, GateError> {
         let ask1 = json!([{ "role": "user", "content": "Write a short Python function that returns the n-th Fibonacci number." }]);
         let (first, _, _) = turn(url, dir, "reuse_turn1", (&ask1, true))?;
-        let mut ask2 = ask1.clone();
+        let mut ask2 = ask1;
         let list = ask2.as_array_mut().ok_or("the turn's messages")?;
         // A reply of the client's own, as an agent's history holds one: its ids part from the
         // tokens the slot decoded at the first one, so the slot goes back to the first turn's
@@ -1694,7 +1742,6 @@ mod gate {
     /// The image clauses (module doc).
     mod image {
         use std::path::Path;
-        use std::sync::Arc;
         use std::time::Duration;
 
         use bloomery_gpu::folder::Folder;
@@ -1707,7 +1754,7 @@ mod gate {
         use bloomery_gpu_gates::{GateError, model_file};
         use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
         use bloomery_gpu_vision::pixtral::Encoder;
-        use model::arch::mistral5::place::{plan_inputs, shipped_rank};
+        use model::arch::mistral5::place::{plan_inputs, ship};
         use serde_json::json;
         use vision::Rgb8;
         use vision::arch::pixtral::TokenLimits;
@@ -1885,9 +1932,7 @@ mod gate {
             let a = Place::A.on_host()?;
             let machine = a.machine(None, None)?(inputs.model.layers);
             let mut place = inputs.plan_levers(&levers)?;
-            if place.expert_rank.is_none() {
-                place.expert_rank = shipped_rank(&inputs.model)?.map(Arc::new);
-            }
+            ship(&inputs.model, &mut place)?;
             place.card_experts_cap = Some(EXPERTS_CAP);
             let plan = inputs.plan(&machine, CTX, &place)?;
             let shape = Shape::of_log(&record::plan(a.name(), &machine, &plan).emit(true))?
@@ -1911,7 +1956,7 @@ mod gate {
                 &mut m,
                 &ids[..n - 1],
                 &[MediaSpan {
-                    at: span.at.clone(),
+                    at: span.at,
                     rows: &rows_bf16,
                 }],
             )?;

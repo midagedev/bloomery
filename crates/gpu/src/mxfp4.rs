@@ -4051,7 +4051,7 @@ mod tests {
                 .map(|&rows| {
                     let mut bytes =
                         crate::test_gguf::nvfp4_random_scales(rows, k, &mut rng, 0x30..0x48);
-                    for (b, block) in bytes.chunks_exact_mut(36).enumerate() {
+                    for (b, block) in bytes.as_chunks_mut::<36>().0.iter_mut().enumerate() {
                         if b % 61 == 0 {
                             block[0] = 1 + rng.below(7) as u8;
                         }

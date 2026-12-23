@@ -3791,18 +3791,23 @@ fn cli_prints_the_table_before_refusing_a_direct_value() {
 
 /// The residency grammar's one owner reads each model's derived word (a P no
 /// list could name ahead) and the spares, and refuses S = 0.
-/// Mutant: a closed word list — `mid-p33-s1` refused.
+/// Mutants: a closed word list — `mid-p33-s1` refused; the set's name read as
+/// `mid` whatever it is.
 #[test]
 fn residency_words_take_any_p_and_s_at_least_1() {
     assert_eq!(residency_word("off"), Some(ResidencyWord::Off));
-    for (v, pinned, spares) in [
-        ("mid-p0-s1", 0, 1),
-        ("mid-p33-s1", 33, 1),
-        ("mid-p138-s2", 138, 2),
+    for (v, set, pinned, spares) in [
+        ("mid-p0-s1", RuleSet::Mid, 0, 1),
+        ("mid-p33-s1", RuleSet::Mid, 33, 1),
+        ("mid-p138-s2", RuleSet::Mid, 138, 2),
+        ("quick-p0-s2", RuleSet::Quick, 0, 2),
+        ("quick-p7-s1", RuleSet::Quick, 7, 1),
     ] {
+        assert_eq!(set.word(pinned, spares), v);
         assert_eq!(
             residency_word(v),
             Some(ResidencyWord::Mid {
+                set,
                 pinned,
                 spares,
                 unhosted: false
@@ -3816,6 +3821,7 @@ fn residency_words_take_any_p_and_s_at_least_1() {
         assert_eq!(
             residency_word(&asked),
             Some(ResidencyWord::Mid {
+                set,
                 pinned,
                 spares,
                 unhosted: true
@@ -3824,7 +3830,15 @@ fn residency_words_take_any_p_and_s_at_least_1() {
         );
         assert!(Kind::Residency.parse(&asked).is_ok(), "{asked}");
     }
-    assert_eq!(residency_word("mid-p33-s0"), None);
+    for v in [
+        "mid-p33-s0",
+        "quick-p0-s0",
+        "quick",
+        "quickmid-p0-s1",
+        "fast-p0-s1",
+    ] {
+        assert_eq!(residency_word(v), None, "{v}");
+    }
     // The suffix ends a `mid` word and nothing else.
     for v in [
         "off-unhosted",

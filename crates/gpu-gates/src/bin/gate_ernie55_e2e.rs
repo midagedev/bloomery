@@ -261,10 +261,7 @@ mod gate {
     const FX_RESIDENT: usize = 4 + 1;
 
     /// The residency a server runs by default: no pinned expert, one spare slot a routed layer.
-    const RESIDENT: Residency = Residency::Mid {
-        pinned: 0,
-        spares: 1,
-    };
+    const RESIDENT: Residency = Residency::mid(0, 1);
 
     /// The greedy steps of a residency history: 48 planning intervals of the rule, which plans
     /// every 4 kept rows (the length of the V4.1 and Mistral Large 4 histories).

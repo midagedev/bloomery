@@ -504,7 +504,7 @@ cell	mistral5	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_s
 cell	mistral5	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	fn save_state(&mut self, out: &mut dyn Write)
 cell	mistral5	cuda	cache_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	fn read_saved(
 cell	mistral5	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
-cell	mistral5	cuda	draft_sampled	waived	the draft verifies greedy requests only: its drafts_sampled is false (serve_seats/mistral5.rs Drafts), so a request that samples takes the plain step	lead|2026-12-19|0.4.9 drafts greedy requests; a sampled verify (the rejection rule over the draft's probabilities) comes after
+cell	mistral5	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs	fn drafts_sampled(&self) -> bool
 cell	mistral5	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	mistral5	cuda	cut	attached	crates/app/src/arch/mistral5.rs	cut_checkpointed(
 row	inkling2	cuda	crates/gpu/src/arch/inkling2/ crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs crates/model/src/arch/inkling2/ crates/app/src/arch/inkling2.rs

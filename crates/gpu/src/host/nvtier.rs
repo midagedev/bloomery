@@ -113,7 +113,7 @@ use engram::direct::{AnonMap, DIRECT_ALIGN, DirectFile, aligned_span};
 use gguf::Split;
 use gguf::shard_dirs::{check_copy, copy_of, copy_path, shard_dirs};
 use model::moe::{Claim, PinRelease, PinToken, Ticket, TicketWait, TierError, TierPin, TierSlots};
-use model::placement::host_lock::{HostFile, HostSet, PageDrop, expert_runs, page_bytes};
+use model::placement::host_lock::{ExpertRuns, HostFile, HostSet, PageDrop, page_bytes};
 use model::placement::paged_drop::{Mark, drop_runs, overlap_of};
 use model::placement::workstation::ArenaGrant;
 use model::placement::{
@@ -456,7 +456,7 @@ struct Run {
 }
 
 /// Each of the `n` experts' runs of routed stack `t` in `split`, `(codes, scales)`, where the
-/// host reads them ([`expert_runs`]): a stack a checkpoint folder locates
+/// host reads them ([`ExpertRuns`]): a stack a checkpoint folder locates
 /// ([`gguf::Place::Stack`]) reads each matrix where the folder keeps it, its codes and, kept as
 /// two planes, its block scales, each in its own shard; every other stack is one run of its file
 /// its experts cut evenly. Refused by name besides the runs' own refusals (a stack the split does
@@ -498,10 +498,11 @@ fn stack_runs(split: &Split, t: &ModelTensor, n: u32) -> Result<Vec<(Run, Option
             format!("{name}: an expert run in a sidecar"),
         )),
     };
+    let stack = ExpertRuns::of(R8Source::rows(split), t, u64::from(n), false)
+        .map_err(|e| GpuError::plan(WHAT, e))?;
     (0..n)
         .map(|id| {
-            let [codes, scales] = expert_runs(R8Source::rows(split), t, u64::from(n), id, false)
-                .map_err(|e| GpuError::plan(WHAT, e))?;
+            let [codes, scales] = stack.runs(id).map_err(|e| GpuError::plan(WHAT, e))?;
             let scales = if scales.1.is_empty() {
                 None
             } else {

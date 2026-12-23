@@ -1,0 +1,20 @@
+# m5decode (2026-12-22): the residency rule's `quick` set on the placed Mistral 5 Nano (a plan every kept row, margin 1, min count 1, two spares a
+# layer) against today's mid-p0-s1 (every 4, cap 24, margin 3, min count 2, one spare).
+# [measured, first take, cap 32, one lease of 4 rounds, n = 1024] +5.5 % +- 9.2: 8,003 flips of which 508 to 928 landed late, the step's wait p95 0.8 to
+# 1.4 ms; and in the union tree's lease at n = 256, 14.1 flips a step, a quarter of them late, 0.61 to 0.68 ms of wait a step. This card's own
+# decide-below: the copies stall the step, so the cap comes down.
+# [measured] a boundary takes the host about 55 us a flip (p50 372 us at 6 flips), and a plain step makes it under the head of the step before
+# (0.46 ms): 8 flips fit there. [measured, replay of the engine's own routes] conversation text, its first 256 steps: host slots 53.4 -> 42.5, the leg
+# 2.21 -> 1.81 ms; three texts the rule was not chosen on, 2,199 steps each: 21.0 -> 12.8 (code), 17.5 -> 8.8 (Korean), 23.4 -> 16.0 (changing topic).
+# [derived] 0.4 to 0.5 ms of a 5.9 ms step, less what the forked mixer already hides of the leg.
+kind: ab
+question: does the quick residency set shorten the placed Nano's plain decode step, with no copy landing late?
+term: decode tok/s after the conversation text's 39 ids, n=1024 (and n=256 beside it), generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=off, RTX
+  5090; arm new = BLOOMERY_RESIDENCY=quick-p0-s2, arm mid = BLOOMERY_RESIDENCY=mid-p0-s1, the unset word; (new - mid) / mid paired by round
+unit: %
+predict: +3..+10
+rounds: 4
+condition: one binary, the arms alternate inside one lease, the first arm rotates by round
+decide-in: quick-p0-s2 becomes Mistral 5's unset word (its own landing)
+decide-below: the set stays a named word and mid-p0-s1 stays the default; the leg was already hidden under the mixer's branch
+decide-above: read the ids: a text that ended in repetition routes to few experts and flatters the rule

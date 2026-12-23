@@ -491,7 +491,7 @@ mod gate {
             ));
         }
         println!("residency mid pinned={pinned} spares=1 over {slots} card experts (plan values)");
-        Ok(Residency::Mid { pinned, spares: 1 })
+        Ok(Residency::mid(pinned, 1))
     }
 
     /// A card budget that keeps the stage card's bytes without experts (its dense, rounding, cache and stage rows,

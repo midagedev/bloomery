@@ -452,6 +452,9 @@ fn set_levers(cmd: &mut Command, levers: &[(&str, Option<&str>)]) {
     }
 }
 
+/// A seat's own clauses on the running server: a request by its path, and the run's folder.
+type More<'a> = &'a mut dyn FnMut(&dyn Fn(&str) -> String, &Path) -> Result<bool, GateError>;
+
 /// [`served_with`], and the seat's own clauses `more` on the same server after the shared ones,
 /// before it stops: `more` gets the server's URL maker and the server's directory, and returns
 /// whether its clauses held. `records_residency` says whether the seat resolves a residency word
@@ -466,7 +469,7 @@ pub fn served_with_more(
     dir: &Path,
     ask: Ask,
     (records_residency, levers): (bool, &[(&str, Option<&str>)]),
-    more: &mut dyn FnMut(&dyn Fn(&str) -> String, &Path) -> Result<bool, GateError>,
+    more: More<'_>,
 ) -> Result<bool, GateError> {
     let mut ok = true;
     let d = dir.join("serve");

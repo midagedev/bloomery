@@ -31,6 +31,8 @@
 #[path = "bulk_mixer.rs"]
 pub(crate) mod bulk;
 
+use std::ops::Range;
+
 use crate::gdp::{GDP_V, GdpConvArgs, GdpDeltaArgs, GdpKernels, GdpShape};
 use bloomery_gpu::checkpoint::saved::Spans;
 use bloomery_gpu::flash_gqa::{
@@ -44,7 +46,7 @@ use bloomery_gpu::indexer_fp8::{
 use bloomery_gpu::rope_neox::q8_plane_lens;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, Pitched, Window, WindowMut, dtod_2d, fill_u32_async, to_host};
-use cuda_core::DeviceBuffer;
+use cuda_core::{CudaStream, DeviceBuffer};
 
 use crate::block::{MixCx, Mixer};
 
@@ -740,6 +742,33 @@ impl Mixers {
         Ok((spans, recurrent))
     }
 
+    /// Every attention block's rows of the positions `at` zeroed (key words, K and V codes): rows no
+    /// pass of this sequence wrote, which would else be another sequence's. Asynchronous.
+    pub(crate) fn clear_rows(
+        &mut self,
+        stream: &CudaStream,
+        at: Range<usize>,
+    ) -> Result<(), GpuError> {
+        if at.is_empty() {
+            return Ok(());
+        }
+        if at.end > self.ctx {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("rows {at:?} of stores of {} positions", self.ctx),
+            ));
+        }
+        for l in self.layers.iter_mut().flatten() {
+            if let Layer::Attn(a) = l {
+                let AttnLayer { keys, kq, vq, .. } = &mut **a;
+                for (buf, len) in [(keys, KEY_WORDS_M5), (kq, HEAD_256 / 4), (vq, HEAD_256 / 4)] {
+                    fill_u32_async(stream, buf, (at.start * len, at.len() * len), 0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Every sequence state back to a fresh sequence's: each GDP block's conv ring, recurrent
     /// state and lane word zeroed (position 0 continues a zero ring). The attention caches need
     /// nothing: a pass reads only the rows below its live count, which it wrote. Asynchronous.
@@ -811,17 +840,17 @@ impl Mixers {
         x: &DeviceBuffer<f32>,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let (gpu, m) = (cx.gpu, cx.m);
+        let (gpu, stream, m) = (cx.gpu, cx.stream, cx.m);
         let shape = self.dims.gdp;
         let fault = gpu.layer_sink(b)?;
         let Some(Some(Layer::Gdp(l))) = self.layers.get_mut(b) else {
             return Err(GpuError::shape(WHAT, format!("block {b} has no GDP mixer")));
         };
         let s = &mut self.s;
-        cx.lin.enqueue(gpu, (w, &l.w_in), x, m, &mut s.proj)?;
+        cx.lin
+            .enqueue_on((gpu, stream), (w, &l.w_in), x, m, &mut s.proj)?;
         let at = WordsAt { cap: self.cap };
         let pos = Window::<u32>::of(&self.words, at.pos() * 4, m)?;
-        let stream = gpu.stream();
         self.k.gdp.enqueue_conv_prep(
             stream,
             GdpConvArgs {
@@ -864,7 +893,7 @@ impl Mixers {
                 rows: &mut l.rows,
             },
         )?;
-        cx.lin.enqueue(gpu, (w, &l.w_out), &s.yg, m, y)
+        cx.lin.enqueue_on((gpu, stream), (w, &l.w_out), &s.yg, m, y)
     }
 
     /// The attention mixer of block `b` over `m` rows of `x` into `y` (module doc): eleven
@@ -876,10 +905,9 @@ impl Mixers {
         x: &DeviceBuffer<f32>,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let (gpu, m) = (cx.gpu, cx.m);
+        let (gpu, stream, m) = (cx.gpu, cx.stream, cx.m);
         let d = self.dims.dim;
         let fault = gpu.layer_sink(b)?;
-        let stream = gpu.stream();
         let Some(Some(Layer::Attn(l))) = self.layers.get_mut(b) else {
             return Err(GpuError::shape(
                 WHAT,
@@ -898,9 +926,12 @@ impl Mixers {
             fault,
             &mut s.lnq,
         )?;
-        cx.lin.enqueue(gpu, (w, &l.qkv), x, m, &mut s.proj)?;
-        cx.lin.enqueue(gpu, (w, &l.ikw), x, m, &mut s.ikw)?;
-        cx.lin.enqueue(gpu, (w, &l.wq_b), &s.lnq, m, &mut s.iq)?;
+        cx.lin
+            .enqueue_on((gpu, stream), (w, &l.qkv), x, m, &mut s.proj)?;
+        cx.lin
+            .enqueue_on((gpu, stream), (w, &l.ikw), x, m, &mut s.ikw)?;
+        cx.lin
+            .enqueue_on((gpu, stream), (w, &l.wq_b), &s.lnq, m, &mut s.iq)?;
         let qw = ATTN_HEADS * HEAD_256;
         let qkv_w = qw + 2 * HEAD_256;
         let ikw_w = INDEX_DIM + HEADS_M5;
@@ -1033,7 +1064,7 @@ impl Mixers {
             },
             ATTN_HEADS,
         )?;
-        cx.lin.enqueue(gpu, (w, &l.wo), &s.att, m, y)
+        cx.lin.enqueue_on((gpu, stream), (w, &l.wo), &s.att, m, y)
     }
 }
 

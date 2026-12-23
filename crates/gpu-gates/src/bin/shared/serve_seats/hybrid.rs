@@ -203,6 +203,11 @@ pub trait Family: Sized + 'static {
     /// `BLOOMERY_DRAFT=mtp` ([`Family::mtp`]); the lever is refused by name where this is false.
     const MTP: bool = false;
 
+    /// Whether the family's sequence state carries its draft's store too, so that a drafting seat
+    /// keeps the prompt cache, the slot files and the cache files. False (the default): a state
+    /// taken or put back under a draft is refused by name.
+    const DRAFT_IN_STATE: bool = false;
+
     /// What an unset `BLOOMERY_DRAFT` does on the seat. Asked only after [`Family::read_model`]. The default is the plain
     /// path.
     fn unset_draft() -> UnsetDraft {
@@ -274,6 +279,10 @@ pub trait Family: Sized + 'static {
     /// `off`, as under [`Family::RESIDENCY`] false; a set word runs as given. Read only where
     /// [`Family::RESIDENCY`].
     const RESIDENCY_UNSET_RUNS: bool = true;
+
+    /// The word that unset lever runs where the machine serves
+    /// ([`bloomery_levers::ResidencyPick::serving`]).
+    const RESIDENCY_SERVING: &'static str = bloomery_levers::RESIDENCY_SERVING;
 
     /// The records the seat prints, registered once at `main`.
     fn register(args: &[String]);
@@ -679,6 +688,12 @@ fn mtp_asked<F: Family>() -> Result<Option<WidthMode>, GateError> {
     }
 }
 
+/// Whether this run drafts ([`mtp_asked`]); a word it refuses, which the open names, drafts nothing.
+#[cfg(feature = "mistral5")]
+pub(super) fn drafting<F: Family>() -> bool {
+    mtp_asked::<F>().is_ok_and(|w| w.is_some())
+}
+
 /// The session of the model at `a.path` (a file, or the folder `a.folder` the common run opened)
 /// on `a.place`, the step captured, the `load` record on stderr, on the calling thread, pinned to
 /// the dispatcher's cpu slot when asked.
@@ -944,7 +959,7 @@ impl<F: Family> Seat for Hybrid<F> {
         let Some(v) = self.vision.as_mut() else {
             return Err("no --mmproj: this seat serves no image".into());
         };
-        if self.drafted.is_some() {
+        if self.drafted.as_ref().is_some_and(|d| !d.takes_media()) {
             return Err(format!(
                 "an image prompt under BLOOMERY_DRAFT=mtp: the {} seat's draft has no media call",
                 F::FAMILY
@@ -956,6 +971,9 @@ impl<F: Family> Seat for Hybrid<F> {
             stats.flush();
         }
         let next = F::prompt_media(&mut self.s, v, ids, feeds)?;
+        if let Some(d) = self.drafted.as_mut() {
+            d.media_prompted();
+        }
         self.s
             .card_check(model::placement::card_made::CardPhase::FirstPrompt)?;
         self.census
@@ -1122,16 +1140,17 @@ impl<F: Family> Seat for Hybrid<F> {
         Vec::new()
     }
 
-    /// The family's host bytes of a snapshot ([`Family::snapshot_size`]); none under a draft.
+    /// The family's host bytes of a snapshot ([`Family::snapshot_size`]); none under a draft whose
+    /// store the state does not carry.
     fn snapshot_size(&mut self) -> Result<Option<u64>, GateError> {
-        if self.drafted.is_some() {
+        if self.drafted.is_some() && !F::DRAFT_IN_STATE {
             return Ok(None);
         }
         F::snapshot_size(self.s.model_mut())
     }
 
-    /// The family's sequence state ([`Family::snapshot`]), refused by name under a draft (whose
-    /// store the state does not carry); a family with no prompt cache never reaches it (budget 0).
+    /// The family's sequence state ([`Family::snapshot`]), refused by name under a draft whose
+    /// store the state does not carry ([`Family::DRAFT_IN_STATE`]); a family with no prompt cache never reaches it (budget 0).
     fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
         self.no_draft("a snapshot")?;
         F::snapshot(self.s.model_mut())
@@ -1139,12 +1158,16 @@ impl<F: Family> Seat for Hybrid<F> {
 
     fn resume(&mut self, state: &dyn Saved) -> Result<(), GateError> {
         self.no_draft("a resume")?;
-        F::resume(self.s.model_mut(), state)
+        F::resume(self.s.model_mut(), state)?;
+        self.resumed();
+        Ok(())
     }
 
     fn resume_prefix(&mut self, state: &dyn Saved, n: usize) -> Result<usize, GateError> {
         self.no_draft("a resume")?;
-        F::resume_prefix(self.s.model_mut(), state, n)
+        let at = F::resume_prefix(self.s.model_mut(), state, n)?;
+        self.resumed();
+        Ok(at)
     }
 
     fn read_saved(
@@ -1163,7 +1186,9 @@ impl<F: Family> Seat for Hybrid<F> {
 
     fn restore_state(&mut self, input: &mut dyn Read) -> Result<usize, StateError> {
         self.no_draft("a slot restore").map_err(draft_refusal)?;
-        F::restore_state(self.s.model_mut(), input)
+        let n = F::restore_state(self.s.model_mut(), input)?;
+        self.resumed();
+        Ok(n)
     }
 
     /// Whether the seat counts its rounds of several slots and prints its `stat step` records:
@@ -1191,12 +1216,19 @@ fn no_cache<F: Family>() -> String {
 }
 
 impl<F: Family> Hybrid<F> {
-    /// Refused by name under `BLOOMERY_DRAFT=mtp`: a sequence state does not carry the draft's
+    /// Tell the draft the sequence was put back under it ([`SeatDraft::resumed`]).
+    fn resumed(&mut self) {
+        if let Some(d) = self.drafted.as_mut() {
+            d.resumed();
+        }
+    }
+
+    /// Refused by name under a draft, unless the state carries it ([`Family::DRAFT_IN_STATE`]): a sequence state does not carry the draft's
     /// store, so a state taken or put back beside a draft would leave it standing elsewhere. A
     /// family with no cache format is the family's own refusal's ([`Family::snapshot`] and the
     /// other hooks refuse by name), so its drafted seat answers as it always has.
     fn no_draft(&self, what: &str) -> Result<(), GateError> {
-        if F::CACHE_FORMAT.is_some() && self.drafted.is_some() {
+        if F::CACHE_FORMAT.is_some() && self.drafted.is_some() && !F::DRAFT_IN_STATE {
             return Err(GpuError::shape(
                 F::NAME,
                 format!(
@@ -1327,7 +1359,8 @@ impl<F: Family> Tiered for Hybrid<F> {
             return Ok(None);
         }
         let steps = Self::prefill_steps(flags);
-        tiered::residency_pick(levers, place, plan, steps, Self::UNHOSTED_POOL).map(Some)
+        let feed = (steps, F::RESIDENCY_SERVING);
+        tiered::residency_pick(levers, place, plan, feed, Self::UNHOSTED_POOL).map(Some)
     }
 
     /// `--prefill pass|steps`, for a family whose body has a prompt pass; any other word, and the

@@ -41,7 +41,9 @@ use bloomery_gpu::model::{CardBytes, ChainBody, HostServed, Resident, Rollback, 
 use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace;
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{Gpu, GpuError, GpuModel, PinnedStage, Pitched, Window, dtod_2d, to_host};
+use bloomery_gpu::{
+    Branch, Gpu, GpuError, GpuModel, PinnedStage, Pitched, Window, dtod_2d, to_host,
+};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::{GgmlType, TensorInfo};
 use model::arch::Arch;
@@ -168,6 +170,8 @@ pub struct Body {
     /// The token embedding on the host, where a placed load's plan keeps it off the card: the
     /// step's row is looked up there and uploaded ([`ChainBody::refresh`]).
     embed: Option<placed::HostEmbed>,
+    /// The stream a placed step's mixers and shared experts run on beside the routed branch.
+    branch: Branch,
     /// A placed load's taps, armed by a gate ([`Body::arm_taps`]).
     taps: Option<placed::PlacedTaps>,
     /// A placed load's hosted prompt pass's buffers (a load with passes past one row and a host
@@ -214,6 +218,9 @@ pub struct Body {
     /// A state's restore leaves the GDP blocks' rings and states as they stand: a gate's
     /// FAIL-first ([`seq::skip_gdp`]).
     skip_gdp: bool,
+    /// A state's put-back zeroes the draft's rows it just put: a gate's FAIL-first
+    /// ([`seq::skip_draft`]).
+    skip_draft: bool,
 }
 
 /// The card format of the file tensor `t` (module doc).
@@ -603,6 +610,7 @@ impl Body {
             held: 0,
             placed: None,
             embed: None,
+            branch: Branch::new(gpu.stream_handle())?,
             taps: None,
             hosted: None,
             timing: None,
@@ -623,6 +631,7 @@ impl Body {
             skip_restore: false,
             who: None,
             skip_gdp: false,
+            skip_draft: false,
         })
     }
 
@@ -692,6 +701,9 @@ impl Body {
                     self.held
                 ),
             ));
+        }
+        if let Some(d) = self.draft.as_mut() {
+            d.note(ids);
         }
         if let Some(e) = self.embed.as_mut() {
             e.upload(stream, ids, &mut self.emb)?;

@@ -1,0 +1,17 @@
+# m5dec (2026-12-23): where main (4860a04f2) stands on the three bench texts at the length the other engine's bench runs (1,200 ids), and the
+# accounting of one drafted window: drafts, verify, take-back, the host leg inside the verify.
+# [measured, m5cap-ab, n = 256, 2026-12-22] conv 158.8 tok/s at 1.89 ids a window (11.9 ms: the host leg 6.6 ms over 193 host experts), prose ~169;
+# plain 158 and ~161. [derived, replay of the engine's own routes] the host experts a window fall by a third to a half after the first ~250 ids, so
+# the leg goes from 6.6 to ~4 ms and the window from 11.9 to ~9.5 ms at n = 1200.
+kind: baseline
+question: what do plain and drafted decode of main read on conv, struct and prose at n=1200, and what is a drafted window made of?
+term: decode tok/s after the conversation text's 39 ids, n=1200, generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=mtp at its default
+  depth, RTX 5090; the plain arm and the other two texts are recorded beside it
+unit: tok/s
+predict: 165..205
+condition: the arms alternate inside one lease text by text, TIMING_GPU set so the take waits for an empty card; beside main's two arms run the
+  edited tree at main's settings, its wall split into drafts, verify and take-back
+decide-in: the window's largest term is the host leg, and the residency rule is the next probe
+decide-below: read the mtp host line at this length: a leg that did not fall means the rule keeps losing experts it needs, probe the half-life first
+decide-above: the leg is already small at this length: the draft's round trips are the next probe instead
+reason: section 25 of m5decode.md read n = 256 on an older tree; every probe of this round is priced against this row

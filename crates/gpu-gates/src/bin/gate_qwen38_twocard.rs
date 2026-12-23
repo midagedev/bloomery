@@ -1806,10 +1806,7 @@ mod gate {
                 .filter(|&n| n > 0)
                 .min()
                 .unwrap_or(0) as usize;
-            let residency = Residency::Mid {
-                pinned: slots / 2,
-                spares: 1,
-            };
+            let residency = Residency::mid(slots / 2, 1);
             println!(
                 "residency: mid-p{}-s1 over the plan's {slots} stage experts a layer at least",
                 slots / 2

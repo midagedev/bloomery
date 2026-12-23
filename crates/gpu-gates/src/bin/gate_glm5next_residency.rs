@@ -219,10 +219,7 @@ mod gate {
 
     /// The lever's word, as the `residency host` record prints it.
     fn word_of(r: Residency) -> String {
-        match r {
-            Residency::Off => "off".to_string(),
-            Residency::Mid { pinned, spares } => format!("mid-p{pinned}-s{spares}"),
-        }
+        r.word()
     }
 
     /// The lever the plan's card slots take: one spare a layer (the least —
@@ -248,7 +245,7 @@ mod gate {
             )
             .into());
         }
-        Ok(Residency::Mid { pinned, spares: 1 })
+        Ok(Residency::mid(pinned, 1))
     }
 
     /// `n` ids of an lcg over the vocabulary: every id a row of the
@@ -796,10 +793,7 @@ mod gate {
 
     /// The NextN clauses' lever: no pinned expert and one spare, the default
     /// the router-set replay picked.
-    const NEXTN_LEVER: Residency = Residency::Mid {
-        pinned: 0,
-        spares: 1,
-    };
+    const NEXTN_LEVER: Residency = Residency::mid(0, 1);
 
     /// The rows a verify runs: the target's next token and one proposal.
     const PAIR: usize = 2;

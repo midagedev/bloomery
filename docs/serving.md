@@ -225,7 +225,7 @@ suite; Inkling 2 Mini UD-Q4_K_XL on an RTX 5090). `BLOOMERY_DRAFT` chooses the d
 
 | `BLOOMERY_DRAFT` | What drafts |
 |---|---|
-| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); no draft on V4.1 |
+| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); no draft on V4.1 |
 | `mtp` | the MTP draft, kept on whatever the context |
 | `off` | nothing |
 | `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target |
@@ -1656,15 +1656,21 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   weights, the target's `output` it copies, its rings and a scratch allowance) are a reserve of the plan on its card
   before the context is fitted: the unset context is the largest that leaves the draft its room, and a `--ctx` that
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
-- **The mistral5 seat (Mistral 5 Nano).** `BLOOMERY_DRAFT=mtp` drafts the model's own next-token block,
-  two ids a window, on one slot; unset, the seat serves the plain path (0.4.9: a drafting seat refuses the prompt cache,
-  slot and cache files and image prompts by name, since its saved state does not carry the draft's store). `--parallel`
-  above 1 beside `BLOOMERY_DRAFT=mtp` is refused (plain multi-slot runs with `BLOOMERY_DRAFT=off` or unset). The
-  plan reserves the block's card bytes before the context and the experts are fitted, so a drafted load holds fewer
-  card experts than a plain one. Greedy ids are the plain path's on the same plan. A request that reads its rows
-  (sampling, `logprobs`, `logit_bias`, `ignore_eos`) or follows a constraint runs plain steps (`engine.draft.sampled`
-  is `false`; its `timings.draft_off` names why). A window keeps no id past the turn's end; the last ids of an answer `n_predict` bounds are stepped; the
-  rows a window fed past an answer a stop string ended are taken back when the next request cuts there.
+- **The mistral5 seat (Mistral 5 Nano).** Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block, up to
+  three ids a window (another while the block's own chance that all are kept is 0.7), on one slot; `off` serves plain
+  steps, and so does an unset lever above one slot, where a set `mtp` is refused. The plan reserves the block's card
+  bytes before the context and the experts are fitted, so a drafted load holds fewer card experts than a plain one. A
+  greedy request keeps the drafts that are its rows' best ids, and a request that samples takes each id as its own draw
+  from its verified row, with the generator the plain steps use: with the experts where the plain path has them
+  (`BLOOMERY_RESIDENCY=off`, one count of card experts) the ids are the plain path's, seed for seed. While experts move,
+  an expert's tier changes the last bits of its sum, so a long answer may part from the plain one, as two plain requests
+  of one server may. A request with an image runs plain steps; `logprobs`, `logit_bias`, `ignore_eos` and constraints
+  draft, each kept id picked from its own verified row. The prompt cache, slot files and cache files carry the draft's
+  rows; a file saved without the draft is refused by name on a server that drafts and the other way round, and so is one
+  an older version saved. A window keeps no id past the turn's end; the last ids of an answer `n_predict`
+  bounds are stepped; the rows a window fed past an answer a stop string ended are taken back when the next request cuts
+  there. With `BLOOMERY_RESIDENCY` unset the seat runs `quick-p0-s2`: experts move to the card after one miss, planned at
+  every id.
   A prompt of 768 ids or more runs in chunks of thousands of rows where the card has FP8 tensor cores (RTX 50, GB10) and
   shares the experts with the host; the load line's `bulk_prompt=` says whether, and why not.
   `BLOOMERY_BULK_PROMPT=off` keeps the plain passes, and a load that cannot run it refuses `on` by name. A long prompt's

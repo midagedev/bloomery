@@ -148,6 +148,7 @@ mod gate {
     /// - prose (190 ids): 2.36..2.75 (min 2.36 NVFP4 twin Q8_0, NVFP4 drafter 2.52/2.57); floor 2.00 = 85 % of 2.36.
     /// - code (215 ids): 3.72..4.36 at n=512 (5.00 twin / 4.73 served at n=256); floor 3.00 = 81 % of 3.72.
     /// - agentic (786 ids): 3.62..4.22 (min 3.62 NVFP4 served Q8_0, NVFP4 drafter 4.22/3.87); floor 2.90 = 80 % of 3.62.
+    ///
     /// Derivation: ~15-20 % headroom below the lowest clean cell across targets/drafters (matching `gate_inkling2_draft`'s
     /// 15 % band), while killing a half-broken drafter such as the NVFP4 gate/up load swap (code n=256: twin 2.09, served
     /// 2.19 against 5.00/4.73 — both red under 3.00).

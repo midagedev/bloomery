@@ -1,0 +1,19 @@
+# m5dec (2026-12-23): the routed experts' combine on the host, relu(16 tanh(u/16))^2, eight lanes at a time (d6) against libm's tanhf a value (d5);
+# d4 (before the stacks' places were resolved once) and at most three drafts at the stop 0.7 / 0.4 beside them.
+# [measured, perf, m5dec-pf] the combine is 935 of the main thread's 11,524 samples, 8.1 % of the wall, as long as the dot products (869); it runs on
+# one thread an expert column while the others wait. [measured, m5dec-fork] a conv window 7.85 ms, its host leg 2.2 ms over 42 host experts, the longer
+# branch of a routed block; a plain step 5.06 ms, leg 0.92.
+# [derived] the vector lanes cost under a tenth of libm's: the leg falls 0.6 to 0.9 ms a window, and the window by the part of it the card waits for,
+# 0.3 to 0.75 ms of 7.85; a plain step's by 0.15 to 0.4 of 5.06.
+kind: ab
+question: is the scalar tanh of the experts' combine what the card waits for?
+term: decode tok/s after the conversation text's 39 ids, n=1200, generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=mtp, k=2, greedy, RTX 5090,
+  (d6 - d5) / d5 paired by round; the other arms, the structured text and plain steps are recorded beside it
+unit: %
+predict: +4..+10
+rounds: 3
+sd: 0.5 % assumed from m5dec-fork: three rounds of an arm within 0.5 % on conv
+condition: binaries of one tree, alternating inside one lease, no build of this track beside it
+decide-in: the vector combine stays, and the stop and the depth are priced again on the shorter verify
+decide-below: read the leg of the two arms: if it fell and the window did not, the mixer's branch is the bound now, and the next term is the card's
+decide-above: read the ids and the kept counts: the arms may have walked different texts

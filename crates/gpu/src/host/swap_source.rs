@@ -61,7 +61,7 @@ use cuda_core::{CudaContext, CudaStream, sys};
 use gguf::quant::GgmlType;
 use gguf::{Gguf, Split};
 use model::arch::names::routed_stacks;
-use model::placement::host_lock::{HostFile, HostSet, expert_runs};
+use model::placement::host_lock::{ExpertRuns, HostFile, HostSet};
 use model::placement::{ModelTensor, ModelTensors, Plan};
 use model::r8file::{R8Pair, Sidecar};
 use runtime::swaprule::KeptRows;
@@ -515,6 +515,9 @@ impl ResidencySpec {
 /// `parts` and `of` run over the parts and `tensors` over the stacks.
 struct LayerParts {
     tensors: Vec<ModelTensor>,
+    /// Per stack, where the host reads its experts: the sidecar when it holds
+    /// the stack and the pair reads one, else the source.
+    runs: Vec<ExpertRuns>,
     base: Vec<sys::CUdeviceptr>,
     slots: usize,
     parts: Vec<usize>,
@@ -1113,8 +1116,14 @@ impl FileSwap {
                     }
                 })
                 .collect();
+            let runs = tensors
+                .iter()
+                .map(|t| ExpertRuns::of(pair.source(), t, experts, true))
+                .collect::<Result<_, _>>()
+                .map_err(|e| GpuError::plan(WHAT, e))?;
             out.push(Some(LayerParts {
                 tensors,
+                runs,
                 base,
                 slots,
                 parts,
@@ -1421,7 +1430,7 @@ impl FileSwap {
     /// Where the host reads stack `stack` of layer `layer`'s expert `id`: the
     /// sidecar's run when it holds the stack and the pair reads one, else the
     /// source's; a planes stack's codes run then its scales run, each in its
-    /// file, the second empty for a stack of whole runs ([`expert_runs`]).
+    /// file, the second empty for a stack of whole runs ([`ExpertRuns::runs`]).
     fn runs(
         &self,
         layer: usize,
@@ -1429,8 +1438,8 @@ impl FileSwap {
         stack: usize,
         what: &'static str,
     ) -> Result<[(HostFile, Range<u64>); 2], GpuError> {
-        let t = &self.layer(layer, what)?.tensors[stack];
-        expert_runs(self.pair.source(), t, self.experts, id, true)
+        self.layer(layer, what)?.runs[stack]
+            .runs(id)
             .map_err(|e| GpuError::plan(what, e))
     }
 
@@ -2284,6 +2293,7 @@ mod tests {
         let pair = R8Pair::at_load(Arc::clone(&split), false).expect("the pair");
         let set = HostSet::of(pair.source(), &plan, |_| false).expect("an empty host set");
         let parts = vec![LOCATED_CODES, LOCATED_PER - LOCATED_CODES];
+        let runs = ExpertRuns::of(pair.source(), &t, 3, true).expect("the stack's runs");
         let swap = FileSwap {
             tier: OnceLock::new(),
             pair,
@@ -2292,6 +2302,7 @@ mod tests {
             first: 0,
             layers: vec![Some(LayerParts {
                 tensors: vec![t],
+                runs: vec![runs],
                 base: vec![0; 2],
                 slots: 2,
                 parts,
@@ -2642,6 +2653,14 @@ mod tests {
             .expect("the plan");
         let pair = R8Pair::at_load(Arc::clone(&split), false).expect("the pair");
         let set = HostSet::of(pair.source(), &plan, |_| false).expect("an empty host set");
+        let tensors = vec![
+            stack(0, "blk.0.fused", GgmlType::F32, &[16, 4, 8], 256),
+            stack(0, "blk.0.down", GgmlType::F32, &[8, 8, 8], 256),
+        ];
+        let runs = tensors
+            .iter()
+            .map(|t| ExpertRuns::of(pair.source(), t, 8, true).expect("the stack's runs"))
+            .collect();
         let swap = FileSwap {
             tier: OnceLock::new(),
             pair,
@@ -2649,10 +2668,8 @@ mod tests {
             experts: 8,
             first: 0,
             layers: vec![Some(LayerParts {
-                tensors: vec![
-                    stack(0, "blk.0.fused", GgmlType::F32, &[16, 4, 8], 256),
-                    stack(0, "blk.0.down", GgmlType::F32, &[8, 8, 8], 256),
-                ],
+                tensors,
+                runs,
                 base: vec![0x1000, 0x2000, 0x3000],
                 slots: 3,
                 parts: vec![128, 128, 256],
@@ -2895,6 +2912,7 @@ mod tests {
     fn held(parts: &[usize]) -> Option<LayerParts> {
         Some(LayerParts {
             tensors: Vec::new(),
+            runs: Vec::new(),
             base: Vec::new(),
             slots: 8,
             parts: parts.to_vec(),

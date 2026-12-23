@@ -1,0 +1,20 @@
+# m5dec (2026-12-23): the prompt under the shipped slots a block and the draft's reserve. The bulk pass computes a prompt's experts from the
+# card slots a block holds, and this round moved both: the slots follow the per-block shares fitted from our routes instead of an even split,
+# and an unset server now drafts, so its plan holds the next-token block and fewer experts.
+# [derived] the pass streams what no slot holds over PCIe: at 3,737 ids nearly every expert of a block is asked for (10 of 512 a row), so its bytes
+# follow the experts off the card, 28 x 512 less those held: 14,336 - 6,876 = 7,460 at main, and 7,460 + ~650 with the draft's reserve, +9 % of the
+# streamed bytes, a part of the pass; an uneven split of the same total streams the same bytes.
+# [measured, m5prompt-decode256, 2026-12-22] main's first prompt of these ids 7,161 tok/s undrafted, 2,351 without the bulk pass.
+kind: baseline
+question: does a 3,737-id prompt still run at main's rate on this tree, with the draft the server now runs?
+term: prompt tok/s of the first prompt call, deep.ids (3,737 ids), generate_mistral5 --placed --ctx 9216, BLOOMERY_DRAFT=mtp, RTX 5090; main
+  (4860a04f2) and this tree undrafted are recorded beside it
+unit: tok/s
+predict: 6500..7500
+condition: one lease, the three arms alternated round by round, three rounds, TIMING_GPU set so the take waits for an empty card, page cache warm
+  from a load before them
+decide-in: the slots and the draft stay as they are and the prompt's row in the docs names the change
+decide-below: against main in the same lease: the uneven slots starve a block's bulk pass, read the per-block streamed bytes, and hold the
+  prompt to an even split before landing
+decide-above: the shares help the prompt too: record it and leave the prompt alone
+reason: plain and drafted decode were priced; the prompt was not, and the same slots serve it

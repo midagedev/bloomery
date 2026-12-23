@@ -18,7 +18,8 @@
 //! `BLOOMERY_CARD_EXPERTS_CAP` its experts a block, `BLOOMERY_EXPERT_RANK` orders them) and
 //! loads nothing. With no rank named, a plan that puts routed experts on the card orders them by
 //! the family's shipped rank where it fits the model (`model::arch::mistral5::place::shipped_rank`,
-//! the Nano's; the plan record's `expert_rank` names it); `--id-order` keeps the id prefix.
+//! the Nano's; the plan record's `expert_rank` names it) and deals its blocks the family's shipped card
+//! slots (`BLOOMERY_NL_WEIGHTS=1,1` deals them evenly); `--id-order` keeps the id prefix and the even deal.
 //! `--placed` loads by that plan (`Body::open_placed`): the trunk, the head and the state on the
 //! card, each `E` block's experts split between the card and the host tier, the
 //! embedding on the host; its prompt runs as passes of up to R rows through the host tier's batch
@@ -55,11 +56,17 @@
 //! the drafted ids leave the plain ones, whether the step after them is bit for bit the plain
 //! walk's) and fails when the ids or those bits differ.
 //!
+//! `--draft-sure P[,V]` stops a window's drafts once the product of their probabilities is under `P` and verifies only
+//! those at or over `V` (`P` where it is not given; `MtpWalk::sure`), 0 never stops one; `--draft-trace` prints each window's probabilities and the rows it kept.
+//!
+//! `--routes FILE` writes the experts every step after the prompt routed to, u16 little-endian, `[steps][blocks][10]`
+//! (a block with no experts reads 0), off the placed load's armed taps: no draft and no measured time beside it.
+//!
 //! A `--placed` load reads `BLOOMERY_RESIDENCY` and `BLOOMERY_XSTREAM` (`shared/mistral5_levers.rs`):
 //! `mid-p<P>-s<S>` runs the common residency machine over the card's routed stacks
 //! (`Body::open_placed_with`, the host set read in), which `admit` moves the host experts a
 //! prompt unit routes most into, for the call (`gpu_mistral5::body::stream`); `split` is refused
-//! by name. Unset, the pair is on: `mid-p0-s1`, which the plan keeps, moves or turns `off` (the
+//! by name. Unset, the pair is on: `quick-p0-s2`, which the plan keeps, moves or turns `off` (the
 //! pair rule: no host expert, no room, no churn pool the host holds), and `admit` under it; `off`
 //! at `--rows 1` and, for the machine, beside `--draft-check` and `--mtp-check` (they compare two
 //! walks bit for bit). The load line says which and why (`xstream=… residency=… (why)`). The
@@ -193,6 +200,9 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         "--write-draft",
         "--draft-mtp",
         "--draft-file",
+        "--draft-sure",
+        "--draft-head",
+        "--routes",
         "--score-docs",
         "--score-out",
         "--score-path",
@@ -210,6 +220,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         "--again",
         "--logits-steps",
         "--stored-words",
+        "--draft-trace",
     ];
     let mut words = args.iter();
     while let Some(w) = words.next() {
@@ -267,6 +278,8 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         );
     }
     let named_file = flag_value(&args, "--draft-file")?;
+    let routes_to = flag_value(&args, "--routes")?;
+    let mut routes: Vec<u32> = Vec::new();
     // Unset `BLOOMERY_DRAFT` drafts where the model holds a next-token block, and yields to what reads plain steps.
     let score_docs = flag_value(&args, "--score-docs")?
         .map(|f| score_walk::read_docs(Path::new(&f)))
@@ -281,6 +294,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         || !placed
         || args.iter().any(|a| a == "--prompt-stats")
         || levers.step_stats()
+        || routes_to.is_some()
         || word == Some(DraftWord::Off);
     let looked = Instant::now();
     let draft_src = if (asks || !probing) && named_file.is_some() {
@@ -558,6 +572,13 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             m.resident_bytes() - resident,
         );
     }
+    if routes_to.is_some() {
+        if draft_mtp.is_some() {
+            return Err("--routes reads plain steps: run it with BLOOMERY_DRAFT=off".into());
+        }
+        let (gpu, _, body) = m.body_parts(WHAT)?;
+        body.arm_taps(gpu, (hp.layout.sublayers(), hp.wide.streams), false)?;
+    }
     let nodes = m.capture_step()?;
     println!("step graph: {nodes} nodes (every launch and copy of one decode token)");
     if let Some(docs) = &score_docs {
@@ -641,6 +662,12 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     if stats {
         probes.push(probe(&m, None)?);
     }
+    let sure = flag_value(&args, "--draft-sure")?
+        .map(|s| {
+            let (draft, verify) = s.split_once(',').unwrap_or((&s, &s));
+            Ok::<_, std::num::ParseFloatError>((draft.parse::<f32>()?, verify.parse::<f32>()?))
+        })
+        .transpose()?;
     let host_at = |m: &bloomery_gpu::GpuModel<Body>| -> Result<_, bloomery_gpu_gates::GateError> {
         Ok(m.body(WHAT)?.host_tier().map(|tier| tier.stats()))
     };
@@ -648,6 +675,23 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     m.body_parts(WHAT)?.2.log_residency(n + 1);
     let t = Instant::now();
     let mut walk = draft_mtp.map(|k| mistral5_mtp::MtpWalk::after_prompt(&m, ids[0], k));
+    if let Some(w) = walk.as_mut() {
+        if let Some((draft, verify)) = sure {
+            w.sure =
+                (draft > 0.0).then_some(bloomery_gpu_mistral5::body::walk::Sure { draft, verify });
+        }
+        w.trace = args.iter().any(|a| a == "--draft-trace").then(Vec::new);
+        if let Some(h) = flag_value(&args, "--draft-head")? {
+            m.body_parts(WHAT)?
+                .2
+                .draft_mut()?
+                .set_head(match h.as_str() {
+                    "rows" => bloomery_gpu::draft::DraftHead::Rows,
+                    "full" => bloomery_gpu::draft::DraftHead::Full,
+                    _ => return Err(format!("--draft-head is rows or full, got {h:?}").into()),
+                })?;
+        }
+    }
     while let (Some(w), Some(k)) = (walk.as_mut(), draft_mtp)
         && ids.len() < n
     {
@@ -661,6 +705,10 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     while ids.len() < n {
         let at = Instant::now();
         let next = m.step(&ids[ids.len() - 1..])?;
+        if routes_to.is_some() {
+            let (gpu, _, body) = m.body_parts(WHAT)?;
+            routes.extend(body.read_taps(gpu.stream())?.ids);
+        }
         if stats {
             let p = probe(&m, probes.last())?.timed(at.elapsed());
             probes.push(p);
@@ -678,6 +726,25 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     if !passes.is_empty() {
         println!("{}", residency_line(&passes));
     }
+    if let Some(path) = &routes_to {
+        let bytes: Vec<u8> = routes
+            .iter()
+            .flat_map(|id| (*id as u16).to_le_bytes())
+            .collect();
+        std::fs::write(path, bytes)?;
+        println!(
+            "routes: {} ids of {} steps in {path}",
+            routes.len(),
+            ids.len() - 1
+        );
+    }
+    for (p, kept) in walk.iter().flat_map(|w| w.trace.iter().flatten()) {
+        let p: Vec<String> = p
+            .iter()
+            .map(|p| format!("{:.4}", p.unwrap_or(f32::NAN)))
+            .collect();
+        println!("mtp window p {} kept {kept}", p.join(" "));
+    }
     if let Some(w) = &walk {
         println!(
             "mtp k={} windows={} kept={:?} tokens_per_window={:.3} accept {} (proposed {:?} kept {:?})",
@@ -688,6 +755,13 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             w.acc.line(),
             w.acc.proposed,
             w.acc.kept
+        );
+        let ms = w
+            .spent
+            .map(|d| d.as_secs_f64() * 1e3 / w.windows.max(1) as f64);
+        println!(
+            "mtp wall a window: drafts {:.3} ms, verify {:.3} ms, take-back {:.3} ms",
+            ms[0], ms[1], ms[2]
         );
         if let (Some(a), Some(b)) = (host0, host_at(&m)?) {
             let per = |n: u64| n as f64 / w.windows.max(1) as f64;
@@ -953,6 +1027,7 @@ fn residency_line(
         sum(|r| r.bytes),
     )
 }
+
 /// `--mtp-check` (module doc): from `prompt` as the load's pass, the greedy walk of `n` ids as
 /// steps and as the next-token draft's windows of `k` drafts, the drafted one judged against the
 /// plain one.
@@ -971,7 +1046,7 @@ fn mtp_check_run(
         Body::prompt(m, prompt)
     };
     let plain = greedy_steps(m, &mut start, n)?;
-    let (got, acc) = mistral5_mtp::greedy_mtp(m, &mut start, n, k)?;
+    let (got, acc) = mistral5_mtp::greedy_mtp(m, &mut start, n, (k, None))?;
     let diff = got.ids.iter().zip(&plain.ids).position(|(a, b)| a != b);
     let same = got.logits.len() == plain.logits.len()
         && got
@@ -1096,8 +1171,7 @@ fn print_plan<'a>(
     if place.expert_rank.is_none() && !id_order {
         let by_id = inputs.plan(machine, u64::try_from(ctx)?, &place)?;
         if by_id.n_l.iter().any(|&n| n > 0) {
-            place.expert_rank =
-                model::arch::mistral5::place::shipped_rank(&inputs.model)?.map(std::sync::Arc::new);
+            model::arch::mistral5::place::ship(&inputs.model, &mut place)?;
         }
     }
     let plan = inputs.plan(machine, u64::try_from(ctx)?, &place)?;

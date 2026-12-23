@@ -1304,7 +1304,7 @@ mod gate {
             };
             k.enqueue_hosted(st, &j, &mut d_sum, &mut d_out, gpu.layer_sink(0)?)?;
             let mut want = hsum.clone();
-            for (t, row) in want.chunks_exact_mut(LAT).enumerate() {
+            for (t, row) in want.as_chunks_mut::<LAT>().0.iter_mut().enumerate() {
                 for s in (0..N_USED).filter(|s| sel[t * N_USED + s] < N_CARD) {
                     let at = t * N_USED + s;
                     for (a, c) in row.iter_mut().zip(&card[at * LAT..(at + 1) * LAT]) {
@@ -1313,7 +1313,9 @@ mod gate {
                 }
             }
             let normed: Vec<f32> = want
-                .chunks_exact(LAT)
+                .as_chunks::<LAT>()
+                .0
+                .iter()
                 .flat_map(|r| rms_norm(r, &gain))
                 .collect();
             let tag = format!("hosted_join_m{m}");
