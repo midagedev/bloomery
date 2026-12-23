@@ -76,7 +76,7 @@ pub use machine::{
 pub use models::{Role, Unimplemented};
 pub use planner::{
     KvDefault, PlanLevers, plan, plan_host_routed, plan_host_routed_reserving, plan_routed,
-    plan_routed_reserving, plan_with,
+    plan_routed_reserving, plan_with, visit_weights,
 };
 pub use pool::{PoolNeed, plan_in_pool};
 pub use rank::ExpertRank;

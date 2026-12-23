@@ -63,6 +63,8 @@ pub const fn backends(p: Program) -> &'static [Backend] {
             &[Backend::Cuda, Backend::Metal]
         }
         Program::Host => &[Backend::Cpu],
+        // Described and planned, served by no backend.
+        Program::GlmLoopBody => &[],
         Program::Deepseek41Chain
         | Program::Qwen3moeBody
         | Program::Glm5nextBody

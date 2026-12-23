@@ -2417,7 +2417,9 @@ mod gate {
                     core_start: lp.core_start as u32,
                     core_end: lp.core_end as u32,
                     passes: lp.passes as u32,
-                    gate_rank: lp.gate_rank as u32,
+                    gate_rank: Some(lp.gate_rank as u32),
+                    damp: false,
+                    later_window: None,
                 }),
             )
             .len();

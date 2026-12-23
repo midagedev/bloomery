@@ -239,7 +239,9 @@ pub fn spec_of(hp: &Hparams, bias: Vec<bool>, chat: ChatSpec) -> Result<ModelSpe
                 core_start: spec_u32("loop.core_start", loop_.core_start)?,
                 core_end: spec_u32("loop.core_end", loop_.core_end)?,
                 passes: spec_u32("num_loops", loop_.passes)?,
-                gate_rank: spec_u32("loop.gate_rank", loop_.gate_rank)?,
+                gate_rank: Some(spec_u32("loop.gate_rank", loop_.gate_rank)?),
+                damp: false,
+                later_window: None,
             }),
         },
         chat,
@@ -310,7 +312,9 @@ mod tests {
                 core_start: 2,
                 core_end: 4,
                 passes: 3,
-                gate_rank: 8,
+                gate_rank: Some(8),
+                damp: false,
+                later_window: None,
             })
         );
         assert_eq!(

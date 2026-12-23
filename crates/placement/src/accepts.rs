@@ -124,6 +124,11 @@ pub enum Program {
     /// by name, the softcapped head). It routes no expert: no card leg, every stack refused by
     /// name.
     GlimmerBody,
+    /// The GLM-5.4 body: described, with no program behind it yet. Its routed experts are the
+    /// Flint body's shape on the common pair, so a plan reads them by the same leg as the other
+    /// bodies that run one; the coverage table names no row for it, so every need of its
+    /// description is one no program runs.
+    GlmLoopBody,
     /// The host engine (`crates/model`): no card, every layer, the head and the embedding on the
     /// host stage, the matmuls the fused `qdot` kernels run and the routed stacks resident on
     /// the host. No architecture picks it ([`program_of`]): a start with no card, or one that asks
@@ -161,6 +166,7 @@ pub fn program_of(arch: Arch) -> Option<Program> {
         Arch::NemotronDecision => Some(Program::NemotronDecisionBody),
         Arch::Ergo => Some(Program::ErgoBody),
         Arch::Mistral5 => Some(Program::Mistral5Body),
+        Arch::GlmLoop => Some(Program::GlmLoopBody),
     }
 }
 
@@ -194,6 +200,7 @@ impl Program {
             Self::ErgoBody => "ergo",
             Self::Mistral5Body => "mistral5",
             Self::GlimmerBody => "glimmer",
+            Self::GlmLoopBody => "glm-loop",
             Self::Host => "host",
         }
     }
@@ -633,7 +640,8 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
         | Program::Solar2Body
         | Program::MistralLarge4Body
         | Program::Hy4Body
-        | Program::Ernie55Body => Some(LegArms {
+        | Program::Ernie55Body
+        | Program::GlmLoopBody => Some(LegArms {
             gate_up: kernels::card_gate_up_runs,
             down: kernels::card_down_runs,
         }),
@@ -773,7 +781,8 @@ pub fn routed_rule(p: Program) -> RoutedRule {
         | Program::Solar2Body
         | Program::MistralLarge4Body
         | Program::Hy4Body
-        | Program::Ernie55Body => RoutedRule::Leg {
+        | Program::Ernie55Body
+        | Program::GlmLoopBody => RoutedRule::Leg {
             gate_up: common_leg_gate_up,
             down: common_leg_down,
             pair: leg_pair(p),
@@ -918,7 +927,7 @@ mod tests {
     use super::*;
     use crate::placement::{ModelTensor, ModelTensors, Role};
 
-    const PROGRAMS: [Program; 20] = [
+    const PROGRAMS: [Program; 21] = [
         Program::Deepseek41Chain,
         Program::Qwen3moeBody,
         Program::Qwen35Body,
@@ -939,6 +948,7 @@ mod tests {
         Program::Inkling2Body,
         Program::ErgoBody,
         Program::Mistral5Body,
+        Program::GlmLoopBody,
     ];
 
     /// Every type the file format names.
@@ -1651,6 +1661,7 @@ mod tests {
             Program::MiniMaxM3Body,
             Program::MistralLarge4Body,
             Program::Hy4Body,
+            Program::GlmLoopBody,
         ];
         assert_eq!(
             leg_runs(Program::Raon1Body, layers[0]),
