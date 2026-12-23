@@ -1867,8 +1867,7 @@ impl bloomery_gpu_gates::bind::HoldsCache for Args {
     }
 }
 
-/// What `--no-mmproj` is told: the shared flag parser hands every flag a value, which this
-/// valueless one has none of, and the seat picks no `--hf` repo's projector for it to turn off.
+/// What `--no-mmproj` is told: the seat picks no `--hf` repo's projector for it to turn off.
 const NO_MMPROJ: &str = "--no-mmproj: the inkling2 seat picks no --hf repo's projector, so it takes images \
                          only by --mmproj FILE; drop the flag";
 
@@ -2592,8 +2591,8 @@ mod tests {
     }
 
     /// The image flags ride the common parser as flags with a value: `--mmproj FILE` and the
-    /// token limits are taken beside the common set, and `--no-mmproj`, which has no value and
-    /// would swallow the flag after it, is refused by name. Mutant: take `--no-mmproj` in `own`.
+    /// token limits are taken beside the common set, and `--no-mmproj`, which has no projector to turn off
+    /// here, is refused by name. Mutant: take `--no-mmproj` in `own`.
     #[test]
     fn the_image_flags_are_taken_beside_the_common_set_and_no_mmproj_is_refused() {
         let a = parsed(&[

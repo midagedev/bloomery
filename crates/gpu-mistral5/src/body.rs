@@ -65,6 +65,9 @@ pub mod placed;
 #[path = "stream.rs"]
 mod stream;
 
+#[path = "bulk.rs"]
+pub mod bulk;
+
 #[path = "draft.rs"]
 pub mod draft;
 
@@ -191,6 +194,8 @@ pub struct Body {
     media: Option<crate::media::MediaStage>,
     /// The prompt calls' host streaming (`BLOOMERY_XSTREAM`, [`stream`]): off until set.
     xs: StreamSide,
+    /// The bulk prompt's buffers and copy lane ([`bulk`]), when made.
+    bulk: Option<bulk::Bulk>,
     /// The next-token draft, when armed ([`Body::arm_draft`]).
     draft: Option<draft::Draft>,
     /// The last pass's first position and rows: the readout rows a draft refreshes from.
@@ -609,6 +614,7 @@ impl Body {
             skip_take_back: false,
             media: None,
             xs: StreamSide::default(),
+            bulk: None,
             draft: None,
             last_pass: (0, 0),
             ckpt,
@@ -631,13 +637,13 @@ impl Body {
         self.media = media;
     }
 
-    /// Rows a pass takes at most.
-    #[must_use]
     /// Whether the embedding rows are looked up on the host and uploaded by [`Body::stage_pass`].
     pub fn host_embed(&self) -> bool {
         self.embed.is_some()
     }
 
+    /// Rows a pass takes at most.
+    #[must_use]
     pub fn cap(&self) -> usize {
         self.mixers.cap()
     }
@@ -825,6 +831,7 @@ impl Body {
         if ids.is_empty() {
             return Err(GpuError::shape(CALL, "a prompt of no id"));
         }
+        let (at, rows) = (model.pos() as usize, model.ctx_max());
         let body = model.body_parts(CALL)?.2;
         let held0 = body.held;
         let steps = body.cap() == 1 || (ids.len() == 1 && body.embed.is_some());
@@ -850,7 +857,31 @@ impl Body {
             }
             return Ok(next);
         }
-        let token = if body.placed.is_some() {
+        let bulk = body.bulk_rows(ids.len());
+        // The bulk passes take the front of the prompt alone: the whole is refused here, before they run.
+        if bulk > 0 && at + ids.len() > rows {
+            return Err(GpuError::shape(
+                CALL,
+                format!(
+                    "a prompt of {} ids from position {at} ends past the resident cache's {rows} rows",
+                    ids.len()
+                ),
+            ));
+        }
+        let token = if bulk > 0 {
+            prompt_pass(model, |model| {
+                let last = bulk == ids.len();
+                let token = model.run_rows(bulk, CALL, |gpu, w, body, head, pos| {
+                    body.run_bulk(gpu, w, (ids, bulk, pos), last.then_some(head))?;
+                    Ok(last)
+                })?;
+                if last {
+                    return Ok(token);
+                }
+                model.body_parts(CALL)?.2.settle_bulk()?;
+                Body::run_units(model, &ids[bulk..])
+            })
+        } else if body.placed.is_some() {
             prompt_pass(model, |model| {
                 let start = model.pos();
                 let history = {
@@ -1333,6 +1364,7 @@ impl ChainBody for Body {
             + self.emb_nk.num_bytes()
             + self.placed.as_ref().map_or(0, PlacedHost::device_bytes)
             + self.draft.as_ref().map_or(0, draft::Draft::bytes)
+            + self.bulk_bytes().0
     }
 
     fn layers(&self) -> Range<usize> {

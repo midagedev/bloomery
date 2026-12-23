@@ -41,6 +41,32 @@
 //! slots run in the card's rounding where the plain pass ran them in the host's, so the ids may part from the plain
 //! load's after many steps (card rounding, not damage): these clauses say whether the logits stay in the bands.
 //!
+//! The bulk prompt ([`Body::arm_bulk`] at `on`, which a serving load takes for a prompt of [`BULK_LIMITS`]' least length):
+//! each prompt as one bulk pass of one chunk and of chunks of 64 rows ([`BULK_ARMS`]), a pass of any length, on a load of
+//! the other levers unset with the next-token draft armed. The pass and four steps after it against the plan's steps (the pass arm's clauses) and
+//! against the reference's logits in the free arm's criteria, and the draft's depths off its last row against the
+//! reference's in the draft arm's bands. Its premise: the passes left experts on the host, copied some and skipped some.
+//! Then the lengths `on` takes ([`LONG_IDS`], the taps' ids run on), under the family's own limits, against the small
+//! passes of the same load: the KL divergence of the last row, and its greedy id where the small passes' top-1 gap is over
+//! [`LONG_GAP`]; the [`LONG_STEPS`] steps after it, fed the small passes' ids, by the same KL; and the longest once more as
+//! two passes and a rest of small ones ([`REST_LIMITS`]). Over the 24
+//! lengths of [`spread_ids`] also the median of that KL and the count of equal greedy ids; over [`EDGE_IDS`], every one
+//! of two chunks or three, the largest KL, with the median of every length that holds a chunk's edge printed. Every one of
+//! these prompts starts from the load's card set (`from_seed`).
+//!
+//! The next-token draft after them ([`judge_drafts`]): the median KL of its rows at depths 1 to [`MTP_K`] over every length
+//! ([`DRAFT_KL`]), and the value rows of its cache against the small passes', the median row of each length and the median
+//! of the rows that end a chunk ([`DRAFT_ROW`]). One row's KL is printed and not judged: the small passes alone, on another
+//! card set, move it by 2.7. FAIL-first: every row of the draft paired with its own id turns the seven red; the chunk's last
+//! row alone paired with its own id turns only the rows that end a chunk red.
+//!
+//! `bulk_unset_is_on`, on that load: the lever unset arms the bulk prompt and says so with the bytes it holds and borrows; a
+//! prompt one id under [`BULK_LIMITS`]' least length copies nothing and reads the row it reads under `off`, bit for bit, and
+//! one of that length copies. Last, the slots every loan gave back, a copy that fails behind its block's last one, and a loan
+//! that stops part-way at its second lender (`shared/mistral5_loan.rs`).
+//!
+//! [`BULK_LIMITS`]: bloomery_gpu_mistral5::body::bulk::BULK_LIMITS
+//!
 //! Drafts: p64's greedy walk of 32 ids as verifies of 2, 4 and 8 rows ([`Body::verify`]: the last id and `k` drafts, the
 //! walk's own next ids with some made wrong on a fixed pattern), each taken back to the rows it earned
 //! ([`GpuModel::rollback`]), against the walk as steps: the ids equal and the step after them bit for bit (a verify of at
@@ -95,6 +121,10 @@ mod mistral5_drafts;
 mod mistral5_mtp;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_loan.rs"]
+mod mistral5_loan;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_levers.rs"]
 mod mistral5_levers;
 
@@ -112,10 +142,12 @@ fn main() {
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 mod gate {
     use bloomery_gpu::GpuModel;
+    use bloomery_gpu::flash_gqa::HEAD_256;
     use bloomery_gpu::folder::{Folder, Model};
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::{GateError, checks_failed};
     use bloomery_gpu_mistral5::body::Body;
+    use bloomery_gpu_mistral5::body::bulk::BULK_LIMITS;
     use bloomery_gpu_mistral5::body::placed::TapRead;
     use bloomery_gpu_mistral5::moe::N_USED;
     use model::arch::mistral5::hparams::Hparams;
@@ -124,12 +156,14 @@ mod gate {
     use model_hf::arch::mistral5::{Checkpoint, Stored};
     use model_hf::folder::{self, Ask};
     use refset::arch::mistral5::{self as taps, Prompt, TapSet};
+    use runtime::bulk::BulkLimits;
     use std::path::Path;
     use std::time::Instant;
 
     use super::gate_card;
     use super::mistral5_drafts::{Greedy, greedy_steps};
     use super::mistral5_levers;
+    use super::mistral5_loan::{from_seed, loan_clauses, seed_experts};
     use super::mistral5_mtp::{Acceptance, greedy_mtp};
     use super::mistral5_taps::{
         Checks, bits, cosine, drafted_clauses, judge_drafted, max_abs, rel, top20,
@@ -750,7 +784,14 @@ mod gate {
             Some(source) => Folder::new(header, source).into(),
             None => header.into(),
         };
-        let mut m = mistral5_levers::open(load, (&plan, &inputs), host, (CTX, PASS_ROWS), &picked)?;
+        let mut m = mistral5_levers::open(
+            load,
+            (&plan, &inputs),
+            host,
+            (CTX, PASS_ROWS),
+            &picked,
+            Some(false),
+        )?;
         // The rows of [`verify_rows_count`]'s verify, before the first capture.
         {
             let (gpu, _, body) = m.body_parts(NAME)?;
@@ -822,6 +863,63 @@ mod gate {
     /// The id [`verify_rows_count`] steps and drafts by: any id of the vocabulary, its verify's answers unread.
     const COUNT_FROM: u32 = 1000;
 
+    /// The bulk prompt's arms, rows a chunk at most: every prompt as one chunk, and p300 as five and p64 as one.
+    const BULK_ARMS: [(&str, usize); 2] = [("whole", CTX), ("c64", 64)];
+    /// The bulk prompt's own lengths: a chunk part full, two even chunks, a row more and three chunks.
+    const LONG_IDS: [usize; 4] = [1024, 4096, 4097, 8500];
+    /// Rows of the small passes those are read against: a serving load's.
+    const LONG_ROWS: usize = 384;
+    /// KL(small passes || bulk passes) of a long prompt's last row. PIN(2026-12-22): four times 0.0777, the largest KL over
+    /// 24 lengths of 1000 to 4200 ids that the one-step walk moves its last row by when its GDP projections go from BF16
+    /// to MXFP8 activations, the format every wide product of a bulk pass reads.
+    ///
+    /// Each of the three clauses over [`spread_ids`] holds a defect the others pass (24 lengths, 2026-12-22): one expert a
+    /// stack scaled by two passes the median (1.69e-3) and reads 0.578 here and 21 equal ids; the host's sums dropped pass
+    /// here (0.186) and in the ids (24) and read a median of 5.28e-3. The bulk prompt itself reads 1.66e-3, 6.86e-2 and 23.
+    const LONG_KL: f64 = 0.311;
+    /// The small passes' top-1 gap over which a long prompt's greedy id is judged. PIN(2026-12-22): twice 1.367, the most
+    /// the same one-step pair moves any logit over its 24 lengths, so no two logits it moves change places.
+    const LONG_GAP: f64 = 2.73;
+    /// Steps after a long prompt.
+    const LONG_STEPS: usize = 4;
+    /// The limits that make two passes of one chunk and a rest of small ones of the longest [`LONG_IDS`].
+    const REST_LIMITS: BulkLimits = BulkLimits {
+        pass_rows: BULK_LIMITS.chunk_rows,
+        ..BULK_LIMITS
+    };
+    /// Lengths past [`spread_ids`]', their last rows 268 to 3,936 rows past the last edge.
+    const EDGE_IDS: [usize; 8] = [4300, 5400, 6500, 7600, 8700, 9800, 10_900, 12_000];
+    /// The median of that KL over [`spread_ids`]. PIN(2026-12-22): four times 5.55e-4, the median of the same one-step
+    /// pair over the same lengths. A single row near a tie sets the largest KL, so [`LONG_KL`] alone passes a defect that
+    /// moves every row a little.
+    const SPREAD_KL: f64 = 2.22e-3;
+    /// Rows of [`spread_ids`] whose greedy id is the small passes', at least: the one-step pair's own count of 24. No slack is
+    /// needed for the run: two runs of either way wrote the same logits, byte for byte (24 rows, 2026-12-22, RTX 5090).
+    const SPREAD_TOP1: usize = 23;
+    /// The median KL(small passes || bulk passes) of the draft's row at each depth over the long arm's lengths, a row whose
+    /// drafts before it part counted as infinite. PIN(2026-12-22): four times the medians the small passes alone move those
+    /// rows by when the card holds other experts (the seed's rank reversed: 2.29e-4, 2.69e-3, 2.78e-2 over the same 36
+    /// prompts, RTX 5090). The largest of that pair are 0.363, 1.70 and 2.71 (9 of 108 rows over [`LONG_KL`], a band of the
+    /// trunk's row), so no band on one row of the draft holds. 2026-12-23: seven clauses ([`judge_drafts`]: these three medians,
+    /// and the cache's rows and chunk ends of the long and of the rest arm) stand where fourteen held one draft row each in
+    /// [`LONG_KL`], because a healthy pair, the small passes on another card set, breaks that band; a draft fed another row's
+    /// ids, whole or at a chunk's end alone, turns these red.
+    const DRAFT_KL: [f64; MTP_K] = [9.2e-4, 1.08e-2, 0.111];
+    /// The relative error of the draft cache's value rows, bulk against small passes: the median row. PIN(2026-12-22): four
+    /// times 5.31e-2, the largest median of the same pair at 1024, 4097 and 8500 ids. A row paired with another id reads
+    /// 0.71 or more in 99 of 100 (4096 ids).
+    const DRAFT_ROW: f64 = 0.212;
+    /// What a long prompt leaves: its last row's logits and greedy id, the experts the bulk passes copied and left on the
+    /// host, the draft's id and logits at each depth off its last row, and the value rows of the draft's cache.
+    struct Long {
+        logits: Vec<f32>,
+        next: u32,
+        split: Option<(u64, u64)>,
+        depths: Vec<(u32, Vec<f32>)>,
+        values: Vec<f32>,
+    }
+    /// Greedy ids and logits rows.
+    type Steps = Vec<(u32, Vec<f32>)>;
     /// Drafts a window of the next-token draft's arm, at most (its verifies of `MTP_K + 1` rows).
     const MTP_K: usize = 3;
     /// Ids of the draft's greedy walks after p300.
@@ -883,6 +981,42 @@ mod gate {
         Ok(out)
     }
 
+    /// The clauses of a draft's `depths` against the reference's, each judged while the ids before it, the trunk's own
+    /// `first` among them, are the reference's.
+    fn judge_depths(ck: &mut Checks, tag: &str, (first, want): (u32, u32), depths: &[Depth]) {
+        let mut same = first == want;
+        for (i, d) in depths.iter().enumerate() {
+            let at = format!("{tag}_d{}", i + 1);
+            if !same {
+                println!("{at}: not judged (an earlier id is not the reference's)");
+                continue;
+            }
+            ck.line(
+                &format!("{at}_out_cos"),
+                d.out_cos >= MTP_OUT_COS,
+                &format!("{:.6} (band {MTP_OUT_COS})", d.out_cos),
+            );
+            ck.max("mtp_out_cos_loss", 1.0 - d.out_cos);
+            ck.band(
+                &format!("{at}_logit_max_abs"),
+                "mtp_logit_max_abs",
+                d.logit_max,
+                MTP_LOGIT_MAX_ABS,
+            );
+            // Each logit moves at most the band, so the id is judged where the reference's gap is above twice it.
+            let judged = d.gap > 2.0 * MTP_LOGIT_MAX_ABS;
+            ck.line(
+                &format!("{at}_id"),
+                d.id == d.want || !judged,
+                &format!(
+                    "own {} reference {} (top-1 gap {:.3}, judged {judged})",
+                    d.id, d.want, d.gap
+                ),
+            );
+            same = d.id == d.want;
+        }
+    }
+
     /// The placed load of `file` whose plan reserves the next-token draft (verifies of up to [`MTP_K`] + 1 rows), the draft
     /// read from `draft` and armed; `resident` opens it with the levers unset (the residency machine at the serving word),
     /// else the experts stay where the plan puts them.
@@ -906,7 +1040,14 @@ mod gate {
         let mut model = if resident {
             let picked = mistral5_levers::pick((None, None), &plan, PASS_ROWS, false)?;
             println!("drafted, resident: {}", picked.line());
-            mistral5_levers::open(load, (&plan, &inputs), host, (CTX, PASS_ROWS), &picked)?
+            mistral5_levers::open(
+                load,
+                (&plan, &inputs),
+                host,
+                (CTX, PASS_ROWS),
+                &picked,
+                Some(false),
+            )?
         } else {
             Body::open_placed(load, (&plan, &inputs), 0, host, (CTX, PASS_ROWS))?
         };
@@ -1103,6 +1244,436 @@ mod gate {
         Ok(())
     }
 
+    /// A load with the bulk prompt armed, at `ctx` positions and small passes of `rows` rows: the machine the levers unset
+    /// name, the plan drafted from the block of `file`, the draft armed.
+    fn bulk_load(file: &str, (ctx, rows): (usize, usize)) -> Result<GpuModel<Body>, GateError> {
+        let t = Instant::now();
+        let block = draft_source(Path::new(file))?
+            .ok_or_else(|| format!("{NAME}: {file} holds no next-token block"))?;
+        let (header, source) = header_at(file)?;
+        let hp = Hparams::read(&header).map_err(|e| format!("{NAME}: header: {e}"))?;
+        let mut inputs =
+            model::arch::mistral5::place::plan_inputs_drafted(&header, rows, MTP_K + 1)?;
+        inputs.room = workstation::host_available_read()?;
+        let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
+        let plan = inputs.plan(&machine, ctx as u64, &PlanLevers::default())?;
+        let picked = mistral5_levers::pick((None, None), &plan, rows, false)?;
+        let host = bloomery_levers::at_main(&[])?.host();
+        let load: Model = match source {
+            Some(source) => Folder::new(header, source).into(),
+            None => header.into(),
+        };
+        let at = (ctx, rows);
+        let mut m = mistral5_levers::open(load, (&plan, &inputs), host, at, &picked, Some(true))?;
+        Body::arm_draft(&mut m, (&hp, &block), (ctx, inputs.prompt_reserve))?;
+        println!(
+            "bulk: {} (opened in {:.1} s)",
+            picked.line(),
+            t.elapsed().as_secs_f64()
+        );
+        Ok(m)
+    }
+
+    /// The bulk prompt's arm (module doc): a load of its own, each prompt as bulk passes under each of [`BULK_ARMS`].
+    fn bulk_arm(
+        ck: &mut Checks,
+        file: &str,
+        (prompts, drafts): (&[(&str, Prompt)], &TapSet),
+        plan_logits: &[Vec<(Vec<f32>, u32)>],
+    ) -> Result<(), GateError> {
+        let mut m = bulk_load(file, (CTX, PASS_ROWS))?;
+        for (arm, chunk_rows) in BULK_ARMS {
+            {
+                let (gpu, w, body) = m.body_parts(NAME)?;
+                let limits = BulkLimits {
+                    chunk_rows,
+                    pass_rows: CTX,
+                    grain: 1,
+                    least: 1,
+                };
+                body.set_bulk(gpu, w, Some(limits))?
+                    .map_err(|why| format!("the bulk prompt's buffers: {why}"))?;
+            }
+            let (mut hosted, mut copied, mut idle) = (0, 0, 0);
+            for ((name, p), want) in prompts.iter().zip(plan_logits) {
+                let tag = format!("bulk_{arm}_{name}");
+                let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
+                let got = walk_pass(&mut m, (&ids, &fed), None)?;
+                judge_pass(ck, &tag, &got, want);
+                judge_ref_logits(ck, &tag, p, &got, true)?;
+                m.reset()?;
+                let first = Body::prompt(&mut m, &ids)?;
+                let d = drafts.prompt(name)?;
+                let depths = mtp_depths(&mut m, &d, first)?;
+                judge_depths(ck, &tag, (first, d.ids("trunk.first")?[0]), &depths);
+                let (_, share) = m
+                    .body_parts(NAME)?
+                    .2
+                    .take_bulk_stats()
+                    .ok_or("the bulk prompt kept no record")?;
+                println!("{tag}: {share:?}");
+                hosted += share.hosted;
+                copied += share.copied;
+                idle += share.idle;
+            }
+            ck.line(
+                &format!("bulk_{arm}_premise"),
+                hosted > 0 && copied > 0 && idle > 0,
+                &format!(
+                    "the prompts' passes left {hosted} experts on the host, copied {copied}, skipped {idle}"
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// The lengths [`SPREAD_KL`] is a median over: every 200 ids up to one chunk, and the ids around its end and around 4096.
+    fn spread_ids() -> Vec<usize> {
+        (1000..=4000)
+            .step_by(200)
+            .chain([4032])
+            .chain(4094..=4098)
+            .chain([4110, 4200])
+            .collect()
+    }
+
+    /// The bulk prompt at the lengths `on` takes (module doc): the taps' ids run on to each of [`LONG_IDS`], as the load's
+    /// small passes and as bulk passes under the family's own limits, on one load.
+    fn bulk_long_arm(
+        ck: &mut Checks,
+        file: &str,
+        prompts: &[(&str, Prompt)],
+    ) -> Result<(), GateError> {
+        let longest = EDGE_IDS[EDGE_IDS.len() - 1];
+        let spread = spread_ids();
+        let lengths: Vec<usize> = (LONG_IDS.into_iter().chain(spread.iter().copied()))
+            .chain(EDGE_IDS)
+            .collect();
+        let mut m = bulk_load(file, (longest.next_multiple_of(256), LONG_ROWS))?;
+        let loaded = seed_experts(&mut m)?;
+        let mut text = Vec::new();
+        for (_, p) in prompts {
+            text.extend(p.ids("prompt_ids")?);
+            text.extend(p.ids("gen_ids")?);
+        }
+        let ids: Vec<u32> = text.iter().copied().cycle().take(longest).collect();
+        let mut read = |limits, fed: Option<&[Long]>| -> Result<Vec<Long>, GateError> {
+            set_limits(&mut m, limits)?;
+            (lengths.iter().enumerate())
+                .map(|(i, &n)| read_long(&mut m, &ids[..n], fed.map(|f| f[i].next)))
+                .collect()
+        };
+        let small = read(None, None)?;
+        let bulk = read(Some(BULK_LIMITS), Some(&small))?;
+        judge_drafts(ck, "bulk_long", (&lengths, &BULK_LIMITS), &bulk, &small);
+        set_limits(&mut m, None)?;
+        let mut small_after = Vec::with_capacity(LONG_IDS.len());
+        for n in LONG_IDS {
+            small_after.push(after_long(&mut m, &ids[..n], None)?);
+        }
+        set_limits(&mut m, Some(BULK_LIMITS))?;
+        for (n, want) in LONG_IDS.into_iter().zip(&small_after) {
+            let got = after_long(&mut m, &ids[..n], Some(want))?;
+            judge_after(ck, &format!("bulk_long_{n}"), &got, want);
+        }
+        let at = LONG_IDS.len() - 1;
+        let n = LONG_IDS[at];
+        let cut = runtime::bulk::passes(n, &REST_LIMITS);
+        let rest = n - cut.iter().map(|p| p.rows).sum::<usize>();
+        set_limits(&mut m, Some(REST_LIMITS))?;
+        ck.line(
+            &format!("bulk_rest_{n}_premise"),
+            cut.len() == 2 && rest > 0,
+            &format!("{} bulk passes and a rest of {rest} ids", cut.len()),
+        );
+        let got = after_long(&mut m, &ids[..n], small_after.last())?;
+        judge_after(ck, &format!("bulk_rest_{n}"), &got, &small_after[at]);
+        let got = [read_long(&mut m, &ids[..n], Some(small[at].next))?];
+        let want = &small[at..=at];
+        judge_drafts(ck, "bulk_rest", (&[n], &REST_LIMITS), &got, want);
+        let mut judged = 0;
+        for (&n, (got, want)) in LONG_IDS.iter().zip(bulk.iter().zip(&small)) {
+            let (a, b) = (&got.logits, &want.logits);
+            let chunks = runtime::bulk::passes(n, &BULK_LIMITS)
+                .first()
+                .map_or(0, runtime::bulk::BulkPass::chunks);
+            ck.line(
+                &format!("bulk_long_{n}_premise"),
+                matches!(got.split, Some((copied, hosted)) if copied > 0 && hosted > 0),
+                &format!(
+                    "{chunks} chunks; experts copied and left on the host: {:?}",
+                    got.split
+                ),
+            );
+            ck.band(
+                &format!("bulk_long_{n}_kl"),
+                "KL(small passes || bulk) of the last row",
+                kl(b, a),
+                LONG_KL,
+            );
+            let top = top20(b);
+            let gap = f64::from(b[top[0] as usize] - b[top[1] as usize]);
+            let far = max_abs(a, b);
+            judged += usize::from(gap > LONG_GAP);
+            ck.line(
+                &format!("bulk_long_{n}_greedy"),
+                got.next == want.next || gap <= LONG_GAP,
+                &format!(
+                    "bulk {} small {} (the small passes' top-1 gap {gap:.3}, judged over {LONG_GAP}; max |delta| {far:.3})",
+                    got.next, want.next
+                ),
+            );
+        }
+        ck.line(
+            "bulk_long_greedy_premise",
+            judged > 0,
+            &format!("{judged} of {} greedy ids judged", LONG_IDS.len()),
+        );
+        let mut rows: Vec<(f64, usize, bool)> = (lengths.iter().zip(bulk.iter().zip(&small)))
+            .skip(LONG_IDS.len())
+            .map(|(&n, (a, b))| (kl(&b.logits, &a.logits), n, a.next == b.next))
+            .collect();
+        let edges = rows.split_off(spread.len());
+        for (kl, n, same) in &edges {
+            println!("bulk_edge_{n}: KL {kl:.3e}, greedy id equal {same}");
+        }
+        let (worst, at, _) = edges
+            .iter()
+            .fold((0.0, 0, true), |w, r| if r.0 > w.0 { *r } else { w });
+        ck.band(
+            &format!("bulk_edge_max_kl_at_{at}"),
+            "KL(small passes || bulk) of the last row",
+            worst,
+            LONG_KL,
+        );
+        let mut held: Vec<f64> = (rows.iter().chain(&edges))
+            .filter(|r| r.1 > BULK_LIMITS.chunk_rows)
+            .map(|r| r.0)
+            .collect();
+        held.sort_by(f64::total_cmp);
+        println!(
+            "bulk_edge_median_kl: {:.3e} over {} lengths that hold a chunk's edge (no band: the one-step pair is not read there)",
+            held[held.len() / 2],
+            held.len()
+        );
+        let mut spread = rows;
+        spread.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ck.band(
+            "bulk_spread_median_kl",
+            "median KL(small passes || bulk) over the spread of lengths",
+            spread[spread.len() / 2].0,
+            SPREAD_KL,
+        );
+        let (worst, at, _) = spread[spread.len() - 1];
+        ck.band(
+            &format!("bulk_spread_max_kl_at_{at}"),
+            "KL(small passes || bulk) of the last row",
+            worst,
+            LONG_KL,
+        );
+        let same = spread.iter().filter(|r| r.2).count();
+        let parted: Vec<usize> = spread.iter().filter(|r| !r.2).map(|r| r.1).collect();
+        ck.line(
+            "bulk_spread_top1",
+            same >= SPREAD_TOP1,
+            &format!(
+                "{same} of {} greedy ids equal, parted at {parted:?} (floor {SPREAD_TOP1})",
+                spread.len()
+            ),
+        );
+        bulk_lever(ck, &mut m, &ids)?;
+        loan_clauses(
+            ck,
+            &mut m,
+            &loaded,
+            (&ids[..LONG_IDS[0]], LONG_IDS[0], 64),
+            1,
+        )
+    }
+
+    /// Clause `bulk_unset_is_on` (module doc) on `m`, its bulk prompt armed as a load's with the lever unset after.
+    fn bulk_lever(ck: &mut Checks, m: &mut GpuModel<Body>, ids: &[u32]) -> Result<(), GateError> {
+        let mut read = |set, n: usize| -> Result<_, GateError> {
+            let line = {
+                let (gpu, w, body) = m.body_parts(NAME)?;
+                body.arm_bulk(gpu, w, set)?
+            };
+            from_seed(m)?;
+            let row = (Body::prompt(m, &ids[..n])?, m.logits()?);
+            let body = m.body_parts(NAME)?.2;
+            let copied = body.take_bulk_stats().map(|(lane, _)| lane.experts);
+            Ok((line, body.bulk_bytes(), row, copied))
+        };
+        let least = BULK_LIMITS.least;
+        let off = read(Some(false), least - 1)?;
+        let under = read(None, least - 1)?;
+        let at = read(None, least)?;
+        let on = format!("bulk_prompt=on (default) least={least} ");
+        ck.line(
+            "bulk_unset_is_on",
+            off.0 == "bulk_prompt=off (set)"
+                && (off.1, off.3) == ((0, 0), None)
+                && under.0.starts_with(&on)
+                && under.1.1 > 0
+                && (under.3, at.3.is_some_and(|n| n > 0)) == (Some(0), true)
+                && under.2 == off.2,
+            &format!(
+                "off {:?}, unset {:?}; {} ids: experts copied {:?}, the row of `off` {}; {least} ids: {:?}",
+                off.0,
+                under.0,
+                least - 1,
+                under.3,
+                under.2 == off.2,
+                at.3
+            ),
+        );
+        Ok(())
+    }
+
+    /// The load's bulk prompt under `limits`, or off.
+    fn set_limits(m: &mut GpuModel<Body>, limits: Option<BulkLimits>) -> Result<(), GateError> {
+        let (gpu, w, body) = m.body_parts(NAME)?;
+        match (limits, body.set_bulk(gpu, w, limits)?) {
+            (Some(_), Err(why)) => Err(format!("the bulk prompt's buffers: {why}").into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Long`] of the prompt `ids` from the seed, its first draft row paired with `first`, or with its own greedy id.
+    fn read_long(
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+        first: Option<u32>,
+    ) -> Result<Long, GateError> {
+        from_seed(m)?;
+        let next = Body::prompt(m, ids)?;
+        let first = first.unwrap_or(next);
+        let logits = m.logits()?;
+        let (gpu, _, body) = m.body_parts(NAME)?;
+        let split = body.take_bulk_stats().map(|(_, s)| (s.copied, s.hosted));
+        // The last id's row waits for the first draft.
+        let values = body.draft_mut()?.value_rows(gpu, ids.len() - 1)?;
+        let mut depths = Vec::with_capacity(MTP_K);
+        for j in 1..=MTP_K {
+            let drafts = Body::draft(m, (ids.len() - 1) as u32, &[first], j)?;
+            let (gpu, _, body) = m.body_parts(NAME)?;
+            let (_, logits) = body.draft_mut()?.read_last(gpu)?;
+            depths.push((drafts[j - 1], logits));
+        }
+        Ok(Long {
+            logits,
+            next,
+            split,
+            depths,
+            values,
+        })
+    }
+
+    /// The greedy id and the logits of the prompt `ids`' last row and of each of [`LONG_STEPS`] steps after it, from the
+    /// seed, fed `fed`'s ids or its own.
+    fn after_long(
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+        fed: Option<&Steps>,
+    ) -> Result<Steps, GateError> {
+        from_seed(m)?;
+        let mut steps = vec![(Body::prompt(m, ids)?, m.logits()?)];
+        while steps.len() <= LONG_STEPS {
+            let at = steps.len() - 1;
+            let id = fed.map_or(steps[at].0, |f| f[at].0);
+            steps.push((m.step(&[id])?, m.logits()?));
+        }
+        Ok(steps)
+    }
+
+    /// The clauses of the draft after the prompts of `lengths`, run in bulk under `limits`, against the small passes' `want`
+    /// (module doc). One length has no median KL to judge: its rows' are printed.
+    fn judge_drafts(
+        ck: &mut Checks,
+        tag: &str,
+        (lengths, limits): (&[usize], &BulkLimits),
+        got: &[Long],
+        want: &[Long],
+    ) {
+        let mut depths = [const { Vec::new() }; MTP_K];
+        let (mut rows, mut ends) = (Vec::new(), Vec::new());
+        for (&n, (a, b)) in lengths.iter().zip(got.iter().zip(want)) {
+            let mut same = true;
+            for (d, (x, y)) in a.depths.iter().zip(&b.depths).enumerate() {
+                depths[d].push(if same { kl(&y.1, &x.1) } else { f64::INFINITY });
+                same &= x.0 == y.0;
+            }
+            let last = depths.each_ref().map(|v| format!("{:.3e}", v[v.len() - 1]));
+            println!("{tag}_{n}: KL of the draft's rows {}", last.join(" "));
+            let error: Vec<f64> = (a.values.chunks(HEAD_256).zip(b.values.chunks(HEAD_256)))
+                .map(|(a, b)| rel(a, b).1)
+                .collect();
+            let mut end = 0;
+            for pass in runtime::bulk::passes(n, limits) {
+                let from = end;
+                end += pass.rows;
+                let chunks = (from + pass.chunk..end).step_by(pass.chunk).chain([end]);
+                ends.extend(chunks.filter_map(|e| error.get(e - 1)));
+            }
+            rows.push(median(error));
+        }
+        if lengths.len() > 1 {
+            for (d, (v, band)) in depths.into_iter().zip(DRAFT_KL).enumerate() {
+                ck.band(
+                    &format!("{tag}_draft_d{}_median_kl", d + 1),
+                    "median KL(small passes || bulk) of the draft's row over the lengths",
+                    median(v),
+                    band,
+                );
+            }
+        }
+        let class = "relative error of the draft cache's value rows";
+        let worst = rows.into_iter().max_by(f64::total_cmp).unwrap_or(f64::NAN);
+        ck.band(&format!("{tag}_draft_rows"), class, worst, DRAFT_ROW);
+        println!("{tag}: {} rows end a chunk: {ends:.3?}", ends.len());
+        ck.band(
+            &format!("{tag}_draft_chunk_ends"),
+            class,
+            median(ends),
+            DRAFT_ROW,
+        );
+    }
+
+    /// The upper median; not a number of none, which no band passes.
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+    }
+
+    /// The clauses of the steps after a long prompt against the small passes' `want`.
+    fn judge_after(ck: &mut Checks, tag: &str, got: &Steps, want: &Steps) {
+        for (i, (a, b)) in got.iter().zip(want).enumerate().skip(1) {
+            ck.band(
+                &format!("{tag}_step{i}_kl"),
+                "KL(small passes || bulk) of a step after the prompt",
+                kl(&b.1, &a.1),
+                LONG_KL,
+            );
+        }
+    }
+
+    /// KL divergence of two rows of logits, nats.
+    fn kl(p: &[f32], q: &[f32]) -> f64 {
+        let log_sum = |x: &[f32]| {
+            let m = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let s: f64 = x.iter().map(|&v| f64::from(v - m).exp()).sum();
+            s.ln() + f64::from(m)
+        };
+        let (zp, zq) = (log_sum(p), log_sum(q));
+        p.iter()
+            .zip(q)
+            .map(|(&a, &b)| {
+                let (la, lb) = (f64::from(a) - zp, f64::from(b) - zq);
+                la.exp() * (la - lb)
+            })
+            .sum()
+    }
+
     /// The next-token draft's arm (module doc): its own load; each prompt's depths against the reference's taps; p300's
     /// greedy walks as the draft's windows against the walk as steps; the FAIL-first of the draft's inputs.
     fn mtp_arm(
@@ -1142,37 +1713,7 @@ mod gate {
                 &format!("the trunk's {first}, the reference's {want}"),
             );
             let depths = mtp_depths(&mut model, &p, first)?;
-            let mut same = first == want;
-            for (i, d) in depths.iter().enumerate() {
-                let at = format!("mtp_{name}_d{}", i + 1);
-                if !same {
-                    println!("{at}: not judged (an earlier id is not the reference's)");
-                    continue;
-                }
-                ck.line(
-                    &format!("{at}_out_cos"),
-                    d.out_cos >= MTP_OUT_COS,
-                    &format!("{:.6} (band {MTP_OUT_COS})", d.out_cos),
-                );
-                ck.max("mtp_out_cos_loss", 1.0 - d.out_cos);
-                ck.band(
-                    &format!("{at}_logit_max_abs"),
-                    "mtp_logit_max_abs",
-                    d.logit_max,
-                    MTP_LOGIT_MAX_ABS,
-                );
-                // Each logit moves at most the band, so the id is judged where the reference's gap is above twice it.
-                let judged = d.gap > 2.0 * MTP_LOGIT_MAX_ABS;
-                ck.line(
-                    &format!("{at}_id"),
-                    d.id == d.want || !judged,
-                    &format!(
-                        "own {} reference {} (top-1 gap {:.3}, judged {judged})",
-                        d.id, d.want, d.gap
-                    ),
-                );
-                same = d.id == d.want;
-            }
+            judge_depths(ck, &format!("mtp_{name}"), (first, want), &depths);
         }
         let p300 = set.prompt("p300")?;
         let ids = p300.ids("prompt_ids")?;
@@ -1612,6 +2153,8 @@ mod gate {
         // The shipped default: the residency machine and the prompt stream's `admit`, the levers unset.
         admit_arm(&mut ck, &file, &prompts, &plan_logits)?;
         let mtp_set = TapSet::named(&taps::MTP, taps::MTP_SERVED)?;
+        bulk_arm(&mut ck, &file, (&prompts, &mtp_set), &plan_logits)?;
+        bulk_long_arm(&mut ck, &file, &prompts)?;
         mtp_arm(&mut ck, (&file, &draft_file), &mtp_set)?;
         ck.summary(t0.elapsed().as_secs_f64());
         if ck.failed + stored_arm(&lay)? > 0 {

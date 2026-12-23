@@ -1179,7 +1179,7 @@ impl<'a> MmaCols for Mxfp8Cols<'a> {
 /// `ceil(log2(amax / 448))` biased and clamped to 1..=254, and the inverse
 /// scale its values are multiplied by before E4M3 rounding.
 #[inline(always)]
-fn ue8m0_block(amax: f32) -> (u32, f32) {
+pub(super) fn ue8m0_block(amax: f32) -> (u32, f32) {
     let bits = (amax * (1.0 / 448.0)).to_bits();
     let exp = ((bits >> 23) + u32::from(bits & 0x7f_ffff != 0)).clamp(1, 254);
     (exp, f32::from_bits((254 - exp) << 23))

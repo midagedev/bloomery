@@ -735,8 +735,9 @@ impl SeatFlags {
             if a.cache.take_keep(flag) {
                 continue;
             }
-            // `--no-mmproj-offload` has no value; offer it to seats with vision flags.
-            if flag == "--no-mmproj-offload" {
+            // The two image flags that have no value: handed the next argument, `--no-mmproj --plan` would take
+            // the `--plan` with it and load.
+            if ["--no-mmproj", "--no-mmproj-offload"].contains(&flag) {
                 if !own(flag, "")? {
                     return Err(format!("unknown argument {flag}: {usage}").into());
                 }
@@ -4537,6 +4538,35 @@ mod tests {
         }
     }
 
+    /// `--no-mmproj` and `--no-mmproj-offload` have no value: the flag after either is read as itself, wherever the two
+    /// stand, and a seat that takes no image flags refuses them by name. FAIL-first: a flag handed the next argument
+    /// loses the `--plan` behind it, and last on the line it needs a value.
+    #[test]
+    fn a_flag_without_a_value_leaves_the_next_one_alone() {
+        use super::SeatFlags;
+        let parse = |args: &[&str], takes: bool| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let mut own = Vec::new();
+            SeatFlags::parse(&args, "usage", |f, v| {
+                own.push((f.to_owned(), v.to_owned()));
+                Ok(takes)
+            })
+            .map(|a| (a.plan_only, a.port, own))
+            .map_err(|e| e.to_string())
+        };
+        for flag in ["--no-mmproj", "--no-mmproj-offload"] {
+            for args in [
+                [flag, "--plan", "--port", "8099"],
+                ["--port", "8099", "--plan", flag],
+            ] {
+                let own = vec![(flag.to_owned(), String::new())];
+                assert_eq!(parse(&args, true), Ok((true, 8099, own)), "{args:?}");
+            }
+            let refused = parse(&[flag, "--plan"], false).expect_err("no image flags");
+            assert!(refused.contains(flag), "{refused}");
+        }
+    }
+
     /// A `cache reuse` record of a checkpoint restore says how far past the point the stores were
     /// written, between `held` and `reason`, and reads back by name: `past` is optional, so the
     /// line of an engine that names none (every other body) is the line it always was, and the
@@ -5783,8 +5813,8 @@ mod tests {
     /// own flags take `--cache-ram` keeps a prompt cache and one that does not refuses the flag
     /// in the support table's words, `--kv-floor` and `--checkpoint-budget` go by the seat's
     /// `ctx_floor` and `checkpoint` cells (`nemotron` is `nemotron_h`'s row), and `--kv-giveback
-    /// reset` goes by the seat's `giveback` cell (taken on inkling2's, refused in the cell's state
-    /// elsewhere). `--checkpoint-budget` is left out of the accepted lines: it fixes a
+    /// reset` goes by the seat's `giveback` cell (taken where it is attached, refused in the
+    /// cell's state elsewhere). `--checkpoint-budget` is left out of the accepted lines: it fixes a
     /// process-wide figure other tests read.
     #[test]
     fn the_seats_hold_the_cache_flags_against_their_support_row() {
@@ -5920,22 +5950,13 @@ mod tests {
                 "{usage}"
             );
         }
-        // The one seat whose row attaches the give-back takes it; the others are refused above.
-        assert_eq!(
-            parse(inkling2, false, &["--kv-giveback", "reset"]).map(|p| p.giveback()),
-            Ok(serve::cachepolicy::Giveback::Reset),
-            "the inkling2 row attaches the give-back, so its seat takes the flag"
-        );
-        for seat in ["ds41", "kimik3", "qwen38", "hy4"] {
+        // The seats whose rows attach the give-back take it; the others are refused above.
+        for seat in ["ds41", "kimik3", "qwen38", "hy4", "inkling2"] {
             let usage = format!("usage: bloomery-serve --model {seat} [--place W]");
-            let e = parse(&usage, false, &["--kv-giveback", "reset"]).expect_err(seat);
             assert_eq!(
-                e,
-                format!(
-                    "--kv-giveback: the {seat} seat runs no giveback (docs/support.tsv: \
-                     giveback missing)"
-                ),
-                "a seat that has a K/V floor and no give-back says missing"
+                parse(&usage, false, &["--kv-giveback", "reset"]).map(|p| p.giveback()),
+                Ok(serve::cachepolicy::Giveback::Reset),
+                "the {seat} row attaches the give-back, so its seat takes the flag"
             );
         }
         assert!(

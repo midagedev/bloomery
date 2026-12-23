@@ -18,7 +18,9 @@
 //!    each call's taps and states against the reference's at that point, as clause 1; and every
 //!    output, the final state and the final ring bit for bit the one 300-token call's (the token
 //!    loop is per token and the ring holds the inputs themselves, so a call boundary moves no
-//!    bit). `steps`: four one-token calls chained, bit for bit the 4-token call. `rows`: the
+//!    bit). `short`: the 300 tokens as fifteen calls of twenty, which `gdp_delta` runs where the
+//!    300-token call runs `gdp_bulk`'s two launches: `o`, `y` and the final state bit for bit the
+//!    long call's. `steps`: four one-token calls chained, bit for bit the 4-token call. `rows`: the
 //!    4-token call keeping three row states (a draft's verify) stores, as row `t`, the state of
 //!    the chain after its call `t` bit for bit, and its outputs and final state are the plain
 //!    call's bit for bit.
@@ -29,11 +31,13 @@
 //! 4. `fault`: with layer 7's sink, a NaN decay logit raises `linear_conv` and writes that decay
 //!    NaN, and reaches the delta (`linear_delta`) and the gate (`linear_gate`) through it; a NaN
 //!    `z` raises `linear_gate` alone and writes its head of `y` non-finite; a lane word past the
-//!    lanes raises `delta_lane` alone. The word is clean before and after each.
+//!    lanes raises `delta_lane` alone. The word is clean before and after each. In a launch of 4
+//!    tokens and in one of 40, whose delta and gate are the batch's kernels
+//!    (`gdp_delta_bulk`, `gdp_norm_bulk`).
 //! 5. `refusal`: a value head 128 wide, two lanes, a pitch short of the row, a floor above zero,
 //!    a zero-token call and a call keeping as many row states as it has tokens, each refused by
 //!    name before any launch.
-//! 6. `shape`: both entries compile with no local depot.
+//! 6. `shape`: the entries compile with no local depot.
 //!
 //! The deviation of a tap is `max|card − reference| / max(1, max|reference|)`, in units of
 //! `U = 2^-24`, printed for every tap (`gdp-dev` lines) whatever the verdict.
@@ -54,6 +58,7 @@ mod gate {
     use bloomery_gpu_mistral5::gdp::{
         GDP_V, GdpConvArgs, GdpDeltaArgs, GdpKernels, GdpShape, L2_EPS,
     };
+    use bloomery_gpu_mistral5::gdp_bulk;
     use cuda_core::DeviceBuffer;
     use gguf::Split;
     use gguf::quant::GgmlType;
@@ -656,6 +661,20 @@ mod gate {
         }
         ok &= bits("split state", &seq.state.to_host_vec(s)?, &state300);
         ok &= bits("split ring", &seq.ring.to_host_vec(s)?, &ring300);
+        // Calls too short for the staged recurrence: `gdp_delta` over every token.
+        const SHORT: usize = 20;
+        const { assert!(SHORT < gdp_bulk::MIN_TOKENS && TOKENS.is_multiple_of(SHORT)) };
+        let mut seq = Seq::new(gpu)?;
+        let (mut o, mut y) = (vec![], vec![]);
+        for t0 in (0..TOKENS).step_by(SHORT) {
+            let x = upload(t0, t0 + SHORT)?;
+            let out = launch(gpu, card, &mut seq, (&x, t0, SHORT, 0), unl)?;
+            o.extend(out.o);
+            y.extend(out.y);
+        }
+        ok &= bits("short o", &o, &whole.o);
+        ok &= bits("short y", &y, &whole.y);
+        ok &= bits("short state", &seq.state.to_host_vec(s)?, &state300);
         Ok(ok)
     }
 
@@ -755,14 +774,13 @@ mod gate {
         ))
     }
 
-    /// Clause 4: a planted fault, with layer 7's sink (module doc).
-    fn faults(gpu: &Gpu, card: &Card, proj: &[f32]) -> Result<bool, GateError> {
+    /// Clause 4: a planted fault, with layer 7's sink (module doc), in a launch of `m` tokens.
+    fn faults(gpu: &Gpu, card: &Card, proj: &[f32], m: usize) -> Result<bool, GateError> {
         const LAYER: u32 = 7;
         let width = SHAPE.row_width();
         let sink = gpu.layer_sink(LAYER as usize)?;
         let stream = gpu.stream();
-        let m = 4;
-        let (t_bad, h_bad) = (2usize, 5usize);
+        let (t_bad, h_bad) = (m - 2, 5usize);
         let mut ok = true;
         let gates = SHAPE.channels() + SHAPE.out_width();
         // The sites each planted value reaches: a NaN decay is the conv's input, its decay the
@@ -813,7 +831,7 @@ mod gate {
             let want = Fault::of_sites(LAYER, sites);
             let pass = before.is_none() && word == Some(want) && after.is_none() && hit;
             println!(
-                "gdp-fault {what}: word {word:?} (want {want:?}), before {before:?}, after {after:?}, \
+                "gdp-fault m={m} {what}: word {word:?} (want {want:?}), before {before:?}, after {after:?}, \
                  planted value reached {hit} {}",
                 verdict(pass)
             );
@@ -1018,9 +1036,17 @@ mod gate {
         let cleanup = std::fs::remove_dir_all(&dir).map_err(|e| format!("cleanup: {e}"));
         ok &= sub?;
         cleanup?;
-        ok &= faults(&gpu, &card, &proj)?;
+        // The token-major kernels, and the batch's own (`gdp_delta_bulk`, `gdp_norm_bulk`).
+        for m in [4, 40] {
+            ok &= faults(&gpu, &card, &proj, m)?;
+        }
         ok &= refusals(&gpu, &card, &proj)?;
-        ok &= no_local_depot(&["gdp_conv_prep", "gdp_delta"])?;
+        ok &= no_local_depot(&[
+            "gdp_conv_prep",
+            "gdp_delta",
+            "gdp_delta_bulk",
+            "gdp_norm_bulk",
+        ])?;
         println!("gate_mistral5_gdp {}", verdict(ok));
         if ok { Ok(()) } else { Err(checks_failed()) }
     }

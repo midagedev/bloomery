@@ -27,6 +27,7 @@ pub mod block;
 pub mod body;
 pub mod dsum;
 pub mod gdp;
+pub mod gdp_bulk;
 pub mod lin;
 pub mod media;
 pub mod mixer;

@@ -1739,7 +1739,6 @@ impl WideForms {
 /// site (the scratch `q32`, which also holds the rows' MXFP8 form, with no q8
 /// blocks beside it when no site reads those), and the f32 rows of a unit whose
 /// rows a SwiGLU writes (a down that reads f32). An input's f32 rows are the caller's ([`WideActs::input`]).
-
 pub struct WideActs {
     pub q128: Option<GemmAct>,
     pub q32: Option<GemmAct32>,

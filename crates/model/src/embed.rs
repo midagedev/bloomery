@@ -7,7 +7,7 @@
 //! `row_into` fills; one that dequantizes on the card reads `row`'s bytes
 //! alone.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gguf::quant::dequant_row;
 use gguf::{GgmlType, Split, TensorInfo};
@@ -190,6 +190,41 @@ impl EmbedTable {
         dequant_row(layout.ty(), src, out)?;
         Ok(())
     }
+
+    /// Every token's row of `tokens` into `out`, in order, over the pool: a prompt's chunk, whose
+    /// thousands of rows one core would dequantize for longer than the card waits. Refused as
+    /// [`EmbedTable::row_into`] refuses the row, and by name where `out` is not a row a token.
+    pub fn rows_into(&self, tokens: &[u32], out: &mut [f32]) -> Result<(), ModelError> {
+        let n = self.layout.n_embd;
+        if out.len() != tokens.len() * n {
+            return Err(self.layout.refuse(format!(
+                "fills {} rows of {n} values, out holds {}",
+                tokens.len(),
+                out.len()
+            )));
+        }
+        // A step's row: no pool to wake.
+        if let [one] = tokens {
+            return self.row_into(*one, out);
+        }
+        // Each row is one participant's; the lock hands it over and is never waited for.
+        let rows: Vec<Mutex<&mut [f32]>> = out.chunks_exact_mut(n).map(Mutex::new).collect();
+        let refused = Mutex::new(None);
+        threads::pool().for_each_chunk(tokens.len(), |of| {
+            for t in of {
+                let mut row = rows[t].lock().unwrap_or_else(PoisonError::into_inner);
+                if let Err(e) = self.row_into(tokens[t], &mut row) {
+                    refused
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get_or_insert(e);
+                    return;
+                }
+            }
+        });
+        let refused = refused.into_inner().unwrap_or_else(PoisonError::into_inner);
+        refused.map_or(Ok(()), Err)
+    }
 }
 
 #[cfg(test)]
@@ -292,6 +327,25 @@ mod tests {
         let mut want = vec![0.0f32; N_EMBD];
         dequant_row(GgmlType::Q8_0, &row_of(2), &mut want).unwrap();
         assert_eq!(out, want);
+    }
+
+    /// A chunk's rows over the pool are `row_into`'s, row by row; a token past the vocabulary and
+    /// an `out` of another size are refused.
+    #[test]
+    fn rows_into_reads_every_tokens_row() {
+        let t = table(4);
+        let tokens: Vec<u32> = (0..257).map(|i| (i * 7 % 4) as u32).collect();
+        let mut out = vec![0.0f32; tokens.len() * N_EMBD];
+        t.rows_into(&tokens, &mut out).unwrap();
+        for (&token, got) in tokens.iter().zip(out.as_chunks::<N_EMBD>().0) {
+            let mut want = vec![0.0f32; N_EMBD];
+            t.row_into(token, &mut want).unwrap();
+            assert_eq!(got[..], want, "token {token}");
+        }
+        let want = t.row(4).unwrap_err().to_string();
+        let got = t.rows_into(&[1, 4, 2], &mut out[..3 * N_EMBD]).unwrap_err();
+        assert_eq!(got.to_string(), want);
+        assert!(t.rows_into(&tokens, &mut out[1..]).is_err());
     }
 
     /// The borrowed layout reads the bytes the owning table reads, and

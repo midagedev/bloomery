@@ -17,6 +17,28 @@
 //!   listed fewer slots than `off`'s (the moved experts serve that unit's rows from the card); every logits row is within
 //!   [`LOGITS_BAND`] of the `off` run's and its argmax the `off` run's wherever that row's margin is [`MARGIN_FLOOR`] or
 //!   more.
+//! - `bulk_<arm>_matches_units`, each of [`BULK_ARMS`] on one load of [`BULK_CARD_EXPERTS`] on the card: the taps' `p300`
+//!   ids run on to [`BULK_IDS`] as a prompt and [`STEPS`] steps, first in the load's small passes, then as bulk passes fed
+//!   the same ids: `c1` two passes of one chunk of [`BULK_ROWS`] rows, `c2` one pass of two (the prompt's rest stays with
+//!   the small passes). The premises: the lane copied experts (the loan's, off the card for the call) and the host summed
+//!   some. Every logits row is within [`BULK_BAND`] of the small passes' and its argmax theirs under the same margin rule.
+//!   After each arm the small passes run again and read their own first rows bit for bit: the loan gave back every slot
+//!   they read. Every walk starts from the load's card set (`from_seed`): the steps of the one before move experts.
+//! - `bulk_<arm>_shape`: the cut's one `E` block lends alone, and `c1` runs [`BULK_ARMS`]' two passes: the case where a
+//!   pass's first copies follow its last ones in the call's order with no other block between, so a feed that reads on
+//!   past its pass takes the next pass's copies (a device fault in block 3).
+//! - `bulk_unset_says_why`, on that load, whose one lending block cannot lend the family's own pass its room: the lever unset
+//!   ([`Body::arm_bulk`] of `None`) makes no buffers, lends nothing and says so with the reason, and the prompt reads the small
+//!   passes' rows bit for bit; `on` is refused by name with the same reason, and `off` says it was set.
+//! - `bulk_floor_is_units`: with the bulk prompt armed, a prompt one id under its least length reads the small passes' rows bit
+//!   for bit and the lane copies nothing; one of that length copies.
+//! - `bulk_two_slots_<slot>_prompt`, `bulk_two_slots_<slot>_steps_logit_max_abs`, on a load of its own: two texts prompted in bulk
+//!   one after the other, each in its slot, then stepped in turns. Each prompt's last row is the one-slot walk's bit for bit (the
+//!   prompts count for no residency move); a step's row is within [`LOGITS_BAND`] of it, since the other slot's steps move
+//!   experts too. FAIL-first: a slot change that leaves the GDP state where it stands turns the first slot's steps red.
+//! - `bulk_loan_slots`, `bulk_copy_fails_late_first` and `_last`, `bulk_loan_open_fails`, `bulk_loan_way_back_fails`, last on that load
+//!   (`shared/mistral5_loan.rs`):
+//!   every slot the loans gave back, and a loan that stops part-way, at its first lender.
 //!
 //! FAIL-first (by hand, in the round's report): the shadow's places read before the pick (the card's places name the host
 //! for the experts the pick moved, which the host's moved map leaves out, so nobody serves those rows of the pick's unit)
@@ -42,6 +64,10 @@ mod mistral5_taps;
     reason = "shared by the Mistral 5 gates; the taps module names it"
 )]
 mod mistral5_drafts;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_loan.rs"]
+mod mistral5_loan;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_split.rs"]
@@ -70,10 +96,12 @@ mod gate {
     use model_hf::arch::mistral5::Checkpoint;
     use model_hf::folder::{self, Ask};
     use refset::arch::mistral5::{self as taps, TapSet};
+    use runtime::bulk::BulkLimits;
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
     use super::gate_card;
+    use super::mistral5_loan::{from_seed, loan_clauses, seed_experts};
     use super::mistral5_split::write_split;
     use super::mistral5_taps::{Checks, max_abs};
 
@@ -97,6 +125,18 @@ mod gate {
     const CASES: [(&str, usize); 3] = [("u1", PASS_ROWS), ("u2", 2 * PASS_ROWS), ("m24", 24)];
     /// The case on the cut written as one GGUF file: `u2`'s prompt.
     const COPY_CASE: (&str, usize) = ("copy_u2", 2 * PASS_ROWS);
+    /// The bulk clause's experts on the card: half of them are the most the block lends, room for three copies of 64.
+    const BULK_CARD_EXPERTS: u64 = 480;
+    /// Rows of a bulk pass's chunk (one tile of the wide products' columns).
+    const BULK_ROWS: usize = 192;
+    /// The bulk clause's prompt: two passes and 40 rows the small passes take.
+    const BULK_IDS: usize = 2 * BULK_ROWS + 40;
+    /// The arms: chunks a pass, and the passes they make of [`BULK_IDS`].
+    const BULK_ARMS: [(&str, (usize, usize)); 2] = [("c1", (1, 2)), ("c2", (2, 1))];
+    /// The logits of a bulk prompt against the small passes', max |delta|. PIN(2026-12-22): twice 0.116, the largest the same
+    /// cut's one-step walk moves over 15 lengths of 32 to 428 ids when its GDP projections go from BF16 to MXFP8
+    /// activations: the two ways part by which rows share a scale, in the experts' activations and in those projections'.
+    const BULK_BAND: f64 = 0.232;
     /// Greedy steps after the prompt.
     const STEPS: usize = 4;
     /// The bytes one admit moves: an expert's up (4096 rows of 768) and down (768 rows of 4096) as MXFP4 blocks, 17 bytes a
@@ -119,8 +159,8 @@ mod gate {
         write_split(&opened.header, &opened.source, out, &|_| true)
     }
 
-    /// The cut at `path` (the folder, or the written file) placed with [`CARD_EXPERTS`] on the card, under `residency`.
-    fn open(path: &Path, residency: Residency) -> Result<GpuModel<Body>, GateError> {
+    /// The cut at `path` (the folder, or the written file) placed with `card` experts on the card, under `residency`.
+    fn open(path: &Path, card: u64, residency: Residency) -> Result<GpuModel<Body>, GateError> {
         let (header, source) = if path.extension().is_some_and(|e| e == "gguf") {
             let split =
                 gguf::Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -133,7 +173,7 @@ mod gate {
         inputs.room = workstation::host_available_read()?;
         let machine = workstation::plan_on(gate_card::room()?, inputs.model.layers);
         let place = PlanLevers {
-            card_experts_cap: Some(CARD_EXPERTS),
+            card_experts_cap: Some(card),
             ..PlanLevers::default()
         };
         let plan = inputs.plan(&machine, CTX as u64, &place)?;
@@ -291,6 +331,237 @@ mod gate {
         Ok(())
     }
 
+    /// The argmax and the logits row after `ids` as a prompt from a reset and after each of [`STEPS`] steps, fed `forced`'s
+    /// ids or each step's own.
+    fn walk(
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+        forced: Option<&[u32]>,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), GateError> {
+        from_seed(m)?;
+        let mut tokens = vec![Body::prompt(m, ids)?];
+        let mut rows = vec![m.logits()?];
+        while tokens.len() <= STEPS {
+            let at = tokens.len() - 1;
+            let id = forced.map_or(tokens[at], |f| f[at]);
+            tokens.push(m.step(&[id])?);
+            rows.push(m.logits()?);
+        }
+        Ok((tokens, rows))
+    }
+
+    /// The bulk prompt on `m`, a pass of one chunk.
+    fn arm_bulk(m: &mut GpuModel<Body>) -> Result<(), GateError> {
+        let (gpu, w, body) = m.body_parts(NAME)?;
+        body.set_bulk(gpu, w, Some(bulk_limits(1)))?
+            .map_err(|why| format!("the bulk prompt's buffers: {why}").into())
+    }
+
+    /// Clause `bulk_unset_says_why` (module doc) on `m`.
+    fn bulk_unset_says_why(
+        ck: &mut Checks,
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+    ) -> Result<(), GateError> {
+        const WHY: &str = "too few experts on the card to lend a pass its room";
+        let units = walk(m, ids, None)?;
+        let (off, line, bytes, on) = {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            let off = body.arm_bulk(gpu, w, Some(false))?;
+            let line = body.arm_bulk(gpu, w, None)?;
+            let on = body.arm_bulk(gpu, w, Some(true)).map_err(|e| e.to_string());
+            (off, line, body.bulk_bytes(), on)
+        };
+        let same = walk(m, ids, None)? == units;
+        let none = m.body_parts(NAME)?.2.take_bulk_stats().is_none();
+        ck.line(
+            "bulk_unset_says_why",
+            line == format!("bulk_prompt=off ({WHY})")
+                && off == "bulk_prompt=off (set)"
+                && matches!(&on, Err(e) if e.contains("BLOOMERY_BULK_PROMPT=on") && e.contains(WHY))
+                && bytes == (0, 0)
+                && none
+                && same,
+            &format!(
+                "unset {line:?}, off {off:?}, on {on:?}; {bytes:?} B held and lent; no bulk record {none}; the small passes' \
+                 rows {same}"
+            ),
+        );
+        Ok(())
+    }
+
+    /// Clause `bulk_floor_is_units` (module doc) on `m`, whose bulk prompt is off, and armed after.
+    fn bulk_floor_is_units(
+        ck: &mut Checks,
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+    ) -> Result<(), GateError> {
+        let least = bulk_limits(1).least;
+        let units = walk(m, &ids[..least - 1], None)?;
+        arm_bulk(m)?;
+        let mut copied = |ids: &[u32]| -> Result<_, GateError> {
+            let read = walk(m, ids, None)?;
+            let stats = m.body_parts(NAME)?.2.take_bulk_stats();
+            Ok((
+                read,
+                stats.ok_or("the bulk prompt kept no record")?.0.experts,
+            ))
+        };
+        let (under, none) = copied(&ids[..least - 1])?;
+        let (_, some) = copied(&ids[..least])?;
+        ck.line(
+            "bulk_floor_is_units",
+            under == units && none == 0 && some > 0,
+            &format!(
+                "{} ids: the small passes' rows {}, {none} experts copied; {least} ids: {some}",
+                least - 1,
+                under == units
+            ),
+        );
+        Ok(())
+    }
+
+    /// Clauses `bulk_two_slots_*` (module doc) on `m`, a load of its own of one sequence.
+    fn bulk_two_slots(
+        ck: &mut Checks,
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+    ) -> Result<(), GateError> {
+        // Another text: the first slot's from its middle on, whole bulk passes.
+        let turned: Vec<u32> = (ids[ids.len() / 2..].iter().chain(ids).copied())
+            .take(2 * BULK_ROWS)
+            .collect();
+        let texts = [ids, &turned];
+        arm_bulk(m)?;
+        let alone = [walk(m, texts[0], None)?, walk(m, texts[1], None)?];
+        let copied = m.body_parts(NAME)?.2.take_bulk_stats();
+        m.add_slots(2)?;
+        m.residency_reset()?;
+        let mut rows = [Vec::new(), Vec::new()];
+        for s in [1, 0] {
+            m.select_slot(s)?;
+            m.reset()?;
+        }
+        for (s, ids) in texts.into_iter().enumerate() {
+            m.select_slot(s)?;
+            Body::prompt(m, ids)?;
+            rows[s].push(m.logits()?);
+        }
+        for k in 0..STEPS {
+            for (s, rows) in rows.iter_mut().enumerate() {
+                m.select_slot(s)?;
+                m.step(&[alone[s].0[k]])?;
+                rows.push(m.logits()?);
+            }
+        }
+        for (s, (rows, (_, want))) in rows.iter().zip(&alone).enumerate() {
+            ck.line(
+                &format!("bulk_two_slots_{s}_prompt"),
+                rows[0] == want[0] && copied.is_some_and(|c| c.0.experts > 0),
+                &format!(
+                    "{} ids in slot {s} of 2, max |delta| of the last row to the one-slot walk {:.3e}",
+                    texts[s].len(),
+                    max_abs(&rows[0], &want[0])
+                ),
+            );
+            let worst = (rows[1..].iter().zip(&want[1..]))
+                .map(|(a, b)| max_abs(a, b))
+                .fold(0.0, f64::max);
+            ck.band(
+                &format!("bulk_two_slots_{s}_steps_logit_max_abs"),
+                "logit max |delta| of the steps taken in turns to the one-slot walk's",
+                worst,
+                LOGITS_BAND,
+            );
+        }
+        Ok(())
+    }
+
+    /// The limits of a pass of `chunks` chunks.
+    fn bulk_limits(chunks: usize) -> BulkLimits {
+        BulkLimits {
+            chunk_rows: BULK_ROWS,
+            pass_rows: chunks * BULK_ROWS,
+            grain: BULK_ROWS,
+            least: BULK_ROWS / 2,
+        }
+    }
+
+    /// Clause `bulk_<arm>_matches_units` (module doc) on `m`, its bulk prompt off again after.
+    fn bulk_matches_units(
+        ck: &mut Checks,
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+        (arm, (chunks, passes)): (&str, (usize, usize)),
+    ) -> Result<(), GateError> {
+        let limits = bulk_limits(chunks);
+        let runs = runtime::bulk::passes(ids.len(), &limits).len();
+        let lenders = m.body(NAME)?.hosted_blocks();
+        ck.line(
+            &format!("bulk_{arm}_shape"),
+            runs == passes && lenders.len() == 1,
+            &format!("{runs} passes (want {passes}); lending blocks {lenders:?}"),
+        );
+        if m.body(NAME)?.bulk_bytes() != (0, 0) {
+            return Err(
+                format!("{NAME}: {arm}: the bulk prompt is armed before the units' walk").into(),
+            );
+        }
+        let units = walk(m, ids, None)?;
+        {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            body.set_bulk(gpu, w, Some(limits))?
+                .map_err(|why| format!("the bulk prompt's buffers: {why}"))?;
+        }
+        let bulk = walk(m, ids, Some(&units.0[..STEPS]));
+        let stats = {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            let stats = body.take_bulk_stats();
+            // Refused by name, as asked.
+            let _ = body.set_bulk(gpu, w, None)?;
+            stats
+        };
+        let (tokens, rows) = bulk?;
+        let (lane, share) = stats.ok_or("the bulk prompt kept no record")?;
+        ck.line(
+            &format!("bulk_{arm}_premise"),
+            lane.experts > 0 && share.hosted > 0,
+            &format!(
+                "the lane copied {} experts, the host summed {} over {} slots",
+                lane.experts, share.hosted, share.host_slots
+            ),
+        );
+        for (k, (a, b)) in rows.iter().zip(&units.1).enumerate() {
+            ck.band(
+                &format!("bulk_{arm}_matches_units_row{k}_logit_max_abs"),
+                "bulk logit max |delta|",
+                max_abs(a, b),
+                BULK_BAND,
+            );
+            let judged = f64::from(margin(b)) >= 2.0 * BULK_BAND;
+            ck.line(
+                &format!("bulk_{arm}_matches_units_row{k}_argmax"),
+                tokens[k] == units.0[k] || !judged,
+                &format!(
+                    "bulk {} units {} (the units' margin {:.3}, judged {judged})",
+                    tokens[k],
+                    units.0[k],
+                    margin(b)
+                ),
+            );
+        }
+        let again = walk(m, ids, None)?;
+        ck.line(
+            &format!("bulk_{arm}_gives_back"),
+            again == units,
+            &format!(
+                "the small passes after it read {:?}, before it {:?}",
+                again.0, units.0
+            ),
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let t0 = Instant::now();
         let mut ck = Checks::default();
@@ -302,7 +573,7 @@ mod gate {
             .ok_or("the cut's p8 holds no id")?;
 
         let folder = Path::new(taps::MODEL);
-        let mut m = open(folder, RESIDENT)?;
+        let mut m = open(folder, CARD_EXPERTS, RESIDENT)?;
         println!(
             "{NAME}: the folder placed in {:.1} s: card experts {:?}, hosted blocks {:?}, xstream={}",
             t0.elapsed().as_secs_f64(),
@@ -328,8 +599,30 @@ mod gate {
         drop(m);
         for case in CASES {
             // A fresh load a case: the admit call keeps its placement, which the next case's `off` would start from.
-            let mut m = open(folder, RESIDENT)?;
+            let mut m = open(folder, CARD_EXPERTS, RESIDENT)?;
             admit_matches_off(&mut ck, &mut m, id, case)?;
+        }
+
+        {
+            let mut m = open(folder, BULK_CARD_EXPERTS, RESIDENT)?;
+            let p300 = set.prompt("p300")?.ids("prompt_ids")?;
+            let ids: Vec<u32> = p300.iter().copied().cycle().take(BULK_IDS).collect();
+            arm_bulk(&mut m)?;
+            let loaded = seed_experts(&mut m)?;
+            {
+                let (gpu, w, body) = m.body_parts(NAME)?;
+                // Refused by name, as asked.
+                let _ = body.set_bulk(gpu, w, None)?;
+            }
+            for arm in BULK_ARMS {
+                bulk_matches_units(&mut ck, &mut m, &ids, arm)?;
+            }
+            bulk_unset_says_why(&mut ck, &mut m, &ids)?;
+            bulk_floor_is_units(&mut ck, &mut m, &ids)?;
+            loan_clauses(&mut ck, &mut m, &loaded, (&ids, BULK_ROWS, 8), 0)?;
+            drop(m);
+            let mut m = open(folder, BULK_CARD_EXPERTS, RESIDENT)?;
+            bulk_two_slots(&mut ck, &mut m, &ids)?;
         }
 
         let path: PathBuf =
@@ -342,7 +635,7 @@ mod gate {
             t.elapsed().as_secs_f64()
         );
         let judged = (|| -> Result<(), GateError> {
-            let mut m = open(&path, RESIDENT)?;
+            let mut m = open(&path, CARD_EXPERTS, RESIDENT)?;
             admit_matches_off(&mut ck, &mut m, id, COPY_CASE)
         })();
         let removed = std::fs::remove_file(&path);

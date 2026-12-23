@@ -1056,11 +1056,13 @@ impl<B: ChainBody> GpuModel<B> {
         let file = Arc::new(file);
         // Under a residency machine, the card's routed stacks the file's blocks fill are rooms
         // (`StackRoom`), so a released tail gives its pages back; a load whose card bytes come
-        // from a part source keeps plain buffers.
+        // from a part source keeps plain buffers unless its family lends slots to a bulk prompt
+        // ([`FileStacks::part_rooms`]).
         // An elastic load's stacks are reserved for their layer's capacity, the plan's rows
         // backed and the rest left for the machine's fill.
-        let rooms = match (&residency.lever, &bytes) {
-            (Residency::Mid { .. }, CardBytes::File) => plan.machine.cards.get(card).map(|spec| {
+        let roomed = matches!(bytes, CardBytes::File) || residency.stacks.part_rooms();
+        let rooms = match &residency.lever {
+            Residency::Mid { .. } if roomed => plan.machine.cards.get(card).map(|spec| {
                 let mut names = BTreeSet::new();
                 let mut capacity = BTreeMap::new();
                 for l in spec.layers.clone() {
@@ -2245,7 +2247,7 @@ impl<B: ChainBody> GpuModel<B> {
     /// remembering a fault it carries: the state the faulted call wrote
     /// poisons every later call until [`GpuModel::reset`]. A fault is the
     /// call's error whatever else failed: another error is read behind
-    /// ([`GpuModel::fault_behind`]) unless its stream is stalled or its
+    /// ([`Gpu::fault_behind`]) unless its stream is stalled or its
     /// release unsettled. The fault prints its site mask in this
     /// body's step order. A body crate passes its own launches' results
     /// through it — a draft layer's walk poisons the model as a step does.
@@ -2272,7 +2274,7 @@ impl<B: ChainBody> GpuModel<B> {
                 Some(h) => h.noted(e),
                 None => e,
             },
-            e => self.fault_behind(what, e),
+            e => self.gpu.fault_behind(what, e),
         }) {
             Ok(v) => return Ok(v),
             Err(e) => e,
@@ -2285,32 +2287,6 @@ impl<B: ChainBody> GpuModel<B> {
             });
         }
         Err(e)
-    }
-
-    /// `e`, the error of `what` after launches that may have raised the
-    /// fault word, named by the word: the engine stream waited for, then the
-    /// word read. A raised word is the error whatever `e` was, with `e`
-    /// behind it, so the fault never outlives the call that raised it — the
-    /// next call's readback would name it. A clean word leaves `e`. A failed
-    /// wait or read names `e` beside its own error.
-    fn fault_behind(&self, what: &'static str, e: GpuError) -> GpuError {
-        let gpu = &self.gpu;
-        let read = gpu.fault();
-        match read {
-            Ok(Some(fault)) => GpuError::Fault {
-                what,
-                fault,
-                behind: Some(Box::new(e)),
-            },
-            Ok(None) => e,
-            Err(s) => GpuError::shape(
-                what,
-                format!(
-                    "the call failed ({e}), and waiting for its launches or reading the fault \
-                     word failed too ({s})"
-                ),
-            ),
-        }
     }
 
     /// The fault that poisons this model, if a step has read one back. The
@@ -2478,7 +2454,7 @@ impl<B: ChainBody> GpuModel<B> {
     /// - **group-end read** (deepseek41's prompt call): every group's pass
     ///   returns `true` only for the group that holds the call's last
     ///   position, and a group that fails is read behind at once
-    ///   ([`GpuModel::fault_behind`]), so a fault does not cross the failed
+    ///   ([`Gpu::fault_behind`]), so a fault does not cross the failed
     ///   call; the call takes its positions back before it returns the error.
     pub fn run_rows(
         &mut self,
@@ -2970,6 +2946,19 @@ pub trait PartsLoad: Send {
         card: usize,
         release: bool,
         room: u64,
+    ) -> Result<(Weights, PartsRead), GpuError> {
+        self.load_roomed(stream, plan, card, release, room, None)
+    }
+
+    /// [`PartsLoad::load`] with the stacks `rooms` names held as rooms.
+    fn load_roomed(
+        &self,
+        stream: &CudaStream,
+        plan: &Plan<'_>,
+        card: usize,
+        release: bool,
+        room: u64,
+        rooms: Option<&StackRooms>,
     ) -> Result<(Weights, PartsRead), GpuError>;
 
     /// Every tensor the source makes on the card, each whole in the card format `card` gives it
@@ -3096,11 +3085,11 @@ fn placed_pre(
         let gpu = Gpu::with_device(ordinal)?;
         let context = t.elapsed();
         let t = Instant::now();
+        let rooms = rooms.map(|(names, capacity)| {
+            StackRooms::new(names, gpu.stream_handle()).with_capacity(capacity)
+        });
         let (mut weights, read) = match bytes {
             CardBytes::File => {
-                let rooms = rooms.map(|(names, capacity)| {
-                    StackRooms::new(names, gpu.stream_handle()).with_capacity(capacity)
-                });
                 let w = Weights::load_placed_rooms(
                     gpu.stream(),
                     file,
@@ -3112,7 +3101,9 @@ fn placed_pre(
                 (w, None)
             }
             CardBytes::Parts(parts) => {
-                let (w, read) = parts.load(gpu.stream(), plan, card, host.card_dontneed, room)?;
+                let (stream, release) = (gpu.stream(), host.card_dontneed);
+                let (w, read) =
+                    parts.load_roomed(stream, plan, card, release, room, rooms.as_ref())?;
                 (w, Some(read))
             }
         };

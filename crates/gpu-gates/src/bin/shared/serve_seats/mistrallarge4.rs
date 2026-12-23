@@ -84,9 +84,8 @@
 //! of the embeddings of their positions ([`Seat::prefill_media`], `Body::prefill_media`): the rows
 //! are staged by the batched walk as the text ids' embeddings are, one residency pass a call. The
 //! `vision_seat` record follows the `plan` record and the `vision` record the `load` record.
-//! `--no-mmproj` is the `--hf` repo's projector turned off, which this seat's flag parser takes no
-//! valueless flag for: a repo's projector is taken only where the plan holds it
-//! ([`vision_seat::kept`]).
+//! `--no-mmproj` turns the `--hf` repo's projector off; without it that projector is taken only where
+//! the plan holds it ([`vision_seat::kept`]).
 //!
 //! `--place W` is the shared placement word (`generate::Place`): `a` (the largest visible card),
 //! `bp` (plan (b′): the A6000 the stage card, the 3090 an expert tier holding each layer's next
@@ -775,8 +774,7 @@ impl Tiered for MistralLarge4 {
         if tiered::takes_cache_ram(flag) {
             return Ok(true);
         }
-        // The image flags are llama-server's, each with a value: the shared parser hands a flag
-        // its next argument, so `--no-mmproj` (valueless) is an unknown argument here.
+        // The image flags are llama-server's.
         out.vision.take(flag, &mut std::iter::once(value))
     }
 

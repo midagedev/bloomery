@@ -61,13 +61,15 @@ pub fn pick(
 
 /// `load` placed by `plan` ([`Body::open_placed_with`]) at `ctx` positions and passes of `rows` rows under `picked`:
 /// the host set read in under a machine (the machine's host experts are served from it), the prompt stream set where
-/// it is not `off`.
+/// it is not `off`, the bulk prompt armed by `bulk` (`BLOOMERY_BULK_PROMPT` as set;
+/// [`Body::arm_bulk`]).
 pub fn open(
     load: Model,
     (plan, inputs): (&Plan<'_>, &PlanInputs),
     host: HostCfg,
     (ctx, rows): (usize, usize),
     picked: &Picked,
+    bulk: Option<bool>,
 ) -> Result<GpuModel<Body>, GateError> {
     const WHAT: &str = "mistral5_levers::open";
     let residency = Residency::parse(picked.residency.word)?;
@@ -81,5 +83,7 @@ pub fn open(
         let (gpu, _, body) = m.body_parts(WHAT)?;
         body.set_xstream(gpu, mode)?;
     }
+    let (gpu, w, body) = m.body_parts(WHAT)?;
+    println!("{}", body.arm_bulk(gpu, w, bulk)?);
     Ok(m)
 }

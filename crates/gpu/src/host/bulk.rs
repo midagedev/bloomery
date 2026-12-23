@@ -34,6 +34,7 @@
 //! and at a pass's end, before the pass's result or a fault it raised counts
 //! ([`BulkLane::end_pass`]). Neither waits for anything more unless a copy failed.
 
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -44,7 +45,7 @@ use std::time::{Duration, Instant};
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, sys};
 
 use super::nvtier::DirectScratch;
-use super::swap::{SwapMachine, SwapSource};
+use super::swap::{SlotState, SwapMachine, SwapSource};
 use crate::graph::{MappedHost, cu, mem_batch, op_wait_geq, op_write};
 use crate::weights::Weights;
 use crate::{Gpu, GpuError};
@@ -1058,8 +1059,30 @@ pub struct BulkHost {
     pub loan: Loan,
     /// Recorded on the engine stream after a call's last use of the span.
     read: CudaEvent,
-    /// Copies into lent slots that no wait has covered yet.
-    filling: bool,
+    owed: Owed,
+    /// The gate's planted failure ([`BulkHost::fail_next`]).
+    plant: Option<(LoanStep, usize)>,
+}
+
+/// What the lent slots still wait for before they hold their experts again.
+enum Owed {
+    /// Nothing: every slot holds the expert the map names.
+    Nothing,
+    /// The end of the call that borrows them.
+    GiveBack,
+    /// Copies that are queued and that no wait has covered.
+    Copies,
+    /// Experts nothing brings back: the way back stopped before every copy was queued.
+    Lost(String),
+}
+
+/// The two walks over a loan's lenders that can stop part-way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoanStep {
+    /// [`BulkHost::open`].
+    Open,
+    /// [`BulkHost::give_back`].
+    GiveBack,
 }
 
 impl BulkHost {
@@ -1069,8 +1092,19 @@ impl BulkHost {
             lane,
             loan,
             read: ctx.new_event_with_flags(None)?,
-            filling: false,
+            owed: Owed::Nothing,
+            plant: None,
         })
+    }
+
+    /// A gate's FAIL-first: the next `step` fails at the loan's lender `at` (0 the first), once.
+    pub fn fail_next(&mut self, step: LoanStep, at: usize) {
+        self.plant = Some((step, at));
+    }
+
+    /// The planted failure, taken when it is `step`'s.
+    fn planted(&mut self, step: LoanStep) -> Option<usize> {
+        self.plant.take_if(|p| p.0 == step).map(|p| p.1)
     }
 
     /// Borrow the first `bytes` of the span for a call on the engine stream `stream`: the slots
@@ -1096,6 +1130,7 @@ impl BulkHost {
                 ),
             ));
         }
+        let plant = self.planted(LoanStep::Open);
         let Loan {
             pages,
             page,
@@ -1104,9 +1139,16 @@ impl BulkHost {
             ..
         } = &mut self.loan;
         let pages = &pages[..bytes.div_ceil(*page)];
+        let mut asked = 0;
         borrow_tails(lenders, lent, pages, |layer, first| {
+            let at = asked;
+            asked += 1;
+            if plant == Some(at) {
+                return Err(planted(WHAT, at));
+            }
             machine.lend_tail(stream, layer, first)
         })?;
+        self.owed = Owed::GiveBack;
         // SAFETY: the caller drops the views before it gives the loan back, and nothing but the
         // call uses the lent slots meanwhile (the machine makes no boundary inside a pass).
         Ok(unsafe { Rooms::over(&self.loan.span, stream.context()) })
@@ -1114,12 +1156,27 @@ impl BulkHost {
 
     /// Every launch that uses the span is enqueued on `stream`: copy the lent slots' experts back
     /// behind them. Asynchronous; [`BulkHost::settle`] waits for the copies. The caller has dropped
-    /// the room's views.
+    /// the room's views. After an error the experts are owed for good: every later
+    /// [`BulkHost::settle`] refuses by name.
     pub fn give_back(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        let plant = self.planted(LoanStep::GiveBack);
+        let queued = self.queue_back(stream, plant);
+        self.owed = match &queued {
+            Ok(()) => Owed::Copies,
+            Err(e) => Owed::Lost(e.to_string()),
+        };
+        queued
+    }
+
+    /// Queue every lender's copies behind the engine stream's work.
+    fn queue_back(&mut self, stream: &CudaStream, plant: Option<usize>) -> Result<(), GpuError> {
         self.read.record(stream)?;
         self.lane.copy.wait(&self.read)?;
-        self.filling = true;
-        for (l, held) in self.loan.lenders.iter_mut().zip(&mut self.loan.lent) {
+        let lenders = self.loan.lenders.iter_mut().zip(&mut self.loan.lent);
+        for (i, (l, held)) in lenders.enumerate() {
+            if plant == Some(i) {
+                return Err(planted("BulkHost::give_back", i));
+            }
             l.first = l.slots;
             let bytes: Vec<usize> = l.parts.iter().map(|p| p.1).collect();
             // A run of neighbouring slots is one destination.
@@ -1139,18 +1196,89 @@ impl BulkHost {
         Ok(())
     }
 
-    /// Wait until the lent slots hold their experts again; nothing when none is owed. A copy that
-    /// failed is returned by name, on this call and every later one: some lent slot holds other
-    /// bytes than its expert's, and nothing copies them again. The lane does not tell a copy of
-    /// the pass before from one of the way back; a caller that does takes the pass's failure
-    /// before [`BulkHost::give_back`] ([`BulkLane::take_failure`]).
-    pub fn settle(&mut self) -> Result<(), GpuError> {
-        if self.filling {
-            self.lane.finish()?;
-            self.filling = false;
+    /// A gate's read of the lending layers: a digest of the bytes in the slot of every expert the map names, by (layer,
+    /// expert), after the work on the engine stream `stream`. An expert whose slot holds another's bytes, or a call's
+    /// scratch, reads another digest whether or not anything routes to it. Refused by name: experts owed, a slot with a copy
+    /// on its way.
+    pub fn card_digests(
+        &mut self,
+        machine: &SwapMachine,
+        stream: &CudaStream,
+    ) -> Result<BTreeMap<(usize, u32), u64>, GpuError> {
+        const WHAT: &str = "BulkHost::card_digests";
+        self.settle()?;
+        stream.synchronize()?;
+        stream.context().bind_to_thread()?;
+        let mut out = BTreeMap::new();
+        let mut words: Vec<u64> = Vec::new();
+        for l in &self.loan.lenders {
+            let row = (machine.ledger().row(l.layer))
+                .ok_or_else(|| GpuError::state(WHAT, "the layer's slots in the ledger"))?;
+            for (s, state) in (0u64..).zip(row) {
+                let e = match *state {
+                    SlotState::Live(e) => e,
+                    SlotState::Spare | SlotState::Withdrawn => continue,
+                    _ => {
+                        return Err(GpuError::protocol(
+                            WHAT,
+                            format!("layer {} slot {s} is {state:?}", l.layer),
+                        ));
+                    }
+                };
+                let mut digest = 0u64;
+                for &(base, b) in &l.parts {
+                    words.clear();
+                    words.resize(b.div_ceil(8), 0);
+                    // SAFETY: the source is slot `s`'s `b` bytes of a live stack, whose writers are done (the settle, the
+                    // stream's wait and the state above); the destination holds at least `b` bytes; the context is current.
+                    let rc = unsafe {
+                        sys::cuMemcpyDtoH_v2(words.as_mut_ptr().cast(), base + s * b as u64, b)
+                    };
+                    cu(rc, "cuMemcpyDtoH_v2 (BulkHost::card_digests)")?;
+                    for w in &words {
+                        digest = (digest.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+                    }
+                }
+                out.insert((l.layer, e), digest);
+            }
         }
-        Ok(())
+        Ok(out)
     }
+
+    /// Wait until the lent slots hold their experts again; nothing when none is owed. A copy that
+    /// failed and a way back that stopped are returned by name, on this call and every later one:
+    /// the map names experts whose slots hold the call's scratch, and no reset puts that right. The
+    /// lane does not tell a copy of the pass before from one of the way back; a caller that does
+    /// takes the pass's failure before [`BulkHost::give_back`] ([`BulkLane::end_pass`],
+    /// [`BulkLane::take_failure`]).
+    pub fn settle(&mut self) -> Result<(), GpuError> {
+        const WHAT: &str = "BulkHost::settle";
+        match &self.owed {
+            Owed::Nothing => Ok(()),
+            Owed::GiveBack => Err(GpuError::state(
+                WHAT,
+                "the end of the prompt call that borrows the slots",
+            )),
+            Owed::Copies => {
+                self.lane.finish()?;
+                self.owed = Owed::Nothing;
+                Ok(())
+            }
+            Owed::Lost(why) => Err(GpuError::protocol(
+                WHAT,
+                format!(
+                    "the experts of the slots a prompt call lent: their way back failed ({why}), \
+                     nothing retries it and a reset does not clear it; load the model again (a \
+                     server: restart it)"
+                ),
+            )),
+        }
+    }
+}
+
+/// The error of a planted failure at lender `at`.
+fn planted(what: &'static str, at: usize) -> GpuError {
+    GpuError::protocol(what, format!("lender {at}: the planted failure"))
 }
 
 /// A span of card memory cut into views, first to last: a prompt call's room.

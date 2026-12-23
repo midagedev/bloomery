@@ -49,6 +49,7 @@ pub const HOSTSTREAM: &str = "BLOOMERY_HOSTSTREAM";
 pub const XSTREAM: &str = "BLOOMERY_XSTREAM";
 pub const ELASTIC: &str = "BLOOMERY_ELASTIC";
 pub const SPLIT_WALK: &str = "BLOOMERY_SPLIT_WALK";
+pub const BULK_PROMPT: &str = "BLOOMERY_BULK_PROMPT";
 pub const ROUTE_TRACE: &str = "BLOOMERY_ROUTE_TRACE";
 pub const WARM_PROFILE: &str = "BLOOMERY_WARM_PROFILE";
 pub const QWEN38_EXPERTS: &str = "BLOOMERY_QWEN38_EXPERTS";
@@ -1566,6 +1567,30 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               and in host memory alone and `off` on a load with an expert tier (`--place bp`) or \
               an NVMe-paged plan, whose costs the rule does not price; `on` there is refused by \
               name at the load.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: BULK_PROMPT,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Means("`on` where the load can run it, else `off`; the load line says why"),
+        doc: "Mistral 5 on a placed load (`generate_mistral5 --placed`, the Mistral 5 seat of \
+              `bloomery-serve`): `on` runs a long prompt (768 ids and more) as chunks of \
+              thousands of rows, layer by layer. A layer's off-card experts are split by the \
+              pass's own routing: the ones with many rows are copied into card memory the call \
+              borrows from the residency's tail slots, whose own experts are copied back behind \
+              the prompt's last launch, and the host sums the rest (`host::bulk`, \
+              `host::bulk_share`, `runtime::bulk`). Shorter prompts and the ids past the last \
+              bulk pass run as the prompt pass's units under `BLOOMERY_XSTREAM`. The card \
+              experts' rows enter their products as MXFP8 where the units' enter as eight-bit \
+              integers, so a bulk prompt's bits are the band's, not the units'. `off` runs every \
+              prompt as units, the same-binary arm and the way back. Where the load cannot (every \
+              expert on the card, no residency machine, a card without the MXFP8 tile, too few \
+              card experts to lend, no memory for its buffers) unset runs units and `on` is \
+              refused by name.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

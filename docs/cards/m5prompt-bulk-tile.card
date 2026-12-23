@@ -1,0 +1,14 @@
+# m5prompt (2026-12-22): the rate of the bulk W8A8 tile (crates/gpu/src/gemm/bulk.rs), 192 batch rows by 128 weight rows a block, one
+# block an SM. [derived] the RTX 5090's FP8 tensor cores do 1,024 MAC a cycle an SM (838 TFLOPS at 170 SMs and 2.41 GHz); the tile reads
+# 0.013 bytes of L2 a MAC against 0.0625 of the 32 x 32 warps' tile that runs today, so it is no longer bound there; The
+# 4,032-row arm fills 21 batch tiles by 32 weight tiles: 672 tiles, 3.95 waves of 170.
+kind: profile
+question: does a 128-row block-scaled tile written in this toolchain reach the rate the 16K prompt target needs?
+term: TFLOPS of gate_bulk --bench-kernels arm bulk_4096x3072_n4032 (2 x rows x K x n over the mean eager launch time), RTX 5090
+unit: TFLOPS
+predict: 300..400
+condition: the timing lease, no other compute process on the card, 7 bursts of 64 launches after a warm-up burst, the same burst for
+  w8a8_4096x3072_n4032, the tile that runs today
+decide-in: attach the tile to the dense sites of the prompt's large chunks and go on with the expert tile
+decide-below: count the block's stalls (ncu source view) before anything reads it; under 200 the dense products stay the first item
+decide-above: check the printed row count and the outputs' gate line of the same binary before crediting it

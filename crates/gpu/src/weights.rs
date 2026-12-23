@@ -454,7 +454,7 @@ impl Drop for Weights {
 /// plan's rows backed and the rest left for the residency machine's fill
 /// ([`StackRoom::with_backed`]); one not named there is reserved for its rows alone. A tensor
 /// not named here, or not uploaded as file blocks ([`CardFormat::KQuant`]), is a plain buffer.
-pub(crate) struct StackRooms {
+pub struct StackRooms {
     names: BTreeSet<String>,
     stream: Arc<CudaStream>,
     capacity: BTreeMap<String, usize>,
@@ -675,14 +675,44 @@ impl Weights {
         Ok(())
     }
 
-    /// The weights a load staged ([`stage_parts`]), once its ring's copies have ended.
-    pub(crate) fn of_staged(by_name: BTreeMap<String, DevWeight>) -> Weights {
-        Weights {
-            by_name,
-            tied: false,
-            rooms: BTreeMap::new(),
-            room_stream: None,
+    /// No tensor yet, for a load that files its parts one by one ([`Weights::stage_part`]) and
+    /// holds the stacks `rooms` names as rooms.
+    pub(crate) fn staging(rooms: Option<&StackRooms>) -> Weights {
+        let mut w = Weights::default();
+        w.room_stream = rooms.map(|r| Arc::clone(&r.stream));
+        w
+    }
+
+    /// Upload `part` through `ring` as [`stage_parts`] does and file it, a stack `rooms` names as
+    /// a room. The caller ends the ring's copies before anything reads the weight, and drops the
+    /// ring before these weights.
+    pub(crate) fn stage_part(
+        &mut self,
+        stream: &CudaStream,
+        ring: &mut UploadRing,
+        part: &TensorPart<'_>,
+        card: impl Fn(&TensorInfo) -> Option<CardFormat>,
+        rooms: Option<&StackRooms>,
+    ) -> Result<(), GpuError> {
+        let held = |name: &str| self.by_name.contains_key(name);
+        let (formats, _) = part_formats(std::slice::from_ref(part), held, &card)?;
+        let t = &part.info;
+        for format in formats {
+            let (dw, room, _) = upload_rows_in(
+                stream,
+                ring,
+                (PARTS, format, rooms),
+                t,
+                tensor_rows(t),
+                &part.spans,
+                part.scale.clone(),
+            )?;
+            self.by_name.insert(t.name.clone(), dw);
+            if let Some(room) = room {
+                self.rooms.insert(t.name.clone(), Arc::new(room));
+            }
         }
+        Ok(())
     }
 
     /// Split the resident fused w13 stack `name` — every expert

@@ -9,7 +9,7 @@
 //! passes those ([`InPlace`]): the card takes its share of a stack the plan splits between it
 //! and that host, the host reads the rest where the folder stores it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use model::placement::{CardFormat, Device, ExpertList, Format, ModelTensor, Plan
 
 use crate::GpuError;
 use crate::upload::UploadRing;
-use crate::weights::{CardOf, TensorPart, Weights, part_format_as, stage_parts};
+use crate::weights::{CardOf, StackRooms, TensorPart, Weights, part_format_as};
 
 /// What the errors name.
 const WHAT: &str = "parts::load";
@@ -42,7 +42,7 @@ pub fn load<S: Source + Sync, E: std::fmt::Display>(
 ) -> Result<Weights, GpuError> {
     let reading = host_available_for_load().map_err(refused)?;
     let plan = LoadPlan::new(source, rule, &card, reading.0)?;
-    Ok(load_plan(stream, source, &plan, card, release, &reading)?.0)
+    Ok(load_plan(stream, source, &plan, card, release, &reading, None)?.0)
 }
 
 /// What a part source's load read: the wall from its first part's read to its last's, and the
@@ -60,6 +60,7 @@ fn load_plan<S: Source + Sync>(
     card: impl Fn(&TensorInfo) -> Option<CardFormat>,
     release: bool,
     room: &(u64, HostRead),
+    rooms: Option<&StackRooms>,
 ) -> Result<(Weights, PartsRead), GpuError> {
     plan.check(room)?;
     for p in plan.parts.iter() {
@@ -68,7 +69,7 @@ fn load_plan<S: Source + Sync>(
         }
     }
     stream.context().bind_to_thread()?;
-    let mut staged = BTreeMap::new();
+    let mut weights = Weights::staging(rooms);
     // Dropped before the staged device buffers: draining the ring protects refused loads.
     let mut ring = UploadRing::new(stream, plan.upload_bytes)?;
     ring.report_load(plan.upload_bytes);
@@ -79,17 +80,14 @@ fn load_plan<S: Source + Sync>(
             spans: part.spans(),
             scale: part.scale.clone(),
         };
-        let held = |name: &str| staged.contains_key(name);
-        let added = stage_parts(stream, &mut ring, &[one], held, &card)?;
-        staged.extend(added);
-        Ok(())
+        weights.stage_part(stream, &mut ring, &one, &card, rooms)
     })?;
     ring.finish(stream)?;
     let read = PartsRead {
         read,
         peak: plan.host_bytes,
     };
-    Ok((Weights::of_staged(staged), read))
+    Ok((weights, read))
 }
 
 /// Whether a part may start its read ([`LoadPlan::admits`]).
@@ -335,13 +333,14 @@ impl<S: Source + Send + Sync> crate::model::PartsLoad for PlacedSource<S> {
         Ok(self.reading(plan, card, room)?.1.host_bytes)
     }
 
-    fn load(
+    fn load_roomed(
         &self,
         stream: &CudaStream,
         plan: &Plan<'_>,
         card: usize,
         release: bool,
         room: u64,
+        rooms: Option<&StackRooms>,
     ) -> Result<(Weights, PartsRead), GpuError> {
         let (on, read) = self.reading(plan, card, room)?;
         let (available, reading) = host_available_for_load().map_err(refused)?;
@@ -352,6 +351,7 @@ impl<S: Source + Send + Sync> crate::model::PartsLoad for PlacedSource<S> {
             |t| on.format(t),
             release,
             &(available.min(room), reading),
+            rooms,
         )?;
         on.check(&w)?;
         Ok((w, read))
@@ -1150,7 +1150,7 @@ mod tests {
         assert_eq!(plan.host_bytes, (192 + 3 * 32) << 20);
         let gpu = crate::Gpu::with_device(0).unwrap();
         let room = (128 << 20, HostRead::MemAvailable);
-        let error = load_plan(gpu.stream(), &Owned, &plan, |_| None, false, &room)
+        let error = load_plan(gpu.stream(), &Owned, &plan, |_| None, false, &room, None)
             .err()
             .expect("a short host must refuse the load")
             .to_string();
@@ -1213,7 +1213,8 @@ mod tests {
         .unwrap();
         let gpu = crate::Gpu::with_device(0).unwrap();
         for (release, want) in [(false, vec![]), (true, vec!["a.weight", "b.weight"])] {
-            let (w, _) = load_plan(gpu.stream(), &source, &plan, |_| None, release, &room).unwrap();
+            let (w, _) =
+                load_plan(gpu.stream(), &source, &plan, |_| None, release, &room, None).unwrap();
             assert_eq!(w.names().collect::<Vec<_>>(), ["a.weight", "b.weight"]);
             let mut released = std::mem::take(&mut *source.0.lock().unwrap());
             released.sort_unstable();

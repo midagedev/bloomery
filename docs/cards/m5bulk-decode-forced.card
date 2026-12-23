@@ -1,0 +1,17 @@
+# m5bulk-decode-forced (2026-12-23): the steps after a long prompt, bulk against the 384-row passes, both arms fed the text's own next
+# ids. The sitting before it (card m5prompt-decode256) read +2.2 % after a load's first prompt and +5.7 % after its second, but the two
+# arms parted in their greedy ids, so a part of either figure is the text's routing. [derived] the small passes keep the experts they
+# admitted for the decode after them (SwapMachine::end_call) and the bulk call gives its slots the same experts back; the machine's
+# flips move the set during the steps, so the difference is there at first and gone where the flips have caught up.
+kind: ab
+question: what does a bulk prompt cost the decode after it, the ids equal?
+term: ms a step over steps 2..256 after a load's second prompt of 3,737 ids, the ids forced from the text, generate_mistral5 --placed
+  --ctx 16896 with the probe that feeds them, BLOOMERY_DRAFT=off, RTX 5090; (on - off) / off paired by round, one binary. The means of
+  steps 2..32, 33..64, 65..128 and 129..256 are read beside it
+unit: %
+predict: +1.5..+4
+rounds: 3
+condition: one binary, the arms alternate inside one lease, equal ids in both arms, no other compute process on the card
+decide-in: on by default stands; the price is stated beside the prompt's gain with the answer's length where the two meet
+decide-below: on by default stands; nothing to state
+decide-above: name the answer length where the prompt's gain is spent, and price giving the lent slots the prompt's hot experts

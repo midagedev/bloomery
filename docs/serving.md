@@ -1642,6 +1642,11 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   (sampling, `logprobs`, `logit_bias`, `ignore_eos`) or follows a constraint runs plain steps (`engine.draft.sampled`
   is `false`; its `timings.draft_off` names why). A window keeps no id past the turn's end; the last ids of an answer `n_predict` bounds are stepped; the
   rows a window fed past an answer a stop string ended are taken back when the next request cuts there.
+  A prompt of 768 ids or more runs in chunks of thousands of rows where the card has FP8 tensor cores (RTX 50, GB10) and
+  shares the experts with the host; the load line's `bulk_prompt=` says whether, and why not.
+  `BLOOMERY_BULK_PROMPT=off` keeps the plain passes, and a load that cannot run it refuses `on` by name. A long prompt's
+  logits differ from the plain passes' by the card's activation format, and the second token waits until the card
+  holds its own experts again (75 to 130 ms on an RTX 5090).
 
 ### 9.4 Nemotron
 

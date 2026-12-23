@@ -115,6 +115,12 @@
 //!   the seat prints no lever record and no pool).
 //! - `default_runs_no_draft`: that default server loads no draft (no `load draft=mtp` record): the
 //!   seat drafts only under `BLOOMERY_DRAFT=mtp` (FAIL-first: the seat's unset drafting again).
+//! - `default_runs_the_bulk_prompt`: that default server, with no `BLOOMERY_BULK_PROMPT` either, loads
+//!   with `bulk_prompt=on (default)` in its load line, and a prompt of [`LONG_REPEATS`] times the body's
+//!   (past the bulk pass's least length) is answered twice, the second time from the checkpoint its
+//!   first prompt call ended at (`cache_n` every id but the last): the cut and the restore meet a state
+//!   a bulk pass wrote (FAIL-first: the lever's unset left off prints `off`). The off arm's servers,
+//!   which run no residency machine to borrow slots from, print `off` with that reason.
 //! - `default_streams_the_prompt` and `default_answers_as_the_body`: a server on the folder with
 //!   no `BLOOMERY_RESIDENCY` and no `BLOOMERY_XSTREAM` records the `residency lever` at the serving
 //!   word with why `place`, prints `xstream=admit` (the common rule answers `admit`, the form
@@ -307,6 +313,10 @@ mod gate {
 
     /// How many times [`PROMPT`] is repeated.
     const PROMPT_REPEATS: usize = 12;
+
+    /// How many times the body's prompt makes the bulk clause's: past the least length of a bulk pass (768 ids) and inside
+    /// [`CTX`].
+    const LONG_REPEATS: usize = 3;
 
     const WHAT: &str = "gate_mistral5_serve";
 
@@ -1261,6 +1271,7 @@ mod gate {
                 (bloomery_levers::RESIDENCY, None),
                 (bloomery_levers::XSTREAM, None),
                 (bloomery_levers::DRAFT, None),
+                (bloomery_levers::BULK_PROMPT, None),
             ],
         )?;
         let err_log = d.join("server.err");
@@ -1283,6 +1294,13 @@ mod gate {
         let log_text = std::fs::read_to_string(&err_log)
             .map_err(|e| format!("read {}: {e}", err_log.display()))?;
         let log = server_log(&err_log, c.kinds)?;
+        let long_ids = prompt.repeat(LONG_REPEATS);
+        let body = json!({
+            "prompt": long_ids, "n_predict": STEPS, "temperature": 0, "return_tokens": true,
+            "cache_prompt": true, "ignore_eos": true,
+        });
+        let long = curl(&format!("http://{addr}/completion"), Some(&body), false);
+        let again = curl(&format!("http://{addr}/completion"), Some(&body), false);
         let chat_url = |path: &str| format!("http://{addr}{path}");
         let reused = match reuse_answers_as_cold(&chat_url, &d) {
             Ok(held) => held,
@@ -1307,6 +1325,28 @@ mod gate {
             "default: a draft loaded {drafted} (the seat drafts only under BLOOMERY_DRAFT=mtp)"
         );
         check(&mut ok, "default_runs_no_draft", !drafted);
+        let bulk = log_text
+            .split_once("bulk_prompt=")
+            .and_then(|(_, rest)| rest.lines().next());
+        println!("default: the load's bulk prompt {bulk:?}");
+        let (st, text) = long?;
+        let first = json_of("/completion", st, &text)?;
+        let (st, text) = again?;
+        let second = json_of("/completion", st, &text)?;
+        let (one, two) = (ids_of(&first["tokens"])?, ids_of(&second["tokens"])?);
+        let kept = second["timings"]["cache_n"].as_u64();
+        println!(
+            "default: {} ids: {one:?}, prompt_n {}; again {two:?}, cache_n {kept:?}",
+            long_ids.len(),
+            first["timings"]["prompt_n"]
+        );
+        check(
+            &mut ok,
+            "default_runs_the_bulk_prompt",
+            bulk.is_some_and(|b| b.starts_with("on (default) least="))
+                && (one.len(), two.len()) == (STEPS, STEPS)
+                && kept == Some(long_ids.len() as u64 - 1),
+        );
         check(
             &mut ok,
             "default_streams_the_prompt",

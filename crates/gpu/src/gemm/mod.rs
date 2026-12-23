@@ -62,6 +62,8 @@ mod swiglu32;
 mod kernels;
 
 mod act32;
+mod bulk;
+mod bulk_experts;
 mod f32tile;
 #[cfg(bloomery_nvfp4_mma)]
 mod nvfp4mma;
@@ -79,6 +81,8 @@ pub use act::GemmAct;
 pub(crate) use act32::quant32_group;
 pub use act32::{GemmAct32, MmaForm};
 pub use batch::{DownW, DownWin, GateUp, enqueue_gemm_batch};
+pub use bulk::{BULK_LINE, BulkForm, BulkKernels};
+pub use bulk_experts::BulkStack;
 pub use f32tile::LINE as F32_TILE_LINE;
 pub(crate) use f32tile::mxfp8_w8a8_reads;
 pub(crate) use f32tile::{
