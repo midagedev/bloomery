@@ -34,6 +34,7 @@
 
 use crate::attention_h128_ring;
 use crate::flash_gqa::{HEAD, window_segments};
+use crate::flash_gqa_h128_prefill::{self, H128PrefillArgs, H128PrefillKernels};
 use crate::flash_gqa_h128_swa::{H128SwaArgs, H128SwaKernels, group_sinks_refusal, served_group};
 use crate::gemm::{GEMM_MAX_SLOTS, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute};
 use crate::kv_quant_h128::{KvQuantH128Kernels, QuantAppendArgs, QuantAttnArgs};
@@ -56,6 +57,12 @@ use model::arch::names;
 use model::placement::kernels::attention::{Forms, Head128Scratch};
 
 const WHAT: &str = "attention_h128";
+/// The least rows of a walk whose attention runs the tensor-core walk ([`Kernels::enqueue_attention_tiles`]): below it a
+/// block's key tiles, walked one after another, are longer than the segments the row-at-a-time pass spreads over the
+/// card. [measured on an RTX 5090, Glimmer's NVFP4 folder, a request of n new rows on 4,096, 65,536 and 180,224 cached
+/// keys, this walk against the row-at-a-time one: 32 rows 24.6 / 24.5, 48.0 / 44.3 and 91.6 / 82.5 ms, 48 rows 25.7 / 28.3,
+/// 49.1 / 58.0 and 92.7 / 116.9 ms: 48 is the least size measured faster at all three]
+const PREFILL_ROWS: usize = 48;
 /// The fused q|k|v stack's stem ([`split_fused_qkv`]).
 const QKV_STEM: &str = "attn_qkv.weight";
 
@@ -546,6 +553,14 @@ impl Binding {
             .enqueue_gated_join(gpu.stream(), join, (&s.delta, x), m, x1)
     }
 
+    /// Whether the tensor-core walk serves this layer's attention ([`Scratch::set_tiles`]) over an f16 store: no sinks,
+    /// whole packs of eight query heads a key head, the plane or a ring of whole key tiles.
+    #[must_use]
+    pub fn serves_tiles(&self) -> bool {
+        self.sinks.is_none()
+            && flash_gqa_h128_prefill::serves(self.heads, self.kv, self.capacity, self.ctx)
+    }
+
     /// Whether a walk of `m` rows on `s` takes this binding's served W4A16
     /// path (both QKV/gate and O fit W4A16 and no imatrix is collecting).
     #[must_use]
@@ -934,27 +949,30 @@ impl Binding {
                         self.turn,
                     )?;
                 }
-                k.enqueue_attention(
-                    stream,
-                    H128SwaArgs {
-                        q: &s.q,
-                        kc: cache_k,
-                        vc: cache_v,
-                        n_keys,
-                        scale: 1.0 / (HEAD as f32).sqrt(),
-                        n_kv: self.kv,
-                        ctx: self.ctx,
-                        m,
-                        window: self.window,
-                        sinks,
-                        part_v: &mut s.part_v,
-                        part_ms: &mut s.part_ms,
-                        fault,
-                        y: &mut s.attended,
-                    },
-                    self.heads,
-                    self.capacity,
-                )
+                let args = H128SwaArgs {
+                    q: &s.q,
+                    kc: cache_k,
+                    vc: cache_v,
+                    n_keys,
+                    scale: 1.0 / (HEAD as f32).sqrt(),
+                    n_kv: self.kv,
+                    ctx: self.ctx,
+                    m,
+                    window: self.window,
+                    sinks,
+                    part_v: &mut s.part_v,
+                    part_ms: &mut s.part_ms,
+                    fault,
+                    y: &mut s.attended,
+                };
+                if s.tiles {
+                    let tiles =
+                        k.enqueue_attention_tiles(stream, args, self.heads, self.capacity)?;
+                    s.arms.tiles += u64::from(tiles);
+                    Ok(())
+                } else {
+                    k.enqueue_attention(stream, args, self.heads, self.capacity)
+                }
             }
             CacheStorage::Quant {
                 fmt,
@@ -1397,6 +1415,7 @@ pub struct Kernels {
     rope: RopeNeoxKernels,
     flash: H128SwaKernels,
     ring: attention_h128_ring::Kernels,
+    prefill: H128PrefillKernels,
     quant: KvQuantH128Kernels,
     out_gate: OutGateKernels,
     /// The gemv the projections of up to [`BY_NAME_COLS`] rows run on ([`Scratch`]'s narrow arm),
@@ -1413,6 +1432,7 @@ impl Kernels {
             rope: RopeNeoxKernels::load(gpu.context())?,
             flash: H128SwaKernels::load(gpu.context())?,
             ring: attention_h128_ring::Kernels::load(gpu.context())?,
+            prefill: H128PrefillKernels::load(gpu.context())?,
             quant: KvQuantH128Kernels::load(gpu.context())?,
             out_gate: OutGateKernels::load(gpu.context())?,
             by: ByNameKernels::load(gpu)?,
@@ -1498,6 +1518,8 @@ impl Kernels {
         }
     }
 
+    /// The attention of `args.m` rows over a store of `rows` rows a key head, a row at a time: the segments of a row's window
+    /// and their merge.
     pub fn enqueue_attention(
         &self,
         stream: &cuda_core::CudaStream,
@@ -1510,6 +1532,45 @@ impl Kernels {
         } else {
             self.ring.attention(stream, args, heads, rows)
         }
+    }
+
+    /// [`Kernels::enqueue_attention`] under [`Scratch::set_tiles`]: a walk of at least [`PREFILL_ROWS`] rows with no sinks, over
+    /// whole packs of eight query heads and a store the walk addresses, takes the tensor-core walk
+    /// (`flash_gqa_h128_prefill`), which stages a key once for 64 query rows; any other the row-at-a-time one. The two
+    /// differ by the walk's f16 rounding of the query rows and the weights. Returns whether the tensor-core walk ran.
+    pub fn enqueue_attention_tiles(
+        &self,
+        stream: &cuda_core::CudaStream,
+        args: H128SwaArgs<'_>,
+        heads: usize,
+        rows: usize,
+    ) -> Result<bool, GpuError> {
+        if args.m < PREFILL_ROWS
+            || args.sinks.is_some()
+            || !flash_gqa_h128_prefill::serves(heads, args.n_kv, rows, args.ctx)
+        {
+            self.enqueue_attention(stream, args, heads, rows)?;
+            return Ok(false);
+        }
+        self.prefill.enqueue(
+            stream,
+            H128PrefillArgs {
+                q: args.q,
+                kc: args.kc,
+                vc: args.vc,
+                n_keys: args.n_keys,
+                scale: args.scale,
+                n_head: heads,
+                n_kv: args.n_kv,
+                ctx: args.ctx,
+                rows,
+                window: args.window,
+                t: args.m,
+                fault: args.fault,
+                y: args.y,
+            },
+        )?;
+        Ok(true)
     }
 }
 
@@ -1543,6 +1604,8 @@ pub struct Scratch {
     narrow_off: bool,
     /// [`Scratch::set_served`]'s switch.
     served: bool,
+    /// [`Scratch::set_tiles`]'s switch.
+    tiles: bool,
     /// The projection launches enqueued since [`Scratch::take_arm_sites`], by arm.
     arms: ArmSites,
 }
@@ -1561,6 +1624,8 @@ pub struct ArmSites {
     /// Projections that ran the served W4A16 arm ([`Scratch::set_served`]): a layer's q, output gate, k and v as one
     /// launch and its O projection as another.
     pub w4a16: u64,
+    /// Attention launches of the tensor-core walk ([`Kernels::enqueue_attention_tiles`]), one a unit and layer.
+    pub tiles: u64,
     /// Projections of `wide` that ran the native FP4 product ([`Scratch::set_wide_fp4`]).
     pub fp4: u64,
 }
@@ -1766,6 +1831,7 @@ impl Scratch {
             },
             narrow_off: false,
             served: false,
+            tiles: false,
             arms: ArmSites::default(),
         };
         scratch.set_wide_fp4(false);
@@ -1818,6 +1884,14 @@ impl Scratch {
     /// input. One-row walks and walks past the narrow arm's rows take their own arms either way.
     pub fn set_served(&mut self, on: bool) {
         self.served = on;
+    }
+
+    /// Whether a walk of at least [`PREFILL_ROWS`] rows attends on the tensor cores where the layer admits it
+    /// ([`Kernels::enqueue_attention_tiles`], [`Binding::serves_tiles`]) instead of a row at a time. Off by default: the
+    /// row-at-a-time walk's rows are the one-row walk's bit for bit. Its own switch, whatever the projections run
+    /// ([`Scratch::set_served`], [`Scratch::set_wide_fp4`]): a gate reads this walk's rounding alone, over exact ones.
+    pub fn set_tiles(&mut self, on: bool) {
+        self.tiles = on;
     }
 
     /// Whether the NVFP4 projections of the wide arm read their rows as native FP4 columns, on the block-scaled tensor

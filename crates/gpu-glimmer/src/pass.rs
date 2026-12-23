@@ -384,6 +384,7 @@ pub(crate) fn walk_unit(
     p.b.attention.set_served(!body.rows_exact);
     p.b.attention
         .set_wide_fp4(body.attn_fp4 && !body.rows_exact);
+    p.b.attention.set_tiles(body.attn_tiles);
     if wide {
         p.wide.fill(gpu, m)?;
     }

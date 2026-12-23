@@ -830,6 +830,7 @@ fn accessors_read_their_rows() {
             METAL_MX8,
             INK2_PASS_ACT,
             PROJ_ACT,
+            PASS_ATTN,
             INK2_LOOPCD,
             INK2_LOOPCD_REF,
             RECALL_WIDE,
@@ -887,14 +888,14 @@ fn ink2_pass_act_takes_its_three_words_and_refuses_the_rest() {
     }
 }
 
-/// `BLOOMERY_PROJ_ACT` is `q8` unset, takes `fp4`, and refuses any other word by name with the
-/// words the row takes.
+/// `BLOOMERY_PROJ_ACT` names no word unset (the load picks), takes `q8` and `fp4`, and refuses any
+/// other word by name with the words the row takes.
 #[test]
 fn proj_act_takes_its_two_words_and_refuses_the_rest() {
     let fp4 = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.proj_act_fp4());
-    assert!(!fp4(&[]).unwrap());
-    assert!(!fp4(&[(PROJ_ACT, "q8")]).unwrap());
-    assert!(fp4(&[(PROJ_ACT, "fp4")]).unwrap());
+    assert_eq!(fp4(&[]).unwrap(), None);
+    assert_eq!(fp4(&[(PROJ_ACT, "q8")]).unwrap(), Some(false));
+    assert_eq!(fp4(&[(PROJ_ACT, "fp4")]).unwrap(), Some(true));
     for bad in ["FP4", "a4", "full", "1", ""] {
         let Err(e) = fp4(&[(PROJ_ACT, bad)]) else {
             panic!("{bad:?} is not a word of the row and must be refused");
@@ -902,6 +903,27 @@ fn proj_act_takes_its_two_words_and_refuses_the_rest() {
         let text = e.to_string();
         assert!(
             text.contains(PROJ_ACT) && text.contains("one of q8, fp4"),
+            "{text}"
+        );
+    }
+}
+
+/// `BLOOMERY_PASS_ATTN` names no word unset (the load picks), takes `rows` and `tiles`, and refuses
+/// any other word by name with the words the row takes.
+#[test]
+fn pass_attn_takes_its_two_words_and_refuses_the_rest() {
+    let tiles =
+        |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.pass_attn_tiles());
+    assert_eq!(tiles(&[]).unwrap(), None);
+    assert_eq!(tiles(&[(PASS_ATTN, "rows")]).unwrap(), Some(false));
+    assert_eq!(tiles(&[(PASS_ATTN, "tiles")]).unwrap(), Some(true));
+    for bad in ["TILES", "tile", "fp4", "1", ""] {
+        let Err(e) = tiles(&[(PASS_ATTN, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(PASS_ATTN) && text.contains("one of rows, tiles"),
             "{text}"
         );
     }

@@ -1,0 +1,25 @@
+# The new defaults of Glimmer's prompt pass against the ones before them, one binary, on one RTX 5090: base arm BLOOMERY_PROJ_ACT=q8,BLOOMERY_PASS_ATTN=rows
+# (what an unset load ran until now), changed arm both unset (fp4 projections, the attention on the tensor cores).
+# Decomposition [derived from the three-arm A/B of 2026-12-22, glimfast-seta-ab.card's rows]: ms of a prompt, base -> changed
+#   512 ids   113 -> ~61: a unit of 512 rows saves 35 ms in the projections and ~17 in the attention (few keys yet)   -> ~+85 %
+#   2,048     535 -> 273                                                                                              -> +96 %
+#   4,096   1,209 -> 560 (projections -278, attention -371)                                                           -> +116 %
+#   16,384  6,259 -> 2,409                                                                                            -> +160 %
+#   decode    steps read neither lever: 94.3 tok/s at 4,096 in both arms, inside the ruler
+# One serial stream, no host or PCIe work in the pass: the wall is the sum of the launches, no term sits under another's shadow.
+# Two more pairs ride along, read beside the term and not part of the card's effect: the DFlash 2 draft (NVFP4 assistant folder) at 4,096 ids, whose decode
+#   the levers do not touch but whose text and acceptance may part, since the prompt's K/V differ; and Meta's Q4_K GGUF (rows against unset, which there
+#   changes the attention alone: 1,479 ms at 4,096 less 371 -> ~+33 %, more at 16,384).
+kind: ab
+question: is the prompt rate of the new defaults the sum of the two levers' measured gains, and is decode unchanged?
+term: prompt tok/s @ n=4096 (timings.prompt_per_second), RTX 5090, the NVFP4 folder, greedy, no draft, serving-default ctx; beside it 512, 2048 and 16384 ids
+  and the decode rate over 128 tokens
+unit: %
+predict: 100..130
+rounds: 3
+sd: 0.6 % AGENTS.md's ruler, the default; the arms' scatter is read off the rows
+condition: the lease held with this card, TIMING_GPU=0 and the card empty before; the binary started once before the lease so no kernel compile falls in a row;
+  every request answers with prompt_n = D and cache_n 0; both arms print the same plan and context; the rounds' order rotates
+decide-in: the defaults stand, the table goes to docs/numbers.md
+decide-below: read the 512-row units' split between the two levers one at a time before the default is handed over
+decide-above: the base arm was slower than on 2026-12-22: compare its row with that sitting's 3,388 before quoting a gain

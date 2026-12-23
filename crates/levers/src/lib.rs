@@ -35,8 +35,8 @@ use registry::REGISTRY;
 pub use registry::{
     AUTOTUNE, BULK_PROMPT, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
     INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, NL_WEIGHTS,
-    NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PREPARE_Q8, PROJ_ACT, RECALL_WIDE,
-    RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS,
+    NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PASS_ATTN, PREPARE_Q8, PROJ_ACT,
+    RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS,
     ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP,
     SPLIT_WALK, XSTREAM,
 };
@@ -2132,10 +2132,18 @@ impl Levers {
     }
 
     /// `BLOOMERY_PROJ_ACT`: whether a prompt pass's NVFP4 attention projections read FP4 rows
-    /// (`fp4`); `false` for `q8`, the 8-bit rows and the value unset.
+    /// (`fp4`) or 8-bit ones (`q8`); `None` unset, where the load takes FP4 rows if it can.
     #[must_use]
-    pub fn proj_act_fp4(&self) -> bool {
-        Levers::defaulted(PROJ_ACT, self.word(PROJ_ACT)) == "fp4"
+    pub fn proj_act_fp4(&self) -> Option<bool> {
+        self.word(PROJ_ACT).map(|w| w == "fp4")
+    }
+
+    /// `BLOOMERY_PASS_ATTN`: whether a prompt pass's attention walks its keys on the tensor cores
+    /// (`tiles`) or a row at a time (`rows`); `None` unset, where the load takes the tensor cores if
+    /// it can.
+    #[must_use]
+    pub fn pass_attn_tiles(&self) -> Option<bool> {
+        self.word(PASS_ATTN).map(|w| w == "tiles")
     }
 
     /// `BLOOMERY_INK2_LOOPCD`: LoopCD-Hidden's strength for Inkling 2, ω, the row's value in

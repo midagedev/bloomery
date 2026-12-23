@@ -90,6 +90,31 @@ in both arms, 16,384 prose ids and then the same 256 given ids ([`ds41pp-loan`](
   [`ds41bulk-serve`](cards/ds41bulk-serve.card)), prompt tok/s with the lever off, then on: 504 / 481 -> 868 / 1,330 at 16,384 ids, 320 / 329 -> 363 / 581 at 4,096, 262 / 260 -> 336 / 243 at
   2,100. The pass reads the disk's experts in every call, so its rate moves with the page cache; at 2,100 ids it is no clear gain.
 
+## Muse Glimmer 1.5: the prompt pass on the tensor cores (main after 0.4.13)
+
+One RTX 5090 (600 W), driver `615.71.09`, 2026-12-23, serving defaults (`ctx=262144`), greedy, one binary, 3 rounds, mean, tok/s. "Before" is `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`,
+what an unset load ran until now; "now" is both unset: on the NVFP4 folder `fp4` and `tiles`, on the GGUF `q8` and `tiles`
+([`glimbulk-ab`](cards/glimbulk-ab.card), [`glimbulk-gguf`](cards/glimbulk-gguf.card)).
+
+| File | New prompt ids | Before | Now | | Decode after it |
+|---|---:|---:|---:|---:|---:|
+| `NVFP4` folder | 512 | 4,517 | **7,703** | +70.5 % | 95.4 / 95.5 |
+| `NVFP4` folder | 2,048 | 3,844 | **7,548** | +96.4 % | 94.8 / 94.8 |
+| `NVFP4` folder | 4,096 | 3,390 | **7,310** | +115.6 % | 94.2 / 94.3 |
+| `NVFP4` folder | 16,384 | 2,621 | **6,800** | +159.5 % | 92.7 / 92.8 |
+| `Q4_K` GGUF | 4,096 | 2,771 | **3,700** | +33.5 % | 87.3 / 87.4 |
+| `Q4_K` GGUF | 16,384 | 2,224 | **3,577** | +60.8 % | 86.0 / 86.1 |
+
+- **A short turn on a long chat** (`NVFP4` folder, `fp4` in both arms, ms of the new ids, `rows` / `tiles`, [`glimbulk-floor`](cards/glimbulk-floor.card)): 128 new ids on 4,096 cached 46.7 / 30.6, on
+  65,536 130.5 / 54.1, on 180,224 310.6 / 97.9. A unit of fewer than 48 rows stays with `rows`, which is faster there.
+- **Quality** against the same pass on the decode step's rows, over 54 documents (English, Korean and code at 512, 4,096 and 16,384 prompt ids, 128 scored positions each,
+  [`glimbulk-kld`](cards/glimbulk-kld.card)): mean KLD 0.0035 ± 0.0003 before, 0.0061 ± 0.0005 now; the same top token at 98.2 % and 97.6 %; PPL ratio 1.0005 and 1.0044 (95 % interval
+  1.0008 to 1.0081). The cost is `fp4`'s: with `tiles` alone the KLD stays at 0.0035. It shows most on code at 16,384 ids, PPL ratio 1.024 (1.002 to 1.046) against 1.007 before. At 49,152
+  ids, six documents, the KLD is 0.0026 before and 0.0044 ± 0.0013 now. On the GGUF (18 of the documents) `tiles` moves the KLD by 0.0000 ± 0.0001.
+- **With the DFlash 2 draft** (`NVFP4` assistant) one 4,096-id prose prompt goes from 3,090 to 6,015 tok/s. A verify costs the same, but the text after the prompt parts, and with it what the
+  draft gets right: this one decoded 128 tokens at 258.9 before and 244.5 now. Over the 54 documents, 256 tokens each, the tokens a pass moved by +0.9 % ± 2.8 %: no loss seen, and one under
+  about 5 % not excluded.
+
 ## Qwen4-35B-A3B with DFlash 2: a verify on the BF16 tensor cores (main after 0.4.13)
 
 One lease on the RTX 5090 (600 W), driver `615.71.09`, 2026-12-23, `UD-Q4_K_XL`, `bloomery-serve`: the 0.4.13 archive against this change's build, one server an arm, mean of
