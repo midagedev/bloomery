@@ -160,10 +160,18 @@ case ${BASH_SOURCE[0]} in
   */*) __BOUND_STUB=$PWD/${BASH_SOURCE[0]%/*}/ref/stub-timeout.py ;;
   *) __BOUND_STUB=$PWD/ref/stub-timeout.py ;;
 esac
+# A self-test chooses its monitor by PATH, also when it runs through pumasi itself ($1 is the sourcing runner's).
+[ "${1:-}" != --self-test ] || unset PUMASI_TIMEOUT
 bound_timeout() {
   local v c
   if [ -n "${BOUND_TIMEOUT:-}" ] && [ "${__BOUND_TIMEOUT_PATH-}" = "$PATH" ]; then return 0; fi
   __BOUND_TIMEOUT_PATH=$PATH
+  # A command that box.sh sent through pumasi (BLOOMERY_BOX_VIA) is stopped while another has the lease. The monitor pumasi names
+  # keeps timeout's contract and does not count that pause.
+  if [ -n "${PUMASI_TIMEOUT:-}" ] && [ -x "$PUMASI_TIMEOUT" ]; then
+    BOUND_TIMEOUT=$PUMASI_TIMEOUT
+    return 0
+  fi
   BOUND_TIMEOUT=timeout
   if command -v timeout > /dev/null; then
     v=$(timeout --version < /dev/null 2> /dev/null) || :
@@ -1186,6 +1194,12 @@ time.sleep(60)' "$t/ended.pg" &
   out=$(PATH=$t/mc-uutils LEASE_STOP_GRACE=4 "$BASH" -c 'source "$1"; run_bounded timeout --kill-after=1 5 true; bounded 5 true; unset BOUND_TIMEOUT
     bounded_bg 5 true; bounded_bg_wait; PATH=$2; bound_timeout; echo "$BOUND_TIMEOUT"' _ "$self" "$t/mc-gnu" 2>&1)
   check monitor-choice-forms "$(tr '\n' ' ' <<< "$out")" 'gnutimeout --kill-after=1 5 true gnutimeout --kill-after=4 5 true gnutimeout --kill-after=4 5 true timeout '
+  # monitor-choice-pumasi: the program PUMASI_TIMEOUT names is the monitor; a name that is no program is passed over.
+  printf '#!/bin/sh\necho "pumasi-timeout $*"\n' > "$t/pumasi-timeout"
+  chmod +x "$t/pumasi-timeout"
+  out=$(PUMASI_TIMEOUT=$t/pumasi-timeout PATH=$t/mc-gnu LEASE_STOP_GRACE=4 "$BASH" -c 'source "$1"; run_bounded timeout --kill-after=1 5 true; bounded 5 true
+    unset BOUND_TIMEOUT; PUMASI_TIMEOUT=$1.none; bound_timeout; echo "$BOUND_TIMEOUT"' _ "$self" 2>&1)
+  check monitor-choice-pumasi "$(tr '\n' ' ' <<< "$out")" 'pumasi-timeout --kill-after=1 5 true pumasi-timeout --kill-after=4 5 true timeout '
   # build-bound: gate_build_bound takes what gate_bound takes (a base-10 whole number from 1 up) and names its own variable in the
   # refusal; unset is 2700; the two bounds do not read each other's variable.
   for p in '' 0 00 007 +5 -1 ' 5' '5 ' 5x abc 1e3; do
