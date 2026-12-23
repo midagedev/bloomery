@@ -101,7 +101,9 @@ use bloomery_gpu::{
     HostYielder, KvBacking, KvGiveback, KvRoomBody, PartedBuffer, RoomTensor, capturing, fit_rooms,
     free_for_card, give_back_at_reset, kv_backing, window,
 };
-use bloomery_levers::{BonusDeclined, BonusPick, ChurnHosting, HostCfg, KvHost, ResidencyAt};
+use bloomery_levers::{
+    BonusDeclined, BonusPick, ChurnHosting, HostCfg, KvHost, PrefillBulk, ResidencyAt,
+};
 use cuda_core::{CudaStream, DeviceBuffer, DeviceCopy, IntoResult, PinnedHostBuffer, sys};
 use gguf::Split;
 use model::arch::Arch;
@@ -143,7 +145,7 @@ mod snap;
 pub use bloomery_gpu::media::MediaSpan;
 pub use ced::{CedLayer, CedState, LayerNeed, Need, exact};
 pub use prefill::{
-    BatchObserver, BatchSeam, BatchSeamKind, CHUNK, FeatureRows, FeatureSink, MediaKind,
+    BULK_FROM, BatchObserver, BatchSeam, BatchSeamKind, CHUNK, FeatureRows, FeatureSink, MediaKind,
     PrefillMode, PrefillStats, PromptCounts, RouteTap, Span41, T_MAX, batch_count, batches,
     prefill, prefill_media, prefill_media_observed, prefill_observed, prefill_unread, prefill_with,
     prepare_media, prepare_prefill,
@@ -197,9 +199,14 @@ pub struct BodyLevers {
     /// Batches a prompt group holds, 1 to `bloomery_levers::PREFILL_GROUP_MAX`
     /// (`BLOOMERY_PREFILL_GROUP`); the load refuses any other.
     pub group: usize,
-    /// Positions a bulk prompt pass holds (`BLOOMERY_PREFILL_BULK`), whose
-    /// batches `group` then counts; 0 runs none ([`prefill`]).
-    pub bulk: usize,
+    /// The most positions a bulk prompt pass holds (`BLOOMERY_PREFILL_BULK`):
+    /// a load whose lever names them runs them or is refused, an unset one runs
+    /// the default's where it can ([`Body::bulk_line`]).
+    pub bulk: PrefillBulk,
+    /// The fewest ids of a prompt an unset `bulk` runs in a pass, and that
+    /// pass's fewest rows: [`BULK_FROM`] in every load but a gate's, on a file
+    /// whose experts' slots lend no pass of that many rows its room.
+    pub bulk_from: usize,
     /// Positions a prompt batch holds at most, 1 to [`T_MAX`]
     /// (`BLOOMERY_PREFILL_CUT`); the load refuses any other.
     pub cut: usize,
@@ -236,6 +243,16 @@ impl BodyLevers {
         self.check_feed(self.prefill)
     }
 
+    /// The most positions a bulk pass of this load holds, 0 for no pass: with
+    /// the residency off no owner lends a slot, so an unset lever runs none.
+    #[must_use]
+    pub fn bulk_rows(&self) -> usize {
+        match (self.bulk, self.residency) {
+            (PrefillBulk::Unset, Residency::Off) => 0,
+            (bulk, _) => bulk.rows(),
+        }
+    }
+
     /// [`BodyLevers::check`] of a load that feeds its prompts by `prefill`.
     fn check_feed(&self, prefill: PrefillMode) -> Result<(), GpuError> {
         refuse_steps_under_residency(prefill, self.residency)?;
@@ -243,8 +260,8 @@ impl BodyLevers {
     }
 }
 
-/// [`BodyLevers::check`]'s rule over the feed and the bulk pass's rows.
-fn refuse_steps_under_bulk(prefill: PrefillMode, bulk: usize) -> Result<(), GpuError> {
+/// [`BodyLevers::check`]'s rule over the feed and the bulk pass's lever.
+fn refuse_steps_under_bulk(prefill: PrefillMode, bulk: PrefillBulk) -> Result<(), GpuError> {
     let steps = (prefill == PrefillMode::Steps).then_some("BLOOMERY_PREFILL=steps");
     bloomery_levers::bulk_beside_steps(bulk, steps).map_err(|e| GpuError::Shape {
         what: "BLOOMERY_PREFILL",
@@ -301,6 +318,9 @@ pub struct OpenCfg {
     /// made at, so the load plans from the room its unset residency word was resolved against
     /// and not from a reading of its own. `None` reads this machine's.
     pub host_room: Option<(u64, HostRead)>,
+    /// The bulk pass's plan terms where an earlier plan of this load counted others than the
+    /// levers beside them now say ([`OpenCfg::with_bulk_of`]).
+    pub plan_bulk: Option<(usize, bool)>,
 }
 
 impl OpenCfg {
@@ -336,10 +356,12 @@ impl OpenCfg {
             what: "BLOOMERY_PREFILL",
             missing: "batch or steps",
         })?;
-        let bulk = levers.prefill_bulk().unwrap_or(0);
-        if bulk > 0 {
-            prefill::check_bulk(bulk)?;
-        }
+        let bulk = match levers.prefill_bulk() {
+            // No prompt call runs, so the plan counts nothing for one.
+            PrefillBulk::Unset if prefill == PrefillMode::Steps => PrefillBulk::Off,
+            b => b,
+        };
+        prefill::check_bulk(bulk)?;
         let hoststream = hoststream_under(levers.hoststream(), residency)?;
         let draft = levers.draft().is_some_and(|w| w != "off");
         let mut route = RouteDials::from_levers(levers);
@@ -353,6 +375,7 @@ impl OpenCfg {
             prefill,
             group: levers.prefill_group(),
             bulk,
+            bulk_from: BULK_FROM,
             cut: levers.prefill_cut(),
             rows: RowsLevers::from_levers(levers),
             host: levers.host(),
@@ -377,6 +400,7 @@ impl OpenCfg {
             place: PlanLevers::from_levers(levers).map_err(|e| GpuError::plan(WHAT, e))?,
             kv_host_page: None,
             host_room: None,
+            plan_bulk: None,
         })
     }
 
@@ -421,15 +445,32 @@ impl OpenCfg {
         }
     }
 
+    /// The plan's terms of a bulk pass: [`PlanInputs::prompt_bulk`] and
+    /// [`PlanInputs::prompt_bulk_lent`].
+    fn bulk_terms(&self) -> (usize, bool) {
+        self.plan_bulk
+            .unwrap_or((self.body.bulk_rows(), self.body.residency != Residency::Off))
+    }
+
+    /// `self` counting a bulk pass in its plans as `planned` did, the cfg of the plan an unset
+    /// residency word was resolved against: a word that came to `off` there runs no unset
+    /// lever's pass, and the load still places the experts that plan did.
+    #[must_use]
+    pub fn with_bulk_of(self, planned: &OpenCfg) -> OpenCfg {
+        OpenCfg {
+            plan_bulk: Some(planned.bulk_terms()),
+            ..self
+        }
+    }
+
     /// Give `inputs` the host room the cfg states ([`OpenCfg::host_room`]) in place of the one
     /// they read from this machine; with none stated the room is left as it is. The one place a
     /// stated room enters a plan's inputs, and with it the positions of a bulk prompt pass
-    /// ([`BodyLevers::bulk`]), whose group and buffers the plan's prompt term counts: every plan
-    /// of a load is made from inputs that went through here, so they place the same experts.
+    /// ([`BodyLevers::bulk_rows`]), whose group and buffers the plan's prompt term counts: every
+    /// plan of a load is made from inputs that went through here, so they place the same experts.
     pub fn state_room(&self, inputs: &mut PlanInputs) {
         inputs.room = load_plan_room(self.host_room.as_ref(), inputs.room.clone());
-        inputs.prompt_bulk = self.body.bulk;
-        inputs.prompt_bulk_lent = self.body.residency != Residency::Off;
+        (inputs.prompt_bulk, inputs.prompt_bulk_lent) = self.bulk_terms();
     }
 
     /// Give `inputs` the page a plan under `spill` or `all` rounds the host-able rows at: the
@@ -1607,9 +1648,11 @@ pub struct Body {
     /// The prompt batch's buffers ([`prefill`]), made at load by
     /// [`prefill::prepare_prefill`].
     batch: Option<Box<prefill::Batch>>,
-    /// The bulk prompt pass's lane, ring and rows ([`prefill`]), made with
-    /// the batch's buffers under `BLOOMERY_PREFILL_BULK`.
+    /// The bulk prompt pass ([`prefill`]), made with the batch's buffers.
     bulk: Option<Box<prefill::Bulk>>,
+    /// Why the load runs no bulk pass where its lever is unset, and whether a
+    /// reader has seen it ([`Body::take_bulk_refusal`]).
+    bulk_off: Option<(String, bool)>,
     /// Why the load fed prompts as steps although the batch feed was asked
     /// for: the refusal of the first layer whose tensors the batch's launches
     /// do not read ([`prefill::prepare_prefill`]).
@@ -1638,6 +1681,9 @@ pub struct Body {
     /// The books of the host K/V's growth ([`HostGrowBook`]), on a placed load whose plan
     /// keeps host experts to yield to it; the host tier's residency yields them.
     host_grow: Option<HostGrowBook>,
+    /// The host bytes the plan counts for a bulk prompt pass (`HostTotals::prompt_bytes`): the pass
+    /// makes no more. `None` on a load without a plan.
+    plan_prompt: Option<u64>,
     /// The K/V floor the plan spread experts at (`Plan::kv_floor`), in positions.
     kv_floor: Option<usize>,
     /// The reset K/V give-back's mode, counters, moves ring, and phase wall timings.
@@ -3595,9 +3641,7 @@ impl Body {
             slots: planned,
         } = on;
         prefill::check_group(cfg.group)?;
-        if cfg.bulk > 0 {
-            prefill::check_bulk(cfg.bulk)?;
-        }
+        prefill::check_bulk(cfg.bulk)?;
         prefill::check_cut(cfg.cut)?;
         let spec = plan
             .machine
@@ -3686,6 +3730,7 @@ impl Body {
             },
         )?;
         body.host_grow = host_grow;
+        body.plan_prompt = Some(plan.host.prompt_bytes);
         body.kv_floor = plan.kv_floor.and_then(|f| usize::try_from(f).ok());
         Ok(body)
     }
@@ -3828,6 +3873,7 @@ impl Body {
             levers: cfg,
             batch: None,
             bulk: None,
+            bulk_off: None,
             batch_refusal: None,
             card_leg,
             picked: 0,
@@ -3836,6 +3882,7 @@ impl Body {
             nvme_tier,
             join,
             host_grow: None,
+            plan_prompt: None,
             kv_floor: None,
             giveback: GiveBackState::default(),
         };
@@ -4453,7 +4500,8 @@ mod tests {
             ced: false,
             prefill: PrefillMode::Batch,
             group: 1,
-            bulk: 0,
+            bulk: PrefillBulk::Off,
+            bulk_from: BULK_FROM,
             cut: T_MAX,
             rows: RowsLevers {
                 helper: true,
@@ -4559,7 +4607,8 @@ mod tests {
     /// feed takes the pass, and the steps feed runs without one.
     #[test]
     fn a_step_feed_beside_a_bulk_pass_is_refused() {
-        let refused = refuse_steps_under_bulk(PrefillMode::Steps, 16_384)
+        let rows = PrefillBulk::Rows(16_384);
+        let refused = refuse_steps_under_bulk(PrefillMode::Steps, rows)
             .expect_err("a bulk pass no call would run");
         let text = refused.to_string();
         assert!(
@@ -4567,12 +4616,13 @@ mod tests {
             "the refusal names both levers: {text}"
         );
         for (prefill, bulk) in [
-            (PrefillMode::Batch, 16_384),
-            (PrefillMode::Steps, 0),
-            (PrefillMode::Batch, 0),
+            (PrefillMode::Batch, rows),
+            (PrefillMode::Steps, PrefillBulk::Off),
+            (PrefillMode::Steps, PrefillBulk::Unset),
+            (PrefillMode::Batch, PrefillBulk::Unset),
         ] {
             refuse_steps_under_bulk(prefill, bulk)
-                .unwrap_or_else(|e| panic!("{prefill:?} beside {bulk} rows: {e}"));
+                .unwrap_or_else(|e| panic!("{prefill:?} beside {bulk:?}: {e}"));
         }
     }
 

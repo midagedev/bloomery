@@ -217,6 +217,9 @@
 //!   the refusal on; `send_on` refusing). No bit claim against a pick that
 //!   was not refused: the unit's experts take the host's path, not the
 //!   card's.
+//! - s7 after: the pick behind a call's last row, no pool expert resident on
+//!   the host: a victim the counted rows did not reach goes to the host all the
+//!   same, counted, and one they reached stays on the card.
 //! - s7 boundary: a flip whose victim the host does not serve from resident
 //!   pages lands at its boundary all the same, the victim served from the
 //!   file: every pass runs with the prompt run's values and flips, the
@@ -384,7 +387,7 @@ mod gate {
     use bloomery_gpu::host::swap::{
         CallCfg, CallPick, CallReport, CardTable, FillPhases, HostSite, Leak, LeakReason,
         MachineCfg, Nvfp4From, PassReport, Piece, ResetPhases, SlotState, SwapMachine, SwapSource,
-        Transform, set_leak_sink,
+        Transform, Victims, set_leak_sink,
     };
     use bloomery_gpu::host::xstream::land_batch_size;
     use bloomery_gpu::hybrid::{Boundary, BoundaryShape, HostExperts, HostTier};
@@ -3485,7 +3488,7 @@ mod gate {
                         counts[id as usize] += 1;
                     }
                 }
-                match m.call_pick(stream, &mut run.slots, l, &counts, cap) {
+                match m.call_pick(stream, &mut run.slots, l, &counts, (cap, Victims::Resident)) {
                     Ok(p) => seen.picks.push(p),
                     Err(e) => {
                         fail(&mut seen, format!("step {step} layer {l}: {e}"));
@@ -3699,7 +3702,13 @@ mod gate {
                 counts[id as usize] += 1;
             }
         }
-        let said = match m.call_pick(stream, &mut r.slots, LAYERS.start, &counts, usize::MAX) {
+        let said = match m.call_pick(
+            stream,
+            &mut r.slots,
+            LAYERS.start,
+            &counts,
+            (usize::MAX, Victims::Resident),
+        ) {
             Ok(p) => format!("picked, {} admitted", p.admitted),
             Err(e) => e.to_string(),
         };
@@ -3755,7 +3764,13 @@ mod gate {
         let mut c1 = vec![0u32; E];
         c1[HOT as usize] = 10;
         c1[WARM as usize] = 1;
-        let first = m.call_pick(stream, &mut r.slots, LAYERS.start, &c1, usize::MAX)?;
+        let first = m.call_pick(
+            stream,
+            &mut r.slots,
+            LAYERS.start,
+            &c1,
+            (usize::MAX, Victims::Resident),
+        )?;
         for l in LAYERS {
             m.call_reader(l, stream)?;
         }
@@ -3766,7 +3781,13 @@ mod gate {
         let mut c2 = vec![0u32; E];
         c2[UNDER as usize] = 1;
         c2[OVER as usize] = 5;
-        let second = m.call_pick(stream, &mut r.slots, LAYERS.start, &c2, usize::MAX)?;
+        let second = m.call_pick(
+            stream,
+            &mut r.slots,
+            LAYERS.start,
+            &c2,
+            (usize::MAX, Victims::Resident),
+        )?;
         let after = card_sets(&r.slots);
         let gained: Vec<u32> = after[0]
             .iter()
@@ -3902,7 +3923,13 @@ mod gate {
         // in `WANT`'s order (held below): the hold names the jobs past the
         // first batch by their experts.
         hold.arm_ids(&WANT[per..]);
-        let pick = m.call_pick(stream, &mut r.slots, layer, &counts, usize::MAX)?;
+        let pick = m.call_pick(
+            stream,
+            &mut r.slots,
+            layer,
+            &counts,
+            (usize::MAX, Victims::Resident),
+        )?;
         let after: Vec<Slot> = (0..E as u32)
             .map(|e| r.slots.slot(layer, e).unwrap_or(Slot::Host))
             .collect();
@@ -4061,7 +4088,13 @@ mod gate {
         m.set_call_backlog(3)?;
         hold.arm(0);
         let t0 = Instant::now();
-        let fits = m.call_pick(stream, &mut r.slots, layer, &counts, usize::MAX);
+        let fits = m.call_pick(
+            stream,
+            &mut r.slots,
+            layer,
+            &counts,
+            (usize::MAX, Victims::Resident),
+        );
         let fit_took = t0.elapsed();
         std::thread::sleep(HOLD_SETTLE);
         let held_at = hold.taken();
@@ -4095,7 +4128,13 @@ mod gate {
         hold.arm(0);
         let t0 = Instant::now();
         let refused = m
-            .call_pick(stream, &mut r.slots, layer, &counts, usize::MAX)
+            .call_pick(
+                stream,
+                &mut r.slots,
+                layer,
+                &counts,
+                (usize::MAX, Victims::Resident),
+            )
             .err()
             .map(|e| e.to_string());
         let refused_took = t0.elapsed();
@@ -4154,8 +4193,20 @@ mod gate {
             counts[e as usize] = 10 - k as u32;
         }
         hold.arm(1);
-        let first = m.call_pick(stream, &mut r.slots, busy, &counts, usize::MAX)?;
-        let none = m.call_pick(stream, &mut r.slots, idle, &[0u32; E], usize::MAX)?;
+        let first = m.call_pick(
+            stream,
+            &mut r.slots,
+            busy,
+            &counts,
+            (usize::MAX, Victims::Resident),
+        )?;
+        let none = m.call_pick(
+            stream,
+            &mut r.slots,
+            idle,
+            &[0u32; E],
+            (usize::MAX, Victims::Resident),
+        )?;
         std::thread::sleep(HOLD_SETTLE);
         hold.release();
         for l in LAYERS {
@@ -4344,7 +4395,13 @@ mod gate {
             run.card.refresh(gpu, rows)?;
             for (i, l) in LAYERS.enumerate() {
                 let counts = step_counts(rows, i);
-                let r = m.call_pick(stream, &mut run.slots, l, &counts, usize::MAX);
+                let r = m.call_pick(
+                    stream,
+                    &mut run.slots,
+                    l,
+                    &counts,
+                    (usize::MAX, Victims::Resident),
+                );
                 match (returned.contains(&l), r) {
                     (false, Ok(p)) => seen.picks.push(p),
                     (true, Err(e)) => seen.refused = Some(e.to_string()),
@@ -4812,7 +4869,13 @@ mod gate {
         m.begin_call(stream, CallCfg { floor: 1 })?;
         let counts = step_counts(&trace.passes[CALL_STEPS.start].0, 0);
         let admitted = m
-            .call_pick(stream, &mut e.slots, LAYERS.start, &counts, usize::MAX)?
+            .call_pick(
+                stream,
+                &mut e.slots,
+                LAYERS.start,
+                &counts,
+                (usize::MAX, Victims::Resident),
+            )?
             .admitted;
         let ended = m.end_call(stream, &mut e.slots, true);
         let end_said = said(&ended);
@@ -5026,6 +5089,90 @@ mod gate {
         if let Some(r) = rep {
             record::call_report(&r).print();
         }
+        Ok(ok)
+    }
+
+    /// s7 after: the pick behind a call's last row
+    /// ([`HostTier::call_pick_after`]) where the host serves none of layer 2's
+    /// pool from resident pages, as on a plan whose host set does not hold its
+    /// card's experts. Seven host experts are hotter than the whole pool of
+    /// seven, two of which the counted rows reached: the five not reached go to
+    /// the host for the hottest five, counted `unread` and asked for no page,
+    /// and the two stay on the card, counted in the call's report. The next
+    /// boundary and a reset pass over the kept placement, the reset back at the
+    /// start. Its mutants: every victim asked for ([`Victims::Resident`]), which
+    /// admits nothing; a reached one sent all the same.
+    fn s7_after(gpu: &Gpu) -> Result<bool, GateError> {
+        const HOT: Range<u32> = 20..27;
+        const REACHED: Range<u32> = 4..6;
+        let l2 = LAYERS.start;
+        let live = PINNED as u32..(N_L[0] - 1) as u32;
+        let faults = Faults {
+            stuck: layer2(live.clone()),
+            all_resident: true,
+            ..Faults::default()
+        };
+        let stacks = Stacks::new(gpu)?;
+        let mut tier = tier_over(gpu, &stacks, faults)?;
+        let stream = gpu.stream();
+        tier.swap_boundary(stream)?
+            .ok_or("gate_swap: the tier's boundary")?;
+        let start = tier.slots().clone();
+        let mut counts = vec![0u32; E];
+        for e in HOT {
+            counts[e as usize] = 10;
+        }
+        for e in REACHED {
+            counts[e as usize] = 3;
+        }
+        tier.call_begin(stream, CallCfg { floor: 1 })?;
+        let pick = tier.call_pick_after(stream, l2, &counts);
+        for l in LAYERS {
+            tier.call_reader(l, stream)?;
+        }
+        let end = tier.call_end(stream, true);
+        let on_card =
+            |t: &HostTier<NoExperts>, e: u32| matches!(t.slots().slot(l2, e), Some(Slot::Card(_)));
+        let gone = live.len() - REACHED.len();
+        let moved = HOT.zip(0..).all(|(e, i)| on_card(&tier, e) == (i < gone))
+            && live
+                .into_iter()
+                .all(|e| on_card(&tier, e) == REACHED.contains(&e));
+        let said_pick = pick.as_ref().is_ok_and(|p| {
+            (p.admitted, p.kept, p.unread, p.refused) == (gone, REACHED.len(), gone, 0)
+                && (p.admit_cols, p.victim_cols) == (10 * gone as u64, 0)
+        });
+        let rep = end.as_ref().ok().copied().flatten();
+        let named = rep.is_some_and(|r| {
+            r.admitted == gone
+                && names(&r.unresident, REACHED.len(), |u| {
+                    u.layer == l2
+                        && REACHED.contains(&u.id)
+                        && matches!(u.site, HostSite::Pick { .. })
+                })
+        });
+        // No pass ran behind the readers, so no row of the tally's is kept.
+        let boundary = tier
+            .keep_rows(KeptRows::prefix(0), PassKind::Driver)
+            .and_then(|()| tier.swap_boundary(stream).map(|_| ()));
+        let reset = tier.swap_reset(stream);
+        let back = tier.slots() == &start;
+        let unbroken = tier.swap().is_some_and(|m| m.broken().is_none());
+        let ok =
+            said_pick && moved && named && boundary.is_ok() && reset.is_ok() && back && unbroken;
+        println!(
+            "s7 after: layer 2's pool not resident, 2 of its 7 reached by the counted rows: the \
+             pick \"{}\" admits {:?} (want {gone}), keeps {:?}, {:?} unread; the map as wanted \
+             {moved}, the report names the two kept {named}; the next boundary \"{}\", a reset \
+             \"{}\", back at the start {back}; machine unbroken {unbroken} {}",
+            said(&pick),
+            pick.as_ref().ok().map(|p| p.admitted),
+            pick.as_ref().ok().map(|p| p.kept),
+            pick.as_ref().ok().map(|p| p.unread),
+            said(&boundary),
+            said(&reset),
+            verdict(ok)
+        );
         Ok(ok)
     }
 
@@ -6105,7 +6252,13 @@ mod gate {
         }
         flags.clear(0)?;
         flags.enqueue_wait(m.copy_stream(), 0)?;
-        let pick = m.call_pick(stream, &mut r.slots, layer, &counts, usize::MAX);
+        let pick = m.call_pick(
+            stream,
+            &mut r.slots,
+            layer,
+            &counts,
+            (usize::MAX, Victims::Resident),
+        );
         std::thread::sleep(HOLD_SETTLE);
         // Every path out raises the flag before the pick's error is read.
         flags.raise(0)?;
@@ -6220,6 +6373,7 @@ mod gate {
         ok &= s13(&gpu, &pm, &trace)?;
         ok &= s14(&gpu, &pm, &trace)?;
         ok &= s7_pick(&gpu, &trace)?;
+        ok &= s7_after(&gpu)?;
         ok &= s7_boundary(&gpu, &pm, &trace, &a)?;
         ok &= s7_load(&gpu, &pm)?;
         ok &= evicted(&gpu, &pm, &trace, &a, &[&a, &b, &h])?;

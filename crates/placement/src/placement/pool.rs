@@ -226,6 +226,7 @@ pub(super) fn totals<'a>(
         shadow_bytes,
         kv_host_bytes: 0,
         stage_kv_bytes: 0,
+        prompt_bytes: 0,
         reserve_bytes,
         row_reserve_bytes: row_reserve,
         pool_card_bytes: if machine.unified().is_some() {
@@ -363,6 +364,17 @@ impl Plan<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Host memory a prompt pass makes at the first call that runs it and keeps, `bytes` of it,
+    /// out of the plan's host headroom ([`HostTotals::prompt_bytes`]): counted before the NVMe
+    /// expert tier's split reads the room, as [`Plan::kv_host_planes`]' pages are. On a plan
+    /// that charges its host K/V at the floor it is growth from nothing: the load keeps the
+    /// experts it displaces until that call, and a load without one gives none up for it.
+    pub fn host_prompt(&mut self, bytes: u64) {
+        self.host.prompt_bytes = bytes;
+        self.host.grow.add_pages(bytes, 0);
+        self.host.headroom_bytes -= i128::from(bytes);
     }
 
     pub(super) fn reserve_beside(&mut self, reserve: u64) -> Result<(), PlacementError> {

@@ -132,6 +132,11 @@ pub const PREFILL_GROUP_DEFAULT: u64 = 2;
 /// card holds for the pass.
 pub const PREFILL_BULK_MAX: u64 = 65_536;
 
+/// `BLOOMERY_PREFILL_BULK` unset: the most positions a pass holds. A pass
+/// borrows its rows for a call, so a load that never sees a long prompt keeps
+/// its card experts.
+pub const PREFILL_BULK_DEFAULT: usize = 16_384;
+
 /// The largest `BLOOMERY_PREFILL_CUT`, and its default when unset: the
 /// positions a V4.1 prompt pass carries at most, which is the host union's
 /// column count and what the body's batch buffers are sized for.
@@ -322,31 +327,38 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: PREFILL_BULK,
         class: Class::A,
-        kind: Kind::Count {
-            min: 1024,
+        kind: Kind::CountOr {
+            min: 0,
             max: PREFILL_BULK_MAX,
-            trim: false,
+            word: "off",
         },
-        default: Unset::Means("no bulk pass: every host expert of a prompt is the CPU union's"),
-        doc: "V4.1: the positions a bulk prompt pass holds, a multiple of 512. A prompt call of \
-              2048 ids or more (or of the lever's positions, where they are fewer) runs layer by \
-              layer over all a pass's batches: a layer's resident experts where they are, and its \
-              host experts split by the rows that routed them, the hot ones copied over the link \
-              into card segments and read there by the grouped GEMM over the pass's rows, the \
-              cold ones summed by the CPU union meanwhile. A shorter call, and one with media, \
-              runs in groups, its experts taken as without the lever; the attention of every call \
-              of the load runs a sub-block in one launch on the layers with no compressor and no \
-              indexer. The pass's room is the card experts' own slots, lent for the call and \
-              filled again at its end (`BLOOMERY_RESIDENCY` on: the machine then picks by the \
-              call's last rows), or with the residency off a buffer of its own that the plan \
-              takes from the card's experts. Refused by name at load: a value that is no multiple \
-              of 512, a pass past the card's room, one that borrows more than half of the \
-              experts' slots, lent slots beside a K/V floor (the server's default: set \
-              `BLOOMERY_KV_FLOOR=off`), and a feed of one step an id (`BLOOMERY_PREFILL=steps`, \
-              `BLOOMERY_CHECK_FINITE=1`), which runs no pass. A copy that fails inside a pass \
-              fails that call alone; a give-back that fails refuses every later step and call \
-              until the model is loaded again. The logits are the default path's up to the order \
-              of the experts' sums and the card's dot products.",
+        default: Unset::Means(
+            "passes of up to 16,384 positions where the card's experts can lend a pass its room, \
+             else the default groups, the reason printed at the load",
+        ),
+        doc: "V4.1: the most positions a bulk prompt pass holds, a multiple of 512 from 1024; \
+              `off` or 0 runs none. A text prompt of 8192 ids or more (2048 under a set \
+              lever, or its positions where they are fewer) runs layer by layer over all a pass's \
+              batches: a layer's resident experts where they are, and its host experts split by \
+              the rows that routed them, the hot ones copied over the link into card segments and \
+              read there by the grouped GEMM over the pass's rows, the cold ones summed by the CPU \
+              union meanwhile. A shorter call, and one with media, runs in the default groups. The \
+              pass's room is the card experts' own slots, lent for the call and filled again at \
+              its end, never more than half of a layer's; the residency machine then picks by the \
+              call's last rows. Each call plans it anew: a K/V that grew past its floor holds some \
+              of those slots, so a pass holds the lever's positions, a half of them, a quarter, \
+              down to that least call, the most the slots left can lend, and with too few for the \
+              least the call runs in the default groups; the call's line counts both. Unset, the \
+              host's half of the pass (pinned staging, the unions' rows), which the plan counts in \
+              the host's room, is made at the first call that needs it, and a load that cannot lend runs without the pass: \
+              `BLOOMERY_RESIDENCY=off`, an expert tier card, a feed of one step an id, stacks of \
+              other types. Set, that half is made at load, and refused by name are the same loads, \
+              a value that is no multiple of 512, and one whose room the experts cannot lend; with \
+              the residency off the pass keeps a buffer of its own that the plan takes from the \
+              card's experts. A copy that fails inside a pass fails that call alone; a give-back \
+              that fails refuses every later step and call until the model is loaded again. The \
+              logits are the default groups' up to the order of the experts' sums and the card's \
+              dot products.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

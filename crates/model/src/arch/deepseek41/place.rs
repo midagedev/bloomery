@@ -18,7 +18,7 @@ use bloomery_placement::slots::{SeqTerms, Stores};
 use gguf::Split;
 use models::ModelSpec;
 
-use super::batch::{BatchShape, bulk_room, prompt_parts};
+use super::batch::{BatchShape, bulk_host_bytes, bulk_most, bulk_room, prompt_parts};
 use super::hparams::Hparams;
 use super::kv::KvLayout;
 use super::{roles, spec};
@@ -89,11 +89,13 @@ pub struct PlanInputs {
     pub kv_host_page: Option<u64>,
     /// Positions a bulk prompt pass holds (`BLOOMERY_PREFILL_BULK`), whose
     /// group and buffers the prompt term counts; 0 without one, as read. A
-    /// binary that loads with the lever states it before it plans.
+    /// binary states its load's before it plans, the unset lever's too.
     pub prompt_bulk: usize,
     /// The bulk pass's span ([`super::batch::BulkRoom::span`]) is lent by the
     /// card's experts for the length of a call, and the plan counts none of
-    /// it: a load whose residency machine holds the experts' slots.
+    /// it, only the tables the load keeps: a load whose residency machine holds
+    /// the experts' slots. The pass's host half is counted either way
+    /// ([`PlanInputs::prompt_host_bytes`]).
     pub prompt_bulk_lent: bool,
 }
 
@@ -248,7 +250,7 @@ impl PlanInputs {
         levers: &PlanLevers,
         slots: NonZeroUsize,
     ) -> Result<Plan<'a>, PlaceError> {
-        self.plan_slots_nodes(machine, ctx_max, levers, slots, None)
+        self.plan_beside_prompt(machine, ctx_max, levers, slots, None)
     }
 
     /// Lower explicit node-owned expert ranges through the common placement owner.
@@ -259,7 +261,47 @@ impl PlanInputs {
         levers: &PlanLevers,
         owned: &[u64],
     ) -> Result<Plan<'a>, PlaceError> {
-        self.plan_slots_nodes(machine, ctx_max, levers, NonZeroUsize::MIN, Some(owned))
+        self.plan_beside_prompt(machine, ctx_max, levers, NonZeroUsize::MIN, Some(owned))
+    }
+
+    /// The plan with the host half of a bulk prompt pass counted
+    /// ([`PlanInputs::prompt_host_bytes`]), or without it where only that
+    /// refuses the load: such a load's prompts run in the default groups, for
+    /// the plan counts no host memory for a pass (`HostTotals::prompt_bytes`).
+    fn plan_beside_prompt<'a>(
+        &'a self,
+        machine: &'a Machine,
+        ctx_max: u64,
+        levers: &PlanLevers,
+        slots: NonZeroUsize,
+        owned: Option<&[u64]>,
+    ) -> Result<Plan<'a>, PlaceError> {
+        let prompt = self.prompt_host_bytes(machine, ctx_max);
+        match self.plan_slots_nodes(machine, ctx_max, levers, (slots, prompt), owned) {
+            Err(_) if prompt > 0 => {
+                self.plan_slots_nodes(machine, ctx_max, levers, (slots, 0), owned)
+            }
+            plan => plan,
+        }
+    }
+
+    /// The host bytes the largest bulk prompt pass of a load of `ctx_max`
+    /// positions makes ([`bulk_host_bytes`], [`bulk_most`]), a stage card its
+    /// own: 0 without a pass, or beside an expert tier, whose load runs none.
+    #[must_use]
+    pub fn prompt_host_bytes(&self, machine: &Machine, ctx_max: u64) -> u64 {
+        if self.prompt_bulk == 0 || machine.expert_tiers().next().is_some() {
+            return 0;
+        }
+        let ctx = usize::try_from(ctx_max).unwrap_or(usize::MAX);
+        let rows = bulk_most(self.prompt_bulk, ctx);
+        machine
+            .cards
+            .iter()
+            .map(|c| self.widest_expert_bytes(&c.layers))
+            .filter(|&widest| widest > 0)
+            .map(|widest| bulk_host_bytes(&self.hp, widest, rows))
+            .sum()
     }
 
     fn plan_slots_nodes<'a>(
@@ -267,7 +309,7 @@ impl PlanInputs {
         machine: &'a Machine,
         ctx_max: u64,
         levers: &PlanLevers,
-        slots: NonZeroUsize,
+        (slots, prompt): (NonZeroUsize, u64),
         owned: Option<&[u64]>,
     ) -> Result<Plan<'a>, PlaceError> {
         let kv = self.seq_terms().slots_of(slots.get() as u64);
@@ -313,6 +355,9 @@ impl PlanInputs {
                     None => host,
                 };
                 plan.kv_host_planes(host, at_floor)?;
+            }
+            if prompt > 0 {
+                plan.host_prompt(prompt);
             }
             let room = plan.plan_at(&self.room);
             placement::expert_nvme_tier(&mut plan, room, self.arena)?;

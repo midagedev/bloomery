@@ -29,7 +29,9 @@
 //! on, read once a process; any other value is refused by name. A prompt call
 //! is not hinted: its reads are the whole paged set at the drive's queue
 //! already, and a hint of its layers moved the prompt rate by less than the
-//! ruler (round q4page, `docs/cards/q4page-prompt-ko.card`).
+//! ruler (round q4page, `docs/cards/q4page-prompt-ko.card`). A prompt in bulk
+//! is, without the lever: its copy lane reads a paged layer on a few threads,
+//! each a read-around at a time ([`super::bulk::BulkLane::read_ahead`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -125,6 +127,21 @@ pub struct HintCounts {
     pub resident: u64,
     pub failed: u64,
     pub busy_ns: u64,
+}
+
+impl HintCounts {
+    /// What was counted since `then`, an earlier reading of the same hinter.
+    #[must_use]
+    pub fn since(&self, then: &HintCounts) -> HintCounts {
+        HintCounts {
+            jobs: self.jobs - then.jobs,
+            dropped: self.dropped - then.dropped,
+            queued: self.queued - then.queued,
+            resident: self.resident - then.resident,
+            failed: self.failed - then.failed,
+            busy_ns: self.busy_ns - then.busy_ns,
+        }
+    }
 }
 
 /// One hint job: run on the hinter's thread with its tally.

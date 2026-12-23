@@ -70,9 +70,11 @@
 use crate::cores::{q3k_chain, q3k_sb_decode, q8_quad};
 use crate::elem::rms_scale_checked;
 use crate::fault::quad_finite;
+use crate::host::bulk::Rooms;
 use crate::weights::{DevWeight, Weights};
 use crate::{
-    COL_GROUP, ColGroups, DeviceTensor, FaultSink, FaultSite, GpuError, col_group, launch_u32,
+    COL_GROUP, ColGroups, DeviceBufferRaw, DeviceTensor, FaultSink, FaultSite, GpuError, col_group,
+    launch_u32,
 };
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
@@ -1622,6 +1624,38 @@ impl HcPreScratch {
         k: usize,
         groups: usize,
     ) -> Result<HcPreScratch, GpuError> {
+        let [part, ss] = HcPreScratch::lens(k, groups)?;
+        Ok(HcPreScratch {
+            part: DeviceBuffer::zeroed(stream, part)?,
+            ss: DeviceBuffer::zeroed(stream, ss)?,
+            ctr: DeviceBuffer::zeroed(stream, groups)?,
+            n_pieces: k / HC_PIECE,
+        })
+    }
+
+    /// [`HcPreScratch::with_groups`]'s scratch as views of `room`, the tickets zeroed on `stream`:
+    /// a launch writes the partials and squares before it reads them. Refused by name past the
+    /// room's end.
+    pub fn cut(
+        room: &mut Rooms,
+        stream: &CudaStream,
+        k: usize,
+        groups: usize,
+    ) -> Result<HcPreScratch, GpuError> {
+        let [part, ss] = HcPreScratch::lens(k, groups)?;
+        let (part, ss) = (room.take(part)?, room.take(ss)?);
+        let mut ctr = room.take::<u32>(groups)?;
+        ctr.zero_raw(stream)?;
+        Ok(HcPreScratch {
+            part,
+            ss,
+            ctr,
+            n_pieces: k / HC_PIECE,
+        })
+    }
+
+    /// The partials' and squares' lengths at `k` values a token and `groups` token groups.
+    fn lens(k: usize, groups: usize) -> Result<[usize; 2], GpuError> {
         if k == 0 || !k.is_multiple_of(HC_PIECE) || groups == 0 {
             return Err(GpuError::Shape {
                 what: "HcPreScratch::new",
@@ -1631,13 +1665,8 @@ impl HcPreScratch {
                 ),
             });
         }
-        let n_pieces = k / HC_PIECE;
-        Ok(HcPreScratch {
-            part: DeviceBuffer::zeroed(stream, HC_MIX * n_pieces * HC_MAX_TOKENS * groups)?,
-            ss: DeviceBuffer::zeroed(stream, n_pieces * HC_MAX_TOKENS * groups)?,
-            ctr: DeviceBuffer::zeroed(stream, groups)?,
-            n_pieces,
-        })
+        let pieces = (k / HC_PIECE) * HC_MAX_TOKENS * groups;
+        Ok([HC_MIX * pieces, pieces])
     }
 
     /// Values per token this scratch serves.

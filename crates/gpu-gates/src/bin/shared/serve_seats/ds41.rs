@@ -934,11 +934,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .with_kv_default(&levers, kv_default)
         .with_kv_host_page(kv_page)
         .with_host_reading(inputs.room.clone())
+        .with_bulk_of(&cfg)
         .with_comp_kv(a.comp_kv);
-    // The plans above count a bulk pass's room by the residency word before it was resolved
-    // against them; the load plans by the resolved one.
+    // The plans above count a bulk pass by the residency word before it was resolved against
+    // them, and the load plans as they did. A word that came to `off` lends no slot: under an
+    // unset lever the load runs without the pass and says so, a named one has no room.
     let lent = cfg.body.residency != Residency::Off;
-    if cfg.body.bulk > 0 && lent != inputs.prompt_bulk_lent {
+    if cfg.body.bulk.named() > 0 && lent != inputs.prompt_bulk_lent {
         return Err(format!(
             "BLOOMERY_PREFILL_BULK: the plan printed counts the pass's room as {}, and the load's \
              residency is {:?}: set BLOOMERY_RESIDENCY to the word meant",
@@ -1587,7 +1589,7 @@ impl V41 {
             b.seq_shadow_bytes(),
             s.model().resident_bytes()
         );
-        if let Some(line) = b.bulk_line() {
+        if let Some(line) = b.bulk_line()? {
             eprintln!("{line}");
         }
         Ok(V41 {
@@ -1629,10 +1631,17 @@ impl V41 {
     }
 
     /// How the prompt call since the last one ran under `BLOOMERY_PREFILL_BULK`, on stderr:
-    /// in bulk, or in the default groups and why. Nothing without the lever.
+    /// in bulk, or in the default groups and why. Nothing where the load runs no pass.
     fn print_bulk(&mut self) -> Result<(), GateError> {
-        if let Some(st) = self.s.model_mut().body_parts(WHAT)?.2.take_bulk_stats() {
+        let body = self.s.model_mut().body_parts(WHAT)?.2;
+        if let Some(why) = body.take_bulk_refusal() {
+            eprintln!("bulk prompt pass: off from this call on ({why})");
+        }
+        if let Some(st) = body.take_bulk_stats() {
             eprintln!("bulk prompt pass: {}", st.loans);
+            if st.lane.experts > 0 {
+                eprintln!("bulk prompt pass: {}", st.lane);
+            }
         }
         Ok(())
     }

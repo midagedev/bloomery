@@ -234,6 +234,29 @@
 //! its size. A plan whose card holds every expert streams nothing and is a named error; on a fixture
 //! `BLOOMERY_CARD_EXPERTS_CAP` leaves some on the host.
 //!
+//! `--bulk-grow` (under a set `BLOOMERY_KV_FLOOR` and a residency word that runs
+//! the machine, `BLOOMERY_PREFILL_BULK` unset or naming [`P_MAX`] rows; it runs
+//! nothing else): the pass as a server runs it, whose K/V grows by taking the
+//! experts' slots and gives them back at a reset. One call of [`P_MAX`] ids, or of
+//! [`unset_from`] under an unset lever, each
+//! time against the same steps and with every live slot read back: on the load's
+//! slots; in a second slot, whose first pages the card has no free byte for, so
+//! the call itself takes slots before it borrows; in the first slot again, over a
+//! room mapped anew, and once more, over the same mapping; under a named lever, with slots left for a pass
+//! of half the ids, two passes; with too few for the least pass, in the default
+//! groups; after a reset that gives every slot back; and after one that gives a slot back under
+//! a room still mapped over fewer. Each call's own counts say how it ran. Then prompts of one id
+//! under the fewest the pass takes, of the fewest and of one more: the first in the default groups.
+//!
+//! `--bulk-yield` (under a set `BLOOMERY_KV_FLOOR` and a residency word, the lever
+//! unset; it runs nothing else): the pass's host half against the plan's host
+//! room. The plan is made at a room its growth to the cap passes, so the load
+//! keeps host experts that yield to it. A call of [`unset_from`] ids makes the half
+//! its passes need: the experts yielded cover it, and it is no larger than the
+//! plan counts. Then the same call making its half anew against a plan that
+//! counts none of it: it runs in the default groups, the reason named. Both
+//! against the steps.
+//!
 //! `--cases a,b,…` runs those `P` only (the oracle then stops at the largest
 //! one's `P + 1`); `--split` / `--no-split` turns the splits on or off, and
 //! `--no-extra` the wide-taps and rollback cases: the FAIL-first runs use a
@@ -312,6 +335,7 @@ mod ds41_tier;
 #[cfg(feature = "deepseek41")]
 mod gate {
     use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
     use std::ops::Range;
     use std::time::Instant;
 
@@ -327,6 +351,7 @@ mod gate {
         ColGroups, DeviceTensor, Fault, FaultSite, Gpu, GpuError, LAYER_NONE, Q8Act, Window,
         col_group, col_group_of,
     };
+    use bloomery_gpu::{ElasticBody as _, KvRoomBody as _};
     use bloomery_gpu_deepseek41::attn::{self, AttnArgs, AttnKernels, LATENT};
     use bloomery_gpu_deepseek41::body::{
         self, Body, CedState, Deepseek41Model, Need, PromptCounts,
@@ -353,7 +378,8 @@ mod gate {
     };
     use bloomery_levers::{
         CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CED, ENGRAM_HELPER, HOST_LOCK, HOST_POPULATE,
-        PREFILL_BULK, PREFILL_CUT, PREFILL_GROUP, R8, RESIDENCY, STEP_STATS,
+        KV_FLOOR, KvHost, PREFILL_BULK, PREFILL_CUT, PREFILL_GROUP, PrefillBulk, R8, RESIDENCY,
+        STEP_STATS,
     };
     use cuda_core::{DeviceBuffer, DeviceCopy};
     use gguf::Split;
@@ -363,7 +389,7 @@ mod gate {
     use model::arch::deepseek41::names;
     use model::arch::deepseek41::place::{PlaceError, PlanInputs};
     use model::arch::names::routed_stacks;
-    use model::placement::{Machine, PlanLevers, workstation};
+    use model::placement::{HostGrow, Machine, PlanLevers, workstation};
     use runtime::{Target, Want};
 
     use crate::{dspark, finite, split};
@@ -422,8 +448,18 @@ mod gate {
     /// past the least rows a pass streams for on the layers that run every
     /// row, and the longest call the oracle reaches.
     const BULK_CASES: [usize; 2] = [2700, P_MAX];
-    /// The ids from which a call runs in bulk: a shorter one's passes are 0.
+    /// The ids from which a call runs in bulk under a named lever: a shorter one's passes are 0.
     const BULK_LEAST: usize = 2048;
+    /// The same of an unset lever in this gate's loads, and the call of its clauses: the load's
+    /// own on a real file. A fixture's one card budget holds 1,745 experts, whose slots lend a pass
+    /// of 8,192 rows 0.1 GB too little, so its load is told [`P_MAX`]; the value a load takes by
+    /// itself is held by the body's unit tests.
+    fn unset_from() -> Result<usize, GateError> {
+        Ok(match tier::Tier::from_env()? {
+            tier::Tier::Fixture => P_MAX,
+            tier::Tier::Real => body::BULK_FROM,
+        })
+    }
     /// Its split: the first call short of a pass, the second one long enough,
     /// over the first's caches.
     const BULK_SPLIT: (usize, usize) = (700, 2900);
@@ -431,6 +467,12 @@ mod gate {
     /// ([`bulk_seam_case`]): a default group of three batches, under
     /// [`BULK_LEAST`].
     const PLAIN_PART: usize = 3 * body::T_MAX;
+    /// The sequences [`bulk_grow_cases`] feeds in turn.
+    const GROW_SLOTS: NonZeroUsize = NonZeroUsize::new(2).expect("2");
+    /// The card's page, the least [`bulk_grow_cases`] leaves none of: with one more
+    /// free, slot 1's K/V needs one slot where it needs two, and the step behind its
+    /// call takes no mapping down (read 2026-12-23: 12,219 pages taken for 12,220).
+    const GROW_PAGE: usize = 2 << 20;
     /// How far a bulk call's routed experts may move a token's streams from
     /// where the plain calls' move them, as a share of that move.
     ///
@@ -511,11 +553,14 @@ mod gate {
         seams: Option<usize>,
         cand: bool,
         bulk: bool,
+        bulk_grow: bool,
+        bulk_yield: bool,
     }
 
     fn parse_args() -> Result<Args, GateError> {
         const USAGE: &str = "usage: gate_deepseek41_prefill [--cases P,P,…] [--split|--no-split] \
-                             [--no-extra] [--seams P] [--cand] [--bulk]";
+                             [--no-extra] [--seams P] [--cand] \
+                             [--bulk | --bulk-grow | --bulk-yield]";
         let mut a = Args {
             cases: CASES.to_vec(),
             split: true,
@@ -523,6 +568,8 @@ mod gate {
             seams: None,
             cand: false,
             bulk: false,
+            bulk_grow: false,
+            bulk_yield: false,
         };
         let mut it = std::env::args().skip(1);
         while let Some(flag) = it.next() {
@@ -540,6 +587,8 @@ mod gate {
                 "--no-extra" => a.extra = false,
                 "--cand" => a.cand = true,
                 "--bulk" => a.bulk = true,
+                "--bulk-grow" => a.bulk_grow = true,
+                "--bulk-yield" => a.bulk_yield = true,
                 other => return Err(format!("unknown argument {other:?}: {USAGE}").into()),
             }
         }
@@ -607,6 +656,7 @@ mod gate {
             STEP_STATS,
             CARD_BUDGET,
             CARD_EXPERTS_CAP,
+            KV_FLOOR,
             HOST_POPULATE,
             HOST_LOCK,
             CARD_DONTNEED,
@@ -617,13 +667,29 @@ mod gate {
         record::at_main("gate_deepseek41_prefill", record::GATE_DEEPSEEK41_PREFILL);
         let args = parse_args()?;
         let mut cfg = body::OpenCfg::from_levers(&levers)?;
-        if args.bulk != (cfg.body.bulk > 0) {
+        let floor = levers.kv_floor();
+        let bulk = cfg.body.bulk;
+        let named = bulk.named() > 0;
+        cfg.body.bulk_from = unset_from()?;
+        let taken = match (args.bulk, args.bulk_grow, args.bulk_yield) {
+            (bulk, false, false) => named == bulk,
+            (false, true, false) => bulk != PrefillBulk::Off,
+            (false, false, true) => bulk == PrefillBulk::Unset,
+            _ => false,
+        };
+        if !taken || (args.bulk_grow || args.bulk_yield) != floor.is_some() {
             return Err(format!(
-                "{NAME}: {PREFILL_BULK} and --bulk go together: the lever is {} rows a pass, \
-                 --bulk {}",
-                cfg.body.bulk, args.bulk
+                "{NAME}: {PREFILL_BULK} names a pass's rows with --bulk, may with --bulk-grow and \
+                 does not with --bulk-yield, {KV_FLOOR} goes with the last two, one clause a run: \
+                 the levers are {bulk:?} and {floor:?}, --bulk {}, --bulk-grow {}, --bulk-yield {}",
+                args.bulk, args.bulk_grow, args.bulk_yield
             )
             .into());
+        }
+        // Every other clause judges the default groups, whose calls the unset lever would run in
+        // bulk from its floor on.
+        if !(args.bulk || args.bulk_grow || args.bulk_yield) {
+            cfg.body.bulk = PrefillBulk::Off;
         }
         let (_, dhp) = dspark::draft_hparams()?;
         let layers = dhp.target_layers.clone();
@@ -631,10 +697,17 @@ mod gate {
         let head = Split::open(&path).map_err(|e| format!("open {path}: {e}"))?;
         let hp = Hparams::read(&head)?;
         // The draft is read for its header only, so the plan reserves nothing for it.
-        cfg.place = tier::plan_levers(&head, &levers, 0)?;
+        cfg.place = PlanLevers {
+            kv_floor: floor,
+            ..tier::plan_levers(&head, &levers, 0)?
+        };
         let mut inputs = PlanInputs::read(&head)?;
-        cfg.state_room(&mut inputs);
         let plan_machine = crate::gate_card::plan_gate(inputs.model.layers);
+        if args.bulk_yield {
+            cfg.place.kv_host = KvHost::Spill;
+            cfg = yield_room(cfg, &mut inputs, &plan_machine)?;
+        }
+        cfg.state_room(&mut inputs);
         let gate_plan = inputs.plan(&plan_machine, workstation::CTX_MAX, &cfg.place)?;
         drop(head);
         let owner = crate::ds41_tier::last_owner(&hp)?;
@@ -653,12 +726,12 @@ mod gate {
         let band = CaseBand::of(tier::Tier::from_env()?);
         let file = Split::open(&path).map_err(|e| format!("open {path}: {e}"))?;
         let t = Instant::now();
-        let mut m = body::open(
-            file,
-            crate::gate_card::plan_gate,
-            usize::try_from(workstation::CTX_MAX)?,
-            &cfg,
-        )?;
+        let ctx = usize::try_from(workstation::CTX_MAX)?;
+        let mut m = if args.bulk_grow {
+            body::open_slots(file, crate::gate_card::plan_gate, ctx, &cfg, GROW_SLOTS)?
+        } else {
+            body::open(file, crate::gate_card::plan_gate, ctx, &cfg)?
+        };
         body::attach_features(&mut m, &layers)?;
         m.set_mode(StepMode::Graph);
         body::prepare_prefill(&mut m)?;
@@ -693,11 +766,51 @@ mod gate {
                     &hp,
                     dhp.window,
                     (owner, band),
-                    (machine, cfg.body.bulk),
+                    (machine, bulk.named()),
                 )?;
             println!("{NAME}: {}", tier::tally_line());
             return if ok {
                 println!("PASSED: {NAME} --bulk");
+                Ok(())
+            } else {
+                Err(checks_failed())
+            };
+        }
+        if args.bulk_grow || args.bulk_yield {
+            // The clauses below ask what a pass does, so a load without one ends here by its own reason.
+            let line = m.body(NAME)?.bulk_line()?.unwrap_or_default();
+            println!("{NAME}: {line}");
+            if m.body_parts(NAME)?.2.take_bulk_stats().is_none() {
+                return Err(
+                    format!("{NAME}: premise not met: the load runs no pass: {line}").into(),
+                );
+            }
+        }
+        if args.bulk_grow {
+            crate::ds41_tier::sc(
+                "bulk pass under a growing K/V: a call plans its room over the slots the experts \
+                 hold then, and is the P decode steps in the last logits' band",
+            )?;
+            let mut s = Session::from_model(m, u32::try_from(workstation::CTX_MAX)?);
+            let ok = pass & bulk_grow_cases(&mut s, &hp, dhp.window, (owner, band), named)?;
+            println!("{NAME}: {}", tier::tally_line());
+            return if ok {
+                println!("PASSED: {NAME} --bulk-grow");
+                Ok(())
+            } else {
+                Err(checks_failed())
+            };
+        }
+        if args.bulk_yield {
+            crate::ds41_tier::sc(
+                "bulk pass under a tight host room: host experts yield to its host half, and a \
+                 call past what the plan counts runs in the default groups by a named reason",
+            )?;
+            let grow = &gate_plan.host.grow;
+            let ok = pass & bulk_yield_cases(&mut m, &hp, dhp.window, (owner, band), grow)?;
+            println!("{NAME}: {}", tier::tally_line());
+            return if ok {
+                println!("PASSED: {NAME} --bulk-yield");
                 Ok(())
             } else {
                 Err(checks_failed())
@@ -3272,6 +3385,373 @@ mod gate {
         Ok(pass)
     }
 
+    /// What a call of [`bulk_grow_cases`] is held to beside its logits.
+    struct Grow {
+        /// The passes it runs, none for a call in the default groups, of up to
+        /// `rows` positions.
+        passes: u64,
+        rows: u64,
+        /// Whether it runs in fewer rows than its ids ask, or for too few slots in
+        /// the default groups.
+        narrow: bool,
+        crowded: bool,
+        /// Times its room is mapped.
+        maps: u64,
+        /// The slots the K/V holds after the call beside those before it.
+        slots: std::cmp::Ordering,
+    }
+
+    /// The card's free bytes taken until the driver refuses a page more. What it gives
+    /// says so and not its reading, which counts bytes no allocation gets and can leave out
+    /// some that one does.
+    ///
+    /// # Errors
+    ///
+    /// The premise by name, where bytes come free as fast as they are taken.
+    fn fill_card(m: &Deepseek41Model) -> Result<Vec<DeviceBuffer<u8>>, GateError> {
+        const FILLS: usize = 4;
+        let gpu = m.gpu();
+        let take = |bytes: usize| -> Result<Option<DeviceBuffer<u8>>, GateError> {
+            match DeviceBuffer::<u8>::zeroed(gpu.stream(), bytes) {
+                Ok(b) => Ok(Some(b)),
+                Err(cuda_core::DriverError(
+                    cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY,
+                )) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        };
+        gpu.settle_frees()?;
+        let (free, _) = gpu.mem_info()?;
+        let mut ballast = Vec::new();
+        for fill in 1..=FILLS {
+            for chunk in [1 << 30, 64 << 20, GROW_PAGE] {
+                while let Some(b) = take(chunk)? {
+                    ballast.push(b);
+                }
+            }
+            gpu.settle_frees()?;
+            if take(GROW_PAGE)?.is_none() {
+                let taken: usize = ballast.iter().map(DeviceBuffer::len).sum();
+                println!(
+                    "{NAME}: case bulk grow, the card filled: {free} B free by its reading, \
+                     {taken} B taken in {fill} fills, a page more refused"
+                );
+                return Ok(ballast);
+            }
+            gpu.settle_frees()?;
+        }
+        Err(format!(
+            "{NAME}: bulk grow: premise not met: the card gives a page more after each of {FILLS} \
+             fills: something outside this load gives memory back"
+        )
+        .into())
+    }
+
+    /// The growing K/V's clause (module doc), under a K/V floor and the lever
+    /// unset or `named`: one call of [`unset_from`] ids, or of [`P_MAX`], in two slots, over the
+    /// experts' slots as they come and go.
+    fn bulk_grow_cases(
+        s: &mut Session<Body>,
+        hp: &Hparams,
+        window: usize,
+        (owner, rule): (usize, CaseBand),
+        named: bool,
+    ) -> Result<bool, GateError> {
+        use std::cmp::Ordering::{Equal, Greater};
+        let path = crate::ds41_tier::model_path()?;
+        let file = Split::open(&path).map_err(|e| format!("open {path}: {e}"))?;
+        let p = if named { P_MAX } else { unset_from()? };
+        let ids = corpus("prose", p + 1)?;
+        let oracle = oracle(s.model_mut(), &ids, p + 1, &[p])?;
+        let rows = |m: &Deepseek41Model| -> Result<Option<usize>, GateError> {
+            Ok(m.body(NAME)?.bulk_rows_now()?)
+        };
+        let gone = |m: &Deepseek41Model| -> Result<usize, GateError> {
+            Ok(m.body(NAME)?.withdrawn_slots())
+        };
+        let call = |s: &mut Session<Body>, what: &str, want: &Grow| -> Result<bool, GateError> {
+            let t = Instant::now();
+            let m = s.model_mut();
+            m.body_parts(NAME)?.2.take_bulk_stats();
+            let before = gone(m)?;
+            let case = run_case(m, hp, &ids, &[p], window)?;
+            let after = gone(m)?;
+            let body = m.body_parts(NAME)?.2;
+            if let Some(why) = body.take_bulk_refusal() {
+                return Err(format!("{NAME}: bulk grow {what}: the pass went off: {why}").into());
+            }
+            let l = body
+                .take_bulk_stats()
+                .ok_or_else(|| format!("{NAME}: bulk grow: the body holds no pass"))?
+                .loans;
+            let ran = l.passes == want.passes
+                && l.calls == u64::from(want.passes > 0)
+                && l.rows == want.rows
+                && l.narrow == u64::from(want.narrow)
+                && l.crowded == u64::from(want.crowded)
+                && l.maps == want.maps
+                && (l.lent > 0) == (want.passes > 0)
+                && after.cmp(&before) == want.slots;
+            println!(
+                "{NAME}: case bulk grow, {what}: {} passes of up to {} rows (want {} of {}), narrow \
+                 {} (want {}), crowded {} (want {}), {} slots lent, the room mapped {} times (want \
+                 {}) in {} us, pinned memory made in {} us; slots the K/V holds {before} then \
+                 {after} (want {:?}): {}",
+                l.passes,
+                l.rows,
+                want.passes,
+                want.rows,
+                l.narrow,
+                u64::from(want.narrow),
+                l.crowded,
+                u64::from(want.crowded),
+                l.lent,
+                l.maps,
+                want.maps,
+                l.map_us,
+                l.ready_us,
+                want.slots,
+                verdict(ran)
+            );
+            let hold = live_slots_hold(m, &file, &format!("bulk grow, {what}"))?;
+            let near = compare(
+                &format!("bulk grow, {what}"),
+                &case,
+                &oracle[&p],
+                t,
+                owner,
+                p,
+                rule,
+            );
+            Ok(ran & hold & near)
+        };
+        let whole = Grow {
+            passes: 1,
+            rows: p as u64,
+            narrow: false,
+            crowded: false,
+            maps: 1,
+            slots: Equal,
+        };
+        s.add_slots(GROW_SLOTS.get())?;
+        s.model_mut().reset()?;
+        let mut ok = call(s, "slot 0, on the load's slots", &whole)?;
+        // The card's free bytes taken right before the call: slot 1's first call takes the experts' for its positions, inside the call.
+        s.select_slot(1)?;
+        let ballast = fill_card(s.model_mut())?;
+        let host = bloomery_gpu::host_backed();
+        ok &= call(
+            s,
+            "slot 1, whose K/V takes slots first",
+            &Grow {
+                slots: Greater,
+                ..whole
+            },
+        )?;
+        // More than a page of new ones, no slot and no host page for them: the card
+        // gave bytes it had not at the ballast, so the call never met what the clause asks.
+        if gone(s.model_mut())? == 0 && bloomery_gpu::host_backed() == host {
+            return Err(format!(
+                "{NAME}: bulk grow: premise not met: the card refused a page behind the \
+                 ballast and gave slot 1's K/V its pages all the same, so it took no slot; \
+                 something outside this load gives memory back. Run it again on a card at rest"
+            )
+            .into());
+        }
+        // The step behind slot 1's call wrote position `p`, the first of new pages
+        // (1,024 B a position of the ratio-1 stream, 512 of a ratio-2 one), and took
+        // the mapping down with the slots it took; slot 0's pages are there since its
+        // first call.
+        s.select_slot(0)?;
+        for (what, maps) in [
+            ("again, on fewer slots", 1),
+            ("once more, nothing moved", 0),
+        ] {
+            s.model_mut().reset()?;
+            ok &= call(s, &format!("slot 0 {what}"), &Grow { maps, ..whole })?;
+        }
+        // Fewer slots still, as a longer K/V leaves them: a pass of half the ids,
+        // which a named lever's least is, then none.
+        let half = Grow {
+            passes: 2,
+            rows: BULK_LEAST as u64,
+            narrow: true,
+            ..whole
+        };
+        let none = Grow {
+            passes: 0,
+            rows: 0,
+            crowded: true,
+            maps: 0,
+            ..whole
+        };
+        let fewer = [
+            (Some(BULK_LEAST), "a pass of half the ids", half),
+            (None, "no pass", none),
+        ];
+        for (left, what, want) in fewer.into_iter().skip(usize::from(!named)) {
+            s.model_mut().reset()?;
+            let m = s.model_mut();
+            while rows(m)? != left {
+                if rows(m)?.is_none() {
+                    return Err(format!("{NAME}: bulk grow: no slot count holds {what}").into());
+                }
+                // Any byte is one slot a layer.
+                m.body_parts(NAME)?.2.free_expert_bytes(1)?;
+            }
+            ok &= call(s, &format!("slot 0, slots left for {what}"), &want)?;
+        }
+        // The slots back at a reset, and a call over all of them again.
+        drop(ballast);
+        s.model_mut().gpu().settle_frees()?;
+        s.model_mut()
+            .body_parts(NAME)?
+            .2
+            .set_kv_giveback(bloomery_gpu::KvGiveback::Reset)?;
+        let give_back = |s: &mut Session<Body>| -> Result<bool, GateError> {
+            let held = gone(s.model_mut())?;
+            for slot in [1, 0] {
+                s.select_slot(slot)?;
+                s.model_mut().reset()?;
+            }
+            let left = gone(s.model_mut())?;
+            let ok = held > 0 && left == 0;
+            println!(
+                "{NAME}: case bulk grow, a reset: slots the K/V holds {held} then {left} (want 0): \
+                 {}",
+                verdict(ok)
+            );
+            Ok(ok)
+        };
+        ok &= give_back(s)?;
+        ok &= call(s, "slot 0, after the reset gave the slots back", &whole)?;
+        // The same with a mapping standing: made over one slot a layer fewer, which the
+        // reset gives back under it, so the next call maps the slots there are again.
+        s.model_mut().reset()?;
+        s.model_mut().body_parts(NAME)?.2.free_expert_bytes(1)?;
+        ok &= call(s, "slot 0, one slot a layer fewer", &whole)?;
+        ok &= give_back(s)?;
+        ok &= call(s, "slot 0, the slot back under a standing room", &whole)?;
+        // The prompts around the fewest ids the pass takes. A session steps a prompt's
+        // last id by itself, so each call carries one fewer.
+        let least = if named { BULK_LEAST } else { p };
+        for prompt in [least - 1, least, least + 1] {
+            s.model_mut().reset()?;
+            let m = s.model_mut();
+            m.body_parts(NAME)?.2.take_bulk_stats();
+            prompt_pass(m, |m| body::prefill(m, &ids[..prompt - 1]))?;
+            let l = m
+                .body_parts(NAME)?
+                .2
+                .take_bulk_stats()
+                .ok_or_else(|| format!("{NAME}: bulk grow: the body holds no pass"))?
+                .loans;
+            let bulk = u64::from(prompt >= least);
+            let ran = (l.calls, l.short) == (bulk, 1 - bulk);
+            println!(
+                "{NAME}: case bulk grow, a prompt of {prompt} ids, its call of {}: {} calls in bulk \
+                 (want {bulk}), {} in the default groups for too few ids (want {}): {}",
+                prompt - 1,
+                l.calls,
+                l.short,
+                1 - bulk,
+                verdict(ran)
+            );
+            ok &= ran;
+        }
+        Ok(ok)
+    }
+
+    /// `cfg` at the host room [`bulk_yield_cases`] loads under: what the plan needs with
+    /// every host expert resident, less its growth from the floor to the cap (or half the
+    /// experts, where they are fewer), so the static split pages that much at the cap and the
+    /// load keeps it as yields.
+    fn yield_room(
+        cfg: body::OpenCfg,
+        inputs: &mut PlanInputs,
+        machine: &Machine,
+    ) -> Result<body::OpenCfg, GateError> {
+        let ample = cfg.clone().with_host_room(1 << 45);
+        ample.state_room(inputs);
+        ample.page_inputs(inputs, machine)?;
+        let plan = inputs.plan(machine, workstation::CTX_MAX, &cfg.place)?;
+        let need = workstation::HostNeed::of(&plan, 0).bytes();
+        let grow = plan.host.grow.grow_bytes.min(plan.host.expert_bytes / 2);
+        println!(
+            "{NAME}: the host room of --bulk-yield: {need} B hold the plan at the cap, {} of them \
+             a pass's host half; {grow} B fewer are stated",
+            plan.host.prompt_bytes
+        );
+        Ok(cfg.with_host_room(need.saturating_sub(grow)))
+    }
+
+    /// The host half's clause (module doc), on a load whose plan holds `grow`.
+    fn bulk_yield_cases(
+        m: &mut Deepseek41Model,
+        hp: &Hparams,
+        window: usize,
+        (owner, rule): (usize, CaseBand),
+        grow: &HostGrow,
+    ) -> Result<bool, GateError> {
+        let path = crate::ds41_tier::model_path()?;
+        let file = Split::open(&path).map_err(|e| format!("open {path}: {e}"))?;
+        let p = unset_from()?;
+        let ids = corpus("prose", p + 1)?;
+        let oracle = oracle(m, &ids, p + 1, &[p])?;
+        m.reset()?;
+        let what = "bulk yield, a pass's host half";
+        // The host bytes the plan and the yields done so far hold.
+        let holds = |m: &Deepseek41Model| -> Result<u64, GateError> {
+            let done = m.body(NAME)?.host_grow_stats().map_or(0, |s| s.bytes);
+            Ok((grow.floor_bytes + grow.grow_bytes + done).saturating_sub(grow.yield_bytes))
+        };
+        let t = Instant::now();
+        let before = holds(m)?;
+        m.body_parts(NAME)?.2.take_bulk_stats();
+        let case = run_case(m, hp, &ids, &[p], window)?;
+        let after = holds(m)?;
+        let kv = bloomery_gpu::host_backed();
+        let body = m.body_parts(NAME)?.2;
+        if let Some(why) = body.take_bulk_refusal() {
+            return Err(format!("{NAME}: case {what}: the pass went off: {why}").into());
+        }
+        let passes = body.take_bulk_stats().map_or(0, |r| r.loans.passes);
+        let (made, counted) = body.bulk_host_bytes().unwrap_or_default();
+        let counted = counted.unwrap_or(0);
+        let ran = passes == 1
+            && made > 0
+            && made <= counted
+            && kv + made > before
+            && kv + made <= after.max(grow.floor_bytes);
+        println!(
+            "{NAME}: case {what}: {passes} passes (want 1), {made} B made beside {kv} B of K/V, the \
+             plan counts {counted}; the plan and the yields done held {before} B before the call \
+             and hold {after} after ({} B to yield in all): {}",
+            grow.yield_bytes,
+            verdict(ran)
+        );
+        let mut ok = ran & live_slots_hold(m, &file, what)?;
+        ok &= compare(what, &case, &oracle[&p], t, owner, p, rule);
+
+        let what = "bulk yield, a pass the plan does not count";
+        m.reset()?;
+        let t = Instant::now();
+        m.body_parts(NAME)?.2.count_no_bulk_host();
+        let case = run_case(m, hp, &ids, &[p], window)?;
+        let body = m.body_parts(NAME)?.2;
+        let why = body.take_bulk_refusal();
+        let named = why
+            .as_ref()
+            .is_some_and(|w| w.contains("the plan counts 0"));
+        let off = named && body.take_bulk_stats().is_none();
+        println!(
+            "{NAME}: case {what}: the pass off by {why:?} (want the plan's count named): {}",
+            verdict(off)
+        );
+        ok &= off & compare(what, &case, &oracle[&p], t, owner, p, rule);
+        Ok(ok)
+    }
+
     /// A sub-layer whose move of the streams a bulk call is held to: the seam
     /// before it, its own, the bound of the distance, and how many of a batch's
     /// positions may pass it.
@@ -3470,6 +3950,15 @@ mod gate {
         let later = st.share.later;
         let ran =
             before == 0 && st.loans.calls == 1 && st.loans.passes == passes && two == (later > 0);
+        // The pass asks for its layers' pages a layer's time before it copies them. A hint is the
+        // drive's to take: that each was made of pages of the file, not that it came in time.
+        let ahead = st.lane.ahead;
+        let asked = ahead.failed == 0 && ahead.queued + ahead.resident > 0;
+        println!(
+            "{NAME}: case bulk seams P={p}: {} (want pages looked at, none failed): {}",
+            st.lane,
+            verdict(asked)
+        );
         println!(
             "{NAME}: case bulk seams P={p}: {before} of {} plain calls in bulk (want 0), then {} \
              call of {} passes (want 1 of {passes}); the host summed {later} chunks past a \
@@ -3486,7 +3975,7 @@ mod gate {
             "{NAME}: case bulk seams P={p}: the experts: {}",
             verdict(experts)
         );
-        let mut ok = ran & experts;
+        let mut ok = ran & asked & experts;
         if let Some(file) = live {
             ok &= live_slots_hold(m, file, "bulk seams, before a step")?;
         } else {

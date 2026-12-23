@@ -440,14 +440,22 @@ its cost in speed. `POST /residency/reset` returns to the load's placement.
 The swaps need a pool of host RAM, 1.6 GB for V4.1. Where RAM holds every expert and not the pool beside them, the V4.1 plan leaves the
 coldest experts to the disk and keeps the swaps (the load prints `host room ... -> ...`): faster than every expert in RAM with the residency off.
 
-**A long prompt in one pass** (V4.1, off by default). `BLOOMERY_PREFILL_BULK=16384` with `BLOOMERY_KV_FLOOR=off` and a `--ctx-size` you need reads a text prompt of 2,048 ids or more layer by
-layer over up to 16,384 rows at once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. The
-card room is lent by the experts' slots for the call. A 16K prompt read at 2,277 tok/s against 630 on one RTX 5090 with every expert in RAM, and
-868 to 1,330 against 490 with 18 GB of them on the disk ([numbers](numbers.md)).
-A shorter call and one with media run as before. The rows are a multiple of 512, up to 65,536; more rows take more of the lent slots.
-The load's report prints the pass's room, and each prompt call prints how it ran.
-Without `BLOOMERY_KV_FLOOR=off` the load is refused by name: a K/V that grows takes pages of the slots the pass borrows. So is a load whose
-unset residency resolves to `off`; set `BLOOMERY_RESIDENCY` there.
+**A long prompt in one pass** (V4.1, on by default). A text prompt of 8,192 ids or more is read layer by layer over up to 16,384 rows at
+once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. Behind a server with nothing set, on
+one RTX 5090, a 16K prompt of the 1214 file with its r8 sidecar read at 1,401 and 1,422 tok/s against 587 and 594, and an
+8K one at 835 and 943 against 472 and 507; the 128 ids after the 8K prompt came at 42 and 49 tok/s against 47 and 55 ([numbers](numbers.md)). A
+pass from 4,096 ids on was slower with the decode after it counted, so an unset lever leaves those to the groups. A shorter call and one with media run in groups of 512 rows as before.
+The card room is lent by the experts' slots for the call and given back at its end, so a server that never sees a long prompt keeps its
+card experts. A K/V that has grown past its floor holds some of those slots, so each call plans its room over what is left: a pass of
+16,384 rows, or of 8,192 where the slots lend less, or the groups where they lend too little for that. The load's report
+prints the choice and the room (`bulk prompt pass: …`), and each prompt call prints how it ran and why. The first call that takes a pass
+also makes host memory for it, once, and the load keeps it (1,497,563,136 B at 16,384 rows). The plan counts it like the K/V's growth: experts
+the host's room holds only until then stay in RAM until that call, which gives up as many bytes as it makes while the K/V is inside its floor. Experts the plan leaves on the disk are read ahead of the pass, two layers from the
+card's; the call's second line prints the bytes and how long the copies still waited for them.
+`BLOOMERY_PREFILL_BULK=<rows>` sets the most rows (a multiple of 512, up to 65,536), takes prompts and passes from 2,048 on, makes that host
+memory at the load, and refuses by name a load that cannot run the pass; `off` turns it off. Unset, a load that cannot lend its slots runs without the pass and says why:
+`BLOOMERY_RESIDENCY=off` or an unset residency that resolves to `off`, an expert tier card (`--place bp`), and stacks other than Q3_K gates and ups beside
+a Q4_K or Q5_K down.
 
 **Why a Qwen layer stays on the host.** Under the card expert rule, each printed plan is followed by `host only
 layer=… tensor=… why=…` records for routed tensors whose kernel contract keeps their layer off the card (the tensor's

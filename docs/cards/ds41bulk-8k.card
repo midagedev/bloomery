@@ -1,0 +1,14 @@
+# V4.1-Flash-1214 Q3_K_M-engram-Q8_0 + r8, a server with nothing set, 8,192 ids and 128 steps, three arms: `off`, unset, and unset on the build before the books changed (docs/cards/ds41bulk-default.sh, prompts `1000:64 8192:128`, arms `off old unset`).
+# ds41bulk-slack stopped in its second round (the server before had not given the card back), after 4,096 ids had read 501 (off), 494 (old), 524 and 537 (unset) tok/s and the 128 steps after 50.2, 54.6, 51.5 and 28.9. With ds41bulk-1214's 37.9 and 25.0 that is three slow decodes in four for no prompt gain: 4,096 is out as the unset floor.
+# Decomposition [derived]. A pass took 7.6 s at 4,096 ids and 11.6 s at 16,384, so 8.9 s at 8,192, 917 tok/s; groups read 500 to 600 tok/s there.
+# Rule, written before the rows. Score = seconds of the prompt plus the 128 steps. Floor 8,192 if the better books beat `off` by 3 % or more in both rounds, else 16,384. Books: the new ones unless their mean score is over 3 % worse than the old ones'.
+kind: ab
+question: does a pass from 8,192 ids on pay on this file, the steps after it counted?
+term: pp tok/s of a prompt of 8,192 ids, bin:serve@BLOOMERY_PREFILL_BULK unset over off @ n=8192, depth 0, V4.1-Flash-1214 Q3_K_M-engram-Q8_0 + r8, RTX 5090
+unit: %
+predict: 35..85
+rounds: 2
+condition: one lease, a fresh server an arm a round once the card is empty, the arms' order swapped by round, `load host_tier r8=on` in every load
+decide-in: the rule above on the scores
+decide-below: the floor is 16,384
+decide-above: the rule above on the scores, and the 4,096 row is not reopened

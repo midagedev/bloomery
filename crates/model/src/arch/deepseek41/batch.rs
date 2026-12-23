@@ -32,11 +32,12 @@ use runtime::prompt::group_sets;
 
 use super::hparams::{CandidateRole, Engram, Hparams, LayerKind};
 use super::plan::Planner;
+use crate::moe::UnionScratch;
 use crate::placement::PlacementError;
 use crate::placement::accepts::leg_runs;
 use crate::placement::accepts::{self, Program};
 use crate::placement::kernels::{self, DownForms, q8_act_bytes};
-use crate::placement::parts::{Part, Parts};
+use crate::placement::parts::{Buffer, Part, Parts};
 use crate::placement::workstation::{tier_block_scratch_bytes, tier_route_bound_bytes};
 
 /// Positions one batch runs at most: the host union's columns.
@@ -94,6 +95,15 @@ pub const BULK_SEGMENT_EXPERTS: usize = 16;
 pub const BULK_SEGMENTS: usize = 4;
 /// Tokens one run of the bulk pass's grouped GEMM takes.
 pub const BULK_WIDE: usize = 4096;
+/// Experts a group of the bulk lane's host staging holds, and its groups
+/// ([`bulk_host_bytes`]): the eight a fill thread each reads into, the four
+/// whose copy runs, and twelve staged ahead of it.
+pub const BULK_STAGE_GROUP: usize = 4;
+pub const BULK_STAGE_GROUPS: usize = 6;
+/// Slots a row the host union's slabs have room for: a row routes to six
+/// experts and the host takes the coldest, 0.4 slots a row over a pass of
+/// 16,384 rows; a call of more runs cut.
+pub const BULK_SHARE_SLOTS: usize = 1;
 /// The alignment of a stack inside a segment and of a buffer in the pass's
 /// span.
 const BULK_ALIGN: usize = 256;
@@ -310,15 +320,16 @@ impl Iterator for SubBlocks<'_> {
 /// The room a load with a bulk pass takes for its prompts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BulkRoom {
-    /// The prompt batch's parts: a default group's sets and images, every
-    /// buffer its batches share as wide as the pass's group reads it.
+    /// The prompt batch's parts: a default group's, but the block rows and the
+    /// staging, as wide as the pass's group reads them.
     pub batch: Parts,
     /// What the pass keeps beside them ([`bulk_part`]).
     pub kept: Part,
     /// Bytes one span holds for a prompt call: the ring, the pass's rows and
-    /// its GEMM runs' scratch, and its own images and batch sets, each at
-    /// [`BULK_ALIGN`]. A load that lends its experts' slots borrows them; one
-    /// that does not keeps them.
+    /// its runs' scratch ([`bulk_rows`]), its own images and batch sets, and
+    /// what a group of its batches takes of the attention piece past a default
+    /// group's, each at [`BULK_ALIGN`]. A load that lends its experts' slots
+    /// borrows them; one that does not keeps them.
     pub span: u64,
 }
 
@@ -331,22 +342,30 @@ pub fn bulk_room(
 ) -> Result<BulkRoom, PlacementError> {
     let own = prompt_parts(shape)?;
     let wide = prompt_parts(&shape.clone().with_bulk(rows))?;
-    let cut = |p: &Part| {
-        p.buffers()
-            .iter()
+    let cut = |b: &[Buffer]| {
+        b.iter()
             .map(|b| b.bytes().next_multiple_of(BULK_ALIGN as u64))
             .sum::<u64>()
     };
-    let mut span = cut(&bulk_rows(shape.hp, shape.layers.len(), expert_bytes, rows));
+    let mut span = cut(bulk_rows(shape.hp, shape.layers.len(), expert_bytes, rows).buffers());
     let mut batch = Vec::with_capacity(wide.parts().len());
     for p in wide.parts() {
-        match own.part(p.name()) {
-            Some(o) if [PARAMS, SETS].contains(&p.name()) => {
-                span += cut(p);
-                batch.push(o.clone());
+        let Some(o) = own.part(p.name()) else {
+            batch.push(p.clone());
+            continue;
+        };
+        span += match p.name() {
+            PARAMS | SETS => cut(p.buffers()),
+            // The default group's buffers, and more of the ones a chunk row
+            // has for itself.
+            ATTN_WORDS | ATTN_SELECT => cut(p.buffers()).saturating_sub(cut(o.buffers())),
+            ATTN_BATCH => cut(&p.buffers()[p.buffers().len() - ATTN_GROUP_BUFFERS..]),
+            _ => {
+                batch.push(p.clone());
+                continue;
             }
-            _ => batch.push(p.clone()),
-        }
+        };
+        batch.push(o.clone());
     }
     Ok(BulkRoom {
         batch: Parts::new(batch),
@@ -362,12 +381,58 @@ fn bulk_slots(hp: &Hparams, rows: usize) -> (usize, usize) {
     (rows, BULK_WIDE.min(rows) * hp.experts.n_used)
 }
 
+/// Half the positions of a bulk pass of `rows`, in whole batches: the next size
+/// down a call may run at.
+#[must_use]
+pub const fn bulk_half(rows: usize) -> usize {
+    rows / 2 / T_MAX * T_MAX
+}
+
+/// The largest pass a load of `ctx` positions runs where its lever's is `rows`:
+/// the least of its halves that holds a call as long as the context.
+#[must_use]
+pub fn bulk_most(rows: usize, ctx: usize) -> usize {
+    let mut most = rows;
+    while bulk_half(most) >= ctx.max(1) {
+        most = bulk_half(most);
+    }
+    most
+}
+
+/// Rows of a chunk of a bulk pass of `rows` positions, and the chunks it comes
+/// to at most: a batch has a tile's rows or fewer, so a chunk takes
+/// [`BULK_WIDE`] / [`T_MAX`] of the pass's batches or more.
+#[must_use]
+pub fn bulk_chunks(rows: usize) -> (usize, usize) {
+    let sets = group_sets(rows.div_ceil(T_MAX));
+    (
+        BULK_WIDE.min(sets * T_MAX),
+        sets.div_ceil(BULK_WIDE / T_MAX),
+    )
+}
+
+/// Host bytes a bulk pass of `rows` positions makes at the first call that runs
+/// it and keeps, whose widest routed expert takes `expert_bytes`: the lane's
+/// staging, each chunk's activations and sums with two layers' picks and
+/// weights, and the host union's slabs a chunk wide. The first two are pinned.
+#[must_use]
+pub fn bulk_host_bytes(hp: &Hparams, expert_bytes: u64, rows: usize) -> u64 {
+    let (n, ff, used) = (hp.n_embd, hp.experts.ff, hp.experts.n_used);
+    let (wide, chunks) = bulk_chunks(rows);
+    let staging = expert_bytes * (BULK_STAGE_GROUP * BULK_STAGE_GROUPS) as u64;
+    let picks = 2 * 2 * used;
+    let shares = 4 * chunks * wide * (2 * n + picks);
+    let slots = UnionScratch::tail_slots(wide, BULK_SHARE_SLOTS, used);
+    staging + (shares + UnionScratch::slab_bytes(n, ff, wide, slots)) as u64
+}
+
 /// The buffers a bulk pass of `rows` positions cuts from its span for a call,
 /// over `layers` card layers of `hp` whose widest routed expert takes
 /// `expert_bytes`: the ring's segments, the pass's rows, the scratch of its
 /// GEMM runs over [`BULK_WIDE`] tokens with the downs by slot, which hold the
-/// host's sums too, and a layer's maps while its slots are lent: the experts
-/// it keeps, and a segment's of the ones it lends.
+/// host's sums too, HC_PRE's grouped scratch with a batch's mixes, the
+/// front's rows ([`BulkFront`]), and a layer's maps while its slots are lent:
+/// the experts it keeps, and a segment's of the ones it lends.
 fn bulk_rows(hp: &Hparams, layers: usize, expert_bytes: u64, rows: usize) -> Part {
     let (n, ff, used) = (hp.n_embd, hp.experts.ff, hp.experts.n_used);
     let (rows, slots) = bulk_slots(hp, rows);
@@ -383,7 +448,9 @@ fn bulk_rows(hp: &Hparams, layers: usize, expert_bytes: u64, rows: usize) -> Par
         .word(rows * n)
         .word(slots);
     let p = q8act(p, slots / used, n).word(slots * ff).word(slots * ff);
-    let mut p = q8act(p, slots, ff).word(slots * n);
+    let p = q8act(p, slots, ff).word(slots * n);
+    let p = hc_pre(p, hp.hc.streams * n, CHUNKS_MAX, hc_mix(hp)).word(hc_mix(hp) * T_MAX);
+    let mut p = BulkFront::of(hp).rows(p);
     let experts = hp.experts.n_expert;
     for _ in 0..layers * (1 + experts.div_ceil(BULK_SEGMENT_EXPERTS)) {
         p = p.word(experts);
@@ -393,10 +460,10 @@ fn bulk_rows(hp: &Hparams, layers: usize, expert_bytes: u64, rows: usize) -> Par
 
 /// The buffers a bulk pass of `rows` positions keeps over `layers` card
 /// layers of `hp`: its GEMM runs' route tables, the two shares' maps, and the
-/// front's: HC_PRE's grouped scratch, the shared expert's table and the
-/// attention projections' ([`BulkFront`]). A bound the made bytes stay under:
-/// the route tables are counted at one a card layer and one a segment size,
-/// each at its largest.
+/// one-expert tables of the shared expert and the front ([`BulkFront`]), which
+/// a call after the first finds filled. A bound the made bytes stay under: the
+/// route tables are counted at one a card layer and one a segment size, each
+/// at its largest.
 #[must_use]
 pub fn bulk_part(hp: &Hparams, layers: usize, rows: usize) -> Part {
     let experts = hp.experts.n_expert;
@@ -410,8 +477,7 @@ pub fn bulk_part(hp: &Hparams, layers: usize, rows: usize) -> Part {
         .word(maps * experts)
         .word(maps * experts)
         .bytes_buffer(route_bytes(T_MAX, 1));
-    let p = hc_pre(p, hp.hc.streams * hp.n_embd, CHUNKS_MAX, hc_mix(hp)).word(hc_mix(hp) * T_MAX);
-    BulkFront::of(hp).add(p)
+    BulkFront::of(hp).tables(p)
 }
 
 /// The device bytes of a GEMM route table of `slots` slots over `experts`
@@ -481,11 +547,20 @@ impl BulkFront {
         if self.engram > 0 { values } else { 0 }
     }
 
-    /// `p` with the buffers: the normed input, q_a, its norm, the latent rows,
-    /// the query heads, the attention output and wo_a in f32; the q8_1 forms
-    /// of the four inputs; the two route tables and the grouped one's ids; and
-    /// with an engram site the q8 form of its rows and the gates.
-    fn add(&self, p: Part) -> Part {
+    /// `p` with what a load keeps: the grouped table's ids and the two route
+    /// tables.
+    fn tables(&self, p: Part) -> Part {
+        let (t, g) = (self.tokens, self.groups);
+        p.word(t * g)
+            .bytes_buffer(route_bytes(t, 1))
+            .bytes_buffer(route_bytes(t * g, g))
+    }
+
+    /// `p` with what a call cuts: the normed input, q_a, its norm, the latent
+    /// rows, the query heads, the attention output and wo_a in f32; the q8_1
+    /// forms of the four inputs; and with an engram site the q8 form of its
+    /// rows and the gates.
+    fn rows(&self, p: Part) -> Part {
         let (t, g) = (self.tokens, self.groups);
         let wo_a = g * self.o_lora;
         let p = p
@@ -495,20 +570,25 @@ impl BulkFront {
             .word(t * self.latent)
             .word(t * self.q_values())
             .word(t * self.y_values())
-            .word(t * self.wo_a_values())
-            .word(t * g)
-            .bytes_buffer(route_bytes(t, 1))
-            .bytes_buffer(route_bytes(t * g, g));
+            .word(t * self.wo_a_values());
         let p = q8act(q8act(p, t, self.n_embd), t, self.q_lora);
         let p = q8act(q8act(p, t * g, self.heads / g), t, wo_a);
         if self.engram == 0 {
             return p;
         }
-        // The rows' q8 form is 80 bytes per 64 values (`GemmAct32::bytes_at`).
-        p.bytes_buffer((t * self.engram.div_ceil(64) * 80) as u64)
+        // The rows' q8 form is 80 bytes per 64 values (`GemmAct32::bytes_at`),
+        // 64 of them codes, 8 scales and 8 sums, a buffer each.
+        let steps = t * self.engram.div_ceil(64);
+        p.word(16 * steps)
+            .word(2 * steps)
+            .word(2 * steps)
             .word(t * self.streams)
     }
 }
+
+/// The last buffers of [`AttnBatchLens::part`] in a bulk pass's shape: the rope
+/// tables of every batch of the group, and [`WideLens`]'s five.
+const ATTN_GROUP_BUFFERS: usize = 6;
 
 /// The lengths of the batch-wide attention projections' buffers
 /// ([`ATTN_BATCH`]), from which the card body allocates them: the f32
@@ -1187,50 +1267,108 @@ mod tests {
     ///
     /// - Kept: route tables of 3,072 slots, one a layer of four and one a
     ///   segment size of sixteen; 64 experts are eight segments a layer, two
-    ///   shares of 9 maps of 64 words; the front.
+    ///   shares of 9 maps of 64 words; the front's group ids (512 words) and,
+    ///   with the shared expert's, three one-expert tables (512 slots, 9 tiles
+    ///   of two words, two counts, 512 zeros: 4,176 B).
     /// - The span: four segments of sixteen 1,000-byte experts with three
     ///   alignments, the rows, the GEMM's two forms of 256 values (808 bytes
     ///   a column), its gates and ups, the downs, every length a multiple of
-    ///   256 bytes but the segments' and the images'; five maps of 64 words
-    ///   for each of four layers; the images' three sets and the sets of a
-    ///   wide group (three and one spare), where the batch keeps the
+    ///   256 bytes but the segments', the images' and HC_PRE's; five maps of
+    ///   64 words for each of four layers; the images' three sets and the sets
+    ///   of a wide group (three and one spare), where the batch keeps the
     ///   default's.
+    /// - Of the span too, HC_PRE over 65 groups of 8 tokens in two pieces
+    ///   (24,960, 1,040 and 65 words, the last two ending 192 and 252 bytes
+    ///   short) and its mixes (24·512); the front over a batch's 512 tokens,
+    ///   every width 256 and one output group: seven f32 rows (917,504 words)
+    ///   and four q8_1 forms of 512 columns; the attention's: three batches'
+    ///   four tables of 512·64, the latent row of 128 tokens, the partials of
+    ///   its one head over two segments (128·2·256 and 128·2·2), 3·512
+    ///   positions and 3·2·512 counts. A group of the default's three sets
+    ///   takes no more chunk rows than it.
     #[test]
     fn the_bulk_room_is_its_hand_derived_bytes() {
         let hp = Hparams::tiny(4);
         let shape = BatchShape::planned(&hp, 0..4, 1024, false);
         let room = bulk_room(&shape, 1000, 1024).expect("room");
-        // The front over a batch's 512 tokens, every width 256 and one output
-        // group: seven f32 rows (917,504 words) and the group ids (512); four
-        // q8_1 forms of 512 columns of one super-block (2,088 B each); with
-        // the shared expert's, three one-expert tables (512 slots, 9 tiles of
-        // two words, two counts, 512 zeros: 4,176 B); HC_PRE over 65 groups
-        // of 8 tokens in two pieces (24,960 + 1,040 + 65 words) and its mixes
-        // (24·512).
-        let front = 4 * (917_504 + 512 + 26_065 + 12_288) + 4 * 512 * 2_088 + 3 * 4_176;
-        assert_eq!(front, 8_114_228);
+        let form = 2_088;
         let routes = 20 * (8 * 3072 + 8 * (48 + 64) + 8);
-        assert_eq!(room.kept.bytes(), routes + 4 * 2 * 9 * 64 + front);
+        let tables = 4 * 512 + 3 * 4_176;
+        assert_eq!(room.kept.bytes(), routes + 4 * 2 * 9 * 64 + tables);
 
         let ring = 4 * (16_000u64 + 768).next_multiple_of(256);
-        let form = 2_088;
         let rows = 4 * (2 * 1536 * 256 + 2 * 1536 * 2 + 3072);
         let gemm = 1536 * form + 2 * 4 * 3072 * 256 + 3072 * form + 4 * 3072 * 256;
         // Three sets of a default group's images end half an alignment short.
         let images = 3_219_840 + 128;
         let sets = 4 * 2_621_440;
         let maps = 4 * 5 * 4 * 64;
-        assert_eq!(room.span, ring + rows + gemm + maps + images + sets);
+        let hc = 4 * (24_960 + 1_040 + 65 + 12_288) + 192 + 252;
+        let front = 4 * 917_504 + 4 * 512 * form;
+        let attn = 4 * (393_216 + 128 * 256 + 128 * 512 + 128 * 4 + 1_536 + 3_072);
+        assert_eq!(
+            room.span,
+            ring + rows + gemm + maps + images + sets + hc + front + attn
+        );
+    }
 
-        let own = prompt_parts(&shape).expect("parts");
-        let wide = prompt_parts(&shape.clone().with_bulk(1024)).expect("parts");
-        for (p, w) in room.batch.parts().iter().zip(wide.parts()) {
-            let of = if [PARAMS, SETS].contains(&p.name()) {
-                own.part(p.name()).expect("a part of both")
-            } else {
-                w
-            };
-            assert_eq!(p, of);
+    /// The host half of the same pass, by hand: 24 staged experts of 1,000
+    /// bytes; one chunk of the three sets' 1,536 rows, each its activation and
+    /// its sum of 256 values and two layers' picks and weights of 2; slabs of
+    /// 1,536 columns, a slot a column, whose activation column of 256 values
+    /// takes 296 bytes (q8_K's stride in the host kernels), two of them a
+    /// column and one a slot with a gate, an up and a down row.
+    ///
+    /// The chunks hold a pass at any cut: 33 batches of 512 rows or fewer, eight
+    /// a chunk, are five where a chunk of its own for the cut one would be six.
+    /// A context the lever's half still holds plans that half.
+    #[test]
+    fn the_bulk_host_half_is_its_hand_derived_bytes() {
+        let hp = Hparams::tiny(4);
+        let shares = 4 * 1536 * (2 * 256 + 2 * 2 * 2);
+        let slabs = 2 * 1536 * 296 + 1536 * (296 + 4 * 3 * 256);
+        assert_eq!(bulk_host_bytes(&hp, 1000, 1024), 24 * 1000 + shares + slabs);
+        assert_eq!(bulk_chunks(1024), (1536, 1));
+        assert_eq!(bulk_chunks(4096), (4096, 2));
+        assert_eq!(bulk_chunks(16_384), (4096, 5));
+        let most = |ctx| bulk_most(16_384, ctx);
+        assert_eq!(
+            [262_144, 16_384, 8_193, 8_192, 4_097, 4_096].map(most),
+            [16_384, 16_384, 16_384, 8_192, 8_192, 4_096]
+        );
+    }
+
+    /// A pass of any row count costs the load the default group's buffers but
+    /// the block's mixes a batch and the staging, and the span holds all a
+    /// group of its batches takes past them.
+    #[test]
+    fn a_bulk_load_keeps_the_default_groups_buffers() {
+        let hp = Hparams::v41_fixture_model();
+        let shape = BatchShape::planned(&hp, 0..hp.n_layer, 8192, false);
+        let own = prompt_parts(&shape).expect("own");
+        for rows in [1024, 2048, 4096, 16384] {
+            let room = bulk_room(&shape, 1000, rows).expect("room");
+            let wide = prompt_parts(&shape.clone().with_bulk(rows)).expect("wide");
+            let mut lacks = 0;
+            for ((p, o), w) in room.batch.parts().iter().zip(own.parts()).zip(wide.parts()) {
+                assert_eq!((p.name(), o.name()), (w.name(), w.name()));
+                if [FFN_ROWS, STAGING].contains(&p.name()) {
+                    assert_eq!(p, w);
+                } else {
+                    assert_eq!(p, o);
+                    lacks += w.bytes().saturating_sub(o.bytes());
+                }
+            }
+            let mixes = 4 * (group_sets(rows / T_MAX) - 3) * hc_mix(&hp) * T_MAX;
+            // Halves, two bytes a value.
+            let staging = 2 * (SUB_TOKENS - CHUNK) * hp.head_dim;
+            assert_eq!(
+                room.batch.bytes() - own.bytes(),
+                (mixes + staging) as u64,
+                "{rows} rows"
+            );
+            let runs = bulk_rows(&hp, hp.n_layer, 1000, rows).bytes();
+            assert!(room.span >= runs + lacks, "{rows} rows");
         }
     }
 
@@ -1362,7 +1500,7 @@ mod tests {
         let with = Hparams::v41_fixture_model();
         let mut without = with.clone();
         without.engram = None;
-        let front = |hp: &Hparams| BulkFront::of(hp).add(Part::new(BULK)).bytes();
+        let front = |hp: &Hparams| BulkFront::of(hp).rows(Part::new(BULK)).bytes();
         // 512 tokens of 96 steps of 80 bytes, and of four f32 gates.
         assert_eq!(front(&with) - front(&without), 3_932_160 + 8_192);
     }

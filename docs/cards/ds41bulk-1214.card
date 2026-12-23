@@ -1,0 +1,22 @@
+# V4.1-Flash-1214 Q3_K_M-engram-Q8_0 with its r8 sidecar, served with nothing set, BLOOMERY_PREFILL_BULK=off against unset, one binary (docs/cards/ds41bulk-default.sh, prompts `1000:64 4096:128 16384:128`).
+# The ds41bulk-default sittings ran bq3km with no sidecar, so their `off` arm is the slower base; and there the pass's first call gave up 13.4 GB of host experts, the window's with its own, though the K/V
+# stood inside its floor of 8,192 positions. Now that call gives up its own bytes alone, and the K/V's first page past the floor gives up the rest, in both arms.
+# Decomposition [derived], 16,384 ids. Off: 543 and 563 tok/s at 17,416 ids with the sidecar (0.4.7, docs/quantize.md), 630 in the bench: 26 to 30 s. Unset: 7.2 s in the bench with every expert in RAM;
+# the call's K/V passes its floor, so 13 to 14 GB of experts leave RAM and 11 to 12 GB of them are read again under the pass, which took 13.7 and 16.1 s where one call paid both and 11.3 and 11.5 s where
+# the shorter prompt had paid: 11.5 to 15.5 s, 1,050 to 1,430 tok/s, +70 to +165 %.
+# 4,096 ids. Off: ~500 tok/s, 8.2 s. Unset: 44.4 GB over the link at 27.9 GB/s is 1.6 s and the fill 1.9 s a thread; the 8.5 and 10.5 s of the last sitting held 10.8 GB of reads that are gone now. 5 to 8 s:
+# 510 to 820 tok/s, 0 to +65 %.
+# Decode over 128 steps: the same card slots in both arms, a tie; one arm alone swung by 20 % before.
+# Result (2026-12-23, one lease, r8=on in all four loads): 16,384 ids 586.5 / 593.6 -> 1,400.8 / 1,421.8 tok/s, +139 / +140 %, inside the band. 4,096 ids 456.6 / 528.2 -> 484.6 / 525.6, a tie, at the low edge of its band.
+# The decode's prediction missed at 4,096 ids: 47.7 / 50.9 -> 37.9 / 25.0 tok/s, a loss in both rounds. After 16,384 ids 45.6 / 51.4 -> 52.0 / 57.0. The call at 4,096 ids gave up 0.84 GB, as meant, and picked 634
+# experts after it against 302 and 312. Whether the full host memory makes the steps fault is not measured: the run kept no fault count.
+kind: ab
+question: what does a user of the published file gain from the bulk pass at 4,096 and 16,384 ids on a server with nothing set?
+term: pp tok/s of bin:serve@BLOOMERY_PREFILL_BULK unset over the same binary at off @ n=128, depth 16384, V4.1-Flash-1214 Q3_K_M-engram-Q8_0 + r8, RTX 5090
+unit: %
+predict: +70..+165
+rounds: 2
+condition: one lease, a fresh server an arm a round, the arms' order swapped by round, `load host_tier r8=on` in all four loads, /proc/pressure beside each row
+decide-in: the release quotes this row
+decide-below: read the call's yields and the bytes read ahead against the last sitting's before a number is published; under +20 % the default goes off
+decide-above: the off arm lost to the host's load: read the pressure columns before the ratio is quoted

@@ -73,7 +73,7 @@ in RAM and the residency's 1.6 GB pool did not, so the residency turned off; now
 | 2,100-id prompt | 247.1 / 208.0 | 251.5 / 201.1 |
 | decode, mean of the 64 ids after each of the three | 31.4 / 31.0 | 33.8 / 31.8 |
 
-## DeepSeek V4.1 Flash: a long prompt in one bulk pass (main after 0.4.13, off by default)
+## DeepSeek V4.1 Flash: a long prompt in one bulk pass (main after 0.4.13)
 
 One lease on the RTX 5090 (600 W), driver `615.71.09`, 2026-12-22, V4.1-Flash-1214 `Q3_K_M` + r8 + engram `Q8_0`, `generate_ds41`, ctx 32768, `BLOOMERY_RESIDENCY=mid-p27-s1`
 in both arms, 16,384 prose ids and then the same 256 given ids ([`ds41pp-loan`](cards/ds41pp-loan.card)). Two clean rounds of three: the first ran beside compilers from cold pages.
@@ -86,9 +86,51 @@ in both arms, 16,384 prose ids and then the same 256 given ids ([`ds41pp-loan`](
 
 - **Quality** on the real file, six documents of 16,384 ids, 1,536 positions: the pass against the default path at the same residency word reads mean KLD 0.0100 ± 0.0018, PPL ratio
   0.9935 ± 0.0069. The default path against itself with 1,356 experts on the card in place of 1,578 reads 0.0092.
-- **On a server, with a file the RAM does not hold** (`bq3km` + r8, `BLOOMERY_KV_FLOOR=off --ctx-size 32768`, 18 GB of experts on the disk, two rounds,
+- **On a server, with a file the RAM does not hold** (`bq3km` without the r8 sidecar, `BLOOMERY_KV_FLOOR=off --ctx-size 32768`, 18 GB of experts on the disk, two rounds,
   [`ds41bulk-serve`](cards/ds41bulk-serve.card)), prompt tok/s with the lever off, then on: 504 / 481 -> 868 / 1,330 at 16,384 ids, 320 / 329 -> 363 / 581 at 4,096, 262 / 260 -> 336 / 243 at
-  2,100. The pass reads the disk's experts in every call, so its rate moves with the page cache; at 2,100 ids it is no clear gain.
+  2,100. The pass reads the disk's experts in every call, so its rate moves with the page cache.
+- **As the default** (`bq3km` without the r8 sidecar, nothing set, context 262,144, the K/V growing), the lever `off`, then unset. Two sittings of two rounds on 2026-12-23, a fresh server an arm a round
+  ([`ds41bulk-default`](cards/ds41bulk-default.card)). In the first the 4,096-id prompt still ran in groups in both arms, and no pass ran before the 16,384-id one:
+
+  | | `off` | unset | |
+  |---|---:|---:|---|
+  | 16,384 ids, tok/s, first sitting | 508.0 / 514.7 | 1,019.3 / 1,197.3 | x2.01 / x2.33 |
+  | 16,384 ids, tok/s, second | 517.1 / 522.0 | **1,457.9 / 1,427.0** | x2.82 / x2.73 |
+  | first token at 16,384 ids, s, second | 31.71 / 31.41 | **11.26 / 11.50** | |
+  | 4,096 ids, tok/s, second | 436.9 / 432.8 | 390.7 / 483.9 | a tie, two rounds |
+  | 700 ids (no pass), tok/s, second | 261.0 / 279.8 | 241.2 / 278.2 | |
+  | the 256 ids after 16,384, tok/s, first | 57.7 / 59.9 | 55.2 / 44.2 | |
+  | the 256 ids after 16,384, tok/s, second | 51.3 / 62.4 | 58.3 / 67.2 | |
+  | least host memory available, GiB, second | 236.1 / 237.6 | 234.7 / 235.4 | |
+
+  In these sittings an unset lever took a prompt from 4,096 ids on; it now takes one from 8,192 on (below). The decode after the prompt went one way in the first
+  sitting and the other in the second, and one arm alone swung between 44 and 67 tok/s: no loss shown, which is not the same as none.
+- **The published 1214 file as a user runs it** (`DeepSeek-V4.1-Flash-1214-Q3_K_M-engram-Q8_0` with its `-r8` sidecar, `r8=on` in all four loads, nothing set, context 262,144), the lever `off`, then unset. One lease on 2026-12-23,
+  two rounds, a fresh server an arm a round, 128 ids after each prompt ([`ds41bulk-1214`](cards/ds41bulk-1214.card)):
+
+  | | `off` | unset | |
+  |---|---:|---:|---|
+  | 16,384 ids, tok/s | 586.5 / 593.6 | **1,400.8 / 1,421.8** | x2.39 / x2.40 |
+  | first token at 16,384 ids, s | 27.96 / 27.63 | **11.72 / 11.55** | |
+  | the 128 ids after 16,384, tok/s | 45.6 / 51.4 | 52.0 / 57.0 | |
+  | 4,096 ids, tok/s | 456.6 / 528.2 | 484.6 / 525.6 | a tie, two rounds |
+  | the 128 ids after 4,096, tok/s | 47.7 / 50.9 | **37.9 / 25.0** | a loss in both rounds |
+  | 4,096 ids and the 128 after them, s | 11.65 / 10.28 | 11.83 / 12.91 | |
+  | least host memory available after the load, GiB | 233.8 / 235.3 | 231.6 / 231.4 | |
+
+  At 4,096 ids the pass costs more in the decode than it gives in the prompt on this file. The cause is not measured. In the `bq3km` sittings above the same call dropped 13.4 GB of host experts and the decode after it tied;
+  here it drops 0.84 GB, so host memory stays full while 634 experts change places (302 and 312 with `off`).
+- **At 8,192 ids, the least an unset lever takes** (the same file and settings, 128 ids after the prompt, one lease on 2026-12-23, two rounds, a fresh server an arm a round,
+  [`ds41bulk-8k`](cards/ds41bulk-8k.card)):
+
+  | | `off` | unset | |
+  |---|---:|---:|---|
+  | 8,192 ids, tok/s | 472.1 / 507.2 | **834.9 / 942.9** | x1.77 / x1.86 |
+  | first token, s | 17.37 / 16.33 | **9.83 / 8.70** | |
+  | the 128 ids after, tok/s | 47.2 / 55.5 | 42.0 / 48.7 | slower in both rounds |
+  | the prompt and the 128 after it, s [derived] | 20.1 / 18.6 | **12.9 / 11.3** | x1.56 / x1.65 |
+
+  The lengths between 4,096 and 8,192 were not measured.
 
 ## Muse Glimmer 1.5: the prompt pass on the tensor cores (main after 0.4.13)
 

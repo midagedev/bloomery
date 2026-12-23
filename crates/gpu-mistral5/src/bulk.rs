@@ -324,8 +324,6 @@ impl Bulk {
             hidden: body.prog.latent(),
             used: N_USED,
             experts: N_EXPERT,
-            rows: limits.chunk_rows,
-            chunks: widest.chunks(),
             part: PART,
         };
         let stream = gpu.stream();
@@ -347,7 +345,12 @@ impl Bulk {
             embed_host: (0..widest.chunks())
                 .map(|_| PinnedStage::new(gpu.context(), limits.chunk_rows * body.dim))
                 .collect::<Result<Vec<_>, _>>()?,
-            share: BulkShare::new(gpu, share, SHARE_PRICES)?,
+            share: BulkShare::new(
+                gpu,
+                share,
+                SHARE_PRICES,
+                (limits.chunk_rows, widest.chunks()),
+            )?,
             held: None,
         };
         Ok(Ok((bulk, host)))
@@ -957,6 +960,13 @@ impl Body {
         let machine = placed.shell.hybrid.swap().ok_or_else(missing)?;
         let host = placed.bulk.as_mut().ok_or_else(missing)?;
         host.card_digests(machine, gpu.stream())
+    }
+
+    /// A gate's: pages of the slots the last bulk prompt lent asked back by their stack, whatever
+    /// that prompt still owes them ([`Loan::release_unsettled`]). `None` where the load has no loan.
+    pub fn release_lent(&self) -> Option<Result<u64, GpuError>> {
+        let host = self.placed.as_ref().and_then(|p| p.bulk.as_ref())?;
+        Some(host.loan.release_unsettled())
     }
 
     /// Every copy of the next bulk prompt's first block from `from` on that has one fails, behind

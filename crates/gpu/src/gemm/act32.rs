@@ -16,6 +16,7 @@ use super::kernels32::Gemm32Kernels;
 use super::{GEMM_MAX_SLOTS, GEMM32_STEP};
 use crate::DeviceBufferRaw;
 use crate::fault::FaultSink;
+use crate::host::bulk::Rooms;
 use crate::kquant::Act;
 use crate::tensor::Q8ACT_MAX_K;
 use crate::{GpuError, launch_u32};
@@ -124,6 +125,32 @@ impl GemmAct32 {
         k: usize,
         q8: bool,
     ) -> Result<GemmAct32, GpuError> {
+        // The 64-value steps of every column the planes hold.
+        let all = Self::steps_of(cols, k)?;
+        let steps = if q8 { all } else { 0 };
+        Ok(Self::over(
+            DeviceBuffer::zeroed(stream, 16 * steps)?,
+            DeviceBuffer::zeroed(stream, 2 * steps)?,
+            DeviceBuffer::zeroed(stream, 2 * steps)?,
+            (cols, k, q8),
+        ))
+    }
+
+    /// [`GemmAct32::new`]'s scratch as views of `room`, whose bytes the quantizer writes before a
+    /// product reads them. Refused by name past the room's end.
+    pub fn cut(room: &mut Rooms, cols: usize, k: usize) -> Result<GemmAct32, GpuError> {
+        let steps = Self::steps_of(cols, k)?;
+        Ok(Self::over(
+            room.take(16 * steps)?,
+            room.take(2 * steps)?,
+            room.take(2 * steps)?,
+            (cols, k, true),
+        ))
+    }
+
+    /// The 64-value steps of `cols` columns of `k` values, the shapes the family does not take
+    /// refused by name.
+    fn steps_of(cols: usize, k: usize) -> Result<usize, GpuError> {
         let what = "GemmAct32::new";
         if !(1..=GEMM_MAX_SLOTS).contains(&cols) {
             return Err(GpuError::shape(
@@ -137,26 +164,29 @@ impl GemmAct32 {
                 format!("k must be a multiple of 32 in 32..={Q8ACT_MAX_K}, got {k}"),
             ));
         }
-        // The 64-value steps of every column the planes hold.
-        let steps = if q8 {
-            cols * k.div_ceil(GEMM32_STEP)
-        } else {
-            0
-        };
-        Ok(GemmAct32 {
+        Ok(cols * k.div_ceil(GEMM32_STEP))
+    }
+
+    fn over(
+        q: DeviceBuffer<u32>,
+        d: DeviceBuffer<f32>,
+        s: DeviceBuffer<i32>,
+        (cols, k, q8): (usize, usize, bool),
+    ) -> GemmAct32 {
+        GemmAct32 {
             #[cfg(bloomery_nvfp4_mma)]
             native: None,
             #[cfg(bloomery_nvfp4_mma)]
             parked: None,
-            q: DeviceBuffer::zeroed(stream, 16 * steps)?,
-            d: DeviceBuffer::zeroed(stream, 2 * steps)?,
-            s: DeviceBuffer::zeroed(stream, 2 * steps)?,
+            q,
+            d,
+            s,
             q8_required: q8,
             cols,
             k,
             filled: 0,
             forms: [None, None],
-        })
+        }
     }
 
     /// This scratch with room for its columns in `form` as well

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use gguf::Split;
 use model::down_tap::DownTap;
-use model::moe::{HostLayer, HostScratch, UNION_MAX_COLS, UnionScratch, union_batch_slots};
+use model::moe::{HostLayer, HostScratch, UNION_MAX_COLS, UnionScratch};
 use model::ops::{ExpertInput, PostNorm};
 use model::r8file::{R8Pair, R8Source};
 use model::{Tensor2, Tensor2View};
@@ -349,6 +349,12 @@ impl HostRun {
         Ok(())
     }
 
+    /// The bytes the union's slabs hold.
+    #[must_use]
+    pub fn union_bytes(&self) -> usize {
+        self.union.iter().map(UnionScratch::bytes).sum()
+    }
+
     /// Slabs for calls of up to `cols` columns, past [`UNION_MAX_COLS`] with room for `per_col`
     /// slots a column.
     fn slabs_for(&self, cols: usize, per_col: usize) -> Result<Vec<UnionScratch>, GpuError> {
@@ -361,8 +367,7 @@ impl HostRun {
                     UnionScratch::new_routed(embd, s.ff(), cols, n_used)
                 } else {
                     let groups = cols.div_ceil(UNION_MAX_COLS);
-                    let slots = (groups * UNION_MAX_COLS * per_col.min(n_used))
-                        .max(union_batch_slots(n_used));
+                    let slots = UnionScratch::tail_slots(cols, per_col, n_used);
                     UnionScratch::new_tail(embd, s.ff(), groups, slots, n_used)
                 }?;
                 union.set_expert_input(s.expert_input());

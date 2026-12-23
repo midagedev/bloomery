@@ -398,7 +398,7 @@ pub struct CallPlan {
     pub cuts: Vec<Vec<Range<usize>>>,
     pub need: Need,
     /// Per layer index, whether a sub-block of its block attends in one launch
-    /// ([`LayerKind::one_launch`] in a bulk load).
+    /// ([`LayerKind::one_launch`] in a call that runs in bulk).
     one_launch: Vec<bool>,
 }
 
@@ -424,7 +424,7 @@ impl CallPlan {
             need,
             one_launch: layers
                 .iter()
-                .map(|k| levers.bulk > 0 && k.one_launch())
+                .map(|k| bulk::asked(levers, n) && k.one_launch())
                 .collect(),
         }
     }
@@ -839,7 +839,7 @@ fn feed(
     let group = {
         let (gpu, w, body) = m.body_parts(WHAT)?;
         body.begin_call(first, end, &starts, window)?;
-        if !body.bulk_open(gpu, w, ids.len(), media.is_some())? {
+        if !body.bulk_open(gpu, w, (ids.len(), end), media.is_some())? {
             body.stream_begin(gpu, ids.len())?;
         }
         let group = body.batch_mut()?.group;
@@ -983,6 +983,7 @@ const GROUP_MAX: usize = bloomery_levers::PREFILL_GROUP_MAX as usize;
 const _: () = assert!(GROUP_MAX as u64 == bloomery_levers::PREFILL_GROUP_MAX);
 
 mod bulk;
+pub use bulk::BULK_FROM;
 pub(super) use bulk::{Bulk, check_bulk};
 use model::arch::deepseek41::batch::bulk_room;
 
@@ -1673,6 +1674,10 @@ impl Body {
             })?;
         self.levers.prefill = PrefillMode::Steps;
         self.batch_refusal = Some(why.to_string());
+        self.bulk_off = Some((
+            "the load feeds its prompts one step an id".to_string(),
+            true,
+        ));
         Ok(())
     }
 
@@ -1935,9 +1940,10 @@ impl Body {
     /// ([`BatchLevers::planned`]), and what the buffers are made to.
     fn batch_parts(&self, group: usize, tap_width: usize) -> Result<Parts, GpuError> {
         let shape = self.batch_shape(group, tap_width);
-        if self.levers.bulk > 0 {
+        let rows = self.levers.bulk_rows();
+        if rows > 0 {
             // The widest expert sizes the span alone, no part of the batch.
-            return bulk_room(&shape, 0, self.levers.bulk)
+            return bulk_room(&shape, 0, rows)
                 .map(|r| r.batch)
                 .map_err(|e| GpuError::plan(WHAT, e));
         }
@@ -1973,9 +1979,11 @@ impl Body {
         let stream = gpu.stream();
         let group = self.levers.group;
         let sets = group_sets(group);
-        // What the sets share is as wide as the widest group's, a bulk pass's.
-        let bulk = self.levers.bulk > 0;
-        let widest = sets.max(group_sets(self.levers.bulk.div_ceil(T_MAX)));
+        // The block rows, the marks and the staging are as wide as the widest
+        // group's, a bulk pass's; the attention piece takes that group's rows for
+        // a call ([`Bulk`]).
+        let bulk = self.levers.bulk_rows();
+        let widest = sets.max(group_sets(bulk.div_ceil(T_MAX)));
         let tap_width = self.tap_width();
         let parts = self.batch_parts(group, tap_width)?;
         let part = |name: &'static str| {
@@ -1999,7 +2007,7 @@ impl Body {
             self.layers.clone(),
             image.layout(),
             &self.planner,
-            CHUNKS_MAX * widest,
+            CHUNKS_MAX * sets,
             self.levers.comp_kv,
         )?;
         if attn.top_k() != self.attn.top_k() {
@@ -2082,7 +2090,7 @@ impl Body {
         };
         let spares = (0..n_spares).map(spare).collect::<Result<Vec<_>, _>>()?;
         let sets_made = (0..sets).map(set).collect::<Result<Vec<_>, _>>()?;
-        let rows = batch41::staging_rows(bulk);
+        let rows = batch41::staging_rows(bulk > 0);
         let staging = DeviceTensor::zeroed(stream, rows, len(batch41::STAGING, 0)? / rows)?;
         let card_marks = (0..CARD_MARKS * self.layers.len() * widest)
             .map(|_| {
@@ -2092,7 +2100,7 @@ impl Body {
             .collect::<Result<Vec<_>, _>>()?;
         // Last: its refusal names the card's free bytes with every other
         // buffer of the batch already taken.
-        let proj = attn.batch(gpu, hp, T_MAX, (widest, bulk))?;
+        let proj = attn.batch(gpu, hp, T_MAX, sets)?;
         let granule =
             std::num::NonZeroU64::new(gpu.allocation_granularity()? as u64).ok_or_else(|| {
                 GpuError::Shape {
@@ -3721,7 +3729,8 @@ mod tests {
             ced: true,
             prefill: PrefillMode::Batch,
             group: 2,
-            bulk: 0,
+            bulk: PrefillBulk::Off,
+            bulk_from: BULK_FROM,
             cut,
             rows: RowsLevers {
                 helper: true,
@@ -3739,6 +3748,25 @@ mod tests {
             route: bloomery_gpu::route_dial::RouteDials::OFF,
             comp_kv: model::arch::kv_quant::KvSideFmt::F16,
         }
+    }
+
+    /// Without a residency machine nothing lends a slot, so an unset lever runs
+    /// no pass and its plan counts none; a named one keeps a room of its own.
+    #[test]
+    fn an_unset_lever_runs_a_pass_only_where_slots_can_be_lent() {
+        let mid = Residency::mid(0, 1);
+        let rows = |bulk, residency| {
+            BodyLevers {
+                bulk,
+                residency,
+                ..levers(T_MAX)
+            }
+            .bulk_rows()
+        };
+        assert_eq!(rows(PrefillBulk::Unset, mid), 16_384);
+        assert_eq!(rows(PrefillBulk::Unset, Residency::Off), 0);
+        assert_eq!(rows(PrefillBulk::Rows(8192), Residency::Off), 8192);
+        assert_eq!(rows(PrefillBulk::Off, mid), 0);
     }
 
     /// V4.1's shape: 40 layers, compressors (and index keys) on 2, 8, 14

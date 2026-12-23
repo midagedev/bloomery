@@ -5,6 +5,10 @@
 //! - `bulk_loan_slots`: from the seed after the gate's bulk prompts, the card holds the experts it was loaded with, each
 //!   expert's slot byte for byte. FAIL-first: a give-back that copies one expert's bytes to its neighbour's slot, which no
 //!   logits of the cut read, turns it red.
+//! - `bulk_loan_owed`: a one-pass prompt returns with its way back queued and not waited for. A stack that asks for pages of
+//!   the lent slots then ([`Body::release_lent`], what a growing K/V does) is refused by name and frees nothing, and from the
+//!   seed every expert is in its slot byte for byte. FAIL-first: a give-back that ends the loan's hold on the pages itself
+//!   lets the release run under the copies.
 //! - `bulk_copy_fails_late_first`, `bulk_copy_fails_late_last`: every copy of one block fails after the block's last copy is
 //!   queued ([`Body::hold_bulk_failures`]), so no later copy's check stands between it and what the block's launches wrote; the
 //!   first block with a copy, which the split of the block after it (over the cut, of the second pass) asks for, and the last
@@ -66,6 +70,19 @@ pub fn loan_clauses(
             loaded.len(),
             wrong.len(),
             &wrong[..wrong.len().min(4)]
+        ),
+    );
+    from_seed(m)?;
+    Body::prompt(m, &ids[..one])?;
+    let owed = (m.body("loan_clauses")?.release_lent()).ok_or("the load has no loan")?;
+    let refused = matches!(&owed, Err(e) if e.to_string().contains("the settle of a prompt call"));
+    let whole = seed_experts(m)? == now;
+    ck.line(
+        "bulk_loan_owed",
+        refused && whole,
+        &format!(
+            "a release behind {one} ids, their way back owed: {:?}; every expert whole from the seed {whole}",
+            owed.map_err(|e| e.to_string())
         ),
     );
     let blocks = m.body("loan_clauses")?.hosted_blocks();

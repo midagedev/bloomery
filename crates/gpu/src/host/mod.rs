@@ -423,6 +423,19 @@ pub(crate) enum Drain {
     Late(Duration),
 }
 
+impl Drain {
+    /// The error of `what`, whose stream had `deadline` to drain.
+    pub(crate) fn named(self, deadline: Duration, what: &'static str) -> GpuError {
+        match self {
+            Drain::Driver(e) | Drain::Exit(e) => e,
+            Drain::Late(waited) => GpuError::protocol(
+                what,
+                format!("the stream did not drain in {waited:?} (deadline {deadline:?})"),
+            ),
+        }
+    }
+}
+
 /// Poll `stream` until it has drained, at most `deadline`, sleeping
 /// between polls from the first.
 pub(crate) fn poll_drained(stream: &CudaStream, deadline: Duration) -> Result<(), Drain> {
@@ -538,13 +551,22 @@ pub(crate) fn drain_within(
     deadline: Duration,
     what: &'static str,
 ) -> Result<(), GpuError> {
-    poll_drained(stream, deadline).map_err(|e| match e {
-        Drain::Driver(e) | Drain::Exit(e) => e,
-        Drain::Late(waited) => GpuError::protocol(
-            what,
-            format!("the stream did not drain in {waited:?} (deadline {deadline:?})"),
-        ),
-    })
+    poll_drained(stream, deadline).map_err(|e| e.named(deadline, what))
+}
+
+/// `poll`, a drain within a deadline, again after each deadline that passed while `moved` counted
+/// on: work that is slow is waited for, and work that stands still is late within two deadlines.
+pub(crate) fn drain_moving(
+    mut poll: impl FnMut() -> Result<(), Drain>,
+    moved: impl Fn() -> u64,
+) -> Result<(), Drain> {
+    let mut seen = moved();
+    loop {
+        match poll() {
+            Err(Drain::Late(_)) if moved() != seen => seen = moved(),
+            ran => return ran,
+        }
+    }
 }
 
 /// The kept rows the boundary ends the open pass with, from what its
@@ -1413,10 +1435,29 @@ impl<H: HostExperts> HostTier<H> {
             "HostTier::call_pick",
             "a residency machine (HostTier::start_swap)",
         ))?;
-        match m.call_pick(stream, &mut self.slots, layer, counts, cap) {
+        let asked = (cap, swap::Victims::Resident);
+        match m.call_pick(stream, &mut self.slots, layer, counts, asked) {
             Err(GpuError::Unresident { .. }) => Ok(swap::CallPick::nothing(layer, counts)),
             r => r,
         }
+    }
+
+    /// The open call's pick at layer `layer` behind the call's last row, from the
+    /// rows `counts` counts: [`HostTier::call_pick`], but that only the victims
+    /// one of those rows reached must be served from resident pages, each
+    /// for its own flip ([`swap::Victims::Reached`]).
+    pub fn call_pick_after(
+        &mut self,
+        stream: &CudaStream,
+        layer: usize,
+        counts: &[u32],
+    ) -> Result<swap::CallPick, GpuError> {
+        let m = self.swap.as_mut().ok_or(GpuError::state(
+            "HostTier::call_pick_after",
+            "a residency machine (HostTier::start_swap)",
+        ))?;
+        let asked = (usize::MAX, swap::Victims::Reached);
+        m.call_pick(stream, &mut self.slots, layer, counts, asked)
     }
 
     /// [`HostTier::call_pick`] at `key`'s layer from the routed ids of
@@ -4053,9 +4094,11 @@ fn select_probe_ids(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::{
-        Drain, OpenCall, PassKind, SERVED_TIERS, await_within, count_ids, drain_of, pass_kept,
-        refuse_tier_count, union_probe, word_side,
+        Drain, OpenCall, PassKind, SERVED_TIERS, await_within, count_ids, drain_moving, drain_of,
+        pass_kept, refuse_tier_count, union_probe, word_side,
     };
     use crate::GpuError;
     use crate::words::WordSide;
@@ -4275,6 +4318,37 @@ mod tests {
         assert!(matches!(health.poison, Some(super::Poison::Refused(_))));
         health.held = None;
         assert!(health.unlifted("Hybrid::reset").is_none());
+    }
+
+    /// A drain past its deadline is waited for again while the count moves, and late once it
+    /// stands still; a driver error ends it at once. FAIL-first: one deadline over the whole
+    /// wait is late at the first.
+    #[test]
+    fn a_drain_is_late_only_once_its_work_stands_still() {
+        let run = |staged: &[u64], last: fn() -> Result<(), Drain>| {
+            let (polls, count) = (Cell::new(0), Cell::new(0));
+            let ran = drain_moving(
+                || {
+                    let at = polls.replace(polls.get() + 1);
+                    match staged.get(at) {
+                        Some(&n) => {
+                            count.set(n);
+                            Err(Drain::Late(Duration::from_secs(30)))
+                        }
+                        None => last(),
+                    }
+                },
+                || count.get(),
+            );
+            (ran, polls.get())
+        };
+        assert!(matches!(run(&[4, 9, 11], || Ok(())), (Ok(()), 4)));
+        assert!(matches!(
+            run(&[4, 4, 9], || Ok(())),
+            (Err(Drain::Late(_)), 2)
+        ));
+        let gone = || Err(Drain::Driver(GpuError::state("a test", "the driver")));
+        assert!(matches!(run(&[4], gone), (Err(Drain::Driver(_)), 2)));
     }
 
     /// A drain's wait reads as drained, late past its deadline, the process's

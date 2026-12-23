@@ -1,0 +1,25 @@
+# V4.1 Flash served at its defaults (bq3km, no r8 sidecar beside it, no context size, no residency, no host room given), BLOOMERY_PREFILL_BULK=off against unset, one binary. Unset, a text prompt of 4,096 ids or more
+# runs in bulk passes over room the experts' slots lend, the K/V growing as it does by default. 700 ids run in groups in both arms. A warm-up of 1,000 ids, then 700, 4,096 and 16,384 ids; 64 ids after the first
+# two, 256 after the last (docs/cards/ds41bulk-default.sh).
+# Decomposition [derived]: at 16,384 rows the pass took 7.2 s with every expert in RAM (bench), and 12.3 and 18.9 s behind a server with 18.4 GB on the disk, against 32.5 and 34.1 s in groups
+# (docs/cards/ds41bulk-serve.card). The disk's bytes take 2.6 to 3.1 s at the drive's 6 to 7 GB/s and are now read two layers ahead, 75 ms a layer under a pass of ~180 ms a layer, so the pass should
+# end between 8.5 and 13 s: 1,250 to 1,930 tok/s against 480 to 505. The first pass a server runs makes 1.45 GB of pinned memory, ~0.4 s, in the 4,096-id prompt's time here.
+# The host: the pass's 1.45 GB is counted in the plan beside the K/V's growth, so the least free memory of the unset arm is within ~0.5 GB of the other's, or 1.45 GB under it where the plan had that much to spare.
+# A first sitting (12:30, two rounds, 309 s) read 508.0 / 514.7 -> 1,019.3 / 1,197.3 at 16,384 ids, under the band below, which stays as written; its 4,096-id rows ran in groups in both arms, for the floor
+# counted a prompt's call, one id short of the prompt; and its decode after 16,384 ids fell from 57.7 / 59.9 to 55.2 / 44.2. The second sitting is after the floor's fix, with the steps' spread beside each
+# row: 4,096 ids at 550..750 [derived: the served 363 and 581 less the disk's part], and a decode loss of a few long steps if evicted experts read from the disk make it, of every step if the card's set does.
+# Decode after 16,384 ids: the K/V's growth takes the same slots in both arms; the last pick puts the experts of the last 2,048 rows on the card, which the groups' residency does as it goes: a tie within the ruler.
+# The second sitting (13:19, 291 s): 517.1 / 522.0 -> 1,457.9 / 1,427.0 at 16,384 ids, in the band; 436.9 / 432.8 -> 390.7 / 483.9 at 4,096, a tie, so the line below that moves the floor to 8,192 is met.
+# The floor stays at 4,096 all the same, decided by the maintainer after the rows (2026-12-23): on wherever it does no harm. No length between 4,096 and 16,384 was run.
+# The script prints the steps' means by window (1-32, 33-128, 129-) since; these two sittings kept only p50, p90, the longest and the sum of the steps over twice the median.
+# Decode after 16,384 ids 51.3 / 62.4 -> 58.3 / 67.2: the first sitting's loss did not come back.
+kind: ab
+question: does the bulk pass, on by default, win at 4,096 and 16,384 ids on a server at its defaults, and cost nothing at 700, in the decode after it or in host memory?
+term: pp tok/s of bin:serve@BLOOMERY_PREFILL_BULK unset over the same binary at off @ n=256, depth 16384, V4.1 bq3km (r8=off, no sidecar), RTX 5090
+unit: %
+predict: +150..+300
+rounds: 2
+condition: one lease, a fresh server an arm a round, the arms' order swapped by round, /proc/pressure beside each row, the least MemAvailable of every phase read at 10 Hz
+decide-in: the default stays on from 4,096 ids
+decide-below: read the call's lines: the copies' sleep says whether the disk is still in the pass's wall; under +20 % at 4,096 ids in both rounds the unset floor moves to 8,192, under +20 % at 16,384 the default goes off
+decide-above: the off arm lost to the host's load: read the pressure columns before the ratio is quoted

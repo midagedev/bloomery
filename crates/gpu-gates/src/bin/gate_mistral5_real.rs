@@ -62,7 +62,7 @@
 //!
 //! `bulk_unset_is_on`, on that load: the lever unset arms the bulk prompt and says so with the bytes it holds and borrows; a
 //! prompt one id under [`BULK_LIMITS`]' least length copies nothing and reads the row it reads under `off`, bit for bit, and
-//! one of that length copies. Last, the slots every loan gave back, a copy that fails behind its block's last one, and a loan
+//! one of that length copies. Last, the slots every loan gave back, a way back a stack may not cut short, a copy that fails behind its block's last one, and a loan
 //! that stops part-way at its second lender (`shared/mistral5_loan.rs`).
 //!
 //! [`BULK_LIMITS`]: bloomery_gpu_mistral5::body::bulk::BULK_LIMITS

@@ -293,6 +293,11 @@ pub struct HostTotals {
     /// The host stage's cache ([`KvBytes::layer_bytes`] over its layers and
     /// the position rows beside it); 0 with a stage card.
     pub stage_kv_bytes: u64,
+    /// Host memory a prompt pass makes at the first call that runs it and keeps
+    /// ([`Plan::host_prompt`]); 0 where no pass runs or the room holds none, and a load makes
+    /// no more of it than this. Counted with the shadows in the plan's host need, and on a plan
+    /// that charges its host K/V at the floor inside the growth ([`HostTotals::grow`]).
+    pub prompt_bytes: u64,
     /// The machine's host reserves and [`HostTotals::row_reserve_bytes`],
     /// and on a plan the NVMe expert tier split, the prompt run-ahead's
     /// page-cache window ([`expert_nvme_tier`]).
@@ -326,8 +331,8 @@ pub struct HostTotals {
     /// a cap did; `None` for a plan made without one.
     pub room: Option<(u64, (u64, workstation::HostRead))>,
     /// The host K/V from its floor to the cap and the host experts that yield to it
-    /// ([`HostGrow`]): [`HostTotals::shadow_bytes`] and [`HostTotals::kv_host_bytes`] stay the
-    /// cap's, and the yields' bytes, in [`HostTotals::expert_bytes`], come out of them in the
+    /// ([`HostGrow`]): [`HostTotals::shadow_bytes`], [`HostTotals::kv_host_bytes`] and
+    /// [`HostTotals::prompt_bytes`] stay the cap's, and the yields' bytes, in [`HostTotals::expert_bytes`], come out of them in the
     /// host need ([`workstation::HostNeed::shadows`]).
     pub grow: HostGrow,
 }
