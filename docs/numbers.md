@@ -211,6 +211,31 @@ of one fresh server an arm, mean of the six warm repetitions, decode tok/s ([`q4
 | DFlash 2 | structured | 845.8 | **977.3** | +15.5 % |
 | DFlash 2 | prose | 321.4 | **367.8** | +14.4 % |
 
+## 0.4.14 release sitting — RTX 5090 32 GB (71dcdeb42fbc)
+
+The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds, tok/s. RTX 5090 (600 W), driver
+`615.71.09`, 2026-12-23. Downloads ran on the host the whole time.
+
+| Model | Prompt 512 | Prompt 4,096 | Decode @ 512 | Decode @ 4,096 |
+|---|---:|---:|---:|---:|
+| **Muse Glimmer 1.5** `NVFP4` *(plain)* | 7,695 | 7,231 | 95.5 | 94.4 |
+| **Muse Glimmer 1.5** `INT4-Q4_K` *(plain)* | | 3,683 | | 87.3 |
+| **Nemotron Cascade 3** `Q4_K_M` dense8 *(plain)* | 8,084 | 20,557 | 387.8 | 381.3 |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | 610 / 948 | 1,744 | 113.8 | 119.8 |
+| **Qwen4-35B-A3B** `UD-Q4_K_XL` *(MTP)* | 7,811 | 14,103 | 307.2 | 331.0 |
+| **Qwen4-35B-A3B** `NVFP4` folder *(plain)* | 7,525 | 13,643 | 279.7 | 272.3 |
+| **DeepSeek-V4.1-Flash-1214** `Q3_K_M` + r8 + engram `Q8_0` | 73 / 313 | 500 | 54.8 / 68.1 | 47.7 |
+
+- **DeepSeek-V4.1-Flash-1214, 16,384 ids**: 1,273 and 1,525 tok/s, 56.1 and 35.5 tok/s after it. Both rows took page faults from the disk, as the first 512-id row did, so the
+  runner marks them cold; where two values stand in a cell they are the two rounds.
+- **Mistral 5 Nano** (`MXFP4` folder, `--ctx-size 14900`, [`rel0414-nano`](cards/rel0414-nano.card)), second request, two servers an arm: conversation / structured / prose at
+  258.7 / 418.6 / 257.9 with the default draft, 194.8 / 205.4 / 192.3 with `BLOOMERY_DRAFT=off`; a first prompt of 4,848 ids at 7,357 and 7,723.
+- **Its greedy ids** part between the arms, and between two requests of the undrafted one, because the experts' places differ and the two tiers round differently. With 7,000 experts
+  on the card in both arms and `BLOOMERY_RESIDENCY=off`, two greedy texts are the same ids over both arms and two requests each ([`rel0414-nano-ids`](cards/rel0414-nano-ids.card)).
+- The first-request checks passed on all seven cells. The other archives ran a short and a > 4K prompt: `sm_121a` on a DGX Spark (Glimmer, Qwen4, Mistral 5 Nano), the Mac one on an
+  M4 Pro (Inkling 2 Mini).
+- **Prediction card**: `docs/cards/rel0414-sitting.card` (1,150..1,480 for the 16,384-id prompt; the mean, 1,399, is inside).
+
 ## 0.4.13 release sitting — RTX 5090 32 GB (0ed62e78fc9c)
 
 The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds, tok/s. RTX 5090 (600 W), driver
