@@ -1,0 +1,13 @@
+# 0.4.14's release sitting on the shipped sm_120a archive's bloomery-serve: the core models' README rows on one RTX 5090 32 GB with nothing set, D = 512 and 4096 (16384 on V4.1), two rounds, the
+# first-request checks with toktape's tapes. The term is V4.1's 16,384-id prompt, which this release's bulk pass moves: 1,401 and 1,422 on the tree's build (docs/cards/ds41bulk-1214.card), 587 and 594
+# without it. The other rows this release moves: Glimmer NVFP4 at 4,096 (7,310 on the tree), Glimmer Q4_K (3,700). A row more than 3 % under its README row is read before the tag.
+kind: baseline
+question: does the 0.4.14 archive, started with nothing set, read a 16,384-id prompt of V4.1-Flash-1214 at the rate the README states?
+term: pp tok/s @ n=128, depth 16384, bloomery-serve at the serving defaults, RTX 5090 32 GB
+unit: tok/s
+predict: 1150..1480
+condition: one lease, the 5090 alone, tools/release/sitting.sh --binary portable on the 0.4.14 sm_120a archive, two rounds
+reason: two loads of one lease read 1,401 and 1,422; a colder page cache reads some of the disk's experts under the pass
+decide-in: the README's rows for these cells take the means
+decide-below: under 1,150: read the `bulk prompt pass` line of the load and the call's own line before the tag
+decide-above: over 1,480: read whether the prompt was cached

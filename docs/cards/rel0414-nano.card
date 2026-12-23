@@ -1,0 +1,12 @@
+# 0.4.14, Mistral 5 Nano on the shipped sm_120a archive's bloomery-serve with nothing set but --ctx-size 14900 (the model has no depth-serve profile, so it is not a sitting cell): the three texts of
+# docs/cards/m5dec-t06.card, drafted by default against BLOOMERY_DRAFT=off, two servers an arm, the second request of each. The archive is the first build of this seat with the release's features.
+kind: baseline
+question: does the 0.4.14 archive decode Mistral 5 Nano's conversation text at the rate the README states, drafting by default?
+term: tg tok/s (timings.predicted_per_second) of the conversation, 1,200 ids at temperature 0.6, second request, default arm, RTX 5090 32 GB
+unit: tok/s
+predict: 240..270
+condition: one lease, the 5090 alone, tools/ref/fixture-serve.py on the 0.4.14 sm_120a archive's server, two rounds
+reason: the tree's build read 257.6 in m5dec-t06; one review fix since touches only a card that holds every expert
+decide-in: the README's row stands
+decide-below: under 240: read the plan line (card experts) and the draft's own counts before the tag
+decide-above: over 270: read the generated text's length
