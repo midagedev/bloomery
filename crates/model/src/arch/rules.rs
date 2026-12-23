@@ -392,6 +392,56 @@ static ROWS: &[ArchRules] = &[
         },
     },
     ArchRules {
+        // H is the checkpoint's own forward (transformers modeling_glm_loop.py), I the Iluvatar vLLM
+        // plugin's glm_loop (attention.py, model.py), L llama.cpp's glm-dsa.
+        arch: Arch::GlmLoop,
+        // The rope pairs neighbours (2i, 2i + 1) over the head's last `rope.dimension_count` key
+        // values.
+        pairs: RopeMode::NormTail,
+        clamp: ClampOrder::None,
+        router_norm: RouterNorm::SelectedSum,
+        rope_fallback: None,
+        facts: &[
+            (
+                "index query = indexer.attn_q_b over the normed query latent, the attention's own",
+                "H:337-372: wq_b(q_a_layernorm(q_a_proj(x))); the head weights and the keys read the layer input",
+            ),
+            (
+                "indexer rope = pairs (2i, 2i + 1) over each index head's last rope.dimension_count values",
+                "H:337-372 ropes the first 64 of 128; the converter permutes the heads of attn_q_b, attn_k and k_norm so the roped half is last",
+            ),
+            (
+                "index score = sum over heads of relu(q . k / sqrt(key_length)) * w, w = proj(x) / sqrt(head_count)",
+                "H:337-372",
+            ),
+            (
+                "a walk's damp gate = sigmoid(W . rms_norm(x) + b) of the row x the walk starts from, h = x + gate * (h - x)",
+                "H:489-514: the norm has no gain and takes the f32 epsilon 2^-23; I model.py:441-443 takes 1e-6",
+            ),
+            (
+                "a second walk attends the first walk's rows at the first walk's list and its own last sliding_window rows, one softmax",
+                "H:384-453; I attention.py:2016-2034 merge_banks: a position in both banks counts twice, and the second walk writes no index key",
+            ),
+            (
+                "router selection adds exp_probs_b, the kept weights are the unbiased scores",
+                "H:464-482",
+            ),
+        ],
+        // The template's call markup is GLM's `<arg_key>`/`<arg_value>` form, which the formats table
+        // names no row for.
+        chat: ChatParsers::Fixed {
+            tools: Some(ToolFormat::GlmXml),
+            reasoning: Some(ReasoningFormat::THINK),
+        },
+        sources: RuleSources {
+            pairs: "L llama-model.cpp: LLM_ARCH_GLM_DSA is ROPE_TYPE_NORM; H pairs (x0, x1)",
+            clamp: "H:464-482: SwiGLU, and no key of the config names a clamp",
+            router_norm: "H:464-482: weights / (sum + 1e-20) * the scale",
+            rope_fallback: "H:384-453: every layer ropes",
+            chat: "the checkpoint's chat_template.jinja: <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>..., <think>...</think>",
+        },
+    },
+    ArchRules {
         // B is llama.cpp's src/models/ergo.cpp and G its src/llama-graph.cpp (the line numbers
         // theirs, at 9cc2807ba), M llama.cpp's conversion/ergo.py and T the hub's modeling_ergo.py
         // (transformers 491b8a2d).

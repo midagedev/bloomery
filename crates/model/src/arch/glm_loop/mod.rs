@@ -5,6 +5,14 @@
 //! a walk damps what the region adds. The first layers are dense, the rest route a sigmoid top-8 of 256 beside one shared
 //! expert.
 //!
-//! The tensor names are `names`.
+//! The tensor names are `names`, the file's keys `hparams`, every tensor's role `roles`, the typed description and the
+//! context bound `spec`, the plan over a machine `place`, the host tier's view of a routed layer `host`, and what the gate
+//! fixture's cut reads as `fixture`.
 
+pub mod fixture;
+pub mod host;
+pub mod hparams;
 pub mod names;
+pub mod place;
+pub mod roles;
+pub mod spec;

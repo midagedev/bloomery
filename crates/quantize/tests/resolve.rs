@@ -238,6 +238,7 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
         "ernie5_5",
         "qwen4exp",
         "ergo",
+        "glm_loop",
     ] {
         let m = Model::read(&set(arch)).unwrap();
         assert_eq!(
@@ -254,9 +255,71 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
             && e.contains("deepseek41")
             && e.contains("ernie5_5")
             && e.contains("qwen4exp")
-            && e.contains("ergo"),
+            && e.contains("ergo")
+            && e.contains("glm_loop"),
         "{e}"
     );
+}
+
+/// A glm_loop set: the latent attention's and the indexer's projections take the file type, the
+/// routers, the correction bias, the index key's norm and the one-row damp gates keep theirs, and
+/// `attn_k_b`, 192 columns, takes Q8_0 under every file type, where a rule that types it in
+/// super-blocks is refused by name and another architecture's is refused as ever. The all-Q3_K
+/// file is the Q4_K_M trunk under one rule. Mutant (red at every file type): the row of
+/// `ARCH_NARROW` out.
+#[test]
+fn a_glm_loop_set_types_its_narrow_key_projection_q8_0() {
+    use GgmlType::*;
+    let m = Model {
+        arch: "glm_loop",
+        n_layer_all: 79,
+        n_expert: 256,
+    };
+    let gate = "loop_gate.0.weight";
+    let tensors: Vec<(&str, &[u64], GgmlType)> = vec![
+        ("token_embd.weight", &[6144, 154_880], BF16),
+        ("output.weight", &[6144, 154_880], BF16),
+        (gate, &[6144, 1], F32),
+        ("blk.6.attn_q_a.weight", &[6144, 2048], BF16),
+        ("blk.6.attn_kv_a_mqa.weight", &[6144, 576], BF16),
+        ("blk.6.attn_k_b.weight", &[192, 512, 64], BF16),
+        ("blk.6.attn_v_b.weight", &[512, 256, 64], BF16),
+        ("blk.6.attn_output.weight", &[16384, 6144], BF16),
+        ("blk.6.indexer.attn_q_b.weight", &[2048, 4096], BF16),
+        ("blk.6.indexer.k_norm.weight", &[128], F32),
+        ("blk.6.ffn_gate_inp.weight", &[6144, 256], F32),
+        ("blk.6.exp_probs_b.bias", &[256], F32),
+        ("blk.6.ffn_gate_exps.weight", &[6144, 2048, 256], BF16),
+        ("blk.6.ffn_down_exps.weight", &[2048, 6144, 256], BF16),
+        ("blk.78.nextn.eh_proj.weight", &[12288, 6144], BF16),
+    ];
+    let got = run(&tensors, "", &m, &opts(Ftype::Q3KM)).unwrap();
+    assert_eq!(
+        got,
+        [
+            Q3_K, Q6_K, F32, Q3_K, Q3_K, Q8_0, Q3_K, Q4_K, Q3_K, F32, F32, F32, Q3_K, Q4_K, Q3_K
+        ]
+    );
+    let rule = r"ffn_(down|gate|up)_exps\.weight$=q3_k";
+    let got = run(&tensors, rule, &m, &opts(Ftype::Q4KM)).unwrap();
+    assert_eq!(
+        got,
+        [
+            Q4_K, Q6_K, F32, Q4_K, Q4_K, Q8_0, Q4_K, Q4_K, Q4_K, F32, F32, F32, Q3_K, Q3_K, Q4_K
+        ]
+    );
+    let narrow = |arch: &'static str, rule: &str| {
+        let m = Model { arch, ..m };
+        run(&tensors[5..6], rule, &m, &opts(Ftype::Q4KM))
+    };
+    assert_eq!(
+        narrow("glm_loop", r"attn_k_b\.weight$=bf16").unwrap(),
+        [BF16]
+    );
+    for (arch, rule) in [("glm_loop", r"\.attn_.*=q4_k"), ("exaone-moe", "")] {
+        let e = narrow(arch, rule).unwrap_err().to_string();
+        assert!(e.contains("attn_k_b.weight: 192 columns"), "{arch}: {e}");
+    }
 }
 
 /// An ergo set under Q8_0 with llama-quantize's rule that keeps the routed stacks

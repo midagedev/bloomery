@@ -184,6 +184,10 @@ struct PlaneSet {
 #[derive(Debug, Clone)]
 struct ConfigEdit {
     layer_count: String,
+    /// The count of next-token layers, for a config whose source stores them under the layer prefix
+    /// after the trunk's own: ids `count..count + nextn` are kept as next-token layers, which neither
+    /// the layer count nor a per-layer array holds.
+    nextn_count: Option<String>,
     widths: Vec<(String, usize)>,
     per_layer: Vec<String>,
     layer_names: Vec<String>,
@@ -441,6 +445,10 @@ fn parse_config(f: &mut Fields, widths: &[Width]) -> Result<ConfigEdit, CutError
     }
     let edit = ConfigEdit {
         layer_count,
+        nextn_count: match c.map.contains_key("nextn_count") {
+            true => Some(c.string("nextn_count")?),
+            false => None,
+        },
         widths: by_width,
         per_layer: c.strings("per_layer")?,
         layer_names: c.strings("layer_names")?,
@@ -1189,26 +1197,39 @@ fn number(n: u64) -> Value {
     Value::from(n)
 }
 
-/// `text`, a source `config.json`, with the cut's edits: the layer count, the widths, each
-/// per-layer array reduced to the kept layers, each list of layer-named strings renumbered.
+/// `text`, a source `config.json`, with the cut's edits: the layer count, the next-token count, the
+/// widths, each per-layer array reduced to the kept trunk layers, each list of layer-named strings renumbered.
 fn edit_config(spec: &Spec, text: &str) -> Result<String, CutError> {
     let mut root: Value =
         serde_json::from_str(text).map_err(|e| CutError::Config(format!("not JSON: {e}")))?;
     let edit = &spec.config;
-    let count = at_path(&mut root, &edit.layer_count)?
-        .as_u64()
-        .ok_or_else(|| CutError::Config(format!("{} is not a whole number", edit.layer_count)))?;
-    if let Some(&last) = spec
-        .layers
-        .last()
-        .filter(|&&l| u64::try_from(l).is_ok_and(|l| l >= count))
-    {
+    let mut whole = |path: &str| {
+        at_path(&mut root, path)?
+            .as_u64()
+            .ok_or_else(|| CutError::Config(format!("{path} is not a whole number")))
+    };
+    let count = whole(&edit.layer_count)?;
+    let nextn = match &edit.nextn_count {
+        Some(path) => whole(path)?,
+        None => 0,
+    };
+    let stored = count.saturating_add(nextn);
+    if let Some(&last) = spec.layers.last().filter(|&&l| to_u64(l) >= stored) {
+        let after = match &edit.nextn_count {
+            Some(path) => format!(" and {path} {nextn} after them"),
+            None => String::new(),
+        };
         return Err(CutError::Config(format!(
-            "{} says {count} layers and the spec keeps layer {last}",
+            "{} says {count} layers{after} and the spec keeps layer {last}",
             edit.layer_count
         )));
     }
-    *at_path(&mut root, &edit.layer_count)? = number(to_u64(spec.layers.len()));
+    // The kept layers of the trunk; `layers` ascends, so the next-token layers are the rest.
+    let trunk = &spec.layers[..spec.layers.partition_point(|&l| to_u64(l) < count)];
+    *at_path(&mut root, &edit.layer_count)? = number(to_u64(trunk.len()));
+    if let Some(path) = &edit.nextn_count {
+        *at_path(&mut root, path)? = number(to_u64(spec.layers.len() - trunk.len()));
+    }
     for (path, w) in &edit.widths {
         *at_path(&mut root, path)? = number(spec.widths[*w].keep);
     }
@@ -1223,7 +1244,7 @@ fn edit_config(spec: &Spec, text: &str) -> Result<String, CutError> {
                 arr.len()
             )));
         }
-        let picked = spec.layers.iter().map(|&l| arr[l].clone()).collect();
+        let picked = trunk.iter().map(|&l| arr[l].clone()).collect();
         *at_path(&mut root, path)? = Value::Array(picked);
     }
     let renumber: BTreeMap<usize, usize> = spec.layers.iter().copied().zip(0..).collect();
@@ -2561,6 +2582,81 @@ pub(crate) mod tests {
             matches!(&e, CutError::Misaligned { name, offset: 15, align: 8, .. } if name == "l2.ids"),
             "{e}"
         );
+    }
+
+    /// The GLM-5.4 spec on a config of the checkpoint's counts and per-layer lists: the trunk's six
+    /// kept layers are the layer count and all a per-layer list holds, a full indexer and a shared one
+    /// in each region, and layer 78, the next-token layer stored after the trunk, is the next-token
+    /// count and layer 6 of the list of unquantized modules. A spec that keeps layer 79, or keeps
+    /// layer 78 with no `nextn_count`, is refused by the counts it passes, and one that keeps no
+    /// next-token layer writes a count of 0.
+    #[test]
+    fn the_glm54_spec_keeps_the_next_token_layer_after_six_of_the_trunk() {
+        let text = include_str!("../../../tools/fixture-cuts/glm54.json");
+        let spec = Spec::parse(text).unwrap();
+        let list = |f: &dyn Fn(usize) -> &'static str| (0..78).map(f).collect::<Vec<_>>();
+        let full = |l: usize| l < 3 || l % 4 == 2;
+        let name = |l: usize, rest: &str| format!("model.language_model.layers.{l}.{rest}");
+        let source = json!({
+            "model_type": "glm_loop",
+            "text_config": {
+                "first_k_dense_replace": 3, "hidden_size": 6144,
+                "indexer_types": list(&|l| if full(l) { "full" } else { "shared" }),
+                "layer_types": list(&|_| "indexed_attention"),
+                "loop_coda_layers": 24, "loop_cycles": 2, "loop_layers": 28,
+                "loop_prelude_layers": 26,
+                "mlp_layer_types": list(&|l| if l < 3 { "dense" } else { "sparse" }),
+                "moe_intermediate_size": 2048, "num_hidden_layers": 78,
+                "num_nextn_predict_layers": 1,
+            },
+            "quantization_config": {"modules_to_not_convert": [
+                "lm_head", name(0, "input_layernorm"), name(4, "mlp.gate"),
+                name(54, "mlp.gate"), name(78, "eh_proj"),
+            ]},
+        });
+        let edit = |spec: &str| edit_config(&Spec::parse(spec).unwrap(), &source.to_string());
+        let have: Value =
+            serde_json::from_str(&edit_config(&spec, &source.to_string()).unwrap()).unwrap();
+        let (f, s) = ("full", "shared");
+        let want = json!({
+            "model_type": "glm_loop",
+            "text_config": {
+                "first_k_dense_replace": 1, "hidden_size": 6144,
+                "indexer_types": [f, s, f, s, f, s],
+                "layer_types": vec!["indexed_attention"; 6],
+                "loop_coda_layers": 2, "loop_cycles": 2, "loop_layers": 2,
+                "loop_prelude_layers": 2,
+                "mlp_layer_types": ["dense", "sparse", "sparse", "sparse", "sparse", "sparse"],
+                "moe_intermediate_size": 256, "num_hidden_layers": 6,
+                "num_nextn_predict_layers": 1,
+            },
+            "quantization_config": {"modules_to_not_convert": [
+                "lm_head", name(0, "input_layernorm"), name(4, "mlp.gate"), name(6, "eh_proj"),
+            ]},
+        });
+        assert_eq!(have, want);
+
+        let with = |from: &str, to: &str| {
+            assert_eq!(text.matches(from).count(), 1, "{from}");
+            text.replace(from, to)
+        };
+        let e = edit(&with("55, 78]", "55, 79]")).unwrap_err().to_string();
+        assert!(
+            e.contains("num_hidden_layers says 78 layers")
+                && e.contains("num_nextn_predict_layers 1 after them")
+                && e.contains("keeps layer 79"),
+            "{e}"
+        );
+        let nextn = "    \"nextn_count\": \"text_config.num_nextn_predict_layers\",\n";
+        let e = edit(&with(nextn, "")).unwrap_err().to_string();
+        assert!(
+            e.contains("says 78 layers and the spec keeps layer 78"),
+            "{e}"
+        );
+        let none = edit(&with("55, 78]", "55]")).unwrap();
+        let none: Value = serde_json::from_str(&none).unwrap();
+        assert_eq!(none["text_config"]["num_nextn_predict_layers"], json!(0));
+        assert_eq!(none["text_config"]["num_hidden_layers"], json!(6));
     }
 
     /// The edited config, the first shard's identity and the copied file: the layer count, the

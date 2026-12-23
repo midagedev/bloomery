@@ -79,8 +79,31 @@ pub struct LoopSpec {
     /// `stored + (passes − 1) · (core_end − core_start)`, each visit its own
     /// cache slot.
     pub passes: u32,
-    /// `loop.gate_rank`: the rank of a core layer's message controllers.
-    pub gate_rank: u32,
+    /// `loop.gate_rank`: the rank of a core layer's message controllers; `None`: the core's layers
+    /// carry none.
+    pub gate_rank: Option<u32>,
+    /// Each pass commits through a scalar gate of its own: with `x` the pass's input row and `h` its
+    /// output, the row after the pass is `x + β·(h − x)`, `β` a sigmoid of one projection of `x`
+    /// RMS-normed without a gain. `false`: a pass's output is the next pass's input as it is.
+    pub damp: bool,
+    /// What a pass after the first attends in a core layer that caches latent rows: the first
+    /// pass's rows of the layer, by the list the first pass read them by, beside the last
+    /// `later_window` rows of its own (the query's among them), one softmax over both, a position in
+    /// both counted twice. Such a pass runs no selector and writes no index key. `None`: every pass
+    /// attends its own rows alone, as the layer's mixer says.
+    pub later_window: Option<u32>,
+}
+
+impl LoopSpec {
+    /// How many times the loop runs stored layer `layer`: `passes` inside the core, once outside it.
+    #[must_use]
+    pub const fn passes_of(self, layer: usize) -> u32 {
+        if layer >= self.core_start as usize && layer < self.core_end as usize {
+            self.passes
+        } else {
+            1
+        }
+    }
 }
 
 /// One run of a trunk layer: the stored layer it runs and, inside a loop's
@@ -147,6 +170,14 @@ impl ModelSpec {
     #[must_use]
     pub fn visits(&self) -> Vec<Visit> {
         visits(self.layers.len(), self.loop_)
+    }
+
+    /// How many times a token runs stored layer `layer` ([`LoopSpec::passes_of`]; once where no
+    /// loop runs): the visits [`ModelSpec::visits`] holds of it, and so the reads a token makes of
+    /// its weights and the picks its router makes.
+    #[must_use]
+    pub fn passes_of(&self, layer: usize) -> u32 {
+        self.loop_.map_or(1, |loop_| loop_.passes_of(layer))
     }
 }
 
@@ -258,6 +289,11 @@ pub enum Arch {
     /// shared expert, all activations the tanh-clamped square ([`Act::ReluSqrClamp`]), on a wide
     /// residual of several streams ([`Residual::Wide`]). Its program is `crates/gpu-mistral5`.
     Mistral5,
+    /// GLM-5.4: latent attention with a query latent and a lightning indexer over a trunk whose
+    /// middle layers run twice, the second pass attending the first's rows beside a window of its
+    /// own ([`LoopSpec::later_window`]) and each pass damped by a scalar gate ([`LoopSpec::damp`]);
+    /// a dense lead, then sigmoid-routed experts beside a shared one. No program runs it yet.
+    GlmLoop,
 }
 
 impl Arch {
@@ -297,6 +333,7 @@ impl Arch {
             Arch::Ergo => "ergo",
             Arch::NemotronDecision => "mistral3",
             Arch::Mistral5 => "mistral5",
+            Arch::GlmLoop => "glm_loop",
         }
     }
 }
@@ -1625,7 +1662,9 @@ mod tests {
             core_start: 6,
             core_end: 18,
             passes: 3,
-            gate_rank: 64,
+            gate_rank: Some(64),
+            damp: false,
+            later_window: None,
         };
         let got = visits(24, Some(loop_));
         assert_eq!(got.len(), 48, "6 + 12*3 + 6 visits");
@@ -1654,6 +1693,7 @@ mod tests {
                 .collect();
             let n = if (6..18).contains(&layer) { 3 } else { 1 };
             assert_eq!(mine, (0..n).collect::<Vec<_>>(), "layer {layer}");
+            assert_eq!(loop_.passes_of(layer as usize), n, "layer {layer}'s count");
         }
         let plain: Vec<Visit> = (0..24).map(|layer| Visit { layer, pass: 0 }).collect();
         assert_eq!(visits(24, None), plain);

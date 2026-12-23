@@ -73,7 +73,22 @@ pub const ARCHS: &[(&str, &str)] = &[
          one-dimensional, which it never quantizes; the rest takes the standard logic, the routed \
          stacks included, which a rule keeps MXFP4 (`ffn_(up|down)_exps\\.weight$=mxfp4`)",
     ),
+    (
+        "glm_loop",
+        "llama.cpp has no word for it, so no branch of `llama-quant.cpp` names it: \
+         `exp_probs_b.bias` and `indexer.k_norm.bias` fail the `weight` ending, every norm the \
+         norm rule, `ffn_gate_inp.weight` the gate rule and the damp gates are one row, which it \
+         never quantizes; the latent attention's projections, the indexer's and \
+         `nextn.eh_proj` are OTHER, the file type's type, and the rest takes the standard logic. \
+         `attn_k_b`, whose rows hold no whole super-block, has a row of [`ARCH_NARROW`]",
+    ),
 ];
+
+/// The tensors of one architecture whose rows hold no whole 256-value super-block, by their name's
+/// ending, and the type they take where neither a rule nor a flag types them. llama-quantize
+/// falls back there to a type of 32-value blocks this port does not write (Q4_0, Q5_0);
+/// Q8_0 is the one such type it does. Every other such tensor is refused by name.
+const ARCH_NARROW: &[(&str, &str, GgmlType)] = &[("glm_loop", ".attn_k_b.weight", GgmlType::Q8_0)];
 
 /// What a set of one architecture keeps as converted: `tensor_allows_quantization`'s rows keyed to an architecture,
 /// each a fragment a tensor's name holds or a tensor's whole name. A set of an architecture no row names takes the
@@ -587,7 +602,13 @@ pub fn resolve(
             None => false,
         };
         if !manual {
-            new_type = type_impl(&mut st, m, o, t, new_type, cat)?;
+            let narrow = ARCH_NARROW
+                .iter()
+                .find(|&&(arch, end, _)| arch == m.arch && t.name.ends_with(end));
+            new_type = match narrow {
+                Some(&(_, _, ty)) => ty,
+                None => type_impl(&mut st, m, o, t, new_type, cat)?,
+            };
         }
         out.push(fallback(t.name, t.dims[0], new_type)?);
     }

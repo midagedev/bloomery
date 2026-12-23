@@ -274,7 +274,9 @@ fn target(text: &Value) -> Result<Target, Error> {
                 core_start: word(lp, "core_start")?,
                 core_end: word(lp, "core_end")?,
                 passes: word(lp, "num_passes")?,
-                gate_rank: word(lp, "gate_rank")?,
+                gate_rank: Some(word(lp, "gate_rank")?),
+                damp: false,
+                later_window: None,
             })
         }
     };

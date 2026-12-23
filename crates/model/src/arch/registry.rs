@@ -18,7 +18,7 @@ use super::draft::Rule;
 use super::{
     Arch, DEEPSEEK4, GEMMA_EMBEDDING, GEMMA_EMBEDDING2, GLM5_NEXT_LLAMA_CPP, INKLING2_LOOP,
     QWEN35_BODY, Read, deepseek41, draft, ergo, ernie55, flint, gemma_embedding, gemma_embedding2,
-    glimmer, glm5next, hy4, inkling2, kimi_k3, lfm3, llama, mimo2, minimaxm3, mistral5,
+    glimmer, glm_loop, glm5next, hy4, inkling2, kimi_k3, lfm3, llama, mimo2, minimaxm3, mistral5,
     mistrallarge4, musespark, nemotron_decision, nemotron_h, nemotron_h_moe, qwen3moe, qwen35moe,
     raon1, solar2,
 };
@@ -557,6 +557,17 @@ pub static ROWS: &[ArchRow] = &[
         coverage: None,
         fixture: None,
     },
+    ArchRow {
+        // GLM-5.4: its fixture is a checkpoint cut (`tools/fixture-cuts/glm54.json`: a full and a
+        // shared indexer layer before, in and after the loop, and the next-token layer), and
+        // `glm_loop::fixture` states what the cut reads as.
+        arch: Some(Arch::GlmLoop),
+        names: &[glm_loop::hparams::ARCH],
+        read: Some(glm_loop::spec::read),
+        draft: None,
+        coverage: None,
+        fixture: Some(Fixture::Cut(CutRow { family: "glm54" })),
+    },
 ];
 
 /// Every profile's cut fixture, in table order.
@@ -765,6 +776,7 @@ mod tests {
             "ernie5_5" => ernie55::spec::read,
             "ergo" => ergo::spec::read,
             "muse-glimmer" => glimmer::spec::read,
+            "glm_loop" => glm_loop::spec::read,
             other => panic!("{other}: no reader is named for it"),
         }
     }
@@ -819,6 +831,7 @@ mod tests {
             Arch::Ergo,
             Arch::MuseGlimmer,
             Arch::Mistral5,
+            Arch::GlmLoop,
         ] {
             let rows = ROWS.iter().filter(|r| r.arch == Some(arch)).count();
             assert_eq!(rows, 1, "{arch:?} is in {rows} rows");
@@ -875,6 +888,8 @@ mod tests {
         // the row's fixture family in tools/fixture-dirs.tsv); the three before it are unchanged.
         // PIN(2026-12-19): "muse-glimmer" joins them with its rules file
         // (tools/fixture-cuts/glimmer-nvfp4.json, family `glimmer-nvfp4` in tools/fixture-dirs.tsv).
+        // PIN(2026-12-24): "glm_loop" joins them with its rules file (tools/fixture-cuts/glm54.json,
+        // family `glm54` in tools/fixture-dirs.tsv); the five before it are unchanged.
         assert_eq!(
             archs_of(false),
             [
@@ -882,7 +897,8 @@ mod tests {
                 "exaone-moe",
                 "ernie5_5",
                 "ergo",
-                "muse-glimmer"
+                "muse-glimmer",
+                "glm_loop"
             ]
         );
     }

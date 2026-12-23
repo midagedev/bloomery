@@ -1,0 +1,55 @@
+{
+  "name": "glm54",
+  "arch": "glm_loop",
+  "source": "zai-org/GLM-5.4",
+  "rev": "e123c583d8cea643b7fec941d9b4b925a4ca4c2b",
+  "expect": {"tensors": 118980, "data_bytes": 780221386756},
+  "layers": [0, 3, 26, 27, 54, 55, 78],
+  "layer_prefix": "model.language_model.layers.",
+  "keep": [
+    "model.language_model.embed_tokens.weight",
+    "model.language_model.norm.weight",
+    "lm_head.weight",
+    "loop_region_gate_1_0.weight",
+    "loop_region_gate_1_0.bias",
+    "loop_region_gate_1_1.weight",
+    "loop_region_gate_1_1.bias"
+  ],
+  "drop": ["model.visual."],
+  "copy": [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "generation_config.json",
+    "chat_template.jinja"
+  ],
+  "widths": {
+    "expert_ff": {"keep": 256, "align": 32}
+  },
+  "planes": [
+    {"base": "mlp.experts.*.gate_proj", "axis": "rows", "width": "expert_ff",
+     "members": {"weight": 1, "weight_scale_inv": 1}},
+    {"base": "mlp.experts.*.up_proj", "axis": "rows", "width": "expert_ff",
+     "members": {"weight": 1, "weight_scale_inv": 1}},
+    {"base": "mlp.experts.*.down_proj", "axis": "cols", "width": "expert_ff",
+     "members": {"weight": 1, "weight_scale_inv": 32}},
+    {"base": "mlp.shared_experts.gate_proj", "axis": "rows", "width": "expert_ff",
+     "members": {"weight": 1, "weight_scale_inv": 1}},
+    {"base": "mlp.shared_experts.up_proj", "axis": "rows", "width": "expert_ff",
+     "members": {"weight": 1, "weight_scale_inv": 1}},
+    {"base": "mlp.shared_experts.down_proj", "axis": "cols", "width": "expert_ff",
+     "members": {"weight": 1, "weight_scale_inv": 32}}
+  ],
+  "config": {
+    "layer_count": "text_config.num_hidden_layers",
+    "nextn_count": "text_config.num_nextn_predict_layers",
+    "widths": {"text_config.moe_intermediate_size": "expert_ff"},
+    "per_layer": ["text_config.indexer_types", "text_config.layer_types", "text_config.mlp_layer_types"],
+    "layer_names": ["quantization_config.modules_to_not_convert"],
+    "set": {
+      "text_config.first_k_dense_replace": 1,
+      "text_config.loop_prelude_layers": 2,
+      "text_config.loop_layers": 2,
+      "text_config.loop_coda_layers": 2
+    }
+  }
+}

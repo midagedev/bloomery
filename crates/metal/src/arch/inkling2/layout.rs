@@ -280,7 +280,9 @@ pub fn mini() -> ModelSpec {
             core_start: 6,
             core_end: 18,
             passes: 3,
-            gate_rank: 64,
+            gate_rank: Some(64),
+            damp: false,
+            later_window: None,
         }),
         chat: ChatSpec {
             pre: "inkling2".to_string(),
