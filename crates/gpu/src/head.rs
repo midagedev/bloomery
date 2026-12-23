@@ -1576,6 +1576,22 @@ impl Head {
         Ok(token)
     }
 
+    /// The tokens of the copy [`Head::copy_tokens`] enqueued last, one a row, once it has arrived; its faults as
+    /// [`Head::copied_token`]'s.
+    pub(crate) fn copied_tokens(&self) -> Result<Vec<u32>, GpuError> {
+        const WHAT: &str = "Head::copied_tokens";
+        let rb = self.copied.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::host::await_done(WHAT, || rb.at.query())?;
+        let [tokens @ .., word, sites] = rb.words.as_slice() else {
+            return Err(GpuError::state(
+                WHAT,
+                "the readback copy holds no fault words",
+            ));
+        };
+        refuse_readback_fault(*word, *sites)?;
+        Ok(tokens.to_vec())
+    }
+
     /// Copy `token_out` into this head's pinned twin asynchronously on the
     /// stream, wait once for the copy event, verify the fault words, and pass
     /// the token slice to `read`.

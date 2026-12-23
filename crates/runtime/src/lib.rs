@@ -39,6 +39,7 @@ pub mod msa;
 pub mod mtp;
 pub mod prompt;
 pub mod qsa;
+pub mod reach;
 mod recall;
 pub mod routedial;
 pub mod savemap;
@@ -328,6 +329,18 @@ pub trait Verify: Target {
     /// `M` positions on until [`Verify::commit`], which must come next. `M` is
     /// 2 to [`Verify::MAX_ROWS`], or the call does not compile.
     fn verify<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], Self::Error>;
+
+    /// [`Verify::verify`] that calls `behind` once the pass is launched and before its ids are read, for work queued behind it
+    /// that needs none of them; `rows` positions are then the target's as after the call. A failure of `behind` is the
+    /// call's error, after the pass's own. The default, a target whose pass has no such moment, never calls it.
+    fn verify_behind<const M: usize>(
+        &mut self,
+        rows: [u32; M],
+        behind: &mut dyn FnMut(&mut Self) -> Result<(), Self::Error>,
+    ) -> Result<[u32; M], Self::Error> {
+        let _ = behind;
+        self.verify(rows)
+    }
 
     /// [`Verify::verify`] of a wide window: `M` rows past [`Verify::MAX_ROWS`],
     /// up to [`Verify::WINDOW_ROWS`], walked as one pass whose row argmax is

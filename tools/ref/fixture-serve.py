@@ -33,7 +33,7 @@ import urllib.request
 from collections import defaultdict
 from pathlib import Path
 
-DECODE = {"conv": (1200, 0.6), "struct": (8192, 0.0), "prose": (1200, 0.6)}
+DECODE = {"conv": (1200, 0.6), "struct": (8192, 0.0), "prose": (1200, 0.6), "ko": (1200, 0.6)}
 # The sampled texts' prompts at temperature 0, where every arm of one build owes the same ids.
 GREEDY = {"conv0": "conv", "prose0": "prose"}
 DECODE |= {k: (DECODE[of][0], 0.0) for k, of in GREEDY.items()}

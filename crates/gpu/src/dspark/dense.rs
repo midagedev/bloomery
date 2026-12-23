@@ -2583,6 +2583,16 @@ impl DraftLayers for DenseLayers {
         true
     }
 
+    /// A ring of the whole context has room for every row until its end. Under the per-row window the ring holds a block's rows
+    /// past the window, so up to that many leave the window of the first of them whole; a ring of the window alone has none to
+    /// spare once it is full.
+    fn takes_ahead(&self, rows: usize) -> bool {
+        match self.features.per_row {
+            None => self.count + rows <= self.cap,
+            Some(_) => rows <= self.features.block,
+        }
+    }
+
     fn mark(&self, gpu: &Gpu, last: Option<LayersMark>) -> Result<Option<LayersMark>, GpuError> {
         let stream = gpu.stream();
         let held: Vec<_> = self.layers.iter().flat_map(|l| [&l.kc, &l.vc]).collect();
@@ -3432,7 +3442,8 @@ mod tests {
     /// down projection over 512, a score over 128 and the softmax over up to 31 keys). The input
     /// buffer starts as 77s, so the output is the embedded rows'. A context of 12 holds a ring of 20:
     /// its block over 12 rows reads all of it, and a 13th row is refused by name. The buffers counted
-    /// are the card bytes. A load of 16-row blocks (Muse Glimmer's draft) runs the same walk with its
+    /// are the card bytes. Before each block eight rows of another context go in and are cut off again.
+    /// A load of 16-row blocks (Muse Glimmer's draft) runs the same walk with its
     /// blocks of 8 widened to 16, so its rows past the Q8_0 kernel's eight columns, the guard and the
     /// ring of 39 are held to the host network as well.
     #[test]
@@ -3742,6 +3753,15 @@ mod tests {
         let mut count = 0;
         for n in [5usize, 8, 8, 5, 8, 7, 8, 2, 8, 3, 8] {
             if let Some(&(_, m, last)) = blocks.iter().find(|b| b.0 == count) {
+                // Eight rows of another context appended and taken back, as a target's rows go in before it is known which
+                // of them are kept: the context before them stands.
+                let first = base + u32::try_from(count).expect("a position");
+                layers
+                    .stage_kv(&gpu, first, NARROW)
+                    .expect("stage the rows");
+                let x = DeviceBuffer::from_host(s, &seeded(NARROW * H, 31)).expect("rows");
+                layers.append_kv(&gpu, &x, NARROW).expect("append the rows");
+                layers.cut(NARROW).expect("take them back");
                 block(&mut layers, count, m, last);
             }
             append(&mut layers, count, n);

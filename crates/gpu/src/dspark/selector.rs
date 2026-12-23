@@ -233,7 +233,12 @@ mod selector_kernels {
     /// a lane) down to its own 16, then warp 0 takes the eight lists' 128
     /// down to the row's: the logits to `unary[ρ · 16 ..]` and the ids to
     /// the lattice row `ρ` (`lat[ρ · ROW_WORDS ..]`), `ρ = blockIdx.x`, both
-    /// highest first.
+    /// highest first. The logits' row `v` is id `map[v]` where `mapped` is 1
+    /// and `v` itself where it is 0; of equal logits the lower row is taken.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(
@@ -246,6 +251,7 @@ mod selector_kernels {
             n_parts <= 256,
             cv.len() >= (m - 1) * n_parts * 16,
             ci.len() >= (m - 1) * n_parts * 16,
+            mapped <= 1,
             lat.len() >= (m - 1) * 272 + 2,
             unary.len() >= (m - 1) * 16
         )
@@ -253,6 +259,8 @@ mod selector_kernels {
     pub fn sel_topk_merge(
         cv: &[f32],
         ci: &[u32],
+        map: &[u32],
+        mapped: u32,
         n_parts: u32,
         m: u32,
         mut lat: DisjointSlice<u32>,
@@ -317,6 +325,18 @@ mod selector_kernels {
                 unary.as_mut_ptr().add(rho * TOP_K),
                 lat.as_mut_ptr().add(rho * ROW_WORDS),
             );
+        }
+        // Lane 0 wrote the row's ids above, so it alone reads them back.
+        if mapped == 1 && tid == 0 {
+            for t in 0..TOP_K {
+                thread::__unroll_config::<0>();
+                // SAFETY: rho < m - 1 and t < 16, inside the lattice row this warp owns.
+                let slot = unsafe { lat.get_unchecked_mut(rho * ROW_WORDS + t) };
+                // A slot no finite logit filled holds u32::MAX, past every map: it stays, and the score faults on it.
+                if let Some(id) = map.get(*slot as usize) {
+                    *slot = *id;
+                }
+            }
         }
     }
 
@@ -532,6 +552,10 @@ pub struct SelectArgs<'a> {
     pub done: &'a mut DeviceBuffer<u32>,
     /// Rows in the block.
     pub m: usize,
+    /// Rows of the logits: the head's ids, or fewer of them.
+    pub ids: usize,
+    /// The id of each of the logits' rows; `None` where row `v` is id `v`.
+    pub map: Option<&'a DeviceBuffer<u32>>,
     /// Where a launch's fault is raised.
     pub fault: FaultSink,
 }
@@ -541,7 +565,6 @@ pub struct SelectArgs<'a> {
 pub struct Selector {
     kernels: SelectorKernels,
     n: usize,
-    parts: usize,
     rows: usize,
     /// The gate, `rows · RANK`, token-major.
     gate: DeviceBuffer<f32>,
@@ -623,7 +646,6 @@ impl Selector {
         Ok(Selector {
             kernels: SelectorKernels::load(ctx)?,
             n,
-            parts,
             rows,
             gate: DeviceBuffer::zeroed(stream, rows * RANK)?,
             cand_v: DeviceBuffer::zeroed(stream, scored * parts * TOP_K)?,
@@ -672,12 +694,29 @@ impl Selector {
             first,
             done,
             m,
+            ids,
+            map,
             fault,
         } = a;
         if !(2..=self.rows).contains(&m) {
             return Err(GpuError::shape(
                 WHAT,
                 format!("a block of {m} rows; the selector holds 2..={}", self.rows),
+            ));
+        }
+        if !(TOP_K..=self.n).contains(&ids) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "logits of {ids} ids; the selector takes {TOP_K}..={}",
+                    self.n
+                ),
+            ));
+        }
+        if let Some(map) = map.filter(|m| m.len() < ids) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("a map of {} words over logits of {ids} rows", map.len()),
             ));
         }
         let s = gpu.stream();
@@ -693,9 +732,9 @@ impl Selector {
             },
         )?;
         let (n, mm, parts) = (
-            launch_u32(WHAT, "n", self.n)?,
+            launch_u32(WHAT, "n", ids)?,
             launch_u32(WHAT, "m", m)?,
-            launch_u32(WHAT, "n_parts", self.parts)?,
+            launch_u32(WHAT, "n_parts", SelectorKernels::parts(ids))?,
         );
         for r0 in (0..m).step_by(PART_ROWS) {
             let prep = self
@@ -724,6 +763,8 @@ impl Selector {
             &prep,
             &self.cand_v,
             &self.cand_i,
+            map.unwrap_or(first),
+            u32::from(map.is_some()),
             parts,
             mm,
             &mut self.lattice,
@@ -803,7 +844,7 @@ mod tests {
     use super::*;
     use crate::DeviceTensor;
     use crate::dspark::HeadSource;
-    use crate::dspark::head::{Head, HeadTail, HeadWeights};
+    use crate::dspark::head::{Head, HeadRows, HeadTail, HeadWeights};
     use crate::{FaultSite, Gpu};
     use runtime::dspark::{DraftVocab, HeadKind};
     use runtime::selector::{Lattice, lane_dot, top_k, walk_p};
@@ -937,11 +978,18 @@ mod tests {
         n: usize,
         m: usize,
         anchor: u32,
+        map: Option<&[u32]>,
     ) -> (Vec<Vec<(u32, f32)>>, Lattice) {
         let cands: Vec<Vec<(u32, f32)>> = (1..m)
             .map(|r| {
                 let row: Vec<f32> = (0..n).map(|v| x[v * m + r]).collect();
-                top_k(&row, TOP_K, r).expect("finite logits")
+                let mut best = top_k(&row, TOP_K, r).expect("finite logits");
+                if let Some(map) = map {
+                    for c in &mut best {
+                        c.0 = map[c.0 as usize];
+                    }
+                }
+                best
             })
             .collect();
         let mut rows = Vec::new();
@@ -1002,50 +1050,67 @@ mod tests {
             );
             let first = DeviceBuffer::from_host(stream, &[anchor]).expect("anchor");
             let mut done = DeviceBuffer::zeroed(stream, 1).expect("ticket");
-            sel.enqueue(
-                &gpu,
-                &tail,
-                SelectArgs {
-                    normed: &nb,
-                    logits: &xb,
-                    first: &first,
-                    done: &mut done,
-                    m,
-                    fault: gpu.unlabelled_sink(),
-                },
-            )
-            .expect("the launches");
-            let words = sel.lattice(stream, m).expect("no fault");
-            let (gate, unary) = (
-                sel.gate(stream, m).expect("gate"),
-                sel.unary(stream, m).expect("unary"),
-            );
-            assert_eq!(
-                done.to_host_vec(stream).expect("ticket"),
-                [0],
-                "{case}: ticket"
-            );
-            let (cands, host) = host_lattice(&t, &x, &gate, n, m, anchor);
-            for (rho, cs) in cands.iter().enumerate() {
-                let row = &words[rho * ROW_WORDS..(rho + 1) * ROW_WORDS];
-                let want_ids: Vec<u32> = cs.iter().map(|c| c.0).collect();
-                assert_eq!(row[..TOP_K], want_ids[..], "{case}: row {} ids", rho + 1);
-                for (i, c) in cs.iter().enumerate() {
+            // Every row, the first of them, and those again as rows of a list that runs backwards through the tables.
+            for (ids, mapped) in [
+                (n, false),
+                ((2 * n / 5).max(TOP_K), false),
+                ((2 * n / 5).max(TOP_K), true),
+            ] {
+                let case = format!("{case}, {ids} rows scored, mapped {mapped}");
+                let map: Option<Vec<u32>> =
+                    mapped.then(|| (0..ids).map(|v| (n - 1 - 2 * v) as u32).collect());
+                let on_card = map
+                    .as_ref()
+                    .map(|v| DeviceBuffer::from_host(stream, v).expect("the map"));
+                sel.enqueue(
+                    &gpu,
+                    &tail,
+                    SelectArgs {
+                        normed: &nb,
+                        logits: &xb,
+                        first: &first,
+                        done: &mut done,
+                        m,
+                        ids,
+                        map: on_card.as_ref(),
+                        fault: gpu.unlabelled_sink(),
+                    },
+                )
+                .expect("the launches");
+                let words = sel.lattice(stream, m).expect("no fault");
+                let (gate, unary) = (
+                    sel.gate(stream, m).expect("gate"),
+                    sel.unary(stream, m).expect("unary"),
+                );
+                assert_eq!(
+                    done.to_host_vec(stream).expect("ticket"),
+                    [0],
+                    "{case}: ticket"
+                );
+                let (cands, host) =
+                    host_lattice(&t, &x[..ids * m], &gate, ids, m, anchor, map.as_deref());
+                for (rho, cs) in cands.iter().enumerate() {
+                    let row = &words[rho * ROW_WORDS..(rho + 1) * ROW_WORDS];
+                    let want_ids: Vec<u32> = cs.iter().map(|c| c.0).collect();
+                    assert_eq!(row[..TOP_K], want_ids[..], "{case}: row {} ids", rho + 1);
+                    for (i, c) in cs.iter().enumerate() {
+                        assert_eq!(
+                            unary[rho * TOP_K + i].to_bits(),
+                            c.1.to_bits(),
+                            "{case}: row {} logit {i}",
+                            rho + 1
+                        );
+                    }
+                    let preds = if rho == 0 { 1 } else { TOP_K };
+                    let want: Vec<u32> =
+                        host.rows[rho].scores.iter().map(|s| s.to_bits()).collect();
                     assert_eq!(
-                        unary[rho * TOP_K + i].to_bits(),
-                        c.1.to_bits(),
-                        "{case}: row {} logit {i}",
+                        row[TOP_K..TOP_K + preds * TOP_K],
+                        want[..],
+                        "{case}: row {} scores",
                         rho + 1
                     );
                 }
-                let preds = if rho == 0 { 1 } else { TOP_K };
-                let want: Vec<u32> = host.rows[rho].scores.iter().map(|s| s.to_bits()).collect();
-                assert_eq!(
-                    row[TOP_K..TOP_K + preds * TOP_K],
-                    want[..],
-                    "{case}: row {} scores",
-                    rho + 1
-                );
             }
         }
     }
@@ -1083,6 +1148,8 @@ mod tests {
                     first: &first,
                     done: &mut done,
                     m,
+                    ids: n,
+                    map: None,
                     fault: gpu.unlabelled_sink(),
                 },
             )
@@ -1160,9 +1227,10 @@ mod tests {
         }
         let mut head = Head::new(&gpu, w, HIDDEN, MAX_ROWS).expect("the head");
         assert_eq!(head.kind(), want);
+        // The draft's own Q8_0 rows: the norm and the projection, no quantizer between them.
         assert_eq!(
             head.launches_of(m),
-            Head::LOGIT_LAUNCHES + launches(m) + (m.div_ceil(PART_ROWS) - 1)
+            2 + launches(m) + (m.div_ceil(PART_ROWS) - 1)
         );
         let x: Vec<f32> = normed(m, 3);
         let xb = DeviceBuffer::from_host(stream, &x).expect("rows");
@@ -1179,13 +1247,86 @@ mod tests {
             .expect("a selector")
             .gate(stream, m)
             .expect("gate");
-        let (_, host) = host_lattice(&t, &logits, &gate, n, m, anchor);
+        let (_, host) = host_lattice(&t, &logits, &gate, n, m, anchor, None);
         let walk = walk_p(&host, 0.0).expect("walk");
         assert_eq!(walk.len(), m - 1);
         assert_eq!((ids[0], p[0].is_nan()), (u32::MAX, true));
         for (r, step) in walk.iter().enumerate() {
             assert_eq!(ids[r + 1], step.id, "row {}", r + 1);
             assert_eq!(p[r + 1].to_bits(), step.p.to_bits(), "row {}", r + 1);
+        }
+    }
+    /// A head over a list scores the whole head's rows of those ids, bit for bit, and its candidates are the list's ids: over
+    /// the first rows, over a list with a word rewritten since its graph was captured, and over the whole vocabulary after.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_listed_head_is_the_whole_heads_rows() {
+        const M: usize = 8;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let n = 3037;
+        let t = Tables::new(n);
+        let w = HeadWeights {
+            norm: DeviceTensor::upload(stream, &[1.0f32; HIDDEN], 1, HIDDEN).expect("norm"),
+            eps: 1e-6,
+            source: HeadSource::Own(Table::new(n, HIDDEN, 44).rows(&gpu)),
+            tail: HeadTail::Selector(t.tail(&gpu)),
+        };
+        let mut head = Head::new(&gpu, w, HIDDEN, M).expect("the head");
+        assert!(head.mapped());
+        let x = DeviceBuffer::from_host(stream, &normed(M, 3)).expect("rows");
+        let first = DeviceBuffer::from_host(stream, &[123u32]).expect("anchor");
+        let mut ids: Vec<u32> = (0..1100u32).map(|v| 2 * v + 1).collect();
+        let mut map = DeviceBuffer::from_host(stream, &ids).expect("the map");
+        let run = |head: &mut Head, rows: HeadRows<'_>| {
+            let g = gpu
+                .capture(|_| {
+                    head.enqueue_logits_of(&gpu, &x, M, rows)?;
+                    head.enqueue_tail_of(&gpu, M, &first, rows)
+                })
+                .expect("the capture");
+            assert_eq!(g.node_count(), head.launches_of(M));
+            g
+        };
+        let whole = run(&mut head, HeadRows::Whole);
+        let listed = run(&mut head, HeadRows::Listed(&map));
+        whole.launch(stream).expect("the whole head");
+        let (want, all) = (
+            head.logits(stream, M).expect("logits"),
+            head.tokens(stream, M).expect("tokens"),
+        );
+        ids[7] = 3000;
+        crate::tensor::fill_u32_async(stream, &mut map, (7, 1), 3000).expect("a word of the map");
+        listed.launch(stream).expect("the list");
+        let got = head.logits(stream, M).expect("logits");
+        for (v, &id) in ids.iter().enumerate() {
+            for c in 0..M {
+                let (g, w) = (got[v * M + c], want[id as usize * M + c]);
+                assert_eq!(g.to_bits(), w.to_bits(), "row {v}, id {id}, column {c}");
+            }
+        }
+        let gate = head
+            .selector()
+            .expect("a selector")
+            .gate(stream, M)
+            .expect("gate");
+        let (_, host) = host_lattice(&t, &got, &gate, ids.len(), M, 123, Some(&ids));
+        let walk: Vec<u32> = walk_p(&host, 0.0)
+            .expect("walk")
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(head.tokens(stream, M).expect("tokens")[1..], walk[..]);
+        whole.launch(stream).expect("the whole head");
+        assert_eq!(
+            head.tokens(stream, M).expect("tokens"),
+            all,
+            "the whole head after its lists"
+        );
+        for words in [TOP_K - 1, n + 1] {
+            let map = DeviceBuffer::from_host(stream, &vec![0u32; words]).expect("a map");
+            let run = head.enqueue_logits_of(&gpu, &x, M, HeadRows::Listed(&map));
+            assert!(run.is_err(), "a map of {words} words");
         }
     }
 }
