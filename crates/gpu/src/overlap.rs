@@ -69,7 +69,8 @@ impl Edge {
 /// dependents start (`CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC`).
 const PROGRAMMATIC: u8 = 1;
 
-/// Every edge of the live template `graph`, its data with it: a query without the data is an error once one edge has any.
+/// Every edge of the live template `graph`, its data with it: a query without the data is an error once one edge has any,
+/// and so is a query for the data of a graph that has none (one launch, or launches that share nothing).
 pub(crate) fn edges(graph: sys::CUgraph) -> Result<Vec<Edge>, GpuError> {
     let mut n = 0usize;
     // SAFETY: with null arrays the call writes the count of the live template's edges alone.
@@ -83,6 +84,9 @@ pub(crate) fn edges(graph: sys::CUgraph) -> Result<Vec<Edge>, GpuError> {
         )
     };
     cu(rc, "cuGraphGetEdges_v2")?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
     let mut from: Vec<sys::CUgraphNode> = vec![ptr::null_mut(); n];
     let mut to: Vec<sys::CUgraphNode> = vec![ptr::null_mut(); n];
     // SAFETY: plain integers, for which all-zero is the ordinary edge.
@@ -454,5 +458,43 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+    /// A graph of one launch has no edge to ask for: it is captured, holds none set up early, and replays the launch.
+    /// Mutant: [`edges`]' return on a count of zero taken out.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_graph_of_one_launch_is_captured_without_an_edge() {
+        const N: usize = 1024;
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        // The identity over 4, in BF16: row r holds 0.25 at column r.
+        let words: Vec<u32> = (0..N * N / 2)
+            .map(|i| match (i / (N / 2), 2 * (i % (N / 2))) {
+                (r, c) if r == c => 0x0000_3e80,
+                (r, c) if r == c + 1 => 0x3e80_0000,
+                _ => 0,
+            })
+            .collect();
+        let w = DeviceTensor::upload(stream, &words, N, N / 2).expect("the weight");
+        let first: Vec<f32> = (0..N).map(|i| 1.0 + (i % 17) as f32 / 16.0).collect();
+        let x = DeviceBuffer::from_host(stream, &first).expect("the values");
+        let mut y = DeviceBuffer::from_host(stream, &first).expect("the output");
+        let graph = Graph::capture(stream, |s| {
+            gpu.q8f32().enqueue_bf16_gemv_mcol(
+                s,
+                Bf16GemvMcolArgs {
+                    w: &w,
+                    x: &x,
+                    m: 1,
+                    out: GemvOut::TokenMajor,
+                    y: &mut y,
+                },
+            )
+        })
+        .expect("the capture");
+        assert_eq!((graph.node_count(), graph.overlapped()), (1, 0));
+        graph.launch(stream).expect("a replay");
+        let want: Vec<f32> = first.iter().map(|v| v / 4.0).collect();
+        assert_eq!(y.to_host_vec(stream).expect("readback"), want);
     }
 }
