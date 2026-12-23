@@ -325,7 +325,9 @@ impl LoopTables {
                 core_start: core.0 as u32,
                 core_end: core.1 as u32,
                 passes: loop_.passes as u32,
-                gate_rank: loop_.gate_rank as u32,
+                gate_rank: Some(loop_.gate_rank as u32),
+                damp: false,
+                later_window: None,
             }),
         );
         let src_first = spec
@@ -591,7 +593,9 @@ fn loop_of(loop_: Loop) -> LoopSpec {
         core_start: loop_.core_start as u32,
         core_end: loop_.core_end as u32,
         passes: loop_.passes as u32,
-        gate_rank: loop_.gate_rank as u32,
+        gate_rank: Some(loop_.gate_rank as u32),
+        damp: false,
+        later_window: None,
     }
 }
 
@@ -864,7 +868,9 @@ mod tests {
                 core_start: 6,
                 core_end: 12,
                 passes: 3,
-                gate_rank: RANK as u32,
+                gate_rank: Some(RANK as u32),
+                damp: false,
+                later_window: None,
             })
         );
         assert_eq!(s.visits().len(), 25);

@@ -276,9 +276,14 @@ pub enum Need {
     /// `1/√hidden`, the normed states summed.
     AttnResMix { block: u32, queries: u32 },
     /// A loop over the trunk's core layers ([`crate::LoopSpec`]): the passes' schedule, the
-    /// per-pass cache slots and the gated message controllers that merge each pass onto the
-    /// previous pass's banked blocks.
+    /// per-pass cache slots and, where the core's layers carry them, the gated message controllers
+    /// that merge each pass onto the previous pass's banked blocks.
     Loop { passes: u32 },
+    /// The scalar gate a pass of the loop commits through ([`crate::LoopSpec::damp`]).
+    LoopDamp,
+    /// A later pass's attention over two banks ([`crate::LoopSpec::later_window`]): the first
+    /// pass's listed rows and the pass's own last `window`, one softmax.
+    LoopBanks { window: u32 },
     /// Each sublayer's output weight-normed at `eps` before it joins the stream, scaled by
     /// `add` (mixer, feed-forward block) when it does.
     Sandwich { eps: f32, add: [f32; 2] },
@@ -705,6 +710,14 @@ impl fmt::Display for Need {
                 f,
                 "a loop of {passes} passes over the core layers, each pass its own cache slots"
             ),
+            Need::LoopDamp => {
+                f.write_str("a scalar gate a loop pass, damping what the pass adds to its input row")
+            }
+            Need::LoopBanks { window } => write!(
+                f,
+                "a later loop pass attending the first pass's listed rows beside its own last \
+                 {window}, one softmax over both"
+            ),
             Need::Sandwich { eps, add } => write!(
                 f,
                 "sandwich norms: each sublayer's output weight-normed at {eps}, then added scaled by {add:?}"
@@ -1099,6 +1112,12 @@ pub fn needs(spec: &ModelSpec) -> Vec<(Need, Option<LayerIdx>)> {
         model(Need::Loop {
             passes: loop_.passes,
         });
+        if loop_.damp {
+            model(Need::LoopDamp);
+        }
+        if let Some(window) = loop_.later_window {
+            model(Need::LoopBanks { window });
+        }
     }
     let delta = spec
         .layers
@@ -1588,6 +1607,35 @@ mod tests {
             extras: Vec::new(),
         });
         s
+    }
+
+    /// A loop asks for its passes, and for the damp gate and the two-bank attention only where it
+    /// has them: a program that runs one looped family is not read as running the other. Mutants:
+    /// either need left out, or asked for by every loop.
+    #[test]
+    fn a_loop_asks_for_the_gate_and_the_banks_it_has() {
+        let of = |damp, later_window| {
+            let mut s = spec(&[]);
+            s.loop_ = Some(crate::LoopSpec {
+                core_start: 0,
+                core_end: 0,
+                passes: 2,
+                gate_rank: None,
+                damp,
+                later_window,
+            });
+            needs(&s)
+                .into_iter()
+                .map(|(need, _)| need)
+                .collect::<Vec<_>>()
+        };
+        let passes = Need::Loop { passes: 2 };
+        assert_eq!(of(false, None), std::slice::from_ref(&passes));
+        assert_eq!(of(true, None), [passes.clone(), Need::LoopDamp]);
+        assert_eq!(
+            of(true, Some(128)),
+            [passes, Need::LoopDamp, Need::LoopBanks { window: 128 }]
+        );
     }
 
     /// The three facts Ergo adds each need a row of their own, spelled by its display: the norm on

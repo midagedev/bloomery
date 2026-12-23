@@ -502,3 +502,134 @@ fn layer_weights_leave_a_card_that_holds_every_expert_whole() {
     assert_eq!(hosted(23, [1.0, 3.0, 2.0]), [1, 1, 1]);
     assert_eq!(hosted(24, [1.0, 3.0, 0.0]), [1, 1, 8]);
 }
+
+/// A trunk of `layers` layers whose layers `core` a loop runs twice, as the weights read it.
+fn twice(layers: usize, core: Range<u32>) -> models::ModelSpec {
+    models::ModelSpec {
+        arch: models::Arch::Inkling2,
+        hidden: 256,
+        vocab: 16,
+        ctx_train: 4096,
+        rms_eps: 1e-6,
+        layers: vec![
+            models::LayerSpec {
+                mixer: models::Mixer::Latent(models::Latent {
+                    heads: 1,
+                    q_lora: 0,
+                    latent: 32,
+                    up: models::LatentUp::Absorbed { qk: 8, v: 8 },
+                    rope: None,
+                    q_head_norm: false,
+                    ssmax: false,
+                    pe: 0,
+                    cache: models::Source::Own(()),
+                    out_gate: models::OutGate::None,
+                    out: models::LatentOut::Plain,
+                    window: None,
+                    sinks: false,
+                    compress: None,
+                    select: None,
+                }),
+                ffn: models::Ffn::Dense {
+                    ff: 0,
+                    act: models::Act::ReluSqr,
+                },
+                residual: models::Residual::Plain,
+                extras: Vec::new(),
+            };
+            layers
+        ],
+        mtp: Vec::new(),
+        hc: None,
+        engram: None,
+        encoder: None,
+        logit_epilogue: None,
+        loop_: Some(models::LoopSpec {
+            core_start: core.start,
+            core_end: core.end,
+            passes: 2,
+            gate_rank: None,
+            damp: false,
+            later_window: None,
+        }),
+        chat: models::ChatSpec {
+            pre: String::new(),
+            template: None,
+            tools: None,
+            reasoning: None,
+        },
+    }
+}
+
+/// The experts a card of twelve expert slots holds, layer by layer, of `model` under `levers`.
+fn held(model: &ModelTensors, levers: &PlanLevers) -> Vec<u64> {
+    let layers = model.layers;
+    let machine = Machine {
+        cards: vec![bytes_card("stage", HEAD + 12 * EXPERT, 0..layers)],
+        ..machine(&[])
+    };
+    plan(model, &machine, 4096, &NoKv, levers)
+        .expect("a plan")
+        .n_l
+}
+
+/// The common spread counts a token's visits: of four layers of which a loop runs the middle two
+/// twice, the twelve slots fall two to a layer read once and four to a layer read twice, where
+/// layers that weigh the same take three each. Weights the levers name stay, and a trunk without a
+/// loop, or with one pass, names none. Mutant: [`visit_weights`] all ones.
+#[test]
+fn a_layer_read_twice_a_token_holds_twice_the_experts() {
+    let model = layered(4);
+    let spec = twice(4, 1..3);
+    let plain = PlanLevers::default();
+    assert_eq!(visit_weights(&spec), Some(vec![1.0, 2.0, 2.0, 1.0]));
+    assert_eq!(held(&model, &plain), [3, 3, 3, 3]);
+    assert_eq!(held(&model, &plain.weighing_visits(&spec)), [2, 4, 4, 2]);
+    let named = PlanLevers {
+        layer_weights: Some(vec![1.0, 1.0, 1.0, 3.0].into()),
+        ..PlanLevers::default()
+    };
+    assert_eq!(
+        named.weighing_visits(&spec).layer_weights,
+        named.layer_weights
+    );
+    let mut once = spec;
+    once.loop_ = once.loop_.map(|l| models::LoopSpec { passes: 1, ..l });
+    assert_eq!(visit_weights(&once), None);
+    once.loop_ = None;
+    assert!(plain.weighing_visits(&once).layer_weights.is_none());
+}
+
+/// On a file whose late layers' stacks are smaller a weight than its early ones', the default ramp
+/// toward the late layers stands in only where no layer weights are named: a loop's weights are the
+/// architecture's and go before it, and a set lever before both. Mutant: the ramp taken over the
+/// layer weights.
+#[test]
+fn named_layer_weights_go_before_the_pyramids_ramp() {
+    let mut model = layered(8);
+    for t in &mut model.tensors {
+        if t.role == Role::RoutedExperts {
+            t.name = t.name.replace("experts", "ffn_gate_exps");
+            if t.layer.is_some_and(|l| l >= 4) {
+                t.ty = GgmlType::Q3_K;
+                t.file_bytes = t.file_bytes / 144 * 110;
+            }
+        }
+    }
+    assert!(super::super::planner::is_pyramid_routed(&model));
+    let ramp = held(&model, &PlanLevers::default());
+    assert!(ramp[0] < ramp[7], "the ramp leans late: {ramp:?}");
+    let core_first = held(
+        &model,
+        &PlanLevers::default().weighing_visits(&twice(8, 0..4)),
+    );
+    assert!(
+        core_first[..4].iter().sum::<u64>() > core_first[4..].iter().sum::<u64>(),
+        "the loop's layers lead: {core_first:?}"
+    );
+    let lever = PlanLevers {
+        nl_weights: Some((0.4, 1.6)),
+        ..PlanLevers::default()
+    };
+    assert_eq!(held(&model, &lever.weighing_visits(&twice(8, 0..4))), ramp);
+}

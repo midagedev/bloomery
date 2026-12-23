@@ -27,7 +27,7 @@ use crate::placement::accepts::{Program, leg_card_format, routed_rule};
 use crate::placement::kernels::{native_fp4_col_bytes, wide_act_bytes};
 use crate::placement::{
     Machine, ModelTensor, ModelTensors, PlacementError, Plan, PlanLevers, Role, Unimplemented,
-    plan_routed_reserving,
+    plan_routed_reserving, visit_weights,
 };
 
 pub use crate::arch::place_hybrid::KvLayout;
@@ -180,16 +180,12 @@ impl Inputs {
 
     /// The expert spread's weights for a mixed load of a looped trunk
     /// ([`PlanLevers::layer_weights`], which the caller that knows its load is mixed sets), `None`
-    /// without a loop: a layer's visits a token, since a card slot of a core layer serves that
-    /// many more picks than one outside it. A layer with an MXFP8 stack weighs nothing: its
+    /// without a loop: a layer's visits a token ([`visit_weights`]), since a card slot of a core
+    /// layer serves that many more picks than one outside it. A layer with an MXFP8 stack weighs nothing: its
     /// experts are the largest, lie past the core, and no residency machine moves their planes.
     #[must_use]
     pub fn loop_weights(&self) -> Option<Arc<[f64]>> {
-        self.spec.loop_.filter(|lp| lp.passes > 1)?;
-        let mut w = vec![0.0f64; self.spec.layers.len()];
-        for v in self.spec.visits() {
-            w[v.layer as usize] += 1.0;
-        }
+        let mut w = visit_weights(&self.spec)?;
         for t in &self.model.tensors {
             if let (Role::RoutedExperts, GgmlType::MXFP8, Some(l)) = (t.role, t.ty, t.layer) {
                 w[l] = 0.0;
@@ -274,7 +270,9 @@ fn banks_of(n_layer: usize, block: usize, lp: Option<Loop>) -> usize {
         core_start: lp.core_start as u32,
         core_end: lp.core_end as u32,
         passes: lp.passes as u32,
-        gate_rank: lp.gate_rank as u32,
+        gate_rank: Some(lp.gate_rank as u32),
+        damp: false,
+        later_window: None,
     });
     let (mut pushed, mut prelude, mut most) = (0usize, 0usize, 0usize);
     for v in visits(n_layer, spec) {
@@ -614,7 +612,9 @@ mod tests {
                 core_start: 2,
                 core_end: 4,
                 passes: 3,
-                gate_rank: 8,
+                gate_rank: Some(8),
+                damp: false,
+                later_window: None,
             })
         );
         let (row, conv) = (2 * 2 * 16 * 2, (2 * 32 + 2 * 64) * 3 * 4);

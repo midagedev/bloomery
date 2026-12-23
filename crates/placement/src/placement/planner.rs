@@ -13,6 +13,8 @@ use super::rule::{
 use super::table::{Plan, Row};
 use super::{CardFormat, Role};
 use bloomery_levers::{KvFloor, KvHost};
+use models::ModelSpec;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Linear per-layer weights applied when `BLOOMERY_NL_WEIGHTS` is unset on a sensitivity-pyramid
@@ -120,7 +122,9 @@ pub struct PlanLevers {
     /// A weight a layer of the model for the expert spread, where the architecture knows its
     /// layers are not used alike (a looped trunk runs its core more than once a token); a layer
     /// of weight 0 keeps its experts off the cards, and every other layer at least one, unless every
-    /// layer has a weight and the card holds all their experts. [`PlanLevers::nl_weights`] goes before it.
+    /// layer has a weight and the card holds all their experts. [`PlanLevers::nl_weights`] goes
+    /// before it, and it before [`PYRAMID_NL_WEIGHTS_DEFAULT`]. [`PlanLevers::weighing_visits`] fills
+    /// it from a description's loop.
     pub layer_weights: Option<Arc<[f64]>>,
 }
 
@@ -178,6 +182,33 @@ impl PlanLevers {
             ..self
         }
     }
+
+    /// `self` with `spec`'s [`visit_weights`] as its layer weights: a layer weighed by the reads a
+    /// token makes of its experts. As it is where the levers name layer weights of their own, or no
+    /// layer runs more than once.
+    #[must_use]
+    pub fn weighing_visits(&self, spec: &ModelSpec) -> Cow<'_, PlanLevers> {
+        match visit_weights(spec) {
+            Some(weights) if self.layer_weights.is_none() => Cow::Owned(PlanLevers {
+                layer_weights: Some(weights.into()),
+                ..self.clone()
+            }),
+            _ => Cow::Borrowed(self),
+        }
+    }
+}
+
+/// A weight a stored layer for the expert spread ([`PlanLevers::layer_weights`]) of a trunk whose
+/// loop runs its core more than once: the layer's passes ([`ModelSpec::passes_of`]), since an expert
+/// on a card serves that many of a token's picks. `None` for a trunk that runs every layer once,
+/// whose layers weigh the same.
+#[must_use]
+pub fn visit_weights(spec: &ModelSpec) -> Option<Vec<f64>> {
+    let passes: Vec<u32> = (0..spec.layers.len()).map(|l| spec.passes_of(l)).collect();
+    passes
+        .iter()
+        .any(|&n| n > 1)
+        .then(|| passes.iter().map(|&n| f64::from(n)).collect())
 }
 
 /// What a load takes for the K/V levers it leaves unset: the floor a plan
@@ -484,9 +515,12 @@ fn plan_rule<'a>(
     check_devices(machine, card_budget)?;
     let mut n_l = vec![0u64; model.layers];
     let none_held = vec![0u64; model.layers];
-    let nl_weights = levers
-        .nl_weights
-        .or_else(|| is_pyramid_routed(model).then_some(PYRAMID_NL_WEIGHTS_DEFAULT));
+    // The pyramid's default stands in for weights nobody named: a set lever and the architecture's
+    // own layer weights each go before it.
+    let nl_weights = levers.nl_weights.or_else(|| {
+        (levers.layer_weights.is_none() && is_pyramid_routed(model))
+            .then_some(PYRAMID_NL_WEIGHTS_DEFAULT)
+    });
     let mut kv_bytes = Vec::with_capacity(machine.cards.len() + machine.tiers.len());
     for (c, card) in machine.cards.iter().enumerate() {
         let (kv_card, shadow, stage_rows) = card_kv(card, kv_counted, (kv_at, ctx_max));
