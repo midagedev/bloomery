@@ -192,6 +192,14 @@ impl Positions {
             && (held == 0 || self.window.is_some_and(|w| to_row - held >= w))
     }
 
+    /// Whether rows appended now can be cut back to the first of them: what [`Positions::takes_back`] asks of that position.
+    #[must_use]
+    pub fn runs_ahead(&self) -> bool {
+        let held = self.skipped.as_ref().map_or(0, |g| g.end as usize);
+        let to = self.committed as usize + 1;
+        held == 0 || self.window.is_some_and(|w| to - held >= w)
+    }
+
     /// Take back the positions from `to` on. Refused for a `to` past the committed position, or one
     /// inside or before the skipped positions, whose rows were never here.
     pub fn cut(&mut self, to: u32) -> Result<(), GpuError> {
@@ -251,11 +259,13 @@ mod tests {
             p.check_block(10).is_err(),
             "the window reads positions 6.. and the gap ends at 10"
         );
+        assert!(!p.runs_ahead(), "one row after the gap is no window");
         p.append(10, 3).expect("three rows after the gap");
         assert!(
             p.check_block(13).is_err(),
             "the window reads from position 9, and 9 was skipped"
         );
+        assert!(p.runs_ahead(), "the fourth row fills the window");
         p.append(13, 1).expect("a fourth row");
         assert_eq!(p.ring_rows(), 4);
         p.check_block(14)

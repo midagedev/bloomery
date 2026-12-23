@@ -112,7 +112,10 @@
 use crate::elem::ElemKernels;
 use crate::mtp::{ArgmaxPArgs, MtpKernels};
 use crate::mxfp4::{NV_BLOCK_VALUES, Nvfp4Kernels, Nvfp4Weight};
-use crate::q8f32::{Bf16GemvMcolArgs, GemvOut, Q8_0GemvMcolArgs};
+use crate::q6k_ids::{Q6kIdsArgs, Q6kIdsKernels};
+use crate::q8f32::{
+    Bf16GemvIdsArgs, Bf16GemvMcolArgs, GemvOut, Mxfp8GemvIdsArgs, Q8_0GemvIdsArgs, Q8_0GemvMcolArgs,
+};
 use crate::token_major::TokenMajor;
 use crate::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError, Q8Act, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -993,9 +996,30 @@ pub struct Head {
     nv: Option<NvProjection>,
     /// A Q4_K matrix's W4A16 projection kernels and BF16 staging buffer (`rows * hidden / 2` words).
     q4k: Option<Q4kProjection>,
+    /// The Q6_K projection of listed rows, for a selector over such a matrix.
+    q6k_ids: Option<Q6kIdsKernels>,
     /// The head's context row, `hidden` values: a recurrent head whose joint
     /// row reads one ([`RnnTail::ANCHOR`]). The owner's append writes it.
     ctx: Option<DeviceBuffer<f32>>,
+}
+
+/// The rows of the matrix a projection reads.
+#[derive(Clone, Copy)]
+pub enum HeadRows<'a> {
+    /// Every row: the head's whole vocabulary.
+    Whole,
+    /// As many as the map's words; row `v` is id `map[v]`. A head with [`Head::mapped`] takes it.
+    Listed(&'a DeviceBuffer<u32>),
+}
+
+impl HeadRows<'_> {
+    /// The rows, of a head of `n` ids.
+    fn count(&self, n: usize) -> usize {
+        match self {
+            HeadRows::Whole => n,
+            HeadRows::Listed(map) => map.len(),
+        }
+    }
 }
 
 impl Head {
@@ -1220,6 +1244,12 @@ impl Head {
             }),
             _ => None,
         };
+        let q6k_ids = match &w.source {
+            HeadSource::Target(t) if sel.is_some() && t.q6k().is_some() => {
+                Some(Q6kIdsKernels::load(gpu.context())?)
+            }
+            _ => None,
+        };
         Ok(Head {
             markov: MarkovKernels::load(gpu.context())?,
             mtp: MtpKernels::load(gpu.context())?,
@@ -1245,6 +1275,7 @@ impl Head {
             rnn,
             nv,
             q4k,
+            q6k_ids,
             ctx,
             w,
         })
@@ -1299,9 +1330,9 @@ impl Head {
     pub fn launches_of(&self, m: usize) -> usize {
         match &self.w.tail {
             HeadTail::Markov(_) => Head::launches(m),
-            HeadTail::Selector(_) if m == 1 => Head::LOGIT_LAUNCHES,
+            HeadTail::Selector(_) if m == 1 => self.logit_launches(),
             HeadTail::Selector(_) => {
-                Head::LOGIT_LAUNCHES + selector::launches(m) + (m.div_ceil(Head::NARROW_ROWS) - 1)
+                self.logit_launches() + selector::launches(m) + (m.div_ceil(Head::NARROW_ROWS) - 1)
             }
             HeadTail::MarkovRnn(t) if t.row == RnnTail::ANCHOR => {
                 self.logit_launches() + rnn::ROW_LAUNCHES * m.saturating_sub(t.start())
@@ -1381,6 +1412,125 @@ impl Head {
             + self.ctx.as_ref().map_or(0, |c| c.num_bytes() as u64)
     }
 
+    /// Whether the head's matrix has a launch that reads its rows through a map ([`HeadRows::Listed`]), for every block this
+    /// head takes: those launches hold eight columns.
+    #[must_use]
+    pub fn mapped(&self) -> bool {
+        self.sel.is_some()
+            && self.rows <= Head::NARROW_ROWS
+            && match &self.w.source {
+                HeadSource::Own(_) => true,
+                HeadSource::Target(t) => match t {
+                    TargetHead::Q6K(_) | TargetHead::Q6KInPlace(_) => self.q6k_ids.is_some(),
+                    TargetHead::Q8_0InPlace { .. }
+                    | TargetHead::Bf16InPlace(_)
+                    | TargetHead::Mxfp8InPlace { .. } => true,
+                    TargetHead::Q4KInPlace(_)
+                    | TargetHead::Nvfp4InPlace { .. }
+                    | TargetHead::Q8_0(_) => false,
+                },
+            }
+    }
+
+    /// The projection of the matrix's rows `map` names, over the normed rows.
+    fn enqueue_listed(
+        &mut self,
+        gpu: &Gpu,
+        m: usize,
+        map: &DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        let (s, rows, fault) = (gpu.stream(), map.len(), gpu.unlabelled_sink());
+        let (x, y) = (&self.normed, &mut self.logits);
+        let (qs, d) = match &self.w.source {
+            HeadSource::Own(q) => (&q.qs, &q.d),
+            HeadSource::Target(TargetHead::Q8_0InPlace { qs, d }) => (&*qs.w, &*d.w),
+            HeadSource::Target(TargetHead::Bf16InPlace(p)) => {
+                return gpu.q8f32().enqueue_bf16_gemv_ids(
+                    s,
+                    Bf16GemvIdsArgs {
+                        w: &p.w,
+                        ids: map,
+                        rows,
+                        x,
+                        m,
+                        y,
+                    },
+                    fault,
+                );
+            }
+            HeadSource::Target(TargetHead::Mxfp8InPlace { qs, e }) => {
+                return gpu.q8f32().enqueue_mxfp8_gemv_ids(
+                    s,
+                    Mxfp8GemvIdsArgs {
+                        qs: &qs.w,
+                        e: &e.w,
+                        ids: map,
+                        rows,
+                        x,
+                        m,
+                        y,
+                    },
+                    fault,
+                );
+            }
+            HeadSource::Target(target) => {
+                let (Some(w), Some(k)) = (target.q6k(), &self.q6k_ids) else {
+                    return Err(GpuError::State {
+                        what: WHAT,
+                        missing: "a projection that reads its rows through a map",
+                    });
+                };
+                let act = &mut self.acts[m - 1];
+                gpu.enqueue_quantize_q8_1(x, act)?;
+                return k.enqueue_gemv_q6k_ids(
+                    s,
+                    Q6kIdsArgs {
+                        w,
+                        act,
+                        map: Some(map),
+                        no_map: map,
+                        rows,
+                        m,
+                        y,
+                        fault,
+                    },
+                );
+            }
+        };
+        gpu.q8f32().enqueue_q8_0_gemv_ids(
+            s,
+            Q8_0GemvIdsArgs {
+                qs,
+                d,
+                ids: map,
+                rows,
+                x,
+                m,
+                y,
+            },
+            fault,
+        )
+    }
+
+    /// The rows' count; refused past the head's, or other than all of them for a tail whose launches take the whole
+    /// vocabulary.
+    fn check_rows(&self, rows: &HeadRows<'_>) -> Result<usize, GpuError> {
+        let n = rows.count(self.n_head);
+        let part = self.sel.is_some() && (selector::TOP_K..=self.n_head).contains(&n);
+        if part || matches!(rows, HeadRows::Whole) {
+            Ok(n)
+        } else {
+            Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a projection of {n} rows of {}; a selector takes {} or more, another head all",
+                    self.n_head,
+                    selector::TOP_K
+                ),
+            ))
+        }
+    }
+
     /// Refuse a row count the head holds no scratch for.
     fn check(&self, m: usize) -> Result<(), GpuError> {
         if (1..=self.rows).contains(&m) {
@@ -1403,7 +1553,21 @@ impl Head {
         x: &DeviceBuffer<f32>,
         m: usize,
     ) -> Result<(), GpuError> {
+        self.enqueue_logits_of(gpu, x, m, HeadRows::Whole)
+    }
+
+    /// [`Head::enqueue_logits`] over `rows` of the matrix: `logits[v · m + c]` for each of them, in their order and each the
+    /// whole projection's bits, and the rest left as they were. Other rows than the whole matrix only for a selector, whose
+    /// launches take them ([`Head::enqueue_tail_of`]).
+    pub fn enqueue_logits_of(
+        &mut self,
+        gpu: &Gpu,
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        rows: HeadRows<'_>,
+    ) -> Result<(), GpuError> {
         self.check(m)?;
+        let ids = self.check_rows(&rows)?;
         let s = gpu.stream();
         gpu.elem().enqueue_rms_norm(
             s,
@@ -1414,6 +1578,9 @@ impl Head {
             m,
             &mut self.normed,
         )?;
+        if let HeadRows::Listed(map) = rows {
+            return self.enqueue_listed(gpu, m, map);
+        }
         match &self.w.source {
             HeadSource::Target(TargetHead::Q8_0InPlace { qs, d }) => {
                 gpu.q8f32().enqueue_q8_0_gemv_wide(
@@ -1515,8 +1682,7 @@ impl Head {
                 let act = &mut self.acts[m - 1];
                 gpu.enqueue_quantize_q8_1(&self.normed, act)?;
                 nv.gemv.enqueue_gemv(s, w, act, &mut nv.stage)?;
-                nv.tm
-                    .enqueue(s, &nv.stage, m, self.n_head, &mut self.logits)
+                nv.tm.enqueue(s, &nv.stage, m, ids, &mut self.logits)
             }
             HeadSource::Target(target) => {
                 let proj = target.q6k().ok_or(GpuError::State {
@@ -1551,6 +1717,22 @@ impl Head {
         m: usize,
         first: &DeviceBuffer<u32>,
     ) -> Result<(), GpuError> {
+        self.enqueue_tail_of(gpu, m, first, HeadRows::Whole)
+    }
+
+    /// [`Head::enqueue_tail`] over the logits of `rows` ([`Head::enqueue_logits_of`]).
+    pub fn enqueue_tail_of(
+        &mut self,
+        gpu: &Gpu,
+        m: usize,
+        first: &DeviceBuffer<u32>,
+        rows: HeadRows<'_>,
+    ) -> Result<(), GpuError> {
+        let ids = self.check_rows(&rows)?;
+        let map = match rows {
+            HeadRows::Listed(map) => Some(map),
+            HeadRows::Whole => None,
+        };
         match (&self.w.tail, self.sel.as_mut()) {
             (HeadTail::Markov(_), _) => self.enqueue_markov(gpu, m, first),
             (HeadTail::MarkovRnn(_), _) => self.enqueue_rnn(gpu, m, first),
@@ -1565,6 +1747,8 @@ impl Head {
                     first,
                     done: &mut self.done,
                     m,
+                    ids,
+                    map,
                     fault: gpu.unlabelled_sink(),
                 },
             ),

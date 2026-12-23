@@ -30,6 +30,7 @@ use bloomery_gpu_gates::GateError;
 use gguf::quant::KVALUES_MXFP4;
 use gguf::{GgmlType, Split};
 use model::arch::dflash2::{self, Hparams, names};
+use model::arch::models::headpick::HeadSet;
 use model::arch::names as arch_names;
 use model::embed::EmbedTable;
 use safetensors::{Dtype, Folder, Safetensors};
@@ -429,13 +430,41 @@ where
             }
         };
         let (left, _) = gpu.mem_info()?;
-        Ok::<_, GateError>((hp, shape, body, free.saturating_sub(left)))
+        let rows = target_file.as_deref().and_then(|t| other_rows(t, &hp));
+        Ok::<_, GateError>((hp, shape, body, free.saturating_sub(left), rows))
     })();
     target_ctx.bind_to_thread().map_err(GpuError::from)?;
-    let (hp, shape, body, taken) = loaded?;
+    let (hp, shape, body, taken, rows) = loaded?;
     let held = body.layers().held(&body.own_held());
-    let spark = CardDspark::new::<B>(body, gpu, target_ctx, card, shape, held, taken)?;
+    let mut spark = CardDspark::new::<B>(body, gpu, target_ctx, card, shape, held, taken)?;
+    if let Some(ids) = rows {
+        spark = spark.with_row_list(&ids)?;
+    }
+    eprintln!(
+        "draft head lists={:?} vocab={}",
+        spark.head_lists(),
+        hp.n_vocab
+    );
     Ok((hp, spark))
+}
+
+/// The shipped list of head rows for text past the vocabulary's first ids, where `target`'s tokenizer is the list's
+/// (`model::arch::qwen35moe::head_list`); a target of another tokenizer has none, and its line says so.
+fn other_rows(target: &Split, hp: &Hparams) -> Option<Arc<[u32]>> {
+    let vocab = u32::try_from(hp.n_vocab).ok()?;
+    match model::arch::qwen35moe::head_list::head_rows_of(None, target, vocab) {
+        Ok(pick) => match pick.rows {
+            HeadSet::List { ids, .. } => Some(ids),
+            HeadSet::Full => {
+                eprintln!("draft head lists: the leading one alone ({})", pick.why);
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("draft head lists: none beside the leading one: {e}");
+            None
+        }
+    }
 }
 
 fn host_embed_from_model<B: ChainBody>(

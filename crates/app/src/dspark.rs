@@ -40,6 +40,7 @@ use cuda_core::CudaContext;
 use model::arch::dspark::DraftHeld;
 use model::placement::workstation::{DeviceId, GRANULE};
 use runtime::dspark::DsparkShape;
+use runtime::reach::Reach;
 use runtime::{Draft, TapNeed, Tapped, TappedPrompt, Target, Verify};
 
 use crate::{Session, SessionError};
@@ -91,6 +92,10 @@ pub struct CardDspark<L: DraftLayers> {
     follows: bool,
     /// Whether its caller takes the draft back with the target ([`CardDspark::with_cuts`]).
     cuts: bool,
+    /// The rows appended behind a launched verify, before it is known which are kept ([`Draft::launched`]).
+    ahead: Option<usize>,
+    /// The lists the head scores in place of its whole vocabulary, and which the context's last ids call for.
+    reach: Reach,
     /// The draft's own device buffers, counted by the load.
     held: DraftHeld,
     /// [`CardDspark::resident_bytes`].
@@ -108,9 +113,10 @@ impl<L: DraftLayers> CardDspark<L> {
     /// verify is a block wider than the layers hold, the target's verify holds
     /// no proposal, or the body's head reads fewer rows of the block than the
     /// proposal's last id sits at ([`DsparkBody::head_rows`]). `body` is built
-    /// from `shape`; the target's taps are set at the first prompt call.
+    /// from `shape`; the target's taps are set at the first prompt call. A head that can score a
+    /// part of its vocabulary gets the leading list ([`Reach::new`]) here.
     pub fn new<B>(
-        body: DsparkBody<L>,
+        mut body: DsparkBody<L>,
         gpu: Gpu,
         target: Arc<CudaContext>,
         card: &'static str,
@@ -132,6 +138,14 @@ impl<L: DraftLayers> CardDspark<L> {
             SessionError::Refused(format!("{WHAT}: the draft's resident bytes pass usize"))
         })?;
         let tap = shape.taps.len() * shape.hidden;
+        let mut reach = Reach::default();
+        if body.takes_lists() {
+            reach = Reach::new(shape.vocab.rows());
+            gpu.context().bind_to_thread().map_err(GpuError::from)?;
+            let added = reach.lists().try_for_each(|ids| body.add_list(&gpu, ids));
+            target.bind_to_thread().map_err(GpuError::from)?;
+            added?;
+        }
         Ok(CardDspark {
             body,
             gpu,
@@ -142,6 +156,8 @@ impl<L: DraftLayers> CardDspark<L> {
             width: tap,
             follows: true,
             cuts: false,
+            ahead: None,
+            reach,
             held,
             resident,
             taken,
@@ -157,14 +173,15 @@ impl<L: DraftLayers> CardDspark<L> {
         self.resident
     }
 
-    /// The buffers the load allocated, counted from the buffers themselves.
+    /// The buffers the load allocated, counted from the buffers themselves; the head's lists' maps, four bytes a row, are not
+    /// in it.
     #[must_use]
     pub fn held(&self) -> &DraftHeld {
         &self.held
     }
 
     /// The bytes the card's free memory lost around the load, graphs and
-    /// kernel modules included. A diagnostic: any other process's allocation
+    /// kernel modules included, the head's lists not. A diagnostic: any other process's allocation
     /// on the card in that window lands in it, so no refusal reads it.
     #[must_use]
     pub fn taken_bytes(&self) -> usize {
@@ -186,9 +203,28 @@ impl<L: DraftLayers> CardDspark<L> {
         self
     }
 
+    /// The draft with `ids` beside the leading list ([`Reach::add`]): the rows its head scores for text the vocabulary's first
+    /// ids lack. No change to a draft whose head takes no such list. Load-time only.
+    pub fn with_row_list(mut self, ids: &[u32]) -> Result<CardDspark<L>, GpuError> {
+        if self.body.takes_lists() && self.reach.add(ids) {
+            let reach = &self.reach;
+            let rows = reach.lists().last().expect("the list just added").to_vec();
+            self.on_card(|gpu, body| body.add_list(gpu, &rows))?;
+        }
+        Ok(self)
+    }
+
+    /// The rows of each list the head can score in place of its whole vocabulary, the leading one first; none for a head that
+    /// always scores it whole.
+    #[must_use]
+    pub fn head_lists(&self) -> Vec<usize> {
+        self.reach.lists().map(<[u32]>::len).collect()
+    }
+
     /// Start the draft over at position 0, for a target that was reset.
     pub fn restart(&mut self) -> Result<(), GpuError> {
         self.reset()?;
+        self.reach.restart();
         self.follows = true;
         Ok(())
     }
@@ -226,6 +262,7 @@ impl<L: DraftLayers> CardDspark<L> {
             Ok(())
         })?;
         self.flush()?;
+        self.reach.took(ids);
         Ok(next)
     }
 
@@ -250,6 +287,7 @@ impl<L: DraftLayers> CardDspark<L> {
     /// deep, from `mark`. `false`, and the draft starts over at its next prompt call, where neither
     /// reaches.
     pub fn go_back(&mut self, mark: Option<&DraftMark>, to: u32) -> Result<bool, GpuError> {
+        self.ahead = None;
         if self.takes_back(to) {
             self.on_card(|_, body| body.cut(to))?;
             return Ok(true);
@@ -343,6 +381,7 @@ impl<L: DraftLayers> CardDspark<L> {
     /// Forget the sequence.
     fn reset(&mut self) -> Result<(), GpuError> {
         self.pending.clear();
+        self.ahead = None;
         self.on_card(|gpu, body| body.reset(gpu))
     }
 
@@ -376,18 +415,17 @@ impl<L: DraftLayers> CardDspark<L> {
         })
     }
 
-    /// The last block's head: its normed input rows (token-major, `hidden`
-    /// each) and its projection's logits (`logits[v · m + c]`) over its `m`
-    /// rows ([`DsparkBody::head_rows`]), and `m`. Blocking; gate use.
-    pub fn head_to_host(&mut self) -> Result<(Vec<f32>, Vec<f32>, usize), GpuError> {
+    /// The last block's head. Blocking; gate use.
+    pub fn head_to_host(&mut self) -> Result<HeadRead, GpuError> {
         self.on_card(|gpu, body| {
             let m = body.head_rows();
             let head = body.head();
-            Ok((
-                head.normed_to_host(gpu.stream(), m)?,
-                head.logits(gpu.stream(), m)?,
-                m,
-            ))
+            Ok(HeadRead {
+                normed: head.normed_to_host(gpu.stream(), m)?,
+                logits: head.logits(gpu.stream(), m)?,
+                ids: body.scored_ids(gpu)?,
+                rows: m,
+            })
         })
     }
 
@@ -399,6 +437,18 @@ impl<L: DraftLayers> CardDspark<L> {
             Some(fault) => Err(GpuError::fault(WHAT, fault)),
         }
     }
+}
+
+/// A block's head on the host ([`CardDspark::head_to_host`]).
+pub struct HeadRead {
+    /// Its normed input rows, token-major, `hidden` each.
+    pub normed: Vec<f32>,
+    /// Its projection's logits, `logits[v * rows + c]`.
+    pub logits: Vec<f32>,
+    /// The id of each `v`.
+    pub ids: Vec<u32>,
+    /// The block rows it ran over ([`DsparkBody::head_rows`]).
+    pub rows: usize,
 }
 
 /// A proposal of up to the target's verify rows less one: the ids of the
@@ -444,29 +494,44 @@ where
         self.propose_with(t, last, out, p)
     }
 
-    /// The kept rows' taps appended, read before the rest is taken back.
+    /// Every row of the launched verify appended behind it, before the host knows which of them are kept: the card then has
+    /// the draft's append to run while the host reads the ids and picks. [`Draft::accept`] cuts the rows not kept. Only where
+    /// the target hands its rows over on this card and the layers can cut that far; else the append waits for `accept`.
+    fn launched(&mut self, t: &mut Session<B>, rows: usize) -> Result<(), SessionError> {
+        self.ahead = None;
+        if self.runs_ahead(rows) && self.append_taps(t, rows)? {
+            self.ahead = Some(rows);
+        }
+        Ok(())
+    }
+
+    /// The kept rows' taps appended, read before the rest is taken back; where the verify's rows were all appended behind it
+    /// ([`Draft::launched`]), the rest cut.
     fn accept(
         &mut self,
         t: &mut Session<B>,
-        _rows: &[u32],
+        rows: &[u32],
         _out: &[u32],
         accepted: usize,
     ) -> Result<(), SessionError> {
-        // A target on this card hands the rows over where they lie; one on another card, through the host.
-        if self.gpu.context().cu_ctx() == self.target.cu_ctx()
-            && let Some(rows) = B::card_taps(t.model_mut(), accepted)?
-        {
-            return Ok(self.on_card(|gpu, body| {
-                let first = body.committed();
-                body.append_card(gpu, first, rows).map(|_| ())
-            })?);
+        self.reach.took(&rows[..accepted.min(rows.len())]);
+        if let Some(rows) = self.ahead.take() {
+            let past = rows.checked_sub(accepted).ok_or_else(|| {
+                SessionError::Refused(format!("{WHAT}: {accepted} rows kept of {rows}"))
+            })?;
+            let to = self.committed() - past as u32;
+            return Ok(self.on_card(|_, body| body.cut(to))?);
+        }
+        if self.append_taps(t, accepted)? {
+            return Ok(());
         }
         let rows = t.taps(accepted)?;
         Ok(self.append(rows)?)
     }
 
     /// The step's one row appended: the tap of `last`'s position.
-    fn stepped(&mut self, t: &mut Session<B>, _last: u32, _next: u32) -> Result<(), SessionError> {
+    fn stepped(&mut self, t: &mut Session<B>, last: u32, _next: u32) -> Result<(), SessionError> {
+        self.reach.took(&[last]);
         let pos = t.pos().checked_sub(1).ok_or_else(|| {
             SessionError::Refused(format!("{WHAT}: a step that left the target at 0"))
         })?;
@@ -487,6 +552,32 @@ where
 }
 
 impl<L: DraftLayers> CardDspark<L> {
+    /// The tapped rows of the target's last pass, its first `rows`, appended where they lie; `false`, and nothing done, for a
+    /// target on another card or one that hands them over through the host.
+    fn append_taps<B: ChainBody>(
+        &mut self,
+        t: &mut Session<B>,
+        rows: usize,
+    ) -> Result<bool, SessionError> {
+        if self.gpu.context().cu_ctx() != self.target.cu_ctx() {
+            return Ok(false);
+        }
+        let Some(taps) = B::card_taps(t.model_mut(), rows)? else {
+            return Ok(false);
+        };
+        self.on_card(|gpu, body| {
+            let first = body.committed();
+            body.append_card(gpu, first, taps).map(|_| ())
+        })?;
+        Ok(true)
+    }
+
+    /// Whether `rows` rows can be appended before it is known which are kept: at least the first is, and the layers take back
+    /// every one after it.
+    fn runs_ahead(&self, rows: usize) -> bool {
+        self.follows && self.pending.is_empty() && self.body.runs_ahead(rows)
+    }
+
     /// [`Draft::propose`] and [`Draft::propose_p`]: the proposal the target's
     /// verify holds, `p` empty for no probabilities.
     fn propose_with<B>(
@@ -515,7 +606,14 @@ impl<L: DraftLayers> CardDspark<L> {
         } else {
             p.get_mut(..width).ok_or_else(|| room(p_len))?
         };
-        Ok(self.on_card(|gpu, body| body.propose_as(gpu, pos, last, width, out, p))?)
+        self.body.set_rows(self.reach.pick());
+        let writes = self.reach.writes();
+        Ok(self.on_card(|gpu, body| {
+            writes
+                .into_iter()
+                .try_for_each(|w| body.write_list(gpu, w))?;
+            body.propose_as(gpu, pos, last, width, out, p)
+        })?)
     }
 }
 

@@ -1,0 +1,15 @@
+# q4gap-incoai: Qwen4-35B-A3B's DFlash 2 draft from incoai's checkpoint instead of RadixArk's (the same 81 tensors and config; both Q8_0, written by one tool), RTX 5090.
+# [derived] the published accepted length is 3.14 against 3.07 ids over eight tasks at T 0.6: +2 % kept ids a round at the same round time, so +1..+2 % tok/s; the four texts are not those tasks.
+kind: noninf
+question: does the sibling checkpoint lose anything on conversation?
+term: DFlash 2 tok/s @ conv.ids, Basalt's settings, incoai over RadixArk, one binary, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 5
+predict: -0.4..3
+margin: 1.5 % — the published accepted length gains 2 %, and a loss under that would be made up on longer texts
+condition: one lease; one binary, the draft file by an env var; the greedy ids of the arms are the same; the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: keep RadixArk's unless the gain is past 1 % on two of the four texts and none loses 1 %
+decide-below: keep RadixArk's
+decide-above: name incoai's file in the docs as the draft to get
+# outcome 2026-12-24, 5 rounds, RadixArk's -> incoai's: conv 496.2 [488.9..499.7] -> 488.8 [485.9..492.0], struct 1,110.3 [1,104.6..1,116.1] -> 1,099.9 [1,096.1..1,106.9], prose 393.0 [390.5..394.6] -> 398.0 [396.5..399.2], Korean 339.0 [338.4..340.1] -> 334.8 [332.6..336.7] tok/s, the ids the same.
+#  One text of four gains and by 1.3 %; conv and Korean lose 1.5 and 1.2 %. RadixArk's stays.

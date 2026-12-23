@@ -16,9 +16,13 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, DeviceCopy};
-use runtime::dspark::{BaseHead, Context, DsparkShape, HeadMatrix, HeadPlace};
+use runtime::dspark::{
+    BaseHead, Context, DraftVocab, DsparkShape, HeadKind, HeadMatrix, HeadPlace,
+};
+use runtime::reach::{Rows, Write};
 
 use crate::q8f32::{GemvOut, Q8_0GemvMcolArgs};
+use crate::tensor::fill_u32_async;
 use crate::{DeviceTensor, Gpu, GpuError, Graph, WindowMut};
 
 pub mod anchor_draft;
@@ -37,7 +41,7 @@ pub mod stage;
 pub mod w4a16;
 
 use fuse::{FuseArgs, FuseKernels};
-use head::{Head, HeadWeights};
+use head::{Head, HeadRows, HeadWeights};
 use ring::Positions;
 use stage::{Inbox, put_f32};
 use w4a16::{Cols, Nv4Rows, Out, W4a16};
@@ -212,6 +216,14 @@ pub trait DraftLayers {
             what: WHAT,
             missing: "a context these layers can cut",
         })
+    }
+
+    /// Whether [`DraftLayers::cut`] takes back all but the first of `rows` rows appended now, and every row a block then reads
+    /// is still its own: the rows lie past the ones a block can read, or in a ring with room for them beside those. The default
+    /// is layers that cannot say so.
+    fn takes_ahead(&self, rows: usize) -> bool {
+        let _ = rows;
+        false
     }
 
     /// Whether the captured graphs replay what the layers would enqueue now.
@@ -464,6 +476,8 @@ struct Graphs {
     /// The block pass of `m` rows at `m - 1`: the layers, the head and its
     /// tail.
     block: Vec<Graph>,
+    /// The same over each of the head's lists ([`DsparkBody::add_list`]).
+    listed: Vec<Vec<Graph>>,
     /// The append of `n` rows at `n - 1`: fc, the hidden norm and the layers'
     /// context append.
     append: Vec<Graph>,
@@ -538,6 +552,9 @@ pub struct DsparkBody<L: DraftLayers> {
     /// plus the widest proposal the load takes. A block of more rows runs
     /// every row through the layers and the head over these alone.
     head_rows: usize,
+    /// The head's lists ([`DsparkBody::add_list`]), and what the next proposals score.
+    lists: Vec<DeviceBuffer<u32>>,
+    rows: Rows,
 }
 
 impl<L: DraftLayers> DsparkBody<L> {
@@ -799,6 +816,7 @@ impl<L: DraftLayers> DsparkBody<L> {
         let mut body = DsparkBody {
             graphs: Graphs {
                 block: Vec::new(),
+                listed: Vec::new(),
                 append: Vec::new(),
             },
             layers,
@@ -815,9 +833,11 @@ impl<L: DraftLayers> DsparkBody<L> {
             feats,
             block_in,
             head_rows,
+            lists: Vec::new(),
+            rows: Rows::Whole,
         };
         for m in 1..=block_rows {
-            let g = gpu.capture(|_| body.enqueue_block(gpu, m))?;
+            let g = gpu.capture(|_| body.enqueue_block(gpu, m, Rows::Whole))?;
             body.counted(&g, body.head.launches_of(m.min(head_rows)))?;
             body.graphs.block.push(g);
         }
@@ -846,13 +866,23 @@ impl<L: DraftLayers> DsparkBody<L> {
 
     /// Enqueue a block of `m` rows: the layers, then over the first
     /// [`DsparkBody::head_rows`] of them the head's norm and projection, and
-    /// its tail (the Markov loop or the selector). Capturable.
-    fn enqueue_block(&mut self, gpu: &Gpu, m: usize) -> Result<(), GpuError> {
+    /// its tail (the Markov loop or the selector), both over `rows` of the head's
+    /// matrix. Capturable.
+    fn enqueue_block(&mut self, gpu: &Gpu, m: usize, rows: Rows) -> Result<(), GpuError> {
         self.layers.enqueue_block(gpu, &mut self.x, m)?;
         let h = m.min(self.head_rows);
-        self.head.enqueue_logits(gpu, &self.x, h)?;
+        let rows = match rows {
+            Rows::Whole => HeadRows::Whole,
+            Rows::List(i) => self.lists.get(i).map(HeadRows::Listed).ok_or_else(|| {
+                GpuError::shape(
+                    WHAT,
+                    format!("list {i} of {} the head has", self.lists.len()),
+                )
+            })?,
+        };
+        self.head.enqueue_logits_of(gpu, &self.x, h, rows)?;
         let first = self.block_in.u32s(0, 1)?;
-        self.head.enqueue_tail(gpu, h, &first)
+        self.head.enqueue_tail_of(gpu, h, &first, rows)
     }
 
     /// Enqueue an append of `n` rows over the staged tapped rows: fc and the
@@ -1131,9 +1161,10 @@ impl<L: DraftLayers> DsparkBody<L> {
                 "the token {last} before a block, past the target's {n_target} ids"
             )));
         }
-        let graph = match submit {
-            Submit::Graph => self.graphs.block.get(m - 1),
-            Submit::Eager => None,
+        let graph = match (submit, self.rows) {
+            (Submit::Graph, Rows::List(i)) => self.graphs.listed.get(i).and_then(|g| g.get(m - 1)),
+            (Submit::Graph, Rows::Whole) => self.graphs.block.get(m - 1),
+            (Submit::Eager, _) => None,
         };
         let s = gpu.stream();
         let host = self.block_in.host_mut()?;
@@ -1159,7 +1190,7 @@ impl<L: DraftLayers> DsparkBody<L> {
                 self.layers.replayable()?;
                 g.launch(s)?;
             }
-            None => self.enqueue_block(gpu, m)?,
+            None => self.enqueue_block(gpu, m, self.rows)?,
         }
         let asked = !p.is_empty();
         let (ids, probs) = if asked {
@@ -1226,6 +1257,12 @@ impl<L: DraftLayers> DsparkBody<L> {
     #[must_use]
     pub fn takes_back(&self, to: u32) -> bool {
         self.layers.cuts() && self.positions.takes_back(to)
+    }
+
+    /// Whether an append of `rows` rows can be taken back to its first row ([`DsparkBody::cut`]).
+    #[must_use]
+    pub fn runs_ahead(&self, rows: usize) -> bool {
+        self.layers.takes_ahead(rows) && rows <= self.capacity && self.positions.runs_ahead()
     }
 
     /// Take back the positions from `to` on ([`DraftLayers::cut`]). Refused by name where
@@ -1382,6 +1419,70 @@ impl<L: DraftLayers> DsparkBody<L> {
             ));
         }
         Ok(self.x.to_host_vec(stream)?[..m * self.hidden].to_vec())
+    }
+
+    /// Whether the head can score a list of its rows ([`DsparkBody::add_list`]): a selector over the target's ids whose matrix
+    /// is read through a map. A list with no map could not take up the ids the context brings and the list lacks.
+    #[must_use]
+    pub fn takes_lists(&self) -> bool {
+        matches!(self.shape.vocab, DraftVocab::Full { .. })
+            && matches!(self.shape.head, HeadKind::Selector { .. })
+            && self.head.mapped()
+    }
+
+    /// Give the head the list `ids` beside its whole vocabulary, one more [`Rows::List`], and capture the block graphs over
+    /// it. Load-time only.
+    pub fn add_list(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<(), GpuError> {
+        let refuse = |detail: String| Err(GpuError::shape(WHAT, detail));
+        if let Some(&id) = ids.iter().find(|&&id| id as usize >= self.head.n_vocab()) {
+            return refuse(format!("a list names id {id} of {}", self.head.n_vocab()));
+        }
+        if !self.takes_lists() {
+            return refuse("a list on a head that scores its whole vocabulary".into());
+        }
+        self.lists.push(DeviceBuffer::from_host(gpu.stream(), ids)?);
+        let at = Rows::List(self.lists.len() - 1);
+        let mut graphs = Vec::with_capacity(self.graphs.block.len());
+        for m in 1..=self.graphs.block.len() {
+            let g = gpu.capture(|_| self.enqueue_block(gpu, m, at))?;
+            self.counted(&g, self.head.launches_of(m.min(self.head_rows)))?;
+            graphs.push(g);
+        }
+        self.graphs.listed.push(graphs);
+        Ok(())
+    }
+
+    /// The ids of the rows the last proposal's head scored, in their order: row `v` of [`Head::logits`] is the `v`-th's.
+    /// Blocking; gate use.
+    pub fn scored_ids(&self, gpu: &Gpu) -> Result<Vec<u32>, GpuError> {
+        match self.rows {
+            Rows::Whole => Ok((0..self.head.n_vocab() as u32).collect()),
+            Rows::List(i) => match self.lists.get(i) {
+                Some(map) => Ok(map.to_host_vec(gpu.stream())?),
+                None => Err(GpuError::shape(
+                    WHAT,
+                    format!("list {i} of {}", self.lists.len()),
+                )),
+            },
+        }
+    }
+
+    /// Row `w.row` of list `w.list` names `w.id` from the next pass on.
+    pub fn write_list(&mut self, gpu: &Gpu, w: Write) -> Result<(), GpuError> {
+        match self.lists.get_mut(w.list) {
+            Some(map) if (w.id as usize) < self.head.n_vocab() => {
+                fill_u32_async(gpu.stream(), map, (w.row, 1), w.id)
+            }
+            _ => Err(GpuError::shape(
+                WHAT,
+                format!("{w:?}, on no list or past the vocabulary"),
+            )),
+        }
+    }
+
+    /// The rows the next proposals' head scores: the whole vocabulary at load.
+    pub fn set_rows(&mut self, rows: Rows) {
+        self.rows = rows;
     }
 
     /// The captured block pass of `m` rows.

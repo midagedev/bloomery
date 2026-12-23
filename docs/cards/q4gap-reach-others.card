@@ -1,0 +1,17 @@
+# q4gap-reach-others: the DFlash 2 draft's head over lists of ids, and its append behind the verify, on Muse Glimmer 1.5 NVFP4 (vocabulary 202,048, a BF16 head), RTX 5090.
+# [derived] the leading list is 0.49 of the vocabulary and a BF16 row is read at the card's bandwidth, so the draft head's time halves; this tokenizer gets no CJK list, and text the first ids lack goes to the whole head as before.
+kind: noninf
+question: does a model with another tokenizer lose anything to the lists or to the early append?
+term: tok/s @ conv.ids, struct.ids, prose.ids, Basalt's settings, both on over off, one binary, RTX 5090 600 W
+unit: %
+rounds: 5
+predict: -0.4..4
+margin: 1.5 % — half of what Qwen4's conversation gains by the two
+condition: one lease; one binary, the two by env vars; greedy text; the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: both stay on for every selector head
+decide-below: read the kept ids a round; keep the lists to tokenizers whose first ids were counted
+decide-above: the same as inside
+# outcome 2026-12-24, 5 rounds, both off -> both on: conv 222.4 -> 213.4, struct 563.4 -> 526.8, prose 176.6 -> 177.9 tok/s: a loss, struct with the same ids (7.75 -> 7.35 ids a round).
+#  One at a time (1 round): the early append leaves every proposal as it was; the lists are the loss. This head (NVFP4 rows) has no launch that reads its rows through a map, so its list had no tail, and struct's 6 distinct ids past the list come 69 times.
+#  Lists are for heads that read a map from here on; the list of first rows alone is out of the code.
+# outcome 2026-12-24, 5 rounds, neither -> the early append alone (what this model runs from here on): conv 220.4 [216.0..222.4] -> 225.5 [225.0..226.3], struct 567.5 [566.2..568.4] -> 569.3 [568.7..569.5] tok/s. Nothing lost.

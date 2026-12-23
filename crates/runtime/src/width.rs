@@ -1937,6 +1937,10 @@ where
         Ok(self.verify(out, (k, walked), pos, at, probe))
     }
 
+    fn launched(&mut self, t: &mut T, rows: usize) -> Result<(), T::Error> {
+        self.draft.launched(t, rows)
+    }
+
     /// The verify of `rows` kept its first `accepted` rows: the cost and the
     /// calibration told of the width that ran, then the draft's own accept.
     fn accept(
