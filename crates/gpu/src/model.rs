@@ -122,6 +122,16 @@ pub trait ChainBody: Sized {
     /// and never inside a capture.
     fn refresh(&mut self, stream: &CudaStream, input: &Self::Input) -> Result<(), GpuError>;
 
+    /// The tapped rows of the last walk's first `rows` positions, on the card, for a block draft of the same card; `None` (the
+    /// default) for a body that hands them over through the host alone.
+    fn card_taps(
+        m: &mut GpuModel<Self>,
+        rows: usize,
+    ) -> Result<Option<crate::draft_taps::CardTaps<'_>>, GpuError> {
+        let _ = (m, rows);
+        Ok(None)
+    }
+
     /// [`ChainBody::decode_input`] and [`ChainBody::refresh`] of a step at
     /// `pos` whose token is not yet known on the host: the step before's
     /// argmax, word 0 of `token` on the card, copied into the step's input

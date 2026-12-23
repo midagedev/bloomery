@@ -46,7 +46,7 @@ pub use registry::{
     HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR, KV_HOST,
     LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
     MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
-    PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
+    OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
     PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT,
     PREFILL_GROUP_MAX, QWEN3_KV, QWEN38_EXPERTS, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN,
     SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
@@ -1353,6 +1353,9 @@ pub(crate) enum Scope<'a> {
     /// How a card adds to its page words ([`word_ops`]), read where the
     /// owner of a card's words opens, below every binary's `main`.
     WordOps,
+    /// Whether captured kernels are set up early ([`overlap`]), read where the
+    /// first graph is captured, below every binary's `main`.
+    Overlap,
     /// Whether the residency machine lends the experts homed on a tier
     /// ([`node_lend`]), read where a placed load builds the machine, below
     /// every binary's `main`.
@@ -1408,6 +1411,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     let nodes = |name: &str| name == TIER_NODES;
     let pump = |name: &str| name == LINK_PUMP;
     let words = |name: &str| name == WORD_OPS;
+    let early = |name: &str| name == OVERLAP;
     let lend = |name: &str| name == NODE_LEND;
     let hook = |name: &str| name == NEED_HOOK;
     let margin = |name: &str| name == CARD_MARGIN;
@@ -1422,6 +1426,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
                     || nodes(row.name)
                     || pump(row.name)
                     || words(row.name)
+                    || early(row.name)
                     || lend(row.name)
                     || hook(row.name)
                     || margin(row.name)
@@ -1443,6 +1448,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
                 true
             }
             (Site::Parsed { .. }, Scope::WordOps) if words(row.name) => true,
+            (Site::Parsed { .. }, Scope::Overlap) if early(row.name) => true,
             (Site::Parsed { .. }, Scope::NodeLend) if lend(row.name) => true,
             (Site::Parsed { .. }, Scope::CardBudget)
                 if row.name == CARD_BUDGET || margin(row.name) =>
@@ -4733,6 +4739,24 @@ fn word_ops_of(levers: &Levers) -> WordOps {
         Some(Value::Word("memop")) => WordOps::Memop,
         Some(Value::Word("kernel")) => WordOps::Kernel,
         v => panic!("{WORD_OPS} holds {v:?}, not auto, memop or kernel"),
+    }
+}
+
+/// `BLOOMERY_OVERLAP` from the process environment ([`OVERLAP`]), parsed as
+/// [`at_main`] parses it, and refused when it is set to a value its kind does
+/// not take and when a retired name is set: whether a captured graph's kernels
+/// are set up while the one before them runs, true when unset. Nothing else.
+pub fn overlap() -> Result<bool, LeverError> {
+    let env = process_env();
+    Ok(overlap_of(&read(&env, Scope::Overlap)?))
+}
+
+/// [`overlap`] of a reading that holds the row.
+fn overlap_of(levers: &Levers) -> bool {
+    match &levers.entry(OVERLAP).value {
+        None => true,
+        Some(Value::Flag(on)) => *on,
+        v => panic!("{OVERLAP} holds {v:?}, not on or off"),
     }
 }
 

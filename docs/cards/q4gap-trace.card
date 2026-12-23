@@ -1,0 +1,16 @@
+# q4gap-trace: one drafted round of two engines on one text, site by site (Qwen4-35B-A3B, DFlash 2). Rounds keep the same ids (7.22 of ours, 7.42 of Basalt 0.10.0 on struct.ids), and a round
+# takes 7.4 ms here against 5.03 ms there. The dense weights are 8 bits in both files and the experts about 4, so the bytes do not tell them apart: the kernels of an 8-row window do.
+# [derived] ours, an 8-row verify: 6.32 ms of wall (q4dec-trace3), of it 1.68 dense products, 1.36 gate.up, 1.01 down, 0.76 mix, 0.39 router, 0.31 head. The draft is the rest, about 0.7 to 1.0.
+# Basalt's own notes give 0.61 ms for its draft, so its window is about 4.4 ms.
+kind: profile
+question: which site of an 8-row window holds the 1.9 ms between the two engines?
+term: wall of the widest target window, struct.ids at temperature 0, Basalt 0.10.0 with its NVFP4 file, node-level trace, RTX 5090 600 W
+unit: ms
+predict: 4.0..4.9
+condition: one lease, nsys, one process at a time on the card; ours is the 0.4.14 archive's server with UD-Q4_K_XL and the same DFlash 2 draft; each engine through its own harness
+decide-in: rank the sites by the difference and take the largest one to a design
+decide-below: read whether its window holds the draft's rows too before comparing sites
+decide-above: the difference is outside the window: compare the draft and the gaps between launches first
+outcome: (2026-12-23) our struct round, one trace, 7,645 us: q8_0_w8a16 1,305 (336 launches), the experts' gate.up on Q4_K 762 and Q5_K 602, their downs 699 and 317, the head's Q6_K 616, the hyper-connection's up 483, down 296
+#  and norm 182, the router 342, the BF16 products 185, the delta attention's recovery 183 and preparation 163; 651 us with no kernel on the card, 234 of them before the verify's first launch and 103 before the merged stream.
+#  No one site holds the difference: the boundaries between short launches do, which q4gap-pdl takes.

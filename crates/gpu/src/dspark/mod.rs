@@ -11,6 +11,7 @@
 //! draft's geometry is [`bloomery_runtime::dspark::DsparkShape`].
 
 use crate::DeviceBufferRaw;
+use crate::draft_taps::CardTaps;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
@@ -985,21 +986,59 @@ impl<L: DraftLayers> DsparkBody<L> {
         taps: &[f32],
         submit: Submit,
     ) -> Result<usize, GpuError> {
-        let n = taps.len() / self.feat;
+        if !taps.len().is_multiple_of(self.feat) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{} values are not rows of {}", taps.len(), self.feat),
+            ));
+        }
+        self.append_from(gpu, first, taps.len() / self.feat, submit, |s, feats| {
+            put_f32(&mut feats.host_mut()?[..taps.len()], taps);
+            feats.upload(s, taps.len())
+        })
+    }
+
+    /// [`DsparkBody::append_as`] of rows that are on this card: the copy waits for the walk that laid them in, on the card.
+    pub fn append_card(
+        &mut self,
+        gpu: &Gpu,
+        first: u32,
+        taps: CardTaps<'_>,
+    ) -> Result<usize, GpuError> {
+        let (n, width) = taps.shape();
+        if width != self.feat {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "tapped rows of {width} values, the draft reads {}",
+                    self.feat
+                ),
+            ));
+        }
+        self.append_from(gpu, first, n, Submit::Graph, |s, feats| {
+            taps.lay(s, feats.dev_mut())
+        })
+    }
+
+    /// An append of `n` rows that `fill` puts at the front of the tapped rows' image.
+    fn append_from(
+        &mut self,
+        gpu: &Gpu,
+        first: u32,
+        n: usize,
+        submit: Submit,
+        fill: impl FnOnce(&CudaStream, &mut Inbox) -> Result<(), GpuError>,
+    ) -> Result<usize, GpuError> {
         // Rows past the window would stand in slots the same call's earlier
         // rows hold.
         let limit = self
             .shape
             .window
             .map_or(self.capacity, |w| w.min(self.capacity));
-        if n == 0 || n * self.feat != taps.len() || n > limit {
+        if n == 0 || n > limit {
             return Err(GpuError::shape(
                 WHAT,
-                format!(
-                    "{} values are not 1..={limit} rows of {}",
-                    taps.len(),
-                    self.feat
-                ),
+                format!("{n} tapped rows are not 1..={limit}"),
             ));
         }
         self.positions.check_append(first, n)?;
@@ -1008,8 +1047,7 @@ impl<L: DraftLayers> DsparkBody<L> {
             Submit::Eager => None,
         };
         let s = gpu.stream();
-        put_f32(&mut self.feats.host_mut()?[..n * self.feat], taps);
-        self.feats.upload(s, n * self.feat)?;
+        fill(s, &mut self.feats)?;
         self.layers.stage_kv(gpu, first, n)?;
         match graph {
             Some(g) => {

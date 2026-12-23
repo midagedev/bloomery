@@ -2180,6 +2180,9 @@ fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
 /// tensor core's: `[ra·c(2t), ra·c(2t + 1), rb·c(2t), rb·c(2t + 1)]` of its columns' eight.
 /// `LOOK` steps' loads are issued before the first of their products, so the warp waits for
 /// memory once `LOOK` steps; the products' order, and so the sums' bits, do not depend on it.
+/// With `WAITS` the lane waits for the grids its own depends on between the first steps' weights
+/// and their activations: a launch that starts while the one before it still runs has its weights
+/// on the way when the activations are there.
 ///
 /// # Safety
 /// Every lane of the warp calls it with its own `(ra, rb)`, `(c0, c1)` and `t`: `ra`, `rb` rows
@@ -2191,7 +2194,7 @@ fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
+pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize, const WAITS: bool>(
     (qv, d, xv): (&[U32x4], &[u16], &[U32x4]),
     (ra, rb): (usize, usize),
     (c0, c1): (usize, usize),
@@ -2225,6 +2228,15 @@ pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
                     vb[j][h] = qv.get_unchecked(2 * ib + h).0;
                 }
             }
+        }
+        if WAITS && s == s0 {
+            // The loads above are of weights, which no launch writes.
+            crate::cores::wait_for_last();
+        }
+        for j in 0..LOOK {
+            thread::__unroll_config::<0>();
+            let sj = s + j * ds;
+            let b = 4 * (if sj < end { sj } else { s }) + t;
             for h in 0..4 {
                 thread::__unroll_config::<0>();
                 // SAFETY: c0, c1 are columns of xv and 4*b + h < 4*n_blk = col_vecs.
@@ -2278,6 +2290,121 @@ pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
         s += LOOK * ds;
     }
     (acc0, acc1)
+}
+
+/// A warp's weights of the first `LOOK` steps of [`w8a16_walk`], in registers: a kernel launched while the grid it depends on
+/// still runs asks for them before it waits.
+pub(crate) struct Held<const LOOK: usize> {
+    da: [u16; LOOK],
+    db: [u16; LOOK],
+    va: [[[u32; 4]; 2]; LOOK],
+    vb: [[[u32; 4]; 2]; LOOK],
+}
+
+/// Issues the loads of [`Held`]: [`w8a16_walk`]'s arguments of the same names.
+///
+/// # Safety
+/// As [`w8a16_walk`].
+#[inline(always)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes"
+)]
+pub(crate) unsafe fn w8a16_hold<const LOOK: usize>(
+    (qv, d): (&[U32x4], &[u16]),
+    (ra, rb): (usize, usize),
+    (n_blk, t): (usize, usize),
+    (s0, end, ds): (usize, usize, usize),
+) -> Held<LOOK> {
+    let mut h = Held {
+        da: [0; LOOK],
+        db: [0; LOOK],
+        va: [[[0; 4]; 2]; LOOK],
+        vb: [[[0; 4]; 2]; LOOK],
+    };
+    for j in 0..LOOK {
+        thread::__unroll_config::<0>();
+        let sj = s0 + j * ds;
+        let b = 4 * (if sj < end { sj } else { s0 }) + t;
+        let (ia, ib) = (ra * n_blk + b, rb * n_blk + b);
+        // SAFETY: ra, rb are rows of the planes and b < n_blk (this fn's contract).
+        unsafe {
+            h.da[j] = *d.get_unchecked(ia);
+            h.db[j] = *d.get_unchecked(ib);
+        }
+        for k in 0..2 {
+            thread::__unroll_config::<0>();
+            // SAFETY: 2*ia + k, 2*ib + k < 2 * rows * n_blk vectors of codes.
+            unsafe {
+                h.va[j][k] = qv.get_unchecked(2 * ia + k).0;
+                h.vb[j][k] = qv.get_unchecked(2 * ib + k).0;
+            }
+        }
+    }
+    h
+}
+
+/// [`w8a16_walk`]'s products over held weights: the row's steps are the `LOOK` held ones at most.
+///
+/// # Safety
+/// As [`w8a16_walk`], `h` this lane's [`w8a16_hold`] over the same steps, `end <= s0 + LOOK * ds`.
+#[inline(always)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes"
+)]
+pub(crate) unsafe fn w8a16_held<const LOOK: usize>(
+    h: &Held<LOOK>,
+    xv: &[U32x4],
+    c0: usize,
+    (n_blk, t): (usize, usize),
+    (s0, end, ds): (usize, usize, usize),
+) -> [f32; 4] {
+    let mut acc = [0.0f32; 4];
+    let mut x0 = [[[0u32; 4]; 4]; LOOK];
+    for j in 0..LOOK {
+        thread::__unroll_config::<0>();
+        let sj = s0 + j * ds;
+        let b = 4 * (if sj < end { sj } else { s0 }) + t;
+        for k in 0..4 {
+            thread::__unroll_config::<0>();
+            // SAFETY: c0 is a column of xv and 4*b + k < 4*n_blk.
+            x0[j][k] = unsafe { xv.get_unchecked(c0 * 4 * n_blk + 4 * b + k).0 };
+        }
+    }
+    for j in 0..LOOK {
+        thread::__unroll_config::<0>();
+        if j == 0 || s0 + j * ds < end {
+            let (da, db) = (half_bits_to_f32(h.da[j]), half_bits_to_f32(h.db[j]));
+            let sa = cvt_bf16x2_f32(da, da);
+            let sb = cvt_bf16x2_f32(db, db);
+            macro_rules! prod {
+                ($h:literal, $j:literal) => {{
+                    const LO_W: usize = $j / 2;
+                    const HI_W: usize = 2 + $j / 2;
+                    const H: u32 = $j % 2;
+                    let a = [
+                        q8_pair_bf16(h.va[j][$h][LO_W], H, sa),
+                        q8_pair_bf16(h.vb[j][$h][LO_W], H, sb),
+                        q8_pair_bf16(h.va[j][$h][HI_W], H, sa),
+                        q8_pair_bf16(h.vb[j][$h][HI_W], H, sb),
+                    ];
+                    let x = [x0[j][2 * $h][$j], x0[j][2 * $h + 1][$j]];
+                    // SAFETY: every lane of the warp executes this MMA with its matched fragments.
+                    acc = unsafe { mma_m16n8k16_f32_bf16(acc, a, x) };
+                }};
+            }
+            prod!(0, 0);
+            prod!(0, 1);
+            prod!(0, 2);
+            prod!(0, 3);
+            prod!(1, 0);
+            prod!(1, 1);
+            prod!(1, 2);
+            prod!(1, 3);
+        }
+    }
+    acc
 }
 
 #[cuda_module]
@@ -2888,6 +3015,7 @@ mod q8f32_kernels {
         const W8_PART: usize = 8 * 2 * 32 * 4;
         static mut PART: SharedArray<f32, W8_PART> = SharedArray::UNINIT;
 
+        crate::cores::next_may_start();
         // SAFETY: PART is this block's own shared array of W8_PART floats.
         let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
         // SAFETY: u32 and f32 have identical size and alignment and every bit pattern is a u32.
@@ -2911,9 +3039,9 @@ mod q8f32_kernels {
         let (acc0, acc1) = unsafe {
             let (planes, at) = ((qv, d, xv), (n_blk, t));
             if tiles > 1 {
-                w8a16_walk::<true, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+                w8a16_walk::<true, 2, true>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
             } else {
-                w8a16_walk::<false, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+                w8a16_walk::<false, 2, true>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
             }
         };
         // SAFETY: PART holds W8_PART = 2048 floats; warp w, tile nt, lane and value index a
@@ -3159,6 +3287,7 @@ mod q8f32_kernels {
         fault: FaultSink,
         mut y: DisjointSlice<f32>,
     ) {
+        crate::cores::next_may_start();
         let tid = thread::threadIdx_x() as usize;
         let row = thread::blockIdx_x() as usize * 4 + (tid >> 5);
         if row >= n_rows as usize {
@@ -3172,6 +3301,8 @@ mod q8f32_kernels {
         // SAFETY: x.len() >= m * k by launch contract.
         let xs = unsafe { x.get_unchecked(0..m * k) };
         let Some(xq) = as_vectors::<F32x4>(xs) else {
+            // What the grid before still reads may lie where the NaN goes.
+            crate::cores::wait_for_last();
             if lane == 0 {
                 fault.raise(VEC_VIEW_FAULT);
                 let nan = [f32::NAN; 8];
@@ -3188,6 +3319,10 @@ mod q8f32_kernels {
         while s < steps {
             // SAFETY: row < n_rows, s < steps, w is 16-byte aligned and w_row + s*128 is 4-word aligned.
             let ww = unsafe { (*w.as_ptr().add(w_row + s * 128).cast::<U32x4>()).0 };
+            if s == 0 {
+                // The load above is of the weight, which no launch writes.
+                crate::cores::wait_for_last();
+            }
             let xb = s * 64 + 2 * lane;
             let (v0, v1, v2, v3) = (
                 bf16_lo(ww[0]),

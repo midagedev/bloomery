@@ -72,6 +72,7 @@ pub const TIER_NODES: &str = "BLOOMERY_TIER_NODES";
 pub const TP_NODES: &str = "BLOOMERY_TP_NODES";
 pub const LINK_PUMP: &str = "BLOOMERY_LINK_PUMP";
 pub const WORD_OPS: &str = "BLOOMERY_WORD_OPS";
+pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
 pub const SCREEN: &str = "BLOOMERY_SCREEN";
 pub const SCHEMAJUMP: &str = "BLOOMERY_SCHEMAJUMP";
 pub const PREPARE_Q8: &str = "BLOOMERY_PREPARE_Q8";
@@ -793,6 +794,21 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               it runs, and any other answer refused by name. The two words give the same bits; \
               a go or a wait is one graph node more on `kernel`. `memop` and `kernel` are the \
               same-binary arms. Read where the host tier's boundary and each tier card open.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: OVERLAP,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Is("on"),
+        doc: "Whether a captured graph's kernels that ask for their weights before they wait are set up while the \
+              kernel before them runs (`crates/gpu/src/overlap.rs` names them): `on` makes the edge into one \
+              programmatic where it is its only edge and comes from a kernel, on a build for sm_90 or later; `off` \
+              keeps the edges as captured, the same-binary arm. Both write the same bits. Read once, where the first \
+              graph is captured.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

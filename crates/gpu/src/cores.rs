@@ -126,6 +126,31 @@ pub fn global_addr<T>(p: *const T) -> u64 {
     g
 }
 
+/// Let the grids that depend on this one start (`crate::overlap`): a kernel that loads weights before it waits calls it
+/// first of all, so a dependent of the same kind is set up while it runs. Nothing on a target below sm_90, or where no
+/// dependent stands behind a programmatic edge.
+#[inline(always)]
+pub(crate) fn next_may_start() {
+    // SAFETY: a dependent that starts now waits for this grid's end before it reads what this grid writes: only an
+    // entry that waits is launched behind a programmatic edge (`crate::overlap`).
+    #[cfg(bloomery_grid_wait)]
+    unsafe {
+        cuda_device::grid::dependency::trigger_dependents()
+    };
+}
+
+/// Hold this thread until the grids this one depends on have ended and their writes are there. An entry that calls it is
+/// launched early (`crate::overlap`), so the call stands before the first read of anything a launch writes and before
+/// the first write, on every path that has one; ahead of it stand loads of weights alone.
+#[inline(always)]
+pub(crate) fn wait_for_last() {
+    // SAFETY: the instruction waits and orders memory; it has no operand and no effect behind an ordinary edge.
+    #[cfg(bloomery_grid_wait)]
+    unsafe {
+        cuda_device::grid::dependency::wait()
+    };
+}
+
 /// Ask L2 for the 128-byte lines that hold the `bytes` bytes of `w` from byte
 /// `byte0` on, one line per lane per pass of the warp. A gemv warp walks its
 /// row with few loads in flight per lane; issuing the row's lines first lets

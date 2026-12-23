@@ -15,7 +15,7 @@
 use crate::DeviceBufferRaw;
 use crate::GpuError;
 use crate::model::fit::FIT_RESERVE;
-use crate::tensor::{Pitched, Window, WindowMut, dtoh_2d, host_filled};
+use crate::tensor::{Pitched, Window, WindowMut, dtod_2d, dtoh_2d, host_filled};
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
 use model::arch::dflash2::FeatureTap;
 use std::sync::Arc;
@@ -96,7 +96,64 @@ impl Drop for DraftTaps {
     }
 }
 
+/// The last walk's first rows, still on the card: a draft on the same card takes them with [`CardTaps::lay`] and no host copy.
+pub struct CardTaps<'a> {
+    taps: &'a mut DraftTaps,
+    stream: &'a CudaStream,
+    rows: usize,
+}
+
+impl CardTaps<'_> {
+    /// The rows, and the floats of one.
+    #[must_use]
+    pub fn shape(&self) -> (usize, usize) {
+        (self.rows, self.taps.width())
+    }
+
+    /// Enqueue on `to`, behind the walk that laid the rows in, their copy to the front of `dst`, one row of every tap a
+    /// position ([`DraftTaps::read_into`]'s layout). The walk's stream waits for the copy before its next work, so the next
+    /// walk may lay its rows over these.
+    pub fn lay(self, to: &CudaStream, dst: &mut DeviceBuffer<u32>) -> Result<(), GpuError> {
+        let CardTaps { taps, stream, rows } = self;
+        let word = size_of::<f32>();
+        let (row, width) = (taps.hidden * word, taps.width() * word);
+        taps.copied.record(stream)?;
+        to.wait(&taps.copied)?;
+        let shape = Pitched {
+            width: row,
+            rows,
+            dev_pitch: row,
+            host_pitch: width,
+        };
+        for slot in 0..taps.layers.len() {
+            dtod_2d(
+                to,
+                (&taps.buf, taps.offset(slot, 0)),
+                (&mut *dst, slot * row),
+                shape,
+            )?;
+        }
+        taps.copied.record(to)?;
+        stream.wait(&taps.copied)?;
+        Ok(())
+    }
+}
+
 impl DraftTaps {
+    /// The first `rows` rows of the last walk on `stream`, for [`CardTaps::lay`]. Refused as [`DraftTaps::read_into`].
+    pub fn on_card<'a>(
+        &'a mut self,
+        stream: &'a CudaStream,
+        rows: usize,
+    ) -> Result<CardTaps<'a>, GpuError> {
+        self.check_rows(0, rows)?;
+        Ok(CardTaps {
+            taps: self,
+            stream,
+            rows,
+        })
+    }
+
     /// The buffer for taps at `layers` (strictly rising, each below
     /// `n_layer`) of a body of `hidden` values a row and walks of up to
     /// `rows_cap` rows, against `free` device bytes with [`FIT_RESERVE`]
@@ -444,6 +501,67 @@ mod tests {
         );
         assert!(
             taps.read_into(&stream, 2, rows_cap).is_err(),
+            "rows past the walk's are refused by name"
+        );
+    }
+
+    /// Rows laid out on the card are the rows a host read returns, bit for bit, and each side's stream waits for the
+    /// other's: the walk's stream still has the rows' copies to run when the draft's asks for them, and the next walk
+    /// lays its own over them at once. The rows past the asked ones keep what they held. Mutants: `to.wait` left out
+    /// (zeros or the walk before), `stream.wait` left out (the walk after).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_rows_laid_on_the_card_are_the_rows_read_through_the_host() {
+        let (ctx, walk) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let draft = ctx.new_stream().expect("the draft's stream");
+        let (hidden, rows_cap, layers) = (1 << 20, 4, [0, 2]);
+        let mut taps = DraftTaps::new(&walk, &layers, 3, (hidden, rows_cap), usize::MAX / 2)
+            .expect("the taps");
+        let rows_of = |round: usize, slot: usize| -> DeviceBuffer<f32> {
+            let x: Vec<f32> = (0..rows_cap * hidden)
+                .map(|i| ((round * 10 + slot + 1) * 100_000 + i % 9973) as f32)
+                .collect();
+            DeviceBuffer::from_host(&walk, &x).expect("a walk's rows")
+        };
+        let rounds: Vec<[DeviceBuffer<f32>; 2]> =
+            (0..6).map(|r| [rows_of(r, 0), rows_of(r, 1)]).collect();
+        let width = taps.width();
+        let n = 3;
+        let mut dst: Vec<DeviceBuffer<u32>> = (0..rounds.len())
+            .map(|_| DeviceBuffer::from_host(&draft, &vec![7u32; rows_cap * width]).expect("dst"))
+            .collect();
+        walk.synchronize().expect("the walks' rows");
+        draft.synchronize().expect("the draft's rows");
+        for (r, dst) in rounds.iter().zip(&mut dst) {
+            for _ in 0..8 {
+                for (slot, x) in r.iter().enumerate() {
+                    taps.enter(&walk, slot, x, rows_cap).expect("the copy in");
+                }
+            }
+            taps.plan(rows_cap);
+            let rows = taps.on_card(&walk, n).expect("the walk's rows");
+            assert_eq!(rows.shape(), (n, width));
+            rows.lay(&draft, dst).expect("the copy on the card");
+        }
+        for (r, (x, dst)) in rounds.iter().zip(&dst).enumerate() {
+            for (slot, x) in x.iter().enumerate() {
+                taps.enter(&walk, slot, x, rows_cap).expect("the copy in");
+            }
+            let want = taps.read_into(&walk, 0, n).expect("the host read");
+            let got = dst.to_host_vec(&draft).expect("readback");
+            let off = want
+                .iter()
+                .zip(&got)
+                .filter(|(w, g)| w.to_bits() != **g)
+                .count();
+            assert_eq!(off, 0, "round {r}: {off} values part from the host read");
+            assert!(
+                got[n * width..].iter().all(|v| *v == 7),
+                "past the asked rows"
+            );
+        }
+        assert!(
+            taps.on_card(&walk, rows_cap + 1).is_err(),
             "rows past the walk's are refused by name"
         );
     }
