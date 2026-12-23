@@ -11,3 +11,5 @@ condition: one lease a model; one binary, the edges by the lever; greedy text; t
 decide-in: the rule stays on for every model
 decide-below: name the entry that costs it and take it off the table, or keep the rule to the models that gain
 decide-above: read which edge paid and look for it in the other models
+# outcome 2026-12-24, Muse Glimmer 1.5 NVFP4 with its DFlash 2 assistant, 3 rounds, off -> on: conv 221.2 [216.7..223.9] -> 222.0 [220.7..223.8], struct 562.1 -> 561.8, prose 175.3 [172.9..177.3] -> 175.6 tok/s,
+#  a 4,096-token prompt 5,711 -> 5,729 tok/s. Nothing lost.
