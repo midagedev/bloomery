@@ -1,0 +1,19 @@
+# q4gap-pdl: the hyper-connection's down and up launched while the grid before them still runs, their weights asked for before they wait (Qwen4-35B-A3B, DFlash 2 verify, RTX 5090).
+# The 0.3.19 probe closed this for gemvs whose 4,096 blocks fill the card (pdlprobe: -0.39 %); its chain measured 1.12 us a boundary back for a grid that reads weights first. These two launch 80 and
+# 128 blocks on 170 SMs, so they start on idle SMs. [derived] 81 sites x 2 edges x 1.1 us = 180 us of a 7.4 ms struct round (2.4 %), of a 5.6 ms conv round 3.2 %; Basalt's four launches of a site
+# move its finish line 6.5 us against our 12.4 (q4gap-trace), so the ceiling is 480 us.
+kind: ab
+question: does weight-first overlap pay on launches that leave SMs idle?
+term: DFlash 2 tok/s @ conv.ids, Basalt's settings, programmatic edges into hc_narrow_down_4 and hc_narrow_up_mix_4 over the same binary with its edges as captured, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 5
+predict: 2..6
+condition: a third arm adds the draft's tapped rows copied on the card (Q4GAP_TAPS); one lease; one binary, the edges by an env var; the greedy ids of the arms are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: carry it to the router, the small dense products and the norm, then to a PR with its own order audit
+decide-below: trace one round: whether the two start early and what they wait for
+decide-above: the same, and put the wide launches' tails under it too
+# outcome (2026-12-23, 5 rounds, median of 10, ids identical in every arm) overlap alone conv +3.0 %, struct +2.3 %, prose +3.4 %; with the tapped rows copied on the card +4.1, +3.1, +4.3 %. Inside the band.
+#  | arm | conv | struct | prose |
+#  | asis | 462.1 [455.4..468.3] | 1047.2 [1044.5..1053.1] | 367.2 [360.0..370.0] |
+#  | pdl | 476.1 [474.2..479.3] | 1070.8 [1065.2..1083.2] | 379.6 [378.5..381.1] |
+#  | both | 480.9 [474.9..485.6] | 1079.6 [1071.3..1086.4] | 382.9 [381.9..384.3] |

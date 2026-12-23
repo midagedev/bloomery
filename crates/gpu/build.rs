@@ -27,6 +27,11 @@ fn main() {
         .chars()
         .take_while(char::is_ascii_digit)
         .collect();
+    // `griddepcontrol` (`cores::next_may_start`, `cores::wait_for_last`) exists from sm_90 on.
+    println!("cargo:rustc-check-cfg=cfg(bloomery_grid_wait)");
+    if sm.parse::<u32>().is_ok_and(|n| n >= 90) {
+        println!("cargo:rustc-cfg=bloomery_grid_wait");
+    }
     if sm.parse::<u32>().is_ok_and(|n| n >= 89) {
         println!("cargo:rustc-cfg=bloomery_e4m3_cvt");
     }

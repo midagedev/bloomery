@@ -673,6 +673,22 @@ impl ChainBody for GlimmerBody {
     type Input = StepInput;
     type Host = NoHost;
     const UNHOSTED_POOL: bloomery_levers::UnhostedPool = bloomery_levers::UnhostedPool::NotCarried;
+
+    fn card_taps(
+        m: &mut GpuModel<Self>,
+        rows: usize,
+    ) -> Result<Option<bloomery_gpu::draft_taps::CardTaps<'_>>, GpuError> {
+        let (gpu, _, body) = m.body_parts("card_taps")?;
+        // Layers the host runs hand their rows over there.
+        if body.host.is_some() {
+            return Ok(None);
+        }
+        match body.draft.as_mut() {
+            Some(t) => t.on_card(gpu.stream(), rows).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn arch() -> Arch {
         Arch::MuseGlimmer
     }

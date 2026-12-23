@@ -452,6 +452,15 @@ where
         _out: &[u32],
         accepted: usize,
     ) -> Result<(), SessionError> {
+        // A target on this card hands the rows over where they lie; one on another card, through the host.
+        if self.gpu.context().cu_ctx() == self.target.cu_ctx()
+            && let Some(rows) = B::card_taps(t.model_mut(), accepted)?
+        {
+            return Ok(self.on_card(|gpu, body| {
+                let first = body.committed();
+                body.append_card(gpu, first, rows).map(|_| ())
+            })?);
+        }
         let rows = t.taps(accepted)?;
         Ok(self.append(rows)?)
     }

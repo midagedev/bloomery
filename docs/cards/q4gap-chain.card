@@ -1,0 +1,17 @@
+# q4gap-chain: the eight entries that ask for their weights before they wait, each behind a programmatic edge (Qwen4-35B-A3B, DFlash 2, RTX 5090): the shared narrow product (q8_0_w8a16, 336 launches a round),
+# the hyper-connection's down and up, the router over the pairs and the BF16 product. The landed form: BLOOMERY_OVERLAP on against off, the taps on the card in both.
+# A wider form, every other entry triggering and waiting first in PTX rewritten as it loads, was measured first and dropped: a little more here, 2 to 4 % less on Mistral 5 Nano (docs/perf-tried.md).
+# [derived] from q4gap-trace: 336 + 40 + 22 weight-first boundaries x 1.1 us, less those on the shorter of two branches (about half) = 220 us of a 5.8 ms conv round, 3.8 %; the probe chain (pdlprobe) had
+# -0.39 % where the grids fill the card, and the expert launches here do.
+kind: ab
+question: what does the overlap pay across the whole drafted round?
+term: DFlash 2 tok/s @ conv.ids, Basalt's settings, BLOOMERY_OVERLAP on over off (both with the taps on the card), one binary, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 5
+predict: 2..5
+condition: one lease; one binary, the edges by the lever; the greedy ids of the arms are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: land it on by default, an entry opting in by its own wait, once the other core models are read with it
+decide-below: keep the lever off by default and look at the edges' own cost
+decide-above: the same as inside, and try the expert launches weight-first where the ids are known a launch earlier
+# outcome 2026-12-24, 5 rounds, off -> on: conv 462.4 [459.0..466.5] -> 476.8 [473.9..479.8] (+3.1 %), struct 1,039.9 -> 1,069.4 (+2.8 %), prose 365.4 -> 376.9 tok/s (+3.1 %); the greedy ids of the
+#  twenty runs of a text are one list. Inside the band: on by default.

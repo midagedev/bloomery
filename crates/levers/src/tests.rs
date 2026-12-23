@@ -63,7 +63,7 @@ fn retired() -> impl Iterator<Item = &'static LeverSpec> {
 /// The rows read below every binary's `main` (the pool's two, the host's
 /// room, the NVMe tier's four, [`nvtier_levers`], the tier link,
 /// [`tier_link`], the tiers' nodes, [`tier_nodes`], the page words' adds,
-/// [`word_ops`], the residency machine's lend, [`node_lend`], the need hook,
+/// [`word_ops`], the kernels set up early, [`overlap`], the residency machine's lend, [`node_lend`], the need hook,
 /// [`need_levers`], the node link's pump, [`link_pump`], and the cards' margin,
 /// [`card_margin`]), which no `at_main` list refuses.
 fn pool(r: &LeverSpec) -> bool {
@@ -81,6 +81,7 @@ fn pool(r: &LeverSpec) -> bool {
         || r.name == TIER_NODES
         || r.name == LINK_PUMP
         || r.name == WORD_OPS
+        || r.name == OVERLAP
 }
 
 /// The Direct rows `by` reads.
@@ -790,6 +791,7 @@ fn accessors_read_their_rows() {
             TP_NODES,
             LINK_PUMP,
             WORD_OPS,
+            OVERLAP,
             PIN_MAIN,
             DRAFT,
             MTP_HEAD_ROWS,
@@ -3292,6 +3294,19 @@ fn word_ops_reads_each_word_and_refuses_the_rest() {
     let e = side(&[(WORD_OPS, "atomic")]).expect_err("a word the row does not take");
     assert!(e.to_string().contains(WORD_OPS), "{e}");
     assert!(read(&env(&[(WORD_OPS, "kernel")]), NO_LEVER).is_ok());
+}
+
+/// The overlap's reading ([`Scope::Overlap`]): unset is on, `on` and `off` are the two values, anything else is refused
+/// by name, and every binary's `main` acts on it.
+#[test]
+fn overlap_is_on_unless_told_off() {
+    let of = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Overlap).map(|l| overlap_of(&l));
+    assert!(of(&[]).unwrap());
+    assert!(of(&[(OVERLAP, "on")]).unwrap());
+    assert!(!of(&[(OVERLAP, "off")]).unwrap());
+    let e = of(&[(OVERLAP, "early")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(OVERLAP), "{e}");
+    assert!(read(&env(&[(OVERLAP, "off")]), NO_LEVER).is_ok());
 }
 
 /// The residency machine's lend ([`Scope::NodeLend`]): unset is its own state

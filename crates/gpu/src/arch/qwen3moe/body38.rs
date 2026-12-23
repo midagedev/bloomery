@@ -7140,6 +7140,17 @@ impl ChainBody for Body38 {
     type Host = Body38;
     const UNHOSTED_POOL: bloomery_levers::UnhostedPool = bloomery_levers::UnhostedPool::Carried;
 
+    fn card_taps(
+        m: &mut GpuModel<Self>,
+        rows: usize,
+    ) -> Result<Option<crate::draft_taps::CardTaps<'_>>, GpuError> {
+        let (gpu, _, body) = m.body_parts("card_taps")?;
+        match body.draft_taps.as_mut() {
+            Some(t) => t.on_card(gpu.stream(), rows).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn arch() -> Arch {
         Arch::Qwen35moe
     }

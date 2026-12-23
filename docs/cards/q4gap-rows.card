@@ -1,0 +1,15 @@
+# q4gap-rows: the DFlash 2 draft's head over the first N ids of the vocabulary alone (Qwen4-35B-A3B, 248,320 ids, Q6_K). A draft may be wrong and the output stays the target's.
+# [derived] the draft's head takes 308 us and its top-k 21 us of a round under the tracer (q4gap-trace), both linear in the rows: at 65,536 they take 87 us, -242 us a round. A struct round is
+# 7.4 ms (-3.3 %), a conv or prose round about 5.6 ms (-4.3 %). Ids below 65,536 are 98.3 % of rust and 91.6 % of English text by token count; a target token above them ends a draft's run,
+# but many of those the draft would have missed anyway. Loss of kept ids: 1 to 3 %.
+kind: ab
+question: does a draft head over the first rows of the vocabulary gain more round time than it loses in kept ids?
+term: DFlash 2 tok/s @ conv.ids, Basalt's settings, 65,536 rows over all rows in one binary, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 5
+predict: 1..4
+condition: one lease; one binary, the row count by an env var; the greedy ids of the arms are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: add the tokens the text has already used as extra rows, and take the row count with the best of the three texts
+decide-below: the ids kept fall more than counted: read the rounds line before a list by frequency
+decide-above: take the smaller row count too
+# outcome (2026-12-23, 5 rounds, median of 10, ids identical in every arm) conv 461.7 -> 456.0 (-1.2 %), struct 1039.3 -> 1076.6 (+3.6 %), prose 368.3 -> 377.5 (+2.5 %) at 65,536 rows; 32,768 rows -4.0, -8.4, -1.2 %. A conv round fell 6.10 -> 5.87 ms, but its ids fell 2.81 -> 2.65: below the band, by the ids kept. A cut by id is closed; the round time is worth having with every id still rankable (the row's high two bits first, then the named rows exactly).

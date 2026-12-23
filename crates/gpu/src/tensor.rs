@@ -758,9 +758,9 @@ fn dtod_check(
 /// nothing enqueued, when either span leaves its buffer ([`dtod_check`]).
 /// Asynchronous on `stream`; the two buffers are distinct
 /// borrows, so the spans never overlap.
-pub fn dtod_2d<D>(
+pub fn dtod_2d<S, D>(
     stream: &CudaStream,
-    (src, src_off): (&DeviceBuffer<D>, usize),
+    (src, src_off): (&DeviceBuffer<S>, usize),
     (dst, dst_off): (&mut DeviceBuffer<D>, usize),
     shape: Pitched,
 ) -> Result<(), GpuError> {

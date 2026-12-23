@@ -6,7 +6,7 @@
 //! - `hc_narrow_norm_4` — `hc_gated_norm_4`, also writing the normed streams
 //!   as BF16 pairs;
 //! - `hc_narrow_down_4` — sixteen down rows over one stream a block, eight
-//!   warps splitting its values ([`crate::q8f32::w8a16_walk`]), each sum
+//!   warps splitting its values ([`crate::q8f32::w8a16_held`]), each sum
 //!   beside the other streams' of its row and column; at an inject site
 //!   sixteen more blocks take the F32 inject rows as `hc_gated_down_4x256`'s
 //!   do;
@@ -24,13 +24,14 @@
 //! mix adds streams 0 and 2, streams 1 and 3, then the two sums. The same
 //! values raise [`SITE`] as in the f32 arm.
 
+use crate::cores::{next_may_start, wait_for_last};
 use crate::fault::FaultSink;
 use crate::hc_gated::{
     Before, DOWN_INJ_BLOCKS, HcMatrix, INV, MixArgs, RANK_256, SITE, STREAMS, SiteWeights, Slots,
     check_mix, down_inject, gate_value, inject_weights, mix_step, norm_stream, refused, store_mix,
 };
 use crate::linear::silu;
-use crate::q8f32::w8a16_walk;
+use crate::q8f32::{w8a16_held, w8a16_hold};
 use crate::tensor::check_alignment;
 use crate::{GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -212,10 +213,12 @@ mod hc_narrow_kernels {
         // SAFETY: this block's own shared allocation, without a reference.
         let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
         let (rank, hid) = (rank as usize, hidden as usize);
+        next_may_start();
         let b = thread::blockIdx_x() as usize;
         let tiles = rank / DOWN_ROWS;
         let down = STREAMS * tiles;
         if b >= down {
+            wait_for_last();
             if inject == 1 && b - down < DOWN_INJ_BLOCKS {
                 // SAFETY: the launch contract holds with inject 1, `hidden` is
                 // a multiple of 256 (the launcher's check), every thread of
@@ -227,6 +230,7 @@ mod hc_narrow_kernels {
         // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
         let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
         let (Some(qv), Some(xv)) = (as_vectors::<U32x4>(qs), as_vectors::<U32x4>(xw)) else {
+            wait_for_last();
             fault.raise(SITE);
             return;
         };
@@ -239,17 +243,14 @@ mod hc_narrow_kernels {
         let (g, t) = (lane >> 2, lane & 3);
         let rows = (row0 + g, row0 + g + 8);
         let col = if g < m { g } else { 0 };
+        let steps = (s * per + w, (s + 1) * per, 8);
         // SAFETY: the rows lie below `rank`, a multiple of 16, the column below
         // m, n_blk, a multiple of 4, is the row's blocks and stream s < 4 ends
-        // within its 4·per steps; every lane is here.
-        let (acc, _) = unsafe {
-            w8a16_walk::<false, 2>(
-                (qv, d, xv),
-                rows,
-                (col, col),
-                (n_blk, t),
-                (s * per + w, (s + 1) * per, 8),
-            )
+        // within its 4·per steps, two a warp at a stream of 2,048; every lane is here.
+        let acc = unsafe {
+            let held = w8a16_hold::<2>((qv, d), rows, (n_blk, t), steps);
+            wait_for_last();
+            w8a16_held::<2>(&held, xv, col, (n_blk, t), steps)
         };
         // SAFETY: warp w's lane owns four slots of its own TILE.
         unsafe {
@@ -327,14 +328,12 @@ mod hc_narrow_kernels {
         static mut LOW: SharedArray<f32, LOW_WORDS, 16> = SharedArray::UNINIT;
         // SAFETY: this block's own shared allocation, without a reference.
         let low = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LOW) };
+        next_may_start();
         let b = thread::blockIdx_x() as usize;
         let tid = thread::threadIdx_x() as usize;
-        if b == 0 && inject == 1 {
-            // SAFETY: the launch contract holds with inject 1; block 0 alone
-            // writes wgt, thread tid its own slot.
-            unsafe { inject_weights(ipart, m, tid, fault, &mut wgt) };
-        }
+        let cols = m;
         let (Some(qv), Some(sv)) = (as_vectors::<U32x4>(qs), as_vectors::<F32x4>(sums)) else {
+            wait_for_last();
             fault.raise(SITE);
             return;
         };
@@ -346,6 +345,17 @@ mod hc_narrow_kernels {
         let h = b * UP_HIDDEN + 4 * (tid / 32) + q;
         if b * UP_HIDDEN >= hid {
             return; // block-uniform
+        }
+        let rows = (sa * hid + h, (sa + 2) * hid + h);
+        let steps = (0, r / 128, 1);
+        // SAFETY: the rows lie below 4·hidden, rank / 32 blocks a row; every lane is here.
+        let held = unsafe { w8a16_hold::<2>((qv, d), rows, (r / 32, t), steps) };
+        // The loads above are of weights; everything below is a value the grids before this one write.
+        wait_for_last();
+        if b == 0 && inject == 1 {
+            // SAFETY: the launch contract holds with inject 1; block 0 alone
+            // writes wgt, thread tid its own slot.
+            unsafe { inject_weights(ipart, cols, tid, fault, &mut wgt) };
         }
         // The bottleneck's pairs, two of its values a thread and pass.
         let mut i = tid;
@@ -375,7 +385,6 @@ mod hc_narrow_kernels {
         // barrier, 16-byte aligned, any bits a u32, and no thread writes them again.
         let xv = unsafe { core::slice::from_raw_parts(low.cast::<U32x4>(), m * r / 8) };
         let col = if g < m { g } else { 0 };
-        let rows = (sa * hid + h, (sa + 2) * hid + h);
         // The lane's normed values, asked for before the walk so that the warp
         // waits once: columns 2t and 2t + 1 of streams sa and sa + 2.
         let mut xs = [[0.0f32; 2]; 2];
@@ -391,9 +400,7 @@ mod hc_narrow_kernels {
         // SAFETY: `hidden` is a multiple of 16, so the block's hidden values
         // are live and the rows below 4·hidden; the column lies below m and
         // rank / 32 blocks a row is a multiple of 4; every lane is here.
-        let (acc, _) = unsafe {
-            w8a16_walk::<false, 2>((qv, d, xv), rows, (col, col), (r / 32, t), (0, r / 128, 1))
-        };
+        let acc = unsafe { w8a16_held::<2>(&held, xv, col, (r / 32, t), steps) };
         for j in 0..2 {
             thread::__unroll_config::<0>();
             let c = 2 * t + j;
@@ -463,14 +470,16 @@ impl HcNarrowKernels {
     }
 
     /// Whether these launches run a site whose down is `down` and up `up`:
-    /// both Q8_0 planes, a bottleneck of [`RANK_256`] values and streams of a
-    /// multiple of 256. Another site is `HcGatedKernels::enqueue_mix`'s.
+    /// both Q8_0 planes, a bottleneck of [`RANK_256`] values and streams of
+    /// 1,024 to 2,048 values, a multiple of 256: a down warp holds one or two
+    /// steps of a stream, never none and never three. Another site is `HcGatedKernels::enqueue_mix`'s.
     #[must_use]
     pub fn serves(geo: Geometry, down: HcMatrix<'_>, up: HcMatrix<'_>) -> bool {
         matches!((down, up), (HcMatrix::Q8_0 { .. }, HcMatrix::Q8_0 { .. }))
             && geo.s() == STREAMS
             && geo.r() == RANK_256
             && geo.d().is_multiple_of(256)
+            && (1024..=2048).contains(&geo.d())
     }
 
     /// Enqueue one site's mix over `m` columns, as
@@ -501,7 +510,7 @@ impl HcNarrowKernels {
                 what,
                 format!(
                     "a site of rank {} over streams of {}: the narrow arm runs Q8_0 sites of rank \
-                     {RANK_256}",
+                     {RANK_256} over streams of 1024 to 2048, a multiple of 256",
                     geo.r(),
                     geo.d()
                 ),
@@ -598,5 +607,73 @@ impl HcNarrowKernels {
             pairs,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Gpu;
+    use crate::overlap::tests::{behind_a_slow_launch, bits, q8_0_noise};
+    use std::cell::RefCell;
+
+    /// The down and the up behind a slow launch whose values are the down's streams, or the up's sums and streams
+    /// ([`behind_a_slow_launch`]): each asks for its weights early and waits before it reads any of them. Mutants: the
+    /// down's wait moved behind [`w8a16_held`], and the up's behind the bottleneck's pass.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_down_and_the_up_wait_for_the_launch_before_them() {
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        let k = HcNarrowKernels::load(gpu.context()).expect("the kernels");
+        let (rank, hidden, m) = (RANK_256, 1024usize, 8usize);
+        let (q, d) = q8_0_noise(&gpu, STREAMS * hidden, rank);
+        let sink = gpu.unlabelled_sink();
+        let floats = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n).expect("a buffer");
+        let (r, h, mu) = (rank as u32, hidden as u32, m as u32);
+
+        let sums = RefCell::new(floats(m * rank * STREAMS));
+        let part = RefCell::new(floats(16));
+        let inj = floats(16);
+        behind_a_slow_launch(
+            &gpu,
+            "hc_narrow_down_4",
+            &|s, x| {
+                let grid = (STREAMS * rank / DOWN_ROWS) as u32;
+                let cfg = LaunchConfig1D::new(grid, DOWN_THREADS, 0);
+                let prep = k.module.prepare_hc_narrow_down_4(cfg)?;
+                let (sums, part) = (&mut *sums.borrow_mut(), &mut *part.borrow_mut());
+                let (qs, ds) = (q.buf(), d.buf());
+                k.module.hc_narrow_down_4(
+                    s, &prep, qs, ds, &inj, x, x, r, h, mu, 0, sink, sums, part,
+                )?;
+                Ok(())
+            },
+            &|| bits(stream, &sums.borrow()),
+        );
+
+        let mixed = RefCell::new(floats(m * hidden));
+        let pairs = RefCell::new(floats(m * hidden / 2));
+        let wgt = RefCell::new(floats(16));
+        behind_a_slow_launch(
+            &gpu,
+            "hc_narrow_up_mix_4",
+            &|s, x| {
+                let cfg = LaunchConfig1D::new((hidden / UP_HIDDEN) as u32, UP_THREADS, 0);
+                let prep = k.module.prepare_hc_narrow_up_mix_4(cfg)?;
+                let (wgt, mixed) = (&mut *wgt.borrow_mut(), &mut *mixed.borrow_mut());
+                let pairs = &mut *pairs.borrow_mut();
+                let (qs, ds) = (q.buf(), d.buf());
+                k.module.hc_narrow_up_mix_4(
+                    s, &prep, qs, ds, x, &inj, x, r, h, mu, 0, sink, wgt, mixed, pairs,
+                )?;
+                Ok(())
+            },
+            &|| {
+                let mut v = bits(stream, &mixed.borrow());
+                v.extend(bits(stream, &pairs.borrow()));
+                v
+            },
+        );
     }
 }

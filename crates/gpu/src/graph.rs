@@ -53,6 +53,8 @@ pub struct Graph {
     graph: sys::CUgraph,
     exec: sys::CUgraphExec,
     nodes: usize,
+    /// Kernels behind a programmatic edge ([`Graph::overlapped`]).
+    overlapped: usize,
     /// The context the graph was captured in: held so it outlives the
     /// handles, and bound when they are destroyed, as cuda-core's owners do.
     ctx: Arc<CudaContext>,
@@ -138,14 +140,23 @@ where
 
 impl Graph {
     /// Capture everything `body` enqueues on `stream` into a graph and
-    /// instantiate it: [`capture_template`] over the begin..end, then the
-    /// node count, the instantiation and the once-for-all upload. See
+    /// instantiate it: [`capture_template`] over the begin..end, the edges
+    /// that let a kernel start early ([`crate::overlap`]), then the node
+    /// count, the instantiation and the once-for-all upload. See
     /// [`capture_template`] for what the body may not do.
     pub(crate) fn capture<F>(stream: &CudaStream, body: F) -> Result<Graph, GpuError>
     where
         F: FnOnce(&CudaStream) -> Result<(), GpuError>,
     {
         let graph = capture_template(stream, body)?;
+        let overlapped = match crate::overlap::overlap(graph) {
+            Ok(n) => n,
+            Err(e) => {
+                // SAFETY: graph is a valid handle returned by end_capture.
+                unsafe { sys::cuGraphDestroy(graph) };
+                return Err(e);
+            }
+        };
 
         let mut nodes = 0usize;
         // SAFETY: a null node array asks only for the count.
@@ -172,6 +183,7 @@ impl Graph {
             graph,
             exec,
             nodes,
+            overlapped,
             ctx: Arc::clone(stream.context()),
         };
         // The upload the first launch of an exec would otherwise do inside
@@ -198,6 +210,12 @@ impl Graph {
         self.nodes
     }
 
+    /// Kernels of the capture that the card sets up while the one before them runs ([`crate::overlap`]).
+    #[must_use]
+    pub fn overlapped(&self) -> usize {
+        self.overlapped
+    }
+
     /// Every node the capture recorded, in the order `cuGraphGetNodes`
     /// returns them: what an enqueue with more than one graph form (a host
     /// function with a sync mode, a stream memory operation) became, and for
@@ -217,33 +235,7 @@ impl Graph {
     pub fn span(&self) -> Result<usize, GpuError> {
         const WHAT: &str = "Graph::span";
         let handles = self.handles()?;
-        let mut n_edges = 0usize;
-        // SAFETY: with both node arrays null the call writes only the edge
-        // count of this live template.
-        let rc = unsafe {
-            sys::cuGraphGetEdges_v2(
-                self.graph,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut n_edges,
-            )
-        };
-        cu(rc, "cuGraphGetEdges_v2")?;
-        let mut from: Vec<sys::CUgraphNode> = vec![ptr::null_mut(); n_edges];
-        let mut to: Vec<sys::CUgraphNode> = vec![ptr::null_mut(); n_edges];
-        // SAFETY: both arrays hold `n_edges` slots, the count just reported
-        // for this template; the call writes at most that many edges.
-        let rc = unsafe {
-            sys::cuGraphGetEdges_v2(
-                self.graph,
-                from.as_mut_ptr(),
-                to.as_mut_ptr(),
-                ptr::null_mut(),
-                &mut n_edges,
-            )
-        };
-        cu(rc, "cuGraphGetEdges_v2")?;
+        let edges = crate::overlap::edges(self.graph)?;
         let index: std::collections::HashMap<sys::CUgraphNode, usize> =
             handles.iter().enumerate().map(|(i, &h)| (h, i)).collect();
         let at = |h: &sys::CUgraphNode| {
@@ -254,8 +246,8 @@ impl Graph {
         };
         let mut after: Vec<Vec<usize>> = vec![Vec::new(); handles.len()];
         let mut waits = vec![0usize; handles.len()];
-        for (f, t) in from.iter().zip(&to).take(n_edges) {
-            let (f, t) = (at(f)?, at(t)?);
+        for e in &edges {
+            let (f, t) = (at(&e.from)?, at(&e.to)?);
             after[f].push(t);
             waits[t] += 1;
         }

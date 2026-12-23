@@ -688,6 +688,7 @@ unsafe fn gated_pairs_body<const PER_LANE: usize, const LOOK: usize, W: PairRows
 ) {
     const { assert!(MAX_TOKENS == 8 && FUSED_WARPS == 8 && NARROW_ROWS == 16) };
     const { assert!(FUSED_WARPS * 128 <= MAX_TOKENS * 32 * PER_LANE) };
+    crate::cores::next_may_start();
     let rows = 32 * PER_LANE + 1;
     let row0 = thread::blockIdx_x() as usize * NARROW_ROWS;
     let tid = thread::threadIdx_x() as usize;
@@ -698,7 +699,8 @@ unsafe fn gated_pairs_body<const PER_LANE: usize, const LOOK: usize, W: PairRows
     let col = if g < m { g } else { 0 };
     let mut acc = [0.0f32; 4];
     let span = k / FUSED_WARPS;
-    let mut at = wi * span + 16 * t;
+    let first = wi * span + 16 * t;
+    let mut at = first;
     let end = (wi + 1) * span;
     while at < end {
         // LOOK steps' loads before the first of their products, so the warp
@@ -714,6 +716,21 @@ unsafe fn gated_pairs_body<const PER_LANE: usize, const LOOK: usize, W: PairRows
             unsafe {
                 a[l] = w.sixteen(ra * k + al);
                 b[l] = w.sixteen(rb * k + al);
+            }
+        }
+        if at == first {
+            // The loads above are of weights, which no launch writes.
+            crate::cores::wait_for_last();
+        }
+        #[allow(
+            clippy::needless_range_loop,
+            reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+        )]
+        for l in 0..LOOK {
+            thread::__unroll_config::<0>();
+            let al = if at + 64 * l < end { at + 64 * l } else { at };
+            // SAFETY: as above.
+            unsafe {
                 x[l] = [
                     xv.get_unchecked((col * k + al) / 8).0,
                     xv.get_unchecked((col * k + al) / 8 + 1).0,
@@ -1632,6 +1649,7 @@ pub mod gated {
             // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
             let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
             let (Some(wv), Some(xv)) = (as_vectors::<F32x4>(w), as_vectors::<U32x4>(xw)) else {
+                crate::cores::wait_for_last();
                 fault.raise(FaultSite::Router);
                 return;
             };
@@ -1698,6 +1716,7 @@ pub mod gated {
             // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
             let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
             let (Some(wv), Some(xv)) = (as_vectors::<U32x4>(w), as_vectors::<U32x4>(xw)) else {
+                crate::cores::wait_for_last();
                 fault.raise(FaultSite::Router);
                 return;
             };
@@ -1765,6 +1784,7 @@ pub mod gated {
             // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
             let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
             let (Some(wv), Some(xv)) = (as_vectors::<F32x4>(w), as_vectors::<U32x4>(xw)) else {
+                crate::cores::wait_for_last();
                 fault.raise(FaultSite::Router);
                 return;
             };
@@ -1831,6 +1851,7 @@ pub mod gated {
             // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
             let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
             let (Some(wv), Some(xv)) = (as_vectors::<U32x4>(w), as_vectors::<U32x4>(xw)) else {
+                crate::cores::wait_for_last();
                 fault.raise(FaultSite::Router);
                 return;
             };

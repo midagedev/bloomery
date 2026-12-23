@@ -50,6 +50,11 @@ impl<T: DeviceCopy> Inbox<T> {
         &self.dev
     }
 
+    /// The device twin, for a copy that fills it from the card.
+    pub fn dev_mut(&mut self) -> &mut DeviceBuffer<T> {
+        &mut self.dev
+    }
+
     /// The host image, writable once the last copy has read it (blocks until
     /// then; an image never copied is writable at once).
     pub fn host_mut(&mut self) -> Result<&mut [T], GpuError> {
