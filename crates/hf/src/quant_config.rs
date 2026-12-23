@@ -952,7 +952,11 @@ const MXFP8: &Fields = &[
     ("quant_method", Read),
     ("activation_scheme", Only(r#"["dynamic"]"#)),
     ("weight_block_size", Read),
+    // MXFP8's own two element types, for a config that names them.
+    ("fmt", Only(r#"["e4m3"]"#)),
+    ("scale_fmt", Only(r#"["ue8m0"]"#)),
     ("ignored_layers", Read),
+    ("modules_to_not_convert", Read),
     ("group_size", Read),
     ("moe_quant_algo", Read),
     ("moe_quant_format", Read),
@@ -1154,9 +1158,13 @@ impl Other {
                 )));
             }
         };
-        let ignored = q
+        let mut ignored = q
             .get("ignored_layers")
             .map_or(Ok(vec![]), |v| strings(v, "mxfp8 ignored_layers"))?;
+        ignored.extend(
+            q.get("modules_to_not_convert")
+                .map_or(Ok(vec![]), |v| strings(v, "mxfp8 modules_to_not_convert"))?,
+        );
         literal_patterns("mxfp8", &ignored)?;
         Ok(Other::Mxfp8 { nvfp4, ignored })
     }
@@ -2346,6 +2354,17 @@ mod tests {
         let c = parse(base()).unwrap();
         assert_eq!(c.declared("m", || None).0, [Format::Mxfp8, Format::Nvfp4Ct]);
         assert!(c.declared("lm_head", || None).0.is_empty());
+        // GLM-5.4's spelling: the element types named, and the skipped modules under
+        // transformers' `modules_to_not_convert`; both lists skip.
+        let mut q = base();
+        q["fmt"] = "e4m3".into();
+        q["scale_fmt"] = "ue8m0".into();
+        q["modules_to_not_convert"] = serde_json::json!(["model.norm"]);
+        let c = parse(q).unwrap();
+        for module in ["lm_head", "model.norm"] {
+            assert!(c.declared(module, || None).0.is_empty(), "{module}");
+        }
+        assert_eq!(c.declared("m", || None).0, [Format::Mxfp8, Format::Nvfp4Ct]);
         for (key, value, want) in [
             (
                 "weight_block_size",
@@ -2411,6 +2430,21 @@ mod tests {
                 "ignored_layers",
                 serde_json::json!("lm_head"),
                 "mxfp8 ignored_layers is not a list of strings",
+            ),
+            (
+                "modules_to_not_convert",
+                serde_json::json!(["model.norm", 3]),
+                "mxfp8 modules_to_not_convert is not a list of strings",
+            ),
+            (
+                "fmt",
+                serde_json::json!("e5m2"),
+                "fmt \"e5m2\" is unsupported",
+            ),
+            (
+                "scale_fmt",
+                serde_json::json!("f32"),
+                "scale_fmt \"f32\" is unsupported",
             ),
             (
                 "kv_cache_scheme",

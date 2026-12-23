@@ -1428,7 +1428,7 @@ mod tests {
     }
 
     /// The explicit stop list selects Hugging Face's encoding, and only for a pre-tokenizer that
-    /// has an HF reading (`qwen35`, `qwen2`, `minimax-m2`; `glm4` has none and is refused): qwen35's
+    /// has an HF reading (`qwen35`, `qwen2`, `minimax-m2`; `kimi-k2` has none and is refused): qwen35's
     /// regex folds `ſ` to `s` in a contraction ("'ſx" is `'ſ` and `x`, ids 257 and 120 under
     /// the merges below, where qwen35 merges the one word to 258), and its BPE skips a byte its
     /// vocabulary lacks and merges across it ("acb" is `ab`), and a pair listed twice ranks at its
@@ -1541,14 +1541,14 @@ mod tests {
             &["a b"],
             Some(vec![1, 4, 1]),
         );
-        let mut glm4 = sparse.clone();
-        glm4[1].1 = Value::String("glm4".into());
+        let mut kimi = sparse.clone();
+        kimi[1].1 = Value::String("kimi-k2".into());
         let mut llama = sparse;
         llama[0].1 = Value::String("llama".into());
         for (kvs, want, unmarked) in [
             (&mut off_vocab, "tokenizer.ggml.merges[0] \"a b\"", true),
             (&mut added_byte, "tokenizer.ggml.tokens[1] \"b\"", true),
-            (&mut glm4, "pre-tokenizer \"glm4\" has no reading", true),
+            (&mut kimi, "pre-tokenizer \"kimi-k2\" has no reading", true),
             (&mut llama, "not SentencePiece", false),
         ] {
             // Without the marker the first three load; a SentencePiece one here has no byte tokens.
