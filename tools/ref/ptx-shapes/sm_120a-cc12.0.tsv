@@ -990,3 +990,9 @@ generate_ds41 gdn_conv_delta 0 0
 generate_ds41 hc_gated_enter_4x256 0 0
 generate_ds41 q5k_down_join 0 0
 generate_ds41 q6k_down_join 0 0
+# PIN(2026-12-24): the damp gate of a looped region (crates/gpu/src/damp_gate.rs) and the list of its second walk's attention
+# (crates/gpu/src/ring_list.rs), new entries, at 0/0 [derived: their PTX declares no local depot and holds no ld.local], until a
+# gate-ptx-spill scan reads the ptxas and JIT columns. The tables of the other cards hold no row of them.
+generate_ds41 damp_enter 0 0
+generate_ds41 damp_exit 0 0
+generate_ds41 ring_list_join 0 0
