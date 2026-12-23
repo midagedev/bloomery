@@ -1441,7 +1441,8 @@ both words. A named `fp4` stops the start by name where nothing could read it, `
 that is neither stops the start too.
 
 **Attention in the prompt pass: `BLOOMERY_PASS_ATTN`.** On Muse Glimmer 1.5, `tiles` runs the attention of a prompt unit of
-48 rows or more on the card's tensor cores and reads each key once for 64 rows of the prompt. `rows` runs each row by
+48 rows or more on the card's tensor cores and reads each key once for 8 rows of the
+prompt and 8 heads. `rows` runs each row by
 itself, as a decode step does. Unset, a load runs `tiles`, on the NVFP4 folder and on a GGUF. `tiles` is faster, the more
 so on a long prompt, and rounds the query rows and the attention weights to 16 bits, so a prompt's first token and the
 cache it leaves differ slightly. Decode steps, a draft's verify rows and layers with a quantized cache run the same under
@@ -1449,7 +1450,7 @@ both words. A named `tiles` beside `BLOOMERY_PREFILL=steps` and a word that is n
 
 The load line names both (`proj_act=fp4 pass_attn=tiles`), with the reason after a word the load fell back to
 (`proj_act=q8 proj_act_why=projections-not-nvfp4`).
-What the two change in speed and quality is measured in [`numbers.md`](numbers.md#muse-glimmer-15-the-prompt-pass-on-the-tensor-cores-main-after-0413).
+What the two change in speed and quality is measured, on an RTX 5090 only, in [`numbers.md`](numbers.md#muse-glimmer-15-the-prompt-pass-on-the-tensor-cores-main-after-0413).
 For the pass as it was, set `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`; `BLOOMERY_PROJ_ACT=q8` alone
 keeps the faster attention, whose rounding the quality check could not see.
 
