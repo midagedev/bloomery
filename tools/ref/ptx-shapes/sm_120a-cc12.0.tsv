@@ -977,3 +977,6 @@ generate_mistral5 gdp_norm_bulk 0 0
 # PIN(2026-12-23): gdp_delta_bulk holds 128 registers and saves 28 bytes more: stored before the loop over batches of eight tokens, read
 # back once a batch and once at the end, none in the loop over the tokens (read in the SASS). A rise is red.
 generate_mistral5 gdp_delta_bulk 56 32
+# gqa_prefill_flash_h128 (Glimmer's prompt attention: a window, a ring and packs of 8 heads): measured 0/0,
+# gate-ptx-spill of 2026-12-23, ptxas 13.3.73 sm_120a, RTX 5090, driver 615.71.09.
+generate_ds41 gqa_prefill_flash_h128 0 0

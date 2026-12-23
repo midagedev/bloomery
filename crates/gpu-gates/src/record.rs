@@ -2508,7 +2508,7 @@ pub static LISTENING_SOLAR2: Kind = Kind {
 pub static LOAD_HYBRID: Kind = Kind {
     name: "load_hybrid",
     head: "load",
-    doc: "A hybrid seat's architecture, resident bytes, per-slot context, resident slots, layers, host and card expert counts, captured step nodes, prompt group, caller pin, the rows of the prompt pass the loaded body holds (pass_rows; absent for a body loaded with none, whose prompt is stepped or batched) and load wall.",
+    doc: "A hybrid seat's architecture, resident bytes, per-slot context, resident slots, layers, host and card expert counts, captured step nodes, prompt group, caller pin, the rows of the prompt pass the loaded body holds (pass_rows; absent for a body loaded with none, whose prompt is stepped or batched), the arms of a pass that has a choice of them (proj_act, `BLOOMERY_PROJ_ACT`'s word for its attention projections, and pass_attn, `BLOOMERY_PASS_ATTN`'s for its attention, each followed by why where the lever is unset and the load cannot run the faster word) and load wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2522,6 +2522,10 @@ pub static LOAD_HYBRID: Kind = Kind {
         key("pin_main", Word, ""),
         key("pinned", Bool, ""),
         opt("pass_rows", U64, "rows"),
+        opt("proj_act", Word, ""),
+        opt("proj_act_why", Word, ""),
+        opt("pass_attn", Word, ""),
+        opt("pass_attn_why", Word, ""),
         lit(" in "),
         pos("load_s", F64(1), "s"),
         lit(" s"),

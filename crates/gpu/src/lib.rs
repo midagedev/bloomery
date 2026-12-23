@@ -58,6 +58,7 @@ mod expert_input;
 pub mod fault;
 pub mod flash;
 pub mod flash_gqa;
+mod flash_gqa_h128_prefill;
 pub mod flash_gqa_h128_swa;
 pub mod flash_gqa_prefill;
 pub mod flash_gqa_prefill_512;

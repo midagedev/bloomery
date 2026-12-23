@@ -1,0 +1,21 @@
+# The least new rows of a Glimmer prompt unit that should attend on the tensor cores (attention_h128's PREFILL_ROWS, 64 by derivation only): follow-up
+# requests of 16 to 512 new ids on a cached prefix, the walk forced on for every unit (floor 1) against forced off below 512 rows (floor 512).
+# A probe binary: the tree with the floor read from the environment; both arms fp4 projections, serving-default ctx 262144, NVFP4 folder.
+# Decomposition [derived from the 2026-12-22 A/B, glimfast.md]: of a row's time, what grows with the keys of the 13 full layers.
+#   rows walk   (317.8 - 227.2 us a row between 16,384 and 4,096 ids, 6,144 more keys on average) = 1.13 ns a key, row and full layer, linear in rows
+#   tiles walk  (147.0 - 136.7 us, the same keys) = 0.129 ns at 512 rows = 66 ns a key and layer for a launch of 256 blocks on 170 SMs; a launch of fewer
+#               rows than 340 has under one block an SM and costs 20..66 ns a key and layer whatever its rows
+#   crossover   20..66 / 1.13 = 18..58 rows, at any depth, since both are linear in the keys
+#   At 180,224 cached ids and 128 new ones: rows 13 x 180,224 x 128 x 1.13 ns = 339 ms, tiles 13 x 180,224 x 20..66 ns = 47..155 ms, the rest ~25 ms.
+# One serial stream on the card, no host or PCIe work in a unit: the difference of two requests of one size is the walk's alone.
+kind: calibration
+question: from how many new rows on is the tensor-core walk no slower than the row-at-a-time one on a long cached prefix?
+term: the crossover, in new rows, of prompt_ms of a follow-up request at 180224 cached ids, tiles against rows; RTX 5090, NVFP4 folder, one slot
+unit: rows
+predict: 18..58
+condition: the lease held with this card, TIMING_GPU=0; a server is measured only when its load line names fp4 and tiles; every row answers with prompt_n = its new ids within 1 and cache_n the rest, or is dropped by name;
+  each size four times a server in both orders, two servers an arm, arms in the order tiles, rows, rows, tiles
+reason: PREFILL_ROWS decides whether a short turn on a long chat slows down once the walk is a default; no size below 512 rows was ever timed
+decide-in: PREFILL_ROWS becomes the least measured size from which tiles is no slower at all three depths, not under 16 (a verify's rows stay with the step's walk)
+decide-below: the same rule; the launch is cheaper than priced
+decide-above: raise PREFILL_ROWS to the measured crossover before the walk becomes a default

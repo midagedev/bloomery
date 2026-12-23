@@ -1,0 +1,18 @@
+# Does the tensor-core attention of Glimmer's prompt pass help Meta's Q4_K GGUF too? One binary on one RTX 5090: BLOOMERY_PASS_ATTN=rows against unset, which on this
+# file is the q8 projections (no NVFP4 projection to run on FP4) and the tensor-core attention; so the attention is the only difference.
+# Decomposition [derived from the NVFP4 folder's three-arm A/B, glimfast.md, and the GGUF's 2,769 tok/s at 4,096 of docs/numbers.md]: the attention's saving is
+#   the folder's, since the K/V, the heads and the window are the same: fp4 rows -> fp4 tiles, 931 -> 560 ms at 4,096 and 5,206 -> 2,409 at 16,384.
+#   4,096 ids   1,479 -> 1,108 ms                                                    -> +33 %
+#   16,384 ids  ~7,340 (6,259 of the folder's q8 + 4 x the 270 ms it is behind at 4,096) -> ~4,540   -> ~+62 %
+# One serial stream, no host or PCIe work in the pass.
+kind: ab
+question: is the tensor-core attention's saving on the Q4_K GGUF the one of the NVFP4 folder?
+term: prompt tok/s @ n=4096 (timings.prompt_per_second), RTX 5090, the Q4_K GGUF, greedy, no draft, serving-default ctx; beside it 16384 ids and the decode rate
+unit: %
+predict: 22..45
+rounds: 3
+sd: 0.6 % AGENTS.md's ruler, the default; the arms' scatter is read off the rows
+condition: the lease held with this card, TIMING_GPU=0 and the card empty before; every request answers with prompt_n = D and cache_n 0; the rounds' order rotates
+decide-in: tiles stays the default on a GGUF too
+decide-below: at or under the ruler, a GGUF load falls back to rows and says so; above it, the default stands and the prediction's split is read again
+decide-above: the default stands; read which site of the GGUF's pass the walk also relieves

@@ -62,13 +62,23 @@
 //!   folder's NVFP4 sites on a native FP4 build): held to the oracle within [`SERVED_TAP_BAND`] and [`SERVED_LOGITS_BAND`],
 //!   and to the steps within [`SERVED_BAND`] with every row of the last layer's output moved; where the arm is not taken
 //!   (the GGUF cut's Q4_K at a verify's width), to the steps bit for bit. The argmax agreement with the steps is printed.
-//! - `taps_<set>_pass_served`, `logits_<set>_pass_served`, `served_pass_is_steps_<set>`: the prompt as the seat serves it, whole
-//!   units with `set_rows_exact` off and the attention projections on FP4 rows (`BLOOMERY_PROJ_ACT=fp4`), then the tail by
-//!   steps: a unit past a verify's rows runs every site on the native FP4 product; held to the oracle and to the steps in the
-//!   served rows' bands. `pass_served_arms_<set>` counts the projections' product at enqueue.
+//! - `taps_<set>_pass_served`, `logits_<set>_pass_served`, `served_pass_is_steps_<set>`: the prompt as a load serves it with both
+//!   levers unset, whole units with `set_rows_exact` off, the attention projections on FP4 rows (`BLOOMERY_PROJ_ACT=fp4`) and the
+//!   attention on the tensor cores (`BLOOMERY_PASS_ATTN=tiles`), then the tail by steps: a unit past a verify's rows runs every site on the
+//!   native FP4 product and one of 48 rows or more (set d) the tensor-core walk; held to the oracle and to the steps in the
+//!   served rows' bands. `pass_served_arms_<set>` counts both at enqueue.
 //! - `taps_<set>_pass_served_q8`, `logits_<set>_pass_served_q8`, `served_pass_q8_is_steps_<set>`, `pass_served_q8_arms_<set>`: the
-//!   same walk as a load serves it with the lever unset: the attention projections on 8-bit rows, none on the FP4 product, the
-//!   dense block on its wide arm; the same bands.
+//!   same walk under both levers' other word (`q8`, `rows`): the attention projections on 8-bit rows, none on the FP4 product, the
+//!   attention a row at a time, the dense block on its wide arm; the same bands.
+//! - `tiles_is_steps_<set>`, `wrap_tiles_is_steps`: `pass_wide`'s walk and the wrap's with the tensor-core attention alone
+//!   (`set_attention_tiles` on, the projections and the dense block exact) against the wide-arm steps: within [`TILE_BAND`] where
+//!   a unit holds 48 rows, else bit for bit. The served bands cannot see a dropped window; this one is below it. The launches
+//!   of the walk are counted: every unit of 48 rows or more at every layer, and no other. Mutants: the kernel handed the
+//!   store's rows for its window; `enqueue_attention_tiles` refusing a windowed layer (the count alone sees it).
+//!   `gguf_tiles_is_steps_d` is the same clause on the GGUF cut's set d.
+//! - `unset_arms`, `gguf_unset_arms`: what a load serves with both levers unset (`set_prompt_arms`): the folder's FP4 rows where the
+//!   build has the product and the tensor-core attention; the GGUF cut's 8-bit rows, with the reason, and the tensor-core attention.
+//!   A body with no prompt pass yet takes neither and refuses a named one, or the load stops.
 //! - `gguf_fp4_refused`: `set_attention_fp4(true)` on the GGUF cut, whose Q4_K projections have no FP4 rows, is refused by name.
 //! - `graph_is_eager`: the captured step (the graph the seat and the timed row replay, taps off) from position 0 over set a's ids,
 //!   each position's logits row against the eager walk's within [`WALK_BAND`], the graph's node count printed.
@@ -165,7 +175,7 @@ mod gate {
         GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, Tap, TapKind, VERIFY_ROWS, attach_pass,
         attention_narrow_held, attention_take_arm_sites, pass_take_arm_sites, pass_take_ffn_w4a16,
         prefill_inputs, prompt, prompt_steps, rows_wide, set_attention_fp4, set_attention_narrow,
-        set_rows_exact, set_taps, take_taps,
+        set_attention_tiles, set_prompt_arms, set_rows_exact, set_taps, take_taps,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -304,6 +314,59 @@ mod gate {
 
     /// The ids of the wrap clause: set d's 2,208 repeated to this many, past a 2,048-key window ring's physical rows.
     const WRAP_IDS: usize = 3000;
+
+    /// The least rows of a unit whose attention runs the tensor-core walk (`attention_h128::PREFILL_ROWS`).
+    const TILE_ROWS: usize = 48;
+
+    /// The distance of a pass whose attention alone runs on the tensor cores from the wide-arm steps, taps and logits.
+    /// PIN(2026-12-23): [measured] worst 1.633e-2 (set d, a tap), 1.669e-2 (the wrap, its logits) and 1.190e-2 (the GGUF cut's
+    /// set d); the band 2.5e-2, 1.5 times the worst. The walk rounds the query rows and the weights to f16, about 1e-3 of an
+    /// attended row, which flips 8-bit codes at the sites after it. A walk that drops its window is past the band on all three,
+    /// 4.722e-2, 4.991e-2 and 3.314e-2 [measured].
+    const TILE_BAND: f64 = 2.5e-2;
+
+    /// The attention launches on the tensor cores of a prompt of `rows` ids fed as units of `unit` over `layers` layers: one a
+    /// layer and unit of at least [`TILE_ROWS`].
+    fn tile_launches(rows: usize, unit: usize, layers: usize) -> u64 {
+        let units =
+            usize::from(unit >= TILE_ROWS) * (rows / unit) + usize::from(rows % unit >= TILE_ROWS);
+        (units * layers) as u64
+    }
+
+    /// The tensor-core walk's clause: `tiles` the walk with [`set_attention_tiles`] on, `steps` the wide-arm steps, `(ran,
+    /// want)` its launches and the ones the prompt's units ask for. Within [`TILE_BAND`] and moved where any ran, else bit for
+    /// bit.
+    fn tiles_clause(
+        ok: &mut bool,
+        name: &str,
+        (steps, tiles): (&Fed, &Fed),
+        (ran, want): (u64, u64),
+    ) {
+        let (worst, same, total) = walk_distance(steps, tiles);
+        for (n, t) in &tap_walk(steps, tiles) {
+            println!(
+                "  {name} {n}: worst row distance {:.3e}, {}/{} rows bit for bit",
+                t.worst, t.same, t.rows
+            );
+        }
+        check(
+            ok,
+            name,
+            &format!(
+                "{same}/{total} tap rows bit for bit, {} logits rows, worst {worst:.3e} (band {TILE_BAND:.1e}), {ran}/{want} \
+                 tensor-core attention launches",
+                steps.logits.len()
+            ),
+            total > 0
+                && steps.taps.len() == tiles.taps.len()
+                && ran == want
+                && if want > 0 {
+                    worst > 0.0 && worst < TILE_BAND
+                } else {
+                    same == total && worst < WALK_BAND
+                },
+        );
+    }
 
     /// The positions a load holds: [`WRAP_IDS`] and the steps after.
     const CTX: usize = 3072;
@@ -517,6 +580,17 @@ mod gate {
         let place = PlanLevers::from_levers(&levers)?;
         let plan = inputs.plan(&machine, CTX as u64, &place)?;
         let mut m = GlimmerBody::open_placed(file, &plan, &inputs, 0, levers.host())?;
+        // No pass yet: unset, the steps' arms; a named one is refused.
+        let bare = set_prompt_arms(&mut m, None, None)?;
+        let taken = [(Some(true), None), (None, Some(true))]
+            .into_iter()
+            .any(|(fp4, tiles)| set_prompt_arms(&mut m, fp4, tiles).is_ok());
+        if bare.fp4 || bare.tiles || taken {
+            return Err(format!(
+                "a body with no prompt pass took a pass's arms: unset {bare:?}, a named one taken {taken}"
+            )
+            .into());
+        }
         attach_pass(&mut m, &inputs)?;
         // Every walk clause holds a unit's rows to the step's arms; the served walk turns the wide arms on for itself.
         set_rows_exact(&mut m, true)?;
@@ -1019,6 +1093,14 @@ mod gate {
                 .as_ref()
                 .is_some_and(|e| e.contains("BLOOMERY_PROJ_ACT=fp4")),
         );
+        let arms = set_prompt_arms(g, None, None)?;
+        check(
+            ok,
+            "gguf_unset_arms",
+            &format!("{arms:?}"),
+            !arms.fp4 && arms.fp4_fallback.is_some() && arms.tiles && arms.tiles_fallback.is_none(),
+        );
+        set_prompt_arms(g, Some(false), Some(false))?;
         for set in lcpp_sets::SETS {
             let dir = data_dir().join(set);
             LCPP.check_set(&dir)?;
@@ -1101,8 +1183,32 @@ mod gate {
                 );
                 walks.push(fed);
             }
-            set_attention_narrow(g, true)?;
             set_rows_exact(g, true)?;
+            // The tensor-core attention alone: the wide pass's walk with that switch on, held to the wide steps.
+            let unit = g.body(NAME)?.pass().map_or(1, |p| p.rows());
+            let want = tile_launches(ids.len(), unit, layers.len());
+            if want > 0 {
+                set_attention_narrow(g, false)?;
+                set_attention_tiles(g, true)?;
+                pass_take_arm_sites(g)?;
+                let tiles = feed(
+                    g,
+                    health,
+                    &ids,
+                    (ids.len(), first as u32, &layers),
+                    Walk::Pass,
+                    (vocab, hidden),
+                )?;
+                let ran = pass_take_arm_sites(g)?.tiles;
+                set_attention_tiles(g, false)?;
+                tiles_clause(
+                    ok,
+                    &format!("gguf_tiles_is_steps_{name}"),
+                    (&walks[2], &tiles),
+                    (ran, want),
+                );
+            }
+            set_attention_narrow(g, true)?;
             let held = attention_narrow_held(g)?;
             let (on, pass_arms, off, wide_pass_arms) = (arms[0], arms[1], arms[2], arms[3]);
             let quad: u64 = arms.iter().map(|a| a.quad).sum();
@@ -1257,6 +1363,18 @@ mod gate {
             attention_types(&inputs),
             attention_narrow_held(&m)?
         );
+        let arms = set_prompt_arms(&mut m, None, None)?;
+        let native = bloomery_gpu::NATIVE_FP4;
+        check(
+            &mut ok,
+            "unset_arms",
+            &format!("{arms:?}, the native FP4 product in the build {native}"),
+            arms.fp4 == native
+                && arms.fp4_fallback.is_none() == native
+                && arms.tiles
+                && arms.tiles_fallback.is_none(),
+        );
+        set_prompt_arms(&mut m, Some(false), Some(false))?;
         for set in FX_SETS.iter().filter(|s| s.ends_with("_w4a16")) {
             let Some((_, seq, _)) = nvfp4::parse(set) else {
                 return Err(format!("{set}: not a set of the family").into());
@@ -1278,8 +1396,9 @@ mod gate {
             // `steps` to `steps_wide` within NARROW_BAND, `rows` to `steps` bit for bit.
             // A sixth, `rows_served`: `rows` as served (`set_rows_exact` off), held to the oracle by its own bands and to the
             // steps ([`served_clause`]). A seventh, `pass_served`: `pass_seat` as served, the prompt a user's request runs: its
-            // units past a verify's rows take the native FP4 products at every site (`BLOOMERY_PROJ_ACT=fp4`). An eighth,
-            // `pass_served_q8`: the same with the lever unset, the projections on the integer product, what a load runs by default.
+            // units past a verify's rows take the native FP4 products at every site (`BLOOMERY_PROJ_ACT=fp4`), its units of
+            // [`TILE_ROWS`] the tensor-core attention (`BLOOMERY_PASS_ATTN=tiles`), what a load runs with both unset. An eighth,
+            // `pass_served_q8`: the same under both levers' other word, the integer product and the attention a row at a time.
             let mut walks = Vec::new();
             let mut arms = Vec::new();
             let mut unit_arms = Vec::new();
@@ -1301,6 +1420,7 @@ mod gate {
                 // A build without the product holds no FP4 rows and refuses them: the walk is then the q8 one, and the arms
                 // clause below asks for no FP4 launch there and for every one elsewhere.
                 set_attention_fp4(&mut m, fp4 && bloomery_gpu::NATIVE_FP4)?;
+                set_attention_tiles(&mut m, fp4)?;
                 attention_take_arm_sites(&mut m)?;
                 pass_take_arm_sites(&mut m)?;
                 pass_take_ffn_w4a16(&mut m)?;
@@ -1389,6 +1509,35 @@ mod gate {
             set_attention_narrow(&mut m, true)?;
             set_rows_exact(&mut m, true)?;
             set_attention_fp4(&mut m, false)?;
+            // The tensor-core attention alone: `pass_wide`'s walk with that one switch on, held to `steps_wide`.
+            let layer_count = inputs.model.layers;
+            let unit = m.body(NAME)?.pass().map_or(0, |p| p.rows());
+            if unit == 0 {
+                return Err("no prompt pass on the load".into());
+            }
+            let want_tiles = tile_launches(seq.prompt, unit, layer_count);
+            m.set_mode(StepMode::Eager);
+            set_attention_narrow(&mut m, false)?;
+            set_attention_tiles(&mut m, true)?;
+            pass_take_arm_sites(&mut m)?;
+            let tiles = feed(
+                &mut m,
+                &mut health,
+                &ids,
+                (seq.prompt, seq.tap_from as u32, &layers),
+                Walk::Pass,
+                (vocab, hidden),
+            )?;
+            let ran = pass_take_arm_sites(&mut m)?.tiles;
+            set_attention_tiles(&mut m, false)?;
+            set_attention_narrow(&mut m, true)?;
+            tiles_clause(
+                &mut ok,
+                &format!("tiles_is_steps_{}", seq.name),
+                (&walks[1], &tiles),
+                (ran, want_tiles),
+            );
+            drop(tiles);
             let (on, off, seat, twin, verify) = (arms[0], arms[1], arms[2], arms[3], arms[4]);
             let tail = ids.len() - seq.prompt;
             // The quad launch reads q, the output gate, k and v of a layer whose four are NVFP4 in one launch a one-row
@@ -1550,22 +1699,29 @@ mod gate {
             );
             // The served passes' arm, counted at enqueue: no distance tells the FP4 product from the integer one. A unit past a
             // verify's rows runs five wide projections a layer: under `fp4` every one on the FP4 product where the build has it,
-            // under `q8` none.
-            let layers = inputs.model.layers;
+            // under `q8` none. The tensor-core attention: every unit of [`TILE_ROWS`] at every layer under `tiles`, none under
+            // `rows`.
             let past = seq.prompt > VERIFY_ROWS;
-            for (word, pass, fp4) in [
-                ("pass_served", unit_arms[6], bloomery_gpu::NATIVE_FP4),
-                ("pass_served_q8", unit_arms[7], false),
+            for (word, pass, fp4, want) in [
+                (
+                    "pass_served",
+                    unit_arms[6],
+                    bloomery_gpu::NATIVE_FP4,
+                    want_tiles,
+                ),
+                ("pass_served_q8", unit_arms[7], false, 0),
             ] {
                 check(
                     &mut ok,
                     &format!("{word}_arms_{}", seq.name),
                     &format!(
-                        "{} prompt rows: {} wide projections, {} on the FP4 product over {layers} layers",
-                        seq.prompt, pass.wide, pass.fp4
+                        "{} prompt rows: {} wide projections, {} on the FP4 product, {}/{want} tensor-core attention launches \
+                         over {layer_count} layers",
+                        seq.prompt, pass.wide, pass.fp4, pass.tiles
                     ),
-                    (pass.wide >= (5 * layers) as u64) == past
-                        && pass.fp4 == if fp4 { pass.wide } else { 0 },
+                    (pass.wide >= (5 * layer_count) as u64) == past
+                        && pass.fp4 == if fp4 { pass.wide } else { 0 }
+                        && pass.tiles == want,
                 );
             }
         }
@@ -1596,7 +1752,27 @@ mod gate {
                 Walk::Pass,
                 (vocab, hidden),
             )?;
+            // The same ids with the tensor-core attention: its windows cross the ring's end.
+            let unit = m.body(NAME)?.pass().map_or(1, |p| p.rows());
+            set_attention_tiles(&mut m, true)?;
+            pass_take_arm_sites(&mut m)?;
+            let tiles = feed(
+                &mut m,
+                &mut health,
+                ids,
+                (prompt_len, from, &[]),
+                Walk::Pass,
+                (vocab, hidden),
+            )?;
+            let ran = pass_take_arm_sites(&mut m)?.tiles;
+            set_attention_tiles(&mut m, false)?;
             set_attention_narrow(&mut m, true)?;
+            tiles_clause(
+                &mut ok,
+                "wrap_tiles_is_steps",
+                (&steps, &tiles),
+                (ran, tile_launches(prompt_len, unit, inputs.model.layers)),
+            );
             let (worst, same, total) = walk_distance(&steps, &pass);
             check(
                 &mut ok,

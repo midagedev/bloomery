@@ -39,6 +39,9 @@
 //! fixture's sequence `a` prompt (its first 16 ids); a file holds whitespace-separated ids. Times
 //! are wall clock around blocking calls on an untimed card: development numbers, not published ones.
 //!
+//! The prompt runs on the arms a load serves (`bloomery_gpu_glimmer::set_prompt_arms`). Sequence `a` is shorter than a tiled unit, so the
+//! recipe runs the gate again on sequence `d` (2,208 ids, past the window). The rows the tiled pass itself writes are `gate_glimmer_body`'s.
+//!
 //! Mutants, applied to the tree on the box, run on the real files (code prompt, 215 ids, `-n 256`)
 //! and reverted:
 //! - the verify-width route off (`attention_h128.rs`, `Scratch::narrow_takes` true at one row
@@ -109,7 +112,7 @@ mod gate {
     use bloomery_gpu_gates::{GateError, verdict};
     use bloomery_gpu_glimmer::{
         GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, VERIFY_ROWS, attach_pass,
-        prefill_inputs, set_rows_exact,
+        prefill_inputs, set_prompt_arms, set_rows_exact,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -303,6 +306,7 @@ mod gate {
         let plan = inputs.plan(&machine, ctx as u64, &place)?;
         let mut m = GlimmerBody::open_placed(model, &plan, &inputs, 0, levers.host())?;
         attach_pass(&mut m, &inputs)?;
+        set_prompt_arms(&mut m, None, None)?; // the arms a load serves
         m.set_mode(StepMode::Graph);
         m.capture_step()?;
         Ok((m, vocab))

@@ -18,9 +18,10 @@ mod step;
 mod wide;
 
 pub use body::{
-    GlimmerBody, GlimmerModel, Seq, StepInput, Tap, TapKind, attention_fp4_held,
-    attention_narrow_held, attention_take_arm_sites, pass_take_arm_sites, pass_take_ffn_w4a16,
-    rows_wide, set_attention_fp4, set_attention_narrow, set_rows_exact, set_taps, take_taps,
+    GlimmerBody, GlimmerModel, PromptArms, Seq, StepInput, Tap, TapKind, attention_narrow_held,
+    attention_take_arm_sites, pass_take_arm_sites, pass_take_ffn_w4a16, rows_wide,
+    set_attention_fp4, set_attention_narrow, set_attention_tiles, set_prompt_arms, set_rows_exact,
+    set_taps, take_taps,
 };
 pub use pass::{PASS_ROWS, attach as attach_pass, pass_bytes, prompt_tapped, unit_rows};
 pub use prefill::{PrefillMode, prefill_inputs, prefill_mode, prompt, prompt_steps};

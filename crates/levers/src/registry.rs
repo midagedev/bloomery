@@ -80,6 +80,7 @@ pub const INK2_DENSE: &str = "BLOOMERY_INK2_DENSE";
 pub const INK2_PASSES: &str = "BLOOMERY_INK2_PASSES";
 pub const INK2_PASS_ACT: &str = "BLOOMERY_INK2_PASS_ACT";
 pub const PROJ_ACT: &str = "BLOOMERY_PROJ_ACT";
+pub const PASS_ATTN: &str = "BLOOMERY_PASS_ATTN";
 pub const REPLAY_POISON: &str = "BLOOMERY_REPLAY_POISON";
 pub const ROUTE_RESIDENT_BONUS: &str = "BLOOMERY_ROUTE_RESIDENT_BONUS";
 pub const ROUTE_TOPK: &str = "BLOOMERY_ROUTE_TOPK";
@@ -2029,19 +2030,20 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         name: PROJ_ACT,
         class: Class::A,
         kind: Kind::Words(&["q8", "fp4"]),
-        default: Unset::Is("q8"),
+        default: Unset::Means("`fp4` where the load can run it, else `q8`"),
         doc: "The rows a prompt pass hands its NVFP4 attention projections (q, k, v, output gate and \
               O of the 128-wide heads; the Glimmer seat reads it), on a build with the native FP4 \
-              product. `q8` (the default) keeps the rows in 8 bits on the integer product, W4A8; \
-              `fp4` quantizes them to FP4 (E2M1 codes, one UE4M3 scale a 16 values, taken from the \
-              rows themselves) for the card's FP4 tensor cores, W4A4, the form the dense block's \
-              GEMMs of the same pass already read. An accuracy lever: `fp4` is the faster path and \
-              rounds the rows more coarsely, so a prompt's first token and the K/V it leaves differ \
-              slightly from `q8`'s. Only units past the gemv's 8 rows read it; a decode step and a \
-              verify's rows run the same under both words. `fp4` stops the load by name where nothing \
-              could read it: projections that are not NVFP4 (a GGUF file), a build without the FP4 \
-              product, or `BLOOMERY_PREFILL=steps`. \
-              Changeable between calls of one loaded model through \
+              product. `fp4` quantizes the rows to FP4 (E2M1 codes, one UE4M3 scale a 16 values, taken \
+              from the rows themselves) for the card's FP4 tensor cores, W4A4, the form the dense \
+              block's GEMMs of the same pass already read; `q8` keeps the rows in 8 bits on the integer \
+              product, W4A8. Unset runs `fp4` where the load can (NVFP4 projections, a build with the \
+              FP4 product, a prompt pass) and `q8` elsewhere; the seat's load line names the word that \
+              runs (`proj_act`). An accuracy lever: `fp4` is the faster path and rounds the rows more \
+              coarsely, so a prompt's first token and the K/V it leaves differ slightly from `q8`'s. \
+              Only units past the gemv's 8 rows read it; a decode step and a verify's rows run the same \
+              under both words. A named `fp4` stops the load by name where nothing could read it: \
+              projections that are not NVFP4 (a GGUF file), a build without the FP4 product, or \
+              `BLOOMERY_PREFILL=steps`. Changeable between calls of one loaded model through \
               `bloomery_gpu_glimmer::set_attention_fp4`, the environment value the initial one.",
         site: Site::Parsed {
             left: &[],
@@ -2049,6 +2051,34 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
                 setter: Setter {
                     file: "crates/gpu-glimmer/src/body.rs",
                     item: "set_attention_fp4",
+                },
+            },
+        },
+    },
+    LeverSpec {
+        name: PASS_ATTN,
+        class: Class::A,
+        kind: Kind::Words(&["rows", "tiles"]),
+        default: Unset::Means("`tiles` where the load can run it, else `rows`"),
+        doc: "How a prompt pass's attention walks its keys (layers of 128-wide heads; the Glimmer seat \
+              reads it). `tiles` runs units of 48 rows or more on the card's tensor cores, a key read \
+              once for 64 query rows; `rows` runs each query row's window by itself, the step's kernel. \
+              Unset runs `tiles` where the load can (a prompt pass, and a layer whose heads and key \
+              store the walk serves) and `rows` elsewhere; the seat's load line names the word that runs \
+              (`pass_attn`). An accuracy lever: `tiles` is the faster path and rounds the query rows and \
+              the attention weights to f16, so a prompt's first token and the K/V it leaves differ \
+              slightly from `rows`'s, and at a very long context a key whose weight is under 2^-25 of its \
+              row's largest counts as zero. Layers with a quantized K/V cache, decode steps and a \
+              verify's rows run the same under both words. A named `tiles` stops the load by name beside \
+              `BLOOMERY_PREFILL=steps` or where no layer admits the walk. Changeable between calls of one \
+              loaded model through `bloomery_gpu_glimmer::set_attention_tiles`, the environment value the \
+              initial one.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Runtime {
+                setter: Setter {
+                    file: "crates/gpu-glimmer/src/body.rs",
+                    item: "set_attention_tiles",
                 },
             },
         },

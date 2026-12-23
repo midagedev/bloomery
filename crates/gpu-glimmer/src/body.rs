@@ -280,6 +280,8 @@ pub struct GlimmerBody {
     pub(crate) rows_exact: bool,
     /// Whether a pass unit's NVFP4 attention projections read FP4 rows ([`set_attention_fp4`]).
     pub(crate) attn_fp4: bool,
+    /// Whether a pass unit's attention walks its keys on the tensor cores ([`set_attention_tiles`]).
+    pub(crate) attn_tiles: bool,
     /// Resident sequences the load's plan counts ([`open_placed_slots`]).
     slots_planned: usize,
     /// Resident sequences allocated so far (1 for the live sequence at load).
@@ -500,6 +502,7 @@ impl GlimmerBody {
             attn_narrow: true,
             rows_exact: false,
             attn_fp4: false,
+            attn_tiles: false,
             slots_planned: slots.get(),
             slots_made: 1,
             full_kv,
@@ -798,31 +801,19 @@ pub fn set_rows_exact(m: &mut GlimmerModel, exact: bool) -> Result<(), GpuError>
         return Ok(());
     }
     body.rows_exact = exact;
-    let mode = m.mode();
-    m.set_mode(match mode {
-        StepMode::Graph => StepMode::Eager,
-        StepMode::Eager => StepMode::Graph,
-    });
-    m.set_mode(mode);
+    drop_captures(m);
     Ok(())
 }
 
 /// Whether the NVFP4 attention projections of a pass unit past the gemv's rows read their rows as FP4 on the card's FP4
 /// tensor cores (W4A4, `true`) or as 8-bit blocks on the integer product (W4A8, `false`, how a load starts):
 /// `BLOOMERY_PROJ_ACT`'s two words. Never while [`set_rows_exact`] holds the rows to the step's. `true` is refused by name on
-/// a load that cannot run it ([`attention_fp4_held`]), the setting as it was. Changeable between calls: the captures are
+/// a load that cannot run it ([`attention_fp4_missing`]), the setting as it was. Changeable between calls: the captures are
 /// dropped and the mode kept, so the next graph walk records the setting.
 pub fn set_attention_fp4(m: &mut GlimmerModel, on: bool) -> Result<(), GpuError> {
-    let held = attention_fp4_held(m)?;
+    let missing = attention_fp4_missing(m)?;
     let (_, _, body) = m.body_parts(WHAT)?;
-    if on && !held {
-        let why = if body.pass.is_none() {
-            "no prompt pass is attached (a prompt fed by steps runs the step's projections)"
-        } else if !bloomery_gpu::NATIVE_FP4 {
-            "this build has no native FP4 product"
-        } else {
-            "the pass holds no FP4 columns (no layer's attention projections are NVFP4)"
-        };
+    if let (true, Some((_, why))) = (on, missing) {
         return Err(shape(format!(
             "FP4 rows for the prompt pass's attention projections (BLOOMERY_PROJ_ACT=fp4): {why}; q8 runs here"
         )));
@@ -831,23 +822,128 @@ pub fn set_attention_fp4(m: &mut GlimmerModel, on: bool) -> Result<(), GpuError>
         return Ok(());
     }
     body.attn_fp4 = on;
+    drop_captures(m);
+    Ok(())
+}
+
+/// Whether the attention of a pass unit of 48 rows or more walks its keys on the tensor cores, staging a key once for 64 query
+/// rows (`true`), or a row at a time as the step does (`false`, how a load starts): `BLOOMERY_PASS_ATTN`'s two words. Its
+/// own switch beside [`set_rows_exact`]: with both on, a unit's rows are the step's but for this walk's f16 rounding of
+/// the query rows and the weights. `true` is refused by name on a load that cannot run it ([`attention_tiles_missing`]), the
+/// setting as it was. Changeable between calls, as [`set_attention_fp4`].
+pub fn set_attention_tiles(m: &mut GlimmerModel, on: bool) -> Result<(), GpuError> {
+    let missing = attention_tiles_missing(m)?;
+    let (_, _, body) = m.body_parts(WHAT)?;
+    if let (true, Some((_, why))) = (on, missing) {
+        return Err(shape(format!(
+            "the prompt pass's attention on the tensor cores (BLOOMERY_PASS_ATTN=tiles): {why}; rows runs here"
+        )));
+    }
+    if body.attn_tiles == on {
+        return Ok(());
+    }
+    body.attn_tiles = on;
+    drop_captures(m);
+    Ok(())
+}
+
+/// The prompt pass's two arms as a load serves them: a named word (`Some`) through its setter, refused by name where the load
+/// cannot run it; an unset one (`None`) the faster arm where the load can run it, else the other. The arms as they stand.
+pub fn set_prompt_arms(
+    m: &mut GlimmerModel,
+    fp4: Option<bool>,
+    tiles: Option<bool>,
+) -> Result<PromptArms, GpuError> {
+    let (no_fp4, no_tiles) = (attention_fp4_missing(m)?, attention_tiles_missing(m)?);
+    let arms = PromptArms {
+        fp4: fp4.unwrap_or(no_fp4.is_none()),
+        tiles: tiles.unwrap_or(no_tiles.is_none()),
+        fp4_fallback: no_fp4.filter(|_| fp4.is_none()).map(|(word, _)| word),
+        tiles_fallback: no_tiles.filter(|_| tiles.is_none()).map(|(word, _)| word),
+    };
+    set_attention_fp4(m, arms.fp4)?;
+    set_attention_tiles(m, arms.tiles)?;
+    Ok(arms)
+}
+
+/// [`set_prompt_arms`]'s outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptArms {
+    /// The projections read FP4 rows ([`set_attention_fp4`]).
+    pub fp4: bool,
+    /// The attention walks its keys on the tensor cores ([`set_attention_tiles`]).
+    pub tiles: bool,
+    /// Why an unset `BLOOMERY_PROJ_ACT` runs `q8`, one word; `None` where it runs `fp4` or a word was named.
+    pub fp4_fallback: Option<&'static str>,
+    /// Why an unset `BLOOMERY_PASS_ATTN` runs `rows`, likewise.
+    pub tiles_fallback: Option<&'static str>,
+}
+
+impl PromptArms {
+    /// `BLOOMERY_PROJ_ACT`'s word for the projections' arm.
+    #[must_use]
+    pub fn proj_act(&self) -> &'static str {
+        if self.fp4 { "fp4" } else { "q8" }
+    }
+
+    /// `BLOOMERY_PASS_ATTN`'s word for the attention's.
+    #[must_use]
+    pub fn pass_attn(&self) -> &'static str {
+        if self.tiles { "tiles" } else { "rows" }
+    }
+}
+
+/// What the load lacks for [`set_attention_tiles`]'s walk, as one word and in words; `None` where it runs: a prompt pass is
+/// attached and a layer admits it ([`bloomery_gpu::attention_h128::Binding::serves_tiles`]).
+fn attention_tiles_missing(
+    m: &GlimmerModel,
+) -> Result<Option<(&'static str, &'static str)>, GpuError> {
+    let body = m.body(WHAT)?;
+    Ok(if body.pass.is_none() {
+        Some((
+            "no-prompt-pass",
+            "no prompt pass is attached (a prompt fed by steps attends a row at a time)",
+        ))
+    } else if !body.bindings.iter().any(Binding::serves_tiles) {
+        Some((
+            "heads-not-served",
+            "no layer's heads and key store are ones the walk serves",
+        ))
+    } else {
+        None
+    })
+}
+
+/// Drop the captured graphs and keep the mode, so the next graph walk records the switches as they stand.
+fn drop_captures(m: &mut GlimmerModel) {
     let mode = m.mode();
     m.set_mode(match mode {
         StepMode::Graph => StepMode::Eager,
         StepMode::Eager => StepMode::Graph,
     });
     m.set_mode(mode);
-    Ok(())
 }
 
-/// Whether the load can run [`set_attention_fp4`]'s FP4 rows: a prompt pass is attached and its scratch holds the native
-/// FP4 columns ([`bloomery_gpu::attention_h128::Scratch::holds_wide_fp4`]: NVFP4 projections, a build with the product).
-pub fn attention_fp4_held(m: &GlimmerModel) -> Result<bool, GpuError> {
+/// What the load lacks for [`set_attention_fp4`]'s FP4 rows, as one word and in words; `None` where it runs: a prompt pass is
+/// attached and its scratch holds the native FP4 columns ([`bloomery_gpu::attention_h128::Scratch::holds_wide_fp4`]).
+fn attention_fp4_missing(
+    m: &GlimmerModel,
+) -> Result<Option<(&'static str, &'static str)>, GpuError> {
     let body = m.body(WHAT)?;
-    Ok(body
-        .pass
-        .as_ref()
-        .is_some_and(|p| p.b.attention.holds_wide_fp4()))
+    Ok(match body.pass.as_ref() {
+        None => Some((
+            "no-prompt-pass",
+            "no prompt pass is attached (a prompt fed by steps runs the step's projections)",
+        )),
+        Some(p) if p.b.attention.holds_wide_fp4() => None,
+        Some(_) if !bloomery_gpu::NATIVE_FP4 => {
+            Some(("no-fp4-product", "this build has no native FP4 product"))
+        }
+        Some(_) => Some((
+            "projections-not-nvfp4",
+            "the pass holds no FP4 columns (no layer's attention projections are NVFP4)",
+        )),
+    })
 }
 
 /// Whether a pass unit or a verify of `rows` rows takes the dense block's wide arm ([`crate::wide`]): never while

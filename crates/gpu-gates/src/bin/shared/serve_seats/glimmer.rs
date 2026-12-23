@@ -74,8 +74,8 @@ use bloomery_gpu_gates::{GateError, llama_launch};
 use bloomery_gpu_glimmer::pass::Pass;
 use bloomery_gpu_glimmer::{
     GlimmerBody, GlimmerSeq, PASS_ROWS, PrefillMode, VERIFY_ROWS, attach_pass, prefill_inputs,
-    prefill_mode, prompt, seq_bytes, seq_resume, seq_resume_prefix, seq_save, set_attention_fp4,
-    set_draft_taps, unit_rows,
+    prefill_mode, prompt, seq_bytes, seq_resume, seq_resume_prefix, seq_save, set_draft_taps,
+    set_prompt_arms, unit_rows,
 };
 use bloomery_levers::{Levers, ResidencyPick};
 use gguf::Split;
@@ -128,7 +128,7 @@ const USAGE: &str = "usage: bloomery-serve --model glimmer [-m PATH | --hf <repo
 
 /// The levers this seat acts on: the draft (`BLOOMERY_DRAFT`, `BLOOMERY_MTP_WIDTH`), the plan's
 /// card budget; how a prompt is fed (`BLOOMERY_PREFILL`) and the rows its attention
-/// projections read (`BLOOMERY_PROJ_ACT`); the placed load's page-cache drops
+/// projections read (`BLOOMERY_PROJ_ACT`) and its attention walks (`BLOOMERY_PASS_ATTN`); the placed load's page-cache drops
 /// (`BLOOMERY_CARD_DONTNEED`); the engine thread's pin ([`pin::engine`]); the host legs' lane
 /// rule, which the common run sets; the start screen and the schema jump. The host set's load
 /// (populate, lock, `BLOOMERY_R8`) is not among them: the model has no host expert set.
@@ -138,6 +138,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
     bloomery_levers::PREFILL,
     bloomery_levers::PROJ_ACT,
+    bloomery_levers::PASS_ATTN,
     bloomery_levers::CARD_DONTNEED,
     bloomery_levers::PIN_MAIN,
     bloomery_levers::HOST_LANES,
@@ -182,23 +183,26 @@ fn feed_of() -> Result<PrefillMode, GateError> {
     Ok(prefill_mode(&levers)?)
 }
 
-/// `BLOOMERY_PROJ_ACT` as this seat reads it: whether the pass's NVFP4 attention projections read FP4 rows.
-fn proj_fp4() -> Result<bool, GateError> {
-    let levers = Levers::from_env().map_err(|e| e.to_string())?;
-    Ok(levers.proj_act_fp4())
-}
-
 /// Refuse `BLOOMERY_PREFILL=steps` beside a lever that needs the prompt pass: a draft, whose verify pass walks the pass's
-/// buffers, and `BLOOMERY_PROJ_ACT=fp4`, which only a pass's units read.
+/// buffers, and a named `BLOOMERY_PROJ_ACT=fp4` or `BLOOMERY_PASS_ATTN=tiles`, which only a pass's units read (unset, both
+/// levers fall back to the steps' arms).
 fn refuse_beside_steps() -> Result<(), GateError> {
     let levers = Levers::from_env().map_err(|e| e.to_string())?;
     if prefill_mode(&levers)? != PrefillMode::Steps {
         return Ok(());
     }
-    if levers.proj_act_fp4() {
+    if levers.proj_act_fp4() == Some(true) {
         return Err(
             "BLOOMERY_PREFILL=steps with BLOOMERY_PROJ_ACT=fp4: only the prompt pass's units read FP4 \
              rows; serve BLOOMERY_PREFILL=batch (default) or unset BLOOMERY_PROJ_ACT"
+                .into(),
+        );
+    }
+    if levers.pass_attn_tiles() == Some(true) {
+        return Err(
+            "BLOOMERY_PREFILL=steps with BLOOMERY_PASS_ATTN=tiles: only the prompt pass's units \
+             attend on the tensor cores; serve BLOOMERY_PREFILL=batch (default) or unset \
+             BLOOMERY_PASS_ATTN"
                 .into(),
         );
     }
@@ -293,8 +297,9 @@ impl Glimmer {
                     .into(),
             );
         }
-        // Refused by name on a load that has nothing to read FP4 rows.
-        set_attention_fp4(&mut m, proj_fp4()?)?;
+        // The pass's arms: a named word refused where the load cannot run it, an unset one the faster arm the load can run.
+        let levers = Levers::from_env().map_err(|e| e.to_string())?;
+        let arms = set_prompt_arms(&mut m, levers.proj_act_fp4(), levers.pass_attn_tiles())?;
         // Open the DFlash2 draft and arm the target's feature taps BEFORE capturing the step graph
         // so the captured step and verify graphs record the tap copies.
         let dspark = match a.draft {
@@ -401,7 +406,17 @@ impl Glimmer {
             .w("pin_main", if a.pin_main { "on" } else { "off" })
             .w("pinned", pinned);
         let r = match pass_rows {
-            Some(rows) => r.u("pass_rows", rows),
+            Some(rows) => {
+                let mut r = r.u("pass_rows", rows).w("proj_act", arms.proj_act());
+                if let Some(why) = arms.fp4_fallback {
+                    r = r.w("proj_act_why", why);
+                }
+                r = r.w("pass_attn", arms.pass_attn());
+                match arms.tiles_fallback {
+                    Some(why) => r.w("pass_attn_why", why),
+                    None => r,
+                }
+            }
             None => r,
         };
         r.f("load_s", total.as_secs_f64()).eprint();

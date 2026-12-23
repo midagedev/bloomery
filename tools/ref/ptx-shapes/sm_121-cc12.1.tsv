@@ -898,3 +898,6 @@ generate_ds41 q4k_w4a16_rm 0 0
 generate_ds41 q8_0_w8a16 0 0
 generate_ds41 swiglu_bf16_pairs 0 0
 generate_ds41 to_bf16_pairs 0 0
+# derived, not measured on this card: gqa_prefill_flash_h128 is gqa_prefill_flash's walk with a window, a ring and more than one pack of 8 heads;
+# measured 0/0 on sm_120a (cc 12.0, 2026-12-23). The first scan on this card confirms the row or turns it red.
+generate_ds41   gqa_prefill_flash_h128                   0           0

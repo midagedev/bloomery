@@ -1,0 +1,31 @@
+# Quality of the two levers of Glimmer's prompt pass, before either is a default: BLOOMERY_PROJ_ACT (q8 | fp4, the attention projections' rows) and
+# BLOOMERY_PASS_ATTN (rows | tiles, the attention walk). score_glimmer through tools/quality.sh, --path warm: the document's prompt runs through the
+# pass, then 128 ids by exact steps, so a row shows what the arm left in the K/V. Untimed: no lease, the card's gate lock only.
+# Reference: the pass on the step's rows (--rows-exact, tiles off). Every arm scores the same rows.
+# Set 1: 54 documents, 6 each of English, Korean and code at 512, 4,096 and 16,384 prompt ids, 6,912 rows an arm. Set 2: 6 documents, 2 a domain, at
+#   49,152 prompt ids, 768 rows.
+# Set 3 (added before its own run, with three arms of set 1 read): the Q4_K GGUF, 18 of set 1's documents, 2 a group; its projections are q8 in every arm.
+#   Prediction: tiles within +-0.001 of rows, paired, as on the folder.
+# What each arm rounds [read]: every served arm runs the dense block on 4-bit rows (q8+rows, today's default, included); fp4 rounds the projections' rows
+#   to 4 bits; tiles rounds the query rows and the attention weights to f16, relative 5e-4, against the ~4e-3 of an 8-bit row and the ~6e-2 of a 4-bit one.
+# Prediction [derived from the 12-document reading, q8+rows 0.0039 +- 0.0008 and fp4+rows 0.0061 +- 0.0013, 2026-12-22]:
+#   q8+rows 0.003..0.005; fp4+rows 0.004..0.008; q8+tiles q8+rows +- 0.001 (f16 is under the dense block's rounding);
+#   fp4+tiles 0.004..0.009; PPL ratio 1 +- 0.005 in all four; top-1 97.5..98.8 %.
+# At 49,152 ids: a key whose weight is under 2^-25 of its row's largest counts as zero. 49,152 such keys hold at most 1.5e-3 of the largest key's weight
+#   together, and the half-step rounding of the subnormal ones adds up to sqrt(49,152) x 3e-8 = 7e-6: under the f16 rounding of the kept ones. So tiles
+#   reads no higher against rows there than at 16,384.
+# The rule, fixed before the run (the user accepts a small precision cost for a large speed gain): a word becomes the default if, for fp4+tiles against
+#   the reference, the mean KLD is under 0.02, the 95 % interval of the PPL ratio lies in 0.99..1.01, and no domain-and-length group collapses (none
+#   over 0.04, no top-1 under 95 %). If fp4+tiles fails and one word alone passes, that word alone is the default. A word that fails stays off.
+kind: calibration
+question: what do fp4 projections and the tensor-core attention walk cost in KLD, top-1 and PPL on Glimmer's prompt pass, alone and together?
+term: mean KLD of fp4+tiles against --rows-exact over 54 documents of 128 scored rows (512, 4096 and 16384 prompt ids), Muse Glimmer 1.5 NVFP4 folder,
+  RTX 5090
+unit: nat
+predict: 0.004..0.009
+condition: one binary for every arm, the same token set (quality.sh's .sig holds both), the prompt fed by the pass and the scored rows by steps; the arm's
+  head line in its log names the words that ran
+reason: the default of BLOOMERY_PROJ_ACT and BLOOMERY_PASS_ATTN; both are measured faster on the RTX 5090 and off until this reading
+decide-in: both words become the default where the load can run them, then the timed A/B of the defaults
+decide-below: the same; the 12-document reading was high, say so in the report
+decide-above: up to 0.02 the rule still passes: both on, and the paired difference of each word is reported; past 0.02 the word whose own arm is over stays off
