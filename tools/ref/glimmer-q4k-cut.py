@@ -5,7 +5,7 @@ head, every tensor in the file's stored bytes.
     PYTHONPATH=<llama.cpp>/gguf-py python3 tools/ref/glimmer-q4k-cut.py SRC.gguf OUT_DIR [--layers 4]
 
 It writes `OUT_DIR/Muse-Glimmer-1.5-30B-INT4-Q4_K-cut<N>.gguf` (the box's fixture root keeps it as
-`/models/fixtures/glimmer-q4k/`, which `gate_glimmer_body` reads) and then reads the cut back against the source tensor by
+`/models/fixtures/glimmer-q4k/`, where `gate_glimmer_body` reads the cut of 4 layers and `gate_glimmer_host` the one of 10) and then reads the cut back against the source tensor by
 tensor, byte for byte. The key/value block is the source's but for `muse-glimmer.block_count` (N), the per-layer
 `muse-glimmer.attention.sliding_window_pattern` (its first N entries) and `general.name` and `general.description` (which say
 what the file is).

@@ -1272,6 +1272,14 @@ name = "gate_glimmer_body"
 required-features = ["glimmer"]
 # --- end glimmer-body ---
 
+# --- glimmer-host ---
+# gate_glimmer_host: Muse Glimmer's first layers on the host (--host-layers) on a ten-layer cut of Meta's Q4_K GGUF, against the
+# same file whole on the card and mainline llama.cpp's node dumps (refset::arch::glimmer::LCPP); fixture tier only.
+[[bin]]
+name = "gate_glimmer_host"
+required-features = ["glimmer"]
+# --- end glimmer-host ---
+
 # --- glimmer-dflash (round g5) ---
 # gate_glimmer_dflash: the Glimmer verify behind the session (a replay draft keeps the plain run's ids) and Meta's DFlash2
 # draft beside a GGUF target (lossless against the plain run, the pass's split printed).
