@@ -16,6 +16,7 @@
 qwen4exp	qwen38
 deepseek41	v41
 glm5next	glm5next
+glm_loop	glm54
 mimo2	mimo2
 nemotron_h	nemotron
 nemotron_h_moe	nemotron-bolt

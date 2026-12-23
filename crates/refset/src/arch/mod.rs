@@ -22,6 +22,7 @@ pub mod gemma_embedding;
 pub mod gemma_embedding2;
 pub mod glimmer;
 pub mod glm5next;
+pub mod glm_loop;
 pub mod hy4;
 pub mod inkling2;
 pub mod kimi_k3;
@@ -84,6 +85,7 @@ static BY_ARCH: &[(&str, &[&Family])] = &[
     (ernie55::ARCH, ernie55::FAMILIES),
     (ergo::ARCH, ergo::FAMILIES),
     (mistral5::ARCH, mistral5::FAMILIES),
+    (glm_loop::ARCH, glm_loop::FAMILIES),
 ];
 
 /// The families of architecture `arch`; none for one the table does not hold.
@@ -301,6 +303,7 @@ static INPUT_CHECKS: &[(&Family, InputCheck)] = &[
     (&glimmer::LCPP, glimmer::check_inputs),
     (&glimmer::nvfp4::HF, glimmer::nvfp4::check_inputs),
     (&glimmer::nvfp4::FX, glimmer::nvfp4::check_inputs),
+    (&glm_loop::fixture::TF, glm_loop::set::check_inputs),
 ];
 
 /// The set of family `f` at `path`, whose manifest is `man`, held to the family's content check ([`INPUT_CHECKS`]). The set's
@@ -333,7 +336,12 @@ mod tests {
 
     /// The fixture families whose real file's sets have no refset family: the card gates open
     /// those by name, or no gate reads the family yet. Each is checked in its own module.
-    const STANDALONE: [&str; 3] = ["fx-ik-qwen3moe", "fx-ik-deepseek41", "fx-np-ernie55"];
+    const STANDALONE: [&str; 4] = [
+        "fx-ik-qwen3moe",
+        "fx-ik-deepseek41",
+        "fx-np-ernie55",
+        "fx-tf-glm54",
+    ];
 
     /// The word a fixture cut adds to its sets' family word, the real twin's name without it:
     /// `fx_ref_mistrallarge4e128_a` twins `ref_mistrallarge4_a`. The cut keeps all 128 experts

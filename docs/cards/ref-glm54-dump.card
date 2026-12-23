@@ -1,0 +1,4 @@
+kind: exclusive
+reason: the glm_loop reference dump (tools/ref/glm54-dump.sh, torch CPU f32) holds the box's cores and about 50 GB;
+  a timed run beside it would be skewed; why now: the one-token body gate compares against these sets
+minutes: 2..6
