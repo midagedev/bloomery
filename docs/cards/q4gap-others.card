@@ -1,0 +1,13 @@
+# q4gap-others: BLOOMERY_OVERLAP on against off on the other core models of the common graph code: Mistral 5 Nano (MTP) and Muse Glimmer 1.5 NVFP4 (DFlash 2), RTX 5090.
+# [derived] of the eight early entries Nano's round runs none on its widest path and Glimmer's none but q8_0_w8a16 in its draft: 0 within the ruler. The form dropped before it (every entry behind such an edge) cost Nano 1.9 to 4.1 %.
+kind: noninf
+question: does a model that runs few or none of the early entries lose anything to the rule?
+term: tok/s @ conv.ids, struct.ids, prose.ids, Basalt's settings, BLOOMERY_OVERLAP on over off, one binary, RTX 5090 600 W
+unit: %
+rounds: 5
+predict: -0.4..0.8
+margin: 2 % — the least gain on a Qwen4 text in the first round of q4gap-chain; the dropped form lost up to 4.1 % here
+condition: one lease a model; one binary, the edges by the lever; greedy text; the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: the rule stays on for every model
+decide-below: name the entry that costs it and take it off the table, or keep the rule to the models that gain
+decide-above: read which edge paid and look for it in the other models
