@@ -18,13 +18,23 @@ use crate::GpuError;
 
 const WHAT: &str = "dspark::ring";
 
+/// The most positions a draft goes back without starting over ([`Positions::takes_back`]). The rows
+/// the positions past the cut wrote over are the oldest of the window; a draft that has fewer new rows
+/// than it took back reads the rest of them as its oldest context, which a proposal's quality may
+/// show and no kept token does. A prompt call feeds this many rows past a window
+/// (`app::dspark::CardDspark::feed_call`), so a cut this deep still has a whole window behind it.
+pub const CUT_REACH: usize = 512;
+
 /// Which positions the draft's context holds.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Positions {
     /// How far back a block reads its context: `None` is the whole context.
     window: Option<usize>,
     /// Positions appended or skipped so far: the next committed position.
     committed: u32,
+    /// The greatest `committed` since the reset: the rows written over reach to it, whatever a cut
+    /// took back.
+    end: u32,
     /// The latest positions [`Positions::skip`] passed without a row: a block
     /// that would read one of their slots is refused.
     skipped: Option<Range<u32>>,
@@ -39,6 +49,7 @@ impl Positions {
         Ok(Positions {
             window,
             committed: 0,
+            end: 0,
             skipped: None,
         })
     }
@@ -108,6 +119,7 @@ impl Positions {
     /// Commit `n` rows appended at `first` ([`Positions::check_append`]).
     pub fn append(&mut self, first: u32, n: usize) -> Result<(), GpuError> {
         self.committed = self.check_append(first, n)?;
+        self.end = self.end.max(self.committed);
         Ok(())
     }
 
@@ -129,6 +141,7 @@ impl Positions {
         if to > self.committed {
             self.skipped = Some(self.committed..to);
             self.committed = to;
+            self.end = self.end.max(to);
         }
         Ok(())
     }
@@ -166,9 +179,39 @@ impl Positions {
         Ok(())
     }
 
+    /// Whether a draft can go on from `to` after a cut: at most [`CUT_REACH`] positions below the greatest
+    /// position ever committed, whose rows are the ones written over, and with
+    /// a window of rows before the first one a later block can read, or every row from 0.
+    #[must_use]
+    pub fn takes_back(&self, to: u32) -> bool {
+        let held = self.skipped.as_ref().map_or(0, |g| g.end as usize);
+        let to_row = to as usize;
+        to <= self.committed
+            && self.end as usize - to_row <= CUT_REACH
+            && to_row > held
+            && (held == 0 || self.window.is_some_and(|w| to_row - held >= w))
+    }
+
+    /// Take back the positions from `to` on. Refused for a `to` past the committed position, or one
+    /// inside or before the skipped positions, whose rows were never here.
+    pub fn cut(&mut self, to: u32) -> Result<(), GpuError> {
+        if to > self.committed || self.skipped.as_ref().is_some_and(|g| to <= g.end) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a cut to position {to} of {} committed, {:?} skipped",
+                    self.committed, self.skipped
+                ),
+            ));
+        }
+        self.committed = to;
+        Ok(())
+    }
+
     /// No committed position and nothing skipped.
     pub fn reset(&mut self) {
         self.committed = 0;
+        self.end = 0;
         self.skipped = None;
     }
 }
@@ -217,6 +260,27 @@ mod tests {
         assert_eq!(p.ring_rows(), 4);
         p.check_block(14)
             .expect("the window holds only appended rows");
+
+        p.append(14, 4).expect("four more");
+        assert!(p.cut(19).is_err(), "a cut forward");
+        assert!(p.cut(10).is_err(), "a cut into the gap");
+        p.cut(15).expect("a cut back");
+        assert_eq!(p.committed(), 15);
+        p.append(15, 1).expect("a row after the cut");
+        assert_eq!(
+            (p.committed(), p.end),
+            (16, 18),
+            "a cut keeps the written end"
+        );
+
+        // A second cut counts from the greatest position written, not from where the first one left.
+        let mut deep = Positions::new(Some(8)).expect("a window");
+        deep.append(0, 2000).expect("rows");
+        assert!(deep.takes_back(1488) && !deep.takes_back(1487), "the reach");
+        deep.cut(1600).expect("a cut");
+        deep.append(1600, 10).expect("rows after it");
+        assert!(!deep.takes_back(1487), "past the reach below 2000");
+        assert!(!deep.takes_back(1611), "a position never committed");
 
         p.reset();
         assert_eq!(p.committed(), 0);

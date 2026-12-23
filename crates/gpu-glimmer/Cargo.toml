@@ -16,3 +16,4 @@ bloomery-levers = { path = "../levers" }
 bloomery-model = { path = "../model" }
 bloomery-models = { path = "../models" }
 bloomery-runtime = { path = "../runtime" }
+bloomery-threads = { path = "../threads" }

@@ -217,6 +217,17 @@ pub struct Read {
     pub source: Option<FolderSource>,
 }
 
+/// What the start asks of the card a seat fits its model to ([`Tiered::fit`]).
+pub struct Fit<'a> {
+    pub path: &'a Path,
+    pub levers: &'a Levers,
+    /// One slot's context (its share of a `--ctx-size` total), where the command line gives it.
+    pub ctx: Option<usize>,
+    pub place: Option<Place>,
+    /// The slots the command line gives, one where it gives none or `auto`.
+    pub slots: NonZeroUsize,
+}
+
 /// The GGUF split at `path` ([`read_file`]) for the seat `family`, which serves `serves` files: a
 /// directory is refused by name. The model a seat that reads no checkpoint folder takes
 /// ([`Tiered::read_model`]).
@@ -351,6 +362,13 @@ pub trait Tiered: Seat + Sized + 'static {
     /// once ([`Read`]).
     fn read_model(path: &Path) -> Result<Read, GateError> {
         read_split(path, Self::FAMILY, Self::SERVES)
+    }
+
+    /// The part of `read` the card runs, for a seat whose host runs the rest: asked once, right after
+    /// the read, with the start's own flags, slots and placement (`to`), so what it leaves the card is
+    /// what [`run`] then plans. What it settles stays in `flags`. The default is the whole model.
+    fn fit(read: Read, _flags: &mut Self::Flags, _to: &Fit<'_>) -> Result<Read, GateError> {
+        Ok(read)
     }
 
     /// Whether this seat's explicit flags select the one-token prompt feed.
@@ -890,11 +908,26 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     let (a, mut flags) = a;
     let side = side.read()?;
     let path = ref_model_path()?;
+    let fit_slots = a
+        .parallel
+        .and_then(NonZeroUsize::new)
+        .unwrap_or(NonZeroUsize::MIN);
     let Read {
         split,
         mut tokenizer,
         source,
-    } = S::read_model(&path)?;
+    } = S::fit(
+        S::read_model(&path)?,
+        &mut flags,
+        &Fit {
+            path: &path,
+            levers: &levers,
+            // `a.ctx` is the slots' total: each takes its floor share, as the plan splits it.
+            ctx: a.ctx.map(|total| total / fit_slots),
+            place: a.place,
+            slots: fit_slots,
+        },
+    )?;
     let first = split
         .shard(0)
         .ok_or_else(|| format!("{} opened with no shard", path.display()))?;

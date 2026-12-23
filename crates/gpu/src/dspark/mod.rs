@@ -173,6 +173,37 @@ pub trait DraftLayers {
     /// Forget every context row: a new generation.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError>;
 
+    /// Whether [`DraftLayers::cut`] is served; not by default.
+    fn cuts(&self) -> bool {
+        false
+    }
+
+    /// The context rows on the host ([`LayersMark`]), or `None` for layers that cannot give them
+    /// back, the default. `last` is a mark of these layers no longer wanted, whose pages this one
+    /// takes. Waits for the card.
+    fn mark(&self, _gpu: &Gpu, _last: Option<LayersMark>) -> Result<Option<LayersMark>, GpuError> {
+        Ok(None)
+    }
+
+    /// Put back the context rows of `mark`, which these layers made. Waits for the card.
+    fn put(&mut self, _gpu: &Gpu, _mark: &LayersMark) -> Result<(), GpuError> {
+        Err(GpuError::State {
+            what: WHAT,
+            missing: "a context these layers can put back",
+        })
+    }
+
+    /// Take back the last `n` context rows. The rows a later append wrote over are not brought back:
+    /// up to `n` of the oldest rows a block reads are then of positions past the cut until as many
+    /// rows have been appended.
+    fn cut(&mut self, n: usize) -> Result<(), GpuError> {
+        let _ = n;
+        Err(GpuError::State {
+            what: WHAT,
+            missing: "a context these layers can cut",
+        })
+    }
+
     /// Whether the captured graphs replay what the layers would enqueue now.
     /// The owner stages that replay's rows, asks, then launches, and never
     /// asks before an eager pass. Layers whose captures bake in a setting a
@@ -184,6 +215,40 @@ pub trait DraftLayers {
 
     /// Card bytes these layers hold at `ctx` positions.
     fn card_bytes(&self, ctx: usize) -> u64;
+}
+
+/// A draft layers' context on the host ([`DraftLayers::mark`]): where its rows start, how many, and
+/// each layer's K and V planes.
+pub struct LayersMark {
+    pub base: Option<u32>,
+    pub count: usize,
+    pub planes: Vec<Vec<u16>>,
+}
+
+/// A draft's context on the host ([`DsparkBody::mark`]), at the position it was taken.
+pub struct DraftMark {
+    positions: Positions,
+    layers: LayersMark,
+}
+
+impl DraftMark {
+    /// The position the draft stood at.
+    #[must_use]
+    pub fn at(&self) -> u32 {
+        self.positions.committed()
+    }
+
+    /// The host bytes it holds.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.layers.planes.iter().map(|p| size_of_val(&p[..])).sum()
+    }
+
+    /// Whether a draft put back here can stand at `to` ([`DsparkBody::go_back`]).
+    #[must_use]
+    pub fn returns(&self, to: u32) -> bool {
+        self.positions.takes_back(to)
+    }
 }
 
 /// Where the block's embedded rows come from.
@@ -1061,6 +1126,48 @@ impl<L: DraftLayers> DsparkBody<L> {
         let n = usize::try_from(committed)
             .map_err(|_| GpuError::shape(WHAT, format!("a seat of {committed} positions")))?;
         self.positions.append(0, n)
+    }
+
+    /// The draft's context on the host, for [`DsparkBody::go_back`]; `None` where the layers keep no
+    /// such copy. `last` is a mark of this draft no longer wanted, whose pages this one takes. Waits for
+    /// the card.
+    pub fn mark(&self, gpu: &Gpu, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
+        let last = last.map(|m| m.layers);
+        Ok(self.layers.mark(gpu, last)?.map(|layers| DraftMark {
+            positions: self.positions.clone(),
+            layers,
+        }))
+    }
+
+    /// Whether the layers can take rows back ([`DraftLayers::cuts`]).
+    #[must_use]
+    pub fn cuts(&self) -> bool {
+        self.layers.cuts()
+    }
+
+    /// Whether the draft can take back the positions from `to` on where it stands
+    /// ([`DsparkBody::cut`]).
+    #[must_use]
+    pub fn takes_back(&self, to: u32) -> bool {
+        self.layers.cuts() && self.positions.takes_back(to)
+    }
+
+    /// Take back the positions from `to` on ([`DraftLayers::cut`]). Refused by name where
+    /// [`DsparkBody::takes_back`] says no.
+    pub fn cut(&mut self, to: u32) -> Result<(), GpuError> {
+        let n = self.positions.committed().saturating_sub(to) as usize;
+        self.positions.cut(to)?;
+        if n > 0 {
+            self.layers.cut(n)?;
+        }
+        Ok(())
+    }
+
+    /// Put back `mark`'s context and stand at `to`, at or before it. Waits for the card.
+    pub fn go_back(&mut self, gpu: &Gpu, mark: &DraftMark, to: u32) -> Result<(), GpuError> {
+        self.layers.put(gpu, &mark.layers)?;
+        self.positions = mark.positions.clone();
+        self.cut(to)
     }
 
     /// Forget the sequence: no committed position, the layers' context

@@ -9,6 +9,8 @@
 //! another store shape; a prefix of 0 positions (reset instead); a prefix past the state; or a
 //! prefix whose depth a sliding-window ring no longer holds.
 
+use std::sync::Arc;
+
 use bloomery_gpu::attention_h128::{Cache, CacheStorage};
 use bloomery_gpu::checkpoint::saved::{Identity, SeqView};
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
@@ -104,6 +106,52 @@ pub struct GlimmerSeq {
     positions: u32,
     written_end: u32,
     layers: Vec<SavedLayer>,
+    /// The body's mark at the save ([`seq_mark`]), which a prefix too deep for the rings goes back to.
+    mark: Option<Arc<RingMark>>,
+    /// Whether the seat's draft can only go on from the mark: a prefix past it is cut back to it.
+    to_mark: bool,
+    /// The host bytes the seat holds beside this state ([`GlimmerSeq::beside`]).
+    beside: usize,
+}
+
+/// The window layers' rings on the host, holding a cut to where a prompt ended ([`seq_mark`]). The full layers keep
+/// every position, so the rings are all a deep cut lacks: a reply longer than a ring's slack leaves a
+/// chat's next prompt, which drops the reply's reasoning, a cut to about here.
+pub struct RingMark {
+    at: u32,
+    /// The greatest written end of the rings when they were copied: past `at` by the reply's rows, or
+    /// what the prompt took back.
+    end: u32,
+    /// The rings; a full layer's entry holds no row.
+    layers: Vec<SavedLayer>,
+}
+
+impl RingMark {
+    /// The position the prompt ended at.
+    pub(crate) fn at(&self) -> u32 {
+        self.at
+    }
+
+    fn bytes(&self) -> usize {
+        self.layers.iter().map(|l| l.storage.bytes()).sum()
+    }
+
+    /// Whether the rings as they were here keep a cut to `n` on stores of `ctx` positions.
+    pub(crate) fn keeps(&self, n: u32, ctx: usize) -> bool {
+        n > 0 && n <= self.at && rings_keep(&self.layers, self.end - n, ctx)
+    }
+}
+
+/// Whether every layer keeps a cut `depth` positions below the written end.
+fn rings_keep(layers: &[SavedLayer], depth: u32, ctx: usize) -> bool {
+    layers.iter().all(|l| {
+        runtime::stores::cut_depth_keeps(
+            u64::from(depth),
+            l.rows as u64,
+            ctx as u64,
+            l.window as u64,
+        )
+    })
 }
 
 impl GlimmerSeq {
@@ -119,26 +167,44 @@ impl GlimmerSeq {
         self.layers
             .iter()
             .fold(0usize, |n, layer| n.saturating_add(layer.storage.bytes()))
+            .saturating_add(self.mark.as_ref().map_or(0, |m| m.bytes()))
+            .saturating_add(self.beside)
     }
 
-    /// Longest prefix of at most `n` positions a resume can stand at, or `0` if any sliding-window
-    /// ring no longer retains the required depth from `written_end`.
+    /// This state beside `bytes` more of the seat's own, whose draft goes on from the mark alone where
+    /// `to_mark`.
+    #[must_use]
+    pub fn beside(mut self, bytes: usize, to_mark: bool) -> GlimmerSeq {
+        self.beside = bytes;
+        self.to_mark = to_mark;
+        self
+    }
+
+    /// Whether the rings of the save itself keep a cut to `n`.
+    fn rings_keep(&self, n: u32) -> bool {
+        n <= self.written_end && rings_keep(&self.layers, self.written_end - n, self.who.ctx)
+    }
+
+    /// Longest prefix of at most `n` positions a resume can stand at: `n` where the rings or the mark's
+    /// keep it, the mark's own position where only that is left, or `0`. A mark whose rings were already
+    /// written past their slack when they were copied keeps not even its own position.
     #[must_use]
     pub fn keep_point(&self, n: u32) -> u32 {
         if self.positions == 0 || n == 0 {
             return 0;
         }
         let n = n.min(self.positions);
-        let end = self.written_end;
-        if n > end {
-            return 0;
+        let ctx = self.who.ctx;
+        let mark = self.mark.as_ref();
+        let keeps = |n: u32| self.rings_keep(n) || mark.is_some_and(|m| m.keeps(n, ctx));
+        let at = mark.map(|m| m.at()).filter(|&at| at <= n && keeps(at));
+        if let Some(at) = at.filter(|_| self.to_mark) {
+            return at;
         }
-        let depth = u64::from(end - n);
-        let ctx = self.who.ctx as u64;
-        let keeps = self.layers.iter().all(|layer| {
-            runtime::stores::cut_depth_keeps(depth, layer.rows as u64, ctx, layer.window as u64)
-        });
-        if keeps { n } else { 0 }
+        if keeps(n) {
+            return n;
+        }
+        at.unwrap_or(0)
     }
 }
 
@@ -165,6 +231,57 @@ pub fn seq_save(m: &mut GpuModel<GlimmerBody>) -> Result<GlimmerSeq, GpuError> {
     let pos = m.pos();
     let (gpu, _, body) = m.body_parts(WHAT)?;
     body.save_seq(gpu, pos)
+}
+
+/// Note that a prompt ended where `m` stands, for a later cut back to here. The rings keep such a cut
+/// until a reply runs past their slack; [`seq_mark`] copies them before that
+/// ([`GlimmerBody::mark_due`]), so a short reply costs no copy.
+pub fn seq_prompt_end(m: &mut GpuModel<GlimmerBody>) -> Result<(), GpuError> {
+    let pos = m.pos();
+    let (_, _, body) = m.body_parts(WHAT)?;
+    body.due = (pos > 0 && body.held == pos).then_some(pos);
+    Ok(())
+}
+
+/// Keep `m`'s window rings on the host as they stand, for a cut back to where the last prompt ended
+/// deeper than the rings' slack will be ([`GlimmerBody::cut_keeps`]), and the host layers' keys such a
+/// cut reads; nothing where the mark is taken already. One mark a sequence: the next replaces it.
+/// Refused by name on a poisoned model.
+pub fn seq_mark(m: &mut GpuModel<GlimmerBody>) -> Result<(), GpuError> {
+    if let Some(fault) = m.poisoned() {
+        return Err(GpuError::Poisoned { what: WHAT, fault });
+    }
+    let pos = m.pos();
+    let (gpu, _, body) = m.body_parts(WHAT)?;
+    let Some(at) = body.due.take().filter(|_| body.held == pos) else {
+        return Ok(());
+    };
+    // The last mark's pages where no saved state holds it: this one's rings are as large.
+    let last = body.mark.take().and_then(Arc::into_inner);
+    let mut layers = last.map_or_else(Vec::new, |m| m.layers);
+    for (store, binding) in body.stores.iter().zip(&body.bindings).skip(layers.len()) {
+        let (rows, kv_heads) = (store.capacity(), binding.kv_heads());
+        let take = if rows < body.ctx { rows } else { 0 };
+        layers.push(SavedLayer {
+            kv_heads,
+            rows,
+            window: binding.window(),
+            take,
+            storage: alloc_storage(store, kv_heads, take)?,
+        });
+    }
+    let copied = read_layers(gpu.stream(), &body.stores, &mut layers);
+    let synced = sync_stream(gpu.stream());
+    copied.and(synced)?;
+    body.mark = Some(Arc::new(RingMark {
+        at,
+        end: body.at.max(pos),
+        layers,
+    }));
+    if let Some(host) = body.host.as_mut() {
+        host.head_mut().mark(at as usize);
+    }
+    Ok(())
 }
 
 /// Restore `s` whole onto `m`. Refused by name for an empty state (reset instead).
@@ -209,7 +326,13 @@ pub fn seq_resume_prefix(
         Ok(false)
     })?;
     let (_, _, body) = m.body_parts(WHAT)?;
-    body.stand_at(at, s.written_end);
+    let mark = s.mark.as_ref();
+    let end = match mark {
+        Some(mark) if !s.rings_keep(at) => mark.end,
+        _ => s.written_end,
+    };
+    body.stand_at(at, end);
+    body.mark = mark.filter(|m| m.at() <= at).cloned();
     Ok(at)
 }
 
@@ -460,13 +583,33 @@ impl GlimmerBody {
             positions: pos,
             written_end: end,
             layers,
+            mark: self.mark.clone(),
+            to_mark: false,
+            beside: 0,
         })
+    }
+
+    /// Put the rings back as `mark` holds them, the written end with them.
+    pub(crate) fn put_rings(&mut self, gpu: &Gpu, mark: &RingMark) -> Result<(), GpuError> {
+        let stream = gpu.stream();
+        let wrote = write_layers(stream, &mut self.stores, &mark.layers, 0, self.ctx);
+        let synced = sync_stream(stream);
+        wrote.and(synced)?;
+        self.at = mark.end;
+        Ok(())
     }
 
     fn put_seq(&mut self, gpu: &Gpu, s: &GlimmerSeq, at: u32) -> Result<(), GpuError> {
         self.clear_stores(gpu)?;
         let stream = gpu.stream();
-        let wrote = write_layers(stream, &mut self.stores, &s.layers, at, self.ctx);
+        let mut wrote = write_layers(stream, &mut self.stores, &s.layers, at, self.ctx);
+        if let Some(mark) = s
+            .mark
+            .as_ref()
+            .filter(|_| wrote.is_ok() && !s.rings_keep(at))
+        {
+            wrote = write_layers(stream, &mut self.stores, &mark.layers, 0, self.ctx);
+        }
         let synced = sync_stream(stream);
         wrote.and(synced)?;
         self.held = at;
@@ -917,12 +1060,28 @@ fn copy_to_device<T>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::body::outruns;
     use super::*;
     use std::path::PathBuf;
 
-    #[test]
-    fn keep_point_respects_sliding_window_reach() {
-        let seq = GlimmerSeq {
+    fn layer(rows: usize, window: usize) -> SavedLayer {
+        SavedLayer {
+            kv_heads: 2,
+            rows,
+            window,
+            take: 0,
+            storage: SavedStorage::F16 {
+                k: Vec::new(),
+                v: Vec::new(),
+            },
+        }
+    }
+
+    /// A state of `positions` on stores of 8,192: a plane and a ring of 2,560 rows over a window of
+    /// 2,048, whose cuts reach `2560 - 2048 + 1 = 513` positions below the written end.
+    fn state(positions: u32, mark: Option<(u32, u32)>) -> GlimmerSeq {
+        let layers = || vec![layer(8192, 0), layer(2560, 2048)];
+        GlimmerSeq {
             who: Identity {
                 arch: "muse-glimmer",
                 file: PathBuf::from("test.gguf"),
@@ -930,38 +1089,74 @@ mod tests {
                 ctx: 8192,
             },
             full_kv: KvPair::F16,
-            positions: 3000,
-            written_end: 3000,
-            layers: vec![
-                SavedLayer {
-                    kv_heads: 2,
-                    rows: 8192,
-                    window: 0,
-                    take: 3000,
-                    storage: SavedStorage::F16 {
-                        k: Vec::new(),
-                        v: Vec::new(),
-                    },
-                },
-                SavedLayer {
-                    kv_heads: 2,
-                    rows: 2560,
-                    window: 2048,
-                    take: 2560,
-                    storage: SavedStorage::F16 {
-                        k: Vec::new(),
-                        v: Vec::new(),
-                    },
-                },
-            ],
-        };
-        // Full prefix and cuts within `ring_cut_reach(2560, 2048) = 2560 - 2048 + 1 = 513`
-        // positions keep the prefix.
+            positions,
+            written_end: positions,
+            layers: layers(),
+            mark: mark.map(|(at, end)| {
+                Arc::new(RingMark {
+                    at,
+                    end,
+                    layers: layers(),
+                })
+            }),
+            to_mark: false,
+            beside: 0,
+        }
+    }
+
+    #[test]
+    fn keep_point_respects_sliding_window_reach() {
+        let seq = state(3000, None);
         assert_eq!(seq.keep_point(3000), 3000);
         assert_eq!(seq.keep_point(2600), 2600);
         assert_eq!(seq.keep_point(2487), 2487);
         // Past the 513-position reach, the ring overwrote needed keys -> 0.
         assert_eq!(seq.keep_point(2486), 0);
         assert_eq!(seq.keep_point(0), 0);
+    }
+
+    /// A cut too deep for the rings goes back to the mark's: to within its own reach below it, to the
+    /// mark itself from between the two, and nowhere below. A mark whose rings were written past it
+    /// reaches less far, and a draft that goes on from the mark alone takes every cut past it there.
+    #[test]
+    fn keep_point_goes_back_to_the_mark() {
+        let seq = state(6000, Some((3000, 3000)));
+        assert_eq!(seq.keep_point(5900), 5900);
+        assert_eq!(seq.keep_point(4000), 3000);
+        assert_eq!(seq.keep_point(2990), 2990);
+        assert_eq!(seq.keep_point(2487), 2487);
+        assert_eq!(seq.keep_point(2486), 0);
+        let seq = state(6000, Some((3000, 3100)));
+        assert_eq!(seq.keep_point(2587), 2587);
+        assert_eq!(seq.keep_point(2586), 0);
+        let seq = state(6000, Some((3000, 3000))).beside(0, true);
+        assert_eq!(seq.keep_point(6000), 3000);
+        assert_eq!(seq.keep_point(2990), 2990);
+    }
+
+    /// The mark taken at the last row [`GlimmerBody::mark_due`] lets by keeps a cut 128 positions below
+    /// the prompt's end, where a schema's opening ids rode the prompt's call.
+    #[test]
+    fn a_mark_taken_when_due_reaches_below_the_prompts_end() {
+        let past = (0..).take_while(|&n| !outruns(n, 1)).count() as u32;
+        let seq = state(6000, Some((3000, 3000 + past)));
+        assert_eq!(seq.keep_point(2872), 2872);
+        assert_eq!(seq.keep_point(4000), 3000);
+    }
+
+    /// A mark copied when its rings already stood past their slack above it (600 positions here, of a
+    /// reach of 513) is no place to go back to: the rows below it are overwritten. What the save's own
+    /// rings keep still stands, for a draft that goes on from the mark alone too.
+    #[test]
+    fn keep_point_passes_over_a_mark_past_its_slack() {
+        for to_mark in [false, true] {
+            let seq = state(6000, Some((3000, 3600))).beside(0, to_mark);
+            assert_eq!(seq.keep_point(5900), 5900, "to_mark {to_mark}");
+            assert_eq!(seq.keep_point(4000), 0, "to_mark {to_mark}");
+            assert_eq!(seq.keep_point(3000), 0, "to_mark {to_mark}");
+        }
+        // The save's own rings reach a mark the mark's do not.
+        let seq = state(3500, Some((3000, 3600))).beside(0, true);
+        assert_eq!(seq.keep_point(3500), 3000);
     }
 }

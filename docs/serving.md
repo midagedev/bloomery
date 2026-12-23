@@ -1581,7 +1581,7 @@ with the seat's usage, before `--hf` downloads anything.
 | `minimaxm3` | N or `auto` | no, slots step in turn | yes | no | no | |
 | `mistrallarge4` | N or `auto` | no, slots step in turn | yes | no | yes (Pixtral) | |
 | `flint` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
-| `glimmer` | N or `auto` | no, slots step in turn | yes | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
+| `glimmer` | N or `auto` | no, slots step in turn | yes | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`), `--host-layers N\|auto` (a GGUF file) |
 | `hy4` | N or `auto` | no, slots step in turn | no | no | no | |
 | `musespark` | N or `auto` | no, slots step in turn | yes | no | no | |
 | `ergo` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |

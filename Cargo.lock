@@ -338,6 +338,7 @@ dependencies = [
  "bloomery-model",
  "bloomery-models",
  "bloomery-runtime",
+ "bloomery-threads",
  "cuda-core",
 ]
 

@@ -1186,7 +1186,7 @@ pub(crate) enum Pre {
 
 impl Pre {
     /// The names this crate runs, as `tokenizer.ggml.pre` spells them.
-    pub(crate) const NAMES: [(&'static str, Pre); 24] = [
+    pub(crate) const NAMES: [(&'static str, Pre); 25] = [
         ("deepseek-v3", Pre::DeepseekV3),
         ("hunyuan-dense", Pre::DeepseekV3),
         ("joyai-llm", Pre::DeepseekV3),
@@ -1204,6 +1204,8 @@ impl Pre {
         ("lfm2", Pre::Llama3),
         ("minimax-m2", Pre::MiniMaxM2),
         ("gpt-4o", Pre::Gpt4o),
+        // llama.cpp reads `llama4` as `gpt-4o`, the same expression and flags.
+        ("llama4", Pre::Gpt4o),
         ("inkling2", Pre::Inkling2),
         ("gemma4", Pre::Gemma4),
         ("raon", Pre::Raon),

@@ -32,7 +32,8 @@
 
 use std::sync::Arc;
 
-use bloomery_gpu::dspark::{DraftLayers, DsparkBody};
+use bloomery_gpu::dspark::ring::CUT_REACH;
+use bloomery_gpu::dspark::{DraftLayers, DraftMark, DsparkBody};
 use bloomery_gpu::model::ChainBody;
 use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::CudaContext;
@@ -88,6 +89,8 @@ pub struct CardDspark<L: DraftLayers> {
     width: usize,
     /// Every position the target ran since the draft's reset reached it.
     follows: bool,
+    /// Whether its caller takes the draft back with the target ([`CardDspark::with_cuts`]).
+    cuts: bool,
     /// The draft's own device buffers, counted by the load.
     held: DraftHeld,
     /// [`CardDspark::resident_bytes`].
@@ -138,6 +141,7 @@ impl<L: DraftLayers> CardDspark<L> {
             pending: Vec::with_capacity(L::APPEND_GROUP * tap),
             width: tap,
             follows: true,
+            cuts: false,
             held,
             resident,
             taken,
@@ -174,6 +178,14 @@ impl<L: DraftLayers> CardDspark<L> {
         self.follows = false;
     }
 
+    /// The draft for a caller that takes it back with its target ([`CardDspark::go_back`]): a prompt
+    /// call then feeds it the rows such a cut needs past its window, where its layers can cut.
+    #[must_use]
+    pub fn with_cuts(mut self) -> CardDspark<L> {
+        self.cuts = self.body.cuts();
+        self
+    }
+
     /// Start the draft over at position 0, for a target that was reset.
     pub fn restart(&mut self) -> Result<(), GpuError> {
         self.reset()?;
@@ -203,7 +215,10 @@ impl<L: DraftLayers> CardDspark<L> {
         if !self.follows(t.pos()) {
             self.restart()?;
         }
-        let (window, width) = (self.shape.window.unwrap_or(ids.len()), self.width);
+        // Past the window, the rows a later cut needs before it (`ring::Positions::takes_back`).
+        let past = if self.cuts { CUT_REACH } else { 0 };
+        let keep = self.shape.window.map(|w| w + past);
+        let (window, width) = (keep.unwrap_or(ids.len()), self.width);
         let next = t.prompt_tapped(ids, window, &mut |first, rows| {
             self.skip_to(first)?;
             rows.chunks_exact(width)
@@ -212,6 +227,40 @@ impl<L: DraftLayers> CardDspark<L> {
         })?;
         self.flush()?;
         Ok(next)
+    }
+
+    /// The draft's context on the host where the draft follows its target, to go back to
+    /// ([`CardDspark::go_back`]); `None` for layers that keep no such copy. `last` is a mark of this
+    /// draft no longer wanted, whose pages this one takes.
+    pub fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
+        if !self.follows {
+            return Ok(None);
+        }
+        self.flush()?;
+        self.on_card(|gpu, body| body.mark(gpu, last))
+    }
+
+    /// Whether the draft where it stands can go back to `to` with its target.
+    #[must_use]
+    pub fn takes_back(&self, to: u32) -> bool {
+        self.follows && self.pending.is_empty() && self.body.takes_back(to)
+    }
+
+    /// The target went back to `to`: the draft with it, from where it stands or, where that is too
+    /// deep, from `mark`. `false`, and the draft starts over at its next prompt call, where neither
+    /// reaches.
+    pub fn go_back(&mut self, mark: Option<&DraftMark>, to: u32) -> Result<bool, GpuError> {
+        if self.takes_back(to) {
+            self.on_card(|_, body| body.cut(to))?;
+            return Ok(true);
+        }
+        self.pending.clear();
+        self.follows = false;
+        if let Some(mark) = mark.filter(|m| m.returns(to)) {
+            self.on_card(|gpu, body| body.go_back(gpu, mark, to))?;
+            self.follows = true;
+        }
+        Ok(self.follows)
     }
 
     /// Whether the draft holds every position the target ran before `pos`,

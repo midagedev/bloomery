@@ -1212,8 +1212,8 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/gpu-ergo/src/body.rs", "cut_keeps("),
     }),
-    // Muse Glimmer 1.5: a dense trunk whole on one card, served by `--model glimmer` (a GGUF file or the NVFP4
-    // checkpoint folder), one sequence, the prompt the body's pass, with lookup and DFlash2 block drafting.
+    // Muse Glimmer 1.5: a dense trunk whole on one card, or for a GGUF file with its first layers on the host, served
+    // by `--model glimmer` (a GGUF file or the NVFP4 checkpoint folder), one sequence, the prompt the body's pass, with lookup and DFlash2 block drafting.
     row!(GlimmerBody, Cuda, "--model glimmer", ["Muse Glimmer 1.5 30B"], [
         "crates/gpu-glimmer/",
         "crates/gpu-gates/src/bin/shared/serve_seats/glimmer.rs",
@@ -1221,10 +1221,10 @@ pub const ROWS: &[Row] = &[
         "crates/model/src/arch/muse.rs",
         "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
     ], {
-        host: waived("not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card", "lead", "2026-12-20", "0.4.10 ships the 30B dense trunk whole on one 32 GB+ card; CPU tiering for dense NVFP4 is not built"),
+        host: waived("a GGUF file too large for the card runs its first layers on the host (--host-layers), by this family's own walk and not the expert host tier; the NVFP4 checkpoint folder needs a dense AVX2 NVFP4 walk", "lead", "2026-12-20", "CPU tiering for dense NVFP4 is not built"),
         nvme: waived("not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card", "lead", "2026-12-20", "0.4.10 ships the 30B dense trunk whole on one 32 GB+ card; NVMe tiering for dense NVFP4 is not built"),
         node: waived("not planned: a CPU or NVMe tier for dense layers needs a dense AVX2 NVFP4 walk, and the 15.7 GB of text weights fit one 32 GB card", "lead", "2026-12-20", "0.4.10 ships the 30B dense trunk whole on one 32 GB+ card; multi-node tiering is not built"),
-        xstream: waived("planned G8: dense layer streaming is for rooms under ~17 GB, which the Spark small-room picture decides", "lead", "2026-12-20", "0.4.10 serves Glimmer whole on one 32 GB+ card; dense layer streaming for smaller cards comes after 0.4.10"),
+        xstream: waived("a prompt's units run a GGUF file's host layers on the card through one layer's room, by this family's own walk and not the expert stream; a decode step streams no layer", "lead", "2026-12-20", "dense layer streaming for smaller cards comes after 0.4.10"),
         residency: na("a dense trunk: every layer is resident and there are no experts to swap"),
         prompt_stream: na("a dense trunk: there are no host experts to move onto the card during a prompt call"),
         checkpoint: waived("sliding-window layers: only the live sequence is cut back (cut_keeps), no checkpoint and no prompt cache", "lead", "2026-12-20", "0.4.10 cuts back within the sliding-window rings' reach; checkpoints come after the release"),

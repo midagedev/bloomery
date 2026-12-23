@@ -20,6 +20,7 @@ use crate::body::{Bufs, GlimmerBody, Layer, TapKind, Taps, WHAT, shape};
 use crate::wide::FfnWide;
 
 /// What a walk reads and never writes: the load's resident parts.
+#[derive(Clone, Copy)]
 pub(crate) struct Fixed<'a> {
     pub gpu: &'a Gpu,
     pub w: &'a Weights,
@@ -32,6 +33,9 @@ pub(crate) struct Fixed<'a> {
     pub q38: &'a Q38Kernels,
     pub ones: &'a DeviceBuffer<f32>,
     pub embed: &'a str,
+    /// The page of the rows the host layers left for this walk, and its floats; `None` where the
+    /// body is the whole trunk.
+    pub host: Option<(*const f32, usize)>,
     pub eps: f32,
     pub hidden: usize,
     pub ff: usize,
@@ -80,15 +84,40 @@ impl Fixed<'_> {
                 n_keys: &mut s.n_keys,
             },
         )?;
-        gpu.elem().enqueue_rms_norm(
-            stream,
-            &s.x1,
-            self.ones,
-            self.eps,
-            self.hidden,
-            walk.m,
-            &mut s.x,
-        )?;
+        if let Some((page, len)) = self.host {
+            // The host ran the trunk's head: its rows, not the embedding's norm, enter layer 0.
+            let n = walk.m * self.hidden;
+            if n > len {
+                return Err(shape(format!(
+                    "{} host rows of {} floats; the page holds {len}",
+                    walk.m, self.hidden
+                )));
+            }
+            // SAFETY: `page` is the body's pinned page of `len >= n` floats, which outlives its walks,
+            // `s.x` holds at least the walk's `m` rows of `hidden`, and the copy is ordered on the
+            // engine stream before the layers that read `s.x`.
+            let rc = unsafe {
+                cuda_core::sys::cuMemcpyHtoDAsync_v2(
+                    s.x.cu_deviceptr(),
+                    page.cast(),
+                    n * size_of::<f32>(),
+                    stream.cu_stream(),
+                )
+            };
+            if rc != 0 {
+                return Err(shape(format!("cuMemcpyHtoDAsync_v2 (host rows): {rc}")));
+            }
+        } else {
+            gpu.elem().enqueue_rms_norm(
+                stream,
+                &s.x1,
+                self.ones,
+                self.eps,
+                self.hidden,
+                walk.m,
+                &mut s.x,
+            )?;
+        }
         walk.tap(self, (TapKind::EmbdNorm, 0), Source::X)
     }
 
@@ -466,6 +495,7 @@ pub(crate) fn enqueue(
         epilogue,
         taps,
         draft,
+        host,
         ..
     } = body;
     let fx = Fixed {
@@ -480,6 +510,7 @@ pub(crate) fn enqueue(
         q38,
         ones,
         embed,
+        host: host.as_ref().map(crate::host::HostPart::page),
         eps: *eps,
         hidden: *hidden,
         ff: *ff,
