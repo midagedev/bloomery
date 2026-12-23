@@ -133,7 +133,7 @@ macro_rules! pre_tokenizer {
 /// `tokenizer.json` must repeat: [`ignores_merges`]). `Removed` with `invert` keeps the regex's
 /// matches and drops what lies between them, which `Isolated` keeps as pieces of their own; both
 /// regexes match every codepoint, so no gap exists and the two split alike.
-pub const PRE: [(&str, &str, bool); 11] = [
+pub const PRE: [(&str, &str, bool); 12] = [
     (
         "qwen35",
         pre_tokenizer!(qwen35_regex, "Isolated", false, false),
@@ -185,6 +185,13 @@ pub const PRE: [(&str, &str, bool); 11] = [
         pre_tokenizer!(llama3_regex, "Isolated", false, true),
         true,
     ),
+    // GLM-5.4's folder carries Llama 3's pipeline whole, `ignore_merges` with it; its GGUF twins
+    // say `glm4`, so the folder's `model_type` picks this row ([`MODEL_TYPE_PRE`]).
+    (
+        "glm4",
+        pre_tokenizer!(llama3_regex, "Isolated", false, true),
+        true,
+    ),
     // DeepSeek-V3's pipeline (DeepSeek-V4.1's folder carries it): three regex splits in turn,
     // digits in threes, then runs of CJK, then the words, before ByteLevel without its own regex.
     (
@@ -233,10 +240,12 @@ fn pre_names() -> String {
 }
 
 /// The `config.json` `model_type`s that name the row a folder's pipeline gets when several rows
-/// spell it: Llama 3's folder carries the same pipeline LFM's does, and Qwen4's carries Qwen3.5's
-/// with `ignore_merges`; the model's name tells them apart where the pipeline cannot.
-const MODEL_TYPE_PRE: [(&str, &str); 3] = [
+/// spell it: Llama 3's and GLM-5.4's folders carry the same pipeline LFM's does, and Qwen4's
+/// carries Qwen3.5's with `ignore_merges`; the model's name tells them apart where the pipeline
+/// cannot.
+const MODEL_TYPE_PRE: [(&str, &str); 4] = [
     ("llama", "llama-bpe"),
+    ("glm_loop", "glm4"),
     ("qwen4_moe", "qwen4"),
     ("qwen4", "qwen4"),
 ];
@@ -435,6 +444,8 @@ const TOKENIZER_CONFIG: &Fields = &[
         ),
     ),
     ("do_lower_case", Only("[false]")),
+    // The slow tokenizers' collapse of runs of spaces; tokenizer.json has no such step.
+    ("remove_space", Only("[false]")),
     ("split_special_tokens", Only("[false]")),
     (
         "padding_side",
@@ -2406,6 +2417,7 @@ mod tests {
             ["tokenizer_config.json", "", "legacy", true, "yes"],
             ["tokenizer_config.json", "", "sp_model_kwargs", {}, "none"],
             ["tokenizer_config.json", "", "do_lower_case", false, true],
+            ["tokenizer_config.json", "", "remove_space", false, true],
             ["tokenizer_config.json", "", "split_special_tokens", false, true],
             ["tokenizer_config.json", "", "padding_side", "right", 1],
             ["tokenizer_config.json", "", "clean_up_tokenization_spaces", true, 1],
@@ -2931,8 +2943,8 @@ mod tests {
     }
 
     /// The rows are distinct names, each one a `tokenizer.json`'s `pre_tokenizer` accepts.
-    /// Where two rows spell one pipeline (`llama-bpe`/`lfm2`, `qwen4`/`qwen35`), the first is
-    /// what an unnamed folder reads and `MODEL_TYPE_PRE` names the other (never the first), so
+    /// Where rows spell one pipeline (`lfm2`/`llama-bpe`/`glm4`, `qwen35`/`qwen4`), the first is
+    /// what an unnamed folder reads and `MODEL_TYPE_PRE` names each other (never the first), so
     /// each `model_type` selects its row and its own `ignore_merges`.
     #[test]
     fn the_pre_rows_are_distinct_and_accepted() {
@@ -2955,24 +2967,32 @@ mod tests {
                     assert_eq!(pre_row(Some(a), Some(m)).unwrap().0, PRE[i].0);
                 }
             }
-            for (j, b) in rows[..i].iter().enumerate() {
-                if ids_only(a) == ids_only(b) {
-                    assert_eq!(pre_row(Some(b), None).unwrap().0, PRE[j].0);
-                    assert!(
-                        !MODEL_TYPE_PRE.iter().any(|&(_, row)| row == PRE[j].0),
-                        "default row {} should not be in MODEL_TYPE_PRE",
-                        PRE[j].0
-                    );
-                    assert!(
-                        MODEL_TYPE_PRE.iter().any(|&(_, row)| row == PRE[i].0),
-                        "shared pipeline {} needs a MODEL_TYPE_PRE entry",
-                        PRE[i].0
-                    );
-                }
+            // The first row of a pipeline is the default every later one is told apart from.
+            if let Some(j) = rows[..i].iter().position(|b| ids_only(a) == ids_only(b)) {
+                assert_eq!(pre_row(Some(a), None).unwrap().0, PRE[j].0);
+                assert!(
+                    !MODEL_TYPE_PRE.iter().any(|&(_, row)| row == PRE[j].0),
+                    "default row {} should not be in MODEL_TYPE_PRE",
+                    PRE[j].0
+                );
+                assert!(
+                    !named_models.is_empty(),
+                    "shared pipeline {} needs a MODEL_TYPE_PRE entry",
+                    PRE[i].0
+                );
             }
         }
         for &(models, row) in &MODEL_TYPE_PRE {
             assert!(PRE.iter().any(|r| r.0 == row), "{models} {row}");
+        }
+        // One pipeline, a row for each `model_type` that carries it.
+        let llama3 = PRE.iter().position(|r| r.0 == "llama-bpe").unwrap();
+        for (model_type, row) in [
+            (None, "lfm2"),
+            (Some("llama"), "llama-bpe"),
+            (Some("glm_loop"), "glm4"),
+        ] {
+            assert_eq!(pre_row(Some(&rows[llama3]), model_type).unwrap().0, row);
         }
     }
 

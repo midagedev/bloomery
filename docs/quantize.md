@@ -12,13 +12,13 @@ so the Mac archive has no binary of it (`--cpu` included).
 
 ## Scope
 
-The architectures are `kimi-k3`, `exaone-moe`, `deepseek41`, `ernie5_5` and `qwen4exp`; the file types are Q3_K_M,
-Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ2_XXS and IQ1_S. Any other architecture, type, or a type resolution that lands on a type
-not ported (Q2_K, ...) is refused by name before anything is written. Q3_K is also a rule type: `--tensor-type-file`
-rules, `--output-tensor-type` or `--token-embedding-type` may name it (ggml's `quantize_row_q3_K_ref` without an
-importance matrix, `_impl` with one). A rule may also name a type the quantizer copies and does not write (F16, BF16,
-MXFP4, FP8_B128, IQ4_NL): a tensor already in it is copied, any other is refused by name (the ERNIE 5.5 and Qwen4
-sections, below).
+The architectures are `kimi-k3`, `exaone-moe`, `deepseek41`, `ernie5_5`, `qwen4exp`, `ergo` and `glm_loop`; the file
+types are Q3_K_M, Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ2_XXS and IQ1_S. Any other architecture, type, or a type resolution that
+lands on a type not ported (Q2_K, ...) is refused by name before anything is written. Q3_K is also a rule type:
+`--tensor-type-file` rules, `--output-tensor-type` or `--token-embedding-type` may name it (ggml's
+`quantize_row_q3_K_ref` without an importance matrix, `_impl` with one). A rule may also name a type the quantizer
+copies and does not write (F16, BF16, MXFP4, FP8_B128, IQ4_NL): a tensor already in it is copied, any other is refused
+by name (the ERNIE 5.5 and Qwen4 sections, below).
 
 Q3_K_M is `llama_tensor_get_type_impl`'s Q3_K_M branches, and a rules file is not needed to reach them: the first two
 `attn_v`-like tensors Q5_K and the rest Q4_K (Q8_0 at eight experts), `attn_output` Q4_K (Q5_K at eight experts),
