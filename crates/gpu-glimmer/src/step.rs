@@ -7,7 +7,7 @@
 use bloomery_gpu::attention_h128::{AttnInput, Binding, BranchBf16Args, Cache, Kernels};
 use bloomery_gpu::draft_taps::DraftTaps;
 use bloomery_gpu::elem::{GatedJoinRmsBf16Args, RMS_NARROW_K};
-use bloomery_gpu::gemm::Gemm32Kernels;
+use bloomery_gpu::gemm::{Gemm32Kernels, JoinNorm32Args};
 use bloomery_gpu::head::Head;
 use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
 use bloomery_gpu::rope_table::RopeRows;
@@ -39,6 +39,9 @@ pub(crate) struct Fixed<'a> {
     pub eps: f32,
     pub hidden: usize,
     pub ff: usize,
+    /// Whether the walk's joins, norms and FP4 roundings are one launch where the next sub-layer takes it
+    /// ([`crate::body::set_pass_join`]).
+    pub joins: bool,
 }
 
 /// A walk's rows `m` from position `at`, with the taps, the draft taps and the dense block's sites.
@@ -64,24 +67,24 @@ enum NextJoin {
 }
 
 impl Fixed<'_> {
-    /// The embedding of `b.s.ids` (every id of the buffer; a unit short of the buffer's rows
-    /// leaves the tail's rows unread) into `b.s.x1`, the positions and key counts the rows
-    /// carry, then the weightless norm of the first `m` rows into `b.s.x`: the rows layer 0 reads.
+    /// The embedding of the first `m` ids of `b.s.ids` into `b.s.x1`, the positions and key counts the
+    /// rows carry, then the weightless norm of the rows into `b.s.x`: the rows layer 0 reads.
     pub(crate) fn embed(&self, walk: &mut Walk<'_>) -> Result<(), GpuError> {
         let (gpu, stream) = (self.gpu, self.gpu.stream());
         let s = &mut walk.b.s;
+        let m = walk.m;
         self.q38.enqueue_embed_lookup(
             gpu,
             WHAT,
             (self.w, self.embed),
             EmbedIo {
-                ids: &s.ids,
+                ids: &*Window::<u32>::of(&s.ids, 0, m)?,
                 pos0: &s.pos0,
                 first: 0,
                 width: self.hidden,
-                y: &mut s.x1,
-                pos: &mut s.pos,
-                n_keys: &mut s.n_keys,
+                y: &mut *WindowMut::<f32>::of_mut(&mut s.x1, 0, m * self.hidden)?,
+                pos: &mut *WindowMut::<u32>::of_mut(&mut s.pos, 0, m)?,
+                n_keys: &mut *WindowMut::<u32>::of_mut(&mut s.n_keys, 0, m)?,
             },
         )?;
         if let Some((page, len)) = self.host {
@@ -290,6 +293,43 @@ impl Fixed<'_> {
         // append-then-attend chunk of every layer (the pass's rows are the least chunk, the step's
         // is one row) and the stores hold every earlier position the call continues from.
         let staged = walk.taps.is_some();
+        if !staged
+            && self.joins
+            && let Some(act) = walk.wide.as_deref_mut().and_then(|w| w.joined_input(l, m))
+        {
+            // SAFETY: the contract above holds for the branch, which ends before the join.
+            unsafe {
+                binding.enqueue_branch_bf16(
+                    gpu,
+                    self.w,
+                    self.k,
+                    BranchBf16Args {
+                        s: &mut walk.b.attention,
+                        cache: &mut walk.stores[l],
+                        x: &walk.b.s.x,
+                        pos: &walk.b.s.pos,
+                        n_keys: &walk.b.s.n_keys,
+                        m,
+                        rope: self.rope,
+                        input: AttnInput::Raw,
+                    },
+                )?;
+            }
+            return self.g32.enqueue_gated_join_rms32(
+                gpu.stream(),
+                JoinNorm32Args {
+                    join: &layer.attn_join,
+                    branch: walk.b.attention.delta(),
+                    residual: &walk.b.s.x,
+                    next_gain: self.w.f32_buf(WHAT, &layer.ffn_norm)?,
+                    norm_eps: self.eps,
+                    m,
+                    fault: gpu.layer_sink(l)?,
+                    y: &mut walk.b.s.x1,
+                },
+                act,
+            );
+        }
         if !staged {
             // SAFETY: the contract above holds for the fused call.
             unsafe {
@@ -346,16 +386,19 @@ impl Fixed<'_> {
     ) -> Result<(), GpuError> {
         let (gpu, layer) = (self.gpu, &self.layers[l]);
         let (stream, m, hidden, ff) = (gpu.stream(), walk.m, self.hidden, self.ff);
-        let gain = self.w.f32_buf(WHAT, &layer.ffn_norm)?;
-        gpu.elem().enqueue_rms_norm(
-            stream,
-            &walk.b.s.x1,
-            gain,
-            self.eps,
-            hidden,
-            m,
-            &mut walk.b.s.xn,
-        )?;
+        // The attention's join left this block's normed columns with the wide arm: no f32 row of them is written.
+        if !walk.wide.as_deref().is_some_and(|w| w.staged(m)) {
+            let gain = self.w.f32_buf(WHAT, &layer.ffn_norm)?;
+            gpu.elem().enqueue_rms_norm(
+                stream,
+                &walk.b.s.x1,
+                gain,
+                self.eps,
+                hidden,
+                m,
+                &mut walk.b.s.xn,
+            )?;
+        }
         walk.tap(self, (TapKind::FfnNorm, l), Source::Xn)?;
         let [gate, up, down] = &layer.sites;
         let kernels = (Some(self.by_k), Some(self.g32));
@@ -403,7 +446,7 @@ impl Fixed<'_> {
             }
         }
         walk.tap(self, (TapKind::FfnOut, l), Source::D)?;
-        let Bufs { s, f, .. } = &mut *walk.b;
+        let Bufs { s, f, attention } = &mut *walk.b;
         match dest {
             Some(head_in) => {
                 gpu.elem().enqueue_gated_join(
@@ -419,6 +462,29 @@ impl Fixed<'_> {
                 Ok(())
             }
             None => {
+                if self.joins
+                    && walk.taps.is_none()
+                    && let Some(next) = self.bindings.get(l + 1)
+                    && let Some(act) = next.joined_input(attention, m)
+                {
+                    if let Some(w) = walk.wide.as_deref_mut() {
+                        w.runs_joined += 1;
+                    }
+                    return self.g32.enqueue_gated_join_rms32(
+                        stream,
+                        JoinNorm32Args {
+                            join: &layer.ffn_join,
+                            branch: &f.d,
+                            residual: &s.x1,
+                            next_gain: self.w.f32_buf(WHAT, next.norm_name())?,
+                            norm_eps: self.eps,
+                            m,
+                            fault: gpu.layer_sink(l)?,
+                            y: &mut s.x,
+                        },
+                        act,
+                    );
+                }
                 gpu.elem().enqueue_gated_join(
                     stream,
                     &layer.ffn_join,
@@ -514,6 +580,7 @@ pub(crate) fn enqueue(
         eps: *eps,
         hidden: *hidden,
         ff: *ff,
+        joins: false,
     };
     // A graph capture runs the chain at load, before any token is held: its launches read the
     // device's token and position words, and `at` only labels the rows of a tap, which a model

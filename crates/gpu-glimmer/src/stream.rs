@@ -276,6 +276,7 @@ impl Stream {
                 bindings: std::slice::from_ref(b),
                 layers: std::slice::from_ref(&self.layers[l]),
                 host: None,
+                joins: false,
                 ..*fx
             };
             let r = one.layers(

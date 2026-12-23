@@ -85,8 +85,8 @@
 
 use crate::dense_join::{Bf16Site, DenseJoinKernels, Q8Site};
 use crate::gemm::{
-    Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels,
-    GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
+    BlockOrder, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
+    GemmKernels, GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
 };
 use crate::kquant::{Act, SelDown};
 use crate::model::fit::{act_col_bytes, act32_col_bytes, fp4_col_bytes, mxfp8_col_bytes};
@@ -1881,6 +1881,17 @@ impl WideActs {
             .quantize(gpu, k, sink, x, m, Self::wants_of(tys))
     }
 
+    /// The columns a launch that joins, norms and rounds rows ([`Gemm32Kernels::enqueue_gated_join_rms32`]) may leave here in
+    /// place of [`WideActs::quantize`] for sites of types `tys`: where they read no form but the q8 blocks of 32 and the
+    /// native FP4 columns beside them, the unit holds those, and no collector reads the f32 rows.
+    pub fn joined(&mut self, tys: &[SiteTy]) -> Option<&mut GemmAct32> {
+        let want = Self::wants_of(tys);
+        let only = want.q32 && !want.q128 && !want.f32 && !want.mxfp8;
+        self.q32.as_mut().filter(|a| {
+            only && Gemm32Kernels::joins_into(a) && crate::imatrix::collector().is_none()
+        })
+    }
+
     /// The forms as views.
     pub(crate) fn views_mut(&mut self) -> WideActsMut<'_> {
         WideActsMut {
@@ -1905,6 +1916,7 @@ impl WideActs {
             q128: self.q128.as_mut(),
             q32: self.q32.as_mut(),
             f32: self.f32.as_mut(),
+            gate_up: None,
         }
     }
 }
@@ -2840,9 +2852,28 @@ pub struct SwigluRows<'a> {
     q128: Option<&'a mut GemmAct>,
     q32: Option<&'a mut GemmAct32>,
     f32: Option<&'a mut DeviceBuffer<f32>>,
+    /// The scratch and the block order of the fused NVFP4 gate and up launch,
+    /// which then stands for the block's gate, up and SwiGLU
+    /// ([`SwigluRows::fused`]).
+    gate_up: Option<(&'a mut GemmAct32, BlockOrder)>,
 }
 
 impl<'a> SwigluRows<'a> {
+    /// The rows a block's gate, up and SwiGLU leave as the one fused NVFP4
+    /// launch ([`Gemm32Kernels::enqueue_gate_up_fused32`]) into `act`, its
+    /// blocks in `order`: the down's FP4 columns alone, the block's gate and up
+    /// outputs unwritten. A block whose sites or rule the launch does not
+    /// take is refused by name.
+    #[must_use]
+    pub fn fused(act: &'a mut GemmAct32, order: BlockOrder) -> SwigluRows<'a> {
+        SwigluRows {
+            q128: None,
+            q32: None,
+            f32: None,
+            gate_up: Some((act, order)),
+        }
+    }
+
     /// The rows over the buffers a caller holds outside a [`WideActs`], one
     /// argument a form: a form left `None` is one the block's down must not
     /// read.
@@ -2852,7 +2883,12 @@ impl<'a> SwigluRows<'a> {
         q32: Option<&'a mut GemmAct32>,
         f32: Option<&'a mut DeviceBuffer<f32>>,
     ) -> SwigluRows<'a> {
-        SwigluRows { q128, q32, f32 }
+        SwigluRows {
+            q128,
+            q32,
+            f32,
+            gate_up: None,
+        }
     }
 }
 
@@ -2874,7 +2910,9 @@ pub struct GatedIo<'a> {
 /// quantizer into the down's form); a down that reads the plain SwiGLU's q8
 /// blocks of 32 takes them from the up GEMM's SwiGLU epilogue where the up's
 /// type has one (`swiglu32.rs`), the same bytes, `io.up` then left
-/// unwritten. A form a site reads that `io` lacks is refused by name, and
+/// unwritten; rows made by [`SwigluRows::fused`] take the gate, the up and
+/// the SwiGLU from one launch, `io.gate` and `io.up` left unwritten. A form a
+/// site reads that `io` lacks is refused by name, and
 /// words a site cannot launch ([`SiteWeight`]) before the first launch.
 pub fn gated(
     gpu: &Gpu,
@@ -2893,6 +2931,16 @@ pub fn gated(
         y,
     } = io;
     let table = (blk.route, blk.input);
+    if let Some((act, order)) = rows.gate_up {
+        gate_up_fused(gpu, k, blk, (x, m), (&mut *act, order), fault)?;
+        let h = WideIn {
+            q128: None,
+            q32: Some(&*act),
+            f32: None,
+        };
+        let table = (blk.route, GemmInput::PerSlot);
+        return gemm(gpu, k, blk.at(blk.down), blk.hidden, &h, table, n_slots, y);
+    }
     gemm(gpu, k, blk.at(blk.gate), blk.ff, x, table, m, gate)?;
     // A down that reads the plain SwiGLU's q8 blocks of 32 takes them from the
     // up GEMM's SwiGLU epilogue where the up's type has one.
@@ -2929,6 +2977,61 @@ pub fn gated(
         n_slots,
         y,
     )
+}
+
+/// A [`gated`] block's gate, up and SwiGLU over the first `m` columns of `x` as
+/// the fused NVFP4 launch into `act`. Refused by name: a rule other than the
+/// plain gate·up, a site that is not a resident NVFP4 weight, a table not
+/// filled for the `m` columns, and what the launch refuses.
+fn gate_up_fused(
+    gpu: &Gpu,
+    k: &WideKernels<'_>,
+    blk: &Gated<'_>,
+    (x, m): (&WideIn<'_>, usize),
+    act: (&mut GemmAct32, BlockOrder),
+    fault: FaultSink,
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::gate_up_fused";
+    if blk.rule != Act::SiluMul {
+        return Err(GpuError::shape(
+            WHAT,
+            format!("{:?}: the fused gate and up runs SiluMul alone", blk.rule),
+        ));
+    }
+    if blk.route.filled() != Some(m) {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "{m} columns through a table filled for {:?}",
+                blk.route.filled()
+            ),
+        ));
+    }
+    let planes = |(ty, src): (SiteTy, SiteWeight<'_>)| match src {
+        SiteWeight::Resident(name) => match blk.w.resident(WHAT, name)? {
+            DevWeight::Nvfp4 { qs, e, scales, .. } => {
+                Ok(Gemm32Weight::Nvfp4Planes(Nvfp4Stack { qs, e, scales }))
+            }
+            _ => Err(GpuError::tensor(WHAT, name, "an NVFP4 weight")),
+        },
+        _ => Err(GpuError::shape(
+            WHAT,
+            format!("{} is {ty}, not a resident NVFP4 weight", src.name()),
+        )),
+    };
+    let x32 = x.q32.ok_or(GpuError::state(
+        WHAT,
+        "the gate and up's columns in the native FP4 form",
+    ))?;
+    k.g32(WHAT, "the 32-value kernels")?
+        .enqueue_gate_up_fused32(
+            gpu.stream(),
+            [planes(blk.gate)?, planes(blk.up)?],
+            blk.ff,
+            (x32, blk.route, blk.input),
+            act,
+            fault,
+        )
 }
 
 /// The launch a gated block's SwiGLU makes into the form its down's type

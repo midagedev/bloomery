@@ -6,11 +6,13 @@
 //! the pass's bytes as its prompt reserve ([`prefill_inputs`]) and takes [`crate::pass::attach`].
 
 use bloomery_gpu::GpuError;
-use bloomery_levers::Levers;
+use bloomery_gpu::gemm::BlockOrder;
+use bloomery_levers::{Levers, PassMlp};
 use model::arch::glimmer::place::PlanInputs;
 
 use crate::body::{GlimmerModel, WHAT, shape};
-use crate::pass::pass_bytes;
+use crate::pass::{PassShape, pass_bytes, pass_bytes_of};
+use crate::wide::DenseArm;
 
 pub use runtime::prompt::PrefillMode;
 
@@ -62,6 +64,17 @@ pub fn prefill_mode(levers: &Levers) -> Result<PrefillMode, GpuError> {
     })
 }
 
+/// The prompt pass a load of `inputs` serves under `levers`: `BLOOMERY_PASS_ROWS` and `BLOOMERY_PASS_MLP`, each unset as
+/// [`PassShape::served`] says.
+pub fn pass_shape(levers: &Levers, inputs: &PlanInputs) -> Result<PassShape, GpuError> {
+    let dense = levers.pass_mlp().map(|w| match w {
+        PassMlp::Split => DenseArm::Split,
+        PassMlp::Fused => DenseArm::Fused(BlockOrder::Rows),
+        PassMlp::FusedTiles => DenseArm::Fused(BlockOrder::Tiles),
+    });
+    PassShape::served(inputs, levers.pass_rows(), dense)
+}
+
 /// `inputs` as a load that feeds its prompt as `prefill` plans with: under
 /// [`PrefillMode::Batch`] the pass's bytes of units of up to `rows` rows ([`pass_bytes`]) are the
 /// plan's prompt reserve, and the load then makes the pass ([`crate::pass::attach`]); under
@@ -75,5 +88,15 @@ pub fn prefill_inputs(
         PrefillMode::Batch => pass_bytes(&inputs, rows)?,
         PrefillMode::Steps => 0,
     };
+    Ok(inputs.with_prompt_reserve(reserve))
+}
+
+/// `inputs` as a load that makes its prompt pass as `shape_of` says plans with ([`crate::pass::attach_shaped`]): that pass's
+/// bytes ([`pass_bytes_of`]) are the plan's prompt reserve.
+pub fn prefill_inputs_shaped(
+    inputs: PlanInputs,
+    shape_of: PassShape,
+) -> Result<PlanInputs, GpuError> {
+    let reserve = pass_bytes_of(&inputs, shape_of)?;
     Ok(inputs.with_prompt_reserve(reserve))
 }

@@ -22,15 +22,22 @@ mod wide;
 
 pub use body::{
     GlimmerBody, GlimmerModel, PromptArms, Seq, StepInput, Tap, TapKind, attention_narrow_held,
-    attention_take_arm_sites, pass_take_arm_sites, pass_take_ffn_w4a16, rows_wide,
-    set_attention_fp4, set_attention_narrow, set_attention_tiles, set_prompt_arms, set_rows_exact,
-    set_taps, take_taps,
+    attention_take_arm_sites, pass_take_arm_sites, pass_take_ffn_fused, pass_take_ffn_w4a16,
+    pass_take_joins, rows_wide, set_attention_fp4, set_attention_narrow, set_attention_tiles,
+    set_pass_dense, set_pass_join, set_prompt_arms, set_rows_exact, set_taps, take_taps,
 };
 pub use host::{HostHead, HostSeq, HostShape, attach as attach_host};
-pub use pass::{PASS_ROWS, attach as attach_pass, pass_bytes, prompt_tapped, unit_rows};
-pub use prefill::{PrefillMode, prefill_inputs, prefill_mode, prompt, prompt_steps};
+pub use pass::{
+    PASS_ROWS, PASS_ROWS_MAX, PassShape, attach as attach_pass,
+    attach_shaped as attach_pass_shaped, pass_bytes, pass_bytes_of, prompt_tapped, unit_rows,
+};
+pub use prefill::{
+    PrefillMode, pass_shape, prefill_inputs, prefill_inputs_shaped, prefill_mode, prompt,
+    prompt_steps,
+};
 pub use rows::{VERIFY_ROWS, draft_tap_width, draft_taps, set_draft_taps};
 pub use seq::{
     GlimmerSeq, seq_bytes, seq_mark, seq_prompt_end, seq_resume, seq_resume_prefix, seq_save,
 };
 pub use stream::{STREAM_ROWS, attach as attach_stream, stream_bytes};
+pub use wide::DenseArm;

@@ -1456,11 +1456,30 @@ so on a long prompt, and rounds the query rows and the attention weights to 16 b
 cache it leaves differ slightly. Decode steps, a draft's verify rows and layers with a quantized cache run the same under
 both words. A named `tiles` beside `BLOOMERY_PREFILL=steps` and a word that is neither stop the start by name.
 
-The load line names both (`proj_act=fp4 pass_attn=tiles`), with the reason after a word the load fell back to
-(`proj_act=q8 proj_act_why=projections-not-nvfp4`).
-What the two change in speed and quality is measured, on an RTX 5090 only, in [`numbers.md`](numbers.md#muse-glimmer-15-the-prompt-pass-on-the-tensor-cores-main-after-0413).
-For the pass as it was, set `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`; `BLOOMERY_PROJ_ACT=q8` alone
-keeps the faster attention, whose rounding the quality check could not see.
+**The dense block in the prompt pass: `BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_JOIN`.** On Muse Glimmer
+1.5's NVFP4 folder and a build for a card with FP4 tensor cores, the dense block of a prompt unit runs its gate, its up and
+the SwiGLU between them as one launch (`BLOOMERY_PASS_MLP=fused`), a unit holds 2,048 rows (`BLOOMERY_PASS_ROWS=2048`), and
+each residual join runs with the next norm and its FP4 rounding as one launch (`BLOOMERY_PASS_JOIN=fused`). `split` runs
+three launches in each place, and 512 rows is the unit of a load on `split`. Unset, a load runs `fused` where it can and
+`split` elsewhere (a GGUF, or a build for another card), and the rows follow the dense block's word. Decode steps and a
+draft's verify rows run the same under every word. A named `fused` the load cannot run, and a named word or count beside
+`BLOOMERY_PREFILL=steps`, stop the start by name.
+
+The wider unit and the joined launch change no value. `BLOOMERY_PASS_MLP=fused` rounds the rows of the down product to FP4
+under a power of two where `split` takes each row's largest scale, so a prompt's first token and the cache it leaves differ
+slightly between the two words. Each word stands about as far from the exact rows as the other: over 54 documents of 512 to
+16,384 prompt ids, the mean KL divergence from the exact rows is 0.0063 nat for `fused` and 0.0061 for `split`, a paired
+difference of +0.00015 with a 95 % interval of -0.00047 to +0.00077. The two words stand 0.0077 from each other.
+
+The fused launch keeps no gate and up rows in the card's memory, so its 2,048-row pass takes about 250 MB less than the
+512-row pass on `split`; `BLOOMERY_PASS_ROWS=2048` beside `split` takes about 430 MB more. `BLOOMERY_PASS_MLP=split BLOOMERY_PASS_JOIN=split`
+runs every one of these as separate launches over units of 512 rows.
+
+The load line names them (`proj_act=fp4 pass_attn=tiles pass_mlp=fused pass_join=fused`, and `pass_rows=2048`), with the
+reason after a word the load fell back to (`proj_act=q8 proj_act_why=projections-not-nvfp4`).
+What the first two change in speed and quality is measured, on an RTX 5090 only, in [`numbers.md`](numbers.md#muse-glimmer-15-the-prompt-pass-on-the-tensor-cores-main-after-0413).
+For 8-bit projection rows and the attention a decode step runs, set `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`;
+`BLOOMERY_PROJ_ACT=q8` alone keeps the faster attention, whose rounding the quality check could not see.
 
 ## 8. Running it as a service
 

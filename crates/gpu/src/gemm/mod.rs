@@ -79,7 +79,7 @@ mod batch;
 
 pub use act::GemmAct;
 pub(crate) use act32::quant32_group;
-pub use act32::{GemmAct32, MmaForm};
+pub use act32::{GemmAct32, JoinNorm32Args, MmaForm};
 pub use batch::{DownW, DownWin, GateUp, enqueue_gemm_batch};
 pub use bulk::{BULK_LINE, BulkForm, BulkKernels};
 pub use bulk_experts::BulkStack;
@@ -98,7 +98,7 @@ pub use grouped::{GemmArgs, GemmInput, GemmWeight};
 pub use kernels::GemmKernels;
 pub use kernels32::Gemm32Kernels;
 pub use remap::place_map;
-pub use route::{GemmRoute, GemmTile, RouteSet};
+pub use route::{BlockOrder, GemmRoute, GemmTile, RouteSet};
 pub use swiglu32::SwigluSlots;
 
 /// Slots one route and one GEMM take: a 4096-token ubatch at ten slots a

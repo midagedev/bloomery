@@ -37,6 +37,7 @@ use models::{Ffn, LayerSpec, Mixer, ModelSpec, RopeMode};
 
 use crate::host::HostRows;
 use crate::seq::RingMark;
+use crate::wide::DenseArm;
 use bloomery_gpu::dspark::ring::CUT_REACH;
 
 pub(crate) const WHAT: &str = "glimmer Body";
@@ -97,7 +98,8 @@ impl Rows {
     }
 }
 
-/// The step's dense block rows: the gate and up outputs, the SwiGLU's rows and the down row.
+/// The dense block's rows: the gate and up outputs, the SwiGLU's rows and the down's, which may hold more rows than the
+/// other three.
 pub(crate) struct FfnRows {
     pub g: DeviceBuffer<f32>,
     pub u: DeviceBuffer<f32>,
@@ -108,14 +110,14 @@ pub(crate) struct FfnRows {
 impl FfnRows {
     pub(crate) fn new(
         stream: &CudaStream,
-        rows: usize,
+        (rows, ff_rows): (usize, usize),
         (hidden, ff): (usize, usize),
     ) -> Result<Self, GpuError> {
         let f = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n);
         Ok(Self {
-            g: f(rows * ff)?,
-            u: f(rows * ff)?,
-            glu: f(rows * ff)?,
+            g: f(ff_rows * ff)?,
+            u: f(ff_rows * ff)?,
+            glu: f(ff_rows * ff)?,
             d: f(rows * hidden)?,
         })
     }
@@ -141,12 +143,23 @@ impl Bufs {
         gpu: &Gpu,
         bindings: &[Binding],
         rows: usize,
+        widths: (usize, usize),
+    ) -> Result<Self, GpuError> {
+        Self::shaped(gpu, bindings, (rows, rows, rows), widths)
+    }
+
+    /// Buffers of `rows` rows whose gate, up and SwiGLU rows hold `ff_rows` and whose attention's partial segments
+    /// `part_rows` ([`AttnScratch::new_prompt`]).
+    pub(crate) fn shaped(
+        gpu: &Gpu,
+        bindings: &[Binding],
+        (rows, ff_rows, part_rows): (usize, usize, usize),
         (hidden, ff): (usize, usize),
     ) -> Result<Self, GpuError> {
         Ok(Self {
             s: Rows::new(gpu.stream(), rows, hidden)?,
-            f: FfnRows::new(gpu.stream(), rows, (hidden, ff))?,
-            attention: AttnScratch::new_columns(gpu, bindings, rows)?,
+            f: FfnRows::new(gpu.stream(), (rows, ff_rows), (hidden, ff))?,
+            attention: AttnScratch::new_prompt(gpu, bindings, (rows, part_rows))?,
         })
     }
 
@@ -339,6 +352,10 @@ pub struct GlimmerBody {
     pub(crate) attn_fp4: bool,
     /// Whether a pass unit's attention walks its keys on the tensor cores ([`set_attention_tiles`]).
     pub(crate) attn_tiles: bool,
+    /// How a prompt unit's dense block runs its gate, up and SwiGLU ([`set_pass_dense`]).
+    pub(crate) dense: DenseArm,
+    /// Whether a prompt unit's joins, norms and FP4 roundings are one launch ([`set_pass_join`]).
+    pub(crate) join_fused: bool,
     /// Resident sequences the load's plan counts ([`open_placed_slots`]).
     slots_planned: usize,
     /// Resident sequences allocated so far (1 for the live sequence at load).
@@ -529,6 +546,8 @@ impl GlimmerBody {
             rows_exact: false,
             attn_fp4: false,
             attn_tiles: false,
+            dense: DenseArm::Split,
+            join_fused: false,
             slots_planned: slots.get(),
             slots_made: 1,
             full_kv,
@@ -955,22 +974,94 @@ pub fn set_attention_tiles(m: &mut GlimmerModel, on: bool) -> Result<(), GpuErro
     Ok(())
 }
 
-/// The prompt pass's two arms as a load serves them: a named word (`Some`) through its setter, refused by name where the load
+/// How the dense block of a pass unit past a verify's rows runs its gate, up and SwiGLU: `BLOOMERY_PASS_MLP`'s words, a load
+/// starting at [`DenseArm::Split`]. Never while [`set_rows_exact`] holds the rows to the step's. A fused arm is refused by
+/// name on a load that cannot run it, the setting as it was. Changeable between calls, as [`set_attention_fp4`].
+pub fn set_pass_dense(m: &mut GlimmerModel, arm: DenseArm) -> Result<(), GpuError> {
+    let (_, _, body) = m.body_parts(WHAT)?;
+    if let Some(p) = body.pass.as_ref().filter(|p| p.shape().ff_rows() < p.rows)
+        && arm == DenseArm::Split
+    {
+        return Err(shape(format!(
+            "BLOOMERY_PASS_MLP=split on a prompt pass of {} rows a unit made for the fused launch: its gate and up rows hold \
+             {}",
+            p.rows,
+            p.shape().ff_rows()
+        )));
+    }
+    if arm != DenseArm::Split && !body.pass.as_ref().is_some_and(|p| p.wide.holds(arm)) {
+        return Err(shape(format!(
+            "the prompt pass's gate and up in one launch (BLOOMERY_PASS_MLP={}): it takes a prompt pass, a build with the \
+             native FP4 product, NVFP4 at every dense site and a width of whole 256-row steps; split runs here",
+            arm.word()
+        )));
+    }
+    if body.dense == arm {
+        return Ok(());
+    }
+    body.dense = arm;
+    drop_captures(m);
+    Ok(())
+}
+
+/// Whether a pass unit past a verify's rows runs each sub-layer's residual join, the next sub-layer's norm and its FP4
+/// rounding as one launch, where the next sub-layer's products read the FP4 columns (`BLOOMERY_PASS_JOIN`); a body starts
+/// with it off, a served load where [`set_prompt_arms`] leaves it. The rows are the three launches' bit for bit. An attention on 8-bit rows ([`set_attention_fp4`] off) keeps
+/// its three, a walk with the taps armed all of them. Refused by name on a load that holds no FP4 columns for its dense
+/// blocks. Changeable between calls, as [`set_attention_fp4`].
+pub fn set_pass_join(m: &mut GlimmerModel, on: bool) -> Result<(), GpuError> {
+    let missing = pass_join_missing(m)?;
+    let (_, _, body) = m.body_parts(WHAT)?;
+    if let Some((_, why)) = missing.filter(|_| on) {
+        return Err(shape(format!(
+            "the prompt pass's joins, norms and FP4 roundings in one launch (BLOOMERY_PASS_JOIN=fused): {why}; split runs here"
+        )));
+    }
+    if body.join_fused == on {
+        return Ok(());
+    }
+    body.join_fused = on;
+    drop_captures(m);
+    Ok(())
+}
+
+/// What the load lacks for [`set_pass_join`]'s launch, as one word and in words; `None` where it runs.
+fn pass_join_missing(m: &GlimmerModel) -> Result<Option<(&'static str, &'static str)>, GpuError> {
+    let body = m.body(WHAT)?;
+    Ok(match body.pass.as_ref() {
+        None => Some((
+            "no-prompt-pass",
+            "no prompt pass is attached (a step's rows are joined and normed one launch each)",
+        )),
+        Some(p) if !p.wide.joins() => Some((
+            "no-fp4-rows",
+            "it takes a build with the native FP4 product and NVFP4 at every dense site",
+        )),
+        Some(_) => None,
+    })
+}
+
+/// The prompt pass's three switches as a load serves them: a named word (`Some`) through its setter, refused by name where the load
 /// cannot run it; an unset one (`None`) the faster arm where the load can run it, else the other. The arms as they stand.
 pub fn set_prompt_arms(
     m: &mut GlimmerModel,
     fp4: Option<bool>,
     tiles: Option<bool>,
+    join: Option<bool>,
 ) -> Result<PromptArms, GpuError> {
     let (no_fp4, no_tiles) = (attention_fp4_missing(m)?, attention_tiles_missing(m)?);
+    let no_join = pass_join_missing(m)?;
     let arms = PromptArms {
         fp4: fp4.unwrap_or(no_fp4.is_none()),
         tiles: tiles.unwrap_or(no_tiles.is_none()),
         fp4_fallback: no_fp4.filter(|_| fp4.is_none()).map(|(word, _)| word),
         tiles_fallback: no_tiles.filter(|_| tiles.is_none()).map(|(word, _)| word),
+        join: join.unwrap_or(no_join.is_none()),
+        join_fallback: no_join.filter(|_| join.is_none()).map(|(word, _)| word),
     };
     set_attention_fp4(m, arms.fp4)?;
     set_attention_tiles(m, arms.tiles)?;
+    set_pass_join(m, arms.join)?;
     Ok(arms)
 }
 
@@ -985,6 +1076,10 @@ pub struct PromptArms {
     pub fp4_fallback: Option<&'static str>,
     /// Why an unset `BLOOMERY_PASS_ATTN` runs `rows`, likewise.
     pub tiles_fallback: Option<&'static str>,
+    /// The joins, norms and FP4 roundings are one launch ([`set_pass_join`]).
+    pub join: bool,
+    /// Why an unset `BLOOMERY_PASS_JOIN` runs `split`, likewise.
+    pub join_fallback: Option<&'static str>,
 }
 
 impl PromptArms {
@@ -998,6 +1093,12 @@ impl PromptArms {
     #[must_use]
     pub fn pass_attn(&self) -> &'static str {
         if self.tiles { "tiles" } else { "rows" }
+    }
+
+    /// `BLOOMERY_PASS_JOIN`'s word for the joins'.
+    #[must_use]
+    pub fn pass_join(&self) -> &'static str {
+        if self.join { "fused" } else { "split" }
     }
 }
 
@@ -1092,6 +1193,20 @@ pub fn pass_take_arm_sites(m: &mut GlimmerModel) -> Result<ArmSites, GpuError> {
 pub fn pass_take_ffn_w4a16(m: &mut GlimmerModel) -> Result<u64, GpuError> {
     let (_, _, body) = m.body_parts(WHAT)?;
     Ok(body.pass.as_mut().map_or(0, |p| p.wide.take_runs_w4a16()))
+}
+
+/// The dense blocks the load's prompt pass ran through the fused gate and up launch ([`set_pass_dense`]) since the last
+/// call, and zero them: zero on a load without the pass.
+pub fn pass_take_ffn_fused(m: &mut GlimmerModel) -> Result<u64, GpuError> {
+    let (_, _, body) = m.body_parts(WHAT)?;
+    Ok(body.pass.as_mut().map_or(0, |p| p.wide.take_runs_fused()))
+}
+
+/// The joined norm launches of the load's prompt pass ([`set_pass_join`]) since the last call, and zero them: zero on a load
+/// without the pass.
+pub fn pass_take_joins(m: &mut GlimmerModel) -> Result<u64, GpuError> {
+    let (_, _, body) = m.body_parts(WHAT)?;
+    Ok(body.pass.as_mut().map_or(0, |p| p.wide.take_runs_joined()))
 }
 
 /// Arm or disarm the taps of a loaded body, under eager steps (a capture then carries them): the

@@ -108,7 +108,7 @@
 use super::act32::GemmAct32;
 use super::grouped::{GEMM_BM, GEMM_THREADS};
 use super::kernels32::Gemm32Kernels;
-use super::route::gemm_max_tiles;
+use super::route::{BlockOrder, gemm_max_tiles};
 use super::{GEMM_BN, GEMM32_STEP, GemmInput, GemmRoute, SwigluSlots};
 use crate::fault::FaultSink;
 use crate::iq::iq4_word;
@@ -2186,6 +2186,113 @@ impl Gemm32Kernels {
         Ok(())
     }
 
+    /// Whether [`Gemm32Kernels::enqueue_gate_up_fused32`] can run a gate and up
+    /// of `rows` rows with its blocks in `order` on this build.
+    #[must_use]
+    pub const fn gate_up_fused_takes(rows: usize, order: BlockOrder) -> bool {
+        #[cfg(bloomery_nvfp4_mma)]
+        {
+            rows.is_multiple_of(64)
+                && match order {
+                    BlockOrder::Tiles => true,
+                    BlockOrder::Rows => super::nvfp4mma::gate_up_by_rows(rows),
+                }
+        }
+        #[cfg(not(bloomery_nvfp4_mma))]
+        {
+            let _ = (rows, order);
+            false
+        }
+    }
+
+    /// Enqueue the fused gate and up launch over every slot of the last fill of
+    /// `route`, its blocks in `order`: `act` holds the FP4 of
+    /// `silu(gate · x) · (up · x)`, rounded as
+    /// [`Gemm32Kernels::enqueue_gate_up_sel32`] says, with no f32 row of the
+    /// gate or the up stored. For a dense block, which has no slot to leave
+    /// out. Refused by name: a build without the native FP4 products, a stack
+    /// not in NVFP4 planes, an `x` with no native form, an `act` not made for
+    /// the launch ([`GemmAct32::new_gate_up_output`]), and rows `order` does
+    /// not take ([`Gemm32Kernels::gate_up_fused_takes`]). Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_gate_up_fused32(
+        &self,
+        stream: &CudaStream,
+        w: [Gemm32Weight<'_>; 2],
+        rows_per_expert: usize,
+        (x, route, input): (&GemmAct32, &GemmRoute, GemmInput),
+        (act, order): (&mut GemmAct32, BlockOrder),
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "Gemm32Kernels::enqueue_gate_up_fused32";
+        #[cfg(bloomery_nvfp4_mma)]
+        if self.gate_up_fused(
+            stream,
+            WHAT,
+            (w, rows_per_expert),
+            (x, route, input),
+            (act, order),
+            fault,
+        )? {
+            return Ok(());
+        }
+        #[cfg(not(bloomery_nvfp4_mma))]
+        let _ = (
+            stream,
+            w,
+            rows_per_expert,
+            (x, route, input),
+            (act, order),
+            fault,
+        );
+        Err(GpuError::state(
+            WHAT,
+            "NVFP4 planes, native FP4 columns and a scratch made for the fused gate and up",
+        ))
+    }
+
+    /// The fused launch where the stacks `w`, `x` and `act` take it; `false`,
+    /// with nothing enqueued, where one of them does not.
+    #[cfg(bloomery_nvfp4_mma)]
+    fn gate_up_fused(
+        &self,
+        stream: &CudaStream,
+        what: &'static str,
+        ([gate, up], rows_per_expert): ([Gemm32Weight<'_>; 2], usize),
+        (x, route, input): (&GemmAct32, &GemmRoute, GemmInput),
+        (act, order): (&mut GemmAct32, BlockOrder),
+        fault: FaultSink,
+    ) -> Result<bool, GpuError> {
+        let (Gemm32Weight::Nvfp4Planes(gp), Gemm32Weight::Nvfp4Planes(upp)) = (gate, up) else {
+            return Ok(false);
+        };
+        let made = act
+            .native
+            .as_ref()
+            .is_some_and(super::nvfp4mma::Act::takes_gate_up);
+        if x.native.is_none() || !made {
+            return Ok(false);
+        }
+        let l = Gemm32Launch::operands(what, gate, rows_per_expert, x, route, input)?;
+        Gemm32Launch::operands(what, up, rows_per_expert, x, route, input)?;
+        self.native.gate_up(
+            stream,
+            super::nvfp4mma::GateUpArgs {
+                w: [gp, upp],
+                x,
+                route,
+                rows: l.rows,
+                max_tiles: l.max_tiles,
+                slot_div: l.slot_div,
+                n_cols: l.n_slots as usize,
+                act,
+                order,
+            },
+            fault,
+        )?;
+        Ok(true)
+    }
+
     /// Enqueue `act = q8_1_32(silu(gate · x) · (up · x))` over the slots of
     /// the last fill of `route` ([`GateUp32Args`]): the gate GEMM
     /// ([`Gemm32Kernels::enqueue_gemm32`]) into `g`, then
@@ -2216,30 +2323,15 @@ impl Gemm32Kernels {
             act,
         } = a;
         #[cfg(bloomery_nvfp4_mma)]
-        if let (Gemm32Weight::Nvfp4Planes(gp), Gemm32Weight::Nvfp4Planes(upp)) = (gate, up)
-            && x.native.is_some()
-            && act
-                .native
-                .as_ref()
-                .is_some_and(super::nvfp4mma::Act::takes_gate_up)
-        {
-            const WHAT: &str = "Gemm32Kernels::enqueue_gate_up_sel32";
-            let l = Gemm32Launch::operands(WHAT, gate, rows_per_expert, x, route, input)?;
-            Gemm32Launch::operands(WHAT, up, rows_per_expert, x, route, input)?;
-            return self.native.gate_up(
-                stream,
-                super::nvfp4mma::GateUpArgs {
-                    w: [gp, upp],
-                    x,
-                    route,
-                    rows: l.rows,
-                    max_tiles: l.max_tiles,
-                    slot_div: l.slot_div,
-                    n_cols: l.n_slots as usize,
-                    act,
-                },
-                fault,
-            );
+        if self.gate_up_fused(
+            stream,
+            "Gemm32Kernels::enqueue_gate_up_sel32",
+            ([gate, up], rows_per_expert),
+            (x, route, input),
+            (&mut *act, BlockOrder::Tiles),
+            fault,
+        )? {
+            return Ok(());
         }
         self.enqueue_gemm32(
             stream,

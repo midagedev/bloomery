@@ -6,17 +6,40 @@
 //! K-quant site's the q8_1 blocks of 128 through the grouped GEMM's own sum order). At a verify's 2..=`BY_NAME_COLS` rows
 //! on a load whose dense sites are all NVFP4 the three products read the rows as BF16 instead ([`site::gated_w4a16`]).
 
-use bloomery_gpu::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
+use bloomery_gpu::gemm::{BlockOrder, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::site::{
-    self, BY_NAME_COLS, ByNameKernels, Gated, GatedIo, SiteTy, SiteWeight, WideActs, WideKernels,
-    of_resident,
+    self, BY_NAME_COLS, ByNameKernels, Gated, GatedIo, SiteTy, SiteWeight, SwigluRows, WideActs,
+    WideKernels, of_resident,
 };
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::DeviceBuffer;
 
 use crate::body::{Layer, WHAT};
+
+/// How the wide arm runs a block's gate, up and SwiGLU past [`BY_NAME_COLS`] rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DenseArm {
+    /// The gate GEMM, the up GEMM and the SwiGLU with the down's quantizer, one launch each.
+    #[default]
+    Split,
+    /// The one NVFP4 launch that stores the down's FP4 columns alone
+    /// ([`Gemm32Kernels::enqueue_gate_up_fused32`]), its blocks in this order.
+    Fused(BlockOrder),
+}
+
+impl DenseArm {
+    /// `BLOOMERY_PASS_MLP`'s word for the arm.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            DenseArm::Split => "split",
+            DenseArm::Fused(BlockOrder::Rows) => "fused",
+            DenseArm::Fused(BlockOrder::Tiles) => "fused-tiles",
+        }
+    }
+}
 
 /// The wide arm's tables and activation forms for walks of up to `rows` rows, and each layer's site types.
 pub(crate) struct FfnWide {
@@ -26,6 +49,17 @@ pub(crate) struct FfnWide {
     x: WideActs,
     /// The forms the down reads of the SwiGLU's rows.
     h: WideActs,
+    /// The down's FP4 columns as the fused gate and up launch writes them, where every site is NVFP4 on a build that
+    /// has the launch.
+    fused: Option<GemmAct32>,
+    /// The arm of walks past [`BY_NAME_COLS`] rows ([`FfnWide::set_arm`]).
+    arm: DenseArm,
+    /// The fused launches since the last [`FfnWide::take_runs_fused`].
+    runs_fused: u64,
+    /// The rows whose normed columns `x` already holds for the next block ([`FfnWide::joined_input`]), 0 for none.
+    staged: usize,
+    /// The joined norm launches of the walks since the last [`FfnWide::take_runs_joined`], the attention's among them.
+    pub(crate) runs_joined: u64,
     /// Each layer's gate, up and down site type, resolved at the load.
     tys: Vec<[SiteTy; 3]>,
     rows: usize,
@@ -46,7 +80,7 @@ impl FfnWide {
         gpu: &Gpu,
         w: &Weights,
         layers: &[Layer],
-        rows: usize,
+        (rows, ff_rows): (usize, usize),
         (hidden, ff): (usize, usize),
     ) -> Result<FfnWide, GpuError> {
         let stream = gpu.stream();
@@ -68,11 +102,19 @@ impl FfnWide {
         let w4a16 = (site::w4a16_fits(&all, hidden) && site::w4a16_fits(&all, ff))
             .then(|| DeviceBuffer::zeroed(stream, FfnWide::stage_words(rows, (hidden, ff))))
             .transpose()?;
+        let fused = (native && Gemm32Kernels::gate_up_fused_takes(ff, BlockOrder::Tiles))
+            .then(|| GemmAct32::new_gate_up_output(stream, rows, ff))
+            .transpose()?;
         Ok(FfnWide {
+            fused,
+            arm: DenseArm::Split,
+            runs_fused: 0,
+            staged: 0,
+            runs_joined: 0,
             gemm: GemmKernels::load(gpu.context())?,
             route: GemmRoute::new(stream, rows, 1)?,
             x: WideActs::new(stream, WideActs::wants_of(&gate_up), rows, hidden)?,
-            h: WideActs::new(stream, WideActs::wants_of(&down), rows, ff)?,
+            h: WideActs::new(stream, WideActs::wants_of(&down), ff_rows, ff)?,
             tys,
             rows,
             hidden,
@@ -161,6 +203,61 @@ impl FfnWide {
         Ok(())
     }
 
+    /// Whether the arm can run `arm`: the fused launch where its scratch is held and it takes the block's width in that
+    /// order.
+    pub(crate) fn holds(&self, arm: DenseArm) -> bool {
+        match arm {
+            DenseArm::Split => true,
+            DenseArm::Fused(order) => {
+                self.fused.is_some() && Gemm32Kernels::gate_up_fused_takes(self.ff, order)
+            }
+        }
+    }
+
+    /// Whether every layer's gate and up read columns a joined norm launch can write ([`FfnWide::joined_input`]).
+    pub(crate) fn joins(&self) -> bool {
+        self.native && self.x.q32.as_ref().is_some_and(Gemm32Kernels::joins_into)
+    }
+
+    /// The arm of the walks from here on.
+    pub(crate) fn set_arm(&mut self, arm: DenseArm) {
+        self.arm = arm;
+    }
+
+    /// The layer runs through the fused gate and up launch since the last call, zeroed: a gate's proof the arm ran.
+    pub(crate) fn take_runs_fused(&mut self) -> u64 {
+        std::mem::take(&mut self.runs_fused)
+    }
+
+    /// The columns layer `l`'s gate and up read of its normed rows, for the launch that ends its attention to write
+    /// (`Gemm32Kernels::enqueue_gated_join_rms32`) over a walk of `m` rows; the block's norm and quantizer then run nothing.
+    /// `None`: a walk of up to [`BY_NAME_COLS`] rows and sites `WideActs::joined` does not take.
+    pub(crate) fn joined_input(&mut self, l: usize, m: usize) -> Option<&mut GemmAct32> {
+        let &[gate, up, _] = self.tys.get(l)?;
+        if m <= BY_NAME_COLS {
+            return None;
+        }
+        let act = self.x.joined(&[gate, up])?;
+        self.staged = m;
+        self.runs_joined += 1;
+        Some(act)
+    }
+
+    /// Whether the next block's normed columns of `m` rows are staged ([`FfnWide::joined_input`]).
+    pub(crate) fn staged(&self, m: usize) -> bool {
+        self.staged == m
+    }
+
+    /// Forget columns staged for a block that never ran: a walk calls it before its first layer.
+    pub(crate) fn clear_joined(&mut self) {
+        self.staged = 0;
+    }
+
+    /// The joined norm launches since the last call, zeroed: a gate's proof they ran.
+    pub(crate) fn take_runs_joined(&mut self) -> u64 {
+        std::mem::take(&mut self.runs_joined)
+    }
+
     /// The W4A16 arm's layer runs enqueued since the last call, zeroed: a gate's proof the arm ran.
     pub(crate) fn take_runs_w4a16(&mut self) -> u64 {
         std::mem::take(&mut self.runs_w4a16)
@@ -171,6 +268,7 @@ impl FfnWide {
         self.route.bytes()
             + self.x.bytes()
             + self.h.bytes()
+            + self.fused.as_ref().map_or(0, GemmAct32::bytes)
             + self.w4a16.as_ref().map_or(0, DeviceBuffer::num_bytes)
     }
 
@@ -192,7 +290,8 @@ impl FfnWide {
     }
 
     /// Layer `l`'s block over the `m` rows of `x`: the gate and up GEMMs into `g` and `u`, the SwiGLU into the down's
-    /// form, the down GEMM into `y`, token-major as the narrow arm writes them. At 2..=[`BY_NAME_COLS`] rows of an arm
+    /// form, the down GEMM into `y`, token-major as the narrow arm writes them; under [`DenseArm::Fused`] the first three as
+    /// one launch, `g` and `u` left unwritten. At 2..=[`BY_NAME_COLS`] rows of an arm
     /// with a BF16 stage the three products are W4A16 ([`site::gated_w4a16`]: [measured, RTX 5090, 8 rows] the block
     /// 150.3 us against the W4A4 tile's 188.7, and 177.4 with its down split over K; `docs/cards/g5fverify-mlpw4.card`).
     #[allow(
@@ -239,7 +338,9 @@ impl FfnWide {
             gemm: &self.gemm,
             g32: Some(g32),
         };
-        self.x.quantize(gpu, &kernels, fault, x, m, &[gate, up])?;
+        if std::mem::take(&mut self.staged) != m {
+            self.x.quantize(gpu, &kernels, fault, x, m, &[gate, up])?;
+        }
         let block = Gated {
             w,
             route: &self.route,
@@ -252,11 +353,23 @@ impl FfnWide {
             input: GemmInput::PerSlot,
         };
         let input = self.x.input(x);
+        // A streamed layer ([`FfnWide::set_first`]) may be of another type than the arm's own: it runs split.
+        let nvfp4 = [gate, up, down] == [SiteTy::Nvfp4; 3];
+        let rows = match self.arm {
+            DenseArm::Fused(order) if nvfp4 => {
+                self.runs_fused += 1;
+                let act = self.fused.as_mut().ok_or_else(|| {
+                    GpuError::shape(WHAT, "the fused gate and up on an arm without its scratch")
+                })?;
+                SwigluRows::fused(act, order)
+            }
+            _ => self.h.swiglu_rows(),
+        };
         let io = GatedIo {
             x: &input,
             gate: g,
             up: u,
-            rows: self.h.swiglu_rows(),
+            rows,
             y,
         };
         site::gated(gpu, &kernels, &block, (m, m), io, fault)

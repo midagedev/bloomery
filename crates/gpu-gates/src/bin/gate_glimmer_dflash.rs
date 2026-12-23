@@ -111,8 +111,8 @@ mod gate {
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::{GateError, verdict};
     use bloomery_gpu_glimmer::{
-        GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, VERIFY_ROWS, attach_pass,
-        prefill_inputs, set_prompt_arms, set_rows_exact,
+        DenseArm, GlimmerBody, GlimmerModel, PassShape, VERIFY_ROWS, attach_pass_shaped,
+        prefill_inputs_shaped, set_pass_dense, set_prompt_arms, set_rows_exact,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -299,15 +299,30 @@ mod gate {
         let vocab = inputs.spec.vocab;
         let mut inputs = inputs;
         inputs.room = (PLAN_ROOM, HostRead::Given);
-        let inputs = prefill_inputs(inputs, PrefillMode::Batch, PASS_ROWS)?;
+        // The served unit and arms on a load that also holds the split launches' rows: the twin (`exact`) runs the step's arms,
+        // which write a whole unit's gate and up rows. A load made for the fused launch alone is `gate_glimmer_body`'s
+        // `wide_unit_*_fused`.
+        let served = PassShape::served(&inputs, None, None)?;
+        let shape = PassShape {
+            dense: DenseArm::Split,
+            ..served
+        };
+        let inputs = prefill_inputs_shaped(inputs, shape)?;
         gate_card::init()?;
         let mut machine = gate_card::plan_gate(inputs.model.layers);
         workstation::token_on_stage(&mut machine);
         let place = PlanLevers::from_levers(&levers)?;
         let plan = inputs.plan(&machine, ctx as u64, &place)?;
         let mut m = GlimmerBody::open_placed(model, &plan, &inputs, 0, levers.host())?;
-        attach_pass(&mut m, &inputs)?;
-        set_prompt_arms(&mut m, None, None)?; // the arms a load serves
+        attach_pass_shaped(&mut m, &inputs, shape)?;
+        set_prompt_arms(&mut m, None, None, None)?; // the arms a load serves
+        set_pass_dense(&mut m, served.dense)?;
+        println!(
+            "pass: {} rows a unit, {:?}, {:?}",
+            served.rows,
+            served.dense,
+            m.body(NAME)?.pass().map(|p| p.shape())
+        );
         m.set_mode(StepMode::Graph);
         m.capture_step()?;
         Ok((m, vocab))

@@ -1,7 +1,8 @@
 //! The prompt pass: a prompt's ids as units of up to [`PASS_ROWS`] rows, each unit through every
 //! layer at once over the step's own launches ([`crate::step`]), the head on the last unit's last
 //! row. A unit's rows go to the attention as one append-then-attend chunk, so a unit is at most
-//! the least chunk a layer's ring keeps ([`Binding::chunk_rows`]). A unit of more than one row takes the dense block's wide
+//! the least chunk a layer's ring keeps ([`Binding::chunk_rows`]); one made wider ([`PassShape`]) is appended and attended in
+//! such chunks, its GEMMs over all its rows. A unit of more than one row takes the dense block's wide
 //! arm where it is the faster ([`crate::body::rows_wide`]), which reads a weight once for all its rows; held to the step's arms
 //! ([`crate::body::set_rows_exact`]) the dense block's sites run [`BY_NAME_COLS`] columns a launch, each column the step's
 //! one-column launch bit for bit. The attention projections take the by-name gemv up to [`BY_NAME_COLS`] rows (their
@@ -19,6 +20,7 @@ use bloomery_gpu::DeviceBufferRaw;
 use bloomery_gpu::attention_h128::Binding;
 use bloomery_gpu::draft_taps::TapRowsSink;
 use bloomery_gpu::flash_gqa::window_segments;
+use bloomery_gpu::gemm::{BlockOrder, Gemm32Kernels};
 use bloomery_gpu::model::refuse_reserve_past;
 use bloomery_gpu::pass_call::{PassCall, Unit};
 use bloomery_gpu::site::{BY_NAME_COLS, ByName};
@@ -27,13 +29,15 @@ use cuda_core::CudaStream;
 use model::arch::glimmer::place::PlanInputs;
 use model::placement::kernels::attention::{Forms, Head128Scratch};
 use model::placement::kernels::ffn::dense_route_bytes;
+use model::placement::kernels::gate_up_fp4_col_bytes;
+use model::placement::{CardFormat, Role};
 use models::{Ffn, Mixer};
 
 use crate::body::{Bufs, GlimmerBody, GlimmerModel, HEAD, shape};
 use crate::host::HostRows;
 use crate::prefill::refuse_past_vocab;
 use crate::step::{Fixed, Walk};
-use crate::wide::FfnWide;
+use crate::wide::{DenseArm, FfnWide};
 
 /// What the pass's refusals name.
 const CALL: &str = "glimmer::pass::prompt";
@@ -41,6 +45,86 @@ const CALL: &str = "glimmer::pass::prompt";
 /// The most rows a unit of the pass holds: the common prompt batch, which a window layer's ring
 /// keeps room for beside its window (`runtime::stores::ring_rows`).
 pub const PASS_ROWS: usize = runtime::stores::PROMPT_BATCH as usize;
+
+/// The most rows a unit wider than [`PASS_ROWS`] holds ([`PassShape::rows`]): the attention appends and attends such a unit
+/// in chunks of the rows a ring keeps, and every GEMM runs over all its rows. At 512 rows a down product is 416 blocks and
+/// a key projection 16 on a card that runs 340 at a time; at 2,048 they are 1,664 and 64.
+pub const PASS_ROWS_MAX: usize = 4 * PASS_ROWS;
+
+/// The rows a wider unit's partial attention segments hold ([`bloomery_gpu::attention_h128::Scratch::new_prompt`]): past the
+/// tensor-core walk's least rows, so only a tail or a load on `BLOOMERY_PASS_ATTN=rows` writes them.
+const PART_ROWS: usize = 64;
+
+/// How a load's prompt pass is made: the rows a unit holds and the arm of its dense block, which says what a unit wider than
+/// [`PASS_ROWS`] holds of the gate, up and SwiGLU rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassShape {
+    /// The rows a unit holds: 1 to [`PASS_ROWS_MAX`].
+    pub rows: usize,
+    /// The dense block's arm at the load.
+    pub dense: DenseArm,
+}
+
+impl PassShape {
+    /// [`PASS_ROWS`] rows a unit on the split launches: the shape every load can run.
+    pub const SPLIT: PassShape = PassShape {
+        rows: PASS_ROWS,
+        dense: DenseArm::Split,
+    };
+
+    /// The shape a load of `inputs` serves, a named `rows` or `dense` as given. Unset: the fused launch where the build and
+    /// every dense block take it ([`fused_fits`]), else the split ones; and [`PASS_ROWS_MAX`] rows a unit beside a fused arm,
+    /// which holds no gate and up rows of them, else [`PASS_ROWS`].
+    pub fn served(
+        inputs: &PlanInputs,
+        rows: Option<usize>,
+        dense: Option<DenseArm>,
+    ) -> Result<PassShape, GpuError> {
+        let dense = match dense {
+            Some(arm) => arm,
+            None if fused_fits(inputs)? => DenseArm::Fused(BlockOrder::Rows),
+            None => DenseArm::Split,
+        };
+        let rows = rows.unwrap_or(match dense {
+            DenseArm::Split => PASS_ROWS,
+            DenseArm::Fused(_) => PASS_ROWS_MAX,
+        });
+        Ok(PassShape { rows, dense })
+    }
+
+    /// The gate, up and SwiGLU rows held: the unit's, or the narrow arms' alone where a wider unit's dense blocks run the
+    /// fused launch, which writes none of them. They are the pass's widest rows.
+    pub(crate) fn ff_rows(self) -> usize {
+        if self.rows > PASS_ROWS && self.dense != DenseArm::Split {
+            BY_NAME_COLS
+        } else {
+            self.rows
+        }
+    }
+
+    /// The rows the attention's partial segments hold.
+    fn part_rows(self) -> usize {
+        if self.rows > PASS_ROWS {
+            PART_ROWS
+        } else {
+            self.rows
+        }
+    }
+}
+
+/// Whether every dense block of `inputs` can run its gate and up in one launch ([`DenseArm::Fused`]) on this build: NVFP4 at
+/// every site of it and a width the launch takes. [`FfnWide`] reads the same off the loaded sites.
+fn fused_fits(inputs: &PlanInputs) -> Result<bool, GpuError> {
+    let ff = Geometry::of(inputs)?.ff;
+    Ok(bloomery_gpu::NATIVE_FP4
+        && Gemm32Kernels::gate_up_fused_takes(ff, BlockOrder::Rows)
+        && inputs
+            .model
+            .tensors
+            .iter()
+            .filter(|t| t.role == Role::DenseFfn)
+            .all(|t| inputs.model.card_format(t) == Some(CardFormat::Nvfp4Planes)))
+}
 
 /// The widths the pass's buffers are made of, read off the description.
 struct Geometry {
@@ -93,7 +177,8 @@ impl Geometry {
     /// `BY_NAME_COLS` rows, the by-name forms of the two input widths at four bytes a value for
     /// each column count `1 ..= BY_NAME_COLS` with the staging of the widest output, and the dense
     /// block's wide arm: its one-expert table and every form a site may read of the two input widths.
-    fn bytes(&self, rows: usize) -> Result<u64, GpuError> {
+    fn bytes(&self, shape_of: PassShape) -> Result<u64, GpuError> {
+        let (rows, ff_rows) = (shape_of.rows, shape_of.ff_rows());
         let every = Forms {
             q128: true,
             q32: true,
@@ -110,20 +195,27 @@ impl Geometry {
             gate: true,
         };
         let attention = head128
-            .bytes(rows as u64)
+            .bytes_parts(rows as u64, shape_of.part_rows() as u64)
             .and_then(|n| n.checked_add(head128.narrow_bytes(rows.min(BY_NAME_COLS) as u64)?))
             .ok_or_else(|| shape("the attention scratch's bytes overflow"))?;
         let (h, f) = (self.hidden, self.ff);
-        let words = 3 * rows * h + 3 * rows * f + rows * h + 3 * rows + 1;
+        let words = 3 * rows * h + 3 * ff_rows * f + rows * h + 3 * rows + 1;
         let cols: usize = (1..=BY_NAME_COLS).sum();
         let by = (cols * (h + f) + 2 * f.max(h) * BY_NAME_COLS) * size_of::<f32>();
         let r = rows as u64;
         // The wide arm's W4A16 BF16 stage (`FfnWide::stage_words`).
         let stage = FfnWide::stage_words(rows, (h, f)) * size_of::<f32>();
+        // The fused gate and up launch's columns beside the split arm's forms.
+        let fused = if bloomery_gpu::NATIVE_FP4 {
+            r * gate_up_fp4_col_bytes(f as u64)
+        } else {
+            0
+        };
         let wide = dense_route_bytes(r)
             .and_then(|n| n.checked_add(every.bytes(r, h as u64)?))
-            .and_then(|n| n.checked_add(every.bytes(r, f as u64)?))
+            .and_then(|n| n.checked_add(every.bytes(ff_rows as u64, f as u64)?))
             .and_then(|n| n.checked_add(stage as u64))
+            .and_then(|n| n.checked_add(fused))
             .ok_or_else(|| shape("the wide dense block's bytes overflow"))?;
         Ok(attention + wide + (words * size_of::<f32>() + by) as u64)
     }
@@ -139,16 +231,36 @@ pub fn pass_bytes(inputs: &PlanInputs, rows: usize) -> Result<u64, GpuError> {
             "a pass of {rows} rows a unit; a unit holds 1 to {PASS_ROWS}"
         )));
     }
-    Geometry::of(inputs)?.bytes(rows)
+    pass_bytes_of(
+        inputs,
+        PassShape {
+            rows,
+            ..PassShape::SPLIT
+        },
+    )
 }
 
-/// The rows a unit of the pass of a load of `inputs` at `ctx` positions holds: [`PASS_ROWS`], or
-/// fewer where a layer's store keeps a shorter chunk (a window layer's ring, the reach it takes
+/// [`pass_bytes`] of a pass made as `shape_of` says ([`attach_shaped`]), of 1 to [`PASS_ROWS_MAX`] rows a unit.
+pub fn pass_bytes_of(inputs: &PlanInputs, shape_of: PassShape) -> Result<u64, GpuError> {
+    if !(1..=PASS_ROWS_MAX).contains(&shape_of.rows) {
+        return Err(shape(format!(
+            "a pass of {} rows a unit; a unit holds 1 to {PASS_ROWS_MAX}",
+            shape_of.rows
+        )));
+    }
+    Geometry::of(inputs)?.bytes(shape_of)
+}
+
+/// The rows a unit of the pass of a load of `inputs` at `ctx` positions holds, made of at most `most` ([`PassShape::rows`]):
+/// past [`PASS_ROWS`] `most` or the context, else `most`, or fewer where a layer's store keeps a shorter chunk (a window layer's ring, the reach it takes
 /// back below its written end; a ring as long as its context, a plane) or the context is
 /// shorter. [`attach`] reads this rule off the load's bindings (`Binding::chunk_rows`); this is
 /// it before any load, for the record a serving run prints of the pass its load will make.
 #[must_use]
-pub fn unit_rows(inputs: &PlanInputs, ctx: usize) -> usize {
+pub fn unit_rows(inputs: &PlanInputs, most: usize, ctx: usize) -> usize {
+    if most > PASS_ROWS {
+        return most.min(ctx);
+    }
     let positions = u64::try_from(ctx).unwrap_or(u64::MAX);
     let chunk = |window: Option<u32>| {
         let capacity = runtime::stores::Rows::Ring.count(window.map(u64::from), positions);
@@ -167,7 +279,7 @@ pub fn unit_rows(inputs: &PlanInputs, ctx: usize) -> usize {
         })
         .min()
         .unwrap_or(u64::MAX);
-    PASS_ROWS.min(least.min(positions) as usize)
+    most.min(least.min(positions) as usize)
 }
 
 /// The pass's buffers: a unit's rows, the dense block's sites by name at [`BY_NAME_COLS`]
@@ -178,6 +290,7 @@ pub struct Pass {
     pub(crate) by: ByName,
     pub(crate) wide: FfnWide,
     pub(crate) ids_h: Vec<u32>,
+    shape: PassShape,
     planned: u64,
 }
 
@@ -186,6 +299,11 @@ impl Pass {
     #[must_use]
     pub fn rows(&self) -> usize {
         self.rows
+    }
+    /// How the pass was made, its rows cut to the load's.
+    #[must_use]
+    pub fn shape(&self) -> PassShape {
+        self.shape
     }
     /// The device bytes the pass holds.
     #[must_use]
@@ -202,8 +320,19 @@ impl Pass {
 /// Make the load's prompt pass over `inputs`' description, the buffers counted against the plan's
 /// reserve (`PlanInputs::prompt_reserve`) before the first is made and after. Refused by name: a
 /// second pass on one load, a description whose widths the load's do not match, and a reserve the
-/// pass does not fit.
+/// pass does not fit. The pass is [`PassShape::SPLIT`]'s.
 pub fn attach(m: &mut GlimmerModel, inputs: &PlanInputs) -> Result<(), GpuError> {
+    attach_shaped(m, inputs, PassShape::SPLIT)
+}
+
+/// [`attach`] of a pass made as `shape_of` says, its dense block starting at the shape's arm. Refused by name besides: rows
+/// outside 1 to [`PASS_ROWS_MAX`], a unit wider than [`PASS_ROWS`] on a load with host layers (their page holds
+/// [`PASS_ROWS`]), and an arm the load cannot run.
+pub fn attach_shaped(
+    m: &mut GlimmerModel,
+    inputs: &PlanInputs,
+    shape_of: PassShape,
+) -> Result<(), GpuError> {
     const WHAT_A: &str = "glimmer::pass::attach";
     const PARTS: &str = "a unit's rows, the dense block's rows, the attention scratch, the by-name forms and the \
          dense block's wide arm";
@@ -218,14 +347,36 @@ pub fn attach(m: &mut GlimmerModel, inputs: &PlanInputs) -> Result<(), GpuError>
             g.hidden, g.ff, body.hidden, body.ff
         )));
     }
+    if !(1..=PASS_ROWS_MAX).contains(&shape_of.rows) {
+        return Err(shape(format!(
+            "a pass of {} rows a unit; a unit holds 1 to {PASS_ROWS_MAX}",
+            shape_of.rows
+        )));
+    }
+    if shape_of.rows > PASS_ROWS && body.host.is_some() {
+        return Err(shape(format!(
+            "units of {} rows (BLOOMERY_PASS_ROWS) beside host layers, whose page holds {PASS_ROWS}",
+            shape_of.rows
+        )));
+    }
     let chunk = body
         .bindings
         .iter()
         .map(Binding::chunk_rows)
         .min()
         .unwrap_or(PASS_ROWS);
-    let rows = PASS_ROWS.min(chunk).min(body.ctx);
-    let planned = g.bytes(rows)?;
+    // A unit wider than the common batch is attended in chunks; any other is one chunk of every layer.
+    let most = if shape_of.rows > PASS_ROWS {
+        shape_of.rows
+    } else {
+        shape_of.rows.min(chunk)
+    };
+    let shape_of = PassShape {
+        rows: most.min(body.ctx),
+        ..shape_of
+    };
+    let rows = shape_of.rows;
+    let planned = g.bytes(shape_of)?;
     // The plan's reserve against the count, before the first buffer is made: on a card with no
     // room the driver's own refusal would come first otherwise, and name no reserve. The check
     // after the buffers are made is the measured one.
@@ -241,12 +392,25 @@ pub fn attach(m: &mut GlimmerModel, inputs: &PlanInputs) -> Result<(), GpuError>
         .iter()
         .flat_map(|l| l.sites.iter())
         .map(String::as_str);
+    let ff_rows = shape_of.ff_rows();
     let pass = Pass {
         rows,
-        b: Bufs::new(gpu, &body.bindings, rows, (body.hidden, body.ff))?,
+        b: Bufs::shaped(
+            gpu,
+            &body.bindings,
+            (rows, ff_rows, shape_of.part_rows()),
+            (body.hidden, body.ff),
+        )?,
         by: ByName::for_sites(gpu, w, sites, BY_NAME_COLS)?,
-        wide: FfnWide::new(gpu, w, &body.layers, rows, (body.hidden, body.ff))?,
+        wide: FfnWide::new(
+            gpu,
+            w,
+            &body.layers,
+            (rows, ff_rows),
+            (body.hidden, body.ff),
+        )?,
         ids_h: vec![0; rows],
+        shape: shape_of,
         planned,
     };
     refuse_reserve_past(
@@ -257,7 +421,7 @@ pub fn attach(m: &mut GlimmerModel, inputs: &PlanInputs) -> Result<(), GpuError>
         PARTS,
     )?;
     body.pass = Some(pass);
-    Ok(())
+    crate::body::set_pass_dense(m, shape_of.dense)
 }
 
 /// The prompt `ids` from the model's position as units of the pass's rows; the argmax after the
@@ -342,8 +506,7 @@ fn prompt_with(
 }
 
 /// A unit's `ids` at positions `at ..` into the pass's id and position words: host work, never
-/// inside a capture. The lookup reads every id of the buffer: the unit's, then zeros (a valid
-/// token) past them.
+/// inside a capture. The lookup reads the unit's ids and no word past them.
 pub(crate) fn upload_on(
     stream: &CudaStream,
     p: &mut Pass,
@@ -356,8 +519,7 @@ pub(crate) fn upload_on(
         )));
     }
     p.ids_h[..m].copy_from_slice(ids);
-    p.ids_h[m..].fill(0);
-    WindowMut::<u32>::of_mut(&mut p.b.s.ids, 0, cap)?.copy_from_host(stream, &p.ids_h)?;
+    WindowMut::<u32>::of_mut(&mut p.b.s.ids, 0, m)?.copy_from_host(stream, &p.ids_h[..m])?;
     bloomery_gpu::write_u32_async(stream, &mut p.b.s.pos0, at)
 }
 
@@ -385,8 +547,17 @@ pub(crate) fn walk_unit(
     p.b.attention
         .set_wide_fp4(body.attn_fp4 && !body.rows_exact);
     p.b.attention.set_tiles(body.attn_tiles);
+    p.wide.set_arm(body.dense);
+    p.b.attention.clear_joined();
+    p.wide.clear_joined();
+    let joins = body.join_fused && wide;
     if wide {
         p.wide.fill(gpu, m)?;
+    } else if m > p.shape.ff_rows() {
+        return Err(shape(format!(
+            "a unit of {m} rows held to the step's arms (set_rows_exact) on a pass whose gate and up rows hold {}",
+            p.shape.ff_rows()
+        )));
     }
     let GlimmerBody {
         bindings,
@@ -426,6 +597,7 @@ pub(crate) fn walk_unit(
         eps: *eps,
         hidden: *hidden,
         ff: *ff,
+        joins,
     };
     let mut walk = Walk {
         m,
