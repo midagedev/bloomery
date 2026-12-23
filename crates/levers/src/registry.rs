@@ -3357,6 +3357,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
          lever reaches a binary through an unchanged recipe.",
     ),
     runner(
+        "BLOOMERY_BOX_GET",
+        Some("box.sh"),
+        "Mac side, with `BLOOMERY_BOX_VIA=pumasi`: files of the tree, split on blanks, that come back \
+         when the command ends (`just check`: `Cargo.lock`). Over ssh it does nothing.",
+    ),
+    runner(
         "BLOOMERY_BOX_LOCAL",
         Some("box.sh"),
         "`1`: `tools/box.sh` runs the command in this tree on this machine, with no ssh and \
@@ -3389,7 +3395,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         Some("box.sh"),
         "Mac side: `pumasi` sends a box command, its working tree with it, through `pumasi run` \
          instead of rsync and ssh; unset or `ssh` is the direct path. A read \
-         (`BLOOMERY_BOX_READONLY=1`) and a hold owner's call keep to ssh.",
+         (`BLOOMERY_BOX_READONLY=1`), a hold owner's call, a release command and a detached one keep \
+         to ssh.",
     ),
     runner(
         "BLOOMERY_BOX_WAIT",
