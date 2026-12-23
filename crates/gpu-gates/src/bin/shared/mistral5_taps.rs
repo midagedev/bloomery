@@ -10,11 +10,11 @@ use bloomery_gpu_gates::{GateError, verdict};
 use bloomery_gpu_mistral5::body::Body;
 
 /// The larger of `m` and a distance; `f64::max` drops a NaN, so a value with no distance is infinitely far.
-fn farther(m: f64, d: f64) -> f64 {
+pub fn farther(m: f64, d: f64) -> f64 {
     if d.is_nan() { f64::INFINITY } else { m.max(d) }
 }
 
-/// `max |a - b| / max |b|` and `|a - b|_2 / |b|_2`; rows of two lengths are infinitely apart.
+/// `max |a - b| / max |b|` and `|a - b|_2 / |b|_2`; rows of two lengths, and rows with a NaN, are infinitely apart.
 pub fn rel(a: &[f32], b: &[f32]) -> (f64, f64) {
     if a.len() != b.len() {
         return (f64::INFINITY, f64::INFINITY);
@@ -27,7 +27,31 @@ pub fn rel(a: &[f32], b: &[f32]) -> (f64, f64) {
         d2 += d * d;
         b2 += f64::from(y) * f64::from(y);
     }
-    (dmax / bmax.max(1e-30), (d2 / b2.max(1e-30)).sqrt())
+    (
+        dmax / bmax.max(1e-30),
+        farther(0.0, (d2 / b2.max(1e-30)).sqrt()),
+    )
+}
+
+/// One row's picks against the reference's, both in any order: `None` where they are two sets, else the largest difference of
+/// a pick's weight.
+pub fn pick_weights<T: Copy + Ord>(
+    (ids, weights): (&[T], &[f32]),
+    (want_ids, want_weights): (&[T], &[f32]),
+) -> Option<f64> {
+    let sorted = |ids: &[T], weights: &[f32]| {
+        let mut row: Vec<(T, f32)> = ids.iter().copied().zip(weights.iter().copied()).collect();
+        row.sort_by_key(|&(id, _)| id);
+        row
+    };
+    let (mine, want) = (sorted(ids, weights), sorted(want_ids, want_weights));
+    let same = mine.len() == want.len() && mine.iter().zip(&want).all(|(a, b)| a.0 == b.0);
+    same.then(|| {
+        mine.iter()
+            .zip(&want)
+            .map(|(a, b)| f64::from((a.1 - b.1).abs()))
+            .fold(0.0, farther)
+    })
 }
 
 pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
@@ -91,7 +115,7 @@ impl Checks {
 
     pub fn max(&mut self, class: &str, v: f64) {
         let m = self.maxima.entry(class.to_string()).or_insert(0.0);
-        *m = m.max(v);
+        *m = farther(*m, v);
     }
 
     /// A clause `name` with value `v` and band `band` (at most), its class's maximum kept.

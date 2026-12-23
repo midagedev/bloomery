@@ -41,8 +41,8 @@
 //! GDP state where the verify left it. One MXFP8 block under a scale one power too high in the reference (`ref_mistral5_fit_mut_scale`) must turn
 //! `fit_values` red for that matrix alone.
 //!
-//! A third arm runs the Flash's shapes on a cut of its folder against the host forward (`shared/mistral5_flash.rs`); the
-//! argument `flash` runs it alone.
+//! The argument `flash` runs another gate in the place of these arms: the Flash's shapes on a cut of its folder against the host
+//! forward (`shared/mistral5_flash.rs`; `just gate-gpu-mistral5-flash`).
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_taps.rs"]
@@ -98,7 +98,9 @@ mod gate {
     use std::time::Instant;
 
     use super::mistral5_fit::unlike_fits;
-    use super::mistral5_taps::{Checks, bits, cosine, drafted_clauses, max_abs, rel, top20};
+    use super::mistral5_taps::{
+        Checks, bits, cosine, drafted_clauses, max_abs, pick_weights, rel, top20,
+    };
 
     pub const NAME: &str = "gate_mistral5_body";
 
@@ -469,28 +471,20 @@ mod gate {
             let mut judged_bad = 0usize;
             for (t, &row_margin) in margin.iter().enumerate() {
                 let span = t * N_USED..(t + 1) * N_USED;
-                let (mut a, mut c) = (
-                    card_ids[span.clone()].to_vec(),
-                    want_ids[span.clone()].to_vec(),
+                let gap = pick_weights(
+                    (&card_ids[span.clone()], &card_w[span.clone()]),
+                    (&want_ids[span.clone()], &want_w[span]),
                 );
-                a.sort_unstable();
-                c.sort_unstable();
                 let judged = row_margin > b.router_margin;
                 rows.0 += 1;
                 rows.1 += usize::from(judged);
-                if a == c {
+                if let Some(gap) = gap {
                     rows.2 += 1;
-                    for (id, w) in card_ids[span.clone()].iter().zip(&card_w[span.clone()]) {
-                        let at = want_ids[span.clone()]
-                            .iter()
-                            .position(|e| e == id)
-                            .unwrap_or(0);
-                        wmax = wmax.max(f64::from((w - want_w[span.start + at]).abs()));
-                    }
+                    wmax = wmax.max(gap);
                 } else if judged {
                     judged_bad += 1;
                 }
-                rows.3 += usize::from(judged && a == c);
+                rows.3 += usize::from(judged && gap.is_some());
             }
             if arm != Arm::Forced {
                 ck.line(
@@ -654,21 +648,13 @@ mod gate {
     }
 
     pub fn run() -> Result<(), GateError> {
-        let mut failed = 0;
-        // `flash` runs the Flash's arm alone.
-        let flash_only = match std::env::args().nth(1).as_deref() {
-            None => false,
-            Some("flash") => true,
+        let failed = match std::env::args().nth(1).as_deref() {
+            None => run_words(&FITTED)? + run_words(&STORED)?,
+            Some("flash") => crate::mistral5_flash::run()?,
             Some(other) => {
                 return Err(format!("{NAME}: `{other}`: the one argument is `flash`").into());
             }
         };
-        if !flash_only {
-            for words in [&FITTED, &STORED] {
-                failed += run_words(words)?;
-            }
-        }
-        failed += crate::mistral5_flash::run()?;
         if failed > 0 {
             return Err(checks_failed());
         }

@@ -1022,11 +1022,12 @@ impl Program {
         if self.stage.block != Some(b)
             || !self.stage.back
             || self.stage.done
+            || !self.stage.routed
             || (n_card > 0 && !self.stage.experts)
         {
             return Err(order(
                 b,
-                "the join once, after the block's back and its card experts",
+                "the join once, after the block's route, its back and its card experts",
             ));
         }
         if host.is_none() && !all_card {
@@ -1086,11 +1087,12 @@ impl Program {
         if self.stage.block != Some(b)
             || !self.stage.back
             || self.stage.done
+            || !self.stage.routed
             || (n_card > 0 && !self.stage.experts)
         {
             return Err(order(
                 b,
-                "the join once, after the block's back and its card experts",
+                "the join once, after the block's route, its back and its card experts",
             ));
         }
         let m = self.m;

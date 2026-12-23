@@ -570,9 +570,7 @@ impl Body {
             streams: hp.wide.streams,
             eps: hp.rms_eps,
             max_forget: hp.wide.max_forget,
-            // The streams are bf16: neither release's config names `residual_in_fp32`, whose default
-            // in the reference is false.
-            bf16: true,
+            bf16: !hp.wide.fp32,
         };
         let moe = MoeSpec {
             latent: hp.moe.latent,

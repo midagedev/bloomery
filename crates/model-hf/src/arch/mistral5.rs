@@ -112,6 +112,7 @@ const ROOT: &Fields = &[
     ("ffn_type", Need(r#"["squared_relu"]"#)),
     ("squared_relu_tanh_clamp_scale", Read),
     ("unemb_logits_in_fp32", Read),
+    ("residual_in_fp32", Read),
     ("gdp", Read),
     ("residual", Read),
     ("quantization", Read),
@@ -571,7 +572,8 @@ impl FolderMap for Checkpoint {
 
         let gdp_s = Section::<Error>::new(root.field("gdp")?, "params.json gdp")?;
         gdp_s.check(&[GDP])?;
-        let decay = Section::<Error>::new(gdp_s.field("decay")?, "params.json gdp.decay")?;
+        let decay_json = gdp_s.field("decay")?;
+        let decay = Section::<Error>::new(decay_json, "params.json gdp.decay")?;
         decay.check(&[GDP_DECAY])?;
         let gdp = Gdp {
             n_qk_heads: count(&gdp_s, "n_qk_heads")?,
@@ -580,9 +582,10 @@ impl FolderMap for Checkpoint {
             v_dim: count(&gdp_s, "v_head_dim")?,
             conv_kernel: count(&gdp_s, "conv_kernel_size")?,
             steps: count(&gdp_s, "num_householder")?,
-            decay_floor: match decay.field("lower_bound")? {
-                Json::Null => None,
-                value => Some(
+            // Absent is null: the reference reads it with `get`.
+            decay_floor: match decay_json.get("lower_bound") {
+                None | Some(Json::Null) => None,
+                Some(value) => Some(
                     value
                         .as_f64()
                         .map(|f| f as f32)
@@ -633,6 +636,7 @@ impl FolderMap for Checkpoint {
         let wide = Wide {
             streams: count(&wide_s, "num_residuals")?,
             max_forget: retention.number("max_forget")?,
+            fp32: params.get("residual_in_fp32").is_some() && flag(&root, "residual_in_fp32")?,
         };
         if wide.max_forget >= 1.0 {
             return Err(retention.bad("max_forget", "must be below 1"));

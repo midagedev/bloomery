@@ -692,6 +692,8 @@ mod flash {
         assert_eq!(hp.moe.bias_space, BiasSpace::Logit);
         assert_eq!(hp.dense_ff, 22_528);
         assert!(!hp.mtp.unwrap().shortcut);
+        // Neither release names the streams' type, and the reference reads that as bf16.
+        assert!(!hp.wide.fp32);
         // The Nano's params name the other reading of each.
         let nano = checkpoint().hp;
         assert_eq!(nano.moe.bias_space, BiasSpace::Score);
@@ -738,6 +740,21 @@ mod flash {
         );
     }
 
+    /// `residual_in_fp32` is the streams' type where the params name it.
+    #[test]
+    fn the_params_name_the_streams_type() {
+        for (named, fp32) in [(json!(true), true), (json!(false), false)] {
+            let mut p = json("mistral5-flash-params.json");
+            p["residual_in_fp32"] = named;
+            let ck = Checkpoint::parse(&from_params(p).unwrap()).unwrap();
+            assert_eq!(ck.hp.wide.fp32, fp32);
+        }
+        let mut p = json("mistral5-flash-params.json");
+        p["residual_in_fp32"] = json!("bf16");
+        let e = Checkpoint::parse(&from_params(p).unwrap()).unwrap_err();
+        assert!(e.to_string().contains("residual_in_fp32"), "{e}");
+    }
+
     /// A value the engine does not run is refused by name, and so is a draft norm the params deny.
     #[test]
     fn a_value_past_the_two_releases_is_refused_by_name() {
@@ -750,6 +767,13 @@ mod flash {
         };
         let e = refused(&|p| p["moe"]["router_bias_space"] = json!("softmax"));
         assert!(e.contains("router_bias_space"), "{e}");
+        let mut p = json("mistral5-flash-params.json");
+        p["gdp"]["decay"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lower_bound");
+        let absent = Checkpoint::parse(&from_params(p).unwrap()).unwrap();
+        assert_eq!(absent.hp.gdp.decay_floor, None, "absent is null: no floor");
         let e = refused(&|p| p["gdp"]["decay"]["lower_bound"] = json!(0.5));
         assert!(e.contains("lower_bound"), "{e}");
         let e = refused(&|p| p["quantization"] = json!({"qscheme_act": "TENSOR"}));

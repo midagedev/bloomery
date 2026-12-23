@@ -5865,11 +5865,15 @@ gate-gpu-mistral5-lib:
 # decode steps against the reference's frozen taps (refset taps-mistral5), free and teacher-forced routes, the captured graph bit
 # for bit the eager pass, steps against one pass, the activation path measured on the acts-off taps, and FAIL-first on the
 # reference's four mutants and a dropped state carry. Fixture tier only. One card (any idle one).
-# Then the Flash's shapes (shared/mistral5_flash.rs): the folder mistral5-flash under the fixture root against the host forward run
-# live, its next-token block's drafts, and FAIL-first on the bias space, the query heads and the index heads; ARM=flash runs it
-# alone. The folder comes from tools/ref/mistral5/cut.py (its usage has the command) or synth_flash.py (seeded weights).
-gate-gpu-mistral5-body ARM='':
-    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body {{ARM}}'
+gate-gpu-mistral5-body:
+    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body'
+
+# The same gate's arm at the Flash's shapes (shared/mistral5_flash.rs): the folder mistral5-flash under the fixture root against the
+# host forward run live, its next-token block's drafts, and FAIL-first on the bias space, the query heads and the index heads. The
+# folder is a cut of the real one (tools/ref/mistral5/cut.py, whose usage has the command); without it the recipe is deferred by
+# name (exit 66) before a build or a lock. Fixture tier only. One card (any idle one).
+gate-gpu-mistral5-flash:
+    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-flash && { d=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/mistral5-flash; [ -f "$d/params.json" ] || { echo "gate-gpu-mistral5-flash: no Flash fixture at $d: tools/ref/mistral5/cut.py writes it from the real folder (its usage has the command); not run (exit 66)" >&2; exit 66; }; } && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body flash'
 
 # The Mistral 5 prompt stream's `admit` (gpu-mistral5's body stream) on the cut fixture written as one GGUF file and placed
 # half on the host, against the stream off (gate_mistral5_stream's doc). Fixture tier only.

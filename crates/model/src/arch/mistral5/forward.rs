@@ -26,9 +26,9 @@
 //!
 //! # Precision
 //!
-//! Nano's params name no `residual_in_fp32` and the reference defaults it to False, so its streams are bf16: [`Options::residual`]
-//! is [`Precision::Bf16Served`] by default ([`wide`] states the rounding points) and [`Precision::F32`] is the other reading: the
-//! reference's torch branch, which rounds nowhere. A tap set made with the oracle's `--streams fp32` is not that arithmetic: it keeps
+//! The header's `residual.fp32` (`params.json` `residual_in_fp32`, which the reference defaults to False) says where the streams
+//! round, and [`Options::residual`] overrides it: [`Precision::Bf16Served`] ([`wide`] states the rounding points) for bf16 streams,
+//! [`Precision::F32`] for f32 ones: the reference's torch branch, which rounds nowhere. A tap set made with the oracle's `--streams fp32` is not that arithmetic: it keeps
 //! bf16 weights and still rounds the read's mix and normed output to bf16 (`tools/ref/mistral5/dump_taps.py` `wide_read`), so a gate
 //! that runs [`Precision::F32`] on such taps meets those two roundings in its bands. Everything inside a sublayer is f32 with
 //! f64-accumulated dots, as the owners state; none of
@@ -408,19 +408,11 @@ struct BlockW<'s> {
 }
 
 /// What the forward varies: where the residual rounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    /// The residual streams' rounding ([`wide`]): [`Precision::Bf16Served`] is the reference's default for a config that names no
-    /// `residual_in_fp32`, which is Nano's.
-    pub residual: Precision,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options {
-            residual: Precision::Bf16Served,
-        }
-    }
+    /// The residual streams' rounding ([`wide`]) in the place of the header's: without it, `residual.fp32` is [`Precision::F32`]
+    /// and a header that does not set it [`Precision::Bf16Served`], as the reference reads a config with no `residual_in_fp32`.
+    pub residual: Option<Precision>,
 }
 
 /// The model: the header's values and the weights as the owners take them. Immutable; every sequence's state is a [`Session`].
@@ -679,7 +671,11 @@ impl<'s> Model<'s> {
             streams: self.hp.wide.streams,
             norm_eps: self.hp.rms_eps,
             max_forget: self.hp.wide.max_forget,
-            precision: self.options.residual,
+            precision: self.options.residual.unwrap_or(if self.hp.wide.fp32 {
+                Precision::F32
+            } else {
+                Precision::Bf16Served
+            }),
         }
     }
 
@@ -1363,6 +1359,7 @@ mod tests {
             wide: Wide {
                 streams: 3,
                 max_forget: 0.1,
+                fp32: false,
             },
             logits_fp32: true,
             mtp: None,
@@ -1465,7 +1462,7 @@ mod tests {
         for options in [
             Options::default(),
             Options {
-                residual: Precision::F32,
+                residual: Some(Precision::F32),
             },
         ] {
             let m = model(options);
@@ -1698,8 +1695,12 @@ mod tests {
     fn the_residual_precision_is_an_option() {
         let served = model(Options::default());
         let exact = model(Options {
-            residual: Precision::F32,
+            residual: Some(Precision::F32),
         });
+        let mut hp = tiny();
+        hp.wide.fp32 = true;
+        let made = Made::new(&hp, 0x9E37_79B9_7F4A_7C15);
+        let by_header = Model::bind(hp, &made, Options::default()).unwrap();
         let a = served
             .pass(&mut served.new_session(), &IDS, Capture::default())
             .unwrap();
@@ -1711,6 +1712,13 @@ mod tests {
             .unwrap();
         assert_eq!(a.logits, a2.logits);
         assert_ne!(a.logits, b.logits);
+        let c = by_header
+            .pass(&mut by_header.new_session(), &IDS, Capture::default())
+            .unwrap();
+        assert_eq!(
+            b.logits, c.logits,
+            "the header's f32 streams are the option's"
+        );
         let worst = a
             .logits
             .iter()

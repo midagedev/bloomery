@@ -709,9 +709,8 @@ impl Body {
             streams: 1,
             eps: hp.rms_eps,
             max_forget: 0.0,
-            // The trunk's streams are bf16 (neither release's config names `residual_in_fp32`); so is the
-            // draft's one.
-            bf16: true,
+            // The draft's one stream is of the trunk's type.
+            bf16: !hp.wide.fp32,
         };
         let moe = MoeSpec {
             latent: hp.moe.latent,

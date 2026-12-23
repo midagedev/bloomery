@@ -399,6 +399,7 @@ mod tests {
             wide: Wide {
                 streams: 3,
                 max_forget: 0.1,
+                fp32: false,
             },
             logits_fp32: true,
             mtp: None,

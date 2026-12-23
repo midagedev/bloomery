@@ -1119,7 +1119,13 @@ mod gate {
                 println!("{tag}_picks: token {tok}: card {ci:?}, host {hi:?}");
             }
             for (&a, &b) in cw.iter().zip(&hwts) {
-                werr = werr.max((a - b).abs() / b.abs().max(f32::MIN_POSITIVE));
+                let e = (a - b).abs() / b.abs().max(f32::MIN_POSITIVE);
+                // `f32::max` drops a NaN, and a NaN weight is wrong.
+                werr = if e.is_nan() {
+                    f32::INFINITY
+                } else {
+                    werr.max(e)
+                };
             }
         }
         let m = ck.maxima.entry("weights").or_insert(0.0);

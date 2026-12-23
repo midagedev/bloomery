@@ -98,6 +98,9 @@ pub struct Wide {
     pub streams: usize,
     /// `residual.max_forget`: a stream keeps at least `1 - max_forget` of itself.
     pub max_forget: f32,
+    /// `residual.fp32`: the streams are f32, and nothing on the way into or out of them rounds to
+    /// bf16. A header without the key is false: bf16 streams.
+    pub fp32: bool,
 }
 
 /// The next-token block's own settings.
@@ -183,6 +186,7 @@ pub const READ: &[&str] = &[
     "expert_bias_space",
     "residual.streams",
     "residual.max_forget",
+    "residual.fp32",
     "logits_fp32",
     "mtp.depth",
     "mtp.fp8_kv_cache",
@@ -368,6 +372,7 @@ impl Hparams {
             wide: Wide {
                 streams: n("residual.streams")?,
                 max_forget,
+                fp32: has("residual.fp32") && meta_bool(split, "residual.fp32")?,
             },
             logits_fp32: meta_bool(split, "logits_fp32")?,
             mtp,
@@ -529,6 +534,9 @@ impl Hparams {
         if let Some(floor) = self.gdp.decay_floor {
             out.push(("gdp.decay_floor".to_string(), Value::F32(floor)));
         }
+        if self.wide.fp32 {
+            out.push(("residual.fp32".to_string(), Value::Bool(true)));
+        }
         Ok(out)
     }
 
@@ -674,6 +682,7 @@ pub(super) mod tests {
             wide: Wide {
                 streams: 3,
                 max_forget: 0.1,
+                fp32: false,
             },
             logits_fp32: true,
             mtp: nextn.map(|_| Mtp {
@@ -777,8 +786,8 @@ pub(super) mod tests {
         assert!(extra.contains("blk.0.attn_q.weight"), "{extra}");
     }
 
-    /// A header that names the bias on the logit, a decay floor and a draft with no shortcut norm reads as those, and
-    /// writes back the same keys; one that names none of the two optional keys is the reading without them. A floor above
+    /// A header that names the bias on the logit, a decay floor, f32 streams and a draft with no shortcut norm reads as those, and
+    /// writes back the same keys; one that names none of the three optional keys is the reading without them. A floor above
     /// zero and a draft tensor the shortcut key denies are refused by name.
     #[test]
     fn the_optional_keys_read_and_write_back() {
@@ -791,6 +800,7 @@ pub(super) mod tests {
         let hp = write("mistral5_opt", PATTERN, Some(1), |kv, ts| {
             set(kv, "expert_bias_space", V::Str("logit"));
             set(kv, "gdp.decay_floor", V::F32(-20.0));
+            set(kv, "residual.fp32", V::Bool(true));
             set(kv, "mtp.shortcut_moe", V::Bool(false));
             ts.retain(|t| t.0 != short);
         })
@@ -798,10 +808,12 @@ pub(super) mod tests {
         assert_eq!(hp.moe.bias_space, BiasSpace::Logit);
         assert_eq!(hp.gdp.decay_floor, Some(-20.0));
         assert!(!hp.mtp.unwrap().shortcut);
+        assert!(hp.wide.fp32);
         let keys = hp.keys().unwrap();
         let of = |k: &str| keys.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(of("gdp.decay_floor"), Some(Value::F32(-20.0)));
         assert_eq!(of("mtp.shortcut_moe"), Some(Value::Bool(false)));
+        assert_eq!(of("residual.fp32"), Some(Value::Bool(true)));
         assert_eq!(
             of("expert_bias_space"),
             Some(Value::String("logit".to_string()))
@@ -809,12 +821,11 @@ pub(super) mod tests {
         let plain = write("mistral5_opt_off", PATTERN, Some(1), |_, _| {}).unwrap();
         assert_eq!(plain.gdp.decay_floor, None);
         assert!(plain.mtp.unwrap().shortcut);
+        assert!(!plain.wide.fp32);
         let keys = plain.keys().unwrap();
-        assert!(
-            !keys
-                .iter()
-                .any(|(n, _)| n == "gdp.decay_floor" || n == "mtp.shortcut_moe")
-        );
+        assert!(!keys.iter().any(|(n, _)| {
+            ["gdp.decay_floor", "mtp.shortcut_moe", "residual.fp32"].contains(&n.as_str())
+        }));
         let e = write("mistral5_opt_floor", PATTERN, None, |kv, _| {
             set(kv, "gdp.decay_floor", V::F32(0.5));
         })

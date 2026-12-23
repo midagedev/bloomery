@@ -22,10 +22,10 @@
 //! The per-sublayer factors `f_s = sigmoid(read_logit_s)`, `c_s = 2 sigmoid(write_logit_s)` and
 //! `r_s = 1 - max_forget · sigmoid(-retention_logit_s)` do not depend on the token: they are
 //! resolved once at load on the host ([`Coef`]) by the host reference's own arithmetic, so the card
-//! and the host share their bits. With `bf16` (Nano: `residual_in_fp32` absent, so bf16 streams)
+//! and the host share their bits. With `bf16` (the header sets no `residual.fp32`: bf16 streams)
 //! the fused kernel's rounding points are kept: the read factor (at load), each update, each stored
 //! stream value, the mix before the norm and the norm's output are rounded to bf16 (ties to even)
-//! and held in f32; without it (Flash) nothing is rounded. The norm squares in f32, sums the
+//! and held in f32; without it nothing is rounded. The norm squares in f32, sums the
 //! squares in f64 and narrows the mean to f32, as the host reference does (`qdot::sum_sq_f64`).
 
 use bloomery_gpu::{FaultSink, FaultSite, GpuError, launch_u32};
@@ -538,7 +538,7 @@ pub struct WideSpec {
     pub streams: usize,
     pub eps: f32,
     pub max_forget: f32,
-    /// The bf16 rounding points (Nano); f32 streams with none (Flash).
+    /// The bf16 rounding points; f32 streams have none.
     pub bf16: bool,
 }
 

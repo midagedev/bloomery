@@ -8335,8 +8335,8 @@ fn check_listed_rows_256(
         return Err(GpuError::shape(
             what,
             format!(
-                "the kernel takes a key head's query heads in one block, so the group must be one \
-                 of {groups:?}; got {n_head} heads over {n_kv}"
+                "the kernel's instances take a key head's query heads in groups of {groups:?}; got \
+                 {n_head} heads over {n_kv}"
             ),
         ));
     }

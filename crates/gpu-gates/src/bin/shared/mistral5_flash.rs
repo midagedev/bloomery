@@ -5,24 +5,28 @@
 //!
 //! The folder is the first nine sublayers (`M-M-M*EME`: every block kind), its experts cut to 512 hidden rows and its
 //! indexer's cut to 128 keys (p300 and its steps attend past it), written by `tools/ref/mistral5/cut.py` from the real
-//! folder or by `synth_flash.py` with seeded weights at the same names, types and shapes.
+//! folder; the bands are that cut's. `synth_flash.py` writes a folder of seeded weights at the same names, types and shapes,
+//! which loads and runs but reads other distances (`BANDS`).
 //!
 //! Clauses, p8, p64 and p300 as a prompt pass and four steps each, the steps fed the host's own ids:
 //! - `forced`: the host's routes written over the card's at each `E` sublayer: every sublayer's streams and update, the final
 //!   row and the logits; and the card's own picks, read before they are overwritten, so each router is judged on streams no
 //!   earlier pick has moved: the host's sets on every row whose host margin is above the noise, the weights of equal rows;
 //! - `graph`: the serving path's logits bit for bit the free arm's (the card's own routes, no overwrite). How many of the free
-//!   arm's rows pick the host's set is printed: with seeded weights one expert swapped inside the noise moves every later row,
+//!   arm's rows pick the host's set is printed: one expert swapped inside the noise moves every later row,
 //!   so the free arm's streams are not held to the host's;
-//! - `singles`: one-id prompts whose picks the host decides by more than the noise at every `E` sublayer, on the whole-card load
-//!   and on one with half the experts on the host (`placed`), each load's logits in the forced arm's band of the host's over the head the load
-//!   stores (a placed load rounds the file's BF16 head to MXFP8, and the reference takes the same rounding);
-//! - `draft`: that load with the next-token block armed: its greedy windows' ids are the plain walk's and the step after them
-//!   bit for bit (the block loads and runs without the shortcut; `gate_mistral5_block` holds its routed input).
+//! - `draft`: a load with half the experts on the host and the next-token block armed: its greedy windows' ids are the plain
+//!   walk's and the step after them bit for bit (the block loads and runs without the shortcut; `gate_mistral5_block` holds its
+//!   routed input);
+//! - `singles`: one-id prompts on that load, the host's routes forced: what each `E` sublayer wrote and the logits in the
+//!   forced arm's bands of the host's, the logits over the head the load stores (it rounds the file's BF16 head to MXFP8, and the
+//!   reference takes the same rounding).
 //!
-//! FAIL-first: the host forward with one rule left out each, the bias added to the sigmoid instead of the logit, query heads 16 to 31 out of the
-//! output projection, index heads 4 to 7 out of the score, must turn a clause red. The floor moves no value of a pass (`exp(-20)` is
-//! under f32's precision of any sum it enters): `gate_mistral5_gdp` holds it on the decays themselves.
+//! FAIL-first: a NaN written into a tapped row and into its route weights must read infinitely far; the host forward with one
+//! rule left out each (the bias added to the sigmoid instead of the logit, query heads 16 to 31 out of the output projection,
+//! index heads 4 to 7 out of the score) must turn a clause red; and so must the placed load against a host with half of every
+//! expert stack zero. The floor moves no value of a pass (`exp(-20)` is under f32's precision of any sum it enters):
+//! `gate_mistral5_gdp` holds it on the decays themselves.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -46,11 +50,11 @@ use model::placement::{PlanLevers, workstation};
 use model_hf::arch::mistral5::Checkpoint;
 use model_hf::folder::{self, Ask, OpenedHeader};
 
-use crate::gate::{Arm, CAP, CTX, NAME, Routes, Seen, walk};
+use crate::gate::{Arm, CAP, CTX, NAME, Routes, STREAMS, Seen, walk};
 use crate::gate_card;
 use crate::mistral5_drafts::greedy_steps;
 use crate::mistral5_mtp::greedy_mtp;
-use crate::mistral5_taps::{Checks, bits, cosine, max_abs, rel};
+use crate::mistral5_taps::{Checks, bits, cosine, farther, max_abs, pick_weights, rel, top20};
 
 /// The fixture's directory under the fixture root.
 const FIXTURE: &str = "mistral5-flash";
@@ -61,18 +65,17 @@ const STEPS: usize = 4;
 /// The next-token drafts a window takes, and the ids of the drafted walk.
 const DRAFT_K: usize = 3;
 const DRAFT_IDS: usize = 32;
-/// One-id prompts tried for the placed load, the fewest of them whose picks must be decided, and the experts that load keeps on
-/// the card: half of the two `E` blocks' 1,024.
-const SINGLES: usize = 64;
-const SINGLES_LEAST: usize = 4;
+/// One-id prompts on the placed load, and the experts that load keeps on the card: half of the two `E` blocks' 1,024.
+const SINGLES: usize = 8;
 const HALF: u64 = 512;
 
 /// The bands, the Nano arm's classes, each 1.5 times the card's measured maximum over p8, p64 and p300 and every pass, the
 /// host's routes forced; `router_margin` likewise over the largest host margin of a row that picks another set.
-/// PIN(2026-12-24): measured on the RTX 5090 (sm_120a) over the seeded folder (`synth_flash.py`): resid 1.484e-2, E update
-/// 1.624e-2, other updates 3.262e-2, the attention past the cut 9.319e-2, hidden 1.548e-2, 1 - cosine 1.173e-4, logit max |delta|
-/// 6.772e-2, route weights 1.955e-3, margin 2.245e-2. The defects of [`mutants`] move the attention's update by 0.354 and
-/// 1.016. A cut of the real folder has other values: measure it and pin its own before it stands for this one.
+/// PIN(2026-12-24): measured on the RTX 5090 (sm_120a) over the cut of the real folder (`cut.py`): resid 4.399e-3, E update
+/// 2.665e-2, other updates 3.059e-2, the attention past the cut 3.819e-2, hidden 6.070e-3, 1 - cosine 2.443e-5, logit max |delta|
+/// 3.590e-2, route weights 9.177e-3, margin 1.145e-2. The defects of [`mutants`] move the attention's update by 0.904 and
+/// 0.177. The pin before it was the seeded folder's (`synth_flash.py`), which reads up to 1.484e-2, 1.624e-2, 3.262e-2, 9.319e-2,
+/// 1.548e-2, 1.173e-4, 6.772e-2, 1.955e-3 and 2.245e-2 in the same order: its streams are red against these bands.
 struct Bands {
     resid_l2: f64,
     update_moe_l2: f64,
@@ -88,15 +91,15 @@ struct Bands {
 }
 
 const BANDS: Bands = Bands {
-    resid_l2: 0.0223,
-    update_moe_l2: 0.0244,
-    update_other_l2: 0.049,
-    update_past_cut_l2: 0.14,
-    hidden_l2: 0.0233,
-    cosine_loss: 1.76e-4,
-    logit_max_abs: 0.102,
-    router_margin: 0.034,
-    weight_max_abs: 2.94e-3,
+    resid_l2: 6.6e-3,
+    update_moe_l2: 0.04,
+    update_other_l2: 0.0459,
+    update_past_cut_l2: 0.0573,
+    hidden_l2: 9.11e-3,
+    cosine_loss: 3.67e-5,
+    logit_max_abs: 0.0539,
+    router_margin: 0.0172,
+    weight_max_abs: 0.0138,
 };
 
 /// The host's tensors with one half zeroed: the trailing half of every row (`cols`) or of the rows.
@@ -212,22 +215,12 @@ fn host_walk(
     for k in 0..STEPS {
         let id = match fed {
             Some(f) => f[k],
-            None => argmax(&outs[k].logits),
+            None => top20(&outs[k].logits)[0] as u32,
         };
         own.push(id);
         outs.push(m.step(&mut session, id, capture)?);
     }
     Ok((outs, own))
-}
-
-fn argmax(v: &[f32]) -> u32 {
-    v.iter()
-        .enumerate()
-        .fold(
-            (0, f32::NEG_INFINITY),
-            |b, (i, &x)| if x > b.1 { (i, x) } else { b },
-        )
-        .0 as u32
 }
 
 /// A host pass's routes as the card's probe takes them.
@@ -254,7 +247,8 @@ struct Dist {
     resid: (f64, usize),
     moe: f64,
     other: f64,
-    past_cut: f64,
+    /// `None` at a position the indexer's list still holds every key of.
+    past_cut: Option<f64>,
     hidden: f64,
     cosine_loss: f64,
     logit: f64,
@@ -291,15 +285,13 @@ fn picks(taps: &Taps, mine: &Routes) -> Result<Picks, GateError> {
             let judged = row.margin > BANDS.router_margin;
             p.rows += 1;
             p.judged += usize::from(judged);
-            if ids.iter().all(|id| row.ids.contains(id)) {
-                for (id, w) in ids.iter().zip(weights) {
-                    let at = row.ids.iter().position(|e| e == id).unwrap_or(0);
-                    p.weight = p.weight.max(f64::from((w - row.weights[at]).abs()));
+            match pick_weights((&ids[..], &weights[..]), (&row.ids, &row.weights)) {
+                Some(gap) => p.weight = p.weight.max(gap),
+                None => {
+                    p.other += 1;
+                    p.wrong += usize::from(judged);
+                    p.other_margin = p.other_margin.max(row.margin);
                 }
-            } else {
-                p.other += 1;
-                p.wrong += usize::from(judged);
-                p.other_margin = p.other_margin.max(row.margin);
             }
         }
     }
@@ -324,7 +316,9 @@ fn dist(hp: &Hparams, card: &Seen, host: &Out, at: usize) -> Result<Dist, GateEr
     for block in hp.layout.blocks() {
         let mixer = rel(&card.update[block.mixer_at], &taps.update[block.mixer_at]).1;
         match block.mixer {
-            Mixer::Dsa if at >= hp.attn.indexer.top_k => d.past_cut = d.past_cut.max(mixer),
+            Mixer::Dsa if at >= hp.attn.indexer.top_k => {
+                d.past_cut = Some(d.past_cut.map_or(mixer, |m| m.max(mixer)));
+            }
             _ => d.other = d.other.max(mixer),
         }
         if let Some(at) = block.ffn_at {
@@ -338,7 +332,8 @@ fn dist(hp: &Hparams, card: &Seen, host: &Out, at: usize) -> Result<Dist, GateEr
     Ok(d)
 }
 
-fn judge(ck: &mut Checks, at: &str, d: &Dist) {
+/// The clauses of `d`; the rows it judged the picks of.
+fn judge(ck: &mut Checks, at: &str, d: &Dist) -> usize {
     let b = &BANDS;
     let sub = d.resid.1;
     ck.band(
@@ -347,10 +342,18 @@ fn judge(ck: &mut Checks, at: &str, d: &Dist) {
         d.resid.0,
         b.resid_l2,
     );
+    if let Some(past_cut) = d.past_cut {
+        let class = "update_past_cut_l2";
+        ck.band(
+            &format!("{at}_{class}"),
+            class,
+            past_cut,
+            b.update_past_cut_l2,
+        );
+    }
     for (class, v, band) in [
         ("update_moe_l2", d.moe, b.update_moe_l2),
         ("update_other_l2", d.other, b.update_other_l2),
-        ("update_past_cut_l2", d.past_cut, b.update_past_cut_l2),
         ("hidden_l2", d.hidden, b.hidden_l2),
         ("1-cosine", d.cosine_loss, b.cosine_loss),
         ("logit_max_abs", d.logit, b.logit_max_abs),
@@ -372,6 +375,38 @@ fn judge(ck: &mut Checks, at: &str, d: &Dist) {
             d.picks.other_margin
         ),
     );
+    d.picks.judged
+}
+
+/// A NaN in the first row of streams and in one route weight of `seen` must turn their classes red: a maximum that drops a
+/// NaN reads such a row as equal.
+fn nan_is_far(
+    ck: &mut Checks,
+    hp: &Hparams,
+    seen: &Seen,
+    host: &Out,
+    at: usize,
+) -> Result<(), GateError> {
+    let clean = dist(hp, seen, host, at)?;
+    let mut bad = seen.clone();
+    bad.resid[0][0] = f32::NAN;
+    for (_, weights) in bad.own.values_mut() {
+        weights.fill(f32::NAN);
+    }
+    let d = dist(hp, &bad, host, at)?;
+    let red = |v: f64, band: f64| !v.is_nan() && v > band;
+    ck.line(
+        "failfirst_a_nan_row_and_weight",
+        red(d.resid.0, BANDS.resid_l2)
+            && red(d.picks.weight, BANDS.weight_max_abs)
+            && clean.resid.0.is_finite()
+            && clean.picks.weight.is_finite(),
+        &format!(
+            "resid_l2 {:.3e} and route_weights {:.3e} red against a NaN, {:.3e} and {:.3e} without it",
+            d.resid.0, d.picks.weight, clean.resid.0, clean.picks.weight
+        ),
+    );
+    Ok(())
 }
 
 /// Every clause of the Flash's arm; how many failed.
@@ -412,6 +447,7 @@ pub fn run() -> Result<usize, GateError> {
         card.resident_bytes()
     );
     let mut last = None;
+    let mut judged = 0;
     for (prompt, n) in PROMPTS {
         let ids = ids_of(n, hp.n_vocab);
         let (outs, fed) = host_walk(&host, &ids, None)?;
@@ -419,7 +455,10 @@ pub fn run() -> Result<usize, GateError> {
         let forced = walk(&mut card, at, (&ids, &fed), Arm::Forced, &forced_routes)?;
         for (k, (s, o)) in forced.iter().zip(&outs).enumerate() {
             let d = dist(&hp, s, o, n - 1 + k)?;
-            judge(&mut ck, &format!("{prompt}_Forced_pass{k}"), &d);
+            judged += judge(&mut ck, &format!("{prompt}_Forced_pass{k}"), &d);
+        }
+        if last.is_none() {
+            nan_is_far(&mut ck, &hp, &forced[0], &outs[0], n - 1)?;
         }
         let free = walk(&mut card, at, (&ids, &fed), Arm::Free, &forced_routes)?;
         let (mut other, mut rows) = (0, 0);
@@ -450,24 +489,26 @@ pub fn run() -> Result<usize, GateError> {
         }
         last = Some((ids, fed));
     }
-    let (ids, fed) = last.ok_or("no prompt ran")?;
-    let mut singles = singles(&host, &ids[..SINGLES])?;
-    drop(host);
-    mutants(&mut ck, &hp, &tensors, &mut card, (&ids, &fed))?;
     ck.line(
-        "singles_decided",
-        singles.len() >= SINGLES_LEAST,
+        "rows_judged",
+        judged > 0,
         &format!(
-            "{} of {SINGLES} one-id prompts have every pick decided",
-            singles.len()
+            "{judged} rows of picks have a margin above {}",
+            BANDS.router_margin
         ),
     );
-    ones(&mut ck, false, &mut card, &singles)?;
+    let (ids, fed) = last.ok_or("no prompt ran")?;
+    let mut singles = ids[..SINGLES]
+        .iter()
+        .map(|&id| One::of(&host, &hp, id))
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(host);
+    mutants(&mut ck, &hp, &tensors, &mut card, (&ids, &fed))?;
     drop(card);
     let rounded = RoundedHead(&tensors);
     let reference = Model::bind(hp.clone(), &rounded, Options::default())?;
     for one in &mut singles {
-        one.rounded = single(&reference, one.id)?.0;
+        one.rounded = single(&reference, one.id)?.logits;
     }
     drop(reference);
     let zeroed = Halved {
@@ -477,94 +518,127 @@ pub fn run() -> Result<usize, GateError> {
     };
     let defect = Model::bind(hp.clone(), &zeroed, Options::default())?;
     for one in &mut singles {
-        one.defect = single(&defect, one.id)?.0;
+        one.defect = moe_updates(&hp, single(&defect, one.id)?)?;
     }
     drop(defect);
-    placed(&mut ck, &dir, &ids[..64], &singles)?;
+    placed(&mut ck, at, &dir, &ids[..64], &singles)?;
     ck.summary(t0.elapsed().as_secs_f64());
     Ok(ck.failed)
 }
 
-/// A one-id prompt whose picks no arithmetic noise can change: the host's margin is above the noise at every `E` sublayer, so
-/// each load must run the host's experts and its logits differ from the host's by arithmetic alone.
+/// A one-id prompt and the host's routes for it, which a load is forced to take: its logits then differ from the host's by
+/// arithmetic alone.
 struct One {
     id: u32,
+    /// The host's picks and weights, `[blocks][N_USED]`, as `PlacedTaps::force` takes them.
+    routes: (Vec<u32>, Vec<f32>),
     /// The host's logits over the file's head, and over the head a placed load stores ([`RoundedHead`]).
     logits: Vec<f32>,
     rounded: Vec<f32>,
-    /// `rounded` with the second half of every expert stack's down rows zero.
-    defect: Vec<f32>,
+    /// What the host's `E` sublayers wrote, by sublayer, and what they do with the second half of every expert stack's down
+    /// rows zero.
+    moe: Vec<(usize, Vec<f32>)>,
+    defect: Vec<(usize, Vec<f32>)>,
 }
 
-/// The host's logits after `id` alone and its smallest router margin.
-fn single(host: &Model<'_>, id: u32) -> Result<(Vec<f32>, f32), GateError> {
+impl One {
+    fn of(host: &Model<'_>, hp: &Hparams, id: u32) -> Result<Self, GateError> {
+        let out = single(host, id)?;
+        let mut by_sublayer = routes(&out)?;
+        let blocks = hp.layout.blocks();
+        let n = blocks.len() * N_USED;
+        let mut forced = (vec![0; n], vec![0.0; n]);
+        for (b, block) in blocks.iter().enumerate() {
+            let Some((ids, weights)) = block.ffn_at.and_then(|at| by_sublayer.remove(&at)) else {
+                continue;
+            };
+            let at = b * N_USED..(b + 1) * N_USED;
+            forced.0[at.clone()].copy_from_slice(&ids);
+            forced.1[at].copy_from_slice(&weights);
+        }
+        if !by_sublayer.is_empty() {
+            return Err("a routed sublayer no block of the layout names".into());
+        }
+        Ok(Self {
+            id,
+            routes: forced,
+            logits: out.logits.clone(),
+            rounded: Vec::new(),
+            moe: moe_updates(hp, out)?,
+            defect: Vec::new(),
+        })
+    }
+}
+
+/// What the `E` sublayers of a host pass wrote, by sublayer.
+fn moe_updates(hp: &Hparams, out: Out) -> Result<Vec<(usize, Vec<f32>)>, GateError> {
+    let mut taps = out.taps.ok_or("a host pass without taps")?;
+    let at = hp.layout.blocks().iter().filter(|b| b.ffn == Ffn::Moe);
+    Ok(at
+        .filter_map(|b| b.ffn_at)
+        .map(|at| (at, std::mem::take(&mut taps.update[at])))
+        .collect())
+}
+
+/// The host's pass of `id` alone.
+fn single(host: &Model<'_>, id: u32) -> Result<Out, GateError> {
     let capture = Capture {
         taps: true,
         all_positions: false,
     };
-    let out = host.pass(&mut host.new_session(), &[id], capture)?;
-    let taps = out.taps.ok_or("a host pass without taps")?;
-    let margins = taps.router.iter().flat_map(|t| &t.rows).map(|r| r.margin);
-    Ok((out.logits, margins.fold(f32::INFINITY, f32::min)))
+    Ok(host.pass(&mut host.new_session(), &[id], capture)?)
 }
 
-/// Those of `ids` whose picks are decided.
-fn singles(host: &Model<'_>, ids: &[u32]) -> Result<Vec<One>, GateError> {
-    let mut kept = Vec::new();
-    for &id in ids {
-        let (logits, margin) = single(host, id)?;
-        if margin > BANDS.router_margin {
-            kept.push(One {
-                id,
-                logits,
-                rounded: Vec::new(),
-                defect: Vec::new(),
-            });
-        }
-    }
-    Ok(kept)
-}
-
-/// Each of `singles` from a reset on a load, `on_host` with experts on the host or whole on the card: its logits in the forced
-/// arm's band of the host's over the head that load stores.
+/// Each of `singles` from a reset on a load with experts on the host, the host's routes forced: what its `E` sublayers
+/// wrote and its logits, over the head that load stores, in the forced arm's bands of the host's.
 fn ones(
     ck: &mut Checks,
-    on_host: bool,
+    (dim, sublayers): (usize, usize),
     model: &mut GpuModel<Body>,
     singles: &[One],
 ) -> Result<(), GateError> {
-    let at = if on_host { "placed" } else { "card" };
-    let (mut worst, mut least) = (0f64, f64::INFINITY);
+    {
+        let (gpu, _, body) = model.body_parts(NAME)?;
+        body.arm_taps(gpu, (sublayers, STREAMS), true)?;
+    }
+    model.capture_step()?;
+    let (mut worst, mut worst_moe, mut least) = (0f64, 0f64, f64::INFINITY);
     for one in singles {
         model.reset()?;
+        {
+            let (gpu, _, body) = model.body_parts(NAME)?;
+            let (ids, weights) = &one.routes;
+            body.taps_mut()?.force(gpu.stream(), ids, weights)?;
+        }
         model.step(&[one.id])?;
         let got = model.logits()?;
-        let file = max_abs(&got, &one.logits);
-        let own = if on_host {
-            max_abs(&got, &one.rounded)
-        } else {
-            file
+        let own = max_abs(&got, &one.rounded);
+        let wrote = model.body(NAME)?.read_taps(model.gpu().stream())?.update;
+        let moe = |host: &[(usize, Vec<f32>)]| {
+            host.iter()
+                .map(|(at, row)| rel(&wrote[at * dim..(at + 1) * dim], row).1)
+                .fold(0.0, farther)
         };
-        worst = worst.max(own);
-        print!(
-            "flash_{at}_single id {}: logit max |delta| {own:.3e}",
-            one.id
-        );
-        if on_host {
-            least = least.min(max_abs(&got, &one.defect));
-            print!(", over the file's head {file:.3e}");
-        }
-        println!();
-    }
-    let class = format!("{at}_singles_logit_max_abs");
-    ck.band(&class, &class, worst, BANDS.logit_max_abs);
-    if on_host {
-        ck.line(
-            "failfirst_placed_half_the_experts_out",
-            least > BANDS.logit_max_abs,
-            &format!("{class} red against the defect on every id: the least {least:.3e}"),
+        let (d, out) = (moe(&one.moe), moe(&one.defect));
+        worst = farther(worst, own);
+        worst_moe = farther(worst_moe, d);
+        least = least.min(out);
+        println!(
+            "flash_placed_single id {}: logit max |delta| {own:.3e}, over the file's head {:.3e}; E update l2 {d:.3e}, \
+             against half the experts out {out:.3e}",
+            one.id,
+            max_abs(&got, &one.logits)
         );
     }
+    let class = "placed_singles_logit_max_abs";
+    ck.band(class, class, worst, BANDS.logit_max_abs);
+    let class = "placed_singles_update_moe_l2";
+    ck.band(class, class, worst_moe, BANDS.update_moe_l2);
+    ck.line(
+        "failfirst_placed_half_the_experts_out",
+        least > BANDS.update_moe_l2,
+        &format!("{class} red against the defect on every id: the least {least:.3e}"),
+    );
     Ok(())
 }
 
@@ -608,23 +682,34 @@ fn mutants<'s>(
         let d = dist(hp, &seen[0], &outs[0], ids.len() - 1)?;
         let (red, clause) = match name {
             "bias_in_score_space" => (d.picks.wrong > 0, "picks_judged"),
-            _ => (d.past_cut > BANDS.update_past_cut_l2, "update_past_cut_l2"),
+            _ => (
+                d.past_cut.is_some_and(|v| v > BANDS.update_past_cut_l2),
+                "update_past_cut_l2",
+            ),
         };
         ck.line(
             &format!("failfirst_{name}"),
             red,
             &format!(
                 "{clause} red against the defect: {} of {} judged rows pick another set, the attention's update l2 {:.3e}",
-                d.picks.wrong, d.picks.judged, d.past_cut
+                d.picks.wrong,
+                d.picks.judged,
+                d.past_cut.unwrap_or(0.0)
             ),
         );
     }
     Ok(())
 }
 
-/// A load with half the experts on the host that drafts with the folder's next-token block: its one-id steps against the
-/// host's (`singles`), then its greedy windows against its plain walk.
-fn placed(ck: &mut Checks, dir: &Path, ids: &[u32], singles: &[One]) -> Result<(), GateError> {
+/// A load with half the experts on the host that drafts with the folder's next-token block: its greedy windows against
+/// its plain walk, then its one-id steps against the host's (`singles`).
+fn placed(
+    ck: &mut Checks,
+    at: (usize, usize),
+    dir: &Path,
+    ids: &[u32],
+    singles: &[One],
+) -> Result<(), GateError> {
     let block = draft_source(dir)?.ok_or("the Flash fixture holds no next-token block")?;
     let side = open(dir)?;
     let hp = Hparams::read(&side.header).map_err(|e| format!("{NAME}: header: {e}"))?;
@@ -654,7 +739,6 @@ fn placed(ck: &mut Checks, dir: &Path, ids: &[u32], singles: &[One]) -> Result<(
         body.arm_verify_heads(gpu, w, DRAFT_K + 1)?;
     }
     Body::arm_draft(&mut model, (&hp, &block), (CTX, inputs.prompt_reserve))?;
-    ones(ck, true, &mut model, singles)?;
     let mut start = |m: &mut GpuModel<Body>| {
         m.reset()?;
         Body::prompt(m, ids)
@@ -676,5 +760,6 @@ fn placed(ck: &mut Checks, dir: &Path, ids: &[u32], singles: &[One]) -> Result<(
         same,
         &format!("the step after the walk bit for bit (max |delta| {d:.2e})"),
     );
-    Ok(())
+    // The taps stay armed and hold one row, so no pass of more rows comes after them.
+    ones(ck, at, &mut model, singles)
 }
