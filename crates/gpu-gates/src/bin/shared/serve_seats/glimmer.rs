@@ -583,18 +583,21 @@ impl Seat for Glimmer {
             .prefill(&mut self.s, ids, |s| Ok(prompt(s.model_mut(), ids)?))
     }
 
-    /// A prompt's last call with its last id the call's last row ([`prefill_closing`]): the pass
-    /// or the steps leave the stores and the head's row where that id's step would, so the call
-    /// closes and the row is read after it.
+    /// A run of ids inside a reply (a schema's jump) with its last id the call's last row
+    /// ([`prefill_closing`]): the pass or the steps leave the stores and the head's row where that id's
+    /// step would, so the call closes and the row is read after it. The last prompt still ends where it
+    /// did, so its marks are taken before the run outruns them, as before a step.
     fn prefill_row(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
+        self.before(ids.len())?;
+        prefill_closing(self, ids, row, true)
+    }
+
+    /// A prompt's last call, closed as [`Seat::prefill_row`]'s: the prompt ends here
+    /// ([`Glimmer::prompt_ended`]).
+    fn prefill_next(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
         let next = prefill_closing(self, ids, row, true)?;
         self.prompt_ended()?;
         Ok(next)
-    }
-
-    /// [`Seat::prefill_row`]: the body folds a prompt's last id into its call.
-    fn prefill_next(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
-        self.prefill_row(ids, row)
     }
 
     fn step(&mut self, last: u32) -> Result<u32, GateError> {

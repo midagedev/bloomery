@@ -630,11 +630,12 @@ impl GlimmerBody {
     }
 
     /// Whether a walk of `rows` more rows from `pos` leaves the rings, or a draft beside them
-    /// ([`CUT_REACH`]), short of a cut back to where the last prompt ended, whose mark is not taken.
+    /// ([`CUT_REACH`]), short of a cut to [`MARK_ROOM`] positions below where the last prompt ended,
+    /// whose mark is not taken.
     #[must_use]
     pub fn mark_due(&self, pos: u32, rows: usize) -> bool {
         self.due
-            .is_some_and(|due| (self.at.max(pos) - due) as usize + rows > CUT_REACH)
+            .is_some_and(|due| outruns((self.at.max(pos) - due) as usize, rows))
     }
 
     /// [`GlimmerBody::cut_keeps`] by the rings as they stand.
@@ -771,6 +772,17 @@ impl Rollback for GlimmerBody {
         }
         self.rollback(pos)
     }
+}
+
+/// The positions below a prompt's end its mark still reaches. A schema's reply opens with ids the
+/// prompt's own call carries, so the chat's next prompt can leave the sequence a little before the end
+/// the body saw.
+const MARK_ROOM: usize = 128;
+
+/// Whether `rows` more rows, `past` positions after a prompt's end, leave a cut to [`MARK_ROOM`] below
+/// that end out of [`CUT_REACH`].
+pub(crate) fn outruns(past: usize, rows: usize) -> bool {
+    past + rows + MARK_ROOM > CUT_REACH
 }
 
 /// One resident sequence of the load ([`Slots`], what a select exchanges): its layers' attention

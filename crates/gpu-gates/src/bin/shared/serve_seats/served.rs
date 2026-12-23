@@ -720,6 +720,10 @@ where
 
     /// The DSpark draft's context on the host ([`Spark::mark`]), in the pages of `last` where one is
     /// given; `None` without that draft.
+    #[allow(
+        dead_code,
+        reason = "the seat that takes its draft back with the target calls it; a binary that includes this file and serves no such seat calls it nowhere"
+    )]
     pub fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GateError> {
         match &mut self.dspark {
             Some(d) => Ok(d.window.mark(last)?),
@@ -729,6 +733,10 @@ where
 
     /// Whether the draft goes on from `to` after a cut there, by its own rows or `mark`'s
     /// ([`ServedDraft::go_back`]); any draft but DSpark does.
+    #[allow(
+        dead_code,
+        reason = "the seat that takes its draft back with the target calls it; a binary that includes this file and serves no such seat calls it nowhere"
+    )]
     pub fn returns(&self, mark: Option<&DraftMark>, to: u32) -> bool {
         self.dspark
             .as_ref()
@@ -737,6 +745,10 @@ where
 
     /// The target went back to `to`: the DSpark draft with it where [`ServedDraft::returns`] says
     /// so, else it starts over at its next call ([`ServedDraft::moved`]).
+    #[allow(
+        dead_code,
+        reason = "the seat that takes its draft back with the target calls it; a binary that includes this file and serves no such seat calls it nowhere"
+    )]
     pub fn go_back(&mut self, mark: Option<&DraftMark>, to: u32) -> Result<(), GateError> {
         if let Some(d) = &mut self.dspark {
             d.window.go_back(mark, to)?;

@@ -221,7 +221,7 @@ pub struct Read {
 pub struct Fit<'a> {
     pub path: &'a Path,
     pub levers: &'a Levers,
-    /// One slot's context, where the command line gives it.
+    /// One slot's context (its share of a `--ctx-size` total), where the command line gives it.
     pub ctx: Option<usize>,
     pub place: Option<Place>,
     /// The slots the command line gives, one where it gives none or `auto`.
@@ -908,6 +908,10 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     let (a, mut flags) = a;
     let side = side.read()?;
     let path = ref_model_path()?;
+    let fit_slots = a
+        .parallel
+        .and_then(NonZeroUsize::new)
+        .unwrap_or(NonZeroUsize::MIN);
     let Read {
         split,
         mut tokenizer,
@@ -918,12 +922,10 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         &Fit {
             path: &path,
             levers: &levers,
-            ctx: a.ctx,
+            // `a.ctx` is the slots' total: each takes its floor share, as the plan splits it.
+            ctx: a.ctx.map(|total| total / fit_slots),
             place: a.place,
-            slots: a
-                .parallel
-                .and_then(NonZeroUsize::new)
-                .unwrap_or(NonZeroUsize::MIN),
+            slots: fit_slots,
         },
     )?;
     let first = split

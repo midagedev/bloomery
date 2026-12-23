@@ -186,7 +186,8 @@ impl GlimmerSeq {
     }
 
     /// Longest prefix of at most `n` positions a resume can stand at: `n` where the rings or the mark's
-    /// keep it, the mark's own position where only that is left, or `0`.
+    /// keep it, the mark's own position where only that is left, or `0`. A mark whose rings were already
+    /// written past their slack when they were copied keeps not even its own position.
     #[must_use]
     pub fn keep_point(&self, n: u32) -> u32 {
         if self.positions == 0 || n == 0 {
@@ -195,11 +196,12 @@ impl GlimmerSeq {
         let n = n.min(self.positions);
         let ctx = self.who.ctx;
         let mark = self.mark.as_ref();
-        let at = mark.map(|m| m.at()).filter(|&at| at <= n);
+        let keeps = |n: u32| self.rings_keep(n) || mark.is_some_and(|m| m.keeps(n, ctx));
+        let at = mark.map(|m| m.at()).filter(|&at| at <= n && keeps(at));
         if let Some(at) = at.filter(|_| self.to_mark) {
             return at;
         }
-        if self.rings_keep(n) || mark.is_some_and(|m| m.keeps(n, ctx)) {
+        if keeps(n) {
             return n;
         }
         at.unwrap_or(0)
@@ -1058,6 +1060,7 @@ fn copy_to_device<T>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::body::outruns;
     use super::*;
     use std::path::PathBuf;
 
@@ -1129,5 +1132,31 @@ mod tests {
         let seq = state(6000, Some((3000, 3000))).beside(0, true);
         assert_eq!(seq.keep_point(6000), 3000);
         assert_eq!(seq.keep_point(2990), 2990);
+    }
+
+    /// The mark taken at the last row [`GlimmerBody::mark_due`] lets by keeps a cut 128 positions below
+    /// the prompt's end, where a schema's opening ids rode the prompt's call.
+    #[test]
+    fn a_mark_taken_when_due_reaches_below_the_prompts_end() {
+        let past = (0..).take_while(|&n| !outruns(n, 1)).count() as u32;
+        let seq = state(6000, Some((3000, 3000 + past)));
+        assert_eq!(seq.keep_point(2872), 2872);
+        assert_eq!(seq.keep_point(4000), 3000);
+    }
+
+    /// A mark copied when its rings already stood past their slack above it (600 positions here, of a
+    /// reach of 513) is no place to go back to: the rows below it are overwritten. What the save's own
+    /// rings keep still stands, for a draft that goes on from the mark alone too.
+    #[test]
+    fn keep_point_passes_over_a_mark_past_its_slack() {
+        for to_mark in [false, true] {
+            let seq = state(6000, Some((3000, 3600))).beside(0, to_mark);
+            assert_eq!(seq.keep_point(5900), 5900, "to_mark {to_mark}");
+            assert_eq!(seq.keep_point(4000), 0, "to_mark {to_mark}");
+            assert_eq!(seq.keep_point(3000), 0, "to_mark {to_mark}");
+        }
+        // The save's own rings reach a mark the mark's do not.
+        let seq = state(3500, Some((3000, 3600))).beside(0, true);
+        assert_eq!(seq.keep_point(3500), 3000);
     }
 }
