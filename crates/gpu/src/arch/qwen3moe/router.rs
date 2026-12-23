@@ -722,6 +722,10 @@ unsafe fn gated_pairs_body<const PER_LANE: usize, const LOOK: usize, W: PairRows
             // The loads above are of weights, which no launch writes.
             crate::cores::wait_for_last();
         }
+        #[allow(
+            clippy::needless_range_loop,
+            reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+        )]
         for l in 0..LOOK {
             thread::__unroll_config::<0>();
             let al = if at + 64 * l < end { at + 64 * l } else { at };
@@ -1645,6 +1649,7 @@ pub mod gated {
             // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
             let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
             let (Some(wv), Some(xv)) = (as_vectors::<F32x4>(w), as_vectors::<U32x4>(xw)) else {
+                crate::cores::wait_for_last();
                 fault.raise(FaultSite::Router);
                 return;
             };
@@ -1711,6 +1716,7 @@ pub mod gated {
             // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
             let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
             let (Some(wv), Some(xv)) = (as_vectors::<U32x4>(w), as_vectors::<U32x4>(xw)) else {
+                crate::cores::wait_for_last();
                 fault.raise(FaultSite::Router);
                 return;
             };
@@ -1778,6 +1784,7 @@ pub mod gated {
             // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
             let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
             let (Some(wv), Some(xv)) = (as_vectors::<F32x4>(w), as_vectors::<U32x4>(xw)) else {
+                crate::cores::wait_for_last();
                 fault.raise(FaultSite::Router);
                 return;
             };
@@ -1844,6 +1851,7 @@ pub mod gated {
             // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
             let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
             let (Some(wv), Some(xv)) = (as_vectors::<U32x4>(w), as_vectors::<U32x4>(xw)) else {
+                crate::cores::wait_for_last();
                 fault.raise(FaultSite::Router);
                 return;
             };

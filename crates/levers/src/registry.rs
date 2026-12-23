@@ -804,8 +804,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         class: Class::A,
         kind: Kind::OnOff,
         default: Unset::Is("on"),
-        doc: "Whether a captured graph's kernels that ask for their weights before they wait are set up while the \
-              kernel before them runs (`crates/gpu/src/overlap.rs` names them): `on` makes the edge into one \
+        doc: "Whether a captured graph's kernels that ask for their weights before they wait are set up before the \
+              kernel ahead of them has ended (`crates/gpu/src/overlap.rs` names them): `on` makes the edge into one \
               programmatic where it is its only edge and comes from a kernel, on a build for sm_90 or later; `off` \
               keeps the edges as captured, the same-binary arm. Both write the same bits. Read once, where the first \
               graph is captured.",

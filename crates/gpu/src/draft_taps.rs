@@ -125,17 +125,18 @@ impl CardTaps<'_> {
             dev_pitch: row,
             host_pitch: width,
         };
-        for slot in 0..taps.layers.len() {
+        let laid = (0..taps.layers.len()).try_for_each(|slot| {
             dtod_2d(
                 to,
                 (&taps.buf, taps.offset(slot, 0)),
                 (&mut *dst, slot * row),
                 shape,
-            )?;
-        }
+            )
+        });
+        // Also behind a copy that was refused: the ones before it still run.
         taps.copied.record(to)?;
         stream.wait(&taps.copied)?;
-        Ok(())
+        laid
     }
 }
 

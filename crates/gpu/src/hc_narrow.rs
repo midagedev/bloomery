@@ -6,7 +6,7 @@
 //! - `hc_narrow_norm_4` — `hc_gated_norm_4`, also writing the normed streams
 //!   as BF16 pairs;
 //! - `hc_narrow_down_4` — sixteen down rows over one stream a block, eight
-//!   warps splitting its values ([`crate::q8f32::w8a16_walk`]), each sum
+//!   warps splitting its values ([`crate::q8f32::w8a16_held`]), each sum
 //!   beside the other streams' of its row and column; at an inject site
 //!   sixteen more blocks take the F32 inject rows as `hc_gated_down_4x256`'s
 //!   do;
@@ -230,6 +230,7 @@ mod hc_narrow_kernels {
         // SAFETY: u32 and f32 have one size and alignment, every bit pattern a u32.
         let xw = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
         let (Some(qv), Some(xv)) = (as_vectors::<U32x4>(qs), as_vectors::<U32x4>(xw)) else {
+            wait_for_last();
             fault.raise(SITE);
             return;
         };
@@ -332,6 +333,7 @@ mod hc_narrow_kernels {
         let tid = thread::threadIdx_x() as usize;
         let cols = m;
         let (Some(qv), Some(sv)) = (as_vectors::<U32x4>(qs), as_vectors::<F32x4>(sums)) else {
+            wait_for_last();
             fault.raise(SITE);
             return;
         };
@@ -468,15 +470,16 @@ impl HcNarrowKernels {
     }
 
     /// Whether these launches run a site whose down is `down` and up `up`:
-    /// both Q8_0 planes, a bottleneck of [`RANK_256`] values and streams of a
-    /// multiple of 256. Another site is `HcGatedKernels::enqueue_mix`'s.
+    /// both Q8_0 planes, a bottleneck of [`RANK_256`] values and streams of
+    /// 1,024 to 2,048 values, a multiple of 256: a down warp holds one or two
+    /// steps of a stream, never none and never three. Another site is `HcGatedKernels::enqueue_mix`'s.
     #[must_use]
     pub fn serves(geo: Geometry, down: HcMatrix<'_>, up: HcMatrix<'_>) -> bool {
         matches!((down, up), (HcMatrix::Q8_0 { .. }, HcMatrix::Q8_0 { .. }))
             && geo.s() == STREAMS
             && geo.r() == RANK_256
             && geo.d().is_multiple_of(256)
-            && geo.d() <= 2048
+            && (1024..=2048).contains(&geo.d())
     }
 
     /// Enqueue one site's mix over `m` columns, as
@@ -507,7 +510,7 @@ impl HcNarrowKernels {
                 what,
                 format!(
                     "a site of rank {} over streams of {}: the narrow arm runs Q8_0 sites of rank \
-                     {RANK_256}",
+                     {RANK_256} over streams of 1024 to 2048, a multiple of 256",
                     geo.r(),
                     geo.d()
                 ),
@@ -604,5 +607,73 @@ impl HcNarrowKernels {
             pairs,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Gpu;
+    use crate::overlap::tests::{behind_a_slow_launch, bits, q8_0_noise};
+    use std::cell::RefCell;
+
+    /// The down and the up behind a slow launch whose values are the down's streams, or the up's sums and streams
+    /// ([`behind_a_slow_launch`]): each asks for its weights early and waits before it reads any of them. Mutants: the
+    /// down's wait moved behind [`w8a16_held`], and the up's behind the bottleneck's pass.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_down_and_the_up_wait_for_the_launch_before_them() {
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        let k = HcNarrowKernels::load(gpu.context()).expect("the kernels");
+        let (rank, hidden, m) = (RANK_256, 1024usize, 8usize);
+        let (q, d) = q8_0_noise(&gpu, STREAMS * hidden, rank);
+        let sink = gpu.unlabelled_sink();
+        let floats = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n).expect("a buffer");
+        let (r, h, mu) = (rank as u32, hidden as u32, m as u32);
+
+        let sums = RefCell::new(floats(m * rank * STREAMS));
+        let part = RefCell::new(floats(16));
+        let inj = floats(16);
+        behind_a_slow_launch(
+            &gpu,
+            "hc_narrow_down_4",
+            &|s, x| {
+                let grid = (STREAMS * rank / DOWN_ROWS) as u32;
+                let cfg = LaunchConfig1D::new(grid, DOWN_THREADS, 0);
+                let prep = k.module.prepare_hc_narrow_down_4(cfg)?;
+                let (sums, part) = (&mut *sums.borrow_mut(), &mut *part.borrow_mut());
+                let (qs, ds) = (q.buf(), d.buf());
+                k.module.hc_narrow_down_4(
+                    s, &prep, qs, ds, &inj, x, x, r, h, mu, 0, sink, sums, part,
+                )?;
+                Ok(())
+            },
+            &|| bits(stream, &sums.borrow()),
+        );
+
+        let mixed = RefCell::new(floats(m * hidden));
+        let pairs = RefCell::new(floats(m * hidden / 2));
+        let wgt = RefCell::new(floats(16));
+        behind_a_slow_launch(
+            &gpu,
+            "hc_narrow_up_mix_4",
+            &|s, x| {
+                let cfg = LaunchConfig1D::new((hidden / UP_HIDDEN) as u32, UP_THREADS, 0);
+                let prep = k.module.prepare_hc_narrow_up_mix_4(cfg)?;
+                let (wgt, mixed) = (&mut *wgt.borrow_mut(), &mut *mixed.borrow_mut());
+                let pairs = &mut *pairs.borrow_mut();
+                let (qs, ds) = (q.buf(), d.buf());
+                k.module.hc_narrow_up_mix_4(
+                    s, &prep, qs, ds, x, &inj, x, r, h, mu, 0, sink, wgt, mixed, pairs,
+                )?;
+                Ok(())
+            },
+            &|| {
+                let mut v = bits(stream, &mixed.borrow());
+                v.extend(bits(stream, &pairs.borrow()));
+                v
+            },
+        );
     }
 }

@@ -2180,9 +2180,9 @@ fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
 /// tensor core's: `[ra·c(2t), ra·c(2t + 1), rb·c(2t), rb·c(2t + 1)]` of its columns' eight.
 /// `LOOK` steps' loads are issued before the first of their products, so the warp waits for
 /// memory once `LOOK` steps; the products' order, and so the sums' bits, do not depend on it.
-/// With `WAITS` the lane waits for the grids its own depends on between the first steps' weights
-/// and their activations: a launch that starts while the one before it still runs has its weights
-/// on the way when the activations are there.
+/// The lane waits for the grids its own depends on between the first steps' weights and their
+/// activations ([`crate::cores::wait_for_last`]): a launch that starts while the one before it still
+/// runs has its weights on the way when the activations are there.
 ///
 /// # Safety
 /// Every lane of the warp calls it with its own `(ra, rb)`, `(c0, c1)` and `t`: `ra`, `rb` rows
@@ -2194,7 +2194,7 @@ fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize, const WAITS: bool>(
+pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
     (qv, d, xv): (&[U32x4], &[u16], &[U32x4]),
     (ra, rb): (usize, usize),
     (c0, c1): (usize, usize),
@@ -2229,7 +2229,7 @@ pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize, const WAITS:
                 }
             }
         }
-        if WAITS && s == s0 {
+        if s == s0 {
             // The loads above are of weights, which no launch writes.
             crate::cores::wait_for_last();
         }
@@ -2304,7 +2304,7 @@ pub(crate) struct Held<const LOOK: usize> {
 /// Issues the loads of [`Held`]: [`w8a16_walk`]'s arguments of the same names.
 ///
 /// # Safety
-/// As [`w8a16_walk`].
+/// As [`w8a16_walk`], and `s0 < end`: the first step runs whatever the bounds say.
 #[inline(always)]
 #[allow(
     clippy::needless_range_loop,
@@ -2347,7 +2347,8 @@ pub(crate) unsafe fn w8a16_hold<const LOOK: usize>(
 /// [`w8a16_walk`]'s products over held weights: the row's steps are the `LOOK` held ones at most.
 ///
 /// # Safety
-/// As [`w8a16_walk`], `h` this lane's [`w8a16_hold`] over the same steps, `end <= s0 + LOOK * ds`.
+/// As [`w8a16_walk`], `h` this lane's [`w8a16_hold`] over the same steps, `s0 < end` and
+/// `end <= s0 + LOOK * ds`.
 #[inline(always)]
 #[allow(
     clippy::needless_range_loop,
@@ -3021,6 +3022,7 @@ mod q8f32_kernels {
         // SAFETY: u32 and f32 have identical size and alignment and every bit pattern is a u32.
         let xb_u32 = unsafe { core::slice::from_raw_parts(xb.as_ptr().cast::<u32>(), xb.len()) };
         let (Some(qv), Some(xv)) = (as_vectors::<U32x4>(qs), as_vectors::<U32x4>(xb_u32)) else {
+            crate::cores::wait_for_last();
             return;
         };
         let (n_rows, m, n_blk) = (n_rows as usize, m as usize, n_blk as usize);
@@ -3039,9 +3041,9 @@ mod q8f32_kernels {
         let (acc0, acc1) = unsafe {
             let (planes, at) = ((qv, d, xv), (n_blk, t));
             if tiles > 1 {
-                w8a16_walk::<true, 2, true>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+                w8a16_walk::<true, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
             } else {
-                w8a16_walk::<false, 2, true>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+                w8a16_walk::<false, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
             }
         };
         // SAFETY: PART holds W8_PART = 2048 floats; warp w, tile nt, lane and value index a

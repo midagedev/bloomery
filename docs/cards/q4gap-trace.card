@@ -11,6 +11,6 @@ condition: one lease, nsys, one process at a time on the card; ours is the 0.4.1
 decide-in: rank the sites by the difference and take the largest one to a design
 decide-below: read whether its window holds the draft's rows too before comparing sites
 decide-above: the difference is outside the window: compare the draft and the gaps between launches first
-outcome: (2026-12-23) our struct round, one trace, 7,645 us: q8_0_w8a16 1,305 (336 launches), the experts' gate.up on Q4_K 762 and Q5_K 602, their downs 699 and 317, the head's Q6_K 616, the hyper-connection's up 483, down 296
+# outcome (2026-12-23) our struct round, one trace, 7,645 us: q8_0_w8a16 1,305 (336 launches), the experts' gate.up on Q4_K 762 and Q5_K 602, their downs 699 and 317, the head's Q6_K 616, the hyper-connection's up 483, down 296
 #  and norm 182, the router 342, the BF16 products 185, the delta attention's recovery 183 and preparation 163; 651 us with no kernel on the card, 234 of them before the verify's first launch and 103 before the merged stream.
 #  No one site holds the difference: the boundaries between short launches do, which q4gap-pdl takes.

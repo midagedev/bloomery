@@ -2,9 +2,10 @@
 //!
 //! Behind an ordinary edge the card sets a kernel up once the one before it has ended, and every edge of a chain of
 //! short launches costs that set-up and the first weights' way from DRAM. Behind a programmatic edge it sets the kernel
-//! up while the one before still runs: the kernel asks for its weights, which no launch writes, and its own
-//! `griddepcontrol.wait` (`cores::wait_for_last`) holds it there until that one's writes are visible. [`EARLY`] names
-//! the entries written so. An entry that does not wait would read what is not written yet, so no other kernel gets
+//! up once every block of the one before has called `cores::next_may_start` or ended: behind another early kernel that
+//! is while it still runs, behind any other as it ends. The kernel asks for its weights, which no launch writes, and its
+//! own `griddepcontrol.wait` (`cores::wait_for_last`) holds it there until that one's writes are visible. [`EARLY`]
+//! names the entries written so. An entry that does not wait would read what is not written yet, so no other kernel gets
 //! such an edge, and a lib test holds the table to the compiled code both ways.
 //!
 //! An entry that only waits, before its first load, is not worth the edge: with every entry of the engine so,
@@ -154,12 +155,179 @@ pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::EARLY;
     use crate::graph::Graph;
     use crate::q8f32::{Bf16GemvMcolArgs, GemvOut};
-    use crate::{DeviceBufferRaw, DeviceTensor, Gpu};
-    use cuda_core::DeviceBuffer;
+    use crate::{DeviceBufferRaw, DeviceTensor, Gpu, GpuError};
+    use cuda_core::{CudaStream, DeviceBuffer};
+    use std::cell::RefCell;
+
+    /// The side of the slow launch's matrix in [`behind_a_slow_launch`], and its columns.
+    const SIDE: usize = 4096;
+    const COLS: usize = 8;
+    /// The floats it hands on: whole numbers under 512 in magnitude, so each is the pair of BF16 values (0, itself).
+    pub(crate) const HANDED: usize = SIDE * COLS;
+
+    /// A launch over the values handed to it.
+    pub(crate) type Behind<'a> =
+        dyn Fn(&CudaStream, &DeviceBuffer<f32>) -> Result<(), GpuError> + 'a;
+
+    /// The early launch `launch` makes over the values a slow early kernel writes, captured behind it and replayed, leaves
+    /// in what `read` returns the bits it leaves when that kernel has ended first. The values are zeros before each
+    /// replay, so a launch that read any of them before its wait parts.
+    pub(crate) fn behind_a_slow_launch(
+        gpu: &Gpu,
+        what: &str,
+        launch: &Behind<'_>,
+        read: &dyn Fn() -> Vec<u32>,
+    ) {
+        let stream = gpu.stream();
+        let words: Vec<u32> = (0..SIDE * SIDE / 2)
+            .map(|i| {
+                let h = (i as u32).wrapping_mul(0x9e37_79b9) ^ (i as u32 >> 7);
+                0x3f80_3f80 | (h.wrapping_mul(0x85eb_ca6b) & 0x8000_8000)
+            })
+            .collect();
+        let w = DeviceTensor::upload(stream, &words, SIDE, SIDE / 2).expect("the slow weight");
+        let x: Vec<f32> = (0..HANDED)
+            .map(|i| {
+                if (i * 7 + i / SIDE) % 5 < 2 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let x = DeviceBuffer::from_host(stream, &x).expect("the slow launch's values");
+        let mut handed = DeviceBuffer::<f32>::zeroed(stream, HANDED).expect("the handed values");
+        let slow = |s: &CudaStream, y: &mut DeviceBuffer<f32>| {
+            let (w, x, out) = (&w, &x, GemvOut::TokenMajor);
+            gpu.q8f32().enqueue_bf16_gemv_mcol(
+                s,
+                Bf16GemvMcolArgs {
+                    w,
+                    x,
+                    m: COLS,
+                    out,
+                    y,
+                },
+            )
+        };
+        slow(stream, &mut handed).expect("the slow launch");
+        stream.synchronize().expect("its end");
+        launch(stream, &handed).expect("the launch behind it");
+        stream.synchronize().expect("its end");
+        let want = read();
+        let handed = RefCell::new(handed);
+        let graph = Graph::capture(stream, |s| {
+            slow(s, &mut handed.borrow_mut())?;
+            launch(s, &handed.borrow())
+        })
+        .expect("the capture");
+        assert_eq!(graph.node_count(), 2, "{what}");
+        let early = usize::from(cfg!(bloomery_grid_wait));
+        assert_eq!(graph.overlapped(), early, "{what} is set up early");
+        for r in 0..20 {
+            handed.borrow_mut().zero_raw(stream).expect("zeros");
+            graph.launch(stream).expect("a replay");
+            stream.synchronize().expect("the replay's end");
+            let off = read().iter().zip(&want).filter(|(g, w)| g != w).count();
+            assert_eq!(
+                off,
+                0,
+                "{what} replay {r}: {off} of {} values part",
+                want.len()
+            );
+        }
+    }
+
+    /// The bits of `b`.
+    pub(crate) fn bits(stream: &CudaStream, b: &DeviceBuffer<f32>) -> Vec<u32> {
+        let v = b.to_host_vec(stream).expect("readback");
+        v.into_iter().map(f32::to_bits).collect()
+    }
+
+    /// Noise for `rows` rows of `k` values in Q8_0's planes.
+    pub(crate) fn q8_0_noise(
+        gpu: &Gpu,
+        rows: usize,
+        k: usize,
+    ) -> (DeviceTensor<u32>, DeviceTensor<u16>) {
+        let n = rows * k / 32;
+        let q: Vec<u32> = (0..n as u32 * 8)
+            .map(|i| (i ^ (i >> 5)).wrapping_mul(0x9e37_79b1).rotate_left(9))
+            .collect();
+        let d: Vec<u16> = (0..n)
+            .map(|i| crate::flash::f32_to_f16_bits(0.001 + (i % 61) as f32 * 1e-4))
+            .collect();
+        let s = gpu.stream();
+        (
+            DeviceTensor::upload(s, &q, rows, k / 4).expect("the codes"),
+            DeviceTensor::upload(s, &d, rows, k / 32).expect("the scales"),
+        )
+    }
+
+    /// The narrow Q8_0 product and the four pairs routers behind a slow launch ([`behind_a_slow_launch`]). Mutants: the
+    /// wait of `w8a16_walk`, and of `gated_pairs_body`, moved behind its first products.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_narrow_product_and_the_routers_wait_for_the_launch_before_them() {
+        use crate::arch::qwen3moe::router::gated::{RouterKernels, RouterOut, RouterWeight};
+        use crate::route_softmax::RouterDims;
+        use model::arch::models::shape::{MoeShape, rules};
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        for (rows, k, m) in [(512, 4096, 8), (512, 2048, 16)] {
+            let (q, d) = q8_0_noise(&gpu, rows, k);
+            let y = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, rows * m).expect("y"));
+            behind_a_slow_launch(
+                &gpu,
+                &format!("q8_0_w8a16 {rows}x{k} m={m}"),
+                &|s, xb| {
+                    let y = &mut y.borrow_mut();
+                    gpu.q8f32().enqueue_q8_0_w8a16(s, (&q, &d), xb, m, y)
+                },
+                &|| bits(stream, &y.borrow()),
+            );
+        }
+        let kernels = RouterKernels::load(gpu.context()).expect("the routers");
+        for (experts, used, k) in [(256usize, 8u32, 2048usize), (512, 10, 2560)] {
+            let (rows, m) = (experts + 1, 8);
+            let w: Vec<f32> = (0..rows * k)
+                .map(|i| ((i as u32).wrapping_mul(0x9e37_79b9) >> 20) as f32 * 1e-6 - 2e-3)
+                .collect();
+            let wf = DeviceTensor::upload(stream, &w, rows, k).expect("the f32 weight");
+            let words: Vec<u32> = w
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| (p[0].to_bits() >> 16) | (p[1].to_bits() & 0xffff_0000))
+                .collect();
+            let wb = DeviceTensor::upload(stream, &words, rows, k / 2).expect("the bf16 weight");
+            for (form, weight) in [
+                ("f32", RouterWeight::F32(&wf)),
+                ("bf16", RouterWeight::Bf16 { w: &wb }),
+            ] {
+                let dims = RouterDims::of(MoeShape {
+                    rule: rules::SOFTMAX_NORM_GATED,
+                    experts: experts as u32,
+                    top_k: used,
+                })
+                .expect("the dims");
+                let out = RefCell::new(RouterOut::with_tokens(stream, dims, m).expect("out"));
+                behind_a_slow_launch(
+                    &gpu,
+                    &format!("the router of {experts} over {form}"),
+                    &|s, xb| {
+                        let out = &mut out.borrow_mut();
+                        kernels.enqueue_pairs(s, weight, xb, m, gpu.unlabelled_sink(), out)
+                    },
+                    &|| bits(stream, &out.borrow().logits),
+                );
+            }
+        }
+    }
 
     /// The table and the compiled code agree both ways: every entry of the crate's PTX that waits is in it, and every
     /// one it names waits and lets its own dependents start; below sm_90 nothing does. Mutants: a name out of the
@@ -191,6 +359,10 @@ mod tests {
                     waiting.push(name.to_owned());
                 }
             }
+        }
+        if entries == 0 {
+            eprintln!("skip: the binary was packed, so it carries no PTX to read");
+            return;
         }
         assert!(entries > 500, "{entries} entries read");
         waiting.sort();
